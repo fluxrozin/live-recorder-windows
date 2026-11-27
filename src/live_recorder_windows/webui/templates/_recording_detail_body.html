@@ -1,0 +1,60 @@
+{% import "_ui.html" as ui %}
+<section class="panel" aria-labelledby="summary-title">
+  <div class="panel-head"><h2 id="summary-title">概要</h2>{% if s.active %}{{ ui.badge("rec", "停止処理中" if s.stopping else "稼働中", not s.stopping) }}{% else %}{{ ui.badge("live" if s.recording_state == "valid" else "warn", s.recording_state|rec) }}{% endif %}</div>
+  <dl class="kv">
+    <div><dt>サービス・方式</dt><dd>{{ s.platform|svc }} · {{ s.mode|mode }}{% if s.manual_stop %}（手動停止）{% endif %}{% if s.ended_unconfirmed %}（終了未確認収束）{% endif %}</dd></div>
+    <div><dt>開始 / 終了</dt><dd class="num">{{ s.started_at|dt("%Y/%m/%d %H:%M:%S") }} — {{ s.ended_at|dt("%Y/%m/%d %H:%M:%S") if s.ended_at else "稼働中" }}</dd></div>
+    <div><dt>コメント収集</dt><dd>{{ s.comment_state|cmt }} · <a href="/comments?session_id={{ s.id }}">{{ s.comments|num }} 件を見る</a>（再接続 {{ s.comment_reconnects|num }} 回）</dd></div>
+    <div><dt>録画再接続 / 終了理由</dt><dd class="num">{{ s.recording_reconnects|num }} 回 · {{ s.end_reason or "—" }}</dd></div>
+    {% if s.auto_suppressed_at %}<div><dt>同一配信の自動録画</dt><dd>{{ ui.badge("warn", "手動停止により自動抑止中") }}</dd></div>{% endif %}
+    <div><dt>セッションID</dt><dd class="num">{{ s.id }}</dd></div>
+  </dl>
+</section>
+<section class="panel panel-flush" aria-labelledby="segments-title">
+  <div class="panel-head"><h2 id="segments-title">取得区間と3種字幕（{{ s.segments|length }}）</h2></div>
+  {% if s.segments %}
+  <div class="table-wrap" tabindex="0" role="region" aria-label="表（横にスクロールできます）"><table class="table">
+    <caption class="sr-only">取得した区間の確定状態と3種字幕</caption>
+    <thead><tr><th scope="col">区間 / ファイル</th><th scope="col">状態</th><th scope="col" class="right">録画時間 / サイズ</th><th scope="col">コメントSRT</th><th scope="col">音声SRT</th><th scope="col">統合ASS</th><th scope="col" class="right">字幕操作</th></tr></thead>
+    <tbody>
+      {% for p in s.segments %}
+      <tr>
+        <td><span class="num">s{{ p.segment_no }}</span><div class="sub">{{ p.path|fname }}</div></td>
+        <td>{% if p.state == "valid" %}{{ ui.badge("live", "確定済み") }}{% elif p.state == "pending" %}{{ ui.badge("idle", "取得中") }}{% else %}{{ ui.badge("warn", p.state) }}{% endif %}{% if p.raw_retained and p.state == "valid" %} {{ ui.badge("warn", "仮ファイル残存") }}{% endif %}<div class="sub">{{ p.sync_method or "—" }}（補正 {{ p.sync_offset_ms|num }} ms）</div></td>
+        <td class="right num nowrap"><div>{{ p.duration_ms|hms(ms=True) }}</div><div class="sub">{{ p.size_bytes|size }}</div></td>
+        <td>{{ p.srt_state|srt }}{% if p.srt_error %}<div class="sub">{{ p.srt_error }}</div>{% endif %}</td>
+        <td>{{ p.speech_state|sp }}{% if p.speech_error %}<div class="sub">{{ p.speech_error }}</div>{% endif %}</td>
+        <td>{{ p.ass_state|ass }}{% if p.ass_omitted_comments %}<div class="sub">省略 {{ p.ass_omitted_comments }} 件</div>{% endif %}{% if p.ass_error %}<div class="sub">{{ p.ass_error }}</div>{% endif %}</td>
+        <td class="right nowrap">
+          {% if p.state == "valid" and not s.active %}
+          <span class="actions actions-end">
+            <button type="button" class="btn btn-sm" data-regen-comment="{{ p.id }}" data-offset="{{ p.sync_offset_ms or 0 }}">SRT再生成</button>
+            <button type="button" class="btn btn-sm" data-regen-speech="{{ p.id }}"{{ ' disabled' if p.speech_state in ('pending', 'running') }}>音声再生成</button>
+            <button type="button" class="btn btn-sm" data-regen-ass="{{ p.id }}">ASS再生成</button>
+          </span>
+          {% else %}—{% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody></table></div>
+  {% else %}<div class="empty"><p>確定した区間はまだありません。</p></div>{% endif %}
+</section>
+{% if s.gaps %}
+<section class="panel panel-flush" aria-labelledby="gaps-title">
+  <div class="panel-head"><h2 id="gaps-title">欠損・中断記録（{{ s.gaps|length }}）</h2></div>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="表（横にスクロールできます）"><table class="table">
+    <caption class="sr-only">録画およびコメント収集の欠損・中断記録</caption>
+    <thead><tr><th scope="col">種別</th><th scope="col">区分</th><th scope="col">開始 — 終了</th><th scope="col">理由</th></tr></thead>
+    <tbody>
+      {% for g in s.gaps %}
+      <tr>
+        <td>{{ "録画" if g.job_kind == "recording" else "コメント" }}</td>
+        <td>{{ g.gap_kind }}</td>
+        <td class="num nowrap">{{ g.started_at|dt }} — {{ g.ended_at|dt }}</td>
+        <td>{{ g.reason }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table></div>
+</section>
+{% endif %}

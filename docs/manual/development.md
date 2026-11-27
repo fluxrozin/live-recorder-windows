@@ -1,0 +1,50 @@
+# LiveRecorder 開発・ビルド・検証ガイド
+
+## 1. 開発環境セットアップ（Windows 11 x64）
+
+- Python 3.12.16（`.python-version`）、`uv`、`uv.lock`（音声・CUDA 依存含む）
+- FFmpeg / ffprobe（HTTPS プロトコル対応、PATH または `config.toml` の `paths.ffmpeg_bin`）
+- MSVC x64（Visual Studio Build Tools）、Qt 6（Core / Gui / Widgets / Network）、CMake 3.24+、Ninja
+
+```powershell
+uv sync --locked
+uv lock --check --offline
+```
+
+## 2. 共通アイコン資産の再生成・検証
+
+共通パレット（`assets/icons/palette.json`）から Web SVG（8 種）・高 DPI PNG（12 サイズ×7 種＝84 枚）・マルチサイズ ICO（11 サイズ×6 種）を標準ライブラリのみで生成・検証します。
+
+```powershell
+uv run --locked python scripts/generate_icons.py
+uv run --locked python scripts/generate_icons.py --check-only
+```
+
+## 3. Qt 6 トレイクライアントのビルドと自己疎通
+
+```powershell
+.\windows\client\build.ps1
+# 既定出力先: windows\client\build\run\LiveRecorder.exe（windeployqt 配置済み）
+
+# 非破壊の自己疎通（5状態ICO読込・CLI status 応答確認・tray.log 非書込）
+.\windows\client\build\run\LiveRecorder.exe --project-root (Get-Location).Path --self-test
+# 通常実行時は <state_dir>\logs\tray.log（1 MiB ローテーション）へ出力し、--cli <path> またはビルド元 .venv の live-recorder.exe を使用
+```
+
+## 4. ローカル自動テスト・静的検査・WCAG 検査
+
+通常 `pytest` は `pyproject.toml` により `live` / `hardware` マーカーを既定除外し、外部通信・通常データへのアクセスを拒否します。環境変数の書式見本はリポジトリ直下の `.env.example`（秘密の実値なし）を参照してください。
+
+```powershell
+uv run --locked pytest -n auto -m "not serial and not live and not hardware"
+uv run --locked pytest -n 0 -m "serial and not live and not hardware"
+uv run --locked ruff check src tests
+uv lock --check --offline
+```
+
+- 分離不能資源を使う試験には `@pytest.mark.serial` を付与しています。
+- 実ブラウザ（Microsoft Edge / Chrome）＋ `tests/assets/axe-core/axe.min.js`（4.14.1, MPL-2.0）で全 8 画面＋下位ビューの WCAG 2.2 AA・狭幅（1440〜320px）・操作回帰を検証します。
+
+## 5. 実配信・実音声・GPU・モデル取得・実サインイン試験
+
+開発時の実接続・実素材・OS 実登録試験は `docs/verification.md` の条件付き事前試験許可に従い、専用試験ルート（`scripts/prepare_dedicated.py`）で通常データ・秘密・外部予算を分離したうえで実施します。秘密（`.env`）・実 DB・実媒体・生ログ・`windows/client/build/`・`.local-checks/` は Git へ含めません。

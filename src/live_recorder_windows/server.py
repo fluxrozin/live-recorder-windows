@@ -1,0 +1,371 @@
+import asyncio
+import logging
+import os
+import re
+import secrets
+import shutil
+import threading
+import time
+from datetime import UTC, datetime
+from uuid import uuid4
+
+import uvicorn
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse, JSONResponse
+from sqlalchemy import func, select
+
+from . import __version__, web
+from .database import open_database, sessions
+from .files import write_new
+from .logs import configure_file_logging
+from .maintenance import (
+    StorageReconciler,
+    compute_code_revision,
+    read_maintenance_request,
+    run_retention_sweep,
+)
+from .media import MediaTools
+from .models import ModelManager
+from .monitor import MonitorScheduler, make_probe_fn
+from .recorder import Events, Recorder, Rejected
+from .recovery import save_last_good
+from .runtime import Target, bound_socket, exclusive, json_bytes, process_creation_time, read_json
+from .secrets_env import Secrets
+from .subtitles import SubtitlePipeline
+
+logger = logging.getLogger("live_recorder_windows")
+
+MAX_BODY = 1024 * 1024
+MUTATIONS = [
+    ("POST", re.compile(r"/api/v1/sessions/instant")),
+    ("POST", re.compile(r"/api/v1/sessions/[0-9a-f]{32}/stop")),
+    ("DELETE", re.compile(r"/api/v1/sessions/[0-9a-f]{32}")),
+    ("POST", re.compile(r"/api/v1/storage/reconcile")),
+    ("POST", re.compile(r"/api/v1/storage/reconcile/cancel")),
+    ("POST", re.compile(r"/api/v1/maintenance/backup")),
+    ("POST", re.compile(r"/api/v1/maintenance/restore/inspect")),
+    ("POST", re.compile(r"/api/v1/maintenance/restore/stage")),
+    ("POST", re.compile(r"/api/v1/maintenance/restart/stage")),
+    ("PUT", re.compile(r"/api/v1/settings/protection")),
+    ("POST", re.compile(r"/api/v1/streamers")),
+    ("PATCH", re.compile(r"/api/v1/streamers/[1-9][0-9]{0,9}")),
+    ("DELETE", re.compile(r"/api/v1/streamers/[1-9][0-9]{0,9}")),
+    ("PUT", re.compile(r"/api/v1/streamers/order")),
+    ("PUT", re.compile(r"/api/v1/streamers/order-mode")),
+    ("POST", re.compile(r"/api/v1/streamers/[1-9][0-9]{0,9}/check")),
+    ("POST", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,64}/comment-srt")),
+    ("POST", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,64}/speech")),
+    ("POST", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,64}/ass")),
+    ("POST", re.compile(r"/api/v1/speech/retry-failed")),
+    ("POST", re.compile(r"/api/v1/models/[a-z0-9-]{2,40}/download")),
+    ("PUT", re.compile(r"/api/v1/settings")),
+    ("PUT", re.compile(r"/api/v1/credentials/[a-z_]{1,40}")),
+    ("DELETE", re.compile(r"/api/v1/credentials/[a-z_]{1,40}")),
+]
+ERROR_CODES = {
+    400: "BAD_REQUEST", 403: "FORBIDDEN", 404: "NOT_FOUND", 405: "METHOD_NOT_ALLOWED",
+    409: "CONFLICT", 413: "PAYLOAD_TOO_LARGE", 415: "UNSUPPORTED_MEDIA_TYPE",
+    422: "VALIDATION_ERROR", 503: "UNAVAILABLE",
+}
+
+
+def error_body(status: int, message: str, fields: dict | None = None) -> dict:
+    body = {"code": ERROR_CODES.get(status, "ERROR"), "message": message}
+    if fields:
+        body["fields"] = fields
+    return {"error": body}
+
+
+class Service:
+    def __init__(
+        self, target, settings, engine, recording_ready, recording_root, *,
+        data_dir=None, state_dir=None, allow_external: bool | None = None, probe_fn=None,
+    ):
+        self.target = target
+        self.settings = settings
+        self.effective = settings  # ライブ反映できる設定は同じ辞書へ反映し、再起動が必要な値は旧値のまま残す
+        self.engine = engine
+        self.recording_ready = recording_ready
+        self.allow_external = (not target.dedicated) if allow_external is None else allow_external
+        default_data, default_state, _ = target.directories(settings)
+        self.data_dir = data_dir or default_data
+        self.state_dir = state_dir or default_state
+        self.log_file = configure_file_logging(self.state_dir, settings)
+        self.instance_id = str(uuid4())
+        self.stopping = False
+        self.started = time.monotonic()
+        self.last_heartbeat = self.started
+        self.csrf = secrets.token_urlsafe(32)
+        self.secrets = Secrets(target.root)
+        self.events = Events()
+        self.models = ModelManager(self.data_dir, settings, self.secrets, self.events, allow_download=self.allow_external)
+        self.subtitles = SubtitlePipeline(engine, settings, self.models, self.events)
+        self._tiktok_http = None
+        if self.allow_external and probe_fn is None:
+            import httpx
+
+            self._tiktok_http = httpx.Client(trust_env=False, follow_redirects=False)
+        self.recorder = Recorder(
+            target, settings, engine, recording_root, self.secrets, self.events,
+            on_converged=self.subtitles.enqueue_session, allow_external=self.allow_external,
+            tiktok_http_client=self._tiktok_http,
+        )
+        self.recorder.ready_media = recording_ready
+        self.reconciler = StorageReconciler(engine, settings, recording_root, self.instance_id, self.recorder, self.events)
+        self.code_revision = compute_code_revision()
+        self.started_at_utc = datetime.now(UTC).isoformat()
+        self.interrupted = self.recorder.recover_interrupted()
+        effective_probe = probe_fn if probe_fn is not None else (
+            make_probe_fn(target, settings, self.secrets, tiktok_http_client=self._tiktok_http) if self.allow_external else None
+        )
+        self.monitor = MonitorScheduler(settings, engine, self.recorder, self.events, probe_fn=effective_probe)
+        self._maint_stop = threading.Event()
+        self._maint_thread: threading.Thread | None = None
+        self.last_retention: dict | None = None
+        self.tools, self.tools_error = None, None
+        try:
+            self.tools = MediaTools.resolve(settings["paths"]["ffmpeg_bin"])
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.tools_error = str(exc)
+        port = settings["server"]["web_port"]
+        self.origin_for = {f"{host}:{port}": f"http://{host}:{port}" for host in ("127.0.0.1", "localhost")}
+        self.app = FastAPI(
+            title="LiveRecorder API", version=__version__,
+            docs_url=None, redoc_url=None, swagger_ui_oauth2_redirect_url=None,
+        )
+        self.app.middleware("http")(self.security)
+        self.app.add_exception_handler(Rejected, self.rejected)
+        self.app.add_api_route("/api/v1/health", self.health)
+        self.app.add_api_route("/docs", self.swagger_docs, methods=["GET"], include_in_schema=False)
+        self.web = web.install(self)
+        logger.info("service initialized instance_id=%s port=%s media_ready=%s", self.instance_id, port, recording_ready)
+
+    def swagger_docs(self):
+        v = self.web.asset_v
+        html = (
+            "<!doctype html><html lang='ja'><head><meta charset='utf-8'>"
+            "<title>LiveRecorder API Docs</title>"
+            f"<link rel='icon' type='image/svg+xml' href='/static/icons/favicon-monitoring.svg?v={v}'>"
+            f"<link rel='stylesheet' href='/static/vendor/swagger-ui/swagger-ui.css?v={v}'>"
+            "</head><body><div id='swagger-ui'></div>"
+            f"<script src='/static/vendor/swagger-ui/swagger-ui-bundle.js?v={v}' defer></script>"
+            f"<script src='/static/vendor/swagger-ui/swagger-init.js?v={v}' defer></script>"
+            "</body></html>"
+        )
+        return HTMLResponse(html)
+
+    def _maintenance_loop(self) -> None:
+        interval = max(1, int(self.settings["maintenance"]["disk_check_interval_seconds"]))
+        while not self._maint_stop.wait(interval):
+            try:
+                rec_dir = self.recorder.recording
+                if rec_dir.is_dir():
+                    free_gib = shutil.disk_usage(rec_dir).free / (1024**3)
+                    min_gib = float(self.settings["storage"]["min_free_gib"])
+                    if free_gib < min_gib:
+                        logger.warning("disk free below min_free_gib free=%.2f min=%.2f", free_gib, min_gib)
+                self.last_retention = run_retention_sweep(
+                    self.engine, self.target.control, self.settings,
+                    active_session_ids=set(self.recorder.active),
+                )
+                if self.last_retention.get("deleted", 0) > 0:
+                    self.events.notify("history", "dashboard", "system")
+            except Exception as exc:
+                logger.warning("maintenance loop error: %s", exc)
+
+    async def rejected(self, request: Request, exc: Rejected):
+        if request.url.path.startswith("/api/"):
+            return JSONResponse(error_body(exc.status, exc.message, exc.extra.get("fields")), status_code=exc.status)
+        return self.web.error_page(exc.status, exc.message)
+
+    async def security(self, request: Request, call_next):
+        hosts = request.headers.getlist("host")
+        origins = request.headers.getlist("origin")
+        allowed = self.origin_for.get(hosts[0]) if len(hosts) == 1 else None
+        if allowed is None or (origins and origins != [allowed]):
+            return JSONResponse(error_body(403, "許可されていない接続元です"), status_code=403)
+        if request.method not in {"GET", "HEAD"}:
+            if not any(request.method == method and pattern.fullmatch(request.url.path) for method, pattern in MUTATIONS):
+                return JSONResponse(error_body(405, "この操作は公開されていません"), status_code=405)
+            try:
+                self.web.authorize(request)
+                length = request.headers.get("content-length", "0")
+                if not length.isascii() or not length.isdecimal() or int(length) > MAX_BODY:
+                    raise Rejected(413, "本文が大きすぎます")
+            except Rejected as exc:
+                return JSONResponse(error_body(exc.status, exc.message), status_code=exc.status)
+        response = await call_next(request)
+        static = request.url.path.startswith("/static/")
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable" if static else "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        if request.url.path == "/docs":
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+                "frame-ancestors 'none'; form-action 'self'; base-uri 'none'"
+            )
+        else:
+            response.headers["Content-Security-Policy"] = "default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'"
+        return response
+
+    def health(self):
+        count = None
+        try:
+            with self.engine.connect() as connection:
+                count = connection.scalar(select(func.count()).select_from(sessions).where(sessions.c.recording_state == "active"))
+        except Exception:
+            pass
+        ready = count is not None and not self.stopping
+        if not ready:
+            count = None
+        recording_ok = self.recorder.availability()[0]
+        maint_req = read_maintenance_request(self.target)
+        maint_kind = maint_req.get("kind") if isinstance(maint_req, dict) else None
+        hb_age = max(0.0, time.monotonic() - self.last_heartbeat)
+        rt = self.settings["runtime"]
+        if hb_age >= float(rt["heartbeat_unhealthy_seconds"]):
+            hb_state = "unhealthy"
+        elif hb_age >= float(rt["heartbeat_stale_seconds"]):
+            hb_state = "stale"
+        else:
+            hb_state = "ok"
+        return JSONResponse({
+            "instance_id": self.instance_id, "project_root": str(self.target.root),
+            "checked_at": datetime.now(UTC).isoformat(), "alive": True, "ready": ready,
+            "stopping": self.stopping, "recording_active": None if count is None else count > 0,
+            "recording_count": count,
+            "processing_active": bool(self.recorder.totals().get("speech_running", 0) > 0),
+            "maintenance_pending": maint_kind is not None,
+            "maintenance_kind": maint_kind,
+            "heartbeat_state": hb_state,
+            "features": {"media_root_ready": self.recording_ready, "recording": "ready" if recording_ok else "held", "external": "held"},
+        }, status_code=200 if ready else 503)
+
+    async def serve(self, sock):
+        self.events.loop = asyncio.get_running_loop()
+        config = uvicorn.Config(
+            self.app, lifespan="off", access_log=False, log_config=None,
+            timeout_graceful_shutdown=self.settings["runtime"]["shutdown_timeout_seconds"],
+        )
+        server = uvicorn.Server(config)
+        self.recorder.start_ticker()
+        self.subtitles.start()
+        self.monitor.start()
+        self._maint_thread = threading.Thread(target=self._maintenance_loop, name="maintenance", daemon=True)
+        self._maint_thread.start()
+
+        async def watch_stop():
+            hb_interval = max(0.5, float(self.settings["runtime"]["heartbeat_interval_seconds"]))
+            next_hb = time.monotonic()
+            while not server.should_exit:
+                now_m = time.monotonic()
+                if now_m >= next_hb:
+                    self.last_heartbeat = now_m
+                    next_hb = now_m + hb_interval
+                if server.started and sock.fileno() == -1:
+                    logger.error("listening socket unexpectedly closed; initiating shutdown instance_id=%s", self.instance_id)
+                    self.stopping = True
+                    server.should_exit = True
+                    break
+                if self.target.stop_file.exists():
+                    request = read_json(self.target.stop_file)
+                    if request.get("instance_id") == self.instance_id:
+                        self.stopping = True
+                        logger.info("graceful stop requested instance_id=%s", self.instance_id)
+                        self._maint_stop.set()
+                        self.reconciler.cancel()
+                        await asyncio.to_thread(self.monitor.stop)
+                        await asyncio.to_thread(self.recorder.shutdown)
+                        await asyncio.to_thread(self.subtitles.stop)
+                        server.should_exit = True
+                await asyncio.sleep(0.1)
+
+        async with asyncio.TaskGroup() as tasks:
+            watcher = tasks.create_task(watch_stop())
+            try:
+                await server.serve(sockets=[sock])
+            finally:
+                watcher.cancel()
+                self.stopping = True
+                self._maint_stop.set()
+                self.reconciler.cancel()
+                self.monitor.stop()
+                self.recorder.shutdown()
+                self.subtitles.stop()
+
+
+def start(target: Target, *, auto_restart: bool = False):
+    target.initialize()
+    target.check_owner(allow_pending_restore=False)
+    with exclusive(target.run_lock, create=True):
+        if target.has_pending_restore() or target.recovery_marker.exists():
+            raise ValueError("未完了の復旧または復元記録があるため起動できません")
+        if auto_restart:
+            if read_maintenance_request(target) is not None:
+                raise ValueError("保守要求が保留中のため自動再起動を抑止しました")
+            if target.stop_file.exists():
+                raise ValueError("停止要求が残っているため自動再起動を抑止しました")
+            if target.endpoint.exists():
+                stale = read_json(target.endpoint)
+                stale_id = stale.get("instance_id")
+                if stale.get("project_root") != str(target.root) or not stale_id:
+                    raise ValueError("残存実行情報の所有が一致しないため自動再起動できません")
+                if target.stop_intent_file.is_file() and read_json(target.stop_intent_file).get("instance_id") == stale_id:
+                    raise ValueError("正常停止後のため自動再起動を抑止しました")
+                target.endpoint.unlink()
+            elif target.stop_intent_file.is_file():
+                raise ValueError("正常停止が記録されているため自動再起動を抑止しました")
+        elif target.endpoint.exists() or target.stop_file.exists():
+            raise ValueError("前回の停止が確認できません。限定復旧で確認してください")
+        raw, settings = target.load()
+        data, state, recording = target.directories(settings)
+        with bound_socket(settings["server"]["web_port"]) as sock:
+            for directory in (data, state):
+                expected = {"project_root": str(target.root), "path": str(directory)}
+                marker = directory / ".live-recorder-owner.json"
+                if directory.exists():
+                    if read_json(marker) != expected:
+                        raise ValueError("データまたは状態ディレクトリの所有を確認できません")
+                else:
+                    directory.mkdir(parents=True)
+                    write_new(marker, json_bytes(expected))
+            engine = open_database(data / "live-recorder.sqlite3", settings["database"]["busy_timeout_ms"])
+            service = None
+            try:
+                save_last_good(target, raw)
+                target.stop_intent_file.unlink(missing_ok=True)
+                req = read_maintenance_request(target)
+                if req and req.get("kind") == "restart":
+                    target.maint_request_file.unlink(missing_ok=True)
+                service = Service(
+                    target, settings, engine, target.media_ready(settings, recording), recording,
+                    data_dir=data, state_dir=state,
+                )
+                pid = os.getpid()
+                write_new(target.endpoint, json_bytes({
+                    "project_root": str(target.root), "instance_id": service.instance_id,
+                    "pid": pid, "pid_created_at": process_creation_time(pid),
+                    "code_revision": service.code_revision, "started_at": service.started_at_utc,
+                    "settings": settings,
+                }))
+                try:
+                    # Windows の ProactorEventLoop は AcceptEx の一時 OSError で listen ソケットを
+                    # sock.close() してしまいプロセスだけ残る既知挙動があるため SelectorEventLoop を使う。
+                    asyncio.run(service.serve(sock), loop_factory=asyncio.SelectorEventLoop)
+                except BaseException:
+                    logger.exception("backend serve exited with error instance_id=%s", service.instance_id)
+                    raise
+            finally:
+                engine.dispose()
+                if service is not None:
+                    try:
+                        if target.stop_file.exists() and read_json(target.stop_file) == {"instance_id": service.instance_id}:
+                            target.stop_file.unlink()
+                    except (OSError, ValueError):
+                        pass
+                    try:
+                        if target.endpoint.exists() and read_json(target.endpoint).get("instance_id") == service.instance_id:
+                            target.endpoint.unlink()
+                    except (OSError, ValueError):
+                        pass

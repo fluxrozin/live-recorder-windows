@@ -1,0 +1,540 @@
+"""自動・インスタント録画の共通サービス（UI・API・監視が同じ業務処理を呼ぶ）と変更通知。"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import shutil
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from uuid import uuid4
+
+import sqlalchemy as sa
+
+from .capture import Broadcast, Comment, run_capture
+from .database import broadcasts, collection_gaps, comments, segments, sessions, streamers
+from .logs import redact
+from .retry_budget import record_gap, suppress_broadcast_auto
+from .streamers import StreamerError, canonical_watch_url, ensure_unregistered_streamer, parse_instant_url
+
+logger = logging.getLogger("live_recorder_windows")
+
+INSTANT_SECONDS = 24 * 3600
+REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{8,64}", re.ASCII)
+SERVICE_LABEL = {"twitcasting": "ツイキャス", "tiktok": "TikTok", "fixture": "ローカル試験入力"}
+MODE_LABEL = {"instant": "インスタント", "auto": "自動"}
+
+
+class Rejected(Exception):
+    def __init__(self, status: int, message: str, **extra):
+        super().__init__(message)
+        self.status, self.message, self.extra = status, message, extra
+
+
+class Events:
+    """変更領域の通知（状態確定後に呼ぶ）。購読者数・キューに上限を持ち、溢れたら再同期を促す。"""
+
+    MAX_SUBSCRIBERS = 16
+
+    def __init__(self):
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.subscribers: set[asyncio.Queue] = set()
+
+    def notify(self, *regions: str) -> None:
+        loop = self.loop
+        if loop is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(self._publish, regions)
+
+    def _publish(self, regions) -> None:
+        for queue in list(self.subscribers):
+            if queue.full():
+                while not queue.empty():
+                    queue.get_nowait()
+                regions = ("*",)
+            queue.put_nowait(regions)
+
+    def subscribe(self) -> asyncio.Queue:
+        if len(self.subscribers) >= self.MAX_SUBSCRIBERS:
+            raise Rejected(503, "通知購読の上限に達しています")
+        queue = asyncio.Queue(maxsize=32)
+        self.subscribers.add(queue)
+        return queue
+
+    def unsubscribe(self, queue: asyncio.Queue) -> None:
+        self.subscribers.discard(queue)
+
+
+@dataclass
+class Active:
+    id: str
+    platform: str
+    account: str
+    mode: str
+    started: datetime
+    stop: threading.Event
+    broadcast_id: int | None = None
+    streamer_id: int | None = None
+    external_id: str | None = None
+    thread: threading.Thread | None = None
+    stopping: bool = False
+    manual_stop: bool = False
+    end_reason: str | None = None
+    ended_unconfirmed: bool = False
+    orphan_candidate: bool = False
+    initial_broadcast: Broadcast | None = None
+
+
+class Recorder:
+    def __init__(
+        self, target, settings, engine, recording: Path, secrets, events: Events, *,
+        on_converged=None, allow_external: bool = False, tiktok_http_client=None,
+    ):
+        self.target, self.settings, self.engine = target, settings, engine
+        self.recording, self.secrets, self.events = recording, secrets, events
+        self.on_converged = on_converged
+        self.allow_external = allow_external
+        self.tiktok_http_client = tiktok_http_client
+        self.active: dict[str, Active] = {}
+        self.requests: dict[str, dict] = {}
+        self.failures: deque[dict] = deque(maxlen=20)
+        self.lock = threading.Lock()
+        self.ready_media = False
+        self.ticker_stop = threading.Event()
+
+    # ------------------------------------------------------------ 起動・終了
+    def recover_interrupted(self) -> int:
+        """前回の取得中断を確定せず保留に収束させる（媒体の仮ファイルは削除しない）。"""
+        now_iso = datetime.now(UTC).isoformat()
+        with self.engine.begin() as connection:
+            interrupted_ids = connection.scalars(sa.select(sessions.c.id).where(sessions.c.ended_at.is_(None))).all()
+            result = connection.execute(sessions.update().where(sessions.c.ended_at.is_(None)).values(
+                ended_at=now_iso, recording_state="held", comment_state="failed", end_reason="interrupted",
+            ))
+            if interrupted_ids:
+                connection.execute(segments.update().where(
+                    segments.c.session_id.in_(interrupted_ids), segments.c.state == "pending",
+                ).values(state="held", wall_ended_at=now_iso))
+        return result.rowcount
+
+    def start_ticker(self) -> None:
+        threading.Thread(target=self._tick, name="metrics", daemon=True).start()
+
+    def _tick(self) -> None:
+        last = None
+        registered = set()
+        interval = self.settings["web"]["refresh_fast_ms"] / 1000
+        while not self.ticker_stop.wait(interval):
+            if not self.active:
+                last, registered = None, set()
+                continue
+            try:
+                rows = self.active_rows()
+            except sa.exc.SQLAlchemyError:
+                continue
+            current = [(row["id"], row["size_bytes"], row["comments"]) for row in rows]
+            now_registered = {row["id"] for row in rows if row["registered"]}
+            if now_registered != registered:
+                registered = now_registered
+                self.events.notify("sessions", "dashboard")
+            elif current != last:
+                self.events.notify("metrics")
+            last = current
+
+    def shutdown(self, timeout: float | None = None) -> None:
+        self.ticker_stop.set()
+        with self.lock:
+            items = list(self.active.values())
+        for item in items:
+            item.stopping = True
+            item.end_reason = item.end_reason or "shutdown"
+            item.stop.set()
+        if timeout is None:
+            runtime_cfg = self.settings["runtime"]
+            timeout = min(
+                float(runtime_cfg["recording_shutdown_timeout_seconds"]),
+                float(runtime_cfg["force_stop_boundary_seconds"]),
+            )
+        deadline = time.monotonic() + max(0.0, timeout)
+        for item in items:
+            if item.thread and item.thread.is_alive():
+                item.thread.join(max(0.0, deadline - time.monotonic()))
+
+    # ------------------------------------------------------------ 開始（共通経路）
+    def availability(self) -> tuple[bool, str]:
+        if self.settings["runtime"]["disable_scheduler"]:
+            return False, "保守モード（disable_scheduler）のため新規開始を抑止しています"
+        if not self.ready_media:
+            return False, "録画先の保護条件が未確認のため録画を開始できません"
+        return True, ""
+
+    def find_active_for_account(self, platform: str, account: str) -> Active | None:
+        with self.lock:
+            for item in self.active.values():
+                if item.platform == platform and item.account == account:
+                    return item
+        return None
+
+    def start_instant(self, url: str, request_id: str) -> dict:
+        if not isinstance(url, str) or not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id):
+            raise Rejected(422, "URLまたは要求IDが不正です")
+        try:
+            platform, account, canonical = parse_instant_url(url, dedicated=self.target.dedicated)
+        except StreamerError as exc:
+            raise Rejected(exc.status, exc.message) from None
+
+        with self.lock:
+            if request_id in self.requests:
+                return self.requests[request_id]
+            ok, reason = self.availability()
+            if not ok:
+                raise Rejected(409, reason)
+            if len(self.active) >= self.settings["recording"]["max_concurrent_recordings"]:
+                raise Rejected(409, "同時録画上限に達しています")
+            # 同一アカウントの取得予約・稼働・停止収束中の並列取得を禁止（要求§6.1.1）
+            for existing in self.active.values():
+                if existing.platform == platform and existing.account == account:
+                    if existing.stopping:
+                        raise Rejected(409, "対象の停止収束が完了するまで新規開始できません", session_id=existing.id)
+                    raise Rejected(409, "この配信はすでに録画中です", session_id=existing.id)
+            if platform == "twitcasting":
+                self._require_twitcasting()
+                runner = self._run_twitcasting
+            elif platform == "tiktok":
+                runner = self._run_tiktok
+            else:
+                runner = self._run_fixture
+
+            sid = ensure_unregistered_streamer(self.engine, platform, account) if platform in {"tiktok", "twitcasting"} else None
+            item = Active(uuid4().hex, platform, account, "instant", datetime.now(UTC), threading.Event(), streamer_id=sid)
+            item.thread = threading.Thread(target=self._guard, args=(item, runner, canonical), name="capture-" + item.id[:8])
+            self.active[item.id] = item
+            result = {"session_id": item.id, "state": "accepted", "platform": platform, "mode": "instant"}
+            self.requests[request_id] = result
+            if len(self.requests) > 64:
+                self.requests.pop(next(iter(self.requests)))
+            item.thread.start()
+        self.events.notify("sessions", "dashboard")
+        return result
+
+    def start_auto(self, broadcast: Broadcast, streamer_id: int) -> dict | None:
+        """監視検知からの自動録画開始（インスタントと同じ共通予約・排他経路）。"""
+        with self.lock:
+            ok, reason = self.availability()
+            if not ok:
+                logger.warning("auto recording skipped platform=%s account=%s reason=%s", broadcast.platform, broadcast.account, reason)
+                return None
+            if len(self.active) >= self.settings["recording"]["max_concurrent_recordings"]:
+                logger.warning("auto recording skipped platform=%s account=%s reason=max_concurrent_recordings", broadcast.platform, broadcast.account)
+                return None
+            for existing in self.active.values():
+                if existing.platform == broadcast.platform and existing.account == broadcast.account:
+                    return None
+            if broadcast.platform == "twitcasting":
+                try:
+                    self._require_twitcasting()
+                except Rejected as exc:
+                    logger.warning("auto recording skipped platform=twitcasting account=%s reason=%s", broadcast.account, exc.message)
+                    return None
+                runner = self._run_twitcasting
+            elif broadcast.platform == "tiktok":
+                runner = self._run_tiktok
+            else:
+                return None
+            url = canonical_watch_url(broadcast.platform, broadcast.account)
+            item = Active(
+                uuid4().hex, broadcast.platform, broadcast.account, "auto",
+                datetime.now(UTC), threading.Event(), streamer_id=streamer_id,
+                external_id=broadcast.external_id, initial_broadcast=broadcast,
+            )
+            item.thread = threading.Thread(target=self._guard, args=(item, runner, url), name="capture-" + item.id[:8])
+            self.active[item.id] = item
+            item.thread.start()
+        self.events.notify("sessions", "dashboard", "streamers")
+        return {"session_id": item.id, "state": "accepted", "platform": broadcast.platform, "mode": "auto"}
+
+    def _require_twitcasting(self) -> None:
+        names = self.settings["credentials"]
+        if not (self.secrets.get(names["twitcasting_client_id_env"]) and self.secrets.get(names["twitcasting_client_secret_env"])):
+            raise Rejected(409, "ツイキャスの認証情報が未設定です（設定の詳細設定で登録し、再起動してください）")
+
+    def _guard(self, item: Active, runner, url: str) -> None:
+        error = None
+        try:
+            runner(item, url)
+        except Exception as exc:
+            error = str(exc) or type(exc).__name__
+        finally:
+            with self.lock:
+                self.active.pop(item.id, None)
+            # 停止理由・手動停止フラグ・配信単位自動抑止の永続化を確実にする
+            with self.engine.begin() as connection:
+                row = connection.execute(
+                    sa.select(sessions.c.id, sessions.c.broadcast_id, sessions.c.ended_at).where(sessions.c.id == item.id)
+                ).first()
+                if row is not None:
+                    reason = item.end_reason or ("manual_stop" if item.manual_stop else ("failed" if error else "completed"))
+                    connection.execute(sessions.update().where(sessions.c.id == item.id).values(
+                        end_reason=reason, manual_stop=item.manual_stop, ended_unconfirmed=item.ended_unconfirmed,
+                    ))
+                    if item.manual_stop:
+                        suppress_broadcast_auto(self.engine, row.broadcast_id, "manual_stop")
+                    # 配信者の最終録画日時を更新
+                    bid = row.broadcast_id
+                    sid = connection.scalar(sa.select(broadcasts.c.streamer_id).where(broadcasts.c.id == bid))
+                    if sid is not None:
+                        connection.execute(streamers.update().where(streamers.c.id == sid).values(
+                            last_recorded_at=datetime.now(UTC).isoformat(),
+                        ))
+            if item.manual_stop:
+                try:
+                    record_gap(self.engine, session_id=item.id, job_kind="recording", gap_kind="manual_stop", reason="manual_stop")
+                    record_gap(self.engine, session_id=item.id, job_kind="comment", gap_kind="manual_stop", reason="manual_stop")
+                except sa.exc.SQLAlchemyError:
+                    pass
+            if error:
+                logger.warning(
+                    "capture failed platform=%s account=%s mode=%s reason=%s",
+                    item.platform, item.account, item.mode, redact(error)[:200],
+                )
+                self.failures.appendleft({
+                    "at": datetime.now(UTC), "platform": item.platform, "account": item.account, "reason": error[:200],
+                })
+            self.events.notify("sessions", "dashboard", "history", "system", "streamers", "speech")
+
+    def _run_fixture(self, item: Active, url: str) -> None:
+        broadcast = Broadcast("fixture", "loopback", uuid4().hex, "ローカル試験入力", streamer_id=item.streamer_id)
+        run_capture(
+            self.engine, self.settings, self.recording, broadcast, url, "best", INSTANT_SECONDS,
+            lambda save, deadline, stop: _fixture_comments(self.recording, save, deadline, stop),
+            item.stop, identifier=item.id, mode=item.mode,
+            on_converged=self.on_converged,
+            on_broadcast_ready=lambda bid: setattr(item, "broadcast_id", bid),
+        )
+
+    def _run_twitcasting(self, item: Active, url: str) -> None:
+        if not self.allow_external:
+            raise Rejected(409, "専用試験対象では外部通信が既定で抑止されています")
+        from .twitcasting import record_live
+
+        record_live(
+            self.target, self.settings, self.engine, self.recording, item.account, item.stop, item.id, item.mode,
+            (self.secrets.get(self.settings["credentials"]["twitcasting_client_id_env"]),
+             self.secrets.get(self.settings["credentials"]["twitcasting_client_secret_env"])),
+            INSTANT_SECONDS, streamer_id=item.streamer_id, on_converged=self.on_converged,
+            on_broadcast_ready=lambda bid: setattr(item, "broadcast_id", bid),
+        )
+
+    def _run_tiktok(self, item: Active, url: str) -> None:
+        if not self.allow_external:
+            raise Rejected(409, "専用試験対象では外部通信が既定で抑止されています")
+        from .tiktok import record_tiktok_live
+
+        api_key = self.secrets.get(self.settings["credentials"]["sign_api_key_env"])
+        record_tiktok_live(
+            self.target, self.settings, self.engine, self.recording, item.account, item.stop, item.id, item.mode,
+            api_key, INSTANT_SECONDS, streamer_id=item.streamer_id, on_converged=self.on_converged,
+            on_broadcast_ready=lambda bid: setattr(item, "broadcast_id", bid),
+            initial_broadcast=item.initial_broadcast, http_client=self.tiktok_http_client,
+        )
+
+    # ------------------------------------------------------------ 停止（手動／設定／監視）
+    def stop(self, session_id: str) -> dict:
+        """利用者による手動停止：現セッション確定終了＋同一外部配信の自動録画抑止を永続化。"""
+        with self.lock:
+            item = self.active.get(session_id)
+        if item is None:
+            with self.engine.connect() as connection:
+                row = connection.execute(sa.select(sessions.c.ended_at).where(sessions.c.id == session_id)).first()
+            if row is None:
+                raise Rejected(404, "対象のセッションが見つかりません")
+            return {"session_id": session_id, "state": "finished"}
+        item.stopping = True
+        item.manual_stop = True
+        item.end_reason = "manual_stop"
+        item.stop.set()
+        self.events.notify("sessions", "dashboard")
+        return {"session_id": session_id, "state": "stopping"}
+
+    def stop_internal(self, session_id: str, *, reason: str, unconfirmed: bool = False) -> bool:
+        """監視・設定変更・制限による内部停止（手動停止抑止は立てない）。"""
+        with self.lock:
+            item = self.active.get(session_id)
+        if item is None:
+            return False
+        item.stopping = True
+        item.end_reason = reason
+        item.ended_unconfirmed = unconfirmed
+        item.stop.set()
+        self.events.notify("sessions", "dashboard")
+        return True
+
+    def stop_auto_for_streamer(self, platform: str, account: str) -> bool:
+        """監視OFF／自動録画OFF時の自動セッションのみ確定終了（インスタント非干渉・手動停止抑止なし）。"""
+        with self.lock:
+            target = next(
+                (item for item in self.active.values()
+                 if item.platform == platform and item.account == account and item.mode == "auto"),
+                None,
+            )
+        if target is None:
+            return False
+        return self.stop_internal(target.id, reason="config_disabled")
+
+    # ------------------------------------------------------------ 読取
+    def active_rows(self) -> list[dict]:
+        with self.lock:
+            items = list(self.active.values())
+        rows = []
+        with self.engine.connect() as connection:
+            for item in items:
+                size = None
+                path = connection.scalar(
+                    sa.select(segments.c.temporary_path).where(segments.c.session_id == item.id)
+                    .order_by(segments.c.segment_no.desc()).limit(1)
+                )
+                if path:
+                    try:
+                        size = Path(path).stat().st_size
+                    except OSError:
+                        size = None
+                count = connection.scalar(sa.select(sa.func.count()).select_from(comments).where(comments.c.session_id == item.id))
+                rows.append({
+                    "id": item.id, "platform": item.platform, "account": item.account, "mode": item.mode,
+                    "started": item.started, "stopping": item.stopping, "size_bytes": size, "comments": count,
+                    "registered": path is not None,
+                })
+        return sorted(rows, key=lambda row: row["started"], reverse=True)
+
+    def history(
+        self, page: int, size: int, platform: str | None, mode: str | None,
+        *, account: str | None = None, state: str | None = None,
+        date_from: str | None = None, date_to: str | None = None,
+        date_from_utc: str | None = None, date_to_utc: str | None = None,
+    ) -> tuple[list[dict], int]:
+        seg_agg = (
+            sa.select(
+                segments.c.session_id,
+                sa.func.count(segments.c.id).label("segment_count"),
+                sa.func.sum(segments.c.duration_ms).label("duration_ms"),
+                sa.func.sum(segments.c.size_bytes).label("size_bytes"),
+                sa.func.max(segments.c.srt_state).label("srt_state"),
+                sa.func.max(segments.c.speech_state).label("speech_state"),
+                sa.func.max(segments.c.ass_state).label("ass_state"),
+                sa.func.max(segments.c.state).label("segment_state"),
+            ).group_by(segments.c.session_id).subquery()
+        )
+        gap_count = sa.select(sa.func.count()).select_from(collection_gaps).where(
+            collection_gaps.c.session_id == sessions.c.id, collection_gaps.c.gap_kind != "manual_stop",
+        ).scalar_subquery()
+        cmt_count = sa.select(sa.func.count()).select_from(comments).where(comments.c.session_id == sessions.c.id).scalar_subquery()
+        query = (
+            sa.select(
+                sessions.c.id, sessions.c.started_at, sessions.c.ended_at, sessions.c.recording_state,
+                sessions.c.comment_state, sessions.c.mode, sessions.c.end_reason, sessions.c.ended_unconfirmed,
+                broadcasts.c.platform, broadcasts.c.account, broadcasts.c.title,
+                seg_agg.c.segment_count, seg_agg.c.duration_ms, seg_agg.c.size_bytes,
+                seg_agg.c.srt_state, seg_agg.c.speech_state, seg_agg.c.ass_state, seg_agg.c.segment_state,
+                cmt_count.label("comments"), gap_count.label("gap_count"),
+            )
+            .select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id).outerjoin(seg_agg, seg_agg.c.session_id == sessions.c.id))
+            .where(sessions.c.ended_at.is_not(None))
+        )
+        count = sa.select(sa.func.count()).select_from(
+            sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
+        ).where(sessions.c.ended_at.is_not(None))
+        conditions = []
+        if platform:
+            conditions.append(broadcasts.c.platform == platform)
+        if mode:
+            conditions.append(sessions.c.mode == mode)
+        if account:
+            escaped = account.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            conditions.append(broadcasts.c.account.like(f"%{escaped}%", escape="\\"))
+        if state:
+            conditions.append(sessions.c.recording_state == state)
+        if date_from_utc:
+            conditions.append(sessions.c.started_at >= date_from_utc)
+        elif date_from:
+            conditions.append(sessions.c.started_at >= date_from)
+        if date_to_utc:
+            conditions.append(sessions.c.started_at < date_to_utc)
+        elif date_to:
+            conditions.append(sessions.c.started_at <= date_to + "T23:59:59+00:00")
+        for cond in conditions:
+            query, count = query.where(cond), count.where(cond)
+        with self.engine.connect() as connection:
+            total = connection.scalar(count) or 0
+            rows = connection.execute(query.order_by(sessions.c.started_at.desc(), sessions.c.id.desc()).limit(size).offset((page - 1) * size))
+            return [dict(row._mapping) for row in rows], total
+
+    def detail(self, session_id: str) -> dict | None:
+        with self.engine.connect() as connection:
+            row = connection.execute(sa.select(
+                sessions, broadcasts.c.platform, broadcasts.c.account, broadcasts.c.external_id,
+                broadcasts.c.room_id, broadcasts.c.title, broadcasts.c.auto_suppressed_at,
+            ).select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)).where(sessions.c.id == session_id)).first()
+            if row is None:
+                return None
+            parts = connection.execute(sa.select(segments).where(segments.c.session_id == session_id).order_by(segments.c.segment_no.asc())).all()
+            gaps = connection.execute(sa.select(collection_gaps).where(collection_gaps.c.session_id == session_id).order_by(collection_gaps.c.id.asc())).all()
+            total = connection.scalar(sa.select(sa.func.count()).select_from(comments).where(comments.c.session_id == session_id))
+        value = dict(row._mapping)
+        value["segments"] = [dict(part._mapping) for part in parts]
+        value["gaps"] = [dict(g._mapping) for g in gaps]
+        value["comments"] = total
+        value["active"] = session_id in self.active
+        value["stopping"] = bool(self.active.get(session_id) and self.active[session_id].stopping)
+        return value
+
+    def totals(self) -> dict:
+        with self.engine.connect() as connection:
+            used, srt = connection.execute(sa.select(
+                sa.func.coalesce(sa.func.sum(segments.c.size_bytes), 0), sa.func.count(segments.c.srt_path),
+            ).where(segments.c.state == "valid")).one()
+            sub_paths = connection.execute(
+                sa.select(segments.c.srt_path, segments.c.speech_path, segments.c.ass_path).where(segments.c.state == "valid")
+            ).all()
+            finished = connection.scalar(sa.select(sa.func.count()).select_from(sessions).where(sessions.c.ended_at.is_not(None)))
+            pending_srt = connection.scalar(sa.select(sa.func.count()).select_from(segments).where(segments.c.srt_state == "held"))
+            speech_counts = dict(connection.execute(
+                sa.select(segments.c.speech_state, sa.func.count()).where(segments.c.state == "valid").group_by(segments.c.speech_state)
+            ).all())
+        for row in sub_paths:
+            for path in row:
+                if path:
+                    try:
+                        used += Path(path).stat().st_size
+                    except OSError:
+                        pass
+        free = None
+        if self.recording.is_dir():
+            try:
+                free = shutil.disk_usage(self.recording).free
+            except OSError:
+                pass
+        return {
+            "managed_bytes": used, "free_bytes": free, "finished": finished, "srt": srt, "pending_srt": pending_srt,
+            "speech_pending": speech_counts.get("pending", 0),
+            "speech_running": speech_counts.get("running", 0),
+            "speech_failed": speech_counts.get("failed", 0) + speech_counts.get("blocked", 0),
+        }
+
+
+def _fixture_comments(recording_root: Path, save, deadline: float, stop: threading.Event) -> str:
+    """ローカル試験入力のコメント送信（外部通信なし）。媒体書込確認後に送信する。"""
+    while not stop.is_set() and time.monotonic() < deadline:
+        if any(p.stat().st_size > 0 for p in recording_root.rglob("*.recording.part")):
+            stop.wait(min(0.25, max(0.0, deadline - time.monotonic())))
+            break
+        stop.wait(0.1)
+    index = 1
+    while not stop.is_set() and time.monotonic() < deadline:
+        save([Comment(f"fixture-{index}", f"ローカル試験コメント {index}", "試験投稿者", datetime.now(UTC), author_id="tester", author_name="試験投稿者")])
+        index += 1
+        stop.wait(min(0.4, max(0.0, deadline - time.monotonic())))
+    return "complete"

@@ -1,0 +1,351 @@
+"""M5 日常利用（3種字幕・音声分離・モデル管理・全8画面・検索・並べ替え・秘密分離・M5/M6境界）の検証。"""
+
+from __future__ import annotations
+
+import subprocess
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from live_recorder_windows.comment_srt import format_comment_line, render_srt
+from live_recorder_windows.database import open_database, segments
+from live_recorder_windows.media import MediaTools
+from live_recorder_windows.runtime import Target, prepare_dedicated
+from live_recorder_windows.server import Service
+from live_recorder_windows.subtitles import parse_srt, render_ass
+
+
+def _make_sample_mp4(path: Path) -> None:
+    tools = MediaTools.resolve()
+    subprocess.run([
+        str(tools.ffmpeg), "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "testsrc=duration=3:size=640x360:rate=15",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(path),
+    ], check=True, timeout=30)
+
+
+def test_comment_srt_formatting_rules():
+    now = datetime(2026, 11, 27, 12, 0, 0, tzinfo=UTC)
+    Row = type("Row", (), {})
+
+    def mk(i, body, **kw):
+        r = Row()
+        r.id = i
+        r.body = body
+        r.posted_at = (now + timedelta(seconds=i)).isoformat()
+        r.received_at = r.posted_at
+        r.author = kw.get("author", "")
+        r.author_id = kw.get("author_id")
+        r.author_name = kw.get("author_name")
+        r.is_anonymous = kw.get("is_anonymous", False)
+        r.anonymous_number = kw.get("anonymous_number")
+        return r
+
+    r1 = mk(1, "こんにちは😊\r\n\r\n00:00:01,000 --> 00:00:02,000\x00", author_name="太郎", author_id="@taro")
+    r2 = mk(2, "匿名です", is_anonymous=True, anonymous_number=23, author_id="c:tw1")
+    r3 = mk(3, "番号なし匿名", is_anonymous=True)
+    r3b = mk(5, "番号なしIDあり", is_anonymous=True, author_id="c:tw2")
+    r4 = mk(4, "不明投稿者")
+    assert "(太郎 | @taro)" in format_comment_line(r1)
+    assert "@@" not in format_comment_line(r1)
+    assert "-->" not in format_comment_line(r1)
+    assert "😊" in format_comment_line(r1)
+    assert format_comment_line(r2) == "匿名です (匿名コメント#23 | @c:tw1)"
+    assert format_comment_line(r3) == "番号なし匿名 (匿名コメント)"
+    assert format_comment_line(r3b) == "番号なしIDあり (匿名コメント | @c:tw2)"
+    assert format_comment_line(r4) == "不明投稿者 (投稿者不明)"
+    srt_bytes = render_srt([r1, r2, r3, r4], now, 10_000, 4000, sync_offset_ms=500)
+    cues = parse_srt(Path(__file__)) if False else None  # noqa: F841
+    assert b"00:00:01,500 --> 00:00:05,500" in srt_bytes
+
+
+def test_ass_rendering_emoji_strip_and_lane_saturation():
+    ass_cfg = {
+        "speech_gap_threshold_seconds": 0.4,
+        "speech_seconds_per_character": 0.4,
+        "speech_min_duration_seconds": 2.5,
+        "speech_max_duration_seconds": 10.0,
+        "font_name": "Noto Sans JP",
+        "speech_font_size": 42,
+        "comment_font_size": 28,
+        "outline_width": 2,
+        "shadow_width": 0,
+    }
+    speech = [{"start_ms": 500, "end_ms": 1500, "text": "テスト発話🎉{tag}\\n"}]
+    # 10 simultaneous comments at t=1000ms must saturate 6 lanes and deterministically omit 4.
+    cmts = [{"start_ms": 1000, "end_ms": 5000, "text": f"コメント{i}🔥"} for i in range(10)]
+    raw, omitted = render_ass(speech_cues=speech, comment_cues=cmts, duration_ms=10_000, width=1920, height=1080, ass_settings=ass_cfg)
+    assert raw.startswith(b"\xef\xbb\xbf")  # UTF-8 BOM
+    text = raw.decode("utf-8-sig")
+    assert "🎉" not in text and "🔥" not in text
+    assert "｛tag｝" in text
+    assert omitted == 4
+
+
+def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
+    root = tmp_path.resolve() / "inst"
+    prepare_dedicated(Path.cwd(), root, 18082)
+    target = Target(root=root, config=root / ".local-checks/config.toml", control=root / ".local-checks/control", dedicated=True)
+    _, settings = target.load()
+    data, state, recording = target.directories(settings)
+    data.mkdir(parents=True, exist_ok=True)
+    state.mkdir(parents=True, exist_ok=True)
+    engine = open_database(data / "live-recorder.sqlite3", 5000)
+
+    try:
+        service = Service(target, settings, engine, True, recording, data_dir=data, state_dir=state)
+        # Seed one confirmed MP4 segment + comment for subtitle pipeline and UI browsing.
+        mp4 = recording / "fixture" / "demo" / "2026-11-27" / "fixture_demo_20261127_120000_live_s001.mp4"
+        mp4.parent.mkdir(parents=True, exist_ok=True)
+        _make_sample_mp4(mp4)
+        from live_recorder_windows.database import broadcasts, comments, sessions
+        from live_recorder_windows.files import file_identity
+
+        vol, fid = file_identity(mp4)
+        now = datetime.now(UTC)
+        sid = "1" * 32
+        with engine.begin() as conn:
+            bid = int(conn.execute(broadcasts.insert().values(platform="fixture", external_id="ext1", account="demo", title="live")).inserted_primary_key[0])
+            conn.execute(sessions.insert().values(
+                id=sid, broadcast_id=bid, started_at=now.isoformat(), ended_at=(now + timedelta(seconds=3)).isoformat(),
+                converged_at=(now + timedelta(seconds=3)).isoformat(), recording_state="valid", comment_state="complete", mode="instant",
+            ))
+            conn.execute(segments.insert().values(
+                id=sid, session_id=sid, state="valid", temporary_path=str(mp4.with_suffix(".part")),
+                path=str(mp4), volume_id=str(vol), file_id=str(fid), duration_ms=3000,
+                started_at=now.isoformat(), sync_method="first_write_observed", size_bytes=mp4.stat().st_size,
+                raw_retained=False, srt_state="pending", speech_state="pending", ass_state="pending", segment_no=1,
+            ))
+            conn.execute(comments.insert().values(
+                session_id=sid, event_id="c1", posted_at=(now + timedelta(seconds=1)).isoformat(),
+                received_at=(now + timedelta(seconds=1)).isoformat(), author="花子", author_name="花子",
+                author_id="hanako", body="こんにちはテスト", saved_at=now.isoformat(),
+            ))
+
+        # 1) Comment SRT + Speech blocked -> partial ASS generated without breaking core.
+        service.subtitles.regenerate_comment_srt(sid)
+        sp_res = service.subtitles.run_speech_for_segment(sid)
+        assert sp_res["speech_state"] == "blocked"
+        ass_res = service.subtitles.run_ass_for_segment(sid)
+        assert ass_res["ass_state"] == "partial"
+
+        # 2) Mock successful speech -> completed Speech SRT + completed ASS, then failure preserves last good!
+        service.subtitles.transcribe_fn = lambda *a: ("completed", [{"start_ms": 200, "end_ms": 1800, "text": "おはよう発話"}], "")
+        sp_ok = service.subtitles.run_speech_for_segment(sid)
+        assert sp_ok["speech_state"] == "completed" and sp_ok["cues"] == 1
+        ass_ok = service.subtitles.run_ass_for_segment(sid)
+        assert ass_ok["ass_state"] == "completed"
+        speech_srt_path = mp4.with_name(mp4.stem + "_speech.srt")
+        assert speech_srt_path.is_file()
+
+        # Subsequent failure preserves existing speech SRT file!
+        service.subtitles.transcribe_fn = lambda *a: ("failed", [], "simulated gpu oom")
+        sp_fail = service.subtitles.run_speech_for_segment(sid)
+        assert sp_fail["speech_state"] == "failed"
+        assert speech_srt_path.is_file()
+
+        # Test all 8 screens + subviews + APIs via TestClient
+        client = TestClient(service.app, base_url=f"http://127.0.0.1:{settings['server']['web_port']}")
+        headers = {"X-CSRF-Token": service.csrf, "Origin": f"http://127.0.0.1:{settings['server']['web_port']}"}
+
+        for path in [
+            "/", "/streamers", "/recordings", f"/recordings/{sid}", "/comments", "/comments?mode=all&q=テスト",
+            "/speech", "/speech/cues?q=おはよう", "/system", "/logs", "/settings",
+        ]:
+            resp = client.get(path)
+            assert resp.status_code == 200, f"{path} failed: {resp.status_code}"
+            assert "default-src 'self'" in resp.headers.get("content-security-policy", "")
+            if path == "/settings":
+                assert "data-region=" not in resp.text
+            else:
+                assert "data-region=" in resp.text, f"{path} missing SSE data-region"
+                assert 'data-src="/partials/' in resp.text, f"{path} missing SSE partial src"
+
+        # All partial endpoints return 200
+        for ppath in [
+            "/partials/dashboard/kpi", "/partials/dashboard/sessions", "/partials/dashboard/history", "/partials/dashboard/side",
+            "/partials/streamers", "/partials/recordings", f"/partials/recordings/{sid}",
+            "/partials/comments", f"/partials/comments?mode=session&session_id={sid}", "/partials/comments?mode=all&q=テスト",
+            "/partials/speech", "/partials/speech/cues?q=おはよう", "/partials/system", "/partials/logs",
+        ]:
+            presp = client.get(ppath)
+            assert presp.status_code == 200, f"{ppath} failed: {presp.status_code}"
+
+        # Speech cues search finds our utterance
+        assert "おはよう発話" in client.get("/speech/cues?q=おはよう").text
+        # Comments cross-search finds our comment
+        assert "こんにちはテスト" in client.get("/comments?mode=all&q=テスト").text
+        # Logs page shows real backend log entries
+        assert "service initialized" in client.get("/logs").text
+        # M6 maintenance operations are now connected on /system
+        assert "DBバックアップ・停止中復元" in client.get("/system").text
+
+        # Secrets separation: HF token write-only accepted, never echoed in HTML/API
+        res_hf = client.put("/api/v1/credentials/hf_token_env", json={"value": "hf_secret_dummy_value"}, headers=headers)
+        assert res_hf.status_code == 200
+        assert "hf_secret_dummy_value" not in client.get("/settings").text
+        assert "hf_secret_dummy_value" not in client.get("/logs").text
+
+        # Model download without explicit grant safely rejected with 409 (no network call)
+        res_dl = client.post("/api/v1/models/large-v3/download", headers=headers)
+        assert res_dl.status_code == 409
+
+        # Streamer API CRUD + monitoring-OFF disabled rule + reorder
+        r_add = client.post("/api/v1/streamers", json={"platform": "tiktok", "identifier": "@alpha_1", "display_name": "アルファ"}, headers=headers)
+        assert r_add.status_code == 201
+        r_add2 = client.post("/api/v1/streamers", json={"platform": "twitcasting", "identifier": "beta_2", "display_name": "ベータ"}, headers=headers)
+        assert r_add2.status_code == 201
+        s1_id, s2_id = r_add.json()["id"], r_add2.json()["id"]
+        assert client.patch(f"/api/v1/streamers/{s1_id}", json={"monitoring_enabled": False}, headers=headers).status_code == 200
+        assert client.patch(f"/api/v1/streamers/{s1_id}", json={"recording_enabled": False}, headers=headers).status_code == 409
+        rev = client.get("/api/v1/streamers").json()["order_revision"]
+        assert client.put("/api/v1/streamers/order", json={"ordered_ids": [s2_id, s1_id], "revision": rev}, headers=headers).status_code == 200
+        assert client.put("/api/v1/streamers/order-mode", json={"mode": "custom"}, headers=headers).status_code == 200
+        assert client.delete(f"/api/v1/streamers/{s1_id}", headers=headers).status_code == 200
+    finally:
+        engine.dispose()
+
+
+def test_speech_stranded_pending_recovery_and_cuda_dll_path(tmp_path):
+    import ctypes
+    import os
+    import sys
+
+    import pytest
+
+    from live_recorder_windows.configuration import read_toml
+    from live_recorder_windows.database import broadcasts, open_database, segments, sessions
+    from live_recorder_windows.models import ModelManager
+    from live_recorder_windows.recorder import Events
+    from live_recorder_windows.secrets_env import Secrets
+    from live_recorder_windows.speech_worker import _register_cuda_dlls
+    from live_recorder_windows.subtitles import SubtitlePipeline
+
+    # 1) Windows CUDA DLL registration prepends nvidia/cublas/bin to PATH so LoadLibraryW resolves cublas64_12.dll.
+    if sys.platform == "win32":
+        dirs = _register_cuda_dlls()
+        cublas_dirs = [d for d in dirs if (d / "cublas64_12.dll").is_file()]
+        assert cublas_dirs, "expected nvidia/cublas/bin with cublas64_12.dll in venv"
+        path_entries = [p.lower() for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+        assert str(cublas_dirs[0]).lower() in path_entries
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.LoadLibraryW.restype = ctypes.c_void_p
+        assert k32.LoadLibraryW("cublas64_12.dll") is not None
+
+    # 2) Stranded pending segments: request_speech_regen, recover_pending(include_running=False), and unconverged guard.
+    _, settings = read_toml(Path("config.toml"))
+    engine = open_database(tmp_path / "speech_pending.sqlite3", 5000)
+    try:
+        now_iso = datetime.now(UTC).isoformat()
+        with engine.begin() as conn:
+            bid = int(conn.execute(broadcasts.insert().values(
+                platform="tiktok", external_id="s-pend-1", account="ykk_1218", title="test",
+            )).inserted_primary_key[0])
+            conn.execute(sessions.insert().values(
+                id="p" * 32, broadcast_id=bid, started_at=now_iso, ended_at=now_iso, converged_at=now_iso,
+                recording_state="valid", comment_state="complete", mode="auto",
+            ))
+            conn.execute(sessions.insert().values(
+                id="u" * 32, broadcast_id=bid, started_at=now_iso, ended_at=None,
+                recording_state="active", comment_state="active", mode="auto",
+            ))
+            conn.execute(segments.insert().values(
+                id="seg_stranded_pending", session_id="p" * 32, segment_no=1, state="valid",
+                temporary_path=str(tmp_path / "a.part"), path=str(tmp_path / "a.mp4"),
+                speech_state="pending", ass_state="pending",
+            ))
+            conn.execute(segments.insert().values(
+                id="seg_running", session_id="p" * 32, segment_no=2, state="valid",
+                temporary_path=str(tmp_path / "b.part"), path=str(tmp_path / "b.mp4"),
+                speech_state="running", ass_state="pending",
+            ))
+            conn.execute(segments.insert().values(
+                id="seg_unconverged", session_id="u" * 32, segment_no=1, state="valid",
+                temporary_path=str(tmp_path / "c.part"), path=str(tmp_path / "c.mp4"),
+                speech_state="pending", ass_state="pending",
+            ))
+
+        models = ModelManager(tmp_path / "data", settings, Secrets(tmp_path), Events(), allow_download=False)
+        pipe = SubtitlePipeline(engine, settings, models, Events())
+
+        # Unconverged session cannot be manually started yet.
+        with pytest.raises(RuntimeError, match="収束待ち"):
+            pipe.request_speech_regen("seg_unconverged")
+
+        # Stranded pending (not in pipe._queued) IS accepted by request_speech_regen, then duplicate is rejected.
+        res = pipe.request_speech_regen("seg_stranded_pending")
+        assert res["state"] == "accepted"
+        assert ("speech", "seg_stranded_pending") in pipe._queued
+        with pytest.raises(RuntimeError, match="すでに待機中"):
+            pipe.request_speech_regen("seg_stranded_pending")
+
+        # recover_pending(include_running=False) does NOT re-enqueue running segments, only stranded pending.
+        pipe._queued.clear()
+        with pipe._queue.mutex:
+            pipe._queue.queue.clear()
+        added = pipe.recover_pending(include_running=False)
+        assert added == 1
+        assert ("speech", "seg_stranded_pending") in pipe._queued
+        assert ("speech", "seg_running") not in pipe._queued
+    finally:
+        engine.dispose()
+
+    # 3) speech_worker writes UTF-8 bytes directly to stdout.buffer (immune to Windows cp932 default encoding).
+    import json as _json
+    import subprocess as _sp
+
+    probe_code = "\n".join([
+        "import sys, types",
+        "from unittest.mock import patch",
+        "import numpy as np",
+        "import live_recorder_windows.speech_worker as sw",
+        "class _Seg:",
+        "    start = 0.1",
+        "    end = 1.2",
+        "    text = '日本語の発話テスト'",
+        "class _M:",
+        "    def __init__(self, *a, **kw): pass",
+        "    def transcribe(self, *a, **kw): return ([_Seg()], None)",
+        "sys.modules['faster_whisper'] = types.SimpleNamespace(WhisperModel=_M)",
+        "sys.argv = ['speech_worker', 'dummy.wav', 'dummy_dir', 'ja', 'cpu', 'int8', '{}']",
+        "with patch.object(sw, '_load_wav_float32', return_value=np.ones(160, dtype=np.float32)):",
+        "    raise SystemExit(sw.main())",
+    ])
+    res_proc = _sp.run([sys.executable, "-I", "-c", probe_code], capture_output=True, check=True, timeout=15)
+    decoded = _json.loads(res_proc.stdout.decode("utf-8"))
+    assert decoded["cues"] == [{"start_ms": 100, "end_ms": 1200, "text": "日本語の発話テスト"}]
+
+
+def test_system_monitor_quota_display(tmp_path):
+    """システム状態の「サービス別監視枠」が3層レート設定（持続・バースト・同一配信者）を表示する。"""
+    root = tmp_path.resolve() / "inst_quota"
+    prepare_dedicated(Path.cwd(), root, 18083)
+    target = Target(root=root, config=root / ".local-checks/config.toml", control=root / ".local-checks/control", dedicated=True)
+    _, settings = target.load()
+    data, state, recording = target.directories(settings)
+    data.mkdir(parents=True, exist_ok=True)
+    state.mkdir(parents=True, exist_ok=True)
+    engine = open_database(data / "live-recorder.sqlite3", 5000)
+    try:
+        svc = Service(target, settings, engine, True, recording, data_dir=data, state_dir=state)
+        client = TestClient(svc.app, base_url="http://127.0.0.1:18083")
+        api = client.get("/api/v1/system")
+        assert api.status_code == 200
+        mon = api.json()["monitor"]
+        assert mon["tiktok"]["configured_rate"] == 5.0
+        assert mon["tiktok"]["min_gap_seconds"] == 3.0
+        assert mon["tiktok"]["per_streamer_interval_seconds"] == 30
+        assert mon["twitcasting"]["configured_rate"] == 10.0
+        assert mon["twitcasting"]["min_gap_seconds"] == 1.0
+        assert mon["twitcasting"]["per_streamer_interval_seconds"] == 15
+
+        for path in ("/system", "/partials/system"):
+            r = client.get(path)
+            assert r.status_code == 200
+            assert "TikTok（持続 5 回/分 · バースト 3 秒 · 同一配信者 30 秒）" in r.text
+            assert "ツイキャス（持続 10 回/分 · バースト 1 秒 · 同一配信者 15 秒）" in r.text
+    finally:
+        engine.dispose()
+

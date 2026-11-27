@@ -1,0 +1,470 @@
+import ctypes
+import hashlib
+import json
+import msvcrt
+import os
+import socket
+import sys
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+import httpx
+
+from .configuration import configured_path, load_configuration, read_toml, validate
+from .files import checked_local_path, overlaps, require_ntfs, write_new
+
+STARTUP_GRACE_SECONDS = 15.0
+PROCESS_TERMINATE = 0x0001
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+SYNCHRONIZE = 0x00100000
+STILL_ACTIVE = 259
+
+
+class _FILETIME(ctypes.Structure):
+    _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+
+def process_creation_time(pid: int) -> int | None:
+    """Return Windows FILETIME creation timestamp for a live PID, or None if unavailable."""
+    if sys.platform != "win32" or not isinstance(pid, int) or pid <= 0:
+        return None
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return None
+    try:
+        exit_code = ctypes.c_uint32(0)
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) or exit_code.value != STILL_ACTIVE:
+            return None
+        created, exited, kernel, user = _FILETIME(), _FILETIME(), _FILETIME(), _FILETIME()
+        if not kernel32.GetProcessTimes(
+            handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel), ctypes.byref(user),
+        ):
+            return None
+        return (created.dwHighDateTime << 32) | created.dwLowDateTime
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def is_owned_process_alive(endpoint: dict) -> tuple[bool, int | None]:
+    """Verify whether the PID recorded in endpoint.json is still alive and matches its creation time."""
+    pid = endpoint.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False, None
+    actual = process_creation_time(pid)
+    if actual is None:
+        return False, None
+    expected = endpoint.get("pid_created_at")
+    if expected is not None and actual != expected:
+        return False, None
+    return True, pid
+
+
+def terminate_owned_process(endpoint: dict, *, wait_ms: int = 5000) -> bool:
+    """Terminate an owned backend process after verifying PID and creation time."""
+    if sys.platform != "win32":
+        return False
+    alive, pid = is_owned_process_alive(endpoint)
+    if not alive or pid is None:
+        return False
+    if endpoint.get("pid_created_at") is None:
+        return False
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, False, pid)
+    if not handle:
+        return False
+    try:
+        if not kernel32.TerminateProcess(handle, 1):
+            return False
+        kernel32.WaitForSingleObject(handle, max(100, int(wait_ms)))
+        return True
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+class Busy(RuntimeError):
+    pass
+
+
+def read_json(path: Path) -> dict:
+    value = json.loads(checked_local_path(path).read_text(encoding="utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError("不正な実行時情報です")
+    return value
+
+
+def json_bytes(value: dict) -> bytes:
+    return json.dumps(value, ensure_ascii=False).encode("utf-8")
+
+
+@contextmanager
+def exclusive(path: Path, *, create: bool = False):
+    path = checked_local_path(path)
+    with path.open("a+b" if create else "r+b") as stream:
+        stream.seek(0)
+        try:
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            raise Busy("対象を排他できません") from exc
+        try:
+            yield
+        finally:
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def checked_directories(paths: tuple[Path, ...]) -> tuple[Path, ...]:
+    resolved = tuple(checked_local_path(path) for path in paths)
+    for index, path in enumerate(resolved):
+        if any(overlaps(path, other) for other in resolved[index + 1:]):
+            raise ValueError("管理領域のパスが重複しています")
+    return resolved
+
+
+RESTORE_MARKER = "restore-pending.json"
+LEGACY_RESTORE_MARKER = "restore.json"
+RECOVERY_MARKER = "recovery-pending.json"
+STOP_INTENT = "stop-intent.json"
+MAINT_REQUEST = "maintenance-request.json"
+
+
+@dataclass(frozen=True)
+class Target:
+    root: Path
+    config: Path
+    control: Path
+    dedicated: bool
+
+    @classmethod
+    def resolve(cls, root: Path):
+        root = checked_local_path(root)
+        if not root.is_dir() or not (root / "config.toml").is_file():
+            raise ValueError("対象プロジェクトの配布TOMLが見つかりません")
+        dedicated = root / ".local-checks"
+        marker = dedicated / "dedicated.json"
+        if marker.exists() or (dedicated / "config.toml").exists():
+            if read_json(marker) != {"project_root": str(root)}:
+                raise ValueError("専用対象の所有記録が一致しません")
+            return cls(root, dedicated / "config.toml", dedicated, True)
+        if ".local-checks" in (part.casefold() for part in root.parts):
+            raise ValueError("専用対象には準備済みの所有記録が必要です")
+        local = configured_path(os.environ["LOCALAPPDATA"])
+        return cls(root, local / "live-recorder-windows/config.toml",
+                   local / "live-recorder-windows-shared", False)
+
+    @property
+    def owner_file(self):
+        return self.control / "owner.json"
+
+    @property
+    def run_lock(self):
+        return self.control / "runtime.lock"
+
+    @property
+    def endpoint(self):
+        return self.control / "endpoint.json"
+
+    @property
+    def stop_file(self):
+        return self.control / "stop.json"
+
+    @property
+    def stop_intent_file(self):
+        return self.control / STOP_INTENT
+
+    @property
+    def restore_marker(self):
+        return self.control / RESTORE_MARKER
+
+    @property
+    def recovery_marker(self):
+        return self.control / RECOVERY_MARKER
+
+    @property
+    def maint_request_file(self):
+        return self.control / MAINT_REQUEST
+
+    def has_pending_restore(self) -> bool:
+        return self.restore_marker.exists() or (self.control / LEGACY_RESTORE_MARKER).exists()
+
+    def check_owner(self, *, allow_pending_restore: bool = False):
+        if read_json(self.owner_file) != {"project_root": str(self.root)}:
+            raise ValueError("管理領域の所有が一致しません")
+        if not allow_pending_restore and self.has_pending_restore():
+            raise ValueError("未完了の復元記録があります")
+
+    def load(self):
+        return load_configuration(self.root / "config.toml", self.config)
+
+    def directories(self, settings: dict) -> tuple[Path, Path, Path]:
+        paths = settings["paths"]
+        data, state, control = checked_directories((
+            configured_path(paths["data_dir"]), configured_path(paths["state_dir"]), self.control,
+        ))
+        recording = configured_path(paths["recording_root"])
+        if self.dedicated:
+            if not all(self.root in path.parents for path in (data, state)):
+                raise ValueError("専用対象のデータ・状態は専用プロジェクトルート内に限定します")
+        else:
+            if any(overlaps(self.root, path) for path in (data, state, control)):
+                raise ValueError("通常運用の管理領域とプロジェクトが重複しています")
+        protected = tuple(configured_path(p) for p in paths["existing_recording_roots"])
+        for other in protected:
+            if any(overlaps(path, other) for path in (data, state, control)):
+                raise ValueError("管理領域が保護パスと重複しています")
+            try:
+                physical = other.resolve(strict=True)
+            except OSError:
+                continue
+            if any(overlaps(path, physical) for path in (data, state, control)):
+                raise ValueError("管理領域が別名の保護パスと重複しています")
+        for path in (data, state, control):
+            require_ntfs(path)
+        return data, state, recording
+
+    def initialize(self):
+        if self.dedicated or self.owner_file.exists() or self.config.exists():
+            self.check_owner()
+            return
+        if self.root != Path(__file__).resolve().parents[2]:
+            raise ValueError("配布プロジェクトと通常対象が一致しません")
+        if self.control.exists() or self.config.parent.exists():
+            raise ValueError("所有不明の既存管理領域があります")
+        raw, defaults = read_toml(checked_local_path(self.root / "config.toml"))
+        validate(defaults, defaults)
+        data, state, _ = self.directories(defaults)
+        if data.exists() or state.exists():
+            raise ValueError("新規対象に既存データがあります")
+        self.control.mkdir()
+        self.config.parent.mkdir()
+        write_new(self.owner_file, json_bytes({"project_root": str(self.root)}))
+        write_new(self.config, raw)
+
+    def media_ready(self, settings: dict, recording: Path) -> bool:
+        paths = settings["paths"]
+        if not paths["existing_roots_confirmed"]:
+            return False
+        try:
+            recording = checked_local_path(recording)
+            if not recording.is_dir() or (self.dedicated and self.root not in recording.parents):
+                return False
+            require_ntfs(recording)
+            protected = [self.control, configured_path(paths["data_dir"]), configured_path(paths["state_dir"])]
+            protected.extend(configured_path(path) for path in paths["existing_recording_roots"])
+            if not self.dedicated:
+                protected.extend((self.root, self.config.parent))
+            return not any(overlaps(recording, checked_local_path(path)) for path in protected)
+        except (OSError, ValueError):
+            return False
+
+
+def prepare_dedicated(source: Path, root: Path, port: int) -> None:
+    import tomlkit
+
+    source = checked_local_path(source)
+    root = checked_local_path(root)
+    raw, defaults = read_toml(source / "config.toml")
+    settings = tomlkit.parse(raw.decode("utf-8"))
+    for key, directory in (("data_dir", "data"), ("state_dir", "state"), ("recording_root", "recordings")):
+        settings["paths"][key] = str(root / directory)
+    settings["paths"]["existing_roots_confirmed"] = True
+    settings["server"]["web_port"] = port
+    settings["runtime"]["disable_scheduler"] = True
+    validate(settings.unwrap(), defaults)
+    root.mkdir()
+    control = root / ".local-checks"
+    control.mkdir()
+    (root / "recordings").mkdir()
+    write_new(root / "config.toml", raw)
+    write_new(control / "config.toml", tomlkit.dumps(settings).encode("utf-8"))
+    write_new(control / "owner.json", json_bytes({"project_root": str(root)}))
+    write_new(control / "dedicated.json", json_bytes({"project_root": str(root)}))
+
+
+def _read_maint_kind(target: Target) -> str | None:
+    if not target.maint_request_file.is_file():
+        return None
+    try:
+        req = read_json(target.maint_request_file)
+        if req.get("project_root") == str(target.root) and req.get("kind") in {"restore", "restart"}:
+            return req["kind"]
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def status(target: Target) -> tuple[dict, dict | None]:
+    body = {
+        "state": "unknown",
+        "instance_id": None,
+        "url": None,
+        "recording_count": None,
+        "recording_state": "unknown",
+        "restart_allowed": False,
+        "maintenance_pending": False,
+        "maintenance_kind": None,
+    }
+    try:
+        target.check_owner(allow_pending_restore=True)
+    except FileNotFoundError:
+        if not target.config.exists() and not target.owner_file.exists():
+            body.update(state="stopped", recording_count=0, recording_state="inactive")
+        return body, None
+    except ValueError:
+        body["state"] = "conflict"
+        return body, None
+
+    maint_kind = _read_maint_kind(target)
+    body["maintenance_pending"] = maint_kind is not None
+    body["maintenance_kind"] = maint_kind
+    if target.has_pending_restore() or target.recovery_marker.exists():
+        return body, None
+
+    if not target.run_lock.exists():
+        if not target.endpoint.exists() and not target.stop_file.exists():
+            body.update(state="stopped", recording_count=0, recording_state="inactive")
+        return body, None
+    try:
+        with exclusive(target.run_lock):
+            if not target.endpoint.exists() and not target.stop_file.exists():
+                body.update(state="stopped", recording_count=0, recording_state="inactive")
+                return body, None
+            # Lock is free while endpoint.json remains -> evaluate whether an owned crash is eligible for finite restart.
+            if target.endpoint.exists() and not maint_kind:
+                try:
+                    stale = read_json(target.endpoint)
+                    stale_id = stale.get("instance_id")
+                    if stale.get("project_root") == str(target.root) and stale_id:
+                        intentional = False
+                        if target.stop_intent_file.is_file():
+                            intent = read_json(target.stop_intent_file)
+                            intentional = intent.get("instance_id") == stale_id
+                        if not intentional and not target.stop_file.exists():
+                            body["restart_allowed"] = True
+                except (OSError, ValueError):
+                    pass
+            return body, None
+    except Busy:
+        pass
+    try:
+        endpoint = read_json(target.endpoint)
+        if endpoint["project_root"] != str(target.root):
+            body["state"] = "conflict"
+            return body, None
+        port = endpoint["settings"]["server"]["web_port"]
+        if type(port) is not int or not 1024 <= port <= 65535:
+            raise ValueError("invalid port")
+        url = f"http://127.0.0.1:{port}"
+        with httpx.Client(trust_env=False, timeout=endpoint["settings"]["tray"]["advanced"]["health_timeout_seconds"]) as client:
+            health = client.get(url + "/api/v1/health").json()
+        if health["instance_id"] != endpoint["instance_id"] or health["project_root"] != str(target.root):
+            body["state"] = "conflict"
+            return body, None
+    except FileNotFoundError:
+        body["state"] = "starting"
+        return body, None
+    except (httpx.HTTPError, OSError, KeyError, ValueError, TypeError):
+        try:
+            started_raw = endpoint.get("started_at")
+            if isinstance(started_raw, str):
+                started_dt = datetime.fromisoformat(started_raw)
+                if started_dt.tzinfo is None:
+                    started_dt = started_dt.replace(tzinfo=UTC)
+                age = (datetime.now(UTC) - started_dt).total_seconds()
+                if -5.0 <= age <= STARTUP_GRACE_SECONDS:
+                    body["state"] = "starting"
+        except (NameError, ValueError, TypeError):
+            pass
+        return body, None
+    count = health["recording_count"]
+    body.update(
+        state="stopping" if health["stopping"] else "running",
+        instance_id=endpoint["instance_id"], url=url, recording_count=count,
+        recording_state="unknown" if count is None else ("active" if count else "inactive"),
+    )
+    return body, endpoint
+
+
+def _read_owned_busy_endpoint(target: Target) -> dict | None:
+    """Return owned endpoint.json when run_lock is currently held but HTTP health is unavailable."""
+    if not target.run_lock.exists() or not target.endpoint.exists():
+        return None
+    try:
+        with exclusive(target.run_lock):
+            return None
+    except Busy:
+        pass
+    try:
+        endpoint = read_json(target.endpoint)
+    except (OSError, ValueError):
+        return None
+    if endpoint.get("project_root") != str(target.root) or not endpoint.get("instance_id"):
+        return None
+    return endpoint
+
+
+def stop(target: Target) -> dict:
+    body, endpoint = status(target)
+    if body["state"] == "stopped":
+        return body
+    if endpoint is None:
+        endpoint = _read_owned_busy_endpoint(target)
+    if endpoint is None:
+        raise ValueError("停止対象の所有と稼働状態を確認できません")
+    try:
+        target.stop_intent_file.unlink(missing_ok=True)
+        write_new(target.stop_intent_file, json_bytes({"instance_id": endpoint["instance_id"], "intent": "manual_stop"}))
+    except OSError:
+        pass
+    try:
+        write_new(target.stop_file, json_bytes({"instance_id": endpoint["instance_id"]}))
+    except FileExistsError:
+        if read_json(target.stop_file) != {"instance_id": endpoint["instance_id"]}:
+            raise ValueError("既存の停止要求が対象と一致しません") from None
+    settings = endpoint["settings"]
+    duration = settings["runtime"]["shutdown_timeout_seconds"] + settings["tray"]["advanced"]["shutdown_reply_grace_seconds"]
+    deadline = time.monotonic() + duration
+    while time.monotonic() < deadline:
+        stopped, current = status(target)
+        if stopped["state"] == "stopped":
+            return stopped
+        if current and current["instance_id"] != endpoint["instance_id"]:
+            break
+        time.sleep(0.1)
+    raise TimeoutError("所有対象の停止完了を確認できません")
+
+
+def bound_socket(port: int) -> socket.socket:
+    sock = socket.socket(socket.AF_INET)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        sock.bind(("127.0.0.1", port))
+        return sock
+    except OSError:
+        sock.close()
+        raise
+
+
+def effective_config(target: Target) -> dict:
+    raw, saved = target.load()
+    current, endpoint = status(target)
+    effective = endpoint["settings"] if endpoint else (saved if current["state"] == "stopped" else None)
+    return {
+        "state": current["state"], "project_root": str(target.root), "instance_id": current["instance_id"],
+        "revision": hashlib.sha256(raw).hexdigest(), "saved": saved, "effective": effective,
+        "pending_restart": None if effective is None else _differences(saved, effective),
+    }
+
+
+def _differences(saved: dict, effective: dict, prefix: str = "") -> list[str]:
+    changed = []
+    for key, value in saved.items():
+        name = f"{prefix}.{key}" if prefix else key
+        if isinstance(value, dict):
+            changed.extend(_differences(value, effective[key], name))
+        elif value != effective[key]:
+            changed.append(name)
+    return changed

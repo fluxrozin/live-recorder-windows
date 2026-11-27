@@ -1,0 +1,64 @@
+[project]
+name = "live-recorder-windows"
+version = "0.1.0-alpha.1"
+description = "Automatically record livestreams, capture live chat, and generate subtitles."
+readme = "README.md"
+authors = [
+    { name = "fluxrozin", email = "fluxrozin@gmail.com" }
+]
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "alembic>=1.20.1",
+    "fastapi>=0.165.0",
+    "faster-whisper>=1.1,<2",
+    "httpx>=0.28.1",
+    "jinja2>=3.1.6",
+    "pydantic-settings>=2.16.3",
+    "python-multipart>=0.0.34",
+    "sqlalchemy>=2",
+    "uvicorn[standard]>=0.54.0",
+    "tzdata",
+    "tomlkit>=0.13,<1",
+    "streamlink>=8.6.3",
+    "tiktoklive>=7.0.1",
+    "websockets>=13",
+    "nvidia-cublas-cu12>=12.8,<13",
+    "nvidia-cudnn-cu12>=9,<10",
+]
+
+[project.scripts]
+live-recorder = "live_recorder_windows.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.9,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "playwright>=1.50,<2",
+    "pytest>=9.2.0",
+    "pytest-xdist>=3.8.0",
+    "ruff>=0.17.6",
+]
+
+[tool.uv]
+environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q --strict-markers -m 'not live and not hardware'"
+markers = [
+    "serial: requires exclusive access to a non-isolatable resource; run separately with -n 0",
+    "live: requires explicitly authorized external livestream access",
+    "hardware: requires explicitly authorized hardware or OS integration outside ordinary local tests",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+src = ["src", "tests"]
+extend-exclude = ["alembic/versions"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP"]
+ignore = ["E501"]

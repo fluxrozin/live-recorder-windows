@@ -1,0 +1,284 @@
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import httpx
+import pytest
+import tomlkit
+
+from live_recorder_windows.runtime import prepare_dedicated
+
+
+@pytest.mark.serial  # The dedicated process must own one fixed TCP port for its lifecycle.
+def test_dedicated_lifecycle(tmp_path):
+    if sys.platform != "win32":
+        pytest.skip("Windows CLI and owned filesystem paths")
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    root = tmp_path.resolve() / "dedicated"
+    prepare_dedicated(Path.cwd(), root, port)
+    command = [sys.executable, "-m", "live_recorder_windows.cli", "--project-root", str(root)]
+
+    def cli(*args):
+        return subprocess.run([*command, *args], capture_output=True, timeout=45, check=True)
+
+    with socket.socket() as occupied:
+        occupied.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        occupied.bind(("127.0.0.1", port))
+        assert subprocess.run([*command, "start"], capture_output=True, timeout=10).returncode != 0
+        assert not (root / "data/live-recorder.sqlite3").exists()
+
+    config = root / ".local-checks/config.toml"
+    for index in range(2):
+        if index:
+            contents = tomlkit.parse(config.read_text(encoding="utf-8"))
+            contents["paths"]["recording_root"] = str(root / "data")
+            config.write_text(tomlkit.dumps(contents), encoding="utf-8")
+        with (tmp_path / "backend.log").open("wb") as log:
+            backend = subprocess.Popen([*command, "start"], stdout=log, stderr=log)
+        try:
+            for _ in range(40):
+                status = subprocess.run([*command, "status", "--json"], capture_output=True, timeout=10)
+                if backend.poll() is not None:
+                    pytest.fail((tmp_path / "backend.log").read_text(encoding="utf-8", errors="replace"))
+                if json.loads(status.stdout)["state"] == "running":
+                    break
+                time.sleep(0.1)
+            else:
+                pytest.fail("Dedicated backend never became ready")
+            with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False) as client:
+                health = client.get("/api/v1/health").json()
+                assert health["ready"] is True
+                assert health["features"]["media_root_ready"] is (index == 0)
+                assert client.get("/api/v1/health", headers={"Host": "untrusted.invalid"}).status_code == 403
+                assert client.get("/api/v1/health", headers={"Origin": "https://untrusted.invalid"}).status_code == 403
+                assert client.post("/api/v1/health").status_code == 405
+            assert subprocess.run([*command, "start"], capture_output=True, timeout=10).returncode != 0
+            assert json.loads(cli("config", "show", "--effective", "--json").stdout)["pending_restart"] == []
+            if qt_probe := os.environ.get("LIVE_RECORDER_QT_PROBE"):
+                subprocess.run([
+                    qt_probe, "--project-root", str(root), "--cli",
+                    str(Path(sys.executable).with_name("live-recorder.exe")),
+                ], timeout=20, check=True)
+        finally:
+            try:
+                if backend.poll() is None:
+                    cli("stop")
+                    assert backend.wait(10) == 0
+            finally:
+                if backend.poll() is None:
+                    backend.kill()
+                    backend.wait(10)
+        assert json.loads(cli("status", "--json").stdout)["state"] == "stopped"
+    last_good = config.read_bytes()
+    config.write_text("[", encoding="utf-8")
+    assert json.loads(cli("recovery", "inspect", "--json").stdout)["state"] == "held"
+    assert json.loads(cli("recovery", "repair", "--source", "last-good", "--confirm").stdout)["state"] == "repaired"
+    assert config.read_bytes() == last_good
+    assert next(config.parent.glob("config-recovery-*.toml")).read_bytes() == b"["
+
+
+@pytest.mark.serial
+def test_tray_first_launch_starts_dedicated_backend_without_precreating_state(tmp_path):
+    if sys.platform != "win32":
+        pytest.skip("Windows Qt tray client")
+    tray_exe = Path.cwd() / "windows/client/build/run/LiveRecorder.exe"
+    cli_exe = Path(sys.executable).with_name("live-recorder.exe")
+    if not tray_exe.is_file() or not cli_exe.is_file():
+        pytest.skip("Built LiveRecorder.exe or live-recorder.exe not found")
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    root = tmp_path.resolve() / "tray_dedicated"
+    prepare_dedicated(Path.cwd(), root, port)
+    assert not (root / "state").exists()
+    assert not (root / "data").exists()
+
+    command = [str(cli_exe), "--project-root", str(root)]
+    tray = subprocess.Popen(
+        [str(tray_exe), "--project-root", str(root), "--cli", str(cli_exe)],
+        cwd=str(root),
+    )
+    try:
+        for _ in range(100):
+            res = subprocess.run([*command, "status", "--json"], capture_output=True, timeout=10)
+            if res.returncode == 0 and json.loads(res.stdout).get("state") == "running":
+                break
+            time.sleep(0.2)
+        else:
+            pytest.fail("Tray client did not bring dedicated backend to running state")
+
+        assert (root / "state/.live-recorder-owner.json").is_file()
+        tray_log = root / "state/logs/tray.log"
+        for _ in range(25):
+            if tray_log.is_file() and "startDetached" in tray_log.read_text(encoding="utf-8", errors="replace"):
+                break
+            time.sleep(0.2)
+        assert tray_log.is_file()
+        assert "startDetached" in tray_log.read_text(encoding="utf-8", errors="replace")
+    finally:
+        if tray.poll() is None:
+            tray.terminate()
+            try:
+                tray.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                tray.kill()
+                tray.wait(timeout=5)
+        st = subprocess.run([*command, "status", "--json"], capture_output=True, timeout=10)
+        if st.returncode == 0 and json.loads(st.stdout).get("state") in {"running", "starting"}:
+            subprocess.run([*command, "stop"], capture_output=True, timeout=45, check=True)
+        assert json.loads(subprocess.run([*command, "status", "--json"], capture_output=True, timeout=10, check=True).stdout)["state"] == "stopped"
+
+
+def test_recovery_clear_stale_and_utf8_stderr(tmp_path):
+    if sys.platform != "win32":
+        pytest.skip("Windows CLI and owned filesystem paths")
+    from live_recorder_windows.runtime import Target, json_bytes
+    from live_recorder_windows.files import write_new
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    root = tmp_path.resolve() / "stale_case"
+    prepare_dedicated(Path.cwd(), root, port)
+    target = Target.resolve(root)
+    command = [sys.executable, "-m", "live_recorder_windows.cli", "--project-root", str(root)]
+
+    # Simulate stale endpoint.json + stop.json left behind after a crash (lock is free).
+    write_new(target.endpoint, json_bytes({
+        "project_root": str(target.root),
+        "instance_id": "stale-inst-1",
+        "started_at": "2020-01-01T00:00:00+00:00",
+        "settings": {"server": {"web_port": port}, "tray": {"advanced": {"health_timeout_seconds": 1}}},
+    }))
+    write_new(target.stop_file, json_bytes({"instance_id": "stale-inst-1"}))
+
+    # 1) CLI stop fails with valid UTF-8 Japanese error message (no CP932 mojibake).
+    stop_res = subprocess.run([*command, "stop"], capture_output=True, timeout=15)
+    assert stop_res.returncode == 1
+    err_text = stop_res.stderr.decode("utf-8")
+    assert "停止対象の所有と稼働状態を確認できません" in err_text
+
+    # 2) recovery inspect reports stale_runtime_state=True.
+    insp = json.loads(subprocess.run([*command, "recovery", "inspect", "--json"], capture_output=True, timeout=15, check=True).stdout)
+    assert insp["stale_runtime_state"] is True
+    assert insp["safely_stopped"] is False
+
+    # 3) recovery clear-stale --confirm cleans up stale files and restores stopped state.
+    cleared = json.loads(subprocess.run([*command, "recovery", "clear-stale", "--confirm"], capture_output=True, timeout=15, check=True).stdout)
+    assert cleared["state"] == "cleared"
+    assert not target.endpoint.exists()
+    assert not target.stop_file.exists()
+    st = json.loads(subprocess.run([*command, "status", "--json"], capture_output=True, timeout=15, check=True).stdout)
+    assert st["state"] == "stopped"
+
+
+def test_recovery_stop_unresponsive_owned_process(tmp_path):
+    if sys.platform != "win32":
+        pytest.skip("Windows CLI and owned filesystem paths")
+    from live_recorder_windows.runtime import Target, json_bytes, process_creation_time
+    from live_recorder_windows.files import write_new
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    root = tmp_path.resolve() / "unresponsive_case"
+    prepare_dedicated(Path.cwd(), root, port)
+    target = Target.resolve(root)
+    command = [sys.executable, "-m", "live_recorder_windows.cli", "--project-root", str(root)]
+
+    # Spawn a dummy child process that holds runtime.lock without listening on HTTP.
+    holder_script = (
+        "import msvcrt, sys, time\n"
+        "f = open(sys.argv[1], 'a+b')\n"
+        "f.seek(0)\n"
+        "msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)\n"
+        "print('LOCKED', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    holder = subprocess.Popen(
+        [sys.executable, "-c", holder_script, str(target.run_lock)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == b"LOCKED"
+        created_at = process_creation_time(holder.pid)
+        assert created_at is not None
+        write_new(target.endpoint, json_bytes({
+            "project_root": str(target.root),
+            "instance_id": "hung-inst-1",
+            "pid": holder.pid,
+            "pid_created_at": created_at,
+            "started_at": "2020-01-01T00:00:00+00:00",
+            "settings": {"server": {"web_port": port}, "tray": {"advanced": {"health_timeout_seconds": 1}}},
+        }))
+
+        insp = json.loads(subprocess.run([*command, "recovery", "inspect", "--json"], capture_output=True, timeout=15, check=True).stdout)
+        assert insp["unresponsive_owned_process"] is True
+        assert insp["unresponsive_pid"] == holder.pid
+
+        res = json.loads(subprocess.run([*command, "recovery", "stop-unresponsive", "--confirm"], capture_output=True, timeout=20, check=True).stdout)
+        assert res["state"] == "stopped"
+        assert res["terminated_pid"] == holder.pid
+        assert holder.wait(timeout=5) != 0
+        assert not target.endpoint.exists()
+        st = json.loads(subprocess.run([*command, "status", "--json"], capture_output=True, timeout=15, check=True).stdout)
+        assert st["state"] == "stopped"
+    finally:
+        if holder.poll() is None:
+            holder.kill()
+            holder.wait(timeout=5)
+
+
+def test_server_start_cleans_up_endpoint_on_serve_exception(tmp_path, monkeypatch):
+    if sys.platform != "win32":
+        pytest.skip("Windows CLI and owned filesystem paths")
+    from live_recorder_windows import server as server_mod
+    from live_recorder_windows.runtime import Target
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    root = tmp_path.resolve() / "crash_cleanup"
+    prepare_dedicated(Path.cwd(), root, port)
+    target = Target.resolve(root)
+
+    async def boom(self, sock):
+        raise RuntimeError("simulated serve crash")
+
+    monkeypatch.setattr(server_mod.Service, "serve", boom)
+    with pytest.raises(RuntimeError, match="simulated serve crash"):
+        server_mod.start(target)
+    assert not target.endpoint.exists()
+    assert not target.stop_file.exists()
+
+
+def test_server_start_uses_selector_event_loop_on_windows(tmp_path, monkeypatch):
+    if sys.platform != "win32":
+        pytest.skip("Windows SelectorEventLoop check")
+    import asyncio
+    from live_recorder_windows import server as server_mod
+    from live_recorder_windows.runtime import Target
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    root = tmp_path.resolve() / "selector_loop"
+    prepare_dedicated(Path.cwd(), root, port)
+    target = Target.resolve(root)
+    seen: list[str] = []
+
+    async def fake_serve(self, sock):
+        seen.append(type(asyncio.get_running_loop()).__name__)
+
+    monkeypatch.setattr(server_mod.Service, "serve", fake_serve)
+    server_mod.start(target)
+    assert seen and "Selector" in seen[0]

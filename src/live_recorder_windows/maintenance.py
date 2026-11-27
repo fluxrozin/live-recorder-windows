@@ -1,0 +1,780 @@
+"""M6 保全・保守・診断の共通Python処理（アーカイブ削除・ストレージ照合・バックアップ・停止中復元・診断JSON）。"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import shutil
+import sqlite3
+import tempfile
+import threading
+import time
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from uuid import uuid4
+
+import sqlalchemy as sa
+
+from .database import (
+    SCHEMA_REVISION,
+    broadcasts,
+    collection_gaps,
+    comments,
+    open_database,
+    retry_budgets,
+    segments,
+    sessions,
+)
+from .files import checked_local_path, file_identity, overlaps, publish_new, remove_owned, write_new
+from .media import MediaTools
+from .runtime import MAINT_REQUEST, RESTORE_MARKER, Target, exclusive, json_bytes, read_json, status
+
+PRESERVATION_DB = "preservation.sqlite3"
+
+
+def compute_code_revision() -> str:
+    """実行中ソース内容から決定的なコード識別子を算出する（診断契約：設計§17.3）。"""
+    pkg = Path(__file__).resolve().parent
+    digest = hashlib.sha256()
+    for path in sorted(pkg.glob("*.py")):
+        digest.update(path.name.encode("utf-8"))
+        digest.update(path.read_bytes())
+    return digest.hexdigest()[:12]
+
+
+# ------------------------------------------------------------ 共有保全ストア（復元対象外）
+def _preservation_path(control_dir: Path) -> Path:
+    return checked_local_path(control_dir / PRESERVATION_DB)
+
+
+def record_deleted_archive(control_dir: Path, session_id: str, platform: str, account: str, reason: str = "user_delete") -> None:
+    path = _preservation_path(control_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS deleted_archives("
+            "session_id TEXT PRIMARY KEY, platform TEXT NOT NULL, account TEXT NOT NULL, deleted_at TEXT NOT NULL, reason TEXT NOT NULL)"
+        )
+        db.execute(
+            "INSERT OR REPLACE INTO deleted_archives VALUES (?, ?, ?, ?, ?)",
+            (session_id, platform, account, datetime.now(UTC).isoformat(), reason),
+        )
+
+
+def list_deleted_archive_ids(control_dir: Path) -> set[str]:
+    path = _preservation_path(control_dir)
+    if not path.is_file():
+        return set()
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
+        rows = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='deleted_archives'").fetchall()
+        if not rows:
+            return set()
+        return {row[0] for row in db.execute("SELECT session_id FROM deleted_archives").fetchall()}
+
+
+def is_retention_expansion(old_enabled: bool, old_days: int, new_enabled: bool, new_days: int) -> bool:
+    """自動削除の有効化または保持日数の実質短縮（削除範囲拡大）かを判定する（要求§11.8.1）。"""
+    if not new_enabled or new_days <= 0:
+        return False
+    if not old_enabled or old_days <= 0:
+        return True
+    return new_days < old_days
+
+
+def record_retention_approval(control_dir: Path, enabled: bool, days: int) -> None:
+    path = _preservation_path(control_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS retention_approval("
+            "id INTEGER PRIMARY KEY CHECK (id = 1), enabled INTEGER NOT NULL, days INTEGER NOT NULL, updated_at TEXT NOT NULL)"
+        )
+        db.execute(
+            "INSERT OR REPLACE INTO retention_approval VALUES (1, ?, ?, ?)",
+            (1 if enabled else 0, int(days), datetime.now(UTC).isoformat()),
+        )
+
+
+def check_retention_approval(control_dir: Path, settings: dict) -> tuple[bool, str]:
+    """直接TOML編集による無承認の削除範囲拡大を検出し、未承認なら自動削除を保留する。"""
+    enabled = bool(settings["storage"]["auto_delete_enabled"])
+    days = int(settings["storage"]["archive_retention_days"])
+    if not enabled or days <= 0:
+        return True, ""
+    path = _preservation_path(control_dir)
+    if not path.is_file():
+        return False, "自動削除の承認記録がないため保留しています（設定画面で明示確認してください）"
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
+        has = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='retention_approval'").fetchall()
+        if not has:
+            return False, "自動削除の承認記録がないため保留しています（設定画面で明示確認してください）"
+        row = db.execute("SELECT enabled, days FROM retention_approval WHERE id = 1").fetchone()
+    if row is None:
+        return False, "自動削除の承認記録がないため保留しています"
+    if is_retention_expansion(bool(row[0]), int(row[1]), enabled, days):
+        return False, "直接編集により削除範囲が前回承認より拡大されたため自動削除を保留しています"
+    return True, ""
+
+
+def run_retention_sweep(engine, control_dir: Path, settings: dict, *, active_session_ids: set[str], now: datetime | None = None) -> dict:
+    """保存期限（ended_at起算）を超過した確定アーカイブを安全条件確認の上で一括削除する。"""
+    if not settings["storage"]["auto_delete_enabled"]:
+        return {"state": "disabled", "deleted": 0, "deferred": 0}
+    days = int(settings["storage"]["archive_retention_days"])
+    if days <= 0:
+        return {"state": "unlimited", "deleted": 0, "deferred": 0}
+    if (control_dir / RESTORE_MARKER).exists() or (control_dir / "restore.json").exists():
+        return {"state": "held", "reason": "restore_pending", "deleted": 0, "deferred": 0}
+    approved, reason = check_retention_approval(control_dir, settings)
+    if not approved:
+        return {"state": "held", "reason": reason, "deleted": 0, "deferred": 0}
+    cutoff = ((now or datetime.now(UTC)) - timedelta(days=days)).isoformat()
+    with engine.connect() as conn:
+        candidates = conn.scalars(
+            sa.select(sessions.c.id).where(sessions.c.ended_at.is_not(None), sessions.c.ended_at <= cutoff)
+        ).all()
+    deleted = deferred = 0
+    for sid in candidates:
+        if sid in active_session_ids:
+            deferred += 1
+            continue
+        try:
+            delete_archive(engine, control_dir, sid, active_session_ids=active_session_ids)
+            deleted += 1
+        except (RuntimeError, LookupError, ValueError, OSError):
+            deferred += 1
+    return {"state": "completed", "deleted": deleted, "deferred": deferred}
+
+
+# ------------------------------------------------------------ アーカイブ全体削除（設計§18.1）
+def delete_archive(engine, control_dir: Path, session_id: str, *, active_session_ids: set[str]) -> dict:
+    """確定終了済みアーカイブの管理ファイルを所有・世代照合して全削除し、確認後にDBを削除・最小記録を保持する。"""
+    if (control_dir / RESTORE_MARKER).exists() or (control_dir / "restore.json").exists():
+        raise RuntimeError("未完了の復元処理があるため削除できません")
+    if session_id in active_session_ids:
+        raise RuntimeError("稼働中の録画セッションは削除できません")
+    with engine.connect() as conn:
+        sess = conn.execute(sa.select(sessions).where(sessions.c.id == session_id)).first()
+        if sess is None:
+            raise LookupError("対象のセッションが見つかりません")
+        if sess.ended_at is None:
+            raise RuntimeError("取得が確定終了していないセッションは削除できません")
+        segs = conn.execute(sa.select(segments).where(segments.c.session_id == session_id)).all()
+        for seg in segs:
+            if seg.state == "pending" or seg.speech_state in {"pending", "running"} or seg.ass_state in {"pending", "running"}:
+                raise RuntimeError("字幕生成または確定処理が進行中のため削除できません")
+        b_row = conn.execute(
+            sa.text("SELECT platform, account FROM broadcasts WHERE id = :bid"), {"bid": sess.broadcast_id}
+        ).first()
+        platform = b_row.platform if b_row else "unknown"
+        account = b_row.account if b_row else "unknown"
+
+    # 1) 全管理ファイルの所有・世代を照合して削除（1つでも失敗したらDB削除へ進まない）
+    targets: list[tuple[Path, tuple[int, int]]] = []
+    for seg in segs:
+        for path_col, vol_col, fid_col in (
+            ("path", "volume_id", "file_id"),
+            ("srt_path", "srt_volume_id", "srt_file_id"),
+            ("speech_path", "speech_volume_id", "speech_file_id"),
+            ("ass_path", "ass_volume_id", "ass_file_id"),
+        ):
+            raw_path = getattr(seg, path_col, None)
+            vol, fid = getattr(seg, vol_col, None), getattr(seg, fid_col, None)
+            if raw_path:
+                p = checked_local_path(Path(raw_path))
+                if p.exists():
+                    if not vol or not fid:
+                        raise ValueError(f"管理ファイルの所有世代が不明のため削除を拒否しました: {p.name}")
+                    targets.append((p, (int(vol), int(fid))))
+
+    removed_files = 0
+    for p, expected_id in targets:
+        remove_owned(p, expected_id)
+        removed_files += 1
+
+    # 2) 全ファイル削除確認後にDB行を単一取引で削除
+    with engine.begin() as conn:
+        conn.execute(collection_gaps.delete().where(collection_gaps.c.session_id == session_id))
+        conn.execute(comments.delete().where(comments.c.session_id == session_id))
+        conn.execute(segments.delete().where(segments.c.session_id == session_id))
+        conn.execute(sessions.delete().where(sessions.c.id == session_id))
+
+    # 3) 復元対象外の共有保全ストアに削除最小記録を保持（復元による復活防止）
+    record_deleted_archive(control_dir, session_id, platform, account)
+    return {"session_id": session_id, "deleted": True, "removed_files": removed_files}
+
+
+# ------------------------------------------------------------ 非同期読取専用ストレージ照合（設計§15.6）
+class StorageReconciler:
+    def __init__(self, engine, settings: dict, recording_root: Path, instance_id: str, recorder, events):
+        self.engine = engine
+        self.settings = settings
+        self.recording_root = checked_local_path(recording_root)
+        self.instance_id = instance_id
+        self.recorder = recorder
+        self.events = events
+        self._lock = threading.Lock()
+        self._cancel = threading.Event()
+        self._running = False
+        self._latest: dict | None = None
+
+    def latest(self) -> dict | None:
+        with self._lock:
+            return dict(self._latest) if self._latest else None
+
+    def cancel(self) -> dict:
+        self._cancel.set()
+        return {"cancelling": True}
+
+    def start(self) -> dict:
+        with self._lock:
+            if self._running and self._latest:
+                return dict(self._latest)
+            self._running = True
+            self._cancel.clear()
+            run_id = uuid4().hex
+            self._latest = {
+                "run_id": run_id,
+                "instance_id": self.instance_id,
+                "state": "running",
+                "started_at": datetime.now(UTC).isoformat(),
+                "finished_at": None,
+                "checked": 0,
+                "ok": 0,
+                "anomaly_total": 0,
+                "unconfirmed": 0,
+                "anomalies": [],
+                "truncated": False,
+            }
+        threading.Thread(target=self._run, args=(run_id,), name="storage-reconcile", daemon=True).start()
+        self.events.notify("system")
+        return self.latest()
+
+    def _run(self, run_id: str) -> None:
+        policy = self.settings["storage"]["reconciliation"]
+        batch_size = int(policy["batch_size"])
+        timeout = float(policy["timeout_seconds"])
+        display_limit = int(policy["display_limit"])
+        deadline = time.monotonic() + timeout
+        checked = ok = anomaly_total = unconfirmed = 0
+        anomalies: list[dict] = []
+        final_state = "completed"
+
+        try:
+            with self.engine.connect() as conn:
+                rows = conn.execute(sa.select(segments).where(segments.c.state == "valid")).all()
+            items: list[tuple[str, str, str, str | None, str | None, int | None]] = []
+            for seg in rows:
+                for kind, pcol, vcol, fcol, scol in (
+                    ("video", "path", "volume_id", "file_id", "size_bytes"),
+                    ("comment_srt", "srt_path", "srt_volume_id", "srt_file_id", None),
+                    ("speech_srt", "speech_path", "speech_volume_id", "speech_file_id", None),
+                    ("ass", "ass_path", "ass_volume_id", "ass_file_id", None),
+                ):
+                    raw_p = getattr(seg, pcol, None)
+                    if raw_p:
+                        items.append((seg.id, kind, raw_p, getattr(seg, vcol, None), getattr(seg, fcol, None), getattr(seg, scol, None) if scol else None))
+
+            for idx, (seg_id, kind, raw_p, vol, fid, expected_size) in enumerate(items):
+                if self._cancel.is_set():
+                    final_state = "cancelled"
+                    break
+                if time.monotonic() >= deadline:
+                    final_state = "partial"
+                    break
+                checked += 1
+                try:
+                    p = checked_local_path(Path(raw_p))
+                    if not overlaps(p, self.recording_root):
+                        anomaly_total += 1
+                        if len(anomalies) < display_limit:
+                            anomalies.append({"segment_id": seg_id, "kind": kind, "file": p.name, "issue": "outside_root"})
+                    elif not p.is_file():
+                        anomaly_total += 1
+                        if len(anomalies) < display_limit:
+                            anomalies.append({"segment_id": seg_id, "kind": kind, "file": p.name, "issue": "missing"})
+                    elif vol and fid and file_identity(p) != (int(vol), int(fid)):
+                        anomaly_total += 1
+                        if len(anomalies) < display_limit:
+                            anomalies.append({"segment_id": seg_id, "kind": kind, "file": p.name, "issue": "identity_mismatch"})
+                    elif expected_size is not None and p.stat().st_size != expected_size:
+                        anomaly_total += 1
+                        if len(anomalies) < display_limit:
+                            anomalies.append({"segment_id": seg_id, "kind": kind, "file": p.name, "issue": "size_mismatch"})
+                    else:
+                        ok += 1
+                except (OSError, ValueError):
+                    unconfirmed += 1
+                if (idx + 1) % batch_size == 0:
+                    time.sleep(0.05 if self.recorder.active else 0.005)
+        except Exception:
+            final_state = "failed"
+        finally:
+            with self._lock:
+                self._running = False
+                if self._latest and self._latest["run_id"] == run_id:
+                    self._latest.update({
+                        "state": final_state,
+                        "finished_at": datetime.now(UTC).isoformat(),
+                        "checked": checked,
+                        "ok": ok,
+                        "anomaly_total": anomaly_total,
+                        "unconfirmed": unconfirmed,
+                        "anomalies": anomalies,
+                        "truncated": anomaly_total > display_limit,
+                    })
+            self.events.notify("system")
+
+
+# ------------------------------------------------------------ SQLite Online Backup・停止中DB復元
+def backup_database(db_path: Path, destination: Path) -> dict:
+    """SQLite Online Backup API で一貫したスナップショットを非上書き保存する。"""
+    source = checked_local_path(db_path)
+    dest = checked_local_path(destination)
+    if not source.is_file():
+        raise FileNotFoundError("業務DBが見つかりません")
+    if dest.exists():
+        raise FileExistsError("指定したバックアップ先はすでに存在します。別名を指定してください")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    handle, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=".backup-", suffix=".sqlite3")
+    os.close(handle)
+    tmp_path = checked_local_path(Path(tmp_name))
+    try:
+        with closing(sqlite3.connect(f"file:{source}?mode=ro", uri=True)) as src, closing(sqlite3.connect(tmp_path)) as dst:
+            src.backup(dst)
+        identity = file_identity(tmp_path)
+        publish_new(tmp_path, dest, expected_id=identity)
+        return {
+            "path": str(dest),
+            "size_bytes": dest.stat().st_size,
+            "created_at": datetime.now(UTC).isoformat(),
+            "warning": "バックアップには過去のコメント本文や投稿者情報が含まれます。保管場所を管理し、不要時は安全に削除してください。",
+        }
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def inspect_restore_candidate(candidate_path: Path) -> dict:
+    """復元候補DBを読取専用で検査する（PRAGMA integrity_check・Alembic版・件数）。"""
+    path = checked_local_path(candidate_path)
+    if not path.is_file():
+        raise FileNotFoundError("復元候補ファイルが見つかりません")
+    identity = file_identity(path)
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
+        integrity = [r[0] for r in db.execute("PRAGMA integrity_check").fetchall()]
+        if integrity != ["ok"]:
+            raise ValueError(f"候補DBの整合性検査に失敗しました: {integrity[:3]}")
+        versions = [r[0] for r in db.execute("SELECT version_num FROM alembic_version").fetchall()]
+        if versions != [SCHEMA_REVISION]:
+            raise ValueError(f"候補DBのAlembic版が一致しません（検出: {versions} / 期待: {SCHEMA_REVISION}）")
+        session_count = db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+        streamer_count = db.execute("SELECT COUNT(*) FROM streamers WHERE registered = 1 AND archived_at IS NULL").fetchone()[0]
+    return {
+        "candidate_path": str(path),
+        "volume_id": str(identity[0]),
+        "file_id": str(identity[1]),
+        "size_bytes": path.stat().st_size,
+        "schema_revision": SCHEMA_REVISION,
+        "sessions": session_count,
+        "streamers": streamer_count,
+        "valid": True,
+    }
+
+
+def stage_restore_request(target: Target, *, instance_id: str, config_revision: str, candidate_path: Path) -> dict:
+    """Web確認済みの復元要求を所有者限定control領域へ保存する（Qt/CLI保守入口が実行）。"""
+    info = inspect_restore_candidate(candidate_path)
+    req_path = target.control / MAINT_REQUEST
+    req_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "kind": "restore",
+        "project_root": str(target.root),
+        "instance_id": instance_id,
+        "config_revision": config_revision,
+        "candidate_path": info["candidate_path"],
+        "volume_id": info["volume_id"],
+        "file_id": info["file_id"],
+        "staged_at": datetime.now(UTC).isoformat(),
+    }
+    if req_path.exists():
+        req_path.unlink()
+    write_new(req_path, json_bytes(payload))
+    return payload
+
+
+def read_maintenance_request(target: Target) -> dict | None:
+    req_path = target.control / MAINT_REQUEST
+    if not req_path.is_file():
+        return None
+    try:
+        payload = read_json(req_path)
+    except (OSError, ValueError):
+        return None
+    if payload.get("project_root") != str(target.root) or payload.get("kind") not in {"restore", "restart"}:
+        return None
+    return payload
+
+
+def stage_restart_request(target: Target, *, instance_id: str, config_revision: str) -> dict:
+    """Web確認済みの再起動要求を所有者限定control領域へ保存する（Qtトレイが安全停止→再起動を実行）。"""
+    req_path = target.control / MAINT_REQUEST
+    req_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "kind": "restart",
+        "project_root": str(target.root),
+        "instance_id": instance_id,
+        "config_revision": config_revision,
+        "staged_at": datetime.now(UTC).isoformat(),
+    }
+    if req_path.exists():
+        req_path.unlink()
+    write_new(req_path, json_bytes(payload))
+    return payload
+
+
+def execute_stopped_restore(target: Target, candidate_path: Path, *, expected_identity: tuple[int, int] | None = None) -> dict:
+    """停止中DB復元（排他→現行退避→DB外マーカー→WAL非混在交換→非巻戻り／削除記録／媒体照合→確定または差戻し）。"""
+    target.check_owner(allow_pending_restore=True)
+    with exclusive(target.run_lock, create=True):
+        if target.endpoint.exists() or target.stop_file.exists():
+            raise RuntimeError("バックエンドの安全停止が確認できないため復元を実行できません")
+        marker = target.control / RESTORE_MARKER
+        if target.has_pending_restore():
+            raise RuntimeError("前回の未完了復元マーカーが残っています。先に再照合または差戻しを行ってください")
+        _, settings = target.load()
+        data_dir, _, rec_root = target.directories(settings)
+        db_path = checked_local_path(data_dir / "live-recorder.sqlite3")
+        cand = checked_local_path(candidate_path)
+        info = inspect_restore_candidate(cand)
+        if expected_identity and (int(info["volume_id"]), int(info["file_id"])) != expected_identity:
+            raise ValueError("復元候補ファイルの同一性が確認時点と一致しません")
+
+        # 現行DBの非巻戻り情報（手動停止抑止・試行予算）を退避前に取得
+        live_suppressed: list[tuple[str, str, str, str | None]] = []
+        live_budgets: list[dict] = []
+        backup_dest = checked_local_path(target.control / f"restore-backup-{uuid4().hex}.sqlite3")
+        if db_path.is_file():
+            with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as live_db:
+                live_suppressed = [
+                    (r[0], r[1], r[2], r[3])
+                    for r in live_db.execute(
+                        "SELECT platform, external_id, auto_suppressed_at, auto_suppressed_reason "
+                        "FROM broadcasts WHERE auto_suppressed_at IS NOT NULL"
+                    ).fetchall()
+                ]
+                cols = [d[0] for d in live_db.execute("SELECT * FROM retry_budgets LIMIT 0").description]
+                live_budgets = [dict(zip(cols, r, strict=False)) for r in live_db.execute("SELECT * FROM retry_budgets").fetchall()]
+            backup_database(db_path, backup_dest)
+
+        # DB外マーカー作成
+        write_new(marker, json_bytes({
+            "project_root": str(target.root),
+            "db_path": str(db_path),
+            "backup_path": str(backup_dest),
+            "candidate_path": str(cand),
+            "started_at": datetime.now(UTC).isoformat(),
+        }))
+        marker_id = file_identity(marker)
+
+        try:
+            # 異なるDBのWAL/SHMを混在させない
+            for suffix in ("-wal", "-shm"):
+                sidecar = Path(str(db_path) + suffix)
+                sidecar.unlink(missing_ok=True)
+            shutil.copy2(cand, db_path)
+
+            # 復元後検証＋削除済みアーカイブ非復活＋停止抑止／試行予算の非巻戻り＋媒体照合
+            engine = open_database(db_path, settings["database"]["busy_timeout_ms"])
+            try:
+                deleted_ids = list_deleted_archive_ids(target.control)
+                purged = 0
+                preserved_suppressions = 0
+                preserved_budgets = 0
+                media_held = 0
+                with engine.begin() as conn:
+                    if deleted_ids:
+                        existing = set(conn.scalars(sa.select(sessions.c.id).where(sessions.c.id.in_(deleted_ids))).all())
+                        if existing:
+                            conn.execute(collection_gaps.delete().where(collection_gaps.c.session_id.in_(existing)))
+                            conn.execute(comments.delete().where(comments.c.session_id.in_(existing)))
+                            conn.execute(segments.delete().where(segments.c.session_id.in_(existing)))
+                            conn.execute(sessions.delete().where(sessions.c.id.in_(existing)))
+                            purged = len(existing)
+
+                    # 手動停止による配信単位自動抑止を巻き戻さない
+                    for plat, ext_id, sup_at, sup_reason in live_suppressed:
+                        res = conn.execute(
+                            broadcasts.update()
+                            .where(
+                                broadcasts.c.platform == plat,
+                                broadcasts.c.external_id == ext_id,
+                                broadcasts.c.auto_suppressed_at.is_(None),
+                            )
+                            .values(auto_suppressed_at=sup_at, auto_suppressed_reason=sup_reason)
+                        )
+                        preserved_suppressions += max(0, res.rowcount)
+
+                    # 試行予算の消費・抑止を巻き戻さない
+                    for b in live_budgets:
+                        cur = conn.execute(
+                            sa.select(retry_budgets).where(retry_budgets.c.owner_key == b["owner_key"])
+                        ).first()
+                        if cur is None:
+                            conn.execute(retry_budgets.insert().values(**b))
+                            preserved_budgets += 1
+                        elif int(b["consumed"]) > int(cur.consumed) or (b["suppression_reason"] and not cur.suppression_reason):
+                            conn.execute(
+                                retry_budgets.update()
+                                .where(retry_budgets.c.owner_key == b["owner_key"])
+                                .values(
+                                    consumed=max(int(cur.consumed), int(b["consumed"])),
+                                    suppression_reason=b["suppression_reason"] or cur.suppression_reason,
+                                    next_allowed_at=b["next_allowed_at"] or cur.next_allowed_at,
+                                    updated_at=b["updated_at"],
+                                )
+                            )
+                            preserved_budgets += 1
+
+                    # 復元DBの確定媒体・字幕パス・実体世代を照合（ルート外や別実体は安全のため保留／差戻し対象）
+                    checked_root = checked_local_path(rec_root)
+                    for seg in conn.execute(sa.select(segments).where(segments.c.state == "valid")).all():
+                        seg_held = False
+                        for pcol, vcol, fcol in (
+                            ("path", "volume_id", "file_id"),
+                            ("srt_path", "srt_volume_id", "srt_file_id"),
+                            ("speech_path", "speech_volume_id", "speech_file_id"),
+                            ("ass_path", "ass_volume_id", "ass_file_id"),
+                        ):
+                            raw_p = getattr(seg, pcol, None)
+                            if not raw_p:
+                                continue
+                            managed_path = checked_local_path(Path(raw_p))
+                            if not overlaps(managed_path, checked_root):
+                                raise ValueError(f"復元候補に管理録画ルート外のパスが含まれます: {managed_path.name}")
+                            vol = getattr(seg, vcol, None)
+                            fid = getattr(seg, fcol, None)
+                            if managed_path.is_file() and vol and fid:
+                                if file_identity(managed_path) != (int(vol), int(fid)):
+                                    seg_held = True
+                        if seg_held:
+                            conn.execute(segments.update().where(segments.c.id == seg.id).values(state="held"))
+                            media_held += 1
+            finally:
+                engine.dispose()
+
+            remove_owned(marker, marker_id)
+            (target.control / MAINT_REQUEST).unlink(missing_ok=True)
+            return {
+                "state": "restored",
+                "backup_path": str(backup_dest),
+                "purged_deleted_archives": purged,
+                "preserved_suppressions": preserved_suppressions,
+                "preserved_budgets": preserved_budgets,
+                "media_held": media_held,
+            }
+        except Exception as exc:
+            # 安全な差戻しを試行。差戻し不能ならマーカーを維持して停止中保留。
+            if backup_dest.is_file():
+                try:
+                    for suffix in ("-wal", "-shm"):
+                        Path(str(db_path) + suffix).unlink(missing_ok=True)
+                    shutil.copy2(backup_dest, db_path)
+                    open_database(db_path, settings["database"]["busy_timeout_ms"]).dispose()
+                    remove_owned(marker, marker_id)
+                    return {"state": "rolled_back", "reason": str(exc)[:200], "backup_path": str(backup_dest)}
+                except Exception as rb_exc:
+                    return {"state": "held_stopped", "reason": f"復元失敗・差戻し不能: {rb_exc}"[:200], "marker": str(marker)}
+            return {"state": "held_stopped", "reason": str(exc)[:200], "marker": str(marker)}
+
+
+def rollback_pending_restore(target: Target) -> dict:
+    """未完了復元マーカーが残っている場合に退避DBへ差し戻す（限定復旧入口）。"""
+    target.check_owner(allow_pending_restore=True)
+    with exclusive(target.run_lock, create=True):
+        if target.endpoint.exists() or target.stop_file.exists():
+            raise RuntimeError("停止未確認のため差戻しを実行できません")
+        marker = target.control / RESTORE_MARKER
+        legacy_marker = target.control / "restore.json"
+        active_marker = marker if marker.exists() else (legacy_marker if legacy_marker.exists() else None)
+        if active_marker is None:
+            return {"state": "no_pending_restore"}
+        data = read_json(active_marker)
+        if "backup_path" not in data or "db_path" not in data:
+            _, settings = target.load()
+            data_dir, _, _ = target.directories(settings)
+            db_file = checked_local_path(data_dir / "live-recorder.sqlite3")
+            if db_file.is_file():
+                open_database(db_file, settings["database"]["busy_timeout_ms"]).dispose()
+            remove_owned(active_marker, file_identity(active_marker))
+            return {"state": "cleared_legacy_marker"}
+        backup = checked_local_path(Path(data["backup_path"]))
+        db_path = checked_local_path(Path(data["db_path"]))
+        if not backup.is_file():
+            raise FileNotFoundError("退避DBが見つからないため差戻しできません")
+        for suffix in ("-wal", "-shm"):
+            Path(str(db_path) + suffix).unlink(missing_ok=True)
+        shutil.copy2(backup, db_path)
+        _, settings = target.load()
+        open_database(db_path, settings["database"]["busy_timeout_ms"]).dispose()
+        remove_owned(active_marker, file_identity(active_marker))
+        return {"state": "rolled_back", "backup_path": str(backup)}
+
+
+# ------------------------------------------------------------ 読取専用診断JSON（設計§17.3）
+def _read_hkcu_run_entry() -> dict:
+    if os.name != "nt":
+        return {"supported": False, "registered": False, "value": None}
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_READ) as key:
+            val, _ = winreg.QueryValueEx(key, "LiveRecorderWindowsTray")
+            return {"supported": True, "registered": True, "value": str(val)}
+    except FileNotFoundError:
+        return {"supported": True, "registered": False, "value": None}
+    except OSError as exc:
+        return {"supported": True, "registered": None, "error": str(exc)}
+
+
+def diagnose(target: Target) -> tuple[dict, int]:
+    """読取専用診断（DB作成・Alembic移行・設定初期化・外部通信を行わない）。
+
+    終了コード: ok=0, partial=1, unavailable=2, target_mismatch=3
+    """
+    observed = datetime.now(UTC).isoformat()
+    warnings: list[dict] = []
+    errors: list[dict] = []
+    components: dict = {}
+
+    # 1) 所有・対象確認
+    try:
+        if target.control.joinpath("owner.json").exists():
+            target.check_owner(allow_pending_restore=True)
+    except ValueError as exc:
+        errors.append({"code": "TARGET_MISMATCH", "message": str(exc)})
+        return {
+            "schema_version": 1, "instance_id": None, "code_revision": None, "started_at": None,
+            "observed_at": observed, "status": "target_mismatch", "components": components,
+            "warnings": warnings, "errors": errors,
+        }, 3
+
+    st, endpoint_data = status(target)
+    if st["state"] == "conflict":
+        errors.append({"code": "TARGET_MISMATCH", "message": "別対象または競合するリスナーが検出されました"})
+        return {
+            "schema_version": 1, "instance_id": st.get("instance_id"), "code_revision": None, "started_at": None,
+            "observed_at": observed, "status": "target_mismatch", "components": {"backend": st},
+            "warnings": warnings, "errors": errors,
+        }, 3
+
+    components["backend"] = {"state": st["state"], "url": st.get("url"), "observed_at": observed}
+    instance_id = st.get("instance_id") if st["state"] == "running" else None
+    code_rev = (endpoint_data or {}).get("code_revision") if st["state"] == "running" else compute_code_revision()
+    started_at = (endpoint_data or {}).get("started_at") if st["state"] == "running" else None
+
+    # 2) 設定（読取専用、未初期化は初期化せず報告）
+    settings = None
+    if target.config.is_file():
+        try:
+            _, settings = target.load()
+            components["config"] = {"state": "ok", "web_port": settings["server"]["web_port"], "observed_at": observed}
+        except (OSError, ValueError) as exc:
+            errors.append({"code": "CONFIG_INVALID", "message": str(exc)})
+            components["config"] = {"state": "error", "reason": str(exc), "observed_at": observed}
+    else:
+        warnings.append({"code": "CONFIG_UNINITIALIZED", "message": "運用config.tomlはまだ作成されていません"})
+        components["config"] = {"state": "uninitialized", "observed_at": observed}
+
+    # 3) DB・保存先（読取専用のみ）
+    if settings is not None:
+        try:
+            data_dir, state_dir, rec_root = target.directories(settings)
+        except (OSError, ValueError) as exc:
+            errors.append({"code": "DIRECTORY_INVALID", "message": str(exc)})
+            components["directories"] = {"state": "error", "reason": str(exc), "observed_at": observed}
+            components["tray"] = {"state": "unknown", "autostart": _read_hkcu_run_entry(), "observed_at": observed}
+            data_dir = state_dir = rec_root = None
+        if data_dir is not None and state_dir is not None and rec_root is not None:
+            db_file = data_dir / "live-recorder.sqlite3"
+            if db_file.is_file():
+                try:
+                    with closing(sqlite3.connect(f"file:{db_file}?mode=ro", uri=True)) as db:
+                        qc = [r[0] for r in db.execute("PRAGMA quick_check").fetchall()]
+                        ver = [r[0] for r in db.execute("SELECT version_num FROM alembic_version").fetchall()]
+                    components["database"] = {"state": "ok" if qc == ["ok"] else "error", "schema_revision": ver[0] if ver else None, "observed_at": observed}
+                except sqlite3.Error as exc:
+                    errors.append({"code": "DB_UNREADABLE", "message": str(exc)})
+                    components["database"] = {"state": "error", "reason": str(exc), "observed_at": observed}
+            else:
+                components["database"] = {"state": "uninitialized", "observed_at": observed}
+            media_ok = target.media_ready(settings, rec_root)
+            components["media_root"] = {"state": "ok" if media_ok else "held", "confirmed": settings["paths"]["existing_roots_confirmed"], "observed_at": observed}
+            if not media_ok:
+                warnings.append({"code": "MEDIA_ROOT_HELD", "message": "録画先の保護確認または保存先が未成立です"})
+            # トレイ診断（tray.log＋HKCU Run）
+            tray_log = state_dir / "logs" / "tray.log"
+            last_tray_line = None
+            if tray_log.is_file():
+                try:
+                    lines = tray_log.read_text(encoding="utf-8", errors="replace").splitlines()
+                    last_tray_line = lines[-1][:200] if lines else None
+                except OSError:
+                    pass
+            run_reg = _read_hkcu_run_entry()
+            components["tray"] = {
+                "state": "absent_ok",
+                "autostart": run_reg,
+                "target_match": bool(run_reg.get("value") and str(target.root) in str(run_reg.get("value"))),
+                "last_log": last_tray_line,
+                "observed_at": observed,
+            }
+    else:
+        components["tray"] = {"state": "unknown", "autostart": _read_hkcu_run_entry(), "observed_at": observed}
+
+    # 4) FFmpeg/ffprobe
+    try:
+        tools = MediaTools.resolve(settings["paths"]["ffmpeg_bin"] if settings else "")
+        components["media_tools"] = {"state": "ok", "release": tools.release, "https": tools.https, "observed_at": observed}
+    except Exception as exc:
+        warnings.append({"code": "MEDIA_TOOLS_UNAVAILABLE", "message": str(exc)})
+        components["media_tools"] = {"state": "unavailable", "reason": str(exc), "observed_at": observed}
+
+    # 5) 復旧・復元マーカー
+    pending_restore = target.has_pending_restore()
+    pending_recovery = target.recovery_marker.exists()
+    components["maintenance"] = {
+        "restore_pending": pending_restore,
+        "recovery_pending": pending_recovery,
+        "staged_request": read_maintenance_request(target),
+        "observed_at": observed,
+    }
+    if pending_restore or pending_recovery:
+        errors.append({"code": "MAINTENANCE_PENDING", "message": "未完了の復旧または復元マーカーがあります"})
+
+    if errors:
+        unavailable_hit = (
+            st["state"] == "unknown"
+            or components.get("config", {}).get("state") == "error"
+            or components.get("directories", {}).get("state") == "error"
+            or pending_restore
+        )
+        overall, code = ("unavailable", 2) if unavailable_hit else ("partial", 1)
+    elif warnings:
+        overall, code = "partial", 1
+    else:
+        overall, code = "ok", 0
+
+    return {
+        "schema_version": 1,
+        "instance_id": instance_id,
+        "code_revision": code_rev,
+        "started_at": started_at,
+        "observed_at": observed,
+        "status": overall,
+        "components": components,
+        "warnings": warnings,
+        "errors": errors,
+    }, code

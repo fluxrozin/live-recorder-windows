@@ -1,0 +1,27 @@
+{
+  "coordinate_space": 64,
+  "geometry": {
+    "outer_radius": 32.0,
+    "ring_radius": 21.0,
+    "ring_width": 6.0,
+    "dot_radius": 13.0,
+    "rect_radius": 12.0,
+    "error_x_width": 12.0,
+    "error_x_start": 4.25,
+    "error_x_end": 59.75
+  },
+  "png_sizes": [16, 20, 24, 28, 32, 40, 48, 64, 96, 128, 256, 512],
+  "ico_sizes": [16, 20, 24, 28, 32, 40, 48, 64, 96, 128, 256],
+  "states": {
+    "monitoring": { "base": "#1D4ED8", "ring": "#60A5FA", "dot": "#DBEAFE", "error_x": null },
+    "recording":  { "base": "#B91C1C", "ring": "#F87171", "dot": "#FEE2E2", "error_x": null },
+    "stopped":    { "base": "#525252", "ring": "#A3A3A3", "dot": "#E5E5E5", "error_x": null },
+    "processing": { "base": "#6D28D9", "ring": "#A78BFA", "dot": "#EDE9FE", "error_x": null },
+    "error":      { "base": "#525252", "ring": "#A3A3A3", "dot": "#E5E5E5", "error_x": "#EF2020" }
+  },
+  "brand": {
+    "brand-default":   { "base": "#1D4ED8", "ring": "#60A5FA", "dot": "#DBEAFE", "pulse": false },
+    "brand-recording": { "base": "#B91C1C", "ring": "#F87171", "dot": "#FEE2E2", "pulse": false },
+    "brand-recording-pulse": { "base": "#B91C1C", "ring": "#F87171", "dot": "#FEE2E2", "pulse": true }
+  }
+}

@@ -1,0 +1,198 @@
+"""音声認識モデル管理（要求§7.9：明示取得・manifest確定・自動取得禁止・使用中保護）。"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import tempfile
+import threading
+from datetime import UTC, datetime
+from pathlib import Path
+from uuid import uuid4
+
+from .files import checked_local_path
+from .logs import redact
+
+ALLOWED_MODELS = {
+    "large-v3": {"repo_id": "Systran/faster-whisper-large-v3", "label": "Whisper large-v3"},
+    "large-v3-turbo": {"repo_id": "mobiuslabsgmbh/faster-whisper-large-v3-turbo", "label": "Whisper large-v3-turbo"},
+}
+REQUIRED_MODEL_FILES = ("model.bin", "config.json")
+
+
+def _default_hf_download(repo_id: str, staging_dir: Path, token: str | None) -> str:
+    """許可済み配布元（Hugging Face）から一時ディレクトリへ取得し確定revisionを返す。"""
+    from huggingface_hub import HfApi, snapshot_download
+
+    api = HfApi(token=token or False)
+    info = api.model_info(repo_id, token=token or False)
+    revision = str(info.sha or "main")
+    snapshot_download(
+        repo_id=repo_id,
+        revision=revision,
+        local_dir=str(staging_dir),
+        token=token or False,
+    )
+    return revision
+
+
+class ModelManager:
+    def __init__(
+        self, data_dir: Path, settings: dict, secrets, events, *,
+        allow_download: bool = False, download_fn=None,
+    ):
+        self.models_dir = checked_local_path(data_dir / "models")
+        self.settings = settings
+        self.secrets = secrets
+        self.events = events
+        self.allow_download = allow_download
+        self.download_fn = download_fn or _default_hf_download
+        self.lock = threading.Lock()
+        self._jobs: dict[str, dict] = {}
+        self._threads: dict[str, threading.Thread] = {}
+
+    def model_path(self, name: str) -> Path:
+        if name not in ALLOWED_MODELS:
+            raise ValueError("許可されていないモデル名です")
+        return checked_local_path(self.models_dir / name)
+
+    def read_manifest(self, name: str) -> dict | None:
+        manifest = self.model_path(name) / "manifest.json"
+        if not manifest.is_file():
+            return None
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        if not isinstance(data, dict) or data.get("complete") is not True or data.get("model") != name:
+            return None
+        target = self.model_path(name)
+        if not all((target / req).is_file() for req in REQUIRED_MODEL_FILES):
+            return None
+        return data
+
+    def is_ready(self, name: str) -> bool:
+        return self.read_manifest(name) is not None
+
+    def list_models(self) -> list[dict]:
+        configured = self.settings["subtitles"]["speech"]["speech_model"]
+        items = []
+        with self.lock:
+            jobs = dict(self._jobs)
+        for name, meta in ALLOWED_MODELS.items():
+            manifest = self.read_manifest(name)
+            job = jobs.get(name)
+            if job and job.get("state") == "downloading":
+                state = "downloading"
+            elif manifest is not None:
+                state = "ready"
+            elif job and job.get("state") == "failed":
+                state = "failed"
+            else:
+                state = "not_installed"
+            items.append({
+                "name": name,
+                "label": meta["label"],
+                "repo_id": meta["repo_id"],
+                "state": state,
+                "in_use": name == configured,
+                "revision": manifest.get("revision") if manifest else None,
+                "completed_at": manifest.get("completed_at") if manifest else None,
+                "path": str(self.model_path(name)),
+                "progress": job.get("progress") if job else (100 if manifest else 0),
+                "error": job.get("error") if job else None,
+            })
+        return items
+
+    def _run_download(self, name: str) -> None:
+        repo_id = ALLOWED_MODELS[name]["repo_id"]
+        self.models_dir.mkdir(parents=True, exist_ok=True)
+        staging = checked_local_path(self.models_dir / f".{name}.downloading-{uuid4().hex[:8]}")
+        staging.mkdir(parents=True, exist_ok=True)
+        token = self.secrets.get(self.settings["credentials"]["hf_token_env"])
+        try:
+            revision = str(self.download_fn(repo_id, staging, token) or "unknown")
+            missing = [req for req in REQUIRED_MODEL_FILES if not (staging / req).is_file()]
+            if missing:
+                raise ValueError(f"取得結果に必要ファイルが不足しています: {', '.join(missing)}")
+            completed_at = datetime.now(UTC).isoformat()
+            manifest_payload = {
+                "model": name,
+                "repo_id": repo_id,
+                "revision": revision,
+                "complete": True,
+                "completed_at": completed_at,
+                "required_files": list(REQUIRED_MODEL_FILES),
+            }
+            handle, tmp_manifest = tempfile.mkstemp(dir=staging, prefix=".manifest-")
+            try:
+                with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                    json.dump(manifest_payload, stream, ensure_ascii=False, indent=2)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(tmp_manifest, staging / "manifest.json")
+            except BaseException:
+                Path(tmp_manifest).unlink(missing_ok=True)
+                raise
+
+            final_dir = self.model_path(name)
+            if final_dir.exists():
+                backup_dir = checked_local_path(self.models_dir / f".{name}.replaced-{uuid4().hex[:8]}")
+                os.replace(final_dir, backup_dir)
+                try:
+                    os.replace(staging, final_dir)
+                except BaseException:
+                    os.replace(backup_dir, final_dir)
+                    raise
+                shutil.rmtree(backup_dir, ignore_errors=True)
+            else:
+                os.replace(staging, final_dir)
+            with self.lock:
+                self._jobs[name] = {
+                    "state": "ready",
+                    "progress": 100,
+                    "error": None,
+                    "revision": revision,
+                    "updated_at": completed_at,
+                }
+        except Exception as exc:
+            shutil.rmtree(staging, ignore_errors=True)
+            with self.lock:
+                self._jobs[name] = {
+                    "state": "failed",
+                    "progress": 0,
+                    "error": redact(str(exc))[:200],
+                    "updated_at": datetime.now(UTC).isoformat(),
+                }
+        finally:
+            self.events.notify("settings", "speech", "system")
+
+    def request_download(self, name: str) -> dict:
+        """許可済みモデルの明示取得を受け付ける（起動・推論・診断から自動取得しない）。"""
+        if name not in ALLOWED_MODELS:
+            raise ValueError("許可されていないモデル名です")
+        if self.is_ready(name):
+            return {"model": name, "state": "ready", "message": "このモデルは取得済みです"}
+        if not self.allow_download:
+            with self.lock:
+                self._jobs[name] = {
+                    "state": "failed",
+                    "progress": 0,
+                    "error": "モデル取得は明示許可・配布元確認が未確定のため保留中です",
+                    "updated_at": datetime.now(UTC).isoformat(),
+                }
+            self.events.notify("settings", "speech", "system")
+            raise PermissionError("モデル取得の明示許可が未確定のため実行を保留しました")
+        with self.lock:
+            if self._jobs.get(name, {}).get("state") == "downloading":
+                return {"model": name, "state": "downloading", "message": "取得を実行中です"}
+            self._jobs[name] = {
+                "state": "downloading", "progress": 10, "error": None,
+                "updated_at": datetime.now(UTC).isoformat(),
+            }
+            worker = threading.Thread(target=self._run_download, args=(name,), name=f"model-dl-{name}", daemon=True)
+            self._threads[name] = worker
+            worker.start()
+        self.events.notify("settings", "speech", "system")
+        return {"model": name, "state": "downloading", "message": "モデル取得を開始しました"}

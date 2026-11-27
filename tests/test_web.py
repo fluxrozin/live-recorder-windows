@@ -1,0 +1,427 @@
+import functools
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import httpx
+import pytest
+import tomlkit
+
+from live_recorder_windows.media import MediaTools
+from live_recorder_windows.runtime import prepare_dedicated
+
+
+class QuietHandler(SimpleHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+
+def wait_for(check, timeout, message):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = check()
+        if value:
+            return value
+        time.sleep(0.2)
+    pytest.fail(message)
+
+
+def test_existing_revision_0001_database_is_upgraded_once(tmp_path):
+    import sqlalchemy as sa
+
+    from live_recorder_windows.database import open_database
+
+    path = tmp_path / "old.sqlite3"
+    open_database(path, 1000).dispose()
+    engine = sa.create_engine(sa.URL.create("sqlite", database=str(path)))
+    with engine.begin() as connection:  # 0001時点のスキーマ（mode列なし）を再現する
+        connection.exec_driver_sql("ALTER TABLE sessions DROP COLUMN mode")
+        connection.exec_driver_sql("UPDATE alembic_version SET version_num = '0001'")
+    engine.dispose()
+    upgraded = open_database(path, 1000)
+    try:
+        with upgraded.connect() as connection:
+            assert "mode" in {column["name"] for column in sa.inspect(connection).get_columns("sessions")}
+            assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all() == ["0003"]
+    finally:
+        upgraded.dispose()
+    open_database(path, 1000).dispose()  # 2回目は何も変更せず開ける
+
+
+@pytest.mark.serial  # 専用バックエンドが固定ポートを1つ所有する。
+def test_instant_recording_vertical_path_through_http(tmp_path):
+    if sys.platform != "win32":
+        pytest.skip("Windows CLI and owned filesystem paths")
+    tools = MediaTools.resolve()
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    root = tmp_path.resolve() / "dedicated"
+    prepare_dedicated(Path.cwd(), root, port)
+    config = root / ".local-checks/config.toml"
+    document = tomlkit.parse(config.read_text(encoding="utf-8"))
+    document["runtime"]["disable_scheduler"] = False  # 専用試験でインスタント開始を許可する
+    document["web"]["refresh_fast_ms"] = 100
+    config.write_text(tomlkit.dumps(document), encoding="utf-8")
+    command = [sys.executable, "-m", "live_recorder_windows.cli", "--project-root", str(root)]
+
+    hls = tmp_path / "hls"
+    hls.mkdir()
+    producer = subprocess.Popen([
+        str(tools.ffmpeg), "-v", "error", "-re", "-f", "lavfi", "-i", "color=black:s=160x90:r=25", "-t", "40",
+        "-c:v", "libx264", "-f", "hls", "-hls_time", "1", "-hls_list_size", "6", "-hls_flags", "delete_segments",
+        str(hls / "index.m3u8"),
+    ])
+    server = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(QuietHandler, directory=hls))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    backend = None
+    try:
+        wait_for(lambda: (hls / "index.m3u8").exists() and any(hls.glob("*.ts")), 15, "HLS fixture was not produced")
+        with (tmp_path / "backend.log").open("wb") as log:
+            backend = subprocess.Popen([*command, "start"], stdout=log, stderr=log)
+        base = f"http://127.0.0.1:{port}"
+        with httpx.Client(base_url=base, trust_env=False, timeout=15) as client:
+            def ready():
+                if backend.poll() is not None:
+                    pytest.fail((tmp_path / "backend.log").read_text(encoding="utf-8", errors="replace"))
+                try:
+                    return client.get("/api/v1/health").status_code == 200
+                except httpx.HTTPError:
+                    return False
+
+            wait_for(ready, 30, "backend never became ready")
+
+            # 画面の基本・HTTP防御
+            page = client.get("/")
+            assert page.status_code == 200 and "ダッシュボード" in page.text
+            assert "default-src 'self'" in page.headers["content-security-policy"] and page.headers["cache-control"] == "no-store"
+            token = re.search(r'name="csrf-token" content="([^"]+)"', page.text).group(1)
+            assert client.get("/static/css/app.css").headers["cache-control"].startswith("public")
+            for path in ("/streamers", "/recordings", "/comments", "/speech", "/system", "/logs", "/settings"):
+                assert client.get(path).status_code == 200, path
+            assert client.post("/api/v1/health").status_code == 405
+            url = f"hls://http://127.0.0.1:{server.server_port}/index.m3u8"
+            body = {"url": url, "request_id": "a" * 16}
+            assert client.post("/api/v1/sessions/instant", json=body).status_code == 403  # CSRFなし
+            assert client.post("/api/v1/sessions/instant", json=body, headers={"X-CSRF-Token": token, "Origin": "http://evil.invalid"}).status_code == 403
+            headers = {"X-CSRF-Token": token}
+            assert client.post("/api/v1/sessions/instant", json={"url": "https://example.com/x", "request_id": "b" * 16}, headers=headers).status_code == 422
+            if not os.environ.get("LIVE_RECORDER_TWITCASTING_CLIENT_ID"):
+                held = client.post("/api/v1/sessions/instant", json={"url": "https://twitcasting.tv/example_user", "request_id": "c" * 16}, headers=headers)
+                assert held.status_code == 409 and "認証情報" in held.json()["error"]["message"]  # 資格情報なしでは外部通信しない
+
+            # インスタント録画の開始（同じ要求IDの再送は同じ結果）
+            started = client.post("/api/v1/sessions/instant", json=body, headers=headers)
+            assert started.status_code == 202
+            assert client.post("/api/v1/sessions/instant", json=body, headers=headers).json() == started.json()
+            session = started.json()["session_id"]
+
+            def active():
+                data = client.get("/api/v1/sessions").json()
+                return next((row for row in data["active"] if row["id"] == session and row["size_bytes"] and row["comments"]), None)
+
+            wait_for(active, 30, "capture never produced media and comments")
+            assert "稼働中セッション（1件）" in client.get("/partials/dashboard/sessions").text
+            assert client.get("/api/v1/health").json()["recording_count"] == 1
+
+            # 共通手動停止 → 確定 → コメントSRT → 履歴
+            assert client.post(f"/api/v1/sessions/{session}/stop", headers=headers).status_code == 202
+            detail = wait_for(
+                lambda: (lambda d: d if d["segments"] and d["segments"][0]["state"] == "valid" and d["segments"][0]["srt_state"] == "valid" else None)(
+                    client.get(f"/api/v1/sessions/{session}").json()),
+                60, "recording was not finalized",
+            )
+            assert detail["recording_state"] == "valid" and detail["mode"] == "instant" and detail["comments"] >= 1
+            assert "path" not in detail["segments"][0]
+            media = next((root / "recordings").rglob("*.mp4"))
+            assert media.with_name(media.stem + "_comment.srt").read_text(encoding="utf-8").count("ローカル試験コメント") >= 1
+            assert not list((root / "recordings").rglob("*.part")) or detail["segments"][0]["raw_retained"] is False
+            history = client.get("/recordings")
+            assert history.status_code == 200 and session in history.text
+            assert "ローカル試験コメント" in client.get(f"/comments?session_id={session}").text
+            assert client.get("/api/v1/health").json()["recording_count"] == 0
+
+            # 設定の保存（版照合・検証・秘密の非返却）
+            current = client.get("/api/v1/settings").json()
+            saved = client.put("/api/v1/settings", headers=headers, json={"revision": current["revision"], "values": {"storage.min_free_gib": 6}})
+            assert saved.status_code == 200 and saved.json()["revision"] != current["revision"]
+            assert client.put("/api/v1/settings", headers=headers, json={"revision": current["revision"], "values": {"storage.min_free_gib": 7}}).status_code == 409
+            bad = client.put("/api/v1/settings", headers=headers, json={"revision": saved.json()["revision"], "values": {"recording.max_concurrent_recordings": 99}})
+            assert bad.status_code == 422 and "recording.max_concurrent_recordings" in bad.json()["error"]["fields"]
+            secret = client.put("/api/v1/credentials/twitcasting_client_id_env", headers=headers, json={"value": "dummy-id-value"})
+            assert secret.status_code == 200 and "dummy-id-value" not in secret.text
+            assert "dummy-id-value" not in client.get("/settings").text
+            assert (root / ".env").is_file()
+    finally:
+        try:
+            if backend and backend.poll() is None:
+                subprocess.run([*command, "stop"], capture_output=True, timeout=60)
+                backend.wait(30)
+        finally:
+            if backend and backend.poll() is None:
+                backend.kill()
+            producer.kill()
+            server.shutdown()
+    assert json.loads(subprocess.run([*command, "status", "--json"], capture_output=True, timeout=20).stdout)["state"] == "stopped"
+
+
+def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path):
+    """設定の「音声字幕」タブでモデル取得を押しても「録画・保存」タブへ戻らず、その場で状態更新される。"""
+    import asyncio
+
+    import uvicorn
+    from playwright.sync_api import sync_playwright
+
+    from live_recorder_windows.database import open_database
+    from live_recorder_windows.runtime import Target
+    from live_recorder_windows.server import Service
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+
+    root = tmp_path.resolve() / "ui_models"
+    prepare_dedicated(Path.cwd(), root, port)
+    target = Target.resolve(root)
+    _, settings = target.load()
+    data, state, rec = target.directories(settings)
+    data.mkdir(parents=True, exist_ok=True)
+    state.mkdir(parents=True, exist_ok=True)
+    engine = open_database(data / "live-recorder.sqlite3", 5000)
+
+    download_gate = threading.Event()
+
+    def _fake_download(_repo_id: str, staging_dir: Path, _token: str | None) -> str:
+        download_gate.wait(timeout=5.0)
+        (staging_dir / "model.bin").write_bytes(b"bin")
+        (staging_dir / "config.json").write_text("{}", encoding="utf-8")
+        return "rev-ui-test"
+
+    service = Service(target, settings, engine, True, rec, data_dir=data, state_dir=state, allow_external=False)
+    service.models.allow_download = True
+    service.models.download_fn = _fake_download
+
+    uv_config = uvicorn.Config(service.app, host="127.0.0.1", port=port, lifespan="off", access_log=False)
+    uv_server = uvicorn.Server(uv_config)
+    uv_server.install_signal_handlers = lambda: None
+
+    def _run_server() -> None:
+        async def _serve() -> None:
+            service.events.loop = asyncio.get_running_loop()
+            await uv_server.serve()
+
+        asyncio.run(_serve())
+
+    server_thread = threading.Thread(target=_run_server, daemon=True)
+    server_thread.start()
+
+    base = f"http://127.0.0.1:{port}"
+    try:
+        wait_for(lambda: uv_server.started, 10, "uvicorn server did not start")
+        with sync_playwright() as p:
+            browser = None
+            for launch_kwargs in (
+                {"channel": "chrome", "args": ["--no-sandbox"]},
+                {"channel": "msedge", "args": ["--no-sandbox"]},
+                {},
+            ):
+                try:
+                    browser = p.chromium.launch(**launch_kwargs)
+                    break
+                except Exception:
+                    continue
+            if browser is None:
+                pytest.skip("No Playwright Chromium/Chrome/Edge browser available")
+            try:
+                page = browser.new_page()
+                page.goto(f"{base}/settings", wait_until="networkidle")
+                # 初期表示は「録画・保存」タブ（tab-1）
+                assert page.locator("#tab-1").get_attribute("aria-selected") == "true"
+
+                # 「音声字幕」タブ（tab-3）へ切替
+                page.locator("#tab-3").click()
+                assert page.locator("#tab-3").get_attribute("aria-selected") == "true"
+                assert page.locator("#cat-3").is_visible()
+                assert page.locator("#cat-1").is_hidden()
+                assert page.url.endswith("#cat-3")
+
+                # 未保存入力を作ってリロードが起きないことも検証
+                lang_input = page.locator('[data-key="subtitles.speech.speech_language"]')
+                lang_input.fill("en")
+                assert page.locator("#save").is_enabled()
+
+                # モデル取得ボタンをクリック
+                dl_btn = page.locator('[data-model-download="large-v3"]')
+                dl_btn.click()
+
+                # タブが「音声字幕」のまま維持され、「録画・保存」へ飛ばされないこと
+                page.locator('[data-model-row="large-v3"] [data-model-badge]').get_by_text("取得中").wait_for(timeout=5000)
+                assert page.locator("#tab-3").get_attribute("aria-selected") == "true"
+                assert page.locator("#cat-3").is_visible()
+                assert page.locator("#cat-1").is_hidden()
+                assert dl_btn.is_disabled()
+                assert lang_input.input_value() == "en"
+                assert page.locator("#toasts .toast").count() >= 1
+
+                # ダウンロード完了を解放し、完了状態が「音声字幕」タブのまま反映されること
+                download_gate.set()
+                page.locator('[data-model-row="large-v3"] [data-model-badge]').get_by_text("取得済み").wait_for(timeout=5000)
+                assert "rev-ui-test" in page.locator('[data-model-row="large-v3"] [data-model-meta]').text_content()
+                assert page.locator("#tab-3").get_attribute("aria-selected") == "true"
+
+                # /settings#cat-3 への直接遷移でも「音声字幕」タブが初期選択されること
+                page2 = browser.new_page()
+                page2.goto(f"{base}/settings#cat-3", wait_until="networkidle")
+                assert page2.locator("#tab-3").get_attribute("aria-selected") == "true"
+                assert page2.locator("#cat-3").is_visible()
+                page2.close()
+            finally:
+                browser.close()
+    finally:
+        download_gate.set()
+        uv_server.should_exit = True
+        server_thread.join(timeout=10)
+        engine.dispose()
+
+
+def test_custom_order_mode_succeeds_on_legacy_config_toml(tmp_path):
+    """新設の高度設定4キーが未記載の既存 config.toml でも、カスタム順切替が 200 で成功し安全に保存される。"""
+    from fastapi.testclient import TestClient
+
+    from live_recorder_windows.configuration import read_toml
+    from live_recorder_windows.database import open_database
+    from live_recorder_windows.runtime import Target
+    from live_recorder_windows.server import Service
+
+    root = tmp_path.resolve() / "legacy_order_mode"
+    prepare_dedicated(Path.cwd(), root, 18197)
+    target = Target.resolve(root)
+    # 既存運用 config.toml を模して新設4キーを削除する
+    raw = target.config.read_text(encoding="utf-8")
+    legacy = "\n".join(
+        line for line in raw.splitlines()
+        if not line.startswith((
+            "tiktok_min_gap_seconds",
+            "tiktok_per_streamer_interval_seconds",
+            "twitcasting_min_gap_seconds",
+            "twitcasting_per_streamer_interval_seconds",
+        ))
+    ) + "\n"
+    target.config.write_text(legacy, encoding="utf-8")
+
+    _, settings = target.load()
+    data, state, rec = target.directories(settings)
+    data.mkdir(parents=True, exist_ok=True)
+    state.mkdir(parents=True, exist_ok=True)
+    engine = open_database(data / "live-recorder.sqlite3", 5000)
+    try:
+        service = Service(target, settings, engine, True, rec, data_dir=data, state_dir=state, allow_external=False)
+        client = TestClient(service.app, base_url="http://127.0.0.1:18197")
+        headers = {"X-CSRF-Token": service.csrf, "Origin": "http://127.0.0.1:18197"}
+
+        resp = client.put("/api/v1/streamers/order-mode", json={"mode": "custom"}, headers=headers)
+        assert resp.status_code == 200, resp.text
+        assert resp.json() == {"mode": "custom"}
+
+        _, saved = read_toml(target.config)
+        assert saved["web"]["streamer_order_mode"] == "custom"
+        assert saved["monitoring"]["tiktok_min_gap_seconds"] == 3.0
+        assert saved["monitoring"]["twitcasting_per_streamer_interval_seconds"] == 15
+
+        # カスタム順の配信者2名以上で標準6点SVGグリップ（#i-grip）が描画され、⋮⋮テキストは使われない
+        assert client.post("/api/v1/streamers", json={"platform": "tiktok", "identifier": "u_one", "display_name": "One"}, headers=headers).status_code == 201
+        assert client.post("/api/v1/streamers", json={"platform": "tiktok", "identifier": "u_two", "display_name": "Two"}, headers=headers).status_code == 201
+        html = client.get("/streamers").text
+        assert 'href="#i-grip"' in html
+        assert "⋮⋮" not in html
+    finally:
+        engine.dispose()
+
+
+def test_streamers_click_then_multiple_arrow_keys_reorder(tmp_path):
+    """ハンドルをクリック選択した後も矢印キーを複数回連続入力して Enter で確定できる。"""
+    import asyncio
+
+    import uvicorn
+    from playwright.sync_api import sync_playwright
+
+    from live_recorder_windows.database import open_database
+    from live_recorder_windows.runtime import Target
+    from live_recorder_windows.server import Service
+    from live_recorder_windows.streamers import create_streamer
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+
+    root = tmp_path.resolve() / "ui_reorder_kb"
+    prepare_dedicated(Path.cwd(), root, port)
+    target = Target.resolve(root)
+    _, settings = target.load()
+    settings["web"]["streamer_order_mode"] = "custom"
+    data, state, rec = target.directories(settings)
+    data.mkdir(parents=True, exist_ok=True)
+    state.mkdir(parents=True, exist_ok=True)
+    engine = open_database(data / "live-recorder.sqlite3", 5000)
+    s1 = create_streamer(engine, platform="tiktok", identifier="kb_one", display_name="One")
+    s2 = create_streamer(engine, platform="tiktok", identifier="kb_two", display_name="Two")
+    s3 = create_streamer(engine, platform="tiktok", identifier="kb_three", display_name="Three")
+
+    service = Service(target, settings, engine, True, rec, data_dir=data, state_dir=state, allow_external=False)
+    uv_config = uvicorn.Config(service.app, host="127.0.0.1", port=port, lifespan="off", access_log=False)
+    uv_server = uvicorn.Server(uv_config)
+    uv_server.install_signal_handlers = lambda: None
+
+    def _run_server() -> None:
+        async def _serve() -> None:
+            service.events.loop = asyncio.get_running_loop()
+            await uv_server.serve()
+
+        asyncio.run(_serve())
+
+    server_thread = threading.Thread(target=_run_server, daemon=True)
+    server_thread.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        wait_for(lambda: uv_server.started, 10, "uvicorn server did not start")
+        with sync_playwright() as p:
+            browser = None
+            for launch_kwargs in (
+                {"channel": "chrome", "args": ["--no-sandbox"]},
+                {"channel": "msedge", "args": ["--no-sandbox"]},
+                {},
+            ):
+                try:
+                    browser = p.chromium.launch(**launch_kwargs)
+                    break
+                except Exception:
+                    continue
+            if browser is None:
+                pytest.skip("No Playwright Chromium/Chrome/Edge browser available")
+            try:
+                page = browser.new_page()
+                page.goto(f"{base}/streamers", wait_until="networkidle")
+                # 1行目のハンドルをクリックで選択（pointerモード）し、ArrowDownを2回連続押下 → Enterで確定
+                first_handle = page.locator(f'[data-handle="{s1["id"]}"]')
+                first_handle.click()
+                page.keyboard.press("ArrowDown")
+                page.keyboard.press("ArrowDown")
+                page.keyboard.press("Enter")
+                page.locator("#toasts .toast").get_by_text("配信者の並び順を保存しました").wait_for(timeout=5000)
+                ids = page.locator("#streamers-tbody tr[data-streamer-id]").evaluate_all(
+                    "els => els.map(e => Number(e.dataset.streamerId))"
+                )
+                assert ids == [s2["id"], s3["id"], s1["id"]]
+            finally:
+                browser.close()
+    finally:
+        uv_server.should_exit = True
+        server_thread.join(timeout=10)
+        engine.dispose()

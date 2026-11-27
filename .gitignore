@@ -1,0 +1,87 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Local test / lint / coverage artifacts
+.pytest_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+playwright-report/
+test-results/
+
+# Virtual environments
+.venv/
+
+# Secrets and local-only environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local runtime artifacts (not implementation documentation)
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+*.db-wal
+*.db-shm
+/logs/
+/recordings/
+/runtime/
+# Runtime directories at custom locations must be outside the repository or explicitly ignored.
+# Dedicated process-check roots and raw media/logs must remain untracked.
+/.local-checks/
+# Root config.toml is the tracked distribution defaults; runtime config lives outside the repo.
+# Dedicated runtime config under /.local-checks/ and recovery copies are never committed.
+
+# Local diagnostics / artifacts (never commit)
+.diagnostics/
+
+# UI evidence: shareable reviewed assets remain tracked; raw/local evidence never tracked
+/specs/*/ui/local-artifacts/
+
+/ui/local-artifacts/
+
+# Local media/model caches and raw validation assets (custom locations must also be protected)
+/models/
+/media/
+/local-artifacts/
+/backups/
+/test-artifacts/
+/.cache/
+*.sqlite-wal
+*.sqlite-shm
+
+# Node tooling for Markdown format / lint
+node_modules/
+
+# Windows-generated local files
+Thumbs.db
+Desktop.ini
+*.dmp
+
+# Native Qt client local build/deployment output (sources and icon assets remain tracked)
+/windows/client/build/
+/windows/client/.cache/
+/windows/client/out/
+/windows/client/CMakeUserPresets.json
+/windows/client/.vs/
+CMakeFiles/
+CMakeCache.txt
+compile_commands.json
+*.user
+*.pdb
+*.ilk
+
+# Additional native build / IDE output (do not ignore source or CMakePresets.json)
+/windows/client/build-*/
+/windows/client/.qt/
+/windows/client/*.pro.user*

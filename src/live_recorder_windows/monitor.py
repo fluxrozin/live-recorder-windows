@@ -1,0 +1,386 @@
+"""サービス別独立監視スケジューラ（要求§5.2・§5.3・§5.4）。"""
+
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
+import sqlalchemy as sa
+
+from .capture import Broadcast
+from .database import broadcasts, streamers
+from .retry_budget import is_auto_recording_blocked, is_broadcast_auto_suppressed
+
+
+@dataclass
+class ProbeResult:
+    state: str  # LIVE / OFFLINE / UNKNOWN / ERROR / RESTRICTED
+    broadcast: Broadcast | None = None
+    reason: str = ""
+    backoff: bool | None = None
+    budget_wait: bool = False
+
+
+def _should_backoff(probe: ProbeResult) -> bool:
+    if probe.state in {"LIVE", "OFFLINE"}:
+        return False
+    if probe.backoff is not None:
+        return probe.backoff
+    return probe.state == "ERROR" or probe.reason in {"rate_limited_429", "http_403_unconfirmed"}
+
+
+@dataclass
+class EndingTrack:
+    first_offline_monotonic: float
+    broadcast_id: int
+
+
+@dataclass
+class ServiceMonitorStatus:
+    platform: str
+    configured_rate: float
+    sent_count: int = 0
+    skipped_internal: int = 0
+    last_error: str | None = None
+    next_allowed_at: str | None = None
+    external_remaining: int | None = None
+
+
+class MonitorScheduler:
+    """両サービスの独立監視ループ・終了猶予・孤立再照合・公平巡回を管理する。"""
+
+    def __init__(self, settings: dict, engine, recorder, events, *, probe_fn=None):
+        self.settings = settings
+        self.engine = engine
+        self.recorder = recorder
+        self.events = events
+        self.probe_fn = probe_fn  # None の場合は外部通信を行わず安全に保留（実接続許可時のみ注入）
+        self.stop_event = threading.Event()
+        self.lock = threading.Lock()
+        self._threads: list[threading.Thread] = []
+        self._rr_index: dict[str, int] = {"tiktok": 0, "twitcasting": 0}
+        self._ending: dict[str, EndingTrack] = {}  # session_id -> EndingTrack
+        self._orphan_since: dict[str, float] = {}  # session_id -> monotonic
+        self._backoff_until: dict[int, float] = {}  # streamer_id -> monotonic
+        self._backoff_delay: dict[int, float] = {}  # streamer_id -> seconds
+        self._last_checked_monotonic: dict[int, float] = {}  # streamer_id -> monotonic
+        self._twitcasting_yield_toggle = False
+        self._status: dict[str, ServiceMonitorStatus] = {
+            "tiktok": ServiceMonitorStatus("tiktok", settings["monitoring"]["tiktok_monitor_rate"]),
+            "twitcasting": ServiceMonitorStatus("twitcasting", settings["monitoring"]["twitcasting_monitor_rate"]),
+        }
+        self.warnings: list[dict] = []
+
+    def start(self) -> None:
+        if self.settings["runtime"]["disable_scheduler"]:
+            return
+        for platform in ("tiktok", "twitcasting"):
+            thread = threading.Thread(target=self._loop, args=(platform,), name=f"monitor-{platform}", daemon=True)
+            thread.start()
+            self._threads.append(thread)
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        for thread in self._threads:
+            thread.join(timeout=2.0)
+
+    def _rate_for(self, platform: str) -> float:
+        key = "tiktok_monitor_rate" if platform == "tiktok" else "twitcasting_monitor_rate"
+        cap = 10.0 if platform == "tiktok" else 60.0
+        rate = float(self.settings["monitoring"][key])
+        return max(0.01, min(cap, rate))
+
+    def diagnostics(self) -> dict[str, dict]:
+        with self.lock:
+            result = {}
+            for platform, st in self._status.items():
+                mon = self.settings["monitoring"]
+                result[platform] = {
+                    "platform": platform,
+                    "configured_rate": self._rate_for(platform),
+                    "min_gap_seconds": float(mon.get(f"{platform}_min_gap_seconds", 3.0 if platform == "tiktok" else 1.0)),
+                    "per_streamer_interval_seconds": int(mon.get(f"{platform}_per_streamer_interval_seconds", 30 if platform == "tiktok" else 15)),
+                    "sent_count": st.sent_count,
+                    "skipped_internal": st.skipped_internal,
+                    "last_error": st.last_error,
+                    "next_allowed_at": st.next_allowed_at,
+                    "external_remaining": st.external_remaining,
+                    "external_enabled": self.probe_fn is not None,
+                }
+            return result
+
+    def _loop(self, platform: str) -> None:
+        while not self.stop_event.is_set():
+            rate = self._rate_for(platform)
+            interval = (60.0 / rate) + 0.1
+            with self.lock:
+                self._status[platform].configured_rate = rate
+            if not self.settings["runtime"]["disable_scheduler"] and self.probe_fn is not None:
+                self._tick_once(platform)
+            self.stop_event.wait(interval)
+
+    def _tick_once(self, platform: str, *, now_monotonic: float | None = None) -> None:
+        if platform == "twitcasting":
+            # ツイキャス録画・コメント収集中は共有60req/60s枠でコメント収集を優先するため監視を間引く
+            with self.recorder.lock:
+                tc_active = any(a.platform == "twitcasting" for a in self.recorder.active.values())
+            if tc_active:
+                self._twitcasting_yield_toggle = not self._twitcasting_yield_toggle
+                if self._twitcasting_yield_toggle:
+                    with self.lock:
+                        self._status[platform].skipped_internal += 1
+                    return
+        with self.engine.connect() as connection:
+            targets = connection.execute(
+                sa.select(streamers).where(
+                    streamers.c.platform == platform,
+                    streamers.c.registered.is_(True),
+                    streamers.c.archived_at.is_(None),
+                    streamers.c.monitoring_enabled.is_(True),
+                ).order_by(streamers.c.id.asc())
+            ).all()
+        if not targets:
+            return
+        now_m = time.monotonic() if now_monotonic is None else now_monotonic
+        count = len(targets)
+        start_idx = self._rr_index.get(platform, 0) % count
+        per_streamer_gap = (
+            float(self.settings["monitoring"].get("tiktok_per_streamer_interval_seconds", 30))
+            if platform == "tiktok"
+            else float(self.settings["monitoring"].get("twitcasting_per_streamer_interval_seconds", 15))
+        )
+        chosen = None
+        for offset in range(count):
+            idx = (start_idx + offset) % count
+            candidate = dict(targets[idx]._mapping)
+            active = self.recorder.find_active_for_account(platform, candidate["normalized_id"])
+            if active is None and self._backoff_until.get(candidate["id"], 0.0) > now_m:
+                continue
+            if per_streamer_gap > 0 and candidate["id"] in self._last_checked_monotonic:
+                if now_m - self._last_checked_monotonic[candidate["id"]] < per_streamer_gap:
+                    continue
+            self._rr_index[platform] = (idx + 1) % count
+            chosen = candidate
+            break
+        if chosen is None:
+            with self.lock:
+                self._status[platform].skipped_internal += 1
+            return
+        self.check_streamer(chosen, now_monotonic=now_m)
+
+    def check_streamer(self, streamer_row: dict, *, now_monotonic: float | None = None) -> ProbeResult:
+        """単一配信者の状態を確認し、監視状態・終了猶予・自動録画起動を反映する。"""
+        platform = streamer_row["platform"]
+        if self.probe_fn is None:
+            with self.lock:
+                self._status[platform].skipped_internal += 1
+            return ProbeResult("UNKNOWN", reason="external_probe_not_enabled")
+        now_m = time.monotonic() if now_monotonic is None else now_monotonic
+        now_iso = datetime.now(UTC).isoformat()
+        try:
+            probe = self.probe_fn(platform, streamer_row["normalized_id"])
+            with self.lock:
+                if probe.budget_wait:
+                    self._status[platform].skipped_internal += 1
+                else:
+                    self._status[platform].sent_count += 1
+        except Exception as exc:
+            probe = ProbeResult("ERROR", reason=str(exc)[:200])
+
+        if probe.budget_wait:
+            # 共有枠の一時待機中は配信者の状態・連続失敗・バックオフを汚さずに見送る
+            return probe
+
+        self._last_checked_monotonic[streamer_row["id"]] = now_m
+        warn_threshold = self.settings["monitoring"]["warning_consecutive_failures"]
+        is_failure = _should_backoff(probe)
+        consecutive = (streamer_row.get("consecutive_failures") or 0) + 1 if is_failure else 0
+        sid = streamer_row["id"]
+        if not is_failure:
+            self._backoff_until.pop(sid, None)
+            self._backoff_delay.pop(sid, None)
+        else:
+            http_cfg = self.settings["monitoring"]["http"]
+            init_delay = max(1.0, float(http_cfg["retry_initial_delay_seconds"]))
+            max_delay = max(init_delay, float(http_cfg["retry_max_delay_seconds"]))
+            prev = self._backoff_delay.get(sid)
+            delay = init_delay if prev is None else min(max_delay, prev * 2.0)
+            self._backoff_delay[sid] = delay
+            self._backoff_until[sid] = now_m + delay
+        update_values: dict = {
+            "monitor_state": "ERROR" if probe.state == "RESTRICTED" else probe.state,
+            "last_checked_at": now_iso,
+            "consecutive_failures": consecutive,
+            "last_error": None if probe.state in {"LIVE", "OFFLINE"} else (probe.reason or probe.state),
+            "updated_at": now_iso,
+        }
+        if probe.state == "LIVE":
+            update_values["last_live_at"] = now_iso
+        with self.engine.begin() as connection:
+            connection.execute(streamers.update().where(streamers.c.id == streamer_row["id"]).values(**update_values))
+        if consecutive >= warn_threshold and consecutive == warn_threshold:
+            self.warnings.append({
+                "at": now_iso, "platform": platform, "account": streamer_row["normalized_id"],
+                "reason": probe.reason or probe.state,
+            })
+            self.warnings = self.warnings[-50:]
+
+        self._handle_state(streamer_row, probe, now_m)
+        self.events.notify("streamers", "dashboard", "system")
+        return probe
+
+    def _handle_state(self, streamer_row: dict, probe: ProbeResult, now_m: float) -> None:
+        platform = streamer_row["platform"]
+        account = streamer_row["normalized_id"]
+        active = self.recorder.find_active_for_account(platform, account)
+
+        if probe.state == "RESTRICTED":
+            if active is not None:
+                self.recorder.stop_internal(active.id, reason="restricted")
+            return
+
+        if probe.state == "LIVE" and probe.broadcast is not None:
+            if active is not None:
+                # 終了猶予中または孤立候補からのLIVE復帰は元のセッションを維持する
+                self._ending.pop(active.id, None)
+                self._orphan_since.pop(active.id, None)
+                return
+            if not (streamer_row["monitoring_enabled"] and streamer_row["recording_enabled"]):
+                return
+            # 外部配信を登録・照合し、自動録画抑止がなければ自動開始する
+            with self.engine.begin() as connection:
+                existing_bid = connection.scalar(
+                    sa.select(broadcasts.c.id).where(
+                        broadcasts.c.platform == platform, broadcasts.c.external_id == probe.broadcast.external_id,
+                    )
+                )
+                if existing_bid is None:
+                    res = connection.execute(broadcasts.insert().values(
+                        platform=platform, external_id=probe.broadcast.external_id, account=account,
+                        streamer_id=streamer_row["id"], room_id=probe.broadcast.room_id,
+                        title=probe.broadcast.title, platform_started_at=probe.broadcast.platform_started_at,
+                    ))
+                    existing_bid = int(res.inserted_primary_key[0])
+            suppressed, _ = is_broadcast_auto_suppressed(self.engine, existing_bid)
+            if suppressed:
+                return
+            blocked, _ = is_auto_recording_blocked(self.engine, existing_bid)
+            if blocked:
+                return
+            self.recorder.start_auto(probe.broadcast, streamer_row["id"])
+            return
+
+        if probe.state == "OFFLINE":
+            if active is None:
+                return
+            grace = self.settings["monitoring"]["end_grace_seconds"]
+            track = self._ending.get(active.id)
+            if track is None:
+                self._ending[active.id] = EndingTrack(first_offline_monotonic=now_m, broadcast_id=active.broadcast_id or 0)
+                return
+            if now_m - track.first_offline_monotonic >= grace:
+                self._ending.pop(active.id, None)
+                now_iso = datetime.now(UTC).isoformat()
+                bid = track.broadcast_id or active.broadcast_id
+                if bid:
+                    with self.engine.begin() as connection:
+                        connection.execute(broadcasts.update().where(broadcasts.c.id == bid).values(
+                            platform_ended_at=now_iso,
+                        ))
+                self.recorder.stop_internal(active.id, reason="broadcast_ended")
+            return
+
+        # UNKNOWN / ERROR: 単発・継続的なUNKNOWN/ERRORだけでは確認済みENDEDにしない。
+        # 孤立セッション（両ジョブ停止＋確認不能）のみ有限再照合期限後に終了未確認として収束させる。
+        if active is not None:
+            if active.thread is not None and not active.thread.is_alive():
+                active.orphan_candidate = True
+            if active.orphan_candidate:
+                since = self._orphan_since.setdefault(active.id, now_m)
+                if now_m - since >= self.settings["monitoring"]["orphan_recheck_seconds"]:
+                    self._orphan_since.pop(active.id, None)
+                    self.recorder.stop_internal(active.id, reason="ended_unconfirmed", unconfirmed=True)
+
+
+def make_probe_fn(target, settings: dict, secrets, *, http_client=None, tiktok_http_client=None):
+    """TikTok公開room APIおよびツイキャス公式APIへ接続する共通監視プローブを生成する。"""
+    from urllib.parse import quote
+
+    import httpx
+
+    from .external import Budget, ExternalHeld
+    from .files import checked_local_path
+    from .tiktok import probe_room
+    from .twitcasting import (
+        API_LIMIT,
+        API_SCOPE,
+        API_WINDOW_SECONDS,
+        probe_current_live_response,
+        wait_twitcasting_api_gap,
+    )
+
+    shared = checked_local_path(target.control)
+    budget = Budget(shared / "external-budget.sqlite3", lock_path=shared / "external.lock")
+    shared_tt_client = tiktok_http_client or http_client or httpx.Client(trust_env=False, follow_redirects=False)
+
+    def _probe(platform: str, normalized_id: str) -> ProbeResult:
+        policy = settings["monitoring"]["http"]
+        timeout = httpx.Timeout(policy["read_timeout_seconds"], connect=policy["connect_timeout_seconds"])
+        expires = time.time() + 3600.0
+        if platform == "tiktok":
+            try:
+                res = probe_room(shared_tt_client, budget, normalized_id, settings, expires=expires)
+                broadcast = (
+                    Broadcast("tiktok", normalized_id, res.stream_id, res.title, room_id=res.room_id, platform_started_at=res.started_at)
+                    if res.state == "LIVE" and res.stream_id else None
+                )
+                return ProbeResult(res.state, broadcast, res.reason, backoff=res.backoff)
+            except ExternalHeld as exc:
+                return ProbeResult("UNKNOWN", None, str(exc), backoff=False, budget_wait=True)
+
+        if platform == "twitcasting":
+            names = settings["credentials"]
+            cid = secrets.get(names["twitcasting_client_id_env"])
+            csec = secrets.get(names["twitcasting_client_secret_env"])
+            if not cid or not csec:
+                return ProbeResult("UNKNOWN", None, "twitcasting_credentials_unset")
+            try:
+                budget.reserve(API_SCOPE, maximum=API_LIMIT, seconds=API_WINDOW_SECONDS, expires=expires)
+            except ExternalHeld as exc:
+                return ProbeResult("UNKNOWN", None, str(exc), backoff=False, budget_wait=True)
+            owned = http_client is None
+            client = http_client or httpx.Client(
+                base_url="https://apiv2.twitcasting.tv", auth=httpx.BasicAuth(cid, csec),
+                trust_env=False, follow_redirects=False,
+                headers={"Accept": "application/json", "X-Api-Version": "2.0"},
+            )
+            try:
+                min_gap = float(settings.get("monitoring", {}).get("twitcasting_min_gap_seconds", 1.0))
+                wait_twitcasting_api_gap(min_gap)
+                resp = client.get(f"https://apiv2.twitcasting.tv/users/{quote(normalized_id, safe='')}/current_live", timeout=timeout)
+                if resp.status_code == 429 or resp.headers.get("X-RateLimit-Remaining") == "0":
+                    until = time.time() + API_WINDOW_SECONDS
+                    ra = resp.headers.get("Retry-After", "")
+                    if ra.isascii() and ra.isdecimal() and len(ra) <= 10:
+                        until = max(until, time.time() + int(ra))
+                    reset = resp.headers.get("X-RateLimit-Reset", "")
+                    if reset.isascii() and reset.isdecimal() and len(reset) <= 12:
+                        until = max(until, int(reset))
+                    budget.cooldown(API_SCOPE, until)
+                payload = None
+                if resp.content and "json" in resp.headers.get("Content-Type", "").lower():
+                    try:
+                        payload = resp.json()
+                    except ValueError:
+                        payload = None
+                state, broadcast, reason = probe_current_live_response(normalized_id, resp.status_code, payload)
+                return ProbeResult(state, broadcast, reason)
+            finally:
+                if owned:
+                    client.close()
+
+        return ProbeResult("UNKNOWN", None, f"unsupported_platform:{platform}")
+
+    return _probe

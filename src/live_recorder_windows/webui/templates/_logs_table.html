@@ -1,0 +1,28 @@
+{% import "_ui.html" as ui %}
+<section class="panel panel-flush" aria-labelledby="logs-title">
+  <div class="panel-head"><h2 id="logs-title">アプリケーションログ（新しい順）</h2><span class="muted">全 {{ total|num }} 件（秘密情報は秘匿済み）</span></div>
+  {% if entries %}
+  <div class="table-wrap" tabindex="0" role="region" aria-label="表（横にスクロールできます）">
+    <table class="table">
+      <caption class="sr-only">アプリケーションログ一覧</caption>
+      <thead><tr><th scope="col">時刻</th><th scope="col">レベル</th><th scope="col">メッセージ</th></tr></thead>
+      <tbody>
+        {% for e in entries %}
+        <tr>
+          <td class="num nowrap">{{ e.timestamp or "—" }}</td>
+          <td class="nowrap">
+            {% if e.level in ("ERROR", "CRITICAL") %}{{ ui.badge("error", e.level) }}
+            {% elif e.level == "WARNING" %}{{ ui.badge("warn", e.level) }}
+            {% else %}{{ ui.badge("idle", e.level) }}{% endif %}
+          </td>
+          <td class="log-msg">{{ e.message }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {{ ui.pager("/logs", {"level": level, "q": q, "date_from": date_from, "date_to": date_to}, page, pages, total) }}
+  {% else %}
+  <div class="empty"><h2>条件に一致するログはありません</h2><p>バックエンドの動作ログがサーバー側から読み取られて表示されます。</p></div>
+  {% endif %}
+</section>

@@ -1,0 +1,137 @@
+import ctypes
+import msvcrt
+import os
+import stat
+import tempfile
+from contextlib import contextmanager
+from ctypes import wintypes
+from pathlib import Path
+
+
+def checked_local_path(path: Path) -> Path:
+    """Reject ambiguous paths and reparse points before using any managed path."""
+    if not path.is_absolute() or path.drive.startswith(("\\\\", "//")) or ".." in path.parts:
+        raise ValueError(f"ローカルの絶対パスが必要です: {path}")
+    for component in (*reversed(path.parents), path):
+        try:
+            info = component.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError(f"再解析ポイントを含むパスです: {component}")
+    return path.resolve()
+
+
+def overlaps(left: Path, right: Path) -> bool:
+    return left == right or left in right.parents or right in left.parents
+
+
+def require_ntfs(path: Path) -> None:
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    api.GetVolumePathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    api.GetVolumeInformationW.argtypes = [
+        wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD, wintypes.LPVOID, wintypes.LPVOID,
+        wintypes.LPVOID, wintypes.LPWSTR, wintypes.DWORD,
+    ]
+    volume = ctypes.create_unicode_buffer(32768)
+    filesystem = ctypes.create_unicode_buffer(64)
+    checked = checked_local_path(path)
+    existing = next((part for part in (checked, *checked.parents) if part.exists()), checked)
+    if not api.GetVolumePathNameW(str(existing), volume, len(volume)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not api.GetVolumeInformationW(volume.value, None, 0, None, None, None, filesystem, len(filesystem)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if filesystem.value.upper() != "NTFS":
+        raise ValueError("管理領域にはWindowsローカルNTFSが必要です")
+
+
+def file_identity(path: Path) -> tuple[int, int]:
+    return _identity(checked_local_path(path).stat(), path)
+
+
+def _identity(info, path: Path) -> tuple[int, int]:
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_ino:
+        raise ValueError(f"一意に所有を照合できるファイルではありません: {path}")
+    if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError(f"ファイル実体が再解析ポイントになりました: {path}")
+    return info.st_dev, info.st_ino
+
+
+@contextmanager
+def _owned_handle(path: Path, *, directory=False):
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    api.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                               wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    api.CreateFileW.restype = wintypes.HANDLE
+    api.SetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+    api.CloseHandle.argtypes = [wintypes.HANDLE]
+    access = 0xA0 if directory else 0x10080  # FILE_READ_ATTRIBUTES plus FILE_TRAVERSE or DELETE
+    flags = 0x02200000 if directory else 0x00200000  # BACKUP_SEMANTICS / OPEN_REPARSE_POINT
+    handle = api.CreateFileW(str(path), access, 3 if directory else 1, None, 3, flags, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+    except OSError:
+        api.CloseHandle(handle)
+        raise
+    try:
+        details = os.fstat(descriptor)
+        if details.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError("確認後に管理パスの実体が変わりました")
+        yield api, handle, details
+    finally:
+        os.close(descriptor)
+
+
+class _RenameInfo(ctypes.Structure):
+    _fields_ = [
+        ("replace_existing", wintypes.BOOL), ("root_directory", wintypes.HANDLE),
+        ("name_length", wintypes.DWORD), ("name", wintypes.WCHAR * 1),
+    ]
+
+
+def publish_new(source: Path, destination: Path, *, expected_id: tuple[int, int] | None = None) -> None:
+    """Publish a new file without replacing an existing name on Windows."""
+    source = checked_local_path(source)
+    destination = checked_local_path(destination)
+    if source == destination or source.parent != destination.parent:
+        raise ValueError("異なる名前の同一ディレクトリ内の確定先が必要です")
+    name = str(destination).encode("utf-16-le")
+    size = max(ctypes.sizeof(_RenameInfo), _RenameInfo.name.offset + len(name) + ctypes.sizeof(wintypes.WCHAR))
+    storage = ctypes.create_string_buffer(size)
+    info = _RenameInfo.from_buffer(storage)
+    with _owned_handle(destination.parent, directory=True) as (_, _, directory):
+        with _owned_handle(source) as (api, handle, details):
+            identity = _identity(details, source)
+            if identity[0] != directory.st_dev or (expected_id is not None and identity != expected_id):
+                raise ValueError("公開前にファイル実体が変更されました")
+            info.name_length = len(name)
+            ctypes.memmove(ctypes.addressof(storage) + _RenameInfo.name.offset, name, len(name))
+            if not api.SetFileInformationByHandle(handle, 3, storage, size):
+                raise ctypes.WinError(ctypes.get_last_error())
+
+
+def remove_owned(path: Path, expected_id: tuple[int, int]) -> None:
+    with _owned_handle(checked_local_path(path)) as (api, handle, details):
+        if _identity(details, path) != expected_id:
+            raise ValueError("削除前にファイル実体が変更されました")
+        disposition = wintypes.BOOL(True)
+        if not api.SetFileInformationByHandle(handle, 4, ctypes.byref(disposition), ctypes.sizeof(disposition)):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+
+def write_new(path: Path, content: bytes) -> None:
+    path = checked_local_path(path)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".pending-", delete=False) as stream:
+        temporary = Path(stream.name)
+        stream.write(content)
+        stream.flush()
+        os.fsync(stream.fileno())
+    identity = file_identity(temporary)
+    try:
+        publish_new(temporary, path, expected_id=identity)
+    except (OSError, ValueError):
+        if temporary.exists():
+            remove_owned(temporary, identity)
+        raise

@@ -1,0 +1,94 @@
+{% import "_ui.html" as ui %}
+<section class="panel panel-flush" aria-labelledby="streamers-title">
+  <div class="panel-head">
+    <h2 id="streamers-title">登録済み配信者（{{ rows|length }} 件）</h2>
+    {% if can_reorder %}
+    <div class="actions" id="reorder-bar">
+      <span class="sub" id="reorder-hint">ハンドルをドラッグ、または選択して移動先をクリック／キーボード矢印キーで並べ替え</span>
+      <button type="button" class="btn btn-sm" id="reorder-cancel" hidden>取消</button>
+      <button type="button" class="btn btn-sm btn-primary" id="reorder-save" hidden>順序を保存</button>
+    </div>
+    {% endif %}
+  </div>
+  {% if rows %}
+  <div class="table-wrap" tabindex="0" role="region" aria-label="表（横にスクロールできます）">
+    <table class="table" id="streamers-table" data-order-rev="{{ order_revision }}" data-can-reorder="{{ 'true' if can_reorder else 'false' }}">
+      <caption class="sr-only">登録済み配信者の監視・自動録画設定と稼働状態</caption>
+      <thead>
+        <tr>
+          {% if can_reorder %}<th scope="col" class="col-handle"><span class="sr-only">並べ替え</span></th>{% endif %}
+          <th scope="col">配信者</th>
+          <th scope="col">配信・稼働状態</th>
+          <th scope="col">監視</th>
+          <th scope="col">自動録画</th>
+          <th scope="col">最終確認 / 録画</th>
+          <th scope="col" class="right">操作</th>
+        </tr>
+      </thead>
+      <tbody id="streamers-tbody">
+        {% for r in rows %}
+        <tr data-streamer-id="{{ r.id }}" data-name="{{ r.display_name }}" data-platform="{{ r.platform }}" data-nid="{{ r.normalized_id }}" data-mon="{{ 'true' if r.monitoring_enabled else 'false' }}" data-rec="{{ 'true' if r.recording_enabled else 'false' }}">
+          {% if can_reorder %}
+          <td class="col-handle">
+            <button type="button" class="drag-handle" draggable="true" data-handle="{{ r.id }}" aria-label="{{ r.display_name }} の並び順を移動（Spaceで選択・矢印で移動・Enterで確定・Escapeで取消）" aria-pressed="false">{{ ui.icon("grip") }}</button>
+          </td>
+          {% endif %}
+          <td>
+            <div class="person">
+              {{ ui.avatar(r.display_name) }}
+              <div>
+                <strong>{{ r.display_name }}</strong>
+                <div class="sub">{{ r.platform|svc }} · @{{ r.normalized_id }}</div>
+              </div>
+            </div>
+          </td>
+          <td>
+            <span class="badges">
+              {% if r.monitor_state == "LIVE" %}{{ ui.badge("live", "配信中", True) }}
+              {% elif r.monitor_state == "OFFLINE" %}{{ ui.badge("idle", "オフライン") }}
+              {% elif r.monitor_state == "DISABLED" %}{{ ui.badge("idle", "監視OFF") }}
+              {% elif r.monitor_state == "ERROR" %}{{ ui.badge("error", "エラー") }}
+              {% else %}{{ ui.badge("warn", "状態不明") }}{% endif %}
+              {% if r.recording_active %}
+                {{ ui.badge("warn" if r.recording_stopping else "rec", "停止処理中" if r.recording_stopping else "録画中", not r.recording_stopping) }}
+                {{ ui.badge("cmt", "コメント収集中", not r.recording_stopping) }}
+              {% endif %}
+            </span>
+          </td>
+          <td>
+            <label class="toggle">
+              <input type="checkbox" data-toggle-mon="{{ r.id }}"{{ ' checked' if r.monitoring_enabled }} aria-label="{{ r.display_name }} の監視">
+              <span class="track" aria-hidden="true"></span>
+              <span>{{ "ON" if r.monitoring_enabled else "OFF" }}</span>
+            </label>
+          </td>
+          <td>
+            <label class="toggle">
+              <input type="checkbox" data-toggle-rec="{{ r.id }}"{{ ' checked' if r.recording_enabled }}{{ ' disabled' if not r.monitoring_enabled }} aria-label="{{ r.display_name }} の自動録画（コメント収集含む）">
+              <span class="track" aria-hidden="true"></span>
+              <span>{{ "ON" if r.recording_enabled else "OFF" }}</span>
+            </label>
+          </td>
+          <td class="num">
+            <div>確認：{{ r.last_checked_at|dt }}</div>
+            <div class="sub">録画：{{ r.last_recorded_at|dt }}</div>
+          </td>
+          <td class="right nowrap">
+            <span class="actions actions-end">
+              <button type="button" class="btn btn-sm" data-check-streamer="{{ r.id }}"{{ ' disabled' if not r.monitoring_enabled }}>確認</button>
+              <button type="button" class="btn btn-sm" data-edit-streamer="{{ r.id }}">編集</button>
+              <button type="button" class="btn btn-sm btn-danger" data-del-streamer="{{ r.id }}" data-del-name="{{ r.display_name }}">削除</button>
+            </span>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="empty">
+    <h2>登録された配信者はありません</h2>
+    <p>「配信者を追加」から TikTok LIVE または ツイキャス の配信者を登録できます。</p>
+  </div>
+  {% endif %}
+</section>

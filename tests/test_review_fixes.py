@@ -1,0 +1,820 @@
+"""独立横断レビュー指摘（R-01〜R-09）の回帰・接続検証。"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import threading
+import time
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import httpx
+import pytest
+import sqlalchemy as sa
+import tomlkit
+from fastapi.testclient import TestClient
+
+from live_recorder_windows.capture import safe_streamer_dir
+from live_recorder_windows.database import broadcasts, comments, open_database, segments, sessions
+from live_recorder_windows.external import Budget
+from live_recorder_windows.files import file_identity
+from live_recorder_windows.maintenance import (
+    RESTORE_MARKER,
+    check_retention_approval,
+    diagnose,
+    execute_stopped_restore,
+    record_retention_approval,
+    rollback_pending_restore,
+    run_retention_sweep,
+)
+from live_recorder_windows.media import MediaTools
+from live_recorder_windows.models import ModelManager
+from live_recorder_windows.monitor import make_probe_fn
+from live_recorder_windows.recorder import Events
+from live_recorder_windows.recovery import inspect as recovery_inspect
+from live_recorder_windows.retry_budget import budget_owner_key, reserve_attempt, suppress_broadcast_auto
+from live_recorder_windows.runtime import Target, json_bytes, prepare_dedicated, status, write_new
+from live_recorder_windows.secrets_env import Secrets
+from live_recorder_windows.server import Service, start
+from live_recorder_windows.twitcasting import run_anonymous_ws_helper
+
+
+def _make_sample_mp4(path: Path) -> None:
+    tools = MediaTools.resolve()
+    subprocess.run([
+        str(tools.ffmpeg), "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "testsrc=duration=1:size=160x90:rate=15",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(path),
+    ], check=True, timeout=30)
+
+
+def test_r01_pending_restore_marker_blocks_start_and_allows_rollback(tmp_path):
+    root = tmp_path.resolve() / "inst"
+    prepare_dedicated(Path.cwd(), root, 18101)
+    target = Target.resolve(root)
+    _, settings = target.load()
+    data, state, _ = target.directories(settings)
+    data.mkdir(parents=True, exist_ok=True)
+    state.mkdir(parents=True, exist_ok=True)
+    db_path = data / "live-recorder.sqlite3"
+    open_database(db_path, 5000).dispose()
+
+    backup_path = target.control / "restore-backup-test.sqlite3"
+    backup_path.write_bytes(db_path.read_bytes())
+    write_new(target.control / RESTORE_MARKER, json_bytes({
+        "project_root": str(target.root),
+        "db_path": str(db_path),
+        "backup_path": str(backup_path),
+        "candidate_path": str(backup_path),
+        "started_at": datetime.now(UTC).isoformat(),
+    }))
+
+    # Normal start MUST be blocked while restore-pending.json exists.
+    with pytest.raises(ValueError, match="未完了の復元"):
+        start(target)
+    st, _ = status(target)
+    assert st["state"] == "unknown" and st["restart_allowed"] is False
+
+    # Read-only inspect and diagnose still work and surface restore_pending.
+    insp = recovery_inspect(target)
+    assert insp["restore_pending"] is True
+    diag, code = diagnose(target)
+    assert code == 2 and diag["components"]["maintenance"]["restore_pending"] is True
+
+    # Rollback succeeds despite pending marker and clears it.
+    rb = rollback_pending_restore(target)
+    assert rb["state"] == "rolled_back"
+    assert not (target.control / RESTORE_MARKER).exists()
+    st_after, _ = status(target)
+    assert st_after["state"] == "stopped"
+
+
+def test_r02_r03_budget_short_lock_monitor_probes_model_download_and_anon_ws(tmp_path):
+    # 1) Budget lock is short-lived and allows concurrent callers.
+    lock_file = tmp_path / "external.lock"
+    budget_file = tmp_path / "external-budget.sqlite3"
+    budget = Budget(budget_file, lock_path=lock_file)
+    budget.reserve("scope-a", maximum=10, seconds=60, expires=time.time() + 60)
+    # Lock must be released immediately after reserve() returns.
+    budget.reserve("scope-b", maximum=10, seconds=60, expires=time.time() + 60)
+
+    # 2) make_probe_fn works for both TikTok and TwitCasting with injected mock HTTP.
+    root = tmp_path.resolve() / "inst"
+    prepare_dedicated(Path.cwd(), root, 18102)
+    target = Target.resolve(root)
+    _, settings = target.load()
+    data, state, rec = target.directories(settings)
+    data.mkdir(parents=True, exist_ok=True)
+    state.mkdir(parents=True, exist_ok=True)
+    secrets_store = Secrets(root)
+    secrets_store.stored[settings["credentials"]["twitcasting_client_id_env"]] = "cid"
+    secrets_store.stored[settings["credentials"]["twitcasting_client_secret_env"]] = "csec"
+
+    def _mock_transport(request: httpx.Request) -> httpx.Response:
+        if "tiktok.com" in str(request.url):
+            return httpx.Response(200, json={"data": {"liveRoom": {"status": 2, "streamId": "555", "roomId": "666", "title": "tt"}}})
+        return httpx.Response(200, json={"movie": {"id": "777", "is_live": True, "is_protected": False, "is_membership": False, "is_premier": False, "title": "tc"}})
+
+    with httpx.Client(transport=httpx.MockTransport(_mock_transport)) as mock_http:
+        probe = make_probe_fn(target, settings, secrets_store, http_client=mock_http)
+        tt = probe("tiktok", "alice")
+        assert tt.state == "LIVE" and tt.broadcast is not None and tt.broadcast.external_id == "555"
+        tc = probe("twitcasting", "bob")
+        assert tc.state == "LIVE" and tc.broadcast is not None and tc.broadcast.external_id == "777"
+
+    # 3) ModelManager real explicit download pipeline (injected local downloader + HF token pass-through).
+    received_tokens: list[str | None] = []
+    secrets_store.stored[settings["credentials"]["hf_token_env"]] = "hf_test_token_val"
+
+    def _fake_download(repo_id: str, staging_dir: Path, token: str | None) -> str:
+        received_tokens.append(token)
+        (staging_dir / "model.bin").write_bytes(b"bin")
+        (staging_dir / "config.json").write_text("{}", encoding="utf-8")
+        return "rev12345"
+
+    mgr = ModelManager(data, settings, secrets_store, Events(), allow_download=True, download_fn=_fake_download)
+    req = mgr.request_download("large-v3")
+    assert req["state"] == "downloading"
+    for _ in range(50):
+        if mgr.is_ready("large-v3"):
+            break
+        time.sleep(0.05)
+    assert mgr.is_ready("large-v3")
+    assert received_tokens == ["hf_test_token_val"]
+    assert mgr.read_manifest("large-v3")["revision"] == "rev12345"
+
+    # 4) TwitCasting anonymous WS helper updates anonymous_number on matching comment.
+    engine = open_database(data / "live-recorder.sqlite3", 5000)
+    try:
+        now = datetime.now(UTC).isoformat()
+        sid = "3" * 32
+        with engine.begin() as conn:
+            bid = int(conn.execute(broadcasts.insert().values(platform="twitcasting", external_id="777", account="bob", title="tc")).inserted_primary_key[0])
+            conn.execute(sessions.insert().values(id=sid, broadcast_id=bid, started_at=now, recording_state="active", comment_state="active", mode="auto"))
+            conn.execute(comments.insert().values(
+                session_id=sid, event_id="9001", posted_at=now, received_at=now,
+                author="匿名コメント", body="hi", is_anonymous=True, anonymous_number=None, saved_at=now,
+            ))
+
+        stop_ev = threading.Event()
+
+        class FakeWS:
+            def __init__(self):
+                self.sent = False
+
+            async def recv(self):
+                if not self.sent:
+                    self.sent = True
+                    return json.dumps({"movie_id": "777", "id": "9001", "isAnonymous": True, "author": {"name": "匿名コメント#42"}})
+                stop_ev.set()
+                raise TimeoutError
+
+        @asynccontextmanager
+        async def _fake_connect(_url: str):
+            yield FakeWS()
+
+        run_anonymous_ws_helper(engine, sid, "777", "wss://example.invalid", settings, stop_ev, connect_fn=_fake_connect)
+        with engine.connect() as conn:
+            anon_num = conn.scalar(sa.select(comments.c.anonymous_number).where(comments.c.event_id == "9001"))
+        assert anon_num == 42
+    finally:
+        engine.dispose()
+
+
+def test_r04_streamer_dir_cross_platform_reserved_and_collision(tmp_path):
+    engine = open_database(tmp_path / "dirs.sqlite3", 5000)
+    try:
+        # Same normalized ID maps to the exact same folder across services (no platform prefix).
+        d1 = safe_streamer_dir(engine, "shared_user")
+        d2 = safe_streamer_dir(engine, "SHARED_USER")
+        assert d1 == "shared_user" and d2 == d1
+
+        # Windows reserved names get safe suffixed mapping and remain persisted.
+        d_con = safe_streamer_dir(engine, "con")
+        assert d_con != "con" and d_con.startswith("con_")
+        assert safe_streamer_dir(engine, "CON") == d_con
+
+        # Colliding distinct IDs ("c:foo" vs "c_foo") are disambiguated and never overwrite each other.
+        d_colon = safe_streamer_dir(engine, "c:foo")
+        d_under = safe_streamer_dir(engine, "c_foo")
+        assert d_colon != d_under
+        assert d_under == "c_foo"
+    finally:
+        engine.dispose()
+
+
+def test_r05_r06_r07_r08_r09_web_contracts_retention_restore_and_tz_dates(tmp_path):
+    root = tmp_path.resolve() / "inst"
+    prepare_dedicated(Path.cwd(), root, 18105)
+    target = Target.resolve(root)
+    _, settings = target.load()
+    data, state, rec = target.directories(settings)
+    data.mkdir(parents=True, exist_ok=True)
+    state.mkdir(parents=True, exist_ok=True)
+    db_path = data / "live-recorder.sqlite3"
+    engine = open_database(db_path, 5000)
+
+    try:
+        service = Service(target, settings, engine, True, rec, data_dir=data, state_dir=state)
+        client = TestClient(service.app, base_url=f"http://127.0.0.1:{settings['server']['web_port']}")
+        headers = {"X-CSRF-Token": service.csrf, "Origin": f"http://127.0.0.1:{settings['server']['web_port']}"}
+
+        # R-08: /redoc disabled (404), /docs serves local Swagger UI with zero external CDN URLs, .env.example present.
+        assert client.get("/redoc").status_code == 404
+        docs_res = client.get("/docs")
+        assert docs_res.status_code == 200
+        assert "/static/vendor/swagger-ui/swagger-ui-bundle.js" in docs_res.text
+        assert "cdn.jsdelivr.net" not in docs_res.text
+        assert client.get("/static/vendor/swagger-ui/swagger-ui-bundle.js").status_code == 200
+        assert Path(".env.example").is_file()
+
+        # R-08: Zero inline style= attributes across product HTML screens.
+        for path in ("/", "/streamers", "/recordings", "/comments", "/speech", "/speech/cues", "/system", "/logs", "/settings"):
+            res = client.get(path)
+            assert res.status_code == 200, path
+            assert "style=" not in res.text, f"inline style found in {path}"
+
+        # R-05: Protection confirmation GUI & restart staging exist and work.
+        sys_html = client.get("/system").text
+        assert 'id="protection-form"' in sys_html and 'id="restart-stage"' in sys_html
+        prot_res = client.put("/api/v1/settings/protection", json={"existing_recording_roots": [], "existing_roots_confirmed": True}, headers=headers)
+        assert prot_res.status_code == 200 and prot_res.json()["existing_roots_confirmed"] is True
+        rst_res = client.post("/api/v1/maintenance/restart/stage", headers=headers)
+        assert rst_res.status_code == 200 and rst_res.json()["kind"] == "restart"
+        assert status(target)[0]["maintenance_pending"] is True
+        target.maint_request_file.unlink(missing_ok=True)
+
+        # R-07: recording_root updates live (not pending_restart); retention expansion requires confirmation.
+        cur = client.get("/api/v1/settings").json()
+        new_rec = root / "recordings_alt"
+        new_rec.mkdir()
+        r_root = client.put("/api/v1/settings", json={"revision": cur["revision"], "values": {"paths.recording_root": str(new_rec)}}, headers=headers)
+        assert r_root.status_code == 200 and "paths.recording_root" not in r_root.json()["pending_restart"]
+        # Revert recording_root for subsequent test steps.
+        r_back = client.put("/api/v1/settings", json={"revision": r_root.json()["revision"], "values": {"paths.recording_root": str(rec)}}, headers=headers)
+        assert r_back.status_code == 200
+
+        # Retention expansion without confirmation -> 409; with confirmation -> 200.
+        r_no_conf = client.put(
+            "/api/v1/settings",
+            json={"revision": r_back.json()["revision"], "values": {"storage.auto_delete_enabled": True, "storage.archive_retention_days": 30}},
+            headers=headers,
+        )
+        assert r_no_conf.status_code == 409
+        r_conf = client.put(
+            "/api/v1/settings",
+            json={
+                "revision": r_back.json()["revision"],
+                "values": {"storage.auto_delete_enabled": True, "storage.archive_retention_days": 30},
+                "confirm_retention_expansion": True,
+            },
+            headers=headers,
+        )
+        assert r_conf.status_code == 200
+        assert check_retention_approval(target.control, service.settings)[0] is True
+
+        # Direct TOML shortening without approval is caught and held.
+        shortened = dict(service.settings)
+        shortened["storage"] = {**service.settings["storage"], "archive_retention_days": 7}
+        assert check_retention_approval(target.control, shortened)[0] is False
+
+        # R-09: Timezone-aware date filters & invalid date rejection (Asia/Tokyo = UTC+9).
+        assert client.get("/recordings?date_from=2026-02-31").status_code == 422
+        assert client.get("/recordings?date_from=2026-11-28&date_to=2026-11-27").status_code == 422
+
+        # Seed two sessions: one at 2026-11-26T16:00:00+00:00 (= 2026-11-27 01:00 JST) and one expired 40 days ago.
+        jst_sid = "4" * 32
+        old_sid = "5" * 32
+        old_mp4 = rec / "expired_user" / "2026-10-01" / "fixture_expired_user_20261001_000000_live_s001.mp4"
+        old_mp4.parent.mkdir(parents=True, exist_ok=True)
+        _make_sample_mp4(old_mp4)
+        vol, fid = file_identity(old_mp4)
+        expired_at = (datetime.now(UTC) - timedelta(days=40)).isoformat()
+        with engine.begin() as conn:
+            bid1 = int(conn.execute(broadcasts.insert().values(platform="fixture", external_id="tz1", account="tzuser", title="t")).inserted_primary_key[0])
+            conn.execute(sessions.insert().values(
+                id=jst_sid, broadcast_id=bid1, started_at="2026-11-26T16:00:00+00:00",
+                ended_at="2026-11-26T16:05:00+00:00", recording_state="valid", comment_state="complete", mode="instant",
+            ))
+            bid2 = int(conn.execute(broadcasts.insert().values(platform="fixture", external_id="exp1", account="expired_user", title="old")).inserted_primary_key[0])
+            conn.execute(sessions.insert().values(
+                id=old_sid, broadcast_id=bid2, started_at=expired_at, ended_at=expired_at,
+                recording_state="valid", comment_state="complete", mode="instant",
+            ))
+            conn.execute(segments.insert().values(
+                id=old_sid, session_id=old_sid, state="valid", temporary_path=str(old_mp4.with_suffix(".part")),
+                path=str(old_mp4), volume_id=str(vol), file_id=str(fid), duration_ms=1000,
+                started_at=expired_at, size_bytes=old_mp4.stat().st_size, raw_retained=False, segment_no=1,
+            ))
+
+        # 2026-11-26T16:00Z is 2026-11-27 01:00 JST -> appears in JST 2026-11-27, NOT in JST 2026-11-26!
+        assert jst_sid in client.get("/recordings?date_from=2026-11-27&date_to=2026-11-27").text
+        assert jst_sid not in client.get("/recordings?date_from=2026-11-26&date_to=2026-11-26").text
+
+        # R-07: Automatic retention sweep deletes expired archive (40d > 30d) and leaves recent one.
+        record_retention_approval(target.control, True, 30)
+        sweep = run_retention_sweep(engine, target.control, service.settings, active_session_ids=set())
+        assert sweep["deleted"] == 1 and not old_mp4.exists()
+
+        # Backup BEFORE setting suppression & budget consumption, then verify restore preserves both (non-rollback!).
+        pre_backup = tmp_path / "pre-sup-backup.sqlite3"
+        b_res = client.post("/api/v1/maintenance/backup", json={"destination": str(pre_backup)}, headers=headers)
+        assert b_res.status_code == 200
+
+        suppress_broadcast_auto(engine, bid1, "manual_stop")
+        bkey = budget_owner_key("auto", bid1, jst_sid, "recording")
+        reserve_attempt(engine, owner_key=bkey, job_kind="recording", max_attempts=3)
+        reserve_attempt(engine, owner_key=bkey, job_kind="recording", max_attempts=3)
+    finally:
+        engine.dispose()
+
+    restored = execute_stopped_restore(target, pre_backup)
+    assert restored["state"] == "restored"
+    assert restored["preserved_suppressions"] >= 1
+    assert restored["preserved_budgets"] >= 1
+
+    # R-06: Stale endpoint.json with free lock & no stop-intent -> restart_allowed=True; with stop-intent -> False.
+    write_new(target.endpoint, json_bytes({"project_root": str(target.root), "instance_id": "crash-inst", "settings": settings}))
+    target.run_lock.touch(exist_ok=True)
+    assert status(target)[0]["restart_allowed"] is True
+    write_new(target.stop_intent_file, json_bytes({"instance_id": "crash-inst", "intent": "manual_stop"}))
+    assert status(target)[0]["restart_allowed"] is False
+    with pytest.raises(ValueError, match="正常停止"):
+        start(target, auto_restart=True)
+    target.endpoint.unlink(missing_ok=True)
+    target.stop_intent_file.unlink(missing_ok=True)
+
+    # R-08: diagnose returns valid JSON + exit code 2 even when directories() fails (e.g. overlapping paths).
+    doc = tomlkit.parse(target.config.read_text(encoding="utf-8"))
+    doc["paths"]["state_dir"] = doc["paths"]["data_dir"]
+    target.config.write_text(tomlkit.dumps(doc), encoding="utf-8")
+    diag_err, diag_code = diagnose(target)
+    assert diag_code == 2 and any(e["code"] == "DIRECTORY_INVALID" for e in diag_err["errors"])
+
+
+# ------------------------------------------------------------ RV2-01 .. RV2-10 回帰試験
+def test_rv2_01_subtitle_delete_failure_and_ass_last_good_protection(tmp_path):
+    from live_recorder_windows.configuration import read_toml
+    from live_recorder_windows.subtitles import SubtitlePipeline
+
+    _, settings = read_toml(Path("config.toml"))
+    engine = open_database(tmp_path / "rv2_01.sqlite3", 5000)
+    try:
+        mp4 = tmp_path / "sample.mp4"
+        _make_sample_mp4(mp4)
+        vol, fid = file_identity(mp4)
+        speech_file = tmp_path / "sample.speech.srt"
+        speech_file.write_text("1\n00:00:00,000 --> 00:00:01,000\nhello\n", encoding="utf-8")
+        ass_file = tmp_path / "sample.ass"
+        ass_file.write_text("[Script Info]\nTitle: good\n", encoding="utf-8")
+        ass_vol, ass_fid = file_identity(ass_file)
+        now = datetime.now(UTC).isoformat()
+        sid = "a" * 32
+        with engine.begin() as conn:
+            bid = int(conn.execute(broadcasts.insert().values(platform="fixture", external_id="rv2-01", account="u1", title="t")).inserted_primary_key[0])
+            conn.execute(sessions.insert().values(id=sid, broadcast_id=bid, started_at=now, ended_at=now, recording_state="valid", comment_state="complete", mode="instant"))
+            conn.execute(segments.insert().values(
+                id="seg_rv2_01", session_id=sid, state="valid", temporary_path=str(tmp_path / "p.part"),
+                path=str(mp4), volume_id=str(vol), file_id=str(fid), duration_ms=1000, started_at=now,
+                size_bytes=mp4.stat().st_size, raw_retained=False, segment_no=1,
+                srt_state="empty", speech_state="ready", speech_path=str(speech_file),
+                speech_volume_id="999999", speech_file_id="999999",  # intentionally mismatched identity
+                ass_state="ready", ass_path=str(ass_file), ass_last_good_path=str(ass_file),
+                ass_volume_id=str(ass_vol), ass_file_id=str(ass_fid), ass_partial=False,
+            ))
+
+        pipe = SubtitlePipeline(engine, settings, None, Events())
+        # 1) _finish_speech_empty must NOT clear speech_path/identity when remove_owned fails!
+        seg_row = None
+        with engine.connect() as conn:
+            seg_row = conn.execute(sa.select(segments).where(segments.c.id == "seg_rv2_01")).first()
+        pipe._finish_speech_empty(seg_row, "no_speech", time.monotonic())
+        with engine.connect() as conn:
+            after = conn.execute(sa.select(segments).where(segments.c.id == "seg_rv2_01")).first()
+        assert after.speech_state == "failed"
+        assert after.speech_path == str(speech_file)
+        assert speech_file.exists()
+
+        # 2) run_ass_for_segment must NOT overwrite complete ass_last_good_path with partial ASS when speech is failed!
+        srt_file = tmp_path / "sample.srt"
+        srt_file.write_text("1\n00:00:00,000 --> 00:00:01,000\nuser: comment line\n", encoding="utf-8")
+        with engine.begin() as conn:
+            conn.execute(segments.update().where(segments.c.id == "seg_rv2_01").values(
+                srt_state="valid", srt_path=str(srt_file),
+            ))
+        res = pipe.run_ass_for_segment("seg_rv2_01")
+        assert res["ass_state"] == "ready"
+        with engine.connect() as conn:
+            after_ass = conn.execute(sa.select(segments).where(segments.c.id == "seg_rv2_01")).first()
+        assert after_ass.ass_partial is False
+        assert after_ass.ass_needs_regen is True
+        assert ass_file.read_text(encoding="utf-8") == "[Script Info]\nTitle: good\n"
+    finally:
+        engine.dispose()
+
+
+def test_rv2_02_tiktok_quality_and_comment_client_contract(tmp_path):
+    import asyncio
+    from types import SimpleNamespace
+
+    from live_recorder_windows.capture import Broadcast
+    from live_recorder_windows.configuration import read_toml
+    from live_recorder_windows.tiktok import TIKTOK_QUALITY, collect_tiktok_comments
+
+    # 1) TIKTOK_QUALITY must use real Streamlink TikTok stream names, never "worst" or "ao".
+    for val in TIKTOK_QUALITY.values():
+        parts = [p.strip() for p in val.split(",")]
+        assert "worst" not in parts and "ao" not in parts
+        assert "best" in parts
+
+    # 2) collect_tiktok_comments passes web_kwargs.signer_kwargs.sign_api_key, awaits background ws_task, parses CommentEvent.
+    _, settings = read_toml(Path("config.toml"))
+    settings["comments"]["tiktok"]["retry_initial_delay_seconds"] = 1
+    captured_kwargs: dict = {}
+    saved_comments: list = []
+    stop_ev = threading.Event()
+
+    class FakeClient:
+        def __init__(self, unique_id: str, web_kwargs: dict | None = None):
+            captured_kwargs["unique_id"] = unique_id
+            captured_kwargs["web_kwargs"] = web_kwargs
+            self.handlers: dict = {}
+            self.room_id = "room-1"
+            self.room_info = {"stream_id_str": "stream-999"}
+            self.disconnected = False
+
+        def on(self, event_cls):
+            def _dec(fn):
+                self.handlers[event_cls] = fn
+                return fn
+            return _dec
+
+        async def start(self, fetch_room_info: bool = True):
+            async def _ws_loop():
+                from TikTokLive.events import CommentEvent, ConnectEvent
+                if ConnectEvent in self.handlers:
+                    await self.handlers[ConnectEvent](SimpleNamespace())
+                if CommentEvent in self.handlers:
+                    ev = SimpleNamespace(
+                        common=SimpleNamespace(msg_id=123456, create_time=1730000000000),
+                        user=SimpleNamespace(display_id="viewer01", nick_name="Viewer One"),
+                        content="hello tiktok",
+                    )
+                    await self.handlers[CommentEvent](ev)
+                await asyncio.sleep(0.05)
+                stop_ev.set()
+            return asyncio.create_task(_ws_loop())
+
+        async def disconnect(self):
+            self.disconnected = True
+
+    broadcast = Broadcast("tiktok", "streamer01", "stream-999", "live", room_id="room-1")
+    budget = Budget(tmp_path / "tt_b.sqlite3", lock_path=tmp_path / "tt_b.lock")
+    stats = collect_tiktok_comments(
+        broadcast, lambda batch: saved_comments.extend(batch),
+        time.monotonic() + 5.0, stop_ev,
+        budget=budget, expires=time.time() + 60.0,
+        api_key="euler-secret-key", settings=settings,
+        expected_room_id="room-1", client_factory=FakeClient,
+    )
+    assert stats["state"] == "complete"
+    assert captured_kwargs["unique_id"] == "streamer01"
+    assert captured_kwargs["web_kwargs"]["signer_kwargs"]["sign_api_key"] == "euler-secret-key"
+    assert len(saved_comments) == 1
+    assert saved_comments[0].event_id == "123456"
+    assert saved_comments[0].author_id == "viewer01"
+    assert saved_comments[0].body == "hello tiktok"
+
+
+def test_rv2_03_speech_worker_cuda_wav_and_pipeline_stop(tmp_path):
+    import struct
+    import sys
+    import wave
+
+    import numpy as np
+
+    from live_recorder_windows import speech_worker
+    from live_recorder_windows.configuration import read_toml
+    from live_recorder_windows.subtitles import SubtitlePipeline
+
+    # 1) _register_cuda_dlls finds nvidia/*/bin on Windows and retains handles in _DLL_HANDLES.
+    speech_worker._register_cuda_dlls()
+    assert len(speech_worker._DLL_HANDLES) >= 1
+
+    # 2) _load_wav_float32 loads 16kHz mono PCM WAV into float32 numpy array without PyAV.
+    wav_path = tmp_path / "tone.wav"
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(struct.pack("<1600h", *([1000] * 1600)))
+    arr = speech_worker._load_wav_float32(wav_path)
+    assert isinstance(arr, np.ndarray) and arr.dtype == np.float32 and arr.shape == (1600,)
+    assert 0.0 < float(arr[0]) < 1.0
+
+    # 3) SubtitlePipeline._run_worker_subprocess stops promptly when stop() is called.
+    _, settings = read_toml(Path("config.toml"))
+    engine = open_database(tmp_path / "rv2_03.sqlite3", 5000)
+    try:
+        from unittest.mock import patch
+
+        from live_recorder_windows import subtitles as sub_mod
+
+        mp4 = tmp_path / "stop_test.mp4"
+        _make_sample_mp4(mp4)
+
+        class _FakeModels:
+            def is_ready(self, _name: str) -> bool:
+                return True
+
+            def model_path(self, _name: str) -> Path:
+                return tmp_path / "model"
+
+        tools = MediaTools.resolve()
+        pipe = SubtitlePipeline(engine, settings, _FakeModels(), Events())
+        orig_popen = subprocess.Popen
+
+        def _sleep_popen(cmd, *args, **kwargs):
+            if "live_recorder_windows.speech_worker" in cmd:
+                return orig_popen([sys.executable, "-c", "import time; time.sleep(30)"], *args, **kwargs)
+            return orig_popen(cmd, *args, **kwargs)
+
+        t0 = time.monotonic()
+        threading.Timer(0.4, pipe._stop.set).start()
+        with patch.object(sub_mod.subprocess, "Popen", side_effect=_sleep_popen):
+            st, cues, _err = pipe._run_worker_subprocess(tools, mp4, "large-v3", "ja", "cpu")
+        elapsed = time.monotonic() - t0
+        assert st == "interrupted" and cues == []
+        assert elapsed < 4.0
+    finally:
+        engine.dispose()
+
+
+def test_rv2_05_health_maintenance_and_cli_restore_identity(tmp_path):
+    from live_recorder_windows import cli
+    from live_recorder_windows.maintenance import backup_database, stage_restore_request
+
+    root = tmp_path.resolve() / "inst"
+    prepare_dedicated(Path.cwd(), root, 18115)
+    target = Target.resolve(root)
+    _, settings = target.load()
+    data, state, rec = target.directories(settings)
+    data.mkdir(parents=True, exist_ok=True)
+    state.mkdir(parents=True, exist_ok=True)
+    db_path = data / "live-recorder.sqlite3"
+    engine = open_database(db_path, 5000)
+    try:
+        service = Service(target, settings, engine, True, rec, data_dir=data, state_dir=state)
+        client = TestClient(service.app, base_url=f"http://127.0.0.1:{settings['server']['web_port']}")
+        h1 = client.get("/api/v1/health").json()
+        assert h1["maintenance_pending"] is False and h1["maintenance_kind"] is None
+        assert h1["heartbeat_state"] == "ok"
+
+        cand = tmp_path / "cand.sqlite3"
+        backup_database(db_path, cand)
+        stage_restore_request(target, instance_id=service.instance_id, config_revision="rev1", candidate_path=cand)
+        h2 = client.get("/api/v1/health").json()
+        assert h2["maintenance_pending"] is True and h2["maintenance_kind"] == "restore"
+    finally:
+        engine.dispose()
+
+    # Replace candidate file with a brand-new file (different file_id) -> CLI restore MUST reject identity mismatch!
+    raw_cand = cand.read_bytes()
+    cand.unlink()
+    cand.write_bytes(raw_cand)
+    rc = cli.main(["--project-root", str(root), "recovery", "restore", str(cand), "--confirm"])
+    assert rc == 1
+
+
+def test_rv2_06_twitcasting_anon_ws_url_budget_and_collect_retry(tmp_path):
+    from live_recorder_windows.configuration import read_toml
+    from live_recorder_windows.twitcasting import TwitCasting, parse_comment, resolve_pubsub_ws_url
+
+    # 1) parse_comment: regular c:<user> is NOT anonymous; 匿名コメント and c:tw1 ARE anonymous.
+    normal = parse_comment({"id": "1", "message": "hi", "created": 1730000000, "from_user": {"id": "101", "screen_id": "c:alice", "name": "Alice"}})
+    assert normal.is_anonymous is False and normal.author_id == "c:alice"
+    anon1 = parse_comment({"id": "2", "message": "hi", "created": 1730000000, "from_user": {"id": "102", "screen_id": "c:tw1", "name": "User"}})
+    assert anon1.is_anonymous is True and anon1.author_id == "c:tw1"
+    anon2 = parse_comment({"id": "3", "message": "hi", "created": 1730000000, "from_user": {"id": "u999", "screen_id": "u999", "name": "匿名コメント"}})
+    assert anon2.is_anonymous is True and anon2.author_id == "u999"
+
+    # 2) resolve_pubsub_ws_url fetches wss://*.twitcasting.tv from eventpubsuburl.php.
+    def _pubsub_transport(req: httpx.Request) -> httpx.Response:
+        assert req.method == "POST" and "eventpubsuburl.php" in str(req.url)
+        return httpx.Response(200, json={"url": "wss://ws.twitcasting.tv/pubsub?movie_id=777"})
+
+    with httpx.Client(transport=httpx.MockTransport(_pubsub_transport)) as hc:
+        ws_url = resolve_pubsub_ws_url("777", http_client=hc)
+    assert ws_url == "wss://ws.twitcasting.tv/pubsub?movie_id=777"
+
+    # 3) TwitCasting.collect retries transient error and persists comment_cursor.
+    _, settings = read_toml(Path("config.toml"))
+    settings["comments"]["twitcasting"]["twitcasting_comment_poll_seconds"] = 0.05
+    engine = open_database(tmp_path / "rv2_06.sqlite3", 5000)
+    try:
+        now = datetime.now(UTC).isoformat()
+        sid = "b" * 32
+        with engine.begin() as conn:
+            bid = int(conn.execute(broadcasts.insert().values(platform="twitcasting", external_id="777", account="bob", title="tc")).inserted_primary_key[0])
+            conn.execute(sessions.insert().values(id=sid, broadcast_id=bid, started_at=now, recording_state="active", comment_state="active", mode="instant"))
+
+        from types import SimpleNamespace
+
+        from live_recorder_windows.capture import Broadcast
+
+        calls = {"n": 0}
+        stop_ev = threading.Event()
+        saved: list = []
+        started_dt = datetime.now(UTC) - timedelta(seconds=10)
+
+        def _tc_transport(req: httpx.Request) -> httpx.Response:
+            if "current_live" in str(req.url):
+                return httpx.Response(200, json={"movie": {
+                    "id": "777", "is_live": True, "is_protected": False,
+                    "is_membership": False, "is_premier": False, "title": "tc",
+                }})
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return httpx.Response(503, json={"error": "temp"})
+            return httpx.Response(200, json={
+                "movie_id": "777",
+                "all_count": 1,
+                "comments": [{"id": "501", "message": "ok", "created": int(time.time()), "from_user": {"id": "101", "screen_id": "c:bob", "name": "Bob"}}],
+            })
+
+        def _save_and_stop(batch):
+            saved.extend(batch)
+            stop_ev.set()
+
+        budget = Budget(tmp_path / "b.sqlite3", lock_path=tmp_path / "b.lock")
+        grant = SimpleNamespace(account="bob", expires=time.time() + 60.0, api_requests=20)
+        movie = Broadcast("twitcasting", "bob", "777", "tc")
+        with httpx.Client(base_url="https://apiv2.twitcasting.tv", transport=httpx.MockTransport(_tc_transport)) as hc:
+            tc = TwitCasting(hc, budget, grant, settings)
+            st = tc.collect(
+                movie, _save_and_stop, started_dt, time.monotonic() + 10.0, stop_ev,
+                engine=engine, session_id=sid,
+            )
+        assert st == "partial" and len(saved) == 1
+        with engine.connect() as conn:
+            cursor = conn.scalar(sa.select(sessions.c.comment_cursor).where(sessions.c.id == sid))
+        assert cursor == "501"
+    finally:
+        engine.dispose()
+
+
+def test_rv2_07_rv2_08_rv2_09_monitor_recorder_naming_and_recovery(tmp_path):
+    import unicodedata
+
+    from live_recorder_windows.configuration import read_toml
+    from live_recorder_windows.database import streamers
+    from live_recorder_windows.media import media_filename
+    from live_recorder_windows.monitor import MonitorScheduler, ProbeResult
+    from live_recorder_windows.recorder import Active, Recorder
+    from live_recorder_windows.subtitles import SubtitlePipeline
+
+    # 1) media_filename: NFC normalization + "untitled" fallback for empty title.
+    nfd_title = unicodedata.normalize("NFD", "がぎぐ")
+    fn1 = media_filename("tiktok", "alice", datetime(2026, 11, 27, 1, 2, 3, tzinfo=UTC), nfd_title, segment_no=1)
+    assert unicodedata.is_normalized("NFC", fn1)
+    fn2 = media_filename("tiktok", "alice", datetime(2026, 11, 27, 1, 2, 3, tzinfo=UTC), "", segment_no=1)
+    assert "_untitled_s001.mp4" in fn2
+
+    # 2) SubtitlePipeline.recover_pending enqueues srt_state="pending".
+    _, settings = read_toml(Path("config.toml"))
+    engine = open_database(tmp_path / "rv2_07.sqlite3", 5000)
+    try:
+        now = datetime.now(UTC).isoformat()
+        sid = "c" * 32
+        with engine.begin() as conn:
+            st_id = int(conn.execute(streamers.insert().values(
+                platform="tiktok", normalized_id="alice", display_name="Alice", search_key="alice",
+                registered=True, monitoring_enabled=True, recording_enabled=True,
+                created_at=now, updated_at=now,
+            )).inserted_primary_key[0])
+            bid = int(conn.execute(broadcasts.insert().values(
+                platform="tiktok", external_id="ext-1", account="alice", streamer_id=st_id, title="t",
+            )).inserted_primary_key[0])
+            conn.execute(sessions.insert().values(id=sid, broadcast_id=bid, started_at=now, ended_at=now, recording_state="valid", comment_state="complete", mode="auto"))
+            conn.execute(segments.insert().values(
+                id="seg_srt_pend", session_id=sid, state="valid", temporary_path="t.part",
+                path=str(tmp_path / "v.mp4"), duration_ms=1000, started_at=now,
+                size_bytes=100, raw_retained=False, segment_no=1,
+                srt_state="pending", speech_state="empty", ass_state="empty",
+            ))
+
+        pipe = SubtitlePipeline(engine, settings, None, Events())
+        recovered = pipe.recover_pending()
+        assert recovered >= 1
+        assert ("comment", "seg_srt_pend") in list(pipe._queue.queue)
+
+        # 3) MonitorScheduler backoff, platform_ended_at via Active.broadcast_id, and orphan_candidate -> ended_unconfirmed.
+        probe_results = [ProbeResult("ERROR", reason="net"), ProbeResult("OFFLINE"), ProbeResult("OFFLINE")]
+        calls = {"n": 0}
+
+        def _probe(plat, acc):
+            calls["n"] += 1
+            return probe_results.pop(0) if probe_results else ProbeResult("UNKNOWN")
+
+        root = tmp_path.resolve() / "inst_m"
+        prepare_dedicated(Path.cwd(), root, 18117)
+        target = Target.resolve(root)
+        rec = Recorder(target, settings, engine, tmp_path / "rec", Secrets(root), Events())
+        mon = MonitorScheduler(settings, engine, rec, Events(), probe_fn=_probe)
+
+        # ERROR triggers backoff so immediate second _tick_once skips non-active streamer.
+        mon._tick_once("tiktok", now_monotonic=100.0)
+        assert calls["n"] == 1
+        mon._tick_once("tiktok", now_monotonic=101.0)
+        assert calls["n"] == 1  # skipped due to retry_initial_delay_seconds backoff
+
+        # Active with broadcast_id updates platform_ended_at after end_grace_seconds.
+        act = Active("s1", "tiktok", "alice", "auto", datetime.now(UTC), threading.Event(), broadcast_id=bid, streamer_id=st_id)
+        rec.active["s1"] = act
+        row = {"id": st_id, "platform": "tiktok", "normalized_id": "alice", "monitoring_enabled": True, "recording_enabled": True, "consecutive_failures": 0}
+        mon.check_streamer(row, now_monotonic=200.0)
+        mon.check_streamer(row, now_monotonic=200.0 + settings["monitoring"]["end_grace_seconds"] + 1)
+        assert act.stop.is_set() and act.end_reason == "broadcast_ended"
+        with engine.connect() as conn:
+            ended_at = conn.scalar(sa.select(broadcasts.c.platform_ended_at).where(broadcasts.c.id == bid))
+        assert ended_at is not None
+
+        # Orphan candidate converges to ended_unconfirmed after orphan_recheck_seconds.
+        rec.active.pop("s1", None)
+        act2 = Active("s2", "tiktok", "alice", "auto", datetime.now(UTC), threading.Event(), broadcast_id=bid, orphan_candidate=True)
+        rec.active["s2"] = act2
+        mon.check_streamer(row, now_monotonic=500.0)
+        mon.check_streamer(row, now_monotonic=500.0 + settings["monitoring"]["orphan_recheck_seconds"] + 1)
+        assert act2.ended_unconfirmed is True and act2.end_reason == "ended_unconfirmed"
+    finally:
+        engine.dispose()
+
+
+def test_rv2_10_backup_owner_repair_lock_legacy_marker_and_subtitle_restore_check(tmp_path):
+    from live_recorder_windows import cli
+    from live_recorder_windows.maintenance import backup_database, delete_archive
+    from live_recorder_windows.recovery import repair as recovery_repair
+    from live_recorder_windows.recovery import save_last_good
+
+    root = tmp_path.resolve() / "inst"
+    prepare_dedicated(Path.cwd(), root, 18120)
+    target = Target.resolve(root)
+    _, settings = target.load()
+    data, state, rec = target.directories(settings)
+    data.mkdir(parents=True, exist_ok=True)
+    state.mkdir(parents=True, exist_ok=True)
+    db_path = data / "live-recorder.sqlite3"
+    open_database(db_path, 5000).dispose()
+
+    # 1) recovery.repair succeeds even when run.lock does not exist yet.
+    save_last_good(target, target.config.read_bytes())
+    target.run_lock.unlink(missing_ok=True)
+    rep = recovery_repair(target, "last-good")
+    assert rep["state"] == "repaired"
+
+    # 2) Legacy restore.json blocks delete_archive and can be cleared by rollback_pending_restore.
+    legacy = target.control / "restore.json"
+    write_new(legacy, json_bytes({"project_root": str(target.root), "legacy": True}))
+    engine = open_database(db_path, 5000)
+    try:
+        with pytest.raises(RuntimeError, match="未完了の復元"):
+            delete_archive(engine, target.control, "nonexistent", active_session_ids=set())
+    finally:
+        engine.dispose()
+    rb = rollback_pending_restore(target)
+    assert rb["state"] == "cleared_legacy_marker" and not legacy.exists()
+
+    # 3) execute_stopped_restore rejects candidate DB containing an outside-root srt_path.
+    bad_cand = tmp_path / "bad-cand.sqlite3"
+    backup_database(db_path, bad_cand)
+    bad_engine = open_database(bad_cand, 5000)
+    try:
+        now = datetime.now(UTC).isoformat()
+        sid = "d" * 32
+        inside_mp4 = rec / "u" / "2026-11-27" / "v.mp4"
+        outside_srt = tmp_path / "outside.srt"
+        with bad_engine.begin() as conn:
+            bid = int(conn.execute(broadcasts.insert().values(platform="fixture", external_id="x", account="u", title="t")).inserted_primary_key[0])
+            conn.execute(sessions.insert().values(id=sid, broadcast_id=bid, started_at=now, ended_at=now, recording_state="valid", comment_state="complete", mode="instant"))
+            conn.execute(segments.insert().values(
+                id="seg_bad_srt", session_id=sid, state="valid", temporary_path="t.part",
+                path=str(inside_mp4), srt_path=str(outside_srt), duration_ms=1000, started_at=now,
+                size_bytes=100, raw_retained=False, segment_no=1,
+            ))
+    finally:
+        bad_engine.dispose()
+    res = execute_stopped_restore(target, bad_cand)
+    assert res["state"] == "rolled_back" and "管理録画ルート外" in res["reason"]
+
+    # 4) cli backup rejects mismatched owner.json.
+    owner_file = target.control / "owner.json"
+    orig_owner = owner_file.read_bytes()
+    owner_file.write_bytes(json_bytes({"project_root": str(tmp_path / "other")}))
+    try:
+        rc = cli.main(["--project-root", str(root), "backup", str(tmp_path / "out.sqlite3")])
+        assert rc == 1
+    finally:
+        owner_file.write_bytes(orig_owner)

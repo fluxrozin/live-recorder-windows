@@ -1,0 +1,37 @@
+{% import "_ui.html" as ui %}
+<section class="panel panel-flush" aria-labelledby="sessions-title">
+  <div class="panel-head">
+    <h2 id="sessions-title">稼働中セッション（{{ rows|length }}件）</h2>
+    <a class="btn btn-sm" href="/recordings">録画履歴</a>
+  </div>
+  {% if failures %}
+  <div class="notice notice-flush" role="status">
+    <strong>直近の開始失敗</strong>
+    <ul class="sub fail-list">
+      {% for f in failures %}<li>{{ f.at|dt("%H:%M:%S") }} {{ f.platform|svc }}（{{ f.account }}）：{{ f.reason }}</li>{% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+  {% if rows %}
+  <div class="table-wrap" tabindex="0" role="region" aria-label="表（横にスクロールできます）">
+    <table class="table">
+      <caption class="sr-only">稼働中の録画セッション</caption>
+      <thead><tr><th scope="col">配信者・方式</th><th scope="col">状態</th><th scope="col" class="right">録画時間</th><th scope="col" class="right">サイズ</th><th scope="col" class="right">コメント</th><th scope="col"><span class="sr-only">操作</span></th></tr></thead>
+      <tbody>
+        {% for r in rows %}
+        <tr data-session="{{ r.id }}">
+          <td><div class="person">{{ ui.avatar(r.account) }}<div><a href="/recordings/{{ r.id }}">{{ r.account }}</a><div class="sub">{{ r.platform|svc }} · {{ r.mode|mode }}</div></div></div></td>
+          <td>{{ ui.session_badges(r) }}</td>
+          <td class="right num nowrap">{% if r.stopping %}{{ r.elapsed|hms }}{% else %}<span data-elapsed-from="{{ r.started|iso }}">{{ r.elapsed|hms }}</span>{% endif %}</td>
+          <td class="right num nowrap">{{ r.size_bytes|size }}</td>
+          <td class="right num nowrap">{{ r.comments|num }}</td>
+          <td class="right">{% if r.stopping %}<span class="muted">停止処理中</span>{% else %}<button type="button" class="btn btn-sm btn-danger" data-stop="{{ r.id }}" data-name="{{ r.account }}" aria-label="{{ r.account }}の録画を停止">{{ ui.icon("stop") }}停止</button>{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="empty"><h2>稼働中のセッションはありません</h2><p>「インスタント録画」から配信URLを指定すると、録画とコメント収集を開始できます。</p></div>
+  {% endif %}
+</section>

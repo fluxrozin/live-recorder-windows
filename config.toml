@@ -1,0 +1,259 @@
+# LiveRecorder for Windows — 唯一の配布初期値ファイル（UTF-8）
+# 配布時の本ファイルは初回起動時に %LOCALAPPDATA%\live-recorder-windows\config.toml へコピーする。Web／内部CLI／テキストエディタの編集対象は運用コピーのみ。固定参照名・スキーマ版は読み取り専用。
+# 固定製品契約・外部上限・秘密の実値・配信者別DBデータ・実行状態はここに保存しない。
+# 本ファイルが正式な配布初期値の唯一の正本。変更可能な運用値のみ設定化し、外部上限・安全不変条件は内部定数とする。ライブラリ既定値への委任は設定化不要。
+# 製品から本ファイルへ書き込まない。通常起動時は運用コピーを完全検証し、既定値を暗黙補完しない。
+# Git管理は本ファイルのみ。運用コピー・最後の正常版は自動生成・Git管理外。既存運用値を無断で上書きしない。
+# GUI編集は要求§11.8の主要19キーのみ（監視2、録画・保存8、コメント・SRT2、音声3、表示2、ログレベル・Webポート）。その他の高度設定はバックエンド・トレイ完全停止中に運用コピーを直接編集し、再起動時に全体検証・一括読込する。高度設定ごとの動的通知や個別反映基盤は不要。主要19キーの所定の反映時期は維持する。
+# 配信者表示順・保護対象確認は専用GUI操作。固定参照名・版は変更不可。秘密は専用GUIで管理。
+# TOMLスキーマ版。更新競合検出用revision（内容ハッシュ）とは別。
+config_version = 1
+
+[paths]
+# SQLite・モデル等。WindowsローカルNTFS、絶対パス。再起動。
+data_dir = '%LOCALAPPDATA%\live-recorder-windows\data'
+# ログ・実行状態。WindowsローカルNTFS、絶対パス。再起動。
+state_dir = '%LOCALAPPDATA%\live-recorder-windows\state'
+# 録画・字幕ルート。Windowsローカル絶対パス。新規セッションから。
+recording_root = 'D:\LiveRecorder'
+# 確認済み他アプリ・他インスタンス・保護対象旧ルートの絶対パス一覧。再起動。
+existing_recording_roots = []
+# 既存ルートの確認完了を明示。falseは未確認、trueかつ空配列は利用者が他の保護対象なしと確認済み。新規導入は一度の明示確認でよい。再起動。
+existing_roots_confirmed = false
+# ffmpeg.exe/ffprobe.exeの組がある絶対ディレクトリ。空はPATH。再起動。
+ffmpeg_bin = ""
+
+[server]
+# 固定IPv4 localhostポート。1024〜65535。再起動。
+web_port = 8082
+
+[monitoring]
+# 高度設定（GUI非表示）。TikTok全体の持続レート（回/分）、有限数、0超10以下。停止中に直接編集、再起動。
+tiktok_monitor_rate = 5
+# 高度設定（GUI非表示）。TikTok公開room APIの連続バースト最小間隔（秒）、0〜60。停止中に直接編集、再起動。
+tiktok_min_gap_seconds = 3.0
+# 高度設定（GUI非表示）。TikTok同一配信者への最小ポーリング間隔（秒）、1〜3600。停止中に直接編集、再起動。
+tiktok_per_streamer_interval_seconds = 30
+# 高度設定（GUI非表示）。ツイキャス全体の持続レート（回/分）、有限数、0超60以下。停止中に直接編集、再起動。
+twitcasting_monitor_rate = 10
+# 高度設定（GUI非表示）。ツイキャス公式APIの連続バースト最小間隔（秒）、0〜60。停止中に直接編集、再起動。
+twitcasting_min_gap_seconds = 1.0
+# 高度設定（GUI非表示）。ツイキャス同一配信者への最小ポーリング間隔（秒）、1〜3600。停止中に直接編集、再起動。
+twitcasting_per_streamer_interval_seconds = 15
+# 終了根拠再確認までの猶予、正整数秒。再起動。
+end_grace_seconds = 15
+# 終了未確認収束までの再照合、正整数秒。再起動。
+orphan_recheck_seconds = 120
+# 連続失敗警告の目安、正整数回。再起動。
+warning_consecutive_failures = 2
+
+[recording]
+# 同時録画数、1〜20。次回開始判定。
+max_concurrent_recordings = 3
+# best/high/medium。次の録画試行。
+recording_quality = "best"
+# 追加試行数、0〜30。新しい予算世代から。
+reconnect_max_attempts = 5
+
+[storage]
+# 最低空きGiB、有限数0〜1000000。次回容量確認。
+min_free_gib = 5
+# 管理媒体上限GiB、有限数0〜1000000、0は上限なし。次回容量確認。
+max_recording_gib = 0
+# 録画セッション確定終了からの共通保存期限、整数0〜36500日、0は無期限。次回保守。
+archive_retention_days = 0
+# アーカイブ一括自動削除。範囲拡大には明示確認。次回保守。
+auto_delete_enabled = false
+
+[comments.twitcasting]
+# 整数5〜120秒。次回取得、外部枠優先。
+twitcasting_comment_poll_seconds = 10
+# 1〜50件。公式API上限は変更不可。再起動。
+page_size = 50
+# 匿名番号の視聴用WebSocketが切れた後の再接続間隔の基準、5〜600秒（失敗が続くと最大8倍・600秒まで延長）。再起動。
+anonymous_ws_retry_seconds = 30
+
+[subtitles.comments]
+# 有限数0.1〜60秒、丸め後1ms以上。次回生成。
+comment_srt_duration_seconds = 4.0
+
+[subtitles.speech]
+# large-v3/large-v3-turbo。次回試行。
+speech_model = "large-v3"
+# 採用Whisperの対応言語コード。次回試行。
+speech_language = "ja"
+# cuda/cpu、暗黙フォールバックなし。次回試行。
+speech_device = "cuda"
+# faster-whisper の温度。0〜1。再起動。
+temperature = 0.0
+# 直前区間の本文を次区間の条件にするか（true/false）。falseは繰返し誤認識を抑える。再起動。
+condition_on_previous_text = false
+# Silero VADで無音区間を除外するか（true/false）。パラメータは [subtitles.speech.vad]。再起動。
+vad_filter = true
+
+[web]
+# IANA timezone。表示・新規セッション保存日。
+display_timezone = "Asia/Tokyo"
+# windows/noto-sans-jp。保存後表示。
+display_font = "windows"
+# SSE通知を受けた高頻度データの反映集約間隔、整数100〜3600000ms。停止中に直接編集、再起動。
+refresh_fast_ms = 250
+# 標準データの反映集約間隔、整数100〜3600000ms。停止中に直接編集、再起動。
+refresh_normal_ms = 1000
+# 低頻度データの反映集約間隔、整数100〜3600000ms。停止中に直接編集、再起動。
+refresh_slow_ms = 5000
+# default/custom。保存後表示。
+streamer_order_mode = "default"
+# 既定一覧件数、1〜200かつmax_page_size以下。再起動。
+default_page_size = 50
+# 一覧の設定上限、1〜200。安全上限200は固定。再起動。
+max_page_size = 200
+
+[web.sse]
+# SSE再接続間隔、整数100〜60000ms。再起動。
+reconnect_interval_ms = 3000
+# ブラウザから観測できる生存通知の周期、整数1〜300秒。再起動。
+heartbeat_interval_seconds = 15
+# 生存通知の無応答期限、整数2〜900秒かつ周期より大きい。再起動。
+heartbeat_timeout_seconds = 45
+
+[logging]
+# DEBUG/INFO/WARNING/ERROR。保存直後。
+log_level = "INFO"
+# 正整数MiB。再起動。
+max_file_mib = 10
+# 現行を含む正整数ファイル数。再起動。
+max_files = 5
+
+[runtime]
+# 正整数秒。再起動。
+heartbeat_interval_seconds = 10
+# 古い状態の境界、周期より大きい正整数秒。再起動。
+heartbeat_stale_seconds = 30
+# 異常候補境界、古い境界より大きい正整数秒。再起動。
+heartbeat_unhealthy_seconds = 60
+# 全停止予算、整数5〜600秒。再起動。
+shutdown_timeout_seconds = 30
+# 録画安全停止猶予、正整数秒。再起動。
+recording_shutdown_timeout_seconds = 20
+# コメント受信停止・書込猶予、正整数秒。再起動。
+comment_shutdown_timeout_seconds = 5
+# 音声子停止猶予、正整数秒。再起動。
+speech_shutdown_timeout_seconds = 20
+# 所有確認済み子回収期限、正整数秒。各子猶予以上（等号可）かつ全停止予算未満。再起動。
+force_stop_boundary_seconds = 25
+# 保守用監視・新規開始抑止。復元マーカーや専用試験の外部通信拒否の代替不可。再起動。
+disable_scheduler = false
+
+[maintenance]
+# 空き容量診断周期、正整数秒。再起動。
+disk_check_interval_seconds = 60
+
+[tray]
+# Qt必須実効値：有限追加再試行、正整数秒の配列（空は再試行なし）。再起動。
+restart_delays_seconds = [5, 15, 30]
+
+[credentials]
+# 秘密参照名。固定。再起動。
+twitcasting_client_id_env = "LIVE_RECORDER_TWITCASTING_CLIENT_ID"
+# 秘密参照名。固定。再起動。
+twitcasting_client_secret_env = "LIVE_RECORDER_TWITCASTING_CLIENT_SECRET"
+# 秘密参照名。固定。再起動。
+sign_api_key_env = "LIVE_RECORDER_SIGN_API_KEY"
+# 任意モデル取得の秘密参照名。固定。再起動。
+hf_token_env = "LIVE_RECORDER_HF_TOKEN"
+
+[monitoring.http]
+# 監視HTTPの接続期限。整数1〜600秒。再起動。
+connect_timeout_seconds = 20
+# 監視HTTPの読取期限。整数1〜600秒。再起動。
+read_timeout_seconds = 30
+# 監視エラー時の待機の初期値15秒と上限60秒（倍々で増加、15→30→60秒）。整数1〜3600秒、初期値<=上限。429はサービス共有の待機を優先。再起動。
+retry_initial_delay_seconds = 15
+retry_max_delay_seconds = 60
+
+[recording.streamlink]
+# Streamlink起動から最初の媒体書込までの期限。整数5〜600秒。超過で同一配信の有限再試行へ。再起動。
+startup_timeout_seconds = 60
+# 書込開始後に媒体が増えない状態の許容時間。整数5〜600秒。超過で区間を確定し再試行。再起動。
+stall_timeout_seconds = 60
+# 同一配信の録画再試行の待機の初期値と上限（倍々）。整数1〜3600秒、初期値<=上限。再起動。
+retry_initial_delay_seconds = 5
+retry_max_delay_seconds = 60
+
+[recording.ffmpeg]
+# FFmpeg（検証・リマックス）のログレベル。quiet/panic/fatal/error/warning/info。再起動。
+log_level = "warning"
+# 区間確定（ffprobe検証・MP4リマックス）の期限。整数5〜3600秒。停止中はruntimeの残り停止予算が優先。再起動。
+finalize_timeout_seconds = 120
+
+[comments.tiktok]
+# TikTokLiveのコメント接続期限。整数1〜600秒。再起動。
+connect_timeout_seconds = 30
+# コメント再接続の待機の初期値と上限（倍々）。整数1〜3600秒、初期値<=上限。署名枠の予算待機を優先。再起動。
+retry_initial_delay_seconds = 5
+retry_max_delay_seconds = 60
+
+[comments.collection]
+# 配信終了検知後に遅延コメントを受け取る待機。整数0〜600秒。再起動。
+late_receive_wait_seconds = 5
+# 受信コメントをDBへ一括保存する最大件数。整数1〜10000。再起動。
+queue_batch_size = 100
+
+[subtitles.speech.advanced]
+# デバイス別の計算精度（CTranslate2）。cuda: float16/int8_float16/int8/float32/bfloat16、cpu: int8/float32/int8_float32。暗黙切替なし。再起動。
+cuda_compute_type = "float16"
+cpu_compute_type = "int8"
+# ビーム幅。整数1〜20。再起動。
+beam_size = 5
+# 音声抽出・推論子の1試行の通常実行期限。整数60〜86400秒。長尺では必要に応じ調整。停止予算は別。再起動。
+worker_timeout_seconds = 14400
+
+[subtitles.speech.vad]
+# Silero VAD の音声判定閾値。0より大きく1未満。再起動。
+threshold = 0.5
+# 音声とみなす最短長。整数0〜60000ms。再起動。
+min_speech_duration_ms = 250
+# 区切りとみなす最短無音。整数0〜60000ms。再起動。
+min_silence_duration_ms = 500
+# 音声区間の前後に付ける余白。整数0〜10000ms。再起動。
+speech_pad_ms = 400
+
+[subtitles.ass]
+# 音声cueの表示調整（秒）。間隔閾値0超〜60、1文字あたり0超〜10、最短0超〜60、最長0超〜600、最短<=最長。次回生成。
+speech_gap_threshold_seconds = 0.4
+speech_seconds_per_character = 0.4
+speech_min_duration_seconds = 2.5
+speech_max_duration_seconds = 10.0
+# 統合ASSの書体名（1〜100文字）。再生環境に無ければプレイヤーが代替する。再起動。
+font_name = "Noto Sans JP"
+# 文字サイズ（1080p基準px、動画の短辺で拡縮）。整数8〜200。再起動。
+speech_font_size = 42
+comment_font_size = 28
+# 縁取り幅・影幅。整数0〜20。再起動。
+outline_width = 2
+shadow_width = 0
+
+[database]
+# SQLiteのロック待ち期限。整数100〜600000ms。再起動。
+busy_timeout_ms = 5000
+
+[storage.reconciliation]
+# 手動の読取専用ストレージ照合（システム画面・POST /api/v1/storage/reconcile）。いずれも再起動で反映。
+# 1バッチで確認する管理ファイル数。整数1〜10000。バッチ間で取消・期限を確認し、録画中は長めに譲る。
+batch_size = 100
+# 1回の照合の期限。整数1〜3600秒。超えた分は「一部未確認」として終了する。
+timeout_seconds = 1800
+# 保持・表示する異常明細の上限件数。整数1〜10000。超過分は件数のみ数える。
+display_limit = 500
+
+[tray.advanced]
+# Qt必須実効値。config show --effective --jsonで供給。最初の取得のみ固定有限ブートストラップ期限。
+# トレイの状態確認周期。整数1〜600秒。再起動。
+status_poll_interval_seconds = 5
+# 短い読取CLIのみ。整数1〜600秒。再起動。
+cli_timeout_seconds = 10
+# localhost health HTTP期限。整数1〜600秒。再起動。
+health_timeout_seconds = 3
+# 停止CLIの待機は稼働中の実効shutdown_timeout_seconds + この応答猶予。整数1〜60秒。再起動。
+shutdown_reply_grace_seconds = 5

@@ -1,0 +1,42 @@
+{% macro icon(name) %}<svg class="ni" aria-hidden="true"><use href="#i-{{ name }}"/></svg>{% endmacro %}
+
+{% macro badge(kind, label, pulse=False) %}
+{% if kind == "error" %}<span class="badge badge-error"><i class="mark" aria-hidden="true">✕</i>{{ label }}</span>
+{% else %}<span class="badge badge-{{ kind }}{{ ' pulse' if pulse }}"><i aria-hidden="true"></i>{{ label }}</span>{% endif %}
+{% endmacro %}
+
+{% macro avatar(text) %}<span class="avatar" aria-hidden="true">{{ (text or "?")[:1]|upper }}</span>{% endmacro %}
+
+{# 録画とコメント収集は独立した状態として表示する #}
+{% macro session_badges(row) %}
+<span class="badges">
+{% if row.stopping %}{{ badge("warn", "停止処理中") }}
+{% elif row.registered %}{{ badge("rec", "録画中", True) }}
+{% else %}{{ badge("idle", "開始準備中") }}{% endif %}
+{% if row.stopping %}{{ badge("idle", "コメント収集を終了中") }}{% else %}{{ badge("cmt", "コメント収集中", True) }}{% endif %}
+</span>
+{% endmacro %}
+
+{% macro history_badges(row) %}
+<span class="badges">
+{% if row.recording_state == "valid" %}{{ badge("live", "確定済み") }}{% else %}{{ badge("warn", "保留") }}{% endif %}
+{% if row.srt_state == "valid" %}{{ badge("cmt", "SRT生成済み") }}{% elif row.srt_state == "held" %}{{ badge("warn", "SRT保留") }}{% else %}{{ badge("idle", "SRTなし") }}{% endif %}
+</span>
+{% endmacro %}
+
+{% macro pager(url, params, page, pages, total) %}
+<nav class="pager" aria-label="ページ送り">
+  <span class="muted">全 {{ total|num }} 件 · {{ page }} / {{ pages }} ページ</span>
+  <span class="actions">
+    {% if page > 1 %}<a class="btn btn-sm" href="{{ url }}?{{ qs(params, page=page - 1) }}">前へ</a>{% endif %}
+    {% if page < pages %}<a class="btn btn-sm" href="{{ url }}?{{ qs(params, page=page + 1) }}">次へ</a>{% endif %}
+  </span>
+</nav>
+{% endmacro %}
+
+{% macro unconnected(title, text) %}
+<section class="panel empty" aria-labelledby="unconnected-title">
+  <h2 id="unconnected-title">{{ title }}</h2>
+  <p>{{ text }}</p>
+</section>
+{% endmacro %}

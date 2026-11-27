@@ -1,0 +1,232 @@
+from pathlib import Path
+
+import sqlalchemy as sa
+from alembic import command
+from alembic.config import Config
+
+from .files import checked_local_path
+
+SCHEMA_REVISION = "0003"
+KNOWN_PRIOR_REVISIONS = {"0001", "0002"}
+
+metadata = sa.MetaData()
+
+app_state = sa.Table(
+    "app_state", metadata,
+    sa.Column("key", sa.String, primary_key=True),
+    sa.Column("value", sa.String, nullable=False),
+)
+
+streamers = sa.Table(
+    "streamers", metadata,
+    sa.Column("id", sa.Integer, primary_key=True),
+    sa.Column("platform", sa.String, nullable=False),
+    sa.Column("normalized_id", sa.String, nullable=False),
+    sa.Column("display_name", sa.String, nullable=False),
+    sa.Column("search_key", sa.String, nullable=False),
+    sa.Column("monitoring_enabled", sa.Boolean, nullable=False, server_default=sa.false()),
+    sa.Column("recording_enabled", sa.Boolean, nullable=False, server_default=sa.false()),
+    sa.Column("registered", sa.Boolean, nullable=False, server_default=sa.true()),
+    sa.Column("archived_at", sa.String),
+    sa.Column("sort_order", sa.Integer),
+    sa.Column("monitor_state", sa.String, nullable=False, server_default="DISABLED"),
+    sa.Column("last_checked_at", sa.String),
+    sa.Column("last_live_at", sa.String),
+    sa.Column("last_recorded_at", sa.String),
+    sa.Column("consecutive_failures", sa.Integer, nullable=False, server_default="0"),
+    sa.Column("last_error", sa.String),
+    sa.Column("created_at", sa.String, nullable=False),
+    sa.Column("updated_at", sa.String, nullable=False),
+    sa.UniqueConstraint("platform", "normalized_id"),
+    sa.Index(
+        "uq_streamers_active_sort_order",
+        "sort_order",
+        unique=True,
+        sqlite_where=sa.text("registered = 1 AND archived_at IS NULL AND sort_order IS NOT NULL"),
+    ),
+)
+
+broadcasts = sa.Table(
+    "broadcasts", metadata,
+    sa.Column("id", sa.Integer, primary_key=True),
+    sa.Column("platform", sa.String, nullable=False),
+    sa.Column("external_id", sa.String, nullable=False),
+    sa.Column("account", sa.String, nullable=False),
+    sa.Column("streamer_id", sa.ForeignKey("streamers.id")),
+    sa.Column("room_id", sa.String),
+    sa.Column("title", sa.String, nullable=False, server_default=""),
+    sa.Column("platform_started_at", sa.String),
+    sa.Column("platform_ended_at", sa.String),
+    sa.Column("auto_suppressed_at", sa.String),
+    sa.Column("auto_suppressed_reason", sa.String),
+    sa.UniqueConstraint("platform", "external_id"),
+)
+
+sessions = sa.Table(
+    "sessions", metadata,
+    sa.Column("id", sa.String, primary_key=True),
+    sa.Column("broadcast_id", sa.ForeignKey("broadcasts.id"), nullable=False),
+    sa.Column("started_at", sa.String, nullable=False),
+    sa.Column("ended_at", sa.String),
+    sa.Column("recording_state", sa.String, nullable=False),
+    sa.Column("comment_state", sa.String, nullable=False),
+    sa.Column("mode", sa.String, nullable=False, server_default="instant"),
+    sa.Column("end_reason", sa.String),
+    sa.Column("ended_unconfirmed", sa.Boolean, nullable=False, server_default=sa.false()),
+    sa.Column("manual_stop", sa.Boolean, nullable=False, server_default=sa.false()),
+    sa.Column("comment_cursor", sa.String),
+    sa.Column("comment_received", sa.Integer, nullable=False, server_default="0"),
+    sa.Column("comment_saved", sa.Integer, nullable=False, server_default="0"),
+    sa.Column("comment_duplicates", sa.Integer, nullable=False, server_default="0"),
+    sa.Column("comment_dropped", sa.Integer, nullable=False, server_default="0"),
+    sa.Column("comment_failed", sa.Integer, nullable=False, server_default="0"),
+    sa.Column("comment_reconnects", sa.Integer, nullable=False, server_default="0"),
+    sa.Column("comment_last_received_at", sa.String),
+    sa.Column("comment_end_reason", sa.String),
+    sa.Column("recording_reconnects", sa.Integer, nullable=False, server_default="0"),
+    sa.Column("converged_at", sa.String),
+)
+
+segments = sa.Table(
+    "segments", metadata,
+    sa.Column("id", sa.String, primary_key=True),
+    sa.Column("session_id", sa.ForeignKey("sessions.id"), nullable=False),
+    sa.Column("state", sa.String, nullable=False),
+    sa.Column("temporary_path", sa.String, nullable=False, unique=True),
+    sa.Column("candidate_path", sa.String, unique=True),
+    sa.Column("path", sa.String, unique=True),
+    sa.Column("volume_id", sa.String),
+    sa.Column("file_id", sa.String),
+    sa.Column("duration_ms", sa.Integer),
+    sa.Column("started_at", sa.String),
+    sa.Column("sync_method", sa.String),
+    sa.Column("size_bytes", sa.Integer),
+    sa.Column("raw_retained", sa.Boolean, nullable=False, server_default=sa.true()),
+    sa.Column("srt_state", sa.String),
+    sa.Column("srt_path", sa.String, unique=True),
+    sa.Column("srt_volume_id", sa.String),
+    sa.Column("srt_file_id", sa.String),
+    sa.Column("segment_no", sa.Integer, nullable=False, server_default="1"),
+    sa.Column("attempt_id", sa.String),
+    sa.Column("wall_started_at", sa.String),
+    sa.Column("wall_ended_at", sa.String),
+    sa.Column("sync_offset_ms", sa.Integer, nullable=False, server_default="0"),
+    sa.Column("srt_error", sa.String),
+    sa.Column("srt_updated_at", sa.String),
+    sa.Column("speech_state", sa.String),
+    sa.Column("speech_path", sa.String, unique=True),
+    sa.Column("speech_volume_id", sa.String),
+    sa.Column("speech_file_id", sa.String),
+    sa.Column("speech_model", sa.String),
+    sa.Column("speech_language", sa.String),
+    sa.Column("speech_device", sa.String),
+    sa.Column("speech_cue_count", sa.Integer),
+    sa.Column("speech_duration_ms", sa.Integer),
+    sa.Column("speech_error", sa.String),
+    sa.Column("speech_updated_at", sa.String),
+    sa.Column("speech_last_good_path", sa.String),
+    sa.Column("speech_last_good_at", sa.String),
+    sa.Column("ass_state", sa.String),
+    sa.Column("ass_path", sa.String, unique=True),
+    sa.Column("ass_volume_id", sa.String),
+    sa.Column("ass_file_id", sa.String),
+    sa.Column("ass_partial", sa.Boolean, nullable=False, server_default=sa.false()),
+    sa.Column("ass_omitted_comments", sa.Integer, nullable=False, server_default="0"),
+    sa.Column("ass_error", sa.String),
+    sa.Column("ass_updated_at", sa.String),
+    sa.Column("ass_last_good_path", sa.String),
+    sa.Column("ass_last_good_at", sa.String),
+    sa.Column("ass_needs_regen", sa.Boolean, nullable=False, server_default=sa.false()),
+)
+
+comments = sa.Table(
+    "comments", metadata,
+    sa.Column("id", sa.Integer, primary_key=True),
+    sa.Column("session_id", sa.ForeignKey("sessions.id"), nullable=False),
+    sa.Column("event_id", sa.String, nullable=False),
+    sa.Column("posted_at", sa.String),
+    sa.Column("received_at", sa.String, nullable=False),
+    sa.Column("author", sa.String, nullable=False),
+    sa.Column("body", sa.Text, nullable=False),
+    sa.Column("author_id", sa.String),
+    sa.Column("author_name", sa.String),
+    sa.Column("is_anonymous", sa.Boolean, nullable=False, server_default=sa.false()),
+    sa.Column("anonymous_number", sa.Integer),
+    sa.Column("stream_offset_ms", sa.Integer),
+    sa.Column("recording_offset_ms", sa.Integer),
+    sa.Column("saved_at", sa.String),
+    sa.UniqueConstraint("session_id", "event_id"),
+    sa.Index("ix_comments_session_time", "session_id", "posted_at", "received_at", "id"),
+)
+
+retry_budgets = sa.Table(
+    "retry_budgets", metadata,
+    sa.Column("owner_key", sa.String, primary_key=True),
+    sa.Column("job_kind", sa.String, nullable=False),
+    sa.Column("max_attempts", sa.Integer, nullable=False),
+    sa.Column("initial_used", sa.Boolean, nullable=False, server_default=sa.false()),
+    sa.Column("consumed", sa.Integer, nullable=False, server_default="0"),
+    sa.Column("last_attempt_id", sa.String),
+    sa.Column("suppression_reason", sa.String),
+    sa.Column("next_allowed_at", sa.String),
+    sa.Column("updated_at", sa.String, nullable=False),
+)
+
+collection_gaps = sa.Table(
+    "collection_gaps", metadata,
+    sa.Column("id", sa.Integer, primary_key=True),
+    sa.Column("session_id", sa.ForeignKey("sessions.id"), nullable=False),
+    sa.Column("job_kind", sa.String, nullable=False),
+    sa.Column("gap_kind", sa.String, nullable=False),
+    sa.Column("started_at", sa.String),
+    sa.Column("ended_at", sa.String),
+    sa.Column("reason", sa.String, nullable=False),
+    sa.Column("created_at", sa.String, nullable=False),
+    sa.Index("ix_collection_gaps_session", "session_id", "job_kind"),
+)
+
+
+def open_database(path: Path, timeout_ms: int) -> sa.Engine:
+    path = checked_local_path(path)
+    existed = path.exists()
+    engine = sa.create_engine(sa.URL.create("sqlite", database=str(path)))
+
+    @sa.event.listens_for(engine, "connect")
+    def configure(connection, _):
+        connection.execute(f"PRAGMA busy_timeout={timeout_ms}")
+        connection.execute("PRAGMA foreign_keys=ON")
+
+    config = Config()
+    config.set_main_option("script_location", str(Path(__file__).with_name("migrations")))
+    try:
+        if existed:
+            with engine.connect() as connection:
+                versions = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all()
+            if len(versions) == 1 and versions[0] in KNOWN_PRIOR_REVISIONS:
+                with engine.begin() as connection:
+                    config.attributes["connection"] = connection
+                    command.upgrade(config, "head")
+        with engine.connect() as connection:
+            if existed:
+                inspector = sa.inspect(connection)
+                tables = set(inspector.get_table_names())
+                if tables != set(metadata.tables) | {"alembic_version"}:
+                    raise ValueError("既存DBのスキーマを確認できません")
+                if connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all() != [SCHEMA_REVISION]:
+                    raise ValueError("既存DBのAlembic版を確認できません")
+                for name, table in metadata.tables.items():
+                    if {column["name"] for column in inspector.get_columns(name)} != set(table.c.keys()):
+                        raise ValueError("既存DBの構造とマイグレーションが一致しません")
+                check = connection.exec_driver_sql("PRAGMA quick_check").scalars().all()
+                if check != ["ok"]:
+                    raise ValueError("既存DBの整合性を確認できません")
+            if connection.exec_driver_sql("PRAGMA journal_mode=WAL").scalar_one() != "wal":
+                raise ValueError("SQLite WALモードを利用できません")
+        if not existed:
+            with engine.begin() as connection:
+                config.attributes["connection"] = connection
+                command.upgrade(config, "head")
+        return engine
+    except BaseException:
+        engine.dispose()
+        raise

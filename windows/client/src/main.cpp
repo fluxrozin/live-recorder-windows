@@ -1,0 +1,954 @@
+// LiveRecorder — 独立 C++20 / Qt 6 Widgets トレイクライアント（要求§15.4・設計§15.11・UI§17）
+// 所有・設定検証・DB・保守判断は Python 共通CLIへ一元化し、Qtは表示・操作・非同期CLI/health・HKCU Runを担当する。
+
+#include <QAction>
+#include <QApplication>
+#include <QCommandLineParser>
+#include <QCryptographicHash>
+#include <QDateTime>
+#include <QDesktopServices>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QFormLayout>
+#include <QIcon>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLineEdit>
+#include <QMenu>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QNetworkAccessManager>
+#include <QNetworkProxy>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QProcess>
+#include <QProcessEnvironment>
+#include <QSettings>
+#include <QSystemTrayIcon>
+#include <QTextStream>
+#include <QTimer>
+#include <QUrl>
+#include <QWidget>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
+namespace {
+
+constexpr const char *kRunRegPath = R"(HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run)";
+constexpr const char *kRunValueName = "LiveRecorderWindowsTray";
+constexpr int kBootstrapTimeoutMs = 15000;
+constexpr int kMaxRunCmdChars = 260;
+
+QString resolveProjectRoot(const QString &explicitRoot) {
+    if (!explicitRoot.isEmpty())
+        return QDir::cleanPath(QDir::fromNativeSeparators(explicitRoot));
+    // Default: windows/client/build/run/LiveRecorder.exe -> repo root (4 levels up)
+    QDir dir(QCoreApplication::applicationDirPath());
+    for (int i = 0; i < 4; ++i)
+        dir.cdUp();
+    return QDir::cleanPath(dir.absolutePath());
+}
+
+QString resolvePythonCli(const QString &projectRoot, const QString &explicitCli) {
+    if (!explicitCli.isEmpty() && QFileInfo::exists(explicitCli))
+        return QDir::toNativeSeparators(QDir::cleanPath(QDir::fromNativeSeparators(explicitCli)));
+    const QString projectCli = QDir(projectRoot).filePath(".venv/Scripts/live-recorder.exe");
+    if (QFileInfo::exists(projectCli))
+        return QDir::toNativeSeparators(projectCli);
+    // Fallback to the build-origin repository venv when targeting a dedicated project-root.
+    QDir buildRepo(QCoreApplication::applicationDirPath());
+    for (int i = 0; i < 4; ++i)
+        buildRepo.cdUp();
+    const QString buildCli = buildRepo.filePath(".venv/Scripts/live-recorder.exe");
+    if (QFileInfo::exists(buildCli))
+        return QDir::toNativeSeparators(buildCli);
+    return {};
+}
+
+QString expandWindowsEnv(const QString &raw) {
+    QString out = raw;
+    const QString localAppData = qEnvironmentVariable("LOCALAPPDATA");
+    if (!localAppData.isEmpty())
+        out.replace("%LOCALAPPDATA%", localAppData, Qt::CaseInsensitive);
+    const QString userProfile = qEnvironmentVariable("USERPROFILE");
+    if (!userProfile.isEmpty())
+        out.replace("%USERPROFILE%", userProfile, Qt::CaseInsensitive);
+    return QDir::cleanPath(QDir::fromNativeSeparators(out));
+}
+
+QString defaultStateDirFor(const QString &projectRoot) {
+    if (QFileInfo::exists(QDir(projectRoot).filePath(".local-checks/dedicated.json")))
+        return QDir(projectRoot).filePath("state");
+    const QString local = qEnvironmentVariable("LOCALAPPDATA");
+    if (!local.isEmpty())
+        return QDir(local).filePath("live-recorder-windows/state");
+    return {};
+}
+
+#ifdef _WIN32
+bool isProcessAlive(qint64 pid) {
+    if (pid <= 0)
+        return false;
+    HANDLE handle = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+    if (!handle)
+        return false;
+    const DWORD waitResult = WaitForSingleObject(handle, 0);
+    CloseHandle(handle);
+    return waitResult == WAIT_TIMEOUT;
+}
+
+class SingleInstanceMutex {
+public:
+    explicit SingleInstanceMutex(const QString &projectRoot) {
+        const auto hash = QCryptographicHash::hash(projectRoot.toLower().toUtf8(), QCryptographicHash::Sha256).toHex().left(16);
+        const QString name = QStringLiteral("Local\\LiveRecorderWindows.Tray.%1").arg(QString::fromLatin1(hash));
+        handle_ = CreateMutexW(nullptr, FALSE, reinterpret_cast<LPCWSTR>(name.utf16()));
+        alreadyRunning_ = (handle_ != nullptr && GetLastError() == ERROR_ALREADY_EXISTS);
+    }
+    ~SingleInstanceMutex() {
+        if (handle_)
+            CloseHandle(handle_);
+    }
+    bool alreadyRunning() const { return alreadyRunning_; }
+private:
+    HANDLE handle_ = nullptr;
+    bool alreadyRunning_ = false;
+};
+#endif
+
+class TrayController : public QObject {
+    Q_OBJECT
+public:
+    TrayController(const QString &projectRoot, const QString &cliPath, bool selfTest, QObject *parent = nullptr)
+        : QObject(parent), projectRoot_(projectRoot), cliPath_(cliPath), selfTest_(selfTest) {
+        network_.setProxy(QNetworkProxy::NoProxy);
+
+        icons_["monitoring"] = QIcon(":/icons/monitoring.ico");
+        icons_["recording"] = QIcon(":/icons/recording.ico");
+        icons_["stopped"] = QIcon(":/icons/stopped.ico");
+        icons_["processing"] = QIcon(":/icons/processing.ico");
+        icons_["error"] = QIcon(":/icons/error.ico");
+
+        // UI§17.1: 日本語ネイティブメニュー6項目＋区切り線＋条件付き「復旧・保守」
+        anchor_ = new QWidget;
+        anchor_->setWindowFlag(Qt::Tool);
+        anchor_->setWindowTitle(QStringLiteral("LiveRecorder"));
+        (void)anchor_->winId();
+        menu_ = new QMenu(anchor_);
+
+        actStart_ = menu_->addAction(QStringLiteral("起動"));
+        actStop_ = menu_->addAction(QStringLiteral("停止"));
+        actRestart_ = menu_->addAction(QStringLiteral("再起動"));
+        menu_->addSeparator();
+        actOpenWeb_ = menu_->addAction(QStringLiteral("管理画面を開く"));
+        menu_->addSeparator();
+        actAutoStart_ = menu_->addAction(QStringLiteral("Windowsサインイン時に自動起動"));
+        actAutoStart_->setCheckable(true);
+        menu_->addSeparator();
+        actRecovery_ = menu_->addAction(QStringLiteral("復旧・保守..."));
+        actRecovery_->setVisible(false);
+        actStopQuit_ = menu_->addAction(QStringLiteral("停止して終了"));
+
+        connect(actStart_, &QAction::triggered, this, &TrayController::onStart);
+        connect(actStop_, &QAction::triggered, this, [this] { onStop(false, false); });
+        connect(actRestart_, &QAction::triggered, this, [this] { onStop(true, false); });
+        connect(actOpenWeb_, &QAction::triggered, this, &TrayController::onOpenWeb);
+        connect(actAutoStart_, &QAction::triggered, this, &TrayController::onToggleAutoStart);
+        connect(actRecovery_, &QAction::triggered, this, &TrayController::onRecoveryDialog);
+        connect(actStopQuit_, &QAction::triggered, this, [this] { onStop(false, true); });
+        connect(menu_, &QMenu::aboutToShow, this, &TrayController::refreshAutoStartCheck);
+
+        tray_.setContextMenu(menu_);
+        tray_.setIcon(icons_["processing"]);
+        tray_.setToolTip(QStringLiteral("LiveRecorder — 起動状態を確認中"));
+        connect(&tray_, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
+            if (reason == QSystemTrayIcon::DoubleClick)
+                onOpenWeb();
+        });
+
+        pollTimer_.setSingleShot(false);
+        connect(&pollTimer_, &QTimer::timeout, this, &TrayController::pollHealth);
+        retryTimer_.setSingleShot(true);
+        connect(&retryTimer_, &QTimer::timeout, this, &TrayController::onRetryTimer);
+
+        refreshAutoStartCheck();
+        if (!selfTest_)
+            tray_.show();
+
+        logLine(QStringLiteral("tray initialized project_root=%1").arg(projectRoot_));
+        bootstrapConfig();
+    }
+
+    ~TrayController() override {
+        delete anchor_;
+    }
+
+private:
+    bool isStateDirOwned(const QString &baseState) const {
+        return !baseState.isEmpty()
+            && QFileInfo::exists(QDir(baseState).filePath(".live-recorder-owner.json"));
+    }
+
+    void flushPendingLogs() {
+        if (selfTest_ || pendingLogs_.isEmpty())
+            return;
+        const QString baseState = stateDir_.isEmpty() ? defaultStateDirFor(projectRoot_) : stateDir_;
+        if (!isStateDirOwned(baseState))
+            return;
+        const QString logDir = QDir(baseState).filePath("logs");
+        QDir().mkpath(logDir);
+        const QString logPath = QDir(logDir).filePath("tray.log");
+        QFileInfo info(logPath);
+        if (info.exists() && info.size() >= 1024 * 1024) {
+            const QString rotated = logPath + ".1";
+            QFile::remove(rotated);
+            QFile::rename(logPath, rotated);
+        }
+        QFile file(logPath);
+        if (file.open(QIODevice::Append | QIODevice::Text)) {
+            QTextStream out(&file);
+            for (const QString &line : pendingLogs_)
+                out << line << "\n";
+            pendingLogs_.clear();
+        }
+    }
+
+    void logLine(const QString &msg) {
+        if (selfTest_)
+            return;
+        const QString line = QStringLiteral("%1 [tray] %2")
+            .arg(QDateTime::currentDateTimeUtc().toString(Qt::ISODate), msg);
+        pendingLogs_.append(line);
+        while (pendingLogs_.size() > 200)
+            pendingLogs_.removeFirst();
+        flushPendingLogs();
+    }
+
+    QString expectedRunCommand() const {
+        const QString exe = QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
+        const QString root = QDir::toNativeSeparators(projectRoot_);
+        return QStringLiteral("\"%1\" --project-root \"%2\"").arg(exe, root);
+    }
+
+    void refreshAutoStartCheck() {
+        QSettings reg(QString::fromLatin1(kRunRegPath), QSettings::NativeFormat);
+        const QString current = reg.value(QString::fromLatin1(kRunValueName)).toString();
+        actAutoStart_->setChecked(!current.isEmpty() && current == expectedRunCommand());
+    }
+
+    void onToggleAutoStart(bool checked) {
+        QSettings reg(QString::fromLatin1(kRunRegPath), QSettings::NativeFormat);
+        if (checked) {
+            const QString cmd = expectedRunCommand();
+            if (cmd.size() > kMaxRunCmdChars) {
+                actAutoStart_->setChecked(false);
+                QMessageBox::warning(nullptr, QStringLiteral("自動起動を登録できません"),
+                    QStringLiteral("実行コマンドが %1 文字を超えるため登録できません。短いパスへ配置して再試行してください。").arg(kMaxRunCmdChars));
+                return;
+            }
+            reg.setValue(QString::fromLatin1(kRunValueName), cmd);
+            reg.sync();
+            logLine(QStringLiteral("HKCU Run registered"));
+        } else {
+            reg.remove(QString::fromLatin1(kRunValueName));
+            reg.sync();
+            logLine(QStringLiteral("HKCU Run removed"));
+        }
+        refreshAutoStartCheck();
+    }
+
+    void setVisualState(const QString &stateKey, const QString &tooltip, bool showRecovery = false) {
+        tray_.setIcon(icons_.value(stateKey, icons_["error"]));
+        tray_.setToolTip(tooltip);
+        actRecovery_->setVisible(showRecovery);
+        const bool busy = operationInFlight_;
+        actStart_->setEnabled(!busy && (stateKey == "stopped" || stateKey == "error"));
+        actStop_->setEnabled(!busy && (stateKey == "monitoring" || stateKey == "recording" || stateKey == "processing"));
+        actRestart_->setEnabled(!busy && stateKey != "error");
+        actOpenWeb_->setEnabled(!busy && !backendUrl_.isEmpty() && stateKey != "stopped" && stateKey != "error");
+        actStopQuit_->setEnabled(!busy);
+    }
+
+    void runCli(const QStringList &args, int timeoutMs, std::function<void(int, const QByteArray &, const QByteArray &, bool)> callback) {
+        if (cliPath_.isEmpty()) {
+            callback(-1, {}, "Python CLI (.venv/Scripts/live-recorder.exe) not found", false);
+            return;
+        }
+        struct ProcState {
+            QByteArray out;
+            QByteArray err;
+            bool timedOut = false;
+            bool settled = false;
+            QProcess *proc = nullptr;
+            QTimer *timer = nullptr;
+        };
+        auto *proc = new QProcess(this);
+        auto *timer = new QTimer(proc);
+        timer->setSingleShot(true);
+        auto state = std::make_shared<ProcState>();
+        state->proc = proc;
+        state->timer = timer;
+
+        auto settle = [state, callback = std::move(callback)](int code, const QByteArray &out, const QByteArray &err, bool timedOut) {
+            if (state->settled)
+                return;
+            state->settled = true;
+            state->timer->stop();
+            state->proc->disconnect();
+            state->proc->deleteLater();
+            callback(code, out, err, timedOut);
+        };
+
+        connect(proc, &QProcess::readyReadStandardOutput, this, [state, proc] {
+            state->out += proc->readAllStandardOutput();
+        });
+        connect(proc, &QProcess::readyReadStandardError, this, [state, proc] {
+            state->err += proc->readAllStandardError();
+        });
+        connect(timer, &QTimer::timeout, proc, [state, proc] {
+            if (state->settled)
+                return;
+            state->timedOut = true;
+            if (proc->state() != QProcess::NotRunning)
+                proc->kill();
+        });
+        connect(proc, &QProcess::finished, this, [state, proc, settle](int code, QProcess::ExitStatus) {
+            state->out += proc->readAllStandardOutput();
+            state->err += proc->readAllStandardError();
+            settle(code, state->out, state->err, state->timedOut);
+        });
+        connect(proc, &QProcess::errorOccurred, this, [state, settle](QProcess::ProcessError error) {
+            if (error == QProcess::FailedToStart && !state->settled)
+                settle(-1, {}, "CLI start failed", false);
+        });
+        QStringList fullArgs = {"--project-root", projectRoot_};
+        fullArgs.append(args);
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("PYTHONUTF8"), QStringLiteral("1"));
+        env.insert(QStringLiteral("PYTHONIOENCODING"), QStringLiteral("utf-8"));
+        proc->setProcessEnvironment(env);
+        proc->setWorkingDirectory(projectRoot_);
+        proc->setStandardInputFile(QProcess::nullDevice());
+#ifdef _WIN32
+        proc->setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *pargs) {
+            pargs->flags |= CREATE_NO_WINDOW;
+            pargs->startupInfo->dwFlags |= STARTF_USESHOWWINDOW;
+            pargs->startupInfo->wShowWindow = SW_HIDE;
+        });
+#endif
+        timer->start(timeoutMs);
+        proc->start(cliPath_, fullArgs);
+    }
+
+    void bootstrapConfig(bool thenRefresh = true) {
+        runCli({"config", "show", "--effective", "--json"}, kBootstrapTimeoutMs,
+            [this, thenRefresh](int code, const QByteArray &out, const QByteArray &err, bool timedOut) {
+                const auto doc = QJsonDocument::fromJson(out).object();
+                const auto eff = doc.value("effective").toObject();
+                if (code == 0 && !timedOut && !eff.isEmpty()) {
+                    const auto trayObj = eff.value("tray").toObject();
+                    const auto adv = trayObj.value("advanced").toObject();
+                    const auto rt = eff.value("runtime").toObject();
+                    const auto pathsObj = eff.value("paths").toObject();
+                    const QString rawStateDir = pathsObj.value("state_dir").toString();
+                    if (!rawStateDir.isEmpty())
+                        stateDir_ = expandWindowsEnv(rawStateDir);
+                    pollIntervalMs_ = qMax(1000, adv.value("status_poll_interval_seconds").toInt(5) * 1000);
+                    cliTimeoutMs_ = qMax(2000, adv.value("cli_timeout_seconds").toInt(10) * 1000);
+                    healthTimeoutMs_ = qMax(1000, adv.value("health_timeout_seconds").toInt(3) * 1000);
+                    shutdownTimeoutMs_ = qMax(5000, (rt.value("shutdown_timeout_seconds").toInt(30) + adv.value("shutdown_reply_grace_seconds").toInt(5)) * 1000);
+                    restartDelaysSec_.clear();
+                    for (const auto &v : trayObj.value("restart_delays_seconds").toArray())
+                        restartDelaysSec_.append(v.toInt(5));
+                    configLoaded_ = true;
+                    logLine(QStringLiteral("effective config loaded poll=%1ms").arg(pollIntervalMs_));
+                    if (pollTimer_.isActive())
+                        pollTimer_.start(pollIntervalMs_);
+                } else {
+                    logLine(QStringLiteral("effective config unavailable code=%1 err=%2").arg(code).arg(QString::fromUtf8(err).left(160)));
+                    if (thenRefresh)
+                        setVisualState("error", QStringLiteral("LiveRecorder — 設定または対象の読取に失敗（復旧・保守を確認）"), true);
+                }
+                if (thenRefresh)
+                    refreshStatus();
+            });
+    }
+
+    void refreshStatus() {
+        const quint64 gen = ++generation_;
+        runCli({"status", "--json"}, cliTimeoutMs_, [this, gen](int code, const QByteArray &out, const QByteArray &, bool timedOut) {
+            if (gen != generation_)
+                return;
+            const auto st = QJsonDocument::fromJson(out).object();
+            const QString state = st.value("state").toString("unknown");
+            const bool restartAllowed = st.value("restart_allowed").toBool(false);
+            const bool maintPending = st.value("maintenance_pending").toBool(false);
+            const QString maintKind = st.value("maintenance_kind").toString();
+            if (selfTest_) {
+                const bool iconsOk = !icons_["monitoring"].isNull() && !icons_["recording"].isNull()
+                    && !icons_["stopped"].isNull() && !icons_["processing"].isNull() && !icons_["error"].isNull();
+                QTextStream(stdout) << QJsonDocument(QJsonObject{
+                    {"self_test", true}, {"icons_loaded", iconsOk}, {"config_loaded", configLoaded_},
+                    {"backend_state", state}, {"cli_code", code}, {"timed_out", timedOut}
+                }).toJson(QJsonDocument::Compact) << "\n";
+                QCoreApplication::exit(iconsOk && !timedOut ? 0 : 1);
+                return;
+            }
+            maintenanceMode_ = maintPending;
+            if (timedOut || state == "conflict" || state == "unknown") {
+                initialLaunch_ = false;
+                const bool wasRunning = !instanceId_.isEmpty();
+                instanceId_.clear();
+                backendUrl_.clear();
+                recordingActive_ = -1;
+                pollTimer_.stop();
+                setVisualState("error", QStringLiteral("LiveRecorder — 状態不明または競合"), true);
+                if ((wasRunning || restartAllowed) && restartAllowed && !manualStopExpected_ && !maintenanceMode_)
+                    scheduleFiniteRestart();
+                return;
+            }
+            if (state == "stopped" || state == "uninitialized") {
+                const bool wasRunning = !instanceId_.isEmpty();
+                const bool shouldAutoStart = initialLaunch_ && state == "stopped" && !maintPending && !manualStopExpected_;
+                initialLaunch_ = false;
+                instanceId_.clear();
+                backendUrl_.clear();
+                recordingActive_ = -1;
+                pollTimer_.stop();
+                setVisualState("stopped", QStringLiteral("LiveRecorder — 停止済み"), state == "uninitialized" || maintPending);
+                if (shouldAutoStart) {
+                    logLine(QStringLiteral("initial launch on stopped backend; auto-starting"));
+                    onStart(false);
+                    return;
+                }
+                if (wasRunning && restartAllowed && !manualStopExpected_ && !maintenanceMode_)
+                    scheduleFiniteRestart();
+                return;
+            }
+            if (state == "starting" || state == "stopping") {
+                initialLaunch_ = false;
+                pollTimer_.stop();
+                setVisualState("processing",
+                    state == "starting" ? QStringLiteral("LiveRecorder — 起動中") : QStringLiteral("LiveRecorder — 停止処理中"),
+                    maintPending);
+                QTimer::singleShot(1000, this, [this, gen] {
+                    if (gen == generation_ && !operationInFlight_)
+                        refreshStatus();
+                });
+                return;
+            }
+            if (state == "running") {
+                initialLaunch_ = false;
+                instanceId_ = st.value("instance_id").toString();
+                backendUrl_ = st.value("url").toString();
+                retryIndex_ = 0;
+                manualStopExpected_ = false;
+                flushPendingLogs();
+                if (!configLoaded_)
+                    bootstrapConfig(false);
+                if (maintPending && maintKind == "restart" && !operationInFlight_) {
+                    logLine(QStringLiteral("staged restart request detected; executing safe restart"));
+                    onStop(true, false);
+                    return;
+                }
+                pollHealth();
+                pollTimer_.start(pollIntervalMs_);
+            }
+        });
+    }
+
+    void pollHealth() {
+        if (backendUrl_.isEmpty() || operationInFlight_ || healthInFlight_)
+            return;
+        QUrl url(backendUrl_);
+        if (url.scheme() != "http" || url.host() != "127.0.0.1" || url.port() < 1024)
+            return;
+        url.setPath("/api/v1/health");
+        QNetworkRequest req(url);
+        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+        req.setTransferTimeout(healthTimeoutMs_);
+        const quint64 gen = generation_;
+        healthInFlight_ = true;
+        auto *reply = network_.get(req);
+        connect(reply, &QNetworkReply::finished, this, [this, reply, gen] {
+            healthInFlight_ = false;
+            reply->deleteLater();
+            if (gen != generation_)
+                return;
+            if (reply->error() != QNetworkReply::NoError) {
+                recordingActive_ = -1;
+                setVisualState("error", QStringLiteral("LiveRecorder — バックエンド応答なし"), true);
+                notifyFailureOnce(QStringLiteral("バックエンド応答なし"), QStringLiteral("状態を再確認しています。復旧しない場合は右クリックの「復旧・保守...」をご確認ください。"));
+                refreshStatus();
+                return;
+            }
+            const auto obj = QJsonDocument::fromJson(reply->readAll()).object();
+            const bool ownerOk = obj.value("instance_id").toString() == instanceId_
+                && QDir::cleanPath(QDir::fromNativeSeparators(obj.value("project_root").toString())) == projectRoot_;
+            if (!ownerOk || !obj.value("ready").toBool()) {
+                recordingActive_ = -1;
+                setVisualState("error", QStringLiteral("LiveRecorder — 対象不一致または準備未完了"), true);
+                return;
+            }
+            failureNotified_ = false;
+            const bool maintPending = obj.value("maintenance_pending").toBool(false);
+            const QString maintKind = obj.value("maintenance_kind").toString();
+            maintenanceMode_ = maintPending;
+            if (maintPending && maintKind == "restart" && !operationInFlight_) {
+                logLine(QStringLiteral("staged restart detected via health; executing safe restart"));
+                onStop(true, false);
+                return;
+            }
+            if (obj.value("recording_active").isBool()) {
+                const bool rec = obj.value("recording_active").toBool();
+                const int recCount = obj.value("recording_count").toInt(0);
+                recordingActive_ = rec ? 1 : 0;
+                if (rec) {
+                    setVisualState("recording", QStringLiteral("LiveRecorder — 録画中（%1件）").arg(recCount), maintPending);
+                } else if (obj.value("processing_active").toBool()) {
+                    setVisualState("processing", QStringLiteral("LiveRecorder — 字幕後処理中"), maintPending);
+                } else {
+                    setVisualState("monitoring", QStringLiteral("LiveRecorder — 待機中／監視中"), maintPending);
+                }
+            } else {
+                recordingActive_ = -1;
+                setVisualState("error", QStringLiteral("LiveRecorder — 録画状態不明"), true);
+            }
+        });
+    }
+
+    void onStart(bool autoRestart = false) {
+        if (operationInFlight_ || cliPath_.isEmpty())
+            return;
+        retryTimer_.stop();
+        if (!autoRestart)
+            manualStopExpected_ = false;
+        operationInFlight_ = true;
+        const quint64 gen = ++generation_;
+        setVisualState("processing", QStringLiteral("LiveRecorder — 起動中"));
+        QStringList args = {"--project-root", projectRoot_, "start"};
+        if (autoRestart)
+            args.append("--auto-restart");
+        qint64 pid = 0;
+        const bool ok = QProcess::startDetached(cliPath_, args, projectRoot_, &pid);
+        logLine(QStringLiteral("startDetached auto=%1 ok=%2 pid=%3").arg(autoRestart).arg(ok).arg(pid));
+        if (!ok) {
+            operationInFlight_ = false;
+            setVisualState("error", QStringLiteral("LiveRecorder — バックエンドの起動に失敗しました（復旧・保守を確認）"), true);
+            return;
+        }
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        const qint64 deadlineMs = nowMs + kBootstrapTimeoutMs;
+        QTimer::singleShot(500, this, [this, gen, pid, deadlineMs] {
+            pollStartProgress(gen, pid, deadlineMs);
+        });
+    }
+
+    void pollStartProgress(quint64 gen, qint64 pid, qint64 deadlineMs) {
+        if (gen != generation_)
+            return;
+        runCli({"status", "--json"}, cliTimeoutMs_, [this, gen, pid, deadlineMs](int, const QByteArray &out, const QByteArray &, bool timedOut) {
+            if (gen != generation_)
+                return;
+            const auto st = QJsonDocument::fromJson(out).object();
+            const QString state = st.value("state").toString("unknown");
+            if (!timedOut && state == "running") {
+                operationInFlight_ = false;
+                refreshStatus();
+                return;
+            }
+            const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+            bool childAlive = false;
+#ifdef _WIN32
+            childAlive = isProcessAlive(pid);
+#endif
+            const bool stillStarting = !timedOut && (state == "starting" || ((state == "stopped" || state == "unknown") && childAlive));
+            if (stillStarting && nowMs < deadlineMs) {
+                QTimer::singleShot(500, this, [this, gen, pid, deadlineMs] {
+                    pollStartProgress(gen, pid, deadlineMs);
+                });
+                return;
+            }
+            operationInFlight_ = false;
+            logLine(QStringLiteral("start did not reach running state=%1 child_alive=%2 timed_out=%3")
+                .arg(state).arg(childAlive).arg(timedOut));
+            if (!timedOut && (state == "conflict" || state == "unknown")) {
+                refreshStatus();
+                return;
+            }
+            setVisualState("error", QStringLiteral("LiveRecorder — バックエンドの起動に失敗しました（復旧・保守を確認）"), true);
+        });
+    }
+
+    void onStop(bool restartAfter, bool quitAfter) {
+        if (operationInFlight_)
+            return;
+        // 録画中または録画状態不明での停止・再起動・停止して終了は確認必須（既定キャンセル）
+        if (recordingActive_ != 0 && !instanceId_.isEmpty()) {
+            if (!confirmDialog(QStringLiteral("停止の確認"),
+                    QStringLiteral("録画中または録画状態が不明です。バックエンドを安全停止しますか？")))
+                return;
+        }
+        retryTimer_.stop();
+        manualStopExpected_ = true;
+        operationInFlight_ = true;
+        pollTimer_.stop();
+        setVisualState("processing", restartAfter ? QStringLiteral("LiveRecorder — 再起動中") : QStringLiteral("LiveRecorder — 停止処理中"));
+        runCli({"stop"}, shutdownTimeoutMs_, [this, restartAfter, quitAfter](int code, const QByteArray &, const QByteArray &err, bool timedOut) {
+            operationInFlight_ = false;
+            if (code != 0 || timedOut) {
+                logLine(QStringLiteral("stop failed code=%1 timeout=%2").arg(code).arg(timedOut));
+                setVisualState("error", QStringLiteral("LiveRecorder — 停止を確認できませんでした"), true);
+                QMessageBox::warning(nullptr, QStringLiteral("停止に失敗しました"),
+                    QStringLiteral("安全停止を確認できなかったためトレイを維持します。\n%1").arg(QString::fromUtf8(err).left(200)));
+                return;
+            }
+            instanceId_.clear();
+            backendUrl_.clear();
+            recordingActive_ = 0;
+            if (quitAfter) {
+                logLine(QStringLiteral("stopped cleanly; exiting tray"));
+                QCoreApplication::quit();
+                return;
+            }
+            if (restartAfter) {
+                onStart(false);
+            } else {
+                refreshStatus();
+            }
+        });
+    }
+
+    void scheduleFiniteRestart() {
+        if (retryIndex_ >= restartDelaysSec_.size()) {
+            logLine(QStringLiteral("finite restart budget exhausted"));
+            setVisualState("error", QStringLiteral("LiveRecorder — 自動再起動の上限に達しました"), true);
+            return;
+        }
+        const int sec = restartDelaysSec_[retryIndex_++];
+        logLine(QStringLiteral("scheduling restart attempt=%1 delay=%2s").arg(retryIndex_).arg(sec));
+        setVisualState("processing", QStringLiteral("LiveRecorder — %1秒後に再起動を再試行").arg(sec));
+        retryTimer_.start(sec * 1000);
+    }
+
+    void onRetryTimer() {
+        if (!manualStopExpected_ && !maintenanceMode_)
+            onStart(true);
+    }
+
+    void onOpenWeb() {
+        if (!backendUrl_.isEmpty()) {
+            if (!QDesktopServices::openUrl(QUrl(backendUrl_)))
+                tray_.showMessage(QStringLiteral("管理画面を開けません"), backendUrl_, QSystemTrayIcon::Warning, 4000);
+        }
+    }
+
+    void notifyFailureOnce(const QString &title, const QString &body) {
+        if (selfTest_ || failureNotified_)
+            return;
+        failureNotified_ = true;
+        tray_.showMessage(title, body.left(200), QSystemTrayIcon::Warning, 4000);
+    }
+
+    bool confirmDialog(const QString &title, const QString &text) const {
+        QMessageBox box(QMessageBox::Warning, title, text, QMessageBox::Yes | QMessageBox::Cancel);
+        box.setDefaultButton(QMessageBox::Cancel);
+        box.setWindowFlag(Qt::WindowStaysOnTopHint, true);
+        return box.exec() == QMessageBox::Yes;
+    }
+
+    void showActionResult(
+        const QString &title,
+        const QString &successHeadline,
+        const QString &successBody,
+        const QString &failHeadline,
+        int rc,
+        const QByteArray &out,
+        const QByteArray &err) {
+        QMessageBox msg;
+        msg.setWindowTitle(title);
+        msg.setWindowFlag(Qt::WindowStaysOnTopHint, true);
+        if (rc == 0) {
+            msg.setIcon(QMessageBox::Information);
+            msg.setText(successHeadline);
+            if (!successBody.isEmpty())
+                msg.setInformativeText(successBody);
+            const QString rawOut = QString::fromUtf8(out).trimmed();
+            if (!rawOut.isEmpty())
+                msg.setDetailedText(rawOut);
+        } else {
+            msg.setIcon(QMessageBox::Warning);
+            msg.setText(failHeadline);
+            const QString rawErr = QString::fromUtf8(err).trimmed();
+            if (!rawErr.isEmpty())
+                msg.setInformativeText(rawErr.left(300));
+            const QString rawOut = QString::fromUtf8(out).trimmed();
+            if (!rawErr.isEmpty() || !rawOut.isEmpty())
+                msg.setDetailedText(rawErr.isEmpty() ? rawOut : rawErr);
+        }
+        msg.addButton(QMessageBox::Ok);
+        msg.exec();
+    }
+
+    void onRecoveryDialog() {
+        runCli({"recovery", "inspect", "--json"}, kBootstrapTimeoutMs,
+            [this](int code, const QByteArray &out, const QByteArray &err, bool) {
+                const QString summary = code == 0 ? QString::fromUtf8(out) : QString::fromUtf8(err);
+                const auto obj = QJsonDocument::fromJson(out).object();
+                const auto sources = obj.value("sources").toArray();
+                const auto maintReq = obj.value("maintenance_request").toObject();
+                const bool hasRestoreReq = maintReq.value("kind").toString() == "restore"
+                    && !maintReq.value("candidate_path").toString().isEmpty();
+                const bool restorePending = obj.value("restore_pending").toBool(false);
+                const bool safelyStopped = obj.value("safely_stopped").toBool(false);
+                const bool staleRuntime = obj.value("stale_runtime_state").toBool(false);
+                const bool unresponsiveOwned = obj.value("unresponsive_owned_process").toBool(false);
+                const QString detail = obj.value("detail").toString();
+                bool hasLastGood = false;
+                bool hasDefaults = false;
+                for (const auto &v : sources) {
+                    if (v.toString() == "last-good") hasLastGood = true;
+                    if (v.toString() == "defaults") hasDefaults = true;
+                }
+
+                QMessageBox box;
+                box.setWindowTitle(QStringLiteral("復旧・保守（読取検査）"));
+                box.setWindowFlag(Qt::WindowStaysOnTopHint, true);
+                box.setText(QStringLiteral("対象リポジトリ：%1").arg(projectRoot_));
+                box.setDetailedText(summary);
+                box.setInformativeText(!detail.isEmpty()
+                    ? detail
+                    : QStringLiteral("安全停止確認済みの対象に対して、予約済みDB復元・設定修復・ポート／パス設定変更・未完了復元の差戻しを実行できます。"));
+                QPushButton *btnStopUnresp = unresponsiveOwned ? box.addButton(QStringLiteral("応答しないバックエンドを停止"), QMessageBox::ActionRole) : nullptr;
+                QPushButton *btnClearStale = staleRuntime ? box.addButton(QStringLiteral("残骸実行情報を整理"), QMessageBox::ActionRole) : nullptr;
+                QPushButton *btnRestore = hasRestoreReq ? box.addButton(QStringLiteral("予約済みDB復元を実行"), QMessageBox::ActionRole) : nullptr;
+                QPushButton *btnConfig = safelyStopped ? box.addButton(QStringLiteral("ポート・パス設定を変更..."), QMessageBox::ActionRole) : nullptr;
+                QPushButton *btnLastGood = hasLastGood ? box.addButton(QStringLiteral("最後の正常版へ修復"), QMessageBox::ActionRole) : nullptr;
+                QPushButton *btnDefaults = hasDefaults ? box.addButton(QStringLiteral("配布初期値へ修復"), QMessageBox::ActionRole) : nullptr;
+                QPushButton *btnRollback = restorePending ? box.addButton(QStringLiteral("未完了復元を差戻し"), QMessageBox::ActionRole) : nullptr;
+                box.addButton(QMessageBox::Close);
+                box.exec();
+
+                auto *clicked = box.clickedButton();
+                if (btnStopUnresp && clicked == btnStopUnresp) {
+                    if (confirmDialog(QStringLiteral("応答しないバックエンドの停止確認"),
+                            QStringLiteral("HTTP応答がない所有バックエンドを停止し、残骸実行情報を整理します。進行中の録画がある場合は中断される可能性があります。続行しますか？"))) {
+                        retryTimer_.stop();
+                        manualStopExpected_ = true;
+                        runCli({"recovery", "stop-unresponsive", "--confirm"}, shutdownTimeoutMs_,
+                            [this](int rc, const QByteArray &o, const QByteArray &e, bool) {
+                                const auto res = QJsonDocument::fromJson(o).object();
+                                const QString method = res.value("method").toString();
+                                QString body = QStringLiteral("バックエンドを停止し、残存していた実行情報を整理しました。トレイメニューの「起動」から再開できます。");
+                                if (method == "graceful_stop") {
+                                    body = QStringLiteral("バックエンドを安全に停止し、残存していた実行情報を整理しました。トレイメニューの「起動」から再開できます。");
+                                } else if (method == "terminated_owned_process") {
+                                    body = QStringLiteral("応答しないバックエンドを終了し、残存していた実行情報を整理しました。トレイメニューの「起動」から再開できます。");
+                                } else if (method == "already_stopped_cleared" || method == "cleared") {
+                                    body = QStringLiteral("バックエンドはすでに停止していたため、残存していた実行情報を整理しました。トレイメニューの「起動」から再開できます。");
+                                }
+                                showActionResult(
+                                    QStringLiteral("バックエンドの停止と整理"),
+                                    QStringLiteral("バックエンドの停止と整理が完了しました。"),
+                                    body,
+                                    QStringLiteral("バックエンドの停止または整理に失敗しました。"),
+                                    rc, o, e);
+                                bootstrapConfig();
+                            });
+                    }
+                } else if (btnClearStale && clicked == btnClearStale) {
+                    if (confirmDialog(QStringLiteral("残骸実行情報の整理確認"),
+                            QStringLiteral("前回終了時に残存した実行情報（endpoint.json / stop.json）を整理します。続行しますか？"))) {
+                        runCli({"recovery", "clear-stale", "--confirm"}, cliTimeoutMs_,
+                            [this](int rc, const QByteArray &o, const QByteArray &e, bool) {
+                                showActionResult(
+                                    QStringLiteral("残骸実行情報の整理"),
+                                    QStringLiteral("残骸実行情報の整理が完了しました。"),
+                                    QStringLiteral("トレイメニューの「起動」からバックエンドを再開できます。"),
+                                    QStringLiteral("残骸実行情報の整理に失敗しました。"),
+                                    rc, o, e);
+                                bootstrapConfig();
+                            });
+                    }
+                } else if (btnConfig && clicked == btnConfig) {
+                    openStoppedConfigDialog();
+                } else if (btnRestore && clicked == btnRestore) {
+                    const QString candidate = maintReq.value("candidate_path").toString();
+                    maintenanceMode_ = true;
+                    retryTimer_.stop();
+                    runCli({"recovery", "restore", candidate, "--confirm"}, shutdownTimeoutMs_,
+                        [this](int rc, const QByteArray &o, const QByteArray &e, bool) {
+                            showActionResult(
+                                QStringLiteral("データベースの復元"),
+                                QStringLiteral("データベースの復元が完了しました。"),
+                                QStringLiteral("トレイメニューの「起動」からバックエンドを再開できます。"),
+                                QStringLiteral("データベースの復元に失敗しました。"),
+                                rc, o, e);
+                            bootstrapConfig();
+                        });
+                } else if (btnLastGood && clicked == btnLastGood) {
+                    runCli({"recovery", "repair", "--source", "last-good", "--confirm"}, cliTimeoutMs_,
+                        [this](int rc, const QByteArray &o, const QByteArray &e, bool) {
+                            showActionResult(
+                                QStringLiteral("設定の修復"),
+                                QStringLiteral("最後の正常版の設定へ修復しました。"),
+                                QStringLiteral("トレイメニューの「起動」からバックエンドを再開できます。"),
+                                QStringLiteral("設定の修復に失敗しました。"),
+                                rc, o, e);
+                            bootstrapConfig();
+                        });
+                } else if (btnDefaults && clicked == btnDefaults) {
+                    runCli({"recovery", "repair", "--source", "defaults", "--confirm"}, cliTimeoutMs_,
+                        [this](int rc, const QByteArray &o, const QByteArray &e, bool) {
+                            showActionResult(
+                                QStringLiteral("設定の修復"),
+                                QStringLiteral("配布初期値の設定へ修復しました。"),
+                                QStringLiteral("トレイメニューの「起動」からバックエンドを再開できます。"),
+                                QStringLiteral("設定の修復に失敗しました。"),
+                                rc, o, e);
+                            bootstrapConfig();
+                        });
+                } else if (btnRollback && clicked == btnRollback) {
+                    runCli({"recovery", "rollback", "--confirm"}, cliTimeoutMs_,
+                        [this](int rc, const QByteArray &o, const QByteArray &e, bool) {
+                            showActionResult(
+                                QStringLiteral("未完了復元の差戻し"),
+                                QStringLiteral("未完了の復元を差し戻しました。"),
+                                QStringLiteral("状態を確認のうえ、トレイメニューの「起動」から再開してください。"),
+                                QStringLiteral("未完了復元の差戻しに失敗しました。"),
+                                rc, o, e);
+                            bootstrapConfig();
+                        });
+                }
+            });
+    }
+
+    void openStoppedConfigDialog() {
+        QDialog dlg;
+        dlg.setWindowTitle(QStringLiteral("停止中のポート・パス設定変更"));
+        auto *layout = new QFormLayout(&dlg);
+        auto *portEdit = new QLineEdit(&dlg);
+        portEdit->setPlaceholderText(QStringLiteral("空欄は変更しない（例: 8000）"));
+        auto *dataEdit = new QLineEdit(&dlg);
+        dataEdit->setPlaceholderText(QStringLiteral("空欄は変更しない"));
+        auto *stateEdit = new QLineEdit(&dlg);
+        stateEdit->setPlaceholderText(QStringLiteral("空欄は変更しない"));
+        layout->addRow(QStringLiteral("Webポート (server.web_port)"), portEdit);
+        layout->addRow(QStringLiteral("データ先 (paths.data_dir)"), dataEdit);
+        layout->addRow(QStringLiteral("状態・ログ先 (paths.state_dir)"), stateEdit);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+        layout->addRow(buttons);
+        connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+        if (dlg.exec() != QDialog::Accepted)
+            return;
+
+        QList<QPair<QString, QString>> updates;
+        if (!portEdit->text().trimmed().isEmpty())
+            updates.append({QStringLiteral("server.web_port"), portEdit->text().trimmed()});
+        if (!dataEdit->text().trimmed().isEmpty())
+            updates.append({QStringLiteral("paths.data_dir"), dataEdit->text().trimmed()});
+        if (!stateEdit->text().trimmed().isEmpty())
+            updates.append({QStringLiteral("paths.state_dir"), stateEdit->text().trimmed()});
+        if (updates.isEmpty())
+            return;
+        applyConfigUpdates(updates, 0, QStringList());
+    }
+
+    void applyConfigUpdates(const QList<QPair<QString, QString>> &updates, int idx, QStringList results) {
+        if (idx >= updates.size()) {
+            QMessageBox::information(nullptr, QStringLiteral("設定変更結果"), results.join("\n"));
+            bootstrapConfig();
+            return;
+        }
+        const auto &pair = updates[idx];
+        runCli({"config", "set", pair.first, pair.second}, cliTimeoutMs_,
+            [this, updates, idx, results, pair](int rc, const QByteArray &o, const QByteArray &e, bool) mutable {
+                results.append(rc == 0
+                    ? QStringLiteral("%1: %2").arg(pair.first, QString::fromUtf8(o).trimmed())
+                    : QStringLiteral("%1 失敗: %2").arg(pair.first, QString::fromUtf8(e).trimmed()));
+                applyConfigUpdates(updates, idx + 1, results);
+            });
+    }
+
+    QString projectRoot_;
+    QString cliPath_;
+    QString stateDir_;
+    QStringList pendingLogs_;
+    bool selfTest_ = false;
+    bool initialLaunch_ = true;
+    bool configLoaded_ = false;
+    bool operationInFlight_ = false;
+    bool healthInFlight_ = false;
+    bool failureNotified_ = false;
+    bool manualStopExpected_ = false;
+    bool maintenanceMode_ = false;
+    int recordingActive_ = -1; // -1 unknown, 0 idle, 1 recording
+    quint64 generation_ = 0;
+    QString instanceId_;
+    QString backendUrl_;
+    int pollIntervalMs_ = 5000;
+    int cliTimeoutMs_ = 10000;
+    int healthTimeoutMs_ = 3000;
+    int shutdownTimeoutMs_ = 35000;
+    QList<int> restartDelaysSec_ = {5, 15, 30};
+    int retryIndex_ = 0;
+
+    QHash<QString, QIcon> icons_;
+    QWidget *anchor_ = nullptr;
+    QMenu *menu_ = nullptr;
+    QAction *actStart_ = nullptr;
+    QAction *actStop_ = nullptr;
+    QAction *actRestart_ = nullptr;
+    QAction *actOpenWeb_ = nullptr;
+    QAction *actAutoStart_ = nullptr;
+    QAction *actRecovery_ = nullptr;
+    QAction *actStopQuit_ = nullptr;
+    QSystemTrayIcon tray_;
+    QNetworkAccessManager network_;
+    QTimer pollTimer_;
+    QTimer retryTimer_;
+};
+
+} // namespace
+
+int main(int argc, char *argv[]) {
+    QApplication app(argc, argv);
+    app.setApplicationName(QStringLiteral("LiveRecorder"));
+    app.setQuitOnLastWindowClosed(false);
+    app.setWindowIcon(QIcon(":/icons/brand.ico"));
+
+    QCommandLineParser parser;
+    parser.addHelpOption();
+    parser.addOption({"project-root", "Target project root directory.", "path"});
+    parser.addOption({"cli", "Explicit path to live-recorder.exe.", "path"});
+    parser.addOption({"self-test", "Verify icons and CLI status roundtrip, then exit."});
+    parser.process(app);
+
+    const QString root = resolveProjectRoot(parser.value("project-root"));
+    const QString cli = resolvePythonCli(root, parser.value("cli"));
+    const bool selfTest = parser.isSet("self-test");
+
+#ifdef _WIN32
+    SingleInstanceMutex single(root);
+    if (!selfTest && single.alreadyRunning())
+        return 0;
+#endif
+
+    TrayController controller(root, cli, selfTest);
+    return app.exec();
+}
+
+#include "main.moc"

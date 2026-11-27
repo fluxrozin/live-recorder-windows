@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% import "_ui.html" as ui %}
+{% block content %}
+<div class="page-head">
+  <h1>{{ s.account }} の録画セッション</h1>
+  <div class="actions">
+    {% if s.active and not s.stopping %}<button type="button" class="btn btn-danger" data-stop="{{ s.id }}" data-name="{{ s.account }}">{{ ui.icon("stop") }}停止</button>{% endif %}
+    {% if not s.active and s.ended_at %}<button type="button" class="btn btn-danger" data-open="archive-del-dialog">アーカイブを削除</button>{% endif %}
+    <a class="btn" href="/speech/cues?session_id={{ s.id }}">発話本文を見る</a>
+    <a class="btn" href="/recordings">録画履歴へ戻る</a>
+  </div>
+</div>
+<div class="stack" data-region="recording_detail" data-src="/partials/recordings/{{ s.id }}" data-on="sessions history speech metrics *">{% include "_recording_detail_body.html" %}</div>
+{% endblock %}
+{% block dialogs %}
+<dialog id="stop-dialog" aria-labelledby="stop-title">
+  <form class="dialog-body" id="stop-form" method="dialog">
+    <h2 id="stop-title">録画を停止しますか？</h2>
+    <p>対象：<strong id="stop-name"></strong><br>録画とコメント収集を安全停止し、取得済みの媒体を確定します。現在のセッションは再開できません（新規インスタント録画は可能です）。</p>
+    <div class="field-error" id="stop-error" role="alert"></div>
+    <div class="dialog-foot"><button type="button" class="btn" data-close data-default-focus>キャンセル</button><button type="submit" class="btn btn-danger-solid" id="stop-submit">停止する</button></div>
+  </form>
+</dialog>
+<dialog id="archive-del-dialog" aria-labelledby="ad-title" data-session-id="{{ s.id }}">
+  <form class="dialog-body" id="archive-del-form" method="dialog">
+    <h2 id="ad-title">このアーカイブを完全に削除しますか？</h2>
+    <p>対象：<strong>{{ s.account }}</strong>（{{ s.started_at|dt("%Y/%m/%d %H:%M") }}）<br>確定動画・コメントSRT・音声SRT・統合ASS・コメント履歴をすべて削除します。削除記録はDB復元対象外として保持され、復元で復活しません。</p>
+    <div class="field-error" id="ad-err" role="alert"></div>
+    <div class="dialog-foot"><button type="button" class="btn" data-close data-default-focus>キャンセル</button><button type="submit" class="btn btn-danger-solid" id="ad-submit">完全に削除する</button></div>
+  </form>
+</dialog>
+{% endblock %}

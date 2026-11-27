@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% import "_ui.html" as ui %}
+{% block content %}
+<div class="page-head"><h1>システム状態</h1></div>
+<div class="layout-main">
+  <div class="stack" data-region="system" data-src="/partials/system" data-on="system sessions dashboard speech streamers history *" data-on-heartbeat="true">{% include "_system_body.html" %}</div>
+  <div class="stack">
+    <section class="panel" aria-labelledby="cap-title">
+      <div class="panel-head"><h2 id="cap-title">保存容量・ストレージ照合</h2></div>
+      <dl class="kv">
+        <div><dt>管理容量</dt><dd class="num">{{ cap.managed|size }}{% if cap.limit %} / {{ cap.limit }} GiB{% else %}（上限なし）{% endif %}</dd></div>
+        <div><dt>ボリューム空き</dt><dd class="num">{{ cap.free|size }}</dd></div>
+        <div><dt>最低空き容量</dt><dd class="num">{{ cap.min_free }} GiB</dd></div>
+        <div><dt>確定した録画</dt><dd class="num">{{ cap.totals.finished|num }} 件</dd></div>
+        <div><dt>最新ストレージ照合</dt><dd class="num" id="reconcile-status">{% if reconcile %}{{ reconcile.state }}（確認 {{ reconcile.checked }} / 正常 {{ reconcile.ok }} / 異常 {{ reconcile.anomaly_total }} / 未確認 {{ reconcile.unconfirmed }}）{% else %}未実施{% endif %}</dd></div>
+      </dl>
+      <div class="actions tight-top">
+        <button type="button" class="btn btn-sm" id="reconcile-start">ストレージ照合を実行</button>
+        <button type="button" class="btn btn-sm" id="reconcile-cancel">照合を取消</button>
+      </div>
+    </section>
+    <section class="panel" aria-labelledby="protection-title">
+      <div class="panel-head"><h2 id="protection-title">保護対象ルート確認（初回・保存先変更時）</h2>{% if existing_roots_confirmed %}{{ ui.badge("live", "確認済み") }}{% else %}{{ ui.badge("warn", "未確認") }}{% endif %}</div>
+      <p class="sub">他アプリ・別インスタンスの録画先と重複しないことを確認します。保護対象がない場合も空欄のまま確認チェックを保存してください。</p>
+      <form id="protection-form" class="stack tight-top" novalidate>
+        <div class="field"><label for="prot-roots">保護対象の既存録画ルート（1行1パス・Windowsローカル絶対パス、任意）</label>
+          <textarea class="input textarea-roots" id="prot-roots" spellcheck="false" placeholder="例: E:\OtherRecorder">{{ existing_roots }}</textarea></div>
+        <label class="toggle"><input type="checkbox" id="prot-confirmed"{{ ' checked' if existing_roots_confirmed }}><span class="track" aria-hidden="true"></span><span>既存ルートとの重複がないことを確認済み（録画を有効化）</span></label>
+        <div class="field-error" id="prot-err" role="alert"></div>
+        <div class="actions"><button type="submit" class="btn btn-sm btn-primary" id="prot-submit">保護確認を保存</button></div>
+      </form>
+    </section>
+    <section class="panel" aria-labelledby="maint-title">
+      <div class="panel-head"><h2 id="maint-title">DBバックアップ・停止中復元・再起動</h2></div>
+      <p class="sub">バックアップには過去のコメント本文や投稿者情報が含まれます。既存ファイルへは上書きしません。復元・再起動は所有確認済み保守要求としてトレイへ引き渡します。</p>
+      <form id="backup-form" class="stack tight-top" novalidate>
+        <div class="field"><label for="backup-dest">バックアップ保存先（Windowsローカル絶対パス）</label>
+          <input class="input" id="backup-dest" type="text" value="{{ default_backup_path }}" spellcheck="false"></div>
+        <div class="field-error" id="backup-err" role="alert"></div>
+        <div class="actions"><button type="submit" class="btn btn-sm btn-primary" id="backup-submit">DBバックアップを作成</button></div>
+      </form>
+      <form id="restore-form" class="stack tight-top" novalidate>
+        <div class="field"><label for="restore-cand">復元候補DBパス</label>
+          <input class="input" id="restore-cand" type="text" placeholder="C:\...\backup.sqlite3" spellcheck="false"></div>
+        <div class="sub" id="restore-info" role="status"></div>
+        <div class="field-error" id="restore-err" role="alert"></div>
+        <div class="actions">
+          <button type="button" class="btn btn-sm" id="restore-inspect">候補を検査</button>
+          <button type="submit" class="btn btn-sm btn-danger" id="restore-stage" disabled>停止中復元を予約</button>
+        </div>
+      </form>
+      <div class="stack tight-top">
+        <div class="sub" id="restart-info" role="status"></div>
+        <div class="actions">
+          <button type="button" class="btn btn-sm" id="restart-stage">バックエンド再起動を予約</button>
+        </div>
+      </div>
+    </section>
+    <section class="panel" aria-labelledby="auth-title">
+      <div class="panel-head"><h2 id="auth-title">認証情報</h2><a class="btn btn-sm" href="/settings">設定で登録</a></div>
+      <dl class="kv">{% for s in secrets %}<div><dt>{{ s.label }}</dt><dd>{{ {"unset": "未設定", "stored": "設定済み", "environment": "環境変数で設定済み"}[s.state] }}</dd></div>{% endfor %}</dl>
+    </section>
+  </div>
+</div>
+{% endblock %}

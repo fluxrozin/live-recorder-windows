@@ -1,0 +1,59 @@
+/* 採用UI C2 Telemetry Console のデザイントークン（単一ライトテーマ）。画面側で数値を直書きせずここを参照する。 */
+:root {
+  --lr-bg: #F5F6F8;
+  --lr-sidebar: #EEF0F3;
+  --lr-surface: #FFFFFF;
+  --lr-surface-sub: #F6F7F9;
+  --lr-hover: #F1F3F6;
+  --lr-selected: #E8EBF0;
+  --lr-border: #E2E6EC;
+  --lr-border-strong: #CDD3DD;
+
+  --lr-text: #121926;
+  --lr-text-sub: #4F5B6D;
+  --lr-text-muted: #5B6779;
+  --lr-text-disabled: #8A94A6;
+
+  --lr-accent: #3550D4;
+  --lr-accent-hover: #3048C4;
+  --lr-accent-soft: rgb(53 80 212 / 8%);
+  --lr-focus: #3D5AE0;
+  --lr-on-accent: #FFFFFF;
+
+  /* 状態の意味色。色だけで伝えず、必ずラベル・記号を併用する。 */
+  --lr-live: #0B7A5E;
+  --lr-rec: #C2333D;
+  --lr-cmt: #1F6FAE;
+  --lr-warn: #92570A;
+  --lr-idle: #525D6E;
+  --lr-error-mark: #EF2020;
+
+  --lr-font-win: "Segoe UI Variable", "Segoe UI", "Yu Gothic UI", "Meiryo UI", sans-serif;
+  --lr-font-noto: "Noto Sans JP", "Yu Gothic UI", sans-serif;
+  --lr-font-mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+
+  /* 文字階層（CSS px） */
+  --lr-fs-page: 1.375rem;
+  --lr-fs-section: 1rem;
+  --lr-fs-body: 0.875rem;
+  --lr-fs-aux: 0.8125rem;
+  --lr-fs-caption: 0.75rem;
+  --lr-fs-kpi: 1.75rem;
+
+  /* 余白スケール・角丸・寸法 */
+  --lr-s1: 4px; --lr-s2: 8px; --lr-s3: 12px; --lr-s4: 16px; --lr-s5: 20px; --lr-s6: 24px; --lr-s7: 32px;
+  --lr-r-sm: 4px; --lr-r-md: 6px; --lr-r-lg: 8px; --lr-r-dialog: 12px;
+  --lr-sidebar-w: 224px;
+  --lr-topbar-h: 52px;
+  --lr-content-max: 1320px;
+  --lr-control-h: 36px;
+  --lr-control-h-sm: 30px;
+  --lr-shadow-float: 0 4px 14px rgb(18 25 38 / 9%);
+  --lr-motion: 140ms ease;
+}
+
+html { font-size: 16px; }
+html[data-font="windows"] body, html[data-font="windows"] button, html[data-font="windows"] input,
+html[data-font="windows"] select, html[data-font="windows"] textarea { font-family: var(--lr-font-win); font-feature-settings: normal; }
+html[data-font="noto-sans-jp"] body, html[data-font="noto-sans-jp"] button, html[data-font="noto-sans-jp"] input,
+html[data-font="noto-sans-jp"] select, html[data-font="noto-sans-jp"] textarea { font-family: var(--lr-font-noto); font-feature-settings: "palt" 1; }

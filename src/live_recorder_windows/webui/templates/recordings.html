@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% import "_ui.html" as ui %}
+{% block content %}
+<div class="page-head"><h1>録画履歴</h1></div>
+{% if running %}
+<div class="notice notice-info" role="status">稼働中のセッションが {{ running|length }} 件あります。<a href="/">ダッシュボードで確認する</a></div>
+{% endif %}
+<form class="filters" method="get" action="/recordings" aria-label="録画履歴の絞り込み">
+  <div class="field"><label for="f-platform">サービス</label>
+    <select class="select" id="f-platform" name="platform">
+      <option value="">すべて</option>
+      <option value="tiktok"{{ ' selected' if platform == 'tiktok' }}>TikTok</option>
+      <option value="twitcasting"{{ ' selected' if platform == 'twitcasting' }}>ツイキャス</option>
+      <option value="fixture"{{ ' selected' if platform == 'fixture' }}>ローカル試験入力</option>
+    </select></div>
+  <div class="field"><label for="f-mode">録画方式</label>
+    <select class="select" id="f-mode" name="mode"><option value="">すべて</option><option value="instant"{{ ' selected' if mode == 'instant' }}>インスタント</option><option value="auto"{{ ' selected' if mode == 'auto' }}>自動</option></select></div>
+  <div class="field"><label for="f-state">状態</label>
+    <select class="select" id="f-state" name="state"><option value="">すべて</option><option value="valid"{{ ' selected' if state == 'valid' }}>確定済み</option><option value="held"{{ ' selected' if state == 'held' }}>保留</option></select></div>
+  <div class="field"><label for="f-account">配信者</label>
+    <input class="input" id="f-account" name="account" type="search" value="{{ account }}"></div>
+  <div class="field"><label for="f-from">開始日</label>
+    <input class="input" id="f-from" name="date_from" type="date" value="{{ date_from }}"></div>
+  <div class="field"><label for="f-to">終了日</label>
+    <input class="input" id="f-to" name="date_to" type="date" value="{{ date_to }}"></div>
+  <button type="submit" class="btn">絞り込む</button>
+  {% if platform or mode or state or account or date_from or date_to %}<a class="btn" href="/recordings">解除</a>{% endif %}
+</form>
+<div data-region="recordings" data-src="/partials/recordings?{{ qs({'platform': platform, 'mode': mode, 'account': account, 'state': state, 'date_from': date_from, 'date_to': date_to, 'page': page, 'size': size}) }}" data-on="history sessions speech *">{% include "_rec_table.html" %}</div>
+{% endblock %}

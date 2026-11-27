@@ -1,0 +1,30 @@
+{% import "_ui.html" as ui %}
+{% set params = {"platform": platform, "mode": mode, "account": account|default(""), "state": state|default(""), "date_from": date_from|default(""), "date_to": date_to|default("")} %}
+<section class="panel panel-flush" aria-labelledby="rec-title">
+  <div class="panel-head"><h2 id="rec-title">確定した録画（{{ total|num }}件）</h2></div>
+  {% if rows %}
+  <div class="table-wrap" tabindex="0" role="region" aria-label="表（横にスクロールできます）">
+    <table class="table">
+      <caption class="sr-only">録画セッション履歴</caption>
+      <thead><tr><th scope="col">配信者・方式</th><th scope="col">開始</th><th scope="col" class="right">録画時間</th><th scope="col" class="right">サイズ</th><th scope="col" class="right">コメント</th><th scope="col">結果・字幕</th></tr></thead>
+      <tbody>
+        {% for r in rows %}
+        <tr data-session="{{ r.id }}">
+          <td><div class="person">{{ ui.avatar(r.account) }}<div><a href="/recordings/{{ r.id }}">{{ r.account }}</a><div class="sub">{{ r.platform|svc }} · {{ r.mode|mode }}{% if r.segment_count and r.segment_count > 1 %} · {{ r.segment_count }}区間{% endif %}</div></div></div></td>
+          <td class="num nowrap">{{ r.started_at|dt }}</td>
+          <td class="right num nowrap">{{ r.duration_ms|hms(ms=True) }}</td>
+          <td class="right num nowrap">{{ r.size_bytes|size }}</td>
+          <td class="right num nowrap">{{ r.comments|num }}</td>
+          <td>{{ ui.history_badges(r) }}{% if r.gap_count %} {{ ui.badge("warn", "欠損あり") }}{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {{ ui.pager("/recordings", params, page, pages, total) }}
+  {% elif page > 1 %}
+  <div class="empty"><h2>このページにはデータがありません</h2><p><a href="/recordings?{{ qs(params) }}">最初のページへ戻る</a></p></div>
+  {% else %}
+  <div class="empty"><h2>条件に合う録画履歴はありません</h2><p>絞り込みを解除するか、ダッシュボードからインスタント録画を開始してください。</p></div>
+  {% endif %}
+</section>
