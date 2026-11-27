@@ -157,8 +157,10 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
             resp = client.get(path)
             assert resp.status_code == 200, f"{path} failed: {resp.status_code}"
             assert "default-src 'self'" in resp.headers.get("content-security-policy", "")
+            assert 'data-region="shell"' in resp.text
             if path == "/settings":
-                assert "data-region=" not in resp.text
+                assert 'data-region="models"' in resp.text
+                assert 'data-src="/partials/' not in resp.text
             else:
                 assert "data-region=" in resp.text, f"{path} missing SSE data-region"
                 assert 'data-src="/partials/' in resp.text, f"{path} missing SSE partial src"

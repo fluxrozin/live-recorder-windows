@@ -5,15 +5,18 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import threading
 import time
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
 import httpx
 
-from .capture import Broadcast, Comment
+from .capture import Broadcast, Comment, ensure_broadcast, same_tiktok_live, stored_broadcast
+from .database import broadcasts
 from .external import Budget, ExternalHeld
 from .logs import redact_diagnostic
 
@@ -50,12 +53,21 @@ class TikTokProbe:
     retry_after: float | None = None
     backoff: bool = False
 
+    def as_broadcast(self, account: str, streamer_id: int | None = None) -> Broadcast | None:
+        identifier = self.stream_id or self.room_id
+        if self.state != "LIVE" or identifier is None:
+            return None
+        return Broadcast(
+            "tiktok", account, identifier, self.title, room_id=self.room_id, streamer_id=streamer_id,
+            platform_started_at=self.started_at, id_kind="stream" if self.stream_id else "room",
+        )
+
 
 def _clean_id(value: Any) -> str | None:
-    if value is None:
+    if type(value) not in {int, str} or (type(value) is int and value <= 0):
         return None
     text = str(value).strip()
-    return text if text and text != "0" else None
+    return text if text != "0" and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", text) else None
 
 
 def _extract_stream_id(live_room: dict) -> str | None:
@@ -115,12 +127,21 @@ def parse_room_response(account: str, status_code: int, content_type: str, raw_b
         return TikTokProbe("UNKNOWN", reason="missing_live_room", http_status=200, backoff=True)
 
     status = live_room.get("status")
+    if type(status) is not int:
+        return TikTokProbe("UNKNOWN", reason="invalid_room_status", http_status=200)
     stream_id_str = _extract_stream_id(live_room)
-    room_id = live_room.get("roomId") or live_room.get("id") or (data.get("user") or {}).get("roomId")
-    room_id_str = _clean_id(room_id)
+    user = data.get("user")
+    room_id_str = _clean_id(live_room.get("roomId")) or _clean_id(live_room.get("id"))
+    if room_id_str is None and isinstance(user, dict):
+        room_id_str = _clean_id(user.get("roomId"))
     title = live_room.get("title") if isinstance(live_room.get("title"), str) else ""
     start_ts = live_room.get("startTime")
-    started_at = datetime.fromtimestamp(start_ts, UTC).isoformat() if isinstance(start_ts, (int, float)) and start_ts > 0 else None
+    started_at = None
+    if type(start_ts) in {int, float} and 0 < start_ts < 253_402_300_800:
+        try:
+            started_at = datetime.fromtimestamp(start_ts, UTC).isoformat()
+        except (OSError, OverflowError):
+            pass
 
     if status == 2:
         # 要求§4.1.2（改定）: status==2 で Stream ID を優先し、欠落時は有効な roomId へフォールバックして LIVE とする。
@@ -133,7 +154,7 @@ def parse_room_response(account: str, status_code: int, content_type: str, raw_b
                 "tiktok room status=2 structure account=%s has_stream_id=%s has_room_id=%s has_stream_data=%s",
                 account, bool(stream_id_str), bool(room_id_str), has_stream_data,
             )
-        return TikTokProbe("LIVE", stream_id=effective_id, room_id=room_id_str, title=title, started_at=started_at, http_status=200)
+        return TikTokProbe("LIVE", stream_id=stream_id_str, room_id=room_id_str, title=title, started_at=started_at, http_status=200)
     if status == 4:
         return TikTokProbe("OFFLINE", stream_id=stream_id_str, room_id=room_id_str, reason="status_4_ended", http_status=200)
     if status in {1, 3}:
@@ -167,6 +188,8 @@ def probe_room(
     budget.reserve(MONITOR_SCOPE, maximum=MONITOR_MAX_PER_MIN, seconds=60.0, expires=expires)
     min_gap = float(settings.get("monitoring", {}).get("tiktok_min_gap_seconds", 3.0))
     _wait_room_gap(min_gap, stop=stop)
+    if stop is not None and stop.is_set():
+        raise ExternalHeld("TikTok配信確認は停止要求により中止されました")
     policy = settings["monitoring"]["http"]
     response = http.get(
         ROOM_API_URL,
@@ -187,7 +210,7 @@ def probe_room(
 class TikTokCommentBuffer:
     """接続世代ごとの同一性確認前コメント一時保留（要求§4.1.3）。"""
 
-    def __init__(self, expected_stream_id: str, expected_room_id: str | None = None, limit: int = MAX_PRE_VERIFY_BUFFER):
+    def __init__(self, expected_stream_id: str | None, expected_room_id: str | None = None, limit: int = MAX_PRE_VERIFY_BUFFER):
         self.expected_stream_id = expected_stream_id
         self.expected_room_id = expected_room_id
         self.limit = limit
@@ -198,26 +221,16 @@ class TikTokCommentBuffer:
 
     def verify(self, observed_stream_id: str | None, observed_room_id: str | None = None) -> bool:
         """同種識別子で照合。両方が取得できた場合はいずれかの不一致を他方の一致で打ち消さない。"""
-        room_fallback = self.expected_room_id is not None and self.expected_stream_id == self.expected_room_id
-        if self.expected_room_id is not None and observed_room_id is not None and observed_room_id != self.expected_room_id:
-            self.rejected = True
-            self.dropped += len(self._buffer)
-            self._buffer.clear()
+        if self.rejected:
             return False
-        if room_fallback:
-            if observed_room_id is not None and observed_room_id == self.expected_room_id:
-                self.verified = True
-                return True
-            return False
-        stream_match = (observed_stream_id is not None and observed_stream_id == self.expected_stream_id)
-        if observed_stream_id is not None and not stream_match:
-            self.rejected = True
-            self.dropped += len(self._buffer)
-            self._buffer.clear()
-            return False
-        if stream_match or (self.expected_room_id is not None and observed_room_id == self.expected_room_id):
+        if same_tiktok_live(self.expected_stream_id, self.expected_room_id, observed_stream_id, observed_room_id):
             self.verified = True
             return True
+        if ((self.expected_room_id and observed_room_id and observed_room_id != self.expected_room_id)
+                or (self.expected_stream_id and observed_stream_id and observed_stream_id != self.expected_stream_id)):
+            self.rejected = True
+            self.dropped += len(self._buffer)
+            self._buffer.clear()
         return False
 
     def push(self, comment: Comment) -> list[Comment]:
@@ -283,6 +296,7 @@ def collect_tiktok_comments(
     broadcast: Broadcast, save, deadline: float, stop: threading.Event, *,
     budget: Budget, expires: float, api_key: str | None, settings: dict,
     expected_room_id: str | None = None, client_factory=None,
+    current_identity: Callable[[], Broadcast] | None = None,
 ) -> dict[str, Any]:
     """TikTokLive 7.x による独立コメント収集（遅延import・同一性照合・Euler予算計上・有限指数バックオフ再接続）。"""
     stats: dict[str, Any] = {"state": "failed", "received": 0, "dropped": 0, "reconnects": 0, "reason": "unstarted"}
@@ -298,7 +312,7 @@ def collect_tiktok_comments(
         from TikTokLive import TikTokLiveClient
         from TikTokLive.events import CommentEvent, ConnectEvent, DisconnectEvent
 
-        buf = TikTokCommentBuffer(broadcast.external_id, expected_room_id)
+        buf = TikTokCommentBuffer(broadcast.stream_id, expected_room_id or broadcast.room_id)
         web_kwargs = {"signer_kwargs": {"sign_api_key": api_key}} if api_key else None
         if client_factory is not None:
             client = client_factory(broadcast.account, web_kwargs)
@@ -307,28 +321,47 @@ def collect_tiktok_comments(
         connected = asyncio.Event()
         disconnected = asyncio.Event()
         mismatch = False
+        observed_stream = observed_room = None
+
+        def _still_matches() -> bool:
+            expected = current_identity() if current_identity is not None else broadcast
+            return same_tiktok_live(
+                expected.stream_id, expected.room_id or expected_room_id, observed_stream, observed_room,
+            )
+
+        async def _reject_connection() -> None:
+            nonlocal mismatch
+            mismatch = True
+            stats["state"] = "partial" if stats["state"] == "complete" else "failed"
+            stats["reason"] = "identity_mismatch"
+            await client.disconnect()
 
         @client.on(ConnectEvent)
         async def _on_connect(_event):
-            nonlocal mismatch
+            nonlocal observed_stream, observed_room
             info = getattr(client, "room_info", None) or {}
-            obs_stream = str(info.get("stream_id_str") or info.get("stream_id") or info.get("streamId") or "") or None
-            obs_room = str(getattr(client, "room_id", None) or info.get("id_str") or "") or None
-            if buf.verify(obs_stream, obs_room):
+            observed_stream = _clean_id(info.get("stream_id_str") or info.get("stream_id") or info.get("streamId"))
+            observed_room = _clean_id(getattr(client, "room_id", None) or info.get("id_str"))
+            expected = current_identity() if current_identity is not None else broadcast
+            buf.expected_stream_id = expected.stream_id
+            buf.expected_room_id = expected.room_id or expected_room_id
+            if buf.verify(observed_stream, observed_room):
                 flushed = buf.flush_verified()
                 if flushed:
                     save(flushed)
                 stats["state"] = "complete"
                 stats["reason"] = "connected"
             else:
-                mismatch = True
-                stats["state"] = "partial" if stats["state"] == "complete" else "failed"
-                stats["reason"] = "identity_mismatch"
-                await client.disconnect()
+                await _reject_connection()
             connected.set()
 
         @client.on(CommentEvent)
         async def _on_comment(event):
+            if mismatch or (buf.verified and not _still_matches()):
+                stats["dropped"] += 1
+                if not mismatch:
+                    await _reject_connection()
+                return
             item = _comment_from_event(event)
             stats["received"] += 1
             ready = buf.push(item)
@@ -422,11 +455,9 @@ def record_tiktok_live(
     http = http_client or httpx.Client(trust_env=False, follow_redirects=False)
     try:
         if initial_broadcast is not None and initial_broadcast.external_id:
-            broadcast = Broadcast(
-                "tiktok", account, initial_broadcast.external_id, initial_broadcast.title,
-                room_id=initial_broadcast.room_id, streamer_id=streamer_id or initial_broadcast.streamer_id,
-                platform_started_at=initial_broadcast.platform_started_at,
-            )
+            if initial_broadcast.platform != "tiktok" or initial_broadcast.account != account:
+                raise ExternalHeld("監視で確認した配信者が一致しません")
+            broadcast = replace(initial_broadcast, streamer_id=streamer_id or initial_broadcast.streamer_id)
         else:
             probe = probe_room(http, budget, account, settings, expires=expires, stop=stop)
             if probe.reason == "http_403_unconfirmed" and not stop.is_set():
@@ -435,24 +466,48 @@ def record_tiktok_live(
                 stop.wait(min(retry_wait, max(0.0, duration)))
                 if not stop.is_set():
                     probe = probe_room(http, budget, account, settings, expires=expires, stop=stop)
-            if probe.state != "LIVE" or not probe.stream_id:
+            broadcast = probe.as_broadcast(account, streamer_id)
+            if broadcast is None:
                 raise ExternalHeld(f"TikTok配信中を確認できません（{probe.state}: {probe.reason}）")
-            broadcast = Broadcast(
-                "tiktok", account, probe.stream_id, probe.title,
-                room_id=probe.room_id, streamer_id=streamer_id, platform_started_at=probe.started_at,
-            )
         quality = TIKTOK_QUALITY[settings["recording"]["recording_quality"]]
+        verified = broadcast
+
+        def _bind_broadcast(broadcast_id: int) -> None:
+            nonlocal verified
+            with engine.connect() as connection:
+                row = connection.execute(broadcasts.select().where(broadcasts.c.id == broadcast_id)).mappings().one()
+            stored = stored_broadcast(row)
+            verified = replace(
+                verified, external_id=stored.stream_id or verified.external_id,
+                id_kind="stream" if stored.stream_id else verified.id_kind,
+                room_id=verified.room_id or stored.room_id,
+            )
+            if on_broadcast_ready is not None:
+                on_broadcast_ready(broadcast_id)
 
         def _recheck_same_stream() -> bool:
+            nonlocal verified
             try:
-                again = probe_room(http, budget, account, settings, expires=expires)
-                same = again.state == "LIVE" and again.stream_id == broadcast.external_id
-                if not same:
+                again = probe_room(http, budget, account, settings, expires=expires, stop=stop)
+                if again.state != "LIVE" or not same_tiktok_live(
+                    verified.stream_id, verified.room_id, again.stream_id, again.room_id,
+                ):
                     logger.warning(
                         "tiktok recheck_live stopped account=%s state=%s reason=%s",
                         account, again.state, redact_diagnostic(again.reason or "mismatch")[:160],
                     )
-                return same
+                    return False
+                if (verified.stream_id is None and again.stream_id) or (verified.room_id is None and again.room_id):
+                    enriched = replace(
+                        verified, external_id=again.stream_id or verified.external_id,
+                        id_kind="stream" if again.stream_id else verified.id_kind,
+                        room_id=verified.room_id or again.room_id,
+                    )
+                    with engine.begin() as connection:
+                        connection.exec_driver_sql("BEGIN IMMEDIATE")
+                        ensure_broadcast(connection, enriched)
+                    verified = enriched
+                return True
             except Exception as exc:
                 logger.warning(
                     "tiktok recheck_live failed account=%s reason=%s",
@@ -467,6 +522,7 @@ def record_tiktok_live(
                 broadcast, save, deadline, comment_stop,
                 budget=budget, expires=expires, api_key=api_key, settings=settings,
                 expected_room_id=broadcast.room_id,
+                current_identity=lambda: verified,
             )
             return str(res.get("state") or "failed")
 
@@ -474,7 +530,7 @@ def record_tiktok_live(
             engine, settings, recording, broadcast, f"https://www.tiktok.com/@{account}/live",
             quality, duration, _collect, stop, identifier=identifier, mode=mode,
             recheck_live=_recheck_same_stream, on_converged=on_converged,
-            on_broadcast_ready=on_broadcast_ready,
+            on_broadcast_ready=_bind_broadcast,
         )
     finally:
         if owned_client:

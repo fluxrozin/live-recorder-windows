@@ -9,7 +9,7 @@
   <link rel="stylesheet" href="/static/css/tokens.css?v={{ v }}">
   <link rel="stylesheet" href="/static/css/app.css?v={{ v }}">
 </head>
-<body data-fast="{{ fast }}" data-normal="{{ normal }}" data-slow="{{ slow }}" data-reconnect="{{ reconnect }}" data-timeout="{{ timeout }}" data-v="{{ v }}">
+<body data-slow="{{ slow }}" data-reconnect="{{ reconnect }}" data-timeout="{{ timeout }}" data-v="{{ v }}">
 {% import "_ui.html" as ui %}
 <svg class="sprite" width="0" height="0" aria-hidden="true"><defs>
 <symbol id="i-dash" viewBox="0 0 16 16"><rect x="2" y="2" width="5" height="6" rx="1"/><rect x="9" y="2" width="5" height="3" rx="1"/><rect x="9" y="7" width="5" height="7" rx="1"/><rect x="2" y="10" width="5" height="4" rx="1"/></symbol>
@@ -49,7 +49,7 @@
     <header class="topbar">
       <div class="crumb"><span class="muted">{{ group }}</span><span class="muted" aria-hidden="true">/</span><strong>{{ title }}</strong></div>
       <div class="topbar-right">
-        <span id="top-badge" aria-live="polite">{% if rec_count %}{{ ui.badge("rec", "録画中 " ~ rec_count ~ "件", True) }}{% else %}{{ ui.badge("idle", "録画なし") }}{% endif %}</span>
+        <span id="top-badge" data-region="shell" data-src="/api/v1/health" data-on="sessions dashboard speech system" aria-live="polite">{% if rec_count %}{{ ui.badge("rec", "録画中 " ~ rec_count ~ "件", True) }}{% else %}{{ ui.badge("idle", "録画なし") }}{% endif %}</span>
         <button type="button" class="btn btn-sm" id="pause-toggle" aria-pressed="false">表示を一時停止</button>
         <span class="fresh num" id="freshness" data-stale="false">表示時点 {{ observed }}</span>
       </div>

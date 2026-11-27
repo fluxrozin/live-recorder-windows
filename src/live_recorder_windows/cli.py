@@ -8,8 +8,8 @@ from pathlib import Path
 import tomlkit
 
 from . import settings_meta as meta
-from .configuration import read_toml, validate
-from .runtime import Target, effective_config, status, stop
+from .configuration import normalize_operating_config, read_toml, validate
+from .runtime import Target, effective_config, exclusive, status, stop
 
 
 def _write(value, as_json):
@@ -78,8 +78,10 @@ def main(argv=None):
     restore.add_argument("--confirm", action="store_true", required=True)
     clear_stale_cmd = recovery.add_parser("clear-stale")
     clear_stale_cmd.add_argument("--confirm", action="store_true", required=True)
+    clear_stale_cmd.add_argument("--expect-instance")
     stop_unresp_cmd = recovery.add_parser("stop-unresponsive")
     stop_unresp_cmd.add_argument("--confirm", action="store_true", required=True)
+    stop_unresp_cmd.add_argument("--expect-instance")
 
     args = parser.parse_args(argv)
     try:
@@ -138,51 +140,59 @@ def main(argv=None):
             elif args.action == "set":
                 from .maintenance import is_retention_expansion, record_retention_approval
 
+                target.check_owner()
                 st, _ = status(target)
                 if st["state"] != "stopped":
                     raise ValueError("設定変更はバックエンド停止中のみ実行できます")
-                raw = target.config.read_bytes()
-                doc = tomlkit.parse(raw.decode("utf-8"))
-                before = doc.unwrap()
-                defaults = read_toml(target.root / "config.toml")[1]
-                cur = meta.lookup(before, args.key)
-                if isinstance(cur, bool):
-                    parsed = args.value.lower() == "true" if args.value.lower() in {"true", "false"} else None
-                    if parsed is None:
-                        raise ValueError("true または false を指定してください")
-                elif isinstance(cur, int):
-                    parsed = int(args.value)
-                elif isinstance(cur, float):
-                    parsed = float(args.value)
-                else:
-                    parsed = args.value
-                meta.assign(doc, args.key, parsed)
-                after = doc.unwrap()
-                validate(after, defaults)
-                expanding = is_retention_expansion(
-                    before["storage"]["auto_delete_enabled"], before["storage"]["archive_retention_days"],
-                    after["storage"]["auto_delete_enabled"], after["storage"]["archive_retention_days"],
-                )
-                if expanding and not args.confirm:
-                    raise ValueError("自動削除の有効化または保存期限の短縮には --confirm が必要です")
-                content = tomlkit.dumps(doc).encode("utf-8")
-                handle, tmp_name = tempfile.mkstemp(dir=target.config.parent, prefix=".config-cli-")
-                try:
-                    with os.fdopen(handle, "wb") as stream:
-                        stream.write(content)
-                        stream.flush()
-                        os.fsync(stream.fileno())
-                    os.replace(tmp_name, target.config)
-                except BaseException:
-                    Path(tmp_name).unlink(missing_ok=True)
-                    raise
-                if expanding or args.key in {"storage.auto_delete_enabled", "storage.archive_retention_days"}:
-                    record_retention_approval(
-                        target.control,
-                        after["storage"]["auto_delete_enabled"],
-                        after["storage"]["archive_retention_days"],
+                with exclusive(target.run_lock, create=True):
+                    target.check_owner()
+                    if target.endpoint.exists() or target.stop_file.exists() or target.recovery_marker.exists():
+                        raise ValueError("対象の停止または復旧状態を確認できません")
+                    raw = target.config.read_bytes()
+                    doc = tomlkit.parse(raw.decode("utf-8"))
+                    defaults = read_toml(target.root / "config.toml")[1]
+                    normalize_operating_config(doc, defaults)
+                    before = doc.unwrap()
+                    validate(before, defaults)
+                    cur = meta.lookup(before, args.key)
+                    if isinstance(cur, bool):
+                        parsed = args.value.lower() == "true" if args.value.lower() in {"true", "false"} else None
+                        if parsed is None:
+                            raise ValueError("true または false を指定してください")
+                    elif isinstance(cur, int) and not args.key.endswith("_monitor_rate"):
+                        parsed = int(args.value)
+                    elif isinstance(cur, (int, float)):
+                        parsed = float(args.value)
+                    else:
+                        parsed = args.value
+                    meta.assign(doc, args.key, parsed)
+                    after = doc.unwrap()
+                    validate(after, defaults)
+                    target.directories(after)
+                    expanding = is_retention_expansion(
+                        before["storage"]["auto_delete_enabled"], before["storage"]["archive_retention_days"],
+                        after["storage"]["auto_delete_enabled"], after["storage"]["archive_retention_days"],
                     )
-                _write({args.key: parsed}, True)
+                    if expanding and not args.confirm:
+                        raise ValueError("自動削除の有効化または保存期限の短縮には --confirm が必要です")
+                    content = tomlkit.dumps(doc).encode("utf-8")
+                    handle, tmp_name = tempfile.mkstemp(dir=target.config.parent, prefix=".config-cli-")
+                    try:
+                        with os.fdopen(handle, "wb") as stream:
+                            stream.write(content)
+                            stream.flush()
+                            os.fsync(stream.fileno())
+                        os.replace(tmp_name, target.config)
+                    except BaseException:
+                        Path(tmp_name).unlink(missing_ok=True)
+                        raise
+                    if expanding or args.key in {"storage.auto_delete_enabled", "storage.archive_retention_days"}:
+                        record_retention_approval(
+                            target.control,
+                            after["storage"]["auto_delete_enabled"],
+                            after["storage"]["archive_retention_days"],
+                        )
+                    _write({args.key: parsed}, True)
             else:
                 values = effective_config(target)
                 _write(values, args.json)
@@ -208,9 +218,9 @@ def main(argv=None):
                         pass
                 _write(maintenance.execute_stopped_restore(target, args.candidate, expected_identity=expected_id), True)
             elif args.action == "clear-stale":
-                _write(actions.clear_stale(target), True)
+                _write(actions.clear_stale(target, expect_instance=args.expect_instance), True)
             elif args.action == "stop-unresponsive":
-                _write(actions.stop_unresponsive(target), True)
+                _write(actions.stop_unresponsive(target, expect_instance=args.expect_instance), True)
         return 0
     except (OSError, RuntimeError, ValueError, KeyError) as exc:
         print(str(exc), file=sys.stderr)

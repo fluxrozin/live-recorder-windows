@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from live_recorder_windows.capture import Broadcast, ensure_broadcast
 from live_recorder_windows.configuration import read_toml, validate
 from live_recorder_windows.database import broadcasts, comments, open_database, segments, sessions
 from live_recorder_windows.files import file_identity
@@ -22,6 +23,7 @@ from live_recorder_windows.maintenance import (
     list_deleted_archive_ids,
 )
 from live_recorder_windows.media import MediaTools
+from live_recorder_windows.retry_budget import get_budget, reserve_attempt, suppress_broadcast_auto
 from live_recorder_windows.runtime import Target, json_bytes, prepare_dedicated, write_new
 from live_recorder_windows.server import Service
 
@@ -51,7 +53,7 @@ def test_distribution_config_99_keys_and_safe_defaults():
     _, dist = read_toml(Path("config.toml"))
     validate(dist, dist)
     flat = _flatten(dist)
-    assert len(flat) == 103, f"expected 103 keys, got {len(flat)}"
+    assert len(flat) == 101, f"expected 101 keys, got {len(flat)}"
     assert dist["paths"]["existing_roots_confirmed"] is False
     assert dist["storage"]["auto_delete_enabled"] is False
     assert dist["monitoring"]["tiktok_monitor_rate"] == 5
@@ -103,6 +105,9 @@ def test_archive_delete_reconcile_backup_restore_and_diagnose(tmp_path):
                 received_at=(now + timedelta(seconds=1)).isoformat(), author="運用確認", author_name="運用確認",
                 body="削除と復元のテスト", saved_at=now.isoformat(),
             ))
+            # 旧TOML時代のRoom ID代用行を含むバックアップを作る。
+            conn.execute(broadcasts.insert().values(id=42, platform="tiktok", account="fixture_user",
+                                                    external_id="test-room", room_id="test-room", title="live"))
         service.subtitles.transcribe_fn = lambda *a: ("completed", [{"start_ms": 200, "end_ms": 1500, "text": "音声テスト"}], "")
         service.subtitles.regenerate_comment_srt(sid)
         service.subtitles.run_speech_for_segment(sid)
@@ -144,10 +149,32 @@ def test_archive_delete_reconcile_backup_restore_and_diagnose(tmp_path):
     finally:
         engine.dispose()
 
+    engine = open_database(db_path, 5000)
+    try:
+        with engine.begin() as conn:
+            proved = Broadcast("tiktok", "fixture_user", "test-stream", "live", room_id="test-room", id_kind="stream")
+            assert ensure_broadcast(conn, proved).id == 42
+            conn.execute(broadcasts.update().where(broadcasts.c.id == 42).values(id=84))
+        suppress_broadcast_auto(engine, 84)
+        assert reserve_attempt(engine, owner_key="auto:84:recording", job_kind="recording", max_attempts=1)[0]
+        assert reserve_attempt(engine, owner_key="auto:84:recording", job_kind="recording", max_attempts=1)[0]
+    finally:
+        engine.dispose()
+
     # 6) Stopped DB restore: restores pre-delete backup, purges deleted archive (no revival!)
     restored = execute_stopped_restore(target, backup_file)
     assert restored["state"] == "restored" and restored["purged_deleted_archives"] == 1
+    assert restored["preserved_suppressions"] == restored["preserved_budgets"] == 1
     assert not (target.control / "restore-pending.json").exists()
+    engine = open_database(db_path, 5000)
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(broadcasts.select().where(broadcasts.c.id == 42)).one()
+            assert row.external_id == "stream:test-stream" and row.auto_suppressed_reason == "manual_stop"
+        assert get_budget(engine, "auto:42:recording")["consumed"] == 1
+        assert get_budget(engine, "auto:84:recording") is None
+    finally:
+        engine.dispose()
 
     # 7) Corrupt candidate is rejected without touching live DB
     bad_file = tmp_path / "corrupt.sqlite3"

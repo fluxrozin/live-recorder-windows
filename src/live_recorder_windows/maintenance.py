@@ -16,6 +16,7 @@ from uuid import uuid4
 
 import sqlalchemy as sa
 
+from .capture import ensure_broadcast, stored_broadcast
 from .database import (
     SCHEMA_REVISION,
     broadcasts,
@@ -28,6 +29,7 @@ from .database import (
 )
 from .files import checked_local_path, file_identity, overlaps, publish_new, remove_owned, write_new
 from .media import MediaTools
+from .retry_budget import budget_owner_key
 from .runtime import MAINT_REQUEST, RESTORE_MARKER, Target, exclusive, json_bytes, read_json, status
 
 PRESERVATION_DB = "preservation.sqlite3"
@@ -67,7 +69,7 @@ def list_deleted_archive_ids(control_dir: Path) -> set[str]:
     path = _preservation_path(control_dir)
     if not path.is_file():
         return set()
-    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
         rows = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='deleted_archives'").fetchall()
         if not rows:
             return set()
@@ -107,7 +109,7 @@ def check_retention_approval(control_dir: Path, settings: dict) -> tuple[bool, s
     path = _preservation_path(control_dir)
     if not path.is_file():
         return False, "自動削除の承認記録がないため保留しています（設定画面で明示確認してください）"
-    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
         has = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='retention_approval'").fetchall()
         if not has:
             return False, "自動削除の承認記録がないため保留しています（設定画面で明示確認してください）"
@@ -343,7 +345,7 @@ def backup_database(db_path: Path, destination: Path) -> dict:
     os.close(handle)
     tmp_path = checked_local_path(Path(tmp_name))
     try:
-        with closing(sqlite3.connect(f"file:{source}?mode=ro", uri=True)) as src, closing(sqlite3.connect(tmp_path)) as dst:
+        with closing(sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)) as src, closing(sqlite3.connect(tmp_path)) as dst:
             src.backup(dst)
         identity = file_identity(tmp_path)
         publish_new(tmp_path, dest, expected_id=identity)
@@ -364,7 +366,7 @@ def inspect_restore_candidate(candidate_path: Path) -> dict:
     if not path.is_file():
         raise FileNotFoundError("復元候補ファイルが見つかりません")
     identity = file_identity(path)
-    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
         integrity = [r[0] for r in db.execute("PRAGMA integrity_check").fetchall()]
         if integrity != ["ok"]:
             raise ValueError(f"候補DBの整合性検査に失敗しました: {integrity[:3]}")
@@ -436,6 +438,58 @@ def stage_restart_request(target: Target, *, instance_id: str, config_revision: 
     return payload
 
 
+def _preserve_capture_guards(connection, live_broadcasts, live_budgets) -> tuple[int, int]:
+    """Carry stop suppression and budgets over by broadcast identity, never by another DB's row number."""
+    auto_owners = {}
+    for budget in live_budgets:
+        mode, owner, kind = budget["owner_key"].split(":")
+        if mode == "auto":
+            if kind != budget["job_kind"] or not owner.isdecimal() or int(owner) not in live_broadcasts:
+                raise ValueError("自動取得予算の対象配信を確認できません")
+            auto_owners[budget["owner_key"]] = int(owner)
+
+    protected = set(auto_owners.values())
+    protected.update(row["id"] for row in live_broadcasts.values() if row["auto_suppressed_at"] is not None)
+    mapped = {}
+    matched_ids = set()
+    preserved_suppressions = preserved_budgets = 0
+    for old_id in sorted(protected):
+        source = live_broadcasts[old_id]
+        match = ensure_broadcast(connection, stored_broadcast(source))
+        if match.id in matched_ids:
+            raise ValueError("複数の保全対象が同じ配信に対応しています")
+        matched_ids.add(match.id)
+        mapped[old_id] = match.id
+        if source["auto_suppressed_at"] is not None and match.auto_suppressed_at is None:
+            connection.execute(broadcasts.update().where(broadcasts.c.id == match.id).values(
+                auto_suppressed_at=source["auto_suppressed_at"], auto_suppressed_reason=source["auto_suppressed_reason"],
+            ))
+            preserved_suppressions += 1
+
+    for budget in live_budgets:
+        owner = budget["owner_key"]
+        if owner in auto_owners:
+            owner = budget_owner_key("auto", mapped[auto_owners[owner]], "", budget["job_kind"])
+        existing = connection.execute(sa.select(retry_budgets).where(retry_budgets.c.owner_key == owner)).first()
+        if existing is None:
+            connection.execute(retry_budgets.insert().values({**budget, "owner_key": owner}))
+            preserved_budgets += 1
+            continue
+        deadlines = [value for value in (existing.next_allowed_at, budget["next_allowed_at"]) if value is not None]
+        update = {
+            "initial_used": bool(existing.initial_used or budget["initial_used"]),
+            "consumed": max(existing.consumed, budget["consumed"]),
+            "max_attempts": min(existing.max_attempts, budget["max_attempts"]),
+            "suppression_reason": existing.suppression_reason or budget["suppression_reason"],
+            "next_allowed_at": max(deadlines, key=datetime.fromisoformat) if deadlines else None,
+        }
+        if any(getattr(existing, key) != value for key, value in update.items()):
+            update["updated_at"] = max(existing.updated_at, budget["updated_at"], key=datetime.fromisoformat)
+            connection.execute(retry_budgets.update().where(retry_budgets.c.owner_key == owner).values(**update))
+            preserved_budgets += 1
+    return preserved_suppressions, preserved_budgets
+
+
 def execute_stopped_restore(target: Target, candidate_path: Path, *, expected_identity: tuple[int, int] | None = None) -> dict:
     """停止中DB復元（排他→現行退避→DB外マーカー→WAL非混在交換→非巻戻り／削除記録／媒体照合→確定または差戻し）。"""
     target.check_owner(allow_pending_restore=True)
@@ -454,20 +508,19 @@ def execute_stopped_restore(target: Target, candidate_path: Path, *, expected_id
             raise ValueError("復元候補ファイルの同一性が確認時点と一致しません")
 
         # 現行DBの非巻戻り情報（手動停止抑止・試行予算）を退避前に取得
-        live_suppressed: list[tuple[str, str, str, str | None]] = []
+        live_broadcasts: dict[int, sqlite3.Row] = {}
         live_budgets: list[dict] = []
         backup_dest = checked_local_path(target.control / f"restore-backup-{uuid4().hex}.sqlite3")
         if db_path.is_file():
-            with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as live_db:
-                live_suppressed = [
-                    (r[0], r[1], r[2], r[3])
-                    for r in live_db.execute(
-                        "SELECT platform, external_id, auto_suppressed_at, auto_suppressed_reason "
-                        "FROM broadcasts WHERE auto_suppressed_at IS NOT NULL"
-                    ).fetchall()
-                ]
-                cols = [d[0] for d in live_db.execute("SELECT * FROM retry_budgets LIMIT 0").description]
-                live_budgets = [dict(zip(cols, r, strict=False)) for r in live_db.execute("SELECT * FROM retry_budgets").fetchall()]
+            with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as live_db:
+                live_db.row_factory = sqlite3.Row
+                live_broadcasts = {
+                    row["id"]: row for row in live_db.execute(
+                        "SELECT id, platform, account, external_id, title, room_id, auto_suppressed_at, auto_suppressed_reason "
+                        "FROM broadcasts"
+                    )
+                }
+                live_budgets = [dict(row) for row in live_db.execute("SELECT * FROM retry_budgets")]
             backup_database(db_path, backup_dest)
 
         # DB外マーカー作成
@@ -492,8 +545,6 @@ def execute_stopped_restore(target: Target, candidate_path: Path, *, expected_id
             try:
                 deleted_ids = list_deleted_archive_ids(target.control)
                 purged = 0
-                preserved_suppressions = 0
-                preserved_budgets = 0
                 media_held = 0
                 with engine.begin() as conn:
                     if deleted_ids:
@@ -505,39 +556,7 @@ def execute_stopped_restore(target: Target, candidate_path: Path, *, expected_id
                             conn.execute(sessions.delete().where(sessions.c.id.in_(existing)))
                             purged = len(existing)
 
-                    # 手動停止による配信単位自動抑止を巻き戻さない
-                    for plat, ext_id, sup_at, sup_reason in live_suppressed:
-                        res = conn.execute(
-                            broadcasts.update()
-                            .where(
-                                broadcasts.c.platform == plat,
-                                broadcasts.c.external_id == ext_id,
-                                broadcasts.c.auto_suppressed_at.is_(None),
-                            )
-                            .values(auto_suppressed_at=sup_at, auto_suppressed_reason=sup_reason)
-                        )
-                        preserved_suppressions += max(0, res.rowcount)
-
-                    # 試行予算の消費・抑止を巻き戻さない
-                    for b in live_budgets:
-                        cur = conn.execute(
-                            sa.select(retry_budgets).where(retry_budgets.c.owner_key == b["owner_key"])
-                        ).first()
-                        if cur is None:
-                            conn.execute(retry_budgets.insert().values(**b))
-                            preserved_budgets += 1
-                        elif int(b["consumed"]) > int(cur.consumed) or (b["suppression_reason"] and not cur.suppression_reason):
-                            conn.execute(
-                                retry_budgets.update()
-                                .where(retry_budgets.c.owner_key == b["owner_key"])
-                                .values(
-                                    consumed=max(int(cur.consumed), int(b["consumed"])),
-                                    suppression_reason=b["suppression_reason"] or cur.suppression_reason,
-                                    next_allowed_at=b["next_allowed_at"] or cur.next_allowed_at,
-                                    updated_at=b["updated_at"],
-                                )
-                            )
-                            preserved_budgets += 1
+                    preserved_suppressions, preserved_budgets = _preserve_capture_guards(conn, live_broadcasts, live_budgets)
 
                     # 復元DBの確定媒体・字幕パス・実体世代を照合（ルート外や別実体は安全のため保留／差戻し対象）
                     checked_root = checked_local_path(rec_root)
@@ -701,7 +720,7 @@ def diagnose(target: Target) -> tuple[dict, int]:
             db_file = data_dir / "live-recorder.sqlite3"
             if db_file.is_file():
                 try:
-                    with closing(sqlite3.connect(f"file:{db_file}?mode=ro", uri=True)) as db:
+                    with closing(sqlite3.connect(f"{db_file.as_uri()}?mode=ro", uri=True)) as db:
                         qc = [r[0] for r in db.execute("PRAGMA quick_check").fetchall()]
                         ver = [r[0] for r in db.execute("SELECT version_num FROM alembic_version").fetchall()]
                     components["database"] = {"state": "ok" if qc == ["ok"] else "error", "schema_revision": ver[0] if ver else None, "observed_at": observed}

@@ -11,7 +11,7 @@ from .files import checked_local_path
 
 LOG_LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[^\s]*)\s+(DEBUG|INFO|WARNING|ERROR|CRITICAL)\s+\[([^\]]+)\]\s*(.*)$")
 SECRET_REDACT_RE = re.compile(r"(LIVE_RECORDER_[A-Z0-9_]+|Authorization|Bearer|Basic|Cookie|Set-Cookie|token|secret|password)\s*[:=]\s*\S+", re.IGNORECASE)
-URL_QUERY_REDACT_RE = re.compile(r"(https?://[^\s\"'<>?]+)\?[^\s\"'<>]+", re.IGNORECASE)
+DIAGNOSTIC_URL_RE = re.compile(r"(?:https?|wss?)://[^\s\"'<>]+", re.IGNORECASE)
 LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 
 
@@ -49,8 +49,8 @@ def redact(text: str) -> str:
 
 
 def redact_diagnostic(text: str) -> str:
-    """外部プロセスstderr等の診断文字列から秘密情報およびURLクエリを秘匿する。"""
-    masked = URL_QUERY_REDACT_RE.sub(r"\1?[REDACTED]", text)
+    """診断文字列から秘密情報と外部URLを秘匿する。"""
+    masked = DIAGNOSTIC_URL_RE.sub("[REDACTED URL]", text)
     return redact(masked)
 
 

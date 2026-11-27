@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from live_recorder_windows.capture import ACCOUNT, Broadcast, Comment, safe_streamer_dir
+from live_recorder_windows.capture import Broadcast, Comment, safe_streamer_dir
 from live_recorder_windows.configuration import read_toml
 from live_recorder_windows.database import broadcasts, open_database, sessions
 from live_recorder_windows.monitor import MonitorScheduler, ProbeResult
@@ -29,6 +29,7 @@ from live_recorder_windows.streamers import (
     parse_streamer_input,
     reorder_streamers,
     update_streamer,
+    validate_account,
 )
 from live_recorder_windows.tiktok import TikTokCommentBuffer, parse_room_response
 from live_recorder_windows.twitcasting import parse_ws_anonymous_number, probe_current_live_response
@@ -69,7 +70,7 @@ def test_twitcasting_colon_usernames_and_encoded_urls(tmp_path):
             "twitcasting", expected_id, f"https://twitcasting.tv/{expected_id}",
         )
         assert parse_streamer_input("twitcasting", raw_url) == ("twitcasting", expected_id)
-        assert ACCOUNT.fullmatch(expected_id)
+        assert validate_account("twitcasting", expected_id) == expected_id
 
     for bad_url in [
         "https://twitcasting.tv/:foo",
@@ -150,7 +151,7 @@ def test_tiktok_room_parser_and_comment_buffer():
     # status==2 without streamId falls back to roomId; without either ID it remains UNKNOWN.
     room_only = b'{"data":{"liveRoom":{"status":2,"roomId":"111222"}}}'
     p_room = parse_room_response("alice", 200, "application/json", room_only)
-    assert p_room.state == "LIVE" and p_room.stream_id == "111222" and p_room.room_id == "111222"
+    assert p_room.state == "LIVE" and p_room.stream_id is None and p_room.room_id == "111222"
     no_id = b'{"data":{"liveRoom":{"status":2}}}'
     assert parse_room_response("alice", 200, "application/json", no_id).state == "UNKNOWN"
     assert parse_room_response("alice", 200, "application/json", b'{"data":{"liveRoom":{"status":4}}}').state == "OFFLINE"
@@ -294,16 +295,17 @@ def test_tiktok_status_1_no_backoff_stream_id_fallback_and_no_double_probe(tmp_p
     # status==2 with roomId only falls back to roomId as LIVE; with neither streamId nor roomId it stays UNKNOWN.
     room_only = json.dumps({"data": {"liveRoom": {"status": 2, "roomId": "room-123"}}}).encode("utf-8")
     p_room_fb = parse_room_response("alice", 200, "application/json", room_only)
-    assert p_room_fb.state == "LIVE" and p_room_fb.stream_id == "room-123" and p_room_fb.room_id == "room-123"
+    assert p_room_fb.state == "LIVE" and p_room_fb.stream_id is None and p_room_fb.room_id == "room-123"
 
     no_id = json.dumps({"data": {"liveRoom": {"status": 2}}}).encode("utf-8")
     p_no_id = parse_room_response("alice", 200, "application/json", no_id)
     assert p_no_id.state == "UNKNOWN" and p_no_id.reason == "live_without_stream_id" and p_no_id.backoff is False
 
     # TikTokCommentBuffer with roomId fallback verifies by matching room_id even if SDK observes a distinct stream_id.
-    fb_buf = TikTokCommentBuffer("room-123", "room-123")
+    fb_buf = TikTokCommentBuffer(None, "room-123")
     assert fb_buf.verify("real-stream-999", "room-123") is True
-    fb_buf_bad = TikTokCommentBuffer("room-123", "room-123")
+    fb_buf_bad = TikTokCommentBuffer(None, "room-123")
+    assert not TikTokCommentBuffer("same-number", "same-number").verify("different-stream", "same-number")
     assert fb_buf_bad.verify("real-stream-999", "other-room-456") is False
 
     # 3) probe_room matches Streamlink 8.6.3 URL/params and reserves against MONITOR_MAX_PER_MIN (10/min)
@@ -356,6 +358,8 @@ def test_tiktok_status_1_no_backoff_stream_id_fallback_and_no_double_probe(tmp_p
             return sequence.pop(0)
 
         sched = MonitorScheduler(settings, engine, StubRecorder(), Events(), probe_fn=_probe)
+        settings["monitoring"]["tiktok_monitor_rate"] = 0.005
+        assert sched.diagnostics()["tiktok"]["configured_rate"] == 0.005
         sched._tick_once("tiktok", now_monotonic=100.0)
         sched._tick_once("tiktok", now_monotonic=131.0)  # Must NOT be skipped by backoff! (past 30s per-streamer gap)
         assert probe_calls["n"] == 2
@@ -435,8 +439,9 @@ def test_tiktok_disconnect_loop_prevention_diagnostics_and_headers(tmp_path):
     assert "secret123" not in summary
     assert "abc" not in summary
     assert "sid=xyz" not in summary
-    assert "?[REDACTED]" in summary
-    assert redact_diagnostic("https://example.com/a?auth_key=topsecret") == "https://example.com/a?[REDACTED]"
+    assert "https://" not in summary
+    assert redact_diagnostic("https://example.com/a?auth_key=topsecret") == "[REDACTED URL]"
+    assert "unlabelled-secret" not in _summarize_stderr(b"Error: unlabelled-secret")
 
     # 2) MonitorScheduler does NOT restart auto recording when retry_budgets is backoff_waiting or retry_exhausted.
     engine = open_database(tmp_path / "loop.sqlite3", 5000)
@@ -483,6 +488,7 @@ def test_tiktok_disconnect_loop_prevention_diagnostics_and_headers(tmp_path):
         #    and records diagnostic stderr/return_code in collection_gaps.
         rec_root = tmp_path / "rec"
         rec_root.mkdir()
+        settings["recording"]["streamlink"]["retry_initial_delay_seconds"] = 1
         bcast2 = Broadcast("tiktok", "loop_user", "stream-loop-2", "title", room_id="room-2", streamer_id=s["id"])
 
         def _fake_capture_stream(url, quality, raw, sl_cfg, deadline, stop, movie_id, check_cap, *, platform=None, diagnostics_out=None):
@@ -500,6 +506,11 @@ def test_tiktok_disconnect_loop_prevention_diagnostics_and_headers(tmp_path):
             return "failed"
 
         t0 = time.monotonic()
+
+        def _recheck_after_wait():
+            assert time.monotonic() - t0 >= 0.95
+            return False
+
         with (
             patch.object(capture_mod, "capture_stream", side_effect=_fake_capture_stream),
             pytest.raises(ValueError, match="書込済み映像データがありません"),
@@ -507,7 +518,7 @@ def test_tiktok_disconnect_loop_prevention_diagnostics_and_headers(tmp_path):
             capture_mod.run_capture(
                 engine, settings, rec_root, bcast2, "https://www.tiktok.com/@loop_user/live",
                 "best", 30.0, _slow_comments, threading.Event(),
-                identifier="b" * 32, mode="auto", recheck_live=lambda: False,
+                identifier="b" * 32, mode="auto", recheck_live=_recheck_after_wait,
             )
         elapsed = time.monotonic() - t0
         assert elapsed < 2.0, f"Expected immediate stop without 5s late_wait, took {elapsed:.2f}s"

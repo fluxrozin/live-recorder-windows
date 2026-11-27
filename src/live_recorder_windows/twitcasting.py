@@ -12,7 +12,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
-from .capture import ACCOUNT, Broadcast, Comment, run_capture
+from .capture import Broadcast, Comment, run_capture
 from .configuration import configured_path
 from .database import comments, open_database, sessions
 from .external import Budget, ExternalHeld
@@ -20,6 +20,7 @@ from .files import checked_local_path, overlaps
 from .media import TWITCASTING_QUALITY
 from .retry_budget import record_gap
 from .runtime import Target, exclusive, read_json
+from .streamers import StreamerError, validate_account
 
 API_LIMIT = 60
 API_WINDOW_SECONDS = 60
@@ -404,7 +405,11 @@ def record_live(
 ):
     """製品の自動／インスタント録画：公式API確認→短期共有ロックで予算予約→Streamlink録画＋独立コメント＋匿名WS補助。"""
     client_id, secret = credentials
-    if not ACCOUNT.fullmatch(account) or not client_id or not secret:
+    try:
+        validate_account("twitcasting", account)
+    except StreamerError:
+        raise ExternalHeld("対象アカウントを確認できません") from None
+    if not client_id or not secret:
         raise ExternalHeld("対象アカウントまたは認証情報を確認できません")
     shared = _budget_dir(target)
     grant = LiveGrant(account, time.time() + duration + 3600, 1_000_000, int(duration), True)
@@ -478,10 +483,14 @@ def record_live(
 
 def probe_live(target: Target, grant: LiveGrant) -> tuple[str, Path | None]:
     if (not target.dedicated or not isinstance(grant, LiveGrant) or not grant.shared_budget_confirmed
-            or not ACCOUNT.fullmatch(grant.account) or not math.isfinite(grant.expires)
+            or not math.isfinite(grant.expires)
             or not 1 <= grant.api_requests <= API_LIMIT or not 5 <= grant.duration <= API_WINDOW_SECONDS
             or time.time() + grant.duration >= grant.expires):
         raise ExternalHeld("対象・期間・共有枠を明示した短時間試験許可が必要です")
+    try:
+        validate_account("twitcasting", grant.account)
+    except StreamerError:
+        raise ExternalHeld("試験対象のアカウントを確認できません") from None
     target.check_owner()
     with exclusive(target.run_lock, create=True):
         _, settings = target.load()

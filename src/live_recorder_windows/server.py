@@ -235,6 +235,7 @@ class Service:
             "checked_at": datetime.now(UTC).isoformat(), "alive": True, "ready": ready,
             "stopping": self.stopping, "recording_active": None if count is None else count > 0,
             "recording_count": count,
+            "refresh_slow_ms": self.settings["web"]["refresh_slow_ms"],
             "processing_active": bool(self.recorder.totals().get("speech_running", 0) > 0),
             "maintenance_pending": maint_kind is not None,
             "maintenance_kind": maint_kind,

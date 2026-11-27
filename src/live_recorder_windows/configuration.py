@@ -1,6 +1,7 @@
 import math
 import os
 import tomllib
+from collections.abc import MutableMapping
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -170,18 +171,23 @@ OPTIONAL_ADVANCED_KEYS = frozenset({
 })
 
 
-def apply_optional_defaults(values: dict, defaults: dict) -> None:
-    """既存運用 config.toml との後方互換: 新設の高度設定キーが未記載なら配布初期値を補完する。"""
+def normalize_operating_config(values: MutableMapping, defaults: dict) -> None:
+    """既存運用TOMLの互換処理。配布TOMLや他の不明なキーには適用しない。"""
     for full_key in OPTIONAL_ADVANCED_KEYS:
         section, leaf = full_key.split(".", 1)
         sec_obj = values.get(section)
-        if sec_obj is not None and hasattr(sec_obj, "__contains__") and leaf not in sec_obj and leaf in defaults.get(section, {}):
+        if isinstance(sec_obj, MutableMapping) and leaf not in sec_obj and leaf in defaults.get(section, {}):
             sec_obj[leaf] = defaults[section][leaf]
+    web = values.get("web")
+    if isinstance(web, MutableMapping):
+        for key in ("refresh_fast_ms", "refresh_normal_ms"):
+            if key not in defaults["web"]:
+                web.pop(key, None)
 
 
 def load_configuration(distribution: Path, operating: Path) -> tuple[bytes, dict]:
     _, defaults = read_toml(checked_local_path(distribution))
     raw, values = read_toml(checked_local_path(operating))
-    apply_optional_defaults(values, defaults)
+    normalize_operating_config(values, defaults)
     validate(values, defaults)
     return raw, values

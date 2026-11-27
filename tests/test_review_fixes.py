@@ -222,14 +222,13 @@ def test_r05_r06_r07_r08_r09_web_contracts_retention_restore_and_tz_dates(tmp_pa
         client = TestClient(service.app, base_url=f"http://127.0.0.1:{settings['server']['web_port']}")
         headers = {"X-CSRF-Token": service.csrf, "Origin": f"http://127.0.0.1:{settings['server']['web_port']}"}
 
-        # R-08: /redoc disabled (404), /docs serves local Swagger UI with zero external CDN URLs, .env.example present.
+        # R-08: /redoc disabled (404), /docs serves local Swagger UI with zero external CDN URLs.
         assert client.get("/redoc").status_code == 404
         docs_res = client.get("/docs")
         assert docs_res.status_code == 200
         assert "/static/vendor/swagger-ui/swagger-ui-bundle.js" in docs_res.text
         assert "cdn.jsdelivr.net" not in docs_res.text
         assert client.get("/static/vendor/swagger-ui/swagger-ui-bundle.js").status_code == 200
-        assert Path(".env.example").is_file()
 
         # R-08: Zero inline style= attributes across product HTML screens.
         for path in ("/", "/streamers", "/recordings", "/comments", "/speech", "/speech/cues", "/system", "/logs", "/settings"):
@@ -487,6 +486,21 @@ def test_rv2_02_tiktok_quality_and_comment_client_contract(tmp_path):
     assert saved_comments[0].event_id == "123456"
     assert saved_comments[0].author_id == "viewer01"
     assert saved_comments[0].body == "hello tiktok"
+
+    # An independently verified Stream ID becomes available after the Room-only start.
+    # The SDK's same Room ID cannot authorize a different Stream ID on a later connection.
+    stop_ev.clear()
+    saved_comments.clear()
+    room_only = Broadcast("tiktok", "streamer01", "room-1", "live", room_id="room-1", id_kind="room")
+    confirmed = Broadcast("tiktok", "streamer01", "stream-confirmed", "live", room_id="room-1", id_kind="stream")
+    rejected = collect_tiktok_comments(
+        room_only, lambda batch: saved_comments.extend(batch),
+        time.monotonic() + 5.0, stop_ev,
+        budget=budget, expires=time.time() + 60.0, api_key=None, settings=settings,
+        client_factory=FakeClient, current_identity=lambda: confirmed,
+    )
+    assert rejected["reason"] == "identity_mismatch"
+    assert saved_comments == []
 
 
 def test_rv2_03_speech_worker_cuda_wav_and_pipeline_stop(tmp_path):

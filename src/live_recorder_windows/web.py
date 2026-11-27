@@ -29,7 +29,7 @@ from . import __version__
 from . import maintenance as maint_svc
 from . import settings_meta as meta
 from . import streamers as streamer_svc
-from .configuration import CHOICES, apply_optional_defaults, configured_path, read_toml, validate
+from .configuration import CHOICES, configured_path, normalize_operating_config, read_toml, validate
 from .database import broadcasts, comments, sessions
 from .logs import LEVELS as LOG_LEVELS
 from .logs import read_logs
@@ -176,7 +176,7 @@ class Web:
         group = next(g for g, items in NAV for _, key, _ in items if key == active)
         return dict(
             nav=NAV, active=active, title=title, group=group, font=s["web"]["display_font"], csrf=self.service.csrf, v=self.asset_v,
-            fast=s["web"]["refresh_fast_ms"], normal=s["web"]["refresh_normal_ms"], slow=s["web"]["refresh_slow_ms"],
+            slow=s["web"]["refresh_slow_ms"],
             reconnect=s["web"]["sse"]["reconnect_interval_ms"], timeout=s["web"]["sse"]["heartbeat_timeout_seconds"],
             rec_count=len(self.recorder.active), observed=self.dt(datetime.now(UTC), "%H:%M:%S"), port=s["server"]["web_port"],
             app_version=__version__,
@@ -635,7 +635,7 @@ class Web:
         document = tomlkit.parse(raw.decode("utf-8"))
         defaults = read_toml(target.root / "config.toml")[1]
         updater(document, raw)
-        apply_optional_defaults(document, defaults)
+        normalize_operating_config(document, defaults)
         merged = document.unwrap()
         validate(merged, defaults)
         target.directories(merged)

@@ -68,7 +68,6 @@ def test_instant_recording_vertical_path_through_http(tmp_path):
     config = root / ".local-checks/config.toml"
     document = tomlkit.parse(config.read_text(encoding="utf-8"))
     document["runtime"]["disable_scheduler"] = False  # 専用試験でインスタント開始を許可する
-    document["web"]["refresh_fast_ms"] = 100
     config.write_text(tomlkit.dumps(document), encoding="utf-8")
     command = [sys.executable, "-m", "live_recorder_windows.cli", "--project-root", str(root)]
 
@@ -199,7 +198,7 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
     download_gate = threading.Event()
 
     def _fake_download(_repo_id: str, staging_dir: Path, _token: str | None) -> str:
-        download_gate.wait(timeout=5.0)
+        download_gate.wait(timeout=15.0)
         (staging_dir / "model.bin").write_bytes(b"bin")
         (staging_dir / "config.json").write_text("{}", encoding="utf-8")
         return "rev-ui-test"
@@ -271,10 +270,49 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
                 assert page.locator("#toasts .toast").count() >= 1
 
                 # ダウンロード完了を解放し、完了状態が「音声字幕」タブのまま反映されること
+                page.locator("#pause-toggle").click()
+                auto_requests = []
+                page.on("request", lambda req: auto_requests.append(req.url) if req.url.endswith(("/api/v1/models", "/api/v1/health")) else None)
                 download_gate.set()
+                assert page.locator("#pause-toggle").get_attribute("aria-pressed") == "true"
+                wait_for(lambda: any(m["state"] == "ready" for m in service.models.list_models()), 5, "model did not finish")
+                page.wait_for_timeout(350)
+                assert not auto_requests
+                assert page.locator('[data-model-row="large-v3"] [data-model-badge]').get_by_text("取得中").is_visible()
+                page.locator("#pause-toggle").click()
                 page.locator('[data-model-row="large-v3"] [data-model-badge]').get_by_text("取得済み").wait_for(timeout=5000)
                 assert "rev-ui-test" in page.locator('[data-model-row="large-v3"] [data-model-meta]').text_content()
                 assert page.locator("#tab-3").get_attribute("aria-selected") == "true"
+                assert lang_input.input_value() == "en"
+
+                health_path = "**/api/v1/health"
+                held_requests = []
+                page.route(health_path, lambda route: held_requests.append(route))
+                with page.expect_request(health_path):
+                    service.events.notify("sessions")
+                page.locator("#pause-toggle").click()
+                assert len(held_requests) == 1
+                held_requests.pop().fulfill(json={"recording_count": 99, "stopping": False, "processing_active": False})
+                page.wait_for_timeout(150)
+                assert "99件" not in page.locator("#top-badge").text_content()
+                page.unroute(health_path)
+
+                page.evaluate("""() => {
+                    window.testTabHidden = true;
+                    Object.defineProperty(document, "hidden", {get: () => window.testTabHidden});
+                    document.dispatchEvent(new Event("visibilitychange"));
+                }""")
+                auto_requests.clear()
+                page.locator("#pause-toggle").click()
+                service.events.notify("speech", "system")
+                page.wait_for_timeout(250)
+                assert not auto_requests
+                with page.expect_response(health_path):
+                    page.evaluate("""() => {
+                        window.testTabHidden = false;
+                        document.dispatchEvent(new Event("visibilitychange"));
+                    }""")
+                assert lang_input.input_value() == "en"
 
                 # /settings#cat-3 への直接遷移でも「音声字幕」タブが初期選択されること
                 page2 = browser.new_page()
@@ -282,6 +320,27 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
                 assert page2.locator("#tab-3").get_attribute("aria-selected") == "true"
                 assert page2.locator("#cat-3").is_visible()
                 page2.close()
+
+                logs_page = browser.new_page()
+                logs_page.add_init_script("""window.EventSource = class extends EventSource {
+                    constructor(url) { super(url); window.liveEvents = this; }
+                }""")
+                logs_page.goto(f"{base}/logs", wait_until="networkidle")
+                service.settings["web"]["refresh_slow_ms"] = 100
+                with logs_page.expect_response(health_path):
+                    logs_page.evaluate("window.liveEvents.dispatchEvent(new Event('ready'))")
+                # 2件目は初回同期の残りと区別し、通知なしでも新周期で取得することを確認する。
+                log_refreshes = []
+                logs_page.on("request", lambda req: log_refreshes.append(req.url) if "/partials/logs?" in req.url else None)
+                logs_page.wait_for_timeout(650)
+                assert len(log_refreshes) >= 2
+                with logs_page.expect_response("**/partials/logs?*"):
+                    logs_page.evaluate("window.liveEvents.dispatchEvent(new Event('error'))")
+                logs_page.wait_for_timeout(150)
+                assert logs_page.locator("#freshness").get_attribute("data-stale") == "true"
+                logs_page.evaluate("window.liveEvents.dispatchEvent(new Event('ready'))")
+                logs_page.locator('#freshness[data-stale="false"]').wait_for()
+                logs_page.close()
             finally:
                 browser.close()
     finally:
@@ -312,11 +371,16 @@ def test_custom_order_mode_succeeds_on_legacy_config_toml(tmp_path):
             "tiktok_per_streamer_interval_seconds",
             "twitcasting_min_gap_seconds",
             "twitcasting_per_streamer_interval_seconds",
+            "refresh_fast_ms",
+            "refresh_normal_ms",
         ))
     ) + "\n"
+    legacy = legacy.replace("[web]\n", "[web]\nrefresh_fast_ms = 350\nrefresh_normal_ms = 1250\n")
     target.config.write_text(legacy, encoding="utf-8")
 
     _, settings = target.load()
+    assert {"refresh_fast_ms", "refresh_normal_ms"}.isdisjoint(settings["web"])
+    assert target.config.read_text(encoding="utf-8") == legacy
     data, state, rec = target.directories(settings)
     data.mkdir(parents=True, exist_ok=True)
     state.mkdir(parents=True, exist_ok=True)
@@ -332,6 +396,7 @@ def test_custom_order_mode_succeeds_on_legacy_config_toml(tmp_path):
 
         _, saved = read_toml(target.config)
         assert saved["web"]["streamer_order_mode"] == "custom"
+        assert {"refresh_fast_ms", "refresh_normal_ms"}.isdisjoint(saved["web"])
         assert saved["monitoring"]["tiktok_min_gap_seconds"] == 3.0
         assert saved["monitoring"]["twitcasting_per_streamer_interval_seconds"] == 15
 

@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
 import sqlalchemy as sa
 
-from .capture import Broadcast
+from .capture import Broadcast, BroadcastIdentityConflict, ensure_broadcast, same_tiktok_live
 from .database import broadcasts, streamers
 from .retry_budget import is_auto_recording_blocked, is_broadcast_auto_suppressed
 
@@ -88,9 +88,7 @@ class MonitorScheduler:
 
     def _rate_for(self, platform: str) -> float:
         key = "tiktok_monitor_rate" if platform == "tiktok" else "twitcasting_monitor_rate"
-        cap = 10.0 if platform == "tiktok" else 60.0
-        rate = float(self.settings["monitoring"][key])
-        return max(0.01, min(cap, rate))
+        return float(self.settings["monitoring"][key])
 
     def diagnostics(self) -> dict[str, dict]:
         with self.lock:
@@ -119,7 +117,10 @@ class MonitorScheduler:
                 self._status[platform].configured_rate = rate
             if not self.settings["runtime"]["disable_scheduler"] and self.probe_fn is not None:
                 self._tick_once(platform)
-            self.stop_event.wait(interval)
+            next_poll = time.monotonic() + interval
+            while (remaining := next_poll - time.monotonic()) > 0:
+                if self.stop_event.wait(min(remaining, 86_400)):
+                    return
 
     def _tick_once(self, platform: str, *, now_monotonic: float | None = None) -> None:
         if platform == "twitcasting":
@@ -193,6 +194,11 @@ class MonitorScheduler:
             # 共有枠の一時待機中は配信者の状態・連続失敗・バックオフを汚さずに見送る
             return probe
 
+        try:
+            self._handle_state(streamer_row, probe, now_m)
+        except BroadcastIdentityConflict:
+            probe = ProbeResult("UNKNOWN", reason="identity_unconfirmed", backoff=False)
+
         self._last_checked_monotonic[streamer_row["id"]] = now_m
         warn_threshold = self.settings["monitoring"]["warning_consecutive_failures"]
         is_failure = _should_backoff(probe)
@@ -227,7 +233,6 @@ class MonitorScheduler:
             })
             self.warnings = self.warnings[-50:]
 
-        self._handle_state(streamer_row, probe, now_m)
         self.events.notify("streamers", "dashboard", "system")
         return probe
 
@@ -238,6 +243,11 @@ class MonitorScheduler:
 
         if probe.state == "RESTRICTED":
             if active is not None:
+                initial = getattr(active, "initial_broadcast", None)
+                if platform == "tiktok" and initial is not None and not same_tiktok_live(
+                    initial.stream_id, initial.room_id, probe.broadcast.stream_id, probe.broadcast.room_id,
+                ):
+                    raise BroadcastIdentityConflict("稼働中のTikTok配信と一致しません")
                 self.recorder.stop_internal(active.id, reason="restricted")
             return
 
@@ -251,18 +261,8 @@ class MonitorScheduler:
                 return
             # 外部配信を登録・照合し、自動録画抑止がなければ自動開始する
             with self.engine.begin() as connection:
-                existing_bid = connection.scalar(
-                    sa.select(broadcasts.c.id).where(
-                        broadcasts.c.platform == platform, broadcasts.c.external_id == probe.broadcast.external_id,
-                    )
-                )
-                if existing_bid is None:
-                    res = connection.execute(broadcasts.insert().values(
-                        platform=platform, external_id=probe.broadcast.external_id, account=account,
-                        streamer_id=streamer_row["id"], room_id=probe.broadcast.room_id,
-                        title=probe.broadcast.title, platform_started_at=probe.broadcast.platform_started_at,
-                    ))
-                    existing_bid = int(res.inserted_primary_key[0])
+                connection.exec_driver_sql("BEGIN IMMEDIATE")
+                existing_bid = ensure_broadcast(connection, replace(probe.broadcast, streamer_id=streamer_row["id"])).id
             suppressed, _ = is_broadcast_auto_suppressed(self.engine, existing_bid)
             if suppressed:
                 return
@@ -332,10 +332,7 @@ def make_probe_fn(target, settings: dict, secrets, *, http_client=None, tiktok_h
         if platform == "tiktok":
             try:
                 res = probe_room(shared_tt_client, budget, normalized_id, settings, expires=expires)
-                broadcast = (
-                    Broadcast("tiktok", normalized_id, res.stream_id, res.title, room_id=res.room_id, platform_started_at=res.started_at)
-                    if res.state == "LIVE" and res.stream_id else None
-                )
+                broadcast = res.as_broadcast(normalized_id)
                 return ProbeResult(res.state, broadcast, res.reason, backoff=res.backoff)
             except ExternalHeld as exc:
                 return ProbeResult("UNKNOWN", None, str(exc), backoff=False, budget_wait=True)

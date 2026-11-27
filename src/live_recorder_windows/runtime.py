@@ -32,21 +32,26 @@ def process_creation_time(pid: int) -> int | None:
     if sys.platform != "win32" or not isinstance(pid, int) or pid <= 0:
         return None
     kernel32 = ctypes.windll.kernel32
-    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    handle = ctypes.c_void_p(kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid))
     if not handle:
         return None
     try:
-        exit_code = ctypes.c_uint32(0)
-        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) or exit_code.value != STILL_ACTIVE:
-            return None
-        created, exited, kernel, user = _FILETIME(), _FILETIME(), _FILETIME(), _FILETIME()
-        if not kernel32.GetProcessTimes(
-            handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel), ctypes.byref(user),
-        ):
-            return None
-        return (created.dwHighDateTime << 32) | created.dwLowDateTime
+        return _live_process_creation_time(kernel32, handle)
     finally:
         kernel32.CloseHandle(handle)
+
+
+def _live_process_creation_time(kernel32, handle) -> int | None:
+    exit_code = ctypes.c_uint32(0)
+    if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) or exit_code.value != STILL_ACTIVE:
+        return None
+    created, exited, kernel, user = _FILETIME(), _FILETIME(), _FILETIME(), _FILETIME()
+    if not kernel32.GetProcessTimes(
+        handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel), ctypes.byref(user),
+    ):
+        return None
+    return (created.dwHighDateTime << 32) | created.dwLowDateTime
 
 
 def is_owned_process_alive(endpoint: dict) -> tuple[bool, int | None]:
@@ -58,29 +63,26 @@ def is_owned_process_alive(endpoint: dict) -> tuple[bool, int | None]:
     if actual is None:
         return False, None
     expected = endpoint.get("pid_created_at")
-    if expected is not None and actual != expected:
+    if type(expected) is not int or actual != expected:
         return False, None
     return True, pid
 
 
-def terminate_owned_process(endpoint: dict, *, wait_ms: int = 5000) -> bool:
+def terminate_owned_process(endpoint: dict, *, confirm_current, wait_ms: int = 5000) -> bool:
     """Terminate an owned backend process after verifying PID and creation time."""
-    if sys.platform != "win32":
-        return False
-    alive, pid = is_owned_process_alive(endpoint)
-    if not alive or pid is None:
-        return False
-    if endpoint.get("pid_created_at") is None:
+    pid, created = endpoint.get("pid"), endpoint.get("pid_created_at")
+    if sys.platform != "win32" or type(pid) is not int or pid <= 0 or type(created) is not int or created <= 0:
         return False
     kernel32 = ctypes.windll.kernel32
-    handle = kernel32.OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, False, pid)
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    rights = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE
+    handle = ctypes.c_void_p(kernel32.OpenProcess(rights, False, pid))
     if not handle:
         return False
     try:
-        if not kernel32.TerminateProcess(handle, 1):
+        if _live_process_creation_time(kernel32, handle) != created or not confirm_current():
             return False
-        kernel32.WaitForSingleObject(handle, max(100, int(wait_ms)))
-        return True
+        return bool(kernel32.TerminateProcess(handle, 1)) and kernel32.WaitForSingleObject(handle, wait_ms) == 0
     finally:
         kernel32.CloseHandle(handle)
 

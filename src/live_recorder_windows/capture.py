@@ -18,10 +18,18 @@ from sqlalchemy.dialects.sqlite import insert
 from .comment_srt import render_srt
 from .database import app_state, broadcasts, comments, segments, sessions
 from .files import checked_local_path, file_identity, remove_owned, require_ntfs, write_new
+from .logs import redact_diagnostic
 from .media import MediaTools, capture_stream, media_filename, publish_media
-from .retry_budget import budget_owner_key, record_backoff, record_gap, reserve_attempt
+from .retry_budget import (
+    budget_owner_key,
+    get_budget,
+    is_auto_recording_blocked,
+    record_backoff,
+    record_gap,
+    reserve_attempt,
+)
+from .streamers import validate_account
 
-ACCOUNT = re.compile(r"(?:[a-z0-9_.]{1,64}|[a-z0-9_]{1,16}:[a-z0-9_.-]{1,64})", re.IGNORECASE | re.ASCII)
 WINDOWS_RESERVED_NAMES = frozenset(
     {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 )
@@ -95,6 +103,92 @@ class Broadcast:
     room_id: str | None = None
     streamer_id: int | None = None
     platform_started_at: str | None = None
+    id_kind: str | None = None
+
+    @property
+    def stream_id(self) -> str | None:
+        return self.external_id if self.id_kind != "room" else None
+
+
+class BroadcastIdentityConflict(ValueError):
+    """配信の同一性を安全に確認できない。"""
+
+
+def stored_broadcast(row) -> Broadcast:
+    external_id = row["external_id"]
+    platform = row["platform"]
+    room_id = row["room_id"]
+    kind = None
+    if platform == "tiktok":
+        prefix, separator, value = external_id.partition(":")
+        if separator and prefix in {"stream", "room"}:
+            kind, external_id = prefix, value
+        else:
+            # 旧形式はRoom IDを代用して保存していた。等値だけからStream IDを推定しない。
+            kind = "room" if external_id == room_id else "stream"
+    return Broadcast(platform, row["account"], external_id, row["title"], room_id, id_kind=kind)
+
+
+def same_tiktok_live(stream_id, room_id, observed_stream_id, observed_room_id) -> bool:
+    if room_id and observed_room_id and room_id != observed_room_id:
+        return False
+    if stream_id and observed_stream_id:
+        return stream_id == observed_stream_id
+    return bool(room_id and room_id == observed_room_id)
+
+
+def find_broadcast(connection, broadcast: Broadcast):
+    query = sa.select(broadcasts).where(
+        broadcasts.c.platform == broadcast.platform, broadcasts.c.account == broadcast.account,
+    )
+    if broadcast.platform != "tiktok":
+        return connection.execute(query.where(broadcasts.c.external_id == broadcast.external_id)).first()
+    keys = {broadcast.external_id, f"stream:{broadcast.external_id}", f"room:{broadcast.external_id}"}
+    related = broadcasts.c.external_id.in_(keys)
+    if broadcast.room_id:
+        related = sa.or_(related, broadcasts.c.room_id == broadcast.room_id)
+    rows = connection.execute(query.where(related)).all()
+    matches = []
+    for row in rows:
+        known = stored_broadcast(row._mapping)
+        if same_tiktok_live(known.stream_id, known.room_id, broadcast.stream_id, broadcast.room_id):
+            matches.append(row)
+    if len(matches) > 1 or (rows and not matches):
+        raise BroadcastIdentityConflict("TikTok配信の同一性を確認できません")
+    return matches[0] if matches else None
+
+
+def ensure_broadcast(connection, broadcast: Broadcast):
+    existing = find_broadcast(connection, broadcast)
+    if broadcast.platform == "tiktok":
+        kind = broadcast.id_kind or "stream"
+        external_id = f"{kind}:{broadcast.external_id}"
+    else:
+        external_id = broadcast.external_id
+    if existing is not None:
+        updates = {}
+        if broadcast.streamer_id is not None and existing.streamer_id is None:
+            updates["streamer_id"] = broadcast.streamer_id
+        if broadcast.platform == "tiktok":
+            known = stored_broadcast(existing._mapping)
+            if broadcast.stream_id and known.stream_id is None:
+                updates["external_id"] = external_id
+            if broadcast.room_id and known.room_id is None:
+                updates["room_id"] = broadcast.room_id
+        if updates:
+            connection.execute(broadcasts.update().where(broadcasts.c.id == existing.id).values(**updates))
+        return existing
+
+    statement = insert(broadcasts).values(
+        platform=broadcast.platform, account=broadcast.account, external_id=external_id,
+        streamer_id=broadcast.streamer_id, room_id=broadcast.room_id, title=broadcast.title,
+        platform_started_at=broadcast.platform_started_at,
+    ).on_conflict_do_nothing(index_elements=["platform", "external_id"])
+    connection.execute(statement)
+    existing = find_broadcast(connection, broadcast)
+    if existing is None:
+        raise BroadcastIdentityConflict("配信識別子に対応する対象を確認できません")
+    return existing
 
 
 @dataclass(frozen=True)
@@ -158,7 +252,8 @@ def run_capture(
 ) -> tuple[str, Path | None]:
     """Run bounded recording (with finite reconnect/segments) and independent comment collection."""
     deadline = time.monotonic() + duration
-    if broadcast.platform not in {"fixture", "twitcasting", "tiktok"} or not ACCOUNT.fullmatch(broadcast.account) or ".." in broadcast.account:
+    if (broadcast.platform == "fixture" and broadcast.account != "loopback"
+            or broadcast.platform != "fixture" and validate_account(broadcast.platform, broadcast.account) != broadcast.account):
         raise ValueError("不正な配信者識別子です")
     root = checked_local_path(root)
     require_ntfs(root)
@@ -179,22 +274,14 @@ def run_capture(
     folder.mkdir(parents=True, exist_ok=True)
     identifier = identifier or uuid4().hex
 
-    statement = insert(broadcasts).values(
-        platform=broadcast.platform, account=broadcast.account, external_id=broadcast.external_id,
-        streamer_id=broadcast.streamer_id, room_id=broadcast.room_id, title=broadcast.title,
-        platform_started_at=broadcast.platform_started_at,
-    ).on_conflict_do_nothing(index_elements=["platform", "external_id"])
     with engine.begin() as connection:
-        connection.execute(statement)
-        broadcast_id = connection.scalar(sa.select(broadcasts.c.id).where(
-            broadcasts.c.platform == broadcast.platform, broadcasts.c.external_id == broadcast.external_id,
-        ))
-        if broadcast.streamer_id is not None:
-            connection.execute(
-                broadcasts.update()
-                .where(broadcasts.c.id == broadcast_id, broadcasts.c.streamer_id.is_(None))
-                .values(streamer_id=broadcast.streamer_id)
-            )
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+        broadcast_row = ensure_broadcast(connection, broadcast)
+        broadcast_id = broadcast_row.id
+        if mode == "auto":
+            blocked, reason = is_auto_recording_blocked(engine, broadcast_id, connection=connection)
+            if broadcast_row.auto_suppressed_at is not None or blocked:
+                raise ValueError(f"自動録画は保留中です（{reason or 'manual_stop'}）")
         if connection.scalar(sa.select(sessions.c.id).where(
             sessions.c.broadcast_id == broadcast_id, sessions.c.ended_at.is_(None),
         )):
@@ -275,30 +362,45 @@ def run_capture(
                         connection.execute(segments.update().where(segments.c.id == seg_id).values(
                             state="held", wall_ended_at=wall_end,
                         ))
+            elif raw.is_file() and raw.stat().st_size > 0:
+                # A child can leave media without a trusted start timestamp.
+                with engine.begin() as connection:
+                    connection.execute(segments.update().where(segments.c.id == seg_id).values(
+                        state="held", wall_ended_at=wall_end,
+                    ))
+                record_gap(engine, session_id=identifier, job_kind="recording", gap_kind="confirmed",
+                           reason="written_media_start_unconfirmed", started_at=wall_start, ended_at=wall_end)
+                break
             else:
                 # 空試行はセグメント連番を消費せず、欠損・試行履歴として記録する（要求§6.5）
                 with engine.begin() as connection:
                     connection.execute(segments.delete().where(segments.c.id == seg_id))
                 raw.unlink(missing_ok=True)
                 gap_reason = "empty_recording_attempt"
-                if diag.get("timed_out"):
-                    gap_reason = f"{gap_reason}:{diag['timed_out']}"
-                    last_attempt_detail = str(diag["timed_out"])
-                elif diag.get("return_code") not in (None, 0):
-                    detail = f":{diag['stderr']}" if diag.get("stderr") else ""
-                    gap_reason = f"{gap_reason}:rc={diag['return_code']}{detail}"
-                    last_attempt_detail = str(diag.get("stderr") or f"rc={diag['return_code']}")[:160]
+                if diag:
+                    summary = redact_diagnostic(str(diag.get("stderr") or ""))
+                    details = [str(diag["timed_out"])] if diag.get("timed_out") else []
+                    if diag.get("return_code") is not None:
+                        details.append(f"rc={diag['return_code']}")
+                    if diag.get("bytes_written") is not None:
+                        details.append(f"bytes={diag['bytes_written']}")
+                    gap_reason = ":".join(filter(None, (gap_reason, *details, summary)))
+                    last_attempt_detail = (summary or ":".join(details))[:160]
                 record_gap(engine, session_id=identifier, job_kind="recording",
                            gap_kind="tail_candidate" if valid_count > 0 else "confirmed",
                            reason=gap_reason[:200], started_at=wall_start, ended_at=wall_end)
             if stop.is_set() or time.monotonic() >= deadline or recheck_live is None:
                 break
-            # 再接続前に同一LIVEを再確認する（要求§6.5.1）
+            remaining_budget = get_budget(engine, rec_budget_key)
+            if remaining_budget is None or remaining_budget["consumed"] >= remaining_budget["max_attempts"]:
+                break
+            record_backoff(engine, owner_key=rec_budget_key, delay_seconds=delay)
+            if stop.wait(min(delay, max(0.0, deadline - time.monotonic()))) or time.monotonic() >= deadline:
+                break
+            # 待機中に配信が切り替わることがある。新しい試行の直前に同一LIVEを確認する。
             if not recheck_live():
                 break
             reconnects += 1
-            record_backoff(engine, owner_key=rec_budget_key, delay_seconds=delay)
-            stop.wait(min(delay, max(0.0, deadline - time.monotonic())))
             delay = min(retry_policy["retry_max_delay_seconds"], delay * 2)
         return final_path, valid_count, reconnects
 

@@ -65,6 +65,14 @@ def _validate_twitcasting_id(candidate: str) -> str:
     return candidate
 
 
+def validate_account(platform: str, candidate: str) -> str:
+    if platform == "tiktok":
+        return _validate_tiktok_id(candidate)
+    if platform == "twitcasting":
+        return _validate_twitcasting_id(candidate)
+    raise StreamerError(422, "未対応のサービスです")
+
+
 def _parse_https_url(text: str, allowed_hosts: set[str]):
     parts = urlsplit(text)
     if parts.scheme != "https":
@@ -92,16 +100,16 @@ def parse_streamer_input(platform: str, raw: str) -> tuple[str, str]:
             match = re.fullmatch(r"/@([^/]+)(?:/live)?/?", path)
             if not match:
                 raise StreamerError(422, "TikTok URLは https://www.tiktok.com/@ID または /@ID/live 形式のみ対応します")
-            return "tiktok", _validate_tiktok_id(match.group(1))
+            return "tiktok", validate_account(platform, match.group(1))
         _, path = _parse_https_url(text, TWITCASTING_HOSTS)
         match = re.fullmatch(r"/([^/]+)/?", path)
         if not match:
             raise StreamerError(422, "ツイキャスURLは https://twitcasting.tv/ID 形式のみ対応します")
-        return "twitcasting", _validate_twitcasting_id(unquote(match.group(1)))
+        return "twitcasting", validate_account(platform, unquote(match.group(1)))
     if platform == "tiktok":
         candidate = text[1:] if text.startswith("@") else text
-        return "tiktok", _validate_tiktok_id(candidate)
-    return "twitcasting", _validate_twitcasting_id(text)
+        return "tiktok", validate_account(platform, candidate)
+    return "twitcasting", validate_account(platform, text)
 
 
 def parse_instant_url(raw: str, *, dedicated: bool) -> tuple[str, str, str]:

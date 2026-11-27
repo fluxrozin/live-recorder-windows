@@ -127,8 +127,7 @@ class Recorder:
     def _tick(self) -> None:
         last = None
         registered = set()
-        interval = self.settings["web"]["refresh_fast_ms"] / 1000
-        while not self.ticker_stop.wait(interval):
+        while not self.ticker_stop.wait(0.25):
             if not self.active:
                 last, registered = None, set()
                 continue

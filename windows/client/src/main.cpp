@@ -198,8 +198,25 @@ public:
 
 private:
     bool isStateDirOwned(const QString &baseState) const {
-        return !baseState.isEmpty()
-            && QFileInfo::exists(QDir(baseState).filePath(".live-recorder-owner.json"));
+        if (baseState.isEmpty())
+            return false;
+        const QString statePath = QDir::cleanPath(QDir::fromNativeSeparators(baseState));
+        const auto samePath = [](const QString &actual, const QString &expected) {
+            return !actual.isEmpty() && !expected.isEmpty()
+                && QDir::cleanPath(QDir::fromNativeSeparators(actual)).compare(
+                    QDir::cleanPath(QDir::fromNativeSeparators(expected)), Qt::CaseInsensitive) == 0;
+        };
+        const QString markerPath = QDir(statePath).filePath(".live-recorder-owner.json");
+        if (!samePath(QFileInfo(statePath).canonicalFilePath(), statePath)
+            || !samePath(QFileInfo(markerPath).canonicalFilePath(), markerPath))
+            return false;
+        QFile marker(markerPath);
+        if (!marker.open(QIODevice::ReadOnly) || marker.size() > 8192)
+            return false;
+        const auto owner = QJsonDocument::fromJson(marker.readAll()).object();
+        return owner.size() == 2
+            && samePath(owner.value("project_root").toString(), projectRoot_)
+            && samePath(owner.value("path").toString(), statePath);
     }
 
     void flushPendingLogs() {
@@ -209,9 +226,16 @@ private:
         if (!isStateDirOwned(baseState))
             return;
         const QString logDir = QDir(baseState).filePath("logs");
-        QDir().mkpath(logDir);
+        if (!QDir().mkpath(logDir))
+            return;
+        if (QFileInfo(logDir).canonicalFilePath().compare(
+                QDir::cleanPath(QDir::fromNativeSeparators(logDir)), Qt::CaseInsensitive) != 0)
+            return;
         const QString logPath = QDir(logDir).filePath("tray.log");
         QFileInfo info(logPath);
+        if (info.isSymLink() || (info.exists() && info.canonicalFilePath().compare(
+                QDir::cleanPath(QDir::fromNativeSeparators(logPath)), Qt::CaseInsensitive) != 0))
+            return;
         if (info.exists() && info.size() >= 1024 * 1024) {
             const QString rotated = logPath + ".1";
             QFile::remove(rotated);
@@ -715,8 +739,9 @@ private:
                     && !maintReq.value("candidate_path").toString().isEmpty();
                 const bool restorePending = obj.value("restore_pending").toBool(false);
                 const bool safelyStopped = obj.value("safely_stopped").toBool(false);
-                const bool staleRuntime = obj.value("stale_runtime_state").toBool(false);
-                const bool unresponsiveOwned = obj.value("unresponsive_owned_process").toBool(false);
+                const QString runtimeInstance = obj.value("runtime_instance_id").toString();
+                const bool staleRuntime = !runtimeInstance.isEmpty() && obj.value("stale_runtime_state").toBool(false);
+                const bool unresponsiveOwned = !runtimeInstance.isEmpty() && obj.value("unresponsive_owned_process").toBool(false);
                 const QString detail = obj.value("detail").toString();
                 bool hasLastGood = false;
                 bool hasDefaults = false;
@@ -749,7 +774,7 @@ private:
                             QStringLiteral("HTTP応答がない所有バックエンドを停止し、残骸実行情報を整理します。進行中の録画がある場合は中断される可能性があります。続行しますか？"))) {
                         retryTimer_.stop();
                         manualStopExpected_ = true;
-                        runCli({"recovery", "stop-unresponsive", "--confirm"}, shutdownTimeoutMs_,
+                        runCli({"recovery", "stop-unresponsive", "--confirm", "--expect-instance", runtimeInstance}, shutdownTimeoutMs_ + 10000,
                             [this](int rc, const QByteArray &o, const QByteArray &e, bool) {
                                 const auto res = QJsonDocument::fromJson(o).object();
                                 const QString method = res.value("method").toString();
@@ -773,7 +798,7 @@ private:
                 } else if (btnClearStale && clicked == btnClearStale) {
                     if (confirmDialog(QStringLiteral("残骸実行情報の整理確認"),
                             QStringLiteral("前回終了時に残存した実行情報（endpoint.json / stop.json）を整理します。続行しますか？"))) {
-                        runCli({"recovery", "clear-stale", "--confirm"}, cliTimeoutMs_,
+                        runCli({"recovery", "clear-stale", "--confirm", "--expect-instance", runtimeInstance}, cliTimeoutMs_,
                             [this](int rc, const QByteArray &o, const QByteArray &e, bool) {
                                 showActionResult(
                                     QStringLiteral("残骸実行情報の整理"),

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -80,13 +81,13 @@ def get_budget(engine, owner_key: str) -> dict | None:
 
 
 def is_auto_recording_blocked(
-    engine, broadcast_id: int, *, now: datetime | None = None,
+    engine, broadcast_id: int, *, now: datetime | None = None, connection=None,
 ) -> tuple[bool, str | None]:
     """同一外部配信の自動録画が再試行予算枯渇またはバックオフ待機中かを判定する。"""
     owner_key = f"auto:{broadcast_id}:recording"
     current = now or datetime.now(UTC)
-    with engine.connect() as connection:
-        row = connection.execute(
+    with (engine.connect() if connection is None else nullcontext(connection)) as db:
+        row = db.execute(
             sa.select(retry_budgets).where(retry_budgets.c.owner_key == owner_key)
         ).first()
     if row is None:

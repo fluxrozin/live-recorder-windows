@@ -17,7 +17,6 @@ from urllib.parse import urlsplit
 
 from .configuration import configured_path
 from .files import checked_local_path, file_identity, publish_new
-from .logs import redact_diagnostic
 
 logger = logging.getLogger("live_recorder_windows")
 
@@ -192,15 +191,22 @@ def child_environment() -> dict[str, str]:
 
 
 def _summarize_stderr(raw: bytes) -> str:
-    text = redact_diagnostic(raw.decode("utf-8", errors="replace"))
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if not lines:
-        return ""
-    plugin_lines = [line for line in lines if line.startswith("[") and "]" in line]
-    last = lines[-1]
-    if plugin_lines and plugin_lines[-1] != last:
-        return f"{plugin_lines[-1]} | {last}"[:300]
-    return last[:300]
+    # The child may echo URLs, headers, and values whose format we do not control.
+    text = raw.decode("utf-8", errors="replace")
+    statuses = re.findall(r"\b([45]\d\d)\s+((?:Client|Server) Error)\b", text, flags=re.IGNORECASE)
+    if statuses:
+        code, kind = statuses[-1]
+        return f"{code} {kind.title()}"
+    for marker, summary in (
+        ("no allowed streamlink quality", "streamlink_quality_unavailable"),
+        ("no plugin can handle", "streamlink_plugin_unavailable"),
+        ("certificate verify failed", "tls_certificate_error"),
+        ("timed out", "streamlink_timeout"),
+        ("unable to open url", "streamlink_open_failed"),
+    ):
+        if marker in text.lower():
+            return summary
+    return "unclassified_streamlink_stderr" if text.strip() else ""
 
 
 def capture_stream(
@@ -260,7 +266,8 @@ def capture_stream(
                     return_code = process.poll()
                     if return_code and first is None and not is_external:
                         diagnostics.seek(0)
-                        raise RuntimeError(diagnostics.read(4096).decode("utf-8", errors="replace"))
+                        summary = _summarize_stderr(diagnostics.read(8192))
+                        raise RuntimeError(f"Streamlink failed (exit {return_code}, {summary or 'no_stderr'})")
                     if return_code is not None or stop.is_set() or now >= end:
                         return first
                     if now - last_progress >= (startup if first is None else stall):

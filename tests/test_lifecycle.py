@@ -25,7 +25,9 @@ def test_dedicated_lifecycle(tmp_path):
     command = [sys.executable, "-m", "live_recorder_windows.cli", "--project-root", str(root)]
 
     def cli(*args):
-        return subprocess.run([*command, *args], capture_output=True, timeout=45, check=True)
+        result = subprocess.run([*command, *args], capture_output=True, timeout=45)
+        assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+        return result
 
     with socket.socket() as occupied:
         occupied.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -76,6 +78,14 @@ def test_dedicated_lifecycle(tmp_path):
                     backend.wait(10)
         assert json.loads(cli("status", "--json").stdout)["state"] == "stopped"
     last_good = config.read_bytes()
+    legacy = tomlkit.parse(last_good.decode("utf-8"))
+    legacy["web"]["refresh_fast_ms"] = 250
+    legacy["web"]["refresh_normal_ms"] = 1000
+    config.write_bytes(tomlkit.dumps(legacy).encode("utf-8"))
+    assert json.loads(cli("config", "set", "logging.log_level", "DEBUG").stdout) == {"logging.log_level": "DEBUG"}
+    assert "refresh_fast_ms" not in config.read_text(encoding="utf-8")
+    assert "refresh_normal_ms" not in config.read_text(encoding="utf-8")
+    (config.parent / "last-good.toml").write_bytes(tomlkit.dumps(legacy).encode("utf-8"))
     config.write_text("[", encoding="utf-8")
     assert json.loads(cli("recovery", "inspect", "--json").stdout)["state"] == "held"
     assert json.loads(cli("recovery", "repair", "--source", "last-good", "--confirm").stdout)["state"] == "repaired"
@@ -135,12 +145,28 @@ def test_tray_first_launch_starts_dedicated_backend_without_precreating_state(tm
             subprocess.run([*command, "stop"], capture_output=True, timeout=45, check=True)
         assert json.loads(subprocess.run([*command, "status", "--json"], capture_output=True, timeout=10, check=True).stdout)["state"] == "stopped"
 
+    # The dedicated state path now contains a marker for the wrong project.
+    marker = root / "state/.live-recorder-owner.json"
+    original_marker = marker.read_bytes()
+    prior_log = tray_log.read_bytes()
+    marker.write_text(json.dumps({"project_root": str(root / "other"), "path": str(root / "state")}), encoding="utf-8")
+    rejected_tray = subprocess.Popen([str(tray_exe), "--project-root", str(root), "--cli", str(cli_exe)], cwd=str(root))
+    try:
+        time.sleep(2)
+        assert rejected_tray.poll() is None
+        assert tray_log.read_bytes() == prior_log
+    finally:
+        if rejected_tray.poll() is None:
+            rejected_tray.terminate()
+            rejected_tray.wait(timeout=5)
+        marker.write_bytes(original_marker)
+
 
 def test_recovery_clear_stale_and_utf8_stderr(tmp_path):
     if sys.platform != "win32":
         pytest.skip("Windows CLI and owned filesystem paths")
-    from live_recorder_windows.runtime import Target, json_bytes
     from live_recorder_windows.files import write_new
+    from live_recorder_windows.runtime import Target, json_bytes
 
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -170,6 +196,13 @@ def test_recovery_clear_stale_and_utf8_stderr(tmp_path):
     assert insp["stale_runtime_state"] is True
     assert insp["safely_stopped"] is False
 
+    target.stop_file.write_bytes(json_bytes({"instance_id": "different-generation"}))
+    refused = subprocess.run([*command, "recovery", "clear-stale", "--confirm"], capture_output=True, timeout=15)
+    assert refused.returncode == 1
+    assert target.endpoint.exists()
+    assert json.loads(target.stop_file.read_bytes()) == {"instance_id": "different-generation"}
+    target.stop_file.write_bytes(json_bytes({"instance_id": "stale-inst-1"}))
+
     # 3) recovery clear-stale --confirm cleans up stale files and restores stopped state.
     cleared = json.loads(subprocess.run([*command, "recovery", "clear-stale", "--confirm"], capture_output=True, timeout=15, check=True).stdout)
     assert cleared["state"] == "cleared"
@@ -182,8 +215,8 @@ def test_recovery_clear_stale_and_utf8_stderr(tmp_path):
 def test_recovery_stop_unresponsive_owned_process(tmp_path):
     if sys.platform != "win32":
         pytest.skip("Windows CLI and owned filesystem paths")
-    from live_recorder_windows.runtime import Target, json_bytes, process_creation_time
     from live_recorder_windows.files import write_new
+    from live_recorder_windows.runtime import Target, json_bytes, process_creation_time
 
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -225,11 +258,21 @@ def test_recovery_stop_unresponsive_owned_process(tmp_path):
         assert insp["unresponsive_owned_process"] is True
         assert insp["unresponsive_pid"] == holder.pid
 
+        rejected = subprocess.run(
+            [*command, "recovery", "stop-unresponsive", "--confirm", "--expect-instance", "old-instance"],
+            capture_output=True, timeout=15,
+        )
+        assert rejected.returncode == 1
+        assert holder.poll() is None and not target.stop_file.exists()
+
         res = json.loads(subprocess.run([*command, "recovery", "stop-unresponsive", "--confirm"], capture_output=True, timeout=20, check=True).stdout)
         assert res["state"] == "stopped"
         assert res["terminated_pid"] == holder.pid
         assert holder.wait(timeout=5) != 0
         assert not target.endpoint.exists()
+        assert json.loads(target.stop_intent_file.read_bytes())["instance_id"] == "hung-inst-1"
+        restart = subprocess.run([*command, "start", "--auto-restart"], capture_output=True, timeout=15)
+        assert restart.returncode == 1 and "正常停止" in restart.stderr.decode("utf-8")
         st = json.loads(subprocess.run([*command, "status", "--json"], capture_output=True, timeout=15, check=True).stdout)
         assert st["state"] == "stopped"
     finally:
@@ -265,6 +308,7 @@ def test_server_start_uses_selector_event_loop_on_windows(tmp_path, monkeypatch)
     if sys.platform != "win32":
         pytest.skip("Windows SelectorEventLoop check")
     import asyncio
+
     from live_recorder_windows import server as server_mod
     from live_recorder_windows.runtime import Target
 
