@@ -371,7 +371,7 @@ uv run --locked pytest -n 0 -m "serial and not live and not hardware"
 - `prompts/implement.md` と `prompts/redesign-ui.md`（独立した実行プロンプト）、`prompts/review.md`（独立レビュー・修正・再レビューの実行契約）
 - README.md（リポジトリ直下・起動／案内の必須文書）
 - `docs/ui-spec.md`（画面）、`docs/design-system.md`（共通デザイン）、`docs/web-spec.md`（HTTP・SSE・操作）の関連節
-- アーキテクチャ、Windows導入、設定、障害対応、既知の制限についての**運用可能な情報**（必須）。`docs/manual/README.md`（通常運用）、`docs/manual/commands.md`（内部CLI）、`docs/manual/development.md`（診断・テスト）を標準の分割例とし、同等情報をREADMEから辿れるなら統合・分割・名称変更を認める。どこに記載したかはREADMEから辿れるようにする。
+- アーキテクチャ、Windows導入、設定、障害対応、既知の制限についての**運用可能な情報**（必須）。`manual/README.md`（通常運用）、`manual/commands.md`（内部CLI）、`manual/development.md`（診断・テスト）を標準の分割例とし、同等情報をREADMEから辿れるなら統合・分割・名称変更を認める。どこに記載したかはREADMEから辿れるようにする。
 
 内部CLIの終了コード（診断の対象不一致=3を含む）は固定契約を維持し、マニュアルは最新の実コード・実行版と照合する。通常環境・一時試験・実GPU・実Windows・自動起動の実証範囲を区別する。
 
@@ -482,7 +482,7 @@ GUIの実動作を最終判定する。専用領域で主要設定GUI・高度�
 - Windows媒体の保存・命名・容量・共通アーカイブ保存期限と一括削除、安全なバックアップ・停止中の手動復元（退避・マーカー・手動確認）。バックアップに個人情報が残ることを明示。
 - 障害時の切り分け、復旧、実機検証済み・未検証の範囲。開発者向けの安全なcurl.exe/Python操作と読取診断、通常SQLiteの読取専用調査、必要時のバックアップコピー読取。開発用の書込可能スナップショット取込は初期対象外。製品の明示DB復元は必須。
 
-実装後に `docs/manual/README.md`（通常運用）、`docs/manual/commands.md`（内部CLIと終了コード）、`docs/manual/development.md`（診断・試験許可・準備）を標準の分割例とし、必要情報にアクセスできれば統合・分割・名称変更可。スターター段階では同梱しない。
+実装後に `manual/README.md`（通常運用）、`manual/commands.md`（内部CLIと終了コード）、`manual/development.md`（診断・試験許可・準備）を標準の分割例とし、必要情報にアクセスできれば統合・分割・名称変更可。スターター段階では同梱しない。
 
 ### 初回許可と成果物確認の運用
 

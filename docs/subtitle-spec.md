@@ -266,7 +266,7 @@ ASSは外部プレイヤーとの互換性を考慮しUTF-8 BOM付きを標準�
 
 GPU追加依存が必要な場合は実装時に採用した標準依存またはDLL導入経路をREADME・Windowsクライアントの起動環境と一致させます。モデルの識別子・配置・必要ファイルと実際の読込可否、使用デバイスを確認し、不完全取得は保留します。推論時間はモデルロード込みか区別し、代表映像で字幕の同期を目視・聴取確認します。
 
-取得手順は実装後の `docs/manual/README.md` と `docs/manual/development.md` に記載する。実効data/models配置、任意トークン、オフライン読込、Windows CUDA DLLと実際のWindows起動コマンドを一致させる。
+取得手順は実装後の `manual/README.md` と `manual/development.md` に記載する。実効data/models配置、任意トークン、オフライン読込、Windows CUDA DLLと実際のWindows起動コマンドを一致させる。
 
 <a id="i-phase-6"></a>
 

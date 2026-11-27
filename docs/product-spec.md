@@ -990,11 +990,11 @@ live-recorder-windows/
 │   ├── capture-spec.md / subtitle-spec.md / storage-spec.md / settings-spec.md / windows-spec.md / verification.md / spec-index.md / spec-id-index.md [必] 機能別統合設計・検証・参照索引
 │   ├── ui-spec.md                        [必] 画面・情報設計
 │   ├── design-system.md                  [必] 共通デザインシステム
-│   ├── web-spec.md                       [必] Web技術・HTTP・SSE
-│   └── manual/                           [初] 実装後に生成
-│       ├── README.md                     [初] 通常運用
-│       ├── commands.md                   [初] 内部CLI
-│       └── development.md                [初] 診断・テスト
+│   └── web-spec.md                       [必] Web技術・HTTP・SSE
+├── manual/                               [初] 実装後に生成。要件正本とは分離
+│   ├── README.md                         [初] 通常運用
+│   ├── commands.md                       [初] 内部CLI
+│   └── development.md                    [初] 診断・テスト
 ├── prompts/
 │   ├── implement.md                      [必] 全体実装プロンプト
 │   ├── redesign-ui.md                    [必] UI設計・実装プロンプト
@@ -1006,7 +1006,7 @@ live-recorder-windows/
     └── generate_icons.py                  [初] Web／Qt共通のSVG・PNG・ICO生成
 ```
 
-> `__init__.py` は必要なPythonサブパッケージに適宜配置。`[後]` に属する未実装フォルダ・ファイルは初期リポジトリに作らない。初期スターターはREADME・AGENTS・.markdownlint.json・.gitignore・pyproject.toml・.python-version・config.toml・docsの機能別正本文書・索引・promptsの4文書・最小Pythonパッケージ（`__init__.py`・`py.typed`）。依存ロックは初回同期時に生成し、スターターには同梱しない。docs/manual/の3文書は標準分割例（要求§21.5）。`.specify/`・`specs/`・Spec Kit用Skillsは同梱せず、初期一気通貫実装中も生成・使用しない。初期完成後の保守で利用者が希望する場合のみ生成する。実行時の運用TOML・DB・ログ・endpoint.jsonは通常リポジトリ外へ置く。専用試験の `.local-checks/` はGit管理外。
+> `__init__.py` は必要なPythonサブパッケージに適宜配置。`[後]` に属する未実装フォルダ・ファイルは初期リポジトリに作らない。初期スターターはREADME・AGENTS・.markdownlint.json・.gitignore・pyproject.toml・.python-version・config.toml・docsの機能別正本文書・索引・promptsの4文書・最小Pythonパッケージ（`__init__.py`・`py.typed`）。依存ロックは初回同期時に生成し、スターターには同梱しない。リポジトリ直下 `manual/` の3文書は標準分割例（要求§21.5）。`.specify/`・`specs/`・Spec Kit用Skillsは同梱せず、初期一気通貫実装中も生成・使用しない。初期完成後の保守で利用者が希望する場合のみ生成する。実行時の運用TOML・DB・ログ・endpoint.jsonは通常リポジトリ外へ置く。専用試験の `.local-checks/` はGit管理外。
 
 テスト配下の[任]はファイル配置候補を示す。最小隔離と必要な回帰は確保するが、名前ごとのファイル作成・空ファイル・専用fixture群は不要。既存試験を統合してよい。
 
