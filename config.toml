@@ -96,11 +96,7 @@ vad_filter = true
 display_timezone = "Asia/Tokyo"
 # windows/noto-sans-jp。保存後表示。
 display_font = "windows"
-# SSE通知を受けた高頻度データの反映集約間隔、整数100〜3600000ms。停止中に直接編集、再起動。
-refresh_fast_ms = 250
-# 標準データの反映集約間隔、整数100〜3600000ms。停止中に直接編集、再起動。
-refresh_normal_ms = 1000
-# 低頻度データの反映集約間隔、整数100〜3600000ms。停止中に直接編集、再起動。
+# ログとシステム状態の通知外追従間隔、整数100〜3600000ms。停止中に直接編集、再起動。
 refresh_slow_ms = 5000
 # default/custom。保存後表示。
 streamer_order_mode = "default"
