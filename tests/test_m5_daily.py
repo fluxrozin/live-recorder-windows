@@ -182,7 +182,9 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
         # Logs page shows real backend log entries
         assert "service initialized" in client.get("/logs").text
         # M6 maintenance operations are now connected on /system
-        assert "DBバックアップ・停止中復元" in client.get("/system").text
+        system_html = client.get("/system").text
+        assert "DBバックアップ・停止中復元" not in system_html
+        assert 'id="restart-stage"' not in system_html
 
         # Secrets separation: HF token write-only accepted, never echoed in HTML/API
         res_hf = client.put("/api/v1/credentials/hf_token_env", json={"value": "hf_secret_dummy_value"}, headers=headers)

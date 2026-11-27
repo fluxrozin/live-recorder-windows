@@ -757,7 +757,7 @@ private:
                 box.setDetailedText(summary);
                 box.setInformativeText(!detail.isEmpty()
                     ? detail
-                    : QStringLiteral("安全停止確認済みの対象に対して、予約済みDB復元・設定修復・ポート／パス設定変更・未完了復元の差戻しを実行できます。"));
+                    : QStringLiteral("安全停止確認済みの対象に対して、設定修復とポート／パス設定の変更を実行できます。"));
                 QPushButton *btnStopUnresp = unresponsiveOwned ? box.addButton(QStringLiteral("応答しないバックエンドを停止"), QMessageBox::ActionRole) : nullptr;
                 QPushButton *btnClearStale = staleRuntime ? box.addButton(QStringLiteral("残骸実行情報を整理"), QMessageBox::ActionRole) : nullptr;
                 QPushButton *btnRestore = hasRestoreReq ? box.addButton(QStringLiteral("予約済みDB復元を実行"), QMessageBox::ActionRole) : nullptr;

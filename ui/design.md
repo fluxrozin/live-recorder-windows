@@ -17,7 +17,7 @@
 - 配信者のカスタム順は共通の6点SVGグリップを使い、選択行は左端のアクセントと上下の境界で示す。クリック選択後の矢印キー移動でも同じ行のハンドルへフォーカスを戻す。
 - ロゴ・favicon：`webui/static/icons/*.svg`（共通意匠・意味色はUI§17.2、手書きの原本）。生成スクリプトとPNG／ICO一式はM6までの残件。
 - 比較案C2からの適応：測定値帯・稼働中セッション表・右列（保存容量・システム／外部）は踏襲。配信状態の独立バッジは配信者監視（M4）の接続まで表示せず、録画とコメント収集の2状態のみ。外部利用枠％の仮表示は設けず、認証情報の設定有無だけを表示。
-- 画面の実接続（M6・M7完了）：全8主要画面（`/` `/streamers` `/recordings` `/comments` `/speech` `/system` `/logs` `/settings`）および下位ビュー（`/recordings/{session_id}` `/speech/cues`）の日常利用経路と M6 保守操作（アーカイブ削除・ストレージ照合・DB バックアップ・停止中復元予約・診断要約・トレイ登録状態）を実データ・実操作へ接続済み。
+- 画面の実接続（M6・M7完了）：全8主要画面（`/` `/streamers` `/recordings` `/comments` `/speech` `/system` `/logs` `/settings`）および下位ビュー（`/recordings/{session_id}` `/speech/cues`）の日常利用経路と M6 保守操作（アーカイブ削除・ストレージ照合・診断要約・トレイ登録状態）を実データ・実操作へ接続済み。データベースのバックアップと停止中復元、Webからの再起動予約は初期製品の画面に置かない。再起動はトレイのメニューから行う。
 - アイコン共通資産（M6完了）：`assets/icons/palette.json` と `scripts/generate_icons.py` から全Web SVG（9種）・高DPI PNG（12サイズ×8＝96枚）・マルチサイズICO（11サイズ×7種）を再現可能に生成・同期し、`windows/client/resources.qrc` と `app.rc` へ収録済み。
 - M5/M6共通拡張：`tokens.css`（`--lr-idle` を `#525D6E` へ調整しWCAG AAコントラスト確保）、`app.css`（`.drag-handle`・`.reorder-selected`・`.order-mode`・無効トグル・`.log-msg`）、`app.js`（配信者CRUD・監視OFF時録画disabled連動・共通並べ替え状態コントローラー drag/keyboard/pointer・字幕再生成・モデル取得・TOMLパスコピー・M6保守操作）。
 
@@ -28,7 +28,7 @@
 | 厳格CSP・コンソール | `_streamers_table.html`・`_speech_table.html`・`recording_detail.html` のインライン `style` を `.actions-end` へ置換し、全10画面＋ローカル Swagger UI `/docs` で製品由来の CSP 違反 0 件・JSコンソールエラー 0 件・外部リクエスト 0 件（`/redoc` は 404）を確認 |
 | axe-core 4.14.1 | `wcag2a/2aa/21a/21aa/22aa` を全10画面（`/`・`/streamers`・`/recordings`・`/recordings/{id}`・`/comments`・`/speech`・`/speech/cues`・`/system`・`/logs`・`/settings`）で再実行。全10画面で違反 0 件 |
 | 幅（狭幅・拡大相当） | `1440 / 1024 / 853 / 683 / 512 / 320px` の全6幅×10画面（60計測）すべて横あふれ 0px |
-| 追加UI実操作・favicon | `/system` の再起動予約ボタン（`#restart-stage`）、`/settings` の自動削除範囲拡大確認ダイアログ（`#retention-confirm-dialog` → 保存 200）、6状態 favicon 切替（`favicon-monitoring.svg` 等）を実Edgeで確認 |
+| 追加UI実操作・favicon | `/settings` の自動削除範囲拡大確認ダイアログ（`#retention-confirm-dialog` → 保存 200）、6状態 favicon 切替（`favicon-monitoring.svg` 等）を実Edgeで確認。Webからの再起動予約は置かない |
 | 未検証（外部保留） | Windows Narrator 実音声読上げ（音声観測不可のため外部保留継続）、実機OS拡大率、実配信・実GPU・実モデル取得・実サインイン時の通知領域表示 |
 
 ### M5/M6/M7 実画面の最終確認結果（2026-11-27、実Microsoft Edge、専用対象・ローカル合成媒体）
@@ -37,7 +37,7 @@
 | --- | --- |
 | axe-core 4.14.1 | `wcag2a/2aa/21a/21aa/22aa` を全8画面＋`recording_detail`＋`speech_cues`（M6保守操作接続後の計10画面）で実行。全10画面で違反0件・JSコンソールエラー0件 |
 | 幅（狭幅・拡大相当） | `1440 / 1024 / 853 / 683 / 512 / 320px` の全6幅でダッシュボード・配信者一覧・録画履歴・コメント・音声字幕・設定・ログのページ横あふれ0 |
-| 実操作・目視 | 配信者2名登録→監視OFFで自動録画トグルdisabled＋保存値保持→カスタム順切替→キーボード（Space/ArrowDown/Enter）およびポインター（ハンドル選択＋移動先行クリック）並べ替えを実操作確認。M6接続後の `system`（ストレージ照合・DBバックアップ・停止中復元・認証情報・診断要約）および 16px赤い×／64pxブランドPNG を視認し崩れなしを確認 |
+| 実操作・目視 | 配信者2名登録→監視OFFで自動録画トグルdisabled＋保存値保持→カスタム順切替→キーボード（Space/ArrowDown/Enter）およびポインター（ハンドル選択＋移動先行クリック）並べ替えを実操作確認。M6接続後の `system`（ストレージ照合・認証情報・診断要約）および 16px赤い×／64pxブランドPNG を視認し崩れなしを確認 |
 | 未検証 | Windows Narrator実読上げ（音声観測不可）、実機のOS拡大率、実配信・実GPU・実モデル取得・実サインイン時の通知領域表示 |
 
 ### 実画面の確認結果（2026-11-27、専用対象・loopback HLS試験入力）

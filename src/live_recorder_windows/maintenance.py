@@ -421,23 +421,6 @@ def read_maintenance_request(target: Target) -> dict | None:
     return payload
 
 
-def stage_restart_request(target: Target, *, instance_id: str, config_revision: str) -> dict:
-    """Web確認済みの再起動要求を所有者限定control領域へ保存する（Qtトレイが安全停止→再起動を実行）。"""
-    req_path = target.control / MAINT_REQUEST
-    req_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "kind": "restart",
-        "project_root": str(target.root),
-        "instance_id": instance_id,
-        "config_revision": config_revision,
-        "staged_at": datetime.now(UTC).isoformat(),
-    }
-    if req_path.exists():
-        req_path.unlink()
-    write_new(req_path, json_bytes(payload))
-    return payload
-
-
 def _preserve_capture_guards(connection, live_broadcasts, live_budgets) -> tuple[int, int]:
     """Carry stop suppression and budgets over by broadcast identity, never by another DB's row number."""
     auto_owners = {}

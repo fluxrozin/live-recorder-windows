@@ -1,6 +1,6 @@
 # LiveRecorder 内部 CLI リファレンス
 
-通常利用は `LiveRecorder.exe` と Web 管理画面から行います。以下の CLI（`.venv\Scripts\live-recorder.exe` / `uv run --locked live-recorder`）は Qt トレイ連携および開発・保守・診断用です。
+通常利用は `LiveRecorder.exe` と Web 管理画面から行います。以下の CLI（`.venv\Scripts\live-recorder.exe` / `uv run --locked live-recorder`）は Qt トレイ連携および開発・保守・診断用です。データベースのバックアップと復元は初期製品の機能ではなく、`backup` と `recovery restore` / `recovery rollback` は開発用に残している内部コマンドです。
 
 全コマンドで共通オプション `--project-root <絶対パス>` を受け付けます（既定はリポジトリルート）。
 

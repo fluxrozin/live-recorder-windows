@@ -22,6 +22,7 @@ from live_recorder_windows.external import Budget
 from live_recorder_windows.files import file_identity
 from live_recorder_windows.maintenance import (
     RESTORE_MARKER,
+    backup_database,
     check_retention_approval,
     diagnose,
     execute_stopped_restore,
@@ -236,13 +237,9 @@ def test_r05_r06_r07_r08_r09_web_contracts_retention_restore_and_tz_dates(tmp_pa
             assert res.status_code == 200, path
             assert "style=" not in res.text, f"inline style found in {path}"
 
-        # Restart staging remains on the system page.
         sys_html = client.get("/system").text
-        assert 'id="protection-form"' not in sys_html and 'id="restart-stage"' in sys_html
-        rst_res = client.post("/api/v1/maintenance/restart/stage", headers=headers)
-        assert rst_res.status_code == 200 and rst_res.json()["kind"] == "restart"
-        assert status(target)[0]["maintenance_pending"] is True
-        target.maint_request_file.unlink(missing_ok=True)
+        assert 'id="protection-form"' not in sys_html and 'id="restart-stage"' not in sys_html
+        assert client.post("/api/v1/maintenance/restart/stage", headers=headers).status_code == 405
 
         # R-07: recording_root updates live (not pending_restart); retention expansion requires confirmation.
         cur = client.get("/api/v1/settings").json()
@@ -318,8 +315,8 @@ def test_r05_r06_r07_r08_r09_web_contracts_retention_restore_and_tz_dates(tmp_pa
 
         # Backup BEFORE setting suppression & budget consumption, then verify restore preserves both (non-rollback!).
         pre_backup = tmp_path / "pre-sup-backup.sqlite3"
-        b_res = client.post("/api/v1/maintenance/backup", json={"destination": str(pre_backup)}, headers=headers)
-        assert b_res.status_code == 200
+        backup_database(db_path, pre_backup)
+        assert pre_backup.is_file()
 
         suppress_broadcast_auto(engine, bid1, "manual_stop")
         bkey = budget_owner_key("auto", bid1, jst_sid, "recording")

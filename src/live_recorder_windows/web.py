@@ -111,10 +111,6 @@ class Web:
         app.add_api_route("/api/v1/sessions/{session_id}", self.api_session_delete, methods=["DELETE"])
         app.add_api_route("/api/v1/storage/reconcile", self.api_reconcile_start, methods=["POST"], status_code=202)
         app.add_api_route("/api/v1/storage/reconcile/cancel", self.api_reconcile_cancel, methods=["POST"])
-        app.add_api_route("/api/v1/maintenance/backup", self.api_maintenance_backup, methods=["POST"])
-        app.add_api_route("/api/v1/maintenance/restore/inspect", self.api_restore_inspect, methods=["POST"])
-        app.add_api_route("/api/v1/maintenance/restore/stage", self.api_restore_stage, methods=["POST"])
-        app.add_api_route("/api/v1/maintenance/restart/stage", self.api_restart_stage, methods=["POST"])
         app.add_api_route("/api/v1/streamers", self.api_streamer_create, methods=["POST"], status_code=201)
         app.add_api_route("/api/v1/streamers/{streamer_id}", self.api_streamer_update, methods=["PATCH"])
         app.add_api_route("/api/v1/streamers/{streamer_id}", self.api_streamer_delete, methods=["DELETE"])
@@ -556,7 +552,6 @@ class Web:
             secrets=self.secret_states(ALL_LABELS),
             reconcile=self.service.reconciler.latest(),
             diag=diag_payload,
-            default_backup_path=str(self.service.target.control / f"backup-{datetime.now(UTC).strftime('%Y%m%d-%H%M%S')}.sqlite3"),
         )
 
     async def partial_system(self, request: Request):
@@ -940,57 +935,6 @@ class Web:
     async def api_diagnose(self, request: Request):
         payload, _ = await asyncio.to_thread(maint_svc.diagnose, self.service.target)
         return payload
-
-    async def api_maintenance_backup(self, request: Request):
-        body = await self.read_json(request)
-        dest = body.get("destination")
-        if set(body) != {"destination"} or not isinstance(dest, str) or not dest.strip() or len(dest) > 260:
-            raise Rejected(422, "保存先パスをWindowsローカル絶対パスで指定してください")
-        try:
-            res = await asyncio.to_thread(
-                maint_svc.backup_database, self.service.data_dir / "live-recorder.sqlite3", Path(dest.strip()),
-            )
-        except FileExistsError as exc:
-            raise Rejected(409, str(exc)) from None
-        except (ValueError, OSError) as exc:
-            raise Rejected(422, str(exc)) from None
-        logger.info("database backup created size=%s", res["size_bytes"])
-        return res
-
-    async def api_restore_inspect(self, request: Request):
-        body = await self.read_json(request)
-        cand = body.get("candidate_path")
-        if set(body) != {"candidate_path"} or not isinstance(cand, str) or not cand.strip() or len(cand) > 260:
-            raise Rejected(422, "復元候補パスを指定してください")
-        try:
-            return await asyncio.to_thread(maint_svc.inspect_restore_candidate, Path(cand.strip()))
-        except (FileNotFoundError, ValueError, OSError) as exc:
-            raise Rejected(422, str(exc)) from None
-
-    async def api_restore_stage(self, request: Request):
-        body = await self.read_json(request)
-        cand = body.get("candidate_path")
-        if set(body) != {"candidate_path"} or not isinstance(cand, str) or not cand.strip() or len(cand) > 260:
-            raise Rejected(422, "復元候補パスを指定してください")
-        rev = self.settings_model()["revision"]
-        try:
-            staged = await asyncio.to_thread(
-                maint_svc.stage_restore_request, self.service.target,
-                instance_id=self.service.instance_id, config_revision=rev, candidate_path=Path(cand.strip()),
-            )
-        except (FileNotFoundError, ValueError, OSError) as exc:
-            raise Rejected(422, str(exc)) from None
-        logger.info("restore request staged candidate=%s", Path(cand.strip()).name)
-        return {**staged, "next_step": "バックエンドを安全停止した状態でトレイの「復旧・保守」または共通保守CLIから復元を完了してください。"}
-
-    async def api_restart_stage(self, request: Request):
-        rev = self.settings_model()["revision"]
-        staged = await asyncio.to_thread(
-            maint_svc.stage_restart_request, self.service.target,
-            instance_id=self.service.instance_id, config_revision=rev,
-        )
-        logger.info("restart request staged instance_id=%s", self.service.instance_id)
-        return {**staged, "next_step": "トレイクライアントが稼働中であれば安全停止のうえ自動で再起動します。トレイ不在時はトレイを起動するかCLIで再起動してください。"}
 
     async def api_dashboard(self, request: Request):
         model = self.dashboard_model()

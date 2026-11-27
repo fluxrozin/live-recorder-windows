@@ -17,6 +17,7 @@ from live_recorder_windows.configuration import read_toml, validate
 from live_recorder_windows.database import broadcasts, comments, open_database, segments, sessions
 from live_recorder_windows.files import file_identity
 from live_recorder_windows.maintenance import (
+    backup_database,
     diagnose,
     execute_stopped_restore,
     inspect_restore_candidate,
@@ -126,16 +127,15 @@ def test_archive_delete_reconcile_backup_restore_and_diagnose(tmp_path):
             time.sleep(0.05)
         assert latest["state"] == "completed" and latest["checked"] == 4 and latest["ok"] == 4 and latest["anomaly_total"] == 0
 
-        # 2) Online Backup BEFORE delete (non-overwrite verified)
+        # 2) Consistent copy before delete. The product UI does not expose backup or restore.
         backup_file = tmp_path / "pre-delete-backup.sqlite3"
-        b_res = client.post("/api/v1/maintenance/backup", json={"destination": str(backup_file)}, headers=headers)
-        assert b_res.status_code == 200 and backup_file.is_file()
-        assert client.post("/api/v1/maintenance/backup", json={"destination": str(backup_file)}, headers=headers).status_code == 409
-
-        # 3) Inspect & stage restore request
-        insp = client.post("/api/v1/maintenance/restore/inspect", json={"candidate_path": str(backup_file)}, headers=headers)
-        assert insp.status_code == 200 and insp.json()["valid"] is True and insp.json()["sessions"] == 1
-        assert client.post("/api/v1/maintenance/restore/stage", json={"candidate_path": str(backup_file)}, headers=headers).status_code == 200
+        backup_database(db_path, backup_file)
+        assert backup_file.is_file()
+        with pytest.raises(FileExistsError):
+            backup_database(db_path, backup_file)
+        insp = inspect_restore_candidate(backup_file)
+        assert insp["valid"] is True and insp["sessions"] == 1
+        assert client.post("/api/v1/maintenance/backup", json={"destination": str(tmp_path / "nope.sqlite3")}, headers=headers).status_code == 405
 
         # 4) Delete archive -> removes all 4 managed files + DB rows + records in preservation store
         del_res = client.delete(f"/api/v1/sessions/{sid}", headers=headers)

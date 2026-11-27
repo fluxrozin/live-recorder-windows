@@ -885,7 +885,7 @@
     });
   }
 
-  // ---------- M6 保守操作（ストレージ照合・DBバックアップ・停止中復元・アーカイブ削除） ----------
+  // ---------- M6 保守操作（ストレージ照合・アーカイブ削除） ----------
   const recStart = $("#reconcile-start");
   if (recStart) {
     recStart.addEventListener("click", async () => {
@@ -902,58 +902,6 @@
       const result = await api("POST", "/api/v1/storage/reconcile/cancel");
       if (result.ok) toast("ストレージ照合の取消を受け付けました");
       else toast(errorText(result), true);
-    });
-  }
-  const backupForm = $("#backup-form");
-  if (backupForm) {
-    backupForm.addEventListener("submit", async (event) => {
-      event.preventDefault();
-      const err = $("#backup-err"); err.textContent = "";
-      const btn = $("#backup-submit"); btn.disabled = true;
-      try {
-        const result = await api("POST", "/api/v1/maintenance/backup", { destination: $("#backup-dest").value });
-        if (result.ok) toast(`DBバックアップを作成しました（${result.json.size_bytes} bytes）`);
-        else err.textContent = errorText(result);
-      } finally { btn.disabled = false; }
-    });
-  }
-  const restoreInspect = $("#restore-inspect");
-  const restoreForm = $("#restore-form");
-  if (restoreInspect && restoreForm) {
-    restoreInspect.addEventListener("click", async () => {
-      const err = $("#restore-err"); err.textContent = "";
-      const info = $("#restore-info"); info.textContent = "";
-      $("#restore-stage").disabled = true;
-      const result = await api("POST", "/api/v1/maintenance/restore/inspect", { candidate_path: $("#restore-cand").value });
-      if (result.ok) {
-        info.textContent = `検査OK：セッション ${result.json.sessions}件 · 配信者 ${result.json.streamers}件 · スキーマ版 ${result.json.schema_revision}`;
-        $("#restore-stage").disabled = false;
-      } else { err.textContent = errorText(result); }
-    });
-    restoreForm.addEventListener("submit", async (event) => {
-      event.preventDefault();
-      const err = $("#restore-err"); err.textContent = "";
-      const btn = $("#restore-stage"); btn.disabled = true;
-      try {
-        const result = await api("POST", "/api/v1/maintenance/restore/stage", { candidate_path: $("#restore-cand").value });
-        if (result.ok) { $("#restore-info").textContent = result.json.next_step; toast("停止中復元を予約しました"); }
-        else err.textContent = errorText(result);
-      } finally { btn.disabled = false; }
-    });
-  }
-  const restartStage = $("#restart-stage");
-  if (restartStage) {
-    restartStage.addEventListener("click", async () => {
-      restartStage.disabled = true;
-      const result = await api("POST", "/api/v1/maintenance/restart/stage");
-      restartStage.disabled = false;
-      if (result.ok) {
-        const info = $("#restart-info");
-        if (info) info.textContent = result.json.next_step;
-        toast("バックエンド再起動を予約しました");
-      } else {
-        toast(errorText(result), true);
-      }
     });
   }
   const archDelForm = $("#archive-del-form");
