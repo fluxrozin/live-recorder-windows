@@ -10,14 +10,14 @@
 ## 採用UIの実装（C2、実装参照先）
 
 - トークン正本：`src/live_recorder_windows/webui/static/css/tokens.css`（色・文字階層・余白・角丸・寸法）。値は本書へ転記しない。共通部品CSSは同 `app.css`。
-- 共通シェル：`webui/templates/base.html`（左サイドバー224px＋トップバー52px＋主領域最大1320px。ロゴ2モード、favicon5状態、表示一時停止／再開、表示時点）。画面は `{% extends "base.html" %}` ＋ `{% import "_ui.html" as ui %}`。
+- 共通シェル：`webui/templates/base.html`（左サイドバー224px＋トップバー52px＋主領域最大1320px。ロゴ2モード、favicon6状態、表示一時停止／再開、表示時点）。画面は `{% extends "base.html" %}` ＋ `{% import "_ui.html" as ui %}`。
 - 共通部品：`_ui.html`（バッジ・アバター・ページャ・未接続表示、録画とコメント収集は独立バッジ）、`app.css` のボタン・入力・トグル・パネル・表・測定値・ダイアログ・設定行・保存バー。
 - 更新・操作：`webui/static/js/app.js`。領域は `data-region` / `data-src` / `data-on` で登録し、SSE（`/api/v1/events` 1タブ1接続）→ dirty集合 → single-flight部分取得。操作中（ダイアログ・入力フォーカス・テキスト選択）は該当領域を延期、旧応答は世代で破棄、失敗時は前回表示と最終成功時刻を保持。表示停止中は更新・パルス・経過時間描画を止め、再開時に再同期。
 - 部分更新エンドポイント：`/partials/dashboard/{kpi,sessions,side,history}`、`/partials/recordings`（HTML断片）。業務処理は `recorder.py` の共通サービスを呼ぶ。
 - ロゴ・favicon：`webui/static/icons/*.svg`（共通意匠・意味色はUI§17.2、手書きの原本）。生成スクリプトとPNG／ICO一式はM6までの残件。
 - 比較案C2からの適応：測定値帯・稼働中セッション表・右列（保存容量・システム／外部）は踏襲。配信状態の独立バッジは配信者監視（M4）の接続まで表示せず、録画とコメント収集の2状態のみ。外部利用枠％の仮表示は設けず、認証情報の設定有無だけを表示。
 - 画面の実接続（M6・M7完了）：全8主要画面（`/` `/streamers` `/recordings` `/comments` `/speech` `/system` `/logs` `/settings`）および下位ビュー（`/recordings/{session_id}` `/speech/cues`）の日常利用経路と M6 保守操作（アーカイブ削除・ストレージ照合・DB バックアップ・停止中復元予約・診断要約・トレイ登録状態）を実データ・実操作へ接続済み。
-- アイコン共通資産（M6完了）：`assets/icons/palette.json` と `scripts/generate_icons.py` から全Web SVG（8種）・高DPI PNG（12サイズ×7＝84枚）・マルチサイズICO（11サイズ×6種）を再現可能に生成・同期し、`windows/client/resources.qrc` と `app.rc` へ収録済み。
+- アイコン共通資産（M6完了）：`assets/icons/palette.json` と `scripts/generate_icons.py` から全Web SVG（9種）・高DPI PNG（12サイズ×8＝96枚）・マルチサイズICO（11サイズ×7種）を再現可能に生成・同期し、`windows/client/resources.qrc` と `app.rc` へ収録済み。
 - M5/M6共通拡張：`tokens.css`（`--lr-idle` を `#525D6E` へ調整しWCAG AAコントラスト確保）、`app.css`（`.drag-handle`・`.reorder-selected`・`.order-mode`・無効トグル・`.log-msg`）、`app.js`（配信者CRUD・監視OFF時録画disabled連動・共通並べ替え状態コントローラー drag/keyboard/pointer・字幕再生成・モデル取得・TOMLパスコピー・M6保守操作）。
 
 ### M7 独立レビュー指摘修正後の実画面確認結果（2026-11-27、実Microsoft Edge、専用対象）
@@ -27,7 +27,7 @@
 | 厳格CSP・コンソール | `_streamers_table.html`・`_speech_table.html`・`recording_detail.html` のインライン `style` を `.actions-end` へ置換し、全10画面＋ローカル Swagger UI `/docs` で製品由来の CSP 違反 0 件・JSコンソールエラー 0 件・外部リクエスト 0 件（`/redoc` は 404）を確認 |
 | axe-core 4.14.1 | `wcag2a/2aa/21a/21aa/22aa` を全10画面（`/`・`/streamers`・`/recordings`・`/recordings/{id}`・`/comments`・`/speech`・`/speech/cues`・`/system`・`/logs`・`/settings`）で再実行。全10画面で違反 0 件 |
 | 幅（狭幅・拡大相当） | `1440 / 1024 / 853 / 683 / 512 / 320px` の全6幅×10画面（60計測）すべて横あふれ 0px |
-| 追加UI実操作・favicon | `/system` の既存ルート保護確認フォーム（`#protection-form` → `PUT /api/v1/settings/protection` 200）・再起動予約ボタン（`#restart-stage`）、`/settings` の自動削除範囲拡大確認ダイアログ（`#retention-confirm-dialog` → 保存 200）、5状態 favicon 切替（`favicon-monitoring.svg` 等）を実Edgeで確認 |
+| 追加UI実操作・favicon | `/system` の既存ルート保護確認フォーム（`#protection-form` → `PUT /api/v1/settings/protection` 200）・再起動予約ボタン（`#restart-stage`）、`/settings` の自動削除範囲拡大確認ダイアログ（`#retention-confirm-dialog` → 保存 200）、6状態 favicon 切替（`favicon-monitoring.svg` 等）を実Edgeで確認 |
 | 未検証（外部保留） | Windows Narrator 実音声読上げ（音声観測不可のため外部保留継続）、実機OS拡大率、実配信・実GPU・実モデル取得・実サインイン時の通知領域表示 |
 
 ### M5/M6/M7 実画面の最終確認結果（2026-11-27、実Microsoft Edge、専用対象・ローカル合成媒体）

@@ -365,7 +365,7 @@
 | 17.1   | 17.1 メニューと操作                                  | [tray-spec.md](tray-spec.md#u-17-1)                       |
 | 17.2   | 17.2 状態アイコンと視認性（Web共通資産を含む）       | [tray-spec.md](tray-spec.md#u-17-2)                       |
 | 17.2.1 | 17.2.1 共通意匠と表示場所                            | [tray-spec.md](tray-spec.md#u-17-2-1)                     |
-| 17.2.2 | 17.2.2 円形5状態・優先順位                           | [tray-spec.md](tray-spec.md#u-17-2-2)                     |
+| 17.2.2 | 17.2.2 円形6状態・優先順位                           | [tray-spec.md](tray-spec.md#u-17-2-2)                     |
 | 17.2.3 | 17.2.3 高DPI・生成資産と配布                         | [tray-spec.md](tray-spec.md#u-17-2-3)                     |
 | 17.3   | 17.3 代表受け入れ                                    | [tray-spec.md](tray-spec.md#u-17-3)                       |
 

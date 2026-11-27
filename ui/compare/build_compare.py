@@ -118,6 +118,7 @@ CIRC = {
     "monitoring": ("#1D4ED8", "#60A5FA", "#DBEAFE", "待機・監視"),
     "recording": ("#B91C1C", "#F87171", "#FEE2E2", "録画中"),
     "stopped": ("#525252", "#A3A3A3", "#E5E5E5", "停止済み"),
+    "transition": ("#B45309", "#FBBF24", "#FEF3C7", "移行中"),
     "processing": ("#6D28D9", "#A78BFA", "#EDE9FE", "処理中"),
     "error": ("#525252", "#A3A3A3", "#E5E5E5", "異常・状態不明"),
 }
@@ -693,8 +694,8 @@ def icon_section():
     return (f'<section id="icons" class="sec2"><h2>共通アイコン見本（UI§17.2・全案共通）</h2>'
             '<p class="note">外形・状態数・意味色は全案共通で、寸法・配置・角丸は案ごとに調整できます。本見本は比較用の最小版で、正式PNG/ICO一式は採用後に生成します。</p>'
             f'<div class="icg"><div><h3>タイトル横ロゴ（角丸四角形・2モード）</h3><div class="figs">{logos}</div></div>'
-            f'<div><h3>円形5状態（トレイ／favicon 共通原本・静止）</h3><div class="figs">{circs}</div></div></div>'
-            f'<h3>16 / 20 / 24 / 32px の明暗背景表示（左から円形5状態・青・赤。赤ロゴはパルス）</h3><div class="szrow">{sizes}</div></section>')
+            f'<div><h3>円形6状態（トレイ／favicon 共通原本・静止）</h3><div class="figs">{circs}</div></div></div>'
+            f'<h3>16 / 20 / 24 / 32px の明暗背景表示（左から円形6状態・青・赤。赤ロゴはパルス）</h3><div class="szrow">{sizes}</div></section>')
 
 
 # ---------------------------------------------------------------- ページ

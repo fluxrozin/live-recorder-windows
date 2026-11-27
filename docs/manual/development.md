@@ -13,7 +13,7 @@ uv lock --check --offline
 
 ## 2. 共通アイコン資産の再生成・検証
 
-共通パレット（`assets/icons/palette.json`）から Web SVG（8 種）・高 DPI PNG（12 サイズ×7 種＝84 枚）・マルチサイズ ICO（11 サイズ×6 種）を標準ライブラリのみで生成・検証します。
+共通パレット（`assets/icons/palette.json`）から Web SVG（9 種）・高 DPI PNG（12 サイズ×8 種＝96 枚）・マルチサイズ ICO（11 サイズ×7 種）を標準ライブラリのみで生成・検証します。
 
 ```powershell
 uv run --locked python scripts/generate_icons.py
@@ -26,7 +26,7 @@ uv run --locked python scripts/generate_icons.py --check-only
 .\windows\client\build.ps1
 # 既定出力先: windows\client\build\run\LiveRecorder.exe（windeployqt 配置済み）
 
-# 非破壊の自己疎通（5状態ICO読込・CLI status 応答確認・tray.log 非書込）
+# 非破壊の自己疎通（6状態ICO読込・CLI status 応答確認・tray.log 非書込）
 .\windows\client\build\run\LiveRecorder.exe --project-root (Get-Location).Path --self-test
 # 通常実行時は <state_dir>\logs\tray.log（1 MiB ローテーション）へ出力し、--cli <path> またはビルド元 .venv の live-recorder.exe を使用
 ```

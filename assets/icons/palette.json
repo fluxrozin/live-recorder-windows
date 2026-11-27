@@ -16,6 +16,7 @@
     "monitoring": { "base": "#1D4ED8", "ring": "#60A5FA", "dot": "#DBEAFE", "error_x": null },
     "recording":  { "base": "#B91C1C", "ring": "#F87171", "dot": "#FEE2E2", "error_x": null },
     "stopped":    { "base": "#525252", "ring": "#A3A3A3", "dot": "#E5E5E5", "error_x": null },
+    "transition": { "base": "#B45309", "ring": "#FBBF24", "dot": "#FEF3C7", "error_x": null },
     "processing": { "base": "#6D28D9", "ring": "#A78BFA", "dot": "#EDE9FE", "error_x": null },
     "error":      { "base": "#525252", "ring": "#A3A3A3", "dot": "#E5E5E5", "error_x": "#EF2020" }
   },

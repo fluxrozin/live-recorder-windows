@@ -191,7 +191,7 @@ def generate_all() -> dict:
 
     counts = {"svg": 0, "png": 0, "ico": 0}
 
-    # 1) 5 circular states (favicon + Qt tray)
+    # 1) 6 circular states (favicon + Qt tray)
     for name, spec in palette["states"].items():
         svg_text = _svg_circle(spec, geom)
         (svg_dir / f"state-{name}.svg").write_text(svg_text, encoding="utf-8")

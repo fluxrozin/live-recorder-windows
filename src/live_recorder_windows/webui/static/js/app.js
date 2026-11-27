@@ -66,7 +66,7 @@
   }
   if (pauseButton) pauseButton.addEventListener("click", () => setPaused(!state.paused));
 
-  // ---------- 録画状態（ロゴ・favicon 5状態・上部バッジ） ----------
+  // ---------- 録画状態（ロゴ・favicon 6状態・上部バッジ） ----------
   const brand = $("#brand-logo");
   const favicon = $("#favicon");
   function updateBrand(count, iconOverride) {
@@ -77,7 +77,7 @@
     let icon = iconOverride;
     if (!icon) {
       if (staleError || count === null) icon = "error";
-      else if (state.stopping) icon = "stopped";
+      else if (state.stopping) icon = "transition";
       else if (count) icon = "recording";
       else if (state.processing) icon = "processing";
       else icon = "monitoring";

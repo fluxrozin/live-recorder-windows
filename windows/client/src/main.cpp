@@ -138,6 +138,7 @@ public:
         icons_["monitoring"] = QIcon(":/icons/monitoring.ico");
         icons_["recording"] = QIcon(":/icons/recording.ico");
         icons_["stopped"] = QIcon(":/icons/stopped.ico");
+        icons_["transition"] = QIcon(":/icons/transition.ico");
         icons_["processing"] = QIcon(":/icons/processing.ico");
         icons_["error"] = QIcon(":/icons/error.ico");
 
@@ -171,7 +172,7 @@ public:
         connect(menu_, &QMenu::aboutToShow, this, &TrayController::refreshAutoStartCheck);
 
         tray_.setContextMenu(menu_);
-        tray_.setIcon(icons_["processing"]);
+        tray_.setIcon(icons_["transition"]);
         tray_.setToolTip(QStringLiteral("LiveRecorder — 起動状態を確認中"));
         connect(&tray_, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
             if (reason == QSystemTrayIcon::DoubleClick)
@@ -275,7 +276,7 @@ private:
         actRecovery_->setVisible(showRecovery);
         const bool busy = operationInFlight_;
         actStart_->setEnabled(!busy && (stateKey == "stopped" || stateKey == "error"));
-        actStop_->setEnabled(!busy && (stateKey == "monitoring" || stateKey == "recording" || stateKey == "processing"));
+        actStop_->setEnabled(!busy && (stateKey == "monitoring" || stateKey == "recording" || stateKey == "processing" || stateKey == "transition"));
         actRestart_->setEnabled(!busy && stateKey != "error");
         actOpenWeb_->setEnabled(!busy && !backendUrl_.isEmpty() && stateKey != "stopped" && stateKey != "error");
         actStopQuit_->setEnabled(!busy);
@@ -398,7 +399,8 @@ private:
             const QString maintKind = st.value("maintenance_kind").toString();
             if (selfTest_) {
                 const bool iconsOk = !icons_["monitoring"].isNull() && !icons_["recording"].isNull()
-                    && !icons_["stopped"].isNull() && !icons_["processing"].isNull() && !icons_["error"].isNull();
+                    && !icons_["stopped"].isNull() && !icons_["transition"].isNull()
+                    && !icons_["processing"].isNull() && !icons_["error"].isNull();
                 QTextStream(stdout) << QJsonDocument(QJsonObject{
                     {"self_test", true}, {"icons_loaded", iconsOk}, {"config_loaded", configLoaded_},
                     {"backend_state", state}, {"cli_code", code}, {"timed_out", timedOut}
@@ -440,7 +442,7 @@ private:
             if (state == "starting" || state == "stopping") {
                 initialLaunch_ = false;
                 pollTimer_.stop();
-                setVisualState("processing",
+                setVisualState("transition",
                     state == "starting" ? QStringLiteral("LiveRecorder — 起動中") : QStringLiteral("LiveRecorder — 停止処理中"),
                     maintPending);
                 QTimer::singleShot(1000, this, [this, gen] {
@@ -537,7 +539,7 @@ private:
             manualStopExpected_ = false;
         operationInFlight_ = true;
         const quint64 gen = ++generation_;
-        setVisualState("processing", QStringLiteral("LiveRecorder — 起動中"));
+        setVisualState("transition", QStringLiteral("LiveRecorder — 起動中"));
         QStringList args = {"--project-root", projectRoot_, "start"};
         if (autoRestart)
             args.append("--auto-restart");
@@ -605,7 +607,7 @@ private:
         manualStopExpected_ = true;
         operationInFlight_ = true;
         pollTimer_.stop();
-        setVisualState("processing", restartAfter ? QStringLiteral("LiveRecorder — 再起動中") : QStringLiteral("LiveRecorder — 停止処理中"));
+        setVisualState("transition", restartAfter ? QStringLiteral("LiveRecorder — 再起動中") : QStringLiteral("LiveRecorder — 停止処理中"));
         runCli({"stop"}, shutdownTimeoutMs_, [this, restartAfter, quitAfter](int code, const QByteArray &, const QByteArray &err, bool timedOut) {
             operationInFlight_ = false;
             if (code != 0 || timedOut) {
@@ -639,7 +641,7 @@ private:
         }
         const int sec = restartDelaysSec_[retryIndex_++];
         logLine(QStringLiteral("scheduling restart attempt=%1 delay=%2s").arg(retryIndex_).arg(sec));
-        setVisualState("processing", QStringLiteral("LiveRecorder — %1秒後に再起動を再試行").arg(sec));
+        setVisualState("transition", QStringLiteral("LiveRecorder — %1秒後に再起動を再試行").arg(sec));
         retryTimer_.start(sec * 1000);
     }
 
