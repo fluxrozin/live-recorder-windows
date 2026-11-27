@@ -19,7 +19,7 @@ from .external import Budget, ExternalHeld
 from .files import checked_local_path, overlaps
 from .media import TWITCASTING_QUALITY
 from .retry_budget import record_gap
-from .runtime import Target, exclusive, read_json
+from .runtime import Target, exclusive, integrate_shared_control, read_json
 from .streamers import StreamerError, validate_account
 
 API_LIMIT = 60
@@ -392,7 +392,7 @@ def run_anonymous_ws_helper(
 def _budget_dir(target: Target) -> Path:
     if target.dedicated:
         return checked_local_path(target.control)
-    shared = checked_local_path(configured_path(os.environ["LOCALAPPDATA"]) / "live-recorder-windows-shared")
+    shared = integrate_shared_control(checked_local_path(configured_path(os.environ["LOCALAPPDATA"])))
     if not shared.is_dir() or overlaps(target.root, shared) or not shared.joinpath("owner.json").is_file():
         raise ExternalHeld("固定共通領域の所有を確認できません")
     return shared
@@ -503,7 +503,7 @@ def probe_live(target: Target, grant: LiveGrant) -> tuple[str, Path | None]:
         secret = os.environ.get(settings["credentials"]["twitcasting_client_secret_env"])
         if not client_id or not secret:
             raise ExternalHeld("許可対象の専用Basic認証が必要です")
-        shared = checked_local_path(configured_path(os.environ["LOCALAPPDATA"]) / "live-recorder-windows-shared")
+        shared = integrate_shared_control(checked_local_path(configured_path(os.environ["LOCALAPPDATA"])))
         if not shared.is_dir() or overlaps(target.root, shared):
             raise ExternalHeld("Windowsユーザーの固定共通領域を確認できません")
         if not shared.joinpath("owner.json").is_file():

@@ -75,6 +75,7 @@ Windows 11 x64 向けの個人用アプリです。TikTok LIVE とツイキャ�
 | 運用設定 | `%LOCALAPPDATA%\live-recorder-windows\config.toml` |
 | データベースとモデル | `%LOCALAPPDATA%\live-recorder-windows\data` |
 | ログと実行時の状態 | `%LOCALAPPDATA%\live-recorder-windows\state` |
+| 所有、復旧用設定、外部APIの消費記録 | `%LOCALAPPDATA%\live-recorder-windows\control` |
 
 リポジトリ直下の `config.toml` は配布用の初期値です。アプリはここへ書き込みません。初回起動時に、未作成のときだけ上記の運用設定へコピーします。以後の変更は運用設定側だけに残ります。
 

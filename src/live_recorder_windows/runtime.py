@@ -153,9 +153,9 @@ class Target:
             return cls(root, dedicated / "config.toml", dedicated, True)
         if ".local-checks" in (part.casefold() for part in root.parts):
             raise ValueError("専用対象には準備済みの所有記録が必要です")
-        local = configured_path(os.environ["LOCALAPPDATA"])
-        return cls(root, local / "live-recorder-windows/config.toml",
-                   local / "live-recorder-windows-shared", False)
+        local = checked_local_path(configured_path(os.environ["LOCALAPPDATA"]))
+        app = local / "live-recorder-windows"
+        return cls(root, app / "config.toml", integrate_shared_control(local), False)
 
     @property
     def owner_file(self):
@@ -240,8 +240,8 @@ class Target:
         data, state, _ = self.directories(defaults)
         if data.exists() or state.exists():
             raise ValueError("新規対象に既存データがあります")
-        self.control.mkdir()
         self.config.parent.mkdir()
+        self.control.mkdir()
         write_new(self.owner_file, json_bytes({"project_root": str(self.root)}))
         write_new(self.config, raw)
 
@@ -261,6 +261,37 @@ class Target:
             return not any(overlaps(recording, checked_local_path(path)) for path in protected)
         except (OSError, ValueError):
             return False
+
+
+def integrate_shared_control(local: Path) -> Path:
+    """Move a legacy sibling shared directory into the single app directory once."""
+    local = checked_local_path(local)
+    app = local / "live-recorder-windows"
+    control = app / "control"
+    legacy = local / "live-recorder-windows-shared"
+    if not legacy.exists():
+        return control
+    legacy = checked_local_path(legacy)
+    if not legacy.is_dir():
+        raise ValueError("旧い共有領域の実体を確認できません")
+    legacy_entries = list(legacy.iterdir())
+    if control.exists():
+        control = checked_local_path(control)
+        if not control.is_dir():
+            raise ValueError("統合先の実体を確認できません")
+        if legacy_entries and any(control.iterdir()):
+            raise ValueError("旧い共有領域と統合先が両方あるため起動を保留します")
+        for entry in legacy_entries:
+            entry.rename(control / entry.name)
+        legacy.rmdir()
+        return control
+    app.mkdir(exist_ok=True)
+    try:
+        legacy.rename(control)
+    except OSError:
+        # The running instance still has this directory open. Keep using it so stop and status work.
+        return legacy
+    return checked_local_path(control)
 
 
 def prepare_dedicated(source: Path, root: Path, port: int) -> None:
@@ -408,9 +439,19 @@ def _read_owned_busy_endpoint(target: Target) -> dict | None:
     return endpoint
 
 
+def _adopt_legacy_after_stop(target: Target) -> None:
+    if target.dedicated or target.control.name.casefold() != "live-recorder-windows-shared":
+        return
+    try:
+        integrate_shared_control(target.control.parent)
+    except (OSError, ValueError):
+        return
+
+
 def stop(target: Target) -> dict:
     body, endpoint = status(target)
     if body["state"] == "stopped":
+        _adopt_legacy_after_stop(target)
         return body
     if endpoint is None:
         endpoint = _read_owned_busy_endpoint(target)
@@ -432,6 +473,7 @@ def stop(target: Target) -> dict:
     while time.monotonic() < deadline:
         stopped, current = status(target)
         if stopped["state"] == "stopped":
+            _adopt_legacy_after_stop(target)
             return stopped
         if current and current["instance_id"] != endpoint["instance_id"]:
             break
