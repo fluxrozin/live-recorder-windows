@@ -236,11 +236,9 @@ def test_r05_r06_r07_r08_r09_web_contracts_retention_restore_and_tz_dates(tmp_pa
             assert res.status_code == 200, path
             assert "style=" not in res.text, f"inline style found in {path}"
 
-        # R-05: Protection confirmation GUI & restart staging exist and work.
+        # Restart staging remains on the system page.
         sys_html = client.get("/system").text
-        assert 'id="protection-form"' in sys_html and 'id="restart-stage"' in sys_html
-        prot_res = client.put("/api/v1/settings/protection", json={"existing_recording_roots": [], "existing_roots_confirmed": True}, headers=headers)
-        assert prot_res.status_code == 200 and prot_res.json()["existing_roots_confirmed"] is True
+        assert 'id="protection-form"' not in sys_html and 'id="restart-stage"' in sys_html
         rst_res = client.post("/api/v1/maintenance/restart/stage", headers=headers)
         assert rst_res.status_code == 200 and rst_res.json()["kind"] == "restart"
         assert status(target)[0]["maintenance_pending"] is True

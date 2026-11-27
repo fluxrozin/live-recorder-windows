@@ -496,7 +496,7 @@ def probe_live(target: Target, grant: LiveGrant) -> tuple[str, Path | None]:
         _, settings = target.load()
         data, _, recording = target.directories(settings)
         if target.endpoint.exists() or target.stop_file.exists() or not target.media_ready(settings, recording):
-            raise ExternalHeld("停止確認、録画先分離、保護条件が必要です")
+            raise ExternalHeld("停止確認と録画先の分離が必要です")
         if read_json(data / ".live-recorder-owner.json") != {"project_root": str(target.root), "path": str(data)}:
             raise ExternalHeld("専用DBの所有を確認できません")
         client_id = os.environ.get(settings["credentials"]["twitcasting_client_id_env"])

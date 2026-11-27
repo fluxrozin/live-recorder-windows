@@ -19,17 +19,6 @@
         <button type="button" class="btn btn-sm" id="reconcile-cancel">照合を取消</button>
       </div>
     </section>
-    <section class="panel" aria-labelledby="protection-title">
-      <div class="panel-head"><h2 id="protection-title">保護対象ルート確認（初回・保存先変更時）</h2>{% if existing_roots_confirmed %}{{ ui.badge("live", "確認済み") }}{% else %}{{ ui.badge("warn", "未確認") }}{% endif %}</div>
-      <p class="sub">他アプリ・別インスタンスの録画先と重複しないことを確認します。保護対象がない場合も空欄のまま確認チェックを保存してください。</p>
-      <form id="protection-form" class="stack tight-top" novalidate>
-        <div class="field"><label for="prot-roots">保護対象の既存録画ルート（1行1パス・Windowsローカル絶対パス、任意）</label>
-          <textarea class="input textarea-roots" id="prot-roots" spellcheck="false" placeholder="例: E:\OtherRecorder">{{ existing_roots }}</textarea></div>
-        <label class="toggle"><input type="checkbox" id="prot-confirmed"{{ ' checked' if existing_roots_confirmed }}><span class="track" aria-hidden="true"></span><span>既存ルートとの重複がないことを確認済み（録画を有効化）</span></label>
-        <div class="field-error" id="prot-err" role="alert"></div>
-        <div class="actions"><button type="submit" class="btn btn-sm btn-primary" id="prot-submit">保護確認を保存</button></div>
-      </form>
-    </section>
     <section class="panel" aria-labelledby="maint-title">
       <div class="panel-head"><h2 id="maint-title">DBバックアップ・停止中復元・再起動</h2></div>
       <p class="sub">バックアップには過去のコメント本文や投稿者情報が含まれます。既存ファイルへは上書きしません。復元・再起動は所有確認済み保守要求としてトレイへ引き渡します。</p>

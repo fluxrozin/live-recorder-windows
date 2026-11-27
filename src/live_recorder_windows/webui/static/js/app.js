@@ -941,24 +941,6 @@
       } finally { btn.disabled = false; }
     });
   }
-  const protForm = $("#protection-form");
-  if (protForm) {
-    protForm.addEventListener("submit", async (event) => {
-      event.preventDefault();
-      const err = $("#prot-err"); err.textContent = "";
-      const btn = $("#prot-submit"); btn.disabled = true;
-      try {
-        const roots = $("#prot-roots").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-        const confirmed = $("#prot-confirmed").checked;
-        const result = await api("PUT", "/api/v1/settings/protection", {
-          existing_recording_roots: roots,
-          existing_roots_confirmed: confirmed,
-        });
-        if (result.ok) { toast("保護対象ルートの確認を保存しました"); setTimeout(() => location.reload(), 400); }
-        else err.textContent = errorText(result);
-      } finally { btn.disabled = false; }
-    });
-  }
   const restartStage = $("#restart-stage");
   if (restartStage) {
     restartStage.addEventListener("click", async () => {

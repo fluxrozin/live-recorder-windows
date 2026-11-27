@@ -168,7 +168,7 @@ class Recorder:
         if self.settings["runtime"]["disable_scheduler"]:
             return False, "保守モード（disable_scheduler）のため新規開始を抑止しています"
         if not self.ready_media:
-            return False, "録画先の保護条件が未確認のため録画を開始できません"
+            return False, "保存先が使えないため録画を開始できません"
         return True, ""
 
     def find_active_for_account(self, platform: str, account: str) -> Active | None:

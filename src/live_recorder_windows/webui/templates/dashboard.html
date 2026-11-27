@@ -8,7 +8,7 @@
     <a class="btn" href="/streamers">配信者を追加・管理</a>
   </div>
 </div>
-{% if not available %}<div class="notice" id="instant-note" role="status">{{ reason }} <a href="/system#protection-title">システム状態で確認する</a></div>{% endif %}
+{% if not available %}<div class="notice" id="instant-note" role="status">{{ reason }} <a href="/system">システム状態で確認する</a></div>{% endif %}
 <div data-region="kpi" data-src="/partials/dashboard/kpi" data-on="sessions dashboard metrics">{% include "_dash_kpi.html" %}</div>
 <div class="layout-main">
   <div class="stack">

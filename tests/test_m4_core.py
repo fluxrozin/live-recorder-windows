@@ -447,7 +447,6 @@ def test_tiktok_disconnect_loop_prevention_diagnostics_and_headers(tmp_path):
     engine = open_database(tmp_path / "loop.sqlite3", 5000)
     try:
         _, settings = read_toml(Path("config.toml"))
-        settings["paths"]["existing_roots_confirmed"] = True
         settings["comments"]["collection"]["late_receive_wait_seconds"] = 5
         s = create_streamer(engine, platform="tiktok", identifier="loop_user")
         bcast = Broadcast("tiktok", "loop_user", "stream-loop-1", "title", room_id="room-1", streamer_id=s["id"])

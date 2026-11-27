@@ -46,7 +46,6 @@ MUTATIONS = [
     ("POST", re.compile(r"/api/v1/maintenance/restore/inspect")),
     ("POST", re.compile(r"/api/v1/maintenance/restore/stage")),
     ("POST", re.compile(r"/api/v1/maintenance/restart/stage")),
-    ("PUT", re.compile(r"/api/v1/settings/protection")),
     ("POST", re.compile(r"/api/v1/streamers")),
     ("PATCH", re.compile(r"/api/v1/streamers/[1-9][0-9]{0,9}")),
     ("DELETE", re.compile(r"/api/v1/streamers/[1-9][0-9]{0,9}")),

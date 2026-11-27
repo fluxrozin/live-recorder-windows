@@ -38,7 +38,6 @@ h1, h2, h3 { line-height: 1.3; margin: 0; }
 .page-head h1 { font-size: var(--lr-fs-page); font-weight: 650; }
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .actions-end { justify-content: flex-end; }
-.textarea-roots { width: 100%; min-height: 76px; font-family: var(--lr-font-mono); font-size: var(--lr-fs-aux); }
 .stale-banner { padding: 8px 14px; border-radius: var(--lr-r-lg); border: 1px solid color-mix(in srgb, var(--lr-warn) 32%, #fff); background: color-mix(in srgb, var(--lr-warn) 8%, #fff); font-weight: 600; }
 
 /* ---------- ボタン・入力 ---------- */

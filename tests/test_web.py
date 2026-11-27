@@ -376,10 +376,16 @@ def test_custom_order_mode_succeeds_on_legacy_config_toml(tmp_path):
         ))
     ) + "\n"
     legacy = legacy.replace("[web]\n", "[web]\nrefresh_fast_ms = 350\nrefresh_normal_ms = 1250\n")
+    legacy = legacy.replace(
+        "[paths]\n",
+        "[paths]\nexisting_recording_roots = []\nexisting_roots_confirmed = false\n",
+        1,
+    )
     target.config.write_text(legacy, encoding="utf-8")
 
     _, settings = target.load()
     assert {"refresh_fast_ms", "refresh_normal_ms"}.isdisjoint(settings["web"])
+    assert {"existing_recording_roots", "existing_roots_confirmed"}.isdisjoint(settings["paths"])
     assert target.config.read_text(encoding="utf-8") == legacy
     data, state, rec = target.directories(settings)
     data.mkdir(parents=True, exist_ok=True)
@@ -397,6 +403,10 @@ def test_custom_order_mode_succeeds_on_legacy_config_toml(tmp_path):
         _, saved = read_toml(target.config)
         assert saved["web"]["streamer_order_mode"] == "custom"
         assert {"refresh_fast_ms", "refresh_normal_ms"}.isdisjoint(saved["web"])
+        assert {"existing_recording_roots", "existing_roots_confirmed"}.isdisjoint(saved["paths"])
+        saved_text = target.config.read_text(encoding="utf-8")
+        assert "existing_recording_roots" not in saved_text
+        assert "existing_roots_confirmed" not in saved_text
         assert saved["monitoring"]["tiktok_min_gap_seconds"] == 3.0
         assert saved["monitoring"]["twitcasting_per_streamer_interval_seconds"] == 15
 

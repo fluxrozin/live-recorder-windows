@@ -4,7 +4,7 @@
   <dl class="kv">
     <div><dt>稼働時間</dt><dd class="num">{{ sys.uptime|hms }}</dd></div>
     <div><dt>診断総合状態 / コード版</dt><dd class="num">{{ diag.status }} · {{ diag.code_revision or "—" }}</dd></div>
-    <div><dt>録画先の保護確認</dt><dd>{% if sys.media_ready %}確認済み{% else %}{{ ui.badge("warn", "未確認（録画を開始できません）") }}{% endif %}</dd></div>
+    <div><dt>保存先</dt><dd>{% if sys.media_ready %}使用可{% else %}{{ ui.badge("warn", "未成立（録画を開始できません）") }}{% endif %}</dd></div>
     <div><dt>新規録画の開始</dt><dd>{% if sys.scheduler_disabled %}{{ ui.badge("warn", "保守モードで抑止中") }}{% else %}許可{% endif %}</dd></div>
     <div><dt>FFmpeg / ffprobe</dt><dd class="num">{% if sys.tools %}{{ sys.tools.release }}（HTTPS {{ "対応" if sys.tools.https else "非対応" }}）{% else %}{{ ui.badge("error", "確認不能") }} {{ sys.tools_error }}{% endif %}</dd></div>
     <div><dt>Streamlink</dt><dd class="num">{{ sys.streamlink }}</dd></div>

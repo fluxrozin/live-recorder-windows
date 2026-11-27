@@ -730,9 +730,9 @@ def diagnose(target: Target) -> tuple[dict, int]:
             else:
                 components["database"] = {"state": "uninitialized", "observed_at": observed}
             media_ok = target.media_ready(settings, rec_root)
-            components["media_root"] = {"state": "ok" if media_ok else "held", "confirmed": settings["paths"]["existing_roots_confirmed"], "observed_at": observed}
+            components["media_root"] = {"state": "ok" if media_ok else "held", "observed_at": observed}
             if not media_ok:
-                warnings.append({"code": "MEDIA_ROOT_HELD", "message": "録画先の保護確認または保存先が未成立です"})
+                warnings.append({"code": "MEDIA_ROOT_HELD", "message": "保存先が未成立です"})
             # トレイ診断（tray.log＋HKCU Run）
             tray_log = state_dir / "logs" / "tray.log"
             last_tray_line = None

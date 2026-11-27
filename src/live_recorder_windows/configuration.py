@@ -130,10 +130,6 @@ def validate(values: dict, defaults: dict) -> None:
         configured_path(paths[key])
     if paths["ffmpeg_bin"]:
         configured_path(paths["ffmpeg_bin"])
-    for path in paths["existing_recording_roots"]:
-        if type(path) is not str:
-            raise ValueError("paths.existing_recording_roots: expected paths")
-        configured_path(path)
     delays = values["tray"]["restart_delays_seconds"]
     if len(delays) > 30 or any(type(delay) is not int or not 1 <= delay <= 3600 for delay in delays):
         raise ValueError("tray.restart_delays_seconds: invalid bounded retry delays")
@@ -183,6 +179,11 @@ def normalize_operating_config(values: MutableMapping, defaults: dict) -> None:
         for key in ("refresh_fast_ms", "refresh_normal_ms"):
             if key not in defaults["web"]:
                 web.pop(key, None)
+    paths = values.get("paths")
+    if isinstance(paths, MutableMapping):
+        for key in ("existing_recording_roots", "existing_roots_confirmed"):
+            if key not in defaults.get("paths", {}):
+                paths.pop(key, None)
 
 
 def load_configuration(distribution: Path, operating: Path) -> tuple[bytes, dict]:

@@ -37,7 +37,6 @@ def test_streamlink_loopback_to_mp4_and_comment_srt(tmp_path):
         recordings = tmp_path / "recordings"
         recordings.mkdir()
         _, settings = read_toml(Path("config.toml"))
-        settings["paths"]["existing_roots_confirmed"] = True
         engine = open_database(tmp_path / "test.sqlite3", settings["database"]["busy_timeout_ms"])
 
         def collect(save, deadline, stop):

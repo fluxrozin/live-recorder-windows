@@ -28,7 +28,7 @@
 | 厳格CSP・コンソール | `_streamers_table.html`・`_speech_table.html`・`recording_detail.html` のインライン `style` を `.actions-end` へ置換し、全10画面＋ローカル Swagger UI `/docs` で製品由来の CSP 違反 0 件・JSコンソールエラー 0 件・外部リクエスト 0 件（`/redoc` は 404）を確認 |
 | axe-core 4.14.1 | `wcag2a/2aa/21a/21aa/22aa` を全10画面（`/`・`/streamers`・`/recordings`・`/recordings/{id}`・`/comments`・`/speech`・`/speech/cues`・`/system`・`/logs`・`/settings`）で再実行。全10画面で違反 0 件 |
 | 幅（狭幅・拡大相当） | `1440 / 1024 / 853 / 683 / 512 / 320px` の全6幅×10画面（60計測）すべて横あふれ 0px |
-| 追加UI実操作・favicon | `/system` の既存ルート保護確認フォーム（`#protection-form` → `PUT /api/v1/settings/protection` 200）・再起動予約ボタン（`#restart-stage`）、`/settings` の自動削除範囲拡大確認ダイアログ（`#retention-confirm-dialog` → 保存 200）、6状態 favicon 切替（`favicon-monitoring.svg` 等）を実Edgeで確認 |
+| 追加UI実操作・favicon | `/system` の再起動予約ボタン（`#restart-stage`）、`/settings` の自動削除範囲拡大確認ダイアログ（`#retention-confirm-dialog` → 保存 200）、6状態 favicon 切替（`favicon-monitoring.svg` 等）を実Edgeで確認 |
 | 未検証（外部保留） | Windows Narrator 実音声読上げ（音声観測不可のため外部保留継続）、実機OS拡大率、実配信・実GPU・実モデル取得・実サインイン時の通知領域表示 |
 
 ### M5/M6/M7 実画面の最終確認結果（2026-11-27、実Microsoft Edge、専用対象・ローカル合成媒体）

@@ -213,16 +213,6 @@ class Target:
         else:
             if any(overlaps(self.root, path) for path in (data, state, control)):
                 raise ValueError("通常運用の管理領域とプロジェクトが重複しています")
-        protected = tuple(configured_path(p) for p in paths["existing_recording_roots"])
-        for other in protected:
-            if any(overlaps(path, other) for path in (data, state, control)):
-                raise ValueError("管理領域が保護パスと重複しています")
-            try:
-                physical = other.resolve(strict=True)
-            except OSError:
-                continue
-            if any(overlaps(path, physical) for path in (data, state, control)):
-                raise ValueError("管理領域が別名の保護パスと重複しています")
         for path in (data, state, control):
             require_ntfs(path)
         return data, state, recording
@@ -247,15 +237,12 @@ class Target:
 
     def media_ready(self, settings: dict, recording: Path) -> bool:
         paths = settings["paths"]
-        if not paths["existing_roots_confirmed"]:
-            return False
         try:
             recording = checked_local_path(recording)
             if not recording.is_dir() or (self.dedicated and self.root not in recording.parents):
                 return False
             require_ntfs(recording)
             protected = [self.control, configured_path(paths["data_dir"]), configured_path(paths["state_dir"])]
-            protected.extend(configured_path(path) for path in paths["existing_recording_roots"])
             if not self.dedicated:
                 protected.extend((self.root, self.config.parent))
             return not any(overlaps(recording, checked_local_path(path)) for path in protected)
@@ -303,7 +290,6 @@ def prepare_dedicated(source: Path, root: Path, port: int) -> None:
     settings = tomlkit.parse(raw.decode("utf-8"))
     for key, directory in (("data_dir", "data"), ("state_dir", "state"), ("recording_root", "recordings")):
         settings["paths"][key] = str(root / directory)
-    settings["paths"]["existing_roots_confirmed"] = True
     settings["server"]["web_port"] = port
     settings["runtime"]["disable_scheduler"] = True
     validate(settings.unwrap(), defaults)

@@ -115,7 +115,6 @@ class Web:
         app.add_api_route("/api/v1/maintenance/restore/inspect", self.api_restore_inspect, methods=["POST"])
         app.add_api_route("/api/v1/maintenance/restore/stage", self.api_restore_stage, methods=["POST"])
         app.add_api_route("/api/v1/maintenance/restart/stage", self.api_restart_stage, methods=["POST"])
-        app.add_api_route("/api/v1/settings/protection", self.api_protection_confirm, methods=["PUT"])
         app.add_api_route("/api/v1/streamers", self.api_streamer_create, methods=["POST"], status_code=201)
         app.add_api_route("/api/v1/streamers/{streamer_id}", self.api_streamer_update, methods=["PATCH"])
         app.add_api_route("/api/v1/streamers/{streamer_id}", self.api_streamer_delete, methods=["DELETE"])
@@ -557,8 +556,6 @@ class Web:
             secrets=self.secret_states(ALL_LABELS),
             reconcile=self.service.reconciler.latest(),
             diag=diag_payload,
-            existing_roots="\n".join(self.settings["paths"]["existing_recording_roots"]),
-            existing_roots_confirmed=bool(self.settings["paths"]["existing_roots_confirmed"]),
             default_backup_path=str(self.service.target.control / f"backup-{datetime.now(UTC).strftime('%Y%m%d-%H%M%S')}.sqlite3"),
         )
 
@@ -994,27 +991,6 @@ class Web:
         )
         logger.info("restart request staged instance_id=%s", self.service.instance_id)
         return {**staged, "next_step": "トレイクライアントが稼働中であれば安全停止のうえ自動で再起動します。トレイ不在時はトレイを起動するかCLIで再起動してください。"}
-
-    async def api_protection_confirm(self, request: Request):
-        body = await self.read_json(request)
-        roots = body.get("existing_recording_roots")
-        confirmed = body.get("existing_roots_confirmed")
-        if not isinstance(roots, list) or not all(isinstance(r, str) for r in roots) or type(confirmed) is not bool:
-            raise Rejected(422, "保護対象パスの形式が不正です")
-        try:
-            def _apply(doc, _raw):
-                meta.assign(doc, "paths.existing_recording_roots", [r.strip() for r in roots if r.strip()])
-                meta.assign(doc, "paths.existing_roots_confirmed", confirmed)
-            merged = self._atomic_update_toml(_apply)
-        except ValueError as exc:
-            raise Rejected(422, str(exc)) from None
-        meta.assign(self.service.settings, "paths.existing_recording_roots", merged["paths"]["existing_recording_roots"])
-        meta.assign(self.service.settings, "paths.existing_roots_confirmed", merged["paths"]["existing_roots_confirmed"])
-        _, _, rec = self.service.target.directories(self.service.settings)
-        self.service.recording_ready = self.service.target.media_ready(self.service.settings, rec)
-        self.recorder.ready_media = self.service.recording_ready
-        self.service.events.notify("system", "dashboard", "settings")
-        return {"existing_roots_confirmed": confirmed, "media_ready": self.service.recording_ready}
 
     async def api_dashboard(self, request: Request):
         model = self.dashboard_model()

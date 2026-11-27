@@ -257,8 +257,8 @@ def run_capture(
         raise ValueError("不正な配信者識別子です")
     root = checked_local_path(root)
     require_ntfs(root)
-    if not root.is_dir() or not settings["paths"]["existing_roots_confirmed"] or duration <= 0:
-        raise ValueError("録画ルートの保護条件が未確認です")
+    if not root.is_dir() or duration <= 0:
+        raise ValueError("録画先が使えないか、録画時間が不正です")
     tools = MediaTools.resolve(settings["paths"]["ffmpeg_bin"])
     started = datetime.now(UTC)
     naming_dt = started

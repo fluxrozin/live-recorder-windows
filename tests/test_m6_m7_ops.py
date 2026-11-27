@@ -53,8 +53,9 @@ def test_distribution_config_99_keys_and_safe_defaults():
     _, dist = read_toml(Path("config.toml"))
     validate(dist, dist)
     flat = _flatten(dist)
-    assert len(flat) == 101, f"expected 101 keys, got {len(flat)}"
-    assert dist["paths"]["existing_roots_confirmed"] is False
+    assert len(flat) == 99, f"expected 99 keys, got {len(flat)}"
+    assert "existing_recording_roots" not in dist["paths"]
+    assert "existing_roots_confirmed" not in dist["paths"]
     assert dist["storage"]["auto_delete_enabled"] is False
     assert dist["monitoring"]["tiktok_monitor_rate"] == 5
     assert dist["monitoring"]["tiktok_min_gap_seconds"] == 3.0
