@@ -33,7 +33,7 @@ uv run --locked python scripts/generate_icons.py --check-only
 
 ## 4. ローカル自動テスト・静的検査・WCAG 検査
 
-通常 `pytest` は `pyproject.toml` により `live` / `hardware` マーカーを既定除外し、外部通信・通常データへのアクセスを拒否します。環境変数の書式見本はリポジトリ直下の `.env.example`（秘密の実値なし）を参照してください。
+通常 `pytest` は `pyproject.toml` により `live` / `hardware` マーカーを既定除外し、外部通信・通常データへのアクセスを拒否します。秘密の参照名は配布 `config.toml` の `[credentials]`、実値の保存は [設定の固定契約](../settings-spec.md#r-11-8-3) に従います。
 
 ```powershell
 uv run --locked pytest -n auto -m "not serial and not live and not hardware"

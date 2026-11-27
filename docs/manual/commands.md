@@ -8,19 +8,21 @@
 
 | コマンド | 用途・契約 |
 | --- | --- |
-| `live-recorder start [--auto-restart]` | 所有・排他・全 99 キー検証を行いバックエンドを起動（前面実行）。`--auto-restart` は正常停止意図・保守/復元マーカーがない場合のみ陳腐化 endpoint を清掃して再起動 |
+| `live-recorder start [--auto-restart]` | 所有・排他・全 101 キー検証を行いバックエンドを起動（前面実行）。`--auto-restart` は正常停止意図・保守/復元マーカーがない場合のみ陳腐化 endpoint を清掃して再起動 |
 | `live-recorder status [--json]` | 対象の状態（`running` / `stopped` / `uninitialized` / `unknown` / `conflict`）、`restart_allowed`、`maintenance_pending` 等を返す |
 | `live-recorder stop` | 稼働中の所有確認済みインスタンスへ安全停止を要求し収束を待機 |
 | `live-recorder restart` | 安全停止とロック解放を確認後に同一対象を前面起動（停止未確認は終了コード 1） |
 | `live-recorder url` | 稼働中の管理画面 URL（`http://127.0.0.1:<port>`）を出力 |
 | `live-recorder diagnose --json` | 読取専用診断 JSON を stdout へ出力（DB 作成・移行・設定初期化・外部通信を行わない） |
 | `live-recorder backup <DEST>` | 対象所有を確認のうえ SQLite Online Backup で一貫スナップショットを非上書き保存 |
-| `live-recorder config validate` | 運用 `config.toml` の全 99 キー構文・型・範囲・組合せを検証 |
-| `live-recorder config list` | 非秘密の全 99 キーを JSON で一覧出力 |
+| `live-recorder config validate` | 運用 `config.toml` の全 101 キー構文・型・範囲・組合せを検証 |
+| `live-recorder config list` | 非秘密の全 101 キーを JSON で一覧出力 |
 | `live-recorder config get <key>` | 指定キーの保存値を JSON で出力 |
 | `live-recorder config set <key> <value> [--confirm]` | 停止中のみ検証・原子保存（稼働中は拒否）。自動削除範囲拡大時は `--confirm` 必須 |
 | `live-recorder config show --effective --json` | Qt 用の非秘密保存値・実効値・再起動待ち・状態 JSON を出力 |
 | `live-recorder recovery inspect --json` | 通常設定ロード不能時の限定読取検査 |
+| `live-recorder recovery clear-stale --confirm [--expect-instance ID]` | ロック解放・所有・起動世代を確認して残存実行情報を整理 |
+| `live-recorder recovery stop-unresponsive --confirm [--expect-instance ID]` | 所有確認済みの無応答対象に停止を要求し、必要時のみ同じプロセスの終了を確認 |
 | `live-recorder recovery repair --source {last-good\|defaults} --confirm` | 停止・排他確認後に破損設定を安全修復 |
 | `live-recorder recovery restore <CANDIDATE> --confirm` | 停止中 DB 復元（予約候補の同一性照合・退避・DB 外マーカー・非復活照合・動画/字幕パス照合・失敗時差戻し） |
 | `live-recorder recovery rollback --confirm` | 未完了復元マーカー（`restore-pending.json` / 旧 `restore.json`）残存時に退避 DB へ差戻し |
@@ -31,3 +33,33 @@
 - `1`: `partial`（一部警告または未初期化／媒体保護未確認）
 - `2`: `unavailable`（設定破損・DB 読取不能・状態不明）
 - `3`: `target_mismatch`（所有不一致・他対象リスナー競合）
+
+## 保護付きローカル API の利用例（`curl.exe` / Python）
+
+通常起動中は `http://127.0.0.1:<port>/docs`（ローカル Swagger UI）と `/openapi.json` を参照できます。読取系 GET はループバックからそのまま取得できます。変更系（POST / PUT / PATCH / DELETE）は同一オリジンの `Origin` ヘッダーと、HTML 画面（例：`GET /`）の `<meta name="csrf-token" content="...">` から得た `X-CSRF-Token` ヘッダーが必要です。
+
+```powershell
+# 読取系 GET の例
+curl.exe -sS http://127.0.0.1:8787/api/v1/health
+
+# 変更系 POST の例（`/` から CSRF トークンを取得して送る）
+$html = curl.exe -sS http://127.0.0.1:8787/
+$csrf = ([regex]::Match($html, 'name="csrf-token"\s+content="([^"]+)"')).Groups[1].Value
+curl.exe -sS -X POST http://127.0.0.1:8787/api/v1/system/scans `
+  -H "Origin: http://127.0.0.1:8787" `
+  -H "X-CSRF-Token: $csrf"
+```
+
+```python
+import re, urllib.request
+
+base = "http://127.0.0.1:8787"
+html = urllib.request.urlopen(f"{base}/").read().decode("utf-8")
+csrf = re.search(r'name="csrf-token"\s+content="([^"]+)"', html).group(1)
+req = urllib.request.Request(
+    f"{base}/api/v1/system/scans",
+    method="POST",
+    headers={"Origin": base, "X-CSRF-Token": csrf},
+)
+print(urllib.request.urlopen(req).read().decode("utf-8"))
+```

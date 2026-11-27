@@ -21,7 +21,6 @@ test-results/
 # Secrets and local-only environment
 .env
 .env.*
-!.env.example
 *.pem
 *.key
 

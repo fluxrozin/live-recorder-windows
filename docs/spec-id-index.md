@@ -336,7 +336,7 @@
 | 12.5   | 12.5 ログの情報階層                                  | [ui-spec.md](ui-spec.md#u-12-5)                           |
 | 13     | 13. 設定（`/settings`）                              | [ui-spec.md](ui-spec.md#u-13)                             |
 | 13.1   | 13.1 セクション構成                                  | [ui-spec.md](ui-spec.md#u-13-1)                           |
-| 13.2   | 13.2 サービス別監視頻度の入力                        | [ui-spec.md](ui-spec.md#u-13-2)                           |
+| 13.2   | 13.2 サービス別監視設定の案内                        | [ui-spec.md](ui-spec.md#u-13-2)                           |
 | 13.3   | 13.3 フォント選択とプレビュー                        | [ui-spec.md](ui-spec.md#u-13-3)                           |
 | 13.4   | 13.4 保存と反映                                      | [ui-spec.md](ui-spec.md#u-13-4)                           |
 | 13.5   | 13.5 音声字幕の設定                                  | [ui-spec.md](ui-spec.md#u-13-5)                           |
@@ -397,6 +397,7 @@
 | 1   | 1. 目的・基本方針                            | [../AGENTS.md](../AGENTS.md#a-1)       |
 | 2   | 2. 共通言語・開発規則                        | [../AGENTS.md](../AGENTS.md#a-2)       |
 | 3   | 3. 正本文書と参照方法                        | [../AGENTS.md](../AGENTS.md#a-3)       |
+| 3.1 | 3.1 仕様を変える実装時の正本同期             | [../AGENTS.md](../AGENTS.md#a-3-1)     |
 | 4   | 4. 実装・完成原則                            | [../AGENTS.md](../AGENTS.md#a-4)       |
 | 5   | 5. 安全性・許可・証跡境界                    | [../AGENTS.md](../AGENTS.md#a-5)       |
 | 6   | 6. 担当機能別の参照先                        | [../AGENTS.md](../AGENTS.md#a-6)       |
@@ -480,7 +481,7 @@
 | `config.toml`                             | 唯一の配布初期値正本（コメントは単位・範囲・反映時期）。初回生成・限定復旧用。製品から書込不可 |
 | `pyproject.toml` / 実装時生成の `uv.lock` | 標準依存定義・解決済みバージョンの正本（スターターにはロックなし）                             |
 
-AGENTS.mdは共通行動規範を一元管理し、製品仕様や作業群の詳細を再掲しない。製品要件・技術方式・安全契約は担当機能別正本、画面はui-spec、共通表示・操作文法はdesign-system、Web技術・通信・照合はweb-spec、検証はverification、実装指示はpromptsに置く。製品初期値の変更はルートの配布初期値config.toml／依存ファイルと関連する明示値を同期し、実運用値は保護し、プロンプトでは実装順・確認点と参照先を示す。新しい履歴専用文書や重複チェック表を作らない。
+AGENTS.mdは共通行動規範を一元管理し、製品仕様や作業群の詳細を再掲しない。仕様を変える実装の正本同期はAGENTS.md §3.1に従う。製品要件・技術方式・安全契約は担当機能別正本、画面はui-spec、共通表示・操作文法はdesign-system、Web技術・通信・照合はweb-spec、検証はverification、実装指示はpromptsに置く。製品初期値の変更はルートの配布初期値config.toml／依存ファイルと関連する明示値を同期し、実運用値は保護し、プロンプトでは実装順・確認点と参照先を示す。新しい履歴専用文書や重複チェック表を作らない。
 
 機能着手時の参照導線（全節の再読込・全観点の試験化は不要）：
 
@@ -540,7 +541,7 @@ AGENTS.mdは共通行動規範を一元管理し、製品仕様や作業群の�
 | 外部配信・録画・コメント・外部枠         | [capture-spec.md](capture-spec.md)                                                                     |
 | 字幕自動処理・再生成                     | [subtitle-spec.md](subtitle-spec.md)                                                                   |
 | 媒体保全・DB・削除・復元                 | [storage-spec.md](storage-spec.md)                                                                     |
-| 99キー・主要19キー・秘密                 | [settings-spec.md](settings-spec.md)                                                                   |
+| 101キー・主要17キー・秘密                 | [settings-spec.md](settings-spec.md)                                                                   |
 | 画面・情報設計・比較採用の固定結果       | [ui-spec.md](ui-spec.md)                                                                               |
 | 共通デザイン・状態・アクセシビリティ設計 | [design-system.md](design-system.md)                                                                   |
 | Web技術・HTTP・SSE・操作照合             | [web-spec.md](web-spec.md)                                                                             |

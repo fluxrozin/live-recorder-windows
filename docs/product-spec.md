@@ -30,7 +30,7 @@
 | ---------- | ------------------------------------------------------------ | ---------------------------------------- |
 | 取得       | Streamlink固定、両サービス、独立コメント、外部予算・停止抑止 | クラス分割・スケジューラ内部構造         |
 | 保全       | SQLite、媒体台帳・所有／世代・非上書き・安全復元             | 物理DDL・ロック粒度・処理分割            |
-| 設定       | 99キーの契約、主要19キーGUI、秘密分離・原子保存              | メタデータ・マクロの内部表現             |
+| 設定       | 101キーの契約、主要17キーGUI、秘密分離・原子保存              | メタデータ・マクロの内部表現             |
 | Web/UI     | 8画面、3操作方式、SSE、固定URL、全適用WCAG 2.2 AA            | 共通状態の内部表現・配置・更新処理の分割 |
 | Windows/Qt | Windows直接実行、固定CLI、独立Qt・自動起動・安全停止         | クラス・内部診断データ表現               |
 | 検証       | 三軸・5状態、必須実機・全適用WCAG・許可                      | 試験ファイル・fixture・詳細試験組合せ    |
@@ -135,7 +135,7 @@ Webブラウザから以下の操作を行えるようにしてください。
 
 Web管理画面の主要ナビゲーションは、「運用・データ」5項目（ダッシュボード／配信者一覧／録画履歴／コメント／音声字幕）と「管理」3項目（システム状態／ログ／設定）の**計8画面**とします。主要画面のURLは `/`、`/streamers`、`/recordings`、`/comments`、`/speech`、`/system`、`/logs`、`/settings` とし、下位の詳細ビューは主要画面数に含めません。画面の情報設計・視覚表現・操作動線の詳細は `docs/ui-spec.md` と `docs/design-system.md` に従ってください。
 
-初期確定方針：ツイキャスAPIはClient ID / Client SecretによるHTTP Basic認証、TikTokLiveはEuler Streamの無料枠、コメントSRTは録画セッションの収集収束後に、字幕対象コメントがある録画セグメントごとに自動生成し、対象コメントがない区間はスキップとして記録する。配信状態監視頻度はサービス別に設定可能（TikTok最大10回／分・ツイキャス最大60回／分、ツイキャスの初期設定は10回／分）。ツイキャス公式APIの利用枠はコメント収集を優先する。ツイキャス匿名番号は視聴用WebSocketで取得・照合できる場合のみ保存する。Web UIはPC向けのみとする。
+初期確定方針：ツイキャスAPIはClient ID / Client SecretによるHTTP Basic認証、TikTokLiveはEuler Streamの無料枠、コメントSRTは録画セッションの収集収束後に、字幕対象コメントがある録画セグメントごとに自動生成し、対象コメントがない区間はスキップとして記録する。配信状態の定期巡回は両サービスの高度設定で調整し、サービス別の永続共有枠を守る（取得仕様§5.2）。ツイキャス公式APIの利用枠はコメント収集を優先する。ツイキャス匿名番号は視聴用WebSocketで取得・照合できる場合のみ保存する。Web UIはPC向けのみとする。
 
 - TikTok LIVEの取得手段を公式APIに限定しないこと
 - TikTokLive、Streamlinkなどの非公式オープンソース実装を積極的に検証すること
@@ -457,7 +457,7 @@ Web管理画面とローカルAPIにユーザーアカウント、パスワー�
 
 ##### 13.2.1 HTTP応答と外部入力の防御
 
-HTML・JSON・部分更新・SSE・静的資産・エラー応答に `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: same-origin` を付与する。CSPは `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'` を基本とし、必要な資産は同一オリジンから提供する。実ブラウザでHTMX・アイコン・フォント・動的状態・エラー画面を検証し、必要な例外がある場合は最小範囲と根拠を設計で確定する。`unsafe-inline`／`unsafe-eval` の一律許可、外部CDN依存は行わない。テンプレート自動エスケープ、外部入力のテキスト挿入、HTMXのeval無効化、インラインイベントハンドラ禁止を基本とする。コメント・表示名・エラー・ログ・URLを未検証HTML／JSとして挿入しない。既存のHost／Origin／CSRF検証とループバック限定を維持し、CSPをその代替としない。動的な秘密・個人情報を含む応答は `Cache-Control: no-store`。
+HTML・JSON・部分更新・SSE・静的資産・エラー応答に `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` を付与する。CSPは `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'` を基本とし、必要な資産は同一オリジンから提供する。実ブラウザでHTMX・アイコン・フォント・動的状態・エラー画面を検証し、必要な例外がある場合は最小範囲と根拠を設計で確定する（`/docs` 限定例外は [Web仕様](web-spec.md#d-17-2)）。`unsafe-inline`／`unsafe-eval` の一律許可、外部CDN依存は行わない。テンプレート自動エスケープ、外部入力のテキスト挿入、HTMXのeval無効化、インラインイベントハンドラ禁止を基本とする。コメント・表示名・エラー・ログ・URLを未検証HTML／JSとして挿入しない。既存のHost／Origin／CSRF検証とループバック限定を維持し、CSPをその代替としない。動的な秘密・個人情報を含む応答は `Cache-Control: no-store`。
 
 動的HTML・HTMX部分更新・動的API・SSEは `no-store` とし、秘密や個人情報を含まない同一オリジン静的CSS/JS/フォントはキャッシュ可能にする。版または内容ハッシュで更新を識別し、HTTP防御ヘッダーを維持する。SSEは同一オリジンのループバックGETのみとし、Host検証、Originがある場合の一致検証、ブラウザの明示的なcross-siteアクセス拒否、CSP connect-src self、CORS非許可、text/event-stream（UTF-8）、no-storeを適用する。GETに業務副作用を持たせず、秘密・生コメント・生ログを通知の既定payloadに含めない。状態変更のCSRF／Origin／Host対策を変更しない。
 
@@ -481,7 +481,7 @@ HTML・JSON・部分更新・SSE・静的資産・エラー応答に `X-Content-
 
 秘密情報をGitリポジトリへコミットしないでください。
 
-`.env.example` は実装時にコメント化した設定例のみを記載し、秘密・有効資格情報を含めない。スターターには同梱しない。
+秘密の参照名は配布 `config.toml` の `[credentials]` に固定し、見本ファイルはリポジトリに置かない。実値は Web の書込専用認証設定がルート `.env` へ必要なキーだけ保存する。
 
 <a id="r-13-3-1"></a>
 
@@ -512,7 +512,7 @@ Euler Stream等、利用条件に合う採用SDKの許可済み署名先だけ�
 
   127.0.0.1限定、Host/Origin/CSRF検証、GET副作用なし、XSS/SQL/SSRF/コマンド注入/パス逸脱防止、入力型・サイズ・ページ・ソート検証。外部URLを無検証で子に渡さない。アプリ自身のHTTPは共通検証器を使い、許可HTTPS先・DNS実接続先・リダイレクトを検証し非公開・ループバック・リンクローカル・メタデータ・資格情報付きURL等を拒否する。アプリが直接処理するHLS子参照等にも同じ条件を適用する。SDK／FFmpeg等の内部通信は採用版の入力制限・通信経路・プロトコル制限・実効的な接続先制御と実測で安全境界を確保し、検証不能経路は採用しない。ただしStreamlinkの公式同梱対象プラグインによる録画内部通信は§4.1.4.1の限定委任を正とし、全通信の強制拘束を別途要求しない。署名URL・キー・認証・CookieはDB通常設定・ログ・HTTP・Gitへ出さない。署名先は承認済みHTTPSのみ、必要最小情報を送信しログインCookie・コメント・媒体・音声・任意秘密送信禁止。無料枠のみ、全署名経路の消費／同時接続／残枠／429／不明消費を共通管理し再起動でリセットしない。
 
-HTTP成功／失敗・静的資産とも nosniff、DENY、same-origin、CSP same-origin基本（default/script/style/img/font/connect-src self、frame-ancestors none、object-src none、base-uri/form-action self）。全許可CORS・unsafe-inline/eval一律許可・外部CDNなし、HTMX eval無効、外部文字列はテキスト挿入・自動エスケープ。秘密・個人情報の動的応答no-store。Swagger UI・OpenAPIは常時ローカル公開、ReDoc無効、不要なOAuth補助ルートは404。通常ユーザー最小権限。
+HTTP成功／失敗・静的資産とも nosniff、DENY、no-referrer、CSP same-origin基本（default/script/style/img/font/connect-src self、frame-ancestors none、object-src none、base-uri none、form-action self）。全許可CORS・unsafe-inline/eval一律許可・外部CDNなし、HTMX eval無効、外部文字列はテキスト挿入・自動エスケープ。秘密・個人情報の動的応答no-store。Swagger UI・OpenAPIは常時ローカル公開、ReDoc無効、不要なOAuth補助ルートは404。通常ユーザー最小権限。
 
 <a id="r-13-6"></a>
 
@@ -861,7 +861,6 @@ live-recorder-windows/
 │   └── design.md                          [初] 5タイプ・10案・個別案IDの利用者選択・デザイン記録
 ├── .python-version                         [初] Python 3.12.16
 ├── config.toml                             [初] 同梱、唯一の配布初期値正本・製品から書込不可
-├── .env.example                            [初] 実装時に作成する場合も秘密参照名のみ／値なし
 ├── .gitignore                              [初]
 ├── pyproject.toml                          [初] ビルド設定・CLIエントリポイント
 ├── uv.lock                                 [実装時生成] 初回依存解決結果（スターター非同梱）
@@ -1007,7 +1006,7 @@ live-recorder-windows/
     └── generate_icons.py                  [初] Web／Qt共通のSVG・PNG・ICO生成
 ```
 
-> `__init__.py` は必要なPythonサブパッケージに適宜配置。`[後]` に属する未実装フォルダ・ファイルは初期リポジトリに作らない。初期スターターはREADME・AGENTS・.markdownlint.json・.gitignore・pyproject.toml・.python-version・config.toml・docsの機能別正本文書・索引・promptsの4文書・最小Pythonパッケージ（`__init__.py`・`py.typed`）。依存ロックは初回同期時に生成し、スターターには同梱しない。docs/manual/の3文書は標準分割例（要求§21.5）、`.env.example`は必要時のみ実装時に作成する（スターターには同梱しない）。`.specify/`・`specs/`・Spec Kit用Skillsは同梱せず、初期一気通貫実装中も生成・使用しない。初期完成後の保守で利用者が希望する場合のみ生成する。実行時の運用TOML・DB・ログ・endpoint.jsonは通常リポジトリ外へ置く。専用試験の `.local-checks/` はGit管理外。
+> `__init__.py` は必要なPythonサブパッケージに適宜配置。`[後]` に属する未実装フォルダ・ファイルは初期リポジトリに作らない。初期スターターはREADME・AGENTS・.markdownlint.json・.gitignore・pyproject.toml・.python-version・config.toml・docsの機能別正本文書・索引・promptsの4文書・最小Pythonパッケージ（`__init__.py`・`py.typed`）。依存ロックは初回同期時に生成し、スターターには同梱しない。docs/manual/の3文書は標準分割例（要求§21.5）。`.specify/`・`specs/`・Spec Kit用Skillsは同梱せず、初期一気通貫実装中も生成・使用しない。初期完成後の保守で利用者が希望する場合のみ生成する。実行時の運用TOML・DB・ログ・endpoint.jsonは通常リポジトリ外へ置く。専用試験の `.local-checks/` はGit管理外。
 
 テスト配下の[任]はファイル配置候補を示す。最小隔離と必要な回帰は確保するが、名前ごとのファイル作成・空ファイル・専用fixture群は不要。既存試験を統合してよい。
 
@@ -1035,7 +1034,7 @@ CLI ──────────────┘         ├──> recording/ 
 
 - `services/sessions.py` は1配信全体の状態、`services/jobs.py` は録画・コメントジョブの起動停止を調整する。
 - `recording/manager.py` は実際の録画子プロセスの管理、`recording/segments.py` は保存ファイルの検証・確定を担当する。
-- `monitoring/scheduler.py` はTikTok最大10回／分、ツイキャス最大60回／分（初期値10回／分）の**サービス別・設定可能な監視頻度**を制御する。公式APIの実際の制限単位を確認し、共有枠があればコメント取得を優先して監視を減速する。
+- `monitoring/scheduler.py` はサービス別の定期巡回と共有枠を取得仕様§5.2に従って制御する。公式APIの実際の制限単位を確認し、共有枠があればコメント取得を優先して監視を減速する。
 - `platforms/` は外部通信・認証・レスポンス正規化を担当。ツイキャスの匿名番号WebSocketは、実証後に `twitcasting.py` から `platforms/twitcasting/anonymous_ws.py` に分離してよい。
 - `storage.py` が録画フォルダ・安全なファイル名・セグメントと全字幕のパス対応を一元管理し、Web・録画・コメント・音声・ASS処理が各自でパスを組み立てない。
 - `db/` は永続化層であり、Web/WindowsクライアントがSQLiteを直接書き換えない。
@@ -1252,7 +1251,7 @@ CLI ────────────────┘                ├─> r
 
 動画取得はTikTok LIVE・ツイキャスともにStreamlinkのみ。監視・コメント取得はサービス別アダプター、媒体確定・検証・音声抽出はFFmpeg／ffprobeで行います。エンジン選択・優先順位・切替設定は設けません。将来のサービス追加でも同じ録画処理を再利用し、サービス別に対応を実証します。
 
-TikTok LIVE・ツイキャスのライブ配信を自動監視し、動画・コメント・字幕をWindowsドライブに保存する個人利用向けローカルWebアプリケーション。Windows 11 x64、Python 3.12.16 / uv、SQLite WAL、FastAPI / Jinja2 / HTMX / SSE（EventSource）。SSEによる重要状態の即時通知、250／1000／5000msの設定可能な更新集約、切断後の最新状態同期を備える。外部サービスへの監視・コメント取得周期は独立。日本語PC向け8画面とC++20 / Qt 6 Widgetsの独立トレイアプリ。監視・録画の2設定を持ち、録画ONで動画とコメントをともに取得対象とする。実行・障害・再試行は独立し、収集収束後に適格なコメントSRT・音声SRT・統合ASSを自動生成する。保存期限・削除は動画・字幕・コメント・履歴を含む配信アーカイブ単位とし、Webで動画再生や媒体ダウンロードは行わない。
+TikTok LIVE・ツイキャスのライブ配信を自動監視し、動画・コメント・字幕をWindowsドライブに保存する個人利用向けローカルWebアプリケーション。Windows 11 x64、Python 3.12.16 / uv、SQLite WAL、FastAPI / Jinja2 / HTMX / SSE（EventSource）。SSEによる重要状態の即時通知、ログ・システム状態の通知外追従、切断後の最新状態同期を備える。外部サービスへの監視・コメント取得周期は独立。日本語PC向け8画面とC++20 / Qt 6 Widgetsの独立トレイアプリ。監視・録画の2設定を持ち、録画ONで動画とコメントをともに取得対象とする。実行・障害・再試行は独立し、収集収束後に適格なコメントSRT・音声SRT・統合ASSを自動生成する。保存期限・削除は動画・字幕・コメント・履歴を含む配信アーカイブ単位とし、Webで動画再生や媒体ダウンロードは行わない。
 
 録画開始は継続監視による自動録画と、ダッシュボードから配信URLを指定するインスタント録画の2経路。未登録・監視OFFの対象もインスタント録画でき、録画・コメント・字幕・履歴は共通。手動停止は現在の取得を確定終了し同一配信の自動再取得を抑止する。再取得は新規インスタント録画とし、終了済みセッションは再活性化しない。監視OFF時は自動録画スイッチを操作不可にして設定値を保持する。
 

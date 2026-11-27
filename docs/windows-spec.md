@@ -211,7 +211,7 @@ Web/DB読み書き/監視サービス別/録画子と進捗/コメント接続/�
 
 管理ループのハートビートを設定周期（初期10秒）で更新する。単調時計で設定された鮮度境界（初期30秒／60秒）をそれぞれ古い情報／応答異常候補とし、起動猶予・停止処理を区別する。外部配信監視は設定頻度・対象数・枠待ち・タイムアウト込みの次回予定を基準にする（全対象共通の30秒判定はしない）。無コメント・長時間推論・低ビットレートをハートビート停止と同一視しない。子プロセスは生存・進捗・制御応答を別々に診断する。DB／保存先が確認できない場合は最終値の時刻とunknownを示し、新規の破壊的操作を拒否する。健康状態はキャッシュされた実測を集約し、Webポーリングによる外部API・GPU推論・全ディスク走査を行わない。
 
-`GET /api/v1/health` は instance_id、取得時点、Web生存、必須基盤ready、録画稼働の三値（true/false/null）、機能別状態を返す。トレイ表示用に録画稼働件数（確認不能はnull）を追加できる。DB接続不能・停止中・必須基盤未準備は503、字幕・外部サービス等の劣化だけではWebを503にしない。`/api/v1/system` は詳細・鮮度・影響・診断リンクを返し、取得不能項目を個別表示する。健康状態は外部の配信有無や全件取得を保証しない。表示用の後処理実行有無（true/false/null、確認不能はnull）は既存の機能別状態から確実に導出し、不足する場合は同じhealth／system応答に最小の補足を追加する。録画三値・ready・503条件・CLI固定キーは変更しない。追加API、外部通信、表示専用DB書込や全件集計は不要。
+`GET /api/v1/health` は instance_id、取得時点、Web生存、必須基盤ready、録画稼働の三値（true/false/null）、機能別状態に加え、保守予約（`maintenance_pending`・`maintenance_kind`）とハートビート状態（`heartbeat_state`）を返す。トレイ表示用に録画稼働件数（確認不能はnull）を追加できる。DB接続不能・停止中・必須基盤未準備は503、字幕・外部サービス等の劣化だけではWebを503にしない。`/api/v1/system` は詳細・鮮度・影響・診断リンクを返し、取得不能項目を個別表示する。健康状態は外部の配信有無や全件取得を保証しない。表示用の後処理実行有無（true/false/null、確認不能はnull）は既存の機能別状態から確実に導出し、不足する場合は同じhealth／system応答に最小の補足を追加する。録画三値・ready・503条件・CLI固定キーは変更しない。追加API、外部通信、表示専用DB書込や全件集計は不要。
 
 Streamlinkの録画診断はサービス単位で、Streamlinkの版と解決元、利用可否（未検証／可／不可）、最終確認・最終取得成功・最終試行失敗日時、直近失敗理由、累積試行失敗数・連続失敗数・再試行数を永続化する。利用可否の検査と実配信成功を区別し、正常取得後も過去の失敗日時を消さず連続失敗数だけリセットする。試行IDで重複計数を防ぎ、アクセス拒否・利用者停止・正常終了をエンジン障害に混ぜない。最後の成功は有意な本編取得・媒体検証を根拠とし、実績がないサービスは未検証と表示する。
 
@@ -254,7 +254,6 @@ IANAタイムゾーンの解決に `tzdata` を必須依存とする。Windows x
 
 - Qt 6トレイクライアントのソース・CMake設定・ビルド補助・アイコン（§15.4）
 - `.python-version`（3.12.16固定）
-- `.env.example`（スターターには同梱せず、実装時に作成）
 - `pyproject.toml`、実装時に生成する `uv.lock`（スターターには非同梱）
 - Pythonソースコード
 - Web UIテンプレート
@@ -346,7 +345,9 @@ D:\LiveRecorder
 
 `status`（`--json`対応）、`url`、`stop`、`restart`、`backup`、`config`、`diagnose` は同じ設定解決を使用し、対象・実効ルート・インスタンスを確認する。トレイとWindows自動起動も同じ実運用の設定解決・対象確認を使用する（§15.4）。
 
-`status --json` はUTF-8の単一JSONをstdoutへ返し、ログはstderr。必須キーは `state`（`stopped` / `starting` / `running` / `stopping` / `unknown` / `conflict`）、`instance_id`（確認不能・停止時null）、`url`（所有確認済みlocalhost URLのみ、他はnull）、`recording_count`（非負整数またはnull）、`recording_state`（`active` / `inactive` / `unknown`）、`restart_allowed`（boolean、所有・停止意図・復元状態・有限再試行条件をPython側で評価）。`restart_allowed` は自動再試行の可否であり、利用者による明示起動・再起動の許可とは区別する。応答不能・対象不一致を停止済みにせず、自動起動不可とする。読取はDB初期化・外部通信・設定変更を行わない。終了コードは状態を取得できた場合0（停止済みを含む）、取得不能・対象不一致等は非0とし、JSONの状態も照合する。人向けstatusの表示は別途維持する。自動再試行の起動時には同一対象・停止意図・保守状態・予算をPythonの既存排他内で再確認し、確認直後の手動停止等で起動してしまわないようにする。
+`status --json` はUTF-8の単一JSONをstdoutへ返し、ログはstderr。必須キーは `state`（`stopped` / `starting` / `running` / `stopping` / `unknown` / `conflict`）、`instance_id`（確認不能・停止時null）、`url`（所有確認済みlocalhost URLのみ、他はnull）、`recording_count`（非負整数またはnull）、`recording_state`（`active` / `inactive` / `unknown`）、`restart_allowed`（boolean、所有・停止意図・復元状態・有限再試行条件をPython側で評価）、および保守予約情報（`maintenance_pending`・`maintenance_kind`）。`restart_allowed` は自動再試行の可否であり、利用者による明示起動・再起動の許可とは区別する。応答不能・対象不一致を停止済みにせず、自動起動不可とする。読取はDB初期化・外部通信・設定変更を行わない。終了コードは状態を取得できた場合0（停止済みを含む）、取得不能・対象不一致等は非0とし、JSONの状態も照合する。人向けstatusの表示は別途維持する。自動再試行の起動時には同一対象・停止意図・保守状態・予算をPythonの既存排他内で再確認し、確認直後の手動停止等で起動してしまわないようにする。
+
+Windowsのバックエンドでは待受の一時障害でプロセスだけが残る事象への対策として `SelectorEventLoop` を使用する。待受ソケット消失時は通常の安全停止に入り、同じ起動世代の実行情報を後始末する。CLIの人向け標準出力・標準エラーもUTF-8でQtと受け渡す。
 
 **既存領域の保護**：初期に管理領域・所有／マーカー・DBスキーマ・設定・録画ルート・稼働プロセスを読取確認する。新規専用領域は安全確認後に初期化する。本製品の管理領域は通常起動できる。未識別領域の取込は所有・内容・対象・変更計画の確認と利用者の明示承認を必要とし、マーカーの無断作成や不明DBの列補完・再初期化を禁止する。他アプリ領域は保護する。
 
@@ -392,7 +393,7 @@ D:\LiveRecorder
 - デフォルトバインドは**`127.0.0.1`のみ**。LAN・インターネットへ認証なしで公開しない。
 - 管理UI/APIは保存・削除を含む強い操作が可能。CSRF防止、Origin/Host検証、CORS最小化、GETによる状態変更禁止が必要。
 - URL/パス正規化、SSRF、パストラバーサル、コマンドインジェクション、XSS、SQLインジェクションを防御。管理画面やAPIでは録画動画・字幕のファイル本体を提供しない。
-- TwitCasting Client Secret、Euler Streamキー等はGitや診断ログに入れない。`.env.example`はコメント化した設定例のみ・秘密なし。Windows通常ユーザー権限で動作。
+- TwitCasting Client Secret、Euler Streamキー等はGitや診断ログに入れない。Windows通常ユーザー権限で動作。
 - コメントには視聴者ID・本文が含まれる。個人用ローカル保管と削除・保存期間を運用設計に含める。手動SQLiteバックアップは期限削除に連動しないため、利用者が以前のスナップショットを破棄・更新する手順と、手動復元後の保持期限再照合を必須とする（利用者向け復元CLIは提供せずWebと内部保守処理で完結する）。
 
 #### 3. ログ・可観測性
@@ -508,6 +509,8 @@ endpoint.json等の原子的書込はWindows共有違反に対し有限リトラ
 
 ## CLI・設定実効値・限定復旧 — MUST / DESIGN
 
+実行情報の限定復旧では対象ルート、起動世代、ロック、保守・復元状態を操作時に照合する。ロック解放後の残存情報は同じ起動世代を確認したものだけを整理する。HTTP無応答でも所有が確認できるときは先に通常停止を要求する。応答が回復した場合や対象が変わった場合は強制停止を保留し、必要時は同一WindowsプロセスハンドルでPIDの作成時刻を照合してから終了を要求する。終了とロック解放の確認後に整理する。
+
 > 参照体系：設計（D）。以下の本文・表・具体例の拘束力は明示分類と共通契約に従う。
 
 CLIは `live-recorder start`、`status` / `status --json`、`url`、`stop`、`restart`、`backup DEST`、`config get server.web_port`、`config set server.web_port PORT`、`diagnose --json`、`config list/get/set/validate/show --effective [--json]`。固定ポートの競合は拒否し自動代替しない。停止中の設定変更は対象を確認する。バックアップの保存場所とコメント残存を警告する。DB本体のHTTP取得は設けない。
@@ -528,7 +531,7 @@ CLI共通オプション `live-recorder --project-root <絶対パス> <command>`
 
 ### 17.1 読取と操作状態の契約
 
-**限定復旧の内部契約（DESIGN、要求§15.4の結果はMUST）**：例 `live-recorder --project-root <絶対パス> recovery inspect --json` は通常のTOML完全ロードを経ず、所有・対象・破損理由・復旧候補・操作可否を非秘密JSONで返す。`repair`／`rollback` 相当の変更入口は明示確認済み対象・候補版／実体を受け、停止・排他・再検査・共通保存／保守を行う。入力形式・コマンド名は実装時にQtと同期して確定する。所有不明は読取限定・非0または明示不可状態とし、通常起動を試みない。復旧は外部通信を有効にしない。
+**限定復旧の内部契約（DESIGN、要求§15.4の結果はMUST）**：例 `live-recorder --project-root <絶対パス> recovery inspect --json` は通常のTOML完全ロードを経ず、所有・対象・破損理由・復旧候補・操作可否を非秘密JSONで返す。`repair`／`rollback`／`restore`／`clear-stale`／`stop-unresponsive` 相当の変更入口は明示確認済み対象・候補版／実体を受け、停止・排他・再検査・共通保存／保守を行う。入力形式・コマンド名は実装時にQtと同期して確定する。所有不明は読取限定・非0または明示不可状態とし、通常起動を試みない。復旧は外部通信を有効にしない。
 
 <a id="d-block-1656"></a>
 
@@ -568,7 +571,7 @@ Qtクライアントの通常起動・自動起動は [Windowsサインイン後
 
 1. Windows 11 x64のPowerShellでリポジトリをローカルNTFS上に配置し、ルートへ移動します。通常ユーザーでWindows版uvを準備します。必要に応じ `winget install --id astral-sh.uv -e` を利用でき、既存uvは導入元に応じて `winget upgrade --id astral-sh.uv -e` または `uv self update` で更新します。`uv python install 3.12.16` で `.python-version` の固定版を導入し、ロック未生成時は `uv sync --python 3.12.16`（生成後は `uv sync --locked`） と `uv run --locked python --version` で同期・確認します。`sys.executable` も確認し、通常起動・Qtトレイ・自動起動・推論子が同じ構築済み環境を使用することを確認します。`requires-python` の3.12系互換範囲と固定実行版を区別し、古いパッチ版への暗黙的な切替は行いません。Windows版 `ffmpeg.exe`／`ffprobe.exe` の実行版・HTTPS・対象コーデックを確認します。
 2. 初回に生成したロックで `uv sync --locked`。初期完成版では音声ライブラリも標準依存で同期します。Windows用CUDA/cuBLAS/cuDNN DLLは開発者が準備し、モデルは通常利用者がWebから明示取得します。専用試験では承認済みローカルモデルを利用できます。不足時は音声だけ理由付き保留し、録画・コメント・Webは継続します。
-3. 開発者の隔離試験でのみ、必要に応じ `.env.example`（実装時生成）から必要な行を専用 `.env` にコピーし、ユーザーACLで保護して試験値を設定します。通常利用者はWebの書込専用秘密管理を使います。例示値は実接続許可ではありません。
+3. 秘密の実値は Web の書込専用認証設定から必要なキーだけルート `.env` に保存する。参照名は配布 `config.toml` の `[credentials]`（要求§13.3）。隔離試験も専用環境の同じ画面を使う。
 4. 録画する場合は専用のWindowsドライブを選びます。他の録画アプリケーションや別インスタンスの**現在の実効録画ルート**をそれぞれの設定から確認し、`paths.existing_recording_roots` と `paths.existing_roots_confirmed` に設定します。DBやログのディレクトリも別々にします。変数や設定の詳細は [設定](settings-spec.md#d-block-1915) を参照してください。
 5. 初回は既存アプリ・保護パス・実効保存先・ポートを確認し、Windows上で直接起動します。通常起動時にSQLiteのマイグレーションと未完了処理の照合を行います。診断では自動移行・初期化を行いません。
 
@@ -725,7 +728,7 @@ Windows 11 x64のPowerShell、Windows版Python 3.12.16/uv/FFmpeg/Streamlinkで�
 
 通常DBと録画を分離し、既存保存先・稼働環境・秘密を保護する。新規導入で保護対象が存在しないことを利用者が確認した場合だけ `paths.existing_recording_roots=[]`、`paths.existing_roots_confirmed=true` とする（配布初期値はfalse）。専用試験は通常の `--project-root` と専用パス／別固定ポートを使い、外部通信の共通入口で未許可接続を拒否する。Dドライブ未接続等は媒体機能のみ保留する（要求§15.2.1）。実機・実配信・GPU未検証を成功と扱わない。
 
-スターターの `.python-version` は3.12.16に固定する。`requires-python` は3.12系の互換範囲、`uv.lock` は依存解決結果であり、実行版とは区別する。スターターにはuv.lockを同梱しない。初期開発は要求§2.3に従い同梱pyproject.tomlの全標準依存を維持して `uv sync --python 3.12.16` でロックを生成して起動を成立させ、以後は `uv sync --locked` で同期し、採用アダプターのコードを段階的に接続する。具体的な依存変更時だけ再ロックする。`.env.example` はスターターには同梱せず、必要なら実装時に秘密参照名だけのコメント例を作成する。通常設定の例ファイルは作成しない。実際の `.env` はGUIの書込専用認証設定から必要なキーだけ保存する。テストは一時設定を直接注入する。例示値は利用許可を付与しない。
+スターターの `.python-version` は3.12.16に固定する。`requires-python` は3.12系の互換範囲、`uv.lock` は依存解決結果であり、実行版とは区別する。スターターにはuv.lockを同梱しない。初期開発は要求§2.3に従い同梱pyproject.tomlの全標準依存を維持して `uv sync --python 3.12.16` でロックを生成して起動を成立させ、以後は `uv sync --locked` で同期し、採用アダプターのコードを段階的に接続する。具体的な依存変更時だけ再ロックする。通常設定の例ファイルは作成しない。実際の `.env` はGUIの書込専用認証設定から必要なキーだけ保存する。テストは一時設定を直接注入する。
 
 実起動環境でWindows版ffmpeg.exe/ffprobe.exeの解決先と `ffmpeg -protocols` のHTTPS対応を確認する。必要なら停止中の運用TOMLの `paths.ffmpeg_bin` で固定する。TikTokはStreamlink単独を初期既定とする。音声ライブラリは初回から標準依存に含め、モデルはWeb音声字幕設定から実効data/modelsへ明示的に取得（任意のLIVE_RECORDER_HF_TOKEN）する。推論はオフラインで、起動・診断による自動取得は行わない。
 
