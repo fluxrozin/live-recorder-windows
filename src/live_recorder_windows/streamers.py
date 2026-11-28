@@ -147,9 +147,27 @@ def parse_streamer_input(platform: str, raw: str) -> tuple[str, str]:
     return "twitcasting", validate_account(platform, text)
 
 
+def _drop_instant_query(text: str) -> str:
+    """インスタント録画のHTTPS入力からクエリだけを除く。fragmentは拒否判定のため残す。"""
+    if not text.startswith("https://"):
+        return text
+    parts = urlsplit(text)
+    if not parts.query:
+        return text
+    return parts._replace(query="").geturl()
+
+
 def parse_instant_url(raw: str, *, dedicated: bool) -> tuple[str, str, str]:
-    """インスタント録画URLを検証し (platform, normalized_id, canonical_url) を返す。"""
-    text = _check_raw_input(raw)
+    """インスタント録画URLを検証し (platform, normalized_id, canonical_url) を返す。
+
+    クエリは破棄し、検証済みIDから正規視聴URLを構成する。fragmentは拒否する。
+    """
+    if not isinstance(raw, str):
+        raise StreamerError(422, "入力が文字列ではありません")
+    original = raw.strip()
+    if not original or len(original) > MAX_INPUT_LEN or _has_control(original) or "\\" in original:
+        raise StreamerError(422, "入力形式が不正です")
+    text = _check_raw_input(_drop_instant_query(original))
     if FIXTURE_URL.fullmatch(text):
         if not dedicated:
             raise StreamerError(422, "このURLは専用試験対象でのみ受け付けます")

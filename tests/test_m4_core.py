@@ -42,6 +42,14 @@ def test_streamer_input_normalization_and_rejection():
     assert parse_instant_url("https://m.tiktok.com/@alpha/live", dedicated=False) == (
         "tiktok", "alpha", "https://www.tiktok.com/@alpha/live",
     )
+    assert parse_instant_url(
+        "https://www.tiktok.com/@alpha/live?foo=1&next=%2Fignored", dedicated=False,
+    ) == ("tiktok", "alpha", "https://www.tiktok.com/@alpha/live")
+    assert parse_instant_url(
+        "https://m.tiktok.com/@User_Name.1/live?is_from_webapp=1", dedicated=False,
+    ) == ("tiktok", "user_name.1", "https://www.tiktok.com/@user_name.1/live")
+    with pytest.raises(StreamerError):
+        parse_instant_url("https://www.tiktok.com/@alpha/live?foo=1#room", dedicated=False)
     for bad_plat, bad_val in [
         ("tiktok", "a..b"),
         ("tiktok", "https://www.tiktok.com/@alpha/live?foo=1"),
@@ -71,6 +79,15 @@ def test_twitcasting_colon_usernames_and_encoded_urls(tmp_path):
         )
         assert parse_streamer_input("twitcasting", raw_url) == ("twitcasting", expected_id)
         assert validate_account("twitcasting", expected_id) == expected_id
+    for raw_url, expected_id in [
+        ("https://twitcasting.tv/c:foo?x=1", "c:foo"),
+        ("https://twitcasting.tv/c%3Asample_01?ref=%2E%2E%2Fsecret", "c:sample_01"),
+    ]:
+        assert parse_instant_url(raw_url, dedicated=False) == (
+            "twitcasting", expected_id, f"https://twitcasting.tv/{expected_id}",
+        )
+        with pytest.raises(StreamerError):
+            parse_streamer_input("twitcasting", raw_url)
 
     for bad_url in [
         "https://twitcasting.tv/:foo",
@@ -79,7 +96,9 @@ def test_twitcasting_colon_usernames_and_encoded_urls(tmp_path):
         "https://twitcasting.tv/c:..",
         "https://twitcasting.tv/c:a..b",
         "https://twitcasting.tv/c%2Ffoo",
-        "https://twitcasting.tv/c:foo?x=1",
+        "https://twitcasting.tv/c:foo#frag",
+        "https://user:pass@twitcasting.tv/foo?x=1",
+        "https://twitcasting.tv/c:foo?x=1#live",
     ]:
         with pytest.raises(StreamerError):
             parse_instant_url(bad_url, dedicated=False)
