@@ -20,6 +20,14 @@ import sqlalchemy as sa
 from .comment_srt import _timecode, render_srt
 from .database import broadcasts, comments, segments, sessions
 from .files import checked_local_path, file_identity, remove_owned, replace_owned, session_work_lock, write_new
+from .gpu_idle import (
+    IDLE_SUSTAIN_SECONDS,
+    OBSERVATION_STALE_SECONDS,
+    WAIT_SETTLE,
+    WAIT_UNKNOWN,
+    occupancy_reason,
+    query_cuda_occupancy,
+)
 from .maintenance import archive_delete_phase
 from .media import Job, MediaInterrupted, MediaTools, child_environment
 
@@ -216,13 +224,16 @@ def _publish_or_replace(
 class SubtitlePipeline:
     """収集収束後のコメントSRT・音声SRT・統合ASSを単一キュー（推論同時1件・セッション直列化）で管理。"""
 
-    def __init__(self, engine, settings: dict, models, events, *, transcribe_fn=None, archive_control: Path | None = None):
+    def __init__(self, engine, settings: dict, models, events, *, transcribe_fn=None, archive_control: Path | None = None, gpu_occupancy=None):
         self.engine = engine
         self.settings = settings
         self.models = models
         self.events = events
         self.transcribe_fn = transcribe_fn
         self.archive_control = archive_control
+        self._gpu_occupancy = gpu_occupancy or query_cuda_occupancy
+        self._gpu_idle_since: float | None = None
+        self._gpu_observed_at: float | None = None
         self._queue: queue.Queue[tuple[str, str]] = queue.Queue()
         self._queued: set[tuple[str, str]] = set()
         self._session_locks: dict[str, threading.Lock] = {}
@@ -352,9 +363,7 @@ class SubtitlePipeline:
                 break
             try:
                 if kind == "speech":
-                    res = self.run_speech_for_segment(seg_id)
-                    if res.get("speech_state") != "interrupted":
-                        self.run_ass_for_segment(seg_id)
+                    self._start_speech_or_wait(seg_id)
                 elif kind == "ass":
                     self.run_ass_for_segment(seg_id)
                 elif kind == "comment":
@@ -453,6 +462,57 @@ class SubtitlePipeline:
             return {"segment_id": seg_id, "srt_state": "valid"}
 
     # ------------------------------------------------------------ 音声SRT生成
+    def _cuda_wait_reason(self) -> str | None:
+        """cuda の新規開始を保留する理由。開始してよいときは None。"""
+        if self.settings["subtitles"]["speech"]["speech_device"] != "cuda":
+            self._gpu_idle_since = None
+            return None
+        try:
+            sample = self._gpu_occupancy()
+        except Exception:
+            logger.exception("cuda occupancy query failed")
+            self._gpu_idle_since = None
+            return WAIT_UNKNOWN
+        reason = occupancy_reason(sample)
+        now = time.monotonic()
+        if reason:
+            self._gpu_idle_since = None
+            self._gpu_observed_at = now
+            return reason
+        stale = self._gpu_observed_at is None or now - self._gpu_observed_at > OBSERVATION_STALE_SECONDS
+        if self._gpu_idle_since is None or stale:
+            self._gpu_idle_since = now
+            self._gpu_observed_at = now
+            return WAIT_SETTLE
+        self._gpu_observed_at = now
+        if now - self._gpu_idle_since < IDLE_SUSTAIN_SECONDS:
+            return WAIT_SETTLE
+        return None
+
+    def _note_gpu_wait(self, seg_id: str, reason: str) -> None:
+        now_iso = datetime.now(UTC).isoformat()
+        with self.engine.begin() as connection:
+            row = connection.execute(
+                sa.select(segments.c.speech_state, segments.c.speech_error).where(segments.c.id == seg_id)
+            ).first()
+            if row is None or row.speech_state not in (None, "pending"):
+                return
+            if row.speech_state == "pending" and row.speech_error == reason:
+                return
+            connection.execute(segments.update().where(segments.c.id == seg_id).values(
+                speech_state="pending", speech_error=reason[:200], speech_updated_at=now_iso,
+            ))
+        logger.info("speech waiting for idle gpu seg_id=%s reason=%s", seg_id, reason)
+
+    def _start_speech_or_wait(self, seg_id: str) -> None:
+        wait = self._cuda_wait_reason()
+        if wait:
+            self._note_gpu_wait(seg_id, wait)
+            return
+        res = self.run_speech_for_segment(seg_id)
+        if res.get("speech_state") != "interrupted":
+            self.run_ass_for_segment(seg_id)
+
     def run_speech_for_segment(self, seg_id: str) -> dict:
         with self.engine.connect() as connection:
             seg = connection.execute(sa.select(segments).where(segments.c.id == seg_id)).first()
@@ -640,6 +700,8 @@ class SubtitlePipeline:
             # 再読込して最新状態を取得
             with self.engine.connect() as connection:
                 seg = connection.execute(sa.select(segments).where(segments.c.id == seg_id)).first()
+            if seg.speech_state not in {"completed", "empty", "failed", "blocked"}:
+                return {"segment_id": seg_id, "ass_state": seg.ass_state or "pending"}
             now_iso = datetime.now(UTC).isoformat()
             cmt_ok = seg.srt_state == "valid" and seg.srt_path and Path(seg.srt_path).is_file()
             cmt_normal_empty = seg.srt_state == "none"
