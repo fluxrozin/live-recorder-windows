@@ -21,7 +21,12 @@ def upgrade():
             existing_cols = {col["name"] for col in inspector.get_columns(table.name)}
             for col in table.columns:
                 if col.name not in existing_cols:
-                    op.add_column(table.name, col.copy())
+                    copied = col.copy()
+                    was_unique = bool(copied.unique)
+                    copied.unique = False
+                    op.add_column(table.name, copied)
+                    if was_unique:
+                        op.create_index(f"ix_{table.name}_{col.name}", table.name, [col.name], unique=True)
             existing_idx = {idx["name"] for idx in inspector.get_indexes(table.name)}
             for index in table.indexes:
                 if index.name not in existing_idx:

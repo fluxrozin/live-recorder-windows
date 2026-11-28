@@ -206,7 +206,8 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
         assert client.patch(f"/api/v1/streamers/{s1_id}", json={"recording_enabled": False}, headers=headers).status_code == 409
         rev = client.get("/api/v1/streamers").json()["order_revision"]
         assert client.put("/api/v1/streamers/order", json={"ordered_ids": [s2_id, s1_id], "revision": rev}, headers=headers).status_code == 200
-        assert client.put("/api/v1/streamers/order-mode", json={"mode": "custom"}, headers=headers).status_code == 200
+        mode_rev = client.get("/api/v1/streamers").json()["order_revision"]
+        assert client.put("/api/v1/streamers/order-mode", json={"mode": "custom", "revision": mode_rev}, headers=headers).status_code == 200
         assert client.delete(f"/api/v1/streamers/{s1_id}", headers=headers).status_code == 200
     finally:
         engine.dispose()
@@ -290,8 +291,11 @@ def test_speech_stranded_pending_recovery_and_cuda_dll_path(tmp_path):
         with pipe._queue.mutex:
             pipe._queue.queue.clear()
         added = pipe.recover_pending(include_running=False)
-        assert added == 1
+        # srt_state が未設定（NULL）の収束済み区間もコメントSRTの再投入対象にする。
+        assert added == 3
         assert ("speech", "seg_stranded_pending") in pipe._queued
+        assert ("comment", "seg_stranded_pending") in pipe._queued
+        assert ("comment", "seg_running") in pipe._queued
         assert ("speech", "seg_running") not in pipe._queued
     finally:
         engine.dispose()

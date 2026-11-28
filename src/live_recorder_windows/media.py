@@ -113,11 +113,18 @@ class MediaTools:
             "-show_entries", "format=format_name,duration:stream=codec_name,codec_type",
             "-of", "json", str(path),
         ], stderr=subprocess.DEVNULL, timeout=timeout))
-        codecs = [stream.get("codec_name") for stream in details.get("streams", [])
-                  if stream.get("codec_type") == "video"]
-        codec = next((value for value in codecs if value and value not in {"unknown", "none"}), None)
+        def _codec(kind: str) -> str | None:
+            for stream in details.get("streams", []):
+                if stream.get("codec_type") != kind:
+                    continue
+                value = stream.get("codec_name")
+                if value and value not in {"unknown", "none"}:
+                    return value
+            return None
+
+        codec = _codec("video") or _codec("audio")
         if not codec:
-            raise ValueError("映像ストリームのコーデックを確認できません")
+            raise ValueError("映像または音声ストリームのコーデックを確認できません")
         file_format = details["format"]["format_name"]
         seconds = float(details["format"].get("duration", "nan"))
         return codec, file_format, round(seconds * 1000) if math.isfinite(seconds) and seconds > 0 else None
@@ -127,12 +134,14 @@ class MediaTools:
         destination = checked_local_path(destination)
         end = time.monotonic() + timeout
         codec, _, _ = self.probe(source, timeout)
-        parameters = ["-tag:v", "hvc1"] if codec == "hevc" else []
+        audio_only = codec in {"aac", "mp3", "opus", "vorbis", "flac", "pcm_s16le", "pcm_s16be"}
+        parameters = [] if audio_only or codec != "hevc" else ["-tag:v", "hvc1"]
+        streams = ["-map", "0:a:0"] if audio_only else ["-map", "0:v:0", "-map", "0:a:0?"]
         seek = ["-ss", str(trim)] if trim else []
         subprocess.run([
             str(self.ffmpeg), "-hide_banner", "-loglevel", log_level, "-nostdin", "-n",
-            "-protocol_whitelist", "file,pipe", *seek, "-i", str(source), "-map", "0:v:0", "-map", "0:a:0?",
-            "-c", "copy", *parameters, "-f", "mp4", str(destination),
+            "-protocol_whitelist", "file,pipe", *seek, "-i", str(source), *streams,
+            "-c", "copy", *parameters, "-movflags", "+faststart", "-f", "mp4", str(destination),
         ], capture_output=True, check=True, timeout=max(0.001, end - time.monotonic()))
         final_codec, file_format, duration = self.probe(destination, max(0.001, end - time.monotonic()))
         if codec != final_codec or "mp4" not in file_format.split(",") or not duration:
@@ -177,12 +186,48 @@ class MediaTools:
         """確定動画から0秒基準の16kHzモノラルWAVを抽出する（音声推論入力用）。"""
         source = checked_local_path(source)
         destination = checked_local_path(destination)
+        skew_ms = self._av_skew_ms(source, timeout)
+        if skew_ms > 20:
+            audio_filter = f"adelay={skew_ms}:all=1,aresample=async=1:osr=16000:ochl=mono"
+        elif skew_ms < -20:
+            audio_filter = f"atrim=start={(-skew_ms) / 1000:.3f},asetpts=PTS-STARTPTS,aresample=async=1:osr=16000:ochl=mono"
+        else:
+            audio_filter = "aresample=async=1:osr=16000:ochl=mono"
         subprocess.run([
             str(self.ffmpeg), "-hide_banner", "-loglevel", log_level, "-nostdin", "-y",
-            "-protocol_whitelist", "file,pipe", "-i", str(source),
-            "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(destination),
+            "-protocol_whitelist", "file,pipe", "-dts_delta_threshold", "86400", "-i", str(source),
+            "-vn", "-af", audio_filter, "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(destination),
         ], capture_output=True, check=True, timeout=timeout)
         return destination
+
+    def _av_skew_ms(self, source: Path, timeout: float) -> int:
+        """先頭パケットPTSから音声が映像よりどれだけ遅れるか（ミリ秒、音声先行は負）。"""
+        try:
+            details = json.loads(subprocess.check_output([
+                str(self.ffprobe), "-v", "error", "-protocol_whitelist", "file,pipe",
+                "-show_entries", "packet=codec_type,pts_time", "-read_intervals", "%+#20",
+                "-of", "json", str(source),
+            ], stderr=subprocess.DEVNULL, timeout=max(0.2, min(timeout, 8))))
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
+            return 0
+        first_video = first_audio = None
+        for packet in details.get("packets") or []:
+            try:
+                pts = float(packet.get("pts_time"))
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(pts):
+                continue
+            kind = packet.get("codec_type")
+            if kind == "video" and first_video is None:
+                first_video = pts
+            elif kind == "audio" and first_audio is None:
+                first_audio = pts
+            if first_video is not None and first_audio is not None:
+                break
+        if first_video is None or first_audio is None:
+            return 0
+        return int(round((first_audio - first_video) * 1000))
 
 
 def child_environment() -> dict[str, str]:

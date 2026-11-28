@@ -3,6 +3,7 @@
 
 #include <QAction>
 #include <QApplication>
+#include <QSessionManager>
 #include <QCommandLineParser>
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -189,6 +190,10 @@ public:
             tray_.show();
 
         logLine(QStringLiteral("tray initialized project_root=%1").arg(projectRoot_));
+        connect(qApp, &QGuiApplication::commitDataRequest, this, [this](QSessionManager &) {
+            logLine(QStringLiteral("session commit requested; stopping backend"));
+            onStop(false, true);
+        });
         bootstrapConfig();
     }
 
@@ -275,8 +280,16 @@ private:
 
     void onToggleAutoStart(bool checked) {
         QSettings reg(QString::fromLatin1(kRunRegPath), QSettings::NativeFormat);
+        const QString current = reg.value(QString::fromLatin1(kRunValueName)).toString();
+        const QString expected = expectedRunCommand();
+        if (!current.isEmpty() && current != expected) {
+            QMessageBox::warning(nullptr, QStringLiteral("自動起動の登録が一致しません"),
+                QStringLiteral("HKCU Run の登録内容がこのトレイの起動コマンドと異なるため、上書きも削除も行いません。"));
+            refreshAutoStartCheck();
+            return;
+        }
         if (checked) {
-            const QString cmd = expectedRunCommand();
+            const QString cmd = expected;
             if (cmd.size() > kMaxRunCmdChars) {
                 actAutoStart_->setChecked(false);
                 QMessageBox::warning(nullptr, QStringLiteral("自動起動を登録できません"),
@@ -295,11 +308,12 @@ private:
     }
 
     void setVisualState(const QString &stateKey, const QString &tooltip, bool showRecovery = false) {
+        currentVisualState_ = stateKey;
         tray_.setIcon(icons_.value(stateKey, icons_["error"]));
         tray_.setToolTip(tooltip);
         actRecovery_->setVisible(showRecovery);
         const bool busy = operationInFlight_;
-        actStart_->setEnabled(!busy && (stateKey == "stopped" || stateKey == "error"));
+        actStart_->setEnabled(!busy && configLoaded_ && (stateKey == "stopped" || stateKey == "error"));
         actStop_->setEnabled(!busy && (stateKey == "monitoring" || stateKey == "recording" || stateKey == "processing" || stateKey == "transition"));
         actRestart_->setEnabled(!busy && stateKey != "error");
         actOpenWeb_->setEnabled(!busy && !backendUrl_.isEmpty() && stateKey != "stopped" && stateKey != "error");
@@ -406,7 +420,7 @@ private:
                     if (thenRefresh)
                         setVisualState("error", QStringLiteral("LiveRecorder — 設定または対象の読取に失敗（復旧・保守を確認）"), true);
                 }
-                if (thenRefresh)
+                if (thenRefresh && configLoaded_)
                     refreshStatus();
             });
     }
@@ -621,8 +635,9 @@ private:
     void onStop(bool restartAfter, bool quitAfter) {
         if (operationInFlight_)
             return;
-        // 録画中または録画状態不明での停止・再起動・停止して終了は確認必須（既定キャンセル）
-        if (recordingActive_ != 0 && !instanceId_.isEmpty()) {
+        ++generation_;
+        // 停止表示以外で録画中または録画状態不明なら確認必須（既定キャンセル）
+        if (currentVisualState_ != QLatin1String("stopped") && recordingActive_ != 0) {
             if (!confirmDialog(QStringLiteral("停止の確認"),
                     QStringLiteral("録画中または録画状態が不明です。バックエンドを安全停止しますか？")))
                 return;
@@ -760,7 +775,8 @@ private:
                     : QStringLiteral("安全停止確認済みの対象に対して、設定修復とポート／パス設定の変更を実行できます。"));
                 QPushButton *btnStopUnresp = unresponsiveOwned ? box.addButton(QStringLiteral("応答しないバックエンドを停止"), QMessageBox::ActionRole) : nullptr;
                 QPushButton *btnClearStale = staleRuntime ? box.addButton(QStringLiteral("残骸実行情報を整理"), QMessageBox::ActionRole) : nullptr;
-                QPushButton *btnRestore = hasRestoreReq ? box.addButton(QStringLiteral("予約済みDB復元を実行"), QMessageBox::ActionRole) : nullptr;
+                QPushButton *btnRestore = nullptr;
+                Q_UNUSED(hasRestoreReq);
                 QPushButton *btnConfig = safelyStopped ? box.addButton(QStringLiteral("ポート・パス設定を変更..."), QMessageBox::ActionRole) : nullptr;
                 QPushButton *btnLastGood = hasLastGood ? box.addButton(QStringLiteral("最後の正常版へ修復"), QMessageBox::ActionRole) : nullptr;
                 QPushButton *btnDefaults = hasDefaults ? box.addButton(QStringLiteral("配布初期値へ修復"), QMessageBox::ActionRole) : nullptr;
@@ -826,6 +842,10 @@ private:
                             bootstrapConfig();
                         });
                 } else if (btnLastGood && clicked == btnLastGood) {
+                    if (!confirmDialog(QStringLiteral("設定の修復"),
+                            QStringLiteral("最後の正常版の設定へ戻します。現在の運用設定は置き換わります。続行しますか？")))
+                        return;
+                    operationInFlight_ = true;
                     runCli({"recovery", "repair", "--source", "last-good", "--confirm"}, cliTimeoutMs_,
                         [this](int rc, const QByteArray &o, const QByteArray &e, bool) {
                             showActionResult(
@@ -834,9 +854,14 @@ private:
                                 QStringLiteral("トレイメニューの「起動」からバックエンドを再開できます。"),
                                 QStringLiteral("設定の修復に失敗しました。"),
                                 rc, o, e);
+                            operationInFlight_ = false;
                             bootstrapConfig();
                         });
                 } else if (btnDefaults && clicked == btnDefaults) {
+                    if (!confirmDialog(QStringLiteral("設定の修復"),
+                            QStringLiteral("配布初期値へ設定を戻します。現在の運用設定は置き換わります。続行しますか？")))
+                        return;
+                    operationInFlight_ = true;
                     runCli({"recovery", "repair", "--source", "defaults", "--confirm"}, cliTimeoutMs_,
                         [this](int rc, const QByteArray &o, const QByteArray &e, bool) {
                             showActionResult(
@@ -845,6 +870,7 @@ private:
                                 QStringLiteral("トレイメニューの「起動」からバックエンドを再開できます。"),
                                 QStringLiteral("設定の修復に失敗しました。"),
                                 rc, o, e);
+                            operationInFlight_ = false;
                             bootstrapConfig();
                         });
                 } else if (btnRollback && clicked == btnRollback) {
@@ -917,6 +943,7 @@ private:
     bool selfTest_ = false;
     bool initialLaunch_ = true;
     bool configLoaded_ = false;
+    QString currentVisualState_ = QStringLiteral("transition");
     bool operationInFlight_ = false;
     bool healthInFlight_ = false;
     bool failureNotified_ = false;

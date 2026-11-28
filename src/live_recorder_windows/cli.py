@@ -159,7 +159,7 @@ def main(argv=None):
                         parsed = args.value.lower() == "true" if args.value.lower() in {"true", "false"} else None
                         if parsed is None:
                             raise ValueError("true または false を指定してください")
-                    elif isinstance(cur, int) and not args.key.endswith("_monitor_rate"):
+                    elif isinstance(cur, int) and not args.key.endswith(("_monitor_rate", "_gib")):
                         parsed = int(args.value)
                     elif isinstance(cur, (int, float)):
                         parsed = float(args.value)
@@ -172,6 +172,8 @@ def main(argv=None):
                     expanding = is_retention_expansion(
                         before["storage"]["auto_delete_enabled"], before["storage"]["archive_retention_days"],
                         after["storage"]["auto_delete_enabled"], after["storage"]["archive_retention_days"],
+                        old_max=before["storage"]["max_recording_gib"], new_max=after["storage"]["max_recording_gib"],
+                        old_min=before["storage"]["min_free_gib"], new_min=after["storage"]["min_free_gib"],
                     )
                     if expanding and not args.confirm:
                         raise ValueError("自動削除の有効化または保存期限の短縮には --confirm が必要です")
@@ -191,6 +193,8 @@ def main(argv=None):
                             target.control,
                             after["storage"]["auto_delete_enabled"],
                             after["storage"]["archive_retention_days"],
+                            max_gib=float(after["storage"]["max_recording_gib"]),
+                            min_gib=float(after["storage"]["min_free_gib"]),
                         )
                     _write({args.key: parsed}, True)
             else:

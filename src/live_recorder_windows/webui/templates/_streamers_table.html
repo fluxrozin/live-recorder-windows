@@ -38,7 +38,7 @@
               {{ ui.avatar(r.display_name) }}
               <div>
                 <strong>{{ r.display_name }}</strong>
-                <div class="sub">{{ r.platform|svc }} · @{{ r.normalized_id }}</div>
+                <div class="sub">{{ r.platform|svc }} · @{{ r.normalized_id }} · <a href="/recordings?platform={{ r.platform }}&account={{ r.normalized_id }}">履歴</a></div>
               </div>
             </div>
           </td>

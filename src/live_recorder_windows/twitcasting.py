@@ -84,7 +84,9 @@ class TwitCasting:
                 connect=min(remaining, policy["connect_timeout_seconds"]),
             ),
         )
-        if response.status_code == 429 or response.headers.get("X-RateLimit-Remaining") == "0":
+        remaining_header = response.headers.get("X-RateLimit-Remaining")
+        remaining_low = remaining_header is not None and remaining_header.isdecimal() and int(remaining_header) <= 2
+        if response.status_code == 429 or remaining_header == "0" or remaining_low:
             until = time.time() + API_WINDOW_SECONDS
             retry_after = response.headers.get("Retry-After", "")
             if retry_after.isascii() and retry_after.isdecimal() and len(retry_after) <= 10:
@@ -93,6 +95,10 @@ class TwitCasting:
             if reset.isascii() and reset.isdecimal() and len(reset) <= 12:
                 until = max(until, int(reset))
             self.budget.cooldown(API_SCOPE, until)
+        if response.status_code == 401:
+            raise ExternalHeld("公式APIの認証に失敗しました")
+        if response.status_code == 403:
+            raise ExternalHeld("公式APIの利用制限またはアクセス制限を確認しました")
         if response.status_code != 200:
             raise ExternalHeld(f"公式API応答: HTTP {response.status_code}")
         if len(response.content) > 1_000_000 or "json" not in response.headers.get("Content-Type", "").lower():
@@ -109,17 +115,23 @@ class TwitCasting:
         engine=None, session_id: str | None = None,
     ) -> str:
         policy = self.settings["comments"]["twitcasting"]
-        max_errors = max(1, int(self.settings["recording"]["reconnect_max_attempts"]))
+        max_errors = int(self.settings["recording"]["reconnect_max_attempts"])
         cursor = None
         confirmed = False
         had_gap = False
         consecutive_errors = 0
+        polls = 0
         backoff = float(policy["twitcasting_comment_poll_seconds"])
         while not stop.is_set() and time.monotonic() < deadline:
             try:
-                if self.current(deadline).external_id != movie.external_id:
-                    stop.set()
-                    return "changed_broadcast"
+                polls += 1
+                if polls == 1 or polls % 4 == 0:
+                    if self.current(deadline).external_id != movie.external_id:
+                        if hasattr(stop, "stop_session"):
+                            stop.stop_session("broadcast_ended")
+                        else:
+                            stop.set()
+                        return "changed_broadcast"
                 new_cursor, reached = self._comment_pages(movie, save, started, cursor, deadline, stop, policy["page_size"])
                 consecutive_errors = 0
                 backoff = float(policy["twitcasting_comment_poll_seconds"])
@@ -137,7 +149,10 @@ class TwitCasting:
                             reason="twitcasting_page_limit_unreached", started_at=datetime.now(UTC).isoformat(),
                         )
             except Restricted:
-                stop.set()
+                if hasattr(stop, "stop_session"):
+                    stop.stop_session("restricted")
+                else:
+                    stop.set()
                 return "restricted"
             except (ExternalHeld, ValueError, TypeError, KeyError, httpx.HTTPError, OverflowError) as exc:
                 consecutive_errors += 1
@@ -180,7 +195,7 @@ class TwitCasting:
                 number = int(event.event_id)
                 new_ids.add(number)
                 highest = max(highest, number)
-                if (cursor and number <= int(cursor)) or (event.posted_at and event.posted_at < started):
+                if (cursor and number <= int(cursor)) or _posted_before_start(event.posted_at, started):
                     boundary = True
                 else:
                     events.append(event)
@@ -220,7 +235,19 @@ def parse_current_live(account: str, payload: dict) -> Broadcast:
     if not DECIMAL_ID.fullmatch(identifier):
         raise ExternalHeld("Movie IDが不明です")
     title = movie.get("title")
-    return Broadcast("twitcasting", account, identifier, title if isinstance(title, str) else "")
+    created = movie.get("created")
+    started_at = datetime.fromtimestamp(created, UTC).isoformat() if type(created) is int and created > 0 else None
+    return Broadcast(
+        "twitcasting", account, identifier, title if isinstance(title, str) else "",
+        platform_started_at=started_at,
+    )
+
+
+def _posted_before_start(posted: datetime | None, started: datetime) -> bool:
+    """開始秒と同じ秒のコメントは落とさない（秒未満の差だけで先頭を欠落させない）。"""
+    if posted is None:
+        return False
+    return int(posted.timestamp()) < int(started.timestamp())
 
 
 def parse_comment(item: dict) -> Comment:
@@ -432,8 +459,19 @@ def record_live(
         def _recheck_same_movie() -> bool:
             try:
                 return adapter.current(expiry).external_id == movie.external_id
-            except Exception:
+            except Restricted:
+                if hasattr(stop, "stop_session"):
+                    stop.stop_session("restricted")
+                else:
+                    stop.set()
                 return False
+            except ExternalHeld as exc:
+                text = str(exc)
+                if "配信中であることを確認できません" in text:
+                    return False
+                return True
+            except Exception:
+                return True
 
         def _collect_with_anon(save, deadline, comment_stop) -> str:
             pending_anon: dict[str, int] = {}

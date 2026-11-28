@@ -31,9 +31,24 @@
   function toast(message, error = false) {
     const item = document.createElement("div");
     item.className = "toast" + (error ? " toast-error" : "");
-    item.textContent = message;
+    item.setAttribute("role", "status");
+    const text = document.createElement("span");
+    text.textContent = message;
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "btn btn-sm";
+    close.textContent = "閉じる";
+    close.addEventListener("click", () => item.remove());
+    item.append(text, close);
     $("#toasts").append(item);
-    setTimeout(() => item.remove(), error ? 9000 : 4500);
+    const hold = error ? 9000 : 4500;
+    let timer = setTimeout(() => item.remove(), hold);
+    const pause = () => clearTimeout(timer);
+    const resume = () => { timer = setTimeout(() => item.remove(), hold); };
+    item.addEventListener("mouseenter", pause);
+    item.addEventListener("mouseleave", resume);
+    item.addEventListener("focusin", pause);
+    item.addEventListener("focusout", resume);
   }
   async function api(method, url, data) {
     const response = await fetch(url, {
@@ -423,6 +438,7 @@
         for (const field of fields) { if (field.dataset.key in values) field.dataset.initial = field.dataset.kind === "bool" ? String(field.checked) : field.value; fields.forEach(clearError); }
         const pending = result.json.pending_restart.length;
         $("#save-text").dataset.result = pending ? `保存しました（再起動後に反映される設定 ${pending}件）` : "保存しました";
+        if (values["web.display_font"]) document.documentElement.dataset.font = values["web.display_font"];
         refresh();
         toast("設定を保存しました");
         return;
@@ -487,10 +503,18 @@
         if (result.ok) { input.value = ""; status.textContent = "設定済み（再起動後に反映）"; $("[data-secret-delete]", form).disabled = false; toast("認証情報を保存しました。再起動後に反映されます"); }
         else message.textContent = errorText(result);
       });
-      $("[data-secret-delete]", form).addEventListener("click", async () => {
-        const result = await api("DELETE", `/api/v1/credentials/${ref}`);
-        if (result.ok) { status.textContent = "未設定（再起動後に反映）"; $("[data-secret-delete]", form).disabled = true; toast("認証情報を削除しました"); }
-        else message.textContent = errorText(result);
+      $("[data-secret-delete]", form).addEventListener("click", async (event) => {
+        if (!window.confirm("この認証情報を削除しますか？")) return;
+        const button = event.currentTarget;
+        button.disabled = true;
+        try {
+          const result = await api("DELETE", `/api/v1/credentials/${ref}`);
+          if (result.ok) { status.textContent = "未設定（再起動後に反映）"; toast("認証情報を削除しました"); }
+          else { message.textContent = errorText(result); button.disabled = false; }
+        } catch {
+          message.textContent = "通信に失敗しました";
+          button.disabled = false;
+        }
       });
     }
     refresh();
@@ -692,8 +716,13 @@
     }
     const orderMode = event.target.closest("[data-order-mode]");
     if (orderMode) {
-      const result = await api("PUT", "/api/v1/streamers/order-mode", { mode: orderMode.dataset.orderMode });
-      if (result.ok) { location.reload(); } else { toast(errorText(result), true); }
+      const table = $("#streamers-table");
+      const revision = table ? Number(table.dataset.orderRev || 0) : reorder.revision;
+      orderMode.disabled = true;
+      try {
+        const result = await api("PUT", "/api/v1/streamers/order-mode", { mode: orderMode.dataset.orderMode, revision });
+        if (result.ok) { location.reload(); } else { toast(errorText(result), true); }
+      } finally { orderMode.disabled = false; }
       return;
     }
     const editBtn = event.target.closest("[data-edit-streamer]");
@@ -724,44 +753,71 @@
     const checkBtn = event.target.closest("[data-check-streamer]");
     if (checkBtn) {
       checkBtn.disabled = true;
-      const result = await api("POST", `/api/v1/streamers/${checkBtn.dataset.checkStreamer}/check`);
-      checkBtn.disabled = false;
-      if (result.ok) { toast(`状態確認：${result.json.state}${result.json.reason ? "（" + result.json.reason + "）" : ""}`); markRegions(["streamers"]); }
-      else toast(errorText(result), true);
+      try {
+        const result = await api("POST", `/api/v1/streamers/${checkBtn.dataset.checkStreamer}/check`);
+        if (result.ok) { toast(`状態確認：${result.json.state}${result.json.reason ? "（" + result.json.reason + "）" : ""}`); markRegions(["streamers"]); }
+        else toast(errorText(result), true);
+      } finally { checkBtn.disabled = false; }
       return;
     }
     const regenCmt = event.target.closest("[data-regen-comment]");
     if (regenCmt) {
       regenCmt.disabled = true;
-      const result = await api("POST", `/api/v1/segments/${regenCmt.dataset.regenComment}/comment-srt`, { sync_offset_ms: Number(regenCmt.dataset.offset || 0) });
-      regenCmt.disabled = false;
-      if (result.ok) { toast("コメントSRTを再生成しました"); location.reload(); }
-      else toast(errorText(result), true);
+      try {
+        const result = await api("POST", `/api/v1/segments/${regenCmt.dataset.regenComment}/comment-srt`, { sync_offset_ms: Number(regenCmt.dataset.offset || 0) });
+        if (result.ok) { toast("コメントSRTを再生成しました"); location.reload(); }
+        else toast(errorText(result), true);
+      } finally { regenCmt.disabled = false; }
       return;
     }
     const regenSp = event.target.closest("[data-regen-speech]");
     if (regenSp) {
       regenSp.disabled = true;
-      const result = await api("POST", `/api/v1/segments/${regenSp.dataset.regenSpeech}/speech`);
-      if (result.ok) { toast("音声SRTの再生成を受け付けました"); markRegions(["speech", "dashboard"]); }
-      else { regenSp.disabled = false; toast(errorText(result), true); }
+      try {
+        const result = await api("POST", `/api/v1/segments/${regenSp.dataset.regenSpeech}/speech`);
+        if (result.ok) { toast("音声SRTの再生成を受け付けました"); markRegions(["speech", "dashboard"]); }
+        else toast(errorText(result), true);
+      } finally { regenSp.disabled = false; }
       return;
     }
     const regenAss = event.target.closest("[data-regen-ass]");
     if (regenAss) {
       regenAss.disabled = true;
-      const result = await api("POST", `/api/v1/segments/${regenAss.dataset.regenAss}/ass`);
-      regenAss.disabled = false;
-      if (result.ok) { toast("統合ASSの再生成を受け付けました"); markRegions(["speech"]); }
-      else toast(errorText(result), true);
+      try {
+        const result = await api("POST", `/api/v1/segments/${regenAss.dataset.regenAss}/ass`);
+        if (result.ok) { toast("統合ASSの再生成を受け付けました"); markRegions(["speech"]); }
+        else toast(errorText(result), true);
+      } finally { regenAss.disabled = false; }
       return;
     }
-    if (event.target.closest("#retry-failed-speech")) {
-      const btn = $("#retry-failed-speech");
-      btn.disabled = true;
-      const result = await api("POST", "/api/v1/speech/retry-failed");
-      if (result.ok) { toast(`失敗・保留の音声字幕 ${result.json.queued} 件を再試行キューへ追加しました`); markRegions(["speech", "dashboard"]); }
-      else { btn.disabled = false; toast(errorText(result), true); }
+    const retrySpeech = event.target.closest("#retry-failed-speech");
+    if (retrySpeech) {
+      retrySpeech.disabled = true;
+      try {
+        const result = await api("POST", "/api/v1/speech/retry-failed");
+        if (result.ok) { toast(`失敗・保留の音声字幕 ${result.json.queued} 件を再試行キューへ追加しました`); markRegions(["speech", "dashboard"]); }
+        else toast(errorText(result), true);
+      } finally { retrySpeech.disabled = false; }
+      return;
+    }
+    const recStart = event.target.closest("#reconcile-start");
+    if (recStart) {
+      recStart.disabled = true;
+      try {
+        const result = await api("POST", "/api/v1/storage/reconcile");
+        if (result.ok) { toast("ストレージ照合を開始しました"); markRegions(["storage", "system"]); }
+        else toast(errorText(result), true);
+      } finally { recStart.disabled = false; }
+      return;
+    }
+    const recCancel = event.target.closest("#reconcile-cancel");
+    if (recCancel) {
+      recCancel.disabled = true;
+      try {
+        const result = await api("POST", "/api/v1/storage/reconcile/cancel");
+        if (result.ok) toast("ストレージ照合の取消を受け付けました");
+        else toast(errorText(result), true);
+      } finally { recCancel.disabled = false; }
       return;
     }
     const modelDl = event.target.closest("[data-model-download]");
@@ -885,25 +941,7 @@
     });
   }
 
-  // ---------- M6 保守操作（ストレージ照合・アーカイブ削除） ----------
-  const recStart = $("#reconcile-start");
-  if (recStart) {
-    recStart.addEventListener("click", async () => {
-      recStart.disabled = true;
-      const result = await api("POST", "/api/v1/storage/reconcile");
-      recStart.disabled = false;
-      if (result.ok) { toast("ストレージ照合を開始しました"); setTimeout(() => location.reload(), 600); }
-      else toast(errorText(result), true);
-    });
-  }
-  const recCancel = $("#reconcile-cancel");
-  if (recCancel) {
-    recCancel.addEventListener("click", async () => {
-      const result = await api("POST", "/api/v1/storage/reconcile/cancel");
-      if (result.ok) toast("ストレージ照合の取消を受け付けました");
-      else toast(errorText(result), true);
-    });
-  }
+  // ---------- M6 保守操作（アーカイブ削除。照合ボタンは領域更新後も効くよう文書へ委譲） ----------
   const archDelForm = $("#archive-del-form");
   if (archDelForm) {
     archDelForm.addEventListener("submit", async (event) => {

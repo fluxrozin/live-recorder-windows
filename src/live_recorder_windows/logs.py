@@ -4,15 +4,41 @@ from __future__ import annotations
 
 import logging
 import re
+import traceback
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from .files import checked_local_path
 
 LOG_LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[^\s]*)\s+(DEBUG|INFO|WARNING|ERROR|CRITICAL)\s+\[([^\]]+)\]\s*(.*)$")
-SECRET_REDACT_RE = re.compile(r"(LIVE_RECORDER_[A-Z0-9_]+|Authorization|Bearer|Basic|Cookie|Set-Cookie|token|secret|password)\s*[:=]\s*\S+", re.IGNORECASE)
+AUTH_HEADER_RE = re.compile(r"(?i)(authorization\s*:\s*(?:bearer|basic)\s+)\S+")
+QUERY_SECRET_RE = re.compile(r"(?i)([?&](?:token|sig|signature|api[_-]?key|access[_-]?token|expires)=)[^&\s]+")
+SECRET_REDACT_RE = re.compile(
+    r"(LIVE_RECORDER_[A-Z0-9_]+|api[_-]?key|client[_-]?secret|access[_-]?token|"
+    r"Authorization|Bearer|Basic|Cookie|Set-Cookie|token|secret|password)"
+    r"(\s*[:=]\s*|\s+)(?!\[REDACTED\])\S+",
+    re.IGNORECASE,
+)
 DIAGNOSTIC_URL_RE = re.compile(r"(?:https?|wss?)://[^\s\"'<>]+", re.IGNORECASE)
-LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
+LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+
+
+class _RedactFilter(logging.Filter):
+    """記録段階でメッセージとトレースバックの秘密をマスクする。"""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        # 書式文字列の % を先に壊すと logging が引数を展開できない。引数があるときは引数だけをマスクする。
+        if not record.args and isinstance(record.msg, str):
+            record.msg = redact(record.msg)
+        if record.args:
+            if isinstance(record.args, dict):
+                record.args = {key: redact(value) if isinstance(value, str) else value for key, value in record.args.items()}
+            else:
+                record.args = tuple(redact(value) if isinstance(value, str) else value for value in record.args)
+        if record.exc_info:
+            record.exc_text = redact("".join(traceback.format_exception(*record.exc_info)))
+            record.exc_info = None
+        return True
 
 
 def configure_file_logging(state_dir: Path, settings: dict) -> Path:
@@ -34,7 +60,10 @@ def configure_file_logging(state_dir: Path, settings: dict) -> Path:
             encoding="utf-8",
         )
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s", "%Y-%m-%dT%H:%M:%S%z"))
+        handler.addFilter(_RedactFilter())
         logger.addHandler(handler)
+    if not any(isinstance(item, _RedactFilter) for item in handler.filters):
+        handler.addFilter(_RedactFilter())
     for extra_name in ("uvicorn.error", "asyncio"):
         extra_logger = logging.getLogger(extra_name)
         extra_logger.setLevel(level)
@@ -45,7 +74,9 @@ def configure_file_logging(state_dir: Path, settings: dict) -> Path:
 
 
 def redact(text: str) -> str:
-    return SECRET_REDACT_RE.sub(r"\1=[REDACTED]", text)
+    masked = AUTH_HEADER_RE.sub(r"\1[REDACTED]", text)
+    masked = QUERY_SECRET_RE.sub(r"\1[REDACTED]", masked)
+    return SECRET_REDACT_RE.sub(lambda match: f"{match.group(1)}=[REDACTED]", masked)
 
 
 def redact_diagnostic(text: str) -> str:

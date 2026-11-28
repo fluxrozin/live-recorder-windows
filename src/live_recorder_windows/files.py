@@ -3,6 +3,7 @@ import msvcrt
 import os
 import stat
 import tempfile
+import threading
 from contextlib import contextmanager
 from ctypes import wintypes
 from pathlib import Path
@@ -43,6 +44,28 @@ def require_ntfs(path: Path) -> None:
         raise ctypes.WinError(ctypes.get_last_error())
     if filesystem.value.upper() != "NTFS":
         raise ValueError("管理領域にはWindowsローカルNTFSが必要です")
+
+
+def volume_mounted(path: Path) -> bool:
+    """ドライブ未接続をファイル不在と区別する。未マウントは削除・欠損断定をしない。"""
+    drive = path.drive
+    if not drive or drive.startswith("\\\\"):
+        return False
+    return Path(drive + "\\").exists()
+
+
+_session_locks: dict[str, threading.RLock] = {}
+_session_guard = threading.Lock()
+
+
+def session_work_lock(session_id: str) -> threading.RLock:
+    """同一セッションの字幕生成・置換・削除を直列化する。"""
+    with _session_guard:
+        lock = _session_locks.get(session_id)
+        if lock is None:
+            lock = threading.RLock()
+            _session_locks[session_id] = lock
+        return lock
 
 
 def file_identity(path: Path) -> tuple[int, int]:
@@ -110,6 +133,31 @@ def publish_new(source: Path, destination: Path, *, expected_id: tuple[int, int]
             ctypes.memmove(ctypes.addressof(storage) + _RenameInfo.name.offset, name, len(name))
             if not api.SetFileInformationByHandle(handle, 3, storage, size):
                 raise ctypes.WinError(ctypes.get_last_error())
+
+
+def replace_owned(source: Path, destination: Path, expected_id: tuple[int, int]) -> None:
+    """管理済みファイルを、実体照合の直後に同一ボリュームの一時ファイルへ置換する。"""
+    source = checked_local_path(source)
+    destination = checked_local_path(destination)
+    if source == destination or source.parent != destination.parent:
+        raise ValueError("同一ディレクトリ内の別ファイルから置換する必要があります")
+    name = str(destination).encode("utf-16-le")
+    size = max(ctypes.sizeof(_RenameInfo), _RenameInfo.name.offset + len(name) + ctypes.sizeof(wintypes.WCHAR))
+    storage = ctypes.create_string_buffer(size)
+    info = _RenameInfo.from_buffer(storage)
+    info.replace_existing = True
+    with _owned_handle(destination) as (_, _, details):
+        if _identity(details, destination) != expected_id:
+            raise ValueError("置換前にファイル実体が変更されました")
+        volume = details.st_dev
+    with _owned_handle(source) as (api, handle, src_details):
+        identity = _identity(src_details, source)
+        if identity[0] != volume:
+            raise ValueError("同一ボリューム上の一時ファイルが必要です")
+        info.name_length = len(name)
+        ctypes.memmove(ctypes.addressof(storage) + _RenameInfo.name.offset, name, len(name))
+        if not api.SetFileInformationByHandle(handle, 3, storage, size):
+            raise ctypes.WinError(ctypes.get_last_error())
 
 
 def remove_owned(path: Path, expected_id: tuple[int, int]) -> None:

@@ -40,24 +40,24 @@
 
 ```powershell
 # 読取系 GET の例
-curl.exe -sS http://127.0.0.1:8787/api/v1/health
+curl.exe -sS http://127.0.0.1:8082/api/v1/health
 
 # 変更系 POST の例（`/` から CSRF トークンを取得して送る）
-$html = curl.exe -sS http://127.0.0.1:8787/
+$html = curl.exe -sS http://127.0.0.1:8082/
 $csrf = ([regex]::Match($html, 'name="csrf-token"\s+content="([^"]+)"')).Groups[1].Value
-curl.exe -sS -X POST http://127.0.0.1:8787/api/v1/system/scans `
-  -H "Origin: http://127.0.0.1:8787" `
+curl.exe -sS -X POST http://127.0.0.1:8082/api/v1/storage/reconcile `
+  -H "Origin: http://127.0.0.1:8082" `
   -H "X-CSRF-Token: $csrf"
 ```
 
 ```python
 import re, urllib.request
 
-base = "http://127.0.0.1:8787"
+base = "http://127.0.0.1:8082"
 html = urllib.request.urlopen(f"{base}/").read().decode("utf-8")
 csrf = re.search(r'name="csrf-token"\s+content="([^"]+)"', html).group(1)
 req = urllib.request.Request(
-    f"{base}/api/v1/system/scans",
+    f"{base}/api/v1/storage/reconcile",
     method="POST",
     headers={"Origin": base, "X-CSRF-Token": csrf},
 )

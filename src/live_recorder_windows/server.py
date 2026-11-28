@@ -17,7 +17,7 @@ from sqlalchemy import func, select
 from . import __version__, web
 from .database import open_database, sessions
 from .files import write_new
-from .logs import configure_file_logging
+from .logs import configure_file_logging, redact
 from .maintenance import (
     StorageReconciler,
     compute_code_revision,
@@ -88,6 +88,8 @@ class Service:
         self.log_file = configure_file_logging(self.state_dir, settings)
         self.instance_id = str(uuid4())
         self.stopping = False
+        self._stop_lock = threading.Lock()
+        self._workers_stopped = False
         self.started = time.monotonic()
         self.last_heartbeat = self.started
         self.csrf = secrets.token_urlsafe(32)
@@ -173,23 +175,7 @@ class Service:
             return JSONResponse(error_body(exc.status, exc.message, exc.extra.get("fields")), status_code=exc.status)
         return self.web.error_page(exc.status, exc.message)
 
-    async def security(self, request: Request, call_next):
-        hosts = request.headers.getlist("host")
-        origins = request.headers.getlist("origin")
-        allowed = self.origin_for.get(hosts[0]) if len(hosts) == 1 else None
-        if allowed is None or (origins and origins != [allowed]):
-            return JSONResponse(error_body(403, "許可されていない接続元です"), status_code=403)
-        if request.method not in {"GET", "HEAD"}:
-            if not any(request.method == method and pattern.fullmatch(request.url.path) for method, pattern in MUTATIONS):
-                return JSONResponse(error_body(405, "この操作は公開されていません"), status_code=405)
-            try:
-                self.web.authorize(request)
-                length = request.headers.get("content-length", "0")
-                if not length.isascii() or not length.isdecimal() or int(length) > MAX_BODY:
-                    raise Rejected(413, "本文が大きすぎます")
-            except Rejected as exc:
-                return JSONResponse(error_body(exc.status, exc.message), status_code=exc.status)
-        response = await call_next(request)
+    def _secure(self, response, request: Request):
         static = request.url.path.startswith("/static/")
         response.headers["Cache-Control"] = "public, max-age=31536000, immutable" if static else "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -203,6 +189,28 @@ class Service:
         else:
             response.headers["Content-Security-Policy"] = "default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'"
         return response
+
+    async def security(self, request: Request, call_next):
+        if len(request.url.query.encode("utf-8")) > 8192:
+            return self._secure(JSONResponse(error_body(413, "クエリが大きすぎます"), status_code=413), request)
+        hosts = request.headers.getlist("host")
+        origins = request.headers.getlist("origin")
+        allowed = self.origin_for.get(hosts[0]) if len(hosts) == 1 else None
+        if allowed is None or (origins and origins != [allowed]):
+            return self._secure(JSONResponse(error_body(403, "許可されていない接続元です"), status_code=403), request)
+        if request.method not in {"GET", "HEAD"}:
+            if request.headers.get("sec-fetch-site") == "cross-site":
+                return self._secure(JSONResponse(error_body(403, "別サイトからの操作は受け付けません"), status_code=403), request)
+            if not any(request.method == method and pattern.fullmatch(request.url.path) for method, pattern in MUTATIONS):
+                return self._secure(JSONResponse(error_body(405, "この操作は公開されていません"), status_code=405), request)
+            try:
+                self.web.authorize(request)
+                length = request.headers.get("content-length", "0")
+                if not length.isascii() or not length.isdecimal() or int(length) > MAX_BODY:
+                    raise Rejected(413, "本文が大きすぎます")
+            except Rejected as exc:
+                return self._secure(JSONResponse(error_body(exc.status, exc.message), status_code=exc.status), request)
+        return self._secure(await call_next(request), request)
 
     def health(self):
         count = None
@@ -271,9 +279,7 @@ class Service:
                         logger.info("graceful stop requested instance_id=%s", self.instance_id)
                         self._maint_stop.set()
                         self.reconciler.cancel()
-                        await asyncio.to_thread(self.monitor.stop)
-                        await asyncio.to_thread(self.recorder.shutdown)
-                        await asyncio.to_thread(self.subtitles.stop)
+                        await asyncio.to_thread(self._stop_workers)
                         server.should_exit = True
                 await asyncio.sleep(0.1)
 
@@ -286,9 +292,38 @@ class Service:
                 self.stopping = True
                 self._maint_stop.set()
                 self.reconciler.cancel()
-                self.monitor.stop()
-                self.recorder.shutdown()
-                self.subtitles.stop()
+                self._stop_workers()
+
+    def _stop_workers(self) -> None:
+        with self._stop_lock:
+            if self._workers_stopped:
+                return
+            self._workers_stopped = True
+        runtime = self.settings["runtime"]
+        deadline = time.monotonic() + min(
+            float(runtime["shutdown_timeout_seconds"]),
+            float(runtime["force_stop_boundary_seconds"]),
+        )
+        self.monitor.stop()
+        errors: list[BaseException] = []
+
+        def _join(label: str, fn) -> None:
+            try:
+                fn()
+            except BaseException as exc:
+                errors.append(exc)
+                logger.error("%s stop failed: %s", label, redact(str(exc)))
+
+        threads = [
+            threading.Thread(target=_join, args=("recorder", lambda: self.recorder.shutdown(max(0.05, deadline - time.monotonic()))), daemon=True),
+            threading.Thread(target=_join, args=("subtitles", lambda: self.subtitles.stop(max(0.05, deadline - time.monotonic()))), daemon=True),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        if any(thread.is_alive() for thread in threads) or errors:
+            logger.error("shutdown budget exhausted or a worker stop failed instance_id=%s", self.instance_id)
 
 
 def start(target: Target, *, auto_restart: bool = False):

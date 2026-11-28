@@ -4,25 +4,6 @@
 <div class="page-head"><h1>システム状態</h1></div>
 <div class="layout-main">
   <div class="stack" data-region="system" data-src="/partials/system" data-on="system sessions dashboard speech streamers history *" data-periodic="true">{% include "_system_body.html" %}</div>
-  <div class="stack">
-    <section class="panel" aria-labelledby="cap-title">
-      <div class="panel-head"><h2 id="cap-title">保存容量・ストレージ照合</h2></div>
-      <dl class="kv">
-        <div><dt>管理容量</dt><dd class="num">{{ cap.managed|size }}{% if cap.limit %} / {{ cap.limit }} GiB{% else %}（上限なし）{% endif %}</dd></div>
-        <div><dt>ボリューム空き</dt><dd class="num">{{ cap.free|size }}</dd></div>
-        <div><dt>最低空き容量</dt><dd class="num">{{ cap.min_free }} GiB</dd></div>
-        <div><dt>確定した録画</dt><dd class="num">{{ cap.totals.finished|num }} 件</dd></div>
-        <div><dt>最新ストレージ照合</dt><dd class="num" id="reconcile-status">{% if reconcile %}{{ reconcile.state }}（確認 {{ reconcile.checked }} / 正常 {{ reconcile.ok }} / 異常 {{ reconcile.anomaly_total }} / 未確認 {{ reconcile.unconfirmed }}）{% else %}未実施{% endif %}</dd></div>
-      </dl>
-      <div class="actions tight-top">
-        <button type="button" class="btn btn-sm" id="reconcile-start">ストレージ照合を実行</button>
-        <button type="button" class="btn btn-sm" id="reconcile-cancel">照合を取消</button>
-      </div>
-    </section>
-    <section class="panel" aria-labelledby="auth-title">
-      <div class="panel-head"><h2 id="auth-title">認証情報</h2><a class="btn btn-sm" href="/settings">設定で登録</a></div>
-      <dl class="kv">{% for s in secrets %}<div><dt>{{ s.label }}</dt><dd>{{ {"unset": "未設定", "stored": "設定済み", "environment": "環境変数で設定済み"}[s.state] }}</dd></div>{% endfor %}</dl>
-    </section>
-  </div>
+  <div class="stack" data-region="storage" data-src="/partials/system/storage" data-on="system *">{% include "_system_storage.html" %}</div>
 </div>
 {% endblock %}

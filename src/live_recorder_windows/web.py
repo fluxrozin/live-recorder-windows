@@ -11,6 +11,7 @@ import math
 import os
 import re
 import tempfile
+import threading
 import time
 from datetime import UTC, date, datetime, timedelta
 from importlib.metadata import version
@@ -70,6 +71,7 @@ def asset_version() -> str:
 class Web:
     def __init__(self, service):
         self.service = service
+        self._config_lock = threading.Lock()
         self.asset_v = asset_version()
         self.env = Environment(loader=FileSystemLoader(ROOT / "templates"), autoescape=select_autoescape(["html"]), trim_blocks=True, lstrip_blocks=True)
         self.env.filters.update(
@@ -96,6 +98,7 @@ class Web:
             "/partials/speech/cues": self.partial_speech_cues,
             "/partials/comments": self.partial_comments,
             "/partials/system": self.partial_system,
+            "/partials/system/storage": self.partial_system_storage,
             "/partials/logs": self.partial_logs,
             "/api/v1/events": self.events_stream,
             "/api/v1/dashboard": self.api_dashboard, "/api/v1/system": self.api_system,
@@ -224,7 +227,7 @@ class Web:
         size_limit = self.settings["web"]["max_page_size"]
         try:
             page = int(params.get("page", "1"))
-            size = int(params.get("page_size", str(self.settings["web"]["default_page_size"])))
+            size = int(params.get("page_size", params.get("size", str(self.settings["web"]["default_page_size"]))))
         except ValueError:
             raise Rejected(422, "ページ指定が不正です") from None
         if page < 1 or not 1 <= size <= size_limit or page > 10**6:
@@ -561,6 +564,13 @@ class Web:
             failures=list(self.recorder.failures), diag=diag_payload,
         )
 
+    async def partial_system_storage(self, request: Request):
+        return self.render(
+            "_system_storage.html", cap=self.capacity(),
+            secrets=self.secret_states(ALL_LABELS),
+            reconcile=self.service.reconciler.latest(),
+        )
+
     def _logs_model(self, request: Request) -> dict:
         page, size = self._page_params(request)
         params = request.query_params
@@ -622,6 +632,10 @@ class Web:
                 "effective": {row["key"]: row["effective"] for row in model["rows"]}}
 
     def _atomic_update_toml(self, updater) -> dict:
+        with self._config_lock:
+            return self._atomic_update_toml_locked(updater)
+
+    def _atomic_update_toml_locked(self, updater) -> dict:
         target = self.service.target
         raw = target.config.read_bytes()
         document = tomlkit.parse(raw.decode("utf-8"))
@@ -679,6 +693,8 @@ class Web:
             expanding = maint_svc.is_retention_expansion(
                 before["storage"]["auto_delete_enabled"], before["storage"]["archive_retention_days"],
                 after["storage"]["auto_delete_enabled"], after["storage"]["archive_retention_days"],
+                old_max=before["storage"]["max_recording_gib"], new_max=after["storage"]["max_recording_gib"],
+                old_min=before["storage"]["min_free_gib"], new_min=after["storage"]["min_free_gib"],
             )
             if expanding and not confirm_expansion:
                 raise Rejected(409, "自動削除の有効化または保存期限の短縮には明示確認が必要です")
@@ -696,6 +712,7 @@ class Web:
         if "paths.recording_root" in values:
             new_root = configured_path(merged["paths"]["recording_root"])
             self.recorder.recording = new_root
+            self.service.reconciler.recording_root = new_root
             self.service.recording_ready = self.service.target.media_ready(self.service.settings, new_root)
             self.recorder.ready_media = self.service.recording_ready
         if expanding or "storage.auto_delete_enabled" in values or "storage.archive_retention_days" in values:
@@ -703,6 +720,8 @@ class Web:
                 self.service.target.control,
                 merged["storage"]["auto_delete_enabled"],
                 merged["storage"]["archive_retention_days"],
+                max_gib=float(merged["storage"]["max_recording_gib"]),
+                min_gib=float(merged["storage"]["min_free_gib"]),
             )
         if "logging.log_level" in values:
             logging.getLogger("live_recorder_windows").setLevel(getattr(logging, self.service.settings["logging"]["log_level"], logging.INFO))
@@ -805,8 +824,13 @@ class Web:
     async def api_streamers_order_mode(self, request: Request):
         body = await self.read_json(request)
         mode = body.get("mode")
-        if set(body) != {"mode"} or mode not in {"default", "custom"}:
-            raise Rejected(422, "mode は default または custom を指定してください")
+        revision = body.get("revision")
+        if set(body) != {"mode", "revision"} or mode not in {"default", "custom"} or type(revision) is not int:
+            raise Rejected(422, "mode と revision を指定してください")
+        with self.service.engine.connect() as connection:
+            current = streamer_svc.get_order_revision(connection)
+        if current != revision:
+            raise Rejected(409, "配信者の並びが別の操作で更新されています。画面を更新してください")
         merged = self._atomic_update_toml(lambda doc, _: meta.assign(doc, "web.streamer_order_mode", mode))
         meta.assign(self.service.settings, "web.streamer_order_mode", merged["web"]["streamer_order_mode"])
         self.service.events.notify("streamers")
@@ -884,8 +908,21 @@ class Web:
             received.extend(chunk)
             if len(received) > MAX_BODY:
                 raise Rejected(413, "本文が大きすぎます")
+        def _pairs(pairs):
+            seen = set()
+            body_map = {}
+            for key, value in pairs:
+                if key in seen:
+                    raise ValueError("duplicate key")
+                seen.add(key)
+                body_map[key] = value
+            return body_map
+
         try:
-            body = json.loads(received.decode("utf-8"))
+            body = json.loads(
+                received.decode("utf-8"), object_pairs_hook=_pairs,
+                parse_constant=lambda _value: (_ for _ in ()).throw(ValueError("non-finite")),
+            )
         except (UnicodeDecodeError, ValueError):
             raise Rejected(400, "JSONを解釈できません") from None
         if not isinstance(body, dict):
@@ -1008,7 +1045,11 @@ def coerce(value, kind: str, current):
         raise TypeError
     if not math.isfinite(value):
         raise ValueError
-    return int(value) if kind == "int" else (float(value) if type(current) is float else value)
+    if kind == "int":
+        if type(value) is not int:
+            raise TypeError
+        return value
+    return float(value) if type(current) is float else value
 
 
 def field_errors(message: str, values: dict) -> dict:

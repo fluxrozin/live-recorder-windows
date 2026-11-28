@@ -19,6 +19,7 @@ from .capture import Broadcast, Comment, ensure_broadcast, same_tiktok_live, sto
 from .database import broadcasts
 from .external import Budget, ExternalHeld
 from .logs import redact_diagnostic
+from .retry_budget import budget_owner_key, record_gap, reserve_attempt
 
 logger = logging.getLogger("live_recorder_windows")
 
@@ -297,6 +298,8 @@ def collect_tiktok_comments(
     budget: Budget, expires: float, api_key: str | None, settings: dict,
     expected_room_id: str | None = None, client_factory=None,
     current_identity: Callable[[], Broadcast] | None = None,
+    engine=None, session_id: str | None = None, mode: str | None = None,
+    broadcast_id: int | None = None,
 ) -> dict[str, Any]:
     """TikTokLive 7.x による独立コメント収集（遅延import・同一性照合・Euler予算計上・有限指数バックオフ再接続）。"""
     stats: dict[str, Any] = {"state": "failed", "received": 0, "dropped": 0, "reconnects": 0, "reason": "unstarted"}
@@ -322,6 +325,13 @@ def collect_tiktok_comments(
         disconnected = asyncio.Event()
         mismatch = False
         observed_stream = observed_room = None
+        pending: list[Comment] = []
+        batch_size = max(1, int(settings["comments"]["collection"]["queue_batch_size"]))
+
+        def _flush() -> None:
+            if pending:
+                save(list(pending))
+                pending.clear()
 
         def _still_matches() -> bool:
             expected = current_identity() if current_identity is not None else broadcast
@@ -348,7 +358,9 @@ def collect_tiktok_comments(
             if buf.verify(observed_stream, observed_room):
                 flushed = buf.flush_verified()
                 if flushed:
-                    save(flushed)
+                    pending.extend(flushed)
+                    if len(pending) >= batch_size:
+                        _flush()
                 stats["state"] = "complete"
                 stats["reason"] = "connected"
             else:
@@ -366,7 +378,9 @@ def collect_tiktok_comments(
             stats["received"] += 1
             ready = buf.push(item)
             if ready:
-                save(ready)
+                pending.extend(ready)
+                if len(pending) >= batch_size:
+                    _flush()
 
         @client.on(DisconnectEvent)
         async def _on_disconnect(_event):
@@ -407,9 +421,28 @@ def collect_tiktok_comments(
                 except Exception:
                     pass
             stats["dropped"] += buf.dropped
+            _flush()
         return not mismatch
 
+    def _terminal_reason(exc: BaseException) -> str | None:
+        name = type(exc).__name__
+        if name in {"UserOfflineError", "LiveEndEvent"}:
+            return "broadcast_ended"
+        if name == "AgeRestrictedError":
+            return "restricted"
+        return None
+
     while not stop.is_set() and time.monotonic() < deadline:
+        if engine is not None and session_id and mode and broadcast_id:
+            allowed, _, denied = reserve_attempt(
+                engine, owner_key=budget_owner_key(mode, broadcast_id, session_id, "comment"),
+                job_kind="comment", max_attempts=max_reconnects,
+            )
+            if not allowed:
+                stats["reason"] = denied or "comment_budget"
+                if stats["state"] == "complete":
+                    stats["state"] = "partial"
+                break
         try:
             budget.reserve(EULER_SIGN_SCOPE, maximum=EULER_CONSERVATIVE_LIMIT, seconds=EULER_WINDOW_SECONDS, expires=expires)
         except ExternalHeld as exc:
@@ -423,7 +456,21 @@ def collect_tiktok_comments(
             stats["reason"] = str(exc)[:200]
             if stats["state"] == "complete":
                 stats["state"] = "partial"
-            should_retry = True
+            terminal = _terminal_reason(exc)
+            if terminal:
+                if hasattr(stop, "stop_session"):
+                    stop.stop_session(terminal)
+                else:
+                    stop.set()
+                should_retry = False
+            else:
+                should_retry = True
+            if engine is not None and session_id:
+                record_gap(
+                    engine, session_id=session_id, job_kind="comment", gap_kind="confirmed",
+                    reason=f"tiktok_comment:{type(exc).__name__}"[:200],
+                    started_at=datetime.now(UTC).isoformat(),
+                )
         if stop.is_set() or time.monotonic() >= deadline or not should_retry:
             break
         if attempts >= max_reconnects:
@@ -434,6 +481,16 @@ def collect_tiktok_comments(
         stats["reconnects"] = attempts
         stop.wait(min(delay, max(0.0, deadline - time.monotonic())))
         delay = min(max_delay, delay * 2.0)
+    if engine is not None and session_id:
+        from .database import sessions
+
+        with engine.begin() as connection:
+            connection.execute(sessions.update().where(sessions.c.id == session_id).values(
+                comment_dropped=int(stats.get("dropped") or 0),
+                comment_reconnects=int(stats.get("reconnects") or 0),
+                comment_failed=0 if stats.get("state") in {"complete", "partial"} else 1,
+                comment_end_reason=str(stats.get("reason") or stats.get("state") or "")[:200],
+            ))
     return stats
 
 
@@ -489,14 +546,22 @@ def record_tiktok_live(
             nonlocal verified
             try:
                 again = probe_room(http, budget, account, settings, expires=expires, stop=stop)
-                if again.state != "LIVE" or not same_tiktok_live(
-                    verified.stream_id, verified.room_id, again.stream_id, again.room_id,
+                if again.state == "RESTRICTED":
+                    if hasattr(stop, "stop_session"):
+                        stop.stop_session("restricted")
+                    return False
+                if again.state == "OFFLINE" or (
+                    again.state == "LIVE" and not same_tiktok_live(
+                        verified.stream_id, verified.room_id, again.stream_id, again.room_id,
+                    )
                 ):
                     logger.warning(
                         "tiktok recheck_live stopped account=%s state=%s reason=%s",
                         account, again.state, redact_diagnostic(again.reason or "mismatch")[:160],
                     )
                     return False
+                if again.state != "LIVE":
+                    return True
                 if (verified.stream_id is None and again.stream_id) or (verified.room_id is None and again.room_id):
                     enriched = replace(
                         verified, external_id=again.stream_id or verified.external_id,
@@ -513,7 +578,7 @@ def record_tiktok_live(
                     "tiktok recheck_live failed account=%s reason=%s",
                     account, redact_diagnostic(str(exc) or type(exc).__name__)[:160],
                 )
-                return False
+                return True
 
         def _collect(save, deadline, comment_stop) -> str:
             if collect_fn is not None:
@@ -523,6 +588,7 @@ def record_tiktok_live(
                 budget=budget, expires=expires, api_key=api_key, settings=settings,
                 expected_room_id=broadcast.room_id,
                 current_identity=lambda: verified,
+                engine=engine, session_id=identifier, mode=mode,
             )
             return str(res.get("state") or "failed")
 

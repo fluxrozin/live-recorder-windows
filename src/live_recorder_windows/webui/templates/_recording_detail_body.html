@@ -1,6 +1,12 @@
 {% import "_ui.html" as ui %}
 <section class="panel" aria-labelledby="summary-title">
-  <div class="panel-head"><h2 id="summary-title">概要</h2>{% if s.active %}{{ ui.badge("rec", "停止処理中" if s.stopping else "稼働中", not s.stopping) }}{% else %}{{ ui.badge("live" if s.recording_state == "valid" else "warn", s.recording_state|rec) }}{% endif %}</div>
+  <div class="panel-head"><h2 id="summary-title">概要</h2>
+    <span class="actions">
+      {% if s.active %}{{ ui.badge("rec", "停止処理中" if s.stopping else "稼働中", not s.stopping) }}{% else %}{{ ui.badge("live" if s.recording_state == "valid" else "warn", s.recording_state|rec) }}{% endif %}
+      {% if s.active and not s.stopping %}<button type="button" class="btn btn-sm btn-danger" data-stop="{{ s.id }}" data-name="{{ s.account }}">停止</button>{% endif %}
+      {% if not s.active and s.ended_at %}<button type="button" class="btn btn-sm btn-danger" data-open="archive-del-dialog">アーカイブを削除</button>{% endif %}
+    </span>
+  </div>
   <dl class="kv">
     <div><dt>サービス・方式</dt><dd>{{ s.platform|svc }} · {{ s.mode|mode }}{% if s.manual_stop %}（手動停止）{% endif %}{% if s.ended_unconfirmed %}（終了未確認収束）{% endif %}</dd></div>
     <div><dt>開始 / 終了</dt><dd class="num">{{ s.started_at|dt("%Y/%m/%d %H:%M:%S") }} — {{ s.ended_at|dt("%Y/%m/%d %H:%M:%S") if s.ended_at else "稼働中" }}</dd></div>

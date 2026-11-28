@@ -109,6 +109,8 @@ def _check_fields(values: dict, defaults: dict, prefix: str = "") -> None:
                 raise ValueError(f"{key}: out of range")
             if low == 0 and (key.endswith("_monitor_rate") or key.startswith("subtitles.ass.speech_")) and value == 0:
                 raise ValueError(f"{key}: must be positive")
+            if key == "storage.max_recording_gib" and value > 0 and math.floor(value * 1024**3) < 1:
+                raise ValueError(f"{key}: capacity is smaller than 1 byte")
         elif key in CHOICES and value not in CHOICES[key]:
             raise ValueError(f"{key}: unsupported value")
 

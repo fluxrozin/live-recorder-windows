@@ -323,10 +323,9 @@ CLIと限定復旧・実効値・診断JSONの固定契約は [Windows仕様](wi
 
 | 操作                                  | 契約                                                                                                              |
 | ------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| POST /api/v1/system/scans             | 202、単一照合受付、実行中なら既存scan_idと状態。対象は管理ルート集合（任意パス指定不可）。                        |
-| GET /api/v1/system/scans/latest       | 最新実行・最新結果（未実施ならnull）、取得時点と結果要約。過去結果の永続保持は不要。                              |
-| GET /api/v1/system/scans/{id}         | 実行状態・取得可能な件数・範囲・結果の分類別明細と取得時点。再起動後に旧IDが不明なら404。詳細な進捗永続化は不要。 |
-| POST /api/v1/system/scans/{id}/cancel | 202、取消要求を受け付ける（永続化不要）。終了済みは現在状態を返し再実行しない。                                   |
+| POST /api/v1/storage/reconcile        | 202、単一照合受付。実行中なら現在の実行状態を返す。対象は管理中の保存先（任意パス指定不可）。                      |
+| GET /api/v1/storage/reconcile/latest  | 最新実行・最新結果（未実施ならnull）、件数と異常の要約。過去結果の永続保持は不要。                                |
+| POST /api/v1/storage/reconcile/cancel | 取消要求を受け付ける。終了済みは現在状態を返し再実行しない。                                                       |
 
 登録POSTは `platform`、`account`（IDまたは許可URL）、任意`display_name`、明示2真偽値（`monitoring_enabled`、`recording_enabled`）。PATCHは表示名・2設定のみ（platform／account／正規IDは422）。重複有効行409、論理削除行の再有効化は同じDB IDを返す。採用実証で確定した検証プロファイルを使用する。通常起動の `/docs` と `/openapi.json` は常時ローカル公開（§15.10）。ReDocは初期対象外、不要なOAuth補助ルートは無効化する。`/docs` のローカル Swagger UI 表示に必要な最小 CSP 例外（`img-src 'self' data:; style-src 'self' 'unsafe-inline'`）のみ `/docs` 限定で許可し、通常画面・API には厳格 CSP を維持する。
 

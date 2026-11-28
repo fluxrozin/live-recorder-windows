@@ -52,11 +52,12 @@ class Events:
 
     def _publish(self, regions) -> None:
         for queue in list(self.subscribers):
+            payload = regions
             if queue.full():
                 while not queue.empty():
                     queue.get_nowait()
-                regions = ("*",)
-            queue.put_nowait(regions)
+                payload = ("*",)
+            queue.put_nowait(payload)
 
     def subscribe(self) -> asyncio.Queue:
         if len(self.subscribers) >= self.MAX_SUBSCRIBERS:
@@ -117,8 +118,14 @@ class Recorder:
             ))
             if interrupted_ids:
                 connection.execute(segments.update().where(
-                    segments.c.session_id.in_(interrupted_ids), segments.c.state == "pending",
+                    segments.c.session_id.in_(interrupted_ids),
+                    segments.c.state.in_(("pending", "publishing")),
                 ).values(state="held", wall_ended_at=now_iso))
+        for session_id in interrupted_ids:
+            record_gap(
+                self.engine, session_id=session_id, job_kind="recording",
+                gap_kind="worker_restart", reason="worker_restart",
+            )
         return result.rowcount
 
     def start_ticker(self) -> None:
@@ -148,10 +155,6 @@ class Recorder:
         self.ticker_stop.set()
         with self.lock:
             items = list(self.active.values())
-        for item in items:
-            item.stopping = True
-            item.end_reason = item.end_reason or "shutdown"
-            item.stop.set()
         if timeout is None:
             runtime_cfg = self.settings["runtime"]
             timeout = min(
@@ -159,6 +162,12 @@ class Recorder:
                 float(runtime_cfg["force_stop_boundary_seconds"]),
             )
         deadline = time.monotonic() + max(0.0, timeout)
+        for item in items:
+            item.stopping = True
+            item.end_reason = item.end_reason or "shutdown"
+            item.stop.end_reason = item.end_reason
+            item.stop.shutdown_deadline = deadline
+            item.stop.set()
         for item in items:
             if item.thread and item.thread.is_alive():
                 item.thread.join(max(0.0, deadline - time.monotonic()))
@@ -256,6 +265,15 @@ class Recorder:
         self.events.notify("sessions", "dashboard", "streamers")
         return {"session_id": item.id, "state": "accepted", "platform": broadcast.platform, "mode": "auto"}
 
+    def _bind_broadcast(self, item: Active, broadcast_id: int) -> None:
+        item.broadcast_id = broadcast_id
+        with self.engine.connect() as connection:
+            external_id = connection.scalar(
+                sa.select(broadcasts.c.external_id).where(broadcasts.c.id == broadcast_id)
+            )
+        if external_id:
+            item.external_id = external_id
+
     def _require_twitcasting(self) -> None:
         names = self.settings["credentials"]
         if not (self.secrets.get(names["twitcasting_client_id_env"]) and self.secrets.get(names["twitcasting_client_secret_env"])):
@@ -280,8 +298,8 @@ class Recorder:
                     connection.execute(sessions.update().where(sessions.c.id == item.id).values(
                         end_reason=reason, manual_stop=item.manual_stop, ended_unconfirmed=item.ended_unconfirmed,
                     ))
-                    if item.manual_stop:
-                        suppress_broadcast_auto(self.engine, row.broadcast_id, "manual_stop")
+                    if item.manual_stop and row.broadcast_id is not None:
+                        suppress_broadcast_auto(self.engine, row.broadcast_id, "manual_stop", connection=connection)
                     # 配信者の最終録画日時を更新
                     bid = row.broadcast_id
                     sid = connection.scalar(sa.select(broadcasts.c.streamer_id).where(broadcasts.c.id == bid))
@@ -312,7 +330,7 @@ class Recorder:
             lambda save, deadline, stop: _fixture_comments(self.recording, save, deadline, stop),
             item.stop, identifier=item.id, mode=item.mode,
             on_converged=self.on_converged,
-            on_broadcast_ready=lambda bid: setattr(item, "broadcast_id", bid),
+            on_broadcast_ready=lambda bid: self._bind_broadcast(item, bid),
         )
 
     def _run_twitcasting(self, item: Active, url: str) -> None:
@@ -325,7 +343,7 @@ class Recorder:
             (self.secrets.get(self.settings["credentials"]["twitcasting_client_id_env"]),
              self.secrets.get(self.settings["credentials"]["twitcasting_client_secret_env"])),
             INSTANT_SECONDS, streamer_id=item.streamer_id, on_converged=self.on_converged,
-            on_broadcast_ready=lambda bid: setattr(item, "broadcast_id", bid),
+            on_broadcast_ready=lambda bid: self._bind_broadcast(item, bid),
         )
 
     def _run_tiktok(self, item: Active, url: str) -> None:
@@ -337,7 +355,7 @@ class Recorder:
         record_tiktok_live(
             self.target, self.settings, self.engine, self.recording, item.account, item.stop, item.id, item.mode,
             api_key, INSTANT_SECONDS, streamer_id=item.streamer_id, on_converged=self.on_converged,
-            on_broadcast_ready=lambda bid: setattr(item, "broadcast_id", bid),
+            on_broadcast_ready=lambda bid: self._bind_broadcast(item, bid),
             initial_broadcast=item.initial_broadcast, http_client=self.tiktok_http_client,
         )
 
@@ -355,6 +373,7 @@ class Recorder:
         item.stopping = True
         item.manual_stop = True
         item.end_reason = "manual_stop"
+        item.stop.end_reason = "manual_stop"
         item.stop.set()
         self.events.notify("sessions", "dashboard")
         return {"session_id": session_id, "state": "stopping"}
@@ -368,6 +387,7 @@ class Recorder:
         item.stopping = True
         item.end_reason = reason
         item.ended_unconfirmed = unconfirmed
+        item.stop.end_reason = reason
         item.stop.set()
         self.events.notify("sessions", "dashboard")
         return True

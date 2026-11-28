@@ -1,4 +1,13 @@
 {% import "_ui.html" as ui %}
+<div class="measures" aria-label="音声字幕の集計">
+  <div class="measure"><span class="measure-label">待機・処理中</span><span class="measure-value num">{{ (summary.pending + summary.running)|num }} 件</span></div>
+  <div class="measure"><span class="measure-label">完了</span><span class="measure-value num">{{ summary.completed|num }} 件</span></div>
+  <div class="measure"><span class="measure-label">保留・失敗</span><span class="measure-value num">{{ (summary.blocked + summary.failed)|num }} 件</span></div>
+  <div class="measure"><span class="measure-label">対象外（発話なし）</span><span class="measure-value num">{{ summary.empty|num }} 件</span></div>
+</div>
+<div class="actions tight-top">
+  <button type="button" class="btn btn-primary" id="retry-failed-speech"{{ ' disabled' if not (summary.failed + summary.blocked) }}>失敗・保留を一括再試行</button>
+</div>
 <section class="panel panel-flush" aria-labelledby="sp-table-title">
   <div class="panel-head"><h2 id="sp-table-title">録画区間ごとの音声SRT・統合ASS</h2><span class="muted">全 {{ total|num }} 区間</span></div>
   {% if rows %}

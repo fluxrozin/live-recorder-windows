@@ -4,8 +4,6 @@
 <div class="page-head">
   <h1>{{ s.account }} の録画セッション</h1>
   <div class="actions">
-    {% if s.active and not s.stopping %}<button type="button" class="btn btn-danger" data-stop="{{ s.id }}" data-name="{{ s.account }}">{{ ui.icon("stop") }}停止</button>{% endif %}
-    {% if not s.active and s.ended_at %}<button type="button" class="btn btn-danger" data-open="archive-del-dialog">アーカイブを削除</button>{% endif %}
     <a class="btn" href="/speech/cues?session_id={{ s.id }}">発話本文を見る</a>
     <a class="btn" href="/recordings">録画履歴へ戻る</a>
   </div>

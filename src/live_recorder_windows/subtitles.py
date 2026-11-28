@@ -19,7 +19,7 @@ import sqlalchemy as sa
 
 from .comment_srt import _timecode, render_srt
 from .database import broadcasts, comments, segments, sessions
-from .files import checked_local_path, file_identity, remove_owned, write_new
+from .files import checked_local_path, file_identity, remove_owned, replace_owned, session_work_lock, write_new
 from .media import Job, MediaTools, child_environment
 
 logger = logging.getLogger("live_recorder_windows")
@@ -118,7 +118,7 @@ def adjust_speech_cues(cues: list[dict], duration_ms: int, ass_settings: dict) -
         else:
             target = round(len(cue["text"]) * sec_per_char * 1000)
             desired = max(min_ms, min(max_ms, target))
-            end = min(duration_ms, next_start, max(orig_end, start + desired))
+            end = min(duration_ms, next_start, start + desired)
         if end > start:
             adjusted.append({"start_ms": start, "end_ms": end, "text": cue["text"]})
     return adjusted
@@ -153,7 +153,7 @@ def render_ass(
         f"Style: Speech,{font_name},{speech_fs},&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
         f"0,0,0,0,100,100,0,0,1,{outline},{shadow},2,{margin_h},{margin_h},{margin_v_speech},1",
         f"Style: Comment,{font_name},{comment_fs},&H0000FFFF,&H000000FF,&H00000000,&H80000000,"
-        f"0,0,0,0,100,100,0,0,1,{outline},{shadow},2,{margin_h},{margin_h},{margin_v_speech + speech_fs + 16},1",
+        f"0,0,0,0,100,100,0,0,1,{outline},{shadow},2,{margin_h},{margin_h},{margin_v_speech + round(speech_fs * 2.8)},1",
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
@@ -206,7 +206,7 @@ def _publish_or_replace(
                 stream.write(content)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(temporary, target)
+            replace_owned(temporary, target, existing_id)
             return file_identity(target)
         except BaseException:
             temporary.unlink(missing_ok=True)
@@ -232,19 +232,21 @@ class SubtitlePipeline:
         self._thread: threading.Thread | None = None
 
     def _session_lock(self, session_id: str) -> threading.RLock:
-        with self._lock:
-            return self._session_locks.setdefault(session_id, threading.RLock())
+        return session_work_lock(session_id)
 
     def start(self) -> None:
         self.recover_pending()
         self._thread = threading.Thread(target=self._worker, name="subtitle-pipeline", daemon=True)
         self._thread.start()
 
-    def stop(self) -> None:
+    def stop(self, timeout: float | None = None) -> None:
         self._stop.set()
         self._queue.put(("__stop__", ""))
+        budget = float(self.settings["runtime"]["speech_shutdown_timeout_seconds"])
+        if timeout is not None:
+            budget = min(budget, max(0.0, float(timeout)))
         if self._thread:
-            self._thread.join(timeout=self.settings["runtime"]["speech_shutdown_timeout_seconds"])
+            self._thread.join(timeout=budget)
 
     def recover_pending(self, *, include_running: bool = True) -> int:
         """未投入・未完了字幕（収束済みセッション）を検出して再投入する（要求§7.8）。"""
@@ -258,20 +260,23 @@ class SubtitlePipeline:
                     sessions.c.ended_at.is_not(None),
                     segments.c.state == "valid",
                     sa.or_(
+                        segments.c.srt_state.is_(None),
                         segments.c.srt_state == "pending",
+                        segments.c.speech_state.is_(None),
                         segments.c.speech_state.in_(states),
+                        segments.c.ass_state.is_(None),
                         segments.c.ass_state.in_(states),
                     ),
                 )
             ).all()
         for row in rows:
-            if row.srt_state == "pending":
+            if row.srt_state is None or row.srt_state == "pending":
                 if self._enqueue("comment", row.id):
                     count += 1
-            if row.speech_state in states:
+            if row.speech_state is None or row.speech_state in states:
                 if self._enqueue("speech", row.id):
                     count += 1
-            elif row.speech_state != "running" and row.ass_state in states:
+            elif row.speech_state != "running" and (row.ass_state is None or row.ass_state in states):
                 if self._enqueue("ass", row.id):
                     count += 1
         return count
@@ -567,8 +572,15 @@ class SubtitlePipeline:
             sp_ok = seg.speech_state == "completed" and seg.speech_path and Path(seg.speech_path).is_file()
             sp_normal_empty = seg.speech_state == "empty"
 
-            comment_cues = parse_srt(Path(seg.srt_path)) if cmt_ok else []
-            speech_cues = parse_srt(Path(seg.speech_path)) if sp_ok else []
+            try:
+                comment_cues = parse_srt(Path(seg.srt_path)) if cmt_ok else []
+                speech_cues = parse_srt(Path(seg.speech_path)) if sp_ok else []
+            except (OSError, ValueError, UnicodeError) as exc:
+                with self.engine.begin() as connection:
+                    connection.execute(segments.update().where(segments.c.id == seg_id).values(
+                        ass_state="failed", ass_error=f"字幕の読取に失敗しました: {exc}"[:200], ass_updated_at=now_iso,
+                    ))
+                return {"segment_id": seg_id, "ass_state": "failed"}
 
             if not comment_cues and not speech_cues:
                 if cmt_normal_empty and sp_normal_empty:
@@ -709,8 +721,12 @@ class SubtitlePipeline:
 
     def request_ass_regen(self, seg_id: str) -> dict:
         with self.engine.connect() as connection:
-            seg = connection.execute(sa.select(segments.c.id, segments.c.state).where(segments.c.id == seg_id)).first()
-        if seg is None or seg.state != "valid":
+            seg = connection.execute(
+                sa.select(segments.c.id, segments.c.state, sessions.c.ended_at)
+                .select_from(segments.join(sessions, segments.c.session_id == sessions.c.id))
+                .where(segments.c.id == seg_id)
+            ).first()
+        if seg is None or seg.state != "valid" or seg.ended_at is None:
             raise ValueError("確定済みの録画区間が見つかりません")
         self._enqueue("ass", seg_id)
         self.events.notify("speech")

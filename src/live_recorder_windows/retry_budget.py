@@ -104,13 +104,20 @@ def is_auto_recording_blocked(
     return False, None
 
 
-def suppress_broadcast_auto(engine, broadcast_id: int, reason: str = "manual_stop") -> None:
-    """外部配信単位の自動録画抑止を永続化する（設定変更・再起動後も維持）。"""
+def suppress_broadcast_auto(engine, broadcast_id: int, reason: str = "manual_stop", connection=None) -> None:
+    """外部配信単位の自動録画抑止を永続化する（設定変更・再起動後も維持）。
+
+    呼び出し中の書込取引があればそれを使う。ファイルSQLiteで内側に別の begin() を開くと自己デッドロックする。
+    """
     now = datetime.now(UTC).isoformat()
-    with engine.begin() as connection:
-        connection.execute(broadcasts.update().where(broadcasts.c.id == broadcast_id).values(
-            auto_suppressed_at=now, auto_suppressed_reason=reason,
-        ))
+    statement = broadcasts.update().where(broadcasts.c.id == broadcast_id).values(
+        auto_suppressed_at=now, auto_suppressed_reason=reason,
+    )
+    if connection is not None:
+        connection.execute(statement)
+        return
+    with engine.begin() as owned:
+        owned.execute(statement)
 
 
 def is_broadcast_auto_suppressed(engine, broadcast_id: int) -> tuple[bool, str | None]:

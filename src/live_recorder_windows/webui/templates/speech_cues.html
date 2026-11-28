@@ -28,5 +28,5 @@
   <button type="submit" class="btn">検索</button>
   {% if segment_id or q or order != 'asc' %}<a class="btn" href="/speech/cues{{ '?session_id=' + session_id if session_id else '' }}">解除</a>{% endif %}
 </form>
-<div data-region="speech_cues" data-src="/partials/speech/cues?{{ qs({'segment_id': segment_id, 'session_id': session_id, 'q': q, 'order': order, 'page': page, 'size': size}) }}" data-on="speech history *">{% include "_speech_cues_table.html" %}</div>
+<div data-region="speech_cues" data-src="/partials/speech/cues?{{ qs({'segment_id': segment_id, 'session_id': session_id, 'q': q, 'order': order, 'page': page, 'page_size': size}) }}" data-on="speech history *">{% include "_speech_cues_table.html" %}</div>
 {% endblock %}

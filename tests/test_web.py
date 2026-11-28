@@ -396,7 +396,8 @@ def test_custom_order_mode_succeeds_on_legacy_config_toml(tmp_path):
         client = TestClient(service.app, base_url="http://127.0.0.1:18197")
         headers = {"X-CSRF-Token": service.csrf, "Origin": "http://127.0.0.1:18197"}
 
-        resp = client.put("/api/v1/streamers/order-mode", json={"mode": "custom"}, headers=headers)
+        mode_rev = client.get("/api/v1/streamers").json()["order_revision"]
+        resp = client.put("/api/v1/streamers/order-mode", json={"mode": "custom", "revision": mode_rev}, headers=headers)
         assert resp.status_code == 200, resp.text
         assert resp.json() == {"mode": "custom"}
 

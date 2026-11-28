@@ -133,6 +133,11 @@ class MonitorScheduler:
                     with self.lock:
                         self._status[platform].skipped_internal += 1
                     return
+        with self.recorder.lock:
+            active_streamer_ids = [
+                item.streamer_id for item in self.recorder.active.values()
+                if item.platform == platform and item.streamer_id is not None
+            ]
         with self.engine.connect() as connection:
             targets = connection.execute(
                 sa.select(streamers).where(
@@ -142,16 +147,39 @@ class MonitorScheduler:
                     streamers.c.monitoring_enabled.is_(True),
                 ).order_by(streamers.c.id.asc())
             ).all()
-        if not targets:
+            active_rows = []
+            if active_streamer_ids:
+                active_rows = connection.execute(
+                    sa.select(streamers).where(streamers.c.id.in_(active_streamer_ids))
+                ).all()
+        if not targets and not active_rows:
             return
         now_m = time.monotonic() if now_monotonic is None else now_monotonic
-        count = len(targets)
-        start_idx = self._rr_index.get(platform, 0) % count
         per_streamer_gap = (
             float(self.settings["monitoring"].get("tiktok_per_streamer_interval_seconds", 30))
             if platform == "tiktok"
             else float(self.settings["monitoring"].get("twitcasting_per_streamer_interval_seconds", 15))
         )
+        def _due(candidate) -> bool:
+            running = self.recorder.find_active_for_account(platform, candidate["normalized_id"])
+            if running is None and self._backoff_until.get(candidate["id"], 0.0) > now_m:
+                return False
+            if per_streamer_gap > 0 and candidate["id"] in self._last_checked_monotonic:
+                if now_m - self._last_checked_monotonic[candidate["id"]] < per_streamer_gap:
+                    return False
+            return True
+
+        due_active = [dict(row._mapping) for row in active_rows if _due(dict(row._mapping))]
+        if due_active:
+            chosen_active = min(due_active, key=lambda row: self._last_checked_monotonic.get(row["id"], 0.0))
+            self.check_streamer(chosen_active, now_monotonic=now_m)
+            return
+        if not targets:
+            with self.lock:
+                self._status[platform].skipped_internal += 1
+            return
+        count = len(targets)
+        start_idx = self._rr_index.get(platform, 0) % count
         chosen = None
         for offset in range(count):
             idx = (start_idx + offset) % count
@@ -244,8 +272,12 @@ class MonitorScheduler:
         if probe.state == "RESTRICTED":
             if active is not None:
                 initial = getattr(active, "initial_broadcast", None)
-                if platform == "tiktok" and initial is not None and not same_tiktok_live(
-                    initial.stream_id, initial.room_id, probe.broadcast.stream_id, probe.broadcast.room_id,
+                broadcast = probe.broadcast
+                if (
+                    platform == "tiktok" and initial is not None and broadcast is not None
+                    and not same_tiktok_live(
+                        initial.stream_id, initial.room_id, broadcast.stream_id, broadcast.room_id,
+                    )
                 ):
                     raise BroadcastIdentityConflict("稼働中のTikTok配信と一致しません")
                 self.recorder.stop_internal(active.id, reason="restricted")
@@ -253,6 +285,11 @@ class MonitorScheduler:
 
         if probe.state == "LIVE" and probe.broadcast is not None:
             if active is not None:
+                current = probe.broadcast.external_id or probe.broadcast.stream_id
+                known = getattr(active, "external_id", None)
+                if known and current and str(known) != str(current):
+                    self.recorder.stop_internal(active.id, reason="broadcast_ended")
+                    return
                 # 終了猶予中または孤立候補からのLIVE復帰は元のセッションを維持する
                 self._ending.pop(active.id, None)
                 self._orphan_since.pop(active.id, None)
