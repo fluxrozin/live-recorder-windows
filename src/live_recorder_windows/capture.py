@@ -160,6 +160,32 @@ def same_tiktok_live(stream_id, room_id, observed_stream_id, observed_room_id) -
     return bool(room_id and room_id == observed_room_id)
 
 
+def tiktok_identity(external_id: str | None, room_id: str | None) -> tuple[str | None, str | None]:
+    """保存形 `stream:`/`room:` と生IDのどちらからでも Stream ID と Room ID を取り出す。"""
+    if not external_id:
+        return None, room_id
+    known = stored_broadcast({
+        "platform": "tiktok", "external_id": external_id, "account": "",
+        "room_id": room_id, "title": "",
+    })
+    resolved_room = known.room_id or (known.external_id if known.id_kind == "room" else None)
+    return known.stream_id, resolved_room
+
+
+def same_known_live(platform: str, known_external: str | None, known_room: str | None, observed: Broadcast) -> bool:
+    """稼働中セッションと今回のLIVEが同一か。識別子が無い側だけでは別配信にしない。"""
+    if platform != "tiktok":
+        if not known_external or not observed.external_id:
+            return True
+        return known_external == observed.external_id
+    if not known_external and not known_room:
+        return True
+    known_stream, known_room_id = tiktok_identity(known_external, known_room)
+    if not known_stream and not known_room_id:
+        return True
+    return same_tiktok_live(known_stream, known_room_id, observed.stream_id, observed.room_id)
+
+
 def find_broadcast(connection, broadcast: Broadcast):
     query = sa.select(broadcasts).where(
         broadcasts.c.platform == broadcast.platform, broadcasts.c.account == broadcast.account,

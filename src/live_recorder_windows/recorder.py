@@ -16,7 +16,7 @@ from uuid import uuid4
 
 import sqlalchemy as sa
 
-from .capture import Broadcast, Comment, run_capture
+from .capture import Broadcast, Comment, run_capture, same_tiktok_live, tiktok_identity
 from .database import broadcasts, collection_gaps, comments, segments, sessions, streamers
 from .logs import redact_diagnostic
 from .retry_budget import record_gap, suppress_broadcast_auto
@@ -28,9 +28,14 @@ logger = logging.getLogger("live_recorder_windows")
 def _external_matches(platform: str, stored_external: str | None, stored_room: str | None, observed: str) -> bool:
     if platform != "tiktok":
         return stored_external == observed
-    prefix, separator, value = (stored_external or "").partition(":")
-    known = value if separator and prefix in {"stream", "room"} else stored_external
-    return known == observed or (stored_room is not None and stored_room == observed)
+    known_stream, known_room = tiktok_identity(stored_external, stored_room)
+    observed_stream, observed_room = tiktok_identity(observed, None)
+    if observed_room and not observed_stream:
+        return same_tiktok_live(known_stream, known_room, None, observed_room)
+    # 照会側が生のRoom IDだけのときも、保存済みStream IDを別配信にしない。
+    if observed_stream and known_room == observed_stream and known_stream != observed_stream:
+        return same_tiktok_live(known_stream, known_room, None, observed_stream)
+    return same_tiktok_live(known_stream, known_room, observed_stream, observed_room)
 
 INSTANT_SECONDS = 24 * 3600
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{8,64}", re.ASCII)
@@ -89,6 +94,7 @@ class Active:
     broadcast_id: int | None = None
     streamer_id: int | None = None
     external_id: str | None = None
+    room_id: str | None = None
     thread: threading.Thread | None = None
     stopping: bool = False
     manual_stop: bool = False
@@ -311,7 +317,7 @@ class Recorder:
             item = Active(
                 parked or uuid4().hex, broadcast.platform, broadcast.account, "auto",
                 datetime.now(UTC), threading.Event(), streamer_id=streamer_id,
-                external_id=broadcast.external_id, initial_broadcast=broadcast,
+                external_id=broadcast.external_id, room_id=broadcast.room_id, initial_broadcast=broadcast,
             )
             item.thread = threading.Thread(target=self._guard, args=(item, runner, url), name="capture-" + item.id[:8])
             self.active[item.id] = item
@@ -322,11 +328,15 @@ class Recorder:
     def _bind_broadcast(self, item: Active, broadcast_id: int) -> None:
         item.broadcast_id = broadcast_id
         with self.engine.connect() as connection:
-            external_id = connection.scalar(
-                sa.select(broadcasts.c.external_id).where(broadcasts.c.id == broadcast_id)
-            )
-        if external_id:
-            item.external_id = external_id
+            row = connection.execute(sa.select(broadcasts).where(broadcasts.c.id == broadcast_id)).mappings().first()
+        if row is None:
+            return
+        if row["platform"] == "tiktok":
+            stream_id, room_id = tiktok_identity(row["external_id"], row["room_id"])
+            item.external_id = stream_id or room_id
+            item.room_id = room_id or item.room_id
+            return
+        item.external_id = row["external_id"]
 
     def _require_twitcasting(self) -> None:
         names = self.settings["credentials"]

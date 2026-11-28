@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 
 import sqlalchemy as sa
 
-from .capture import Broadcast, BroadcastIdentityConflict, ensure_broadcast, same_tiktok_live
+from .capture import Broadcast, BroadcastIdentityConflict, ensure_broadcast, same_known_live, same_tiktok_live
 from .database import broadcasts, streamers
 from .retry_budget import is_auto_recording_blocked, is_broadcast_auto_suppressed
 
@@ -316,9 +316,9 @@ class MonitorScheduler:
                     self.recorder.start_auto(probe.broadcast, streamer_row["id"])
                     return
             if active is not None:
-                current = probe.broadcast.external_id or probe.broadcast.stream_id
-                known = getattr(active, "external_id", None)
-                if known and current and str(known) != str(current):
+                if not same_known_live(
+                    platform, getattr(active, "external_id", None), getattr(active, "room_id", None), probe.broadcast,
+                ):
                     self.recorder.stop_internal(active.id, reason="broadcast_ended")
                     return
                 # 終了猶予中または孤立候補からのLIVE復帰は元のセッションを維持する

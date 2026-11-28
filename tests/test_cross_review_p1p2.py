@@ -13,10 +13,12 @@ from pathlib import Path
 
 import pytest
 
-from live_recorder_windows.capture import live_recheck_decision
+from live_recorder_windows.capture import Broadcast, live_recheck_decision, same_known_live, tiktok_identity
+from live_recorder_windows.configuration import read_toml
 from live_recorder_windows.database import broadcasts, open_database, sessions
 from live_recorder_windows.media import MediaTools
-from live_recorder_windows.recorder import Recorder
+from live_recorder_windows.monitor import MonitorScheduler, ProbeResult
+from live_recorder_windows.recorder import Active, Events, Recorder
 from live_recorder_windows.secrets_env import SecretEnvironmentLocked, Secrets
 from live_recorder_windows.streamers import avatar_mark, create_streamer
 from live_recorder_windows.tiktok import explicit_age_restriction
@@ -25,6 +27,89 @@ from live_recorder_windows.twitcasting import (
     parse_ws_anonymous_number,
     run_anonymous_ws_helper,
 )
+
+
+def test_tiktok_storage_id_stays_the_same_live(tmp_path):
+    """保存形 stream: と生のStream IDは同一配信。Roomだけの再確認でも録画を終わらせない。"""
+    assert tiktok_identity("stream:156", "7713") == ("156", "7713")
+    assert tiktok_identity("room:7713", None) == (None, "7713")
+    same = Broadcast("tiktok", "maid_live", "156", "", room_id="7713", id_kind="stream")
+    assert same_known_live("tiktok", "stream:156", "7713", same) is True
+    room_only = Broadcast("tiktok", "maid_live", "7713", "", room_id="7713", id_kind="room")
+    assert same_known_live("tiktok", "stream:156", "7713", room_only) is True
+    other = Broadcast("tiktok", "maid_live", "999", "", room_id="8888", id_kind="stream")
+    assert same_known_live("tiktok", "stream:156", "7713", other) is False
+    movie = Broadcast("twitcasting", "maid_live", "42", "")
+    assert same_known_live("twitcasting", "42", None, movie) is True
+    assert same_known_live("twitcasting", "7", None, movie) is False
+
+    engine = open_database(tmp_path / "app.sqlite3", 5000)
+    try:
+        created = create_streamer(
+            engine, platform="tiktok", identifier="maid_live", monitoring_enabled=False, recording_enabled=False,
+        )
+        with engine.begin() as connection:
+            broadcast_id = int(connection.execute(broadcasts.insert().values(
+                platform="tiktok", external_id="stream:156", account="maid_live",
+                streamer_id=created["id"], room_id="7713",
+            )).inserted_primary_key[0])
+            connection.execute(sessions.insert().values(
+                id="c" * 32, broadcast_id=broadcast_id, started_at=datetime.now(UTC).isoformat(),
+                recording_state="active", comment_state="active", mode="instant",
+            ))
+        recorder = Recorder.__new__(Recorder)
+        recorder.engine = engine
+        item = Active("c" * 32, "tiktok", "maid_live", "instant", datetime.now(UTC), threading.Event())
+        recorder._bind_broadcast(item, broadcast_id)
+        assert item.external_id == "156" and item.room_id == "7713"
+        assert recorder.open_session_id("tiktok", "maid_live", "156") == "c" * 32
+        assert recorder.open_session_id("tiktok", "maid_live", "stream:156") == "c" * 32
+        assert recorder.open_session_id("tiktok", "maid_live", "7713") == "c" * 32
+        assert recorder.open_session_id("tiktok", "maid_live", "999") is None
+
+        stopped: list[str] = []
+
+        class Stub:
+            def __init__(self):
+                self.active_item = Active(
+                    "c" * 32, "tiktok", "maid_live", "instant", datetime.now(UTC), threading.Event(),
+                    broadcast_id=broadcast_id, streamer_id=created["id"],
+                    external_id="stream:156", room_id="7713",
+                )
+
+            def find_active_for_account(self, _platform, _account):
+                return self.active_item
+
+            def stop_internal(self, _sid, *, reason, unconfirmed=False):
+                stopped.append(reason)
+
+            def open_session_id(self, *_args, **_kwargs):
+                return None
+
+            def close_open_session(self, *_args, **_kwargs):
+                return False
+
+            def start_auto(self, *_args, **_kwargs):
+                return None
+
+        _, settings = read_toml(Path("config.toml"))
+        probes = [same, room_only, other]
+
+        def _probe(_platform, _account):
+            return ProbeResult("LIVE", probes.pop(0))
+
+        scheduler = MonitorScheduler(settings, engine, Stub(), Events(), probe_fn=_probe)
+        row = {
+            "id": created["id"], "platform": "tiktok", "normalized_id": "maid_live",
+            "monitoring_enabled": False, "recording_enabled": False, "consecutive_failures": 0,
+        }
+        scheduler.check_streamer(row, now_monotonic=10.0)
+        scheduler.check_streamer(row, now_monotonic=50.0)
+        assert stopped == []
+        scheduler.check_streamer(row, now_monotonic=90.0)
+        assert stopped == ["broadcast_ended"]
+    finally:
+        engine.dispose()
 
 
 def test_live_recheck_holds_unknown_and_stops_other_live():
