@@ -48,6 +48,7 @@ Windows 11 x64 向けの個人用アプリです。TikTok LIVE とツイキャ�
 2. **配信者一覧**（`/streamers`）で配信者を登録し、監視と自動録画を必要に応じてオンにする。監視をオフにすると自動録画は操作できなくなり、それまでの設定値は残ります。
 3. サービス側の資格情報が必要なときは、**設定 → 詳細設定**で書込専用の欄へ登録する。ツイキャスは Client ID と Client Secret、TikTok 側の署名には Euler Stream の API キーを使います。入力した秘密の値は画面に再表示しません。
 4. 音声字幕を使うときだけ、**設定 → 音声字幕**からモデル（`large-v3` または `large-v3-turbo`）を明示的に取得する。起動や診断ではモデルを取りに行きません。Hugging Face トークンは任意で、同じ画面の書込専用欄に置きます。
+5. 統合 ASS を `EAW CONSOLE` で表示するときは、`assets/fonts/EAW-CONSOLE.ttc` を右クリックしてインストールする。未導入の再生環境ではプレイヤーが別の書体で代替します。既に運用設定がある場合は、停止中に `subtitles.ass.font_name` を `EAW CONSOLE` へ合わせ、再起動後の生成から反映します。
 
 ## 管理画面
 
@@ -75,6 +76,7 @@ Windows 11 x64 向けの個人用アプリです。TikTok LIVE とツイキャ�
 | データベースとモデル | `%LOCALAPPDATA%\live-recorder-windows\data` |
 | ログと実行時の状態 | `%LOCALAPPDATA%\live-recorder-windows\state` |
 | 所有、復旧用設定、外部APIの消費記録 | `%LOCALAPPDATA%\live-recorder-windows\control` |
+| ASS の書体 | `assets/fonts/EAW-CONSOLE.ttc`（手動インストール。ライセンスは同じフォルダの `COPYING` と `OFL.txt`） |
 
 リポジトリ直下の `config.toml` は配布用の初期値です。アプリはここへ書き込みません。初回起動時に、未作成のときだけ上記の運用設定へコピーします。以後の変更は運用設定側だけに残ります。
 

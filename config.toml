@@ -217,8 +217,9 @@ speech_gap_threshold_seconds = 0.4
 speech_seconds_per_character = 0.4
 speech_min_duration_seconds = 2.5
 speech_max_duration_seconds = 10.0
-# 統合ASSの書体名（1〜100文字）。再生環境に無ければプレイヤーが代替する。再起動。
-font_name = "Noto Sans JP"
+# 統合ASSの書体名（1〜100文字）。同梱 assets/fonts/EAW-CONSOLE.ttc のファミリー名。
+# 利用者が手動インストールする。未導入ならプレイヤーが代替する。再起動。
+font_name = "EAW CONSOLE"
 # 文字サイズ（1080p基準px、動画の短辺で拡縮）。整数8〜200。再起動。
 speech_font_size = 42
 comment_font_size = 28

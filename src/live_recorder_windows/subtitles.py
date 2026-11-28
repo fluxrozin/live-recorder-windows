@@ -26,16 +26,6 @@ from .media import Job, MediaInterrupted, MediaTools, child_environment
 logger = logging.getLogger("live_recorder_windows")
 
 SRT_TIME_RE = re.compile(r"^(\d{2}):(\d{2}):(\d{2}),(\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2}),(\d{3})$")
-EMOJI_RE = re.compile(
-    "["
-    "\U0001F300-\U0001F9FF"
-    "\U0001FA00-\U0001FAFF"
-    "\U00002600-\U000027BF"
-    "\U0000FE0F"
-    "\U0000200D"
-    "]+",
-    flags=re.UNICODE,
-)
 ASS_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
@@ -102,9 +92,8 @@ def _ass_time(ms: int) -> str:
 
 
 def _escape_ass(text: str) -> str:
-    """ASS制御文字・タグ・改行を安全化し、ASSのみ絵文字を除去する（要求§7.10）。"""
+    """ASS制御文字・タグ・改行を安全化する。絵文字は本文に残す（要求§7.10）。"""
     cleaned = ASS_CONTROL_RE.sub("", text)
-    cleaned = EMOJI_RE.sub("", cleaned)
     cleaned = cleaned.replace("\\", "＼").replace("{", "｛").replace("}", "｝")
     cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\N")
     return cleaned.strip()

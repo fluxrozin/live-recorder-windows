@@ -61,25 +61,26 @@ def test_comment_srt_formatting_rules():
     assert b"00:00:01,500 --> 00:00:05,500" in srt_bytes
 
 
-def test_ass_rendering_emoji_strip_and_lane_saturation():
+def test_ass_rendering_keeps_emoji_and_lane_saturation():
     ass_cfg = {
         "speech_gap_threshold_seconds": 0.4,
         "speech_seconds_per_character": 0.4,
         "speech_min_duration_seconds": 2.5,
         "speech_max_duration_seconds": 10.0,
-        "font_name": "Noto Sans JP",
+        "font_name": "EAW CONSOLE",
         "speech_font_size": 42,
         "comment_font_size": 28,
         "outline_width": 2,
         "shadow_width": 0,
     }
-    speech = [{"start_ms": 500, "end_ms": 1500, "text": "テスト発話🎉{tag}\\n"}]
+    speech = [{"start_ms": 500, "end_ms": 1500, "text": "テスト発話🎉☺{tag}\\n"}]
     # 10 simultaneous comments at t=1000ms must saturate 6 lanes and deterministically omit 4.
     cmts = [{"start_ms": 1000, "end_ms": 5000, "text": f"コメント{i}🔥"} for i in range(10)]
     raw, omitted = render_ass(speech_cues=speech, comment_cues=cmts, duration_ms=10_000, width=1920, height=1080, ass_settings=ass_cfg)
     assert raw.startswith(b"\xef\xbb\xbf")  # UTF-8 BOM
     text = raw.decode("utf-8-sig")
-    assert "🎉" not in text and "🔥" not in text
+    assert "Style: Speech,EAW CONSOLE," in text
+    assert "🎉" in text and "🔥" in text and "☺" in text
     assert "｛tag｝" in text
     assert omitted == 4
 
