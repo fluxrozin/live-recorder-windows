@@ -6,16 +6,19 @@ import json
 import os
 import subprocess
 import threading
-
-import sqlalchemy as sa
-from datetime import UTC, datetime
+import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
+import httpx
 import pytest
+import sqlalchemy as sa
 
 from live_recorder_windows.capture import Broadcast, live_recheck_decision, same_known_live, tiktok_identity
 from live_recorder_windows.configuration import read_toml
-from live_recorder_windows.database import broadcasts, open_database, sessions
+from live_recorder_windows.database import broadcasts, collection_gaps, open_database, sessions
+from live_recorder_windows.external import Budget
 from live_recorder_windows.media import MediaTools
 from live_recorder_windows.monitor import MonitorScheduler, ProbeResult
 from live_recorder_windows.recorder import Active, Events, Recorder
@@ -23,7 +26,7 @@ from live_recorder_windows.secrets_env import SecretEnvironmentLocked, Secrets
 from live_recorder_windows.streamers import avatar_mark, create_streamer
 from live_recorder_windows.tiktok import explicit_age_restriction
 from live_recorder_windows.twitcasting import (
-    contiguous_comment_cursor,
+    TwitCasting,
     parse_ws_anonymous_number,
     run_anonymous_ws_helper,
 )
@@ -139,12 +142,165 @@ def test_anonymous_number_requires_matching_movie():
     assert parse_ws_anonymous_number({**payload, "movie_id": "123"}, "123") == ("555", 23)
 
 
-def test_comment_cursor_stops_at_a_gap():
-    assert contiguous_comment_cursor("10", set()) == ("10", False)
-    assert contiguous_comment_cursor("10", {11, 12, 14}) == ("12", True)
-    assert contiguous_comment_cursor("10", {11, 12}) == ("12", False)
-    assert contiguous_comment_cursor(None, {3, 5}) == ("3", True)
-    assert contiguous_comment_cursor(None, {3, 4}) == ("4", False)
+def _comment_item(identifier: int, created: int) -> dict:
+    return {
+        "id": str(identifier), "message": "m", "created": created,
+        "from_user": {"screen_id": "viewer", "name": "Viewer"},
+    }
+
+
+def _comment_client(handler, directory: Path) -> tuple[TwitCasting, httpx.Client]:
+    _, settings = read_toml(Path("config.toml"))
+    settings["monitoring"]["twitcasting_min_gap_seconds"] = 0
+    settings["comments"]["twitcasting"]["twitcasting_comment_poll_seconds"] = 0.01
+    budget = Budget(directory / "budget.sqlite3")
+    grant = SimpleNamespace(account="bob", expires=time.time() + 120, api_requests=100)
+    client = httpx.Client(base_url="https://apiv2.twitcasting.tv", transport=httpx.MockTransport(handler))
+    return TwitCasting(client, budget, grant, settings), client
+
+
+def test_twitcasting_pages_keep_sparse_ids_and_a_quiet_slice(tmp_path):
+    """新しい順の短いページを遡り、欠番でも最大IDまでカーソルを進める。新着なしの slice は欠損にしない。"""
+    created = int(datetime.now(UTC).timestamp())
+    pages = {
+        0: [_comment_item(30, created), _comment_item(12, created)],
+        2: [_comment_item(5, created - 5)],
+    }
+    saved: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "slice_id" in str(req.url):
+            return httpx.Response(200, json={"movie_id": "777", "all_count": 3, "comments": []})
+        offset = int(req.url.params.get("offset", "0"))
+        return httpx.Response(200, json={"movie_id": "777", "all_count": 3, "comments": pages.get(offset, [])})
+
+    adapter, client = _comment_client(handler, tmp_path)
+    started = datetime.fromtimestamp(created - 30, UTC)
+    movie = Broadcast("twitcasting", "bob", "777", "tc")
+    stop = threading.Event()
+    try:
+        cursor, reached, reason = adapter._comment_pages(
+            movie, lambda events: saved.extend(event.event_id for event in events),
+            started, None, time.monotonic() + 10, stop, 2,
+        )
+        assert (cursor, reached, reason) == ("30", True, None)
+        assert saved == ["30", "12", "5"]
+        saved.clear()
+        cursor, reached, reason = adapter._comment_pages(
+            movie, lambda events: saved.extend(event.event_id for event in events),
+            started, cursor, time.monotonic() + 10, stop, 2,
+        )
+        assert (cursor, reached, reason) == ("30", True, None)
+        assert saved == []
+    finally:
+        client.close()
+
+    def newer(req: httpx.Request) -> httpx.Response:
+        if "slice_id=5" in str(req.url):
+            return httpx.Response(200, json={"movie_id": "777", "all_count": 3, "comments": [_comment_item(30, created)]})
+        offset = int(req.url.params.get("offset", "0"))
+        body = {0: [_comment_item(30, created), _comment_item(12, created)], 2: [_comment_item(5, created)]}.get(offset, [])
+        return httpx.Response(200, json={"movie_id": "777", "all_count": 3, "comments": body})
+
+    newer_dir = tmp_path / "newer"
+    newer_dir.mkdir()
+    adapter, client = _comment_client(newer, newer_dir)
+    saved.clear()
+    try:
+        cursor, reached, reason = adapter._comment_pages(
+            movie, lambda events: saved.extend(event.event_id for event in events),
+            started, "5", time.monotonic() + 10, stop, 2,
+        )
+        assert (cursor, reached, reason) == ("30", True, None)
+        assert saved == ["30", "12"]
+    finally:
+        client.close()
+
+    def empty_handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"movie_id": "777", "all_count": 4, "comments": []})
+
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    adapter, client = _comment_client(empty_handler, empty_dir)
+    saved.clear()
+    try:
+        cursor, reached, reason = adapter._comment_pages(
+            movie, lambda events: saved.extend(events), started, None, time.monotonic() + 10, stop, 2,
+        )
+        assert (cursor, reached, reason) == (None, False, "twitcasting_comment_gap")
+        assert saved == []
+    finally:
+        client.close()
+
+    def capped(req: httpx.Request) -> httpx.Response:
+        offset = int(req.url.params.get("offset", "0"))
+        return httpx.Response(200, json={
+            "movie_id": "777", "all_count": 100, "comments": [_comment_item(1000 + offset, created)],
+        })
+
+    cap_dir = tmp_path / "cap"
+    cap_dir.mkdir()
+    adapter, client = _comment_client(capped, cap_dir)
+    saved.clear()
+    try:
+        cursor, reached, reason = adapter._comment_pages(
+            movie, lambda events: saved.extend(event.event_id for event in events),
+            started, None, time.monotonic() + 10, stop, 1,
+        )
+        assert (cursor, reached, reason) == (None, False, "twitcasting_page_limit_unreached")
+        assert len(saved) == 40
+    finally:
+        client.close()
+
+
+def test_twitcasting_repeated_empty_page_is_one_gap(tmp_path):
+    """総件数だけあって本文が空の応答は、同じ収集の間は欠損を1件にまとめる。"""
+    _, settings = read_toml(Path("config.toml"))
+    settings["monitoring"]["twitcasting_min_gap_seconds"] = 0
+    settings["comments"]["twitcasting"]["twitcasting_comment_poll_seconds"] = 0.01
+    settings["recording"]["reconnect_max_attempts"] = 5
+    engine = open_database(tmp_path / "comments.sqlite3", 5000)
+    calls = {"n": 0}
+    stop = threading.Event()
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "current_live" in str(req.url):
+            return httpx.Response(200, json={"movie": {
+                "id": "777", "is_live": True, "is_protected": False,
+                "is_membership": False, "is_premier": False, "title": "tc",
+            }})
+        calls["n"] += 1
+        if calls["n"] >= 3:
+            stop.set()
+        return httpx.Response(200, json={"movie_id": "777", "all_count": 4, "comments": []})
+
+    try:
+        now = datetime.now(UTC).isoformat()
+        sid = "d" * 32
+        with engine.begin() as conn:
+            bid = int(conn.execute(broadcasts.insert().values(
+                platform="twitcasting", external_id="777", account="bob", title="tc",
+            )).inserted_primary_key[0])
+            conn.execute(sessions.insert().values(
+                id=sid, broadcast_id=bid, started_at=now, recording_state="active",
+                comment_state="active", mode="instant",
+            ))
+        budget = Budget(tmp_path / "budget.sqlite3", lock_path=tmp_path / "budget.lock")
+        grant = SimpleNamespace(account="bob", expires=time.time() + 120, api_requests=20)
+        movie = Broadcast("twitcasting", "bob", "777", "tc")
+        with httpx.Client(base_url="https://apiv2.twitcasting.tv", transport=httpx.MockTransport(handler)) as client:
+            adapter = TwitCasting(client, budget, grant, settings)
+            status = adapter.collect(
+                movie, lambda events: None, datetime.now(UTC) - timedelta(seconds=5),
+                time.monotonic() + 10, stop, engine=engine, session_id=sid, mode="instant", broadcast_id=bid,
+            )
+        assert status == "failed"
+        with engine.connect() as conn:
+            reasons = conn.execute(sa.select(collection_gaps.c.reason).where(collection_gaps.c.session_id == sid)).scalars().all()
+        assert reasons == ["twitcasting_comment_gap"]
+        assert calls["n"] >= 3
+    finally:
+        engine.dispose()
 
 
 def test_audio_only_probe_is_not_valid(monkeypatch, tmp_path):

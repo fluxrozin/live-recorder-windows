@@ -25,6 +25,7 @@ from .streamers import StreamerError, validate_account
 
 API_LIMIT = 60
 API_WINDOW_SECONDS = 60
+_MAX_COMMENT_PAGES = 40
 DECIMAL_ID = re.compile(r"[1-9][0-9]{0,31}")
 SHARED_ANON_ID_RE = re.compile(r"c:tw\d+", re.ASCII)
 PUBSUB_RESOLVE_URL = "https://twitcasting.tv/eventpubsuburl.php"
@@ -118,8 +119,16 @@ class TwitCasting:
         policy = self.settings["comments"]["twitcasting"]
         max_errors = int(self.settings["recording"]["reconnect_max_attempts"])
         cursor = None
+        if engine is not None and session_id is not None:
+            with engine.connect() as connection:
+                stored = connection.execute(
+                    sa.select(sessions.c.comment_cursor).where(sessions.c.id == session_id)
+                ).scalar()
+            if isinstance(stored, str) and DECIMAL_ID.fullmatch(stored):
+                cursor = stored
         confirmed = False
         had_gap = False
+        open_gap_reason = None
         consecutive_errors = 0
         polls = 0
         need_reserve = True
@@ -156,25 +165,28 @@ class TwitCasting:
                         else:
                             stop.set()
                         return "changed_broadcast"
-                new_cursor, reached, gap = self._comment_pages(movie, save, started, cursor, deadline, stop, policy["page_size"])
+                new_cursor, reached, gap_reason = self._comment_pages(
+                    movie, save, started, cursor, deadline, stop, policy["page_size"],
+                )
                 consecutive_errors = 0
                 need_reserve = False
                 backoff = float(policy["twitcasting_comment_poll_seconds"])
-                if new_cursor and new_cursor != cursor:
-                    cursor = new_cursor
-                    if engine is not None and session_id is not None:
-                        with engine.begin() as conn:
-                            conn.execute(sessions.update().where(sessions.c.id == session_id).values(comment_cursor=cursor))
-                if reached and not gap:
+                if reached and gap_reason is None:
                     confirmed = True
-                else:
+                    open_gap_reason = None
+                    if new_cursor and new_cursor != cursor:
+                        cursor = new_cursor
+                        if engine is not None and session_id is not None:
+                            with engine.begin() as conn:
+                                conn.execute(sessions.update().where(sessions.c.id == session_id).values(comment_cursor=cursor))
+                elif gap_reason:
                     had_gap = True
-                    if engine is not None and session_id is not None:
+                    if engine is not None and session_id is not None and gap_reason != open_gap_reason:
                         record_gap(
                             engine, session_id=session_id, job_kind="comment", gap_kind="confirmed",
-                            reason="twitcasting_comment_gap" if gap else "twitcasting_page_limit_unreached",
-                            started_at=datetime.now(UTC).isoformat(),
+                            reason=gap_reason, started_at=datetime.now(UTC).isoformat(),
                         )
+                        open_gap_reason = gap_reason
             except Restricted:
                 if hasattr(stop, "stop_session"):
                     stop.stop_session("restricted")
@@ -185,11 +197,13 @@ class TwitCasting:
                 consecutive_errors += 1
                 need_reserve = True
                 had_gap = True
-                if engine is not None and session_id is not None:
+                reason = f"twitcasting_poll_error:{str(exc)[:120]}"
+                if engine is not None and session_id is not None and reason != open_gap_reason:
                     record_gap(
                         engine, session_id=session_id, job_kind="comment", gap_kind="confirmed",
-                        reason=f"twitcasting_poll_error:{str(exc)[:120]}", started_at=datetime.now(UTC).isoformat(),
+                        reason=reason, started_at=datetime.now(UTC).isoformat(),
                     )
+                    open_gap_reason = reason
                 if engine is None or session_id is None:
                     if consecutive_errors > max_errors:
                         return "partial" if confirmed else "failed"
@@ -202,55 +216,105 @@ class TwitCasting:
         return "partial" if had_gap else "complete"
 
     def _comment_pages(self, movie, save, started, cursor, deadline, stop, limit):
+        """公式コメントは新しい順。IDの欠番は欠損にしない。
+
+        カーソルがなければ offset を要求 limit ずつ遡る。短いページだけでは終えず、
+        取得数が all_count 以上か、保存カーソル以下のIDに届いたときだけ境界を確定する。
+        件数だけ残っている空ページは欠損とし、カーソルを進めない。
+        カーソルがあれば slice_id を先に見る。空なら新着なしで完了する。
+        全件だと確認できるまで offset で保存カーソルまでつなぐ。つながらない上限はカーソルを進めない。
+        """
+        limit = max(1, min(50, int(limit)))
         path = f"/movies/{movie.external_id}/comments"
-        params = {"slice_id": int(cursor), "limit": limit} if cursor else {"offset": 0, "limit": limit}
+        seen: set[int] = set()
+        cursor_n = int(cursor) if cursor else None
+
+        def timed_out() -> bool:
+            return stop.is_set() or time.monotonic() >= deadline
+
+        if cursor_n is not None:
+            if timed_out():
+                return cursor, False, None
+            all_count, items = self._read_comment_page(
+                path, movie, deadline, limit, {"slice_id": cursor_n, "limit": limit},
+            )
+            if not items:
+                return cursor, True, None
+            self._store_new_comments(items, cursor_n, started, save, seen)
+            if all_count > 0 and len(seen) >= all_count:
+                return str(max(seen)), True, None
+        return self._offset_comment_walk(
+            path, movie, save, started, cursor, cursor_n, deadline, stop, limit, seen, timed_out,
+        )
+
+    def _offset_comment_walk(self, path, movie, save, started, cursor, cursor_n, deadline, stop, limit, seen, timed_out):
         offset = 0
-        seen = set()
-        seen_new: set[int] = set()
-        for _ in range(40):
-            if stop.is_set() or time.monotonic() >= deadline:
+        exhausted = False
+        stalled = False
+        contradictory = False
+        interrupted = False
+        for _ in range(_MAX_COMMENT_PAGES):
+            if timed_out():
+                interrupted = True
                 break
-            payload = self._get(path, params=params, deadline=deadline)
-            if str(payload.get("movie_id")) != movie.external_id or type(payload.get("all_count")) is not int:
-                raise ExternalHeld("コメントの配信同一性またはページ境界が不明です")
-            items = payload.get("comments")
-            if not isinstance(items, list) or len(items) > limit:
-                raise ExternalHeld("コメント応答の形式を確認できません")
-            events = []
-            boundary = False
-            new_ids = set()
-            for item in items:
-                event = parse_comment(item)
-                number = int(event.event_id)
-                new_ids.add(number)
-                if (cursor and number <= int(cursor)) or _posted_before_start(event.posted_at, started):
-                    boundary = True
+            all_count, items = self._read_comment_page(
+                path, movie, deadline, limit, {"offset": offset, "limit": limit},
+            )
+            if not items:
+                covered = all_count == 0 or (seen and len(seen) >= all_count)
+                if covered:
+                    exhausted = True
                 else:
-                    events.append(event)
-                    seen_new.add(number)
-            save(events)
-            if cursor and "slice_id" in params and not items:
-                return cursor, False, True
-            if boundary:
-                advanced, gap = contiguous_comment_cursor(cursor, seen_new)
-                if gap:
-                    return advanced, False, True
-                return advanced, True, False
-            if "slice_id" in params:
-                # A short page alone does not prove the saved boundary was reached.
-                params = {"offset": 0, "limit": limit}
-                continue
-            if offset + len(items) >= payload["all_count"]:
-                advanced, gap = contiguous_comment_cursor(cursor, seen_new)
-                if gap:
-                    return advanced, False, True
-                return advanced, True, False
-            if not new_ids - seen:
+                    contradictory = True
                 break
-            seen.update(new_ids)
-            offset += len(items)
-            params = {"offset": offset, "limit": limit}
-        return cursor, False, True
+            fresh, saw_boundary = self._store_new_comments(items, cursor_n, started, save, seen)
+            if saw_boundary or (all_count > 0 and len(seen) >= all_count):
+                exhausted = True
+                break
+            if not fresh:
+                stalled = True
+                break
+            offset += limit
+        if contradictory:
+            return cursor, False, "twitcasting_comment_gap"
+        if interrupted:
+            return cursor, False, None
+        if exhausted:
+            return (str(max(seen)) if seen else cursor), True, None
+        if stalled:
+            return cursor, False, "twitcasting_comment_gap"
+        return cursor, False, "twitcasting_page_limit_unreached"
+
+    def _read_comment_page(self, path, movie, deadline, limit, params) -> tuple[int, list]:
+        payload = self._get(path, params=params, deadline=deadline)
+        if str(payload.get("movie_id")) != movie.external_id or type(payload.get("all_count")) is not int:
+            raise ExternalHeld("コメントの配信同一性またはページ境界が不明です")
+        items = payload.get("comments")
+        if not isinstance(items, list) or len(items) > limit:
+            raise ExternalHeld("コメント応答の形式を確認できません")
+        return payload["all_count"], items
+
+    @staticmethod
+    def _store_new_comments(items, cursor_n, started, save, seen: set[int]) -> tuple[bool, bool]:
+        events = []
+        fresh = False
+        saw_boundary = False
+        for item in items:
+            event = parse_comment(item)
+            number = int(event.event_id)
+            if number in seen:
+                continue
+            seen.add(number)
+            fresh = True
+            if cursor_n is not None and number <= cursor_n:
+                saw_boundary = True
+                continue
+            if _posted_before_start(event.posted_at, started):
+                continue
+            events.append(event)
+        if events:
+            save(events)
+        return fresh, saw_boundary
 
 
 class Restricted(ExternalHeld):
@@ -305,35 +369,6 @@ def parse_comment(item: dict) -> Comment:
 
 
 ANONYMOUS_NAME_RE = re.compile(r"^匿名コメント#([1-9][0-9]{0,6})$")
-
-
-def contiguous_comment_cursor(cursor: str | None, ids: set[int]) -> tuple[str | None, bool]:
-    """保存済み境界から隙間なく続いたIDだけを次のカーソルにする。空や隙間はギャップ。"""
-    start = int(cursor) if cursor else None
-    ordered = sorted(number for number in ids if start is None or number > start)
-    if not ordered:
-        return cursor, False
-    if start is None:
-        end = ordered[0]
-        gap = False
-        for number in ordered[1:]:
-            if number == end + 1:
-                end = number
-            else:
-                gap = True
-                break
-        return str(end), gap
-    end = start
-    gap = False
-    for number in ordered:
-        if number <= end:
-            continue
-        if number == end + 1:
-            end = number
-        else:
-            gap = True
-            break
-    return (str(end) if end != start else cursor), gap
 
 
 def parse_ws_anonymous_number(payload: dict, expected_movie_id: str) -> tuple[str, int] | None:
