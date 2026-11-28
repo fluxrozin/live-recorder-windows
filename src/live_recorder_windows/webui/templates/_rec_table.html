@@ -10,7 +10,7 @@
       <tbody>
         {% for r in rows %}
         <tr data-session="{{ r.id }}">
-          <td><div class="person">{{ ui.avatar(r.account) }}<div>
+          <td><div class="person">{{ ui.avatar(r.account, r.platform ~ ":" ~ r.account) }}<div>
             <a id="recording-{{ r.id }}" href="/recordings/{{ r.id }}?{{ qs(params, page=page) }}">{{ r.account }}</a>
             <div>{{ r.title or "タイトル未取得" }}</div>
             <div class="sub">{{ r.platform|svc }} · {{ r.mode|mode }}</div>

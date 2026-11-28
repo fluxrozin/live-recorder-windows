@@ -124,13 +124,8 @@ def main(argv=None):
             _write(payload, True)
             return code
         elif args.command == "backup":
-            from .maintenance import backup_database
-
-            target.check_owner()
-            _, settings = target.load()
-            data_dir, _, _ = target.directories(settings)
-            result = backup_database(data_dir / "live-recorder.sqlite3", args.destination)
-            _write(result, True)
+            print("データベースのバックアップは初期製品では提供していません。バックエンドを停止したあと、データベースファイルを利用者自身でコピーしてください。", file=sys.stderr)
+            return 1
         elif args.command == "config":
             if args.action == "validate":
                 target.load()
@@ -215,15 +210,8 @@ def main(argv=None):
             elif args.action == "rollback":
                 _write(maintenance.rollback_pending_restore(target), True)
             elif args.action == "restore":
-                expected_id = None
-                req = maintenance.read_maintenance_request(target)
-                if req and req.get("kind") == "restore" and req.get("candidate_path") and req.get("volume_id") and req.get("file_id"):
-                    try:
-                        if Path(req["candidate_path"]).resolve() == args.candidate.resolve():
-                            expected_id = (int(req["volume_id"]), int(req["file_id"]))
-                    except OSError:
-                        pass
-                _write(maintenance.execute_stopped_restore(target, args.candidate, expected_identity=expected_id), True)
+                print("データベースの復元は初期製品では提供していません。バックエンドを停止したあと、データベースファイルを利用者自身で差し替えてください。", file=sys.stderr)
+                return 1
             elif args.action == "clear-stale":
                 _write(actions.clear_stale(target, expect_instance=args.expect_instance), True)
             elif args.action == "stop-unresponsive":

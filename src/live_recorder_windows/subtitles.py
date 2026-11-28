@@ -21,7 +21,7 @@ from .comment_srt import _timecode, render_srt
 from .database import broadcasts, comments, segments, sessions
 from .files import checked_local_path, file_identity, remove_owned, replace_owned, session_work_lock, write_new
 from .maintenance import archive_delete_phase
-from .media import Job, MediaTools, child_environment
+from .media import Job, MediaInterrupted, MediaTools, child_environment
 
 logger = logging.getLogger("live_recorder_windows")
 
@@ -37,6 +37,14 @@ EMOJI_RE = re.compile(
     flags=re.UNICODE,
 )
 ASS_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _environment_block(reason: str | None) -> bool:
+    text = (reason or "")
+    lowered = text.lower()
+    if "未取得" in text or "音声推論環境" in text:
+        return True
+    return any(token in lowered for token in ("cuda", "cublas", "cudnn", "gpu"))
 
 
 def _parse_tc(h: str, m: str, s: str, ms: str) -> int:
@@ -240,6 +248,7 @@ class SubtitlePipeline:
         return bool(self.archive_control and archive_delete_phase(self.archive_control, session_id))
 
     def start(self) -> None:
+        self.release_environment_blocked()
         self.recover_pending()
         self._thread = threading.Thread(target=self._worker, name="subtitle-pipeline", daemon=True)
         self._thread.start()
@@ -288,6 +297,38 @@ class SubtitlePipeline:
                     count += 1
         return count
 
+    def _fail_running(self, kind: str, seg_id: str, exc: BaseException) -> None:
+        mapping = {
+            "comment": (segments.c.srt_state, "srt_error", "srt_updated_at"),
+            "speech": (segments.c.speech_state, "speech_error", "speech_updated_at"),
+            "ass": (segments.c.ass_state, "ass_error", "ass_updated_at"),
+        }
+        if kind not in mapping:
+            return
+        state_col, error_col, updated_col = mapping[kind]
+        now_iso = datetime.now(UTC).isoformat()
+        with self.engine.begin() as connection:
+            connection.execute(segments.update().where(segments.c.id == seg_id, state_col == "running").values(**{
+                state_col.key: "failed", error_col: str(exc)[:200], updated_col: now_iso,
+            }))
+
+    def release_environment_blocked(self) -> int:
+        """モデル欠落や推論環境の blocked だけを pending に戻して再投入する。"""
+        now_iso = datetime.now(UTC).isoformat()
+        with self.engine.begin() as connection:
+            rows = connection.execute(sa.select(segments).where(segments.c.speech_state == "blocked")).all()
+            released = []
+            for row in rows:
+                if not _environment_block(row.speech_error):
+                    continue
+                connection.execute(segments.update().where(segments.c.id == row.id).values(
+                    speech_state="pending", speech_error=None, speech_updated_at=now_iso,
+                ))
+                released.append(row.id)
+        for seg_id in released:
+            self._enqueue("speech", seg_id)
+        return len(released)
+
     def _enqueue(self, kind: str, seg_id: str) -> bool:
         key = (kind, seg_id)
         with self._lock:
@@ -314,7 +355,7 @@ class SubtitlePipeline:
                 kind, seg_id = self._queue.get(timeout=5.0)
             except queue.Empty:
                 try:
-                    self.recover_pending(include_running=False)
+                    self.recover_pending(include_running=True)
                 except Exception:
                     logger.exception("subtitle pipeline recover_pending error")
                 continue
@@ -329,8 +370,9 @@ class SubtitlePipeline:
                     self.run_ass_for_segment(seg_id)
                 elif kind == "comment":
                     self.regenerate_comment_srt(seg_id)
-            except Exception:
+            except Exception as exc:
                 logger.exception("subtitle pipeline worker error kind=%s seg_id=%s", kind, seg_id)
+                self._fail_running(kind, seg_id, exc)
             finally:
                 with self._lock:
                     self._queued.discard((kind, seg_id))
@@ -373,12 +415,36 @@ class SubtitlePipeline:
             if not subtitle:
                 if sess.comment_state == "complete":
                     if seg.srt_path and existing_id and Path(seg.srt_path).is_file():
-                        remove_owned(Path(seg.srt_path), existing_id)
-                    with self.engine.begin() as connection:
-                        connection.execute(segments.update().where(segments.c.id == seg_id).values(
-                            srt_state="none", srt_path=None, srt_volume_id=None, srt_file_id=None,
-                            srt_error=None, srt_updated_at=now_iso,
-                        ))
+                        with self.engine.begin() as connection:
+                            connection.execute(segments.update().where(segments.c.id == seg_id).values(
+                                srt_state="failed",
+                                srt_error="正常0件への更新中です",
+                                srt_updated_at=now_iso,
+                            ))
+                        try:
+                            remove_owned(Path(seg.srt_path), existing_id)
+                        except (OSError, ValueError) as exc:
+                            with self.engine.begin() as connection:
+                                connection.execute(segments.update().where(segments.c.id == seg_id).values(
+                                    srt_state="failed",
+                                    srt_error=f"既存コメントSRTの削除に失敗したため管理情報を保全しました: {exc}"[:200],
+                                    srt_updated_at=datetime.now(UTC).isoformat(),
+                                ))
+                            return {"segment_id": seg_id, "srt_state": "failed"}
+                    try:
+                        with self.engine.begin() as connection:
+                            connection.execute(segments.update().where(segments.c.id == seg_id).values(
+                                srt_state="none", srt_path=None, srt_volume_id=None, srt_file_id=None,
+                                srt_error=None, srt_updated_at=datetime.now(UTC).isoformat(),
+                            ))
+                    except Exception as exc:
+                        with self.engine.begin() as connection:
+                            connection.execute(segments.update().where(segments.c.id == seg_id).values(
+                                srt_state="failed",
+                                srt_error=f"コメントSRTの状態更新に失敗しました: {exc}"[:200],
+                                srt_updated_at=datetime.now(UTC).isoformat(),
+                            ))
+                        return {"segment_id": seg_id, "srt_state": "failed"}
                     self.run_ass_for_segment(seg_id)
                     return {"segment_id": seg_id, "srt_state": "none"}
                 # 正常0cueでない場合は最後の正常版を保持
@@ -522,7 +588,13 @@ class SubtitlePipeline:
             wav = Path(tmpdir) / "audio.wav"
             out_file = Path(tmpdir) / "stdout.json"
             err_file = Path(tmpdir) / "stderr.txt"
-            tools.extract_wav(video_path, wav, min(timeout, 300.0), self.settings["recording"]["ffmpeg"]["log_level"])
+            try:
+                tools.extract_wav(
+                    video_path, wav, min(timeout, 300.0), self.settings["recording"]["ffmpeg"]["log_level"],
+                    stop=self._stop,
+                )
+            except MediaInterrupted:
+                return "interrupted", [], "停止要求により音声抽出を中断しました"
             if self._stop.is_set():
                 return "interrupted", [], "停止要求により音声認識を中断しました"
             job = Job()
@@ -655,6 +727,14 @@ class SubtitlePipeline:
                     speech_cues=speech_cues, comment_cues=comment_cues, duration_ms=seg.duration_ms or 0,
                     width=width, height=height, ass_settings=self.settings["subtitles"]["ass"],
                 )
+                if (comment_cues or speech_cues) and not ass_bytes:
+                    with self.engine.begin() as connection:
+                        connection.execute(segments.update().where(segments.c.id == seg_id).values(
+                            ass_state="failed",
+                            ass_error="表示できるcueが残らなかったため前回の正常版を保持しています",
+                            ass_updated_at=now_iso, ass_needs_regen=True,
+                        ))
+                    return {"segment_id": seg_id, "ass_state": "failed", "preserved_last_good": True}
                 target = video_path.with_name(video_path.stem + ".ass")
                 existing_id = (int(seg.ass_volume_id), int(seg.ass_file_id)) if seg.ass_volume_id and seg.ass_file_id else None
                 vol, fid = _publish_or_replace(target, ass_bytes, existing_path=seg.ass_path, existing_id=existing_id)

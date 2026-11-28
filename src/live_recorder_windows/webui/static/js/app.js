@@ -491,7 +491,9 @@
       $("#save-text").textContent = saving ? "保存中…" : errors ? `入力エラー ${errors}件（未保存 ${total}件）` : total ? `未保存 ${total}件` : $("#save-text").dataset.result || "変更なし";
       saveButton.disabled = saving || !total;
       discardButton.disabled = saving || !total;
-      window.onbeforeunload = total ? (event) => { event.preventDefault(); } : null;
+      window.onbeforeunload = (total || reorder.status === "editing" || reorder.status === "saving")
+        ? (event) => { event.preventDefault(); }
+        : null;
     }
     function selectTab(index, focus, syncHash = true) {
       if (index < 0 || index >= tabs.length) return;
@@ -502,6 +504,10 @@
     }
     const hashMatch = /^#cat-(\d+)$/.exec(location.hash);
     if (hashMatch) selectTab(Number(hashMatch[1]), false, false);
+    if (location.hash === "#credentials") {
+      selectTab(5, false, false);
+      document.getElementById("credentials")?.scrollIntoView();
+    }
     tabs.forEach((tab, index) => {
       tab.addEventListener("click", () => selectTab(index));
       tab.addEventListener("keydown", (event) => {
@@ -654,25 +660,54 @@
       const input = $("input", form);
       const message = $(".field-error", form);
       const status = $("[data-secret-state]", form);
+      const submit = $("button[type=submit]", form);
       form.addEventListener("submit", async (event) => {
         event.preventDefault();
         message.textContent = "";
         if (!input.value) { message.textContent = "値を入力してください（空欄では変更しません）"; return; }
-        const result = await api("PUT", `/api/v1/credentials/${ref}`, { value: input.value });
-        if (result.ok) { input.value = ""; status.textContent = "設定済み（再起動後に反映）"; $("[data-secret-delete]", form).disabled = false; toast("認証情報を保存しました。再起動後に反映されます"); }
-        else message.textContent = errorText(result);
-      });
-      $("[data-secret-delete]", form).addEventListener("click", async (event) => {
-        if (!window.confirm("この認証情報を削除しますか？")) return;
-        const button = event.currentTarget;
-        button.disabled = true;
+        submit.disabled = true;
         try {
-          const result = await api("DELETE", `/api/v1/credentials/${ref}`);
-          if (result.ok) { status.textContent = "未設定（再起動後に反映）"; toast("認証情報を削除しました"); }
-          else { message.textContent = errorText(result); button.disabled = false; }
+          const result = await api("PUT", `/api/v1/credentials/${ref}`, { value: input.value });
+          if (result.ok) { input.value = ""; status.textContent = "設定済み（再起動後に反映）"; $("[data-secret-delete]", form).disabled = false; toast("認証情報を保存しました。再起動後に反映されます"); }
+          else message.textContent = errorText(result);
+        } finally {
+          submit.disabled = input.disabled;
+        }
+      });
+      $("[data-secret-delete]", form).addEventListener("click", (event) => {
+        const button = event.currentTarget;
+        const dialog = $("#secret-delete-dialog");
+        dialog.dataset.ref = ref;
+        $("#secret-del-name").textContent = $("label", form).textContent;
+        dialog.dataset.deleteButton = "";
+        dialog._deleteButton = button;
+        dialog._message = message;
+        dialog._status = status;
+        dialog.showModal();
+        $("[data-default-focus]", dialog).focus();
+      });
+    }
+    const secretDeleteForm = $("#secret-delete-form");
+    if (secretDeleteForm) {
+      secretDeleteForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const dialog = $("#secret-delete-dialog");
+        const button = dialog._deleteButton;
+        const message = dialog._message;
+        const status = dialog._status;
+        if (button) button.disabled = true;
+        try {
+          const result = await api("DELETE", `/api/v1/credentials/${dialog.dataset.ref}`);
+          if (result.ok) {
+            if (status) status.textContent = "未設定（再起動後に反映）";
+            dialog.close();
+            toast("認証情報を削除しました。再起動後に未設定になります");
+          } else if (message) message.textContent = errorText(result);
         } catch {
-          message.textContent = "通信に失敗しました";
-          button.disabled = false;
+          if (message) message.textContent = "通信に失敗しました";
+        } finally {
+          if (button && !dialog.open) button.disabled = true;
+          else if (button) button.disabled = false;
         }
       });
     }
@@ -714,6 +749,8 @@
     if (!table) return;
     const editing = reorder.status === "editing";
     const saving = reorder.status === "saving";
+    if (editing || saving) window.onbeforeunload = (event) => { event.preventDefault(); };
+    else if (!$("#save")) window.onbeforeunload = null;
     table.dataset.reordering = String(editing);
     const cancelBtn = $("#reorder-cancel");
     const saveBtn = $("#reorder-save");
@@ -805,6 +842,22 @@
     const current = await api("GET", "/api/v1/streamers").catch(() => null);
     if (!current?.ok) {
       applyDraftDom(reorder.committed);
+      reorder.status = "idle";
+      reorder.activeId = null;
+      reorder.mode = null;
+      syncReorderUI();
+      const region = document.querySelector("[data-region='streamers']");
+      if (region) {
+        let note = region.querySelector("[data-reorder-unconfirmed]");
+        if (!note) {
+          note = document.createElement("p");
+          note.className = "notice";
+          note.dataset.reorderUnconfirmed = "true";
+          note.setAttribute("role", "status");
+          region.prepend(note);
+        }
+        note.textContent = "並び順の結果は未確認です。ページを開き直して確認してください";
+      }
       toast("並び順の結果は未確認です。ページを開き直して確認してください", true);
       return;
     }
@@ -838,8 +891,14 @@
     const row = event.target.closest("tr[data-streamer-id]");
     if (!row) return;
     event.preventDefault();
-    const targetIdx = reorder.draft.indexOf(Number(row.dataset.streamerId));
-    if (targetIdx >= 0) moveReorder(targetIdx);
+    const from = reorder.draft.indexOf(reorder.activeId);
+    const over = reorder.draft.indexOf(Number(row.dataset.streamerId));
+    if (from < 0 || over < 0) return;
+    const rect = row.getBoundingClientRect();
+    const after = event.clientY > rect.top + rect.height / 2;
+    let insertAt = over + (after ? 1 : 0);
+    if (from < insertAt) insertAt -= 1;
+    if (insertAt !== from) moveReorder(insertAt);
   });
   document.addEventListener("drop", (event) => {
     if (reorder.status !== "editing" || reorder.mode !== "drag" || !event.target.closest("tr[data-streamer-id]")) return;
@@ -898,7 +957,8 @@
       const revision = table ? Number(table.dataset.orderRev || 0) : reorder.revision;
       orderMode.disabled = true;
       try {
-        const result = await api("PUT", "/api/v1/streamers/order-mode", { mode: orderMode.dataset.orderMode, revision });
+        const configRevision = document.querySelector("[data-config-rev]")?.dataset.configRev;
+        const result = await api("PUT", "/api/v1/streamers/order-mode", { mode: orderMode.dataset.orderMode, revision, config_revision: configRevision });
         if (result.ok) { location.reload(); } else { toast(errorText(result), true); }
       } catch {
         toast("表示順の結果が未確認です。ページを開き直して確認してください", true);
@@ -1093,7 +1153,6 @@
       }
       return;
     }
-    if (event.target.id === "sa-mon") { $("#sa-rec").disabled = !event.target.checked; }
     if (event.target.id === "se-mon") { $("#se-rec").disabled = !event.target.checked; }
   });
 
@@ -1112,7 +1171,7 @@
           recording_enabled: $("#sa-rec").checked,
         };
         const result = await api("POST", "/api/v1/streamers", payload);
-        if (result.ok) { $("#streamer-add-dialog").close(); addStreamerForm.reset(); $("#sa-rec").disabled = false; toast("配信者を追加しました"); markRegions(["streamers"]); }
+        if (result.ok) { $("#streamer-add-dialog").close(); addStreamerForm.reset(); toast("配信者を追加しました"); markRegions(["streamers"]); }
         else err.textContent = errorText(result);
       } finally { submit.disabled = false; }
     });

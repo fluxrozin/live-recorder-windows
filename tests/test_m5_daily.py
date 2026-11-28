@@ -211,7 +211,8 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
         rev = client.get("/api/v1/streamers").json()["order_revision"]
         assert client.put("/api/v1/streamers/order", json={"ordered_ids": [s2_id, s1_id], "revision": rev}, headers=headers).status_code == 200
         mode_rev = client.get("/api/v1/streamers").json()["order_revision"]
-        assert client.put("/api/v1/streamers/order-mode", json={"mode": "custom", "revision": mode_rev}, headers=headers).status_code == 200
+        config_rev = client.get("/api/v1/settings").json()["revision"]
+        assert client.put("/api/v1/streamers/order-mode", json={"mode": "custom", "revision": mode_rev, "config_revision": config_rev}, headers=headers).status_code == 200
         assert client.delete(f"/api/v1/streamers/{s1_id}", headers=headers).status_code == 200
     finally:
         engine.dispose()

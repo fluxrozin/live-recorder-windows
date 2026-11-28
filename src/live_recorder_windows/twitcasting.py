@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 import httpx
+import sqlalchemy as sa
 
 from .capture import Broadcast, Comment, run_capture
 from .configuration import configured_path
@@ -18,7 +19,7 @@ from .database import comments, open_database, sessions
 from .external import Budget, ExternalHeld
 from .files import checked_local_path, overlaps
 from .media import TWITCASTING_QUALITY
-from .retry_budget import record_gap
+from .retry_budget import budget_owner_key, get_budget, record_gap, reserve_attempt
 from .runtime import Target, exclusive, integrate_shared_control, read_json
 from .streamers import StreamerError, validate_account
 
@@ -112,7 +113,7 @@ class TwitCasting:
 
     def collect(
         self, movie: Broadcast, save, started: datetime, deadline: float, stop: threading.Event, *,
-        engine=None, session_id: str | None = None,
+        engine=None, session_id: str | None = None, mode: str | None = None, broadcast_id: int | None = None,
     ) -> str:
         policy = self.settings["comments"]["twitcasting"]
         max_errors = int(self.settings["recording"]["reconnect_max_attempts"])
@@ -121,8 +122,31 @@ class TwitCasting:
         had_gap = False
         consecutive_errors = 0
         polls = 0
+        need_reserve = True
         backoff = float(policy["twitcasting_comment_poll_seconds"])
         while not stop.is_set() and time.monotonic() < deadline:
+            if need_reserve and engine is not None and session_id:
+                if broadcast_id is None or mode is None:
+                    row = None
+                    with engine.connect() as connection:
+                        row = connection.execute(sa.select(sessions).where(sessions.c.id == session_id)).first()
+                    if row is not None:
+                        broadcast_id = broadcast_id or row.broadcast_id
+                        mode = mode or row.mode
+                if broadcast_id and mode:
+                    allowed, _, denied = reserve_attempt(
+                        engine, owner_key=budget_owner_key(mode, broadcast_id, session_id, "comment"),
+                        job_kind="comment", max_attempts=max_errors,
+                    )
+                    if not allowed:
+                        if denied == "backoff_waiting":
+                            info = get_budget(engine, budget_owner_key(mode, broadcast_id, session_id, "comment"))
+                            remain = 0.0
+                            if info and info.get("next_allowed_at"):
+                                remain = (datetime.fromisoformat(info["next_allowed_at"]) - datetime.now(UTC)).total_seconds()
+                            stop.wait(max(0.0, min(remain, deadline - time.monotonic())))
+                            continue
+                        return "partial" if confirmed else "failed"
             try:
                 polls += 1
                 if polls == 1 or polls % 4 == 0:
@@ -132,21 +156,24 @@ class TwitCasting:
                         else:
                             stop.set()
                         return "changed_broadcast"
-                new_cursor, reached = self._comment_pages(movie, save, started, cursor, deadline, stop, policy["page_size"])
+                new_cursor, reached, gap = self._comment_pages(movie, save, started, cursor, deadline, stop, policy["page_size"])
                 consecutive_errors = 0
+                need_reserve = False
                 backoff = float(policy["twitcasting_comment_poll_seconds"])
-                if reached:
+                if new_cursor and new_cursor != cursor:
                     cursor = new_cursor
-                    confirmed = True
-                    if engine is not None and session_id is not None and cursor is not None:
+                    if engine is not None and session_id is not None:
                         with engine.begin() as conn:
                             conn.execute(sessions.update().where(sessions.c.id == session_id).values(comment_cursor=cursor))
+                if reached and not gap:
+                    confirmed = True
                 else:
                     had_gap = True
                     if engine is not None and session_id is not None:
                         record_gap(
                             engine, session_id=session_id, job_kind="comment", gap_kind="confirmed",
-                            reason="twitcasting_page_limit_unreached", started_at=datetime.now(UTC).isoformat(),
+                            reason="twitcasting_comment_gap" if gap else "twitcasting_page_limit_unreached",
+                            started_at=datetime.now(UTC).isoformat(),
                         )
             except Restricted:
                 if hasattr(stop, "stop_session"):
@@ -156,14 +183,16 @@ class TwitCasting:
                 return "restricted"
             except (ExternalHeld, ValueError, TypeError, KeyError, httpx.HTTPError, OverflowError) as exc:
                 consecutive_errors += 1
+                need_reserve = True
                 had_gap = True
                 if engine is not None and session_id is not None:
                     record_gap(
                         engine, session_id=session_id, job_kind="comment", gap_kind="confirmed",
                         reason=f"twitcasting_poll_error:{str(exc)[:120]}", started_at=datetime.now(UTC).isoformat(),
                     )
-                if consecutive_errors > max_errors:
-                    return "partial" if confirmed else "failed"
+                if engine is None or session_id is None:
+                    if consecutive_errors > max_errors:
+                        return "partial" if confirmed else "failed"
                 stop.wait(max(0.0, min(backoff, deadline - time.monotonic())))
                 backoff = min(120.0, backoff * 2.0)
                 continue
@@ -175,9 +204,9 @@ class TwitCasting:
     def _comment_pages(self, movie, save, started, cursor, deadline, stop, limit):
         path = f"/movies/{movie.external_id}/comments"
         params = {"slice_id": int(cursor), "limit": limit} if cursor else {"offset": 0, "limit": limit}
-        highest = int(cursor or 0)
         offset = 0
         seen = set()
+        seen_new: set[int] = set()
         for _ in range(40):
             if stop.is_set() or time.monotonic() >= deadline:
                 break
@@ -194,26 +223,34 @@ class TwitCasting:
                 event = parse_comment(item)
                 number = int(event.event_id)
                 new_ids.add(number)
-                highest = max(highest, number)
                 if (cursor and number <= int(cursor)) or _posted_before_start(event.posted_at, started):
                     boundary = True
                 else:
                     events.append(event)
+                    seen_new.add(number)
             save(events)
-            if boundary or (cursor and "slice_id" in params and not items):
-                return str(highest) if highest else None, True
+            if cursor and "slice_id" in params and not items:
+                return cursor, False, True
+            if boundary:
+                advanced, gap = contiguous_comment_cursor(cursor, seen_new)
+                if gap:
+                    return advanced, False, True
+                return advanced, True, False
             if "slice_id" in params:
                 # A short page alone does not prove the saved boundary was reached.
                 params = {"offset": 0, "limit": limit}
                 continue
             if offset + len(items) >= payload["all_count"]:
-                return str(highest) if highest else None, True
+                advanced, gap = contiguous_comment_cursor(cursor, seen_new)
+                if gap:
+                    return advanced, False, True
+                return advanced, True, False
             if not new_ids - seen:
                 break
             seen.update(new_ids)
             offset += len(items)
             params = {"offset": offset, "limit": limit}
-        return cursor, False
+        return cursor, False, True
 
 
 class Restricted(ExternalHeld):
@@ -270,12 +307,41 @@ def parse_comment(item: dict) -> Comment:
 ANONYMOUS_NAME_RE = re.compile(r"^匿名コメント#([1-9][0-9]{0,6})$")
 
 
+def contiguous_comment_cursor(cursor: str | None, ids: set[int]) -> tuple[str | None, bool]:
+    """保存済み境界から隙間なく続いたIDだけを次のカーソルにする。空や隙間はギャップ。"""
+    start = int(cursor) if cursor else None
+    ordered = sorted(number for number in ids if start is None or number > start)
+    if not ordered:
+        return cursor, False
+    if start is None:
+        end = ordered[0]
+        gap = False
+        for number in ordered[1:]:
+            if number == end + 1:
+                end = number
+            else:
+                gap = True
+                break
+        return str(end), gap
+    end = start
+    gap = False
+    for number in ordered:
+        if number <= end:
+            continue
+        if number == end + 1:
+            end = number
+        else:
+            gap = True
+            break
+    return (str(end) if end != start else cursor), gap
+
+
 def parse_ws_anonymous_number(payload: dict, expected_movie_id: str) -> tuple[str, int] | None:
     """視聴用WebSocketイベントから同一Movie ID・共通コメントIDの匿名番号を抽出する（要求§4.2.2）。"""
     if not isinstance(payload, dict):
         return None
     movie_id = str(payload.get("movie_id") or payload.get("movieId") or "")
-    if movie_id and movie_id != expected_movie_id:
+    if not movie_id or movie_id != expected_movie_id:
         return None
     comment_id = str(payload.get("id") or "")
     if not DECIMAL_ID.fullmatch(comment_id):
@@ -361,10 +427,12 @@ def resolve_pubsub_ws_url(movie_id: str, *, timeout: float = 15.0, http_client: 
 def run_anonymous_ws_helper(
     engine, session_id: str, movie_id: str, ws_url: str | None, settings: dict, stop, *,
     pending_numbers: dict[str, int] | None = None, connect_fn=None, resolve_fn=None,
+    budget=None, max_attempts: int | None = None,
 ) -> None:
     """視聴用WebSocketから匿名コメント番号を補助受信する（失敗しても公式API収集を止めない）。"""
     base_delay = float(settings["comments"]["twitcasting"]["anonymous_ws_retry_seconds"])
     max_delay = min(600.0, base_delay * 8.0)
+    attempt_limit = int(settings["recording"]["reconnect_max_attempts"] if max_attempts is None else max_attempts)
 
     async def _loop() -> None:
         import websockets
@@ -377,8 +445,15 @@ def run_anonymous_ws_helper(
         )
         resolver = resolve_fn or resolve_pubsub_ws_url
         delay = base_delay
-        while not stop.is_set():
+        attempts = 0
+        while not stop.is_set() and attempts < attempt_limit:
+            attempts += 1
             try:
+                if budget is not None and ws_url is None:
+                    await asyncio.to_thread(
+                        budget.reserve, API_SCOPE, maximum=API_LIMIT, seconds=float(API_WINDOW_SECONDS),
+                        expires=time.time() + 3600,
+                    )
                 target_url = ws_url or await asyncio.to_thread(resolver, movie_id)
                 async with connector(target_url) as ws:
                     delay = base_delay
@@ -456,7 +531,7 @@ def record_live(
         )
         started = datetime.now(UTC)
 
-        def _recheck_same_movie() -> bool:
+        def _recheck_same_movie() -> bool | None:
             try:
                 return adapter.current(expiry).external_id == movie.external_id
             except Restricted:
@@ -469,9 +544,9 @@ def record_live(
                 text = str(exc)
                 if "配信中であることを確認できません" in text:
                     return False
-                return True
+                return None
             except Exception:
-                return True
+                return None
 
         def _collect_with_anon(save, deadline, comment_stop) -> str:
             pending_anon: dict[str, int] = {}
@@ -480,7 +555,7 @@ def record_live(
                 ws_thread = threading.Thread(
                     target=run_anonymous_ws_helper,
                     args=(engine, identifier, movie.external_id, ws_url, settings, comment_stop),
-                    kwargs={"pending_numbers": pending_anon},
+                    kwargs={"pending_numbers": pending_anon, "budget": budget},
                     name=f"tc-anon-ws-{identifier[:8]}",
                     daemon=True,
                 )

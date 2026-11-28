@@ -52,7 +52,38 @@ constexpr const char *kRunRegPath = R"(HKEY_CURRENT_USER\Software\Microsoft\Wind
 constexpr const char *kRunValueName = "LiveRecorderWindowsTray";
 constexpr int kBootstrapTimeoutMs = 15000;
 constexpr int kMaxRunCmdChars = 260;
-constexpr int kSessionStopTimeoutMs = 1500;
+QString controlDirFor(const QString &projectRoot) {
+    if (QFileInfo::exists(QDir(projectRoot).filePath(".local-checks/dedicated.json")))
+        return QDir(projectRoot).filePath(".local-checks");
+    const QString local = qEnvironmentVariable("LOCALAPPDATA");
+    if (local.isEmpty())
+        return {};
+    return QDir(local).filePath("live-recorder-windows");
+}
+
+void writeOwnedStopFiles(const QString &projectRoot, const QString &instanceId) {
+    const QString control = controlDirFor(projectRoot);
+    if (control.isEmpty() || instanceId.isEmpty())
+        return;
+    QFile owner(QDir(control).filePath("owner.json"));
+    if (!owner.open(QIODevice::ReadOnly))
+        return;
+    const QJsonObject recorded = QJsonDocument::fromJson(owner.readAll()).object();
+    const QString ownerRoot = QDir::cleanPath(QDir::fromNativeSeparators(recorded.value("project_root").toString()));
+    const QString current = QDir::cleanPath(QDir::fromNativeSeparators(projectRoot));
+    if (ownerRoot.isEmpty() || ownerRoot.compare(current, Qt::CaseInsensitive) != 0)
+        return;
+    const auto writeIfAbsent = [](const QString &path, const QJsonObject &body) {
+        if (QFileInfo::exists(path))
+            return;
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly))
+            return;
+        file.write(QJsonDocument(body).toJson(QJsonDocument::Compact));
+    };
+    writeIfAbsent(QDir(control).filePath("stop-intent.json"), {{"instance_id", instanceId}, {"intent", "manual_stop"}});
+    writeIfAbsent(QDir(control).filePath("stop.json"), {{"instance_id", instanceId}});
+}
 
 void hideCliWindow(QProcess &process) {
 #ifdef _WIN32
@@ -764,14 +795,18 @@ private:
         QElapsedTimer elapsed;
         elapsed.start();
         request.start(cliPath_, {"--project-root", projectRoot_, "stop", "--request-session-stop", lastOwnedInstanceId_});
-        if (request.waitForStarted(kSessionStopTimeoutMs)) {
-            const int remaining = kSessionStopTimeoutMs - static_cast<int>(elapsed.elapsed());
-            if (remaining > 0 && request.waitForFinished(remaining)
-                && request.exitStatus() == QProcess::NormalExit && request.exitCode() == 0) {
-                logLine(QStringLiteral("session stop signal accepted; completion left to backend"));
-                return;
-            }
+        const int budget = shutdownTimeoutMs_;
+        bool accepted = false;
+        if (request.waitForStarted(budget)) {
+            const int remaining = budget - static_cast<int>(elapsed.elapsed());
+            accepted = remaining > 0 && request.waitForFinished(remaining)
+                && request.exitStatus() == QProcess::NormalExit && request.exitCode() == 0;
         }
+        if (accepted) {
+            logLine(QStringLiteral("session stop signal accepted; completion left to backend"));
+            return;
+        }
+        writeOwnedStopFiles(projectRoot_, lastOwnedInstanceId_);
         if (request.state() != QProcess::NotRunning) {
             request.kill();
             request.waitForFinished(100);

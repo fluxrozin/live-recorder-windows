@@ -281,9 +281,40 @@ class MonitorScheduler:
                 ):
                     raise BroadcastIdentityConflict("稼働中のTikTok配信と一致しません")
                 self.recorder.stop_internal(active.id, reason="restricted")
+            else:
+                parked = self.recorder.open_session_id(platform, account)
+                if parked:
+                    self.recorder.close_open_session(parked, reason="restricted")
             return
 
         if probe.state == "LIVE" and probe.broadcast is not None:
+            if active is None:
+                parked_same = self.recorder.open_session_id(platform, account, probe.broadcast.external_id)
+                parked_any = self.recorder.open_session_id(platform, account)
+                if parked_any and parked_any != parked_same:
+                    self._ending.pop(parked_any, None)
+                    self._orphan_since.pop(parked_any, None)
+                    self.recorder.close_open_session(parked_any, reason="broadcast_ended")
+                if parked_same:
+                    self._ending.pop(parked_same, None)
+                    self._orphan_since.pop(parked_same, None)
+                    if not (streamer_row["monitoring_enabled"] and streamer_row["recording_enabled"]):
+                        return
+                    with self.engine.begin() as connection:
+                        connection.exec_driver_sql("BEGIN IMMEDIATE")
+                        existing_bid = ensure_broadcast(connection, replace(probe.broadcast, streamer_id=streamer_row["id"])).id
+                    suppressed, _ = is_broadcast_auto_suppressed(self.engine, existing_bid)
+                    if suppressed:
+                        self.recorder.close_open_session(parked_same, reason="manual_stop")
+                        return
+                    blocked, block_reason = is_auto_recording_blocked(self.engine, existing_bid)
+                    if blocked and block_reason != "backoff_waiting":
+                        self.recorder.close_open_session(parked_same, reason="interrupted")
+                        return
+                    if blocked:
+                        return
+                    self.recorder.start_auto(probe.broadcast, streamer_row["id"])
+                    return
             if active is not None:
                 current = probe.broadcast.external_id or probe.broadcast.stream_id
                 known = getattr(active, "external_id", None)
@@ -311,6 +342,17 @@ class MonitorScheduler:
 
         if probe.state == "OFFLINE":
             if active is None:
+                parked = self.recorder.open_session_id(platform, account)
+                if parked is None:
+                    return
+                grace = self.settings["monitoring"]["end_grace_seconds"]
+                track = self._ending.get(parked)
+                if track is None:
+                    self._ending[parked] = EndingTrack(first_offline_monotonic=now_m, broadcast_id=0)
+                    return
+                if now_m - track.first_offline_monotonic >= grace:
+                    self._ending.pop(parked, None)
+                    self.recorder.close_open_session(parked, reason="broadcast_ended")
                 return
             grace = self.settings["monitoring"]["end_grace_seconds"]
             track = self._ending.get(active.id)
@@ -339,6 +381,14 @@ class MonitorScheduler:
                 if now_m - since >= self.settings["monitoring"]["orphan_recheck_seconds"]:
                     self._orphan_since.pop(active.id, None)
                     self.recorder.stop_internal(active.id, reason="ended_unconfirmed", unconfirmed=True)
+            return
+        parked = self.recorder.open_session_id(platform, account)
+        if parked is None:
+            return
+        since = self._orphan_since.setdefault(parked, now_m)
+        if now_m - since >= self.settings["monitoring"]["orphan_recheck_seconds"]:
+            self._orphan_since.pop(parked, None)
+            self.recorder.close_open_session(parked, reason="ended_unconfirmed", unconfirmed=True)
 
 
 def make_probe_fn(target, settings: dict, secrets, *, http_client=None, tiktok_http_client=None):

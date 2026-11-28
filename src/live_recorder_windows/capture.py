@@ -143,6 +143,15 @@ def stored_broadcast(row) -> Broadcast:
     )
 
 
+def live_recheck_decision(state: str, same_live: bool) -> bool | None:
+    """同一LIVEだけ再接続する。終了・別配信は止める。UNKNOWN/ERRORは追加接続せず保留する。"""
+    if state == "LIVE" and same_live:
+        return True
+    if state in {"OFFLINE", "RESTRICTED"} or (state == "LIVE" and not same_live):
+        return False
+    return None
+
+
 def same_tiktok_live(stream_id, room_id, observed_stream_id, observed_room_id) -> bool:
     if room_id and observed_room_id and room_id != observed_room_id:
         return False
@@ -284,9 +293,19 @@ def run_capture(
     if not root.is_dir() or duration <= 0:
         raise ValueError("録画先が使えないか、録画時間が不正です")
     tools = MediaTools.resolve(settings["paths"]["ffmpeg_bin"])
+    identifier = identifier or uuid4().hex
     started = datetime.now(UTC)
+    with engine.connect() as connection:
+        prior = connection.execute(
+            sa.select(sessions.c.started_at, sessions.c.ended_at).where(sessions.c.id == identifier)
+        ).first()
+    if prior is not None and prior.ended_at is None and prior.started_at:
+        try:
+            started = datetime.fromisoformat(prior.started_at)
+        except ValueError:
+            started = datetime.now(UTC)
     naming_dt = started
-    if mode == "auto" and broadcast.platform_started_at:
+    if not (prior is not None and prior.ended_at is None) and mode == "auto" and broadcast.platform_started_at:
         try:
             naming_dt = datetime.fromisoformat(broadcast.platform_started_at)
         except ValueError:
@@ -296,7 +315,7 @@ def run_capture(
     streamer_dir = safe_streamer_dir(engine, broadcast.account)
     folder = checked_local_path(root / streamer_dir / local.strftime("%Y-%m-%d"))
     folder.mkdir(parents=True, exist_ok=True)
-    identifier = identifier or uuid4().hex
+    resuming = False
 
     with engine.begin() as connection:
         connection.exec_driver_sql("BEGIN IMMEDIATE")
@@ -306,14 +325,24 @@ def run_capture(
             blocked, reason = is_auto_recording_blocked(engine, broadcast_id, connection=connection)
             if broadcast_row.auto_suppressed_at is not None or blocked:
                 raise ValueError(f"自動録画は保留中です（{reason or 'manual_stop'}）")
-        if connection.scalar(sa.select(sessions.c.id).where(
+        existing = connection.execute(sa.select(sessions).where(
             sessions.c.broadcast_id == broadcast_id, sessions.c.ended_at.is_(None),
-        )):
-            raise ValueError("対象配信の取得がすでに存在します")
-        connection.execute(sessions.insert().values(
-            id=identifier, broadcast_id=broadcast_id, started_at=started.isoformat(),
-            recording_state="active", comment_state="active", mode=mode,
-        ))
+        )).first()
+        if existing is not None:
+            if existing.id != identifier:
+                raise ValueError("対象配信の取得がすでに存在します")
+            resuming = True
+            connection.execute(sessions.update().where(sessions.c.id == identifier).values(
+                recording_state="active", comment_state="active", end_reason=None,
+            ))
+        else:
+            occupied = connection.execute(sa.select(sessions.c.id).where(sessions.c.id == identifier)).first()
+            if occupied is not None:
+                raise ValueError("中断中の別配信が残っているため、このセッションでは再開できません")
+            connection.execute(sessions.insert().values(
+                id=identifier, broadcast_id=broadcast_id, started_at=started.isoformat(),
+                recording_state="active", comment_state="active", mode=mode,
+            ))
     if on_broadcast_ready is not None:
         on_broadcast_ready(int(broadcast_id))
 
@@ -327,11 +356,18 @@ def run_capture(
     delay = retry_policy["retry_initial_delay_seconds"]
     reconnects = 0
 
-    def _recording_loop() -> tuple[Path | None, int, int]:
+    def _recording_loop() -> tuple[Path | None, int, int, str]:
         nonlocal reconnects, delay, last_attempt_detail
         seg_no = 1
+        if resuming:
+            with engine.connect() as connection:
+                current_no = connection.scalar(
+                    sa.select(sa.func.max(segments.c.segment_no)).where(segments.c.session_id == identifier)
+                )
+            seg_no = int(current_no or 0) + 1
         final_path = None
         valid_count = 0
+        loop_end = "completed"
         while not stop.is_set() and time.monotonic() < deadline:
             allowed, attempt_id, denied = reserve_attempt(
                 engine, owner_key=rec_budget_key, job_kind="recording", max_attempts=max_reconnects,
@@ -343,10 +379,12 @@ def run_capture(
                     if info and info.get("next_allowed_at"):
                         remain = (datetime.fromisoformat(info["next_allowed_at"]) - datetime.now(UTC)).total_seconds()
                     if stop.wait(max(0.0, remain) + 0.05) or time.monotonic() >= deadline:
+                        loop_end = "stopped" if stop.is_set() else "deadline"
                         break
                     continue
                 record_gap(engine, session_id=identifier, job_kind="recording", gap_kind="confirmed",
                            reason=f"retry_denied:{denied}", started_at=datetime.now(UTC).isoformat())
+                loop_end = "recording_failed"
                 break
             seg_id = f"{identifier}_{attempt_id}"
             raw = folder / f".{seg_id}.recording.part"
@@ -376,6 +414,7 @@ def run_capture(
                     with engine.begin() as connection:
                         connection.execute(segments.delete().where(segments.c.id == seg_id))
                     raw.unlink(missing_ok=True)
+                loop_end = "recording_failed"
                 break
             wall_end = datetime.now(UTC).isoformat()
             if first is not None and raw.is_file() and raw.stat().st_size > 0:
@@ -418,6 +457,7 @@ def run_capture(
                     ))
                 record_gap(engine, session_id=identifier, job_kind="recording", gap_kind="confirmed",
                            reason="written_media_start_unconfirmed", started_at=wall_start, ended_at=wall_end)
+                loop_end = "recording_failed"
                 break
             else:
                 # 空試行はセグメント連番を消費せず、欠損・試行履歴として記録する（要求§6.5）
@@ -437,20 +477,45 @@ def run_capture(
                 record_gap(engine, session_id=identifier, job_kind="recording",
                            gap_kind="tail_candidate" if valid_count > 0 else "confirmed",
                            reason=gap_reason[:200], started_at=wall_start, ended_at=wall_end)
-            if stop.is_set() or time.monotonic() >= deadline or recheck_live is None:
+            if stop.is_set():
+                loop_end = "stopped"
+                break
+            if time.monotonic() >= deadline:
+                loop_end = "deadline"
+                break
+            if recheck_live is None:
+                loop_end = "completed"
                 break
             remaining_budget = get_budget(engine, rec_budget_key)
             if remaining_budget is None or remaining_budget["consumed"] >= remaining_budget["max_attempts"]:
+                loop_end = "recording_failed"
                 break
             record_backoff(engine, owner_key=rec_budget_key, delay_seconds=delay)
             if stop.wait(min(delay + 0.05, max(0.0, deadline - time.monotonic()))) or time.monotonic() >= deadline:
+                loop_end = "stopped" if stop.is_set() else "deadline"
                 break
-            # 待機中に配信が切り替わることがある。新しい試行の直前に同一LIVEを確認する。
-            if not recheck_live():
+            # 同一LIVEを確認できるまで新しい接続を予約しない。UNKNOWNは同じ試行の確認を待つ。
+            while True:
+                try:
+                    decision = recheck_live()
+                except Exception:
+                    decision = None
+                if decision is True:
+                    break
+                if decision is False:
+                    loop_end = "broadcast_check_ended"
+                    break
+                hold = min(max(delay, 0.05), max(0.0, deadline - time.monotonic()))
+                if stop.wait(hold) or time.monotonic() >= deadline:
+                    loop_end = "stopped" if stop.is_set() else "deadline"
+                    break
+            if loop_end != "completed":
                 break
             reconnects += 1
             delay = min(retry_policy["retry_max_delay_seconds"], delay * 2)
-        return final_path, valid_count, reconnects
+        else:
+            loop_end = "stopped" if stop.is_set() else "deadline"
+        return final_path, valid_count, reconnects, loop_end
 
     comment_local_stop = threading.Event()
     comment_stop = _LinkedStop(stop, comment_local_stop)
@@ -476,14 +541,24 @@ def run_capture(
         with ThreadPoolExecutor(max_workers=2, thread_name_prefix="capture") as pool:
             recording_future = pool.submit(_recording_loop)
             collection_future = pool.submit(collect)
+            loop_end = "completed"
             try:
-                last_result, valid_segments, reconnects = recording_future.result()
+                last_result, valid_segments, reconnects, loop_end = recording_future.result()
             finally:
                 stop.recording_complete = True
                 if not collection_future.done():
                     reason = getattr(stop, "end_reason", None)
+                    # 録画だけの失敗では、配信終了・利用者停止・期限までコメントを続ける。
+                    if (
+                        loop_end == "recording_failed"
+                        and not stop.is_set()
+                        and reason not in {"broadcast_ended", "manual_stop", "shutdown", "restricted"}
+                        and time.monotonic() < deadline
+                    ):
+                        while not collection_future.done() and not stop.is_set() and time.monotonic() < deadline:
+                            time.sleep(0.05)
                     # 映像が無い失敗では遅延待ちでエラー返却を止めない。配信終了時だけ、停止済みでも遅着を待つ。
-                    if valid_segments > 0 and late_wait > 0 and (reason == "broadcast_ended" or not stop.is_set()):
+                    elif valid_segments > 0 and late_wait > 0 and (reason == "broadcast_ended" or not stop.is_set()):
                         wait_end = time.monotonic() + late_wait
                         while not collection_future.done() and time.monotonic() < wait_end:
                             if reason != "broadcast_ended" and stop.is_set():
@@ -534,8 +609,10 @@ def finalize_segment_media(
     try:
         duration_ms = tools.remux(raw, candidate, max(0.001, deadline - time.monotonic()), policy["log_level"], trim=trim)
         publish_from = candidate
-    except Exception:
+    except Exception as exc:
         candidate.unlink(missing_ok=True)
+        if trim > 0:
+            raise ValueError("確認済みプリロールを除去できなかったため正式公開しません") from exc
         codec, _, duration_ms = tools.probe(raw, max(0.001, deadline - time.monotonic()))
         if not codec or not duration_ms:
             raise

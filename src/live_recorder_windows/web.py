@@ -31,12 +31,13 @@ from . import maintenance as maint_svc
 from . import settings_meta as meta
 from . import streamers as streamer_svc
 from .configuration import CHOICES, configured_path, normalize_operating_config, read_toml, validate
+from .files import checked_local_path
 from .database import broadcasts, comments, segments, sessions, streamers
 from .logs import LEVELS as LOG_LEVELS
 from .logs import read_logs
 from .recorder import MODE_LABEL, REQUEST_ID, SERVICE_LABEL, Rejected
-from .secrets_env import ALL_LABELS, LABELS, SPEECH_LABELS
-from .streamers import StreamerError
+from .secrets_env import ALL_LABELS, LABELS, SPEECH_LABELS, SecretEnvironmentLocked
+from .streamers import StreamerError, avatar_mark
 
 logger = logging.getLogger("live_recorder_windows")
 
@@ -91,6 +92,7 @@ class Web:
             show=lambda v: ("有効" if v else "無効") if isinstance(v, bool) else v,
         )
         self.env.globals["qs"] = lambda params, **extra: urlencode({k: v for k, v in {**params, **extra}.items() if v is not None and v != ""})
+        self.env.globals["avatar_mark"] = avatar_mark
         app = service.app
         app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
         for path, handler in {
@@ -387,6 +389,7 @@ class Web:
             "platform": platform, "monitoring": monitoring, "q": query,
             "can_reorder": (order_mode == "custom" and not filtered and len(rows) > 1),
             "filtered": filtered,
+            "config_revision": hashlib.sha256(self.service.target.config.read_bytes()).hexdigest(),
         }
 
     async def streamers_page(self, request: Request):
@@ -753,6 +756,9 @@ class Web:
     def _atomic_update_toml_locked(self, updater) -> dict:
         target = self.service.target
         raw = target.config.read_bytes()
+        current = hashlib.sha256(raw).hexdigest()
+        if current != getattr(self.service, "config_generation", current):
+            raise Rejected(409, "設定ファイルがプロセス外で変更されています。停止して内容を確認してから再起動してください")
         document = tomlkit.parse(raw.decode("utf-8"))
         defaults = read_toml(target.root / "config.toml")[1]
         updater(document, raw)
@@ -771,6 +777,7 @@ class Web:
         except BaseException:
             Path(tmp_name).unlink(missing_ok=True)
             raise
+        self.service.config_generation = hashlib.sha256(content).hexdigest()
         return merged
 
     async def api_save_settings(self, request: Request):
@@ -814,6 +821,8 @@ class Web:
             if expanding and not confirm_expansion:
                 raise Rejected(409, "自動削除の対象が広がるため明示確認が必要です",
                                fields={"confirm_retention_expansion": "保存期限または容量条件を確認してください"})
+            if "paths.recording_root" in values:
+                checked_local_path(configured_path(after["paths"]["recording_root"]))
 
         try:
             merged = self._atomic_update_toml(_apply)
@@ -856,16 +865,23 @@ class Web:
             raise Rejected(422, "値が空です。変更しない場合は送信しないでください")
         try:
             self.service.secrets.write(name, value)
+        except SecretEnvironmentLocked as exc:
+            raise Rejected(409, str(exc)) from exc
         except ValueError as exc:
             raise Rejected(422, str(exc)) from exc
         logger.info("credential updated ref=%s", ref)
-        return {"ref": ref, "state": "stored", "restart_required": True}
+        return {"ref": ref, "state": self.service.secrets.state(name), "restart_required": True}
 
     async def api_secret_delete(self, ref: str, request: Request):
         name = self.secret_name(ref)
-        self.service.secrets.write(name, None)
+        try:
+            self.service.secrets.write(name, None)
+        except SecretEnvironmentLocked as exc:
+            raise Rejected(409, str(exc)) from exc
+        except ValueError as exc:
+            raise Rejected(422, str(exc)) from exc
         logger.info("credential deleted ref=%s", ref)
-        return {"ref": ref, "state": "unset", "restart_required": True}
+        return {"ref": ref, "state": self.service.secrets.state(name), "restart_required": True}
 
     def secret_name(self, ref: str) -> str:
         if ref not in ALL_LABELS:
@@ -943,12 +959,20 @@ class Web:
         body = await self.read_json(request)
         mode = body.get("mode")
         revision = body.get("revision")
-        if set(body) != {"mode", "revision"} or mode not in {"default", "custom"} or type(revision) is not int:
-            raise Rejected(422, "mode と revision を指定してください")
+        config_revision = body.get("config_revision")
+        if (
+            set(body) != {"mode", "revision", "config_revision"}
+            or mode not in {"default", "custom"} or type(revision) is not int
+            or not isinstance(config_revision, str)
+        ):
+            raise Rejected(422, "mode と revision と config_revision を指定してください")
         with self.service.engine.connect() as connection:
             current = streamer_svc.get_order_revision(connection)
         if current != revision:
             raise Rejected(409, "配信者の並びが別の操作で更新されています。画面を更新してください")
+        file_revision = hashlib.sha256(self.service.target.config.read_bytes()).hexdigest()
+        if config_revision != file_revision or config_revision != getattr(self.service, "config_generation", file_revision):
+            raise Rejected(409, "設定が別の操作で更新されています。最新の値を確認してください")
         merged = self._atomic_update_toml(lambda doc, _: meta.assign(doc, "web.streamer_order_mode", mode))
         meta.assign(self.service.settings, "web.streamer_order_mode", merged["web"]["streamer_order_mode"])
         self.service.events.notify("streamers")

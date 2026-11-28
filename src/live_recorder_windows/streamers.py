@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import unicodedata
 from datetime import UTC, datetime
@@ -19,6 +20,40 @@ FIXTURE_URL = re.compile(r"hls://http://127\.0\.0\.1:[1-9][0-9]{0,4}/[A-Za-z0-9_
 TIKTOK_HOSTS = {"tiktok.com", "www.tiktok.com", "m.tiktok.com"}
 TWITCASTING_HOSTS = {"twitcasting.tv"}
 ORDER_REV_KEY = "streamer_order_revision"
+AVATAR_COLORS = ("#1f4b99", "#0f6b4c", "#7a3e12", "#6b1d4a", "#1d4e5f", "#3f3a8c", "#5c3b16", "#14362b")
+
+
+def _first_grapheme(text: str) -> str:
+    if not text:
+        return ""
+    index = 1
+    while index < len(text):
+        ch = text[index]
+        previous = text[index - 1]
+        category = unicodedata.category(ch)
+        if category in {"Mn", "Me", "Mc"} or ch in {"\u200d", "\ufe0e", "\ufe0f"} or previous == "\u200d":
+            index += 1
+            continue
+        if 0x1F3FB <= ord(ch) <= 0x1F3FF:
+            index += 1
+            continue
+        if unicodedata.category(previous) == "So" and unicodedata.category(ch) == "So" and 0x1F1E6 <= ord(previous) <= 0x1F1FF:
+            index += 1
+            continue
+        break
+    return text[:index]
+
+
+def avatar_mark(label: str | None, identity: str) -> dict[str, str]:
+    """表示名の先頭書記素と、同一配信者で安定する高コントラスト色。"""
+    source = (label or "").strip().lstrip("@")
+    if not source:
+        source = (identity or "").rsplit(":", 1)[-1].lstrip("@")
+    mark = _first_grapheme(source) or "?"
+    if len(mark) == 1 and mark.isascii() and mark.isalpha():
+        mark = mark.upper()
+    color = AVATAR_COLORS[hashlib.sha256((identity or source).encode("utf-8")).digest()[0] % len(AVATAR_COLORS)]
+    return {"mark": mark, "color": color}
 
 
 class StreamerError(ValueError):

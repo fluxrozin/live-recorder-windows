@@ -604,12 +604,7 @@ uv run --locked live-recorder restart
 
 音声も同じ標準依存・起動コマンドを使用する。詳細ログは設定画面のログレベルまたは `config.toml` の `logging.log_level`を利用する。`/docs`、`/openapi.json` は常時ローカル公開。実際の保護付き読取／変更APIを `curl.exe`／Pythonで利用する方法を実測して記載する。無認証停止APIや任意SQLは提供しない。
 
-実運用SQLiteの読み取り専用調査が可能。不足時には許可を得て一貫性バックアップを作り、読み取り専用で調査する。
-
-```powershell
-$backup = Join-Path $env:USERPROFILE ("live-recorder-windows-debug-{0}.sqlite3" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
-uv run --locked live-recorder backup $backup
-```
+実運用SQLiteの読み取り専用調査が可能。`backup` コマンドは初期製品では提供しない。不足時はプロセスを停止し、利用者がデータベースファイルを別の場所へコピーしてから読み取り専用で調査する。
 
 再現時は一時DB・録画先・runtime・ポートを明示注入または専用ルートの運用 `.local-checks/config.toml` と通常CLI/Qt `--project-root` で指定し、実運用のパス・秘密・操作予約を含めない。共通app factory・サービスを使用し、テスト側で通常`.env`読込と外部通信を抑止する。実接続は許可済み対象・資格情報・期間・予算・共通排他を使う。実運用の外部API予算をリセットしない。通常運用の登録済み対象には個別承認不要。固定共通領域の保護パス・外部予算は要求§15.2.1に従う。実運用領域への破壊的試験は不可。
 

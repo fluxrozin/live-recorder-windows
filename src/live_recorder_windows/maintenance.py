@@ -249,10 +249,13 @@ def _comment_only_session(engine, session_id: str) -> bool:
 
 def _capacity_pressure(engine, settings: dict) -> bool:
     policy = settings["storage"]
-    root = Path(os.path.expandvars(settings["paths"]["recording_root"]))
     try:
+        from .configuration import configured_path
+        from .files import checked_local_path
+
+        root = checked_local_path(configured_path(settings["paths"]["recording_root"]))
         free = shutil.disk_usage(root).free
-    except OSError:
+    except (OSError, ValueError):
         return False
     minimum = math.ceil(float(policy["min_free_gib"]) * 1024**3)
     if free < minimum:
@@ -919,7 +922,7 @@ def diagnose(target: Target) -> tuple[dict, int]:
 
     components["backend"] = {"state": st["state"], "url": st.get("url"), "observed_at": observed}
     instance_id = st.get("instance_id") if st["state"] == "running" else None
-    code_rev = (endpoint_data or {}).get("code_revision") if st["state"] == "running" else compute_code_revision()
+    code_rev = (endpoint_data or {}).get("code_revision") if st["state"] == "running" else None
     started_at = (endpoint_data or {}).get("started_at") if st["state"] == "running" else None
 
     # 2) 設定（読取専用、未初期化は初期化せず報告）

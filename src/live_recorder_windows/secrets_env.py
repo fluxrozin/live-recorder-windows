@@ -30,6 +30,10 @@ def _parse(text: str) -> dict[str, str]:
     return values
 
 
+class SecretEnvironmentLocked(ValueError):
+    """プロセス環境変数が優先されている名前はファイルから変更しない。"""
+
+
 class Secrets:
     """プロセス環境を優先し、無ければ起動時に読んだ .env を使う（変更は再起動後に反映）。"""
 
@@ -46,8 +50,13 @@ class Secrets:
             return "environment"
         return "stored" if self.stored.get(name) else "unset"
 
+    def reload(self) -> None:
+        self.stored = _parse(self.path.read_text(encoding="utf-8")) if self.path.is_file() else {}
+
     def write(self, name: str, value: str | None) -> None:
         """value=None で削除。ルート .env を共通ロック下で原子的に更新し、未知行を保持する。"""
+        if os.environ.get(name):
+            raise SecretEnvironmentLocked("プロセス環境変数が優先されているため変更できません")
         if not NAME.fullmatch(name) or (value is not None and (not value or len(value) > 512 or any(c in value for c in "\r\n\x00\"'"))):
             raise ValueError("秘密の名前または値が不正です")
         lock = self.path.with_name(".env.lock")
@@ -66,6 +75,7 @@ class Secrets:
                     os.fsync(stream.fileno())
                 _owner_only(temporary)
                 os.replace(temporary, self.path)
+                self.stored = _parse(self.path.read_text(encoding="utf-8"))
             except BaseException:
                 temporary.unlink(missing_ok=True)
                 raise

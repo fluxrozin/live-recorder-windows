@@ -24,6 +24,14 @@ from .streamers import StreamerError, canonical_watch_url, ensure_unregistered_s
 
 logger = logging.getLogger("live_recorder_windows")
 
+
+def _external_matches(platform: str, stored_external: str | None, stored_room: str | None, observed: str) -> bool:
+    if platform != "tiktok":
+        return stored_external == observed
+    prefix, separator, value = (stored_external or "").partition(":")
+    known = value if separator and prefix in {"stream", "room"} else stored_external
+    return known == observed or (stored_room is not None and stored_room == observed)
+
 INSTANT_SECONDS = 24 * 3600
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{8,64}", re.ASCII)
 SERVICE_LABEL = {"twitcasting": "ツイキャス", "tiktok": "TikTok", "fixture": "ローカル試験入力"}
@@ -109,24 +117,68 @@ class Recorder:
 
     # ------------------------------------------------------------ 起動・終了
     def recover_interrupted(self) -> int:
-        """前回の取得中断を確定せず保留に収束させる（媒体の仮ファイルは削除しない）。"""
+        """未確定の取得は閉じない。held のまま同一LIVEの再確認で同じセッションへ戻せるようにする。"""
         now_iso = datetime.now(UTC).isoformat()
         with self.engine.begin() as connection:
-            interrupted_ids = connection.scalars(sa.select(sessions.c.id).where(sessions.c.ended_at.is_(None))).all()
-            result = connection.execute(sessions.update().where(sessions.c.ended_at.is_(None)).values(
-                ended_at=now_iso, recording_state="held", comment_state="failed", end_reason="interrupted",
-            ))
-            if interrupted_ids:
+            rows = connection.execute(sa.select(sessions).where(sessions.c.ended_at.is_(None))).all()
+            for row in rows:
+                values = {"recording_state": "held", "end_reason": "interrupted"}
+                if not (row.comment_saved or 0):
+                    values["comment_state"] = "failed"
+                connection.execute(sessions.update().where(sessions.c.id == row.id, sessions.c.ended_at.is_(None)).values(**values))
+            if rows:
                 connection.execute(segments.update().where(
-                    segments.c.session_id.in_(interrupted_ids),
+                    segments.c.session_id.in_([row.id for row in rows]),
                     segments.c.state.in_(("pending", "publishing")),
                 ).values(state="held", wall_ended_at=now_iso))
-        for session_id in interrupted_ids:
+        for row in rows:
             record_gap(
-                self.engine, session_id=session_id, job_kind="recording",
+                self.engine, session_id=row.id, job_kind="recording",
                 gap_kind="worker_restart", reason="worker_restart",
             )
-        return result.rowcount
+        return len(rows)
+
+    def open_session_id(self, platform: str, account: str, external_id: str | None = None) -> str | None:
+        """同一アカウントの未終了セッション。配信IDを渡したときはそのLIVEだけを返す。"""
+        with self.engine.connect() as connection:
+            rows = connection.execute(
+                sa.select(sessions.c.id, broadcasts.c.external_id, broadcasts.c.room_id, broadcasts.c.platform)
+                .select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id))
+                .where(
+                    sessions.c.ended_at.is_(None),
+                    broadcasts.c.platform == platform,
+                    broadcasts.c.account == account,
+                )
+            ).all()
+        matched = [
+            row.id for row in rows
+            if external_id is None or _external_matches(platform, row.external_id, row.room_id, external_id)
+        ]
+        if len(matched) == 1:
+            return matched[0]
+        return None
+
+    def close_open_session(self, session_id: str, *, reason: str, unconfirmed: bool = False) -> bool:
+        """再開しないと分かった未終了セッションだけを確定終了する。保存済みコメントは失敗で上書きしない。"""
+        now_iso = datetime.now(UTC).isoformat()
+        with self.engine.begin() as connection:
+            row = connection.execute(
+                sa.select(sessions).where(sessions.c.id == session_id, sessions.c.ended_at.is_(None))
+            ).first()
+            if row is None:
+                return False
+            values = {
+                "ended_at": now_iso, "recording_state": "held", "end_reason": reason, "ended_unconfirmed": unconfirmed,
+            }
+            if not (row.comment_saved or 0):
+                values["comment_state"] = "failed"
+            connection.execute(sessions.update().where(
+                sessions.c.id == session_id, sessions.c.ended_at.is_(None),
+            ).values(**values))
+            connection.execute(segments.update().where(
+                segments.c.session_id == session_id, segments.c.state.in_(("pending", "publishing")),
+            ).values(state="held", wall_ended_at=now_iso))
+        return True
 
     def start_ticker(self) -> None:
         threading.Thread(target=self._tick, name="metrics", daemon=True).start()
@@ -218,7 +270,8 @@ class Recorder:
                 runner = self._run_fixture
 
             sid = ensure_unregistered_streamer(self.engine, platform, account) if platform in {"tiktok", "twitcasting"} else None
-            item = Active(uuid4().hex, platform, account, "instant", datetime.now(UTC), threading.Event(), streamer_id=sid)
+            parked = self.open_session_id(platform, account) if platform in {"tiktok", "twitcasting"} else None
+            item = Active(parked or uuid4().hex, platform, account, "instant", datetime.now(UTC), threading.Event(), streamer_id=sid)
             item.thread = threading.Thread(target=self._guard, args=(item, runner, canonical), name="capture-" + item.id[:8])
             self.active[item.id] = item
             result = {"session_id": item.id, "state": "accepted", "platform": platform, "mode": "instant"}
@@ -254,8 +307,9 @@ class Recorder:
             else:
                 return None
             url = canonical_watch_url(broadcast.platform, broadcast.account)
+            parked = self.open_session_id(broadcast.platform, broadcast.account, broadcast.external_id)
             item = Active(
-                uuid4().hex, broadcast.platform, broadcast.account, "auto",
+                parked or uuid4().hex, broadcast.platform, broadcast.account, "auto",
                 datetime.now(UTC), threading.Event(), streamer_id=streamer_id,
                 external_id=broadcast.external_id, initial_broadcast=broadcast,
             )

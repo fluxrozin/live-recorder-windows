@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import logging
 import os
 import re
@@ -96,6 +97,8 @@ class Service:
         self.events = Events()
         self.models = ModelManager(self.data_dir, settings, self.secrets, self.events, allow_download=self.allow_external)
         self.subtitles = SubtitlePipeline(engine, settings, self.models, self.events, archive_control=target.control)
+        self.models.on_ready = lambda _name: self.subtitles.release_environment_blocked()
+        self.config_generation = hashlib.sha256(target.config.read_bytes()).hexdigest()
         self._tiktok_http = None
         if self.allow_external and probe_fn is None:
             import httpx

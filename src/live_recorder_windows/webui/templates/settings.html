@@ -100,7 +100,7 @@
       </div>
       {% endif %}
       {% if ci == 5 %}
-      <div class="panel-head cred-head"><h2>認証情報（書込専用）</h2></div>
+      <div class="panel-head cred-head"><h2 id="credentials">認証情報（書込専用）</h2></div>
       <p class="sub">登録した値は画面・API・ログに表示されません。空欄では何も変更しません。登録・削除した内容は、再起動後に反映されます。</p>
       {% for s in secrets %}
       <form class="setting-row" data-secret="{{ s.ref }}" novalidate>
@@ -118,7 +118,7 @@
       <div class="panel-head cred-head"><h2>高度設定（運用TOMLの直接編集）</h2></div>
       <p class="sub">上記17項目以外の高度設定（全99キー契約）は、バックエンドとトレイを完全停止した状態で運用TOMLを直接編集し、再起動時に一括検証・反映します。</p>
       <div class="setting-row">
-        <div><div class="setting-name">運用 config.toml パス</div><div class="sub num" id="toml-path">{{ toml_path }}</div></div>
+        <div><div class="setting-name">運用 config.toml パス</div><div class="sub num break-anywhere" id="toml-path">{{ toml_path }}</div></div>
         <div></div>
         <div class="actions"><button type="button" class="btn btn-sm" data-copy-target="toml-path">パスをコピー</button></div>
       </div>
@@ -142,6 +142,17 @@
     <div class="dialog-foot">
       <button type="button" class="btn" data-close data-default-focus>キャンセル</button>
       <button type="submit" class="btn btn-danger-solid" id="rc-submit">理解して保存する</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="secret-delete-dialog" aria-labelledby="secret-del-title">
+  <form class="dialog-body" id="secret-delete-form" method="dialog">
+    <h2 id="secret-del-title">認証情報を削除</h2>
+    <p><strong id="secret-del-name"></strong> を削除します。</p>
+    <p class="sub">削除しても再起動までは現在の値が使われます。再起動後は未設定になります。</p>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-close data-default-focus>キャンセル</button>
+      <button type="submit" class="btn btn-danger-solid">削除する</button>
     </div>
   </form>
 </dialog>

@@ -19,7 +19,7 @@
   <div class="table-wrap" tabindex="0" role="region" aria-label="表（横にスクロールできます）"><table class="table table-comments">
     <caption class="sr-only">コメント本文</caption>
     <thead><tr><th scope="col">時刻</th><th scope="col">投稿者</th><th scope="col">本文</th></tr></thead>
-    <tbody>{% for c in rows %}<tr><td class="num nowrap">{{ when(c, "%H:%M:%S") }}</td><td>{% if c.is_anonymous %}匿名コメント{% if c.anonymous_number %}#{{ c.anonymous_number }}{% endif %}{% if c.author_id %} <span class="sub">@{{ c.author_id }}</span>{% endif %}{% else %}{{ c.author_name or c.author or "投稿者不明" }}{% if c.author_id %} <span class="sub">@{{ c.author_id }}</span>{% endif %}{% endif %}</td><td>{{ c.body }}</td></tr>{% endfor %}</tbody>
+    <tbody>{% for c in rows %}<tr><td class="num nowrap">{{ when(c, "%H:%M:%S") }}</td><td>{% if c.is_anonymous %}匿名コメント{% if c.anonymous_number %}#{{ c.anonymous_number }}{% endif %}{% if c.author_id %} <span class="sub">@{{ c.author_id }}</span>{% endif %}{% else %}{{ c.author_name or c.author or "投稿者不明" }}{% if c.author_id %} <span class="sub">@{{ c.author_id }}</span>{% endif %}{% endif %}</td><td class="break-anywhere">{{ c.body }}</td></tr>{% endfor %}</tbody>
   </table></div>
   {{ ui.pager("/comments", params, page, pages, total) }}
   {% else %}{{ empty_comments() }}{% endif %}
@@ -35,7 +35,7 @@
       <td class="num nowrap">{{ when(c, "%m/%d %H:%M:%S") }}</td>
       <td class="nowrap"><a href="/recordings/{{ c.session_id }}">{{ c.account }}</a><div class="sub">{{ c.platform|svc }}</div></td>
       <td>{% if c.is_anonymous %}匿名コメント{% if c.anonymous_number %}#{{ c.anonymous_number }}{% endif %}{% if c.author_id %} <span class="sub">@{{ c.author_id }}</span>{% endif %}{% else %}{{ c.author_name or c.author or "投稿者不明" }}{% if c.author_id %} <span class="sub">@{{ c.author_id }}</span>{% endif %}{% endif %}</td>
-      <td>{{ c.body }}</td>
+      <td class="break-anywhere">{{ c.body }}</td>
     </tr>{% endfor %}</tbody>
   </table></div>
   {{ ui.pager("/comments", params, page, pages, total) }}

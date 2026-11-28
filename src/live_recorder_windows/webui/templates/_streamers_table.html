@@ -34,7 +34,7 @@
           {% endif %}
           <td>
             <div class="person">
-              {{ ui.avatar(r.display_name) }}
+              {{ ui.avatar(r.display_name, r.platform ~ ":" ~ r.normalized_id) }}
               <div>
                 <strong>{{ r.display_name }}</strong>
                 <div class="sub">{{ r.platform|svc }} · @{{ r.normalized_id }} · <a href="/recordings?platform={{ r.platform }}&account={{ r.normalized_id }}">履歴</a></div>
@@ -73,13 +73,14 @@
           </td>
           <td class="right nowrap">
             <span class="actions actions-end">
-              <button type="button" class="btn btn-sm" data-check-streamer="{{ r.id }}"{{ ' disabled' if not r.monitoring_enabled }}>確認</button>
-              <button type="button" class="btn btn-sm" data-edit-streamer="{{ r.id }}">編集</button>
-              <button type="button" class="btn btn-sm btn-danger" data-del-streamer="{{ r.id }}" data-del-name="{{ r.display_name }}">削除</button>
+              <button type="button" class="btn btn-sm" data-check-streamer="{{ r.id }}"{{ ' disabled' if not r.monitoring_enabled }} aria-label="{{ r.display_name }} の配信状態を確認">確認</button>
+              <button type="button" class="btn btn-sm" data-edit-streamer="{{ r.id }}" aria-label="{{ r.display_name }} を編集">編集</button>
+              <button type="button" class="btn btn-sm btn-danger" data-del-streamer="{{ r.id }}" data-del-name="{{ r.display_name }}" aria-label="{{ r.display_name }} を削除">削除</button>
             </span>
           </td>
           <td class="num">
             <div>確認：{{ r.last_checked_at|dt }}</div>
+            <div class="sub">最終配信：{{ r.last_live_at|dt }}</div>
             <div class="sub">録画：{{ r.last_recorded_at|dt }}</div>
           </td>
         </tr>

@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 from ctypes import wintypes
@@ -19,6 +20,10 @@ from .configuration import configured_path
 from .files import checked_local_path, file_identity, publish_new
 
 logger = logging.getLogger("live_recorder_windows")
+
+
+class MediaInterrupted(RuntimeError):
+    """停止要求で FFmpeg 抽出を打ち切った。"""
 
 TWITCASTING_QUALITY = {
     "best": "hls_high,hls_medium,hls_low",
@@ -122,9 +127,9 @@ class MediaTools:
                     return value
             return None
 
-        codec = _codec("video") or _codec("audio")
+        codec = _codec("video")
         if not codec:
-            raise ValueError("映像または音声ストリームのコーデックを確認できません")
+            raise ValueError("映像ストリームのコーデックを確認できません")
         file_format = details["format"]["format_name"]
         seconds = float(details["format"].get("duration", "nan"))
         return codec, file_format, round(seconds * 1000) if math.isfinite(seconds) and seconds > 0 else None
@@ -134,9 +139,8 @@ class MediaTools:
         destination = checked_local_path(destination)
         end = time.monotonic() + timeout
         codec, _, _ = self.probe(source, timeout)
-        audio_only = codec in {"aac", "mp3", "opus", "vorbis", "flac", "pcm_s16le", "pcm_s16be"}
-        parameters = [] if audio_only or codec != "hevc" else ["-tag:v", "hvc1"]
-        streams = ["-map", "0:a:0"] if audio_only else ["-map", "0:v:0", "-map", "0:a:0?"]
+        parameters = [] if codec != "hevc" else ["-tag:v", "hvc1"]
+        streams = ["-map", "0:v:0", "-map", "0:a:0?"]
         seek = ["-ss", str(trim)] if trim else []
         subprocess.run([
             str(self.ffmpeg), "-hide_banner", "-loglevel", log_level, "-nostdin", "-n",
@@ -182,10 +186,15 @@ class MediaTools:
                     width, height = w, h
         return width, height, has_audio
 
-    def extract_wav(self, source: Path, destination: Path, timeout: float, log_level: str = "warning") -> Path:
+    def extract_wav(
+        self, source: Path, destination: Path, timeout: float, log_level: str = "warning", *,
+        stop: threading.Event | None = None,
+    ) -> Path:
         """確定動画から0秒基準の16kHzモノラルWAVを抽出する（音声推論入力用）。"""
         source = checked_local_path(source)
         destination = checked_local_path(destination)
+        if stop is not None and stop.is_set():
+            raise MediaInterrupted("停止要求により音声抽出を中断しました")
         skew_ms = self._av_skew_ms(source, timeout)
         if skew_ms > 20:
             audio_filter = f"adelay={skew_ms}:all=1,aresample=async=1:osr=16000:ochl=mono"
@@ -193,11 +202,33 @@ class MediaTools:
             audio_filter = f"atrim=start={(-skew_ms) / 1000:.3f},asetpts=PTS-STARTPTS,aresample=async=1:osr=16000:ochl=mono"
         else:
             audio_filter = "aresample=async=1:osr=16000:ochl=mono"
-        subprocess.run([
+        job = Job()
+        end = time.monotonic() + timeout
+        proc = subprocess.Popen([
             str(self.ffmpeg), "-hide_banner", "-loglevel", log_level, "-nostdin", "-y",
             "-protocol_whitelist", "file,pipe", "-dts_delta_threshold", "86400", "-i", str(source),
             "-vn", "-af", audio_filter, "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(destination),
-        ], capture_output=True, check=True, timeout=timeout)
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        try:
+            job.attach(proc)
+            while proc.poll() is None:
+                if stop is not None and stop.is_set():
+                    job.close()
+                    proc.wait(timeout=5)
+                    raise MediaInterrupted("停止要求により音声抽出を中断しました")
+                if time.monotonic() >= end:
+                    job.close()
+                    proc.wait(timeout=5)
+                    raise subprocess.TimeoutExpired(proc.args, timeout)
+                if stop is not None:
+                    stop.wait(0.1)
+                else:
+                    time.sleep(0.1)
+            if proc.returncode != 0:
+                raise subprocess.CalledProcessError(proc.returncode, proc.args)
+        finally:
+            if job.handle:
+                job.close()
         return destination
 
     def _av_skew_ms(self, source: Path, timeout: float) -> int:

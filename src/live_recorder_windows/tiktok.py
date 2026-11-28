@@ -14,9 +14,10 @@ from datetime import UTC, datetime
 from typing import Any
 
 import httpx
+import sqlalchemy as sa
 
-from .capture import Broadcast, Comment, ensure_broadcast, same_tiktok_live, stored_broadcast
-from .database import broadcasts
+from .capture import Broadcast, Comment, ensure_broadcast, live_recheck_decision, same_tiktok_live, stored_broadcast
+from .database import broadcasts, sessions
 from .external import Budget, ExternalHeld
 from .logs import redact_diagnostic
 from .retry_budget import budget_owner_key, record_gap, reserve_attempt
@@ -293,6 +294,24 @@ def _comment_from_event(event: Any) -> Comment:
     )
 
 
+def explicit_age_restriction(exc: BaseException) -> bool:
+    """AgeRestrictedError の型名だけでは年齢制限にしない。応答の明示根拠があるときだけ真。"""
+    if type(exc).__name__ != "AgeRestrictedError":
+        return False
+    message = str(exc).strip()
+    lowered = message.lower()
+    if not message or lowered in {"agerestrictederror", "age restricted", "age_restricted"} or "request params error" in lowered:
+        return False
+    structured = getattr(exc, "response", None)
+    if isinstance(structured, dict):
+        prompts = str(structured.get("prompts", "")).lower()
+        if "request params error" in prompts:
+            return False
+        if structured.get("age_restricted") is True:
+            return True
+    return "age" in lowered and "restrict" in lowered
+
+
 def collect_tiktok_comments(
     broadcast: Broadcast, save, deadline: float, stop: threading.Event, *,
     budget: Budget, expires: float, api_key: str | None, settings: dict,
@@ -428,11 +447,14 @@ def collect_tiktok_comments(
         name = type(exc).__name__
         if name in {"UserOfflineError", "LiveEndEvent"}:
             return "broadcast_ended"
-        if name == "AgeRestrictedError":
+        if explicit_age_restriction(exc):
             return "restricted"
         return None
 
     while not stop.is_set() and time.monotonic() < deadline:
+        if broadcast_id is None and engine is not None and session_id:
+            with engine.connect() as connection:
+                broadcast_id = connection.scalar(sa.select(sessions.c.broadcast_id).where(sessions.c.id == session_id))
         if engine is not None and session_id and mode and broadcast_id:
             allowed, _, denied = reserve_attempt(
                 engine, owner_key=budget_owner_key(mode, broadcast_id, session_id, "comment"),
@@ -457,13 +479,14 @@ def collect_tiktok_comments(
             if stats["state"] == "complete":
                 stats["state"] = "partial"
             terminal = _terminal_reason(exc)
-            if terminal:
+            if terminal == "restricted":
                 if hasattr(stop, "stop_session"):
                     stop.stop_session(terminal)
                 else:
                     stop.set()
                 should_retry = False
             else:
+                # 終了通知の1回だけではセッションを止めない。監視の終了猶予が録画を続ける。
                 should_retry = True
             if engine is not None and session_id:
                 record_gap(
@@ -542,26 +565,24 @@ def record_tiktok_live(
             if on_broadcast_ready is not None:
                 on_broadcast_ready(broadcast_id)
 
-        def _recheck_same_stream() -> bool:
+        def _recheck_same_stream() -> bool | None:
             nonlocal verified
             try:
                 again = probe_room(http, budget, account, settings, expires=expires, stop=stop)
-                if again.state == "RESTRICTED":
-                    if hasattr(stop, "stop_session"):
-                        stop.stop_session("restricted")
-                    return False
-                if again.state == "OFFLINE" or (
-                    again.state == "LIVE" and not same_tiktok_live(
-                        verified.stream_id, verified.room_id, again.stream_id, again.room_id,
-                    )
-                ):
+                same = same_tiktok_live(
+                    verified.stream_id, verified.room_id, again.stream_id, again.room_id,
+                )
+                if again.state == "RESTRICTED" and hasattr(stop, "stop_session"):
+                    stop.stop_session("restricted")
+                decision = live_recheck_decision(again.state, same)
+                if decision is False:
                     logger.warning(
                         "tiktok recheck_live stopped account=%s state=%s reason=%s",
                         account, again.state, redact_diagnostic(again.reason or "mismatch")[:160],
                     )
                     return False
-                if again.state != "LIVE":
-                    return True
+                if decision is None:
+                    return None
                 if (verified.stream_id is None and again.stream_id) or (verified.room_id is None and again.room_id):
                     enriched = replace(
                         verified, external_id=again.stream_id or verified.external_id,
@@ -578,7 +599,7 @@ def record_tiktok_live(
                     "tiktok recheck_live failed account=%s reason=%s",
                     account, redact_diagnostic(str(exc) or type(exc).__name__)[:160],
                 )
-                return True
+                return None
 
         def _collect(save, deadline, comment_stop) -> str:
             if collect_fn is not None:

@@ -17,7 +17,7 @@
       {% endfor %}
       <div><dt>その他／総計</dt><dd class="num">{{ summary.other|size }} ／ {{ summary.total|size }}</dd></div>
     </dl>
-    <p class="sub">対象 {{ summary.recording_root }}<br>確認 {{ summary.checked_at|dt }} · 未確認 {{ summary.unknown }} 件</p>
+    <p class="sub">対象 <span class="break-anywhere">{{ summary.recording_root }}</span><br>確認 {{ summary.checked_at|dt }} · 未確認 {{ summary.unknown }} 件</p>
   </details>
 </section>
 <section class="panel" aria-labelledby="recent-issues-title">

@@ -5,7 +5,7 @@
 {% else %}<span class="badge badge-{{ kind }}{{ ' pulse' if pulse }}"><i aria-hidden="true"></i>{{ label }}</span>{% endif %}
 {% endmacro %}
 
-{% macro avatar(text) %}<span class="avatar" aria-hidden="true">{{ (text or "?")[:1]|upper }}</span>{% endmacro %}
+{% macro avatar(label, identity) %}{% set mark = avatar_mark(label, identity) %}<span class="avatar" style="background: {{ mark.color }}; color: #fff;" aria-hidden="true">{{ mark.mark }}</span>{% endmacro %}
 
 {# 録画とコメント収集は独立した状態として表示する #}
 {% macro session_badges(row) %}

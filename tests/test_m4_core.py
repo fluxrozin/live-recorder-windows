@@ -231,6 +231,10 @@ def test_retry_budget_suppression_gaps_and_monitor_grace(tmp_path):
                 self.active_item = None
             def start_auto(self, b, sid):
                 return None
+            def open_session_id(self, platform, account, external_id=None):
+                return None
+            def close_open_session(self, session_id, *, reason, unconfirmed=False):
+                return False
 
         stub = StubRecorder()
         probes = [
@@ -343,6 +347,12 @@ def test_tiktok_status_1_no_backoff_stream_id_fallback_and_no_double_probe(tmp_p
             def start_auto(self, b, sid):
                 started_auto.append((b, sid))
                 return {"session_id": "s1"}
+
+            def open_session_id(self, platform, account, external_id=None):
+                return None
+
+            def close_open_session(self, session_id, *, reason, unconfirmed=False):
+                return False
 
         live_b = Broadcast("tiktok", "alice", "stream-nested-999", "live!", room_id="room-123")
         sequence = [
@@ -463,6 +473,10 @@ def test_tiktok_disconnect_loop_prevention_diagnostics_and_headers(tmp_path):
             def start_auto(self, b, sid):
                 started.append((b, sid))
                 return {"session_id": "s1"}
+            def open_session_id(self, platform, account, external_id=None):
+                return None
+            def close_open_session(self, session_id, *, reason, unconfirmed=False):
+                return False
 
         sched = MonitorScheduler(
             settings, engine, StubRecorder(), Events(),
@@ -610,6 +624,10 @@ def test_tiktok_rate_redesign_advanced_settings_and_403_no_global_cooldown(tmp_p
                 return None
             def start_auto(self, b, sid):
                 return None
+            def open_session_id(self, platform, account, external_id=None):
+                return None
+            def close_open_session(self, session_id, *, reason, unconfirmed=False):
+                return False
 
         def _probe(p, a):
             calls[p] += 1
