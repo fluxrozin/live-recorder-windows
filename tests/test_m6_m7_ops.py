@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import socket
 import subprocess
 import sys
 import time
@@ -126,6 +128,8 @@ def test_archive_delete_reconcile_backup_restore_and_diagnose(tmp_path):
                 break
             time.sleep(0.05)
         assert latest["state"] == "completed" and latest["checked"] == 4 and latest["ok"] == 4 and latest["anomaly_total"] == 0
+        cancellation = client.post(f"/api/v1/storage/reconcile/cancel?run_id={latest['run_id']}", headers=headers).json()
+        assert cancellation["cancelling"] is False and cancellation["result"]["state"] == "completed"
 
         # 2) Consistent copy before delete. The product UI does not expose backup or restore.
         backup_file = tmp_path / "pre-delete-backup.sqlite3"
@@ -140,6 +144,9 @@ def test_archive_delete_reconcile_backup_restore_and_diagnose(tmp_path):
         # 4) Delete archive -> removes all 4 managed files + DB rows + records in preservation store
         del_res = client.delete(f"/api/v1/sessions/{sid}", headers=headers)
         assert del_res.status_code == 200 and del_res.json()["removed_files"] == 4
+        deleted_fragment = client.get(f"/partials/recordings/{sid}")
+        assert deleted_fragment.status_code == 200 and 'id="archive-result"' in deleted_fragment.text
+        assert "data-regen-" not in deleted_fragment.text
         assert not mp4.exists()
         assert sid in list_deleted_archive_ids(target.control)
 
@@ -191,14 +198,21 @@ def test_archive_delete_reconcile_backup_restore_and_diagnose(tmp_path):
     assert bad_code == 3 and bad_diag["status"] == "target_mismatch"
 
 
-def test_qt_tray_executable_self_test():
-    exe = Path("windows/client/build/run/LiveRecorder.exe")
-    if not exe.is_file():
-        pytest.skip("LiveRecorder.exe not built yet")
+@pytest.mark.serial
+def test_qt_tray_executable_self_test(tmp_path):
+    exe = Path(os.environ.get("LIVE_RECORDER_TEST_QT_EXE", "windows/client/build/run/LiveRecorder.exe"))
+    cli = Path(sys.executable).with_name("live-recorder.exe")
+    if not exe.is_file() or not cli.is_file():
+        pytest.skip("Built LiveRecorder.exe or live-recorder.exe not found")
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    root = tmp_path.resolve() / "qt_self_test"
+    prepare_dedicated(Path.cwd(), root, port)
     res = subprocess.run(
-        [str(exe.resolve()), "--project-root", str(Path.cwd().resolve()), "--self-test"],
+        [str(exe.resolve()), "--project-root", str(root), "--cli", str(cli), "--self-test"],
         capture_output=True, text=True, timeout=20,
     )
     assert res.returncode == 0, f"stdout={res.stdout} stderr={res.stderr}"
     payload = json.loads(res.stdout.strip().splitlines()[-1])
-    assert payload["self_test"] is True and payload["icons_loaded"] is True
+    assert payload["self_test"] is True and payload["icons_loaded"] is True and payload["backend_state"] == "stopped"

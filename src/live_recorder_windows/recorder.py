@@ -18,7 +18,7 @@ import sqlalchemy as sa
 
 from .capture import Broadcast, Comment, run_capture
 from .database import broadcasts, collection_gaps, comments, segments, sessions, streamers
-from .logs import redact
+from .logs import redact_diagnostic
 from .retry_budget import record_gap, suppress_broadcast_auto
 from .streamers import StreamerError, canonical_watch_url, ensure_unregistered_streamer, parse_instant_url
 
@@ -133,20 +133,20 @@ class Recorder:
 
     def _tick(self) -> None:
         last = None
-        registered = set()
+        activity = set()
         while not self.ticker_stop.wait(0.25):
             if not self.active:
-                last, registered = None, set()
+                last, activity = None, set()
                 continue
             try:
                 rows = self.active_rows()
             except sa.exc.SQLAlchemyError:
                 continue
             current = [(row["id"], row["size_bytes"], row["comments"]) for row in rows]
-            now_registered = {row["id"] for row in rows if row["registered"]}
-            if now_registered != registered:
-                registered = now_registered
-                self.events.notify("sessions", "dashboard")
+            current_activity = {(row["id"], row["registered"], row["recording"], row["comment_state"], row["stopping"]) for row in rows}
+            if current_activity != activity:
+                activity = current_activity
+                self.events.notify("sessions", "streamers")
             elif current != last:
                 self.events.notify("metrics")
             last = current
@@ -316,10 +316,10 @@ class Recorder:
             if error:
                 logger.warning(
                     "capture failed platform=%s account=%s mode=%s reason=%s",
-                    item.platform, item.account, item.mode, redact(error)[:200],
+                    item.platform, item.account, item.mode, redact_diagnostic(error)[:200],
                 )
                 self.failures.appendleft({
-                    "at": datetime.now(UTC), "platform": item.platform, "account": item.account, "reason": error[:200],
+                    "at": datetime.now(UTC), "platform": item.platform, "account": item.account, "reason": redact_diagnostic(error)[:200],
                 })
             self.events.notify("sessions", "dashboard", "history", "system", "streamers", "speech")
 
@@ -421,11 +421,21 @@ class Recorder:
                         size = Path(path).stat().st_size
                     except OSError:
                         size = None
+                saved = connection.execute(sa.select(
+                    sessions.c.started_at, sessions.c.comment_state, broadcasts.c.title, broadcasts.c.platform_ended_at,
+                ).join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id).where(sessions.c.id == item.id)).first()
                 count = connection.scalar(sa.select(sa.func.count()).select_from(comments).where(comments.c.session_id == item.id))
+                recording = bool(size and not getattr(item.stop, "recording_complete", False) and not item.stopping)
+                comment_state = getattr(item.stop, "comment_progress", None)
+                if comment_state is None and saved is not None and saved.comment_state != "active":
+                    comment_state = saved.comment_state
                 rows.append({
                     "id": item.id, "platform": item.platform, "account": item.account, "mode": item.mode,
-                    "started": item.started, "stopping": item.stopping, "size_bytes": size, "comments": count,
-                    "registered": path is not None,
+                    "started": datetime.fromisoformat(saved.started_at) if saved else item.started,
+                    "stopping": item.stopping, "size_bytes": size, "comments": count,
+                    "registered": saved is not None, "recording": recording, "comment_state": comment_state,
+                    "title": saved.title if saved else "", "broadcast_id": item.broadcast_id,
+                    "broadcast_ended": bool(saved and saved.platform_ended_at),
                 })
         return sorted(rows, key=lambda row: row["started"], reverse=True)
 
@@ -439,16 +449,25 @@ class Recorder:
             sa.select(
                 segments.c.session_id,
                 sa.func.count(segments.c.id).label("segment_count"),
-                sa.func.sum(segments.c.duration_ms).label("duration_ms"),
-                sa.func.sum(segments.c.size_bytes).label("size_bytes"),
+                sa.func.count(sa.case((segments.c.state == "valid", 1))).label("file_count"),
+                sa.func.count(sa.case((segments.c.state.in_(("invalid", "pending")), 1))).label("unverified_count"),
+                sa.func.sum(sa.case((segments.c.state == "valid", segments.c.duration_ms))).label("duration_ms"),
+                sa.func.sum(sa.case((segments.c.state == "valid", segments.c.size_bytes))).label("size_bytes"),
                 sa.func.max(segments.c.srt_state).label("srt_state"),
                 sa.func.max(segments.c.speech_state).label("speech_state"),
                 sa.func.max(segments.c.ass_state).label("ass_state"),
                 sa.func.max(segments.c.state).label("segment_state"),
+                sa.func.group_concat(sa.distinct(segments.c.srt_state)).label("srt_states"),
+                sa.func.group_concat(sa.distinct(segments.c.speech_state)).label("speech_states"),
+                sa.func.group_concat(sa.distinct(segments.c.ass_state)).label("ass_states"),
             ).group_by(segments.c.session_id).subquery()
         )
         gap_count = sa.select(sa.func.count()).select_from(collection_gaps).where(
-            collection_gaps.c.session_id == sessions.c.id, collection_gaps.c.gap_kind != "manual_stop",
+            collection_gaps.c.session_id == sessions.c.id, collection_gaps.c.gap_kind == "confirmed",
+        ).scalar_subquery()
+        uncertain_gaps = sa.select(sa.func.count()).select_from(collection_gaps).where(
+            collection_gaps.c.session_id == sessions.c.id,
+            collection_gaps.c.gap_kind.not_in(("confirmed", "manual_stop")),
         ).scalar_subquery()
         cmt_count = sa.select(sa.func.count()).select_from(comments).where(comments.c.session_id == sessions.c.id).scalar_subquery()
         query = (
@@ -456,9 +475,12 @@ class Recorder:
                 sessions.c.id, sessions.c.started_at, sessions.c.ended_at, sessions.c.recording_state,
                 sessions.c.comment_state, sessions.c.mode, sessions.c.end_reason, sessions.c.ended_unconfirmed,
                 broadcasts.c.platform, broadcasts.c.account, broadcasts.c.title,
-                seg_agg.c.segment_count, seg_agg.c.duration_ms, seg_agg.c.size_bytes,
+                broadcasts.c.platform_started_at, broadcasts.c.platform_ended_at,
+                seg_agg.c.segment_count, seg_agg.c.file_count, seg_agg.c.unverified_count,
+                seg_agg.c.duration_ms, seg_agg.c.size_bytes,
                 seg_agg.c.srt_state, seg_agg.c.speech_state, seg_agg.c.ass_state, seg_agg.c.segment_state,
-                cmt_count.label("comments"), gap_count.label("gap_count"),
+                seg_agg.c.srt_states, seg_agg.c.speech_states, seg_agg.c.ass_states,
+                cmt_count.label("comments"), gap_count.label("gap_count"), uncertain_gaps.label("uncertain_gap_count"),
             )
             .select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id).outerjoin(seg_agg, seg_agg.c.session_id == sessions.c.id))
             .where(sessions.c.ended_at.is_not(None))
@@ -496,6 +518,7 @@ class Recorder:
             row = connection.execute(sa.select(
                 sessions, broadcasts.c.platform, broadcasts.c.account, broadcasts.c.external_id,
                 broadcasts.c.room_id, broadcasts.c.title, broadcasts.c.auto_suppressed_at,
+                broadcasts.c.platform_started_at, broadcasts.c.platform_ended_at,
             ).select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)).where(sessions.c.id == session_id)).first()
             if row is None:
                 return None
@@ -506,8 +529,11 @@ class Recorder:
         value["segments"] = [dict(part._mapping) for part in parts]
         value["gaps"] = [dict(g._mapping) for g in gaps]
         value["comments"] = total
-        value["active"] = session_id in self.active
-        value["stopping"] = bool(self.active.get(session_id) and self.active[session_id].stopping)
+        with self.lock:
+            active = self.active.get(session_id)
+            value["active"] = active is not None
+            value["stopping"] = bool(active and active.stopping)
+        value["live_activity"] = next((row for row in self.active_rows() if row["id"] == session_id), None) if active else None
         return value
 
     def totals(self) -> dict:

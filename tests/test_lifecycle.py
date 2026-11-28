@@ -102,7 +102,7 @@ def test_dedicated_lifecycle(tmp_path):
 def test_tray_first_launch_starts_dedicated_backend_without_precreating_state(tmp_path):
     if sys.platform != "win32":
         pytest.skip("Windows Qt tray client")
-    tray_exe = Path.cwd() / "windows/client/build/run/LiveRecorder.exe"
+    tray_exe = Path(os.environ.get("LIVE_RECORDER_TEST_QT_EXE", "windows/client/build/run/LiveRecorder.exe")).resolve()
     cli_exe = Path(sys.executable).with_name("live-recorder.exe")
     if not tray_exe.is_file() or not cli_exe.is_file():
         pytest.skip("Built LiveRecorder.exe or live-recorder.exe not found")

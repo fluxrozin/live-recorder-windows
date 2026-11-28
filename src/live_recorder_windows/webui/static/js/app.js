@@ -18,6 +18,7 @@
     stale: true, es: null, lastOk: new Date()
   };
   const modelActions = new Set();
+  const updatingStreamers = new Set();
   let periodicMs;
   let periodicTimer;
   const reorder = { status: "idle", mode: null, activeId: null, committed: [], draft: [], revision: 0, suppressClick: false };
@@ -38,21 +39,29 @@
     close.type = "button";
     close.className = "btn btn-sm";
     close.textContent = "閉じる";
-    close.addEventListener("click", () => item.remove());
+    const hold = error ? 9000 : 4500;
+    let timer;
+    let hovered = false;
+    let focused = false;
+    const updateTimer = () => {
+      clearTimeout(timer);
+      if (!hovered && !focused) timer = setTimeout(() => item.remove(), hold);
+    };
+    close.addEventListener("click", () => { clearTimeout(timer); item.remove(); });
+    item.addEventListener("mouseenter", () => { hovered = true; updateTimer(); });
+    item.addEventListener("mouseleave", () => { hovered = false; updateTimer(); });
+    item.addEventListener("focusin", () => { focused = true; updateTimer(); });
+    item.addEventListener("focusout", (event) => {
+      focused = item.contains(event.relatedTarget);
+      updateTimer();
+    });
     item.append(text, close);
     $("#toasts").append(item);
-    const hold = error ? 9000 : 4500;
-    let timer = setTimeout(() => item.remove(), hold);
-    const pause = () => clearTimeout(timer);
-    const resume = () => { timer = setTimeout(() => item.remove(), hold); };
-    item.addEventListener("mouseenter", pause);
-    item.addEventListener("mouseleave", resume);
-    item.addEventListener("focusin", pause);
-    item.addEventListener("focusout", resume);
+    updateTimer();
   }
   async function api(method, url, data) {
     const response = await fetch(url, {
-      method, cache: "no-store",
+      method, cache: "no-store", signal: AbortSignal.timeout(TIMEOUT),
       headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
       body: data === undefined ? undefined : JSON.stringify(data),
     });
@@ -66,6 +75,7 @@
   const fresh = $("#freshness");
   function showFresh() {
     if (!fresh) return;
+    root.dataset.stale = String(state.stale);
     const time = clock(state.lastOk);
     fresh.dataset.stale = String(state.stale || state.paused);
     fresh.textContent = state.paused ? `表示を停止中（表示時点 ${time}）` : state.stale ? `古い情報の可能性（最終取得 ${time}）` : `表示時点 ${time}`;
@@ -77,9 +87,10 @@
     state.lastOk = new Date();
     state.stale = false;
     showFresh();
-    updateBrand(state.recording);
+    showRecording(state.recording);
+    tick();
   }
-  function markStale() { state.stale = true; showFresh(); updateBrand(state.recording); }
+  function markStale() { state.stale = true; showFresh(); showRecording(state.recording); }
 
   const pauseButton = $("#pause-toggle");
   function setPaused(paused) {
@@ -123,13 +134,15 @@
     return span;
   }
   function showRecording(count) {
+    if (count === undefined) return;
     state.recording = count;
     updateBrand(count);
     const top = $("#top-badge");
-    const key = `${count}:${Boolean(state.stopping)}:${Boolean(state.processing)}`;
+    const key = `${count}:${Boolean(state.stopping)}:${Boolean(state.processing)}:${state.stale}`;
     if (top && top.dataset.renderedState !== key) {
       top.dataset.renderedState = key;
-      if (state.stopping) top.replaceChildren(badge("idle", "停止中"));
+      if (state.stale) top.replaceChildren(badge("warn", "現在の録画状態は未確認"));
+      else if (state.stopping) top.replaceChildren(badge("idle", "停止中"));
       else if (count === null) top.replaceChildren(badge("error", "状態不明"));
       else if (count) top.replaceChildren(badge("rec", `録画中 ${count}件`, true));
       else if (state.processing) top.replaceChildren(badge("cmt", "字幕処理中", true));
@@ -156,6 +169,7 @@
   function busy(el) {
     if (document.querySelector("dialog[open]")) return true;
     if (el.dataset.region === "models" && modelActions.size) return true;
+    if (el.dataset.region === "streamers" && updatingStreamers.size) return true;
     if (reorder.status !== "idle" && el.dataset.region === "streamers") return true;
     const active = document.activeElement;
     if (active && el.contains(active) && active.matches("input, select, textarea, button, a[href], [tabindex]")) return true;
@@ -180,8 +194,8 @@
     const canApply = () => state.generation === generation && !state.paused && !document.hidden
       && regionEl(name) === el && el.dataset.src === url && !busy(el);
     try {
-      const response = await fetch(url, { cache: "no-store" });
-      const jsonRegion = name === "shell" || name === "models";
+      const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(TIMEOUT) });
+      const jsonRegion = name === "shell" || name === "models" || name === "settings-version";
       const content = await (jsonRegion ? response.json() : response.text());
       if (!response.ok && !(name === "shell" && content.stopping)) throw new Error(String(response.status));
       if (!canApply()) {
@@ -195,8 +209,16 @@
         showRecording(response.ok ? content.recording_count : 0);
       } else if (name === "models") {
         showModels(content.models);
+      } else if (name === "settings-version") {
+        el.textContent = content.revision === settings.dataset.revision ? "" : "別の操作で保存値が更新されました。入力は保持されています";
       } else {
+        const scroll = new Map($$("[data-preserve-scroll]", el).map((node) => [node.dataset.preserveScroll, node.scrollLeft]));
+        const details = "details[data-log-entry], details[data-view-id]";
+        const detailKey = (node) => node.dataset.logEntry ?? node.dataset.viewId;
+        const expanded = new Set($$(details, el).filter((node) => node.open).map(detailKey));
         el.innerHTML = content;
+        for (const node of $$("[data-preserve-scroll]", el)) node.scrollLeft = scroll.get(node.dataset.preserveScroll) ?? 0;
+        for (const node of $$(details, el)) node.open = expanded.has(detailKey(node));
         tick();
       }
       state.failures = 0;
@@ -226,6 +248,7 @@
   });
   document.addEventListener("visibilitychange", () => {
     state.generation += 1;
+    root.dataset.hidden = String(document.hidden);
     if (!document.hidden) markAll();
   });
   new MutationObserver((records) => {
@@ -280,7 +303,7 @@
 
   // ---------- 経過時間（確認済みの開始時刻から1秒周期で描画） ----------
   function tick() {
-    if (state.paused) return;
+    if (state.paused || state.stale || document.hidden) return;
     const now = Date.now();
     for (const el of $$("[data-elapsed-from]")) el.textContent = hms((now - Date.parse(el.dataset.elapsedFrom)) / 1000);
     for (const el of $$("[data-elapsed-total]")) {
@@ -292,12 +315,14 @@
 
   // ---------- ダイアログ ----------
   const requestId = () => crypto.randomUUID().replaceAll("-", "");
+  const stopsPending = new Set();
+  const stopsInFlight = new Set();
   document.addEventListener("click", (event) => {
     const open = event.target.closest("[data-open]");
     if (open && !open.disabled) {
       const dialog = document.getElementById(open.dataset.open);
       dialog.showModal();
-      const input = $("input", dialog);
+      const input = $("[data-default-focus], input:not([type=hidden])", dialog);
       if (input) { input.focus(); }
       return;
     }
@@ -306,6 +331,9 @@
     if (stop) {
       const dialog = $("#stop-dialog");
       dialog.dataset.session = stop.dataset.stop;
+      dialog.dataset.openToken = requestId();
+      $("#stop-submit").disabled = stopsInFlight.has(stop.dataset.stop);
+      $("#stop-submit").textContent = stopsPending.has(stop.dataset.stop) ? "停止状態を確認する" : "停止する";
       $("#stop-name").textContent = stop.dataset.name;
       $("#stop-error").textContent = "";
       dialog.showModal();
@@ -315,6 +343,7 @@
   const instant = $("#instant-form");
   if (instant) {
     let rid = requestId();
+    let unknown = false;
     $("#instant-url").addEventListener("input", () => { rid = requestId(); });
     instant.addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -325,13 +354,47 @@
       field.removeAttribute("aria-invalid");
       if (!url) { error.textContent = "配信URLを入力してください"; field.setAttribute("aria-invalid", "true"); field.focus(); return; }
       const submit = $("#instant-submit");
+      const existing = $("#instant-existing");
+      existing.hidden = true;
       submit.disabled = true;
+      field.readOnly = true;
+      const accepted = () => {
+        $("#instant-dialog").close();
+        field.value = "";
+        rid = requestId();
+        unknown = false;
+        toast("録画の開始を受け付けました");
+        markRegions(["sessions", "dashboard", "history"]);
+      };
+      const reconcileStart = async () => {
+        const current = await api("GET", `/api/v1/sessions/instant/${rid}`).catch(() => null);
+        if (current?.ok) accepted();
+        else error.textContent = "開始結果は未確認です。同じ要求の受付をもう一度確認できます";
+      };
       try {
+        if (unknown) { await reconcileStart(); return; }
         const result = await api("POST", "/api/v1/sessions/instant", { url, request_id: rid });
-        if (result.ok) { $("#instant-dialog").close(); field.value = ""; rid = requestId(); toast("録画の開始を受け付けました"); markRegions(["sessions", "dashboard"]); }
-        else { error.textContent = errorText(result); field.setAttribute("aria-invalid", "true"); field.focus(); }
-      } catch { error.textContent = "通信に失敗しました。結果を確認するため、稼働中セッションを確認してください"; }
-      finally { submit.disabled = false; }
+        if (result.ok && result.json?.session_id) accepted();
+        else if (result.status >= 500 || result.ok) throw new Error("unconfirmed start");
+        else {
+          error.textContent = errorText(result);
+          const sessionId = result.json?.error?.session_id;
+          if (sessionId && /^[0-9a-f]{32}$/.test(sessionId)) {
+            existing.href = `/recordings/${sessionId}`;
+            existing.hidden = false;
+          } else if (result.status === 422) {
+            field.setAttribute("aria-invalid", "true");
+            field.focus();
+          }
+        }
+      } catch {
+        unknown = true;
+        await reconcileStart();
+      } finally {
+        submit.disabled = false;
+        submit.textContent = unknown ? "受付を確認する" : "録画を開始";
+        field.readOnly = unknown;
+      }
     });
   }
   const stopForm = $("#stop-form");
@@ -340,13 +403,50 @@
       event.preventDefault();
       const dialog = $("#stop-dialog");
       const submit = $("#stop-submit");
+      const target = dialog.dataset.session;
+      const label = $("#stop-name").textContent;
+      const token = dialog.dataset.openToken;
+      const seesResult = () => dialog.open && token === dialog.dataset.openToken;
+      const endpoint = `/api/v1/sessions/${target}`;
+      if (stopsInFlight.has(target)) return;
+      stopsInFlight.add(target);
       submit.disabled = true;
+      let resultState;
       try {
-        const result = await api("POST", `/api/v1/sessions/${dialog.dataset.session}/stop`);
-        if (result.ok) { dialog.close(); toast("停止を受け付けました。媒体を確定しています"); markRegions(["sessions", "dashboard"]); }
-        else $("#stop-error").textContent = errorText(result);
-      } catch { $("#stop-error").textContent = "通信に失敗しました。稼働中セッションの状態を確認してください"; }
-      finally { submit.disabled = false; }
+        if (!stopsPending.has(target)) {
+          const result = await api("POST", `${endpoint}/stop`).catch(() => null);
+          if (result?.ok) resultState = result.json?.state;
+          else if (result && result.status < 500) {
+            if (seesResult()) $("#stop-error").textContent = errorText(result);
+            else toast(`${label}：${errorText(result)}`, true);
+            return;
+          }
+          if (!resultState) stopsPending.add(target);
+        }
+        if (stopsPending.has(target)) {
+          const probe = await api("GET", endpoint).catch(() => null);
+          if (probe?.ok && probe.json?.stopping) resultState = "stopping";
+          else if (probe?.ok && !probe.json?.active && probe.json?.ended_at) resultState = "finished";
+          else if (probe?.ok && probe.json?.active) {
+            stopsPending.delete(target);
+            if (seesResult()) $("#stop-error").textContent = "このセッションの稼働を確認しました。必要なら停止を指定してください";
+            return;
+          }
+        }
+        if (resultState) {
+          stopsPending.delete(target);
+          if (seesResult()) dialog.close();
+          toast(`${label}：${resultState === "finished" ? "停止済みです" : "停止処理中です"}`);
+        } else if (seesResult()) $("#stop-error").textContent = "停止結果は未確認です。同じセッションの状態をもう一度確認できます";
+        else toast(`${label}：停止結果は未確認です`, true);
+        markRegions(["sessions", "dashboard", "history"]);
+      } finally {
+        stopsInFlight.delete(target);
+        if (dialog.dataset.session === target) {
+          submit.disabled = false;
+          submit.textContent = stopsPending.has(target) ? "停止状態を確認する" : "停止する";
+        }
+      }
     });
   }
 
@@ -360,6 +460,7 @@
     const saveButton = $("#save");
     const discardButton = $("#discard");
     let revision = scope.dataset.revision;
+    let saving = false;
     const read = (field) => field.dataset.kind === "bool" ? field.checked : field.value;
     const initial = (field) => field.dataset.kind === "bool" ? field.dataset.initial === "true" : field.dataset.initial;
     const same = (field) => {
@@ -387,9 +488,9 @@
         mark.textContent = hasError ? "!" : String(counts.get(index) || "");
       });
       $("#dirty-dot").hidden = !total;
-      $("#save-text").textContent = errors ? `入力エラー ${errors}件（未保存 ${total}件）` : total ? `未保存 ${total}件` : $("#save-text").dataset.result || "変更なし";
-      saveButton.disabled = !total;
-      discardButton.disabled = !total;
+      $("#save-text").textContent = saving ? "保存中…" : errors ? `入力エラー ${errors}件（未保存 ${total}件）` : total ? `未保存 ${total}件` : $("#save-text").dataset.result || "変更なし";
+      saveButton.disabled = saving || !total;
+      discardButton.disabled = saving || !total;
       window.onbeforeunload = total ? (event) => { event.preventDefault(); } : null;
     }
     function selectTab(index, focus, syncHash = true) {
@@ -405,7 +506,13 @@
       tab.addEventListener("click", () => selectTab(index));
       tab.addEventListener("keydown", (event) => {
         const move = { ArrowDown: 1, ArrowUp: -1, ArrowRight: 1, ArrowLeft: -1 }[event.key];
-        if (move) { event.preventDefault(); selectTab((index + move + tabs.length) % tabs.length, true); }
+        let next;
+        if (event.key === "Home") next = 0;
+        else if (event.key === "End") next = tabs.length - 1;
+        else if (move) next = (index + move + tabs.length) % tabs.length;
+        else return;
+        event.preventDefault();
+        selectTab(next, true);
       });
     });
     fields.forEach((field) => field.addEventListener("input", () => { clearError(field); delete $("#save-text").dataset.result; refresh(); }));
@@ -414,6 +521,7 @@
       $(`[data-error-for="${field.dataset.key}"]`, scope).textContent = "";
     }
     discardButton.addEventListener("click", () => {
+      if (saving) return;
       for (const field of fields) {
         if (field.dataset.kind === "bool") field.checked = initial(field); else field.value = field.dataset.initial;
         clearError(field);
@@ -422,20 +530,50 @@
       refresh();
     });
     async function performSave(values, confirmExpansion) {
-      saveButton.disabled = true;
-      $("#save-text").textContent = "保存中…";
+      if (saving) return;
+      saving = true;
+      refresh();
       let result;
       try {
         const payload = confirmExpansion ? { revision, values, confirm_retention_expansion: true } : { revision, values };
         result = await api("PUT", "/api/v1/settings", payload);
       } catch {
-        $("#save-text").textContent = "通信に失敗しました。保存結果を確認するため、ページを再読み込みしてください（入力は保持しています）";
-        saveButton.disabled = false;
+        result = { ok: false, status: 0 };
+      }
+      const fieldErrors = result.json?.error?.fields || {};
+      if ((result.ok && !result.json?.revision) || (!result.ok && (result.status === 0 || result.status >= 500 || (result.status === 409 && !fieldErrors.confirm_retention_expansion)))) {
+        try {
+          const current = await api("GET", "/api/v1/settings");
+          if (!current.ok) throw new Error("settings unavailable");
+          revision = current.json.revision;
+          scope.dataset.revision = revision;
+          $("#settings-version").textContent = "";
+          for (const field of fields) {
+            const wasEdited = field.dataset.key in values || !same(field);
+            field.dataset.initial = String(current.json.values[field.dataset.key]);
+            if (!wasEdited) {
+              if (field.dataset.kind === "bool") field.checked = initial(field);
+              else field.value = field.dataset.initial;
+            }
+          }
+          saving = false;
+          refresh();
+          $("#save-text").textContent = "最新の保存値と照合しました。残った未保存の変更を確認してください";
+        } catch {
+          refresh();
+          $("#save-text").textContent = "保存結果は未確認です。ページを開き直して最新の設定を確認してください";
+        }
         return;
       }
+      saving = false;
       if (result.ok) {
         revision = result.json.revision;
-        for (const field of fields) { if (field.dataset.key in values) field.dataset.initial = field.dataset.kind === "bool" ? String(field.checked) : field.value; fields.forEach(clearError); }
+        scope.dataset.revision = revision;
+        $("#settings-version").textContent = "";
+        for (const field of fields) {
+          if (field.dataset.key in values) field.dataset.initial = String(values[field.dataset.key]);
+          clearError(field);
+        }
         const pending = result.json.pending_restart.length;
         $("#save-text").dataset.result = pending ? `保存しました（再起動後に反映される設定 ${pending}件）` : "保存しました";
         if (values["web.display_font"]) document.documentElement.dataset.font = values["web.display_font"];
@@ -443,7 +581,15 @@
         toast("設定を保存しました");
         return;
       }
-      const fieldErrors = (result.json && result.json.error && result.json.error.fields) || {};
+      if (fieldErrors.confirm_retention_expansion && rcDialog) {
+        refresh();
+        if (JSON.stringify(changedSettings()) !== JSON.stringify(values)) {
+          $("#save-text").textContent = "保存待ちの間に入力が変わりました。現在の条件で保存し直してください";
+          return;
+        }
+        confirmRetention(values);
+        return;
+      }
       for (const field of fields) {
         if (fieldErrors[field.dataset.key]) {
           field.setAttribute("aria-invalid", "true");
@@ -459,6 +605,27 @@
     let pendingExpansionValues = null;
     const rcDialog = $("#retention-confirm-dialog");
     const rcForm = $("#retention-confirm-form");
+    function confirmRetention(values) {
+      const changeNames = {
+        "storage.auto_delete_enabled": "自動削除",
+        "storage.archive_retention_days": "保存期間（日）",
+        "storage.max_recording_gib": "保存上限（GiB）",
+        "storage.min_free_gib": "最低空き容量（GiB）",
+      };
+      const list = $("#retention-changes");
+      list.replaceChildren();
+      const format = (value) => typeof value === "boolean" ? (value ? "有効" : "無効") : String(value);
+      for (const [key, name] of Object.entries(changeNames)) {
+        if (!(key in values)) continue;
+        const field = $(`[data-key="${key}"]`, scope);
+        const item = document.createElement("li");
+        item.textContent = `${name} ${format(initial(field))} → ${format(values[key])}`;
+        list.append(item);
+      }
+      pendingExpansionValues = values;
+      rcDialog.showModal();
+      $("[data-default-focus]", rcDialog).focus();
+    }
     if (rcForm) {
       rcForm.addEventListener("submit", async (event) => {
         event.preventDefault();
@@ -470,25 +637,17 @@
         }
       });
     }
-    saveButton.addEventListener("click", async () => {
+    function changedSettings() {
       const values = {};
       for (const field of fields) {
         if (same(field)) continue;
         const raw = read(field);
         values[field.dataset.key] = ["number", "int"].includes(field.dataset.kind) ? (raw === "" ? raw : Number(raw)) : raw;
       }
-      const autoField = $('[data-key="storage.auto_delete_enabled"]', scope);
-      const daysField = $('[data-key="storage.archive_retention_days"]', scope);
-      const oldEn = initial(autoField), newEn = read(autoField);
-      const oldDays = Number(initial(daysField)), newDays = Number(read(daysField));
-      const expanding = Boolean(newEn && newDays > 0 && (!oldEn || oldDays <= 0 || newDays < oldDays));
-      if (expanding && rcDialog) {
-        pendingExpansionValues = values;
-        rcDialog.showModal();
-        $("[data-default-focus]", rcDialog).focus();
-        return;
-      }
-      await performSave(values, false);
+      return values;
+    }
+    saveButton.addEventListener("click", async () => {
+      if (!saving) await performSave(changedSettings(), false);
     });
     for (const form of $$("[data-secret]", scope)) {
       const ref = form.dataset.secret;
@@ -570,7 +729,7 @@
   }
   function startReorder(id, mode) {
     const table = $("#streamers-table");
-    if (!table || table.dataset.canReorder !== "true" || reorder.status === "saving") return false;
+    if (!table || table.dataset.canReorder !== "true" || reorder.status !== "idle") return false;
     if (reorder.status === "idle") {
       reorder.committed = reorderRows().map((r) => Number(r.dataset.streamerId));
       reorder.draft = [...reorder.committed];
@@ -625,13 +784,9 @@
     try {
       result = await api("PUT", "/api/v1/streamers/order", { ordered_ids: reorder.draft, revision: reorder.revision });
     } catch {
-      reorder.status = "reconciling";
-      toast("通信に失敗しました。最新の並び順を再確認します", true);
-      reorder.status = "idle"; reorder.activeId = null; reorder.mode = null;
-      markRegions(["streamers"]);
-      return;
+      result = null;
     }
-    if (result.ok) {
+    if (result?.ok) {
       const table = $("#streamers-table");
       if (table) table.dataset.orderRev = String(result.json.order_revision);
       reorder.committed = [...reorder.draft];
@@ -646,9 +801,24 @@
       return;
     }
     reorder.status = "reconciling";
-    toast(errorText(result), true);
-    applyDraftDom(reorder.committed);
-    reorder.status = "idle"; reorder.mode = null; reorder.activeId = null;
+    syncReorderUI();
+    const current = await api("GET", "/api/v1/streamers").catch(() => null);
+    if (!current?.ok) {
+      applyDraftDom(reorder.committed);
+      toast("並び順の結果は未確認です。ページを開き直して確認してください", true);
+      return;
+    }
+    const latest = current.json.items.map((row) => row.id);
+    const table = $("#streamers-table");
+    if (latest.length === reorder.committed.length && latest.every((id) => reorder.committed.includes(id))) {
+      applyDraftDom(latest);
+      table.dataset.orderRev = String(current.json.order_revision);
+    } else {
+      applyDraftDom(reorder.committed);
+      table.dataset.canReorder = "false";
+    }
+    toast(result && result.status < 500 ? errorText(result) : "最新の並び順を照合しました", Boolean(result && result.status < 500));
+    reorder.status = "idle"; reorder.activeId = null; reorder.mode = null;
     syncReorderUI();
     markRegions(["streamers"]);
   }
@@ -671,8 +841,13 @@
     const targetIdx = reorder.draft.indexOf(Number(row.dataset.streamerId));
     if (targetIdx >= 0) moveReorder(targetIdx);
   });
+  document.addEventListener("drop", (event) => {
+    if (reorder.status !== "editing" || reorder.mode !== "drag" || !event.target.closest("tr[data-streamer-id]")) return;
+    event.preventDefault();
+    commitReorder();
+  });
   document.addEventListener("dragend", () => {
-    if (reorder.status === "editing" && reorder.mode === "drag") commitReorder();
+    if (reorder.status === "editing" && reorder.mode === "drag") cancelReorder();
     setTimeout(() => { reorder.suppressClick = false; }, 120);
   });
   document.addEventListener("keydown", (event) => {
@@ -684,7 +859,9 @@
     const id = Number(handle.dataset.handle);
     if (event.key === " " || event.key === "Enter") {
       event.preventDefault();
-      if (reorder.status === "idle") { startReorder(id, "keyboard"); announce("並べ替えを開始しました。上下矢印で移動、Enterで確定、Escapeで取消"); }
+      if (reorder.status === "idle") {
+        if (startReorder(id, "keyboard")) announce("並べ替えを開始しました。上下矢印で移動、Enterで確定、Escapeで取消");
+      }
       else if (reorder.status === "editing") commitReorder();
     } else if (event.key === "Escape" && reorder.status === "editing") {
       event.preventDefault(); cancelReorder();
@@ -716,12 +893,15 @@
     }
     const orderMode = event.target.closest("[data-order-mode]");
     if (orderMode) {
+      if (reorder.status !== "idle") { toast("先に並べ替えを保存または取り消してください"); return; }
       const table = $("#streamers-table");
       const revision = table ? Number(table.dataset.orderRev || 0) : reorder.revision;
       orderMode.disabled = true;
       try {
         const result = await api("PUT", "/api/v1/streamers/order-mode", { mode: orderMode.dataset.orderMode, revision });
         if (result.ok) { location.reload(); } else { toast(errorText(result), true); }
+      } catch {
+        toast("表示順の結果が未確認です。ページを開き直して確認してください", true);
       } finally { orderMode.disabled = false; }
       return;
     }
@@ -765,8 +945,14 @@
       regenCmt.disabled = true;
       try {
         const result = await api("POST", `/api/v1/segments/${regenCmt.dataset.regenComment}/comment-srt`, { sync_offset_ms: Number(regenCmt.dataset.offset || 0) });
-        if (result.ok) { toast("コメントSRTを再生成しました"); location.reload(); }
-        else toast(errorText(result), true);
+        if (!result.ok) toast(errorText(result), true);
+        else if (result.json?.srt_state === "valid") toast("コメントSRTを更新しました");
+        else if (result.json?.srt_state === "none") toast("コメントSRTの対象となるコメントはありませんでした");
+        else toast("コメントSRTを確定できませんでした。区間の字幕状態を確認してください", true);
+        markRegions(["history", "speech"]);
+      } catch {
+        toast("コメントSRTの結果を確認できませんでした。区間の字幕状態を読み直します", true);
+        markRegions(["history", "speech"]);
       } finally { regenCmt.disabled = false; }
       return;
     }
@@ -775,8 +961,11 @@
       regenSp.disabled = true;
       try {
         const result = await api("POST", `/api/v1/segments/${regenSp.dataset.regenSpeech}/speech`);
-        if (result.ok) { toast("音声SRTの再生成を受け付けました"); markRegions(["speech", "dashboard"]); }
+        if (result.ok) { toast("音声SRTの再生成を受け付けました"); markRegions(["history", "speech", "dashboard"]); }
         else toast(errorText(result), true);
+      } catch {
+        toast("音声SRTの受付を確認できませんでした。区間の字幕状態を読み直します", true);
+        markRegions(["history", "speech"]);
       } finally { regenSp.disabled = false; }
       return;
     }
@@ -785,19 +974,12 @@
       regenAss.disabled = true;
       try {
         const result = await api("POST", `/api/v1/segments/${regenAss.dataset.regenAss}/ass`);
-        if (result.ok) { toast("統合ASSの再生成を受け付けました"); markRegions(["speech"]); }
+        if (result.ok) { toast("統合ASSの再生成を受け付けました"); markRegions(["history", "speech"]); }
         else toast(errorText(result), true);
+      } catch {
+        toast("統合ASSの受付を確認できませんでした。区間の字幕状態を読み直します", true);
+        markRegions(["history", "speech"]);
       } finally { regenAss.disabled = false; }
-      return;
-    }
-    const retrySpeech = event.target.closest("#retry-failed-speech");
-    if (retrySpeech) {
-      retrySpeech.disabled = true;
-      try {
-        const result = await api("POST", "/api/v1/speech/retry-failed");
-        if (result.ok) { toast(`失敗・保留の音声字幕 ${result.json.queued} 件を再試行キューへ追加しました`); markRegions(["speech", "dashboard"]); }
-        else toast(errorText(result), true);
-      } finally { retrySpeech.disabled = false; }
       return;
     }
     const recStart = event.target.closest("#reconcile-start");
@@ -805,8 +987,11 @@
       recStart.disabled = true;
       try {
         const result = await api("POST", "/api/v1/storage/reconcile");
-        if (result.ok) { toast("ストレージ照合を開始しました"); markRegions(["storage", "system"]); }
+        if (result.ok) { toast("ストレージ照合を受け付けました"); markRegions(["system"]); }
         else toast(errorText(result), true);
+      } catch {
+        toast("照合の受付は未確認です。最新の実行状態を確認します", true);
+        markRegions(["system"]);
       } finally { recStart.disabled = false; }
       return;
     }
@@ -814,10 +999,12 @@
     if (recCancel) {
       recCancel.disabled = true;
       try {
-        const result = await api("POST", "/api/v1/storage/reconcile/cancel");
-        if (result.ok) toast("ストレージ照合の取消を受け付けました");
+        const result = await api("POST", `/api/v1/storage/reconcile/cancel?run_id=${recCancel.dataset.runId}`);
+        if (result.ok) toast(result.json.cancelling ? "ストレージ照合の取消を受け付けました" : "対象の照合は実行されていません");
         else toast(errorText(result), true);
-      } finally { recCancel.disabled = false; }
+      } catch {
+        toast("照合の取消結果は未確認です", true);
+      } finally { recCancel.disabled = false; markRegions(["system"]); }
       return;
     }
     const modelDl = event.target.closest("[data-model-download]");
@@ -857,33 +1044,52 @@
     }
   });
   document.addEventListener("change", async (event) => {
-    const mon = event.target.closest("[data-toggle-mon]");
-    if (mon) {
-      const id = mon.dataset.toggleMon;
-      const result = await api("PATCH", `/api/v1/streamers/${id}`, { monitoring_enabled: mon.checked });
-      if (result.ok) {
-        const rec = $(`[data-toggle-rec="${id}"]`);
-        if (rec) rec.disabled = !mon.checked;
-        mon.closest("label").lastElementChild.textContent = mon.checked ? "ON" : "OFF";
-        toast(mon.checked ? "監視をONにしました" : "監視をOFFにしました（自動録画設定は保持されます）");
+    const toggle = event.target.closest("[data-toggle-mon], [data-toggle-rec]");
+    if (toggle) {
+      const row = toggle.closest("[data-streamer-id]");
+      const id = row.dataset.streamerId;
+      const monitoring = toggle.hasAttribute("data-toggle-mon");
+      const key = monitoring ? "monitoring_enabled" : "recording_enabled";
+      const wanted = toggle.checked;
+      const mon = $("[data-toggle-mon]", row);
+      const rec = $("[data-toggle-rec]", row);
+      const actions = $$("button, input", row);
+      const initiallyDisabled = new Set(actions.filter((control) => control.disabled));
+      if (updatingStreamers.has(id)) return;
+      toggle.checked = (monitoring ? row.dataset.mon : row.dataset.rec) === "true";
+      updatingStreamers.add(id);
+      row.setAttribute("aria-busy", "true");
+      actions.forEach((control) => { control.disabled = true; });
+      let current;
+      try {
+        const result = await api("PATCH", `/api/v1/streamers/${id}`, { [key]: wanted }).catch(() => null);
+        if (result?.ok && result.json) {
+          current = result.json;
+          toast(`${row.dataset.name}：${monitoring ? "監視" : "自動録画"}を${current[key] ? "ON" : "OFF"}にしました`);
+        } else if (!result || result.status >= 500 || result.ok) {
+          const snapshot = await api("GET", "/api/v1/streamers").catch(() => null);
+          current = snapshot?.json?.items?.find((item) => String(item.id) === id);
+          toast(current ? "最新の配信者設定を照合しました" : "設定結果は未確認です。ページを開き直して確認してください", !current);
+          if (!current) return;
+        } else {
+          toast(errorText(result), true);
+        }
+        actions.forEach((control) => { control.disabled = initiallyDisabled.has(control); });
+        if (current) {
+          mon.checked = current.monitoring_enabled;
+          rec.checked = current.recording_enabled;
+          row.dataset.mon = String(mon.checked);
+          row.dataset.rec = String(rec.checked);
+          mon.closest("label").lastElementChild.textContent = mon.checked ? "ON" : "OFF";
+          rec.closest("label").lastElementChild.textContent = rec.checked ? "ON" : "OFF";
+          rec.disabled = !mon.checked;
+          $("[data-check-streamer]", row).disabled = !mon.checked;
+        }
+        if (document.activeElement === body && !toggle.disabled) toggle.focus();
+      } finally {
+        row.removeAttribute("aria-busy");
+        updatingStreamers.delete(id);
         markRegions(["streamers", "dashboard"]);
-      } else {
-        mon.checked = !mon.checked;
-        toast(errorText(result), true);
-      }
-      return;
-    }
-    const rec = event.target.closest("[data-toggle-rec]");
-    if (rec) {
-      const id = rec.dataset.toggleRec;
-      const result = await api("PATCH", `/api/v1/streamers/${id}`, { recording_enabled: rec.checked });
-      if (result.ok) {
-        rec.closest("label").lastElementChild.textContent = rec.checked ? "ON" : "OFF";
-        toast(rec.checked ? "自動録画（コメント収集含む）をONにしました" : "自動録画をOFFにしました");
-        markRegions(["streamers", "dashboard"]);
-      } else {
-        rec.checked = !rec.checked;
-        toast(errorText(result), true);
       }
       return;
     }
@@ -944,16 +1150,91 @@
   // ---------- M6 保守操作（アーカイブ削除。照合ボタンは領域更新後も効くよう文書へ委譲） ----------
   const archDelForm = $("#archive-del-form");
   if (archDelForm) {
+    const dialog = $("#archive-del-dialog");
+    const error = $("#ad-err");
+    const submit = $("#ad-submit");
+    const check = $("#ad-check");
+    const endpoint = "/api/v1/sessions/" + dialog.dataset.sessionId;
+    let unresolved = false;
+
+    function deletedArchive() {
+      dialog.close();
+      const history = $('a[href^="/recordings"]', $(".page-head"));
+      window.location.assign(history?.href || "/recordings");
+    }
+
+    async function checkDeletionStatus() {
+      check.disabled = true;
+      try {
+        const current = await api("GET", endpoint);
+        if (current.ok && current.json?.deleted) {
+          deletedArchive();
+          return;
+        }
+        const archive = current.ok && current.json?.archive;
+        if (archive && archive.state !== "running" && archive.state !== "unknown") {
+          unresolved = false;
+          submit.disabled = !archive.allowed;
+          check.hidden = true;
+          error.textContent = archive.reason || "アーカイブは現在も存在します。必要なら対象を確認して操作してください";
+        } else {
+          error.textContent = "削除の結果を確認できません。現在の削除状態を再確認してください";
+        }
+      } catch {
+        error.textContent = "削除の結果を確認できません。通信が回復したら現在の削除状態を確認してください";
+      } finally {
+        check.disabled = false;
+        markRegions(["history", "speech"]);
+      }
+    }
+
+    check.addEventListener("click", checkDeletionStatus);
     archDelForm.addEventListener("submit", async (event) => {
       event.preventDefault();
-      const dialog = $("#archive-del-dialog");
-      const err = $("#ad-err"); err.textContent = "";
-      const btn = $("#ad-submit"); btn.disabled = true;
+      if (unresolved || submit.disabled) return;
+      error.textContent = "";
+      submit.disabled = true;
       try {
-        const result = await api("DELETE", `/api/v1/sessions/${dialog.dataset.sessionId}`);
-        if (result.ok) { toast("アーカイブを完全に削除しました"); location.href = "/recordings"; }
-        else err.textContent = errorText(result);
-      } finally { btn.disabled = false; }
+        const result = await api("DELETE", endpoint);
+        if (result.ok && result.json?.deleted) {
+          deletedArchive();
+          return;
+        }
+        if (result.status < 500 && result.status !== 404) {
+          error.textContent = errorText(result);
+          if (result.status !== 409) {
+            submit.disabled = false;
+            return;
+          }
+        }
+      } catch { /* 応答未確認時は読取で照合する。 */ }
+      unresolved = true;
+      check.hidden = false;
+      await checkDeletionStatus();
+    });
+  }
+
+  const speechRetryForm = $("#speech-retry-form");
+  if (speechRetryForm) {
+    speechRetryForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const button = $("#speech-retry-submit");
+      if (button.disabled) return;
+      button.disabled = true;
+      const error = $("#speech-retry-error");
+      error.textContent = "";
+      try {
+        const result = await api("POST", "/api/v1/speech/retry-failed");
+        if (result.ok) {
+          $("#speech-retry-dialog").close();
+          toast("失敗した音声字幕 " + result.json.queued + " 件の再試行を受け付けました");
+        } else error.textContent = errorText(result);
+      } catch {
+        error.textContent = "再試行の受付を確認できませんでした。音声字幕の一覧で現在の状態を確認してください";
+      } finally {
+        button.disabled = false;
+        markRegions(["history", "speech", "dashboard"]);
+      }
     });
   }
 

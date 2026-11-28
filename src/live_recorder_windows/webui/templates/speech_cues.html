@@ -10,6 +10,7 @@
 </div>
 <div class="notice notice-info" role="status">表示している本文はローカル音声認識による自動生成結果です（話者同定・完全な精度は保証されません）。ファイル本体のダウンロードは提供していません。</div>
 <form class="filters" method="get" action="/speech/cues" aria-label="発話本文の検索">
+  <input type="hidden" name="page_size" value="{{ size }}">
   {% if session_id %}<input type="hidden" name="session_id" value="{{ session_id }}">{% endif %}
   <div class="field"><label for="sc-seg">対象区間</label>
     <select class="select" id="sc-seg" name="segment_id">

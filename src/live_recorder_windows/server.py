@@ -12,10 +12,9 @@ from uuid import uuid4
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
-from sqlalchemy import func, select
 
 from . import __version__, web
-from .database import open_database, sessions
+from .database import open_database
 from .files import write_new
 from .logs import configure_file_logging, redact
 from .maintenance import (
@@ -96,7 +95,7 @@ class Service:
         self.secrets = Secrets(target.root)
         self.events = Events()
         self.models = ModelManager(self.data_dir, settings, self.secrets, self.events, allow_download=self.allow_external)
-        self.subtitles = SubtitlePipeline(engine, settings, self.models, self.events)
+        self.subtitles = SubtitlePipeline(engine, settings, self.models, self.events, archive_control=target.control)
         self._tiktok_http = None
         if self.allow_external and probe_fn is None:
             import httpx
@@ -165,14 +164,17 @@ class Service:
                     self.engine, self.target.control, self.settings,
                     active_session_ids=set(self.recorder.active),
                 )
-                if self.last_retention.get("deleted", 0) > 0:
-                    self.events.notify("history", "dashboard", "system")
+                if self.last_retention.get("deleted", 0) or self.last_retention.get("deferred", 0):
+                    self.events.notify("history", "dashboard", "speech", "system")
             except Exception as exc:
                 logger.warning("maintenance loop error: %s", exc)
 
     async def rejected(self, request: Request, exc: Rejected):
         if request.url.path.startswith("/api/"):
-            return JSONResponse(error_body(exc.status, exc.message, exc.extra.get("fields")), status_code=exc.status)
+            payload = error_body(exc.status, exc.message, exc.extra.get("fields"))
+            if exc.extra.get("session_id"):
+                payload["error"]["session_id"] = exc.extra["session_id"]
+            return JSONResponse(payload, status_code=exc.status)
         return self.web.error_page(exc.status, exc.message)
 
     def _secure(self, response, request: Request):
@@ -216,7 +218,8 @@ class Service:
         count = None
         try:
             with self.engine.connect() as connection:
-                count = connection.scalar(select(func.count()).select_from(sessions).where(sessions.c.recording_state == "active"))
+                connection.exec_driver_sql("SELECT 1")
+            count = sum(row["recording"] for row in self.recorder.active_rows())
         except Exception:
             pass
         ready = count is not None and not self.stopping

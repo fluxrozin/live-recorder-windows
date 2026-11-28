@@ -1,0 +1,9 @@
+{% import "_ui.html" as ui %}
+<div class="page-head">
+  <h1>ダッシュボード</h1>
+  <div class="actions">
+    <button type="button" class="btn btn-primary" data-open="instant-dialog"{% if not available %} aria-describedby="instant-note" disabled{% endif %}>{{ ui.icon("rec") }}インスタント録画</button>
+    <a class="btn" href="/streamers">配信者を追加・管理</a>
+  </div>
+</div>
+{% if not available %}<div class="notice" id="instant-note" role="status">{{ reason }} <a href="/settings#cat-1">録画・保存の設定</a></div>{% endif %}

@@ -14,24 +14,36 @@
   {% endif %}
   {% if rows %}
   <div class="table-wrap" tabindex="0" role="region" aria-label="表（横にスクロールできます）">
-    <table class="table">
+    <table class="table priority-table session-priority-table">
       <caption class="sr-only">稼働中の録画セッション</caption>
-      <thead><tr><th scope="col">配信者・方式</th><th scope="col">状態</th><th scope="col" class="right">録画時間</th><th scope="col" class="right">サイズ</th><th scope="col" class="right">コメント</th><th scope="col"><span class="sr-only">操作</span></th></tr></thead>
+      <thead>
+        <tr><th scope="col" class="col-account">配信者・方式</th><th scope="col" class="col-state">状態</th><th scope="col" class="col-operation">操作</th><th scope="col">取得量</th></tr>
+      </thead>
       <tbody>
         {% for r in rows %}
         <tr data-session="{{ r.id }}">
-          <td><div class="person">{{ ui.avatar(r.account) }}<div><a href="/recordings/{{ r.id }}">{{ r.account }}</a><div class="sub">{{ r.platform|svc }} · {{ r.mode|mode }}</div></div></div></td>
-          <td>{{ ui.session_badges(r) }}</td>
-          <td class="right num nowrap">{% if r.stopping %}{{ r.elapsed|hms }}{% else %}<span data-elapsed-from="{{ r.started|iso }}">{{ r.elapsed|hms }}</span>{% endif %}</td>
-          <td class="right num nowrap">{{ r.size_bytes|size }}</td>
-          <td class="right num nowrap">{{ r.comments|num }}</td>
-          <td class="right">{% if r.stopping %}<span class="muted">停止処理中</span>{% else %}<button type="button" class="btn btn-sm btn-danger" data-stop="{{ r.id }}" data-name="{{ r.account }}" aria-label="{{ r.account }}の録画を停止">{{ ui.icon("stop") }}停止</button>{% endif %}</td>
+          <td><div class="person">{{ ui.avatar(r.account) }}<div>{% if r.registered %}<a href="/recordings/{{ r.id }}">{{ r.account }}</a>{% else %}<strong>{{ r.account }}</strong>{% endif %}<div class="sub">{{ r.platform|svc }} · {{ r.mode|mode }}</div>{% if r.title %}<div class="sub">{{ r.title }}</div>{% endif %}</div></div></td>
+          <td>{% if r.broadcast_ended %}{{ ui.badge("idle", "配信終了") }}{% elif r.broadcast_id %}{{ ui.badge("live", "配信を検知") }}{% endif %}{{ ui.session_badges(r) }}</td>
+          <td class="actions-cell">{% if r.stopping %}<span class="muted">停止処理中</span>{% else %}<button type="button" class="btn btn-sm btn-danger" data-stop="{{ r.id }}" data-name="{{ r.account }}" aria-label="{{ r.account }}の録画を停止">{{ ui.icon("stop") }}停止</button>{% endif %}</td>
+          <td>
+            <div class="row-metrics">
+              <span>取得開始 <span class="num">{{ r.started|dt }}</span></span>
+              <span>取得経過 <span class="num">{% if r.recording %}<span data-elapsed-from="{{ r.started|iso }}">{{ r.elapsed|hms }}</span>{% else %}—{% endif %}</span></span>
+              <span>サイズ <span class="num">{{ r.size_bytes|size }}</span></span>
+              <span>コメント <span class="num">{{ r.comments|num }} 件</span></span>
+            </div>
+          </td>
         </tr>
         {% endfor %}
       </tbody>
     </table>
   </div>
   {% else %}
-  <div class="empty"><h2>稼働中のセッションはありません</h2><p>「インスタント録画」から配信URLを指定すると、録画とコメント収集を開始できます。</p></div>
+  <div class="empty"><h2>稼働中のセッションはありません</h2>
+    {% if not system.media_ready %}<p><a href="/settings#cat-1">録画・保存の設定</a>で録画先を確認してください。</p>
+    {% elif not system.twitcasting %}<p>ツイキャスを利用する場合は<a href="/settings#cat-5">認証情報を登録</a>してください。音声認識のモデルは<a href="/settings#cat-3">音声字幕の設定</a>で確認できます。</p>
+    {% elif not (system.models|selectattr('state', 'equalto', 'ready')|list) %}<p>音声字幕に使うモデルは<a href="/settings#cat-3">音声字幕の設定</a>で確認できます。</p>
+    {% else %}<p>「インスタント録画」から配信URLを指定して開始できます。</p>{% endif %}
+  </div>
   {% endif %}
 </section>

@@ -1,4 +1,5 @@
 {% import "_ui.html" as ui %}
+{% set params = {"segment_id": segment_id, "session_id": session_id, "q": q, "order": order, "page_size": size} %}
 <section class="panel panel-flush" aria-labelledby="cues-title">
   <div class="panel-head"><h2 id="cues-title">発話一覧</h2><span class="muted">全 {{ total|num }} 件</span></div>
   {% if cues %}
@@ -17,8 +18,18 @@
       </tbody>
     </table>
   </div>
-  {{ ui.pager("/speech/cues", {"segment_id": segment_id, "session_id": session_id, "q": q, "order": order}, page, pages, total) }}
+  {{ ui.pager("/speech/cues", params, page, pages, total) }}
+  {% elif page > pages %}
+  <div class="empty"><h2>このページには発話本文がありません</h2><p><a href="/speech/cues?{{ qs(params, page=pages) }}">最後のページを表示</a></p></div>
+  {% elif cue_reason == "target_missing" %}
+  <div class="empty"><h2>対象の録画区間を表示できません</h2><p><a href="/speech/cues?{{ qs(params, segment_id='', page=1) }}">利用できる区間を表示</a></p></div>
+  {% elif cue_reason == "empty" %}
+  <div class="empty"><h2>この録画区間に発話はありません</h2></div>
+  {% elif cue_reason == "not_generated" %}
+  <div class="empty"><h2>音声SRTはまだ生成されていません</h2><p><a href="/speech?{{ qs({"session_id": session_id}) }}">音声字幕の処理状況を確認</a></p></div>
+  {% elif cue_reason == "unavailable" %}
+  <div class="empty"><h2>音声SRTを確認できませんでした</h2><p><a href="/speech?{{ qs({"session_id": session_id}) }}">音声字幕の状態を確認</a></p></div>
   {% else %}
-  <div class="empty"><h2>該当する発話本文はありません</h2><p>音声SRTが生成された区間の発話がここに表示されます。</p></div>
+  <div class="empty"><h2>条件に一致する発話本文はありません</h2>{% if q %}<p><a href="/speech/cues?{{ qs(params, q='', page=1) }}">本文の検索条件を解除</a></p>{% endif %}</div>
   {% endif %}
 </section>

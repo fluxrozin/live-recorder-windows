@@ -1,28 +1,49 @@
 {% import "_ui.html" as ui %}
+{% set params = {"level": level, "q": q, "source": source, "date_from": date_from, "date_to": date_to, "page_size": size} %}
 <section class="panel panel-flush" aria-labelledby="logs-title">
   <div class="panel-head"><h2 id="logs-title">アプリケーションログ（新しい順）</h2><span class="muted">全 {{ total|num }} 件（秘密情報は秘匿済み）</span></div>
+  <div class="panel-body">
+    {% if report.oldest %}<p class="muted">確認できた記録の範囲：{{ report.oldest|dt }} 〜 {{ report.newest|dt }}</p>{% endif %}
+    {% if files %}<p class="muted">読取済み：{{ files|join("、") }}</p>{% endif %}
+    {% if report.limited %}<p class="notice notice-info">読取上限に達しました。表示範囲より古いログは検索結果に含まれません。</p>{% endif %}
+    {% if report.unavailable %}<p class="notice notice-info">一部のログを取得できませんでした（{{ report.unavailable|join("、") }}）。</p>{% endif %}
+    {% if report.unparsed %}<p class="notice notice-info">日時と出力元を判定できない行があります。</p>{% endif %}
+  </div>
   {% if entries %}
-  <div class="table-wrap" tabindex="0" role="region" aria-label="表（横にスクロールできます）">
+  <div class="table-wrap" data-preserve-scroll="logs-table" tabindex="0" role="region" aria-label="表（横にスクロールできます）">
     <table class="table">
       <caption class="sr-only">アプリケーションログ一覧</caption>
-      <thead><tr><th scope="col">時刻</th><th scope="col">レベル</th><th scope="col">メッセージ</th></tr></thead>
+      <thead><tr><th scope="col">時刻</th><th scope="col">レベル</th><th scope="col">出力元</th><th scope="col">メッセージ</th></tr></thead>
       <tbody>
         {% for e in entries %}
         <tr>
-          <td class="num nowrap">{{ e.timestamp or "—" }}</td>
+          <td class="num nowrap">{{ e.timestamp|dt("%Y/%m/%d %H:%M:%S") }}</td>
           <td class="nowrap">
             {% if e.level in ("ERROR", "CRITICAL") %}{{ ui.badge("error", e.level) }}
             {% elif e.level == "WARNING" %}{{ ui.badge("warn", e.level) }}
             {% else %}{{ ui.badge("idle", e.level) }}{% endif %}
           </td>
-          <td class="log-msg">{{ e.message }}</td>
+          <td>{{ e.source }}</td>
+          <td>
+            <details data-log-entry="{{ e.position }}">
+              <summary>{{ e.summary }}</summary>
+              <div class="sub">{{ e.timestamp }} · {{ e.level }} · {{ e.source }} · {{ e.file }}</div>
+              <div class="log-msg">{{ e.message }}</div>
+            </details>
+          </td>
         </tr>
         {% endfor %}
       </tbody>
     </table>
   </div>
-  {{ ui.pager("/logs", {"level": level, "q": q, "date_from": date_from, "date_to": date_to}, page, pages, total) }}
+  {{ ui.pager("/logs", params, page, pages, total) }}
+  {% elif page > pages %}
+  <div class="empty"><h2>このページにはログがありません</h2><p><a href="/logs?{{ qs(params, page=pages) }}">最後のページを表示</a></p></div>
+  {% elif report.unavailable and not report.oldest %}
+  <div class="empty"><h2>ログを取得できませんでした</h2><p><a href="/logs?{{ qs(params, page=page) }}">この条件で読み直す</a></p></div>
+  {% elif not report.oldest and not report.limited %}
+  <div class="empty"><h2>表示できるログがありません</h2></div>
   {% else %}
-  <div class="empty"><h2>条件に一致するログはありません</h2><p>バックエンドの動作ログがサーバー側から読み取られて表示されます。</p></div>
+  <div class="empty"><h2>確認できた範囲に条件と一致するログはありません</h2>{% if level or q or source or date_from or date_to %}<p><a href="/logs">条件を解除</a></p>{% endif %}</div>
   {% endif %}
 </section>

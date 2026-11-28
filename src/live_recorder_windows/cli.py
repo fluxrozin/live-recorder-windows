@@ -9,7 +9,7 @@ import tomlkit
 
 from . import settings_meta as meta
 from .configuration import normalize_operating_config, read_toml, validate
-from .runtime import Target, effective_config, exclusive, status, stop
+from .runtime import Target, effective_config, exclusive, request_session_stop, status, stop
 
 
 def _write(value, as_json):
@@ -47,6 +47,8 @@ def main(argv=None):
             command.add_argument("--json", action="store_true")
         elif name == "start":
             command.add_argument("--auto-restart", action="store_true")
+        elif name == "stop":
+            command.add_argument("--request-session-stop", metavar="INSTANCE_ID", help=argparse.SUPPRESS)
     diag = commands.add_parser("diagnose")
     diag.add_argument("--json", action="store_true", required=True)
     backup_cmd = commands.add_parser("backup")
@@ -108,7 +110,8 @@ def main(argv=None):
             _write(state, args.json)
             return int(state["state"] in {"unknown", "conflict"})
         elif args.command == "stop":
-            _write(stop(target), False)
+            result = request_session_stop(target, args.request_session_stop) if args.request_session_stop is not None else stop(target)
+            _write(result, False)
         elif args.command == "url":
             state, _ = status(target)
             if not state["url"]:
@@ -200,7 +203,7 @@ def main(argv=None):
             else:
                 values = effective_config(target)
                 _write(values, args.json)
-                return int(values["effective"] is None)
+                return int(values["effective"] is None and values["state"] != "uninitialized")
         elif args.command == "recovery":
             from . import maintenance
             from . import recovery as actions

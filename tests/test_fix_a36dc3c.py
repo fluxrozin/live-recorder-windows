@@ -10,7 +10,7 @@ import pytest
 
 from live_recorder_windows.configuration import validate
 from live_recorder_windows.database import broadcasts, open_database, segments, sessions
-from live_recorder_windows.logs import configure_file_logging, redact
+from live_recorder_windows.logs import configure_file_logging, read_logs, redact
 from live_recorder_windows.maintenance import delete_archive, is_retention_expansion
 from live_recorder_windows.retry_budget import suppress_broadcast_auto
 from live_recorder_windows.subtitles import adjust_speech_cues
@@ -76,6 +76,20 @@ def test_redact_masks_bearer_and_the_log_file(tmp_path: Path):
 def test_retention_expansion_includes_capacity():
     assert is_retention_expansion(True, 30, True, 30, old_max=10, new_max=5) is True
     assert is_retention_expansion(True, 30, True, 30, old_max=5, new_max=10) is False
+    assert is_retention_expansion(False, 0, True, 0, old_max=10, new_max=10) is True
+
+
+def test_log_reader_keeps_lowercase_level_and_continuation(tmp_path):
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / "app.log").write_text(
+        "2026-11-28T18:00:00+0900 error [fixture] operation failed\n  details of failed operation\n",
+        encoding="utf-8",
+    )
+    records, total, _, _ = read_logs(tmp_path, level="ERROR", query="details")
+    assert total == 1
+    assert records[0]["level"] == "ERROR"
+    assert records[0]["summary"] == "operation failed"
 
 
 def test_int_settings_reject_truncated_floats():

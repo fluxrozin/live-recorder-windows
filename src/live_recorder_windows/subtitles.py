@@ -20,6 +20,7 @@ import sqlalchemy as sa
 from .comment_srt import _timecode, render_srt
 from .database import broadcasts, comments, segments, sessions
 from .files import checked_local_path, file_identity, remove_owned, replace_owned, session_work_lock, write_new
+from .maintenance import archive_delete_phase
 from .media import Job, MediaTools, child_environment
 
 logger = logging.getLogger("live_recorder_windows")
@@ -218,12 +219,13 @@ def _publish_or_replace(
 class SubtitlePipeline:
     """収集収束後のコメントSRT・音声SRT・統合ASSを単一キュー（推論同時1件・セッション直列化）で管理。"""
 
-    def __init__(self, engine, settings: dict, models, events, *, transcribe_fn=None):
+    def __init__(self, engine, settings: dict, models, events, *, transcribe_fn=None, archive_control: Path | None = None):
         self.engine = engine
         self.settings = settings
         self.models = models
         self.events = events
         self.transcribe_fn = transcribe_fn
+        self.archive_control = archive_control
         self._queue: queue.Queue[tuple[str, str]] = queue.Queue()
         self._queued: set[tuple[str, str]] = set()
         self._session_locks: dict[str, threading.Lock] = {}
@@ -233,6 +235,9 @@ class SubtitlePipeline:
 
     def _session_lock(self, session_id: str) -> threading.RLock:
         return session_work_lock(session_id)
+
+    def _archive_deletion_recorded(self, session_id: str) -> bool:
+        return bool(self.archive_control and archive_delete_phase(self.archive_control, session_id))
 
     def start(self) -> None:
         self.recover_pending()
@@ -254,7 +259,7 @@ class SubtitlePipeline:
         count = 0
         with self.engine.connect() as connection:
             rows = connection.execute(
-                sa.select(segments.c.id, segments.c.srt_state, segments.c.speech_state, segments.c.ass_state)
+                sa.select(segments.c.id, segments.c.session_id, segments.c.srt_state, segments.c.speech_state, segments.c.ass_state)
                 .select_from(segments.join(sessions, segments.c.session_id == sessions.c.id))
                 .where(
                     sessions.c.ended_at.is_not(None),
@@ -270,6 +275,8 @@ class SubtitlePipeline:
                 )
             ).all()
         for row in rows:
+            if self._archive_deletion_recorded(row.session_id):
+                continue
             if row.srt_state is None or row.srt_state == "pending":
                 if self._enqueue("comment", row.id):
                     count += 1
@@ -339,6 +346,8 @@ class SubtitlePipeline:
             if sess is None or sess.ended_at is None:
                 raise ValueError("取得が収束していないため再生成できません")
         with self._session_lock(seg.session_id):
+            if self._archive_deletion_recorded(seg.session_id):
+                raise RuntimeError("アーカイブの削除処理が開始されているため字幕を更新できません")
             offset = seg.sync_offset_ms if sync_offset_ms is None else sync_offset_ms
             if sync_offset_ms is not None:
                 with self.engine.begin() as connection:
@@ -398,6 +407,8 @@ class SubtitlePipeline:
             if sess is None or sess.ended_at is None:
                 return {"segment_id": seg_id, "speech_state": "pending"}
         with self._session_lock(seg.session_id):
+            if self._archive_deletion_recorded(seg.session_id):
+                return {"segment_id": seg_id, "speech_state": "interrupted"}
             speech_cfg = self.settings["subtitles"]["speech"]
             model_name = speech_cfg["speech_model"]
             language = speech_cfg["speech_language"]
@@ -563,6 +574,8 @@ class SubtitlePipeline:
             if sess is None or sess.ended_at is None:
                 return {"segment_id": seg_id, "ass_state": "pending"}
         with self._session_lock(seg.session_id):
+            if self._archive_deletion_recorded(seg.session_id):
+                return {"segment_id": seg_id, "ass_state": "blocked"}
             # 再読込して最新状態を取得
             with self.engine.connect() as connection:
                 seg = connection.execute(sa.select(segments).where(segments.c.id == seg_id)).first()
@@ -622,13 +635,15 @@ class SubtitlePipeline:
                 and Path(seg.ass_path).is_file()
                 and not seg.ass_partial
             ):
+                retained_state = "failed" if seg.speech_state == "failed" else "blocked"
                 with self.engine.begin() as connection:
                     connection.execute(segments.update().where(segments.c.id == seg_id).values(
+                        ass_state=retained_state,
                         ass_needs_regen=True,
                         ass_error=f"片側入力が不完全（音声:{seg.speech_state or '未処理'} / コメント:{seg.srt_state or '未処理'}）のため前回の正常ASSを保持しています",
                         ass_updated_at=now_iso,
                     ))
-                return {"segment_id": seg_id, "ass_state": seg.ass_state or "completed", "preserved_last_good": True}
+                return {"segment_id": seg_id, "ass_state": retained_state, "preserved_last_good": True}
 
             video_path = Path(seg.path)
             try:
@@ -684,51 +699,75 @@ class SubtitlePipeline:
             raise ValueError("確定済みの録画区間が見つかりません")
         if sess is None or sess.ended_at is None:
             raise RuntimeError("録画セッションの収束待ちのため開始できません")
-        if seg.speech_state == "running":
-            raise RuntimeError("この区間はすでに処理中です")
-        if seg.speech_state == "pending":
-            with self._lock:
-                already_queued = ("speech", seg_id) in self._queued
-            if already_queued:
-                raise RuntimeError("この区間はすでに待機中です")
-        else:
+        with self._session_lock(seg.session_id):
+            if self._archive_deletion_recorded(seg.session_id):
+                raise RuntimeError("アーカイブの削除処理が開始されているため字幕を更新できません")
             with self.engine.begin() as connection:
-                connection.execute(segments.update().where(segments.c.id == seg_id).values(speech_state="pending"))
-        self._enqueue("speech", seg_id)
+                current = connection.execute(
+                    sa.select(segments.c.speech_state).where(segments.c.id == seg_id, segments.c.state == "valid")
+                ).first()
+                if current is None:
+                    raise ValueError("確定済みの録画区間が見つかりません")
+                if current.speech_state == "running":
+                    raise RuntimeError("この区間はすでに処理中です")
+                if current.speech_state == "pending":
+                    with self._lock:
+                        if ("speech", seg_id) in self._queued:
+                            raise RuntimeError("この区間はすでに待機中です")
+                else:
+                    connection.execute(segments.update().where(segments.c.id == seg_id).values(speech_state="pending"))
+            self._enqueue("speech", seg_id)
         self.events.notify("speech", "dashboard")
         return {"segment_id": seg_id, "state": "accepted"}
 
     def retry_failed_speech(self) -> dict:
+        ended_sessions = sa.select(sessions.c.id).where(sessions.c.ended_at.is_not(None))
+        eligible = (
+            segments.c.session_id.in_(ended_sessions),
+            segments.c.state == "valid",
+            segments.c.speech_state == "failed",
+        )
         with self.engine.connect() as connection:
-            ids = connection.scalars(
-                sa.select(segments.c.id)
-                .select_from(segments.join(sessions, segments.c.session_id == sessions.c.id))
-                .where(
-                    sessions.c.ended_at.is_not(None),
-                    segments.c.state == "valid",
-                    segments.c.speech_state.in_(["failed", "blocked"]),
-                )
+            targets = connection.execute(
+                sa.select(segments.c.id, segments.c.session_id).where(*eligible)
             ).all()
         queued = 0
-        for seg_id in ids:
-            with self.engine.begin() as connection:
-                connection.execute(segments.update().where(segments.c.id == seg_id).values(speech_state="pending"))
-            if self._enqueue("speech", seg_id):
-                queued += 1
-        queued += self.recover_pending(include_running=False)
+        for seg_id, session_id in targets:
+            with self._session_lock(session_id):
+                if self._archive_deletion_recorded(session_id):
+                    continue
+                with self.engine.begin() as connection:
+                    accepted = connection.execute(
+                        segments.update().where(segments.c.id == seg_id, *eligible).values(speech_state="pending")
+                    ).rowcount
+                if accepted and self._enqueue("speech", seg_id):
+                    queued += 1
         self.events.notify("speech", "dashboard")
-        return {"queued": queued}
+        return {"queued": queued, "skipped": len(targets) - queued}
 
     def request_ass_regen(self, seg_id: str) -> dict:
         with self.engine.connect() as connection:
             seg = connection.execute(
-                sa.select(segments.c.id, segments.c.state, sessions.c.ended_at)
+                sa.select(segments.c.id, segments.c.session_id, segments.c.state, sessions.c.ended_at)
                 .select_from(segments.join(sessions, segments.c.session_id == sessions.c.id))
                 .where(segments.c.id == seg_id)
             ).first()
         if seg is None or seg.state != "valid" or seg.ended_at is None:
             raise ValueError("確定済みの録画区間が見つかりません")
-        self._enqueue("ass", seg_id)
+        with self._session_lock(seg.session_id):
+            if self._archive_deletion_recorded(seg.session_id):
+                raise RuntimeError("アーカイブの削除処理が開始されているため字幕を更新できません")
+            with self.engine.begin() as connection:
+                current = connection.execute(
+                    sa.select(segments.c.srt_state, segments.c.speech_state, segments.c.ass_state)
+                    .where(segments.c.id == seg_id)
+                ).first()
+                if current is None:
+                    raise ValueError("確定済みの録画区間が見つかりません")
+                if current.ass_state in ("pending", "running") or current.srt_state in ("pending", "running") or current.speech_state in ("pending", "running"):
+                    raise RuntimeError("字幕処理の終了を待っています")
+                connection.execute(segments.update().where(segments.c.id == seg_id).values(ass_state="pending"))
+            self._enqueue("ass", seg_id)
         self.events.notify("speech")
         return {"segment_id": seg_id, "state": "accepted"}
 
@@ -738,7 +777,7 @@ class SubtitlePipeline:
     ) -> tuple[list[dict], int, dict]:
         base = (
             sa.select(
-                segments, sessions.c.started_at.label("session_started_at"), sessions.c.mode,
+                segments, sessions.c.started_at.label("session_started_at"), sessions.c.ended_at.label("session_ended_at"), sessions.c.mode,
                 broadcasts.c.platform, broadcasts.c.account,
             )
             .select_from(segments.join(sessions, segments.c.session_id == sessions.c.id).join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id))
@@ -782,38 +821,53 @@ class SubtitlePipeline:
     def read_cues(
         self, *, segment_id: str | None = None, session_id: str | None = None,
         query: str = "", order: str = "asc", page: int = 1, size: int = 50,
-    ) -> tuple[list[dict], int, list[dict]]:
+    ) -> tuple[list[dict], int, list[dict], str]:
         """管理済み音声SRTから発話本文を安全に解析・検索する（要求§7.9・§11.9）。"""
-        with self.engine.connect() as connection:
-            stmt = (
-                sa.select(
-                    segments.c.id, segments.c.session_id, segments.c.segment_no, segments.c.speech_path,
-                    segments.c.speech_volume_id, segments.c.speech_file_id, segments.c.path,
-                    broadcasts.c.platform, broadcasts.c.account, sessions.c.started_at,
-                )
-                .select_from(segments.join(sessions, segments.c.session_id == sessions.c.id).join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id))
-                .where(segments.c.state == "valid", segments.c.speech_path.is_not(None))
-                .order_by(sessions.c.started_at.desc(), segments.c.segment_no.asc())
+        stmt = (
+            sa.select(
+                segments.c.id, segments.c.session_id, segments.c.segment_no, segments.c.speech_state,
+                segments.c.speech_path, segments.c.speech_volume_id, segments.c.speech_file_id,
+                broadcasts.c.platform, broadcasts.c.account, sessions.c.started_at,
             )
-            available = [dict(r._mapping) for r in connection.execute(stmt).all()]
-        targets = available
-        if segment_id:
-            targets = [s for s in targets if s["id"] == segment_id]
-        elif session_id:
-            targets = [s for s in targets if s["session_id"] == session_id]
+            .select_from(segments.join(sessions, segments.c.session_id == sessions.c.id).join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id))
+            .where(segments.c.state == "valid")
+            .order_by(sessions.c.started_at.desc(), segments.c.segment_no.asc(), segments.c.id.asc())
+        )
+        if session_id:
+            stmt = stmt.where(segments.c.session_id == session_id)
+        elif not segment_id:
+            stmt = stmt.where(segments.c.speech_path.is_not(None))
+        with self.engine.connect() as connection:
+            rows = connection.execute(stmt).mappings().all()
+        selected = [row for row in rows if not segment_id or row["id"] == segment_id]
+        reason = "target_missing" if segment_id and not selected else "unavailable"
+        if selected and all(row["speech_state"] == "empty" for row in selected):
+            reason = "empty"
+        elif selected and not any(row["speech_path"] for row in selected):
+            reason = "unavailable" if any(row["speech_state"] in ("completed", "blocked", "failed") for row in selected) else "not_generated"
+        elif not selected and not segment_id:
+            reason = "not_generated"
+
         needle = query.strip().casefold()
+        available = []
         all_cues = []
-        for seg in targets:
-            path = Path(seg["speech_path"])
-            if not path.is_file():
+        for seg in rows:
+            if not seg["speech_path"] or not seg["speech_volume_id"] or not seg["speech_file_id"]:
                 continue
             try:
-                if seg["speech_volume_id"] and seg["speech_file_id"]:
-                    if file_identity(path) != (int(seg["speech_volume_id"]), int(seg["speech_file_id"])):
-                        continue
+                path = checked_local_path(Path(seg["speech_path"]))
+                if file_identity(path) != (int(seg["speech_volume_id"]), int(seg["speech_file_id"])):
+                    continue
+            except (OSError, ValueError):
+                continue
+            available.append(seg)
+            if segment_id and seg["id"] != segment_id:
+                continue
+            try:
                 cues = parse_srt(path)
             except (OSError, ValueError):
                 continue
+            reason = "no_match"
             for cue in cues:
                 if needle and needle not in cue["text"].casefold():
                     continue
@@ -826,7 +880,7 @@ class SubtitlePipeline:
                     "platform": seg["platform"],
                     "session_started_at": seg["started_at"],
                 })
-        all_cues.sort(key=lambda c: (c["session_started_at"], c["segment_no"], c["start_ms"]), reverse=(order == "desc"))
+        all_cues.sort(key=lambda c: (c["session_started_at"], c["segment_no"], c["start_ms"], c["segment_id"]), reverse=(order == "desc"))
         total = len(all_cues)
         start_idx = (page - 1) * size
-        return all_cues[start_idx:start_idx + size], total, available
+        return all_cues[start_idx:start_idx + size], total, available, reason

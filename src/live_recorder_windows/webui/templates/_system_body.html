@@ -3,9 +3,10 @@
   <div class="panel-head"><h2 id="health-title">バックエンドと録画基盤</h2>{{ ui.badge("live", "稼働中") }}</div>
   <dl class="kv">
     <div><dt>稼働時間</dt><dd class="num">{{ sys.uptime|hms }}</dd></div>
-    <div><dt>診断総合状態 / コード版</dt><dd class="num">{{ diag.status }} · {{ diag.code_revision or "—" }}</dd></div>
+    <div><dt>診断総合状態 / コード版</dt><dd class="num">{{ {"ok": "正常", "partial": "一部要確認", "unavailable": "確認不能", "target_mismatch": "対象不一致"}.get(diag.status, "未確認") }} · {{ diag.code_revision or "—" }}</dd></div>
+    <div><dt>診断の確認日時</dt><dd class="num">{{ diag.observed_at|dt }}</dd></div>
     <div><dt>保存先</dt><dd>{% if sys.media_ready %}使用可{% else %}{{ ui.badge("warn", "未成立（録画を開始できません）") }}{% endif %}</dd></div>
-    <div><dt>新規録画の開始</dt><dd>{% if sys.scheduler_disabled %}{{ ui.badge("warn", "保守モードで抑止中") }}{% else %}許可{% endif %}</dd></div>
+    <div><dt>新規録画の開始</dt><dd>{% if sys.scheduler_disabled %}{{ ui.badge("warn", "保守モードで抑止中") }}{% elif not sys.media_ready %}{{ ui.badge("warn", "録画先未成立のため保留") }}{% else %}許可{% endif %}</dd></div>
     <div><dt>FFmpeg / ffprobe</dt><dd class="num">{% if sys.tools %}{{ sys.tools.release }}（HTTPS {{ "対応" if sys.tools.https else "非対応" }}）{% else %}{{ ui.badge("error", "確認不能") }} {{ sys.tools_error }}{% endif %}</dd></div>
     <div><dt>Streamlink</dt><dd class="num">{{ sys.streamlink }}</dd></div>
     <div><dt>前回中断した取得</dt><dd class="num">{{ sys.interrupted }} 件（保留として収束済み）</dd></div>

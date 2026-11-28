@@ -456,18 +456,30 @@ def run_capture(
     comment_stop = _LinkedStop(stop, comment_local_stop)
     late_wait = float(settings["comments"]["collection"]["late_receive_wait_seconds"])
     batch_size = int(settings["comments"]["collection"]["queue_batch_size"])
+
+    def collect():
+        def save(events):
+            count = save_comments(engine, identifier, events, batch_size=batch_size)
+            if events:
+                stop.comment_progress = "active"
+            return count
+
+        try:
+            result = collect_comments(save, deadline, comment_stop)
+        except Exception:
+            stop.comment_progress = "failed"
+            raise
+        stop.comment_progress = result
+        return result
+
     try:
         with ThreadPoolExecutor(max_workers=2, thread_name_prefix="capture") as pool:
             recording_future = pool.submit(_recording_loop)
-            collection_future = pool.submit(
-                collect_comments,
-                lambda events: save_comments(engine, identifier, events, batch_size=batch_size),
-                deadline,
-                comment_stop,
-            )
+            collection_future = pool.submit(collect)
             try:
                 last_result, valid_segments, reconnects = recording_future.result()
             finally:
+                stop.recording_complete = True
                 if not collection_future.done():
                     reason = getattr(stop, "end_reason", None)
                     # 映像が無い失敗では遅延待ちでエラー返却を止めない。配信終了時だけ、停止済みでも遅着を待つ。

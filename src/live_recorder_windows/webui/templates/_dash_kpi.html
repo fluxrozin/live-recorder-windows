@@ -1,7 +1,7 @@
 {% import "_ui.html" as ui %}
 <section class="measures" aria-label="録画の測定値" data-rec-count="{{ kpi.recording }}">
-  <div class="measure"><span class="measure-label">録画中</span><span class="measure-value num">{{ kpi.recording }} 件</span></div>
-  <div class="measure"><span class="measure-label">録画時間（合計）</span><span class="measure-value num" data-elapsed-total="{{ rows|selectattr('stopping', 'equalto', False)|selectattr('registered')|map(attribute='started')|map('iso')|join(',') }}">{{ kpi.elapsed|hms }}</span></div>
-  <div class="measure"><span class="measure-label">録画サイズ（合計）</span><span class="measure-value num">{{ kpi.size|size }}</span></div>
-  <div class="measure"><span class="measure-label">受信コメント</span><span class="measure-value num">{{ kpi.comments|num }} 件</span></div>
+  <div class="measure"><span class="measure-label">監視対象</span><span class="measure-value num">{{ kpi.monitored ~ " 件" if kpi.monitored is not none else "停止中" }}</span></div>
+  <div class="measure"><span class="measure-label">配信中</span><span class="measure-value num">{{ kpi.live ~ " 件" if kpi.live is not none else "未確認" }}</span></div>
+  <div class="measure"><span class="measure-label">録画中</span><span class="measure-value num">{{ kpi.recording }} 件</span><span class="sub">未確定サイズ {{ kpi.size|size }}</span></div>
+  <div class="measure"><span class="measure-label">コメント収集中</span><span class="measure-value num">{{ kpi.collecting }} 件</span><span class="sub">稼働中の保存済みコメント {{ kpi.comments|num }} 件</span></div>
 </section>

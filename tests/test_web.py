@@ -33,6 +33,35 @@ def wait_for(check, timeout, message):
     pytest.fail(message)
 
 
+def test_system_diagnosis_runs_off_event_loop_and_reuses_snapshot(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+
+    from live_recorder_windows import web
+
+    calls = []
+    main_thread = threading.get_ident()
+
+    def diagnose(_target):
+        calls.append(1)
+        assert threading.get_ident() != main_thread
+        return {"status": "ok", "observed_at": "2026-01-01T00:00:00+00:00"}, 0
+
+    monkeypatch.setattr(web.maint_svc, "diagnose", diagnose)
+    service = SimpleNamespace(target=object(), app=FastAPI(), settings={"maintenance": {"disk_check_interval_seconds": 60}})
+    ui = web.Web(service)
+
+    async def check():
+        first, second = await asyncio.gather(ui.diagnostic_snapshot(), ui.diagnostic_snapshot())
+        assert first == second
+        assert first["status"] == "ok"
+        assert len(calls) == 1
+
+    asyncio.run(check())
+
+
 def test_existing_revision_0001_database_is_upgraded_once(tmp_path):
     import sqlalchemy as sa
 
@@ -119,6 +148,8 @@ def test_instant_recording_vertical_path_through_http(tmp_path):
             # インスタント録画の開始（同じ要求IDの再送は同じ結果）
             started = client.post("/api/v1/sessions/instant", json=body, headers=headers)
             assert started.status_code == 202
+            assert client.get(f"/api/v1/sessions/instant/{body['request_id']}").json() == started.json()
+            assert client.get("/api/v1/sessions/instant/unknown_request").status_code == 404
             assert client.post("/api/v1/sessions/instant", json=body, headers=headers).json() == started.json()
             session = started.json()["session_id"]
 

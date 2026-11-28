@@ -11,16 +11,23 @@
 {% macro session_badges(row) %}
 <span class="badges">
 {% if row.stopping %}{{ badge("warn", "停止処理中") }}
-{% elif row.registered %}{{ badge("rec", "録画中", True) }}
-{% else %}{{ badge("idle", "開始準備中") }}{% endif %}
-{% if row.stopping %}{{ badge("idle", "コメント収集を終了中") }}{% else %}{{ badge("cmt", "コメント収集中", True) }}{% endif %}
+{% elif row.recording %}{{ badge("rec", "録画中", True) }}
+{% else %}{{ badge("idle", "録画進行を未確認" if row.registered else "開始準備中") }}{% endif %}
+{% if row.stopping %}{{ badge("idle", "コメント収集を終了中") }}
+{% elif row.comment_state == "active" %}{{ badge("cmt", "コメント収集中", True) }}
+{% elif row.comment_state %}{{ badge("warn" if row.comment_state == "failed" else "idle", row.comment_state|cmt) }}
+{% else %}{{ badge("idle", "コメント収集は未確認") }}{% endif %}
 </span>
 {% endmacro %}
 
 {% macro history_badges(row) %}
 <span class="badges">
-{% if row.recording_state == "valid" %}{{ badge("live", "確定済み") }}{% else %}{{ badge("warn", "保留") }}{% endif %}
-{% if row.srt_state == "valid" %}{{ badge("cmt", "SRT生成済み") }}{% elif row.srt_state == "held" %}{{ badge("warn", "SRT保留") }}{% else %}{{ badge("idle", "SRTなし") }}{% endif %}
+{% if row.recording_state == "valid" and (row.gap_count or row.unverified_count) %}{{ badge("warn", "録画の一部を確定") }}
+{% elif row.recording_state == "valid" %}{{ badge("live", "録画あり") }}
+{% elif row.comments %}{{ badge("idle", "録画なし・コメントあり") }}
+{% else %}{{ badge("warn", "録画未確定") }}{% endif %}
+{% if row.gap_count %}{{ badge("warn", "確定欠損あり") }}{% endif %}
+{% if row.uncertain_gap_count %}{{ badge("idle", "末尾などの区間未確認") }}{% endif %}
 </span>
 {% endmacro %}
 

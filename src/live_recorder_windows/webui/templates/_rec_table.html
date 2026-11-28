@@ -1,21 +1,33 @@
 {% import "_ui.html" as ui %}
-{% set params = {"platform": platform, "mode": mode, "account": account|default(""), "state": state|default(""), "date_from": date_from|default(""), "date_to": date_to|default("")} %}
+{% set params = {"platform": platform, "mode": mode, "account": account|default(""), "state": state|default(""), "date_from": date_from|default(""), "date_to": date_to|default(""), "page_size": size} %}
 <section class="panel panel-flush" aria-labelledby="rec-title">
-  <div class="panel-head"><h2 id="rec-title">確定した録画（{{ total|num }}件）</h2></div>
+  <div class="panel-head"><h2 id="rec-title">収束した取得（{{ total|num }}件）</h2></div>
   {% if rows %}
   <div class="table-wrap" tabindex="0" role="region" aria-label="表（横にスクロールできます）">
     <table class="table">
       <caption class="sr-only">録画セッション履歴</caption>
-      <thead><tr><th scope="col">配信者・方式</th><th scope="col">開始</th><th scope="col" class="right">録画時間</th><th scope="col" class="right">サイズ</th><th scope="col" class="right">コメント</th><th scope="col">結果・字幕</th></tr></thead>
+      <thead><tr><th scope="col">配信者・方式</th><th scope="col">取得・配信日時</th><th scope="col" class="right">録画時間</th><th scope="col" class="right">サイズ</th><th scope="col" class="right">コメント</th><th scope="col">取得結果</th><th scope="col">字幕</th></tr></thead>
       <tbody>
         {% for r in rows %}
         <tr data-session="{{ r.id }}">
-          <td><div class="person">{{ ui.avatar(r.account) }}<div><a href="/recordings/{{ r.id }}">{{ r.account }}</a><div class="sub">{{ r.platform|svc }} · {{ r.mode|mode }}{% if r.segment_count and r.segment_count > 1 %} · {{ r.segment_count }}区間{% endif %}</div></div></div></td>
-          <td class="num nowrap">{{ r.started_at|dt }}</td>
+          <td><div class="person">{{ ui.avatar(r.account) }}<div>
+            <a id="recording-{{ r.id }}" href="/recordings/{{ r.id }}?{{ qs(params, page=page) }}">{{ r.account }}</a>
+            <div>{{ r.title or "タイトル未取得" }}</div>
+            <div class="sub">{{ r.platform|svc }} · {{ r.mode|mode }}</div>
+          </div></div></td>
+          <td class="num nowrap">
+            <div>取得 {{ r.started_at|dt }} — {{ r.ended_at|dt }}</div>
+            <div class="sub">配信 {{ r.platform_started_at|dt }} — {{ r.platform_ended_at|dt }}{% if r.ended_unconfirmed and not r.platform_ended_at %}（終了未確認）{% endif %}</div>
+          </td>
           <td class="right num nowrap">{{ r.duration_ms|hms(ms=True) }}</td>
-          <td class="right num nowrap">{{ r.size_bytes|size }}</td>
-          <td class="right num nowrap">{{ r.comments|num }}</td>
-          <td>{{ ui.history_badges(r) }}{% if r.gap_count %} {{ ui.badge("warn", "欠損あり") }}{% endif %}</td>
+          <td class="right num nowrap">{{ r.size_bytes|size }}<div class="sub">{{ (r.file_count or 0)|num }} ファイル</div></td>
+          <td class="right num nowrap">{% if r.comments %}<a href="/comments?session_id={{ r.id }}">{{ r.comments|num }} 件</a>{% else %}0 件{% endif %}<div class="sub">{{ r.comment_state|cmt }}</div></td>
+          <td>{{ ui.history_badges(r) }}</td>
+          <td>
+            <div>コメントSRT {{ (r.srt_states or "未生成").split(",")|sort|map("srt")|join("、") }}</div>
+            <div>音声SRT {{ (r.speech_states or "未生成").split(",")|sort|map("sp")|join("、") }}</div>
+            <div>ASS {{ (r.ass_states or "未生成").split(",")|sort|map("ass")|join("、") }}</div>
+          </td>
         </tr>
         {% endfor %}
       </tbody>

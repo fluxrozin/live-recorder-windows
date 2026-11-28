@@ -221,6 +221,13 @@ class Target:
         if self.dedicated or self.owner_file.exists() or self.config.exists():
             self.check_owner()
             return
+        raw = self.fresh_configuration()
+        self.config.parent.mkdir()
+        self.control.mkdir()
+        write_new(self.owner_file, json_bytes({"project_root": str(self.root)}))
+        write_new(self.config, raw)
+
+    def fresh_configuration(self) -> bytes:
         if self.root != Path(__file__).resolve().parents[2]:
             raise ValueError("配布プロジェクトと通常対象が一致しません")
         if self.control.exists() or self.config.parent.exists():
@@ -230,10 +237,7 @@ class Target:
         data, state, _ = self.directories(defaults)
         if data.exists() or state.exists():
             raise ValueError("新規対象に既存データがあります")
-        self.config.parent.mkdir()
-        self.control.mkdir()
-        write_new(self.owner_file, json_bytes({"project_root": str(self.root)}))
-        write_new(self.config, raw)
+        return raw
 
     def media_ready(self, settings: dict, recording: Path) -> bool:
         paths = settings["paths"]
@@ -434,6 +438,36 @@ def _adopt_legacy_after_stop(target: Target) -> None:
         return
 
 
+def _request_stop(target: Target, instance_id: str) -> None:
+    request = {"instance_id": instance_id}
+    if target.stop_file.exists():
+        if read_json(target.stop_file) != request:
+            raise ValueError("既存の停止要求が対象と一致しません")
+        return
+    try:
+        target.stop_intent_file.unlink(missing_ok=True)
+        write_new(target.stop_intent_file, json_bytes({**request, "intent": "manual_stop"}))
+    except OSError:
+        pass
+    try:
+        write_new(target.stop_file, json_bytes(request))
+    except FileExistsError:
+        if read_json(target.stop_file) != request:
+            raise ValueError("既存の停止要求が対象と一致しません") from None
+
+
+def request_session_stop(target: Target, instance_id: str) -> dict:
+    target.check_owner(allow_pending_restore=True)
+    endpoint = _read_owned_busy_endpoint(target)
+    if (
+        not instance_id or endpoint is None or endpoint["instance_id"] != instance_id
+        or not is_owned_process_alive(endpoint)[0] or read_json(target.endpoint) != endpoint
+    ):
+        raise ValueError("セッション終了時の停止対象を確認できません")
+    _request_stop(target, instance_id)
+    return {"state": "stop_requested", "instance_id": instance_id}
+
+
 def stop(target: Target) -> dict:
     body, endpoint = status(target)
     if body["state"] == "stopped":
@@ -443,16 +477,7 @@ def stop(target: Target) -> dict:
         endpoint = _read_owned_busy_endpoint(target)
     if endpoint is None:
         raise ValueError("停止対象の所有と稼働状態を確認できません")
-    try:
-        target.stop_intent_file.unlink(missing_ok=True)
-        write_new(target.stop_intent_file, json_bytes({"instance_id": endpoint["instance_id"], "intent": "manual_stop"}))
-    except OSError:
-        pass
-    try:
-        write_new(target.stop_file, json_bytes({"instance_id": endpoint["instance_id"]}))
-    except FileExistsError:
-        if read_json(target.stop_file) != {"instance_id": endpoint["instance_id"]}:
-            raise ValueError("既存の停止要求が対象と一致しません") from None
+    _request_stop(target, endpoint["instance_id"])
     settings = endpoint["settings"]
     duration = settings["runtime"]["shutdown_timeout_seconds"] + settings["tray"]["advanced"]["shutdown_reply_grace_seconds"]
     deadline = time.monotonic() + duration
@@ -479,6 +504,12 @@ def bound_socket(port: int) -> socket.socket:
 
 
 def effective_config(target: Target) -> dict:
+    if not target.dedicated and not target.config.exists() and not target.owner_file.exists():
+        target.fresh_configuration()
+        return {
+            "state": "uninitialized", "project_root": str(target.root), "instance_id": None,
+            "revision": None, "saved": None, "effective": None, "pending_restart": None,
+        }
     raw, saved = target.load()
     current, endpoint = status(target)
     effective = endpoint["settings"] if endpoint else (saved if current["state"] == "stopped" else None)

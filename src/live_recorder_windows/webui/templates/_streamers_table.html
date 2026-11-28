@@ -12,17 +12,16 @@
   </div>
   {% if rows %}
   <div class="table-wrap" tabindex="0" role="region" aria-label="表（横にスクロールできます）">
-    <table class="table" id="streamers-table" data-order-rev="{{ order_revision }}" data-can-reorder="{{ 'true' if can_reorder else 'false' }}">
+    <table class="table priority-table streamer-priority-table" id="streamers-table" data-order-rev="{{ order_revision }}" data-can-reorder="{{ 'true' if can_reorder else 'false' }}">
       <caption class="sr-only">登録済み配信者の監視・自動録画設定と稼働状態</caption>
       <thead>
         <tr>
           {% if can_reorder %}<th scope="col" class="col-handle"><span class="sr-only">並べ替え</span></th>{% endif %}
-          <th scope="col">配信者</th>
-          <th scope="col">配信・稼働状態</th>
-          <th scope="col">監視</th>
-          <th scope="col">自動録画</th>
-          <th scope="col">最終確認 / 録画</th>
+          <th scope="col" class="col-account">配信者</th>
+          <th scope="col" class="col-state">配信・稼働状態</th>
+          <th scope="col" class="col-settings">設定</th>
           <th scope="col" class="right">操作</th>
+          <th scope="col">最終確認 / 録画</th>
         </tr>
       </thead>
       <tbody id="streamers-tbody">
@@ -49,29 +48,28 @@
               {% elif r.monitor_state == "DISABLED" %}{{ ui.badge("idle", "監視OFF") }}
               {% elif r.monitor_state == "ERROR" %}{{ ui.badge("error", "エラー") }}
               {% else %}{{ ui.badge("warn", "状態不明") }}{% endif %}
-              {% if r.recording_active %}
-                {{ ui.badge("warn" if r.recording_stopping else "rec", "停止処理中" if r.recording_stopping else "録画中", not r.recording_stopping) }}
-                {{ ui.badge("cmt", "コメント収集中", not r.recording_stopping) }}
-              {% endif %}
+              {% if r.active_session %}{{ ui.session_badges(r.active_session) }}{% endif %}
             </span>
           </td>
           <td>
-            <label class="toggle">
-              <input type="checkbox" data-toggle-mon="{{ r.id }}"{{ ' checked' if r.monitoring_enabled }} aria-label="{{ r.display_name }} の監視">
-              <span class="track" aria-hidden="true"></span>
-              <span>{{ "ON" if r.monitoring_enabled else "OFF" }}</span>
-            </label>
-          </td>
-          <td>
-            <label class="toggle">
-              <input type="checkbox" data-toggle-rec="{{ r.id }}"{{ ' checked' if r.recording_enabled }}{{ ' disabled' if not r.monitoring_enabled }} aria-label="{{ r.display_name }} の自動録画（コメント収集含む）">
-              <span class="track" aria-hidden="true"></span>
-              <span>{{ "ON" if r.recording_enabled else "OFF" }}</span>
-            </label>
-          </td>
-          <td class="num">
-            <div>確認：{{ r.last_checked_at|dt }}</div>
-            <div class="sub">録画：{{ r.last_recorded_at|dt }}</div>
+            <div class="streamer-settings">
+              <div class="streamer-setting">
+                <span class="muted">監視</span>
+                <label class="toggle">
+                  <input type="checkbox" data-toggle-mon="{{ r.id }}"{{ ' checked' if r.monitoring_enabled }} aria-label="{{ r.display_name }} の監視">
+                  <span class="track" aria-hidden="true"></span>
+                  <span>{{ "ON" if r.monitoring_enabled else "OFF" }}</span>
+                </label>
+              </div>
+              <div class="streamer-setting">
+                <span class="muted">自動録画</span>
+                <label class="toggle">
+                  <input type="checkbox" data-toggle-rec="{{ r.id }}"{{ ' checked' if r.recording_enabled }}{{ ' disabled' if not r.monitoring_enabled }} aria-label="{{ r.display_name }} の自動録画（コメント収集含む）">
+                  <span class="track" aria-hidden="true"></span>
+                  <span>{{ "ON" if r.recording_enabled else "OFF" }}</span>
+                </label>
+              </div>
+            </div>
           </td>
           <td class="right nowrap">
             <span class="actions actions-end">
@@ -79,6 +77,10 @@
               <button type="button" class="btn btn-sm" data-edit-streamer="{{ r.id }}">編集</button>
               <button type="button" class="btn btn-sm btn-danger" data-del-streamer="{{ r.id }}" data-del-name="{{ r.display_name }}">削除</button>
             </span>
+          </td>
+          <td class="num">
+            <div>確認：{{ r.last_checked_at|dt }}</div>
+            <div class="sub">録画：{{ r.last_recorded_at|dt }}</div>
           </td>
         </tr>
         {% endfor %}

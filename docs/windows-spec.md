@@ -527,7 +527,7 @@ CLI共通オプション `live-recorder --project-root <絶対パス> <command>`
 
 `status --json` の最小固定項目・状態は要求§15.2.1を正とする。Pythonの共通ライフサイクルが所有・対象・実効設定・停止意図・再試行可否を決める。Qtは結果表示、利用者操作、短いCLI起動、ヘルス読取、HKCU Run登録、有限再試行のスケジュールだけを担い、Pythonの判断を再実装しない。自動試行直前にも再試行可否を確認し、Python側の既存排他内で安全条件を再確認する。自動再試行と明示起動を区別できる最小のCLI引数等を使用し、正常停止と競合しても自動起動しない。
 
-`config show --effective --json` はUTF-8単一JSONをstdout、ログをstderrに返す読み取り専用CLIとする。最小契約は `state`（statusと同じ）、`project_root`（正規化済み絶対パス）、`instance_id`（確認済み稼働時のみ、他はnull）、`revision`（保存版）、`saved`（非秘密の保存値）、`effective`（稼働時の確認済み実効値、停止時は次回値、確認不能ならnull）、`pending_restart`（完全キーの配列、確認不能ならnull）。saved/effectiveはTOMLの階層構造を使用し、少なくとも `tray.restart_delays_seconds`、`tray.advanced` の4期限／周期値、`runtime.shutdown_timeout_seconds` を含める。秘密実値は含めない。稼働中の値は既存の所有確認済みruntime情報／読取経路を利用して供給し、保存値で代用しない。停止確認済み以外で実効値不明・対象不一致・読取失敗は非0、Qtは通常操作不可として再読取する。限定復旧入口の読取検査・安全確認済みの限定保守は要求§15.4に従う。初回のみ固定の有限ブートストラップ期限を使用する。真正な未初期化の通常対象は限定復旧検査で判別し、通常 `start` で初回生成する（要求§15.4）。読取CLIは運用TOMLを生成しない。追加専用IPC・設定ファイルは不要。
+`config show --effective --json` はUTF-8単一JSONをstdout、ログをstderrに返す読み取り専用CLIとする。最小契約は `state`（statusと同じ）、`project_root`（正規化済み絶対パス）、`instance_id`（確認済み稼働時のみ、他はnull）、`revision`（保存版）、`saved`（非秘密の保存値）、`effective`（稼働時の確認済み実効値、停止時は次回値、確認不能ならnull）、`pending_restart`（完全キーの配列、確認不能ならnull）。saved/effectiveはTOMLの階層構造を使用し、少なくとも `tray.restart_delays_seconds`、`tray.advanced` の4期限／周期値、`runtime.shutdown_timeout_seconds` を含める。秘密実値は含めない。稼働中の値は既存の所有確認済みruntime情報／読取経路を利用して供給し、保存値で代用しない。停止確認済み以外で実効値不明・対象不一致・読取失敗は非0、Qtは通常操作不可として再読取する。限定復旧入口の読取検査・安全確認済みの限定保守は要求§15.4に従う。初回のみ固定の有限ブートストラップ期限を使用する。真正な未初期化の通常対象に限り、共通の初期化前判定を通した `state: "uninitialized"` を終了コード0で返す。revision・saved・effective・pending_restartはnull。通常 `start` で初回生成する（要求§15.4）。読取CLIは運用TOMLを生成しない。追加専用IPC・設定ファイルは不要。
 
 <a id="d-17-1"></a>
 

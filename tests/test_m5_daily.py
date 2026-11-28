@@ -145,6 +145,10 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
         sp_fail = service.subtitles.run_speech_for_segment(sid)
         assert sp_fail["speech_state"] == "failed"
         assert speech_srt_path.is_file()
+        service.subtitles.request_ass_regen(sid)
+        assert service.subtitles.run_ass_for_segment(sid) == {
+            "segment_id": sid, "ass_state": "failed", "preserved_last_good": True,
+        }
 
         # Test all 8 screens + subviews + APIs via TestClient
         client = TestClient(service.app, base_url=f"http://127.0.0.1:{settings['server']['web_port']}")

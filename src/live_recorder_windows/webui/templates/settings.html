@@ -126,6 +126,7 @@
     </section>
     {% endfor %}
     <div class="savebar">
+      <div class="sub" id="settings-version" data-region="settings-version" data-src="/api/v1/settings" data-on="settings" role="status"></div>
       <span class="save-state" id="save-state" role="status"><span class="dirty-dot" id="dirty-dot" hidden></span><span id="save-text">変更なし</span></span>
       <div class="actions"><button type="button" class="btn" id="discard" disabled>変更を破棄</button><button type="button" class="btn btn-primary" id="save" disabled>設定を保存</button></div>
     </div>
@@ -136,7 +137,8 @@
 <dialog id="retention-confirm-dialog" aria-labelledby="rc-title">
   <form class="dialog-body" id="retention-confirm-form" method="dialog">
     <h2 id="rc-title">自動削除の範囲拡大を確認してください</h2>
-    <p>自動削除の有効化または保存期限の短縮により、期限を過ぎたアーカイブ（確定動画・3種字幕・コメント・履歴）が一括削除される範囲が拡大します。過去のSQLiteバックアップは自動削除されません。このまま保存しますか？</p>
+    <p>変更した保存期限、保存容量上限、最低空き容量により、アーカイブ（確定動画・3種字幕・コメント・履歴）の自動削除対象が広がります。このまま保存しますか？</p>
+    <ul id="retention-changes"></ul>
     <div class="dialog-foot">
       <button type="button" class="btn" data-close data-default-focus>キャンセル</button>
       <button type="submit" class="btn btn-danger-solid" id="rc-submit">理解して保存する</button>

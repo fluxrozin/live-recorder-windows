@@ -5,12 +5,17 @@ from __future__ import annotations
 import logging
 import re
 import traceback
+from collections.abc import Iterator
+from datetime import UTC, datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from .files import checked_local_path
 
-LOG_LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[^\s]*)\s+(DEBUG|INFO|WARNING|ERROR|CRITICAL)\s+\[([^\]]+)\]\s*(.*)$")
+LOG_LINE_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[^\s]*)\s+(DEBUG|INFO|WARNING|ERROR|CRITICAL)\s+\[([^\]]+)\]\s*(.*)$",
+    re.IGNORECASE,
+)
 AUTH_HEADER_RE = re.compile(r"(?i)(authorization\s*:\s*(?:bearer|basic)\s+)\S+")
 QUERY_SECRET_RE = re.compile(r"(?i)([?&](?:token|sig|signature|api[_-]?key|access[_-]?token|expires)=)[^&\s]+")
 SECRET_REDACT_RE = re.compile(
@@ -85,59 +90,113 @@ def redact_diagnostic(text: str) -> str:
     return redact(masked)
 
 
-def read_logs(
-    state_dir: Path, *, level: str = "", query: str = "", date_from: str = "", date_to: str = "",
-    date_from_utc: str | None = None, date_to_utc: str | None = None,
-    page: int = 1, size: int = 50, max_scan_lines: int = 4000,
-) -> tuple[list[dict], int, list[str]]:
-    from datetime import UTC, datetime
+def _reverse_log_lines(path: Path) -> Iterator[tuple[int, str]]:
+    """Read the newest physical lines without reading the whole log file."""
+    with path.open("rb") as stream:
+        offset = stream.seek(0, 2)
+        remainder = b""
+        at_end = True
+        while offset:
+            size = min(offset, 65536)
+            offset -= size
+            stream.seek(offset)
+            data = stream.read(size) + remainder
+            remainder, *lines = data.split(b"\n")
+            end = offset + len(data)
+            for line in reversed(lines):
+                start = end - len(line)
+                end = start - 1
+                if at_end and not line:
+                    at_end = False
+                    continue
+                at_end = False
+                yield start, line.removesuffix(b"\r").decode("utf-8", errors="replace")
+        if remainder:
+            yield 0, remainder.removesuffix(b"\r").decode("utf-8", errors="replace")
 
+
+def read_logs(
+    state_dir: Path, *, level: str = "", query: str = "", source: str = "",
+    date_from: str = "", date_to: str = "", date_from_utc: str | None = None,
+    date_to_utc: str | None = None, page: int = 1, size: int = 50,
+    max_scan_lines: int = 4000,
+) -> tuple[list[dict], int, list[str], dict]:
     log_dir = checked_local_path(state_dir / "logs")
-    if not log_dir.is_dir():
-        return [], 0, []
-    files = sorted([p for p in log_dir.iterdir() if p.is_file() and p.name.startswith("app.log")], key=lambda p: p.stat().st_mtime, reverse=True)
+    files: list[Path] = []
     entries: list[dict] = []
+    processed: list[str] = []
+    unavailable: list[str] = []
+    report: dict = {"limited": False, "unavailable": unavailable, "oldest": "", "newest": ""}
+    try:
+        files = sorted(
+            (p for p in log_dir.iterdir() if re.fullmatch(r"app\.log(?:\.\d+)?", p.name)),
+            key=lambda item: int(item.suffix[1:]) if item.suffix[1:].isdigit() else 0,
+        )
+    except FileNotFoundError:
+        return [], 0, [], report
+    except OSError:
+        unavailable.append("ログフォルダー")
+        return [], 0, [], report
+
     needle = query.strip().casefold()
-    level_upper = level.upper() if level.upper() in LEVELS else ""
+    source_needle = source.strip().casefold()
     from_dt = datetime.fromisoformat(date_from_utc) if date_from_utc else None
     to_dt = datetime.fromisoformat(date_to_utc) if date_to_utc else None
     scanned = 0
+    oldest = newest = None
     for file in files:
+        continuation: list[str] = []
         try:
-            lines = file.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            continue
-        for raw in reversed(lines):
-            scanned += 1
-            if scanned > max_scan_lines:
-                break
-            safe = redact(raw)
-            match = LOG_LINE_RE.match(safe)
-            if match:
-                ts, lvl, source, msg = match.groups()
-            else:
-                ts, lvl, source, msg = "", "INFO", file.name, safe
-            if level_upper and lvl != level_upper:
-                continue
-            if (from_dt or to_dt) and ts:
+            file_id = file.stat().st_ino or file.name
+            for position, raw in _reverse_log_lines(file):
+                if scanned == max_scan_lines:
+                    report["limited"] = True
+                    break
+                scanned += 1
+                match = LOG_LINE_RE.match(raw)
+                if match is None:
+                    continuation.append(raw)
+                    continue
+                timestamp, record_level, record_source, first_line = match.groups()
+                record_level = record_level.upper()
+                raw_body = "\n".join([first_line, *reversed(continuation)])
+                continuation.clear()
                 try:
-                    ts_dt = datetime.fromisoformat(ts).astimezone(UTC)
-                    if from_dt and ts_dt < from_dt:
-                        continue
-                    if to_dt and ts_dt >= to_dt:
-                        continue
+                    record_time = datetime.fromisoformat(timestamp).astimezone(UTC)
                 except ValueError:
-                    pass
-            else:
-                if date_from and ts and ts[:10] < date_from:
                     continue
-                if date_to and ts and ts[:10] > date_to:
+                if oldest is None or record_time < oldest:
+                    oldest, report["oldest"] = record_time, timestamp
+                if newest is None or record_time > newest:
+                    newest, report["newest"] = record_time, timestamp
+                message = redact(raw_body)
+                safe_source = redact(record_source)
+                if level and record_level != level.upper():
                     continue
-            if needle and needle not in safe.casefold():
-                continue
-            entries.append({"timestamp": ts, "level": lvl, "source": source, "message": msg, "file": file.name})
-        if scanned > max_scan_lines:
+                if source_needle and source_needle not in safe_source.casefold():
+                    continue
+                if from_dt and record_time < from_dt or to_dt and record_time >= to_dt:
+                    continue
+                if not from_dt and date_from and timestamp[:10] < date_from:
+                    continue
+                if not to_dt and date_to and timestamp[:10] > date_to:
+                    continue
+                searchable = f"{timestamp} {record_level} {safe_source} {message}"
+                if needle and needle not in searchable.casefold():
+                    continue
+                entries.append({
+                    "timestamp": timestamp, "level": record_level, "source": safe_source,
+                    "message": message, "summary": message.split("\n", 1)[0],
+                    "file": file.name, "position": f"{file_id}-{position}", "sort_time": record_time,
+                })
+            if continuation and not report["limited"]:
+                report["unparsed"] = True
+            processed.append(file.name)
+        except OSError:
+            unavailable.append(file.name)
+        if report["limited"]:
             break
+    entries.sort(key=lambda entry: entry["sort_time"], reverse=True)
     total = len(entries)
     start = (page - 1) * size
-    return entries[start:start + size], total, [f.name for f in files]
+    return entries[start:start + size], total, processed, report

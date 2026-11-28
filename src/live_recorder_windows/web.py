@@ -31,10 +31,10 @@ from . import maintenance as maint_svc
 from . import settings_meta as meta
 from . import streamers as streamer_svc
 from .configuration import CHOICES, configured_path, normalize_operating_config, read_toml, validate
-from .database import broadcasts, comments, sessions
+from .database import broadcasts, comments, segments, sessions, streamers
 from .logs import LEVELS as LOG_LEVELS
 from .logs import read_logs
-from .recorder import MODE_LABEL, SERVICE_LABEL, Rejected
+from .recorder import MODE_LABEL, REQUEST_ID, SERVICE_LABEL, Rejected
 from .secrets_env import ALL_LABELS, LABELS, SPEECH_LABELS
 from .streamers import StreamerError
 
@@ -72,6 +72,12 @@ class Web:
     def __init__(self, service):
         self.service = service
         self._config_lock = threading.Lock()
+        self._diagnostic_lock = asyncio.Lock()
+        self._diagnostic_snapshot = None
+        self._diagnostic_expires = 0.0
+        self._dashboard_diagnostics_lock = asyncio.Lock()
+        self._dashboard_diagnostics_cache = None
+        self._dashboard_diagnostics_expires = 0.0
         self.asset_v = asset_version()
         self.env = Environment(loader=FileSystemLoader(ROOT / "templates"), autoescape=select_autoescape(["html"]), trim_blocks=True, lstrip_blocks=True)
         self.env.filters.update(
@@ -110,6 +116,7 @@ class Web:
         }.items():
             app.add_api_route(path, handler, methods=["GET"], response_class=HTMLResponse if not path.startswith("/api") else JSONResponse)
         app.add_api_route("/api/v1/sessions/instant", self.api_instant, methods=["POST"], status_code=202)
+        app.add_api_route("/api/v1/sessions/instant/{request_id}", self.api_instant_result, methods=["GET"])
         app.add_api_route("/api/v1/sessions/{session_id}/stop", self.api_stop, methods=["POST"], status_code=202)
         app.add_api_route("/api/v1/sessions/{session_id}", self.api_session_delete, methods=["DELETE"])
         app.add_api_route("/api/v1/storage/reconcile", self.api_reconcile_start, methods=["POST"], status_code=202)
@@ -176,7 +183,7 @@ class Web:
             nav=NAV, active=active, title=title, group=group, font=s["web"]["display_font"], csrf=self.service.csrf, v=self.asset_v,
             slow=s["web"]["refresh_slow_ms"],
             reconnect=s["web"]["sse"]["reconnect_interval_ms"], timeout=s["web"]["sse"]["heartbeat_timeout_seconds"],
-            rec_count=len(self.recorder.active), observed=self.dt(datetime.now(UTC), "%H:%M:%S"), port=s["server"]["web_port"],
+            rec_count=sum(row["recording"] for row in self.recorder.active_rows()), observed=self.dt(datetime.now(UTC), "%H:%M:%S"), port=s["server"]["web_port"],
             app_version=__version__,
             **extra,
         )
@@ -190,18 +197,30 @@ class Web:
         return {"managed": managed, "limit": limit, "percent": percent, "free": totals["free_bytes"],
                 "min_free": self.settings["storage"]["min_free_gib"], "totals": totals}
 
-    def dashboard_model(self):
+    def dashboard_activity(self):
         rows = self.recorder.active_rows()
         now = datetime.now(UTC)
         for row in rows:
             row["elapsed"] = (now - row["started"]).total_seconds()
         sizes = [row["size_bytes"] for row in rows if row["size_bytes"] is not None]
-        recording = [row for row in rows if row["registered"] and not row["stopping"]]
+        recording = [row for row in rows if row["recording"]]
+        with self.service.engine.connect() as connection:
+            registered = connection.execute(sa.select(streamers.c.platform, streamers.c.normalized_id, streamers.c.monitor_state)
+                .where(streamers.c.registered.is_(True), streamers.c.archived_at.is_(None), streamers.c.monitoring_enabled.is_(True))).all()
+        live = {(r.platform, r.normalized_id) for r in registered if r.monitor_state == "LIVE"}
+        live.update((r["platform"], r["account"]) for r in rows if r["broadcast_id"] is not None and not r["broadcast_ended"])
+        monitored = None if self.settings["runtime"]["disable_scheduler"] else len(registered)
+        live_count = len(live) if live or (monitored and all(r.monitor_state in {"LIVE", "OFFLINE"} for r in registered)) else None
         kpi = {"recording": len(recording), "elapsed": sum(row["elapsed"] for row in recording),
-               "size": sum(sizes) if sizes else None, "comments": sum(row["comments"] for row in rows)}
+               "size": sum(sizes) if sizes else None, "comments": sum(row["comments"] for row in rows),
+               "monitored": monitored, "live": live_count,
+               "collecting": sum(row["comment_state"] == "active" and not row["stopping"] for row in rows)}
+        return {"rows": rows, "kpi": kpi}
+
+    def dashboard_model(self):
         history, _ = self.recorder.history(1, 5, None, None)
         available, reason = self.recorder.availability()
-        return {"rows": rows, "kpi": kpi, "history": history, "capacity": self.capacity(),
+        return {**self.dashboard_activity(), "history": history, "capacity": self.capacity(),
                 "available": available, "reason": reason, "failures": list(self.recorder.failures)[:3],
                 "system": self.system_model()}
 
@@ -260,13 +279,87 @@ class Web:
         return start_utc, end_utc
 
     # ------------------------------------------------------------ ページ
+    def _dashboard_diagnostics(self):
+        now = datetime.now(UTC)
+        with self.service.engine.connect() as connection:
+            assets = connection.execute(sa.select(
+                broadcasts.c.platform, broadcasts.c.account, segments.c.path, segments.c.size_bytes,
+                segments.c.srt_path, segments.c.speech_path, segments.c.ass_path,
+            ).select_from(segments.join(sessions).join(broadcasts)).where(segments.c.state == "valid")).all()
+        totals: dict[tuple[str, str], int] = {}
+        seen = set()
+        unknown = 0
+        for row in assets:
+            key = (row.platform, row.account)
+            for raw_path, recorded_size in ((row.path, row.size_bytes), (row.srt_path, None), (row.speech_path, None), (row.ass_path, None)):
+                if not raw_path:
+                    continue
+                normalized = os.path.normcase(os.path.normpath(raw_path))
+                if normalized in seen:
+                    continue
+                seen.add(normalized)
+                try:
+                    size = recorded_size if recorded_size is not None else Path(raw_path).stat().st_size
+                except OSError:
+                    unknown += 1
+                    continue
+                totals[key] = totals.get(key, 0) + size
+        ordered = sorted(totals.items(), key=lambda item: (-item[1], item[0]))
+        today = now.astimezone(self.zone()).date()
+        since, until = self._date_range_utc(today.isoformat(), today.isoformat())
+        with self.service.engine.connect() as connection:
+            today_records = connection.scalar(sa.select(sa.func.count()).select_from(sessions).where(
+                sessions.c.started_at >= since, sessions.c.started_at < until, sessions.c.recording_state == "valid",
+            ))
+            today_comments = connection.scalar(sa.select(sa.func.count()).select_from(comments).where(
+                comments.c.received_at >= since, comments.c.received_at < until,
+            ))
+        _, state_dir, _ = self.service.target.directories(self.settings)
+        entries, _, _, report = read_logs(state_dir, size=4000, date_from_utc=(now - timedelta(days=30)).isoformat(), date_to_utc=now.isoformat())
+        periods = {}
+        for days in (1, 7, 30):
+            start = now - timedelta(days=days)
+            levels = [entry["level"] for entry in entries if entry["sort_time"] >= start]
+            periods[days] = {
+                "warnings": levels.count("WARNING"), "errors": levels.count("ERROR") + levels.count("CRITICAL"),
+                "incomplete": bool(report["unavailable"] or not report["oldest"] or datetime.fromisoformat(report["oldest"]) > start),
+                "start": start.astimezone(self.zone()).date().isoformat(), "end": today.isoformat(),
+            }
+        return {"top": ordered[:5], "other": sum(value for _, value in ordered[5:]), "total": sum(totals.values()),
+                "unknown": unknown, "checked_at": now, "recording_root": str(self.recorder.recording),
+                "today_records": today_records, "today_comments": today_comments, "periods": periods, "oldest": report["oldest"]}
+
+    async def dashboard_diagnostics(self):
+        async with self._dashboard_diagnostics_lock:
+            if self._dashboard_diagnostics_cache is None or time.monotonic() >= self._dashboard_diagnostics_expires:
+                self._dashboard_diagnostics_cache = await asyncio.to_thread(self._dashboard_diagnostics)
+                self._dashboard_diagnostics_expires = time.monotonic() + self.settings["maintenance"]["disk_check_interval_seconds"]
+            return self._dashboard_diagnostics_cache
+
+    @staticmethod
+    def _dashboard_period(request: Request):
+        return {"7": 7, "30": 30}.get(request.query_params.get("days"), 1)
+
     async def dashboard(self, request: Request):
-        return self.render("dashboard.html", **self.frame("dash", "ダッシュボード"), **self.dashboard_model())
+        return self.render("dashboard.html", **self.frame("dash", "ダッシュボード"), **self.dashboard_model(),
+                           summary=await self.dashboard_diagnostics(), days=self._dashboard_period(request))
 
     async def partial(self, region: str, request: Request):
-        if region not in {"kpi", "sessions", "side", "history"}:
+        if region not in {"head", "kpi", "sessions", "side", "history"}:
             return self.error_page(404, "領域が見つかりません")
-        return self.render(f"_dash_{region}.html", **self.dashboard_model())
+        if region == "head":
+            available, reason = self.recorder.availability()
+            return self.render("_dash_head.html", available=available, reason=reason)
+        if region == "side":
+            return self.render("_dash_side.html", capacity=self.capacity(), system=self.system_model(),
+                               summary=await self.dashboard_diagnostics(), days=self._dashboard_period(request))
+        if region == "history":
+            history, _ = self.recorder.history(1, 5, None, None)
+            return self.render("_dash_history.html", history=history)
+        if region == "sessions":
+            return self.render("_dash_sessions.html", **self.dashboard_activity(),
+                               system=self.system_model(), failures=list(self.recorder.failures)[:3])
+        return self.render("_dash_kpi.html", **self.dashboard_activity())
 
     # ------------------------------------------------------------ 配信者一覧
     def streamers_model(self, request: Request):
@@ -284,7 +377,8 @@ class Web:
         active_map = {(r["platform"], r["account"]): r for r in self.recorder.active_rows()}
         for row in rows:
             act = active_map.get((row["platform"], row["normalized_id"]))
-            row["recording_active"] = bool(act)
+            row["active_session"] = act
+            row["recording_active"] = bool(act and act["recording"])
             row["recording_stopping"] = bool(act and act["stopping"])
             row["active_session_id"] = act["id"] if act else None
         filtered = bool(platform or monitoring or query)
@@ -310,57 +404,62 @@ class Web:
             raise Rejected(422, "絞り込み条件が不正です")
         return page, size, platform, mode
 
-    async def recordings(self, request: Request):
+    def _history_filters(self, request: Request) -> dict:
         page, size, platform, mode = self.list_query(request)
         params = request.query_params
-        account = (params.get("account") or "").strip()[:100]
         state = params.get("state") or ""
         if state not in ("", "valid", "held"):
             raise Rejected(422, "状態の絞り込みが不正です")
-        date_from = self._date_param(params.get("date_from"))
-        date_to = self._date_param(params.get("date_to"))
-        from_utc, to_utc = self._date_range_utc(date_from, date_to)
+        return {
+            "page": page, "page_size": size, "platform": platform or "", "mode": mode or "",
+            "account": (params.get("account") or "").strip()[:100], "state": state,
+            "date_from": self._date_param(params.get("date_from")),
+            "date_to": self._date_param(params.get("date_to")),
+        }
+
+    def _recordings_model(self, request: Request) -> dict:
+        filters = self._history_filters(request)
+        from_utc, to_utc = self._date_range_utc(filters["date_from"], filters["date_to"])
+        page, size = filters["page"], filters["page_size"]
         rows, total = self.recorder.history(
-            page, size, platform, mode, account=account or None, state=state or None,
-            date_from=date_from or None, date_to=date_to or None,
+            page, size, filters["platform"] or None, filters["mode"] or None,
+            account=filters["account"] or None, state=filters["state"] or None,
             date_from_utc=from_utc, date_to_utc=to_utc,
         )
+        return {
+            **filters, "size": size, "rows": rows, "total": total,
+            "pages": max(1, math.ceil(total / size)),
+        }
+
+    async def recordings(self, request: Request):
         return self.render(
             "recordings.html", **self.frame("film", "録画履歴"),
-            rows=rows, total=total, page=page, size=size, platform=platform or "", mode=mode or "",
-            account=account, state=state, date_from=date_from, date_to=date_to,
-            pages=max(1, math.ceil(total / size)), running=self.recorder.active_rows(),
+            running=self.recorder.active_rows(), **self._recordings_model(request),
         )
 
     async def partial_recordings(self, request: Request):
-        page, size, platform, mode = self.list_query(request)
-        params = request.query_params
-        account = (params.get("account") or "").strip()[:100]
-        state = params.get("state") or ""
-        date_from = self._date_param(params.get("date_from"))
-        date_to = self._date_param(params.get("date_to"))
-        from_utc, to_utc = self._date_range_utc(date_from, date_to)
-        rows, total = self.recorder.history(
-            page, size, platform, mode, account=account or None, state=state or None,
-            date_from=date_from or None, date_to=date_to or None,
-            date_from_utc=from_utc, date_to_utc=to_utc,
-        )
-        return self.render(
-            "_rec_table.html", rows=rows, total=total, page=page, size=size,
-            platform=platform or "", mode=mode or "", account=account, state=state,
-            date_from=date_from, date_to=date_to, pages=max(1, math.ceil(total / size)),
-        )
+        return self.render("_rec_table.html", **self._recordings_model(request))
 
     async def recording_detail(self, session_id: str, request: Request):
         detail = self.recorder.detail(session_id) if SESSION_ID.fullmatch(session_id) else None
         if detail is None:
             return self.error_page(404, "対象のセッションが見つかりません")
-        return self.render("recording_detail.html", **self.frame("film", "録画セッション"), s=detail)
+        detail["archive"] = await asyncio.to_thread(maint_svc.archive_delete_status, self.service.target.control, detail)
+        history_filters = self._history_filters(request) if "page" in request.query_params else None
+        return self.render(
+            "recording_detail.html", **self.frame("film", "録画セッション"),
+            s=detail, history_filters=history_filters,
+        )
 
     async def partial_recording_detail(self, session_id: str, request: Request):
         detail = self.recorder.detail(session_id) if SESSION_ID.fullmatch(session_id) else None
         if detail is None:
+            if SESSION_ID.fullmatch(session_id):
+                phase = await asyncio.to_thread(maint_svc.archive_delete_phase, self.service.target.control, session_id)
+                if phase in {"started", "completed"}:
+                    return self.render("_recording_removed.html", completed=phase == "completed")
             raise Rejected(404, "対象のセッションが見つかりません")
+        detail["archive"] = await asyncio.to_thread(maint_svc.archive_delete_status, self.service.target.control, detail)
         return self.render("_recording_detail_body.html", s=detail)
 
     # ------------------------------------------------------------ コメント
@@ -382,7 +481,17 @@ class Web:
         order = params.get("order") or ("asc" if mode == "session" else "desc")
         if order not in {"asc", "desc"}:
             raise Rejected(422, "並び順が不正です")
+        if session_id and not SESSION_ID.fullmatch(session_id):
+            return None
         engine = self.service.engine
+        ts_expr = sa.func.coalesce(comments.c.posted_at, comments.c.received_at)
+        from_utc, to_utc = self._date_range_utc(date_from, date_to)
+        date_conditions = []
+        if from_utc:
+            date_conditions.append(ts_expr >= from_utc)
+        if to_utc:
+            date_conditions.append(ts_expr < to_utc)
+        ord_cols = (ts_expr.asc(), comments.c.id.asc()) if order == "asc" else (ts_expr.desc(), comments.c.id.desc())
 
         def _esc(val: str) -> str:
             return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -409,12 +518,13 @@ class Web:
                         comments.c.author_name.like(pat, escape="\\"),
                     )
                     base, cnt = base.where(cond), cnt.where(cond)
-                total = connection.scalar(cnt) or 0
-                order_col = comments.c.id.asc() if order == "asc" else comments.c.id.desc()
-                rows = connection.execute(base.order_by(order_col).limit(size).offset((page - 1) * size)).all()
+                total = connection.scalar(cnt.where(*date_conditions)) or 0
+                rows = connection.execute(
+                    base.where(*date_conditions).order_by(*ord_cols).limit(size).offset((page - 1) * size)
+                ).all()
                 return {
                     "mode": "session", "rows": rows, "total": total, "info": info, "session_id": session_id,
-                    "q": q, "author": author_q, "platform": "", "account": "", "date_from": "", "date_to": "",
+                    "q": q, "author": author_q, "platform": "", "account": "", "date_from": date_from, "date_to": date_to,
                     "order": order, "page": page, "size": size, "pages": max(1, math.ceil(total / size)),
                 }
 
@@ -422,7 +532,8 @@ class Web:
                 base = sa.select(
                     comments.c.id, comments.c.session_id, comments.c.posted_at, comments.c.received_at,
                     comments.c.author, comments.c.author_id, comments.c.author_name, comments.c.is_anonymous,
-                    comments.c.anonymous_number, comments.c.body, broadcasts.c.platform, broadcasts.c.account,
+                    comments.c.anonymous_number, comments.c.body, comments.c.recording_offset_ms,
+                    broadcasts.c.platform, broadcasts.c.account,
                 ).select_from(
                     comments.join(sessions, comments.c.session_id == sessions.c.id)
                     .join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
@@ -445,18 +556,12 @@ class Web:
                     conds.append(broadcasts.c.platform == platform)
                 if account:
                     conds.append(broadcasts.c.account.like(f"%{_esc(account)}%", escape="\\"))
-                if session_id and SESSION_ID.fullmatch(session_id):
+                if session_id:
                     conds.append(comments.c.session_id == session_id)
-                from_utc, to_utc = self._date_range_utc(date_from, date_to)
-                if from_utc:
-                    conds.append(sa.func.coalesce(comments.c.posted_at, comments.c.received_at) >= from_utc)
-                if to_utc:
-                    conds.append(sa.func.coalesce(comments.c.posted_at, comments.c.received_at) < to_utc)
+                conds.extend(date_conditions)
                 for cond in conds:
                     base, cnt = base.where(cond), cnt.where(cond)
                 total = connection.scalar(cnt) or 0
-                ts_expr = sa.func.coalesce(comments.c.posted_at, comments.c.received_at)
-                ord_cols = (ts_expr.asc(), comments.c.id.asc()) if order == "asc" else (ts_expr.desc(), comments.c.id.desc())
                 rows = connection.execute(base.order_by(*ord_cols).limit(size).offset((page - 1) * size)).all()
                 return {
                     "mode": "all", "rows": rows, "total": total, "info": None, "session_id": session_id,
@@ -531,11 +636,11 @@ class Web:
             raise Rejected(422, "区間IDが不正です")
         if session_id and not SESSION_ID.fullmatch(session_id):
             raise Rejected(422, "セッションIDが不正です")
-        cues, total, available = self.service.subtitles.read_cues(
+        cues, total, available, reason = self.service.subtitles.read_cues(
             segment_id=segment_id or None, session_id=session_id or None, query=q, order=order, page=page, size=size,
         )
         return {
-            "cues": cues, "total": total, "available": available, "segment_id": segment_id,
+            "cues": cues, "total": total, "available": available, "segment_id": segment_id, "cue_reason": reason,
             "session_id": session_id, "q": q, "order": order, "page": page, "size": size,
             "pages": max(1, math.ceil(total / size)),
         }
@@ -547,8 +652,15 @@ class Web:
         return self.render("_speech_cues_table.html", **self._speech_cues_model(request))
 
     # ------------------------------------------------------------ システム状態・ログ
+    async def diagnostic_snapshot(self):
+        async with self._diagnostic_lock:
+            if self._diagnostic_snapshot is None or time.monotonic() >= self._diagnostic_expires:
+                self._diagnostic_snapshot, _ = await asyncio.to_thread(maint_svc.diagnose, self.service.target)
+                self._diagnostic_expires = time.monotonic() + self.settings["maintenance"]["disk_check_interval_seconds"]
+            return self._diagnostic_snapshot
+
     async def system(self, request: Request):
-        diag_payload, _ = maint_svc.diagnose(self.service.target)
+        diag_payload = await self.diagnostic_snapshot()
         return self.render(
             "system.html", **self.frame("pulse", "システム状態"), sys=self.system_model(),
             cap=self.capacity(), failures=list(self.recorder.failures),
@@ -558,7 +670,7 @@ class Web:
         )
 
     async def partial_system(self, request: Request):
-        diag_payload, _ = maint_svc.diagnose(self.service.target)
+        diag_payload = await self.diagnostic_snapshot()
         return self.render(
             "_system_body.html", sys=self.system_model(), cap=self.capacity(),
             failures=list(self.recorder.failures), diag=diag_payload,
@@ -578,15 +690,18 @@ class Web:
         if level not in ("", *LOG_LEVELS):
             raise Rejected(422, "ログレベルが不正です")
         q = (params.get("q") or "").strip()[:200]
+        source = (params.get("source") or "").strip()[:100]
         date_from = self._date_param(params.get("date_from"))
         date_to = self._date_param(params.get("date_to"))
         from_utc, to_utc = self._date_range_utc(date_from, date_to)
-        entries, total, files = read_logs(
-            self.service.state_dir, level=level, query=q, date_from=date_from, date_to=date_to,
-            date_from_utc=from_utc, date_to_utc=to_utc, page=page, size=size,
+        entries, total, files, report = read_logs(
+            self.service.state_dir, level=level, query=q, source=source,
+            date_from=date_from, date_to=date_to, date_from_utc=from_utc, date_to_utc=to_utc,
+            page=page, size=size,
         )
         return {
-            "entries": entries, "total": total, "files": files, "level": level, "q": q,
+            "entries": entries, "total": total, "files": files, "report": report,
+            "level": level, "q": q, "source": source,
             "date_from": date_from, "date_to": date_to, "levels": LOG_LEVELS,
             "page": page, "size": size, "pages": max(1, math.ceil(total / size)),
         }
@@ -697,7 +812,8 @@ class Web:
                 old_min=before["storage"]["min_free_gib"], new_min=after["storage"]["min_free_gib"],
             )
             if expanding and not confirm_expansion:
-                raise Rejected(409, "自動削除の有効化または保存期限の短縮には明示確認が必要です")
+                raise Rejected(409, "自動削除の対象が広がるため明示確認が必要です",
+                               fields={"confirm_retention_expansion": "保存期限または容量条件を確認してください"})
 
         try:
             merged = self._atomic_update_toml(_apply)
@@ -726,6 +842,8 @@ class Web:
         if "logging.log_level" in values:
             logging.getLogger("live_recorder_windows").setLevel(getattr(logging, self.service.settings["logging"]["log_level"], logging.INFO))
         logger.info("settings saved keys=%s", sorted(values))
+        self._diagnostic_expires = 0.0
+        self._dashboard_diagnostics_expires = 0.0
         self.service.events.notify("settings", "dashboard", "system")
         model = self.settings_model()
         return {"revision": model["revision"], "pending_restart": [row["key"] for row in model["rows"] if row["pending"]]}
@@ -866,6 +984,8 @@ class Web:
             return await asyncio.to_thread(self.service.subtitles.regenerate_comment_srt, segment_id, sync_offset_ms=offset)
         except ValueError as exc:
             raise Rejected(404, str(exc)) from None
+        except RuntimeError as exc:
+            raise Rejected(409, str(exc)) from None
 
     async def api_regen_speech(self, segment_id: str, request: Request):
         if not SEGMENT_ID.fullmatch(segment_id):
@@ -884,6 +1004,8 @@ class Web:
             return await asyncio.to_thread(self.service.subtitles.request_ass_regen, segment_id)
         except ValueError as exc:
             raise Rejected(404, str(exc)) from None
+        except RuntimeError as exc:
+            raise Rejected(409, str(exc)) from None
 
     async def api_retry_failed_speech(self, request: Request):
         return await asyncio.to_thread(self.service.subtitles.retry_failed_speech)
@@ -937,6 +1059,14 @@ class Web:
         logger.info("instant recording accepted session_id=%s platform=%s", res["session_id"], res["platform"])
         return res
 
+    async def api_instant_result(self, request_id: str):
+        if REQUEST_ID.fullmatch(request_id):
+            with self.recorder.lock:
+                result = self.recorder.requests.get(request_id)
+            if result:
+                return result
+        raise Rejected(404, "この開始要求の受付を確認できません")
+
     async def api_stop(self, session_id: str, request: Request):
         if not SESSION_ID.fullmatch(session_id):
             raise Rejected(404, "対象のセッションが見つかりません")
@@ -955,16 +1085,21 @@ class Web:
         except LookupError as exc:
             raise Rejected(404, str(exc)) from None
         except (RuntimeError, ValueError, OSError) as exc:
+            self.service.events.notify("history", "speech", "system")
             raise Rejected(409, str(exc)) from None
         logger.info("archive deleted session_id=%s files=%s", session_id, res["removed_files"])
         self.service.events.notify("history", "dashboard", "speech", "system")
+        self._dashboard_diagnostics_expires = 0.0
         return res
 
     async def api_reconcile_start(self, request: Request):
         return self.service.reconciler.start()
 
     async def api_reconcile_cancel(self, request: Request):
-        return self.service.reconciler.cancel()
+        run_id = request.query_params.get("run_id")
+        if run_id is not None and not SESSION_ID.fullmatch(run_id):
+            raise Rejected(422, "照合実行IDが不正です")
+        return self.service.reconciler.cancel(run_id)
 
     async def api_reconcile_latest(self, request: Request):
         return {"result": self.service.reconciler.latest()}
@@ -995,7 +1130,18 @@ class Web:
     async def api_session(self, session_id: str, request: Request):
         detail = self.recorder.detail(session_id) if SESSION_ID.fullmatch(session_id) else None
         if detail is None:
+            with self.recorder.lock:
+                active = self.recorder.active.get(session_id)
+                if active:
+                    return {"id": session_id, "active": True, "stopping": active.stopping, "state": "accepted"}
+            if SESSION_ID.fullmatch(session_id):
+                phase = await asyncio.to_thread(maint_svc.archive_delete_phase, self.service.target.control, session_id)
+                if phase == "completed":
+                    return {"id": session_id, "deleted": True, "archive": {"state": "deleted", "allowed": False}}
+                if phase == "started":
+                    return {"id": session_id, "archive": {"state": "incomplete", "allowed": False}}
             raise Rejected(404, "対象のセッションが見つかりません")
+        detail["archive"] = await asyncio.to_thread(maint_svc.archive_delete_status, self.service.target.control, detail)
         for part in detail["segments"]:
             for k in list(part):
                 if k == "path" or k.endswith("_path"):

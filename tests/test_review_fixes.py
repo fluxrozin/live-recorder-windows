@@ -400,7 +400,7 @@ def test_rv2_01_subtitle_delete_failure_and_ass_last_good_protection(tmp_path):
                 srt_state="valid", srt_path=str(srt_file),
             ))
         res = pipe.run_ass_for_segment("seg_rv2_01")
-        assert res["ass_state"] == "ready"
+        assert res["ass_state"] == "failed" and res["preserved_last_good"] is True
         with engine.connect() as conn:
             after_ass = conn.execute(sa.select(segments).where(segments.c.id == "seg_rv2_01")).first()
         assert after_ass.ass_partial is False

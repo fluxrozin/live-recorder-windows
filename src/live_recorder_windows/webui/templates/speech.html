@@ -27,10 +27,26 @@
     </select></div>
   <div class="field"><label for="sp-account">配信者</label>
     <input class="input" id="sp-account" name="account" type="search" value="{{ account }}"></div>
+  <div class="field"><label for="sp-session">セッションID</label>
+    <input class="input" id="sp-session" name="session_id" type="search" value="{{ session_id }}"></div>
+  <input type="hidden" name="page_size" value="{{ size }}">
   <button type="submit" class="btn">絞り込む</button>
   {% if platform or state or account or session_id %}<a class="btn" href="/speech">解除</a>{% endif %}
 </form>
-<div data-region="speech" data-src="/partials/speech?{{ qs({'platform': platform, 'state': state, 'account': account, 'session_id': session_id, 'page': page}) }}" data-on="speech history">
+<div data-region="speech" data-src="/partials/speech?{{ qs({'platform': platform, 'state': state, 'account': account, 'session_id': session_id, 'page': page, 'page_size': size}) }}" data-on="speech history">
   {% include "_speech_table.html" %}
 </div>
+{% endblock %}
+{% block dialogs %}
+<dialog id="speech-retry-dialog" aria-labelledby="speech-retry-title">
+  <form class="dialog-body" id="speech-retry-form" method="dialog">
+    <h2 id="speech-retry-title">失敗した音声字幕を再試行しますか？</h2>
+    <p>対象は全セッションの失敗した音声字幕です。環境回復待ちで保留中の区間は対象外です。</p>
+    <div class="field-error" id="speech-retry-error" role="alert"></div>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-close data-default-focus>キャンセル</button>
+      <button type="submit" class="btn btn-primary" id="speech-retry-submit">再試行を受け付ける</button>
+    </div>
+  </form>
+</dialog>
 {% endblock %}
