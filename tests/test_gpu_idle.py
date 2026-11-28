@@ -35,13 +35,13 @@ def test_low_utilization_and_memory_is_idle():
 
 def test_high_utilization_waits():
     assert occupancy_reason(_idle(gpu_util=40)) == WAIT_UTILIZATION
-    assert occupancy_reason(_idle(encoder_util=15)) == WAIT_UTILIZATION
+    assert occupancy_reason(_idle(encoder_util=19)) is None
     assert occupancy_reason(_idle(decoder_util=20)) == WAIT_UTILIZATION
 
 
-def test_memory_above_sixty_percent_of_capacity_waits():
-    assert occupancy_reason(_idle(memory_used_mib=6000, memory_total_mib=10000)) is None
-    assert occupancy_reason(_idle(memory_used_mib=6001, memory_total_mib=10000)) == WAIT_MEMORY
+def test_memory_at_sixty_percent_of_capacity_waits():
+    assert occupancy_reason(_idle(memory_used_mib=5999, memory_total_mib=10000)) is None
+    assert occupancy_reason(_idle(memory_used_mib=6000, memory_total_mib=10000)) == WAIT_MEMORY
 
 
 def test_unobservable_gpu_does_not_count_as_idle():

@@ -24,6 +24,9 @@ from .streamers import StreamerError, canonical_watch_url, ensure_unregistered_s
 
 logger = logging.getLogger("live_recorder_windows")
 
+# 録画メトリクスの内部確認。ブラウザの取得周期や外部監視枠とは独立し、設定では変えない。
+METRICS_INTERVAL_MS = 250
+
 
 def _external_matches(platform: str, stored_external: str | None, stored_room: str | None, observed: str) -> bool:
     if platform != "tiktok":
@@ -192,7 +195,7 @@ class Recorder:
     def _tick(self) -> None:
         last = None
         activity = set()
-        while not self.ticker_stop.wait(0.25):
+        while not self.ticker_stop.wait(METRICS_INTERVAL_MS / 1000):
             if not self.active:
                 last, activity = None, set()
                 continue

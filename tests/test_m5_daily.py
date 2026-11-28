@@ -163,6 +163,9 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
             assert resp.status_code == 200, f"{path} failed: {resp.status_code}"
             assert "default-src 'self'" in resp.headers.get("content-security-policy", "")
             assert 'data-region="shell"' in resp.text
+            if path in {"/", "/system"}:
+                assert resp.text.find('id="resources-title"') < resp.text.find('id="capacity-title"')
+                assert 'data-region="resources"' in resp.text
             if path == "/settings":
                 assert 'data-region="models"' in resp.text
                 assert 'data-src="/partials/' not in resp.text
@@ -173,6 +176,7 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
         # All partial endpoints return 200
         for ppath in [
             "/partials/dashboard/kpi", "/partials/dashboard/sessions", "/partials/dashboard/history", "/partials/dashboard/side",
+            "/partials/dashboard/resources",
             "/partials/streamers", "/partials/recordings", f"/partials/recordings/{sid}",
             "/partials/comments", f"/partials/comments?mode=session&session_id={sid}", "/partials/comments?mode=all&q=テスト",
             "/partials/speech", "/partials/speech/cues?q=おはよう", "/partials/system", "/partials/logs",

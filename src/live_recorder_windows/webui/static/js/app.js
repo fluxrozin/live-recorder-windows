@@ -297,6 +297,16 @@
     }, interval);
   }
   setPeriodicRefresh(num("slow", 5000));
+  const metricsRegions = $$('[data-region][data-periodic="metrics"]');
+  const metricsMs = num("metrics", 250);
+  if (metricsRegions.length && Number.isInteger(metricsMs) && metricsMs >= 100 && metricsMs <= 3600000) {
+    setInterval(() => {
+      if (!state.paused && !document.hidden) {
+        metricsRegions.forEach((el) => state.dirty.add(el.dataset.region));
+        schedule(0);
+      }
+    }, metricsMs);
+  }
   setInterval(() => {
     if (!state.paused && Date.now() - state.beat > TIMEOUT) { markStale(); connect(); state.beat = Date.now(); }
   }, Math.max(1000, RECONNECT));

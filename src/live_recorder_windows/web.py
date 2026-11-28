@@ -31,11 +31,12 @@ from . import maintenance as maint_svc
 from . import settings_meta as meta
 from . import streamers as streamer_svc
 from .configuration import CHOICES, configured_path, normalize_operating_config, read_toml, validate
-from .files import checked_local_path
 from .database import broadcasts, comments, segments, sessions, streamers
+from .files import checked_local_path
+from .host_resources import sample_resources
 from .logs import LEVELS as LOG_LEVELS
 from .logs import read_logs
-from .recorder import MODE_LABEL, REQUEST_ID, SERVICE_LABEL, Rejected
+from .recorder import METRICS_INTERVAL_MS, MODE_LABEL, REQUEST_ID, SERVICE_LABEL, Rejected
 from .secrets_env import ALL_LABELS, LABELS, SPEECH_LABELS, SecretEnvironmentLocked
 from .streamers import StreamerError, avatar_mark
 
@@ -183,7 +184,7 @@ class Web:
         group = next(g for g, items in NAV for _, key, _ in items if key == active)
         return dict(
             nav=NAV, active=active, title=title, group=group, font=s["web"]["display_font"], csrf=self.service.csrf, v=self.asset_v,
-            slow=s["web"]["refresh_slow_ms"],
+            slow=s["web"]["refresh_slow_ms"], metrics=METRICS_INTERVAL_MS,
             reconnect=s["web"]["sse"]["reconnect_interval_ms"], timeout=s["web"]["sse"]["heartbeat_timeout_seconds"],
             rec_count=sum(row["recording"] for row in self.recorder.active_rows()), observed=self.dt(datetime.now(UTC), "%H:%M:%S"), port=s["server"]["web_port"],
             app_version=__version__,
@@ -344,11 +345,14 @@ class Web:
 
     async def dashboard(self, request: Request):
         return self.render("dashboard.html", **self.frame("dash", "ダッシュボード"), **self.dashboard_model(),
-                           summary=await self.dashboard_diagnostics(), days=self._dashboard_period(request))
+                           summary=await self.dashboard_diagnostics(), resources=await asyncio.to_thread(sample_resources),
+                           days=self._dashboard_period(request))
 
     async def partial(self, region: str, request: Request):
-        if region not in {"head", "kpi", "sessions", "side", "history"}:
+        if region not in {"head", "kpi", "sessions", "side", "history", "resources"}:
             return self.error_page(404, "領域が見つかりません")
+        if region == "resources":
+            return self.render("_dash_resources.html", resources=await asyncio.to_thread(sample_resources))
         if region == "head":
             available, reason = self.recorder.availability()
             return self.render("_dash_head.html", available=available, reason=reason)
@@ -663,13 +667,15 @@ class Web:
             return self._diagnostic_snapshot
 
     async def system(self, request: Request):
-        diag_payload = await self.diagnostic_snapshot()
+        diag_payload, resources = await asyncio.gather(
+            self.diagnostic_snapshot(), asyncio.to_thread(sample_resources),
+        )
         return self.render(
             "system.html", **self.frame("pulse", "システム状態"), sys=self.system_model(),
             cap=self.capacity(), failures=list(self.recorder.failures),
             secrets=self.secret_states(ALL_LABELS),
             reconcile=self.service.reconciler.latest(),
-            diag=diag_payload,
+            diag=diag_payload, resources=resources,
         )
 
     async def partial_system(self, request: Request):

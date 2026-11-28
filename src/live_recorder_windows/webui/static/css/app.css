@@ -115,6 +115,12 @@ dl.kv { margin: 0; }
 meter, progress { display: block; width: 100%; height: 8px; border: 0; border-radius: 4px; background: var(--lr-selected); }
 meter::-webkit-meter-bar { background: var(--lr-selected); border: 0; border-radius: 4px; height: 8px; }
 meter::-webkit-meter-optimum-value, meter::-webkit-meter-suboptimum-value, meter::-webkit-meter-even-less-good-value { background: var(--lr-accent); border-radius: 4px; }
+meter.meter-over::-webkit-meter-optimum-value, meter.meter-over::-webkit-meter-suboptimum-value, meter.meter-over::-webkit-meter-even-less-good-value { background: var(--lr-warn); }
+meter.meter-over::-moz-meter-bar { background: var(--lr-warn); }
+.num.meter-over { color: var(--lr-warn); }
+.resource-bars { display: flex; flex-direction: column; gap: 12px; }
+.meter-track { position: relative; }
+.meter-mark { position: absolute; z-index: 1; top: 50%; left: var(--mark); width: 2px; height: 14px; margin-left: -1px; transform: translateY(-50%); background: var(--lr-text); border-radius: 1px; pointer-events: none; }
 .notice { padding: 10px 14px; border-radius: var(--lr-r-lg); border: 1px solid color-mix(in srgb, var(--lr-warn) 32%, #fff); background: color-mix(in srgb, var(--lr-warn) 8%, #fff); }
 .notice-info { border-color: color-mix(in srgb, var(--lr-cmt) 30%, #fff); background: color-mix(in srgb, var(--lr-cmt) 7%, #fff); }
 .empty { padding: 28px 18px; text-align: center; color: var(--lr-text-sub); }

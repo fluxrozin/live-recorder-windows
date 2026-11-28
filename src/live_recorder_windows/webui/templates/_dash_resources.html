@@ -1,0 +1,19 @@
+<section class="panel" aria-labelledby="resources-title">
+  <div class="panel-head"><h2 id="resources-title">リソース</h2><span class="sub">確認 {{ resources.sampled_at|dt }}</span></div>
+  <div class="resource-bars">
+    {% for item in resources.gauges %}
+    <div>
+      <div class="meter-row">
+        <span{% if item.key == "gpu" %} title="演算・エンコード・デコード使用率の最大"{% endif %}>{{ item.label }}{% if item.used is not none %} <span class="num">{{ item.used|size }} / {{ item.total|size }}</span>{% endif %}</span>
+        <span class="num{% if item.over_mark %} meter-over{% endif %}">{% if item.percent is not none %}{{ item.percent }}%{% else %}未確認{% endif %}</span>
+      </div>
+      {% if item.percent is not none %}
+      <div class="meter-track">
+        <meter min="0" max="100" value="{{ item.percent }}"{% if item.over_mark %} class="meter-over"{% endif %} aria-label="{{ item.label }}の使用率{% if item.key == 'gpu' %}（演算・エンコード・デコードの最大）{% endif %}{% if item.mark is not none %}。音声字幕の開始目安は{{ item.mark }}%{% endif %}{% if item.over_mark %}。目安以上{% endif %}"></meter>
+        {% if item.mark is not none %}<span class="meter-mark" style="--mark: {{ item.mark }}%" title="音声字幕の開始目安 {{ item.mark }}%"></span>{% endif %}
+      </div>
+      {% endif %}
+    </div>
+    {% endfor %}
+  </div>
+</section>

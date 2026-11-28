@@ -14,7 +14,7 @@ from dataclasses import dataclass
 NVML_SUCCESS = 0
 NVML_ERROR_ALREADY_INITIALIZED = 5
 
-GPU_BUSY_UTILIZATION_PERCENT = 15
+GPU_BUSY_UTILIZATION_PERCENT = 20
 MEMORY_IDLE_MAX_PERCENT = 60
 IDLE_SUSTAIN_SECONDS = 3.0
 OBSERVATION_STALE_SECONDS = 8.0
@@ -61,7 +61,7 @@ def occupancy_reason(sample: GpuSample) -> str | None:
         return WAIT_UNKNOWN
     if any(value >= GPU_BUSY_UTILIZATION_PERCENT for value in utils):
         return WAIT_UTILIZATION
-    if sample.memory_used_mib * 100 > sample.memory_total_mib * MEMORY_IDLE_MAX_PERCENT:
+    if sample.memory_used_mib * 100 >= sample.memory_total_mib * MEMORY_IDLE_MAX_PERCENT:
         return WAIT_MEMORY
     return None
 

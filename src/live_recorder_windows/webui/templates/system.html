@@ -4,6 +4,9 @@
 <div class="page-head"><h1>システム状態</h1></div>
 <div class="layout-main">
   <div class="stack" data-region="system" data-src="/partials/system" data-on="system sessions dashboard speech streamers history *" data-periodic="true">{% include "_system_body.html" %}</div>
-  <div class="stack" data-region="storage" data-src="/partials/system/storage" data-on="system *">{% include "_system_storage.html" %}</div>
+  <div class="stack">
+    <div data-region="resources" data-src="/partials/dashboard/resources" data-periodic="metrics">{% include "_dash_resources.html" %}</div>
+    <div class="stack" data-region="storage" data-src="/partials/system/storage" data-on="system *">{% include "_system_storage.html" %}</div>
+  </div>
 </div>
 {% endblock %}

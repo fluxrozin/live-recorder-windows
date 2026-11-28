@@ -8,7 +8,10 @@
     <div data-region="sessions" data-src="/partials/dashboard/sessions" data-on="sessions dashboard metrics">{% include "_dash_sessions.html" %}</div>
     <div data-region="history" data-src="/partials/dashboard/history" data-on="history sessions dashboard">{% include "_dash_history.html" %}</div>
   </div>
-  <div class="stack" data-region="side" data-src="/partials/dashboard/side?days={{ days }}" data-on="system dashboard history settings speech">{% include "_dash_side.html" %}</div>
+  <div class="stack">
+    <div data-region="resources" data-src="/partials/dashboard/resources" data-periodic="metrics">{% include "_dash_resources.html" %}</div>
+    <div class="stack" data-region="side" data-src="/partials/dashboard/side?days={{ days }}" data-on="system dashboard history settings speech">{% include "_dash_side.html" %}</div>
+  </div>
 </div>
 {% endblock %}
 {% block dialogs %}
