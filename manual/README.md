@@ -1,6 +1,6 @@
 # LiveRecorder 通常運用マニュアル
 
-本マニュアルは日常利用（Qt トレイおよび Web 管理 8 画面の GUI 操作）を対象とします。開発セットアップ・内部 CLI・テスト手順は [development.md](development.md) および [commands.md](commands.md) を参照してください。
+本マニュアルは日常利用（Qt トレイおよび Web 管理 8 画面の GUI 操作）を対象とします。開発セットアップは [development.md](development.md)、内部 CLI は [commands.md](commands.md)、pytest などの開発コマンドは [dev-commands.md](dev-commands.md) を参照してください。
 
 ## 1. 起動・停止・Windows サインイン時の自動起動
 

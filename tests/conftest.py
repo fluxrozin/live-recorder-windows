@@ -1,0 +1,93 @@
+"""試験共通。ローカルHLSはHTTP/1.0で1応答ごとに静かに閉じる。"""
+
+from __future__ import annotations
+
+import socket
+import threading
+from pathlib import Path
+
+import pytest
+
+
+class LocalFileServer:
+    """要求されたファイルを1回だけ返し、書き込み側を静かに閉じる。"""
+
+    def __init__(self, directory: Path):
+        self.directory = directory.resolve()
+        self._stop = threading.Event()
+        self._socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._socket.bind(("127.0.0.1", 0))
+        self._socket.listen(32)
+        self.port = self._socket.getsockname()[1]
+        self._thread = threading.Thread(target=self._accept, name="local-hls", daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        if self._stop.is_set():
+            return
+        self._stop.set()
+        try:
+            self._socket.close()
+        except OSError:
+            pass
+        self._thread.join(2)
+
+    def _accept(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self._socket.settimeout(0.2)
+                connection, _addr = self._socket.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            threading.Thread(target=self._respond, args=(connection,), daemon=True).start()
+
+    def _respond(self, connection: socket.socket) -> None:
+        try:
+            connection.settimeout(5)
+            received = b""
+            while b"\r\n\r\n" not in received and len(received) < 65536:
+                chunk = connection.recv(4096)
+                if not chunk:
+                    break
+                received += chunk
+            request = received.split(b"\r\n", 1)[0].decode("latin1", errors="replace")
+            name = request.split(" ")[1].split("?", 1)[0].rsplit("/", 1)[-1] if " " in request else ""
+            target = (self.directory / name).resolve() if name and name not in {".", ".."} else None
+            if target is None or target.parent != self.directory or not target.is_file():
+                body = b"missing"
+                head = b"HTTP/1.0 404 Not Found\r\nContent-Length: 7\r\nConnection: close\r\n\r\n"
+            else:
+                body = target.read_bytes()
+                kind = "application/vnd.apple.mpegurl" if target.suffix == ".m3u8" else "video/MP2T"
+                head = (
+                    f"HTTP/1.0 200 OK\r\nContent-Length: {len(body)}\r\n"
+                    f"Content-Type: {kind}\r\nConnection: close\r\n\r\n"
+                ).encode("ascii")
+            connection.sendall(head + body)
+            try:
+                connection.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            try:
+                while connection.recv(4096):
+                    pass
+            except OSError:
+                pass
+        finally:
+            connection.close()
+
+
+@pytest.fixture
+def local_file_server():
+    servers: list[LocalFileServer] = []
+
+    def start(directory: Path) -> LocalFileServer:
+        server = LocalFileServer(directory)
+        servers.append(server)
+        return server
+
+    yield start
+    for server in servers:
+        server.close()

@@ -122,6 +122,7 @@ Windows のスリープと休止では録画が切れます。画面ロックや
 | --- | --- | --- |
 | [通常運用マニュアル](manual/README.md) | 日常の利用者 | トレイ、8 画面、状態バッジ、高度設定、削除、データベースファイル、制限 |
 | [内部 CLI リファレンス](manual/commands.md) | 開発・保守 | `live-recorder` のコマンドと診断の終了コード |
-| [開発・ビルド・検証ガイド](manual/development.md) | ソースから構築する人 | Python / uv、FFmpeg、Qt のビルド、テスト |
+| [開発コマンドリファレンス](manual/dev-commands.md) | 開発 | pytest、カバレッジ、ruff、uv、関連スクリプト |
+| [開発・ビルド・検証ガイド](manual/development.md) | ソースから構築する人 | Python / uv、FFmpeg、Qt のビルド、試験許可 |
 
 製品の要件と安全条件の正本は [仕様索引](docs/spec-index.md) から辿ります。実装を担当するときは [AGENTS.md](AGENTS.md) と [プロンプトガイド](prompts/README.md) に従います。

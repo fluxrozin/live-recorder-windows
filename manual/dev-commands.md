@@ -1,0 +1,153 @@
+# LiveRecorder 開発コマンドリファレンス
+
+リポジトリルートの PowerShell で実行します。Python は `.python-version` の 3.12.16、依存の解決結果は `uv.lock` です。同期は `uv sync --locked`、実行は `uv run --locked` です。ロックがまだ無い初回だけ `uv sync --python 3.12.16` で生成し、以後は既存ロックを無断で再生成しません。
+
+製品の `live-recorder` サブコマンドは [内部 CLI リファレンス](commands.md) です。FFmpeg、MSVC、Qt の導入は [開発・ビルド・検証ガイド](development.md) です。
+
+通常の pytest は外部通信、通常データ、通常秘密、実 GPU、モデルの自動取得を拒否します。`live` と `hardware` は許可ではありません。実配信、実音声、GPU 推論、モデル取得、実サインインは [検証・許可](../docs/verification.md#r-17) に従います。
+
+## 環境
+
+| コマンド | 用途 |
+| --- | --- |
+| `uv python install 3.12.16` | `.python-version` の固定版を導入する |
+| `uv sync --locked` | ロックどおりに実行依存と開発依存を同期する |
+| `uv lock --check --offline` | `pyproject.toml` と `uv.lock` の一致を、ネットワークなしで確認する |
+| `uv run --locked python --version` | 実際に動く Python の版を確認する |
+| `uv run --locked python -c "import sys; print(sys.executable)"` | 仮想環境の実行ファイルを確認する |
+
+`requires-python` の `>=3.12,<3.13` は互換範囲です。実行版の指定は 3.12.16 のままにします。
+
+## pytest
+
+`pyproject.toml` の `addopts` は `-q --strict-markers -m 'not live and not hardware'` です。引数なしの `uv run --locked pytest` は、`live` と `hardware` を除外し、`serial` は含み、出力は短く、未登録マーカーはエラーにします。
+
+コマンドラインの `-m` は、この `addopts` の `-m` を置き換えます。採用中の pytest では、`-m` は最後の指定が有効です。絞り込みでは `not live and not hardware` を式に残します。
+
+| マーカー | 意味 |
+| --- | --- |
+| `serial` | 固定ポートなど、分離できない資源を使う。`-n 0` で直列に実行する。実接続の許可とは別 |
+| `live` | 明示許可が必要な外部の配信接続。通常回帰から除外する |
+| `hardware` | 通常のローカル回帰と分ける実機、GPU、OS 統合。通常回帰から除外する |
+
+カバレッジを計測するときは、`live_recorder_windows` の各ソースファイルが行と分岐で 80% 以上であることを必須とします。`skip` は合格にしません。少数の関連試験は xdist のワーカーを起動せず直列で実行します。ワーカー数は `-n N` または環境変数 `PYTEST_XDIST_AUTO_NUM_WORKERS` で調整します。
+
+`serial` は専用プロセスが固定ポートを所有します。稼働中の製品が同じポートやデータを使っているあいだは、`serial` を含む実行を走らせません。
+
+<a id="coverage"></a>
+
+### 全テストと全カバレッジ
+
+ローカル試験の一式と、その全体のカバレッジは、次の順で測ります。`live` と `hardware` は含めません。非 `serial` は並列、`serial` は直列です。
+
+実行前:
+
+1. リポジトリルートで実行する。
+2. トレイの「停止して終了」で製品を止める。`serial` が固定ポートを使う。
+3. 次が無い試験は `skip` になる。Chrome、Edge、または Playwright の Chromium。PATH 上の ffmpeg。構築済みの `windows\client\build\run\LiveRecorder.exe`。
+4. 手順は必ず先頭から実行する。1本目が `.coverage` を作り直し、成功したときだけ 2本目がそこへ足す。2本目だけを繰り返すと、前回の計測に結果が足される。
+
+1本目の終了コードが 0 のときだけ 2本目を実行します。1本目の端末に出るカバレッジは `serial` を含みません。全体の行・分岐・未実行行は、2本目の端末表示と `htmlcov/index.html` です。`.coverage` と `htmlcov/` は生成物で、Git には含めません。対象は `live_recorder_windows` で、行と分岐、試験が起動した Python 子プロセスを含みます。
+
+```powershell
+uv run --locked pytest -n auto -m "not serial and not live and not hardware" --cov --cov-report=term-missing
+if ($LASTEXITCODE -eq 0) {
+  uv run --locked pytest -n 0 -m "serial and not live and not hardware" --cov --cov-append --cov-report=term-missing --cov-report=html
+}
+if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 5) {
+  uv run --locked python -c "from tests.coverage_floor import assert_module_floor; assert_module_floor()"
+}
+```
+
+最後のコマンドは、計測された各ソースファイルが 80% 以上であるときだけ終了コード 0 です。2本目が収集 0 件で終了コード 5 のときは、`serial` が無い状態です。そのときの全体は 1本目です。HTML も要るときは、1本目に `--cov-report=html` を足して先頭からやり直します。
+
+終了コードが 0 でも、`skip` がある試験は未実施です。
+
+### 変更した範囲
+
+```powershell
+uv run --locked pytest tests/test_web.py
+uv run --locked pytest tests/test_web.py::test_name
+uv run --locked pytest -k "keyword" -n 0
+```
+
+`::` の右側は、収集結果に出るテスト関数名です。`-k` は名前の部分一致で、大文字小文字を区別しません。
+
+### カバレッジなしの全体回帰
+
+同じ試験を、計測なしで確認するときです。製品は止めたままにします。
+
+```powershell
+uv run --locked pytest -n auto -m "not serial and not live and not hardware"
+if ($LASTEXITCODE -eq 0) {
+  uv run --locked pytest -n 0 -m "serial and not live and not hardware"
+}
+```
+
+最初の失敗で止めるときは、各 pytest に `-x` を足します。トレースを最後まで出すときは `--tb=long` を足します。
+
+### 収集だけ
+
+実行せず、選択件数を確認します。0 件は収集結果で確認し、想定外なら失敗として扱います。
+
+```powershell
+uv run --locked pytest --collect-only -m "not serial and not live and not hardware"
+uv run --locked pytest --collect-only -m "serial and not live and not hardware"
+```
+
+### ブラウザ
+
+ブラウザを使う試験は、インストール済みの Chrome、Microsoft Edge、Playwright の Chromium の順に起動を試みます。どれも無い試験は `skip` です。axe-core は `tests/assets/axe-core/axe.min.js`（4.14.1、MPL-2.0）をローカルから使います。Chromium を入れるときだけ、次を実行します。
+
+```powershell
+uv run --locked playwright install chromium
+```
+
+### よく使う追加オプション
+
+| 追加 | 効果 |
+| --- | --- |
+| `-n auto` | 独立した試験を pytest-xdist で並列実行する |
+| `-n 0` | ワーカーを起動せず、今のプロセスで直列実行する |
+| `-m "EXPR"` | マーカー式。`addopts` の `-m` を置き換えるので、`not live and not hardware` を残す |
+| `-k "EXPR"` | テスト名の部分一致 |
+| `--collect-only` | 収集だけ行い、試験本体は実行しない |
+| `-x` | 最初の失敗で止める |
+| `--lf` | 直前の失敗だけを再実行する |
+| `--tb=long` | 失敗のトレースを最後まで出す |
+| `--cov --cov-report=term-missing` | 端末に未実行行を出す。各ファイル 80% 未満は計測の失敗 |
+
+## 静的検査
+
+ruff の対象は Python 3.12、行長 120、選択ルールは E / F / I / UP です。E501 は無視します。`alembic/versions` は検査から除外します。
+
+```powershell
+uv run --locked ruff check src tests
+uv run --locked ruff check .
+```
+
+1 本目は製品コードと試験です。2 本目は統合時に使い、`scripts` など `src` と `tests` 以外の Python も含みます。
+
+## アイコンと Qt
+
+導入条件と出力先の説明は [開発・ビルド・検証ガイド](development.md) にあります。
+
+```powershell
+uv run --locked python scripts/generate_icons.py
+uv run --locked python scripts/generate_icons.py --check-only
+.\windows\client\build.ps1
+.\windows\client\build\run\LiveRecorder.exe --project-root (Get-Location).Path --self-test
+```
+
+`--check-only` は生成物を書き換えず、共通パレットからの再生成結果と一致するかを確認します。`--self-test` は 6 状態の ICO 読込と CLI の status 応答を確認し、`tray.log` へは書きません。
+
+## 許可が必要な確認
+
+ローカルの pytest には含めません。専用ルートと許可の条件は [検証・許可](../docs/verification.md#r-17) と [開発・ビルド・検証ガイド](development.md) の実接続の節に従います。通常のデータベース、録画先、秘密には触れません。
+
+```powershell
+uv run --locked python scripts/prepare_dedicated.py <専用ルートの絶対パス> --port <未使用ポート>
+uv run --locked python scripts/probe_live.py --project-root <専用ルートの絶対パス> --account <account> --expires <タイムゾーン付きISO8601> --duration <秒> --api-requests <回数> --confirmed-shared-budget
+```
+
+`prepare_dedicated.py` は、未作成の指定ルートへ専用の設定、データ先、状態先、録画先を作ります。`probe_live.py` は、許可済みのツイキャス 1 件を確認するスクリプトです。`--expires` にはタイムゾーンが必要です。`--confirmed-shared-budget` を付けた実行だけが、共有の外部予算を使う確認として進みます。

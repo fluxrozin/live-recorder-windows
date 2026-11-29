@@ -33,32 +33,9 @@ uv run --locked python scripts/generate_icons.py --check-only
 
 ## 4. ローカル自動テスト・静的検査・WCAG 検査
 
-通常 `pytest` は `pyproject.toml` により `live` / `hardware` マーカーを既定除外し、外部通信・通常データへのアクセスを拒否します。秘密の参照名は配布 `config.toml` の `[credentials]`、実値の保存は [設定の固定契約](../docs/settings-spec.md#r-11-8-3) に従います。
+実行するコマンドは [開発コマンドリファレンス](dev-commands.md) にまとめています。通常の pytest は `live` / `hardware` を除外し、外部通信・通常データへのアクセスを拒否します。分離できない資源を使う試験は `@pytest.mark.serial` です。カバレッジを計測するときは、各ソースファイルの行と分岐が 80% 以上であることを必須とします。秘密の参照名は配布 `config.toml` の `[credentials]`、実値の保存は [設定の固定契約](../docs/settings-spec.md#r-11-8-3) に従います。
 
-```powershell
-uv run --locked pytest -n auto -m "not serial and not live and not hardware"
-uv run --locked pytest -n 0 -m "serial and not live and not hardware"
-uv run --locked ruff check src tests
-uv lock --check --offline
-```
-
-- 分離不能資源を使う試験には `@pytest.mark.serial` を付与しています。
-- 実ブラウザ（Microsoft Edge / Chrome）＋ `tests/assets/axe-core/axe.min.js`（4.14.1, MPL-2.0）で全 8 画面＋下位ビューの WCAG 2.2 AA・狭幅（1440〜320px）・操作回帰を検証します。
-
-行と分岐のカバレッジは、必要なときだけ測ります。上の回帰コマンドには含めず、合格しきい値もありません。対象は `live_recorder_windows` です。未実行の行を端末に出し、行単位の HTML を `htmlcov/index.html` に書きます。試験が起動した Python 子プロセスも同じ計測に含めます。`live` / `hardware` は既定どおり除外します。次のコマンドは serial 試験も直列で含むため、稼働中の製品が同じポートやデータを使うあいだは実行しません。
-
-```powershell
-uv run --locked pytest --cov --cov-report=term-missing --cov-report=html
-```
-
-全体回帰と同じく serial を分けて測るときは、2本目で結果を足します。HTML は 2本目の完了後が全体です。
-
-```powershell
-uv run --locked pytest -n auto -m "not serial and not live and not hardware" --cov --cov-report=term-missing
-uv run --locked pytest -n 0 -m "serial and not live and not hardware" --cov --cov-append --cov-report=term-missing --cov-report=html
-```
-
-`.coverage` と `htmlcov/` は生成物です。Git には含めません。
+実ブラウザ（Microsoft Edge / Chrome）と `tests/assets/axe-core/axe.min.js`（4.14.1, MPL-2.0）で、全 8 画面と下位ビューの WCAG 2.2 AA、狭幅（1440〜320px）、操作回帰を検証します。
 
 ## 5. 実配信・実音声・GPU・モデル取得・実サインイン試験
 

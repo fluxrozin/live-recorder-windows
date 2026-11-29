@@ -1,4 +1,3 @@
-import functools
 import json
 import os
 import re
@@ -7,7 +6,6 @@ import subprocess
 import sys
 import threading
 import time
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import httpx
@@ -16,11 +14,6 @@ import tomlkit
 
 from live_recorder_windows.media import MediaTools
 from live_recorder_windows.runtime import prepare_dedicated
-
-
-class QuietHandler(SimpleHTTPRequestHandler):
-    def log_message(self, format, *args):
-        pass
 
 
 def wait_for(check, timeout, message):
@@ -85,7 +78,7 @@ def test_existing_revision_0001_database_is_upgraded_once(tmp_path):
 
 
 @pytest.mark.serial  # 専用バックエンドが固定ポートを1つ所有する。
-def test_instant_recording_vertical_path_through_http(tmp_path):
+def test_instant_recording_vertical_path_through_http(tmp_path, local_file_server):
     if sys.platform != "win32":
         pytest.skip("Windows CLI and owned filesystem paths")
     tools = MediaTools.resolve()
@@ -107,8 +100,7 @@ def test_instant_recording_vertical_path_through_http(tmp_path):
         "-c:v", "libx264", "-f", "hls", "-hls_time", "1", "-hls_list_size", "6", "-hls_flags", "delete_segments",
         str(hls / "index.m3u8"),
     ])
-    server = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(QuietHandler, directory=hls))
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    server = local_file_server(hls)
     backend = None
     try:
         wait_for(lambda: (hls / "index.m3u8").exists() and any(hls.glob("*.ts")), 15, "HLS fixture was not produced")
@@ -135,7 +127,7 @@ def test_instant_recording_vertical_path_through_http(tmp_path):
             for path in ("/streamers", "/recordings", "/comments", "/speech", "/system", "/logs", "/settings"):
                 assert client.get(path).status_code == 200, path
             assert client.post("/api/v1/health").status_code == 405
-            url = f"hls://http://127.0.0.1:{server.server_port}/index.m3u8"
+            url = f"hls://http://127.0.0.1:{server.port}/index.m3u8"
             body = {"url": url, "request_id": "a" * 16}
             assert client.post("/api/v1/sessions/instant", json=body).status_code == 403  # CSRFなし
             assert client.post("/api/v1/sessions/instant", json=body, headers={"X-CSRF-Token": token, "Origin": "http://evil.invalid"}).status_code == 403
@@ -198,7 +190,7 @@ def test_instant_recording_vertical_path_through_http(tmp_path):
             if backend and backend.poll() is None:
                 backend.kill()
             producer.kill()
-            server.shutdown()
+            server.close()
     assert json.loads(subprocess.run([*command, "status", "--json"], capture_output=True, timeout=20).stdout)["state"] == "stopped"
 
 
