@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
-from live_recorder_windows.media import av_skew_ms, finite_seconds, speech_audio_filter
+import subprocess
+import wave
+
+import pytest
+
+from live_recorder_windows.media import MediaTools, av_skew_ms, finite_seconds, speech_audio_filter
 from live_recorder_windows.speech_quality import SpeechCue, SpeechWord, collect_speech_words, refine_cue_times
-from live_recorder_windows.subtitles import render_speech_srt
+from live_recorder_windows.subtitles import render_speech_srt, speech_publish_plan
 
 
 def _cue(start: float, end: float, text: str, **kwargs) -> SpeechCue:
@@ -122,6 +127,107 @@ def test_render_rejects_cues_fully_outside_the_media():
     assert "00:00:59,000 --> 00:01:00,000" in body
     assert "先頭" in body
     assert "00:00:00,000 --> 00:00:00,800" in body
+
+
+def test_nfkc_alignment_matches_fullwidth_latin():
+    cues = refine_cue_times(
+        [_cue(1.0, 5.0, "Ｖｌｏｇを見た")],
+        _words(("Vlog", 2.0, 2.4), ("を", 2.4, 2.6), ("見た", 2.6, 3.0)),
+    )
+    assert cues[0]["timing_source"] == "word_alignment"
+    assert cues[0]["start_ms"] == 2000
+    assert cues[0]["end_ms"] == 3000
+
+
+def test_one_character_difference_uses_approximate_alignment():
+    cues = refine_cue_times(
+        [_cue(1.0, 8.0, "そんなVlog見るの好きでごめんなさい")],
+        _words(("そんな", 3.0, 3.3), ("Blog", 3.3, 3.7), ("見るの", 3.7, 4.1), ("好きで", 4.1, 4.5), ("ごめんなさい", 4.5, 5.2)),
+    )
+    assert cues[0]["timing_source"] == "approximate_alignment"
+    assert cues[0]["start_ms"] == 3000
+    assert cues[0]["end_ms"] == 5200
+    assert "approximate_alignment" in cues[0]["quality_flags"]
+    assert cues[0]["text"] == "そんなVlog見るの好きでごめんなさい"
+
+
+def test_large_script_difference_keeps_segment_time():
+    cues = refine_cue_times(
+        [_cue(1.0, 20.0, "そんなVlog見るの好きでごめんなさい")],
+        _words(("そんな", 3.0, 3.3), ("ブログ", 3.3, 3.7), ("見るの", 3.7, 4.1), ("好きで", 4.1, 4.5), ("ごめんなさい", 4.5, 5.2)),
+    )
+    assert cues[0]["timing_source"] == "segment"
+    assert cues[0]["start_ms"] == 1000
+    assert "alignment_miss" in cues[0]["quality_flags"]
+
+
+def test_repeated_phrase_is_not_aligned_to_the_first_match():
+    cues = refine_cue_times(
+        [_cue(0.0, 10.0, "ありがとう")],
+        _words(("ありがとう", 1.0, 1.5), ("ありがとう", 6.0, 6.5)),
+    )
+    assert cues[0]["timing_source"] == "segment"
+    assert "ambiguous_alignment" in cues[0]["quality_flags"]
+
+
+def test_short_text_in_a_long_span_is_flagged_and_kept():
+    cues = refine_cue_times([_cue(0.0, 19.81, "ボディ理想的")], ())
+    assert cues[0]["text"] == "ボディ理想的"
+    assert cues[0]["timing_source"] == "segment"
+    assert "sparse_span" in cues[0]["quality_flags"]
+    assert "alignment_miss" not in cues[0]["quality_flags"]
+
+
+def test_publish_plan_keeps_existing_srt_on_bad_results():
+    cue = {"start_ms": 1000, "end_ms": 2000, "text": "残す"}
+    outside = {"start_ms": 70_000, "end_ms": 75_000, "text": "範囲外"}
+    assert speech_publish_plan([], 60_000, word_timestamps_skipped=False, has_existing=True)[0] == "empty"
+    assert speech_publish_plan([cue], 60_000, word_timestamps_skipped=False, has_existing=True)[0] == "publish"
+    assert speech_publish_plan([outside], 60_000, word_timestamps_skipped=False, has_existing=True)[0] == "keep"
+    assert speech_publish_plan([cue], 0, word_timestamps_skipped=False, has_existing=False)[0] == "keep"
+    kept = speech_publish_plan([cue], 60_000, word_timestamps_skipped=True, has_existing=True)
+    assert kept[0] == "keep"
+    assert speech_publish_plan([cue], 60_000, word_timestamps_skipped=True, has_existing=False)[0] == "publish"
+
+
+def _pcm_rms(path, start_ms: int, end_ms: int) -> float:
+    with wave.open(str(path), "rb") as handle:
+        rate = handle.getframerate()
+        handle.setpos(int(start_ms * rate / 1000))
+        count = int((end_ms - start_ms) * rate / 1000)
+        frames = handle.readframes(count)
+    if not frames:
+        return 0.0
+    import struct
+    samples = struct.unpack("<" + "h" * (len(frames) // 2), frames)
+    return (sum(sample * sample for sample in samples) / len(samples)) ** 0.5
+
+
+def test_extract_wav_delays_and_trims_from_packet_times(tmp_path):
+    try:
+        tools = MediaTools.resolve()
+    except (OSError, ValueError):
+        pytest.skip("ffmpeg is not available")
+    late = tmp_path / "late.mp4"
+    lead = tmp_path / "lead.mp4"
+    late_wav = tmp_path / "late.wav"
+    lead_wav = tmp_path / "lead.wav"
+    common = [str(tools.ffmpeg), "-hide_banner", "-loglevel", "error", "-y"]
+    subprocess.run([
+        *common, "-f", "lavfi", "-i", "testsrc=duration=1:size=160x90:rate=15",
+        "-itsoffset", "0.2", "-f", "lavfi", "-i", "sine=frequency=880:duration=0.8",
+        "-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(late),
+    ], check=True, timeout=30)
+    subprocess.run([
+        *common, "-f", "lavfi", "-i", "sine=frequency=880:duration=0.1,apad=whole_dur=1",
+        "-itsoffset", "0.3", "-f", "lavfi", "-i", "testsrc=duration=0.7:size=160x90:rate=15",
+        "-map", "1:v:0", "-map", "0:a:0", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(lead),
+    ], check=True, timeout=30)
+    tools.extract_wav(late, late_wav, 30)
+    tools.extract_wav(lead, lead_wav, 30)
+    assert _pcm_rms(late_wav, 0, 100) < 400
+    assert _pcm_rms(late_wav, 300, 500) > 1000
+    assert _pcm_rms(lead_wav, 0, 200) < 400
 
 
 def test_real_segment_id_is_accepted_for_regen():

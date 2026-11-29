@@ -75,6 +75,22 @@ def parse_srt(path: Path) -> list[dict]:
     return cues
 
 
+def speech_publish_plan(
+    cues: list[dict], duration_ms: int, *, word_timestamps_skipped: bool, has_existing: bool,
+) -> tuple[str, str]:
+    """publish / empty / keep。正常な無発話だけ既存SRTを外し、異常や語時刻の欠落では前回を残す。"""
+    if word_timestamps_skipped and has_existing:
+        return "keep", "語時刻を取得できなかったため前回の音声SRTを保持しました"
+    if duration_ms <= 0:
+        return "keep", "媒体長が不明なため音声SRTを更新しません"
+    rendered = render_speech_srt(cues, duration_ms)
+    if cues and not rendered:
+        return "keep", "有効な発話時刻が無かったため既存の音声SRTを保持しました"
+    if not rendered:
+        return "empty", ""
+    return "publish", ""
+
+
 def render_speech_srt(cues: list[dict], duration_ms: int) -> bytes:
     """音声認識結果をUTF-8 SRTへ変換する。空・逆転・媒体の外は出さず、掛かるcueだけ媒体長へ収める。"""
     if duration_ms <= 0:
@@ -575,9 +591,24 @@ class SubtitlePipeline:
                     ))
                 return {"segment_id": seg_id, "speech_state": status, "error": reason}
 
-            srt_bytes = render_speech_srt(cues, seg.duration_ms or 0)
-            if not srt_bytes:
+            has_existing = bool(
+                seg.speech_path and seg.speech_volume_id and seg.speech_file_id and Path(seg.speech_path).is_file()
+            )
+            plan, hold_reason = speech_publish_plan(
+                cues, int(seg.duration_ms or 0),
+                word_timestamps_skipped=(reason == "word_timestamps_skipped"),
+                has_existing=has_existing,
+            )
+            if plan == "keep":
+                with self.engine.begin() as connection:
+                    connection.execute(segments.update().where(segments.c.id == seg_id).values(
+                        speech_state="failed", speech_error=hold_reason[:200], speech_duration_ms=elapsed_ms,
+                        speech_updated_at=now_iso,
+                    ))
+                return {"segment_id": seg_id, "speech_state": "failed", "error": hold_reason}
+            if plan == "empty":
                 return self._finish_speech_empty(seg, None, started_m)
+            srt_bytes = render_speech_srt(cues, int(seg.duration_ms or 0))
 
             target = video_path.with_name(video_path.stem + "_speech.srt")
             existing_id = (int(seg.speech_volume_id), int(seg.speech_file_id)) if seg.speech_volume_id and seg.speech_file_id else None
@@ -688,12 +719,15 @@ class SubtitlePipeline:
             if proc.returncode != 0:
                 return "failed", [], err.decode("utf-8", errors="replace").strip() or f"音声認識エラー（終了コード {proc.returncode}）"
             payload = json.loads(out.decode("utf-8"))
-            cues = payload.get("cues", [])
-            if payload.get("word_timestamps") == "skipped":
-                logger.warning("語時刻を取得できなかったためセグメント時刻を使用します")
+            if not isinstance(payload, dict) or not isinstance(payload.get("cues"), list):
+                return "failed", [], "音声認識の応答にcueがありません"
+            cues = payload["cues"]
+            skipped = payload.get("word_timestamps") == "skipped"
+            if skipped:
+                logger.warning("語時刻を取得できなかったため、既存の音声SRTがある再生成は前回を保持します")
             if cues:
                 logger.info("音声認識 cue=%s %s", len(cues), quality_counts(cues))
-            return "completed", cues, ""
+            return "completed", cues, "word_timestamps_skipped" if skipped else ""
 
     # ------------------------------------------------------------ 統合ASS生成
     def run_ass_for_segment(self, seg_id: str) -> dict:
@@ -968,7 +1002,9 @@ class SubtitlePipeline:
             sa.select(
                 segments.c.id, segments.c.session_id, segments.c.segment_no, segments.c.speech_state,
                 segments.c.speech_path, segments.c.speech_volume_id, segments.c.speech_file_id,
-                broadcasts.c.platform, broadcasts.c.account, sessions.c.started_at,
+                segments.c.started_at.label("segment_started_at"), segments.c.wall_started_at,
+                segments.c.sync_offset_ms, broadcasts.c.platform, broadcasts.c.account,
+                sessions.c.started_at.label("session_started_at"),
             )
             .select_from(segments.join(sessions, segments.c.session_id == sessions.c.id).join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id))
             .where(segments.c.state == "valid")
@@ -1019,7 +1055,10 @@ class SubtitlePipeline:
                     "segment_no": seg["segment_no"],
                     "account": seg["account"],
                     "platform": seg["platform"],
-                    "session_started_at": seg["started_at"],
+                    "session_started_at": seg["session_started_at"],
+                    "segment_started_at": seg["segment_started_at"],
+                    "wall_started_at": seg["wall_started_at"],
+                    "sync_offset_ms": seg["sync_offset_ms"],
                 })
         all_cues.sort(key=lambda c: (c["session_started_at"], c["segment_no"], c["start_ms"], c["segment_id"]), reverse=(order == "desc"))
         total = len(all_cues)

@@ -199,31 +199,35 @@ class MediaTools:
         audio_filter = speech_audio_filter(skew_ms)
         job = Job()
         end = time.monotonic() + timeout
-        proc = subprocess.Popen([
-            str(self.ffmpeg), "-hide_banner", "-loglevel", log_level, "-nostdin", "-y",
-            "-protocol_whitelist", "file,pipe", "-dts_delta_threshold", "86400", "-i", str(source),
-            "-map", "0:a:0", "-vn", "-af", audio_filter, "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(destination),
-        ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        try:
-            job.attach(proc)
-            while proc.poll() is None:
-                if stop is not None and stop.is_set():
+        with tempfile.TemporaryFile(dir=destination.parent) as err_fp:
+            proc = subprocess.Popen([
+                str(self.ffmpeg), "-hide_banner", "-loglevel", log_level, "-nostdin", "-y",
+                "-protocol_whitelist", "file,pipe", "-dts_delta_threshold", "86400", "-i", str(source),
+                "-map", "0:a:0", "-vn", "-af", audio_filter, "-ac", "1", "-ar", "16000",
+                "-c:a", "pcm_s16le", str(destination),
+            ], stdout=subprocess.DEVNULL, stderr=err_fp, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            try:
+                job.attach(proc)
+                while proc.poll() is None:
+                    if stop is not None and stop.is_set():
+                        job.close()
+                        proc.wait(timeout=5)
+                        raise MediaInterrupted("停止要求により音声抽出を中断しました")
+                    if time.monotonic() >= end:
+                        job.close()
+                        proc.wait(timeout=5)
+                        raise subprocess.TimeoutExpired(proc.args, timeout)
+                    if stop is not None:
+                        stop.wait(0.1)
+                    else:
+                        time.sleep(0.1)
+                if proc.returncode != 0:
+                    err_fp.seek(0)
+                    detail = err_fp.read()[-500:].decode("utf-8", errors="replace").strip().replace("\n", " ")
+                    raise RuntimeError(detail[:200] or f"ffmpeg が終了コード {proc.returncode} で失敗しました")
+            finally:
+                if job.handle:
                     job.close()
-                    proc.wait(timeout=5)
-                    raise MediaInterrupted("停止要求により音声抽出を中断しました")
-                if time.monotonic() >= end:
-                    job.close()
-                    proc.wait(timeout=5)
-                    raise subprocess.TimeoutExpired(proc.args, timeout)
-                if stop is not None:
-                    stop.wait(0.1)
-                else:
-                    time.sleep(0.1)
-            if proc.returncode != 0:
-                raise subprocess.CalledProcessError(proc.returncode, proc.args)
-        finally:
-            if job.handle:
-                job.close()
         return destination
 
     def _av_skew_ms(self, source: Path, timeout: float) -> int:

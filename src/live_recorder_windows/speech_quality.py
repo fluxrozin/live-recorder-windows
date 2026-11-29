@@ -12,7 +12,12 @@ _MIN_REPEAT_CHARS = 12
 _REPEAT_WINDOW = 30.0
 _MIN_LOOP_UNIT = 4
 _LONG_SPAN = 30.0
+_SPARSE_MIN_SECONDS = 8.0
+_SPARSE_SECONDS_PER_CHAR = 1.5
 _HIGH_NO_SPEECH = 0.6
+_APPROX_MIN_CHARS = 8
+_APPROX_MAX_SPAN = 4
+_APPROX_MAX_DISTANCE = 2
 _CLAUSE_SPLIT = re.compile(r"[。．.！!？?、,，]+")
 _SEPARATORS = re.compile(r"[\s\u3000。．.！!？?、,，・…]+")
 # これ以上空いた語は、同じ発話の塊に入れない。
@@ -78,14 +83,12 @@ def refine_cue_times(cues: list[SpeechCue], words: tuple[SpeechWord, ...]) -> li
         text = cue.text.strip()
         if not text or cue.end <= cue.start:
             continue
-        start, end, source = cue.start, cue.end, "segment"
-        span = _refine_span(cue, ordered) if ordered else None
-        if span is not None:
-            start, end = span
-            source = "word_alignment"
+        start, end, source, extra = _select_alignment(cue, ordered)
         start_ms, end_ms = _ms_pair(start, end)
         raw_start_ms, raw_end_ms = _ms_pair(cue.start, cue.end)
         flags = _quality_flags(text, start, end, cue, previous, previous_end)
+        if extra:
+            flags.append(extra)
         previous = text
         previous_end = end
         refined.append({
@@ -107,37 +110,126 @@ def quality_counts(cues: list[dict]) -> dict[str, int]:
     """診断用の件数。本文は含めない。"""
     counts: dict[str, int] = {}
     for cue in cues:
-        if cue.get("timing_source") == "word_alignment":
-            counts["word_alignment"] = counts.get("word_alignment", 0) + 1
+        source = cue.get("timing_source")
+        if source in {"word_alignment", "approximate_alignment"}:
+            counts[source] = counts.get(source, 0) + 1
         for flag in cue.get("quality_flags") or ():
             if isinstance(flag, str) and flag:
                 counts[flag] = counts.get(flag, 0) + 1
     return counts
 
 
-def _refine_span(cue: SpeechCue, words: tuple[SpeechWord, ...]) -> tuple[float, float] | None:
+def _select_alignment(
+    cue: SpeechCue, words: tuple[SpeechWord, ...],
+) -> tuple[float, float, str, str | None]:
+    """完全一致、互換正規化、一箇所の近似の順。候補が複数なら寄せない。"""
+    if not words:
+        return cue.start, cue.end, "segment", None
     inside = [
         word for word in words
         if word.text and word.start >= cue.start - _SEGMENT_EDGE and word.end <= cue.end + _SEGMENT_EDGE
     ]
-    span = _aligned_span(cue.text, inside)
-    if span is None:
-        return None
-    start, end = span
-    if start < cue.start - _SEGMENT_EDGE or end > cue.end + _SEGMENT_EDGE or end <= start:
-        return None
-    return start, end
+    runs = _dense_runs(inside)
+    exact = _unique_spans(_exact_spans(cue, runs, compat=False))
+    if len(exact) > 1:
+        return cue.start, cue.end, "segment", "ambiguous_alignment"
+    if len(exact) == 1:
+        return exact[0][0], exact[0][1], "word_alignment", None
+    folded = _unique_spans(_exact_spans(cue, runs, compat=True))
+    if len(folded) > 1:
+        return cue.start, cue.end, "segment", "ambiguous_alignment"
+    if len(folded) == 1:
+        return folded[0][0], folded[0][1], "word_alignment", None
+    compact = _fold(cue.text, compat=True)
+    if len(compact) >= _APPROX_MIN_CHARS:
+        approximate = _unique_spans(_approximate_spans(compact, runs, cue))
+        if len(approximate) > 1:
+            return cue.start, cue.end, "segment", "ambiguous_alignment"
+        if len(approximate) == 1:
+            return approximate[0][0], approximate[0][1], "approximate_alignment", "approximate_alignment"
+    return cue.start, cue.end, "segment", "alignment_miss"
 
 
-def _aligned_span(text: str, words: list[SpeechWord]) -> tuple[float, float] | None:
-    compact = _normalize(text)
+def _exact_spans(cue: SpeechCue, runs: list[list[SpeechWord]], *, compat: bool) -> list[tuple[float, float]]:
+    compact = _fold(cue.text, compat=compat)
     if not compact:
-        return None
-    for run in _dense_runs(words):
-        covered = _cover(compact, run)
-        if covered is not None:
-            return covered
-    return None
+        return []
+    found = []
+    for run in runs:
+        span = _cover(compact, run, compat=compat)
+        if span is not None and _span_inside(cue, span):
+            found.append(span)
+    return found
+
+
+def _approximate_spans(
+    compact: str, runs: list[list[SpeechWord]], cue: SpeechCue,
+) -> list[tuple[float, float]]:
+    found = []
+    for run in runs:
+        pieces = [(word, _fold(word.text, compat=True)) for word in run]
+        pieces = [(word, token) for word, token in pieces if token]
+        for start in range(len(pieces)):
+            for end in range(start + 1, len(pieces) + 1):
+                tokens = "".join(token for _, token in pieces[start:end])
+                if not _one_mismatch(compact, tokens):
+                    continue
+                span = (pieces[start][0].start, pieces[end - 1][0].end)
+                if _span_inside(cue, span):
+                    found.append(span)
+    return found
+
+
+def _unique_spans(spans: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    unique: dict[tuple[int, int], tuple[float, float]] = {}
+    for start, end in spans:
+        unique[(int(round(start * 1000)), int(round(end * 1000)))] = (start, end)
+    return list(unique.values())
+
+
+def _span_inside(cue: SpeechCue, span: tuple[float, float]) -> bool:
+    start, end = span
+    return start >= cue.start - _SEGMENT_EDGE and end <= cue.end + _SEGMENT_EDGE and end > start
+
+
+def _one_mismatch(cue: str, tokens: str) -> bool:
+    """完全一致は除外し、食い違いが一箇所・各4文字以内・編集距離2以内のときだけ真。"""
+    if not cue or not tokens or cue == tokens:
+        return False
+    prefix = 0
+    limit = min(len(cue), len(tokens))
+    while prefix < limit and cue[prefix] == tokens[prefix]:
+        prefix += 1
+    suffix = 0
+    while (
+        suffix < len(cue) - prefix
+        and suffix < len(tokens) - prefix
+        and cue[-1 - suffix] == tokens[-1 - suffix]
+    ):
+        suffix += 1
+    cue_span = cue[prefix:len(cue) - suffix]
+    token_span = tokens[prefix:len(tokens) - suffix]
+    if not cue_span or not token_span:
+        return False
+    if len(cue_span) > _APPROX_MAX_SPAN or len(token_span) > _APPROX_MAX_SPAN:
+        return False
+    return _edit_distance(cue_span, token_span) <= _APPROX_MAX_DISTANCE
+
+
+def _edit_distance(left: str, right: str) -> int:
+    if abs(len(left) - len(right)) > _APPROX_MAX_DISTANCE:
+        return _APPROX_MAX_DISTANCE + 1
+    previous = list(range(len(right) + 1))
+    for index, char in enumerate(left, 1):
+        current = [index]
+        for column, other in enumerate(right, 1):
+            current.append(min(
+                current[-1] + 1,
+                previous[column] + 1,
+                previous[column - 1] + (char != other),
+            ))
+        previous = current
+    return previous[-1]
 
 
 def _dense_runs(words: list[SpeechWord]) -> list[list[SpeechWord]]:
@@ -152,12 +244,12 @@ def _dense_runs(words: list[SpeechWord]) -> list[list[SpeechWord]]:
     return runs
 
 
-def _cover(compact: str, run: list[SpeechWord]) -> tuple[float, float] | None:
+def _cover(compact: str, run: list[SpeechWord], *, compat: bool) -> tuple[float, float] | None:
     """正規化した本文の先頭から末尾までを、この塊が順に覆うときだけ時刻を返す。"""
     pos = 0
     used: list[SpeechWord] = []
     for word in run:
-        token = _normalize(word.text)
+        token = _fold(word.text, compat=compat)
         if not token:
             continue
         if pos == len(compact):
@@ -198,6 +290,8 @@ def _quality_flags(
         flags.append("repeat_cue")
     if end - start > _LONG_SPAN:
         flags.append("long_span")
+    if end - start > _SPARSE_MIN_SECONDS and (end - start) / max(len(text), 1) > _SPARSE_SECONDS_PER_CHAR:
+        flags.append("sparse_span")
     if cue.no_speech_prob >= _HIGH_NO_SPEECH:
         flags.append("high_no_speech")
     return flags
@@ -208,6 +302,12 @@ def _has_lexical(text: str) -> bool:
 
 
 def _normalize(text: str) -> str:
+    return _fold(text, compat=False)
+
+
+def _fold(text: str, *, compat: bool) -> str:
+    if compat:
+        text = unicodedata.normalize("NFKC", text)
     return _SEPARATORS.sub("", text).casefold()
 
 

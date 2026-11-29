@@ -11,7 +11,8 @@
         {% for c in cues %}
         <tr>
           <td class="num nowrap">{{ c.start_ms|hms(ms=True) }} — {{ c.end_ms|hms(ms=True) }}</td>
-          <td class="nowrap"><a href="/recordings/{{ c.session_id }}">{{ c.account }}</a> <span class="num">s{{ c.segment_no }}</span></td>
+          <td class="nowrap"><a href="/recordings/{{ c.session_id }}">{{ c.account }}</a> <span class="num">s{{ c.segment_no }}</span>
+            <div class="sub">媒体0秒 {{ c.segment_started_at|dt }} · 壁時計 {{ c.wall_started_at|dt }} · 補正 {{ (c.sync_offset_ms or 0)|num }} ms</div></td>
           <td>{{ c.text }}</td>
         </tr>
         {% endfor %}
