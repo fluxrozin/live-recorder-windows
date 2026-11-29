@@ -61,6 +61,34 @@ def test_comment_srt_formatting_rules():
     assert b"00:00:01,500 --> 00:00:05,500" in srt_bytes
 
 
+def test_comment_before_media_is_left_out_of_srt():
+    """録画先頭より前のコメントは0秒に挿入しない。"""
+    media = datetime(2026, 11, 29, 0, 23, 53, tzinfo=UTC)
+    Row = type("Row", (), {})
+
+    def mk(i, at, body):
+        row = Row()
+        row.id = i
+        row.event_id = str(i)
+        row.posted_at = at.isoformat()
+        row.received_at = row.posted_at
+        row.body = body
+        row.author = ""
+        row.author_id = "caster"
+        row.author_name = "配信者"
+        row.is_anonymous = False
+        row.anonymous_number = None
+        return row
+
+    before = mk(1, media - timedelta(seconds=8), "開始メッセージ")
+    inside = mk(2, media + timedelta(seconds=2), "本編")
+    raw = render_srt([before, inside], media, 20_000, 4000)
+    text = raw.decode("utf-8")
+    assert "開始メッセージ" not in text
+    assert "00:00:00,000" not in text
+    assert "本編" in text
+
+
 def test_ass_rendering_keeps_emoji_and_lane_saturation():
     ass_cfg = {
         "speech_gap_threshold_seconds": 0.4,

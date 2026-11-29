@@ -102,7 +102,13 @@ class TwitCasting:
         if response.status_code == 403:
             raise ExternalHeld("公式APIの利用制限またはアクセス制限を確認しました")
         if response.status_code != 200:
-            raise ExternalHeld(f"公式API応答: HTTP {response.status_code}")
+            payload = None
+            if response.status_code == 404 and len(response.content) <= 1_000_000:
+                try:
+                    payload = response.json()
+                except ValueError:
+                    payload = None
+            raise ApiResponse(response.status_code, payload)
         if len(response.content) > 1_000_000 or "json" not in response.headers.get("Content-Type", "").lower():
             raise ExternalHeld("公式APIの応答形式を確認できません")
         return response.json()
@@ -118,6 +124,18 @@ class TwitCasting:
     ) -> str:
         policy = self.settings["comments"]["twitcasting"]
         max_errors = int(self.settings["recording"]["reconnect_max_attempts"])
+
+        def closed_state() -> str:
+            if not confirmed:
+                return "failed" if had_gap else "partial"
+            return "partial" if had_gap else "complete"
+
+        def stop_for_end() -> None:
+            if hasattr(stop, "stop_session"):
+                stop.stop_session("broadcast_ended")
+            else:
+                stop.set()
+
         cursor = None
         if engine is not None and session_id is not None:
             with engine.connect() as connection:
@@ -159,12 +177,10 @@ class TwitCasting:
             try:
                 polls += 1
                 if polls == 1 or polls % 4 == 0:
-                    if self.current(deadline).external_id != movie.external_id:
-                        if hasattr(stop, "stop_session"):
-                            stop.stop_session("broadcast_ended")
-                        else:
-                            stop.set()
-                        return "changed_broadcast"
+                    ended = self._broadcast_ended(movie, deadline)
+                    if ended is True:
+                        stop_for_end()
+                        return closed_state()
                 new_cursor, reached, gap_reason = self._comment_pages(
                     movie, save, started, cursor, deadline, stop, policy["page_size"],
                 )
@@ -194,6 +210,15 @@ class TwitCasting:
                     stop.set()
                 return "restricted"
             except (ExternalHeld, ValueError, TypeError, KeyError, httpx.HTTPError, OverflowError) as exc:
+                if isinstance(exc, ApiResponse) and exc.status == 404:
+                    ended = self._broadcast_ended(movie, deadline)
+                    if ended is True:
+                        stop_for_end()
+                        return closed_state()
+                    if ended is None:
+                        stop.wait(max(0.0, min(backoff, deadline - time.monotonic())))
+                        backoff = min(120.0, backoff * 2.0)
+                        continue
                 consecutive_errors += 1
                 need_reserve = True
                 had_gap = True
@@ -211,9 +236,24 @@ class TwitCasting:
                 backoff = min(120.0, backoff * 2.0)
                 continue
             stop.wait(max(0, min(policy["twitcasting_comment_poll_seconds"], deadline - time.monotonic())))
-        if not confirmed:
-            return "failed" if had_gap else "partial"
-        return "partial" if had_gap else "complete"
+        return closed_state()
+
+    def _broadcast_ended(self, movie: Broadcast, deadline: float) -> bool | None:
+        """True は配信終了。False は同じ配信の継続。None は終了と断定できない。"""
+        try:
+            live = self.current(deadline)
+        except Restricted:
+            return None
+        except ApiResponse as exc:
+            if exc.status != 404:
+                raise
+            kind, _, _ = probe_current_live_response(self.grant.account, exc.status, exc.payload)
+            return True if kind == "OFFLINE" else None
+        except ExternalHeld as exc:
+            if "配信中であることを確認できません" in str(exc):
+                return True
+            raise
+        return live.external_id != movie.external_id
 
     def _comment_pages(self, movie, save, started, cursor, deadline, stop, limit):
         """公式コメントは新しい順。IDの欠番は欠損にしない。
@@ -240,7 +280,7 @@ class TwitCasting:
             )
             if not items:
                 return cursor, True, None
-            self._store_new_comments(items, cursor_n, started, save, seen)
+            self._store_new_comments(items, cursor_n, started, save, seen, movie.account)
             if all_count > 0 and len(seen) >= all_count:
                 return str(max(seen)), True, None
         return self._offset_comment_walk(
@@ -267,7 +307,7 @@ class TwitCasting:
                 else:
                     contradictory = True
                 break
-            fresh, saw_boundary = self._store_new_comments(items, cursor_n, started, save, seen)
+            fresh, saw_boundary = self._store_new_comments(items, cursor_n, started, save, seen, movie.account)
             if saw_boundary or (all_count > 0 and len(seen) >= all_count):
                 exhausted = True
                 break
@@ -295,7 +335,7 @@ class TwitCasting:
         return payload["all_count"], items
 
     @staticmethod
-    def _store_new_comments(items, cursor_n, started, save, seen: set[int]) -> tuple[bool, bool]:
+    def _store_new_comments(items, cursor_n, started, save, seen: set[int], account: str | None = None) -> tuple[bool, bool]:
         events = []
         fresh = False
         saw_boundary = False
@@ -309,7 +349,7 @@ class TwitCasting:
             if cursor_n is not None and number <= cursor_n:
                 saw_boundary = True
                 continue
-            if _posted_before_start(event.posted_at, started):
+            if _posted_before_start(event.posted_at, started, author_id=event.author_id, account=account):
                 continue
             events.append(event)
         if events:
@@ -319,6 +359,15 @@ class TwitCasting:
 
 class Restricted(ExternalHeld):
     pass
+
+
+class ApiResponse(ExternalHeld):
+    """公式APIの非成功応答。404本文は配信終了判定に使う。"""
+
+    def __init__(self, status: int, payload):
+        super().__init__(f"公式API応答: HTTP {status}")
+        self.status = status
+        self.payload = payload if isinstance(payload, dict) else None
 
 
 def parse_current_live(account: str, payload: dict) -> Broadcast:
@@ -344,11 +393,29 @@ def parse_current_live(account: str, payload: dict) -> Broadcast:
     )
 
 
-def _posted_before_start(posted: datetime | None, started: datetime) -> bool:
-    """開始秒と同じ秒のコメントは落とさない（秒未満の差だけで先頭を欠落させない）。"""
+def comment_collection_floor(mode: str, acquired_at: datetime, platform_started_at: str | None) -> datetime:
+    """自動録画の下限は公式APIの配信開始時刻。検知時刻では開始直後のコメントを落とさない。"""
+    if mode == "auto" and isinstance(platform_started_at, str) and platform_started_at:
+        try:
+            floor = datetime.fromisoformat(platform_started_at)
+        except ValueError:
+            return acquired_at
+        if floor.tzinfo is None:
+            floor = floor.replace(tzinfo=UTC)
+        return floor.astimezone(UTC)
+    return acquired_at
+
+
+def _posted_before_start(
+    posted: datetime | None, started: datetime, *, author_id: str | None = None, account: str | None = None,
+) -> bool:
+    """下限と同じ秒のコメントは残す。配信者の開始メッセージは開始1秒前まで残す。"""
     if posted is None:
         return False
-    return int(posted.timestamp()) < int(started.timestamp())
+    delta = int(started.timestamp()) - int(posted.timestamp())
+    if delta <= 0:
+        return False
+    return not (account and author_id == account and delta <= 1)
 
 
 def parse_comment(item: dict) -> Comment:
@@ -559,12 +626,13 @@ def record_live(
         budget = Budget(shared / "external-budget.sqlite3", lock_path=shared / "external.lock")
         adapter = TwitCasting(http, budget, grant, settings)
         expiry = time.monotonic() + duration
+        acquired_at = datetime.now(UTC)
         raw_movie = adapter.current(expiry)
         movie = Broadcast(
             raw_movie.platform, raw_movie.account, raw_movie.external_id, raw_movie.title,
             room_id=raw_movie.room_id, streamer_id=streamer_id, platform_started_at=raw_movie.platform_started_at,
         )
-        started = datetime.now(UTC)
+        started = comment_collection_floor(mode, acquired_at, movie.platform_started_at)
 
         def _recheck_same_movie() -> bool | None:
             try:

@@ -27,6 +27,7 @@ from live_recorder_windows.streamers import avatar_mark, create_streamer
 from live_recorder_windows.tiktok import explicit_age_restriction
 from live_recorder_windows.twitcasting import (
     TwitCasting,
+    comment_collection_floor,
     parse_ws_anonymous_number,
     run_anonymous_ws_helper,
 )
@@ -157,6 +158,75 @@ def _comment_client(handler, directory: Path) -> tuple[TwitCasting, httpx.Client
     grant = SimpleNamespace(account="bob", expires=time.time() + 120, api_requests=100)
     client = httpx.Client(base_url="https://apiv2.twitcasting.tv", transport=httpx.MockTransport(handler))
     return TwitCasting(client, budget, grant, settings), client
+
+
+def test_comment_collection_completes_when_the_movie_ends(tmp_path):
+    """配信終了の404はコメント欠損にしない。確認済みなら収集完了でSRTを保留にしない。"""
+    calls = {"live": 0, "comments": 0}
+    created = int(datetime.now(UTC).timestamp())
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "current_live" in str(req.url):
+            calls["live"] += 1
+            return httpx.Response(200, json={"movie": {
+                "id": "777", "is_live": calls["live"] == 1, "is_protected": False,
+                "is_membership": False, "is_premier": False, "title": "tc", "created": created,
+            }})
+        calls["comments"] += 1
+        if calls["comments"] == 1:
+            return httpx.Response(200, json={
+                "movie_id": "777", "all_count": 1, "comments": [_comment_item(1, created)],
+            })
+        return httpx.Response(404, json={"error": {"code": 404, "message": "not found"}})
+
+    adapter, client = _comment_client(handler, tmp_path)
+    saved: list[str] = []
+    stop = threading.Event()
+    movie = Broadcast("twitcasting", "bob", "777", "tc")
+    try:
+        status = adapter.collect(
+            movie, lambda events: saved.extend(event.event_id for event in events),
+            datetime.fromtimestamp(created - 5, UTC), time.monotonic() + 10, stop,
+        )
+    finally:
+        client.close()
+    assert status == "complete"
+    assert saved == ["1"]
+    assert stop.is_set()
+
+
+def test_auto_comment_floor_keeps_opening_comments(tmp_path):
+    """自動録画は配信開始時刻以降を残す。検知時刻より前でも開始直後のコメントを捨てない。"""
+    broadcast_start = int(datetime.now(UTC).timestamp()) - 40
+    detected = datetime.fromtimestamp(broadcast_start + 30, UTC)
+    floor = comment_collection_floor("auto", detected, datetime.fromtimestamp(broadcast_start, UTC).isoformat())
+    assert int(floor.timestamp()) == broadcast_start
+    instant = comment_collection_floor("instant", detected, datetime.fromtimestamp(broadcast_start, UTC).isoformat())
+    assert int(instant.timestamp()) == int(detected.timestamp())
+
+    saved: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        offset = int(req.url.params.get("offset", "0"))
+        comments = [] if offset else [
+            _comment_item(3, broadcast_start + 20),
+            _comment_item(2, broadcast_start + 1),
+            _comment_item(1, broadcast_start - 5),
+        ]
+        return httpx.Response(200, json={"movie_id": "777", "all_count": 3, "comments": comments})
+
+    adapter, client = _comment_client(handler, tmp_path)
+    movie = Broadcast("twitcasting", "bob", "777", "tc")
+    stop = threading.Event()
+    try:
+        cursor, reached, reason = adapter._comment_pages(
+            movie, lambda events: saved.extend(event.event_id for event in events),
+            floor, None, time.monotonic() + 10, stop, 50,
+        )
+    finally:
+        client.close()
+    assert (cursor, reached, reason) == ("3", True, None)
+    assert saved == ["3", "2"]
 
 
 def test_twitcasting_pages_keep_sparse_ids_and_a_quiet_slice(tmp_path):
