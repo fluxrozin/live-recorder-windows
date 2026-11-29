@@ -508,3 +508,132 @@ def test_streamers_click_then_multiple_arrow_keys_reorder(tmp_path):
         uv_server.should_exit = True
         server_thread.join(timeout=10)
         engine.dispose()
+
+
+def test_sidebar_navigation_keeps_confirmed_shell(tmp_path):
+    """画面遷移の再取得中も、確認済みの録画バッジと表示時点を未確認に落とさない。"""
+    import asyncio
+
+    import uvicorn
+    from playwright.sync_api import sync_playwright
+
+    from live_recorder_windows.database import open_database
+    from live_recorder_windows.runtime import Target
+    from live_recorder_windows.server import Service
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    root = tmp_path.resolve() / "ui_nav_fresh"
+    prepare_dedicated(Path.cwd(), root, port)
+    target = Target.resolve(root)
+    _, settings = target.load()
+    data, state, rec = target.directories(settings)
+    data.mkdir(parents=True, exist_ok=True)
+    state.mkdir(parents=True, exist_ok=True)
+    engine = open_database(data / "live-recorder.sqlite3", 5000)
+    service = Service(target, settings, engine, True, rec, data_dir=data, state_dir=state, allow_external=False)
+    uv_config = uvicorn.Config(service.app, host="127.0.0.1", port=port, lifespan="off", access_log=False)
+    uv_server = uvicorn.Server(uv_config)
+    uv_server.install_signal_handlers = lambda: None
+
+    def _run_server() -> None:
+        async def _serve() -> None:
+            service.events.loop = asyncio.get_running_loop()
+            await uv_server.serve()
+
+        asyncio.run(_serve())
+
+    server_thread = threading.Thread(target=_run_server, daemon=True)
+    server_thread.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        wait_for(lambda: uv_server.started, 10, "uvicorn server did not start")
+        with sync_playwright() as p:
+            browser = None
+            for launch_kwargs in (
+                {"channel": "chrome", "args": ["--no-sandbox"]},
+                {"channel": "msedge", "args": ["--no-sandbox"]},
+                {},
+            ):
+                try:
+                    browser = p.chromium.launch(**launch_kwargs)
+                    break
+                except Exception:
+                    continue
+            if browser is None:
+                pytest.skip("No Playwright Chromium/Chrome/Edge browser available")
+            held = []
+            paused = [True]
+
+            def hold(route):
+                if paused[0]:
+                    held.append(route)
+                    return
+                route.continue_()
+
+            def release():
+                paused[0] = False
+                while held:
+                    pending = held.pop(0)
+                    try:
+                        pending.continue_()
+                    except Exception:
+                        pass
+
+            try:
+                page = browser.new_page()
+                page.add_init_script("""
+                    window.__staleFlash = [];
+                    const NativeEventSource = window.EventSource;
+                    window.EventSource = class extends NativeEventSource {
+                      constructor(url) { super(url); window.liveEvents = this; }
+                    };
+                    const note = () => {
+                      const fresh = document.querySelector("#freshness");
+                      const badge = document.querySelector("#top-badge");
+                      if (!fresh || !badge) return;
+                      const ft = fresh.textContent || "";
+                      const bt = badge.textContent || "";
+                      if (ft.includes("古い情報") || bt.includes("現在の録画状態は未確認") || fresh.dataset.stale === "true")
+                        window.__staleFlash.push(ft + " / " + bt);
+                    };
+                    new MutationObserver(note).observe(document.documentElement, {
+                      subtree: true, childList: true, characterData: true, attributes: true
+                    });
+                """)
+                page.route("**/partials/**", hold)
+                page.route("**/api/v1/models", hold)
+                page.route("**/api/v1/settings", hold)
+                hrefs = ["/", "/streamers", "/recordings", "/comments", "/speech", "/system", "/logs", "/settings"]
+                for href in hrefs:
+                    paused[0] = True
+                    with page.expect_response("**/api/v1/health") as caught:
+                        if href == "/":
+                            page.goto(base + href, wait_until="domcontentloaded")
+                        else:
+                            page.locator(f'a.nav-link[href="{href}"]').click()
+                    assert caught.value.ok, href
+                    page.wait_for_timeout(250)
+                    flash = page.evaluate("() => window.__staleFlash.slice()")
+                    assert flash == [], (href, flash)
+                    assert page.locator("#freshness").get_attribute("data-stale") == "false"
+                    assert "表示時点" in page.locator("#freshness").inner_text()
+                    assert "録画なし" in page.locator("#top-badge").inner_text()
+                    release()
+                page.wait_for_timeout(400)
+                assert page.evaluate("() => window.__staleFlash.slice()") == []
+                page.evaluate("() => window.liveEvents.dispatchEvent(new Event('error'))")
+                page.wait_for_function("() => document.querySelector('#freshness').dataset.stale === 'true'")
+                assert "古い情報" in page.locator("#freshness").inner_text()
+                assert "現在の録画状態は未確認" in page.locator("#top-badge").inner_text()
+                page.evaluate("() => window.liveEvents.dispatchEvent(new Event('ready'))")
+                page.locator('#freshness[data-stale="false"]').wait_for()
+                assert "未確認" not in page.locator("#top-badge").inner_text()
+            finally:
+                release()
+                browser.close()
+    finally:
+        uv_server.should_exit = True
+        server_thread.join(timeout=10)
+        engine.dispose()

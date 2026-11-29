@@ -15,7 +15,7 @@
   const state = {
     connected: false, dirty: new Set(), syncing: new Set(), failed: new Set(),
     inflight: null, failures: 0, generation: 0, timer: null, beat: Date.now(),
-    stale: true, es: null, lastOk: new Date()
+    stale: false, es: null, lastOk: new Date(), timeLabel: ""
   };
   const modelActions = new Set();
   const updatingStreamers = new Set();
@@ -73,10 +73,12 @@
 
   // ---------- 鮮度 ----------
   const fresh = $("#freshness");
+  state.stale = fresh?.dataset.stale === "true";
+  state.timeLabel = (fresh?.textContent.match(/(\d{2}:\d{2}:\d{2})/) || [])[1] || clock(new Date());
   function showFresh() {
     if (!fresh) return;
     root.dataset.stale = String(state.stale);
-    const time = clock(state.lastOk);
+    const time = state.timeLabel || clock(state.lastOk);
     fresh.dataset.stale = String(state.stale);
     fresh.textContent = state.stale ? `古い情報の可能性（最終取得 ${time}）` : `表示時点 ${time}`;
   }
@@ -85,6 +87,7 @@
     state.syncing.delete(name);
     if (!state.connected || state.failed.size || state.syncing.size) return;
     state.lastOk = new Date();
+    state.timeLabel = clock(state.lastOk);
     state.stale = false;
     showFresh();
     showRecording(state.recording);
@@ -143,10 +146,11 @@
 
   // ---------- 領域の部分更新 ----------
   const regionEl = (name) => document.querySelector(`[data-region="${name}"]`);
+  // 再取得の開始では鮮度を落とさない。サーバが描いた確認済みのバッジと表示時点を保ち、
+  // 切断・取得失敗・無応答のときだけ古い情報にする。失った鮮度は再同期の成功まで戻さない。
   function markAll() {
     state.syncing = new Set($$("[data-region]").map((el) => el.dataset.region));
     state.syncing.forEach((name) => state.dirty.add(name));
-    markStale();
     schedule(0);
   }
   function markRegions(names) {
