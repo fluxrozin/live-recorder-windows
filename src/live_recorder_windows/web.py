@@ -39,6 +39,7 @@ from .logs import read_logs
 from .recorder import METRICS_INTERVAL_MS, MODE_LABEL, REQUEST_ID, SERVICE_LABEL, Rejected
 from .secrets_env import ALL_LABELS, LABELS, SPEECH_LABELS, SecretEnvironmentLocked
 from .streamers import StreamerError, avatar_mark
+from .tiktok import USER_NOT_FOUND_REASON
 
 logger = logging.getLogger("live_recorder_windows")
 
@@ -61,6 +62,19 @@ ASS_LABEL = {"pending": "待機中", "running": "処理中", "completed": "完�
 COMMENT_LABEL = {"complete": "収集完了", "partial": "一部のみ", "failed": "収集失敗", "active": "収集中", "restricted": "アクセス制限",
                  "changed_broadcast": "配信変更"}
 MONITOR_LABEL = {"LIVE": "配信中", "OFFLINE": "オフライン", "UNKNOWN": "状態不明", "ERROR": "エラー", "DISABLED": "監視OFF"}
+MONITOR_KIND = {"LIVE": "live", "OFFLINE": "idle", "DISABLED": "idle", "ERROR": "error"}
+
+
+def monitor_badge(state: str, reason: str | None = None) -> tuple[str, str]:
+    """配信バッジの種類と文言。LIVE資格のない応答だけ「配信不可」にする。"""
+    if state == "UNKNOWN" and reason == USER_NOT_FOUND_REASON:
+        return "idle", "配信不可"
+    return MONITOR_KIND.get(state, "warn"), MONITOR_LABEL.get(state, "状態不明")
+
+
+def monitor_resolved(state: str, reason: str | None = None) -> bool:
+    """配信中件数を未確認にしないでよいか。配信不可は配信していない事実として扱う。"""
+    return state in {"LIVE", "OFFLINE"} or (state == "UNKNOWN" and reason == USER_NOT_FOUND_REASON)
 
 
 def asset_version() -> str:
@@ -95,6 +109,7 @@ class Web:
         )
         self.env.globals["qs"] = lambda params, **extra: urlencode({k: v for k, v in {**params, **extra}.items() if v is not None and v != ""})
         self.env.globals["avatar_mark"] = avatar_mark
+        self.env.globals["monitor_badge"] = monitor_badge
         app = service.app
         app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
         for path, handler in {
@@ -210,12 +225,13 @@ class Web:
         sizes = [row["size_bytes"] for row in rows if row["size_bytes"] is not None]
         recording = [row for row in rows if row["recording"]]
         with self.service.engine.connect() as connection:
-            registered = connection.execute(sa.select(streamers.c.platform, streamers.c.normalized_id, streamers.c.monitor_state)
-                .where(streamers.c.registered.is_(True), streamers.c.archived_at.is_(None), streamers.c.monitoring_enabled.is_(True))).all()
+            registered = connection.execute(sa.select(
+                streamers.c.platform, streamers.c.normalized_id, streamers.c.monitor_state, streamers.c.last_error,
+            ).where(streamers.c.registered.is_(True), streamers.c.archived_at.is_(None), streamers.c.monitoring_enabled.is_(True))).all()
         live = {(r.platform, r.normalized_id) for r in registered if r.monitor_state == "LIVE"}
         live.update((r["platform"], r["account"]) for r in rows if r["broadcast_id"] is not None and not r["broadcast_ended"])
         monitored = None if self.settings["runtime"]["disable_scheduler"] else len(registered)
-        live_count = len(live) if live or (monitored and all(r.monitor_state in {"LIVE", "OFFLINE"} for r in registered)) else None
+        live_count = len(live) if live or (monitored and all(monitor_resolved(r.monitor_state, r.last_error) for r in registered)) else None
         kpi = {"recording": len(recording), "elapsed": sum(row["elapsed"] for row in recording),
                "size": sum(sizes) if sizes else None, "comments": sum(row["comments"] for row in rows),
                "monitored": monitored, "live": live_count,

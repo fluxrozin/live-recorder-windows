@@ -43,11 +43,8 @@
           </td>
           <td>
             <span class="badges">
-              {% if r.monitor_state == "LIVE" %}{{ ui.badge("live", "配信中", True) }}
-              {% elif r.monitor_state == "OFFLINE" %}{{ ui.badge("idle", "オフライン") }}
-              {% elif r.monitor_state == "DISABLED" %}{{ ui.badge("idle", "監視OFF") }}
-              {% elif r.monitor_state == "ERROR" %}{{ ui.badge("error", "エラー") }}
-              {% else %}{{ ui.badge("warn", "状態不明") }}{% endif %}
+              {% set kind, label = monitor_badge(r.monitor_state, r.last_error) %}
+              {{ ui.badge(kind, label, r.monitor_state == "LIVE") }}
               {% if r.active_session %}{{ ui.session_badges(r.active_session) }}{% endif %}
             </span>
           </td>

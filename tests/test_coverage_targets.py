@@ -43,6 +43,7 @@ from live_recorder_windows.tiktok import (
     record_tiktok_live,
 )
 from live_recorder_windows.twitcasting import record_live
+from live_recorder_windows.web import monitor_badge, monitor_resolved
 
 
 def _settings() -> dict:
@@ -112,6 +113,13 @@ def test_room_parser_rejects_malformed_payloads_and_reads_start_time():
     assert parse_room_response("alice", 200, "application/json", b"[").reason == "invalid_json"
     assert parse_room_response("alice", 200, "application/json", b"[]").reason == "unexpected_payload_type"
     assert parse_room_response("alice", 200, "application/json", b"{}").reason == "missing_data_object"
+    absent = parse_room_response(
+        "alice", 200, "application/json",
+        b'{"data":null,"extra":{},"message":"user_not_found","statusCode":19881007}',
+    )
+    assert absent.state == "UNKNOWN" and absent.reason == "user_not_found" and absent.backoff is True
+    assert parse_room_response("alice", 200, "application/json", b'{"data":null,"message":"user_not_found","statusCode":1}').reason == "missing_data_object"
+    assert parse_room_response("alice", 200, "application/json", b'{"data":null,"message":"nope","statusCode":19881007}').reason == "missing_data_object"
     assert parse_room_response("alice", 200, "application/json", b'{"data":{}}').reason == "missing_live_room"
     assert parse_room_response("alice", 200, "application/json", b'{"data":{"liveRoom":{"status":"2"}}}').reason == "invalid_room_status"
     started = int(datetime(2026, 11, 1, tzinfo=UTC).timestamp())
@@ -124,6 +132,13 @@ def test_room_parser_rejects_malformed_payloads_and_reads_start_time():
     assert parse_room_response("alice", 200, "application/json", b'{"data":{"liveRoom":{"status":9}}}').reason == "unknown_status_9"
     nested = json.dumps({"data": {"liveRoom": {"status": 2, "streamData": {"pull_data": {"stream_data": "{"}}}}}).encode()
     assert parse_room_response("alice", 200, "application/json", nested).state == "UNKNOWN"
+    assert monitor_badge("UNKNOWN", "user_not_found") == ("idle", "配信不可")
+    assert monitor_badge("UNKNOWN", "missing_data_object") == ("warn", "状態不明")
+    assert monitor_badge("OFFLINE", None) == ("idle", "オフライン")
+    assert monitor_badge("LIVE", None) == ("live", "配信中")
+    assert monitor_resolved("UNKNOWN", "user_not_found") is True
+    assert monitor_resolved("UNKNOWN", "missing_data_object") is False
+    assert monitor_resolved("ERROR", "user_not_found") is False
 
 
 def test_probe_and_record_stop_before_opening_a_stream(tmp_path):

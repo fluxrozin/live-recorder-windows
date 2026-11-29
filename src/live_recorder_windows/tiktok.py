@@ -29,6 +29,8 @@ logger = logging.getLogger("live_recorder_windows")
 
 ROOM_API_URL = "https://www.tiktok.com/api-live/user/room"
 ROOM_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:157.0) Gecko/20100101 Firefox/157.0"
+USER_NOT_FOUND_REASON = "user_not_found"
+USER_NOT_FOUND_CODE = 19881007
 MONITOR_SCOPE = "tiktok:public-room-api"
 EULER_SIGN_SCOPE = "tiktok:euler-sign"
 MONITOR_MAX_PER_MIN = 10
@@ -123,6 +125,9 @@ def parse_room_response(account: str, status_code: int, content_type: str, raw_b
 
     data = payload.get("data")
     if not isinstance(data, dict):
+        # 不存在・未配信・配信資格なしをこのAPIは区別しない。data 欠落だけでは状態不明のまま。
+        if payload.get("statusCode") == USER_NOT_FOUND_CODE and payload.get("message") == USER_NOT_FOUND_REASON:
+            return TikTokProbe("UNKNOWN", reason=USER_NOT_FOUND_REASON, http_status=200, backoff=True)
         return TikTokProbe("UNKNOWN", reason="missing_data_object", http_status=200, backoff=True)
     live_room = data.get("liveRoom")
     if not isinstance(live_room, dict):
@@ -562,6 +567,8 @@ def record_tiktok_live(
                     probe = probe_room(http, budget, account, settings, expires=expires, stop=stop)
             broadcast = probe.as_broadcast(account, streamer_id)
             if broadcast is None:
+                if probe.reason == USER_NOT_FOUND_REASON:
+                    raise ExternalHeld("配信不可のため、TikTokの配信を開始できません")
                 raise ExternalHeld(f"TikTok配信中を確認できません（{probe.state}: {probe.reason}）")
         quality = TIKTOK_QUALITY[settings["recording"]["recording_quality"]]
         verified = broadcast
