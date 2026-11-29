@@ -389,7 +389,7 @@ private:
         tray_.setToolTip(tooltip);
         actRecovery_->setVisible(showRecovery);
         const bool busy = operationInFlight_;
-        actStart_->setEnabled(!busy && configLoaded_ && (stateKey == "stopped" || stateKey == "error"));
+        actStart_->setEnabled(!busy && (stateKey == "stopped" || stateKey == "error") && (configLoaded_ || uninitializedTarget_));
         actStop_->setEnabled(!busy && configLoaded_ && (stateKey == "monitoring" || stateKey == "recording" || stateKey == "processing" || stateKey == "transition"));
         actRestart_->setEnabled(!busy && configLoaded_ && stateKey != "error");
         actOpenWeb_->setEnabled(!busy && webReady_ && !backendUrl_.isEmpty() && !openWebRequested_);
@@ -470,6 +470,7 @@ private:
                     if (selfTest_) {
                         refreshStatus();
                     } else {
+                        uninitializedTarget_ = true;
                         initialLaunch_ = false;
                         onStart(false);
                     }
@@ -498,6 +499,21 @@ private:
                     configLoaded_ = false;
                     webReady_ = false;
                     logLine(QStringLiteral("effective config unavailable code=%1 err=%2").arg(code).arg(QString::fromUtf8(err).left(160)));
+                    if (initialLaunch_ && !selfTest_) {
+                        runCli({"recovery", "inspect", "--json"}, kBootstrapTimeoutMs,
+                            [this](int inspectCode, const QByteArray &inspectOut, const QByteArray &, bool inspectTimedOut) {
+                                const auto inspected = QJsonDocument::fromJson(inspectOut).object();
+                                if (inspectCode == 0 && !inspectTimedOut
+                                    && inspected.value("reason").toString() == QLatin1String("uninitialized")) {
+                                    uninitializedTarget_ = true;
+                                    initialLaunch_ = false;
+                                    onStart(false);
+                                    return;
+                                }
+                                setVisualState("error", QStringLiteral("LiveRecorder — 設定または対象の読取に失敗（復旧・保守を確認）"), true);
+                            });
+                        return;
+                    }
                     setVisualState("error", QStringLiteral("LiveRecorder — 設定または対象の読取に失敗（復旧・保守を確認）"), true);
                 }
                 if (configLoaded_)
@@ -897,6 +913,7 @@ private:
                     && !maintReq.value("candidate_path").toString().isEmpty();
                 const bool restorePending = obj.value("restore_pending").toBool(false);
                 const bool safelyStopped = obj.value("safely_stopped").toBool(false);
+                const bool freshTarget = obj.value("reason").toString() == QLatin1String("uninitialized");
                 const QString runtimeInstance = obj.value("runtime_instance_id").toString();
                 const bool staleRuntime = !runtimeInstance.isEmpty() && obj.value("stale_runtime_state").toBool(false);
                 const bool unresponsiveOwned = !runtimeInstance.isEmpty() && obj.value("unresponsive_owned_process").toBool(false);
@@ -916,6 +933,7 @@ private:
                 box.setInformativeText(!detail.isEmpty()
                     ? detail
                     : QStringLiteral("安全停止確認済みの対象に対して、設定修復とポート／パス設定の変更を実行できます。"));
+                QPushButton *btnInit = freshTarget ? box.addButton(QStringLiteral("初期化して起動"), QMessageBox::AcceptRole) : nullptr;
                 QPushButton *btnStopUnresp = unresponsiveOwned ? box.addButton(QStringLiteral("応答しないバックエンドを停止"), QMessageBox::ActionRole) : nullptr;
                 QPushButton *btnClearStale = staleRuntime ? box.addButton(QStringLiteral("残骸実行情報を整理"), QMessageBox::ActionRole) : nullptr;
                 QPushButton *btnRestore = nullptr;
@@ -928,7 +946,10 @@ private:
                 box.exec();
 
                 auto *clicked = box.clickedButton();
-                if (btnStopUnresp && clicked == btnStopUnresp) {
+                if (btnInit && clicked == btnInit) {
+                    uninitializedTarget_ = true;
+                    onStart(false);
+                } else if (btnStopUnresp && clicked == btnStopUnresp) {
                     if (confirmDialog(QStringLiteral("応答しないバックエンドの停止確認"),
                             QStringLiteral("HTTP応答がない所有バックエンドを停止し、残骸実行情報を整理します。進行中の録画がある場合は中断される可能性があります。続行しますか？"))) {
                         retryTimer_.stop();
@@ -1085,6 +1106,7 @@ private:
     QStringList pendingLogs_;
     bool selfTest_ = false;
     bool initialLaunch_ = true;
+    bool uninitializedTarget_ = false;
     bool configLoaded_ = false;
     QString currentVisualState_ = QStringLiteral("transition");
     bool operationInFlight_ = false;

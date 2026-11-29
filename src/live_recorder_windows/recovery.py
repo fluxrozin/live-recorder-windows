@@ -49,8 +49,44 @@ def _runtime_files(target: Target, endpoint: dict):
     return entries
 
 
+def _inspection_body(target: Target, *, state: str, reason: str, detail: str) -> dict:
+    return {
+        "state": state, "project_root": str(target.root),
+        "reason": reason, "detail": detail, "writable": False, "sources": [],
+        "restore_pending": False,
+        "safely_stopped": False,
+        "stale_runtime_state": False,
+        "unresponsive_owned_process": False,
+        "unresponsive_pid": None,
+        "runtime_instance_id": None,
+        "maintenance_request": None,
+    }
+
+
+def _absent_normal_area(target: Target) -> dict | None:
+    """Classify a normal target that has no owner and no operating config.
+
+    A clean absence is uninitialized and may be created by start. Any existing
+    management area stays held and is not treated as a first start.
+    """
+    if target.dedicated or target.owner_file.exists() or target.config.exists():
+        return None
+    try:
+        target.fresh_configuration()
+    except (OSError, ValueError) as exc:
+        return _inspection_body(target, state="held", reason=type(exc).__name__, detail=str(exc))
+    return _inspection_body(
+        target, state="inspection_only", reason="uninitialized",
+        detail="管理領域がまだありません。起動すると初期化して開始します。",
+    )
+
+
 def inspect(target: Target) -> dict:
     from .maintenance import read_maintenance_request
+
+    absent = _absent_normal_area(target)
+    if absent is not None:
+        return absent
 
     reason = "ready"
     detail = ""

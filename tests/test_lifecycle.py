@@ -331,3 +331,42 @@ def test_server_start_uses_selector_event_loop_on_windows(tmp_path, monkeypatch)
     monkeypatch.setattr(server_mod.Service, "serve", fake_serve)
     server_mod.start(target)
     assert seen and "Selector" in seen[0]
+
+
+def test_deleted_local_area_is_uninitialized_until_initialize(tmp_path, monkeypatch):
+    if sys.platform != "win32":
+        pytest.skip("Windows local app data paths")
+    import shutil
+
+    from live_recorder_windows.recovery import inspect
+    from live_recorder_windows.runtime import Target, effective_config
+
+    local = tmp_path.resolve() / "Local"
+    local.mkdir()
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    repo = Path(__file__).resolve().parents[1]
+    target = Target.resolve(repo)
+
+    report = inspect(target)
+    assert report["reason"] == "uninitialized"
+    assert report["state"] == "inspection_only"
+    assert report["writable"] is False
+    assert report["safely_stopped"] is False
+    assert not target.config.parent.exists()
+    assert effective_config(target)["state"] == "uninitialized"
+
+    target.config.parent.mkdir(parents=True)
+    (target.config.parent / "stray.txt").write_text("x", encoding="utf-8")
+    held = inspect(target)
+    assert held["state"] == "held"
+    assert held["reason"] == "ValueError"
+    assert "所有不明" in held["detail"]
+    assert not target.owner_file.exists()
+
+    shutil.rmtree(target.config.parent)
+    target.initialize()
+    assert json.loads(target.owner_file.read_text(encoding="utf-8")) == {"project_root": str(repo)}
+    ready = inspect(target)
+    assert ready["reason"] == "ready"
+    assert ready["state"] == "inspection_only"
+    assert ready["safely_stopped"] is True
