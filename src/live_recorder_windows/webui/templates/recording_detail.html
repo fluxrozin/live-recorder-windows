@@ -8,6 +8,8 @@
     <a class="btn" href="/recordings{{ ('?' ~ qs(history_filters) ~ '#recording-' ~ s.id) if history_filters else '' }}">録画履歴へ戻る</a>
   </div>
 </div>
+<div data-region="live-metrics" data-src="/partials/live-metrics" data-on="metrics" hidden></div>
+<div class="stack" data-region="recording_status" data-src="/partials/recordings/{{ s.id }}?part=status" data-on="sessions history speech *">{% include "_recording_status.html" %}</div>
 <div class="stack" data-region="recording_detail" data-src="/partials/recordings/{{ s.id }}" data-on="sessions history speech metrics *">{% include "_recording_detail_body.html" %}</div>
 {% endblock %}
 {% block dialogs %}

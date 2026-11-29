@@ -1,11 +1,12 @@
 {% extends "base.html" %}
 {% import "_ui.html" as ui %}
 {% block content %}
+<div data-region="live-metrics" data-src="/partials/live-metrics" data-on="metrics" hidden></div>
 <div class="stack" data-region="head" data-src="/partials/dashboard/head" data-on="settings dashboard system">{% include "_dash_head.html" %}</div>
-<div data-region="kpi" data-src="/partials/dashboard/kpi" data-on="sessions dashboard metrics streamers">{% include "_dash_kpi.html" %}</div>
+<div data-region="kpi" data-src="/partials/dashboard/kpi" data-on="sessions dashboard streamers">{% include "_dash_kpi.html" %}</div>
 <div class="layout-main">
   <div class="stack">
-    <div data-region="sessions" data-src="/partials/dashboard/sessions" data-on="sessions dashboard metrics">{% include "_dash_sessions.html" %}</div>
+    <div data-region="sessions" data-src="/partials/dashboard/sessions" data-on="sessions dashboard">{% include "_dash_sessions.html" %}</div>
     <div data-region="history" data-src="/partials/dashboard/history" data-on="history sessions dashboard">{% include "_dash_history.html" %}</div>
   </div>
   <div class="stack">

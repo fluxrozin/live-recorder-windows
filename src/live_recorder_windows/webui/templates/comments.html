@@ -40,5 +40,5 @@
   {% if q or author or platform or account or session_id or date_from or date_to or order != "desc" %}<a class="btn" href="/comments?mode=all">解除</a>{% endif %}
 </form>
 {% endif %}
-<div data-region="comments" data-src="/partials/comments?{{ qs({'mode': mode, 'session_id': session_id, 'q': q, 'author': author, 'platform': platform, 'account': account, 'date_from': date_from, 'date_to': date_to, 'order': order, 'page': page, 'page_size': size}) }}" data-on="metrics sessions history *">{% include "_comments_table.html" %}</div>
+<div data-region="comments" data-src="/partials/comments?{{ qs({'mode': mode, 'session_id': session_id, 'q': q, 'author': author, 'platform': platform, 'account': account, 'date_from': date_from, 'date_to': date_to, 'order': order, 'page': page, 'page_size': size}) }}" data-on="comments sessions history *">{% include "_comments_table.html" %}</div>
 {% endblock %}

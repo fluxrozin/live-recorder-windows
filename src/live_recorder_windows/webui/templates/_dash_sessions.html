@@ -29,8 +29,8 @@
             <div class="row-metrics">
               <span>取得開始 <span class="num">{{ r.started|dt }}</span></span>
               <span>取得経過 <span class="num">{% if r.recording %}<span data-elapsed-from="{{ r.started|iso }}">{{ r.elapsed|hms }}</span>{% else %}—{% endif %}</span></span>
-              <span>サイズ <span class="num">{{ r.size_bytes|size }}</span></span>
-              <span>コメント <span class="num">{{ r.comments|num }} 件</span></span>
+              <span>サイズ <span class="num" data-live-size="{{ r.id }}">{{ r.size_bytes|size }}</span></span>
+              <span>コメント <span class="num"><span data-live-comments="{{ r.id }}">{{ r.comments|num }}</span> 件</span></span>
             </div>
           </td>
         </tr>

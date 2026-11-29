@@ -185,7 +185,7 @@
       && regionEl(name) === el && el.dataset.src === url && !busy(el);
     try {
       const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(TIMEOUT) });
-      const jsonRegion = name === "shell" || name === "models" || name === "settings-version";
+      const jsonRegion = name === "shell" || name === "models" || name === "settings-version" || name === "live-metrics";
       const content = await (jsonRegion ? response.json() : response.text());
       if (!response.ok && !(name === "shell" && content.stopping)) throw new Error(String(response.status));
       if (!canApply()) {
@@ -201,6 +201,8 @@
         showModels(content.models);
       } else if (name === "settings-version") {
         el.textContent = content.revision === settings.dataset.revision ? "" : "別の操作で保存値が更新されました。入力は保持されています";
+      } else if (name === "live-metrics") {
+        applyLiveMetrics(content);
       } else {
         const scroll = new Map($$("[data-preserve-scroll]", el).map((node) => [node.dataset.preserveScroll, node.scrollLeft]));
         const details = "details[data-log-entry], details[data-view-id]";
@@ -272,6 +274,28 @@
       state.generation += 1;
       markStale();
     };
+  }
+  function keepSelection(node) {
+    const selection = getSelection();
+    return Boolean(selection && !selection.isCollapsed
+      && (node.contains(selection.anchorNode) || node.contains(selection.focusNode)));
+  }
+  function replaceText(node, value) {
+    if (!node || value == null) return;
+    const next = String(value);
+    if (node.textContent === next || keepSelection(node)) return;
+    node.textContent = next;
+  }
+  function applyLiveMetrics(content) {
+    for (const row of content.sessions || []) {
+      if (!row || typeof row.id !== "string") continue;
+      const id = CSS.escape(row.id);
+      for (const el of $$(`[data-live-size="${id}"]`)) replaceText(el, row.size);
+      for (const el of $$(`[data-live-comments="${id}"]`)) replaceText(el, row.comments);
+    }
+    const kpi = content.kpi || {};
+    replaceText($('[data-live-kpi="size"]'), kpi.size);
+    replaceText($('[data-live-kpi="comments"]'), kpi.comments);
   }
   function setPeriodicRefresh(interval) {
     if (!Number.isInteger(interval) || interval < 100 || interval > 3600000 || periodicMs === interval) return;

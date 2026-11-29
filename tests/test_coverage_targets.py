@@ -460,6 +460,57 @@ def test_streamer_api_rejects_incomplete_changes(tmp_path):
         engine.dispose()
 
 
+def test_live_metrics_keep_activity_badges_in_place():
+    class Note:
+        def __init__(self):
+            self.sent = []
+
+        def notify(self, *regions):
+            self.sent.append(regions)
+
+    events = Note()
+    recorder = Recorder(None, None, None, Path("."), None, events)
+
+    def row(**updates):
+        base = {
+            "id": "s1", "registered": True, "recording": True, "comment_state": "active",
+            "stopping": False, "broadcast_id": 1, "broadcast_ended": False, "title": "live",
+            "size_bytes": 10, "comments": 1,
+        }
+        base.update(updates)
+        return base
+
+    recorder._notify_live_changes([row()])
+    assert events.sent == [("sessions", "streamers")]
+    recorder._notify_live_changes([row(size_bytes=99)])
+    assert events.sent[-1] == ("metrics",)
+    recorder._notify_live_changes([row(size_bytes=99, comments=4)])
+    assert events.sent[-1] == ("metrics", "comments")
+    recorder._notify_live_changes([row(size_bytes=120, comments=4, title="next")])
+    assert events.sent[-1] == ("sessions",)
+    recorder._notify_live_changes([row(size_bytes=120, comments=4, title="next", stopping=True)])
+    assert events.sent[-1] == ("sessions", "streamers")
+    recorder._notify_live_changes([row(size_bytes=120, comments=4, title="next", stopping=True)])
+    assert len(events.sent) == 5
+
+    root = Path(__file__).parents[1] / "src" / "live_recorder_windows" / "webui" / "templates"
+    sessions = (root / "_dash_sessions.html").read_text(encoding="utf-8")
+    assert 'data-live-size="{{ r.id }}"' in sessions
+    assert 'data-live-comments="{{ r.id }}"' in sessions
+    dashboard = (root / "dashboard.html").read_text(encoding="utf-8")
+    assert 'data-region="live-metrics"' in dashboard
+    assert 'data-on="sessions dashboard"' in dashboard
+    assert 'data-on="sessions dashboard streamers"' in dashboard
+    assert "metrics" not in dashboard.split('data-region="sessions"', 1)[1].split(">", 1)[0]
+    detail = (root / "recording_detail.html").read_text(encoding="utf-8")
+    assert 'data-on="sessions history speech *"' in detail
+    assert 'data-on="sessions history speech metrics *"' in detail
+    assert "session_badges" not in (root / "_recording_detail_body.html").read_text(encoding="utf-8")
+    assert 'data-live-comments="{{ s.id }}"' in (root / "_recording_status.html").read_text(encoding="utf-8")
+    comments = (root / "comments.html").read_text(encoding="utf-8")
+    assert 'data-on="comments sessions history *"' in comments
+
+
 def test_open_sessions_close_and_the_metrics_ticker_stops(tmp_path):
     import os
     import threading

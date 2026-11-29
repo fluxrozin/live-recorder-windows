@@ -125,6 +125,7 @@ class Recorder:
         self.lock = threading.Lock()
         self.ready_media = False
         self.ticker_stop = threading.Event()
+        self._reset_live_changes()
 
     # ------------------------------------------------------------ 起動・終了
     def recover_interrupted(self) -> int:
@@ -194,25 +195,49 @@ class Recorder:
     def start_ticker(self) -> None:
         threading.Thread(target=self._tick, name="metrics", daemon=True).start()
 
+    def _reset_live_changes(self) -> None:
+        self._live_badges: set[tuple] = set()
+        self._live_labels: set[tuple] = set()
+        self._live_sizes = None
+        self._live_comments = None
+
+    def _notify_live_changes(self, rows: list[dict]) -> None:
+        """バッジや見出しが変わるときだけ一覧を作り直す。サイズと件数は数値更新に分ける。"""
+        badges = {
+            (row["id"], row["registered"], row["recording"], row["comment_state"], row["stopping"])
+            for row in rows
+        }
+        labels = {(row["id"], row["broadcast_id"], row["broadcast_ended"], row["title"]) for row in rows}
+        sizes = tuple(sorted((row["id"], row["size_bytes"]) for row in rows))
+        comments = tuple(sorted((row["id"], row["comments"]) for row in rows))
+        if badges != self._live_badges or labels != self._live_labels:
+            regions = ["sessions"]
+            if badges != self._live_badges:
+                regions.append("streamers")
+            self.events.notify(*regions)
+        else:
+            regions = []
+            if sizes != self._live_sizes or comments != self._live_comments:
+                regions.append("metrics")
+            if comments != self._live_comments:
+                regions.append("comments")
+            if regions:
+                self.events.notify(*regions)
+        self._live_badges = badges
+        self._live_labels = labels
+        self._live_sizes = sizes
+        self._live_comments = comments
+
     def _tick(self) -> None:
-        last = None
-        activity = set()
         while not self.ticker_stop.wait(METRICS_INTERVAL_MS / 1000):
             if not self.active:
-                last, activity = None, set()
+                self._reset_live_changes()
                 continue
             try:
                 rows = self.active_rows()
             except sa.exc.SQLAlchemyError:
                 continue
-            current = [(row["id"], row["size_bytes"], row["comments"]) for row in rows]
-            current_activity = {(row["id"], row["registered"], row["recording"], row["comment_state"], row["stopping"]) for row in rows}
-            if current_activity != activity:
-                activity = current_activity
-                self.events.notify("sessions", "streamers")
-            elif current != last:
-                self.events.notify("metrics")
-            last = current
+            self._notify_live_changes(rows)
 
     def shutdown(self, timeout: float | None = None) -> None:
         self.ticker_stop.set()

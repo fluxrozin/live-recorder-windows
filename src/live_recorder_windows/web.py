@@ -102,7 +102,8 @@ class Web:
             "/comments": self.comments_page, "/speech": self.speech_page, "/speech/cues": self.speech_cues_page,
             "/system": self.system, "/logs": self.logs_page, "/settings": self.settings_page,
             "/recordings/{session_id}": self.recording_detail,
-            "/partials/dashboard/{region}": self.partial, "/partials/recordings": self.partial_recordings,
+            "/partials/dashboard/{region}": self.partial, "/partials/live-metrics": self.partial_live_metrics,
+            "/partials/recordings": self.partial_recordings,
             "/partials/recordings/{session_id}": self.partial_recording_detail,
             "/partials/streamers": self.partial_streamers, "/partials/speech": self.partial_speech,
             "/partials/speech/cues": self.partial_speech_cues,
@@ -371,6 +372,24 @@ class Web:
                                system=self.system_model(), failures=list(self.recorder.failures)[:3])
         return self.render("_dash_kpi.html", **self.dashboard_activity())
 
+    def partial_live_metrics(self):
+        """稼働中のサイズとコメント件数だけ。バッジDOMは置き換えない。"""
+        rows = self.recorder.active_rows()
+        sizes = [row["size_bytes"] for row in rows if row["size_bytes"] is not None]
+        total = sum(sizes) if sizes else None
+        comments = sum(row["comments"] or 0 for row in rows)
+
+        def num(value: int | None) -> str:
+            return "—" if value is None else f"{value:,}"
+
+        return JSONResponse({
+            "sessions": [
+                {"id": row["id"], "size": self.size(row["size_bytes"]), "comments": num(row["comments"])}
+                for row in rows
+            ],
+            "kpi": {"size": self.size(total), "comments": num(comments)},
+        })
+
     # ------------------------------------------------------------ 配信者一覧
     def streamers_model(self, request: Request):
         params = request.query_params
@@ -468,9 +487,13 @@ class Web:
             if SESSION_ID.fullmatch(session_id):
                 phase = await asyncio.to_thread(maint_svc.archive_delete_phase, self.service.target.control, session_id)
                 if phase in {"started", "completed"}:
+                    if request.query_params.get("part") == "status":
+                        return HTMLResponse("")
                     return self.render("_recording_removed.html", completed=phase == "completed")
             raise Rejected(404, "対象のセッションが見つかりません")
         detail["archive"] = await asyncio.to_thread(maint_svc.archive_delete_status, self.service.target.control, detail)
+        if request.query_params.get("part") == "status":
+            return self.render("_recording_status.html", s=detail)
         return self.render("_recording_detail_body.html", s=detail)
 
     # ------------------------------------------------------------ コメント
