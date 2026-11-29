@@ -17,7 +17,7 @@ import tomlkit
 from fastapi.testclient import TestClient
 
 from live_recorder_windows.capture import safe_streamer_dir
-from live_recorder_windows.database import broadcasts, comments, open_database, segments, sessions
+from live_recorder_windows.database import broadcasts, comments, open_database, retry_budgets, segments, sessions
 from live_recorder_windows.external import Budget
 from live_recorder_windows.files import file_identity
 from live_recorder_windows.maintenance import (
@@ -446,7 +446,7 @@ def test_rv2_02_tiktok_quality_and_comment_client_contract(tmp_path):
                 return fn
             return _dec
 
-        async def start(self, fetch_room_info: bool = True):
+        async def start(self, fetch_room_info: bool = True, room_id: int | None = None):
             async def _ws_loop():
                 from TikTokLive.events import CommentEvent, ConnectEvent
                 if ConnectEvent in self.handlers:
@@ -496,6 +496,100 @@ def test_rv2_02_tiktok_quality_and_comment_client_contract(tmp_path):
     )
     assert rejected["reason"] == "identity_mismatch"
     assert saved_comments == []
+
+
+def test_tiktok_instant_comment_collection_uses_session_broadcast(tmp_path):
+    """製品経路は broadcast_id なしで engine と session_id を渡す。関数内 import が sessions を隠すと接続前に落ちる。"""
+    import asyncio
+    from types import SimpleNamespace
+
+    from live_recorder_windows.capture import Broadcast
+    from live_recorder_windows.configuration import read_toml
+    from live_recorder_windows.tiktok import collect_tiktok_comments
+
+    _, settings = read_toml(Path("config.toml"))
+    settings["comments"]["tiktok"]["retry_initial_delay_seconds"] = 1
+    settings["comments"]["collection"]["queue_batch_size"] = 100
+    engine = open_database(tmp_path / "app.sqlite3", 5000)
+    sid = "d" * 32
+    room_id = "7713433533205908232"
+    try:
+        with engine.begin() as conn:
+            bid = int(conn.execute(broadcasts.insert().values(
+                platform="tiktok", external_id="stream:999", account="streamer01", room_id=room_id, title="",
+            )).inserted_primary_key[0])
+            conn.execute(sessions.insert().values(
+                id=sid, broadcast_id=bid, started_at=datetime.now(UTC).isoformat(),
+                recording_state="active", comment_state="active", mode="instant",
+            ))
+        stop_ev = threading.Event()
+
+        class FakeClient:
+            def __init__(self, unique_id: str, web_kwargs: dict | None = None):
+                self.handlers: dict = {}
+                self.room_id = room_id
+                self.room_info = {"stream_id_str": "stream-999"}
+                self.start_room_id: int | None = None
+
+            def on(self, event_cls):
+                def _dec(fn):
+                    self.handlers[event_cls] = fn
+                    return fn
+                return _dec
+
+            async def start(self, fetch_room_info: bool = True, room_id: int | None = None):
+                self.start_room_id = room_id
+
+                async def _ws_loop():
+                    from TikTokLive.events import CommentEvent, ConnectEvent
+                    if ConnectEvent in self.handlers:
+                        await self.handlers[ConnectEvent](SimpleNamespace())
+                    if CommentEvent in self.handlers:
+                        ev = SimpleNamespace(
+                            common=SimpleNamespace(msg_id=77, create_time=1730000000000),
+                            user=SimpleNamespace(display_id="viewer01", nick_name="Viewer One"),
+                            content="hello",
+                        )
+                        await self.handlers[CommentEvent](ev)
+                    assert saved, "100件未満のコメントは接続中に保存する"
+                    stop_ev.set()
+                    await asyncio.sleep(0.01)
+                return asyncio.create_task(_ws_loop())
+
+            async def disconnect(self):
+                return None
+
+        broadcast = Broadcast("tiktok", "streamer01", "stream-999", "live", room_id=room_id)
+        budget = Budget(tmp_path / "tt_b.sqlite3", lock_path=tmp_path / "tt_b.lock")
+        saved: list = []
+        created: list = []
+
+        def factory(unique_id: str, web_kwargs: dict | None = None):
+            client = FakeClient(unique_id, web_kwargs)
+            created.append(client)
+            return client
+
+        stats = collect_tiktok_comments(
+            broadcast, lambda batch: saved.extend(batch),
+            time.monotonic() + 5.0, stop_ev,
+            budget=budget, expires=time.time() + 60.0, api_key=None, settings=settings,
+            expected_room_id=room_id, client_factory=factory,
+            engine=engine, session_id=sid, mode="instant",
+        )
+        assert created[0].start_room_id == int(room_id)
+        assert stats["state"] == "complete"
+        assert stats["received"] == 1
+        assert saved[0].body == "hello"
+        with engine.connect() as conn:
+            row = conn.execute(sa.select(sessions).where(sessions.c.id == sid)).one()
+            budget_row = conn.execute(sa.select(retry_budgets).where(
+                retry_budgets.c.owner_key == f"instant:{sid}:comment",
+            )).one()
+        assert row.comment_end_reason == "connected"
+        assert row.comment_failed == 0
+        assert budget_row.job_kind == "comment"
+    finally:
+        engine.dispose()
 
 
 def test_rv2_03_speech_worker_cuda_wav_and_pipeline_stop(tmp_path):

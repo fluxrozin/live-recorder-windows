@@ -57,6 +57,10 @@ class _LinkedStop:
         self._outer.set()
         self._local.set()
 
+    def note_comment_progress(self, state: str) -> None:
+        """接続確認など、保存前でも外側の稼働表示へ収集状態を伝える。"""
+        self._outer.comment_progress = state
+
     def wait(self, timeout: float | None = None) -> bool:
         if self.is_set():
             return True

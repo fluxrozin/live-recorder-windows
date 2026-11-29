@@ -348,9 +348,11 @@ def collect_tiktok_comments(
         batch_size = max(1, int(settings["comments"]["collection"]["queue_batch_size"]))
 
         def _flush() -> None:
-            if pending:
-                save(list(pending))
-                pending.clear()
+            # queue_batch_size は1回の保存上限。件数に達するまで画面とDBへ出さない待ちにはしない。
+            while pending:
+                batch = pending[:batch_size]
+                save(batch)
+                del pending[:len(batch)]
 
         def _still_matches() -> bool:
             expected = current_identity() if current_identity is not None else broadcast
@@ -378,11 +380,14 @@ def collect_tiktok_comments(
                 flushed = buf.flush_verified()
                 if flushed:
                     pending.extend(flushed)
-                    if len(pending) >= batch_size:
-                        _flush()
+                    _flush()
                 stats["state"] = "complete"
                 stats["reason"] = "connected"
+                if hasattr(stop, "note_comment_progress"):
+                    stop.note_comment_progress("active")
+                logger.info("tiktok comment connected account=%s", broadcast.account)
             else:
+                logger.warning("tiktok comment identity mismatch account=%s", broadcast.account)
                 await _reject_connection()
             connected.set()
 
@@ -398,8 +403,7 @@ def collect_tiktok_comments(
             ready = buf.push(item)
             if ready:
                 pending.extend(ready)
-                if len(pending) >= batch_size:
-                    _flush()
+                _flush()
 
         @client.on(DisconnectEvent)
         async def _on_disconnect(_event):
@@ -408,15 +412,21 @@ def collect_tiktok_comments(
 
         ws_task = None
         try:
-            # TikTokLive 7.x: client.start() は非ブロッキングでバックグラウンドWSタスクを返す
-            ws_task = await asyncio.wait_for(client.start(fetch_room_info=True), timeout=connect_timeout)
+            # 監視で確認済みのRoom IDがあればHTMLスクレイプを避ける。TikTokLive 7.x の start はWSタスクを返す。
+            start_kwargs: dict[str, Any] = {"fetch_room_info": True}
+            known_room = _clean_id(buf.expected_room_id)
+            if known_room and known_room.isdecimal():
+                start_kwargs["room_id"] = int(known_room)
+            ws_task = await asyncio.wait_for(client.start(**start_kwargs), timeout=connect_timeout)
             connect_started = time.monotonic()
             while not stop.is_set() and time.monotonic() < deadline and not disconnected.is_set():
                 if ws_task is not None and ws_task.done():
                     break
                 if not connected.is_set() and (time.monotonic() - connect_started) > connect_timeout:
                     stats["reason"] = "connect_timeout"
+                    logger.warning("tiktok comment connect timeout account=%s", broadcast.account)
                     break
+                _flush()
                 await asyncio.sleep(0.2)
             if ws_task is not None and ws_task.done() and not ws_task.cancelled():
                 exc = ws_task.exception()
@@ -476,6 +486,7 @@ def collect_tiktok_comments(
             should_retry = asyncio.run(_run_once())
         except Exception as exc:
             stats["reason"] = str(exc)[:200]
+            logger.warning("tiktok comment attempt failed account=%s error=%s", broadcast.account, type(exc).__name__)
             if stats["state"] == "complete":
                 stats["state"] = "partial"
             terminal = _terminal_reason(exc)
@@ -505,8 +516,6 @@ def collect_tiktok_comments(
         stop.wait(min(delay, max(0.0, deadline - time.monotonic())))
         delay = min(max_delay, delay * 2.0)
     if engine is not None and session_id:
-        from .database import sessions
-
         with engine.begin() as connection:
             connection.execute(sessions.update().where(sessions.c.id == session_id).values(
                 comment_dropped=int(stats.get("dropped") or 0),
