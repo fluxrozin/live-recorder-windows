@@ -30,7 +30,7 @@ from .gpu_idle import (
 )
 from .maintenance import archive_delete_phase
 from .media import Job, MediaInterrupted, MediaTools, child_environment
-from .speech_quality import quality_counts
+from .speech_quality import abnormal_cue_summaries, quality_counts
 
 logger = logging.getLogger("live_recorder_windows")
 
@@ -77,9 +77,11 @@ def parse_srt(path: Path) -> list[dict]:
 
 def speech_publish_plan(
     cues: list[dict], duration_ms: int, *, word_timestamps_skipped: bool, has_existing: bool,
-    raw_cues_dropped: bool = False,
+    raw_cues_dropped: bool = False, empty_audio: bool = False,
 ) -> tuple[str, str]:
     """publish / empty / keep。正常な無発話だけ既存SRTを外し、異常や語時刻の欠落では前回を残す。"""
+    if empty_audio:
+        return "keep", "抽出した音声が空のため音声SRTを更新しません"
     if raw_cues_dropped:
         return "keep", "認識cueを字幕にできなかったため既存の音声SRTを保持しました"
     if word_timestamps_skipped and has_existing:
@@ -571,7 +573,9 @@ class SubtitlePipeline:
                 if self.transcribe_fn is not None:
                     status, cues, reason = self.transcribe_fn(video_path, model_name, language, device, self.settings)
                 else:
-                    status, cues, reason = self._run_worker_subprocess(tools, video_path, model_name, language, device)
+                    status, cues, reason = self._run_worker_subprocess(
+                        tools, video_path, model_name, language, device, seg_id,
+                    )
             except Exception as exc:
                 status, cues, reason = "failed", [], str(exc)[:200]
 
@@ -602,6 +606,7 @@ class SubtitlePipeline:
                 word_timestamps_skipped=(reason == "word_timestamps_skipped"),
                 has_existing=has_existing,
                 raw_cues_dropped=(reason == "raw_cues_dropped"),
+                empty_audio=(reason == "empty_audio"),
             )
             if plan == "keep":
                 with self.engine.begin() as connection:
@@ -660,7 +665,9 @@ class SubtitlePipeline:
             ))
         return {"segment_id": seg.id, "speech_state": "empty"}
 
-    def _run_worker_subprocess(self, tools: MediaTools, video_path: Path, model_name: str, language: str, device: str):
+    def _run_worker_subprocess(
+        self, tools: MediaTools, video_path: Path, model_name: str, language: str, device: str, segment_id: str,
+    ):
         if not self.models.is_ready(model_name):
             return "blocked", [], f"モデル {model_name} が未取得です（設定＞音声字幕のモデル管理から取得してください）"
         adv = self.settings["subtitles"]["speech"]["advanced"]
@@ -728,8 +735,12 @@ class SubtitlePipeline:
             cues = payload["cues"]
             raw_count = payload.get("raw_cue_count", 0)
             raw_count = raw_count if isinstance(raw_count, int) else 0
+            text_count = payload.get("text_count", raw_count)
+            text_count = text_count if isinstance(text_count, int) else 0
             word_state = payload.get("word_timestamps")
-            if raw_count > 0 and not cues:
+            if payload.get("audio") == "empty":
+                reason = "empty_audio"
+            elif (raw_count > 0 or text_count > 0) and not cues:
                 reason = "raw_cues_dropped"
             elif word_state in {"skipped", "unavailable"}:
                 reason = "word_timestamps_skipped"
@@ -738,9 +749,12 @@ class SubtitlePipeline:
             if reason == "word_timestamps_skipped":
                 logger.warning("語時刻を取得できなかったため、既存の音声SRTがある再生成は前回を保持します")
             logger.info(
-                "音声認識 cue=%s raw=%s words=%s vad=%s %s",
-                len(cues), raw_count, word_state, params["vad_parameters"], quality_counts(cues),
+                "音声認識 segment=%s cue=%s raw=%s text=%s words=%s vad=%s %s",
+                segment_id, len(cues), raw_count, text_count, word_state,
+                params["vad_parameters"], quality_counts(cues),
             )
+            for summary in abnormal_cue_summaries(cues):
+                logger.info("音声cue診断 segment=%s %s", segment_id, summary)
             return "completed", cues, reason
 
     # ------------------------------------------------------------ 統合ASS生成

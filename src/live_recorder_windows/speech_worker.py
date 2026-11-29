@@ -92,7 +92,8 @@ def main() -> int:
         audio = _load_wav_float32(wav_path)
         if audio.size == 0:
             sys.stdout.buffer.write(json.dumps(
-                {"cues": [], "raw_cue_count": 0, "word_timestamps": "ok"}, ensure_ascii=False,
+                {"cues": [], "raw_cue_count": 0, "text_count": 0, "audio": "empty", "word_timestamps": "ok"},
+                ensure_ascii=False,
             ).encode("utf-8"))
             sys.stdout.buffer.flush()
             return 0
@@ -101,10 +102,12 @@ def main() -> int:
         options = _transcribe_options(language, params)
         segments_iter, _info = model.transcribe(audio, **options)
         raw: list[SpeechCue] = []
+        text_count = 0
         for seg in segments_iter:
             text = (seg.text or "").strip()
             if not text:
                 continue
+            text_count += 1
             try:
                 start = float(seg.start)
                 end = float(seg.end)
@@ -135,7 +138,10 @@ def main() -> int:
                 word_timestamps = "skipped"
                 sys.stderr.write(f"word timestamps skipped: {exc}\n")
         cues = refine_cue_times(raw, words)
-        payload = {"cues": cues, "raw_cue_count": len(raw), "word_timestamps": word_timestamps}
+        payload = {
+            "cues": cues, "raw_cue_count": len(raw), "text_count": text_count,
+            "audio": "ok", "word_timestamps": word_timestamps,
+        }
         sys.stdout.buffer.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
         sys.stdout.buffer.flush()
         return 0

@@ -91,10 +91,11 @@ def refine_cue_times(cues: list[SpeechCue], words: tuple[SpeechWord, ...]) -> li
         flags = _quality_flags(text, start, end, cue, previous, previous_end)
         if extra:
             flags.append(extra)
-        if extra == "alignment_miss" and end - start > _SPARSE_MIN_SECONDS:
+        if source == "segment" and end - start > _SPARSE_MIN_SECONDS:
             flags.append("unaligned_long")
-        if _idle_gap(start, end, ordered):
-            flags.append("idle_gap")
+        window_flag = _word_window_flag(start, end, ordered)
+        if window_flag:
+            flags.append(window_flag)
         previous = text
         previous_end = end
         refined.append({
@@ -271,16 +272,35 @@ def _covers(compact: str, run: list[SpeechWord], *, compat: bool) -> list[tuple[
     return found
 
 
-def _idle_gap(start: float, end: float, words: tuple[SpeechWord, ...]) -> bool:
+def _word_window_flag(start: float, end: float, words: tuple[SpeechWord, ...]) -> str | None:
+    """語が無いことと、語の間の長い空きを別のフラグにする。時刻は変えない。"""
     inside = [
         word for word in words
         if word.text and word.start >= start - _SEGMENT_EDGE and word.end <= end + _SEGMENT_EDGE
     ]
     if not inside:
-        return False
+        return "no_word_times"
     if inside[0].start - start > _IDLE_GAP or end - inside[-1].end > _IDLE_GAP:
-        return True
-    return any(nxt.start - prev.end > _IDLE_GAP for prev, nxt in zip(inside, inside[1:]))
+        return "idle_gap"
+    if any(nxt.start - prev.end > _IDLE_GAP for prev, nxt in zip(inside, inside[1:])):
+        return "idle_gap"
+    return None
+
+
+_DIAGNOSTIC_FLAGS = frozenset({"unaligned_long", "ambiguous_alignment", "no_word_times", "overlap"})
+
+
+def abnormal_cue_summaries(cues: list[dict]) -> list[str]:
+    """本文を出さず、診断が必要なcueの番号・時刻・フラグだけを返す。"""
+    summaries: list[str] = []
+    for index, cue in enumerate(cues, 1):
+        flags = [flag for flag in cue.get("quality_flags") or () if isinstance(flag, str) and flag]
+        if not _DIAGNOSTIC_FLAGS.intersection(flags):
+            continue
+        summaries.append(
+            f"#{index} {cue.get('start_ms')}-{cue.get('end_ms')} {cue.get('timing_source')} {','.join(flags)}"
+        )
+    return summaries
 
 
 def _flag_overlaps(cues: list[dict]) -> None:

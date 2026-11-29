@@ -11,6 +11,7 @@ from live_recorder_windows.media import MediaTools, av_skew_ms, finite_seconds, 
 from live_recorder_windows.speech_quality import (
     SpeechCue,
     SpeechWord,
+    abnormal_cue_summaries,
     collect_speech_words,
     quality_counts,
     refine_cue_times,
@@ -181,6 +182,9 @@ def test_short_text_in_a_long_span_is_flagged_and_kept():
     assert cues[0]["text"] == "ボディ理想的"
     assert cues[0]["timing_source"] == "segment"
     assert "sparse_span" in cues[0]["quality_flags"]
+    assert "unaligned_long" in cues[0]["quality_flags"]
+    assert "no_word_times" in cues[0]["quality_flags"]
+    assert "idle_gap" not in cues[0]["quality_flags"]
     assert "alignment_miss" not in cues[0]["quality_flags"]
 
 
@@ -196,6 +200,8 @@ def test_publish_plan_keeps_existing_srt_on_bad_results():
     assert speech_publish_plan([cue], 60_000, word_timestamps_skipped=True, has_existing=False)[0] == "publish"
     dropped = speech_publish_plan([], 60_000, word_timestamps_skipped=False, has_existing=False, raw_cues_dropped=True)
     assert dropped[0] == "keep"
+    empty_audio = speech_publish_plan([], 60_000, word_timestamps_skipped=False, has_existing=True, empty_audio=True)
+    assert empty_audio[0] == "keep"
 
 
 def test_same_run_repeated_phrase_is_ambiguous():
@@ -265,6 +271,26 @@ def test_long_unaligned_cue_with_idle_words_is_flagged():
 
 def test_inverted_cue_is_dropped_before_publish():
     assert refine_cue_times([_cue(5.0, 1.0, "逆転")], ()) == []
+
+
+def test_words_outside_the_cue_are_not_an_idle_gap():
+    cues = refine_cue_times(
+        [_cue(0.0, 10.0, "ありがとう")],
+        _words(("ありがとう", 20.0, 20.4)),
+    )
+    assert cues[0]["timing_source"] == "segment"
+    assert "no_word_times" in cues[0]["quality_flags"]
+    assert "unaligned_long" in cues[0]["quality_flags"]
+    assert "idle_gap" not in cues[0]["quality_flags"]
+
+
+def test_diagnostic_summary_omits_the_text():
+    cues = refine_cue_times([_cue(0.0, 19.81, "ボディ理想的")], ())
+    summaries = abnormal_cue_summaries(cues)
+    assert len(summaries) == 1
+    assert summaries[0].startswith("#1 0-19810 segment")
+    assert "ボディ理想的" not in summaries[0]
+    assert "unaligned_long" in summaries[0]
 
 
 def _pcm_rms(path, start_ms: int, end_ms: int) -> float:
