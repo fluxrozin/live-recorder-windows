@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import os
 import sqlite3
 import subprocess
@@ -29,6 +30,7 @@ from live_recorder_windows.capture import (
     find_broadcast,
     live_recheck_decision,
     mark_platform_ended,
+    recheck_stop_log_level,
     safe_streamer_dir,
     same_known_live,
     same_tiktok_live,
@@ -651,6 +653,81 @@ def test_tiktok_stream_id_and_probe_stop_before_http(tmp_path):
             SimpleNamespace(control=tmp_path), settings, None, tmp_path, "alice", threading.Event(),
             "i" * 32, "instant", None, 5, initial_broadcast=initial,
         )
+
+
+def test_confirmed_broadcast_end_is_info_and_anomaly_stays_warning(tmp_path, caplog):
+    assert recheck_stop_log_level("OFFLINE") == logging.INFO
+    assert recheck_stop_log_level("RESTRICTED") == logging.WARNING
+    assert recheck_stop_log_level("LIVE") == logging.WARNING
+
+    settings = _settings()
+    settings["monitoring"]["tiktok_min_gap_seconds"] = 0
+    initial = Broadcast("tiktok", "alice", "stream-1", "title", room_id="room-1", id_kind="stream")
+    probes = [
+        tiktok.TikTokProbe("OFFLINE", reason="status_4_ended"),
+        tiktok.TikTokProbe("OFFLINE", reason="no_active_room"),
+        tiktok.TikTokProbe("RESTRICTED", reason="age_restricted"),
+        tiktok.TikTokProbe("LIVE", stream_id="stream-2", room_id="room-1"),
+        RuntimeError("room api down"),
+    ]
+
+    def _run(*_args, **kwargs):
+        recheck = kwargs["recheck_live"]
+        assert recheck() is False
+        assert recheck() is False
+        assert recheck() is False
+        assert recheck() is False
+        assert recheck() is None
+        return "session", None
+
+    with (
+        patch.object(tiktok, "probe_room", side_effect=probes),
+        patch("live_recorder_windows.capture.run_capture", side_effect=_run),
+        caplog.at_level(logging.INFO, logger="live_recorder_windows"),
+        httpx.Client() as http,
+    ):
+        tiktok.record_tiktok_live(
+            SimpleNamespace(control=tmp_path), settings, None, tmp_path, "alice", threading.Event(),
+            "i" * 32, "instant", None, 30, http_client=http, initial_broadcast=initial,
+        )
+    stopped = [record for record in caplog.records if "recheck_live stopped" in record.message]
+    failed = [record for record in caplog.records if "recheck_live failed" in record.message]
+    assert [record.levelno for record in stopped] == [logging.INFO, logging.INFO, logging.WARNING, logging.WARNING]
+    assert "status_4_ended" in stopped[0].message and "no_active_room" in stopped[1].message
+    assert "age_restricted" in stopped[2].message and "mismatch" in stopped[3].message
+    assert len(failed) == 1 and failed[0].levelno == logging.WARNING
+
+    class UserOfflineError(Exception):
+        pass
+
+    def ended_client(_account, _web):
+        raise UserOfflineError("ended")
+
+    def failed_client(_account, _web):
+        raise RuntimeError("connect failed")
+
+    comment_settings = _settings()
+    comment_settings["recording"]["reconnect_max_attempts"] = 0
+    comment_settings["comments"]["tiktok"]["retry_initial_delay_seconds"] = 0
+    comment_settings["comments"]["tiktok"]["retry_max_delay_seconds"] = 0
+    broadcast = Broadcast("tiktok", "alice", "live-1", "", room_id="1")
+
+    def _collect(factory, name):
+        caplog.clear()
+        return tiktok.collect_tiktok_comments(
+            broadcast, lambda _items: None, time.monotonic() + 5, threading.Event(),
+            budget=Budget(tmp_path / f"{name}.sqlite3"), expires=time.time() + 60,
+            api_key=None, settings=comment_settings, client_factory=factory,
+        )
+
+    with caplog.at_level(logging.INFO, logger="live_recorder_windows"):
+        _collect(ended_client, "euler-end")
+        ended = [record for record in caplog.records if "comment attempt failed" in record.message]
+        assert len(ended) == 1 and ended[0].levelno == logging.INFO and "UserOfflineError" in ended[0].message
+        caplog.clear()
+        _collect(failed_client, "euler-fail")
+        broken = [record for record in caplog.records if "comment attempt failed" in record.message]
+        assert len(broken) == 1 and broken[0].levelno == logging.WARNING and "RuntimeError" in broken[0].message
 
 
 def test_twitcasting_comment_and_anonymous_number_contracts():

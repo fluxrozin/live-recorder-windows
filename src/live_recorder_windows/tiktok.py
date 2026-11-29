@@ -16,7 +16,10 @@ from typing import Any
 import httpx
 import sqlalchemy as sa
 
-from .capture import Broadcast, Comment, ensure_broadcast, live_recheck_decision, same_tiktok_live, stored_broadcast
+from .capture import (
+    Broadcast, Comment, ensure_broadcast, live_recheck_decision, recheck_stop_log_level, same_tiktok_live,
+    stored_broadcast,
+)
 from .database import broadcasts, sessions
 from .external import Budget, ExternalHeld
 from .logs import redact_diagnostic
@@ -486,10 +489,12 @@ def collect_tiktok_comments(
             should_retry = asyncio.run(_run_once())
         except Exception as exc:
             stats["reason"] = str(exc)[:200]
-            logger.warning("tiktok comment attempt failed account=%s error=%s", broadcast.account, type(exc).__name__)
+            terminal = _terminal_reason(exc)
+            # 終了通知は配信の完了。接続失敗・制限は警告のまま残す。
+            log = logger.info if terminal == "broadcast_ended" else logger.warning
+            log("tiktok comment attempt failed account=%s error=%s", broadcast.account, type(exc).__name__)
             if stats["state"] == "complete":
                 stats["state"] = "partial"
-            terminal = _terminal_reason(exc)
             if terminal == "restricted":
                 if hasattr(stop, "stop_session"):
                     stop.stop_session(terminal)
@@ -585,7 +590,8 @@ def record_tiktok_live(
                     stop.stop_session("restricted")
                 decision = live_recheck_decision(again.state, same)
                 if decision is False:
-                    logger.warning(
+                    logger.log(
+                        recheck_stop_log_level(again.state),
                         "tiktok recheck_live stopped account=%s state=%s reason=%s",
                         account, again.state, redact_diagnostic(again.reason or "mismatch")[:160],
                     )

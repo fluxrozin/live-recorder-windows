@@ -159,6 +159,11 @@ def live_recheck_decision(state: str, same_live: bool) -> bool | None:
     return None
 
 
+def recheck_stop_log_level(state: str) -> int:
+    """確認できた配信終了は通常の完了。制限と別配信は警告。"""
+    return logging.INFO if state == "OFFLINE" else logging.WARNING
+
+
 def mark_platform_ended(connection, broadcast_id: int | None, ended_at: str) -> None:
     """確認できた配信終了時刻を一度だけ残す。未確認のまま上書きせず、空のIDは無視する。"""
     if not broadcast_id:
