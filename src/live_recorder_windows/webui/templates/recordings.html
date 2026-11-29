@@ -16,7 +16,7 @@
   <div class="field"><label for="f-mode">録画方式</label>
     <select class="select" id="f-mode" name="mode"><option value="">すべて</option><option value="instant"{{ ' selected' if mode == 'instant' }}>インスタント</option><option value="auto"{{ ' selected' if mode == 'auto' }}>自動</option></select></div>
   <div class="field"><label for="f-state">状態</label>
-    <select class="select" id="f-state" name="state"><option value="">すべて</option><option value="valid"{{ ' selected' if state == 'valid' }}>確定済み</option><option value="held"{{ ' selected' if state == 'held' }}>保留</option></select></div>
+    <select class="select" id="f-state" name="state"><option value="">すべて</option><option value="valid"{{ ' selected' if state == 'valid' }}>{{ "valid"|rec }}</option><option value="held"{{ ' selected' if state == 'held' }}>{{ "held"|rec }}</option></select></div>
   <div class="field"><label for="f-account">配信者</label>
     <input class="input" id="f-account" name="account" type="search" value="{{ account }}"></div>
   <div class="field"><label for="f-from">開始日</label>

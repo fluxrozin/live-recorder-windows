@@ -12,7 +12,7 @@
   <dl class="kv">
     <div><dt>サービス・方式</dt><dd>{{ s.platform|svc }} · {{ s.mode|mode }}{% if s.manual_stop %}（手動停止）{% endif %}{% if s.ended_unconfirmed %}（終了未確認収束）{% endif %}</dd></div>
     <div><dt>配信タイトル</dt><dd>{{ s.title or "未取得" }}</dd></div>
-    <div><dt>配信の開始 / 終了</dt><dd>{{ s.platform_started_at|dt if s.platform_started_at else "開始未確認" }} — {{ s.platform_ended_at|dt if s.platform_ended_at else "終了未確認" }}</dd></div>
+    <div><dt>配信の開始 / 終了</dt><dd class="num">{{ s.platform_started_at|dt("%Y/%m/%d %H:%M:%S") if s.platform_started_at else "開始未確認" }} — {{ s.platform_ended_at|dt("%Y/%m/%d %H:%M:%S") if s.platform_ended_at else "終了未確認" }}</dd></div>
     <div><dt>取得の開始 / 終了</dt><dd class="num">{{ s.started_at|dt("%Y/%m/%d %H:%M:%S") }} — {{ s.ended_at|dt("%Y/%m/%d %H:%M:%S") if s.ended_at else "稼働中" }}</dd></div>
     <div><dt>コメント収集</dt><dd>{% if s.live_activity %}{{ s.live_activity.comment_state|cmt if s.live_activity.comment_state else "未確認" }}{% elif s.active %}未確認{% else %}{{ s.comment_state|cmt }}{% endif %} · <a href="/comments?session_id={{ s.id }}"><span data-live-comments="{{ s.id }}">{{ s.comments|num }}</span> 件を見る</a>（再接続 {{ s.comment_reconnects|num }} 回）</dd></div>
     {% set reasons = {"manual_stop": "利用者が停止", "config_disabled": "監視または自動録画を無効化", "broadcast_ended": "配信終了を確認", "ended_unconfirmed": "配信終了は未確認", "shutdown": "アプリを停止", "interrupted": "前回起動中に中断", "restricted": "サービスの制限", "failed": "録画処理に失敗", "completed": "録画処理を終了"} %}

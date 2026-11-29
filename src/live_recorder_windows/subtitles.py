@@ -421,7 +421,7 @@ class SubtitlePipeline:
         with self.engine.connect() as connection:
             seg = connection.execute(sa.select(segments).where(segments.c.id == seg_id)).first()
             if seg is None or seg.state != "valid":
-                raise ValueError("確定済みの録画区間が見つかりません")
+                raise ValueError("保存済みの録画区間が見つかりません")
             sess = connection.execute(sa.select(sessions).where(sessions.c.id == seg.session_id)).first()
             if sess is None or sess.ended_at is None:
                 raise ValueError("取得が収束していないため再生成できません")
@@ -440,7 +440,7 @@ class SubtitlePipeline:
                     sa.select(comments).where(comments.c.session_id == session_id).order_by(comments.c.id.asc())
                 ).all()
             if seg is None or seg.state != "valid":
-                raise ValueError("確定済みの録画区間が見つかりません")
+                raise ValueError("保存済みの録画区間が見つかりません")
             if sess is None or sess.ended_at is None:
                 raise ValueError("取得が収束していないため再生成できません")
             now_iso = datetime.now(UTC).isoformat()
@@ -970,7 +970,7 @@ class SubtitlePipeline:
                 if seg is not None else None
             )
         if seg is None or seg.state != "valid":
-            raise ValueError("確定済みの録画区間が見つかりません")
+            raise ValueError("保存済みの録画区間が見つかりません")
         if sess is None or sess.ended_at is None:
             raise RuntimeError("録画セッションの収束待ちのため開始できません")
         with self._session_lock(seg.session_id):
@@ -981,7 +981,7 @@ class SubtitlePipeline:
                     sa.select(segments.c.speech_state).where(segments.c.id == seg_id, segments.c.state == "valid")
                 ).first()
                 if current is None:
-                    raise ValueError("確定済みの録画区間が見つかりません")
+                    raise ValueError("保存済みの録画区間が見つかりません")
                 if current.speech_state == "running":
                     raise RuntimeError("この区間はすでに処理中です")
                 if current.speech_state == "pending":
@@ -1027,7 +1027,7 @@ class SubtitlePipeline:
                 .where(segments.c.id == seg_id)
             ).first()
         if seg is None or seg.state != "valid" or seg.ended_at is None:
-            raise ValueError("確定済みの録画区間が見つかりません")
+            raise ValueError("保存済みの録画区間が見つかりません")
         with self._session_lock(seg.session_id):
             if self._archive_deletion_recorded(seg.session_id):
                 raise RuntimeError("アーカイブの削除処理が開始されているため字幕を更新できません")
@@ -1037,7 +1037,7 @@ class SubtitlePipeline:
                     .where(segments.c.id == seg_id)
                 ).first()
                 if current is None:
-                    raise ValueError("確定済みの録画区間が見つかりません")
+                    raise ValueError("保存済みの録画区間が見つかりません")
                 if current.ass_state in ("pending", "running") or current.srt_state in ("pending", "running") or current.speech_state in ("pending", "running"):
                     raise RuntimeError("字幕処理の終了を待っています")
                 connection.execute(segments.update().where(segments.c.id == seg_id).values(ass_state="pending"))
