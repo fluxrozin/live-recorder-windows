@@ -782,12 +782,12 @@ def test_rv2_07_rv2_08_rv2_09_monitor_recorder_naming_and_recovery(tmp_path):
     from live_recorder_windows.recorder import Active, Recorder
     from live_recorder_windows.subtitles import SubtitlePipeline
 
-    # 1) media_filename: NFC normalization + "untitled" fallback for empty title.
+    # 1) media_filename: NFC normalization + "無題" fallback for empty title.
     nfd_title = unicodedata.normalize("NFD", "がぎぐ")
     fn1 = media_filename("tiktok", "alice", datetime(2026, 11, 27, 1, 2, 3, tzinfo=UTC), nfd_title, segment_no=1)
     assert unicodedata.is_normalized("NFC", fn1)
     fn2 = media_filename("tiktok", "alice", datetime(2026, 11, 27, 1, 2, 3, tzinfo=UTC), "", segment_no=1)
-    assert "_untitled_s001.mp4" in fn2
+    assert "_無題_s001.mp4" in fn2
 
     # 2) SubtitlePipeline.recover_pending enqueues srt_state="pending".
     _, settings = read_toml(Path("config.toml"))

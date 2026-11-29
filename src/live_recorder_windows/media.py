@@ -458,7 +458,7 @@ def format_write_delta(delta_ms: int | None) -> str | None:
 def media_filename(platform: str, account: str, stamp: str, title: str, *, segment_no: int = 1) -> str:
     normalized = unicodedata.normalize("NFC", title or "")
     safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", normalized).strip(" .")
-    safe = safe[:70].rstrip(" .") or "untitled"
+    safe = safe[:70].rstrip(" .") or "無題"
     return f"{platform}_{account}_{stamp}_{safe}_s{segment_no:03d}.mp4"
 
 
