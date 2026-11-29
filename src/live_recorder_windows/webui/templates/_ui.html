@@ -22,11 +22,11 @@
 
 {% macro history_badges(row) %}
 <span class="badges">
-{% if row.recording_state == "valid" and (row.gap_count or row.unverified_count) %}{{ badge("warn", "録画の一部を確定") }}
+{% if row.recording_state == "valid" and (row.gap_count or row.unverified_count) %}{{ badge("warn", "一部のみ保存") }}
 {% elif row.recording_state == "valid" %}{{ badge("live", "録画あり") }}
 {% elif row.comments %}{{ badge("idle", "録画なし・コメントあり") }}
 {% else %}{{ badge("warn", "録画未確定") }}{% endif %}
-{% if row.gap_count %}{{ badge("warn", "確定欠損あり") }}{% endif %}
+{% if row.gap_count %}{{ badge("warn", "欠損あり") }}{% endif %}
 {% if row.uncertain_gap_count %}{{ badge("idle", "末尾などの区間未確認") }}{% endif %}
 </span>
 {% endmacro %}
