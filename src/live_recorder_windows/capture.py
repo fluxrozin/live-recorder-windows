@@ -152,6 +152,17 @@ def live_recheck_decision(state: str, same_live: bool) -> bool | None:
     return None
 
 
+def mark_platform_ended(connection, broadcast_id: int | None, ended_at: str) -> None:
+    """確認できた配信終了時刻を一度だけ残す。未確認のまま上書きせず、空のIDは無視する。"""
+    if not broadcast_id:
+        return
+    connection.execute(
+        broadcasts.update()
+        .where(broadcasts.c.id == int(broadcast_id), broadcasts.c.platform_ended_at.is_(None))
+        .values(platform_ended_at=ended_at)
+    )
+
+
 def same_tiktok_live(stream_id, room_id, observed_stream_id, observed_room_id) -> bool:
     if room_id and observed_room_id and room_id != observed_room_id:
         return False
@@ -376,6 +387,7 @@ def run_capture(
     valid_segments = 0
     comment_state = "failed"
     last_attempt_detail = ""
+    loop_end = "completed"
     rec_budget_key = budget_owner_key(mode, broadcast_id, identifier, "recording")
     max_reconnects = settings["recording"]["reconnect_max_attempts"]
     retry_policy = settings["recording"]["streamlink"]
@@ -608,12 +620,22 @@ def run_capture(
         return identifier, last_result
     finally:
         now_iso = datetime.now(UTC).isoformat()
+        reason = getattr(stop, "end_reason", None)
+        # 再確認が終了または別配信と判定し、制限や手動停止でなければ配信終了として残す。
+        if loop_end == "broadcast_check_ended" and reason not in {
+            "restricted", "manual_stop", "shutdown", "config_disabled", "ended_unconfirmed",
+        }:
+            if not reason:
+                stop.end_reason = "broadcast_ended"
+            reason = "broadcast_ended"
         with engine.begin() as connection:
             rec_state = "valid" if valid_segments > 0 else "held"
             connection.execute(sessions.update().where(sessions.c.id == identifier).values(
                 ended_at=now_iso, converged_at=now_iso, recording_state=rec_state,
                 comment_state=comment_state, recording_reconnects=reconnects,
             ))
+            if reason == "broadcast_ended":
+                mark_platform_ended(connection, broadcast_id, now_iso)
         if valid_segments > 0 and on_converged is not None:
             on_converged(identifier)
 

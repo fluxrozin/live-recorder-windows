@@ -238,6 +238,23 @@ class TwitCasting:
             stop.wait(max(0, min(policy["twitcasting_comment_poll_seconds"], deadline - time.monotonic())))
         return closed_state()
 
+    def same_live(self, movie: Broadcast, deadline: float) -> bool | None:
+        """True は同じ配信の継続。False は終了または別配信。None は終了と断定できない。"""
+        try:
+            live = self.current(deadline)
+        except Restricted:
+            raise
+        except ApiResponse as exc:
+            if exc.status != 404:
+                return None
+            kind, _, _ = probe_current_live_response(self.grant.account, exc.status, exc.payload)
+            return False if kind == "OFFLINE" else None
+        except ExternalHeld as exc:
+            if "配信中であることを確認できません" in str(exc):
+                return False
+            return None
+        return live.external_id == movie.external_id
+
     def _broadcast_ended(self, movie: Broadcast, deadline: float) -> bool | None:
         """True は配信終了。False は同じ配信の継続。None は終了と断定できない。"""
         try:
@@ -636,18 +653,13 @@ def record_live(
 
         def _recheck_same_movie() -> bool | None:
             try:
-                return adapter.current(expiry).external_id == movie.external_id
+                return adapter.same_live(movie, expiry)
             except Restricted:
                 if hasattr(stop, "stop_session"):
                     stop.stop_session("restricted")
                 else:
                     stop.set()
                 return False
-            except ExternalHeld as exc:
-                text = str(exc)
-                if "配信中であることを確認できません" in text:
-                    return False
-                return None
             except Exception:
                 return None
 

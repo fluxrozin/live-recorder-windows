@@ -433,6 +433,122 @@ def test_avatar_uses_grapheme_and_stable_identity():
     assert avatar_mark("表示", "tiktok:bob")["color"].startswith("#")
 
 
+def test_recheck_end_stores_platform_ended_at(tmp_path, monkeypatch):
+    """配信終了の再確認で録画が先に閉じても、配信の終了時刻を未確認のままにしない。"""
+    import copy
+
+    from live_recorder_windows import capture as capture_mod
+    from live_recorder_windows.capture import run_capture
+
+    _, settings = read_toml(Path("config.toml"))
+    settings = copy.deepcopy(settings)
+    settings["recording"]["streamlink"]["retry_initial_delay_seconds"] = 0
+    monkeypatch.setattr(capture_mod.MediaTools, "resolve", lambda _path: object())
+    monkeypatch.setattr(capture_mod, "record", lambda *args, **kwargs: None)
+    engine = open_database(tmp_path / "end.sqlite3", 5000)
+    stop = threading.Event()
+    recordings = tmp_path / "rec"
+    recordings.mkdir()
+    try:
+        with pytest.raises(ValueError, match="書込済み映像データがありません"):
+            run_capture(
+                engine, settings, recordings,
+                Broadcast("twitcasting", "bob", "777", "title"),
+                "https://twitcasting.tv/bob", "best", 30,
+                lambda save, deadline, stop_event: "failed",
+                stop, recheck_live=lambda: False,
+            )
+        assert stop.end_reason == "broadcast_ended"
+        with engine.connect() as connection:
+            assert connection.scalar(sa.select(broadcasts.c.platform_ended_at))
+    finally:
+        engine.dispose()
+
+
+def test_same_live_accepts_official_end(tmp_path):
+    created = int(datetime.now(UTC).timestamp())
+    live = {
+        "id": "777", "is_live": True, "is_protected": False, "is_membership": False,
+        "is_premier": False, "title": "tc", "created": created,
+    }
+    ended = {**live, "is_live": False}
+    responses = [
+        httpx.Response(200, json={"movie": live}),
+        httpx.Response(200, json={"movie": ended}),
+        httpx.Response(404, json={"error": {"code": 404, "message": "Not Found"}}),
+        httpx.Response(404, json={}),
+    ]
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return responses.pop(0)
+
+    adapter, client = _comment_client(handler, tmp_path)
+    movie = Broadcast("twitcasting", "bob", "777", "tc")
+    try:
+        assert adapter.same_live(movie, time.monotonic() + 10) is True
+        assert adapter.same_live(movie, time.monotonic() + 10) is False
+        assert adapter.same_live(movie, time.monotonic() + 10) is False
+        assert adapter.same_live(movie, time.monotonic() + 10) is None
+    finally:
+        client.close()
+
+
+def test_offline_grace_keeps_end_time_after_capture_exits(tmp_path):
+    """猶予中に録画スレッドが消えても、再確認できた終了時刻を配信へ残す。"""
+    _, settings = read_toml(Path("config.toml"))
+    engine = open_database(tmp_path / "mon.sqlite3", 5000)
+    try:
+        created = create_streamer(
+            engine, platform="twitcasting", identifier="bob", monitoring_enabled=True, recording_enabled=True,
+        )
+        now = datetime.now(UTC).isoformat()
+        with engine.begin() as connection:
+            bid = int(connection.execute(broadcasts.insert().values(
+                platform="twitcasting", external_id="777", account="bob", streamer_id=created["id"], title="t",
+            )).inserted_primary_key[0])
+            connection.execute(sessions.insert().values(
+                id="d" * 32, broadcast_id=bid, started_at=now, ended_at=now,
+                recording_state="valid", comment_state="complete", mode="auto",
+            ))
+
+        class Stub:
+            def __init__(self):
+                self.item = Active(
+                    "d" * 32, "twitcasting", "bob", "auto", datetime.now(UTC), threading.Event(), broadcast_id=bid,
+                )
+
+            def find_active_for_account(self, _platform, _account):
+                return self.item
+
+            def stop_internal(self, *_args, **_kwargs):
+                raise AssertionError("取得はすでに終了しています")
+
+            def open_session_id(self, *_args, **_kwargs):
+                return None
+
+            def close_open_session(self, *_args, **_kwargs):
+                return False
+
+            def start_auto(self, *_args, **_kwargs):
+                return None
+
+        stub = Stub()
+        mon = MonitorScheduler(settings, engine, stub, Events(), probe_fn=lambda _p, _a: ProbeResult("OFFLINE"))
+        row = {
+            "id": created["id"], "platform": "twitcasting", "normalized_id": "bob",
+            "monitoring_enabled": True, "recording_enabled": True, "consecutive_failures": 0,
+        }
+        mon.check_streamer(row, now_monotonic=100.0)
+        with engine.connect() as connection:
+            assert connection.scalar(sa.select(broadcasts.c.platform_ended_at)) is None
+        stub.item = None
+        mon.check_streamer(row, now_monotonic=100.0 + settings["monitoring"]["end_grace_seconds"] + 1)
+        with engine.connect() as connection:
+            assert connection.scalar(sa.select(broadcasts.c.platform_ended_at))
+    finally:
+        engine.dispose()
+
+
 def test_anonymous_helper_stops_after_attempt_cap():
     calls = []
 

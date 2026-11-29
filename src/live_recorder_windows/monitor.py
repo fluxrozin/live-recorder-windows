@@ -9,8 +9,10 @@ from datetime import UTC, datetime
 
 import sqlalchemy as sa
 
-from .capture import Broadcast, BroadcastIdentityConflict, ensure_broadcast, same_known_live, same_tiktok_live
-from .database import broadcasts, streamers
+from .capture import (
+    Broadcast, BroadcastIdentityConflict, ensure_broadcast, mark_platform_ended, same_known_live, same_tiktok_live,
+)
+from .database import broadcasts, sessions, streamers
 from .retry_budget import is_auto_recording_blocked, is_broadcast_auto_suppressed
 
 
@@ -264,6 +266,36 @@ class MonitorScheduler:
         self.events.notify("streamers", "dashboard", "system")
         return probe
 
+    def _stamp_platform_end(self, broadcast_id: int | None) -> None:
+        if not broadcast_id:
+            return
+        with self.engine.begin() as connection:
+            mark_platform_ended(connection, broadcast_id, datetime.now(UTC).isoformat())
+
+    def _broadcast_id_for_session(self, session_id: str) -> int:
+        with self.engine.connect() as connection:
+            bid = connection.scalar(sa.select(sessions.c.broadcast_id).where(sessions.c.id == session_id))
+        return int(bid or 0)
+
+    def _seal_offline_tracks(self, platform: str, account: str, now_m: float, grace: float) -> None:
+        """稼働中の取得が先に閉じても、猶予を満たした終了確認の時刻を配信へ残す。"""
+        if not self._ending:
+            return
+        with self.engine.connect() as connection:
+            rows = connection.execute(
+                sa.select(sessions.c.id, sessions.c.broadcast_id, broadcasts.c.platform, broadcasts.c.account)
+                .select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id))
+                .where(sessions.c.id.in_(list(self._ending)))
+            ).all()
+        for row in rows:
+            if row.platform != platform or row.account != account:
+                continue
+            track = self._ending.get(row.id)
+            if track is None or now_m - track.first_offline_monotonic < grace:
+                continue
+            self._ending.pop(row.id, None)
+            self._stamp_platform_end(track.broadcast_id or row.broadcast_id)
+
     def _handle_state(self, streamer_row: dict, probe: ProbeResult, now_m: float) -> None:
         platform = streamer_row["platform"]
         account = streamer_row["normalized_id"]
@@ -341,34 +373,28 @@ class MonitorScheduler:
             return
 
         if probe.state == "OFFLINE":
-            if active is None:
-                parked = self.recorder.open_session_id(platform, account)
-                if parked is None:
-                    return
-                grace = self.settings["monitoring"]["end_grace_seconds"]
-                track = self._ending.get(parked)
-                if track is None:
-                    self._ending[parked] = EndingTrack(first_offline_monotonic=now_m, broadcast_id=0)
-                    return
-                if now_m - track.first_offline_monotonic >= grace:
-                    self._ending.pop(parked, None)
-                    self.recorder.close_open_session(parked, reason="broadcast_ended")
-                return
             grace = self.settings["monitoring"]["end_grace_seconds"]
-            track = self._ending.get(active.id)
-            if track is None:
-                self._ending[active.id] = EndingTrack(first_offline_monotonic=now_m, broadcast_id=active.broadcast_id or 0)
+            session_id = active.id if active is not None else self.recorder.open_session_id(platform, account)
+            if session_id is None:
+                # 録画スレッドが猶予中に先へ収束しても、確認済み終了時刻は残す。
+                self._seal_offline_tracks(platform, account, now_m, grace)
                 return
-            if now_m - track.first_offline_monotonic >= grace:
-                self._ending.pop(active.id, None)
-                now_iso = datetime.now(UTC).isoformat()
-                bid = track.broadcast_id or active.broadcast_id
-                if bid:
-                    with self.engine.begin() as connection:
-                        connection.execute(broadcasts.update().where(broadcasts.c.id == bid).values(
-                            platform_ended_at=now_iso,
-                        ))
+            track = self._ending.get(session_id)
+            if track is None:
+                bid = (active.broadcast_id or 0) if active is not None else self._broadcast_id_for_session(session_id)
+                self._ending[session_id] = EndingTrack(first_offline_monotonic=now_m, broadcast_id=bid)
+                return
+            if now_m - track.first_offline_monotonic < grace:
+                return
+            self._ending.pop(session_id, None)
+            bid = track.broadcast_id or (
+                active.broadcast_id if active is not None else self._broadcast_id_for_session(session_id)
+            )
+            self._stamp_platform_end(bid)
+            if active is not None:
                 self.recorder.stop_internal(active.id, reason="broadcast_ended")
+            else:
+                self.recorder.close_open_session(session_id, reason="broadcast_ended")
             return
 
         # UNKNOWN / ERROR: 単発・継続的なUNKNOWN/ERRORだけでは確認済みENDEDにしない。

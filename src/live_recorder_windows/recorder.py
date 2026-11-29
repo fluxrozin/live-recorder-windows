@@ -361,7 +361,9 @@ class Recorder:
                     sa.select(sessions.c.id, sessions.c.broadcast_id, sessions.c.ended_at).where(sessions.c.id == item.id)
                 ).first()
                 if row is not None:
-                    reason = item.end_reason or ("manual_stop" if item.manual_stop else ("failed" if error else "completed"))
+                    reason = item.end_reason or getattr(item.stop, "end_reason", None) or (
+                        "manual_stop" if item.manual_stop else ("failed" if error else "completed")
+                    )
                     connection.execute(sessions.update().where(sessions.c.id == item.id).values(
                         end_reason=reason, manual_stop=item.manual_stop, ended_unconfirmed=item.ended_unconfirmed,
                     ))
