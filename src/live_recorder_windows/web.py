@@ -1160,7 +1160,10 @@ class Web:
         except (RuntimeError, ValueError, OSError) as exc:
             self.service.events.notify("history", "speech", "system")
             raise Rejected(409, str(exc)) from None
-        logger.info("archive deleted session_id=%s files=%s", session_id, res["removed_files"])
+        logger.info(
+            "archive deleted session_id=%s files=%s directories=%s",
+            session_id, res["removed_files"], res.get("removed_directories", 0),
+        )
         self.service.events.notify("history", "dashboard", "speech", "system")
         self._dashboard_diagnostics_expires = 0.0
         return res

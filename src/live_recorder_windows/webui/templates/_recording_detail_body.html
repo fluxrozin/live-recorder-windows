@@ -58,6 +58,6 @@
 <section class="panel" aria-labelledby="archive-operation-title">
   <div class="panel-head"><h2 id="archive-operation-title">アーカイブの削除</h2></div>
   {% if s.archive.reason %}<p role="status">{{ s.archive.reason }}</p>{% endif %}
-  <p>動画、すべての字幕、コメント、録画履歴をまとめて削除します。</p>
+  <p>動画、すべての字幕、コメント、録画履歴をまとめて削除します。空になった日付フォルダと配信者フォルダも外します。</p>
   <button type="button" class="btn btn-danger" data-open="archive-del-dialog"{{ ' disabled' if not s.archive.allowed }}>{{ "削除を再試行" if s.archive.state == "incomplete" else "アーカイブを削除" }}</button>
 </section>

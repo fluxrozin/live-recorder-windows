@@ -502,6 +502,7 @@ def run_capture(
                            reason=f"retry_denied:{denied}", started_at=datetime.now(UTC).isoformat())
                 loop_end = "recording_failed"
                 break
+            folder.mkdir(parents=True, exist_ok=True)
             seg_id = f"{identifier}_{attempt_id}"
             raw = folder / f".{seg_id}.recording.part"
             candidate = folder / f".{seg_id}.remux.part"

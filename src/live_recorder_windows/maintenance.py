@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import re
 import shutil
 import sqlite3
 import tempfile
@@ -327,6 +328,56 @@ def archive_delete_status(control_dir: Path, detail: dict) -> dict:
         lock.release()
 
 
+_DATE_DIR_NAME = re.compile(r"\d{4}-\d{2}-\d{2}\Z")
+
+
+def _is_drive_root(path: Path) -> bool:
+    return path.parent == path
+
+
+def _rmdir_if_empty(path: Path) -> bool:
+    """エントリが無いディレクトリだけを外す。ドライブルート、リンク、使用中は残す。"""
+    if _is_drive_root(path):
+        return False
+    try:
+        checked = checked_local_path(path)
+    except (OSError, ValueError):
+        return False
+    if not checked.is_dir() or _is_drive_root(checked):
+        return False
+    try:
+        checked.rmdir()
+    except OSError:
+        return False
+    return True
+
+
+def _remove_empty_archive_dirs(removed_files: list[Path]) -> int:
+    """今回消したファイルの空の日付フォルダと、その結果空になった配信者フォルダだけを外す。
+
+    録画ルートは配信者フォルダの親であり、削除対象にしない。親がドライブルートの
+    フォルダも残す。録画ルートを配信者フォルダと誤認して消さないためである。
+    """
+    removed = 0
+    seen: set[str] = set()
+    for file_path in removed_files:
+        date_dir = file_path.parent
+        marker = str(date_dir).casefold()
+        if marker in seen or _DATE_DIR_NAME.fullmatch(date_dir.name) is None:
+            continue
+        seen.add(marker)
+        if _rmdir_if_empty(date_dir):
+            removed += 1
+        if date_dir.exists():
+            continue
+        streamer_dir = date_dir.parent
+        if _is_drive_root(streamer_dir) or _is_drive_root(streamer_dir.parent):
+            continue
+        if _rmdir_if_empty(streamer_dir):
+            removed += 1
+    return removed
+
+
 def delete_archive(engine, control_dir: Path, session_id: str, *, active_session_ids: set[str]) -> dict:
     """確定終了済みアーカイブの管理ファイルを所有・世代照合して全削除し、確認後にDBを削除・最小記録を保持する。"""
     if (control_dir / RESTORE_MARKER).exists() or (control_dir / "restore.json").exists():
@@ -389,9 +440,12 @@ def delete_archive(engine, control_dir: Path, session_id: str, *, active_session
             control_dir, session_id, platform, account, external_id=external_id, phase="started",
         )
         removed_files = 0
+        removed_paths: list[Path] = []
         for p, expected_id in targets:
             remove_owned(p, expected_id)
+            removed_paths.append(p)
             removed_files += 1
+        removed_directories = _remove_empty_archive_dirs(removed_paths)
 
         with engine.begin() as conn:
             conn.execute(collection_gaps.delete().where(collection_gaps.c.session_id == session_id))
@@ -401,7 +455,12 @@ def delete_archive(engine, control_dir: Path, session_id: str, *, active_session
         record_deleted_archive(
             control_dir, session_id, platform, account, external_id=external_id, phase="completed",
         )
-        return {"session_id": session_id, "deleted": True, "removed_files": removed_files}
+        return {
+            "session_id": session_id,
+            "deleted": True,
+            "removed_files": removed_files,
+            "removed_directories": removed_directories,
+        }
 
 
 # ------------------------------------------------------------ 非同期読取専用ストレージ照合（設計§15.6）
