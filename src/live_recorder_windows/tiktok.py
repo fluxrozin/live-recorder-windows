@@ -20,7 +20,7 @@ from .capture import (
     Broadcast, Comment, ensure_broadcast, live_recheck_decision, recheck_stop_log_level, same_tiktok_live,
     stored_broadcast,
 )
-from .database import broadcasts, sessions
+from .database import broadcasts, comments, sessions
 from .external import Budget, ExternalHeld
 from .logs import redact_diagnostic
 from .retry_budget import budget_owner_key, record_gap, reserve_attempt
@@ -302,6 +302,75 @@ def _comment_from_event(event: Any) -> Comment:
     )
 
 
+@dataclass(frozen=True)
+class CommentBoundary:
+    """照合に使うコメントの識別子と時刻。"""
+
+    event_id: str
+    posted_at: datetime | None
+    received_at: datetime
+
+
+@dataclass(frozen=True)
+class BoundaryVerdict:
+    """切断区間の照合結果。none は欠損なし、confirmed は重なった区間、unknown は境界不足。"""
+
+    result: str
+    started_at: datetime | None = None
+    ended_at: datetime | None = None
+
+
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def assess_comment_disconnect(
+    drop_at: datetime, resume_at: datetime, rows: list[CommentBoundary],
+) -> BoundaryVerdict:
+    """再接続後のコメントが、切断前の境界まで届いているかを照合する。
+
+    同じコメントか、それ以前の投稿時刻が届いていれば欠損なし。
+    前後の投稿時刻が切断中の区間と重なれば、その重なりだけを確定欠損にする。
+    片側の投稿時刻が無ければ確定せず、未確認の区間として返す。
+    """
+    drop_at = _as_utc(drop_at)
+    resume_at = _as_utc(resume_at)
+    if resume_at < drop_at:
+        return BoundaryVerdict("unknown", drop_at, resume_at)
+    normalized = [
+        CommentBoundary(
+            item.event_id,
+            _as_utc(item.posted_at) if item.posted_at is not None else None,
+            _as_utc(item.received_at),
+        )
+        for item in rows
+    ]
+    before = [item for item in normalized if item.received_at <= drop_at]
+    arrived = [item for item in normalized if item.received_at >= resume_at]
+    prev = max(before, key=lambda item: (item.posted_at or item.received_at, item.received_at), default=None)
+    if prev is not None and any(item.event_id == prev.event_id for item in arrived):
+        return BoundaryVerdict("none")
+    posted = [item for item in arrived if item.posted_at is not None]
+    if prev is None or prev.posted_at is None or not posted:
+        return BoundaryVerdict("unknown", drop_at, resume_at)
+    if any(item.posted_at <= prev.posted_at for item in posted):
+        return BoundaryVerdict("none")
+    earliest = min(item.posted_at for item in posted)
+    start = max(prev.posted_at, drop_at)
+    end = min(earliest, resume_at)
+    if start < end:
+        return BoundaryVerdict("confirmed", start, end)
+    covering = [item.posted_at for item in posted if item.posted_at >= drop_at]
+    if not covering:
+        return BoundaryVerdict("unknown", drop_at, resume_at)
+    cover_end = min(min(covering), resume_at)
+    if drop_at < cover_end:
+        return BoundaryVerdict("confirmed", drop_at, cover_end)
+    return BoundaryVerdict("none")
+
+
 def explicit_age_restriction(exc: BaseException) -> bool:
     """AgeRestrictedError の型名だけでは年齢制限にしない。応答の明示根拠があるときだけ真。"""
     if type(exc).__name__ != "AgeRestrictedError":
@@ -337,6 +406,70 @@ def collect_tiktok_comments(
     max_reconnects = int(settings["recording"]["reconnect_max_attempts"])
     attempts = 0
 
+    def _load_boundaries() -> list[CommentBoundary]:
+        if engine is None or not session_id:
+            return []
+        with engine.connect() as connection:
+            rows = connection.execute(
+                sa.select(comments.c.event_id, comments.c.posted_at, comments.c.received_at)
+                .where(comments.c.session_id == session_id)
+            ).all()
+        loaded: list[CommentBoundary] = []
+        for row in rows:
+            try:
+                received = datetime.fromisoformat(row.received_at)
+            except (TypeError, ValueError):
+                continue
+            posted = None
+            if row.posted_at:
+                try:
+                    posted = datetime.fromisoformat(row.posted_at)
+                except ValueError:
+                    posted = None
+            loaded.append(CommentBoundary(str(row.event_id), posted, received))
+        return loaded
+
+    def _apply_verdict(verdict: BoundaryVerdict) -> None:
+        if verdict.result == "confirmed":
+            stats["state"] = "partial"
+            stats["reason"] = "disconnected"
+            kind, reason = "confirmed", "tiktok_comment:disconnect"
+        elif verdict.result == "unknown":
+            if stats["state"] != "partial":
+                stats["state"] = "complete"
+                stats["reason"] = "connected"
+            kind, reason = "boundary_unknown", "tiktok_comment:boundary_unknown"
+        else:
+            if stats["state"] != "partial":
+                stats["state"] = "complete"
+                stats["reason"] = "connected"
+            return
+        if engine is None or session_id is None:
+            return
+        record_gap(
+            engine, session_id=session_id, job_kind="comment", gap_kind=kind, reason=reason,
+            started_at=verdict.started_at.isoformat() if verdict.started_at else None,
+            ended_at=verdict.ended_at.isoformat() if verdict.ended_at else None,
+        )
+
+    def _settle_boundary() -> None:
+        """再接続後に保存済みのコメントと、切断前の最後のコメントを照合する。"""
+        if not stats.get("boundary_due"):
+            return
+        stats["boundary_due"] = False
+        stats.pop("pending_drop", None)
+        drop_raw = stats.pop("drop_at", None)
+        resume_raw = stats.pop("resume_at", None)
+        try:
+            drop_at = datetime.fromisoformat(drop_raw) if isinstance(drop_raw, str) else None
+            resume_at = datetime.fromisoformat(resume_raw) if isinstance(resume_raw, str) else None
+        except ValueError:
+            drop_at = resume_at = None
+        if drop_at is None or resume_at is None:
+            _apply_verdict(BoundaryVerdict("unknown", drop_at, resume_at))
+            return
+        _apply_verdict(assess_comment_disconnect(drop_at, resume_at, _load_boundaries()))
+
     async def _run_once() -> bool:
         """1回の接続サイクルを実行する。再接続すべき一時切断なら True を返す。"""
         from TikTokLive import TikTokLiveClient
@@ -350,6 +483,7 @@ def collect_tiktok_comments(
             client = TikTokLiveClient(unique_id=broadcast.account, web_kwargs=web_kwargs)
         connected = asyncio.Event()
         disconnected = asyncio.Event()
+        closing = False
         mismatch = False
         observed_stream = observed_room = None
         pending: list[Comment] = []
@@ -369,8 +503,9 @@ def collect_tiktok_comments(
             )
 
         async def _reject_connection() -> None:
-            nonlocal mismatch
+            nonlocal mismatch, closing
             mismatch = True
+            closing = True
             stats["state"] = "partial" if stats["state"] == "complete" else "failed"
             stats["reason"] = "identity_mismatch"
             await client.disconnect()
@@ -389,7 +524,13 @@ def collect_tiktok_comments(
                 if flushed:
                     pending.extend(flushed)
                     _flush()
-                if stats["state"] != "partial":
+                # 戻れた時点では確定しない。直後に届くコメントと切断前の境界を照合してから分ける。
+                if stats.get("pending_drop"):
+                    stats["end_notice"] = False
+                    stats["boundary_due"] = True
+                    stats["resume_at"] = datetime.now(UTC).isoformat()
+                    stats["received_at_resume"] = int(stats.get("received") or 0)
+                elif stats["state"] != "partial":
                     stats["state"] = "complete"
                     stats["reason"] = "connected"
                 if hasattr(stop, "note_comment_progress"):
@@ -418,10 +559,13 @@ def collect_tiktok_comments(
         async def _on_disconnect(_event):
             connected.set()
             disconnected.set()
-            stats["disconnected"] = True
-            if stats["state"] == "complete":
-                stats["state"] = "partial"
-                stats["reason"] = "disconnected"
+            # 停止処理と自分からの disconnect() は、収集中の切断ではない。
+            if closing or stop.is_set():
+                return
+            if stats.get("boundary_due"):
+                _settle_boundary()
+            stats["pending_drop"] = True
+            stats["drop_at"] = datetime.now(UTC).isoformat()
 
         ws_task = None
         try:
@@ -441,11 +585,15 @@ def collect_tiktok_comments(
                     break
                 _flush()
                 await asyncio.sleep(0.2)
+                # 再接続後のコメントが保存されてから照合する。接続終了まで届かなければ finally で未確認にする。
+                if stats.get("boundary_due") and int(stats.get("received") or 0) > int(stats.get("received_at_resume") or 0):
+                    _settle_boundary()
             if ws_task is not None and ws_task.done() and not ws_task.cancelled():
                 exc = ws_task.exception()
                 if exc is not None:
                     raise exc
         finally:
+            closing = True
             try:
                 await asyncio.wait_for(client.disconnect(), timeout=settings["runtime"]["comment_shutdown_timeout_seconds"])
             except Exception:
@@ -464,6 +612,8 @@ def collect_tiktok_comments(
                     pass
             stats["dropped"] += buf.dropped
             _flush()
+            if stats.get("boundary_due"):
+                _settle_boundary()
         return not mismatch
 
     def _terminal_reason(exc: BaseException) -> str | None:
@@ -504,7 +654,12 @@ def collect_tiktok_comments(
             # 終了通知は配信の完了。接続失敗・制限は警告のまま残す。
             log = logger.info if terminal == "broadcast_ended" else logger.warning
             log("tiktok comment attempt failed account=%s error=%s", broadcast.account, type(exc).__name__)
-            if stats["state"] == "complete":
+            if terminal == "broadcast_ended":
+                # 終了通知は、同じ配信へ戻れたときだけ欠損にする。
+                stats["end_notice"] = True
+                if stats["state"] == "complete":
+                    stats["pending_drop"] = True
+            elif stats["state"] == "complete":
                 stats["state"] = "partial"
             if terminal == "restricted":
                 if hasattr(stop, "stop_session"):
@@ -515,29 +670,34 @@ def collect_tiktok_comments(
             else:
                 # 終了通知の1回だけではセッションを止めない。監視の終了猶予が録画を続ける。
                 should_retry = True
-            if engine is not None and session_id:
+            if terminal != "broadcast_ended" and engine is not None and session_id:
+                stats.pop("pending_drop", None)
                 record_gap(
                     engine, session_id=session_id, job_kind="comment", gap_kind="confirmed",
                     reason=f"tiktok_comment:{type(exc).__name__}"[:200],
                     started_at=datetime.now(UTC).isoformat(),
                 )
-        else:
-            if stats.pop("disconnected", False) and engine is not None and session_id:
-                record_gap(
-                    engine, session_id=session_id, job_kind="comment", gap_kind="confirmed",
-                    reason="tiktok_comment:disconnect",
-                    started_at=datetime.now(UTC).isoformat(),
-                )
         if stop.is_set() or time.monotonic() >= deadline or not should_retry:
             break
         if attempts >= max_reconnects:
-            if stats["state"] == "complete":
-                stats["state"] = "partial"
             break
         attempts += 1
         stats["reconnects"] = attempts
         stop.wait(min(delay, max(0.0, deadline - time.monotonic())))
         delay = min(max_delay, delay * 2.0)
+    # 停止・期限・配信終了で戻らなかった切断は、収集中の確定欠損にしない。
+    natural_end = stop.is_set() or time.monotonic() >= deadline or bool(stats.get("end_notice"))
+    if stats.get("boundary_due"):
+        _settle_boundary()
+    if stats.pop("pending_drop", False) and not natural_end:
+        # 同じ配信へ戻る前に再試行が尽きた。右のコメント境界がないので確定しない。
+        started = stats.pop("drop_at", None) or datetime.now(UTC).isoformat()
+        if engine is not None and session_id is not None:
+            record_gap(
+                engine, session_id=session_id, job_kind="comment", gap_kind="boundary_unknown",
+                reason="tiktok_comment:boundary_unknown",
+                started_at=started, ended_at=datetime.now(UTC).isoformat(),
+            )
     if engine is not None and session_id:
         with engine.begin() as connection:
             connection.execute(sessions.update().where(sessions.c.id == session_id).values(

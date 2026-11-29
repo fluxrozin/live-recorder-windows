@@ -23,7 +23,7 @@
 {% macro history_badges(row) %}
 <span class="badges">
 {% if not row.ended_at %}{{ badge("warn", "中断・未確定") }}
-{% elif row.recording_state == "valid" and (row.gap_count or row.unverified_count) %}{{ badge("warn", "一部のみ保存") }}
+{% elif row.recording_state == "valid" and row.unverified_count %}{{ badge("warn", "一部のみ保存") }}
 {% elif row.recording_state == "valid" %}{{ badge("live", "録画あり") }}
 {% elif row.comments %}{{ badge("idle", "録画なし・コメントあり") }}
 {% else %}{{ badge("warn", "録画未確定") }}{% endif %}

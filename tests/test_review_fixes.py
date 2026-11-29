@@ -595,6 +595,323 @@ def test_tiktok_instant_comment_collection_uses_session_broadcast(tmp_path):
         engine.dispose()
 
 
+def test_history_badges_separate_saved_video_from_confirmed_gaps():
+    """確定欠損は「欠損あり」だけにし、無効・未確定ファイルだけを「一部のみ保存」にする。"""
+    from types import SimpleNamespace
+
+    from jinja2 import Environment, FileSystemLoader, select_autoescape
+
+    env = Environment(
+        loader=FileSystemLoader(Path("src/live_recorder_windows/webui/templates")),
+        autoescape=select_autoescape(["html"]),
+    )
+    env.filters["num"] = lambda value: "" if value is None else str(value)
+    env.filters["cmt"] = lambda value: str(value)
+    badges = env.get_template("_ui.html").module.history_badges
+
+    def render(**fields):
+        base = {
+            "ended_at": "2026-01-01T00:00:00+00:00", "recording_state": "valid",
+            "gap_count": 0, "unverified_count": 0, "comments": 0, "uncertain_gap_count": 0,
+        }
+        base.update(fields)
+        return badges(SimpleNamespace(**base))
+
+    saved_with_gap = render(gap_count=1, comments=2)
+    assert "録画あり" in saved_with_gap and "欠損あり" in saved_with_gap
+    assert "一部のみ保存" not in saved_with_gap
+    unverified = render(unverified_count=1)
+    assert "一部のみ保存" in unverified and "欠損あり" not in unverified
+    both = render(gap_count=1, unverified_count=1)
+    assert "一部のみ保存" in both and "欠損あり" in both
+    tail = render(uncertain_gap_count=1)
+    assert "録画あり" in tail and "末尾などの区間未確認" in tail and "一部のみ保存" not in tail
+
+    for name in ("fname", "rec", "hms", "size", "srt", "sp", "ass", "dt"):
+        env.filters[name] = lambda value, **_kwargs: "" if value is None else str(value)
+    detail = env.get_template("_recording_detail_body.html").render(s=SimpleNamespace(
+        segments=[], platform="tiktok", active=False, comment_excluded=0,
+        archive=SimpleNamespace(reason=None, allowed=False, state="present"),
+        gaps=[SimpleNamespace(
+            job_kind="comment", gap_kind="boundary_unknown",
+            started_at="2026-11-29T14:32:48+00:00", ended_at="2026-11-29T14:32:56+00:00",
+            reason="tiktok_comment:boundary_unknown",
+        )],
+    ))
+    assert "境界未照合" in detail and "確定欠損" not in detail
+
+
+def test_tiktok_shutdown_disconnect_is_not_a_confirmed_gap(tmp_path):
+    """停止後の自分からの切断は確定欠損にしない。境界の無い再接続は確定せず、未確認として残す。"""
+    import asyncio
+    from types import SimpleNamespace
+
+    from live_recorder_windows.capture import Broadcast
+    from live_recorder_windows.configuration import read_toml
+    from live_recorder_windows.retry_budget import list_gaps
+    from live_recorder_windows.tiktok import collect_tiktok_comments
+
+    _, settings = read_toml(Path("config.toml"))
+    settings["comments"]["tiktok"]["retry_initial_delay_seconds"] = 0.01
+    settings["comments"]["tiktok"]["retry_max_delay_seconds"] = 0.01
+    settings["recording"]["reconnect_max_attempts"] = 2
+    engine = open_database(tmp_path / "app.sqlite3", 5000)
+    room_id = "7713433533205908232"
+
+    def session(sid: str, external_id: str) -> int:
+        with engine.begin() as conn:
+            bid = int(conn.execute(broadcasts.insert().values(
+                platform="tiktok", external_id=external_id, account="streamer01", room_id=room_id, title="",
+            )).inserted_primary_key[0])
+            conn.execute(sessions.insert().values(
+                id=sid, broadcast_id=bid, started_at=datetime.now(UTC).isoformat(),
+                recording_state="active", comment_state="active", mode="instant",
+            ))
+        return bid
+
+    class Client:
+        def __init__(self, *, drop_before_stop: bool, stop_after_connect: bool):
+            self.handlers: dict = {}
+            self.room_id = room_id
+            self.room_info = {"stream_id_str": "stream-999"}
+            self.drop_before_stop = drop_before_stop
+            self.stop_after_connect = stop_after_connect
+
+        def on(self, event_cls):
+            def _dec(fn):
+                self.handlers[event_cls] = fn
+                return fn
+            return _dec
+
+        async def start(self, fetch_room_info: bool = True, room_id: int | None = None):
+            owner = self
+
+            async def _ws():
+                from TikTokLive.events import ConnectEvent, DisconnectEvent
+                if ConnectEvent in owner.handlers:
+                    await owner.handlers[ConnectEvent](SimpleNamespace())
+                await asyncio.sleep(0.05)
+                if owner.drop_before_stop and DisconnectEvent in owner.handlers:
+                    await owner.handlers[DisconnectEvent](SimpleNamespace())
+                elif owner.stop_after_connect:
+                    stop_ev.set()
+                await asyncio.sleep(0.05)
+
+            return asyncio.create_task(_ws())
+
+        async def disconnect(self):
+            from TikTokLive.events import DisconnectEvent
+            handler = self.handlers.get(DisconnectEvent)
+            if handler is not None:
+                await handler(SimpleNamespace())
+
+    broadcast = Broadcast("tiktok", "streamer01", "stream-999", "live", room_id=room_id)
+    budget = Budget(tmp_path / "tt_b.sqlite3", lock_path=tmp_path / "tt_b.lock")
+
+    def collect(sid: str, factory):
+        stop_ev.clear()
+        return collect_tiktok_comments(
+            broadcast, lambda _batch: None, time.monotonic() + 30.0, stop_ev,
+            budget=budget, expires=time.time() + 60.0, api_key=None, settings=settings,
+            expected_room_id=room_id, client_factory=factory,
+            engine=engine, session_id=sid, mode="instant",
+        )
+
+    try:
+        stop_sid = "e" * 32
+        session(stop_sid, "stream:stop")
+        stop_ev = threading.Event()
+        cycles = {"n": 0}
+
+        def stop_factory(_unique_id: str, _web_kwargs: dict | None = None):
+            cycles["n"] += 1
+            return Client(drop_before_stop=False, stop_after_connect=True)
+
+        stopped = collect(stop_sid, stop_factory)
+        assert stopped["state"] == "complete"
+        assert stopped["reason"] == "connected"
+        assert list_gaps(engine, stop_sid) == []
+
+        resume_sid = "f" * 32
+        session(resume_sid, "stream:resume")
+        seen = {"n": 0}
+
+        def resume_factory(_unique_id: str, _web_kwargs: dict | None = None):
+            seen["n"] += 1
+            first = seen["n"] == 1
+            return Client(drop_before_stop=first, stop_after_connect=not first)
+
+        resumed = collect(resume_sid, resume_factory)
+        assert resumed["state"] == "complete"
+        assert resumed["reason"] == "connected"
+        gaps = list_gaps(engine, resume_sid)
+        assert len(gaps) == 1
+        assert gaps[0]["gap_kind"] == "boundary_unknown"
+        assert gaps[0]["reason"] == "tiktok_comment:boundary_unknown"
+        assert gaps[0]["started_at"] and gaps[0]["ended_at"]
+    finally:
+        engine.dispose()
+
+
+def test_comment_boundary_verdict_distinguishes_overlap_hole_and_unknown():
+    """投稿時刻が重なれば欠損なし、切断区間と重なればその区間だけ確定、時刻が無ければ未確認。"""
+    from datetime import timedelta
+
+    from live_recorder_windows.tiktok import CommentBoundary, assess_comment_disconnect
+
+    drop = datetime(2026, 11, 29, 14, 32, 48, tzinfo=UTC)
+    resume = datetime(2026, 11, 29, 14, 32, 56, tzinfo=UTC)
+    prev = CommentBoundary("a", drop - timedelta(seconds=40), drop - timedelta(seconds=39))
+    replay = CommentBoundary("b", prev.posted_at - timedelta(seconds=1), resume + timedelta(seconds=1))
+    assert assess_comment_disconnect(drop, resume, [prev, replay]).result == "none"
+    same = CommentBoundary(prev.event_id, resume + timedelta(seconds=5), resume + timedelta(seconds=1))
+    assert assess_comment_disconnect(drop, resume, [prev, same]).result == "none"
+    later = CommentBoundary("c", resume + timedelta(seconds=30), resume + timedelta(seconds=1))
+    hole = assess_comment_disconnect(drop, resume, [prev, later])
+    assert hole.result == "confirmed"
+    assert hole.started_at == drop and hole.ended_at == resume
+    bare = CommentBoundary("d", None, resume + timedelta(seconds=1))
+    unknown = assess_comment_disconnect(drop, resume, [prev, bare])
+    assert unknown.result == "unknown"
+    assert unknown.started_at == drop and unknown.ended_at == resume
+    assert assess_comment_disconnect(drop, resume, []).result == "unknown"
+
+
+def test_tiktok_reconnect_confirms_only_a_comment_boundary_hole(tmp_path):
+    """保存済みの投稿時刻が切断前まで届く再接続は欠損なし。届かなければ切断区間だけを確定する。"""
+    import asyncio
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from live_recorder_windows.capture import Broadcast, save_comments
+    from live_recorder_windows.configuration import read_toml
+    from live_recorder_windows.retry_budget import list_gaps
+    from live_recorder_windows.tiktok import collect_tiktok_comments
+
+    _, settings = read_toml(Path("config.toml"))
+    settings["comments"]["tiktok"]["retry_initial_delay_seconds"] = 0.01
+    settings["comments"]["tiktok"]["retry_max_delay_seconds"] = 0.01
+    settings["recording"]["reconnect_max_attempts"] = 2
+    engine = open_database(tmp_path / "app.sqlite3", 5000)
+    room_id = "7713433533205908232"
+    origin = datetime.now(UTC)
+
+    def session(sid: str, external_id: str) -> None:
+        with engine.begin() as conn:
+            bid = int(conn.execute(broadcasts.insert().values(
+                platform="tiktok", external_id=external_id, account="streamer01", room_id=room_id, title="",
+            )).inserted_primary_key[0])
+            conn.execute(sessions.insert().values(
+                id=sid, broadcast_id=bid, started_at=origin.isoformat(),
+                recording_state="active", comment_state="active", mode="instant",
+            ))
+
+    def comment_event(msg_id: str, posted: datetime, content: str):
+        return SimpleNamespace(
+            common=SimpleNamespace(msg_id=msg_id, create_time=int(posted.timestamp())),
+            user=SimpleNamespace(display_id="viewer", nick_name="V"),
+            content=content,
+        )
+
+    class Client:
+        def __init__(self, *, comments: list, drop: bool):
+            self.handlers: dict = {}
+            self.room_id = room_id
+            self.room_info = {"stream_id_str": "stream-999"}
+            self.comments = comments
+            self.drop = drop
+
+        def on(self, event_cls):
+            def _dec(fn):
+                self.handlers[event_cls] = fn
+                return fn
+            return _dec
+
+        async def start(self, fetch_room_info: bool = True, room_id: int | None = None):
+            owner = self
+
+            async def _ws():
+                from TikTokLive.events import CommentEvent, ConnectEvent, DisconnectEvent
+                if ConnectEvent in owner.handlers:
+                    await owner.handlers[ConnectEvent](SimpleNamespace())
+                for event in owner.comments:
+                    await owner.handlers[CommentEvent](event)
+                await asyncio.sleep(0.05)
+                if owner.drop and DisconnectEvent in owner.handlers:
+                    await owner.handlers[DisconnectEvent](SimpleNamespace())
+                else:
+                    stop_ev.set()
+                await asyncio.sleep(0.05)
+
+            return asyncio.create_task(_ws())
+
+        async def disconnect(self):
+            from TikTokLive.events import DisconnectEvent
+            handler = self.handlers.get(DisconnectEvent)
+            if handler is not None:
+                await handler(SimpleNamespace())
+
+    broadcast = Broadcast("tiktok", "streamer01", "stream-999", "live", room_id=room_id)
+    budget = Budget(tmp_path / "tt_b.sqlite3", lock_path=tmp_path / "tt_b.lock")
+    previous = origin - timedelta(seconds=30)
+    overlapped = previous - timedelta(seconds=10)
+    later = origin + timedelta(seconds=120)
+
+    def collect(sid: str, second_posted: datetime):
+        stop_ev.clear()
+        seen = {"n": 0}
+
+        def factory(_unique_id: str, _web_kwargs: dict | None = None):
+            seen["n"] += 1
+            if seen["n"] == 1:
+                return Client(comments=[comment_event("before", previous, "before")], drop=True)
+            return Client(comments=[comment_event("after", second_posted, "after")], drop=False)
+
+        return collect_tiktok_comments(
+            broadcast, lambda batch: save_comments(engine, sid, batch), time.monotonic() + 30.0, stop_ev,
+            budget=budget, expires=time.time() + 60.0, api_key=None, settings=settings,
+            expected_room_id=room_id, client_factory=factory,
+            engine=engine, session_id=sid, mode="instant",
+        )
+
+    try:
+        stop_ev = threading.Event()
+        overlap_sid = "a" * 32
+        session(overlap_sid, "stream:overlap")
+        overlapped_result = collect(overlap_sid, overlapped)
+        assert overlapped_result["state"] == "complete"
+        assert overlapped_result["reason"] == "connected"
+        assert list_gaps(engine, overlap_sid) == []
+        with engine.connect() as conn:
+            saved = conn.execute(sa.select(sa.func.count()).select_from(comments).where(
+                comments.c.session_id == overlap_sid,
+            )).scalar_one()
+        assert saved == 2
+
+        hole_sid = "b" * 32
+        session(hole_sid, "stream:hole")
+        hole_result = collect(hole_sid, later)
+        assert hole_result["state"] == "partial"
+        assert hole_result["reason"] == "disconnected"
+        gaps = list_gaps(engine, hole_sid)
+        assert len(gaps) == 1
+        assert gaps[0]["gap_kind"] == "confirmed"
+        assert gaps[0]["reason"] == "tiktok_comment:disconnect"
+        started = datetime.fromisoformat(gaps[0]["started_at"])
+        ended = datetime.fromisoformat(gaps[0]["ended_at"])
+        with engine.connect() as conn:
+            rows = conn.execute(sa.select(comments.c.event_id, comments.c.posted_at, comments.c.received_at).where(
+                comments.c.session_id == hole_sid,
+            ).order_by(comments.c.id.asc())).all()
+        assert [row.event_id for row in rows] == ["before", "after"]
+        before_received = datetime.fromisoformat(rows[0].received_at)
+        after_received = datetime.fromisoformat(rows[1].received_at)
+        assert before_received <= started < ended <= after_received
+        assert ended < later
+    finally:
+        engine.dispose()
+
+
 def test_rv2_03_speech_worker_cuda_wav_and_pipeline_stop(tmp_path):
     import struct
     import sys

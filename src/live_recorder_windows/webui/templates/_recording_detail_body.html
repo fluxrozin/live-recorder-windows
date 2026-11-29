@@ -45,7 +45,7 @@
       {% for g in s.gaps %}
       <tr>
         <td>{{ "録画" if g.job_kind == "recording" else "コメント" }}</td>
-        <td>{{ {"confirmed": "確定欠損", "tail_candidate": "終了間際の未確認区間", "manual_stop": "手動停止", "worker_restart": "ワーカー再起動"}.get(g.gap_kind, "未確認区間") }}</td>
+        <td>{{ {"confirmed": "確定欠損", "tail_candidate": "終了間際の未確認区間", "manual_stop": "手動停止", "worker_restart": "ワーカー再起動", "boundary_unknown": "境界未照合"}.get(g.gap_kind, "未確認区間") }}</td>
         <td class="num nowrap">{{ g.started_at|dt }} — {{ g.ended_at|dt }}</td>
         <td>{{ g.reason }}</td>
       </tr>
