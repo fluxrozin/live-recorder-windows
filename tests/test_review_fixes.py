@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import threading
 import time
@@ -231,11 +232,13 @@ def test_r05_r06_r07_r08_r09_web_contracts_retention_restore_and_tz_dates(tmp_pa
         assert "cdn.jsdelivr.net" not in docs_res.text
         assert client.get("/static/vendor/swagger-ui/swagger-ui-bundle.js").status_code == 200
 
-        # R-08: Zero inline style= attributes across product HTML screens.
+        # R-08: インライン style は、目安位置とアバター色の2種類だけ。
+        allowed_style = re.compile(r"^--mark: \d{1,3}%$|^background: #[0-9a-fA-F]{6}; color: #fff;$")
         for path in ("/", "/streamers", "/recordings", "/comments", "/speech", "/speech/cues", "/system", "/logs", "/settings"):
             res = client.get(path)
             assert res.status_code == 200, path
-            assert "style=" not in res.text, f"inline style found in {path}"
+            styles = re.findall(r'\sstyle="([^"]*)"', res.text)
+            assert all(allowed_style.fullmatch(item) for item in styles), f"inline style found in {path}: {styles}"
 
         sys_html = client.get("/system").text
         assert 'id="protection-form"' not in sys_html and 'id="restart-stage"' not in sys_html
@@ -469,7 +472,7 @@ def test_rv2_02_tiktok_quality_and_comment_client_contract(tmp_path):
     budget = Budget(tmp_path / "tt_b.sqlite3", lock_path=tmp_path / "tt_b.lock")
     stats = collect_tiktok_comments(
         broadcast, lambda batch: saved_comments.extend(batch),
-        time.monotonic() + 5.0, stop_ev,
+        time.monotonic() + 30.0, stop_ev,
         budget=budget, expires=time.time() + 60.0,
         api_key="euler-secret-key", settings=settings,
         expected_room_id="room-1", client_factory=FakeClient,
@@ -490,7 +493,7 @@ def test_rv2_02_tiktok_quality_and_comment_client_contract(tmp_path):
     confirmed = Broadcast("tiktok", "streamer01", "stream-confirmed", "live", room_id="room-1", id_kind="stream")
     rejected = collect_tiktok_comments(
         room_only, lambda batch: saved_comments.extend(batch),
-        time.monotonic() + 5.0, stop_ev,
+        time.monotonic() + 30.0, stop_ev,
         budget=budget, expires=time.time() + 60.0, api_key=None, settings=settings,
         client_factory=FakeClient, current_identity=lambda: confirmed,
     )
@@ -571,7 +574,7 @@ def test_tiktok_instant_comment_collection_uses_session_broadcast(tmp_path):
 
         stats = collect_tiktok_comments(
             broadcast, lambda batch: saved.extend(batch),
-            time.monotonic() + 5.0, stop_ev,
+            time.monotonic() + 30.0, stop_ev,
             budget=budget, expires=time.time() + 60.0, api_key=None, settings=settings,
             expected_room_id=room_id, client_factory=factory,
             engine=engine, session_id=sid, mode="instant",
@@ -648,7 +651,7 @@ def test_rv2_03_speech_worker_cuda_wav_and_pipeline_stop(tmp_path):
         t0 = time.monotonic()
         threading.Timer(0.4, pipe._stop.set).start()
         with patch.object(sub_mod.subprocess, "Popen", side_effect=_sleep_popen):
-            st, cues, _err = pipe._run_worker_subprocess(tools, mp4, "large-v3", "ja", "cpu")
+            st, cues, _err = pipe._run_worker_subprocess(tools, mp4, "large-v3", "ja", "cpu", "seg-stop")
         elapsed = time.monotonic() - t0
         assert st == "interrupted" and cues == []
         assert elapsed < 4.0

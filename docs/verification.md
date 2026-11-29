@@ -257,6 +257,8 @@ uv run --locked pytest -n auto -m "not serial and not live and not hardware"
 uv run --locked pytest -n 0 -m "serial and not live and not hardware"
 ```
 
+カバレッジ計測は回帰の合格条件ではない。必要なときは [開発・ビルド・検証ガイド](../manual/development.md) の手順で pytest-cov を使い、上のコマンドと `pyproject.toml` の既定 addopts は変えない。
+
 音声処理も同じ標準依存・同じ `uv sync --locked`／`uv run --locked` を使用する。CUDA・モデル・実機条件が不足する音声試験は明示的に未検証とする。
 
 実行環境のCPU・メモリ・I/O・子プロセス負荷に応じて `-n N` または `PYTEST_XDIST_AUTO_NUM_WORKERS` で調整する。少数の対象テストの反復・デバッグは直列でよい。並列失敗を隠す全体直列化はしない。コマンド、選択件数、結果、重要な未検証を記録する。0件は収集結果で確認し、想定外なら失敗とする。

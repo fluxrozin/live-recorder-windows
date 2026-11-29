@@ -293,7 +293,7 @@ Windowsブラウザから実際のlocalhost接続を確認し、失敗時はポ�
 | メディア処理       | FFmpeg / ffprobe                                               |
 | 音声認識           | faster-whisper（CTranslate2、NVIDIA CUDA優先、明示CPU選択可）  |
 | 日時               | zoneinfo（IANAタイムゾーン）                                   |
-| テスト             | pytest・pytest-xdist（開発依存）                               |
+| テスト             | pytest・pytest-xdist・pytest-cov（開発依存）                               |
 | 実行方式           | Windows 11 x64上でリポジトリから直接起動。仮想化・コンテナ不要 |
 
 各ライブラリの実装時点におけるAPI・バージョン・依存関係を確認してください。
@@ -1114,7 +1114,7 @@ Windows 11 x64       FastAPI + Uvicorn (single process, 1 worker)
   └─ ops/ ── logs, endpoint.json, restart reconciliation, online DB backup
 ```
 
-**採用技術：** CPython 3.12.16、uv、tzdata、FastAPI/Uvicorn、Jinja2/HTMX/EventSource（SSE）/軽量JS、SQLite WAL、SQLAlchemy 2.x、Alembic、asyncio、Streamlink（唯一の録画エンジン） / FFmpeg / ffprobe、faster-whisper（CTranslate2）、pytest・pytest-xdist（開発依存）。独立クライアント：C++20、Qt 6 Widgets/Network、MSVC x64、CMake/Ninja（§15.11）。
+**採用技術：** CPython 3.12.16、uv、tzdata、FastAPI/Uvicorn、Jinja2/HTMX/EventSource（SSE）/軽量JS、SQLite WAL、SQLAlchemy 2.x、Alembic、asyncio、Streamlink（唯一の録画エンジン） / FFmpeg / ffprobe、faster-whisper（CTranslate2）、pytest・pytest-xdist・pytest-cov（開発依存）。独立クライアント：C++20、Qt 6 Widgets/Network、MSVC x64、CMake/Ninja（§15.11）。
 
 ##### 3. プロセスとライフサイクル
 

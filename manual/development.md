@@ -45,6 +45,21 @@ uv lock --check --offline
 - 分離不能資源を使う試験には `@pytest.mark.serial` を付与しています。
 - 実ブラウザ（Microsoft Edge / Chrome）＋ `tests/assets/axe-core/axe.min.js`（4.14.1, MPL-2.0）で全 8 画面＋下位ビューの WCAG 2.2 AA・狭幅（1440〜320px）・操作回帰を検証します。
 
+行と分岐のカバレッジは、必要なときだけ測ります。上の回帰コマンドには含めず、合格しきい値もありません。対象は `live_recorder_windows` です。未実行の行を端末に出し、行単位の HTML を `htmlcov/index.html` に書きます。試験が起動した Python 子プロセスも同じ計測に含めます。`live` / `hardware` は既定どおり除外します。次のコマンドは serial 試験も直列で含むため、稼働中の製品が同じポートやデータを使うあいだは実行しません。
+
+```powershell
+uv run --locked pytest --cov --cov-report=term-missing --cov-report=html
+```
+
+全体回帰と同じく serial を分けて測るときは、2本目で結果を足します。HTML は 2本目の完了後が全体です。
+
+```powershell
+uv run --locked pytest -n auto -m "not serial and not live and not hardware" --cov --cov-report=term-missing
+uv run --locked pytest -n 0 -m "serial and not live and not hardware" --cov --cov-append --cov-report=term-missing --cov-report=html
+```
+
+`.coverage` と `htmlcov/` は生成物です。Git には含めません。
+
 ## 5. 実配信・実音声・GPU・モデル取得・実サインイン試験
 
 開発時の実接続・実素材・OS 実登録試験は `docs/verification.md` の条件付き事前試験許可に従い、専用試験ルート（`scripts/prepare_dedicated.py`）で通常データ・秘密・外部予算を分離したうえで実施します。秘密（`.env`）・実 DB・実媒体・生ログ・`windows/client/build/`・`.local-checks/` は Git へ含めません。

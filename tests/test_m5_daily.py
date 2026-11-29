@@ -191,8 +191,11 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
             assert resp.status_code == 200, f"{path} failed: {resp.status_code}"
             assert "default-src 'self'" in resp.headers.get("content-security-policy", "")
             assert 'data-region="shell"' in resp.text
-            if path in {"/", "/system"}:
+            if path == "/":
                 assert resp.text.find('id="resources-title"') < resp.text.find('id="capacity-title"')
+                assert 'data-region="resources"' in resp.text
+            if path == "/system":
+                assert resp.text.find('id="resources-title"') < resp.text.find('id="cap-title"')
                 assert 'data-region="resources"' in resp.text
             if path == "/settings":
                 assert 'data-region="models"' in resp.text
@@ -361,7 +364,11 @@ def test_speech_stranded_pending_recovery_and_cuda_dll_path(tmp_path):
     ])
     res_proc = _sp.run([sys.executable, "-I", "-c", probe_code], capture_output=True, check=True, timeout=15)
     decoded = _json.loads(res_proc.stdout.decode("utf-8"))
-    assert decoded["cues"] == [{"start_ms": 100, "end_ms": 1200, "text": "日本語の発話テスト"}]
+    assert decoded["cues"] == [{
+        "start_ms": 100, "end_ms": 1200, "raw_start_ms": 100, "raw_end_ms": 1200,
+        "text": "日本語の発話テスト", "timing_source": "segment", "avg_logprob": 0.0,
+        "compression_ratio": 0.0, "no_speech_prob": 0.0, "quality_flags": ["no_word_times"],
+    }]
 
 
 def test_system_monitor_quota_display(tmp_path):

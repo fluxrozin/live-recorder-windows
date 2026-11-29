@@ -37,6 +37,7 @@ build-backend = "uv_build"
 dev = [
     "playwright>=1.50,<2",
     "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
     "pytest-xdist>=3.8.0",
     "ruff>=0.17.6",
 ]
@@ -52,6 +53,27 @@ markers = [
     "live: requires explicitly authorized external livestream access",
     "hardware: requires explicitly authorized hardware or OS integration outside ordinary local tests",
 ]
+
+[tool.coverage.run]
+branch = true
+source = ["live_recorder_windows"]
+relative_files = true
+patch = ["subprocess"]
+
+[tool.coverage.paths]
+source = [
+    "src/live_recorder_windows",
+    "*/site-packages/live_recorder_windows",
+]
+
+[tool.coverage.report]
+show_missing = true
+skip_empty = true
+precision = 1
+sort = "Cover"
+
+[tool.coverage.html]
+directory = "htmlcov"
 
 [tool.ruff]
 target-version = "py312"
