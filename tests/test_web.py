@@ -264,8 +264,9 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
             try:
                 page = browser.new_page()
                 page.goto(f"{base}/settings", wait_until="networkidle")
-                # 初期表示は「録画・保存」タブ（tab-1）
+                # 初期表示は「録画・保存」タブ（tab-1）。表示の一時停止は置かない
                 assert page.locator("#tab-1").get_attribute("aria-selected") == "true"
+                assert page.locator("#pause-toggle").count() == 0
 
                 # 「音声字幕」タブ（tab-3）へ切替
                 page.locator("#tab-3").click()
@@ -292,45 +293,27 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
                 assert lang_input.input_value() == "en"
                 assert page.locator("#toasts .toast").count() >= 1
 
-                # ダウンロード完了を解放し、完了状態が「音声字幕」タブのまま反映されること
-                page.locator("#pause-toggle").click()
-                auto_requests = []
-                page.on("request", lambda req: auto_requests.append(req.url) if req.url.endswith(("/api/v1/models", "/api/v1/health")) else None)
+                # ダウンロード完了後、完了状態が「音声字幕」タブのまま反映されること
                 download_gate.set()
-                assert page.locator("#pause-toggle").get_attribute("aria-pressed") == "true"
                 wait_for(lambda: any(m["state"] == "ready" for m in service.models.list_models()), 5, "model did not finish")
-                page.wait_for_timeout(350)
-                assert not auto_requests
-                assert page.locator('[data-model-row="large-v3"] [data-model-badge]').get_by_text("取得中").is_visible()
-                page.locator("#pause-toggle").click()
                 page.locator('[data-model-row="large-v3"] [data-model-badge]').get_by_text("取得済み").wait_for(timeout=5000)
                 assert "rev-ui-test" in page.locator('[data-model-row="large-v3"] [data-model-meta]').text_content()
                 assert page.locator("#tab-3").get_attribute("aria-selected") == "true"
                 assert lang_input.input_value() == "en"
 
-                health_path = "**/api/v1/health"
-                held_requests = []
-                page.route(health_path, lambda route: held_requests.append(route))
-                with page.expect_request(health_path):
-                    service.events.notify("sessions")
-                page.locator("#pause-toggle").click()
-                assert len(held_requests) == 1
-                held_requests.pop().fulfill(json={"recording_count": 99, "stopping": False, "processing_active": False})
-                page.wait_for_timeout(150)
-                assert "99件" not in page.locator("#top-badge").text_content()
-                page.unroute(health_path)
-
+                # 非表示タブでは自動取得を延期し、復帰時に同期する
+                auto_requests = []
+                page.on("request", lambda req: auto_requests.append(req.url) if req.url.endswith(("/api/v1/models", "/api/v1/health")) else None)
                 page.evaluate("""() => {
                     window.testTabHidden = true;
                     Object.defineProperty(document, "hidden", {get: () => window.testTabHidden});
                     document.dispatchEvent(new Event("visibilitychange"));
                 }""")
                 auto_requests.clear()
-                page.locator("#pause-toggle").click()
                 service.events.notify("speech", "system")
                 page.wait_for_timeout(250)
                 assert not auto_requests
-                with page.expect_response(health_path):
+                with page.expect_response("**/api/v1/health"):
                     page.evaluate("""() => {
                         window.testTabHidden = false;
                         document.dispatchEvent(new Event("visibilitychange"));
@@ -350,7 +333,7 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
                 }""")
                 logs_page.goto(f"{base}/logs", wait_until="networkidle")
                 service.settings["web"]["refresh_slow_ms"] = 100
-                with logs_page.expect_response(health_path):
+                with logs_page.expect_response("**/api/v1/health"):
                     logs_page.evaluate("window.liveEvents.dispatchEvent(new Event('ready'))")
                 # 2件目は初回同期の残りと区別し、通知なしでも新周期で取得することを確認する。
                 log_refreshes = []

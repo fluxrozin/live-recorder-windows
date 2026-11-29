@@ -1,5 +1,5 @@
 // 共通シェルのクライアント処理：SSE通知→領域単位の部分取得（single-flight・操作中延期・旧応答破棄）、
-// 表示停止／再開、経過時間描画、ダイアログ操作、設定フォーム。外部通信は同一オリジンのみ。
+// 経過時間描画、ダイアログ操作、設定フォーム。外部通信は同一オリジンのみ。
 (() => {
   "use strict";
   const root = document.documentElement;
@@ -13,7 +13,7 @@
   const $ = (selector, scope = document) => scope.querySelector(selector);
   const $$ = (selector, scope = document) => [...scope.querySelectorAll(selector)];
   const state = {
-    paused: false, connected: false, dirty: new Set(), syncing: new Set(), failed: new Set(),
+    connected: false, dirty: new Set(), syncing: new Set(), failed: new Set(),
     inflight: null, failures: 0, generation: 0, timer: null, beat: Date.now(),
     stale: true, es: null, lastOk: new Date()
   };
@@ -71,14 +71,14 @@
   }
   const errorText = (result) => (result.json && result.json.error && result.json.error.message) || "処理を完了できませんでした";
 
-  // ---------- 鮮度・表示停止 ----------
+  // ---------- 鮮度 ----------
   const fresh = $("#freshness");
   function showFresh() {
     if (!fresh) return;
     root.dataset.stale = String(state.stale);
     const time = clock(state.lastOk);
-    fresh.dataset.stale = String(state.stale || state.paused);
-    fresh.textContent = state.paused ? `表示を停止中（表示時点 ${time}）` : state.stale ? `古い情報の可能性（最終取得 ${time}）` : `表示時点 ${time}`;
+    fresh.dataset.stale = String(state.stale);
+    fresh.textContent = state.stale ? `古い情報の可能性（最終取得 ${time}）` : `表示時点 ${time}`;
   }
   function markOk(name) {
     state.failed.delete(name);
@@ -92,26 +92,13 @@
   }
   function markStale() { state.stale = true; showFresh(); showRecording(state.recording); }
 
-  const pauseButton = $("#pause-toggle");
-  function setPaused(paused) {
-    state.paused = paused;
-    if (paused) state.generation += 1;
-    root.dataset.paused = String(paused);
-    pauseButton.setAttribute("aria-pressed", String(paused));
-    pauseButton.textContent = paused ? "表示を再開" : "表示を一時停止";
-    showFresh();
-    updateBrand(state.recording);
-    if (!paused) markAll();
-  }
-  if (pauseButton) pauseButton.addEventListener("click", () => setPaused(!state.paused));
-
   // ---------- 録画状態（ロゴ・favicon 6状態・上部バッジ） ----------
   const brand = $("#brand-logo");
   const favicon = $("#favicon");
   function updateBrand(count, iconOverride) {
     if (count === undefined || !brand) return;
-    const staleError = state.stale && !state.paused;
-    const still = state.paused || reduce.matches || staleError;
+    const staleError = state.stale;
+    const still = reduce.matches || staleError;
     const logo = (!staleError && count) ? (still ? "brand-recording" : "brand-recording-pulse") : "brand-default";
     let icon = iconOverride;
     if (!icon) {
@@ -121,8 +108,11 @@
       else if (state.processing) icon = "processing";
       else icon = "monitoring";
     }
-    brand.src = `/static/icons/${logo}.svg?v=${STATIC_V}`;
-    favicon.href = `/static/icons/favicon-${icon}.svg?v=${STATIC_V}`;
+    const sameAsset = (current, path) => current === new URL(path, location.href).href;
+    const logoSrc = `/static/icons/${logo}.svg?v=${STATIC_V}`;
+    const iconSrc = `/static/icons/favicon-${icon}.svg?v=${STATIC_V}`;
+    if (!sameAsset(brand.src, logoSrc)) brand.src = logoSrc;
+    if (!sameAsset(favicon.href, iconSrc)) favicon.href = iconSrc;
   }
   function badge(kind, label, pulse) {
     const span = document.createElement("span");
@@ -183,7 +173,7 @@
     state.timer = setTimeout(flush, delay);
   }
   async function flush() {
-    if (state.paused || state.inflight || document.hidden) return;
+    if (state.inflight || document.hidden) return;
     const name = [...state.dirty].find((candidate) => { const el = regionEl(candidate); return el && !busy(el); });
     if (!name) { state.dirty = new Set([...state.dirty].filter((candidate) => regionEl(candidate))); return; }
     const el = regionEl(name);
@@ -191,7 +181,7 @@
     state.inflight = el;
     const generation = state.generation;
     const url = el.dataset.src;
-    const canApply = () => state.generation === generation && !state.paused && !document.hidden
+    const canApply = () => state.generation === generation && !document.hidden
       && regionEl(name) === el && el.dataset.src === url && !busy(el);
     try {
       const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(TIMEOUT) });
@@ -290,7 +280,7 @@
     periodicMs = interval;
     clearInterval(periodicTimer);
     periodicTimer = setInterval(() => {
-      if (!state.paused && !document.hidden) {
+      if (!document.hidden) {
         periodic.forEach((el) => state.dirty.add(el.dataset.region));
         schedule(0);
       }
@@ -301,19 +291,19 @@
   const metricsMs = num("metrics", 250);
   if (metricsRegions.length && Number.isInteger(metricsMs) && metricsMs >= 100 && metricsMs <= 3600000) {
     setInterval(() => {
-      if (!state.paused && !document.hidden) {
+      if (!document.hidden) {
         metricsRegions.forEach((el) => state.dirty.add(el.dataset.region));
         schedule(0);
       }
     }, metricsMs);
   }
   setInterval(() => {
-    if (!state.paused && Date.now() - state.beat > TIMEOUT) { markStale(); connect(); state.beat = Date.now(); }
+    if (Date.now() - state.beat > TIMEOUT) { markStale(); connect(); state.beat = Date.now(); }
   }, Math.max(1000, RECONNECT));
 
   // ---------- 経過時間（確認済みの開始時刻から1秒周期で描画） ----------
   function tick() {
-    if (state.paused || state.stale || document.hidden) return;
+    if (state.stale || document.hidden) return;
     const now = Date.now();
     for (const el of $$("[data-elapsed-from]")) el.textContent = hms((now - Date.parse(el.dataset.elapsedFrom)) / 1000);
     for (const el of $$("[data-elapsed-total]")) {

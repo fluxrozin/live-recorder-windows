@@ -74,7 +74,7 @@ h1, h2, h3 { line-height: 1.3; margin: 0; }
 .badge i { width: 7px; height: 7px; border-radius: 50%; background: currentColor; flex: none; }
 .badge .mark { width: auto; height: auto; background: none; font-style: normal; font-weight: 800; }
 .badge.pulse i { animation: lr-pulse 1.6s ease-in-out infinite; }
-html:is([data-paused="true"], [data-stale="true"], [data-hidden="true"]) .badge.pulse i { animation: none; }
+html:is([data-stale="true"], [data-hidden="true"]) .badge.pulse i { animation: none; }
 @media (prefers-reduced-motion: reduce) { .badge.pulse i { animation: none; } }
 .badge-live { color: var(--lr-live); background: color-mix(in srgb, var(--lr-live) 8%, #fff); border-color: color-mix(in srgb, var(--lr-live) 30%, #fff); }
 .badge-rec { color: var(--lr-rec); background: color-mix(in srgb, var(--lr-rec) 8%, #fff); border-color: color-mix(in srgb, var(--lr-rec) 32%, #fff); }

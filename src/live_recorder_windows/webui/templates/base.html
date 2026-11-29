@@ -50,7 +50,6 @@
       <div class="crumb"><span class="muted">{{ group }}</span><span class="muted" aria-hidden="true">/</span><strong>{{ title }}</strong></div>
       <div class="topbar-right">
         <span id="top-badge" data-region="shell" data-src="/api/v1/health" data-on="sessions dashboard speech system" aria-live="polite">{% if rec_count %}{{ ui.badge("rec", "録画中 " ~ rec_count ~ "件", True) }}{% else %}{{ ui.badge("idle", "録画なし") }}{% endif %}</span>
-        <button type="button" class="btn btn-sm" id="pause-toggle" aria-pressed="false">表示を一時停止</button>
         <span class="fresh num" id="freshness" data-stale="false">表示時点 {{ observed }}</span>
       </div>
     </header>
