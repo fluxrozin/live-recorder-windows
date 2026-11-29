@@ -6,8 +6,17 @@ CATEGORIES = ["監視", "録画・保存", "コメント・SRT", "音声字幕",
 CHOICE_LABELS = {
     "windows": "Windows標準", "noto-sans-jp": "Noto Sans JP",
     "best": "最高画質（best）", "high": "高画質（high）", "medium": "中画質（medium）",
-    "cuda": "GPU（cuda）", "cpu": "CPU", "large-v3": "large-v3", "large-v3-turbo": "large-v3-turbo",
+    "cuda": "GPU（CUDA）", "cpu": "CPU", "large-v3": "large-v3", "large-v3-turbo": "large-v3-turbo",
 }
+
+
+def display_token(value):
+    """画面表示用。保存値 cuda は変えず、表示だけ CUDA にする。"""
+    if value == "cuda":
+        return "CUDA"
+    return value
+
+
 # (完全キー, 表示名, 補足, カテゴリ番号, 種別, 単位, 反映, 稼働中に反映するか)
 FIELDS = [
     ("recording.max_concurrent_recordings", "同時録画上限", "同時に録画できるセッション数", 1, "int", "件", "次回の開始判定から", True),

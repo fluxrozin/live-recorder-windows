@@ -91,7 +91,7 @@ class Web:
             cmt=lambda v: COMMENT_LABEL.get(v, v), mon=lambda v: MONITOR_LABEL.get(v, v),
             fname=lambda v: Path(v).name if v else "—",
             num=lambda v: "—" if v is None else f"{v:,}", iso=lambda v: v.isoformat(),
-            show=lambda v: ("有効" if v else "無効") if isinstance(v, bool) else v,
+            show=lambda v: ("有効" if v else "無効") if isinstance(v, bool) else meta.display_token(v),
         )
         self.env.globals["qs"] = lambda params, **extra: urlencode({k: v for k, v in {**params, **extra}.items() if v is not None and v != ""})
         self.env.globals["avatar_mark"] = avatar_mark

@@ -52,7 +52,7 @@
             {% if r.ass_error %}<div class="sub">{{ r.ass_error }}</div>{% endif %}
           </td>
           <td class="sub">
-            <div>{{ r.speech_model or "—" }} / {{ r.speech_device or "—" }}</div>
+            <div>{{ r.speech_model or "—" }} / {{ r.speech_device|show or "—" }}</div>
             <div>言語：{{ r.speech_language or "—" }}{% if r.speech_duration_ms is not none %} · {{ r.speech_duration_ms|hms(ms=True) }}{% endif %}</div>
           </td>
           <td class="right num nowrap">
