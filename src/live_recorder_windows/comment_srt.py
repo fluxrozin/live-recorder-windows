@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from datetime import datetime
 
 CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -70,27 +71,92 @@ def format_comment_line(row) -> str:
     return f"{body} {suffix}" if body else suffix
 
 
+@dataclass(frozen=True)
+class SegmentClock:
+    segment_id: str
+    segment_no: int
+    started_at: datetime
+    duration_ms: int
+    sync_offset_ms: int
+
+
+@dataclass(frozen=True)
+class AssignedCue:
+    comment_id: int
+    start_ms: int
+    text: str
+    used_received: bool
+
+
+@dataclass(frozen=True)
+class CommentAssignment:
+    cues: dict[str, list[AssignedCue]]
+    excluded: int
+    received_fallback: dict[str, int]
+
+
+def _comment_instant(row) -> tuple[datetime, bool] | None:
+    posted = getattr(row, "posted_at", None)
+    if posted:
+        return datetime.fromisoformat(posted), False
+    received = getattr(row, "received_at", None)
+    if received:
+        return datetime.fromisoformat(received), True
+    return None
+
+
+def assign_comments(rows, clocks: list[SegmentClock]) -> CommentAssignment:
+    """補正後の時刻が範囲内の区間へ、1コメントにつき1区間だけ割り当てる。
+
+    複数区間に入るときは、補正前の時刻がその媒体範囲に入る区間のうち最小の区間番号を優先する。
+    それが無ければ、補正後に入る区間のうち最小の区間番号とする。範囲外は除外し、0秒へ丸めない。
+    """
+    cues: dict[str, list[AssignedCue]] = {clock.segment_id: [] for clock in clocks}
+    received = {clock.segment_id: 0 for clock in clocks}
+    excluded = 0
+    for row in rows:
+        parsed = _comment_instant(row)
+        if parsed is None:
+            continue
+        instant, used_received = parsed
+        text = format_comment_line(row)
+        if not text:
+            continue
+        matches: list[tuple[SegmentClock, int, bool]] = []
+        for clock in clocks:
+            if clock.duration_ms <= 0:
+                continue
+            start = round((instant - clock.started_at).total_seconds() * 1000) + clock.sync_offset_ms
+            if 0 <= start < clock.duration_ms:
+                uncorrected = start - clock.sync_offset_ms
+                matches.append((clock, start, 0 <= uncorrected < clock.duration_ms))
+        if not matches:
+            excluded += 1
+            continue
+        natural = [item for item in matches if item[2]]
+        pool = natural or matches
+        clock, start, _ = min(pool, key=lambda item: (item[0].segment_no, item[0].segment_id))
+        cues[clock.segment_id].append(AssignedCue(getattr(row, "id", 0), start, text, used_received))
+        if used_received:
+            received[clock.segment_id] += 1
+    return CommentAssignment(cues, excluded, received)
+
+
+def render_assigned(cues: list[AssignedCue], duration_ms: int, display_ms: int) -> bytes:
+    if duration_ms <= 0 or display_ms < 1 or not cues:
+        return b""
+    result = []
+    for index, cue in enumerate(sorted(cues, key=lambda item: (item.start_ms, item.comment_id)), 1):
+        end = min(duration_ms, cue.start_ms + display_ms)
+        if end <= cue.start_ms:
+            continue
+        result.append(f"{index}\n{_timecode(cue.start_ms)} --> {_timecode(end)}\n{cue.text}")
+    return ("\n\n".join(result) + "\n").encode("utf-8") if result else b""
+
+
 def render_srt(
     rows, first_media: datetime, duration_ms: int, display_ms: int, *, sync_offset_ms: int = 0,
 ) -> bytes:
-    if duration_ms <= 0 or display_ms < 1:
-        return b""
-    cues = []
-    for row in rows:
-        raw_ts = row.posted_at or row.received_at
-        if not raw_ts:
-            continue
-        instant = datetime.fromisoformat(raw_ts)
-        offset = round((instant - first_media).total_seconds() * 1000) + sync_offset_ms
-        if not 0 <= offset < duration_ms:
-            continue
-        text = format_comment_line(row)
-        if text:
-            cues.append((offset, row.id, text))
-    result = []
-    for index, (start, _, text) in enumerate(sorted(cues), 1):
-        end = min(duration_ms, start + display_ms)
-        if end <= start:
-            continue
-        result.append(f"{index}\n{_timecode(start)} --> {_timecode(end)}\n{text}")
-    return ("\n\n".join(result) + "\n").encode("utf-8") if result else b""
+    clock = SegmentClock("segment", 1, first_media, duration_ms, sync_offset_ms)
+    assignment = assign_comments(rows, [clock])
+    return render_assigned(assignment.cues["segment"], duration_ms, display_ms)

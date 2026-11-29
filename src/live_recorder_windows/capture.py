@@ -1,4 +1,5 @@
 import hashlib
+import logging
 import math
 import re
 import shutil
@@ -15,11 +16,11 @@ from zoneinfo import ZoneInfo
 import sqlalchemy as sa
 from sqlalchemy.dialects.sqlite import insert
 
-from .comment_srt import render_srt
+from .comment_srt import SegmentClock, assign_comments, render_assigned
 from .database import app_state, broadcasts, comments, segments, sessions
 from .files import checked_local_path, file_identity, remove_owned, require_ntfs, write_new
 from .logs import redact_diagnostic
-from .media import MediaTools, capture_stream, media_filename, publish_media
+from .media import MediaTools, capture_stream, format_write_delta, media_filename, media_write_delta_ms, publish_media
 from .retry_budget import (
     budget_owner_key,
     get_budget,
@@ -30,6 +31,8 @@ from .retry_budget import (
 )
 from .streamers import validate_account
 from .twitcasting_preroll import PrerollOnly
+
+logger = logging.getLogger("live_recorder_windows")
 
 WINDOWS_RESERVED_NAMES = frozenset(
     {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
@@ -440,9 +443,11 @@ def run_capture(
                 ))
             diag: dict = {}
             try:
-                first = record(engine, settings, url, quality, raw, deadline, stop,
-                               broadcast.external_id if broadcast.platform == "twitcasting" else None,
-                               platform=broadcast.platform, diagnostics_out=diag)
+                first, last_write = record(
+                    engine, settings, url, quality, raw, deadline, stop,
+                    broadcast.external_id if broadcast.platform == "twitcasting" else None,
+                    platform=broadcast.platform, diagnostics_out=diag,
+                ) or (None, None)
             except ValueError as exc:
                 wall_end = datetime.now(UTC).isoformat()
                 record_gap(engine, session_id=identifier, job_kind="recording", gap_kind="confirmed",
@@ -466,7 +471,7 @@ def run_capture(
                     if stop.is_set() and isinstance(shut, int | float):
                         limit = min(limit, max(0.05, float(shut) - time.monotonic()))
                     final_path = finalize_segment_media(
-                        engine, settings, seg_id, folder, raw, candidate, filename, first, tools,
+                        engine, settings, seg_id, folder, raw, candidate, filename, first, last_write, tools,
                         broadcast.platform, wall_end, timeout=limit,
                     )
                     valid_count += 1
@@ -645,7 +650,7 @@ def run_capture(
 
 
 def finalize_segment_media(
-    engine, settings, seg_id, folder, raw, candidate, filename, first, tools, platform, wall_end: str,
+    engine, settings, seg_id, folder, raw, candidate, filename, first, last_write, tools, platform, wall_end: str,
     timeout: float | None = None,
 ) -> Path:
     policy = settings["recording"]["ffmpeg"]
@@ -676,10 +681,17 @@ def finalize_segment_media(
     if destination.exists():
         destination = folder / re.sub(r"(_s\d{3}\.mp4)$", rf"_{seg_id[:12]}\1", filename)
     first_media = datetime.fromtimestamp(first + trim, UTC)
+    last_write_at = datetime.fromtimestamp(last_write, UTC).isoformat() if last_write else None
+    delta_ms = media_write_delta_ms(first_media.isoformat(), last_write_at, duration_ms)
+    logger.info(
+        "segment timeline seg_id=%s duration_ms=%s write_delta_ms=%s detail=%s",
+        seg_id, duration_ms, delta_ms if delta_ms is not None else "unknown", format_write_delta(delta_ms) or "unknown",
+    )
     with engine.begin() as connection:
         connection.execute(segments.update().where(segments.c.id == seg_id).values(
             state="publishing", candidate_path=str(publish_from), path=str(destination), volume_id=str(identity[0]),
             file_id=str(identity[1]), started_at=first_media.isoformat(), duration_ms=duration_ms,
+            last_write_at=last_write_at,
             sync_method="first_write_plus_preroll_trim" if trim else "first_write_observed",
             size_bytes=publish_from.stat().st_size, wall_ended_at=wall_end,
         ))
@@ -709,6 +721,8 @@ def generate_session_comment_srts(engine, settings, session_id: str, comment_sta
         rows = connection.execute(
             sa.select(comments).where(comments.c.session_id == session_id).order_by(comments.c.id.asc())
         ).all()
+    clocks: list[SegmentClock] = []
+    usable = []
     for seg in segs:
         now_iso = datetime.now(UTC).isoformat()
         if not seg.started_at or not seg.duration_ms or not seg.path:
@@ -717,8 +731,19 @@ def generate_session_comment_srts(engine, settings, session_id: str, comment_sta
                     srt_state="held", srt_error="同期基準が不足しています", srt_updated_at=now_iso,
                 ))
             continue
-        first_media = datetime.fromisoformat(seg.started_at)
-        subtitle = render_srt(rows, first_media, seg.duration_ms, display_ms, sync_offset_ms=seg.sync_offset_ms or 0)
+        clocks.append(SegmentClock(
+            seg.id, seg.segment_no, datetime.fromisoformat(seg.started_at), seg.duration_ms, seg.sync_offset_ms or 0,
+        ))
+        usable.append(seg)
+    assignment = assign_comments(rows, clocks)
+    logger.info(
+        "comment srt session=%s excluded=%s received_fallback=%s",
+        session_id, assignment.excluded,
+        {key: value for key, value in assignment.received_fallback.items() if value},
+    )
+    for seg in usable:
+        now_iso = datetime.now(UTC).isoformat()
+        subtitle = render_assigned(assignment.cues.get(seg.id, []), seg.duration_ms, display_ms)
         subtitle_result: dict = {
             "srt_state": "none" if comment_state == "complete" else "held",
             "srt_error": None if comment_state == "complete" else f"コメント収集状態: {comment_state}",

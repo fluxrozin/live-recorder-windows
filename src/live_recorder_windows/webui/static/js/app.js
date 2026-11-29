@@ -1012,12 +1012,23 @@
     }
     const regenCmt = event.target.closest("[data-regen-comment]");
     if (regenCmt) {
+      const field = document.querySelector(`[data-sync-offset="${regenCmt.dataset.regenComment}"]`);
+      const raw = field ? field.value.trim() : "0";
+      const offset = /^-?\d+$/.test(raw) ? Number(raw) : NaN;
+      if (!Number.isSafeInteger(offset) || offset < -600000 || offset > 600000) {
+        toast("時刻補正は -600000〜600000 の整数ミリ秒で指定してください", true);
+        return;
+      }
       regenCmt.disabled = true;
       try {
-        const result = await api("POST", `/api/v1/segments/${regenCmt.dataset.regenComment}/comment-srt`, { sync_offset_ms: Number(regenCmt.dataset.offset || 0) });
+        const result = await api("POST", `/api/v1/segments/${regenCmt.dataset.regenComment}/comment-srt`, { sync_offset_ms: offset });
+        const excluded = result.json?.excluded;
+        const received = result.json?.received_fallback;
+        const extra = typeof excluded === "number" && typeof received === "number" && (excluded || received)
+          ? `（範囲外 ${excluded} 件、受信時刻 ${received} 件）` : "";
         if (!result.ok) toast(errorText(result), true);
-        else if (result.json?.srt_state === "valid") toast("コメントSRTを更新しました");
-        else if (result.json?.srt_state === "none") toast("コメントSRTの対象となるコメントはありませんでした");
+        else if (result.json?.srt_state === "valid") toast(`コメントSRTを更新しました${extra}`);
+        else if (result.json?.srt_state === "none") toast(`コメントSRTの対象となるコメントはありませんでした${extra}`);
         else toast("コメントSRTを確定できませんでした。区間の字幕状態を確認してください", true);
         markRegions(["history", "speech"]);
       } catch {

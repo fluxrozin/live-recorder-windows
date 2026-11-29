@@ -78,7 +78,7 @@ def test_existing_revision_0001_database_is_upgraded_once(tmp_path):
     try:
         with upgraded.connect() as connection:
             assert "mode" in {column["name"] for column in sa.inspect(connection).get_columns("sessions")}
-            assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all() == ["0003"]
+            assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all() == ["0004"]
     finally:
         upgraded.dispose()
     open_database(path, 1000).dispose()  # 2回目は何も変更せず開ける

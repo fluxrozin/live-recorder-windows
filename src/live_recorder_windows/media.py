@@ -13,6 +13,7 @@ import time
 import unicodedata
 from ctypes import wintypes
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -368,6 +369,7 @@ def capture_stream(
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
             first = None
+            last_write = None
             previous_size = 0
             last_progress = time.monotonic()
             return_code = None
@@ -375,14 +377,16 @@ def capture_stream(
             try:
                 job.attach(process)
                 if stop.is_set() or time.monotonic() >= end:
-                    return None
+                    return None, None
                 process.stdin.write(b"1")
                 process.stdin.close()
                 while True:
                     now = time.monotonic()
                     size = os.fstat(output.fileno()).st_size
                     if size > previous_size:
-                        first = first or time.time()
+                        written_at = time.time()
+                        first = first or written_at
+                        last_write = written_at
                         previous_size, last_progress = size, now
                         check_capacity(size)
                     return_code = process.poll()
@@ -391,10 +395,10 @@ def capture_stream(
                         summary = _summarize_stderr(diagnostics.read(8192))
                         raise RuntimeError(f"Streamlink failed (exit {return_code}, {summary or 'no_stderr'})")
                     if return_code is not None or stop.is_set() or now >= end:
-                        return first
+                        return first, last_write
                     if now - last_progress >= (startup if first is None else stall):
                         timed_out = "startup_timeout" if first is None else "stall_timeout"
-                        return first
+                        return first, last_write
                     stop.wait(min(0.10, max(0, end - now)))
             finally:
                 try:
@@ -424,6 +428,31 @@ def capture_stream(
         if job.handle:
             # close() owns the job after Popen succeeds.
             job.api.CloseHandle(job.handle)
+
+
+def media_write_delta_ms(started_at: str | None, last_write_at: str | None, duration_ms: int | None) -> int | None:
+    """最初の媒体時刻から最後の書込までの壁時計と、確定媒体長との差（ミリ秒）。
+
+    正の値は媒体の方が短い。確定処理の待ちは含まない。コメント時刻の補正には使わない。
+    """
+    if not started_at or not last_write_at or not duration_ms or duration_ms <= 0:
+        return None
+    try:
+        span_ms = round((datetime.fromisoformat(last_write_at) - datetime.fromisoformat(started_at)).total_seconds() * 1000)
+    except ValueError:
+        return None
+    return span_ms - int(duration_ms)
+
+
+def format_write_delta(delta_ms: int | None) -> str | None:
+    if delta_ms is None:
+        return None
+    if delta_ms == 0:
+        return "媒体と書込期間の長さは一致"
+    magnitude = abs(delta_ms)
+    amount = f"{magnitude / 1000:.1f}秒" if magnitude >= 1000 else f"{magnitude}ミリ秒"
+    relation = "短い" if delta_ms > 0 else "長い"
+    return f"媒体は書込期間より{amount}{relation}"
 
 
 def media_filename(platform: str, account: str, stamp: str, title: str, *, segment_no: int = 1) -> str:
