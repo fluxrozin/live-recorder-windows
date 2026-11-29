@@ -91,7 +91,9 @@ def main() -> int:
     try:
         audio = _load_wav_float32(wav_path)
         if audio.size == 0:
-            sys.stdout.buffer.write(json.dumps({"cues": []}, ensure_ascii=False).encode("utf-8"))
+            sys.stdout.buffer.write(json.dumps(
+                {"cues": [], "raw_cue_count": 0, "word_timestamps": "ok"}, ensure_ascii=False,
+            ).encode("utf-8"))
             sys.stdout.buffer.flush()
             return 0
         from live_recorder_windows.speech_quality import SpeechCue, collect_speech_words, refine_cue_times
@@ -127,10 +129,13 @@ def main() -> int:
                 for seg in timed_iter:
                     collected.extend(collect_speech_words(getattr(seg, "words", None)))
                 words = tuple(collected)
+                if not words:
+                    word_timestamps = "unavailable"
             except Exception as exc:
                 word_timestamps = "skipped"
                 sys.stderr.write(f"word timestamps skipped: {exc}\n")
-        payload = {"cues": refine_cue_times(raw, words), "word_timestamps": word_timestamps}
+        cues = refine_cue_times(raw, words)
+        payload = {"cues": cues, "raw_cue_count": len(raw), "word_timestamps": word_timestamps}
         sys.stdout.buffer.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
         sys.stdout.buffer.flush()
         return 0

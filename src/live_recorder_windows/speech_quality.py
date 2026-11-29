@@ -24,6 +24,8 @@ _SEPARATORS = re.compile(r"[\s\u3000。．.！!？?、,，・…]+")
 _SPOKEN_GAP = 1.0
 # 境界の丸めで区間の外に出た語は、内側にあるものとして扱う。
 _SEGMENT_EDGE = 0.05
+# 端や語の間にこれより長い空きがあるcueは、時刻を動かさずフラグだけ付ける。
+_IDLE_GAP = 3.0
 
 # 無音で出やすい定型句。本文全体がこの句だけのときフラグを付ける。削除はしない。
 _HALLUCINATIONS = frozenset({
@@ -89,6 +91,10 @@ def refine_cue_times(cues: list[SpeechCue], words: tuple[SpeechWord, ...]) -> li
         flags = _quality_flags(text, start, end, cue, previous, previous_end)
         if extra:
             flags.append(extra)
+        if extra == "alignment_miss" and end - start > _SPARSE_MIN_SECONDS:
+            flags.append("unaligned_long")
+        if _idle_gap(start, end, ordered):
+            flags.append("idle_gap")
         previous = text
         previous_end = end
         refined.append({
@@ -103,6 +109,7 @@ def refine_cue_times(cues: list[SpeechCue], words: tuple[SpeechWord, ...]) -> li
             "no_speech_prob": cue.no_speech_prob,
             "quality_flags": flags,
         })
+    _flag_overlaps(refined)
     return refined
 
 
@@ -114,7 +121,7 @@ def quality_counts(cues: list[dict]) -> dict[str, int]:
         if source in {"word_alignment", "approximate_alignment"}:
             counts[source] = counts.get(source, 0) + 1
         for flag in cue.get("quality_flags") or ():
-            if isinstance(flag, str) and flag:
+            if isinstance(flag, str) and flag and flag != source:
                 counts[flag] = counts.get(flag, 0) + 1
     return counts
 
@@ -156,9 +163,9 @@ def _exact_spans(cue: SpeechCue, runs: list[list[SpeechWord]], *, compat: bool) 
         return []
     found = []
     for run in runs:
-        span = _cover(compact, run, compat=compat)
-        if span is not None and _span_inside(cue, span):
-            found.append(span)
+        for span in _covers(compact, run, compat=compat):
+            if _span_inside(cue, span):
+                found.append(span)
     return found
 
 
@@ -210,7 +217,8 @@ def _one_mismatch(cue: str, tokens: str) -> bool:
     cue_span = cue[prefix:len(cue) - suffix]
     token_span = tokens[prefix:len(tokens) - suffix]
     if not cue_span or not token_span:
-        return False
+        # 片側だけ1文字の挿入・削除。それ以外の空区間は寄せない。
+        return len(cue_span or token_span) == 1
     if len(cue_span) > _APPROX_MAX_SPAN or len(token_span) > _APPROX_MAX_SPAN:
         return False
     return _edit_distance(cue_span, token_span) <= _APPROX_MAX_DISTANCE
@@ -244,26 +252,45 @@ def _dense_runs(words: list[SpeechWord]) -> list[list[SpeechWord]]:
     return runs
 
 
-def _cover(compact: str, run: list[SpeechWord], *, compat: bool) -> tuple[float, float] | None:
-    """正規化した本文の先頭から末尾までを、この塊が順に覆うときだけ時刻を返す。"""
-    pos = 0
-    used: list[SpeechWord] = []
-    for word in run:
-        token = _fold(word.text, compat=compat)
-        if not token:
-            continue
-        if pos == len(compact):
-            break
-        if compact.startswith(token, pos):
+def _covers(compact: str, run: list[SpeechWord], *, compat: bool) -> list[tuple[float, float]]:
+    """同じ塊のすべての開始位置から、本文全体を順に覆う区間を返す。"""
+    pieces = [(word, _fold(word.text, compat=compat)) for word in run]
+    pieces = [(word, token) for word, token in pieces if token]
+    found: list[tuple[float, float]] = []
+    for start in range(len(pieces)):
+        pos = 0
+        used: list[SpeechWord] = []
+        for word, token in pieces[start:]:
+            if not compact.startswith(token, pos):
+                break
             used.append(word)
             pos += len(token)
+            if pos == len(compact):
+                found.append((used[0].start, used[-1].end))
+                break
+    return found
+
+
+def _idle_gap(start: float, end: float, words: tuple[SpeechWord, ...]) -> bool:
+    inside = [
+        word for word in words
+        if word.text and word.start >= start - _SEGMENT_EDGE and word.end <= end + _SEGMENT_EDGE
+    ]
+    if not inside:
+        return False
+    if inside[0].start - start > _IDLE_GAP or end - inside[-1].end > _IDLE_GAP:
+        return True
+    return any(nxt.start - prev.end > _IDLE_GAP for prev, nxt in zip(inside, inside[1:]))
+
+
+def _flag_overlaps(cues: list[dict]) -> None:
+    ordered = sorted(cues, key=lambda cue: (cue["start_ms"], cue["end_ms"]))
+    for previous, current in zip(ordered, ordered[1:]):
+        if previous["end_ms"] <= current["start_ms"]:
             continue
-        if not used:
-            continue
-        return None
-    if not used or pos != len(compact):
-        return None
-    return used[0].start, used[-1].end
+        for cue in (previous, current):
+            if "overlap" not in cue["quality_flags"]:
+                cue["quality_flags"].append("overlap")
 
 
 def _quality_flags(

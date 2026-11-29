@@ -77,8 +77,11 @@ def parse_srt(path: Path) -> list[dict]:
 
 def speech_publish_plan(
     cues: list[dict], duration_ms: int, *, word_timestamps_skipped: bool, has_existing: bool,
+    raw_cues_dropped: bool = False,
 ) -> tuple[str, str]:
     """publish / empty / keep。正常な無発話だけ既存SRTを外し、異常や語時刻の欠落では前回を残す。"""
+    if raw_cues_dropped:
+        return "keep", "認識cueを字幕にできなかったため既存の音声SRTを保持しました"
     if word_timestamps_skipped and has_existing:
         return "keep", "語時刻を取得できなかったため前回の音声SRTを保持しました"
     if duration_ms <= 0:
@@ -598,6 +601,7 @@ class SubtitlePipeline:
                 cues, int(seg.duration_ms or 0),
                 word_timestamps_skipped=(reason == "word_timestamps_skipped"),
                 has_existing=has_existing,
+                raw_cues_dropped=(reason == "raw_cues_dropped"),
             )
             if plan == "keep":
                 with self.engine.begin() as connection:
@@ -722,12 +726,22 @@ class SubtitlePipeline:
             if not isinstance(payload, dict) or not isinstance(payload.get("cues"), list):
                 return "failed", [], "音声認識の応答にcueがありません"
             cues = payload["cues"]
-            skipped = payload.get("word_timestamps") == "skipped"
-            if skipped:
+            raw_count = payload.get("raw_cue_count", 0)
+            raw_count = raw_count if isinstance(raw_count, int) else 0
+            word_state = payload.get("word_timestamps")
+            if raw_count > 0 and not cues:
+                reason = "raw_cues_dropped"
+            elif word_state in {"skipped", "unavailable"}:
+                reason = "word_timestamps_skipped"
+            else:
+                reason = ""
+            if reason == "word_timestamps_skipped":
                 logger.warning("語時刻を取得できなかったため、既存の音声SRTがある再生成は前回を保持します")
-            if cues:
-                logger.info("音声認識 cue=%s %s", len(cues), quality_counts(cues))
-            return "completed", cues, "word_timestamps_skipped" if skipped else ""
+            logger.info(
+                "音声認識 cue=%s raw=%s words=%s vad=%s %s",
+                len(cues), raw_count, word_state, params["vad_parameters"], quality_counts(cues),
+            )
+            return "completed", cues, reason
 
     # ------------------------------------------------------------ 統合ASS生成
     def run_ass_for_segment(self, seg_id: str) -> dict:
