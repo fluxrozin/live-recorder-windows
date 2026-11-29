@@ -10,7 +10,6 @@ import ctypes
 import threading
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime
 
 from .gpu_idle import (
     GPU_BUSY_UTILIZATION_PERCENT,
@@ -62,7 +61,6 @@ class ResourceGauge:
 
 @dataclass(frozen=True)
 class ResourceView:
-    sampled_at: datetime
     gauges: tuple[ResourceGauge, ...]
 
 
@@ -97,7 +95,7 @@ def _read(include_gpu: bool) -> ResourceView:
             ResourceGauge("gpu", "GPU", gpu_percent, mark=GPU_BUSY_UTILIZATION_PERCENT),
             ResourceGauge("gpu-memory", "GPUメモリ", _ratio(gpu_used, gpu_total), gpu_used, gpu_total, mark=MEMORY_IDLE_MAX_PERCENT),
         ))
-    return ResourceView(datetime.now(UTC), tuple(gauges))
+    return ResourceView(tuple(gauges))
 
 
 def _cpu_percent() -> int | None:
