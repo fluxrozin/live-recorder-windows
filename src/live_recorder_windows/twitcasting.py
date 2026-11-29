@@ -278,7 +278,8 @@ class TwitCasting:
         カーソルがなければ offset を要求 limit ずつ遡る。短いページだけでは終えず、
         取得数が all_count 以上か、保存カーソル以下のIDに届いたときだけ境界を確定する。
         件数だけ残っている空ページは欠損とし、カーソルを進めない。
-        カーソルがあれば slice_id を先に見る。空なら新着なしで完了する。
+        既出IDだけのページは1回まで次の offset へ進める。連続して新しいIDが無いときは欠損とし、カーソルを進めない。
+        カーソルがあれば slice_id を先に見る。空、または保存カーソル以下のIDに届いたら完了する。
         全件だと確認できるまで offset で保存カーソルまでつなぐ。つながらない上限はカーソルを進めない。
         """
         limit = max(1, min(50, int(limit)))
@@ -297,8 +298,8 @@ class TwitCasting:
             )
             if not items:
                 return cursor, True, None
-            self._store_new_comments(items, cursor_n, started, save, seen, movie.account)
-            if all_count > 0 and len(seen) >= all_count:
+            _, saw_boundary = self._store_new_comments(items, cursor_n, started, save, seen, movie.account)
+            if saw_boundary or (all_count > 0 and len(seen) >= all_count):
                 return str(max(seen)), True, None
         return self._offset_comment_walk(
             path, movie, save, started, cursor, cursor_n, deadline, stop, limit, seen, timed_out,
@@ -310,6 +311,7 @@ class TwitCasting:
         stalled = False
         contradictory = False
         interrupted = False
+        duplicate_pages = 0
         for _ in range(_MAX_COMMENT_PAGES):
             if timed_out():
                 interrupted = True
@@ -328,9 +330,13 @@ class TwitCasting:
             if saw_boundary or (all_count > 0 and len(seen) >= all_count):
                 exhausted = True
                 break
-            if not fresh:
-                stalled = True
-                break
+            if fresh:
+                duplicate_pages = 0
+            else:
+                duplicate_pages += 1
+                if duplicate_pages >= 2:
+                    stalled = True
+                    break
             offset += limit
         if contradictory:
             return cursor, False, "twitcasting_comment_gap"
@@ -359,12 +365,14 @@ class TwitCasting:
         for item in items:
             event = parse_comment(item)
             number = int(event.event_id)
+            at_boundary = cursor_n is not None and number <= cursor_n
+            if at_boundary:
+                saw_boundary = True
             if number in seen:
                 continue
             seen.add(number)
             fresh = True
-            if cursor_n is not None and number <= cursor_n:
-                saw_boundary = True
+            if at_boundary:
                 continue
             if _posted_before_start(event.posted_at, started, author_id=event.author_id, account=account):
                 continue

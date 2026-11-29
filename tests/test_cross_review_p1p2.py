@@ -323,6 +323,61 @@ def test_twitcasting_pages_keep_sparse_ids_and_a_quiet_slice(tmp_path):
         client.close()
 
 
+def test_overlapping_page_reaches_saved_cursor(tmp_path):
+    """slice と同じ先頭ページは飛ばし、保存カーソル以下のIDに届いたら境界を確定する。"""
+    created = int(datetime.now(UTC).timestamp())
+    saved: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "slice_id=5" in str(req.url):
+            body = [_comment_item(30, created), _comment_item(12, created)]
+        else:
+            offset = int(req.url.params.get("offset", "0"))
+            body = {
+                0: [_comment_item(30, created), _comment_item(12, created)],
+                2: [_comment_item(8, created), _comment_item(5, created)],
+            }.get(offset, [])
+        return httpx.Response(200, json={"movie_id": "777", "all_count": 10, "comments": body})
+
+    adapter, client = _comment_client(handler, tmp_path)
+    started = datetime.fromtimestamp(created - 30, UTC)
+    movie = Broadcast("twitcasting", "bob", "777", "tc")
+    stop = threading.Event()
+    try:
+        cursor, reached, reason = adapter._comment_pages(
+            movie, lambda events: saved.extend(event.event_id for event in events),
+            started, "5", time.monotonic() + 10, stop, 2,
+        )
+    finally:
+        client.close()
+    assert (cursor, reached, reason) == ("30", True, None)
+    assert saved == ["30", "12", "8"]
+
+
+def test_repeated_duplicate_page_keeps_saved_cursor(tmp_path):
+    """新しいIDが連続して増えないページは、保存カーソルを進めずに欠損とする。"""
+    created = int(datetime.now(UTC).timestamp())
+    saved: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = [_comment_item(30, created), _comment_item(12, created)]
+        return httpx.Response(200, json={"movie_id": "777", "all_count": 10, "comments": body})
+
+    adapter, client = _comment_client(handler, tmp_path)
+    started = datetime.fromtimestamp(created - 30, UTC)
+    movie = Broadcast("twitcasting", "bob", "777", "tc")
+    stop = threading.Event()
+    try:
+        cursor, reached, reason = adapter._comment_pages(
+            movie, lambda events: saved.extend(event.event_id for event in events),
+            started, "5", time.monotonic() + 10, stop, 2,
+        )
+    finally:
+        client.close()
+    assert (cursor, reached, reason) == ("5", False, "twitcasting_comment_gap")
+    assert saved == ["30", "12"]
+
+
 def test_twitcasting_repeated_empty_page_is_one_gap(tmp_path):
     """総件数だけあって本文が空の応答は、同じ収集の間は欠損を1件にまとめる。"""
     _, settings = read_toml(Path("config.toml"))
