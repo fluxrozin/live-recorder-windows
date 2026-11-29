@@ -37,6 +37,21 @@ def _register_cuda_dlls() -> list[Path]:
     return registered
 
 
+def _transcribe_options(language: str, params: dict, *, word_timestamps: bool = False) -> dict:
+    """本文用と語時刻用で同じ認識条件を使う。語時刻は探索位置を進めるため別推論にする。"""
+    options = {
+        "language": language,
+        "beam_size": int(params.get("beam_size", 5)),
+        "temperature": float(params.get("temperature", 0.0)),
+        "condition_on_previous_text": bool(params.get("condition_on_previous_text", False)),
+        "vad_filter": bool(params.get("vad_filter", True)),
+        "vad_parameters": params.get("vad_parameters") or None,
+    }
+    if word_timestamps:
+        options["word_timestamps"] = True
+    return options
+
+
 def _load_wav_float32(path: str | Path):
     """16kHz モノラル WAV を numpy float32 配列へ読込（faster-whisper 1.2.1 + PyAV 19 非互換を回避）。"""
     import numpy as np
@@ -79,24 +94,44 @@ def main() -> int:
             sys.stdout.buffer.write(json.dumps({"cues": []}, ensure_ascii=False).encode("utf-8"))
             sys.stdout.buffer.flush()
             return 0
-        segments_iter, _info = model.transcribe(
-            audio,
-            language=language,
-            beam_size=int(params.get("beam_size", 5)),
-            temperature=float(params.get("temperature", 0.0)),
-            condition_on_previous_text=bool(params.get("condition_on_previous_text", False)),
-            vad_filter=bool(params.get("vad_filter", True)),
-            vad_parameters=params.get("vad_parameters") or None,
-        )
-        cues = []
+        from live_recorder_windows.speech_quality import SpeechCue, collect_speech_words, refine_cue_times
+
+        options = _transcribe_options(language, params)
+        segments_iter, _info = model.transcribe(audio, **options)
+        raw: list[SpeechCue] = []
         for seg in segments_iter:
             text = (seg.text or "").strip()
             if not text:
                 continue
-            start_ms = max(0, round(float(seg.start) * 1000))
-            end_ms = max(start_ms + 1, round(float(seg.end) * 1000))
-            cues.append({"start_ms": start_ms, "end_ms": end_ms, "text": text})
-        sys.stdout.buffer.write(json.dumps({"cues": cues}, ensure_ascii=False).encode("utf-8"))
+            try:
+                start = float(seg.start)
+                end = float(seg.end)
+            except (TypeError, ValueError):
+                continue
+            raw.append(SpeechCue(
+                start=start,
+                end=end,
+                text=text,
+                compression_ratio=float(getattr(seg, "compression_ratio", 0.0) or 0.0),
+                avg_logprob=float(getattr(seg, "avg_logprob", 0.0) or 0.0),
+                no_speech_prob=float(getattr(seg, "no_speech_prob", 0.0) or 0.0),
+            ))
+        words: tuple = ()
+        word_timestamps = "ok"
+        if raw:
+            try:
+                timed_iter, _timed_info = model.transcribe(
+                    audio, **_transcribe_options(language, params, word_timestamps=True),
+                )
+                collected = []
+                for seg in timed_iter:
+                    collected.extend(collect_speech_words(getattr(seg, "words", None)))
+                words = tuple(collected)
+            except Exception as exc:
+                word_timestamps = "skipped"
+                sys.stderr.write(f"word timestamps skipped: {exc}\n")
+        payload = {"cues": refine_cue_times(raw, words), "word_timestamps": word_timestamps}
+        sys.stdout.buffer.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
         sys.stdout.buffer.flush()
         return 0
     except Exception as exc:

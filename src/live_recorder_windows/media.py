@@ -196,18 +196,13 @@ class MediaTools:
         if stop is not None and stop.is_set():
             raise MediaInterrupted("停止要求により音声抽出を中断しました")
         skew_ms = self._av_skew_ms(source, timeout)
-        if skew_ms > 20:
-            audio_filter = f"adelay={skew_ms}:all=1,aresample=async=1:osr=16000:ochl=mono"
-        elif skew_ms < -20:
-            audio_filter = f"atrim=start={(-skew_ms) / 1000:.3f},asetpts=PTS-STARTPTS,aresample=async=1:osr=16000:ochl=mono"
-        else:
-            audio_filter = "aresample=async=1:osr=16000:ochl=mono"
+        audio_filter = speech_audio_filter(skew_ms)
         job = Job()
         end = time.monotonic() + timeout
         proc = subprocess.Popen([
             str(self.ffmpeg), "-hide_banner", "-loglevel", log_level, "-nostdin", "-y",
             "-protocol_whitelist", "file,pipe", "-dts_delta_threshold", "86400", "-i", str(source),
-            "-vn", "-af", audio_filter, "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(destination),
+            "-map", "0:a:0", "-vn", "-af", audio_filter, "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(destination),
         ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         try:
             job.attach(proc)
@@ -233,32 +228,79 @@ class MediaTools:
 
     def _av_skew_ms(self, source: Path, timeout: float) -> int:
         """先頭パケットPTSから音声が映像よりどれだけ遅れるか（ミリ秒、音声先行は負）。"""
+        video_packet = self._packet_start(source, "v:0", timeout)
+        audio_packet = self._packet_start(source, "a:0", timeout)
+        video_declared, audio_declared = self._declared_starts(source, timeout)
+        return av_skew_ms(
+            video_packet if video_packet is not None else video_declared,
+            audio_packet if audio_packet is not None else audio_declared,
+        )
+
+    def _packet_start(self, source: Path, selector: str, timeout: float) -> float | None:
+        payload = self._probe_json(source, [
+            "-select_streams", selector,
+            "-show_entries", "packet=pts_time",
+            "-read_intervals", "0%+#1",
+        ], timeout)
+        packets = payload.get("packets") if isinstance(payload, dict) else None
+        if not packets or not isinstance(packets[0], dict):
+            return None
+        return finite_seconds(packets[0].get("pts_time"))
+
+    def _declared_starts(self, source: Path, timeout: float) -> tuple[float | None, float | None]:
+        payload = self._probe_json(source, ["-show_entries", "stream=codec_type,start_time"], timeout)
+        video_start = audio_start = None
+        streams = payload.get("streams") if isinstance(payload, dict) else None
+        for stream in streams or []:
+            if not isinstance(stream, dict):
+                continue
+            start = finite_seconds(stream.get("start_time"))
+            if start is None:
+                continue
+            kind = stream.get("codec_type")
+            if kind == "video" and video_start is None:
+                video_start = start
+            elif kind == "audio" and audio_start is None:
+                audio_start = start
+        return video_start, audio_start
+
+    def _probe_json(self, source: Path, entries: list[str], timeout: float) -> dict:
         try:
-            details = json.loads(subprocess.check_output([
+            raw = subprocess.check_output([
                 str(self.ffprobe), "-v", "error", "-protocol_whitelist", "file,pipe",
-                "-show_entries", "packet=codec_type,pts_time", "-read_intervals", "%+#20",
-                "-of", "json", str(source),
-            ], stderr=subprocess.DEVNULL, timeout=max(0.2, min(timeout, 8))))
+                *entries, "-of", "json", str(source),
+            ], stderr=subprocess.DEVNULL, timeout=max(0.2, min(timeout, 8)))
+            payload = json.loads(raw)
         except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
-            return 0
-        first_video = first_audio = None
-        for packet in details.get("packets") or []:
-            try:
-                pts = float(packet.get("pts_time"))
-            except (TypeError, ValueError):
-                continue
-            if not math.isfinite(pts):
-                continue
-            kind = packet.get("codec_type")
-            if kind == "video" and first_video is None:
-                first_video = pts
-            elif kind == "audio" and first_audio is None:
-                first_audio = pts
-            if first_video is not None and first_audio is not None:
-                break
-        if first_video is None or first_audio is None:
-            return 0
-        return int(round((first_audio - first_video) * 1000))
+            return {}
+        return payload if isinstance(payload, dict) else {}
+
+
+def speech_audio_filter(skew_ms: int) -> str:
+    """16kHzへ揃える。モノラル化は -ac 1 の1回に任せ、等パワー変換による約3dB増とクリップを避ける。"""
+    resample = "aresample=async=1:osr=16000"
+    if skew_ms > 20:
+        return f"adelay={skew_ms}:all=1,{resample}"
+    if skew_ms < -20:
+        return f"atrim=start={(-skew_ms) / 1000:.3f},asetpts=PTS-STARTPTS,{resample}"
+    return resample
+
+
+def finite_seconds(raw: object) -> float | None:
+    if raw in (None, "N/A"):
+        return None
+    try:
+        value = float(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def av_skew_ms(video_start: float | None, audio_start: float | None) -> int:
+    """音声が映像より遅れるミリ秒。どちらかが無ければ補正しない。先行は負。"""
+    if video_start is None or audio_start is None:
+        return 0
+    return int(round((audio_start - video_start) * 1000))
 
 
 def child_environment() -> dict[str, str]:

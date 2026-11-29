@@ -46,7 +46,8 @@ ROOT = Path(__file__).with_name("webui")
 GIB = 1024**3
 MAX_BODY = 1024 * 1024
 SESSION_ID = re.compile(r"[0-9a-f]{32}")
-SEGMENT_ID = re.compile(r"[A-Za-z0-9_-]{8,64}")
+# 実区間IDはセッション32桁 + "_" + 試行32桁で65文字。
+SEGMENT_ID = re.compile(r"[A-Za-z0-9_-]{8,65}")
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 NAV = [
     ("運用・データ", [("/", "dash", "ダッシュボード"), ("/streamers", "users", "配信者一覧"), ("/recordings", "film", "録画履歴"),

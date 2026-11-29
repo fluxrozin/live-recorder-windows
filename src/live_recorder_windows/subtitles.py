@@ -30,6 +30,7 @@ from .gpu_idle import (
 )
 from .maintenance import archive_delete_phase
 from .media import Job, MediaInterrupted, MediaTools, child_environment
+from .speech_quality import quality_counts
 
 logger = logging.getLogger("live_recorder_windows")
 
@@ -75,7 +76,7 @@ def parse_srt(path: Path) -> list[dict]:
 
 
 def render_speech_srt(cues: list[dict], duration_ms: int) -> bytes:
-    """音声認識結果をUTF-8 SRTへ変換する（媒体長内・空/逆転cue除外）。"""
+    """音声認識結果をUTF-8 SRTへ変換する。空・逆転・媒体の外は出さず、掛かるcueだけ媒体長へ収める。"""
     if duration_ms <= 0:
         return b""
     out = []
@@ -83,8 +84,12 @@ def render_speech_srt(cues: list[dict], duration_ms: int) -> bytes:
         body = ASS_CONTROL_RE.sub("", str(cue.get("text", ""))).strip()
         if not body:
             continue
-        start = max(0, min(duration_ms - 1, int(cue["start_ms"])))
-        end = max(start + 1, min(duration_ms, int(cue["end_ms"])))
+        start = int(cue["start_ms"])
+        end = int(cue["end_ms"])
+        if end <= start or end <= 0 or start >= duration_ms:
+            continue
+        start = max(0, start)
+        end = min(duration_ms, end)
         if end <= start:
             continue
         out.append(f"{len(out) + 1}\n{_timecode(start)} --> {_timecode(end)}\n{body}")
@@ -683,7 +688,12 @@ class SubtitlePipeline:
             if proc.returncode != 0:
                 return "failed", [], err.decode("utf-8", errors="replace").strip() or f"音声認識エラー（終了コード {proc.returncode}）"
             payload = json.loads(out.decode("utf-8"))
-            return "completed", payload.get("cues", []), ""
+            cues = payload.get("cues", [])
+            if payload.get("word_timestamps") == "skipped":
+                logger.warning("語時刻を取得できなかったためセグメント時刻を使用します")
+            if cues:
+                logger.info("音声認識 cue=%s %s", len(cues), quality_counts(cues))
+            return "completed", cues, ""
 
     # ------------------------------------------------------------ 統合ASS生成
     def run_ass_for_segment(self, seg_id: str) -> dict:

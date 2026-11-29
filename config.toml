@@ -204,8 +204,8 @@ worker_timeout_seconds = 14400
 [subtitles.speech.vad]
 # Silero VAD の音声判定閾値。0より大きく1未満。再起動。
 threshold = 0.5
-# 音声とみなす最短長。整数0〜60000ms。再起動。
-min_speech_duration_ms = 250
+# 音声とみなす最短長。整数0〜60000ms。0は短い相づちをVADで落とさない。再起動。
+min_speech_duration_ms = 0
 # 区切りとみなす最短無音。整数0〜60000ms。再起動。
 min_silence_duration_ms = 500
 # 音声区間の前後に付ける余白。整数0〜10000ms。再起動。
