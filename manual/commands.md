@@ -2,30 +2,30 @@
 
 通常利用は `LiveRecorder.exe` と Web 管理画面から行います。以下の CLI（`.venv\Scripts\live-recorder.exe` / `uv run --locked live-recorder`）は Qt トレイ連携および開発・保守・診断用です。データベースのバックアップと復元は初期製品では提供しません。`backup` と `recovery restore` は受け付けますが実行せず終了コード 1 を返します。停止中のファイルコピーと差し替えは利用者自身が行います。`recovery rollback` は未完了の復元マーカーが残っているときの差戻しです。
 
-全コマンドで共通オプション `--project-root <絶対パス>` を受け付けます（既定はリポジトリルート）。
+全コマンドで共通オプション `--project-root <絶対パス>` をサブコマンドの前に受け付けます（既定はリポジトリルート）。例: `uv run --locked live-recorder --project-root <絶対パス> status`。
 
 ## コマンド一覧
 
 | コマンド | 用途・契約 |
 | --- | --- |
-| `live-recorder start [--auto-restart]` | 所有・排他・全 99 キー検証を行いバックエンドを起動（前面実行）。`--auto-restart` は正常停止意図・保守/復元マーカーがない場合のみ陳腐化 endpoint を清掃して再起動 |
-| `live-recorder status [--json]` | 対象の状態（`running` / `stopped` / `uninitialized` / `unknown` / `conflict`）、`restart_allowed`、`maintenance_pending` 等を返す |
-| `live-recorder stop` | 稼働中の所有確認済みインスタンスへ安全停止を要求し収束を待機 |
-| `live-recorder restart` | 安全停止とロック解放を確認後に同一対象を前面起動（停止未確認は終了コード 1） |
-| `live-recorder url` | 稼働中の管理画面 URL（`http://127.0.0.1:<port>`）を出力 |
-| `live-recorder diagnose --json` | 読取専用診断 JSON を stdout へ出力（DB 作成・移行・設定初期化・外部通信を行わない） |
-| `live-recorder backup <DEST>` | 初期製品では提供しない。受け付けて終了コード 1 を返す。停止中の複製は利用者自身がファイルをコピーする |
-| `live-recorder config validate` | 運用 `config.toml` の全 99 キー構文・型・範囲・組合せを検証 |
-| `live-recorder config list` | 非秘密の全 99 キーを JSON で一覧出力 |
-| `live-recorder config get <key>` | 指定キーの保存値を JSON で出力 |
-| `live-recorder config set <key> <value> [--confirm]` | 停止中のみ検証・原子保存（稼働中は拒否）。自動削除範囲拡大時は `--confirm` 必須 |
-| `live-recorder config show --effective --json` | Qt 用の非秘密保存値・実効値・再起動待ち・状態 JSON を出力 |
-| `live-recorder recovery inspect --json` | 通常設定ロード不能時の限定読取検査 |
-| `live-recorder recovery clear-stale --confirm [--expect-instance ID]` | ロック解放・所有・起動世代を確認して残存実行情報を整理 |
-| `live-recorder recovery stop-unresponsive --confirm [--expect-instance ID]` | 所有確認済みの無応答対象に停止を要求し、必要時のみ同じプロセスの終了を確認 |
-| `live-recorder recovery repair --source {last-good\|defaults} --confirm` | 停止・排他確認後に破損設定を安全修復 |
-| `live-recorder recovery restore <CANDIDATE> --confirm` | 初期製品では提供しない。受け付けて終了コード 1 を返す。停止中の差し替えは利用者自身がファイルを置き換える |
-| `live-recorder recovery rollback --confirm` | 未完了復元マーカー（`restore-pending.json` / 旧 `restore.json`）残存時に退避 DB へ差戻し |
+| `uv run --locked live-recorder start [--auto-restart]` | 所有・排他・全 99 キー検証を行いバックエンドを起動（前面実行）。`--auto-restart` は正常停止意図・保守/復元マーカーがない場合のみ陳腐化 endpoint を清掃して再起動 |
+| `uv run --locked live-recorder status [--json]` | 対象の状態（`running` / `stopped` / `uninitialized` / `unknown` / `conflict`）、`restart_allowed`、`maintenance_pending` 等を返す |
+| `uv run --locked live-recorder stop` | 稼働中の所有確認済みインスタンスへ安全停止を要求し収束を待機 |
+| `uv run --locked live-recorder restart` | 安全停止とロック解放を確認後に同一対象を前面起動（停止未確認は終了コード 1） |
+| `uv run --locked live-recorder url` | 稼働中の管理画面 URL（`http://127.0.0.1:<port>`）を出力 |
+| `uv run --locked live-recorder diagnose --json` | 読取専用診断 JSON を stdout へ出力（DB 作成・移行・設定初期化・外部通信を行わない） |
+| `uv run --locked live-recorder backup <DEST>` | 初期製品では提供しない。受け付けて終了コード 1 を返す。停止中の複製は利用者自身がファイルをコピーする |
+| `uv run --locked live-recorder config validate` | 運用 `config.toml` の全 99 キー構文・型・範囲・組合せを検証 |
+| `uv run --locked live-recorder config list` | 非秘密の全 99 キーを JSON で一覧出力 |
+| `uv run --locked live-recorder config get <key>` | 指定キーの保存値を JSON で出力 |
+| `uv run --locked live-recorder config set <key> <value> [--confirm]` | 停止中のみ検証・原子保存（稼働中は拒否）。自動削除範囲拡大時は `--confirm` 必須 |
+| `uv run --locked live-recorder config show --effective --json` | Qt 用の非秘密保存値・実効値・再起動待ち・状態 JSON を出力 |
+| `uv run --locked live-recorder recovery inspect --json` | 通常設定ロード不能時の限定読取検査 |
+| `uv run --locked live-recorder recovery clear-stale --confirm [--expect-instance ID]` | ロック解放・所有・起動世代を確認して残存実行情報を整理 |
+| `uv run --locked live-recorder recovery stop-unresponsive --confirm [--expect-instance ID]` | 所有確認済みの無応答対象に停止を要求し、必要時のみ同じプロセスの終了を確認 |
+| `uv run --locked live-recorder recovery repair --source {last-good\|defaults} --confirm` | 停止・排他確認後に破損設定を安全修復 |
+| `uv run --locked live-recorder recovery restore <CANDIDATE> --confirm` | 初期製品では提供しない。受け付けて終了コード 1 を返す。停止中の差し替えは利用者自身がファイルを置き換える |
+| `uv run --locked live-recorder recovery rollback --confirm` | 未完了復元マーカー（`restore-pending.json` / 旧 `restore.json`）残存時に退避 DB へ差戻し |
 
 ## `diagnose --json` の終了コード（固定契約）
 
