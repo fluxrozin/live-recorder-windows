@@ -66,6 +66,23 @@ def test_ram_keeps_percent_and_bytes(monkeypatch):
     assert ram.total == 10_000_000_000
 
 
+def test_cpu_device_omits_gpu_meters_and_skips_nvml(monkeypatch):
+    import live_recorder_windows.host_resources as host
+
+    _patch(monkeypatch, [(100, 200, 50), (160, 260, 90), (220, 320, 130)], GpuSample(True, 12, 0, 0, 4096, 16384))
+    monkeypatch.setattr(host, "CACHE_SECONDS", 10)
+
+    def fail_query():
+        raise AssertionError("NVMLを読まない")
+
+    monkeypatch.setattr(host, "query_cuda_occupancy", fail_query)
+    hidden = sample_resources(include_gpu=False)
+    assert [item.key for item in hidden.gauges] == ["cpu", "ram"]
+    monkeypatch.setattr(host, "query_cuda_occupancy", lambda: GpuSample(True, 12, 0, 0, 4096, 16384))
+    shown = sample_resources(include_gpu=True)
+    assert [item.key for item in shown.gauges] == ["cpu", "ram", "gpu", "gpu-memory"]
+
+
 def test_missing_gpu_is_unknown(monkeypatch):
     _patch(monkeypatch, [(100, 200, 50), (160, 260, 90)])
     view = sample_resources()

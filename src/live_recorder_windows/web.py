@@ -343,16 +343,19 @@ class Web:
     def _dashboard_period(request: Request):
         return {"7": 7, "30": 30}.get(request.query_params.get("days"), 1)
 
+    def _resource_sample(self):
+        return sample_resources(include_gpu=self.settings["subtitles"]["speech"]["speech_device"] == "cuda")
+
     async def dashboard(self, request: Request):
         return self.render("dashboard.html", **self.frame("dash", "ダッシュボード"), **self.dashboard_model(),
-                           summary=await self.dashboard_diagnostics(), resources=await asyncio.to_thread(sample_resources),
+                           summary=await self.dashboard_diagnostics(), resources=await asyncio.to_thread(self._resource_sample),
                            days=self._dashboard_period(request))
 
     async def partial(self, region: str, request: Request):
         if region not in {"head", "kpi", "sessions", "side", "history", "resources"}:
             return self.error_page(404, "領域が見つかりません")
         if region == "resources":
-            return self.render("_dash_resources.html", resources=await asyncio.to_thread(sample_resources))
+            return self.render("_dash_resources.html", resources=await asyncio.to_thread(self._resource_sample))
         if region == "head":
             available, reason = self.recorder.availability()
             return self.render("_dash_head.html", available=available, reason=reason)
@@ -668,7 +671,7 @@ class Web:
 
     async def system(self, request: Request):
         diag_payload, resources = await asyncio.gather(
-            self.diagnostic_snapshot(), asyncio.to_thread(sample_resources),
+            self.diagnostic_snapshot(), asyncio.to_thread(self._resource_sample),
         )
         return self.render(
             "system.html", **self.frame("pulse", "システム状態"), sys=self.system_model(),

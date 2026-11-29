@@ -25,7 +25,7 @@ PRIME_SECONDS = 0.15
 
 _lock = threading.Lock()
 _cpu_prev: tuple[int, int, int] | None = None
-_cache: tuple[float, ResourceView] | None = None
+_cache: tuple[float, ResourceView, bool] | None = None
 
 
 class _FILETIME(ctypes.Structure):
@@ -73,27 +73,31 @@ def reset_samples() -> None:
         _cache = None
 
 
-def sample_resources() -> ResourceView:
+def sample_resources(*, include_gpu: bool = True) -> ResourceView:
     global _cache
     with _lock:
         now = time.monotonic()
-        if _cache is not None and now - _cache[0] < CACHE_SECONDS:
+        if _cache is not None and _cache[2] is include_gpu and now - _cache[0] < CACHE_SECONDS:
             return _cache[1]
-        view = _read()
-        _cache = (now, view)
+        view = _read(include_gpu)
+        _cache = (now, view, include_gpu)
         return view
 
 
-def _read() -> ResourceView:
+def _read(include_gpu: bool) -> ResourceView:
     cpu = _cpu_percent()
     ram_percent, ram_used, ram_total = _physical_memory()
-    gpu_percent, gpu_used, gpu_total = _gpu()
-    return ResourceView(datetime.now(UTC), (
+    gauges = [
         ResourceGauge("cpu", "CPU", cpu),
         ResourceGauge("ram", "RAM", ram_percent, ram_used, ram_total),
-        ResourceGauge("gpu", "GPU", gpu_percent, mark=GPU_BUSY_UTILIZATION_PERCENT),
-        ResourceGauge("gpu-memory", "GPUメモリ", _ratio(gpu_used, gpu_total), gpu_used, gpu_total, mark=MEMORY_IDLE_MAX_PERCENT),
-    ))
+    ]
+    if include_gpu:
+        gpu_percent, gpu_used, gpu_total = _gpu()
+        gauges.extend((
+            ResourceGauge("gpu", "GPU", gpu_percent, mark=GPU_BUSY_UTILIZATION_PERCENT),
+            ResourceGauge("gpu-memory", "GPUメモリ", _ratio(gpu_used, gpu_total), gpu_used, gpu_total, mark=MEMORY_IDLE_MAX_PERCENT),
+        ))
+    return ResourceView(datetime.now(UTC), tuple(gauges))
 
 
 def _cpu_percent() -> int | None:
