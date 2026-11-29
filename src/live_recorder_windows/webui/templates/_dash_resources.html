@@ -10,7 +10,7 @@
       {% if item.percent is not none %}
       <div class="meter-track">
         <meter min="0" max="100" value="{{ item.percent }}"{% if item.over_mark %} class="meter-over"{% endif %} aria-label="{{ item.label }}の使用率{% if item.key == 'gpu' %}（演算・エンコード・デコードの最大）{% endif %}{% if item.mark is not none %}。音声字幕の開始目安は{{ item.mark }}%{% endif %}{% if item.over_mark %}。目安以上{% endif %}"></meter>
-        {% if item.mark is not none %}<span class="meter-mark" style="--mark: {{ item.mark }}%" title="音声字幕の開始目安 {{ item.mark }}%"></span>{% endif %}
+        {% if item.mark is not none %}<span class="meter-mark mark-{{ item.mark }}" title="音声字幕の開始目安 {{ item.mark }}%"></span>{% endif %}
       </div>
       {% endif %}
     </div>

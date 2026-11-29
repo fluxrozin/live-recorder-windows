@@ -99,7 +99,9 @@ html:is([data-stale="true"], [data-hidden="true"]) .badge.pulse i { animation: n
 .table .nowrap { white-space: nowrap; }
 .panel-flush .table th:first-child, .panel-flush .table td:first-child { padding-left: 18px; }
 .person { display: flex; align-items: center; gap: 10px; min-width: 0; }
-.avatar { width: 30px; height: 30px; border-radius: 50%; background: var(--lr-selected); color: var(--lr-text-sub); display: inline-flex; align-items: center; justify-content: center; font-weight: 700; font-size: var(--lr-fs-aux); flex: none; }
+.avatar { width: 30px; height: 30px; border-radius: 50%; background: var(--lr-selected); color: #fff; display: inline-flex; align-items: center; justify-content: center; font-weight: 700; font-size: var(--lr-fs-aux); flex: none; }
+.avatar-c0 { background: #1f4b99; } .avatar-c1 { background: #0f6b4c; } .avatar-c2 { background: #7a3e12; } .avatar-c3 { background: #6b1d4a; }
+.avatar-c4 { background: #1d4e5f; } .avatar-c5 { background: #3f3a8c; } .avatar-c6 { background: #5c3b16; } .avatar-c7 { background: #14362b; }
 .measures { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); background: var(--lr-surface); border: 1px solid var(--lr-border); border-radius: var(--lr-r-lg); }
 .measure { padding: 12px 16px; border-right: 1px solid var(--lr-border); display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .measure:last-child { border-right: 0; }
@@ -121,7 +123,8 @@ meter.meter-over::-moz-meter-bar { background: var(--lr-warn); }
 .num.meter-over { color: var(--lr-warn); }
 .resource-bars { display: flex; flex-direction: column; gap: 12px; }
 .meter-track { position: relative; }
-.meter-mark { position: absolute; z-index: 1; top: 50%; left: var(--mark); width: 2px; height: 14px; margin-left: -1px; transform: translateY(-50%); background: var(--lr-text); border-radius: 1px; pointer-events: none; }
+.meter-mark { position: absolute; z-index: 1; top: 50%; left: 0; width: 2px; height: 14px; margin-left: -1px; transform: translateY(-50%); background: var(--lr-text); border-radius: 1px; pointer-events: none; }
+.meter-mark.mark-20 { left: 20%; } .meter-mark.mark-60 { left: 60%; }
 .notice { padding: 10px 14px; border-radius: var(--lr-r-lg); border: 1px solid color-mix(in srgb, var(--lr-warn) 32%, #fff); background: color-mix(in srgb, var(--lr-warn) 8%, #fff); }
 .notice-info { border-color: color-mix(in srgb, var(--lr-cmt) 30%, #fff); background: color-mix(in srgb, var(--lr-cmt) 7%, #fff); }
 .empty { padding: 28px 18px; text-align: center; color: var(--lr-text-sub); }

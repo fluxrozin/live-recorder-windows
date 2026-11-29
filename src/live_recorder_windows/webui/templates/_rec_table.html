@@ -1,7 +1,7 @@
 {% import "_ui.html" as ui %}
 {% set params = {"platform": platform, "mode": mode, "account": account|default(""), "state": state|default(""), "date_from": date_from|default(""), "date_to": date_to|default(""), "page_size": size} %}
 <section class="panel panel-flush" aria-labelledby="rec-title">
-  <div class="panel-head"><h2 id="rec-title">収束した取得（{{ total|num }}件）</h2></div>
+  <div class="panel-head"><h2 id="rec-title">取得履歴（{{ total|num }}件）</h2></div>
   {% if rows %}
   <div class="table-wrap" tabindex="0" role="region" aria-label="表（横にスクロールできます）">
     <table class="table">

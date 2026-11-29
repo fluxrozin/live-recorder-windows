@@ -58,7 +58,11 @@ QString controlDirFor(const QString &projectRoot) {
     const QString local = qEnvironmentVariable("LOCALAPPDATA");
     if (local.isEmpty())
         return {};
-    return QDir(local).filePath("live-recorder-windows");
+    const QString control = QDir(QDir(local).filePath("live-recorder-windows")).filePath("control");
+    const QString legacy = QDir(local).filePath("live-recorder-windows-shared");
+    if (!QFileInfo::exists(QDir(control).filePath("owner.json")) && QFileInfo::exists(QDir(legacy).filePath("owner.json")))
+        return legacy;
+    return control;
 }
 
 void writeOwnedStopFiles(const QString &projectRoot, const QString &instanceId) {

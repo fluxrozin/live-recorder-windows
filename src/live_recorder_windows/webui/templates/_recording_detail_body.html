@@ -24,9 +24,9 @@
             <label class="sync-offset" for="sync-{{ p.id }}">補正 ms
               <input class="input input-num" id="sync-{{ p.id }}" type="number" inputmode="numeric" step="1" min="-600000" max="600000" value="{{ p.sync_offset_ms or 0 }}" data-sync-offset="{{ p.id }}" aria-label="区間{{ p.segment_no }}の同期補正（ミリ秒）"{{ ' disabled' if p.srt_state in ('pending', 'running') }}>
             </label>
-            <button type="button" class="btn btn-sm" data-regen-comment="{{ p.id }}" aria-label="区間{{ p.segment_no }}のコメントSRTを再生成"{{ ' disabled' if p.srt_state in ('pending', 'running') }}>コメントSRT再生成</button>
-            <button type="button" class="btn btn-sm" data-regen-speech="{{ p.id }}" aria-label="区間{{ p.segment_no }}の音声SRTを再生成"{{ ' disabled' if p.speech_state in ('pending', 'running') }}>音声SRT再生成</button>
-            <button type="button" class="btn btn-sm" data-regen-ass="{{ p.id }}" aria-label="区間{{ p.segment_no }}の統合ASSを再生成"{{ ' disabled' if p.ass_state in ('pending', 'running') or p.srt_state in ('pending', 'running') or p.speech_state in ('pending', 'running') }}>統合ASS再生成</button>
+            <button type="button" class="btn btn-sm" data-regen-comment="{{ p.id }}" aria-label="コメントSRT再生成（区間{{ p.segment_no }}）"{{ ' disabled' if p.srt_state in ('pending', 'running') }}>コメントSRT再生成</button>
+            <button type="button" class="btn btn-sm" data-regen-speech="{{ p.id }}" aria-label="音声SRT再生成（区間{{ p.segment_no }}）"{{ ' disabled' if p.speech_state in ('pending', 'running') }}>音声SRT再生成</button>
+            <button type="button" class="btn btn-sm" data-regen-ass="{{ p.id }}" aria-label="統合ASS再生成（区間{{ p.segment_no }}）"{{ ' disabled' if p.ass_state in ('pending', 'running') or p.srt_state in ('pending', 'running') or p.speech_state in ('pending', 'running') }}>統合ASS再生成</button>
           </span>
           {% else %}—{% endif %}
         </td>

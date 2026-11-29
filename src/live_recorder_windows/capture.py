@@ -28,6 +28,7 @@ from .retry_budget import (
     record_backoff,
     record_gap,
     reserve_attempt,
+    suppress_broadcast_auto,
 )
 from .streamers import validate_account
 from .twitcasting_preroll import PrerollOnly
@@ -326,11 +327,34 @@ def save_comments(engine, session_id: str, events: list[Comment], *, batch_size:
     return total_inserted
 
 
+def _finish_open_session(connection, row, *, reason: str, unconfirmed: bool) -> None:
+    """未終了セッションを確定終了する。有効な区間が残っていれば録画状態は保持済みにする。"""
+    now_iso = datetime.now(UTC).isoformat()
+    valid_parts = connection.scalar(sa.select(sa.func.count()).select_from(segments).where(
+        segments.c.session_id == row.id, segments.c.state == "valid",
+    ))
+    values = {
+        "ended_at": now_iso,
+        "recording_state": "valid" if valid_parts else "held",
+        "end_reason": reason,
+        "ended_unconfirmed": unconfirmed,
+    }
+    if not (getattr(row, "comment_saved", 0) or 0):
+        values["comment_state"] = "failed"
+    connection.execute(sessions.update().where(
+        sessions.c.id == row.id, sessions.c.ended_at.is_(None),
+    ).values(**values))
+    connection.execute(segments.update().where(
+        segments.c.session_id == row.id, segments.c.state.in_(("pending", "publishing")),
+    ).values(state="held", wall_ended_at=now_iso))
+
+
 def run_capture(
     engine, settings: dict, root: Path, broadcast: Broadcast, url: str, quality: str,
     duration: float, collect_comments, stop: threading.Event, *,
     identifier: str | None = None, mode: str = "instant",
-    recheck_live=None, on_converged=None, on_broadcast_ready=None,
+    recheck_live=None, on_converged=None, on_broadcast_ready=None, on_session_id=None,
+    session_id_box: list | None = None,
 ) -> tuple[str, Path | None]:
     """Run bounded recording (with finite reconnect/segments) and independent comment collection."""
     deadline = time.monotonic() + duration
@@ -374,12 +398,23 @@ def run_capture(
             blocked, reason = is_auto_recording_blocked(engine, broadcast_id, connection=connection)
             if broadcast_row.auto_suppressed_at is not None or blocked:
                 raise ValueError(f"自動録画は保留中です（{reason or 'manual_stop'}）")
-        existing = connection.execute(sa.select(sessions).where(
-            sessions.c.broadcast_id == broadcast_id, sessions.c.ended_at.is_(None),
-        )).first()
-        if existing is not None:
-            if existing.id != identifier:
-                raise ValueError("対象配信の取得がすでに存在します")
+        original_id = identifier
+        open_rows = connection.execute(
+            sa.select(sessions.c.id, sessions.c.mode, sessions.c.broadcast_id, sessions.c.comment_saved)
+            .select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id))
+            .where(
+                sessions.c.ended_at.is_(None),
+                broadcasts.c.platform == broadcast.platform,
+                broadcasts.c.account == broadcast.account,
+            )
+        ).all()
+        same = next((row for row in open_rows if row.broadcast_id == broadcast_id and row.mode == mode), None)
+        for row in open_rows:
+            if same is not None and row.id == same.id:
+                continue
+            _finish_open_session(connection, row, reason="ended_unconfirmed", unconfirmed=True)
+        if same is not None:
+            identifier = same.id
             resuming = True
             connection.execute(sessions.update().where(sessions.c.id == identifier).values(
                 recording_state="active", comment_state="active", end_reason=None,
@@ -392,11 +427,37 @@ def run_capture(
                 id=identifier, broadcast_id=broadcast_id, started_at=started.isoformat(),
                 recording_state="active", comment_state="active", mode=mode,
             ))
+    if identifier != original_id:
+        if session_id_box is not None:
+            session_id_box[0] = identifier
+        if on_session_id is not None:
+            on_session_id(identifier)
+        with engine.connect() as connection:
+            stored_start = connection.scalar(sa.select(sessions.c.started_at).where(sessions.c.id == identifier))
+        if stored_start:
+            try:
+                started = datetime.fromisoformat(stored_start)
+            except ValueError:
+                started = datetime.now(UTC)
+        local = started.astimezone(ZoneInfo(settings["web"]["display_timezone"]))
+        folder = checked_local_path(root / streamer_dir / local.strftime("%Y-%m-%d"))
+        folder.mkdir(parents=True, exist_ok=True)
     if on_broadcast_ready is not None:
         on_broadcast_ready(int(broadcast_id))
 
     last_result: Path | None = None
-    valid_segments = 0
+    prior_valid = 0
+    if resuming:
+        with engine.connect() as connection:
+            prior_valid = int(connection.scalar(sa.select(sa.func.count()).select_from(segments).where(
+                segments.c.session_id == identifier, segments.c.state == "valid",
+            )) or 0)
+            reconnects = int(connection.scalar(
+                sa.select(sessions.c.recording_reconnects).where(sessions.c.id == identifier)
+            ) or 0)
+    else:
+        reconnects = 0
+    valid_segments = prior_valid
     comment_state = "failed"
     last_attempt_detail = ""
     loop_end = "completed"
@@ -404,7 +465,6 @@ def run_capture(
     max_reconnects = settings["recording"]["reconnect_max_attempts"]
     retry_policy = settings["recording"]["streamlink"]
     delay = retry_policy["retry_initial_delay_seconds"]
-    reconnects = 0
 
     def _recording_loop() -> tuple[Path | None, int, int, str]:
         nonlocal reconnects, delay, last_attempt_detail
@@ -416,7 +476,13 @@ def run_capture(
                 )
             seg_no = int(current_no or 0) + 1
         final_path = None
-        valid_count = 0
+        valid_count = prior_valid
+        previous_valid_end = None
+        if prior_valid:
+            with engine.connect() as connection:
+                previous_valid_end = connection.scalar(sa.select(sa.func.max(segments.c.wall_ended_at)).where(
+                    segments.c.session_id == identifier, segments.c.state == "valid",
+                ))
         loop_end = "completed"
         while not stop.is_set() and time.monotonic() < deadline:
             allowed, attempt_id, denied = reserve_attempt(
@@ -479,6 +545,12 @@ def run_capture(
                         engine, settings, seg_id, folder, raw, candidate, filename, first, last_write, tools,
                         broadcast.platform, wall_end, timeout=limit,
                     )
+                    if previous_valid_end:
+                        record_gap(
+                            engine, session_id=identifier, job_kind="recording", gap_kind="confirmed",
+                            reason="recording_reconnect", started_at=previous_valid_end, ended_at=wall_start,
+                        )
+                    previous_valid_end = wall_end
                     valid_count += 1
                     seg_no += 1
                     delay = retry_policy["retry_initial_delay_seconds"]
@@ -492,7 +564,6 @@ def run_capture(
                         gap_kind="tail_candidate" if valid_count else "confirmed",
                         reason="preroll_only", started_at=wall_start, ended_at=wall_end,
                     )
-                    continue
                 except Exception as exc:
                     record_gap(engine, session_id=identifier, job_kind="recording", gap_kind="confirmed",
                                reason=f"finalize_failed:{exc}", started_at=wall_start, ended_at=wall_end)
@@ -650,6 +721,8 @@ def run_capture(
             ))
             if reason == "broadcast_ended":
                 mark_platform_ended(connection, broadcast_id, now_iso)
+            if reason != "manual_stop":
+                suppress_broadcast_auto(engine, broadcast_id, "converged", connection=connection)
         if valid_segments > 0 and on_converged is not None:
             on_converged(identifier)
 

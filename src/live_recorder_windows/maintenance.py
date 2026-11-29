@@ -199,10 +199,7 @@ def run_retention_sweep(engine, control_dir: Path, settings: dict, *, active_ses
         return {"state": "held", "reason": reason, "deleted": 0, "deferred": 0}
     days = int(settings["storage"]["archive_retention_days"])
     deleted = deferred = 0
-    eligible = sa.and_(
-        sessions.c.ended_at.is_not(None),
-        sessions.c.ended_unconfirmed.is_(False),
-    )
+    eligible = sessions.c.ended_at.is_not(None)
     if days > 0:
         cutoff = ((now or datetime.now(UTC)) - timedelta(days=days)).isoformat()
         with engine.connect() as conn:

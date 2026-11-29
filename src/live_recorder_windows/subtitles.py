@@ -199,7 +199,8 @@ def render_ass(
 
     # コメントのレーン割当（音声の上側に最大6レーン、飽和時は決定的に縮退して省略数を記録）
     lane_step = max(24, round(comment_fs * 1.35))
-    max_lanes = max(1, min(6, (height - margin_v_speech - speech_fs * 3) // lane_step))
+    speech_stack = round(speech_fs * 2.8)
+    max_lanes = max(1, min(6, (height - margin_v_speech - speech_stack) // lane_step))
     lane_free_at = [0] * max_lanes
     omitted = 0
     for cue in sorted(comment_cues, key=lambda c: (c["start_ms"], c["end_ms"])):
@@ -213,7 +214,7 @@ def render_ass(
             omitted += 1
             continue
         lane_free_at[lane] = end
-        margin_v = margin_v_speech + speech_fs + 18 + lane * lane_step
+        margin_v = margin_v_speech + speech_stack + lane * lane_step
         events.append((start, 1, f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Comment,,0,0,{margin_v},,{text}"))
 
     if not events:

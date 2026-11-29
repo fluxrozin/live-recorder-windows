@@ -130,11 +130,11 @@ class TwitCasting:
                 return "failed" if had_gap else "partial"
             return "partial" if had_gap else "complete"
 
-        def stop_for_end() -> None:
+        def note_comment_end() -> None:
+            """コメント収集の終了は記録する。録画の終了猶予は監視側に残す。"""
             if hasattr(stop, "stop_session"):
-                stop.stop_session("broadcast_ended")
-            else:
-                stop.set()
+                return
+            stop.set()
 
         cursor = None
         if engine is not None and session_id is not None:
@@ -179,7 +179,7 @@ class TwitCasting:
                 if polls == 1 or polls % 4 == 0:
                     ended = self._broadcast_ended(movie, deadline)
                     if ended is True:
-                        stop_for_end()
+                        note_comment_end()
                         return closed_state()
                 new_cursor, reached, gap_reason = self._comment_pages(
                     movie, save, started, cursor, deadline, stop, policy["page_size"],
@@ -195,6 +195,8 @@ class TwitCasting:
                         if engine is not None and session_id is not None:
                             with engine.begin() as conn:
                                 conn.execute(sessions.update().where(sessions.c.id == session_id).values(comment_cursor=cursor))
+                elif not reached and gap_reason is None:
+                    confirmed = False
                 elif gap_reason:
                     had_gap = True
                     if engine is not None and session_id is not None and gap_reason != open_gap_reason:
@@ -213,7 +215,7 @@ class TwitCasting:
                 if isinstance(exc, ApiResponse) and exc.status == 404:
                     ended = self._broadcast_ended(movie, deadline)
                     if ended is True:
-                        stop_for_end()
+                        note_comment_end()
                         return closed_state()
                     if ended is None:
                         stop.wait(max(0.0, min(backoff, deadline - time.monotonic())))
@@ -630,7 +632,7 @@ def _budget_dir(target: Target) -> Path:
 def record_live(
     target, settings, engine, recording, account, stop, identifier, mode, credentials, duration, *,
     on_converged=None, http_client: httpx.Client | None = None, ws_url: str | None = None,
-    streamer_id: int | None = None, on_broadcast_ready=None,
+    streamer_id: int | None = None, on_broadcast_ready=None, on_session_id=None,
 ):
     """製品の自動／インスタント録画：公式API確認→短期共有ロックで予算予約→Streamlink録画＋独立コメント＋匿名WS補助。"""
     client_id, secret = credentials
@@ -653,6 +655,7 @@ def record_live(
         expiry = time.monotonic() + duration
         acquired_at = datetime.now(UTC)
         raw_movie = adapter.current(expiry)
+        active_id = [identifier]
         movie = Broadcast(
             raw_movie.platform, raw_movie.account, raw_movie.external_id, raw_movie.title,
             room_id=raw_movie.room_id, streamer_id=streamer_id, platform_started_at=raw_movie.platform_started_at,
@@ -674,12 +677,13 @@ def record_live(
         def _collect_with_anon(save, deadline, comment_stop) -> str:
             pending_anon: dict[str, int] = {}
             ws_thread = None
+            session_key = active_id[0]
             if http_client is None or ws_url is not None:
                 ws_thread = threading.Thread(
                     target=run_anonymous_ws_helper,
-                    args=(engine, identifier, movie.external_id, ws_url, settings, comment_stop),
+                    args=(engine, session_key, movie.external_id, ws_url, settings, comment_stop),
                     kwargs={"pending_numbers": pending_anon, "budget": budget},
-                    name=f"tc-anon-ws-{identifier[:8]}",
+                    name=f"tc-anon-ws-{session_key[:8]}",
                     daemon=True,
                 )
                 ws_thread.start()
@@ -700,7 +704,10 @@ def record_live(
                 return save(events)
 
             try:
-                return adapter.collect(movie, _save_enriched, started, deadline, comment_stop, engine=engine, session_id=identifier)
+                return adapter.collect(
+                    movie, _save_enriched, started, deadline, comment_stop,
+                    engine=engine, session_id=active_id[0],
+                )
             finally:
                 if ws_thread is not None:
                     ws_thread.join(timeout=2.0)
@@ -710,7 +717,8 @@ def record_live(
             TWITCASTING_QUALITY[settings["recording"]["recording_quality"]], max(0.0, expiry - time.monotonic()),
             _collect_with_anon, stop, identifier=identifier, mode=mode,
             recheck_live=_recheck_same_movie, on_converged=on_converged,
-            on_broadcast_ready=on_broadcast_ready,
+            on_broadcast_ready=on_broadcast_ready, on_session_id=on_session_id,
+            session_id_box=active_id,
         )
     finally:
         if owned_client:

@@ -5,7 +5,7 @@
 {% else %}<span class="badge badge-{{ kind }}{{ ' pulse' if pulse }}"><i aria-hidden="true"></i>{{ label }}</span>{% endif %}
 {% endmacro %}
 
-{% macro avatar(label, identity) %}{% set mark = avatar_mark(label, identity) %}<span class="avatar" style="background: {{ mark.color }}; color: #fff;" aria-hidden="true">{{ mark.mark }}</span>{% endmacro %}
+{% macro avatar(label, identity) %}{% set mark = avatar_mark(label, identity) %}<span class="avatar avatar-c{{ mark.color_index }}" aria-hidden="true">{{ mark.mark }}</span>{% endmacro %}
 
 {# 録画とコメント収集は独立した状態として表示する #}
 {% macro session_badges(row) %}
@@ -22,7 +22,8 @@
 
 {% macro history_badges(row) %}
 <span class="badges">
-{% if row.recording_state == "valid" and (row.gap_count or row.unverified_count) %}{{ badge("warn", "一部のみ保存") }}
+{% if not row.ended_at %}{{ badge("warn", "中断・未確定") }}
+{% elif row.recording_state == "valid" and (row.gap_count or row.unverified_count) %}{{ badge("warn", "一部のみ保存") }}
 {% elif row.recording_state == "valid" %}{{ badge("live", "録画あり") }}
 {% elif row.comments %}{{ badge("idle", "録画なし・コメントあり") }}
 {% else %}{{ badge("warn", "録画未確定") }}{% endif %}

@@ -389,8 +389,9 @@ def collect_tiktok_comments(
                 if flushed:
                     pending.extend(flushed)
                     _flush()
-                stats["state"] = "complete"
-                stats["reason"] = "connected"
+                if stats["state"] != "partial":
+                    stats["state"] = "complete"
+                    stats["reason"] = "connected"
                 if hasattr(stop, "note_comment_progress"):
                     stop.note_comment_progress("active")
                 logger.info("tiktok comment connected account=%s", broadcast.account)
@@ -417,6 +418,10 @@ def collect_tiktok_comments(
         async def _on_disconnect(_event):
             connected.set()
             disconnected.set()
+            stats["disconnected"] = True
+            if stats["state"] == "complete":
+                stats["state"] = "partial"
+                stats["reason"] = "disconnected"
 
         ws_task = None
         try:
@@ -493,6 +498,7 @@ def collect_tiktok_comments(
         try:
             should_retry = asyncio.run(_run_once())
         except Exception as exc:
+            stats.pop("disconnected", None)
             stats["reason"] = str(exc)[:200]
             terminal = _terminal_reason(exc)
             # 終了通知は配信の完了。接続失敗・制限は警告のまま残す。
@@ -513,6 +519,13 @@ def collect_tiktok_comments(
                 record_gap(
                     engine, session_id=session_id, job_kind="comment", gap_kind="confirmed",
                     reason=f"tiktok_comment:{type(exc).__name__}"[:200],
+                    started_at=datetime.now(UTC).isoformat(),
+                )
+        else:
+            if stats.pop("disconnected", False) and engine is not None and session_id:
+                record_gap(
+                    engine, session_id=session_id, job_kind="comment", gap_kind="confirmed",
+                    reason="tiktok_comment:disconnect",
                     started_at=datetime.now(UTC).isoformat(),
                 )
         if stop.is_set() or time.monotonic() >= deadline or not should_retry:
@@ -541,7 +554,7 @@ def record_tiktok_live(
     identifier: str, mode: str, api_key: str | None, duration: float, *,
     on_converged=None, http_client: httpx.Client | None = None, collect_fn=None,
     streamer_id: int | None = None, on_broadcast_ready=None,
-    initial_broadcast: Broadcast | None = None,
+    initial_broadcast: Broadcast | None = None, on_session_id=None,
 ):
     """TikTok LIVE の製品取得経路：公開room API確認→Streamlink録画＋TikTokLive独立コメント→収束後字幕投入。"""
     from .capture import run_capture
@@ -623,6 +636,8 @@ def record_tiktok_live(
                 )
                 return None
 
+        active_id = [identifier]
+
         def _collect(save, deadline, comment_stop) -> str:
             if collect_fn is not None:
                 return collect_fn(broadcast, save, deadline, comment_stop)
@@ -631,7 +646,7 @@ def record_tiktok_live(
                 budget=budget, expires=expires, api_key=api_key, settings=settings,
                 expected_room_id=broadcast.room_id,
                 current_identity=lambda: verified,
-                engine=engine, session_id=identifier, mode=mode,
+                engine=engine, session_id=active_id[0], mode=mode,
             )
             return str(res.get("state") or "failed")
 
@@ -639,7 +654,8 @@ def record_tiktok_live(
             engine, settings, recording, broadcast, f"https://www.tiktok.com/@{account}/live",
             quality, duration, _collect, stop, identifier=identifier, mode=mode,
             recheck_live=_recheck_same_stream, on_converged=on_converged,
-            on_broadcast_ready=_bind_broadcast,
+            on_broadcast_ready=_bind_broadcast, on_session_id=on_session_id,
+            session_id_box=active_id,
         )
     finally:
         if owned_client:

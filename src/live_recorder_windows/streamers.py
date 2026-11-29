@@ -10,7 +10,7 @@ from urllib.parse import unquote, urlsplit
 
 import sqlalchemy as sa
 
-from .database import app_state, streamers
+from .database import app_state, broadcasts, streamers
 
 MAX_INPUT_LEN = 2048
 MAX_DISPLAY_NAME = 100
@@ -52,8 +52,8 @@ def avatar_mark(label: str | None, identity: str) -> dict[str, str]:
     mark = _first_grapheme(source) or "?"
     if len(mark) == 1 and mark.isascii() and mark.isalpha():
         mark = mark.upper()
-    color = AVATAR_COLORS[hashlib.sha256((identity or source).encode("utf-8")).digest()[0] % len(AVATAR_COLORS)]
-    return {"mark": mark, "color": color}
+    color_index = hashlib.sha256((identity or source).encode("utf-8")).digest()[0] % len(AVATAR_COLORS)
+    return {"mark": mark, "color": AVATAR_COLORS[color_index], "color_index": str(color_index)}
 
 
 class StreamerError(ValueError):
@@ -346,6 +346,12 @@ def update_streamer(
         elif row.monitor_state == "DISABLED":
             values["monitor_state"] = "OFFLINE"
         connection.execute(streamers.update().where(streamers.c.id == streamer_id).values(**values))
+        resumed = not (row.monitoring_enabled and row.recording_enabled) and (final_monitoring and final_recording)
+        if resumed:
+            connection.execute(broadcasts.update().where(
+                broadcasts.c.streamer_id == streamer_id,
+                broadcasts.c.auto_suppressed_reason == "converged",
+            ).values(auto_suppressed_at=None, auto_suppressed_reason=None))
         updated = connection.execute(sa.select(streamers).where(streamers.c.id == streamer_id)).first()
     stop_auto = (row.monitoring_enabled and row.recording_enabled) and not (final_monitoring and final_recording)
     return dict(updated._mapping), stop_auto

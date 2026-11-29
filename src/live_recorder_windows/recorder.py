@@ -150,11 +150,15 @@ class Recorder:
             )
         return len(rows)
 
-    def open_session_id(self, platform: str, account: str, external_id: str | None = None) -> str | None:
-        """同一アカウントの未終了セッション。配信IDを渡したときはそのLIVEだけを返す。"""
+    def open_session_id(
+        self, platform: str, account: str, external_id: str | None = None, mode: str | None = None,
+    ) -> str | None:
+        """同一アカウントの未終了セッション。配信IDと方式を渡したときはその組だけを返す。"""
         with self.engine.connect() as connection:
             rows = connection.execute(
-                sa.select(sessions.c.id, broadcasts.c.external_id, broadcasts.c.room_id, broadcasts.c.platform)
+                sa.select(
+                    sessions.c.id, sessions.c.mode, broadcasts.c.external_id, broadcasts.c.room_id, broadcasts.c.platform,
+                )
                 .select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id))
                 .where(
                     sessions.c.ended_at.is_(None),
@@ -164,7 +168,8 @@ class Recorder:
             ).all()
         matched = [
             row.id for row in rows
-            if external_id is None or _external_matches(platform, row.external_id, row.room_id, external_id)
+            if (external_id is None or _external_matches(platform, row.external_id, row.room_id, external_id))
+            and (mode is None or row.mode == mode)
         ]
         if len(matched) == 1:
             return matched[0]
@@ -179,8 +184,14 @@ class Recorder:
             ).first()
             if row is None:
                 return False
+            valid_parts = connection.scalar(sa.select(sa.func.count()).select_from(segments).where(
+                segments.c.session_id == session_id, segments.c.state == "valid",
+            ))
             values = {
-                "ended_at": now_iso, "recording_state": "held", "end_reason": reason, "ended_unconfirmed": unconfirmed,
+                "ended_at": now_iso,
+                "recording_state": "valid" if valid_parts else "held",
+                "end_reason": reason,
+                "ended_unconfirmed": unconfirmed,
             }
             if not (row.comment_saved or 0):
                 values["comment_state"] = "failed"
@@ -268,6 +279,19 @@ class Recorder:
             return False, "保存先が使えないため録画を開始できません"
         return True, ""
 
+    def _retarget(self, item: Active, session_id: str) -> None:
+        """同一LIVEの未終了セッションへ、開始時に発行したIDを付け替える。"""
+        if session_id == item.id:
+            return
+        old = item.id
+        with self.lock:
+            self.active.pop(old, None)
+            item.id = session_id
+            self.active[session_id] = item
+            for payload in self.requests.values():
+                if payload.get("session_id") == old:
+                    payload["session_id"] = session_id
+
     def find_active_for_account(self, platform: str, account: str) -> Active | None:
         with self.lock:
             for item in self.active.values():
@@ -306,8 +330,7 @@ class Recorder:
                 runner = self._run_fixture
 
             sid = ensure_unregistered_streamer(self.engine, platform, account) if platform in {"tiktok", "twitcasting"} else None
-            parked = self.open_session_id(platform, account) if platform in {"tiktok", "twitcasting"} else None
-            item = Active(parked or uuid4().hex, platform, account, "instant", datetime.now(UTC), threading.Event(), streamer_id=sid)
+            item = Active(uuid4().hex, platform, account, "instant", datetime.now(UTC), threading.Event(), streamer_id=sid)
             item.thread = threading.Thread(target=self._guard, args=(item, runner, canonical), name="capture-" + item.id[:8])
             self.active[item.id] = item
             result = {"session_id": item.id, "state": "accepted", "platform": platform, "mode": "instant"}
@@ -343,7 +366,7 @@ class Recorder:
             else:
                 return None
             url = canonical_watch_url(broadcast.platform, broadcast.account)
-            parked = self.open_session_id(broadcast.platform, broadcast.account, broadcast.external_id)
+            parked = self.open_session_id(broadcast.platform, broadcast.account, broadcast.external_id, mode="auto")
             item = Active(
                 parked or uuid4().hex, broadcast.platform, broadcast.account, "auto",
                 datetime.now(UTC), threading.Event(), streamer_id=streamer_id,
@@ -427,6 +450,7 @@ class Recorder:
             item.stop, identifier=item.id, mode=item.mode,
             on_converged=self.on_converged,
             on_broadcast_ready=lambda bid: self._bind_broadcast(item, bid),
+            on_session_id=lambda new_id: self._retarget(item, new_id),
         )
 
     def _run_twitcasting(self, item: Active, url: str) -> None:
@@ -440,6 +464,7 @@ class Recorder:
              self.secrets.get(self.settings["credentials"]["twitcasting_client_secret_env"])),
             INSTANT_SECONDS, streamer_id=item.streamer_id, on_converged=self.on_converged,
             on_broadcast_ready=lambda bid: self._bind_broadcast(item, bid),
+            on_session_id=lambda new_id: self._retarget(item, new_id),
         )
 
     def _run_tiktok(self, item: Active, url: str) -> None:
@@ -453,6 +478,7 @@ class Recorder:
             api_key, INSTANT_SECONDS, streamer_id=item.streamer_id, on_converged=self.on_converged,
             on_broadcast_ready=lambda bid: self._bind_broadcast(item, bid),
             initial_broadcast=item.initial_broadcast, http_client=self.tiktok_http_client,
+            on_session_id=lambda new_id: self._retarget(item, new_id),
         )
 
     # ------------------------------------------------------------ 停止（手動／設定／監視）
@@ -579,11 +605,11 @@ class Recorder:
                 cmt_count.label("comments"), gap_count.label("gap_count"), uncertain_gaps.label("uncertain_gap_count"),
             )
             .select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id).outerjoin(seg_agg, seg_agg.c.session_id == sessions.c.id))
-            .where(sessions.c.ended_at.is_not(None))
+            .where(sa.or_(sessions.c.ended_at.is_not(None), sessions.c.recording_state != "active"))
         )
         count = sa.select(sa.func.count()).select_from(
             sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
-        ).where(sessions.c.ended_at.is_not(None))
+        ).where(sa.or_(sessions.c.ended_at.is_not(None), sessions.c.recording_state != "active"))
         conditions = []
         if platform:
             conditions.append(broadcasts.c.platform == platform)
@@ -614,6 +640,7 @@ class Recorder:
             row = connection.execute(sa.select(
                 sessions, broadcasts.c.platform, broadcasts.c.account, broadcasts.c.external_id,
                 broadcasts.c.room_id, broadcasts.c.title, broadcasts.c.auto_suppressed_at,
+                broadcasts.c.auto_suppressed_reason,
                 broadcasts.c.platform_started_at, broadcasts.c.platform_ended_at,
             ).select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)).where(sessions.c.id == session_id)).first()
             if row is None:

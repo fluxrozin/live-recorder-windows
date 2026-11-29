@@ -21,7 +21,7 @@ QUERY_SECRET_RE = re.compile(r"(?i)([?&](?:token|sig|signature|api[_-]?key|acces
 SECRET_REDACT_RE = re.compile(
     r"(LIVE_RECORDER_[A-Z0-9_]+|api[_-]?key|client[_-]?secret|access[_-]?token|"
     r"Authorization|Bearer|Basic|Cookie|Set-Cookie|token|secret|password)"
-    r"(\s*[:=]\s*|\s+)(?!\[REDACTED\])\S+",
+    r"(?:[\"']?\s*[:=]\s*[\"']?|\s+)(?!\[REDACTED\])\S+",
     re.IGNORECASE,
 )
 DIAGNOSTIC_URL_RE = re.compile(r"(?:https?|wss?)://[^\s\"'<>]+", re.IGNORECASE)
@@ -32,14 +32,17 @@ class _RedactFilter(logging.Filter):
     """記録段階でメッセージとトレースバックの秘密をマスクする。"""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        # 書式文字列の % を先に壊すと logging が引数を展開できない。引数があるときは引数だけをマスクする。
-        if not record.args and isinstance(record.msg, str):
+        # 展開後の全文をマスクする。例外オブジェクトや JSON の引用符付きキーも取りこぼさない。
+        try:
+            if record.args:
+                record.msg = record.getMessage()
+                record.args = None
+        except Exception:
+            record.args = None
+        if isinstance(record.msg, str):
             record.msg = redact(record.msg)
-        if record.args:
-            if isinstance(record.args, dict):
-                record.args = {key: redact(value) if isinstance(value, str) else value for key, value in record.args.items()}
-            else:
-                record.args = tuple(redact(value) if isinstance(value, str) else value for value in record.args)
+        elif record.msg is not None:
+            record.msg = redact(str(record.msg))
         if record.exc_info:
             record.exc_text = redact("".join(traceback.format_exception(*record.exc_info)))
             record.exc_info = None

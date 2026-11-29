@@ -62,8 +62,8 @@
           <td class="right nowrap">
             <span class="actions actions-end">
               {% if r.speech_path and r.speech_volume_id and r.speech_file_id %}<a class="btn btn-sm" href="/speech/cues?session_id={{ r.session_id }}&amp;segment_id={{ r.id }}">発話本文</a>{% endif %}
-              <button type="button" class="btn btn-sm" data-regen-speech="{{ r.id }}" aria-label="{{ r.account }} 区間{{ r.segment_no }}の音声SRTを再生成"{{ ' disabled' if not r.session_ended_at or r.speech_state in ('pending', 'running') }}>音声SRT再生成</button>
-              <button type="button" class="btn btn-sm" data-regen-ass="{{ r.id }}" aria-label="{{ r.account }} 区間{{ r.segment_no }}の統合ASSを再生成"{{ ' disabled' if not r.session_ended_at or r.ass_state in ('pending', 'running') or r.srt_state in ('pending', 'running') or r.speech_state in ('pending', 'running') }}>統合ASS再生成</button>
+              <button type="button" class="btn btn-sm" data-regen-speech="{{ r.id }}" aria-label="音声SRT再生成（{{ r.account }} 区間{{ r.segment_no }}）"{{ ' disabled' if not r.session_ended_at or r.speech_state in ('pending', 'running') }}>音声SRT再生成</button>
+              <button type="button" class="btn btn-sm" data-regen-ass="{{ r.id }}" aria-label="統合ASS再生成（{{ r.account }} 区間{{ r.segment_no }}）"{{ ' disabled' if not r.session_ended_at or r.ass_state in ('pending', 'running') or r.srt_state in ('pending', 'running') or r.speech_state in ('pending', 'running') }}>統合ASS再生成</button>
             </span>
           </td>
         </tr>
