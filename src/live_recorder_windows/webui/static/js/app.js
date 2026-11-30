@@ -102,14 +102,23 @@
     showRecording(state.recording);
     tick();
   }
-  function markStale() { state.stale = true; showFresh(); showRecording(state.recording); }
+  function markStale() {
+    // 非表示タブは取得も描画も延期する。ブラウザが止めた接続を不明にすると、
+    // タブの favicon だけが✖になり、トレイの確認済み状態と食い違う。
+    if (document.hidden) return;
+    state.stale = true;
+    showFresh();
+    showRecording(state.recording);
+  }
 
   // ---------- 録画状態（ロゴ・favicon 6状態・上部バッジ） ----------
   const brand = $("#brand-logo");
   const favicon = $("#favicon");
+  // 見えている間の未反映だけを不明にする。非表示中の保留は、戻ってから同期する。
+  const shellUnconfirmed = () => state.stale || (!document.hidden && pendingState.has("shell"));
   function updateBrand(count, iconOverride) {
     if (count === undefined || !brand) return;
-    const staleError = state.stale || pendingState.has("shell");
+    const staleError = shellUnconfirmed();
     const still = reduce.matches || staleError;
     const logo = (!staleError && count) ? (still ? "brand-recording" : "brand-recording-pulse") : "brand-default";
     let icon = iconOverride;
@@ -140,7 +149,7 @@
     state.recording = count;
     updateBrand(count);
     const top = $("#top-badge");
-    const unconfirmed = state.stale || pendingState.has("shell");
+    const unconfirmed = shellUnconfirmed();
     const key = `${count}:${Boolean(state.stopping)}:${Boolean(state.processing)}:${unconfirmed}`;
     if (top && top.dataset.renderedState !== key) {
       top.dataset.renderedState = key;
@@ -356,10 +365,17 @@
     if (state.inflight && busy(state.inflight)) state.generation += 1;
     if (state.dirty.size) schedule(400);
   });
+  // 非表示中に間引かれた時間は無応答に数えない。復帰直後のタイマーが先に動いても同じ。
+  let backgrounded = false;
   document.addEventListener("visibilitychange", () => {
     state.generation += 1;
     root.dataset.hidden = String(document.hidden);
-    if (!document.hidden) markAll();
+    state.beat = Date.now();
+    backgrounded = document.hidden;
+    if (document.hidden) return;
+    if (!state.es || state.es.readyState === EventSource.CLOSED) connect();
+    else if (!state.connected && state.es.readyState === EventSource.OPEN) state.connected = true;
+    markAll();
   });
 
   // ---------- SSE ----------
@@ -435,6 +451,11 @@
     }, metricsMs);
   }
   setInterval(() => {
+    if (document.hidden || backgrounded) {
+      state.beat = Date.now();
+      backgrounded = document.hidden;
+      return;
+    }
     if (Date.now() - state.beat > TIMEOUT) { markStale(); connect(); state.beat = Date.now(); }
   }, Math.max(1000, RECONNECT));
 

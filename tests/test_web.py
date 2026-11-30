@@ -920,6 +920,27 @@ def test_sidebar_navigation_keeps_confirmed_shell(tmp_path):
                     release()
                 page.wait_for_timeout(400)
                 assert page.evaluate("() => window.__staleFlash.slice()") == []
+                # 非表示タブでは、SSEの切断と未反映を不明faviconにしない。
+                page.evaluate("""() => {
+                    window.testTabHidden = true;
+                    Object.defineProperty(document, "hidden", { configurable: true, get: () => window.testTabHidden });
+                    document.dispatchEvent(new Event("visibilitychange"));
+                    window.liveEvents.dispatchEvent(new Event("error"));
+                    window.liveEvents.dispatchEvent(new MessageEvent("change", {
+                        data: JSON.stringify({ regions: ["system", "dashboard"] })
+                    }));
+                }""")
+                href = page.locator("#favicon").get_attribute("href")
+                assert href and "favicon-error" not in href and "favicon-monitoring" in href
+                assert page.locator("#freshness").get_attribute("data-stale") == "false"
+                assert "未確認" not in page.locator("#top-badge").inner_text()
+                assert page.evaluate("() => window.__staleFlash.slice()") == []
+                page.evaluate("""() => {
+                    window.testTabHidden = false;
+                    document.dispatchEvent(new Event("visibilitychange"));
+                }""")
+                page.locator('#freshness[data-stale="false"]').wait_for()
+                assert "録画なし" in page.locator("#top-badge").inner_text()
                 page.evaluate("() => window.liveEvents.dispatchEvent(new Event('error'))")
                 page.wait_for_function("() => document.querySelector('#freshness').dataset.stale === 'true'")
                 assert "古い情報" in page.locator("#freshness").inner_text()
