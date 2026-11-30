@@ -114,8 +114,9 @@
   // ---------- 録画状態（ロゴ・favicon 6状態・上部バッジ） ----------
   const brand = $("#brand-logo");
   const favicon = $("#favicon");
-  // 見えている間の未反映だけを不明にする。非表示中の保留は、戻ってから同期する。
-  const shellUnconfirmed = () => state.stale || (!document.hidden && pendingState.has("shell"));
+  // 再取得を始めただけでは未確認にしない。確認済みの件数・ロゴ・faviconを保ち、
+  // 切断・取得失敗・無応答で古くなったときだけ未確認にする。
+  const shellUnconfirmed = () => state.stale;
   function updateBrand(count, iconOverride) {
     if (count === undefined || !brand) return;
     const staleError = shellUnconfirmed();

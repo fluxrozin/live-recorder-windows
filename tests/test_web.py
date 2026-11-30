@@ -808,7 +808,7 @@ def test_streamers_click_then_multiple_arrow_keys_reorder(tmp_path):
 
 
 def test_sidebar_navigation_keeps_confirmed_shell(tmp_path):
-    """画面遷移の再取得中も、確認済みの録画バッジと表示時点を未確認に落とさない。"""
+    """画面遷移と変更通知の再取得中も、確認済みの録画バッジと表示時点を未確認に落とさない。"""
     import asyncio
 
     import uvicorn
@@ -919,6 +919,26 @@ def test_sidebar_navigation_keeps_confirmed_shell(tmp_path):
                     assert "録画なし" in page.locator("#top-badge").inner_text()
                     release()
                 page.wait_for_timeout(400)
+                assert page.evaluate("() => window.__staleFlash.slice()") == []
+                # 監視などの変更通知で shell を再取得している間も、確認済みバッジを未確認に落とさない。
+                page.route("**/api/v1/health", hold)
+                paused[0] = True
+                page.evaluate("""() => {
+                    window.__staleFlash = [];
+                    window.liveEvents.dispatchEvent(new MessageEvent("change", {
+                        data: JSON.stringify({ regions: ["dashboard", "system", "sessions", "speech"] })
+                    }));
+                }""")
+                page.wait_for_timeout(400)
+                assert page.evaluate("() => window.__staleFlash.slice()") == []
+                assert page.locator("#freshness").get_attribute("data-stale") == "false"
+                assert "表示時点" in page.locator("#freshness").inner_text()
+                assert "録画なし" in page.locator("#top-badge").inner_text()
+                held_icon = page.locator("#favicon").get_attribute("href")
+                assert held_icon and "favicon-error" not in held_icon
+                release()
+                page.locator('#freshness[data-stale="false"]').wait_for()
+                assert "未確認" not in page.locator("#top-badge").inner_text()
                 assert page.evaluate("() => window.__staleFlash.slice()") == []
                 # 非表示タブでは、SSEの切断と未反映を不明faviconにしない。
                 page.evaluate("""() => {
