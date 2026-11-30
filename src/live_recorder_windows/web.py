@@ -227,14 +227,21 @@ class Web:
             registered = connection.execute(sa.select(
                 streamers.c.platform, streamers.c.normalized_id, streamers.c.monitor_state, streamers.c.last_error,
             ).where(streamers.c.registered.is_(True), streamers.c.archived_at.is_(None), streamers.c.monitoring_enabled.is_(True))).all()
+            registered_total = connection.scalar(sa.select(sa.func.count()).select_from(streamers).where(
+                streamers.c.registered.is_(True), streamers.c.archived_at.is_(None),
+            )) or 0
+            speech_counts = dict(connection.execute(
+                sa.select(segments.c.speech_state, sa.func.count()).where(segments.c.state == "valid").group_by(segments.c.speech_state)
+            ).all())
         live = {(r.platform, r.normalized_id) for r in registered if r.monitor_state == "LIVE"}
         live.update((r["platform"], r["account"]) for r in rows if r["broadcast_id"] is not None and not r["broadcast_ended"])
         monitored = None if self.settings["runtime"]["disable_scheduler"] else len(registered)
         live_count = len(live) if live or (monitored and all(monitor_resolved(r.monitor_state, r.last_error) for r in registered)) else None
         kpi = {"recording": len(recording), "elapsed": sum(row["elapsed"] for row in recording),
                "size": sum(sizes) if sizes else None, "comments": sum(row["comments"] for row in rows),
-               "monitored": monitored, "live": live_count,
-               "collecting": sum(row["comment_state"] == "active" and not row["stopping"] for row in rows)}
+               "monitored": monitored, "registered": registered_total, "live": live_count,
+               "collecting": sum(row["comment_state"] == "active" and not row["stopping"] for row in rows),
+               "speech_pending": speech_counts.get("pending", 0), "speech_running": speech_counts.get("running", 0)}
         return {"rows": rows, "kpi": kpi}
 
     def dashboard_model(self):
@@ -335,20 +342,9 @@ class Web:
             today_comments = connection.scalar(sa.select(sa.func.count()).select_from(comments).where(
                 comments.c.received_at >= since, comments.c.received_at < until,
             ))
-        _, state_dir, _ = self.service.target.directories(self.settings)
-        entries, _, _, report = read_logs(state_dir, size=4000, date_from_utc=(now - timedelta(days=30)).isoformat(), date_to_utc=now.isoformat())
-        periods = {}
-        for days in (1, 7, 30):
-            start = now - timedelta(days=days)
-            levels = [entry["level"] for entry in entries if entry["sort_time"] >= start]
-            periods[days] = {
-                "warnings": levels.count("WARNING"), "errors": levels.count("ERROR") + levels.count("CRITICAL"),
-                "incomplete": bool(report["unavailable"] or not report["oldest"] or datetime.fromisoformat(report["oldest"]) > start),
-                "start": start.astimezone(self.zone()).date().isoformat(), "end": today.isoformat(),
-            }
         return {"top": ordered[:5], "other": sum(value for _, value in ordered[5:]), "total": sum(totals.values()),
                 "unknown": unknown, "checked_at": now, "recording_root": str(self.recorder.recording),
-                "today_records": today_records, "today_comments": today_comments, "periods": periods, "oldest": report["oldest"]}
+                "today_records": today_records, "today_comments": today_comments}
 
     async def dashboard_diagnostics(self):
         async with self._dashboard_diagnostics_lock:
@@ -357,17 +353,12 @@ class Web:
                 self._dashboard_diagnostics_expires = time.monotonic() + self.settings["maintenance"]["disk_check_interval_seconds"]
             return self._dashboard_diagnostics_cache
 
-    @staticmethod
-    def _dashboard_period(request: Request):
-        return {"7": 7, "30": 30}.get(request.query_params.get("days"), 1)
-
     def _resource_sample(self):
         return sample_resources(include_gpu=self.settings["subtitles"]["speech"]["speech_device"] == "cuda")
 
     async def dashboard(self, request: Request):
         return self.render("dashboard.html", **self.frame("dash", "ダッシュボード"), **self.dashboard_model(),
-                           summary=await self.dashboard_diagnostics(), resources=await asyncio.to_thread(self._resource_sample),
-                           days=self._dashboard_period(request))
+                           summary=await self.dashboard_diagnostics(), resources=await asyncio.to_thread(self._resource_sample))
 
     async def partial(self, region: str, request: Request):
         if region not in {"head", "kpi", "sessions", "side", "history", "resources"}:
@@ -379,7 +370,7 @@ class Web:
             return self.render("_dash_head.html", available=available, reason=reason)
         if region == "side":
             return self.render("_dash_side.html", capacity=self.capacity(), system=self.system_model(),
-                               summary=await self.dashboard_diagnostics(), days=self._dashboard_period(request))
+                               summary=await self.dashboard_diagnostics())
         if region == "history":
             history, _ = self.recorder.history(1, 5, None, None)
             return self.render("_dash_history.html", history=history)

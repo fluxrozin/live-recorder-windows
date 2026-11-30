@@ -516,7 +516,7 @@ def test_live_metrics_keep_activity_badges_in_place():
     dashboard = (root / "dashboard.html").read_text(encoding="utf-8")
     assert 'data-region="live-metrics"' in dashboard
     assert 'data-on="sessions dashboard"' in dashboard
-    assert 'data-on="sessions dashboard streamers"' in dashboard
+    assert 'data-on="sessions dashboard streamers speech"' in dashboard
     assert "metrics" not in dashboard.split('data-region="sessions"', 1)[1].split(">", 1)[0]
     detail = (root / "recording_detail.html").read_text(encoding="utf-8")
     assert 'data-on="sessions history speech *"' in detail

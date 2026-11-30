@@ -20,20 +20,6 @@
     <p class="sub">対象 <span class="break-anywhere">{{ summary.recording_root }}</span><br>確認 {{ summary.checked_at|dt }} · 未確認 {{ summary.unknown }} 件</p>
   </details>
 </section>
-<section class="panel" aria-labelledby="recent-issues-title">
-  <div class="panel-head"><h2 id="recent-issues-title">警告・エラー</h2></div>
-  {% set period = summary.periods[days] %}
-  <form class="actions" method="get" action="/" aria-label="集計期間">
-    <label for="issue-days" class="sr-only">期間</label>
-    <select class="select" id="issue-days" name="days">
-      {% for value, label in [(1, "24時間"), (7, "7日間"), (30, "30日間")] %}<option value="{{ value }}"{% if days == value %} selected{% endif %}>{{ label }}</option>{% endfor %}
-    </select>
-    <button class="btn btn-sm">適用</button>
-  </form>
-  <p>{% if period.incomplete %}確認範囲内で {% endif %}警告 {{ period.warnings }} 件 · エラー {{ period.errors }} 件</p>
-  <p class="sub">{% if period.incomplete %}期間全体は未確認。{% endif %}{% if summary.oldest %}確認できた最古のログ {{ summary.oldest|dt }}。{% endif %}集計 {{ summary.checked_at|dt }}</p>
-  <a href="/logs?{{ qs({'date_from': period.start, 'date_to': period.end}) }}">該当期間のログへ</a>
-</section>
 <section class="panel" aria-labelledby="system-title">
   <div class="panel-head"><h2 id="system-title">システム・字幕・外部</h2><a class="btn btn-sm" href="/system">システム状態</a></div>
   <dl class="kv">

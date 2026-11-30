@@ -3,7 +3,7 @@
 {% block content %}
 <div data-region="live-metrics" data-src="/partials/live-metrics" data-on="metrics" hidden></div>
 <div class="stack" data-region="head" data-src="/partials/dashboard/head" data-on="settings dashboard system">{% include "_dash_head.html" %}</div>
-<div data-region="kpi" data-src="/partials/dashboard/kpi" data-on="sessions dashboard streamers">{% include "_dash_kpi.html" %}</div>
+<div data-region="kpi" data-src="/partials/dashboard/kpi" data-on="sessions dashboard streamers speech">{% include "_dash_kpi.html" %}</div>
 <div class="layout-main">
   <div class="stack">
     <div data-region="sessions" data-src="/partials/dashboard/sessions" data-on="sessions dashboard">{% include "_dash_sessions.html" %}</div>
@@ -11,7 +11,7 @@
   </div>
   <div class="stack">
     <div data-region="resources" data-src="/partials/dashboard/resources" data-on="settings" data-periodic="metrics">{% include "_dash_resources.html" %}</div>
-    <div class="stack" data-region="side" data-src="/partials/dashboard/side?days={{ days }}" data-on="system dashboard history settings speech">{% include "_dash_side.html" %}</div>
+    <div class="stack" data-region="side" data-src="/partials/dashboard/side" data-on="system dashboard history settings speech">{% include "_dash_side.html" %}</div>
   </div>
 </div>
 {% endblock %}
