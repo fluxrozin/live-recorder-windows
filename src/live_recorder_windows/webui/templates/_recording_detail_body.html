@@ -54,7 +54,7 @@
       <tr>
         <td>{{ "録画" if g.job_kind == "recording" else "コメント" }}</td>
         <td>{{ {"confirmed": "確定欠損", "tail_candidate": "終了間際の未確認区間", "manual_stop": "手動停止", "worker_restart": "ワーカー再起動", "boundary_unknown": "境界未照合"}.get(g.gap_kind, "未確認区間") }}</td>
-        <td class="num nowrap">{{ g.started_at|dt }} — {{ g.ended_at|dt }}</td>
+        <td class="num nowrap">{% if g.started_at %}{{ g.started_at|dt("%Y/%m/%d %H:%M:%S") }}{% elif g.gap_kind == "manual_stop" or g.reason == "manual_stop" %}手動停止のため不明{% else %}開始不明{% endif %} — {% if g.ended_at %}{{ g.ended_at|dt("%Y/%m/%d %H:%M:%S") }}{% elif g.gap_kind == "manual_stop" or g.reason == "manual_stop" %}手動停止のため不明{% else %}終了未確認{% endif %}</td>
         <td>{{ {"manual_stop": "利用者による停止", "worker_restart": "アプリの再起動", "preroll_only": "配信前映像のみ", "recording_reconnect": "録画の再接続", "empty_recording_attempt": "録画データなし", "written_media_start_unconfirmed": "録画の開始位置を確認できません"}.get(g.reason, "詳細はログを確認してください") }}</td>
       </tr>
       {% endfor %}

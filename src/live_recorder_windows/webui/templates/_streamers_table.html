@@ -77,9 +77,9 @@
             </span>
           </td>
           <td class="num">
-            <div>確認：{{ r.last_checked_at|dt }}</div>
-            <div class="sub">最終配信：{{ r.last_live_at|dt }}</div>
-            <div class="sub">録画：{{ r.last_recorded_at|dt }}</div>
+            <div>確認：{{ r.last_checked_at|dt("%Y/%m/%d %H:%M:%S") if r.last_checked_at else "未確認" }}</div>
+            <div class="sub">最終配信：{{ r.last_live_at|dt("%Y/%m/%d %H:%M:%S") if r.last_live_at else "記録なし" }}</div>
+            <div class="sub">録画：{{ r.last_recorded_at|dt("%Y/%m/%d %H:%M:%S") if r.last_recorded_at else "記録なし" }}</div>
           </td>
         </tr>
         {% endfor %}

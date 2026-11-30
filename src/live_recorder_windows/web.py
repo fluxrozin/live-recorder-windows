@@ -55,7 +55,7 @@ NAV = [
     ("管理", [("/system", "pulse", "システム状態"), ("/logs", "list", "ログ"), ("/settings", "gear", "設定")]),
 ]
 REC_LABEL = {"valid": "保存済み", "held": "保留", "active": "録画中"}
-SRT_LABEL = {"valid": "生成済み", "none": "対象なし", "held": "保留", "pending": "待機中", None: "—"}
+SRT_LABEL = {"valid": "完了", "none": "対象なし", "held": "保留", "pending": "待機中", None: "—"}
 SPEECH_LABEL = {"pending": "待機中", "running": "処理中", "completed": "完了", "empty": "発話なし", "failed": "失敗", "blocked": "保留", None: "—"}
 ASS_LABEL = {"pending": "待機中", "running": "処理中", "completed": "完了", "partial": "部分結果", "empty": "対象なし", "failed": "失敗", "blocked": "保留", None: "—"}
 COMMENT_LABEL = {"complete": "収集完了", "partial": "一部のみ", "failed": "収集失敗", "active": "収集中", "restricted": "アクセス制限",
