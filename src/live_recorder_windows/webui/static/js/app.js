@@ -178,22 +178,10 @@
     schedule(0);
   }
   function updatePending(name) {
+    if (name !== "shell") return;
     const el = regionEl(name);
     if (!el || el.hidden) return;
-    if (name === "shell") {
-      showRecording(state.recording);
-      return;
-    }
-    const label = $(":scope > [data-state-pending]", el);
-    if (!pendingState.has(name)) label?.remove();
-    else if (!label) {
-      const status = document.createElement("p");
-      status.dataset.statePending = "";
-      status.className = "region-update-pending";
-      status.setAttribute("role", "status");
-      status.textContent = "状態の更新を待っています";
-      el.append(status);
-    }
+    showRecording(state.recording);
   }
   // 延期するのは入力・テキスト選択・開いているダイアログ・並べ替えと処理中の明示操作だけ。
   // 停止ボタンやリンク、表のスクロール枠にフォーカスが残っていても表示は追従する。

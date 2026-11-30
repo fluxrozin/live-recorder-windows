@@ -534,7 +534,7 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path):
                 page.mouse.down()
                 sessions_hits.clear()
                 page.evaluate(change)
-                expect(page.locator("[data-region=sessions] [data-state-pending]")).to_be_visible()
+                assert page.locator("[data-state-pending]").count() == 0
                 assert sessions_hits == []
                 page.mouse.up()
                 expect(page.locator("#stop-dialog")).to_be_visible()
