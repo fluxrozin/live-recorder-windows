@@ -356,6 +356,194 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
         engine.dispose()
 
 
+def test_resting_focus_does_not_stall_region_refresh(tmp_path):
+    """静止フォーカスとボタン内の選択では領域を更新し、本文選択とダイアログ中は延期する。"""
+    import asyncio
+
+    import uvicorn
+    from playwright.sync_api import expect, sync_playwright
+
+    from live_recorder_windows.database import open_database
+    from live_recorder_windows.runtime import Target
+    from live_recorder_windows.server import Service
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+
+    root = tmp_path.resolve() / "ui_refresh"
+    prepare_dedicated(Path.cwd(), root, port)
+    target = Target.resolve(root)
+    _, settings = target.load()
+    data, state, rec = target.directories(settings)
+    data.mkdir(parents=True, exist_ok=True)
+    state.mkdir(parents=True, exist_ok=True)
+    engine = open_database(data / "live-recorder.sqlite3", 5000)
+    service = Service(target, settings, engine, True, rec, data_dir=data, state_dir=state, allow_external=False)
+    uv_config = uvicorn.Config(service.app, host="127.0.0.1", port=port, lifespan="off", access_log=False)
+    uv_server = uvicorn.Server(uv_config)
+    uv_server.install_signal_handlers = lambda: None
+
+    def _run_server() -> None:
+        async def _serve() -> None:
+            service.events.loop = asyncio.get_running_loop()
+            await uv_server.serve()
+
+        asyncio.run(_serve())
+
+    server_thread = threading.Thread(target=_run_server, daemon=True)
+    server_thread.start()
+    base = f"http://127.0.0.1:{port}"
+    change = "window.liveEvents.dispatchEvent(new MessageEvent('change', {data: JSON.stringify({regions: ['sessions']})}))"
+    try:
+        wait_for(lambda: uv_server.started, 10, "uvicorn server did not start")
+        with sync_playwright() as p:
+            browser = None
+            for launch_kwargs in (
+                {"channel": "chrome", "args": ["--no-sandbox"]},
+                {"channel": "msedge", "args": ["--no-sandbox"]},
+                {},
+            ):
+                try:
+                    browser = p.chromium.launch(**launch_kwargs)
+                    break
+                except Exception:
+                    continue
+            if browser is None:
+                pytest.skip("No Playwright Chromium/Chrome/Edge browser available")
+            try:
+                page = browser.new_page()
+                page.add_init_script("""window.EventSource = class extends EventSource {
+                    constructor(url) { super(url); window.liveEvents = this; }
+                }""")
+                with page.expect_response("**/partials/dashboard/sessions"):
+                    page.goto(f"{base}/", wait_until="domcontentloaded")
+                title = page.locator("#sessions-title")
+                link = page.locator("[data-region=sessions] a[href='/recordings']")
+
+                def mark_stale():
+                    page.evaluate("() => { document.querySelector('#sessions-title').textContent = 'STALE'; }")
+
+                mark_stale()
+                link.focus()
+                with page.expect_response("**/partials/dashboard/sessions"):
+                    page.evaluate(change)
+                assert "稼働中セッション" in title.inner_text()
+                assert page.evaluate("() => document.activeElement?.getAttribute('href')") == "/recordings"
+
+                page.evaluate("""() => {
+                    const input = document.createElement('input');
+                    input.id = 'region-hold';
+                    document.querySelector('[data-region=sessions]').append(input);
+                    input.focus();
+                    document.querySelector('#sessions-title').textContent = 'STALE';
+                }""")
+                with page.expect_response("**/api/v1/health"):
+                    page.evaluate(change)
+                assert title.inner_text() == "STALE"
+                with page.expect_response("**/partials/dashboard/sessions"):
+                    page.locator("#region-hold").blur()
+                assert "稼働中セッション" in title.inner_text()
+
+                page.evaluate("""() => {
+                    document.querySelector('#instant-dialog').showModal();
+                    document.querySelector('#sessions-title').textContent = 'STALE';
+                }""")
+                sessions_hits = []
+                page.on("request", lambda req: sessions_hits.append(req.url) if "/partials/dashboard/sessions" in req.url else None)
+                page.evaluate(change)
+                page.wait_for_timeout(400)
+                assert sessions_hits == []
+                assert title.inner_text() == "STALE"
+                with page.expect_response("**/partials/dashboard/sessions"):
+                    page.locator("#instant-dialog [data-close]").click()
+                assert "稼働中セッション" in title.inner_text()
+
+                page.evaluate("""() => {
+                    const button = document.createElement('button');
+                    button.type = 'button';
+                    button.dataset.stop = 'a'.repeat(32);
+                    button.id = 'temp-stop';
+                    button.textContent = '停止';
+                    document.querySelector('[data-region=sessions]').append(button);
+                    button.focus();
+                }""")
+                with page.expect_response("**/partials/dashboard/sessions"):
+                    page.evaluate(change)
+                expect(page.locator("#temp-stop")).to_have_count(0)
+                assert page.evaluate("() => document.activeElement?.id") == "sessions-title"
+
+                session_row = """() => {
+                  const started = new Date(Date.now() - 65000).toISOString();
+                  document.querySelector('[data-region=sessions]').innerHTML = `
+                    <section class="panel">
+                      <div class="panel-head"><h2 id="sessions-title">稼働中セッション（1件）</h2></div>
+                      <div class="table-wrap" tabindex="0">
+                        <table><tbody><tr>
+                          <td><a href="/recordings/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">配信者A</a><div class="sub">配信タイトル</div></td>
+                          <td><button type="button" class="btn btn-sm btn-danger" data-stop="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" data-name="配信者A"><svg class="ni" aria-hidden="true"><use href="#i-stop"></use></svg>停止</button></td>
+                          <td><span data-elapsed-from="${started}">00:01:05</span></td>
+                        </tr></tbody></table>
+                      </div>
+                    </section>`;
+                }"""
+                wide = """() => window.liveEvents.dispatchEvent(new MessageEvent('change', {data: JSON.stringify({regions: ['sessions','dashboard','history']})}))"""
+                page.route(
+                    "**/api/v1/sessions/*/stop",
+                    lambda route: route.fulfill(status=202, content_type="application/json", body='{"state":"stopping"}'),
+                )
+                page.evaluate(session_row)
+                page.locator("[data-region=sessions] [data-stop]").click()
+                sessions_hits.clear()
+                page.evaluate(wide)
+                page.wait_for_timeout(400)
+                assert sessions_hits == []
+                assert page.locator("[data-elapsed-from]").count() == 1
+                with page.expect_response("**/partials/dashboard/sessions"):
+                    page.locator("#stop-submit").click()
+                expect(page.locator("[data-elapsed-from]")).to_have_count(0)
+
+                page.evaluate(session_row)
+                page.evaluate("""() => {
+                  const button = document.querySelector('[data-region=sessions] [data-stop]');
+                  const range = document.createRange();
+                  range.setStart(button, 0);
+                  range.setEnd(button, button.childNodes.length);
+                  const selection = getSelection();
+                  selection.removeAllRanges();
+                  selection.addRange(range);
+                  button.focus();
+                }""")
+                assert page.evaluate("() => getSelection().toString().includes('停止') && !getSelection().isCollapsed")
+                with page.expect_response("**/partials/dashboard/sessions"):
+                    page.evaluate(change)
+                expect(page.locator("[data-elapsed-from]")).to_have_count(0)
+
+                page.evaluate(session_row)
+                page.evaluate("""() => {
+                  const link = document.querySelector('[data-region=sessions] a');
+                  const range = document.createRange();
+                  range.selectNodeContents(link);
+                  const selection = getSelection();
+                  selection.removeAllRanges();
+                  selection.addRange(range);
+                }""")
+                sessions_hits.clear()
+                page.evaluate(change)
+                page.wait_for_timeout(500)
+                assert sessions_hits == []
+                assert page.locator("[data-elapsed-from]").count() == 1
+                with page.expect_response("**/partials/dashboard/sessions"):
+                    page.evaluate("() => getSelection().removeAllRanges()")
+                expect(page.locator("[data-elapsed-from]")).to_have_count(0)
+            finally:
+                browser.close()
+    finally:
+        uv_server.should_exit = True
+        server_thread.join(timeout=10)
+        engine.dispose()
+
+
 def test_custom_order_mode_succeeds_on_legacy_config_toml(tmp_path):
     """新設の高度設定4キーが未記載の既存 config.toml でも、カスタム順切替が 200 で成功し安全に保存される。"""
     from fastapi.testclient import TestClient

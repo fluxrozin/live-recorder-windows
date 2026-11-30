@@ -160,16 +160,71 @@
     }
     schedule(0);
   }
+  // 延期するのは入力・テキスト選択・開いているダイアログ・並べ替えと処理中の明示操作だけ。
+  // 停止ボタンやリンク、表のスクロール枠にフォーカスが残っていても表示は追従する。
+  const FOCUS_ATTRS = [
+    "data-stop", "data-edit-streamer", "data-del-streamer", "data-check-streamer", "data-handle",
+    "data-regen-comment", "data-regen-speech", "data-regen-ass", "data-open", "data-order-mode",
+    "data-model-download", "data-copy-target",
+  ];
+  function focusKey(node) {
+    if (!(node instanceof Element) || node === document.body) return null;
+    if (node.id) return { kind: "id", value: node.id };
+    for (const name of FOCUS_ATTRS) {
+      if (node.hasAttribute(name)) return { kind: "attr", name, value: node.getAttribute(name) ?? "" };
+    }
+    if (node.matches("a[href]")) return { kind: "href", value: node.getAttribute("href") };
+    if (node.matches("[tabindex='0']")) return { kind: "scroll" };
+    return { kind: "lost" };
+  }
+  function focusMatches(el, key) {
+    if (!key || key.kind === "lost") return [];
+    if (key.kind === "id") {
+      const found = el.querySelector(`#${CSS.escape(key.value)}`);
+      return found ? [found] : [];
+    }
+    if (key.kind === "attr") {
+      const sel = key.value === "" ? `[${key.name}]` : `[${key.name}="${CSS.escape(key.value)}"]`;
+      return $$(sel, el);
+    }
+    if (key.kind === "href") return $$("a[href]", el).filter((node) => node.getAttribute("href") === key.value);
+    const boxes = $$("[tabindex='0']", el);
+    return boxes.length === 1 ? boxes : [];
+  }
+  function restoreFocus(el, key) {
+    if (!key) return;
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== document.documentElement && !el.contains(active)) return;
+    const matches = focusMatches(el, key);
+    let target = matches.length === 1 ? matches[0] : null;
+    if (!target && matches.length === 0) target = $("h1[id], h2[id], h3[id]", el);
+    if (!target) return;
+    if (!matches.includes(target) && !target.hasAttribute("tabindex")) target.tabIndex = -1;
+    target.focus({ preventScroll: true });
+  }
+  function nodeElement(node) {
+    if (!node) return null;
+    return node.nodeType === 1 ? node : node.parentElement;
+  }
+  // 閲覧中の本文選択だけ領域を止める。停止ボタンはアイコンと「停止」を含むため、
+  // 押しただけでボタン内に範囲が残り、その領域だけが次のクリックまで更新されない。
+  function readingSelection(el) {
+    const selection = getSelection();
+    if (!selection || selection.isCollapsed || !selection.toString()) return false;
+    if (!(el.contains(selection.anchorNode) || el.contains(selection.focusNode))) return false;
+    const anchor = nodeElement(selection.anchorNode);
+    const focus = nodeElement(selection.focusNode);
+    const button = anchor?.closest("button");
+    return !(button && el.contains(button) && button.contains(anchor) && focus && button.contains(focus));
+  }
   function busy(el) {
     if (document.querySelector("dialog[open]")) return true;
     if (el.dataset.region === "models" && modelActions.size) return true;
     if (el.dataset.region === "streamers" && updatingStreamers.size) return true;
     if (reorder.status !== "idle" && el.dataset.region === "streamers") return true;
     const active = document.activeElement;
-    if (active && el.contains(active) && active.matches("input, select, textarea, button, a[href], [tabindex]")) return true;
-    const selection = getSelection();
-    return Boolean(selection && !selection.isCollapsed
-      && (el.contains(selection.anchorNode) || el.contains(selection.focusNode)));
+    if (active && el.contains(active) && active.matches("input, select, textarea")) return true;
+    return readingSelection(el);
   }
   function schedule(delay) {
     clearTimeout(state.timer);
@@ -212,9 +267,12 @@
         const details = "details[data-log-entry], details[data-view-id]";
         const detailKey = (node) => node.dataset.logEntry ?? node.dataset.viewId;
         const expanded = new Set($$(details, el).filter((node) => node.open).map(detailKey));
+        const active = document.activeElement;
+        const heldFocus = active && el.contains(active) ? focusKey(active) : null;
         el.innerHTML = content;
         for (const node of $$("[data-preserve-scroll]", el)) node.scrollLeft = scroll.get(node.dataset.preserveScroll) ?? 0;
         for (const node of $$(details, el)) node.open = expanded.has(detailKey(node));
+        if (heldFocus) restoreFocus(el, heldFocus);
         tick();
       }
       state.failures = 0;
