@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -10,10 +11,18 @@ from datetime import UTC, datetime
 import sqlalchemy as sa
 
 from .capture import (
-    Broadcast, BroadcastIdentityConflict, ensure_broadcast, mark_platform_ended, same_known_live, same_tiktok_live,
+    Broadcast,
+    BroadcastIdentityConflict,
+    ensure_broadcast,
+    mark_platform_ended,
+    same_known_live,
+    same_tiktok_live,
 )
 from .database import broadcasts, sessions, streamers
+from .logs import redact_diagnostic
 from .retry_budget import is_auto_recording_blocked, is_broadcast_auto_suppressed
+
+logger = logging.getLogger("live_recorder_windows")
 
 
 @dataclass
@@ -48,6 +57,8 @@ class ServiceMonitorStatus:
     last_error: str | None = None
     next_allowed_at: str | None = None
     external_remaining: int | None = None
+    last_cycle_at: str | None = None
+    cycle_error: str | None = None
 
 
 class MonitorScheduler:
@@ -107,6 +118,8 @@ class MonitorScheduler:
                     "last_error": st.last_error,
                     "next_allowed_at": st.next_allowed_at,
                     "external_remaining": st.external_remaining,
+                    "last_cycle_at": st.last_cycle_at,
+                    "cycle_error": st.cycle_error,
                     "external_enabled": self.probe_fn is not None,
                 }
             return result
@@ -118,7 +131,23 @@ class MonitorScheduler:
             with self.lock:
                 self._status[platform].configured_rate = rate
             if not self.settings["runtime"]["disable_scheduler"] and self.probe_fn is not None:
-                self._tick_once(platform)
+                try:
+                    self._tick_once(platform)
+                except Exception as exc:
+                    error = type(exc).__name__
+                    with self.lock:
+                        previous = self._status[platform].cycle_error
+                        self._status[platform].cycle_error = error
+                    if previous != error:
+                        logger.warning("monitor cycle failed platform=%s error=%s", platform, error)
+                        self.events.notify("dashboard", "system")
+                else:
+                    with self.lock:
+                        previous = self._status[platform].cycle_error
+                        self._status[platform].last_cycle_at = datetime.now(UTC).isoformat()
+                        self._status[platform].cycle_error = None
+                    if previous:
+                        self.events.notify("dashboard", "system")
             next_poll = time.monotonic() + interval
             while (remaining := next_poll - time.monotonic()) > 0:
                 if self.stop_event.wait(min(remaining, 86_400)):
@@ -162,18 +191,22 @@ class MonitorScheduler:
             if platform == "tiktok"
             else float(self.settings["monitoring"].get("twitcasting_per_streamer_interval_seconds", 15))
         )
+        with self.lock:
+            backoffs = self._backoff_until.copy()
+            checked = self._last_checked_monotonic.copy()
+
         def _due(candidate) -> bool:
             running = self.recorder.find_active_for_account(platform, candidate["normalized_id"])
-            if running is None and self._backoff_until.get(candidate["id"], 0.0) > now_m:
+            if running is None and backoffs.get(candidate["id"], 0.0) > now_m:
                 return False
-            if per_streamer_gap > 0 and candidate["id"] in self._last_checked_monotonic:
-                if now_m - self._last_checked_monotonic[candidate["id"]] < per_streamer_gap:
+            if per_streamer_gap > 0 and candidate["id"] in checked:
+                if now_m - checked[candidate["id"]] < per_streamer_gap:
                     return False
             return True
 
         due_active = [dict(row._mapping) for row in active_rows if _due(dict(row._mapping))]
         if due_active:
-            chosen_active = min(due_active, key=lambda row: self._last_checked_monotonic.get(row["id"], 0.0))
+            chosen_active = min(due_active, key=lambda row: checked.get(row["id"], 0.0))
             self.check_streamer(chosen_active, now_monotonic=now_m)
             return
         if not targets:
@@ -187,10 +220,10 @@ class MonitorScheduler:
             idx = (start_idx + offset) % count
             candidate = dict(targets[idx]._mapping)
             active = self.recorder.find_active_for_account(platform, candidate["normalized_id"])
-            if active is None and self._backoff_until.get(candidate["id"], 0.0) > now_m:
+            if active is None and backoffs.get(candidate["id"], 0.0) > now_m:
                 continue
-            if per_streamer_gap > 0 and candidate["id"] in self._last_checked_monotonic:
-                if now_m - self._last_checked_monotonic[candidate["id"]] < per_streamer_gap:
+            if per_streamer_gap > 0 and candidate["id"] in checked:
+                if now_m - checked[candidate["id"]] < per_streamer_gap:
                     continue
             self._rr_index[platform] = (idx + 1) % count
             chosen = candidate
@@ -218,21 +251,25 @@ class MonitorScheduler:
                 else:
                     self._status[platform].sent_count += 1
         except Exception as exc:
-            probe = ProbeResult("ERROR", reason=str(exc)[:200])
+            probe = ProbeResult("ERROR", reason=redact_diagnostic(str(exc))[:200])
 
         if probe.budget_wait:
             # 共有枠の一時待機中は配信者の状態・連続失敗・バックオフを汚さずに見送る
             return probe
 
+        with self.lock:
+            if now_m < self._last_checked_monotonic.get(streamer_row["id"], float("-inf")):
+                return probe
+            return self._apply_probe(streamer_row, probe, platform, now_m, now_iso)
+
+    def _apply_probe(self, streamer_row: dict, probe: ProbeResult, platform: str, now_m: float, now_iso: str) -> ProbeResult:
         try:
             self._handle_state(streamer_row, probe, now_m)
         except BroadcastIdentityConflict:
             probe = ProbeResult("UNKNOWN", reason="identity_unconfirmed", backoff=False)
 
-        self._last_checked_monotonic[streamer_row["id"]] = now_m
         warn_threshold = self.settings["monitoring"]["warning_consecutive_failures"]
         is_failure = _should_backoff(probe)
-        consecutive = (streamer_row.get("consecutive_failures") or 0) + 1 if is_failure else 0
         sid = streamer_row["id"]
         if not is_failure:
             self._backoff_until.pop(sid, None)
@@ -248,15 +285,20 @@ class MonitorScheduler:
         update_values: dict = {
             "monitor_state": "ERROR" if probe.state == "RESTRICTED" else probe.state,
             "last_checked_at": now_iso,
-            "consecutive_failures": consecutive,
+            "consecutive_failures": (streamers.c.consecutive_failures + 1) if is_failure else 0,
             "last_error": None if probe.state in {"LIVE", "OFFLINE"} else (probe.reason or probe.state),
             "updated_at": now_iso,
         }
         if probe.state == "LIVE":
             update_values["last_live_at"] = now_iso
         with self.engine.begin() as connection:
-            connection.execute(streamers.update().where(streamers.c.id == streamer_row["id"]).values(**update_values))
-        if consecutive >= warn_threshold and consecutive == warn_threshold:
+            consecutive = connection.scalar(
+                streamers.update().where(streamers.c.id == sid).values(**update_values)
+                .returning(streamers.c.consecutive_failures)
+            )
+        self._last_checked_monotonic[sid] = now_m
+        self._status[platform].last_error = update_values["last_error"]
+        if consecutive == warn_threshold:
             self.warnings.append({
                 "at": now_iso, "platform": platform, "account": streamer_row["normalized_id"],
                 "reason": probe.reason or probe.state,
@@ -321,23 +363,43 @@ class MonitorScheduler:
 
         if probe.state == "LIVE" and probe.broadcast is not None:
             if active is None:
-                parked_same = self.recorder.open_session_id(platform, account, probe.broadcast.external_id)
+                parked_same = self.recorder.open_session_id(platform, account, probe.broadcast)
                 parked_any = self.recorder.open_session_id(platform, account)
                 if parked_any and parked_any != parked_same:
+                    if platform == "tiktok" and parked_same is None:
+                        with self.engine.connect() as connection:
+                            known = connection.execute(broadcasts.select().where(
+                                broadcasts.c.id == sa.select(sessions.c.broadcast_id).where(
+                                    sessions.c.id == parked_any,
+                                ).scalar_subquery(),
+                            )).mappings().first()
+                        if known and same_known_live(
+                            platform, known["external_id"], known["room_id"], probe.broadcast,
+                        ):
+                            self._recheck_parked(parked_any, now_m)
+                            return
                     self._ending.pop(parked_any, None)
                     self._orphan_since.pop(parked_any, None)
                     self.recorder.close_open_session(parked_any, reason="broadcast_ended")
                 if parked_same:
                     self._ending.pop(parked_same, None)
                     self._orphan_since.pop(parked_same, None)
+                    with self.engine.connect() as connection:
+                        mode = connection.scalar(sa.select(sessions.c.mode).where(sessions.c.id == parked_same))
+                    if mode == "instant":
+                        if streamer_row["monitoring_enabled"]:
+                            self.recorder.start_auto(probe.broadcast, streamer_row["id"], resume_instant=True)
+                        return
                     if not (streamer_row["monitoring_enabled"] and streamer_row["recording_enabled"]):
                         return
                     with self.engine.begin() as connection:
                         connection.exec_driver_sql("BEGIN IMMEDIATE")
                         existing_bid = ensure_broadcast(connection, replace(probe.broadcast, streamer_id=streamer_row["id"])).id
-                    suppressed, _ = is_broadcast_auto_suppressed(self.engine, existing_bid)
+                    suppressed, reason = is_broadcast_auto_suppressed(self.engine, existing_bid)
                     if suppressed:
-                        self.recorder.close_open_session(parked_same, reason="manual_stop")
+                        self.recorder.close_open_session(
+                            parked_same, reason=reason or "interrupted", unconfirmed=reason == "ended_unconfirmed",
+                        )
                         return
                     blocked, block_reason = is_auto_recording_blocked(self.engine, existing_bid)
                     if blocked and block_reason != "backoff_waiting":
@@ -411,6 +473,9 @@ class MonitorScheduler:
         parked = self.recorder.open_session_id(platform, account)
         if parked is None:
             return
+        self._recheck_parked(parked, now_m)
+
+    def _recheck_parked(self, parked: str, now_m: float) -> None:
         since = self._orphan_since.setdefault(parked, now_m)
         if now_m - since >= self.settings["monitoring"]["orphan_recheck_seconds"]:
             self._orphan_since.pop(parked, None)

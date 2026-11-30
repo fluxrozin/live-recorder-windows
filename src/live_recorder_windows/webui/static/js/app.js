@@ -19,12 +19,19 @@
   };
   const modelActions = new Set();
   const updatingStreamers = new Set();
+  const pointerRegions = new Map();
+  const dialogOpeners = new WeakMap();
+  const pendingState = new Set();
+  const syncDrafts = new Map();
+  const actionNotices = new Map();
   let periodicMs;
   let periodicTimer;
   const reorder = { status: "idle", mode: null, activeId: null, committed: [], draft: [], revision: 0, suppressClick: false };
 
   // ---------- 共通ユーティリティ ----------
-  const clock = (date) => date.toLocaleTimeString("ja-JP", { hour12: false });
+  const clock = (date) => date.toLocaleTimeString("ja-JP", {
+    timeZone: body.dataset.tz || "UTC", hourCycle: "h23", hour: "2-digit", minute: "2-digit", second: "2-digit",
+  });
   const hms = (seconds) => {
     const total = Math.max(0, Math.floor(seconds));
     return [Math.floor(total / 3600), Math.floor(total % 3600 / 60), total % 60].map((v) => String(v).padStart(2, "0")).join(":");
@@ -32,7 +39,7 @@
   function toast(message, error = false) {
     const item = document.createElement("div");
     item.className = "toast" + (error ? " toast-error" : "");
-    item.setAttribute("role", "status");
+    item.setAttribute("role", error ? "alert" : "status");
     const text = document.createElement("span");
     text.textContent = message;
     const close = document.createElement("button");
@@ -85,7 +92,9 @@
   function markOk(name) {
     state.failed.delete(name);
     state.syncing.delete(name);
-    if (!state.connected || state.failed.size || state.syncing.size) return;
+    if (!state.dirty.has(name)) pendingState.delete(name);
+    updatePending(name);
+    if (!state.connected || state.failed.size || state.syncing.size || pendingState.size) return;
     state.lastOk = new Date();
     state.timeLabel = clock(state.lastOk);
     state.stale = false;
@@ -100,7 +109,7 @@
   const favicon = $("#favicon");
   function updateBrand(count, iconOverride) {
     if (count === undefined || !brand) return;
-    const staleError = state.stale;
+    const staleError = state.stale || pendingState.has("shell");
     const still = reduce.matches || staleError;
     const logo = (!staleError && count) ? (still ? "brand-recording" : "brand-recording-pulse") : "brand-default";
     let icon = iconOverride;
@@ -131,10 +140,11 @@
     state.recording = count;
     updateBrand(count);
     const top = $("#top-badge");
-    const key = `${count}:${Boolean(state.stopping)}:${Boolean(state.processing)}:${state.stale}`;
+    const unconfirmed = state.stale || pendingState.has("shell");
+    const key = `${count}:${Boolean(state.stopping)}:${Boolean(state.processing)}:${unconfirmed}`;
     if (top && top.dataset.renderedState !== key) {
       top.dataset.renderedState = key;
-      if (state.stale) top.replaceChildren(badge("warn", "現在の録画状態は未確認"));
+      if (unconfirmed) top.replaceChildren(badge("warn", "現在の録画状態は未確認"));
       else if (state.stopping) top.replaceChildren(badge("idle", "停止中"));
       else if (count === null) top.replaceChildren(badge("error", "状態不明"));
       else if (count) top.replaceChildren(badge("rec", `録画中 ${count}件`, true));
@@ -156,20 +166,54 @@
   function markRegions(names) {
     for (const el of $$("[data-region]")) {
       const on = (el.dataset.on || "").split(" ");
-      if (names.includes("*") || names.some((name) => on.includes(name))) state.dirty.add(el.dataset.region);
+      if (names.includes("*") || names.some((name) => on.includes(name))) {
+        const name = el.dataset.region;
+        state.dirty.add(name);
+        if (!el.hidden && names.some((event) => event !== "metrics" && (event === "*" || on.includes(event)))) {
+          pendingState.add(name);
+          updatePending(name);
+        }
+      }
     }
     schedule(0);
+  }
+  function updatePending(name) {
+    const el = regionEl(name);
+    if (!el || el.hidden) return;
+    if (name === "shell") {
+      showRecording(state.recording);
+      return;
+    }
+    const label = $(":scope > [data-state-pending]", el);
+    if (!pendingState.has(name)) label?.remove();
+    else if (!label) {
+      const status = document.createElement("p");
+      status.dataset.statePending = "";
+      status.className = "region-update-pending";
+      status.setAttribute("role", "status");
+      status.textContent = "状態の更新を待っています";
+      el.append(status);
+    }
   }
   // 延期するのは入力・テキスト選択・開いているダイアログ・並べ替えと処理中の明示操作だけ。
   // 停止ボタンやリンク、表のスクロール枠にフォーカスが残っていても表示は追従する。
   const FOCUS_ATTRS = [
     "data-stop", "data-edit-streamer", "data-del-streamer", "data-check-streamer", "data-handle",
     "data-regen-comment", "data-regen-speech", "data-regen-ass", "data-open", "data-order-mode",
-    "data-model-download", "data-copy-target",
+    "data-model-download", "data-focus-key", "data-copy-target", "data-preserve-scroll",
   ];
   function focusKey(node) {
     if (!(node instanceof Element) || node === document.body) return null;
     if (node.id) return { kind: "id", value: node.id };
+    if (node.matches("summary")) {
+      for (const name of ["data-log-entry", "data-view-id"]) {
+        if (node.parentElement.hasAttribute(name)) return { kind: "summary", name, value: node.parentElement.getAttribute(name) };
+      }
+    }
+    for (const name of ["data-toggle-mon", "data-toggle-rec"]) {
+      const streamer = node.closest("[data-streamer-id]");
+      if (streamer && node.hasAttribute(name)) return { kind: "toggle", name, value: streamer.dataset.streamerId };
+    }
     for (const name of FOCUS_ATTRS) {
       if (node.hasAttribute(name)) return { kind: "attr", name, value: node.getAttribute(name) ?? "" };
     }
@@ -183,6 +227,8 @@
       const found = el.querySelector(`#${CSS.escape(key.value)}`);
       return found ? [found] : [];
     }
+    if (key.kind === "summary") return $$(`details[${key.name}="${CSS.escape(key.value)}"] > summary`, el);
+    if (key.kind === "toggle") return $$(`[data-streamer-id="${CSS.escape(key.value)}"] [${key.name}]`, el);
     if (key.kind === "attr") {
       const sel = key.value === "" ? `[${key.name}]` : `[${key.name}="${CSS.escape(key.value)}"]`;
       return $$(sel, el);
@@ -192,12 +238,12 @@
     return boxes.length === 1 ? boxes : [];
   }
   function restoreFocus(el, key) {
-    if (!key) return;
+    if (!key || key.kind === "lost") return;
     const active = document.activeElement;
     if (active && active !== document.body && active !== document.documentElement && !el.contains(active)) return;
     const matches = focusMatches(el, key);
     let target = matches.length === 1 ? matches[0] : null;
-    if (!target && matches.length === 0) target = $("h1[id], h2[id], h3[id]", el);
+    if (!target && matches.length === 0 && !["href", "scroll"].includes(key.kind)) target = $("h1[id], h2[id], h3[id]", el);
     if (!target) return;
     if (!matches.includes(target) && !target.hasAttribute("tabindex")) target.tabIndex = -1;
     target.focus({ preventScroll: true });
@@ -218,12 +264,14 @@
     return !(button && el.contains(button) && button.contains(anchor) && focus && button.contains(focus));
   }
   function busy(el) {
-    if (document.querySelector("dialog[open]")) return true;
+    if ([...pointerRegions.values()].includes(el) || $("[data-action-running]", el)) return true;
+    if ($$("dialog[open]").some((dialog) => el.contains(dialogOpeners.get(dialog) || dialog))) return true;
     if (el.dataset.region === "models" && modelActions.size) return true;
     if (el.dataset.region === "streamers" && updatingStreamers.size) return true;
     if (reorder.status !== "idle" && el.dataset.region === "streamers") return true;
     const active = document.activeElement;
-    if (active && el.contains(active) && active.matches("input, select, textarea")) return true;
+    if (el.dataset.region === "logs" && el.contains(active) && active?.closest("details[data-log-entry][open]")) return true;
+    if (active && el.contains(active) && active.matches("input:not([type=checkbox]):not([type=radio]), select, textarea")) return true;
     return readingSelection(el);
   }
   function schedule(delay) {
@@ -270,6 +318,8 @@
         const active = document.activeElement;
         const heldFocus = active && el.contains(active) ? focusKey(active) : null;
         el.innerHTML = content;
+        if (name === "recording_detail") restoreSyncDrafts(el);
+        restoreNotices(el);
         for (const node of $$("[data-preserve-scroll]", el)) node.scrollLeft = scroll.get(node.dataset.preserveScroll) ?? 0;
         for (const node of $$(details, el)) node.open = expanded.has(detailKey(node));
         if (heldFocus) restoreFocus(el, heldFocus);
@@ -289,12 +339,30 @@
       schedule(state.failures ? Math.min(30000, 1000 * 2 ** state.failures) : 0);
     }
   }
-  document.addEventListener("close", () => schedule(0), true);
-  for (const type of ["focusin", "pointerdown", "keydown"]) {
-    document.addEventListener(type, (event) => {
-      if (state.inflight?.contains(event.target)) state.generation += 1;
-    }, true);
+  document.addEventListener("close", (event) => {
+    const opener = dialogOpeners.get(event.target);
+    if (opener?.isConnected && !opener.disabled) opener.focus({ preventScroll: true });
+    schedule(0);
+  }, true);
+  document.addEventListener("pointerdown", (event) => {
+    const region = event.target.closest("[data-region]");
+    if (region) pointerRegions.set(event.pointerId, region);
+  }, true);
+  function releasePointer(event) {
+    const region = pointerRegions.get(event.pointerId);
+    // A browser may dispatch click after pointerup's task. Leave one fallback for releases
+    // that produce no click, such as a drag off the control.
+    setTimeout(() => {
+      if (pointerRegions.get(event.pointerId) === region) pointerRegions.delete(event.pointerId);
+      schedule(0);
+    }, 80);
   }
+  window.addEventListener("pointerup", releasePointer, true);
+  window.addEventListener("pointercancel", (event) => { pointerRegions.delete(event.pointerId); schedule(0); }, true);
+  document.addEventListener("click", (event) => {
+    if (pointerRegions.delete(event.pointerId)) schedule(0);
+  });
+  window.addEventListener("blur", () => { pointerRegions.clear(); schedule(0); });
   document.addEventListener("focusout", () => schedule(0));
   document.addEventListener("selectionchange", () => {
     if (state.inflight && busy(state.inflight)) state.generation += 1;
@@ -305,11 +373,6 @@
     root.dataset.hidden = String(document.hidden);
     if (!document.hidden) markAll();
   });
-  new MutationObserver((records) => {
-    if (records.some(({ target, oldValue }) => target.matches("dialog") && oldValue === null)) {
-      state.generation += 1;
-    }
-  }).observe(body, { subtree: true, attributes: true, attributeFilter: ["open"], attributeOldValue: true });
 
   // ---------- SSE ----------
   function connect() {
@@ -391,13 +454,49 @@
   function tick() {
     if (state.stale || document.hidden) return;
     const now = Date.now();
-    for (const el of $$("[data-elapsed-from]")) el.textContent = hms((now - Date.parse(el.dataset.elapsedFrom)) / 1000);
+    const pending = (el) => pendingState.has(el.closest("[data-region]")?.dataset.region);
+    for (const el of $$("[data-elapsed-from]")) {
+      if (!pending(el)) el.textContent = hms((now - Date.parse(el.dataset.elapsedFrom)) / 1000);
+    }
     for (const el of $$("[data-elapsed-total]")) {
+      if (pending(el)) continue;
       const starts = el.dataset.elapsedTotal.split(",").filter(Boolean);
       el.textContent = hms(starts.reduce((sum, value) => sum + (now - Date.parse(value)) / 1000, 0));
     }
   }
   setInterval(tick, 1000);
+
+  function restoreNotices(scope) {
+    for (const item of $$("[data-action-notice]", scope)) {
+      item.textContent = actionNotices.get(item.dataset.actionNotice) || "";
+      item.hidden = !item.textContent;
+    }
+  }
+  function actionNotice(key, message) {
+    if (message) actionNotices.set(key, message);
+    else actionNotices.delete(key);
+    restoreNotices(document);
+  }
+  function restoreSyncDrafts(scope) {
+    const fields = $$("[data-sync-offset]", scope);
+    const ids = new Set(fields.map((field) => field.dataset.syncOffset));
+    for (const id of syncDrafts.keys()) if (!ids.has(id)) syncDrafts.delete(id);
+    for (const field of fields) {
+      const draft = syncDrafts.get(field.dataset.syncOffset);
+      if (!draft) continue;
+      field.value = draft.value;
+      if (Number(field.defaultValue) !== draft.base) {
+        actionNotices.set(`sync:${field.dataset.syncOffset}`, `保存値が ${field.defaultValue} ms に更新されました。`);
+      }
+    }
+  }
+  document.addEventListener("input", (event) => {
+    const field = event.target.closest("[data-sync-offset]");
+    if (!field) return;
+    const id = field.dataset.syncOffset;
+    if (field.value === field.defaultValue) syncDrafts.delete(id);
+    else syncDrafts.set(id, { value: field.value, base: syncDrafts.get(id)?.base ?? Number(field.defaultValue) });
+  });
 
   // ---------- ダイアログ ----------
   const requestId = () => crypto.randomUUID().replaceAll("-", "");
@@ -407,6 +506,7 @@
     const open = event.target.closest("[data-open]");
     if (open && !open.disabled) {
       const dialog = document.getElementById(open.dataset.open);
+      dialogOpeners.set(dialog, open);
       dialog.showModal();
       const input = $("[data-default-focus], input:not([type=hidden])", dialog);
       if (input) { input.focus(); }
@@ -422,6 +522,7 @@
       $("#stop-submit").textContent = stopsPending.has(stop.dataset.stop) ? "停止状態を確認する" : "停止する";
       $("#stop-name").textContent = stop.dataset.name;
       $("#stop-error").textContent = "";
+      dialogOpeners.set(dialog, stop);
       dialog.showModal();
       $("[data-default-focus]", dialog).focus();
     }
@@ -504,7 +605,7 @@
           if (result?.ok) resultState = result.json?.state;
           else if (result && result.status < 500) {
             if (seesResult()) $("#stop-error").textContent = errorText(result);
-            else toast(`${label}：${errorText(result)}`, true);
+            actionNotice(`stop:${target}`, errorText(result));
             return;
           }
           if (!resultState) stopsPending.add(target);
@@ -521,10 +622,11 @@
         }
         if (resultState) {
           stopsPending.delete(target);
+          actionNotice(`stop:${target}`, "");
           if (seesResult()) dialog.close();
           toast(`${label}：${resultState === "finished" ? "停止済みです" : "停止処理中です"}`);
         } else if (seesResult()) $("#stop-error").textContent = "停止結果は未確認です。同じセッションの状態をもう一度確認できます";
-        else toast(`${label}：停止結果は未確認です`, true);
+        if (!resultState) actionNotice(`stop:${target}`, "停止結果は未確認です。");
         markRegions(["sessions", "dashboard", "history"]);
       } finally {
         stopsInFlight.delete(target);
@@ -652,8 +754,9 @@
           refresh();
           $("#save-text").textContent = "最新の保存値と照合しました。残った未保存の変更を確認してください";
         } catch {
+          saving = false;
           refresh();
-          $("#save-text").textContent = "保存結果は未確認です。ページを開き直して最新の設定を確認してください";
+          $("#save-text").textContent = "保存結果は未確認です。入力は保持されています";
         }
         return;
       }
@@ -1078,12 +1181,23 @@
     }
     const checkBtn = event.target.closest("[data-check-streamer]");
     if (checkBtn) {
+      const id = checkBtn.dataset.checkStreamer;
       checkBtn.disabled = true;
+      checkBtn.dataset.actionRunning = "";
       try {
-        const result = await api("POST", `/api/v1/streamers/${checkBtn.dataset.checkStreamer}/check`);
-        if (result.ok) { toast(`状態確認：${result.json.state}${result.json.reason ? "（" + result.json.reason + "）" : ""}`); markRegions(["streamers"]); }
-        else toast(errorText(result), true);
-      } finally { checkBtn.disabled = false; }
+        const result = await api("POST", `/api/v1/streamers/${id}/check`);
+        if (result.ok) {
+          actionNotice(`check:${id}`, "");
+          toast(`状態確認：${result.json.state}${result.json.reason ? "（" + result.json.reason + "）" : ""}`);
+          markRegions(["streamers"]);
+        } else actionNotice(`check:${id}`, errorText(result));
+      } catch {
+        actionNotice(`check:${id}`, "手動確認の結果を取得できませんでした。");
+      } finally {
+        delete checkBtn.dataset.actionRunning;
+        checkBtn.disabled = false;
+        schedule(0);
+      }
       return;
     }
     const regenCmt = event.target.closest("[data-regen-comment]");
@@ -1095,9 +1209,24 @@
         toast("時刻補正は -600000〜600000 の整数ミリ秒で指定してください", true);
         return;
       }
+      const id = regenCmt.dataset.regenComment;
+      const saved = Number(field?.defaultValue || 0);
+      const draft = syncDrafts.get(id);
+      if (draft && draft.base !== saved) {
+        draft.base = saved;
+        actionNotice(`sync:${id}`, `現在の保存値は ${saved} ms です。${offset} ms で再生成する場合はもう一度押してください。`);
+        return;
+      }
       regenCmt.disabled = true;
+      regenCmt.dataset.actionRunning = "";
       try {
-        const result = await api("POST", `/api/v1/segments/${regenCmt.dataset.regenComment}/comment-srt`, { sync_offset_ms: offset });
+        const result = await api("POST", `/api/v1/segments/${id}/comment-srt`, {
+          sync_offset_ms: offset, expected_sync_offset_ms: draft?.base ?? saved,
+        });
+        if (result.ok && ["valid", "none"].includes(result.json?.srt_state)) {
+          syncDrafts.delete(id);
+          actionNotice(`sync:${id}`, "");
+        } else actionNotice(`sync:${id}`, result.ok ? "コメントSRTを確定できませんでした。" : errorText(result));
         const excluded = result.json?.excluded;
         const received = result.json?.received_fallback;
         const extra = typeof excluded === "number" && typeof received === "number" && (excluded || received)
@@ -1108,9 +1237,13 @@
         else toast("コメントSRTを確定できませんでした。区間の字幕状態を確認してください", true);
         markRegions(["history", "speech"]);
       } catch {
-        toast("コメントSRTの結果を確認できませんでした。区間の字幕状態を読み直します", true);
+        actionNotice(`sync:${id}`, "コメントSRTの結果は未確認です。");
         markRegions(["history", "speech"]);
-      } finally { regenCmt.disabled = false; }
+      } finally {
+        regenCmt.disabled = false;
+        delete regenCmt.dataset.actionRunning;
+        schedule(0);
+      }
       return;
     }
     const regenSp = event.target.closest("[data-regen-speech]");
@@ -1195,7 +1328,7 @@
     if (copyBtn) {
       const target = document.getElementById(copyBtn.dataset.copyTarget);
       if (target && navigator.clipboard) {
-        try { await navigator.clipboard.writeText(target.textContent.trim()); toast("パスをコピーしました"); }
+        try { await navigator.clipboard.writeText(target.textContent.trim()); toast(copyBtn.dataset.copyTarget.startsWith("log-") ? "ログ詳細をコピーしました" : "パスをコピーしました"); }
         catch { toast("クリップボードへコピーできませんでした", true); }
       }
     }
@@ -1213,6 +1346,7 @@
       const actions = $$("button, input", row);
       const initiallyDisabled = new Set(actions.filter((control) => control.disabled));
       if (updatingStreamers.has(id)) return;
+      if (state.inflight?.dataset.region === "streamers") state.generation += 1;
       toggle.checked = (monitoring ? row.dataset.mon : row.dataset.rec) === "true";
       updatingStreamers.add(id);
       row.setAttribute("aria-busy", "true");
@@ -1222,12 +1356,16 @@
         const result = await api("PATCH", `/api/v1/streamers/${id}`, { [key]: wanted }).catch(() => null);
         if (result?.ok && result.json) {
           current = result.json;
+          actionNotice(`check:${id}`, "");
           toast(`${row.dataset.name}：${monitoring ? "監視" : "自動録画"}を${current[key] ? "ON" : "OFF"}にしました`);
         } else if (!result || result.status >= 500 || result.ok) {
           const snapshot = await api("GET", "/api/v1/streamers").catch(() => null);
           current = snapshot?.json?.items?.find((item) => String(item.id) === id);
           toast(current ? "最新の配信者設定を照合しました" : "設定結果は未確認です。ページを開き直して確認してください", !current);
-          if (!current) return;
+          if (!current) {
+            actionNotice(`check:${id}`, "設定結果は未確認です。現在の設定を確認してください。");
+            return;
+          }
         } else {
           toast(errorText(result), true);
         }
@@ -1244,6 +1382,7 @@
         }
         if (document.activeElement === body && !toggle.disabled) toggle.focus();
       } finally {
+        if (!current) actions.forEach((control) => { control.disabled = initiallyDisabled.has(control); });
         row.removeAttribute("aria-busy");
         updatingStreamers.delete(id);
         markRegions(["streamers", "dashboard"]);

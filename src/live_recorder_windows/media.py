@@ -107,10 +107,13 @@ class MediaTools:
             paths.append(executable)
         if paths[0].parent != paths[1].parent:
             raise ValueError("FFmpegとffprobeの配置が一致しません")
-        versions = [subprocess.check_output([str(tool), "-version"], timeout=5, text=True).split()[2] for tool in paths]
-        if versions[0] != versions[1]:
-            raise ValueError("FFmpegとffprobeの版が一致しません")
-        protocols = subprocess.check_output([str(paths[0]), "-protocols"], stderr=subprocess.DEVNULL, timeout=5, text=True)
+        try:
+            versions = [subprocess.check_output([str(tool), "-version"], timeout=5, text=True).split()[2] for tool in paths]
+            if versions[0] != versions[1]:
+                raise ValueError("FFmpegとffprobeの版が一致しません")
+            protocols = subprocess.check_output([str(paths[0]), "-protocols"], stderr=subprocess.DEVNULL, timeout=5, text=True)
+        except (IndexError, subprocess.SubprocessError) as exc:
+            raise ValueError("FFmpeg／ffprobeのバージョンと機能を確認できません") from exc
         return cls(*paths, versions[0], "https" in protocols.split())
 
     def probe(self, path: Path, timeout: float) -> tuple[str, str, int | None]:
@@ -135,7 +138,8 @@ class MediaTools:
         seconds = float(details["format"].get("duration", "nan"))
         return codec, file_format, round(seconds * 1000) if math.isfinite(seconds) and seconds > 0 else None
 
-    def remux(self, source: Path, destination: Path, timeout: float, log_level: str, *, trim: float = 0) -> int:
+    def remux(self, source: Path, destination: Path, timeout: float, log_level: str, *,
+              trim: float = 0, reserved_output: bool = False) -> int:
         source = checked_local_path(source)
         destination = checked_local_path(destination)
         end = time.monotonic() + timeout
@@ -144,7 +148,7 @@ class MediaTools:
         streams = ["-map", "0:v:0", "-map", "0:a:0?"]
         seek = ["-ss", str(trim)] if trim else []
         subprocess.run([
-            str(self.ffmpeg), "-hide_banner", "-loglevel", log_level, "-nostdin", "-n",
+            str(self.ffmpeg), "-hide_banner", "-loglevel", log_level, "-nostdin", "-y" if reserved_output else "-n",
             "-protocol_whitelist", "file,pipe", *seek, "-i", str(source), *streams,
             "-c", "copy", *parameters, "-movflags", "+faststart", "-f", "mp4", str(destination),
         ], capture_output=True, check=True, timeout=max(0.001, end - time.monotonic()))
@@ -335,7 +339,7 @@ def _summarize_stderr(raw: bytes) -> str:
 def capture_stream(
     url: str, quality: str, target: Path, settings: dict, end: float, stop,
     movie_id: str | None, check_capacity, *, platform: str | None = None,
-    diagnostics_out: dict | None = None,
+    diagnostics_out: dict | None = None, tiktok_identity: tuple[str | None, str | None] | None = None, on_raw_ready=None,
 ) -> float | None:
     startup = settings["startup_timeout_seconds"]
     stall = settings["stall_timeout_seconds"]
@@ -344,8 +348,9 @@ def capture_stream(
     if platform == "tiktok":
         is_external = True
         trampoline += ("from live_recorder_windows.streamlink_child import copy_tiktok; "
-                       "copy_tiktok(sys.argv[1], sys.argv[2], int(sys.argv[3]))")
-        args = [url, quality, str(stall)]
+                       "copy_tiktok(sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5])")
+        stream_id, room_id = tiktok_identity or (None, None)
+        args = [url, quality, str(stall), stream_id or "", room_id or ""]
     elif movie_id:
         is_external = True
         trampoline += ("from live_recorder_windows.streamlink_child import copy_twitcasting; "
@@ -362,6 +367,12 @@ def capture_stream(
     job = Job()
     try:
         with target.open("xb", buffering=0) as output, tempfile.TemporaryFile(dir=target.parent) as diagnostics:
+            info = os.fstat(output.fileno())
+            raw_identity = (info.st_dev, info.st_ino)
+            if diagnostics_out is not None:
+                diagnostics_out["raw_identity"] = raw_identity
+            if on_raw_ready is not None:
+                on_raw_ready(raw_identity)
             process = subprocess.Popen(
                 [sys.executable, "-I", "-c", trampoline, *args], stdin=subprocess.PIPE,
                 stdout=output, stderr=diagnostics,

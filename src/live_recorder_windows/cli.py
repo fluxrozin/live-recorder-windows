@@ -1,8 +1,6 @@
 import argparse
 import json
-import os
 import sys
-import tempfile
 from pathlib import Path
 
 import tomlkit
@@ -136,7 +134,12 @@ def main(argv=None):
                 _, values = target.load()
                 _write({args.key: meta.lookup(values, args.key)}, True)
             elif args.action == "set":
-                from .maintenance import is_retention_expansion, record_retention_approval
+                from .maintenance import (
+                    RETENTION_KEYS,
+                    check_retention_approval,
+                    is_retention_expansion,
+                    save_operating_config,
+                )
 
                 target.check_owner()
                 st, _ = status(target)
@@ -173,27 +176,12 @@ def main(argv=None):
                         old_max=before["storage"]["max_recording_gib"], new_max=after["storage"]["max_recording_gib"],
                         old_min=before["storage"]["min_free_gib"], new_min=after["storage"]["min_free_gib"],
                     )
-                    if expanding and not args.confirm:
-                        raise ValueError("自動削除の有効化または保存期限の短縮には --confirm が必要です")
+                    retention_changed = args.key in RETENTION_KEYS
+                    approved, _ = check_retention_approval(target.control, before) if retention_changed else (True, "")
+                    if (expanding or (after["storage"]["auto_delete_enabled"] and not approved)) and not args.confirm:
+                        raise ValueError("自動削除条件を確認して --confirm を付けてください")
                     content = tomlkit.dumps(doc).encode("utf-8")
-                    handle, tmp_name = tempfile.mkstemp(dir=target.config.parent, prefix=".config-cli-")
-                    try:
-                        with os.fdopen(handle, "wb") as stream:
-                            stream.write(content)
-                            stream.flush()
-                            os.fsync(stream.fileno())
-                        os.replace(tmp_name, target.config)
-                    except BaseException:
-                        Path(tmp_name).unlink(missing_ok=True)
-                        raise
-                    if expanding or args.key in {"storage.auto_delete_enabled", "storage.archive_retention_days"}:
-                        record_retention_approval(
-                            target.control,
-                            after["storage"]["auto_delete_enabled"],
-                            after["storage"]["archive_retention_days"],
-                            max_gib=float(after["storage"]["max_recording_gib"]),
-                            min_gib=float(after["storage"]["min_free_gib"]),
-                        )
+                    save_operating_config(target, content, after, retention_changed=retention_changed)
                     _write({args.key: parsed}, True)
             else:
                 values = effective_config(target)

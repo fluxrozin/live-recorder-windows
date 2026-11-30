@@ -2,6 +2,7 @@ import json
 import os
 import re
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -71,10 +72,42 @@ def test_existing_revision_0001_database_is_upgraded_once(tmp_path):
     try:
         with upgraded.connect() as connection:
             assert "mode" in {column["name"] for column in sa.inspect(connection).get_columns("sessions")}
-            assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all() == ["0004"]
+            assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all() == ["0005"]
     finally:
         upgraded.dispose()
     open_database(path, 1000).dispose()  # 2回目は何も変更せず開ける
+
+
+def test_0004_upgrade_preserves_duplicate_rows_and_holds_migration(tmp_path):
+    from contextlib import closing
+
+    from live_recorder_windows.database import open_database
+
+    path = tmp_path / "old-0004.sqlite3"
+    open_database(path, 1000).dispose()
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("DROP INDEX uq_segments_session_no")
+        db.execute("UPDATE alembic_version SET version_num = '0004'")
+        db.execute("INSERT INTO broadcasts(id, platform, external_id, account, title) VALUES (1, 'fixture', '1', 'loopback', '')")
+        db.execute("""INSERT INTO sessions(id, broadcast_id, started_at, recording_state, comment_state)
+                   VALUES ('session', 1, '2026-11-01T00:00:00+00:00', 'held', 'failed')""")
+        db.execute("UPDATE sessions SET manual_stop = 1 WHERE id = 'session'")
+        db.executemany("INSERT INTO segments(id, session_id, state, temporary_path) VALUES (?, 'session', 'held', ?)",
+                       [("a", "a.part"), ("b", "b.part")])
+    with pytest.raises(ValueError, match="重複した区間番号"):
+        open_database(path, 1000)
+    with closing(sqlite3.connect(path)) as db, db:
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == ("0004",)
+        assert db.execute("SELECT id FROM segments ORDER BY id").fetchall() == [("a",), ("b",)]
+        db.execute("UPDATE segments SET segment_no = 2 WHERE id = 'b'")
+    open_database(path, 1000).dispose()
+    with closing(sqlite3.connect(path)) as db, db:
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == ("0005",)
+        assert db.execute("SELECT auto_suppressed_reason, auto_suppressed_at FROM broadcasts").fetchone() == (
+            "manual_stop", "2026-11-01T00:00:00+00:00",
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute("UPDATE segments SET segment_no = 1 WHERE id = 'b'")
 
 
 @pytest.mark.serial  # 専用バックエンドが固定ポートを1つ所有する。
@@ -357,7 +390,7 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
 
 
 def test_resting_focus_does_not_stall_region_refresh(tmp_path):
-    """静止フォーカスとボタン内の選択では領域を更新し、本文選択とダイアログ中は延期する。"""
+    """操作対象と本文選択を保護し、独立領域と静止フォーカスでは更新を継続する。"""
     import asyncio
 
     import uvicorn
@@ -451,13 +484,10 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path):
                 }""")
                 sessions_hits = []
                 page.on("request", lambda req: sessions_hits.append(req.url) if "/partials/dashboard/sessions" in req.url else None)
-                page.evaluate(change)
-                page.wait_for_timeout(400)
-                assert sessions_hits == []
-                assert title.inner_text() == "STALE"
                 with page.expect_response("**/partials/dashboard/sessions"):
-                    page.locator("#instant-dialog [data-close]").click()
-                assert "稼働中セッション" in title.inner_text()
+                    page.evaluate(change)
+                expect(title).to_contain_text("稼働中セッション")
+                page.locator("#instant-dialog [data-close]").click()
 
                 page.evaluate("""() => {
                     const button = document.createElement('button');
@@ -488,12 +518,26 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path):
                     </section>`;
                 }"""
                 wide = """() => window.liveEvents.dispatchEvent(new MessageEvent('change', {data: JSON.stringify({regions: ['sessions','dashboard','history']})}))"""
+                stop_hits = []
                 page.route(
                     "**/api/v1/sessions/*/stop",
-                    lambda route: route.fulfill(status=202, content_type="application/json", body='{"state":"stopping"}'),
+                    lambda route: (
+                        stop_hits.append(route.request.url),
+                        route.fulfill(status=202, content_type="application/json", body='{"state":"stopping"}'),
+                    ),
                 )
                 page.evaluate(session_row)
-                page.locator("[data-region=sessions] [data-stop]").click()
+                button = page.locator("[data-region=sessions] [data-stop]")
+                button.scroll_into_view_if_needed()
+                box = button.bounding_box()
+                page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+                page.mouse.down()
+                sessions_hits.clear()
+                page.evaluate(change)
+                expect(page.locator("[data-region=sessions] [data-state-pending]")).to_be_visible()
+                assert sessions_hits == []
+                page.mouse.up()
+                expect(page.locator("#stop-dialog")).to_be_visible()
                 sessions_hits.clear()
                 page.evaluate(wide)
                 page.wait_for_timeout(400)
@@ -502,6 +546,7 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path):
                 with page.expect_response("**/partials/dashboard/sessions"):
                     page.locator("#stop-submit").click()
                 expect(page.locator("[data-elapsed-from]")).to_have_count(0)
+                assert len(stop_hits) == 1
 
                 page.evaluate(session_row)
                 page.evaluate("""() => {
@@ -518,6 +563,14 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path):
                 with page.expect_response("**/partials/dashboard/sessions"):
                     page.evaluate(change)
                 expect(page.locator("[data-elapsed-from]")).to_have_count(0)
+                page.evaluate((Path(__file__).parent / "assets/axe-core/axe.min.js").read_text(encoding="utf-8"))
+                for width in (320, 390, 853, 1440):
+                    page.set_viewport_size({"width": width, "height": 900})
+                    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+                violations = page.evaluate("""async () => (await axe.run({
+                  runOnly: {type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa']}
+                })).violations.map(({id}) => id)""")
+                assert not violations, violations
 
                 page.evaluate(session_row)
                 page.evaluate("""() => {
@@ -536,6 +589,62 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path):
                 with page.expect_response("**/partials/dashboard/sessions"):
                     page.evaluate("() => getSelection().removeAllRanges()")
                 expect(page.locator("[data-elapsed-from]")).to_have_count(0)
+
+                from datetime import UTC, datetime
+
+                from live_recorder_windows.database import broadcasts, segments, sessions
+                from live_recorder_windows.files import file_identity
+
+                sid, part = "a" * 32, "b" * 32
+                rec.mkdir(parents=True, exist_ok=True)
+                video = rec / "fixture.mp4"
+                video.write_bytes(b"dedicated fixture")
+                volume_id, file_id = file_identity(video)
+                stamp = datetime.now(UTC).isoformat()
+                with engine.begin() as conn:
+                    bid = conn.execute(broadcasts.insert().values(
+                        platform="fixture", external_id="draft", account="loopback",
+                    )).inserted_primary_key[0]
+                    conn.execute(sessions.insert().values(
+                        id=sid, broadcast_id=bid, started_at=stamp, ended_at=stamp,
+                        recording_state="valid", comment_state="complete",
+                    ))
+                    conn.execute(segments.insert().values(
+                        id=part, session_id=sid, state="valid", path=str(video),
+                        temporary_path=str(rec / ".fixture.part"), started_at=stamp, duration_ms=1000,
+                        volume_id=str(volume_id), file_id=str(file_id), srt_state="none", speech_state="empty", ass_state="empty",
+                    ))
+                with page.expect_response(f"**/partials/recordings/{sid}"):
+                    page.goto(f"{base}/recordings/{sid}")
+                offset = page.locator(f'[data-sync-offset="{part}"]')
+                offset.fill("2500")
+                offset.blur()
+                with page.expect_response(f"**/partials/recordings/{sid}"):
+                    page.evaluate("""window.liveEvents.dispatchEvent(new MessageEvent("change",
+                        {data: JSON.stringify({regions: ["history"]})}))""")
+                expect(offset).to_have_value("2500")
+                payloads = []
+
+                def regenerate(route):
+                    payloads.append(route.request.post_data_json)
+                    route.fulfill(status=409, json={"error": {"message": "別操作で更新されました"}})
+
+                page.route("**/api/v1/segments/*/comment-srt", regenerate)
+                with page.expect_response("**/api/v1/segments/*/comment-srt"):
+                    page.locator(f'[data-regen-comment="{part}"]').click()
+                assert payloads == [{"sync_offset_ms": 2500, "expected_sync_offset_ms": 0}]
+                expect(offset).to_have_value("2500")
+
+                with page.expect_response("**/api/v1/settings"):
+                    page.goto(f"{base}/settings")
+                page.route("**/api/v1/settings", lambda route: route.fulfill(status=503, json={}))
+                capacity = page.locator('[data-key="storage.max_recording_gib"]')
+                capacity.fill("40")
+                page.locator("#save").click()
+                expect(page.locator("#save-text")).to_contain_text("保存結果は未確認")
+                expect(capacity).to_have_value("40")
+                expect(page.locator("#save")).to_be_enabled()
+                expect(page.locator("#discard")).to_be_enabled()
             finally:
                 browser.close()
     finally:

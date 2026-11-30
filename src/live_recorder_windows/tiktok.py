@@ -12,18 +12,25 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
+from uuid import uuid4
 
 import httpx
 import sqlalchemy as sa
 
 from .capture import (
-    Broadcast, Comment, ensure_broadcast, live_recheck_decision, recheck_stop_log_level, same_tiktok_live,
+    Broadcast,
+    Comment,
+    compare_tiktok_live,
+    ensure_broadcast,
+    live_recheck_decision,
+    recheck_stop_log_level,
+    same_tiktok_live,
     stored_broadcast,
 )
 from .database import broadcasts, comments, sessions
 from .external import Budget, ExternalHeld
 from .logs import redact_diagnostic
-from .retry_budget import budget_owner_key, record_gap, reserve_attempt
+from .retry_budget import budget_owner_key, get_budget, record_backoff, record_gap, reserve_attempt
 
 logger = logging.getLogger("live_recorder_windows")
 
@@ -282,7 +289,7 @@ def _comment_from_event(event: Any) -> Comment:
     common = getattr(event, "common", None)
     user = getattr(event, "user", None)
     raw_msg_id = getattr(common, "msg_id", None) if common is not None else None
-    msg_id = str(raw_msg_id) if raw_msg_id not in (None, "", 0, "0") else f"tt_{time.time_ns()}"
+    msg_id = str(raw_msg_id) if raw_msg_id not in (None, "", 0, "0") else f"tt_{uuid4().hex}"
     posted_at = _parse_tiktok_timestamp(getattr(common, "create_time", None) if common is not None else None)
     uid = (
         getattr(user, "display_id", None)
@@ -488,13 +495,40 @@ def collect_tiktok_comments(
         observed_stream = observed_room = None
         pending: list[Comment] = []
         batch_size = max(1, int(settings["comments"]["collection"]["queue_batch_size"]))
+        queue_limit = max(batch_size, MAX_PRE_VERIFY_BUFFER)
+        save_failures = 0
+        save_after = 0.0
 
-        def _flush() -> None:
+        def _queue(items: list[Comment]) -> None:
+            count = min(len(items), queue_limit - len(pending))
+            pending.extend(items[:count])
+            if count < len(items):
+                stats["dropped"] += len(items) - count
+                stats["state"] = "partial"
+                stats["reason"] = "comment_queue_overflow"
+
+        def _flush(*, final: bool = False) -> None:
+            nonlocal save_failures, save_after
+            if not final and time.monotonic() < save_after:
+                return
             # queue_batch_size は1回の保存上限。件数に達するまで画面とDBへ出さない待ちにはしない。
             while pending:
                 batch = pending[:batch_size]
-                save(batch)
+                try:
+                    save(batch)
+                except (OSError, sa.exc.SQLAlchemyError):
+                    save_failures += 1
+                    if final or save_failures >= 3:
+                        stats["dropped"] += len(pending)
+                        pending.clear()
+                        stats["state"] = "partial"
+                        stats["reason"] = "comment_save_failed"
+                    else:
+                        save_after = time.monotonic() + 0.2 * (2 ** save_failures)
+                    return
                 del pending[:len(batch)]
+                save_failures = 0
+                save_after = 0.0
 
         def _still_matches() -> bool:
             expected = current_identity() if current_identity is not None else broadcast
@@ -515,14 +549,14 @@ def collect_tiktok_comments(
             nonlocal observed_stream, observed_room
             info = getattr(client, "room_info", None) or {}
             observed_stream = _clean_id(info.get("stream_id_str") or info.get("stream_id") or info.get("streamId"))
-            observed_room = _clean_id(getattr(client, "room_id", None) or info.get("id_str"))
+            observed_room = _clean_id(info.get("id_str") or info.get("id") or info.get("roomId") or info.get("room_id"))
             expected = current_identity() if current_identity is not None else broadcast
             buf.expected_stream_id = expected.stream_id
             buf.expected_room_id = expected.room_id or expected_room_id
             if buf.verify(observed_stream, observed_room):
                 flushed = buf.flush_verified()
                 if flushed:
-                    pending.extend(flushed)
+                    _queue(flushed)
                     _flush()
                 # 戻れた時点では確定しない。直後に届くコメントと切断前の境界を照合してから分ける。
                 if stats.get("pending_drop"):
@@ -552,7 +586,7 @@ def collect_tiktok_comments(
             stats["received"] += 1
             ready = buf.push(item)
             if ready:
-                pending.extend(ready)
+                _queue(ready)
                 _flush()
 
         @client.on(DisconnectEvent)
@@ -611,7 +645,7 @@ def collect_tiktok_comments(
                 except Exception:
                     pass
             stats["dropped"] += buf.dropped
-            _flush()
+            _flush(final=True)
             if stats.get("boundary_due"):
                 _settle_boundary()
         return not mismatch
@@ -628,28 +662,42 @@ def collect_tiktok_comments(
         if broadcast_id is None and engine is not None and session_id:
             with engine.connect() as connection:
                 broadcast_id = connection.scalar(sa.select(sessions.c.broadcast_id).where(sessions.c.id == session_id))
-        if engine is not None and session_id and mode and broadcast_id:
-            allowed, _, denied = reserve_attempt(
-                engine, owner_key=budget_owner_key(mode, broadcast_id, session_id, "comment"),
-                job_kind="comment", max_attempts=max_reconnects,
-            )
-            if not allowed:
+        owner_key = budget_owner_key(mode, broadcast_id, session_id, "comment") if engine is not None and session_id and mode and broadcast_id else None
+        if owner_key:
+            info = get_budget(engine, owner_key)
+            if info and info["next_allowed_at"]:
+                remaining = (datetime.fromisoformat(info["next_allowed_at"]) - datetime.now(UTC)).total_seconds()
+                if remaining > 0:
+                    stop.wait(min(remaining, max(0.0, deadline - time.monotonic())))
+                    continue
+            if info and (info["suppression_reason"] or (info["initial_used"] and info["consumed"] >= info["max_attempts"])):
+                _, _, denied = reserve_attempt(engine, owner_key=owner_key, job_kind="comment", max_attempts=max_reconnects)
                 stats["reason"] = denied or "comment_budget"
-                if stats["state"] == "complete":
-                    stats["state"] = "partial"
                 break
         try:
             budget.reserve(EULER_SIGN_SCOPE, maximum=EULER_CONSERVATIVE_LIMIT, seconds=EULER_WINDOW_SECONDS, expires=expires)
         except ExternalHeld as exc:
-            stats["reason"] = str(exc)
-            if stats["state"] == "complete":
-                stats["state"] = "partial"
+            stats["reason"] = redact_diagnostic(str(exc))
+            remaining = min(deadline - time.monotonic(), expires - time.time())
+            if remaining <= 0:
+                break
+            stop.wait(min(max(0.1, delay), remaining))
+            delay = min(max_delay, max(0.1, delay * 2))
+            continue
+        if owner_key:
+            allowed, _, denied = reserve_attempt(engine, owner_key=owner_key, job_kind="comment", max_attempts=max_reconnects)
+            if not allowed:
+                stats["reason"] = denied or "comment_budget"
+                break
+        if stop.is_set() or time.monotonic() >= deadline or time.time() >= expires:
             break
         try:
             should_retry = asyncio.run(_run_once())
         except Exception as exc:
             stats.pop("disconnected", None)
-            stats["reason"] = str(exc)[:200]
+            stats["reason"] = redact_diagnostic(str(exc))[:200]
+            if type(exc).__name__ == "SignatureRateLimitError" or getattr(getattr(exc, "response", None), "status_code", None) == 429:
+                budget.cooldown(EULER_SIGN_SCOPE, time.time() + EULER_WINDOW_SECONDS)
             terminal = _terminal_reason(exc)
             # 終了通知は配信の完了。接続失敗・制限は警告のまま残す。
             log = logger.info if terminal == "broadcast_ended" else logger.warning
@@ -670,19 +718,17 @@ def collect_tiktok_comments(
             else:
                 # 終了通知の1回だけではセッションを止めない。監視の終了猶予が録画を続ける。
                 should_retry = True
-            if terminal != "broadcast_ended" and engine is not None and session_id:
-                stats.pop("pending_drop", None)
-                record_gap(
-                    engine, session_id=session_id, job_kind="comment", gap_kind="confirmed",
-                    reason=f"tiktok_comment:{type(exc).__name__}"[:200],
-                    started_at=datetime.now(UTC).isoformat(),
-                )
+            if terminal is None:
+                stats["pending_drop"] = True
+                stats.setdefault("drop_at", datetime.now(UTC).isoformat())
         if stop.is_set() or time.monotonic() >= deadline or not should_retry:
             break
         if attempts >= max_reconnects:
             break
         attempts += 1
         stats["reconnects"] = attempts
+        if owner_key:
+            record_backoff(engine, owner_key=owner_key, delay_seconds=delay)
         stop.wait(min(delay, max(0.0, deadline - time.monotonic())))
         delay = min(max_delay, delay * 2.0)
     # 停止・期限・配信終了で戻らなかった切断は、収集中の確定欠損にしない。
@@ -763,11 +809,15 @@ def record_tiktok_live(
             nonlocal verified
             try:
                 again = probe_room(http, budget, account, settings, expires=expires, stop=stop)
-                same = same_tiktok_live(
+                same = compare_tiktok_live(
                     verified.stream_id, verified.room_id, again.stream_id, again.room_id,
                 )
-                if again.state == "RESTRICTED" and hasattr(stop, "stop_session"):
-                    stop.stop_session("restricted")
+                if again.state == "RESTRICTED":
+                    if not getattr(stop, "end_reason", None):
+                        stop.end_reason = "restricted"
+                    stop.set()
+                if again.state == "LIVE" and same is None:
+                    return None
                 decision = live_recheck_decision(again.state, same)
                 if decision is False:
                     logger.log(

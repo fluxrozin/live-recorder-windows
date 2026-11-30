@@ -1,5 +1,6 @@
 """書込専用の秘密保存（ルート .env）。値は返さず、設定済み／未設定だけを公開する。"""
 
+import ctypes
 import os
 import re
 import subprocess
@@ -39,7 +40,8 @@ class Secrets:
 
     def __init__(self, root: Path):
         self.path = checked_local_path(root / ".env")
-        self.stored = _parse(self.path.read_text(encoding="utf-8")) if self.path.is_file() else {}
+        self.reload()
+        self.stored = self._saved.copy()
 
     def get(self, name: str) -> str | None:
         return os.environ.get(name) or self.stored.get(name) or None
@@ -48,10 +50,10 @@ class Secrets:
         """unset / stored / environment のいずれか（値は返さない）。"""
         if os.environ.get(name):
             return "environment"
-        return "stored" if self.stored.get(name) else "unset"
+        return "stored" if self._saved.get(name) else "unset"
 
     def reload(self) -> None:
-        self.stored = _parse(self.path.read_text(encoding="utf-8")) if self.path.is_file() else {}
+        self._saved = _parse(self.path.read_text(encoding="utf-8")) if self.path.is_file() else {}
 
     def write(self, name: str, value: str | None) -> None:
         """value=None で削除。ルート .env を共通ロック下で原子的に更新し、未知行を保持する。"""
@@ -70,19 +72,32 @@ class Secrets:
             temporary = Path(tmp_name)
             try:
                 with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
+                    _owner_only(temporary)
                     stream.write("\n".join(kept) + ("\n" if kept else ""))
                     stream.flush()
                     os.fsync(stream.fileno())
-                _owner_only(temporary)
                 os.replace(temporary, self.path)
-                self.stored = _parse(self.path.read_text(encoding="utf-8"))
+                self._saved = _parse(self.path.read_text(encoding="utf-8"))
             except BaseException:
                 temporary.unlink(missing_ok=True)
                 raise
 
 
 def _owner_only(path: Path) -> None:
-    user = os.environ.get("USERNAME")
-    if not user:
-        raise ValueError("現在のWindowsユーザーを確認できません")
-    subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:F"], check=True, capture_output=True, timeout=10)
+    buffer = ctypes.create_unicode_buffer(32768)
+    size = ctypes.windll.kernel32.GetSystemDirectoryW(buffer, len(buffer))
+    if not 0 < size < len(buffer):
+        raise ValueError("Windowsシステムディレクトリを確認できません")
+    system = Path(buffer.value)
+    result = subprocess.run(
+        [str(system / "whoami.exe"), "/user", "/fo", "csv", "/nh"],
+        check=True, capture_output=True, timeout=10,
+    )
+    match = re.search(rb'"(S-1-[0-9]+(?:-[0-9]+)+)"', result.stdout)
+    if not match:
+        raise ValueError("現在のWindowsユーザーSIDを確認できません")
+    sid = match[1].decode("ascii")
+    subprocess.run(
+        [str(system / "icacls.exe"), str(path), "/inheritance:r", "/grant:r", f"*{sid}:F"],
+        check=True, capture_output=True, timeout=10,
+    )

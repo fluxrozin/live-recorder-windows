@@ -217,7 +217,10 @@ def test_streamlink_child_enforces_plugin_movie_and_quality(monkeypatch):
     copied.seek(0)
     copied.truncate(0)
     with patch.object(streamlink_child.Streamlink, "resolve_url", return_value=("tiktok", _TikTokOk, live)):
-        streamlink_child.copy_tiktok(live, "best", 5)
+        with pytest.raises(ValueError, match="identity unavailable or mismatched"):
+            streamlink_child.copy_tiktok(live, "best", 5, "99")
+        assert copied.getvalue() == b""
+        streamlink_child.copy_tiktok(live, "best", 5, "42")
     assert copied.getvalue() == b"segment-bytes"
 
 
@@ -782,6 +785,9 @@ def test_capture_capacity_and_broadcast_update_follow_the_identity_rules(tmp_pat
         settings["storage"]["max_recording_gib"] = 0
         check_capacity(engine, settings, tmp_path, 0)
         settings["storage"]["max_recording_gib"] = 0.000000001
+        video = tmp_path / "existing.mp4"
+        video.write_bytes(b"owned video")
+        volume, file_id = file_identity(video)
         with engine.begin() as connection:
             broadcast_id = connection.execute(broadcasts.insert().values(
                 platform="twitcasting", external_id="8", account="caster", title="",
@@ -792,7 +798,8 @@ def test_capture_capacity_and_broadcast_update_follow_the_identity_rules(tmp_pat
             ))
             connection.execute(segments.insert().values(
                 id="seg-cap", session_id="c" * 32, state="valid", segment_no=1,
-                temporary_path=str(tmp_path / "cap.part"), size_bytes=10**9,
+                temporary_path=str(tmp_path / "cap.part"), path=str(video), volume_id=str(volume), file_id=str(file_id),
+                size_bytes=video.stat().st_size,
                 srt_path=str(tmp_path / "missing-subtitle.srt"),
             ))
         with pytest.raises(ValueError, match="容量上限"):

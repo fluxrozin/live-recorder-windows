@@ -338,6 +338,7 @@ def test_recorder_skips_auto_start_and_recovers_an_open_session(tmp_path):
         settings["runtime"]["disable_scheduler"] = False
         recorder = Recorder(target, settings, engine, recording, Secrets(target.root), Events())
         sid = "c" * 32
+        streamer = create_streamer(engine, platform="tiktok", identifier="held", monitoring_enabled=True, recording_enabled=True)
         with engine.begin() as conn:
             bid = int(conn.execute(broadcasts.insert().values(
                 platform="tiktok", external_id="stream:held", account="held", title="",
@@ -361,7 +362,7 @@ def test_recorder_skips_auto_start_and_recovers_an_open_session(tmp_path):
         recorder.active.clear()
         assert recorder.start_auto(Broadcast("twitcasting", "caster", "movie", "live"), 1) is None
         assert recorder.start_auto(Broadcast("fixture", "loop", "x", "live"), 1) is None
-        started = recorder.start_auto(broadcast, 1)
+        started = recorder.start_auto(broadcast, streamer["id"])
         assert started["state"] == "accepted"
         for _ in range(50):
             if started["session_id"] not in recorder.active:
@@ -519,11 +520,130 @@ def test_live_metrics_keep_activity_badges_in_place():
     assert "metrics" not in dashboard.split('data-region="sessions"', 1)[1].split(">", 1)[0]
     detail = (root / "recording_detail.html").read_text(encoding="utf-8")
     assert 'data-on="sessions history speech *"' in detail
-    assert 'data-on="sessions history speech metrics *"' in detail
+    assert 'data-on="sessions history speech metrics *"' not in detail
     assert "session_badges" not in (root / "_recording_detail_body.html").read_text(encoding="utf-8")
     assert 'data-live-comments="{{ s.id }}"' in (root / "_recording_status.html").read_text(encoding="utf-8")
     comments = (root / "comments.html").read_text(encoding="utf-8")
     assert 'data-on="comments sessions history *"' in comments
+
+
+def test_recovery_preserves_monitored_instant_mode_and_closes_unmonitored(tmp_path, monkeypatch):
+    target, settings, recording = _dedicated(tmp_path, 18186)
+    settings["runtime"]["disable_scheduler"] = False
+    engine = open_database(tmp_path / "resume-instant.sqlite3", 5000)
+    try:
+        recorder = Recorder(target, settings, engine, recording, Secrets(target.root), Events())
+        recorder.ready_media = True
+        registered = create_streamer(engine, platform="tiktok", identifier="watched", recording_enabled=False)
+        now = datetime.now(UTC).isoformat()
+        with engine.begin() as conn:
+            for account, streamer_id in (("watched", registered["id"]), ("unwatched", None)):
+                bid = conn.execute(broadcasts.insert().values(
+                    platform="tiktok", external_id=f"stream:{account}", account=account, streamer_id=streamer_id,
+                )).inserted_primary_key[0]
+                conn.execute(sessions.insert().values(id=account, broadcast_id=bid, mode="instant", started_at=now,
+                                                    recording_state="active", comment_state="active"))
+        assert recorder.recover_interrupted() == 2
+        with engine.connect() as conn:
+            modes = {row.id: row for row in conn.execute(sessions.select())}
+        assert modes["watched"].ended_at is None
+        assert modes["unwatched"].ended_at is not None and modes["unwatched"].ended_unconfirmed
+        resumed = []
+        monkeypatch.setattr(recorder, "_run_tiktok", lambda item, _url: resumed.append((item.id, item.mode)))
+        accepted = recorder.start_auto(
+            Broadcast("tiktok", "watched", "watched", "", id_kind="stream"), registered["id"], resume_instant=True,
+        )
+        assert accepted["session_id"] == "watched" and accepted["mode"] == "instant"
+        deadline = time.monotonic() + 2
+        while recorder.active and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert resumed == [("watched", "instant")] and not recorder.active
+        recorder.close_unmonitored_instant("tiktok", "watched")
+        with engine.connect() as conn:
+            closed = conn.execute(sessions.select().where(sessions.c.id == "watched")).one()
+            assert closed.ended_at is not None and closed.ended_unconfirmed
+    finally:
+        engine.dispose()
+
+
+def test_instant_retarget_holds_admission_until_active_id_is_updated(tmp_path, monkeypatch):
+    import threading
+
+    from live_recorder_windows.capture import run_capture
+
+    target, settings, recording = _dedicated(tmp_path, 18186)
+    engine = open_database(tmp_path / "instant-admission.sqlite3", 5000)
+    recorder = Recorder(target, settings, engine, recording, Secrets(target.root), Events())
+    stamp = datetime.now(UTC)
+    item = Active("request", "fixture", "loopback", "instant", stamp, threading.Event())
+    recorder.active[item.id] = item
+    attempted = threading.Event()
+    closed = threading.Event()
+    while_retargeting = []
+    still_open = []
+    worker = None
+
+    def converge():
+        attempted.set()
+        recorder.close_unmonitored_instant("fixture", "loopback")
+        closed.set()
+
+    def retarget(session_id):
+        nonlocal worker
+        worker = threading.Thread(target=converge)
+        worker.start()
+        assert attempted.wait(1)
+        while_retargeting.append(closed.wait(0.05))
+        recorder._retarget(item, session_id)
+
+    def empty_record(*_args, **_kwargs):
+        assert closed.wait(2)
+        with engine.connect() as conn:
+            still_open.append(conn.execute(sessions.select().where(sessions.c.id == "parked")).one().ended_at is None)
+        return None
+
+    try:
+        with engine.begin() as conn:
+            bid = conn.execute(broadcasts.insert().values(
+                platform="fixture", external_id="same", account="loopback",
+            )).inserted_primary_key[0]
+            conn.execute(sessions.insert().values(id="parked", broadcast_id=bid, mode="instant", started_at=stamp.isoformat(),
+                                                recording_state="held", comment_state="failed"))
+        monkeypatch.setattr("live_recorder_windows.capture.record", empty_record)
+        recorder._guard(item, lambda current, url: run_capture(
+            engine, settings, recording, Broadcast("fixture", "loopback", "same", ""),
+            url, "best", 5, lambda *_: "complete", current.stop, identifier=current.id, on_session_id=retarget,
+        ), "hls://127.0.0.1/unused.m3u8")
+        assert while_retargeting == [False] and still_open == [True]
+    finally:
+        if worker is not None:
+            worker.join(2)
+        engine.dispose()
+
+
+def test_manual_stop_is_durable_while_worker_is_still_reserved(tmp_path):
+    import threading
+
+    target, settings, recording = _dedicated(tmp_path, 18186)
+    engine = open_database(tmp_path / "manual-stop.sqlite3", 5000)
+    try:
+        recorder = Recorder(target, settings, engine, recording, Secrets(target.root), Events())
+        now = datetime.now(UTC)
+        item = Active("s", "tiktok", "close", "auto", now, threading.Event())
+        with engine.begin() as conn:
+            bid = conn.execute(broadcasts.insert().values(
+                platform="tiktok", external_id="stream:close", account="close", title="",
+            )).inserted_primary_key[0]
+            conn.execute(sessions.insert().values(id=item.id, broadcast_id=bid, started_at=now.isoformat(),
+                                                recording_state="active", comment_state="active", mode="auto"))
+        recorder.active[item.id] = item
+        assert recorder.stop(item.id)["state"] == "stopping"
+        assert recorder.active[item.id] is item
+        with engine.connect() as conn:
+            assert conn.execute(sessions.select()).one().manual_stop is True
+            assert conn.execute(broadcasts.select()).one().auto_suppressed_reason == "manual_stop"
+    finally:
+        engine.dispose()
 
 
 def test_open_sessions_close_and_the_metrics_ticker_stops(tmp_path):
@@ -602,9 +722,10 @@ def test_open_sessions_close_and_the_metrics_ticker_stops(tmp_path):
         engine.dispose()
 
 
-def test_retention_capacity_pressure_defers_comment_only_archives(tmp_path):
+def test_retention_capacity_pressure_defers_comment_only_archives(tmp_path, monkeypatch):
     import copy
 
+    from live_recorder_windows import maintenance
     from live_recorder_windows.files import session_work_lock
     from live_recorder_windows.maintenance import _capacity_pressure, _check_archive_media, record_deleted_archive
 
@@ -618,13 +739,13 @@ def test_retention_capacity_pressure_defers_comment_only_archives(tmp_path):
     settings["paths"]["recording_root"] = str(tmp_path)
     engine = open_database(tmp_path / "capacity.sqlite3", 5000)
     try:
-        assert _capacity_pressure(engine, settings) is True
+        assert _capacity_pressure(engine, settings) == ("free", tmp_path.stat().st_dev)
         loose = copy.deepcopy(settings)
         loose["storage"]["min_free_gib"] = 0
-        assert _capacity_pressure(engine, loose) is False
+        assert _capacity_pressure(engine, loose) == (None, None)
         missing = copy.deepcopy(loose)
         missing["paths"]["recording_root"] = str(tmp_path / "missing-root")
-        assert _capacity_pressure(engine, missing) is False
+        assert _capacity_pressure(engine, missing) == (None, None)
 
         record_retention_approval(control, True, 0, max_gib=0, min_gib=1_000_000)
         ended = (datetime.now(UTC) - timedelta(days=3)).isoformat()
@@ -648,12 +769,16 @@ def test_retention_capacity_pressure_defers_comment_only_archives(tmp_path):
                 volume_id=str(volume), file_id=str(file_id), size_bytes=mp4.stat().st_size,
                 srt_state="none", speech_state="none", ass_state="none",
             ))
+        with monkeypatch.context() as isolated:
+            isolated.setattr(maintenance, "_capacity_pressure", lambda *_: ("free", volume + 1))
+            result = run_retention_sweep(engine, control, settings, active_session_ids={active_id})
+            assert result["deleted"] == 0 and mp4.exists()
         result = run_retention_sweep(engine, control, settings, active_session_ids={active_id})
-        assert result["state"] == "completed" and result["deleted"] == 1 and result["deferred"] >= 2
+        assert result["state"] == "held" and result["deleted"] == 1 and result["deferred"] >= 2
         assert not mp4.exists()
 
         huge = tmp_path / "huge.mp4"
-        huge.write_bytes(b"huge")
+        huge.write_bytes(bytes(2 * 1024 * 1024))
         huge_volume, huge_file = file_identity(huge)
         huge_id = "1" * 32
         capped = copy.deepcopy(settings)
@@ -668,10 +793,10 @@ def test_retention_capacity_pressure_defers_comment_only_archives(tmp_path):
             conn.execute(segments.insert().values(
                 id=huge_id, session_id=huge_id, segment_no=1, state="valid",
                 temporary_path=str(tmp_path / "huge.part"), path=str(huge),
-                volume_id=str(huge_volume), file_id=str(huge_file), size_bytes=10**12,
+                volume_id=str(huge_volume), file_id=str(huge_file), size_bytes=huge.stat().st_size,
                 srt_state="none", speech_state="none", ass_state="none",
             ))
-        assert _capacity_pressure(engine, capped) is True
+        assert _capacity_pressure(engine, capped) == ("managed", None)
         again = run_retention_sweep(engine, control, capped, active_session_ids=set())
         assert again["deleted"] >= 1 and not huge.exists()
 
@@ -906,7 +1031,7 @@ def test_capture_stops_when_the_recording_budget_is_already_full(tmp_path):
 
     settings = copy.deepcopy(_settings())
     settings["storage"]["min_free_gib"] = 0
-    settings["storage"]["max_recording_gib"] = 1
+    settings["storage"]["max_recording_gib"] = 0.000001
     recordings = tmp_path / "recordings"
     recordings.mkdir()
     engine = open_database(tmp_path / "capture.sqlite3", 5000)
@@ -915,6 +1040,9 @@ def test_capture_stops_when_the_recording_budget_is_already_full(tmp_path):
         tight["storage"]["min_free_gib"] = 1_000_000
         with pytest.raises(ValueError, match="空き容量"):
             check_capacity(engine, tight, recordings, 0)
+        video = recordings / "budget.mp4"
+        video.write_bytes(bytes(2048))
+        volume, file_id = file_identity(video)
         with engine.begin() as conn:
             bid = int(conn.execute(broadcasts.insert().values(
                 platform="fixture", external_id="loop", account="loopback", title="",
@@ -925,8 +1053,8 @@ def test_capture_stops_when_the_recording_budget_is_already_full(tmp_path):
             ))
             conn.execute(segments.insert().values(
                 id="budget-full", session_id="9" * 32, segment_no=1, state="valid",
-                temporary_path=str(tmp_path / "budget.part"), path=str(tmp_path / "budget.mp4"),
-                size_bytes=3 * 1024**3, srt_state="none", speech_state="none", ass_state="none",
+                temporary_path=str(tmp_path / "budget.part"), path=str(video), volume_id=str(volume), file_id=str(file_id),
+                size_bytes=video.stat().st_size, srt_state="none", speech_state="none", ass_state="none",
             ))
         with pytest.raises(ValueError, match="書込済み映像データがありません"):
             run_capture(

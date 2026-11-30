@@ -208,6 +208,31 @@ def test_r04_streamer_dir_cross_platform_reserved_and_collision(tmp_path):
         engine.dispose()
 
 
+def test_retention_approval_stays_held_if_save_is_interrupted(tmp_path, monkeypatch):
+    from live_recorder_windows import recovery
+    from live_recorder_windows.maintenance import save_operating_config
+
+    root = tmp_path / "inst"
+    prepare_dedicated(Path.cwd(), root, 18105)
+    target = Target.resolve(root)
+    _, settings = target.load()
+    settings["storage"].update(auto_delete_enabled=True, max_recording_gib=50)
+    record_retention_approval(target.control, True, 0, max_gib=10, min_gib=settings["storage"]["min_free_gib"])
+    document = tomlkit.parse(target.config.read_text(encoding="utf-8"))
+    document["storage"]["auto_delete_enabled"] = True
+    document["storage"]["max_recording_gib"] = 50
+    content = tomlkit.dumps(document).encode("utf-8")
+
+    def fail(*_):
+        raise OSError("simulated interruption")
+
+    monkeypatch.setattr(recovery, "save_last_good", fail)
+    with pytest.raises(OSError):
+        save_operating_config(target, content, settings, retention_changed=True)
+    allowed, reason = check_retention_approval(target.control, settings)
+    assert not allowed and "中断" in reason
+
+
 def test_r05_r06_r07_r08_r09_web_contracts_retention_restore_and_tz_dates(tmp_path):
     root = tmp_path.resolve() / "inst"
     prepare_dedicated(Path.cwd(), root, 18105)
@@ -278,6 +303,17 @@ def test_r05_r06_r07_r08_r09_web_contracts_retention_restore_and_tz_dates(tmp_pa
         shortened["storage"] = {**service.settings["storage"], "archive_retention_days": 7}
         assert check_retention_approval(target.control, shortened)[0] is False
 
+        revision = r_conf.json()["revision"]
+        for limit in (10, 50):
+            updated = client.put("/api/v1/settings", headers=headers, json={
+                "revision": revision, "values": {"storage.max_recording_gib": limit},
+                "confirm_retention_expansion": True,
+            })
+            assert updated.status_code == 200
+            revision = updated.json()["revision"]
+        tightened = {**service.settings, "storage": {**service.settings["storage"], "max_recording_gib": 20}}
+        assert check_retention_approval(target.control, tightened)[0] is False
+
         # R-09: Timezone-aware date filters & invalid date rejection (Asia/Tokyo = UTC+9).
         assert client.get("/recordings?date_from=2026-02-31").status_code == 422
         assert client.get("/recordings?date_from=2026-11-28&date_to=2026-11-27").status_code == 422
@@ -312,7 +348,7 @@ def test_r05_r06_r07_r08_r09_web_contracts_retention_restore_and_tz_dates(tmp_pa
         assert jst_sid not in client.get("/recordings?date_from=2026-11-26&date_to=2026-11-26").text
 
         # R-07: Automatic retention sweep deletes expired archive (40d > 30d) and leaves recent one.
-        record_retention_approval(target.control, True, 30)
+        record_retention_approval(target.control, True, 30, max_gib=50, min_gib=service.settings["storage"]["min_free_gib"])
         sweep = run_retention_sweep(engine, target.control, service.settings, active_session_ids=set())
         assert sweep["deleted"] == 1 and not old_mp4.exists()
 
@@ -1081,7 +1117,7 @@ def test_rv2_06_twitcasting_anon_ws_url_budget_and_collect_retry(tmp_path):
                 movie, _save_and_stop, started_dt, time.monotonic() + 10.0, stop_ev,
                 engine=engine, session_id=sid,
             )
-        assert st == "partial" and len(saved) == 1
+        assert st == "complete" and len(saved) == 1
         with engine.connect() as conn:
             cursor = conn.scalar(sa.select(sessions.c.comment_cursor).where(sessions.c.id == sid))
         assert cursor == "501"

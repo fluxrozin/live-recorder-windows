@@ -10,7 +10,6 @@ import logging
 import math
 import os
 import re
-import tempfile
 import threading
 import time
 from datetime import UTC, date, datetime, timedelta
@@ -204,7 +203,7 @@ class Web:
             slow=s["web"]["refresh_slow_ms"], metrics=METRICS_INTERVAL_MS,
             reconnect=s["web"]["sse"]["reconnect_interval_ms"], timeout=s["web"]["sse"]["heartbeat_timeout_seconds"],
             rec_count=sum(row["recording"] for row in self.recorder.active_rows()), observed=self.dt(datetime.now(UTC), "%H:%M:%S"), port=s["server"]["web_port"],
-            app_version=__version__,
+            app_version=__version__, timezone=s["web"]["display_timezone"],
             **extra,
         )
 
@@ -256,6 +255,7 @@ class Web:
             "scheduler_disabled": self.settings["runtime"]["disable_scheduler"],
             "twitcasting": all(service.secrets.get(names[k]) for k in ("twitcasting_client_id_env", "twitcasting_client_secret_env")),
             "interrupted": service.interrupted,
+            "retention": service.last_retention,
             "monitor": service.monitor.diagnostics(),
             "models": service.models.list_models(),
             "speech_device": self.settings["subtitles"]["speech"]["speech_device"],
@@ -486,11 +486,26 @@ class Web:
     async def partial_recordings(self, request: Request):
         return self.render("_rec_table.html", **self._recordings_model(request))
 
+    @staticmethod
+    def _recording_folders(detail: dict) -> None:
+        from .files import file_identity
+
+        for part in detail["segments"]:
+            if part["state"] != "valid" or not part.get("path"):
+                continue
+            try:
+                path = checked_local_path(Path(part["path"]))
+                if file_identity(path) == (int(part["volume_id"]), int(part["file_id"])):
+                    part["folder_for_display"] = str(path.parent)
+            except (OSError, TypeError, ValueError):
+                continue
+
     async def recording_detail(self, session_id: str, request: Request):
         detail = self.recorder.detail(session_id) if SESSION_ID.fullmatch(session_id) else None
         if detail is None:
             return self.error_page(404, "対象のセッションが見つかりません")
         detail["archive"] = await asyncio.to_thread(maint_svc.archive_delete_status, self.service.target.control, detail)
+        await asyncio.to_thread(self._recording_folders, detail)
         history_filters = self._history_filters(request) if "page" in request.query_params else None
         return self.render(
             "recording_detail.html", **self.frame("film", "録画セッション"),
@@ -510,6 +525,7 @@ class Web:
         detail["archive"] = await asyncio.to_thread(maint_svc.archive_delete_status, self.service.target.control, detail)
         if request.query_params.get("part") == "status":
             return self.render("_recording_status.html", s=detail)
+        await asyncio.to_thread(self._recording_folders, detail)
         return self.render("_recording_detail_body.html", s=detail)
 
     # ------------------------------------------------------------ コメント
@@ -802,7 +818,7 @@ class Web:
         with self._config_lock:
             return self._atomic_update_toml_locked(updater)
 
-    def _atomic_update_toml_locked(self, updater) -> dict:
+    def _atomic_update_toml_locked(self, updater, *, retention_changed: bool = False) -> dict:
         target = self.service.target
         raw = target.config.read_bytes()
         current = hashlib.sha256(raw).hexdigest()
@@ -816,17 +832,11 @@ class Web:
         validate(merged, defaults)
         target.directories(merged)
         content = tomlkit.dumps(document).encode("utf-8")
-        handle, tmp_name = tempfile.mkstemp(dir=target.config.parent, prefix=".config-pending-")
         try:
-            with os.fdopen(handle, "wb") as stream:
-                stream.write(content)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(tmp_name, target.config)
-        except BaseException:
-            Path(tmp_name).unlink(missing_ok=True)
-            raise
-        self.service.config_generation = hashlib.sha256(content).hexdigest()
+            maint_svc.save_operating_config(target, content, merged, retention_changed=retention_changed)
+        finally:
+            if target.config.read_bytes() == content:
+                self.service.config_generation = hashlib.sha256(content).hexdigest()
         return merged
 
     async def api_save_settings(self, request: Request):
@@ -843,6 +853,14 @@ class Web:
         unknown = [key for key in values if key not in meta.KEYS]
         if unknown:
             raise Rejected(422, "編集できない設定キーが含まれています", fields={key: "編集できません" for key in unknown})
+        return await asyncio.to_thread(self._save_settings, revision, values, confirm_expansion)
+
+    def _save_settings(self, revision, values, confirm_expansion):
+        with self.service.retention_lock, self._config_lock:
+            return self._save_settings_locked(revision, values, confirm_expansion)
+
+    def _save_settings_locked(self, revision, values, confirm_expansion):
+        retention_changed = bool(maint_svc.RETENTION_KEYS.intersection(values))
         errors: dict[str, str] = {}
         expanding = False
 
@@ -867,14 +885,15 @@ class Web:
                 old_max=before["storage"]["max_recording_gib"], new_max=after["storage"]["max_recording_gib"],
                 old_min=before["storage"]["min_free_gib"], new_min=after["storage"]["min_free_gib"],
             )
-            if expanding and not confirm_expansion:
+            approved, _ = maint_svc.check_retention_approval(self.service.target.control, before) if retention_changed else (True, "")
+            if (expanding or (after["storage"]["auto_delete_enabled"] and not approved)) and not confirm_expansion:
                 raise Rejected(409, "自動削除の対象が広がるため明示確認が必要です",
                                fields={"confirm_retention_expansion": "保存期限または容量条件を確認してください"})
             if "paths.recording_root" in values:
                 checked_local_path(configured_path(after["paths"]["recording_root"]))
 
         try:
-            merged = self._atomic_update_toml(_apply)
+            merged = self._atomic_update_toml_locked(_apply, retention_changed=retention_changed)
         except Rejected:
             raise
         except ValueError as exc:
@@ -889,14 +908,6 @@ class Web:
             self.service.reconciler.recording_root = new_root
             self.service.recording_ready = self.service.target.media_ready(self.service.settings, new_root)
             self.recorder.ready_media = self.service.recording_ready
-        if expanding or "storage.auto_delete_enabled" in values or "storage.archive_retention_days" in values:
-            maint_svc.record_retention_approval(
-                self.service.target.control,
-                merged["storage"]["auto_delete_enabled"],
-                merged["storage"]["archive_retention_days"],
-                max_gib=float(merged["storage"]["max_recording_gib"]),
-                min_gib=float(merged["storage"]["min_free_gib"]),
-            )
         if "logging.log_level" in values:
             logging.getLogger("live_recorder_windows").setLevel(getattr(logging, self.service.settings["logging"]["log_level"], logging.INFO))
         logger.info("settings saved keys=%s", sorted(values))
@@ -968,27 +979,40 @@ class Web:
         allowed = {"display_name", "monitoring_enabled", "recording_enabled"}
         if not body or not set(body).issubset(allowed):
             raise Rejected(422, "更新できる項目のみ指定してください")
+        def update():
+            with self.recorder.lock:
+                row, stop_auto = streamer_svc.update_streamer(
+                    self.service.engine, streamer_id,
+                    display_name=body.get("display_name"),
+                    monitoring_enabled=body.get("monitoring_enabled"),
+                    recording_enabled=body.get("recording_enabled"),
+                )
+                if stop_auto:
+                    self.recorder.stop_auto_for_streamer(row["platform"], row["normalized_id"])
+                if not row["monitoring_enabled"]:
+                    self.recorder.close_unmonitored_instant(row["platform"], row["normalized_id"])
+                return row
+
         try:
-            updated, stop_auto = streamer_svc.update_streamer(
-                self.service.engine, streamer_id,
-                display_name=body.get("display_name"),
-                monitoring_enabled=body.get("monitoring_enabled"),
-                recording_enabled=body.get("recording_enabled"),
-            )
+            updated = await asyncio.to_thread(update)
         except StreamerError as exc:
             raise Rejected(exc.status, exc.message, fields=exc.fields) from None
-        if stop_auto:
-            self.recorder.stop_auto_for_streamer(updated["platform"], updated["normalized_id"])
         logger.info("streamer updated id=%s monitoring=%s recording=%s", streamer_id, updated["monitoring_enabled"], updated["recording_enabled"])
         self.service.events.notify("streamers", "dashboard")
         return updated
 
     async def api_streamer_delete(self, streamer_id: int, request: Request):
+        def archive():
+            with self.recorder.lock:
+                archived, revision = streamer_svc.archive_streamer(self.service.engine, streamer_id)
+                self.recorder.stop_auto_for_streamer(archived["platform"], archived["normalized_id"])
+                self.recorder.close_unmonitored_instant(archived["platform"], archived["normalized_id"])
+                return revision
+
         try:
-            archived, revision = streamer_svc.archive_streamer(self.service.engine, streamer_id)
+            revision = await asyncio.to_thread(archive)
         except StreamerError as exc:
             raise Rejected(exc.status, exc.message) from None
-        self.recorder.stop_auto_for_streamer(archived["platform"], archived["normalized_id"])
         logger.info("streamer archived id=%s", streamer_id)
         self.service.events.notify("streamers", "dashboard")
         return {"id": streamer_id, "archived": True, "order_revision": revision}
@@ -1051,10 +1075,15 @@ class Web:
             raise Rejected(404, "対象の区間が見つかりません")
         body = await self.read_json(request) if request.headers.get("content-length", "0") != "0" else {}
         offset = body.get("sync_offset_ms")
-        if offset is not None and (type(offset) is not int or not -600_000 <= offset <= 600_000):
+        expected = body.get("expected_sync_offset_ms")
+        if any(value is not None and (type(value) is not int or not -600_000 <= value <= 600_000)
+               for value in (offset, expected)):
             raise Rejected(422, "時刻補正は -600000〜600000 ms の整数で指定してください")
         try:
-            return await asyncio.to_thread(self.service.subtitles.regenerate_comment_srt, segment_id, sync_offset_ms=offset)
+            return await asyncio.to_thread(
+                self.service.subtitles.regenerate_comment_srt, segment_id,
+                sync_offset_ms=offset, expected_sync_offset_ms=expected,
+            )
         except ValueError as exc:
             raise Rejected(404, str(exc)) from None
         except RuntimeError as exc:

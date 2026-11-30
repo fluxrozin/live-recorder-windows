@@ -6,8 +6,8 @@ from alembic.config import Config
 
 from .files import checked_local_path
 
-SCHEMA_REVISION = "0004"
-KNOWN_PRIOR_REVISIONS = {"0001", "0002", "0003"}
+SCHEMA_REVISION = "0005"
+KNOWN_PRIOR_REVISIONS = {"0001", "0002", "0003", "0004"}
 
 metadata = sa.MetaData()
 
@@ -85,6 +85,9 @@ sessions = sa.Table(
     sa.Column("comment_end_reason", sa.String),
     sa.Column("recording_reconnects", sa.Integer, nullable=False, server_default="0"),
     sa.Column("converged_at", sa.String),
+    sa.Column("naming_directory", sa.String),
+    sa.Column("naming_stem", sa.String),
+    sa.Column("filename_disambiguator", sa.String),
 )
 
 segments = sa.Table(
@@ -101,12 +104,15 @@ segments = sa.Table(
     sa.Column("started_at", sa.String),
     sa.Column("sync_method", sa.String),
     sa.Column("size_bytes", sa.Integer),
+    sa.Column("raw_volume_id", sa.String),
+    sa.Column("raw_file_id", sa.String),
     sa.Column("raw_retained", sa.Boolean, nullable=False, server_default=sa.true()),
     sa.Column("srt_state", sa.String),
     sa.Column("srt_path", sa.String, unique=True),
     sa.Column("srt_volume_id", sa.String),
     sa.Column("srt_file_id", sa.String),
     sa.Column("segment_no", sa.Integer, nullable=False, server_default="1"),
+    sa.Index("uq_segments_session_no", "session_id", "segment_no", unique=True),
     sa.Column("attempt_id", sa.String),
     sa.Column("wall_started_at", sa.String),
     sa.Column("wall_ended_at", sa.String),

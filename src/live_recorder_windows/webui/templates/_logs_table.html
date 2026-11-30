@@ -28,7 +28,9 @@
             <details data-log-entry="{{ e.position }}">
               <summary>{{ e.summary }}</summary>
               <div class="sub">{{ e.timestamp }} · {{ e.level }} · {{ e.source }} · {{ e.file }}</div>
-              <div class="log-msg">{{ e.message }}</div>
+              <div class="log-msg" id="log-{{ loop.index }}-message">{{ e.message }}</div>
+              <button type="button" class="btn btn-sm" data-copy-target="log-{{ loop.index }}-message"
+                data-focus-key="copy-{{ e.position }}">ログ詳細をコピー</button>
             </details>
           </td>
         </tr>

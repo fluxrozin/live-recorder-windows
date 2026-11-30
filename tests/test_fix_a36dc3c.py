@@ -74,6 +74,7 @@ def test_redact_masks_bearer_and_the_log_file(tmp_path: Path):
 
 
 def test_retention_expansion_includes_capacity():
+    assert is_retention_expansion(False, 0, True, 0, old_max=0, new_max=0, old_min=0, new_min=0) is True
     assert is_retention_expansion(True, 30, True, 30, old_max=10, new_max=5) is True
     assert is_retention_expansion(True, 30, True, 30, old_max=5, new_max=10) is False
     assert is_retention_expansion(False, 0, True, 0, old_max=10, new_max=10) is True

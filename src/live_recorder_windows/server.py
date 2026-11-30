@@ -4,7 +4,6 @@ import logging
 import os
 import re
 import secrets
-import shutil
 import threading
 import time
 from datetime import UTC, datetime
@@ -89,6 +88,7 @@ class Service:
         self.instance_id = str(uuid4())
         self.stopping = False
         self._stop_lock = threading.Lock()
+        self.retention_lock = threading.Lock()
         self._workers_stopped = False
         self.started = time.monotonic()
         self.last_heartbeat = self.started
@@ -96,7 +96,9 @@ class Service:
         self.secrets = Secrets(target.root)
         self.events = Events()
         self.models = ModelManager(self.data_dir, settings, self.secrets, self.events, allow_download=self.allow_external)
-        self.subtitles = SubtitlePipeline(engine, settings, self.models, self.events, archive_control=target.control)
+        self.subtitles = SubtitlePipeline(
+            engine, settings, self.models, self.events, archive_control=target.control, work_dir=self.state_dir,
+        )
         self.models.on_ready = lambda _name: self.subtitles.release_environment_blocked()
         self.config_generation = hashlib.sha256(target.config.read_bytes()).hexdigest()
         self._tiktok_http = None
@@ -157,16 +159,14 @@ class Service:
         interval = max(1, int(self.settings["maintenance"]["disk_check_interval_seconds"]))
         while not self._maint_stop.wait(interval):
             try:
-                rec_dir = self.recorder.recording
-                if rec_dir.is_dir():
-                    free_gib = shutil.disk_usage(rec_dir).free / (1024**3)
-                    min_gib = float(self.settings["storage"]["min_free_gib"])
-                    if free_gib < min_gib:
-                        logger.warning("disk free below min_free_gib free=%.2f min=%.2f", free_gib, min_gib)
-                self.last_retention = run_retention_sweep(
-                    self.engine, self.target.control, self.settings,
-                    active_session_ids=set(self.recorder.active),
-                )
+                with self.retention_lock:
+                    previous = self.last_retention
+                    self.last_retention = run_retention_sweep(
+                        self.engine, self.target.control, self.settings,
+                        active_session_ids=set(self.recorder.active),
+                    )
+                if self.last_retention.get("state") == "held" and self.last_retention != previous:
+                    self.events.notify("dashboard", "system")
                 if self.last_retention.get("deleted", 0) or self.last_retention.get("deferred", 0):
                     self.events.notify("history", "dashboard", "speech", "system")
             except Exception as exc:

@@ -53,7 +53,7 @@
               <div class="streamer-setting">
                 <span class="muted">監視</span>
                 <label class="toggle">
-                  <input type="checkbox" data-toggle-mon="{{ r.id }}"{{ ' checked' if r.monitoring_enabled }} aria-label="{{ r.display_name }} の監視">
+                  <input type="checkbox" role="switch" data-toggle-mon="{{ r.id }}"{{ ' checked' if r.monitoring_enabled }} aria-label="{{ r.display_name }} の監視">
                   <span class="track" aria-hidden="true"></span>
                   <span>{{ "ON" if r.monitoring_enabled else "OFF" }}</span>
                 </label>
@@ -61,7 +61,7 @@
               <div class="streamer-setting">
                 <span class="muted">自動録画</span>
                 <label class="toggle">
-                  <input type="checkbox" data-toggle-rec="{{ r.id }}"{{ ' checked' if r.recording_enabled }}{{ ' disabled' if not r.monitoring_enabled }} aria-label="{{ r.display_name }} の自動録画（コメント収集含む）">
+                  <input type="checkbox" role="switch" data-toggle-rec="{{ r.id }}"{{ ' checked' if r.recording_enabled }}{{ ' disabled' if not r.monitoring_enabled }} aria-label="{{ r.display_name }} の自動録画（コメント収集含む）">
                   <span class="track" aria-hidden="true"></span>
                   <span>{{ "ON" if r.recording_enabled else "OFF" }}</span>
                 </label>
@@ -71,6 +71,7 @@
           <td class="right nowrap">
             <span class="actions actions-end">
               <button type="button" class="btn btn-sm" data-check-streamer="{{ r.id }}"{{ ' disabled' if not r.monitoring_enabled }} aria-label="{{ r.display_name }} の配信状態を確認">確認</button>
+            <span class="field-error" data-action-notice="check:{{ r.id }}" role="status" hidden></span>
               <button type="button" class="btn btn-sm" data-edit-streamer="{{ r.id }}" aria-label="{{ r.display_name }} を編集">編集</button>
               <button type="button" class="btn btn-sm btn-danger" data-del-streamer="{{ r.id }}" data-del-name="{{ r.display_name }}" aria-label="{{ r.display_name }} を削除">削除</button>
             </span>

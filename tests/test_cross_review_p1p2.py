@@ -70,6 +70,10 @@ def test_tiktok_storage_id_stays_the_same_live(tmp_path):
         assert recorder.open_session_id("tiktok", "maid_live", "stream:156") == "c" * 32
         assert recorder.open_session_id("tiktok", "maid_live", "7713") == "c" * 32
         assert recorder.open_session_id("tiktok", "maid_live", "999") is None
+        assert recorder.open_session_id("tiktok", "maid_live", room_only) == "c" * 32
+        assert recorder.open_session_id(
+            "tiktok", "maid_live", Broadcast("tiktok", "maid_live", "7713", "", room_id="9876", id_kind="stream"),
+        ) is None
 
         stopped: list[str] = []
 
@@ -471,8 +475,10 @@ def test_secret_write_reloads_and_refuses_environment_override(tmp_path, monkeyp
     secrets = Secrets(root)
     secrets.write("LIVE_RECORDER_SIGN_API_KEY", "stored-value")
     assert secrets.state("LIVE_RECORDER_SIGN_API_KEY") == "stored"
+    assert secrets.get("LIVE_RECORDER_SIGN_API_KEY") is None
     reloaded = Secrets(root)
     assert reloaded.state("LIVE_RECORDER_SIGN_API_KEY") == "stored"
+    assert reloaded.get("LIVE_RECORDER_SIGN_API_KEY") == "stored-value"
     monkeypatch.setenv("LIVE_RECORDER_SIGN_API_KEY", "from-env")
     with pytest.raises(SecretEnvironmentLocked):
         secrets.write("LIVE_RECORDER_SIGN_API_KEY", "other")
@@ -612,9 +618,13 @@ def test_anonymous_helper_stops_after_attempt_cap():
         raise RuntimeError("down")
 
     stop = threading.Event()
+    settings = {"comments": {"twitcasting": {"anonymous_ws_retry_seconds": 0.01}}, "recording": {"reconnect_max_attempts": 9}}
     run_anonymous_ws_helper(
-        None, "session", "movie", "wss://twitcasting.tv/socket",
-        {"comments": {"twitcasting": {"anonymous_ws_retry_seconds": 0.01}}, "recording": {"reconnect_max_attempts": 9}},
-        stop, connect_fn=connect, max_attempts=2,
+        None, "session", "movie", "wss://twitcasting.tv/socket", settings, stop, connect_fn=connect, max_attempts=2,
     )
-    assert calls == [1, 1]
+    assert calls == [1, 1, 1]
+    calls.clear()
+    run_anonymous_ws_helper(
+        None, "session", "movie", "wss://twitcasting.tv/socket", settings, stop, connect_fn=connect, max_attempts=0,
+    )
+    assert calls == [1]

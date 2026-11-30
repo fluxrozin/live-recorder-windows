@@ -30,6 +30,7 @@ DECIMAL_ID = re.compile(r"[1-9][0-9]{0,31}")
 SHARED_ANON_ID_RE = re.compile(r"c:tw\d+", re.ASCII)
 PUBSUB_RESOLVE_URL = "https://twitcasting.tv/eventpubsuburl.php"
 API_SCOPE = "twitcasting:official-api"
+PUBSUB_SCOPE = "twitcasting:anonymous-pubsub"
 MEDIA_SCOPE = "twitcasting:streamlink"
 _TC_API_GAP_LOCK = threading.Lock()
 _LAST_TC_API_REQUEST_AT = 0.0
@@ -147,6 +148,7 @@ class TwitCasting:
         confirmed = False
         had_gap = False
         open_gap_reason = None
+        interruption_at = None
         consecutive_errors = 0
         polls = 0
         need_reserve = True
@@ -175,12 +177,10 @@ class TwitCasting:
                             continue
                         return "partial" if confirmed else "failed"
             try:
+                ended = False
                 polls += 1
                 if polls == 1 or polls % 4 == 0:
                     ended = self._broadcast_ended(movie, deadline)
-                    if ended is True:
-                        note_comment_end()
-                        return closed_state()
                 new_cursor, reached, gap_reason = self._comment_pages(
                     movie, save, started, cursor, deadline, stop, policy["page_size"],
                 )
@@ -190,25 +190,30 @@ class TwitCasting:
                 if reached and gap_reason is None:
                     confirmed = True
                     open_gap_reason = None
+                    interruption_at = None
                     if new_cursor and new_cursor != cursor:
                         cursor = new_cursor
                         if engine is not None and session_id is not None:
                             with engine.begin() as conn:
                                 conn.execute(sessions.update().where(sessions.c.id == session_id).values(comment_cursor=cursor))
-                elif not reached and gap_reason is None:
-                    confirmed = False
                 elif gap_reason:
                     had_gap = True
                     if engine is not None and session_id is not None and gap_reason != open_gap_reason:
                         record_gap(
                             engine, session_id=session_id, job_kind="comment", gap_kind="confirmed",
-                            reason=gap_reason, started_at=datetime.now(UTC).isoformat(),
+                            reason=gap_reason, started_at=interruption_at or datetime.now(UTC).isoformat(),
+                            ended_at=datetime.now(UTC).isoformat(),
                         )
                         open_gap_reason = gap_reason
+                if ended is True:
+                    note_comment_end()
+                    break
             except Restricted:
                 if hasattr(stop, "stop_session"):
                     stop.stop_session("restricted")
                 else:
+                    if not getattr(stop, "end_reason", None):
+                        stop.end_reason = "restricted"
                     stop.set()
                 return "restricted"
             except (ExternalHeld, ValueError, TypeError, KeyError, httpx.HTTPError, OverflowError) as exc:
@@ -216,28 +221,49 @@ class TwitCasting:
                     ended = self._broadcast_ended(movie, deadline)
                     if ended is True:
                         note_comment_end()
-                        return closed_state()
+                        break
                     if ended is None:
                         stop.wait(max(0.0, min(backoff, deadline - time.monotonic())))
                         backoff = min(120.0, backoff * 2.0)
                         continue
                 consecutive_errors += 1
                 need_reserve = True
-                had_gap = True
-                reason = f"twitcasting_poll_error:{str(exc)[:120]}"
-                if engine is not None and session_id is not None and reason != open_gap_reason:
-                    record_gap(
-                        engine, session_id=session_id, job_kind="comment", gap_kind="confirmed",
-                        reason=reason, started_at=datetime.now(UTC).isoformat(),
-                    )
-                    open_gap_reason = reason
+                if interruption_at is None:
+                    interruption_at = datetime.now(UTC).isoformat()
                 if engine is None or session_id is None:
                     if consecutive_errors > max_errors:
-                        return "partial" if confirmed else "failed"
+                        break
                 stop.wait(max(0.0, min(backoff, deadline - time.monotonic())))
                 backoff = min(120.0, backoff * 2.0)
                 continue
             stop.wait(max(0, min(policy["twitcasting_comment_poll_seconds"], deadline - time.monotonic())))
+        reason = getattr(stop, "end_reason", None)
+        if stop.is_set() and reason in {"manual_stop", "broadcast_ended"} and time.monotonic() < deadline:
+            final_deadline = min(deadline, time.monotonic() + min(5.0, self.settings["runtime"]["comment_shutdown_timeout_seconds"]))
+            try:
+                new_cursor, reached, _ = self._comment_pages(
+                    movie, save, started, cursor, final_deadline, threading.Event(), policy["page_size"],
+                )
+                if reached:
+                    confirmed, interruption_at = True, None
+                    if new_cursor and engine is not None and session_id is not None:
+                        with engine.begin() as conn:
+                            conn.execute(sessions.update().where(sessions.c.id == session_id).values(comment_cursor=new_cursor))
+            except (ExternalHeld, Restricted, ValueError, httpx.HTTPError):
+                pass
+        if interruption_at:
+            had_gap = True
+        if engine is not None and session_id is not None:
+            if interruption_at:
+                record_gap(
+                    engine, session_id=session_id, job_kind="comment", gap_kind="boundary_unknown",
+                    reason="twitcasting_comment:boundary_unknown",
+                    started_at=interruption_at, ended_at=datetime.now(UTC).isoformat(),
+                )
+            with engine.begin() as conn:
+                conn.execute(sessions.update().where(sessions.c.id == session_id).values(
+                    comment_end_reason=reason or closed_state(),
+                ))
         return closed_state()
 
     def same_live(self, movie: Broadcast, deadline: float) -> bool | None:
@@ -575,12 +601,12 @@ def run_anonymous_ws_helper(
         resolver = resolve_fn or resolve_pubsub_ws_url
         delay = base_delay
         attempts = 0
-        while not stop.is_set() and attempts < attempt_limit:
+        while not stop.is_set() and attempts <= attempt_limit:
             attempts += 1
             try:
                 if budget is not None and ws_url is None:
                     await asyncio.to_thread(
-                        budget.reserve, API_SCOPE, maximum=API_LIMIT, seconds=float(API_WINDOW_SECONDS),
+                        budget.reserve, PUBSUB_SCOPE, maximum=API_LIMIT, seconds=float(API_WINDOW_SECONDS),
                         expires=time.time() + 3600,
                     )
                 target_url = ws_url or await asyncio.to_thread(resolver, movie_id)
@@ -604,9 +630,12 @@ def run_anonymous_ws_helper(
                                     pending_numbers[cid] = num
                                     if len(pending_numbers) > 2000:
                                         pending_numbers.pop(next(iter(pending_numbers)))
-                                apply_anonymous_number(engine, session_id, cid, num)
+                                try:
+                                    await asyncio.to_thread(apply_anonymous_number, engine, session_id, cid, num)
+                                except sa.exc.SQLAlchemyError:
+                                    continue
             except Exception:
-                if stop.is_set():
+                if stop.is_set() or attempts > attempt_limit:
                     break
                 # Backoff with finite ceiling up to min(600s, base * 8)
                 wait_end = time.monotonic() + delay
@@ -669,6 +698,8 @@ def record_live(
                 if hasattr(stop, "stop_session"):
                     stop.stop_session("restricted")
                 else:
+                    if not getattr(stop, "end_reason", None):
+                        stop.end_reason = "restricted"
                     stop.set()
                 return False
             except Exception:

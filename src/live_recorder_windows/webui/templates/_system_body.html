@@ -9,7 +9,10 @@
     <div><dt>新規録画の開始</dt><dd>{% if sys.scheduler_disabled %}{{ ui.badge("warn", "保守モードで抑止中") }}{% elif not sys.media_ready %}{{ ui.badge("warn", "録画先未成立のため保留") }}{% else %}許可{% endif %}</dd></div>
     <div><dt>FFmpeg / ffprobe</dt><dd class="num">{% if sys.tools %}{{ sys.tools.release }}（HTTPS {{ "対応" if sys.tools.https else "非対応" }}）{% else %}{{ ui.badge("error", "確認不能") }} {{ sys.tools_error }}{% endif %}</dd></div>
     <div><dt>Streamlink</dt><dd class="num">{{ sys.streamlink }}</dd></div>
-    <div><dt>前回中断した取得</dt><dd class="num">{{ sys.interrupted }} 件（未終了のまま保留）</dd></div>
+    <div><dt>前回中断した取得</dt><dd class="num">{{ sys.interrupted }} 件（起動時に照合）</dd></div>
+    {% if sys.retention and sys.retention.state == "held" %}
+    <div><dt>自動削除</dt><dd>{{ {"disk_usage_unavailable": "保存先の容量を確認できないため保留しています", "capacity_not_released": "削除可能なアーカイブだけでは容量不足を解消できません", "restore_pending": "未完了の復元処理があるため保留しています"}.get(sys.retention.reason, sys.retention.reason) }}</dd></div>
+    {% endif %}
     <div><dt>音声字幕設定 / キュー</dt><dd class="num">{{ sys.speech_model }} ({{ sys.speech_device|show }}) · 待機 {{ cap.totals.speech_pending }} / 処理中 {{ cap.totals.speech_running }} / 保留・失敗 {{ cap.totals.speech_failed }}</dd></div>
     <div><dt>トレイ・自動起動登録</dt><dd>{% if diag.components.tray and diag.components.tray.autostart and diag.components.tray.autostart.registered %}登録済み（対象{{ "一致" if diag.components.tray.target_match else "不一致" }}）{% else %}未登録（CLI単独稼働は正常）{% endif %}</dd></div>
     <div><dt>対象 / インスタンスID</dt><dd class="num">{{ "専用試験対象" if sys.dedicated else "通常運用" }} · {{ sys.instance_id }}</dd></div>
@@ -22,6 +25,7 @@
     <div>
       <dt>{{ key|svc }}（持続 {{ "%g"|format(m.configured_rate) }} 回/分 · バースト {{ "%g"|format(m.min_gap_seconds) }} 秒 · 同一配信者 {{ m.per_streamer_interval_seconds }} 秒）</dt>
       <dd class="num">送信 {{ m.sent_count }} · 内部見送り {{ m.skipped_internal }} · 外部接続：{{ "有効" if m.external_enabled else "保留中" }}</dd>
+      <dd>最終巡回成功 {{ m.last_cycle_at|dt }}{% if m.cycle_error %} · {{ ui.badge("warn", "監視巡回に失敗・再試行中") }}{% endif %}</dd>
     </div>
     {% endfor %}
   </dl>

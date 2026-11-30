@@ -24,7 +24,7 @@
         <tr data-session="{{ r.id }}">
           <td><div class="person">{{ ui.avatar(r.account, r.platform ~ ":" ~ r.account) }}<div>{% if r.registered %}<a href="/recordings/{{ r.id }}">{{ r.account }}</a>{% else %}<strong>{{ r.account }}</strong>{% endif %}<div class="sub">{{ r.platform|svc }} · {{ r.mode|mode }}</div>{% if r.title %}<div class="sub">{{ r.title }}</div>{% endif %}</div></div></td>
           <td>{% if r.broadcast_ended %}{{ ui.badge("idle", "配信終了") }}{% elif r.broadcast_id %}{{ ui.badge("live", "配信を検知") }}{% endif %}{{ ui.session_badges(r) }}</td>
-          <td class="actions-cell">{% if r.stopping %}<span class="muted">停止処理中</span>{% else %}<button type="button" class="btn btn-sm btn-danger" data-stop="{{ r.id }}" data-name="{{ r.account }}" aria-label="{{ r.account }}の録画を停止">{{ ui.icon("stop") }}停止</button>{% endif %}</td>
+          <td class="actions-cell">{% if r.stopping %}<span class="muted">停止処理中</span>{% else %}<button type="button" class="btn btn-sm btn-danger" data-stop="{{ r.id }}" data-name="{{ r.account }}" aria-label="{{ r.account }}の録画を停止">{{ ui.icon("stop") }}停止</button>{% endif %}<span class="field-error" data-action-notice="stop:{{ r.id }}" role="status" hidden></span></td>
           <td>
             <div class="row-metrics">
               <span>取得開始 <span class="num">{{ r.started|dt }}</span></span>

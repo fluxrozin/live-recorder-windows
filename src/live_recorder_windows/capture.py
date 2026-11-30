@@ -3,10 +3,12 @@ import logging
 import math
 import re
 import shutil
+import subprocess
 import threading
 import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,10 +19,21 @@ import sqlalchemy as sa
 from sqlalchemy.dialects.sqlite import insert
 
 from .comment_srt import SegmentClock, assign_comments, render_assigned
-from .database import app_state, broadcasts, comments, segments, sessions
-from .files import checked_local_path, file_identity, remove_owned, require_ntfs, write_new
+from .database import app_state, broadcasts, comments, segments, sessions, streamers
+from .files import (
+    checked_local_path,
+    file_identity,
+    owned_file_size,
+    pin_media_input,
+    remove_owned,
+    require_ntfs,
+    reserve_media_output,
+    session_work_lock,
+    volume_mounted,
+)
 from .logs import redact_diagnostic
 from .media import MediaTools, capture_stream, format_write_delta, media_filename, media_write_delta_ms, publish_media
+from .media_ops import publish_initial_subtitle, reconcile_subtitle_replacements
 from .retry_budget import (
     budget_owner_key,
     get_budget,
@@ -50,6 +63,10 @@ class _LinkedStop:
 
     def is_set(self) -> bool:
         return self._outer.is_set() or self._local.is_set()
+
+    @property
+    def end_reason(self) -> str | None:
+        return getattr(self._outer, "end_reason", None)
 
     def set(self) -> None:
         self._local.set()
@@ -176,12 +193,16 @@ def mark_platform_ended(connection, broadcast_id: int | None, ended_at: str) -> 
     )
 
 
-def same_tiktok_live(stream_id, room_id, observed_stream_id, observed_room_id) -> bool:
+def compare_tiktok_live(stream_id, room_id, observed_stream_id, observed_room_id) -> bool | None:
     if room_id and observed_room_id and room_id != observed_room_id:
         return False
     if stream_id and observed_stream_id:
         return stream_id == observed_stream_id
-    return bool(room_id and room_id == observed_room_id)
+    return True if room_id and room_id == observed_room_id else None
+
+
+def same_tiktok_live(stream_id, room_id, observed_stream_id, observed_room_id) -> bool:
+    return compare_tiktok_live(stream_id, room_id, observed_stream_id, observed_room_id) is True
 
 
 def tiktok_identity(external_id: str | None, room_id: str | None) -> tuple[str | None, str | None]:
@@ -207,7 +228,8 @@ def same_known_live(platform: str, known_external: str | None, known_room: str |
     known_stream, known_room_id = tiktok_identity(known_external, known_room)
     if not known_stream and not known_room_id:
         return True
-    return same_tiktok_live(known_stream, known_room_id, observed.stream_id, observed.room_id)
+    observed_room = observed.room_id or (observed.external_id if observed.id_kind == "room" else None)
+    return compare_tiktok_live(known_stream, known_room_id, observed.stream_id, observed_room) is not False
 
 
 def find_broadcast(connection, broadcast: Broadcast):
@@ -216,17 +238,27 @@ def find_broadcast(connection, broadcast: Broadcast):
     )
     if broadcast.platform != "tiktok":
         return connection.execute(query.where(broadcasts.c.external_id == broadcast.external_id)).first()
-    keys = {broadcast.external_id, f"stream:{broadcast.external_id}", f"room:{broadcast.external_id}"}
+    observed_stream = broadcast.stream_id
+    observed_room = broadcast.room_id or (broadcast.external_id if broadcast.id_kind == "room" else None)
+    keys = set()
+    if observed_stream:
+        keys.update((observed_stream, f"stream:{observed_stream}"))
+    if observed_room:
+        keys.update((observed_room, f"room:{observed_room}"))
     related = broadcasts.c.external_id.in_(keys)
-    if broadcast.room_id:
-        related = sa.or_(related, broadcasts.c.room_id == broadcast.room_id)
+    if observed_room:
+        related = sa.or_(related, broadcasts.c.room_id == observed_room)
     rows = connection.execute(query.where(related)).all()
     matches = []
+    conflicting = False
     for row in rows:
         known = stored_broadcast(row._mapping)
-        if same_tiktok_live(known.stream_id, known.room_id, broadcast.stream_id, broadcast.room_id):
+        known_room = known.room_id or (known.external_id if known.id_kind == "room" else None)
+        if same_tiktok_live(known.stream_id, known_room, observed_stream, observed_room):
             matches.append(row)
-    if len(matches) > 1 or (rows and not matches):
+        elif (observed_stream and known.stream_id == observed_stream) or (observed_room and known_room == observed_room):
+            conflicting = True
+    if len(matches) > 1 or conflicting:
         raise BroadcastIdentityConflict("TikTok配信の同一性を確認できません")
     return matches[0] if matches else None
 
@@ -327,7 +359,7 @@ def save_comments(engine, session_id: str, events: list[Comment], *, batch_size:
     return total_inserted
 
 
-def _finish_open_session(connection, row, *, reason: str, unconfirmed: bool) -> None:
+def _finish_open_session(connection, row, *, reason: str, unconfirmed: bool, suppress: bool = True) -> None:
     """未終了セッションを確定終了する。有効な区間が残っていれば録画状態は保持済みにする。"""
     now_iso = datetime.now(UTC).isoformat()
     valid_parts = connection.scalar(sa.select(sa.func.count()).select_from(segments).where(
@@ -345,8 +377,35 @@ def _finish_open_session(connection, row, *, reason: str, unconfirmed: bool) -> 
         sessions.c.id == row.id, sessions.c.ended_at.is_(None),
     ).values(**values))
     connection.execute(segments.update().where(
-        segments.c.session_id == row.id, segments.c.state.in_(("pending", "publishing")),
+        segments.c.session_id == row.id, segments.c.state == "pending",
     ).values(state="held", wall_ended_at=now_iso))
+    if suppress and unconfirmed and row.mode == "auto":
+        suppress_broadcast_auto(connection.engine, row.broadcast_id, "ended_unconfirmed", connection=connection)
+
+
+def _hold_or_discard_raw(engine, seg_id: str, raw: Path, identity, ended_at: str, *, discard_content=False) -> bool:
+    """Return whether a row with unverified or retained bytes still occupies this number."""
+    retained = False
+    try:
+        if not volume_mounted(raw):
+            raise ValueError("録画先ボリュームを確認できません")
+        actual = file_identity(raw)
+        if identity != actual or (not discard_content and raw.stat().st_size):
+            retained = True
+        else:
+            remove_owned(raw, identity, require_empty=not discard_content)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        retained = True
+    with engine.begin() as connection:
+        if retained:
+            connection.execute(segments.update().where(segments.c.id == seg_id).values(
+                state="held", wall_ended_at=ended_at,
+            ))
+        else:
+            connection.execute(segments.delete().where(segments.c.id == seg_id))
+    return retained
 
 
 def run_capture(
@@ -387,61 +446,81 @@ def run_capture(
     account = broadcast.account.lower().replace(":", "_")
     streamer_dir = safe_streamer_dir(engine, broadcast.account)
     folder = checked_local_path(root / streamer_dir / local.strftime("%Y-%m-%d"))
-    folder.mkdir(parents=True, exist_ok=True)
+    naming_stem = media_filename(broadcast.platform, account, local.strftime("%Y%m%d_%H%M%S"), broadcast.title).removesuffix("_s001.mp4")
     resuming = False
 
-    with engine.begin() as connection:
-        connection.exec_driver_sql("BEGIN IMMEDIATE")
-        broadcast_row = ensure_broadcast(connection, broadcast)
-        broadcast_id = broadcast_row.id
-        if mode == "auto":
-            blocked, reason = is_auto_recording_blocked(engine, broadcast_id, connection=connection)
-            if broadcast_row.auto_suppressed_at is not None or blocked:
-                raise ValueError(f"自動録画は保留中です（{reason or 'manual_stop'}）")
-        original_id = identifier
-        open_rows = connection.execute(
-            sa.select(sessions.c.id, sessions.c.mode, sessions.c.broadcast_id, sessions.c.comment_saved)
-            .select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id))
-            .where(
-                sessions.c.ended_at.is_(None),
-                broadcasts.c.platform == broadcast.platform,
-                broadcasts.c.account == broadcast.account,
-            )
-        ).all()
-        same = next((row for row in open_rows if row.broadcast_id == broadcast_id and row.mode == mode), None)
-        for row in open_rows:
-            if same is not None and row.id == same.id:
-                continue
-            _finish_open_session(connection, row, reason="ended_unconfirmed", unconfirmed=True)
-        if same is not None:
-            identifier = same.id
-            resuming = True
-            connection.execute(sessions.update().where(sessions.c.id == identifier).values(
-                recording_state="active", comment_state="active", end_reason=None,
-            ))
-        else:
-            occupied = connection.execute(sa.select(sessions.c.id).where(sessions.c.id == identifier)).first()
-            if occupied is not None:
-                raise ValueError("中断中の別配信が残っているため、このセッションでは再開できません")
-            connection.execute(sessions.insert().values(
-                id=identifier, broadcast_id=broadcast_id, started_at=started.isoformat(),
-                recording_state="active", comment_state="active", mode=mode,
-            ))
-    if identifier != original_id:
-        if session_id_box is not None:
-            session_id_box[0] = identifier
-        if on_session_id is not None:
-            on_session_id(identifier)
-        with engine.connect() as connection:
-            stored_start = connection.scalar(sa.select(sessions.c.started_at).where(sessions.c.id == identifier))
-        if stored_start:
-            try:
-                started = datetime.fromisoformat(stored_start)
-            except ValueError:
-                started = datetime.now(UTC)
-        local = started.astimezone(ZoneInfo(settings["web"]["display_timezone"]))
-        folder = checked_local_path(root / streamer_dir / local.strftime("%Y-%m-%d"))
-        folder.mkdir(parents=True, exist_ok=True)
+    # Keep the DB session and its active identity together during retargeting.
+    with getattr(stop, "capture_admission_lock", nullcontext()):
+        with engine.begin() as connection:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            if stop.is_set():
+                raise ValueError("取得開始前に停止しました")
+            broadcast_row = ensure_broadcast(connection, broadcast)
+            broadcast_id = broadcast_row.id
+            if mode == "auto":
+                if broadcast.streamer_id is not None:
+                    enabled = connection.scalar(sa.select(streamers.c.id).where(
+                        streamers.c.id == broadcast.streamer_id, streamers.c.registered.is_(True),
+                        streamers.c.archived_at.is_(None), streamers.c.monitoring_enabled.is_(True),
+                        streamers.c.recording_enabled.is_(True),
+                    ))
+                    if enabled is None:
+                        raise ValueError("配信者の設定により自動録画を開始できません")
+                blocked, reason = is_auto_recording_blocked(engine, broadcast_id, connection=connection)
+                held_reason = broadcast_row.auto_suppressed_reason or reason
+                if broadcast_row.auto_suppressed_at is not None or blocked or broadcast_row.platform_ended_at:
+                    raise ValueError(f"自動録画は保留中です（{held_reason or 'broadcast_ended'}）")
+            original_id = identifier
+            open_rows = connection.execute(
+                sa.select(sessions)
+                .select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id))
+                .where(
+                    sessions.c.ended_at.is_(None),
+                    broadcasts.c.platform == broadcast.platform,
+                    broadcasts.c.account == broadcast.account,
+                ).order_by(sessions.c.started_at.desc(), sessions.c.id.desc())
+            ).all()
+            same = next((row for row in open_rows if row.broadcast_id == broadcast_id and row.mode == mode), None)
+            for row in open_rows:
+                if same is not None and row.id == same.id:
+                    continue
+                _finish_open_session(connection, row, reason="ended_unconfirmed", unconfirmed=True,
+                                     suppress=row.broadcast_id != broadcast_id or same is None)
+            if same is not None:
+                identifier = same.id
+                resuming = True
+                if same.naming_directory and same.naming_stem:
+                    folder, naming_stem = checked_local_path(Path(same.naming_directory)), same.naming_stem
+                else:
+                    old_path = connection.scalar(sa.select(segments.c.path).where(
+                        segments.c.session_id == identifier, segments.c.path.is_not(None),
+                    ).order_by(segments.c.segment_no).limit(1))
+                    if old_path:
+                        path = checked_local_path(Path(old_path))
+                        folder = path.parent
+                        naming_stem = re.sub(r"_s\d{3,}$", "", path.stem)
+                connection.execute(sessions.update().where(sessions.c.id == identifier).values(
+                    recording_state="active", comment_state="active", end_reason=None,
+                    naming_stem=naming_stem, naming_directory=str(folder),
+                ))
+            else:
+                occupied = connection.execute(sa.select(sessions.c.id).where(sessions.c.id == identifier)).first()
+                if occupied is not None:
+                    raise ValueError("中断中の別配信が残っているため、このセッションでは再開できません")
+                connection.execute(sessions.insert().values(
+                    id=identifier, broadcast_id=broadcast_id, started_at=started.isoformat(),
+                    recording_state="active", comment_state="active", mode=mode,
+                    naming_stem=naming_stem, naming_directory=str(folder),
+                ))
+        if identifier != original_id:
+            if session_id_box is not None:
+                session_id_box[0] = identifier
+            if on_session_id is not None:
+                on_session_id(identifier)
+    if not volume_mounted(folder):
+        raise ValueError("録画先ボリュームが未接続です")
+    require_ntfs(folder)
+    folder.mkdir(parents=True, exist_ok=True)
     if on_broadcast_ready is not None:
         on_broadcast_ready(int(broadcast_id))
 
@@ -484,7 +563,27 @@ def run_capture(
                     segments.c.session_id == identifier, segments.c.state == "valid",
                 ))
         loop_end = "completed"
+        tried = False
         while not stop.is_set() and time.monotonic() < deadline:
+            waited_for_capacity = False
+            while not stop.is_set():
+                try:
+                    check_capacity(engine, settings, folder, 0)
+                    break
+                except (OSError, ValueError):
+                    waited_for_capacity = True
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return final_path, valid_count, reconnects, "capacity_wait"
+                    stop.wait(min(delay, remaining))
+            if stop.is_set():
+                return final_path, valid_count, reconnects, "stopped"
+            if waited_for_capacity and recheck_live is not None:
+                decision = _wait_for_live(recheck_live, stop, deadline, delay, settings)
+                if decision is not True:
+                    return final_path, valid_count, reconnects, (
+                        "broadcast_check_ended" if decision is False else "recheck_unconfirmed"
+                    )
             allowed, attempt_id, denied = reserve_attempt(
                 engine, owner_key=rec_budget_key, job_kind="recording", max_attempts=max_reconnects,
             )
@@ -502,11 +601,14 @@ def run_capture(
                            reason=f"retry_denied:{denied}", started_at=datetime.now(UTC).isoformat())
                 loop_end = "recording_failed"
                 break
+            if tried:
+                reconnects += 1
+            tried = True
             folder.mkdir(parents=True, exist_ok=True)
             seg_id = f"{identifier}_{attempt_id}"
             raw = folder / f".{seg_id}.recording.part"
             candidate = folder / f".{seg_id}.remux.part"
-            filename = media_filename(broadcast.platform, account, local.strftime("%Y%m%d_%H%M%S"), broadcast.title, segment_no=seg_no)
+            filename = f"{naming_stem}_s{seg_no:03d}.mp4"
             wall_start = datetime.now(UTC).isoformat()
             with engine.begin() as connection:
                 connection.execute(segments.insert().values(
@@ -514,26 +616,39 @@ def run_capture(
                     segment_no=seg_no, attempt_id=attempt_id, wall_started_at=wall_start,
                 ))
             diag: dict = {}
+
+            def remember_raw(identity: tuple[int, int]) -> None:
+                volume, file_id = identity
+                with engine.begin() as connection:
+                    connection.execute(segments.update().where(segments.c.id == seg_id).values(
+                        raw_volume_id=str(volume), raw_file_id=str(file_id),
+                    ))
+
             try:
+                identity = None
+                if broadcast.platform == "tiktok":
+                    with engine.connect() as connection:
+                        row = connection.execute(broadcasts.select().where(broadcasts.c.id == broadcast_id)).mappings().one()
+                    observed = stored_broadcast(row)
+                    identity = (observed.stream_id, observed.room_id)
                 first, last_write = record(
                     engine, settings, url, quality, raw, deadline, stop,
                     broadcast.external_id if broadcast.platform == "twitcasting" else None,
                     platform=broadcast.platform, diagnostics_out=diag,
+                    expected_identity=identity, on_raw_ready=remember_raw,
                 ) or (None, None)
-            except ValueError as exc:
+            except Exception as exc:
                 wall_end = datetime.now(UTC).isoformat()
+                reason = "capacity_exceeded" if isinstance(exc, CapacityExceeded) else "recording_attempt_failed"
                 record_gap(engine, session_id=identifier, job_kind="recording", gap_kind="confirmed",
-                           reason=f"capacity_exceeded:{exc}", started_at=wall_start, ended_at=wall_end)
-                if raw.is_file() and raw.stat().st_size > 0:
-                    with engine.begin() as connection:
-                        connection.execute(segments.update().where(segments.c.id == seg_id).values(
-                            state="held", wall_ended_at=wall_end,
-                        ))
-                else:
-                    with engine.begin() as connection:
-                        connection.execute(segments.delete().where(segments.c.id == seg_id))
-                    raw.unlink(missing_ok=True)
-                loop_end = "recording_failed"
+                           reason=f"{reason}:{type(exc).__name__}", started_at=wall_start, ended_at=wall_end)
+                if _hold_or_discard_raw(engine, seg_id, raw, diag.get("raw_identity"), wall_end):
+                    seg_no += 1
+                loop_end = "capacity_wait" if isinstance(exc, CapacityExceeded) else "recording_failed"
+                if loop_end == "capacity_wait" and recheck_live is not None:
+                    # Same capture, same retry budget. Recheck LIVE before another reservation.
+                    if _wait_for_live(recheck_live, stop, deadline, delay, settings) is True:
+                        continue
                 break
             wall_end = datetime.now(UTC).isoformat()
             if first is not None and raw.is_file() and raw.stat().st_size > 0:
@@ -544,7 +659,7 @@ def run_capture(
                         limit = min(limit, max(0.05, float(shut) - time.monotonic()))
                     final_path = finalize_segment_media(
                         engine, settings, seg_id, folder, raw, candidate, filename, first, last_write, tools,
-                        broadcast.platform, wall_end, timeout=limit,
+                        broadcast.platform, wall_end, timeout=limit, expected_raw_id=diag.get("raw_identity"),
                     )
                     if previous_valid_end:
                         record_gap(
@@ -556,10 +671,8 @@ def run_capture(
                     seg_no += 1
                     delay = retry_policy["retry_initial_delay_seconds"]
                 except PrerollOnly:
-                    with engine.begin() as connection:
-                        connection.execute(segments.delete().where(segments.c.id == seg_id))
-                    raw.unlink(missing_ok=True)
-                    candidate.unlink(missing_ok=True)
+                    if _hold_or_discard_raw(engine, seg_id, raw, diag.get("raw_identity"), wall_end, discard_content=True):
+                        seg_no += 1
                     record_gap(
                         engine, session_id=identifier, job_kind="recording",
                         gap_kind="tail_candidate" if valid_count else "confirmed",
@@ -569,8 +682,9 @@ def run_capture(
                     record_gap(engine, session_id=identifier, job_kind="recording", gap_kind="confirmed",
                                reason=f"finalize_failed:{exc}", started_at=wall_start, ended_at=wall_end)
                     with engine.begin() as connection:
-                        connection.execute(segments.update().where(segments.c.id == seg_id).values(
-                            state="held", wall_ended_at=wall_end,
+                        connection.execute(segments.update().where(
+                            segments.c.id == seg_id, segments.c.state == "pending",
+                        ).values(state="held", wall_ended_at=wall_end,
                         ))
                     seg_no += 1
             elif raw.is_file() and raw.stat().st_size > 0:
@@ -584,10 +698,9 @@ def run_capture(
                 loop_end = "recording_failed"
                 break
             else:
-                # 空試行はセグメント連番を消費せず、欠損・試行履歴として記録する（要求§6.5）
-                with engine.begin() as connection:
-                    connection.execute(segments.delete().where(segments.c.id == seg_id))
-                raw.unlink(missing_ok=True)
+                # An empty capture consumes a number only if an unverified file must be retained.
+                if _hold_or_discard_raw(engine, seg_id, raw, diag.get("raw_identity"), wall_end):
+                    seg_no += 1
                 gap_reason = "empty_recording_attempt"
                 if diag:
                     summary = redact_diagnostic(str(diag.get("stderr") or ""))
@@ -610,32 +723,14 @@ def run_capture(
             if recheck_live is None:
                 loop_end = "completed"
                 break
-            remaining_budget = get_budget(engine, rec_budget_key)
-            if remaining_budget is None or remaining_budget["consumed"] >= remaining_budget["max_attempts"]:
-                loop_end = "recording_failed"
-                break
             record_backoff(engine, owner_key=rec_budget_key, delay_seconds=delay)
-            if stop.wait(min(delay + 0.05, max(0.0, deadline - time.monotonic()))) or time.monotonic() >= deadline:
-                loop_end = "stopped" if stop.is_set() else "deadline"
+            decision = _wait_for_live(recheck_live, stop, deadline, delay, settings)
+            if decision is False:
+                loop_end = "broadcast_check_ended"
                 break
-            # 同一LIVEを確認できるまで新しい接続を予約しない。UNKNOWNは同じ試行の確認を待つ。
-            while True:
-                try:
-                    decision = recheck_live()
-                except Exception:
-                    decision = None
-                if decision is True:
-                    break
-                if decision is False:
-                    loop_end = "broadcast_check_ended"
-                    break
-                hold = min(max(delay, 0.05), max(0.0, deadline - time.monotonic()))
-                if stop.wait(hold) or time.monotonic() >= deadline:
-                    loop_end = "stopped" if stop.is_set() else "deadline"
-                    break
-            if loop_end != "completed":
+            if decision is None:
+                loop_end = "stopped" if stop.is_set() else "recheck_unconfirmed"
                 break
-            reconnects += 1
             delay = min(retry_policy["retry_max_delay_seconds"], delay * 2)
         else:
             loop_end = "stopped" if stop.is_set() else "deadline"
@@ -674,7 +769,7 @@ def run_capture(
                     reason = getattr(stop, "end_reason", None)
                     # 録画だけの失敗では、配信終了・利用者停止・期限までコメントを続ける。
                     if (
-                        loop_end == "recording_failed"
+                        loop_end in {"recording_failed", "capacity_wait", "recheck_unconfirmed"}
                         and not stop.is_set()
                         and reason not in {"broadcast_ended", "manual_stop", "shutdown", "restricted"}
                         and time.monotonic() < deadline
@@ -707,6 +802,10 @@ def run_capture(
     finally:
         now_iso = datetime.now(UTC).isoformat()
         reason = getattr(stop, "end_reason", None)
+        if not reason and loop_end == "recheck_unconfirmed":
+            reason = stop.end_reason = "ended_unconfirmed"
+        if not reason and loop_end == "capacity_wait":
+            reason = stop.end_reason = "capacity_wait"
         # 再確認が終了または別配信と判定し、制限や手動停止でなければ配信終了として残す。
         if loop_end == "broadcast_check_ended" and reason not in {
             "restricted", "manual_stop", "shutdown", "config_disabled", "ended_unconfirmed",
@@ -719,46 +818,60 @@ def run_capture(
             connection.execute(sessions.update().where(sessions.c.id == identifier).values(
                 ended_at=now_iso, converged_at=now_iso, recording_state=rec_state,
                 comment_state=comment_state, recording_reconnects=reconnects,
+                end_reason=sa.case((sessions.c.manual_stop, "manual_stop"), else_=reason),
+                ended_unconfirmed=sa.case((sessions.c.manual_stop, False), else_=reason == "ended_unconfirmed"),
             ))
+            connection.execute(segments.update().where(
+                segments.c.session_id == identifier, segments.c.state == "pending",
+            ).values(state="held", wall_ended_at=now_iso))
             if reason == "broadcast_ended":
                 mark_platform_ended(connection, broadcast_id, now_iso)
-            if reason != "manual_stop":
-                suppress_broadcast_auto(engine, broadcast_id, "converged", connection=connection)
+            if mode == "auto" and reason == "ended_unconfirmed":
+                suppress_broadcast_auto(engine, broadcast_id, reason, connection=connection)
         if valid_segments > 0 and on_converged is not None:
             on_converged(identifier)
 
 
 def finalize_segment_media(
     engine, settings, seg_id, folder, raw, candidate, filename, first, last_write, tools, platform, wall_end: str,
-    timeout: float | None = None,
+    timeout: float | None = None, expected_raw_id: tuple[int, int] | None = None,
 ) -> Path:
     policy = settings["recording"]["ffmpeg"]
     check_capacity(engine, settings, folder, raw.stat().st_size, remux=True)
     raw_identity = file_identity(raw)
+    if expected_raw_id is not None and raw_identity != expected_raw_id:
+        raise ValueError("録画一時ファイルの所有世代が変わりました")
     budget = policy["finalize_timeout_seconds"] if timeout is None else timeout
     deadline = time.monotonic() + max(0.05, float(budget))
-    trim = 0.0
-    if platform == "twitcasting":
-        from .twitcasting_preroll import analyse_head
+    with pin_media_input(raw, raw_identity):
+        trim = 0.0
+        if platform == "twitcasting":
+            from .twitcasting_preroll import analyse_head
 
-        trim = analyse_head(tools, raw, deadline)
-    try:
-        duration_ms = tools.remux(raw, candidate, max(0.001, deadline - time.monotonic()), policy["log_level"], trim=trim)
-        publish_from = candidate
-    except Exception as exc:
-        candidate.unlink(missing_ok=True)
-        if trim > 0:
-            raise ValueError("確認済みプリロールを除去できなかったため正式公開しません") from exc
-        codec, _, duration_ms = tools.probe(raw, max(0.001, deadline - time.monotonic()))
-        if not codec or not duration_ms:
-            raise
-        publish_from = raw
-        raw_identity = file_identity(raw)
-        filename = filename[:-4] + ".ts" if filename.endswith(".mp4") else filename + ".ts"
-    identity = file_identity(publish_from)
+            trim = analyse_head(tools, raw, deadline)
+        candidate_identity = None
+        with engine.begin() as connection:
+            connection.execute(segments.update().where(segments.c.id == seg_id).values(candidate_path=str(candidate)))
+        try:
+            with reserve_media_output(candidate) as candidate_identity:
+                duration_ms = tools.remux(
+                    raw, candidate, max(0.001, deadline - time.monotonic()), policy["log_level"], trim=trim, reserved_output=True,
+                )
+            publish_from, identity = candidate, candidate_identity
+        except Exception as exc:
+            if candidate_identity:
+                try:
+                    remove_owned(candidate, candidate_identity)
+                except (OSError, ValueError):
+                    pass
+            if trim > 0:
+                raise ValueError("確認済みプリロールを除去できなかったため正式公開しません") from exc
+            codec, _, duration_ms = tools.probe(raw, max(0.001, deadline - time.monotonic()))
+            if not codec or not duration_ms or file_identity(raw) != raw_identity:
+                raise
+            publish_from, identity = raw, raw_identity
+            filename = filename[:-4] + ".ts" if filename.endswith(".mp4") else filename + ".ts"
     destination = folder / filename
-    if destination.exists():
-        destination = folder / re.sub(r"(_s\d{3}\.mp4)$", rf"_{seg_id[:12]}\1", filename)
     first_media = datetime.fromtimestamp(first + trim, UTC)
     last_write_at = datetime.fromtimestamp(last_write, UTC).isoformat() if last_write else None
     delta_ms = media_write_delta_ms(first_media.isoformat(), last_write_at, duration_ms)
@@ -766,27 +879,119 @@ def finalize_segment_media(
         "segment timeline seg_id=%s duration_ms=%s write_delta_ms=%s detail=%s",
         seg_id, duration_ms, delta_ms if delta_ms is not None else "unknown", format_write_delta(delta_ms) or "unknown",
     )
-    with engine.begin() as connection:
-        connection.execute(segments.update().where(segments.c.id == seg_id).values(
-            state="publishing", candidate_path=str(publish_from), path=str(destination), volume_id=str(identity[0]),
-            file_id=str(identity[1]), started_at=first_media.isoformat(), duration_ms=duration_ms,
-            last_write_at=last_write_at,
-            sync_method="first_write_plus_preroll_trim" if trim else "first_write_observed",
-            size_bytes=publish_from.stat().st_size, wall_ended_at=wall_end,
-        ))
-    publish_media(publish_from, destination, identity)
+    with engine.connect() as connection:
+        session_id = connection.scalar(sa.select(segments.c.session_id).where(segments.c.id == seg_id))
+    with session_work_lock(session_id):
+        with engine.begin() as connection:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            fixed = connection.scalar(sa.select(sessions.c.filename_disambiguator).where(sessions.c.id == session_id))
+            if fixed is None:
+                fixed = ""
+                if destination.exists():
+                    clean_id = re.sub("[^a-zA-Z0-9]", "", session_id)
+                    for length in range(12, len(clean_id) + 12, 4):
+                        fixed = "_q" + (clean_id + hashlib.sha256(session_id.encode()).hexdigest())[:length]
+                        proposed = re.sub(r"(_s\d{3,}(?:\.[^.]+)+)$", lambda m: fixed + m[0], filename)
+                        if not (folder / proposed).exists():
+                            break
+                    else:
+                        raise FileExistsError("録画ファイル名の衝突を解決できません")
+                connection.execute(sessions.update().where(sessions.c.id == session_id).values(filename_disambiguator=fixed))
+            if fixed:
+                destination = folder / re.sub(r"(_s\d{3,}(?:\.[^.]+)+)$", lambda m: fixed + m[0], filename)
+            connection.execute(segments.update().where(segments.c.id == seg_id).values(
+                state="publishing", candidate_path=str(publish_from), path=str(destination), volume_id=str(identity[0]),
+                file_id=str(identity[1]), started_at=first_media.isoformat(), duration_ms=duration_ms,
+                raw_volume_id=str(raw_identity[0]), raw_file_id=str(raw_identity[1]),
+                last_write_at=last_write_at,
+                sync_method="first_write_plus_preroll_trim" if trim else "first_write_observed",
+                size_bytes=publish_from.stat().st_size, wall_ended_at=wall_end,
+            ))
+        publish_media(publish_from, destination, identity)
+        _accept_published_segment(engine, seg_id, raw, raw_identity, publish_from)
+    return destination
+
+
+def _accept_published_segment(engine, seg_id, raw, raw_identity, source):
     raw_retained = False
-    if publish_from != raw:
+    if source != raw and raw_identity:
         try:
             remove_owned(raw, raw_identity)
+        except FileNotFoundError:
+            pass
         except (OSError, ValueError):
             raw_retained = True
     with engine.begin() as connection:
         connection.execute(segments.update().where(segments.c.id == seg_id).values(
             state="valid", srt_state="pending", speech_state="pending", ass_state="pending",
-            raw_retained=raw_retained,
+            raw_retained=raw_retained or (source != raw and raw.exists()),
+            candidate_path=str(raw.parent / f".{seg_id}.remux.part")
+            if source == raw and (raw.parent / f".{seg_id}.remux.part").exists() else None,
         ))
-    return destination
+        connection.execute(sessions.update().where(
+            sessions.c.id == sa.select(segments.c.session_id).where(segments.c.id == seg_id).scalar_subquery(),
+            sessions.c.ended_at.is_not(None),
+        ).values(recording_state="valid"))
+
+
+def recover_publishing_segments(engine, settings: dict) -> None:
+    with engine.connect() as connection:
+        rows = connection.execute(sa.select(segments, sessions.c.naming_directory).join(
+            sessions, sessions.c.id == segments.c.session_id,
+        ).where(segments.c.state == "publishing")).all()
+    if not rows:
+        return
+    try:
+        tools = MediaTools.resolve(settings["paths"]["ffmpeg_bin"])
+    except (OSError, ValueError, subprocess.SubprocessError, IndexError):
+        return
+    for row in rows:
+        with session_work_lock(row.session_id):
+            try:
+                if not row.path or not row.candidate_path or not row.duration_ms or not row.volume_id or not row.file_id:
+                    continue
+                dest = checked_local_path(Path(row.path))
+                source = checked_local_path(Path(row.candidate_path))
+                raw = checked_local_path(Path(row.temporary_path))
+                parent = checked_local_path(Path(row.naming_directory)) if row.naming_directory else raw.parent
+                if dest.parent != parent or source.parent != parent or raw.parent != parent or not volume_mounted(dest):
+                    continue
+                if raw.name != f".{row.id}.recording.part" or source.name not in {raw.name, f".{row.id}.remux.part"}:
+                    continue
+                identity = int(row.volume_id), int(row.file_id)
+                try:
+                    confirmed = file_identity(dest) == identity
+                except FileNotFoundError:
+                    _, _, duration = tools.probe(source, 10)
+                    if not duration:
+                        continue
+                    publish_media(source, dest, identity)
+                    confirmed = file_identity(dest) == identity
+                if confirmed and tools.probe(dest, 10)[2]:
+                    raw_id = (int(row.raw_volume_id), int(row.raw_file_id)) if row.raw_volume_id and row.raw_file_id else None
+                    _accept_published_segment(engine, row.id, raw, raw_id, source)
+            except (OSError, ValueError, subprocess.SubprocessError, KeyError):
+                logger.warning("media publication held for segment %s", row.id)
+
+
+def recover_recording_parts(engine, ended_at: str) -> None:
+    """Preserve incomplete raw content, with exact generations for any later archive cleanup."""
+    with engine.connect() as connection:
+        pending = connection.execute(segments.select().where(segments.c.state == "pending")).all()
+    for row in pending:
+        if not row.raw_volume_id or not row.raw_file_id:
+            continue
+        try:
+            raw = checked_local_path(Path(row.temporary_path))
+            if raw.name != f".{row.id}.recording.part":
+                continue
+            raw_id = int(row.raw_volume_id), int(row.raw_file_id)
+            with session_work_lock(row.session_id):
+                # A remux candidate may already exist even when publication never started.
+                if not row.candidate_path:
+                    _hold_or_discard_raw(engine, row.id, raw, raw_id, ended_at)
+        except (OSError, ValueError):
+            logger.warning("raw recording held for segment %s", row.id)
 
 
 def generate_session_comment_srts(engine, settings, session_id: str, comment_state: str) -> None:
@@ -835,8 +1040,8 @@ def generate_session_comment_srts(engine, settings, session_id: str, comment_sta
                 if file_identity(destination) != expected:
                     raise ValueError("動画の所有を確認できません")
                 subtitle_path = destination.with_name(destination.stem + "_comment.srt")
-                write_new(subtitle_path, subtitle)
-                volume, file_id = file_identity(subtitle_path)
+                with session_work_lock(session_id):
+                    volume, file_id = publish_initial_subtitle(engine, seg.id, "srt", subtitle_path, subtitle)
                 subtitle_result = {
                     "srt_state": "valid", "srt_path": str(subtitle_path),
                     "srt_volume_id": str(volume), "srt_file_id": str(file_id),
@@ -846,11 +1051,13 @@ def generate_session_comment_srts(engine, settings, session_id: str, comment_sta
                 subtitle_result = {"srt_state": "held", "srt_error": str(exc)[:200], "srt_updated_at": now_iso}
         with engine.begin() as connection:
             connection.execute(segments.update().where(segments.c.id == seg.id).values(**subtitle_result))
+        reconcile_subtitle_replacements(engine, session_id)
 
 
 def record(
     engine, settings, url, quality, raw, deadline, stop, movie_id, *,
     platform: str | None = None, diagnostics_out: dict | None = None,
+    expected_identity: tuple[str | None, str | None] | None = None, on_raw_ready=None,
 ):
     check_capacity(engine, settings, raw.parent, 0)
     if stop.is_set() or time.monotonic() >= deadline:
@@ -858,30 +1065,66 @@ def record(
     return capture_stream(
         url, quality, raw, settings["recording"]["streamlink"], deadline, stop, movie_id,
         lambda size: check_capacity(engine, settings, raw.parent, size), platform=platform,
-        diagnostics_out=diagnostics_out,
+        diagnostics_out=diagnostics_out, tiktok_identity=expected_identity, on_raw_ready=on_raw_ready,
     )
+
+
+def _wait_for_live(recheck_live, stop, deadline: float, delay: float, settings: dict) -> bool | None:
+    cutoff = min(deadline, time.monotonic() + settings["monitoring"]["orphan_recheck_seconds"])
+    max_delay = settings["recording"]["streamlink"]["retry_max_delay_seconds"]
+    while (remaining := cutoff - time.monotonic()) > 0:
+        if stop.wait(min(delay + 0.05, remaining)):
+            return None
+        try:
+            decision = recheck_live()
+        except Exception:
+            decision = None
+        if decision is not None:
+            return decision
+        delay = min(max_delay, max(0.05, delay * 2))
+    return None
+
+
+class CapacityExceeded(ValueError):
+    """録画先の空きまたは管理容量が一時的に不足している。"""
 
 
 def check_capacity(engine, settings, directory, incoming: int, *, remux=False):
     policy = settings["storage"]
     minimum = math.ceil(policy["min_free_gib"] * 1024**3)
-    if shutil.disk_usage(directory).free < minimum + (incoming if remux else 0):
-        raise ValueError("録画先の空き容量が不足しています")
+    try:
+        free = shutil.disk_usage(directory).free
+    except (OSError, ValueError) as exc:
+        raise CapacityExceeded("録画先の空き容量を確認できません") from exc
+    if free < minimum + (incoming if remux else 0):
+        raise CapacityExceeded("録画先の空き容量が不足しています")
     maximum = math.floor(policy["max_recording_gib"] * 1024**3)
     if not policy["max_recording_gib"]:
         return
-    with engine.connect() as connection:
-        used = connection.scalar(sa.select(sa.func.coalesce(sa.func.sum(segments.c.size_bytes), 0)).where(segments.c.state == "valid")) or 0
-        subtitle_paths = connection.execute(
-            sa.select(segments.c.srt_path, segments.c.speech_path, segments.c.ass_path).where(segments.c.state == "valid")
-        ).all()
-    for row in subtitle_paths:
-        for raw_path in row:
-            if not raw_path:
-                continue
-            try:
-                used += Path(raw_path).stat().st_size
-            except OSError:
-                continue
+    try:
+        used = managed_media_size(engine)
+    except (OSError, ValueError) as exc:
+        raise CapacityExceeded("管理対象の録画容量を確認できません") from exc
     if used + incoming > maximum:
-        raise ValueError("管理対象の録画容量上限を超えています")
+        raise CapacityExceeded("管理対象の録画容量上限を超えています")
+
+
+def managed_media_size(engine) -> int:
+    managed = 0
+    media = (
+        (segments.c.path, segments.c.volume_id, segments.c.file_id),
+        (segments.c.srt_path, segments.c.srt_volume_id, segments.c.srt_file_id),
+        (segments.c.speech_path, segments.c.speech_volume_id, segments.c.speech_file_id),
+        (segments.c.ass_path, segments.c.ass_volume_id, segments.c.ass_file_id),
+    )
+    with engine.connect() as conn:
+        rows = conn.execute(sa.select(*(column for triple in media for column in triple))
+                            .where(segments.c.state == "valid")).all()
+    for row in rows:
+        for path, volume, file_id in zip(row[::3], row[1::3], row[2::3], strict=True):
+            if path and volume and file_id:
+                try:
+                    managed += owned_file_size(Path(path), (int(volume), int(file_id)))
+                except FileNotFoundError:
+                    continue
+    return managed

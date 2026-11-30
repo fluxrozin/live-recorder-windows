@@ -72,6 +72,11 @@ def file_identity(path: Path) -> tuple[int, int]:
     return _identity(checked_local_path(path).stat(), path)
 
 
+def owned_file_size(path: Path, expected_id: tuple[int, int]) -> int:
+    info = checked_local_path(path).stat()
+    return info.st_size if _identity(info, path) == expected_id else 0
+
+
 def _identity(info, path: Path) -> tuple[int, int]:
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_ino:
         raise ValueError(f"一意に所有を照合できるファイルではありません: {path}")
@@ -81,16 +86,16 @@ def _identity(info, path: Path) -> tuple[int, int]:
 
 
 @contextmanager
-def _owned_handle(path: Path, *, directory=False):
+def _owned_handle(path: Path, *, directory=False, pinned_input=False, pinned_output=False):
     api = ctypes.WinDLL("kernel32", use_last_error=True)
     api.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
                                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
     api.CreateFileW.restype = wintypes.HANDLE
     api.SetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
     api.CloseHandle.argtypes = [wintypes.HANDLE]
-    access = 0xA0 if directory else 0x10080  # FILE_READ_ATTRIBUTES plus FILE_TRAVERSE or DELETE
+    access = 0xA0 if directory else (0x80 if pinned_input or pinned_output else 0x10080)
     flags = 0x02200000 if directory else 0x00200000  # BACKUP_SEMANTICS / OPEN_REPARSE_POINT
-    handle = api.CreateFileW(str(path), access, 3 if directory else 1, None, 3, flags, None)
+    handle = api.CreateFileW(str(path), access, 3 if directory or pinned_output else 1, None, 3, flags, None)
     if handle == ctypes.c_void_p(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
@@ -105,6 +110,34 @@ def _owned_handle(path: Path, *, directory=False):
         yield api, handle, details
     finally:
         os.close(descriptor)
+
+
+@contextmanager
+def reserve_media_output(path: Path):
+    """Pin an exclusively created temporary file so a child cannot truncate an external replacement."""
+    path = checked_local_path(path)
+    with path.open("xb") as stream:
+        identity = _identity(os.fstat(stream.fileno()), path)
+    with (
+        _owned_handle(path.parent, directory=True) as (_, _, directory),
+        _owned_handle(path, pinned_output=True) as (_, _, info),
+    ):
+        if _identity(info, path) != identity or directory.st_dev != identity[0]:
+            raise ValueError("一時ファイルの所有を確認できません")
+        yield identity
+
+
+@contextmanager
+def pin_media_input(path: Path, expected_id: tuple[int, int]):
+    """Keep the checked input generation at its path while the media tool opens it."""
+    path = checked_local_path(path)
+    with (
+        _owned_handle(path.parent, directory=True) as (_, _, directory),
+        _owned_handle(path, pinned_input=True) as (_, _, info),
+    ):
+        if _identity(info, path) != expected_id or directory.st_dev != expected_id[0]:
+            raise ValueError("入力メディアの所有を確認できません")
+        yield
 
 
 class _RenameInfo(ctypes.Structure):
@@ -147,21 +180,34 @@ def _rename_handle(api, handle, target: Path, *, replace_existing: bool) -> None
         raise ctypes.WinError(ctypes.get_last_error())
 
 
-def replace_owned(source: Path, destination: Path, expected_id: tuple[int, int]) -> None:
+def replace_owned(
+    source: Path, destination: Path, expected_id: tuple[int, int], *,
+    parked_path: Path | None = None, source_id: tuple[int, int] | None = None,
+) -> None:
     """照合した宛先ハンドルを握ったまま、その実体を退避してから新しいファイルへ置き換える。"""
     source = checked_local_path(source)
     destination = checked_local_path(destination)
     if source == destination or source.parent != destination.parent:
         raise ValueError("同一ディレクトリ内の別ファイルから置換する必要があります")
-    parked = destination.with_name(f".{destination.name}.{os.urandom(8).hex()}.replaced")
-    with _owned_handle(destination) as (api, dest_handle, details):
+    parked = checked_local_path(parked_path) if parked_path else destination.with_name(
+        f".{destination.name}.{os.urandom(8).hex()}.replaced"
+    )
+    if parked.parent != destination.parent or parked in {source, destination}:
+        raise ValueError("退避先は同一ディレクトリ内の別名である必要があります")
+    with (
+        _owned_handle(destination.parent, directory=True) as (_, _, directory),
+        _owned_handle(destination) as (api, dest_handle, details),
+    ):
         if _identity(details, destination) != expected_id:
             raise ValueError("置換前にファイル実体が変更されました")
         volume = details.st_dev
+        if directory.st_dev != volume:
+            raise ValueError("字幕の保存先ボリュームを確認できません")
         _rename_handle(api, dest_handle, parked, replace_existing=False)
         try:
             with _owned_handle(source) as (_, src_handle, src_details):
-                if _identity(src_details, source)[0] != volume:
+                identity = _identity(src_details, source)
+                if identity[0] != volume or (source_id is not None and identity != source_id):
                     raise ValueError("同一ボリューム上の一時ファイルが必要です")
                 _rename_handle(api, src_handle, destination, replace_existing=False)
         except BaseException:
@@ -170,14 +216,16 @@ def replace_owned(source: Path, destination: Path, expected_id: tuple[int, int])
             except (OSError, ValueError):
                 pass
             raise
+        if parked_path:
+            return
         disposition = wintypes.BOOL(True)
         if not api.SetFileInformationByHandle(dest_handle, 4, ctypes.byref(disposition), ctypes.sizeof(disposition)):
             raise ctypes.WinError(ctypes.get_last_error())
 
 
-def remove_owned(path: Path, expected_id: tuple[int, int]) -> None:
+def remove_owned(path: Path, expected_id: tuple[int, int], *, require_empty: bool = False) -> None:
     with _owned_handle(checked_local_path(path)) as (api, handle, details):
-        if _identity(details, path) != expected_id:
+        if _identity(details, path) != expected_id or (require_empty and details.st_size):
             raise ValueError("削除前にファイル実体が変更されました")
         disposition = wintypes.BOOL(True)
         if not api.SetFileInformationByHandle(handle, 4, ctypes.byref(disposition), ctypes.sizeof(disposition)):

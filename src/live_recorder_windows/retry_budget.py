@@ -28,6 +28,7 @@ def reserve_attempt(
     now_iso = current.isoformat()
     attempt_id = uuid4().hex
     with engine.begin() as connection:
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
         row = connection.execute(
             sa.select(retry_budgets).where(retry_budgets.c.owner_key == owner_key)
         ).first()
@@ -113,6 +114,10 @@ def suppress_broadcast_auto(engine, broadcast_id: int, reason: str = "manual_sto
     statement = broadcasts.update().where(broadcasts.c.id == broadcast_id).values(
         auto_suppressed_at=now, auto_suppressed_reason=reason,
     )
+    if reason != "manual_stop":
+        statement = statement.where(sa.or_(
+            broadcasts.c.auto_suppressed_reason.is_(None), broadcasts.c.auto_suppressed_reason != "manual_stop",
+        ))
     if connection is not None:
         connection.execute(statement)
         return

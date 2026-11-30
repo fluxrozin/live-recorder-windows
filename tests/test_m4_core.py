@@ -523,7 +523,7 @@ def test_tiktok_disconnect_loop_prevention_diagnostics_and_headers(tmp_path):
         settings["recording"]["streamlink"]["retry_initial_delay_seconds"] = 1
         bcast2 = Broadcast("tiktok", "loop_user", "stream-loop-2", "title", room_id="room-2", streamer_id=s["id"])
 
-        def _fake_capture_stream(url, quality, raw, sl_cfg, deadline, stop, movie_id, check_cap, *, platform=None, diagnostics_out=None):
+        def _fake_capture_stream(url, quality, raw, sl_cfg, deadline, stop, movie_id, check_cap, *, platform=None, diagnostics_out=None, tiktok_identity=None, on_raw_ready=None):
             if diagnostics_out is not None:
                 diagnostics_out.update({
                     "return_code": 1,
