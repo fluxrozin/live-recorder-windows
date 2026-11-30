@@ -7,7 +7,7 @@ import tomlkit
 
 from . import settings_meta as meta
 from .configuration import normalize_operating_config, read_toml, validate
-from .runtime import Target, effective_config, exclusive, request_session_stop, status, stop
+from .runtime import Target, effective_config, exclusive, release_dead_runtime, request_session_stop, status, stop
 
 
 def _write(value, as_json):
@@ -82,6 +82,8 @@ def main(argv=None):
     stop_unresp_cmd = recovery.add_parser("stop-unresponsive")
     stop_unresp_cmd.add_argument("--confirm", action="store_true", required=True)
     stop_unresp_cmd.add_argument("--expect-instance")
+    release_cmd = recovery.add_parser("release-dead-runtime")
+    release_cmd.add_argument("--confirm", action="store_true", required=True)
 
     args = parser.parse_args(argv)
     try:
@@ -204,6 +206,8 @@ def main(argv=None):
                 _write(actions.clear_stale(target, expect_instance=args.expect_instance), True)
             elif args.action == "stop-unresponsive":
                 _write(actions.stop_unresponsive(target, expect_instance=args.expect_instance), True)
+            elif args.action == "release-dead-runtime":
+                _write(release_dead_runtime(target), True)
         return 0
     except (OSError, RuntimeError, ValueError, KeyError) as exc:
         print(str(exc), file=sys.stderr)

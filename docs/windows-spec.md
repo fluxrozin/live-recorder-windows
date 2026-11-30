@@ -197,6 +197,8 @@ APIキー、署名付きストリームURL、認証トークンなどの秘密�
 
 強制終了で未確定ファイルが残った場合は、次回起動時に回収・検証できるようにしてください。
 
+Windowsのログオフ・シャットダウンで受けた停止は、上記の全体予算とは別に5秒で打ち切る。間に合わない媒体・台帳は次回起動の照合へ残す。ロックが空いていて記録上のプロセスが死んでいる `session_stop` と、停止意図のない実行情報は次回起動時に外してから起動する。`manual_stop` と `recovery_stop` が `endpoint.json` または `stop.json` と一緒に残っているときは外さず、限定復旧まで起動しない。停止完了後に残る停止意図だけでは、明示の起動は続行し、自動再起動はしない。
+
 内部CLI `restart` は同じ対象の安全停止・ロック解放確認後に同じ設定で前面起動する。停止未確認なら終了コード1で再起動しない。既に停止済みなら起動する。既存期限・排他・保護条件を維持する。
 
 ---
@@ -533,7 +535,7 @@ CLI共通オプション `live-recorder --project-root <絶対パス> <command>`
 
 ### 17.1 読取と操作状態の契約
 
-**限定復旧の内部契約（DESIGN、要求§15.4の結果はMUST）**：例 `live-recorder --project-root <絶対パス> recovery inspect --json` は通常のTOML完全ロードを経ず、所有・対象・破損理由・復旧候補・操作可否を非秘密JSONで返す。`repair`／`rollback`／`restore`／`clear-stale`／`stop-unresponsive` 相当の変更入口は明示確認済み対象・候補版／実体を受け、停止・排他・再検査・共通保存／保守を行う。入力形式・コマンド名は実装時にQtと同期して確定する。所有不明は読取限定・非0または明示不可状態とし、通常起動を試みない。復旧は外部通信を有効にしない。
+**限定復旧の内部契約（DESIGN、要求§15.4の結果はMUST）**：例 `live-recorder --project-root <絶対パス> recovery inspect --json` は通常のTOML完全ロードを経ず、所有・対象・破損理由・復旧候補・操作可否を非秘密JSONで返す。`repair`／`rollback`／`restore`／`clear-stale`／`stop-unresponsive`／`release-dead-runtime` 相当の変更入口は明示確認済み対象・候補版／実体を受け、停止・排他・再検査・共通保存／保守を行う。`release-dead-runtime` は死んだプロセスの `session_stop` と意図のない実行情報だけを外し、`manual_stop` と `recovery_stop` は残す。入力形式・コマンド名は実装時にQtと同期して確定する。所有不明は読取限定・非0または明示不可状態とし、通常起動を試みない。復旧は外部通信を有効にしない。
 
 <a id="d-block-1656"></a>
 

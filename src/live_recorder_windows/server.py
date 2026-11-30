@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import secrets
+import sys
 import threading
 import time
 from datetime import UTC, datetime
@@ -28,11 +29,48 @@ from .models import ModelManager
 from .monitor import MonitorScheduler, make_probe_fn
 from .recorder import Events, Recorder, Rejected
 from .recovery import save_last_good
-from .runtime import Target, bound_socket, exclusive, json_bytes, process_creation_time, read_json
+from .runtime import (
+    Target,
+    _release_dead_runtime_locked,
+    bound_socket,
+    exclusive,
+    json_bytes,
+    process_creation_time,
+    read_json,
+)
 from .secrets_env import Secrets
 from .subtitles import SubtitlePipeline
 
 logger = logging.getLogger("live_recorder_windows")
+# Windows closes an app that does not answer shutdown in about 5 seconds.
+SESSION_STOP_BUDGET_SECONDS = 5.0
+_SESSION_CONTROL_TYPES = {2, 5, 6}  # CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT
+
+
+def session_control_handler(ctrl_type: int, flag: threading.Event) -> bool:
+    """Note Windows session end. Other control events stay with their existing handlers."""
+    if ctrl_type in _SESSION_CONTROL_TYPES:
+        flag.set()
+        return True
+    return False
+
+
+def install_session_stop_handler(flag: threading.Event):
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    prototype = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+
+    def _on_ctrl(ctrl_type):
+        return session_control_handler(int(ctrl_type), flag)
+
+    callback = prototype(_on_ctrl)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    if not kernel32.SetConsoleCtrlHandler(callback, True):
+        return None
+    return callback
 
 MAX_BODY = 1024 * 1024
 MUTATIONS = [
@@ -121,6 +159,8 @@ class Service:
         )
         self.monitor = MonitorScheduler(settings, engine, self.recorder, self.events, probe_fn=effective_probe)
         self._maint_stop = threading.Event()
+        self._session_stop = threading.Event()
+        self._session_handler = None
         self._maint_thread: threading.Thread | None = None
         self.last_retention: dict | None = None
         self.tools, self.tools_error = None, None
@@ -252,7 +292,19 @@ class Service:
             "features": {"media_root_ready": self.recording_ready, "recording": "ready" if recording_ok else "held", "external": "held"},
         }, status_code=200 if ready else 503)
 
+    def _session_budget(self) -> bool:
+        if self._session_stop.is_set():
+            return True
+        try:
+            if self.target.stop_intent_file.is_file():
+                body = read_json(self.target.stop_intent_file)
+                return body.get("intent") == "session_stop" and body.get("instance_id") == self.instance_id
+        except (OSError, ValueError):
+            return False
+        return False
+
     async def serve(self, sock):
+        self._session_handler = install_session_stop_handler(self._session_stop)
         self.events.loop = asyncio.get_running_loop()
         config = uvicorn.Config(
             self.app, lifespan="off", access_log=False, log_config=None,
@@ -278,15 +330,23 @@ class Service:
                     self.stopping = True
                     server.should_exit = True
                     break
+                session = self._session_budget()
+                requested = False
                 if self.target.stop_file.exists():
                     request = read_json(self.target.stop_file)
-                    if request.get("instance_id") == self.instance_id:
-                        self.stopping = True
-                        logger.info("graceful stop requested instance_id=%s", self.instance_id)
-                        self._maint_stop.set()
-                        self.reconciler.cancel()
-                        await asyncio.to_thread(self._stop_workers)
-                        server.should_exit = True
+                    requested = request.get("instance_id") == self.instance_id
+                if session or requested:
+                    self.stopping = True
+                    logger.info(
+                        "graceful stop requested instance_id=%s session=%s", self.instance_id, session,
+                    )
+                    self._maint_stop.set()
+                    self.reconciler.cancel()
+                    budget = SESSION_STOP_BUDGET_SECONDS if session else None
+                    await asyncio.to_thread(self._stop_workers, budget)
+                    if session:
+                        server.force_exit = True
+                    server.should_exit = True
                 await asyncio.sleep(0.1)
 
         async with asyncio.TaskGroup() as tasks:
@@ -300,16 +360,19 @@ class Service:
                 self.reconciler.cancel()
                 self._stop_workers()
 
-    def _stop_workers(self) -> None:
+    def _stop_workers(self, budget: float | None = None) -> None:
         with self._stop_lock:
             if self._workers_stopped:
                 return
             self._workers_stopped = True
         runtime = self.settings["runtime"]
-        deadline = time.monotonic() + min(
+        allowance = min(
             float(runtime["shutdown_timeout_seconds"]),
             float(runtime["force_stop_boundary_seconds"]),
         )
+        if budget is not None:
+            allowance = min(allowance, budget)
+        deadline = time.monotonic() + allowance
         self.monitor.stop()
         errors: list[BaseException] = []
 
@@ -338,22 +401,20 @@ def start(target: Target, *, auto_restart: bool = False):
     with exclusive(target.run_lock, create=True):
         if target.has_pending_restore() or target.recovery_marker.exists():
             raise ValueError("未完了の復旧または復元記録があるため起動できません")
-        if auto_restart:
-            if read_maintenance_request(target) is not None:
-                raise ValueError("保守要求が保留中のため自動再起動を抑止しました")
-            if target.stop_file.exists():
+        if auto_restart and read_maintenance_request(target) is not None:
+            raise ValueError("保守要求が保留中のため自動再起動を抑止しました")
+        released = _release_dead_runtime_locked(target)
+        if released["reason"] == "stop_intent_only":
+            if auto_restart:
+                raise ValueError("正常停止後のため自動再起動を抑止しました")
+        elif released["state"] == "held":
+            reason = released["reason"]
+            if auto_restart and reason == "stop_intent":
+                raise ValueError("正常停止後のため自動再起動を抑止しました")
+            if auto_restart and reason == "stop_request":
                 raise ValueError("停止要求が残っているため自動再起動を抑止しました")
-            if target.endpoint.exists():
-                stale = read_json(target.endpoint)
-                stale_id = stale.get("instance_id")
-                if stale.get("project_root") != str(target.root) or not stale_id:
-                    raise ValueError("残存実行情報の所有が一致しないため自動再起動できません")
-                if target.stop_intent_file.is_file() and read_json(target.stop_intent_file).get("instance_id") == stale_id:
-                    raise ValueError("正常停止後のため自動再起動を抑止しました")
-                target.endpoint.unlink()
-            elif target.stop_intent_file.is_file():
-                raise ValueError("正常停止が記録されているため自動再起動を抑止しました")
-        elif target.endpoint.exists() or target.stop_file.exists():
+            if auto_restart and reason == "ownership":
+                raise ValueError("残存実行情報の所有が一致しないため自動再起動できません")
             raise ValueError("前回の停止が確認できません。限定復旧で確認してください")
         raw, settings = target.load()
         data, state, recording = target.directories(settings)

@@ -370,3 +370,164 @@ def test_deleted_local_area_is_uninitialized_until_initialize(tmp_path, monkeypa
     assert ready["reason"] == "ready"
     assert ready["state"] == "inspection_only"
     assert ready["safely_stopped"] is True
+
+
+def test_session_control_handler_marks_only_session_end():
+    import ctypes
+    from threading import Event
+
+    from live_recorder_windows.server import install_session_stop_handler, session_control_handler
+
+    flag = Event()
+    assert session_control_handler(2, flag) is True
+    assert session_control_handler(5, flag) is True
+    assert session_control_handler(6, flag) is True
+    assert flag.is_set()
+    flag.clear()
+    assert session_control_handler(0, flag) is False
+    assert not flag.is_set()
+    if sys.platform == "win32":
+        callback = install_session_stop_handler(flag)
+        assert callback is not None
+        ctypes.windll.kernel32.SetConsoleCtrlHandler(callback, False)
+
+
+def test_release_dead_runtime_keeps_explicit_stops_and_clears_session(tmp_path):
+    if sys.platform != "win32":
+        pytest.skip("Windows CLI and owned filesystem paths")
+    import threading
+
+    from live_recorder_windows.files import write_new
+    from live_recorder_windows.runtime import (
+        Target,
+        exclusive,
+        json_bytes,
+        process_creation_time,
+        release_dead_runtime,
+        request_session_stop,
+    )
+    from live_recorder_windows.server import Service, start
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    root = tmp_path.resolve() / "session_stop"
+    prepare_dedicated(Path.cwd(), root, port)
+    target = Target.resolve(root)
+    command = [sys.executable, "-m", "live_recorder_windows.cli", "--project-root", str(root)]
+
+    def write_runtime(instance: str, *, intent: str | None, pid: int | None = None, stop: bool = False):
+        for path in (target.endpoint, target.stop_file, target.stop_intent_file):
+            path.unlink(missing_ok=True)
+        body = {"project_root": str(target.root), "instance_id": instance}
+        if pid is not None:
+            body["pid"] = pid
+            body["pid_created_at"] = process_creation_time(pid)
+        write_new(target.endpoint, json_bytes(body))
+        if stop or intent is not None:
+            write_new(target.stop_file, json_bytes({"instance_id": instance}))
+        if intent is not None:
+            write_new(target.stop_intent_file, json_bytes({"instance_id": instance, "intent": intent}))
+
+    write_runtime("crash-1", intent=None)
+    cleared = json.loads(subprocess.run(
+        [*command, "recovery", "release-dead-runtime", "--confirm"],
+        capture_output=True, timeout=20, check=True,
+    ).stdout)
+    assert cleared["state"] == "cleared"
+    assert not target.endpoint.exists()
+
+    write_runtime("session-1", intent="session_stop", stop=True)
+    assert release_dead_runtime(target)["state"] == "cleared"
+    assert not target.endpoint.exists() and not target.stop_file.exists() and not target.stop_intent_file.exists()
+
+    write_runtime("manual-1", intent="manual_stop", stop=True)
+    held = release_dead_runtime(target)
+    assert held["state"] == "held" and held["reason"] == "stop_intent"
+    assert target.endpoint.exists() and target.stop_file.exists()
+
+    write_runtime("recover-1", intent="recovery_stop", stop=True)
+    assert release_dead_runtime(target)["reason"] == "stop_intent"
+    assert target.stop_intent_file.exists()
+
+    write_runtime("alive-1", intent=None, pid=os.getpid())
+    assert release_dead_runtime(target)["reason"] == "alive"
+    assert target.endpoint.exists()
+
+    started, unblock = threading.Event(), threading.Event()
+
+    def hold():
+        with exclusive(target.run_lock):
+            started.set()
+            unblock.wait(5)
+
+    worker = threading.Thread(target=hold)
+    worker.start()
+    assert started.wait(2)
+    try:
+        requested = request_session_stop(target, "alive-1")
+    finally:
+        unblock.set()
+        worker.join(3)
+    assert requested["state"] == "stop_requested"
+    assert json.loads(target.stop_intent_file.read_text(encoding="utf-8"))["intent"] == "session_stop"
+    service = Service.__new__(Service)
+    service._session_stop = threading.Event()
+    service.instance_id = "alive-1"
+    service.target = target
+    assert service._session_budget() is True
+    service.instance_id = "other"
+    assert service._session_budget() is False
+    service._session_stop.set()
+    assert service._session_budget() is True
+
+    for path in (target.endpoint, target.stop_file, target.stop_intent_file):
+        path.unlink(missing_ok=True)
+    write_runtime("manual-start", intent="manual_stop", stop=True)
+    with pytest.raises(ValueError, match="前回の停止が確認できません"):
+        start(target)
+    assert target.endpoint.exists()
+
+    for path in (target.endpoint, target.stop_file, target.stop_intent_file):
+        path.unlink(missing_ok=True)
+    write_runtime("session-start", intent="session_stop", stop=True)
+
+    async def started_past_gate(self, sock):
+        raise RuntimeError("started-past-gate")
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr("live_recorder_windows.server.Service.serve", started_past_gate)
+    try:
+        with pytest.raises(RuntimeError, match="started-past-gate"):
+            start(target)
+    finally:
+        monkeypatch.undo()
+    assert not target.stop_file.exists()
+    assert not target.stop_intent_file.exists()
+
+
+def test_explicit_start_continues_after_completed_manual_stop(tmp_path, monkeypatch):
+    if sys.platform != "win32":
+        pytest.skip("Windows CLI and owned filesystem paths")
+    from live_recorder_windows.files import write_new
+    from live_recorder_windows.runtime import Target, json_bytes
+    from live_recorder_windows.server import start
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    root = tmp_path.resolve() / "completed_stop"
+    prepare_dedicated(Path.cwd(), root, port)
+    target = Target.resolve(root)
+    write_new(target.stop_intent_file, json_bytes({"instance_id": "done-1", "intent": "manual_stop"}))
+    with pytest.raises(ValueError, match="正常停止"):
+        start(target, auto_restart=True)
+    assert target.stop_intent_file.is_file()
+
+    async def started_past_gate(self, sock):
+        raise RuntimeError("started-past-gate")
+
+    monkeypatch.setattr("live_recorder_windows.server.Service.serve", started_past_gate)
+    with pytest.raises(RuntimeError, match="started-past-gate"):
+        start(target)
+    assert not target.stop_intent_file.exists()

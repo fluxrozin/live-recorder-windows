@@ -438,7 +438,7 @@ def _adopt_legacy_after_stop(target: Target) -> None:
         return
 
 
-def _request_stop(target: Target, instance_id: str) -> None:
+def _request_stop(target: Target, instance_id: str, *, intent: str = "manual_stop") -> None:
     request = {"instance_id": instance_id}
     if target.stop_file.exists():
         if read_json(target.stop_file) != request:
@@ -446,7 +446,7 @@ def _request_stop(target: Target, instance_id: str) -> None:
         return
     try:
         target.stop_intent_file.unlink(missing_ok=True)
-        write_new(target.stop_intent_file, json_bytes({**request, "intent": "manual_stop"}))
+        write_new(target.stop_intent_file, json_bytes({**request, "intent": intent}))
     except OSError:
         pass
     try:
@@ -464,8 +464,94 @@ def request_session_stop(target: Target, instance_id: str) -> dict:
         or not is_owned_process_alive(endpoint)[0] or read_json(target.endpoint) != endpoint
     ):
         raise ValueError("セッション終了時の停止対象を確認できません")
-    _request_stop(target, instance_id)
+    _request_stop(target, instance_id, intent="session_stop")
     return {"state": "stop_requested", "instance_id": instance_id}
+
+
+_HELD_STOP_INTENTS = {"manual_stop", "recovery_stop"}
+_SESSION_STOP_INTENT = "session_stop"
+
+
+def _optional_json(path: Path) -> dict | None:
+    if not path.is_file():
+        return None
+    body = read_json(path)
+    if not isinstance(body, dict):
+        raise ValueError("実行情報を読めません")
+    return body
+
+
+def _same_instance(body: dict | None, instance_id: str | None) -> bool:
+    if body is None:
+        return True
+    found = body.get("instance_id")
+    if not isinstance(found, str) or not found:
+        return False
+    return instance_id is None or found == instance_id
+
+
+def _release_dead_runtime_locked(target: Target) -> dict:
+    """Drop dead session/crash runtime files. Caller holds the run lock.
+
+    A completed stop leaves only stop-intent.json. That does not block an
+    explicit start. Automatic restart still treats manual_stop and
+    recovery_stop as intentional. Endpoint or stop.json left with those
+    intents stays until limited recovery.
+    """
+    try:
+        endpoint = _optional_json(target.endpoint)
+        stop = _optional_json(target.stop_file)
+        intent = _optional_json(target.stop_intent_file)
+    except (OSError, ValueError):
+        return {"state": "held", "reason": "unreadable", "removed": []}
+    if endpoint is None and stop is None and intent is None:
+        return {"state": "absent", "reason": "absent", "removed": []}
+    if target.has_pending_restore() or target.recovery_marker.exists() or target.maint_request_file.exists():
+        return {"state": "held", "reason": "maintenance", "removed": []}
+
+    instance_id = None
+    if endpoint is not None:
+        if endpoint.get("project_root") != str(target.root) or not isinstance(endpoint.get("instance_id"), str) or not endpoint["instance_id"]:
+            return {"state": "held", "reason": "ownership", "removed": []}
+        if is_owned_process_alive(endpoint)[0]:
+            return {"state": "held", "reason": "alive", "removed": []}
+        instance_id = endpoint["instance_id"]
+    if not _same_instance(stop, instance_id) or not _same_instance(intent, instance_id):
+        return {"state": "held", "reason": "ownership", "removed": []}
+
+    intent_name = intent.get("intent") if intent else None
+    if endpoint is None and stop is None and intent is not None:
+        if intent_name == _SESSION_STOP_INTENT:
+            target.stop_intent_file.unlink()
+            return {"state": "cleared", "reason": "dead_runtime", "removed": [target.stop_intent_file.name]}
+        return {"state": "held", "reason": "stop_intent_only", "removed": []}
+    if intent is not None and intent_name in _HELD_STOP_INTENTS:
+        return {"state": "held", "reason": "stop_intent", "removed": []}
+    if stop is not None and intent_name != _SESSION_STOP_INTENT:
+        return {"state": "held", "reason": "stop_request", "removed": []}
+    if intent is not None and intent_name != _SESSION_STOP_INTENT:
+        return {"state": "held", "reason": "stop_intent", "removed": []}
+    if endpoint is None and intent_name != _SESSION_STOP_INTENT:
+        return {"state": "absent", "reason": "absent", "removed": []}
+
+    removed = []
+    for path in (target.endpoint, target.stop_file, target.stop_intent_file):
+        if path.exists():
+            path.unlink()
+            removed.append(path.name)
+    return {"state": "cleared", "reason": "dead_runtime", "removed": removed}
+
+
+def release_dead_runtime(target: Target) -> dict:
+    """Release dead session/crash runtime files when the run lock is free."""
+    target.check_owner(allow_pending_restore=True)
+    if (
+        not target.run_lock.exists() and not target.endpoint.exists()
+        and not target.stop_file.exists() and not target.stop_intent_file.exists()
+    ):
+        return {"state": "absent", "reason": "absent", "removed": []}
+    with exclusive(target.run_lock, create=True):
+        return _release_dead_runtime_locked(target)
 
 
 def stop(target: Target) -> dict:

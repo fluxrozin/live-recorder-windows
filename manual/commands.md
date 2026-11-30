@@ -8,7 +8,7 @@
 
 | コマンド | 用途・契約 |
 | --- | --- |
-| `uv run --locked live-recorder start [--auto-restart]` | 所有・排他・全 99 キー検証を行いバックエンドを起動（前面実行）。`--auto-restart` は正常停止意図・保守/復元マーカーがない場合のみ陳腐化 endpoint を清掃して再起動 |
+| `uv run --locked live-recorder start [--auto-restart]` | 所有・排他・全 99 キー検証を行いバックエンドを起動（前面実行）。死んだプロセスの `session_stop` と意図のない実行情報は外してから起動する。`endpoint.json` または `stop.json` が残る `manual_stop` / `recovery_stop` では起動しない。停止完了後に残る停止意図だけでは明示の `start` は起動し、`--auto-restart` は起動しない |
 | `uv run --locked live-recorder status [--json]` | 対象の状態（`running` / `stopped` / `uninitialized` / `unknown` / `conflict`）、`restart_allowed`、`maintenance_pending` 等を返す |
 | `uv run --locked live-recorder stop` | 稼働中の所有確認済みインスタンスへ安全停止を要求し収束を待機 |
 | `uv run --locked live-recorder restart` | 安全停止とロック解放を確認後に同一対象を前面起動（停止未確認は終了コード 1） |
@@ -22,6 +22,7 @@
 | `uv run --locked live-recorder config show --effective --json` | Qt 用の非秘密保存値・実効値・再起動待ち・状態 JSON を出力 |
 | `uv run --locked live-recorder recovery inspect --json` | 通常設定ロード不能時の限定読取検査 |
 | `uv run --locked live-recorder recovery clear-stale --confirm [--expect-instance ID]` | ロック解放・所有・起動世代を確認して残存実行情報を整理 |
+| `uv run --locked live-recorder recovery release-dead-runtime --confirm` | ロックが空いていてプロセスが死んでいる `session_stop` と意図のない実行情報だけを外す。`manual_stop` / `recovery_stop` は残す。トレイのサインイン後起動が設定読取の前に呼ぶ |
 | `uv run --locked live-recorder recovery stop-unresponsive --confirm [--expect-instance ID]` | 所有確認済みの無応答対象に停止を要求し、必要時のみ同じプロセスの終了を確認 |
 | `uv run --locked live-recorder recovery repair --source {last-good\|defaults} --confirm` | 停止・排他確認後に破損設定を安全修復 |
 | `uv run --locked live-recorder recovery restore <CANDIDATE> --confirm` | 初期製品では提供しない。受け付けて終了コード 1 を返す。停止中の差し替えは利用者自身がファイルを置き換える |

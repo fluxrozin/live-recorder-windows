@@ -11,7 +11,6 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
-#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QFormLayout>
@@ -85,7 +84,7 @@ void writeOwnedStopFiles(const QString &projectRoot, const QString &instanceId) 
             return;
         file.write(QJsonDocument(body).toJson(QJsonDocument::Compact));
     };
-    writeIfAbsent(QDir(control).filePath("stop-intent.json"), {{"instance_id", instanceId}, {"intent", "manual_stop"}});
+    writeIfAbsent(QDir(control).filePath("stop-intent.json"), {{"instance_id", instanceId}, {"intent", "session_stop"}});
     writeIfAbsent(QDir(control).filePath("stop.json"), {{"instance_id", instanceId}});
 }
 
@@ -466,6 +465,19 @@ private:
     }
 
     void bootstrapConfig() {
+        // 死んだセッション終了・強制終了の実行情報があると、最初の設定読取が失敗する。一度だけ外してから読む。
+        if (initialLaunch_ && !selfTest_ && !runtimeReleased_) {
+            runtimeReleased_ = true;
+            runCli({"recovery", "release-dead-runtime", "--confirm"}, kBootstrapTimeoutMs,
+                [this](int, const QByteArray &, const QByteArray &, bool) {
+                    loadEffectiveConfig();
+                });
+            return;
+        }
+        loadEffectiveConfig();
+    }
+
+    void loadEffectiveConfig() {
         runCli({"config", "show", "--effective", "--json"}, kBootstrapTimeoutMs,
             [this](int code, const QByteArray &out, const QByteArray &err, bool timedOut) {
                 const auto doc = QJsonDocument::fromJson(out).object();
@@ -803,35 +815,15 @@ private:
     }
 
     void requestSessionStop() {
+        // ここで停止CLIを待つと WM_QUERYENDSESSION が戻らず、Windowsの再起動が止まる。
         retryTimer_.stop();
-        if (lastOwnedInstanceId_.isEmpty() || cliPath_.isEmpty())
-            return;
         manualStopExpected_ = true;
-        logLine(QStringLiteral("session commit requested; submitting safe stop signal"));
-        QProcess request;
-        hideCliWindow(request);
-        request.setWorkingDirectory(projectRoot_);
-        request.setStandardInputFile(QProcess::nullDevice());
-        QElapsedTimer elapsed;
-        elapsed.start();
-        request.start(cliPath_, {"--project-root", projectRoot_, "stop", "--request-session-stop", lastOwnedInstanceId_});
-        const int budget = shutdownTimeoutMs_;
-        bool accepted = false;
-        if (request.waitForStarted(budget)) {
-            const int remaining = budget - static_cast<int>(elapsed.elapsed());
-            accepted = remaining > 0 && request.waitForFinished(remaining)
-                && request.exitStatus() == QProcess::NormalExit && request.exitCode() == 0;
-        }
-        if (accepted) {
-            logLine(QStringLiteral("session stop signal accepted; completion left to backend"));
+        if (lastOwnedInstanceId_.isEmpty()) {
+            logLine(QStringLiteral("session commit requested; owned instance unknown"));
             return;
         }
         writeOwnedStopFiles(projectRoot_, lastOwnedInstanceId_);
-        if (request.state() != QProcess::NotRunning) {
-            request.kill();
-            request.waitForFinished(100);
-        }
-        logLine(QStringLiteral("session stop signal not confirmed"));
+        logLine(QStringLiteral("session stop files written; completion left to backend"));
     }
 
     void scheduleFiniteRestart() {
@@ -1110,6 +1102,7 @@ private:
     QStringList pendingLogs_;
     bool selfTest_ = false;
     bool initialLaunch_ = true;
+    bool runtimeReleased_ = false;
     bool uninitializedTarget_ = false;
     bool configLoaded_ = false;
     QString currentVisualState_ = QStringLiteral("transition");
