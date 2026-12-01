@@ -132,6 +132,11 @@ html:is([data-stale="true"], [data-hidden="true"]) .badge.pulse i { animation: n
 .kv .mon-service { font-weight: 650; line-height: 1.3; }
 .kv .mon-name .badge { flex: none; }
 .kv dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
+.kv .span-fold { display: inline-block; max-width: 100%; text-align: right; }
+.kv .span-fold summary { cursor: pointer; }
+.kv .span-fold summary::-webkit-details-marker { color: var(--lr-text-muted); }
+.kv .span-fold ul { list-style: none; margin: 6px 0 0; padding: 0; }
+.kv .span-fold li { display: flex; justify-content: flex-end; gap: 8px; padding: 2px 0; }
 dl.kv { margin: 0; }
 .meter-row { display: flex; justify-content: space-between; gap: 12px; font-weight: 600; margin-bottom: 6px; }
 .cap-breakdown { margin-top: 14px; font-size: var(--lr-fs-aux); font-weight: 650; }

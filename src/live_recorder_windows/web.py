@@ -35,9 +35,19 @@ from .files import checked_local_path
 from .host_resources import sample_resources
 from .logs import LEVELS as LOG_LEVELS
 from .logs import read_logs
+from .monitor import max_patrol_interval_seconds
 from .recorder import METRICS_INTERVAL_MS, MODE_LABEL, REQUEST_ID, SERVICE_LABEL, Rejected
 from .secrets_env import ALL_LABELS, LABELS, SPEECH_LABELS, SecretEnvironmentLocked
 from .streamers import StreamerError, avatar_mark
+
+
+def _span_seconds(value: float | None) -> str:
+    if value is None:
+        return "—"
+    rounded = round(float(value), 1)
+    if abs(rounded - round(rounded)) < 0.05:
+        return f"{round(rounded):.0f}秒"
+    return f"{rounded:.1f}秒"
 from .tiktok import USER_NOT_FOUND_REASON
 
 logger = logging.getLogger("live_recorder_windows")
@@ -253,6 +263,44 @@ class Web:
                 "available": available, "reason": reason, "failures": list(self.recorder.failures)[:3],
                 "system": self.system_model()}
 
+    def monitor_span(self) -> dict:
+        """監視ONの登録者から、サービス別の確認間隔と、その最長を返す。"""
+        mon = self.settings["monitoring"]
+        with self.service.engine.connect() as connection:
+            counted = connection.execute(sa.select(streamers.c.platform, sa.func.count()).where(
+                streamers.c.registered.is_(True),
+                streamers.c.archived_at.is_(None),
+                streamers.c.monitoring_enabled.is_(True),
+            ).group_by(streamers.c.platform)).all()
+        counts = {row[0]: int(row[1]) for row in counted}
+        with self.recorder.lock:
+            twitcasting_live = any(item.platform == "twitcasting" for item in self.recorder.active.values())
+        services = []
+        longest = None
+        for platform, label in (("tiktok", "TikTok"), ("twitcasting", "ツイキャス")):
+            count = counts.get(platform, 0)
+            halved = platform == "twitcasting" and twitcasting_live and count > 0
+            seconds = max_patrol_interval_seconds(
+                mon[f"{platform}_monitor_rate"],
+                mon[f"{platform}_per_streamer_interval_seconds"],
+                count,
+                halved=halved,
+            )
+            if count == 0 or seconds is None:
+                text = "対象なし"
+            else:
+                note = f"{count}人" + ("・録画中" if halved else "")
+                text = f"{_span_seconds(seconds)}（{note}）"
+            item = {"label": label, "text": text, "seconds": seconds}
+            services.append(item)
+            if seconds is not None and (longest is None or seconds > longest["seconds"]):
+                longest = item
+        if longest is None:
+            closed = "対象なし"
+        else:
+            closed = f"{longest['label']} {longest['text']}"
+        return {"closed": closed, "services": services}
+
     def system_model(self):
         service = self.service
         names = self.settings["credentials"]
@@ -377,7 +425,7 @@ class Web:
 
     async def dashboard(self, request: Request):
         return self.render("dashboard.html", **self.frame("dash", "ダッシュボード"), **self.dashboard_model(),
-                           summary=await self.dashboard_diagnostics())
+                           summary=await self.dashboard_diagnostics(), monitor_span=self.monitor_span())
 
     async def partial(self, region: str, request: Request):
         if region not in {"head", "kpi", "sessions", "side", "history"}:
@@ -387,7 +435,7 @@ class Web:
             return self.render("_dash_head.html", available=available, reason=reason)
         if region == "side":
             return self.render("_dash_side.html", capacity=self.capacity(), system=self.system_model(),
-                               summary=await self.dashboard_diagnostics())
+                               summary=await self.dashboard_diagnostics(), monitor_span=self.monitor_span())
         if region == "history":
             history, _ = self.recorder.history(1, 5, None, None)
             return self.render("_dash_history.html", history=history)

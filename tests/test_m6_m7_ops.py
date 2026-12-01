@@ -64,9 +64,9 @@ def test_distribution_config_98_keys_and_safe_defaults():
     assert dist["monitoring"]["tiktok_monitor_rate"] == 5
     assert dist["monitoring"]["tiktok_min_gap_seconds"] == 3.0
     assert dist["monitoring"]["tiktok_per_streamer_interval_seconds"] == 30
-    assert dist["monitoring"]["twitcasting_monitor_rate"] == 10
+    assert dist["monitoring"]["twitcasting_monitor_rate"] == 45
     assert dist["monitoring"]["twitcasting_min_gap_seconds"] == 1.0
-    assert dist["monitoring"]["twitcasting_per_streamer_interval_seconds"] == 15
+    assert dist["monitoring"]["twitcasting_per_streamer_interval_seconds"] == 3
 
 
 def test_icon_assets_complete_and_verified():

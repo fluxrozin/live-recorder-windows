@@ -728,7 +728,7 @@ def test_custom_order_mode_succeeds_on_legacy_config_toml(tmp_path):
         assert "existing_recording_roots" not in saved_text
         assert "existing_roots_confirmed" not in saved_text
         assert saved["monitoring"]["tiktok_min_gap_seconds"] == 3.0
-        assert saved["monitoring"]["twitcasting_per_streamer_interval_seconds"] == 15
+        assert saved["monitoring"]["twitcasting_per_streamer_interval_seconds"] == 3
 
         # カスタム順の配信者2名以上で標準6点SVGグリップ（#i-grip）が描画され、⋮⋮テキストは使われない
         assert client.post("/api/v1/streamers", json={"platform": "tiktok", "identifier": "u_one", "display_name": "One"}, headers=headers).status_code == 201

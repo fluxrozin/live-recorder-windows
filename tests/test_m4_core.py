@@ -9,7 +9,7 @@ import pytest
 from live_recorder_windows.capture import Broadcast, Comment, safe_streamer_dir
 from live_recorder_windows.configuration import read_toml
 from live_recorder_windows.database import broadcasts, open_database, sessions
-from live_recorder_windows.monitor import MonitorScheduler, ProbeResult
+from live_recorder_windows.monitor import MonitorScheduler, ProbeResult, max_patrol_interval_seconds
 from live_recorder_windows.recorder import Events
 from live_recorder_windows.retry_budget import (
     budget_owner_key,
@@ -33,6 +33,16 @@ from live_recorder_windows.streamers import (
 )
 from live_recorder_windows.tiktok import TikTokCommentBuffer, parse_room_response
 from live_recorder_windows.twitcasting import parse_ws_anonymous_number, probe_current_live_response
+
+
+def test_max_patrol_interval_follows_monitored_count():
+    assert max_patrol_interval_seconds(45, 3, 0) is None
+    assert max_patrol_interval_seconds(45, 3, 1) == 3
+    assert max_patrol_interval_seconds(45, 3, 2) == 3
+    assert max_patrol_interval_seconds(45, 3, 3) == pytest.approx((60 / 45 + 0.1) * 3)
+    assert max_patrol_interval_seconds(45, 3, 2, halved=True) == pytest.approx((60 / 45 + 0.1) * 4)
+    assert max_patrol_interval_seconds(5, 30, 2) == 30
+    assert max_patrol_interval_seconds(5, 30, 3) == pytest.approx((60 / 5 + 0.1) * 3)
 
 
 def test_streamer_input_normalization_and_rejection():
@@ -623,9 +633,9 @@ def test_tiktok_rate_redesign_advanced_settings_and_403_no_global_cooldown(tmp_p
     assert loaded["monitoring"]["tiktok_min_gap_seconds"] == 3.0
     assert loaded["monitoring"]["tiktok_per_streamer_interval_seconds"] == 30
     assert loaded["monitoring"]["twitcasting_min_gap_seconds"] == 1.0
-    assert loaded["monitoring"]["twitcasting_per_streamer_interval_seconds"] == 15
+    assert loaded["monitoring"]["twitcasting_per_streamer_interval_seconds"] == 3
 
-    # 3) Per-streamer polling intervals enforced in MonitorScheduler (TikTok 30s, TwitCasting 15s).
+    # 3) Per-streamer polling intervals enforced in MonitorScheduler (TikTok 30s, TwitCasting 3s).
     _, settings = read_toml(Path("config.toml"))
     settings["monitoring"]["tiktok_min_gap_seconds"] = 0.0
     settings["monitoring"]["twitcasting_min_gap_seconds"] = 0.0
@@ -661,10 +671,16 @@ def test_tiktok_rate_redesign_advanced_settings_and_403_no_global_cooldown(tmp_p
         assert calls["tiktok"] == 2
 
         sched._tick_once("twitcasting", now_monotonic=100.0)
-        sched._tick_once("twitcasting", now_monotonic=110.0)  # +10s (< 15s) -> skipped!
+        sched._tick_once("twitcasting", now_monotonic=102.0)  # +2s (< 3s) -> skipped!
         assert calls["twitcasting"] == 1
-        sched._tick_once("twitcasting", now_monotonic=115.0)  # +15s -> allowed!
+        sched._tick_once("twitcasting", now_monotonic=103.0)  # +3s -> allowed!
         assert calls["twitcasting"] == 2
+        interval = (60.0 / settings["monitoring"]["twitcasting_monitor_rate"]) + 0.1
+        skipped = sched._status["twitcasting"].skipped_internal
+        assert sched._patrol_delay("twitcasting", 103.0, 0.0, interval) == pytest.approx(interval)
+        assert sched._patrol_delay("twitcasting", 105.0, 0.0, interval) == pytest.approx(1.0)
+        assert sched._patrol_delay("twitcasting", 106.0, 0.0, interval) == 0
+        assert sched._status["twitcasting"].skipped_internal == skipped
     finally:
         engine.dispose()
 

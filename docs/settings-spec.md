@@ -117,9 +117,9 @@ TwitCasting Client ID／Client Secret・Euler Stream API Keyは「詳細設定�
 | 高度設定 `monitoring.tiktok_monitor_rate` | 有限数・回/分 | 5 | 0より大きく10以下 | 再起動。定期巡回レート |
 | 高度設定 `monitoring.tiktok_min_gap_seconds` | 有限数・秒 | 3.0 | 0〜60 | 再起動。公開room APIの最小リクエスト間隔 |
 | 高度設定 `monitoring.tiktok_per_streamer_interval_seconds` | 整数・秒 | 30 | 1〜3600 | 再起動。同一配信者の最小定期巡回間隔 |
-| 高度設定 `monitoring.twitcasting_monitor_rate` | 有限数・回/分 | 10 | 0より大きく60以下 | 再起動。定期巡回レート |
+| 高度設定 `monitoring.twitcasting_monitor_rate` | 有限数・回/分 | 45 | 0より大きく60以下 | 再起動。定期巡回レート |
 | 高度設定 `monitoring.twitcasting_min_gap_seconds` | 有限数・秒 | 1.0 | 0〜60 | 再起動。公式APIの最小リクエスト間隔 |
-| 高度設定 `monitoring.twitcasting_per_streamer_interval_seconds` | 整数・秒 | 15 | 1〜3600 | 再起動。同一配信者の最小定期巡回間隔 |
+| 高度設定 `monitoring.twitcasting_per_streamer_interval_seconds` | 整数・秒 | 3 | 1〜3600 | 再起動。同一配信者の最小定期巡回間隔 |
 | 高度設定 `max_concurrent_recordings` → `recording.max_concurrent_recordings`                              | 整数・本         | 3                 | 1〜20                                                                     | 再起動。起動中はスナップショットを使い、上限を下げても稼働中の録画は止めない                                                            |
 | 録画 `recording_quality` → `recording.recording_quality`                                              | 列挙             | `best`            | `best`, `high`, `medium`                                                  | 次の録画試行、進行中の入力は変更しない（§6.2）                                                                  |
 | 録画 `recording_root` → `paths.recording_root`                                                        | 文字列・絶対パス | `D:\LiveRecorder` | Windowsローカルドライブ配下、安全な実体・権限・マウント・ルート分離を検証 | 新規セッションの録画から、同一セッションの再接続・既存ファイルは固定ルートを維持                                |

@@ -34,6 +34,21 @@ class ProbeResult:
     budget_wait: bool = False
 
 
+def patrol_attempt_seconds(rate: float) -> float:
+    """持続レートから、確認1回の最短間隔（秒）を求める。"""
+    return (60.0 / float(rate)) + 0.1
+
+
+def max_patrol_interval_seconds(
+    rate: float, per_streamer_seconds: float, monitored: int, *, halved: bool = False,
+) -> float | None:
+    """監視ONの人数で伸びる、1人あたりの確認間隔（秒）。対象が無ければ None。"""
+    if monitored <= 0 or rate <= 0:
+        return None
+    spacing = patrol_attempt_seconds(rate) * (2.0 if halved else 1.0)
+    return max(float(per_streamer_seconds), monitored * spacing)
+
+
 def _should_backoff(probe: ProbeResult) -> bool:
     if probe.state in {"LIVE", "OFFLINE"}:
         return False
@@ -112,7 +127,7 @@ class MonitorScheduler:
                     "platform": platform,
                     "configured_rate": self._rate_for(platform),
                     "min_gap_seconds": float(mon.get(f"{platform}_min_gap_seconds", 3.0 if platform == "tiktok" else 1.0)),
-                    "per_streamer_interval_seconds": int(mon.get(f"{platform}_per_streamer_interval_seconds", 30 if platform == "tiktok" else 15)),
+                    "per_streamer_interval_seconds": int(mon.get(f"{platform}_per_streamer_interval_seconds", 30 if platform == "tiktok" else 3)),
                     "sent_count": st.sent_count,
                     "skipped_internal": st.skipped_internal,
                     "last_error": st.last_error,
@@ -125,33 +140,97 @@ class MonitorScheduler:
             return result
 
     def _loop(self, platform: str) -> None:
+        next_allowed = 0.0
         while not self.stop_event.is_set():
             rate = self._rate_for(platform)
             interval = (60.0 / rate) + 0.1
             with self.lock:
                 self._status[platform].configured_rate = rate
-            if not self.settings["runtime"]["disable_scheduler"] and self.probe_fn is not None:
-                try:
-                    self._tick_once(platform)
-                except Exception as exc:
-                    error = type(exc).__name__
-                    with self.lock:
-                        previous = self._status[platform].cycle_error
-                        self._status[platform].cycle_error = error
-                    if previous != error:
-                        logger.warning("monitor cycle failed platform=%s error=%s", platform, error)
-                        self.events.notify("dashboard", "system")
-                else:
-                    with self.lock:
-                        previous = self._status[platform].cycle_error
-                        self._status[platform].last_cycle_at = datetime.now(UTC).isoformat()
-                        self._status[platform].cycle_error = None
-                    if previous:
-                        self.events.notify("dashboard", "system")
-            next_poll = time.monotonic() + interval
-            while (remaining := next_poll - time.monotonic()) > 0:
-                if self.stop_event.wait(min(remaining, 86_400)):
+            if self.settings["runtime"]["disable_scheduler"] or self.probe_fn is None:
+                if self.stop_event.wait(min(interval, 86_400)):
                     return
+                continue
+            delay = self._patrol_delay(platform, time.monotonic(), next_allowed, interval)
+            if delay > 0:
+                if self.stop_event.wait(min(delay, 86_400)):
+                    return
+                with self.lock:
+                    if self._status[platform].cycle_error is None:
+                        self._status[platform].last_cycle_at = datetime.now(UTC).isoformat()
+                continue
+            try:
+                self._tick_once(platform)
+            except Exception as exc:
+                error = type(exc).__name__
+                with self.lock:
+                    previous = self._status[platform].cycle_error
+                    self._status[platform].cycle_error = error
+                if previous != error:
+                    logger.warning("monitor cycle failed platform=%s error=%s", platform, error)
+                    self.events.notify("dashboard", "system")
+            else:
+                with self.lock:
+                    previous = self._status[platform].cycle_error
+                    self._status[platform].last_cycle_at = datetime.now(UTC).isoformat()
+                    self._status[platform].cycle_error = None
+                if previous:
+                    self.events.notify("dashboard", "system")
+            next_allowed = time.monotonic() + interval
+
+    def _patrol_delay(self, platform: str, now_m: float, next_allowed: float, interval: float) -> float:
+        """次の確認まで待つ秒数。0なら今すぐ1人を確認する。間隔未了の待機は見送りに数えない。"""
+        due_at = self._next_due_at(platform, now_m)
+        if due_at is None:
+            return interval
+        return min(interval, max(0.0, max(due_at, next_allowed) - now_m))
+
+    def _next_due_at(self, platform: str, now_m: float) -> float | None:
+        """次に確認できる単調時刻。監視対象が無ければ None。既に期限なら now_m 以下。"""
+        with self.recorder.lock:
+            active_streamer_ids = [
+                item.streamer_id for item in self.recorder.active.values()
+                if item.platform == platform and item.streamer_id is not None
+            ]
+        with self.engine.connect() as connection:
+            targets = connection.execute(
+                sa.select(streamers).where(
+                    streamers.c.platform == platform,
+                    streamers.c.registered.is_(True),
+                    streamers.c.archived_at.is_(None),
+                    streamers.c.monitoring_enabled.is_(True),
+                )
+            ).all()
+            active_rows = []
+            if active_streamer_ids:
+                active_rows = connection.execute(
+                    sa.select(streamers).where(streamers.c.id.in_(active_streamer_ids))
+                ).all()
+        if not targets and not active_rows:
+            return None
+        per_streamer_gap = (
+            float(self.settings["monitoring"].get("tiktok_per_streamer_interval_seconds", 30))
+            if platform == "tiktok"
+            else float(self.settings["monitoring"].get("twitcasting_per_streamer_interval_seconds", 3))
+        )
+        with self.lock:
+            backoffs = self._backoff_until.copy()
+            checked = self._last_checked_monotonic.copy()
+        earliest: float | None = None
+        seen: set[int] = set()
+        for row in (*active_rows, *targets):
+            candidate = dict(row._mapping)
+            if candidate["id"] in seen:
+                continue
+            seen.add(candidate["id"])
+            running = self.recorder.find_active_for_account(platform, candidate["normalized_id"])
+            if running is None and backoffs.get(candidate["id"], 0.0) > now_m:
+                ready = backoffs[candidate["id"]]
+            else:
+                last = checked.get(candidate["id"])
+                ready = now_m if last is None or per_streamer_gap <= 0 else last + per_streamer_gap
+            if earliest is None or ready < earliest:
+                earliest = ready
+        return earliest
 
     def _tick_once(self, platform: str, *, now_monotonic: float | None = None) -> None:
         if platform == "twitcasting":
@@ -189,7 +268,7 @@ class MonitorScheduler:
         per_streamer_gap = (
             float(self.settings["monitoring"].get("tiktok_per_streamer_interval_seconds", 30))
             if platform == "tiktok"
-            else float(self.settings["monitoring"].get("twitcasting_per_streamer_interval_seconds", 15))
+            else float(self.settings["monitoring"].get("twitcasting_per_streamer_interval_seconds", 3))
         )
         with self.lock:
             backoffs = self._backoff_until.copy()

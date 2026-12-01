@@ -13,6 +13,7 @@ from live_recorder_windows.database import open_database, segments
 from live_recorder_windows.media import MediaTools
 from live_recorder_windows.runtime import Target, prepare_dedicated
 from live_recorder_windows.server import Service
+from live_recorder_windows.streamers import create_streamer
 from live_recorder_windows.subtitles import parse_srt, render_ass
 
 
@@ -195,6 +196,7 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
                 assert 'id="resources-title"' not in resp.text
                 assert 'data-region="resources"' not in resp.text
                 assert 'id="capacity-title"' in resp.text
+                assert "最大監視間隔" in resp.text
             if path == "/system":
                 assert resp.text.find('id="resources-title"') < resp.text.find('id="cap-title"')
                 assert 'data-region="resources"' in resp.text
@@ -392,9 +394,9 @@ def test_system_monitor_quota_display(tmp_path):
         assert mon["tiktok"]["configured_rate"] == 5.0
         assert mon["tiktok"]["min_gap_seconds"] == 3.0
         assert mon["tiktok"]["per_streamer_interval_seconds"] == 30
-        assert mon["twitcasting"]["configured_rate"] == 10.0
+        assert mon["twitcasting"]["configured_rate"] == 45.0
         assert mon["twitcasting"]["min_gap_seconds"] == 1.0
-        assert mon["twitcasting"]["per_streamer_interval_seconds"] == 15
+        assert mon["twitcasting"]["per_streamer_interval_seconds"] == 3
 
         for path in ("/system", "/partials/system"):
             r = client.get(path)
@@ -402,7 +404,7 @@ def test_system_monitor_quota_display(tmp_path):
             assert '<span class="mon-service">TikTok</span>' in r.text
             assert '<span class="mon-service">ツイキャス</span>' in r.text
             assert "持続 5 回/分 · バースト 3 秒 · 同一配信者 30 秒" in r.text
-            assert "持続 10 回/分 · バースト 1 秒 · 同一配信者 15 秒" in r.text
+            assert "持続 45 回/分 · バースト 1 秒 · 同一配信者 3 秒" in r.text
             assert "TikTok（持続" not in r.text
             tiktok_at = r.text.index('<span class="mon-service">TikTok</span>')
             twitcasting_at = r.text.index('<span class="mon-service">ツイキャス</span>')
@@ -413,6 +415,18 @@ def test_system_monitor_quota_display(tmp_path):
             assert ">外部接続：保留中<" not in r.text
             assert ">外部接続：有効<" not in r.text
             assert "· 外部接続：" not in r.text
+        side = client.get("/partials/dashboard/side")
+        assert side.status_code == 200
+        assert "最大監視間隔" in side.text
+        assert 'data-view-id="monitor-span"' in side.text
+        assert "<summary>対象なし</summary>" in side.text
+        assert ">TikTok</span> <span>対象なし</span>" in side.text
+        assert ">ツイキャス</span> <span>対象なし</span>" in side.text
+        create_streamer(engine, platform="tiktok", identifier="span_tt")
+        create_streamer(engine, platform="twitcasting", identifier="span_tc")
+        opened = client.get("/partials/dashboard/side").text
+        assert "<summary>TikTok 30秒（1人）</summary>" in opened
+        assert ">ツイキャス</span> <span>3秒（1人）</span>" in opened
     finally:
         engine.dispose()
 
