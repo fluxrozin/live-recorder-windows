@@ -1,4 +1,4 @@
-"""コメント字幕の区間割当、補正の公開時保存、録画詳細の補正入力。"""
+"""コメント字幕の区間割当、補正の公開時保存、字幕ビューワーの補正入力。"""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlalchemy as sa
 from fastapi.testclient import TestClient
 
-from live_recorder_windows.comment_srt import SegmentClock, assign_comments
+from live_recorder_windows.comment_srt import SegmentClock, assign_comments, place_comments
 from live_recorder_windows.database import broadcasts, comments, open_database, segments, sessions
 from live_recorder_windows.files import file_identity
 from live_recorder_windows.runtime import Target, prepare_dedicated
@@ -55,6 +55,52 @@ def test_overlapping_windows_keep_the_lower_segment_number():
     ]
     assigned = assign_comments([comment], clocks)
     assert assigned.cues["earlier"] and not assigned.cues["later"]
+
+
+def _placements(rows, clocks, display_ms=3_000):
+    return place_comments(rows, clocks, display_ms)
+
+
+def test_viewer_places_comments_outside_the_file_without_duplicating():
+    start = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    clocks = [
+        SegmentClock("a", 1, start, 10_000, 0),
+        SegmentClock("b", 2, start + timedelta(seconds=12), 10_000, 0),
+    ]
+    before = _row(1, start - timedelta(milliseconds=800), "開始前")
+    gap = _row(2, start + timedelta(seconds=11), "あいだ")
+    after = _row(3, start + timedelta(seconds=23), "終了後")
+    inside = _row(4, start + timedelta(seconds=14), "次の区間")
+    untimed = _row(5, start, "時刻なし")
+    untimed.posted_at = None
+    untimed.received_at = None
+    placed = {item.comment_id: item for item in _placements([before, gap, after, inside, untimed], clocks)}
+
+    assert placed[1].segment_id == "a" and placed[1].start_ms == -800 and placed[1].in_file is False
+    assert placed[1].end_ms == 2_200
+    assert placed[2].segment_id == "b" and placed[2].start_ms == -1_000 and placed[2].in_file is False
+    assert placed[3].segment_id == "b" and placed[3].start_ms == 11_000 and placed[3].in_file is False
+    assert placed[3].end_ms == 14_000
+    assert placed[4].segment_id == "b" and placed[4].start_ms == 2_000 and placed[4].in_file is True
+    assert placed[4].end_ms == 5_000
+    assert placed[5].segment_id == "a" and placed[5].start_ms is None and placed[5].in_file is False
+    assert [item.segment_id for item in placed.values()].count("a") == 2
+    assert [item.segment_id for item in placed.values()].count("b") == 3
+
+
+def test_viewer_offset_moves_a_comment_across_zero_without_clamping_the_file_rule():
+    start = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    early = _row(1, start - timedelta(milliseconds=500), "境界")
+    inside = _row(2, start + timedelta(seconds=9), "末尾")
+    clocks = [SegmentClock("a", 1, start, 10_000, 0)]
+    before = _placements([early, inside], clocks)[0]
+    assert before.start_ms == -500 and before.in_file is False
+    crossed = _placements([early], [SegmentClock("a", 1, start, 10_000, 500)])[0]
+    assert crossed.start_ms == 0 and crossed.in_file is True
+    tail = [item for item in _placements([inside], clocks) if item.comment_id == 2][0]
+    assert tail.in_file is True and tail.end_ms == 10_000
+    assigned = assign_comments([early], clocks)
+    assert assigned.excluded == 1 and not assigned.cues["a"]
 
 
 def test_offset_persists_only_after_publish_and_detail_shows_editor(tmp_path, monkeypatch):
@@ -146,12 +192,28 @@ def test_offset_persists_only_after_publish_and_detail_shows_editor(tmp_path, mo
         client = TestClient(service.app, base_url="http://127.0.0.1:18094")
         page = client.get(f"/partials/recordings/{session_id}")
         assert page.status_code == 200
-        assert 'data-sync-offset="' + first_id + '"' in page.text
-        assert 'value="5000"' in page.text
+        assert "data-sync-offset=" not in page.text
+        assert f'href="/subtitles/{first_id}"' in page.text
         assert "範囲外 1 件" in page.text
         assert "受信時刻 1 件" in page.text
-        assert "ツイキャスの投稿時刻は秒単位です。" in page.text
         assert "媒体は書込期間より10.0秒短い" in page.text
+        listing = client.get("/subtitles")
+        assert listing.status_code == 200 and "demo" in listing.text and "収集中（区間未確定）" in listing.text
+        assert client.get("/subtitles/search?q=本編").status_code == 200
+        assert "本編" in client.get("/subtitles/search?q=本編").text
+        viewer = client.get(f"/subtitles/{first_id}")
+        assert viewer.status_code == 200
+        assert 'data-sync-offset="' + first_id + '"' in viewer.text
+        assert 'data-base="5000"' in viewer.text
+        assert "開始前" in viewer.text and "ファイルに含まれません" in viewer.text
+        assert "ツイキャスの投稿時刻は秒単位です。" in viewer.text
+        before = client.get(f"/partials/subtitles/{first_id}?sync_offset_ms=-400")
+        assert before.status_code == 200 and "未保存の補正" in before.text
+        with engine.connect() as connection:
+            preview_offset = connection.execute(sa.select(segments.c.sync_offset_ms).where(segments.c.id == first_id)).scalar_one()
+        assert preview_offset == 5_000
+        for gone in ("/comments", "/speech", "/speech/cues", "/partials/comments", "/partials/speech", "/partials/speech/cues"):
+            assert client.get(gone).status_code == 404
         headers = {"X-CSRF-Token": service.csrf, "Origin": "http://127.0.0.1:18094"}
         response = client.post(
             f"/api/v1/segments/{first_id}/comment-srt", headers=headers, json={"sync_offset_ms": 1500},

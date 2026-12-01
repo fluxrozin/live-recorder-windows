@@ -74,9 +74,12 @@ SEGMENT_ID = re.compile(r"[A-Za-z0-9_-]{8,65}")
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 NAV = [
     ("運用・データ", [("/", "dash", "ダッシュボード"), ("/streamers", "users", "配信者一覧"), ("/recordings", "film", "録画履歴"),
-                  ("/comments", "chat", "コメント"), ("/speech", "mic", "音声字幕")]),
+                  ("/subtitles", "caption", "字幕")]),
     ("管理", [("/system", "pulse", "システム状態"), ("/logs", "list", "ログ"), ("/settings", "gear", "設定")]),
 ]
+SRT_STATES = ("pending", "running", "held", "valid", "none", "failed")
+ASS_STATES = ("pending", "running", "blocked", "failed", "completed", "partial", "empty")
+SPEECH_STATES = ("pending", "running", "blocked", "failed", "completed", "empty")
 REC_LABEL = {"valid": "保存済み", "held": "保留", "active": "録画中"}
 SRT_LABEL = {"valid": "完了", "none": "対象なし", "held": "保留", "pending": "待機中", None: "—"}
 SPEECH_LABEL = {"pending": "待機中", "running": "処理中", "completed": "完了", "empty": "発話なし", "failed": "失敗", "blocked": "保留", None: "—"}
@@ -120,7 +123,7 @@ class Web:
         self.asset_v = asset_version()
         self.env = Environment(loader=FileSystemLoader(ROOT / "templates"), autoescape=select_autoescape(["html"]), trim_blocks=True, lstrip_blocks=True)
         self.env.filters.update(
-            dt=self.dt, size=self.size, hms=self.hms,
+            dt=self.dt, dtms=self.dtms, size=self.size, hms=self.hms, cue=self.cue_clock,
             svc=lambda v: SERVICE_LABEL.get(v, v), mode=lambda v: MODE_LABEL.get(v, v),
             rec=lambda v: REC_LABEL.get(v, v), srt=lambda v: SRT_LABEL.get(v, v),
             sp=lambda v: SPEECH_LABEL.get(v, v), ass=lambda v: ASS_LABEL.get(v, v),
@@ -136,15 +139,19 @@ class Web:
         app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
         for path, handler in {
             "/": self.dashboard, "/streamers": self.streamers_page, "/recordings": self.recordings,
-            "/comments": self.comments_page, "/speech": self.speech_page, "/speech/cues": self.speech_cues_page,
+            "/subtitles": self.subtitles_page, "/subtitles/search": self.subtitle_search_page,
+            "/subtitles/session/{session_id}": self.subtitle_session_page,
+            "/subtitles/{segment_id}": self.subtitle_viewer_page,
             "/system": self.system, "/logs": self.logs_page, "/settings": self.settings_page,
             "/recordings/{session_id}": self.recording_detail,
             "/partials/dashboard/{region}": self.partial, "/partials/live-metrics": self.partial_live_metrics,
             "/partials/recordings": self.partial_recordings,
             "/partials/recordings/{session_id}": self.partial_recording_detail,
-            "/partials/streamers": self.partial_streamers, "/partials/speech": self.partial_speech,
-            "/partials/speech/cues": self.partial_speech_cues,
-            "/partials/comments": self.partial_comments,
+            "/partials/streamers": self.partial_streamers,
+            "/partials/subtitles": self.partial_subtitles,
+            "/partials/subtitles/search": self.partial_subtitle_search,
+            "/partials/subtitles/session/{session_id}": self.partial_subtitle_session,
+            "/partials/subtitles/{segment_id}": self.partial_subtitle_viewer,
             "/partials/system": self.partial_system,
             "/partials/system/resources": self.partial_system_resources,
             "/partials/system/storage": self.partial_system_storage,
@@ -197,6 +204,26 @@ class Web:
         if isinstance(value, str):
             value = datetime.fromisoformat(value)
         return value.astimezone(self.zone()).strftime(fmt)
+
+    def dtms(self, value, fmt="%H:%M:%S"):
+        if not value:
+            return "—"
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value)
+        local = value.astimezone(self.zone())
+        return f"{local.strftime(fmt)}.{local.microsecond // 1000:03d}"
+
+    @staticmethod
+    def cue_clock(value):
+        if value is None:
+            return "—"
+        milliseconds = int(value)
+        sign = "-" if milliseconds < 0 else ""
+        milliseconds = abs(milliseconds)
+        hours, rem = divmod(milliseconds, 3_600_000)
+        minutes, rem = divmod(rem, 60_000)
+        seconds, millis = divmod(rem, 1000)
+        return f"{sign}{hours:02}:{minutes:02}:{seconds:02}.{millis:03}"
 
     @staticmethod
     def size(value):
@@ -612,13 +639,16 @@ class Web:
         return self.render("_recording_detail_body.html", s=detail)
 
     # ------------------------------------------------------------ コメント
-    def _comments_model(self, request: Request) -> dict | None:
-        page, size = self._page_params(request)
-        params = request.query_params
-        session_id = params.get("session_id") or ""
-        mode = params.get("mode") or ("session" if session_id else "index")
-        if mode not in {"index", "session", "all"}:
-            raise Rejected(422, "表示モードが不正です")
+    def _listed_page(self, params, name: str) -> int:
+        try:
+            page = int(params.get(name, "1"))
+        except ValueError:
+            raise Rejected(422, "ページ指定が不正です") from None
+        if page < 1 or page > 10**6:
+            raise Rejected(422, "ページ指定が範囲外です")
+        return page
+
+    def _comment_filters(self, params, *, order_default: str) -> dict:
         q = (params.get("q") or "").strip()[:200]
         author_q = (params.get("author") or "").strip()[:100]
         platform = params.get("platform") or ""
@@ -627,178 +657,231 @@ class Web:
         account = (params.get("account") or "").strip()[:100]
         date_from = self._date_param(params.get("date_from"))
         date_to = self._date_param(params.get("date_to"))
-        order = params.get("order") or ("asc" if mode == "session" else "desc")
+        order = params.get("order") or order_default
         if order not in {"asc", "desc"}:
             raise Rejected(422, "並び順が不正です")
-        if session_id and not SESSION_ID.fullmatch(session_id):
+        return {
+            "q": q, "author": author_q, "platform": platform, "account": account,
+            "date_from": date_from, "date_to": date_to, "order": order,
+        }
+
+    def _session_comments(self, session_id: str, request: Request) -> dict | None:
+        page, size = self._page_params(request)
+        filters = self._comment_filters(request.query_params, order_default="asc")
+        if not SESSION_ID.fullmatch(session_id):
             return None
         engine = self.service.engine
         ts_expr = sa.func.coalesce(comments.c.posted_at, comments.c.received_at)
-        from_utc, to_utc = self._date_range_utc(date_from, date_to)
+        from_utc, to_utc = self._date_range_utc(filters["date_from"], filters["date_to"])
         date_conditions = []
         if from_utc:
             date_conditions.append(ts_expr >= from_utc)
         if to_utc:
             date_conditions.append(ts_expr < to_utc)
+        order = filters["order"]
         ord_cols = (ts_expr.asc(), comments.c.id.asc()) if order == "asc" else (ts_expr.desc(), comments.c.id.desc())
 
         def _esc(val: str) -> str:
             return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
         with engine.connect() as connection:
-            if mode == "session":
-                if not SESSION_ID.fullmatch(session_id):
-                    return None
-                info = connection.execute(sa.select(
-                    broadcasts.c.platform, broadcasts.c.account, sessions.c.started_at, sessions.c.comment_state,
-                ).select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)).where(sessions.c.id == session_id)).first()
-                if info is None:
-                    return None
-                base = sa.select(comments).where(comments.c.session_id == session_id)
-                cnt = sa.select(sa.func.count()).select_from(comments).where(comments.c.session_id == session_id)
-                if q:
-                    cond = comments.c.body.like(f"%{_esc(q)}%", escape="\\")
-                    base, cnt = base.where(cond), cnt.where(cond)
-                if author_q:
-                    pat = f"%{_esc(author_q)}%"
-                    cond = sa.or_(
-                        comments.c.author.like(pat, escape="\\"),
-                        comments.c.author_id.like(pat, escape="\\"),
-                        comments.c.author_name.like(pat, escape="\\"),
-                    )
-                    base, cnt = base.where(cond), cnt.where(cond)
-                total = connection.scalar(cnt.where(*date_conditions)) or 0
-                rows = connection.execute(
-                    base.where(*date_conditions).order_by(*ord_cols).limit(size).offset((page - 1) * size)
-                ).all()
-                return {
-                    "mode": "session", "rows": rows, "total": total, "info": info, "session_id": session_id,
-                    "q": q, "author": author_q, "platform": "", "account": "", "date_from": date_from, "date_to": date_to,
-                    "order": order, "page": page, "size": size, "pages": max(1, math.ceil(total / size)),
-                }
-
-            if mode == "all":
-                base = sa.select(
-                    comments.c.id, comments.c.session_id, comments.c.posted_at, comments.c.received_at,
-                    comments.c.author, comments.c.author_id, comments.c.author_name, comments.c.is_anonymous,
-                    comments.c.anonymous_number, comments.c.body, comments.c.recording_offset_ms,
-                    broadcasts.c.platform, broadcasts.c.account,
-                ).select_from(
-                    comments.join(sessions, comments.c.session_id == sessions.c.id)
-                    .join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
+            info = connection.execute(sa.select(
+                broadcasts.c.platform, broadcasts.c.account, sessions.c.started_at, sessions.c.comment_state,
+            ).select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)).where(sessions.c.id == session_id)).first()
+            if info is None:
+                return None
+            base = sa.select(comments).where(comments.c.session_id == session_id)
+            cnt = sa.select(sa.func.count()).select_from(comments).where(comments.c.session_id == session_id)
+            if filters["q"]:
+                cond = comments.c.body.like(f"%{_esc(filters['q'])}%", escape="\\")
+                base, cnt = base.where(cond), cnt.where(cond)
+            if filters["author"]:
+                pat = f"%{_esc(filters['author'])}%"
+                cond = sa.or_(
+                    comments.c.author.like(pat, escape="\\"),
+                    comments.c.author_id.like(pat, escape="\\"),
+                    comments.c.author_name.like(pat, escape="\\"),
                 )
-                cnt = sa.select(sa.func.count()).select_from(
-                    comments.join(sessions, comments.c.session_id == sessions.c.id)
-                    .join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
-                )
-                conds = []
-                if q:
-                    conds.append(comments.c.body.like(f"%{_esc(q)}%", escape="\\"))
-                if author_q:
-                    pat = f"%{_esc(author_q)}%"
-                    conds.append(sa.or_(
-                        comments.c.author.like(pat, escape="\\"),
-                        comments.c.author_id.like(pat, escape="\\"),
-                        comments.c.author_name.like(pat, escape="\\"),
-                    ))
-                if platform:
-                    conds.append(broadcasts.c.platform == platform)
-                if account:
-                    conds.append(broadcasts.c.account.like(f"%{_esc(account)}%", escape="\\"))
-                if session_id:
-                    conds.append(comments.c.session_id == session_id)
-                conds.extend(date_conditions)
-                for cond in conds:
-                    base, cnt = base.where(cond), cnt.where(cond)
-                total = connection.scalar(cnt) or 0
-                rows = connection.execute(base.order_by(*ord_cols).limit(size).offset((page - 1) * size)).all()
-                return {
-                    "mode": "all", "rows": rows, "total": total, "info": None, "session_id": session_id,
-                    "q": q, "author": author_q, "platform": platform, "account": account,
-                    "date_from": date_from, "date_to": date_to, "order": order,
-                    "page": page, "size": size, "pages": max(1, math.ceil(total / size)),
-                }
-
-            count = sa.select(sa.func.count()).select_from(comments).where(comments.c.session_id == sessions.c.id).scalar_subquery()
-            total = connection.scalar(sa.select(sa.func.count()).select_from(sessions)) or 0
-            rows = connection.execute(sa.select(
-                sessions.c.id, sessions.c.started_at, sessions.c.comment_state, broadcasts.c.platform,
-                broadcasts.c.account, count.label("comments"),
-            ).select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id))
-                .order_by(sessions.c.started_at.desc(), sessions.c.id.desc()).limit(size).offset((page - 1) * size)).all()
+                base, cnt = base.where(cond), cnt.where(cond)
+            total = connection.scalar(cnt.where(*date_conditions)) or 0
+            rows = connection.execute(
+                base.where(*date_conditions).order_by(*ord_cols).limit(size).offset((page - 1) * size)
+            ).all()
         return {
-            "mode": "index", "rows": rows, "total": total, "info": None, "session_id": "",
-            "q": "", "author": "", "platform": "", "account": "", "date_from": "", "date_to": "",
-            "order": "desc", "page": page, "size": size, "pages": max(1, math.ceil(total / size)),
+            "rows": rows, "total": total, "info": info, "session_id": session_id,
+            **filters, "page": page, "size": size, "pages": max(1, math.ceil(total / size)),
         }
 
-    async def comments_page(self, request: Request):
-        model = self._comments_model(request)
-        if model is None:
-            return self.error_page(404, "対象のセッションが見つかりません")
-        return self.render("comments.html", **self.frame("chat", "コメント"), **model)
+    def _search_comments(self, request: Request) -> dict:
+        page, size = self._page_params(request)
+        params = request.query_params
+        filters = self._comment_filters(params, order_default="desc")
+        session_id = params.get("session_id") or ""
+        if session_id and not SESSION_ID.fullmatch(session_id):
+            raise Rejected(422, "セッションIDが不正です")
+        engine = self.service.engine
+        ts_expr = sa.func.coalesce(comments.c.posted_at, comments.c.received_at)
+        from_utc, to_utc = self._date_range_utc(filters["date_from"], filters["date_to"])
+        date_conditions = []
+        if from_utc:
+            date_conditions.append(ts_expr >= from_utc)
+        if to_utc:
+            date_conditions.append(ts_expr < to_utc)
+        order = filters["order"]
+        ord_cols = (ts_expr.asc(), comments.c.id.asc()) if order == "asc" else (ts_expr.desc(), comments.c.id.desc())
 
-    async def partial_comments(self, request: Request):
-        model = self._comments_model(request)
-        if model is None:
-            raise Rejected(404, "対象のセッションが見つかりません")
-        return self.render("_comments_table.html", **model)
+        def _esc(val: str) -> str:
+            return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
-    # ------------------------------------------------------------ 音声字幕
-    def speech_model(self, request: Request):
+        with engine.connect() as connection:
+            base = sa.select(
+                comments.c.id, comments.c.session_id, comments.c.posted_at, comments.c.received_at,
+                comments.c.author, comments.c.author_id, comments.c.author_name, comments.c.is_anonymous,
+                comments.c.anonymous_number, comments.c.body,
+                broadcasts.c.platform, broadcasts.c.account,
+            ).select_from(
+                comments.join(sessions, comments.c.session_id == sessions.c.id)
+                .join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
+            )
+            cnt = sa.select(sa.func.count()).select_from(
+                comments.join(sessions, comments.c.session_id == sessions.c.id)
+                .join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
+            )
+            conds = []
+            if filters["q"]:
+                conds.append(comments.c.body.like(f"%{_esc(filters['q'])}%", escape="\\"))
+            if filters["author"]:
+                pat = f"%{_esc(filters['author'])}%"
+                conds.append(sa.or_(
+                    comments.c.author.like(pat, escape="\\"),
+                    comments.c.author_id.like(pat, escape="\\"),
+                    comments.c.author_name.like(pat, escape="\\"),
+                ))
+            if filters["platform"]:
+                conds.append(broadcasts.c.platform == filters["platform"])
+            if filters["account"]:
+                conds.append(broadcasts.c.account.like(f"%{_esc(filters['account'])}%", escape="\\"))
+            if session_id:
+                conds.append(comments.c.session_id == session_id)
+            conds.extend(date_conditions)
+            for cond in conds:
+                base, cnt = base.where(cond), cnt.where(cond)
+            total = connection.scalar(cnt) or 0
+            rows = connection.execute(base.order_by(*ord_cols).limit(size).offset((page - 1) * size)).all()
+        homes = self.service.subtitles.comment_segment_ids(rows)
+        return {
+            "rows": rows, "homes": homes, "total": total, "session_id": session_id,
+            **filters, "page": page, "size": size, "pages": max(1, math.ceil(total / size)),
+        }
+
+    def subtitles_model(self, request: Request):
         page, size = self._page_params(request)
         params = request.query_params
         platform = params.get("platform") or ""
         state = params.get("state") or ""
+        srt_state = params.get("srt") or ""
+        ass_state = params.get("ass") or ""
         account = (params.get("account") or "").strip()[:100]
         session_id = params.get("session_id") or ""
-        if platform not in ("", *SERVICE_LABEL) or state not in ("", "pending", "running", "blocked", "failed", "completed", "empty"):
+        if platform not in ("", *SERVICE_LABEL) or state not in ("", *SPEECH_STATES):
+            raise Rejected(422, "絞り込み条件が不正です")
+        if srt_state not in ("", *SRT_STATES) or ass_state not in ("", *ASS_STATES):
             raise Rejected(422, "絞り込み条件が不正です")
         if session_id and not SESSION_ID.fullmatch(session_id):
             raise Rejected(422, "セッションIDが不正です")
+        collect_page = self._listed_page(params, "collect_page")
+        bare_page = self._listed_page(params, "bare_page")
         rows, total, summary = self.service.subtitles.list_segments(
             page=page, size=size, platform=platform or None, state=state or None,
             session_id=session_id or None, account=account or None,
+            srt_state=srt_state or None, ass_state=ass_state or None,
         )
+        counts = self.service.subtitles.in_file_comment_counts(list({row["session_id"] for row in rows}))
+        collecting, collect_total = self.service.subtitles.list_bare_sessions(collecting=True, page=collect_page, size=size)
+        bare, bare_total = self.service.subtitles.list_bare_sessions(collecting=False, page=bare_page, size=size)
         return {
-            "rows": rows, "total": total, "summary": summary, "page": page, "size": size,
+            "rows": rows, "total": total, "summary": summary, "counts": counts, "page": page, "size": size,
             "pages": max(1, math.ceil(total / size)), "platform": platform, "state": state,
+            "srt_state": srt_state, "ass_state": ass_state,
             "account": account, "session_id": session_id,
+            "collecting": collecting, "collect_total": collect_total, "collect_page": collect_page,
+            "collect_pages": max(1, math.ceil(collect_total / size)),
+            "bare": bare, "bare_total": bare_total, "bare_page": bare_page,
+            "bare_pages": max(1, math.ceil(bare_total / size)),
         }
 
-    async def speech_page(self, request: Request):
-        return self.render("speech.html", **self.frame("mic", "音声字幕"), **self.speech_model(request))
+    async def subtitles_page(self, request: Request):
+        return self.render("subtitles.html", **self.frame("caption", "字幕"), **self.subtitles_model(request))
 
-    async def partial_speech(self, request: Request):
-        return self.render("_speech_table.html", **self.speech_model(request))
+    async def partial_subtitles(self, request: Request):
+        return self.render("_subtitles_body.html", **self.subtitles_model(request))
 
-    def _speech_cues_model(self, request: Request) -> dict:
+    def _viewer_model(self, segment_id: str, request: Request) -> dict | None:
+        if not SEGMENT_ID.fullmatch(segment_id):
+            raise Rejected(422, "区間IDが不正です")
         page, size = self._page_params(request)
         params = request.query_params
-        segment_id = params.get("segment_id") or ""
-        session_id = params.get("session_id") or ""
         q = (params.get("q") or "").strip()[:200]
-        order = params.get("order") or "asc"
-        if order not in {"asc", "desc"}:
-            raise Rejected(422, "並び順が不正です")
-        if segment_id and not SEGMENT_ID.fullmatch(segment_id):
-            raise Rejected(422, "区間IDが不正です")
-        if session_id and not SESSION_ID.fullmatch(session_id):
-            raise Rejected(422, "セッションIDが不正です")
-        cues, total, available, reason = self.service.subtitles.read_cues(
-            segment_id=segment_id or None, session_id=session_id or None, query=q, order=order, page=page, size=size,
+        kind = params.get("kind") or "all"
+        if kind not in {"all", "comment", "speech"}:
+            raise Rejected(422, "種別の指定が不正です")
+        raw_offset = params.get("sync_offset_ms")
+        preview = None
+        if raw_offset not in (None, ""):
+            if not re.fullmatch(r"-?\d+", raw_offset):
+                raise Rejected(422, "時刻補正は -600000〜600000 の整数ミリ秒で指定してください")
+            preview = int(raw_offset)
+            if preview < -600_000 or preview > 600_000:
+                raise Rejected(422, "時刻補正は -600000〜600000 の整数ミリ秒で指定してください")
+        timeline = self.service.subtitles.read_timeline(
+            segment_id, query=q, kind=kind, page=page, size=size, preview_offset=preview,
         )
+        if timeline is None:
+            return None
+        segment = timeline["segment"]
+        try:
+            segment_start = datetime.fromisoformat(segment["started_at"])
+        except ValueError:
+            segment_start = None
+        segment_day = self.dt(segment_start, "%Y/%m/%d") if segment_start else ""
+        for row in timeline["rows"]:
+            row["show_date"] = bool(row["absolute_at"] and self.dt(row["absolute_at"], "%Y/%m/%d") != segment_day)
+        can_save = bool(segment["session_ended_at"]) and segment["srt_state"] not in ("pending", "running")
         return {
-            "cues": cues, "total": total, "available": available, "segment_id": segment_id, "cue_reason": reason,
-            "session_id": session_id, "q": q, "order": order, "page": page, "size": size,
-            "pages": max(1, math.ceil(total / size)),
+            **timeline, "segment_id": segment_id, "q": q, "kind": kind, "page": page, "size": size,
+            "pages": max(1, math.ceil(timeline["total"] / size)), "can_save": can_save,
+            "previewing": preview is not None and preview != timeline["saved_offset"],
         }
 
-    async def speech_cues_page(self, request: Request):
-        return self.render("speech_cues.html", **self.frame("mic", "発話本文"), **self._speech_cues_model(request))
+    async def subtitle_viewer_page(self, request: Request):
+        model = self._viewer_model(request.path_params["segment_id"], request)
+        if model is None:
+            return self.error_page(404, "対象の録画区間が見つかりません")
+        return self.render("subtitle_viewer.html", **self.frame("caption", "字幕"), **model)
 
-    async def partial_speech_cues(self, request: Request):
-        return self.render("_speech_cues_table.html", **self._speech_cues_model(request))
+    async def partial_subtitle_viewer(self, request: Request):
+        model = self._viewer_model(request.path_params["segment_id"], request)
+        if model is None:
+            raise Rejected(404, "対象の録画区間が見つかりません")
+        return self.render("_subtitle_cues.html", **model)
+
+    async def subtitle_session_page(self, request: Request):
+        model = self._session_comments(request.path_params["session_id"], request)
+        if model is None:
+            return self.error_page(404, "対象のセッションが見つかりません")
+        return self.render("subtitle_session.html", **self.frame("caption", "字幕"), **model)
+
+    async def partial_subtitle_session(self, request: Request):
+        model = self._session_comments(request.path_params["session_id"], request)
+        if model is None:
+            raise Rejected(404, "対象のセッションが見つかりません")
+        return self.render("_subtitle_session.html", **model)
+
+    async def subtitle_search_page(self, request: Request):
+        return self.render("subtitle_search.html", **self.frame("caption", "字幕"), **self._search_comments(request))
+
+    async def partial_subtitle_search(self, request: Request):
+        return self.render("_subtitle_search.html", **self._search_comments(request))
 
     # ------------------------------------------------------------ システム状態・ログ
     async def diagnostic_snapshot(self):

@@ -21,7 +21,7 @@
           </td>
           <td class="right num nowrap">{{ r.duration_ms|hms(ms=True) }}</td>
           <td class="right num nowrap">{{ r.size_bytes|size }}<div class="sub">{{ (r.file_count or 0)|num }} ファイル</div></td>
-          <td class="right num nowrap">{% if r.comments %}<a href="/comments?session_id={{ r.id }}">{{ r.comments|num }} 件</a>{% else %}0 件{% endif %}<div class="sub">{{ r.comment_state|cmt }}</div></td>
+          <td class="right num nowrap">{% if r.comments %}<a href="/subtitles/session/{{ r.id }}">{{ r.comments|num }} 件</a>{% else %}0 件{% endif %}<div class="sub">{{ r.comment_state|cmt }}</div></td>
           <td>{{ ui.history_badges(r) }}</td>
           <td>
             <div>コメントSRT {{ (r.srt_states or "未生成").split(",")|sort|map("srt")|join("、") }}</div>

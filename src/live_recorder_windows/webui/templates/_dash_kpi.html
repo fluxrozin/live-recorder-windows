@@ -23,6 +23,6 @@
   <div class="metric{% if kpi.speech_running or kpi.speech_pending %} is-speech{% endif %}">
     <p class="metric-label">{{ ui.icon("caption") }}<span>字幕生成中</span></p>
     <p class="metric-value num">{{ (kpi.speech_pending + kpi.speech_running)|num }}</p>
-    <p class="metric-hint">処理中 {{ kpi.speech_running|num }} / 待機 {{ kpi.speech_pending|num }} · <a href="/speech">音声字幕</a></p>
+    <p class="metric-hint">処理中 {{ kpi.speech_running|num }} / 待機 {{ kpi.speech_pending|num }} · <a href="/subtitles">字幕</a></p>
   </div>
 </section>

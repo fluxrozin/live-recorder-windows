@@ -488,6 +488,10 @@
     else actionNotices.delete(key);
     restoreNotices(document);
   }
+  function offsetBase(field) {
+    if (field?.hasAttribute("data-base")) return Number(field.dataset.base);
+    return Number(field?.defaultValue || 0);
+  }
   function restoreSyncDrafts(scope) {
     const fields = $$("[data-sync-offset]", scope);
     const ids = new Set(fields.map((field) => field.dataset.syncOffset));
@@ -496,8 +500,9 @@
       const draft = syncDrafts.get(field.dataset.syncOffset);
       if (!draft) continue;
       field.value = draft.value;
-      if (Number(field.defaultValue) !== draft.base) {
-        actionNotices.set(`sync:${field.dataset.syncOffset}`, `保存値が ${field.defaultValue} ms に更新されました。`);
+      const base = offsetBase(field);
+      if (base !== draft.base) {
+        actionNotices.set(`sync:${field.dataset.syncOffset}`, `保存値が ${base} ms に更新されました。`);
       }
     }
   }
@@ -505,9 +510,20 @@
     const field = event.target.closest("[data-sync-offset]");
     if (!field) return;
     const id = field.dataset.syncOffset;
-    if (field.value === field.defaultValue) syncDrafts.delete(id);
-    else syncDrafts.set(id, { value: field.value, base: syncDrafts.get(id)?.base ?? Number(field.defaultValue) });
+    const base = offsetBase(field);
+    if (field.value === String(base)) syncDrafts.delete(id);
+    else syncDrafts.set(id, { value: field.value, base: syncDrafts.get(id)?.base ?? base });
   });
+  function readOffset(field) {
+    const raw = field ? field.value.trim() : "0";
+    const offset = /^-?\d+$/.test(raw) ? Number(raw) : NaN;
+    if (!Number.isSafeInteger(offset) || offset < -600000 || offset > 600000) return null;
+    return offset;
+  }
+  function setOffset(field, next) {
+    field.value = String(Math.max(-600000, Math.min(600000, next)));
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  }
 
   // ---------- ダイアログ ----------
   const requestId = () => crypto.randomUUID().replaceAll("-", "");
@@ -1217,17 +1233,64 @@
       }
       return;
     }
+    const step = event.target.closest("[data-offset-step]");
+    if (step) {
+      const field = step.closest("form")?.querySelector("[data-sync-offset]");
+      const current = readOffset(field);
+      if (!field || current === null) {
+        toast("時刻補正は -600000〜600000 の整数ミリ秒で指定してください", true);
+        return;
+      }
+      setOffset(field, current + Number(step.dataset.offsetStep));
+      return;
+    }
+    const reset = event.target.closest("[data-offset-reset]");
+    if (reset) {
+      const field = reset.closest("form")?.querySelector("[data-sync-offset]");
+      if (field) setOffset(field, 0);
+      return;
+    }
+    const preview = event.target.closest("[data-preview-offset]");
+    if (preview) {
+      const id = preview.dataset.previewOffset;
+      const field = document.querySelector(`[data-sync-offset="${id}"]`);
+      const offset = readOffset(field);
+      if (offset === null) {
+        toast("時刻補正は -600000〜600000 の整数ミリ秒で指定してください", true);
+        return;
+      }
+      const region = document.querySelector("[data-region='subtitle-cues']");
+      if (!region) return;
+      const url = new URL(region.dataset.src, location.origin);
+      url.searchParams.set("sync_offset_ms", String(offset));
+      url.searchParams.set("page", "1");
+      const next = `${url.pathname}${url.search}`;
+      preview.disabled = true;
+      try {
+        const response = await fetch(next, { cache: "no-store" });
+        if (!response.ok) {
+          toast("補正のプレビューを表示できませんでした", true);
+        } else {
+          region.innerHTML = await response.text();
+          region.dataset.src = next;
+        }
+      } catch {
+        toast("補正のプレビューを表示できませんでした", true);
+      } finally {
+        preview.disabled = false;
+      }
+      return;
+    }
     const regenCmt = event.target.closest("[data-regen-comment]");
     if (regenCmt) {
       const field = document.querySelector(`[data-sync-offset="${regenCmt.dataset.regenComment}"]`);
-      const raw = field ? field.value.trim() : "0";
-      const offset = /^-?\d+$/.test(raw) ? Number(raw) : NaN;
-      if (!Number.isSafeInteger(offset) || offset < -600000 || offset > 600000) {
+      const offset = readOffset(field);
+      if (offset === null) {
         toast("時刻補正は -600000〜600000 の整数ミリ秒で指定してください", true);
         return;
       }
       const id = regenCmt.dataset.regenComment;
-      const saved = Number(field?.defaultValue || 0);
+      const saved = offsetBase(field);
       const draft = syncDrafts.get(id);
       if (draft && draft.base !== saved) {
         draft.base = saved;
@@ -1241,8 +1304,18 @@
           sync_offset_ms: offset, expected_sync_offset_ms: draft?.base ?? saved,
         });
         if (result.ok && ["valid", "none"].includes(result.json?.srt_state)) {
+          if (field) {
+            field.dataset.base = String(offset);
+            field.defaultValue = String(offset);
+          }
           syncDrafts.delete(id);
           actionNotice(`sync:${id}`, "");
+          const region = document.querySelector("[data-region='subtitle-cues']");
+          if (region) {
+            const url = new URL(region.dataset.src, location.origin);
+            url.searchParams.delete("sync_offset_ms");
+            region.dataset.src = `${url.pathname}${url.search}`;
+          }
         } else actionNotice(`sync:${id}`, result.ok ? "コメントSRTを確定できませんでした。" : errorText(result));
         const excluded = result.json?.excluded;
         const received = result.json?.received_fallback;

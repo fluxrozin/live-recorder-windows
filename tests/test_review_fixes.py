@@ -259,7 +259,7 @@ def test_r05_r06_r07_r08_r09_web_contracts_retention_restore_and_tz_dates(tmp_pa
 
         # R-08: インライン style は、目安位置とアバター色の2種類だけ。
         allowed_style = re.compile(r"^--mark: \d{1,3}%$|^background: #[0-9a-fA-F]{6}; color: #fff;$")
-        for path in ("/", "/streamers", "/recordings", "/comments", "/speech", "/speech/cues", "/system", "/logs", "/settings"):
+        for path in ("/", "/streamers", "/recordings", "/subtitles", "/subtitles/search", "/system", "/logs", "/settings"):
             res = client.get(path)
             assert res.status_code == 200, path
             styles = re.findall(r'\sstyle="([^"]*)"', res.text)
@@ -662,7 +662,7 @@ def test_history_badges_separate_saved_video_from_confirmed_gaps():
     assert "録画あり" in tail and "末尾などの区間未確認" in tail and "一部のみ保存" not in tail
 
     for name in ("fname", "rec", "hms", "size", "srt", "sp", "ass", "dt"):
-        env.filters[name] = lambda value, **_kwargs: "" if value is None else str(value)
+        env.filters[name] = lambda value, *args, **_kwargs: "" if value is None else str(value)
     detail = env.get_template("_recording_detail_body.html").render(s=SimpleNamespace(
         segments=[], platform="tiktok", active=False, comment_excluded=0,
         archive=SimpleNamespace(reason=None, allowed=False, state="present"),

@@ -95,6 +95,18 @@ class CommentAssignment:
     received_fallback: dict[str, int]
 
 
+@dataclass(frozen=True)
+class CommentPlacement:
+    """ビューワー上の1コメント。ファイルへ書くコメントSRTとは別の配置。"""
+
+    comment_id: int
+    segment_id: str
+    start_ms: int | None
+    end_ms: int | None
+    in_file: bool
+    used_received: bool
+
+
 def _comment_instant(row) -> tuple[datetime, bool] | None:
     posted = getattr(row, "posted_at", None)
     if posted:
@@ -140,6 +152,69 @@ def assign_comments(rows, clocks: list[SegmentClock]) -> CommentAssignment:
         if used_received:
             received[clock.segment_id] += 1
     return CommentAssignment(cues, excluded, received)
+
+
+def _media_start_ms(instant: datetime, clock: SegmentClock) -> int:
+    return round((instant - clock.started_at).total_seconds() * 1000) + clock.sync_offset_ms
+
+
+def _matching_segment(instant: datetime, clocks: list[SegmentClock]) -> tuple[SegmentClock, int] | None:
+    """assign_comments と同じ区間選択。本文の有無では落とさない。"""
+    matches: list[tuple[SegmentClock, int, bool]] = []
+    for clock in clocks:
+        if clock.duration_ms <= 0:
+            continue
+        start = _media_start_ms(instant, clock)
+        if 0 <= start < clock.duration_ms:
+            uncorrected = start - clock.sync_offset_ms
+            matches.append((clock, start, 0 <= uncorrected < clock.duration_ms))
+    if not matches:
+        return None
+    natural = [item for item in matches if item[2]]
+    pool = natural or matches
+    clock, start, _ = min(pool, key=lambda item: (item[0].segment_no, item[0].segment_id))
+    return clock, start
+
+
+def place_comments(rows, clocks: list[SegmentClock], display_ms: int) -> list[CommentPlacement]:
+    """ビューワー用に、セッションの全コメントをどれか1区間へ置く。
+
+    ファイルに入るコメントは assign_comments と同じ区間と開始時刻にする。
+    範囲外はファイルへ出さず、最初の区間より前と区間のあいだは次に来る区間へ負の相対時刻、
+    最後の区間より後はその区間へ媒体長以上の相対時刻で置く。時刻が無いコメントは最初の区間の末尾へ置く。
+    """
+    usable = [clock for clock in clocks if clock.duration_ms > 0]
+    if not usable:
+        return []
+    ordered = sorted(usable, key=lambda clock: (clock.segment_no, clock.segment_id))
+    first, last = ordered[0], ordered[-1]
+    span = display_ms if display_ms > 0 else 0
+    placed: list[CommentPlacement] = []
+    for row in rows:
+        comment_id = int(getattr(row, "id", 0) or 0)
+        parsed = _comment_instant(row)
+        if parsed is None:
+            placed.append(CommentPlacement(comment_id, first.segment_id, None, None, False, False))
+            continue
+        instant, used_received = parsed
+        matched = _matching_segment(instant, ordered)
+        if matched is not None:
+            clock, start = matched
+            end = min(clock.duration_ms, start + span)
+            placed.append(CommentPlacement(comment_id, clock.segment_id, start, end, True, used_received))
+            continue
+        negative = []
+        for clock in ordered:
+            start = _media_start_ms(instant, clock)
+            if start < 0:
+                negative.append((clock, start))
+        if negative:
+            clock, start = min(negative, key=lambda item: (item[0].segment_no, item[0].segment_id))
+            placed.append(CommentPlacement(comment_id, clock.segment_id, start, start + span, False, used_received))
+            continue
+        start = _media_start_ms(instant, last)
+        placed.append(CommentPlacement(comment_id, last.segment_id, start, start + span, False, used_received))
+    return placed
 
 
 def render_assigned(cues: list[AssignedCue], duration_ms: int, display_ms: int) -> bytes:

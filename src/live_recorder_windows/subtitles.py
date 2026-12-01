@@ -12,12 +12,12 @@ import sys
 import tempfile
 import threading
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import sqlalchemy as sa
 
-from .comment_srt import SegmentClock, _timecode, assign_comments, render_assigned
+from .comment_srt import SegmentClock, _timecode, assign_comments, place_comments, render_assigned
 from .database import broadcasts, comments, segments, sessions
 from .files import checked_local_path, file_identity, remove_owned, replace_owned, session_work_lock, volume_mounted, write_new
 from .gpu_idle import (
@@ -30,7 +30,7 @@ from .gpu_idle import (
     query_cuda_occupancy,
 )
 from .maintenance import archive_delete_phase
-from .media import Job, MediaInterrupted, MediaTools, child_environment
+from .media import Job, MediaInterrupted, MediaTools, child_environment, format_write_delta, media_write_delta_ms
 from .media_ops import publish_initial_subtitle, reconcile_subtitle_replacements, reserve_subtitle_replacement
 from .speech_quality import abnormal_cue_summaries, quality_counts
 
@@ -1189,9 +1189,223 @@ class SubtitlePipeline:
         self.events.notify("speech")
         return {"segment_id": seg_id, "state": "accepted"}
 
+    def _clocks_for(self, connection, session_ids: list[str], overrides: dict[str, int] | None = None) -> dict[str, list[SegmentClock]]:
+        if not session_ids:
+            return {}
+        rows = connection.execute(
+            sa.select(segments).where(segments.c.session_id.in_(session_ids), segments.c.state == "valid")
+            .order_by(segments.c.segment_no.asc(), segments.c.id.asc())
+        ).all()
+        grouped: dict[str, list[SegmentClock]] = {session_id: [] for session_id in session_ids}
+        for row in rows:
+            if not row.started_at or not row.duration_ms or row.duration_ms <= 0:
+                continue
+            try:
+                started = datetime.fromisoformat(row.started_at)
+            except ValueError:
+                continue
+            offset = (overrides or {}).get(row.id, row.sync_offset_ms or 0)
+            grouped.setdefault(row.session_id, []).append(SegmentClock(
+                row.id, row.segment_no, started, int(row.duration_ms), int(offset or 0),
+            ))
+        return grouped
+
+    def in_file_comment_counts(self, session_ids: list[str]) -> dict[str, int]:
+        """ページ内セッションについて、コメントSRTに入る件数を区間ごとに数える。"""
+        if not session_ids:
+            return {}
+        with self.engine.connect() as connection:
+            clocks = self._clocks_for(connection, session_ids)
+            rows = connection.execute(
+                sa.select(comments).where(comments.c.session_id.in_(session_ids)).order_by(comments.c.id.asc())
+            ).all()
+        grouped: dict[str, list] = {session_id: [] for session_id in session_ids}
+        for row in rows:
+            grouped.setdefault(row.session_id, []).append(row)
+        counts: dict[str, int] = {}
+        for session_id, session_rows in grouped.items():
+            assignment = assign_comments(session_rows, clocks.get(session_id, []))
+            for segment_id, cues in assignment.cues.items():
+                counts[segment_id] = len(cues)
+        return counts
+
+    def comment_segment_ids(self, rows) -> dict[int, str]:
+        """横断検索の各コメントが、ビューワー上で属する区間。媒体が無ければ載らない。"""
+        session_ids = list({row.session_id for row in rows})
+        if not session_ids:
+            return {}
+        with self.engine.connect() as connection:
+            clocks = self._clocks_for(connection, session_ids)
+        grouped: dict[str, list] = {}
+        for row in rows:
+            grouped.setdefault(row.session_id, []).append(row)
+        found: dict[int, str] = {}
+        display_ms = round(self.settings["subtitles"]["comments"]["comment_srt_duration_seconds"] * 1000)
+        for session_id, session_rows in grouped.items():
+            for item in place_comments(session_rows, clocks.get(session_id, []), display_ms):
+                found[item.comment_id] = item.segment_id
+        return found
+
+    def read_timeline(
+        self, segment_id: str, *, query: str = "", kind: str = "all", page: int = 1, size: int = 50,
+        preview_offset: int | None = None,
+    ) -> dict | None:
+        """コメント原文と管理済み音声SRTを、ファイルを書かずに1本の時刻順へ読む。"""
+        with self.engine.connect() as connection:
+            seg = connection.execute(
+                sa.select(
+                    segments, sessions.c.ended_at.label("session_ended_at"), sessions.c.comment_state,
+                    broadcasts.c.platform, broadcasts.c.account,
+                )
+                .select_from(segments.join(sessions, segments.c.session_id == sessions.c.id).join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id))
+                .where(segments.c.id == segment_id)
+            ).mappings().first()
+            if seg is None or seg["state"] != "valid" or not seg["started_at"] or not seg["duration_ms"]:
+                return None
+            comment_rows = connection.execute(
+                sa.select(comments).where(comments.c.session_id == seg["session_id"]).order_by(comments.c.id.asc())
+            ).all()
+            overrides = {segment_id: preview_offset} if preview_offset is not None else None
+            clocks = self._clocks_for(connection, [seg["session_id"]], overrides).get(seg["session_id"], [])
+        try:
+            started = datetime.fromisoformat(seg["started_at"])
+        except ValueError:
+            return None
+        display_ms = round(self.settings["subtitles"]["comments"]["comment_srt_duration_seconds"] * 1000)
+        placements = [item for item in place_comments(comment_rows, clocks, display_ms) if item.segment_id == segment_id]
+        by_id = {row.id: row for row in comment_rows}
+        timeline: list[dict] = []
+        received_fallback = 0
+        outside = 0
+        for item in placements:
+            row = by_id.get(item.comment_id)
+            if row is None:
+                continue
+            if item.in_file and item.used_received:
+                received_fallback += 1
+            if not item.in_file:
+                outside += 1
+            absolute = None if item.start_ms is None else started + timedelta(milliseconds=item.start_ms)
+            timeline.append({
+                "kind": "comment",
+                "start_ms": item.start_ms,
+                "end_ms": item.end_ms,
+                "absolute_at": absolute.isoformat() if absolute else None,
+                "in_file": item.in_file,
+                "used_received": item.used_received,
+                "posted_at": row.posted_at,
+                "received_at": row.received_at,
+                "author": row.author,
+                "author_id": row.author_id,
+                "author_name": row.author_name,
+                "is_anonymous": row.is_anonymous,
+                "anonymous_number": row.anonymous_number,
+                "body": row.body,
+                "comment_id": row.id,
+                "cue_index": None,
+            })
+        speech_reason = "ok"
+        speech_cues: list[dict] = []
+        if seg["speech_state"] == "empty":
+            speech_reason = "empty"
+        elif not seg["speech_path"] or not seg["speech_volume_id"] or not seg["speech_file_id"]:
+            speech_reason = "unavailable" if seg["speech_state"] in ("completed", "blocked", "failed") else "not_generated"
+        else:
+            try:
+                path = checked_local_path(Path(seg["speech_path"]))
+                if file_identity(path) != (int(seg["speech_volume_id"]), int(seg["speech_file_id"])):
+                    speech_reason = "unavailable"
+                else:
+                    speech_cues = parse_srt(path)
+                    if not speech_cues:
+                        speech_reason = "empty"
+            except (OSError, ValueError):
+                speech_reason = "unavailable"
+        for cue in speech_cues:
+            absolute = started + timedelta(milliseconds=int(cue["start_ms"]))
+            timeline.append({
+                "kind": "speech",
+                "start_ms": cue["start_ms"],
+                "end_ms": cue["end_ms"],
+                "absolute_at": absolute.isoformat(),
+                "in_file": True,
+                "used_received": False,
+                "posted_at": None,
+                "received_at": None,
+                "author": "",
+                "author_id": None,
+                "author_name": None,
+                "is_anonymous": False,
+                "anonymous_number": None,
+                "body": cue["text"],
+                "comment_id": None,
+                "cue_index": cue["index"],
+            })
+        needle = query.strip().casefold()
+        if needle or kind != "all":
+            filtered = []
+            for item in timeline:
+                if kind == "comment" and item["kind"] != "comment":
+                    continue
+                if kind == "speech" and item["kind"] != "speech":
+                    continue
+                if needle and needle not in str(item["body"]).casefold():
+                    continue
+                filtered.append(item)
+            timeline = filtered
+
+        def sort_key(item: dict):
+            missing = item["start_ms"] is None
+            ident = item["comment_id"] if item["kind"] == "comment" else item["cue_index"] or 0
+            return (missing, item["start_ms"] or 0, 0 if item["kind"] == "comment" else 1, ident)
+
+        timeline.sort(key=sort_key)
+        total = len(timeline)
+        start_idx = (page - 1) * size
+        delta = media_write_delta_ms(seg["started_at"], seg["last_write_at"], seg["duration_ms"])
+        saved_offset = int(seg["sync_offset_ms"] or 0)
+        return {
+            "segment": dict(seg),
+            "rows": timeline[start_idx:start_idx + size],
+            "total": total,
+            "speech_reason": speech_reason,
+            "received_fallback": received_fallback,
+            "outside": outside,
+            "saved_offset": saved_offset,
+            "preview_offset": saved_offset if preview_offset is None else preview_offset,
+            "write_delta_label": format_write_delta(delta),
+            "display_ms": display_ms,
+            "in_file_comments": sum(1 for item in placements if item.in_file),
+        }
+
+    def list_bare_sessions(self, *, collecting: bool, page: int, size: int) -> tuple[list[dict], int]:
+        """有効な録画区間が無いセッション。収集中と、確定後の動画なしを分ける。"""
+        valid_ids = sa.select(segments.c.session_id).where(segments.c.state == "valid")
+        comment_count = sa.select(sa.func.count()).select_from(comments).where(comments.c.session_id == sessions.c.id).scalar_subquery()
+        base = (
+            sa.select(
+                sessions.c.id, sessions.c.started_at, sessions.c.ended_at, sessions.c.comment_state,
+                broadcasts.c.platform, broadcasts.c.account, comment_count.label("comments"),
+            )
+            .select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id))
+            .where(sessions.c.id.not_in(valid_ids))
+        )
+        if collecting:
+            base = base.where(sa.or_(sessions.c.ended_at.is_(None), sessions.c.comment_state == "active"))
+        else:
+            base = base.where(sessions.c.ended_at.is_not(None), sessions.c.comment_state != "active")
+        count_q = sa.select(sa.func.count()).select_from(base.subquery())
+        with self.engine.connect() as connection:
+            total = connection.scalar(count_q) or 0
+            rows = connection.execute(
+                base.order_by(sessions.c.started_at.desc(), sessions.c.id.desc()).limit(size).offset((page - 1) * size)
+            ).all()
+        return [dict(row._mapping) for row in rows], total
+
     def list_segments(
         self, *, page: int, size: int, platform: str | None = None, state: str | None = None,
         session_id: str | None = None, account: str | None = None,
+        srt_state: str | None = None, ass_state: str | None = None,
     ) -> tuple[list[dict], int, dict]:
         base = (
             sa.select(
@@ -1211,6 +1425,10 @@ class SubtitlePipeline:
             conds.append(broadcasts.c.platform == platform)
         if state:
             conds.append(segments.c.speech_state == state)
+        if srt_state:
+            conds.append(segments.c.srt_state == srt_state)
+        if ass_state:
+            conds.append(segments.c.ass_state == ass_state)
         if session_id:
             conds.append(segments.c.session_id == session_id)
         if account:

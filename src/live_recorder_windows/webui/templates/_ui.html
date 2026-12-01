@@ -32,12 +32,14 @@
 </span>
 {% endmacro %}
 
-{% macro pager(url, params, page, pages, total) %}
+{% macro author(c) %}{% if c.is_anonymous %}匿名コメント{% if c.anonymous_number %}#{{ c.anonymous_number }}{% endif %}{% if c.author_id %} <span class="sub">@{{ c.author_id }}</span>{% endif %}{% else %}{{ c.author_name or c.author or "投稿者不明" }}{% if c.author_id %} <span class="sub">@{{ c.author_id }}</span>{% endif %}{% endif %}{% endmacro %}
+
+{% macro pager(url, params, page, pages, total, page_key="page") %}
 <nav class="pager" aria-label="ページ送り">
   <span class="muted">全 {{ total|num }} 件 · {{ page }} / {{ pages }} ページ</span>
   <span class="actions">
-    {% if page > 1 %}<a class="btn btn-sm" href="{{ url }}?{{ qs(params, page=page - 1) }}">前へ</a>{% endif %}
-    {% if page < pages %}<a class="btn btn-sm" href="{{ url }}?{{ qs(params, page=page + 1) }}">次へ</a>{% endif %}
+    {% if page > 1 %}<a class="btn btn-sm" href="{{ url }}?{{ qs(params, **{page_key: page - 1}) }}">前へ</a>{% endif %}
+    {% if page < pages %}<a class="btn btn-sm" href="{{ url }}?{{ qs(params, **{page_key: page + 1}) }}">次へ</a>{% endif %}
   </span>
 </nav>
 {% endmacro %}

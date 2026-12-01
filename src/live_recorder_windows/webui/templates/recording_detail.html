@@ -4,7 +4,7 @@
 <div class="page-head">
   <h1>{{ s.account }} の録画セッション</h1>
   <div class="actions">
-    <a class="btn" href="/speech/cues?session_id={{ s.id }}">発話本文を見る</a>
+    <a class="btn" href="/subtitles?session_id={{ s.id }}">字幕を見る</a>
     <a class="btn" href="/recordings{{ ('?' ~ qs(history_filters) ~ '#recording-' ~ s.id) if history_filters else '' }}">録画履歴へ戻る</a>
   </div>
 </div>

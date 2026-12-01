@@ -1,4 +1,4 @@
-"""M5 日常利用（3種字幕・音声分離・モデル管理・全8画面・検索・並べ替え・秘密分離・M5/M6境界）の検証。"""
+"""M5 日常利用（3種字幕・音声分離・モデル管理・全7画面・検索・並べ替え・秘密分離・M5/M6境界）の検証。"""
 
 from __future__ import annotations
 
@@ -180,13 +180,13 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
             "segment_id": sid, "ass_state": "failed", "preserved_last_good": True,
         }
 
-        # Test all 8 screens + subviews + APIs via TestClient
+        # Test all 7 screens + subviews + APIs via TestClient
         client = TestClient(service.app, base_url=f"http://127.0.0.1:{settings['server']['web_port']}")
         headers = {"X-CSRF-Token": service.csrf, "Origin": f"http://127.0.0.1:{settings['server']['web_port']}"}
 
         for path in [
-            "/", "/streamers", "/recordings", f"/recordings/{sid}", "/comments", "/comments?mode=all&q=テスト",
-            "/speech", "/speech/cues?q=おはよう", "/system", "/logs", "/settings",
+            "/", "/streamers", "/recordings", f"/recordings/{sid}", f"/subtitles/session/{sid}", "/subtitles/search?q=テスト",
+            "/subtitles", f"/subtitles/{sid}?q=おはよう", "/system", "/logs", "/settings",
         ]:
             resp = client.get(path)
             assert resp.status_code == 200, f"{path} failed: {resp.status_code}"
@@ -213,16 +213,18 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
             "/partials/dashboard/kpi", "/partials/dashboard/sessions", "/partials/dashboard/history", "/partials/dashboard/side",
             "/partials/system/resources", "/partials/live-metrics",
             "/partials/streamers", "/partials/recordings", f"/partials/recordings/{sid}",
-            "/partials/comments", f"/partials/comments?mode=session&session_id={sid}", "/partials/comments?mode=all&q=テスト",
-            "/partials/speech", "/partials/speech/cues?q=おはよう", "/partials/system", "/partials/logs",
+            f"/partials/subtitles/session/{sid}", "/partials/subtitles/search?q=テスト",
+            "/partials/subtitles", f"/partials/subtitles/{sid}?q=おはよう", "/partials/system", "/partials/logs",
         ]:
             presp = client.get(ppath)
             assert presp.status_code == 200, f"{ppath} failed: {presp.status_code}"
 
-        # Speech cues search finds our utterance
-        assert "おはよう発話" in client.get("/speech/cues?q=おはよう").text
-        # Comments cross-search finds our comment
-        assert "こんにちはテスト" in client.get("/comments?mode=all&q=テスト").text
+        # The segment viewer finds the utterance. Comment cross-search stays on the subtitle screen.
+        assert "おはよう発話" in client.get(f"/subtitles/{sid}?q=おはよう").text
+        assert "こんにちはテスト" in client.get("/subtitles/search?q=テスト").text
+        assert client.get("/comments").status_code == 404
+        assert client.get("/speech").status_code == 404
+        assert client.get("/speech/cues").status_code == 404
         # Logs page shows real backend log entries
         assert "service initialized" in client.get("/logs").text
         # M6 maintenance operations are now connected on /system

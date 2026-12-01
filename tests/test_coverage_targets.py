@@ -524,7 +524,7 @@ def test_live_metrics_keep_activity_badges_in_place():
     assert 'data-on="sessions history speech metrics *"' not in detail
     assert "session_badges" not in (root / "_recording_detail_body.html").read_text(encoding="utf-8")
     assert 'data-live-comments="{{ s.id }}"' in (root / "_recording_status.html").read_text(encoding="utf-8")
-    comments = (root / "comments.html").read_text(encoding="utf-8")
+    comments = (root / "subtitle_session.html").read_text(encoding="utf-8")
     assert 'data-on="comments sessions history *"' in comments
 
 

@@ -71,9 +71,10 @@ Webのコードを別リポジトリやWindows側へ置かない。画面とJSON
 | `/streamers`       | 配信者一覧・追加／編集           | `web.py` → `webui/templates/streamers.html`           | HTML              |
 | `/recordings`      | 録画履歴                         | `web.py` → `webui/templates/recordings.html`          | HTML              |
 | `/recordings/{id}` | 配信セッション詳細               | `web.py` → `webui/templates/recording_detail.html`    | HTML              |
-| `/comments`        | コメント検索・閲覧               | `web.py` → `webui/templates/comments.html`            | HTML              |
-| `/speech`          | 音声字幕・統合ASS管理            | `web.py` → `webui/templates/speech.html`              | HTML              |
-| `/speech/cues`     | 発話本文閲覧・検索               | `web.py` → `webui/templates/speech_cues.html`         | HTML              |
+| `/subtitles`       | 字幕の区間一覧                   | `web.py` → `webui/templates/subtitles.html`           | HTML              |
+| `/subtitles/{id}`  | 区間の統合ビューワー             | `web.py` → `webui/templates/subtitle_viewer.html`     | HTML              |
+| `/subtitles/search` | コメント横断検索                | `web.py` → `webui/templates/subtitle_search.html`     | HTML              |
+| `/subtitles/session/{id}` | セッションのコメント原文  | `web.py` → `webui/templates/subtitle_session.html`    | HTML              |
 | `/system`          | システム健康状態・障害の診断要約 | `web.py` → `webui/templates/system.html`              | HTML              |
 | `/logs`            | アプリケーションログの検索・閲覧 | `web.py` → `webui/templates/logs.html`                | HTML              |
 | `/settings`        | 設定画面                         | `web.py` → `webui/templates/settings.html`            | HTML              |
@@ -83,7 +84,7 @@ Webのコードを別リポジトリやWindows側へ置かない。画面とJSON
 | `/static/*`        | CSS・JS・画像                    | `webui/static/`                                       | 静的ファイル      |
 
 - 初期Web管理画面は **Windows PCブラウザ向け**、ログインなし・`127.0.0.1`バインドのみ。動画再生やライブプレビューは設けない。
-- `base.html` でナビ・共通スタイルを一元管理する。主要ナビは運用・データ5項目（ダッシュボード／配信者一覧／録画履歴／コメント／音声字幕）、管理3項目（システム状態／ログ／設定）の順。物理配置は採用デザインに従う。
+- `base.html` でナビ・共通スタイルを一元管理する。主要ナビは運用・データ4項目（ダッシュボード／配信者一覧／録画履歴／字幕）、管理3項目（システム状態／ログ／設定）の順。物理配置は採用デザインに従う。
 - `/logs` は独立したHTML画面として提供する。ログ読取はサーバー側に限定し、必要な検索・絞り込みも取得可能な情報の範囲で行う。ログ閲覧だけのための新たな外部公開APIや保存基盤を必須にしない。
 - 画面HTMLとJSONは `web.py` に置く。HTTP URLは変えない。
 - 部分更新は `GET /partials/*` が返すHTML断片を、軽量JavaScriptが同一オリジンで取得して差し替える。
@@ -211,7 +212,7 @@ Webの自動部分取得は1タブにつき同時1リクエストまで（常設
 
 ### 15.3 コメントの閲覧・集計・字幕表記
 
-`/comments` と `/partials/comments` の `mode=index/session/all`、`session_id`、`order`、検索条件、`page` を正規化し、モードごとの下位ビューに分ける。`session_id` がなければ既定は `index`（配信セッション一覧）、指定があれば `session`。横断検索は `all`。セッション索引は動画の有無ではなく取得ジョブ／コメント／収集状態と保存件数を区別する。JSONの `GET /api/v1/comments` は置かない。
+`/subtitles/session/{session_id}`、`/subtitles/search`、`/partials/subtitles/session/{session_id}`、`/partials/subtitles/search` の `order`、検索条件、`page` を正規化する。セッション原文は相対時刻を出さず、横断検索はコメント本文だけを対象にする。区間一覧の下の収集中と動画なしは、区間一覧とは別のページングにする。JSONの `GET /api/v1/comments` は置かない。`/comments` と `/partials/comments` は置かない。
 
 [コメントの保存・集計](capture-spec.md#d-15-3-collection)・[字幕の投稿者表記](subtitle-spec.md#d-15-3-subtitle)。
 
@@ -276,16 +277,18 @@ CLIと限定復旧・実効値・診断JSONの固定契約は [Windows仕様](wi
 | GET /api/v1/sessions/instant/{request_id} | 現在のインスタンスが保持する開始受付を要求IDで読み取る。404は照合できる受付なしを示す。重複開始の409には案内可能な既存セッションIDを含める。 |
 | POST /api/v1/sessions/{id}/stop                                               | 録画・コメント共通手動停止。明示確認、永続停止と配信単位の自動抑止、冪等な安全収束、受付と完了を区別。終了済みセッションは再活性化しない。                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | DELETE /api/v1/sessions/{id}                                                  | 明示確認（アーカイブ全体削除のみ。削除方式パラメータは設けない）。結果に操作ID・状態・理由を含める。取得未確定は409。配信終了未確認でも取得確定済みなら可。収集中・字幕処理中・復旧中・危険な操作は409。                                                                                                                                                                                                                                                                                                                                                           |
-| GET /comments、GET /partials/comments                                         | `mode=index/session/all`、`session_id`、`order=asc/desc`、本文／投稿者／配信者／サービス／日付・ページング。`index` は配信一覧、`session` は選択済み本文、`all` は横断本文。実効時刻とIDの安定順、状態を表示。不正なセッションIDや不存在は404。JSONのコメント一覧APIは置かない。                                                                                                                                                                                                                                                                               |
+| GET /subtitles、GET /partials/subtitles | 有効区間の字幕一覧。`srt`、`state`（音声）、`ass`、配信者、サービス、セッション、ページ。収集中と動画なしは `collect_page` と `bare_page`。コメント件数はファイル内件数。JSONの字幕一覧APIは置かない。 |
+| GET /subtitles/{segment_id}、GET /partials/subtitles/{segment_id} | コメントと所有確認済み音声SRTの統合表示。`kind`、`q`、`page`、プレビュー用 `sync_offset_ms`。プレビューはファイルと保存値を変えない。不存在は404。 |
+| GET /subtitles/session/{session_id}、GET /partials/subtitles/session/{session_id} | セッション原文。`order=asc/desc`、本文、ページ。相対時刻と補正は出さない。不正なセッションIDや不存在は404。 |
+| GET /subtitles/search、GET /partials/subtitles/search | コメント本文の横断検索。投稿者、サービス、配信者、日付、`order`、ページ。発話本文は検索しない。 |
 | POST /api/v1/segments/{segment_id}/comment-srt                                | 任意の `sync_offset_ms` と、編集開始時の `expected_sync_offset_ms`。収集収束後のみ手動生成／補正再生成。現在値と期待値が違えば字幕を書く前に409。不存在は404。関連ASSの更新は字幕仕様に従う。                                                                                                                                                                                                                                                                                                                                                                      |
-| GET /api/v1/speech                                                            | 配信者・サービス・セッション・状態・ページ。キュー集計、媒体・音声最新試行／正常版・ASS状態、操作可否。                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| GET /speech/cues、GET /partials/speech/cues                                   | `session_id`、`segment_id`、`q`、`order`、`page`。確認済み音声SRTの構造化cue（時刻・本文）。ファイル本体を返さない。JSONのcue APIは置かない。                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| GET /api/v1/speech                                                            | 配信者・サービス・セッション・状態・ページ。キュー集計、媒体・音声最新試行／正常版・ASS状態、操作可否。画面は `/subtitles` が同じ状態を表示する。 |
 | POST /api/v1/segments/{segment_id}/speech                                     | 個別再生成。受付／拒否理由・現行試行状態を返す。収集未収束・重複／削除中／未確定は409。不存在は404。                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | POST /api/v1/speech/retry-failed                                              | 失敗対象のみ一括再試行。対象範囲・確認・受付件数／拒否件数と理由を返す。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | POST /api/v1/segments/{segment_id}/ass                                        | 個別ASS再生成。収集未収束・削除中・競合・不適格は409。受付と結果を分ける。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | GET /api/v1/events                                                            | 初期必須SSE。UTF-8 text/event-stream、同一オリジン・読み取り専用・no-store。ready／heartbeat／変更通知、切断後の最新状態同期、上限付き通知（要求§11.1.2、Web設計のSSE実装契約）。                                                                                                                                                                                                                                                                                                                                                                                  |
 | GET／PUT /api/v1/settings                                                     | 通常設定の公開可能な非秘密値と保存版（内容ハッシュ文字列）。通常の編集対象は要求§11.8の主要12キーだけ。高度設定のPUTは拒否する。値と版を検証して反映する。共通保存期限 `archive_retention_days`、固定Webポート、録画ルート、`speech_model`、`speech_language`、`speech_device` を含む。§7.9の許可値と版を検証する。主要設定の型・範囲・既定値・反映契約・編集可否のメタデータは要求§11.8.1〜3に従い、ポートの現在値と次回起動値を区別する。動作中のポート変更は次回起動から、ログ・システム状態の通知外追従間隔はTOML直接編集後の再起動で反映（クライアントには実効値のみ供給）。 |
-| GET /、/streamers、/recordings、/comments、/speech、/system、/logs、/settings | 指定順の日本語主要画面。配信セッション詳細でSRT等を扱う。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| GET /、/streamers、/recordings、/subtitles、/system、/logs、/settings | 指定順の日本語主要画面。配信セッション詳細と字幕の下位ビューでSRT等を扱う。`/comments`、`/speech`、`/speech/cues` は404とする。 |
 | GET /logs（クエリと同画面の詳細）                                             | 時間・重要度・出力元・本文・実在相関IDの絞り込み。範囲・件数・順序・ページ・取得状態と秘匿済み詳細。ログの任意パス入力は受け付けない。                                                                                                                                                                                                                                                                                                                                                                                                                             |
 
 入力不正は共通詳細契約の400／422、オリジン等の拒否は403、対象不存在は404、現在の状態に対して操作不可は409、読み取りや保存失敗は説明と実際の状態を返す。UIでは安全に再試行できる範囲を示す。
@@ -426,7 +429,7 @@ SSEを標準とし、ブラウザ標準EventSourceの1タブ1接続で変更を�
 
 SSE購読者管理は安定IDまたは同一性を使い、可変オブジェクトの値比較ハッシュに依存しない。実EventSourceで購読・ready・通知・切断／解除を代表確認する（設計のSSE実装契約）。共通シェル・部品、代表3画面で利用可能なaxe-core・Narrator・キーボード・320 CSS pxリフロー・動的更新を早期確認し、共通の不適合を修正して残り5画面へ展開する（UI§14.5）。環境不足は未検証とし、独立作業を止めない。全適用基準の最終確認は作業群P8で行う。
 
-主要12キー・「認証情報」の配信用3参照名とHFトークンの書込専用GUI、頭文字アバター・3方式の並べ替えを実装する。高度設定の直接編集は利用者マニュアルに記載し、設定画面には案内欄を置かない。WCAG 2.2 AA全適用基準は共通部品から順次確認し、Playwright／axe-coreとWindows Narrator、キーボード・拡大／リフロー・動的更新の実操作を使う。作業群P8までに全8画面・下位ビュー・操作プロセスの未適合を解消する。 設定の実装方式は設計§15.1、共通部品のWCAG証跡再利用と画面固有確認はUI§14.5を正とする。
+主要12キー・「認証情報」の配信用3参照名とHFトークンの書込専用GUI、頭文字アバター・3方式の並べ替えを実装する。高度設定の直接編集は利用者マニュアルに記載し、設定画面には案内欄を置かない。WCAG 2.2 AA全適用基準は共通部品から順次確認し、Playwright／axe-coreとWindows Narrator、キーボード・拡大／リフロー・動的更新の実操作を使う。作業群P8までに全7画面・下位ビュー・操作プロセスの未適合を解消する。 設定の実装方式は設計§15.1、共通部品のWCAG証跡再利用と画面固有確認はUI§14.5を正とする。
 
 初期の実用的な標準方式：検索・ページ送りは標準GETフォーム、設定入力・ドラッグ・詳細展開中は該当領域の自動更新を停止／延期、不要なDOM置換を避け、標準HTMLのフォーカス・dialogを優先する。古い応答は要求世代・対象キーで破棄し、保存中の入力・確定値・対象を保護する。詳細状態を復元する汎用エンジンより、状態を破壊しない単純な方式を選ぶ。詳細な相対スクロール復元等は必要性に応じ、業務・安全・確定デザイン・8画面・10案選択は維持する。
 
