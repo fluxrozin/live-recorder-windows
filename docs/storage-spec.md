@@ -100,7 +100,7 @@ SQLite・Windows媒体・所有／非上書き・容量・アーカイブ削除�
     src/
 %LOCALAPPDATA%\live-recorder-windows\
     config.toml                            # 自動生成・唯一の非秘密運用設定正本
-    data/app.sqlite3                       # SQLite / WAL
+    data/live-recorder.sqlite3             # SQLite / WAL
     data/models/                           # 音声認識モデル
 %LOCALAPPDATA%\live-recorder-windows\state\
     runtime/endpoint.json                  # 起動URL・PID等

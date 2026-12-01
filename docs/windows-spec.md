@@ -384,7 +384,7 @@ Windowsのバックエンドでは待受の一時障害でプロセスだけが�
 #### 1. 運用と起動
 
 - Windows 11 x64でPython 3.12.16 + uvにより直接実行する。コンテナは使用しない。
-- CLI候補は `start`、`status`、`url`、`backup`、停止時の `config get server.web_port` と `config set server.web_port PORT`。起動後の実効固定ポートを標準出力と原子的な `endpoint.json` に記録する。
+- CLIは `start`、`status`、`url`、停止時の `config get server.web_port` と `config set server.web_port PORT`。`backup` は拒否する。起動後の実効固定ポートを標準出力と原子的な `endpoint.json` に記録する。
 - Windowsサインイン後のQtトレイ経由の起動を運用対象に含む（§15.11）。Windowsロック中・画面OFFでは継続できるか実測。スリープ／休止／シャットダウン中は録画できない。
 - 起動前に録画の実効保存ルート（TOMLから解決）を他のアプリケーション／別インスタンスの確認済み保存先と照合し、Windows上の同一・親子衝突なら録画開始を拒否する。自動で既存設定を取得できなければ導入時の手動確認対象とする。
 - 停止復帰時は、DBのジョブ状態、実在する録画子プロセス、Windows上の一時ファイル／正式ファイルを照合する。過去の異常 `CANCELLED` や `pending`、有意な `.part` ファイル、DB上の `valid` でも実ファイルが不在・空のケースを検査し、無検証で消去／成功変更しない。
@@ -517,7 +517,7 @@ endpoint.json等の原子的書込はWindows共有違反に対し有限リトラ
 
 > 参照体系：設計（D）。以下の本文・表・具体例の拘束力は明示分類と共通契約に従う。
 
-CLIは `live-recorder start`、`status` / `status --json`、`url`、`stop`、`restart`、`backup DEST`、`config get server.web_port`、`config set server.web_port PORT`、`diagnose --json`、`config list/get/set/validate/show --effective [--json]`。固定ポートの競合は拒否し自動代替しない。停止中の設定変更は対象を確認する。バックアップの保存場所とコメント残存を警告する。DB本体のHTTP取得は設けない。
+CLIは `live-recorder start`、`status` / `status --json`、`url`、`stop`、`restart`、`diagnose --json`、`config list/get/set/validate/show --effective [--json]`、`recovery` の検査と確認付き修復。`backup DEST` は終了コード1で拒否し、停止後の `live-recorder.sqlite3` のコピーは利用者のファイル操作とする。`config set` は停止中だけ。固定ポートの競合は拒否し自動代替しない。停止中の設定変更は対象を確認する。DB本体のHTTP取得は設けない。
 
 **GUI操作のAPI／内部制御設計**：既存8画面の下位操作として設定メタデータ・保存値／実効値、秘密の書込専用更新、モデルの明示取得・状態、診断を提供する（要求§11.8・15.2.1・15.4）。再起動はトレイのメニューから行う。Webからの再起動予約は置かない。既存APIの共通サービスを再利用し、必要な内部ルート名はDESIGN。変更はPOST／PUT等とHost／Origin／CSRF・版／対象照合で保護する。データベースのバックアップと復元は初期製品の機能にしない。Web停止中はQtの最小復旧GUIでポート／設定／パス復旧を提供する。Qtは共通Pythonの検証・所有・秘密保護を使い、業務ロジックを複製しない。
 

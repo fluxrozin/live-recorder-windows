@@ -230,7 +230,7 @@ Claude Opus 5.5等のUI生成モデルが採用しがちな**汎用SaaSテンプ
 | 共通UI部品           | [shadcn/ui](https://ui.shadcn.com/)、[shadcn/vue](https://www.shadcn-vue.com/)、[Nuxt UI](https://ui.nuxt.com/templates)                                                                   | テーブル、サイドバー、フォーム、ダイアログの設計 |
 | 将来のネイティブUI   | [WinUI Gallery](https://github.com/microsoft/WinUI-Gallery)、[Qt Quick Controls FluentWinUI3](https://doc.qt.io/qt-6/qtquickcontrols-fluentwinui3.html)                                    | 視覚言語・操作の共通化（将来の選択肢）           |
 
-画面別には、ダッシュボード＝Beszel／Uptime Kuma／rust-srec、配信者一覧＝Linear／rust-srec／VueTorrent／StreamCap、録画履歴＝Ganymede／Immich／Sonarr、コメント＝Ganymede／Linear、音声字幕＝Flood／Sonarr、システム状態＝Docker Desktop／Beszel／Uptime Kuma、ログ＝Dozzle、設定＝PowerToys／Linear／Fluent 2を必要時に参照する。採用するのは現行の利用タスクに適合する視覚・操作パターンのみ。Vue／React／Nuxt等の導入や技術移行、動画再生、汎用ワークフロー編集、不要なKPI・グラフ追加を意味しない。FastAPI＋Jinja2＋HTMX＋SSE＋軽量JS／CSSを維持する。
+画面別には、ダッシュボード＝Beszel／Uptime Kuma／rust-srec、配信者一覧＝Linear／rust-srec／VueTorrent／StreamCap、録画履歴＝Ganymede／Immich／Sonarr、コメント＝Ganymede／Linear、音声字幕＝Flood／Sonarr、システム状態＝Docker Desktop／Beszel／Uptime Kuma、ログ＝Dozzle、設定＝PowerToys／Linear／Fluent 2を必要時に参照する。採用するのは現行の利用タスクに適合する視覚・操作パターンのみ。Vue／React／Nuxt等の導入や技術移行、動画再生、汎用ワークフロー編集、不要なKPI・グラフ追加を意味しない。FastAPI＋Jinja2＋SSE＋軽量JS／CSSを維持する。部分更新は同一オリジンのHTML断片取得で行う。
 
 比較タイプごとの参照割当は `docs/design-system.md` の比較仕様（X§3.3） を正とする。適応型Eでは一覧と詳細の関係、文脈に沿う関連情報への導線、目的別モジュールの配置を選択的に参考とする。常駐管理・Windows系の参照候補は維持するが、独立したデスクトップ風比較タイプは設けない。
 

@@ -20,7 +20,7 @@ HTTP防御・操作対象・確定値・世代・SSE鮮度・並べ替え3方式
 
 [共通の拘束力判定](product-spec.md#contract-classification) を適用する。混在見出しは節全体をMUSTにしない。固定結果・固定技術・公開契約・安全はMUST、固定と明示されない内部構造はDESIGN、事例・調査知見・詳細検証はREFERENCE。先頭の入口は本文を置換せず、関連する固定条件は該当操作前に満たす。
 
-FastAPI・Jinja2・HTMX・EventSource、コード構成、HTTP/API、SSE、操作受付・競合・結果照合、ブラウザ状態・安全性を担当する。画面・業務操作は [ui-spec.md](ui-spec.md)、表示文法は [design-system.md](design-system.md)、設定の型・保存・秘密は [settings-spec.md](settings-spec.md)、媒体・DB不変条件は [storage-spec.md](storage-spec.md)、録画業務は [capture-spec.md](capture-spec.md)、検証は [verification.md](verification.md)。WebからDBや外部サービスへ直接変更・監視を行う経路を増やさない。
+FastAPI・Jinja2・EventSource・部分HTML取得、コード構成、HTTP/API、SSE、操作受付・競合・結果照合、ブラウザ状態・安全性を担当する。画面・業務操作は [ui-spec.md](ui-spec.md)、表示文法は [design-system.md](design-system.md)、設定の型・保存・秘密は [settings-spec.md](settings-spec.md)、媒体・DB不変条件は [storage-spec.md](storage-spec.md)、録画業務は [capture-spec.md](capture-spec.md)、検証は [verification.md](verification.md)。WebからDBや外部サービスへ直接変更・監視を行う経路を増やさない。
 
 参照番号：要求§（R）、設計§（D）、UI§（U）は安定ID。単独の「§」「本書§」は該当節の論理参照体系を指し、物理文書が異なる場合は [仕様索引](spec-index.md) で解決する。MUSTの結果・固定契約を守り、DESIGNは等価な最小方式を許容、REFERENCEは必要時参照。同一契約の再掲は追加の実装・試験・承認ではない。
 
@@ -32,13 +32,13 @@ UI選択前は業務処理、最初の縦経路に必要な正式HTTPルート�
 
 M2では [先行Web操作](verification.md#m2-user-web-setup) を必須とし、通常の `/streamers`・`/settings` の登録／書込専用フォームと既存有効化操作を利用者が使う。専用環境での対象確定・非永続許可注入まで通信は拒否する。正式HTTP防御と秘密非返却は初回から適用し、M3で同じルート・共通処理を採用UIへ継承する。 外部実証のみ保留の場合は [M2/M3の外部実証保留時の十分条件](verification.md#m2-m3-external-sufficiency) を適用し、担当の実装可能部分とローカル代表確認を先行する。
 
-SSEは共通EventSourceと単一更新コントローラーを標準とし、変更通知の即時取得予約と同時通知の集約、世代／対象照合、旧応答破棄、操作中延期、再接続時の最新同期、継続パルスを処理する。各画面は更新対象と保護条件だけを登録し、HTMXで必要領域のみ取得する。汎用DOM復元や画面別の重複購読を作らない。
+SSEは共通EventSourceと単一更新コントローラーを標準とし、変更通知の即時取得予約と同時通知の集約、世代／対象照合、旧応答破棄、操作中延期、再接続時の最新同期、継続パルスを処理する。各画面は更新対象と保護条件だけを登録し、同一オリジンの `GET /partials/*` で必要領域のHTMLだけを取得する。汎用DOM復元や画面別の重複購読を作らない。
 
 製品ローカル静的資産と開発専用Playwright／axe-coreの配置・版・ライセンスは [検証資産の標準構成](verification-catalog.md#ui-test-assets) に従う。
 
 <a id="sse-minimum-model"></a>
 
-初期標準はPythonの共通変更通知関数（状態変更確定後）→上限・解除付き購読者管理→1タブ1 EventSource→ブラウザのdirty集合／期限・single-flight・要求世代／対象・操作中保護→必要領域のHTMX取得、で十分。接続ready・heartbeat・再接続時の最新状態同期、古い応答拒否・最後の成功時刻・失敗表示・鮮度喪失時のパルス静止と回復・操作結果即時反映・ローカル経過時間描画は既存の固定結果を保持する。全イベント再送、汎用イベントバス、状態管理ライブラリ、画面別接続管理、DOM全体復元、定常ポーリングの二重実装を必要としない。ログ・システム状態の通知外追従間隔は [再起動時反映](settings-spec.md#settings-stage-connection) とし、バックエンドの実効値を使用する。
+初期標準はPythonの共通変更通知関数（状態変更確定後）→上限・解除付き購読者管理→1タブ1 EventSource→ブラウザのdirty集合／期限・single-flight・要求世代／対象・操作中保護→必要領域の部分HTML取得、で十分。接続ready・heartbeat・再接続時の最新状態同期、古い応答拒否・最後の成功時刻・失敗表示・鮮度喪失時のパルス静止と回復・操作結果即時反映・ローカル経過時間描画は既存の固定結果を保持する。全イベント再送、汎用イベントバス、状態管理ライブラリ、画面別接続管理、DOM全体復元、定常ポーリングの二重実装を必要としない。ログ・システム状態の通知外追従間隔は [再起動時反映](settings-spec.md#settings-stage-connection) とし、バックエンドの実効値を使用する。
 
 並べ替えは対象・現在位置・移動先・確定／取消の単一状態を持ち、ドラッグ、キーボード、ハンドル選択／移動先クリックから同じ移動関数と版照合付き確定処理を呼ぶ。WCAGの単一ポインター代替を維持し、上下ボタンは追加しない。
 
@@ -63,31 +63,32 @@ SSEは共通EventSourceと単一更新コントローラーを標準とし、変
 
 アイコンの生成はUI§17.2を正とする。`assets/icons/` の原本・パレットと `scripts/generate_icons.py` からWeb静的資産とQt資産を同時に生成し、通常実行に生成環境を要求しない。生成手段・ライブラリは実装時に選定し、追加依存は開発専用として正式ロックと同期する。Web側は同一オリジンのSVG／ICO、外部CSS／JSの固定DOMクラス・属性切替を使い、CSP例外・専用API・動的画像生成は不要。既存SSEで即時通知を受け、初回／再接続の最新状態同期と鮮度失効に対応し、変化時のみロゴ・faviconを更新する。
 
-Webのコードを別リポジトリやWindows側へ置かず、**`src/live_recorder_windows/web/` に集約**する。`app.py` はFastAPIインスタンス生成・ルーター登録・静的ファイルマウントだけを扱い、画面表示処理やDBクエリを直接書かない。
+Webのコードを別リポジトリやWindows側へ置かない。画面とJSONは `src/live_recorder_windows/web.py`、FastAPIの組立と `GET /api/v1/health` と防御は `server.py`、テンプレートと静的資産は `src/live_recorder_windows/webui/` に置く。
 
-| URL例            | 処理対象                         | 実装箇所                                   | 返すもの          |
-| ---------------- | -------------------------------- | ------------------------------------------ | ----------------- |
-| `/`              | ダッシュボード                   | `web/pages.py` → `dashboard.html`          | HTML              |
-| `/streamers`     | 配信者一覧・追加／編集           | `web/pages.py` → `streamers/`              | HTML              |
-| `/recordings`    | 録画履歴・配信セッション詳細     | `web/pages.py` → `recordings/`             | HTML              |
-| `/comments`      | コメント検索・閲覧               | `web/pages.py` → `comments/`               | HTML              |
-| `/speech`        | 音声字幕・統合ASS管理            | `web/pages.py` → `speech/index.html`       | HTML              |
-| `/speech/cues`   | 発話本文閲覧・検索               | `web/pages.py` → `speech/cues.html`        | HTML              |
-| `/system`        | システム健康状態・障害の診断要約 | `web/pages.py` → `system/`                 | HTML              |
-| `/logs`          | アプリケーションログの検索・閲覧 | `web/pages.py` → `logs/`                   | HTML              |
-| `/settings`      | 設定画面                         | `web/pages.py` → `settings/`               | HTML              |
-| `/api/v1/events` | SSE変更通知（GET、初期必須）     | `web/events.py` または `web/api.py`        | text/event-stream |
-| `/partials/*`    | 必要なHTMX部分更新               | `web/partials.py` と `templates/partials/` | HTML断片          |
-| `/api/v1/*`      | Web以外の管理操作にも利用        | `web/api.py`                               | JSON              |
-| `/static/*`      | CSS・JS・画像                    | `web/static/`                              | 静的ファイル      |
+| URL例              | 処理対象                         | 実装箇所                                              | 返すもの          |
+| ------------------ | -------------------------------- | ----------------------------------------------------- | ----------------- |
+| `/`                | ダッシュボード                   | `web.py` → `webui/templates/dashboard.html`           | HTML              |
+| `/streamers`       | 配信者一覧・追加／編集           | `web.py` → `webui/templates/streamers.html`           | HTML              |
+| `/recordings`      | 録画履歴                         | `web.py` → `webui/templates/recordings.html`          | HTML              |
+| `/recordings/{id}` | 配信セッション詳細               | `web.py` → `webui/templates/recording_detail.html`    | HTML              |
+| `/comments`        | コメント検索・閲覧               | `web.py` → `webui/templates/comments.html`            | HTML              |
+| `/speech`          | 音声字幕・統合ASS管理            | `web.py` → `webui/templates/speech.html`              | HTML              |
+| `/speech/cues`     | 発話本文閲覧・検索               | `web.py` → `webui/templates/speech_cues.html`         | HTML              |
+| `/system`          | システム健康状態・障害の診断要約 | `web.py` → `webui/templates/system.html`              | HTML              |
+| `/logs`            | アプリケーションログの検索・閲覧 | `web.py` → `webui/templates/logs.html`                | HTML              |
+| `/settings`        | 設定画面                         | `web.py` → `webui/templates/settings.html`            | HTML              |
+| `/api/v1/events`   | SSE変更通知（GET、初期必須）     | `web.py`                                              | text/event-stream |
+| `/partials/*`      | 領域単位の部分HTML               | `web.py` → `webui/templates/_*.html`                  | HTML断片          |
+| `/api/v1/*`        | Web以外の管理操作にも利用        | `web.py`（healthは `server.py`）                      | JSON              |
+| `/static/*`        | CSS・JS・画像                    | `webui/static/`                                       | 静的ファイル      |
 
 - 初期Web管理画面は **Windows PCブラウザ向け**、ログインなし・`127.0.0.1`バインドのみ。動画再生やライブプレビューは設けない。
 - `base.html` でナビ・共通スタイルを一元管理する。主要ナビは運用・データ5項目（ダッシュボード／配信者一覧／録画履歴／コメント／音声字幕）、管理3項目（システム状態／ログ／設定）の順。物理配置は採用デザインに従う。
 - `/logs` は独立したHTML画面として提供する。ログ読取はサーバー側に限定し、必要な検索・絞り込みも取得可能な情報の範囲で行う。ログ閲覧だけのための新たな外部公開APIや保存基盤を必須にしない。
-- 最初は `pages.py` と `api.py` を少数ファイルで維持する。肥大化した際は `web/pages/` と `web/api/v1/` に機能別ルーターを移す（HTTP URLは変更しない）。
-- HTMX用の部分更新は専用エンドポイントを設けてもよいが、初期に不要なら `partials.py` は作らない。
-- JavaScriptを必要最小限とし、CSSとHTMLはJinja2で管理する。Node.js・React・Vueなどの別ビルド環境は初期に導入しない。
-- 初期トレイ・将来のQt Quick管理ウィンドウは `/api/v1` を利用する。将来の管理ウィンドウは必要に応じSSEを購読するが、初期トレイは既存ヘルスチェックを維持する。web/pages.py` やSQLiteに直接依存させない。
+- 画面HTMLとJSONは `web.py` に置く。HTTP URLは変えない。
+- 部分更新は `GET /partials/*` が返すHTML断片を、軽量JavaScriptが同一オリジンで取得して差し替える。
+- JavaScriptを必要最小限とし、CSSとHTMLはJinja2で管理する。Node.js・React・Vue・HTMXは導入しない。
+- 初期トレイ・将来のQt Quick管理ウィンドウは `/api/v1` を利用する。将来の管理ウィンドウは必要に応じSSEを購読するが、初期トレイは既存ヘルスチェックを維持する。画面モジュールやSQLiteに直接依存させない。
 - 認証なしの変更系操作はCSRF・Origin/Host検証を行い、LAN・インターネット公開しない。例外経路は設けない。別端末接続を導入する場合は認証設計を追加する。
 
 <a id="d-block-1031"></a>
@@ -102,15 +103,14 @@ Webのコードを別リポジトリやWindows側へ置かず、**`src/live_reco
 
 #### 1. Web構成
 
-初期のWebフロントエンドは**FastAPI + Jinja2 + HTMX + EventSource（SSE） + 軽量JavaScript**。React/Next.js/Vueの独立SPAやNodeビルドを必須にしない。`src/live_recorder_windows/web/` 以下にテンプレート・CSS・JSを集約する。
+初期のWebフロントエンドは**FastAPI + Jinja2 + EventSource（SSE） + 軽量JavaScript**。React/Next.js/Vueの独立SPA、HTMX、Nodeビルドは使わない。テンプレート・CSS・JSは `src/live_recorder_windows/webui/` に集約する。
 
-- `app.py`：FastAPI構築・lifespan・ルータ登録。
-- `web/pages.py`：ページHTMLを返す。部分更新は `web/templates/partials/` を返す。
-- `web/api.py`：`/api/v1` のREST境界。契約は 本書§17〜18に定める。
-- `services/`：UI、CLI、RESTの共通の業務操作。UI側がDBを直接変更しない。
-- HTMXの更新は入力中のフォーム、フォーカス、スクロール、検索条件を不必要に破壊しない。既存リファレンスの共通シェル・マクロ・CSSトークン・部分更新を参考に、Jinja2の共通ベース／部品と軽量JSを必要な範囲で再利用する。UI状態の更新は変更通知による即時部分更新に従い、旧ポーリングや旧ページサイズ20件を引き継がない（既定50件）。
+- `server.py`：FastAPI構築、防御ミドルウェア、`GET /api/v1/health`。
+- `web.py`：ページHTML、`/partials/*`、`/api/v1` のJSON。契約は本書§17〜18に定める。
+- 録画・配信者・字幕・保守の処理は `recorder.py`、`streamers.py`、`subtitles.py`、`maintenance.py` など画面の外に置く。画面がDBを直接変更しない。
+- 部分更新は入力中のフォーム、フォーカス、スクロール、検索条件を不必要に破壊しない。Jinja2の共通ベースと軽量JSを使う。UI状態の更新は変更通知による即時部分更新に従い、旧ポーリングや旧ページサイズ20件を引き継がない（既定50件）。
 
-既定IPv4 `127.0.0.1` を利用し、localhostのIPv6接続失敗・IPv4切替遅延を避ける。動的HTML・HTMX・API・SSEはno-store、同一オリジンの非機密静的資産は版／内容ハッシュ付きキャッシュを候補とする。HTMX 2.0.4のローカル同梱を候補とし、採用版・ライセンスを確認する。履歴や設定の取得はN+1問い合わせを避け、一括取得・集計を優先する。固定SQL件数や速度を新たな合格ゲートにしない。
+既定IPv4 `127.0.0.1` を利用し、localhostのIPv6接続失敗・IPv4切替遅延を避ける。動的HTML・部分更新・API・SSEはno-store、同一オリジンの非機密静的資産は内容ハッシュ付きでキャッシュする。履歴や設定の取得はN+1問い合わせを避け、一括取得・集計を優先する。固定SQL件数や速度を新たな合格ゲートにしない。
 
 [画面・情報設計（設計05 §2–3）](ui-spec.md#u-3)、[UI実装手順（設計05 §4）](ui-spec.md#d-web-ui-implementation)、[操作とAPI境界（設計05 §5）](#d-web-safe-operations)、[受け入れ（設計05 §6）](verification-catalog.md#d-web-acceptance)。
 
@@ -118,7 +118,7 @@ Webのコードを別リポジトリやWindows側へ置かず、**`src/live_reco
 
 ### 設計§11・05：鮮度と更新方式（DESIGN / MUST）
 
-- 最終取得日時と表示更新の鮮度を共通位置に出す。ログの発生時刻は別に表示する。再読込はブラウザ標準機能を使い、外部サービスへの追加監視を発生させない。部分更新では入力・選択・フォーカス・ログ詳細の閲覧を維持する。更新は要求仕様§11.1〜11.1.2のSSE変更通知と集約設定を参照し、HTMX／軽量JSで必要領域だけ取得・反映する。主要設定の保存成功後は対象の表示を既存の反映契約に従い更新する。ログとシステム状態の通知外追従に使う高度設定 `refresh_slow_ms` は停止中の運用TOML編集・バックエンド再起動時だけ反映する。システム状態のリソースの固定250msはこの設定では変えない。各タブは再接続・最新状態同期で新しい実効間隔を取得し、旧予約を解除する。settings通知や復帰時取得で保存値を実効値に先行適用しない。処理中の自動取得を重ねず、非表示・操作中の対象は延期し、再開時に連続した追い付き要求を送らない。読み取りは内部DB・状態・保存済みログ／診断に限定する。
+- 最終取得日時と表示更新の鮮度を共通位置に出す。ログの発生時刻は別に表示する。再読込はブラウザ標準機能を使い、外部サービスへの追加監視を発生させない。部分更新では入力・選択・フォーカス・ログ詳細の閲覧を維持する。更新は要求仕様§11.1〜11.1.2のSSE変更通知と集約設定を参照し、軽量JSで必要領域だけ取得・反映する。主要設定の保存成功後は対象の表示を既存の反映契約に従い更新する。ログとシステム状態の通知外追従に使う高度設定 `refresh_slow_ms` は停止中の運用TOML編集・バックエンド再起動時だけ反映する。システム状態のリソースの固定250msはこの設定では変えない。各タブは再接続・最新状態同期で新しい実効間隔を取得し、旧予約を解除する。settings通知や復帰時取得で保存値を実効値に先行適用しない。処理中の自動取得を重ねず、非表示・操作中の対象は延期し、再開時に連続した追い付き要求を送らない。読み取りは内部DB・状態・保存済みログ／診断に限定する。
 
 <a id="d-web-safe-operations"></a>
 
@@ -165,7 +165,7 @@ Webの自動部分取得は1タブにつき同時1リクエストまで（常設
 
 **単純な標準実装（DESIGN）**：変更領域と更新分類を共通通知関数へ渡し、1タブ1接続のSSEと上限付きdirty集合で重複を集約する。ブラウザは領域ごとの操作中フラグ・要求世代・更新保留を共有し、解除後に既存HTTPで最新値を取得する。領域ごとの独立イベントバス・永続ログ・汎用DOM状態復元は作らない。即時取得予約・通知外追従・再同期・旧応答拒否・鮮度・操作保護は下記を維持する。
 
-**初期必須（MUST）**：Web管理画面の自動更新はSSE（Server-Sent Events）を標準方式とする。操作・検索・ページング・初期表示・最新状態の再取得は既存HTTP API／Jinja2／HTMXを使用する。SSEは同一オリジンの読み取り専用 `GET /api/v1/events` にブラウザ標準EventSourceで接続し、原則1タブ1接続とする。接続・受信・再接続・表示対象の管理は軽量JSで共通化する。全画面の定常ポーリング、方式選択設定、WebSocket管理通信、汎用イベントバス、永続イベント履歴／完全再送は初期範囲外。Qtトレイの既存ヘルスチェックは変更しない。将来のQt管理画面から同じHTTP／SSE契約を再利用できるようにする（DESIGN）。
+**初期必須（MUST）**：Web管理画面の自動更新はSSE（Server-Sent Events）を標準方式とする。操作・検索・ページング・初期表示・最新状態の再取得は既存HTTP API／Jinja2／部分HTMLを使用する。SSEは同一オリジンの読み取り専用 `GET /api/v1/events` にブラウザ標準EventSourceで接続し、原則1タブ1接続とする。接続・受信・再接続・表示対象の管理は軽量JSで共通化する。全画面の定常ポーリング、方式選択設定、WebSocket管理通信、汎用イベントバス、永続イベント履歴／完全再送は初期範囲外。Qtトレイの既存ヘルスチェックは変更しない。将来のQt管理画面から同じHTTP／SSE契約を再利用できるようにする（DESIGN）。
 
 内部状態の確定後（DB変更はコミット後）に変更通知を送信する。イベントは正本ではなく変更の手掛かりとし、最新内部状態・SQLite・保存済み診断から表示を再構築できること。初回・再接続・可視化復帰時は購読を確立して現在表示中の領域を再取得し、同期中の通知は保留して完了後に再確認する。接続中の変更を取りこぼさず、遅延した通知や旧応答で確認済み状態を戻さない。SSE接続が復旧しても現在状態の再取得成功までは鮮度回復としない。通信エラー時は前回値と最終取得時刻を保持して切断／再接続中／古い情報を識別する。自動再接続を行い、ブラウザから観測可能なheartbeat通知と有限の無応答期限を用いる。失敗した部分取得・再同期はdirtyを保持し、重複のない有限待機／バックオフ付き再試行で回復させる（通知外の定期追従は、ログとシステム状態を `refresh_slow_ms`、システム状態のリソースを録画メトリクスと同じ固定250msに限る）。heartbeat受信だけで業務データの取得時刻や録画状態を更新しない。バックエンド停止・画面離脱・切断時に購読とタスクを解放する。非表示タブは描画と部分取得を延期し、復帰時の同期を必須とする（接続維持または閉鎖は実装裁量）。
 
@@ -211,7 +211,7 @@ Webの自動部分取得は1タブにつき同時1リクエストまで（常設
 
 ### 15.3 コメントの閲覧・集計・字幕表記
 
-`/comments` のmode=session/all、session_id、order、検索条件、pageを正規化し、モードごとの下位ビューに分ける。セッション索引は動画の有無ではなく取得ジョブ／コメント／収集状態と保存件数を区別する。
+`/comments` と `/partials/comments` の `mode=index/session/all`、`session_id`、`order`、検索条件、`page` を正規化し、モードごとの下位ビューに分ける。`session_id` がなければ既定は `index`（配信セッション一覧）、指定があれば `session`。横断検索は `all`。セッション索引は動画の有無ではなく取得ジョブ／コメント／収集状態と保存件数を区別する。JSONの `GET /api/v1/comments` は置かない。
 
 [コメントの保存・集計](capture-spec.md#d-15-3-collection)・[字幕の投稿者表記](subtitle-spec.md#d-15-3-subtitle)。
 
@@ -257,7 +257,7 @@ CLIと限定復旧・実効値・診断JSONの固定契約は [Windows仕様](wi
 
 初期十分条件：固定公開操作と安全・結果の意味を維持し、内部応答やエラー細分化はFastAPI標準機能を優先。設定CLIは共通モデルを呼ぶ薄い入口とし、OS既定エディタ起動専用コマンドは初期対象外（要求§11.8.3）。
 
-初期JSON詳細・内部ルート・補助メタデータ・エラー細分化はDESIGNの基準案。固定の主要URL、業務操作と結果の意味、安全性、設定版、`status --json` と `diagnose --json` の固定最小契約はMUST。FastAPI/Pydantic/SQLAlchemyの標準機能を優先し、汎用RPC、独自レスポンス統一・エラー変換基盤は不要。未公開の詳細を簡素化した場合はUI/CLIと正本を同時に合わせる。
+初期JSON詳細・内部ルート・補助メタデータ・エラー細分化はDESIGNの基準案。固定の主要URL、業務操作と結果の意味、安全性、設定版、`status --json` と `diagnose --json` の固定最小契約はMUST。FastAPIとSQLAlchemyの標準機能を優先し、汎用RPC、独自レスポンス統一・エラー変換基盤は不要。未公開の詳細を簡素化した場合はUI/CLIと正本を同時に合わせる。
 
 要求§1.3に従い、主要URL・/api/v1・業務操作・内部CLI・設定・安全性・診断JSONの明示固定契約を維持する。初期未公開の個別JSON構造・エラー細分化・補助メタデータは基準案であり、UI/CLIと同時に単純化してよい。初期完成時に実コードと正本を同期する。以下のAPI表・§17.1〜17.2は業務操作と安全性・固定値・結果の意味を維持するための基準案であり、補助メタデータや内部モデル・部分更新ルートをそのまま実装する義務はない。§17.3の明示固定診断JSONは例外として維持する。UI・CLI・公開APIは同一業務サービスを呼び、APIのための独立業務実装を作らない。
 
@@ -266,23 +266,23 @@ CLIと限定復旧・実効値・診断JSONの固定契約は [Windows仕様](wi
 | 操作                                                                          | 入力・主要出力                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | GET /api/v1/health、/api/v1/system                                            | 要求§14.5の生存・ready・録画三値、機能別状態・後処理実行有無（既存状態または最小補足、確認不能はnull）・保守予約（`maintenance_pending`・`maintenance_kind`）・ハートビート状態（`heartbeat_state`）・取得時点・主要機能の最終確認／成功・古い情報、エンジン診断・環境・警告・保存先。必須基盤不良／停止中はhealth 503、字幕・外部サービス等の劣化のみは200。                                                                                                                                                                                                    |
-| GET /api/v1/dashboard                                                         | 内部保存済みKPI、容量（配信者別・総計・未確認）、警告期間 `period=24h/7d/30d`（既定24h）、環境要約、時刻・範囲・診断リンク。                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| GET／POST /api/v1/streamers、PATCH／DELETE /api/v1/streamers/{id}             | ID・サービス・表示名・監視／自動録画。正式登録行のみ一覧対象。POSTは2設定を明示し未登録・論理削除済みの既存IDを再利用。PATCHは監視OFF時の自動録画単独変更を拒否し、両設定同時変更は最終値で検証、未送信は既存値保持。DELETEは確認必須。                                                                                                                                                                                                                                                                                                                            |
-| GET /api/v1/streamers/order                                                   | mode、全有効IDの確定順、order_revision。GET一覧はq、platform、status、modeで絞り込み可能。                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| PUT /api/v1/streamers/order                                                   | `ordered_ids`（全有効IDの順序）、`order_revision`。不正集合422、競合409、保存後の順と新版。モード変更は設定版付き設定更新。                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| GET /api/v1/dashboard                                                         | 内部保存済みKPI、容量、直近セッション、取得時点 `as_of`。警告期間のクエリは付けない。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| GET／POST /api/v1/streamers、PATCH／DELETE /api/v1/streamers/{id}             | ID・サービス・表示名・監視／自動録画。正式登録行のみ一覧対象。GETは `order_mode`、`order_revision`、`items` を返す。POSTの識別子は `identifier`（IDまたは許可URL）。`monitoring_enabled` と `recording_enabled` を省略したときはどちらもtrue。未登録・論理削除済みの既存IDを再利用。PATCHは表示名・2設定だけを受け、監視OFF時の自動録画単独変更を拒否し、両設定同時変更は最終値で検証、未送信は既存値保持。DELETEは画面で確認する。                                                                                                                                 |
+| POST /api/v1/streamers/{id}/check                                             | 登録済み配信者の状態をその場で確認し、`state` と `reason` を返す。不存在は404。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| PUT /api/v1/streamers/order                                                   | 本文は `ordered_ids` と `revision` だけ。不正集合422、競合409、保存後の `order_revision`。                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| PUT /api/v1/streamers/order-mode                                              | 本文は `mode`（`default`/`custom`）、`revision`、`config_revision`。並びの版と設定ファイルの内容ハッシュが両方一致したときだけ `web.streamer_order_mode` を保存する。                                                                                                                                                                                                                                                                                                                                                                                            |
 | GET /api/v1/sessions、/api/v1/sessions/{id}                                   | サービス・配信者・日時・状態・録画方式による検索、録画セッション単位の集計とセグメント・欠損、配信と取得の各時刻                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | POST /api/v1/sessions/instant                                                 | `{url, request_id}`。許可URL検証、同一LIVE・配信ID・権限・枠を確認して共通サービスで新規録画セッションを予約する。受付と実取得を区別し操作ID／セッションID・状態・理由を返す。同一要求IDの再送は同じ結果を返し、稼働中は既存セッションへ案内、停止収束中は409。結果不明時は操作照合を行う。                                                                                                                                                                                                                                                                        |
 | GET /api/v1/sessions/instant/{request_id} | 現在のインスタンスが保持する開始受付を要求IDで読み取る。404は照合できる受付なしを示す。重複開始の409には案内可能な既存セッションIDを含める。 |
 | POST /api/v1/sessions/{id}/stop                                               | 録画・コメント共通手動停止。明示確認、永続停止と配信単位の自動抑止、冪等な安全収束、受付と完了を区別。終了済みセッションは再活性化しない。                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | DELETE /api/v1/sessions/{id}                                                  | 明示確認（アーカイブ全体削除のみ。削除方式パラメータは設けない）。結果に操作ID・状態・理由を含める。取得未確定は409。配信終了未確認でも取得確定済みなら可。収集中・字幕処理中・復旧中・危険な操作は409。                                                                                                                                                                                                                                                                                                                                                           |
-| GET /api/v1/comments                                                          | `mode=session/all`、`session_id`、`order=asc/desc`、本文／投稿者／配信者／サービス／日付・ページング。sessionでID未選択なら配信一覧、選択済みまたはallなら本文。実効時刻とIDの安定順、状態・取得時点を表示。削除済みアーカイブは検索に出さず、直接指定は404または削除中の状態を返す。                                                                                                                                                                                                                                                                              |
-| POST /api/v1/segments/{id}/srt                                                | 対象・補正値。収集収束後のみ手動生成／補正再生成。受付・処理中・完了・対象なし・失敗を区別し、関連ASSを更新。収集中・削除・競合は409、対象不存在は404。                                                                                                                                                                                                                                                                                                                                                                                                            |
+| GET /comments、GET /partials/comments                                         | `mode=index/session/all`、`session_id`、`order=asc/desc`、本文／投稿者／配信者／サービス／日付・ページング。`index` は配信一覧、`session` は選択済み本文、`all` は横断本文。実効時刻とIDの安定順、状態を表示。不正なセッションIDや不存在は404。JSONのコメント一覧APIは置かない。                                                                                                                                                                                                                                                                               |
+| POST /api/v1/segments/{segment_id}/comment-srt                                | 任意の `sync_offset_ms` と、編集開始時の `expected_sync_offset_ms`。収集収束後のみ手動生成／補正再生成。現在値と期待値が違えば字幕を書く前に409。不存在は404。関連ASSの更新は字幕仕様に従う。                                                                                                                                                                                                                                                                                                                                                                      |
 | GET /api/v1/speech                                                            | 配信者・サービス・セッション・状態・ページ。キュー集計、媒体・音声最新試行／正常版・ASS状態、操作可否。                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| GET /api/v1/speech/cues                                                       | session_id、segment_id、q、order、page。確認済み音声SRTの構造化cue（時刻・本文）、生成時点・取得状態。ファイル本体を返さない。                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| POST /api/v1/segments/{id}/speech                                             | 個別再生成。操作ID、受付／拒否理由・現行試行状態を返す。収集未収束・重複／削除中／未確定は409。不存在は404。                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| GET /speech/cues、GET /partials/speech/cues                                   | `session_id`、`segment_id`、`q`、`order`、`page`。確認済み音声SRTの構造化cue（時刻・本文）。ファイル本体を返さない。JSONのcue APIは置かない。                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| POST /api/v1/segments/{segment_id}/speech                                     | 個別再生成。受付／拒否理由・現行試行状態を返す。収集未収束・重複／削除中／未確定は409。不存在は404。                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | POST /api/v1/speech/retry-failed                                              | 失敗対象のみ一括再試行。対象範囲・確認・受付件数／拒否件数と理由を返す。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| POST /api/v1/segments/{id}/ass                                                | 個別ASS再生成。収集未収束・削除中・競合・不適格は409。受付と結果を分ける。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| GET /speech/cues                                                              | 発話本文の日本語下位ビュー。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| POST /api/v1/segments/{segment_id}/ass                                        | 個別ASS再生成。収集未収束・削除中・競合・不適格は409。受付と結果を分ける。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | GET /api/v1/events                                                            | 初期必須SSE。UTF-8 text/event-stream、同一オリジン・読み取り専用・no-store。ready／heartbeat／変更通知、切断後の最新状態同期、上限付き通知（要求§11.1.2、Web設計のSSE実装契約）。                                                                                                                                                                                                                                                                                                                                                                                  |
 | GET／PUT /api/v1/settings                                                     | 通常設定の公開可能な非秘密値と保存版（内容ハッシュ文字列）。通常の編集対象は要求§11.8の主要12キーだけ。高度設定のPUTは拒否する。値と版を検証して反映する。共通保存期限 `archive_retention_days`、固定Webポート、録画ルート、`speech_model`、`speech_language`、`speech_device` を含む。§7.9の許可値と版を検証する。主要設定の型・範囲・既定値・反映契約・編集可否のメタデータは要求§11.8.1〜3に従い、ポートの現在値と次回起動値を区別する。動作中のポート変更は次回起動から、ログ・システム状態の通知外追従間隔はTOML直接編集後の再起動で反映（クライアントには実効値のみ供給）。 |
 | GET /、/streamers、/recordings、/comments、/speech、/system、/logs、/settings | 指定順の日本語主要画面。配信セッション詳細でSRT等を扱う。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
@@ -313,7 +313,7 @@ CLIと限定復旧・実効値・診断JSONの固定契約は [Windows仕様](wi
 | ページ | 一覧の既定page=1、page_sizeは `web.default_page_size`（初期50）、許容1〜`web.max_page_size`（初期200、固定安全上限200）。正整数、超過・負値・offsetの安全範囲外は422。総数と明細は同一読取スナップショット、total/page/page_size/has_next/as_ofを返す。範囲外ページは空結果（0件とは別）、UIは現在の絞り込みを維持し有効ページへ戻れる。                                                        |
 | 日付   | 表示タイムゾーンのYYYY-MM-DDを厳密解釈。開始日0時以上、終了日の翌日0時未満をUTCへ変換する。DSTで境界が曖昧／存在しない場合は明示的な境界規則（最初の有効時刻）を使用し、日付自体が存在しない場合は422。start>end、不正日付は422。                                                                                                                                                               |
 | ソート | コメント・発話は既定のasc/descと時刻＋ID、履歴はセッション時刻降順＋ID降順、ログは記録時刻降順＋安定位置、音声一覧はジョブ作成時刻降順＋ID降順。配信者は既定／カスタム順契約。各画面の既存固定順・検索条件は変更しない。未対応キー・orderを拒否しSQL断片を受け取らない。                                                                                                                        |
-| エラー | JSON `{ "error": { "code": "VALIDATION_ERROR", "message": "日本語説明", "fields": { "field": "理由" }, "correlation_id": "実在ID" } }`。fieldsは必要時、秘密は除去。400構文不正、403防御拒否、404不存在、409状態／版競合、413本文超過、415形式不正、422検証不正、503必須基盤・一時利用不能。成功は200／201、非同期受付202、処理結果は別途取得。HTMLも同じ分類を表示。                           |
+| エラー | JSON `{ "error": { "code": "VALIDATION_ERROR", "message": "日本語説明", "fields": { "field": "理由" } } }`。fieldsは必要時、秘密は除去。応答JSONに相関IDは含めない。400構文不正、403防御拒否、404不存在、409状態／版競合、413本文超過、415形式不正、422検証不正、503必須基盤・一時利用不能。成功は200／201、非同期受付202、処理結果は別途取得。HTMLも同じ分類を表示。                           |
 | 冪等性 | 同期更新は一意制約・設定版／順序版により競合を検出。非同期は対象と業務ジョブの状態・削除台帳で重複実行を防ぐ。結果不明時は現在値と業務状態を再取得し、危険な再実行をしない。汎用Idempotency-Keyの必須化・詳細失効管理は不要。                                                                                                                                                                   |
 
 非同期操作はqueued／running／completed／partial／failed／cancelled／interrupted等の業務状態を使用する。受付は業務ジョブ／操作ID・状態・確認先を返し、既存業務APIから結果を確認する。同期操作は200／201で確定結果を返す。
@@ -326,7 +326,7 @@ CLIと限定復旧・実効値・診断JSONの固定契約は [Windows仕様](wi
 
 録画詳細の取得では削除状態を `archive.state` で示す。対象のDB行が消えた後も削除台帳の確定結果があれば `deleted: true` を返し、削除処理が未確定なら `archive.state: "incomplete"` とする。履歴と詳細の部分更新にも確認済みの結果を反映する。
 
-登録POSTは `platform`、`account`（IDまたは許可URL）、任意`display_name`、明示2真偽値（`monitoring_enabled`、`recording_enabled`）。PATCHは表示名・2設定のみ（platform／account／正規IDは422）。重複有効行409、論理削除行の再有効化は同じDB IDを返す。採用実証で確定した検証プロファイルを使用する。通常起動の `/docs` と `/openapi.json` は常時ローカル公開（§15.10）。ReDocは初期対象外、不要なOAuth補助ルートは無効化する。`/docs` のローカル Swagger UI 表示に必要な最小 CSP 例外（`img-src 'self' data:; style-src 'self' 'unsafe-inline'`）のみ `/docs` 限定で許可し、通常画面・API には厳格 CSP を維持する。
+登録POSTは `platform`、`identifier`（IDまたは許可URL）、任意`display_name`。`monitoring_enabled` と `recording_enabled` は省略時true。PATCHは表示名・2設定のみ（platform／identifier／正規IDは422）。重複有効行409、論理削除行の再有効化は同じDB IDを返す。採用実証で確定した検証プロファイルを使用する。通常起動の `/docs` と `/openapi.json` は常時ローカル公開（§15.10）。ReDocは初期対象外、不要なOAuth補助ルートは無効化する。`/docs` のローカル Swagger UI 表示に必要な最小 CSP 例外（`img-src 'self' data:; style-src 'self' 'unsafe-inline'`）のみ `/docs` 限定で許可し、通常画面・API には厳格 CSP を維持する。
 
 <a id="u-5-4"></a>
 
@@ -348,7 +348,7 @@ SSEを標準とし、ブラウザ標準EventSourceの1タブ1接続で変更を�
 
 [画面固有の欠損・時刻表示](ui-spec.md#u-5-4-screen)。
 
-初期は復元より非置換を優先する。設定フォーム・編集中の値は自動置換対象から除外し、ダイアログ・ドラッグ・ログ詳細閲覧中は関連更新を延期する。ダッシュボードはKPI／稼働領域、配信者一覧は安定IDの行または操作保護された一覧領域、録画履歴・コメントは閲覧を妨げない必要領域、音声字幕はジョブ状態／キュー、システム状態は診断領域を更新する。設定・検索・確定操作の古い応答は適用直前に拒否する。標準HTML・HTMX・EventSource・最小JSで成立すれば十分で、汎用UI状態復元フレームワークは不要。
+初期は復元より非置換を優先する。設定フォーム・編集中の値は自動置換対象から除外し、ダイアログ・ドラッグ・ログ詳細閲覧中は関連更新を延期する。ダッシュボードはKPI／稼働領域、配信者一覧は安定IDの行または操作保護された一覧領域、録画履歴・コメントは閲覧を妨げない必要領域、音声字幕はジョブ状態／キュー、システム状態は診断領域を更新する。設定・検索・確定操作の古い応答は適用直前に拒否する。標準HTML・部分HTML・EventSource・最小JSで成立すれば十分で、汎用UI状態復元フレームワークは不要。
 
 動的HTML・部分更新・API・SSEのno-storeを維持し、非機密の静的CSS/JS/フォントのみ版管理されたキャッシュを許可する。IPv4既定URLを使用し、実ブラウザで遷移・更新時の通信と描画を確認する。
 
@@ -438,6 +438,6 @@ IPv4既定URL、動的no-storeと静的資産キャッシュ、N+1集計抑止�
 
 Webロゴ2モード・円形favicon6状態を既存SSE／確認済み状態に接続し、UI§5.3〜5.6・§17.2の共通SVG原本・パレット・生成スクリプトとWeb用正式ロゴ／faviconを完成させる。必要な多解像度ICOとexeアイコンはQt接続時、全指定SVG／PNG／ICOの収録は最終統合までに完成させる（UI§17.2.3）。採用案の資産を作業群P7のQtトレイへ引き継ぐ。通常起動時に生成しない。トレイ専用の追加デザイン承認は不要。
 
-要求§11.1〜11.1.2、設計のSSE実装契約・§17、UI§5.4のSSE標準更新を実装する。`GET /api/v1/events`、1タブ1 EventSource、変更通知・即時取得予約・同時通知の集約、再接続・heartbeat・最新状態同期、ログ・システム状態の通知外追従間隔の再起動時反映、通知上限・解放、single-flight部分取得、旧世代破棄・対象領域の操作中延期・最終成功時刻、意味のある領域単位の部分更新と操作保護、継続パルスの制御、操作結果即時反映、経過時間1秒描画を実装する。既存HTTP／HTMXと内部状態を再利用し、表示のための外部通信・重い処理は禁止。SSEと定常ポーリングの二重実装・汎用イベント基盤・追加依存は不要。Qtトレイの既存ポーリングは維持する。代表実ブラウザで状態反映、切断／復旧・無応答、通知集中、非表示復帰、非表示中の取得延期・鮮度喪失時のパルス静止と回復時の同期、設定変更、録画・コメント・字幕との並行稼働を確認し、実行可能な残件を解消する。通常時250ms以内は努力目標で厳密な性能ゲートとしない。状態・数値のSSE直接配信は初期対象外。カスタム順は専用ハンドルのドラッグ・キーボード・選択／移動先クリックをMUSTとし、上下移動ボタン・順位指定ダイアログを実装しない。代表3画面の共通シェルを1440／1024／853／683／512／320 CSS pxで確認し、760px前後の狭幅対策を共通CSSに還元する。
+要求§11.1〜11.1.2、設計のSSE実装契約・§17、UI§5.4のSSE標準更新を実装する。`GET /api/v1/events`、1タブ1 EventSource、変更通知・即時取得予約・同時通知の集約、再接続・heartbeat・最新状態同期、ログ・システム状態の通知外追従間隔の再起動時反映、通知上限・解放、single-flight部分取得、旧世代破棄・対象領域の操作中延期・最終成功時刻、意味のある領域単位の部分更新と操作保護、継続パルスの制御、操作結果即時反映、経過時間1秒描画を実装する。既存HTTPと内部状態を再利用し、表示のための外部通信・重い処理は禁止。SSEと定常ポーリングの二重実装・汎用イベント基盤・追加依存は不要。Qtトレイの既存ポーリングは維持する。代表実ブラウザで状態反映、切断／復旧・無応答、通知集中、非表示復帰、非表示中の取得延期・鮮度喪失時のパルス静止と回復時の同期、設定変更、録画・コメント・字幕との並行稼働を確認し、実行可能な残件を解消する。通常時250ms以内は努力目標で厳密な性能ゲートとしない。状態・数値のSSE直接配信は初期対象外。カスタム順は専用ハンドルのドラッグ・キーボード・選択／移動先クリックをMUSTとし、上下移動ボタン・順位指定ダイアログを実装しない。代表3画面の共通シェルを1440／1024／853／683／512／320 CSS pxで確認し、760px前後の狭幅対策を共通CSSに還元する。
 
 測定値を重視する採用案はUI§7.4・§13.6の表示契約を適用する。利用枠・容量・経過・件数・保存値／実効値は既存集計と共通部品に接続し、テレメトリー基盤を追加しない。採用UIの実デザイントークンと参照資産を `ui/design.md`・共通CSSに同期する（UI§15.1）。

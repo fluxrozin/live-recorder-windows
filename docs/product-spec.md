@@ -283,7 +283,7 @@ Windowsブラウザから実際のlocalhost接続を確認し、失敗時はポ�
 | プログラミング言語 | CPython 3.12.16（3.13/3.14を勝手に使用しない）                 |
 | パッケージ管理     | uv / `pyproject.toml` / `uv.lock`                              |
 | Backend            | FastAPI + Uvicorn（HTTP API・SSE）                             |
-| Frontend           | Jinja2 + HTMX + EventSource（SSE） + 軽量JavaScript            |
+| Frontend           | Jinja2 + EventSource（SSE） + 軽量JavaScript（部分HTML取得）   |
 | Database           | SQLite 3（WALモード）                                          |
 | ORM                | SQLAlchemy 2.x（同期DBセッションを基本）                       |
 | Migration          | Alembic                                                        |
@@ -314,7 +314,7 @@ Windowsブラウザから実際のlocalhost接続を確認し、失敗時はポ�
 
 不必要に重いフロントエンドフレームワークを導入しないでください。
 
-React、Next.jsなどが明確に必要でない限り、Jinja2 + HTMX + EventSource（SSE）で実装してください。
+React、Next.jsなどが明確に必要でない限り、Jinja2 + EventSource（SSE） + 軽量JavaScriptで実装してください。HTMXは使わない。
 
 Redis、Celery、Kubernetesなども、明確な必要性がなければ採用しないでください。
 
@@ -457,9 +457,9 @@ Web管理画面とローカルAPIにユーザーアカウント、パスワー�
 
 ##### 13.2.1 HTTP応答と外部入力の防御
 
-HTML・JSON・部分更新・SSE・静的資産・エラー応答に `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` を付与する。CSPは `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'` を基本とし、必要な資産は同一オリジンから提供する。実ブラウザでHTMX・アイコン・フォント・動的状態・エラー画面を検証し、必要な例外がある場合は最小範囲と根拠を設計で確定する（`/docs` 限定例外は [Web仕様](web-spec.md#d-17-2)）。`unsafe-inline`／`unsafe-eval` の一律許可、外部CDN依存は行わない。テンプレート自動エスケープ、外部入力のテキスト挿入、HTMXのeval無効化、インラインイベントハンドラ禁止を基本とする。コメント・表示名・エラー・ログ・URLを未検証HTML／JSとして挿入しない。既存のHost／Origin／CSRF検証とループバック限定を維持し、CSPをその代替としない。動的な秘密・個人情報を含む応答は `Cache-Control: no-store`。
+HTML・JSON・部分更新・SSE・静的資産・エラー応答に `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` を付与する。CSPは `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'` を基本とし、必要な資産は同一オリジンから提供する。実ブラウザで部分更新・アイコン・フォント・動的状態・エラー画面を検証し、必要な例外がある場合は最小範囲と根拠を設計で確定する（`/docs` 限定例外は [Web仕様](web-spec.md#d-17-2)）。`unsafe-inline`／`unsafe-eval` の一律許可、外部CDN依存は行わない。テンプレート自動エスケープ、外部入力のテキスト挿入、evalとインラインイベントハンドラの禁止を基本とする。コメント・表示名・エラー・ログ・URLを未検証HTML／JSとして挿入しない。既存のHost／Origin／CSRF検証とループバック限定を維持し、CSPをその代替としない。動的な秘密・個人情報を含む応答は `Cache-Control: no-store`。
 
-動的HTML・HTMX部分更新・動的API・SSEは `no-store` とし、秘密や個人情報を含まない同一オリジン静的CSS/JS/フォントはキャッシュ可能にする。版または内容ハッシュで更新を識別し、HTTP防御ヘッダーを維持する。SSEは同一オリジンのループバックGETのみとし、Host検証、Originがある場合の一致検証、ブラウザの明示的なcross-siteアクセス拒否、CSP connect-src self、CORS非許可、text/event-stream（UTF-8）、no-storeを適用する。GETに業務副作用を持たせず、秘密・生コメント・生ログを通知の既定payloadに含めない。状態変更のCSRF／Origin／Host対策を変更しない。
+動的HTML・部分更新・動的API・SSEは `no-store` とし、秘密や個人情報を含まない同一オリジン静的CSS/JS/フォントはキャッシュ可能にする。版または内容ハッシュで更新を識別し、HTTP防御ヘッダーを維持する。SSEは同一オリジンのループバックGETのみとし、Host検証、Originがある場合の一致検証、ブラウザの明示的なcross-siteアクセス拒否、CSP connect-src self、CORS非許可、text/event-stream（UTF-8）、no-storeを適用する。GETに業務副作用を持たせず、秘密・生コメント・生ログを通知の既定payloadに含めない。状態変更のCSRF／Origin／Host対策を変更しない。
 
 <a id="r-13-2-2"></a>
 
@@ -512,7 +512,7 @@ Euler Stream等、利用条件に合う採用SDKの許可済み署名先だけ�
 
   127.0.0.1限定、Host/Origin/CSRF検証、GET副作用なし、XSS/SQL/SSRF/コマンド注入/パス逸脱防止、入力型・サイズ・ページ・ソート検証。外部URLを無検証で子に渡さない。アプリ自身のHTTPは共通検証器を使い、許可HTTPS先・DNS実接続先・リダイレクトを検証し非公開・ループバック・リンクローカル・メタデータ・資格情報付きURL等を拒否する。アプリが直接処理するHLS子参照等にも同じ条件を適用する。SDK／FFmpeg等の内部通信は採用版の入力制限・通信経路・プロトコル制限・実効的な接続先制御と実測で安全境界を確保し、検証不能経路は採用しない。ただしStreamlinkの公式同梱対象プラグインによる録画内部通信は§4.1.4.1の限定委任を正とし、全通信の強制拘束を別途要求しない。署名URL・キー・認証・CookieはDB通常設定・ログ・HTTP・Gitへ出さない。署名先は承認済みHTTPSのみ、必要最小情報を送信しログインCookie・コメント・媒体・音声・任意秘密送信禁止。無料枠のみ、全署名経路の消費／同時接続／残枠／429／不明消費を共通管理し再起動でリセットしない。
 
-HTTP成功／失敗・静的資産とも nosniff、DENY、no-referrer、CSP same-origin基本（default/script/style/img/font/connect-src self、frame-ancestors none、object-src none、base-uri none、form-action self）。全許可CORS・unsafe-inline/eval一律許可・外部CDNなし、HTMX eval無効、外部文字列はテキスト挿入・自動エスケープ。秘密・個人情報の動的応答no-store。Swagger UI・OpenAPIは常時ローカル公開、ReDoc無効、不要なOAuth補助ルートは404。通常ユーザー最小権限。
+HTTP成功／失敗・静的資産とも nosniff、DENY、no-referrer、CSP same-origin基本（default/script/style/img/font/connect-src self、frame-ancestors none、object-src none、base-uri none、form-action self）。全許可CORS・unsafe-inline/eval一律許可・外部CDNなし、evalは使わず、外部文字列はテキスト挿入・自動エスケープ。秘密・個人情報の動的応答no-store。Swagger UI・OpenAPIは常時ローカル公開、ReDoc無効、不要なOAuth補助ルートは404。通常ユーザー最小権限。
 
 <a id="r-13-6"></a>
 
@@ -812,14 +812,14 @@ Web管理画面とは別に、初期のWindowsトレイクライアントと将�
 この節はリポジトリ配置設計を定義します。以下は責務の分割と配置の候補です。公開契約と責務を維持する範囲で、より単純な配置を選択できます。未実装機能・将来拡張の空ディレクトリ、空ファイル、ダミー実装は作成不要です。必要になった時点で作成する。
 
 - 設計の位置付け: **配置先と責務の候補**。未実装機能の空ファイルやダミーコードの生成は要求しない。
-- 実行基盤: Windows 11 x64、Python 3.12.16、uv、FastAPI/Jinja2/HTMX/SSE、SQLite、C++20 / Qt 6 Widgets（独立クライアント）。
+- 実行基盤: Windows 11 x64、Python 3.12.16、uv、FastAPI/Jinja2/SSE、SQLite、C++20 / Qt 6 Widgets（独立クライアント）。
 - 方針: 趣味の個人利用に必要な単純さを優先し、初期版は単一バックエンド管理Pythonプロセスと独立Qtトレイクライアントで構成する。
 
 <a id="d-10-1-1-1"></a>
 
 #### 10.1.1.1 フォルダ・ファイル構成
 
-**DESIGN**：内部配置・クラス分割の基準案。固定公開入口・配布資産・安全な永続領域を維持し、必要十分な最小方式を標準とする。全配置を事前生成する必要はない（要求§1.3）。
+**DESIGN**：内部配置・クラス分割の基準案。固定公開入口・配布資産・安全な永続領域を維持し、必要十分な最小方式を標準とする。全配置を事前生成する必要はない（要求§1.3）。現行パッケージは `src/live_recorder_windows/` 直下のモジュールと `webui/` である。下図の `web/pages.py`、`app.py`、`config.py`、`htmx.min.js`、`backup.py` は採用していない。
 
 記号: `[生]` は初期完成後の保守で利用者がSpec Kitを選択した場合のみ生成する成果物（初期一気通貫実装では不使用）、`[必]` は必須の基準文書、`[初]` は初期版の同梱物または実装候補、`[後]` は将来機能の配置予定、`[任]` は実際に必要になったときに作成。**この一覧はファイル作成チェックリストではない。** 固定の公開入口・必要な永続領域・成果物を除き、実装時に既存ファイルへの統合・分割・名称変更を選べる。必要になった時点で作成し、抽象化・空ファイルを先行させない。
 
@@ -1021,7 +1021,7 @@ live-recorder-windows/
 ### 10.1.1.3 依存方向と責務の原則
 
 ```text
-Jinja2/HTMX Web ──┐
+Jinja2 Web ──┐
 JSON REST API ────┼──> services/ ──> monitoring/ ──> platforms/
 CLI ──────────────┘         ├──> recording/ ───> storage.py
                             ├──> comments/ ────> storage.py
@@ -1101,21 +1101,18 @@ Windows 11
   └─ recording volume (NTFS)  │   D:\LiveRecorder\
                                v
 Windows 11 x64       FastAPI + Uvicorn (single process, 1 worker)
-  ├─ Web UI (Jinja2/HTMX) ─────┤
+  ├─ Web UI (Jinja2 + 部分HTML) ┤
   ├─ REST /api/v1 ─────────────┤
-  ├─ CLI (start/status/url/backup/stop/restart)
-  ├─ services/ ── sessions/jobs coordination
-  ├─ monitoring/ ── per-platform scheduler
-  │                     ├─ TikTok adapter
-  │                     └─ TwitCasting adapter
-  ├─ recording/ ── recorder subprocess(es) ── Windows recording volume
-  ├─ comments/ ── collector/SQLite ── SRT generation ── Windows volume
-  ├─ postprocess/ ── queue ── managed inference child + ASS ── Windows volume
-  ├─ db/ ── SQLite WAL (NTFS filesystem)
-  └─ ops/ ── logs, endpoint.json, restart reconciliation, online DB backup
+  ├─ CLI (start/status/url/stop/restart。backupは拒否)
+  ├─ monitor.py ── TikTok / TwitCasting
+  ├─ recorder.py / capture.py ── Streamlink子 ── Windows recording volume
+  ├─ コメント受信 ── SQLite ── comment SRT ── Windows volume
+  ├─ subtitles.py ── speech_worker.py ── ASS ── Windows volume
+  ├─ database.py ── live-recorder.sqlite3 (WAL, NTFS)
+  └─ logs.py / runtime.py / recovery.py ── logs, endpoint.json, restart reconciliation
 ```
 
-**採用技術：** CPython 3.12.16、uv、tzdata、FastAPI/Uvicorn、Jinja2/HTMX/EventSource（SSE）/軽量JS、SQLite WAL、SQLAlchemy 2.x、Alembic、asyncio、Streamlink（唯一の録画エンジン） / FFmpeg / ffprobe、faster-whisper（CTranslate2）、pytest・pytest-xdist・pytest-cov（開発依存）。独立クライアント：C++20、Qt 6 Widgets/Network、MSVC x64、CMake/Ninja（§15.11）。
+**採用技術：** CPython 3.12.16、uv、tzdata、FastAPI/Uvicorn、Jinja2/EventSource（SSE）/軽量JS、SQLite WAL、SQLAlchemy 2.x、Alembic、asyncio、Streamlink（唯一の録画エンジン） / FFmpeg / ffprobe、faster-whisper（CTranslate2）、pytest・pytest-xdist・pytest-cov（開発依存）。独立クライアント：C++20、Qt 6 Widgets/Network、MSVC x64、CMake/Ninja（§15.11）。HTMXは使わない。
 
 ##### 3. プロセスとライフサイクル
 
@@ -1132,24 +1129,23 @@ Windows 11 x64       FastAPI + Uvicorn (single process, 1 worker)
 
 | 部品（`src/live_recorder_windows/`）                                                           | 責務／境界                                                                                                                                                                                                                                                                                                                                                                                                |
 | ---------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `cli.py`、`__main__.py`                                                                        | `start`／`status`／`url`／`backup`／`stop`／`restart`。起動・停止とバックアップを扱い、画面の業務操作は行わない                                                                                                                                                                                                                                                                                           |
-| `app.py`                                                                                       | FastAPIの組立、ルータ登録、lifespan。ビジネスロジックを置かない                                                                                                                                                                                                                                                                                                                                           |
-| `web/pages.py`、`web/api.py`、`web/security.py`                                                | HTML、REST `/api/v1`、変更時のHost・Origin・CSRF。HTML断片は `web/templates/partials/`。DBへ直接業務操作を書かない                                                                                                                                                                                                                                                                                        |
-| `services/sessions.py`、`services/jobs.py`、`services/retention.py`、`services/media_files.py` | セッションの一意性、ジョブの生成・停止・連携、期限削除、管理ファイルの照合                                                                                                                                                                                                                                                                                                                                |
-| `platforms/`                                                                                   | サービス固有の認証・通信・イベント正規化                                                                                                                                                                                                                                                                                                                                                                  |
-| `monitoring/`                                                                                  | 独立したサービス別監視枠、巡回公平性、LIVE検出。HTTP／通信失敗と明示的OFFLINEを識別し、終了猶予の根拠を管理                                                                                                                                                                                                                                                                                               |
-| `recording/`                                                                                   | Streamlink子プロセス起動・回収、サービス別品質選択、有限再試行、媒体検証・セグメント確定。                                                                                                                                                                                                                                                                                                                |
-| `postprocess/`                                                                                 | 音声・ASSキュー、推論子、結果の公開・再生成・復旧（§14）                                                                                                                                                                                                                                                                                                                                                  |
-| `comments/`                                                                                    | 受信タスクの寿命・例外・停止処理、収集・重複排除・永続化、録画セグメント別SRT出力／字幕対象なしのスキップ                                                                                                                                                                                                                                                                                                 |
-| `storage.py`                                                                                   | Windows互換ファイル名、保存ルート、既存アプリとの実効ルート衝突検知、配信者ID→フォルダ安全名のサービス非依存マッピング、衝突防止（初回衝突時のセッション固定識別子・上書き禁止の排他確定）、パス対応を一元化。同一録画セッションのファイル名はR §10.3の方式別固定日時・安全化済みタイトルを共有し、**保持する**セグメントの番号をジョブをまたいでセッション単位で進める。空の破棄試行では連番を消費しない |
-| `db/`、`ops/`                                                                                  | DBモデル・マイグレーション、アーカイブ削除（全管理ファイルの照合・操作記録・再開）、既存構造化ログの検索／段階的読取、復旧、バックアップ                                                                                                                                                                                                                                                                  |
+| `cli.py`、`__main__.py`                                                                        | `start`／`status`／`url`／`stop`／`restart`／`diagnose`／`config`／`recovery`。`backup` は終了コード1で拒否し、データベースファイルのコピーは利用者のファイル操作とする。画面の業務操作は行わない                                                                                                                                                                                                 |
+| `server.py`                                                                                    | FastAPIの組立、防御ミドルウェア、`GET /api/v1/health`。ビジネスロジックを画面へ置かない                                                                                                                                                                                                                                                                                                                    |
+| `web.py`、`webui/`                                                                             | HTML、REST `/api/v1`、`/partials/*`。変更時のHost・Origin・CSRFは `server.py`。テンプレートは `webui/templates/`。DBへ直接業務操作を書かない                                                                                                                                                                                                                                                               |
+| `recorder.py`、`capture.py`、`streamers.py`、`maintenance.py`                                  | セッションの一意性、ジョブの生成・停止・連携、期限削除、管理ファイルの照合、配信者の登録と表示順                                                                                                                                                                                                                                                                                                          |
+| `tiktok.py`、`twitcasting.py`                                                                  | サービス固有の認証・通信・イベント正規化                                                                                                                                                                                                                                                                                                                                                                  |
+| `monitor.py`                                                                                   | 独立したサービス別監視枠、巡回公平性、LIVE検出。HTTP／通信失敗と明示的OFFLINEを識別し、終了猶予の根拠を管理                                                                                                                                                                                                                                                                                               |
+| `recorder.py`、`capture.py`、`streamlink_child.py`、`media.py`                                 | Streamlink子プロセス起動・回収、サービス別品質選択、有限再試行、媒体検証・セグメント確定                                                                                                                                                                                                                                                                                                                  |
+| `subtitles.py`、`speech_worker.py`、`comment_srt.py`                                           | コメントSRT・音声SRT・ASS、推論子、結果の公開・再生成・復旧（§14）                                                                                                                                                                                                                                                                                                                                        |
+| `files.py`                                                                                     | Windows互換ファイル名、保存ルート、既存アプリとの実効ルート衝突検知、配信者ID→フォルダ安全名のサービス非依存マッピング、衝突防止（初回衝突時のセッション固定識別子・上書き禁止の排他確定）、パス対応を一元化。同一録画セッションのファイル名はR §10.3の方式別固定日時・安全化済みタイトルを共有し、**保持する**セグメントの番号をジョブをまたいでセッション単位で進める。空の破棄試行では連番を消費しない |
+| `database.py`、`models.py`、`migrations/`、`logs.py`、`recovery.py`、`maintenance.py`         | DBモデル・Alembicマイグレーション、アーカイブ削除、既存構造化ログの検索、実行情報の復旧。データベースのオンラインバックアップは行わない                                                                                                                                                                                                                                                                  |
 
-パッケージ名は `src/live_recorder_windows/`。Web も `src/live_recorder_windows/web/` に集約する（要求§10.1.1、本書§10.1.1.1、§10.1.1.2、§10.1.1.7）。
+パッケージ名は `src/live_recorder_windows/`。画面は `web.py` と `webui/` に置く（要求§10.1.1、本書§10.1.1.2、[Web仕様](web-spec.md#d-10-1-1-2)）。
 
 ##### 5. 依存方向
 
 ```text
-Web (Jinja2/HTMX) ───┐
+Web (Jinja2) ───┐
 REST API ────────────┼──> services/ ─┬─> monitoring/ ─> platforms/
 CLI ────────────────┘                ├─> recording/ ──> storage.py
                                     ├─> comments/ ───> storage.py
@@ -1251,7 +1247,7 @@ CLI ────────────────┘                ├─> r
 
 動画取得はTikTok LIVE・ツイキャスともにStreamlinkのみ。監視・コメント取得はサービス別アダプター、媒体確定・検証・音声抽出はFFmpeg／ffprobeで行います。エンジン選択・優先順位・切替設定は設けません。将来のサービス追加でも同じ録画処理を再利用し、サービス別に対応を実証します。
 
-TikTok LIVE・ツイキャスのライブ配信を自動監視し、動画・コメント・字幕をWindowsドライブに保存する個人利用向けローカルWebアプリケーション。Windows 11 x64、Python 3.12.16 / uv、SQLite WAL、FastAPI / Jinja2 / HTMX / SSE（EventSource）。SSEによる重要状態の即時通知、ログ・システム状態の通知外追従、切断後の最新状態同期を備える。外部サービスへの監視・コメント取得周期は独立。日本語PC向け8画面とC++20 / Qt 6 Widgetsの独立トレイアプリ。監視・録画の2設定を持ち、録画ONで動画とコメントをともに取得対象とする。実行・障害・再試行は独立し、収集収束後に適格なコメントSRT・音声SRT・統合ASSを自動生成する。保存期限・削除は動画・字幕・コメント・履歴を含む配信アーカイブ単位とし、Webで動画再生や媒体ダウンロードは行わない。
+TikTok LIVE・ツイキャスのライブ配信を自動監視し、動画・コメント・字幕をWindowsドライブに保存する個人利用向けローカルWebアプリケーション。Windows 11 x64、Python 3.12.16 / uv、SQLite WAL、FastAPI / Jinja2 / SSE（EventSource）。SSEによる重要状態の即時通知、ログ・システム状態の通知外追従、切断後の最新状態同期を備える。外部サービスへの監視・コメント取得周期は独立。日本語PC向け8画面とC++20 / Qt 6 Widgetsの独立トレイアプリ。監視・録画の2設定を持ち、録画ONで動画とコメントをともに取得対象とする。実行・障害・再試行は独立し、収集収束後に適格なコメントSRT・音声SRT・統合ASSを自動生成する。保存期限・削除は動画・字幕・コメント・履歴を含む配信アーカイブ単位とし、Webで動画再生や媒体ダウンロードは行わない。
 
 録画開始は継続監視による自動録画と、ダッシュボードから配信URLを指定するインスタント録画の2経路。未登録・監視OFFの対象もインスタント録画でき、録画・コメント・字幕・履歴は共通。手動停止は現在の取得を確定終了し同一配信の自動再取得を抑止する。再取得は新規インスタント録画とし、終了済みセッションは再活性化しない。監視OFF時は自動録画スイッチを操作不可にして設定値を保持する。
 
