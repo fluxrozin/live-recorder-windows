@@ -160,7 +160,7 @@
       else if (shown === null) top.replaceChildren(badge("error", "状態不明"));
       else if (shown) top.replaceChildren(badge("rec", `録画中 ${shown}件`, true));
       else if (state.processing) top.replaceChildren(badge("cmt", "字幕処理中", true));
-      else top.replaceChildren(badge("idle", "録画なし"));
+      else top.replaceChildren(badge("idle", "録画していません"));
     }
   }
   reduce.addEventListener("change", () => updateBrand(state.recording));
