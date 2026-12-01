@@ -13,7 +13,7 @@
           <td class="num nowrap">{{ h.started_at|dt("%Y/%m/%d %H:%M:%S") }}</td>
           <td class="right num nowrap">{{ h.duration_ms|hms(ms=True) }}</td>
           <td class="right num nowrap">{{ h.size_bytes|size }}</td>
-          <td>{{ ui.history_badges(h) }}<div class="sub">コメント {{ h.comment_state|cmt }}</div></td>
+          <td>{{ ui.history_badges(h) }}</td>
         </tr>
         {% endfor %}
       </tbody>
