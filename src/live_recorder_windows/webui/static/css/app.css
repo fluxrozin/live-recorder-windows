@@ -20,7 +20,7 @@ h1, h2, h3 { line-height: 1.3; margin: 0; }
 .brand { display: flex; align-items: center; gap: 10px; padding: 4px 8px; min-height: 36px; color: var(--lr-text); text-decoration: none; }
 .brand img { width: 30px; height: 30px; display: block; flex: none; }
 .brand-copy { display: flex; flex-direction: column; min-width: 0; line-height: 1.1; }
-.brand-name { font-size: 1.125rem; font-weight: 650; white-space: nowrap; }
+.brand-name { font-size: var(--lr-fs-section); font-weight: 650; white-space: nowrap; }
 .brand-sub { font-size: 0.6875rem; font-weight: 500; letter-spacing: 0.015em; color: #616D7F; white-space: nowrap; }
 .nav { display: flex; flex-direction: column; gap: 14px; }
 .nav-group-label { font-size: var(--lr-fs-caption); font-weight: 700; color: var(--lr-text-muted); padding: 0 10px 4px; }
