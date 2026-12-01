@@ -32,9 +32,12 @@
 <a class="skip" href="#main">メインコンテンツへ移動</a>
 <div class="shell">
   <aside class="sidebar">
-    <a class="brand" href="/" aria-label="LiveRecorder ダッシュボードへ">
+    <a class="brand" href="/" aria-label="LiveRecorder Operation Console ダッシュボードへ">
       <img id="brand-logo" src="/static/icons/{{ 'brand-recording-pulse' if rec_count else 'brand-default' }}.svg?v={{ v }}" alt="" width="30" height="30">
-      <span>LiveRecorder</span>
+      <span class="brand-copy">
+        <span class="brand-name">LiveRecorder</span>
+        <span class="brand-sub">Operation Console</span>
+      </span>
     </a>
     <nav class="nav" aria-label="主要ナビゲーション">
       {% for label, items in nav %}
