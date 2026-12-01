@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -166,14 +167,19 @@ def test_dashboard_groups_the_same_display_name(tmp_path: Path):
         alice = create_streamer(engine, platform="tiktok", identifier="@alice", display_name="同じ人")
         bob = create_streamer(engine, platform="twitcasting", identifier="bob", display_name="同じ人")
         carol = create_streamer(engine, platform="tiktok", identifier="@carol", display_name="別人")
+        extra = [
+            create_streamer(engine, platform="tiktok", identifier=f"@extra{index}", display_name=name)
+            for index, name in enumerate(("三人", "四人", "五人", "六人"))
+        ]
         now = datetime.now(UTC).isoformat()
         with engine.begin() as connection:
             ids = {}
-            for person, external in ((alice, "a-live"), (bob, "b-live"), (carol, "c-live")):
+            for person, external in ((alice, "a-live"), (bob, "b-live"), (carol, "c-live"), *((person, f"e{index}") for index, person in enumerate(extra))):
                 ids[person["normalized_id"]] = int(connection.execute(broadcasts.insert().values(
                     platform=person["platform"], external_id=external, account=person["normalized_id"], title="",
                 )).inserted_primary_key[0])
             sizes = {"alice": 2 * 1024**2, "bob": 1024**2, "carol": 512 * 1024}
+            sizes.update({person["normalized_id"]: 256 * 1024 // 2**index for index, person in enumerate(extra)})
             for account, size in sizes.items():
                 sid = account.ljust(32, "x")
                 connection.execute(sessions.insert().values(
@@ -192,10 +198,21 @@ def test_dashboard_groups_the_same_display_name(tmp_path: Path):
         settings_page = client.get("/settings")
         assert page.status_code == 200 and system.status_code == 200
         assert page.text.count(">同じ人<") == 1
+        assert page.text.count('class="cap-stack"') == 1
+        assert 'aria-label="同じ人の保存容量"' not in page.text
+        assert 'class="cap-seg cap-seg-0"' in page.text and 'class="cap-seg cap-seg-1"' in page.text
+        assert page.text.count(">その他<") == 1 and "その他／総計" not in page.text and "六人" not in page.text
+        same = page.text.split('class="cap-seg cap-seg-0"', 1)[0].rsplit('width="', 1)[-1].split('"', 1)[0]
+        other_person = page.text.split('class="cap-seg cap-seg-1"', 1)[0].rsplit('width="', 1)[-1].split('"', 1)[0]
+        stack = page.text.split('class="cap-stack"', 1)[1].split("</svg>", 1)[0]
+        widths = [int(item) for item in re.findall(r'width="(\d+)"', stack)]
+        assert int(same) > int(other_person)
+        assert sum(widths) == 10000
         assert '<h3 class="cap-breakdown">配信者別の保存容量</h3>' in page.text
         assert 'data-view-id="capacity-breakdown"' not in page.text
         assert "3.0 MiB" in page.text
-        assert "alice ·" in page.text and "bob ·" in page.text
+        assert "alice ·" not in page.text and "bob ·" not in page.text
+        assert ">対象 <" not in page.text and "未確認 0 件" not in page.text
         assert "別人" in page.text
         assert "管理容量" not in page.text and "上限なし" not in page.text
         assert "保存容量" in page.text and 'aria-label="保存容量と空きの割合"' in page.text

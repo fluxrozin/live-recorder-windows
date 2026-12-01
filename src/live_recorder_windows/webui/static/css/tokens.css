@@ -17,6 +17,13 @@
 
   --lr-accent: #3550D4;
   --lr-accent-hover: #3048C4;
+  /* 保存容量の内訳。順位の識別色であり、使用率や稼働状態の意味色ではない。 */
+  --lr-share-0: #3550D4;
+  --lr-share-1: #0F6E78;
+  --lr-share-2: #5C4D9A;
+  --lr-share-3: #3D5A80;
+  --lr-share-4: #7A3E5C;
+  --lr-share-other: #687487;
   --lr-accent-soft: rgb(53 80 212 / 8%);
   --lr-focus: #3D5AE0;
   --lr-on-accent: #FFFFFF;

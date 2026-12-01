@@ -140,8 +140,18 @@ html:is([data-stale="true"], [data-hidden="true"]) .badge.pulse i { animation: n
 dl.kv { margin: 0; }
 .meter-row { display: flex; justify-content: space-between; gap: 12px; font-weight: 600; margin-bottom: 6px; }
 .cap-breakdown { margin-top: 14px; font-size: var(--lr-fs-aux); font-weight: 650; }
+.cap-stack { display: block; width: 100%; height: 14px; margin: 8px 0 10px; border-radius: 999px; background: var(--lr-selected); }
+.cap-legend { list-style: none; margin: 0; padding: 0; }
+.cap-label { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.cap-swatch { display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 2px; vertical-align: 1px; flex: none; }
+.cap-label .cap-swatch { margin-right: 0; }
+.cap-seg-0 { fill: var(--lr-share-0); background: var(--lr-share-0); }
+.cap-seg-1 { fill: var(--lr-share-1); background: var(--lr-share-1); }
+.cap-seg-2 { fill: var(--lr-share-2); background: var(--lr-share-2); }
+.cap-seg-3 { fill: var(--lr-share-3); background: var(--lr-share-3); }
+.cap-seg-4 { fill: var(--lr-share-4); background: var(--lr-share-4); }
+.cap-seg-other { fill: var(--lr-share-other); background: var(--lr-share-other); }
 .cap-group { margin-top: 10px; }
-.cap-group .sub a { margin-right: 8px; }
 meter, progress { display: block; width: 100%; height: 8px; border: 0; border-radius: 4px; background: var(--lr-selected); }
 meter::-webkit-meter-bar { background: var(--lr-selected); border: 0; border-radius: 4px; height: 8px; }
 meter::-webkit-meter-optimum-value, meter::-webkit-meter-suboptimum-value, meter::-webkit-meter-even-less-good-value { background: var(--lr-accent); border-radius: 4px; }

@@ -41,6 +41,19 @@ from .secrets_env import ALL_LABELS, LABELS, SPEECH_LABELS, SecretEnvironmentLoc
 from .streamers import StreamerError, avatar_mark
 
 
+def _capacity_shares(sizes: list[int], total: int, units: int = 10000) -> list[int]:
+    """保存容量の内訳を1本のゲージへ割り当てる。区間の合計は units。"""
+    if total <= 0:
+        return [0 for _ in sizes]
+    widths = [size * units // total for size in sizes]
+    remainder = units - sum(widths)
+    if remainder > 0:
+        largest = max(range(len(sizes)), key=lambda index: (sizes[index], -index))
+        if sizes[largest] > 0:
+            widths[largest] += remainder
+    return widths
+
+
 def _span_seconds(value: float | None) -> str:
     if value is None:
         return "—"
@@ -409,7 +422,13 @@ class Web:
         for bucket in groups.values():
             bucket["members"].sort(key=lambda item: (item["platform"], item["account"]))
         ordered = sorted(groups.values(), key=lambda item: (-item["size"], item["name"]))
-        return {"top": ordered[:5], "other": sum(item["size"] for item in ordered[5:]), "total": sum(item["size"] for item in ordered),
+        top = ordered[:5]
+        other = sum(item["size"] for item in ordered[5:])
+        total = sum(item["size"] for item in ordered)
+        shares = _capacity_shares([item["size"] for item in top] + [other], total)
+        for item, share in zip(top, shares):
+            item["share"] = share
+        return {"top": top, "other": other, "other_share": shares[-1] if shares else 0, "total": total,
                 "unknown": unknown, "checked_at": now, "recording_root": str(self.recorder.recording),
                 "today_records": today_records, "today_comments": today_comments}
 
