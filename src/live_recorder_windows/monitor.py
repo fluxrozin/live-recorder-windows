@@ -128,7 +128,7 @@ class MonitorScheduler:
                     "platform": platform,
                     "configured_rate": self._rate_for(platform),
                     "min_gap_seconds": float(mon.get(f"{platform}_min_gap_seconds", 3.0 if platform == "tiktok" else 1.0)),
-                    "per_streamer_interval_seconds": int(mon.get(f"{platform}_per_streamer_interval_seconds", 30 if platform == "tiktok" else 3)),
+                    "per_streamer_interval_seconds": int(mon.get(f"{platform}_per_streamer_interval_seconds", 8 if platform == "tiktok" else 3)),
                     "sent_count": st.sent_count,
                     "skipped_internal": st.skipped_internal,
                     "last_error": st.last_error,
@@ -209,7 +209,7 @@ class MonitorScheduler:
         if not targets and not active_rows:
             return None
         per_streamer_gap = (
-            float(self.settings["monitoring"].get("tiktok_per_streamer_interval_seconds", 30))
+            float(self.settings["monitoring"].get("tiktok_per_streamer_interval_seconds", 8))
             if platform == "tiktok"
             else float(self.settings["monitoring"].get("twitcasting_per_streamer_interval_seconds", 3))
         )
@@ -267,7 +267,7 @@ class MonitorScheduler:
             return
         now_m = time.monotonic() if now_monotonic is None else now_monotonic
         per_streamer_gap = (
-            float(self.settings["monitoring"].get("tiktok_per_streamer_interval_seconds", 30))
+            float(self.settings["monitoring"].get("tiktok_per_streamer_interval_seconds", 8))
             if platform == "tiktok"
             else float(self.settings["monitoring"].get("twitcasting_per_streamer_interval_seconds", 3))
         )

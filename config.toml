@@ -29,7 +29,7 @@ tiktok_monitor_rate = 5
 # 高度設定（GUI非表示）。TikTok公開room APIの連続バースト最小間隔（秒）、0〜60。停止中に直接編集、再起動。
 tiktok_min_gap_seconds = 3.0
 # 高度設定（GUI非表示）。TikTok同一配信者への最小ポーリング間隔（秒）、1〜3600。停止中に直接編集、再起動。
-tiktok_per_streamer_interval_seconds = 30
+tiktok_per_streamer_interval_seconds = 8
 # 高度設定（GUI非表示）。ツイキャス全体の持続レート（回/分）、有限数、0超60以下。停止中に直接編集、再起動。
 twitcasting_monitor_rate = 45
 # 高度設定（GUI非表示）。ツイキャス公式APIの連続バースト最小間隔（秒）、0〜60。停止中に直接編集、再起動。

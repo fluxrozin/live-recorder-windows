@@ -41,8 +41,9 @@ def test_max_patrol_interval_follows_monitored_count():
     assert max_patrol_interval_seconds(45, 3, 2) == 3
     assert max_patrol_interval_seconds(45, 3, 3) == pytest.approx((60 / 45 + 0.1) * 3)
     assert max_patrol_interval_seconds(45, 3, 2, halved=True) == pytest.approx((60 / 45 + 0.1) * 4)
-    assert max_patrol_interval_seconds(5, 30, 2) == 30
-    assert max_patrol_interval_seconds(5, 30, 3) == pytest.approx((60 / 5 + 0.1) * 3)
+    assert max_patrol_interval_seconds(10, 8, 1) == 8
+    assert max_patrol_interval_seconds(5, 8, 1) == pytest.approx(60 / 5 + 0.1)
+    assert max_patrol_interval_seconds(5, 8, 3) == pytest.approx((60 / 5 + 0.1) * 3)
 
 
 def test_streamer_input_normalization_and_rejection():
@@ -631,11 +632,11 @@ def test_tiktok_rate_redesign_advanced_settings_and_403_no_global_cooldown(tmp_p
     legacy_cfg.write_text("\n".join(legacy_lines) + "\n", encoding="utf-8")
     _, loaded = load_configuration(Path("config.toml").resolve(), legacy_cfg.resolve())
     assert loaded["monitoring"]["tiktok_min_gap_seconds"] == 3.0
-    assert loaded["monitoring"]["tiktok_per_streamer_interval_seconds"] == 30
+    assert loaded["monitoring"]["tiktok_per_streamer_interval_seconds"] == 8
     assert loaded["monitoring"]["twitcasting_min_gap_seconds"] == 1.0
     assert loaded["monitoring"]["twitcasting_per_streamer_interval_seconds"] == 3
 
-    # 3) Per-streamer polling intervals enforced in MonitorScheduler (TikTok 30s, TwitCasting 3s).
+    # 3) Per-streamer polling intervals enforced in MonitorScheduler (TikTok 8s, TwitCasting 3s).
     _, settings = read_toml(Path("config.toml"))
     settings["monitoring"]["tiktok_min_gap_seconds"] = 0.0
     settings["monitoring"]["twitcasting_min_gap_seconds"] = 0.0
@@ -664,10 +665,9 @@ def test_tiktok_rate_redesign_advanced_settings_and_403_no_global_cooldown(tmp_p
 
         sched = MonitorScheduler(settings, engine, StubRecorder(), Events(), probe_fn=_probe)
         sched._tick_once("tiktok", now_monotonic=100.0)
-        sched._tick_once("tiktok", now_monotonic=112.0)  # +12s (< 30s) -> skipped!
-        sched._tick_once("tiktok", now_monotonic=129.0)  # +29s (< 30s) -> skipped!
+        sched._tick_once("tiktok", now_monotonic=107.0)  # +7s (< 8s) -> skipped!
         assert calls["tiktok"] == 1
-        sched._tick_once("tiktok", now_monotonic=130.0)  # +30s -> allowed!
+        sched._tick_once("tiktok", now_monotonic=108.0)  # +8s -> allowed!
         assert calls["tiktok"] == 2
 
         sched._tick_once("twitcasting", now_monotonic=100.0)

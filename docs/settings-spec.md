@@ -116,7 +116,7 @@ TwitCasting Client ID／Client Secret・Euler Stream API Keyは「詳細設定�
 | ----------------------------------------------------------------------------------------------------- | ---------------- | ----------------- | ------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
 | 高度設定 `monitoring.tiktok_monitor_rate` | 有限数・回/分 | 5 | 0より大きく10以下 | 再起動。定期巡回レート |
 | 高度設定 `monitoring.tiktok_min_gap_seconds` | 有限数・秒 | 3.0 | 0〜60 | 再起動。公開room APIの最小リクエスト間隔 |
-| 高度設定 `monitoring.tiktok_per_streamer_interval_seconds` | 整数・秒 | 30 | 1〜3600 | 再起動。同一配信者の最小定期巡回間隔 |
+| 高度設定 `monitoring.tiktok_per_streamer_interval_seconds` | 整数・秒 | 8 | 1〜3600 | 再起動。同一配信者の最小定期巡回間隔 |
 | 高度設定 `monitoring.twitcasting_monitor_rate` | 有限数・回/分 | 45 | 0より大きく60以下 | 再起動。定期巡回レート |
 | 高度設定 `monitoring.twitcasting_min_gap_seconds` | 有限数・秒 | 1.0 | 0〜60 | 再起動。公式APIの最小リクエスト間隔 |
 | 高度設定 `monitoring.twitcasting_per_streamer_interval_seconds` | 整数・秒 | 3 | 1〜3600 | 再起動。同一配信者の最小定期巡回間隔 |
