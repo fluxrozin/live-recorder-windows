@@ -1,12 +1,13 @@
 # LiveRecorder — エージェント操作ガイド
 
-利用者がコピーして入力するプロンプトの唯一の正本。実装指示は [implement.md](implement.md)／[redesign-ui.md](redesign-ui.md)、独立レビュー指示は [review.md](review.md)、共通規則は [AGENTS.md](../AGENTS.md)、製品契約・検証は [仕様索引](../docs/spec-index.md) から参照する。エージェントの常時読込は不要。UI変更では画面・情報設計（[ui-spec.md](../docs/ui-spec.md)）、共通デザイン（[design-system.md](../docs/design-system.md)）、Web技術（[web-spec.md](../docs/web-spec.md)）の担当節だけを参照する。利用者が入力するプロンプトは本書、実装・レビューの詳細指示は implement.md／redesign-ui.md／review.md を正とし、仕様書を実行プロンプトとして全文投入する必要はない。
+利用者がコピーして入力するプロンプトの唯一の正本。実装指示は [implement.md](implement.md)／[redesign-ui.md](redesign-ui.md)、独立レビュー指示は [review.md](review.md)、個人利用の実用レビューは [practical-review.md](practical-review.md)、共通規則は [AGENTS.md](../AGENTS.md)、製品契約・検証は [仕様索引](../docs/spec-index.md) から参照する。エージェントの常時読込は不要。UI変更では画面・情報設計（[ui-spec.md](../docs/ui-spec.md)）、共通デザイン（[design-system.md](../docs/design-system.md)）、Web技術（[web-spec.md](../docs/web-spec.md)）の担当節だけを参照する。利用者が入力するプロンプトは本書、実装・レビューの詳細指示は implement.md／redesign-ui.md／review.md を正とし、仕様書を実行プロンプトとして全文投入する必要はない。
 
 - [標準Goal](#g-2)・[限定Goal](#scoped-goal)・[任意Plan](#g-1-3)・[Plan承認後の移行](#plan-to-goal)・[限定再Plan](#limited-replan)・[試験許可](#g-2-1)・[利用者操作要求](#user-action-request-prompt)・[Web操作後の再開](#user-action-resume-prompt)・[試験取消し](#test-grant-stop-prompt)
 - [UI選択](#g-3)・[再開](#g-4-2)・[停滞時](#g-4-3)・[チェックポイント／引継ぎ](#g-4-4)
 - [4ツール・ハイブリッド実装（完全Plan／Goalプロンプト）](#hybrid-four-tools)：[M1/M2](#hybrid-codex)・[M3比較・採用](#hybrid-claude)・[標準分割Goal M4→M5→M6→M7](#split-goals)・[M4/M5一括](#hybrid-cursor)・[M6/M7一括](#hybrid-antigravity)
 - [強制中断から引継ぎ復旧](#handoff-recovery)・[同一モデル再開／途中交代](#hybrid-resume)・[tasks.md最小テンプレート](#tasks-template)
 - [独立横断レビュー・修正・再レビュー（必須／必要時）](#review-workflow)
+- [個人利用の実用レビュー（任意）](#practical-review)
 - [UI再設計／局所改善](#g-5)・[終了確認](#g-6)・[初期完成後の保守](#b-block-95)
 
 ## 利用場面から選ぶ（最短入口）
@@ -31,6 +32,7 @@
 | レビュー指摘の修正                 | [§10.4 包括修正Goal](#review-fix-goal)（[§10.3 修正Plan](#review-fix-plan) は任意）                                                              |
 | 修正後の独立再レビュー             | [Goal直接実行（標準）](#review-recheck-goal)／[任意のPlan](#review-recheck)                                                                      |
 | 必須指摘なし・再レビュー収束       | [§10.7 最終記録](#review-final-record)                                                                                                           |
+| 個人利用の実用レビュー（任意）     | [§11](#practical-review)（完成判定の独立レビューではない）                                                                                       |
 
 必要なプロンプトだけをコピーする。各節の注意書き・要置換・個別許可を確認し、共通指示や本ガイド全体の貼り付けは不要。
 
@@ -1385,3 +1387,17 @@ AGENTS.md、prompts/review.md §7、docs/verification.mdの独立横断レビュ
 ```
 
 必須指摘がなく実質修正を行わないなら初回レビューから第10.7節へ進む。修正ありなら第10.4節の包括修正（または限定修正）→第10.5節を実施し、未解消・新規必須残件がある場合だけ反復し、収束した時点で第10.7節へ進む。P2の追加改善のみを理由に反復しない。
+
+<a id="practical-review"></a>
+
+## 11. 個人利用の実用レビュー（任意）
+
+完成判定には使わない。仕様の網羅やWCAGの全件確認が目的のときは第10節を使う。本書は、一人の利用者が日常で困るか、録画を失うか、秘密が漏れるか、一人で復旧できるかを見る任意レビューである。詳細な見方、禁止事項、結果ファイルの構成は [practical-review.md](practical-review.md) を正とする。
+
+レビュー担当は製品コード・設定・`tasks.md`・仕様・Gitを変更しない。書いてよいのは `reviews/practical-review-YYYY-MM-DD.md` だけである。このファイルは完成判定の記録ではなく、第10.7節の「レビュー専用報告ファイルは不要」の例外でもない。独立レビューの結果をこのファイルへ転記しない。
+
+> **【要置換】コピー・送信前に必ず確認：** 置換箇所はない。第10節の独立レビューや修正Goalと同時に送らない。
+
+```text
+prompts/practical-review.md に従い、LiveRecorderを個人用アプリとしてレビューしてください。厳密な仕様適合より、日常利用で困ること・データを失うこと・秘密が漏れること・一人で復旧できるかを優先してください。prompts/review.md の独立レビューや完成判定の代わりにせず、tasks.md・仕様・製品コード・設定・Gitは変更しないでください。実配信・署名・秘密の実値取得・HKCUの変更・製品の起動停止はしないでください。結果は reviews/practical-review-YYYY-MM-DD.md に日本語で最後まで書き、会話では結論・ファイルパス・使う前に直す項目だけを短く報告してください。ファイルを書かずに終了しないでください。
+```
