@@ -664,8 +664,9 @@ private:
                 return;
             }
             const auto obj = QJsonDocument::fromJson(reply->readAll()).object();
+            const QString reportedRoot = QDir::cleanPath(QDir::fromNativeSeparators(obj.value("project_root").toString()));
             const bool ownerOk = !instanceId_.isEmpty() && obj.value("instance_id").toString() == instanceId_
-                && QDir::cleanPath(QDir::fromNativeSeparators(obj.value("project_root").toString())) == projectRoot_;
+                && reportedRoot.compare(QDir::cleanPath(projectRoot_), Qt::CaseInsensitive) == 0;
             if (!ownerOk || !obj.value("ready").toBool()) {
                 openWebRequested_ = false;
                 recordingActive_ = -1;
@@ -720,8 +721,17 @@ private:
         QStringList args = {"--project-root", projectRoot_, "start"};
         if (autoRestart)
             args.append("--auto-restart");
+        QProcess proc;
+        hideCliWindow(proc);
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("PYTHONUTF8"), QStringLiteral("1"));
+        env.insert(QStringLiteral("PYTHONIOENCODING"), QStringLiteral("utf-8"));
+        proc.setProcessEnvironment(env);
+        proc.setWorkingDirectory(projectRoot_);
+        proc.setProgram(cliPath_);
+        proc.setArguments(args);
         qint64 pid = 0;
-        const bool ok = QProcess::startDetached(cliPath_, args, projectRoot_, &pid);
+        const bool ok = proc.startDetached(&pid);
         logLine(QStringLiteral("startDetached auto=%1 ok=%2 pid=%3").arg(autoRestart).arg(ok).arg(pid));
         if (!ok) {
             operationInFlight_ = false;

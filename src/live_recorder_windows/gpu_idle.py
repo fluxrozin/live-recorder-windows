@@ -66,6 +66,26 @@ def occupancy_reason(sample: GpuSample) -> str | None:
     return None
 
 
+_devices_seen = False
+
+
+def cuda_start_block() -> str | None:
+    """ドライバもGPUも無いときだけ absent。一度見えたあとの読取失敗は None（待機のまま）。"""
+    global _devices_seen
+    lib = _library()
+    if lib is None:
+        return None if _devices_seen else "absent"
+    count = ctypes.c_uint(0)
+    try:
+        status = lib.nvmlDeviceGetCount_v2(ctypes.byref(count))
+    except OSError:
+        return None if _devices_seen else "absent"
+    if status != NVML_SUCCESS or count.value == 0:
+        return None if _devices_seen else "absent"
+    _devices_seen = True
+    return None
+
+
 def query_cuda_occupancy() -> GpuSample:
     lib = _library()
     if lib is None:

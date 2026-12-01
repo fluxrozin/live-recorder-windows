@@ -95,6 +95,7 @@ class MonitorScheduler:
         self._backoff_delay: dict[int, float] = {}  # streamer_id -> seconds
         self._last_checked_monotonic: dict[int, float] = {}  # streamer_id -> monotonic
         self._twitcasting_yield_toggle = False
+        self._active_streak: dict[str, int] = {"tiktok": 0, "twitcasting": 0}
         self._status: dict[str, ServiceMonitorStatus] = {
             "tiktok": ServiceMonitorStatus("tiktok", settings["monitoring"]["tiktok_monitor_rate"]),
             "twitcasting": ServiceMonitorStatus("twitcasting", settings["monitoring"]["twitcasting_monitor_rate"]),
@@ -284,10 +285,31 @@ class MonitorScheduler:
             return True
 
         due_active = [dict(row._mapping) for row in active_rows if _due(dict(row._mapping))]
-        if due_active:
+        active_ids = {dict(row._mapping)["id"] for row in active_rows}
+        due_idle = []
+        for row in targets:
+            candidate = dict(row._mapping)
+            if candidate["id"] in active_ids or not _due(candidate):
+                continue
+            if self.recorder.find_active_for_account(platform, candidate["normalized_id"]) is not None:
+                continue
+            due_idle.append(candidate)
+        # 稼働中を優先しても、未稼働の対象から確認機会を奪い続けない。連続2回まで。
+        streak = self._active_streak.get(platform, 0)
+        if due_active and not (streak >= 2 and due_idle):
             chosen_active = min(due_active, key=lambda row: checked.get(row["id"], 0.0))
+            self._active_streak[platform] = streak + 1
             self.check_streamer(chosen_active, now_monotonic=now_m)
             return
+        if due_idle:
+            count = len(due_idle)
+            start_idx = self._rr_index.get(platform, 0) % count
+            chosen_idle = due_idle[start_idx]
+            self._rr_index[platform] = (start_idx + 1) % count
+            self._active_streak[platform] = 0
+            self.check_streamer(chosen_idle, now_monotonic=now_m)
+            return
+        self._active_streak[platform] = 0
         if not targets:
             with self.lock:
                 self._status[platform].skipped_internal += 1

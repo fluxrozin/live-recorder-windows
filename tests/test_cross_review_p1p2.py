@@ -184,6 +184,7 @@ def test_comment_collection_completes_when_the_movie_ends(tmp_path):
         return httpx.Response(404, json={"error": {"code": 404, "message": "not found"}})
 
     adapter, client = _comment_client(handler, tmp_path)
+    adapter.settings["monitoring"]["end_grace_seconds"] = 0
     saved: list[str] = []
     stop = threading.Event()
     movie = Broadcast("twitcasting", "bob", "777", "tc")
@@ -463,7 +464,7 @@ def test_interrupted_session_stays_open_and_keeps_saved_comments(tmp_path):
         assert row.ended_at is None
         assert row.recording_state == "held"
         assert row.end_reason == "interrupted"
-        assert row.comment_state == "active"
+        assert row.comment_state == "partial"
         assert recorder.open_session_id("twitcasting", "held_user", "900") == "b" * 32
     finally:
         engine.dispose()

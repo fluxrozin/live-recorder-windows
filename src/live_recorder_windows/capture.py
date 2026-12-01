@@ -102,6 +102,7 @@ def safe_streamer_dir(engine, normalized_id: str) -> str:
     canonical = unicodedata.normalize("NFKC", normalized_id.strip()).lower()
     state_key = STREAMER_DIR_PREFIX + canonical
     with engine.begin() as connection:
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
         existing = connection.scalar(sa.select(app_state.c.value).where(app_state.c.key == state_key))
         if existing:
             return existing
@@ -358,6 +359,18 @@ def save_comments(engine, session_id: str, events: list[Comment], *, batch_size:
     return total_inserted
 
 
+_TERMINAL_COMMENT = {"complete", "partial", "failed", "restricted", "empty"}
+
+
+def converge_comment_state(row) -> str | None:
+    """未終了のコメント状態だけを、保存件数に応じて partial か failed へ寄せる。"""
+    state = getattr(row, "comment_state", None)
+    if state in _TERMINAL_COMMENT:
+        return None
+    saved = getattr(row, "comment_saved", 0) or 0
+    return "partial" if saved else "failed"
+
+
 def _finish_open_session(connection, row, *, reason: str, unconfirmed: bool, suppress: bool = True) -> None:
     """未終了セッションを確定終了する。有効な区間が残っていれば録画状態は保持済みにする。"""
     now_iso = datetime.now(UTC).isoformat()
@@ -370,8 +383,9 @@ def _finish_open_session(connection, row, *, reason: str, unconfirmed: bool, sup
         "end_reason": reason,
         "ended_unconfirmed": unconfirmed,
     }
-    if not (getattr(row, "comment_saved", 0) or 0):
-        values["comment_state"] = "failed"
+    next_comment = converge_comment_state(row)
+    if next_comment is not None:
+        values["comment_state"] = next_comment
     connection.execute(sessions.update().where(
         sessions.c.id == row.id, sessions.c.ended_at.is_(None),
     ).values(**values))
@@ -445,7 +459,9 @@ def run_capture(
     account = broadcast.account.lower().replace(":", "_")
     streamer_dir = safe_streamer_dir(engine, broadcast.account)
     folder = checked_local_path(root / streamer_dir / local.strftime("%Y-%m-%d"))
-    naming_stem = media_filename(broadcast.platform, account, local.strftime("%Y%m%d_%H%M%S"), broadcast.title).removesuffix("_s001.mp4")
+    naming_stem = media_filename(
+        broadcast.platform, account, local.strftime("%Y%m%d_%H%M%S"), broadcast.title, folder=folder,
+    ).removesuffix("_s001.mp4")
     resuming = False
 
     # Keep the DB session and its active identity together during retargeting.
@@ -603,17 +619,28 @@ def run_capture(
             if tried:
                 reconnects += 1
             tried = True
-            folder.mkdir(parents=True, exist_ok=True)
-            seg_id = f"{identifier}_{attempt_id}"
-            raw = folder / f".{seg_id}.recording.part"
-            candidate = folder / f".{seg_id}.remux.part"
-            filename = f"{naming_stem}_s{seg_no:03d}.mp4"
-            wall_start = datetime.now(UTC).isoformat()
-            with engine.begin() as connection:
-                connection.execute(segments.insert().values(
-                    id=seg_id, session_id=identifier, state="pending", temporary_path=str(raw),
-                    segment_no=seg_no, attempt_id=attempt_id, wall_started_at=wall_start,
-                ))
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+                seg_id = f"{identifier}_{attempt_id}"
+                raw = folder / f".{seg_id}.recording.part"
+                candidate = folder / f".{seg_id}.remux.part"
+                filename = f"{naming_stem}_s{seg_no:03d}.mp4"
+                wall_start = datetime.now(UTC).isoformat()
+                with engine.begin() as connection:
+                    connection.execute(segments.insert().values(
+                        id=seg_id, session_id=identifier, state="pending", temporary_path=str(raw),
+                        segment_no=seg_no, attempt_id=attempt_id, wall_started_at=wall_start,
+                    ))
+            except Exception as exc:
+                loop_end = "recording_failed"
+                last_attempt_detail = redact_diagnostic(str(exc))[:160]
+                try:
+                    record_gap(engine, session_id=identifier, job_kind="recording", gap_kind="confirmed",
+                               reason=f"recording_attempt_failed:{type(exc).__name__}",
+                               started_at=datetime.now(UTC).isoformat())
+                except Exception:
+                    logger.exception("recording attempt gap failed")
+                break
             diag: dict = {}
 
             def remember_raw(identity: tuple[int, int]) -> None:
@@ -762,6 +789,16 @@ def run_capture(
             loop_end = "completed"
             try:
                 last_result, valid_segments, reconnects, loop_end = recording_future.result()
+            except Exception as exc:
+                loop_end = "recording_failed"
+                last_attempt_detail = redact_diagnostic(str(exc))[:160]
+                try:
+                    with engine.connect() as connection:
+                        valid_segments = int(connection.scalar(sa.select(sa.func.count()).select_from(segments).where(
+                            segments.c.session_id == identifier, segments.c.state == "valid",
+                        )) or prior_valid)
+                except Exception:
+                    valid_segments = prior_valid
             finally:
                 stop.recording_complete = True
                 if not collection_future.done():
@@ -831,6 +868,14 @@ def run_capture(
             on_converged(identifier)
 
 
+def _output_occupied(folder: Path, filename: str) -> bool:
+    """動画名に加え、同じ語幹の字幕3種が既にあるときも衝突とみなす。"""
+    stem = filename.rsplit(".", 1)[0]
+    return any((folder / name).exists() for name in (
+        filename, f"{stem}_comment.srt", f"{stem}_speech.srt", f"{stem}.ass",
+    ))
+
+
 def finalize_segment_media(
     engine, settings, seg_id, folder, raw, candidate, filename, first, last_write, tools, platform, wall_end: str,
     timeout: float | None = None, expected_raw_id: tuple[int, int] | None = None,
@@ -865,11 +910,13 @@ def finalize_segment_media(
                     pass
             if trim > 0:
                 raise ValueError("確認済みプリロールを除去できなかったため正式公開しません") from exc
-            codec, _, duration_ms = tools.probe(raw, max(0.001, deadline - time.monotonic()))
+            codec, file_format, duration_ms = tools.probe(raw, max(0.001, deadline - time.monotonic()))
             if not codec or not duration_ms or file_identity(raw) != raw_identity:
                 raise
             publish_from, identity = raw, raw_identity
-            filename = filename[:-4] + ".ts" if filename.endswith(".mp4") else filename + ".ts"
+            kind = {part.strip().lower() for part in (file_format or "").split(",")}
+            ext = ".flv" if "flv" in kind else ".ts"
+            filename = filename[:-4] + ext if filename.endswith(".mp4") else filename + ext
     destination = folder / filename
     first_media = datetime.fromtimestamp(first + trim, UTC)
     last_write_at = datetime.fromtimestamp(last_write, UTC).isoformat() if last_write else None
@@ -886,12 +933,12 @@ def finalize_segment_media(
             fixed = connection.scalar(sa.select(sessions.c.filename_disambiguator).where(sessions.c.id == session_id))
             if fixed is None:
                 fixed = ""
-                if destination.exists():
+                if _output_occupied(folder, destination.name):
                     clean_id = re.sub("[^a-zA-Z0-9]", "", session_id)
                     for length in range(12, len(clean_id) + 12, 4):
                         fixed = "_q" + (clean_id + hashlib.sha256(session_id.encode()).hexdigest())[:length]
                         proposed = re.sub(r"(_s\d{3,}(?:\.[^.]+)+)$", lambda m: fixed + m[0], filename)
-                        if not (folder / proposed).exists():
+                        if not _output_occupied(folder, proposed):
                             break
                     else:
                         raise FileExistsError("録画ファイル名の衝突を解決できません")

@@ -351,8 +351,9 @@ def test_recorder_skips_auto_start_and_recovers_an_open_session(tmp_path):
         settings["runtime"]["disable_scheduler"] = True
         assert recorder.start_auto(broadcast, 1) is None
         settings["runtime"]["disable_scheduler"] = False
+        recorder.recording = tmp_path / "missing-media"
         assert recorder.start_auto(broadcast, 1) is None
-        recorder.ready_media = True
+        recorder.recording = recording
         recorder.active["busy"] = Active("d" * 32, "tiktok", "other", "auto", datetime.now(UTC), __import__("threading").Event())
         assert recorder.start_auto(broadcast, 1) is None
         recorder.active.clear()
@@ -682,7 +683,7 @@ def test_open_sessions_close_and_the_metrics_ticker_stops(tmp_path):
             kept = conn.execute(sessions.select().where(sessions.c.id == saved_id)).one()
             part = conn.execute(segments.select().where(segments.c.id == pending)).one()
         assert closed.comment_state == "failed" and closed.ended_unconfirmed is True
-        assert kept.comment_state == "active" and kept.end_reason == "restricted"
+        assert kept.comment_state == "partial" and kept.end_reason == "restricted"
         assert part.state == "held"
         assert recorder.close_open_session(open_id, reason="broadcast_ended") is False
 

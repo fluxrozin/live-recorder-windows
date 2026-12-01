@@ -20,6 +20,7 @@ from .capture import (
     Broadcast,
     Comment,
     _finish_open_session,
+    converge_comment_state,
     ensure_broadcast,
     find_broadcast,
     recover_publishing_segments,
@@ -135,6 +136,7 @@ class Recorder:
         self.failures: deque[dict] = deque(maxlen=20)
         self.lock = threading.RLock()
         self.ready_media = False
+        self._uncertain: dict[tuple[str, str], dict] = {}
         self.ticker_stop = threading.Event()
         self._reset_live_changes()
 
@@ -163,8 +165,9 @@ class Recorder:
                     )
                     continue
                 values = {"recording_state": "held", "end_reason": "interrupted"}
-                if not (row.comment_saved or 0):
-                    values["comment_state"] = "failed"
+                next_comment = converge_comment_state(row)
+                if next_comment is not None:
+                    values["comment_state"] = next_comment
                 connection.execute(sessions.update().where(sessions.c.id == row.id, sessions.c.ended_at.is_(None)).values(**values))
             if rows:
                 connection.execute(segments.update().where(
@@ -293,6 +296,9 @@ class Recorder:
 
     # ------------------------------------------------------------ 開始（共通経路）
     def availability(self) -> tuple[bool, str]:
+        media_ready = getattr(self.target, "media_ready", None)
+        if callable(media_ready):
+            self.ready_media = bool(media_ready(self.settings, self.recording))
         if self.settings["runtime"]["disable_scheduler"]:
             return False, "保守モード（disable_scheduler）のため新規開始を抑止しています"
         if not self.ready_media:
@@ -330,6 +336,8 @@ class Recorder:
         with self.lock:
             if request_id in self.requests:
                 return self.requests[request_id]
+            if not self._flush_uncertain(platform, account):
+                raise Rejected(409, "前回の終了記録が保存できていません。データベースの復旧後に再試行してください")
             ok, reason = self.availability()
             if not ok:
                 raise Rejected(409, reason)
@@ -364,6 +372,12 @@ class Recorder:
     def start_auto(self, broadcast: Broadcast, streamer_id: int, *, resume_instant: bool = False) -> dict | None:
         """監視検知からの自動録画開始（インスタントと同じ共通予約・排他経路）。"""
         with self.lock:
+            if not self._flush_uncertain(broadcast.platform, broadcast.account):
+                logger.warning(
+                    "auto recording skipped platform=%s account=%s reason=end_state_unpersisted",
+                    broadcast.platform, broadcast.account,
+                )
+                return None
             ok, reason = self.availability()
             if not ok:
                 logger.warning("auto recording skipped platform=%s account=%s reason=%s", broadcast.platform, broadcast.account, reason)
@@ -441,32 +455,25 @@ class Recorder:
         except Exception as exc:
             error = str(exc) or type(exc).__name__
         finally:
-            with self.lock:
-                # 停止理由・手動停止フラグ・配信単位自動抑止の永続化を確実にする
-                with self.engine.begin() as connection:
-                    row = connection.execute(
-                        sa.select(sessions.c.id, sessions.c.broadcast_id, sessions.c.ended_at).where(sessions.c.id == item.id)
-                    ).first()
-                    if row is not None:
-                        reason = item.end_reason or getattr(item.stop, "end_reason", None) or (
-                            "manual_stop" if item.manual_stop else ("failed" if error else "completed")
-                        )
-                        connection.execute(sessions.update().where(sessions.c.id == item.id).values(
-                            end_reason=reason, manual_stop=item.manual_stop, ended_unconfirmed=item.ended_unconfirmed,
-                        ))
-                        if item.manual_stop and row.broadcast_id is not None:
-                            suppress_broadcast_auto(self.engine, row.broadcast_id, "manual_stop", connection=connection)
-                        if row.ended_at is None and (item.manual_stop or error):
-                            full = connection.execute(sa.select(sessions).where(sessions.c.id == item.id)).one()
-                            _finish_open_session(connection, full, reason=reason, unconfirmed=item.ended_unconfirmed)
-                        # 配信者の最終録画日時を更新
-                        bid = row.broadcast_id
-                        sid = connection.scalar(sa.select(broadcasts.c.streamer_id).where(broadcasts.c.id == bid))
-                        if sid is not None:
-                            connection.execute(streamers.update().where(streamers.c.id == sid).values(
-                                last_recorded_at=datetime.now(UTC).isoformat(),
-                            ))
-                self.active.pop(item.id, None)
+            reason = item.end_reason or getattr(item.stop, "end_reason", None) or (
+                "manual_stop" if item.manual_stop else ("failed" if error else "completed")
+            )
+            pending = {
+                "item_id": item.id, "manual_stop": item.manual_stop, "end_reason": reason,
+                "ended_unconfirmed": item.ended_unconfirmed, "error": error,
+            }
+            try:
+                with self.lock:
+                    self._write_end_locked(**pending)
+                    self.active.pop(item.id, None)
+                    self._uncertain.pop((item.platform, item.account), None)
+            except Exception:
+                logger.exception(
+                    "capture end persist failed platform=%s account=%s", item.platform, item.account,
+                )
+                with self.lock:
+                    self.active.pop(item.id, None)
+                    self._uncertain[(item.platform, item.account)] = pending
             if error:
                 logger.warning(
                     "capture failed platform=%s account=%s mode=%s reason=%s",
@@ -573,6 +580,44 @@ class Recorder:
         self.events.notify("sessions", "dashboard")
         return True
 
+    def _write_end_locked(
+        self, item_id: str, manual_stop: bool, end_reason: str, ended_unconfirmed: bool, error: str | None,
+    ) -> None:
+        """停止理由を書く。呼び出し側がロックを持っている。"""
+        with self.engine.begin() as connection:
+            row = connection.execute(
+                sa.select(sessions.c.id, sessions.c.broadcast_id, sessions.c.ended_at).where(sessions.c.id == item_id)
+            ).first()
+            if row is None:
+                return
+            reason = end_reason or ("manual_stop" if manual_stop else ("failed" if error else "completed"))
+            connection.execute(sessions.update().where(sessions.c.id == item_id).values(
+                end_reason=reason, manual_stop=manual_stop, ended_unconfirmed=ended_unconfirmed,
+            ))
+            if manual_stop and row.broadcast_id is not None:
+                suppress_broadcast_auto(self.engine, row.broadcast_id, "manual_stop", connection=connection)
+            if row.ended_at is None and (manual_stop or error):
+                full = connection.execute(sa.select(sessions).where(sessions.c.id == item_id)).one()
+                _finish_open_session(connection, full, reason=reason, unconfirmed=ended_unconfirmed)
+            bid = row.broadcast_id
+            sid = connection.scalar(sa.select(broadcasts.c.streamer_id).where(broadcasts.c.id == bid))
+            if sid is not None:
+                connection.execute(streamers.update().where(streamers.c.id == sid).values(
+                    last_recorded_at=datetime.now(UTC).isoformat(),
+                ))
+
+    def _flush_uncertain(self, platform: str, account: str) -> bool:
+        pending = self._uncertain.get((platform, account))
+        if pending is None:
+            return True
+        try:
+            self._write_end_locked(**pending)
+        except Exception:
+            logger.exception("capture end retry failed platform=%s account=%s", platform, account)
+            return False
+        self._uncertain.pop((platform, account), None)
+        return True
+
     def stop_auto_for_streamer(self, platform: str, account: str) -> bool:
         """監視OFF／自動録画OFF時の自動セッションのみ確定終了（インスタント非干渉・手動停止抑止なし）。"""
         with self.lock:
@@ -581,9 +626,18 @@ class Recorder:
                  if item.platform == platform and item.account == account and item.mode == "auto"),
                 None,
             )
-        if target is None:
-            return False
-        return self.stop_internal(target.id, reason="config_disabled")
+            with self.engine.connect() as connection:
+                parked = connection.scalars(sa.select(sessions.c.id).join(
+                    broadcasts, broadcasts.c.id == sessions.c.broadcast_id,
+                ).where(
+                    broadcasts.c.platform == platform, broadcasts.c.account == account,
+                    sessions.c.mode == "auto", sessions.c.ended_at.is_(None),
+                )).all()
+        stopped = self.stop_internal(target.id, reason="config_disabled") if target is not None else False
+        for session_id in parked:
+            if self.close_open_session(session_id, reason="config_disabled"):
+                stopped = True
+        return stopped
 
     def close_unmonitored_instant(self, platform: str, account: str) -> None:
         """監視対象から外れた復旧待ちのインスタント取得を収束させる。"""

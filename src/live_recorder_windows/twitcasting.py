@@ -153,6 +153,32 @@ class TwitCasting:
         polls = 0
         need_reserve = True
         backoff = float(policy["twitcasting_comment_poll_seconds"])
+        end_grace = float(self.settings["monitoring"]["end_grace_seconds"])
+        offline_since = None
+
+        def stop_restricted() -> str:
+            if hasattr(stop, "stop_session"):
+                stop.stop_session("restricted")
+            else:
+                if not getattr(stop, "end_reason", None):
+                    stop.end_reason = "restricted"
+                stop.set()
+            return "restricted"
+
+        def offline_grace(ended: bool | None) -> str | None:
+            """配信終了の最初の1回ではコメントを止めない。猶予後だけ break。"""
+            nonlocal offline_since
+            if ended is False:
+                offline_since = None
+                return None
+            if ended is not True:
+                return None
+            now = time.monotonic()
+            if offline_since is None:
+                offline_since = now
+            if now - offline_since >= end_grace:
+                return "break"
+            return "wait"
         while not stop.is_set() and time.monotonic() < deadline:
             if need_reserve and engine is not None and session_id:
                 if broadcast_id is None or mode is None:
@@ -177,10 +203,12 @@ class TwitCasting:
                             continue
                         return "partial" if confirmed else "failed"
             try:
-                ended = False
                 polls += 1
-                if polls == 1 or polls % 4 == 0:
+                checked_live = polls == 1 or polls % 4 == 0
+                if checked_live:
                     ended = self._broadcast_ended(movie, deadline)
+                else:
+                    ended = True if offline_since is not None else False
                 new_cursor, reached, gap_reason = self._comment_pages(
                     movie, save, started, cursor, deadline, stop, policy["page_size"],
                 )
@@ -205,27 +233,34 @@ class TwitCasting:
                             ended_at=datetime.now(UTC).isoformat(),
                         )
                         open_gap_reason = gap_reason
-                if ended is True:
+                action = offline_grace(True if ended is True else ended)
+                if action == "break":
                     note_comment_end()
                     break
+                if action == "wait":
+                    stop.wait(max(0.0, min(backoff, deadline - time.monotonic())))
+                    continue
             except Restricted:
-                if hasattr(stop, "stop_session"):
-                    stop.stop_session("restricted")
-                else:
-                    if not getattr(stop, "end_reason", None):
-                        stop.end_reason = "restricted"
-                    stop.set()
-                return "restricted"
+                return stop_restricted()
             except (ExternalHeld, ValueError, TypeError, KeyError, httpx.HTTPError, OverflowError) as exc:
                 if isinstance(exc, ApiResponse) and exc.status == 404:
-                    ended = self._broadcast_ended(movie, deadline)
-                    if ended is True:
+                    try:
+                        ended = self._broadcast_ended(movie, deadline)
+                    except Restricted:
+                        return stop_restricted()
+                    action = offline_grace(True if ended is True else ended)
+                    if action == "break":
                         note_comment_end()
                         break
-                    if ended is None:
+                    if action == "wait" or ended is None:
                         stop.wait(max(0.0, min(backoff, deadline - time.monotonic())))
                         backoff = min(120.0, backoff * 2.0)
                         continue
+                if getattr(exc, "transient", False):
+                    need_reserve = False
+                    stop.wait(max(0.0, min(backoff, deadline - time.monotonic())))
+                    backoff = min(120.0, backoff * 2.0)
+                    continue
                 consecutive_errors += 1
                 need_reserve = True
                 if interruption_at is None:
@@ -288,7 +323,7 @@ class TwitCasting:
         try:
             live = self.current(deadline)
         except Restricted:
-            return None
+            raise
         except ApiResponse as exc:
             if exc.status != 404:
                 raise

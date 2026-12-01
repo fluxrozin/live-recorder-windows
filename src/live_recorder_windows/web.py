@@ -547,11 +547,19 @@ class Web:
         from .files import file_identity
 
         for part in detail["segments"]:
-            if part["state"] != "valid" or not part.get("path"):
-                continue
             try:
-                path = checked_local_path(Path(part["path"]))
-                if file_identity(path) == (int(part["volume_id"]), int(part["file_id"])):
+                if part["state"] == "valid" and part.get("path"):
+                    path = checked_local_path(Path(part["path"]))
+                    if file_identity(path) == (int(part["volume_id"]), int(part["file_id"])):
+                        part["folder_for_display"] = str(path.parent)
+                    continue
+                if part["state"] != "held":
+                    continue
+                raw = part.get("temporary_path") or part.get("path")
+                if not raw:
+                    continue
+                path = checked_local_path(Path(raw))
+                if path.is_file():
                     part["folder_for_display"] = str(path.parent)
             except (OSError, TypeError, ValueError):
                 continue

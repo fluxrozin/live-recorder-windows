@@ -375,6 +375,7 @@ def reorder_streamers(engine, ordered_ids: list[int], expected_revision: int) ->
     if not isinstance(ordered_ids, list) or not all(type(x) is int for x in ordered_ids) or type(expected_revision) is not int:
         raise StreamerError(422, "並び替え要求の形式が不正です")
     with engine.begin() as connection:
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
         current_rev = get_order_revision(connection)
         if current_rev != expected_revision:
             raise StreamerError(409, "一覧が別の操作で更新されています。最新の並び順を確認してください")

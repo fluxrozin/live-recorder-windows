@@ -229,10 +229,12 @@ class Service:
         if request.url.path == "/docs":
             response.headers["Content-Security-Policy"] = (
                 "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
-                "frame-ancestors 'none'; form-action 'self'; base-uri 'none'"
+                "object-src 'none'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'"
             )
         else:
-            response.headers["Content-Security-Policy"] = "default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'"
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'"
+            )
         return response
 
     async def security(self, request: Request, call_next):
@@ -243,6 +245,8 @@ class Service:
         allowed = self.origin_for.get(hosts[0]) if len(hosts) == 1 else None
         if allowed is None or (origins and origins != [allowed]):
             return self._secure(JSONResponse(error_body(403, "許可されていない接続元です"), status_code=403), request)
+        if request.url.path == "/api/v1/events" and request.headers.get("sec-fetch-site") == "cross-site":
+            return self._secure(JSONResponse(error_body(403, "別サイトからの接続は受け付けません"), status_code=403), request)
         if request.method not in {"GET", "HEAD"}:
             if request.headers.get("sec-fetch-site") == "cross-site":
                 return self._secure(JSONResponse(error_body(403, "別サイトからの操作は受け付けません"), status_code=403), request)

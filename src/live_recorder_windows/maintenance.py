@@ -11,6 +11,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+import tomllib
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -147,6 +148,12 @@ def save_operating_config(target: Target, content: bytes, settings: dict, *, ret
             db.execute("PRAGMA synchronous=FULL")
             db.execute("CREATE TABLE IF NOT EXISTS retention_update (id INTEGER PRIMARY KEY CHECK (id = 1))")
             db.execute("INSERT OR IGNORE INTO retention_update VALUES (1)")
+    previous_port = None
+    if target.config.is_file():
+        try:
+            previous_port = tomllib.loads(target.config.read_bytes().decode("utf-8"))["server"]["web_port"]
+        except (OSError, UnicodeError, tomllib.TOMLDecodeError, KeyError, TypeError):
+            previous_port = None
     handle, tmp_name = tempfile.mkstemp(dir=target.config.parent, prefix=".config-pending-")
     temporary = Path(tmp_name)
     try:
@@ -155,7 +162,9 @@ def save_operating_config(target: Target, content: bytes, settings: dict, *, ret
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, target.config)
-        save_last_good(target, content)
+        new_port = settings.get("server", {}).get("web_port")
+        if previous_port is None or previous_port == new_port:
+            save_last_good(target, content)
         if retention_changed:
             storage = settings["storage"]
             record_retention_approval(
@@ -339,8 +348,9 @@ def _archive_delete_block_reason(control_dir: Path, active: bool, ended_at: str 
     if ended_at is None:
         return "取得が確定終了していないセッションは削除できません"
     busy_states = {"pending", "running", "publishing"}
-    state_columns = ("state", "srt_state", "speech_state", "ass_state")
-    if any(part.get(column) in busy_states for part in parts for column in state_columns):
+    if any(part.get(column) in busy_states for part in parts for column in ("state", "srt_state", "ass_state")):
+        return "字幕生成または確定処理が進行中のため削除できません"
+    if any(part.get("speech_state") in {"running", "publishing"} for part in parts):
         return "字幕生成または確定処理が進行中のため削除できません"
     return None
 

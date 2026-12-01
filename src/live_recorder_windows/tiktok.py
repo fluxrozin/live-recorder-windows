@@ -10,7 +10,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -665,15 +665,23 @@ def collect_tiktok_comments(
         owner_key = budget_owner_key(mode, broadcast_id, session_id, "comment") if engine is not None and session_id and mode and broadcast_id else None
         if owner_key:
             info = get_budget(engine, owner_key)
+            waiting = False
             if info and info["next_allowed_at"]:
                 remaining = (datetime.fromisoformat(info["next_allowed_at"]) - datetime.now(UTC)).total_seconds()
                 if remaining > 0:
-                    stop.wait(min(remaining, max(0.0, deadline - time.monotonic())))
-                    continue
+                    waiting = True
+            if info and info.get("updated_at"):
+                updated_at = datetime.fromisoformat(info["updated_at"])
+                if updated_at > datetime.now(UTC) + timedelta(seconds=60):
+                    waiting = True
             if info and (info["suppression_reason"] or (info["initial_used"] and info["consumed"] >= info["max_attempts"])):
                 _, _, denied = reserve_attempt(engine, owner_key=owner_key, job_kind="comment", max_attempts=max_reconnects)
                 stats["reason"] = denied or "comment_budget"
                 break
+            if waiting:
+                # 署名枠もコメント再接続予算も、接続しない待機では消費しない。
+                stop.wait(min(max(0.1, delay), max(0.0, deadline - time.monotonic())))
+                continue
         try:
             budget.reserve(EULER_SIGN_SCOPE, maximum=EULER_CONSERVATIVE_LIMIT, seconds=EULER_WINDOW_SECONDS, expires=expires)
         except ExternalHeld as exc:
@@ -687,6 +695,13 @@ def collect_tiktok_comments(
         if owner_key:
             allowed, _, denied = reserve_attempt(engine, owner_key=owner_key, job_kind="comment", max_attempts=max_reconnects)
             if not allowed:
+                if denied == "backoff_waiting":
+                    info = get_budget(engine, owner_key)
+                    remain = 0.0
+                    if info and info.get("next_allowed_at"):
+                        remain = (datetime.fromisoformat(info["next_allowed_at"]) - datetime.now(UTC)).total_seconds()
+                    stop.wait(min(max(0.1, remain), max(0.0, deadline - time.monotonic())))
+                    continue
                 stats["reason"] = denied or "comment_budget"
                 break
         if stop.is_set() or time.monotonic() >= deadline or time.time() >= expires:
@@ -735,8 +750,11 @@ def collect_tiktok_comments(
     natural_end = stop.is_set() or time.monotonic() >= deadline or bool(stats.get("end_notice"))
     if stats.get("boundary_due"):
         _settle_boundary()
-    if stats.pop("pending_drop", False) and not natural_end:
+    unrecovered_drop = stats.pop("pending_drop", False) and not natural_end
+    if unrecovered_drop:
         # 同じ配信へ戻る前に再試行が尽きた。右のコメント境界がないので確定しない。
+        if stats.get("state") == "complete":
+            stats["state"] = "partial"
         started = stats.pop("drop_at", None) or datetime.now(UTC).isoformat()
         if engine is not None and session_id is not None:
             record_gap(

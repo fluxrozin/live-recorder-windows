@@ -466,11 +466,22 @@ def format_write_delta(delta_ms: int | None) -> str | None:
     return f"媒体は書込期間より{amount}{relation}"
 
 
-def media_filename(platform: str, account: str, stamp: str, title: str, *, segment_no: int = 1) -> str:
+def media_filename(
+    platform: str, account: str, stamp: str, title: str, *, segment_no: int = 1, folder: Path | None = None,
+) -> str:
     normalized = unicodedata.normalize("NFC", title or "")
     safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", normalized).strip(" .")
-    safe = safe[:70].rstrip(" .") or "無題"
-    return f"{platform}_{account}_{stamp}_{safe}_s{segment_no:03d}.mp4"
+    prefix = f"{platform}_{account}_{stamp}_"
+    tail = f"_s{segment_no:03d}"
+    limit = 70
+    if folder is not None:
+        # 最長の字幕名（_comment.srt）と衝突回避の接尾辞が MAX_PATH の手前に収まる長さ。
+        room = 240 - len(str(folder)) - 1 - len(prefix) - len(tail) - len("_comment.srt")
+        if room < 8:
+            raise ValueError("保存先のパスが長すぎてファイル名を作れません")
+        limit = min(70, room)
+    safe = safe[:limit].rstrip(" .") or "無題"
+    return f"{prefix}{safe}{tail}.mp4"
 
 
 def publish_media(candidate: Path, final: Path, identity: tuple[int, int]) -> None:

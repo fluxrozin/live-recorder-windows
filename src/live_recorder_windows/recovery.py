@@ -1,4 +1,5 @@
 import os
+import socket
 import tempfile
 import time
 from contextlib import nullcontext
@@ -138,6 +139,20 @@ def inspect(target: Target) -> dict:
         reason = type(exc).__name__
         if not detail:
             detail = str(exc)
+    if safely_stopped and reason == "ready":
+        port = None
+        try:
+            _, loaded = target.load()
+            port = int(loaded["server"]["web_port"])
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.bind(("127.0.0.1", port))
+        except OSError as exc:
+            in_use = getattr(exc, "winerror", None) == 10048 or exc.errno in {98, 48}
+            if in_use and port is not None:
+                reason = "port_in_use"
+                detail = f"固定Webポート {port} は他のプロセスが使用中です。ポート・パス設定を変更してください。"
+        except (ValueError, KeyError, TypeError):
+            pass
     sources = []
     if safely_stopped and not target.recovery_marker.exists() and not restore_pending:
         for name, path in (("last-good", target.control / "last-good.toml"), ("defaults", target.root / "config.toml")):

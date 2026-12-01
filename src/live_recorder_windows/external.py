@@ -9,7 +9,11 @@ from .runtime import Busy, exclusive
 
 
 class ExternalHeld(RuntimeError):
-    pass
+    """共有枠の一時待機は transient。認証失敗・許可期限は終端のまま再試行予算を使う。"""
+
+    def __init__(self, message: str = "", *, transient: bool = False):
+        super().__init__(message)
+        self.transient = transient
 
 
 class Budget:
@@ -32,31 +36,33 @@ class Budget:
                     return
             except Busy:
                 if time.monotonic() >= deadline:
-                    raise ExternalHeld("共有外部通信ロックが競合しています") from None
+                    raise ExternalHeld("共有外部通信ロックが競合しています", transient=True) from None
                 time.sleep(0.025)
 
     def reserve(self, scope: str, *, maximum: int, seconds: float, expires: float) -> None:
         with self._locked(), closing(sqlite3.connect(self.path, timeout=5.0)) as db, db:
             db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA journal_mode=WAL")
             db.execute("CREATE TABLE IF NOT EXISTS consumption(scope TEXT, attempted REAL)")
             db.execute("CREATE INDEX IF NOT EXISTS consumption_window ON consumption(scope, attempted)")
             db.execute("CREATE TABLE IF NOT EXISTS cooldown(scope TEXT PRIMARY KEY, until REAL)")
             db.execute("BEGIN IMMEDIATE")
             now = time.time()
+            db.execute("DELETE FROM consumption WHERE attempted < ?", (now - 172800,))
             if now >= expires:
                 raise ExternalHeld("許可期限を超えています")
             blocked = db.execute("SELECT until FROM cooldown WHERE scope = ?", (scope,)).fetchone()
             if blocked and blocked[0] > now:
                 remaining = max(1, math.ceil(blocked[0] - now))
-                raise ExternalHeld(f"共有外部枠は待機中です（残り約{remaining}秒）")
+                raise ExternalHeld(f"共有外部枠は待機中です（残り約{remaining}秒）", transient=True)
             count, latest = db.execute(
                 "SELECT COUNT(*), MAX(attempted) FROM consumption WHERE scope = ? AND attempted > ?",
                 (scope, now - seconds),
             ).fetchone()
             if latest is not None and latest > now:
-                raise ExternalHeld("時計の不整合を検出しました")
+                raise ExternalHeld("時計の不整合を検出しました", transient=True)
             if count >= maximum:
-                raise ExternalHeld("共有外部枠の上限に達しています（待機中）")
+                raise ExternalHeld("共有外部枠の上限に達しています（待機中）", transient=True)
             db.execute("INSERT INTO consumption VALUES (?, ?)", (scope, now))
 
     def cooldown(self, scope: str, until: float) -> None:

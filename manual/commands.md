@@ -8,15 +8,15 @@
 
 | コマンド | 用途・契約 |
 | --- | --- |
-| `uv run --locked live-recorder start [--auto-restart]` | 所有・排他・全 99 キー検証を行いバックエンドを起動（前面実行）。死んだプロセスの `session_stop` と意図のない実行情報は外してから起動する。`endpoint.json` または `stop.json` が残る `manual_stop` / `recovery_stop` では起動しない。停止完了後に残る停止意図だけでは明示の `start` は起動し、`--auto-restart` は起動しない |
+| `uv run --locked live-recorder start [--auto-restart]` | 所有・排他・全 98 キー検証を行いバックエンドを起動（前面実行）。死んだプロセスの `session_stop` と意図のない実行情報は外してから起動する。`endpoint.json` または `stop.json` が残る `manual_stop` / `recovery_stop` では起動しない。停止完了後に残る停止意図だけでは明示の `start` は起動し、`--auto-restart` は起動しない |
 | `uv run --locked live-recorder status [--json]` | 対象の状態（`running` / `stopped` / `uninitialized` / `unknown` / `conflict`）、`restart_allowed`、`maintenance_pending` 等を返す |
 | `uv run --locked live-recorder stop` | 稼働中の所有確認済みインスタンスへ安全停止を要求し収束を待機 |
 | `uv run --locked live-recorder restart` | 安全停止とロック解放を確認後に同一対象を前面起動（停止未確認は終了コード 1） |
 | `uv run --locked live-recorder url` | 稼働中の管理画面 URL（`http://127.0.0.1:<port>`）を出力 |
 | `uv run --locked live-recorder diagnose --json` | 読取専用診断 JSON を stdout へ出力（DB 作成・移行・設定初期化・外部通信を行わない） |
 | `uv run --locked live-recorder backup <DEST>` | 初期製品では提供しない。受け付けて終了コード 1 を返す。停止中の複製は利用者自身がファイルをコピーする |
-| `uv run --locked live-recorder config validate` | 運用 `config.toml` の全 99 キー構文・型・範囲・組合せを検証 |
-| `uv run --locked live-recorder config list` | 非秘密の全 99 キーを JSON で一覧出力 |
+| `uv run --locked live-recorder config validate` | 運用 `config.toml` の全 98 キー構文・型・範囲・組合せを検証 |
+| `uv run --locked live-recorder config list` | 非秘密の全 98 キーを JSON で一覧出力 |
 | `uv run --locked live-recorder config get <key>` | 指定キーの保存値を JSON で出力 |
 | `uv run --locked live-recorder config set <key> <value> [--confirm]` | 停止中のみ検証・原子保存（稼働中は拒否）。自動削除範囲拡大時は `--confirm` 必須 |
 | `uv run --locked live-recorder config show --effective --json` | Qt 用の非秘密保存値・実効値・再起動待ち・状態 JSON を出力 |

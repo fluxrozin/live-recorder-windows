@@ -19,12 +19,13 @@ import sqlalchemy as sa
 
 from .comment_srt import SegmentClock, _timecode, assign_comments, render_assigned
 from .database import broadcasts, comments, segments, sessions
-from .files import checked_local_path, file_identity, remove_owned, replace_owned, session_work_lock, write_new
+from .files import checked_local_path, file_identity, remove_owned, replace_owned, session_work_lock, volume_mounted, write_new
 from .gpu_idle import (
     IDLE_SUSTAIN_SECONDS,
     OBSERVATION_STALE_SECONDS,
     WAIT_SETTLE,
     WAIT_UNKNOWN,
+    cuda_start_block,
     occupancy_reason,
     query_cuda_occupancy,
 )
@@ -49,6 +50,19 @@ def _environment_block(reason: str | None) -> bool:
 
 def _parse_tc(h: str, m: str, s: str, ms: str) -> int:
     return ((int(h) * 60 + int(m)) * 60 + int(s)) * 1000 + int(ms)
+
+
+def _volume_hidden(path: str | None) -> bool:
+    """ファイルが見えないとき、未接続のボリュームを欠落と区別する。"""
+    if not path:
+        return False
+    target = Path(path)
+    if target.is_file():
+        return False
+    try:
+        return not volume_mounted(target)
+    except (OSError, ValueError):
+        return True
 
 
 def parse_srt(path: Path) -> list[dict]:
@@ -295,6 +309,7 @@ class SubtitlePipeline:
         self.archive_control = archive_control
         self.work_dir = work_dir
         self._gpu_occupancy = gpu_occupancy or query_cuda_occupancy
+        self._cuda_block = cuda_start_block if gpu_occupancy is None else None
         self._gpu_idle_since: float | None = None
         self._gpu_observed_at: float | None = None
         self._queue: queue.Queue[tuple[str, str]] = queue.Queue()
@@ -436,7 +451,11 @@ class SubtitlePipeline:
                     self.regenerate_comment_srt(seg_id)
             except Exception as exc:
                 logger.exception("subtitle pipeline worker error kind=%s seg_id=%s", kind, seg_id)
-                self._fail_running(kind, seg_id, exc)
+                try:
+                    self._fail_running(kind, seg_id, exc)
+                except Exception:
+                    logger.exception("subtitle pipeline fail-record error kind=%s seg_id=%s", kind, seg_id)
+                    self._stop.wait(1.0)
             finally:
                 with self._lock:
                     self._queued.discard((kind, seg_id))
@@ -538,6 +557,14 @@ class SubtitlePipeline:
         existing_id = (int(seg.srt_volume_id), int(seg.srt_file_id)) if seg.srt_volume_id and seg.srt_file_id else None
         if not subtitle:
             if comment_state == "complete":
+                if seg.srt_path and _volume_hidden(seg.srt_path):
+                    with self.engine.begin() as connection:
+                        connection.execute(segments.update().where(segments.c.id == seg.id).values(
+                            srt_state="failed",
+                            srt_error="保存先ボリュームが未接続のため管理情報を保全しました",
+                            srt_updated_at=now_iso,
+                        ))
+                    return {"segment_id": seg.id, "srt_state": "failed"}
                 if seg.srt_path and existing_id and Path(seg.srt_path).is_file():
                     with self.engine.begin() as connection:
                         connection.execute(segments.update().where(segments.c.id == seg.id).values(
@@ -637,7 +664,33 @@ class SubtitlePipeline:
             ))
         logger.info("speech waiting for idle gpu seg_id=%s reason=%s", seg_id, reason)
 
+    def _block_unstarted_speech(self, seg_id: str, reason: str) -> bool:
+        now_iso = datetime.now(UTC).isoformat()
+        with self.engine.begin() as connection:
+            row = connection.execute(
+                sa.select(segments.c.speech_state).where(segments.c.id == seg_id)
+            ).first()
+            if row is None or row.speech_state not in (None, "pending"):
+                return False
+            connection.execute(segments.update().where(segments.c.id == seg_id).values(
+                speech_state="blocked", speech_error=reason[:200], speech_updated_at=now_iso,
+            ))
+        return True
+
     def _start_speech_or_wait(self, seg_id: str) -> None:
+        speech_cfg = self.settings["subtitles"]["speech"]
+        model_name = speech_cfg["speech_model"]
+        device = speech_cfg["speech_device"]
+        if self.models is not None and not self.models.is_ready(model_name):
+            if self._block_unstarted_speech(
+                seg_id, f"モデル {model_name} が未取得です（設定＞音声字幕のモデル管理から取得してください）",
+            ):
+                self.run_ass_for_segment(seg_id)
+            return
+        if device == "cuda" and self._cuda_block is not None and self._cuda_block() == "absent":
+            if self._block_unstarted_speech(seg_id, "CUDAデバイスまたはドライバが無いため音声字幕を開始できません"):
+                self.run_ass_for_segment(seg_id)
+            return
         wait = self._cuda_wait_reason()
         if wait:
             self._note_gpu_wait(seg_id, wait)
@@ -775,6 +828,15 @@ class SubtitlePipeline:
         now_iso = datetime.now(UTC).isoformat()
         elapsed_ms = round((time.monotonic() - started_m) * 1000)
         existing_id = (int(seg.speech_volume_id), int(seg.speech_file_id)) if seg.speech_volume_id and seg.speech_file_id else None
+        if seg.speech_path and _volume_hidden(seg.speech_path):
+            with self.engine.begin() as connection:
+                connection.execute(segments.update().where(segments.c.id == seg.id).values(
+                    speech_state="failed",
+                    speech_error="保存先ボリュームが未接続のため管理情報を保全しました",
+                    speech_duration_ms=elapsed_ms,
+                    speech_updated_at=now_iso,
+                ))
+            return {"segment_id": seg.id, "speech_state": "failed"}
         if seg.speech_path and existing_id and Path(seg.speech_path).is_file():
             try:
                 remove_owned(Path(seg.speech_path), existing_id)
@@ -926,6 +988,14 @@ class SubtitlePipeline:
             if not comment_cues and not speech_cues:
                 if cmt_normal_empty and sp_normal_empty:
                     existing_id = (int(seg.ass_volume_id), int(seg.ass_file_id)) if seg.ass_volume_id and seg.ass_file_id else None
+                    if seg.ass_path and _volume_hidden(seg.ass_path):
+                        with self.engine.begin() as connection:
+                            connection.execute(segments.update().where(segments.c.id == seg_id).values(
+                                ass_state="failed",
+                                ass_error="保存先ボリュームが未接続のため管理情報を保全しました",
+                                ass_updated_at=now_iso,
+                            ))
+                        return {"segment_id": seg_id, "ass_state": "failed"}
                     if seg.ass_path and existing_id and Path(seg.ass_path).is_file():
                         try:
                             remove_owned(Path(seg.ass_path), existing_id)
@@ -954,7 +1024,10 @@ class SubtitlePipeline:
                     ))
                 return {"segment_id": seg_id, "ass_state": state}
 
-            partial = not (cmt_ok or cmt_normal_empty) or not (sp_ok or sp_normal_empty)
+            collection_incomplete = sess.comment_state in {"partial", "failed", "active", "restricted"}
+            partial = (
+                not (cmt_ok or cmt_normal_empty) or not (sp_ok or sp_normal_empty) or collection_incomplete
+            )
             # 要求§7.10: 既に完全な正常ASSがある場合に、片側再生成失敗・blockedで部分ASSへ劣化上書きしない
             if (
                 partial
@@ -1004,7 +1077,9 @@ class SubtitlePipeline:
                     ))
                 return {"segment_id": seg_id, "ass_state": "failed"}
 
-            partial = not (cmt_ok or cmt_normal_empty) or not (sp_ok or sp_normal_empty)
+            partial = (
+                not (cmt_ok or cmt_normal_empty) or not (sp_ok or sp_normal_empty) or collection_incomplete
+            )
             partial_reason = None
             if partial:
                 missing = []
@@ -1012,7 +1087,10 @@ class SubtitlePipeline:
                     missing.append(f"音声({seg.speech_state or '未処理'})")
                 if not (cmt_ok or cmt_normal_empty):
                     missing.append(f"コメント({seg.srt_state or '未処理'})")
-                partial_reason = "部分結果：" + "・".join(missing) + "なし"
+                if missing:
+                    partial_reason = "部分結果：" + "・".join(missing) + "なし"
+                elif collection_incomplete:
+                    partial_reason = "部分結果：コメント収集が完了していません"
             with self.engine.begin() as connection:
                 connection.execute(segments.update().where(segments.c.id == seg_id).values(
                     ass_state="partial" if partial else "completed",

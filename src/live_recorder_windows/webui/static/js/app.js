@@ -146,18 +146,19 @@
     return span;
   }
   function showRecording(count) {
-    if (count === undefined) return;
-    state.recording = count;
-    updateBrand(count);
-    const top = $("#top-badge");
     const unconfirmed = shellUnconfirmed();
-    const key = `${count}:${Boolean(state.stopping)}:${Boolean(state.processing)}:${unconfirmed}`;
+    if (count === undefined && !unconfirmed) return;
+    if (count !== undefined) state.recording = count;
+    const shown = count === undefined ? null : count;
+    updateBrand(shown);
+    const top = $("#top-badge");
+    const key = `${shown}:${Boolean(state.stopping)}:${Boolean(state.processing)}:${unconfirmed}`;
     if (top && top.dataset.renderedState !== key) {
       top.dataset.renderedState = key;
       if (unconfirmed) top.replaceChildren(badge("warn", "現在の録画状態は未確認"));
       else if (state.stopping) top.replaceChildren(badge("idle", "停止中"));
-      else if (count === null) top.replaceChildren(badge("error", "状態不明"));
-      else if (count) top.replaceChildren(badge("rec", `録画中 ${count}件`, true));
+      else if (shown === null) top.replaceChildren(badge("error", "状態不明"));
+      else if (shown) top.replaceChildren(badge("rec", `録画中 ${shown}件`, true));
       else if (state.processing) top.replaceChildren(badge("cmt", "字幕処理中", true));
       else top.replaceChildren(badge("idle", "録画なし"));
     }
@@ -830,6 +831,7 @@
         list.append(item);
       }
       pendingExpansionValues = values;
+      dialogOpeners.set(rcDialog, saveButton);
       rcDialog.showModal();
       $("[data-default-focus]", rcDialog).focus();
     }
@@ -884,6 +886,7 @@
         dialog._deleteButton = button;
         dialog._message = message;
         dialog._status = status;
+        dialogOpeners.set(dialog, button);
         dialog.showModal();
         $("[data-default-focus]", dialog).focus();
       });
@@ -1177,6 +1180,7 @@
       $("#se-rec").checked = row.dataset.rec === "true";
       $("#se-rec").disabled = !$("#se-mon").checked;
       $("#se-err").textContent = "";
+      dialogOpeners.set(dialog, editBtn);
       dialog.showModal();
       $("#se-name").focus();
       return;
@@ -1187,6 +1191,7 @@
       dialog.dataset.streamerId = delBtn.dataset.delStreamer;
       $("#sd-name").textContent = delBtn.dataset.delName;
       $("#sd-err").textContent = "";
+      dialogOpeners.set(dialog, delBtn);
       dialog.showModal();
       $("[data-default-focus]", dialog).focus();
       return;
