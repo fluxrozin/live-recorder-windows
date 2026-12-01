@@ -158,7 +158,6 @@ def test_failed_recording_keeps_the_comment_already_saved(tmp_path, monkeypatch)
     monkeypatch.setattr(capture_mod, "record", _fail)
     settings = _settings()
     settings["storage"]["min_free_gib"] = 0
-    settings["storage"]["max_recording_gib"] = 0
     recordings = tmp_path / "recordings"
     recordings.mkdir()
     engine = open_database(tmp_path / "failed-recording.sqlite3", 5000)

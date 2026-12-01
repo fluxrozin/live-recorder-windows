@@ -1,4 +1,4 @@
-"""主要17設定のGUI用メタデータ（薄い明示写像）。型・範囲の検証は configuration.validate が正本。"""
+"""主要16設定のGUI用メタデータ（薄い明示写像）。型・範囲の検証は configuration.validate が正本。"""
 
 from .configuration import CHOICES, RANGES
 
@@ -23,9 +23,8 @@ FIELDS = [
     ("recording.recording_quality", "録画品質", "Streamlinkへ渡す品質指定", 1, "select", "", "次の録画試行から", True),
     ("paths.recording_root", "保存先", "確定した録画・字幕の保存先（Windowsローカルの絶対パス）", 1, "path", "", "新規セッションから", True),
     ("storage.min_free_gib", "最低空き容量", "下回ると新規録画を抑止", 1, "number", "GiB", "次回の容量確認から", True),
-    ("storage.max_recording_gib", "保存容量上限", "管理対象の合計上限（0は上限なし）", 1, "number", "GiB", "次回の容量確認から", True),
     ("storage.archive_retention_days", "アーカイブ保存期限", "確定終了からの日数（0は無期限）", 1, "int", "日", "次回の保守から", True),
-    ("storage.auto_delete_enabled", "自動削除", "保存期限を過ぎたアーカイブの一括自動削除", 1, "bool", "", "次回の保守から", True),
+    ("storage.auto_delete_enabled", "自動削除", "保存期限を過ぎた、または最低空き容量を下回ったアーカイブの一括自動削除", 1, "bool", "", "次回の保守から", True),
     ("recording.reconnect_max_attempts", "再接続回数", "切断時に再接続を試みる追加回数（0〜30）", 1, "int", "回", "新しい予算世代から", True),
     ("comments.twitcasting.twitcasting_comment_poll_seconds", "ツイキャス コメント取得間隔", "5〜120秒", 2, "int", "秒", "次回の取得から", True),
     ("subtitles.comments.comment_srt_duration_seconds", "コメントSRT表示秒数", "1コメントを表示する秒数（0.1〜60）", 2, "number", "秒", "次回の生成から", True),

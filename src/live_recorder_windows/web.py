@@ -123,6 +123,7 @@ class Web:
             "/partials/speech/cues": self.partial_speech_cues,
             "/partials/comments": self.partial_comments,
             "/partials/system": self.partial_system,
+            "/partials/system/resources": self.partial_system_resources,
             "/partials/system/storage": self.partial_system_storage,
             "/partials/logs": self.partial_logs,
             "/api/v1/events": self.events_stream,
@@ -210,10 +211,11 @@ class Web:
     # ------------------------------------------------------------ 読取モデル
     def capacity(self):
         totals = self.recorder.totals()
-        limit = self.settings["storage"]["max_recording_gib"]
         managed = totals["managed_bytes"]
-        percent = None if not limit else min(100, round(managed / (limit * GIB) * 100))
-        return {"managed": managed, "limit": limit, "percent": percent, "free": totals["free_bytes"],
+        free = totals["free_bytes"]
+        span = None if free is None else managed + free
+        percent = None if not span else min(100, round(managed / span * 100))
+        return {"managed": managed, "percent": percent, "free": free,
                 "min_free": self.settings["storage"]["min_free_gib"], "totals": totals}
 
     def dashboard_activity(self):
@@ -332,17 +334,34 @@ class Web:
                     unknown += 1
                     continue
                 totals[key] = totals.get(key, 0) + size
-        ordered = sorted(totals.items(), key=lambda item: (-item[1], item[0]))
         today = now.astimezone(self.zone()).date()
         since, until = self._date_range_utc(today.isoformat(), today.isoformat())
         with self.service.engine.connect() as connection:
+            names = {
+                (row.platform, row.normalized_id): row.display_name
+                for row in connection.execute(sa.select(
+                    streamers.c.platform, streamers.c.normalized_id, streamers.c.display_name,
+                )).all()
+            }
             today_records = connection.scalar(sa.select(sa.func.count()).select_from(sessions).where(
                 sessions.c.started_at >= since, sessions.c.started_at < until, sessions.c.recording_state == "valid",
             ))
             today_comments = connection.scalar(sa.select(sa.func.count()).select_from(comments).where(
                 comments.c.received_at >= since, comments.c.received_at < until,
             ))
-        return {"top": ordered[:5], "other": sum(value for _, value in ordered[5:]), "total": sum(totals.values()),
+        groups: dict[str, dict] = {}
+        for (platform, account), size in totals.items():
+            name = names.get((platform, account)) or account
+            bucket = groups.get(name)
+            if bucket is None:
+                bucket = {"name": name, "size": 0, "members": []}
+                groups[name] = bucket
+            bucket["size"] += size
+            bucket["members"].append({"platform": platform, "account": account})
+        for bucket in groups.values():
+            bucket["members"].sort(key=lambda item: (item["platform"], item["account"]))
+        ordered = sorted(groups.values(), key=lambda item: (-item["size"], item["name"]))
+        return {"top": ordered[:5], "other": sum(item["size"] for item in ordered[5:]), "total": sum(item["size"] for item in ordered),
                 "unknown": unknown, "checked_at": now, "recording_root": str(self.recorder.recording),
                 "today_records": today_records, "today_comments": today_comments}
 
@@ -358,13 +377,11 @@ class Web:
 
     async def dashboard(self, request: Request):
         return self.render("dashboard.html", **self.frame("dash", "ダッシュボード"), **self.dashboard_model(),
-                           summary=await self.dashboard_diagnostics(), resources=await asyncio.to_thread(self._resource_sample))
+                           summary=await self.dashboard_diagnostics())
 
     async def partial(self, region: str, request: Request):
-        if region not in {"head", "kpi", "sessions", "side", "history", "resources"}:
+        if region not in {"head", "kpi", "sessions", "side", "history"}:
             return self.error_page(404, "領域が見つかりません")
-        if region == "resources":
-            return self.render("_dash_resources.html", resources=await asyncio.to_thread(self._resource_sample))
         if region == "head":
             available, reason = self.recorder.availability()
             return self.render("_dash_head.html", available=available, reason=reason)
@@ -728,6 +745,9 @@ class Web:
             diag=diag_payload, resources=resources,
         )
 
+    async def partial_system_resources(self, request: Request):
+        return self.render("_system_resources.html", resources=await asyncio.to_thread(self._resource_sample))
+
     async def partial_system(self, request: Request):
         diag_payload = await self.diagnostic_snapshot()
         return self.render(
@@ -873,7 +893,6 @@ class Web:
             expanding = maint_svc.is_retention_expansion(
                 before["storage"]["auto_delete_enabled"], before["storage"]["archive_retention_days"],
                 after["storage"]["auto_delete_enabled"], after["storage"]["archive_retention_days"],
-                old_max=before["storage"]["max_recording_gib"], new_max=after["storage"]["max_recording_gib"],
                 old_min=before["storage"]["min_free_gib"], new_min=after["storage"]["min_free_gib"],
             )
             approved, _ = maint_svc.check_retention_approval(self.service.target.control, before) if retention_changed else (True, "")

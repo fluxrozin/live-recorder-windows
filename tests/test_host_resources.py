@@ -39,11 +39,13 @@ def test_resource_refresh_uses_the_metrics_interval():
     assert METRICS_INTERVAL_MS == 250
     assert CACHE_SECONDS * 1000 < METRICS_INTERVAL_MS
     root = Path(__file__).parents[1] / "src" / "live_recorder_windows" / "webui" / "templates"
-    for name in ("dashboard.html", "system.html"):
-        text = (root / name).read_text(encoding="utf-8")
-        assert 'data-periodic="metrics"' in text
-        assert 'data-src="/partials/dashboard/resources"' in text
-    partial = (root / "_dash_resources.html").read_text(encoding="utf-8")
+    dashboard = (root / "dashboard.html").read_text(encoding="utf-8")
+    assert 'data-region="resources"' not in dashboard
+    assert 'id="resources-title"' not in dashboard
+    system = (root / "system.html").read_text(encoding="utf-8")
+    assert 'data-periodic="metrics"' in system
+    assert 'data-src="/partials/system/resources"' in system
+    partial = (root / "_system_resources.html").read_text(encoding="utf-8")
     assert "sampled_at" not in partial
     assert 'id="resources-title">リソース</h2></div>' in partial
 

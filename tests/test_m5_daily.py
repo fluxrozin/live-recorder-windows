@@ -192,11 +192,13 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
             assert "default-src 'self'" in resp.headers.get("content-security-policy", "")
             assert 'data-region="shell"' in resp.text
             if path == "/":
-                assert resp.text.find('id="resources-title"') < resp.text.find('id="capacity-title"')
-                assert 'data-region="resources"' in resp.text
+                assert 'id="resources-title"' not in resp.text
+                assert 'data-region="resources"' not in resp.text
+                assert 'id="capacity-title"' in resp.text
             if path == "/system":
                 assert resp.text.find('id="resources-title"') < resp.text.find('id="cap-title"')
                 assert 'data-region="resources"' in resp.text
+                assert 'data-src="/partials/system/resources"' in resp.text
             if path == "/settings":
                 assert 'data-region="models"' in resp.text
                 assert 'data-src="/partials/' not in resp.text
@@ -207,7 +209,7 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
         # All partial endpoints return 200
         for ppath in [
             "/partials/dashboard/kpi", "/partials/dashboard/sessions", "/partials/dashboard/history", "/partials/dashboard/side",
-            "/partials/dashboard/resources", "/partials/live-metrics",
+            "/partials/system/resources", "/partials/live-metrics",
             "/partials/streamers", "/partials/recordings", f"/partials/recordings/{sid}",
             "/partials/comments", f"/partials/comments?mode=session&session_id={sid}", "/partials/comments?mode=all&q=テスト",
             "/partials/speech", "/partials/speech/cues?q=おはよう", "/partials/system", "/partials/logs",

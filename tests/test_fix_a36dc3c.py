@@ -74,10 +74,10 @@ def test_redact_masks_bearer_and_the_log_file(tmp_path: Path):
 
 
 def test_retention_expansion_includes_capacity():
-    assert is_retention_expansion(False, 0, True, 0, old_max=0, new_max=0, old_min=0, new_min=0) is True
-    assert is_retention_expansion(True, 30, True, 30, old_max=10, new_max=5) is True
-    assert is_retention_expansion(True, 30, True, 30, old_max=5, new_max=10) is False
-    assert is_retention_expansion(False, 0, True, 0, old_max=10, new_max=10) is True
+    assert is_retention_expansion(False, 0, True, 0, old_min=0, new_min=0) is True
+    assert is_retention_expansion(True, 30, True, 30, old_min=5, new_min=10) is True
+    assert is_retention_expansion(True, 30, True, 30, old_min=10, new_min=5) is False
+    assert is_retention_expansion(False, 0, True, 0, old_min=10, new_min=10) is True
 
 
 def test_log_reader_keeps_lowercase_level_and_continuation(tmp_path):
@@ -98,16 +98,18 @@ def test_int_settings_reject_truncated_floats():
         coerce(1.5, "int", 1)
 
 
-def test_tiny_capacity_is_rejected():
+def test_obsolete_recording_cap_is_dropped_on_load():
+    import copy
     import tomllib
 
+    from live_recorder_windows.configuration import normalize_operating_config
+
     defaults = tomllib.loads(Path("config.toml").read_text(encoding="utf-8"))
-    values = dict(defaults)
-    storage = dict(values["storage"])
-    storage["max_recording_gib"] = 1e-12
-    values["storage"] = storage
-    with pytest.raises(ValueError):
-        validate(values, defaults)
+    values = copy.deepcopy(defaults)
+    values["storage"]["max_recording_gib"] = 20
+    normalize_operating_config(values, defaults)
+    validate(values, defaults)
+    assert "max_recording_gib" not in values["storage"]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows volume check")
@@ -140,5 +142,65 @@ def test_unmounted_archive_is_not_deleted(tmp_path: Path):
             delete_archive(engine, control, sid, active_session_ids=set())
         with engine.connect() as connection:
             assert connection.scalar(sessions.select().where(sessions.c.id == sid).with_only_columns(sessions.c.id)) == sid
+    finally:
+        engine.dispose()
+
+
+def test_dashboard_groups_the_same_display_name(tmp_path: Path):
+    from fastapi.testclient import TestClient
+
+    from live_recorder_windows.runtime import Target, prepare_dedicated
+    from live_recorder_windows.server import Service
+    from live_recorder_windows.streamers import create_streamer
+
+    root = tmp_path / "inst"
+    prepare_dedicated(Path.cwd(), root, 18107)
+    target = Target.resolve(root)
+    _, settings = target.load()
+    data, state, rec = target.directories(settings)
+    data.mkdir(parents=True, exist_ok=True)
+    state.mkdir(parents=True, exist_ok=True)
+    rec.mkdir(parents=True, exist_ok=True)
+    engine = open_database(data / "live-recorder.sqlite3", 5000)
+    try:
+        alice = create_streamer(engine, platform="tiktok", identifier="@alice", display_name="同じ人")
+        bob = create_streamer(engine, platform="twitcasting", identifier="bob", display_name="同じ人")
+        carol = create_streamer(engine, platform="tiktok", identifier="@carol", display_name="別人")
+        now = datetime.now(UTC).isoformat()
+        with engine.begin() as connection:
+            ids = {}
+            for person, external in ((alice, "a-live"), (bob, "b-live"), (carol, "c-live")):
+                ids[person["normalized_id"]] = int(connection.execute(broadcasts.insert().values(
+                    platform=person["platform"], external_id=external, account=person["normalized_id"], title="",
+                )).inserted_primary_key[0])
+            sizes = {"alice": 2 * 1024**2, "bob": 1024**2, "carol": 512 * 1024}
+            for account, size in sizes.items():
+                sid = account.ljust(32, "x")
+                connection.execute(sessions.insert().values(
+                    id=sid, broadcast_id=ids[account], started_at=now, ended_at=now,
+                    recording_state="valid", comment_state="complete", mode="instant",
+                ))
+                connection.execute(segments.insert().values(
+                    id=sid, session_id=sid, state="valid", segment_no=1,
+                    temporary_path=str(rec / f"{account}.part"), path=str(rec / f"{account}.mp4"),
+                    size_bytes=size,
+                ))
+        service = Service(target, settings, engine, True, rec, data_dir=data, state_dir=state)
+        client = TestClient(service.app, base_url=f"http://127.0.0.1:{settings['server']['web_port']}")
+        page = client.get("/")
+        system = client.get("/system")
+        settings_page = client.get("/settings")
+        assert page.status_code == 200 and system.status_code == 200
+        assert page.text.count(">同じ人<") == 1
+        assert '<h3 class="cap-breakdown">配信者別の保存容量</h3>' in page.text
+        assert 'data-view-id="capacity-breakdown"' not in page.text
+        assert "3.0 MiB" in page.text
+        assert "alice ·" in page.text and "bob ·" in page.text
+        assert "別人" in page.text
+        assert "管理容量" not in page.text and "上限なし" not in page.text
+        assert "保存容量" in page.text and 'aria-label="保存容量と空きの割合"' in page.text
+        assert "保存容量" in system.text and 'aria-label="保存容量と空きの割合"' in system.text
+        assert "storage.max_recording_gib" not in settings_page.text
+        assert "保存容量上限" not in settings_page.text
     finally:
         engine.dispose()

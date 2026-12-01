@@ -18,7 +18,7 @@ from uuid import uuid4
 
 import sqlalchemy as sa
 
-from .capture import ensure_broadcast, managed_media_size, stored_broadcast
+from .capture import ensure_broadcast, stored_broadcast
 from .database import (
     SCHEMA_REVISION,
     broadcasts,
@@ -119,27 +119,22 @@ def archive_delete_phase(control_dir: Path, session_id: str) -> str | None:
 
 def is_retention_expansion(
     old_enabled: bool, old_days: int, new_enabled: bool, new_days: int,
-    *, old_max: float | None = None, new_max: float | None = None,
-    old_min: float | None = None, new_min: float | None = None,
+    *, old_min: float | None = None, new_min: float | None = None,
 ) -> bool:
-    """自動削除の有効化、保持日数の短縮、容量条件の厳格化（削除範囲拡大）かを判定する。"""
+    """自動削除の有効化、保持日数の短縮、最低空き容量の引き上げ（削除範囲拡大）かを判定する。"""
     if new_enabled and not old_enabled:
         return True
     days_expand = False
     if new_enabled and new_days > 0:
         days_expand = (not old_enabled or old_days <= 0) or new_days < old_days
     capacity_expand = False
-    if new_enabled and old_max is not None and new_max is not None:
-        if new_max > 0 and (not old_enabled or old_max <= 0 or new_max < old_max):
-            capacity_expand = True
     if new_enabled and old_min is not None and new_min is not None and (new_min > old_min or (not old_enabled and new_min > 0)):
         capacity_expand = True
     return days_expand or capacity_expand
 
 
 RETENTION_KEYS = frozenset({
-    "storage.auto_delete_enabled", "storage.archive_retention_days",
-    "storage.max_recording_gib", "storage.min_free_gib",
+    "storage.auto_delete_enabled", "storage.archive_retention_days", "storage.min_free_gib",
 })
 
 
@@ -165,7 +160,7 @@ def save_operating_config(target: Target, content: bytes, settings: dict, *, ret
             storage = settings["storage"]
             record_retention_approval(
                 target.control, storage["auto_delete_enabled"], storage["archive_retention_days"],
-                max_gib=float(storage["max_recording_gib"]), min_gib=float(storage["min_free_gib"]),
+                min_gib=float(storage["min_free_gib"]),
             )
     finally:
         temporary.unlink(missing_ok=True)
@@ -201,7 +196,6 @@ def check_retention_approval(control_dir: Path, settings: dict) -> tuple[bool, s
     """直接TOML編集による無承認の削除範囲拡大を検出し、未承認なら自動削除を保留する。"""
     enabled = bool(settings["storage"]["auto_delete_enabled"])
     days = int(settings["storage"]["archive_retention_days"])
-    new_max = float(settings["storage"]["max_recording_gib"])
     new_min = float(settings["storage"]["min_free_gib"])
     if not enabled:
         return True, ""
@@ -221,11 +215,9 @@ def check_retention_approval(control_dir: Path, settings: dict) -> tuple[bool, s
     if row is None:
         return False, "自動削除の承認記録がないため保留しています"
     stored = dict(zip(names, row, strict=True))
-    old_max = stored.get("max_gib") if "max_gib" in columns else None
     old_min = stored.get("min_gib") if "min_gib" in columns else None
     if is_retention_expansion(
         bool(stored["enabled"]), int(stored["days"]), enabled, days,
-        old_max=old_max if old_max is not None else 0, new_max=new_max,
         old_min=old_min if old_min is not None else 0, new_min=new_min,
     ):
         return False, "直接編集により削除範囲が前回承認より拡大されたため自動削除を保留しています"
@@ -233,7 +225,7 @@ def check_retention_approval(control_dir: Path, settings: dict) -> tuple[bool, s
 
 
 def run_retention_sweep(engine, control_dir: Path, settings: dict, *, active_session_ids: set[str], now: datetime | None = None) -> dict:
-    """期限超過、または容量上限／空き不足の確定アーカイブを安全条件確認の上で削除する。"""
+    """期限超過、または最低空き容量を下回った確定アーカイブを安全条件確認の上で削除する。"""
     if not settings["storage"]["auto_delete_enabled"]:
         return {"state": "disabled", "deleted": 0, "deferred": 0}
     if (control_dir / RESTORE_MARKER).exists() or (control_dir / "restore.json").exists():
@@ -292,7 +284,7 @@ def run_retention_sweep(engine, control_dir: Path, settings: dict, *, active_ses
         return {"state": "held", "reason": "disk_usage_unavailable", "deleted": deleted, "deferred": deferred}
     if remaining:
         return {"state": "held", "reason": "capacity_not_released", "deleted": deleted, "deferred": deferred}
-    if days <= 0 and not settings["storage"]["min_free_gib"] and not settings["storage"]["max_recording_gib"]:
+    if days <= 0 and not settings["storage"]["min_free_gib"]:
         return {"state": "unlimited", "deleted": 0, "deferred": deferred}
     return {"state": "completed", "deleted": deleted, "deferred": deferred}
 
@@ -325,17 +317,14 @@ def _archive_has_video_on_volume(engine, session_id: str, volume_id: int | None)
 
 
 def _capacity_pressure(engine, settings: dict) -> tuple[str | None, int | None]:
-    policy = settings["storage"]
-    minimum = math.ceil(float(policy["min_free_gib"]) * 1024**3)
-    maximum = math.floor(float(policy["max_recording_gib"]) * 1024**3)
-    if minimum <= 0 and maximum <= 0:
+    del engine
+    minimum = math.ceil(float(settings["storage"]["min_free_gib"]) * 1024**3)
+    if minimum <= 0:
         return None, None
     from .configuration import configured_path
 
     root = checked_local_path(configured_path(settings["paths"]["recording_root"]))
     free = shutil.disk_usage(root).free
-    if maximum > 0 and managed_media_size(engine) > maximum:
-        return "managed", None
     if free < minimum:
         return "free", root.stat().st_dev
     return None, None

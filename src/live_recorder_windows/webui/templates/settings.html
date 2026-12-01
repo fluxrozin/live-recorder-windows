@@ -116,7 +116,7 @@
       </form>
       {% endfor %}
       <div class="panel-head cred-head"><h2>高度設定（運用TOMLの直接編集）</h2></div>
-      <p class="sub">上記17項目以外の高度設定（全99キー契約）は、バックエンドとトレイを完全停止した状態で運用TOMLを直接編集し、再起動時に一括検証・反映します。</p>
+      <p class="sub">上記16項目以外の高度設定（全98キー契約）は、バックエンドとトレイを完全停止した状態で運用TOMLを直接編集し、再起動時に一括検証・反映します。</p>
       <div class="setting-row">
         <div><div class="setting-name">運用 config.toml パス</div><div class="sub num break-anywhere" id="toml-path">{{ toml_path }}</div></div>
         <div></div>
@@ -137,7 +137,7 @@
 <dialog id="retention-confirm-dialog" aria-labelledby="rc-title">
   <form class="dialog-body" id="retention-confirm-form" method="dialog">
     <h2 id="rc-title">自動削除の範囲拡大を確認してください</h2>
-    <p>変更した保存期限、保存容量上限、最低空き容量により、アーカイブ（確定動画・3種字幕・コメント・履歴）の自動削除対象が広がります。このまま保存しますか？</p>
+    <p>変更した保存期限、最低空き容量により、アーカイブ（確定動画・3種字幕・コメント・履歴）の自動削除対象が広がります。このまま保存しますか？</p>
     <ul id="retention-changes"></ul>
     <div class="dialog-foot">
       <button type="button" class="btn" data-close data-default-focus>キャンセル</button>

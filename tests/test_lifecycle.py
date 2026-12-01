@@ -83,6 +83,7 @@ def test_dedicated_lifecycle(tmp_path):
     legacy["web"]["refresh_normal_ms"] = 1000
     legacy["paths"]["existing_recording_roots"] = []
     legacy["paths"]["existing_roots_confirmed"] = False
+    legacy["storage"]["max_recording_gib"] = 20
     config.write_bytes(tomlkit.dumps(legacy).encode("utf-8"))
     assert json.loads(cli("config", "set", "logging.log_level", "DEBUG").stdout) == {"logging.log_level": "DEBUG"}
     saved = config.read_text(encoding="utf-8")
@@ -90,6 +91,7 @@ def test_dedicated_lifecycle(tmp_path):
     assert "refresh_normal_ms" not in saved
     assert "existing_recording_roots" not in saved
     assert "existing_roots_confirmed" not in saved
+    assert "max_recording_gib" not in saved
     (config.parent / "last-good.toml").write_bytes(tomlkit.dumps(legacy).encode("utf-8"))
     config.write_text("[", encoding="utf-8")
     assert json.loads(cli("recovery", "inspect", "--json").stdout)["state"] == "held"

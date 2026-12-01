@@ -25,7 +25,6 @@ RANGES = {
     "recording.max_concurrent_recordings": (1, 20),
     "recording.reconnect_max_attempts": (0, 30),
     "storage.min_free_gib": (0, 1_000_000),
-    "storage.max_recording_gib": (0, 1_000_000),
     "storage.archive_retention_days": (0, 36_500),
     "comments.twitcasting.twitcasting_comment_poll_seconds": (5, 120),
     "comments.twitcasting.page_size": (1, 50),
@@ -109,8 +108,6 @@ def _check_fields(values: dict, defaults: dict, prefix: str = "") -> None:
                 raise ValueError(f"{key}: out of range")
             if low == 0 and (key.endswith("_monitor_rate") or key.startswith("subtitles.ass.speech_")) and value == 0:
                 raise ValueError(f"{key}: must be positive")
-            if key == "storage.max_recording_gib" and value > 0 and math.floor(value * 1024**3) < 1:
-                raise ValueError(f"{key}: capacity is smaller than 1 byte")
         elif key in CHOICES and value not in CHOICES[key]:
             raise ValueError(f"{key}: unsupported value")
 
@@ -186,6 +183,9 @@ def normalize_operating_config(values: MutableMapping, defaults: dict) -> None:
         for key in ("existing_recording_roots", "existing_roots_confirmed"):
             if key not in defaults.get("paths", {}):
                 paths.pop(key, None)
+    storage = values.get("storage")
+    if isinstance(storage, MutableMapping) and "max_recording_gib" not in defaults.get("storage", {}):
+        storage.pop("max_recording_gib", None)
 
 
 def load_configuration(distribution: Path, operating: Path) -> tuple[bytes, dict]:

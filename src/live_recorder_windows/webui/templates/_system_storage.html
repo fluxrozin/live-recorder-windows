@@ -1,8 +1,8 @@
 <section class="panel" aria-labelledby="cap-title">
   <div class="panel-head"><h2 id="cap-title">保存容量・ストレージ照合</h2></div>
+  <div class="meter-row"><span>保存容量 <span class="num">{{ cap.managed|size }} / 空き {{ cap.free|size }}</span></span><span class="num">{% if cap.percent is not none %}{{ cap.percent }}%{% endif %}</span></div>
+  {% if cap.percent is not none %}<meter min="0" max="100" value="{{ cap.percent }}" aria-label="保存容量と空きの割合"></meter>{% endif %}
   <dl class="kv">
-    <div><dt>管理容量</dt><dd class="num">{{ cap.managed|size }}{% if cap.limit %} / {{ cap.limit }} GiB{% else %}（上限なし）{% endif %}</dd></div>
-    <div><dt>ボリューム空き</dt><dd class="num">{{ cap.free|size }}</dd></div>
     <div><dt>最低空き容量</dt><dd class="num">{{ cap.min_free }} GiB</dd></div>
     <div><dt>確定した録画</dt><dd class="num">{{ cap.totals.finished|num }} 件</dd></div>
     <div><dt>最新ストレージ照合</dt><dd id="reconcile-status">{% if reconcile %}{{ {"running": "実行中", "completed": "完了", "partial": "一部のみ確認", "failed": "失敗", "cancelled": "取消済み"}.get(reconcile.state, "状態不明") }}{% else %}未実施{% endif %}</dd></div>

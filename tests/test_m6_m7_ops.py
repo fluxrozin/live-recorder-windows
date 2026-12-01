@@ -1,4 +1,4 @@
-"""M6・M7 運用保全・診断・アイコン・99キー・Qt実ビルド疎通の代表統合検証。"""
+"""M6・M7 運用保全・診断・アイコン・98キー・Qt実ビルド疎通の代表統合検証。"""
 
 from __future__ import annotations
 
@@ -52,11 +52,12 @@ def _make_sample_mp4(path: Path) -> None:
     ], check=True, timeout=30)
 
 
-def test_distribution_config_99_keys_and_safe_defaults():
+def test_distribution_config_98_keys_and_safe_defaults():
     _, dist = read_toml(Path("config.toml"))
     validate(dist, dist)
     flat = _flatten(dist)
-    assert len(flat) == 99, f"expected 99 keys, got {len(flat)}"
+    assert len(flat) == 98, f"expected 98 keys, got {len(flat)}"
+    assert "max_recording_gib" not in dist["storage"]
     assert "existing_recording_roots" not in dist["paths"]
     assert "existing_roots_confirmed" not in dist["paths"]
     assert dist["storage"]["auto_delete_enabled"] is False

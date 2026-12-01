@@ -1,24 +1,22 @@
 {% import "_ui.html" as ui %}
 <section class="panel" aria-labelledby="capacity-title">
   <div class="panel-head"><h2 id="capacity-title">保存容量</h2><a class="btn btn-sm" href="/system#cap-title">照合</a></div>
-  <div class="meter-row"><span>管理容量 <span class="num">{{ capacity.managed|size }}{% if capacity.limit %} / {{ capacity.limit|num }} GiB{% endif %}</span></span><span class="num">{% if capacity.percent is not none %}{{ capacity.percent }}%{% else %}上限なし{% endif %}</span></div>
-  {% if capacity.limit %}<meter min="0" max="100" value="{{ capacity.percent }}" aria-label="管理容量の使用率"></meter>{% endif %}
-  <div class="sub tight-top">ボリューム空き <span class="num">{{ capacity.free|size }}</span>（最低空き容量 <span class="num">{{ capacity.min_free }} GiB</span>）</div>
+  <div class="meter-row"><span>保存容量 <span class="num">{{ capacity.managed|size }} / 空き {{ capacity.free|size }}</span></span><span class="num">{% if capacity.percent is not none %}{{ capacity.percent }}%{% endif %}</span></div>
+  {% if capacity.percent is not none %}<meter min="0" max="100" value="{{ capacity.percent }}" aria-label="保存容量と空きの割合"></meter>{% endif %}
+  <div class="sub tight-top">最低空き容量 <span class="num">{{ capacity.min_free }} GiB</span></div>
   {% if capacity.free is not none and capacity.free < capacity.min_free * 1073741824 %}
   <p class="notice"><strong>最低空き容量を下回っています。</strong> <a href="/system#cap-title">保存状態を確認</a></p>
-  {% elif capacity.limit and capacity.managed >= capacity.limit * 1073741824 %}
-  <p class="notice"><strong>管理容量が保存上限に達しています。</strong> <a href="/settings#cat-1">保存条件を確認</a></p>
   {% endif %}
-  <details data-view-id="capacity-breakdown">
-    <summary>配信者別の管理容量</summary>
-    <dl class="kv">
-      {% for (platform, account), size in summary.top %}
-      <div><dt><a href="/recordings?{{ qs({'platform': platform, 'account': account}) }}">{{ account }} · {{ platform|svc }}</a></dt><dd class="num">{{ size|size }}</dd></div>
-      {% endfor %}
-      <div><dt>その他／総計</dt><dd class="num">{{ summary.other|size }} ／ {{ summary.total|size }}</dd></div>
-    </dl>
-    <p class="sub">対象 <span class="break-anywhere">{{ summary.recording_root }}</span><br>確認 {{ summary.checked_at|dt }} · 未確認 {{ summary.unknown }} 件</p>
-  </details>
+  <h3 class="cap-breakdown">配信者別の保存容量</h3>
+  {% for group in summary.top %}
+  <div class="cap-group">
+    <div class="meter-row"><span>{{ group.name }}</span><span class="num">{{ group.size|size }}</span></div>
+    {% if summary.total %}<meter min="0" max="{{ summary.total }}" value="{{ group.size }}" aria-label="{{ group.name }}の保存容量"></meter>{% endif %}
+    <p class="sub tight-top">{% for member in group.members %}<a href="/recordings?{{ qs({'platform': member.platform, 'account': member.account}) }}">{{ member.account }} · {{ member.platform|svc }}</a>{% if not loop.last %}、{% endif %}{% endfor %}</p>
+  </div>
+  {% endfor %}
+  <p class="sub">その他／総計 <span class="num">{{ summary.other|size }} ／ {{ summary.total|size }}</span></p>
+  <p class="sub">対象 <span class="break-anywhere">{{ summary.recording_root }}</span><br>確認 {{ summary.checked_at|dt }} · 未確認 {{ summary.unknown }} 件</p>
 </section>
 <section class="panel" aria-labelledby="system-title">
   <div class="panel-head"><h2 id="system-title">システム・字幕・外部</h2><a class="btn btn-sm" href="/system">システム状態</a></div>

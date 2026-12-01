@@ -216,11 +216,11 @@ def test_retention_approval_stays_held_if_save_is_interrupted(tmp_path, monkeypa
     prepare_dedicated(Path.cwd(), root, 18105)
     target = Target.resolve(root)
     _, settings = target.load()
-    settings["storage"].update(auto_delete_enabled=True, max_recording_gib=50)
-    record_retention_approval(target.control, True, 0, max_gib=10, min_gib=settings["storage"]["min_free_gib"])
+    settings["storage"].update(auto_delete_enabled=True, min_free_gib=50)
+    record_retention_approval(target.control, True, 0, min_gib=settings["storage"]["min_free_gib"])
     document = tomlkit.parse(target.config.read_text(encoding="utf-8"))
     document["storage"]["auto_delete_enabled"] = True
-    document["storage"]["max_recording_gib"] = 50
+    document["storage"]["min_free_gib"] = 50
     content = tomlkit.dumps(document).encode("utf-8")
 
     def fail(*_):
@@ -304,14 +304,12 @@ def test_r05_r06_r07_r08_r09_web_contracts_retention_restore_and_tz_dates(tmp_pa
         assert check_retention_approval(target.control, shortened)[0] is False
 
         revision = r_conf.json()["revision"]
-        for limit in (10, 50):
-            updated = client.put("/api/v1/settings", headers=headers, json={
-                "revision": revision, "values": {"storage.max_recording_gib": limit},
-                "confirm_retention_expansion": True,
-            })
-            assert updated.status_code == 200
-            revision = updated.json()["revision"]
-        tightened = {**service.settings, "storage": {**service.settings["storage"], "max_recording_gib": 20}}
+        updated = client.put("/api/v1/settings", headers=headers, json={
+            "revision": revision, "values": {"storage.min_free_gib": 10},
+            "confirm_retention_expansion": True,
+        })
+        assert updated.status_code == 200
+        tightened = {**service.settings, "storage": {**service.settings["storage"], "min_free_gib": 20}}
         assert check_retention_approval(target.control, tightened)[0] is False
 
         # R-09: Timezone-aware date filters & invalid date rejection (Asia/Tokyo = UTC+9).

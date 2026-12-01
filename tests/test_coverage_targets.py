@@ -247,7 +247,6 @@ def test_retention_sweep_holds_unapproved_and_deletes_an_expired_archive(tmp_pat
         assert run_retention_sweep(engine, control, settings, active_session_ids=set())["state"] == "disabled"
         settings["storage"]["auto_delete_enabled"] = True
         settings["storage"]["archive_retention_days"] = 7
-        settings["storage"]["max_recording_gib"] = 0
         settings["storage"]["min_free_gib"] = 0
         (control / RESTORE_MARKER).write_text("{}", encoding="utf-8")
         assert run_retention_sweep(engine, control, settings, active_session_ids=set())["state"] == "held"
@@ -735,7 +734,6 @@ def test_retention_capacity_pressure_defers_comment_only_archives(tmp_path, monk
     settings = copy.deepcopy(_settings())
     settings["storage"]["auto_delete_enabled"] = True
     settings["storage"]["archive_retention_days"] = 0
-    settings["storage"]["max_recording_gib"] = 0
     settings["storage"]["min_free_gib"] = 1_000_000
     settings["paths"]["recording_root"] = str(tmp_path)
     engine = open_database(tmp_path / "capacity.sqlite3", 5000)
@@ -777,29 +775,6 @@ def test_retention_capacity_pressure_defers_comment_only_archives(tmp_path, monk
         result = run_retention_sweep(engine, control, settings, active_session_ids={active_id})
         assert result["state"] == "held" and result["deleted"] == 1 and result["deferred"] >= 2
         assert not mp4.exists()
-
-        huge = tmp_path / "huge.mp4"
-        huge.write_bytes(bytes(2 * 1024 * 1024))
-        huge_volume, huge_file = file_identity(huge)
-        huge_id = "1" * 32
-        capped = copy.deepcopy(settings)
-        capped["storage"]["min_free_gib"] = 0
-        capped["storage"]["max_recording_gib"] = 0.001
-        record_retention_approval(control, True, 0, max_gib=0.001, min_gib=0)
-        with engine.begin() as conn:
-            conn.execute(sessions.insert().values(
-                id=huge_id, broadcast_id=bid, started_at=ended, ended_at=ended,
-                recording_state="valid", comment_state="complete", mode="auto", ended_unconfirmed=False,
-            ))
-            conn.execute(segments.insert().values(
-                id=huge_id, session_id=huge_id, segment_no=1, state="valid",
-                temporary_path=str(tmp_path / "huge.part"), path=str(huge),
-                volume_id=str(huge_volume), file_id=str(huge_file), size_bytes=huge.stat().st_size,
-                srt_state="none", speech_state="none", ass_state="none",
-            ))
-        assert _capacity_pressure(engine, capped) == ("managed", None)
-        again = run_retention_sweep(engine, control, capped, active_session_ids=set())
-        assert again["deleted"] >= 1 and not huge.exists()
 
         assert _check_archive_media({"path": ""}) == "none"
         assert _check_archive_media({"path": str(tmp_path / "absent.mp4")}) == "absent"
@@ -1032,7 +1007,6 @@ def test_capture_stops_when_the_recording_budget_is_already_full(tmp_path):
 
     settings = copy.deepcopy(_settings())
     settings["storage"]["min_free_gib"] = 0
-    settings["storage"]["max_recording_gib"] = 0.000001
     recordings = tmp_path / "recordings"
     recordings.mkdir()
     engine = open_database(tmp_path / "capture.sqlite3", 5000)

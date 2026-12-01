@@ -128,7 +128,10 @@ html:is([data-stale="true"], [data-hidden="true"]) .badge.pulse i { animation: n
 .kv dt { color: var(--lr-text-muted); }
 .kv dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
 dl.kv { margin: 0; }
-.meter-row { display: flex; justify-content: space-between; font-weight: 600; margin-bottom: 6px; }
+.meter-row { display: flex; justify-content: space-between; gap: 12px; font-weight: 600; margin-bottom: 6px; }
+.cap-breakdown { margin-top: 14px; font-size: var(--lr-fs-aux); font-weight: 650; }
+.cap-group { margin-top: 10px; }
+.cap-group .sub a { margin-right: 8px; }
 meter, progress { display: block; width: 100%; height: 8px; border: 0; border-radius: 4px; background: var(--lr-selected); }
 meter::-webkit-meter-bar { background: var(--lr-selected); border: 0; border-radius: 4px; height: 8px; }
 meter::-webkit-meter-optimum-value, meter::-webkit-meter-suboptimum-value, meter::-webkit-meter-even-less-good-value { background: var(--lr-accent); border-radius: 4px; }

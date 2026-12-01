@@ -175,7 +175,6 @@ def main(argv=None):
                     expanding = is_retention_expansion(
                         before["storage"]["auto_delete_enabled"], before["storage"]["archive_retention_days"],
                         after["storage"]["auto_delete_enabled"], after["storage"]["archive_retention_days"],
-                        old_max=before["storage"]["max_recording_gib"], new_max=after["storage"]["max_recording_gib"],
                         old_min=before["storage"]["min_free_gib"], new_min=after["storage"]["min_free_gib"],
                     )
                     retention_changed = args.key in RETENTION_KEYS

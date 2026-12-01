@@ -638,7 +638,7 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path):
                 with page.expect_response("**/api/v1/settings"):
                     page.goto(f"{base}/settings")
                 page.route("**/api/v1/settings", lambda route: route.fulfill(status=503, json={}))
-                capacity = page.locator('[data-key="storage.max_recording_gib"]')
+                capacity = page.locator('[data-key="storage.min_free_gib"]')
                 capacity.fill("40")
                 page.locator("#save").click()
                 expect(page.locator("#save-text")).to_contain_text("保存結果は未確認")

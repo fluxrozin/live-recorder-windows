@@ -782,28 +782,7 @@ def test_capture_capacity_and_broadcast_update_follow_the_identity_rules(tmp_pat
     try:
         settings = _settings()
         settings["storage"]["min_free_gib"] = 0
-        settings["storage"]["max_recording_gib"] = 0
         check_capacity(engine, settings, tmp_path, 0)
-        settings["storage"]["max_recording_gib"] = 0.000000001
-        video = tmp_path / "existing.mp4"
-        video.write_bytes(b"owned video")
-        volume, file_id = file_identity(video)
-        with engine.begin() as connection:
-            broadcast_id = connection.execute(broadcasts.insert().values(
-                platform="twitcasting", external_id="8", account="caster", title="",
-            )).inserted_primary_key[0]
-            connection.execute(sessions.insert().values(
-                id="c" * 32, broadcast_id=broadcast_id, started_at="2026-01-01T00:00:00+00:00",
-                recording_state="valid", comment_state="complete",
-            ))
-            connection.execute(segments.insert().values(
-                id="seg-cap", session_id="c" * 32, state="valid", segment_no=1,
-                temporary_path=str(tmp_path / "cap.part"), path=str(video), volume_id=str(volume), file_id=str(file_id),
-                size_bytes=video.stat().st_size,
-                srt_path=str(tmp_path / "missing-subtitle.srt"),
-            ))
-        with pytest.raises(ValueError, match="容量上限"):
-            check_capacity(engine, settings, tmp_path, 1)
 
         with engine.begin() as connection:
             created = ensure_broadcast(connection, Broadcast(

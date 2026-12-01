@@ -23,7 +23,6 @@ from .database import app_state, broadcasts, comments, segments, sessions, strea
 from .files import (
     checked_local_path,
     file_identity,
-    owned_file_size,
     pin_media_input,
     remove_owned,
     require_ntfs,
@@ -1086,45 +1085,15 @@ def _wait_for_live(recheck_live, stop, deadline: float, delay: float, settings: 
 
 
 class CapacityExceeded(ValueError):
-    """録画先の空きまたは管理容量が一時的に不足している。"""
+    """録画先の空きが一時的に不足している。"""
 
 
 def check_capacity(engine, settings, directory, incoming: int, *, remux=False):
-    policy = settings["storage"]
-    minimum = math.ceil(policy["min_free_gib"] * 1024**3)
+    del engine
+    minimum = math.ceil(settings["storage"]["min_free_gib"] * 1024**3)
     try:
         free = shutil.disk_usage(directory).free
     except (OSError, ValueError) as exc:
         raise CapacityExceeded("録画先の空き容量を確認できません") from exc
     if free < minimum + (incoming if remux else 0):
         raise CapacityExceeded("録画先の空き容量が不足しています")
-    maximum = math.floor(policy["max_recording_gib"] * 1024**3)
-    if not policy["max_recording_gib"]:
-        return
-    try:
-        used = managed_media_size(engine)
-    except (OSError, ValueError) as exc:
-        raise CapacityExceeded("管理対象の録画容量を確認できません") from exc
-    if used + incoming > maximum:
-        raise CapacityExceeded("管理対象の録画容量上限を超えています")
-
-
-def managed_media_size(engine) -> int:
-    managed = 0
-    media = (
-        (segments.c.path, segments.c.volume_id, segments.c.file_id),
-        (segments.c.srt_path, segments.c.srt_volume_id, segments.c.srt_file_id),
-        (segments.c.speech_path, segments.c.speech_volume_id, segments.c.speech_file_id),
-        (segments.c.ass_path, segments.c.ass_volume_id, segments.c.ass_file_id),
-    )
-    with engine.connect() as conn:
-        rows = conn.execute(sa.select(*(column for triple in media for column in triple))
-                            .where(segments.c.state == "valid")).all()
-    for row in rows:
-        for path, volume, file_id in zip(row[::3], row[1::3], row[2::3], strict=True):
-            if path and volume and file_id:
-                try:
-                    managed += owned_file_size(Path(path), (int(volume), int(file_id)))
-                except FileNotFoundError:
-                    continue
-    return managed
