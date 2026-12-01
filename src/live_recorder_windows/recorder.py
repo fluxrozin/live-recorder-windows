@@ -444,7 +444,7 @@ class Recorder:
     def _require_twitcasting(self) -> None:
         names = self.settings["credentials"]
         if not (self.secrets.get(names["twitcasting_client_id_env"]) and self.secrets.get(names["twitcasting_client_secret_env"])):
-            raise Rejected(409, "ツイキャスの認証情報が未設定です（設定の詳細設定で登録し、再起動してください）")
+            raise Rejected(409, "ツイキャスの認証情報が未設定です（設定の認証情報で登録し、再起動してください）")
 
     def _guard(self, item: Active, runner, url: str) -> None:
         error = None

@@ -15,7 +15,7 @@
     {% for name in categories %}
     {% set ci = loop.index0 %}
     <section class="panel" role="tabpanel" id="cat-{{ ci }}" aria-labelledby="tab-{{ ci }}"{{ ' hidden' if ci != 0 }}>
-      <div class="panel-head"><h2>{{ name }}</h2></div>
+      <div class="panel-head"><h2{% if ci == 3 %} id="credentials"{% endif %}>{{ name }}</h2></div>
       {% for r in rows if r.category == ci %}
       <div class="setting-row" data-row="{{ r.key }}">
         <div>
@@ -69,10 +69,19 @@
       </div>
       {% endfor %}
       </div>
-      {% for s in speech_secrets %}
+      {% endif %}
+      {% if ci == 2 %}
+      <div class="font-preview" aria-label="フォントの見え方">
+        <p class="preview-win"><span class="muted">Windows標準</span><br>録画中 2件 · コメント収集中 1,284件 · 00:50:27 · 2.4 GiB · ABC abc 0123</p>
+        <p class="preview-noto"><span class="muted">Noto Sans JP</span><br>録画中 2件 · コメント収集中 1,284件 · 00:50:27 · 2.4 GiB · ABC abc 0123</p>
+      </div>
+      {% endif %}
+      {% if ci == 3 %}
+      <p class="sub">登録した値は画面・API・ログに表示されません。空欄では何も変更しません。登録・削除した内容は、再起動後に反映されます。</p>
+      {% for s in secrets %}
       <form class="setting-row" data-secret="{{ s.ref }}" novalidate>
         <div><div class="setting-name"><label for="s-{{ s.ref }}">{{ s.label }}</label></div>
-          <div class="sub" data-secret-state>{{ {"unset": "未設定（公開モデルは未認証で取得可能）", "stored": "設定済み", "environment": "環境変数で設定済み（GUIでは変更できません）"}[s.state] }}</div></div>
+          <div class="sub" data-secret-state>{{ {"unset": "未設定", "stored": "設定済み", "environment": "環境変数で設定済み（GUIでは変更できません）"}[s.state] }}</div></div>
         <div class="setting-input"><div class="setting-line">
           <input class="input input-wide" id="s-{{ s.ref }}" type="password" autocomplete="new-password" spellcheck="false" aria-describedby="se-{{ s.ref }}"{{ ' disabled' if s.state == 'environment' }}>
         </div><div class="field-error" id="se-{{ s.ref }}" role="alert"></div></div>
@@ -82,20 +91,10 @@
         </div>
       </form>
       {% endfor %}
-      {% endif %}
-      {% if ci == 2 %}
-      <div class="font-preview" aria-label="フォントの見え方">
-        <p class="preview-win"><span class="muted">Windows標準</span><br>録画中 2件 · コメント収集中 1,284件 · 00:50:27 · 2.4 GiB · ABC abc 0123</p>
-        <p class="preview-noto"><span class="muted">Noto Sans JP</span><br>録画中 2件 · コメント収集中 1,284件 · 00:50:27 · 2.4 GiB · ABC abc 0123</p>
-      </div>
-      {% endif %}
-      {% if ci == 3 %}
-      <div class="panel-head cred-head"><h2 id="credentials">認証情報（書込専用）</h2></div>
-      <p class="sub">登録した値は画面・API・ログに表示されません。空欄では何も変更しません。登録・削除した内容は、再起動後に反映されます。</p>
-      {% for s in secrets %}
+      {% for s in speech_secrets %}
       <form class="setting-row" data-secret="{{ s.ref }}" novalidate>
         <div><div class="setting-name"><label for="s-{{ s.ref }}">{{ s.label }}</label></div>
-          <div class="sub" data-secret-state>{{ {"unset": "未設定", "stored": "設定済み", "environment": "環境変数で設定済み（GUIでは変更できません）"}[s.state] }}</div></div>
+          <div class="sub" data-secret-state>{{ {"unset": "未設定（公開モデルは未認証で取得可能）", "stored": "設定済み", "environment": "環境変数で設定済み（GUIでは変更できません）"}[s.state] }}</div></div>
         <div class="setting-input"><div class="setting-line">
           <input class="input input-wide" id="s-{{ s.ref }}" type="password" autocomplete="new-password" spellcheck="false" aria-describedby="se-{{ s.ref }}"{{ ' disabled' if s.state == 'environment' }}>
         </div><div class="field-error" id="se-{{ s.ref }}" role="alert"></div></div>

@@ -301,7 +301,7 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
                 page.goto(f"{base}/settings", wait_until="networkidle")
                 # 初期表示は「録画・保存」タブ（tab-0）。監視タブは置かない
                 tabs = page.locator("[role=tab]")
-                assert [tabs.nth(i).inner_text().strip() for i in range(tabs.count())] == ["録画・保存", "音声字幕", "表示", "詳細設定"]
+                assert [tabs.nth(i).inner_text().strip() for i in range(tabs.count())] == ["録画・保存", "音声字幕", "表示", "認証情報", "詳細設定"]
                 for hidden in (
                     "recording.max_concurrent_recordings",
                     "recording.reconnect_max_attempts",
@@ -313,8 +313,12 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
                 assert page.locator("#pause-toggle").count() == 0
                 page.locator("#tab-3").click()
                 assert page.locator("#credentials").is_visible()
+                assert page.locator("#cat-3 [data-secret='twitcasting_client_id_env']").is_visible()
+                assert page.locator("#cat-3 [data-secret='hf_token_env']").is_visible()
+                assert page.locator("#cat-1 [data-secret]").count() == 0
+                assert page.locator("#cat-4 [data-secret]").count() == 0
                 assert page.locator("#toml-path").count() == 0
-                assert "高度設定（運用TOMLの直接編集）" not in page.locator("#cat-3").inner_text()
+                assert "高度設定（運用TOMLの直接編集）" not in page.locator("#cat-4").inner_text()
 
                 # 「音声字幕」タブ（tab-1）へ切替
                 page.locator("#tab-1").click()
@@ -931,7 +935,7 @@ def test_sidebar_navigation_keeps_confirmed_shell(tmp_path):
                     assert flash == [], (href, flash)
                     assert page.locator("#freshness").get_attribute("data-stale") == "false"
                     assert "表示時点" in page.locator("#freshness").inner_text()
-                    assert "録画なし" in page.locator("#top-badge").inner_text()
+                    assert "録画していません" in page.locator("#top-badge").inner_text()
                     release()
                 page.wait_for_timeout(400)
                 assert page.evaluate("() => window.__staleFlash.slice()") == []
@@ -948,7 +952,7 @@ def test_sidebar_navigation_keeps_confirmed_shell(tmp_path):
                 assert page.evaluate("() => window.__staleFlash.slice()") == []
                 assert page.locator("#freshness").get_attribute("data-stale") == "false"
                 assert "表示時点" in page.locator("#freshness").inner_text()
-                assert "録画なし" in page.locator("#top-badge").inner_text()
+                assert "録画していません" in page.locator("#top-badge").inner_text()
                 held_icon = page.locator("#favicon").get_attribute("href")
                 assert held_icon and "favicon-error" not in held_icon
                 release()
@@ -975,7 +979,7 @@ def test_sidebar_navigation_keeps_confirmed_shell(tmp_path):
                     document.dispatchEvent(new Event("visibilitychange"));
                 }""")
                 page.locator('#freshness[data-stale="false"]').wait_for()
-                assert "録画なし" in page.locator("#top-badge").inner_text()
+                assert "録画していません" in page.locator("#top-badge").inner_text()
                 page.evaluate("() => window.liveEvents.dispatchEvent(new Event('error'))")
                 page.wait_for_function("() => document.querySelector('#freshness').dataset.stale === 'true'")
                 assert "古い情報" in page.locator("#freshness").inner_text()

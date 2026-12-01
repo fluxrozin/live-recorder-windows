@@ -2,7 +2,7 @@
 
 from .configuration import CHOICES, RANGES
 
-CATEGORIES = ["録画・保存", "音声字幕", "表示", "詳細設定"]
+CATEGORIES = ["録画・保存", "音声字幕", "表示", "認証情報", "詳細設定"]
 CHOICE_LABELS = {
     "windows": "Windows標準", "noto-sans-jp": "Noto Sans JP",
     "best": "最高画質（best）", "high": "高画質（high）", "medium": "中画質（medium）",
@@ -29,8 +29,8 @@ FIELDS = [
     ("subtitles.speech.speech_device", "実行デバイス", "暗黙のフォールバックはありません", 1, "select", "", "次回の試行から", True),
     ("web.display_timezone", "表示タイムゾーン", "IANAタイムゾーン名", 2, "text", "", "保存後", True),
     ("web.display_font", "表示フォント", "Windows標準またはNoto Sans JP", 2, "select", "", "保存後", True),
-    ("logging.log_level", "ログレベル", "記録するログの最小レベル", 3, "select", "", "保存直後", True),
-    ("server.web_port", "固定Webポート", "1024〜65535。変更は再起動後に反映", 3, "int", "", "再起動後", False),
+    ("logging.log_level", "ログレベル", "記録するログの最小レベル", 4, "select", "", "保存直後", True),
+    ("server.web_port", "固定Webポート", "1024〜65535。変更は再起動後に反映", 4, "int", "", "再起動後", False),
 ]
 KEYS = {field[0]: field for field in FIELDS}
 CHOICE_KEYS = {key: sorted(CHOICES[key]) for key in CHOICES if key in KEYS}

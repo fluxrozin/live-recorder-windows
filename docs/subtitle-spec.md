@@ -14,7 +14,7 @@
 
 確定セッションを入力に適格セグメントを列挙し、コメントSRTと音声SRTを独立に処理、今回の両終端からASSを生成する一つの後処理を標準とする。重複防止・中断回収・正常0cueと不明の区別・最後の正常版保護を満たせば独立ジョブ基盤や別世代エンジンは不要。
 
-HFトークンのGUIは [設定仕様](settings-spec.md) に従い、音声字幕カテゴリ内のモデル管理だけに置く。配信用認証とは画面を分け、書込専用秘密処理を共用する。
+HFトークンのGUIは [設定仕様](settings-spec.md) に従い、設定の「認証情報」だけに置く。書込専用秘密処理を配信用認証と共用する。
 
 **着手時の優先参照（REFERENCE・標準開発手順はAGENTS.md §8）**：[参照実装索引](product-spec.md#reference-assets) の Bの `comments.py`、`srt.py`、`ass.py`、`speech.py`、`speech_worker.py`、Aの `comments/`、`speech/quality.py`、`speech/engine.py`、`speech/srt.py`。時刻補正・SRT/ASS・WAV入力・子プロセス・品質・実証記録を優先確認し、初期範囲に適合する処理を再利用する。 取得不能・不適合時は独立実装を続ける。
 
