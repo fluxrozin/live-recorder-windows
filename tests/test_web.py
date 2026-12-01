@@ -208,8 +208,10 @@ def test_instant_recording_vertical_path_through_http(tmp_path, local_file_serve
             saved = client.put("/api/v1/settings", headers=headers, json={"revision": current["revision"], "values": {"storage.min_free_gib": 6}})
             assert saved.status_code == 200 and saved.json()["revision"] != current["revision"]
             assert client.put("/api/v1/settings", headers=headers, json={"revision": current["revision"], "values": {"storage.min_free_gib": 7}}).status_code == 409
-            bad = client.put("/api/v1/settings", headers=headers, json={"revision": saved.json()["revision"], "values": {"recording.max_concurrent_recordings": 99}})
-            assert bad.status_code == 422 and "recording.max_concurrent_recordings" in bad.json()["error"]["fields"]
+            blocked = client.put("/api/v1/settings", headers=headers, json={"revision": saved.json()["revision"], "values": {"recording.max_concurrent_recordings": 2}})
+            assert blocked.status_code == 422 and blocked.json()["error"]["fields"]["recording.max_concurrent_recordings"] == "編集できません"
+            bad = client.put("/api/v1/settings", headers=headers, json={"revision": saved.json()["revision"], "values": {"server.web_port": 1}})
+            assert bad.status_code == 422 and "server.web_port" in bad.json()["error"]["fields"]
             secret = client.put("/api/v1/credentials/twitcasting_client_id_env", headers=headers, json={"value": "dummy-id-value"})
             assert secret.status_code == 200 and "dummy-id-value" not in secret.text
             assert "dummy-id-value" not in client.get("/settings").text
@@ -297,16 +299,29 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
             try:
                 page = browser.new_page()
                 page.goto(f"{base}/settings", wait_until="networkidle")
-                # 初期表示は「録画・保存」タブ（tab-1）。表示の一時停止は置かない
-                assert page.locator("#tab-1").get_attribute("aria-selected") == "true"
+                # 初期表示は「録画・保存」タブ（tab-0）。監視タブは置かない
+                tabs = page.locator("[role=tab]")
+                assert [tabs.nth(i).inner_text().strip() for i in range(tabs.count())] == ["録画・保存", "音声字幕", "表示", "詳細設定"]
+                for hidden in (
+                    "recording.max_concurrent_recordings",
+                    "recording.reconnect_max_attempts",
+                    "comments.twitcasting.twitcasting_comment_poll_seconds",
+                    "subtitles.comments.comment_srt_duration_seconds",
+                ):
+                    assert page.locator(f'[data-key="{hidden}"]').count() == 0
+                assert page.locator("#tab-0").get_attribute("aria-selected") == "true"
                 assert page.locator("#pause-toggle").count() == 0
-
-                # 「音声字幕」タブ（tab-3）へ切替
                 page.locator("#tab-3").click()
-                assert page.locator("#tab-3").get_attribute("aria-selected") == "true"
-                assert page.locator("#cat-3").is_visible()
-                assert page.locator("#cat-1").is_hidden()
-                assert page.url.endswith("#cat-3")
+                assert page.locator("#credentials").is_visible()
+                assert page.locator("#toml-path").count() == 0
+                assert "高度設定（運用TOMLの直接編集）" not in page.locator("#cat-3").inner_text()
+
+                # 「音声字幕」タブ（tab-1）へ切替
+                page.locator("#tab-1").click()
+                assert page.locator("#tab-1").get_attribute("aria-selected") == "true"
+                assert page.locator("#cat-1").is_visible()
+                assert page.locator("#cat-0").is_hidden()
+                assert page.url.endswith("#cat-1")
 
                 # 未保存入力を作ってリロードが起きないことも検証
                 lang_input = page.locator('[data-key="subtitles.speech.speech_language"]')
@@ -319,9 +334,9 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
 
                 # タブが「音声字幕」のまま維持され、「録画・保存」へ飛ばされないこと
                 page.locator('[data-model-row="large-v3"] [data-model-badge]').get_by_text("取得中").wait_for(timeout=5000)
-                assert page.locator("#tab-3").get_attribute("aria-selected") == "true"
-                assert page.locator("#cat-3").is_visible()
-                assert page.locator("#cat-1").is_hidden()
+                assert page.locator("#tab-1").get_attribute("aria-selected") == "true"
+                assert page.locator("#cat-1").is_visible()
+                assert page.locator("#cat-0").is_hidden()
                 assert dl_btn.is_disabled()
                 assert lang_input.input_value() == "en"
                 assert page.locator("#toasts .toast").count() >= 1
@@ -331,7 +346,7 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
                 wait_for(lambda: any(m["state"] == "ready" for m in service.models.list_models()), 5, "model did not finish")
                 page.locator('[data-model-row="large-v3"] [data-model-badge]').get_by_text("取得済み").wait_for(timeout=5000)
                 assert "rev-ui-test" in page.locator('[data-model-row="large-v3"] [data-model-meta]').text_content()
-                assert page.locator("#tab-3").get_attribute("aria-selected") == "true"
+                assert page.locator("#tab-1").get_attribute("aria-selected") == "true"
                 assert lang_input.input_value() == "en"
 
                 # 非表示タブでは自動取得を延期し、復帰時に同期する
@@ -353,11 +368,11 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
                     }""")
                 assert lang_input.input_value() == "en"
 
-                # /settings#cat-3 への直接遷移でも「音声字幕」タブが初期選択されること
+                # /settings#cat-1 への直接遷移でも「音声字幕」タブが初期選択されること
                 page2 = browser.new_page()
-                page2.goto(f"{base}/settings#cat-3", wait_until="networkidle")
-                assert page2.locator("#tab-3").get_attribute("aria-selected") == "true"
-                assert page2.locator("#cat-3").is_visible()
+                page2.goto(f"{base}/settings#cat-1", wait_until="networkidle")
+                assert page2.locator("#tab-1").get_attribute("aria-selected") == "true"
+                assert page2.locator("#cat-1").is_visible()
                 page2.close()
 
                 logs_page = browser.new_page()

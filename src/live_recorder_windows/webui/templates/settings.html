@@ -6,7 +6,7 @@
   <nav aria-label="設定カテゴリ">
     <ul class="cats" role="tablist" aria-orientation="vertical">
       {% for name in categories %}
-      <li role="presentation"><button type="button" class="cat" role="tab" id="tab-{{ loop.index0 }}" aria-controls="cat-{{ loop.index0 }}" aria-selected="{{ 'true' if loop.index0 == 1 else 'false' }}" data-cat="{{ loop.index0 }}" tabindex="{{ 0 if loop.index0 == 1 else -1 }}">
+      <li role="presentation"><button type="button" class="cat" role="tab" id="tab-{{ loop.index0 }}" aria-controls="cat-{{ loop.index0 }}" aria-selected="{{ 'true' if loop.index0 == 0 else 'false' }}" data-cat="{{ loop.index0 }}" tabindex="{{ 0 if loop.index0 == 0 else -1 }}">
         <span>{{ name }}</span><span class="mark-count" data-cat-count="{{ loop.index0 }}" hidden></span></button></li>
       {% endfor %}
     </ul>
@@ -14,7 +14,7 @@
   <div>
     {% for name in categories %}
     {% set ci = loop.index0 %}
-    <section class="panel" role="tabpanel" id="cat-{{ ci }}" aria-labelledby="tab-{{ ci }}"{{ ' hidden' if ci != 1 }}>
+    <section class="panel" role="tabpanel" id="cat-{{ ci }}" aria-labelledby="tab-{{ ci }}"{{ ' hidden' if ci != 0 }}>
       <div class="panel-head"><h2>{{ name }}</h2></div>
       {% for r in rows if r.category == ci %}
       <div class="setting-row" data-row="{{ r.key }}">
@@ -46,17 +46,7 @@
         </div>
       </div>
       {% endfor %}
-      {% if ci == 0 %}
-      <div class="setting-row">
-        <div>
-          <div class="setting-name">監視レート・間隔（高度設定）</div>
-          <div class="sub">TikTok（持続5回/分・バースト3秒・同一配信者30秒）およびツイキャス（持続10回/分・バースト1秒・同一配信者15秒）の監視パラメータは、レート制限保護のため高度設定としています。変更する場合は「詳細設定」にある運用 <code>config.toml</code> を停止中に直接編集してください。</div>
-        </div>
-        <div></div>
-        <div class="when"><div>反映：再起動後</div></div>
-      </div>
-      {% endif %}
-      {% if ci == 3 %}
+      {% if ci == 1 %}
       <div class="panel-head cred-head"><h2>モデル管理（明示取得のみ）</h2></div>
       <p class="sub">音声認識モデルは起動・推論・診断時に自動取得しません。許可済みの配布元から明示操作でのみ取得します。</p>
       <div data-region="models" data-src="/api/v1/models" data-on="settings speech system">
@@ -93,13 +83,13 @@
       </form>
       {% endfor %}
       {% endif %}
-      {% if ci == 4 %}
+      {% if ci == 2 %}
       <div class="font-preview" aria-label="フォントの見え方">
         <p class="preview-win"><span class="muted">Windows標準</span><br>録画中 2件 · コメント収集中 1,284件 · 00:50:27 · 2.4 GiB · ABC abc 0123</p>
         <p class="preview-noto"><span class="muted">Noto Sans JP</span><br>録画中 2件 · コメント収集中 1,284件 · 00:50:27 · 2.4 GiB · ABC abc 0123</p>
       </div>
       {% endif %}
-      {% if ci == 5 %}
+      {% if ci == 3 %}
       <div class="panel-head cred-head"><h2 id="credentials">認証情報（書込専用）</h2></div>
       <p class="sub">登録した値は画面・API・ログに表示されません。空欄では何も変更しません。登録・削除した内容は、再起動後に反映されます。</p>
       {% for s in secrets %}
@@ -115,13 +105,6 @@
         </div>
       </form>
       {% endfor %}
-      <div class="panel-head cred-head"><h2>高度設定（運用TOMLの直接編集）</h2></div>
-      <p class="sub">上記16項目以外の高度設定（全98キー契約）は、バックエンドとトレイを完全停止した状態で運用TOMLを直接編集し、再起動時に一括検証・反映します。</p>
-      <div class="setting-row">
-        <div><div class="setting-name">運用 config.toml パス</div><div class="sub num break-anywhere" id="toml-path">{{ toml_path }}</div></div>
-        <div></div>
-        <div class="actions"><button type="button" class="btn btn-sm" data-copy-target="toml-path">パスをコピー</button></div>
-      </div>
       {% endif %}
     </section>
     {% endfor %}

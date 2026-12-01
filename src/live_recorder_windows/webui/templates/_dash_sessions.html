@@ -40,9 +40,9 @@
   </div>
   {% else %}
   <div class="empty"><h2>稼働中のセッションはありません</h2>
-    {% if not system.media_ready %}<p><a href="/settings#cat-1">録画・保存の設定</a>で録画先を確認してください。</p>
-    {% elif not system.twitcasting %}<p>ツイキャスを利用する場合は<a href="/settings#cat-5">認証情報を登録</a>してください。音声認識のモデルは<a href="/settings#cat-3">音声字幕の設定</a>で確認できます。</p>
-    {% elif not (system.models|selectattr('state', 'equalto', 'ready')|list) %}<p>音声字幕に使うモデルは<a href="/settings#cat-3">音声字幕の設定</a>で確認できます。</p>
+    {% if not system.media_ready %}<p><a href="/settings#cat-0">録画・保存の設定</a>で録画先を確認してください。</p>
+    {% elif not system.twitcasting %}<p>ツイキャスを利用する場合は<a href="/settings#credentials">認証情報を登録</a>してください。音声認識のモデルは<a href="/settings#cat-1">音声字幕の設定</a>で確認できます。</p>
+    {% elif not (system.models|selectattr('state', 'equalto', 'ready')|list) %}<p>音声字幕に使うモデルは<a href="/settings#cat-1">音声字幕の設定</a>で確認できます。</p>
     {% else %}<p>「インスタント録画」から配信URLを指定して開始できます。</p>{% endif %}
   </div>
   {% endif %}

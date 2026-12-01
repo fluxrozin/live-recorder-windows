@@ -703,8 +703,10 @@
     const hashMatch = /^#cat-(\d+)$/.exec(location.hash);
     if (hashMatch) selectTab(Number(hashMatch[1]), false, false);
     if (location.hash === "#credentials") {
-      selectTab(5, false, false);
-      document.getElementById("credentials")?.scrollIntoView();
+      const credentials = document.getElementById("credentials");
+      const index = panels.indexOf(credentials?.closest("[role=tabpanel]"));
+      if (index >= 0) selectTab(index, false, false);
+      credentials?.scrollIntoView();
     }
     tabs.forEach((tab, index) => {
       tab.addEventListener("click", () => selectTab(index));

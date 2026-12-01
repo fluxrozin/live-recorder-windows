@@ -810,7 +810,7 @@ class Web:
                          "value": saved_value, "effective": effective, "default": meta.lookup(defaults, key), "pending": saved_value != effective,
                          "choices": [(c, meta.CHOICE_LABELS.get(c, c)) for c in sorted(CHOICES.get(key, ()))],
                          "range": meta.range_of(key), "id": key.replace(".", "-")})
-        return {"revision": hashlib.sha256(raw).hexdigest(), "rows": rows, "toml_path": str(service.target.config)}
+        return {"revision": hashlib.sha256(raw).hexdigest(), "rows": rows}
 
     async def settings_page(self, request: Request):
         model = self.settings_model()
