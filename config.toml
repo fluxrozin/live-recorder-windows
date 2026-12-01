@@ -181,7 +181,7 @@ finalize_timeout_seconds = 120
 # TikTokLiveのコメント接続期限。整数1〜600秒。再起動。
 connect_timeout_seconds = 30
 # コメント再接続の待機の初期値と上限（倍々）。整数1〜3600秒、初期値<=上限。署名枠の予算待機を優先。再起動。
-retry_initial_delay_seconds = 5
+retry_initial_delay_seconds = 2
 retry_max_delay_seconds = 60
 
 [comments.collection]
