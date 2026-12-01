@@ -399,8 +399,20 @@ def test_system_monitor_quota_display(tmp_path):
         for path in ("/system", "/partials/system"):
             r = client.get(path)
             assert r.status_code == 200
-            assert "TikTok（持続 5 回/分 · バースト 3 秒 · 同一配信者 30 秒）" in r.text
-            assert "ツイキャス（持続 10 回/分 · バースト 1 秒 · 同一配信者 15 秒）" in r.text
+            assert '<span class="mon-service">TikTok</span>' in r.text
+            assert '<span class="mon-service">ツイキャス</span>' in r.text
+            assert "持続 5 回/分 · バースト 3 秒 · 同一配信者 30 秒" in r.text
+            assert "持続 10 回/分 · バースト 1 秒 · 同一配信者 15 秒" in r.text
+            assert "TikTok（持続" not in r.text
+            tiktok_at = r.text.index('<span class="mon-service">TikTok</span>')
+            twitcasting_at = r.text.index('<span class="mon-service">ツイキャス</span>')
+            assert tiktok_at < r.text.index("持続 5 回/分 · バースト 3 秒 · 同一配信者 30 秒") < twitcasting_at
+            held = 'aria-label="外部接続：保留中"'
+            assert r.text.rfind(held, 0, tiktok_at) != -1
+            assert tiktok_at < r.text.find(held, tiktok_at) < twitcasting_at
+            assert ">外部接続：保留中<" not in r.text
+            assert ">外部接続：有効<" not in r.text
+            assert "· 外部接続：" not in r.text
     finally:
         engine.dispose()
 
