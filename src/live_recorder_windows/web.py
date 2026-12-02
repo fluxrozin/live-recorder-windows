@@ -921,7 +921,7 @@ class Web:
             secrets=self.secret_states(ALL_LABELS),
         )
 
-    def _logs_model(self, request: Request) -> dict:
+    async def _logs_model(self, request: Request) -> dict:
         page, size = self._page_params(request)
         params = request.query_params
         level = (params.get("level") or "").upper()
@@ -932,8 +932,8 @@ class Web:
         date_from = self._date_param(params.get("date_from"))
         date_to = self._date_param(params.get("date_to"))
         from_utc, to_utc = self._date_range_utc(date_from, date_to)
-        entries, total, files, report = read_logs(
-            self.service.state_dir, level=level, query=q, source=source,
+        entries, total, files, report = await asyncio.to_thread(
+            read_logs, self.service.state_dir, level=level, query=q, source=source,
             date_from=date_from, date_to=date_to, date_from_utc=from_utc, date_to_utc=to_utc,
             page=page, size=size,
         )
@@ -945,10 +945,10 @@ class Web:
         }
 
     async def logs_page(self, request: Request):
-        return self.render("logs.html", **self.frame("list", "ログ"), **self._logs_model(request))
+        return self.render("logs.html", **self.frame("list", "ログ"), **(await self._logs_model(request)))
 
     async def partial_logs(self, request: Request):
-        return self.render("_logs_table.html", **self._logs_model(request))
+        return self.render("_logs_table.html", **(await self._logs_model(request)))
 
     def error_page(self, status: int, message: str):
         return self.render("error.html", status=status, **self.frame("dash", "エラー"), message=message, code=status)

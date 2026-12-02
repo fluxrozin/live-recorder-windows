@@ -94,6 +94,47 @@ def test_log_reader_keeps_lowercase_level_and_continuation(tmp_path):
     assert records[0]["summary"] == "operation failed"
 
 
+def test_log_reader_pages_through_current_and_rotated_files(tmp_path):
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / "app.log").write_text(
+        "".join(f"2026-11-28T18:00:00+0900 INFO [fixture] line {index}\n" for index in range(4001)),
+        encoding="utf-8",
+    )
+    (log_dir / "app.log.1").write_text(
+        "2026-11-28T17:00:00+0900 INFO [fixture] rotated line\n",
+        encoding="utf-8",
+    )
+    first, total, files, report = read_logs(tmp_path, page=1, size=50)
+    assert total == 4002
+    assert report["limited"] is False
+    assert files == ["app.log", "app.log.1"]
+    assert len(first) == 50
+    assert first[0]["message"] == "line 4000"
+    second, _, _, _ = read_logs(tmp_path, page=2, size=50)
+    assert second[0]["message"] == "line 3950"
+    last, _, _, _ = read_logs(tmp_path, page=81, size=50)
+    assert [item["message"] for item in last] == ["line 0", "rotated line"]
+    assert last[-1]["file"] == "app.log.1"
+    matched, matched_total, _, _ = read_logs(tmp_path, query="rotated", page=1, size=50)
+    assert matched_total == 1
+    assert matched[0]["file"] == "app.log.1"
+
+
+def test_log_reader_indexes_appended_lines(tmp_path):
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    path = log_dir / "app.log"
+    path.write_text("2026-11-28T18:00:00+0900 INFO [fixture] first\n", encoding="utf-8")
+    first, total, _, _ = read_logs(tmp_path, page=1, size=10)
+    assert total == 1 and first[0]["message"] == "first"
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write("2026-11-28T18:00:01+0900 INFO [fixture] second\n")
+    again, total, _, _ = read_logs(tmp_path, page=1, size=10)
+    assert total == 2
+    assert [item["message"] for item in again] == ["second", "first"]
+
+
 def test_int_settings_reject_truncated_floats():
     with pytest.raises(TypeError):
         coerce(1.5, "int", 1)

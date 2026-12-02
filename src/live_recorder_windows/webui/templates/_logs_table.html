@@ -1,14 +1,13 @@
 {% import "_ui.html" as ui %}
 {% set params = {"level": level, "q": q, "source": source, "date_from": date_from, "date_to": date_to, "page_size": size} %}
-<section class="panel panel-flush" aria-labelledby="logs-title">
-  <div class="panel-head"><h2 id="logs-title">アプリケーションログ（新しい順）</h2><span class="muted">全 {{ total|num }} 件（秘密情報は秘匿済み）</span></div>
+  <div class="panel-head"><h2 id="logs-title">アプリケーションログ</h2><span class="muted">全 {{ total|num }} 件</span></div>
+  {% if report.limited or report.unavailable or report.unparsed %}
   <div class="panel-body">
-    {% if report.oldest %}<p class="muted">確認できた記録の範囲：{{ report.oldest|dt }} 〜 {{ report.newest|dt }}</p>{% endif %}
-    {% if files %}<p class="muted">読取済み：{{ files|join("、") }}</p>{% endif %}
-    {% if report.limited %}<p class="notice notice-info">読取上限に達しました。表示範囲より古いログは検索結果に含まれません。</p>{% endif %}
+    {% if report.limited %}<p class="notice notice-info">読取中にログが切り替わりました。この結果には含まれない行があります。</p>{% endif %}
     {% if report.unavailable %}<p class="notice notice-info">一部のログを取得できませんでした（{{ report.unavailable|join("、") }}）。</p>{% endif %}
     {% if report.unparsed %}<p class="notice notice-info">日時と出力元を判定できない行があります。</p>{% endif %}
   </div>
+  {% endif %}
   {% if entries %}
   <div class="table-wrap" data-preserve-scroll="logs-table" tabindex="0" role="region" aria-label="表（横にスクロールできます）">
     <table class="table">
@@ -48,4 +47,3 @@
   {% else %}
   <div class="empty"><h2>確認できた範囲に条件と一致するログはありません</h2>{% if level or q or source or date_from or date_to %}<p><a href="/logs">条件を解除</a></p>{% endif %}</div>
   {% endif %}
-</section>

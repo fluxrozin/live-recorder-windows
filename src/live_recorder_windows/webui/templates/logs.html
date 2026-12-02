@@ -2,22 +2,24 @@
 {% import "_ui.html" as ui %}
 {% block content %}
 <div class="page-head"><h1>ログ</h1></div>
-<form class="filters" method="get" action="/logs" aria-label="ログの絞り込み">
-  <div class="field"><label for="lg-level">レベル</label>
-    <select class="select" id="lg-level" name="level">
-      <option value="">すべて</option>
-      {% for lv in levels %}<option value="{{ lv }}"{{ ' selected' if level == lv }}>{{ lv }}</option>{% endfor %}
-    </select></div>
-  <div class="field"><label for="lg-from">開始日</label>
-    <input class="input" id="lg-from" name="date_from" type="date" value="{{ date_from }}"></div>
-  <div class="field"><label for="lg-to">終了日</label>
-    <input class="input" id="lg-to" name="date_to" type="date" value="{{ date_to }}"></div>
-  <div class="field"><label for="lg-q">キーワード / セッションID</label>
-    <input class="input" id="lg-q" name="q" type="search" value="{{ q }}" placeholder="語句・IDで絞り込み"></div>
-  <div class="field"><label for="lg-source">出力元</label>
-    <input class="input" id="lg-source" name="source" type="search" value="{{ source }}"></div>
-  <button type="submit" class="btn">絞り込む</button>
-  {% if level or q or source or date_from or date_to %}<a class="btn" href="/logs">解除</a>{% endif %}
-</form>
-<div data-region="logs" data-src="/partials/logs?{{ qs({'level': level, 'q': q, 'source': source, 'date_from': date_from, 'date_to': date_to, 'page': page, 'page_size': size}) }}" data-on="sessions history system streamers speech dashboard *" data-periodic="true">{% include "_logs_table.html" %}</div>
+<section class="panel panel-flush logs-panel" aria-labelledby="logs-title">
+  <form class="filters" method="get" action="/logs" aria-label="ログの絞り込み">
+    <div class="field"><label for="lg-level">レベル</label>
+      <select class="select" id="lg-level" name="level">
+        <option value="">すべて</option>
+        {% for lv in levels %}<option value="{{ lv }}"{{ ' selected' if level == lv }}>{{ lv }}</option>{% endfor %}
+      </select></div>
+    <div class="field"><label for="lg-from">開始日</label>
+      <input class="input" id="lg-from" name="date_from" type="date" value="{{ date_from }}"></div>
+    <div class="field"><label for="lg-to">終了日</label>
+      <input class="input" id="lg-to" name="date_to" type="date" value="{{ date_to }}"></div>
+    <div class="field"><label for="lg-q">キーワード / セッションID</label>
+      <input class="input" id="lg-q" name="q" type="search" value="{{ q }}" placeholder="語句・IDで絞り込み"></div>
+    <div class="field"><label for="lg-source">出力元</label>
+      <input class="input" id="lg-source" name="source" type="search" value="{{ source }}"></div>
+    <button type="submit" class="btn">絞り込む</button>
+    {% if level or q or source or date_from or date_to %}<a class="btn" href="/logs">解除</a>{% endif %}
+  </form>
+  <div data-region="logs" data-src="/partials/logs?{{ qs({'level': level, 'q': q, 'source': source, 'date_from': date_from, 'date_to': date_to, 'page': page, 'page_size': size}) }}" data-on="sessions history system streamers speech dashboard *" data-periodic="true">{% include "_logs_table.html" %}</div>
+</section>
 {% endblock %}
