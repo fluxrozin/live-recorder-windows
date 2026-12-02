@@ -12,7 +12,11 @@
 
 有効な製品デザインは引き続きC2。以下は進行中の再設計の記録で、採用ではない。
 
-- 現在地：AWAITING_TYPE（再開点：利用者がタイプID A〜E を回答したら、そのタイプで第2段階の新規5案 `X-1`〜`X-5` を `ui/compare-redesign/stage2/` に作る）
+- 現在地：AWAITING_DESIGN（再開点：利用者が A-1〜A-5 から個別案IDを1つ回答したら、その1案を採用として記録し、トークン→シェル→共通部品→代表3画面→残り4画面と下位ビューの順で製品へ実装する）
+- 第2段階の提示版：`stage2-v1 (2026-12-02)`。成果物：`ui/compare-redesign/stage2/index.html`（`stage2.css`・`compare2.js`・`../stage1/stage1.css`・`icons/`・`baseline/`、外部通信なし）。生成は `stage2/build.py`。案・画面・幅（1440／1024）・字幕表示（区間一覧／統合ビューワー）の切替、5案並列、BASELINE、部品見本（システム状態・ログ・共通部品）。
+- 第2段階の候補（タイプA）：A-1 Heritage Standard／A-2 Heritage Grouped／A-3 Heritage Compact／A-4 Heritage Inspector／A-5 Heritage Editorial。5画面（ダッシュボード・配信者一覧・設定・録画履歴・字幕）。字幕は同じ画面で区間一覧と統合ビューワーを切替。
+- 第2段階の確認状態：`check_stage2.py` で5案×5画面（字幕は2表示）×2幅の計60枚を撮影し、枠内・ページの横あふれ0、JS例外0、外部リクエスト0、壊れたアンカー0。画像を見て直したのは1440の全30枚と、1024のうち A-2 ダッシュボード・A-4 字幕ビューワー・A-5 ダッシュボード・5案並列・BASELINE。直した点：ロゴの参照切れ、字幕チップの欠け、操作ボタンのはみ出し、インスペクターのはみ出し、ビューワー表のヘッダーずれ（`.dense` 衝突）、選択行の高さ潰れ（`.sel` 衝突）、A-5 の行グリッドの詳細度負け、表セルの `display:block`、ページャのページ数。1024のその他の画面は計測のみで、画像は見ていない。
+- 第1段階の回答（2026-12-02）：利用者が**タイプA（Heritage Console — 既存UI継承型）**を選択（提示版 stage1-v1 に対する回答）。これはタイプの選択であり、個別案の採用ではない。理由の説明はなく、記録しない。
 - 第1段階の提示版：`stage1-v1 (2026-12-02)`。成果物：`ui/compare-redesign/stage1/index.html`（`stage1.css`・`compare.js`・`icons/`・`baseline/` を隣接参照、外部通信なし）。生成は `stage1/build.py`。
 - 第1段階の確認状態：視覚品質を確認済み。Edge（Playwright 1.65.2）で全10見本のダッシュボード・配信者一覧・設定・共通部品の各枠を撮影し、画像を見て直した。直した点：表内の名前の1文字折返し、バッジと数値の折返し、字幕チップの欠け、内訳の色クラスの衝突、A2の停止ボタンのはみ出し、E1の一覧のはみ出し、D2の保存バーの崩れ、各見本で欠けていた情報（監視対象・初期値・コメント件数等）。`check_compare.py` で、ページと各枠の横あふれ0、JS例外0、壊れたアンカー0、外部リクエスト0を確認した。比較候補への全適用WCAG検査は行っていない。
 - 第1段階の候補：A1 Classic Heritage／A2 Refined Heritage／B1 Precision Minimal／B2 Data Command／C1 Live Status Monitor／C2 Telemetry Console／D1 Neutral Studio／D2 Soft Studio／E1 Contextual Workspace／E2 Modular Control Center（設計意図・利点・欠点・実装負担は比較ページに記載）。
