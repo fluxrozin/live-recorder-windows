@@ -340,6 +340,12 @@ tr.reorder-target { outline: 2px dashed var(--lr-accent); outline-offset: -2px; 
   .hist-row { grid-template-columns: minmax(0, 1fr) 84px 92px; }
   .hist-row > .badges { grid-column: 1 / -1; padding-left: 42px; }
 }
+/* 稼働中セッション：画面幅でなく一覧幅で、数値3列を2段目へ回す（2列ダッシュボードの中間幅で名前列が細らないように）。
+   稼働中の行には頭文字アバターを置かない（UI§8.1.1）ので、2段目は左余白なしで名前に揃える。 */
+@container (max-width: 720px) {
+  .rich-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .rich-row .trio { grid-column: 1 / -1; grid-row: 2; justify-self: start; width: min(100%, var(--lr-trio-w)); padding-left: 0; }
+}
 @container (max-width: 380px) {
   .hist-row > .person { grid-column: 1 / -1; }
   .hist-row > :nth-child(2) { grid-column: 2; }
@@ -432,7 +438,7 @@ tr.reorder-target { outline: 2px dashed var(--lr-accent); outline-offset: -2px; 
   .metric:nth-child(3n+1) { border-left: 0; }
   .metric:nth-child(n+4) { border-top: 1px solid var(--lr-border); }
   .rich-row { grid-template-columns: minmax(0, 1fr) auto; }
-  .rich-row .trio { grid-column: 1 / -1; grid-row: 2; padding-left: 42px; justify-self: start; width: min(100%, var(--lr-trio-w)); }
+  .rich-row .trio { grid-column: 1 / -1; grid-row: 2; padding-left: 0; justify-self: start; width: min(100%, var(--lr-trio-w)); }
   .setting-row { grid-template-columns: minmax(0, 1fr) minmax(0, 280px); }
   .setting-row .when { grid-column: 1 / -1; flex-direction: row; flex-wrap: wrap; gap: 4px 16px; }
   .seg-row { grid-template-columns: minmax(0, 1fr) auto; }
