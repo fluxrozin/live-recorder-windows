@@ -351,6 +351,11 @@ tr.reorder-target { outline: 2px dashed var(--lr-accent); outline-offset: -2px; 
 .rec-row { display: grid; grid-template-columns: minmax(0, 1fr) var(--lr-trio-w) var(--lr-chips-w); gap: 8px 18px; align-items: center; padding: 12px var(--lr-row-pad-x); border-bottom: 1px solid var(--lr-border); }
 .rec-row:last-child { border-bottom: 0; }
 .rec-state { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; }
+/* 一覧幅で組み替える（画面幅1101px付近では1列表示でも名前列が約120pxまで細るため）。3値列は固定トラックのまま、状態・チップを2段目へ。 */
+@container (max-width: 920px) {
+  .rec-row { grid-template-columns: minmax(0, 1fr) var(--lr-trio-w); }
+  .rec-row .rec-state { grid-column: 1 / -1; padding-left: 42px; }
+}
 
 /* 字幕3種のチップ（固定幅の列の中で左揃え） */
 .chips { display: flex; flex-wrap: wrap; gap: 4px; }
@@ -428,8 +433,6 @@ tr.reorder-target { outline: 2px dashed var(--lr-accent); outline-offset: -2px; 
   .metric:nth-child(n+4) { border-top: 1px solid var(--lr-border); }
   .rich-row { grid-template-columns: minmax(0, 1fr) auto; }
   .rich-row .trio { grid-column: 1 / -1; grid-row: 2; padding-left: 42px; justify-self: start; width: min(100%, var(--lr-trio-w)); }
-  .rec-row { grid-template-columns: minmax(0, 1fr) var(--lr-trio-w); }
-  .rec-row .rec-state { grid-column: 1 / -1; padding-left: 42px; }
   .setting-row { grid-template-columns: minmax(0, 1fr) minmax(0, 280px); }
   .setting-row .when { grid-column: 1 / -1; flex-direction: row; flex-wrap: wrap; gap: 4px 16px; }
   .seg-row { grid-template-columns: minmax(0, 1fr) auto; }
