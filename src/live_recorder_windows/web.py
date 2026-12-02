@@ -34,7 +34,7 @@ from .database import broadcasts, comments, segments, sessions, streamers
 from .files import checked_local_path
 from .host_resources import sample_resources
 from .logs import LEVELS as LOG_LEVELS
-from .logs import read_logs
+from .logs import LOG_ORIGINS, read_logs
 from .monitor import max_patrol_interval_seconds
 from .recorder import METRICS_INTERVAL_MS, MODE_LABEL, REQUEST_ID, SERVICE_LABEL, Rejected
 from .secrets_env import ALL_LABELS, LABELS, SPEECH_LABELS, SecretEnvironmentLocked
@@ -929,17 +929,20 @@ class Web:
             raise Rejected(422, "ログレベルが不正です")
         q = (params.get("q") or "").strip()[:200]
         source = (params.get("source") or "").strip()[:100]
+        origin = (params.get("origin") or "").strip()
+        if origin not in ("", *[key for key, _label in LOG_ORIGINS]):
+            raise Rejected(422, "ログのソースが不正です")
         date_from = self._date_param(params.get("date_from"))
         date_to = self._date_param(params.get("date_to"))
         from_utc, to_utc = self._date_range_utc(date_from, date_to)
         entries, total, files, report = await asyncio.to_thread(
-            read_logs, self.service.state_dir, level=level, query=q, source=source,
+            read_logs, self.service.state_dir, level=level, query=q, source=source, origin=origin,
             date_from=date_from, date_to=date_to, date_from_utc=from_utc, date_to_utc=to_utc,
-            page=page, size=size,
+            page=page, size=size, data_dir=self.service.data_dir,
         )
         return {
             "entries": entries, "total": total, "files": files, "report": report,
-            "level": level, "q": q, "source": source,
+            "level": level, "q": q, "source": source, "origin": origin, "origins": LOG_ORIGINS,
             "date_from": date_from, "date_to": date_to, "levels": LOG_LEVELS,
             "page": page, "size": size, "pages": max(1, math.ceil(total / size)),
         }

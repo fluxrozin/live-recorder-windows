@@ -4,6 +4,11 @@
 <div class="page-head"><h1>ログ</h1></div>
 <section class="panel panel-flush logs-panel" aria-labelledby="logs-title">
   <form class="filters" method="get" action="/logs" aria-label="ログの絞り込み">
+    <div class="field"><label for="lg-origin">ソース</label>
+      <select class="select" id="lg-origin" name="origin">
+        <option value="">すべて</option>
+        {% for key, label in origins %}<option value="{{ key }}"{{ ' selected' if origin == key }}>{{ label }}</option>{% endfor %}
+      </select></div>
     <div class="field"><label for="lg-level">レベル</label>
       <select class="select" id="lg-level" name="level">
         <option value="">すべて</option>
@@ -16,10 +21,10 @@
     <div class="field"><label for="lg-q">キーワード / セッションID</label>
       <input class="input" id="lg-q" name="q" type="search" value="{{ q }}" placeholder="語句・IDで絞り込み"></div>
     <div class="field"><label for="lg-source">出力元</label>
-      <input class="input" id="lg-source" name="source" type="search" value="{{ source }}"></div>
+      <input class="input" id="lg-source" name="source" type="search" value="{{ source }}" placeholder="ロガー名"></div>
     <button type="submit" class="btn">絞り込む</button>
-    {% if level or q or source or date_from or date_to %}<a class="btn" href="/logs">解除</a>{% endif %}
+    {% if origin or level or q or source or date_from or date_to %}<a class="btn" href="/logs">解除</a>{% endif %}
   </form>
-  <div data-region="logs" data-src="/partials/logs?{{ qs({'level': level, 'q': q, 'source': source, 'date_from': date_from, 'date_to': date_to, 'page': page, 'page_size': size}) }}" data-on="sessions history system streamers speech dashboard *" data-periodic="true">{% include "_logs_table.html" %}</div>
+  <div data-region="logs" data-src="/partials/logs?{{ qs({'origin': origin, 'level': level, 'q': q, 'source': source, 'date_from': date_from, 'date_to': date_to, 'page': page, 'page_size': size}) }}" data-on="sessions history system streamers speech dashboard *" data-periodic="true">{% include "_logs_table.html" %}</div>
 </section>
 {% endblock %}

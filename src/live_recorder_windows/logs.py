@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import heapq
 import logging
 import re
+import sqlite3
 import sys
 import threading
 import traceback
@@ -19,6 +21,11 @@ LOG_LINE_RE = re.compile(
     r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[^\s]*)\s+(DEBUG|INFO|WARNING|ERROR|CRITICAL)\s+\[([^\]]+)\]\s*(.*)$",
     re.IGNORECASE,
 )
+TRAY_LINE_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[^\s]*)\s+\[([^\]]+)\]\s*(.*)$",
+)
+LOG_NAME_RE = re.compile(r"(?:app|tray)\.log(?:\.\d+)?$")
+STORED_REASON_LIMIT = 400
 AUTH_HEADER_RE = re.compile(r"(?i)(authorization\s*:\s*(?:bearer|basic)\s+)\S+")
 QUERY_SECRET_RE = re.compile(r"(?i)([?&](?:token|sig|signature|api[_-]?key|access[_-]?token|expires)=)[^&\s]+")
 SECRET_REDACT_RE = re.compile(
@@ -29,6 +36,13 @@ SECRET_REDACT_RE = re.compile(
 )
 DIAGNOSTIC_URL_RE = re.compile(r"(?:https?|wss?)://[^\s\"'<>]+", re.IGNORECASE)
 LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+LOG_ORIGINS = (
+    ("app", "アプリ"),
+    ("tray", "トレイ"),
+    ("session", "セッション"),
+    ("speech", "音声認識"),
+    ("srt", "コメント字幕"),
+)
 
 
 class _RedactFilter(logging.Filter):
@@ -96,6 +110,45 @@ def redact_diagnostic(text: str) -> str:
     return redact(masked)
 
 
+def stored_reason(text: str, limit: int = STORED_REASON_LIMIT) -> str:
+    """欠損・認識失敗へ残す文。改行は畳み、秘密とURLを伏せ、末尾を残す。"""
+    cleaned = redact_diagnostic(str(text).replace("\r", " ").replace("\n", " ")).strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[-limit:]
+
+
+def _tray_level(message: str) -> str:
+    """トレイ行にレベル列はない。失敗を示す語だけ WARNING にし、アプリの記録は読み替えない。"""
+    text = message.casefold()
+    if any(token in text for token in ("failed", "exhausted", "unavailable", "did not reach")):
+        return "WARNING"
+    return "INFO"
+
+
+def _header_fields(text: str) -> tuple[str, str, str, str] | None:
+    match = LOG_LINE_RE.match(text)
+    if match is not None:
+        timestamp, level, source, first = match.groups()
+        return timestamp, level.upper(), source, first
+    match = TRAY_LINE_RE.match(text)
+    if match is not None:
+        timestamp, source, first = match.groups()
+        return timestamp, _tray_level(first), source, first
+    return None
+
+
+def _file_order(name: str) -> int:
+    if name.startswith("app.log"):
+        family, rest = 0, name[len("app.log"):]
+    elif name.startswith("tray.log"):
+        family, rest = 1, name[len("tray.log"):]
+    else:
+        return 900
+    generation = int(rest[1:]) if rest.startswith(".") and rest[1:].isdigit() else 0
+    return family * 100 + generation
+
+
 class _FileIndex:
     """ログ1ファイルの行位置。本文は持たず、追記分だけ後から足す。"""
 
@@ -153,6 +206,7 @@ _LEVEL_CODE = {name: index for index, name in enumerate(LEVELS)}
 _INDEX_LOCK = threading.Lock()
 _INDEXES: OrderedDict[str, dict[str, _FileIndex]] = OrderedDict()
 _QUERY_CACHE: OrderedDict[str, tuple] = OrderedDict()
+_LEDGER_CACHE: OrderedDict[str, tuple] = OrderedDict()
 _INDEX_DIRS = 8
 
 
@@ -182,12 +236,12 @@ def _consume_complete_lines(index: _FileIndex, data: bytes, base: int) -> int:
             if not index.offsets:
                 index.unparsed = True
             continue
-        match = LOG_LINE_RE.match(text)
-        if match is None:
+        header = _header_fields(text)
+        if header is None:
             if not index.offsets:
                 index.unparsed = True
             continue
-        timestamp, record_level, record_source, _first = match.groups()
+        timestamp, record_level, record_source, _first = header
         try:
             record_time = datetime.fromisoformat(timestamp).astimezone(UTC)
             day = int(timestamp[0:4]) * 10000 + int(timestamp[5:7]) * 100 + int(timestamp[8:10])
@@ -301,11 +355,10 @@ def _entry_from_blob(blob: bytes, index: _FileIndex, position: int) -> dict | No
     lines = blob.decode("utf-8", "replace").splitlines()
     if not lines:
         return None
-    match = LOG_LINE_RE.match(lines[0])
-    if match is None:
+    header = _header_fields(lines[0])
+    if header is None:
         return None
-    timestamp, record_level, record_source, first_line = match.groups()
-    record_level = record_level.upper()
+    timestamp, record_level, record_source, first_line = header
     message = redact("\n".join([first_line, *lines[1:]]))
     try:
         record_time = datetime.fromisoformat(timestamp).astimezone(UTC)
@@ -409,32 +462,239 @@ def _remember_cache_key(log_dir: Path, files: list[_FileIndex], filters: tuple) 
     return (tuple((index.name, index.ino, index.size, index.mtime_ns) for index in files), filters)
 
 
+def _ledger_entry(
+    timestamp: str, level: str, source: str, message: str, label: str, position: str,
+    moment: datetime, unix: int, day: int, rank: int, seq: int,
+) -> dict:
+    return {
+        "timestamp": timestamp, "level": level, "source": source, "message": message,
+        "summary": message.split("\n", 1)[0], "file": label, "position": position,
+        "sort_time": moment, "unix": unix, "day": day, "rank": rank, "seq": seq,
+    }
+
+
+def _ledger_time(value: str | None) -> tuple[datetime, int, int, str] | None:
+    if not value:
+        return None
+    try:
+        moment = datetime.fromisoformat(value).astimezone(UTC)
+    except ValueError:
+        return None
+    return moment, int(moment.timestamp()), moment.year * 10000 + moment.month * 100 + moment.day, value
+
+
+def _read_ledger_rows(path: Path) -> list[dict]:
+    rows: list[dict] = []
+    uri = f"{path.resolve().as_uri()}?mode=ro"
+    with sqlite3.connect(uri, uri=True, timeout=1) as connection:
+        connection.row_factory = sqlite3.Row
+        for row in connection.execute(
+            "SELECT id, session_id, job_kind, gap_kind, reason, created_at FROM collection_gaps",
+        ):
+            parsed = _ledger_time(row["created_at"])
+            if parsed is None:
+                continue
+            moment, unix, day, raw = parsed
+            kind = {"recording": "録画", "comment": "コメント"}.get(row["job_kind"], row["job_kind"])
+            reason = row["reason"] or ""
+            level = "INFO" if reason in {"manual_stop", "worker_restart"} else "WARNING"
+            message = redact(f"{kind}の欠損（{row['gap_kind']}）: {reason} session={row['session_id']}")
+            rows.append(_ledger_entry(
+                raw, level, "session", message, "セッション", f"gap-{row['id']}",
+                moment, unix, day, 200, int(row["id"] or 0),
+            ))
+        for row in connection.execute(
+            """SELECT id, session_id, speech_state, speech_error, speech_updated_at, srt_error, srt_updated_at
+               FROM segments
+               WHERE (speech_error IS NOT NULL AND speech_error != '')
+                  OR (srt_error IS NOT NULL AND srt_error != '')""",
+        ):
+            if row["speech_error"]:
+                parsed = _ledger_time(row["speech_updated_at"])
+                if parsed is not None:
+                    moment, unix, day, raw = parsed
+                    state = row["speech_state"] or "failed"
+                    level = "ERROR" if state == "failed" else "WARNING"
+                    message = redact(
+                        f"音声認識（{state}）: {row['speech_error']} session={row['session_id']} segment={row['id']}",
+                    )
+                    rows.append(_ledger_entry(
+                        raw, level, "speech", message, "音声認識", f"speech-{row['id']}",
+                        moment, unix, day, 201, int(row["id"] or 0) if str(row["id"]).isdigit() else 0,
+                    ))
+            if row["srt_error"]:
+                parsed = _ledger_time(row["srt_updated_at"])
+                if parsed is not None:
+                    moment, unix, day, raw = parsed
+                    message = redact(
+                        f"コメント字幕: {row['srt_error']} session={row['session_id']} segment={row['id']}",
+                    )
+                    rows.append(_ledger_entry(
+                        raw, "WARNING", "srt", message, "コメント字幕", f"srt-{row['id']}",
+                        moment, unix, day, 202, int(row["id"] or 0) if str(row["id"]).isdigit() else 0,
+                    ))
+    return rows
+
+
+def _load_ledger(data_dir: Path | None) -> tuple[list[dict], str | None]:
+    if data_dir is None:
+        return [], None
+    try:
+        path = checked_local_path(data_dir / "live-recorder.sqlite3")
+    except (OSError, ValueError):
+        return [], "セッション記録"
+    if not path.is_file():
+        return [], None
+    try:
+        stamp = tuple(
+            (candidate.name, candidate.stat().st_size, candidate.stat().st_mtime_ns)
+            if candidate.is_file() else (candidate.name, 0, 0)
+            for candidate in (path, Path(str(path) + "-wal"), Path(str(path) + "-shm"))
+        )
+    except OSError:
+        return [], "セッション記録"
+    key = str(path)
+    with _INDEX_LOCK:
+        cached = _LEDGER_CACHE.get(key)
+        if cached is not None and cached[0] == stamp:
+            _LEDGER_CACHE.move_to_end(key)
+            return cached[1], None
+    try:
+        rows = _read_ledger_rows(path)
+    except sqlite3.Error:
+        return [], "セッション記録"
+    rows.sort(key=lambda item: (-item["unix"], item["rank"], -item["seq"]))
+    with _INDEX_LOCK:
+        _LEDGER_CACHE[key] = (stamp, rows)
+        _LEDGER_CACHE.move_to_end(key)
+        while len(_LEDGER_CACHE) > _INDEX_DIRS:
+            _LEDGER_CACHE.popitem(last=False)
+    return rows, None
+
+
+def _file_key(index: _FileIndex, record: int) -> tuple[int, int, int]:
+    return (-index.times[record], _file_order(index.name), -index.offsets[record])
+
+
+def _ledger_key(entry: dict) -> tuple[int, int, int]:
+    return (-entry["unix"], entry["rank"], -entry["seq"])
+
+
+def _previous_match(index: _FileIndex, before: int, predicate) -> int | None:
+    record = before - 1
+    while record >= 0:
+        if predicate(index, record):
+            return record
+        record -= 1
+    return None
+
+
+def _select_merged(indexes: list[_FileIndex], ledger: list[dict], file_pred, ledger_pred, window_from: int, window_to: int):
+    heap: list[tuple[tuple[int, int, int], int]] = []
+    heads: list[list] = []
+    for index in indexes:
+        record = _previous_match(index, len(index.offsets), file_pred)
+        if record is None:
+            continue
+        slot = len(heads)
+        heads.append([index, record])
+        heapq.heappush(heap, (_file_key(index, record), slot))
+    ledger_at = 0
+    while ledger_at < len(ledger) and not ledger_pred(ledger[ledger_at]):
+        ledger_at += 1
+    if ledger_at < len(ledger):
+        heapq.heappush(heap, (_ledger_key(ledger[ledger_at]), -1))
+    chosen: list[tuple] = []
+    matched = 0
+    while heap:
+        _key, slot = heapq.heappop(heap)
+        if slot >= 0:
+            index, record = heads[slot]
+            if window_from <= matched < window_to:
+                chosen.append(("f", index, record))
+            nxt = _previous_match(index, record, file_pred)
+            if nxt is not None:
+                heads[slot][1] = nxt
+                heapq.heappush(heap, (_file_key(index, nxt), slot))
+        else:
+            if window_from <= matched < window_to:
+                chosen.append(("l", ledger[ledger_at]))
+            ledger_at += 1
+            while ledger_at < len(ledger) and not ledger_pred(ledger[ledger_at]):
+                ledger_at += 1
+            if ledger_at < len(ledger):
+                heapq.heappush(heap, (_ledger_key(ledger[ledger_at]), -1))
+        matched += 1
+    return chosen, matched
+
+
+def _load_mapped(pairs: list[tuple[_FileIndex, int]]) -> dict[tuple[str, int], dict]:
+    found: dict[tuple[str, int], dict] = {}
+    grouped: dict[str, list[tuple[_FileIndex, int]]] = {}
+    for index, record in pairs:
+        grouped.setdefault(index.name, []).append((index, record))
+    for slots in grouped.values():
+        index = slots[0][0]
+        try:
+            with index.path.open("rb") as stream:
+                for _index, record in sorted(slots, key=lambda item: index.offsets[item[1]]):
+                    start, end = _span(index, record)
+                    stream.seek(start)
+                    entry = _entry_from_blob(stream.read(max(0, end - start)), index, start)
+                    if entry is not None:
+                        found[(index.name, record)] = entry
+        except OSError:
+            continue
+    return found
+
+
+def _page_entries(chosen: list[tuple]) -> list[dict]:
+    mapped = _load_mapped([(item[1], item[2]) for item in chosen if item[0] == "f"])
+    page: list[dict] = []
+    for item in chosen:
+        if item[0] == "f":
+            entry = mapped.get((item[1].name, item[2]))
+            if entry is not None:
+                page.append(entry)
+        else:
+            page.append(item[1])
+    return page
+
+
+def _file_origin(name: str) -> str:
+    return "tray" if name.startswith("tray.log") else "app"
+
+
 def read_logs(
-    state_dir: Path, *, level: str = "", query: str = "", source: str = "",
+    state_dir: Path, *, level: str = "", query: str = "", source: str = "", origin: str = "",
     date_from: str = "", date_to: str = "", date_from_utc: str | None = None,
     date_to_utc: str | None = None, page: int = 1, size: int = 50,
+    data_dir: Path | None = None,
 ) -> tuple[list[dict], int, list[str], dict]:
-    """現行とローテーション済みの app.log を新しい順に返し、該当ページだけ本文を読む。"""
+    """app.log と tray.log の世代、およびセッション側の失敗記録を時刻の新しい順に返す。"""
     log_dir = checked_local_path(state_dir / "logs")
     paths: list[Path] = []
     unavailable: list[str] = []
     report: dict = {"limited": False, "unavailable": unavailable, "oldest": "", "newest": ""}
     try:
         paths = sorted(
-            (item for item in log_dir.iterdir() if re.fullmatch(r"app\.log(?:\.\d+)?", item.name)),
-            key=lambda item: int(item.suffix[1:]) if item.suffix[1:].isdigit() else 0,
+            (item for item in log_dir.iterdir() if LOG_NAME_RE.fullmatch(item.name)),
+            key=lambda item: _file_order(item.name),
         )
     except FileNotFoundError:
-        return [], 0, [], report
+        paths = []
     except OSError:
         unavailable.append("ログフォルダー")
-        return [], 0, [], report
 
-    indexed, limited, missing, processed = _indexes_for(log_dir, paths)
+    indexed, limited, missing, processed = _indexes_for(log_dir, paths) if paths else ([], False, [], [])
     unavailable.extend(missing)
     report["limited"] = limited
     if any(index.unparsed for index in indexed):
         report["unparsed"] = True
+    ledger, ledger_error = _load_ledger(data_dir)
+    if ledger_error:
+        unavailable.append(ledger_error)
+    ledger_stamp = (len(ledger), ledger[0]["position"] if ledger else "", ledger[-1]["position"] if ledger else "")
     oldest = newest = None
     for index in indexed:
         if not index.oldest_ts:
@@ -443,11 +703,16 @@ def read_logs(
             oldest = (index.oldest_unix, index.oldest_ts)
         if newest is None or index.newest_unix > newest[0]:
             newest = (index.newest_unix, index.newest_ts)
+    for entry in ledger:
+        if oldest is None or entry["unix"] < oldest[0]:
+            oldest = (entry["unix"], entry["timestamp"])
+        if newest is None or entry["unix"] > newest[0]:
+            newest = (entry["unix"], entry["timestamp"])
     if oldest is not None:
         report["oldest"] = oldest[1]
     if newest is not None:
         report["newest"] = newest[1]
-    if not indexed:
+    if not indexed and not ledger:
         return [], 0, processed, report
 
     page = max(1, page)
@@ -457,6 +722,7 @@ def read_logs(
     level = level.upper()
     needle = query.strip().casefold()
     source_needle = source.strip().casefold()
+    origin = origin.strip()
     from_dt = datetime.fromisoformat(date_from_utc) if date_from_utc else None
     to_dt = datetime.fromisoformat(date_to_utc) if date_to_utc else None
     from_unix = int(from_dt.timestamp()) if from_dt is not None else None
@@ -464,42 +730,63 @@ def read_logs(
     from_day = int(date_from.replace("-", "")) if date_from and from_dt is None else 0
     to_day = int(date_to.replace("-", "")) if date_to and to_dt is None else 0
 
+    def in_time(unix: int, day: int) -> bool:
+        if from_unix is not None and unix < from_unix:
+            return False
+        if to_unix is not None and unix >= to_unix:
+            return False
+        if from_day and day < from_day:
+            return False
+        if to_day and day > to_day:
+            return False
+        return True
+
     def matches(index: _FileIndex, record: int) -> bool:
         if not index.valid[record]:
             return False
         if level and LEVELS[index.levels[record]] != level:
             return False
+        if origin and _file_origin(index.name) != origin:
+            return False
         if source_needle and source_needle not in index.sources[record].casefold():
             return False
-        unix = index.times[record]
-        if from_unix is not None and unix < from_unix:
+        return in_time(index.times[record], index.days[record])
+
+    def ledger_matches(entry: dict) -> bool:
+        if level and entry["level"] != level:
             return False
-        if to_unix is not None and unix >= to_unix:
+        if origin and entry["source"] != origin:
             return False
-        if from_day and index.days[record] < from_day:
+        if source_needle and source_needle not in entry["source"].casefold():
             return False
-        if to_day and index.days[record] > to_day:
+        if not in_time(entry["unix"], entry["day"]):
             return False
+        if needle:
+            searchable = f"{entry['timestamp']} {entry['level']} {entry['source']} {entry['message']}"
+            if needle not in searchable.casefold():
+                return False
         return True
 
-    plain = (
-        not level and not needle and not source_needle and from_unix is None and to_unix is None
-        and not from_day and not to_day and all(index.invalid_count == 0 for index in indexed)
-    )
     if needle:
         hits = _query_hits(
             log_dir, indexed, matches, needle,
-            _remember_cache_key(log_dir, indexed, (level, needle, source_needle, from_unix, to_unix, from_day, to_day)),
+            _remember_cache_key(
+                log_dir, indexed,
+                (level, needle, source_needle, origin, from_unix, to_unix, from_day, to_day, ledger_stamp),
+            ),
         )
         by_name = {index.name: index for index in indexed}
-        chosen = []
-        for name, record in hits[window_from:window_to]:
+        merged: list[tuple[tuple[int, int, int], tuple]] = []
+        for name, record in hits:
             index = by_name.get(name)
             if index is not None and record < len(index.offsets):
-                chosen.append((index, record))
-        total = len(hits)
-    elif plain:
-        chosen, total = _slice_plain(indexed, window_from, window_to)
+                merged.append((_file_key(index, record), ("f", index, record)))
+        for entry in ledger:
+            if ledger_matches(entry):
+                merged.append((_ledger_key(entry), ("l", entry)))
+        merged.sort(key=lambda item: item[0])
+        chosen = [item[1] for item in merged[window_from:window_to]]
+        total = len(merged)
     else:
-        chosen, total = _slice_filtered(indexed, matches, window_from, window_to)
-    return _load_entries(chosen), total, processed, report
+        chosen, total = _select_merged(indexed, ledger, matches, ledger_matches, window_from, window_to)
+    return _page_entries(chosen), total, processed, report

@@ -19,7 +19,15 @@ import sqlalchemy as sa
 
 from .comment_srt import SegmentClock, _timecode, assign_comments, place_comments, render_assigned
 from .database import broadcasts, comments, segments, sessions
-from .files import checked_local_path, file_identity, remove_owned, replace_owned, session_work_lock, volume_mounted, write_new
+from .files import (
+    checked_local_path,
+    file_identity,
+    remove_owned,
+    replace_owned,
+    session_work_lock,
+    volume_mounted,
+    write_new,
+)
 from .gpu_idle import (
     IDLE_SUSTAIN_SECONDS,
     OBSERVATION_STALE_SECONDS,
@@ -29,6 +37,7 @@ from .gpu_idle import (
     occupancy_reason,
     query_cuda_occupancy,
 )
+from .logs import stored_reason
 from .maintenance import archive_delete_phase
 from .media import Job, MediaInterrupted, MediaTools, child_environment, format_write_delta, media_write_delta_ms
 from .media_ops import publish_initial_subtitle, reconcile_subtitle_replacements, reserve_subtitle_replacement
@@ -660,7 +669,7 @@ class SubtitlePipeline:
             if row.speech_state == "pending" and row.speech_error == reason:
                 return
             connection.execute(segments.update().where(segments.c.id == seg_id).values(
-                speech_state="pending", speech_error=reason[:200], speech_updated_at=now_iso,
+                speech_state="pending", speech_error=stored_reason(reason), speech_updated_at=now_iso,
             ))
         logger.info("speech waiting for idle gpu seg_id=%s reason=%s", seg_id, reason)
 
@@ -673,7 +682,7 @@ class SubtitlePipeline:
             if row is None or row.speech_state not in (None, "pending"):
                 return False
             connection.execute(segments.update().where(segments.c.id == seg_id).values(
-                speech_state="blocked", speech_error=reason[:200], speech_updated_at=now_iso,
+                speech_state="blocked", speech_error=stored_reason(reason), speech_updated_at=now_iso,
             ))
         return True
 
@@ -743,7 +752,7 @@ class SubtitlePipeline:
                     tools, video_path, model_name, language, device, seg_id,
                 )
         except Exception as exc:
-            status, cues, reason = "failed", [], str(exc)[:200]
+            status, cues, reason = "failed", [], stored_reason(str(exc))
 
         with self._session_lock(seg.session_id):
             with self.engine.connect() as connection:
@@ -764,7 +773,7 @@ class SubtitlePipeline:
                 # 停止要求による中断は最後の正常版を保持し、次回起動時に再開可能な pending へ戻す
                 with self.engine.begin() as connection:
                     connection.execute(segments.update().where(segments.c.id == seg_id).values(
-                        speech_state="pending", speech_error=reason[:200], speech_duration_ms=elapsed_ms,
+                        speech_state="pending", speech_error=stored_reason(reason), speech_duration_ms=elapsed_ms,
                         speech_updated_at=now_iso,
                     ))
                 return {"segment_id": seg_id, "speech_state": "interrupted", "error": reason}
@@ -772,7 +781,7 @@ class SubtitlePipeline:
                 # 失敗・blocked時は最後の正常版を保持する（要求§7.9・§7.10）
                 with self.engine.begin() as connection:
                     connection.execute(segments.update().where(segments.c.id == seg_id).values(
-                        speech_state=status, speech_error=reason[:200], speech_duration_ms=elapsed_ms,
+                        speech_state=status, speech_error=stored_reason(reason), speech_duration_ms=elapsed_ms,
                         speech_updated_at=now_iso,
                     ))
                 return {"segment_id": seg_id, "speech_state": status, "error": reason}
@@ -790,7 +799,7 @@ class SubtitlePipeline:
             if plan == "keep":
                 with self.engine.begin() as connection:
                     connection.execute(segments.update().where(segments.c.id == seg_id).values(
-                        speech_state="failed", speech_error=hold_reason[:200], speech_duration_ms=elapsed_ms,
+                        speech_state="failed", speech_error=stored_reason(hold_reason), speech_duration_ms=elapsed_ms,
                         speech_updated_at=now_iso,
                     ))
                 return {"segment_id": seg_id, "speech_state": "failed", "error": hold_reason}
@@ -918,9 +927,11 @@ class SubtitlePipeline:
             out = out_file.read_bytes() if out_file.is_file() else b""
             err = err_file.read_bytes() if err_file.is_file() else b""
             if proc.returncode == 3:
-                return "blocked", [], err.decode("utf-8", errors="replace").strip() or "音声推論環境が利用できません"
+                return "blocked", [], stored_reason(err.decode("utf-8", errors="replace").strip() or "音声推論環境が利用できません")
             if proc.returncode != 0:
-                return "failed", [], err.decode("utf-8", errors="replace").strip() or f"音声認識エラー（終了コード {proc.returncode}）"
+                return "failed", [], stored_reason(
+                    err.decode("utf-8", errors="replace").strip() or f"音声認識エラー（終了コード {proc.returncode}）",
+                )
             payload = json.loads(out.decode("utf-8"))
             if not isinstance(payload, dict) or not isinstance(payload.get("cues"), list):
                 return "failed", [], "音声認識の応答にcueがありません"

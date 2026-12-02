@@ -1,6 +1,6 @@
 {% import "_ui.html" as ui %}
-{% set params = {"level": level, "q": q, "source": source, "date_from": date_from, "date_to": date_to, "page_size": size} %}
-  <div class="panel-head"><h2 id="logs-title">アプリケーションログ</h2><span class="muted">全 {{ total|num }} 件</span></div>
+{% set params = {"origin": origin, "level": level, "q": q, "source": source, "date_from": date_from, "date_to": date_to, "page_size": size} %}
+  <div class="panel-head"><h2 id="logs-title">ログ</h2><span class="muted">全 {{ total|num }} 件</span></div>
   {% if report.limited or report.unavailable or report.unparsed %}
   <div class="panel-body">
     {% if report.limited %}<p class="notice notice-info">読取中にログが切り替わりました。この結果には含まれない行があります。</p>{% endif %}
@@ -11,7 +11,7 @@
   {% if entries %}
   <div class="table-wrap" data-preserve-scroll="logs-table" tabindex="0" role="region" aria-label="表（横にスクロールできます）">
     <table class="table">
-      <caption class="sr-only">アプリケーションログ一覧</caption>
+      <caption class="sr-only">ログ一覧</caption>
       <thead><tr><th scope="col">時刻</th><th scope="col">レベル</th><th scope="col">出力元</th><th scope="col">メッセージ</th></tr></thead>
       <tbody>
         {% for e in entries %}
@@ -45,5 +45,5 @@
   {% elif not report.oldest and not report.limited %}
   <div class="empty"><h2>表示できるログがありません</h2></div>
   {% else %}
-  <div class="empty"><h2>確認できた範囲に条件と一致するログはありません</h2>{% if level or q or source or date_from or date_to %}<p><a href="/logs">条件を解除</a></p>{% endif %}</div>
+  <div class="empty"><h2>確認できた範囲に条件と一致するログはありません</h2>{% if origin or level or q or source or date_from or date_to %}<p><a href="/logs">条件を解除</a></p>{% endif %}</div>
   {% endif %}

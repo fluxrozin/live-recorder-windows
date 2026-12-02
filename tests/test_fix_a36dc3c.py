@@ -135,6 +135,73 @@ def test_log_reader_indexes_appended_lines(tmp_path):
     assert [item["message"] for item in again] == ["second", "first"]
 
 
+def test_log_reader_merges_tray_and_session_records(tmp_path):
+    import sqlite3
+
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / "app.log").write_text(
+        "2026-11-28T18:00:00+0900 INFO [fixture] app line\n",
+        encoding="utf-8",
+    )
+    (log_dir / "tray.log").write_text(
+        "2026-11-28T18:30:00+0900 [tray] stop failed code=1\n",
+        encoding="utf-8",
+    )
+    data = tmp_path / "data"
+    data.mkdir()
+    database = data / "live-recorder.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "CREATE TABLE collection_gaps (id INTEGER, session_id TEXT, job_kind TEXT, gap_kind TEXT, "
+            "reason TEXT, created_at TEXT, started_at TEXT, ended_at TEXT)",
+        )
+        connection.execute(
+            "CREATE TABLE segments (id TEXT, session_id TEXT, speech_state TEXT, speech_error TEXT, "
+            "speech_updated_at TEXT, srt_error TEXT, srt_updated_at TEXT)",
+        )
+        connection.execute(
+            "INSERT INTO collection_gaps VALUES (1, 'sess-1', 'recording', 'confirmed', "
+            "'empty_recording_attempt:startup_timeout:503 Server Error', '2026-11-28T19:00:00+09:00', NULL, NULL)",
+        )
+        connection.execute(
+            "INSERT INTO segments VALUES ('seg-1', 'sess-1', 'failed', 'model load failed', "
+            "'2026-11-28T19:10:00+09:00', NULL, NULL)",
+        )
+    records, total, files, _ = read_logs(tmp_path, page=1, size=10, data_dir=data)
+    assert total == 4
+    assert files == ["app.log", "tray.log"]
+    assert [item["source"] for item in records] == ["speech", "session", "tray", "fixture"]
+    assert records[2]["level"] == "WARNING"
+    assert "503 Server Error" in records[1]["message"]
+    assert "sess-1" in records[1]["message"]
+    matched, matched_total, _, _ = read_logs(tmp_path, query="sess-1", data_dir=data)
+    assert matched_total == 2
+    assert {item["source"] for item in matched} == {"session", "speech"}
+    tray_only, tray_total, _, _ = read_logs(tmp_path, origin="tray", data_dir=data)
+    assert tray_total == 1 and tray_only[0]["source"] == "tray"
+    app_only, app_total, _, _ = read_logs(tmp_path, origin="app", data_dir=data)
+    assert app_total == 1 and app_only[0]["message"] == "app line"
+    session_only, session_total, _, _ = read_logs(tmp_path, origin="session", data_dir=data)
+    assert session_total == 1 and "503 Server Error" in session_only[0]["message"]
+
+
+def test_streamlink_summary_keeps_distinct_lines_without_secrets():
+    from live_recorder_windows.media import _summarize_stderr
+
+    offline = _summarize_stderr(b"PluginError: room is offline")
+    playable = _summarize_stderr(b"PluginError: no playable streams found")
+    assert offline != playable
+    assert "offline" in offline and "no playable streams" in playable
+    assert _summarize_stderr(b"Unable to open URL") == "streamlink_open_failed"
+    assert "unlabelled-secret" not in _summarize_stderr(b"Error: unlabelled-secret")
+    leaked = _summarize_stderr(
+        b"403 Client Error: Forbidden for url: https://cdn.example/live.flv?sign=secret123 token=abc",
+    )
+    assert "403 Client Error" in leaked
+    assert "secret123" not in leaked and "https://" not in leaked and "token=abc" not in leaked
+
+
 def test_int_settings_reject_truncated_floats():
     with pytest.raises(TypeError):
         coerce(1.5, "int", 1)

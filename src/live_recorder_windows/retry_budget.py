@@ -9,6 +9,7 @@ from uuid import uuid4
 import sqlalchemy as sa
 
 from .database import broadcasts, collection_gaps, retry_budgets
+from .logs import stored_reason
 
 
 def budget_owner_key(mode: str, broadcast_id: int, session_id: str, job_kind: str) -> str:
@@ -145,7 +146,7 @@ def record_gap(
     with engine.begin() as connection:
         connection.execute(collection_gaps.insert().values(
             session_id=session_id, job_kind=job_kind, gap_kind=gap_kind,
-            started_at=started_at, ended_at=ended_at, reason=reason[:200], created_at=now,
+            started_at=started_at, ended_at=ended_at, reason=stored_reason(reason), created_at=now,
         ))
 
 

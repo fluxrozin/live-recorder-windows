@@ -147,11 +147,16 @@ class MediaTools:
         parameters = [] if codec != "hevc" else ["-tag:v", "hvc1"]
         streams = ["-map", "0:v:0", "-map", "0:a:0?"]
         seek = ["-ss", str(trim)] if trim else []
-        subprocess.run([
-            str(self.ffmpeg), "-hide_banner", "-loglevel", log_level, "-nostdin", "-y" if reserved_output else "-n",
-            "-protocol_whitelist", "file,pipe", *seek, "-i", str(source), *streams,
-            "-c", "copy", *parameters, "-movflags", "+faststart", "-f", "mp4", str(destination),
-        ], capture_output=True, check=True, timeout=max(0.001, end - time.monotonic()))
+        try:
+            subprocess.run([
+                str(self.ffmpeg), "-hide_banner", "-loglevel", log_level, "-nostdin", "-y" if reserved_output else "-n",
+                "-protocol_whitelist", "file,pipe", *seek, "-i", str(source), *streams,
+                "-c", "copy", *parameters, "-movflags", "+faststart", "-f", "mp4", str(destination),
+            ], capture_output=True, check=True, timeout=max(0.001, end - time.monotonic()))
+        except subprocess.CalledProcessError as exc:
+            detail = _summarize_stderr(exc.stderr or b"") or f"exit {exc.returncode}"
+            logger.warning("ffmpeg remux failed exit=%s detail=%s", exc.returncode, detail)
+            raise RuntimeError(f"ffmpeg確定に失敗しました ({detail})") from exc
         final_codec, file_format, duration = self.probe(destination, max(0.001, end - time.monotonic()))
         if codec != final_codec or "mp4" not in file_format.split(",") or not duration:
             raise ValueError("確定候補のMP4を検証できません")
@@ -227,9 +232,8 @@ class MediaTools:
                     else:
                         time.sleep(0.1)
                 if proc.returncode != 0:
-                    err_fp.seek(0)
-                    detail = err_fp.read()[-500:].decode("utf-8", errors="replace").strip().replace("\n", " ")
-                    raise RuntimeError(detail[:200] or f"ffmpeg が終了コード {proc.returncode} で失敗しました")
+                    detail = _summarize_stderr(_stderr_tail(err_fp)) or f"ffmpeg が終了コード {proc.returncode} で失敗しました"
+                    raise RuntimeError(detail)
             finally:
                 if job.handle:
                     job.close()
@@ -317,23 +321,55 @@ def child_environment() -> dict[str, str]:
     return {key: value for key, value in os.environ.items() if key.upper() in allowed}
 
 
+_STDERR_MARKERS = (
+    ("no allowed streamlink quality", "streamlink_quality_unavailable"),
+    ("no plugin can handle", "streamlink_plugin_unavailable"),
+    ("certificate verify failed", "tls_certificate_error"),
+    ("timed out", "streamlink_timeout"),
+    ("unable to open url", "streamlink_open_failed"),
+)
+_SECRET_WORD_RE = re.compile(
+    r"(?i)[\w.+/=-]{0,80}(?:secret|token|password|cookie|authorization|api[_-]?key)[\w.+/=-]*",
+)
+
+
+def _stderr_tail(handle, limit: int = 16384) -> bytes:
+    """子プロセス出力の末尾だけ読む。先頭に出る接続ログより、最後の失敗文を残す。"""
+    handle.seek(0, os.SEEK_END)
+    size = handle.tell()
+    handle.seek(max(0, size - limit))
+    return handle.read(limit)
+
+
 def _summarize_stderr(raw: bytes) -> str:
-    # The child may echo URLs, headers, and values whose format we do not control.
+    # 生のURLと認証情報は残さない。判別できる失敗文は、伏せたうえで残す。
+    from .logs import redact_diagnostic
+
     text = raw.decode("utf-8", errors="replace")
+    lowered = text.lower()
+    prefix = ""
     statuses = re.findall(r"\b([45]\d\d)\s+((?:Client|Server) Error)\b", text, flags=re.IGNORECASE)
     if statuses:
         code, kind = statuses[-1]
-        return f"{code} {kind.title()}"
-    for marker, summary in (
-        ("no allowed streamlink quality", "streamlink_quality_unavailable"),
-        ("no plugin can handle", "streamlink_plugin_unavailable"),
-        ("certificate verify failed", "tls_certificate_error"),
-        ("timed out", "streamlink_timeout"),
-        ("unable to open url", "streamlink_open_failed"),
-    ):
-        if marker in text.lower():
-            return summary
-    return "unclassified_streamlink_stderr" if text.strip() else ""
+        prefix = f"{code} {kind.title()}"
+    else:
+        for marker, summary in _STDERR_MARKERS:
+            if marker in lowered:
+                prefix = summary
+                break
+    masked = _SECRET_WORD_RE.sub("[REDACTED]", redact_diagnostic(text))
+    lines = [line.strip() for line in masked.splitlines() if line.strip()]
+    detail = lines[-1][:240] if lines else ""
+    if not prefix:
+        return detail or ("unclassified_streamlink_stderr" if text.strip() else "")
+    if not detail:
+        return prefix
+    for marker, summary in _STDERR_MARKERS:
+        if summary == prefix and detail.casefold().strip(" .:") == marker:
+            return prefix
+    if prefix.casefold() in detail.casefold() and len(detail) <= len(prefix) + 24:
+        return prefix
+    return f"{prefix}: {detail}"[:240]
 
 
 def capture_stream(
@@ -402,8 +438,7 @@ def capture_stream(
                         check_capacity(size)
                     return_code = process.poll()
                     if return_code and first is None and not is_external:
-                        diagnostics.seek(0)
-                        summary = _summarize_stderr(diagnostics.read(8192))
+                        summary = _summarize_stderr(_stderr_tail(diagnostics))
                         raise RuntimeError(f"Streamlink failed (exit {return_code}, {summary or 'no_stderr'})")
                     if return_code is not None or stop.is_set() or now >= end:
                         return first, last_write
@@ -420,8 +455,7 @@ def capture_stream(
                     process.wait(timeout=5)
                 if return_code is None:
                     return_code = process.poll()
-                diagnostics.seek(0)
-                stderr_summary = _summarize_stderr(diagnostics.read(8192))
+                stderr_summary = _summarize_stderr(_stderr_tail(diagnostics))
                 if diagnostics_out is not None:
                     diagnostics_out.update({
                         "return_code": return_code,

@@ -739,7 +739,7 @@ def run_capture(
                     last_attempt_detail = (summary or ":".join(details))[:160]
                 record_gap(engine, session_id=identifier, job_kind="recording",
                            gap_kind="tail_candidate" if valid_count > 0 else "confirmed",
-                           reason=gap_reason[:200], started_at=wall_start, ended_at=wall_end)
+                           reason=gap_reason, started_at=wall_start, ended_at=wall_end)
             if stop.is_set():
                 loop_end = "stopped"
                 break
