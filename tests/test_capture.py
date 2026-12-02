@@ -136,6 +136,7 @@ def test_streamlink_loopback_to_mp4_and_comment_srt(tmp_path, local_file_server)
             threading.Event(),
         )
         assert destination is not None
+        assert destination.name.startswith("loopback_") and destination.name.endswith("_fixture_短時間_seg001.mp4")
         assert destination.suffix == ".mp4"
         assert tools.probe(destination, 5)[2] == 2000
         assert "ローカルのコメント" in destination.with_name(destination.stem + "_comment.srt").read_text(encoding="utf-8")

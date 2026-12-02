@@ -1138,7 +1138,11 @@ def test_rv2_07_rv2_08_rv2_09_monitor_recorder_naming_and_recovery(tmp_path):
     fn1 = media_filename("tiktok", "alice", datetime(2026, 11, 27, 1, 2, 3, tzinfo=UTC), nfd_title, segment_no=1)
     assert unicodedata.is_normalized("NFC", fn1)
     fn2 = media_filename("tiktok", "alice", datetime(2026, 11, 27, 1, 2, 3, tzinfo=UTC), "", segment_no=1)
-    assert "_無題_s001.mp4" in fn2
+    assert fn2.startswith("alice_") and fn2.endswith("_tiktok_無題_seg001.mp4")
+    assert media_filename("tiktok", "yanaks64", "20261201_192409", "", segment_no=1) == (
+        "yanaks64_20261201_192409_tiktok_無題_seg001.mp4"
+    )
+    assert media_filename("tiktok", "yanaks64", "20261201_192409", "無題", segment_no=1000).endswith("_seg1000.mp4")
 
     # 2) SubtitlePipeline.recover_pending enqueues srt_state="pending".
     _, settings = read_toml(Path("config.toml"))

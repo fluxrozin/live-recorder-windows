@@ -32,7 +32,10 @@
 </span>
 {% endmacro %}
 
-{% macro author(c) %}{% if c.is_anonymous %}匿名コメント{% if c.anonymous_number %}#{{ c.anonymous_number }}{% endif %}{% if c.author_id %} <span class="sub">@{{ c.author_id }}</span>{% endif %}{% else %}{{ c.author_name or c.author or "投稿者不明" }}{% if c.author_id %} <span class="sub">@{{ c.author_id }}</span>{% endif %}{% endif %}{% endmacro %}
+{% macro author(c) %}
+<div>{% if c.is_anonymous %}匿名コメント{% if c.anonymous_number %}#{{ c.anonymous_number }}{% endif %}{% else %}{{ c.author_name or c.author or "投稿者不明" }}{% endif %}</div>
+{% if c.author_id %}<div class="sub">@{{ c.author_id }}</div>{% endif %}
+{% endmacro %}
 
 {% macro pager(url, params, page, pages, total, page_key="page") %}
 <nav class="pager" aria-label="ページ送り">

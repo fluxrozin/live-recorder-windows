@@ -7,7 +7,7 @@
   {% if rows %}
   <div class="table-wrap" data-preserve-scroll="cues" tabindex="0" role="region" aria-label="表（横にスクロールできます）">
     <table class="table table-cues">
-      <caption class="sr-only">コメントと音声字幕の時系列。範囲外のコメントはファイルに含まれません。</caption>
+      <caption class="sr-only">コメントと音声字幕の時系列</caption>
       <thead><tr>
         <th scope="col">絶対時刻</th>
         <th scope="col">相対時刻</th>
@@ -29,9 +29,8 @@
           <td class="num nowrap">
             <span>{{ row.start_ms|cue }}</span>
             <div class="sub">{{ row.end_ms|cue }}</div>
-            {% if row.kind == "comment" and not row.in_file %}<div class="sub">ファイルに含まれません</div>{% endif %}
           </td>
-          <td>{% if row.kind == "speech" %}{{ ui.badge("idle", "音声") }}{% else %}{{ ui.badge("cmt", "コメント") }}{% endif %}</td>
+          <td>{% if row.kind == "speech" %}発話{% else %}コメント{% endif %}</td>
           <td>{% if row.kind == "speech" %}—{% else %}{{ ui.author(row) }}{% endif %}</td>
           <td class="break-anywhere comment-body">{{ row.body }}</td>
         </tr>

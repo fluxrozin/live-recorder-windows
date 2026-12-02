@@ -1210,25 +1210,6 @@ class SubtitlePipeline:
             ))
         return grouped
 
-    def in_file_comment_counts(self, session_ids: list[str]) -> dict[str, int]:
-        """ページ内セッションについて、コメントSRTに入る件数を区間ごとに数える。"""
-        if not session_ids:
-            return {}
-        with self.engine.connect() as connection:
-            clocks = self._clocks_for(connection, session_ids)
-            rows = connection.execute(
-                sa.select(comments).where(comments.c.session_id.in_(session_ids)).order_by(comments.c.id.asc())
-            ).all()
-        grouped: dict[str, list] = {session_id: [] for session_id in session_ids}
-        for row in rows:
-            grouped.setdefault(row.session_id, []).append(row)
-        counts: dict[str, int] = {}
-        for session_id, session_rows in grouped.items():
-            assignment = assign_comments(session_rows, clocks.get(session_id, []))
-            for segment_id, cues in assignment.cues.items():
-                counts[segment_id] = len(cues)
-        return counts
-
     def comment_segment_ids(self, rows) -> dict[int, str]:
         """横断検索の各コメントが、ビューワー上で属する区間。媒体が無ければ載らない。"""
         session_ids = list({row.session_id for row in rows})
@@ -1410,7 +1391,7 @@ class SubtitlePipeline:
         base = (
             sa.select(
                 segments, sessions.c.started_at.label("session_started_at"), sessions.c.ended_at.label("session_ended_at"), sessions.c.mode,
-                broadcasts.c.platform, broadcasts.c.account,
+                broadcasts.c.platform, broadcasts.c.account, broadcasts.c.title,
             )
             .select_from(segments.join(sessions, segments.c.session_id == sessions.c.id).join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id))
             .where(segments.c.state == "valid")

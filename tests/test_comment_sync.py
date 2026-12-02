@@ -199,13 +199,20 @@ def test_offset_persists_only_after_publish_and_detail_shows_editor(tmp_path, mo
         assert "媒体は書込期間より10.0秒短い" in page.text
         listing = client.get("/subtitles")
         assert listing.status_code == 200 and "demo" in listing.text and "収集中（区間未確定）" in listing.text
+        assert ">demo</a> / live / 区間1" in listing.text
+        assert "ツイキャス · 2026/11/29 10:00:00" in listing.text
+        assert '<div class="sub break-anywhere">s001.mp4</div>' in listing.text
+        assert " cue" not in listing.text
         assert client.get("/subtitles/search?q=本編").status_code == 200
         assert "本編" in client.get("/subtitles/search?q=本編").text
         viewer = client.get(f"/subtitles/{first_id}")
         assert viewer.status_code == 200
         assert 'data-sync-offset="' + first_id + '"' in viewer.text
         assert 'data-base="5000"' in viewer.text
-        assert "開始前" in viewer.text and "ファイルに含まれません" in viewer.text
+        assert "開始前" in viewer.text and "ファイルに含まれません" not in viewer.text
+        assert "<td>コメント</td>" in viewer.text and ">発話</option>" in viewer.text
+        assert "<div>視聴者</div>" in viewer.text and '<div class="sub">@viewer</div>' in viewer.text
+        assert "<td>音声</td>" not in viewer.text and ">音声</option>" not in viewer.text
         assert "ツイキャスの投稿時刻は秒単位です。" in viewer.text
         before = client.get(f"/partials/subtitles/{first_id}?sync_offset_ms=-400")
         assert before.status_code == 200 and "未保存の補正" in before.text

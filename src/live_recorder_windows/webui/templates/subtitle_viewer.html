@@ -48,7 +48,7 @@
       <select class="select" id="cue-kind" name="kind">
         <option value="all"{{ ' selected' if kind == 'all' }}>すべて</option>
         <option value="comment"{{ ' selected' if kind == 'comment' }}>コメント</option>
-        <option value="speech"{{ ' selected' if kind == 'speech' }}>音声</option>
+        <option value="speech"{{ ' selected' if kind == 'speech' }}>発話</option>
       </select></div>
     <div class="field"><label for="cue-q">本文</label><input class="input" id="cue-q" name="q" type="search" value="{{ q }}"></div>
     <input type="hidden" name="page_size" value="{{ size }}">

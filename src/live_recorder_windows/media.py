@@ -466,13 +466,18 @@ def format_write_delta(delta_ms: int | None) -> str | None:
     return f"媒体は書込期間より{amount}{relation}"
 
 
+def segment_label(segment_no: int) -> str:
+    """ファイル名末尾の区間番号。最低3桁で、1000以上も切らない。"""
+    return f"seg{segment_no:03d}"
+
+
 def media_filename(
     platform: str, account: str, stamp: str, title: str, *, segment_no: int = 1, folder: Path | None = None,
 ) -> str:
     normalized = unicodedata.normalize("NFC", title or "")
     safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", normalized).strip(" .")
-    prefix = f"{platform}_{account}_{stamp}_"
-    tail = f"_s{segment_no:03d}"
+    prefix = f"{account}_{stamp}_{platform}_"
+    tail = f"_{segment_label(segment_no)}"
     limit = 70
     if folder is not None:
         # 最長の字幕名（_comment.srt）と衝突回避の接尾辞が MAX_PATH の手前に収まる長さ。

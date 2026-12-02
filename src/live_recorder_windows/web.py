@@ -796,11 +796,10 @@ class Web:
             session_id=session_id or None, account=account or None,
             srt_state=srt_state or None, ass_state=ass_state or None,
         )
-        counts = self.service.subtitles.in_file_comment_counts(list({row["session_id"] for row in rows}))
         collecting, collect_total = self.service.subtitles.list_bare_sessions(collecting=True, page=collect_page, size=size)
         bare, bare_total = self.service.subtitles.list_bare_sessions(collecting=False, page=bare_page, size=size)
         return {
-            "rows": rows, "total": total, "summary": summary, "counts": counts, "page": page, "size": size,
+            "rows": rows, "total": total, "summary": summary, "page": page, "size": size,
             "pages": max(1, math.ceil(total / size)), "platform": platform, "state": state,
             "srt_state": srt_state, "ass_state": ass_state,
             "account": account, "session_id": session_id,

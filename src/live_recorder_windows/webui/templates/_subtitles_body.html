@@ -17,7 +17,7 @@
       <caption class="sr-only">保存済み録画区間のコメントSRT、音声SRT、統合ASS</caption>
       <thead>
         <tr>
-          <th scope="col">配信者 / 区間</th>
+          <th scope="col">配信者 / タイトル / 区間</th>
           <th scope="col">コメントSRT</th>
           <th scope="col">音声SRT</th>
           <th scope="col">統合ASS</th>
@@ -30,8 +30,9 @@
         {% for r in rows %}
         <tr>
           <td>
-            <a href="/subtitles/{{ r.id }}">{{ r.account }}</a> <span class="num">s{{ r.segment_no }}</span>
-            <div class="sub">{{ r.platform|svc }} · {{ r.session_started_at|dt }} · {{ r.path|fname }}</div>
+            <a href="/subtitles/{{ r.id }}">{{ r.account }}</a> / {{ (r.title or "")|trim or "無題" }} / 区間{{ r.segment_no }}
+            <div class="sub">{{ r.platform|svc }} · {{ r.session_started_at|dt("%Y/%m/%d %H:%M:%S") }}</div>
+            <div class="sub break-anywhere">{{ r.path|fname }}</div>
           </td>
           <td>
             {% if r.srt_state == "valid" %}{{ ui.badge("live", "完了") }}
@@ -40,7 +41,6 @@
             {% elif r.srt_state == "none" %}{{ ui.badge("idle", "対象なし") }}
             {% elif r.srt_state == "failed" %}{{ ui.badge("error", "失敗") }}
             {% else %}{{ ui.badge("warn", r.srt_state|srt) }}{% endif %}
-            <div class="sub">{{ counts.get(r.id, 0)|num }} 件</div>
             {% if r.srt_error %}<div class="sub">{{ r.srt_error }}</div>{% endif %}
           </td>
           <td>
@@ -50,7 +50,6 @@
             {% elif r.speech_state == "empty" %}{{ ui.badge("idle", "発話なし") }}
             {% elif r.speech_state == "failed" %}{{ ui.badge("error", "失敗") }}
             {% else %}{{ ui.badge("warn", r.speech_state|sp) }}{% endif %}
-            <div class="sub">{{ r.speech_cue_count|num }} cue</div>
             {% if r.speech_error %}<div class="sub">{{ r.speech_error }}</div>{% endif %}
             {% if r.speech_last_good_at and r.speech_state in ("failed", "blocked") %}<div class="sub">前回正常版を保持（{{ r.speech_last_good_at|dt }}）</div>{% endif %}
             {% if r.speech_state in ("running", "blocked", "failed") %}

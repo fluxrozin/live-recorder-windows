@@ -125,18 +125,18 @@ SQLite・Windows媒体・所有／非上書き・容量・アーカイブ削除�
 D:\LiveRecorder\
     streamer01\
         2026-11-09\
-            tiktok_streamer01_20261109_210000_夜の雑談_s001.mp4
-            tiktok_streamer01_20261109_210000_夜の雑談_s001_comment.srt
-            tiktok_streamer01_20261109_210000_夜の雑談_s001_speech.srt
-            tiktok_streamer01_20261109_210000_夜の雑談_s001.ass
-            tiktok_streamer01_20261109_210000_夜の雑談_s002.mp4
-            tiktok_streamer01_20261109_210000_夜の雑談_s002_comment.srt
-            tiktok_streamer01_20261109_210000_夜の雑談_s002_speech.srt
-            tiktok_streamer01_20261109_210000_夜の雑談_s002.ass
-            twitcasting_streamer01_20261109_220000_作業配信_s001.mp4
-            twitcasting_streamer01_20261109_220000_作業配信_s001_comment.srt
-            twitcasting_streamer01_20261109_220000_作業配信_s001_speech.srt
-            twitcasting_streamer01_20261109_220000_作業配信_s001.ass
+            streamer01_20261109_210000_tiktok_夜の雑談_seg001.mp4
+            streamer01_20261109_210000_tiktok_夜の雑談_seg001_comment.srt
+            streamer01_20261109_210000_tiktok_夜の雑談_seg001_speech.srt
+            streamer01_20261109_210000_tiktok_夜の雑談_seg001.ass
+            streamer01_20261109_210000_tiktok_夜の雑談_seg002.mp4
+            streamer01_20261109_210000_tiktok_夜の雑談_seg002_comment.srt
+            streamer01_20261109_210000_tiktok_夜の雑談_seg002_speech.srt
+            streamer01_20261109_210000_tiktok_夜の雑談_seg002.ass
+            streamer01_20261109_220000_twitcasting_作業配信_seg001.mp4
+            streamer01_20261109_220000_twitcasting_作業配信_seg001_comment.srt
+            streamer01_20261109_220000_twitcasting_作業配信_seg001_speech.srt
+            streamer01_20261109_220000_twitcasting_作業配信_seg001.ass
 ```
 
 通常運用では、既定の録画ルートを `D:\LiveRecorder` とし、録画先はWindowsローカルドライブ配下の設定可能な絶対パスとしてください。実効値は `config.toml` の `paths.recording_root` から解決します。設定変更後は新規セッションの録画に適用し、既存セッションの固定保存先・再接続・既存ファイルは移動しません。起動時にマウント・書き込み権限・空き容量を検査し、**TOMLを反映した実効保存先**がこの製品の管理領域と同一・親子関係にならないことをWindows側のパス同一性を考慮して照合してください。衝突が判明した場合は録画を起動せず警告し、Windows上や別ルートへ黙って切り替えないでください。他アプリの保存先を起動前に手で登録する確認は行いません。 テストは§17の一時領域を使用する。通常運用のWindows保存要件・命名・媒体確定契約は変更しない。
@@ -146,7 +146,7 @@ D:\LiveRecorder\
 - TikTokとツイキャスで同じ配信者IDなら、別サービスでも同じ配信者フォルダを使う
 - 第2階層は `YYYY-MM-DD` とし、設定したIANAタイムゾーンでの命名基準日（自動録画は配信開始日、不明時は検知日、インスタント録画は録画開始日）を使用する。同一録画セッションのセグメントは同じ日付フォルダに置き、日をまたいでも分けない
 - 第3階層には動画ファイルと対応するコメントSRT・音声SRT・統合ASSを置く
-- 録画ファイル名にはサービス名を含め、別サービスの録画を識別する（例：`tiktok_...mp4`、`twitcasting_...mp4`）
+- 録画ファイル名にはサービス名を含め、別サービスの録画を識別する（例：`..._tiktok_....mp4`、`..._twitcasting_....mp4`）
 - 表示名の変更では配信者フォルダを移動・改名しない
 - Windows禁止文字・予約名・大文字小文字・Unicodeの正規化差、末尾の空白／ピリオド、パストラバーサルを安全に処理する。**異なる正規化済みID**が同じWindows上のディレクトリ名へ写像される場合は、正規化済みID由来の安定した短い識別子を末尾に付け、なお衝突する場合は延長して一意化する（サービス名・DB行IDによる分岐はしない）。元ID→実ディレクトリ名の対応はサービス横断で共通の永続マッピングに保持し、再起動・再登録・追加の衝突発生後も既存名を改名せず再利用する。管理外の既存ディレクトリを所有物として黙って取り込まず、実体の同一性を確認できなければ安全に拒否・復旧対象とする
 - §10.3の5要素と衝突時の固定識別子・排他的確定で同名上書きを防止する。同じ録画セッションでは日時・タイトルを共有し、セグメント番号だけを進める。別セッションは同一配信でも独立した固定値を持つ
@@ -160,13 +160,13 @@ SRTは**録画セッションの収集収束後に字幕対象コメントがあ
 
 録画ファイル名は以下の5要素をこの順序でアンダースコア区切りにしてください。
 
-- プラットフォーム
 - 配信者ID
 - 自動録画は配信開始日時（不明時は検知日時）、インスタント録画は録画開始日時（設定したIANAタイムゾーン。`YYYYMMDD_HHMMSS`）
+- プラットフォーム
 - 配信タイトル
-- セグメント番号（`s001` から開始、最低3桁。1000以上も桁を切り捨てない）
+- セグメント番号（`seg001` から開始、最低3桁。1000以上も桁を切り捨てない）
 
-通常の動画stemは `{platform}_{streamer_id}_{YYYYMMDD_HHMMSS}_{title}_sNNN` とします。`platform` は `tiktok` または `twitcasting`、`streamer_id` は正規化済み配信者IDをWindows安全名にした値、`title` は下記の安全化済み配信タイトルです。衝突時だけ後述の固定識別子を番号の直前に追加します。
+通常の動画stemは `{streamer_id}_{YYYYMMDD_HHMMSS}_{platform}_{title}_segNNN` とします。`platform` は `tiktok` または `twitcasting`、`streamer_id` は正規化済み配信者IDをWindows安全名にした値、`title` は下記の安全化済み配信タイトルです。衝突時だけ後述の固定識別子を番号の直前に追加します。
 
 録画セッションごとに、自動録画では配信開始日時（未取得なら検知日時）、インスタント録画では録画セッションの取得開始日時（最初の録画またはコメント取得試行を開始する直前に固定するUTC時刻。URL入力・受付だけでは固定せず、最初の実媒体開始は別途記録）を設定済みIANAタイムゾーンで変換した文字列と、安全化済み配信タイトルを最初の正式名予約時に固定し、セッションに永続化してください。日付フォルダも同じ日時に基づき固定します。以後はタイトルの変更・後着情報・タイムゾーン設定変更・再起動・別ジョブがあっても命名用の固定値を再計算せず、セグメント番号だけを進めます。各セグメントの実録画開始日時はデータベースに残し、ファイル名には使いません。配信タイトルの原文はDBのメタデータとして別に保持します。同一配信の新規録画セッションは独立した固定値を持ち、同一秒・時計巻戻り・設定復帰による自動録画の同名は既存の衝突識別子と非上書きで解決する。録画セッション番号は常時追加しない。
 
@@ -543,18 +543,18 @@ Alembicによるマイグレーションを必須としてください。
 D:\LiveRecorder\
 └── streamer01\
     └── 2026-11-23\
-        ├── tiktok_streamer01_20261123_210000_夜の雑談_s001.mp4
-        ├── tiktok_streamer01_20261123_210000_夜の雑談_s001_comment.srt
-        ├── tiktok_streamer01_20261123_210000_夜の雑談_s001_speech.srt
-        ├── tiktok_streamer01_20261123_210000_夜の雑談_s001.ass
-        ├── tiktok_streamer01_20261123_210000_夜の雑談_s002.mp4
-        ├── tiktok_streamer01_20261123_210000_夜の雑談_s002_comment.srt
-        ├── tiktok_streamer01_20261123_210000_夜の雑談_s002_speech.srt
-        ├── tiktok_streamer01_20261123_210000_夜の雑談_s002.ass
-        ├── twitcasting_streamer01_20261123_220000_作業配信_s001.mp4
-        ├── twitcasting_streamer01_20261123_220000_作業配信_s001_comment.srt
-        ├── twitcasting_streamer01_20261123_220000_作業配信_s001_speech.srt
-        └── twitcasting_streamer01_20261123_220000_作業配信_s001.ass
+        ├── streamer01_20261123_210000_tiktok_夜の雑談_seg001.mp4
+        ├── streamer01_20261123_210000_tiktok_夜の雑談_seg001_comment.srt
+        ├── streamer01_20261123_210000_tiktok_夜の雑談_seg001_speech.srt
+        ├── streamer01_20261123_210000_tiktok_夜の雑談_seg001.ass
+        ├── streamer01_20261123_210000_tiktok_夜の雑談_seg002.mp4
+        ├── streamer01_20261123_210000_tiktok_夜の雑談_seg002_comment.srt
+        ├── streamer01_20261123_210000_tiktok_夜の雑談_seg002_speech.srt
+        ├── streamer01_20261123_210000_tiktok_夜の雑談_seg002.ass
+        ├── streamer01_20261123_220000_twitcasting_作業配信_seg001.mp4
+        ├── streamer01_20261123_220000_twitcasting_作業配信_seg001_comment.srt
+        ├── streamer01_20261123_220000_twitcasting_作業配信_seg001_speech.srt
+        └── streamer01_20261123_220000_twitcasting_作業配信_seg001.ass
 ```
 
 - 同じ正規化済み配信者IDはサービス横断で**同一配信者フォルダ**。サービス名は**ファイル名**に残す。DBのアカウント・配信は混同しない。
@@ -618,23 +618,23 @@ SQLite 3（SQLAlchemy 2.x / Alembic）を**WindowsローカルNTFS**に置き、
 D:\LiveRecorder\
 └── streamer01\
     └── 2026-11-23\
-        ├── tiktok_streamer01_20261123_210000_夜の雑談_s001.mp4
-        ├── tiktok_streamer01_20261123_210000_夜の雑談_s001_comment.srt
-        ├── tiktok_streamer01_20261123_210000_夜の雑談_s001_speech.srt
-        ├── tiktok_streamer01_20261123_210000_夜の雑談_s001.ass
-        ├── tiktok_streamer01_20261123_210000_夜の雑談_s002.mp4
-        ├── tiktok_streamer01_20261123_210000_夜の雑談_s002_comment.srt
-        ├── tiktok_streamer01_20261123_210000_夜の雑談_s002_speech.srt
-        ├── tiktok_streamer01_20261123_210000_夜の雑談_s002.ass
-        ├── twitcasting_streamer01_20261123_220000_作業配信_s001.mp4
-        ├── twitcasting_streamer01_20261123_220000_作業配信_s001_comment.srt
-        ├── twitcasting_streamer01_20261123_220000_作業配信_s001_speech.srt
-        └── twitcasting_streamer01_20261123_220000_作業配信_s001.ass
+        ├── streamer01_20261123_210000_tiktok_夜の雑談_seg001.mp4
+        ├── streamer01_20261123_210000_tiktok_夜の雑談_seg001_comment.srt
+        ├── streamer01_20261123_210000_tiktok_夜の雑談_seg001_speech.srt
+        ├── streamer01_20261123_210000_tiktok_夜の雑談_seg001.ass
+        ├── streamer01_20261123_210000_tiktok_夜の雑談_seg002.mp4
+        ├── streamer01_20261123_210000_tiktok_夜の雑談_seg002_comment.srt
+        ├── streamer01_20261123_210000_tiktok_夜の雑談_seg002_speech.srt
+        ├── streamer01_20261123_210000_tiktok_夜の雑談_seg002.ass
+        ├── streamer01_20261123_220000_twitcasting_作業配信_seg001.mp4
+        ├── streamer01_20261123_220000_twitcasting_作業配信_seg001_comment.srt
+        ├── streamer01_20261123_220000_twitcasting_作業配信_seg001_speech.srt
+        └── streamer01_20261123_220000_twitcasting_作業配信_seg001.ass
 ```
 
 - 第一階層は原則**正規化済み配信者IDのみ**（異なるサービスでも正規化済みIDが同じなら同一フォルダ）。Windows上で危険／表現不能な文字列や異なるID同士の安全名衝突があるときのみ、元の正規化済みID由来の短い識別子を付加する。**ID→実ディレクトリ名の対応はプラットフォーム非依存の永続マッピングで固定**し、後から衝突が見つかっても既存ディレクトリは改名しない。管理外ディレクトリを自動的に所有物と見なさない。**DB上でアカウントは統合しない**。
 - 第二階層は命名基準日の `YYYY-MM-DD`（設定タイムゾーン、自動は配信開始日／不明時検知日、インスタントは取得開始日）。同一録画セッションのセグメントは同じ日付フォルダに置き、日をまたいでも分けない。第三階層に動画と対応するコメントSRT・音声SRT・統合ASSを保存。
-- ファイル名はR §10.3に従い `{platform}_{streamer_id}_{YYYYMMDD_HHMMSS}_{title}_sNNN` の順序とする。最初の正式名予約時に `filename_datetime` と `filename_title` を採番・パス予約と同じトランザクションで固定し、後着情報・タイトル変更・設定変更・再起動後も再計算しない。同一録画セッションでは日時・タイトルを共有し、**全ジョブを通じた保持セグメントの番号**だけを進める。別セッションは同一配信でも独立する。日時は自動なら `platform_started_at ?? detected_at`、インスタントなら `recording_started_at`（取得試行直前、受付時刻・実媒体開始時刻ではない）。日付フォルダとファイルstemは同一の命名処理で解決する。空の破棄試行を `sNNN` の採番対象としない。各ファイルの録画開始時刻はファイル名に使わない。別サービス・別配信の同名上書きを防ぐ。最初の正式名の衝突時のみセッションID由来の安全な短い識別子を番号の直前へ追加し、同一セッション内で永続固定する（追加衝突なら延長して初回予約、途中衝突は保留・照合）。排他的なファイル確定とWindows大文字小文字の同名判定を使う。表示名の変更でディレクトリを改名しない。すでに保存したファイルは改名しない。
+- ファイル名はR §10.3に従い `{streamer_id}_{YYYYMMDD_HHMMSS}_{platform}_{title}_segNNN` の順序とする。最初の正式名予約時に `filename_datetime` と `filename_title` を採番・パス予約と同じトランザクションで固定し、後着情報・タイトル変更・設定変更・再起動後も再計算しない。同一録画セッションでは日時・タイトルを共有し、**全ジョブを通じた保持セグメントの番号**だけを進める。別セッションは同一配信でも独立する。日時は自動なら `platform_started_at ?? detected_at`、インスタントなら `recording_started_at`（取得試行直前、受付時刻・実媒体開始時刻ではない）。日付フォルダとファイルstemは同一の命名処理で解決する。空の破棄試行を `segNNN` の採番対象としない。各ファイルの録画開始時刻はファイル名に使わない。別サービス・別配信の同名上書きを防ぐ。最初の正式名の衝突時のみセッションID由来の安全な短い識別子を番号の直前へ追加し、同一セッション内で永続固定する（追加衝突なら延長して初回予約、途中衝突は保留・照合）。排他的なファイル確定とWindows大文字小文字の同名判定を使う。表示名の変更でディレクトリを改名しない。すでに保存したファイルは改名しない。
 - Windows禁止文字／予約名／大文字小文字・Unicode正規化／末尾空白・ピリオド／パストラバーサルと管理外ディレクトリへの衝突を `storage.py` で集中処理する。正規化済みIDの一意なマッピングとWindowsディレクトリ名の一意制約・既存ファイルとの照合は `storage.py` と 本書§16 に具体化する。ファイル名の `filename_disambiguator`（セッション単位）とは別の機構とする。各コンポーネントで独自にパスを結合しない。`storage.py` の共通パス解決で確定動画stemから要求§10.3の3種の字幕パスを導出し、R §10.3のタイトル安全化（NFC・禁止文字置換・空欄は無題・長さ制限）、接尾辞・拡張子を含む長さ、Windows同名性、全成果物の初回予約と管理パスを照合する。生成・再生成・照合・削除・復旧で同じ解決規則を使い、管理外の同名物は保護する。
 
 #### 4. セグメントの安全な確定処理

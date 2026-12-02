@@ -31,7 +31,7 @@ from .files import (
     volume_mounted,
 )
 from .logs import redact_diagnostic
-from .media import MediaTools, capture_stream, format_write_delta, media_filename, media_write_delta_ms, publish_media
+from .media import MediaTools, capture_stream, format_write_delta, media_filename, media_write_delta_ms, publish_media, segment_label
 from .media_ops import publish_initial_subtitle, reconcile_subtitle_replacements
 from .retry_budget import (
     budget_owner_key,
@@ -461,7 +461,7 @@ def run_capture(
     folder = checked_local_path(root / streamer_dir / local.strftime("%Y-%m-%d"))
     naming_stem = media_filename(
         broadcast.platform, account, local.strftime("%Y%m%d_%H%M%S"), broadcast.title, folder=folder,
-    ).removesuffix("_s001.mp4")
+    ).removesuffix(f"_{segment_label(1)}.mp4")
     resuming = False
 
     # Keep the DB session and its active identity together during retargeting.
@@ -513,7 +513,7 @@ def run_capture(
                     if old_path:
                         path = checked_local_path(Path(old_path))
                         folder = path.parent
-                        naming_stem = re.sub(r"_s\d{3,}$", "", path.stem)
+                        naming_stem = re.sub(r"_(?:seg|s)\d{3,}$", "", path.stem)
                 connection.execute(sessions.update().where(sessions.c.id == identifier).values(
                     recording_state="active", comment_state="active", end_reason=None,
                     naming_stem=naming_stem, naming_directory=str(folder),
@@ -624,7 +624,7 @@ def run_capture(
                 seg_id = f"{identifier}_{attempt_id}"
                 raw = folder / f".{seg_id}.recording.part"
                 candidate = folder / f".{seg_id}.remux.part"
-                filename = f"{naming_stem}_s{seg_no:03d}.mp4"
+                filename = f"{naming_stem}_{segment_label(seg_no)}.mp4"
                 wall_start = datetime.now(UTC).isoformat()
                 with engine.begin() as connection:
                     connection.execute(segments.insert().values(
@@ -937,14 +937,14 @@ def finalize_segment_media(
                     clean_id = re.sub("[^a-zA-Z0-9]", "", session_id)
                     for length in range(12, len(clean_id) + 12, 4):
                         fixed = "_q" + (clean_id + hashlib.sha256(session_id.encode()).hexdigest())[:length]
-                        proposed = re.sub(r"(_s\d{3,}(?:\.[^.]+)+)$", lambda m: fixed + m[0], filename)
+                        proposed = re.sub(r"(_(?:seg|s)\d{3,}(?:\.[^.]+)+)$", lambda m: fixed + m[0], filename)
                         if not _output_occupied(folder, proposed):
                             break
                     else:
                         raise FileExistsError("録画ファイル名の衝突を解決できません")
                 connection.execute(sessions.update().where(sessions.c.id == session_id).values(filename_disambiguator=fixed))
             if fixed:
-                destination = folder / re.sub(r"(_s\d{3,}(?:\.[^.]+)+)$", lambda m: fixed + m[0], filename)
+                destination = folder / re.sub(r"(_(?:seg|s)\d{3,}(?:\.[^.]+)+)$", lambda m: fixed + m[0], filename)
             connection.execute(segments.update().where(segments.c.id == seg_id).values(
                 state="publishing", candidate_path=str(publish_from), path=str(destination), volume_id=str(identity[0]),
                 file_id=str(identity[1]), started_at=first_media.isoformat(), duration_ms=duration_ms,
