@@ -204,6 +204,12 @@ def test_offset_persists_only_after_publish_and_detail_shows_editor(tmp_path, mo
         assert "媒体は書込期間より" not in page.text
         listing = client.get("/subtitles")
         assert listing.status_code == 200 and "demo" in listing.text and "収集中（区間未確定）" in listing.text
+        head, region = listing.text.split('data-region="subtitles"', 1)
+        assert 'href="/subtitles/search"' in head and 'id="retry-failed-speech"' in head
+        assert 'id="retry-failed-speech"' not in region
+        partial = client.get("/partials/subtitles")
+        assert partial.status_code == 200 and 'id="retry-failed-speech"' not in partial.text
+        assert 'data-speech-failed="' in partial.text
         assert ">demo</a> / live / 区間1" in listing.text
         assert "ツイキャス · 2026/11/29 10:00:00" in listing.text
         assert '<div class="sub break-anywhere">s001.mp4</div>' in listing.text

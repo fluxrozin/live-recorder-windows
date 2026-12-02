@@ -5,6 +5,7 @@
   <h1>字幕</h1>
   <div class="actions">
     <a class="btn" href="/subtitles/search">横断検索</a>
+    <button type="button" class="btn btn-primary" id="retry-failed-speech" data-open="speech-retry-dialog"{{ ' disabled' if not summary.failed }}>失敗した {{ summary.failed|num }} 件を一括再試行</button>
   </div>
 </div>
 <form class="filters" method="get" action="/subtitles" aria-label="字幕の絞り込み">

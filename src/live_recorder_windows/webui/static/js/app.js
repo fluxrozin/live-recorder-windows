@@ -322,6 +322,7 @@
         for (const node of $$("[data-preserve-scroll]", el)) node.scrollLeft = scroll.get(node.dataset.preserveScroll) ?? 0;
         for (const node of $$(details, el)) node.open = expanded.has(detailKey(node));
         if (heldFocus) restoreFocus(el, heldFocus);
+        if (name === "subtitles") syncSpeechRetry(el);
         if (name === "subtitle-status") applyViewerSavedOffset(el);
         tick();
       }
@@ -478,6 +479,16 @@
   }
   setInterval(tick, 1000);
 
+  function syncSpeechRetry(scope) {
+    const source = $("[data-speech-failed]", scope);
+    const button = $("#retry-failed-speech");
+    if (!source || !button) return;
+    const count = Number(source.dataset.speechFailed);
+    if (!Number.isFinite(count)) return;
+    const label = `失敗した ${count.toLocaleString("en-US")} 件を一括再試行`;
+    if (button.textContent !== label) button.textContent = label;
+    button.disabled = count === 0;
+  }
   function restoreNotices(scope) {
     for (const item of $$("[data-action-notice]", scope)) {
       item.textContent = actionNotices.get(item.dataset.actionNotice) || "";
