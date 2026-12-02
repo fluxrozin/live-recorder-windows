@@ -35,7 +35,7 @@ HFトークンのGUIは [設定仕様](settings-spec.md) に従い、設定の�
 - [字幕収束・置換：実装時具体化](#d-12-2-subtitle) — DESIGN / MUST
 
 - [コメントSRT・音声SRT・統合ASS](#r-block-902) — MUST / DESIGN
-- [音声字幕画面の機能](#r-block-1526) — MUST
+- [字幕画面の機能](#r-block-1526) — MUST
 - [音声認識・統合ASSの設計](#d-block-1309) — MUST / DESIGN / REFERENCE
 - [音声・ASS業務契約](#d-block-1701) — MUST / DESIGN
 - [音声字幕・ASSの利用](#d-block-2004) — MUST / DESIGN
@@ -152,7 +152,7 @@ ASSは外部プレイヤーとの互換性を考慮しUTF-8 BOM付きを標準�
 
 <a id="r-block-1526"></a>
 
-## 音声字幕画面の機能 — MUST
+## 字幕画面の機能 — MUST
 
 > 参照体系：要求（R）。以下の本文・表・具体例の拘束力は明示分類と共通契約に従う。
 
