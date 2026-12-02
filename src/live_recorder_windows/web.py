@@ -23,7 +23,7 @@ import tomlkit
 from fastapi import Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from jinja2 import Environment, FileSystemLoader, select_autoescape
+from jinja2 import Environment, FileSystemLoader, pass_context, select_autoescape
 
 from . import __version__
 from . import maintenance as maint_svc
@@ -143,6 +143,7 @@ class Web:
             num=lambda v: "—" if v is None else f"{v:,}", iso=lambda v: v.isoformat(),
             show=lambda v: ("有効" if v else "無効") if isinstance(v, bool) else meta.display_token(v),
         )
+        self.env.filters["who"] = self.who
         self.env.globals["qs"] = lambda params, **extra: urlencode({k: v for k, v in {**params, **extra}.items() if v is not None and v != ""})
         self.env.globals["avatar_mark"] = avatar_mark
         self.env.globals["monitor_badge"] = monitor_badge
@@ -254,7 +255,28 @@ class Web:
         total = int(seconds / 1000 if ms else seconds)
         return f"{total // 3600:02}:{total % 3600 // 60:02}:{total % 60:02}"
 
+    @pass_context
+    def who(self, context, row) -> str:
+        """配信者の表示名。登録の表示名を主とし、無ければ正規ID（UI§8.1.1、要求§5.1.1）。"""
+        getattr_ = context.environment.getattr
+        platform, account = getattr_(row, "platform"), getattr_(row, "account")
+        cache = context.get("_names")
+        if cache is None:
+            return account
+        if "map" not in cache:
+            # 一覧から外した配信者も表示名を残すため、論理削除行も含める。描画ごとに1回だけ読む。
+            with self.service.engine.connect() as connection:
+                cache["map"] = {
+                    (row.platform, row.normalized_id): row.display_name
+                    for row in connection.execute(sa.select(
+                        streamers.c.platform, streamers.c.normalized_id, streamers.c.display_name,
+                    )).all()
+                }
+        name = (cache["map"].get((platform, account)) or "").strip()
+        return name or account
+
     def render(self, name: str, status: int = 200, **context):
+        context.setdefault("_names", {})
         body = self.env.get_template(name).render(**context)
         return HTMLResponse(body, status_code=status)
 

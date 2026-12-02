@@ -6,6 +6,7 @@ import os
 import re
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -308,10 +309,13 @@ def test_dashboard_groups_the_same_display_name(tmp_path: Path):
                 ))
         service = Service(target, settings, engine, True, rec, data_dir=data, state_dir=state)
         client = TestClient(service.app, base_url=f"http://127.0.0.1:{settings['server']['web_port']}")
-        page = client.get("/")
+        raw = client.get("/")
         system = client.get("/system")
         settings_page = client.get("/settings")
-        assert page.status_code == 200 and system.status_code == 200
+        assert raw.status_code == 200 and system.status_code == 200
+        assert 'aria-labelledby="history-title"' in raw.text
+        # 直近の録画履歴も表示名とIDを出すため、容量内訳の検査からは外す
+        page = SimpleNamespace(text=re.sub(r'<section[^>]*aria-labelledby="history-title".*?</section>', "", raw.text, flags=re.S))
         assert page.text.count(">同じ人<") == 1
         assert page.text.count('class="cap-stack"') == 1
         assert 'aria-label="同じ人の保存容量"' not in page.text

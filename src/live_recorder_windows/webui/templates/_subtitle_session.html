@@ -1,7 +1,7 @@
 {% import "_ui.html" as ui %}
 {% set params = {"q": q, "author": author, "date_from": date_from, "date_to": date_to, "order": order, "page_size": size} %}
 <section class="panel panel-flush" aria-labelledby="c-title">
-  <div class="panel-head"><h2 id="c-title">{{ info.account }}（{{ info.platform|svc }}）· {{ info.started_at|dt("%Y/%m/%d %H:%M") }} のコメント</h2><span class="muted">{{ info.comment_state|cmt }} · 全 {{ total|num }} 件</span></div>
+  <div class="panel-head"><h2 id="c-title">{{ info|who }}（{{ info.platform|svc }}）· {{ info.started_at|dt("%Y/%m/%d %H:%M") }} のコメント</h2><span class="muted">{{ info.comment_state|cmt }} · 全 {{ total|num }} 件</span></div>
   {% if rows %}
   <div class="table-wrap" tabindex="0" role="region" aria-label="表（横にスクロールできます）"><table class="table table-comments">
     <caption class="sr-only">コメント本文</caption>

@@ -350,7 +350,9 @@ def test_cross_search_attributes_speech_to_the_registered_streamer(tmp_path):
         assert "おはよう発話" not in client.get("/subtitles/search?q=おはよう&date_from=2026-11-30&date_to=2026-11-30").text
         assert "おはよう発話" in client.get("/subtitles/search?q=おはよう&date_from=2026-11-29&date_to=2026-11-29").text
         viewer = client.get(f"/subtitles/{segment_id}")
-        assert viewer.status_code == 200 and "おはよう発話" in viewer.text and "配信者A" not in viewer.text
+        assert viewer.status_code == 200 and "おはよう発話" in viewer.text
+        # UI§8.1.1：見出しは登録表示名を主とし、正規IDを補足に置く
+        assert '"viewer-title">配信者A <span' in viewer.text and "@streamer-a" in viewer.text
         comments_only = client.get("/subtitles/search?kind=comment").text
         assert "こんにちはテスト" in comments_only and "おはよう発話" not in comments_only and '<div class="sub">音声</div>' not in comments_only
         speech_only = client.get("/subtitles/search?kind=speech").text

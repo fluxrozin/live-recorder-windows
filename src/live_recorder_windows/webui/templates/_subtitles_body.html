@@ -12,9 +12,10 @@
   <ul class="rich-rows" role="list" aria-label="保存済み録画区間のコメントSRT、音声SRT、統合ASS">
     {% for r in rows %}
     <li class="seg-row">
-      <div class="person">{{ ui.avatar(r.account, r.platform ~ ":" ~ r.account) }}<div>
-        <a class="rich-name" href="/subtitles/{{ r.id }}">{{ r.account }}</a> / {{ (r.title or "")|trim or "無題" }} / 区間{{ r.segment_no }}
-        <div class="sub num">{{ r.platform|svc }} · {{ r.session_started_at|dt("%Y/%m/%d %H:%M:%S") }} · 録画時間 <span class="num">{{ r.duration_ms|hms(ms=True) }}</span> · 補正 <span class="num">{{ r.sync_offset_ms|num }} ms</span></div>
+      {% set name = r|who %}
+      <div class="person">{{ ui.avatar(name, r.platform ~ ":" ~ r.account) }}<div>
+        <a class="rich-name" href="/subtitles/{{ r.id }}">{{ name }}</a> / {{ (r.title or "")|trim or "無題" }} / 区間{{ r.segment_no }}
+        <div class="sub num">{{ r.platform|svc }}{% if name != r.account %} · @{{ r.account }}{% endif %} · {{ r.session_started_at|dt("%Y/%m/%d %H:%M:%S") }} · 録画時間 <span class="num">{{ r.duration_ms|hms(ms=True) }}</span> · 補正 <span class="num">{{ r.sync_offset_ms|num }} ms</span></div>
         <div class="sub break-anywhere">{{ r.path|fname }}</div>
       </div></div>
       <div class="seg-states">
@@ -50,8 +51,8 @@
         </div>
       </div>
       <div class="seg-actions">
-        <button type="button" class="btn btn-sm" data-regen-speech="{{ r.id }}" aria-label="音声SRT再生成（{{ r.account }} 区間{{ r.segment_no }}）"{{ ' disabled' if not r.session_ended_at or r.speech_state in ('pending', 'running') }}>音声SRT再生成</button>
-        <button type="button" class="btn btn-sm" data-regen-ass="{{ r.id }}" aria-label="統合ASS再生成（{{ r.account }} 区間{{ r.segment_no }}）"{{ ' disabled' if not r.session_ended_at or r.ass_state in ('pending', 'running') or r.srt_state in ('pending', 'running') or r.speech_state in ('pending', 'running') }}>統合ASS再生成</button>
+        <button type="button" class="btn btn-sm" data-regen-speech="{{ r.id }}" aria-label="音声SRT再生成（{{ name }} 区間{{ r.segment_no }}）"{{ ' disabled' if not r.session_ended_at or r.speech_state in ('pending', 'running') }}>音声SRT再生成</button>
+        <button type="button" class="btn btn-sm" data-regen-ass="{{ r.id }}" aria-label="統合ASS再生成（{{ name }} 区間{{ r.segment_no }}）"{{ ' disabled' if not r.session_ended_at or r.ass_state in ('pending', 'running') or r.srt_state in ('pending', 'running') or r.speech_state in ('pending', 'running') }}>統合ASS再生成</button>
       </div>
     </li>
     {% endfor %}
@@ -74,7 +75,7 @@
       <caption class="sr-only">有効な録画区間がまだ無く、コメントを収集しているセッション</caption>
       <thead><tr><th scope="col">配信者</th><th scope="col">開始</th><th scope="col">収集状態</th><th scope="col" class="right">保存件数</th></tr></thead>
       <tbody>{% for r in collecting %}<tr>
-        <td><a href="/subtitles/session/{{ r.id }}">{{ r.account }}</a><div class="sub">{{ r.platform|svc }}</div></td>
+        {% set name = r|who %}<td><a href="/subtitles/session/{{ r.id }}">{{ name }}</a><div class="sub">{{ r.platform|svc }}{% if name != r.account %} · @{{ r.account }}{% endif %}</div></td>
         <td class="num nowrap">{{ r.started_at|dt }}</td>
         <td>{{ r.comment_state|cmt }}</td>
         <td class="right num">{{ r.comments|num }}</td>
@@ -92,7 +93,7 @@
       <caption class="sr-only">終了済みで有効な録画区間が無いセッション</caption>
       <thead><tr><th scope="col">配信者</th><th scope="col">開始</th><th scope="col">収集状態</th><th scope="col" class="right">保存件数</th></tr></thead>
       <tbody>{% for r in bare %}<tr>
-        <td><a href="/subtitles/session/{{ r.id }}">{{ r.account }}</a><div class="sub">{{ r.platform|svc }}</div></td>
+        {% set name = r|who %}<td><a href="/subtitles/session/{{ r.id }}">{{ name }}</a><div class="sub">{{ r.platform|svc }}{% if name != r.account %} · @{{ r.account }}{% endif %}</div></td>
         <td class="num nowrap">{{ r.started_at|dt }}</td>
         <td>{{ r.comment_state|cmt }}</td>
         <td class="right num">{{ r.comments|num }}</td>

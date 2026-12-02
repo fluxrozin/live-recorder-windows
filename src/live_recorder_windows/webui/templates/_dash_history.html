@@ -5,9 +5,10 @@
   <ul class="rich-rows" role="list" aria-label="直近の録画セッション">
     {% for h in history %}
     <li class="hist-row" data-session="{{ h.id }}">
-      <div class="person">{{ ui.avatar(h.account, h.platform ~ ":" ~ h.account) }}<div>
-        <a href="/recordings/{{ h.id }}">{{ h.account }}</a>
-        <div class="sub"><span class="num">{{ h.started_at|dt("%Y/%m/%d %H:%M:%S") }}</span> · {{ h.platform|svc }} · {{ h.mode|mode }}</div>
+      {% set name = h|who %}
+      <div class="person">{{ ui.avatar(name, h.platform ~ ":" ~ h.account) }}<div>
+        <a href="/recordings/{{ h.id }}">{{ name }}</a>
+        <div class="sub"><span class="num">{{ h.started_at|dt("%Y/%m/%d %H:%M:%S") }}</span> · {{ h.platform|svc }}{% if name != h.account %} · @{{ h.account }}{% endif %} · {{ h.mode|mode }}</div>
       </div></div>
       <span class="num" aria-label="録画時間 {{ h.duration_ms|hms(ms=True) }}">{{ h.duration_ms|hms(ms=True) }}</span>
       <span class="num" aria-label="サイズ {{ h.size_bytes|size }}">{{ h.size_bytes|size }}</span>

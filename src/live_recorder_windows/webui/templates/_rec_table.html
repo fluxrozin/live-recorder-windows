@@ -14,10 +14,11 @@
   {% set ns.day = day %}
   {% endif %}
     <li class="rec-row" data-session="{{ r.id }}">
-      <div class="person">{{ ui.avatar(r.account, r.platform ~ ":" ~ r.account) }}<div>
-        <a id="recording-{{ r.id }}" class="rich-name" href="/recordings/{{ r.id }}?{{ qs(params, page=page) }}">{{ r.account }}</a>
+      {% set name = r|who %}
+      <div class="person">{{ ui.avatar(name, r.platform ~ ":" ~ r.account) }}<div>
+        <a id="recording-{{ r.id }}" class="rich-name" href="/recordings/{{ r.id }}?{{ qs(params, page=page) }}">{{ name }}</a>
         <div>{{ (r.title or "")|trim or "無題" }}</div>
-        <div class="sub">{{ r.platform|svc }} · {{ r.mode|mode }} · 取得 <span class="num">{{ r.started_at|dt("%H:%M:%S") }}</span> — {% if r.ended_at %}<span class="num">{{ r.ended_at|dt("%Y/%m/%d %H:%M:%S") }}</span>{% elif r.end_reason == "manual_stop" %}手動停止のため不明{% elif r.end_reason == "interrupted" %}中断のため不明{% else %}未確定{% endif %}</div>
+        <div class="sub">{{ r.platform|svc }}{% if name != r.account %} · @{{ r.account }}{% endif %} · {{ r.mode|mode }} · 取得 <span class="num">{{ r.started_at|dt("%H:%M:%S") }}</span> — {% if r.ended_at %}<span class="num">{{ r.ended_at|dt("%Y/%m/%d %H:%M:%S") }}</span>{% elif r.end_reason == "manual_stop" %}手動停止のため不明{% elif r.end_reason == "interrupted" %}中断のため不明{% else %}未確定{% endif %}</div>
         <div class="sub">配信 {% if r.platform_started_at %}<span class="num">{{ r.platform_started_at|dt("%Y/%m/%d %H:%M:%S") }}</span>{% else %}開始未確認{% endif %} — {% if r.platform_ended_at %}<span class="num">{{ r.platform_ended_at|dt("%Y/%m/%d %H:%M:%S") }}</span>{% elif r.end_reason == "manual_stop" %}手動停止のため不明{% else %}終了未確認{% endif %}</div>
       </div></div>
       <div class="trio">
