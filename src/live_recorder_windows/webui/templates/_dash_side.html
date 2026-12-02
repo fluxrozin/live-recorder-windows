@@ -14,9 +14,6 @@
         </ul>
       </details>
     </dd></div>
-    <div><dt>録画先</dt><dd>{% if system.media_ready %}確認済み{% else %}{{ ui.badge("warn", "未確認") }}{% endif %}</dd></div>
-    <div><dt>録画ツール</dt><dd class="num">{% if system.tools %}FFmpeg {{ system.tools.release }}{% else %}{{ ui.badge("error", "確認不能") }}{% endif %}</dd></div>
-    <div><dt>ツイキャス認証情報</dt><dd>{% if system.twitcasting %}設定済み{% else %}未設定{% endif %}</dd></div>
     <div><dt>音声字幕キュー</dt><dd class="num"><a href="/subtitles">待機 {{ capacity.totals.speech_pending }} · 処理中 {{ capacity.totals.speech_running }} · 保留/失敗 {{ capacity.totals.speech_failed }}</a></dd></div>
     <div><dt>コメントSRT保留</dt><dd class="num">{{ capacity.totals.pending_srt }} 件</dd></div>
     <div><dt>本日の確定録画／保存コメント</dt><dd class="num">{{ summary.today_records|num }} 件 ／ {{ summary.today_comments|num }} 件</dd></div>

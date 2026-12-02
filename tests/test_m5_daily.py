@@ -422,8 +422,25 @@ def test_system_monitor_quota_display(tmp_path):
             assert ">外部接続：保留中<" not in r.text
             assert ">外部接続：有効<" not in r.text
             assert "· 外部接続：" not in r.text
+        page = client.get("/system")
+        assert page.status_code == 200
+        assert ">保存先<" in page.text
+        assert ">FFmpeg / ffprobe<" in page.text
+        assert "ツイキャス Client ID" in page.text
+        assert "ツイキャス Client Secret" in page.text
+        assert "Hugging Face トークン（任意）" not in page.text
+        assert ">Hugging Face トークン<" in page.text
+        assert "設定で登録" not in page.text
+        assert 'href="#reconcile-title"' not in page.text
+        assert "ストレージ照合を実行" in page.text
+        settings = client.get("/settings")
+        assert settings.status_code == 200
+        assert "Hugging Face トークン（任意）" in settings.text
         side = client.get("/partials/dashboard/side")
         assert side.status_code == 200
+        assert "録画先" not in side.text
+        assert "録画ツール" not in side.text
+        assert "ツイキャス認証情報" not in side.text
         assert "最大監視間隔" in side.text
         assert 'data-view-id="monitor-span"' in side.text
         assert "<summary>対象なし</summary>" in side.text
