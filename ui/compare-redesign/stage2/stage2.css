@@ -108,6 +108,7 @@ body.js .cand .frame.on{display:block}
 .v-A-2 .s3 div{display:grid;gap:3px;justify-items:start;min-width:0}
 .v-A-2 .s3 small{max-width:120px}
 .v-A-2 .sgr .acts{display:grid;gap:6px}
+.v-A-2 .pn.grp{overflow:hidden}
 .v-A-2 .pn.grp>.gh,.v-A-2 .pn.grp>.rg,.v-A-2 .pn.grp>.sgr,.v-A-2 .pn.grp>.pgr{margin:0}
 
 /* ---------------------------------------------------------------- A-3 Heritage Compact（B1の密度・同梱基準の色） */
@@ -161,6 +162,9 @@ body.js .cand .frame.on{display:block}
   .frame .g4v>.col:last-child{grid-column:1/-1}
   .frame .kpis{grid-template-columns:repeat(3,1fr)}
   .frame .stick{position:static}
+  /* 狭幅では区間情報と同期補正を時系列の上に置き、補正の操作は横並びに戻す */
+  .frame .g21.vw>.stick{order:-1;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:var(--gap);align-items:start}
+  .frame .g21.vw .sync.stack{grid-template-columns:1fr}
   .frame .app{--sbw:200px}
   .frame .sg{grid-template-columns:170px minmax(0,1fr)}
   .frame .srw{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
@@ -176,6 +180,10 @@ body.js .cand .frame.on{display:block}
   .v-A-2 .nr{grid-template-columns:minmax(0,1fr) auto}
   .v-A-2 .nr .nm3{grid-column:1/-1;grid-row:2}
   .v-A-2 .strip{grid-template-columns:repeat(3,1fr)}
+  /* A-2の設定行は 3列（項目・入力300px・現在値220px）を詳細度の高い規則で持つため、狭幅でも明示して2段にする */
+  .v-A-2 .srw.a2{grid-template-columns:minmax(0,1fr) minmax(0,280px);row-gap:6px}
+  .v-A-2 .srw.a2 .sw{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:4px 16px}
+  .v-A-2 .srw.a2 .sv .inp.wide{max-width:none}
   .v-A-5 .hn .hl.st{grid-template-columns:minmax(0,1fr) 100px 200px auto}
   .v-A-5 .hl.st>.sub{display:none}
   .v-A-5 .hn .hl.rc{grid-template-columns:minmax(0,1fr) 70px 80px auto}
