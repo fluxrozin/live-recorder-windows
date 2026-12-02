@@ -447,6 +447,102 @@ def test_rv2_01_subtitle_delete_failure_and_ass_last_good_protection(tmp_path):
         engine.dispose()
 
 
+def test_ass_completion_follows_subtitle_inputs_not_comment_collection(tmp_path):
+    """収集が一部のみでも、両字幕入力が正常終端なら統合ASSは完了にする。"""
+    from live_recorder_windows.configuration import read_toml
+    from live_recorder_windows.subtitles import SubtitlePipeline
+
+    def cue(name: str, text: str) -> None:
+        name_path = tmp_path / name
+        name_path.write_text(f"1\n00:00:00,100 --> 00:00:00,800\n{text}\n", encoding="utf-8")
+
+    _, settings = read_toml(Path("config.toml"))
+    engine = open_database(tmp_path / "ass_collection.sqlite3", 5000)
+    try:
+        source = tmp_path / "source.mp4"
+        _make_sample_mp4(source)
+        now = datetime.now(UTC).isoformat()
+        sid = "c" * 32
+        with engine.begin() as conn:
+            bid = int(conn.execute(broadcasts.insert().values(
+                platform="fixture", external_id="ass-collection", account="u1", title="t",
+            )).inserted_primary_key[0])
+            conn.execute(sessions.insert().values(
+                id=sid, broadcast_id=bid, started_at=now, ended_at=now,
+                recording_state="valid", comment_state="partial", mode="instant",
+            ))
+
+        def add_segment(seg_id: str, stem: str, *, comment: str | None, prior_ass: str | None = None) -> Path:
+            video = tmp_path / f"{stem}.mp4"
+            video.write_bytes(source.read_bytes())
+            vol, fid = file_identity(video)
+            cue(f"{stem}_speech.srt", "発話")
+            speech = tmp_path / f"{stem}_speech.srt"
+            speech_vol, speech_fid = file_identity(speech)
+            values = {
+                "id": seg_id, "session_id": sid, "state": "valid",
+                "temporary_path": str(tmp_path / f"{stem}.part"),
+                "path": str(video), "volume_id": str(vol), "file_id": str(fid),
+                "duration_ms": 1000, "started_at": now, "size_bytes": video.stat().st_size,
+                "raw_retained": False, "segment_no": int(seg_id[-1]),
+                "speech_state": "completed", "speech_path": str(speech),
+                "speech_volume_id": str(speech_vol), "speech_file_id": str(speech_fid),
+                "ass_state": "pending",
+            }
+            if comment is None:
+                values.update(srt_state="held", srt_error="コメント収集状態: partial")
+            else:
+                cue(f"{stem}_comment.srt", comment)
+                comment_path = tmp_path / f"{stem}_comment.srt"
+                comment_vol, comment_fid = file_identity(comment_path)
+                values.update(
+                    srt_state="valid", srt_path=str(comment_path),
+                    srt_volume_id=str(comment_vol), srt_file_id=str(comment_fid),
+                )
+            if prior_ass is not None:
+                ass = video.with_suffix(".ass")
+                ass.write_text(prior_ass, encoding="utf-8")
+                ass_vol, ass_fid = file_identity(ass)
+                values.update(
+                    ass_state="completed", ass_path=str(ass), ass_last_good_path=str(ass),
+                    ass_volume_id=str(ass_vol), ass_file_id=str(ass_fid), ass_partial=False,
+                )
+            with engine.begin() as conn:
+                conn.execute(segments.insert().values(**values))
+            return video
+
+        pipe = SubtitlePipeline(engine, settings, None, Events())
+        fresh = add_segment("seg_collect_1", "fresh", comment="保存済みコメント")
+        for state in ("partial", "failed", "restricted", "active"):
+            with engine.begin() as conn:
+                conn.execute(sessions.update().where(sessions.c.id == sid).values(comment_state=state))
+            result = pipe.run_ass_for_segment("seg_collect_1")
+            assert result["ass_state"] == "completed", state
+        with engine.connect() as conn:
+            row = conn.execute(sa.select(segments).where(segments.c.id == "seg_collect_1")).first()
+        assert row.ass_partial is False and row.ass_error is None and row.ass_needs_regen is False
+        assert "保存済みコメント" in fresh.with_suffix(".ass").read_text(encoding="utf-8-sig")
+
+        held = add_segment("seg_collect_2", "held", comment=None)
+        held_result = pipe.run_ass_for_segment("seg_collect_2")
+        assert held_result["ass_state"] == "partial"
+        with engine.connect() as conn:
+            held_row = conn.execute(sa.select(segments).where(segments.c.id == "seg_collect_2")).first()
+        assert held_row.ass_error == "部分結果：コメント(held)なし"
+        assert "発話" in held.with_suffix(".ass").read_text(encoding="utf-8-sig")
+
+        with engine.begin() as conn:
+            conn.execute(sessions.update().where(sessions.c.id == sid).values(comment_state="partial"))
+        kept = add_segment("seg_collect_3", "kept", comment="置換後コメント", prior_ass="OLD\n")
+        kept_result = pipe.run_ass_for_segment("seg_collect_3")
+        assert kept_result["ass_state"] == "completed"
+        assert kept_result.get("preserved_last_good") is not True
+        replaced = kept.with_suffix(".ass").read_text(encoding="utf-8-sig")
+        assert "OLD" not in replaced and "置換後コメント" in replaced
+    finally:
+        engine.dispose()
+
+
 def test_rv2_02_tiktok_quality_and_comment_client_contract(tmp_path):
     import asyncio
     from types import SimpleNamespace

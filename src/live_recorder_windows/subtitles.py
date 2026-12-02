@@ -1079,10 +1079,7 @@ class SubtitlePipeline:
                     ))
                 return {"segment_id": seg_id, "ass_state": state}
 
-            collection_incomplete = sess.comment_state in {"partial", "failed", "active", "restricted"}
-            partial = (
-                not (cmt_ok or cmt_normal_empty) or not (sp_ok or sp_normal_empty) or collection_incomplete
-            )
+            partial = not (cmt_ok or cmt_normal_empty) or not (sp_ok or sp_normal_empty)
             # 要求§7.10: 既に完全な正常ASSがある場合に、片側再生成失敗・blockedで部分ASSへ劣化上書きしない
             if (
                 partial
@@ -1140,9 +1137,6 @@ class SubtitlePipeline:
                     ))
                 return {"segment_id": seg_id, "ass_state": "failed"}
 
-            partial = (
-                not (cmt_ok or cmt_normal_empty) or not (sp_ok or sp_normal_empty) or collection_incomplete
-            )
             partial_reason = None
             if partial:
                 missing = []
@@ -1152,8 +1146,6 @@ class SubtitlePipeline:
                     missing.append(f"コメント({seg.srt_state or '未処理'})")
                 if missing:
                     partial_reason = "部分結果：" + "・".join(missing) + "なし"
-                elif collection_incomplete:
-                    partial_reason = "部分結果：コメント収集が完了していません"
             with self.engine.begin() as connection:
                 connection.execute(segments.update().where(segments.c.id == seg_id).values(
                     ass_state="partial" if partial else "completed",
