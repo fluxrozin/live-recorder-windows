@@ -213,6 +213,12 @@ def test_twitcasting_probe_and_anonymous_ws_matching():
     assert parse_ws_anonymous_number({"movie_id": "123", "id": "555", "isAnonymous": True, "author": {"name": "匿名コメント#23"}}, "123") == ("555", 23)
     assert parse_ws_anonymous_number({"movie_id": "999", "id": "555", "isAnonymous": True, "author": {"name": "匿名コメント#23"}}, "123") is None
     assert parse_ws_anonymous_number({"movie_id": "123", "id": "555", "isAnonymous": False, "author": {"name": "匿名コメント#23"}}, "123") is None
+    assert parse_ws_anonymous_number(
+        {"type": "comment", "id": 989, "isAnonymous": True, "author": {"name": "匿名コメント#989"}}, "777",
+    ) == ("989", 989)
+    assert parse_ws_anonymous_number(
+        {"type": "gift", "id": 989, "isAnonymous": True, "author": {"name": "匿名コメント#989"}}, "777",
+    ) is None
 
 
 def test_retry_budget_suppression_gaps_and_monitor_grace(tmp_path):

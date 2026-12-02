@@ -527,17 +527,25 @@ ANONYMOUS_NAME_RE = re.compile(r"^匿名コメント#([1-9][0-9]{0,6})$")
 
 
 def parse_ws_anonymous_number(payload: dict, expected_movie_id: str) -> tuple[str, int] | None:
-    """視聴用WebSocketイベントから同一Movie ID・共通コメントIDの匿名番号を抽出する（要求§4.2.2）。"""
+    """視聴用WebSocketイベントから共通コメントIDの匿名番号を抽出する（要求§4.2.2）。
+
+    接続は eventpubsuburl.php で対象 Movie に限定される。実測イベントは
+    ``{"type":"comment","id":<共通コメントID>,"author":{"name":"匿名コメント#989"},"isAnonymous":true}``
+    で Movie ID を含まない。含まれる Movie ID が対象と違うときだけ捨てる。
+    """
     if not isinstance(payload, dict):
         return None
-    movie_id = str(payload.get("movie_id") or payload.get("movieId") or "")
-    if not movie_id or movie_id != expected_movie_id:
+    kind = payload.get("type")
+    if kind is not None and kind != "comment":
+        return None
+    raw_movie = payload["movie_id"] if "movie_id" in payload else payload.get("movieId")
+    if raw_movie is not None and str(raw_movie) != expected_movie_id:
         return None
     comment_id = str(payload.get("id") or "")
     if not DECIMAL_ID.fullmatch(comment_id):
         return None
     author = payload.get("author")
-    if not isinstance(author, dict) or not payload.get("isAnonymous"):
+    if not isinstance(author, dict) or payload.get("isAnonymous") is not True:
         return None
     name = author.get("name")
     if not isinstance(name, str):

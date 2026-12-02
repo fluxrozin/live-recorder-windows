@@ -142,8 +142,9 @@ def test_age_restriction_needs_explicit_evidence():
 
 def test_anonymous_number_requires_matching_movie():
     payload = {"id": "555", "isAnonymous": True, "author": {"name": "匿名コメント#23"}}
-    assert parse_ws_anonymous_number(payload, "123") is None
+    assert parse_ws_anonymous_number(payload, "123") == ("555", 23)
     assert parse_ws_anonymous_number({**payload, "movie_id": ""}, "123") is None
+    assert parse_ws_anonymous_number({**payload, "movie_id": "999"}, "123") is None
     assert parse_ws_anonymous_number({**payload, "movie_id": "123"}, "123") == ("555", 23)
 
 

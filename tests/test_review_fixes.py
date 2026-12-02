@@ -170,7 +170,7 @@ def test_r02_r03_budget_short_lock_monitor_probes_model_download_and_anon_ws(tmp
             async def recv(self):
                 if not self.sent:
                     self.sent = True
-                    return json.dumps({"movie_id": "777", "id": "9001", "isAnonymous": True, "author": {"name": "匿名コメント#42"}})
+                    return json.dumps([{"type": "comment", "id": 9001, "isAnonymous": True, "author": {"name": "匿名コメント#42"}}])
                 stop_ev.set()
                 raise TimeoutError
 
