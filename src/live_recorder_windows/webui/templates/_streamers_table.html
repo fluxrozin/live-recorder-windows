@@ -19,13 +19,25 @@
           {% if can_reorder %}<th scope="col" class="col-handle"><span class="sr-only">並べ替え</span></th>{% endif %}
           <th scope="col" class="col-account">配信者</th>
           <th scope="col" class="col-state">配信・稼働状態</th>
-          <th scope="col" class="col-settings">設定</th>
+          <th scope="col" class="col-settings">監視・自動録画</th>
+          <th scope="col" class="col-last">最終確認 / 録画</th>
           <th scope="col" class="right">操作</th>
-          <th scope="col">最終確認 / 録画</th>
         </tr>
       </thead>
       <tbody id="streamers-tbody">
+        {# A-2：既定順のときだけ、既定順（監視ON → 配信中 → …）のまとまりに見出しを入れる。並び順は変えない。 #}
+        {% set grouped = order_mode == "default" %}
+        {% set ns = namespace(prev=None) %}
         {% for r in rows %}
+        {% if grouped %}
+        {% set gkey = "live" if (r.monitoring_enabled and r.monitor_state == "LIVE") else ("mon" if r.monitoring_enabled else "off") %}
+        {% if gkey != ns.prev %}
+        {% set gcount = rows|selectattr("monitoring_enabled")|list|length if gkey != "off" else rows|rejectattr("monitoring_enabled")|list|length %}
+        {% set glive = rows|selectattr("monitoring_enabled")|selectattr("monitor_state", "equalto", "LIVE")|list|length %}
+        <tr class="group-row"><th scope="colgroup" colspan="{{ 6 if can_reorder else 5 }}">{{ {"live": "配信中", "mon": "監視中", "off": "監視OFF"}[gkey] }}<span class="muted">{{ glive if gkey == "live" else (gcount - glive if gkey == "mon" else gcount) }}名</span></th></tr>
+        {% set ns.prev = gkey %}
+        {% endif %}
+        {% endif %}
         <tr data-streamer-id="{{ r.id }}" data-name="{{ r.display_name }}" data-platform="{{ r.platform }}" data-nid="{{ r.normalized_id }}" data-mon="{{ 'true' if r.monitoring_enabled else 'false' }}" data-rec="{{ 'true' if r.recording_enabled else 'false' }}">
           {% if can_reorder %}
           <td class="col-handle">
@@ -38,6 +50,7 @@
               <div>
                 <strong>{{ r.display_name }}</strong>
                 <div class="sub">{{ r.platform|svc }} · @{{ r.normalized_id }} · <a href="/recordings?platform={{ r.platform }}&account={{ r.normalized_id }}">履歴</a></div>
+                <div class="sub last-seen-inline">確認 {{ r.last_checked_at|dt("%Y/%m/%d %H:%M:%S") if r.last_checked_at else "未確認" }} · 配信 {{ r.last_live_at|dt("%Y/%m/%d %H:%M:%S") if r.last_live_at else "記録なし" }} · 録画 {{ r.last_recorded_at|dt("%Y/%m/%d %H:%M:%S") if r.last_recorded_at else "記録なし" }}</div>
               </div>
             </div>
           </td>
@@ -49,37 +62,22 @@
             </span>
           </td>
           <td>
-            <div class="streamer-settings">
-              <div class="streamer-setting">
-                <span class="muted">監視</span>
-                <label class="toggle">
-                  <input type="checkbox" role="switch" data-toggle-mon="{{ r.id }}"{{ ' checked' if r.monitoring_enabled }} aria-label="{{ r.display_name }} の監視">
-                  <span class="track" aria-hidden="true"></span>
-                  <span>{{ "ON" if r.monitoring_enabled else "OFF" }}</span>
-                </label>
-              </div>
-              <div class="streamer-setting">
-                <span class="muted">自動録画</span>
-                <label class="toggle">
-                  <input type="checkbox" role="switch" data-toggle-rec="{{ r.id }}"{{ ' checked' if r.recording_enabled }}{{ ' disabled' if not r.monitoring_enabled }} aria-label="{{ r.display_name }} の自動録画（コメント収集含む）">
-                  <span class="track" aria-hidden="true"></span>
-                  <span>{{ "ON" if r.recording_enabled else "OFF" }}</span>
-                </label>
-              </div>
+            <div class="toggle-pair">
+              {{ ui.row_toggle("data-toggle-mon", r.id, r.monitoring_enabled, "監視", r.display_name ~ " の監視") }}
+              {{ ui.row_toggle("data-toggle-rec", r.id, r.recording_enabled, "自動録画", r.display_name ~ " の自動録画（コメント収集含む）", not r.monitoring_enabled) }}
             </div>
+          </td>
+          <td class="num last-seen">
+            <div>確認 {{ r.last_checked_at|dt("%Y/%m/%d %H:%M:%S") if r.last_checked_at else "未確認" }}</div>
+            <div class="sub">配信 {{ r.last_live_at|dt("%Y/%m/%d %H:%M:%S") if r.last_live_at else "記録なし" }} · 録画 {{ r.last_recorded_at|dt("%Y/%m/%d %H:%M:%S") if r.last_recorded_at else "記録なし" }}</div>
           </td>
           <td class="right nowrap">
             <span class="actions actions-end">
               <button type="button" class="btn btn-sm" data-check-streamer="{{ r.id }}"{{ ' disabled' if not r.monitoring_enabled }} aria-label="{{ r.display_name }} の配信状態を確認">確認</button>
-            <span class="field-error" data-action-notice="check:{{ r.id }}" role="status" hidden></span>
               <button type="button" class="btn btn-sm" data-edit-streamer="{{ r.id }}" aria-label="{{ r.display_name }} を編集">編集</button>
               <button type="button" class="btn btn-sm btn-danger" data-del-streamer="{{ r.id }}" data-del-name="{{ r.display_name }}" aria-label="{{ r.display_name }} を削除">削除</button>
             </span>
-          </td>
-          <td class="num">
-            <div>確認：{{ r.last_checked_at|dt("%Y/%m/%d %H:%M:%S") if r.last_checked_at else "未確認" }}</div>
-            <div class="sub">最終配信：{{ r.last_live_at|dt("%Y/%m/%d %H:%M:%S") if r.last_live_at else "記録なし" }}</div>
-            <div class="sub">録画：{{ r.last_recorded_at|dt("%Y/%m/%d %H:%M:%S") if r.last_recorded_at else "記録なし" }}</div>
+            <span class="field-error" data-action-notice="check:{{ r.id }}" role="status" hidden></span>
           </td>
         </tr>
         {% endfor %}

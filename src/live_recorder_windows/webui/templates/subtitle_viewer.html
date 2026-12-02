@@ -5,47 +5,61 @@
 <div class="page-head">
   <h1>字幕ビューワー</h1>
   <div class="actions">
-    <a class="btn" href="/subtitles?session_id={{ seg.session_id }}">字幕一覧</a>
+    <nav class="view-switch" aria-label="字幕の表示">
+      <a href="/subtitles?session_id={{ seg.session_id }}">区間一覧</a>
+      <a href="/subtitles/{{ segment_id }}" aria-current="page">統合ビューワー</a>
+    </nav>
     <a class="btn" href="/subtitles/session/{{ seg.session_id }}">コメント原文</a>
     <a class="btn" href="/recordings/{{ seg.session_id }}">録画詳細</a>
   </div>
 </div>
-<section class="panel" aria-labelledby="viewer-title">
-  <div class="panel-head">
-    <h2 id="viewer-title">{{ seg.account }} <span class="num">区間{{ seg.segment_no }}</span></h2>
-    <span class="muted">{{ seg.platform|svc }} · {{ seg.started_at|dt }} · 録画時間 {{ seg.duration_ms|hms(ms=True) }}</span>
+<div class="viewer-layout">
+  <div class="stack">
+    <form class="filters panel" method="get" action="/subtitles/{{ segment_id }}" aria-label="字幕ビューワーの絞り込み">
+      <div class="field"><label for="cue-kind">種別</label>
+        <select class="select" id="cue-kind" name="kind">
+          <option value="all"{{ ' selected' if kind == 'all' }}>すべて</option>
+          <option value="comment"{{ ' selected' if kind == 'comment' }}>コメント</option>
+          <option value="speech"{{ ' selected' if kind == 'speech' }}>発話</option>
+        </select></div>
+      <div class="field grow"><label for="cue-q">本文</label><input class="input" id="cue-q" name="q" type="search" value="{{ q }}"></div>
+      <input type="hidden" name="page_size" value="{{ size }}">
+      {% if previewing %}<input type="hidden" name="sync_offset_ms" value="{{ preview_offset }}">{% endif %}
+      <button type="submit" class="btn">絞り込む</button>
+      {% if q or kind != 'all' %}<a class="btn" href="/subtitles/{{ segment_id }}">解除</a>{% endif %}
+    </form>
+    <div data-region="subtitle-cues" data-src="/partials/subtitles/{{ segment_id }}?{{ qs({'q': q, 'kind': kind, 'page': page, 'page_size': size, 'sync_offset_ms': preview_offset if previewing else ''}) }}" data-on="speech history comments">{% include "_subtitle_cues.html" %}</div>
   </div>
-  <p class="sub">{{ seg.path|fname }}</p>
-  <div data-region="subtitle-status" data-src="/partials/subtitles/{{ segment_id }}/status" data-on="speech history comments">{% include "_subtitle_viewer_status.html" %}</div>
-  <form class="filters" id="sync-form-{{ segment_id }}" aria-label="コメント同期補正">
-    <div class="field"><label for="sync-{{ segment_id }}">コメント同期補正（ms）</label>
-      <input class="input input-num" id="sync-{{ segment_id }}" type="number" inputmode="numeric" step="1" min="-600000" max="600000" value="{{ preview_offset }}" data-base="{{ saved_offset }}" data-sync-offset="{{ segment_id }}" aria-describedby="sync-help-{{ segment_id }}">
-    </div>
-    <div class="actions">
-      <button type="button" class="btn btn-sm" data-offset-step="-100">−100</button>
-      <button type="button" class="btn btn-sm" data-offset-step="-10">−10</button>
-      <button type="button" class="btn btn-sm" data-offset-step="10">+10</button>
-      <button type="button" class="btn btn-sm" data-offset-step="100">+100</button>
-      <button type="button" class="btn btn-sm" data-offset-reset>リセット</button>
-      <button type="button" class="btn btn-sm" data-preview-offset="{{ segment_id }}">プレビューに反映</button>
-      <button type="button" class="btn btn-sm btn-primary" data-regen-comment="{{ segment_id }}"{{ ' disabled' if not can_save }}>保存して再生成</button>
-    </div>
-    <p class="sub" id="sync-help-{{ segment_id }}">正の値でコメントを遅らせ、負の値で早めます。音声の時刻は変わりません。プレビューはファイルを変更しません。</p>
-    <div class="field-error" data-action-notice="sync:{{ segment_id }}" role="status" hidden></div>
-  </form>
-  <form class="filters" method="get" action="/subtitles/{{ segment_id }}" aria-label="字幕ビューワーの絞り込み">
-    <div class="field"><label for="cue-kind">種別</label>
-      <select class="select" id="cue-kind" name="kind">
-        <option value="all"{{ ' selected' if kind == 'all' }}>すべて</option>
-        <option value="comment"{{ ' selected' if kind == 'comment' }}>コメント</option>
-        <option value="speech"{{ ' selected' if kind == 'speech' }}>発話</option>
-      </select></div>
-    <div class="field"><label for="cue-q">本文</label><input class="input" id="cue-q" name="q" type="search" value="{{ q }}"></div>
-    <input type="hidden" name="page_size" value="{{ size }}">
-    {% if previewing %}<input type="hidden" name="sync_offset_ms" value="{{ preview_offset }}">{% endif %}
-    <button type="submit" class="btn">絞り込む</button>
-    {% if q or kind != 'all' %}<a class="btn" href="/subtitles/{{ segment_id }}">解除</a>{% endif %}
-  </form>
-</section>
-<div data-region="subtitle-cues" data-src="/partials/subtitles/{{ segment_id }}?{{ qs({'q': q, 'kind': kind, 'page': page, 'page_size': size, 'sync_offset_ms': preview_offset if previewing else ''}) }}" data-on="speech history comments">{% include "_subtitle_cues.html" %}</div>
+  <aside class="viewer-side" aria-label="区間の状態と同期補正">
+    <section class="panel" aria-labelledby="viewer-title">
+      <div class="panel-head">
+        <h2 id="viewer-title">{{ seg.account }} <span class="num">区間{{ seg.segment_no }}</span></h2>
+      </div>
+      <p class="sub">{{ seg.platform|svc }} · <span class="num">{{ seg.started_at|dt }}</span> · 録画時間 <span class="num">{{ seg.duration_ms|hms(ms=True) }}</span></p>
+      <p class="sub break-anywhere">{{ seg.path|fname }}</p>
+      <div data-region="subtitle-status" data-src="/partials/subtitles/{{ segment_id }}/status" data-on="speech history comments">{% include "_subtitle_viewer_status.html" %}</div>
+    </section>
+    <section class="panel" aria-labelledby="sync-title">
+      <div class="panel-head"><h2 id="sync-title">コメント同期補正</h2></div>
+      <form class="sync-form" id="sync-form-{{ segment_id }}" aria-label="コメント同期補正">
+        <div class="field"><label for="sync-{{ segment_id }}">補正（ms）</label>
+          <input class="input input-num" id="sync-{{ segment_id }}" type="number" inputmode="numeric" step="1" min="-600000" max="600000" value="{{ preview_offset }}" data-base="{{ saved_offset }}" data-sync-offset="{{ segment_id }}" aria-describedby="sync-help-{{ segment_id }}">
+        </div>
+        <div class="actions">
+          <button type="button" class="btn btn-sm" data-offset-step="-100">−100</button>
+          <button type="button" class="btn btn-sm" data-offset-step="-10">−10</button>
+          <button type="button" class="btn btn-sm" data-offset-step="10">+10</button>
+          <button type="button" class="btn btn-sm" data-offset-step="100">+100</button>
+          <button type="button" class="btn btn-sm" data-offset-reset>リセット</button>
+        </div>
+        <div class="actions">
+          <button type="button" class="btn btn-sm" data-preview-offset="{{ segment_id }}">プレビューに反映</button>
+          <button type="button" class="btn btn-sm btn-primary" data-regen-comment="{{ segment_id }}"{{ ' disabled' if not can_save }}>保存して再生成</button>
+        </div>
+        <p class="sub" id="sync-help-{{ segment_id }}">正の値でコメントを遅らせ、負の値で早めます。音声の時刻は変わりません。プレビューはファイルを変更しません。</p>
+        <div class="field-error" data-action-notice="sync:{{ segment_id }}" role="status" hidden></div>
+      </form>
+    </section>
+  </aside>
+</div>
 {% endblock %}

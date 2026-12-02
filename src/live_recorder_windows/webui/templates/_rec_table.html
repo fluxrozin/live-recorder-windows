@@ -1,38 +1,34 @@
 {% import "_ui.html" as ui %}
 {% set params = {"platform": platform, "mode": mode, "account": account|default(""), "state": state|default(""), "date_from": date_from|default(""), "date_to": date_to|default(""), "page_size": size} %}
-<section class="panel panel-flush" aria-labelledby="rec-title">
+<section class="panel panel-grouped" aria-labelledby="rec-title">
   <div class="panel-head"><h2 id="rec-title">取得履歴（{{ total|num }}件）</h2></div>
   {% if rows %}
-  <div class="table-wrap" tabindex="0" role="region" aria-label="表（横にスクロールできます）">
-    <table class="table">
-      <caption class="sr-only">録画セッション履歴</caption>
-      <thead><tr><th scope="col">配信者・方式</th><th scope="col">取得・配信日時</th><th scope="col" class="right">録画時間</th><th scope="col" class="right">サイズ</th><th scope="col" class="right">コメント</th><th scope="col">取得結果</th><th scope="col">字幕</th></tr></thead>
-      <tbody>
-        {% for r in rows %}
-        <tr data-session="{{ r.id }}">
-          <td><div class="person">{{ ui.avatar(r.account, r.platform ~ ":" ~ r.account) }}<div>
-            <a id="recording-{{ r.id }}" href="/recordings/{{ r.id }}?{{ qs(params, page=page) }}">{{ r.account }}</a>
-            <div>{{ (r.title or "")|trim or "無題" }}</div>
-            <div class="sub">{{ r.platform|svc }} · {{ r.mode|mode }}</div>
-          </div></div></td>
-          <td class="num nowrap">
-            <div>取得 {{ r.started_at|dt("%Y/%m/%d %H:%M:%S") }} — {% if r.ended_at %}{{ r.ended_at|dt("%Y/%m/%d %H:%M:%S") }}{% elif r.end_reason == "manual_stop" %}手動停止のため不明{% elif r.end_reason == "interrupted" %}中断のため不明{% else %}未確定{% endif %}</div>
-            <div class="sub">配信 {% if r.platform_started_at %}{{ r.platform_started_at|dt("%Y/%m/%d %H:%M:%S") }}{% else %}開始未確認{% endif %} — {% if r.platform_ended_at %}{{ r.platform_ended_at|dt("%Y/%m/%d %H:%M:%S") }}{% elif r.end_reason == "manual_stop" %}手動停止のため不明{% else %}終了未確認{% endif %}</div>
-          </td>
-          <td class="right num nowrap">{{ r.duration_ms|hms(ms=True) }}</td>
-          <td class="right num nowrap">{{ r.size_bytes|size }}<div class="sub">{{ (r.file_count or 0)|num }} ファイル</div></td>
-          <td class="right num nowrap">{% if r.comments %}<a href="/subtitles/session/{{ r.id }}">{{ r.comments|num }} 件</a>{% else %}0 件{% endif %}<div class="sub">{{ r.comment_state|cmt }}</div></td>
-          <td>{{ ui.history_badges(r) }}</td>
-          <td>
-            <div>コメントSRT {{ (r.srt_states or "未生成").split(",")|sort|map("srt")|join("、") }}</div>
-            <div>音声SRT {{ (r.speech_states or "未生成").split(",")|sort|map("sp")|join("、") }}</div>
-            <div>ASS {{ (r.ass_states or "未生成").split(",")|sort|map("ass")|join("、") }}</div>
-          </td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
-  </div>
+  {# A-2：取得開始日ごとのまとまり。並び順は変えず、日付が変わる位置に見出しを入れる。 #}
+  {% set ns = namespace(day=None) %}
+  {% for r in rows %}
+  {% set day = r.started_at|dt("%Y/%m/%d") %}
+  {% if day != ns.day %}
+  {% if ns.day is not none %}</ul>{% endif %}
+  <h3 class="group-head"><span class="num">{{ day }}</span></h3>
+  <ul class="rich-rows" role="list" aria-label="{{ day }} の録画セッション">
+  {% set ns.day = day %}
+  {% endif %}
+    <li class="rec-row" data-session="{{ r.id }}">
+      <div class="person">{{ ui.avatar(r.account, r.platform ~ ":" ~ r.account) }}<div>
+        <a id="recording-{{ r.id }}" class="rich-name" href="/recordings/{{ r.id }}?{{ qs(params, page=page) }}">{{ r.account }}</a>
+        <div>{{ (r.title or "")|trim or "無題" }}</div>
+        <div class="sub">{{ r.platform|svc }} · {{ r.mode|mode }} · 取得 <span class="num">{{ r.started_at|dt("%H:%M:%S") }}</span> — {% if r.ended_at %}<span class="num">{{ r.ended_at|dt("%Y/%m/%d %H:%M:%S") }}</span>{% elif r.end_reason == "manual_stop" %}手動停止のため不明{% elif r.end_reason == "interrupted" %}中断のため不明{% else %}未確定{% endif %}</div>
+        <div class="sub">配信 {% if r.platform_started_at %}<span class="num">{{ r.platform_started_at|dt("%Y/%m/%d %H:%M:%S") }}</span>{% else %}開始未確認{% endif %} — {% if r.platform_ended_at %}<span class="num">{{ r.platform_ended_at|dt("%Y/%m/%d %H:%M:%S") }}</span>{% elif r.end_reason == "manual_stop" %}手動停止のため不明{% else %}終了未確認{% endif %}</div>
+      </div></div>
+      <div class="trio">
+        <span><b>{{ r.duration_ms|hms(ms=True) }}</b><small>録画時間</small></span>
+        <span><b>{{ r.size_bytes|size }}</b><small>{{ (r.file_count or 0)|num }} ファイル</small></span>
+        <span><b>{% if r.comments %}<a href="/subtitles/session/{{ r.id }}" aria-label="コメント {{ r.comments|num }} 件の原文">{{ r.comments|num }}</a>{% else %}0{% endif %}</b><small>{{ r.comment_state|cmt }}</small></span>
+      </div>
+      <div class="rec-state">{{ ui.history_badges(r) }}{{ ui.sub_chips(r) }}</div>
+    </li>
+  {% if loop.last %}</ul>{% endif %}
+  {% endfor %}
   {{ ui.pager("/recordings", params, page, pages, total) }}
   {% elif page > 1 %}
   <div class="empty"><h2>このページにはデータがありません</h2><p><a href="/recordings?{{ qs(params) }}">最初のページへ戻る</a></p></div>

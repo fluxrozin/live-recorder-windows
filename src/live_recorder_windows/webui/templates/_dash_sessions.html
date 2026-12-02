@@ -1,5 +1,5 @@
 {% import "_ui.html" as ui %}
-<section class="panel panel-flush" aria-labelledby="sessions-title">
+<section class="panel panel-grouped" aria-labelledby="sessions-title">
   <div class="panel-head">
     <h2 id="sessions-title">稼働中セッション（{{ rows|length }}件）</h2>
     <a class="btn btn-sm" href="/recordings">録画履歴</a>
@@ -13,31 +13,27 @@
   </div>
   {% endif %}
   {% if rows %}
-  <div class="table-wrap" tabindex="0" role="region" aria-label="表（横にスクロールできます）">
-    <table class="table priority-table session-priority-table">
-      <caption class="sr-only">稼働中の録画セッション</caption>
-      <thead>
-        <tr><th scope="col" class="col-account">配信者・方式</th><th scope="col" class="col-state">状態</th><th scope="col" class="col-operation">操作</th><th scope="col">取得量</th></tr>
-      </thead>
-      <tbody>
-        {% for r in rows %}
-        <tr data-session="{{ r.id }}">
-          <td><div class="person"><div>{% if r.registered %}<a href="/recordings/{{ r.id }}">{{ r.account }}</a>{% else %}<strong>{{ r.account }}</strong>{% endif %}<div class="sub">{{ r.platform|svc }} · {{ r.mode|mode }}</div>{% if r.title %}<div class="sub">{{ r.title }}</div>{% endif %}</div></div></td>
-          <td>{% if r.broadcast_ended %}{{ ui.badge("idle", "配信終了") }}{% elif r.broadcast_id %}{{ ui.badge("live", "配信を検知") }}{% endif %}{{ ui.session_badges(r) }}</td>
-          <td class="actions-cell">{% if r.stopping %}<span class="muted">停止処理中</span>{% else %}<button type="button" class="btn btn-sm btn-danger" data-stop="{{ r.id }}" data-name="{{ r.account }}" aria-label="{{ r.account }}の録画を停止">{{ ui.icon("stop") }}停止</button>{% endif %}<span class="field-error" data-action-notice="stop:{{ r.id }}" role="status" hidden></span></td>
-          <td>
-            <div class="row-metrics">
-              <span>取得開始 <span class="num">{{ r.started|dt }}</span></span>
-              <span>取得経過 <span class="num">{% if r.recording %}<span data-elapsed-from="{{ r.started|iso }}">{{ r.elapsed|hms }}</span>{% else %}—{% endif %}</span></span>
-              <span>サイズ <span class="num" data-live-size="{{ r.id }}">{{ r.size_bytes|size }}</span></span>
-              <span>コメント <span class="num"><span data-live-comments="{{ r.id }}">{{ r.comments|num }}</span> 件</span></span>
-            </div>
-          </td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
-  </div>
+  <ul class="rich-rows" role="list" aria-label="稼働中の録画セッション">
+    {% for r in rows %}
+    <li class="rich-row" data-session="{{ r.id }}">
+      <div class="rich-main">
+        {# UI§8.1.1：ダッシュボードの稼働中セッションには頭文字アバターを置かない #}
+        <div>
+          {% if r.registered %}<a class="rich-name" href="/recordings/{{ r.id }}">{{ r.account }}</a>{% else %}<strong class="rich-name">{{ r.account }}</strong>{% endif %}
+          <div class="sub">{{ r.platform|svc }} · {{ r.mode|mode }} · 取得開始 <span class="num">{{ r.started|dt }}</span></div>
+          {% if r.title %}<div class="sub">{{ r.title }}</div>{% endif %}
+          <span class="badges">{% if r.broadcast_ended %}{{ ui.badge("idle", "配信終了") }}{% elif r.broadcast_id %}{{ ui.badge("live", "配信を検知") }}{% endif %}{{ ui.session_badges(r) }}</span>
+        </div>
+      </div>
+      <div class="trio">
+        <span><b>{% if r.recording %}<span data-elapsed-from="{{ r.started|iso }}">{{ r.elapsed|hms }}</span>{% else %}—{% endif %}</b><small>取得経過</small></span>
+        <span><b data-live-size="{{ r.id }}">{{ r.size_bytes|size }}</b><small>サイズ</small></span>
+        <span><b><span data-live-comments="{{ r.id }}">{{ r.comments|num }}</span></b><small>コメント</small></span>
+      </div>
+      <div class="row-end">{% if r.stopping %}<span class="muted">停止処理中</span>{% else %}<button type="button" class="btn btn-sm btn-danger" data-stop="{{ r.id }}" data-name="{{ r.account }}" aria-label="{{ r.account }}の録画を停止">{{ ui.icon("stop") }}停止</button>{% endif %}<span class="field-error" data-action-notice="stop:{{ r.id }}" role="status" hidden></span></div>
+    </li>
+    {% endfor %}
+  </ul>
   {% else %}
   <div class="empty"><h2>稼働中のセッションはありません</h2>
     {% if not system.media_ready %}<p><a href="/settings#cat-0">録画・保存の設定</a>で録画先を確認してください。</p>

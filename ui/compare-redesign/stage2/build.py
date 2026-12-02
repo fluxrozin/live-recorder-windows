@@ -135,7 +135,6 @@ def pager(n, unit="件"):
 
 # ---- 統合ビューワー（共通の中身。変種は配置を変える）
 def viewer_summary():
-    s = SEG[0]
     return (f'<div class="vsum"><div><span class="sub">コメントSRT</span><b>{stbadge("完了")} 80 件</b></div><div><span class="sub">音声SRT</span><b>{stbadge("完了")} 42 cue</b></div>'
             f'<div><span class="sub">統合ASS</span><b>{stbadge("完了")}</b></div></div>')
 

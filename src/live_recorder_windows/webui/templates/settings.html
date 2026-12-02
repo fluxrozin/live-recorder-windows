@@ -14,8 +14,8 @@
   <div>
     {% for name in categories %}
     {% set ci = loop.index0 %}
-    <section class="panel" role="tabpanel" id="cat-{{ ci }}" aria-labelledby="tab-{{ ci }}"{{ ' hidden' if ci != 0 }}>
-      <div class="panel-head"><h2{% if ci == 3 %} id="credentials"{% endif %}>{{ name }}</h2></div>
+    <section class="panel settings-panel" role="tabpanel" id="cat-{{ ci }}" aria-labelledby="tab-{{ ci }}"{{ ' hidden' if ci != 0 }}>
+      <div class="panel-head"><h2{% if name == "認証情報" %} id="credentials"{% endif %}>{{ name }}</h2></div>
       {% for r in rows if r.category == ci %}
       <div class="setting-row" data-row="{{ r.key }}">
         <div>
@@ -46,9 +46,9 @@
         </div>
       </div>
       {% endfor %}
-      {% if ci == 1 %}
-      <div class="panel-head cred-head"><h2>モデル管理（明示取得のみ）</h2></div>
-      <p class="sub">音声認識モデルは起動・推論・診断時に自動取得しません。許可済みの配布元から明示操作でのみ取得します。</p>
+      {% if name == "音声字幕" %}
+      <div class="group-head cred-head"><h3>モデル管理（明示取得のみ）</h3></div>
+      <p class="sub panel-body">音声認識モデルは起動・推論・診断時に自動取得しません。許可済みの配布元から明示操作でのみ取得します。</p>
       <div data-region="models" data-src="/api/v1/models" data-on="settings speech system">
       {% for m in models %}
       <div class="setting-row" data-model-row="{{ m.name }}">
@@ -70,14 +70,14 @@
       {% endfor %}
       </div>
       {% endif %}
-      {% if ci == 2 %}
-      <div class="font-preview" aria-label="フォントの見え方">
+      {% if name == "表示" %}
+      <div class="font-preview panel-body" aria-label="フォントの見え方">
         <p class="preview-win"><span class="muted">Windows標準</span><br>録画中 2件 · コメント収集中 1,284件 · 00:50:27 · 2.4 GiB · ABC abc 0123</p>
         <p class="preview-noto"><span class="muted">Noto Sans JP</span><br>録画中 2件 · コメント収集中 1,284件 · 00:50:27 · 2.4 GiB · ABC abc 0123</p>
       </div>
       {% endif %}
-      {% if ci == 3 %}
-      <p class="sub">登録した値は画面・API・ログに表示されません。空欄では何も変更しません。登録・削除した内容は、再起動後に反映されます。</p>
+      {% if name == "認証情報" %}
+      <p class="sub panel-body">登録した値は画面・API・ログに表示されません。空欄では何も変更しません。登録・削除した内容は、再起動後に反映されます。</p>
       {% for s in secrets %}
       <form class="setting-row" data-secret="{{ s.ref }}" novalidate>
         <div><div class="setting-name"><label for="s-{{ s.ref }}">{{ s.label }}</label></div>

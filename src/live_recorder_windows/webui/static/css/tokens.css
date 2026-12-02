@@ -1,4 +1,4 @@
-/* 採用UI C2 Telemetry Console のデザイントークン（単一ライトテーマ）。画面側で数値を直書きせずここを参照する。 */
+/* 採用UI A-2 Heritage Grouped のデザイントークン（単一ライトテーマ）。画面側で数値を直書きせずここを参照する。 */
 :root {
   --lr-bg: #F5F6F8;
   --lr-sidebar: #EEF0F3;
@@ -51,13 +51,22 @@
   /* 余白スケール・角丸・寸法 */
   --lr-s1: 4px; --lr-s2: 8px; --lr-s3: 12px; --lr-s4: 16px; --lr-s5: 20px; --lr-s6: 24px; --lr-s7: 32px;
   --lr-r-sm: 4px; --lr-r-md: 6px; --lr-r-lg: 8px; --lr-r-dialog: 12px;
-  --lr-sidebar-w: 224px;
+  --lr-sidebar-w: 232px;
   --lr-topbar-h: 52px;
   --lr-content-max: 1320px;
   --lr-control-h: 36px;
   --lr-control-h-sm: 30px;
   --lr-shadow-float: 0 4px 14px rgb(18 25 38 / 9%);
+  --lr-shadow-raised: 0 1px 2px rgb(18 25 38 / 8%);
   --lr-motion: 140ms ease;
+  --lr-on-dark-error: #FF8A92;
+
+  /* A-2 のグループ行。数値・状態の列は固定トラックで揃える（内容幅にしない）。 */
+  --lr-row-pad-x: 18px;
+  --lr-trio-w: 300px;
+  --lr-chips-w: 284px;
+  --lr-danger-hover: #A82B34;
+  --lr-error-text: #8F1D27;
 }
 
 html { font-size: 16px; }

@@ -32,6 +32,34 @@
 </span>
 {% endmacro %}
 
+{# 字幕1種の状態チップ。states は単一値または区間ごとの値のカンマ区切り。表示語は既存の状態ラベルを使う。 #}
+{% macro sub_chip(label, states, label_filter) %}
+{% set values = (states or "").split(",")|reject("equalto", "")|list %}
+{% if not values %}<span class="chip chip-idle"><span>{{ label }}</span>未生成</span>
+{% else %}
+{% if "failed" in values %}{% set k = "err" %}
+{% elif "held" in values or "blocked" in values or "partial" in values %}{% set k = "warn" %}
+{% elif "running" in values %}{% set k = "run" %}
+{% elif values|reject("in", ["valid", "completed"])|list|length == 0 %}{% set k = "ok" %}
+{% else %}{% set k = "idle" %}{% endif %}
+<span class="chip chip-{{ k }}"><span>{{ label }}</span>{% if k == "err" %}<span aria-hidden="true">✕</span>{% endif %}{{ values|sort|map(label_filter)|join("、") }}</span>
+{% endif %}
+{% endmacro %}
+
+{% macro sub_chips(row) %}
+<span class="chips">{{ sub_chip("コメント", row.srt_states, "srt") }}{{ sub_chip("音声", row.speech_states, "sp") }}{{ sub_chip("ASS", row.ass_states, "ass") }}</span>
+{% endmacro %}
+
+{# 一覧行の切替。最後の要素は JS が ON/OFF に書き換える状態文言（画面外）。見えるラベルは項目名。 #}
+{% macro row_toggle(attr, id, checked, name, aria, disabled=False) %}
+<label class="toggle">
+  <input type="checkbox" role="switch" {{ attr }}="{{ id }}"{{ ' checked' if checked }}{{ ' disabled' if disabled }} aria-label="{{ aria }}">
+  <span class="track" aria-hidden="true"></span>
+  <span class="toggle-name" aria-hidden="true">{{ name }}</span>
+  <span class="sr-only">{{ "ON" if checked else "OFF" }}</span>
+</label>
+{% endmacro %}
+
 {% macro broadcaster(field_id, account, choices) %}
 <select class="select" id="{{ field_id }}" name="account">
   <option value="">すべて</option>

@@ -345,7 +345,7 @@
 | 13.7   | 13.7 フォーム変更・検証・離脱の契約                  | [ui-spec.md](ui-spec.md#u-13-7)                           |
 | 14     | 14. PC対応・アクセシビリティ                         | [design-system.md](design-system.md#u-14)                 |
 | 14.1   | 14.1 対応幅                                          | [design-system.md](design-system.md#u-14-1)               |
-| 14.2   | 14.2 WCAG 2.2 AA適合必須のUI                         | [design-system.md](design-system.md#u-14-2)               |
+| 14.2   | 14.2 WCAG 2.2を参考にしたUI                         | [design-system.md](design-system.md#u-14-2)               |
 | 14.3   | 14.3 情報デザインのストレス検証                      | [verification-catalog.md](verification-catalog.md#u-14-3) |
 | 14.4   | 14.4 テスト基盤による独立UIプレビュー                | [verification-catalog.md](verification-catalog.md#u-14-4) |
 | 14.5   | 14.5 UI自動品質検査と証跡                            | [verification-catalog.md](verification-catalog.md#u-14-5) |

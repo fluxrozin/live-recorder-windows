@@ -4,6 +4,10 @@
 <div class="page-head">
   <h1>字幕</h1>
   <div class="actions">
+    <nav class="view-switch" aria-label="字幕の表示">
+      <a href="/subtitles" aria-current="page">区間一覧</a>
+      {% if rows %}<a href="/subtitles/{{ rows[0].id }}">統合ビューワー</a>{% else %}<span aria-disabled="true">統合ビューワー</span>{% endif %}
+    </nav>
     <a class="btn" href="/subtitles/search">横断検索</a>
     <button type="button" class="btn btn-primary" id="retry-failed-speech" data-open="speech-retry-dialog"{{ ' disabled' if not summary.failed }}>失敗した {{ summary.failed|num }} 件を一括再試行</button>
   </div>

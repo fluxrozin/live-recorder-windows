@@ -17,7 +17,7 @@
       </tr></thead>
       <tbody>
         {% for row in rows %}
-        <tr>
+        <tr{% if row.kind == "speech" %} class="is-speech"{% endif %}>
           <td class="num nowrap">
             {% if row.absolute_at %}
             <time datetime="{{ row.absolute_at }}">{{ row.absolute_at|dtms }}</time>
@@ -30,7 +30,7 @@
             <span>{{ row.start_ms|cue }}</span>
             <div class="sub">{{ row.end_ms|cue }}</div>
           </td>
-          <td>{% if row.kind == "speech" %}発話{% else %}コメント{% endif %}</td>
+          <td>{% if row.kind == "speech" %}<span class="kind kind-speech">発話</span>{% else %}<span class="kind kind-comment">コメント</span>{% endif %}</td>
           <td>{% if row.kind == "speech" %}—{% else %}{{ ui.author(row) }}{% endif %}</td>
           <td class="break-anywhere comment-body">{{ row.body }}</td>
         </tr>
