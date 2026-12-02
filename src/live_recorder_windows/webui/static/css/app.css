@@ -124,6 +124,8 @@ html:is([data-stale="true"], [data-hidden="true"]) .badge.pulse i { animation: n
 .metric.is-speech .metric-value, .metric.is-speech .metric-label { color: var(--lr-accent); }
 .layout-main { display: grid; grid-template-columns: minmax(0, 1.9fr) minmax(0, 1fr); gap: 18px; align-items: start; }
 .stack { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
+/* 部分更新の枠がページの縦積みを途切れさせないよう、直下の更新枠も同じ間隔で積む。 */
+.main > [data-region]:not([hidden]), .stack > [data-region]:not([hidden]) { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
 .kv > div { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--lr-border); }
 .kv > div:last-child { border-bottom: 0; }
 .kv dt { color: var(--lr-text-muted); }
