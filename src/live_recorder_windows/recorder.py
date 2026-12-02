@@ -137,6 +137,7 @@ class Recorder:
         self.lock = threading.RLock()
         self.ready_media = False
         self._uncertain: dict[tuple[str, str], dict] = {}
+        self.auto_holds: dict[tuple[str, str], str] = {}
         self.ticker_stop = threading.Event()
         self._reset_live_changes()
 
@@ -144,9 +145,10 @@ class Recorder:
     def recover_interrupted(self) -> int:
         """未確定の取得は閉じない。held のまま同一LIVEの再確認で同じセッションへ戻せるようにする。"""
         now_iso = datetime.now(UTC).isoformat()
-        if hasattr(self, "settings"):
-            recover_publishing_segments(self.engine, self.settings)
-        recover_recording_parts(self.engine, now_iso)
+        settings = self.settings if hasattr(self, "settings") else None
+        if settings is not None:
+            recover_publishing_segments(self.engine, settings)
+        recover_recording_parts(self.engine, now_iso, settings)
         with self.engine.begin() as connection:
             rows = connection.execute(sa.select(sessions, streamers.c.monitoring_enabled, streamers.c.registered,
                                                streamers.c.archived_at).select_from(
@@ -305,6 +307,26 @@ class Recorder:
             return False, "保存先が使えないため録画を開始できません"
         return True, ""
 
+    def clear_auto_hold(self, platform: str, account: str) -> None:
+        """自動録画を見送る理由が消えたとき、一覧の表示も消す。"""
+        self._set_auto_hold(platform, account, None)
+
+    def auto_hold(self, platform: str, account: str) -> str | None:
+        with self.lock:
+            return self.auto_holds.get((platform, account))
+
+    def _set_auto_hold(self, platform: str, account: str, code: str | None) -> None:
+        key = (platform, account)
+        with self.lock:
+            previous = self.auto_holds.get(key)
+            if code is None:
+                self.auto_holds.pop(key, None)
+            else:
+                self.auto_holds[key] = code
+            changed = self.auto_holds.get(key) != previous
+        if changed:
+            self.events.notify("streamers")
+
     def _retarget(self, item: Active, session_id: str) -> None:
         """同一LIVEの未終了セッションへ、開始時に発行したIDを付け替える。"""
         if session_id == item.id:
@@ -377,27 +399,34 @@ class Recorder:
                     "auto recording skipped platform=%s account=%s reason=end_state_unpersisted",
                     broadcast.platform, broadcast.account,
                 )
+                self._set_auto_hold(broadcast.platform, broadcast.account, "end_state_unpersisted")
                 return None
             ok, reason = self.availability()
             if not ok:
+                code = "scheduler_disabled" if "disable_scheduler" in reason else "media_unavailable"
                 logger.warning("auto recording skipped platform=%s account=%s reason=%s", broadcast.platform, broadcast.account, reason)
+                self._set_auto_hold(broadcast.platform, broadcast.account, code)
                 return None
             if len(self.active) >= self.settings["recording"]["max_concurrent_recordings"]:
                 logger.warning("auto recording skipped platform=%s account=%s reason=max_concurrent_recordings", broadcast.platform, broadcast.account)
+                self._set_auto_hold(broadcast.platform, broadcast.account, "max_concurrent_recordings")
                 return None
             for existing in self.active.values():
                 if existing.platform == broadcast.platform and existing.account == broadcast.account:
+                    self._set_auto_hold(broadcast.platform, broadcast.account, None)
                     return None
             if broadcast.platform == "twitcasting":
                 try:
                     self._require_twitcasting()
                 except Rejected as exc:
                     logger.warning("auto recording skipped platform=twitcasting account=%s reason=%s", broadcast.account, exc.message)
+                    self._set_auto_hold(broadcast.platform, broadcast.account, "twitcasting_auth")
                     return None
                 runner = self._run_twitcasting
             elif broadcast.platform == "tiktok":
                 runner = self._run_tiktok
             else:
+                self._set_auto_hold(broadcast.platform, broadcast.account, None)
                 return None
             with self.engine.connect() as connection:
                 registered = connection.execute(sa.select(streamers.c.recording_enabled).where(
@@ -406,16 +435,19 @@ class Recorder:
                     streamers.c.archived_at.is_(None), streamers.c.monitoring_enabled.is_(True),
                 )).first()
                 if registered is None or not (registered.recording_enabled or resume_instant):
+                    self._set_auto_hold(broadcast.platform, broadcast.account, None)
                     return None
                 row = find_broadcast(connection, broadcast)
                 if row and (row.platform_ended_at or (not resume_instant and (
                     row.auto_suppressed_at or is_auto_recording_blocked(self.engine, row.id, connection=connection)[0]
                 ))):
+                    self._set_auto_hold(broadcast.platform, broadcast.account, None)
                     return None
             url = canonical_watch_url(broadcast.platform, broadcast.account)
             mode = "instant" if resume_instant else "auto"
             parked = self.open_session_id(broadcast.platform, broadcast.account, broadcast, mode=mode)
             if resume_instant and not parked:
+                self._set_auto_hold(broadcast.platform, broadcast.account, None)
                 return None
             item = Active(
                 parked or uuid4().hex, broadcast.platform, broadcast.account, mode,
@@ -424,6 +456,7 @@ class Recorder:
             )
             item.thread = threading.Thread(target=self._guard, args=(item, runner, url), name="capture-" + item.id[:8])
             self.active[item.id] = item
+            self._set_auto_hold(broadcast.platform, broadcast.account, None)
             item.thread.start()
         self.events.notify("sessions", "dashboard", "streamers")
         return {"session_id": item.id, "state": "accepted", "platform": broadcast.platform, "mode": mode}

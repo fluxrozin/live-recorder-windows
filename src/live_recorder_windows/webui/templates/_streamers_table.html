@@ -45,7 +45,7 @@
             <span class="badges">
               {% set kind, label = monitor_badge(r.monitor_state, r.last_error) %}
               {{ ui.badge(kind, label, r.monitor_state == "LIVE") }}
-              {% if r.active_session %}{{ ui.session_badges(r.active_session) }}{% endif %}
+              {% if r.active_session %}{{ ui.session_badges(r.active_session) }}{% elif r.auto_hold %}{{ ui.badge("warn", r.auto_hold) }}{% endif %}
             </span>
           </td>
           <td>

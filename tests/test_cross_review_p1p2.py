@@ -385,7 +385,7 @@ def test_repeated_duplicate_page_keeps_saved_cursor(tmp_path):
 
 
 def test_twitcasting_repeated_empty_page_is_one_gap(tmp_path):
-    """総件数だけあって本文が空の応答は、同じ収集の間は欠損を1件にまとめる。"""
+    """総件数だけあって本文が空のまま終わる収集は、境界未照合を1件だけ残す。"""
     _, settings = read_toml(Path("config.toml"))
     settings["monitoring"]["twitcasting_min_gap_seconds"] = 0
     settings["comments"]["twitcasting"]["twitcasting_comment_poll_seconds"] = 0.01
@@ -427,9 +427,66 @@ def test_twitcasting_repeated_empty_page_is_one_gap(tmp_path):
             )
         assert status == "failed"
         with engine.connect() as conn:
-            reasons = conn.execute(sa.select(collection_gaps.c.reason).where(collection_gaps.c.session_id == sid)).scalars().all()
-        assert reasons == ["twitcasting_comment_gap"]
+            rows = conn.execute(sa.select(collection_gaps.c.gap_kind, collection_gaps.c.reason).where(
+                collection_gaps.c.session_id == sid,
+            )).all()
+        assert [(row.gap_kind, row.reason) for row in rows] == [("boundary_unknown", "twitcasting_comment_gap")]
         assert calls["n"] >= 3
+    finally:
+        engine.dispose()
+
+
+def test_twitcasting_page_gap_is_dropped_when_the_next_poll_reaches(tmp_path):
+    """次の取得で境界まで届いたページ不一致は、欠損にも収集失敗にもしない。"""
+    _, settings = read_toml(Path("config.toml"))
+    settings["monitoring"]["twitcasting_min_gap_seconds"] = 0
+    settings["comments"]["twitcasting"]["twitcasting_comment_poll_seconds"] = 0.01
+    settings["recording"]["reconnect_max_attempts"] = 5
+    engine = open_database(tmp_path / "comments.sqlite3", 5000)
+    calls = {"n": 0}
+    stop = threading.Event()
+    created = int(datetime.now(UTC).timestamp())
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "current_live" in str(req.url):
+            return httpx.Response(200, json={"movie": {
+                "id": "777", "is_live": True, "is_protected": False,
+                "is_membership": False, "is_premier": False, "title": "tc",
+            }})
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(200, json={"movie_id": "777", "all_count": 1, "comments": []})
+        stop.set()
+        return httpx.Response(200, json={
+            "movie_id": "777", "all_count": 1, "comments": [_comment_item(30, created)],
+        })
+
+    try:
+        now = datetime.now(UTC).isoformat()
+        sid = "e" * 32
+        with engine.begin() as conn:
+            bid = int(conn.execute(broadcasts.insert().values(
+                platform="twitcasting", external_id="777", account="bob", title="tc",
+            )).inserted_primary_key[0])
+            conn.execute(sessions.insert().values(
+                id=sid, broadcast_id=bid, started_at=now, recording_state="active",
+                comment_state="active", mode="instant",
+            ))
+        budget = Budget(tmp_path / "budget.sqlite3", lock_path=tmp_path / "budget.lock")
+        grant = SimpleNamespace(account="bob", expires=time.time() + 120, api_requests=20)
+        movie = Broadcast("twitcasting", "bob", "777", "tc")
+        with httpx.Client(base_url="https://apiv2.twitcasting.tv", transport=httpx.MockTransport(handler)) as client:
+            adapter = TwitCasting(client, budget, grant, settings)
+            status = adapter.collect(
+                movie, lambda events: None, datetime.now(UTC) - timedelta(seconds=5),
+                time.monotonic() + 10, stop, engine=engine, session_id=sid, mode="instant", broadcast_id=bid,
+            )
+        assert status == "complete"
+        with engine.connect() as conn:
+            count = conn.execute(sa.select(sa.func.count()).select_from(collection_gaps).where(
+                collection_gaps.c.session_id == sid,
+            )).scalar_one()
+        assert count == 0
     finally:
         engine.dispose()
 

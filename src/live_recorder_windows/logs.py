@@ -497,7 +497,7 @@ def _read_ledger_rows(path: Path) -> list[dict]:
             moment, unix, day, raw = parsed
             kind = {"recording": "録画", "comment": "コメント"}.get(row["job_kind"], row["job_kind"])
             reason = row["reason"] or ""
-            level = "INFO" if reason in {"manual_stop", "worker_restart"} else "WARNING"
+            level = "WARNING" if row["gap_kind"] == "confirmed" else "INFO"
             message = redact(f"{kind}の欠損（{row['gap_kind']}）: {reason} session={row['session_id']}")
             rows.append(_ledger_entry(
                 raw, level, "session", message, "セッション", f"gap-{row['id']}",

@@ -39,6 +39,7 @@ from .monitor import max_patrol_interval_seconds
 from .recorder import METRICS_INTERVAL_MS, MODE_LABEL, REQUEST_ID, SERVICE_LABEL, Rejected
 from .secrets_env import ALL_LABELS, LABELS, SPEECH_LABELS, SecretEnvironmentLocked
 from .streamers import StreamerError, avatar_mark
+from .tiktok import USER_NOT_FOUND_REASON
 
 
 def _capacity_shares(sizes: list[int], total: int, units: int = 10000) -> list[int]:
@@ -61,7 +62,7 @@ def _span_seconds(value: float | None) -> str:
     if abs(rounded - round(rounded)) < 0.05:
         return f"{round(rounded):.0f}秒"
     return f"{rounded:.1f}秒"
-from .tiktok import USER_NOT_FOUND_REASON
+
 
 logger = logging.getLogger("live_recorder_windows")
 
@@ -81,13 +82,23 @@ SRT_STATES = ("pending", "running", "held", "valid", "none", "failed")
 ASS_STATES = ("pending", "running", "blocked", "failed", "completed", "partial", "empty")
 SPEECH_STATES = ("pending", "running", "blocked", "failed", "completed", "empty")
 REC_LABEL = {"valid": "保存済み", "held": "保留", "active": "録画中"}
-SRT_LABEL = {"valid": "完了", "none": "対象なし", "held": "保留", "pending": "待機中", None: "—"}
+SRT_LABEL = {
+    "valid": "完了", "none": "対象なし", "held": "保留", "pending": "待機中",
+    "running": "処理中", "failed": "失敗", None: "—",
+}
 SPEECH_LABEL = {"pending": "待機中", "running": "処理中", "completed": "完了", "empty": "発話なし", "failed": "失敗", "blocked": "保留", None: "—"}
 ASS_LABEL = {"pending": "待機中", "running": "処理中", "completed": "完了", "partial": "部分結果", "empty": "対象なし", "failed": "失敗", "blocked": "保留", None: "—"}
 COMMENT_LABEL = {"complete": "収集完了", "partial": "一部のみ", "failed": "収集失敗", "active": "収集中", "restricted": "アクセス制限",
                  "changed_broadcast": "配信変更"}
 MONITOR_LABEL = {"LIVE": "配信中", "OFFLINE": "オフライン", "UNKNOWN": "状態不明", "ERROR": "エラー", "DISABLED": "監視OFF"}
 MONITOR_KIND = {"LIVE": "live", "OFFLINE": "idle", "DISABLED": "idle", "ERROR": "error"}
+AUTO_HOLD_LABEL = {
+    "end_state_unpersisted": "終了未保存",
+    "max_concurrent_recordings": "録画枠待ち",
+    "media_unavailable": "保存先未成立",
+    "twitcasting_auth": "認証未設定",
+    "scheduler_disabled": "保守モード",
+}
 
 
 def monitor_badge(state: str, reason: str | None = None) -> tuple[str, str]:
@@ -151,6 +162,7 @@ class Web:
             "/partials/subtitles": self.partial_subtitles,
             "/partials/subtitles/search": self.partial_subtitle_search,
             "/partials/subtitles/session/{session_id}": self.partial_subtitle_session,
+            "/partials/subtitles/{segment_id}/status": self.partial_subtitle_status,
             "/partials/subtitles/{segment_id}": self.partial_subtitle_viewer,
             "/partials/system": self.partial_system,
             "/partials/system/resources": self.partial_system_resources,
@@ -590,6 +602,8 @@ class Web:
             row["recording_active"] = bool(act and act["recording"])
             row["recording_stopping"] = bool(act and act["stopping"])
             row["active_session_id"] = act["id"] if act else None
+            hold = None if act else self.recorder.auto_hold(row["platform"], row["normalized_id"])
+            row["auto_hold"] = AUTO_HOLD_LABEL.get(hold) if hold else None
         filtered = bool(platform or monitoring or query)
         return {
             "rows": rows, "order_revision": revision, "order_mode": order_mode,
@@ -912,14 +926,18 @@ class Web:
             raise Rejected(422, "絞り込み条件が不正です")
         if session_id and not SESSION_ID.fullmatch(session_id):
             raise Rejected(422, "セッションIDが不正です")
-        query_platform, account_id, _blocked = self._narrow_broadcaster(platform, account)
+        query_platform, account_id, blocked = self._narrow_broadcaster(platform, account)
         collect_page = self._listed_page(params, "collect_page")
         bare_page = self._listed_page(params, "bare_page")
-        rows, total, summary = self.service.subtitles.list_segments(
-            page=page, size=size, platform=query_platform or None, state=state or None,
-            session_id=session_id or None, account=account_id or None,
-            srt_state=srt_state or None, ass_state=ass_state or None,
-        )
+        if blocked:
+            rows, total = [], 0
+            _, _, summary = self.service.subtitles.list_segments(page=1, size=1)
+        else:
+            rows, total, summary = self.service.subtitles.list_segments(
+                page=page, size=size, platform=query_platform or None, state=state or None,
+                session_id=session_id or None, account=account_id or None,
+                srt_state=srt_state or None, ass_state=ass_state or None,
+            )
         collecting, collect_total = self.service.subtitles.list_bare_sessions(collecting=True, page=collect_page, size=size)
         bare, bare_total = self.service.subtitles.list_bare_sessions(collecting=False, page=bare_page, size=size)
         return {
@@ -988,6 +1006,12 @@ class Web:
         if model is None:
             raise Rejected(404, "対象の録画区間が見つかりません")
         return self.render("_subtitle_cues.html", **model)
+
+    async def partial_subtitle_status(self, request: Request):
+        model = self._viewer_model(request.path_params["segment_id"], request)
+        if model is None:
+            raise Rejected(404, "対象の録画区間が見つかりません")
+        return self.render("_subtitle_viewer_status.html", **model)
 
     async def subtitle_session_page(self, request: Request):
         model = self._session_comments(request.path_params["session_id"], request)
@@ -1196,6 +1220,10 @@ class Web:
         except ValueError as exc:
             raise Rejected(422, "設定値が条件を満たしません", fields=field_errors(str(exc), values)) from exc
 
+        previous_speech = {
+            key: meta.lookup(self.service.settings, key)
+            for key in ("subtitles.speech.speech_model", "subtitles.speech.speech_device")
+        }
         for key, *_, live in (meta.KEYS[key] for key in values):
             if live:
                 meta.assign(self.service.settings, key, meta.lookup(merged, key))
@@ -1207,9 +1235,15 @@ class Web:
             self.recorder.ready_media = self.service.recording_ready
         if "logging.log_level" in values:
             logging.getLogger("live_recorder_windows").setLevel(getattr(logging, self.service.settings["logging"]["log_level"], logging.INFO))
+        speech_changed = any(
+            key in values and previous_speech[key] != meta.lookup(merged, key)
+            for key in previous_speech
+        )
         logger.info("settings saved keys=%s", sorted(values))
         self._diagnostic_expires = 0.0
         self._dashboard_diagnostics_expires = 0.0
+        if speech_changed:
+            self.service.subtitles.release_environment_blocked()
         self.service.events.notify("settings", "dashboard", "system")
         model = self.settings_model()
         return {"revision": model["revision"], "pending_restart": [row["key"] for row in model["rows"] if row["pending"]]}
@@ -1363,8 +1397,11 @@ class Web:
         return {"id": streamer_id, "state": probe.state, "reason": probe.reason}
 
     async def api_speech_list(self, request: Request):
-        model = self.speech_model(request)
-        items = [{k: v for k, v in r.items() if not k.endswith("_path") and k != "path"} for r in model["rows"]]
+        model = self.subtitles_model(request)
+        items = []
+        for row in model["rows"]:
+            data = dict(row)
+            items.append({key: value for key, value in data.items() if key != "path" and not key.endswith("_path")})
         return {"as_of": datetime.now(UTC).isoformat(), "summary": model["summary"], "total": model["total"], "items": items}
 
     async def api_regen_comment_srt(self, segment_id: str, request: Request):

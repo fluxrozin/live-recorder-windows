@@ -208,6 +208,8 @@ public:
         actRecovery_ = menu_->addAction(QStringLiteral("復旧・保守..."));
         actRecovery_->setVisible(false);
         actStopQuit_ = menu_->addAction(QStringLiteral("停止して終了"));
+        actTrayQuit_ = menu_->addAction(QStringLiteral("トレイを終了"));
+        actTrayQuit_->setVisible(false);
 
         connect(actStart_, &QAction::triggered, this, &TrayController::onStart);
         connect(actStop_, &QAction::triggered, this, [this] { onStop(false, false); });
@@ -216,6 +218,15 @@ public:
         connect(actAutoStart_, &QAction::triggered, this, &TrayController::onToggleAutoStart);
         connect(actRecovery_, &QAction::triggered, this, &TrayController::onRecoveryDialog);
         connect(actStopQuit_, &QAction::triggered, this, [this] { onStop(false, true); });
+        connect(actTrayQuit_, &QAction::triggered, this, [this] {
+            if (configLoaded_ || operationInFlight_)
+                return;
+            if (!confirmDialog(QStringLiteral("トレイを終了"),
+                    QStringLiteral("設定を確認できないため、録画の安全停止は行いません。トレイだけを終了しますか？")))
+                return;
+            logLine(QStringLiteral("tray exit without a loaded config"));
+            QCoreApplication::quit();
+        });
         connect(menu_, &QMenu::aboutToShow, this, &TrayController::refreshAutoStartCheck);
 
         tray_.setContextMenu(menu_);
@@ -397,6 +408,8 @@ private:
         actRestart_->setEnabled(!busy && configLoaded_ && stateKey != "error");
         actOpenWeb_->setEnabled(!busy && webReady_ && !backendUrl_.isEmpty() && !openWebRequested_);
         actStopQuit_->setEnabled(!busy && configLoaded_);
+        actTrayQuit_->setVisible(!configLoaded_);
+        actTrayQuit_->setEnabled(!busy && !configLoaded_);
     }
 
     void runCli(const QStringList &args, int timeoutMs, std::function<void(int, const QByteArray &, const QByteArray &, bool)> callback) {
@@ -1145,6 +1158,7 @@ private:
     QAction *actAutoStart_ = nullptr;
     QAction *actRecovery_ = nullptr;
     QAction *actStopQuit_ = nullptr;
+    QAction *actTrayQuit_ = nullptr;
     QSystemTrayIcon tray_;
     QNetworkAccessManager network_;
     QTimer pollTimer_;

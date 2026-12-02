@@ -16,18 +16,8 @@
     <span class="muted">{{ seg.platform|svc }} · {{ seg.started_at|dt }} · 録画時間 {{ seg.duration_ms|hms(ms=True) }}</span>
   </div>
   <p class="sub">{{ seg.path|fname }}</p>
-  <div class="measures" aria-label="この区間の字幕">
-    <div class="measure"><span class="measure-label">コメントSRT</span><span class="measure-value">{{ seg.srt_state|srt }} · {{ in_file_comments|num }} 件</span></div>
-    <div class="measure"><span class="measure-label">音声SRT</span><span class="measure-value">{{ seg.speech_state|sp }}{% if seg.speech_cue_count is not none %} · {{ seg.speech_cue_count|num }} cue{% endif %}</span></div>
-    <div class="measure"><span class="measure-label">統合ASS</span><span class="measure-value">{{ seg.ass_state|ass }}{% if seg.ass_omitted_comments %} · 省略 {{ seg.ass_omitted_comments|num }} 件{% endif %}</span></div>
-  </div>
-  <p class="sub">{{ {"first_write_observed": "書込み開始基準", "first_write_plus_preroll_trim": "配信前映像を除いた時刻基準"}.get(seg.sync_method, "時刻基準は未確認") }}。保存済みの補正は {{ saved_offset|num }} ms。ファイル外 {{ outside|num }} 件。受信時刻 {{ received_fallback|num }} 件（区間内）。</p>
-  {% if write_delta_label %}<p class="sub">{{ write_delta_label }}。この差は補正へ自動では入れません。</p>{% endif %}
-  {% if seg.platform == "twitcasting" %}<p class="sub">ツイキャスの投稿時刻は秒単位です。</p>{% endif %}
-  {% if seg.speech_state in ("running", "blocked", "failed") %}
-  <p class="sub">{{ seg.speech_model or "—" }} / {{ seg.speech_device|show or "—" }}{% if seg.speech_language %} · 言語 {{ seg.speech_language }}{% endif %}</p>
-  {% endif %}
-  <form class="filters" aria-label="コメント同期補正">
+  <div data-region="subtitle-status" data-src="/partials/subtitles/{{ segment_id }}/status" data-on="speech history comments">{% include "_subtitle_viewer_status.html" %}</div>
+  <form class="filters" id="sync-form-{{ segment_id }}" aria-label="コメント同期補正">
     <div class="field"><label for="sync-{{ segment_id }}">コメント同期補正（ms）</label>
       <input class="input input-num" id="sync-{{ segment_id }}" type="number" inputmode="numeric" step="1" min="-600000" max="600000" value="{{ preview_offset }}" data-base="{{ saved_offset }}" data-sync-offset="{{ segment_id }}" aria-describedby="sync-help-{{ segment_id }}">
     </div>

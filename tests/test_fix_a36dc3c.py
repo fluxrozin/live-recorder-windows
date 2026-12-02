@@ -165,25 +165,32 @@ def test_log_reader_merges_tray_and_session_records(tmp_path):
             "'empty_recording_attempt:startup_timeout:503 Server Error', '2026-11-28T19:00:00+09:00', NULL, NULL)",
         )
         connection.execute(
+            "INSERT INTO collection_gaps VALUES (2, 'sess-1', 'comment', 'boundary_unknown', "
+            "'tiktok_comment:boundary_unknown', '2026-11-28T18:45:00+09:00', NULL, NULL)",
+        )
+        connection.execute(
             "INSERT INTO segments VALUES ('seg-1', 'sess-1', 'failed', 'model load failed', "
             "'2026-11-28T19:10:00+09:00', NULL, NULL)",
         )
     records, total, files, _ = read_logs(tmp_path, page=1, size=10, data_dir=data)
-    assert total == 4
+    assert total == 5
     assert files == ["app.log", "tray.log"]
-    assert [item["source"] for item in records] == ["speech", "session", "tray", "fixture"]
-    assert records[2]["level"] == "WARNING"
+    assert [item["source"] for item in records] == ["speech", "session", "session", "tray", "fixture"]
+    assert records[1]["level"] == "WARNING"
+    assert records[2]["level"] == "INFO"
+    assert "boundary_unknown" in records[2]["message"]
+    assert records[3]["level"] == "WARNING"
     assert "503 Server Error" in records[1]["message"]
     assert "sess-1" in records[1]["message"]
     matched, matched_total, _, _ = read_logs(tmp_path, query="sess-1", data_dir=data)
-    assert matched_total == 2
+    assert matched_total == 3
     assert {item["source"] for item in matched} == {"session", "speech"}
     tray_only, tray_total, _, _ = read_logs(tmp_path, origin="tray", data_dir=data)
     assert tray_total == 1 and tray_only[0]["source"] == "tray"
     app_only, app_total, _, _ = read_logs(tmp_path, origin="app", data_dir=data)
     assert app_total == 1 and app_only[0]["message"] == "app line"
     session_only, session_total, _, _ = read_logs(tmp_path, origin="session", data_dir=data)
-    assert session_total == 1 and "503 Server Error" in session_only[0]["message"]
+    assert session_total == 2 and "503 Server Error" in session_only[0]["message"]
 
 
 def test_streamlink_summary_keeps_distinct_lines_without_secrets():

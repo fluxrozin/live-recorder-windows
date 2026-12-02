@@ -676,7 +676,7 @@ def test_history_badges_separate_saved_video_from_confirmed_gaps():
 
 
 def test_tiktok_shutdown_disconnect_is_not_a_confirmed_gap(tmp_path):
-    """停止後の自分からの切断は確定欠損にしない。境界の無い再接続は確定せず、未確認として残す。"""
+    """停止後の自分からの切断は確定欠損にしない。前後にコメントが無い再接続は欠損にしない。"""
     import asyncio
     from types import SimpleNamespace
 
@@ -778,11 +778,7 @@ def test_tiktok_shutdown_disconnect_is_not_a_confirmed_gap(tmp_path):
         resumed = collect(resume_sid, resume_factory)
         assert resumed["state"] == "complete"
         assert resumed["reason"] == "connected"
-        gaps = list_gaps(engine, resume_sid)
-        assert len(gaps) == 1
-        assert gaps[0]["gap_kind"] == "boundary_unknown"
-        assert gaps[0]["reason"] == "tiktok_comment:boundary_unknown"
-        assert gaps[0]["started_at"] and gaps[0]["ended_at"]
+        assert list_gaps(engine, resume_sid) == []
     finally:
         engine.dispose()
 
@@ -808,7 +804,7 @@ def test_comment_boundary_verdict_distinguishes_overlap_hole_and_unknown():
     unknown = assess_comment_disconnect(drop, resume, [prev, bare])
     assert unknown.result == "unknown"
     assert unknown.started_at == drop and unknown.ended_at == resume
-    assert assess_comment_disconnect(drop, resume, []).result == "unknown"
+    assert assess_comment_disconnect(drop, resume, []).result == "none"
 
 
 def test_tiktok_reconnect_confirms_only_a_comment_boundary_hole(tmp_path):
@@ -840,20 +836,21 @@ def test_tiktok_reconnect_confirms_only_a_comment_boundary_hole(tmp_path):
                 recording_state="active", comment_state="active", mode="instant",
             ))
 
-    def comment_event(msg_id: str, posted: datetime, content: str):
+    def comment_event(msg_id: str, posted: datetime | None, content: str):
         return SimpleNamespace(
-            common=SimpleNamespace(msg_id=msg_id, create_time=int(posted.timestamp())),
+            common=SimpleNamespace(msg_id=msg_id, create_time=None if posted is None else int(posted.timestamp())),
             user=SimpleNamespace(display_id="viewer", nick_name="V"),
             content=content,
         )
 
     class Client:
-        def __init__(self, *, comments: list, drop: bool):
+        def __init__(self, *, comments: list, drop: bool, hold: float = 0.0):
             self.handlers: dict = {}
             self.room_id = room_id
             self.room_info = {"stream_id_str": "stream-999"}
             self.comments = comments
             self.drop = drop
+            self.hold = hold
 
         def on(self, event_cls):
             def _dec(fn):
@@ -868,7 +865,9 @@ def test_tiktok_reconnect_confirms_only_a_comment_boundary_hole(tmp_path):
                 from TikTokLive.events import CommentEvent, ConnectEvent, DisconnectEvent
                 if ConnectEvent in owner.handlers:
                     await owner.handlers[ConnectEvent](SimpleNamespace())
-                for event in owner.comments:
+                for index, event in enumerate(owner.comments):
+                    if index and owner.hold:
+                        await asyncio.sleep(owner.hold)
                     await owner.handlers[CommentEvent](event)
                 await asyncio.sleep(0.05)
                 if owner.drop and DisconnectEvent in owner.handlers:
@@ -891,7 +890,7 @@ def test_tiktok_reconnect_confirms_only_a_comment_boundary_hole(tmp_path):
     overlapped = previous - timedelta(seconds=10)
     later = origin + timedelta(seconds=120)
 
-    def collect(sid: str, second_posted: datetime):
+    def collect(sid: str, second_posted: datetime | None, *, second_comments: list | None = None, hold: float = 0.0):
         stop_ev.clear()
         seen = {"n": 0}
 
@@ -899,7 +898,8 @@ def test_tiktok_reconnect_confirms_only_a_comment_boundary_hole(tmp_path):
             seen["n"] += 1
             if seen["n"] == 1:
                 return Client(comments=[comment_event("before", previous, "before")], drop=True)
-            return Client(comments=[comment_event("after", second_posted, "after")], drop=False)
+            comments = second_comments or [comment_event("after", second_posted, "after")]
+            return Client(comments=comments, drop=False, hold=hold)
 
         return collect_tiktok_comments(
             broadcast, lambda batch: save_comments(engine, sid, batch), time.monotonic() + 30.0, stop_ev,
@@ -942,6 +942,29 @@ def test_tiktok_reconnect_confirms_only_a_comment_boundary_hole(tmp_path):
         after_received = datetime.fromisoformat(rows[1].received_at)
         assert before_received <= started < ended <= after_received
         assert ended < later
+
+        unknown_sid = "c" * 32
+        session(unknown_sid, "stream:unknown")
+        unknown_result = collect(unknown_sid, None)
+        assert unknown_result["state"] == "complete"
+        unknown_gaps = list_gaps(engine, unknown_sid)
+        assert len(unknown_gaps) == 1
+        assert unknown_gaps[0]["gap_kind"] == "boundary_unknown"
+        assert unknown_gaps[0]["reason"] == "tiktok_comment:boundary_unknown"
+
+        reached_sid = "d" * 32
+        session(reached_sid, "stream:reached")
+        reached = collect(
+            reached_sid, None,
+            second_comments=[
+                comment_event("bare", None, "bare"),
+                comment_event("after", overlapped, "after"),
+            ],
+            hold=0.5,
+        )
+        assert reached["state"] == "complete"
+        assert reached["reason"] == "connected"
+        assert list_gaps(engine, reached_sid) == []
     finally:
         engine.dispose()
 

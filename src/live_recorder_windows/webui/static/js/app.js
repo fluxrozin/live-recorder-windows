@@ -322,6 +322,7 @@
         for (const node of $$("[data-preserve-scroll]", el)) node.scrollLeft = scroll.get(node.dataset.preserveScroll) ?? 0;
         for (const node of $$(details, el)) node.open = expanded.has(detailKey(node));
         if (heldFocus) restoreFocus(el, heldFocus);
+        if (name === "subtitle-status") applyViewerSavedOffset(el);
         tick();
       }
       state.failures = 0;
@@ -523,6 +524,42 @@
   function setOffset(field, next) {
     field.value = String(Math.max(-600000, Math.min(600000, next)));
     field.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+  function applyViewerSavedOffset(scope) {
+    const marker = $("[data-saved-offset]", scope);
+    if (!marker) return;
+    const id = marker.dataset.segmentId;
+    const saved = Number(marker.dataset.savedOffset);
+    if (!id || !Number.isSafeInteger(saved)) return;
+    const field = document.querySelector(`[data-sync-offset="${CSS.escape(id)}"]`);
+    const save = document.querySelector(`[data-regen-comment="${CSS.escape(id)}"]`);
+    if (save && !save.hasAttribute("data-action-running")) save.disabled = marker.dataset.canSave !== "1";
+    if (!field) return;
+    const previous = offsetBase(field);
+    const draft = syncDrafts.get(id);
+    field.dataset.base = String(saved);
+    if (!draft && field.value === String(previous)) {
+      field.value = String(saved);
+      field.defaultValue = String(saved);
+    } else if (draft && draft.base !== saved) {
+      actionNotice(`sync:${id}`, `保存値が ${saved} ms に更新されました。`);
+    }
+  }
+  function setPreviewOffsetField(id, offset, saved) {
+    const form = document.querySelector("form[aria-label='字幕ビューワーの絞り込み']");
+    if (!form) return;
+    let hidden = form.querySelector("input[name='sync_offset_ms']");
+    if (String(offset) === String(saved)) {
+      hidden?.remove();
+      return;
+    }
+    if (!hidden) {
+      hidden = document.createElement("input");
+      hidden.type = "hidden";
+      hidden.name = "sync_offset_ms";
+      form.appendChild(hidden);
+    }
+    hidden.value = String(offset);
   }
 
   // ---------- ダイアログ ----------
@@ -1273,6 +1310,7 @@
         } else {
           region.innerHTML = await response.text();
           region.dataset.src = next;
+          setPreviewOffsetField(id, offset, offsetBase(field));
         }
       } catch {
         toast("補正のプレビューを表示できませんでした", true);
@@ -1316,12 +1354,15 @@
             url.searchParams.delete("sync_offset_ms");
             region.dataset.src = `${url.pathname}${url.search}`;
           }
+          setPreviewOffsetField(id, offset, offset);
         } else actionNotice(`sync:${id}`, result.ok ? "コメントSRTを確定できませんでした。" : errorText(result));
         const excluded = result.json?.excluded;
         const received = result.json?.received_fallback;
         const extra = typeof excluded === "number" && typeof received === "number" && (excluded || received)
           ? `（範囲外 ${excluded} 件、受信時刻 ${received} 件）` : "";
+        const siblingFailures = Array.isArray(result.json?.sibling_failures) ? result.json.sibling_failures.length : 0;
         if (!result.ok) toast(errorText(result), true);
+        else if (siblingFailures) toast(`この区間は更新しました。ほか ${siblingFailures} 区間のコメントSRTは更新できませんでした`, true);
         else if (result.json?.srt_state === "valid") toast(`コメントSRTを更新しました${extra}`);
         else if (result.json?.srt_state === "none") toast(`コメントSRTの対象となるコメントはありませんでした${extra}`);
         else toast("コメントSRTを確定できませんでした。区間の字幕状態を確認してください", true);

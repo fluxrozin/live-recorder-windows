@@ -442,6 +442,10 @@ class MonitorScheduler:
     def _handle_state(self, streamer_row: dict, probe: ProbeResult, now_m: float) -> None:
         platform = streamer_row["platform"]
         account = streamer_row["normalized_id"]
+        if probe.state != "LIVE" or probe.broadcast is None:
+            clear_auto_hold = getattr(self.recorder, "clear_auto_hold", None)
+            if clear_auto_hold is not None:
+                clear_auto_hold(platform, account)
         active = self.recorder.find_active_for_account(platform, account)
 
         if probe.state == "RESTRICTED":

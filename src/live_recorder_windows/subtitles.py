@@ -271,6 +271,17 @@ def render_ass(
     return body.encode("utf-8-sig"), omitted
 
 
+def _owned_subtitle(path: str | None, volume_id, file_id) -> bool:
+    """DBに記録した所有世代と実ファイルが一致するときだけ字幕入力として使う。"""
+    if not path or not volume_id or not file_id:
+        return False
+    try:
+        target = Path(path)
+        return target.is_file() and file_identity(target) == (int(volume_id), int(file_id))
+    except (OSError, ValueError):
+        return False
+
+
 def _same_comment_srt(seg, subtitle: bytes) -> bool:
     path = Path(seg.srt_path) if seg.srt_path else None
     if not subtitle:
@@ -554,7 +565,9 @@ class SubtitlePipeline:
                 "comment srt seg_id=%s excluded=%s received_fallback=%s",
                 seg_id, assignment.excluded, assignment.received_fallback.get(seg_id, 0),
             )
+            sibling_failures = []
             if stored["srt_state"] in ("valid", "none"):
+                sibling_error = "他区間の同期補正で割当が変わりましたが、この区間のコメントSRTを更新できませんでした"
                 for item in usable:
                     if item.id == seg_id:
                         continue
@@ -570,9 +583,13 @@ class SubtitlePipeline:
                         logger.exception("sibling comment srt update failed seg_id=%s", item.id)
                         with self.engine.begin() as connection:
                             connection.execute(segments.update().where(segments.c.id == item.id).values(
-                                srt_error="他区間の同期補正で割当が変わりましたが、この区間のコメントSRTを更新できませんでした",
+                                srt_state="failed", srt_error=sibling_error, ass_needs_regen=True,
                                 srt_updated_at=datetime.now(UTC).isoformat(),
                             ))
+                        sibling_failures.append({"segment_id": item.id, "srt_state": "failed"})
+                if sibling_failures:
+                    self.events.notify("speech", "history")
+            stored["sibling_failures"] = sibling_failures
             stored["excluded"] = assignment.excluded
             stored["received_fallback"] = assignment.received_fallback.get(seg_id, 0)
             return stored
@@ -1004,10 +1021,14 @@ class SubtitlePipeline:
             if not reconcile_subtitle_replacements(self.engine, seg.session_id):
                 return {"segment_id": seg_id, "ass_state": "held"}
             now_iso = datetime.now(UTC).isoformat()
-            cmt_ok = seg.srt_state == "valid" and seg.srt_path and Path(seg.srt_path).is_file()
+            cmt_ok = seg.srt_state == "valid" and _owned_subtitle(seg.srt_path, seg.srt_volume_id, seg.srt_file_id)
             cmt_normal_empty = seg.srt_state == "none"
-            sp_ok = seg.speech_state == "completed" and seg.speech_path and Path(seg.speech_path).is_file()
+            sp_ok = seg.speech_state == "completed" and _owned_subtitle(seg.speech_path, seg.speech_volume_id, seg.speech_file_id)
             sp_normal_empty = seg.speech_state == "empty"
+            identity_rejected = (
+                (seg.srt_state == "valid" and bool(seg.srt_path) and not cmt_ok)
+                or (seg.speech_state == "completed" and bool(seg.speech_path) and not sp_ok)
+            )
 
             try:
                 comment_cues = parse_srt(Path(seg.srt_path)) if cmt_ok else []
@@ -1019,7 +1040,7 @@ class SubtitlePipeline:
                     ))
                 return {"segment_id": seg_id, "ass_state": "failed"}
 
-            if not comment_cues and not speech_cues:
+            if not comment_cues and not speech_cues and not identity_rejected:
                 if cmt_normal_empty and sp_normal_empty:
                     existing_id = (int(seg.ass_volume_id), int(seg.ass_file_id)) if seg.ass_volume_id and seg.ass_file_id else None
                     if seg.ass_path and _volume_hidden(seg.ass_path):
@@ -1079,6 +1100,14 @@ class SubtitlePipeline:
                         ass_updated_at=now_iso,
                     ))
                 return {"segment_id": seg_id, "ass_state": retained_state, "preserved_last_good": True}
+
+            if identity_rejected and not comment_cues and not speech_cues:
+                with self.engine.begin() as connection:
+                    connection.execute(segments.update().where(segments.c.id == seg_id).values(
+                        ass_state="failed", ass_error="字幕ファイルの所有を確認できません",
+                        ass_updated_at=now_iso, ass_needs_regen=bool(seg.ass_path),
+                    ))
+                return {"segment_id": seg_id, "ass_state": "failed"}
 
             video_path = Path(seg.path)
             try:

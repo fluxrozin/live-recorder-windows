@@ -31,7 +31,15 @@ from .files import (
     volume_mounted,
 )
 from .logs import redact_diagnostic
-from .media import MediaTools, capture_stream, format_write_delta, media_filename, media_write_delta_ms, publish_media, segment_label
+from .media import (
+    MediaTools,
+    capture_stream,
+    format_write_delta,
+    media_filename,
+    media_write_delta_ms,
+    publish_media,
+    segment_label,
+)
 from .media_ops import publish_initial_subtitle, reconcile_subtitle_replacements
 from .retry_budget import (
     budget_owner_key,
@@ -61,7 +69,15 @@ class _LinkedStop:
         self._local = local
 
     def is_set(self) -> bool:
-        return self._outer.is_set() or self._local.is_set()
+        if self._local.is_set():
+            return True
+        if not self._outer.is_set():
+            return False
+        # 配信終了の遅着は、アプリ停止が入るまで既存接続の排出を続ける。
+        reason = getattr(self._outer, "end_reason", None)
+        if reason == "broadcast_ended" and not getattr(self._outer, "shutdown_deadline", None):
+            return False
+        return True
 
     @property
     def end_reason(self) -> str | None:
@@ -579,6 +595,26 @@ def run_capture(
                 ))
         loop_end = "completed"
         tried = False
+        pending_empty: dict | None = None
+
+        def note_empty(reason: str, started_at: str, ended_at: str) -> None:
+            nonlocal pending_empty
+            if pending_empty is None:
+                pending_empty = {"reason": reason, "started_at": started_at, "ended_at": ended_at}
+                return
+            pending_empty["ended_at"] = ended_at
+            pending_empty["reason"] = reason
+
+        def finish(path, count, reconnects_now, end):
+            # 後続で映像が確定した空振りは捨て済み。穴が残った終了だけ1件にする。手動停止は足さない。
+            if pending_empty is not None and getattr(stop, "end_reason", None) != "manual_stop":
+                record_gap(
+                    engine, session_id=identifier, job_kind="recording", gap_kind="confirmed",
+                    reason=pending_empty["reason"], started_at=pending_empty["started_at"],
+                    ended_at=pending_empty["ended_at"],
+                )
+            return path, count, reconnects_now, end
+
         while not stop.is_set() and time.monotonic() < deadline:
             waited_for_capacity = False
             while not stop.is_set():
@@ -589,16 +625,16 @@ def run_capture(
                     waited_for_capacity = True
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        return final_path, valid_count, reconnects, "capacity_wait"
+                        return finish(final_path, valid_count, reconnects, "capacity_wait")
                     stop.wait(min(delay, remaining))
             if stop.is_set():
-                return final_path, valid_count, reconnects, "stopped"
+                return finish(final_path, valid_count, reconnects, "stopped")
             if waited_for_capacity and recheck_live is not None:
                 decision = _wait_for_live(recheck_live, stop, deadline, delay, settings)
                 if decision is not True:
-                    return final_path, valid_count, reconnects, (
+                    return finish(final_path, valid_count, reconnects, (
                         "broadcast_check_ended" if decision is False else "recheck_unconfirmed"
-                    )
+                    ))
             allowed, attempt_id, denied = reserve_attempt(
                 engine, owner_key=rec_budget_key, job_kind="recording", max_attempts=max_reconnects,
             )
@@ -692,6 +728,7 @@ def run_capture(
                             engine, session_id=identifier, job_kind="recording", gap_kind="confirmed",
                             reason="recording_reconnect", started_at=previous_valid_end, ended_at=wall_start,
                         )
+                    pending_empty = None
                     previous_valid_end = wall_end
                     valid_count += 1
                     seg_no += 1
@@ -737,9 +774,7 @@ def run_capture(
                         details.append(f"bytes={diag['bytes_written']}")
                     gap_reason = ":".join(filter(None, (gap_reason, *details, summary)))
                     last_attempt_detail = (summary or ":".join(details))[:160]
-                record_gap(engine, session_id=identifier, job_kind="recording",
-                           gap_kind="tail_candidate" if valid_count > 0 else "confirmed",
-                           reason=gap_reason, started_at=wall_start, ended_at=wall_end)
+                note_empty(gap_reason, wall_start, wall_end)
             if stop.is_set():
                 loop_end = "stopped"
                 break
@@ -760,7 +795,7 @@ def run_capture(
             delay = min(retry_policy["retry_max_delay_seconds"], delay * 2)
         else:
             loop_end = "stopped" if stop.is_set() else "deadline"
-        return final_path, valid_count, reconnects, loop_end
+        return finish(final_path, valid_count, reconnects, loop_end)
 
     comment_local_stop = threading.Event()
     comment_stop = _LinkedStop(stop, comment_local_stop)
@@ -815,8 +850,12 @@ def run_capture(
                     # 映像が無い失敗では遅延待ちでエラー返却を止めない。配信終了時だけ、停止済みでも遅着を待つ。
                     elif valid_segments > 0 and late_wait > 0 and (reason == "broadcast_ended" or not stop.is_set()):
                         wait_end = time.monotonic() + late_wait
+                        hard_stop = {"manual_stop", "shutdown", "restricted", "config_disabled"}
                         while not collection_future.done() and time.monotonic() < wait_end:
-                            if reason != "broadcast_ended" and stop.is_set():
+                            current = getattr(stop, "end_reason", None)
+                            if current in hard_stop or getattr(stop, "shutdown_deadline", None):
+                                break
+                            if current != "broadcast_ended" and stop.is_set():
                                 break
                             slice_s = min(0.05, max(0.0, wait_end - time.monotonic()))
                             if reason == "broadcast_ended":
@@ -838,6 +877,8 @@ def run_capture(
     finally:
         now_iso = datetime.now(UTC).isoformat()
         reason = getattr(stop, "end_reason", None)
+        if not reason and loop_end == "deadline":
+            reason = stop.end_reason = "collection_deadline"
         if not reason and loop_end == "recheck_unconfirmed":
             reason = stop.end_reason = "ended_unconfirmed"
         if not reason and loop_end == "capacity_wait":
@@ -1020,10 +1061,23 @@ def recover_publishing_segments(engine, settings: dict) -> None:
                 logger.warning("media publication held for segment %s", row.id)
 
 
-def recover_recording_parts(engine, ended_at: str) -> None:
-    """Preserve incomplete raw content, with exact generations for any later archive cleanup."""
+def recover_recording_parts(engine, ended_at: str, settings: dict | None = None) -> None:
+    """検証できた未確定の生ファイルだけ再確定し、根拠が足りないものは保留する。"""
     with engine.connect() as connection:
-        pending = connection.execute(segments.select().where(segments.c.state == "pending")).all()
+        pending = connection.execute(
+            sa.select(segments, sessions.c.naming_directory, sessions.c.naming_stem, broadcasts.c.platform)
+            .select_from(
+                segments.join(sessions, sessions.c.id == segments.c.session_id)
+                .join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
+            )
+            .where(segments.c.state == "pending")
+        ).all()
+    tools = None
+    if settings is not None and pending:
+        try:
+            tools = MediaTools.resolve(settings["paths"]["ffmpeg_bin"])
+        except (OSError, ValueError, subprocess.SubprocessError, IndexError):
+            tools = None
     for row in pending:
         if not row.raw_volume_id or not row.raw_file_id:
             continue
@@ -1033,11 +1087,39 @@ def recover_recording_parts(engine, ended_at: str) -> None:
                 continue
             raw_id = int(row.raw_volume_id), int(row.raw_file_id)
             with session_work_lock(row.session_id):
-                # A remux candidate may already exist even when publication never started.
-                if not row.candidate_path:
+                if row.candidate_path:
+                    continue
+                finalized = False
+                if tools is not None:
+                    try:
+                        finalized = _finalize_verified_raw(engine, settings, tools, row, raw, raw_id, ended_at)
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        logger.warning("verified raw finalize held for segment %s", row.id)
+                if not finalized:
                     _hold_or_discard_raw(engine, row.id, raw, raw_id, ended_at)
-        except (OSError, ValueError):
+        except (OSError, ValueError, subprocess.SubprocessError):
             logger.warning("raw recording held for segment %s", row.id)
+
+
+def _finalize_verified_raw(engine, settings, tools, row, raw: Path, raw_id: tuple[int, int], ended_at: str) -> bool:
+    """所有世代・保存先・開始時刻・再生可能長が揃う生ファイルだけ既存の確定処理へ渡す。"""
+    if not row.naming_directory or not row.naming_stem or not row.wall_started_at or not row.segment_no:
+        return False
+    folder = checked_local_path(Path(row.naming_directory))
+    if raw.parent != folder or not volume_mounted(folder) or file_identity(raw) != raw_id or raw.stat().st_size <= 0:
+        return False
+    _codec, _fmt, duration = tools.probe(raw, 10)
+    if not duration:
+        return False
+    started = datetime.fromisoformat(row.wall_started_at)
+    filename = f"{row.naming_stem}_{segment_label(int(row.segment_no))}.mp4"
+    candidate = folder / f".{row.id}.remux.part"
+    finalize_segment_media(
+        engine, settings, row.id, folder, raw, candidate, filename,
+        started.timestamp(), raw.stat().st_mtime, tools, row.platform, ended_at,
+        expected_raw_id=raw_id,
+    )
+    return True
 
 
 def generate_session_comment_srts(engine, settings, session_id: str, comment_state: str) -> None:

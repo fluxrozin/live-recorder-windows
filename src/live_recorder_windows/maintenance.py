@@ -697,7 +697,7 @@ class StorageReconciler:
                     if resolved in known or resolved in active_temps:
                         continue
                     issue = "orphan_temp" if ".part" in path.name else "unregistered"
-                    if issue == "unregistered" and path.suffix.lower() not in {".mp4", ".ts", ".srt", ".ass"}:
+                    if issue == "unregistered" and path.suffix.lower() not in {".mp4", ".ts", ".flv", ".srt", ".ass"}:
                         continue
                     add_anomaly(issue, "disk", path)
         except Exception:
@@ -1096,7 +1096,12 @@ def diagnose(target: Target) -> tuple[dict, int]:
                     with closing(sqlite3.connect(f"{db_file.as_uri()}?mode=ro", uri=True)) as db:
                         qc = [r[0] for r in db.execute("PRAGMA quick_check").fetchall()]
                         ver = [r[0] for r in db.execute("SELECT version_num FROM alembic_version").fetchall()]
-                    components["database"] = {"state": "ok" if qc == ["ok"] else "error", "schema_revision": ver[0] if ver else None, "observed_at": observed}
+                    if qc == ["ok"]:
+                        components["database"] = {"state": "ok", "schema_revision": ver[0] if ver else None, "observed_at": observed}
+                    else:
+                        detail = "、".join(str(item) for item in qc[:3])[:200]
+                        errors.append({"code": "DB_QUICK_CHECK", "message": f"SQLite quick_check が正常ではありません: {detail}"})
+                        components["database"] = {"state": "error", "schema_revision": ver[0] if ver else None, "observed_at": observed}
                 except sqlite3.Error as exc:
                     errors.append({"code": "DB_UNREADABLE", "message": str(exc)})
                     components["database"] = {"state": "error", "reason": str(exc), "observed_at": observed}
@@ -1147,11 +1152,13 @@ def diagnose(target: Target) -> tuple[dict, int]:
         errors.append({"code": "MAINTENANCE_PENDING", "message": "未完了の復旧または復元マーカーがあります"})
 
     if errors:
+        database_unreadable = any(item.get("code") == "DB_UNREADABLE" for item in errors)
         unavailable_hit = (
             st["state"] == "unknown"
             or components.get("config", {}).get("state") == "error"
             or components.get("directories", {}).get("state") == "error"
             or pending_restore
+            or database_unreadable
         )
         overall, code = ("unavailable", 2) if unavailable_hit else ("partial", 1)
     elif warnings:

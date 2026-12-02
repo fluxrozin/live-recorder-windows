@@ -341,6 +341,7 @@ def assess_comment_disconnect(
     同じコメントか、それ以前の投稿時刻が届いていれば欠損なし。
     前後の投稿時刻が切断中の区間と重なれば、その重なりだけを確定欠損にする。
     片側の投稿時刻が無ければ確定せず、未確認の区間として返す。
+    切断の前後にコメントが無ければ欠損にしない。
     """
     drop_at = _as_utc(drop_at)
     resume_at = _as_utc(resume_at)
@@ -356,6 +357,8 @@ def assess_comment_disconnect(
     ]
     before = [item for item in normalized if item.received_at <= drop_at]
     arrived = [item for item in normalized if item.received_at >= resume_at]
+    if not before and not arrived:
+        return BoundaryVerdict("none")
     prev = max(before, key=lambda item: (item.posted_at or item.received_at, item.received_at), default=None)
     if prev is not None and any(item.event_id == prev.event_id for item in arrived):
         return BoundaryVerdict("none")
@@ -436,46 +439,78 @@ def collect_tiktok_comments(
             loaded.append(CommentBoundary(str(row.event_id), posted, received))
         return loaded
 
-    def _apply_verdict(verdict: BoundaryVerdict) -> None:
+    def _span_key(started: datetime | None, ended: datetime | None) -> tuple[str, str]:
+        def _iso(value: datetime | None) -> str:
+            return value.isoformat() if isinstance(value, datetime) else ""
+        return _iso(started), _iso(ended)
+
+    def _remember_unknown(verdict: BoundaryVerdict, window: tuple[datetime | None, datetime | None]) -> None:
+        key = _span_key(*window)
+        started = verdict.started_at.isoformat() if verdict.started_at else (key[0] or datetime.now(UTC).isoformat())
+        ended = verdict.ended_at.isoformat() if verdict.ended_at else (key[1] or started)
+        spans = stats.get("open_unknown")
+        if not isinstance(spans, dict):
+            spans = {}
+            stats["open_unknown"] = spans
+        spans[key] = {"started_at": started, "ended_at": ended}
+
+    def _drop_span(window: tuple[datetime | None, datetime | None]) -> None:
+        spans = stats.get("open_unknown")
+        if isinstance(spans, dict):
+            spans.pop(_span_key(*window), None)
+
+    def _apply_verdict(verdict: BoundaryVerdict, window: tuple[datetime | None, datetime | None]) -> None:
         if verdict.result == "confirmed":
             stats["state"] = "partial"
             stats["reason"] = "disconnected"
-            kind, reason = "confirmed", "tiktok_comment:disconnect"
-        elif verdict.result == "unknown":
+            _drop_span(window)
+            if engine is None or session_id is None:
+                return
+            record_gap(
+                engine, session_id=session_id, job_kind="comment", gap_kind="confirmed",
+                reason="tiktok_comment:disconnect",
+                started_at=verdict.started_at.isoformat() if verdict.started_at else None,
+                ended_at=verdict.ended_at.isoformat() if verdict.ended_at else None,
+            )
+            return
+        if verdict.result == "unknown":
             if stats["state"] != "partial":
                 stats["state"] = "complete"
                 stats["reason"] = "connected"
-            kind, reason = "boundary_unknown", "tiktok_comment:boundary_unknown"
-        else:
-            if stats["state"] != "partial":
-                stats["state"] = "complete"
-                stats["reason"] = "connected"
+            _remember_unknown(verdict, window)
             return
-        if engine is None or session_id is None:
-            return
-        record_gap(
-            engine, session_id=session_id, job_kind="comment", gap_kind=kind, reason=reason,
-            started_at=verdict.started_at.isoformat() if verdict.started_at else None,
-            ended_at=verdict.ended_at.isoformat() if verdict.ended_at else None,
-        )
+        _drop_span(window)
+        if stats["state"] != "partial":
+            stats["state"] = "complete"
+            stats["reason"] = "connected"
 
-    def _settle_boundary() -> None:
-        """再接続後に保存済みのコメントと、切断前の最後のコメントを照合する。"""
+    def _settle_boundary(*, final: bool = False) -> None:
+        """再接続後に保存済みのコメントと、切断前の最後のコメントを照合する。
+
+        境界に届かないあいだは記憶だけ残し、同じ接続で後から届いたらその区間を捨てる。
+        """
         if not stats.get("boundary_due"):
             return
-        stats["boundary_due"] = False
-        stats.pop("pending_drop", None)
-        drop_raw = stats.pop("drop_at", None)
-        resume_raw = stats.pop("resume_at", None)
+        drop_raw = stats.get("drop_at")
+        resume_raw = stats.get("resume_at")
         try:
             drop_at = datetime.fromisoformat(drop_raw) if isinstance(drop_raw, str) else None
             resume_at = datetime.fromisoformat(resume_raw) if isinstance(resume_raw, str) else None
         except ValueError:
             drop_at = resume_at = None
+        window = (drop_at, resume_at)
         if drop_at is None or resume_at is None:
-            _apply_verdict(BoundaryVerdict("unknown", drop_at, resume_at))
+            verdict = BoundaryVerdict("unknown", drop_at, resume_at)
+        else:
+            verdict = assess_comment_disconnect(drop_at, resume_at, _load_boundaries())
+        if verdict.result == "unknown" and not final:
+            _remember_unknown(verdict, window)
             return
-        _apply_verdict(assess_comment_disconnect(drop_at, resume_at, _load_boundaries()))
+        stats["boundary_due"] = False
+        stats.pop("pending_drop", None)
+        stats.pop("drop_at", None)
+        stats.pop("resume_at", None)
+        _apply_verdict(verdict, window)
 
     async def _run_once() -> bool:
         """1回の接続サイクルを実行する。再接続すべき一時切断なら True を返す。"""
@@ -597,7 +632,7 @@ def collect_tiktok_comments(
             if closing or stop.is_set():
                 return
             if stats.get("boundary_due"):
-                _settle_boundary()
+                _settle_boundary(final=True)
             stats["pending_drop"] = True
             stats["drop_at"] = datetime.now(UTC).isoformat()
 
@@ -619,7 +654,7 @@ def collect_tiktok_comments(
                     break
                 _flush()
                 await asyncio.sleep(0.2)
-                # 再接続後のコメントが保存されてから照合する。接続終了まで届かなければ finally で未確認にする。
+                # 再接続後のコメントが保存されてから照合する。まだ届かなければ記憶し、同じ接続で届いたら捨てる。
                 if stats.get("boundary_due") and int(stats.get("received") or 0) > int(stats.get("received_at_resume") or 0):
                     _settle_boundary()
             if ws_task is not None and ws_task.done() and not ws_task.cancelled():
@@ -647,7 +682,7 @@ def collect_tiktok_comments(
             stats["dropped"] += buf.dropped
             _flush(final=True)
             if stats.get("boundary_due"):
-                _settle_boundary()
+                _settle_boundary(final=True)
         return not mismatch
 
     def _terminal_reason(exc: BaseException) -> str | None:
@@ -738,6 +773,8 @@ def collect_tiktok_comments(
                 stats.setdefault("drop_at", datetime.now(UTC).isoformat())
         if stop.is_set() or time.monotonic() >= deadline or not should_retry:
             break
+        if getattr(stop, "end_reason", None) == "broadcast_ended":
+            break
         if attempts >= max_reconnects:
             break
         attempts += 1
@@ -747,20 +784,37 @@ def collect_tiktok_comments(
         stop.wait(min(delay, max(0.0, deadline - time.monotonic())))
         delay = min(max_delay, delay * 2.0)
     # 停止・期限・配信終了で戻らなかった切断は、収集中の確定欠損にしない。
-    natural_end = stop.is_set() or time.monotonic() >= deadline or bool(stats.get("end_notice"))
+    deadline_reached = time.monotonic() >= deadline
+    if deadline_reached and not stop.is_set() and not stats.get("end_notice") and not stats.get("reason"):
+        stats["reason"] = "collection_deadline"
+    natural_end = stop.is_set() or bool(stats.get("end_notice"))
     if stats.get("boundary_due"):
-        _settle_boundary()
+        _settle_boundary(final=True)
     unrecovered_drop = stats.pop("pending_drop", False) and not natural_end
     if unrecovered_drop:
         # 同じ配信へ戻る前に再試行が尽きた。右のコメント境界がないので確定しない。
-        if stats.get("state") == "complete":
-            stats["state"] = "partial"
         started = stats.pop("drop_at", None) or datetime.now(UTC).isoformat()
-        if engine is not None and session_id is not None:
+        try:
+            drop_at = datetime.fromisoformat(started)
+        except ValueError:
+            drop_at = None
+        ended = datetime.now(UTC)
+        had_comment = drop_at is not None and any(
+            item.received_at <= drop_at for item in _load_boundaries()
+        )
+        if had_comment:
+            if stats.get("state") == "complete":
+                stats["state"] = "partial"
+            _remember_unknown(BoundaryVerdict("unknown", drop_at, ended), (drop_at, ended))
+    open_unknown = stats.get("open_unknown")
+    if isinstance(open_unknown, dict) and open_unknown and engine is not None and session_id is not None:
+        started_values = [item["started_at"] for item in open_unknown.values() if item.get("started_at")]
+        ended_values = [item["ended_at"] for item in open_unknown.values() if item.get("ended_at")]
+        if started_values and ended_values:
             record_gap(
                 engine, session_id=session_id, job_kind="comment", gap_kind="boundary_unknown",
                 reason="tiktok_comment:boundary_unknown",
-                started_at=started, ended_at=datetime.now(UTC).isoformat(),
+                started_at=min(started_values), ended_at=max(ended_values),
             )
     if engine is not None and session_id:
         with engine.begin() as connection:

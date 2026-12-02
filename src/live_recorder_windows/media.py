@@ -441,6 +441,13 @@ def capture_stream(
                         summary = _summarize_stderr(_stderr_tail(diagnostics))
                         raise RuntimeError(f"Streamlink failed (exit {return_code}, {summary or 'no_stderr'})")
                     if return_code is not None or stop.is_set() or now >= end:
+                        if return_code is not None:
+                            size = os.fstat(output.fileno()).st_size
+                            if size > previous_size:
+                                written_at = time.time()
+                                first = first or written_at
+                                last_write = written_at
+                                previous_size = size
                         return first, last_write
                     if now - last_progress >= (startup if first is None else stall):
                         timed_out = "startup_timeout" if first is None else "stall_timeout"

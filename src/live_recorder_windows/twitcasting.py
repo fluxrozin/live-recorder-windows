@@ -147,8 +147,21 @@ class TwitCasting:
                 cursor = stored
         confirmed = False
         had_gap = False
-        open_gap_reason = None
+        pending_page = None
         interruption_at = None
+
+        def commit_pending_page() -> None:
+            nonlocal had_gap, pending_page
+            if pending_page is None:
+                return
+            had_gap = True
+            if engine is not None and session_id is not None:
+                record_gap(
+                    engine, session_id=session_id, job_kind="comment", gap_kind="boundary_unknown",
+                    reason=pending_page["reason"], started_at=pending_page["started_at"],
+                    ended_at=datetime.now(UTC).isoformat(),
+                )
+            pending_page = None
         consecutive_errors = 0
         polls = 0
         need_reserve = True
@@ -201,6 +214,7 @@ class TwitCasting:
                                 remain = (datetime.fromisoformat(info["next_allowed_at"]) - datetime.now(UTC)).total_seconds()
                             stop.wait(max(0.0, min(remain, deadline - time.monotonic())))
                             continue
+                        commit_pending_page()
                         return "partial" if confirmed else "failed"
             try:
                 polls += 1
@@ -217,22 +231,15 @@ class TwitCasting:
                 backoff = float(policy["twitcasting_comment_poll_seconds"])
                 if reached and gap_reason is None:
                     confirmed = True
-                    open_gap_reason = None
+                    pending_page = None
                     interruption_at = None
                     if new_cursor and new_cursor != cursor:
                         cursor = new_cursor
                         if engine is not None and session_id is not None:
                             with engine.begin() as conn:
                                 conn.execute(sessions.update().where(sessions.c.id == session_id).values(comment_cursor=cursor))
-                elif gap_reason:
-                    had_gap = True
-                    if engine is not None and session_id is not None and gap_reason != open_gap_reason:
-                        record_gap(
-                            engine, session_id=session_id, job_kind="comment", gap_kind="confirmed",
-                            reason=gap_reason, started_at=interruption_at or datetime.now(UTC).isoformat(),
-                            ended_at=datetime.now(UTC).isoformat(),
-                        )
-                        open_gap_reason = gap_reason
+                elif gap_reason and pending_page is None:
+                    pending_page = {"reason": gap_reason, "started_at": datetime.now(UTC).isoformat()}
                 action = offline_grace(True if ended is True else ended)
                 if action == "break":
                     note_comment_end()
@@ -276,14 +283,17 @@ class TwitCasting:
         if stop.is_set() and reason in {"manual_stop", "broadcast_ended"} and time.monotonic() < deadline:
             final_deadline = min(deadline, time.monotonic() + min(5.0, self.settings["runtime"]["comment_shutdown_timeout_seconds"]))
             try:
-                new_cursor, reached, _ = self._comment_pages(
+                new_cursor, reached, final_gap = self._comment_pages(
                     movie, save, started, cursor, final_deadline, threading.Event(), policy["page_size"],
                 )
                 if reached:
                     confirmed, interruption_at = True, None
+                    pending_page = None
                     if new_cursor and engine is not None and session_id is not None:
                         with engine.begin() as conn:
                             conn.execute(sessions.update().where(sessions.c.id == session_id).values(comment_cursor=new_cursor))
+                elif final_gap and pending_page is None:
+                    pending_page = {"reason": final_gap, "started_at": datetime.now(UTC).isoformat()}
             except (ExternalHeld, Restricted, ValueError, httpx.HTTPError):
                 pass
         if interruption_at:
@@ -295,10 +305,13 @@ class TwitCasting:
                     reason="twitcasting_comment:boundary_unknown",
                     started_at=interruption_at, ended_at=datetime.now(UTC).isoformat(),
                 )
+            commit_pending_page()
             with engine.begin() as conn:
                 conn.execute(sessions.update().where(sessions.c.id == session_id).values(
                     comment_end_reason=reason or closed_state(),
                 ))
+        else:
+            commit_pending_page()
         return closed_state()
 
     def same_live(self, movie: Broadcast, deadline: float) -> bool | None:
