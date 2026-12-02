@@ -40,3 +40,7 @@ uv run --locked python scripts/generate_icons.py --check-only
 ## 5. 実配信・実音声・GPU・モデル取得・実サインイン試験
 
 開発時の実接続・実素材・OS 実登録試験は `docs/verification.md` の条件付き事前試験許可に従い、専用試験ルート（`scripts/prepare_dedicated.py`）で通常データ・秘密・外部予算を分離したうえで実施します。秘密（`.env`）・実 DB・実媒体・生ログ・`windows/client/build/`・`.local-checks/` は Git へ含めません。
+
+## 6. 正本
+
+製品の要件と安全条件は [仕様索引](../docs/spec-index.md) から辿ります。実装を担当するときは [AGENTS.md](../AGENTS.md) と [プロンプトガイド](../prompts/README.md) に従います。日常の操作は [通常運用マニュアル](README.md) です。
