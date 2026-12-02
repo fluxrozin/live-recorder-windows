@@ -18,7 +18,7 @@ from pathlib import Path
 import sqlalchemy as sa
 
 from .comment_srt import SegmentClock, _timecode, assign_comments, place_comments, render_assigned
-from .database import broadcasts, comments, segments, sessions
+from .database import broadcasts, comments, segments, sessions, streamers
 from .files import (
     checked_local_path,
     file_identity,
@@ -97,6 +97,29 @@ def parse_srt(path: Path) -> list[dict]:
             "text": "\n".join(lines[2:]),
         })
     return cues
+
+
+def _parse_utc(value: str) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _segment_outside(started_at: str | None, duration_ms: int | None, window_start: datetime | None, window_end: datetime | None) -> bool:
+    """区間の媒体範囲が日付窓の外なら、音声SRTを開かない。"""
+    started = _parse_utc(started_at) if started_at else None
+    if started is None:
+        return False
+    if window_end and started >= window_end:
+        return True
+    if window_start and duration_ms and duration_ms > 0:
+        if started + timedelta(milliseconds=int(duration_ms)) <= window_start:
+            return True
+    return False
 
 
 def speech_publish_plan(
@@ -1238,6 +1261,92 @@ class SubtitlePipeline:
                 found[item.comment_id] = item.segment_id
         return found
 
+    def search_speech_hits(
+        self, *, query: str, author: str, platform: str, account: str, session_id: str,
+        from_utc: str | None, to_utc: str | None,
+    ) -> list[dict]:
+        """管理済み音声SRTを、配信者の登録名とIDで絞ってから本文検索する。話者の同定ではない。"""
+        def like(column, raw: str):
+            escaped = raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            return column.like(f"%{escaped}%", escape="\\")
+
+        stmt = (
+            sa.select(
+                segments.c.id, segments.c.session_id, segments.c.speech_path, segments.c.speech_volume_id,
+                segments.c.speech_file_id, segments.c.started_at, segments.c.duration_ms,
+                broadcasts.c.platform, broadcasts.c.account, streamers.c.display_name,
+            )
+            .select_from(
+                segments.join(sessions, segments.c.session_id == sessions.c.id)
+                .join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
+                .outerjoin(streamers, broadcasts.c.streamer_id == streamers.c.id)
+            )
+            .where(segments.c.state == "valid", segments.c.speech_path.is_not(None))
+        )
+        if platform:
+            stmt = stmt.where(broadcasts.c.platform == platform)
+        if account:
+            stmt = stmt.where(broadcasts.c.account == account)
+        if session_id:
+            stmt = stmt.where(segments.c.session_id == session_id)
+        if author:
+            stmt = stmt.where(sa.or_(
+                like(broadcasts.c.account, author),
+                like(streamers.c.display_name, author),
+                like(streamers.c.normalized_id, author),
+            ))
+        with self.engine.connect() as connection:
+            rows = connection.execute(stmt).mappings().all()
+        needle = query.strip().casefold()
+        window_start = _parse_utc(from_utc) if from_utc else None
+        window_end = _parse_utc(to_utc) if to_utc else None
+        hits = []
+        for seg in rows:
+            if _segment_outside(seg["started_at"], seg["duration_ms"], window_start, window_end):
+                continue
+            if not seg["speech_volume_id"] or not seg["speech_file_id"]:
+                continue
+            try:
+                path = checked_local_path(Path(seg["speech_path"]))
+                if file_identity(path) != (int(seg["speech_volume_id"]), int(seg["speech_file_id"])):
+                    continue
+                cues = parse_srt(path)
+                started = datetime.fromisoformat(seg["started_at"]) if seg["started_at"] else None
+            except (OSError, ValueError):
+                continue
+            if started is None:
+                continue
+            if started.tzinfo is None:
+                started = started.replace(tzinfo=UTC)
+            name = (seg["display_name"] or "").strip() or seg["account"]
+            for cue in cues:
+                if needle and needle not in cue["text"].casefold():
+                    continue
+                absolute = started + timedelta(milliseconds=int(cue["start_ms"]))
+                if window_start and absolute < window_start:
+                    continue
+                if window_end and absolute >= window_end:
+                    continue
+                stamp = absolute.isoformat()
+                hits.append({
+                    "kind": "speech",
+                    "segment_id": seg["id"],
+                    "session_id": seg["session_id"],
+                    "cue_index": int(cue["index"]),
+                    "sort_at": stamp,
+                    "posted_at": stamp,
+                    "received_at": stamp,
+                    "account": seg["account"],
+                    "platform": seg["platform"],
+                    "author": name,
+                    "author_id": seg["account"],
+                    "author_name": name,
+                    "is_anonymous": False,
+                    "anonymous_number": None,
+                    "body": cue["text"],
+                })
+        return hits
+
     def read_timeline(
         self, segment_id: str, *, query: str = "", kind: str = "all", page: int = 1, size: int = 50,
         preview_offset: int | None = None,
@@ -1424,8 +1533,7 @@ class SubtitlePipeline:
         if session_id:
             conds.append(segments.c.session_id == session_id)
         if account:
-            esc = account.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            conds.append(broadcasts.c.account.like(f"%{esc}%", escape="\\"))
+            conds.append(broadcasts.c.account == account)
         for c in conds:
             base, count_q = base.where(c), count_q.where(c)
         with self.engine.connect() as connection:

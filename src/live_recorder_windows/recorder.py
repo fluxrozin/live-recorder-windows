@@ -742,8 +742,7 @@ class Recorder:
         if mode:
             conditions.append(sessions.c.mode == mode)
         if account:
-            escaped = account.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            conditions.append(broadcasts.c.account.like(f"%{escaped}%", escape="\\"))
+            conditions.append(broadcasts.c.account == account)
         if state:
             conditions.append(sessions.c.recording_state == state)
         if date_from_utc:

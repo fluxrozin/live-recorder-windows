@@ -1,22 +1,22 @@
 {% import "_ui.html" as ui %}
-{% set params = {"q": q, "author": author, "platform": platform, "account": account, "session_id": session_id, "date_from": date_from, "date_to": date_to, "order": order, "page_size": size} %}
+{% set params = {"q": q, "author": author, "kind": kind, "platform": platform, "account": account, "session_id": session_id, "date_from": date_from, "date_to": date_to, "order": order, "page_size": size} %}
 <section class="panel panel-flush" aria-labelledby="c-title">
-  <div class="panel-head"><h2 id="c-title">横断コメント検索</h2><span class="muted">全 {{ total|num }} 件</span></div>
+  <div class="panel-head"><h2 id="c-title">横断検索</h2><span class="muted">全 {{ total|num }} 件</span></div>
   {% if rows %}
   <div class="table-wrap" tabindex="0" role="region" aria-label="表（横にスクロールできます）"><table class="table table-comments">
-    <caption class="sr-only">全セッション横断のコメント検索結果</caption>
+    <caption class="sr-only">コメントと音声の横断検索結果</caption>
     <thead><tr><th scope="col">時刻</th><th scope="col">配信者</th><th scope="col">投稿者</th><th scope="col">本文</th></tr></thead>
     <tbody>{% for c in rows %}<tr>
-      <td class="num nowrap">{{ (c.posted_at or c.received_at)|dt("%m/%d %H:%M:%S") }}{% if not c.posted_at %}<div class="sub">受信時刻（投稿時刻不明）</div>{% endif %}</td>
-      <td class="nowrap">{% if homes.get(c.id) %}<a href="/subtitles/{{ homes.get(c.id) }}">{{ c.account }}</a>{% else %}<a href="/subtitles/session/{{ c.session_id }}">{{ c.account }}</a>{% endif %}<div class="sub">{{ c.platform|svc }}</div></td>
+      <td class="num nowrap">{% if c.kind == "speech" %}{{ c.posted_at|dt("%m/%d %H:%M:%S") }}<div class="sub">音声</div>{% else %}{{ (c.posted_at or c.received_at)|dt("%m/%d %H:%M:%S") }}{% if not c.posted_at %}<div class="sub">受信時刻（投稿時刻不明）</div>{% endif %}{% endif %}</td>
+      <td class="nowrap">{% if c.kind == "speech" %}<a href="/subtitles/{{ c.segment_id }}">{{ c.account }}</a>{% elif homes.get(c.id) %}<a href="/subtitles/{{ homes.get(c.id) }}">{{ c.account }}</a>{% else %}<a href="/subtitles/session/{{ c.session_id }}">{{ c.account }}</a>{% endif %}<div class="sub">{{ c.platform|svc }}</div></td>
       <td>{{ ui.author(c) }}</td>
       <td class="break-anywhere comment-body">{{ c.body }}</td>
     </tr>{% endfor %}</tbody>
   </table></div>
   {{ ui.pager("/subtitles/search", params, page, pages, total) }}
   {% elif page > pages %}
-  <div class="empty"><h2>このページにはコメントがありません</h2><p><a href="/subtitles/search?{{ qs(params, page=pages) }}">最後のページを表示</a></p></div>
-  {% elif q or author or account or platform or date_from or date_to %}
-  <div class="empty"><h2>条件に一致するコメントはありません</h2><p><a href="/subtitles/search">条件を解除</a></p></div>
-  {% else %}<div class="empty"><h2>保存されたコメントはありません</h2></div>{% endif %}
+  <div class="empty"><h2>このページには結果がありません</h2><p><a href="/subtitles/search?{{ qs(params, page=pages) }}">最後のページを表示</a></p></div>
+  {% elif q or author or account or platform or date_from or date_to or kind != "all" %}
+  <div class="empty"><h2>条件に一致する字幕はありません</h2><p><a href="/subtitles/search">条件を解除</a></p></div>
+  {% else %}<div class="empty"><h2>保存された字幕はありません</h2></div>{% endif %}
 </section>

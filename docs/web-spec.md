@@ -73,7 +73,7 @@ Webのコードを別リポジトリやWindows側へ置かない。画面とJSON
 | `/recordings/{id}` | 配信セッション詳細               | `web.py` → `webui/templates/recording_detail.html`    | HTML              |
 | `/subtitles`       | 字幕の区間一覧                   | `web.py` → `webui/templates/subtitles.html`           | HTML              |
 | `/subtitles/{id}`  | 区間の統合ビューワー             | `web.py` → `webui/templates/subtitle_viewer.html`     | HTML              |
-| `/subtitles/search` | コメント横断検索                | `web.py` → `webui/templates/subtitle_search.html`     | HTML              |
+| `/subtitles/search` | コメントと音声の横断検索        | `web.py` → `webui/templates/subtitle_search.html`     | HTML              |
 | `/subtitles/session/{id}` | セッションのコメント原文  | `web.py` → `webui/templates/subtitle_session.html`    | HTML              |
 | `/system`          | システム健康状態・障害の診断要約 | `web.py` → `webui/templates/system.html`              | HTML              |
 | `/logs`            | アプリケーションログの検索・閲覧 | `web.py` → `webui/templates/logs.html`                | HTML              |
@@ -212,7 +212,7 @@ Webの自動部分取得は1タブにつき同時1リクエストまで（常設
 
 ### 15.3 コメントの閲覧・集計・字幕表記
 
-`/subtitles/session/{session_id}`、`/subtitles/search`、`/partials/subtitles/session/{session_id}`、`/partials/subtitles/search` の `order`、検索条件、`page` を正規化する。セッション原文は相対時刻を出さず、横断検索はコメント本文だけを対象にする。区間一覧の下の収集中と動画なしは、区間一覧とは別のページングにする。JSONの `GET /api/v1/comments` は置かない。`/comments` と `/partials/comments` は置かない。
+`/subtitles/session/{session_id}`、`/subtitles/search`、`/partials/subtitles/session/{session_id}`、`/partials/subtitles/search` の `order`、検索条件、`page` を正規化する。セッション原文は相対時刻を出さず、横断検索はコメント本文と管理済み音声SRTの発話本文を対象にする。区間一覧の下の収集中と動画なしは、区間一覧とは別のページングにする。JSONの `GET /api/v1/comments` は置かない。`/comments` と `/partials/comments` は置かない。
 
 [コメントの保存・集計](capture-spec.md#d-15-3-collection)・[字幕の投稿者表記](subtitle-spec.md#d-15-3-subtitle)。
 
@@ -280,7 +280,7 @@ CLIと限定復旧・実効値・診断JSONの固定契約は [Windows仕様](wi
 | GET /subtitles、GET /partials/subtitles | 有効区間の字幕一覧。`srt`、`state`（音声）、`ass`、配信者、サービス、セッション、ページ。収集中と動画なしは `collect_page` と `bare_page`。コメント件数はファイル内件数。JSONの字幕一覧APIは置かない。 |
 | GET /subtitles/{segment_id}、GET /partials/subtitles/{segment_id} | コメントと所有確認済み音声SRTの統合表示。`kind`、`q`、`page`、プレビュー用 `sync_offset_ms`。プレビューはファイルと保存値を変えない。不存在は404。 |
 | GET /subtitles/session/{session_id}、GET /partials/subtitles/session/{session_id} | セッション原文。`order=asc/desc`、本文、ページ。相対時刻と補正は出さない。不正なセッションIDや不存在は404。 |
-| GET /subtitles/search、GET /partials/subtitles/search | コメント本文の横断検索。投稿者、サービス、配信者、日付、`order`、ページ。発話本文は検索しない。 |
+| GET /subtitles/search、GET /partials/subtitles/search | コメント本文と発話本文の横断検索。種別（`all`／`comment`／`speech`）、投稿者、サービス、配信者（`サービス/ID` の選択）、日付、`order`、ページ。音声の投稿者は配信者の登録表示名と account。 |
 | POST /api/v1/segments/{segment_id}/comment-srt                                | 任意の `sync_offset_ms` と、編集開始時の `expected_sync_offset_ms`。収集収束後のみ手動生成／補正再生成。現在値と期待値が違えば字幕を書く前に409。不存在は404。関連ASSの更新は字幕仕様に従う。                                                                                                                                                                                                                                                                                                                                                                      |
 | GET /api/v1/speech                                                            | 配信者・サービス・セッション・状態・ページ。キュー集計、媒体・音声最新試行／正常版・ASS状態、操作可否。画面は `/subtitles` が同じ状態を表示する。 |
 | POST /api/v1/segments/{segment_id}/speech                                     | 個別再生成。受付／拒否理由・現行試行状態を返す。収集未収束・重複／削除中／未確定は409。不存在は404。                                                                                                                                                                                                                                                                                                                                                                                                                                                                |

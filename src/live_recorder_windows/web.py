@@ -255,8 +255,70 @@ class Web:
             reconnect=s["web"]["sse"]["reconnect_interval_ms"], timeout=s["web"]["sse"]["heartbeat_timeout_seconds"],
             rec_count=sum(row["recording"] for row in self.recorder.active_rows()), observed=self.dt(datetime.now(UTC), "%H:%M:%S"), port=s["server"]["web_port"],
             app_version=__version__, timezone=s["web"]["display_timezone"],
+            dedicated=self.service.target.dedicated,
             **extra,
         )
+
+    def _filter_platforms(self) -> tuple[str, ...]:
+        """通常運用のサービス絞り込みは TikTok とツイキャス。ローカル試験入力は専用試験対象だけ。"""
+        if self.service.target.dedicated:
+            return tuple(SERVICE_LABEL)
+        return tuple(key for key in SERVICE_LABEL if key != "fixture")
+
+    def _split_broadcaster(self, raw: str) -> tuple[str, str]:
+        """配信者の選択値は「サービス/ID」。空は絞り込みなし。"""
+        text = (raw or "").strip()
+        if not text:
+            return "", ""
+        platform, sep, account = text.partition("/")
+        if not sep or platform not in self._filter_platforms() or not account or "/" in account or len(account) > 100:
+            raise Rejected(422, "配信者の指定が不正です")
+        return platform, account
+
+    def _narrow_broadcaster(self, platform: str, raw_account: str) -> tuple[str, str, bool]:
+        """サービス欄と配信者の選択を重ねる。食い違うときは結果なし。"""
+        chosen_platform, account = self._split_broadcaster(raw_account)
+        if chosen_platform and platform and chosen_platform != platform:
+            return platform, account, True
+        return (chosen_platform or platform), account, False
+
+    def broadcaster_choices(self, selected: str = "") -> list[dict]:
+        """セッションが残る配信者。登録、一覧から外した人、インスタント録画だけの人をサービスとIDで一件にする。"""
+        stmt = (
+            sa.select(broadcasts.c.platform, broadcasts.c.account, sa.func.max(streamers.c.display_name))
+            .select_from(
+                broadcasts.join(sessions, sessions.c.broadcast_id == broadcasts.c.id).outerjoin(
+                    streamers, sa.and_(
+                        streamers.c.platform == broadcasts.c.platform,
+                        streamers.c.normalized_id == broadcasts.c.account,
+                    ),
+                )
+            )
+            .group_by(broadcasts.c.platform, broadcasts.c.account)
+        )
+        allowed = self._filter_platforms()
+        stmt = stmt.where(broadcasts.c.platform.in_(allowed))
+        with self.service.engine.connect() as connection:
+            rows = connection.execute(stmt).all()
+        by_account: dict[str, int] = {}
+        for platform, account, _name in rows:
+            by_account[account] = by_account.get(account, 0) + 1
+        choices = []
+        for platform, account, display_name in rows:
+            name = (display_name or "").strip()
+            label = f"{name}（{account}）" if name and name != account else account
+            if by_account[account] > 1:
+                label = f"{label}（{SERVICE_LABEL.get(platform, platform)}）"
+            choices.append({"value": f"{platform}/{account}", "label": label})
+        choices.sort(key=lambda item: (item["label"].casefold(), item["value"]))
+        if selected and selected not in {item["value"] for item in choices}:
+            try:
+                platform, account = self._split_broadcaster(selected)
+            except Rejected:
+                platform, account = "", ""
+            if platform:
+                choices.append({"value": selected, "label": f"{account}（{SERVICE_LABEL.get(platform, platform)}）"})
+        return choices
 
     # ------------------------------------------------------------ 読取モデル
     def capacity(self):
@@ -548,7 +610,7 @@ class Web:
         page, size = self._page_params(request)
         params = request.query_params
         platform, mode = params.get("platform") or None, params.get("mode") or None
-        if platform not in (None, *SERVICE_LABEL) or mode not in (None, *MODE_LABEL):
+        if platform not in (None, *self._filter_platforms()) or mode not in (None, *MODE_LABEL):
             raise Rejected(422, "絞り込み条件が不正です")
         return page, size, platform, mode
 
@@ -569,14 +631,19 @@ class Web:
         filters = self._history_filters(request)
         from_utc, to_utc = self._date_range_utc(filters["date_from"], filters["date_to"])
         page, size = filters["page"], filters["page_size"]
-        rows, total = self.recorder.history(
-            page, size, filters["platform"] or None, filters["mode"] or None,
-            account=filters["account"] or None, state=filters["state"] or None,
-            date_from_utc=from_utc, date_to_utc=to_utc,
-        )
+        query_platform, account_id, blocked = self._narrow_broadcaster(filters["platform"], filters["account"])
+        if blocked:
+            rows, total = [], 0
+        else:
+            rows, total = self.recorder.history(
+                page, size, query_platform or None, filters["mode"] or None,
+                account=account_id or None, state=filters["state"] or None,
+                date_from_utc=from_utc, date_to_utc=to_utc,
+            )
         return {
             **filters, "size": size, "rows": rows, "total": total,
             "pages": max(1, math.ceil(total / size)),
+            "broadcasters": self.broadcaster_choices(filters["account"]),
         }
 
     async def recordings(self, request: Request):
@@ -652,7 +719,7 @@ class Web:
         q = (params.get("q") or "").strip()[:200]
         author_q = (params.get("author") or "").strip()[:100]
         platform = params.get("platform") or ""
-        if platform not in ("", *SERVICE_LABEL):
+        if platform not in ("", *self._filter_platforms()):
             raise Rejected(422, "サービス指定が不正です")
         account = (params.get("account") or "").strip()[:100]
         date_from = self._date_param(params.get("date_from"))
@@ -728,49 +795,105 @@ class Web:
         if to_utc:
             date_conditions.append(ts_expr < to_utc)
         order = filters["order"]
+        kind = params.get("kind") or "all"
+        if kind not in {"all", "comment", "speech"}:
+            raise Rejected(422, "種別の指定が不正です")
+        query_platform, account_id, blocked = self._narrow_broadcaster(filters["platform"], filters["account"])
         ord_cols = (ts_expr.asc(), comments.c.id.asc()) if order == "asc" else (ts_expr.desc(), comments.c.id.desc())
+        speech_hits = [] if kind == "comment" or blocked else self.service.subtitles.search_speech_hits(
+            query=filters["q"], author=filters["author"], platform=query_platform,
+            account=account_id, session_id=session_id, from_utc=from_utc, to_utc=to_utc,
+        )
 
         def _esc(val: str) -> str:
             return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
+        joined = comments.join(sessions, comments.c.session_id == sessions.c.id).join(
+            broadcasts, sessions.c.broadcast_id == broadcasts.c.id,
+        )
+        columns = sa.select(
+            comments.c.id, comments.c.session_id, comments.c.posted_at, comments.c.received_at,
+            comments.c.author, comments.c.author_id, comments.c.author_name, comments.c.is_anonymous,
+            comments.c.anonymous_number, comments.c.body,
+            broadcasts.c.platform, broadcasts.c.account,
+        ).select_from(joined)
+        counted = sa.select(sa.func.count()).select_from(joined)
+        conds = []
+        if filters["q"]:
+            conds.append(comments.c.body.like(f"%{_esc(filters['q'])}%", escape="\\"))
+        if filters["author"]:
+            pat = f"%{_esc(filters['author'])}%"
+            conds.append(sa.or_(
+                comments.c.author.like(pat, escape="\\"),
+                comments.c.author_id.like(pat, escape="\\"),
+                comments.c.author_name.like(pat, escape="\\"),
+            ))
+        if query_platform and not blocked:
+            conds.append(broadcasts.c.platform == query_platform)
+        if account_id and not blocked:
+            conds.append(broadcasts.c.account == account_id)
+        if blocked:
+            conds.append(sa.false())
+        if session_id:
+            conds.append(comments.c.session_id == session_id)
+        conds.extend(date_conditions)
+        for cond in conds:
+            columns, counted = columns.where(cond), counted.where(cond)
+
+        if kind == "speech":
+            speech_hits.sort(key=lambda hit: (hit["sort_at"], hit["cue_index"], hit["segment_id"]), reverse=(order == "desc"))
+            total = len(speech_hits)
+            rows = speech_hits[(page - 1) * size:(page - 1) * size + size]
+            return {
+                "rows": rows, "homes": {}, "total": total, "session_id": session_id, "kind": kind,
+                "broadcasters": self.broadcaster_choices(filters["account"]),
+                **filters, "page": page, "size": size, "pages": max(1, math.ceil(total / size)),
+            }
+
+        if not speech_hits:
+            with engine.connect() as connection:
+                total = connection.scalar(counted) or 0
+                rows = connection.execute(columns.order_by(*ord_cols).limit(size).offset((page - 1) * size)).all()
+            homes = self.service.subtitles.comment_segment_ids(rows)
+            return {
+                "rows": rows, "homes": homes, "total": total, "session_id": session_id, "kind": kind,
+                "broadcasters": self.broadcaster_choices(filters["account"]),
+                **filters, "page": page, "size": size, "pages": max(1, math.ceil(total / size)),
+            }
+
+        key_query = sa.select(comments.c.id, ts_expr.label("ts")).select_from(joined)
+        for cond in conds:
+            key_query = key_query.where(cond)
         with engine.connect() as connection:
-            base = sa.select(
-                comments.c.id, comments.c.session_id, comments.c.posted_at, comments.c.received_at,
-                comments.c.author, comments.c.author_id, comments.c.author_name, comments.c.is_anonymous,
-                comments.c.anonymous_number, comments.c.body,
-                broadcasts.c.platform, broadcasts.c.account,
-            ).select_from(
-                comments.join(sessions, comments.c.session_id == sessions.c.id)
-                .join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
-            )
-            cnt = sa.select(sa.func.count()).select_from(
-                comments.join(sessions, comments.c.session_id == sessions.c.id)
-                .join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
-            )
-            conds = []
-            if filters["q"]:
-                conds.append(comments.c.body.like(f"%{_esc(filters['q'])}%", escape="\\"))
-            if filters["author"]:
-                pat = f"%{_esc(filters['author'])}%"
-                conds.append(sa.or_(
-                    comments.c.author.like(pat, escape="\\"),
-                    comments.c.author_id.like(pat, escape="\\"),
-                    comments.c.author_name.like(pat, escape="\\"),
-                ))
-            if filters["platform"]:
-                conds.append(broadcasts.c.platform == filters["platform"])
-            if filters["account"]:
-                conds.append(broadcasts.c.account.like(f"%{_esc(filters['account'])}%", escape="\\"))
-            if session_id:
-                conds.append(comments.c.session_id == session_id)
-            conds.extend(date_conditions)
-            for cond in conds:
-                base, cnt = base.where(cond), cnt.where(cond)
-            total = connection.scalar(cnt) or 0
-            rows = connection.execute(base.order_by(*ord_cols).limit(size).offset((page - 1) * size)).all()
-        homes = self.service.subtitles.comment_segment_ids(rows)
+            keys = connection.execute(key_query.order_by(*ord_cols)).all()
+        comment_rank = 0 if order == "asc" else 1
+        speech_rank = 1 if order == "asc" else 0
+        merged = [(row.ts or "", comment_rank, row.id, "", ("comment", row.id)) for row in keys]
+        merged.extend(
+            (hit["sort_at"], speech_rank, hit["cue_index"], hit["segment_id"], ("speech", hit))
+            for hit in speech_hits
+        )
+        merged.sort(key=lambda item: (item[0], item[1], item[2], item[3]), reverse=(order == "desc"))
+        total = len(merged)
+        chosen = merged[(page - 1) * size:(page - 1) * size + size]
+        comment_ids = [payload[1] for *_, payload in chosen if payload[0] == "comment"]
+        by_id = {}
+        if comment_ids:
+            with engine.connect() as connection:
+                fetched = connection.execute(columns.where(comments.c.id.in_(comment_ids))).all()
+            by_id = {row.id: row for row in fetched}
+        rows = []
+        for *_, payload in chosen:
+            if payload[0] == "comment":
+                row = by_id.get(payload[1])
+                if row is not None:
+                    rows.append(row)
+            else:
+                rows.append(payload[1])
+        homes = self.service.subtitles.comment_segment_ids([row for row in rows if not isinstance(row, dict)])
         return {
-            "rows": rows, "homes": homes, "total": total, "session_id": session_id,
+            "rows": rows, "homes": homes, "total": total, "session_id": session_id, "kind": kind,
+            "broadcasters": self.broadcaster_choices(filters["account"]),
             **filters, "page": page, "size": size, "pages": max(1, math.ceil(total / size)),
         }
 
@@ -781,19 +904,20 @@ class Web:
         state = params.get("state") or ""
         srt_state = params.get("srt") or ""
         ass_state = params.get("ass") or ""
-        account = (params.get("account") or "").strip()[:100]
+        account = params.get("account") or ""
         session_id = params.get("session_id") or ""
-        if platform not in ("", *SERVICE_LABEL) or state not in ("", *SPEECH_STATES):
+        if platform not in ("", *self._filter_platforms()) or state not in ("", *SPEECH_STATES):
             raise Rejected(422, "絞り込み条件が不正です")
         if srt_state not in ("", *SRT_STATES) or ass_state not in ("", *ASS_STATES):
             raise Rejected(422, "絞り込み条件が不正です")
         if session_id and not SESSION_ID.fullmatch(session_id):
             raise Rejected(422, "セッションIDが不正です")
+        query_platform, account_id, _blocked = self._narrow_broadcaster(platform, account)
         collect_page = self._listed_page(params, "collect_page")
         bare_page = self._listed_page(params, "bare_page")
         rows, total, summary = self.service.subtitles.list_segments(
-            page=page, size=size, platform=platform or None, state=state or None,
-            session_id=session_id or None, account=account or None,
+            page=page, size=size, platform=query_platform or None, state=state or None,
+            session_id=session_id or None, account=account_id or None,
             srt_state=srt_state or None, ass_state=ass_state or None,
         )
         collecting, collect_total = self.service.subtitles.list_bare_sessions(collecting=True, page=collect_page, size=size)
@@ -803,6 +927,7 @@ class Web:
             "pages": max(1, math.ceil(total / size)), "platform": platform, "state": state,
             "srt_state": srt_state, "ass_state": ass_state,
             "account": account, "session_id": session_id,
+            "broadcasters": self.broadcaster_choices(account),
             "collecting": collecting, "collect_total": collect_total, "collect_page": collect_page,
             "collect_pages": max(1, math.ceil(collect_total / size)),
             "bare": bare, "bare_total": bare_total, "bare_page": bare_page,

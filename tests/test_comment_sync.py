@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -9,7 +10,7 @@ import sqlalchemy as sa
 from fastapi.testclient import TestClient
 
 from live_recorder_windows.comment_srt import SegmentClock, assign_comments, place_comments
-from live_recorder_windows.database import broadcasts, comments, open_database, segments, sessions
+from live_recorder_windows.database import broadcasts, comments, open_database, segments, sessions, streamers
 from live_recorder_windows.files import file_identity
 from live_recorder_windows.runtime import Target, prepare_dedicated
 from live_recorder_windows.server import Service
@@ -228,5 +229,142 @@ def test_offset_persists_only_after_publish_and_detail_shows_editor(tmp_path, mo
         assert response.status_code == 200
         assert response.json()["srt_state"] == "valid"
         assert b"00:00:02,500" in first_srt.read_bytes()
+    finally:
+        engine.dispose()
+
+
+def test_cross_search_attributes_speech_to_the_registered_streamer(tmp_path):
+    root = tmp_path.resolve() / "inst"
+    prepare_dedicated(Path.cwd(), root, 18121)
+    target = Target(root=root, config=root / ".local-checks/config.toml", control=root / ".local-checks/control", dedicated=True)
+    _, settings = target.load()
+    data, state, recording = target.directories(settings)
+    data.mkdir(parents=True, exist_ok=True)
+    state.mkdir(parents=True, exist_ok=True)
+    recording.mkdir(parents=True, exist_ok=True)
+    engine = open_database(data / "live-recorder.sqlite3", 5000)
+    try:
+        service = Service(target, settings, engine, True, recording, data_dir=data, state_dir=state)
+        start = datetime(2026, 11, 29, 1, 0, tzinfo=UTC)
+        session_id, segment_id = "d" * 32, "e" * 32
+        video = recording / "s001.mp4"
+        speech = recording / "s001_speech.srt"
+        video.write_bytes(b"video")
+        speech.write_text(
+            "1\n00:00:01,000 --> 00:00:02,000\nおはよう発話\n\n2\n00:00:03,000 --> 00:00:04,000\nゲストの声\n",
+            encoding="utf-8",
+        )
+        video_id = file_identity(video)
+        speech_id = file_identity(speech)
+        with engine.begin() as connection:
+            streamer_id = int(connection.execute(streamers.insert().values(
+                platform="twitcasting", normalized_id="streamer-a", display_name="配信者A", search_key="streamer-a",
+                created_at=start.isoformat(), updated_at=start.isoformat(),
+            )).inserted_primary_key[0])
+            broadcast_id = int(connection.execute(broadcasts.insert().values(
+                platform="twitcasting", external_id="ext", account="streamer-a", title="live", streamer_id=streamer_id,
+            )).inserted_primary_key[0])
+            connection.execute(sessions.insert().values(
+                id=session_id, broadcast_id=broadcast_id, started_at=start.isoformat(),
+                ended_at=(start + timedelta(seconds=20)).isoformat(),
+                converged_at=(start + timedelta(seconds=20)).isoformat(),
+                recording_state="valid", comment_state="complete", mode="instant",
+            ))
+            connection.execute(segments.insert().values(
+                id=segment_id, session_id=session_id, state="valid", temporary_path=str(video.with_suffix(".part")),
+                path=str(video), volume_id=str(video_id[0]), file_id=str(video_id[1]),
+                duration_ms=20_000, started_at=start.isoformat(), sync_method="first_write_observed",
+                size_bytes=video.stat().st_size, raw_retained=False, segment_no=1,
+                srt_state="pending", speech_state="completed", ass_state="pending",
+                speech_path=str(speech), speech_volume_id=str(speech_id[0]), speech_file_id=str(speech_id[1]),
+            ))
+            connection.execute(comments.insert().values(
+                session_id=session_id, event_id="c1", posted_at=(start + timedelta(seconds=1)).isoformat(),
+                received_at=(start + timedelta(seconds=1)).isoformat(), author="花子", author_name="花子",
+                author_id="hanako", body="こんにちはテスト", saved_at=start.isoformat(),
+            ))
+            instant_session = "f" * 32
+            connection.execute(broadcasts.insert().values(
+                platform="tiktok", external_id="instant-ext", account="instant-only", title="instant",
+            ))
+            instant_broadcast = connection.execute(
+                sa.select(broadcasts.c.id).where(broadcasts.c.external_id == "instant-ext")
+            ).scalar_one()
+            connection.execute(sessions.insert().values(
+                id=instant_session, broadcast_id=instant_broadcast, started_at=start.isoformat(),
+                ended_at=(start + timedelta(seconds=5)).isoformat(),
+                converged_at=(start + timedelta(seconds=5)).isoformat(),
+                recording_state="valid", comment_state="complete", mode="instant",
+            ))
+            connection.execute(streamers.insert().values(
+                platform="twitcasting", normalized_id="nobody", display_name="録画なし", search_key="nobody",
+                created_at=start.isoformat(), updated_at=start.isoformat(), registered=True,
+            ))
+            connection.execute(broadcasts.insert().values(
+                platform="tiktok", external_id="same-ext", account="streamer-a", title="other",
+            ))
+            other_broadcast = connection.execute(
+                sa.select(broadcasts.c.id).where(broadcasts.c.external_id == "same-ext")
+            ).scalar_one()
+            connection.execute(sessions.insert().values(
+                id="1" * 32, broadcast_id=other_broadcast, started_at=start.isoformat(),
+                ended_at=(start + timedelta(seconds=5)).isoformat(),
+                converged_at=(start + timedelta(seconds=5)).isoformat(),
+                recording_state="valid", comment_state="complete", mode="instant",
+            ))
+        client = TestClient(service.app, base_url="http://127.0.0.1:18121")
+        speech_hit = client.get("/subtitles/search?q=おはよう")
+        assert speech_hit.status_code == 200
+        assert "おはよう発話" in speech_hit.text and "配信者A" in speech_hit.text and "@streamer-a" in speech_hit.text
+        assert f'href="/subtitles/{segment_id}"' in speech_hit.text
+        assert '<div class="sub">音声</div>' in speech_hit.text
+        assert "こんにちはテスト" not in speech_hit.text
+        partial = client.get("/partials/subtitles/search?q=おはよう")
+        assert partial.status_code == 200 and "おはよう発話" in partial.text and "配信者A" in partial.text
+        by_name = client.get("/subtitles/search?author=配信者A").text
+        assert "おはよう発話" in by_name and "ゲストの声" in by_name and "こんにちはテスト" not in by_name
+        by_id = client.get("/subtitles/search?author=streamer-a").text
+        assert "おはよう発話" in by_id and "ゲストの声" in by_id
+        by_commenter = client.get("/subtitles/search?author=花子").text
+        assert "こんにちはテスト" in by_commenter
+        assert "おはよう発話" not in by_commenter
+        assert '<div class="sub">音声</div>' not in by_commenter
+        assert "こんにちはテスト" in client.get("/subtitles/search?q=テスト").text
+        assert "おはよう発話" not in client.get("/subtitles/search?q=テスト").text
+        mixed = client.get("/subtitles/search").text
+        assert mixed.index("ゲストの声") < mixed.index("こんにちはテスト") < mixed.index("おはよう発話")
+        assert "おはよう発話" not in client.get("/subtitles/search?q=おはよう&date_from=2026-11-30&date_to=2026-11-30").text
+        assert "おはよう発話" in client.get("/subtitles/search?q=おはよう&date_from=2026-11-29&date_to=2026-11-29").text
+        viewer = client.get(f"/subtitles/{segment_id}")
+        assert viewer.status_code == 200 and "おはよう発話" in viewer.text and "配信者A" not in viewer.text
+        comments_only = client.get("/subtitles/search?kind=comment").text
+        assert "こんにちはテスト" in comments_only and "おはよう発話" not in comments_only and '<div class="sub">音声</div>' not in comments_only
+        speech_only = client.get("/subtitles/search?kind=speech").text
+        assert "おはよう発話" in speech_only and "ゲストの声" in speech_only and "こんにちはテスト" not in speech_only
+        assert 'value="speech" selected' in speech_only and "kind=speech" in speech_only
+        speech_partial = client.get("/partials/subtitles/search?kind=speech").text
+        assert "おはよう発話" in speech_partial and "こんにちはテスト" not in speech_partial
+        assert client.get("/subtitles/search?kind=other").status_code == 422
+        listed = client.get("/subtitles/search").text
+        assert 'value="twitcasting/streamer-a">配信者A（streamer-a）（ツイキャス）' in listed
+        assert 'value="tiktok/streamer-a">streamer-a（TikTok）' in listed
+        assert 'value="tiktok/instant-only">instant-only' in listed
+        assert "録画なし" not in listed and "nobody" not in listed
+        chosen = client.get("/subtitles/search?account=twitcasting/streamer-a").text
+        assert "おはよう発話" in chosen and "こんにちはテスト" in chosen
+        assert "おはよう発話" not in client.get("/subtitles/search?account=tiktok/instant-only").text
+        assert client.get("/subtitles/search?account=not-a-choice").status_code == 422
+        assert 'value="twitcasting/streamer-a"' in client.get("/recordings").text
+        assert 'value="tiktok/instant-only"' in client.get("/subtitles").text
+        with engine.begin() as connection:
+            connection.execute(segments.update().where(segments.c.id == segment_id).values(speech_file_id="1" if speech_id[1] != 1 else "2"))
+        assert "おはよう発話" not in client.get("/subtitles/search?q=おはよう").text
+        assert "こんにちはテスト" in client.get("/subtitles/search?q=テスト").text
+        for path in ("/subtitles/search", "/subtitles", "/recordings"):
+            assert "ローカル試験入力" in client.get(path).text
+        service.target = replace(service.target, dedicated=False)
+        for path in ("/subtitles/search", "/subtitles", "/recordings", "/partials/subtitles/search", "/partials/subtitles", "/partials/recordings"):
+            assert "ローカル試験入力" not in client.get(path).text
+            assert client.get(f"{path}?platform=fixture").status_code == 422
     finally:
         engine.dispose()

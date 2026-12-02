@@ -32,6 +32,13 @@
 </span>
 {% endmacro %}
 
+{% macro broadcaster(field_id, account, choices) %}
+<select class="select" id="{{ field_id }}" name="account">
+  <option value="">すべて</option>
+  {% for item in choices %}<option value="{{ item.value }}"{{ ' selected' if account == item.value }}>{{ item.label }}</option>{% endfor %}
+</select>
+{% endmacro %}
+
 {% macro author(c) %}
 <div>{% if c.is_anonymous %}匿名コメント{% if c.anonymous_number %}#{{ c.anonymous_number }}{% endif %}{% else %}{{ c.author_name or c.author or "投稿者不明" }}{% endif %}</div>
 {% if c.author_id %}<div class="sub">@{{ c.author_id }}</div>{% endif %}

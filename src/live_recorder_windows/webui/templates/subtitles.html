@@ -13,7 +13,7 @@
       <option value="">すべて</option>
       <option value="tiktok"{{ ' selected' if platform == 'tiktok' }}>TikTok</option>
       <option value="twitcasting"{{ ' selected' if platform == 'twitcasting' }}>ツイキャス</option>
-      <option value="fixture"{{ ' selected' if platform == 'fixture' }}>ローカル試験入力</option>
+      {% if dedicated %}<option value="fixture"{{ ' selected' if platform == 'fixture' }}>ローカル試験入力</option>{% endif %}
     </select></div>
   <div class="field"><label for="sub-srt">コメントSRT</label>
     <select class="select" id="sub-srt" name="srt">
@@ -47,7 +47,7 @@
       <option value="failed"{{ ' selected' if ass_state == 'failed' }}>失敗</option>
     </select></div>
   <div class="field"><label for="sub-account">配信者</label>
-    <input class="input" id="sub-account" name="account" type="search" value="{{ account }}"></div>
+    {{ ui.broadcaster("sub-account", account, broadcasters) }}</div>
   <div class="field"><label for="sub-session">セッションID</label>
     <input class="input" id="sub-session" name="session_id" type="search" value="{{ session_id }}"></div>
   <input type="hidden" name="page_size" value="{{ size }}">
