@@ -2,7 +2,7 @@
 {% import "_ui.html" as ui %}
 {% block content %}
 <div class="page-head">
-  <h1>{{ s|who }} の録画セッション</h1>
+  <h1>{{ s|who(true) }} の録画セッション</h1>
   <div class="actions">
     <a class="btn" href="/subtitles?session_id={{ s.id }}">字幕を見る</a>
     <a class="btn" href="/recordings{{ ('?' ~ qs(history_filters) ~ '#recording-' ~ s.id) if history_filters else '' }}">録画履歴へ戻る</a>
@@ -24,7 +24,7 @@
 <dialog id="archive-del-dialog" aria-labelledby="ad-title" data-session-id="{{ s.id }}">
   <form class="dialog-body" id="archive-del-form" method="dialog">
     <h2 id="ad-title">このアーカイブを完全に削除しますか？</h2>
-    <p>対象：<strong>{{ s|who }}</strong>（{{ s.started_at|dt("%Y/%m/%d %H:%M") }}）</p>
+    <p>対象：<strong>{{ s|who(true) }}</strong>（{{ s.started_at|dt("%Y/%m/%d %H:%M") }}）</p>
     <ul><li>確定動画、すべての字幕、コメント、録画履歴を削除します。</li>
     <li>空になった日付フォルダと配信者フォルダを外します。録画先のルートは保持します。</li></ul>
     <p><strong>削除は取り消せません。</strong></p>

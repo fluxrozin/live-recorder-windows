@@ -33,10 +33,9 @@
   <aside class="viewer-side" aria-label="区間の状態と同期補正">
     <section class="panel" aria-labelledby="viewer-title">
       <div class="panel-head">
-        {% set name = seg|who %}
-        <h2 id="viewer-title">{{ name }} <span class="num">区間{{ seg.segment_no }}</span></h2>
+        <h2 id="viewer-title">{{ seg|who(true) }} <span class="num">区間{{ seg.segment_no }}</span></h2>
       </div>
-      <p class="sub">{{ seg.platform|svc }}{% if name != seg.account %} · @{{ seg.account }}{% endif %} · <span class="num">{{ seg.started_at|dt }}</span> · 録画時間 <span class="num">{{ seg.duration_ms|hms(ms=True) }}</span></p>
+      <p class="sub">{{ seg.platform|svc }} · <span class="num">{{ seg.started_at|dt }}</span> · 録画時間 <span class="num">{{ seg.duration_ms|hms(ms=True) }}</span></p>
       <p class="sub break-anywhere">{{ seg.path|fname }}</p>
       <div data-region="subtitle-status" data-src="/partials/subtitles/{{ segment_id }}/status" data-on="speech history comments">{% include "_subtitle_viewer_status.html" %}</div>
     </section>

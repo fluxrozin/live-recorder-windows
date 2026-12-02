@@ -256,8 +256,11 @@ class Web:
         return f"{total // 3600:02}:{total % 3600 // 60:02}:{total % 60:02}"
 
     @pass_context
-    def who(self, context, row) -> str:
-        """配信者の表示名。登録の表示名を主とし、無ければ正規ID（UI§8.1.1、要求§5.1.1）。"""
+    def who(self, context, row, with_id: bool = False) -> str:
+        """配信者の表示名。登録の表示名を主とし、無ければ正規ID（UI§8.1.1、要求§5.1.1）。
+
+        with_id は「表示名 @ID」。表示名が未設定・IDと同じならIDだけ。
+        """
         getattr_ = context.environment.getattr
         platform, account = getattr_(row, "platform"), getattr_(row, "account")
         cache = context.get("_names")
@@ -273,7 +276,9 @@ class Web:
                     )).all()
                 }
         name = (cache["map"].get((platform, account)) or "").strip()
-        return name or account
+        if not name or name == account:
+            return account
+        return f"{name} @{account}" if with_id else name
 
     def render(self, name: str, status: int = 200, **context):
         context.setdefault("_names", {})

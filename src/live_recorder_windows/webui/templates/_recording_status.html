@@ -6,7 +6,7 @@
       {% elif s.active %}{{ ui.badge("idle", "取得状態を確認中") }}
       {% elif s.archive.state in ("running", "incomplete", "unknown", "deleted") %}{{ ui.badge("warn", "アーカイブの状態を確認") }}
       {% else %}{{ ui.badge("live" if s.recording_state == "valid" else "warn", s.recording_state|rec) }}{% endif %}
-      {% if s.active and not s.stopping %}<button type="button" class="btn btn-sm btn-danger" data-stop="{{ s.id }}" data-name="{{ s|who }}">停止</button>{% endif %}
+      {% if s.active and not s.stopping %}<button type="button" class="btn btn-sm btn-danger" data-stop="{{ s.id }}" data-name="{{ s|who(true) }}">停止</button>{% endif %}
     </span>
   </div>
   <dl class="kv">

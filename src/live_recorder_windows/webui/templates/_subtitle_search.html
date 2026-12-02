@@ -8,7 +8,7 @@
     <thead><tr><th scope="col">時刻</th><th scope="col">配信者</th><th scope="col">投稿者</th><th scope="col">本文</th></tr></thead>
     <tbody>{% for c in rows %}<tr>
       <td class="num nowrap">{% if c.kind == "speech" %}{{ c.posted_at|dt("%m/%d %H:%M:%S") }}<div class="sub">音声</div>{% else %}{{ (c.posted_at or c.received_at)|dt("%m/%d %H:%M:%S") }}{% if not c.posted_at %}<div class="sub">受信時刻（投稿時刻不明）</div>{% endif %}{% endif %}</td>
-      {% set name = c|who %}<td class="nowrap">{% if c.kind == "speech" %}<a href="/subtitles/{{ c.segment_id }}">{{ name }}</a>{% elif homes.get(c.id) %}<a href="/subtitles/{{ homes.get(c.id) }}">{{ name }}</a>{% else %}<a href="/subtitles/session/{{ c.session_id }}">{{ name }}</a>{% endif %}<div class="sub">{{ c.platform|svc }}{% if name != c.account %} · @{{ c.account }}{% endif %}</div></td>
+      {% set name = c|who(true) %}<td class="nowrap">{% if c.kind == "speech" %}<a href="/subtitles/{{ c.segment_id }}">{{ name }}</a>{% elif homes.get(c.id) %}<a href="/subtitles/{{ homes.get(c.id) }}">{{ name }}</a>{% else %}<a href="/subtitles/session/{{ c.session_id }}">{{ name }}</a>{% endif %}<div class="sub">{{ c.platform|svc }}</div></td>
       <td>{{ ui.author(c) }}</td>
       <td class="break-anywhere comment-body">{{ c.body }}</td>
     </tr>{% endfor %}</tbody>

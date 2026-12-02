@@ -12,10 +12,10 @@
   <ul class="rich-rows" role="list" aria-label="保存済み録画区間のコメントSRT、音声SRT、統合ASS">
     {% for r in rows %}
     <li class="seg-row">
-      {% set name = r|who %}
-      <div class="person">{{ ui.avatar(name, r.platform ~ ":" ~ r.account) }}<div>
+      {% set name = r|who(true) %}
+      <div class="person">{{ ui.avatar(r|who, r.platform ~ ":" ~ r.account) }}<div>
         <a class="rich-name" href="/subtitles/{{ r.id }}">{{ name }}</a> / {{ (r.title or "")|trim or "無題" }} / 区間{{ r.segment_no }}
-        <div class="sub num">{{ r.platform|svc }}{% if name != r.account %} · @{{ r.account }}{% endif %} · {{ r.session_started_at|dt("%Y/%m/%d %H:%M:%S") }} · 録画時間 <span class="num">{{ r.duration_ms|hms(ms=True) }}</span> · 補正 <span class="num">{{ r.sync_offset_ms|num }} ms</span></div>
+        <div class="sub num">{{ r.platform|svc }} · {{ r.session_started_at|dt("%Y/%m/%d %H:%M:%S") }} · 録画時間 <span class="num">{{ r.duration_ms|hms(ms=True) }}</span> · 補正 <span class="num">{{ r.sync_offset_ms|num }} ms</span></div>
         <div class="sub break-anywhere">{{ r.path|fname }}</div>
       </div></div>
       <div class="seg-states">
@@ -75,7 +75,7 @@
       <caption class="sr-only">有効な録画区間がまだ無く、コメントを収集しているセッション</caption>
       <thead><tr><th scope="col">配信者</th><th scope="col">開始</th><th scope="col">収集状態</th><th scope="col" class="right">保存件数</th></tr></thead>
       <tbody>{% for r in collecting %}<tr>
-        {% set name = r|who %}<td><a href="/subtitles/session/{{ r.id }}">{{ name }}</a><div class="sub">{{ r.platform|svc }}{% if name != r.account %} · @{{ r.account }}{% endif %}</div></td>
+        <td><a href="/subtitles/session/{{ r.id }}">{{ r|who(true) }}</a><div class="sub">{{ r.platform|svc }}</div></td>
         <td class="num nowrap">{{ r.started_at|dt }}</td>
         <td>{{ r.comment_state|cmt }}</td>
         <td class="right num">{{ r.comments|num }}</td>
@@ -93,7 +93,7 @@
       <caption class="sr-only">終了済みで有効な録画区間が無いセッション</caption>
       <thead><tr><th scope="col">配信者</th><th scope="col">開始</th><th scope="col">収集状態</th><th scope="col" class="right">保存件数</th></tr></thead>
       <tbody>{% for r in bare %}<tr>
-        {% set name = r|who %}<td><a href="/subtitles/session/{{ r.id }}">{{ name }}</a><div class="sub">{{ r.platform|svc }}{% if name != r.account %} · @{{ r.account }}{% endif %}</div></td>
+        <td><a href="/subtitles/session/{{ r.id }}">{{ r|who(true) }}</a><div class="sub">{{ r.platform|svc }}</div></td>
         <td class="num nowrap">{{ r.started_at|dt }}</td>
         <td>{{ r.comment_state|cmt }}</td>
         <td class="right num">{{ r.comments|num }}</td>

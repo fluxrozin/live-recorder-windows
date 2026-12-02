@@ -18,10 +18,10 @@
     <li class="rich-row" data-session="{{ r.id }}">
       <div class="rich-main">
         {# UI§8.1.1：ダッシュボードの稼働中セッションには頭文字アバターを置かない #}
-        {% set name = r|who %}
+        {% set name = r|who(true) %}
         <div>
           {% if r.registered %}<a class="rich-name" href="/recordings/{{ r.id }}">{{ name }}</a>{% else %}<strong class="rich-name">{{ name }}</strong>{% endif %}
-          <div class="sub">{{ r.platform|svc }}{% if name != r.account %} · @{{ r.account }}{% endif %} · {{ r.mode|mode }} · 取得開始 <span class="num">{{ r.started|dt }}</span></div>
+          <div class="sub">{{ r.platform|svc }} · {{ r.mode|mode }} · 取得開始 <span class="num">{{ r.started|dt }}</span></div>
           {% if r.title %}<div class="sub">{{ r.title }}</div>{% endif %}
           <span class="badges">{% if r.broadcast_ended %}{{ ui.badge("idle", "配信終了") }}{% elif r.broadcast_id %}{{ ui.badge("live", "配信を検知") }}{% endif %}{{ ui.session_badges(r) }}</span>
         </div>
