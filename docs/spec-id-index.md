@@ -417,8 +417,10 @@
 | 2   | 2. 初期一気通貫実装（4ツール共通・標準）                         | [../prompts/README.md](../prompts/README.md#g-2)               |
 | 2.1 | 2.1 試験許可（必要に応じて通常メッセージで追加）                 | [../prompts/README.md](../prompts/README.md#g-2-1)             |
 | 3   | 3. UIの比較・選択後の継続                                        | [../prompts/README.md](../prompts/README.md#g-3)               |
+| 3.0 | 3.0 タイプを選択した場合（採用ではない・通常メッセージ）         | [../prompts/README.md](../prompts/README.md#g-3-0)             |
 | 3.1 | 3.1 採用案を決定した場合（通常メッセージ）                       | [../prompts/README.md](../prompts/README.md#g-3-1)             |
-| 3.2 | 3.2 全案を不採用とする場合（通常メッセージ）                     | [../prompts/README.md](../prompts/README.md#g-3-2)             |
+| 3.2 | 3.2 第1段階を不採用とする場合（通常メッセージ）                  | [../prompts/README.md](../prompts/README.md#g-3-2)             |
+| 3.3 | 3.3 第2段階を不採用とする場合（通常メッセージ）                  | [../prompts/README.md](../prompts/README.md#g-3-3)             |
 | 4   | 4. 中断・再開                                                    | [../prompts/README.md](../prompts/README.md#g-4)               |
 | 4.1 | 4.1 ツール別のGoal操作                                           | [../prompts/README.md](../prompts/README.md#g-4-1)             |
 | 4.2 | 4.2 使用量制限・強制中断・コンテキスト圧縮後                     | [../prompts/README.md](../prompts/README.md#g-4-2)             |
@@ -438,12 +440,12 @@
 
 | ID  | 節                                            | 参照先                                                       |
 | --- | --------------------------------------------- | ------------------------------------------------------------ |
-| 1   | 1. 対象                                       | [../prompts/redesign-ui.md](../prompts/redesign-ui.md#x-1)   |
+| 1   | 対象とモード                                  | [../prompts/redesign-ui.md](../prompts/redesign-ui.md#x-1)   |
 | 2   | 2. デザイン課題                               | [design-system.md](design-system.md#x-2)                     |
 | 3   | 3. 探索・選択・実装                           | [../prompts/redesign-ui.md](../prompts/redesign-ui.md#x-3)   |
 | 3.1 | 3.1 現状把握                                  | [../prompts/redesign-ui.md](../prompts/redesign-ui.md#x-3-1) |
 | 3.2 | 3.2 参照実装の積極的・選択的利用（REFERENCE） | [../prompts/redesign-ui.md](../prompts/redesign-ui.md#x-3-2) |
-| 3.3 | 3.3 5タイプ・10案の比較用モックアップ         | [design-system.md](design-system.md#x-3-3)                   |
+| 3.3 | 3.3 2段階デザイン比較仕様                     | [design-system.md](design-system.md#x-3-3)                   |
 | 3.4 | 3.4 採用案の決定                              | [../prompts/redesign-ui.md](../prompts/redesign-ui.md#x-3-4) |
 | 3.5 | 3.5 デザインシステム                          | [../prompts/redesign-ui.md](../prompts/redesign-ui.md#x-3-5) |
 | 3.6 | 3.6 実装・確認                                | [../prompts/redesign-ui.md](../prompts/redesign-ui.md#x-3-6) |
