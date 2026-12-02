@@ -892,12 +892,13 @@ class Web:
             return self._diagnostic_snapshot
 
     async def system(self, request: Request):
-        diag_payload, resources = await asyncio.gather(
-            self.diagnostic_snapshot(), asyncio.to_thread(self._resource_sample),
+        diag_payload, resources, summary = await asyncio.gather(
+            self.diagnostic_snapshot(), asyncio.to_thread(self._resource_sample), self.dashboard_diagnostics(),
         )
+        capacity = self.capacity()
         return self.render(
             "system.html", **self.frame("pulse", "システム状態"), sys=self.system_model(),
-            cap=self.capacity(), failures=list(self.recorder.failures),
+            cap=capacity, capacity=capacity, summary=summary, failures=list(self.recorder.failures),
             secrets=self.secret_states(ALL_LABELS),
             reconcile=self.service.reconciler.latest(),
             diag=diag_payload, resources=resources,
@@ -911,13 +912,14 @@ class Web:
         return self.render(
             "_system_body.html", sys=self.system_model(), cap=self.capacity(),
             failures=list(self.recorder.failures), diag=diag_payload,
+            reconcile=self.service.reconciler.latest(),
         )
 
     async def partial_system_storage(self, request: Request):
+        capacity = self.capacity()
         return self.render(
-            "_system_storage.html", cap=self.capacity(),
+            "_system_storage.html", capacity=capacity, summary=await self.dashboard_diagnostics(),
             secrets=self.secret_states(ALL_LABELS),
-            reconcile=self.service.reconciler.latest(),
         )
 
     def _logs_model(self, request: Request) -> dict:

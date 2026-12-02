@@ -209,6 +209,7 @@ def test_dashboard_groups_the_same_display_name(tmp_path: Path):
         assert int(same) > int(other_person)
         assert sum(widths) == 10000
         assert '<h3 class="cap-breakdown">配信者別の保存容量</h3>' in page.text
+        assert 'href="/system#reconcile-title"' in page.text
         assert 'data-view-id="capacity-breakdown"' not in page.text
         assert "3.0 MiB" in page.text
         assert "alice ·" not in page.text and "bob ·" not in page.text
@@ -217,6 +218,22 @@ def test_dashboard_groups_the_same_display_name(tmp_path: Path):
         assert "管理容量" not in page.text and "上限なし" not in page.text
         assert "保存容量" in page.text and 'aria-label="保存容量と空きの割合"' in page.text
         assert "保存容量" in system.text and 'aria-label="保存容量と空きの割合"' in system.text
+        assert '<h2 id="cap-title">保存容量</h2>' in system.text
+        assert '<h3 class="cap-breakdown">配信者別の保存容量</h3>' in system.text
+        assert system.text.count('class="cap-stack"') == 1
+        assert system.text.count(">同じ人<") == 1 and "六人" not in system.text
+        assert system.text.find('id="fail-title"') < system.text.find('id="reconcile-title"') < system.text.find('id="resources-title"')
+        assert 'id="reconcile-start"' in system.text and 'id="reconcile-cancel"' not in system.text
+        assert "保存容量・ストレージ照合" not in system.text
+        service.reconciler._latest = {
+            "run_id": "running-view", "state": "running", "started_at": now, "finished_at": None,
+            "checked": 0, "target_count": None, "ok": 0, "anomaly_total": 0, "unconfirmed": 0,
+            "anomalies": [], "issue_counts": {}, "truncated": False,
+        }
+        running = client.get("/partials/system").text
+        assert 'id="reconcile-cancel"' in running and 'data-run-id="running-view"' in running
+        assert 'id="reconcile-start"' not in running
+        assert "<dt>確定した録画</dt>" not in system.text
         assert "storage.max_recording_gib" not in settings_page.text
         assert "保存容量上限" not in settings_page.text
     finally:

@@ -37,3 +37,36 @@
     <tbody>{% for f in failures %}<tr><td class="num nowrap">{{ f.at|dt }}</td><td>{{ f.platform|svc }} · {{ f.account }}</td><td>{{ f.reason }}</td></tr>{% endfor %}</tbody></table></div>
   {% else %}<div class="empty"><p>記録された取得失敗はありません（この実行中のみ保持）。</p></div>{% endif %}
 </section>
+<section class="panel" aria-labelledby="reconcile-title">
+  <div class="panel-head"><h2 id="reconcile-title">ストレージ照合</h2></div>
+  <dl class="kv">
+    <div><dt>最新ストレージ照合</dt><dd id="reconcile-status">{% if reconcile %}{{ {"running": "実行中", "completed": "完了", "partial": "一部のみ確認", "failed": "失敗", "cancelled": "取消済み"}.get(reconcile.state, "状態不明") }}{% else %}未実施{% endif %}</dd></div>
+    {% if reconcile %}
+    <div><dt>実行ID</dt><dd class="num">{{ reconcile.run_id }}</dd></div>
+    <div><dt>開始／終了</dt><dd class="num">{{ reconcile.started_at|dt }} ／ {{ reconcile.finished_at|dt }}</dd></div>
+    <div><dt>管理ファイル</dt><dd class="num">確認 {{ reconcile.checked }}{% if reconcile.target_count is not none %} / {{ reconcile.target_count }}{% endif %} · 正常 {{ reconcile.ok }} · 確認不能 {{ reconcile.unconfirmed }}{% if reconcile.target_count is not none and reconcile.target_count > reconcile.checked %} · 未調査 {{ reconcile.target_count - reconcile.checked }}{% endif %}</dd></div>
+    <div><dt>異常・所見</dt><dd class="num">{{ reconcile.anomaly_total }} 件{% if reconcile.truncated %}（うち {{ reconcile.anomalies|length }} 件を表示）{% endif %}</dd></div>
+    {% endif %}
+  </dl>
+  {% if reconcile and reconcile.issue_counts %}
+  {% set issues = {"outside_root": "管理範囲外", "missing": "不在", "identity_mismatch": "実体が不一致", "size_mismatch": "サイズが不一致", "orphan_temp": "残存する一時ファイル", "unregistered": "未登録ファイル"} %}
+  <details data-view-id="reconcile-{{ reconcile.run_id }}">
+    <summary>異常・所見の内訳</summary>
+    <ul>
+    {% for kind, count in reconcile.issue_counts|dictsort %}
+      {% set items = reconcile.anomalies|selectattr("issue", "equalto", kind)|list %}
+      <li>{{ issues.get(kind, "分類不明") }} {{ count }} 件{% if count != items|length %}（表示 {{ items|length }} 件）{% endif %}
+        <ul>{% for item in items %}<li class="log-msg">{{ item.file }}{% if item.segment_id %} · 区間 {{ item.segment_id }}{% endif %}</li>{% endfor %}</ul>
+      </li>
+    {% endfor %}
+    </ul>
+  </details>
+  {% endif %}
+  <div class="actions tight-top">
+    {% if reconcile and reconcile.state == 'running' %}
+    <button type="button" class="btn btn-sm" id="reconcile-cancel" data-run-id="{{ reconcile.run_id }}">ストレージ照合を取消</button>
+    {% else %}
+    <button type="button" class="btn btn-sm" id="reconcile-start">ストレージ照合を実行</button>
+    {% endif %}
+  </div>
+</section>

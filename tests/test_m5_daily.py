@@ -198,6 +198,7 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
                 assert 'id="capacity-title"' in resp.text
                 assert "最大監視間隔" in resp.text
             if path == "/system":
+                assert resp.text.find('id="fail-title"') < resp.text.find('id="reconcile-title"') < resp.text.find('id="resources-title"')
                 assert resp.text.find('id="resources-title"') < resp.text.find('id="cap-title"')
                 assert 'data-region="resources"' in resp.text
                 assert 'data-src="/partials/system/resources"' in resp.text
@@ -214,10 +215,14 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
             "/partials/system/resources", "/partials/live-metrics",
             "/partials/streamers", "/partials/recordings", f"/partials/recordings/{sid}",
             f"/partials/subtitles/session/{sid}", "/partials/subtitles/search?q=テスト",
-            "/partials/subtitles", f"/partials/subtitles/{sid}?q=おはよう", "/partials/system", "/partials/logs",
+            "/partials/subtitles", f"/partials/subtitles/{sid}?q=おはよう", "/partials/system", "/partials/system/storage", "/partials/logs",
         ]:
             presp = client.get(ppath)
             assert presp.status_code == 200, f"{ppath} failed: {presp.status_code}"
+            if ppath == "/partials/system":
+                assert 'id="fail-title"' in presp.text and 'id="reconcile-title"' in presp.text
+            if ppath == "/partials/system/storage":
+                assert 'id="cap-title"' in presp.text and 'id="reconcile-title"' not in presp.text
 
         # The segment viewer finds the utterance. Comment cross-search stays on the subtitle screen.
         assert "おはよう発話" in client.get(f"/subtitles/{sid}?q=おはよう").text
