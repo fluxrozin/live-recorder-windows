@@ -338,25 +338,26 @@ class Web:
         allowed = self._filter_platforms()
         stmt = stmt.where(broadcasts.c.platform.in_(allowed))
         with self.service.engine.connect() as connection:
-            rows = connection.execute(stmt).all()
-        by_account: dict[str, int] = {}
-        for platform, account, _name in rows:
-            by_account[account] = by_account.get(account, 0) + 1
-        choices = []
-        for platform, account, display_name in rows:
-            name = (display_name or "").strip()
-            label = f"{name}（{account}）" if name and name != account else account
-            if by_account[account] > 1:
-                label = f"{label}（{SERVICE_LABEL.get(platform, platform)}）"
-            choices.append({"value": f"{platform}/{account}", "label": label})
+            rows = [tuple(row) for row in connection.execute(stmt).all()]
+            if selected and selected not in {f"{p}/{a}" for p, a, _ in rows}:
+                # 配信者一覧の「履歴」など、録画の無い配信者が選ばれたときも登録の表示名で一件にする。
+                try:
+                    platform, account = self._split_broadcaster(selected)
+                except Rejected:
+                    platform, account = "", ""
+                if platform:
+                    name = connection.execute(
+                        sa.select(sa.func.max(streamers.c.display_name)).where(
+                            streamers.c.platform == platform, streamers.c.normalized_id == account,
+                        )
+                    ).scalar()
+                    rows.append((platform, account, name))
+        # 表記は表示名だけ（無ければID）。サービスは別の絞り込みがあるため、表記が重なっても区別を足さない。
+        choices = [
+            {"value": f"{platform}/{account}", "label": (name or "").strip() or account}
+            for platform, account, name in rows
+        ]
         choices.sort(key=lambda item: (item["label"].casefold(), item["value"]))
-        if selected and selected not in {item["value"] for item in choices}:
-            try:
-                platform, account = self._split_broadcaster(selected)
-            except Rejected:
-                platform, account = "", ""
-            if platform:
-                choices.append({"value": selected, "label": f"{account}（{SERVICE_LABEL.get(platform, platform)}）"})
         return choices
 
     # ------------------------------------------------------------ 読取モデル

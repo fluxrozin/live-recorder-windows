@@ -49,7 +49,7 @@
               {{ ui.avatar(r.display_name, r.platform ~ ":" ~ r.normalized_id) }}
               <div>
                 <strong>{{ r.display_name }}</strong>
-                <div class="sub">{{ r.platform|svc }} · @{{ r.normalized_id }} · <a href="/recordings?platform={{ r.platform }}&account={{ r.normalized_id }}">履歴</a></div>
+                <div class="sub">{{ r.platform|svc }} · @{{ r.normalized_id }} · <a href="/recordings?platform={{ r.platform }}&account={{ (r.platform ~ '/' ~ r.normalized_id)|urlencode }}">履歴</a></div>
                 <div class="sub last-seen-inline">確認 {{ r.last_checked_at|dt("%Y/%m/%d %H:%M:%S") if r.last_checked_at else "未確認" }} · 配信 {{ r.last_live_at|dt("%Y/%m/%d %H:%M:%S") if r.last_live_at else "記録なし" }} · 録画 {{ r.last_recorded_at|dt("%Y/%m/%d %H:%M:%S") if r.last_recorded_at else "記録なし" }}</div>
               </div>
             </div>

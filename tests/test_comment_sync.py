@@ -362,10 +362,14 @@ def test_cross_search_attributes_speech_to_the_registered_streamer(tmp_path):
         assert "おはよう発話" in speech_partial and "こんにちはテスト" not in speech_partial
         assert client.get("/subtitles/search?kind=other").status_code == 422
         listed = client.get("/subtitles/search").text
-        assert 'value="twitcasting/streamer-a">配信者A（streamer-a）（ツイキャス）' in listed
-        assert 'value="tiktok/streamer-a">streamer-a（TikTok）' in listed
+        # 選択肢は表示名だけ（無ければID）。IDやサービスは足さない。
+        assert 'value="twitcasting/streamer-a">配信者A</option>' in listed
+        assert 'value="tiktok/streamer-a">streamer-a</option>' in listed
         assert 'value="tiktok/instant-only">instant-only' in listed
         assert "録画なし" not in listed and "nobody" not in listed
+        # 配信者一覧の「履歴」から録画の無い配信者を選んでも、ID表記の別要素を増やさず表示名で選ばれる。
+        nobody = client.get("/recordings?platform=twitcasting&account=twitcasting/nobody").text
+        assert 'value="twitcasting/nobody" selected>録画なし</option>' in nobody
         chosen = client.get("/subtitles/search?account=twitcasting/streamer-a").text
         assert "おはよう発話" in chosen and "こんにちはテスト" in chosen
         assert "おはよう発話" not in client.get("/subtitles/search?account=tiktok/instant-only").text
