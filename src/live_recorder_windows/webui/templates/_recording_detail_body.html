@@ -16,11 +16,11 @@
     <tbody>
       {% for p in s.segments %}
       <tr>
-        <td><span class="num">s{{ p.segment_no }}</span><div class="sub">{{ p.path|fname }}</div></td>
+        <td><span class="num">区間{{ p.segment_no }}</span><div class="sub">{{ p.path|fname }}</div></td>
         <td>{% if p.deletion_media == "absent" %}{{ ui.badge("warn", "削除試行後に媒体不在") }}
           {% elif p.deletion_media == "verified" and s.archive.state == "incomplete" %}{{ ui.badge("warn", "管理媒体が残存") }}
           {% elif s.archive.state in ("running", "incomplete", "unknown", "deleted") %}{{ ui.badge("warn", "削除状態の確認待ち") }}
-          {% elif p.state == "valid" %}{{ ui.badge("live", p.state|rec) }}{% elif p.state == "pending" %}{{ ui.badge("idle", "取得中") }}{% else %}{{ ui.badge("warn", p.state) }}{% endif %}{% if p.raw_retained and p.state == "valid" %} {{ ui.badge("warn", "仮ファイル残存") }}{% endif %}<div class="sub">{{ {"first_write_observed": "書込み開始基準", "first_write_plus_preroll_trim": "配信前映像を除いた時刻基準"}.get(p.sync_method, "—") }}（補正 {{ p.sync_offset_ms|num }} ms）</div>{% if p.state == "valid" and p.started_at and p.duration_ms %}<div class="sub">受信時刻 {{ p.comment_received_fallback|num }} 件（区間内）</div>{% endif %}{% if p.write_delta_label %}<div class="sub">{{ p.write_delta_label }}</div>{% endif %}</td>
+          {% elif p.state == "valid" %}{{ ui.badge("live", p.state|rec) }}{% elif p.state == "pending" %}{{ ui.badge("idle", "取得中") }}{% else %}{{ ui.badge("warn", p.state) }}{% endif %}{% if p.raw_retained and p.state == "valid" %} {{ ui.badge("warn", "仮ファイル残存") }}{% endif %}</td>
         <td class="right num nowrap"><div>{{ p.duration_ms|hms(ms=True) }}</div><div class="sub">{{ p.size_bytes|size }}</div></td>
         <td>{% if s.archive.state in ("running", "incomplete", "unknown", "deleted") %}確認保留{% else %}{{ p.srt_state|srt }}{% endif %}{% if p.srt_error %}<div class="sub">{{ p.srt_error }}</div>{% endif %}</td>
         <td>{% if s.archive.state in ("running", "incomplete", "unknown", "deleted") %}確認保留{% else %}{{ p.speech_state|sp }}{% endif %}{% if p.speech_error %}<div class="sub">{{ p.speech_error }}</div>{% endif %}</td>

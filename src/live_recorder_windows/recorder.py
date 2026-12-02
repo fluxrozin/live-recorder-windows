@@ -32,7 +32,6 @@ from .capture import (
 from .comment_srt import SegmentClock, assign_comments
 from .database import broadcasts, collection_gaps, comments, segments, sessions, streamers
 from .logs import redact_diagnostic
-from .media import format_write_delta, media_write_delta_ms
 from .retry_budget import is_auto_recording_blocked, record_gap, suppress_broadcast_auto
 from .streamers import StreamerError, canonical_watch_url, ensure_unregistered_streamer, parse_instant_url
 
@@ -813,7 +812,6 @@ class Recorder:
         value["segments"] = [dict(part._mapping) for part in parts]
         clocks: list[SegmentClock] = []
         for part in value["segments"]:
-            part["comment_received_fallback"] = 0
             if part["state"] != "valid" or not part["started_at"] or not part["duration_ms"]:
                 continue
             try:
@@ -825,11 +823,6 @@ class Recorder:
             ))
         assignment = assign_comments(comment_rows, clocks)
         value["comment_excluded"] = assignment.excluded
-        for part in value["segments"]:
-            part["comment_received_fallback"] = assignment.received_fallback.get(part["id"], 0)
-            delta = media_write_delta_ms(part.get("started_at"), part.get("last_write_at"), part.get("duration_ms"))
-            part["write_delta_ms"] = delta
-            part["write_delta_label"] = format_write_delta(delta)
         value["gaps"] = [dict(g._mapping) for g in gaps]
         value["comments"] = total
         with self.lock:

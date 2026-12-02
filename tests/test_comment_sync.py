@@ -196,8 +196,12 @@ def test_offset_persists_only_after_publish_and_detail_shows_editor(tmp_path, mo
         assert "data-sync-offset=" not in page.text
         assert f'href="/subtitles/{first_id}"' in page.text
         assert "範囲外 1 件" in page.text
-        assert "受信時刻 1 件" in page.text
-        assert "媒体は書込期間より10.0秒短い" in page.text
+        assert '<span class="num">区間1</span>' in page.text
+        assert '<span class="num">区間2</span>' in page.text
+        assert ">s1<" not in page.text
+        assert "書込み開始基準" not in page.text
+        assert "受信時刻" not in page.text
+        assert "媒体は書込期間より" not in page.text
         listing = client.get("/subtitles")
         assert listing.status_code == 200 and "demo" in listing.text and "収集中（区間未確定）" in listing.text
         assert ">demo</a> / live / 区間1" in listing.text
@@ -208,6 +212,10 @@ def test_offset_persists_only_after_publish_and_detail_shows_editor(tmp_path, mo
         assert "本編" in client.get("/subtitles/search?q=本編").text
         viewer = client.get(f"/subtitles/{first_id}")
         assert viewer.status_code == 200
+        assert '<span class="num">区間1</span>' in viewer.text
+        assert "書込み開始基準" in viewer.text
+        assert "受信時刻 1 件" in viewer.text
+        assert "媒体は書込期間より10.0秒短い" in viewer.text
         assert 'data-sync-offset="' + first_id + '"' in viewer.text
         assert 'data-base="5000"' in viewer.text
         assert "開始前" in viewer.text and "ファイルに含まれません" not in viewer.text

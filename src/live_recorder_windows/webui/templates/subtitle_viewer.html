@@ -12,7 +12,7 @@
 </div>
 <section class="panel" aria-labelledby="viewer-title">
   <div class="panel-head">
-    <h2 id="viewer-title">{{ seg.account }} <span class="num">s{{ seg.segment_no }}</span></h2>
+    <h2 id="viewer-title">{{ seg.account }} <span class="num">区間{{ seg.segment_no }}</span></h2>
     <span class="muted">{{ seg.platform|svc }} · {{ seg.started_at|dt }} · 録画時間 {{ seg.duration_ms|hms(ms=True) }}</span>
   </div>
   <p class="sub">{{ seg.path|fname }}</p>
