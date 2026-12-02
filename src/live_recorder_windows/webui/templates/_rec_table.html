@@ -23,7 +23,7 @@
       <div class="trio">
         <span><b>{{ r.duration_ms|hms(ms=True) }}</b><small>録画時間</small></span>
         <span><b>{{ r.size_bytes|size }}</b><small>{{ (r.file_count or 0)|num }} ファイル</small></span>
-        <span><b>{% if r.comments %}<a href="/subtitles/session/{{ r.id }}" aria-label="コメント {{ r.comments|num }} 件の原文">{{ r.comments|num }}</a>{% else %}0{% endif %}</b><small>{{ r.comment_state|cmt }}</small></span>
+        <span><b>{% if r.comments %}<a href="/subtitles/session/{{ r.id }}" aria-label="コメント {{ r.comments|num }} 件の原文">{{ r.comments|num }}</a>{% else %}0{% endif %}</b><small>コメント</small>{% if r.comment_state %}<small>{{ r.comment_state|cmt }}</small>{% endif %}</span>
       </div>
       <div class="rec-state">{{ ui.history_badges(r) }}{{ ui.sub_chips(r) }}</div>
     </li>

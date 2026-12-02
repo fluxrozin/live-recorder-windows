@@ -527,15 +527,19 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path):
                 session_row = """() => {
                   const started = new Date(Date.now() - 65000).toISOString();
                   document.querySelector('[data-region=sessions]').innerHTML = `
-                    <section class="panel">
+                    <section class="panel panel-grouped" aria-labelledby="sessions-title">
                       <div class="panel-head"><h2 id="sessions-title">稼働中セッション（1件）</h2></div>
-                      <div class="table-wrap" tabindex="0">
-                        <table><tbody><tr>
-                          <td><a href="/recordings/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">配信者A</a><div class="sub">配信タイトル</div></td>
-                          <td><button type="button" class="btn btn-sm btn-danger" data-stop="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" data-name="配信者A"><svg class="ni" aria-hidden="true"><use href="#i-stop"></use></svg>停止</button></td>
-                          <td><span data-elapsed-from="${started}">00:01:05</span></td>
-                        </tr></tbody></table>
-                      </div>
+                      <ul class="rich-rows" role="list" aria-label="稼働中の録画セッション">
+                        <li class="rich-row" data-session="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">
+                          <div class="rich-main"><div><a class="rich-name" href="/recordings/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">配信者A</a><div class="sub">配信タイトル</div></div></div>
+                          <div class="trio">
+                            <span><b><span data-elapsed-from="${started}">00:01:05</span></b><small>取得経過</small></span>
+                            <span><b>0 B</b><small>サイズ</small></span>
+                            <span><b>0</b><small>コメント</small></span>
+                          </div>
+                          <div class="row-end"><button type="button" class="btn btn-sm btn-danger" data-stop="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" data-name="配信者A" aria-label="配信者Aの録画を停止"><svg class="ni" aria-hidden="true"><use href="#i-stop"></use></svg>停止</button></div>
+                        </li>
+                      </ul>
                     </section>`;
                 }"""
                 wide = """() => window.liveEvents.dispatchEvent(new MessageEvent('change', {data: JSON.stringify({regions: ['sessions','dashboard','history']})}))"""

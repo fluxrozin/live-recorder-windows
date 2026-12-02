@@ -268,11 +268,6 @@ tr.reorder-target { outline: 2px dashed var(--lr-accent); outline-offset: -2px; 
 
 /* 稼働状態とよく使う操作を表の左側で確認できるようにする。 */
 .priority-table .person > div { min-width: 0; overflow-wrap: anywhere; }
-.priority-table .actions-cell { text-align: center; }
-.row-metrics, .streamer-settings { display: flex; flex-wrap: wrap; gap: 4px 12px; }
-.row-metrics > span { white-space: nowrap; }
-.streamer-setting { display: flex; flex-direction: column; gap: 2px; }
-.streamer-setting .toggle { min-height: 24px; }
 
 @media (max-width: 480px) {
   .priority-table { table-layout: fixed; min-width: 470px; }
@@ -282,9 +277,6 @@ tr.reorder-target { outline: 2px dashed var(--lr-accent); outline-offset: -2px; 
   .priority-table .avatar { width: 24px; height: 24px; }
   .priority-table .badge { white-space: normal; padding-inline: 4px; gap: 3px; }
   .priority-table .btn-sm { padding-inline: 7px; }
-  .session-priority-table .col-account { width: 102px; }
-  .session-priority-table .col-state { width: 110px; }
-  .session-priority-table .col-operation { width: 77px; }
   .streamer-priority-table .col-account { width: 102px; }
   .streamer-priority-table .col-state { width: 100px; }
   .streamer-priority-table .col-settings { width: 90px; }
@@ -298,15 +290,6 @@ tr.reorder-target { outline: 2px dashed var(--lr-accent); outline-offset: -2px; 
 .comment-body { white-space: pre-wrap; }
 .panel-flush .panel-body { padding: 10px 18px; }
 .storage-location { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.session-priority-table .col-account { width: 28%; }
-@media (max-width: 640px) {
-  .session-priority-table { display: block; min-width: 0; }
-  .session-priority-table thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
-  .session-priority-table tbody { display: grid; }
-  .session-priority-table tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; padding: 10px; gap: 6px; }
-  .session-priority-table td { display: block; min-width: 0; padding: 3px; border: 0; overflow-wrap: anywhere; }
-  .session-priority-table td:last-child { grid-column: 1 / -1; }
-}
 
 /* ======================================================================
    採用UI A-2 Heritage Grouped（REDESIGN 2026-12）
@@ -317,7 +300,6 @@ tr.reorder-target { outline: 2px dashed var(--lr-accent); outline-offset: -2px; 
 /* ---------- シェル ---------- */
 .nav-link[aria-current="page"] { background: var(--lr-surface); color: var(--lr-text); border-color: var(--lr-border); box-shadow: var(--lr-shadow-raised); font-weight: 650; }
 .nav-link[aria-current="page"] .ni { color: var(--lr-accent); }
-.page-lead { margin: -10px 0 0; color: var(--lr-text-muted); font-size: var(--lr-fs-aux); }
 
 /* ---------- 稼働状況の帯（5項目を1本の区切り付き帯にする） ---------- */
 .metrics { gap: 0; background: var(--lr-surface); border: 1px solid var(--lr-border); border-radius: var(--lr-r-lg); overflow: hidden; }
@@ -332,7 +314,7 @@ tr.reorder-target { outline: 2px dashed var(--lr-accent); outline-offset: -2px; 
 .panel-grouped > .panel-head { padding: 12px var(--lr-row-pad-x); margin: 0; }
 .group-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 7px var(--lr-row-pad-x); background: var(--lr-surface-sub); border-bottom: 1px solid var(--lr-border); color: var(--lr-text-sub); font-size: var(--lr-fs-aux); font-weight: 650; }
 .group-head .muted { font-weight: 500; }
-.rich-rows { display: flex; flex-direction: column; list-style: none; margin: 0; padding: 0; }
+.rich-rows { display: flex; flex-direction: column; list-style: none; margin: 0; padding: 0; container-type: inline-size; }
 .savebar .save-state { order: -1; margin-right: auto; }
 .savebar #settings-version:empty { display: none; }
 .rich-row { display: grid; grid-template-columns: minmax(0, 1fr) var(--lr-trio-w) auto; gap: 8px 18px; align-items: center; padding: 14px var(--lr-row-pad-x); border-bottom: 1px solid var(--lr-border); }
@@ -352,6 +334,18 @@ tr.reorder-target { outline: 2px dashed var(--lr-accent); outline-offset: -2px; 
 .hist-row { display: grid; grid-template-columns: minmax(0, 1fr) 84px 92px var(--lr-chips-w); gap: 6px 14px; align-items: center; padding: 10px var(--lr-row-pad-x); border-bottom: 1px solid var(--lr-border); }
 .hist-row:last-child { border-bottom: 0; }
 .hist-row > .num { text-align: right; white-space: nowrap; }
+/* 一覧の幅で組み替える（画面幅では、2列ダッシュボードの1101〜1400px と1列の761〜930px の両方を捉えられないため）。
+   数値列は固定トラックのまま、結果を2段目へ回す。さらに狭いときは名前を1段目の全幅にする。 */
+@container (max-width: 720px) {
+  .hist-row { grid-template-columns: minmax(0, 1fr) 84px 92px; }
+  .hist-row > .badges { grid-column: 1 / -1; padding-left: 42px; }
+}
+@container (max-width: 380px) {
+  .hist-row > .person { grid-column: 1 / -1; }
+  .hist-row > :nth-child(2) { grid-column: 2; }
+  .hist-row > :nth-child(3) { grid-column: 3; }
+  .hist-row > .badges { padding-left: 0; }
+}
 
 /* 録画履歴：日付グループのリッチ行 */
 .rec-row { display: grid; grid-template-columns: minmax(0, 1fr) var(--lr-trio-w) var(--lr-chips-w); gap: 8px 18px; align-items: center; padding: 12px var(--lr-row-pad-x); border-bottom: 1px solid var(--lr-border); }
@@ -449,8 +443,6 @@ tr.reorder-target { outline: 2px dashed var(--lr-accent); outline-offset: -2px; 
   .metric:nth-child(3n+1) { border-left: 1px solid var(--lr-border); }
   .metric:nth-child(2n+1) { border-left: 0; }
   .metric:nth-child(n+3) { border-top: 1px solid var(--lr-border); }
-  .hist-row { grid-template-columns: minmax(0, 1fr) auto auto; }
-  .hist-row > .badges { grid-column: 1 / -1; }
   .rec-row { grid-template-columns: minmax(0, 1fr); }
   .rec-row .trio, .rich-row .trio { padding-left: 0; width: 100%; }
   .rec-row .rec-state { padding-left: 0; }
