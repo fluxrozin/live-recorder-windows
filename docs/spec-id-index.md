@@ -321,7 +321,7 @@
 | 10.2   | 10.2 検索・結果                                      | [ui-spec.md](ui-spec.md#u-10-2)                           |
 | 10.2.1 | 10.2.1 本文を中心とする閲覧構造                      | [ui-spec.md](ui-spec.md#u-10-2-1)                         |
 | 10.3   | 10.3 SRTへの導線                                     | [ui-spec.md](ui-spec.md#u-10-3)                           |
-| 10A    | 10A. 字幕一覧と統合ビューワー（要求§11.9）          | [ui-spec.md](ui-spec.md#u-10a)                            |
+| 10A    | 10A. 字幕一覧と統合ビューワー（要求§11.9）           | [ui-spec.md](ui-spec.md#u-10a)                            |
 | 11     | 11. システム状態（`/system`）                        | [ui-spec.md](ui-spec.md#u-11)                             |
 | 11.1   | 11.1 ダッシュボード・ログとの責務分離                | [ui-spec.md](ui-spec.md#u-11-1)                           |
 | 11.2   | 11.2 異常の要約と診断情報                            | [ui-spec.md](ui-spec.md#u-11-2)                           |
@@ -541,7 +541,7 @@ AGENTS.mdは共通行動規範を一元管理し、製品仕様や作業群の�
 | 外部配信・録画・コメント・外部枠         | [capture-spec.md](capture-spec.md)                                                                     |
 | 字幕自動処理・再生成                     | [subtitle-spec.md](subtitle-spec.md)                                                                   |
 | 媒体保全・DB・削除・復元                 | [storage-spec.md](storage-spec.md)                                                                     |
-| 98キー・主要12キー・秘密                  | [settings-spec.md](settings-spec.md)                                                                   |
+| 98キー・主要12キー・秘密                 | [settings-spec.md](settings-spec.md)                                                                   |
 | 画面・情報設計・比較採用の固定結果       | [ui-spec.md](ui-spec.md)                                                                               |
 | 共通デザイン・状態・アクセシビリティ設計 | [design-system.md](design-system.md)                                                                   |
 | Web技術・HTTP・SSE・操作照合             | [web-spec.md](web-spec.md)                                                                             |
