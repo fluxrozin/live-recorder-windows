@@ -17,13 +17,16 @@
 
   --lr-accent: #3550D4;
   --lr-accent-hover: #3048C4;
-  /* 保存容量の内訳。順位の識別色であり、使用率や稼働状態の意味色ではない。 */
+  /* 保存容量の内訳。順位の識別色であり、使用率や稼働状態の意味色ではない。
+     彩度を抑えた多色で隣り合う区間の色相を変え、区間の境目は白線で区切る。その他は無彩色に退かせる。 */
   --lr-share-0: #3550D4;
-  --lr-share-1: #0F6E78;
-  --lr-share-2: #5C4D9A;
-  --lr-share-3: #3D5A80;
-  --lr-share-4: #7A3E5C;
-  --lr-share-other: #687487;
+  --lr-share-1: #2E9C8F;
+  --lr-share-2: #D08A2E;
+  --lr-share-3: #8E6BC7;
+  --lr-share-4: #5B8FC9;
+  --lr-share-other: #C9CED6;
+  /* 字幕の発話区分の文字色（内訳色とは独立）。 */
+  --lr-speech: #5C4D9A;
   --lr-accent-soft: rgb(53 80 212 / 8%);
   --lr-focus: #3D5AE0;
   --lr-on-accent: #FFFFFF;
