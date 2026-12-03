@@ -831,7 +831,9 @@ def run_capture(
         return result
 
     try:
-        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="capture") as pool:
+        pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="capture")
+        wait_pool = True
+        try:
             recording_future = pool.submit(_recording_loop)
             collection_future = pool.submit(collect)
             loop_end = "completed"
@@ -877,9 +879,18 @@ def run_capture(
                                 break
                     comment_local_stop.set()
                 try:
-                    comment_state = collection_future.result()
+                    shutdown_deadline = getattr(stop, "shutdown_deadline", None)
+                    if shutdown_deadline is not None:
+                        comment_state = collection_future.result(timeout=max(0.1, shutdown_deadline - time.monotonic()))
+                    else:
+                        comment_state = collection_future.result()
+                except TimeoutError:
+                    wait_pool = False
+                    comment_state = "partial" if getattr(stop, "comment_progress", None) == "active" else "failed"
                 except Exception:
                     comment_state = "failed"
+        finally:
+            pool.shutdown(wait=wait_pool, cancel_futures=not wait_pool)
         if valid_segments == 0:
             if last_attempt_detail:
                 raise ValueError(f"書込済み映像データがありません（{last_attempt_detail}）")

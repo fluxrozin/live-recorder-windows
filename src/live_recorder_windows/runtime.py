@@ -570,6 +570,10 @@ def stop(target: Target) -> dict:
     while time.monotonic() < deadline:
         stopped, current = status(target)
         if stopped["state"] == "stopped":
+            # ロック解放・制御ファイル削除後も、別プロセスのバックエンドが終了処理中の可能性があるため実終了を確認する。
+            if endpoint.get("pid") != os.getpid() and is_owned_process_alive(endpoint)[0]:
+                time.sleep(0.1)
+                continue
             _adopt_legacy_after_stop(target)
             return stopped
         if current and current["instance_id"] != endpoint["instance_id"]:

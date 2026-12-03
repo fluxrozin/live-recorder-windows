@@ -154,19 +154,29 @@ def test_tray_first_launch_starts_dedicated_backend_without_precreating_state(tm
 
     # The dedicated state path now contains a marker for the wrong project.
     marker = root / "state/.live-recorder-owner.json"
-    original_marker = marker.read_bytes()
     prior_log = tray_log.read_bytes()
     marker.write_text(json.dumps({"project_root": str(root / "other"), "path": str(root / "state")}), encoding="utf-8")
-    rejected_tray = subprocess.Popen([str(tray_exe), "--project-root", str(root), "--cli", str(cli_exe)], cwd=str(root))
-    try:
-        time.sleep(2)
-        assert rejected_tray.poll() is None
-        assert tray_log.read_bytes() == prior_log
-    finally:
-        if rejected_tray.poll() is None:
-            rejected_tray.terminate()
-            rejected_tray.wait(timeout=5)
-        marker.write_bytes(original_marker)
+    with socket.socket() as port_blocker:
+        port_blocker.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        port_blocker.bind(("127.0.0.1", port))
+        rejected_tray = subprocess.Popen([str(tray_exe), "--project-root", str(root), "--cli", str(cli_exe)], cwd=str(root))
+        try:
+            time.sleep(2)
+            assert rejected_tray.poll() is None
+            assert tray_log.read_bytes() == prior_log
+        finally:
+            if rejected_tray.poll() is None:
+                rejected_tray.terminate()
+                try:
+                    rejected_tray.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    rejected_tray.kill()
+                    rejected_tray.wait(timeout=5)
+            st = subprocess.run([*command, "status", "--json"], capture_output=True, timeout=10)
+            if st.returncode == 0 and json.loads(st.stdout).get("state") in {"running", "starting"}:
+                subprocess.run([*command, "stop"], capture_output=True, timeout=45, check=True)
+    # 偽マーカーは復元せず残すことで、遅れて到達した start があっても所有不一致で確実に終了する。
+    assert json.loads(subprocess.run([*command, "status", "--json"], capture_output=True, timeout=10, check=True).stdout)["state"] == "stopped"
 
 
 def test_recovery_clear_stale_and_utf8_stderr(tmp_path):
@@ -533,3 +543,85 @@ def test_explicit_start_continues_after_completed_manual_stop(tmp_path, monkeypa
     with pytest.raises(RuntimeError, match="started-past-gate"):
         start(target)
     assert not target.stop_intent_file.exists()
+
+
+def test_stop_waits_until_owned_process_actually_exits(tmp_path):
+    if sys.platform != "win32":
+        pytest.skip("Windows CLI and owned filesystem paths")
+    from live_recorder_windows.files import write_new
+    from live_recorder_windows.runtime import Target, json_bytes, process_creation_time, stop
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    root = tmp_path.resolve() / "stop_waits_exit"
+    prepare_dedicated(Path.cwd(), root, port)
+    target = Target.resolve(root)
+
+    # ロック解放・制御ファイル削除後も一定時間プロセスが生存するバックエンドを模擬する。
+    linger_script = (
+        "import msvcrt, pathlib, sys, time\n"
+        "lock_p, ep_p, stop_p = map(pathlib.Path, sys.argv[1:4])\n"
+        "linger = float(sys.argv[4])\n"
+        "f = lock_p.open('a+b')\n"
+        "f.seek(0)\n"
+        "msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)\n"
+        "print('READY', flush=True)\n"
+        "while not stop_p.exists():\n"
+        "    time.sleep(0.05)\n"
+        "stop_p.unlink(missing_ok=True)\n"
+        "ep_p.unlink(missing_ok=True)\n"
+        "f.seek(0)\n"
+        "msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)\n"
+        "f.close()\n"
+        "time.sleep(linger)\n"
+    )
+
+    def spawn(linger: float, timeout_s: float):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", linger_script, str(target.run_lock), str(target.endpoint), str(target.stop_file), str(linger)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert proc.stdout is not None and proc.stdout.readline().strip() == b"READY"
+        created = process_creation_time(proc.pid)
+        assert created is not None
+        write_new(target.endpoint, json_bytes({
+            "project_root": str(target.root),
+            "instance_id": f"linger-{proc.pid}",
+            "pid": proc.pid,
+            "pid_created_at": created,
+            "started_at": "2020-01-01T00:00:00+00:00",
+            "settings": {
+                "server": {"web_port": port},
+                "runtime": {"shutdown_timeout_seconds": timeout_s},
+                "tray": {"advanced": {"health_timeout_seconds": 0.2, "shutdown_reply_grace_seconds": 0.2}},
+            },
+        }))
+        return proc
+
+    # 1) 期限内に実プロセスが終了すれば、終了後に stopped を返す。
+    exiting = spawn(linger=0.6, timeout_s=3.0)
+    try:
+        started_at = time.monotonic()
+        res = stop(target)
+        elapsed = time.monotonic() - started_at
+        assert res["state"] == "stopped"
+        assert exiting.poll() == 0
+        assert elapsed >= 0.5
+    finally:
+        if exiting.poll() is None:
+            exiting.kill()
+            exiting.wait(timeout=5)
+
+    # 2) ロック解放後もプロセスが終了しない場合は停止完了と偽らず TimeoutError にする。
+    stuck = spawn(linger=10.0, timeout_s=0.4)
+    try:
+        with pytest.raises(TimeoutError, match="停止完了を確認できません"):
+            stop(target)
+        assert stuck.poll() is None
+    finally:
+        if stuck.poll() is None:
+            stuck.kill()
+            stuck.wait(timeout=5)
+

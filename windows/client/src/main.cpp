@@ -782,7 +782,7 @@ private:
             return;
         }
         const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
-        const qint64 deadlineMs = nowMs + kBootstrapTimeoutMs;
+        const qint64 deadlineMs = nowMs + qMax(kBootstrapTimeoutMs, shutdownTimeoutMs_);
         QTimer::singleShot(500, this, [this, gen, pid, deadlineMs] {
             pollStartProgress(gen, pid, deadlineMs);
         });
@@ -806,13 +806,8 @@ private:
 #ifdef _WIN32
             childAlive = isProcessAlive(pid);
 #endif
-            if (childAlive && state != QStringLiteral("conflict")) {
-                QTimer::singleShot(500, this, [this, gen, pid, deadlineMs] {
-                    pollStartProgress(gen, pid, deadlineMs);
-                });
-                return;
-            }
-            const bool stillStarting = !timedOut && (state == "starting" || ((state == "stopped" || state == "unknown") && childAlive));
+            const bool stillStarting = (childAlive && state != QStringLiteral("conflict"))
+                || (!timedOut && state == QStringLiteral("starting"));
             if (stillStarting && nowMs < deadlineMs) {
                 QTimer::singleShot(500, this, [this, gen, pid, deadlineMs] {
                     pollStartProgress(gen, pid, deadlineMs);
@@ -834,18 +829,22 @@ private:
         if (operationInFlight_)
             return;
         ++generation_;
+        // 確認ダイアログ表示中に自動再起動タイマーや重複操作が割り込まないよう先に抑止する。
+        operationInFlight_ = true;
+        retryTimer_.stop();
+        pollTimer_.stop();
         // 停止表示以外で録画中または録画状態不明なら確認必須（既定キャンセル）
         if (currentVisualState_ != QLatin1String("stopped") && recordingActive_ != 0) {
             if (!confirmDialog(QStringLiteral("停止の確認"),
-                    QStringLiteral("録画中または録画状態が不明です。バックエンドを安全停止しますか？")))
+                    QStringLiteral("録画中または録画状態が不明です。バックエンドを安全停止しますか？"))) {
+                operationInFlight_ = false;
+                refreshStatus();
                 return;
+            }
         }
-        retryTimer_.stop();
         manualStopExpected_ = true;
-        operationInFlight_ = true;
         openWebRequested_ = false;
         webReady_ = false;
-        pollTimer_.stop();
         setVisualState("transition", restartAfter ? QStringLiteral("LiveRecorder — 再起動中") : QStringLiteral("LiveRecorder — 停止処理中"));
         runCli({"stop"}, shutdownTimeoutMs_, [this, restartAfter, quitAfter](int code, const QByteArray &, const QByteArray &err, bool timedOut) {
             operationInFlight_ = false;

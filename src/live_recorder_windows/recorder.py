@@ -381,7 +381,9 @@ class Recorder:
 
             sid = ensure_unregistered_streamer(self.engine, platform, account) if platform in {"tiktok", "twitcasting"} else None
             item = Active(uuid4().hex, platform, account, "instant", datetime.now(UTC), threading.Event(), streamer_id=sid)
-            item.thread = threading.Thread(target=self._guard, args=(item, runner, canonical), name="capture-" + item.id[:8])
+            item.thread = threading.Thread(
+                target=self._guard, args=(item, runner, canonical), name="capture-" + item.id[:8], daemon=True,
+            )
             self.active[item.id] = item
             result = {"session_id": item.id, "state": "accepted", "platform": platform, "mode": "instant"}
             self.requests[request_id] = result
@@ -454,7 +456,9 @@ class Recorder:
                 datetime.now(UTC), threading.Event(), streamer_id=streamer_id,
                 external_id=broadcast.external_id, room_id=broadcast.room_id, initial_broadcast=broadcast,
             )
-            item.thread = threading.Thread(target=self._guard, args=(item, runner, url), name="capture-" + item.id[:8])
+            item.thread = threading.Thread(
+                target=self._guard, args=(item, runner, url), name="capture-" + item.id[:8], daemon=True,
+            )
             self.active[item.id] = item
             self._set_auto_hold(broadcast.platform, broadcast.account, None)
             item.thread.start()

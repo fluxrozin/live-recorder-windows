@@ -663,20 +663,21 @@ def collect_tiktok_comments(
                     raise exc
         finally:
             closing = True
+            close_budget = max(0.2, float(settings["runtime"]["comment_shutdown_timeout_seconds"]))
             try:
-                await asyncio.wait_for(client.disconnect(), timeout=settings["runtime"]["comment_shutdown_timeout_seconds"])
+                await asyncio.wait_for(client.disconnect(), timeout=close_budget)
             except Exception:
                 pass
             if ws_task is not None and not ws_task.done():
                 ws_task.cancel()
                 try:
-                    await ws_task
+                    await asyncio.wait_for(ws_task, timeout=min(2.0, close_budget))
                 except BaseException:
                     pass
             web_client = getattr(client, "_web", None)
             if web_client is not None and hasattr(web_client, "close"):
                 try:
-                    await web_client.close()
+                    await asyncio.wait_for(web_client.close(), timeout=min(2.0, close_budget))
                 except Exception:
                     pass
             stats["dropped"] += buf.dropped
