@@ -513,8 +513,10 @@ class SubtitlePipeline:
             if seg is None or seg.state != "valid":
                 raise ValueError("保存済みの録画区間が見つかりません")
             sess = connection.execute(sa.select(sessions).where(sessions.c.id == seg.session_id)).first()
-            if sess is None or sess.ended_at is None:
-                raise ValueError("取得が収束していないため再生成できません")
+            if sess is None:
+                raise ValueError("保存済みの録画区間が見つかりません")
+            if sess.ended_at is None:
+                raise RuntimeError("取得が収束していないため再生成できません")
             session_id = seg.session_id
         with self._session_lock(session_id):
             if self._archive_deletion_recorded(session_id):
@@ -1225,8 +1227,10 @@ class SubtitlePipeline:
                 .select_from(segments.join(sessions, segments.c.session_id == sessions.c.id))
                 .where(segments.c.id == seg_id)
             ).first()
-        if seg is None or seg.state != "valid" or seg.ended_at is None:
+        if seg is None or seg.state != "valid":
             raise ValueError("保存済みの録画区間が見つかりません")
+        if seg.ended_at is None:
+            raise RuntimeError("取得が収束していないため再生成できません")
         with self._session_lock(seg.session_id):
             if self._archive_deletion_recorded(seg.session_id):
                 raise RuntimeError("アーカイブの削除処理が開始されているため字幕を更新できません")

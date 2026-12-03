@@ -17,7 +17,8 @@
     <div><dt>コメント収集</dt><dd>{% if s.live_activity %}{{ s.live_activity.comment_state|cmt if s.live_activity.comment_state else "未確認" }}{% elif s.active %}未確認{% else %}{{ s.comment_state|cmt }}{% endif %} · <a href="/subtitles/session/{{ s.id }}"><span data-live-comments="{{ s.id }}">{{ s.comments|num }}</span> 件を見る</a>（再接続 {{ s.comment_reconnects|num }} 回）</dd></div>
     {% set reasons = {"manual_stop": "利用者が停止", "config_disabled": "監視または自動録画を無効化", "broadcast_ended": "配信終了を確認", "ended_unconfirmed": "配信終了は未確認", "shutdown": "アプリを停止", "interrupted": "前回起動中に中断", "restricted": "サービスの制限", "failed": "録画処理に失敗", "completed": "録画処理を終了", "collection_deadline": "収集期限に到達"} %}
     <div><dt>録画再接続 / 終了理由</dt><dd class="num">{{ s.recording_reconnects|num }} 回 · {{ reasons.get(s.end_reason, "詳細はログを確認" if s.end_reason else "—") }}</dd></div>
-    {% if s.auto_suppressed_reason == "manual_stop" %}<div><dt>同一配信の自動録画</dt><dd>手動停止により抑止中</dd></div>{% endif %}
+    {% if s.auto_suppressed_reason == "manual_stop" %}<div><dt>同一配信の自動録画</dt><dd>手動停止により抑止中。確定後はインスタント録画で新しく開始できます。</dd></div>
+    {% elif s.auto_suppressed_reason == "ended_unconfirmed" %}<div><dt>同一配信の自動録画</dt><dd>終了を確認できないため、この配信の自動録画は止めています。続きはインスタント録画で開始できます。</dd></div>{% endif %}
     <div><dt>セッションID</dt><dd class="num">{{ s.id }}</dd></div>
   </dl>
 </section>

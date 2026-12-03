@@ -1,4 +1,4 @@
-"""採用UI（C2 Telemetry Console）のページ・部分更新・操作API。業務処理は共通サービスを呼ぶ。"""
+"""採用UI（A-2 Heritage Grouped）のページ・部分更新・操作API。業務処理は共通サービスを呼ぶ。"""
 
 from __future__ import annotations
 
@@ -103,6 +103,33 @@ AUTO_HOLD_LABEL = {
     "twitcasting_auth": "認証未設定",
     "scheduler_disabled": "保守モード",
 }
+SUPPRESS_BADGE = {
+    "manual_stop": "手動停止で自動録画停止",
+    "ended_unconfirmed": "終了未確認で自動録画停止",
+}
+SUPPRESS_NOTICE = {
+    "ended_unconfirmed": "終了を確認できないため、この配信の自動録画は止めています。続きはインスタント録画で開始できます。",
+    "manual_stop": "手動停止により、この配信の自動録画は止めています。確定後はインスタント録画で開始できます。",
+}
+
+
+def suppressed_reasons(connection) -> dict[tuple[str, str], str]:
+    """終了未確認を優先して、配信が終わっていない抑止理由を返す。"""
+    rows = connection.execute(sa.select(
+        broadcasts.c.platform, broadcasts.c.account, broadcasts.c.auto_suppressed_reason,
+    ).where(
+        broadcasts.c.auto_suppressed_at.is_not(None),
+        broadcasts.c.platform_ended_at.is_(None),
+    )).all()
+    found: dict[tuple[str, str], str] = {}
+    for row in rows:
+        key = (row.platform, row.account)
+        reason = row.auto_suppressed_reason or ""
+        if found.get(key) == "ended_unconfirmed":
+            continue
+        if key not in found or reason == "ended_unconfirmed":
+            found[key] = reason
+    return found
 
 
 def monitor_badge(state: str, reason: str | None = None) -> tuple[str, str]:
@@ -476,6 +503,7 @@ class Web:
             speech_counts = dict(connection.execute(
                 sa.select(segments.c.speech_state, sa.func.count()).where(segments.c.state == "valid").group_by(segments.c.speech_state)
             ).all())
+            suppressed = suppressed_reasons(connection)
         live = {(r.platform, r.normalized_id) for r in registered if r.monitor_state == "LIVE"}
         live.update((r["platform"], r["account"]) for r in rows if r["broadcast_id"] is not None and not r["broadcast_ended"])
         monitored = None if self.settings["runtime"]["disable_scheduler"] else len(registered)
@@ -485,7 +513,12 @@ class Web:
                "monitored": monitored, "registered": registered_total, "live": live_count,
                "collecting": sum(row["comment_state"] == "active" and not row["stopping"] for row in rows),
                "speech_pending": speech_counts.get("pending", 0), "speech_running": speech_counts.get("running", 0)}
-        return {"rows": rows, "kpi": kpi}
+        suppressed_live = [
+            {"platform": platform, "account": account, "message": SUPPRESS_NOTICE.get(reason, "この配信の自動録画は止めています。")}
+            for (platform, account), reason in suppressed.items()
+            if (platform, account) in live
+        ]
+        return {"rows": rows, "kpi": kpi, "suppressed_live": suppressed_live}
 
     def dashboard_model(self):
         history, _ = self.recorder.history(1, 5, None, None)
@@ -598,7 +631,10 @@ class Web:
         start_utc = datetime(d_from.year, d_from.month, d_from.day, tzinfo=tz).astimezone(UTC).isoformat() if d_from else None
         end_utc = None
         if d_to:
-            next_day = d_to + timedelta(days=1)
+            try:
+                next_day = d_to + timedelta(days=1)
+            except OverflowError:
+                raise Rejected(422, "日付が扱える範囲を超えています") from None
             end_utc = datetime(next_day.year, next_day.month, next_day.day, tzinfo=tz).astimezone(UTC).isoformat()
         return start_utc, end_utc
 
@@ -728,14 +764,27 @@ class Web:
             monitoring=monitoring or None, query=query or None,
         )
         active_map = {(r["platform"], r["account"]): r for r in self.recorder.active_rows()}
+        with self.service.engine.connect() as connection:
+            open_auto = {
+                (row.platform, row.account)
+                for row in connection.execute(sa.select(broadcasts.c.platform, broadcasts.c.account).select_from(
+                    sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
+                ).where(sessions.c.ended_at.is_(None), sessions.c.mode == "auto")).all()
+            }
+            suppressed = suppressed_reasons(connection)
         for row in rows:
             act = active_map.get((row["platform"], row["normalized_id"]))
             row["active_session"] = act
             row["recording_active"] = bool(act and act["recording"])
             row["recording_stopping"] = bool(act and act["stopping"])
             row["active_session_id"] = act["id"] if act else None
+            row["auto_open"] = (row["platform"], row["normalized_id"]) in open_auto
             hold = None if act else self.recorder.auto_hold(row["platform"], row["normalized_id"])
             row["auto_hold"] = AUTO_HOLD_LABEL.get(hold) if hold else None
+            if not act and not row["auto_hold"] and row["monitor_state"] == "LIVE":
+                reason = suppressed.get((row["platform"], row["normalized_id"]))
+                if reason:
+                    row["auto_hold"] = SUPPRESS_BADGE.get(reason, "自動録画停止")
         filtered = bool(platform or monitoring or query)
         return {
             "rows": rows, "order_revision": revision, "order_mode": order_mode,
@@ -1158,10 +1207,12 @@ class Web:
         return self.render("_subtitle_session.html", **model)
 
     async def subtitle_search_page(self, request: Request):
-        return self.render("subtitle_search.html", **self.frame("caption", "字幕"), **self._search_comments(request))
+        model = await asyncio.to_thread(self._search_comments, request)
+        return self.render("subtitle_search.html", **self.frame("caption", "字幕"), **model)
 
     async def partial_subtitle_search(self, request: Request):
-        return self.render("_subtitle_search.html", **self._search_comments(request))
+        model = await asyncio.to_thread(self._search_comments, request)
+        return self.render("_subtitle_search.html", **model)
 
     # ------------------------------------------------------------ システム状態・ログ
     async def diagnostic_snapshot(self):
@@ -1385,7 +1436,10 @@ class Web:
                 raise Rejected(409, "自動削除の対象が広がるため明示確認が必要です",
                                fields={"confirm_retention_expansion": "保存期限または容量条件を確認してください"})
             if "paths.recording_root" in values:
-                checked_local_path(configured_path(after["paths"]["recording_root"]))
+                try:
+                    checked_local_path(configured_path(after["paths"]["recording_root"]))
+                except ValueError as exc:
+                    raise Rejected(422, "入力を確認してください", fields={"paths.recording_root": str(exc)}) from exc
 
         try:
             merged = self._atomic_update_toml_locked(_apply, retention_changed=retention_changed)

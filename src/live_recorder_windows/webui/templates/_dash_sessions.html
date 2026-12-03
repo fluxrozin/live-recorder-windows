@@ -3,6 +3,14 @@
   <div class="panel-head">
     <h2 id="sessions-title">稼働中セッション（{{ rows|length }}件）</h2>
   </div>
+  {% if suppressed_live %}
+  <div class="notice notice-flush" role="status">
+    <strong>自動録画を止めています</strong>
+    <ul class="sub fail-list">
+      {% for item in suppressed_live %}<li>{{ item.platform|svc }}（{{ item.account }}）：{{ item.message }}</li>{% endfor %}
+    </ul>
+  </div>
+  {% endif %}
   {% if failures %}
   <div class="notice notice-flush" role="status">
     <strong>直近の開始失敗</strong>

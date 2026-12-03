@@ -139,7 +139,7 @@ class MediaTools:
         return codec, file_format, round(seconds * 1000) if math.isfinite(seconds) and seconds > 0 else None
 
     def remux(self, source: Path, destination: Path, timeout: float, log_level: str, *,
-              trim: float = 0, reserved_output: bool = False) -> int:
+              trim: float = 0, reserved_output: bool = False, stop: threading.Event | None = None) -> int:
         source = checked_local_path(source)
         destination = checked_local_path(destination)
         end = time.monotonic() + timeout
@@ -147,16 +147,44 @@ class MediaTools:
         parameters = [] if codec != "hevc" else ["-tag:v", "hvc1"]
         streams = ["-map", "0:v:0", "-map", "0:a:0?"]
         seek = ["-ss", str(trim)] if trim else []
+        if stop is not None and stop.is_set():
+            raise MediaInterrupted("停止要求により確定処理を中断しました")
+        command = [
+            str(self.ffmpeg), "-hide_banner", "-loglevel", log_level, "-nostdin", "-y" if reserved_output else "-n",
+            "-protocol_whitelist", "file,pipe", *seek, "-i", str(source), *streams,
+            "-c", "copy", *parameters, "-movflags", "+faststart", "-f", "mp4", str(destination),
+        ]
+        job = Job()
+        proc = None
         try:
-            subprocess.run([
-                str(self.ffmpeg), "-hide_banner", "-loglevel", log_level, "-nostdin", "-y" if reserved_output else "-n",
-                "-protocol_whitelist", "file,pipe", *seek, "-i", str(source), *streams,
-                "-c", "copy", *parameters, "-movflags", "+faststart", "-f", "mp4", str(destination),
-            ], capture_output=True, check=True, timeout=max(0.001, end - time.monotonic()))
-        except subprocess.CalledProcessError as exc:
-            detail = _summarize_stderr(exc.stderr or b"") or f"exit {exc.returncode}"
-            logger.warning("ffmpeg remux failed exit=%s detail=%s", exc.returncode, detail)
-            raise RuntimeError(f"ffmpeg確定に失敗しました ({detail})") from exc
+            proc = subprocess.Popen(
+                command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            job.attach(proc)
+            while proc.poll() is None:
+                if stop is not None and stop.is_set():
+                    job.close()
+                    proc.wait(timeout=5)
+                    raise MediaInterrupted("停止要求により確定処理を中断しました")
+                if time.monotonic() >= end:
+                    job.close()
+                    proc.wait(timeout=5)
+                    raise subprocess.TimeoutExpired(command, timeout)
+                if stop is not None:
+                    stop.wait(0.2)
+                else:
+                    time.sleep(0.2)
+            stderr = proc.stderr.read() if proc.stderr else b""
+            if proc.returncode != 0:
+                detail = _summarize_stderr(stderr) or f"exit {proc.returncode}"
+                logger.warning("ffmpeg remux failed exit=%s detail=%s", proc.returncode, detail)
+                raise RuntimeError(f"ffmpeg確定に失敗しました ({detail})")
+        finally:
+            if proc is not None and proc.stderr is not None:
+                proc.stderr.close()
+            if job.handle:
+                job.close()
         final_codec, file_format, duration = self.probe(destination, max(0.001, end - time.monotonic()))
         if codec != final_codec or "mp4" not in file_format.split(",") or not duration:
             raise ValueError("確定候補のMP4を検証できません")

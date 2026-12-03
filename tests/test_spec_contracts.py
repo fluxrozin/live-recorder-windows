@@ -84,7 +84,7 @@ def test_open_session_does_not_generate_subtitles_or_change_saved_comments(tmp_p
                 author="視聴者", author_name="視聴者", author_id="viewer", body=body,
             ))
         pipe = service.subtitles
-        with pytest.raises(ValueError, match="収束"):
+        with pytest.raises(RuntimeError, match="収束"):
             pipe.regenerate_comment_srt("open-seg")
         with pytest.raises(RuntimeError, match="収束"):
             pipe.request_speech_regen("open-seg")

@@ -1,6 +1,7 @@
 // LiveRecorder — 独立 C++20 / Qt 6 Widgets トレイクライアント（要求§15.4・設計§15.11・UI§17）
 // 所有・設定検証・DB・保守判断は Python 共通CLIへ一元化し、Qtは表示・操作・非同期CLI/health・HKCU Runを担当する。
 
+#include <QAbstractNativeEventFilter>
 #include <QAction>
 #include <QApplication>
 #include <QSessionManager>
@@ -35,6 +36,9 @@
 #include <QUrl>
 #include <QWidget>
 
+#include <functional>
+#include <memory>
+
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -46,6 +50,28 @@
 #endif
 
 namespace {
+
+class SessionEndFilter : public QAbstractNativeEventFilter {
+public:
+    explicit SessionEndFilter(std::function<void(bool)> onEnd) : onEnd_(std::move(onEnd)) {}
+
+    bool nativeEventFilter(const QByteArray &eventType, void *message, qintptr *) override {
+#ifdef _WIN32
+        if (message && (eventType == "windows_generic_MSG" || eventType == "windows_dispatcher_MSG")) {
+            const auto *msg = static_cast<MSG *>(message);
+            if (msg->message == WM_ENDSESSION && onEnd_)
+                onEnd_(msg->wParam != FALSE);
+        }
+#else
+        Q_UNUSED(eventType);
+        Q_UNUSED(message);
+#endif
+        return false;
+    }
+
+private:
+    std::function<void(bool)> onEnd_;
+};
 
 constexpr const char *kRunRegPath = R"(HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run)";
 constexpr const char *kRunValueName = "LiveRecorderWindowsTray";
@@ -249,10 +275,14 @@ public:
         connect(qApp, &QGuiApplication::commitDataRequest, this, [this](QSessionManager &) {
             requestSessionStop();
         });
+        sessionEndFilter_ = std::make_unique<SessionEndFilter>([this](bool ending) { finishSessionEnd(ending); });
+        qApp->installNativeEventFilter(sessionEndFilter_.get());
         bootstrapConfig();
     }
 
     ~TrayController() override {
+        if (sessionEndFilter_ && qApp)
+            qApp->removeNativeEventFilter(sessionEndFilter_.get());
         delete anchor_;
     }
 
@@ -776,6 +806,12 @@ private:
 #ifdef _WIN32
             childAlive = isProcessAlive(pid);
 #endif
+            if (childAlive && state != QStringLiteral("conflict")) {
+                QTimer::singleShot(500, this, [this, gen, pid, deadlineMs] {
+                    pollStartProgress(gen, pid, deadlineMs);
+                });
+                return;
+            }
             const bool stillStarting = !timedOut && (state == "starting" || ((state == "stopped" || state == "unknown") && childAlive));
             if (stillStarting && nowMs < deadlineMs) {
                 QTimer::singleShot(500, this, [this, gen, pid, deadlineMs] {
@@ -838,11 +874,19 @@ private:
     }
 
     void requestSessionStop() {
-        // ここで停止CLIを待つと WM_QUERYENDSESSION が戻らず、Windowsの再起動が止まる。
+        // 問い合わせの段階では書かない。確定した終了通知まで待つ。停止CLIを待つと再起動が止まる。
+        logLine(QStringLiteral("session end query; stop files wait until the end is confirmed"));
+    }
+
+    void finishSessionEnd(bool ending) {
+        if (!ending) {
+            logLine(QStringLiteral("session end cancelled; stop files were not written"));
+            return;
+        }
         retryTimer_.stop();
         manualStopExpected_ = true;
         if (lastOwnedInstanceId_.isEmpty()) {
-            logLine(QStringLiteral("session commit requested; owned instance unknown"));
+            logLine(QStringLiteral("session end confirmed; owned instance unknown"));
             return;
         }
         writeOwnedStopFiles(projectRoot_, lastOwnedInstanceId_);
@@ -955,7 +999,6 @@ private:
                 QPushButton *btnInit = freshTarget ? box.addButton(QStringLiteral("初期化して起動"), QMessageBox::AcceptRole) : nullptr;
                 QPushButton *btnStopUnresp = unresponsiveOwned ? box.addButton(QStringLiteral("応答しないバックエンドを停止"), QMessageBox::ActionRole) : nullptr;
                 QPushButton *btnClearStale = staleRuntime ? box.addButton(QStringLiteral("残骸実行情報を整理"), QMessageBox::ActionRole) : nullptr;
-                QPushButton *btnRestore = nullptr;
                 Q_UNUSED(hasRestoreReq);
                 QPushButton *btnConfig = safelyStopped ? box.addButton(QStringLiteral("ポート・パス設定を変更..."), QMessageBox::ActionRole) : nullptr;
                 QPushButton *btnLastGood = hasLastGood ? box.addButton(QStringLiteral("最後の正常版へ修復"), QMessageBox::ActionRole) : nullptr;
@@ -1010,20 +1053,6 @@ private:
                     }
                 } else if (btnConfig && clicked == btnConfig) {
                     openStoppedConfigDialog();
-                } else if (btnRestore && clicked == btnRestore) {
-                    const QString candidate = maintReq.value("candidate_path").toString();
-                    maintenanceMode_ = true;
-                    retryTimer_.stop();
-                    runCli({"recovery", "restore", candidate, "--confirm"}, shutdownTimeoutMs_,
-                        [this](int rc, const QByteArray &o, const QByteArray &e, bool) {
-                            showActionResult(
-                                QStringLiteral("データベースの復元"),
-                                QStringLiteral("データベースの復元が完了しました。"),
-                                QStringLiteral("トレイメニューの「起動」からバックエンドを再開できます。"),
-                                QStringLiteral("データベースの復元に失敗しました。"),
-                                rc, o, e);
-                            bootstrapConfig();
-                        });
                 } else if (btnLastGood && clicked == btnLastGood) {
                     if (!confirmDialog(QStringLiteral("設定の修復"),
                             QStringLiteral("最後の正常版の設定へ戻します。現在の運用設定は置き換わります。続行しますか？")))
@@ -1076,7 +1105,7 @@ private:
         dlg.setWindowTitle(QStringLiteral("停止中のポート・パス設定変更"));
         auto *layout = new QFormLayout(&dlg);
         auto *portEdit = new QLineEdit(&dlg);
-        portEdit->setPlaceholderText(QStringLiteral("空欄は変更しない（例: 8000）"));
+        portEdit->setPlaceholderText(QStringLiteral("空欄は変更しない（例: 8082）"));
         auto *dataEdit = new QLineEdit(&dlg);
         dataEdit->setPlaceholderText(QStringLiteral("空欄は変更しない"));
         auto *stateEdit = new QLineEdit(&dlg);
@@ -1140,6 +1169,7 @@ private:
     quint64 generation_ = 0;
     QString instanceId_;
     QString lastOwnedInstanceId_;
+    std::unique_ptr<SessionEndFilter> sessionEndFilter_;
     QString backendUrl_;
     int pollIntervalMs_ = 5000;
     int cliTimeoutMs_ = 10000;
@@ -1186,8 +1216,11 @@ int main(int argc, char *argv[]) {
 
 #ifdef _WIN32
     SingleInstanceMutex single(root);
-    if (!selfTest && single.alreadyRunning())
+    if (!selfTest && single.alreadyRunning()) {
+        QMessageBox::information(nullptr, QStringLiteral("LiveRecorder"),
+            QStringLiteral("LiveRecorder はすでに起動しています。通知領域のアイコンを使ってください。"));
         return 0;
+    }
 #endif
 
     TrayController controller(root, cli, selfTest);

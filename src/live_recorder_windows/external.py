@@ -39,7 +39,7 @@ class Budget:
                     raise ExternalHeld("共有外部通信ロックが競合しています", transient=True) from None
                 time.sleep(0.025)
 
-    def reserve(self, scope: str, *, maximum: int, seconds: float, expires: float) -> None:
+    def reserve(self, scope: str, *, maximum: int, seconds: float, expires: float, headroom: int = 0) -> None:
         with self._locked(), closing(sqlite3.connect(self.path, timeout=5.0)) as db, db:
             db.execute("PRAGMA synchronous=FULL")
             db.execute("PRAGMA journal_mode=WAL")
@@ -61,7 +61,10 @@ class Budget:
             ).fetchone()
             if latest is not None and latest > now:
                 raise ExternalHeld("時計の不整合を検出しました", transient=True)
-            if count >= maximum:
+            ceiling = maximum - max(0, int(headroom))
+            if ceiling < 1:
+                ceiling = 1
+            if count >= ceiling:
                 raise ExternalHeld("共有外部枠の上限に達しています（待機中）", transient=True)
             db.execute("INSERT INTO consumption VALUES (?, ?)", (scope, now))
 

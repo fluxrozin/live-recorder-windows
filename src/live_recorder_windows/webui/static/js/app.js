@@ -1457,6 +1457,8 @@
         } else {
           region.innerHTML = await response.text();
           region.dataset.src = next;
+          delete region.dataset.moreLast;
+          watchMore(region);
           setPreviewOffsetField(id, offset, offsetBase(field));
         }
       } catch {
@@ -1500,6 +1502,7 @@
             const url = new URL(region.dataset.src, location.origin);
             url.searchParams.delete("sync_offset_ms");
             region.dataset.src = `${url.pathname}${url.search}`;
+            delete region.dataset.moreLast;
           }
           setPreviewOffsetField(id, offset, offset);
         } else actionNotice(`sync:${id}`, result.ok ? "コメントSRTを確定できませんでした。" : errorText(result));
@@ -1636,6 +1639,22 @@
       }
     }
   });
+  function confirmAutoStop(name) {
+    const dialog = $("#auto-stop-dialog");
+    if (!dialog) return Promise.resolve(true);
+    const label = $("#as-name");
+    if (label) label.textContent = name || "この配信者";
+    dialog.returnValue = "";
+    return new Promise((resolve) => {
+      const done = () => {
+        dialog.removeEventListener("close", done);
+        resolve(dialog.returnValue === "stop");
+      };
+      dialog.addEventListener("close", done);
+      dialog.showModal();
+      $("[data-default-focus]", dialog)?.focus();
+    });
+  }
   document.addEventListener("change", async (event) => {
     const toggle = event.target.closest("[data-toggle-mon], [data-toggle-rec]");
     if (toggle) {
@@ -1644,11 +1663,22 @@
       const monitoring = toggle.hasAttribute("data-toggle-mon");
       const key = monitoring ? "monitoring_enabled" : "recording_enabled";
       const wanted = toggle.checked;
+      const wasOn = (monitoring ? row.dataset.mon : row.dataset.rec) === "true";
+      if (updatingStreamers.has(id)) {
+        toggle.checked = wasOn;
+        return;
+      }
+      if (wasOn && !wanted && row.dataset.autoLive === "true") {
+        const ok = await confirmAutoStop(row.dataset.name || "");
+        if (!ok) {
+          toggle.checked = wasOn;
+          return;
+        }
+      }
       const mon = $("[data-toggle-mon]", row);
       const rec = $("[data-toggle-rec]", row);
       const actions = $$("button, input", row);
       const initiallyDisabled = new Set(actions.filter((control) => control.disabled));
-      if (updatingStreamers.has(id)) return;
       if (state.inflight?.dataset.region === "streamers") state.generation += 1;
       toggle.checked = (monitoring ? row.dataset.mon : row.dataset.rec) === "true";
       updatingStreamers.add(id);
@@ -1723,6 +1753,14 @@
       const err = $("#se-err"); err.textContent = "";
       const submit = $("#se-submit"); submit.disabled = true;
       try {
+        const row = document.querySelector(`[data-streamer-id="${dialog.dataset.streamerId}"]`);
+        const autoLive = row?.dataset.autoLive === "true";
+        const monOff = row?.dataset.mon === "true" && !$("#se-mon").checked;
+        const recOff = row?.dataset.rec === "true" && !$("#se-rec").disabled && !$("#se-rec").checked;
+        if (autoLive && (monOff || recOff)) {
+          const ok = await confirmAutoStop($("#se-name").value.trim());
+          if (!ok) return;
+        }
         const payload = { display_name: $("#se-name").value, monitoring_enabled: $("#se-mon").checked };
         if (!$("#se-rec").disabled) payload.recording_enabled = $("#se-rec").checked;
         const result = await api("PATCH", `/api/v1/streamers/${dialog.dataset.streamerId}`, payload);
@@ -2017,11 +2055,12 @@
             dayButton.tabIndex = day === dayFocus ? 0 : -1;
             if (dayButton.tabIndex === 0) focusEl = dayButton;
             dayButton.addEventListener("click", () => {
+              const blankEnd = !parts && field.dataset.dtDefault === "end";
               write({
                 year, month, day,
-                hour: parts ? parts.hour : 0,
-                minute: parts ? parts.minute : 0,
-                second: parts ? parts.second : 0,
+                hour: parts ? parts.hour : (blankEnd ? 23 : 0),
+                minute: parts ? parts.minute : (blankEnd ? 59 : 0),
+                second: parts ? parts.second : (blankEnd ? 59 : 0),
               });
               if (dateOnly) {
                 close();

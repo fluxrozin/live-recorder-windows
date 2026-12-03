@@ -32,6 +32,7 @@ from .files import (
 )
 from .logs import redact_diagnostic
 from .media import (
+    MediaInterrupted,
     MediaTools,
     capture_stream,
     format_write_delta,
@@ -722,6 +723,7 @@ def run_capture(
                     final_path = finalize_segment_media(
                         engine, settings, seg_id, folder, raw, candidate, filename, first, last_write, tools,
                         broadcast.platform, wall_end, timeout=limit, expected_raw_id=diag.get("raw_identity"),
+                        stop=stop,
                     )
                     if previous_valid_end:
                         record_gap(
@@ -920,6 +922,7 @@ def _output_occupied(folder: Path, filename: str) -> bool:
 def finalize_segment_media(
     engine, settings, seg_id, folder, raw, candidate, filename, first, last_write, tools, platform, wall_end: str,
     timeout: float | None = None, expected_raw_id: tuple[int, int] | None = None,
+    stop: threading.Event | None = None,
 ) -> Path:
     policy = settings["recording"]["ffmpeg"]
     check_capacity(engine, settings, folder, raw.stat().st_size, remux=True)
@@ -933,22 +936,26 @@ def finalize_segment_media(
         if platform == "twitcasting":
             from .twitcasting_preroll import analyse_head
 
-            trim = analyse_head(tools, raw, deadline)
+            trim = analyse_head(tools, raw, deadline, stop)
         candidate_identity = None
         with engine.begin() as connection:
             connection.execute(segments.update().where(segments.c.id == seg_id).values(candidate_path=str(candidate)))
         try:
             with reserve_media_output(candidate) as candidate_identity:
                 duration_ms = tools.remux(
-                    raw, candidate, max(0.001, deadline - time.monotonic()), policy["log_level"], trim=trim, reserved_output=True,
+                    raw, candidate, max(0.001, deadline - time.monotonic()), policy["log_level"], trim=trim,
+                    reserved_output=True, stop=stop,
                 )
             publish_from, identity = candidate, candidate_identity
         except Exception as exc:
+            interrupted = isinstance(exc, MediaInterrupted)
             if candidate_identity:
                 try:
                     remove_owned(candidate, candidate_identity)
                 except (OSError, ValueError):
                     pass
+            if interrupted:
+                raise
             if trim > 0:
                 raise ValueError("確認済みプリロールを除去できなかったため正式公開しません") from exc
             codec, file_format, duration_ms = tools.probe(raw, max(0.001, deadline - time.monotonic()))

@@ -126,9 +126,15 @@ def validate(values: dict, defaults: dict) -> None:
         raise ValueError("固定の設定版・秘密参照名が一致しません")
     paths = values["paths"]
     for key in ("data_dir", "state_dir", "recording_root"):
-        configured_path(paths[key])
+        try:
+            configured_path(paths[key])
+        except ValueError as exc:
+            raise ValueError(f"paths.{key}: {exc}") from exc
     if paths["ffmpeg_bin"]:
-        configured_path(paths["ffmpeg_bin"])
+        try:
+            configured_path(paths["ffmpeg_bin"])
+        except ValueError as exc:
+            raise ValueError(f"paths.ffmpeg_bin: {exc}") from exc
     delays = values["tray"]["restart_delays_seconds"]
     if len(delays) > 30 or any(type(delay) is not int or not 1 <= delay <= 3600 for delay in delays):
         raise ValueError("tray.restart_delays_seconds: invalid bounded retry delays")

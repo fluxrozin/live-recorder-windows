@@ -84,11 +84,21 @@
 <dialog id="streamer-del-dialog" aria-labelledby="sd-title">
   <form class="dialog-body" id="streamer-del-form" method="dialog">
     <h2 id="sd-title">配信者を一覧から削除しますか？</h2>
-    <p>対象：<strong id="sd-name"></strong><br>監視対象から除外します。過去の録画履歴とコメントは保持されます。</p>
+    <p>対象：<strong id="sd-name"></strong><br>監視対象から除外します。進行中の自動録画がある場合は、その録画を確定終了します。いま動いているインスタント録画は止めません。過去の録画履歴とコメントは保持されます。</p>
     <div class="field-error" id="sd-err" role="alert"></div>
     <div class="dialog-foot">
       <button type="button" class="btn" data-close data-default-focus>キャンセル</button>
       <button type="submit" class="btn btn-danger-solid" id="sd-submit">削除する</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="auto-stop-dialog" aria-labelledby="as-title">
+  <form class="dialog-body" method="dialog">
+    <h2 id="as-title">自動録画を終了しますか？</h2>
+    <p><strong id="as-name"></strong>の進行中の自動録画を確定終了します。いま動いているインスタント録画は止めません。</p>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-close data-default-focus>キャンセル</button>
+      <button type="submit" class="btn btn-danger-solid" value="stop">終了して変更する</button>
     </div>
   </form>
 </dialog>

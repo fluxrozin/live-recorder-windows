@@ -19,7 +19,7 @@ from .database import comments, open_database, sessions
 from .external import Budget, ExternalHeld
 from .files import checked_local_path, overlaps
 from .media import TWITCASTING_QUALITY
-from .retry_budget import budget_owner_key, get_budget, record_gap, reserve_attempt
+from .retry_budget import budget_owner_key, get_budget, record_backoff, record_gap, reserve_attempt
 from .runtime import Target, exclusive, integrate_shared_control, read_json
 from .streamers import StreamerError, validate_account
 
@@ -131,6 +131,17 @@ class TwitCasting:
                 return "failed" if had_gap else "partial"
             return "partial" if had_gap else "complete"
 
+        def note_retry(delay: float) -> None:
+            nonlocal reconnects
+            reconnects += 1
+            if engine is None or session_id is None or broadcast_id is None or mode not in {"auto", "instant"}:
+                return
+            record_backoff(
+                engine,
+                owner_key=budget_owner_key(mode, int(broadcast_id), session_id, "comment"),
+                delay_seconds=delay,
+            )
+
         def note_comment_end() -> None:
             """コメント収集の終了は記録する。録画の終了猶予は監視側に残す。"""
             if hasattr(stop, "stop_session"):
@@ -163,6 +174,7 @@ class TwitCasting:
                 )
             pending_page = None
         consecutive_errors = 0
+        reconnects = 0
         polls = 0
         need_reserve = True
         backoff = float(policy["twitcasting_comment_poll_seconds"])
@@ -265,7 +277,9 @@ class TwitCasting:
                         continue
                 if getattr(exc, "transient", False):
                     need_reserve = False
-                    stop.wait(max(0.0, min(backoff, deadline - time.monotonic())))
+                    delay = max(0.0, min(backoff, deadline - time.monotonic()))
+                    note_retry(delay)
+                    stop.wait(delay)
                     backoff = min(120.0, backoff * 2.0)
                     continue
                 consecutive_errors += 1
@@ -275,7 +289,9 @@ class TwitCasting:
                 if engine is None or session_id is None:
                     if consecutive_errors > max_errors:
                         break
-                stop.wait(max(0.0, min(backoff, deadline - time.monotonic())))
+                delay = max(0.0, min(backoff, deadline - time.monotonic()))
+                note_retry(delay)
+                stop.wait(delay)
                 backoff = min(120.0, backoff * 2.0)
                 continue
             stop.wait(max(0, min(policy["twitcasting_comment_poll_seconds"], deadline - time.monotonic())))
@@ -308,6 +324,8 @@ class TwitCasting:
             commit_pending_page()
             with engine.begin() as conn:
                 conn.execute(sessions.update().where(sessions.c.id == session_id).values(
+                    comment_reconnects=reconnects,
+                    comment_failed=consecutive_errors,
                     comment_end_reason=reason or closed_state(),
                 ))
         else:

@@ -627,7 +627,7 @@ def make_probe_fn(target, settings: dict, secrets, *, http_client=None, tiktok_h
             if not cid or not csec:
                 return ProbeResult("UNKNOWN", None, "twitcasting_credentials_unset")
             try:
-                budget.reserve(API_SCOPE, maximum=API_LIMIT, seconds=API_WINDOW_SECONDS, expires=expires)
+                budget.reserve(API_SCOPE, maximum=API_LIMIT, seconds=API_WINDOW_SECONDS, expires=expires, headroom=10)
             except ExternalHeld as exc:
                 return ProbeResult("UNKNOWN", None, str(exc), backoff=False, budget_wait=True)
             owned = http_client is None
@@ -640,7 +640,11 @@ def make_probe_fn(target, settings: dict, secrets, *, http_client=None, tiktok_h
                 min_gap = float(settings.get("monitoring", {}).get("twitcasting_min_gap_seconds", 1.0))
                 wait_twitcasting_api_gap(min_gap)
                 resp = client.get(f"https://apiv2.twitcasting.tv/users/{quote(normalized_id, safe='')}/current_live", timeout=timeout)
-                if resp.status_code == 429 or resp.headers.get("X-RateLimit-Remaining") == "0":
+                remaining_header = resp.headers.get("X-RateLimit-Remaining")
+                remaining_low = (
+                    remaining_header is not None and remaining_header.isdecimal() and int(remaining_header) <= 8
+                )
+                if resp.status_code == 429 or remaining_header == "0" or remaining_low:
                     until = time.time() + API_WINDOW_SECONDS
                     ra = resp.headers.get("Retry-After", "")
                     if ra.isascii() and ra.isdecimal() and len(ra) <= 10:
@@ -656,7 +660,7 @@ def make_probe_fn(target, settings: dict, secrets, *, http_client=None, tiktok_h
                     except ValueError:
                         payload = None
                 state, broadcast, reason = probe_current_live_response(normalized_id, resp.status_code, payload)
-                return ProbeResult(state, broadcast, reason)
+                return ProbeResult(state, broadcast, reason, backoff=state not in {"LIVE", "OFFLINE"})
             finally:
                 if owned:
                     client.close()

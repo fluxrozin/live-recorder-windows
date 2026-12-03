@@ -1,8 +1,11 @@
 import json
 import re
 import subprocess
+import threading
 import time
 from pathlib import Path
+
+from .media import Job, MediaInterrupted
 
 # Exact frame fingerprints of the known clip, not a heuristic for black frames.
 CYCLE = tuple(json.loads(Path(__file__).with_suffix(".json").read_text(encoding="utf-8"))["frame_md5"])
@@ -15,13 +18,52 @@ class PrerollOnly(ValueError):
     pass
 
 
-def analyse_head(tools, source: Path, deadline: float) -> float:
+def analyse_head(tools, source: Path, deadline: float, stop: threading.Event | None = None) -> float:
     """Return a proven, keyframe-aligned trim; preserve unrecognized content."""
     ffmpeg = [str(tools.ffmpeg), "-nostdin", "-protocol_whitelist", "file,pipe", "-i", str(source)]
 
     def execute(args):
-        return subprocess.run(args, capture_output=True, timeout=max(0.001, deadline - time.monotonic()),
-                              text=True, errors="replace", check=True)
+        if stop is not None and stop.is_set():
+            raise MediaInterrupted("停止要求によりプリロール解析を中断しました")
+        if stop is None:
+            return subprocess.run(
+                args, capture_output=True, timeout=max(0.001, deadline - time.monotonic()),
+                text=True, errors="replace", check=True,
+            )
+        job = Job()
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            job.attach(proc)
+            while proc.poll() is None:
+                if stop is not None and stop.is_set():
+                    job.close()
+                    proc.wait(timeout=5)
+                    raise MediaInterrupted("停止要求によりプリロール解析を中断しました")
+                if time.monotonic() >= deadline:
+                    job.close()
+                    proc.wait(timeout=5)
+                    raise subprocess.TimeoutExpired(args, max(0.001, deadline - time.monotonic()))
+                if stop is not None:
+                    stop.wait(0.1)
+                else:
+                    time.sleep(0.1)
+            stdout = proc.stdout.read() if proc.stdout else ""
+            stderr = proc.stderr.read() if proc.stderr else ""
+            if proc.returncode != 0:
+                raise subprocess.CalledProcessError(proc.returncode, args, stdout, stderr)
+            return subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
+        finally:
+            if proc is not None:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+            if job.handle:
+                job.close()
 
     try:
         hashed = execute([*ffmpeg, "-v", "error", "-t", str(HEAD_SECONDS), "-map", "0:v:0",
@@ -55,6 +97,8 @@ def analyse_head(tools, source: Path, deadline: float) -> float:
         level = VOLUME.search(audio)
         if level is None or float(level.group(1)) > -80:
             return 0.0
+    except MediaInterrupted:
+        raise
     except (OSError, subprocess.SubprocessError, TypeError, ValueError, KeyError):
         return 0.0
     if matched == len(frames):
