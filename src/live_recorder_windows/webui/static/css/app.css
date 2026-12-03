@@ -464,11 +464,12 @@ tr.reorder-target { outline: 2px dashed var(--lr-accent); outline-offset: -2px; 
 .sync-row .actions { flex-wrap: wrap; }
 /* 発話の試聴：行内の再生アイコン */
 .kind-cell { display: inline-flex; align-items: center; gap: 6px; }
-.btn-icon { display: inline-flex; align-items: center; justify-content: center; width: var(--lr-control-h-sm); height: var(--lr-control-h-sm); padding: 0; border: 1px solid var(--lr-border-strong); border-radius: 999px; background: var(--lr-surface); color: var(--lr-speech); cursor: pointer; flex: none; }
-.btn-icon:hover { background: color-mix(in srgb, var(--lr-speech) 10%, #fff); }
-.btn-icon .ni { width: 14px; height: 14px; }
-.btn-icon[aria-pressed="true"] { background: var(--lr-speech); border-color: var(--lr-speech); color: #fff; }
-.btn-icon[aria-busy="true"] { cursor: progress; opacity: .7; }
+/* 試聴ボタンは種別バッジと同じ形（.kind と組み合わせる） */
+.kind-play { justify-content: center; min-width: 32px; align-self: stretch; border: 0; font: inherit; cursor: pointer; flex: none; }
+.kind-play:hover { background: color-mix(in srgb, var(--lr-speech) 18%, #fff); }
+.kind-play .ni { width: 14px; height: 14px; stroke-width: 2.25; }
+.kind-play[aria-pressed="true"] { background: var(--lr-speech); color: #fff; }
+.kind-play[aria-busy="true"] { cursor: progress; opacity: .7; }
 .table-cues tr.is-playing td { background: color-mix(in srgb, var(--lr-speech) 12%, #fff); }
 .filters .field.grow { flex: 1 1 220px; }
 /* 長い選択肢（配信者名）で select が内容幅に広がり、狭幅で横あふれしないようにする */
@@ -479,7 +480,7 @@ tr.reorder-target { outline: 2px dashed var(--lr-accent); outline-offset: -2px; 
 .table-cues th:nth-child(4), .table-cues td:nth-child(4) { width: 150px; }
 .table-cues td:nth-child(4) { overflow-wrap: anywhere; }
 .chip > span[aria-hidden="true"] { margin-right: -3px; }
-.kind { display: inline-block; padding: 1px 7px; border-radius: var(--lr-r-sm); font-size: var(--lr-fs-caption); font-weight: 600; white-space: nowrap; }
+.kind { display: inline-flex; align-items: center; min-height: 24px; padding: 2px 8px; border-radius: var(--lr-r-sm); font-size: var(--lr-fs-caption); font-weight: 600; white-space: nowrap; }
 .kind-comment { color: var(--lr-cmt); background: color-mix(in srgb, var(--lr-cmt) 9%, #fff); }
 .kind-speech { color: var(--lr-speech); background: color-mix(in srgb, var(--lr-speech) 10%, #fff); }
 .table-cues tr.is-speech td { background: color-mix(in srgb, var(--lr-speech) 3%, #fff); }

@@ -78,7 +78,8 @@ def test_viewer_is_one_column_and_speech_rows_preview(tmp_path, monkeypatch):
         _make_tone_mp4(video)
         speech = recording / "s001_speech.srt"
         speech.write_text(
-            "1\n00:00:01,000 --> 00:00:02,000\n最初の発話\n\n2\n00:00:00,500 --> 00:00:45,000\n長い発話\n",
+            "1\n00:00:01,000 --> 00:00:02,000\n最初の発話\n\n2\n00:00:00,500 --> 00:00:45,000\n長い発話\n\n"
+            "3\n00:00:47,000 --> 00:00:48,000\n続く発話\n\n4\n00:00:48,300 --> 00:00:49,000\n直後の発話\n",
             encoding="utf-8",
         )
         video_id, speech_id = file_identity(video), file_identity(speech)
@@ -114,7 +115,7 @@ def test_viewer_is_one_column_and_speech_rows_preview(tmp_path, monkeypatch):
         assert "viewer-side" not in text and "viewer-layout" not in text
         # 1列：区間 → 同期補正 → 絞り込み → 時系列
         assert text.index('id="viewer-title"') < text.index('id="sync-title"') < text.index('id="cue-kind"') < text.index('data-region="subtitle-cues"')
-        assert text.count("data-speech-preview=") == 2
+        assert text.count("data-speech-preview=") == 4
         assert f'data-gen="{generation}"' in text
         assert "<audio data-speech-player" in text
         comment_row = text[text.index('data-key="c'):]
@@ -152,7 +153,12 @@ def test_viewer_is_one_column_and_speech_rows_preview(tmp_path, monkeypatch):
         with monkeypatch.context() as patch:
             patch.setattr(MediaTools, "extract_clip", fake_clip)
             assert client.get(f"/api/v1/segments/{segment_id}/speech-cues/2/preview?generation={generation}").status_code == 200
-        assert seen["range"] == (0, 30_000)
+            assert seen["range"] == (0, 30_000)
+            # 余白は隣の発話の手前まで：3は前が45.0秒（2の終了）、後ろが48.3秒（4の開始）
+            assert client.get(f"/api/v1/segments/{segment_id}/speech-cues/3/preview?generation={generation}").status_code == 200
+            assert seen["range"] == (46_000, 48_300)
+            assert client.get(f"/api/v1/segments/{segment_id}/speech-cues/4/preview?generation={generation}").status_code == 200
+            assert seen["range"] == (48_000, 50_000)
 
         with monkeypatch.context() as patch:
             patch.setattr(service.subtitles, "_archive_deletion_recorded", lambda _session: True)

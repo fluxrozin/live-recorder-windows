@@ -30,7 +30,7 @@
             <span>{{ row.start_ms|cue }}</span>
             <div class="sub">{{ row.end_ms|cue }}</div>
           </td>
-          <td>{% if row.kind == "speech" %}<span class="kind-cell">{% if speech_generation %}<button type="button" class="btn-icon" data-speech-preview="{{ segment_id }}" data-cue="{{ row.cue_index }}" data-gen="{{ speech_generation }}" data-focus-key="speech-{{ row.cue_index }}" aria-pressed="false" aria-label="発話を試聴 {{ row.start_ms|cue }}" title="試聴">{{ ui.icon("play") }}</button>{% endif %}<span class="kind kind-speech">発話</span></span>{% else %}<span class="kind kind-comment">コメント</span>{% endif %}</td>
+          <td>{% if row.kind == "speech" %}<span class="kind-cell"><span class="kind kind-speech">発話</span>{% if speech_generation %}<button type="button" class="kind kind-speech kind-play" data-speech-preview="{{ segment_id }}" data-cue="{{ row.cue_index }}" data-gen="{{ speech_generation }}" data-focus-key="speech-{{ row.cue_index }}" aria-pressed="false" aria-label="発話を試聴 {{ row.start_ms|cue }}" title="試聴">{{ ui.icon("play") }}</button>{% endif %}</span>{% else %}<span class="kind kind-comment">コメント</span>{% endif %}</td>
           <td>{% if row.kind == "speech" %}—{% else %}{{ ui.author(row) }}{% endif %}</td>
           <td class="break-anywhere comment-body">{{ row.body }}</td>
         </tr>

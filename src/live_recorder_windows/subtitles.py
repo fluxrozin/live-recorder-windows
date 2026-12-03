@@ -1561,8 +1561,11 @@ class SubtitlePipeline:
                 start, end = int(cue["start_ms"]), int(cue["end_ms"])
                 if end <= start or start < 0 or (duration and start >= duration):
                     raise ValueError("発話の時刻範囲が無効です")
-                clip_start = max(0, start - PREVIEW_PAD_MS)
-                clip_end = end + PREVIEW_PAD_MS
+                # 余白は隣の発話に入らない長さまで（連続する行の試聴で同じ音が重ならない）
+                before = [int(item["end_ms"]) for item in cues if item is not cue and int(item["end_ms"]) <= start]
+                after = [int(item["start_ms"]) for item in cues if item is not cue and int(item["start_ms"]) >= end]
+                clip_start = max([0, start - PREVIEW_PAD_MS, *before])
+                clip_end = min([end + PREVIEW_PAD_MS, *after])
                 if duration:
                     clip_end = min(clip_end, duration)
                 clip_end = min(clip_end, clip_start + PREVIEW_MAX_MS)
