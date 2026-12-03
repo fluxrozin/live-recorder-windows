@@ -122,6 +122,9 @@ def test_viewer_is_one_column_and_speech_rows_preview(tmp_path, monkeypatch):
         comment_row = text[text.index('data-key="c'):]
         comment_row = comment_row[:comment_row.index("</tr>")]
         assert "data-speech-preview" not in comment_row
+        # 種別欄の2段目：発話は音声SRTの1始まり連番、コメントはDB連番
+        assert ">cue#1</div>" in text and ">cue#5</div>" in text
+        assert ">comment#1</div>" in comment_row
 
         url = f"/api/v1/segments/{segment_id}/speech-cues/1/preview?generation={generation}"
         response = client.get(url)
