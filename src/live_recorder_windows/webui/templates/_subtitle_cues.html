@@ -1,8 +1,8 @@
 {% import "_ui.html" as ui %}
-{% set params = {"q": q, "kind": kind, "page_size": size, "sync_offset_ms": preview_offset if previewing else ""} %}
+{% set params = {"q": q, "kind": kind, "page_size": size, "sync_offset_ms": preview_offset if previewing_offset else "", "use_timeline_shifts": ("1" if preview_use_shifts else "0") if previewing_shifts else ""} %}
 {% set seg = segment %}
 <section class="panel panel-flush" aria-labelledby="cues-title">
-  <div class="panel-head"><h2 id="cues-title">時系列</h2><span class="muted" data-more-total>全 {{ total|num }} 件{% if previewing %} · 未保存の補正 {{ preview_offset|num }} ms{% endif %}</span></div>
+  <div class="panel-head"><h2 id="cues-title">時系列</h2><span class="muted" data-more-total>全 {{ total|num }} 件{% if previewing %} · 未保存の補正 {{ preview_offset|num }} ms{% if previewing_shifts %}（区分補正 {{ "有効" if preview_use_shifts else "無効" }}）{% endif %}{% endif %}</span></div>
   {% if previewing %}<p class="sub">この表は保存前の補正です。音声SRTと統合ASSは変わっていません。</p>{% endif %}
   {% if rows %}
   <div class="table-wrap" data-preserve-scroll="cues" tabindex="0" role="region" aria-label="表（横にスクロールできます）">
@@ -28,7 +28,7 @@
           </td>
           <td class="num nowrap">
             <span>{{ row.start_ms|cue }}</span>
-            <div class="sub">{{ row.end_ms|cue }}</div>
+            {% if row.in_gap %}<div class="sub">欠落区間（ファイル外）</div>{% else %}<div class="sub">{{ row.end_ms|cue }}</div>{% endif %}
           </td>
           <td>{% if row.kind == "speech" %}<span class="kind-cell"><span class="kind kind-speech">発話</span>{% if speech_generation %}<button type="button" class="kind kind-speech kind-play" data-speech-preview="{{ segment_id }}" data-cue="{{ row.cue_index }}" data-gen="{{ speech_generation }}" data-focus-key="speech-{{ row.cue_index }}" aria-pressed="false" aria-label="発話を試聴 {{ row.start_ms|cue }}" title="試聴">{{ ui.icon("play") }}</button>{% endif %}</span>{% else %}<span class="kind kind-comment">コメント</span>{% endif %}</td>
           <td>{% if row.kind == "speech" %}—{% else %}{{ ui.author(row) }}{% endif %}</td>

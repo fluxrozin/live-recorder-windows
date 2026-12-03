@@ -18,6 +18,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .comment_srt import TimelineShift
 from .configuration import configured_path
 from .files import checked_local_path, file_identity, publish_new
 
@@ -218,6 +219,72 @@ class MediaTools:
         if codec != final_codec or "mp4" not in file_format.split(",") or not duration:
             raise ValueError("確定候補のMP4を検証できません")
         return duration
+
+    def detect_timeline_shifts(
+        self, raw_path: Path, mp4_path: Path, budget: FinalizationBudget, *,
+        duration_ms: int, trim_seconds: float = 0.0,
+        checkpoints: list[tuple[int, int]] | None = None,
+        write_delta_ms: int | None = None,
+    ) -> list[TimelineShift]:
+        """確定前のrawと確定MP4のパケットPTSを突合し、MP4側で実際に詰まったPTS不連続点を返す。
+
+        解析不能・ffprobe失敗時は空リストを返し、録画確定自体は失敗させない（MediaInterruptedは伝播）。
+        """
+        if duration_ms <= 0:
+            return []
+        try:
+            _, _, has_audio = self.probe_geometry(mp4_path, max(1.0, min(budget.remaining([str(self.ffprobe)]), 10.0)))
+            selector = "a:0" if has_audio else "v:0"
+            raw_packets = self._probe_packet_timeline(raw_path, selector, budget)
+            mp4_packets = self._probe_packet_timeline(mp4_path, selector, budget)
+        except MediaInterrupted:
+            raise
+        except Exception as exc:
+            logger.warning("timeline shift detection skipped detail=%s", exc)
+            return []
+        return _detect_shifts_from_packets(
+            raw_packets, mp4_packets, duration_ms=duration_ms,
+            trim_seconds=trim_seconds, checkpoints=checkpoints, write_delta_ms=write_delta_ms,
+        )
+
+    def _probe_packet_timeline(
+        self, path: Path, selector: str, budget: FinalizationBudget,
+    ) -> list[tuple[float, int | None]]:
+        """指定ストリームの各パケットの (時刻秒, rawバイト位置) を compact 形式で高速取得する。"""
+        command = [
+            str(self.ffprobe), "-v", "error", "-protocol_whitelist", "file,pipe",
+            "-select_streams", selector,
+            "-show_entries", "packet=pts_time,dts_time,pos",
+            "-of", "compact=p=0:nk=0", str(checked_local_path(path)),
+        ]
+        result = budget.run(command)
+        if result.returncode != 0:
+            raise RuntimeError(f"ffprobe packet scan failed (exit {result.returncode})")
+        packets: list[tuple[float, int | None]] = []
+        for line in result.stdout.decode("utf-8", errors="replace").splitlines():
+            if not line:
+                continue
+            pts = dts = None
+            pos: int | None = None
+            for token in line.split("|"):
+                if "=" not in token:
+                    continue
+                key, value = token.split("=", 1)
+                if key == "pts_time":
+                    pts = finite_seconds(value)
+                elif key == "dts_time":
+                    dts = finite_seconds(value)
+                elif key == "pos":
+                    try:
+                        parsed_pos = int(value)
+                        if parsed_pos >= 0:
+                            pos = parsed_pos
+                    except ValueError:
+                        pass
+            stamp = pts if pts is not None else dts
+            if stamp is not None:
+                packets.append((stamp, pos))
+        return packets
 
 
     def probe_geometry(self, path: Path, timeout: float) -> tuple[int, int, bool]:
@@ -435,6 +502,128 @@ def av_skew_ms(video_start: float | None, audio_start: float | None) -> int:
     return int(round((audio_start - video_start) * 1000))
 
 
+_CHECKPOINT_INTERVAL_SECONDS = 1.0
+_CHECKPOINT_MAX_ITEMS = 20_000
+_PTS_DISCONT_THRESHOLD_SECONDS = 0.5
+_MIN_TIMELINE_SHIFT_MS = 1_000
+
+
+def _append_checkpoint(checkpoints: list[tuple[int, int]], byte_offset: int, wall_ms: int) -> None:
+    if byte_offset <= 0:
+        return
+    if checkpoints and checkpoints[-1][0] == byte_offset:
+        return
+    checkpoints.append((byte_offset, wall_ms))
+    if len(checkpoints) > _CHECKPOINT_MAX_ITEMS:
+        # 先頭と末尾を保ちながら偶数点を間引いてメモリ上限を維持する。
+        last = checkpoints[-1]
+        checkpoints[:] = checkpoints[::2]
+        if checkpoints[-1] != last:
+            checkpoints.append(last)
+
+
+def _wall_ms_at_pos(checkpoints: list[tuple[int, int]], byte_pos: int) -> int | None:
+    """指定バイト位置がディスクへ書き込まれた観測壁時計（ミリ秒）を返す。"""
+    if not checkpoints or byte_pos < 0:
+        return None
+    lo, hi = 0, len(checkpoints) - 1
+    if byte_pos <= checkpoints[0][0]:
+        return checkpoints[0][1]
+    if byte_pos > checkpoints[hi][0]:
+        return checkpoints[hi][1]
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if checkpoints[mid][0] < byte_pos:
+            lo = mid + 1
+        else:
+            hi = mid
+    return checkpoints[lo][1]
+
+
+def _detect_shifts_from_packets(
+    raw_packets: list[tuple[float, int | None]],
+    mp4_packets: list[tuple[float, int | None]],
+    *,
+    duration_ms: int,
+    trim_seconds: float = 0.0,
+    checkpoints: list[tuple[int, int]] | None = None,
+    write_delta_ms: int | None = None,
+) -> list[TimelineShift]:
+    """rawと確定MP4のパケット時刻列から、MP4側で実際に詰まったPTS不連続点だけを抽出する。"""
+    if len(raw_packets) < 2 or len(mp4_packets) < 2 or duration_ms <= 0:
+        return []
+    raw_trimmed = raw_packets
+    if trim_seconds > 0.0:
+        raw_origin = raw_packets[0][0]
+        cutoff = raw_origin + trim_seconds - 0.05
+        start_idx = next((idx for idx, (pts, _) in enumerate(raw_packets) if pts >= cutoff), len(raw_packets))
+        raw_trimmed = raw_packets[start_idx:]
+        if len(raw_trimmed) < 2:
+            return []
+
+    mp4_origin = mp4_packets[0][0]
+    mp4_len = len(mp4_packets)
+    idx_offset = mp4_len - len(raw_trimmed)
+    raw_shifts: list[TimelineShift] = []
+    reset_total_ms = 0
+
+    for i in range(1, len(raw_trimmed)):
+        prev_raw, prev_pos = raw_trimmed[i - 1]
+        curr_raw, curr_pos = raw_trimmed[i]
+        raw_delta = curr_raw - prev_raw
+        if -_PTS_DISCONT_THRESHOLD_SECONDS < raw_delta < _PTS_DISCONT_THRESHOLD_SECONDS:
+            continue
+        # -c copy では末尾基準のインデックス対応が最も安定する（プリロール境界差を吸収）。
+        j = max(1, min(mp4_len - 1, i + idx_offset))
+        mp4_delta = mp4_packets[j][0] - mp4_packets[j - 1][0]
+        media_ms = round((mp4_packets[j][0] - mp4_origin) * 1000)
+        if media_ms <= 0 or media_ms >= duration_ms:
+            continue
+
+        if raw_delta >= _PTS_DISCONT_THRESHOLD_SECONDS:
+            # 正のPTSジャンプがMP4側で保持されているなら mp4_delta ≒ raw_delta となり誤補正しない。
+            # 近傍±2パケットに同等のジャンプが残っていないかも確認し、境界ズレによる誤検知を防ぐ。
+            window_max = max(
+                mp4_packets[k][0] - mp4_packets[k - 1][0]
+                for k in range(max(1, j - 2), min(mp4_len, j + 3))
+            )
+            effective_mp4_delta = window_max if window_max >= _PTS_DISCONT_THRESHOLD_SECONDS else mp4_delta
+            compressed_ms = round((raw_delta - effective_mp4_delta) * 1000)
+            if compressed_ms >= _MIN_TIMELINE_SHIFT_MS:
+                raw_shifts.append(TimelineShift(media_ms=media_ms, wall_gap_ms=compressed_ms, kind="pts_compressed"))
+        else:
+            # PTSリセット／逆行がMP4で連続化された場合のみ、録画中壁時計チェックポイント＋全体書込差で裏付ける。
+            if (
+                abs(mp4_delta) >= _PTS_DISCONT_THRESHOLD_SECONDS
+                or not checkpoints
+                or prev_pos is None
+                or curr_pos is None
+                or write_delta_ms is None
+                or write_delta_ms < _MIN_TIMELINE_SHIFT_MS
+            ):
+                continue
+            wall_before = _wall_ms_at_pos(checkpoints, prev_pos)
+            wall_after = _wall_ms_at_pos(checkpoints, curr_pos)
+            if wall_before is None or wall_after is None:
+                continue
+            gap_ms = (wall_after - wall_before) - round(max(0.0, mp4_delta) * 1000)
+            if gap_ms >= _MIN_TIMELINE_SHIFT_MS and reset_total_ms + gap_ms <= write_delta_ms + 2_000:
+                raw_shifts.append(TimelineShift(media_ms=media_ms, wall_gap_ms=gap_ms, kind="pts_reset_wall"))
+                reset_total_ms += gap_ms
+
+    if not raw_shifts:
+        return []
+    raw_shifts.sort(key=lambda item: (item.media_ms, item.wall_gap_ms, item.kind))
+    merged: list[TimelineShift] = []
+    for item in raw_shifts:
+        if merged and abs(item.media_ms - merged[-1].media_ms) <= 100 and item.kind == merged[-1].kind:
+            prev = merged[-1]
+            merged[-1] = TimelineShift(media_ms=prev.media_ms, wall_gap_ms=prev.wall_gap_ms + item.wall_gap_ms, kind=prev.kind)
+        else:
+            merged.append(item)
+    return merged
+
+
 def child_environment() -> dict[str, str]:
     allowed = {"SYSTEMROOT", "WINDIR", "PATH", "TEMP", "TMP", "SYSTEMDRIVE", "COMSPEC", "USERPROFILE", "APPDATA", "LOCALAPPDATA"}
     return {key: value for key, value in os.environ.items() if key.upper() in allowed}
@@ -538,6 +727,8 @@ def capture_stream(
             last_write = None
             previous_size = 0
             last_progress = time.monotonic()
+            last_checkpoint_mono: float | None = None
+            checkpoints: list[tuple[int, int]] = []
             return_code = None
             timed_out = None
             try:
@@ -551,6 +742,15 @@ def capture_stream(
                     size = os.fstat(output.fileno()).st_size
                     if size > previous_size:
                         written_at = time.time()
+                        written_ms = int(round(written_at * 1000))
+                        # 停滞明けの書込では、停滞直前の書込位置・時刻もチェックポイントへ残す。
+                        if last_write is not None and now - last_progress >= _CHECKPOINT_INTERVAL_SECONDS:
+                            _append_checkpoint(checkpoints, previous_size, int(round(last_write * 1000)))
+                            _append_checkpoint(checkpoints, size, written_ms)
+                            last_checkpoint_mono = now
+                        elif last_checkpoint_mono is None or now - last_checkpoint_mono >= _CHECKPOINT_INTERVAL_SECONDS:
+                            _append_checkpoint(checkpoints, size, written_ms)
+                            last_checkpoint_mono = now
                         first = first or written_at
                         last_write = written_at
                         previous_size, last_progress = size, now
@@ -567,9 +767,13 @@ def capture_stream(
                                 first = first or written_at
                                 last_write = written_at
                                 previous_size = size
+                        if last_write is not None and previous_size > 0:
+                            _append_checkpoint(checkpoints, previous_size, int(round(last_write * 1000)))
                         return first, last_write
                     if now - last_progress >= (startup if first is None else stall):
                         timed_out = "startup_timeout" if first is None else "stall_timeout"
+                        if last_write is not None and previous_size > 0:
+                            _append_checkpoint(checkpoints, previous_size, int(round(last_write * 1000)))
                         return first, last_write
                     stop.wait(min(0.10, max(0, end - now)))
             finally:
@@ -588,6 +792,7 @@ def capture_stream(
                         "bytes_written": previous_size,
                         "timed_out": timed_out,
                         "stderr": stderr_summary,
+                        "write_checkpoints": checkpoints,
                     })
                 if is_external and (return_code not in (None, 0) or previous_size == 0 or timed_out):
                     logger.warning(

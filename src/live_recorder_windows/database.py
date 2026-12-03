@@ -6,8 +6,8 @@ from alembic.config import Config
 
 from .files import checked_local_path
 
-SCHEMA_REVISION = "0005"
-KNOWN_PRIOR_REVISIONS = {"0001", "0002", "0003", "0004"}
+SCHEMA_REVISION = "0006"
+KNOWN_PRIOR_REVISIONS = {"0001", "0002", "0003", "0004", "0005"}
 
 metadata = sa.MetaData()
 
@@ -118,6 +118,8 @@ segments = sa.Table(
     sa.Column("wall_ended_at", sa.String),
     sa.Column("last_write_at", sa.String),
     sa.Column("sync_offset_ms", sa.Integer, nullable=False, server_default="0"),
+    sa.Column("timeline_shifts_json", sa.Text),
+    sa.Column("timeline_shift_enabled", sa.Boolean, nullable=False, server_default=sa.true()),
     sa.Column("srt_error", sa.String),
     sa.Column("srt_updated_at", sa.String),
     sa.Column("speech_state", sa.String),

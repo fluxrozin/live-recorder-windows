@@ -1160,8 +1160,19 @@ class Web:
             preview = int(raw_offset)
             if preview < -600_000 or preview > 600_000:
                 raise Rejected(422, "時刻補正は -600000〜600000 の整数ミリ秒で指定してください")
+        raw_shifts = params.get("use_timeline_shifts")
+        preview_use_shifts = None
+        if raw_shifts not in (None, ""):
+            lowered = raw_shifts.strip().lower()
+            if lowered in {"1", "true"}:
+                preview_use_shifts = True
+            elif lowered in {"0", "false"}:
+                preview_use_shifts = False
+            else:
+                raise Rejected(422, "区分補正の指定は 0 または 1 で指定してください")
         timeline = self.service.subtitles.read_timeline(
-            segment_id, query=q, kind=kind, page=page, size=size, preview_offset=preview,
+            segment_id, query=q, kind=kind, page=page, size=size,
+            preview_offset=preview, preview_use_shifts=preview_use_shifts,
         )
         if timeline is None:
             return None
@@ -1174,10 +1185,18 @@ class Web:
         for row in timeline["rows"]:
             row["show_date"] = bool(row["absolute_at"] and self.dt(row["absolute_at"], "%Y/%m/%d") != segment_day)
         can_save = bool(segment["session_ended_at"]) and segment["srt_state"] not in ("pending", "running")
+        previewing_offset = preview is not None and preview != timeline["saved_offset"]
+        previewing_shifts = (
+            bool(timeline["timeline_shifts"])
+            and preview_use_shifts is not None
+            and preview_use_shifts != timeline["saved_use_shifts"]
+        )
         return {
             **timeline, "segment_id": segment_id, "q": q, "kind": kind, "page": page, "size": size,
             "pages": max(1, math.ceil(timeline["total"] / size)), "can_save": can_save,
-            "previewing": preview is not None and preview != timeline["saved_offset"],
+            "previewing": previewing_offset or previewing_shifts,
+            "previewing_offset": previewing_offset,
+            "previewing_shifts": previewing_shifts,
         }
 
     async def subtitle_viewer_page(self, request: Request):
@@ -1645,13 +1664,18 @@ class Web:
         body = await self.read_json(request) if request.headers.get("content-length", "0") != "0" else {}
         offset = body.get("sync_offset_ms")
         expected = body.get("expected_sync_offset_ms")
+        use_shifts = body.get("use_timeline_shifts")
+        expected_use_shifts = body.get("expected_use_timeline_shifts")
         if any(value is not None and (type(value) is not int or not -600_000 <= value <= 600_000)
                for value in (offset, expected)):
             raise Rejected(422, "時刻補正は -600000〜600000 ms の整数で指定してください")
+        if any(value is not None and type(value) is not bool for value in (use_shifts, expected_use_shifts)):
+            raise Rejected(422, "区分補正の有効指定は真偽値で指定してください")
         try:
             return await asyncio.to_thread(
                 self.service.subtitles.regenerate_comment_srt, segment_id,
                 sync_offset_ms=offset, expected_sync_offset_ms=expected,
+                use_timeline_shifts=use_shifts, expected_use_timeline_shifts=expected_use_shifts,
             )
         except ValueError as exc:
             raise Rejected(404, str(exc)) from None

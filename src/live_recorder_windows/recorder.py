@@ -29,7 +29,7 @@ from .capture import (
     same_tiktok_live,
     tiktok_identity,
 )
-from .comment_srt import SegmentClock, assign_comments
+from .comment_srt import SegmentClock, assign_comments, segment_clock_from_row
 from .database import broadcasts, collection_gaps, comments, segments, sessions, streamers
 from .logs import redact_diagnostic
 from .retry_budget import is_auto_recording_blocked, record_gap, suppress_broadcast_auto
@@ -817,15 +817,11 @@ class Recorder:
         value["segments"] = [dict(part._mapping) for part in parts]
         clocks: list[SegmentClock] = []
         for part in value["segments"]:
-            if part["state"] != "valid" or not part["started_at"] or not part["duration_ms"]:
+            if part["state"] != "valid":
                 continue
-            try:
-                started = datetime.fromisoformat(part["started_at"])
-            except ValueError:
-                continue
-            clocks.append(SegmentClock(
-                part["id"], part["segment_no"], started, part["duration_ms"], part["sync_offset_ms"] or 0,
-            ))
+            clock = segment_clock_from_row(part)
+            if clock is not None:
+                clocks.append(clock)
         assignment = assign_comments(comment_rows, clocks)
         value["comment_excluded"] = assignment.excluded
         value["gaps"] = [dict(g._mapping) for g in gaps]

@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 import sqlalchemy as sa
 from sqlalchemy.dialects.sqlite import insert
 
-from .comment_srt import SegmentClock, assign_comments, render_assigned
+from .comment_srt import SegmentClock, assign_comments, dump_timeline_shifts, render_assigned, segment_clock_from_row
 from .database import app_state, broadcasts, comments, segments, sessions, streamers
 from .files import (
     checked_local_path,
@@ -721,6 +721,7 @@ def run_capture(
                     final_path = finalize_segment_media(
                         engine, settings, seg_id, folder, raw, candidate, filename, first, last_write, tools,
                         broadcast.platform, wall_end, expected_raw_id=diag.get("raw_identity"), capture_stop=stop,
+                        write_checkpoints=diag.get("write_checkpoints"),
                     )
                     if previous_valid_end:
                         record_gap(
@@ -945,6 +946,7 @@ def finalize_segment_media(
     engine, settings, seg_id, folder, raw, candidate, filename, first, last_write, tools, platform, wall_end: str,
     *, expected_raw_id: tuple[int, int] | None = None,
     capture_stop: threading.Event | None = None,
+    write_checkpoints: list[tuple[int, int]] | None = None,
 ) -> Path:
     policy = settings["recording"]["ffmpeg"]
     check_capacity(engine, settings, folder, raw.stat().st_size, remux=True)
@@ -952,6 +954,7 @@ def finalize_segment_media(
     if expected_raw_id is not None and raw_identity != expected_raw_id:
         raise ValueError("録画一時ファイルの所有世代が変わりました")
     budget = FinalizationBudget(time.monotonic() + float(policy["finalize_timeout_seconds"]), capture_stop)
+    timeline_shifts = []
     with pin_media_input(raw, raw_identity):
         trim = 0.0
         if platform == "twitcasting":
@@ -967,6 +970,15 @@ def finalize_segment_media(
                     raw, candidate, budget, policy["log_level"], trim=trim, reserved_output=True,
                 )
             publish_from, identity = candidate, candidate_identity
+            first_media_iso = datetime.fromtimestamp(first + trim, UTC).isoformat()
+            last_write_iso = datetime.fromtimestamp(last_write, UTC).isoformat() if last_write else None
+            delta_for_shifts = media_write_delta_ms(first_media_iso, last_write_iso, duration_ms)
+            if hasattr(tools, "detect_timeline_shifts"):
+                timeline_shifts = tools.detect_timeline_shifts(
+                    raw, candidate, budget,
+                    duration_ms=duration_ms, trim_seconds=trim,
+                    checkpoints=write_checkpoints, write_delta_ms=delta_for_shifts,
+                )
         except Exception as exc:
             interrupted = isinstance(exc, MediaInterrupted)
             candidate_removed = False
@@ -996,9 +1008,12 @@ def finalize_segment_media(
     first_media = datetime.fromtimestamp(first + trim, UTC)
     last_write_at = datetime.fromtimestamp(last_write, UTC).isoformat() if last_write else None
     delta_ms = media_write_delta_ms(first_media.isoformat(), last_write_at, duration_ms)
+    shifts_json = dump_timeline_shifts(timeline_shifts)
     logger.info(
-        "segment timeline seg_id=%s duration_ms=%s write_delta_ms=%s detail=%s",
-        seg_id, duration_ms, delta_ms if delta_ms is not None else "unknown", format_write_delta(delta_ms) or "unknown",
+        "segment timeline seg_id=%s duration_ms=%s write_delta_ms=%s shifts=%d shift_total_ms=%d detail=%s",
+        seg_id, duration_ms, delta_ms if delta_ms is not None else "unknown",
+        len(timeline_shifts), sum(item.wall_gap_ms for item in timeline_shifts),
+        format_write_delta(delta_ms) or "unknown",
     )
     with engine.connect() as connection:
         session_id = connection.scalar(sa.select(segments.c.session_id).where(segments.c.id == seg_id))
@@ -1025,6 +1040,8 @@ def finalize_segment_media(
                 file_id=str(identity[1]), started_at=first_media.isoformat(), duration_ms=duration_ms,
                 raw_volume_id=str(raw_identity[0]), raw_file_id=str(raw_identity[1]),
                 last_write_at=last_write_at,
+                timeline_shifts_json=shifts_json,
+                timeline_shift_enabled=True,
                 sync_method="first_write_plus_preroll_trim" if trim else "first_write_observed",
                 size_bytes=publish_from.stat().st_size, wall_ended_at=wall_end,
             ))
@@ -1172,20 +1189,20 @@ def generate_session_comment_srts(engine, settings, session_id: str, comment_sta
     usable = []
     for seg in segs:
         now_iso = datetime.now(UTC).isoformat()
-        if not seg.started_at or not seg.duration_ms or not seg.path:
+        clock = segment_clock_from_row(seg)
+        if clock is None or not seg.path:
             with engine.begin() as connection:
                 connection.execute(segments.update().where(segments.c.id == seg.id).values(
                     srt_state="held", srt_error="同期基準が不足しています", srt_updated_at=now_iso,
                 ))
             continue
-        clocks.append(SegmentClock(
-            seg.id, seg.segment_no, datetime.fromisoformat(seg.started_at), seg.duration_ms, seg.sync_offset_ms or 0,
-        ))
+        clocks.append(clock)
         usable.append(seg)
     assignment = assign_comments(rows, clocks)
     logger.info(
-        "comment srt session=%s excluded=%s received_fallback=%s",
+        "comment srt session=%s excluded=%s gap_excluded=%s received_fallback=%s",
         session_id, assignment.excluded,
+        {key: value for key, value in assignment.gap_excluded.items() if value},
         {key: value for key, value in assignment.received_fallback.items() if value},
     )
     for seg in usable:

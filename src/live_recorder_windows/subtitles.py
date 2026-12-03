@@ -17,7 +17,16 @@ from pathlib import Path
 
 import sqlalchemy as sa
 
-from .comment_srt import SegmentClock, _timecode, assign_comments, place_comments, render_assigned
+from .comment_srt import (
+    SegmentClock,
+    _timecode,
+    assign_comments,
+    media_to_wall_offset,
+    parse_timeline_shifts,
+    place_comments,
+    render_assigned,
+    segment_clock_from_row,
+)
 from .database import broadcasts, comments, segments, sessions, streamers
 from .files import (
     checked_local_path,
@@ -521,6 +530,7 @@ class SubtitlePipeline:
     # ------------------------------------------------------------ コメントSRT再生成
     def regenerate_comment_srt(
         self, seg_id: str, *, sync_offset_ms: int | None = None, expected_sync_offset_ms: int | None = None,
+        use_timeline_shifts: bool | None = None, expected_use_timeline_shifts: bool | None = None,
     ) -> dict:
         with self.engine.connect() as connection:
             seg = connection.execute(sa.select(segments).where(segments.c.id == seg_id)).first()
@@ -549,7 +559,10 @@ class SubtitlePipeline:
                 raise ValueError("保存済みの録画区間が見つかりません")
             if sess is None or sess.ended_at is None:
                 raise ValueError("取得が収束していないため再生成できません")
+            saved_use_shifts = True if seg.timeline_shift_enabled is None else bool(seg.timeline_shift_enabled)
             if expected_sync_offset_ms is not None and expected_sync_offset_ms != seg.sync_offset_ms:
+                raise RuntimeError("別の操作で同期補正が変更されました。現在値を確認してください")
+            if expected_use_timeline_shifts is not None and expected_use_timeline_shifts != saved_use_shifts:
                 raise RuntimeError("別の操作で同期補正が変更されました。現在値を確認してください")
             if not reconcile_subtitle_replacements(self.engine, session_id):
                 raise RuntimeError("字幕の置換状態を照合できません。使用中のファイルを閉じて再試行してください")
@@ -561,25 +574,31 @@ class SubtitlePipeline:
                     ))
                 return {"segment_id": seg_id, "srt_state": "held"}
             offset = seg.sync_offset_ms if sync_offset_ms is None else sync_offset_ms
+            effective_use_shifts = saved_use_shifts if use_timeline_shifts is None else bool(use_timeline_shifts)
             clocks: list[SegmentClock] = []
             usable = []
             for item in peers:
-                if not item.started_at or not item.duration_ms or not item.path:
+                if not item.path:
                     continue
-                item_offset = offset if item.id == seg_id else (item.sync_offset_ms or 0)
-                clocks.append(SegmentClock(
-                    item.id, item.segment_no, datetime.fromisoformat(item.started_at), item.duration_ms, item_offset,
-                ))
+                clock = segment_clock_from_row(
+                    item,
+                    sync_offset_ms=offset if item.id == seg_id else None,
+                    timeline_shift_enabled=effective_use_shifts if item.id == seg_id else None,
+                )
+                if clock is None:
+                    continue
+                clocks.append(clock)
                 usable.append(item)
             assignment = assign_comments(rows, clocks)
             display_ms = round(self.settings["subtitles"]["comments"]["comment_srt_duration_seconds"] * 1000)
             stored = self._commit_comment_srt(
                 seg, assignment.cues.get(seg_id, []), display_ms, sess.comment_state, now_iso,
                 sync_offset_ms=offset if sync_offset_ms is not None else None,
+                timeline_shift_enabled=effective_use_shifts if use_timeline_shifts is not None else None,
             )
             logger.info(
-                "comment srt seg_id=%s excluded=%s received_fallback=%s",
-                seg_id, assignment.excluded, assignment.received_fallback.get(seg_id, 0),
+                "comment srt seg_id=%s excluded=%s gap_excluded=%s received_fallback=%s",
+                seg_id, assignment.excluded, assignment.gap_excluded.get(seg_id, 0), assignment.received_fallback.get(seg_id, 0),
             )
             sibling_failures = []
             if stored["srt_state"] in ("valid", "none"):
@@ -593,7 +612,7 @@ class SubtitlePipeline:
                     try:
                         self._commit_comment_srt(
                             item, assignment.cues.get(item.id, []), display_ms, sess.comment_state, now_iso,
-                            sync_offset_ms=None,
+                            sync_offset_ms=None, timeline_shift_enabled=None,
                         )
                     except (OSError, ValueError):
                         logger.exception("sibling comment srt update failed seg_id=%s", item.id)
@@ -607,11 +626,16 @@ class SubtitlePipeline:
                     self.events.notify("speech", "history")
             stored["sibling_failures"] = sibling_failures
             stored["excluded"] = assignment.excluded
+            stored["gap_excluded"] = assignment.gap_excluded.get(seg_id, 0)
             stored["received_fallback"] = assignment.received_fallback.get(seg_id, 0)
+            stored["timeline_shift_enabled"] = (
+                effective_use_shifts if stored["srt_state"] in ("valid", "none") else saved_use_shifts
+            )
             return stored
 
     def _commit_comment_srt(
-        self, seg, cues, display_ms: int, comment_state: str, now_iso: str, *, sync_offset_ms: int | None,
+        self, seg, cues, display_ms: int, comment_state: str, now_iso: str, *,
+        sync_offset_ms: int | None, timeline_shift_enabled: bool | None = None,
     ) -> dict:
         """コメントSRTを公開し、成功したときだけ同期補正を保存する。"""
         subtitle = render_assigned(cues, seg.duration_ms, display_ms)
@@ -651,6 +675,8 @@ class SubtitlePipeline:
                 }
                 if sync_offset_ms is not None:
                     values["sync_offset_ms"] = sync_offset_ms
+                if timeline_shift_enabled is not None:
+                    values["timeline_shift_enabled"] = timeline_shift_enabled
                 try:
                     with self.engine.begin() as connection:
                         connection.execute(segments.update().where(segments.c.id == seg.id).values(**values))
@@ -679,6 +705,8 @@ class SubtitlePipeline:
         }
         if sync_offset_ms is not None:
             values["sync_offset_ms"] = sync_offset_ms
+        if timeline_shift_enabled is not None:
+            values["timeline_shift_enabled"] = timeline_shift_enabled
         with self.engine.begin() as connection:
             connection.execute(segments.update().where(segments.c.id == seg.id).values(**values))
         reconcile_subtitle_replacements(self.engine, seg.session_id)
@@ -1262,7 +1290,10 @@ class SubtitlePipeline:
         self.events.notify("speech")
         return {"segment_id": seg_id, "state": "accepted"}
 
-    def _clocks_for(self, connection, session_ids: list[str], overrides: dict[str, int] | None = None) -> dict[str, list[SegmentClock]]:
+    def _clocks_for(
+        self, connection, session_ids: list[str], overrides: dict[str, int] | None = None,
+        shift_overrides: dict[str, bool] | None = None,
+    ) -> dict[str, list[SegmentClock]]:
         if not session_ids:
             return {}
         rows = connection.execute(
@@ -1271,16 +1302,15 @@ class SubtitlePipeline:
         ).all()
         grouped: dict[str, list[SegmentClock]] = {session_id: [] for session_id in session_ids}
         for row in rows:
-            if not row.started_at or not row.duration_ms or row.duration_ms <= 0:
-                continue
-            try:
-                started = datetime.fromisoformat(row.started_at)
-            except ValueError:
-                continue
-            offset = (overrides or {}).get(row.id, row.sync_offset_ms or 0)
-            grouped.setdefault(row.session_id, []).append(SegmentClock(
-                row.id, row.segment_no, started, int(row.duration_ms), int(offset or 0),
-            ))
+            offset_override = (overrides or {}).get(row.id)
+            shift_override = (shift_overrides or {}).get(row.id)
+            clock = segment_clock_from_row(
+                row,
+                sync_offset_ms=offset_override,
+                timeline_shift_enabled=shift_override,
+            )
+            if clock is not None:
+                grouped.setdefault(row.session_id, []).append(clock)
         return grouped
 
     def comment_segment_ids(self, rows) -> dict[int, str]:
@@ -1313,6 +1343,7 @@ class SubtitlePipeline:
             sa.select(
                 segments.c.id, segments.c.session_id, segments.c.speech_path, segments.c.speech_volume_id,
                 segments.c.speech_file_id, segments.c.started_at, segments.c.duration_ms,
+                segments.c.timeline_shifts_json, segments.c.timeline_shift_enabled,
                 broadcasts.c.platform, broadcasts.c.account, streamers.c.display_name,
             )
             .select_from(
@@ -1341,7 +1372,10 @@ class SubtitlePipeline:
         window_end = _parse_utc(to_utc) if to_utc else None
         hits = []
         for seg in rows:
-            if _segment_outside(seg["started_at"], seg["duration_ms"], window_start, window_end):
+            shifts = parse_timeline_shifts(seg["timeline_shifts_json"])
+            active_shifts = shifts if (True if seg["timeline_shift_enabled"] is None else bool(seg["timeline_shift_enabled"])) else ()
+            wall_span_ms = (seg["duration_ms"] or 0) + sum(item.wall_gap_ms for item in active_shifts)
+            if _segment_outside(seg["started_at"], wall_span_ms or seg["duration_ms"], window_start, window_end):
                 continue
             if not seg["speech_volume_id"] or not seg["speech_file_id"]:
                 continue
@@ -1361,7 +1395,7 @@ class SubtitlePipeline:
             for cue in cues:
                 if needle and needle not in cue["text"].casefold():
                     continue
-                absolute = started + timedelta(milliseconds=int(cue["start_ms"]))
+                absolute = started + timedelta(milliseconds=media_to_wall_offset(int(cue["start_ms"]), active_shifts))
                 if window_start and absolute < window_start:
                     continue
                 if window_end and absolute >= window_end:
@@ -1388,7 +1422,7 @@ class SubtitlePipeline:
 
     def read_timeline(
         self, segment_id: str, *, query: str = "", kind: str = "all", page: int = 1, size: int = 50,
-        preview_offset: int | None = None,
+        preview_offset: int | None = None, preview_use_shifts: bool | None = None,
     ) -> dict | None:
         """コメント原文と管理済み音声SRTを、ファイルを書かずに1本の時刻順へ読む。"""
         with self.engine.connect() as connection:
@@ -1406,17 +1440,23 @@ class SubtitlePipeline:
                 sa.select(comments).where(comments.c.session_id == seg["session_id"]).order_by(comments.c.id.asc())
             ).all()
             overrides = {segment_id: preview_offset} if preview_offset is not None else None
-            clocks = self._clocks_for(connection, [seg["session_id"]], overrides).get(seg["session_id"], [])
+            shift_overrides = {segment_id: bool(preview_use_shifts)} if preview_use_shifts is not None else None
+            clocks = self._clocks_for(connection, [seg["session_id"]], overrides, shift_overrides).get(seg["session_id"], [])
         try:
             started = datetime.fromisoformat(seg["started_at"])
         except ValueError:
             return None
+        saved_use_shifts = True if seg["timeline_shift_enabled"] is None else bool(seg["timeline_shift_enabled"])
+        effective_use_shifts = saved_use_shifts if preview_use_shifts is None else bool(preview_use_shifts)
+        shifts = parse_timeline_shifts(seg["timeline_shifts_json"])
+        active_shifts = shifts if effective_use_shifts else ()
         display_ms = round(self.settings["subtitles"]["comments"]["comment_srt_duration_seconds"] * 1000)
         placements = [item for item in place_comments(comment_rows, clocks, display_ms) if item.segment_id == segment_id]
         by_id = {row.id: row for row in comment_rows}
         timeline: list[dict] = []
         received_fallback = 0
         outside = 0
+        gap_excluded = 0
         for item in placements:
             row = by_id.get(item.comment_id)
             if row is None:
@@ -1425,13 +1465,21 @@ class SubtitlePipeline:
                 received_fallback += 1
             if not item.in_file:
                 outside += 1
-            absolute = None if item.start_ms is None else started + timedelta(milliseconds=item.start_ms)
+            if item.in_gap:
+                gap_excluded += 1
+            if item.in_gap:
+                absolute_iso = row.posted_at or row.received_at
+            elif item.start_ms is None:
+                absolute_iso = None
+            else:
+                absolute_iso = (started + timedelta(milliseconds=media_to_wall_offset(item.start_ms, active_shifts))).isoformat()
             timeline.append({
                 "kind": "comment",
                 "start_ms": item.start_ms,
                 "end_ms": item.end_ms,
-                "absolute_at": absolute.isoformat() if absolute else None,
+                "absolute_at": absolute_iso,
                 "in_file": item.in_file,
+                "in_gap": item.in_gap,
                 "used_received": item.used_received,
                 "posted_at": row.posted_at,
                 "received_at": row.received_at,
@@ -1462,13 +1510,14 @@ class SubtitlePipeline:
             except (OSError, ValueError):
                 speech_reason = "unavailable"
         for cue in speech_cues:
-            absolute = started + timedelta(milliseconds=int(cue["start_ms"]))
+            absolute = started + timedelta(milliseconds=media_to_wall_offset(int(cue["start_ms"]), active_shifts))
             timeline.append({
                 "kind": "speech",
                 "start_ms": cue["start_ms"],
                 "end_ms": cue["end_ms"],
                 "absolute_at": absolute.isoformat(),
                 "in_file": True,
+                "in_gap": False,
                 "used_received": False,
                 "posted_at": None,
                 "received_at": None,
@@ -1511,8 +1560,15 @@ class SubtitlePipeline:
             "speech_reason": speech_reason,
             "received_fallback": received_fallback,
             "outside": outside,
+            "gap_excluded": gap_excluded,
             "saved_offset": saved_offset,
             "preview_offset": saved_offset if preview_offset is None else preview_offset,
+            "timeline_shifts": [
+                {"media_ms": item.media_ms, "wall_gap_ms": item.wall_gap_ms, "kind": item.kind}
+                for item in shifts
+            ],
+            "saved_use_shifts": saved_use_shifts,
+            "preview_use_shifts": effective_use_shifts,
             "write_delta_label": format_write_delta(delta),
             "display_ms": display_ms,
             "in_file_comments": sum(1 for item in placements if item.in_file),

@@ -1,12 +1,13 @@
 {% set seg = segment %}
-<span hidden data-saved-offset="{{ saved_offset }}" data-segment-id="{{ segment_id }}" data-can-save="{{ '1' if can_save else '0' }}"></span>
+<span hidden data-saved-offset="{{ saved_offset }}" data-saved-use-shifts="{{ '1' if saved_use_shifts else '0' }}" data-segment-id="{{ segment_id }}" data-can-save="{{ '1' if can_save else '0' }}"></span>
 <div class="measures" aria-label="この区間の字幕">
   <div class="measure"><span class="measure-label">コメントSRT</span><span class="measure-value">{{ seg.srt_state|srt }} · {{ in_file_comments|num }} 件</span></div>
   <div class="measure"><span class="measure-label">音声SRT</span><span class="measure-value">{{ seg.speech_state|sp }}{% if seg.speech_cue_count is not none %} · {{ seg.speech_cue_count|num }} cue{% endif %}</span></div>
   <div class="measure"><span class="measure-label">統合ASS</span><span class="measure-value">{{ seg.ass_state|ass }}{% if seg.ass_omitted_comments %} · 省略 {{ seg.ass_omitted_comments|num }} 件{% endif %}</span></div>
 </div>
-<p class="sub">{{ {"first_write_observed": "書込み開始基準", "first_write_plus_preroll_trim": "配信前映像を除いた時刻基準"}.get(seg.sync_method, "時刻基準は未確認") }}。保存済みの補正は {{ saved_offset|num }} ms。ファイル外 {{ outside|num }} 件。受信時刻 {{ received_fallback|num }} 件（区間内）。</p>
-{% if write_delta_label %}<p class="sub">{{ write_delta_label }}。この差は補正へ自動では入れません。</p>{% endif %}
+<p class="sub">{{ {"first_write_observed": "書込み開始基準", "first_write_plus_preroll_trim": "配信前映像を除いた時刻基準"}.get(seg.sync_method, "時刻基準は未確認") }}。保存済みの補正は {{ saved_offset|num }} ms。ファイル外 {{ outside|num }} 件{% if gap_excluded %}（うち欠落区間 {{ gap_excluded|num }} 件）{% endif %}。受信時刻 {{ received_fallback|num }} 件（区間内）。</p>
+{% if timeline_shifts %}<p class="sub">ファイル内区分補正（{{ "適用中" if saved_use_shifts else "無効" }}）：{% for item in timeline_shifts %}{% if not loop.first %} / {% endif %}<span class="num">{{ item.media_ms|cue }}</span> に <span class="num">{{ "%.1f"|format(item.wall_gap_ms / 1000) }}秒</span>（{{ "PTS圧縮" if item.kind == "pts_compressed" else "PTSリセット＋書込時刻" }}）{% endfor %}。</p>{% endif %}
+{% if write_delta_label %}<p class="sub">{{ write_delta_label }}。全体の書込差そのものは補正へ自動では入れません。</p>{% endif %}
 {% if seg.platform == "twitcasting" %}<p class="sub">ツイキャスの投稿時刻は秒単位です。</p>{% endif %}
 {% if seg.speech_state in ("running", "blocked", "failed") %}
 <p class="sub">{{ seg.speech_model or "—" }} / {{ seg.speech_device|show or "—" }}{% if seg.speech_language %} · 言語 {{ seg.speech_language }}{% endif %}</p>

@@ -41,6 +41,15 @@
           <button type="button" class="btn btn-sm btn-primary" data-regen-comment="{{ segment_id }}"{{ ' disabled' if not can_save }}>保存して再生成</button>
         </div>
       </div>
+      {% if timeline_shifts %}
+      <div class="sync-row">
+        <label class="toggle">
+          <input type="checkbox" id="sync-shifts-{{ segment_id }}" data-use-timeline-shifts="{{ segment_id }}" data-base-shifts="{{ '1' if saved_use_shifts else '0' }}"{{ ' checked' if preview_use_shifts }}>
+          <span class="track" aria-hidden="true"></span>
+          <span>途中欠落の区分補正を適用する（{{ timeline_shifts|length }} 件のPTS不連続）</span>
+        </label>
+      </div>
+      {% endif %}
       <p class="sub" id="sync-help-{{ segment_id }}">正の値でコメントを遅らせ、負の値で早めます。音声の時刻は変わりません。プレビューはファイルを変更しません。</p>
       <div class="field-error" data-action-notice="sync:{{ segment_id }}" role="status" hidden></div>
     </form>
@@ -54,11 +63,12 @@
       </select></div>
     <div class="field grow"><label for="cue-q">本文</label><input class="input" id="cue-q" name="q" type="search" value="{{ q }}"></div>
     <input type="hidden" name="page_size" value="{{ size }}">
-    {% if previewing %}<input type="hidden" name="sync_offset_ms" value="{{ preview_offset }}">{% endif %}
+    {% if previewing_offset %}<input type="hidden" name="sync_offset_ms" value="{{ preview_offset }}">{% endif %}
+    {% if previewing_shifts %}<input type="hidden" name="use_timeline_shifts" value="{{ '1' if preview_use_shifts else '0' }}">{% endif %}
     <button type="submit" class="btn">絞り込む</button>
     {% if q or kind != 'all' %}<a class="btn" href="/subtitles/{{ segment_id }}">解除</a>{% endif %}
   </form>
-  <div data-region="subtitle-cues" data-src="/partials/subtitles/{{ segment_id }}?{{ qs({'q': q, 'kind': kind, 'page': page, 'page_size': size, 'sync_offset_ms': preview_offset if previewing else ''}) }}" data-on="speech history comments">{% include "_subtitle_cues.html" %}</div>
+  <div data-region="subtitle-cues" data-src="/partials/subtitles/{{ segment_id }}?{{ qs({'q': q, 'kind': kind, 'page': page, 'page_size': size, 'sync_offset_ms': preview_offset if previewing_offset else '', 'use_timeline_shifts': ('1' if preview_use_shifts else '0') if previewing_shifts else ''}) }}" data-on="speech history comments">{% include "_subtitle_cues.html" %}</div>
   <audio data-speech-player preload="none" hidden></audio>
 </div>
 {% endblock %}

@@ -706,27 +706,57 @@
     if (field?.hasAttribute("data-base")) return Number(field.dataset.base);
     return Number(field?.defaultValue || 0);
   }
+  function shiftToggle(id) {
+    return document.querySelector(`[data-use-timeline-shifts="${CSS.escape(id)}"]`);
+  }
+  function shiftBase(toggle) {
+    return toggle?.dataset.baseShifts === "1";
+  }
+  function updateSyncDraft(id) {
+    const field = document.querySelector(`[data-sync-offset="${CSS.escape(id)}"]`);
+    if (!field) return;
+    const toggle = shiftToggle(id);
+    const base = offsetBase(field);
+    const baseShifts = toggle ? shiftBase(toggle) : null;
+    const prev = syncDrafts.get(id);
+    const offsetChanged = field.value !== String(base);
+    const shiftChanged = toggle ? toggle.checked !== baseShifts : false;
+    if (!offsetChanged && !shiftChanged) syncDrafts.delete(id);
+    else syncDrafts.set(id, {
+      value: field.value,
+      base: prev?.base ?? base,
+      useShifts: toggle ? toggle.checked : null,
+      baseShifts: prev?.baseShifts ?? baseShifts,
+    });
+  }
   function restoreSyncDrafts(scope) {
     const fields = $$("[data-sync-offset]", scope);
     const ids = new Set(fields.map((field) => field.dataset.syncOffset));
     for (const id of syncDrafts.keys()) if (!ids.has(id)) syncDrafts.delete(id);
     for (const field of fields) {
-      const draft = syncDrafts.get(field.dataset.syncOffset);
+      const id = field.dataset.syncOffset;
+      const draft = syncDrafts.get(id);
       if (!draft) continue;
       field.value = draft.value;
+      const toggle = shiftToggle(id);
+      if (toggle && typeof draft.useShifts === "boolean") toggle.checked = draft.useShifts;
       const base = offsetBase(field);
-      if (base !== draft.base) {
-        actionNotices.set(`sync:${field.dataset.syncOffset}`, `保存値が ${base} ms に更新されました。`);
+      const baseShifts = toggle ? shiftBase(toggle) : null;
+      if (base !== draft.base || (toggle && baseShifts !== draft.baseShifts)) {
+        const shiftNote = toggle ? `（区分補正：${baseShifts ? "有効" : "無効"}）` : "";
+        actionNotices.set(`sync:${id}`, `保存値が ${base} ms${shiftNote} に更新されました。`);
       }
     }
   }
   document.addEventListener("input", (event) => {
     const field = event.target.closest("[data-sync-offset]");
     if (!field) return;
-    const id = field.dataset.syncOffset;
-    const base = offsetBase(field);
-    if (field.value === String(base)) syncDrafts.delete(id);
-    else syncDrafts.set(id, { value: field.value, base: syncDrafts.get(id)?.base ?? base });
+    updateSyncDraft(field.dataset.syncOffset);
+  });
+  document.addEventListener("change", (event) => {
+    const toggle = event.target.closest("[data-use-timeline-shifts]");
+    if (!toggle) return;
+    updateSyncDraft(toggle.dataset.useTimelineShifts);
   });
   function readOffset(field) {
     const raw = field ? field.value.trim() : "0";
@@ -744,35 +774,57 @@
     const id = marker.dataset.segmentId;
     const saved = Number(marker.dataset.savedOffset);
     if (!id || !Number.isSafeInteger(saved)) return;
+    const savedShifts = marker.dataset.savedUseShifts === "1";
     const field = document.querySelector(`[data-sync-offset="${CSS.escape(id)}"]`);
+    const toggle = shiftToggle(id);
     const save = document.querySelector(`[data-regen-comment="${CSS.escape(id)}"]`);
     if (save && !save.hasAttribute("data-action-running")) save.disabled = marker.dataset.canSave !== "1";
     if (!field) return;
     const previous = offsetBase(field);
+    const previousShifts = toggle ? shiftBase(toggle) : null;
     const draft = syncDrafts.get(id);
     field.dataset.base = String(saved);
-    if (!draft && field.value === String(previous)) {
+    if (toggle) toggle.dataset.baseShifts = savedShifts ? "1" : "0";
+    const unchanged = field.value === String(previous) && (!toggle || toggle.checked === previousShifts);
+    if (!draft && unchanged) {
       field.value = String(saved);
       field.defaultValue = String(saved);
-    } else if (draft && draft.base !== saved) {
-      actionNotice(`sync:${id}`, `保存値が ${saved} ms に更新されました。`);
+      if (toggle) {
+        toggle.checked = savedShifts;
+        toggle.defaultChecked = savedShifts;
+      }
+    } else if (draft && (draft.base !== saved || (toggle && draft.baseShifts !== savedShifts))) {
+      const shiftNote = toggle ? `（区分補正：${savedShifts ? "有効" : "無効"}）` : "";
+      actionNotice(`sync:${id}`, `保存値が ${saved} ms${shiftNote} に更新されました。`);
     }
   }
-  function setPreviewOffsetField(id, offset, saved) {
+  function setPreviewOffsetField(id, offset, saved, useShifts = null, savedShifts = null) {
     const form = document.querySelector("form[aria-label='字幕ビューワーの絞り込み']");
     if (!form) return;
     let hidden = form.querySelector("input[name='sync_offset_ms']");
     if (String(offset) === String(saved)) {
       hidden?.remove();
-      return;
+    } else {
+      if (!hidden) {
+        hidden = document.createElement("input");
+        hidden.type = "hidden";
+        hidden.name = "sync_offset_ms";
+        form.appendChild(hidden);
+      }
+      hidden.value = String(offset);
     }
-    if (!hidden) {
-      hidden = document.createElement("input");
-      hidden.type = "hidden";
-      hidden.name = "sync_offset_ms";
-      form.appendChild(hidden);
+    let shiftHidden = form.querySelector("input[name='use_timeline_shifts']");
+    if (typeof useShifts !== "boolean" || useShifts === savedShifts) {
+      shiftHidden?.remove();
+    } else {
+      if (!shiftHidden) {
+        shiftHidden = document.createElement("input");
+        shiftHidden.type = "hidden";
+        shiftHidden.name = "use_timeline_shifts";
+        form.appendChild(shiftHidden);
+      }
+      shiftHidden.value = useShifts ? "1" : "0";
     }
-    hidden.value = String(offset);
   }
 
   // ---------- ダイアログ ----------
@@ -1537,6 +1589,7 @@
     if (preview) {
       const id = preview.dataset.previewOffset;
       const field = document.querySelector(`[data-sync-offset="${id}"]`);
+      const toggle = shiftToggle(id);
       const offset = readOffset(field);
       if (offset === null) {
         toast("時刻補正は -600000〜600000 の整数ミリ秒で指定してください", true);
@@ -1544,8 +1597,14 @@
       }
       const region = document.querySelector("[data-region='subtitle-cues']");
       if (!region) return;
+      const saved = offsetBase(field);
+      const savedShifts = toggle ? shiftBase(toggle) : null;
+      const useShifts = toggle ? toggle.checked : null;
       const url = new URL(region.dataset.src, location.origin);
-      url.searchParams.set("sync_offset_ms", String(offset));
+      if (offset === saved) url.searchParams.delete("sync_offset_ms");
+      else url.searchParams.set("sync_offset_ms", String(offset));
+      if (toggle && useShifts !== savedShifts) url.searchParams.set("use_timeline_shifts", useShifts ? "1" : "0");
+      else url.searchParams.delete("use_timeline_shifts");
       url.searchParams.set("page", "1");
       const next = `${url.pathname}${url.search}`;
       preview.disabled = true;
@@ -1558,7 +1617,7 @@
           region.dataset.src = next;
           delete region.dataset.moreLast;
           watchMore(region);
-          setPreviewOffsetField(id, offset, offsetBase(field));
+          setPreviewOffsetField(id, offset, saved, useShifts, savedShifts);
         }
       } catch {
         toast("補正のプレビューを表示できませんでした", true);
@@ -1569,30 +1628,46 @@
     }
     const regenCmt = event.target.closest("[data-regen-comment]");
     if (regenCmt) {
-      const field = document.querySelector(`[data-sync-offset="${regenCmt.dataset.regenComment}"]`);
+      const id = regenCmt.dataset.regenComment;
+      const field = document.querySelector(`[data-sync-offset="${id}"]`);
+      const toggle = shiftToggle(id);
       const offset = readOffset(field);
       if (offset === null) {
         toast("時刻補正は -600000〜600000 の整数ミリ秒で指定してください", true);
         return;
       }
-      const id = regenCmt.dataset.regenComment;
       const saved = offsetBase(field);
+      const savedShifts = toggle ? shiftBase(toggle) : null;
+      const useShifts = toggle ? toggle.checked : null;
       const draft = syncDrafts.get(id);
-      if (draft && draft.base !== saved) {
+      const offsetConflict = Boolean(draft && draft.base !== saved);
+      const shiftConflict = Boolean(draft && toggle && draft.baseShifts !== savedShifts);
+      if (offsetConflict || shiftConflict) {
         draft.base = saved;
-        actionNotice(`sync:${id}`, `現在の保存値は ${saved} ms です。${offset} ms で再生成する場合はもう一度押してください。`);
+        if (toggle) draft.baseShifts = savedShifts;
+        const shiftNote = toggle ? `（区分補正：${savedShifts ? "有効" : "無効"}）` : "";
+        actionNotice(`sync:${id}`, `現在の保存値は ${saved} ms${shiftNote} です。現在の入力で再生成する場合はもう一度押してください。`);
         return;
       }
       regenCmt.disabled = true;
       regenCmt.dataset.actionRunning = "";
       try {
-        const result = await api("POST", `/api/v1/segments/${id}/comment-srt`, {
+        const payload = {
           sync_offset_ms: offset, expected_sync_offset_ms: draft?.base ?? saved,
-        });
+        };
+        if (toggle) {
+          payload.use_timeline_shifts = useShifts;
+          payload.expected_use_timeline_shifts = draft?.baseShifts ?? savedShifts;
+        }
+        const result = await api("POST", `/api/v1/segments/${id}/comment-srt`, payload);
         if (result.ok && ["valid", "none"].includes(result.json?.srt_state)) {
           if (field) {
             field.dataset.base = String(offset);
             field.defaultValue = String(offset);
+          }
+          if (toggle) {
+            toggle.dataset.baseShifts = useShifts ? "1" : "0";
+            toggle.defaultChecked = Boolean(useShifts);
           }
           syncDrafts.delete(id);
           actionNotice(`sync:${id}`, "");
@@ -1600,10 +1675,11 @@
           if (region) {
             const url = new URL(region.dataset.src, location.origin);
             url.searchParams.delete("sync_offset_ms");
+            url.searchParams.delete("use_timeline_shifts");
             region.dataset.src = `${url.pathname}${url.search}`;
             delete region.dataset.moreLast;
           }
-          setPreviewOffsetField(id, offset, offset);
+          setPreviewOffsetField(id, offset, offset, useShifts, useShifts);
         } else actionNotice(`sync:${id}`, result.ok ? "コメントSRTを確定できませんでした。" : errorText(result));
         const excluded = result.json?.excluded;
         const received = result.json?.received_fallback;
