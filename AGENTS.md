@@ -39,7 +39,7 @@
 
 初期実装は `prompts/implement.md`。Goal直接実行を標準とし、[任意Plan](prompts/README.md#hybrid-plan-usage) を選べる。[Planは計画・Goalは実行](prompts/README.md#plan-purpose) とし、Planは必要最小限の読取で計画提示までに限定する。Plan中は読取専用（製品・記録・Git・実行環境を変更しない）が、[開発用ネットワーク調査](#development-operations) は許可する。承認済み判断は実装時に再利用し、計画だけを完成とせず許可も拡張しない。Spec Kitは初期完成後に利用者希望時のみ。初期化・Skill・Feature生成を行わず、既存成果物を保護する。外部・利用者判断待ちは依存部分だけ保留し、[後続への移行](docs/verification.md#milestone-progression) に従い独立作業を続ける。
 
-進捗は初回生成の `tasks.md` とM1〜M7のみ。P1〜P8は手順検索ID。採用UIは `ui/design.md`。記録は [最小テンプレート](prompts/README.md#tasks-template)、[担当依存](docs/verification.md#handoff-dependencies) と [M5/M6境界](docs/verification.md#m5-m6-boundary) に従う。[限定Goalの終了](docs/verification.md#session-completion) と製品完成を区別し、計画・TODO・仮実装・未検証を成功としない。個別の機能・技術・検証条件は担当正本に従う。
+進捗軸はM1〜M7のみ。P1〜P8は手順検索ID。採用UIは `ui/design.md`。作業・検証・許可・残件は担当正本に残し、ルートの作業記録ファイルは作らない。置き方は [作業記録](prompts/README.md#task-record)、[担当依存](docs/verification.md#handoff-dependencies) と [M5/M6境界](docs/verification.md#m5-m6-boundary) に従う。[限定Goalの終了](docs/verification.md#session-completion) と製品完成を区別し、計画・TODO・仮実装・未検証を成功としない。個別の機能・技術・検証条件は担当正本に従う。
 
 各実装Goalの軽量自己レビュー・交代時の接続確認とM7後の [独立横断レビュー](docs/verification.md#independent-review) は必須。M7は統合・不足検証・成果物整備に集中し、独立静的レビューの重複実施は不要。新規読取専用セッションで [review.md](prompts/review.md) を実行する（Goal直接実行が標準、任意の事前Plan→読取専用Goalも可）。必須指摘は包括修正Goal（限定指定可）、実質修正後は独立再レビューする。完成後の変更は影響で判定。ツール・モデルは自由。
 
@@ -88,7 +88,7 @@ Plan・独立レビュー・調査／評価用の読取専用Goalは読取専用
 ## 7. コミットメッセージ
 
 - 作業前にブランチ・HEAD・差分を確認し既存変更を保護。現在ブランチの通常編集は開発指示の範囲。無断のブランチ作成・切替・commit・push・merge・破壊的Git操作は禁止（フックも同様）。push・ブランチ切替・履歴改変は別途明示許可が必要。
-- commitは明示許可時のみ、主要機能完成・安全な中断点で行う。開始時に指定範囲・停止点のローカルcommit許可を取得済みなら、範囲・条件が有効な限り終了時の再承認は不要。許可範囲をtasks.mdに記録し、今回作業だけを `git add -- <paths>` で限定する。他者変更・秘密・既存ステージを混入させない。分離不能ならcommitしない。通常チェックポイントは任意。再開は [状況別の確認範囲](prompts/README.md#resume-levels) に従い、詳細復元・交代時は [段階的差分確認](prompts/README.md#resume-diff-stages) を適用する。
+- commitは明示許可時のみ、主要機能完成・安全な中断点で行う。開始時に指定範囲・停止点のローカルcommit許可を取得済みなら、範囲・条件が有効な限り終了時の再承認は不要。許可範囲を担当正本に記録し、今回作業だけを `git add -- <paths>` で限定する。他者変更・秘密・既存ステージを混入させない。分離不能ならcommitしない。通常チェックポイントは任意。再開は [状況別の確認範囲](prompts/README.md#resume-levels) に従い、詳細復元・交代時は [段階的差分確認](prompts/README.md#resume-diff-stages) を適用する。
 - 計画的な実装担当のツール／モデル交代は限定Goalの停止点・明示commit許可・安全停止・ローカルcommit・再開プロンプト・旧担当編集停止が必須。[引継ぎ手順](prompts/README.md#g-4-4) に従い、commit不能／未許可なら引継ぎ未完。強制中断は [復旧Goal](prompts/README.md#handoff-recovery) を先に適用する。各Plan・Goalのツール・モデルは利用者が独立に選択し固定しない。[計画判断の引継ぎ](prompts/README.md#plan-handoff) は既存commit＋再開契約に従い、読取専用Planだけで変更がなければ既存確定commitを基準とする。空commit・Plan専用文書は不要。読取専用Goalの交代も [読取専用再開](prompts/README.md#review-resume) に従い既存対象版と会話報告を引き継ぎ、空commitは不要。選択したツールは同一ローカル作業ツリー・単一書込担当を維持し、[限定Goalの停止点](prompts/README.md#hybrid-four-tools) を越えない。
 - 件名は `type(scope): summary`、72文字以内、英語の動詞原形で開始。空行後の本文は日本語で目的・変更要点・検証・未検証事項・該当Feature（ある場合）を記載。
 
