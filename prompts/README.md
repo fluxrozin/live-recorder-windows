@@ -1,6 +1,6 @@
 # LiveRecorder — エージェント操作ガイド
 
-利用者がコピーして入力するプロンプトの唯一の正本。実装指示は [implement.md](implement.md)／[redesign-ui.md](redesign-ui.md)、独立レビュー指示は [review.md](review.md)、個人利用の実用レビューは [practical-review.md](practical-review.md)、共通規則は [AGENTS.md](../AGENTS.md)、製品契約・検証は [仕様索引](../docs/spec-index.md) から参照する。エージェントの常時読込は不要。UI変更では画面・情報設計（[ui-spec.md](../docs/ui-spec.md)）、共通デザイン（[design-system.md](../docs/design-system.md)）、Web技術（[web-spec.md](../docs/web-spec.md)）の担当節だけを参照する。利用者が入力するプロンプトは本書、実装・レビューの詳細指示は implement.md／redesign-ui.md／review.md を正とし、仕様書を実行プロンプトとして全文投入する必要はない。
+利用者がコピーして入力するプロンプトの案内。実装指示は [implement.md](implement.md)／[redesign-ui.md](redesign-ui.md)、独立レビュー指示は [review.md](review.md)、個人利用の実用レビューは [practical-review.md](practical-review.md)、共通規則は [AGENTS.md](../AGENTS.md)、製品契約・検証は [仕様索引](../docs/spec-index.md) から参照する。エージェントの常時読込は不要。UI変更では画面・情報設計（[ui-spec.md](../docs/ui-spec.md)）、共通デザイン（[design-system.md](../docs/design-system.md)）、Web技術（[web-spec.md](../docs/web-spec.md)）の担当節だけを参照する。利用者が入力するプロンプトは本書、実装・レビューの詳細指示は implement.md／redesign-ui.md／review.md を正とし、仕様書を実行プロンプトとして全文投入する必要はない。
 
 - [標準Goal](#g-2)・[限定Goal](#scoped-goal)・[任意Plan](#g-1-3)・[Plan承認後の移行](#plan-to-goal)・[限定再Plan](#limited-replan)・[試験許可](#g-2-1)・[利用者操作要求](#user-action-request-prompt)・[Web操作後の再開](#user-action-resume-prompt)・[試験取消し](#test-grant-stop-prompt)
 - [UI選択](#g-3)・[再開](#g-4-2)・[停滞時](#g-4-3)・[チェックポイント／引継ぎ](#g-4-4)
@@ -1390,12 +1390,6 @@ AGENTS.md、prompts/review.md §7、docs/verification.mdの独立横断レビュ
 
 ## 11. 個人利用の実用レビュー（任意）
 
-完成判定には使わない。仕様の網羅やWCAGの全件確認が目的のときは第10節を使う。本書は、一人の利用者が日常で困るか、録画を失うか、秘密が漏れるか、一人で復旧できるかを見る任意レビューである。詳細な見方、禁止事項、結果ファイルの構成は [practical-review.md](practical-review.md) を正とする。
+ローカルの作業ツリーまたはGitHub上の指定版を、マニュアル・仕様・実装に基づいて静的に調べる。指摘は録画の取りこぼしやデータ消失、秘密の扱い、一人での復旧など、個人利用での影響を優先する。コピー用プロンプト、対象の指定方法、結果ファイルの構成は [practical-review.md](practical-review.md) を参照する。
 
-レビュー担当は製品コード・設定・担当正本（UIは ui/design.md）・仕様・Gitを変更しない。書いてよいのは `reviews/practical-review-YYYY-MM-DD.md` だけである。このファイルは完成判定の記録ではなく、第10.7節の「レビュー専用報告ファイルは不要」の例外でもない。独立レビューの結果をこのファイルへ転記しない。
-
-> **【要置換】コピー・送信前に必ず確認：** 置換箇所はない。第10節の独立レビューや修正Goalと同時に送らない。
-
-```text
-prompts/practical-review.md に従い、LiveRecorderを個人用アプリとしてレビューしてください。厳密な仕様適合より、日常利用で困ること・データを失うこと・秘密が漏れること・一人で復旧できるかを優先してください。prompts/review.md の独立レビューや完成判定の代わりにせず、担当正本（UIは ui/design.md）・仕様・製品コード・設定・Gitは変更しないでください。実配信・署名・秘密の実値取得・HKCUの変更・製品の起動停止はしないでください。結果は reviews/practical-review-YYYY-MM-DD.md に日本語で最後まで書き、会話では結論・ファイルパス・使う前に直す項目だけを短く報告してください。ファイルを書かずに終了しないでください。
-```
+結果は原則 `reviews/practical-review-YYYY-MM-DD.md` に保存する。完成判定の独立レビューには第10節を使う。
