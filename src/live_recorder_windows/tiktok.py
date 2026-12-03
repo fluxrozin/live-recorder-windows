@@ -200,7 +200,7 @@ def probe_room(
     http: httpx.Client, budget: Budget, account: str, settings: dict, *, expires: float,
     stop: threading.Event | None = None,
 ) -> TikTokProbe:
-    # 定期監視レートは MonitorScheduler._loop 側で tiktok_monitor_rate（既定5回/分）に従い、
+    # 定期監視レートは MonitorScheduler._loop 側で tiktok_monitor_rate（既定8回/分）に従い、
     # 共有枠はサービス上限（MONITOR_MAX_PER_MIN=10回/分）で管理して手動確認・インスタント録画の余裕を確保する。
     budget.reserve(MONITOR_SCOPE, maximum=MONITOR_MAX_PER_MIN, seconds=60.0, expires=expires)
     min_gap = float(settings.get("monitoring", {}).get("tiktok_min_gap_seconds", 3.0))

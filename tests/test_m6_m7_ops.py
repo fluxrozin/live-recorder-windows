@@ -61,7 +61,7 @@ def test_distribution_config_98_keys_and_safe_defaults():
     assert "existing_recording_roots" not in dist["paths"]
     assert "existing_roots_confirmed" not in dist["paths"]
     assert dist["storage"]["auto_delete_enabled"] is False
-    assert dist["monitoring"]["tiktok_monitor_rate"] == 5
+    assert dist["monitoring"]["tiktok_monitor_rate"] == 8
     assert dist["monitoring"]["tiktok_min_gap_seconds"] == 3.0
     assert dist["monitoring"]["tiktok_per_streamer_interval_seconds"] == 8
     assert dist["monitoring"]["twitcasting_monitor_rate"] == 45

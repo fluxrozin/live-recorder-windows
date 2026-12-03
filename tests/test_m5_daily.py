@@ -398,7 +398,7 @@ def test_system_monitor_quota_display(tmp_path):
         api = client.get("/api/v1/system")
         assert api.status_code == 200
         mon = api.json()["monitor"]
-        assert mon["tiktok"]["configured_rate"] == 5.0
+        assert mon["tiktok"]["configured_rate"] == 8.0
         assert mon["tiktok"]["min_gap_seconds"] == 3.0
         assert mon["tiktok"]["per_streamer_interval_seconds"] == 8
         assert mon["twitcasting"]["configured_rate"] == 45.0
@@ -410,12 +410,12 @@ def test_system_monitor_quota_display(tmp_path):
             assert r.status_code == 200
             assert '<span class="mon-service">TikTok</span>' in r.text
             assert '<span class="mon-service">ツイキャス</span>' in r.text
-            assert "持続 5 回/分 · バースト 3 秒 · 同一配信者 8 秒" in r.text
+            assert "持続 8 回/分 · バースト 3 秒 · 同一配信者 8 秒" in r.text
             assert "持続 45 回/分 · バースト 1 秒 · 同一配信者 3 秒" in r.text
             assert "TikTok（持続" not in r.text
             tiktok_at = r.text.index('<span class="mon-service">TikTok</span>')
             twitcasting_at = r.text.index('<span class="mon-service">ツイキャス</span>')
-            assert tiktok_at < r.text.index("持続 5 回/分 · バースト 3 秒 · 同一配信者 8 秒") < twitcasting_at
+            assert tiktok_at < r.text.index("持続 8 回/分 · バースト 3 秒 · 同一配信者 8 秒") < twitcasting_at
             held = 'aria-label="外部接続：保留中"'
             assert r.text.rfind(held, 0, tiktok_at) != -1
             assert tiktok_at < r.text.find(held, tiktok_at) < twitcasting_at
@@ -463,7 +463,7 @@ def test_system_monitor_quota_display(tmp_path):
         create_streamer(engine, platform="twitcasting", identifier="span_tc")
         assert 'href="/streamers"' not in client.get("/partials/dashboard/sessions").text
         opened = client.get("/partials/dashboard/side").text
-        assert "<summary>TikTok 12.1秒（1人）</summary>" in opened
+        assert "<summary>TikTok 8秒（1人）</summary>" in opened
         assert ">ツイキャス</span> <span>3秒（1人）</span>" in opened
     finally:
         engine.dispose()
