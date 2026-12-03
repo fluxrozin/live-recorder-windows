@@ -179,7 +179,19 @@ meter.meter-over::-moz-meter-bar { background: var(--lr-warn); }
 .logs-panel .table-wrap,
 .logs-panel .empty,
 .logs-panel .pager { order: 3; }
-.pager { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; padding: 10px 18px; border-top: 1px solid var(--lr-border); }
+.pager { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: space-between; padding: 10px 18px; border-top: 1px solid var(--lr-border); }
+.pager-range { font-variant-numeric: tabular-nums; }
+.pager-pages, .pager-tools, .pager-form { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.pager-tools { gap: 12px; }
+.pager-form label { font-size: var(--lr-fs-aux); color: var(--lr-text-sub); }
+.pager-num { font-variant-numeric: tabular-nums; }
+.pager-num.is-current { background: var(--lr-accent); border-color: var(--lr-accent); color: var(--lr-on-accent); font-weight: 700; cursor: default; }
+.pager-gap { padding: 0 2px; color: var(--lr-text-disabled); }
+.input-page { width: 80px; min-height: var(--lr-control-h-sm); padding: 2px 8px; text-align: right; font-variant-numeric: tabular-nums; }
+.select-sm { min-height: var(--lr-control-h-sm); padding: 2px 8px; }
+@media (max-width: 760px) {
+  .pager-num:not(.is-current), .pager-gap { display: none; }
+}
 
 /* ---------- ダイアログ・通知 ---------- */
 dialog { border: 1px solid var(--lr-border-strong); border-radius: var(--lr-r-dialog); padding: 0; width: min(520px, calc(100vw - 32px)); color: var(--lr-text); box-shadow: var(--lr-shadow-float); }

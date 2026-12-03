@@ -264,6 +264,7 @@
   }
   function busy(el) {
     if ([...pointerRegions.values()].includes(el) || $("[data-action-running]", el)) return true;
+    if (moreLoading.has(el)) return true;
     if ($$("dialog[open]").some((dialog) => el.contains(dialogOpeners.get(dialog) || dialog))) return true;
     if (el.dataset.region === "models" && modelActions.size) return true;
     if (el.dataset.region === "streamers" && updatingStreamers.size) return true;
@@ -286,9 +287,11 @@
     state.dirty.delete(name);
     state.inflight = el;
     const generation = state.generation;
-    const url = el.dataset.src;
+    // 続きを読み足した一覧は最後に読んだページだけを再取得し、末尾へ合流する。
+    const appendOnly = Boolean(el.dataset.moreLast);
+    const url = el.dataset.moreLast || el.dataset.src;
     const canApply = () => state.generation === generation && !document.hidden
-      && regionEl(name) === el && el.dataset.src === url && !busy(el);
+      && regionEl(name) === el && (el.dataset.moreLast || el.dataset.src) === url && !busy(el);
     try {
       const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(TIMEOUT) });
       const jsonRegion = name === "shell" || name === "models" || name === "settings-version" || name === "live-metrics";
@@ -309,6 +312,8 @@
         el.textContent = content.revision === settings.dataset.revision ? "" : "別の操作で保存値が更新されました。入力は保持されています";
       } else if (name === "live-metrics") {
         applyLiveMetrics(content);
+      } else if (appendOnly) {
+        mergeMore(el, content);
       } else {
         const scroll = new Map($$("[data-preserve-scroll]", el).map((node) => [node.dataset.preserveScroll, node.scrollLeft]));
         const details = "details[data-log-entry], details[data-view-id]";
@@ -324,6 +329,8 @@
         if (heldFocus) restoreFocus(el, heldFocus);
         if (name === "subtitles") syncSpeechRetry(el);
         if (name === "subtitle-status") applyViewerSavedOffset(el);
+        for (const more of $$("[data-more]", el)) moreStatus(el, more);
+        watchMore(el);
         tick();
       }
       state.failures = 0;
@@ -381,6 +388,102 @@
     else if (!state.connected && state.es.readyState === EventSource.OPEN) state.connected = true;
     markAll();
   });
+
+  // ---------- 時系列一覧の続き読込（コメント原文・横断検索・字幕ビューワー） ----------
+  // 末尾到達またはボタンで次ページの部分HTMLを取得し、同じキーの行を除いて追記する。
+  // 追記後の自動更新は最後に読んだページだけを再取得して末尾へ合流し、読んだ行を消さない。
+  // DOMの行数は MORE_LIMIT までとし、それ以降のボタンは通常のページ遷移として残す。
+  const MORE_LIMIT = 1000;
+  const moreLoading = new WeakSet();
+  const moreObserver = "IntersectionObserver" in window ? new IntersectionObserver((entries) => {
+    for (const entry of entries) if (entry.isIntersecting) loadMore(entry.target.closest("[data-region]"), false);
+  }, { rootMargin: "0px 0px 600px 0px" }) : null;
+  const fmt = (value) => Number(value).toLocaleString("en-US");
+  function watchMore(scope) {
+    if (!moreObserver) return;
+    for (const more of $$("[data-more][data-more-src]:not([data-more-capped])", scope)) moreObserver.observe(more);
+  }
+  function moreStatus(el, more, note = "") {
+    const count = $$("[data-more-rows] > tr", el).length;
+    const start = Number(more.dataset.start) || 1;
+    const text = `全 ${fmt(more.dataset.total)} 件 · ${start > 1 ? `${fmt(start)} 件目から ` : ""}${fmt(count)} 件を表示`;
+    replaceText($("[data-more-status]", more), note ? `${text}。${note}` : text);
+  }
+  function mergeMore(el, html) {
+    const more = $("[data-more]", el);
+    const tbody = $("[data-more-rows]", el);
+    if (!more || !tbody) return;
+    const template = document.createElement("template");
+    template.innerHTML = html;
+    const fetched = template.content;
+    const next = $("[data-more]", fetched);
+    const seen = new Set($$(":scope > tr[data-key]", tbody).map((row) => row.dataset.key));
+    for (const row of $$("[data-more-rows] > tr[data-key]", fetched)) {
+      if (seen.has(row.dataset.key)) continue;
+      seen.add(row.dataset.key);
+      tbody.append(row);
+    }
+    const head = $("[data-more-total]", fetched);
+    if (head) replaceText($("[data-more-total]", el), head.textContent);
+    const hadFocus = more.contains(document.activeElement);
+    moreObserver?.unobserve(more);
+    if (!next) {
+      delete more.dataset.moreSrc;
+      $("[data-more-load]", more)?.remove();
+      moreStatus(el, more, "表示後に内容が変わりました。先頭から表示し直すと最新の内容になります");
+      return;
+    }
+    more.dataset.total = next.dataset.total;
+    if (next.dataset.moreSrc) more.dataset.moreSrc = next.dataset.moreSrc;
+    else delete more.dataset.moreSrc;
+    $(".actions", more).replaceWith($(".actions", next));
+    const count = $$(":scope > tr", tbody).length;
+    if (more.dataset.moreSrc && count >= MORE_LIMIT) {
+      more.dataset.moreCapped = "true";
+      moreStatus(el, more, `表示は ${fmt(MORE_LIMIT)} 件までです。続きは次のページとして開きます`);
+    } else moreStatus(el, more);
+    if (hadFocus) ($("[data-more-load]", more) || $("a", more))?.focus({ preventScroll: true });
+    watchMore(el);
+  }
+  async function loadMore(el, explicit) {
+    const more = el && $("[data-more]", el);
+    const src = more?.dataset.moreSrc;
+    if (!src || moreLoading.has(el) || more.dataset.moreCapped) return;
+    if (!explicit && (document.hidden || more.dataset.moreFailed || busy(el))) return;
+    moreLoading.add(el);
+    more.setAttribute("aria-busy", "true");
+    const regionSrc = el.dataset.src;
+    try {
+      const response = await fetch(src, { cache: "no-store", signal: AbortSignal.timeout(TIMEOUT) });
+      if (!response.ok) throw new Error(String(response.status));
+      const html = await response.text();
+      if (regionEl(el.dataset.region) !== el || el.dataset.src !== regionSrc || !el.contains(more)) return;
+      el.dataset.moreLast = src;
+      delete more.dataset.moreFailed;
+      mergeMore(el, html);
+    } catch {
+      // 失敗後の自動再試行はしない。明示操作で再開する。
+      more.dataset.moreFailed = "true";
+      if (el.contains(more)) moreStatus(el, more, "続きを読み込めませんでした。「続きを読み込む」でもう一度試せます");
+    } finally {
+      moreLoading.delete(el);
+      more.removeAttribute("aria-busy");
+      // 監視をやり直すと、末尾がまだ見えている間は次の読込が続く。
+      if (el.contains(more)) { moreObserver?.unobserve(more); watchMore(el); }
+      schedule(0);
+    }
+  }
+  document.addEventListener("click", (event) => {
+    const link = event.target.closest("[data-more-load]");
+    if (!link || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    const more = link.closest("[data-more]");
+    const el = link.closest("[data-region]");
+    if (!el || more.dataset.moreCapped || !more.dataset.moreSrc) return;
+    event.preventDefault();
+    loadMore(el, true);
+  });
+  for (const more of $$("[data-more]")) moreStatus(more.closest("[data-region]") || document, more);
+  watchMore(document);
 
   // ---------- SSE ----------
   function connect() {

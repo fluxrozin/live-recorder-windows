@@ -54,7 +54,7 @@
     </li>
     {% endfor %}
   </ul>
-  {{ ui.pager("/subtitles", params, page, pages, total) }}
+  {{ ui.pager("/subtitles", params, page, pages, total, label="区間一覧の") }}
   {% elif page > pages %}
   <div class="empty"><h2>このページには録画区間がありません</h2><p><a href="/subtitles?{{ qs(params, page=pages) }}">最後のページを表示</a></p></div>
   {% elif platform or state or srt_state or ass_state or account or session_id %}
@@ -79,7 +79,7 @@
       </tr>{% endfor %}</tbody>
     </table>
   </div>
-  {{ ui.pager("/subtitles", params, collect_page, collect_pages, collect_total, "collect_page") }}
+  {{ ui.pager("/subtitles", params, collect_page, collect_pages, collect_total, "collect_page", "収集中の", false) }}
   {% else %}<div class="empty"><p>区間が未確定の収集中セッションはありません。</p></div>{% endif %}
 </section>
 <section class="panel panel-flush" aria-labelledby="bare-title">
@@ -97,7 +97,7 @@
       </tr>{% endfor %}</tbody>
     </table>
   </div>
-  {{ ui.pager("/subtitles", params, bare_page, bare_pages, bare_total, "bare_page") }}
+  {{ ui.pager("/subtitles", params, bare_page, bare_pages, bare_total, "bare_page", "動画なしの", false) }}
   {% else %}<div class="empty"><p>動画なしでコメントだけが残ったセッションはありません。</p></div>{% endif %}
 </section>
 </div>
