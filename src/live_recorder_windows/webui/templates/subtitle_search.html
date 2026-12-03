@@ -15,8 +15,18 @@
     <select class="select" id="ca-p" name="platform"><option value="">すべて</option><option value="tiktok"{{ ' selected' if platform == 'tiktok' }}>TikTok</option><option value="twitcasting"{{ ' selected' if platform == 'twitcasting' }}>ツイキャス</option>{% if dedicated %}<option value="fixture"{{ ' selected' if platform == 'fixture' }}>ローカル試験入力</option>{% endif %}</select></div>
   <div class="field"><label for="ca-acc">配信者</label>{{ ui.broadcaster("ca-acc", account, broadcasters) }}</div>
   <div class="field"><label for="ca-session">セッションID</label><input class="input" id="ca-session" name="session_id" type="search" value="{{ session_id }}"></div>
-  <div class="field"><label for="ca-from">開始日</label><input class="input" id="ca-from" name="date_from" type="date" value="{{ date_from }}"></div>
-  <div class="field"><label for="ca-to">終了日</label><input class="input" id="ca-to" name="date_to" type="date" value="{{ date_to }}"></div>
+  <div class="field"><label for="ca-from">開始日</label>
+    <div class="dt-field" data-dt-field="date">
+      <input class="input" id="ca-from" name="date_from" type="text" autocomplete="off" spellcheck="false" placeholder="YYYY/MM/DD" value="{{ date_from.replace('-', '/') }}">
+      <button type="button" class="btn dt-open" aria-haspopup="dialog" aria-controls="ca-from-pop" aria-label="開始日のカレンダー">{{ ui.icon("calendar") }}</button>
+      <div id="ca-from-pop" class="dt-pop" hidden role="dialog" aria-label="開始日"></div>
+    </div></div>
+  <div class="field"><label for="ca-to">終了日</label>
+    <div class="dt-field" data-dt-field="date">
+      <input class="input" id="ca-to" name="date_to" type="text" autocomplete="off" spellcheck="false" placeholder="YYYY/MM/DD" value="{{ date_to.replace('-', '/') }}">
+      <button type="button" class="btn dt-open" aria-haspopup="dialog" aria-controls="ca-to-pop" aria-label="終了日のカレンダー">{{ ui.icon("calendar") }}</button>
+      <div id="ca-to-pop" class="dt-pop" hidden role="dialog" aria-label="終了日"></div>
+    </div></div>
   <div class="field"><label for="ca-ord">時刻順</label>
     <select class="select" id="ca-ord" name="order"><option value="desc"{{ ' selected' if order == 'desc' }}>新しい順</option><option value="asc"{{ ' selected' if order == 'asc' }}>古い順</option></select></div>
   <button type="submit" class="btn">検索</button>

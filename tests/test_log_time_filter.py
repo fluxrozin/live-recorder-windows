@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi.testclient import TestClient
 
-from live_recorder_windows.database import open_database
+from live_recorder_windows.database import broadcasts, open_database, sessions
 from live_recorder_windows.logs import read_logs
 from live_recorder_windows.recorder import Rejected
 from live_recorder_windows.runtime import Target, prepare_dedicated
@@ -129,6 +130,16 @@ def test_logs_page_filters_by_local_time(tmp_path):
             stream.write("2026-11-02T10:00:44+0900 INFO [fixture] before-second\n")
             stream.write("2026-11-02T10:00:45+0900 INFO [fixture] at-second\n")
             stream.write("2026-11-02T10:00:46+0900 INFO [fixture] after-second\n")
+        now = datetime.now(UTC).isoformat()
+        sid = "a" * 32
+        with engine.begin() as conn:
+            bid = int(conn.execute(broadcasts.insert().values(
+                platform="twitcasting", external_id="777", account="bob", title="tc",
+            )).inserted_primary_key[0])
+            conn.execute(sessions.insert().values(
+                id=sid, broadcast_id=bid, started_at=now,
+                recording_state="active", comment_state="active", mode="auto",
+            ))
         client = TestClient(service.app, base_url="http://127.0.0.1:18241")
         page = client.get("/logs", params={"date_from": "2026-11-02T10:00:45", "date_to": "2026-11-02T10:00:45"})
         assert page.status_code == 200
@@ -155,5 +166,16 @@ def test_logs_page_filters_by_local_time(tmp_path):
         assert recordings.text.count('value="2026/11/02"') == 2
         assert 'type="date"' not in recordings.text
         assert client.get("/recordings", params={"date_from": "2026-11-02T10:00:45"}).status_code == 422
+        search = client.get("/subtitles/search", params={"date_from": "2026/11/02", "date_to": "2026-11-02"})
+        assert search.status_code == 200
+        assert search.text.count('data-dt-field="date"') == 2
+        assert search.text.count('value="2026/11/02"') == 2
+        assert 'type="date"' not in search.text
+        original = client.get(f"/subtitles/session/{sid}", params={"date_from": "2026/11/02"})
+        assert original.status_code == 200
+        assert "コメント原文" in original.text
+        assert original.text.count('data-dt-field="date"') == 2
+        assert 'value="2026/11/02"' in original.text
+        assert 'type="date"' not in original.text
     finally:
         engine.dispose()
