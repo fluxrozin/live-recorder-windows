@@ -618,10 +618,10 @@
       speechPlaying = null;
       paintSpeech();
     }
-    // 音声要素は失敗理由を返さないため、同じURLを1回だけ取り直して理由を出す。
+    // 音声要素は失敗理由を返さないため、FFmpeg切り出しを伴わない検証応答で理由を取り直す。
     let message = "試聴用の音声を再生できませんでした";
     try {
-      const response = await fetch(entry.url, { cache: "no-store" });
+      const response = await fetch(entry.url, { cache: "no-store", headers: { Accept: "application/json" } });
       if (!response.ok) {
         const json = await response.json().catch(() => null);
         if (json?.error?.message) message = json.error.message;

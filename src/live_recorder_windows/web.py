@@ -1687,15 +1687,21 @@ class Web:
         generation = request.query_params.get("generation") or ""
         if not re.fullmatch(r"[0-9]{1,40}-[0-9]{1,40}", generation):
             raise Rejected(422, "音声字幕の世代が指定されていません")
+        accept = request.headers.get("accept", "").lower()
+        check_only = any(part.split(";", 1)[0].strip() == "application/json" for part in accept.split(","))
         try:
-            audio = await asyncio.to_thread(self.service.subtitles.speech_preview, segment_id, int(cue_id), generation)
+            audio = await asyncio.to_thread(
+                self.service.subtitles.speech_preview, segment_id, int(cue_id), generation, check_only=check_only,
+            )
         except LookupError as exc:
             raise Rejected(404, str(exc)) from None
         except ValueError as exc:
             raise Rejected(422, str(exc)) from None
         except RuntimeError as exc:
             raise Rejected(409, str(exc)) from None
-        return Response(audio, media_type="audio/wav")
+        if check_only:
+            return Response(status_code=204)
+        return Response(audio, media_type="audio/wav", headers={"Accept-Ranges": "none"})
 
     async def api_retry_failed_speech(self, request: Request):
         return await asyncio.to_thread(self.service.subtitles.retry_failed_speech)

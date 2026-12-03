@@ -234,6 +234,7 @@ class Service:
     def _secure(self, response, request: Request):
         static = request.url.path.startswith("/static/")
         response.headers["Cache-Control"] = "public, max-age=31536000, immutable" if static else "no-store"
+        response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
@@ -256,7 +257,8 @@ class Service:
         allowed = self.origin_for.get(hosts[0]) if len(hosts) == 1 else None
         if allowed is None or (origins and origins != [allowed]):
             return self._secure(JSONResponse(error_body(403, "許可されていない接続元です"), status_code=403), request)
-        if request.url.path == "/api/v1/events" and request.headers.get("sec-fetch-site") == "cross-site":
+        is_preview = request.url.path.startswith("/api/v1/segments/") and request.url.path.endswith("/preview")
+        if (request.url.path == "/api/v1/events" or is_preview) and request.headers.get("sec-fetch-site") == "cross-site":
             return self._secure(JSONResponse(error_body(403, "別サイトからの接続は受け付けません"), status_code=403), request)
         if request.method not in {"GET", "HEAD"}:
             if request.headers.get("sec-fetch-site") == "cross-site":

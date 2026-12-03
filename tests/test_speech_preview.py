@@ -79,7 +79,8 @@ def test_viewer_is_one_column_and_speech_rows_preview(tmp_path, monkeypatch):
         speech = recording / "s001_speech.srt"
         speech.write_text(
             "1\n00:00:01,000 --> 00:00:02,000\n最初の発話\n\n2\n00:00:00,500 --> 00:00:45,000\n長い発話\n\n"
-            "3\n00:00:47,000 --> 00:00:48,000\n続く発話\n\n4\n00:00:48,300 --> 00:00:49,000\n直後の発話\n",
+            "3\n00:00:47,000 --> 00:00:48,000\n続く発話\n\n4\n00:00:48,300 --> 00:00:49,000\n直後の発話\n\n"
+            "5\n00:00:52,000 --> 00:01:21,500\n境界長の単独発話\n",
             encoding="utf-8",
         )
         video_id, speech_id = file_identity(video), file_identity(speech)
@@ -90,14 +91,14 @@ def test_viewer_is_one_column_and_speech_rows_preview(tmp_path, monkeypatch):
             )).inserted_primary_key[0])
             connection.execute(sessions.insert().values(
                 id=session_id, broadcast_id=broadcast_id, started_at=start.isoformat(),
-                ended_at=(start + timedelta(seconds=60)).isoformat(),
-                converged_at=(start + timedelta(seconds=60)).isoformat(),
+                ended_at=(start + timedelta(seconds=90)).isoformat(),
+                converged_at=(start + timedelta(seconds=90)).isoformat(),
                 recording_state="valid", comment_state="complete", mode="instant",
             ))
             connection.execute(segments.insert().values(
                 id=segment_id, session_id=session_id, state="valid", temporary_path=str(video.with_suffix(".part")),
                 path=str(video), volume_id=str(video_id[0]), file_id=str(video_id[1]),
-                duration_ms=60_000, started_at=start.isoformat(), sync_method="first_write_observed",
+                duration_ms=90_000, started_at=start.isoformat(), sync_method="first_write_observed",
                 size_bytes=video.stat().st_size, raw_retained=False, segment_no=1,
                 srt_state="pending", speech_state="completed", ass_state="pending",
                 speech_path=str(speech), speech_volume_id=str(speech_id[0]), speech_file_id=str(speech_id[1]),
@@ -115,7 +116,7 @@ def test_viewer_is_one_column_and_speech_rows_preview(tmp_path, monkeypatch):
         assert "viewer-side" not in text and "viewer-layout" not in text
         # 1列：区間 → 同期補正 → 絞り込み → 時系列
         assert text.index('id="viewer-title"') < text.index('id="sync-title"') < text.index('id="cue-kind"') < text.index('data-region="subtitle-cues"')
-        assert text.count("data-speech-preview=") == 4
+        assert text.count("data-speech-preview=") == 5
         assert f'data-gen="{generation}"' in text
         assert "<audio data-speech-player" in text
         comment_row = text[text.index('data-key="c'):]
@@ -127,6 +128,8 @@ def test_viewer_is_one_column_and_speech_rows_preview(tmp_path, monkeypatch):
         assert response.status_code == 200
         assert response.headers["content-type"] == "audio/wav"
         assert response.headers["cache-control"] == "no-store"
+        assert response.headers["cross-origin-resource-policy"] == "same-origin"
+        assert response.headers["accept-ranges"] == "none"
         seconds, rms = _wav_stats(response.content, tmp_path)
         # 1.0〜2.0秒の発話に前後1秒の余白 → 0〜3秒。音は媒体2秒から
         assert abs(seconds - 3.0) < 0.05
@@ -141,33 +144,44 @@ def test_viewer_is_one_column_and_speech_rows_preview(tmp_path, monkeypatch):
         assert client.get(f"/api/v1/segments/{'z' * 32}/speech-cues/1/preview?generation={generation}").status_code == 404
         foreign = client.get(url, headers={"Origin": "http://evil.example"})
         assert foreign.status_code == 403
+        cross_site = client.get(url, headers={"Sec-Fetch-Site": "cross-site"})
+        assert cross_site.status_code == 403
 
-        # 長いcueは余白込みで30秒まで
-        seen = {}
+        # 30秒超のcueは先頭30秒（余白なし）、28〜30秒のcueは本体を欠けさせず残り枠で余白配分
+        seen = {"calls": 0}
 
         def fake_clip(self, source, destination, start_ms, end_ms, timeout):
+            seen["calls"] += 1
             seen["range"] = (start_ms, end_ms)
             destination.write_bytes(b"RIFF")
             return destination
 
         with monkeypatch.context() as patch:
             patch.setattr(MediaTools, "extract_clip", fake_clip)
+            # Accept: application/json は FFmpeg 切り出しを行わず検証結果（204）だけを返す
+            checked = client.get(url, headers={"Accept": "application/json"})
+            assert checked.status_code == 204
+            assert seen["calls"] == 0
+
             assert client.get(f"/api/v1/segments/{segment_id}/speech-cues/2/preview?generation={generation}").status_code == 200
-            assert seen["range"] == (0, 30_000)
+            assert seen["range"] == (500, 30_500)
             # 余白は隣の発話の手前まで：3は前が45.0秒（2の終了）、後ろが48.3秒（4の開始）
             assert client.get(f"/api/v1/segments/{segment_id}/speech-cues/3/preview?generation={generation}").status_code == 200
             assert seen["range"] == (46_000, 48_300)
             assert client.get(f"/api/v1/segments/{segment_id}/speech-cues/4/preview?generation={generation}").status_code == 200
             assert seen["range"] == (48_000, 50_000)
+            # 29.5秒のcueは本体（52.0〜81.5秒）を保持し、残り0.5秒を前後0.25秒ずつ配分する
+            assert client.get(f"/api/v1/segments/{segment_id}/speech-cues/5/preview?generation={generation}").status_code == 200
+            assert seen["range"] == (51_750, 81_750)
 
         with monkeypatch.context() as patch:
             patch.setattr(service.subtitles, "_archive_deletion_recorded", lambda _session: True)
-            deleting = client.get(url)
+            deleting = client.get(url, headers={"Accept": "application/json"})
             assert deleting.status_code == 409 and "削除" in deleting.json()["error"]["message"]
 
         with engine.begin() as connection:
             connection.execute(segments.update().where(segments.c.id == segment_id).values(file_id="1"))
-        missing = client.get(url)
+        missing = client.get(url, headers={"Accept": "application/json"})
         assert missing.status_code == 409 and "元の録画" in missing.json()["error"]["message"]
     finally:
         engine.dispose()

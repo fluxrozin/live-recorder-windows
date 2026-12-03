@@ -1519,9 +1519,11 @@ class SubtitlePipeline:
             "speech_generation": speech_generation(seg) if speech_cues else None,
         }
 
-    def speech_preview(self, segment_id: str, cue_index: int, generation: str) -> bytes:
+    def speech_preview(self, segment_id: str, cue_index: int, generation: str, *, check_only: bool = False) -> bytes | None:
         """所有確認済みの音声SRTのcueを、確定録画から前後の余白付きで切り出したWAVを返す。
 
+        check_only=True のときはFFmpeg切り出しを実行せず、所有・世代・cue・録画実体・
+        FFmpeg解決の検証だけを行って None を返す。
         LookupError=区間なし、ValueError=cue・範囲の不正、RuntimeError=世代不一致・削除中・
         録画を利用できない・切り出し失敗。
         """
@@ -1533,8 +1535,11 @@ class SubtitlePipeline:
             )
         if seg is None or seg.state != "valid" or not seg.path or sess is None or sess.ended_at is None:
             raise LookupError("対象の録画区間が見つかりません")
-        if not self._preview_slot.acquire(timeout=PREVIEW_WAIT_SECONDS):
-            raise RuntimeError("別の試聴を準備中です。少し待ってから再生してください")
+        acquired = False
+        if not check_only:
+            if not self._preview_slot.acquire(timeout=PREVIEW_WAIT_SECONDS):
+                raise RuntimeError("別の試聴を準備中です。少し待ってから再生してください")
+            acquired = True
         try:
             with self._session_lock(seg.session_id):
                 if self._archive_deletion_recorded(seg.session_id):
@@ -1561,14 +1566,28 @@ class SubtitlePipeline:
                 start, end = int(cue["start_ms"]), int(cue["end_ms"])
                 if end <= start or start < 0 or (duration and start >= duration):
                     raise ValueError("発話の時刻範囲が無効です")
-                # 余白は隣の発話に入らない長さまで（連続する行の試聴で同じ音が重ならない）
+                # cue本体を上限30秒まで最優先で確保し、残り枠で隣の発話に入らない前後余白を配分する
+                body_end = min(end, start + PREVIEW_MAX_MS)
+                if duration:
+                    body_end = min(body_end, duration)
+                slack = max(0, PREVIEW_MAX_MS - (body_end - start))
                 before = [int(item["end_ms"]) for item in cues if item is not cue and int(item["end_ms"]) <= start]
                 after = [int(item["start_ms"]) for item in cues if item is not cue and int(item["start_ms"]) >= end]
-                clip_start = max([0, start - PREVIEW_PAD_MS, *before])
-                clip_end = min([end + PREVIEW_PAD_MS, *after])
+                min_start = max([0, start - PREVIEW_PAD_MS, *before])
+                max_end = min([body_end + PREVIEW_PAD_MS, *after])
                 if duration:
-                    clip_end = min(clip_end, duration)
-                clip_end = min(clip_end, clip_start + PREVIEW_MAX_MS)
+                    max_end = min(max_end, duration)
+                want_before = max(0, start - min_start)
+                want_after = max(0, max_end - body_end)
+                if want_before + want_after <= slack:
+                    pad_before, pad_after = want_before, want_after
+                else:
+                    half = slack // 2
+                    pad_before = min(want_before, half)
+                    pad_after = min(want_after, slack - pad_before)
+                    pad_before = min(want_before, slack - pad_after)
+                clip_start = start - pad_before
+                clip_end = body_end + pad_after
                 video = Path(seg.path)
                 try:
                     if file_identity(video) != (int(seg.volume_id), int(seg.file_id)):
@@ -1579,6 +1598,8 @@ class SubtitlePipeline:
                     tools = MediaTools.resolve(self.settings["paths"]["ffmpeg_bin"])
                 except (OSError, ValueError) as exc:
                     raise RuntimeError(f"FFmpegを利用できません: {exc}") from None
+                if check_only:
+                    return None
                 with tempfile.TemporaryDirectory(dir=self.work_dir, prefix=".preview-") as tmpdir:
                     clip = Path(tmpdir) / "preview.wav"
                     try:
@@ -1588,7 +1609,8 @@ class SubtitlePipeline:
                         logger.warning("speech preview failed segment_id=%s cue=%s reason=%s", segment_id, cue_index, exc)
                         raise RuntimeError("試聴用の音声を切り出せませんでした") from None
         finally:
-            self._preview_slot.release()
+            if acquired:
+                self._preview_slot.release()
 
     def list_bare_sessions(self, *, collecting: bool, page: int, size: int) -> tuple[list[dict], int]:
         """有効な録画区間が無いセッション。収集中と、確定後の動画なしを分ける。"""
