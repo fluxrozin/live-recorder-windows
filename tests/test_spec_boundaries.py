@@ -543,19 +543,19 @@ def test_silent_known_prefix_trims_at_the_next_keyframe(tmp_path, monkeypatch):
     first, second = "a" * 32, "b" * 32
     monkeypatch.setattr(twitcasting_preroll, "CYCLE", (first,))
 
-    def fake_run(args, **_kwargs):
+    def fake_run(_budget, args):
         command = " ".join(str(part) for part in args)
         if "framehash" in command:
-            return SimpleNamespace(stdout=f"#\n0, {first}\n1, {second}\n", stderr="")
+            return subprocess.CompletedProcess(args, 0, f"#\n0, {first}\n1, {second}\n".encode(), b"")
         if "ffprobe" in command:
             payload = {"frames": [
                 {"best_effort_timestamp_time": "0.000", "key_frame": 1},
                 {"best_effort_timestamp_time": "0.400", "key_frame": 1},
             ]}
-            return SimpleNamespace(stdout=json.dumps(payload), stderr="")
-        return SimpleNamespace(stdout="", stderr="max_volume: -inf dB\n")
+            return subprocess.CompletedProcess(args, 0, json.dumps(payload).encode(), b"")
+        return subprocess.CompletedProcess(args, 0, b"", b"max_volume: -inf dB\n")
 
-    monkeypatch.setattr(twitcasting_preroll.subprocess, "run", fake_run)
+    monkeypatch.setattr(twitcasting_preroll.FinalizationBudget, "run", fake_run)
     tools = SimpleNamespace(ffmpeg="ffmpeg", ffprobe="ffprobe")
     trim = twitcasting_preroll.analyse_head(tools, tmp_path / "prefix.mp4", time.monotonic() + 15)
     assert trim == pytest.approx(0.4)

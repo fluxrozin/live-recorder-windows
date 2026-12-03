@@ -401,7 +401,7 @@ class Service:
                 logger.error("%s stop failed: %s", label, redact(str(exc)))
 
         threads = [
-            threading.Thread(target=_join, args=("recorder", lambda: self.recorder.shutdown(max(0.05, deadline - time.monotonic()))), daemon=True),
+            threading.Thread(target=_join, args=("recorder", lambda: self.recorder.shutdown(deadline - time.monotonic())), daemon=True),
             threading.Thread(target=_join, args=("subtitles", lambda: self.subtitles.stop(max(0.05, deadline - time.monotonic()))), daemon=True),
         ]
         for thread in threads:

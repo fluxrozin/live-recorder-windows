@@ -32,6 +32,7 @@ from .files import (
 )
 from .logs import redact_diagnostic
 from .media import (
+    FinalizationBudget,
     MediaInterrupted,
     MediaTools,
     capture_stream,
@@ -571,6 +572,7 @@ def run_capture(
     valid_segments = prior_valid
     comment_state = "failed"
     last_attempt_detail = ""
+    recoverable_segment_id = None
     loop_end = "completed"
     rec_budget_key = budget_owner_key(mode, broadcast_id, identifier, "recording")
     max_reconnects = settings["recording"]["reconnect_max_attempts"]
@@ -578,7 +580,7 @@ def run_capture(
     delay = retry_policy["retry_initial_delay_seconds"]
 
     def _recording_loop() -> tuple[Path | None, int, int, str]:
-        nonlocal reconnects, delay, last_attempt_detail
+        nonlocal reconnects, delay, last_attempt_detail, recoverable_segment_id
         seg_no = 1
         if resuming:
             with engine.connect() as connection:
@@ -716,14 +718,9 @@ def run_capture(
             wall_end = datetime.now(UTC).isoformat()
             if first is not None and raw.is_file() and raw.stat().st_size > 0:
                 try:
-                    limit = float(settings["recording"]["ffmpeg"]["finalize_timeout_seconds"])
-                    shut = getattr(stop, "shutdown_deadline", None)
-                    if stop.is_set() and isinstance(shut, int | float):
-                        limit = min(limit, max(0.05, float(shut) - time.monotonic()))
                     final_path = finalize_segment_media(
                         engine, settings, seg_id, folder, raw, candidate, filename, first, last_write, tools,
-                        broadcast.platform, wall_end, timeout=limit, expected_raw_id=diag.get("raw_identity"),
-                        stop=stop,
+                        broadcast.platform, wall_end, expected_raw_id=diag.get("raw_identity"), capture_stop=stop,
                     )
                     if previous_valid_end:
                         record_gap(
@@ -735,6 +732,20 @@ def run_capture(
                     valid_count += 1
                     seg_no += 1
                     delay = retry_policy["retry_initial_delay_seconds"]
+                except MediaInterrupted:
+                    with engine.begin() as connection:
+                        saved = connection.execute(segments.update().where(
+                            segments.c.id == seg_id, segments.c.state == "pending", segments.c.candidate_path.is_(None),
+                        ).values(
+                            started_at=datetime.fromtimestamp(first, UTC).isoformat(),
+                            last_write_at=datetime.fromtimestamp(last_write, UTC).isoformat() if last_write else None,
+                            wall_ended_at=wall_end,
+                        ))
+                        if saved.rowcount == 1:
+                            recoverable_segment_id = seg_id
+                    logger.warning("recording finalization interrupted by shutdown session_id=%s segment_id=%s", identifier, seg_id)
+                    loop_end = "stopped"
+                    break
                 except PrerollOnly:
                     if _hold_or_discard_raw(engine, seg_id, raw, diag.get("raw_identity"), wall_end, discard_content=True):
                         seg_no += 1
@@ -901,7 +912,7 @@ def run_capture(
                 ended_unconfirmed=sa.case((sessions.c.manual_stop, False), else_=reason == "ended_unconfirmed"),
             ))
             connection.execute(segments.update().where(
-                segments.c.session_id == identifier, segments.c.state == "pending",
+                segments.c.session_id == identifier, segments.c.state == "pending", segments.c.id != recoverable_segment_id,
             ).values(state="held", wall_ended_at=now_iso))
             if reason == "broadcast_ended":
                 mark_platform_ended(connection, broadcast_id, now_iso)
@@ -921,44 +932,49 @@ def _output_occupied(folder: Path, filename: str) -> bool:
 
 def finalize_segment_media(
     engine, settings, seg_id, folder, raw, candidate, filename, first, last_write, tools, platform, wall_end: str,
-    timeout: float | None = None, expected_raw_id: tuple[int, int] | None = None,
-    stop: threading.Event | None = None,
+    *, expected_raw_id: tuple[int, int] | None = None,
+    capture_stop: threading.Event | None = None,
 ) -> Path:
     policy = settings["recording"]["ffmpeg"]
     check_capacity(engine, settings, folder, raw.stat().st_size, remux=True)
     raw_identity = file_identity(raw)
     if expected_raw_id is not None and raw_identity != expected_raw_id:
         raise ValueError("録画一時ファイルの所有世代が変わりました")
-    budget = policy["finalize_timeout_seconds"] if timeout is None else timeout
-    deadline = time.monotonic() + max(0.05, float(budget))
+    budget = FinalizationBudget(time.monotonic() + float(policy["finalize_timeout_seconds"]), capture_stop)
     with pin_media_input(raw, raw_identity):
         trim = 0.0
         if platform == "twitcasting":
             from .twitcasting_preroll import analyse_head
 
-            trim = analyse_head(tools, raw, deadline, stop)
+            trim = analyse_head(tools, raw, budget)
         candidate_identity = None
         with engine.begin() as connection:
             connection.execute(segments.update().where(segments.c.id == seg_id).values(candidate_path=str(candidate)))
         try:
             with reserve_media_output(candidate) as candidate_identity:
                 duration_ms = tools.remux(
-                    raw, candidate, max(0.001, deadline - time.monotonic()), policy["log_level"], trim=trim,
-                    reserved_output=True, stop=stop,
+                    raw, candidate, budget, policy["log_level"], trim=trim, reserved_output=True,
                 )
             publish_from, identity = candidate, candidate_identity
         except Exception as exc:
             interrupted = isinstance(exc, MediaInterrupted)
+            candidate_removed = False
             if candidate_identity:
                 try:
                     remove_owned(candidate, candidate_identity)
+                    candidate_removed = True
+                except FileNotFoundError:
+                    candidate_removed = True
                 except (OSError, ValueError):
                     pass
             if interrupted:
+                if candidate_removed:
+                    with engine.begin() as connection:
+                        connection.execute(segments.update().where(segments.c.id == seg_id).values(candidate_path=None))
                 raise
             if trim > 0:
                 raise ValueError("確認済みプリロールを除去できなかったため正式公開しません") from exc
-            codec, file_format, duration_ms = tools.probe(raw, max(0.001, deadline - time.monotonic()))
+            codec, file_format, duration_ms = tools.probe(raw, budget)
             if not codec or not duration_ms or file_identity(raw) != raw_identity:
                 raise
             publish_from, identity = raw, raw_identity
@@ -1118,12 +1134,13 @@ def _finalize_verified_raw(engine, settings, tools, row, raw: Path, raw_id: tupl
     _codec, _fmt, duration = tools.probe(raw, 10)
     if not duration:
         return False
-    started = datetime.fromisoformat(row.wall_started_at)
+    started = datetime.fromisoformat(row.started_at or row.wall_started_at)
+    last_write = datetime.fromisoformat(row.last_write_at).timestamp() if row.last_write_at else raw.stat().st_mtime
     filename = f"{row.naming_stem}_{segment_label(int(row.segment_no))}.mp4"
     candidate = folder / f".{row.id}.remux.part"
     finalize_segment_media(
         engine, settings, row.id, folder, raw, candidate, filename,
-        started.timestamp(), raw.stat().st_mtime, tools, row.platform, ended_at,
+        started.timestamp(), last_write, tools, row.platform, row.wall_ended_at or ended_at,
         expected_raw_id=raw_id,
     )
     return True

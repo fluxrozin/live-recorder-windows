@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+from contextlib import suppress
 from ctypes import wintypes
 from dataclasses import dataclass
 from datetime import datetime
@@ -24,7 +25,7 @@ logger = logging.getLogger("live_recorder_windows")
 
 
 class MediaInterrupted(RuntimeError):
-    """停止要求で FFmpeg 抽出を打ち切った。"""
+    """停止処理のため媒体処理を打ち切った。"""
 
 TWITCASTING_QUALITY = {
     "best": "hls_high,hls_medium,hls_low",
@@ -81,6 +82,56 @@ class Job:
 
 
 @dataclass(frozen=True)
+class FinalizationBudget:
+    """媒体確定の期限。取り込み停止後も有効で、アプリ終了時だけ短縮する。"""
+
+    deadline: float
+    capture_stop: threading.Event | None = None
+
+    def remaining(self, command: list[str]) -> float:
+        now = time.monotonic()
+        shutdown = getattr(self.capture_stop, "shutdown_deadline", None)
+        if shutdown is not None and now >= shutdown:
+            raise MediaInterrupted("アプリ終了の猶予を使い切ったため録画の確定を中断しました")
+        remaining = self.deadline - now
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(command, 0)
+        return min(remaining, shutdown - now) if shutdown is not None else remaining
+
+    def run(self, command: list[str]) -> subprocess.CompletedProcess:
+        self.remaining(command)
+        # プリロール解析やFFmpegの診断出力がパイプを満杯にしても停止しないようにする。
+        with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+            job = Job()
+            process = None
+            try:
+                process = subprocess.Popen(
+                    command, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                job.attach(process)
+                while True:
+                    wait = min(0.1, self.remaining(command))
+                    try:
+                        code = process.wait(timeout=wait)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+                self.remaining(command)
+                stdout.seek(0)
+                return subprocess.CompletedProcess(command, code, stdout.read(), _stderr_tail(stderr))
+            finally:
+                try:
+                    job.close()
+                finally:
+                    if process is not None and process.poll() is None:
+                        with suppress(ProcessLookupError):
+                            process.kill()
+                        with suppress(subprocess.TimeoutExpired):
+                            process.wait(timeout=0.1)
+
+
+@dataclass(frozen=True)
 class MediaTools:
     ffmpeg: Path
     ffprobe: Path
@@ -116,12 +167,19 @@ class MediaTools:
             raise ValueError("FFmpeg／ffprobeのバージョンと機能を確認できません") from exc
         return cls(*paths, versions[0], "https" in protocols.split())
 
-    def probe(self, path: Path, timeout: float) -> tuple[str, str, int | None]:
-        details = json.loads(subprocess.check_output([
+    def probe(self, path: Path, timeout: float | FinalizationBudget) -> tuple[str, str, int | None]:
+        command = [
             str(self.ffprobe), "-v", "error", "-protocol_whitelist", "file,pipe",
             "-show_entries", "format=format_name,duration:stream=codec_name,codec_type",
             "-of", "json", str(path),
-        ], stderr=subprocess.DEVNULL, timeout=timeout))
+        ]
+        if isinstance(timeout, FinalizationBudget):
+            result = timeout.run(command)
+            result.check_returncode()
+            output = result.stdout
+        else:
+            output = subprocess.check_output(command, stderr=subprocess.DEVNULL, timeout=timeout)
+        details = json.loads(output)
         def _codec(kind: str) -> str | None:
             for stream in details.get("streams", []):
                 if stream.get("codec_type") != kind:
@@ -138,54 +196,25 @@ class MediaTools:
         seconds = float(details["format"].get("duration", "nan"))
         return codec, file_format, round(seconds * 1000) if math.isfinite(seconds) and seconds > 0 else None
 
-    def remux(self, source: Path, destination: Path, timeout: float, log_level: str, *,
-              trim: float = 0, reserved_output: bool = False, stop: threading.Event | None = None) -> int:
+    def remux(self, source: Path, destination: Path, budget: FinalizationBudget, log_level: str, *,
+              trim: float = 0, reserved_output: bool = False) -> int:
         source = checked_local_path(source)
         destination = checked_local_path(destination)
-        end = time.monotonic() + timeout
-        codec, _, _ = self.probe(source, timeout)
+        codec, _, _ = self.probe(source, budget)
         parameters = [] if codec != "hevc" else ["-tag:v", "hvc1"]
         streams = ["-map", "0:v:0", "-map", "0:a:0?"]
         seek = ["-ss", str(trim)] if trim else []
-        if stop is not None and stop.is_set():
-            raise MediaInterrupted("停止要求により確定処理を中断しました")
         command = [
             str(self.ffmpeg), "-hide_banner", "-loglevel", log_level, "-nostdin", "-y" if reserved_output else "-n",
             "-protocol_whitelist", "file,pipe", *seek, "-i", str(source), *streams,
             "-c", "copy", *parameters, "-movflags", "+faststart", "-f", "mp4", str(destination),
         ]
-        job = Job()
-        proc = None
-        try:
-            proc = subprocess.Popen(
-                command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            job.attach(proc)
-            while proc.poll() is None:
-                if stop is not None and stop.is_set():
-                    job.close()
-                    proc.wait(timeout=5)
-                    raise MediaInterrupted("停止要求により確定処理を中断しました")
-                if time.monotonic() >= end:
-                    job.close()
-                    proc.wait(timeout=5)
-                    raise subprocess.TimeoutExpired(command, timeout)
-                if stop is not None:
-                    stop.wait(0.2)
-                else:
-                    time.sleep(0.2)
-            stderr = proc.stderr.read() if proc.stderr else b""
-            if proc.returncode != 0:
-                detail = _summarize_stderr(stderr) or f"exit {proc.returncode}"
-                logger.warning("ffmpeg remux failed exit=%s detail=%s", proc.returncode, detail)
-                raise RuntimeError(f"ffmpeg確定に失敗しました ({detail})")
-        finally:
-            if proc is not None and proc.stderr is not None:
-                proc.stderr.close()
-            if job.handle:
-                job.close()
-        final_codec, file_format, duration = self.probe(destination, max(0.001, end - time.monotonic()))
+        result = budget.run(command)
+        if result.returncode != 0:
+            detail = _summarize_stderr(result.stderr) or f"exit {result.returncode}"
+            logger.warning("ffmpeg remux failed exit=%s detail=%s", result.returncode, detail)
+            raise RuntimeError(f"ffmpeg確定に失敗しました ({detail})")
+        final_codec, file_format, duration = self.probe(destination, budget)
         if codec != final_codec or "mp4" not in file_format.split(",") or not duration:
             raise ValueError("確定候補のMP4を検証できません")
         return duration

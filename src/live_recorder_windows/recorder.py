@@ -277,13 +277,14 @@ class Recorder:
         self.ticker_stop.set()
         with self.lock:
             items = list(self.active.values())
-        if timeout is None:
-            runtime_cfg = self.settings["runtime"]
-            timeout = min(
-                float(runtime_cfg["recording_shutdown_timeout_seconds"]),
-                float(runtime_cfg["force_stop_boundary_seconds"]),
-            )
-        deadline = time.monotonic() + max(0.0, timeout)
+        runtime_cfg = self.settings["runtime"]
+        allowance = min(
+            float(runtime_cfg["recording_shutdown_timeout_seconds"]),
+            float(runtime_cfg["force_stop_boundary_seconds"]),
+        )
+        if timeout is not None:
+            allowance = min(allowance, timeout)
+        deadline = time.monotonic() + max(0.0, allowance)
         with self.lock:
             for item in items:
                 item.stopping = True

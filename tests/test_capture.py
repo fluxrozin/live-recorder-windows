@@ -1,4 +1,5 @@
 import subprocess
+import sys
 import threading
 import time
 from datetime import UTC, datetime
@@ -8,11 +9,17 @@ import pytest
 import sqlalchemy as sa
 
 from live_recorder_windows import twitcasting_preroll
-from live_recorder_windows.capture import Broadcast, Comment, recover_publishing_segments, run_capture
+from live_recorder_windows.capture import (
+    Broadcast,
+    Comment,
+    recover_publishing_segments,
+    recover_recording_parts,
+    run_capture,
+)
 from live_recorder_windows.configuration import read_toml
 from live_recorder_windows.database import broadcasts, comments, open_database, segments, sessions
 from live_recorder_windows.files import file_identity, publish_new, replace_owned
-from live_recorder_windows.media import MediaTools
+from live_recorder_windows.media import FinalizationBudget, MediaInterrupted, MediaTools
 from live_recorder_windows.media_ops import reconcile_subtitle_replacements, reserve_subtitle_replacement
 
 
@@ -148,6 +155,92 @@ def test_streamlink_loopback_to_mp4_and_comment_srt(tmp_path, local_file_server)
     finally:
         engine.dispose()
         server.close()
+
+
+@pytest.mark.parametrize(("platform", "mode", "reason", "shutdown_seconds"), [
+    ("tiktok", "instant", "manual_stop", None),
+    ("twitcasting", "instant", "manual_stop", None),
+    ("twitcasting", "auto", "config_disabled", None),
+    ("tiktok", "auto", "broadcast_ended", None),
+    ("tiktok", "instant", "shutdown", 10),
+    ("tiktok", "instant", "shutdown", 0),
+], ids=["tt-manual", "tc-manual", "tc-disabled", "tt-ended", "shutdown", "expired"])
+def test_stop_saves_video(tmp_path, monkeypatch, platform, mode, reason, shutdown_seconds):
+    tools = MediaTools.resolve()
+    source = tmp_path / "source.ts"
+    subprocess.run([
+        str(tools.ffmpeg), "-v", "error", "-f", "lavfi", "-i", "color=s=160x90:r=25", "-t", "2",
+        "-c:v", "libx264", "-f", "mpegts", str(source),
+    ], check=True, timeout=15)
+    _, settings = read_toml(Path("config.toml"))
+    settings["comments"]["collection"]["late_receive_wait_seconds"] = 0
+    recordings = tmp_path / "rec"
+    recordings.mkdir()
+    engine = open_database(tmp_path / "test.sqlite3", 5000)
+    stop = threading.Event()
+
+    def capture(_url, _quality, raw, *_args, on_raw_ready, **_kwargs):
+        raw.write_bytes(source.read_bytes())
+        on_raw_ready(file_identity(raw))
+        started = time.time()
+        stop.end_reason = reason
+        if shutdown_seconds is not None:
+            stop.shutdown_deadline = time.monotonic() + shutdown_seconds
+        stop.set()
+        return started, started
+
+    monkeypatch.setattr("live_recorder_windows.capture.capture_stream", capture)
+    broadcast = Broadcast(platform, "loop_user", "777", "録画")
+    url = ("https://www.tiktok.com/@loop_user/live" if platform == "tiktok"
+           else "https://twitcasting.tv/loop_user/movie/777")
+
+    def record():
+        return run_capture(
+            engine, settings, recordings, broadcast, url, "best", 10,
+            lambda _save, _deadline, _stop: "complete", stop, mode=mode,
+        )
+
+    try:
+        if shutdown_seconds == 0:
+            with pytest.raises(ValueError, match="書込済み映像データがありません"):
+                record()
+            with engine.connect() as connection:
+                pending = connection.execute(segments.select()).one()
+            assert pending.state == "pending"
+            assert pending.candidate_path is None
+            assert Path(pending.temporary_path).read_bytes() == source.read_bytes()
+            recover_recording_parts(engine, datetime.now(UTC).isoformat(), settings)
+        else:
+            _, destination = record()
+            assert destination is not None and destination.suffix == ".mp4"
+        with engine.connect() as connection:
+            part = connection.execute(segments.select()).one()
+            session = connection.execute(sessions.select()).one()
+        assert (part.state, session.recording_state, session.end_reason) == ("valid", "valid", reason)
+        if shutdown_seconds == 0:
+            assert (part.started_at, part.last_write_at) == (pending.started_at, pending.last_write_at)
+        assert tools.probe(Path(part.path), 5)[2] == 2000
+    finally:
+        engine.dispose()
+
+
+def test_shutdown_deadline_interrupts_running_media_child(monkeypatch):
+    stop = threading.Event()
+    popen = subprocess.Popen
+    children = []
+
+    def start_child(*args, **kwargs):
+        process = popen(*args, **kwargs)
+        children.append(process)
+        stop.shutdown_deadline = time.monotonic() + 0.15
+        stop.set()
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", start_child)
+    budget = FinalizationBudget(time.monotonic() + 5, stop)
+    with pytest.raises(MediaInterrupted, match="アプリ終了の猶予"):
+        budget.run([sys.executable, "-I", "-c", "import time; time.sleep(30)"])
+    assert children[0].poll() is not None
 
 
 def test_preroll_requires_known_frames_and_silence(tmp_path, monkeypatch):
