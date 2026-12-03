@@ -438,6 +438,9 @@ def test_system_monitor_quota_display(tmp_path):
         assert "Hugging Face トークン（任意）" in settings.text
         side = client.get("/partials/dashboard/side")
         assert side.status_code == 200
+        assert 'href="/system#reconcile-title"' not in side.text
+        assert '<h2 id="system-title">システム・字幕・外部</h2>' in side.text
+        assert 'href="/system"' not in side.text
         assert "録画先" not in side.text
         assert "録画ツール" not in side.text
         assert "ツイキャス認証情報" not in side.text
@@ -446,8 +449,19 @@ def test_system_monitor_quota_display(tmp_path):
         assert "<summary>対象なし</summary>" in side.text
         assert ">TikTok</span> <span>対象なし</span>" in side.text
         assert ">ツイキャス</span> <span>対象なし</span>" in side.text
+        dashboard = client.get("/").text
+        head = client.get("/partials/dashboard/head").text
+        sessions = client.get("/partials/dashboard/sessions").text
+        for rendered in (dashboard, head):
+            assert "配信者を追加・管理" not in rendered
+            assert 'data-open="instant-dialog"' in rendered
+        for rendered in (dashboard, sessions):
+            assert '<a href="/streamers">配信者一覧</a>から登録できます。' in rendered
+            assert 'class="btn btn-sm" href="/recordings">録画履歴' not in rendered
+        assert 'href="/recordings">一覧へ</a>' in dashboard
         create_streamer(engine, platform="tiktok", identifier="span_tt")
         create_streamer(engine, platform="twitcasting", identifier="span_tc")
+        assert 'href="/streamers"' not in client.get("/partials/dashboard/sessions").text
         opened = client.get("/partials/dashboard/side").text
         assert "<summary>TikTok 12.1秒（1人）</summary>" in opened
         assert ">ツイキャス</span> <span>3秒（1人）</span>" in opened

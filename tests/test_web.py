@@ -473,7 +473,7 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path):
                 with page.expect_response("**/partials/dashboard/sessions"):
                     page.goto(f"{base}/", wait_until="domcontentloaded")
                 title = page.locator("#sessions-title")
-                link = page.locator("[data-region=sessions] a[href='/recordings']")
+                link = page.locator("[data-region=sessions] a[href='/streamers']")
 
                 def mark_stale():
                     page.evaluate("() => { document.querySelector('#sessions-title').textContent = 'STALE'; }")
@@ -483,7 +483,7 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path):
                 with page.expect_response("**/partials/dashboard/sessions"):
                     page.evaluate(change)
                 assert "稼働中セッション" in title.inner_text()
-                assert page.evaluate("() => document.activeElement?.getAttribute('href')") == "/recordings"
+                expect(link).to_be_focused()
 
                 page.evaluate("""() => {
                     const input = document.createElement('input');

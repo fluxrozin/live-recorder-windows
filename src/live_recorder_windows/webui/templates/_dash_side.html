@@ -1,9 +1,8 @@
-{% import "_ui.html" as ui %}
-{% with capacity_id="capacity-title", reconcile_href="/system#reconcile-title", warn_href="/system#cap-title", warn_label="保存状態を確認" %}
+{% with capacity_id="capacity-title", warn_href="/system#cap-title", warn_label="保存状態を確認" %}
 {% include "_capacity_panel.html" %}
 {% endwith %}
 <section class="panel" aria-labelledby="system-title">
-  <div class="panel-head"><h2 id="system-title">システム・字幕・外部</h2><a class="btn btn-sm" href="/system">システム状態</a></div>
+  <div class="panel-head"><h2 id="system-title">システム・字幕・外部</h2></div>
   <dl class="kv">
     <div><dt>バックエンド</dt><dd class="num">正常 · 稼働 {{ system.uptime|hms }}</dd></div>
     <div><dt>最大監視間隔</dt><dd class="num">

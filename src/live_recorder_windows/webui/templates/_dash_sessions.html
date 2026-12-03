@@ -2,7 +2,6 @@
 <section class="panel panel-grouped" aria-labelledby="sessions-title">
   <div class="panel-head">
     <h2 id="sessions-title">稼働中セッション（{{ rows|length }}件）</h2>
-    <a class="btn btn-sm" href="/recordings">録画履歴</a>
   </div>
   {% if failures %}
   <div class="notice notice-flush" role="status">
@@ -37,6 +36,7 @@
   </ul>
   {% else %}
   <div class="empty"><h2>稼働中のセッションはありません</h2>
+    {% if not kpi.registered %}<p>監視する配信者は<a href="/streamers">配信者一覧</a>から登録できます。</p>{% endif %}
     {% if not system.media_ready %}<p><a href="/settings#cat-0">録画・保存の設定</a>で録画先を確認してください。</p>
     {% elif not system.twitcasting %}<p>ツイキャスを利用する場合は<a href="/settings#credentials">認証情報を登録</a>してください。音声認識のモデルは<a href="/settings#cat-1">音声字幕の設定</a>で確認できます。</p>
     {% elif not (system.models|selectattr('state', 'equalto', 'ready')|list) %}<p>音声字幕に使うモデルは<a href="/settings#cat-1">音声字幕の設定</a>で確認できます。</p>

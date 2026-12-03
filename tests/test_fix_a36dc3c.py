@@ -328,7 +328,8 @@ def test_dashboard_groups_the_same_display_name(tmp_path: Path):
         assert int(same) > int(other_person)
         assert sum(widths) == 10000
         assert '<h3 class="cap-breakdown">配信者別の保存容量</h3>' in page.text
-        assert 'href="/system#reconcile-title"' in page.text
+        assert 'href="/system#reconcile-title"' not in page.text
+        assert '<h2 id="capacity-title">保存容量</h2>' in page.text
         assert 'data-view-id="capacity-breakdown"' not in page.text
         assert "3.0 MiB" in page.text
         assert "alice ·" not in page.text and "bob ·" not in page.text

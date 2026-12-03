@@ -1,5 +1,5 @@
 <section class="panel" aria-labelledby="{{ capacity_id }}">
-  <div class="panel-head"><h2 id="{{ capacity_id }}">保存容量</h2>{% if reconcile_href %}<a class="btn btn-sm" href="{{ reconcile_href }}">照合</a>{% endif %}</div>
+  <div class="panel-head"><h2 id="{{ capacity_id }}">保存容量</h2></div>
   <div class="meter-row"><span>保存容量 <span class="num">{{ capacity.managed|size }} / 空き {{ capacity.free|size }}</span></span><span class="num">{% if capacity.percent is not none %}{{ capacity.percent }}%{% endif %}</span></div>
   {% if capacity.percent is not none %}<meter min="0" max="100" value="{{ capacity.percent }}" aria-label="保存容量と空きの割合"></meter>{% endif %}
   <div class="sub tight-top">最低空き容量 <span class="num">{{ capacity.min_free }} GiB</span></div>
