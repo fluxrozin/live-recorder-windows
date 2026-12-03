@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import unicodedata
 from datetime import UTC, datetime
@@ -19,6 +20,40 @@ FIXTURE_URL = re.compile(r"hls://http://127\.0\.0\.1:[1-9][0-9]{0,4}/[A-Za-z0-9_
 TIKTOK_HOSTS = {"tiktok.com", "www.tiktok.com", "m.tiktok.com"}
 TWITCASTING_HOSTS = {"twitcasting.tv"}
 ORDER_REV_KEY = "streamer_order_revision"
+AVATAR_COLORS = ("#1f4b99", "#0f6b4c", "#7a3e12", "#6b1d4a", "#1d4e5f", "#3f3a8c", "#5c3b16", "#14362b")
+
+
+def _first_grapheme(text: str) -> str:
+    if not text:
+        return ""
+    index = 1
+    while index < len(text):
+        ch = text[index]
+        previous = text[index - 1]
+        category = unicodedata.category(ch)
+        if category in {"Mn", "Me", "Mc"} or ch in {"\u200d", "\ufe0e", "\ufe0f"} or previous == "\u200d":
+            index += 1
+            continue
+        if 0x1F3FB <= ord(ch) <= 0x1F3FF:
+            index += 1
+            continue
+        if unicodedata.category(previous) == "So" and unicodedata.category(ch) == "So" and 0x1F1E6 <= ord(previous) <= 0x1F1FF:
+            index += 1
+            continue
+        break
+    return text[:index]
+
+
+def avatar_mark(label: str | None, identity: str) -> dict[str, str]:
+    """表示名の先頭書記素と、同一配信者で安定する高コントラスト色。"""
+    source = (label or "").strip().lstrip("@")
+    if not source:
+        source = (identity or "").rsplit(":", 1)[-1].lstrip("@")
+    mark = _first_grapheme(source) or "?"
+    if len(mark) == 1 and mark.isascii() and mark.isalpha():
+        mark = mark.upper()
+    color_index = hashlib.sha256((identity or source).encode("utf-8")).digest()[0] % len(AVATAR_COLORS)
+    return {"mark": mark, "color": AVATAR_COLORS[color_index], "color_index": str(color_index)}
 
 
 class StreamerError(ValueError):
@@ -65,6 +100,14 @@ def _validate_twitcasting_id(candidate: str) -> str:
     return candidate
 
 
+def validate_account(platform: str, candidate: str) -> str:
+    if platform == "tiktok":
+        return _validate_tiktok_id(candidate)
+    if platform == "twitcasting":
+        return _validate_twitcasting_id(candidate)
+    raise StreamerError(422, "未対応のサービスです")
+
+
 def _parse_https_url(text: str, allowed_hosts: set[str]):
     parts = urlsplit(text)
     if parts.scheme != "https":
@@ -92,21 +135,39 @@ def parse_streamer_input(platform: str, raw: str) -> tuple[str, str]:
             match = re.fullmatch(r"/@([^/]+)(?:/live)?/?", path)
             if not match:
                 raise StreamerError(422, "TikTok URLは https://www.tiktok.com/@ID または /@ID/live 形式のみ対応します")
-            return "tiktok", _validate_tiktok_id(match.group(1))
+            return "tiktok", validate_account(platform, match.group(1))
         _, path = _parse_https_url(text, TWITCASTING_HOSTS)
         match = re.fullmatch(r"/([^/]+)/?", path)
         if not match:
             raise StreamerError(422, "ツイキャスURLは https://twitcasting.tv/ID 形式のみ対応します")
-        return "twitcasting", _validate_twitcasting_id(unquote(match.group(1)))
+        return "twitcasting", validate_account(platform, unquote(match.group(1)))
     if platform == "tiktok":
         candidate = text[1:] if text.startswith("@") else text
-        return "tiktok", _validate_tiktok_id(candidate)
-    return "twitcasting", _validate_twitcasting_id(text)
+        return "tiktok", validate_account(platform, candidate)
+    return "twitcasting", validate_account(platform, text)
+
+
+def _drop_instant_query(text: str) -> str:
+    """インスタント録画のHTTPS入力からクエリだけを除く。fragmentは拒否判定のため残す。"""
+    if not text.startswith("https://"):
+        return text
+    parts = urlsplit(text)
+    if not parts.query:
+        return text
+    return parts._replace(query="").geturl()
 
 
 def parse_instant_url(raw: str, *, dedicated: bool) -> tuple[str, str, str]:
-    """インスタント録画URLを検証し (platform, normalized_id, canonical_url) を返す。"""
-    text = _check_raw_input(raw)
+    """インスタント録画URLを検証し (platform, normalized_id, canonical_url) を返す。
+
+    クエリは破棄し、検証済みIDから正規視聴URLを構成する。fragmentは拒否する。
+    """
+    if not isinstance(raw, str):
+        raise StreamerError(422, "入力が文字列ではありません")
+    original = raw.strip()
+    if not original or len(original) > MAX_INPUT_LEN or _has_control(original) or "\\" in original:
+        raise StreamerError(422, "入力形式が不正です")
+    text = _check_raw_input(_drop_instant_query(original))
     if FIXTURE_URL.fullmatch(text):
         if not dedicated:
             raise StreamerError(422, "このURLは専用試験対象でのみ受け付けます")
@@ -314,6 +375,7 @@ def reorder_streamers(engine, ordered_ids: list[int], expected_revision: int) ->
     if not isinstance(ordered_ids, list) or not all(type(x) is int for x in ordered_ids) or type(expected_revision) is not int:
         raise StreamerError(422, "並び替え要求の形式が不正です")
     with engine.begin() as connection:
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
         current_rev = get_order_revision(connection)
         if current_rev != expected_revision:
             raise StreamerError(409, "一覧が別の操作で更新されています。最新の並び順を確認してください")

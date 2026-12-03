@@ -6,10 +6,10 @@ from datetime import UTC, datetime
 
 import pytest
 
-from live_recorder_windows.capture import ACCOUNT, Broadcast, Comment, safe_streamer_dir
+from live_recorder_windows.capture import Broadcast, Comment, safe_streamer_dir
 from live_recorder_windows.configuration import read_toml
 from live_recorder_windows.database import broadcasts, open_database, sessions
-from live_recorder_windows.monitor import MonitorScheduler, ProbeResult
+from live_recorder_windows.monitor import MonitorScheduler, ProbeResult, max_patrol_interval_seconds
 from live_recorder_windows.recorder import Events
 from live_recorder_windows.retry_budget import (
     budget_owner_key,
@@ -29,9 +29,21 @@ from live_recorder_windows.streamers import (
     parse_streamer_input,
     reorder_streamers,
     update_streamer,
+    validate_account,
 )
 from live_recorder_windows.tiktok import TikTokCommentBuffer, parse_room_response
 from live_recorder_windows.twitcasting import parse_ws_anonymous_number, probe_current_live_response
+
+
+def test_max_patrol_interval_follows_monitored_count():
+    assert max_patrol_interval_seconds(45, 3, 0) is None
+    assert max_patrol_interval_seconds(45, 3, 1) == 3
+    assert max_patrol_interval_seconds(45, 3, 2) == 3
+    assert max_patrol_interval_seconds(45, 3, 3) == pytest.approx((60 / 45 + 0.1) * 3)
+    assert max_patrol_interval_seconds(45, 3, 2, halved=True) == pytest.approx((60 / 45 + 0.1) * 4)
+    assert max_patrol_interval_seconds(10, 8, 1) == 8
+    assert max_patrol_interval_seconds(5, 8, 1) == pytest.approx(60 / 5 + 0.1)
+    assert max_patrol_interval_seconds(5, 8, 3) == pytest.approx((60 / 5 + 0.1) * 3)
 
 
 def test_streamer_input_normalization_and_rejection():
@@ -41,6 +53,14 @@ def test_streamer_input_normalization_and_rejection():
     assert parse_instant_url("https://m.tiktok.com/@alpha/live", dedicated=False) == (
         "tiktok", "alpha", "https://www.tiktok.com/@alpha/live",
     )
+    assert parse_instant_url(
+        "https://www.tiktok.com/@alpha/live?foo=1&next=%2Fignored", dedicated=False,
+    ) == ("tiktok", "alpha", "https://www.tiktok.com/@alpha/live")
+    assert parse_instant_url(
+        "https://m.tiktok.com/@User_Name.1/live?is_from_webapp=1", dedicated=False,
+    ) == ("tiktok", "user_name.1", "https://www.tiktok.com/@user_name.1/live")
+    with pytest.raises(StreamerError):
+        parse_instant_url("https://www.tiktok.com/@alpha/live?foo=1#room", dedicated=False)
     for bad_plat, bad_val in [
         ("tiktok", "a..b"),
         ("tiktok", "https://www.tiktok.com/@alpha/live?foo=1"),
@@ -69,7 +89,16 @@ def test_twitcasting_colon_usernames_and_encoded_urls(tmp_path):
             "twitcasting", expected_id, f"https://twitcasting.tv/{expected_id}",
         )
         assert parse_streamer_input("twitcasting", raw_url) == ("twitcasting", expected_id)
-        assert ACCOUNT.fullmatch(expected_id)
+        assert validate_account("twitcasting", expected_id) == expected_id
+    for raw_url, expected_id in [
+        ("https://twitcasting.tv/c:foo?x=1", "c:foo"),
+        ("https://twitcasting.tv/c%3Asample_01?ref=%2E%2E%2Fsecret", "c:sample_01"),
+    ]:
+        assert parse_instant_url(raw_url, dedicated=False) == (
+            "twitcasting", expected_id, f"https://twitcasting.tv/{expected_id}",
+        )
+        with pytest.raises(StreamerError):
+            parse_streamer_input("twitcasting", raw_url)
 
     for bad_url in [
         "https://twitcasting.tv/:foo",
@@ -78,7 +107,9 @@ def test_twitcasting_colon_usernames_and_encoded_urls(tmp_path):
         "https://twitcasting.tv/c:..",
         "https://twitcasting.tv/c:a..b",
         "https://twitcasting.tv/c%2Ffoo",
-        "https://twitcasting.tv/c:foo?x=1",
+        "https://twitcasting.tv/c:foo#frag",
+        "https://user:pass@twitcasting.tv/foo?x=1",
+        "https://twitcasting.tv/c:foo?x=1#live",
     ]:
         with pytest.raises(StreamerError):
             parse_instant_url(bad_url, dedicated=False)
@@ -150,7 +181,7 @@ def test_tiktok_room_parser_and_comment_buffer():
     # status==2 without streamId falls back to roomId; without either ID it remains UNKNOWN.
     room_only = b'{"data":{"liveRoom":{"status":2,"roomId":"111222"}}}'
     p_room = parse_room_response("alice", 200, "application/json", room_only)
-    assert p_room.state == "LIVE" and p_room.stream_id == "111222" and p_room.room_id == "111222"
+    assert p_room.state == "LIVE" and p_room.stream_id is None and p_room.room_id == "111222"
     no_id = b'{"data":{"liveRoom":{"status":2}}}'
     assert parse_room_response("alice", 200, "application/json", no_id).state == "UNKNOWN"
     assert parse_room_response("alice", 200, "application/json", b'{"data":{"liveRoom":{"status":4}}}').state == "OFFLINE"
@@ -182,6 +213,12 @@ def test_twitcasting_probe_and_anonymous_ws_matching():
     assert parse_ws_anonymous_number({"movie_id": "123", "id": "555", "isAnonymous": True, "author": {"name": "匿名コメント#23"}}, "123") == ("555", 23)
     assert parse_ws_anonymous_number({"movie_id": "999", "id": "555", "isAnonymous": True, "author": {"name": "匿名コメント#23"}}, "123") is None
     assert parse_ws_anonymous_number({"movie_id": "123", "id": "555", "isAnonymous": False, "author": {"name": "匿名コメント#23"}}, "123") is None
+    assert parse_ws_anonymous_number(
+        {"type": "comment", "id": 989, "isAnonymous": True, "author": {"name": "匿名コメント#989"}}, "777",
+    ) == ("989", 989)
+    assert parse_ws_anonymous_number(
+        {"type": "gift", "id": 989, "isAnonymous": True, "author": {"name": "匿名コメント#989"}}, "777",
+    ) is None
 
 
 def test_retry_budget_suppression_gaps_and_monitor_grace(tmp_path):
@@ -230,6 +267,10 @@ def test_retry_budget_suppression_gaps_and_monitor_grace(tmp_path):
                 self.active_item = None
             def start_auto(self, b, sid):
                 return None
+            def open_session_id(self, platform, account, external_id=None):
+                return None
+            def close_open_session(self, session_id, *, reason, unconfirmed=False):
+                return False
 
         stub = StubRecorder()
         probes = [
@@ -294,16 +335,17 @@ def test_tiktok_status_1_no_backoff_stream_id_fallback_and_no_double_probe(tmp_p
     # status==2 with roomId only falls back to roomId as LIVE; with neither streamId nor roomId it stays UNKNOWN.
     room_only = json.dumps({"data": {"liveRoom": {"status": 2, "roomId": "room-123"}}}).encode("utf-8")
     p_room_fb = parse_room_response("alice", 200, "application/json", room_only)
-    assert p_room_fb.state == "LIVE" and p_room_fb.stream_id == "room-123" and p_room_fb.room_id == "room-123"
+    assert p_room_fb.state == "LIVE" and p_room_fb.stream_id is None and p_room_fb.room_id == "room-123"
 
     no_id = json.dumps({"data": {"liveRoom": {"status": 2}}}).encode("utf-8")
     p_no_id = parse_room_response("alice", 200, "application/json", no_id)
     assert p_no_id.state == "UNKNOWN" and p_no_id.reason == "live_without_stream_id" and p_no_id.backoff is False
 
     # TikTokCommentBuffer with roomId fallback verifies by matching room_id even if SDK observes a distinct stream_id.
-    fb_buf = TikTokCommentBuffer("room-123", "room-123")
+    fb_buf = TikTokCommentBuffer(None, "room-123")
     assert fb_buf.verify("real-stream-999", "room-123") is True
-    fb_buf_bad = TikTokCommentBuffer("room-123", "room-123")
+    fb_buf_bad = TikTokCommentBuffer(None, "room-123")
+    assert not TikTokCommentBuffer("same-number", "same-number").verify("different-stream", "same-number")
     assert fb_buf_bad.verify("real-stream-999", "other-room-456") is False
 
     # 3) probe_room matches Streamlink 8.6.3 URL/params and reserves against MONITOR_MAX_PER_MIN (10/min)
@@ -342,6 +384,12 @@ def test_tiktok_status_1_no_backoff_stream_id_fallback_and_no_double_probe(tmp_p
                 started_auto.append((b, sid))
                 return {"session_id": "s1"}
 
+            def open_session_id(self, platform, account, external_id=None):
+                return None
+
+            def close_open_session(self, session_id, *, reason, unconfirmed=False):
+                return False
+
         live_b = Broadcast("tiktok", "alice", "stream-nested-999", "live!", room_id="room-123")
         sequence = [
             ProbeResult("UNKNOWN", None, "status_1_ambiguous", backoff=False),
@@ -356,6 +404,8 @@ def test_tiktok_status_1_no_backoff_stream_id_fallback_and_no_double_probe(tmp_p
             return sequence.pop(0)
 
         sched = MonitorScheduler(settings, engine, StubRecorder(), Events(), probe_fn=_probe)
+        settings["monitoring"]["tiktok_monitor_rate"] = 0.005
+        assert sched.diagnostics()["tiktok"]["configured_rate"] == 0.005
         sched._tick_once("tiktok", now_monotonic=100.0)
         sched._tick_once("tiktok", now_monotonic=131.0)  # Must NOT be skipped by backoff! (past 30s per-streamer gap)
         assert probe_calls["n"] == 2
@@ -435,14 +485,14 @@ def test_tiktok_disconnect_loop_prevention_diagnostics_and_headers(tmp_path):
     assert "secret123" not in summary
     assert "abc" not in summary
     assert "sid=xyz" not in summary
-    assert "?[REDACTED]" in summary
-    assert redact_diagnostic("https://example.com/a?auth_key=topsecret") == "https://example.com/a?[REDACTED]"
+    assert "https://" not in summary
+    assert redact_diagnostic("https://example.com/a?auth_key=topsecret") == "[REDACTED URL]"
+    assert "unlabelled-secret" not in _summarize_stderr(b"Error: unlabelled-secret")
 
     # 2) MonitorScheduler does NOT restart auto recording when retry_budgets is backoff_waiting or retry_exhausted.
     engine = open_database(tmp_path / "loop.sqlite3", 5000)
     try:
         _, settings = read_toml(Path("config.toml"))
-        settings["paths"]["existing_roots_confirmed"] = True
         settings["comments"]["collection"]["late_receive_wait_seconds"] = 5
         s = create_streamer(engine, platform="tiktok", identifier="loop_user")
         bcast = Broadcast("tiktok", "loop_user", "stream-loop-1", "title", room_id="room-1", streamer_id=s["id"])
@@ -459,6 +509,10 @@ def test_tiktok_disconnect_loop_prevention_diagnostics_and_headers(tmp_path):
             def start_auto(self, b, sid):
                 started.append((b, sid))
                 return {"session_id": "s1"}
+            def open_session_id(self, platform, account, external_id=None):
+                return None
+            def close_open_session(self, session_id, *, reason, unconfirmed=False):
+                return False
 
         sched = MonitorScheduler(
             settings, engine, StubRecorder(), Events(),
@@ -483,9 +537,10 @@ def test_tiktok_disconnect_loop_prevention_diagnostics_and_headers(tmp_path):
         #    and records diagnostic stderr/return_code in collection_gaps.
         rec_root = tmp_path / "rec"
         rec_root.mkdir()
+        settings["recording"]["streamlink"]["retry_initial_delay_seconds"] = 1
         bcast2 = Broadcast("tiktok", "loop_user", "stream-loop-2", "title", room_id="room-2", streamer_id=s["id"])
 
-        def _fake_capture_stream(url, quality, raw, sl_cfg, deadline, stop, movie_id, check_cap, *, platform=None, diagnostics_out=None):
+        def _fake_capture_stream(url, quality, raw, sl_cfg, deadline, stop, movie_id, check_cap, *, platform=None, diagnostics_out=None, tiktok_identity=None, on_raw_ready=None):
             if diagnostics_out is not None:
                 diagnostics_out.update({
                     "return_code": 1,
@@ -500,6 +555,11 @@ def test_tiktok_disconnect_loop_prevention_diagnostics_and_headers(tmp_path):
             return "failed"
 
         t0 = time.monotonic()
+
+        def _recheck_after_wait():
+            assert time.monotonic() - t0 >= 0.95
+            return False
+
         with (
             patch.object(capture_mod, "capture_stream", side_effect=_fake_capture_stream),
             pytest.raises(ValueError, match="書込済み映像データがありません"),
@@ -507,7 +567,7 @@ def test_tiktok_disconnect_loop_prevention_diagnostics_and_headers(tmp_path):
             capture_mod.run_capture(
                 engine, settings, rec_root, bcast2, "https://www.tiktok.com/@loop_user/live",
                 "best", 30.0, _slow_comments, threading.Event(),
-                identifier="b" * 32, mode="auto", recheck_live=lambda: False,
+                identifier="b" * 32, mode="auto", recheck_live=_recheck_after_wait,
             )
         elapsed = time.monotonic() - t0
         assert elapsed < 2.0, f"Expected immediate stop without 5s late_wait, took {elapsed:.2f}s"
@@ -578,11 +638,11 @@ def test_tiktok_rate_redesign_advanced_settings_and_403_no_global_cooldown(tmp_p
     legacy_cfg.write_text("\n".join(legacy_lines) + "\n", encoding="utf-8")
     _, loaded = load_configuration(Path("config.toml").resolve(), legacy_cfg.resolve())
     assert loaded["monitoring"]["tiktok_min_gap_seconds"] == 3.0
-    assert loaded["monitoring"]["tiktok_per_streamer_interval_seconds"] == 30
+    assert loaded["monitoring"]["tiktok_per_streamer_interval_seconds"] == 8
     assert loaded["monitoring"]["twitcasting_min_gap_seconds"] == 1.0
-    assert loaded["monitoring"]["twitcasting_per_streamer_interval_seconds"] == 15
+    assert loaded["monitoring"]["twitcasting_per_streamer_interval_seconds"] == 3
 
-    # 3) Per-streamer polling intervals enforced in MonitorScheduler (TikTok 30s, TwitCasting 15s).
+    # 3) Per-streamer polling intervals enforced in MonitorScheduler (TikTok 8s, TwitCasting 3s).
     _, settings = read_toml(Path("config.toml"))
     settings["monitoring"]["tiktok_min_gap_seconds"] = 0.0
     settings["monitoring"]["twitcasting_min_gap_seconds"] = 0.0
@@ -600,6 +660,10 @@ def test_tiktok_rate_redesign_advanced_settings_and_403_no_global_cooldown(tmp_p
                 return None
             def start_auto(self, b, sid):
                 return None
+            def open_session_id(self, platform, account, external_id=None):
+                return None
+            def close_open_session(self, session_id, *, reason, unconfirmed=False):
+                return False
 
         def _probe(p, a):
             calls[p] += 1
@@ -607,17 +671,22 @@ def test_tiktok_rate_redesign_advanced_settings_and_403_no_global_cooldown(tmp_p
 
         sched = MonitorScheduler(settings, engine, StubRecorder(), Events(), probe_fn=_probe)
         sched._tick_once("tiktok", now_monotonic=100.0)
-        sched._tick_once("tiktok", now_monotonic=112.0)  # +12s (< 30s) -> skipped!
-        sched._tick_once("tiktok", now_monotonic=129.0)  # +29s (< 30s) -> skipped!
+        sched._tick_once("tiktok", now_monotonic=107.0)  # +7s (< 8s) -> skipped!
         assert calls["tiktok"] == 1
-        sched._tick_once("tiktok", now_monotonic=130.0)  # +30s -> allowed!
+        sched._tick_once("tiktok", now_monotonic=108.0)  # +8s -> allowed!
         assert calls["tiktok"] == 2
 
         sched._tick_once("twitcasting", now_monotonic=100.0)
-        sched._tick_once("twitcasting", now_monotonic=110.0)  # +10s (< 15s) -> skipped!
+        sched._tick_once("twitcasting", now_monotonic=102.0)  # +2s (< 3s) -> skipped!
         assert calls["twitcasting"] == 1
-        sched._tick_once("twitcasting", now_monotonic=115.0)  # +15s -> allowed!
+        sched._tick_once("twitcasting", now_monotonic=103.0)  # +3s -> allowed!
         assert calls["twitcasting"] == 2
+        interval = (60.0 / settings["monitoring"]["twitcasting_monitor_rate"]) + 0.1
+        skipped = sched._status["twitcasting"].skipped_internal
+        assert sched._patrol_delay("twitcasting", 103.0, 0.0, interval) == pytest.approx(interval)
+        assert sched._patrol_delay("twitcasting", 105.0, 0.0, interval) == pytest.approx(1.0)
+        assert sched._patrol_delay("twitcasting", 106.0, 0.0, interval) == 0
+        assert sched._status["twitcasting"].skipped_internal == skipped
     finally:
         engine.dispose()
 

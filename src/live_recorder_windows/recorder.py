@@ -16,13 +16,42 @@ from uuid import uuid4
 
 import sqlalchemy as sa
 
-from .capture import Broadcast, Comment, run_capture
+from .capture import (
+    Broadcast,
+    Comment,
+    _finish_open_session,
+    converge_comment_state,
+    ensure_broadcast,
+    find_broadcast,
+    recover_publishing_segments,
+    recover_recording_parts,
+    run_capture,
+    same_tiktok_live,
+    tiktok_identity,
+)
+from .comment_srt import SegmentClock, assign_comments
 from .database import broadcasts, collection_gaps, comments, segments, sessions, streamers
-from .logs import redact
-from .retry_budget import record_gap, suppress_broadcast_auto
+from .logs import redact_diagnostic
+from .retry_budget import is_auto_recording_blocked, record_gap, suppress_broadcast_auto
 from .streamers import StreamerError, canonical_watch_url, ensure_unregistered_streamer, parse_instant_url
 
 logger = logging.getLogger("live_recorder_windows")
+
+# 録画メトリクスの内部確認。ブラウザの取得周期や外部監視枠とは独立し、設定では変えない。
+METRICS_INTERVAL_MS = 250
+
+
+def _external_matches(platform: str, stored_external: str | None, stored_room: str | None, observed: str) -> bool:
+    if platform != "tiktok":
+        return stored_external == observed
+    known_stream, known_room = tiktok_identity(stored_external, stored_room)
+    observed_stream, observed_room = tiktok_identity(observed, None)
+    if observed_room and not observed_stream:
+        return same_tiktok_live(known_stream, known_room, None, observed_room)
+    # 照会側が生のRoom IDだけのときも、保存済みStream IDを別配信にしない。
+    if observed_stream and known_room == observed_stream and known_stream != observed_stream:
+        return same_tiktok_live(known_stream, known_room, None, observed_stream)
+    return same_tiktok_live(known_stream, known_room, observed_stream, observed_room)
 
 INSTANT_SECONDS = 24 * 3600
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{8,64}", re.ASCII)
@@ -52,11 +81,12 @@ class Events:
 
     def _publish(self, regions) -> None:
         for queue in list(self.subscribers):
+            payload = regions
             if queue.full():
                 while not queue.empty():
                     queue.get_nowait()
-                regions = ("*",)
-            queue.put_nowait(regions)
+                payload = ("*",)
+            queue.put_nowait(payload)
 
     def subscribe(self) -> asyncio.Queue:
         if len(self.subscribers) >= self.MAX_SUBSCRIBERS:
@@ -80,6 +110,7 @@ class Active:
     broadcast_id: int | None = None
     streamer_id: int | None = None
     external_id: str | None = None
+    room_id: str | None = None
     thread: threading.Thread | None = None
     stopping: bool = False
     manual_stop: bool = False
@@ -102,57 +133,150 @@ class Recorder:
         self.active: dict[str, Active] = {}
         self.requests: dict[str, dict] = {}
         self.failures: deque[dict] = deque(maxlen=20)
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.ready_media = False
+        self._uncertain: dict[tuple[str, str], dict] = {}
+        self.auto_holds: dict[tuple[str, str], str] = {}
         self.ticker_stop = threading.Event()
+        self._reset_live_changes()
 
     # ------------------------------------------------------------ 起動・終了
     def recover_interrupted(self) -> int:
-        """前回の取得中断を確定せず保留に収束させる（媒体の仮ファイルは削除しない）。"""
+        """未確定の取得は閉じない。held のまま同一LIVEの再確認で同じセッションへ戻せるようにする。"""
         now_iso = datetime.now(UTC).isoformat()
+        settings = self.settings if hasattr(self, "settings") else None
+        if settings is not None:
+            recover_publishing_segments(self.engine, settings)
+        recover_recording_parts(self.engine, now_iso, settings)
         with self.engine.begin() as connection:
-            interrupted_ids = connection.scalars(sa.select(sessions.c.id).where(sessions.c.ended_at.is_(None))).all()
-            result = connection.execute(sessions.update().where(sessions.c.ended_at.is_(None)).values(
-                ended_at=now_iso, recording_state="held", comment_state="failed", end_reason="interrupted",
-            ))
-            if interrupted_ids:
+            rows = connection.execute(sa.select(sessions, streamers.c.monitoring_enabled, streamers.c.registered,
+                                               streamers.c.archived_at).select_from(
+                sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id).outerjoin(
+                    streamers, broadcasts.c.streamer_id == streamers.c.id,
+                )
+            ).where(sessions.c.ended_at.is_(None))).all()
+            for row in rows:
+                unmonitored_instant = row.mode == "instant" and not (
+                    row.registered and row.monitoring_enabled and row.archived_at is None
+                )
+                if row.manual_stop or unmonitored_instant:
+                    _finish_open_session(
+                        connection, row, reason="manual_stop" if row.manual_stop else "ended_unconfirmed",
+                        unconfirmed=not row.manual_stop,
+                    )
+                    continue
+                values = {"recording_state": "held", "end_reason": "interrupted"}
+                next_comment = converge_comment_state(row)
+                if next_comment is not None:
+                    values["comment_state"] = next_comment
+                connection.execute(sessions.update().where(sessions.c.id == row.id, sessions.c.ended_at.is_(None)).values(**values))
+            if rows:
                 connection.execute(segments.update().where(
-                    segments.c.session_id.in_(interrupted_ids), segments.c.state == "pending",
+                    segments.c.session_id.in_([row.id for row in rows]),
+                    segments.c.state == "pending",
                 ).values(state="held", wall_ended_at=now_iso))
-        return result.rowcount
+        for row in rows:
+            record_gap(
+                self.engine, session_id=row.id, job_kind="recording",
+                gap_kind="worker_restart", reason="worker_restart",
+            )
+        return len(rows)
+
+    def open_session_id(
+        self, platform: str, account: str, external_id: Broadcast | str | None = None, mode: str | None = None,
+    ) -> str | None:
+        """同一アカウントの未終了セッション。配信IDと方式を渡したときはその組だけを返す。"""
+        with self.engine.connect() as connection:
+            expected_id = None
+            if isinstance(external_id, Broadcast):
+                match = find_broadcast(connection, external_id)
+                if match is None:
+                    return None
+                expected_id = match.id
+            rows = connection.execute(
+                sa.select(
+                    sessions.c.id, sessions.c.mode, sessions.c.broadcast_id, broadcasts.c.external_id, broadcasts.c.room_id,
+                )
+                .select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id))
+                .where(
+                    sessions.c.ended_at.is_(None),
+                    broadcasts.c.platform == platform,
+                    broadcasts.c.account == account,
+                ).order_by(sessions.c.started_at.desc(), sessions.c.id.desc())
+            ).all()
+        matched = [
+            row.id for row in rows
+            if (external_id is None or row.broadcast_id == expected_id
+                or (isinstance(external_id, str) and _external_matches(platform, row.external_id, row.room_id, external_id)))
+            and (mode is None or row.mode == mode)
+        ]
+        return next(iter(matched), None)
+
+    def close_open_session(self, session_id: str, *, reason: str, unconfirmed: bool = False) -> bool:
+        """再開しないと分かった未終了セッションだけを確定終了する。保存済みコメントは失敗で上書きしない。"""
+        with self.lock, self.engine.begin() as connection:
+            if session_id in self.active:
+                return False
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            row = connection.execute(
+                sa.select(sessions).where(sessions.c.id == session_id, sessions.c.ended_at.is_(None))
+            ).first()
+            if row is None:
+                return False
+            _finish_open_session(connection, row, reason=reason, unconfirmed=unconfirmed)
+        return True
 
     def start_ticker(self) -> None:
         threading.Thread(target=self._tick, name="metrics", daemon=True).start()
 
+    def _reset_live_changes(self) -> None:
+        self._live_badges: set[tuple] = set()
+        self._live_labels: set[tuple] = set()
+        self._live_sizes = None
+        self._live_comments = None
+
+    def _notify_live_changes(self, rows: list[dict]) -> None:
+        """バッジや見出しが変わるときだけ一覧を作り直す。サイズと件数は数値更新に分ける。"""
+        badges = {
+            (row["id"], row["registered"], row["recording"], row["comment_state"], row["stopping"])
+            for row in rows
+        }
+        labels = {(row["id"], row["broadcast_id"], row["broadcast_ended"], row["title"]) for row in rows}
+        sizes = tuple(sorted((row["id"], row["size_bytes"]) for row in rows))
+        comments = tuple(sorted((row["id"], row["comments"]) for row in rows))
+        if badges != self._live_badges or labels != self._live_labels:
+            regions = ["sessions"]
+            if badges != self._live_badges:
+                regions.append("streamers")
+            self.events.notify(*regions)
+        else:
+            regions = []
+            if sizes != self._live_sizes or comments != self._live_comments:
+                regions.append("metrics")
+            if comments != self._live_comments:
+                regions.append("comments")
+            if regions:
+                self.events.notify(*regions)
+        self._live_badges = badges
+        self._live_labels = labels
+        self._live_sizes = sizes
+        self._live_comments = comments
+
     def _tick(self) -> None:
-        last = None
-        registered = set()
-        interval = self.settings["web"]["refresh_fast_ms"] / 1000
-        while not self.ticker_stop.wait(interval):
+        while not self.ticker_stop.wait(METRICS_INTERVAL_MS / 1000):
             if not self.active:
-                last, registered = None, set()
+                self._reset_live_changes()
                 continue
             try:
                 rows = self.active_rows()
-            except sa.exc.SQLAlchemyError:
-                continue
-            current = [(row["id"], row["size_bytes"], row["comments"]) for row in rows]
-            now_registered = {row["id"] for row in rows if row["registered"]}
-            if now_registered != registered:
-                registered = now_registered
-                self.events.notify("sessions", "dashboard")
-            elif current != last:
-                self.events.notify("metrics")
-            last = current
+                self._notify_live_changes(rows)
+            except Exception as exc:
+                logger.warning("metrics refresh failed: %s", type(exc).__name__)
 
     def shutdown(self, timeout: float | None = None) -> None:
         self.ticker_stop.set()
         with self.lock:
             items = list(self.active.values())
-        for item in items:
-            item.stopping = True
-            item.end_reason = item.end_reason or "shutdown"
-            item.stop.set()
         if timeout is None:
             runtime_cfg = self.settings["runtime"]
             timeout = min(
@@ -160,17 +284,60 @@ class Recorder:
                 float(runtime_cfg["force_stop_boundary_seconds"]),
             )
         deadline = time.monotonic() + max(0.0, timeout)
+        with self.lock:
+            for item in items:
+                item.stopping = True
+                item.end_reason = item.end_reason or "shutdown"
+                item.stop.end_reason = item.end_reason
+                item.stop.shutdown_deadline = deadline
+                item.stop.set()
         for item in items:
             if item.thread and item.thread.is_alive():
                 item.thread.join(max(0.0, deadline - time.monotonic()))
 
     # ------------------------------------------------------------ 開始（共通経路）
     def availability(self) -> tuple[bool, str]:
+        media_ready = getattr(self.target, "media_ready", None)
+        if callable(media_ready):
+            self.ready_media = bool(media_ready(self.settings, self.recording))
         if self.settings["runtime"]["disable_scheduler"]:
             return False, "保守モード（disable_scheduler）のため新規開始を抑止しています"
         if not self.ready_media:
-            return False, "録画先の保護条件が未確認のため録画を開始できません"
+            return False, "保存先が使えないため録画を開始できません"
         return True, ""
+
+    def clear_auto_hold(self, platform: str, account: str) -> None:
+        """自動録画を見送る理由が消えたとき、一覧の表示も消す。"""
+        self._set_auto_hold(platform, account, None)
+
+    def auto_hold(self, platform: str, account: str) -> str | None:
+        with self.lock:
+            return self.auto_holds.get((platform, account))
+
+    def _set_auto_hold(self, platform: str, account: str, code: str | None) -> None:
+        key = (platform, account)
+        with self.lock:
+            previous = self.auto_holds.get(key)
+            if code is None:
+                self.auto_holds.pop(key, None)
+            else:
+                self.auto_holds[key] = code
+            changed = self.auto_holds.get(key) != previous
+        if changed:
+            self.events.notify("streamers")
+
+    def _retarget(self, item: Active, session_id: str) -> None:
+        """同一LIVEの未終了セッションへ、開始時に発行したIDを付け替える。"""
+        if session_id == item.id:
+            return
+        old = item.id
+        with self.lock:
+            self.active.pop(old, None)
+            item.id = session_id
+            self.active[session_id] = item
+            for payload in self.requests.values():
+                if payload.get("session_id") == old:
+                    payload["session_id"] = session_id
 
     def find_active_for_account(self, platform: str, account: str) -> Active | None:
         with self.lock:
@@ -190,6 +357,8 @@ class Recorder:
         with self.lock:
             if request_id in self.requests:
                 return self.requests[request_id]
+            if not self._flush_uncertain(platform, account):
+                raise Rejected(409, "前回の終了記録が保存できていません。データベースの復旧後に再試行してください")
             ok, reason = self.availability()
             if not ok:
                 raise Rejected(409, reason)
@@ -221,88 +390,129 @@ class Recorder:
         self.events.notify("sessions", "dashboard")
         return result
 
-    def start_auto(self, broadcast: Broadcast, streamer_id: int) -> dict | None:
+    def start_auto(self, broadcast: Broadcast, streamer_id: int, *, resume_instant: bool = False) -> dict | None:
         """監視検知からの自動録画開始（インスタントと同じ共通予約・排他経路）。"""
         with self.lock:
+            if not self._flush_uncertain(broadcast.platform, broadcast.account):
+                logger.warning(
+                    "auto recording skipped platform=%s account=%s reason=end_state_unpersisted",
+                    broadcast.platform, broadcast.account,
+                )
+                self._set_auto_hold(broadcast.platform, broadcast.account, "end_state_unpersisted")
+                return None
             ok, reason = self.availability()
             if not ok:
+                code = "scheduler_disabled" if "disable_scheduler" in reason else "media_unavailable"
                 logger.warning("auto recording skipped platform=%s account=%s reason=%s", broadcast.platform, broadcast.account, reason)
+                self._set_auto_hold(broadcast.platform, broadcast.account, code)
                 return None
             if len(self.active) >= self.settings["recording"]["max_concurrent_recordings"]:
                 logger.warning("auto recording skipped platform=%s account=%s reason=max_concurrent_recordings", broadcast.platform, broadcast.account)
+                self._set_auto_hold(broadcast.platform, broadcast.account, "max_concurrent_recordings")
                 return None
             for existing in self.active.values():
                 if existing.platform == broadcast.platform and existing.account == broadcast.account:
+                    self._set_auto_hold(broadcast.platform, broadcast.account, None)
                     return None
             if broadcast.platform == "twitcasting":
                 try:
                     self._require_twitcasting()
                 except Rejected as exc:
                     logger.warning("auto recording skipped platform=twitcasting account=%s reason=%s", broadcast.account, exc.message)
+                    self._set_auto_hold(broadcast.platform, broadcast.account, "twitcasting_auth")
                     return None
                 runner = self._run_twitcasting
             elif broadcast.platform == "tiktok":
                 runner = self._run_tiktok
             else:
+                self._set_auto_hold(broadcast.platform, broadcast.account, None)
                 return None
+            with self.engine.connect() as connection:
+                registered = connection.execute(sa.select(streamers.c.recording_enabled).where(
+                    streamers.c.id == streamer_id, streamers.c.platform == broadcast.platform,
+                    streamers.c.normalized_id == broadcast.account, streamers.c.registered.is_(True),
+                    streamers.c.archived_at.is_(None), streamers.c.monitoring_enabled.is_(True),
+                )).first()
+                if registered is None or not (registered.recording_enabled or resume_instant):
+                    self._set_auto_hold(broadcast.platform, broadcast.account, None)
+                    return None
+                row = find_broadcast(connection, broadcast)
+                if row and (row.platform_ended_at or (not resume_instant and (
+                    row.auto_suppressed_at or is_auto_recording_blocked(self.engine, row.id, connection=connection)[0]
+                ))):
+                    self._set_auto_hold(broadcast.platform, broadcast.account, None)
+                    return None
             url = canonical_watch_url(broadcast.platform, broadcast.account)
+            mode = "instant" if resume_instant else "auto"
+            parked = self.open_session_id(broadcast.platform, broadcast.account, broadcast, mode=mode)
+            if resume_instant and not parked:
+                self._set_auto_hold(broadcast.platform, broadcast.account, None)
+                return None
             item = Active(
-                uuid4().hex, broadcast.platform, broadcast.account, "auto",
+                parked or uuid4().hex, broadcast.platform, broadcast.account, mode,
                 datetime.now(UTC), threading.Event(), streamer_id=streamer_id,
-                external_id=broadcast.external_id, initial_broadcast=broadcast,
+                external_id=broadcast.external_id, room_id=broadcast.room_id, initial_broadcast=broadcast,
             )
             item.thread = threading.Thread(target=self._guard, args=(item, runner, url), name="capture-" + item.id[:8])
             self.active[item.id] = item
+            self._set_auto_hold(broadcast.platform, broadcast.account, None)
             item.thread.start()
         self.events.notify("sessions", "dashboard", "streamers")
-        return {"session_id": item.id, "state": "accepted", "platform": broadcast.platform, "mode": "auto"}
+        return {"session_id": item.id, "state": "accepted", "platform": broadcast.platform, "mode": mode}
+
+    def _bind_broadcast(self, item: Active, broadcast_id: int) -> None:
+        item.broadcast_id = broadcast_id
+        with self.engine.connect() as connection:
+            row = connection.execute(sa.select(broadcasts).where(broadcasts.c.id == broadcast_id)).mappings().first()
+        if row is None:
+            return
+        if row["platform"] == "tiktok":
+            stream_id, room_id = tiktok_identity(row["external_id"], row["room_id"])
+            item.external_id = stream_id or room_id
+            item.room_id = room_id or item.room_id
+            return
+        item.external_id = row["external_id"]
 
     def _require_twitcasting(self) -> None:
         names = self.settings["credentials"]
         if not (self.secrets.get(names["twitcasting_client_id_env"]) and self.secrets.get(names["twitcasting_client_secret_env"])):
-            raise Rejected(409, "ツイキャスの認証情報が未設定です（設定の詳細設定で登録し、再起動してください）")
+            raise Rejected(409, "ツイキャスの認証情報が未設定です（設定の認証情報で登録し、再起動してください）")
 
     def _guard(self, item: Active, runner, url: str) -> None:
         error = None
+        item.stop.capture_admission_lock = self.lock
         try:
-            runner(item, url)
+            if not item.stop.is_set():
+                runner(item, url)
         except Exception as exc:
             error = str(exc) or type(exc).__name__
         finally:
-            with self.lock:
-                self.active.pop(item.id, None)
-            # 停止理由・手動停止フラグ・配信単位自動抑止の永続化を確実にする
-            with self.engine.begin() as connection:
-                row = connection.execute(
-                    sa.select(sessions.c.id, sessions.c.broadcast_id, sessions.c.ended_at).where(sessions.c.id == item.id)
-                ).first()
-                if row is not None:
-                    reason = item.end_reason or ("manual_stop" if item.manual_stop else ("failed" if error else "completed"))
-                    connection.execute(sessions.update().where(sessions.c.id == item.id).values(
-                        end_reason=reason, manual_stop=item.manual_stop, ended_unconfirmed=item.ended_unconfirmed,
-                    ))
-                    if item.manual_stop:
-                        suppress_broadcast_auto(self.engine, row.broadcast_id, "manual_stop")
-                    # 配信者の最終録画日時を更新
-                    bid = row.broadcast_id
-                    sid = connection.scalar(sa.select(broadcasts.c.streamer_id).where(broadcasts.c.id == bid))
-                    if sid is not None:
-                        connection.execute(streamers.update().where(streamers.c.id == sid).values(
-                            last_recorded_at=datetime.now(UTC).isoformat(),
-                        ))
-            if item.manual_stop:
-                try:
-                    record_gap(self.engine, session_id=item.id, job_kind="recording", gap_kind="manual_stop", reason="manual_stop")
-                    record_gap(self.engine, session_id=item.id, job_kind="comment", gap_kind="manual_stop", reason="manual_stop")
-                except sa.exc.SQLAlchemyError:
-                    pass
+            reason = item.end_reason or getattr(item.stop, "end_reason", None) or (
+                "manual_stop" if item.manual_stop else ("failed" if error else "completed")
+            )
+            pending = {
+                "item_id": item.id, "manual_stop": item.manual_stop, "end_reason": reason,
+                "ended_unconfirmed": item.ended_unconfirmed, "error": error,
+            }
+            try:
+                with self.lock:
+                    self._write_end_locked(**pending)
+                    self.active.pop(item.id, None)
+                    self._uncertain.pop((item.platform, item.account), None)
+            except Exception:
+                logger.exception(
+                    "capture end persist failed platform=%s account=%s", item.platform, item.account,
+                )
+                with self.lock:
+                    self.active.pop(item.id, None)
+                    self._uncertain[(item.platform, item.account)] = pending
             if error:
                 logger.warning(
                     "capture failed platform=%s account=%s mode=%s reason=%s",
-                    item.platform, item.account, item.mode, redact(error)[:200],
+                    item.platform, item.account, item.mode, redact_diagnostic(error)[:200],
                 )
                 self.failures.appendleft({
-                    "at": datetime.now(UTC), "platform": item.platform, "account": item.account, "reason": error[:200],
+                    "at": datetime.now(UTC), "platform": item.platform, "account": item.account, "reason": redact_diagnostic(error)[:200],
                 })
             self.events.notify("sessions", "dashboard", "history", "system", "streamers", "speech")
 
@@ -313,7 +523,8 @@ class Recorder:
             lambda save, deadline, stop: _fixture_comments(self.recording, save, deadline, stop),
             item.stop, identifier=item.id, mode=item.mode,
             on_converged=self.on_converged,
-            on_broadcast_ready=lambda bid: setattr(item, "broadcast_id", bid),
+            on_broadcast_ready=lambda bid: self._bind_broadcast(item, bid),
+            on_session_id=lambda new_id: self._retarget(item, new_id),
         )
 
     def _run_twitcasting(self, item: Active, url: str) -> None:
@@ -326,7 +537,8 @@ class Recorder:
             (self.secrets.get(self.settings["credentials"]["twitcasting_client_id_env"]),
              self.secrets.get(self.settings["credentials"]["twitcasting_client_secret_env"])),
             INSTANT_SECONDS, streamer_id=item.streamer_id, on_converged=self.on_converged,
-            on_broadcast_ready=lambda bid: setattr(item, "broadcast_id", bid),
+            on_broadcast_ready=lambda bid: self._bind_broadcast(item, bid),
+            on_session_id=lambda new_id: self._retarget(item, new_id),
         )
 
     def _run_tiktok(self, item: Active, url: str) -> None:
@@ -338,8 +550,9 @@ class Recorder:
         record_tiktok_live(
             self.target, self.settings, self.engine, self.recording, item.account, item.stop, item.id, item.mode,
             api_key, INSTANT_SECONDS, streamer_id=item.streamer_id, on_converged=self.on_converged,
-            on_broadcast_ready=lambda bid: setattr(item, "broadcast_id", bid),
+            on_broadcast_ready=lambda bid: self._bind_broadcast(item, bid),
             initial_broadcast=item.initial_broadcast, http_client=self.tiktok_http_client,
+            on_session_id=lambda new_id: self._retarget(item, new_id),
         )
 
     # ------------------------------------------------------------ 停止（手動／設定／監視）
@@ -347,30 +560,94 @@ class Recorder:
         """利用者による手動停止：現セッション確定終了＋同一外部配信の自動録画抑止を永続化。"""
         with self.lock:
             item = self.active.get(session_id)
-        if item is None:
-            with self.engine.connect() as connection:
-                row = connection.execute(sa.select(sessions.c.ended_at).where(sessions.c.id == session_id)).first()
-            if row is None:
-                raise Rejected(404, "対象のセッションが見つかりません")
-            return {"session_id": session_id, "state": "finished"}
-        item.stopping = True
-        item.manual_stop = True
-        item.end_reason = "manual_stop"
-        item.stop.set()
+            with self.engine.begin() as connection:
+                connection.exec_driver_sql("BEGIN IMMEDIATE")
+                row = connection.execute(sa.select(sessions).where(sessions.c.id == session_id)).first()
+                if item is None:
+                    if row is None:
+                        if any(r["session_id"] == session_id for r in self.requests.values()):
+                            return {"session_id": session_id, "state": "finished"}
+                        raise Rejected(404, "対象のセッションが見つかりません")
+                    if row.ended_at is None:
+                        raise Rejected(409, "対象の取得は復旧確認中です")
+                    return {"session_id": session_id, "state": "finished"}
+                broadcast_id = row.broadcast_id if row else item.broadcast_id
+                if broadcast_id is None and item.initial_broadcast is not None:
+                    broadcast_id = ensure_broadcast(connection, item.initial_broadcast).id
+                if broadcast_id is not None:
+                    suppress_broadcast_auto(self.engine, broadcast_id, "manual_stop", connection=connection)
+                if row and not row.manual_stop:
+                    connection.execute(sessions.update().where(sessions.c.id == session_id).values(
+                        manual_stop=True, end_reason="manual_stop", ended_unconfirmed=False,
+                    ))
+                    now = datetime.now(UTC).isoformat()
+                    connection.execute(collection_gaps.insert(), [
+                        {"session_id": session_id, "job_kind": kind, "gap_kind": "manual_stop",
+                         "reason": "manual_stop", "created_at": now}
+                        for kind in ("recording", "comment")
+                    ])
+                if row is None:
+                    # Unstarted admission checks this event inside its own write transaction.
+                    item.stop.set()
+            item.stopping = True
+            item.manual_stop = True
+            item.end_reason = item.stop.end_reason = "manual_stop"
+            item.ended_unconfirmed = False
+            item.stop.set()
         self.events.notify("sessions", "dashboard")
         return {"session_id": session_id, "state": "stopping"}
 
     def stop_internal(self, session_id: str, *, reason: str, unconfirmed: bool = False) -> bool:
-        """監視・設定変更・制限による内部停止（手動停止抑止は立てない）。"""
+        """監視・設定変更・制限による内部停止。手動停止の確定を優先する。"""
         with self.lock:
             item = self.active.get(session_id)
-        if item is None:
-            return False
-        item.stopping = True
-        item.end_reason = reason
-        item.ended_unconfirmed = unconfirmed
-        item.stop.set()
+            if item is None:
+                return False
+            if item.manual_stop:
+                return True
+            item.stopping = True
+            item.end_reason = item.stop.end_reason = reason
+            item.ended_unconfirmed = unconfirmed
+            item.stop.set()
         self.events.notify("sessions", "dashboard")
+        return True
+
+    def _write_end_locked(
+        self, item_id: str, manual_stop: bool, end_reason: str, ended_unconfirmed: bool, error: str | None,
+    ) -> None:
+        """停止理由を書く。呼び出し側がロックを持っている。"""
+        with self.engine.begin() as connection:
+            row = connection.execute(
+                sa.select(sessions.c.id, sessions.c.broadcast_id, sessions.c.ended_at).where(sessions.c.id == item_id)
+            ).first()
+            if row is None:
+                return
+            reason = end_reason or ("manual_stop" if manual_stop else ("failed" if error else "completed"))
+            connection.execute(sessions.update().where(sessions.c.id == item_id).values(
+                end_reason=reason, manual_stop=manual_stop, ended_unconfirmed=ended_unconfirmed,
+            ))
+            if manual_stop and row.broadcast_id is not None:
+                suppress_broadcast_auto(self.engine, row.broadcast_id, "manual_stop", connection=connection)
+            if row.ended_at is None and (manual_stop or error):
+                full = connection.execute(sa.select(sessions).where(sessions.c.id == item_id)).one()
+                _finish_open_session(connection, full, reason=reason, unconfirmed=ended_unconfirmed)
+            bid = row.broadcast_id
+            sid = connection.scalar(sa.select(broadcasts.c.streamer_id).where(broadcasts.c.id == bid))
+            if sid is not None:
+                connection.execute(streamers.update().where(streamers.c.id == sid).values(
+                    last_recorded_at=datetime.now(UTC).isoformat(),
+                ))
+
+    def _flush_uncertain(self, platform: str, account: str) -> bool:
+        pending = self._uncertain.get((platform, account))
+        if pending is None:
+            return True
+        try:
+            self._write_end_locked(**pending)
+        except Exception:
+            logger.exception("capture end retry failed platform=%s account=%s", platform, account)
+            return False
+        self._uncertain.pop((platform, account), None)
         return True
 
     def stop_auto_for_streamer(self, platform: str, account: str) -> bool:
@@ -381,9 +658,31 @@ class Recorder:
                  if item.platform == platform and item.account == account and item.mode == "auto"),
                 None,
             )
-        if target is None:
-            return False
-        return self.stop_internal(target.id, reason="config_disabled")
+            with self.engine.connect() as connection:
+                parked = connection.scalars(sa.select(sessions.c.id).join(
+                    broadcasts, broadcasts.c.id == sessions.c.broadcast_id,
+                ).where(
+                    broadcasts.c.platform == platform, broadcasts.c.account == account,
+                    sessions.c.mode == "auto", sessions.c.ended_at.is_(None),
+                )).all()
+        stopped = self.stop_internal(target.id, reason="config_disabled") if target is not None else False
+        for session_id in parked:
+            if self.close_open_session(session_id, reason="config_disabled"):
+                stopped = True
+        return stopped
+
+    def close_unmonitored_instant(self, platform: str, account: str) -> None:
+        """監視対象から外れた復旧待ちのインスタント取得を収束させる。"""
+        with self.lock:
+            with self.engine.connect() as connection:
+                parked = connection.scalars(sa.select(sessions.c.id).join(
+                    broadcasts, broadcasts.c.id == sessions.c.broadcast_id,
+                ).where(
+                    broadcasts.c.platform == platform, broadcasts.c.account == account,
+                    sessions.c.mode == "instant", sessions.c.ended_at.is_(None),
+                )).all()
+            for session_id in parked:
+                self.close_open_session(session_id, reason="ended_unconfirmed", unconfirmed=True)
 
     # ------------------------------------------------------------ 読取
     def active_rows(self) -> list[dict]:
@@ -402,11 +701,21 @@ class Recorder:
                         size = Path(path).stat().st_size
                     except OSError:
                         size = None
+                saved = connection.execute(sa.select(
+                    sessions.c.started_at, sessions.c.comment_state, broadcasts.c.title, broadcasts.c.platform_ended_at,
+                ).join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id).where(sessions.c.id == item.id)).first()
                 count = connection.scalar(sa.select(sa.func.count()).select_from(comments).where(comments.c.session_id == item.id))
+                recording = bool(size and not getattr(item.stop, "recording_complete", False) and not item.stopping)
+                comment_state = getattr(item.stop, "comment_progress", None)
+                if comment_state is None and saved is not None and saved.comment_state != "active":
+                    comment_state = saved.comment_state
                 rows.append({
                     "id": item.id, "platform": item.platform, "account": item.account, "mode": item.mode,
-                    "started": item.started, "stopping": item.stopping, "size_bytes": size, "comments": count,
-                    "registered": path is not None,
+                    "started": datetime.fromisoformat(saved.started_at) if saved else item.started,
+                    "stopping": item.stopping, "size_bytes": size, "comments": count,
+                    "registered": saved is not None, "recording": recording, "comment_state": comment_state,
+                    "title": saved.title if saved else "", "broadcast_id": item.broadcast_id,
+                    "broadcast_ended": bool(saved and saved.platform_ended_at),
                 })
         return sorted(rows, key=lambda row: row["started"], reverse=True)
 
@@ -420,16 +729,25 @@ class Recorder:
             sa.select(
                 segments.c.session_id,
                 sa.func.count(segments.c.id).label("segment_count"),
-                sa.func.sum(segments.c.duration_ms).label("duration_ms"),
-                sa.func.sum(segments.c.size_bytes).label("size_bytes"),
+                sa.func.count(sa.case((segments.c.state == "valid", 1))).label("file_count"),
+                sa.func.count(sa.case((segments.c.state.in_(("invalid", "pending")), 1))).label("unverified_count"),
+                sa.func.sum(sa.case((segments.c.state == "valid", segments.c.duration_ms))).label("duration_ms"),
+                sa.func.sum(sa.case((segments.c.state == "valid", segments.c.size_bytes))).label("size_bytes"),
                 sa.func.max(segments.c.srt_state).label("srt_state"),
                 sa.func.max(segments.c.speech_state).label("speech_state"),
                 sa.func.max(segments.c.ass_state).label("ass_state"),
                 sa.func.max(segments.c.state).label("segment_state"),
+                sa.func.group_concat(sa.distinct(segments.c.srt_state)).label("srt_states"),
+                sa.func.group_concat(sa.distinct(segments.c.speech_state)).label("speech_states"),
+                sa.func.group_concat(sa.distinct(segments.c.ass_state)).label("ass_states"),
             ).group_by(segments.c.session_id).subquery()
         )
         gap_count = sa.select(sa.func.count()).select_from(collection_gaps).where(
-            collection_gaps.c.session_id == sessions.c.id, collection_gaps.c.gap_kind != "manual_stop",
+            collection_gaps.c.session_id == sessions.c.id, collection_gaps.c.gap_kind == "confirmed",
+        ).scalar_subquery()
+        uncertain_gaps = sa.select(sa.func.count()).select_from(collection_gaps).where(
+            collection_gaps.c.session_id == sessions.c.id,
+            collection_gaps.c.gap_kind.not_in(("confirmed", "manual_stop")),
         ).scalar_subquery()
         cmt_count = sa.select(sa.func.count()).select_from(comments).where(comments.c.session_id == sessions.c.id).scalar_subquery()
         query = (
@@ -437,24 +755,26 @@ class Recorder:
                 sessions.c.id, sessions.c.started_at, sessions.c.ended_at, sessions.c.recording_state,
                 sessions.c.comment_state, sessions.c.mode, sessions.c.end_reason, sessions.c.ended_unconfirmed,
                 broadcasts.c.platform, broadcasts.c.account, broadcasts.c.title,
-                seg_agg.c.segment_count, seg_agg.c.duration_ms, seg_agg.c.size_bytes,
+                broadcasts.c.platform_started_at, broadcasts.c.platform_ended_at,
+                seg_agg.c.segment_count, seg_agg.c.file_count, seg_agg.c.unverified_count,
+                seg_agg.c.duration_ms, seg_agg.c.size_bytes,
                 seg_agg.c.srt_state, seg_agg.c.speech_state, seg_agg.c.ass_state, seg_agg.c.segment_state,
-                cmt_count.label("comments"), gap_count.label("gap_count"),
+                seg_agg.c.srt_states, seg_agg.c.speech_states, seg_agg.c.ass_states,
+                cmt_count.label("comments"), gap_count.label("gap_count"), uncertain_gaps.label("uncertain_gap_count"),
             )
             .select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id).outerjoin(seg_agg, seg_agg.c.session_id == sessions.c.id))
-            .where(sessions.c.ended_at.is_not(None))
+            .where(sa.or_(sessions.c.ended_at.is_not(None), sessions.c.recording_state != "active"))
         )
         count = sa.select(sa.func.count()).select_from(
             sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
-        ).where(sessions.c.ended_at.is_not(None))
+        ).where(sa.or_(sessions.c.ended_at.is_not(None), sessions.c.recording_state != "active"))
         conditions = []
         if platform:
             conditions.append(broadcasts.c.platform == platform)
         if mode:
             conditions.append(sessions.c.mode == mode)
         if account:
-            escaped = account.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            conditions.append(broadcasts.c.account.like(f"%{escaped}%", escape="\\"))
+            conditions.append(broadcasts.c.account == account)
         if state:
             conditions.append(sessions.c.recording_state == state)
         if date_from_utc:
@@ -477,18 +797,39 @@ class Recorder:
             row = connection.execute(sa.select(
                 sessions, broadcasts.c.platform, broadcasts.c.account, broadcasts.c.external_id,
                 broadcasts.c.room_id, broadcasts.c.title, broadcasts.c.auto_suppressed_at,
+                broadcasts.c.auto_suppressed_reason,
+                broadcasts.c.platform_started_at, broadcasts.c.platform_ended_at,
             ).select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)).where(sessions.c.id == session_id)).first()
             if row is None:
                 return None
             parts = connection.execute(sa.select(segments).where(segments.c.session_id == session_id).order_by(segments.c.segment_no.asc())).all()
             gaps = connection.execute(sa.select(collection_gaps).where(collection_gaps.c.session_id == session_id).order_by(collection_gaps.c.id.asc())).all()
             total = connection.scalar(sa.select(sa.func.count()).select_from(comments).where(comments.c.session_id == session_id))
+            comment_rows = connection.execute(
+                sa.select(comments).where(comments.c.session_id == session_id).order_by(comments.c.id.asc())
+            ).all()
         value = dict(row._mapping)
         value["segments"] = [dict(part._mapping) for part in parts]
+        clocks: list[SegmentClock] = []
+        for part in value["segments"]:
+            if part["state"] != "valid" or not part["started_at"] or not part["duration_ms"]:
+                continue
+            try:
+                started = datetime.fromisoformat(part["started_at"])
+            except ValueError:
+                continue
+            clocks.append(SegmentClock(
+                part["id"], part["segment_no"], started, part["duration_ms"], part["sync_offset_ms"] or 0,
+            ))
+        assignment = assign_comments(comment_rows, clocks)
+        value["comment_excluded"] = assignment.excluded
         value["gaps"] = [dict(g._mapping) for g in gaps]
         value["comments"] = total
-        value["active"] = session_id in self.active
-        value["stopping"] = bool(self.active.get(session_id) and self.active[session_id].stopping)
+        with self.lock:
+            active = self.active.get(session_id)
+            value["active"] = active is not None
+            value["stopping"] = bool(active and active.stopping)
+        value["live_activity"] = next((row for row in self.active_rows() if row["id"] == session_id), None) if active else None
         return value
 
     def totals(self) -> dict:

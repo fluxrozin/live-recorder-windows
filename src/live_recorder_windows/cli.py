@@ -1,15 +1,13 @@
 import argparse
 import json
-import os
 import sys
-import tempfile
 from pathlib import Path
 
 import tomlkit
 
 from . import settings_meta as meta
-from .configuration import read_toml, validate
-from .runtime import Target, effective_config, status, stop
+from .configuration import normalize_operating_config, read_toml, validate
+from .runtime import Target, effective_config, exclusive, release_dead_runtime, request_session_stop, status, stop
 
 
 def _write(value, as_json):
@@ -47,6 +45,8 @@ def main(argv=None):
             command.add_argument("--json", action="store_true")
         elif name == "start":
             command.add_argument("--auto-restart", action="store_true")
+        elif name == "stop":
+            command.add_argument("--request-session-stop", metavar="INSTANCE_ID", help=argparse.SUPPRESS)
     diag = commands.add_parser("diagnose")
     diag.add_argument("--json", action="store_true", required=True)
     backup_cmd = commands.add_parser("backup")
@@ -78,8 +78,12 @@ def main(argv=None):
     restore.add_argument("--confirm", action="store_true", required=True)
     clear_stale_cmd = recovery.add_parser("clear-stale")
     clear_stale_cmd.add_argument("--confirm", action="store_true", required=True)
+    clear_stale_cmd.add_argument("--expect-instance")
     stop_unresp_cmd = recovery.add_parser("stop-unresponsive")
     stop_unresp_cmd.add_argument("--confirm", action="store_true", required=True)
+    stop_unresp_cmd.add_argument("--expect-instance")
+    release_cmd = recovery.add_parser("release-dead-runtime")
+    release_cmd.add_argument("--confirm", action="store_true", required=True)
 
     args = parser.parse_args(argv)
     try:
@@ -106,7 +110,8 @@ def main(argv=None):
             _write(state, args.json)
             return int(state["state"] in {"unknown", "conflict"})
         elif args.command == "stop":
-            _write(stop(target), False)
+            result = request_session_stop(target, args.request_session_stop) if args.request_session_stop is not None else stop(target)
+            _write(result, False)
         elif args.command == "url":
             state, _ = status(target)
             if not state["url"]:
@@ -119,13 +124,8 @@ def main(argv=None):
             _write(payload, True)
             return code
         elif args.command == "backup":
-            from .maintenance import backup_database
-
-            target.check_owner()
-            _, settings = target.load()
-            data_dir, _, _ = target.directories(settings)
-            result = backup_database(data_dir / "live-recorder.sqlite3", args.destination)
-            _write(result, True)
+            print("データベースのバックアップは初期製品では提供していません。バックエンドを停止したあと、データベースファイルを利用者自身でコピーしてください。", file=sys.stderr)
+            return 1
         elif args.command == "config":
             if args.action == "validate":
                 target.load()
@@ -136,57 +136,58 @@ def main(argv=None):
                 _, values = target.load()
                 _write({args.key: meta.lookup(values, args.key)}, True)
             elif args.action == "set":
-                from .maintenance import is_retention_expansion, record_retention_approval
+                from .maintenance import (
+                    RETENTION_KEYS,
+                    check_retention_approval,
+                    is_retention_expansion,
+                    save_operating_config,
+                )
 
+                target.check_owner()
                 st, _ = status(target)
                 if st["state"] != "stopped":
                     raise ValueError("設定変更はバックエンド停止中のみ実行できます")
-                raw = target.config.read_bytes()
-                doc = tomlkit.parse(raw.decode("utf-8"))
-                before = doc.unwrap()
-                defaults = read_toml(target.root / "config.toml")[1]
-                cur = meta.lookup(before, args.key)
-                if isinstance(cur, bool):
-                    parsed = args.value.lower() == "true" if args.value.lower() in {"true", "false"} else None
-                    if parsed is None:
-                        raise ValueError("true または false を指定してください")
-                elif isinstance(cur, int):
-                    parsed = int(args.value)
-                elif isinstance(cur, float):
-                    parsed = float(args.value)
-                else:
-                    parsed = args.value
-                meta.assign(doc, args.key, parsed)
-                after = doc.unwrap()
-                validate(after, defaults)
-                expanding = is_retention_expansion(
-                    before["storage"]["auto_delete_enabled"], before["storage"]["archive_retention_days"],
-                    after["storage"]["auto_delete_enabled"], after["storage"]["archive_retention_days"],
-                )
-                if expanding and not args.confirm:
-                    raise ValueError("自動削除の有効化または保存期限の短縮には --confirm が必要です")
-                content = tomlkit.dumps(doc).encode("utf-8")
-                handle, tmp_name = tempfile.mkstemp(dir=target.config.parent, prefix=".config-cli-")
-                try:
-                    with os.fdopen(handle, "wb") as stream:
-                        stream.write(content)
-                        stream.flush()
-                        os.fsync(stream.fileno())
-                    os.replace(tmp_name, target.config)
-                except BaseException:
-                    Path(tmp_name).unlink(missing_ok=True)
-                    raise
-                if expanding or args.key in {"storage.auto_delete_enabled", "storage.archive_retention_days"}:
-                    record_retention_approval(
-                        target.control,
-                        after["storage"]["auto_delete_enabled"],
-                        after["storage"]["archive_retention_days"],
+                with exclusive(target.run_lock, create=True):
+                    target.check_owner()
+                    if target.endpoint.exists() or target.stop_file.exists() or target.recovery_marker.exists():
+                        raise ValueError("対象の停止または復旧状態を確認できません")
+                    raw = target.config.read_bytes()
+                    doc = tomlkit.parse(raw.decode("utf-8"))
+                    defaults = read_toml(target.root / "config.toml")[1]
+                    normalize_operating_config(doc, defaults)
+                    before = doc.unwrap()
+                    validate(before, defaults)
+                    cur = meta.lookup(before, args.key)
+                    if isinstance(cur, bool):
+                        parsed = args.value.lower() == "true" if args.value.lower() in {"true", "false"} else None
+                        if parsed is None:
+                            raise ValueError("true または false を指定してください")
+                    elif isinstance(cur, int) and not args.key.endswith(("_monitor_rate", "_gib")):
+                        parsed = int(args.value)
+                    elif isinstance(cur, (int, float)):
+                        parsed = float(args.value)
+                    else:
+                        parsed = args.value
+                    meta.assign(doc, args.key, parsed)
+                    after = doc.unwrap()
+                    validate(after, defaults)
+                    target.directories(after)
+                    expanding = is_retention_expansion(
+                        before["storage"]["auto_delete_enabled"], before["storage"]["archive_retention_days"],
+                        after["storage"]["auto_delete_enabled"], after["storage"]["archive_retention_days"],
+                        old_min=before["storage"]["min_free_gib"], new_min=after["storage"]["min_free_gib"],
                     )
-                _write({args.key: parsed}, True)
+                    retention_changed = args.key in RETENTION_KEYS
+                    approved, _ = check_retention_approval(target.control, before) if retention_changed else (True, "")
+                    if (expanding or (after["storage"]["auto_delete_enabled"] and not approved)) and not args.confirm:
+                        raise ValueError("自動削除条件を確認して --confirm を付けてください")
+                    content = tomlkit.dumps(doc).encode("utf-8")
+                    save_operating_config(target, content, after, retention_changed=retention_changed)
+                    _write({args.key: parsed}, True)
             else:
                 values = effective_config(target)
                 _write(values, args.json)
-                return int(values["effective"] is None)
+                return int(values["effective"] is None and values["state"] != "uninitialized")
         elif args.command == "recovery":
             from . import maintenance
             from . import recovery as actions
@@ -198,19 +199,14 @@ def main(argv=None):
             elif args.action == "rollback":
                 _write(maintenance.rollback_pending_restore(target), True)
             elif args.action == "restore":
-                expected_id = None
-                req = maintenance.read_maintenance_request(target)
-                if req and req.get("kind") == "restore" and req.get("candidate_path") and req.get("volume_id") and req.get("file_id"):
-                    try:
-                        if Path(req["candidate_path"]).resolve() == args.candidate.resolve():
-                            expected_id = (int(req["volume_id"]), int(req["file_id"]))
-                    except OSError:
-                        pass
-                _write(maintenance.execute_stopped_restore(target, args.candidate, expected_identity=expected_id), True)
+                print("データベースの復元は初期製品では提供していません。バックエンドを停止したあと、データベースファイルを利用者自身で差し替えてください。", file=sys.stderr)
+                return 1
             elif args.action == "clear-stale":
-                _write(actions.clear_stale(target), True)
+                _write(actions.clear_stale(target, expect_instance=args.expect_instance), True)
             elif args.action == "stop-unresponsive":
-                _write(actions.stop_unresponsive(target), True)
+                _write(actions.stop_unresponsive(target, expect_instance=args.expect_instance), True)
+            elif args.action == "release-dead-runtime":
+                _write(release_dead_runtime(target), True)
         return 0
     except (OSError, RuntimeError, ValueError, KeyError) as exc:
         print(str(exc), file=sys.stderr)

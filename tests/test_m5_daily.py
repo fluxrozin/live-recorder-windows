@@ -1,4 +1,4 @@
-"""M5 日常利用（3種字幕・音声分離・モデル管理・全8画面・検索・並べ替え・秘密分離・M5/M6境界）の検証。"""
+"""M5 日常利用（3種字幕・音声分離・モデル管理・全7画面・検索・並べ替え・秘密分離・M5/M6境界）の検証。"""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from live_recorder_windows.database import open_database, segments
 from live_recorder_windows.media import MediaTools
 from live_recorder_windows.runtime import Target, prepare_dedicated
 from live_recorder_windows.server import Service
+from live_recorder_windows.streamers import create_streamer
 from live_recorder_windows.subtitles import parse_srt, render_ass
 
 
@@ -61,25 +62,54 @@ def test_comment_srt_formatting_rules():
     assert b"00:00:01,500 --> 00:00:05,500" in srt_bytes
 
 
-def test_ass_rendering_emoji_strip_and_lane_saturation():
+def test_comment_before_media_is_left_out_of_srt():
+    """録画先頭より前のコメントは0秒に挿入しない。"""
+    media = datetime(2026, 11, 29, 0, 23, 53, tzinfo=UTC)
+    Row = type("Row", (), {})
+
+    def mk(i, at, body):
+        row = Row()
+        row.id = i
+        row.event_id = str(i)
+        row.posted_at = at.isoformat()
+        row.received_at = row.posted_at
+        row.body = body
+        row.author = ""
+        row.author_id = "caster"
+        row.author_name = "配信者"
+        row.is_anonymous = False
+        row.anonymous_number = None
+        return row
+
+    before = mk(1, media - timedelta(seconds=8), "開始メッセージ")
+    inside = mk(2, media + timedelta(seconds=2), "本編")
+    raw = render_srt([before, inside], media, 20_000, 4000)
+    text = raw.decode("utf-8")
+    assert "開始メッセージ" not in text
+    assert "00:00:00,000" not in text
+    assert "本編" in text
+
+
+def test_ass_rendering_keeps_emoji_and_lane_saturation():
     ass_cfg = {
         "speech_gap_threshold_seconds": 0.4,
         "speech_seconds_per_character": 0.4,
         "speech_min_duration_seconds": 2.5,
         "speech_max_duration_seconds": 10.0,
-        "font_name": "Noto Sans JP",
+        "font_name": "EAW CONSOLE",
         "speech_font_size": 42,
         "comment_font_size": 28,
         "outline_width": 2,
         "shadow_width": 0,
     }
-    speech = [{"start_ms": 500, "end_ms": 1500, "text": "テスト発話🎉{tag}\\n"}]
+    speech = [{"start_ms": 500, "end_ms": 1500, "text": "テスト発話🎉☺{tag}\\n"}]
     # 10 simultaneous comments at t=1000ms must saturate 6 lanes and deterministically omit 4.
     cmts = [{"start_ms": 1000, "end_ms": 5000, "text": f"コメント{i}🔥"} for i in range(10)]
     raw, omitted = render_ass(speech_cues=speech, comment_cues=cmts, duration_ms=10_000, width=1920, height=1080, ass_settings=ass_cfg)
     assert raw.startswith(b"\xef\xbb\xbf")  # UTF-8 BOM
     text = raw.decode("utf-8-sig")
-    assert "🎉" not in text and "🔥" not in text
+    assert "Style: Speech,EAW CONSOLE," in text
+    assert "🎉" in text and "🔥" in text and "☺" in text
     assert "｛tag｝" in text
     assert omitted == 4
 
@@ -145,20 +175,36 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
         sp_fail = service.subtitles.run_speech_for_segment(sid)
         assert sp_fail["speech_state"] == "failed"
         assert speech_srt_path.is_file()
+        service.subtitles.request_ass_regen(sid)
+        assert service.subtitles.run_ass_for_segment(sid) == {
+            "segment_id": sid, "ass_state": "failed", "preserved_last_good": True,
+        }
 
-        # Test all 8 screens + subviews + APIs via TestClient
+        # Test all 7 screens + subviews + APIs via TestClient
         client = TestClient(service.app, base_url=f"http://127.0.0.1:{settings['server']['web_port']}")
         headers = {"X-CSRF-Token": service.csrf, "Origin": f"http://127.0.0.1:{settings['server']['web_port']}"}
 
         for path in [
-            "/", "/streamers", "/recordings", f"/recordings/{sid}", "/comments", "/comments?mode=all&q=テスト",
-            "/speech", "/speech/cues?q=おはよう", "/system", "/logs", "/settings",
+            "/", "/streamers", "/recordings", f"/recordings/{sid}", f"/subtitles/session/{sid}", "/subtitles/search?q=テスト",
+            "/subtitles", f"/subtitles/{sid}?q=おはよう", "/system", "/logs", "/settings",
         ]:
             resp = client.get(path)
             assert resp.status_code == 200, f"{path} failed: {resp.status_code}"
             assert "default-src 'self'" in resp.headers.get("content-security-policy", "")
+            assert 'data-region="shell"' in resp.text
+            if path == "/":
+                assert 'id="resources-title"' not in resp.text
+                assert 'data-region="resources"' not in resp.text
+                assert 'id="capacity-title"' in resp.text
+                assert "最大監視間隔" in resp.text
+            if path == "/system":
+                assert resp.text.find('id="fail-title"') < resp.text.find('id="reconcile-title"') < resp.text.find('id="resources-title"')
+                assert resp.text.find('id="resources-title"') < resp.text.find('id="cap-title"')
+                assert 'data-region="resources"' in resp.text
+                assert 'data-src="/partials/system/resources"' in resp.text
             if path == "/settings":
-                assert "data-region=" not in resp.text
+                assert 'data-region="models"' in resp.text
+                assert 'data-src="/partials/' not in resp.text
             else:
                 assert "data-region=" in resp.text, f"{path} missing SSE data-region"
                 assert 'data-src="/partials/' in resp.text, f"{path} missing SSE partial src"
@@ -166,21 +212,30 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
         # All partial endpoints return 200
         for ppath in [
             "/partials/dashboard/kpi", "/partials/dashboard/sessions", "/partials/dashboard/history", "/partials/dashboard/side",
+            "/partials/system/resources", "/partials/live-metrics",
             "/partials/streamers", "/partials/recordings", f"/partials/recordings/{sid}",
-            "/partials/comments", f"/partials/comments?mode=session&session_id={sid}", "/partials/comments?mode=all&q=テスト",
-            "/partials/speech", "/partials/speech/cues?q=おはよう", "/partials/system", "/partials/logs",
+            f"/partials/subtitles/session/{sid}", "/partials/subtitles/search?q=テスト",
+            "/partials/subtitles", f"/partials/subtitles/{sid}?q=おはよう", "/partials/system", "/partials/system/storage", "/partials/logs",
         ]:
             presp = client.get(ppath)
             assert presp.status_code == 200, f"{ppath} failed: {presp.status_code}"
+            if ppath == "/partials/system":
+                assert 'id="fail-title"' in presp.text and 'id="reconcile-title"' in presp.text
+            if ppath == "/partials/system/storage":
+                assert 'id="cap-title"' in presp.text and 'id="reconcile-title"' not in presp.text
 
-        # Speech cues search finds our utterance
-        assert "おはよう発話" in client.get("/speech/cues?q=おはよう").text
-        # Comments cross-search finds our comment
-        assert "こんにちはテスト" in client.get("/comments?mode=all&q=テスト").text
+        # The segment viewer finds the utterance. Comment cross-search stays on the subtitle screen.
+        assert "おはよう発話" in client.get(f"/subtitles/{sid}?q=おはよう").text
+        assert "こんにちはテスト" in client.get("/subtitles/search?q=テスト").text
+        assert client.get("/comments").status_code == 404
+        assert client.get("/speech").status_code == 404
+        assert client.get("/speech/cues").status_code == 404
         # Logs page shows real backend log entries
         assert "service initialized" in client.get("/logs").text
         # M6 maintenance operations are now connected on /system
-        assert "DBバックアップ・停止中復元" in client.get("/system").text
+        system_html = client.get("/system").text
+        assert "DBバックアップ・停止中復元" not in system_html
+        assert 'id="restart-stage"' not in system_html
 
         # Secrets separation: HF token write-only accepted, never echoed in HTML/API
         res_hf = client.put("/api/v1/credentials/hf_token_env", json={"value": "hf_secret_dummy_value"}, headers=headers)
@@ -202,7 +257,9 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
         assert client.patch(f"/api/v1/streamers/{s1_id}", json={"recording_enabled": False}, headers=headers).status_code == 409
         rev = client.get("/api/v1/streamers").json()["order_revision"]
         assert client.put("/api/v1/streamers/order", json={"ordered_ids": [s2_id, s1_id], "revision": rev}, headers=headers).status_code == 200
-        assert client.put("/api/v1/streamers/order-mode", json={"mode": "custom"}, headers=headers).status_code == 200
+        mode_rev = client.get("/api/v1/streamers").json()["order_revision"]
+        config_rev = client.get("/api/v1/settings").json()["revision"]
+        assert client.put("/api/v1/streamers/order-mode", json={"mode": "custom", "revision": mode_rev, "config_revision": config_rev}, headers=headers).status_code == 200
         assert client.delete(f"/api/v1/streamers/{s1_id}", headers=headers).status_code == 200
     finally:
         engine.dispose()
@@ -286,8 +343,11 @@ def test_speech_stranded_pending_recovery_and_cuda_dll_path(tmp_path):
         with pipe._queue.mutex:
             pipe._queue.queue.clear()
         added = pipe.recover_pending(include_running=False)
-        assert added == 1
+        # srt_state が未設定（NULL）の収束済み区間もコメントSRTの再投入対象にする。
+        assert added == 3
         assert ("speech", "seg_stranded_pending") in pipe._queued
+        assert ("comment", "seg_stranded_pending") in pipe._queued
+        assert ("comment", "seg_running") in pipe._queued
         assert ("speech", "seg_running") not in pipe._queued
     finally:
         engine.dispose()
@@ -315,7 +375,11 @@ def test_speech_stranded_pending_recovery_and_cuda_dll_path(tmp_path):
     ])
     res_proc = _sp.run([sys.executable, "-I", "-c", probe_code], capture_output=True, check=True, timeout=15)
     decoded = _json.loads(res_proc.stdout.decode("utf-8"))
-    assert decoded["cues"] == [{"start_ms": 100, "end_ms": 1200, "text": "日本語の発話テスト"}]
+    assert decoded["cues"] == [{
+        "start_ms": 100, "end_ms": 1200, "raw_start_ms": 100, "raw_end_ms": 1200,
+        "text": "日本語の発話テスト", "timing_source": "segment", "avg_logprob": 0.0,
+        "compression_ratio": 0.0, "no_speech_prob": 0.0, "quality_flags": ["no_word_times"],
+    }]
 
 
 def test_system_monitor_quota_display(tmp_path):
@@ -336,16 +400,71 @@ def test_system_monitor_quota_display(tmp_path):
         mon = api.json()["monitor"]
         assert mon["tiktok"]["configured_rate"] == 5.0
         assert mon["tiktok"]["min_gap_seconds"] == 3.0
-        assert mon["tiktok"]["per_streamer_interval_seconds"] == 30
-        assert mon["twitcasting"]["configured_rate"] == 10.0
+        assert mon["tiktok"]["per_streamer_interval_seconds"] == 8
+        assert mon["twitcasting"]["configured_rate"] == 45.0
         assert mon["twitcasting"]["min_gap_seconds"] == 1.0
-        assert mon["twitcasting"]["per_streamer_interval_seconds"] == 15
+        assert mon["twitcasting"]["per_streamer_interval_seconds"] == 3
 
         for path in ("/system", "/partials/system"):
             r = client.get(path)
             assert r.status_code == 200
-            assert "TikTok（持続 5 回/分 · バースト 3 秒 · 同一配信者 30 秒）" in r.text
-            assert "ツイキャス（持続 10 回/分 · バースト 1 秒 · 同一配信者 15 秒）" in r.text
+            assert '<span class="mon-service">TikTok</span>' in r.text
+            assert '<span class="mon-service">ツイキャス</span>' in r.text
+            assert "持続 5 回/分 · バースト 3 秒 · 同一配信者 8 秒" in r.text
+            assert "持続 45 回/分 · バースト 1 秒 · 同一配信者 3 秒" in r.text
+            assert "TikTok（持続" not in r.text
+            tiktok_at = r.text.index('<span class="mon-service">TikTok</span>')
+            twitcasting_at = r.text.index('<span class="mon-service">ツイキャス</span>')
+            assert tiktok_at < r.text.index("持続 5 回/分 · バースト 3 秒 · 同一配信者 8 秒") < twitcasting_at
+            held = 'aria-label="外部接続：保留中"'
+            assert r.text.rfind(held, 0, tiktok_at) != -1
+            assert tiktok_at < r.text.find(held, tiktok_at) < twitcasting_at
+            assert ">外部接続：保留中<" not in r.text
+            assert ">外部接続：有効<" not in r.text
+            assert "· 外部接続：" not in r.text
+        page = client.get("/system")
+        assert page.status_code == 200
+        assert ">保存先<" in page.text
+        assert ">FFmpeg / ffprobe<" in page.text
+        assert "ツイキャス Client ID" in page.text
+        assert "ツイキャス Client Secret" in page.text
+        assert "Hugging Face トークン（任意）" not in page.text
+        assert ">Hugging Face トークン<" in page.text
+        assert "設定で登録" not in page.text
+        assert 'href="#reconcile-title"' not in page.text
+        assert "ストレージ照合を実行" in page.text
+        settings = client.get("/settings")
+        assert settings.status_code == 200
+        assert "Hugging Face トークン（任意）" in settings.text
+        side = client.get("/partials/dashboard/side")
+        assert side.status_code == 200
+        assert 'href="/system#reconcile-title"' not in side.text
+        assert '<h2 id="system-title">システム・字幕・外部</h2>' in side.text
+        assert 'href="/system"' not in side.text
+        assert "録画先" not in side.text
+        assert "録画ツール" not in side.text
+        assert "ツイキャス認証情報" not in side.text
+        assert "最大監視間隔" in side.text
+        assert 'data-view-id="monitor-span"' in side.text
+        assert "<summary>対象なし</summary>" in side.text
+        assert ">TikTok</span> <span>対象なし</span>" in side.text
+        assert ">ツイキャス</span> <span>対象なし</span>" in side.text
+        dashboard = client.get("/").text
+        head = client.get("/partials/dashboard/head").text
+        sessions = client.get("/partials/dashboard/sessions").text
+        for rendered in (dashboard, head):
+            assert "配信者を追加・管理" not in rendered
+            assert 'data-open="instant-dialog"' in rendered
+        for rendered in (dashboard, sessions):
+            assert '<a href="/streamers">配信者一覧</a>から登録できます。' in rendered
+            assert 'class="btn btn-sm" href="/recordings">録画履歴' not in rendered
+        assert 'href="/recordings">一覧へ</a>' in dashboard
+        create_streamer(engine, platform="tiktok", identifier="span_tt")
+        create_streamer(engine, platform="twitcasting", identifier="span_tc")
+        assert 'href="/streamers"' not in client.get("/partials/dashboard/sessions").text
+        opened = client.get("/partials/dashboard/side").text
+        assert "<summary>TikTok 12.1秒（1人）</summary>" in opened
+        assert ">ツイキャス</span> <span>3秒（1人）</span>" in opened
     finally:
         engine.dispose()
 

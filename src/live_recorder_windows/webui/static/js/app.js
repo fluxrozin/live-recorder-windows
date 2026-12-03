@@ -1,25 +1,37 @@
 // 共通シェルのクライアント処理：SSE通知→領域単位の部分取得（single-flight・操作中延期・旧応答破棄）、
-// 表示停止／再開、経過時間描画、ダイアログ操作、設定フォーム。外部通信は同一オリジンのみ。
+// 経過時間描画、ダイアログ操作、設定フォーム。外部通信は同一オリジンのみ。
 (() => {
   "use strict";
   const root = document.documentElement;
   const body = document.body;
   const csrf = document.querySelector('meta[name="csrf-token"]').content;
   const num = (name, fallback) => Number(body.dataset[name]) || fallback;
-  const FAST = num("fast", 250);
-  const NORMAL = num("normal", 1000);
-  const SLOW = num("slow", 5000);
   const TIMEOUT = num("timeout", 45) * 1000;
   const RECONNECT = num("reconnect", 3000);
   const STATIC_V = body.dataset.v;
   const reduce = matchMedia("(prefers-reduced-motion: reduce)");
   const $ = (selector, scope = document) => scope.querySelector(selector);
   const $$ = (selector, scope = document) => [...scope.querySelectorAll(selector)];
-  const state = { paused: false, dirty: new Set(), inflight: false, failures: 0, gens: new Map(), timer: null, beat: Date.now(), stale: false, es: null, lastOk: new Date() };
+  const state = {
+    connected: false, dirty: new Set(), syncing: new Set(), failed: new Set(),
+    inflight: null, failures: 0, generation: 0, timer: null, beat: Date.now(),
+    stale: false, es: null, lastOk: new Date(), timeLabel: ""
+  };
+  const modelActions = new Set();
+  const updatingStreamers = new Set();
+  const pointerRegions = new Map();
+  const dialogOpeners = new WeakMap();
+  const pendingState = new Set();
+  const syncDrafts = new Map();
+  const actionNotices = new Map();
+  let periodicMs;
+  let periodicTimer;
   const reorder = { status: "idle", mode: null, activeId: null, committed: [], draft: [], revision: 0, suppressClick: false };
 
   // ---------- 共通ユーティリティ ----------
-  const clock = (date) => date.toLocaleTimeString("ja-JP", { hour12: false });
+  const clock = (date) => date.toLocaleTimeString("ja-JP", {
+    timeZone: body.dataset.tz || "UTC", hourCycle: "h23", hour: "2-digit", minute: "2-digit", second: "2-digit",
+  });
   const hms = (seconds) => {
     const total = Math.max(0, Math.floor(seconds));
     return [Math.floor(total / 3600), Math.floor(total % 3600 / 60), total % 60].map((v) => String(v).padStart(2, "0")).join(":");
@@ -27,13 +39,36 @@
   function toast(message, error = false) {
     const item = document.createElement("div");
     item.className = "toast" + (error ? " toast-error" : "");
-    item.textContent = message;
+    item.setAttribute("role", error ? "alert" : "status");
+    const text = document.createElement("span");
+    text.textContent = message;
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "btn btn-sm";
+    close.textContent = "閉じる";
+    const hold = error ? 9000 : 4500;
+    let timer;
+    let hovered = false;
+    let focused = false;
+    const updateTimer = () => {
+      clearTimeout(timer);
+      if (!hovered && !focused) timer = setTimeout(() => item.remove(), hold);
+    };
+    close.addEventListener("click", () => { clearTimeout(timer); item.remove(); });
+    item.addEventListener("mouseenter", () => { hovered = true; updateTimer(); });
+    item.addEventListener("mouseleave", () => { hovered = false; updateTimer(); });
+    item.addEventListener("focusin", () => { focused = true; updateTimer(); });
+    item.addEventListener("focusout", (event) => {
+      focused = item.contains(event.relatedTarget);
+      updateTimer();
+    });
+    item.append(text, close);
     $("#toasts").append(item);
-    setTimeout(() => item.remove(), error ? 9000 : 4500);
+    updateTimer();
   }
-  async function api(method, url, data) {
+  async function api(method, url, data, timeout = TIMEOUT) {
     const response = await fetch(url, {
-      method, cache: "no-store",
+      method, cache: "no-store", signal: AbortSignal.timeout(timeout),
       headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
       body: data === undefined ? undefined : JSON.stringify(data),
     });
@@ -43,47 +78,63 @@
   }
   const errorText = (result) => (result.json && result.json.error && result.json.error.message) || "処理を完了できませんでした";
 
-  // ---------- 鮮度・表示停止 ----------
+  // ---------- 鮮度 ----------
   const fresh = $("#freshness");
+  state.stale = fresh?.dataset.stale === "true";
+  state.timeLabel = (fresh?.textContent.match(/(\d{2}:\d{2}:\d{2})/) || [])[1] || clock(new Date());
   function showFresh() {
     if (!fresh) return;
-    const time = clock(state.lastOk);
-    fresh.dataset.stale = String(state.stale || state.paused);
-    fresh.textContent = state.paused ? `表示を停止中（表示時点 ${time}）` : state.stale ? `古い情報の可能性（最終取得 ${time}）` : `表示時点 ${time}`;
+    root.dataset.stale = String(state.stale);
+    const time = state.timeLabel || clock(state.lastOk);
+    fresh.dataset.stale = String(state.stale);
+    fresh.textContent = state.stale ? `古い情報の可能性（最終取得 ${time}）` : `表示時点 ${time}`;
   }
-  function markOk() { state.lastOk = new Date(); state.stale = false; showFresh(); updateBrand(state.recording); }
-  function markStale() { state.stale = true; showFresh(); updateBrand(state.recording); }
-
-  const pauseButton = $("#pause-toggle");
-  function setPaused(paused) {
-    state.paused = paused;
-    root.dataset.paused = String(paused);
-    pauseButton.setAttribute("aria-pressed", String(paused));
-    pauseButton.textContent = paused ? "表示を再開" : "表示を一時停止";
+  function markOk(name) {
+    state.failed.delete(name);
+    state.syncing.delete(name);
+    if (!state.dirty.has(name)) pendingState.delete(name);
+    updatePending(name);
+    if (!state.connected || state.failed.size || state.syncing.size || pendingState.size) return;
+    state.lastOk = new Date();
+    state.timeLabel = clock(state.lastOk);
+    state.stale = false;
     showFresh();
-    updateBrand(state.recording);
-    if (!paused) { markAll(); refreshShell(); }
+    showRecording(state.recording);
+    tick();
   }
-  if (pauseButton) pauseButton.addEventListener("click", () => setPaused(!state.paused));
+  function markStale() {
+    // 非表示タブは取得も描画も延期する。ブラウザが止めた接続を不明にすると、
+    // タブの favicon だけが✖になり、トレイの確認済み状態と食い違う。
+    if (document.hidden) return;
+    state.stale = true;
+    showFresh();
+    showRecording(state.recording);
+  }
 
-  // ---------- 録画状態（ロゴ・favicon 5状態・上部バッジ） ----------
+  // ---------- 録画状態（ロゴ・favicon 6状態・上部バッジ） ----------
   const brand = $("#brand-logo");
   const favicon = $("#favicon");
+  // 再取得を始めただけでは未確認にしない。確認済みの件数・ロゴ・faviconを保ち、
+  // 切断・取得失敗・無応答で古くなったときだけ未確認にする。
+  const shellUnconfirmed = () => state.stale;
   function updateBrand(count, iconOverride) {
     if (count === undefined || !brand) return;
-    const staleError = state.stale && !state.paused;
-    const still = state.paused || reduce.matches || staleError;
+    const staleError = shellUnconfirmed();
+    const still = reduce.matches || staleError;
     const logo = (!staleError && count) ? (still ? "brand-recording" : "brand-recording-pulse") : "brand-default";
     let icon = iconOverride;
     if (!icon) {
       if (staleError || count === null) icon = "error";
-      else if (state.stopping) icon = "stopped";
+      else if (state.stopping) icon = "transition";
       else if (count) icon = "recording";
       else if (state.processing) icon = "processing";
       else icon = "monitoring";
     }
-    brand.src = `/static/icons/${logo}.svg?v=${STATIC_V}`;
-    favicon.href = `/static/icons/favicon-${icon}.svg?v=${STATIC_V}`;
+    const sameAsset = (current, path) => current === new URL(path, location.href).href;
+    const logoSrc = `/static/icons/${logo}.svg?v=${STATIC_V}`;
+    const iconSrc = `/static/icons/favicon-${icon}.svg?v=${STATIC_V}`;
+    if (!sameAsset(brand.src, logoSrc)) brand.src = logoSrc;
+    if (!sameAsset(favicon.href, iconSrc)) favicon.href = iconSrc;
   }
   function badge(kind, label, pulse) {
     const span = document.createElement("span");
@@ -94,51 +145,134 @@
     span.append(dot, label);
     return span;
   }
-  async function refreshShell() {
-    if (state.paused) return;
-    let count = null;
-    state.processing = false;
-    state.stopping = false;
-    try {
-      const response = await fetch("/api/v1/health", { cache: "no-store" });
-      const health = await response.json();
-      state.processing = Boolean(health.processing_active);
-      state.stopping = Boolean(health.stopping);
-      count = response.ok ? health.recording_count : (health.stopping ? 0 : null);
-    } catch { count = null; }
-    showRecording(count);
-  }
   function showRecording(count) {
-    state.recording = count;
-    updateBrand(count);
+    const unconfirmed = shellUnconfirmed();
+    if (count === undefined && !unconfirmed) return;
+    if (count !== undefined) state.recording = count;
+    const shown = count === undefined ? null : count;
+    updateBrand(shown);
     const top = $("#top-badge");
-    if (top) {
-      if (state.stopping) top.replaceChildren(badge("idle", "停止中"));
-      else if (count === null) top.replaceChildren(badge("error", "状態不明"));
-      else if (count) top.replaceChildren(badge("rec", `録画中 ${count}件`, true));
+    const key = `${shown}:${Boolean(state.stopping)}:${Boolean(state.processing)}:${unconfirmed}`;
+    if (top && top.dataset.renderedState !== key) {
+      top.dataset.renderedState = key;
+      if (unconfirmed) top.replaceChildren(badge("warn", "現在の録画状態は未確認"));
+      else if (state.stopping) top.replaceChildren(badge("idle", "停止中"));
+      else if (shown === null) top.replaceChildren(badge("error", "状態不明"));
+      else if (shown) top.replaceChildren(badge("rec", `録画中 ${shown}件`, true));
       else if (state.processing) top.replaceChildren(badge("cmt", "字幕処理中", true));
-      else top.replaceChildren(badge("idle", "録画なし"));
+      else top.replaceChildren(badge("idle", "録画していません"));
     }
   }
   reduce.addEventListener("change", () => updateBrand(state.recording));
 
   // ---------- 領域の部分更新 ----------
   const regionEl = (name) => document.querySelector(`[data-region="${name}"]`);
-  function markAll() { $$("[data-region]").forEach((el) => state.dirty.add(el.dataset.region)); schedule(0); }
+  // 再取得の開始では鮮度を落とさない。サーバが描いた確認済みのバッジと表示時点を保ち、
+  // 切断・取得失敗・無応答のときだけ古い情報にする。失った鮮度は再同期の成功まで戻さない。
+  function markAll() {
+    state.syncing = new Set($$("[data-region]").map((el) => el.dataset.region));
+    state.syncing.forEach((name) => state.dirty.add(name));
+    schedule(0);
+  }
   function markRegions(names) {
     for (const el of $$("[data-region]")) {
       const on = (el.dataset.on || "").split(" ");
-      if (names.includes("*") || names.some((name) => on.includes(name))) state.dirty.add(el.dataset.region);
+      if (names.includes("*") || names.some((name) => on.includes(name))) {
+        const name = el.dataset.region;
+        state.dirty.add(name);
+        if (!el.hidden && names.some((event) => event !== "metrics" && (event === "*" || on.includes(event)))) {
+          pendingState.add(name);
+          updatePending(name);
+        }
+      }
     }
     schedule(0);
   }
+  function updatePending(name) {
+    if (name !== "shell") return;
+    const el = regionEl(name);
+    if (!el || el.hidden) return;
+    showRecording(state.recording);
+  }
+  // 延期するのは入力・テキスト選択・開いているダイアログ・並べ替えと処理中の明示操作だけ。
+  // 停止ボタンやリンク、表のスクロール枠にフォーカスが残っていても表示は追従する。
+  const FOCUS_ATTRS = [
+    "data-stop", "data-edit-streamer", "data-del-streamer", "data-check-streamer", "data-handle",
+    "data-regen-comment", "data-regen-speech", "data-regen-ass", "data-open", "data-order-mode",
+    "data-model-download", "data-focus-key", "data-copy-target", "data-preserve-scroll",
+  ];
+  function focusKey(node) {
+    if (!(node instanceof Element) || node === document.body) return null;
+    if (node.id) return { kind: "id", value: node.id };
+    if (node.matches("summary")) {
+      for (const name of ["data-log-entry", "data-view-id"]) {
+        if (node.parentElement.hasAttribute(name)) return { kind: "summary", name, value: node.parentElement.getAttribute(name) };
+      }
+    }
+    for (const name of ["data-toggle-mon", "data-toggle-rec"]) {
+      const streamer = node.closest("[data-streamer-id]");
+      if (streamer && node.hasAttribute(name)) return { kind: "toggle", name, value: streamer.dataset.streamerId };
+    }
+    for (const name of FOCUS_ATTRS) {
+      if (node.hasAttribute(name)) return { kind: "attr", name, value: node.getAttribute(name) ?? "" };
+    }
+    if (node.matches("a[href]")) return { kind: "href", value: node.getAttribute("href") };
+    if (node.matches("[tabindex='0']")) return { kind: "scroll" };
+    return { kind: "lost" };
+  }
+  function focusMatches(el, key) {
+    if (!key || key.kind === "lost") return [];
+    if (key.kind === "id") {
+      const found = el.querySelector(`#${CSS.escape(key.value)}`);
+      return found ? [found] : [];
+    }
+    if (key.kind === "summary") return $$(`details[${key.name}="${CSS.escape(key.value)}"] > summary`, el);
+    if (key.kind === "toggle") return $$(`[data-streamer-id="${CSS.escape(key.value)}"] [${key.name}]`, el);
+    if (key.kind === "attr") {
+      const sel = key.value === "" ? `[${key.name}]` : `[${key.name}="${CSS.escape(key.value)}"]`;
+      return $$(sel, el);
+    }
+    if (key.kind === "href") return $$("a[href]", el).filter((node) => node.getAttribute("href") === key.value);
+    const boxes = $$("[tabindex='0']", el);
+    return boxes.length === 1 ? boxes : [];
+  }
+  function restoreFocus(el, key) {
+    if (!key || key.kind === "lost") return;
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== document.documentElement && !el.contains(active)) return;
+    const matches = focusMatches(el, key);
+    let target = matches.length === 1 ? matches[0] : null;
+    if (!target && matches.length === 0 && !["href", "scroll"].includes(key.kind)) target = $("h1[id], h2[id], h3[id]", el);
+    if (!target) return;
+    if (!matches.includes(target) && !target.hasAttribute("tabindex")) target.tabIndex = -1;
+    target.focus({ preventScroll: true });
+  }
+  function nodeElement(node) {
+    if (!node) return null;
+    return node.nodeType === 1 ? node : node.parentElement;
+  }
+  // 閲覧中の本文選択だけ領域を止める。停止ボタンはアイコンと「停止」を含むため、
+  // 押しただけでボタン内に範囲が残り、その領域だけが次のクリックまで更新されない。
+  function readingSelection(el) {
+    const selection = getSelection();
+    if (!selection || selection.isCollapsed || !selection.toString()) return false;
+    if (!(el.contains(selection.anchorNode) || el.contains(selection.focusNode))) return false;
+    const anchor = nodeElement(selection.anchorNode);
+    const focus = nodeElement(selection.focusNode);
+    const button = anchor?.closest("button");
+    return !(button && el.contains(button) && button.contains(anchor) && focus && button.contains(focus));
+  }
   function busy(el) {
-    if (document.querySelector("dialog[open]")) return true;
+    if ([...pointerRegions.values()].includes(el) || $("[data-action-running]", el)) return true;
+    if (moreLoading.has(el)) return true;
+    if ($$("dialog[open]").some((dialog) => el.contains(dialogOpeners.get(dialog) || dialog))) return true;
+    if (el.dataset.region === "models" && modelActions.size) return true;
+    if (el.dataset.region === "streamers" && updatingStreamers.size) return true;
     if (reorder.status !== "idle" && el.dataset.region === "streamers") return true;
     const active = document.activeElement;
-    if (active && el.contains(active) && active.matches("input, select, textarea")) return true;
-    const selection = getSelection();
-    return Boolean(selection && !selection.isCollapsed && selection.anchorNode && el.contains(selection.anchorNode));
+    if (el.dataset.region === "logs" && el.contains(active) && active?.closest("details[data-log-entry][open]")) return true;
+    if (active && el.contains(active) && active.matches("input:not([type=checkbox]):not([type=radio]), select, textarea")) return true;
+    return readingSelection(el);
   }
   function schedule(delay) {
     clearTimeout(state.timer);
@@ -146,91 +280,413 @@
     state.timer = setTimeout(flush, delay);
   }
   async function flush() {
-    if (state.paused || state.inflight || document.hidden) return;
+    if (state.inflight || document.hidden) return;
     const name = [...state.dirty].find((candidate) => { const el = regionEl(candidate); return el && !busy(el); });
     if (!name) { state.dirty = new Set([...state.dirty].filter((candidate) => regionEl(candidate))); return; }
     const el = regionEl(name);
     state.dirty.delete(name);
-    state.inflight = true;
-    const generation = (state.gens.get(name) || 0) + 1;
-    state.gens.set(name, generation);
-    const url = el.dataset.src;
+    state.inflight = el;
+    const generation = state.generation;
+    // 続きを読み足した一覧は最後に読んだページだけを再取得し、末尾へ合流する。
+    const appendOnly = Boolean(el.dataset.moreLast);
+    const url = el.dataset.moreLast || el.dataset.src;
+    const canApply = () => state.generation === generation && !document.hidden
+      && regionEl(name) === el && (el.dataset.moreLast || el.dataset.src) === url && !busy(el);
     try {
-      const response = await fetch(url, { cache: "no-store" });
-      if (!response.ok) throw new Error(String(response.status));
-      const html = await response.text();
-      if (state.gens.get(name) === generation && !state.paused && !busy(el) && el.dataset.src === url) {
-        el.innerHTML = html;
+      const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(TIMEOUT) });
+      const jsonRegion = name === "shell" || name === "models" || name === "settings-version" || name === "live-metrics";
+      const content = await (jsonRegion ? response.json() : response.text());
+      if (!response.ok && !(name === "shell" && content.stopping)) throw new Error(String(response.status));
+      if (!canApply()) {
+        state.dirty.add(name);
+        return;
+      }
+      if (name === "shell") {
+        setPeriodicRefresh(content.refresh_slow_ms);
+        state.processing = Boolean(content.processing_active);
+        state.stopping = Boolean(content.stopping);
+        showRecording(response.ok ? content.recording_count : 0);
+      } else if (name === "models") {
+        showModels(content.models);
+      } else if (name === "settings-version") {
+        el.textContent = content.revision === settings.dataset.revision ? "" : "別の操作で保存値が更新されました。入力は保持されています";
+      } else if (name === "live-metrics") {
+        applyLiveMetrics(content);
+      } else if (appendOnly) {
+        mergeMore(el, content);
+      } else {
+        const scroll = new Map($$("[data-preserve-scroll]", el).map((node) => [node.dataset.preserveScroll, node.scrollLeft]));
+        const details = "details[data-log-entry], details[data-view-id]";
+        const detailKey = (node) => node.dataset.logEntry ?? node.dataset.viewId;
+        const expanded = new Set($$(details, el).filter((node) => node.open).map(detailKey));
+        const active = document.activeElement;
+        const heldFocus = active && el.contains(active) ? focusKey(active) : null;
+        el.innerHTML = content;
+        if (name === "recording_detail") restoreSyncDrafts(el);
+        restoreNotices(el);
+        for (const node of $$("[data-preserve-scroll]", el)) node.scrollLeft = scroll.get(node.dataset.preserveScroll) ?? 0;
+        for (const node of $$(details, el)) node.open = expanded.has(detailKey(node));
+        if (heldFocus) restoreFocus(el, heldFocus);
+        if (name === "subtitles") syncSpeechRetry(el);
+        if (name === "subtitle-status") applyViewerSavedOffset(el);
+        for (const more of $$("[data-more]", el)) moreStatus(el, more);
+        watchMore(el);
         tick();
-        const counter = $("[data-rec-count]", el);
-        if (counter) showRecording(Number(counter.dataset.recCount));
-      } else { state.dirty.add(name); }
+      }
       state.failures = 0;
-      markOk();
+      markOk(name);
     } catch {
       state.dirty.add(name);
-      state.failures += 1;
-      markStale();
+      if (canApply()) {
+        state.failed.add(name);
+        state.failures += 1;
+        markStale();
+      }
     } finally {
-      state.inflight = false;
+      state.inflight = null;
       schedule(state.failures ? Math.min(30000, 1000 * 2 ** state.failures) : 0);
     }
   }
-  document.addEventListener("dialogclose", () => schedule(0), true);
-  document.addEventListener("selectionchange", () => { if (state.dirty.size) schedule(400); });
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) { markAll(); refreshShell(); } });
+  document.addEventListener("close", (event) => {
+    const opener = dialogOpeners.get(event.target);
+    if (opener?.isConnected && !opener.disabled) opener.focus({ preventScroll: true });
+    schedule(0);
+  }, true);
+  document.addEventListener("pointerdown", (event) => {
+    const region = event.target.closest("[data-region]");
+    if (region) pointerRegions.set(event.pointerId, region);
+  }, true);
+  function releasePointer(event) {
+    const region = pointerRegions.get(event.pointerId);
+    // A browser may dispatch click after pointerup's task. Leave one fallback for releases
+    // that produce no click, such as a drag off the control.
+    setTimeout(() => {
+      if (pointerRegions.get(event.pointerId) === region) pointerRegions.delete(event.pointerId);
+      schedule(0);
+    }, 80);
+  }
+  window.addEventListener("pointerup", releasePointer, true);
+  window.addEventListener("pointercancel", (event) => { pointerRegions.delete(event.pointerId); schedule(0); }, true);
+  document.addEventListener("click", (event) => {
+    if (pointerRegions.delete(event.pointerId)) schedule(0);
+  });
+  window.addEventListener("blur", () => { pointerRegions.clear(); schedule(0); });
+  document.addEventListener("focusout", () => schedule(0));
+  document.addEventListener("selectionchange", () => {
+    if (state.inflight && busy(state.inflight)) state.generation += 1;
+    if (state.dirty.size) schedule(400);
+  });
+  // 非表示中に間引かれた時間は無応答に数えない。復帰直後のタイマーが先に動いても同じ。
+  let backgrounded = false;
+  document.addEventListener("visibilitychange", () => {
+    state.generation += 1;
+    root.dataset.hidden = String(document.hidden);
+    state.beat = Date.now();
+    backgrounded = document.hidden;
+    if (document.hidden) return;
+    if (!state.es || state.es.readyState === EventSource.CLOSED) connect();
+    else if (!state.connected && state.es.readyState === EventSource.OPEN) state.connected = true;
+    markAll();
+  });
+
+  // ---------- 時系列一覧の続き読込（コメント原文・横断検索・字幕ビューワー） ----------
+  // 末尾到達またはボタンで次ページの部分HTMLを取得し、同じキーの行を除いて追記する。
+  // 追記後の自動更新は最後に読んだページだけを再取得して末尾へ合流し、読んだ行を消さない。
+  // DOMの行数は MORE_LIMIT までとし、それ以降のボタンは通常のページ遷移として残す。
+  const MORE_LIMIT = 1000;
+  const moreLoading = new WeakSet();
+  const moreObserver = "IntersectionObserver" in window ? new IntersectionObserver((entries) => {
+    for (const entry of entries) if (entry.isIntersecting) loadMore(entry.target.closest("[data-region]"), false);
+  }, { rootMargin: "0px 0px 600px 0px" }) : null;
+  const fmt = (value) => Number(value).toLocaleString("en-US");
+  function watchMore(scope) {
+    if (!moreObserver) return;
+    for (const more of $$("[data-more][data-more-src]:not([data-more-capped])", scope)) moreObserver.observe(more);
+  }
+  function moreStatus(el, more, note = "") {
+    const count = $$("[data-more-rows] > tr", el).length;
+    const start = Number(more.dataset.start) || 1;
+    const text = `全 ${fmt(more.dataset.total)} 件 · ${start > 1 ? `${fmt(start)} 件目から ` : ""}${fmt(count)} 件を表示`;
+    replaceText($("[data-more-status]", more), note ? `${text}。${note}` : text);
+  }
+  function mergeMore(el, html) {
+    const more = $("[data-more]", el);
+    const tbody = $("[data-more-rows]", el);
+    if (!more || !tbody) return;
+    const template = document.createElement("template");
+    template.innerHTML = html;
+    const fetched = template.content;
+    const next = $("[data-more]", fetched);
+    const seen = new Set($$(":scope > tr[data-key]", tbody).map((row) => row.dataset.key));
+    for (const row of $$("[data-more-rows] > tr[data-key]", fetched)) {
+      if (seen.has(row.dataset.key)) continue;
+      seen.add(row.dataset.key);
+      tbody.append(row);
+    }
+    const head = $("[data-more-total]", fetched);
+    if (head) replaceText($("[data-more-total]", el), head.textContent);
+    const hadFocus = more.contains(document.activeElement);
+    moreObserver?.unobserve(more);
+    if (!next) {
+      delete more.dataset.moreSrc;
+      $("[data-more-load]", more)?.remove();
+      moreStatus(el, more, "表示後に内容が変わりました。先頭から表示し直すと最新の内容になります");
+      return;
+    }
+    more.dataset.total = next.dataset.total;
+    if (next.dataset.moreSrc) more.dataset.moreSrc = next.dataset.moreSrc;
+    else delete more.dataset.moreSrc;
+    $(".actions", more).replaceWith($(".actions", next));
+    const count = $$(":scope > tr", tbody).length;
+    if (more.dataset.moreSrc && count >= MORE_LIMIT) {
+      more.dataset.moreCapped = "true";
+      moreStatus(el, more, `表示は ${fmt(MORE_LIMIT)} 件までです。続きは次のページとして開きます`);
+    } else moreStatus(el, more);
+    if (hadFocus) ($("[data-more-load]", more) || $("a", more))?.focus({ preventScroll: true });
+    watchMore(el);
+  }
+  async function loadMore(el, explicit) {
+    const more = el && $("[data-more]", el);
+    const src = more?.dataset.moreSrc;
+    if (!src || moreLoading.has(el) || more.dataset.moreCapped) return;
+    if (!explicit && (document.hidden || more.dataset.moreFailed || busy(el))) return;
+    moreLoading.add(el);
+    more.setAttribute("aria-busy", "true");
+    const regionSrc = el.dataset.src;
+    try {
+      const response = await fetch(src, { cache: "no-store", signal: AbortSignal.timeout(TIMEOUT) });
+      if (!response.ok) throw new Error(String(response.status));
+      const html = await response.text();
+      if (regionEl(el.dataset.region) !== el || el.dataset.src !== regionSrc || !el.contains(more)) return;
+      el.dataset.moreLast = src;
+      delete more.dataset.moreFailed;
+      mergeMore(el, html);
+    } catch {
+      // 失敗後の自動再試行はしない。明示操作で再開する。
+      more.dataset.moreFailed = "true";
+      if (el.contains(more)) moreStatus(el, more, "続きを読み込めませんでした。「続きを読み込む」でもう一度試せます");
+    } finally {
+      moreLoading.delete(el);
+      more.removeAttribute("aria-busy");
+      // 監視をやり直すと、末尾がまだ見えている間は次の読込が続く。
+      if (el.contains(more)) { moreObserver?.unobserve(more); watchMore(el); }
+      schedule(0);
+    }
+  }
+  document.addEventListener("click", (event) => {
+    const link = event.target.closest("[data-more-load]");
+    if (!link || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    const more = link.closest("[data-more]");
+    const el = link.closest("[data-region]");
+    if (!el || more.dataset.moreCapped || !more.dataset.moreSrc) return;
+    event.preventDefault();
+    loadMore(el, true);
+  });
+  for (const more of $$("[data-more]")) moreStatus(more.closest("[data-region]") || document, more);
+  watchMore(document);
 
   // ---------- SSE ----------
   function connect() {
-    if (!$("[data-region]") && !$("#top-badge")) return;
+    if (!$("[data-region]")) return;
     if (state.es) state.es.close();
+    state.connected = false;
     const es = new EventSource("/api/v1/events");
     state.es = es;
-    const beat = () => { state.beat = Date.now(); if (state.stale && !state.failures) { markAll(); } };
-    es.addEventListener("ready", () => { beat(); markAll(); refreshShell(); });
+    const beat = () => { state.beat = Date.now(); };
+    es.addEventListener("ready", () => {
+      state.generation += 1;
+      state.connected = true;
+      beat();
+      markAll();
+    });
     es.addEventListener("heartbeat", beat);
     es.addEventListener("change", (event) => {
       beat();
       const names = JSON.parse(event.data).regions;
       markRegions(names);
-      if (names.some((name) => ["sessions", "dashboard", "speech", "system", "*"].includes(name))) refreshShell();
-      if (names.some((name) => ["settings", "speech", "system", "*"].includes(name)) && $("[data-model-row]")) refreshModels();
     });
-    es.onerror = () => markStale();
+    es.onerror = () => {
+      state.connected = false;
+      state.generation += 1;
+      markStale();
+    };
   }
-  setInterval(() => {
-    if (!state.paused && !document.hidden) {
-      const periodic = $$('[data-region][data-on-heartbeat="true"]');
-      if (periodic.length) {
+  function keepSelection(node) {
+    const selection = getSelection();
+    return Boolean(selection && !selection.isCollapsed
+      && (node.contains(selection.anchorNode) || node.contains(selection.focusNode)));
+  }
+  function replaceText(node, value) {
+    if (!node || value == null) return;
+    const next = String(value);
+    if (node.textContent === next || keepSelection(node)) return;
+    node.textContent = next;
+  }
+  function applyLiveMetrics(content) {
+    for (const row of content.sessions || []) {
+      if (!row || typeof row.id !== "string") continue;
+      const id = CSS.escape(row.id);
+      for (const el of $$(`[data-live-size="${id}"]`)) replaceText(el, row.size);
+      for (const el of $$(`[data-live-comments="${id}"]`)) replaceText(el, row.comments);
+    }
+    const kpi = content.kpi || {};
+    replaceText($('[data-live-kpi="size"]'), kpi.size);
+    replaceText($('[data-live-kpi="comments"]'), kpi.comments);
+  }
+  function setPeriodicRefresh(interval) {
+    if (!Number.isInteger(interval) || interval < 100 || interval > 3600000 || periodicMs === interval) return;
+    const periodic = $$('[data-region][data-periodic="true"]');
+    if (!periodic.length) return;
+    periodicMs = interval;
+    clearInterval(periodicTimer);
+    periodicTimer = setInterval(() => {
+      if (!document.hidden) {
         periodic.forEach((el) => state.dirty.add(el.dataset.region));
         schedule(0);
       }
-    }
-  }, Math.max(1000, SLOW));
+    }, interval);
+  }
+  setPeriodicRefresh(num("slow", 5000));
+  const metricsRegions = $$('[data-region][data-periodic="metrics"]');
+  const metricsMs = num("metrics", 250);
+  if (metricsRegions.length && Number.isInteger(metricsMs) && metricsMs >= 100 && metricsMs <= 3600000) {
+    setInterval(() => {
+      if (!document.hidden) {
+        metricsRegions.forEach((el) => state.dirty.add(el.dataset.region));
+        schedule(0);
+      }
+    }, metricsMs);
+  }
   setInterval(() => {
-    if (!state.paused && Date.now() - state.beat > TIMEOUT) { markStale(); connect(); state.beat = Date.now(); }
+    if (document.hidden || backgrounded) {
+      state.beat = Date.now();
+      backgrounded = document.hidden;
+      return;
+    }
+    if (Date.now() - state.beat > TIMEOUT) { markStale(); connect(); state.beat = Date.now(); }
   }, Math.max(1000, RECONNECT));
 
   // ---------- 経過時間（確認済みの開始時刻から1秒周期で描画） ----------
   function tick() {
-    if (state.paused) return;
+    if (state.stale || document.hidden) return;
     const now = Date.now();
-    for (const el of $$("[data-elapsed-from]")) el.textContent = hms((now - Date.parse(el.dataset.elapsedFrom)) / 1000);
+    const pending = (el) => pendingState.has(el.closest("[data-region]")?.dataset.region);
+    for (const el of $$("[data-elapsed-from]")) {
+      if (!pending(el)) el.textContent = hms((now - Date.parse(el.dataset.elapsedFrom)) / 1000);
+    }
     for (const el of $$("[data-elapsed-total]")) {
+      if (pending(el)) continue;
       const starts = el.dataset.elapsedTotal.split(",").filter(Boolean);
       el.textContent = hms(starts.reduce((sum, value) => sum + (now - Date.parse(value)) / 1000, 0));
     }
   }
   setInterval(tick, 1000);
 
+  function syncSpeechRetry(scope) {
+    const source = $("[data-speech-failed]", scope);
+    const button = $("#retry-failed-speech");
+    if (!source || !button) return;
+    const count = Number(source.dataset.speechFailed);
+    if (!Number.isFinite(count)) return;
+    const label = `失敗した ${count.toLocaleString("en-US")} 件を一括再試行`;
+    if (button.textContent !== label) button.textContent = label;
+    button.disabled = count === 0;
+  }
+  function restoreNotices(scope) {
+    for (const item of $$("[data-action-notice]", scope)) {
+      item.textContent = actionNotices.get(item.dataset.actionNotice) || "";
+      item.hidden = !item.textContent;
+    }
+  }
+  function actionNotice(key, message) {
+    if (message) actionNotices.set(key, message);
+    else actionNotices.delete(key);
+    restoreNotices(document);
+  }
+  function offsetBase(field) {
+    if (field?.hasAttribute("data-base")) return Number(field.dataset.base);
+    return Number(field?.defaultValue || 0);
+  }
+  function restoreSyncDrafts(scope) {
+    const fields = $$("[data-sync-offset]", scope);
+    const ids = new Set(fields.map((field) => field.dataset.syncOffset));
+    for (const id of syncDrafts.keys()) if (!ids.has(id)) syncDrafts.delete(id);
+    for (const field of fields) {
+      const draft = syncDrafts.get(field.dataset.syncOffset);
+      if (!draft) continue;
+      field.value = draft.value;
+      const base = offsetBase(field);
+      if (base !== draft.base) {
+        actionNotices.set(`sync:${field.dataset.syncOffset}`, `保存値が ${base} ms に更新されました。`);
+      }
+    }
+  }
+  document.addEventListener("input", (event) => {
+    const field = event.target.closest("[data-sync-offset]");
+    if (!field) return;
+    const id = field.dataset.syncOffset;
+    const base = offsetBase(field);
+    if (field.value === String(base)) syncDrafts.delete(id);
+    else syncDrafts.set(id, { value: field.value, base: syncDrafts.get(id)?.base ?? base });
+  });
+  function readOffset(field) {
+    const raw = field ? field.value.trim() : "0";
+    const offset = /^-?\d+$/.test(raw) ? Number(raw) : NaN;
+    if (!Number.isSafeInteger(offset) || offset < -600000 || offset > 600000) return null;
+    return offset;
+  }
+  function setOffset(field, next) {
+    field.value = String(Math.max(-600000, Math.min(600000, next)));
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+  function applyViewerSavedOffset(scope) {
+    const marker = $("[data-saved-offset]", scope);
+    if (!marker) return;
+    const id = marker.dataset.segmentId;
+    const saved = Number(marker.dataset.savedOffset);
+    if (!id || !Number.isSafeInteger(saved)) return;
+    const field = document.querySelector(`[data-sync-offset="${CSS.escape(id)}"]`);
+    const save = document.querySelector(`[data-regen-comment="${CSS.escape(id)}"]`);
+    if (save && !save.hasAttribute("data-action-running")) save.disabled = marker.dataset.canSave !== "1";
+    if (!field) return;
+    const previous = offsetBase(field);
+    const draft = syncDrafts.get(id);
+    field.dataset.base = String(saved);
+    if (!draft && field.value === String(previous)) {
+      field.value = String(saved);
+      field.defaultValue = String(saved);
+    } else if (draft && draft.base !== saved) {
+      actionNotice(`sync:${id}`, `保存値が ${saved} ms に更新されました。`);
+    }
+  }
+  function setPreviewOffsetField(id, offset, saved) {
+    const form = document.querySelector("form[aria-label='字幕ビューワーの絞り込み']");
+    if (!form) return;
+    let hidden = form.querySelector("input[name='sync_offset_ms']");
+    if (String(offset) === String(saved)) {
+      hidden?.remove();
+      return;
+    }
+    if (!hidden) {
+      hidden = document.createElement("input");
+      hidden.type = "hidden";
+      hidden.name = "sync_offset_ms";
+      form.appendChild(hidden);
+    }
+    hidden.value = String(offset);
+  }
+
   // ---------- ダイアログ ----------
   const requestId = () => crypto.randomUUID().replaceAll("-", "");
+  const stopsPending = new Set();
+  const stopsInFlight = new Set();
   document.addEventListener("click", (event) => {
     const open = event.target.closest("[data-open]");
     if (open && !open.disabled) {
       const dialog = document.getElementById(open.dataset.open);
+      dialogOpeners.set(dialog, open);
       dialog.showModal();
-      const input = $("input", dialog);
+      const input = $("[data-default-focus], input:not([type=hidden])", dialog);
       if (input) { input.focus(); }
       return;
     }
@@ -239,8 +695,12 @@
     if (stop) {
       const dialog = $("#stop-dialog");
       dialog.dataset.session = stop.dataset.stop;
+      dialog.dataset.openToken = requestId();
+      $("#stop-submit").disabled = stopsInFlight.has(stop.dataset.stop);
+      $("#stop-submit").textContent = stopsPending.has(stop.dataset.stop) ? "停止状態を確認する" : "停止する";
       $("#stop-name").textContent = stop.dataset.name;
       $("#stop-error").textContent = "";
+      dialogOpeners.set(dialog, stop);
       dialog.showModal();
       $("[data-default-focus]", dialog).focus();
     }
@@ -248,6 +708,7 @@
   const instant = $("#instant-form");
   if (instant) {
     let rid = requestId();
+    let unknown = false;
     $("#instant-url").addEventListener("input", () => { rid = requestId(); });
     instant.addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -258,13 +719,47 @@
       field.removeAttribute("aria-invalid");
       if (!url) { error.textContent = "配信URLを入力してください"; field.setAttribute("aria-invalid", "true"); field.focus(); return; }
       const submit = $("#instant-submit");
+      const existing = $("#instant-existing");
+      existing.hidden = true;
       submit.disabled = true;
+      field.readOnly = true;
+      const accepted = () => {
+        $("#instant-dialog").close();
+        field.value = "";
+        rid = requestId();
+        unknown = false;
+        toast("録画の開始を受け付けました");
+        markRegions(["sessions", "dashboard", "history"]);
+      };
+      const reconcileStart = async () => {
+        const current = await api("GET", `/api/v1/sessions/instant/${rid}`).catch(() => null);
+        if (current?.ok) accepted();
+        else error.textContent = "開始結果は未確認です。同じ要求の受付をもう一度確認できます";
+      };
       try {
+        if (unknown) { await reconcileStart(); return; }
         const result = await api("POST", "/api/v1/sessions/instant", { url, request_id: rid });
-        if (result.ok) { $("#instant-dialog").close(); field.value = ""; rid = requestId(); toast("録画の開始を受け付けました"); markRegions(["sessions", "dashboard"]); refreshShell(); }
-        else { error.textContent = errorText(result); field.setAttribute("aria-invalid", "true"); field.focus(); }
-      } catch { error.textContent = "通信に失敗しました。結果を確認するため、稼働中セッションを確認してください"; }
-      finally { submit.disabled = false; }
+        if (result.ok && result.json?.session_id) accepted();
+        else if (result.status >= 500 || result.ok) throw new Error("unconfirmed start");
+        else {
+          error.textContent = errorText(result);
+          const sessionId = result.json?.error?.session_id;
+          if (sessionId && /^[0-9a-f]{32}$/.test(sessionId)) {
+            existing.href = `/recordings/${sessionId}`;
+            existing.hidden = false;
+          } else if (result.status === 422) {
+            field.setAttribute("aria-invalid", "true");
+            field.focus();
+          }
+        }
+      } catch {
+        unknown = true;
+        await reconcileStart();
+      } finally {
+        submit.disabled = false;
+        submit.textContent = unknown ? "受付を確認する" : "録画を開始";
+        field.readOnly = unknown;
+      }
     });
   }
   const stopForm = $("#stop-form");
@@ -273,13 +768,51 @@
       event.preventDefault();
       const dialog = $("#stop-dialog");
       const submit = $("#stop-submit");
+      const target = dialog.dataset.session;
+      const label = $("#stop-name").textContent;
+      const token = dialog.dataset.openToken;
+      const seesResult = () => dialog.open && token === dialog.dataset.openToken;
+      const endpoint = `/api/v1/sessions/${target}`;
+      if (stopsInFlight.has(target)) return;
+      stopsInFlight.add(target);
       submit.disabled = true;
+      let resultState;
       try {
-        const result = await api("POST", `/api/v1/sessions/${dialog.dataset.session}/stop`);
-        if (result.ok) { dialog.close(); toast("停止を受け付けました。媒体を確定しています"); markRegions(["sessions", "dashboard"]); }
-        else $("#stop-error").textContent = errorText(result);
-      } catch { $("#stop-error").textContent = "通信に失敗しました。稼働中セッションの状態を確認してください"; }
-      finally { submit.disabled = false; }
+        if (!stopsPending.has(target)) {
+          const result = await api("POST", `${endpoint}/stop`).catch(() => null);
+          if (result?.ok) resultState = result.json?.state;
+          else if (result && result.status < 500) {
+            if (seesResult()) $("#stop-error").textContent = errorText(result);
+            actionNotice(`stop:${target}`, errorText(result));
+            return;
+          }
+          if (!resultState) stopsPending.add(target);
+        }
+        if (stopsPending.has(target)) {
+          const probe = await api("GET", endpoint).catch(() => null);
+          if (probe?.ok && probe.json?.stopping) resultState = "stopping";
+          else if (probe?.ok && !probe.json?.active && probe.json?.ended_at) resultState = "finished";
+          else if (probe?.ok && probe.json?.active) {
+            stopsPending.delete(target);
+            if (seesResult()) $("#stop-error").textContent = "このセッションの稼働を確認しました。必要なら停止を指定してください";
+            return;
+          }
+        }
+        if (resultState) {
+          stopsPending.delete(target);
+          actionNotice(`stop:${target}`, "");
+          if (seesResult()) dialog.close();
+          toast(`${label}：${resultState === "finished" ? "停止済みです" : "停止処理中です"}`);
+        } else if (seesResult()) $("#stop-error").textContent = "停止結果は未確認です。同じセッションの状態をもう一度確認できます";
+        if (!resultState) actionNotice(`stop:${target}`, "停止結果は未確認です。");
+        markRegions(["sessions", "dashboard", "history"]);
+      } finally {
+        stopsInFlight.delete(target);
+        if (dialog.dataset.session === target) {
+          submit.disabled = false;
+          submit.textContent = stopsPending.has(target) ? "停止状態を確認する" : "停止する";
+        }
+      }
     });
   }
 
@@ -292,7 +825,9 @@
     const panels = $$("[role=tabpanel]", scope);
     const saveButton = $("#save");
     const discardButton = $("#discard");
+    const browseButton = $("[data-browse-folder]", scope);
     let revision = scope.dataset.revision;
+    let saving = false;
     const read = (field) => field.dataset.kind === "bool" ? field.checked : field.value;
     const initial = (field) => field.dataset.kind === "bool" ? field.dataset.initial === "true" : field.dataset.initial;
     const same = (field) => {
@@ -320,10 +855,13 @@
         mark.textContent = hasError ? "!" : String(counts.get(index) || "");
       });
       $("#dirty-dot").hidden = !total;
-      $("#save-text").textContent = errors ? `入力エラー ${errors}件（未保存 ${total}件）` : total ? `未保存 ${total}件` : $("#save-text").dataset.result || "変更なし";
-      saveButton.disabled = !total;
-      discardButton.disabled = !total;
-      window.onbeforeunload = total ? (event) => { event.preventDefault(); } : null;
+      $("#save-text").textContent = saving ? "保存中…" : errors ? `入力エラー ${errors}件（未保存 ${total}件）` : total ? `未保存 ${total}件` : $("#save-text").dataset.result || "変更なし";
+      saveButton.disabled = saving || !total;
+      discardButton.disabled = saving || !total;
+      if (browseButton) browseButton.disabled = saving || browseButton.dataset.busy === "1";
+      window.onbeforeunload = (total || reorder.status === "editing" || reorder.status === "saving")
+        ? (event) => { event.preventDefault(); }
+        : null;
     }
     function selectTab(index, focus, syncHash = true) {
       if (index < 0 || index >= tabs.length) return;
@@ -334,19 +872,62 @@
     }
     const hashMatch = /^#cat-(\d+)$/.exec(location.hash);
     if (hashMatch) selectTab(Number(hashMatch[1]), false, false);
+    if (location.hash === "#credentials") {
+      const credentials = document.getElementById("credentials");
+      const index = panels.indexOf(credentials?.closest("[role=tabpanel]"));
+      if (index >= 0) selectTab(index, false, false);
+      credentials?.scrollIntoView();
+    }
     tabs.forEach((tab, index) => {
       tab.addEventListener("click", () => selectTab(index));
       tab.addEventListener("keydown", (event) => {
         const move = { ArrowDown: 1, ArrowUp: -1, ArrowRight: 1, ArrowLeft: -1 }[event.key];
-        if (move) { event.preventDefault(); selectTab((index + move + tabs.length) % tabs.length, true); }
+        let next;
+        if (event.key === "Home") next = 0;
+        else if (event.key === "End") next = tabs.length - 1;
+        else if (move) next = (index + move + tabs.length) % tabs.length;
+        else return;
+        event.preventDefault();
+        selectTab(next, true);
       });
     });
     fields.forEach((field) => field.addEventListener("input", () => { clearError(field); delete $("#save-text").dataset.result; refresh(); }));
+    if (browseButton) {
+      browseButton.addEventListener("click", async () => {
+        const field = document.getElementById(browseButton.getAttribute("aria-controls"));
+        if (!field || saving || browseButton.dataset.busy === "1") return;
+        browseButton.dataset.busy = "1";
+        clearError(field);
+        delete $("#save-text").dataset.result;
+        refresh();
+        let result;
+        try {
+          result = await api("POST", "/api/v1/settings/recording-root/browse", { initial: field.value }, 600000);
+        } catch {
+          result = { ok: false, status: 0 };
+        }
+        browseButton.dataset.busy = "0";
+        if (result.ok && result.json?.cancelled) {
+          refresh();
+          return;
+        }
+        if (result.ok && typeof result.json?.path === "string" && result.json.path) {
+          field.value = result.json.path;
+          field.dispatchEvent(new Event("input", { bubbles: true }));
+          return;
+        }
+        field.setAttribute("aria-invalid", "true");
+        $(`[data-error-for="${field.dataset.key}"]`, scope).textContent = result.ok ? "フォルダを選択できませんでした" : errorText(result);
+        refresh();
+        field.focus();
+      });
+    }
     function clearError(field) {
       field.removeAttribute("aria-invalid");
       $(`[data-error-for="${field.dataset.key}"]`, scope).textContent = "";
     }
     discardButton.addEventListener("click", () => {
+      if (saving) return;
       for (const field of fields) {
         if (field.dataset.kind === "bool") field.checked = initial(field); else field.value = field.dataset.initial;
         clearError(field);
@@ -355,27 +936,68 @@
       refresh();
     });
     async function performSave(values, confirmExpansion) {
-      saveButton.disabled = true;
-      $("#save-text").textContent = "保存中…";
+      if (saving) return;
+      saving = true;
+      refresh();
       let result;
       try {
         const payload = confirmExpansion ? { revision, values, confirm_retention_expansion: true } : { revision, values };
         result = await api("PUT", "/api/v1/settings", payload);
       } catch {
-        $("#save-text").textContent = "通信に失敗しました。保存結果を確認するため、ページを再読み込みしてください（入力は保持しています）";
-        saveButton.disabled = false;
+        result = { ok: false, status: 0 };
+      }
+      const fieldErrors = result.json?.error?.fields || {};
+      if ((result.ok && !result.json?.revision) || (!result.ok && (result.status === 0 || result.status >= 500 || (result.status === 409 && !fieldErrors.confirm_retention_expansion)))) {
+        try {
+          const current = await api("GET", "/api/v1/settings");
+          if (!current.ok) throw new Error("settings unavailable");
+          revision = current.json.revision;
+          scope.dataset.revision = revision;
+          $("#settings-version").textContent = "";
+          for (const field of fields) {
+            const wasEdited = field.dataset.key in values || !same(field);
+            field.dataset.initial = String(current.json.values[field.dataset.key]);
+            if (!wasEdited) {
+              if (field.dataset.kind === "bool") field.checked = initial(field);
+              else field.value = field.dataset.initial;
+            }
+          }
+          saving = false;
+          refresh();
+          $("#save-text").textContent = "最新の保存値と照合しました。残った未保存の変更を確認してください";
+        } catch {
+          saving = false;
+          refresh();
+          $("#save-text").textContent = "保存結果は未確認です。入力は保持されています";
+        }
         return;
       }
+      saving = false;
       if (result.ok) {
         revision = result.json.revision;
-        for (const field of fields) { if (field.dataset.key in values) field.dataset.initial = field.dataset.kind === "bool" ? String(field.checked) : field.value; fields.forEach(clearError); }
+        scope.dataset.revision = revision;
+        $("#settings-version").textContent = "";
+        for (const field of fields) {
+          if (field.dataset.key in values) field.dataset.initial = String(values[field.dataset.key]);
+          clearError(field);
+        }
         const pending = result.json.pending_restart.length;
         $("#save-text").dataset.result = pending ? `保存しました（再起動後に反映される設定 ${pending}件）` : "保存しました";
+        if (values["web.display_font"]) document.documentElement.dataset.font = values["web.display_font"];
         refresh();
-        toast("設定を保存しました");
+        const migration = result.json.migration_pending;
+        toast(migration ? `設定を保存しました。旧保存先に録画が ${migration}件あります。システム状態の「保存先の移行」から移せます` : "設定を保存しました");
         return;
       }
-      const fieldErrors = (result.json && result.json.error && result.json.error.fields) || {};
+      if (fieldErrors.confirm_retention_expansion && rcDialog) {
+        refresh();
+        if (JSON.stringify(changedSettings()) !== JSON.stringify(values)) {
+          $("#save-text").textContent = "保存待ちの間に入力が変わりました。現在の条件で保存し直してください";
+          return;
+        }
+        confirmRetention(values);
+        return;
+      }
       for (const field of fields) {
         if (fieldErrors[field.dataset.key]) {
           field.setAttribute("aria-invalid", "true");
@@ -391,6 +1013,28 @@
     let pendingExpansionValues = null;
     const rcDialog = $("#retention-confirm-dialog");
     const rcForm = $("#retention-confirm-form");
+    function confirmRetention(values) {
+      const changeNames = {
+        "storage.auto_delete_enabled": "自動削除",
+        "storage.archive_retention_days": "保存期間（日）",
+        "storage.max_recording_gib": "保存上限（GiB）",
+        "storage.min_free_gib": "最低空き容量（GiB）",
+      };
+      const list = $("#retention-changes");
+      list.replaceChildren();
+      const format = (value) => typeof value === "boolean" ? (value ? "有効" : "無効") : String(value);
+      for (const [key, name] of Object.entries(changeNames)) {
+        if (!(key in values)) continue;
+        const field = $(`[data-key="${key}"]`, scope);
+        const item = document.createElement("li");
+        item.textContent = `${name} ${format(initial(field))} → ${format(values[key])}`;
+        list.append(item);
+      }
+      pendingExpansionValues = values;
+      dialogOpeners.set(rcDialog, saveButton);
+      rcDialog.showModal();
+      $("[data-default-focus]", rcDialog).focus();
+    }
     if (rcForm) {
       rcForm.addEventListener("submit", async (event) => {
         event.preventDefault();
@@ -402,55 +1046,81 @@
         }
       });
     }
-    saveButton.addEventListener("click", async () => {
+    function changedSettings() {
       const values = {};
       for (const field of fields) {
         if (same(field)) continue;
         const raw = read(field);
         values[field.dataset.key] = ["number", "int"].includes(field.dataset.kind) ? (raw === "" ? raw : Number(raw)) : raw;
       }
-      const autoField = $('[data-key="storage.auto_delete_enabled"]', scope);
-      const daysField = $('[data-key="storage.archive_retention_days"]', scope);
-      const oldEn = initial(autoField), newEn = read(autoField);
-      const oldDays = Number(initial(daysField)), newDays = Number(read(daysField));
-      const expanding = Boolean(newEn && newDays > 0 && (!oldEn || oldDays <= 0 || newDays < oldDays));
-      if (expanding && rcDialog) {
-        pendingExpansionValues = values;
-        rcDialog.showModal();
-        $("[data-default-focus]", rcDialog).focus();
-        return;
-      }
-      await performSave(values, false);
+      return values;
+    }
+    saveButton.addEventListener("click", async () => {
+      if (!saving) await performSave(changedSettings(), false);
     });
     for (const form of $$("[data-secret]", scope)) {
       const ref = form.dataset.secret;
       const input = $("input", form);
       const message = $(".field-error", form);
       const status = $("[data-secret-state]", form);
+      const submit = $("button[type=submit]", form);
       form.addEventListener("submit", async (event) => {
         event.preventDefault();
         message.textContent = "";
         if (!input.value) { message.textContent = "値を入力してください（空欄では変更しません）"; return; }
-        const result = await api("PUT", `/api/v1/credentials/${ref}`, { value: input.value });
-        if (result.ok) { input.value = ""; status.textContent = "設定済み（再起動後に反映）"; $("[data-secret-delete]", form).disabled = false; toast("認証情報を保存しました。再起動後に反映されます"); }
-        else message.textContent = errorText(result);
+        submit.disabled = true;
+        try {
+          const result = await api("PUT", `/api/v1/credentials/${ref}`, { value: input.value });
+          if (result.ok) { input.value = ""; status.textContent = "設定済み（再起動後に反映）"; $("[data-secret-delete]", form).disabled = false; toast("認証情報を保存しました。再起動後に反映されます"); }
+          else message.textContent = errorText(result);
+        } finally {
+          submit.disabled = input.disabled;
+        }
       });
-      $("[data-secret-delete]", form).addEventListener("click", async () => {
-        const result = await api("DELETE", `/api/v1/credentials/${ref}`);
-        if (result.ok) { status.textContent = "未設定（再起動後に反映）"; $("[data-secret-delete]", form).disabled = true; toast("認証情報を削除しました"); }
-        else message.textContent = errorText(result);
+      $("[data-secret-delete]", form).addEventListener("click", (event) => {
+        const button = event.currentTarget;
+        const dialog = $("#secret-delete-dialog");
+        dialog.dataset.ref = ref;
+        $("#secret-del-name").textContent = $("label", form).textContent;
+        dialog.dataset.deleteButton = "";
+        dialog._deleteButton = button;
+        dialog._message = message;
+        dialog._status = status;
+        dialogOpeners.set(dialog, button);
+        dialog.showModal();
+        $("[data-default-focus]", dialog).focus();
+      });
+    }
+    const secretDeleteForm = $("#secret-delete-form");
+    if (secretDeleteForm) {
+      secretDeleteForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const dialog = $("#secret-delete-dialog");
+        const button = dialog._deleteButton;
+        const message = dialog._message;
+        const status = dialog._status;
+        if (button) button.disabled = true;
+        try {
+          const result = await api("DELETE", `/api/v1/credentials/${dialog.dataset.ref}`);
+          if (result.ok) {
+            if (status) status.textContent = "未設定（再起動後に反映）";
+            dialog.close();
+            toast("認証情報を削除しました。再起動後に未設定になります");
+          } else if (message) message.textContent = errorText(result);
+        } catch {
+          if (message) message.textContent = "通信に失敗しました";
+        } finally {
+          if (button && !dialog.open) button.disabled = true;
+          else if (button) button.disabled = false;
+        }
       });
     }
     refresh();
   }
 
-  async function refreshModels() {
-    if (!$("[data-model-row]")) return false;
-    try {
-      const response = await fetch("/api/v1/models", { cache: "no-store" });
-      if (!response.ok) return false;
-      const data = await response.json();
-      for (const m of data.models || []) {
+  function showModels(models, targetName) {
+      for (const m of models || []) {
+        if (targetName && m.name !== targetName) continue;
         const row = $(`[data-model-row="${m.name}"]`);
         if (!row) continue;
         const meta = $("[data-model-meta]", row);
@@ -470,8 +1140,6 @@
           btn.textContent = m.state === "failed" ? "再試行" : "モデルを取得";
         }
       }
-      return true;
-    } catch { return false; }
   }
 
   // ---------- 配信者管理・共通並べ替え状態（設計§15.2：drag/keyboard/pointer共通） ----------
@@ -485,6 +1153,8 @@
     if (!table) return;
     const editing = reorder.status === "editing";
     const saving = reorder.status === "saving";
+    if (editing || saving) window.onbeforeunload = (event) => { event.preventDefault(); };
+    else if (!$("#save")) window.onbeforeunload = null;
     table.dataset.reordering = String(editing);
     const cancelBtn = $("#reorder-cancel");
     const saveBtn = $("#reorder-save");
@@ -500,7 +1170,7 @@
   }
   function startReorder(id, mode) {
     const table = $("#streamers-table");
-    if (!table || table.dataset.canReorder !== "true" || reorder.status === "saving") return false;
+    if (!table || table.dataset.canReorder !== "true" || reorder.status !== "idle") return false;
     if (reorder.status === "idle") {
       reorder.committed = reorderRows().map((r) => Number(r.dataset.streamerId));
       reorder.draft = [...reorder.committed];
@@ -555,13 +1225,9 @@
     try {
       result = await api("PUT", "/api/v1/streamers/order", { ordered_ids: reorder.draft, revision: reorder.revision });
     } catch {
-      reorder.status = "reconciling";
-      toast("通信に失敗しました。最新の並び順を再確認します", true);
-      reorder.status = "idle"; reorder.activeId = null; reorder.mode = null;
-      markRegions(["streamers"]);
-      return;
+      result = null;
     }
-    if (result.ok) {
+    if (result?.ok) {
       const table = $("#streamers-table");
       if (table) table.dataset.orderRev = String(result.json.order_revision);
       reorder.committed = [...reorder.draft];
@@ -576,9 +1242,40 @@
       return;
     }
     reorder.status = "reconciling";
-    toast(errorText(result), true);
-    applyDraftDom(reorder.committed);
-    reorder.status = "idle"; reorder.mode = null; reorder.activeId = null;
+    syncReorderUI();
+    const current = await api("GET", "/api/v1/streamers").catch(() => null);
+    if (!current?.ok) {
+      applyDraftDom(reorder.committed);
+      reorder.status = "idle";
+      reorder.activeId = null;
+      reorder.mode = null;
+      syncReorderUI();
+      const region = document.querySelector("[data-region='streamers']");
+      if (region) {
+        let note = region.querySelector("[data-reorder-unconfirmed]");
+        if (!note) {
+          note = document.createElement("p");
+          note.className = "notice";
+          note.dataset.reorderUnconfirmed = "true";
+          note.setAttribute("role", "status");
+          region.prepend(note);
+        }
+        note.textContent = "並び順の結果は未確認です。ページを開き直して確認してください";
+      }
+      toast("並び順の結果は未確認です。ページを開き直して確認してください", true);
+      return;
+    }
+    const latest = current.json.items.map((row) => row.id);
+    const table = $("#streamers-table");
+    if (latest.length === reorder.committed.length && latest.every((id) => reorder.committed.includes(id))) {
+      applyDraftDom(latest);
+      table.dataset.orderRev = String(current.json.order_revision);
+    } else {
+      applyDraftDom(reorder.committed);
+      table.dataset.canReorder = "false";
+    }
+    toast(result && result.status < 500 ? errorText(result) : "最新の並び順を照合しました", Boolean(result && result.status < 500));
+    reorder.status = "idle"; reorder.activeId = null; reorder.mode = null;
     syncReorderUI();
     markRegions(["streamers"]);
   }
@@ -598,11 +1295,22 @@
     const row = event.target.closest("tr[data-streamer-id]");
     if (!row) return;
     event.preventDefault();
-    const targetIdx = reorder.draft.indexOf(Number(row.dataset.streamerId));
-    if (targetIdx >= 0) moveReorder(targetIdx);
+    const from = reorder.draft.indexOf(reorder.activeId);
+    const over = reorder.draft.indexOf(Number(row.dataset.streamerId));
+    if (from < 0 || over < 0) return;
+    const rect = row.getBoundingClientRect();
+    const after = event.clientY > rect.top + rect.height / 2;
+    let insertAt = over + (after ? 1 : 0);
+    if (from < insertAt) insertAt -= 1;
+    if (insertAt !== from) moveReorder(insertAt);
+  });
+  document.addEventListener("drop", (event) => {
+    if (reorder.status !== "editing" || reorder.mode !== "drag" || !event.target.closest("tr[data-streamer-id]")) return;
+    event.preventDefault();
+    commitReorder();
   });
   document.addEventListener("dragend", () => {
-    if (reorder.status === "editing" && reorder.mode === "drag") commitReorder();
+    if (reorder.status === "editing" && reorder.mode === "drag") cancelReorder();
     setTimeout(() => { reorder.suppressClick = false; }, 120);
   });
   document.addEventListener("keydown", (event) => {
@@ -614,7 +1322,9 @@
     const id = Number(handle.dataset.handle);
     if (event.key === " " || event.key === "Enter") {
       event.preventDefault();
-      if (reorder.status === "idle") { startReorder(id, "keyboard"); announce("並べ替えを開始しました。上下矢印で移動、Enterで確定、Escapeで取消"); }
+      if (reorder.status === "idle") {
+        if (startReorder(id, "keyboard")) announce("並べ替えを開始しました。上下矢印で移動、Enterで確定、Escapeで取消");
+      }
       else if (reorder.status === "editing") commitReorder();
     } else if (event.key === "Escape" && reorder.status === "editing") {
       event.preventDefault(); cancelReorder();
@@ -646,8 +1356,17 @@
     }
     const orderMode = event.target.closest("[data-order-mode]");
     if (orderMode) {
-      const result = await api("PUT", "/api/v1/streamers/order-mode", { mode: orderMode.dataset.orderMode });
-      if (result.ok) { location.reload(); } else { toast(errorText(result), true); }
+      if (reorder.status !== "idle") { toast("先に並べ替えを保存または取り消してください"); return; }
+      const table = $("#streamers-table");
+      const revision = table ? Number(table.dataset.orderRev || 0) : reorder.revision;
+      orderMode.disabled = true;
+      try {
+        const configRevision = document.querySelector("[data-config-rev]")?.dataset.configRev;
+        const result = await api("PUT", "/api/v1/streamers/order-mode", { mode: orderMode.dataset.orderMode, revision, config_revision: configRevision });
+        if (result.ok) { location.reload(); } else { toast(errorText(result), true); }
+      } catch {
+        toast("表示順の結果が未確認です。ページを開き直して確認してください", true);
+      } finally { orderMode.disabled = false; }
       return;
     }
     const editBtn = event.target.closest("[data-edit-streamer]");
@@ -661,6 +1380,7 @@
       $("#se-rec").checked = row.dataset.rec === "true";
       $("#se-rec").disabled = !$("#se-mon").checked;
       $("#se-err").textContent = "";
+      dialogOpeners.set(dialog, editBtn);
       dialog.showModal();
       $("#se-name").focus();
       return;
@@ -671,63 +1391,242 @@
       dialog.dataset.streamerId = delBtn.dataset.delStreamer;
       $("#sd-name").textContent = delBtn.dataset.delName;
       $("#sd-err").textContent = "";
+      dialogOpeners.set(dialog, delBtn);
       dialog.showModal();
       $("[data-default-focus]", dialog).focus();
       return;
     }
     const checkBtn = event.target.closest("[data-check-streamer]");
     if (checkBtn) {
+      const id = checkBtn.dataset.checkStreamer;
       checkBtn.disabled = true;
-      const result = await api("POST", `/api/v1/streamers/${checkBtn.dataset.checkStreamer}/check`);
-      checkBtn.disabled = false;
-      if (result.ok) { toast(`状態確認：${result.json.state}${result.json.reason ? "（" + result.json.reason + "）" : ""}`); markRegions(["streamers"]); }
-      else toast(errorText(result), true);
+      checkBtn.dataset.actionRunning = "";
+      try {
+        const result = await api("POST", `/api/v1/streamers/${id}/check`);
+        if (result.ok) {
+          actionNotice(`check:${id}`, "");
+          toast(`状態確認：${result.json.state}${result.json.reason ? "（" + result.json.reason + "）" : ""}`);
+          markRegions(["streamers"]);
+        } else actionNotice(`check:${id}`, errorText(result));
+      } catch {
+        actionNotice(`check:${id}`, "手動確認の結果を取得できませんでした。");
+      } finally {
+        delete checkBtn.dataset.actionRunning;
+        checkBtn.disabled = false;
+        schedule(0);
+      }
+      return;
+    }
+    const step = event.target.closest("[data-offset-step]");
+    if (step) {
+      const field = step.closest("form")?.querySelector("[data-sync-offset]");
+      const current = readOffset(field);
+      if (!field || current === null) {
+        toast("時刻補正は -600000〜600000 の整数ミリ秒で指定してください", true);
+        return;
+      }
+      setOffset(field, current + Number(step.dataset.offsetStep));
+      return;
+    }
+    const reset = event.target.closest("[data-offset-reset]");
+    if (reset) {
+      const field = reset.closest("form")?.querySelector("[data-sync-offset]");
+      if (field) setOffset(field, 0);
+      return;
+    }
+    const preview = event.target.closest("[data-preview-offset]");
+    if (preview) {
+      const id = preview.dataset.previewOffset;
+      const field = document.querySelector(`[data-sync-offset="${id}"]`);
+      const offset = readOffset(field);
+      if (offset === null) {
+        toast("時刻補正は -600000〜600000 の整数ミリ秒で指定してください", true);
+        return;
+      }
+      const region = document.querySelector("[data-region='subtitle-cues']");
+      if (!region) return;
+      const url = new URL(region.dataset.src, location.origin);
+      url.searchParams.set("sync_offset_ms", String(offset));
+      url.searchParams.set("page", "1");
+      const next = `${url.pathname}${url.search}`;
+      preview.disabled = true;
+      try {
+        const response = await fetch(next, { cache: "no-store" });
+        if (!response.ok) {
+          toast("補正のプレビューを表示できませんでした", true);
+        } else {
+          region.innerHTML = await response.text();
+          region.dataset.src = next;
+          delete region.dataset.moreLast;
+          watchMore(region);
+          setPreviewOffsetField(id, offset, offsetBase(field));
+        }
+      } catch {
+        toast("補正のプレビューを表示できませんでした", true);
+      } finally {
+        preview.disabled = false;
+      }
       return;
     }
     const regenCmt = event.target.closest("[data-regen-comment]");
     if (regenCmt) {
+      const field = document.querySelector(`[data-sync-offset="${regenCmt.dataset.regenComment}"]`);
+      const offset = readOffset(field);
+      if (offset === null) {
+        toast("時刻補正は -600000〜600000 の整数ミリ秒で指定してください", true);
+        return;
+      }
+      const id = regenCmt.dataset.regenComment;
+      const saved = offsetBase(field);
+      const draft = syncDrafts.get(id);
+      if (draft && draft.base !== saved) {
+        draft.base = saved;
+        actionNotice(`sync:${id}`, `現在の保存値は ${saved} ms です。${offset} ms で再生成する場合はもう一度押してください。`);
+        return;
+      }
       regenCmt.disabled = true;
-      const result = await api("POST", `/api/v1/segments/${regenCmt.dataset.regenComment}/comment-srt`, { sync_offset_ms: Number(regenCmt.dataset.offset || 0) });
-      regenCmt.disabled = false;
-      if (result.ok) { toast("コメントSRTを再生成しました"); location.reload(); }
-      else toast(errorText(result), true);
+      regenCmt.dataset.actionRunning = "";
+      try {
+        const result = await api("POST", `/api/v1/segments/${id}/comment-srt`, {
+          sync_offset_ms: offset, expected_sync_offset_ms: draft?.base ?? saved,
+        });
+        if (result.ok && ["valid", "none"].includes(result.json?.srt_state)) {
+          if (field) {
+            field.dataset.base = String(offset);
+            field.defaultValue = String(offset);
+          }
+          syncDrafts.delete(id);
+          actionNotice(`sync:${id}`, "");
+          const region = document.querySelector("[data-region='subtitle-cues']");
+          if (region) {
+            const url = new URL(region.dataset.src, location.origin);
+            url.searchParams.delete("sync_offset_ms");
+            region.dataset.src = `${url.pathname}${url.search}`;
+            delete region.dataset.moreLast;
+          }
+          setPreviewOffsetField(id, offset, offset);
+        } else actionNotice(`sync:${id}`, result.ok ? "コメントSRTを確定できませんでした。" : errorText(result));
+        const excluded = result.json?.excluded;
+        const received = result.json?.received_fallback;
+        const extra = typeof excluded === "number" && typeof received === "number" && (excluded || received)
+          ? `（範囲外 ${excluded} 件、受信時刻 ${received} 件）` : "";
+        const siblingFailures = Array.isArray(result.json?.sibling_failures) ? result.json.sibling_failures.length : 0;
+        if (!result.ok) toast(errorText(result), true);
+        else if (siblingFailures) toast(`この区間は更新しました。ほか ${siblingFailures} 区間のコメントSRTは更新できませんでした`, true);
+        else if (result.json?.srt_state === "valid") toast(`コメントSRTを更新しました${extra}`);
+        else if (result.json?.srt_state === "none") toast(`コメントSRTの対象となるコメントはありませんでした${extra}`);
+        else toast("コメントSRTを確定できませんでした。区間の字幕状態を確認してください", true);
+        markRegions(["history", "speech"]);
+      } catch {
+        actionNotice(`sync:${id}`, "コメントSRTの結果は未確認です。");
+        markRegions(["history", "speech"]);
+      } finally {
+        regenCmt.disabled = false;
+        delete regenCmt.dataset.actionRunning;
+        schedule(0);
+      }
       return;
     }
     const regenSp = event.target.closest("[data-regen-speech]");
     if (regenSp) {
       regenSp.disabled = true;
-      const result = await api("POST", `/api/v1/segments/${regenSp.dataset.regenSpeech}/speech`);
-      if (result.ok) { toast("音声SRTの再生成を受け付けました"); markRegions(["speech", "dashboard"]); }
-      else { regenSp.disabled = false; toast(errorText(result), true); }
+      try {
+        const result = await api("POST", `/api/v1/segments/${regenSp.dataset.regenSpeech}/speech`);
+        if (result.ok) { toast("音声SRTの再生成を受け付けました"); markRegions(["history", "speech", "dashboard"]); }
+        else toast(errorText(result), true);
+      } catch {
+        toast("音声SRTの受付を確認できませんでした。区間の字幕状態を読み直します", true);
+        markRegions(["history", "speech"]);
+      } finally { regenSp.disabled = false; }
       return;
     }
     const regenAss = event.target.closest("[data-regen-ass]");
     if (regenAss) {
       regenAss.disabled = true;
-      const result = await api("POST", `/api/v1/segments/${regenAss.dataset.regenAss}/ass`);
-      regenAss.disabled = false;
-      if (result.ok) { toast("統合ASSの再生成を受け付けました"); markRegions(["speech"]); }
-      else toast(errorText(result), true);
+      try {
+        const result = await api("POST", `/api/v1/segments/${regenAss.dataset.regenAss}/ass`);
+        if (result.ok) { toast("統合ASSの再生成を受け付けました"); markRegions(["history", "speech"]); }
+        else toast(errorText(result), true);
+      } catch {
+        toast("統合ASSの受付を確認できませんでした。区間の字幕状態を読み直します", true);
+        markRegions(["history", "speech"]);
+      } finally { regenAss.disabled = false; }
       return;
     }
-    if (event.target.closest("#retry-failed-speech")) {
-      const btn = $("#retry-failed-speech");
-      btn.disabled = true;
-      const result = await api("POST", "/api/v1/speech/retry-failed");
-      if (result.ok) { toast(`失敗・保留の音声字幕 ${result.json.queued} 件を再試行キューへ追加しました`); markRegions(["speech", "dashboard"]); }
-      else { btn.disabled = false; toast(errorText(result), true); }
+    const recStart = event.target.closest("#reconcile-start");
+    if (recStart) {
+      recStart.disabled = true;
+      try {
+        const result = await api("POST", "/api/v1/storage/reconcile");
+        if (result.ok) { toast("ストレージ照合を受け付けました"); markRegions(["system"]); }
+        else toast(errorText(result), true);
+      } catch {
+        toast("照合の受付は未確認です。最新の実行状態を確認します", true);
+        markRegions(["system"]);
+      } finally { recStart.disabled = false; }
+      return;
+    }
+    const recCancel = event.target.closest("#reconcile-cancel");
+    if (recCancel) {
+      recCancel.disabled = true;
+      try {
+        const result = await api("POST", `/api/v1/storage/reconcile/cancel?run_id=${recCancel.dataset.runId}`);
+        if (result.ok) toast(result.json.cancelling ? "ストレージ照合の取消を受け付けました" : "対象の照合は実行されていません");
+        else toast(errorText(result), true);
+      } catch {
+        toast("照合の取消結果は未確認です", true);
+      } finally { recCancel.disabled = false; markRegions(["system"]); }
+      return;
+    }
+    const migStart = event.target.closest("#migration-start");
+    if (migStart) {
+      migStart.disabled = true;
+      try {
+        const result = await api("POST", "/api/v1/storage/migrations");
+        if (result.ok) { toast("保存先の移行を開始しました"); markRegions(["system"]); }
+        else toast(errorText(result), true);
+      } catch {
+        toast("移行の受付は未確認です。最新の実行状態を確認します", true);
+        markRegions(["system"]);
+      } finally { migStart.disabled = false; }
+      return;
+    }
+    const migCancel = event.target.closest("#migration-cancel");
+    if (migCancel) {
+      migCancel.disabled = true;
+      try {
+        const result = await api("POST", `/api/v1/storage/migrations/cancel?run_id=${migCancel.dataset.runId}`);
+        if (result.ok) toast(result.json.cancelling ? "処理中の録画を終えたら移行を中止します" : "移行は実行されていません");
+        else toast(errorText(result), true);
+      } catch {
+        toast("移行の中止結果は未確認です", true);
+      } finally { migCancel.disabled = false; markRegions(["system"]); }
       return;
     }
     const modelDl = event.target.closest("[data-model-download]");
     if (modelDl) {
+      const name = modelDl.dataset.modelDownload;
       modelDl.disabled = true;
-      const result = await api("POST", `/api/v1/models/${modelDl.dataset.modelDownload}/download`);
-      if (result.ok) {
-        toast(result.json.message || "モデル取得を受け付けました");
-        await refreshModels();
-      } else {
-        toast(errorText(result), true);
-        if (!(await refreshModels())) modelDl.disabled = false;
+      modelActions.add(name);
+      if (state.inflight?.dataset.region === "models") state.generation += 1;
+      let accepted = false;
+      try {
+        const result = await api("POST", `/api/v1/models/${name}/download`);
+        accepted = result.ok;
+        if (accepted) toast(result.json.message || "モデル取得を受け付けました");
+        else toast(errorText(result), true);
+        const response = await fetch("/api/v1/models", { cache: "no-store" });
+        if (response.ok) showModels((await response.json()).models, name);
+        else if (!accepted) modelDl.disabled = false;
+      } catch {
+        if (!accepted) {
+          modelDl.disabled = false;
+          toast("モデル取得の結果を確認できませんでした", true);
+        }
+      } finally {
+        modelActions.delete(name);
+        state.dirty.add("models");
+        schedule(0);
       }
       return;
     }
@@ -735,43 +1634,94 @@
     if (copyBtn) {
       const target = document.getElementById(copyBtn.dataset.copyTarget);
       if (target && navigator.clipboard) {
-        try { await navigator.clipboard.writeText(target.textContent.trim()); toast("パスをコピーしました"); }
+        try { await navigator.clipboard.writeText(target.textContent.trim()); toast(copyBtn.dataset.copyTarget.startsWith("log-") ? "ログ詳細をコピーしました" : "パスをコピーしました"); }
         catch { toast("クリップボードへコピーできませんでした", true); }
       }
     }
   });
+  function confirmAutoStop(name) {
+    const dialog = $("#auto-stop-dialog");
+    if (!dialog) return Promise.resolve(true);
+    const label = $("#as-name");
+    if (label) label.textContent = name || "この配信者";
+    dialog.returnValue = "";
+    return new Promise((resolve) => {
+      const done = () => {
+        dialog.removeEventListener("close", done);
+        resolve(dialog.returnValue === "stop");
+      };
+      dialog.addEventListener("close", done);
+      dialog.showModal();
+      $("[data-default-focus]", dialog)?.focus();
+    });
+  }
   document.addEventListener("change", async (event) => {
-    const mon = event.target.closest("[data-toggle-mon]");
-    if (mon) {
-      const id = mon.dataset.toggleMon;
-      const result = await api("PATCH", `/api/v1/streamers/${id}`, { monitoring_enabled: mon.checked });
-      if (result.ok) {
-        const rec = $(`[data-toggle-rec="${id}"]`);
-        if (rec) rec.disabled = !mon.checked;
-        mon.closest("label").lastElementChild.textContent = mon.checked ? "ON" : "OFF";
-        toast(mon.checked ? "監視をONにしました" : "監視をOFFにしました（自動録画設定は保持されます）");
+    const toggle = event.target.closest("[data-toggle-mon], [data-toggle-rec]");
+    if (toggle) {
+      const row = toggle.closest("[data-streamer-id]");
+      const id = row.dataset.streamerId;
+      const monitoring = toggle.hasAttribute("data-toggle-mon");
+      const key = monitoring ? "monitoring_enabled" : "recording_enabled";
+      const wanted = toggle.checked;
+      const wasOn = (monitoring ? row.dataset.mon : row.dataset.rec) === "true";
+      if (updatingStreamers.has(id)) {
+        toggle.checked = wasOn;
+        return;
+      }
+      if (wasOn && !wanted && row.dataset.autoLive === "true") {
+        const ok = await confirmAutoStop(row.dataset.name || "");
+        if (!ok) {
+          toggle.checked = wasOn;
+          return;
+        }
+      }
+      const mon = $("[data-toggle-mon]", row);
+      const rec = $("[data-toggle-rec]", row);
+      const actions = $$("button, input", row);
+      const initiallyDisabled = new Set(actions.filter((control) => control.disabled));
+      if (state.inflight?.dataset.region === "streamers") state.generation += 1;
+      toggle.checked = (monitoring ? row.dataset.mon : row.dataset.rec) === "true";
+      updatingStreamers.add(id);
+      row.setAttribute("aria-busy", "true");
+      actions.forEach((control) => { control.disabled = true; });
+      let current;
+      try {
+        const result = await api("PATCH", `/api/v1/streamers/${id}`, { [key]: wanted }).catch(() => null);
+        if (result?.ok && result.json) {
+          current = result.json;
+          actionNotice(`check:${id}`, "");
+          toast(`${row.dataset.name}：${monitoring ? "監視" : "自動録画"}を${current[key] ? "ON" : "OFF"}にしました`);
+        } else if (!result || result.status >= 500 || result.ok) {
+          const snapshot = await api("GET", "/api/v1/streamers").catch(() => null);
+          current = snapshot?.json?.items?.find((item) => String(item.id) === id);
+          toast(current ? "最新の配信者設定を照合しました" : "設定結果は未確認です。ページを開き直して確認してください", !current);
+          if (!current) {
+            actionNotice(`check:${id}`, "設定結果は未確認です。現在の設定を確認してください。");
+            return;
+          }
+        } else {
+          toast(errorText(result), true);
+        }
+        actions.forEach((control) => { control.disabled = initiallyDisabled.has(control); });
+        if (current) {
+          mon.checked = current.monitoring_enabled;
+          rec.checked = current.recording_enabled;
+          row.dataset.mon = String(mon.checked);
+          row.dataset.rec = String(rec.checked);
+          mon.closest("label").lastElementChild.textContent = mon.checked ? "ON" : "OFF";
+          rec.closest("label").lastElementChild.textContent = rec.checked ? "ON" : "OFF";
+          rec.disabled = !mon.checked;
+          $("[data-check-streamer]", row).disabled = !mon.checked;
+        }
+        if (document.activeElement === body && !toggle.disabled) toggle.focus();
+      } finally {
+        if (!current) actions.forEach((control) => { control.disabled = initiallyDisabled.has(control); });
+        row.removeAttribute("aria-busy");
+        updatingStreamers.delete(id);
         markRegions(["streamers", "dashboard"]);
-      } else {
-        mon.checked = !mon.checked;
-        toast(errorText(result), true);
       }
       return;
     }
-    const rec = event.target.closest("[data-toggle-rec]");
-    if (rec) {
-      const id = rec.dataset.toggleRec;
-      const result = await api("PATCH", `/api/v1/streamers/${id}`, { recording_enabled: rec.checked });
-      if (result.ok) {
-        rec.closest("label").lastElementChild.textContent = rec.checked ? "ON" : "OFF";
-        toast(rec.checked ? "自動録画（コメント収集含む）をONにしました" : "自動録画をOFFにしました");
-        markRegions(["streamers", "dashboard"]);
-      } else {
-        rec.checked = !rec.checked;
-        toast(errorText(result), true);
-      }
-      return;
-    }
-    if (event.target.id === "sa-mon") { $("#sa-rec").disabled = !event.target.checked; }
     if (event.target.id === "se-mon") { $("#se-rec").disabled = !event.target.checked; }
   });
 
@@ -790,7 +1740,7 @@
           recording_enabled: $("#sa-rec").checked,
         };
         const result = await api("POST", "/api/v1/streamers", payload);
-        if (result.ok) { $("#streamer-add-dialog").close(); addStreamerForm.reset(); $("#sa-rec").disabled = false; toast("配信者を追加しました"); markRegions(["streamers"]); }
+        if (result.ok) { $("#streamer-add-dialog").close(); addStreamerForm.reset(); toast("配信者を追加しました"); markRegions(["streamers"]); }
         else err.textContent = errorText(result);
       } finally { submit.disabled = false; }
     });
@@ -803,6 +1753,14 @@
       const err = $("#se-err"); err.textContent = "";
       const submit = $("#se-submit"); submit.disabled = true;
       try {
+        const row = document.querySelector(`[data-streamer-id="${dialog.dataset.streamerId}"]`);
+        const autoLive = row?.dataset.autoLive === "true";
+        const monOff = row?.dataset.mon === "true" && !$("#se-mon").checked;
+        const recOff = row?.dataset.rec === "true" && !$("#se-rec").disabled && !$("#se-rec").checked;
+        if (autoLive && (monOff || recOff)) {
+          const ok = await confirmAutoStop($("#se-name").value.trim());
+          if (!ok) return;
+        }
         const payload = { display_name: $("#se-name").value, monitoring_enabled: $("#se-mon").checked };
         if (!$("#se-rec").disabled) payload.recording_enabled = $("#se-rec").checked;
         const result = await api("PATCH", `/api/v1/streamers/${dialog.dataset.streamerId}`, payload);
@@ -825,108 +1783,445 @@
     });
   }
 
-  // ---------- M6 保守操作（ストレージ照合・DBバックアップ・停止中復元・アーカイブ削除） ----------
-  const recStart = $("#reconcile-start");
-  if (recStart) {
-    recStart.addEventListener("click", async () => {
-      recStart.disabled = true;
-      const result = await api("POST", "/api/v1/storage/reconcile");
-      recStart.disabled = false;
-      if (result.ok) { toast("ストレージ照合を開始しました"); setTimeout(() => location.reload(), 600); }
-      else toast(errorText(result), true);
-    });
-  }
-  const recCancel = $("#reconcile-cancel");
-  if (recCancel) {
-    recCancel.addEventListener("click", async () => {
-      const result = await api("POST", "/api/v1/storage/reconcile/cancel");
-      if (result.ok) toast("ストレージ照合の取消を受け付けました");
-      else toast(errorText(result), true);
-    });
-  }
-  const backupForm = $("#backup-form");
-  if (backupForm) {
-    backupForm.addEventListener("submit", async (event) => {
-      event.preventDefault();
-      const err = $("#backup-err"); err.textContent = "";
-      const btn = $("#backup-submit"); btn.disabled = true;
+  // ---------- M6 保守操作（アーカイブ削除。照合ボタンは領域更新後も効くよう文書へ委譲） ----------
+  const archDelForm = $("#archive-del-form");
+  if (archDelForm) {
+    const dialog = $("#archive-del-dialog");
+    const error = $("#ad-err");
+    const submit = $("#ad-submit");
+    const check = $("#ad-check");
+    const endpoint = "/api/v1/sessions/" + dialog.dataset.sessionId;
+    let unresolved = false;
+
+    function deletedArchive() {
+      dialog.close();
+      const history = $('a[href^="/recordings"]', $(".page-head"));
+      window.location.assign(history?.href || "/recordings");
+    }
+
+    async function checkDeletionStatus() {
+      check.disabled = true;
       try {
-        const result = await api("POST", "/api/v1/maintenance/backup", { destination: $("#backup-dest").value });
-        if (result.ok) toast(`DBバックアップを作成しました（${result.json.size_bytes} bytes）`);
-        else err.textContent = errorText(result);
-      } finally { btn.disabled = false; }
-    });
-  }
-  const restoreInspect = $("#restore-inspect");
-  const restoreForm = $("#restore-form");
-  if (restoreInspect && restoreForm) {
-    restoreInspect.addEventListener("click", async () => {
-      const err = $("#restore-err"); err.textContent = "";
-      const info = $("#restore-info"); info.textContent = "";
-      $("#restore-stage").disabled = true;
-      const result = await api("POST", "/api/v1/maintenance/restore/inspect", { candidate_path: $("#restore-cand").value });
-      if (result.ok) {
-        info.textContent = `検査OK：セッション ${result.json.sessions}件 · 配信者 ${result.json.streamers}件 · スキーマ版 ${result.json.schema_revision}`;
-        $("#restore-stage").disabled = false;
-      } else { err.textContent = errorText(result); }
-    });
-    restoreForm.addEventListener("submit", async (event) => {
+        const current = await api("GET", endpoint);
+        if (current.ok && current.json?.deleted) {
+          deletedArchive();
+          return;
+        }
+        const archive = current.ok && current.json?.archive;
+        if (archive && archive.state !== "running" && archive.state !== "unknown") {
+          unresolved = false;
+          submit.disabled = !archive.allowed;
+          check.hidden = true;
+          error.textContent = archive.reason || "アーカイブは現在も存在します。必要なら対象を確認して操作してください";
+        } else {
+          error.textContent = "削除の結果を確認できません。現在の削除状態を再確認してください";
+        }
+      } catch {
+        error.textContent = "削除の結果を確認できません。通信が回復したら現在の削除状態を確認してください";
+      } finally {
+        check.disabled = false;
+        markRegions(["history", "speech"]);
+      }
+    }
+
+    check.addEventListener("click", checkDeletionStatus);
+    archDelForm.addEventListener("submit", async (event) => {
       event.preventDefault();
-      const err = $("#restore-err"); err.textContent = "";
-      const btn = $("#restore-stage"); btn.disabled = true;
+      if (unresolved || submit.disabled) return;
+      error.textContent = "";
+      submit.disabled = true;
       try {
-        const result = await api("POST", "/api/v1/maintenance/restore/stage", { candidate_path: $("#restore-cand").value });
-        if (result.ok) { $("#restore-info").textContent = result.json.next_step; toast("停止中復元を予約しました"); }
-        else err.textContent = errorText(result);
-      } finally { btn.disabled = false; }
+        const result = await api("DELETE", endpoint);
+        if (result.ok && result.json?.deleted) {
+          deletedArchive();
+          return;
+        }
+        if (result.status < 500 && result.status !== 404) {
+          error.textContent = errorText(result);
+          if (result.status !== 409) {
+            submit.disabled = false;
+            return;
+          }
+        }
+      } catch { /* 応答未確認時は読取で照合する。 */ }
+      unresolved = true;
+      check.hidden = false;
+      await checkDeletionStatus();
     });
   }
-  const protForm = $("#protection-form");
-  if (protForm) {
-    protForm.addEventListener("submit", async (event) => {
+
+  const speechRetryForm = $("#speech-retry-form");
+  if (speechRetryForm) {
+    speechRetryForm.addEventListener("submit", async (event) => {
       event.preventDefault();
-      const err = $("#prot-err"); err.textContent = "";
-      const btn = $("#prot-submit"); btn.disabled = true;
+      const button = $("#speech-retry-submit");
+      if (button.disabled) return;
+      button.disabled = true;
+      const error = $("#speech-retry-error");
+      error.textContent = "";
       try {
-        const roots = $("#prot-roots").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-        const confirmed = $("#prot-confirmed").checked;
-        const result = await api("PUT", "/api/v1/settings/protection", {
-          existing_recording_roots: roots,
-          existing_roots_confirmed: confirmed,
-        });
-        if (result.ok) { toast("保護対象ルートの確認を保存しました"); setTimeout(() => location.reload(), 400); }
-        else err.textContent = errorText(result);
-      } finally { btn.disabled = false; }
-    });
-  }
-  const restartStage = $("#restart-stage");
-  if (restartStage) {
-    restartStage.addEventListener("click", async () => {
-      restartStage.disabled = true;
-      const result = await api("POST", "/api/v1/maintenance/restart/stage");
-      restartStage.disabled = false;
-      if (result.ok) {
-        const info = $("#restart-info");
-        if (info) info.textContent = result.json.next_step;
-        toast("バックエンド再起動を予約しました");
-      } else {
-        toast(errorText(result), true);
+        const result = await api("POST", "/api/v1/speech/retry-failed");
+        if (result.ok) {
+          $("#speech-retry-dialog").close();
+          toast("失敗した音声字幕 " + result.json.queued + " 件の再試行を受け付けました");
+        } else error.textContent = errorText(result);
+      } catch {
+        error.textContent = "再試行の受付を確認できませんでした。音声字幕の一覧で現在の状態を確認してください";
+      } finally {
+        button.disabled = false;
+        markRegions(["history", "speech", "dashboard"]);
       }
     });
   }
-  const archDelForm = $("#archive-del-form");
-  if (archDelForm) {
-    archDelForm.addEventListener("submit", async (event) => {
-      event.preventDefault();
-      const dialog = $("#archive-del-dialog");
-      const err = $("#ad-err"); err.textContent = "";
-      const btn = $("#ad-submit"); btn.disabled = true;
-      try {
-        const result = await api("DELETE", `/api/v1/sessions/${dialog.dataset.sessionId}`);
-        if (result.ok) { toast("アーカイブを完全に削除しました"); location.href = "/recordings"; }
-        else err.textContent = errorText(result);
-      } finally { btn.disabled = false; }
+
+  // ---------- ログの日時（西暦。ブラウザの日時選択は日本語表示で和暦を出す） ----------
+  function mountLogDateTimes() {
+    const fields = $$("[data-dt-field]");
+    if (!fields.length) return;
+    const week = ["日", "月", "火", "水", "木", "金", "土"];
+    const pad = (value) => String(value).padStart(2, "0");
+    const parse = (raw) => {
+      const match = /^(\d{4})[-/](\d{2})[-/](\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?$/.exec(raw.trim());
+      if (!match) return null;
+      const year = Number(match[1]);
+      const month = Number(match[2]);
+      const day = Number(match[3]);
+      const date = new Date(year, month - 1, day);
+      if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) return null;
+      const hour = match[4] === undefined ? 0 : Number(match[4]);
+      const minute = match[5] === undefined ? 0 : Number(match[5]);
+      const second = match[6] === undefined ? 0 : Number(match[6]);
+      if (hour > 23 || minute > 59 || second > 59) return null;
+      return { year, month, day, hour, minute, second };
+    };
+    let active = null;
+
+    function place(pop, anchor) {
+      const rect = anchor.getBoundingClientRect();
+      const width = pop.offsetWidth;
+      const height = pop.offsetHeight;
+      let left = rect.left;
+      let top = rect.bottom + 4;
+      if (left + width > window.innerWidth - 8) left = Math.max(8, window.innerWidth - width - 8);
+      if (top + height > window.innerHeight - 8) top = Math.max(8, rect.top - height - 4);
+      pop.style.left = `${Math.round(left)}px`;
+      pop.style.top = `${Math.round(top)}px`;
+    }
+    function close() {
+      if (!active) return;
+      active.pop.hidden = true;
+      active.button.setAttribute("aria-expanded", "false");
+      active = null;
+    }
+
+    for (const field of fields) {
+      const input = $("input", field);
+      const button = $(".dt-open", field);
+      const pop = $(".dt-pop", field);
+      const dateOnly = field.dataset.dtField === "date";
+      const stamp = (value) => {
+        const day = `${value.year}/${pad(value.month)}/${pad(value.day)}`;
+        if (dateOnly) return day;
+        return `${day} ${pad(value.hour)}:${pad(value.minute)}:${pad(value.second)}`;
+      };
+      let parts = parse(input.value);
+      const today = new Date();
+      let view = parts
+        ? { year: parts.year, month: parts.month }
+        : { year: today.getFullYear(), month: today.getMonth() + 1 };
+      let mode = "days";
+      let yearStart = 1;
+      button.setAttribute("aria-expanded", "false");
+
+      function write(next) {
+        parts = next;
+        input.value = stamp(next);
+      }
+      function shift(delta) {
+        const index = view.year * 12 + (view.month - 1) + delta;
+        const year = Math.floor(index / 12);
+        if (year < 1 || year > 9999) return false;
+        view = { year, month: (index % 12) + 1 };
+        return true;
+      }
+      function withinYear(year) {
+        return year >= 1 && year <= 9999;
+      }
+      function canPage(delta) {
+        if (mode === "years") {
+          const next = yearStart + delta * 12;
+          return next >= 1 && next <= 9988;
+        }
+        if (mode === "months") return withinYear(view.year + delta);
+        const index = view.year * 12 + (view.month - 1) + delta;
+        return withinYear(Math.floor(index / 12));
+      }
+      function render(focus) {
+        const year = view.year;
+        const month = view.month;
+        const blanks = new Date(year, month - 1, 1).getDay();
+        const days = new Date(year, month, 0).getDate();
+        const selected = parts && parts.year === year && parts.month === month ? parts.day : null;
+        pop.replaceChildren();
+        const head = document.createElement("div");
+        head.className = "dt-head";
+        const prev = document.createElement("button");
+        prev.type = "button";
+        prev.className = "btn btn-sm dt-nav-prev";
+        prev.textContent = "前";
+        const title = document.createElement("button");
+        title.type = "button";
+        title.className = "dt-title";
+        const next = document.createElement("button");
+        next.type = "button";
+        next.className = "btn btn-sm dt-nav-next";
+        next.textContent = "次";
+        if (mode === "months") {
+          prev.setAttribute("aria-label", "前の年");
+          next.setAttribute("aria-label", "次の年");
+          title.textContent = `${year}年`;
+          title.setAttribute("aria-label", `${year}年を選ぶ`);
+        } else if (mode === "years") {
+          prev.setAttribute("aria-label", "前の12年");
+          next.setAttribute("aria-label", "次の12年");
+          title.textContent = `${yearStart}–${yearStart + 11}`;
+          title.setAttribute("aria-label", "月の選択に戻る");
+        } else {
+          prev.setAttribute("aria-label", "前の月");
+          next.setAttribute("aria-label", "次の月");
+          title.textContent = `${year}年${month}月`;
+          title.setAttribute("aria-label", `${year}年${month}月を選ぶ`);
+        }
+        prev.disabled = !canPage(-1);
+        next.disabled = !canPage(1);
+        head.append(prev, title, next);
+        const grid = document.createElement("div");
+        let weekRow = null;
+        let focusEl = null;
+        const choice = (label, pressed, onClick) => {
+          const item = document.createElement("button");
+          item.type = "button";
+          item.className = "dt-choice";
+          item.textContent = label;
+          if (pressed) {
+            item.classList.add("is-selected");
+            item.setAttribute("aria-pressed", "true");
+            focusEl = item;
+          }
+          item.tabIndex = pressed ? 0 : -1;
+          item.addEventListener("click", onClick);
+          grid.append(item);
+          return item;
+        };
+        if (mode === "months") {
+          grid.className = "dt-choices";
+          for (let itemMonth = 1; itemMonth <= 12; itemMonth += 1) {
+            choice(`${itemMonth}月`, itemMonth === month, () => {
+              view = { year, month: itemMonth };
+              mode = "days";
+              render(parts && parts.year === year && parts.month === itemMonth ? parts.day : 1);
+            });
+          }
+        } else if (mode === "years") {
+          grid.className = "dt-choices";
+          for (let itemYear = yearStart; itemYear < yearStart + 12; itemYear += 1) {
+            choice(String(itemYear), itemYear === year, () => {
+              view = { year: itemYear, month };
+              mode = "months";
+              render(true);
+            });
+          }
+        } else {
+          weekRow = document.createElement("div");
+          weekRow.className = "dt-week";
+          for (const name of week) {
+            const cell = document.createElement("span");
+            cell.textContent = name;
+            weekRow.append(cell);
+          }
+          grid.className = "dt-days";
+          for (let index = 0; index < blanks; index += 1) grid.append(document.createElement("span"));
+          const dayFocus = typeof focus === "number" ? focus : (selected || 1);
+          for (let day = 1; day <= days; day += 1) {
+            const dayButton = document.createElement("button");
+            dayButton.type = "button";
+            dayButton.className = "dt-day";
+            dayButton.textContent = String(day);
+            dayButton.setAttribute("aria-label", `${year}年${month}月${day}日`);
+            if (day === selected) {
+              dayButton.classList.add("is-selected");
+              dayButton.setAttribute("aria-pressed", "true");
+            }
+            dayButton.tabIndex = day === dayFocus ? 0 : -1;
+            if (dayButton.tabIndex === 0) focusEl = dayButton;
+            dayButton.addEventListener("click", () => {
+              const blankEnd = !parts && field.dataset.dtDefault === "end";
+              write({
+                year, month, day,
+                hour: parts ? parts.hour : (blankEnd ? 23 : 0),
+                minute: parts ? parts.minute : (blankEnd ? 59 : 0),
+                second: parts ? parts.second : (blankEnd ? 59 : 0),
+              });
+              if (dateOnly) {
+                close();
+                button.focus();
+                return;
+              }
+              render(day);
+            });
+            grid.append(dayButton);
+          }
+        }
+        let time = null;
+        if (!dateOnly) {
+        time = document.createElement("div");
+        time.className = "dt-time";
+        for (const [label, key, max] of [["時", "hour", 23], ["分", "minute", 59], ["秒", "second", 59]]) {
+          const wrap = document.createElement("label");
+          wrap.className = "dt-unit";
+          const caption = document.createElement("span");
+          caption.textContent = label;
+          const number = document.createElement("input");
+          number.className = "input";
+          number.type = "number";
+          number.min = "0";
+          number.max = String(max);
+          number.step = "1";
+          number.dataset.unit = key;
+          number.value = pad(parts ? parts[key] : 0);
+          number.setAttribute("aria-label", label);
+          number.addEventListener("change", () => {
+            const parsedNumber = Math.trunc(Number(number.value));
+            const value = Math.min(max, Math.max(0, Number.isFinite(parsedNumber) ? parsedNumber : 0));
+            const had = parts;
+            const base = had || { year: view.year, month: view.month, day: 1, hour: 0, minute: 0, second: 0 };
+            write({ ...base, [key]: value });
+            if (!had) {
+              render(base.day);
+              $(`[data-unit="${key}"]`, pop).focus();
+            } else number.value = pad(value);
+          });
+          wrap.append(caption, number);
+          time.append(wrap);
+        }
+        }
+        const foot = document.createElement("div");
+        foot.className = "dt-foot";
+        const clear = document.createElement("button");
+        clear.type = "button";
+        clear.className = "btn btn-sm dt-clear";
+        clear.textContent = "クリア";
+        foot.append(clear);
+        const body = [head];
+        if (weekRow) body.push(weekRow);
+        body.push(grid);
+        if (time) body.push(time);
+        body.push(foot);
+        pop.append(...body);
+        if (focus === true && !focusEl) {
+          focusEl = grid.querySelector("button");
+          if (focusEl) focusEl.tabIndex = 0;
+        }
+        title.addEventListener("click", () => {
+          if (mode === "days") mode = "months";
+          else if (mode === "months") {
+            yearStart = Math.min(9988, Math.max(1, year - 5));
+            mode = "years";
+          } else mode = "months";
+          render(true);
+        });
+        prev.addEventListener("click", () => {
+          if (mode === "years") {
+            if (!canPage(-1)) return;
+            yearStart -= 12;
+          } else if (mode === "months") {
+            if (!withinYear(year - 1)) return;
+            view = { year: year - 1, month };
+          } else if (!shift(-1)) return;
+          render();
+          $(".dt-nav-prev", pop).focus();
+        });
+        next.addEventListener("click", () => {
+          if (mode === "years") {
+            if (!canPage(1)) return;
+            yearStart += 12;
+          } else if (mode === "months") {
+            if (!withinYear(year + 1)) return;
+            view = { year: year + 1, month };
+          } else if (!shift(1)) return;
+          render();
+          $(".dt-nav-next", pop).focus();
+        });
+        clear.addEventListener("click", () => {
+          parts = null;
+          input.value = "";
+          render();
+          $(".dt-clear", pop).focus();
+        });
+        grid.addEventListener("keydown", (event) => {
+          const current = document.activeElement;
+          if (!current || !grid.contains(current)) return;
+          const buttons = [...grid.querySelectorAll("button")];
+          const index = buttons.indexOf(current);
+          const columns = grid.classList.contains("dt-days") ? 7 : 3;
+          const move = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -columns, ArrowDown: columns }[event.key];
+          const next = index + move;
+          if (index < 0 || move === undefined || next < 0 || next >= buttons.length) return;
+          const target = buttons[next];
+          event.preventDefault();
+          for (const item of buttons) item.tabIndex = -1;
+          target.tabIndex = 0;
+          target.focus();
+        });
+        if (focusEl && (typeof focus === "number" || focus === true)) focusEl.focus();
+      }
+      pop.addEventListener("keydown", (event) => {
+        if (event.key !== "Escape" || mode === "days") return;
+        event.stopPropagation();
+        event.preventDefault();
+        mode = mode === "years" ? "months" : "days";
+        render(mode === "days" ? undefined : true);
+        if (mode === "days") $(".dt-title", pop).focus();
+      });
+      button.addEventListener("click", () => {
+        if (active && active.field === field) {
+          close();
+          return;
+        }
+        const raw = input.value.trim();
+        if (!raw) parts = null;
+        else {
+          const parsed = parse(raw);
+          if (parsed) {
+            parts = parsed;
+            view = { year: parsed.year, month: parsed.month };
+          }
+        }
+        if (active) close();
+        mode = "days";
+        document.body.append(pop);
+        pop.hidden = false;
+        button.setAttribute("aria-expanded", "true");
+        active = { field, button, pop };
+        render(parts ? parts.day : 1);
+        place(pop, field);
+      });
+    }
+
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape" || !active) return;
+      const button = active.button;
+      close();
+      button.focus();
     });
+    document.addEventListener("pointerdown", (event) => {
+      if (!active) return;
+      if (active.field.contains(event.target) || active.pop.contains(event.target)) return;
+      close();
+    });
+    const follow = () => { if (active) place(active.pop, active.field); };
+    window.addEventListener("resize", follow);
+    window.addEventListener("scroll", follow, true);
   }
 
   // ---------- 起動 ----------
@@ -934,5 +2229,6 @@
   if (Number.isNaN(state.recording)) state.recording = undefined;
   showFresh();
   tick();
+  mountLogDateTimes();
   connect();
 })();

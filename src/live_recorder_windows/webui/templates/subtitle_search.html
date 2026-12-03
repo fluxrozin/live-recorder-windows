@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% import "_ui.html" as ui %}
+{% block content %}
+<div class="page-head">
+  <h1>横断検索</h1>
+  <div class="actions"><a class="btn" href="/subtitles">字幕一覧</a></div>
+</div>
+<form class="filters" method="get" action="/subtitles/search" aria-label="横断検索">
+  <input type="hidden" name="page_size" value="{{ size }}">
+  <div class="field"><label for="ca-kind">種別</label>
+    <select class="select" id="ca-kind" name="kind"><option value="all"{{ ' selected' if kind == 'all' }}>すべて</option><option value="comment"{{ ' selected' if kind == 'comment' }}>コメント</option><option value="speech"{{ ' selected' if kind == 'speech' }}>音声字幕</option></select></div>
+  <div class="field"><label for="ca-q">本文</label><input class="input" id="ca-q" name="q" type="search" value="{{ q }}" placeholder="キーワード"></div>
+  <div class="field"><label for="ca-a">投稿者（表示名・ID）</label><input class="input" id="ca-a" name="author" type="search" value="{{ author }}"></div>
+  <div class="field"><label for="ca-p">サービス</label>
+    <select class="select" id="ca-p" name="platform"><option value="">すべて</option><option value="tiktok"{{ ' selected' if platform == 'tiktok' }}>TikTok</option><option value="twitcasting"{{ ' selected' if platform == 'twitcasting' }}>ツイキャス</option>{% if dedicated %}<option value="fixture"{{ ' selected' if platform == 'fixture' }}>ローカル試験入力</option>{% endif %}</select></div>
+  <div class="field"><label for="ca-acc">配信者</label>{{ ui.broadcaster("ca-acc", account, broadcasters) }}</div>
+  <div class="field"><label for="ca-session">セッションID</label><input class="input" id="ca-session" name="session_id" type="search" value="{{ session_id }}"></div>
+  <div class="field"><label for="ca-from">開始日</label>
+    <div class="dt-field" data-dt-field="date">
+      <input class="input" id="ca-from" name="date_from" type="text" autocomplete="off" spellcheck="false" placeholder="YYYY/MM/DD" value="{{ date_from.replace('-', '/') }}">
+      <button type="button" class="btn dt-open" aria-haspopup="dialog" aria-controls="ca-from-pop" aria-label="開始日のカレンダー">{{ ui.icon("calendar") }}</button>
+      <div id="ca-from-pop" class="dt-pop" hidden role="dialog" aria-label="開始日"></div>
+    </div></div>
+  <div class="field"><label for="ca-to">終了日</label>
+    <div class="dt-field" data-dt-field="date">
+      <input class="input" id="ca-to" name="date_to" type="text" autocomplete="off" spellcheck="false" placeholder="YYYY/MM/DD" value="{{ date_to.replace('-', '/') }}">
+      <button type="button" class="btn dt-open" aria-haspopup="dialog" aria-controls="ca-to-pop" aria-label="終了日のカレンダー">{{ ui.icon("calendar") }}</button>
+      <div id="ca-to-pop" class="dt-pop" hidden role="dialog" aria-label="終了日"></div>
+    </div></div>
+  <div class="field"><label for="ca-ord">時刻順</label>
+    <select class="select" id="ca-ord" name="order"><option value="desc"{{ ' selected' if order == 'desc' }}>新しい順</option><option value="asc"{{ ' selected' if order == 'asc' }}>古い順</option></select></div>
+  <button type="submit" class="btn">検索</button>
+  {% if q or author or platform or account or session_id or date_from or date_to or order != "desc" or kind != "all" %}<a class="btn" href="/subtitles/search">解除</a>{% endif %}
+</form>
+<div data-region="subtitle-search" data-src="/partials/subtitles/search?{{ qs({'q': q, 'author': author, 'kind': kind, 'platform': platform, 'account': account, 'session_id': session_id, 'date_from': date_from, 'date_to': date_to, 'order': order, 'page': page, 'page_size': size}) }}" data-on="comments sessions history *">{% include "_subtitle_search.html" %}</div>
+{% endblock %}

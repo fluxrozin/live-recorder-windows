@@ -1,35 +1,137 @@
 {% macro icon(name) %}<svg class="ni" aria-hidden="true"><use href="#i-{{ name }}"/></svg>{% endmacro %}
 
-{% macro badge(kind, label, pulse=False) %}
-{% if kind == "error" %}<span class="badge badge-error"><i class="mark" aria-hidden="true">✕</i>{{ label }}</span>
-{% else %}<span class="badge badge-{{ kind }}{{ ' pulse' if pulse }}"><i aria-hidden="true"></i>{{ label }}</span>{% endif %}
+{% macro badge(kind, label, pulse=False, name=None) %}
+{% if kind == "error" %}<span class="badge badge-error"{% if name %} aria-label="{{ name }}"{% endif %}><i class="mark" aria-hidden="true">✕</i>{{ label }}</span>
+{% else %}<span class="badge badge-{{ kind }}{{ ' pulse' if pulse }}"{% if name %} aria-label="{{ name }}"{% endif %}><i aria-hidden="true"></i>{{ label }}</span>{% endif %}
 {% endmacro %}
 
-{% macro avatar(text) %}<span class="avatar" aria-hidden="true">{{ (text or "?")[:1]|upper }}</span>{% endmacro %}
+{% macro avatar(label, identity) %}{% set mark = avatar_mark(label, identity) %}<span class="avatar avatar-c{{ mark.color_index }}" aria-hidden="true">{{ mark.mark }}</span>{% endmacro %}
 
 {# 録画とコメント収集は独立した状態として表示する #}
 {% macro session_badges(row) %}
 <span class="badges">
 {% if row.stopping %}{{ badge("warn", "停止処理中") }}
-{% elif row.registered %}{{ badge("rec", "録画中", True) }}
-{% else %}{{ badge("idle", "開始準備中") }}{% endif %}
-{% if row.stopping %}{{ badge("idle", "コメント収集を終了中") }}{% else %}{{ badge("cmt", "コメント収集中", True) }}{% endif %}
+{% elif row.recording %}{{ badge("rec", "録画中", True) }}
+{% else %}{{ badge("idle", "録画進行を未確認" if row.registered else "開始準備中") }}{% endif %}
+{% if row.stopping %}{{ badge("idle", "コメント収集を終了中") }}
+{% elif row.comment_state == "active" %}{{ badge("cmt", "コメント収集中", True) }}
+{% elif row.comment_state %}{{ badge("warn" if row.comment_state == "failed" else "idle", row.comment_state|cmt) }}
+{% else %}{{ badge("idle", "コメント収集は未確認") }}{% endif %}
 </span>
 {% endmacro %}
 
 {% macro history_badges(row) %}
 <span class="badges">
-{% if row.recording_state == "valid" %}{{ badge("live", "確定済み") }}{% else %}{{ badge("warn", "保留") }}{% endif %}
-{% if row.srt_state == "valid" %}{{ badge("cmt", "SRT生成済み") }}{% elif row.srt_state == "held" %}{{ badge("warn", "SRT保留") }}{% else %}{{ badge("idle", "SRTなし") }}{% endif %}
+{% if not row.ended_at %}{{ badge("warn", "中断・未確定") }}
+{% elif row.recording_state == "valid" and row.unverified_count %}{{ badge("warn", "一部のみ保存") }}
+{% elif row.recording_state == "valid" %}{{ badge("live", "録画あり") }}
+{% elif row.comments %}{{ badge("idle", "録画なし・コメントあり") }}
+{% else %}{{ badge("warn", "録画未確定") }}{% endif %}
+{% if row.gap_count %}{{ badge("warn", "欠損あり") }}{% endif %}
+{% if row.uncertain_gap_count %}{{ badge("idle", "末尾などの区間未確認") }}{% endif %}
 </span>
 {% endmacro %}
 
-{% macro pager(url, params, page, pages, total) %}
-<nav class="pager" aria-label="ページ送り">
-  <span class="muted">全 {{ total|num }} 件 · {{ page }} / {{ pages }} ページ</span>
+{# 字幕1種の状態チップ。states は単一値または区間ごとの値のカンマ区切り。表示語は既存の状態ラベルを使う。 #}
+{% macro sub_chip(label, states, label_filter) %}
+{% set values = (states or "").split(",")|reject("equalto", "")|list %}
+{% if not values %}<span class="chip chip-idle"><span>{{ label }}</span>未生成</span>
+{% else %}
+{% if "failed" in values %}{% set k = "err" %}
+{% elif "held" in values or "blocked" in values or "partial" in values %}{% set k = "warn" %}
+{% elif "running" in values %}{% set k = "run" %}
+{% elif values|reject("in", ["valid", "completed"])|list|length == 0 %}{% set k = "ok" %}
+{% else %}{% set k = "idle" %}{% endif %}
+<span class="chip chip-{{ k }}"><span>{{ label }}</span>{% if k == "err" %}<span aria-hidden="true">✕</span>{% endif %}{{ values|sort|map(label_filter)|join("、") }}</span>
+{% endif %}
+{% endmacro %}
+
+{% macro sub_chips(row) %}
+<span class="chips">{{ sub_chip("コメント", row.srt_states, "srt") }}{{ sub_chip("音声", row.speech_states, "sp") }}{{ sub_chip("ASS", row.ass_states, "ass") }}</span>
+{% endmacro %}
+
+{# 一覧行の切替。最後の要素は JS が ON/OFF に書き換える状態文言（画面外）。見えるラベルは項目名。 #}
+{% macro row_toggle(attr, id, checked, name, aria, disabled=False) %}
+<label class="toggle">
+  <input type="checkbox" role="switch" {{ attr }}="{{ id }}"{{ ' checked' if checked }}{{ ' disabled' if disabled }} aria-label="{{ aria }}">
+  <span class="track" aria-hidden="true"></span>
+  <span class="toggle-name" aria-hidden="true">{{ name }}</span>
+  <span class="sr-only">{{ "ON" if checked else "OFF" }}</span>
+</label>
+{% endmacro %}
+
+{% macro broadcaster(field_id, account, choices) %}
+<select class="select" id="{{ field_id }}" name="account">
+  <option value="">すべて</option>
+  {% for item in choices %}<option value="{{ item.value }}"{{ ' selected' if account == item.value }}>{{ item.label }}</option>{% endfor %}
+</select>
+{% endmacro %}
+
+{% macro author(c) %}
+<div>{% if c.is_anonymous %}匿名コメント{% if c.anonymous_number %}#{{ c.anonymous_number }}{% endif %}{% else %}{{ c.author_name or c.author or "投稿者不明" }}{% endif %}</div>
+{% if c.author_id %}<div class="sub">@{{ c.author_id }}</div>{% endif %}
+{% endmacro %}
+
+{# 管理一覧のページ送り。リンクとGETフォームだけで動き、状態はURLに残す。
+   表示範囲・最初／最後・前後2ページの番号（間は省略）・ページ指定（10ページ以上）・表示件数を示す。
+   表示件数の変更は全てのページ番号（*page）を外して1ページ目へ戻す。page_size を共有する
+   副一覧では sizes=False とし、主一覧の切替だけを出す。 #}
+{% macro pager(url, params, page, pages, total, page_key="page", label="", sizes=True) %}
+{% set PAGE_SIZES = [50, 100, 200] %}
+{% set size = (params.get("page_size") or 50)|int %}
+{% set first_row = (page - 1) * size + 1 %}
+{% set last_row = [total, page * size]|min %}
+{% set link = url ~ "?" %}
+{% set window = ([1, pages] + range(page - 2, page + 3)|list)|unique|select("ge", 1)|select("le", pages)|sort %}
+<nav class="pager" aria-label="{{ label ~ 'ページ送り' }}">
+  <span class="muted pager-range">全 {{ total|num }} 件{% if total and first_row <= total %} · {{ first_row|num }}{% if last_row > first_row %}〜{{ last_row|num }}{% endif %} 件目{% endif %} · {{ page|num }} / {{ pages|num }} ページ</span>
+  {% if pages > 1 %}
+  <span class="pager-pages">
+    {% if page > 1 %}<a class="btn btn-sm pager-edge" href="{{ link }}{{ qs(params, **{page_key: 1}) }}" aria-label="最初のページ">«</a><a class="btn btn-sm" href="{{ link }}{{ qs(params, **{page_key: page - 1}) }}" rel="prev">前へ</a>{% endif %}
+    {% set ns = namespace(prev=0) %}
+    {% for n in window %}
+      {% if n - ns.prev > 1 %}<span class="pager-gap" aria-hidden="true">…</span>{% endif %}
+      {% if n == page %}<span class="btn btn-sm pager-num is-current" aria-current="page">{{ n|num }}</span>
+      {% else %}<a class="btn btn-sm pager-num" href="{{ link }}{{ qs(params, **{page_key: n}) }}" aria-label="{{ n|num }} ページ">{{ n|num }}</a>{% endif %}
+      {% set ns.prev = n %}
+    {% endfor %}
+    {% if page < pages %}<a class="btn btn-sm" href="{{ link }}{{ qs(params, **{page_key: page + 1}) }}" rel="next">次へ</a><a class="btn btn-sm pager-edge" href="{{ link }}{{ qs(params, **{page_key: pages}) }}" aria-label="最後のページ">»</a>{% endif %}
+  </span>
+  {% endif %}
+  <span class="pager-tools">
+    {% if pages >= 10 %}
+    <form class="pager-form" method="get" action="{{ url }}" aria-label="{{ label ~ 'ページ指定' }}">
+      {% for k, v in params.items() if k != page_key and v not in (None, "") %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
+      <label for="pg-{{ page_key }}">ページ</label>
+      <input class="input input-page" id="pg-{{ page_key }}" name="{{ page_key }}" type="number" min="1" max="{{ pages }}" value="{{ page }}" required>
+      <button type="submit" class="btn btn-sm">移動</button>
+    </form>
+    {% endif %}
+    {% if sizes and (total > PAGE_SIZES[0] or size != PAGE_SIZES[0]) %}
+    <form class="pager-form" method="get" action="{{ url }}" aria-label="{{ label ~ '表示件数' }}">
+      {% for k, v in params.items() if k != "page_size" and not k.endswith("page") and v not in (None, "") %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
+      <label for="ps-{{ page_key }}">表示件数</label>
+      <select class="select select-sm" id="ps-{{ page_key }}" name="page_size">
+        {% for n in PAGE_SIZES %}<option value="{{ n }}"{{ ' selected' if n == size }}>{{ n }} 件</option>{% endfor %}
+        {% if size not in PAGE_SIZES %}<option value="{{ size }}" selected>{{ size }} 件</option>{% endif %}
+      </select>
+      <button type="submit" class="btn btn-sm">変更</button>
+    </form>
+    {% endif %}
+  </span>
+</nav>
+{% endmacro %}
+
+{# 時系列の読み物（コメント原文・横断検索・字幕ビューワー）の続き読込。
+   JSは末尾到達時またはボタンで次ページの部分HTMLを取得して行を追記する。
+   JSなし・表示上限到達時は同じリンクが通常のページ遷移になる。 #}
+{% macro more(url, partial, params, page, pages, total, size, rows) %}
+{% set shown = [total, (page - 1) * size + rows|length]|min %}
+<nav class="pager more" aria-label="続きの読込" data-more data-total="{{ total }}" data-start="{{ (page - 1) * size + 1 }}"{% if page < pages %} data-more-src="{{ partial }}?{{ qs(params, page=page + 1) }}"{% endif %}>
+  <span class="muted" role="status" data-more-status>全 {{ total|num }} 件{% if page > 1 %} · {{ ((page - 1) * size + 1)|num }}〜{{ shown|num }} 件目{% else %} · {{ shown|num }} 件を表示{% endif %}</span>
   <span class="actions">
-    {% if page > 1 %}<a class="btn btn-sm" href="{{ url }}?{{ qs(params, page=page - 1) }}">前へ</a>{% endif %}
-    {% if page < pages %}<a class="btn btn-sm" href="{{ url }}?{{ qs(params, page=page + 1) }}">次へ</a>{% endif %}
+    {% if page > 1 %}<a class="btn btn-sm" href="{{ url }}?{{ qs(params, page=1) }}" data-more-top>先頭から表示</a>{% endif %}
+    {% if page < pages %}<a class="btn btn-sm" href="{{ url }}?{{ qs(params, page=page + 1) }}" data-more-load>続きを読み込む</a>{% endif %}
   </span>
 </nav>
 {% endmacro %}

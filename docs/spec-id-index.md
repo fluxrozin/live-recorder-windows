@@ -79,15 +79,16 @@
 | 10.4.1         | 10.4.1 削除対象の同一性と競合防止                                       | [storage-spec.md](storage-spec.md#r-10-4-1)               |
 | 10.5           | 10.5 データ整合性                                                       | [storage-spec.md](storage-spec.md#r-10-5)                 |
 | 10.5.1         | 10.5.1 手動ストレージ照合                                               | [storage-spec.md](storage-spec.md#r-10-5-1)               |
+| 10.5.2         | 10.5.2 保存先の移行                                                     | [storage-spec.md](storage-spec.md#r-10-5-2)               |
 | 11             | 11. Web管理画面                                                         | [ui-spec.md](ui-spec.md#r-11)                             |
-| 11.1           | 11.1 基本方針・主要8画面                                                | [ui-spec.md](ui-spec.md#r-11-1)                           |
+| 11.1           | 11.1 基本方針・主要7画面                                                | [ui-spec.md](ui-spec.md#r-11-1)                           |
 | 11.1.1         | 11.1.1 自動更新の競合と操作状態の保全                                   | [web-spec.md](web-spec.md#r-11-1-1)                       |
 | 11.1.2         | 11.1.2 SSEによるリアルタイム更新                                        | [web-spec.md](web-spec.md#r-11-1-2)                       |
 | 11.2           | 11.2 ダッシュボード（`/`）                                              | [ui-spec.md](ui-spec.md#r-11-2)                           |
 | 11.2.1         | 11.2.1 補足診断情報                                                     | [ui-spec.md](ui-spec.md#r-11-2-1)                         |
 | 11.3           | 11.3 配信者一覧（`/streamers`）                                         | [ui-spec.md](ui-spec.md#r-11-3)                           |
 | 11.4           | 11.4 録画履歴（`/recordings`）・配信セッション詳細                      | [ui-spec.md](ui-spec.md#r-11-4)                           |
-| 11.5           | 11.5 コメント（`/comments`）                                            | [ui-spec.md](ui-spec.md#r-11-5)                           |
+| 11.5           | 11.5 字幕（`/subtitles`）                                               | [ui-spec.md](ui-spec.md#r-11-5)                           |
 | 11.6           | 11.6 システム状態（`/system`）                                          | [ui-spec.md](ui-spec.md#r-11-6)                           |
 | 11.6.1         | 11.6.1 照合と診断操作                                                   | [ui-spec.md](ui-spec.md#r-11-6-1)                         |
 | 11.7           | 11.7 ログ（`/logs`）                                                    | [ui-spec.md](ui-spec.md#r-11-7)                           |
@@ -95,7 +96,7 @@
 | 11.8.1         | 11.8.1 統合設定リファレンス（設定値の正本）                             | [settings-spec.md](settings-spec.md#r-11-8-1)             |
 | 11.8.2         | 11.8.2 配信者・表示状態・高度な設定                                     | [settings-spec.md](settings-spec.md#r-11-8-2)             |
 | 11.8.3         | 11.8.3 起動環境・秘密情報（Web設定・固定項目）                          | [settings-spec.md](settings-spec.md#r-11-8-3)             |
-| 11.9           | 11.9 音声字幕（`/speech`）                                              | [subtitle-spec.md](subtitle-spec.md#r-11-9)               |
+| 11.9           | 11.9 字幕（`/subtitles`）                                               | [subtitle-spec.md](subtitle-spec.md#r-11-9)               |
 | 12             | 12. 明示的に実装しない機能                                              | [product-spec.md](product-spec.md#r-12)                   |
 | 13             | 13. セキュリティ                                                        | [product-spec.md](product-spec.md#r-13)                   |
 | 13.1           | 13.1 Webログインを設けない場合の運用境界                                | [product-spec.md](product-spec.md#r-13-1)                 |
@@ -316,12 +317,12 @@
 | 9.2.1  | 9.2.1 概要の並列比較と次の操作                       | [ui-spec.md](ui-spec.md#u-9-2-1)                          |
 | 9.3    | 9.3 セグメント・SRT・欠損の見せ方                    | [ui-spec.md](ui-spec.md#u-9-3)                            |
 | 9.3.1  | 9.3.1 セグメントを親とする成果物のまとまり           | [ui-spec.md](ui-spec.md#u-9-3-1)                          |
-| 10     | 10. コメント検索・閲覧（`/comments`）                | [ui-spec.md](ui-spec.md#u-10)                             |
+| 10     | 10. 字幕のコメント原文と横断検索（`/subtitles`）     | [ui-spec.md](ui-spec.md#u-10)                             |
 | 10.1   | 10.1 画面の役割                                      | [ui-spec.md](ui-spec.md#u-10-1)                           |
 | 10.2   | 10.2 検索・結果                                      | [ui-spec.md](ui-spec.md#u-10-2)                           |
 | 10.2.1 | 10.2.1 本文を中心とする閲覧構造                      | [ui-spec.md](ui-spec.md#u-10-2-1)                         |
 | 10.3   | 10.3 SRTへの導線                                     | [ui-spec.md](ui-spec.md#u-10-3)                           |
-| 10A    | 10A. 音声字幕・ASS管理の横断UX（要求§11.9）          | [ui-spec.md](ui-spec.md#u-10a)                            |
+| 10A    | 10A. 字幕一覧と統合ビューワー（要求§11.9）           | [ui-spec.md](ui-spec.md#u-10a)                            |
 | 11     | 11. システム状態（`/system`）                        | [ui-spec.md](ui-spec.md#u-11)                             |
 | 11.1   | 11.1 ダッシュボード・ログとの責務分離                | [ui-spec.md](ui-spec.md#u-11-1)                           |
 | 11.2   | 11.2 異常の要約と診断情報                            | [ui-spec.md](ui-spec.md#u-11-2)                           |
@@ -336,7 +337,7 @@
 | 12.5   | 12.5 ログの情報階層                                  | [ui-spec.md](ui-spec.md#u-12-5)                           |
 | 13     | 13. 設定（`/settings`）                              | [ui-spec.md](ui-spec.md#u-13)                             |
 | 13.1   | 13.1 セクション構成                                  | [ui-spec.md](ui-spec.md#u-13-1)                           |
-| 13.2   | 13.2 サービス別監視頻度の入力                        | [ui-spec.md](ui-spec.md#u-13-2)                           |
+| 13.2   | 13.2 サービス別監視設定の案内                        | [ui-spec.md](ui-spec.md#u-13-2)                           |
 | 13.3   | 13.3 フォント選択とプレビュー                        | [ui-spec.md](ui-spec.md#u-13-3)                           |
 | 13.4   | 13.4 保存と反映                                      | [ui-spec.md](ui-spec.md#u-13-4)                           |
 | 13.5   | 13.5 音声字幕の設定                                  | [ui-spec.md](ui-spec.md#u-13-5)                           |
@@ -345,7 +346,7 @@
 | 13.7   | 13.7 フォーム変更・検証・離脱の契約                  | [ui-spec.md](ui-spec.md#u-13-7)                           |
 | 14     | 14. PC対応・アクセシビリティ                         | [design-system.md](design-system.md#u-14)                 |
 | 14.1   | 14.1 対応幅                                          | [design-system.md](design-system.md#u-14-1)               |
-| 14.2   | 14.2 WCAG 2.2 AA適合必須のUI                         | [design-system.md](design-system.md#u-14-2)               |
+| 14.2   | 14.2 WCAG 2.2を参考にしたUI                         | [design-system.md](design-system.md#u-14-2)               |
 | 14.3   | 14.3 情報デザインのストレス検証                      | [verification-catalog.md](verification-catalog.md#u-14-3) |
 | 14.4   | 14.4 テスト基盤による独立UIプレビュー                | [verification-catalog.md](verification-catalog.md#u-14-4) |
 | 14.5   | 14.5 UI自動品質検査と証跡                            | [verification-catalog.md](verification-catalog.md#u-14-5) |
@@ -365,7 +366,7 @@
 | 17.1   | 17.1 メニューと操作                                  | [tray-spec.md](tray-spec.md#u-17-1)                       |
 | 17.2   | 17.2 状態アイコンと視認性（Web共通資産を含む）       | [tray-spec.md](tray-spec.md#u-17-2)                       |
 | 17.2.1 | 17.2.1 共通意匠と表示場所                            | [tray-spec.md](tray-spec.md#u-17-2-1)                     |
-| 17.2.2 | 17.2.2 円形5状態・優先順位                           | [tray-spec.md](tray-spec.md#u-17-2-2)                     |
+| 17.2.2 | 17.2.2 円形6状態・優先順位                           | [tray-spec.md](tray-spec.md#u-17-2-2)                     |
 | 17.2.3 | 17.2.3 高DPI・生成資産と配布                         | [tray-spec.md](tray-spec.md#u-17-2-3)                     |
 | 17.3   | 17.3 代表受け入れ                                    | [tray-spec.md](tray-spec.md#u-17-3)                       |
 
@@ -397,6 +398,7 @@
 | 1   | 1. 目的・基本方針                            | [../AGENTS.md](../AGENTS.md#a-1)       |
 | 2   | 2. 共通言語・開発規則                        | [../AGENTS.md](../AGENTS.md#a-2)       |
 | 3   | 3. 正本文書と参照方法                        | [../AGENTS.md](../AGENTS.md#a-3)       |
+| 3.1 | 3.1 仕様を変える実装時の正本同期             | [../AGENTS.md](../AGENTS.md#a-3-1)     |
 | 4   | 4. 実装・完成原則                            | [../AGENTS.md](../AGENTS.md#a-4)       |
 | 5   | 5. 安全性・許可・証跡境界                    | [../AGENTS.md](../AGENTS.md#a-5)       |
 | 6   | 6. 担当機能別の参照先                        | [../AGENTS.md](../AGENTS.md#a-6)       |
@@ -416,8 +418,10 @@
 | 2   | 2. 初期一気通貫実装（4ツール共通・標準）                         | [../prompts/README.md](../prompts/README.md#g-2)               |
 | 2.1 | 2.1 試験許可（必要に応じて通常メッセージで追加）                 | [../prompts/README.md](../prompts/README.md#g-2-1)             |
 | 3   | 3. UIの比較・選択後の継続                                        | [../prompts/README.md](../prompts/README.md#g-3)               |
+| 3.0 | 3.0 タイプを選択した場合（採用ではない・通常メッセージ）         | [../prompts/README.md](../prompts/README.md#g-3-0)             |
 | 3.1 | 3.1 採用案を決定した場合（通常メッセージ）                       | [../prompts/README.md](../prompts/README.md#g-3-1)             |
-| 3.2 | 3.2 全案を不採用とする場合（通常メッセージ）                     | [../prompts/README.md](../prompts/README.md#g-3-2)             |
+| 3.2 | 3.2 第1段階を不採用とする場合（通常メッセージ）                  | [../prompts/README.md](../prompts/README.md#g-3-2)             |
+| 3.3 | 3.3 第2段階を不採用とする場合（通常メッセージ）                  | [../prompts/README.md](../prompts/README.md#g-3-3)             |
 | 4   | 4. 中断・再開                                                    | [../prompts/README.md](../prompts/README.md#g-4)               |
 | 4.1 | 4.1 ツール別のGoal操作                                           | [../prompts/README.md](../prompts/README.md#g-4-1)             |
 | 4.2 | 4.2 使用量制限・強制中断・コンテキスト圧縮後                     | [../prompts/README.md](../prompts/README.md#g-4-2)             |
@@ -437,12 +441,12 @@
 
 | ID  | 節                                            | 参照先                                                       |
 | --- | --------------------------------------------- | ------------------------------------------------------------ |
-| 1   | 1. 対象                                       | [../prompts/redesign-ui.md](../prompts/redesign-ui.md#x-1)   |
+| 1   | 対象とモード                                  | [../prompts/redesign-ui.md](../prompts/redesign-ui.md#x-1)   |
 | 2   | 2. デザイン課題                               | [design-system.md](design-system.md#x-2)                     |
 | 3   | 3. 探索・選択・実装                           | [../prompts/redesign-ui.md](../prompts/redesign-ui.md#x-3)   |
 | 3.1 | 3.1 現状把握                                  | [../prompts/redesign-ui.md](../prompts/redesign-ui.md#x-3-1) |
 | 3.2 | 3.2 参照実装の積極的・選択的利用（REFERENCE） | [../prompts/redesign-ui.md](../prompts/redesign-ui.md#x-3-2) |
-| 3.3 | 3.3 5タイプ・10案の比較用モックアップ         | [design-system.md](design-system.md#x-3-3)                   |
+| 3.3 | 3.3 2段階デザイン比較仕様                     | [design-system.md](design-system.md#x-3-3)                   |
 | 3.4 | 3.4 採用案の決定                              | [../prompts/redesign-ui.md](../prompts/redesign-ui.md#x-3-4) |
 | 3.5 | 3.5 デザインシステム                          | [../prompts/redesign-ui.md](../prompts/redesign-ui.md#x-3-5) |
 | 3.6 | 3.6 実装・確認                                | [../prompts/redesign-ui.md](../prompts/redesign-ui.md#x-3-6) |
@@ -480,7 +484,7 @@
 | `config.toml`                             | 唯一の配布初期値正本（コメントは単位・範囲・反映時期）。初回生成・限定復旧用。製品から書込不可 |
 | `pyproject.toml` / 実装時生成の `uv.lock` | 標準依存定義・解決済みバージョンの正本（スターターにはロックなし）                             |
 
-AGENTS.mdは共通行動規範を一元管理し、製品仕様や作業群の詳細を再掲しない。製品要件・技術方式・安全契約は担当機能別正本、画面はui-spec、共通表示・操作文法はdesign-system、Web技術・通信・照合はweb-spec、検証はverification、実装指示はpromptsに置く。製品初期値の変更はルートの配布初期値config.toml／依存ファイルと関連する明示値を同期し、実運用値は保護し、プロンプトでは実装順・確認点と参照先を示す。新しい履歴専用文書や重複チェック表を作らない。
+AGENTS.mdは共通行動規範を一元管理し、製品仕様や作業群の詳細を再掲しない。仕様を変える実装の正本同期はAGENTS.md §3.1に従う。製品要件・技術方式・安全契約は担当機能別正本、画面はui-spec、共通表示・操作文法はdesign-system、Web技術・通信・照合はweb-spec、検証はverification、実装指示はpromptsに置く。製品初期値の変更はルートの配布初期値config.toml／依存ファイルと関連する明示値を同期し、実運用値は保護し、プロンプトでは実装順・確認点と参照先を示す。新しい履歴専用文書や重複チェック表を作らない。
 
 機能着手時の参照導線（全節の再読込・全観点の試験化は不要）：
 
@@ -516,10 +520,12 @@ AGENTS.mdは共通行動規範を一元管理し、製品仕様や作業群の�
 | --------------------------- | ----------------------------------------------- |
 | `product-spec.md`           | 製品範囲・標準技術・安全不変条件                |
 | `capture-spec.md`           | 監視・録画・コメント・外部通信                  |
-| `subtitle-spec.md`          | 3種字幕・後処理                                 |
+| `subtitle-spec.md`          | 4種字幕・後処理                                 |
+| `extended-ass-spec.md`      | 拡張ASSの機能・操作・受入条件                    |
+| `extended-ass-design.md`    | 拡張ASSの処理・HTTP・成果物・比較検証            |
 | `storage-spec.md`           | DB・媒体・容量・保全・復元                      |
 | `settings-spec.md`          | 設定・秘密・型・反映                            |
-| `ui-spec.md`                | 主要8画面・情報設計・画面固有操作・比較採用条件 |
+| `ui-spec.md`                | 主要7画面・情報設計・画面固有操作・比較採用条件 |
 | `design-system.md`          | 共通デザイン・状態・操作文法・WCAG適合設計      |
 | `web-spec.md`               | Web実装・HTTP・SSE・操作照合・ブラウザ状態      |
 | `windows-spec.md`           | Windows起動・診断・運用・Python保守             |
@@ -540,7 +546,7 @@ AGENTS.mdは共通行動規範を一元管理し、製品仕様や作業群の�
 | 外部配信・録画・コメント・外部枠         | [capture-spec.md](capture-spec.md)                                                                     |
 | 字幕自動処理・再生成                     | [subtitle-spec.md](subtitle-spec.md)                                                                   |
 | 媒体保全・DB・削除・復元                 | [storage-spec.md](storage-spec.md)                                                                     |
-| 99キー・主要19キー・秘密                 | [settings-spec.md](settings-spec.md)                                                                   |
+| 98キー・主要12キー・秘密                 | [settings-spec.md](settings-spec.md)                                                                   |
 | 画面・情報設計・比較採用の固定結果       | [ui-spec.md](ui-spec.md)                                                                               |
 | 共通デザイン・状態・アクセシビリティ設計 | [design-system.md](design-system.md)                                                                   |
 | Web技術・HTTP・SSE・操作照合             | [web-spec.md](web-spec.md)                                                                             |

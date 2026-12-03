@@ -1,13 +1,12 @@
-import functools
 import json
 import os
 import re
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import httpx
@@ -18,11 +17,6 @@ from live_recorder_windows.media import MediaTools
 from live_recorder_windows.runtime import prepare_dedicated
 
 
-class QuietHandler(SimpleHTTPRequestHandler):
-    def log_message(self, format, *args):
-        pass
-
-
 def wait_for(check, timeout, message):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -31,6 +25,35 @@ def wait_for(check, timeout, message):
             return value
         time.sleep(0.2)
     pytest.fail(message)
+
+
+def test_system_diagnosis_runs_off_event_loop_and_reuses_snapshot(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+
+    from live_recorder_windows import web
+
+    calls = []
+    main_thread = threading.get_ident()
+
+    def diagnose(_target):
+        calls.append(1)
+        assert threading.get_ident() != main_thread
+        return {"status": "ok", "observed_at": "2026-01-01T00:00:00+00:00"}, 0
+
+    monkeypatch.setattr(web.maint_svc, "diagnose", diagnose)
+    service = SimpleNamespace(target=object(), app=FastAPI(), settings={"maintenance": {"disk_check_interval_seconds": 60}})
+    ui = web.Web(service)
+
+    async def check():
+        first, second = await asyncio.gather(ui.diagnostic_snapshot(), ui.diagnostic_snapshot())
+        assert first == second
+        assert first["status"] == "ok"
+        assert len(calls) == 1
+
+    asyncio.run(check())
 
 
 def test_existing_revision_0001_database_is_upgraded_once(tmp_path):
@@ -49,14 +72,46 @@ def test_existing_revision_0001_database_is_upgraded_once(tmp_path):
     try:
         with upgraded.connect() as connection:
             assert "mode" in {column["name"] for column in sa.inspect(connection).get_columns("sessions")}
-            assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all() == ["0003"]
+            assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all() == ["0005"]
     finally:
         upgraded.dispose()
     open_database(path, 1000).dispose()  # 2回目は何も変更せず開ける
 
 
+def test_0004_upgrade_preserves_duplicate_rows_and_holds_migration(tmp_path):
+    from contextlib import closing
+
+    from live_recorder_windows.database import open_database
+
+    path = tmp_path / "old-0004.sqlite3"
+    open_database(path, 1000).dispose()
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("DROP INDEX uq_segments_session_no")
+        db.execute("UPDATE alembic_version SET version_num = '0004'")
+        db.execute("INSERT INTO broadcasts(id, platform, external_id, account, title) VALUES (1, 'fixture', '1', 'loopback', '')")
+        db.execute("""INSERT INTO sessions(id, broadcast_id, started_at, recording_state, comment_state)
+                   VALUES ('session', 1, '2026-11-01T00:00:00+00:00', 'held', 'failed')""")
+        db.execute("UPDATE sessions SET manual_stop = 1 WHERE id = 'session'")
+        db.executemany("INSERT INTO segments(id, session_id, state, temporary_path) VALUES (?, 'session', 'held', ?)",
+                       [("a", "a.part"), ("b", "b.part")])
+    with pytest.raises(ValueError, match="重複した区間番号"):
+        open_database(path, 1000)
+    with closing(sqlite3.connect(path)) as db, db:
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == ("0004",)
+        assert db.execute("SELECT id FROM segments ORDER BY id").fetchall() == [("a",), ("b",)]
+        db.execute("UPDATE segments SET segment_no = 2 WHERE id = 'b'")
+    open_database(path, 1000).dispose()
+    with closing(sqlite3.connect(path)) as db, db:
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == ("0005",)
+        assert db.execute("SELECT auto_suppressed_reason, auto_suppressed_at FROM broadcasts").fetchone() == (
+            "manual_stop", "2026-11-01T00:00:00+00:00",
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute("UPDATE segments SET segment_no = 1 WHERE id = 'b'")
+
+
 @pytest.mark.serial  # 専用バックエンドが固定ポートを1つ所有する。
-def test_instant_recording_vertical_path_through_http(tmp_path):
+def test_instant_recording_vertical_path_through_http(tmp_path, local_file_server):
     if sys.platform != "win32":
         pytest.skip("Windows CLI and owned filesystem paths")
     tools = MediaTools.resolve()
@@ -68,7 +123,6 @@ def test_instant_recording_vertical_path_through_http(tmp_path):
     config = root / ".local-checks/config.toml"
     document = tomlkit.parse(config.read_text(encoding="utf-8"))
     document["runtime"]["disable_scheduler"] = False  # 専用試験でインスタント開始を許可する
-    document["web"]["refresh_fast_ms"] = 100
     config.write_text(tomlkit.dumps(document), encoding="utf-8")
     command = [sys.executable, "-m", "live_recorder_windows.cli", "--project-root", str(root)]
 
@@ -79,8 +133,7 @@ def test_instant_recording_vertical_path_through_http(tmp_path):
         "-c:v", "libx264", "-f", "hls", "-hls_time", "1", "-hls_list_size", "6", "-hls_flags", "delete_segments",
         str(hls / "index.m3u8"),
     ])
-    server = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(QuietHandler, directory=hls))
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    server = local_file_server(hls)
     backend = None
     try:
         wait_for(lambda: (hls / "index.m3u8").exists() and any(hls.glob("*.ts")), 15, "HLS fixture was not produced")
@@ -104,10 +157,10 @@ def test_instant_recording_vertical_path_through_http(tmp_path):
             assert "default-src 'self'" in page.headers["content-security-policy"] and page.headers["cache-control"] == "no-store"
             token = re.search(r'name="csrf-token" content="([^"]+)"', page.text).group(1)
             assert client.get("/static/css/app.css").headers["cache-control"].startswith("public")
-            for path in ("/streamers", "/recordings", "/comments", "/speech", "/system", "/logs", "/settings"):
+            for path in ("/streamers", "/recordings", "/subtitles", "/subtitles/search", "/system", "/logs", "/settings"):
                 assert client.get(path).status_code == 200, path
             assert client.post("/api/v1/health").status_code == 405
-            url = f"hls://http://127.0.0.1:{server.server_port}/index.m3u8"
+            url = f"hls://http://127.0.0.1:{server.port}/index.m3u8"
             body = {"url": url, "request_id": "a" * 16}
             assert client.post("/api/v1/sessions/instant", json=body).status_code == 403  # CSRFなし
             assert client.post("/api/v1/sessions/instant", json=body, headers={"X-CSRF-Token": token, "Origin": "http://evil.invalid"}).status_code == 403
@@ -120,6 +173,8 @@ def test_instant_recording_vertical_path_through_http(tmp_path):
             # インスタント録画の開始（同じ要求IDの再送は同じ結果）
             started = client.post("/api/v1/sessions/instant", json=body, headers=headers)
             assert started.status_code == 202
+            assert client.get(f"/api/v1/sessions/instant/{body['request_id']}").json() == started.json()
+            assert client.get("/api/v1/sessions/instant/unknown_request").status_code == 404
             assert client.post("/api/v1/sessions/instant", json=body, headers=headers).json() == started.json()
             session = started.json()["session_id"]
 
@@ -145,7 +200,9 @@ def test_instant_recording_vertical_path_through_http(tmp_path):
             assert not list((root / "recordings").rglob("*.part")) or detail["segments"][0]["raw_retained"] is False
             history = client.get("/recordings")
             assert history.status_code == 200 and session in history.text
-            assert "ローカル試験コメント" in client.get(f"/comments?session_id={session}").text
+            assert "ローカル試験コメント" in client.get(f"/subtitles/session/{session}").text
+            assert client.get("/comments").status_code == 404
+            assert client.get("/speech").status_code == 404
             assert client.get("/api/v1/health").json()["recording_count"] == 0
 
             # 設定の保存（版照合・検証・秘密の非返却）
@@ -153,8 +210,10 @@ def test_instant_recording_vertical_path_through_http(tmp_path):
             saved = client.put("/api/v1/settings", headers=headers, json={"revision": current["revision"], "values": {"storage.min_free_gib": 6}})
             assert saved.status_code == 200 and saved.json()["revision"] != current["revision"]
             assert client.put("/api/v1/settings", headers=headers, json={"revision": current["revision"], "values": {"storage.min_free_gib": 7}}).status_code == 409
-            bad = client.put("/api/v1/settings", headers=headers, json={"revision": saved.json()["revision"], "values": {"recording.max_concurrent_recordings": 99}})
-            assert bad.status_code == 422 and "recording.max_concurrent_recordings" in bad.json()["error"]["fields"]
+            blocked = client.put("/api/v1/settings", headers=headers, json={"revision": saved.json()["revision"], "values": {"recording.max_concurrent_recordings": 2}})
+            assert blocked.status_code == 422 and blocked.json()["error"]["fields"]["recording.max_concurrent_recordings"] == "編集できません"
+            bad = client.put("/api/v1/settings", headers=headers, json={"revision": saved.json()["revision"], "values": {"server.web_port": 1}})
+            assert bad.status_code == 422 and "server.web_port" in bad.json()["error"]["fields"]
             secret = client.put("/api/v1/credentials/twitcasting_client_id_env", headers=headers, json={"value": "dummy-id-value"})
             assert secret.status_code == 200 and "dummy-id-value" not in secret.text
             assert "dummy-id-value" not in client.get("/settings").text
@@ -168,7 +227,7 @@ def test_instant_recording_vertical_path_through_http(tmp_path):
             if backend and backend.poll() is None:
                 backend.kill()
             producer.kill()
-            server.shutdown()
+            server.close()
     assert json.loads(subprocess.run([*command, "status", "--json"], capture_output=True, timeout=20).stdout)["state"] == "stopped"
 
 
@@ -199,7 +258,7 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
     download_gate = threading.Event()
 
     def _fake_download(_repo_id: str, staging_dir: Path, _token: str | None) -> str:
-        download_gate.wait(timeout=5.0)
+        download_gate.wait(timeout=15.0)
         (staging_dir / "model.bin").write_bytes(b"bin")
         (staging_dir / "config.json").write_text("{}", encoding="utf-8")
         return "rev-ui-test"
@@ -242,15 +301,33 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
             try:
                 page = browser.new_page()
                 page.goto(f"{base}/settings", wait_until="networkidle")
-                # 初期表示は「録画・保存」タブ（tab-1）
-                assert page.locator("#tab-1").get_attribute("aria-selected") == "true"
-
-                # 「音声字幕」タブ（tab-3）へ切替
+                # 初期表示は「録画・保存」タブ（tab-0）。監視タブは置かない
+                tabs = page.locator("[role=tab]")
+                assert [tabs.nth(i).inner_text().strip() for i in range(tabs.count())] == ["録画・保存", "音声字幕", "表示", "認証情報", "詳細設定"]
+                for hidden in (
+                    "recording.max_concurrent_recordings",
+                    "recording.reconnect_max_attempts",
+                    "comments.twitcasting.twitcasting_comment_poll_seconds",
+                    "subtitles.comments.comment_srt_duration_seconds",
+                ):
+                    assert page.locator(f'[data-key="{hidden}"]').count() == 0
+                assert page.locator("#tab-0").get_attribute("aria-selected") == "true"
+                assert page.locator("#pause-toggle").count() == 0
                 page.locator("#tab-3").click()
-                assert page.locator("#tab-3").get_attribute("aria-selected") == "true"
-                assert page.locator("#cat-3").is_visible()
-                assert page.locator("#cat-1").is_hidden()
-                assert page.url.endswith("#cat-3")
+                assert page.locator("#credentials").is_visible()
+                assert page.locator("#cat-3 [data-secret='twitcasting_client_id_env']").is_visible()
+                assert page.locator("#cat-3 [data-secret='hf_token_env']").is_visible()
+                assert page.locator("#cat-1 [data-secret]").count() == 0
+                assert page.locator("#cat-4 [data-secret]").count() == 0
+                assert page.locator("#toml-path").count() == 0
+                assert "高度設定（運用TOMLの直接編集）" not in page.locator("#cat-4").inner_text()
+
+                # 「音声字幕」タブ（tab-1）へ切替
+                page.locator("#tab-1").click()
+                assert page.locator("#tab-1").get_attribute("aria-selected") == "true"
+                assert page.locator("#cat-1").is_visible()
+                assert page.locator("#cat-0").is_hidden()
+                assert page.url.endswith("#cat-1")
 
                 # 未保存入力を作ってリロードが起きないことも検証
                 lang_input = page.locator('[data-key="subtitles.speech.speech_language"]')
@@ -263,29 +340,341 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
 
                 # タブが「音声字幕」のまま維持され、「録画・保存」へ飛ばされないこと
                 page.locator('[data-model-row="large-v3"] [data-model-badge]').get_by_text("取得中").wait_for(timeout=5000)
-                assert page.locator("#tab-3").get_attribute("aria-selected") == "true"
-                assert page.locator("#cat-3").is_visible()
-                assert page.locator("#cat-1").is_hidden()
+                assert page.locator("#tab-1").get_attribute("aria-selected") == "true"
+                assert page.locator("#cat-1").is_visible()
+                assert page.locator("#cat-0").is_hidden()
                 assert dl_btn.is_disabled()
                 assert lang_input.input_value() == "en"
                 assert page.locator("#toasts .toast").count() >= 1
 
-                # ダウンロード完了を解放し、完了状態が「音声字幕」タブのまま反映されること
+                # ダウンロード完了後、完了状態が「音声字幕」タブのまま反映されること
                 download_gate.set()
+                wait_for(lambda: any(m["state"] == "ready" for m in service.models.list_models()), 5, "model did not finish")
                 page.locator('[data-model-row="large-v3"] [data-model-badge]').get_by_text("取得済み").wait_for(timeout=5000)
                 assert "rev-ui-test" in page.locator('[data-model-row="large-v3"] [data-model-meta]').text_content()
-                assert page.locator("#tab-3").get_attribute("aria-selected") == "true"
+                assert page.locator("#tab-1").get_attribute("aria-selected") == "true"
+                assert lang_input.input_value() == "en"
 
-                # /settings#cat-3 への直接遷移でも「音声字幕」タブが初期選択されること
+                # 非表示タブでは自動取得を延期し、復帰時に同期する
+                auto_requests = []
+                page.on("request", lambda req: auto_requests.append(req.url) if req.url.endswith(("/api/v1/models", "/api/v1/health")) else None)
+                page.evaluate("""() => {
+                    window.testTabHidden = true;
+                    Object.defineProperty(document, "hidden", {get: () => window.testTabHidden});
+                    document.dispatchEvent(new Event("visibilitychange"));
+                }""")
+                auto_requests.clear()
+                service.events.notify("speech", "system")
+                page.wait_for_timeout(250)
+                assert not auto_requests
+                with page.expect_response("**/api/v1/health"):
+                    page.evaluate("""() => {
+                        window.testTabHidden = false;
+                        document.dispatchEvent(new Event("visibilitychange"));
+                    }""")
+                assert lang_input.input_value() == "en"
+
+                # /settings#cat-1 への直接遷移でも「音声字幕」タブが初期選択されること
                 page2 = browser.new_page()
-                page2.goto(f"{base}/settings#cat-3", wait_until="networkidle")
-                assert page2.locator("#tab-3").get_attribute("aria-selected") == "true"
-                assert page2.locator("#cat-3").is_visible()
+                page2.goto(f"{base}/settings#cat-1", wait_until="networkidle")
+                assert page2.locator("#tab-1").get_attribute("aria-selected") == "true"
+                assert page2.locator("#cat-1").is_visible()
                 page2.close()
+
+                logs_page = browser.new_page()
+                logs_page.add_init_script("""window.EventSource = class extends EventSource {
+                    constructor(url) { super(url); window.liveEvents = this; }
+                }""")
+                logs_page.goto(f"{base}/logs", wait_until="networkidle")
+                service.settings["web"]["refresh_slow_ms"] = 100
+                with logs_page.expect_response("**/api/v1/health"):
+                    logs_page.evaluate("window.liveEvents.dispatchEvent(new Event('ready'))")
+                # 2件目は初回同期の残りと区別し、通知なしでも新周期で取得することを確認する。
+                log_refreshes = []
+                logs_page.on("request", lambda req: log_refreshes.append(req.url) if "/partials/logs?" in req.url else None)
+                logs_page.wait_for_timeout(650)
+                assert len(log_refreshes) >= 2
+                with logs_page.expect_response("**/partials/logs?*"):
+                    logs_page.evaluate("window.liveEvents.dispatchEvent(new Event('error'))")
+                logs_page.wait_for_timeout(150)
+                assert logs_page.locator("#freshness").get_attribute("data-stale") == "true"
+                logs_page.evaluate("window.liveEvents.dispatchEvent(new Event('ready'))")
+                logs_page.locator('#freshness[data-stale="false"]').wait_for()
+                logs_page.close()
             finally:
                 browser.close()
     finally:
         download_gate.set()
+        uv_server.should_exit = True
+        server_thread.join(timeout=10)
+        engine.dispose()
+
+
+def test_resting_focus_does_not_stall_region_refresh(tmp_path):
+    """操作対象と本文選択を保護し、独立領域と静止フォーカスでは更新を継続する。"""
+    import asyncio
+
+    import uvicorn
+    from playwright.sync_api import expect, sync_playwright
+
+    from live_recorder_windows.database import open_database
+    from live_recorder_windows.runtime import Target
+    from live_recorder_windows.server import Service
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+
+    root = tmp_path.resolve() / "ui_refresh"
+    prepare_dedicated(Path.cwd(), root, port)
+    target = Target.resolve(root)
+    _, settings = target.load()
+    data, state, rec = target.directories(settings)
+    data.mkdir(parents=True, exist_ok=True)
+    state.mkdir(parents=True, exist_ok=True)
+    engine = open_database(data / "live-recorder.sqlite3", 5000)
+    service = Service(target, settings, engine, True, rec, data_dir=data, state_dir=state, allow_external=False)
+    uv_config = uvicorn.Config(service.app, host="127.0.0.1", port=port, lifespan="off", access_log=False)
+    uv_server = uvicorn.Server(uv_config)
+    uv_server.install_signal_handlers = lambda: None
+
+    def _run_server() -> None:
+        async def _serve() -> None:
+            service.events.loop = asyncio.get_running_loop()
+            await uv_server.serve()
+
+        asyncio.run(_serve())
+
+    server_thread = threading.Thread(target=_run_server, daemon=True)
+    server_thread.start()
+    base = f"http://127.0.0.1:{port}"
+    change = "window.liveEvents.dispatchEvent(new MessageEvent('change', {data: JSON.stringify({regions: ['sessions']})}))"
+    try:
+        wait_for(lambda: uv_server.started, 10, "uvicorn server did not start")
+        with sync_playwright() as p:
+            browser = None
+            for launch_kwargs in (
+                {"channel": "chrome", "args": ["--no-sandbox"]},
+                {"channel": "msedge", "args": ["--no-sandbox"]},
+                {},
+            ):
+                try:
+                    browser = p.chromium.launch(**launch_kwargs)
+                    break
+                except Exception:
+                    continue
+            if browser is None:
+                pytest.skip("No Playwright Chromium/Chrome/Edge browser available")
+            try:
+                page = browser.new_page()
+                page.add_init_script("""window.EventSource = class extends EventSource {
+                    constructor(url) { super(url); window.liveEvents = this; }
+                }""")
+                with page.expect_response("**/partials/dashboard/sessions"):
+                    page.goto(f"{base}/", wait_until="domcontentloaded")
+                title = page.locator("#sessions-title")
+                link = page.locator("[data-region=sessions] a[href='/streamers']")
+
+                def mark_stale():
+                    page.evaluate("() => { document.querySelector('#sessions-title').textContent = 'STALE'; }")
+
+                mark_stale()
+                link.focus()
+                with page.expect_response("**/partials/dashboard/sessions"):
+                    page.evaluate(change)
+                assert "稼働中セッション" in title.inner_text()
+                expect(link).to_be_focused()
+
+                page.evaluate("""() => {
+                    const input = document.createElement('input');
+                    input.id = 'region-hold';
+                    document.querySelector('[data-region=sessions]').append(input);
+                    input.focus();
+                    document.querySelector('#sessions-title').textContent = 'STALE';
+                }""")
+                with page.expect_response("**/api/v1/health"):
+                    page.evaluate(change)
+                assert title.inner_text() == "STALE"
+                with page.expect_response("**/partials/dashboard/sessions"):
+                    page.locator("#region-hold").blur()
+                assert "稼働中セッション" in title.inner_text()
+
+                page.evaluate("""() => {
+                    document.querySelector('#instant-dialog').showModal();
+                    document.querySelector('#sessions-title').textContent = 'STALE';
+                }""")
+                sessions_hits = []
+                page.on("request", lambda req: sessions_hits.append(req.url) if "/partials/dashboard/sessions" in req.url else None)
+                with page.expect_response("**/partials/dashboard/sessions"):
+                    page.evaluate(change)
+                expect(title).to_contain_text("稼働中セッション")
+                page.locator("#instant-dialog [data-close]").click()
+
+                page.evaluate("""() => {
+                    const button = document.createElement('button');
+                    button.type = 'button';
+                    button.dataset.stop = 'a'.repeat(32);
+                    button.id = 'temp-stop';
+                    button.textContent = '停止';
+                    document.querySelector('[data-region=sessions]').append(button);
+                    button.focus();
+                }""")
+                with page.expect_response("**/partials/dashboard/sessions"):
+                    page.evaluate(change)
+                expect(page.locator("#temp-stop")).to_have_count(0)
+                assert page.evaluate("() => document.activeElement?.id") == "sessions-title"
+
+                session_row = """() => {
+                  const started = new Date(Date.now() - 65000).toISOString();
+                  document.querySelector('[data-region=sessions]').innerHTML = `
+                    <section class="panel panel-grouped" aria-labelledby="sessions-title">
+                      <div class="panel-head"><h2 id="sessions-title">稼働中セッション（1件）</h2></div>
+                      <ul class="rich-rows" role="list" aria-label="稼働中の録画セッション">
+                        <li class="rich-row" data-session="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">
+                          <div class="rich-main"><div><a class="rich-name" href="/recordings/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">配信者A</a><div class="sub">配信タイトル</div></div></div>
+                          <div class="trio">
+                            <span><b><span data-elapsed-from="${started}">00:01:05</span></b><small>取得経過</small></span>
+                            <span><b>0 B</b><small>サイズ</small></span>
+                            <span><b>0</b><small>コメント</small></span>
+                          </div>
+                          <div class="row-end"><button type="button" class="btn btn-sm btn-danger" data-stop="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" data-name="配信者A" aria-label="配信者Aの録画を停止"><svg class="ni" aria-hidden="true"><use href="#i-stop"></use></svg>停止</button></div>
+                        </li>
+                      </ul>
+                    </section>`;
+                }"""
+                wide = """() => window.liveEvents.dispatchEvent(new MessageEvent('change', {data: JSON.stringify({regions: ['sessions','dashboard','history']})}))"""
+                stop_hits = []
+                page.route(
+                    "**/api/v1/sessions/*/stop",
+                    lambda route: (
+                        stop_hits.append(route.request.url),
+                        route.fulfill(status=202, content_type="application/json", body='{"state":"stopping"}'),
+                    ),
+                )
+                page.evaluate(session_row)
+                button = page.locator("[data-region=sessions] [data-stop]")
+                button.scroll_into_view_if_needed()
+                box = button.bounding_box()
+                page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+                page.mouse.down()
+                sessions_hits.clear()
+                page.evaluate(change)
+                assert page.locator("[data-state-pending]").count() == 0
+                assert sessions_hits == []
+                page.mouse.up()
+                expect(page.locator("#stop-dialog")).to_be_visible()
+                sessions_hits.clear()
+                page.evaluate(wide)
+                page.wait_for_timeout(400)
+                assert sessions_hits == []
+                assert page.locator("[data-elapsed-from]").count() == 1
+                with page.expect_response("**/partials/dashboard/sessions"):
+                    page.locator("#stop-submit").click()
+                expect(page.locator("[data-elapsed-from]")).to_have_count(0)
+                assert len(stop_hits) == 1
+
+                page.evaluate(session_row)
+                page.evaluate("""() => {
+                  const button = document.querySelector('[data-region=sessions] [data-stop]');
+                  const range = document.createRange();
+                  range.setStart(button, 0);
+                  range.setEnd(button, button.childNodes.length);
+                  const selection = getSelection();
+                  selection.removeAllRanges();
+                  selection.addRange(range);
+                  button.focus();
+                }""")
+                assert page.evaluate("() => getSelection().toString().includes('停止') && !getSelection().isCollapsed")
+                with page.expect_response("**/partials/dashboard/sessions"):
+                    page.evaluate(change)
+                expect(page.locator("[data-elapsed-from]")).to_have_count(0)
+                page.evaluate((Path(__file__).parent / "assets/axe-core/axe.min.js").read_text(encoding="utf-8"))
+                for width in (320, 390, 853, 1440):
+                    page.set_viewport_size({"width": width, "height": 900})
+                    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+                violations = page.evaluate("""async () => (await axe.run({
+                  runOnly: {type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa']}
+                })).violations.map(({id}) => id)""")
+                # WCAG 2.2 は参考扱い（UI§14.5、2026-12-02 利用者決定）。違反は記録だけし、合否にしない。
+                if violations:
+                    print("axe-core（参考）:", violations)
+
+                page.evaluate(session_row)
+                page.evaluate("""() => {
+                  const link = document.querySelector('[data-region=sessions] a');
+                  const range = document.createRange();
+                  range.selectNodeContents(link);
+                  const selection = getSelection();
+                  selection.removeAllRanges();
+                  selection.addRange(range);
+                }""")
+                sessions_hits.clear()
+                page.evaluate(change)
+                page.wait_for_timeout(500)
+                assert sessions_hits == []
+                assert page.locator("[data-elapsed-from]").count() == 1
+                with page.expect_response("**/partials/dashboard/sessions"):
+                    page.evaluate("() => getSelection().removeAllRanges()")
+                expect(page.locator("[data-elapsed-from]")).to_have_count(0)
+
+                from datetime import UTC, datetime
+
+                from live_recorder_windows.database import broadcasts, segments, sessions
+                from live_recorder_windows.files import file_identity
+
+                sid, part = "a" * 32, "b" * 32
+                rec.mkdir(parents=True, exist_ok=True)
+                video = rec / "fixture.mp4"
+                video.write_bytes(b"dedicated fixture")
+                volume_id, file_id = file_identity(video)
+                stamp = datetime.now(UTC).isoformat()
+                with engine.begin() as conn:
+                    bid = conn.execute(broadcasts.insert().values(
+                        platform="fixture", external_id="draft", account="loopback",
+                    )).inserted_primary_key[0]
+                    conn.execute(sessions.insert().values(
+                        id=sid, broadcast_id=bid, started_at=stamp, ended_at=stamp,
+                        recording_state="valid", comment_state="complete",
+                    ))
+                    conn.execute(segments.insert().values(
+                        id=part, session_id=sid, state="valid", path=str(video),
+                        temporary_path=str(rec / ".fixture.part"), started_at=stamp, duration_ms=1000,
+                        volume_id=str(volume_id), file_id=str(file_id), srt_state="none", speech_state="empty", ass_state="empty",
+                    ))
+                with page.expect_response(f"**/partials/subtitles/{part}**"):
+                    page.goto(f"{base}/subtitles/{part}")
+                offset = page.locator(f'[data-sync-offset="{part}"]')
+                offset.fill("2500")
+                offset.blur()
+                with page.expect_response(f"**/partials/subtitles/{part}**"):
+                    page.evaluate("""window.liveEvents.dispatchEvent(new MessageEvent("change",
+                        {data: JSON.stringify({regions: ["history"]})}))""")
+                expect(offset).to_have_value("2500")
+                payloads = []
+
+                def regenerate(route):
+                    payloads.append(route.request.post_data_json)
+                    route.fulfill(status=409, json={"error": {"message": "別操作で更新されました"}})
+
+                page.route("**/api/v1/segments/*/comment-srt", regenerate)
+                with page.expect_response("**/api/v1/segments/*/comment-srt"):
+                    page.locator(f'[data-regen-comment="{part}"]').click()
+                assert payloads == [{"sync_offset_ms": 2500, "expected_sync_offset_ms": 0}]
+                expect(offset).to_have_value("2500")
+
+                with page.expect_response("**/api/v1/settings"):
+                    page.goto(f"{base}/settings")
+                page.route("**/api/v1/settings", lambda route: route.fulfill(status=503, json={}))
+                capacity = page.locator('[data-key="storage.min_free_gib"]')
+                capacity.fill("40")
+                page.locator("#save").click()
+                expect(page.locator("#save-text")).to_contain_text("保存結果は未確認")
+                expect(capacity).to_have_value("40")
+                expect(page.locator("#save")).to_be_enabled()
+                expect(page.locator("#discard")).to_be_enabled()
+            finally:
+                browser.close()
+    finally:
         uv_server.should_exit = True
         server_thread.join(timeout=10)
         engine.dispose()
@@ -312,11 +701,22 @@ def test_custom_order_mode_succeeds_on_legacy_config_toml(tmp_path):
             "tiktok_per_streamer_interval_seconds",
             "twitcasting_min_gap_seconds",
             "twitcasting_per_streamer_interval_seconds",
+            "refresh_fast_ms",
+            "refresh_normal_ms",
         ))
     ) + "\n"
+    legacy = legacy.replace("[web]\n", "[web]\nrefresh_fast_ms = 350\nrefresh_normal_ms = 1250\n")
+    legacy = legacy.replace(
+        "[paths]\n",
+        "[paths]\nexisting_recording_roots = []\nexisting_roots_confirmed = false\n",
+        1,
+    )
     target.config.write_text(legacy, encoding="utf-8")
 
     _, settings = target.load()
+    assert {"refresh_fast_ms", "refresh_normal_ms"}.isdisjoint(settings["web"])
+    assert {"existing_recording_roots", "existing_roots_confirmed"}.isdisjoint(settings["paths"])
+    assert target.config.read_text(encoding="utf-8") == legacy
     data, state, rec = target.directories(settings)
     data.mkdir(parents=True, exist_ok=True)
     state.mkdir(parents=True, exist_ok=True)
@@ -326,14 +726,21 @@ def test_custom_order_mode_succeeds_on_legacy_config_toml(tmp_path):
         client = TestClient(service.app, base_url="http://127.0.0.1:18197")
         headers = {"X-CSRF-Token": service.csrf, "Origin": "http://127.0.0.1:18197"}
 
-        resp = client.put("/api/v1/streamers/order-mode", json={"mode": "custom"}, headers=headers)
+        mode_rev = client.get("/api/v1/streamers").json()["order_revision"]
+        config_rev = client.get("/api/v1/settings").json()["revision"]
+        resp = client.put("/api/v1/streamers/order-mode", json={"mode": "custom", "revision": mode_rev, "config_revision": config_rev}, headers=headers)
         assert resp.status_code == 200, resp.text
         assert resp.json() == {"mode": "custom"}
 
         _, saved = read_toml(target.config)
         assert saved["web"]["streamer_order_mode"] == "custom"
+        assert {"refresh_fast_ms", "refresh_normal_ms"}.isdisjoint(saved["web"])
+        assert {"existing_recording_roots", "existing_roots_confirmed"}.isdisjoint(saved["paths"])
+        saved_text = target.config.read_text(encoding="utf-8")
+        assert "existing_recording_roots" not in saved_text
+        assert "existing_roots_confirmed" not in saved_text
         assert saved["monitoring"]["tiktok_min_gap_seconds"] == 3.0
-        assert saved["monitoring"]["twitcasting_per_streamer_interval_seconds"] == 15
+        assert saved["monitoring"]["twitcasting_per_streamer_interval_seconds"] == 3
 
         # カスタム順の配信者2名以上で標準6点SVGグリップ（#i-grip）が描画され、⋮⋮テキストは使われない
         assert client.post("/api/v1/streamers", json={"platform": "tiktok", "identifier": "u_one", "display_name": "One"}, headers=headers).status_code == 201
@@ -420,6 +827,176 @@ def test_streamers_click_then_multiple_arrow_keys_reorder(tmp_path):
                 )
                 assert ids == [s2["id"], s3["id"], s1["id"]]
             finally:
+                browser.close()
+    finally:
+        uv_server.should_exit = True
+        server_thread.join(timeout=10)
+        engine.dispose()
+
+
+def test_sidebar_navigation_keeps_confirmed_shell(tmp_path):
+    """画面遷移と変更通知の再取得中も、確認済みの録画バッジと表示時点を未確認に落とさない。"""
+    import asyncio
+
+    import uvicorn
+    from playwright.sync_api import sync_playwright
+
+    from live_recorder_windows.database import open_database
+    from live_recorder_windows.runtime import Target
+    from live_recorder_windows.server import Service
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    root = tmp_path.resolve() / "ui_nav_fresh"
+    prepare_dedicated(Path.cwd(), root, port)
+    target = Target.resolve(root)
+    _, settings = target.load()
+    data, state, rec = target.directories(settings)
+    data.mkdir(parents=True, exist_ok=True)
+    state.mkdir(parents=True, exist_ok=True)
+    engine = open_database(data / "live-recorder.sqlite3", 5000)
+    service = Service(target, settings, engine, True, rec, data_dir=data, state_dir=state, allow_external=False)
+    uv_config = uvicorn.Config(service.app, host="127.0.0.1", port=port, lifespan="off", access_log=False)
+    uv_server = uvicorn.Server(uv_config)
+    uv_server.install_signal_handlers = lambda: None
+
+    def _run_server() -> None:
+        async def _serve() -> None:
+            service.events.loop = asyncio.get_running_loop()
+            await uv_server.serve()
+
+        asyncio.run(_serve())
+
+    server_thread = threading.Thread(target=_run_server, daemon=True)
+    server_thread.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        wait_for(lambda: uv_server.started, 10, "uvicorn server did not start")
+        with sync_playwright() as p:
+            browser = None
+            for launch_kwargs in (
+                {"channel": "chrome", "args": ["--no-sandbox"]},
+                {"channel": "msedge", "args": ["--no-sandbox"]},
+                {},
+            ):
+                try:
+                    browser = p.chromium.launch(**launch_kwargs)
+                    break
+                except Exception:
+                    continue
+            if browser is None:
+                pytest.skip("No Playwright Chromium/Chrome/Edge browser available")
+            held = []
+            paused = [True]
+
+            def hold(route):
+                if paused[0]:
+                    held.append(route)
+                    return
+                route.continue_()
+
+            def release():
+                paused[0] = False
+                while held:
+                    pending = held.pop(0)
+                    try:
+                        pending.continue_()
+                    except Exception:
+                        pass
+
+            try:
+                page = browser.new_page()
+                page.add_init_script("""
+                    window.__staleFlash = [];
+                    const NativeEventSource = window.EventSource;
+                    window.EventSource = class extends NativeEventSource {
+                      constructor(url) { super(url); window.liveEvents = this; }
+                    };
+                    const note = () => {
+                      const fresh = document.querySelector("#freshness");
+                      const badge = document.querySelector("#top-badge");
+                      if (!fresh || !badge) return;
+                      const ft = fresh.textContent || "";
+                      const bt = badge.textContent || "";
+                      if (ft.includes("古い情報") || bt.includes("現在の録画状態は未確認") || fresh.dataset.stale === "true")
+                        window.__staleFlash.push(ft + " / " + bt);
+                    };
+                    new MutationObserver(note).observe(document.documentElement, {
+                      subtree: true, childList: true, characterData: true, attributes: true
+                    });
+                """)
+                page.route("**/partials/**", hold)
+                page.route("**/api/v1/models", hold)
+                page.route("**/api/v1/settings", hold)
+                hrefs = ["/", "/streamers", "/recordings", "/subtitles", "/system", "/logs", "/settings"]
+                for href in hrefs:
+                    paused[0] = True
+                    with page.expect_response("**/api/v1/health") as caught:
+                        if href == "/":
+                            page.goto(base + href, wait_until="domcontentloaded")
+                        else:
+                            page.locator(f'a.nav-link[href="{href}"]').click()
+                    assert caught.value.ok, href
+                    page.wait_for_timeout(250)
+                    flash = page.evaluate("() => window.__staleFlash.slice()")
+                    assert flash == [], (href, flash)
+                    assert page.locator("#freshness").get_attribute("data-stale") == "false"
+                    assert "表示時点" in page.locator("#freshness").inner_text()
+                    assert "録画していません" in page.locator("#top-badge").inner_text()
+                    release()
+                page.wait_for_timeout(400)
+                assert page.evaluate("() => window.__staleFlash.slice()") == []
+                # 監視などの変更通知で shell を再取得している間も、確認済みバッジを未確認に落とさない。
+                page.route("**/api/v1/health", hold)
+                paused[0] = True
+                page.evaluate("""() => {
+                    window.__staleFlash = [];
+                    window.liveEvents.dispatchEvent(new MessageEvent("change", {
+                        data: JSON.stringify({ regions: ["dashboard", "system", "sessions", "speech"] })
+                    }));
+                }""")
+                page.wait_for_timeout(400)
+                assert page.evaluate("() => window.__staleFlash.slice()") == []
+                assert page.locator("#freshness").get_attribute("data-stale") == "false"
+                assert "表示時点" in page.locator("#freshness").inner_text()
+                assert "録画していません" in page.locator("#top-badge").inner_text()
+                held_icon = page.locator("#favicon").get_attribute("href")
+                assert held_icon and "favicon-error" not in held_icon
+                release()
+                page.locator('#freshness[data-stale="false"]').wait_for()
+                assert "未確認" not in page.locator("#top-badge").inner_text()
+                assert page.evaluate("() => window.__staleFlash.slice()") == []
+                # 非表示タブでは、SSEの切断と未反映を不明faviconにしない。
+                page.evaluate("""() => {
+                    window.testTabHidden = true;
+                    Object.defineProperty(document, "hidden", { configurable: true, get: () => window.testTabHidden });
+                    document.dispatchEvent(new Event("visibilitychange"));
+                    window.liveEvents.dispatchEvent(new Event("error"));
+                    window.liveEvents.dispatchEvent(new MessageEvent("change", {
+                        data: JSON.stringify({ regions: ["system", "dashboard"] })
+                    }));
+                }""")
+                href = page.locator("#favicon").get_attribute("href")
+                assert href and "favicon-error" not in href and "favicon-monitoring" in href
+                assert page.locator("#freshness").get_attribute("data-stale") == "false"
+                assert "未確認" not in page.locator("#top-badge").inner_text()
+                assert page.evaluate("() => window.__staleFlash.slice()") == []
+                page.evaluate("""() => {
+                    window.testTabHidden = false;
+                    document.dispatchEvent(new Event("visibilitychange"));
+                }""")
+                page.locator('#freshness[data-stale="false"]').wait_for()
+                assert "録画していません" in page.locator("#top-badge").inner_text()
+                page.evaluate("() => window.liveEvents.dispatchEvent(new Event('error'))")
+                page.wait_for_function("() => document.querySelector('#freshness').dataset.stale === 'true'")
+                assert "古い情報" in page.locator("#freshness").inner_text()
+                assert "現在の録画状態は未確認" in page.locator("#top-badge").inner_text()
+                page.evaluate("() => window.liveEvents.dispatchEvent(new Event('ready'))")
+                page.locator('#freshness[data-stale="false"]').wait_for()
+                assert "未確認" not in page.locator("#top-badge").inner_text()
+            finally:
+                release()
                 browser.close()
     finally:
         uv_server.should_exit = True

@@ -6,7 +6,7 @@
   <nav aria-label="設定カテゴリ">
     <ul class="cats" role="tablist" aria-orientation="vertical">
       {% for name in categories %}
-      <li role="presentation"><button type="button" class="cat" role="tab" id="tab-{{ loop.index0 }}" aria-controls="cat-{{ loop.index0 }}" aria-selected="{{ 'true' if loop.index0 == 1 else 'false' }}" data-cat="{{ loop.index0 }}" tabindex="{{ 0 if loop.index0 == 1 else -1 }}">
+      <li role="presentation"><button type="button" class="cat" role="tab" id="tab-{{ loop.index0 }}" aria-controls="cat-{{ loop.index0 }}" aria-selected="{{ 'true' if loop.index0 == 0 else 'false' }}" data-cat="{{ loop.index0 }}" tabindex="{{ 0 if loop.index0 == 0 else -1 }}">
         <span>{{ name }}</span><span class="mark-count" data-cat-count="{{ loop.index0 }}" hidden></span></button></li>
       {% endfor %}
     </ul>
@@ -14,8 +14,8 @@
   <div>
     {% for name in categories %}
     {% set ci = loop.index0 %}
-    <section class="panel" role="tabpanel" id="cat-{{ ci }}" aria-labelledby="tab-{{ ci }}"{{ ' hidden' if ci != 1 }}>
-      <div class="panel-head"><h2>{{ name }}</h2></div>
+    <section class="panel settings-panel" role="tabpanel" id="cat-{{ ci }}" aria-labelledby="tab-{{ ci }}"{{ ' hidden' if ci != 0 }}>
+      <div class="panel-head"><h2{% if name == "認証情報" %} id="credentials"{% endif %}>{{ name }}</h2></div>
       {% for r in rows if r.category == ci %}
       <div class="setting-row" data-row="{{ r.key }}">
         <div>
@@ -32,6 +32,11 @@
             </select>
             {% elif r.kind in ("number", "int") %}
             <input class="input input-num" id="f-{{ r.id }}" type="number" inputmode="decimal" step="{{ '1' if r.kind == 'int' else 'any' }}"{% if r.range %} min="{{ r.range[0] }}" max="{{ r.range[1] }}"{% endif %} value="{{ r.value }}" data-key="{{ r.key }}" data-kind="{{ r.kind }}" data-initial="{{ r.value }}" aria-describedby="h-{{ r.id }} e-{{ r.id }}">
+            {% elif r.kind == "path" %}
+            <div class="path-field">
+              <input class="input input-path" id="f-{{ r.id }}" type="text" value="{{ r.value }}" readonly data-key="{{ r.key }}" data-kind="path" data-initial="{{ r.value }}" autocomplete="off" spellcheck="false" aria-describedby="h-{{ r.id }} e-{{ r.id }}">
+              <button type="button" class="btn path-open" data-browse-folder aria-controls="f-{{ r.id }}" aria-label="フォルダを選択">{{ ui.icon("folder") }}</button>
+            </div>
             {% else %}
             <input class="input input-wide" id="f-{{ r.id }}" type="text" value="{{ r.value }}" data-key="{{ r.key }}" data-kind="{{ r.kind }}" data-initial="{{ r.value }}" autocomplete="off" spellcheck="false" aria-describedby="h-{{ r.id }} e-{{ r.id }}">
             {% endif %}
@@ -46,19 +51,10 @@
         </div>
       </div>
       {% endfor %}
-      {% if ci == 0 %}
-      <div class="setting-row">
-        <div>
-          <div class="setting-name">監視レート・間隔（高度設定）</div>
-          <div class="sub">TikTok（持続5回/分・バースト3秒・同一配信者30秒）およびツイキャス（持続10回/分・バースト1秒・同一配信者15秒）の監視パラメータは、レート制限保護のため高度設定としています。変更する場合は「詳細設定」にある運用 <code>config.toml</code> を停止中に直接編集してください。</div>
-        </div>
-        <div></div>
-        <div class="when"><div>反映：再起動後</div></div>
-      </div>
-      {% endif %}
-      {% if ci == 3 %}
-      <div class="panel-head cred-head"><h2>モデル管理（明示取得のみ）</h2></div>
-      <p class="sub">音声認識モデルは起動・推論・診断時に自動取得しません。許可済みの配布元から明示操作でのみ取得します。</p>
+      {% if name == "音声字幕" %}
+      <div class="group-head cred-head"><h3>モデル管理（明示取得のみ）</h3></div>
+      <p class="sub panel-body">音声認識モデルは起動・推論・診断時に自動取得しません。許可済みの配布元から明示操作でのみ取得します。</p>
+      <div data-region="models" data-src="/api/v1/models" data-on="settings speech system">
       {% for m in models %}
       <div class="setting-row" data-model-row="{{ m.name }}">
         <div>
@@ -77,6 +73,29 @@
         </div>
       </div>
       {% endfor %}
+      </div>
+      {% endif %}
+      {% if name == "表示" %}
+      <div class="font-preview panel-body" aria-label="フォントの見え方">
+        <p class="preview-win"><span class="muted">Windows標準</span><br>録画中 2件 · コメント収集中 1,284件 · 00:50:27 · 2.4 GiB · ABC abc 0123</p>
+        <p class="preview-noto"><span class="muted">Noto Sans JP</span><br>録画中 2件 · コメント収集中 1,284件 · 00:50:27 · 2.4 GiB · ABC abc 0123</p>
+      </div>
+      {% endif %}
+      {% if name == "認証情報" %}
+      <p class="sub panel-body">登録した値は画面・API・ログに表示されません。空欄では何も変更しません。登録・削除した内容は、再起動後に反映されます。</p>
+      {% for s in secrets %}
+      <form class="setting-row" data-secret="{{ s.ref }}" novalidate>
+        <div><div class="setting-name"><label for="s-{{ s.ref }}">{{ s.label }}</label></div>
+          <div class="sub" data-secret-state>{{ {"unset": "未設定", "stored": "設定済み", "environment": "環境変数で設定済み（GUIでは変更できません）"}[s.state] }}</div></div>
+        <div class="setting-input"><div class="setting-line">
+          <input class="input input-wide" id="s-{{ s.ref }}" type="password" autocomplete="new-password" spellcheck="false" aria-describedby="se-{{ s.ref }}"{{ ' disabled' if s.state == 'environment' }}>
+        </div><div class="field-error" id="se-{{ s.ref }}" role="alert"></div></div>
+        <div class="actions">
+          <button type="submit" class="btn btn-sm"{{ ' disabled' if s.state == 'environment' }}>登録・更新</button>
+          <button type="button" class="btn btn-sm btn-danger" data-secret-delete{{ ' disabled' if s.state != 'stored' }}>削除</button>
+        </div>
+      </form>
+      {% endfor %}
       {% for s in speech_secrets %}
       <form class="setting-row" data-secret="{{ s.ref }}" novalidate>
         <div><div class="setting-name"><label for="s-{{ s.ref }}">{{ s.label }}</label></div>
@@ -91,39 +110,10 @@
       </form>
       {% endfor %}
       {% endif %}
-      {% if ci == 4 %}
-      <div class="font-preview" aria-label="フォントの見え方">
-        <p class="preview-win"><span class="muted">Windows標準</span><br>録画中 2件 · コメント収集中 1,284件 · 00:50:27 · 2.4 GiB · ABC abc 0123</p>
-        <p class="preview-noto"><span class="muted">Noto Sans JP</span><br>録画中 2件 · コメント収集中 1,284件 · 00:50:27 · 2.4 GiB · ABC abc 0123</p>
-      </div>
-      {% endif %}
-      {% if ci == 5 %}
-      <div class="panel-head cred-head"><h2>認証情報（書込専用）</h2></div>
-      <p class="sub">登録した値は画面・API・ログに表示されません。空欄では何も変更しません。登録・削除した内容は、再起動後に反映されます。</p>
-      {% for s in secrets %}
-      <form class="setting-row" data-secret="{{ s.ref }}" novalidate>
-        <div><div class="setting-name"><label for="s-{{ s.ref }}">{{ s.label }}</label></div>
-          <div class="sub" data-secret-state>{{ {"unset": "未設定", "stored": "設定済み", "environment": "環境変数で設定済み（GUIでは変更できません）"}[s.state] }}</div></div>
-        <div class="setting-input"><div class="setting-line">
-          <input class="input input-wide" id="s-{{ s.ref }}" type="password" autocomplete="new-password" spellcheck="false" aria-describedby="se-{{ s.ref }}"{{ ' disabled' if s.state == 'environment' }}>
-        </div><div class="field-error" id="se-{{ s.ref }}" role="alert"></div></div>
-        <div class="actions">
-          <button type="submit" class="btn btn-sm"{{ ' disabled' if s.state == 'environment' }}>登録・更新</button>
-          <button type="button" class="btn btn-sm btn-danger" data-secret-delete{{ ' disabled' if s.state != 'stored' }}>削除</button>
-        </div>
-      </form>
-      {% endfor %}
-      <div class="panel-head cred-head"><h2>高度設定（運用TOMLの直接編集）</h2></div>
-      <p class="sub">上記19項目以外の高度設定（全99キー契約）は、バックエンドとトレイを完全停止した状態で運用TOMLを直接編集し、再起動時に一括検証・反映します。</p>
-      <div class="setting-row">
-        <div><div class="setting-name">運用 config.toml パス</div><div class="sub num" id="toml-path">{{ toml_path }}</div></div>
-        <div></div>
-        <div class="actions"><button type="button" class="btn btn-sm" data-copy-target="toml-path">パスをコピー</button></div>
-      </div>
-      {% endif %}
     </section>
     {% endfor %}
     <div class="savebar">
+      <div class="sub" id="settings-version" data-region="settings-version" data-src="/api/v1/settings" data-on="settings" role="status"></div>
       <span class="save-state" id="save-state" role="status"><span class="dirty-dot" id="dirty-dot" hidden></span><span id="save-text">変更なし</span></span>
       <div class="actions"><button type="button" class="btn" id="discard" disabled>変更を破棄</button><button type="button" class="btn btn-primary" id="save" disabled>設定を保存</button></div>
     </div>
@@ -134,10 +124,22 @@
 <dialog id="retention-confirm-dialog" aria-labelledby="rc-title">
   <form class="dialog-body" id="retention-confirm-form" method="dialog">
     <h2 id="rc-title">自動削除の範囲拡大を確認してください</h2>
-    <p>自動削除の有効化または保存期限の短縮により、期限を過ぎたアーカイブ（確定動画・3種字幕・コメント・履歴）が一括削除される範囲が拡大します。過去のSQLiteバックアップは自動削除されません。このまま保存しますか？</p>
+    <p>変更した保存期限、最低空き容量により、アーカイブ（確定動画・3種字幕・コメント・履歴）の自動削除対象が広がります。このまま保存しますか？</p>
+    <ul id="retention-changes"></ul>
     <div class="dialog-foot">
       <button type="button" class="btn" data-close data-default-focus>キャンセル</button>
       <button type="submit" class="btn btn-danger-solid" id="rc-submit">理解して保存する</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="secret-delete-dialog" aria-labelledby="secret-del-title">
+  <form class="dialog-body" id="secret-delete-form" method="dialog">
+    <h2 id="secret-del-title">認証情報を削除</h2>
+    <p><strong id="secret-del-name"></strong> を削除します。</p>
+    <p class="sub">削除しても再起動までは現在の値が使われます。再起動後は未設定になります。</p>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-close data-default-focus>キャンセル</button>
+      <button type="submit" class="btn btn-danger-solid">削除する</button>
     </div>
   </form>
 </dialog>

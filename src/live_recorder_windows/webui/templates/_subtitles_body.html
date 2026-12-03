@@ -1,0 +1,103 @@
+{% import "_ui.html" as ui %}
+{% set params = {"platform": platform, "state": state, "srt": srt_state, "ass": ass_state, "account": account, "session_id": session_id, "page_size": size, "collect_page": collect_page, "bare_page": bare_page} %}
+<div class="measures" aria-label="音声字幕の集計" data-speech-failed="{{ summary.failed }}">
+  <div class="measure"><span class="measure-label">待機・処理中</span><span class="measure-value num">{{ (summary.pending + summary.running)|num }} 件</span></div>
+  <div class="measure"><span class="measure-label">完了</span><span class="measure-value num">{{ summary.completed|num }} 件</span></div>
+  <div class="measure"><span class="measure-label">保留・失敗</span><span class="measure-value num">{{ (summary.blocked + summary.failed)|num }} 件</span></div>
+  <div class="measure"><span class="measure-label">対象外（発話なし）</span><span class="measure-value num">{{ summary.empty|num }} 件</span></div>
+</div>
+<section class="panel panel-grouped" aria-labelledby="sub-table-title">
+  <div class="panel-head"><h2 id="sub-table-title">録画区間ごとの字幕</h2><span class="muted">全 {{ total|num }} 区間</span></div>
+  {% if rows %}
+  <ul class="rich-rows" role="list" aria-label="保存済み録画区間のコメントSRT、音声SRT、統合ASS">
+    {% for r in rows %}
+    <li class="seg-row">
+      {% set name = r|who(true) %}
+      <div class="person">{{ ui.avatar(r|who, r.platform ~ ":" ~ r.account) }}<div>
+        <a class="rich-name" href="/subtitles/{{ r.id }}">{{ name }}</a> / {{ (r.title or "")|trim or "無題" }} / 区間{{ r.segment_no }}
+        <div class="sub num">{{ r.platform|svc }} · {{ r.session_started_at|dt("%Y/%m/%d %H:%M:%S") }} · 録画時間 <span class="num">{{ r.duration_ms|hms(ms=True) }}</span> · 補正 <span class="num">{{ r.sync_offset_ms|num }} ms</span></div>
+        <div class="sub break-anywhere">{{ r.path|fname }}</div>
+      </div></div>
+      <div class="seg-states">
+        <div><span class="sub">コメントSRT</span>
+          {% if r.srt_state == "valid" %}{{ ui.badge("live", "完了") }}
+          {% elif r.srt_state == "running" %}{{ ui.badge("cmt", "処理中", True) }}
+          {% elif r.srt_state == "pending" %}{{ ui.badge("idle", "待機中") }}
+          {% elif r.srt_state == "none" %}{{ ui.badge("idle", "対象なし") }}
+          {% elif r.srt_state == "failed" %}{{ ui.badge("error", "失敗") }}
+          {% else %}{{ ui.badge("warn", r.srt_state|srt) }}{% endif %}
+        </div>
+        <div><span class="sub">音声SRT</span>
+          {% if r.speech_state == "completed" %}{{ ui.badge("live", "完了") }}
+          {% elif r.speech_state == "running" %}{{ ui.badge("cmt", "処理中", True) }}
+          {% elif r.speech_state == "pending" %}{{ ui.badge("idle", "待機中") }}
+          {% elif r.speech_state == "empty" %}{{ ui.badge("idle", "発話なし") }}
+          {% elif r.speech_state == "failed" %}{{ ui.badge("error", "失敗") }}
+          {% else %}{{ ui.badge("warn", r.speech_state|sp) }}{% endif %}
+          {% if r.speech_last_good_at and r.speech_state in ("failed", "blocked") %}<span class="sub">前回正常版を保持（{{ r.speech_last_good_at|dt }}）</span>{% endif %}
+          {% if r.speech_state in ("running", "blocked", "failed") %}<span class="sub">{{ r.speech_model or "—" }} / {{ r.speech_device|show or "—" }}{% if r.speech_language %} · {{ r.speech_language }}{% endif %}</span>{% endif %}
+        </div>
+        <div><span class="sub">統合ASS</span>
+          {% if r.ass_state == "completed" %}{{ ui.badge("live", "完了") }}
+          {% elif r.ass_state == "partial" %}{{ ui.badge("warn", "部分結果") }}
+          {% elif r.ass_state == "empty" %}{{ ui.badge("idle", "対象なし") }}
+          {% elif r.ass_state == "failed" %}{{ ui.badge("error", "失敗") }}
+          {% else %}{{ ui.badge("idle", r.ass_state|ass) }}{% endif %}
+          {% if r.ass_needs_regen %}<span class="sub">再生成推奨</span>{% endif %}
+          {% if r.ass_omitted_comments %}<span class="sub">省略 {{ r.ass_omitted_comments }} 件</span>{% endif %}
+        </div>
+      </div>
+      <div class="seg-actions">
+        <button type="button" class="btn btn-sm" data-regen-speech="{{ r.id }}" aria-label="音声SRT再生成（{{ name }} 区間{{ r.segment_no }}）"{{ ' disabled' if not r.session_ended_at or r.speech_state in ('pending', 'running') }}>音声SRT再生成</button>
+        <button type="button" class="btn btn-sm" data-regen-ass="{{ r.id }}" aria-label="統合ASS再生成（{{ name }} 区間{{ r.segment_no }}）"{{ ' disabled' if not r.session_ended_at or r.ass_state in ('pending', 'running') or r.srt_state in ('pending', 'running') or r.speech_state in ('pending', 'running') }}>統合ASS再生成</button>
+      </div>
+    </li>
+    {% endfor %}
+  </ul>
+  {{ ui.pager("/subtitles", params, page, pages, total, label="区間一覧の") }}
+  {% elif page > pages %}
+  <div class="empty"><h2>このページには録画区間がありません</h2><p><a href="/subtitles?{{ qs(params, page=pages) }}">最後のページを表示</a></p></div>
+  {% elif platform or state or srt_state or ass_state or account or session_id %}
+  <div class="empty"><h2>条件に一致する録画区間はありません</h2><p><a href="/subtitles">条件を解除</a></p></div>
+  {% else %}
+  <div class="empty"><h2>対象の録画区間はありません</h2><p><a href="/recordings">録画履歴で取得状況を確認</a></p></div>
+  {% endif %}
+</section>
+<div class="split-2">
+<section class="panel panel-flush" aria-labelledby="collect-title">
+  <div class="panel-head"><h2 id="collect-title">収集中（区間未確定）</h2><span class="muted">全 {{ collect_total|num }} セッション</span></div>
+  {% if collecting %}
+  <div class="table-wrap" tabindex="0" role="region" aria-label="収集中セッションの表">
+    <table class="table">
+      <caption class="sr-only">有効な録画区間がまだ無く、コメントを収集しているセッション</caption>
+      <thead><tr><th scope="col">配信者</th><th scope="col">開始</th><th scope="col">収集状態</th><th scope="col" class="right">保存件数</th></tr></thead>
+      <tbody>{% for r in collecting %}<tr>
+        <td><a href="/subtitles/session/{{ r.id }}">{{ r|who(true) }}</a><div class="sub">{{ r.platform|svc }}</div></td>
+        <td class="num nowrap">{{ r.started_at|dt }}</td>
+        <td>{{ r.comment_state|cmt }}</td>
+        <td class="right num">{{ r.comments|num }}</td>
+      </tr>{% endfor %}</tbody>
+    </table>
+  </div>
+  {{ ui.pager("/subtitles", params, collect_page, collect_pages, collect_total, "collect_page", "収集中の", false) }}
+  {% else %}<div class="empty"><p>区間が未確定の収集中セッションはありません。</p></div>{% endif %}
+</section>
+<section class="panel panel-flush" aria-labelledby="bare-title">
+  <div class="panel-head"><h2 id="bare-title">動画なし（コメントのみ）</h2><span class="muted">全 {{ bare_total|num }} セッション</span></div>
+  {% if bare %}
+  <div class="table-wrap" tabindex="0" role="region" aria-label="動画なしセッションの表">
+    <table class="table">
+      <caption class="sr-only">終了済みで有効な録画区間が無いセッション</caption>
+      <thead><tr><th scope="col">配信者</th><th scope="col">開始</th><th scope="col">収集状態</th><th scope="col" class="right">保存件数</th></tr></thead>
+      <tbody>{% for r in bare %}<tr>
+        <td><a href="/subtitles/session/{{ r.id }}">{{ r|who(true) }}</a><div class="sub">{{ r.platform|svc }}</div></td>
+        <td class="num nowrap">{{ r.started_at|dt }}</td>
+        <td>{{ r.comment_state|cmt }}</td>
+        <td class="right num">{{ r.comments|num }}</td>
+      </tr>{% endfor %}</tbody>
+    </table>
+  </div>
+  {{ ui.pager("/subtitles", params, bare_page, bare_pages, bare_total, "bare_page", "動画なしの", false) }}
+  {% else %}<div class="empty"><p>動画なしでコメントだけが残ったセッションはありません。</p></div>{% endif %}
+</section>
+</div>

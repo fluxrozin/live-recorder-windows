@@ -32,21 +32,26 @@ def process_creation_time(pid: int) -> int | None:
     if sys.platform != "win32" or not isinstance(pid, int) or pid <= 0:
         return None
     kernel32 = ctypes.windll.kernel32
-    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    handle = ctypes.c_void_p(kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid))
     if not handle:
         return None
     try:
-        exit_code = ctypes.c_uint32(0)
-        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) or exit_code.value != STILL_ACTIVE:
-            return None
-        created, exited, kernel, user = _FILETIME(), _FILETIME(), _FILETIME(), _FILETIME()
-        if not kernel32.GetProcessTimes(
-            handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel), ctypes.byref(user),
-        ):
-            return None
-        return (created.dwHighDateTime << 32) | created.dwLowDateTime
+        return _live_process_creation_time(kernel32, handle)
     finally:
         kernel32.CloseHandle(handle)
+
+
+def _live_process_creation_time(kernel32, handle) -> int | None:
+    exit_code = ctypes.c_uint32(0)
+    if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) or exit_code.value != STILL_ACTIVE:
+        return None
+    created, exited, kernel, user = _FILETIME(), _FILETIME(), _FILETIME(), _FILETIME()
+    if not kernel32.GetProcessTimes(
+        handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel), ctypes.byref(user),
+    ):
+        return None
+    return (created.dwHighDateTime << 32) | created.dwLowDateTime
 
 
 def is_owned_process_alive(endpoint: dict) -> tuple[bool, int | None]:
@@ -58,29 +63,26 @@ def is_owned_process_alive(endpoint: dict) -> tuple[bool, int | None]:
     if actual is None:
         return False, None
     expected = endpoint.get("pid_created_at")
-    if expected is not None and actual != expected:
+    if type(expected) is not int or actual != expected:
         return False, None
     return True, pid
 
 
-def terminate_owned_process(endpoint: dict, *, wait_ms: int = 5000) -> bool:
+def terminate_owned_process(endpoint: dict, *, confirm_current, wait_ms: int = 5000) -> bool:
     """Terminate an owned backend process after verifying PID and creation time."""
-    if sys.platform != "win32":
-        return False
-    alive, pid = is_owned_process_alive(endpoint)
-    if not alive or pid is None:
-        return False
-    if endpoint.get("pid_created_at") is None:
+    pid, created = endpoint.get("pid"), endpoint.get("pid_created_at")
+    if sys.platform != "win32" or type(pid) is not int or pid <= 0 or type(created) is not int or created <= 0:
         return False
     kernel32 = ctypes.windll.kernel32
-    handle = kernel32.OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, False, pid)
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    rights = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE
+    handle = ctypes.c_void_p(kernel32.OpenProcess(rights, False, pid))
     if not handle:
         return False
     try:
-        if not kernel32.TerminateProcess(handle, 1):
+        if _live_process_creation_time(kernel32, handle) != created or not confirm_current():
             return False
-        kernel32.WaitForSingleObject(handle, max(100, int(wait_ms)))
-        return True
+        return bool(kernel32.TerminateProcess(handle, 1)) and kernel32.WaitForSingleObject(handle, wait_ms) == 0
     finally:
         kernel32.CloseHandle(handle)
 
@@ -151,9 +153,9 @@ class Target:
             return cls(root, dedicated / "config.toml", dedicated, True)
         if ".local-checks" in (part.casefold() for part in root.parts):
             raise ValueError("専用対象には準備済みの所有記録が必要です")
-        local = configured_path(os.environ["LOCALAPPDATA"])
-        return cls(root, local / "live-recorder-windows/config.toml",
-                   local / "live-recorder-windows-shared", False)
+        local = checked_local_path(configured_path(os.environ["LOCALAPPDATA"]))
+        app = local / "live-recorder-windows"
+        return cls(root, app / "config.toml", integrate_shared_control(local), False)
 
     @property
     def owner_file(self):
@@ -211,16 +213,6 @@ class Target:
         else:
             if any(overlaps(self.root, path) for path in (data, state, control)):
                 raise ValueError("通常運用の管理領域とプロジェクトが重複しています")
-        protected = tuple(configured_path(p) for p in paths["existing_recording_roots"])
-        for other in protected:
-            if any(overlaps(path, other) for path in (data, state, control)):
-                raise ValueError("管理領域が保護パスと重複しています")
-            try:
-                physical = other.resolve(strict=True)
-            except OSError:
-                continue
-            if any(overlaps(path, physical) for path in (data, state, control)):
-                raise ValueError("管理領域が別名の保護パスと重複しています")
         for path in (data, state, control):
             require_ntfs(path)
         return data, state, recording
@@ -229,6 +221,13 @@ class Target:
         if self.dedicated or self.owner_file.exists() or self.config.exists():
             self.check_owner()
             return
+        raw = self.fresh_configuration()
+        self.config.parent.mkdir()
+        self.control.mkdir()
+        write_new(self.owner_file, json_bytes({"project_root": str(self.root)}))
+        write_new(self.config, raw)
+
+    def fresh_configuration(self) -> bytes:
         if self.root != Path(__file__).resolve().parents[2]:
             raise ValueError("配布プロジェクトと通常対象が一致しません")
         if self.control.exists() or self.config.parent.exists():
@@ -238,27 +237,52 @@ class Target:
         data, state, _ = self.directories(defaults)
         if data.exists() or state.exists():
             raise ValueError("新規対象に既存データがあります")
-        self.control.mkdir()
-        self.config.parent.mkdir()
-        write_new(self.owner_file, json_bytes({"project_root": str(self.root)}))
-        write_new(self.config, raw)
+        return raw
 
     def media_ready(self, settings: dict, recording: Path) -> bool:
         paths = settings["paths"]
-        if not paths["existing_roots_confirmed"]:
-            return False
         try:
             recording = checked_local_path(recording)
             if not recording.is_dir() or (self.dedicated and self.root not in recording.parents):
                 return False
             require_ntfs(recording)
             protected = [self.control, configured_path(paths["data_dir"]), configured_path(paths["state_dir"])]
-            protected.extend(configured_path(path) for path in paths["existing_recording_roots"])
             if not self.dedicated:
                 protected.extend((self.root, self.config.parent))
             return not any(overlaps(recording, checked_local_path(path)) for path in protected)
         except (OSError, ValueError):
             return False
+
+
+def integrate_shared_control(local: Path) -> Path:
+    """Move a legacy sibling shared directory into the single app directory once."""
+    local = checked_local_path(local)
+    app = local / "live-recorder-windows"
+    control = app / "control"
+    legacy = local / "live-recorder-windows-shared"
+    if not legacy.exists():
+        return control
+    legacy = checked_local_path(legacy)
+    if not legacy.is_dir():
+        raise ValueError("旧い共有領域の実体を確認できません")
+    legacy_entries = list(legacy.iterdir())
+    if control.exists():
+        control = checked_local_path(control)
+        if not control.is_dir():
+            raise ValueError("統合先の実体を確認できません")
+        if legacy_entries and any(control.iterdir()):
+            raise ValueError("旧い共有領域と統合先が両方あるため起動を保留します")
+        for entry in legacy_entries:
+            entry.rename(control / entry.name)
+        legacy.rmdir()
+        return control
+    app.mkdir(exist_ok=True)
+    try:
+        legacy.rename(control)
+    except OSError:
+        # The running instance still has this directory open. Keep using it so stop and status work.
+        return legacy
+    return checked_local_path(control)
 
 
 def prepare_dedicated(source: Path, root: Path, port: int) -> None:
@@ -270,7 +294,6 @@ def prepare_dedicated(source: Path, root: Path, port: int) -> None:
     settings = tomlkit.parse(raw.decode("utf-8"))
     for key, directory in (("data_dir", "data"), ("state_dir", "state"), ("recording_root", "recordings")):
         settings["paths"][key] = str(root / directory)
-    settings["paths"]["existing_roots_confirmed"] = True
     settings["server"]["web_port"] = port
     settings["runtime"]["disable_scheduler"] = True
     validate(settings.unwrap(), defaults)
@@ -406,30 +429,148 @@ def _read_owned_busy_endpoint(target: Target) -> dict | None:
     return endpoint
 
 
+def _adopt_legacy_after_stop(target: Target) -> None:
+    if target.dedicated or target.control.name.casefold() != "live-recorder-windows-shared":
+        return
+    try:
+        integrate_shared_control(target.control.parent)
+    except (OSError, ValueError):
+        return
+
+
+def _request_stop(target: Target, instance_id: str, *, intent: str = "manual_stop") -> None:
+    request = {"instance_id": instance_id}
+    if target.stop_file.exists():
+        if read_json(target.stop_file) != request:
+            raise ValueError("既存の停止要求が対象と一致しません")
+        return
+    try:
+        target.stop_intent_file.unlink(missing_ok=True)
+        write_new(target.stop_intent_file, json_bytes({**request, "intent": intent}))
+    except OSError:
+        pass
+    try:
+        write_new(target.stop_file, json_bytes(request))
+    except FileExistsError:
+        if read_json(target.stop_file) != request:
+            raise ValueError("既存の停止要求が対象と一致しません") from None
+
+
+def request_session_stop(target: Target, instance_id: str) -> dict:
+    target.check_owner(allow_pending_restore=True)
+    endpoint = _read_owned_busy_endpoint(target)
+    if (
+        not instance_id or endpoint is None or endpoint["instance_id"] != instance_id
+        or not is_owned_process_alive(endpoint)[0] or read_json(target.endpoint) != endpoint
+    ):
+        raise ValueError("セッション終了時の停止対象を確認できません")
+    _request_stop(target, instance_id, intent="session_stop")
+    return {"state": "stop_requested", "instance_id": instance_id}
+
+
+_HELD_STOP_INTENTS = {"manual_stop", "recovery_stop"}
+_SESSION_STOP_INTENT = "session_stop"
+
+
+def _optional_json(path: Path) -> dict | None:
+    if not path.is_file():
+        return None
+    body = read_json(path)
+    if not isinstance(body, dict):
+        raise ValueError("実行情報を読めません")
+    return body
+
+
+def _same_instance(body: dict | None, instance_id: str | None) -> bool:
+    if body is None:
+        return True
+    found = body.get("instance_id")
+    if not isinstance(found, str) or not found:
+        return False
+    return instance_id is None or found == instance_id
+
+
+def _release_dead_runtime_locked(target: Target) -> dict:
+    """Drop dead session/crash runtime files. Caller holds the run lock.
+
+    A completed stop leaves only stop-intent.json. That does not block an
+    explicit start. Automatic restart still treats manual_stop and
+    recovery_stop as intentional. Endpoint or stop.json left with those
+    intents stays until limited recovery.
+    """
+    try:
+        endpoint = _optional_json(target.endpoint)
+        stop = _optional_json(target.stop_file)
+        intent = _optional_json(target.stop_intent_file)
+    except (OSError, ValueError):
+        return {"state": "held", "reason": "unreadable", "removed": []}
+    if endpoint is None and stop is None and intent is None:
+        return {"state": "absent", "reason": "absent", "removed": []}
+    if target.has_pending_restore() or target.recovery_marker.exists() or target.maint_request_file.exists():
+        return {"state": "held", "reason": "maintenance", "removed": []}
+
+    instance_id = None
+    if endpoint is not None:
+        if endpoint.get("project_root") != str(target.root) or not isinstance(endpoint.get("instance_id"), str) or not endpoint["instance_id"]:
+            return {"state": "held", "reason": "ownership", "removed": []}
+        if is_owned_process_alive(endpoint)[0]:
+            return {"state": "held", "reason": "alive", "removed": []}
+        instance_id = endpoint["instance_id"]
+    if not _same_instance(stop, instance_id) or not _same_instance(intent, instance_id):
+        return {"state": "held", "reason": "ownership", "removed": []}
+
+    intent_name = intent.get("intent") if intent else None
+    if endpoint is None and stop is None and intent is not None:
+        if intent_name == _SESSION_STOP_INTENT:
+            target.stop_intent_file.unlink()
+            return {"state": "cleared", "reason": "dead_runtime", "removed": [target.stop_intent_file.name]}
+        return {"state": "held", "reason": "stop_intent_only", "removed": []}
+    if intent is not None and intent_name in _HELD_STOP_INTENTS:
+        return {"state": "held", "reason": "stop_intent", "removed": []}
+    if stop is not None and intent_name != _SESSION_STOP_INTENT:
+        return {"state": "held", "reason": "stop_request", "removed": []}
+    if intent is not None and intent_name != _SESSION_STOP_INTENT:
+        return {"state": "held", "reason": "stop_intent", "removed": []}
+    if endpoint is None and intent_name != _SESSION_STOP_INTENT:
+        return {"state": "absent", "reason": "absent", "removed": []}
+
+    removed = []
+    for path in (target.endpoint, target.stop_file, target.stop_intent_file):
+        if path.exists():
+            path.unlink()
+            removed.append(path.name)
+    return {"state": "cleared", "reason": "dead_runtime", "removed": removed}
+
+
+def release_dead_runtime(target: Target) -> dict:
+    """Release dead session/crash runtime files when the run lock is free."""
+    target.check_owner(allow_pending_restore=True)
+    if (
+        not target.run_lock.exists() and not target.endpoint.exists()
+        and not target.stop_file.exists() and not target.stop_intent_file.exists()
+    ):
+        return {"state": "absent", "reason": "absent", "removed": []}
+    with exclusive(target.run_lock, create=True):
+        return _release_dead_runtime_locked(target)
+
+
 def stop(target: Target) -> dict:
     body, endpoint = status(target)
     if body["state"] == "stopped":
+        _adopt_legacy_after_stop(target)
         return body
     if endpoint is None:
         endpoint = _read_owned_busy_endpoint(target)
     if endpoint is None:
         raise ValueError("停止対象の所有と稼働状態を確認できません")
-    try:
-        target.stop_intent_file.unlink(missing_ok=True)
-        write_new(target.stop_intent_file, json_bytes({"instance_id": endpoint["instance_id"], "intent": "manual_stop"}))
-    except OSError:
-        pass
-    try:
-        write_new(target.stop_file, json_bytes({"instance_id": endpoint["instance_id"]}))
-    except FileExistsError:
-        if read_json(target.stop_file) != {"instance_id": endpoint["instance_id"]}:
-            raise ValueError("既存の停止要求が対象と一致しません") from None
+    _request_stop(target, endpoint["instance_id"])
     settings = endpoint["settings"]
     duration = settings["runtime"]["shutdown_timeout_seconds"] + settings["tray"]["advanced"]["shutdown_reply_grace_seconds"]
     deadline = time.monotonic() + duration
     while time.monotonic() < deadline:
         stopped, current = status(target)
         if stopped["state"] == "stopped":
+            _adopt_legacy_after_stop(target)
             return stopped
         if current and current["instance_id"] != endpoint["instance_id"]:
             break
@@ -449,6 +590,12 @@ def bound_socket(port: int) -> socket.socket:
 
 
 def effective_config(target: Target) -> dict:
+    if not target.dedicated and not target.config.exists() and not target.owner_file.exists():
+        target.fresh_configuration()
+        return {
+            "state": "uninitialized", "project_root": str(target.root), "instance_id": None,
+            "revision": None, "saved": None, "effective": None, "pending_restart": None,
+        }
     raw, saved = target.load()
     current, endpoint = status(target)
     effective = endpoint["settings"] if endpoint else (saved if current["state"] == "stopped" else None)

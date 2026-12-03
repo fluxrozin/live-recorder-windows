@@ -1,0 +1,24 @@
+{% import "_ui.html" as ui %}
+<section class="panel" aria-labelledby="summary-title">
+  <div class="panel-head"><h2 id="summary-title">概要</h2>
+    <span class="actions">
+      {% if s.live_activity %}{{ ui.session_badges(s.live_activity) }}
+      {% elif s.active %}{{ ui.badge("idle", "取得状態を確認中") }}
+      {% elif s.archive.state in ("running", "incomplete", "unknown", "deleted") %}{{ ui.badge("warn", "アーカイブの状態を確認") }}
+      {% else %}{{ ui.badge("live" if s.recording_state == "valid" else "warn", s.recording_state|rec) }}{% endif %}
+      {% if s.active and not s.stopping %}<button type="button" class="btn btn-sm btn-danger" data-stop="{{ s.id }}" data-name="{{ s|who(true) }}">停止</button>{% endif %}
+    </span>
+  </div>
+  <dl class="kv">
+    <div><dt>サービス・方式</dt><dd>{{ s.platform|svc }} · {{ s.mode|mode }}{% if s.manual_stop %}（手動停止）{% endif %}{% if s.ended_unconfirmed %}（終了未確認収束）{% endif %}</dd></div>
+    <div><dt>配信タイトル</dt><dd>{{ (s.title or "")|trim or "無題" }}</dd></div>
+    <div><dt>配信の開始 / 終了</dt><dd class="num">{{ s.platform_started_at|dt("%Y/%m/%d %H:%M:%S") if s.platform_started_at else "開始未確認" }} — {% if s.platform_ended_at %}{{ s.platform_ended_at|dt("%Y/%m/%d %H:%M:%S") }}{% elif s.manual_stop %}手動停止のため不明{% else %}終了未確認{% endif %}</dd></div>
+    <div><dt>取得の開始 / 終了</dt><dd class="num">{{ s.started_at|dt("%Y/%m/%d %H:%M:%S") }} — {{ s.ended_at|dt("%Y/%m/%d %H:%M:%S") if s.ended_at else "稼働中" }}</dd></div>
+    <div><dt>コメント収集</dt><dd>{% if s.live_activity %}{{ s.live_activity.comment_state|cmt if s.live_activity.comment_state else "未確認" }}{% elif s.active %}未確認{% else %}{{ s.comment_state|cmt }}{% endif %} · <a href="/subtitles/session/{{ s.id }}"><span data-live-comments="{{ s.id }}">{{ s.comments|num }}</span> 件を見る</a>（再接続 {{ s.comment_reconnects|num }} 回）</dd></div>
+    {% set reasons = {"manual_stop": "利用者が停止", "config_disabled": "監視または自動録画を無効化", "broadcast_ended": "配信終了を確認", "ended_unconfirmed": "配信終了は未確認", "shutdown": "アプリを停止", "interrupted": "前回起動中に中断", "restricted": "サービスの制限", "failed": "録画処理に失敗", "completed": "録画処理を終了", "collection_deadline": "収集期限に到達"} %}
+    <div><dt>録画再接続 / 終了理由</dt><dd class="num">{{ s.recording_reconnects|num }} 回 · {{ reasons.get(s.end_reason, "詳細はログを確認" if s.end_reason else "—") }}</dd></div>
+    {% if s.auto_suppressed_reason == "manual_stop" %}<div><dt>同一配信の自動録画</dt><dd>手動停止により抑止中。確定後はインスタント録画で新しく開始できます。</dd></div>
+    {% elif s.auto_suppressed_reason == "ended_unconfirmed" %}<div><dt>同一配信の自動録画</dt><dd>終了を確認できないため、この配信の自動録画は止めています。続きはインスタント録画で開始できます。</dd></div>{% endif %}
+    <div><dt>セッションID</dt><dd class="num">{{ s.id }}</dd></div>
+  </dl>
+</section>

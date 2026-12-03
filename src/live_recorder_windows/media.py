@@ -8,18 +8,23 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 from ctypes import wintypes
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from .configuration import configured_path
 from .files import checked_local_path, file_identity, publish_new
-from .logs import redact_diagnostic
 
 logger = logging.getLogger("live_recorder_windows")
+
+
+class MediaInterrupted(RuntimeError):
+    """停止要求で FFmpeg 抽出を打ち切った。"""
 
 TWITCASTING_QUALITY = {
     "best": "hls_high,hls_medium,hls_low",
@@ -102,10 +107,13 @@ class MediaTools:
             paths.append(executable)
         if paths[0].parent != paths[1].parent:
             raise ValueError("FFmpegとffprobeの配置が一致しません")
-        versions = [subprocess.check_output([str(tool), "-version"], timeout=5, text=True).split()[2] for tool in paths]
-        if versions[0] != versions[1]:
-            raise ValueError("FFmpegとffprobeの版が一致しません")
-        protocols = subprocess.check_output([str(paths[0]), "-protocols"], stderr=subprocess.DEVNULL, timeout=5, text=True)
+        try:
+            versions = [subprocess.check_output([str(tool), "-version"], timeout=5, text=True).split()[2] for tool in paths]
+            if versions[0] != versions[1]:
+                raise ValueError("FFmpegとffprobeの版が一致しません")
+            protocols = subprocess.check_output([str(paths[0]), "-protocols"], stderr=subprocess.DEVNULL, timeout=5, text=True)
+        except (IndexError, subprocess.SubprocessError) as exc:
+            raise ValueError("FFmpeg／ffprobeのバージョンと機能を確認できません") from exc
         return cls(*paths, versions[0], "https" in protocols.split())
 
     def probe(self, path: Path, timeout: float) -> tuple[str, str, int | None]:
@@ -114,27 +122,69 @@ class MediaTools:
             "-show_entries", "format=format_name,duration:stream=codec_name,codec_type",
             "-of", "json", str(path),
         ], stderr=subprocess.DEVNULL, timeout=timeout))
-        codecs = [stream.get("codec_name") for stream in details.get("streams", [])
-                  if stream.get("codec_type") == "video"]
-        codec = next((value for value in codecs if value and value not in {"unknown", "none"}), None)
+        def _codec(kind: str) -> str | None:
+            for stream in details.get("streams", []):
+                if stream.get("codec_type") != kind:
+                    continue
+                value = stream.get("codec_name")
+                if value and value not in {"unknown", "none"}:
+                    return value
+            return None
+
+        codec = _codec("video")
         if not codec:
             raise ValueError("映像ストリームのコーデックを確認できません")
         file_format = details["format"]["format_name"]
         seconds = float(details["format"].get("duration", "nan"))
         return codec, file_format, round(seconds * 1000) if math.isfinite(seconds) and seconds > 0 else None
 
-    def remux(self, source: Path, destination: Path, timeout: float, log_level: str, *, trim: float = 0) -> int:
+    def remux(self, source: Path, destination: Path, timeout: float, log_level: str, *,
+              trim: float = 0, reserved_output: bool = False, stop: threading.Event | None = None) -> int:
         source = checked_local_path(source)
         destination = checked_local_path(destination)
         end = time.monotonic() + timeout
         codec, _, _ = self.probe(source, timeout)
-        parameters = ["-tag:v", "hvc1"] if codec == "hevc" else []
+        parameters = [] if codec != "hevc" else ["-tag:v", "hvc1"]
+        streams = ["-map", "0:v:0", "-map", "0:a:0?"]
         seek = ["-ss", str(trim)] if trim else []
-        subprocess.run([
-            str(self.ffmpeg), "-hide_banner", "-loglevel", log_level, "-nostdin", "-n",
-            "-protocol_whitelist", "file,pipe", *seek, "-i", str(source), "-map", "0:v:0", "-map", "0:a:0?",
-            "-c", "copy", *parameters, "-f", "mp4", str(destination),
-        ], capture_output=True, check=True, timeout=max(0.001, end - time.monotonic()))
+        if stop is not None and stop.is_set():
+            raise MediaInterrupted("停止要求により確定処理を中断しました")
+        command = [
+            str(self.ffmpeg), "-hide_banner", "-loglevel", log_level, "-nostdin", "-y" if reserved_output else "-n",
+            "-protocol_whitelist", "file,pipe", *seek, "-i", str(source), *streams,
+            "-c", "copy", *parameters, "-movflags", "+faststart", "-f", "mp4", str(destination),
+        ]
+        job = Job()
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            job.attach(proc)
+            while proc.poll() is None:
+                if stop is not None and stop.is_set():
+                    job.close()
+                    proc.wait(timeout=5)
+                    raise MediaInterrupted("停止要求により確定処理を中断しました")
+                if time.monotonic() >= end:
+                    job.close()
+                    proc.wait(timeout=5)
+                    raise subprocess.TimeoutExpired(command, timeout)
+                if stop is not None:
+                    stop.wait(0.2)
+                else:
+                    time.sleep(0.2)
+            stderr = proc.stderr.read() if proc.stderr else b""
+            if proc.returncode != 0:
+                detail = _summarize_stderr(stderr) or f"exit {proc.returncode}"
+                logger.warning("ffmpeg remux failed exit=%s detail=%s", proc.returncode, detail)
+                raise RuntimeError(f"ffmpeg確定に失敗しました ({detail})")
+        finally:
+            if proc is not None and proc.stderr is not None:
+                proc.stderr.close()
+            if job.handle:
+                job.close()
         final_codec, file_format, duration = self.probe(destination, max(0.001, end - time.monotonic()))
         if codec != final_codec or "mp4" not in file_format.split(",") or not duration:
             raise ValueError("確定候補のMP4を検証できません")
@@ -174,16 +224,124 @@ class MediaTools:
                     width, height = w, h
         return width, height, has_audio
 
-    def extract_wav(self, source: Path, destination: Path, timeout: float, log_level: str = "warning") -> Path:
+    def extract_wav(
+        self, source: Path, destination: Path, timeout: float, log_level: str = "warning", *,
+        stop: threading.Event | None = None,
+    ) -> Path:
         """確定動画から0秒基準の16kHzモノラルWAVを抽出する（音声推論入力用）。"""
         source = checked_local_path(source)
         destination = checked_local_path(destination)
-        subprocess.run([
-            str(self.ffmpeg), "-hide_banner", "-loglevel", log_level, "-nostdin", "-y",
-            "-protocol_whitelist", "file,pipe", "-i", str(source),
-            "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(destination),
-        ], capture_output=True, check=True, timeout=timeout)
+        if stop is not None and stop.is_set():
+            raise MediaInterrupted("停止要求により音声抽出を中断しました")
+        skew_ms = self._av_skew_ms(source, timeout)
+        audio_filter = speech_audio_filter(skew_ms)
+        job = Job()
+        end = time.monotonic() + timeout
+        with tempfile.TemporaryFile(dir=destination.parent) as err_fp:
+            proc = subprocess.Popen([
+                str(self.ffmpeg), "-hide_banner", "-loglevel", log_level, "-nostdin", "-y",
+                "-protocol_whitelist", "file,pipe", "-dts_delta_threshold", "86400", "-i", str(source),
+                "-map", "0:a:0", "-vn", "-af", audio_filter, "-ac", "1", "-ar", "16000",
+                "-c:a", "pcm_s16le", str(destination),
+            ], stdout=subprocess.DEVNULL, stderr=err_fp, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            try:
+                job.attach(proc)
+                while proc.poll() is None:
+                    if stop is not None and stop.is_set():
+                        job.close()
+                        proc.wait(timeout=5)
+                        raise MediaInterrupted("停止要求により音声抽出を中断しました")
+                    if time.monotonic() >= end:
+                        job.close()
+                        proc.wait(timeout=5)
+                        raise subprocess.TimeoutExpired(proc.args, timeout)
+                    if stop is not None:
+                        stop.wait(0.1)
+                    else:
+                        time.sleep(0.1)
+                if proc.returncode != 0:
+                    detail = _summarize_stderr(_stderr_tail(err_fp)) or f"ffmpeg が終了コード {proc.returncode} で失敗しました"
+                    raise RuntimeError(detail)
+            finally:
+                if job.handle:
+                    job.close()
         return destination
+
+    def _av_skew_ms(self, source: Path, timeout: float) -> int:
+        """先頭パケットPTSから音声が映像よりどれだけ遅れるか（ミリ秒、音声先行は負）。"""
+        video_packet = self._packet_start(source, "v:0", timeout)
+        audio_packet = self._packet_start(source, "a:0", timeout)
+        video_declared, audio_declared = self._declared_starts(source, timeout)
+        return av_skew_ms(
+            video_packet if video_packet is not None else video_declared,
+            audio_packet if audio_packet is not None else audio_declared,
+        )
+
+    def _packet_start(self, source: Path, selector: str, timeout: float) -> float | None:
+        payload = self._probe_json(source, [
+            "-select_streams", selector,
+            "-show_entries", "packet=pts_time",
+            "-read_intervals", "0%+#1",
+        ], timeout)
+        packets = payload.get("packets") if isinstance(payload, dict) else None
+        if not packets or not isinstance(packets[0], dict):
+            return None
+        return finite_seconds(packets[0].get("pts_time"))
+
+    def _declared_starts(self, source: Path, timeout: float) -> tuple[float | None, float | None]:
+        payload = self._probe_json(source, ["-show_entries", "stream=codec_type,start_time"], timeout)
+        video_start = audio_start = None
+        streams = payload.get("streams") if isinstance(payload, dict) else None
+        for stream in streams or []:
+            if not isinstance(stream, dict):
+                continue
+            start = finite_seconds(stream.get("start_time"))
+            if start is None:
+                continue
+            kind = stream.get("codec_type")
+            if kind == "video" and video_start is None:
+                video_start = start
+            elif kind == "audio" and audio_start is None:
+                audio_start = start
+        return video_start, audio_start
+
+    def _probe_json(self, source: Path, entries: list[str], timeout: float) -> dict:
+        try:
+            raw = subprocess.check_output([
+                str(self.ffprobe), "-v", "error", "-protocol_whitelist", "file,pipe",
+                *entries, "-of", "json", str(source),
+            ], stderr=subprocess.DEVNULL, timeout=max(0.2, min(timeout, 8)))
+            payload = json.loads(raw)
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
+            return {}
+        return payload if isinstance(payload, dict) else {}
+
+
+def speech_audio_filter(skew_ms: int) -> str:
+    """16kHzへ揃える。モノラル化は -ac 1 の1回に任せ、等パワー変換による約3dB増とクリップを避ける。"""
+    resample = "aresample=async=1:osr=16000"
+    if skew_ms > 20:
+        return f"adelay={skew_ms}:all=1,{resample}"
+    if skew_ms < -20:
+        return f"atrim=start={(-skew_ms) / 1000:.3f},asetpts=PTS-STARTPTS,{resample}"
+    return resample
+
+
+def finite_seconds(raw: object) -> float | None:
+    if raw in (None, "N/A"):
+        return None
+    try:
+        value = float(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def av_skew_ms(video_start: float | None, audio_start: float | None) -> int:
+    """音声が映像より遅れるミリ秒。どちらかが無ければ補正しない。先行は負。"""
+    if video_start is None or audio_start is None:
+        return 0
+    return int(round((audio_start - video_start) * 1000))
 
 
 def child_environment() -> dict[str, str]:
@@ -191,22 +349,61 @@ def child_environment() -> dict[str, str]:
     return {key: value for key, value in os.environ.items() if key.upper() in allowed}
 
 
+_STDERR_MARKERS = (
+    ("no allowed streamlink quality", "streamlink_quality_unavailable"),
+    ("no plugin can handle", "streamlink_plugin_unavailable"),
+    ("certificate verify failed", "tls_certificate_error"),
+    ("timed out", "streamlink_timeout"),
+    ("unable to open url", "streamlink_open_failed"),
+)
+_SECRET_WORD_RE = re.compile(
+    r"(?i)[\w.+/=-]{0,80}(?:secret|token|password|cookie|authorization|api[_-]?key)[\w.+/=-]*",
+)
+
+
+def _stderr_tail(handle, limit: int = 16384) -> bytes:
+    """子プロセス出力の末尾だけ読む。先頭に出る接続ログより、最後の失敗文を残す。"""
+    handle.seek(0, os.SEEK_END)
+    size = handle.tell()
+    handle.seek(max(0, size - limit))
+    return handle.read(limit)
+
+
 def _summarize_stderr(raw: bytes) -> str:
-    text = redact_diagnostic(raw.decode("utf-8", errors="replace"))
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if not lines:
-        return ""
-    plugin_lines = [line for line in lines if line.startswith("[") and "]" in line]
-    last = lines[-1]
-    if plugin_lines and plugin_lines[-1] != last:
-        return f"{plugin_lines[-1]} | {last}"[:300]
-    return last[:300]
+    # 生のURLと認証情報は残さない。判別できる失敗文は、伏せたうえで残す。
+    from .logs import redact_diagnostic
+
+    text = raw.decode("utf-8", errors="replace")
+    lowered = text.lower()
+    prefix = ""
+    statuses = re.findall(r"\b([45]\d\d)\s+((?:Client|Server) Error)\b", text, flags=re.IGNORECASE)
+    if statuses:
+        code, kind = statuses[-1]
+        prefix = f"{code} {kind.title()}"
+    else:
+        for marker, summary in _STDERR_MARKERS:
+            if marker in lowered:
+                prefix = summary
+                break
+    masked = _SECRET_WORD_RE.sub("[REDACTED]", redact_diagnostic(text))
+    lines = [line.strip() for line in masked.splitlines() if line.strip()]
+    detail = lines[-1][:240] if lines else ""
+    if not prefix:
+        return detail or ("unclassified_streamlink_stderr" if text.strip() else "")
+    if not detail:
+        return prefix
+    for marker, summary in _STDERR_MARKERS:
+        if summary == prefix and detail.casefold().strip(" .:") == marker:
+            return prefix
+    if prefix.casefold() in detail.casefold() and len(detail) <= len(prefix) + 24:
+        return prefix
+    return f"{prefix}: {detail}"[:240]
 
 
 def capture_stream(
     url: str, quality: str, target: Path, settings: dict, end: float, stop,
     movie_id: str | None, check_capacity, *, platform: str | None = None,
-    diagnostics_out: dict | None = None,
+    diagnostics_out: dict | None = None, tiktok_identity: tuple[str | None, str | None] | None = None, on_raw_ready=None,
 ) -> float | None:
     startup = settings["startup_timeout_seconds"]
     stall = settings["stall_timeout_seconds"]
@@ -215,8 +412,9 @@ def capture_stream(
     if platform == "tiktok":
         is_external = True
         trampoline += ("from live_recorder_windows.streamlink_child import copy_tiktok; "
-                       "copy_tiktok(sys.argv[1], sys.argv[2], int(sys.argv[3]))")
-        args = [url, quality, str(stall)]
+                       "copy_tiktok(sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5])")
+        stream_id, room_id = tiktok_identity or (None, None)
+        args = [url, quality, str(stall), stream_id or "", room_id or ""]
     elif movie_id:
         is_external = True
         trampoline += ("from live_recorder_windows.streamlink_child import copy_twitcasting; "
@@ -233,6 +431,12 @@ def capture_stream(
     job = Job()
     try:
         with target.open("xb", buffering=0) as output, tempfile.TemporaryFile(dir=target.parent) as diagnostics:
+            info = os.fstat(output.fileno())
+            raw_identity = (info.st_dev, info.st_ino)
+            if diagnostics_out is not None:
+                diagnostics_out["raw_identity"] = raw_identity
+            if on_raw_ready is not None:
+                on_raw_ready(raw_identity)
             process = subprocess.Popen(
                 [sys.executable, "-I", "-c", trampoline, *args], stdin=subprocess.PIPE,
                 stdout=output, stderr=diagnostics,
@@ -240,6 +444,7 @@ def capture_stream(
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
             first = None
+            last_write = None
             previous_size = 0
             last_progress = time.monotonic()
             return_code = None
@@ -247,25 +452,34 @@ def capture_stream(
             try:
                 job.attach(process)
                 if stop.is_set() or time.monotonic() >= end:
-                    return None
+                    return None, None
                 process.stdin.write(b"1")
                 process.stdin.close()
                 while True:
                     now = time.monotonic()
                     size = os.fstat(output.fileno()).st_size
                     if size > previous_size:
-                        first = first or time.time()
+                        written_at = time.time()
+                        first = first or written_at
+                        last_write = written_at
                         previous_size, last_progress = size, now
                         check_capacity(size)
                     return_code = process.poll()
                     if return_code and first is None and not is_external:
-                        diagnostics.seek(0)
-                        raise RuntimeError(diagnostics.read(4096).decode("utf-8", errors="replace"))
+                        summary = _summarize_stderr(_stderr_tail(diagnostics))
+                        raise RuntimeError(f"Streamlink failed (exit {return_code}, {summary or 'no_stderr'})")
                     if return_code is not None or stop.is_set() or now >= end:
-                        return first
+                        if return_code is not None:
+                            size = os.fstat(output.fileno()).st_size
+                            if size > previous_size:
+                                written_at = time.time()
+                                first = first or written_at
+                                last_write = written_at
+                                previous_size = size
+                        return first, last_write
                     if now - last_progress >= (startup if first is None else stall):
                         timed_out = "startup_timeout" if first is None else "stall_timeout"
-                        return first
+                        return first, last_write
                     stop.wait(min(0.10, max(0, end - now)))
             finally:
                 try:
@@ -276,8 +490,7 @@ def capture_stream(
                     process.wait(timeout=5)
                 if return_code is None:
                     return_code = process.poll()
-                diagnostics.seek(0)
-                stderr_summary = _summarize_stderr(diagnostics.read(8192))
+                stderr_summary = _summarize_stderr(_stderr_tail(diagnostics))
                 if diagnostics_out is not None:
                     diagnostics_out.update({
                         "return_code": return_code,
@@ -297,11 +510,52 @@ def capture_stream(
             job.api.CloseHandle(job.handle)
 
 
-def media_filename(platform: str, account: str, stamp: str, title: str, *, segment_no: int = 1) -> str:
+def media_write_delta_ms(started_at: str | None, last_write_at: str | None, duration_ms: int | None) -> int | None:
+    """最初の媒体時刻から最後の書込までの壁時計と、確定媒体長との差（ミリ秒）。
+
+    正の値は媒体の方が短い。確定処理の待ちは含まない。コメント時刻の補正には使わない。
+    """
+    if not started_at or not last_write_at or not duration_ms or duration_ms <= 0:
+        return None
+    try:
+        span_ms = round((datetime.fromisoformat(last_write_at) - datetime.fromisoformat(started_at)).total_seconds() * 1000)
+    except ValueError:
+        return None
+    return span_ms - int(duration_ms)
+
+
+def format_write_delta(delta_ms: int | None) -> str | None:
+    if delta_ms is None:
+        return None
+    if delta_ms == 0:
+        return "媒体と書込期間の長さは一致"
+    magnitude = abs(delta_ms)
+    amount = f"{magnitude / 1000:.1f}秒" if magnitude >= 1000 else f"{magnitude}ミリ秒"
+    relation = "短い" if delta_ms > 0 else "長い"
+    return f"媒体は書込期間より{amount}{relation}"
+
+
+def segment_label(segment_no: int) -> str:
+    """ファイル名末尾の区間番号。最低3桁で、1000以上も切らない。"""
+    return f"seg{segment_no:03d}"
+
+
+def media_filename(
+    platform: str, account: str, stamp: str, title: str, *, segment_no: int = 1, folder: Path | None = None,
+) -> str:
     normalized = unicodedata.normalize("NFC", title or "")
     safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", normalized).strip(" .")
-    safe = safe[:70].rstrip(" .") or "untitled"
-    return f"{platform}_{account}_{stamp}_{safe}_s{segment_no:03d}.mp4"
+    prefix = f"{account}_{stamp}_{platform}_"
+    tail = f"_{segment_label(segment_no)}"
+    limit = 70
+    if folder is not None:
+        # 最長の字幕名（_comment.srt）と衝突回避の接尾辞が MAX_PATH の手前に収まる長さ。
+        room = 240 - len(str(folder)) - 1 - len(prefix) - len(tail) - len("_comment.srt")
+        if room < 8:
+            raise ValueError("保存先のパスが長すぎてファイル名を作れません")
+        limit = min(70, room)
+    safe = safe[:limit].rstrip(" .") or "無題"
+    return f"{prefix}{safe}{tail}.mp4"
 
 
 def publish_media(candidate: Path, final: Path, identity: tuple[int, int]) -> None:

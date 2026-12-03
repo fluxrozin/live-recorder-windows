@@ -1,9 +1,16 @@
 {% import "_ui.html" as ui %}
-<section class="panel panel-flush" aria-labelledby="sessions-title">
+<section class="panel panel-grouped" aria-labelledby="sessions-title">
   <div class="panel-head">
     <h2 id="sessions-title">稼働中セッション（{{ rows|length }}件）</h2>
-    <a class="btn btn-sm" href="/recordings">録画履歴</a>
   </div>
+  {% if suppressed_live %}
+  <div class="notice notice-flush" role="status">
+    <strong>自動録画を止めています</strong>
+    <ul class="sub fail-list">
+      {% for item in suppressed_live %}<li>{{ item.platform|svc }}（{{ item.account }}）：{{ item.message }}</li>{% endfor %}
+    </ul>
+  </div>
+  {% endif %}
   {% if failures %}
   <div class="notice notice-flush" role="status">
     <strong>直近の開始失敗</strong>
@@ -13,25 +20,35 @@
   </div>
   {% endif %}
   {% if rows %}
-  <div class="table-wrap" tabindex="0" role="region" aria-label="表（横にスクロールできます）">
-    <table class="table">
-      <caption class="sr-only">稼働中の録画セッション</caption>
-      <thead><tr><th scope="col">配信者・方式</th><th scope="col">状態</th><th scope="col" class="right">録画時間</th><th scope="col" class="right">サイズ</th><th scope="col" class="right">コメント</th><th scope="col"><span class="sr-only">操作</span></th></tr></thead>
-      <tbody>
-        {% for r in rows %}
-        <tr data-session="{{ r.id }}">
-          <td><div class="person">{{ ui.avatar(r.account) }}<div><a href="/recordings/{{ r.id }}">{{ r.account }}</a><div class="sub">{{ r.platform|svc }} · {{ r.mode|mode }}</div></div></div></td>
-          <td>{{ ui.session_badges(r) }}</td>
-          <td class="right num nowrap">{% if r.stopping %}{{ r.elapsed|hms }}{% else %}<span data-elapsed-from="{{ r.started|iso }}">{{ r.elapsed|hms }}</span>{% endif %}</td>
-          <td class="right num nowrap">{{ r.size_bytes|size }}</td>
-          <td class="right num nowrap">{{ r.comments|num }}</td>
-          <td class="right">{% if r.stopping %}<span class="muted">停止処理中</span>{% else %}<button type="button" class="btn btn-sm btn-danger" data-stop="{{ r.id }}" data-name="{{ r.account }}" aria-label="{{ r.account }}の録画を停止">{{ ui.icon("stop") }}停止</button>{% endif %}</td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
-  </div>
+  <ul class="rich-rows" role="list" aria-label="稼働中の録画セッション">
+    {% for r in rows %}
+    <li class="rich-row" data-session="{{ r.id }}">
+      <div class="rich-main">
+        {# UI§8.1.1：ダッシュボードの稼働中セッションには頭文字アバターを置かない #}
+        {% set name = r|who(true) %}
+        <div>
+          {% if r.registered %}<a class="rich-name" href="/recordings/{{ r.id }}">{{ name }}</a>{% else %}<strong class="rich-name">{{ name }}</strong>{% endif %}
+          <div class="sub">{{ r.platform|svc }} · {{ r.mode|mode }} · 取得開始 <span class="num">{{ r.started|dt }}</span></div>
+          {% if r.title %}<div class="sub">{{ r.title }}</div>{% endif %}
+          <span class="badges">{% if r.broadcast_ended %}{{ ui.badge("idle", "配信終了") }}{% elif r.broadcast_id %}{{ ui.badge("live", "配信を検知") }}{% endif %}{{ ui.session_badges(r) }}</span>
+        </div>
+      </div>
+      <div class="trio">
+        <span><b>{% if r.recording %}<span data-elapsed-from="{{ r.started|iso }}">{{ r.elapsed|hms }}</span>{% else %}—{% endif %}</b><small>取得経過</small></span>
+        <span><b data-live-size="{{ r.id }}">{{ r.size_bytes|size }}</b><small>サイズ</small></span>
+        <span><b><span data-live-comments="{{ r.id }}">{{ r.comments|num }}</span></b><small>コメント</small></span>
+      </div>
+      <div class="row-end">{% if r.stopping %}<span class="muted">停止処理中</span>{% else %}<button type="button" class="btn btn-sm btn-danger" data-stop="{{ r.id }}" data-name="{{ name }}" aria-label="{{ name }}の録画を停止">{{ ui.icon("stop") }}停止</button>{% endif %}<span class="field-error" data-action-notice="stop:{{ r.id }}" role="status" hidden></span></div>
+    </li>
+    {% endfor %}
+  </ul>
   {% else %}
-  <div class="empty"><h2>稼働中のセッションはありません</h2><p>「インスタント録画」から配信URLを指定すると、録画とコメント収集を開始できます。</p></div>
+  <div class="empty"><h2>稼働中のセッションはありません</h2>
+    {% if not kpi.registered %}<p>監視する配信者は<a href="/streamers">配信者一覧</a>から登録できます。</p>{% endif %}
+    {% if not system.media_ready %}<p><a href="/settings#cat-0">録画・保存の設定</a>で録画先を確認してください。</p>
+    {% elif not system.twitcasting %}<p>ツイキャスを利用する場合は<a href="/settings#credentials">認証情報を登録</a>してください。音声認識のモデルは<a href="/settings#cat-1">音声字幕の設定</a>で確認できます。</p>
+    {% elif not (system.models|selectattr('state', 'equalto', 'ready')|list) %}<p>音声字幕に使うモデルは<a href="/settings#cat-1">音声字幕の設定</a>で確認できます。</p>
+    {% else %}<p>「インスタント録画」から配信URLを指定して開始できます。</p>{% endif %}
+  </div>
   {% endif %}
 </section>

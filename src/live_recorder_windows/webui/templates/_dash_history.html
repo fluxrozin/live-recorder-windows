@@ -1,24 +1,21 @@
 {% import "_ui.html" as ui %}
-<section class="panel panel-flush" aria-labelledby="history-title">
+<section class="panel panel-grouped" aria-labelledby="history-title">
   <div class="panel-head"><h2 id="history-title">直近の録画履歴</h2><a class="btn btn-sm" href="/recordings">一覧へ</a></div>
   {% if history %}
-  <div class="table-wrap" tabindex="0" role="region" aria-label="表（横にスクロールできます）">
-    <table class="table">
-      <caption class="sr-only">直近の録画セッション</caption>
-      <thead><tr><th scope="col">配信者</th><th scope="col">日時</th><th scope="col" class="right">録画時間</th><th scope="col" class="right">サイズ</th><th scope="col">結果</th></tr></thead>
-      <tbody>
-        {% for h in history %}
-        <tr data-session="{{ h.id }}">
-          <td><a href="/recordings/{{ h.id }}">{{ h.account }}</a><div class="sub">{{ h.platform|svc }} · {{ h.mode|mode }}</div></td>
-          <td class="num nowrap">{{ h.started_at|dt }}</td>
-          <td class="right num nowrap">{{ h.duration_ms|hms(ms=True) }}</td>
-          <td class="right num nowrap">{{ h.size_bytes|size }}</td>
-          <td>{{ ui.history_badges(h) }}</td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
-  </div>
+  <ul class="rich-rows" role="list" aria-label="直近の録画セッション">
+    {% for h in history %}
+    <li class="hist-row" data-session="{{ h.id }}">
+      {% set name = h|who(true) %}
+      <div class="person">{{ ui.avatar(h|who, h.platform ~ ":" ~ h.account) }}<div>
+        <a href="/recordings/{{ h.id }}">{{ name }}</a>
+        <div class="sub"><span class="num">{{ h.started_at|dt("%Y/%m/%d %H:%M:%S") }}</span> · {{ h.platform|svc }} · {{ h.mode|mode }}</div>
+      </div></div>
+      <span class="num" aria-label="録画時間 {{ h.duration_ms|hms(ms=True) }}">{{ h.duration_ms|hms(ms=True) }}</span>
+      <span class="num" aria-label="サイズ {{ h.size_bytes|size }}">{{ h.size_bytes|size }}</span>
+      {{ ui.history_badges(h) }}
+    </li>
+    {% endfor %}
+  </ul>
   {% else %}
   <div class="empty"><h2>録画履歴はまだありません</h2><p>確定した録画がここに表示されます。</p></div>
   {% endif %}

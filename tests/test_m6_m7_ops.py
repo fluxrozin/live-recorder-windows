@@ -1,8 +1,10 @@
-"""M6・M7 運用保全・診断・アイコン・99キー・Qt実ビルド疎通の代表統合検証。"""
+"""M6・M7 運用保全・診断・アイコン・98キー・Qt実ビルド疎通の代表統合検証。"""
 
 from __future__ import annotations
 
 import json
+import os
+import socket
 import subprocess
 import sys
 import time
@@ -12,16 +14,19 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from live_recorder_windows.capture import Broadcast, ensure_broadcast
 from live_recorder_windows.configuration import read_toml, validate
 from live_recorder_windows.database import broadcasts, comments, open_database, segments, sessions
 from live_recorder_windows.files import file_identity
 from live_recorder_windows.maintenance import (
+    backup_database,
     diagnose,
     execute_stopped_restore,
     inspect_restore_candidate,
     list_deleted_archive_ids,
 )
 from live_recorder_windows.media import MediaTools
+from live_recorder_windows.retry_budget import get_budget, reserve_attempt, suppress_broadcast_auto
 from live_recorder_windows.runtime import Target, json_bytes, prepare_dedicated, write_new
 from live_recorder_windows.server import Service
 
@@ -47,19 +52,21 @@ def _make_sample_mp4(path: Path) -> None:
     ], check=True, timeout=30)
 
 
-def test_distribution_config_99_keys_and_safe_defaults():
+def test_distribution_config_98_keys_and_safe_defaults():
     _, dist = read_toml(Path("config.toml"))
     validate(dist, dist)
     flat = _flatten(dist)
-    assert len(flat) == 103, f"expected 103 keys, got {len(flat)}"
-    assert dist["paths"]["existing_roots_confirmed"] is False
+    assert len(flat) == 98, f"expected 98 keys, got {len(flat)}"
+    assert "max_recording_gib" not in dist["storage"]
+    assert "existing_recording_roots" not in dist["paths"]
+    assert "existing_roots_confirmed" not in dist["paths"]
     assert dist["storage"]["auto_delete_enabled"] is False
     assert dist["monitoring"]["tiktok_monitor_rate"] == 5
     assert dist["monitoring"]["tiktok_min_gap_seconds"] == 3.0
-    assert dist["monitoring"]["tiktok_per_streamer_interval_seconds"] == 30
-    assert dist["monitoring"]["twitcasting_monitor_rate"] == 10
+    assert dist["monitoring"]["tiktok_per_streamer_interval_seconds"] == 8
+    assert dist["monitoring"]["twitcasting_monitor_rate"] == 45
     assert dist["monitoring"]["twitcasting_min_gap_seconds"] == 1.0
-    assert dist["monitoring"]["twitcasting_per_streamer_interval_seconds"] == 15
+    assert dist["monitoring"]["twitcasting_per_streamer_interval_seconds"] == 3
 
 
 def test_icon_assets_complete_and_verified():
@@ -103,6 +110,9 @@ def test_archive_delete_reconcile_backup_restore_and_diagnose(tmp_path):
                 received_at=(now + timedelta(seconds=1)).isoformat(), author="運用確認", author_name="運用確認",
                 body="削除と復元のテスト", saved_at=now.isoformat(),
             ))
+            # 旧TOML時代のRoom ID代用行を含むバックアップを作る。
+            conn.execute(broadcasts.insert().values(id=42, platform="tiktok", account="fixture_user",
+                                                    external_id="test-room", room_id="test-room", title="live"))
         service.subtitles.transcribe_fn = lambda *a: ("completed", [{"start_ms": 200, "end_ms": 1500, "text": "音声テスト"}], "")
         service.subtitles.regenerate_comment_srt(sid)
         service.subtitles.run_speech_for_segment(sid)
@@ -119,21 +129,25 @@ def test_archive_delete_reconcile_backup_restore_and_diagnose(tmp_path):
                 break
             time.sleep(0.05)
         assert latest["state"] == "completed" and latest["checked"] == 4 and latest["ok"] == 4 and latest["anomaly_total"] == 0
+        cancellation = client.post(f"/api/v1/storage/reconcile/cancel?run_id={latest['run_id']}", headers=headers).json()
+        assert cancellation["cancelling"] is False and cancellation["result"]["state"] == "completed"
 
-        # 2) Online Backup BEFORE delete (non-overwrite verified)
+        # 2) Consistent copy before delete. The product UI does not expose backup or restore.
         backup_file = tmp_path / "pre-delete-backup.sqlite3"
-        b_res = client.post("/api/v1/maintenance/backup", json={"destination": str(backup_file)}, headers=headers)
-        assert b_res.status_code == 200 and backup_file.is_file()
-        assert client.post("/api/v1/maintenance/backup", json={"destination": str(backup_file)}, headers=headers).status_code == 409
-
-        # 3) Inspect & stage restore request
-        insp = client.post("/api/v1/maintenance/restore/inspect", json={"candidate_path": str(backup_file)}, headers=headers)
-        assert insp.status_code == 200 and insp.json()["valid"] is True and insp.json()["sessions"] == 1
-        assert client.post("/api/v1/maintenance/restore/stage", json={"candidate_path": str(backup_file)}, headers=headers).status_code == 200
+        backup_database(db_path, backup_file)
+        assert backup_file.is_file()
+        with pytest.raises(FileExistsError):
+            backup_database(db_path, backup_file)
+        insp = inspect_restore_candidate(backup_file)
+        assert insp["valid"] is True and insp["sessions"] == 1
+        assert client.post("/api/v1/maintenance/backup", json={"destination": str(tmp_path / "nope.sqlite3")}, headers=headers).status_code == 405
 
         # 4) Delete archive -> removes all 4 managed files + DB rows + records in preservation store
         del_res = client.delete(f"/api/v1/sessions/{sid}", headers=headers)
         assert del_res.status_code == 200 and del_res.json()["removed_files"] == 4
+        deleted_fragment = client.get(f"/partials/recordings/{sid}")
+        assert deleted_fragment.status_code == 200 and 'id="archive-result"' in deleted_fragment.text
+        assert "data-regen-" not in deleted_fragment.text
         assert not mp4.exists()
         assert sid in list_deleted_archive_ids(target.control)
 
@@ -144,10 +158,32 @@ def test_archive_delete_reconcile_backup_restore_and_diagnose(tmp_path):
     finally:
         engine.dispose()
 
+    engine = open_database(db_path, 5000)
+    try:
+        with engine.begin() as conn:
+            proved = Broadcast("tiktok", "fixture_user", "test-stream", "live", room_id="test-room", id_kind="stream")
+            assert ensure_broadcast(conn, proved).id == 42
+            conn.execute(broadcasts.update().where(broadcasts.c.id == 42).values(id=84))
+        suppress_broadcast_auto(engine, 84)
+        assert reserve_attempt(engine, owner_key="auto:84:recording", job_kind="recording", max_attempts=1)[0]
+        assert reserve_attempt(engine, owner_key="auto:84:recording", job_kind="recording", max_attempts=1)[0]
+    finally:
+        engine.dispose()
+
     # 6) Stopped DB restore: restores pre-delete backup, purges deleted archive (no revival!)
     restored = execute_stopped_restore(target, backup_file)
     assert restored["state"] == "restored" and restored["purged_deleted_archives"] == 1
+    assert restored["preserved_suppressions"] == restored["preserved_budgets"] == 1
     assert not (target.control / "restore-pending.json").exists()
+    engine = open_database(db_path, 5000)
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(broadcasts.select().where(broadcasts.c.id == 42)).one()
+            assert row.external_id == "stream:test-stream" and row.auto_suppressed_reason == "manual_stop"
+        assert get_budget(engine, "auto:42:recording")["consumed"] == 1
+        assert get_budget(engine, "auto:84:recording") is None
+    finally:
+        engine.dispose()
 
     # 7) Corrupt candidate is rejected without touching live DB
     bad_file = tmp_path / "corrupt.sqlite3"
@@ -163,14 +199,21 @@ def test_archive_delete_reconcile_backup_restore_and_diagnose(tmp_path):
     assert bad_code == 3 and bad_diag["status"] == "target_mismatch"
 
 
-def test_qt_tray_executable_self_test():
-    exe = Path("windows/client/build/run/LiveRecorder.exe")
-    if not exe.is_file():
-        pytest.skip("LiveRecorder.exe not built yet")
+@pytest.mark.serial
+def test_qt_tray_executable_self_test(tmp_path):
+    exe = Path(os.environ.get("LIVE_RECORDER_TEST_QT_EXE", "windows/client/build/run/LiveRecorder.exe"))
+    cli = Path(sys.executable).with_name("live-recorder.exe")
+    if not exe.is_file() or not cli.is_file():
+        pytest.skip("Built LiveRecorder.exe or live-recorder.exe not found")
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    root = tmp_path.resolve() / "qt_self_test"
+    prepare_dedicated(Path.cwd(), root, port)
     res = subprocess.run(
-        [str(exe.resolve()), "--project-root", str(Path.cwd().resolve()), "--self-test"],
+        [str(exe.resolve()), "--project-root", str(root), "--cli", str(cli), "--self-test"],
         capture_output=True, text=True, timeout=20,
     )
     assert res.returncode == 0, f"stdout={res.stdout} stderr={res.stderr}"
     payload = json.loads(res.stdout.strip().splitlines()[-1])
-    assert payload["self_test"] is True and payload["icons_loaded"] is True
+    assert payload["self_test"] is True and payload["icons_loaded"] is True and payload["backend_state"] == "stopped"

@@ -1,0 +1,7 @@
+{% with capacity_id="cap-title", warn_href="/settings#cat-0", warn_label="保存条件" %}
+{% include "_capacity_panel.html" %}
+{% endwith %}
+<section class="panel" aria-labelledby="auth-title">
+  <div class="panel-head"><h2 id="auth-title">認証情報</h2></div>
+  <dl class="kv">{% for s in secrets %}<div><dt>{% if s.ref == "hf_token_env" %}Hugging Face トークン{% else %}{{ s.label }}{% endif %}</dt><dd>{{ {"unset": "未設定", "stored": "設定済み", "environment": "環境変数で設定済み"}[s.state] }}</dd></div>{% endfor %}</dl>
+</section>

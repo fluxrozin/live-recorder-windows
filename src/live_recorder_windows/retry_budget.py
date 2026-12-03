@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import sqlalchemy as sa
 
 from .database import broadcasts, collection_gaps, retry_budgets
+from .logs import stored_reason
 
 
 def budget_owner_key(mode: str, broadcast_id: int, session_id: str, job_kind: str) -> str:
@@ -27,6 +29,7 @@ def reserve_attempt(
     now_iso = current.isoformat()
     attempt_id = uuid4().hex
     with engine.begin() as connection:
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
         row = connection.execute(
             sa.select(retry_budgets).where(retry_budgets.c.owner_key == owner_key)
         ).first()
@@ -80,13 +83,13 @@ def get_budget(engine, owner_key: str) -> dict | None:
 
 
 def is_auto_recording_blocked(
-    engine, broadcast_id: int, *, now: datetime | None = None,
+    engine, broadcast_id: int, *, now: datetime | None = None, connection=None,
 ) -> tuple[bool, str | None]:
     """同一外部配信の自動録画が再試行予算枯渇またはバックオフ待機中かを判定する。"""
     owner_key = f"auto:{broadcast_id}:recording"
     current = now or datetime.now(UTC)
-    with engine.connect() as connection:
-        row = connection.execute(
+    with (engine.connect() if connection is None else nullcontext(connection)) as db:
+        row = db.execute(
             sa.select(retry_budgets).where(retry_budgets.c.owner_key == owner_key)
         ).first()
     if row is None:
@@ -103,13 +106,24 @@ def is_auto_recording_blocked(
     return False, None
 
 
-def suppress_broadcast_auto(engine, broadcast_id: int, reason: str = "manual_stop") -> None:
-    """外部配信単位の自動録画抑止を永続化する（設定変更・再起動後も維持）。"""
+def suppress_broadcast_auto(engine, broadcast_id: int, reason: str = "manual_stop", connection=None) -> None:
+    """外部配信単位の自動録画抑止を永続化する（設定変更・再起動後も維持）。
+
+    呼び出し中の書込取引があればそれを使う。ファイルSQLiteで内側に別の begin() を開くと自己デッドロックする。
+    """
     now = datetime.now(UTC).isoformat()
-    with engine.begin() as connection:
-        connection.execute(broadcasts.update().where(broadcasts.c.id == broadcast_id).values(
-            auto_suppressed_at=now, auto_suppressed_reason=reason,
+    statement = broadcasts.update().where(broadcasts.c.id == broadcast_id).values(
+        auto_suppressed_at=now, auto_suppressed_reason=reason,
+    )
+    if reason != "manual_stop":
+        statement = statement.where(sa.or_(
+            broadcasts.c.auto_suppressed_reason.is_(None), broadcasts.c.auto_suppressed_reason != "manual_stop",
         ))
+    if connection is not None:
+        connection.execute(statement)
+        return
+    with engine.begin() as owned:
+        owned.execute(statement)
 
 
 def is_broadcast_auto_suppressed(engine, broadcast_id: int) -> tuple[bool, str | None]:
@@ -132,7 +146,7 @@ def record_gap(
     with engine.begin() as connection:
         connection.execute(collection_gaps.insert().values(
             session_id=session_id, job_kind=job_kind, gap_kind=gap_kind,
-            started_at=started_at, ended_at=ended_at, reason=reason[:200], created_at=now,
+            started_at=started_at, ended_at=ended_at, reason=stored_reason(reason), created_at=now,
         ))
 
 

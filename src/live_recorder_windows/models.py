@@ -40,7 +40,7 @@ def _default_hf_download(repo_id: str, staging_dir: Path, token: str | None) -> 
 class ModelManager:
     def __init__(
         self, data_dir: Path, settings: dict, secrets, events, *,
-        allow_download: bool = False, download_fn=None,
+        allow_download: bool = False, download_fn=None, on_ready=None,
     ):
         self.models_dir = checked_local_path(data_dir / "models")
         self.settings = settings
@@ -48,6 +48,7 @@ class ModelManager:
         self.events = events
         self.allow_download = allow_download
         self.download_fn = download_fn or _default_hf_download
+        self.on_ready = on_ready
         self.lock = threading.Lock()
         self._jobs: dict[str, dict] = {}
         self._threads: dict[str, threading.Thread] = {}
@@ -156,6 +157,8 @@ class ModelManager:
                     "revision": revision,
                     "updated_at": completed_at,
                 }
+            if self.on_ready is not None:
+                self.on_ready(name)
         except Exception as exc:
             shutil.rmtree(staging, ignore_errors=True)
             with self.lock:

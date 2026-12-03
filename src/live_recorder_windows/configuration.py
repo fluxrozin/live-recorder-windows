@@ -1,6 +1,7 @@
 import math
 import os
 import tomllib
+from collections.abc import MutableMapping
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -24,7 +25,6 @@ RANGES = {
     "recording.max_concurrent_recordings": (1, 20),
     "recording.reconnect_max_attempts": (0, 30),
     "storage.min_free_gib": (0, 1_000_000),
-    "storage.max_recording_gib": (0, 1_000_000),
     "storage.archive_retention_days": (0, 36_500),
     "comments.twitcasting.twitcasting_comment_poll_seconds": (5, 120),
     "comments.twitcasting.page_size": (1, 50),
@@ -126,13 +126,15 @@ def validate(values: dict, defaults: dict) -> None:
         raise ValueError("固定の設定版・秘密参照名が一致しません")
     paths = values["paths"]
     for key in ("data_dir", "state_dir", "recording_root"):
-        configured_path(paths[key])
+        try:
+            configured_path(paths[key])
+        except ValueError as exc:
+            raise ValueError(f"paths.{key}: {exc}") from exc
     if paths["ffmpeg_bin"]:
-        configured_path(paths["ffmpeg_bin"])
-    for path in paths["existing_recording_roots"]:
-        if type(path) is not str:
-            raise ValueError("paths.existing_recording_roots: expected paths")
-        configured_path(path)
+        try:
+            configured_path(paths["ffmpeg_bin"])
+        except ValueError as exc:
+            raise ValueError(f"paths.ffmpeg_bin: {exc}") from exc
     delays = values["tray"]["restart_delays_seconds"]
     if len(delays) > 30 or any(type(delay) is not int or not 1 <= delay <= 3600 for delay in delays):
         raise ValueError("tray.restart_delays_seconds: invalid bounded retry delays")
@@ -170,18 +172,31 @@ OPTIONAL_ADVANCED_KEYS = frozenset({
 })
 
 
-def apply_optional_defaults(values: dict, defaults: dict) -> None:
-    """既存運用 config.toml との後方互換: 新設の高度設定キーが未記載なら配布初期値を補完する。"""
+def normalize_operating_config(values: MutableMapping, defaults: dict) -> None:
+    """既存運用TOMLの互換処理。配布TOMLや他の不明なキーには適用しない。"""
     for full_key in OPTIONAL_ADVANCED_KEYS:
         section, leaf = full_key.split(".", 1)
         sec_obj = values.get(section)
-        if sec_obj is not None and hasattr(sec_obj, "__contains__") and leaf not in sec_obj and leaf in defaults.get(section, {}):
+        if isinstance(sec_obj, MutableMapping) and leaf not in sec_obj and leaf in defaults.get(section, {}):
             sec_obj[leaf] = defaults[section][leaf]
+    web = values.get("web")
+    if isinstance(web, MutableMapping):
+        for key in ("refresh_fast_ms", "refresh_normal_ms"):
+            if key not in defaults["web"]:
+                web.pop(key, None)
+    paths = values.get("paths")
+    if isinstance(paths, MutableMapping):
+        for key in ("existing_recording_roots", "existing_roots_confirmed"):
+            if key not in defaults.get("paths", {}):
+                paths.pop(key, None)
+    storage = values.get("storage")
+    if isinstance(storage, MutableMapping) and "max_recording_gib" not in defaults.get("storage", {}):
+        storage.pop("max_recording_gib", None)
 
 
 def load_configuration(distribution: Path, operating: Path) -> tuple[bytes, dict]:
     _, defaults = read_toml(checked_local_path(distribution))
     raw, values = read_toml(checked_local_path(operating))
-    apply_optional_defaults(values, defaults)
+    normalize_operating_config(values, defaults)
     validate(values, defaults)
     return raw, values

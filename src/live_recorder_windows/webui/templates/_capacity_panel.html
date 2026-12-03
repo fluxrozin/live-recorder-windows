@@ -1,0 +1,36 @@
+<section class="panel" aria-labelledby="{{ capacity_id }}">
+  <div class="panel-head"><h2 id="{{ capacity_id }}">保存容量</h2></div>
+  <div class="meter-row"><span>保存容量 <span class="num">{{ capacity.managed|size }} / 空き {{ capacity.free|size }}</span></span><span class="num">{% if capacity.percent is not none %}{{ capacity.percent }}%{% endif %}</span></div>
+  {% if capacity.percent is not none %}<meter min="0" max="100" value="{{ capacity.percent }}" aria-label="保存容量と空きの割合"></meter>{% endif %}
+  <div class="sub tight-top">最低空き容量 <span class="num">{{ capacity.min_free }} GiB</span></div>
+  {% if capacity.free is not none and capacity.free < capacity.min_free * 1073741824 %}
+  <p class="notice"><strong>最低空き容量を下回っています。</strong> <a href="{{ warn_href }}">{{ warn_label }}</a></p>
+  {% endif %}
+  <h3 class="cap-breakdown">配信者別の保存容量</h3>
+  {% if summary.total %}
+  <svg class="cap-stack" viewBox="0 0 10000 14" preserveAspectRatio="none" aria-hidden="true">
+    {% set cursor = namespace(x=0) %}
+    {% for group in summary.top %}
+    {% if group.share %}
+    <rect x="{{ cursor.x }}" y="0" width="{{ group.share }}" height="14" class="cap-seg cap-seg-{{ loop.index0 }}" />
+    {% set cursor.x = cursor.x + group.share %}
+    {% endif %}
+    {% endfor %}
+    {% if summary.other_share %}
+    <rect x="{{ cursor.x }}" y="0" width="{{ summary.other_share }}" height="14" class="cap-seg cap-seg-other" />
+    {% endif %}
+  </svg>
+  {% endif %}
+  <ul class="cap-legend">
+    {% for group in summary.top %}
+    <li class="cap-group">
+      <div class="meter-row"><span class="cap-label"><i class="cap-swatch cap-seg-{{ loop.index0 }}" aria-hidden="true"></i><span>{{ group.name }}</span></span><span class="num">{{ group.size|size }}</span></div>
+    </li>
+    {% endfor %}
+    {% if summary.other %}
+    <li class="cap-group">
+      <div class="meter-row"><span class="cap-label"><i class="cap-swatch cap-seg-other" aria-hidden="true"></i><span>その他</span></span><span class="num">{{ summary.other|size }}</span></div>
+    </li>
+    {% endif %}
+  </ul>
+</section>

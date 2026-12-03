@@ -25,7 +25,9 @@ def test_dedicated_lifecycle(tmp_path):
     command = [sys.executable, "-m", "live_recorder_windows.cli", "--project-root", str(root)]
 
     def cli(*args):
-        return subprocess.run([*command, *args], capture_output=True, timeout=45, check=True)
+        result = subprocess.run([*command, *args], capture_output=True, timeout=45)
+        assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+        return result
 
     with socket.socket() as occupied:
         occupied.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -76,6 +78,21 @@ def test_dedicated_lifecycle(tmp_path):
                     backend.wait(10)
         assert json.loads(cli("status", "--json").stdout)["state"] == "stopped"
     last_good = config.read_bytes()
+    legacy = tomlkit.parse(last_good.decode("utf-8"))
+    legacy["web"]["refresh_fast_ms"] = 250
+    legacy["web"]["refresh_normal_ms"] = 1000
+    legacy["paths"]["existing_recording_roots"] = []
+    legacy["paths"]["existing_roots_confirmed"] = False
+    legacy["storage"]["max_recording_gib"] = 20
+    config.write_bytes(tomlkit.dumps(legacy).encode("utf-8"))
+    assert json.loads(cli("config", "set", "logging.log_level", "DEBUG").stdout) == {"logging.log_level": "DEBUG"}
+    saved = config.read_text(encoding="utf-8")
+    assert "refresh_fast_ms" not in saved
+    assert "refresh_normal_ms" not in saved
+    assert "existing_recording_roots" not in saved
+    assert "existing_roots_confirmed" not in saved
+    assert "max_recording_gib" not in saved
+    (config.parent / "last-good.toml").write_bytes(tomlkit.dumps(legacy).encode("utf-8"))
     config.write_text("[", encoding="utf-8")
     assert json.loads(cli("recovery", "inspect", "--json").stdout)["state"] == "held"
     assert json.loads(cli("recovery", "repair", "--source", "last-good", "--confirm").stdout)["state"] == "repaired"
@@ -87,7 +104,7 @@ def test_dedicated_lifecycle(tmp_path):
 def test_tray_first_launch_starts_dedicated_backend_without_precreating_state(tmp_path):
     if sys.platform != "win32":
         pytest.skip("Windows Qt tray client")
-    tray_exe = Path.cwd() / "windows/client/build/run/LiveRecorder.exe"
+    tray_exe = Path(os.environ.get("LIVE_RECORDER_TEST_QT_EXE", "windows/client/build/run/LiveRecorder.exe")).resolve()
     cli_exe = Path(sys.executable).with_name("live-recorder.exe")
     if not tray_exe.is_file() or not cli_exe.is_file():
         pytest.skip("Built LiveRecorder.exe or live-recorder.exe not found")
@@ -135,12 +152,28 @@ def test_tray_first_launch_starts_dedicated_backend_without_precreating_state(tm
             subprocess.run([*command, "stop"], capture_output=True, timeout=45, check=True)
         assert json.loads(subprocess.run([*command, "status", "--json"], capture_output=True, timeout=10, check=True).stdout)["state"] == "stopped"
 
+    # The dedicated state path now contains a marker for the wrong project.
+    marker = root / "state/.live-recorder-owner.json"
+    original_marker = marker.read_bytes()
+    prior_log = tray_log.read_bytes()
+    marker.write_text(json.dumps({"project_root": str(root / "other"), "path": str(root / "state")}), encoding="utf-8")
+    rejected_tray = subprocess.Popen([str(tray_exe), "--project-root", str(root), "--cli", str(cli_exe)], cwd=str(root))
+    try:
+        time.sleep(2)
+        assert rejected_tray.poll() is None
+        assert tray_log.read_bytes() == prior_log
+    finally:
+        if rejected_tray.poll() is None:
+            rejected_tray.terminate()
+            rejected_tray.wait(timeout=5)
+        marker.write_bytes(original_marker)
+
 
 def test_recovery_clear_stale_and_utf8_stderr(tmp_path):
     if sys.platform != "win32":
         pytest.skip("Windows CLI and owned filesystem paths")
-    from live_recorder_windows.runtime import Target, json_bytes
     from live_recorder_windows.files import write_new
+    from live_recorder_windows.runtime import Target, json_bytes
 
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -170,6 +203,13 @@ def test_recovery_clear_stale_and_utf8_stderr(tmp_path):
     assert insp["stale_runtime_state"] is True
     assert insp["safely_stopped"] is False
 
+    target.stop_file.write_bytes(json_bytes({"instance_id": "different-generation"}))
+    refused = subprocess.run([*command, "recovery", "clear-stale", "--confirm"], capture_output=True, timeout=15)
+    assert refused.returncode == 1
+    assert target.endpoint.exists()
+    assert json.loads(target.stop_file.read_bytes()) == {"instance_id": "different-generation"}
+    target.stop_file.write_bytes(json_bytes({"instance_id": "stale-inst-1"}))
+
     # 3) recovery clear-stale --confirm cleans up stale files and restores stopped state.
     cleared = json.loads(subprocess.run([*command, "recovery", "clear-stale", "--confirm"], capture_output=True, timeout=15, check=True).stdout)
     assert cleared["state"] == "cleared"
@@ -182,8 +222,8 @@ def test_recovery_clear_stale_and_utf8_stderr(tmp_path):
 def test_recovery_stop_unresponsive_owned_process(tmp_path):
     if sys.platform != "win32":
         pytest.skip("Windows CLI and owned filesystem paths")
-    from live_recorder_windows.runtime import Target, json_bytes, process_creation_time
     from live_recorder_windows.files import write_new
+    from live_recorder_windows.runtime import Target, json_bytes, process_creation_time
 
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -225,11 +265,21 @@ def test_recovery_stop_unresponsive_owned_process(tmp_path):
         assert insp["unresponsive_owned_process"] is True
         assert insp["unresponsive_pid"] == holder.pid
 
+        rejected = subprocess.run(
+            [*command, "recovery", "stop-unresponsive", "--confirm", "--expect-instance", "old-instance"],
+            capture_output=True, timeout=15,
+        )
+        assert rejected.returncode == 1
+        assert holder.poll() is None and not target.stop_file.exists()
+
         res = json.loads(subprocess.run([*command, "recovery", "stop-unresponsive", "--confirm"], capture_output=True, timeout=20, check=True).stdout)
         assert res["state"] == "stopped"
         assert res["terminated_pid"] == holder.pid
         assert holder.wait(timeout=5) != 0
         assert not target.endpoint.exists()
+        assert json.loads(target.stop_intent_file.read_bytes())["instance_id"] == "hung-inst-1"
+        restart = subprocess.run([*command, "start", "--auto-restart"], capture_output=True, timeout=15)
+        assert restart.returncode == 1 and "正常停止" in restart.stderr.decode("utf-8")
         st = json.loads(subprocess.run([*command, "status", "--json"], capture_output=True, timeout=15, check=True).stdout)
         assert st["state"] == "stopped"
     finally:
@@ -265,6 +315,7 @@ def test_server_start_uses_selector_event_loop_on_windows(tmp_path, monkeypatch)
     if sys.platform != "win32":
         pytest.skip("Windows SelectorEventLoop check")
     import asyncio
+
     from live_recorder_windows import server as server_mod
     from live_recorder_windows.runtime import Target
 
@@ -282,3 +333,203 @@ def test_server_start_uses_selector_event_loop_on_windows(tmp_path, monkeypatch)
     monkeypatch.setattr(server_mod.Service, "serve", fake_serve)
     server_mod.start(target)
     assert seen and "Selector" in seen[0]
+
+
+def test_deleted_local_area_is_uninitialized_until_initialize(tmp_path, monkeypatch):
+    if sys.platform != "win32":
+        pytest.skip("Windows local app data paths")
+    import shutil
+
+    from live_recorder_windows.recovery import inspect
+    from live_recorder_windows.runtime import Target, effective_config
+
+    local = tmp_path.resolve() / "Local"
+    local.mkdir()
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    repo = Path(__file__).resolve().parents[1]
+    target = Target.resolve(repo)
+
+    report = inspect(target)
+    assert report["reason"] == "uninitialized"
+    assert report["state"] == "inspection_only"
+    assert report["writable"] is False
+    assert report["safely_stopped"] is False
+    assert not target.config.parent.exists()
+    assert effective_config(target)["state"] == "uninitialized"
+
+    target.config.parent.mkdir(parents=True)
+    (target.config.parent / "stray.txt").write_text("x", encoding="utf-8")
+    held = inspect(target)
+    assert held["state"] == "held"
+    assert held["reason"] == "ValueError"
+    assert "所有不明" in held["detail"]
+    assert not target.owner_file.exists()
+
+    shutil.rmtree(target.config.parent)
+    target.initialize()
+    assert json.loads(target.owner_file.read_text(encoding="utf-8")) == {"project_root": str(repo)}
+    ready = inspect(target)
+    assert ready["reason"] == "ready"
+    assert ready["state"] == "inspection_only"
+    assert ready["safely_stopped"] is True
+
+
+def test_session_control_handler_marks_only_session_end():
+    import ctypes
+    from threading import Event
+
+    from live_recorder_windows.server import install_session_stop_handler, session_control_handler
+
+    flag = Event()
+    assert session_control_handler(2, flag) is True
+    assert session_control_handler(5, flag) is True
+    assert session_control_handler(6, flag) is True
+    assert flag.is_set()
+    flag.clear()
+    assert session_control_handler(0, flag) is False
+    assert not flag.is_set()
+    if sys.platform == "win32":
+        callback = install_session_stop_handler(flag)
+        assert callback is not None
+        ctypes.windll.kernel32.SetConsoleCtrlHandler(callback, False)
+
+
+def test_release_dead_runtime_keeps_explicit_stops_and_clears_session(tmp_path):
+    if sys.platform != "win32":
+        pytest.skip("Windows CLI and owned filesystem paths")
+    import threading
+
+    from live_recorder_windows.files import write_new
+    from live_recorder_windows.runtime import (
+        Target,
+        exclusive,
+        json_bytes,
+        process_creation_time,
+        release_dead_runtime,
+        request_session_stop,
+    )
+    from live_recorder_windows.server import Service, start
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    root = tmp_path.resolve() / "session_stop"
+    prepare_dedicated(Path.cwd(), root, port)
+    target = Target.resolve(root)
+    command = [sys.executable, "-m", "live_recorder_windows.cli", "--project-root", str(root)]
+
+    def write_runtime(instance: str, *, intent: str | None, pid: int | None = None, stop: bool = False):
+        for path in (target.endpoint, target.stop_file, target.stop_intent_file):
+            path.unlink(missing_ok=True)
+        body = {"project_root": str(target.root), "instance_id": instance}
+        if pid is not None:
+            body["pid"] = pid
+            body["pid_created_at"] = process_creation_time(pid)
+        write_new(target.endpoint, json_bytes(body))
+        if stop or intent is not None:
+            write_new(target.stop_file, json_bytes({"instance_id": instance}))
+        if intent is not None:
+            write_new(target.stop_intent_file, json_bytes({"instance_id": instance, "intent": intent}))
+
+    write_runtime("crash-1", intent=None)
+    cleared = json.loads(subprocess.run(
+        [*command, "recovery", "release-dead-runtime", "--confirm"],
+        capture_output=True, timeout=20, check=True,
+    ).stdout)
+    assert cleared["state"] == "cleared"
+    assert not target.endpoint.exists()
+
+    write_runtime("session-1", intent="session_stop", stop=True)
+    assert release_dead_runtime(target)["state"] == "cleared"
+    assert not target.endpoint.exists() and not target.stop_file.exists() and not target.stop_intent_file.exists()
+
+    write_runtime("manual-1", intent="manual_stop", stop=True)
+    held = release_dead_runtime(target)
+    assert held["state"] == "held" and held["reason"] == "stop_intent"
+    assert target.endpoint.exists() and target.stop_file.exists()
+
+    write_runtime("recover-1", intent="recovery_stop", stop=True)
+    assert release_dead_runtime(target)["reason"] == "stop_intent"
+    assert target.stop_intent_file.exists()
+
+    write_runtime("alive-1", intent=None, pid=os.getpid())
+    assert release_dead_runtime(target)["reason"] == "alive"
+    assert target.endpoint.exists()
+
+    started, unblock = threading.Event(), threading.Event()
+
+    def hold():
+        with exclusive(target.run_lock):
+            started.set()
+            unblock.wait(5)
+
+    worker = threading.Thread(target=hold)
+    worker.start()
+    assert started.wait(2)
+    try:
+        requested = request_session_stop(target, "alive-1")
+    finally:
+        unblock.set()
+        worker.join(3)
+    assert requested["state"] == "stop_requested"
+    assert json.loads(target.stop_intent_file.read_text(encoding="utf-8"))["intent"] == "session_stop"
+    service = Service.__new__(Service)
+    service._session_stop = threading.Event()
+    service.instance_id = "alive-1"
+    service.target = target
+    assert service._session_budget() is True
+    service.instance_id = "other"
+    assert service._session_budget() is False
+    service._session_stop.set()
+    assert service._session_budget() is True
+
+    for path in (target.endpoint, target.stop_file, target.stop_intent_file):
+        path.unlink(missing_ok=True)
+    write_runtime("manual-start", intent="manual_stop", stop=True)
+    with pytest.raises(ValueError, match="前回の停止が確認できません"):
+        start(target)
+    assert target.endpoint.exists()
+
+    for path in (target.endpoint, target.stop_file, target.stop_intent_file):
+        path.unlink(missing_ok=True)
+    write_runtime("session-start", intent="session_stop", stop=True)
+
+    async def started_past_gate(self, sock):
+        raise RuntimeError("started-past-gate")
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr("live_recorder_windows.server.Service.serve", started_past_gate)
+    try:
+        with pytest.raises(RuntimeError, match="started-past-gate"):
+            start(target)
+    finally:
+        monkeypatch.undo()
+    assert not target.stop_file.exists()
+    assert not target.stop_intent_file.exists()
+
+
+def test_explicit_start_continues_after_completed_manual_stop(tmp_path, monkeypatch):
+    if sys.platform != "win32":
+        pytest.skip("Windows CLI and owned filesystem paths")
+    from live_recorder_windows.files import write_new
+    from live_recorder_windows.runtime import Target, json_bytes
+    from live_recorder_windows.server import start
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    root = tmp_path.resolve() / "completed_stop"
+    prepare_dedicated(Path.cwd(), root, port)
+    target = Target.resolve(root)
+    write_new(target.stop_intent_file, json_bytes({"instance_id": "done-1", "intent": "manual_stop"}))
+    with pytest.raises(ValueError, match="正常停止"):
+        start(target, auto_restart=True)
+    assert target.stop_intent_file.is_file()
+
+    async def started_past_gate(self, sock):
+        raise RuntimeError("started-past-gate")
+
+    monkeypatch.setattr("live_recorder_windows.server.Service.serve", started_past_gate)
+    with pytest.raises(RuntimeError, match="started-past-gate"):
+        start(target)
+    assert not target.stop_intent_file.exists()

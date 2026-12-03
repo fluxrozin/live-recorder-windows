@@ -1,18 +1,20 @@
-{% import "_ui.html" as ui %}
-<section class="panel" aria-labelledby="capacity-title">
-  <div class="panel-head"><h2 id="capacity-title">保存容量</h2></div>
-  <div class="meter-row"><span>管理容量 <span class="num">{{ capacity.managed|size }}{% if capacity.limit %} / {{ capacity.limit|num }} GiB{% endif %}</span></span><span class="num">{% if capacity.percent is not none %}{{ capacity.percent }}%{% else %}上限なし{% endif %}</span></div>
-  {% if capacity.limit %}<meter min="0" max="100" value="{{ capacity.percent }}" aria-label="管理容量の使用率"></meter>{% endif %}
-  <div class="sub tight-top">ボリューム空き <span class="num">{{ capacity.free|size }}</span>（最低空き容量 <span class="num">{{ capacity.min_free }} GiB</span>）</div>
-</section>
+{% with capacity_id="capacity-title", warn_href="/system#cap-title", warn_label="保存状態を確認" %}
+{% include "_capacity_panel.html" %}
+{% endwith %}
 <section class="panel" aria-labelledby="system-title">
-  <div class="panel-head"><h2 id="system-title">システム・字幕・外部</h2><a class="btn btn-sm" href="/system">システム状態</a></div>
+  <div class="panel-head"><h2 id="system-title">システム・字幕・外部</h2></div>
   <dl class="kv">
     <div><dt>バックエンド</dt><dd class="num">正常 · 稼働 {{ system.uptime|hms }}</dd></div>
-    <div><dt>録画先</dt><dd>{% if system.media_ready %}確認済み{% else %}{{ ui.badge("warn", "未確認") }}{% endif %}</dd></div>
-    <div><dt>録画ツール</dt><dd class="num">{% if system.tools %}FFmpeg {{ system.tools.release }}{% else %}{{ ui.badge("error", "確認不能") }}{% endif %}</dd></div>
-    <div><dt>ツイキャス認証情報</dt><dd>{% if system.twitcasting %}設定済み{% else %}未設定{% endif %}</dd></div>
-    <div><dt>音声字幕キュー</dt><dd class="num"><a href="/speech">待機 {{ capacity.totals.speech_pending }} · 処理中 {{ capacity.totals.speech_running }} · 保留/失敗 {{ capacity.totals.speech_failed }}</a></dd></div>
+    <div><dt>最大監視間隔</dt><dd class="num">
+      <details class="span-fold" data-view-id="monitor-span">
+        <summary>{{ monitor_span.closed }}</summary>
+        <ul>
+          {% for item in monitor_span.services %}<li><span>{{ item.label }}</span> <span>{{ item.text }}</span></li>{% endfor %}
+        </ul>
+      </details>
+    </dd></div>
+    <div><dt>音声字幕キュー</dt><dd class="num"><a href="/subtitles">待機 {{ capacity.totals.speech_pending }} · 処理中 {{ capacity.totals.speech_running }} · 保留/失敗 {{ capacity.totals.speech_failed }}</a></dd></div>
     <div><dt>コメントSRT保留</dt><dd class="num">{{ capacity.totals.pending_srt }} 件</dd></div>
+    <div><dt>本日の確定録画／保存コメント</dt><dd class="num">{{ summary.today_records|num }} 件 ／ {{ summary.today_comments|num }} 件</dd></div>
   </dl>
 </section>

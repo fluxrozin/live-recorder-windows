@@ -3,6 +3,7 @@
     <file alias="monitoring.ico">icons/state-monitoring.ico</file>
     <file alias="recording.ico">icons/state-recording.ico</file>
     <file alias="stopped.ico">icons/state-stopped.ico</file>
+    <file alias="transition.ico">icons/state-transition.ico</file>
     <file alias="processing.ico">icons/state-processing.ico</file>
     <file alias="error.ico">icons/state-error.ico</file>
     <file alias="brand.ico">icons/brand-default.ico</file>

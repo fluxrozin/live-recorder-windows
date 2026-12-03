@@ -1,9 +1,10 @@
 import asyncio
+import hashlib
 import logging
 import os
 import re
 import secrets
-import shutil
+import sys
 import threading
 import time
 from datetime import UTC, datetime
@@ -12,12 +13,11 @@ from uuid import uuid4
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
-from sqlalchemy import func, select
 
 from . import __version__, web
-from .database import open_database, sessions
+from .database import open_database
 from .files import write_new
-from .logs import configure_file_logging
+from .logs import configure_file_logging, redact
 from .maintenance import (
     StorageReconciler,
     compute_code_revision,
@@ -25,15 +25,53 @@ from .maintenance import (
     run_retention_sweep,
 )
 from .media import MediaTools
+from .migration import StorageMigrator, recover_migration
 from .models import ModelManager
 from .monitor import MonitorScheduler, make_probe_fn
 from .recorder import Events, Recorder, Rejected
 from .recovery import save_last_good
-from .runtime import Target, bound_socket, exclusive, json_bytes, process_creation_time, read_json
+from .runtime import (
+    Target,
+    _release_dead_runtime_locked,
+    bound_socket,
+    exclusive,
+    json_bytes,
+    process_creation_time,
+    read_json,
+)
 from .secrets_env import Secrets
 from .subtitles import SubtitlePipeline
 
 logger = logging.getLogger("live_recorder_windows")
+# Windows closes an app that does not answer shutdown in about 5 seconds.
+SESSION_STOP_BUDGET_SECONDS = 5.0
+_SESSION_CONTROL_TYPES = {2, 5, 6}  # CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT
+
+
+def session_control_handler(ctrl_type: int, flag: threading.Event) -> bool:
+    """Note Windows session end. Other control events stay with their existing handlers."""
+    if ctrl_type in _SESSION_CONTROL_TYPES:
+        flag.set()
+        return True
+    return False
+
+
+def install_session_stop_handler(flag: threading.Event):
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    prototype = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+
+    def _on_ctrl(ctrl_type):
+        return session_control_handler(int(ctrl_type), flag)
+
+    callback = prototype(_on_ctrl)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    if not kernel32.SetConsoleCtrlHandler(callback, True):
+        return None
+    return callback
 
 MAX_BODY = 1024 * 1024
 MUTATIONS = [
@@ -42,23 +80,21 @@ MUTATIONS = [
     ("DELETE", re.compile(r"/api/v1/sessions/[0-9a-f]{32}")),
     ("POST", re.compile(r"/api/v1/storage/reconcile")),
     ("POST", re.compile(r"/api/v1/storage/reconcile/cancel")),
-    ("POST", re.compile(r"/api/v1/maintenance/backup")),
-    ("POST", re.compile(r"/api/v1/maintenance/restore/inspect")),
-    ("POST", re.compile(r"/api/v1/maintenance/restore/stage")),
-    ("POST", re.compile(r"/api/v1/maintenance/restart/stage")),
-    ("PUT", re.compile(r"/api/v1/settings/protection")),
+    ("POST", re.compile(r"/api/v1/storage/migrations")),
+    ("POST", re.compile(r"/api/v1/storage/migrations/cancel")),
     ("POST", re.compile(r"/api/v1/streamers")),
     ("PATCH", re.compile(r"/api/v1/streamers/[1-9][0-9]{0,9}")),
     ("DELETE", re.compile(r"/api/v1/streamers/[1-9][0-9]{0,9}")),
     ("PUT", re.compile(r"/api/v1/streamers/order")),
     ("PUT", re.compile(r"/api/v1/streamers/order-mode")),
     ("POST", re.compile(r"/api/v1/streamers/[1-9][0-9]{0,9}/check")),
-    ("POST", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,64}/comment-srt")),
-    ("POST", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,64}/speech")),
-    ("POST", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,64}/ass")),
+    ("POST", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,65}/comment-srt")),
+    ("POST", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,65}/speech")),
+    ("POST", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,65}/ass")),
     ("POST", re.compile(r"/api/v1/speech/retry-failed")),
     ("POST", re.compile(r"/api/v1/models/[a-z0-9-]{2,40}/download")),
     ("PUT", re.compile(r"/api/v1/settings")),
+    ("POST", re.compile(r"/api/v1/settings/recording-root/browse")),
     ("PUT", re.compile(r"/api/v1/credentials/[a-z_]{1,40}")),
     ("DELETE", re.compile(r"/api/v1/credentials/[a-z_]{1,40}")),
 ]
@@ -93,13 +129,20 @@ class Service:
         self.log_file = configure_file_logging(self.state_dir, settings)
         self.instance_id = str(uuid4())
         self.stopping = False
+        self._stop_lock = threading.Lock()
+        self.retention_lock = threading.Lock()
+        self._workers_stopped = False
         self.started = time.monotonic()
         self.last_heartbeat = self.started
         self.csrf = secrets.token_urlsafe(32)
         self.secrets = Secrets(target.root)
         self.events = Events()
         self.models = ModelManager(self.data_dir, settings, self.secrets, self.events, allow_download=self.allow_external)
-        self.subtitles = SubtitlePipeline(engine, settings, self.models, self.events)
+        self.subtitles = SubtitlePipeline(
+            engine, settings, self.models, self.events, archive_control=target.control, work_dir=self.state_dir,
+        )
+        self.models.on_ready = lambda _name: self.subtitles.release_environment_blocked()
+        self.config_generation = hashlib.sha256(target.config.read_bytes()).hexdigest()
         self._tiktok_http = None
         if self.allow_external and probe_fn is None:
             import httpx
@@ -112,6 +155,13 @@ class Service:
         )
         self.recorder.ready_media = recording_ready
         self.reconciler = StorageReconciler(engine, settings, recording_root, self.instance_id, self.recorder, self.events)
+        try:
+            recover_migration(engine, target.control)
+        except Exception as exc:  # 復旧できなくても起動は続け、途中経過は次回に再試行する
+            logger.warning("storage migration recovery failed: %s", exc)
+        self.migrator = StorageMigrator(
+            engine, target.control, settings, self.recorder, self.events, lambda: self.recorder.recording,
+        )
         self.code_revision = compute_code_revision()
         self.started_at_utc = datetime.now(UTC).isoformat()
         self.interrupted = self.recorder.recover_interrupted()
@@ -120,6 +170,8 @@ class Service:
         )
         self.monitor = MonitorScheduler(settings, engine, self.recorder, self.events, probe_fn=effective_probe)
         self._maint_stop = threading.Event()
+        self._session_stop = threading.Event()
+        self._session_handler = None
         self._maint_thread: threading.Thread | None = None
         self.last_retention: dict | None = None
         self.tools, self.tools_error = None, None
@@ -158,43 +210,28 @@ class Service:
         interval = max(1, int(self.settings["maintenance"]["disk_check_interval_seconds"]))
         while not self._maint_stop.wait(interval):
             try:
-                rec_dir = self.recorder.recording
-                if rec_dir.is_dir():
-                    free_gib = shutil.disk_usage(rec_dir).free / (1024**3)
-                    min_gib = float(self.settings["storage"]["min_free_gib"])
-                    if free_gib < min_gib:
-                        logger.warning("disk free below min_free_gib free=%.2f min=%.2f", free_gib, min_gib)
-                self.last_retention = run_retention_sweep(
-                    self.engine, self.target.control, self.settings,
-                    active_session_ids=set(self.recorder.active),
-                )
-                if self.last_retention.get("deleted", 0) > 0:
-                    self.events.notify("history", "dashboard", "system")
+                with self.retention_lock:
+                    previous = self.last_retention
+                    self.last_retention = run_retention_sweep(
+                        self.engine, self.target.control, self.settings,
+                        active_session_ids=set(self.recorder.active),
+                    )
+                if self.last_retention.get("state") == "held" and self.last_retention != previous:
+                    self.events.notify("dashboard", "system")
+                if self.last_retention.get("deleted", 0) or self.last_retention.get("deferred", 0):
+                    self.events.notify("history", "dashboard", "speech", "system")
             except Exception as exc:
                 logger.warning("maintenance loop error: %s", exc)
 
     async def rejected(self, request: Request, exc: Rejected):
         if request.url.path.startswith("/api/"):
-            return JSONResponse(error_body(exc.status, exc.message, exc.extra.get("fields")), status_code=exc.status)
+            payload = error_body(exc.status, exc.message, exc.extra.get("fields"))
+            if exc.extra.get("session_id"):
+                payload["error"]["session_id"] = exc.extra["session_id"]
+            return JSONResponse(payload, status_code=exc.status)
         return self.web.error_page(exc.status, exc.message)
 
-    async def security(self, request: Request, call_next):
-        hosts = request.headers.getlist("host")
-        origins = request.headers.getlist("origin")
-        allowed = self.origin_for.get(hosts[0]) if len(hosts) == 1 else None
-        if allowed is None or (origins and origins != [allowed]):
-            return JSONResponse(error_body(403, "許可されていない接続元です"), status_code=403)
-        if request.method not in {"GET", "HEAD"}:
-            if not any(request.method == method and pattern.fullmatch(request.url.path) for method, pattern in MUTATIONS):
-                return JSONResponse(error_body(405, "この操作は公開されていません"), status_code=405)
-            try:
-                self.web.authorize(request)
-                length = request.headers.get("content-length", "0")
-                if not length.isascii() or not length.isdecimal() or int(length) > MAX_BODY:
-                    raise Rejected(413, "本文が大きすぎます")
-            except Rejected as exc:
-                return JSONResponse(error_body(exc.status, exc.message), status_code=exc.status)
-        response = await call_next(request)
+    def _secure(self, response, request: Request):
         static = request.url.path.startswith("/static/")
         response.headers["Cache-Control"] = "public, max-age=31536000, immutable" if static else "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -203,17 +240,44 @@ class Service:
         if request.url.path == "/docs":
             response.headers["Content-Security-Policy"] = (
                 "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
-                "frame-ancestors 'none'; form-action 'self'; base-uri 'none'"
+                "object-src 'none'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'"
             )
         else:
-            response.headers["Content-Security-Policy"] = "default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'"
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'"
+            )
         return response
+
+    async def security(self, request: Request, call_next):
+        if len(request.url.query.encode("utf-8")) > 8192:
+            return self._secure(JSONResponse(error_body(413, "クエリが大きすぎます"), status_code=413), request)
+        hosts = request.headers.getlist("host")
+        origins = request.headers.getlist("origin")
+        allowed = self.origin_for.get(hosts[0]) if len(hosts) == 1 else None
+        if allowed is None or (origins and origins != [allowed]):
+            return self._secure(JSONResponse(error_body(403, "許可されていない接続元です"), status_code=403), request)
+        if request.url.path == "/api/v1/events" and request.headers.get("sec-fetch-site") == "cross-site":
+            return self._secure(JSONResponse(error_body(403, "別サイトからの接続は受け付けません"), status_code=403), request)
+        if request.method not in {"GET", "HEAD"}:
+            if request.headers.get("sec-fetch-site") == "cross-site":
+                return self._secure(JSONResponse(error_body(403, "別サイトからの操作は受け付けません"), status_code=403), request)
+            if not any(request.method == method and pattern.fullmatch(request.url.path) for method, pattern in MUTATIONS):
+                return self._secure(JSONResponse(error_body(405, "この操作は公開されていません"), status_code=405), request)
+            try:
+                self.web.authorize(request)
+                length = request.headers.get("content-length", "0")
+                if not length.isascii() or not length.isdecimal() or int(length) > MAX_BODY:
+                    raise Rejected(413, "本文が大きすぎます")
+            except Rejected as exc:
+                return self._secure(JSONResponse(error_body(exc.status, exc.message), status_code=exc.status), request)
+        return self._secure(await call_next(request), request)
 
     def health(self):
         count = None
         try:
             with self.engine.connect() as connection:
-                count = connection.scalar(select(func.count()).select_from(sessions).where(sessions.c.recording_state == "active"))
+                connection.exec_driver_sql("SELECT 1")
+            count = sum(row["recording"] for row in self.recorder.active_rows())
         except Exception:
             pass
         ready = count is not None and not self.stopping
@@ -235,6 +299,7 @@ class Service:
             "checked_at": datetime.now(UTC).isoformat(), "alive": True, "ready": ready,
             "stopping": self.stopping, "recording_active": None if count is None else count > 0,
             "recording_count": count,
+            "refresh_slow_ms": self.settings["web"]["refresh_slow_ms"],
             "processing_active": bool(self.recorder.totals().get("speech_running", 0) > 0),
             "maintenance_pending": maint_kind is not None,
             "maintenance_kind": maint_kind,
@@ -242,7 +307,19 @@ class Service:
             "features": {"media_root_ready": self.recording_ready, "recording": "ready" if recording_ok else "held", "external": "held"},
         }, status_code=200 if ready else 503)
 
+    def _session_budget(self) -> bool:
+        if self._session_stop.is_set():
+            return True
+        try:
+            if self.target.stop_intent_file.is_file():
+                body = read_json(self.target.stop_intent_file)
+                return body.get("intent") == "session_stop" and body.get("instance_id") == self.instance_id
+        except (OSError, ValueError):
+            return False
+        return False
+
     async def serve(self, sock):
+        self._session_handler = install_session_stop_handler(self._session_stop)
         self.events.loop = asyncio.get_running_loop()
         config = uvicorn.Config(
             self.app, lifespan="off", access_log=False, log_config=None,
@@ -268,17 +345,24 @@ class Service:
                     self.stopping = True
                     server.should_exit = True
                     break
+                session = self._session_budget()
+                requested = False
                 if self.target.stop_file.exists():
                     request = read_json(self.target.stop_file)
-                    if request.get("instance_id") == self.instance_id:
-                        self.stopping = True
-                        logger.info("graceful stop requested instance_id=%s", self.instance_id)
-                        self._maint_stop.set()
-                        self.reconciler.cancel()
-                        await asyncio.to_thread(self.monitor.stop)
-                        await asyncio.to_thread(self.recorder.shutdown)
-                        await asyncio.to_thread(self.subtitles.stop)
-                        server.should_exit = True
+                    requested = request.get("instance_id") == self.instance_id
+                if session or requested:
+                    self.stopping = True
+                    logger.info(
+                        "graceful stop requested instance_id=%s session=%s", self.instance_id, session,
+                    )
+                    self._maint_stop.set()
+                    self.reconciler.cancel()
+                    self.migrator.cancel()
+                    budget = SESSION_STOP_BUDGET_SECONDS if session else None
+                    await asyncio.to_thread(self._stop_workers, budget)
+                    if session:
+                        server.force_exit = True
+                    server.should_exit = True
                 await asyncio.sleep(0.1)
 
         async with asyncio.TaskGroup() as tasks:
@@ -290,9 +374,42 @@ class Service:
                 self.stopping = True
                 self._maint_stop.set()
                 self.reconciler.cancel()
-                self.monitor.stop()
-                self.recorder.shutdown()
-                self.subtitles.stop()
+                self.migrator.cancel()
+                self._stop_workers()
+
+    def _stop_workers(self, budget: float | None = None) -> None:
+        with self._stop_lock:
+            if self._workers_stopped:
+                return
+            self._workers_stopped = True
+        runtime = self.settings["runtime"]
+        allowance = min(
+            float(runtime["shutdown_timeout_seconds"]),
+            float(runtime["force_stop_boundary_seconds"]),
+        )
+        if budget is not None:
+            allowance = min(allowance, budget)
+        deadline = time.monotonic() + allowance
+        self.monitor.stop()
+        errors: list[BaseException] = []
+
+        def _join(label: str, fn) -> None:
+            try:
+                fn()
+            except BaseException as exc:
+                errors.append(exc)
+                logger.error("%s stop failed: %s", label, redact(str(exc)))
+
+        threads = [
+            threading.Thread(target=_join, args=("recorder", lambda: self.recorder.shutdown(max(0.05, deadline - time.monotonic()))), daemon=True),
+            threading.Thread(target=_join, args=("subtitles", lambda: self.subtitles.stop(max(0.05, deadline - time.monotonic()))), daemon=True),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        if any(thread.is_alive() for thread in threads) or errors:
+            logger.error("shutdown budget exhausted or a worker stop failed instance_id=%s", self.instance_id)
 
 
 def start(target: Target, *, auto_restart: bool = False):
@@ -301,22 +418,20 @@ def start(target: Target, *, auto_restart: bool = False):
     with exclusive(target.run_lock, create=True):
         if target.has_pending_restore() or target.recovery_marker.exists():
             raise ValueError("未完了の復旧または復元記録があるため起動できません")
-        if auto_restart:
-            if read_maintenance_request(target) is not None:
-                raise ValueError("保守要求が保留中のため自動再起動を抑止しました")
-            if target.stop_file.exists():
+        if auto_restart and read_maintenance_request(target) is not None:
+            raise ValueError("保守要求が保留中のため自動再起動を抑止しました")
+        released = _release_dead_runtime_locked(target)
+        if released["reason"] == "stop_intent_only":
+            if auto_restart:
+                raise ValueError("正常停止後のため自動再起動を抑止しました")
+        elif released["state"] == "held":
+            reason = released["reason"]
+            if auto_restart and reason == "stop_intent":
+                raise ValueError("正常停止後のため自動再起動を抑止しました")
+            if auto_restart and reason == "stop_request":
                 raise ValueError("停止要求が残っているため自動再起動を抑止しました")
-            if target.endpoint.exists():
-                stale = read_json(target.endpoint)
-                stale_id = stale.get("instance_id")
-                if stale.get("project_root") != str(target.root) or not stale_id:
-                    raise ValueError("残存実行情報の所有が一致しないため自動再起動できません")
-                if target.stop_intent_file.is_file() and read_json(target.stop_intent_file).get("instance_id") == stale_id:
-                    raise ValueError("正常停止後のため自動再起動を抑止しました")
-                target.endpoint.unlink()
-            elif target.stop_intent_file.is_file():
-                raise ValueError("正常停止が記録されているため自動再起動を抑止しました")
-        elif target.endpoint.exists() or target.stop_file.exists():
+            if auto_restart and reason == "ownership":
+                raise ValueError("残存実行情報の所有が一致しないため自動再起動できません")
             raise ValueError("前回の停止が確認できません。限定復旧で確認してください")
         raw, settings = target.load()
         data, state, recording = target.directories(settings)

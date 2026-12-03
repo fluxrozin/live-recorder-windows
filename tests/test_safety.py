@@ -4,9 +4,11 @@ import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from live_recorder_windows.configuration import validate
 from live_recorder_windows.files import checked_local_path, publish_new
+from live_recorder_windows.runtime import integrate_shared_control
 
 
 class SafetyTests(unittest.TestCase):
@@ -45,3 +47,59 @@ class SafetyTests(unittest.TestCase):
         for path in [Path("relative"), Path.cwd() / ".." / "other"]:
             with self.subTest(path=path), self.assertRaises(ValueError):
                 checked_local_path(path)
+
+    def test_legacy_shared_directory_moves_into_app_control(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            local = Path(workspace).resolve()
+            app = local / "live-recorder-windows"
+            app.mkdir()
+            legacy = local / "live-recorder-windows-shared"
+            legacy.mkdir()
+            (legacy / "owner.json").write_text('{"project_root": "x"}', encoding="utf-8")
+            (legacy / "external-budget.sqlite3").write_bytes(b"budget")
+            control = integrate_shared_control(local)
+            self.assertEqual(control, app / "control")
+            self.assertEqual((control / "owner.json").read_text(encoding="utf-8"), '{"project_root": "x"}')
+            self.assertEqual((control / "external-budget.sqlite3").read_bytes(), b"budget")
+            self.assertFalse(legacy.exists())
+            again = integrate_shared_control(local)
+            self.assertEqual(again, control)
+            self.assertTrue(control.joinpath("owner.json").is_file())
+
+    def test_legacy_shared_and_control_with_contents_stay_untouched(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            local = Path(workspace).resolve()
+            control = local / "live-recorder-windows" / "control"
+            control.mkdir(parents=True)
+            (control / "owner.json").write_text("new", encoding="utf-8")
+            legacy = local / "live-recorder-windows-shared"
+            legacy.mkdir()
+            (legacy / "owner.json").write_text("old", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                integrate_shared_control(local)
+            self.assertEqual((control / "owner.json").read_text(encoding="utf-8"), "new")
+            self.assertEqual((legacy / "owner.json").read_text(encoding="utf-8"), "old")
+
+    def test_locked_legacy_shared_remains_until_it_can_move(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            local = Path(workspace).resolve()
+            app = local / "live-recorder-windows"
+            app.mkdir()
+            legacy = local / "live-recorder-windows-shared"
+            legacy.mkdir()
+            (legacy / "owner.json").write_text("old", encoding="utf-8")
+            original = Path.rename
+
+            def refuse(self, target):
+                if Path(self) == legacy:
+                    raise PermissionError("locked")
+                return original(self, target)
+
+            with patch.object(Path, "rename", refuse):
+                found = integrate_shared_control(local)
+            self.assertEqual(found, legacy)
+            self.assertFalse((app / "control").exists())
+            moved = integrate_shared_control(local)
+            self.assertEqual(moved, app / "control")
+            self.assertEqual((moved / "owner.json").read_text(encoding="utf-8"), "old")
+            self.assertFalse(legacy.exists())

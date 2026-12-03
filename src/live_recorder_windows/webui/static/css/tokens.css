@@ -1,4 +1,4 @@
-/* 採用UI C2 Telemetry Console のデザイントークン（単一ライトテーマ）。画面側で数値を直書きせずここを参照する。 */
+/* 採用UI A-2 Heritage Grouped のデザイントークン（単一ライトテーマ）。画面側で数値を直書きせずここを参照する。 */
 :root {
   --lr-bg: #F5F6F8;
   --lr-sidebar: #EEF0F3;
@@ -8,6 +8,7 @@
   --lr-selected: #E8EBF0;
   --lr-border: #E2E6EC;
   --lr-border-strong: #CDD3DD;
+  --lr-control-border: #7C879A;
 
   --lr-text: #121926;
   --lr-text-sub: #4F5B6D;
@@ -16,6 +17,16 @@
 
   --lr-accent: #3550D4;
   --lr-accent-hover: #3048C4;
+  /* 保存容量の内訳。順位の識別色であり、使用率や稼働状態の意味色ではない。
+     彩度を抑えた多色で隣り合う区間の色相を変え、区間の境目は白線で区切る。その他は無彩色に退かせる。 */
+  --lr-share-0: #3550D4;
+  --lr-share-1: #2E9C8F;
+  --lr-share-2: #D08A2E;
+  --lr-share-3: #8E6BC7;
+  --lr-share-4: #5B8FC9;
+  --lr-share-other: #C9CED6;
+  /* 字幕の発話区分の文字色（内訳色とは独立）。 */
+  --lr-speech: #5C4D9A;
   --lr-accent-soft: rgb(53 80 212 / 8%);
   --lr-focus: #3D5AE0;
   --lr-on-accent: #FFFFFF;
@@ -43,13 +54,22 @@
   /* 余白スケール・角丸・寸法 */
   --lr-s1: 4px; --lr-s2: 8px; --lr-s3: 12px; --lr-s4: 16px; --lr-s5: 20px; --lr-s6: 24px; --lr-s7: 32px;
   --lr-r-sm: 4px; --lr-r-md: 6px; --lr-r-lg: 8px; --lr-r-dialog: 12px;
-  --lr-sidebar-w: 224px;
+  --lr-sidebar-w: 232px;
   --lr-topbar-h: 52px;
   --lr-content-max: 1320px;
   --lr-control-h: 36px;
   --lr-control-h-sm: 30px;
   --lr-shadow-float: 0 4px 14px rgb(18 25 38 / 9%);
+  --lr-shadow-raised: 0 1px 2px rgb(18 25 38 / 8%);
   --lr-motion: 140ms ease;
+  --lr-on-dark-error: #FF8A92;
+
+  /* A-2 のグループ行。数値・状態の列は固定トラックで揃える（内容幅にしない）。 */
+  --lr-row-pad-x: 18px;
+  --lr-trio-w: 300px;
+  --lr-chips-w: 284px;
+  --lr-danger-hover: #A82B34;
+  --lr-error-text: #8F1D27;
 }
 
 html { font-size: 16px; }
