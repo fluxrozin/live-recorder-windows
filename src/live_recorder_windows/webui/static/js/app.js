@@ -1778,10 +1778,360 @@
     });
   }
 
+  // ---------- ログの日時（西暦。ブラウザの日時選択は日本語表示で和暦を出す） ----------
+  function mountLogDateTimes() {
+    const fields = $$("[data-dt-field]");
+    if (!fields.length) return;
+    const week = ["日", "月", "火", "水", "木", "金", "土"];
+    const pad = (value) => String(value).padStart(2, "0");
+    const parse = (raw) => {
+      const match = /^(\d{4})[-/](\d{2})[-/](\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?$/.exec(raw.trim());
+      if (!match) return null;
+      const year = Number(match[1]);
+      const month = Number(match[2]);
+      const day = Number(match[3]);
+      const date = new Date(year, month - 1, day);
+      if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) return null;
+      const hour = match[4] === undefined ? 0 : Number(match[4]);
+      const minute = match[5] === undefined ? 0 : Number(match[5]);
+      const second = match[6] === undefined ? 0 : Number(match[6]);
+      if (hour > 23 || minute > 59 || second > 59) return null;
+      return { year, month, day, hour, minute, second };
+    };
+    let active = null;
+
+    function place(pop, anchor) {
+      const rect = anchor.getBoundingClientRect();
+      const width = pop.offsetWidth;
+      const height = pop.offsetHeight;
+      let left = rect.left;
+      let top = rect.bottom + 4;
+      if (left + width > window.innerWidth - 8) left = Math.max(8, window.innerWidth - width - 8);
+      if (top + height > window.innerHeight - 8) top = Math.max(8, rect.top - height - 4);
+      pop.style.left = `${Math.round(left)}px`;
+      pop.style.top = `${Math.round(top)}px`;
+    }
+    function close() {
+      if (!active) return;
+      active.pop.hidden = true;
+      active.button.setAttribute("aria-expanded", "false");
+      active = null;
+    }
+
+    for (const field of fields) {
+      const input = $("input", field);
+      const button = $(".dt-open", field);
+      const pop = $(".dt-pop", field);
+      const dateOnly = field.dataset.dtField === "date";
+      const stamp = (value) => {
+        const day = `${value.year}/${pad(value.month)}/${pad(value.day)}`;
+        if (dateOnly) return day;
+        return `${day} ${pad(value.hour)}:${pad(value.minute)}:${pad(value.second)}`;
+      };
+      let parts = parse(input.value);
+      const today = new Date();
+      let view = parts
+        ? { year: parts.year, month: parts.month }
+        : { year: today.getFullYear(), month: today.getMonth() + 1 };
+      let mode = "days";
+      let yearStart = 1;
+      button.setAttribute("aria-expanded", "false");
+
+      function write(next) {
+        parts = next;
+        input.value = stamp(next);
+      }
+      function shift(delta) {
+        const index = view.year * 12 + (view.month - 1) + delta;
+        const year = Math.floor(index / 12);
+        if (year < 1 || year > 9999) return false;
+        view = { year, month: (index % 12) + 1 };
+        return true;
+      }
+      function withinYear(year) {
+        return year >= 1 && year <= 9999;
+      }
+      function canPage(delta) {
+        if (mode === "years") {
+          const next = yearStart + delta * 12;
+          return next >= 1 && next <= 9988;
+        }
+        if (mode === "months") return withinYear(view.year + delta);
+        const index = view.year * 12 + (view.month - 1) + delta;
+        return withinYear(Math.floor(index / 12));
+      }
+      function render(focus) {
+        const year = view.year;
+        const month = view.month;
+        const blanks = new Date(year, month - 1, 1).getDay();
+        const days = new Date(year, month, 0).getDate();
+        const selected = parts && parts.year === year && parts.month === month ? parts.day : null;
+        pop.replaceChildren();
+        const head = document.createElement("div");
+        head.className = "dt-head";
+        const prev = document.createElement("button");
+        prev.type = "button";
+        prev.className = "btn btn-sm dt-nav-prev";
+        prev.textContent = "前";
+        const title = document.createElement("button");
+        title.type = "button";
+        title.className = "dt-title";
+        const next = document.createElement("button");
+        next.type = "button";
+        next.className = "btn btn-sm dt-nav-next";
+        next.textContent = "次";
+        if (mode === "months") {
+          prev.setAttribute("aria-label", "前の年");
+          next.setAttribute("aria-label", "次の年");
+          title.textContent = `${year}年`;
+          title.setAttribute("aria-label", `${year}年を選ぶ`);
+        } else if (mode === "years") {
+          prev.setAttribute("aria-label", "前の12年");
+          next.setAttribute("aria-label", "次の12年");
+          title.textContent = `${yearStart}–${yearStart + 11}`;
+          title.setAttribute("aria-label", "月の選択に戻る");
+        } else {
+          prev.setAttribute("aria-label", "前の月");
+          next.setAttribute("aria-label", "次の月");
+          title.textContent = `${year}年${month}月`;
+          title.setAttribute("aria-label", `${year}年${month}月を選ぶ`);
+        }
+        prev.disabled = !canPage(-1);
+        next.disabled = !canPage(1);
+        head.append(prev, title, next);
+        const grid = document.createElement("div");
+        let weekRow = null;
+        let focusEl = null;
+        const choice = (label, pressed, onClick) => {
+          const item = document.createElement("button");
+          item.type = "button";
+          item.className = "dt-choice";
+          item.textContent = label;
+          if (pressed) {
+            item.classList.add("is-selected");
+            item.setAttribute("aria-pressed", "true");
+            focusEl = item;
+          }
+          item.tabIndex = pressed ? 0 : -1;
+          item.addEventListener("click", onClick);
+          grid.append(item);
+          return item;
+        };
+        if (mode === "months") {
+          grid.className = "dt-choices";
+          for (let itemMonth = 1; itemMonth <= 12; itemMonth += 1) {
+            choice(`${itemMonth}月`, itemMonth === month, () => {
+              view = { year, month: itemMonth };
+              mode = "days";
+              render(parts && parts.year === year && parts.month === itemMonth ? parts.day : 1);
+            });
+          }
+        } else if (mode === "years") {
+          grid.className = "dt-choices";
+          for (let itemYear = yearStart; itemYear < yearStart + 12; itemYear += 1) {
+            choice(String(itemYear), itemYear === year, () => {
+              view = { year: itemYear, month };
+              mode = "months";
+              render(true);
+            });
+          }
+        } else {
+          weekRow = document.createElement("div");
+          weekRow.className = "dt-week";
+          for (const name of week) {
+            const cell = document.createElement("span");
+            cell.textContent = name;
+            weekRow.append(cell);
+          }
+          grid.className = "dt-days";
+          for (let index = 0; index < blanks; index += 1) grid.append(document.createElement("span"));
+          const dayFocus = typeof focus === "number" ? focus : (selected || 1);
+          for (let day = 1; day <= days; day += 1) {
+            const dayButton = document.createElement("button");
+            dayButton.type = "button";
+            dayButton.className = "dt-day";
+            dayButton.textContent = String(day);
+            dayButton.setAttribute("aria-label", `${year}年${month}月${day}日`);
+            if (day === selected) {
+              dayButton.classList.add("is-selected");
+              dayButton.setAttribute("aria-pressed", "true");
+            }
+            dayButton.tabIndex = day === dayFocus ? 0 : -1;
+            if (dayButton.tabIndex === 0) focusEl = dayButton;
+            dayButton.addEventListener("click", () => {
+              write({
+                year, month, day,
+                hour: parts ? parts.hour : 0,
+                minute: parts ? parts.minute : 0,
+                second: parts ? parts.second : 0,
+              });
+              if (dateOnly) {
+                close();
+                button.focus();
+                return;
+              }
+              render(day);
+            });
+            grid.append(dayButton);
+          }
+        }
+        let time = null;
+        if (!dateOnly) {
+        time = document.createElement("div");
+        time.className = "dt-time";
+        for (const [label, key, max] of [["時", "hour", 23], ["分", "minute", 59], ["秒", "second", 59]]) {
+          const wrap = document.createElement("label");
+          wrap.className = "dt-unit";
+          const caption = document.createElement("span");
+          caption.textContent = label;
+          const number = document.createElement("input");
+          number.className = "input";
+          number.type = "number";
+          number.min = "0";
+          number.max = String(max);
+          number.step = "1";
+          number.dataset.unit = key;
+          number.value = pad(parts ? parts[key] : 0);
+          number.setAttribute("aria-label", label);
+          number.addEventListener("change", () => {
+            const parsedNumber = Math.trunc(Number(number.value));
+            const value = Math.min(max, Math.max(0, Number.isFinite(parsedNumber) ? parsedNumber : 0));
+            const had = parts;
+            const base = had || { year: view.year, month: view.month, day: 1, hour: 0, minute: 0, second: 0 };
+            write({ ...base, [key]: value });
+            if (!had) {
+              render(base.day);
+              $(`[data-unit="${key}"]`, pop).focus();
+            } else number.value = pad(value);
+          });
+          wrap.append(caption, number);
+          time.append(wrap);
+        }
+        }
+        const foot = document.createElement("div");
+        foot.className = "dt-foot";
+        const clear = document.createElement("button");
+        clear.type = "button";
+        clear.className = "btn btn-sm dt-clear";
+        clear.textContent = "クリア";
+        foot.append(clear);
+        const body = [head];
+        if (weekRow) body.push(weekRow);
+        body.push(grid);
+        if (time) body.push(time);
+        body.push(foot);
+        pop.append(...body);
+        if (focus === true && !focusEl) {
+          focusEl = grid.querySelector("button");
+          if (focusEl) focusEl.tabIndex = 0;
+        }
+        title.addEventListener("click", () => {
+          if (mode === "days") mode = "months";
+          else if (mode === "months") {
+            yearStart = Math.min(9988, Math.max(1, year - 5));
+            mode = "years";
+          } else mode = "months";
+          render(true);
+        });
+        prev.addEventListener("click", () => {
+          if (mode === "years") {
+            if (!canPage(-1)) return;
+            yearStart -= 12;
+          } else if (mode === "months") {
+            if (!withinYear(year - 1)) return;
+            view = { year: year - 1, month };
+          } else if (!shift(-1)) return;
+          render();
+          $(".dt-nav-prev", pop).focus();
+        });
+        next.addEventListener("click", () => {
+          if (mode === "years") {
+            if (!canPage(1)) return;
+            yearStart += 12;
+          } else if (mode === "months") {
+            if (!withinYear(year + 1)) return;
+            view = { year: year + 1, month };
+          } else if (!shift(1)) return;
+          render();
+          $(".dt-nav-next", pop).focus();
+        });
+        clear.addEventListener("click", () => {
+          parts = null;
+          input.value = "";
+          render();
+          $(".dt-clear", pop).focus();
+        });
+        grid.addEventListener("keydown", (event) => {
+          const current = document.activeElement;
+          if (!current || !grid.contains(current)) return;
+          const buttons = [...grid.querySelectorAll("button")];
+          const index = buttons.indexOf(current);
+          const columns = grid.classList.contains("dt-days") ? 7 : 3;
+          const move = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -columns, ArrowDown: columns }[event.key];
+          const next = index + move;
+          if (index < 0 || move === undefined || next < 0 || next >= buttons.length) return;
+          const target = buttons[next];
+          event.preventDefault();
+          for (const item of buttons) item.tabIndex = -1;
+          target.tabIndex = 0;
+          target.focus();
+        });
+        if (focusEl && (typeof focus === "number" || focus === true)) focusEl.focus();
+      }
+      pop.addEventListener("keydown", (event) => {
+        if (event.key !== "Escape" || mode === "days") return;
+        event.stopPropagation();
+        event.preventDefault();
+        mode = mode === "years" ? "months" : "days";
+        render(mode === "days" ? undefined : true);
+        if (mode === "days") $(".dt-title", pop).focus();
+      });
+      button.addEventListener("click", () => {
+        if (active && active.field === field) {
+          close();
+          return;
+        }
+        const raw = input.value.trim();
+        if (!raw) parts = null;
+        else {
+          const parsed = parse(raw);
+          if (parsed) {
+            parts = parsed;
+            view = { year: parsed.year, month: parsed.month };
+          }
+        }
+        if (active) close();
+        mode = "days";
+        document.body.append(pop);
+        pop.hidden = false;
+        button.setAttribute("aria-expanded", "true");
+        active = { field, button, pop };
+        render(parts ? parts.day : 1);
+        place(pop, field);
+      });
+    }
+
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape" || !active) return;
+      const button = active.button;
+      close();
+      button.focus();
+    });
+    document.addEventListener("pointerdown", (event) => {
+      if (!active) return;
+      if (active.field.contains(event.target) || active.pop.contains(event.target)) return;
+      close();
+    });
+    const follow = () => { if (active) place(active.pop, active.field); };
+    window.addEventListener("resize", follow);
+    window.addEventListener("scroll", follow, true);
+  }
+
   // ---------- 起動 ----------
   state.recording = Number($("[data-rec-count]")?.dataset.recCount ?? NaN);
   if (Number.isNaN(state.recording)) state.recording = undefined;
   showFresh();
   tick();
+  mountLogDateTimes();
   connect();
 })();

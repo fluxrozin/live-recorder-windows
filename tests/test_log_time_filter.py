@@ -1,0 +1,159 @@
+"""ログの日付フィルタを、表示タイムゾーンの分・秒まで絞れることを検証する。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pytest
+from fastapi.testclient import TestClient
+
+from live_recorder_windows.database import open_database
+from live_recorder_windows.logs import read_logs
+from live_recorder_windows.recorder import Rejected
+from live_recorder_windows.runtime import Target, prepare_dedicated
+from live_recorder_windows.server import Service
+from live_recorder_windows.web import Web, _checked_log_when, log_when_input
+
+
+class _Zone:
+    def __init__(self, name: str):
+        self._zone = ZoneInfo(name)
+
+    def zone(self):
+        return self._zone
+
+
+def _bounds(start: str, end: str, zone: str = "Asia/Tokyo") -> tuple[str | None, str | None]:
+    return Web._log_range_utc(_Zone(zone), start, end)
+
+
+def test_log_when_accepts_date_minute_and_second_in_display_zone():
+    start, end = _bounds("2026-11-02", "2026-11-02")
+    assert start == "2026-11-01T15:00:00+00:00"
+    assert end == "2026-11-02T15:00:00+00:00"
+
+    start, end = _bounds("2026-11-02T10:00", "2026-11-02T10:00")
+    assert start == "2026-11-02T01:00:00+00:00"
+    assert end == "2026-11-02T01:01:00+00:00"
+
+    start, end = _bounds("2026-11-02T10:00:45", "2026-11-02T10:00:45")
+    assert start == "2026-11-02T01:00:45+00:00"
+    assert end == "2026-11-02T01:00:46+00:00"
+
+    start, end = _bounds("2026-11-02T10:00:30", "2026-11-02T10:00")
+    assert start == "2026-11-02T01:00:30+00:00"
+    assert end == "2026-11-02T01:01:00+00:00"
+
+
+def test_log_when_uses_first_valid_instant_across_dst():
+    gap_start, gap_end = _bounds("2026-03-08T02:30:00", "2026-03-08T02:30:00", "America/New_York")
+    assert gap_start == "2026-03-08T07:00:00+00:00"
+    assert gap_end == "2026-03-08T07:00:01+00:00"
+
+    folded, _ = _bounds("2026-11-01T01:30:00", "", "America/New_York")
+    assert folded == "2026-11-01T05:30:00+00:00"
+
+
+def test_log_when_rejects_invalid_or_reversed_range():
+    with pytest.raises(Rejected) as reversed_range:
+        _bounds("2026-11-02T10:00:46", "2026-11-02T10:00:45")
+    assert reversed_range.value.status == 422
+
+    for value in ("2026-02-31", "2026-11-02T25:00", "2026-11-02T10:00:00Z", "2026/11/02 25:00"):
+        with pytest.raises(Rejected) as rejected:
+            _checked_log_when(value)
+        assert rejected.value.status == 422
+
+
+def test_log_when_input_uses_slash_format_and_the_same_range():
+    assert log_when_input("", end=False) == ""
+    assert log_when_input("2026-11-02", end=False) == "2026/11/02 00:00:00"
+    assert log_when_input("2026/11/02", end=True) == "2026/11/02 23:59:59"
+    assert log_when_input("2026-11-02T10:00", end=False) == "2026/11/02 10:00:00"
+    assert log_when_input("2026/11/02 10:00", end=True) == "2026/11/02 10:00:59"
+    assert log_when_input("2026-11-02T10:00:45", end=True) == "2026/11/02 10:00:45"
+    assert _bounds("2026/11/02 10:00:45", "2026/11/02 10:00:45") == _bounds(
+        "2026-11-02T10:00:45", "2026-11-02T10:00:45",
+    )
+    assert _bounds(log_when_input("2026-11-02", end=False), log_when_input("2026-11-02", end=True)) == _bounds(
+        "2026-11-02", "2026-11-02",
+    )
+    assert _bounds("", log_when_input("2026-11-02T10:00", end=True)) == _bounds("", "2026-11-02T10:00")
+
+
+def test_read_logs_filters_to_the_specified_second(tmp_path):
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / "app.log").write_text(
+        "\n".join([
+            "2026-11-01T23:30:00+0900 INFO [fixture] previous-day",
+            "2026-11-02T00:30:00+0900 INFO [fixture] day-start",
+            "2026-11-02T10:00:44+0900 INFO [fixture] before-second",
+            "2026-11-02T10:00:45+0900 INFO [fixture] at-second",
+            "2026-11-02T10:00:45.900+0900 INFO [fixture] within-second",
+            "2026-11-02T10:00:46+0900 INFO [fixture] after-second",
+            "2026-11-02T10:01:00+0900 INFO [fixture] next-minute",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    start, end = _bounds("2026-11-02T10:00:45", "2026-11-02T10:00:45")
+    records, total, _, _ = read_logs(tmp_path, date_from_utc=start, date_to_utc=end)
+    assert total == 2
+    assert {item["message"] for item in records} == {"at-second", "within-second"}
+
+    minute_start, minute_end = _bounds("2026-11-02T10:00", "2026-11-02T10:00")
+    _, minute_total, _, _ = read_logs(tmp_path, date_from_utc=minute_start, date_to_utc=minute_end)
+    assert minute_total == 4
+
+    day_start, day_end = _bounds("2026-11-02", "2026-11-02")
+    day_records, day_total, _, _ = read_logs(tmp_path, date_from_utc=day_start, date_to_utc=day_end)
+    assert day_total == 6
+    assert "previous-day" not in {item["message"] for item in day_records}
+
+
+def test_logs_page_filters_by_local_time(tmp_path):
+    root = tmp_path.resolve() / "log-time"
+    prepare_dedicated(Path.cwd(), root, 18241)
+    target = Target.resolve(root)
+    _, settings = target.load()
+    data, state, rec = target.directories(settings)
+    data.mkdir(parents=True, exist_ok=True)
+    state.mkdir(parents=True, exist_ok=True)
+    engine = open_database(data / "live-recorder.sqlite3", 5000)
+    try:
+        service = Service(target, settings, engine, True, rec, data_dir=data, state_dir=state, allow_external=False)
+        log_dir = state / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        with (log_dir / "app.log").open("a", encoding="utf-8") as stream:
+            stream.write("2026-11-02T10:00:44+0900 INFO [fixture] before-second\n")
+            stream.write("2026-11-02T10:00:45+0900 INFO [fixture] at-second\n")
+            stream.write("2026-11-02T10:00:46+0900 INFO [fixture] after-second\n")
+        client = TestClient(service.app, base_url="http://127.0.0.1:18241")
+        page = client.get("/logs", params={"date_from": "2026-11-02T10:00:45", "date_to": "2026-11-02T10:00:45"})
+        assert page.status_code == 200
+        assert 'type="datetime-local"' not in page.text
+        assert page.text.count('data-dt-field') == 2
+        assert page.text.count('href="#i-calendar"') == 2
+        assert ">カレンダー</button>" not in page.text
+        assert 'value="2026/11/02 10:00:45"' in page.text
+        assert "at-second" in page.text
+        assert "before-second" not in page.text
+        assert "after-second" not in page.text
+
+        day = client.get("/logs", params={"date_from": "2026-11-02", "date_to": "2026-11-02"})
+        assert day.status_code == 200
+        assert 'value="2026/11/02 00:00:00"' in day.text
+        assert 'value="2026/11/02 23:59:59"' in day.text
+        assert "at-second" in day.text
+
+        assert client.get("/logs", params={"date_from": "2026-11-02T10:00:46", "date_to": "2026-11-02T10:00:45"}).status_code == 422
+        assert client.get("/logs", params={"date_from": "2026-02-31"}).status_code == 422
+        recordings = client.get("/recordings", params={"date_from": "2026/11/02", "date_to": "2026-11-02"})
+        assert recordings.status_code == 200
+        assert recordings.text.count('data-dt-field="date"') == 2
+        assert recordings.text.count('value="2026/11/02"') == 2
+        assert 'type="date"' not in recordings.text
+        assert client.get("/recordings", params={"date_from": "2026-11-02T10:00:45"}).status_code == 422
+    finally:
+        engine.dispose()

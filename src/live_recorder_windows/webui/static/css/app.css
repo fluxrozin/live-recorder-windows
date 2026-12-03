@@ -175,6 +175,31 @@ meter.meter-over::-moz-meter-bar { background: var(--lr-warn); }
 .logs-panel > [data-region="logs"] { display: contents; }
 .logs-panel .panel-head { order: 1; }
 .logs-panel > .filters { order: 2; padding: 12px 18px; border-bottom: 1px solid var(--lr-border); }
+.dt-field { position: relative; display: inline-flex; align-items: center; max-width: 100%; }
+.dt-field .input { width: 15rem; max-width: 100%; padding-right: 2.4rem; font-variant-numeric: tabular-nums; }
+.dt-field[data-dt-field="date"] .input { width: 9.5rem; }
+.dt-open { position: absolute; top: 2px; right: 2px; bottom: 2px; width: 2rem; min-width: 0; min-height: 0; height: auto; padding: 0; border: 0; background: transparent; }
+.dt-pop { position: fixed; z-index: 40; width: 18.5rem; max-width: calc(100vw - 16px); padding: 10px; display: flex; flex-direction: column; gap: 8px; border: 1px solid var(--lr-border); border-radius: var(--lr-r-lg); background: var(--lr-surface); color: var(--lr-text); box-shadow: var(--lr-shadow-float); }
+.dt-head { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 4px; }
+.dt-title { width: 100%; min-height: 2rem; margin: 0; padding: 0 4px; border: 0; border-radius: var(--lr-r-md); background: transparent; color: inherit; font: inherit; font-weight: 650; cursor: pointer; }
+.dt-title:hover { background: var(--lr-hover); }
+.dt-choices { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+.dt-choice { min-height: 2.25rem; border: 0; border-radius: var(--lr-r-md); background: transparent; color: var(--lr-text); font: inherit; cursor: pointer; }
+.dt-choice:hover { background: var(--lr-hover); }
+.dt-choice.is-selected, .dt-choice.is-selected:hover { background: var(--lr-accent); color: var(--lr-on-accent); }
+.dt-week, .dt-days { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); }
+.dt-week span { text-align: center; font-size: var(--lr-fs-caption); font-weight: 600; color: var(--lr-text-muted); }
+.dt-week span:first-child { color: var(--lr-rec); }
+.dt-week span:last-child { color: var(--lr-accent); }
+.dt-day { min-height: 2rem; border: 0; border-radius: var(--lr-r-md); background: transparent; color: var(--lr-text); font: inherit; cursor: pointer; }
+.dt-day:hover { background: var(--lr-hover); }
+.dt-day:nth-child(7n+1) { color: var(--lr-rec); }
+.dt-day:nth-child(7n) { color: var(--lr-accent); }
+.dt-day.is-selected, .dt-day.is-selected:hover { background: var(--lr-accent); color: var(--lr-on-accent); }
+.dt-time { display: flex; gap: 6px; }
+.dt-unit { display: flex; flex: 1; flex-direction: column; gap: 2px; font-size: var(--lr-fs-caption); font-weight: 600; color: var(--lr-text-muted); }
+.dt-unit input { width: 100%; font-variant-numeric: tabular-nums; }
+.dt-foot { display: flex; justify-content: flex-end; }
 .logs-panel .panel-body,
 .logs-panel .table-wrap,
 .logs-panel .empty,

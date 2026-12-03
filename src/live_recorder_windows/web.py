@@ -73,6 +73,9 @@ SESSION_ID = re.compile(r"[0-9a-f]{32}")
 # 実区間IDはセッション32桁 + "_" + 試行32桁で65文字。
 SEGMENT_ID = re.compile(r"[A-Za-z0-9_-]{8,65}")
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+LOG_WHEN_RE = re.compile(
+    r"(?P<y>\d{4})[-/](?P<m>\d{2})[-/](?P<d>\d{2})(?:[T ](?P<h>\d{2}):(?P<min>\d{2})(?::(?P<s>\d{2}))?)?"
+)
 NAV = [
     ("運用・データ", [("/", "dash", "ダッシュボード"), ("/streamers", "users", "配信者一覧"), ("/recordings", "film", "録画履歴"),
                   ("/subtitles", "caption", "字幕")]),
@@ -106,6 +109,86 @@ def monitor_badge(state: str, reason: str | None = None) -> tuple[str, str]:
     if state == "UNKNOWN" and reason == USER_NOT_FOUND_REASON:
         return "idle", "配信不可"
     return MONITOR_KIND.get(state, "warn"), MONITOR_LABEL.get(state, "状態不明")
+
+
+def _checked_log_when(value: str | None) -> str:
+    text = (value or "").strip()
+    if not text:
+        return ""
+    if LOG_WHEN_RE.fullmatch(text) is None:
+        raise Rejected(422, "日時は YYYY/MM/DD または YYYY/MM/DD HH:MM[:SS] で指定してください")
+    _parse_log_when(text)
+    return text
+
+
+def _parse_log_when(value: str) -> tuple[datetime, str] | None:
+    """空なら None。値があれば壁時計と精度（day / minute / second）を返す。"""
+    if not value:
+        return None
+    match = LOG_WHEN_RE.fullmatch(value)
+    if match is None:
+        raise Rejected(422, "存在しない日時です")
+    try:
+        day = date(int(match["y"]), int(match["m"]), int(match["d"]))
+        if match["h"] is None:
+            return datetime(day.year, day.month, day.day), "day"
+        second = int(match["s"]) if match["s"] is not None else 0
+        wall = datetime(day.year, day.month, day.day, int(match["h"]), int(match["min"]), second)
+    except ValueError:
+        raise Rejected(422, "存在しない日時です") from None
+    return wall, "minute" if match["s"] is None else "second"
+
+
+def _first_valid_utc(wall: datetime, zone) -> datetime:
+    """壁時計をUTCへ。曖昧なら最初の出現、欠落なら最初の有効時刻。"""
+    def matches(moment: datetime) -> datetime | None:
+        aware = moment.replace(tzinfo=zone, fold=0)
+        utc = aware.astimezone(UTC)
+        back = utc.astimezone(zone)
+        same = (
+            back.year, back.month, back.day, back.hour, back.minute, back.second, back.fold,
+        ) == (
+            moment.year, moment.month, moment.day, moment.hour, moment.minute, moment.second, 0,
+        )
+        return utc if same else None
+
+    found = matches(wall)
+    if found is not None:
+        return found
+    cursor = wall
+    for _ in range(3 * 60 * 60):
+        cursor += timedelta(seconds=1)
+        found = matches(cursor)
+        if found is not None:
+            return found
+    raise Rejected(422, "存在しない日時です")
+
+
+def _log_inclusive(parsed: tuple[datetime, str], zone) -> datetime:
+    wall, _precision = parsed
+    return _first_valid_utc(wall, zone)
+
+
+def _log_exclusive(parsed: tuple[datetime, str], zone) -> datetime:
+    wall, precision = parsed
+    if precision == "day":
+        nxt = wall.date() + timedelta(days=1)
+        return _first_valid_utc(datetime(nxt.year, nxt.month, nxt.day), zone)
+    start = _first_valid_utc(wall, zone)
+    return start + (timedelta(minutes=1) if precision == "minute" else timedelta(seconds=1))
+
+
+def log_when_input(value: str, *, end: bool) -> str:
+    """入力欄に出せる値。日付だけ・分だけの指定は、同じ範囲になる秒へ広げる。"""
+    parsed = _parse_log_when(value)
+    if parsed is None:
+        return ""
+    wall, precision = parsed
+    if precision == "second":
+        return wall.strftime("%Y/%m/%d %H:%M:%S")
+    if precision == "minute":
+        return wall.strftime("%Y/%m/%d %H:%M:") + ("59" if end else "00")
+    return wall.strftime("%Y/%m/%d ") + ("23:59:59" if end else "00:00:00")
 
 
 def monitor_resolved(state: str, reason: str | None = None) -> bool:
@@ -476,13 +559,28 @@ class Web:
     def _date_param(self, value: str | None) -> str:
         if not value:
             return ""
-        if not DATE_RE.fullmatch(value):
-            raise Rejected(422, "日付は YYYY-MM-DD 形式で指定してください")
+        text = value.strip().replace("/", "-")
+        if not DATE_RE.fullmatch(text):
+            raise Rejected(422, "日付は YYYY/MM/DD で指定してください")
         try:
-            date.fromisoformat(value)
+            parsed = date.fromisoformat(text)
         except ValueError:
             raise Rejected(422, "存在しない日付です") from None
-        return value
+        return parsed.isoformat()
+
+    def _log_range_utc(self, date_from: str, date_to: str) -> tuple[str | None, str | None]:
+        """ログの日付または日時を、表示タイムゾーンのUTC境界へ変換する。終了は指定した単位の終わり未満。"""
+        start = _parse_log_when(date_from)
+        end = _parse_log_when(date_to)
+        zone = self.zone()
+        start_at = _log_inclusive(start, zone) if start else None
+        end_bound = _log_exclusive(end, zone) if end else None
+        if start_at is not None and end_bound is not None and start_at >= end_bound:
+            raise Rejected(422, "開始は終了以前を指定してください")
+        return (
+            start_at.isoformat() if start_at is not None else None,
+            end_bound.isoformat() if end_bound is not None else None,
+        )
 
     def _date_range_utc(self, date_from: str, date_to: str) -> tuple[str | None, str | None]:
         """表示タイムゾーンのYYYY-MM-DDを厳密解釈し、[from 00:00, (to+1d) 00:00) のUTC境界へ変換する。"""
@@ -1109,9 +1207,9 @@ class Web:
         origin = (params.get("origin") or "").strip()
         if origin not in ("", *[key for key, _label in LOG_ORIGINS]):
             raise Rejected(422, "ログのソースが不正です")
-        date_from = self._date_param(params.get("date_from"))
-        date_to = self._date_param(params.get("date_to"))
-        from_utc, to_utc = self._date_range_utc(date_from, date_to)
+        date_from = _checked_log_when(params.get("date_from"))
+        date_to = _checked_log_when(params.get("date_to"))
+        from_utc, to_utc = self._log_range_utc(date_from, date_to)
         entries, total, files, report = await asyncio.to_thread(
             read_logs, self.service.state_dir, level=level, query=q, source=source, origin=origin,
             date_from=date_from, date_to=date_to, date_from_utc=from_utc, date_to_utc=to_utc,
@@ -1120,7 +1218,10 @@ class Web:
         return {
             "entries": entries, "total": total, "files": files, "report": report,
             "level": level, "q": q, "source": source, "origin": origin, "origins": LOG_ORIGINS,
-            "date_from": date_from, "date_to": date_to, "levels": LOG_LEVELS,
+            "date_from": date_from, "date_to": date_to,
+            "date_from_input": log_when_input(date_from, end=False),
+            "date_to_input": log_when_input(date_to, end=True),
+            "levels": LOG_LEVELS,
             "page": page, "size": size, "pages": max(1, math.ceil(total / size)),
         }
 
