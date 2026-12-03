@@ -32,6 +32,7 @@ from . import streamers as streamer_svc
 from .configuration import CHOICES, configured_path, normalize_operating_config, read_toml, validate
 from .database import broadcasts, comments, segments, sessions, streamers
 from .files import checked_local_path
+from .folder_dialog import FolderDialogBusy, pick_folder
 from .host_resources import sample_resources
 from .logs import LEVELS as LOG_LEVELS
 from .logs import LOG_ORIGINS, read_logs
@@ -215,6 +216,7 @@ class Web:
         self._dashboard_diagnostics_cache = None
         self._dashboard_diagnostics_expires = 0.0
         self.asset_v = asset_version()
+        self.pick_folder = pick_folder
         self.env = Environment(loader=FileSystemLoader(ROOT / "templates"), autoescape=select_autoescape(["html"]), trim_blocks=True, lstrip_blocks=True)
         self.env.filters.update(
             dt=self.dt, dtms=self.dtms, size=self.size, hms=self.hms, cue=self.cue_clock,
@@ -279,6 +281,7 @@ class Web:
         app.add_api_route("/api/v1/speech/retry-failed", self.api_retry_failed_speech, methods=["POST"], status_code=202)
         app.add_api_route("/api/v1/models/{model_name}/download", self.api_model_download, methods=["POST"], status_code=202)
         app.add_api_route("/api/v1/settings", self.api_save_settings, methods=["PUT"])
+        app.add_api_route("/api/v1/settings/recording-root/browse", self.api_browse_recording_root, methods=["POST"])
         app.add_api_route("/api/v1/credentials/{ref}", self.api_secret_write, methods=["PUT"])
         app.add_api_route("/api/v1/credentials/{ref}", self.api_secret_delete, methods=["DELETE"])
 
@@ -1264,6 +1267,43 @@ class Web:
         model = self.settings_model()
         return {"revision": model["revision"], "values": {row["key"]: row["value"] for row in model["rows"]},
                 "effective": {row["key"]: row["effective"] for row in model["rows"]}}
+
+    def _browse_start(self, initial: str) -> str | None:
+        if not initial:
+            return None
+        try:
+            path = checked_local_path(configured_path(initial))
+        except ValueError:
+            return None
+        if path.is_dir():
+            return str(path)
+        if path.parent.is_dir():
+            return str(path.parent)
+        return None
+
+    async def api_browse_recording_root(self, request: Request):
+        body = await self.read_json(request)
+        initial = body.get("initial", "")
+        if not set(body).issubset({"initial"}) or type(initial) is not str or len(initial) > 32767:
+            raise Rejected(422, "保存先の選択要求が不正です")
+        try:
+            chosen = await asyncio.to_thread(self.pick_folder, self._browse_start(initial))
+        except FolderDialogBusy as exc:
+            raise Rejected(409, "フォルダの選択を完了してください") from exc
+        except OSError as exc:
+            logger.warning("folder dialog failed winerror=%s", getattr(exc, "winerror", None))
+            raise Rejected(503, "フォルダを選択できませんでした") from exc
+        if chosen is None:
+            return {"cancelled": True}
+        if type(chosen) is not str or not chosen or len(chosen) > 32767:
+            raise Rejected(422, "選んだフォルダは保存先に使えません")
+        try:
+            path = checked_local_path(configured_path(chosen))
+        except ValueError as exc:
+            raise Rejected(422, "選んだフォルダは保存先に使えません") from exc
+        if not path.is_dir() or len(str(path)) > 260:
+            raise Rejected(422, "選んだフォルダは保存先に使えません")
+        return {"cancelled": False, "path": str(path)}
 
     def _atomic_update_toml(self, updater) -> dict:
         with self._config_lock:

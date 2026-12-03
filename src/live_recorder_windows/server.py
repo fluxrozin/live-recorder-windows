@@ -91,6 +91,7 @@ MUTATIONS = [
     ("POST", re.compile(r"/api/v1/speech/retry-failed")),
     ("POST", re.compile(r"/api/v1/models/[a-z0-9-]{2,40}/download")),
     ("PUT", re.compile(r"/api/v1/settings")),
+    ("POST", re.compile(r"/api/v1/settings/recording-root/browse")),
     ("PUT", re.compile(r"/api/v1/credentials/[a-z_]{1,40}")),
     ("DELETE", re.compile(r"/api/v1/credentials/[a-z_]{1,40}")),
 ]

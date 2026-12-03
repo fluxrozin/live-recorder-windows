@@ -20,7 +20,7 @@ def display_token(value):
 # (完全キー, 表示名, 補足, カテゴリ番号, 種別, 単位, 反映, 稼働中に反映するか)
 FIELDS = [
     ("recording.recording_quality", "録画品質", "Streamlinkへ渡す品質指定", 0, "select", "", "次の録画試行から", True),
-    ("paths.recording_root", "保存先", "確定した録画・字幕の保存先（Windowsローカルの絶対パス）", 0, "path", "", "新規セッションから", True),
+    ("paths.recording_root", "保存先", "確定した録画・字幕を置くフォルダ。フォルダを選択して指定します。", 0, "path", "", "新規セッションから", True),
     ("storage.min_free_gib", "最低空き容量", "下回ると新規録画を抑止", 0, "number", "GiB", "次回の容量確認から", True),
     ("storage.archive_retention_days", "アーカイブ保存期限", "確定終了からの日数（0は無期限）", 0, "int", "日", "次回の保守から", True),
     ("storage.auto_delete_enabled", "自動削除", "保存期限を過ぎた、または最低空き容量を下回ったアーカイブの一括自動削除", 0, "bool", "", "次回の保守から", True),

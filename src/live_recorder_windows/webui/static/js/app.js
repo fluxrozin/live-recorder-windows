@@ -66,9 +66,9 @@
     $("#toasts").append(item);
     updateTimer();
   }
-  async function api(method, url, data) {
+  async function api(method, url, data, timeout = TIMEOUT) {
     const response = await fetch(url, {
-      method, cache: "no-store", signal: AbortSignal.timeout(TIMEOUT),
+      method, cache: "no-store", signal: AbortSignal.timeout(timeout),
       headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
       body: data === undefined ? undefined : JSON.stringify(data),
     });
@@ -825,6 +825,7 @@
     const panels = $$("[role=tabpanel]", scope);
     const saveButton = $("#save");
     const discardButton = $("#discard");
+    const browseButton = $("[data-browse-folder]", scope);
     let revision = scope.dataset.revision;
     let saving = false;
     const read = (field) => field.dataset.kind === "bool" ? field.checked : field.value;
@@ -857,6 +858,7 @@
       $("#save-text").textContent = saving ? "保存中…" : errors ? `入力エラー ${errors}件（未保存 ${total}件）` : total ? `未保存 ${total}件` : $("#save-text").dataset.result || "変更なし";
       saveButton.disabled = saving || !total;
       discardButton.disabled = saving || !total;
+      if (browseButton) browseButton.disabled = saving || browseButton.dataset.busy === "1";
       window.onbeforeunload = (total || reorder.status === "editing" || reorder.status === "saving")
         ? (event) => { event.preventDefault(); }
         : null;
@@ -890,6 +892,36 @@
       });
     });
     fields.forEach((field) => field.addEventListener("input", () => { clearError(field); delete $("#save-text").dataset.result; refresh(); }));
+    if (browseButton) {
+      browseButton.addEventListener("click", async () => {
+        const field = document.getElementById(browseButton.getAttribute("aria-controls"));
+        if (!field || saving || browseButton.dataset.busy === "1") return;
+        browseButton.dataset.busy = "1";
+        clearError(field);
+        delete $("#save-text").dataset.result;
+        refresh();
+        let result;
+        try {
+          result = await api("POST", "/api/v1/settings/recording-root/browse", { initial: field.value }, 600000);
+        } catch {
+          result = { ok: false, status: 0 };
+        }
+        browseButton.dataset.busy = "0";
+        if (result.ok && result.json?.cancelled) {
+          refresh();
+          return;
+        }
+        if (result.ok && typeof result.json?.path === "string" && result.json.path) {
+          field.value = result.json.path;
+          field.dispatchEvent(new Event("input", { bubbles: true }));
+          return;
+        }
+        field.setAttribute("aria-invalid", "true");
+        $(`[data-error-for="${field.dataset.key}"]`, scope).textContent = result.ok ? "フォルダを選択できませんでした" : errorText(result);
+        refresh();
+        field.focus();
+      });
+    }
     function clearError(field) {
       field.removeAttribute("aria-invalid");
       $(`[data-error-for="${field.dataset.key}"]`, scope).textContent = "";
