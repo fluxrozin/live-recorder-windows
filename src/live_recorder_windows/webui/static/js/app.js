@@ -582,6 +582,105 @@
   }
   setInterval(tick, 1000);
 
+  // ---------- 字幕ビューワー：発話の試聴 ----------
+  // プレイヤーは部分更新の外に1つだけ置く。行の差し替え・続き読込の後も、再生中のcueを
+  // 区間＋cue＋字幕世代で探して表示を戻し、字幕世代が変わったら止める。
+  const speechPlayer = $("[data-speech-player]");
+  let speechPlaying = null;
+  const speechKey = (button) => `${button.dataset.speechPreview}|${button.dataset.cue}|${button.dataset.gen}`;
+  function paintSpeech() {
+    let found = false;
+    for (const button of $$("[data-speech-preview]")) {
+      const on = speechPlaying !== null && speechKey(button) === speechPlaying.key;
+      found ||= on;
+      button.setAttribute("aria-pressed", on ? "true" : "false");
+      if (on && speechPlaying.loading) button.setAttribute("aria-busy", "true");
+      else button.removeAttribute("aria-busy");
+      button.title = on ? "停止" : "試聴";
+      $("use", button)?.setAttribute("href", on ? "#i-stop" : "#i-play");
+      button.closest("tr")?.classList.toggle("is-playing", on);
+    }
+    return found;
+  }
+  function stopSpeech() {
+    speechPlaying = null;
+    if (speechPlayer) {
+      speechPlayer.pause();
+      speechPlayer.removeAttribute("src");
+      speechPlayer.load();
+    }
+    paintSpeech();
+  }
+  async function reportSpeechError(entry) {
+    if (!entry || entry.reported) return;
+    entry.reported = true;
+    if (speechPlaying === entry) {
+      speechPlaying = null;
+      paintSpeech();
+    }
+    // 音声要素は失敗理由を返さないため、同じURLを1回だけ取り直して理由を出す。
+    let message = "試聴用の音声を再生できませんでした";
+    try {
+      const response = await fetch(entry.url, { cache: "no-store" });
+      if (!response.ok) {
+        const json = await response.json().catch(() => null);
+        if (json?.error?.message) message = json.error.message;
+      }
+    } catch { /* 既定の文言を使う */ }
+    toast(message, true);
+  }
+  async function playSpeech(button) {
+    const params = new URLSearchParams({ generation: button.dataset.gen });
+    const entry = {
+      key: speechKey(button), gen: button.dataset.gen, segment: button.dataset.speechPreview, loading: true, reported: false,
+      url: `/api/v1/segments/${encodeURIComponent(button.dataset.speechPreview)}/speech-cues/${encodeURIComponent(button.dataset.cue)}/preview?${params}`,
+    };
+    speechPlaying = entry;
+    speechPlayer.src = entry.url;
+    paintSpeech();
+    try {
+      await speechPlayer.play();
+    } catch (error) {
+      if (speechPlaying !== entry || error?.name === "AbortError") return;
+      if (error?.name === "NotAllowedError") {
+        speechPlaying = null;
+        paintSpeech();
+        toast("ブラウザが音声の再生を許可しませんでした", true);
+      } else reportSpeechError(entry);
+    }
+  }
+  if (speechPlayer) {
+    speechPlayer.addEventListener("playing", () => {
+      if (speechPlaying) {
+        speechPlaying.loading = false;
+        paintSpeech();
+      }
+    });
+    speechPlayer.addEventListener("ended", () => {
+      speechPlaying = null;
+      paintSpeech();
+    });
+    speechPlayer.addEventListener("error", () => {
+      if (speechPlaying && speechPlayer.getAttribute("src") === speechPlaying.url) reportSpeechError(speechPlaying);
+    });
+    document.addEventListener("click", (event) => {
+      const button = event.target.closest("[data-speech-preview]");
+      if (!button) return;
+      if (speechPlaying?.key === speechKey(button)) stopSpeech();
+      else playSpeech(button);
+    });
+    const cues = $("[data-region='subtitle-cues']");
+    if (cues) {
+      new MutationObserver(() => {
+        if (!speechPlaying || paintSpeech()) return;
+        const playing = speechPlaying;
+        const regenerated = $$("[data-speech-preview]", cues)
+          .some((button) => button.dataset.speechPreview === playing.segment && button.dataset.gen !== playing.gen);
+        if (regenerated) stopSpeech();
+      }).observe(cues, { childList: true, subtree: true });
+    }
+  }
+
   function syncSpeechRetry(scope) {
     const source = $("[data-speech-failed]", scope);
     const button = $("#retry-failed-speech");

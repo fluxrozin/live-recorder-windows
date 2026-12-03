@@ -267,6 +267,68 @@ class MediaTools:
                     job.close()
         return destination
 
+    def extract_clip(self, source: Path, destination: Path, start_ms: int, end_ms: int, timeout: float) -> Path:
+        """発話試聴用に、音声字幕と同じ時刻基準の範囲だけを48kHzステレオWAVへ切り出す。
+
+        `extract_wav` は映像の先頭パケットを0秒とし、音声のずれを詰めるか空白で埋める
+        （ずれが20ms以下なら音声の先頭が0秒）。同じ原点を求め、入力側の -ss で目的の
+        位置へ直接シークして全編のデコードを避ける。
+        """
+        source = checked_local_path(source)
+        destination = checked_local_path(destination)
+        if end_ms <= start_ms or start_ms < 0:
+            raise ValueError("試聴範囲が不正です")
+        deadline = time.monotonic() + timeout
+        origin, file_start = self._clip_origin(source, timeout)
+        seek = max(0.0, origin + start_ms / 1000 - file_start)
+        command = [
+            str(self.ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-protocol_whitelist", "file,pipe", "-ss", f"{seek:.3f}", "-i", str(source),
+            "-map", "0:a:0", "-vn", "-t", f"{(end_ms - start_ms) / 1000:.3f}",
+            # 範囲の先頭が音声開始より前なら、0秒から無音で埋めて時刻を揃える
+            "-af", "aresample=async=1:first_pts=0:osr=48000", "-ac", "2",
+            "-c:a", "pcm_s16le", "-f", "wav", str(destination),
+        ]
+        job = Job()
+        with tempfile.TemporaryFile(dir=destination.parent) as err_fp:
+            proc = subprocess.Popen(
+                command, stdout=subprocess.DEVNULL, stderr=err_fp,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            try:
+                job.attach(proc)
+                while proc.poll() is None:
+                    if time.monotonic() >= deadline:
+                        job.close()
+                        proc.wait(timeout=5)
+                        raise subprocess.TimeoutExpired(proc.args, timeout)
+                    time.sleep(0.05)
+                if proc.returncode != 0:
+                    detail = _summarize_stderr(_stderr_tail(err_fp)) or f"ffmpeg が終了コード {proc.returncode} で失敗しました"
+                    raise RuntimeError(detail)
+            finally:
+                if job.handle:
+                    job.close()
+        return destination
+
+    def _clip_origin(self, source: Path, timeout: float) -> tuple[float, float]:
+        """音声字幕の0秒に当たる媒体時刻と、ファイルの開始時刻（-ss の基準）を秒で返す。"""
+        video_packet = self._packet_start(source, "v:0", timeout)
+        audio_packet = self._packet_start(source, "a:0", timeout)
+        video_declared, audio_declared = self._declared_starts(source, timeout)
+        video = video_packet if video_packet is not None else video_declared
+        audio = audio_packet if audio_packet is not None else audio_declared
+        payload = self._probe_json(source, ["-show_entries", "format=start_time"], timeout)
+        file_start = finite_seconds((payload.get("format") or {}).get("start_time"))
+        if file_start is None:
+            known = [value for value in (video, audio) if value is not None]
+            file_start = min(known) if known else 0.0
+        if audio is None:
+            return file_start, file_start
+        if video is None or abs(av_skew_ms(video, audio)) <= 20:
+            return audio, file_start
+        return video, file_start
+
     def _av_skew_ms(self, source: Path, timeout: float) -> int:
         """先頭パケットPTSから音声が映像よりどれだけ遅れるか（ミリ秒、音声先行は負）。"""
         video_packet = self._packet_start(source, "v:0", timeout)

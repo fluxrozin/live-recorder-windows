@@ -45,8 +45,21 @@ from .speech_quality import abnormal_cue_summaries, quality_counts
 
 logger = logging.getLogger("live_recorder_windows")
 
+# 発話試聴（拡張ASS設計「試聴とサンプル選択」）：前後の余白と1回の上限。サンプル範囲には含めない。
+PREVIEW_PAD_MS = 1000
+PREVIEW_MAX_MS = 30_000
+PREVIEW_WAIT_SECONDS = 10.0
+PREVIEW_TIMEOUT_SECONDS = 20.0
+
 SRT_TIME_RE = re.compile(r"^(\d{2}):(\d{2}):(\d{2}),(\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2}),(\d{3})$")
 ASS_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def speech_generation(seg) -> str | None:
+    """管理済み音声SRTの世代（所有ファイルの識別子）。パスやファイル名は含めない。"""
+    row = seg._mapping if hasattr(seg, "_mapping") else seg
+    volume, file = row["speech_volume_id"], row["speech_file_id"]
+    return f"{volume}-{file}" if volume and file else None
 
 
 def _environment_block(reason: str | None) -> bool:
@@ -351,6 +364,7 @@ class SubtitlePipeline:
         self.transcribe_fn = transcribe_fn
         self.archive_control = archive_control
         self.work_dir = work_dir
+        self._preview_slot = threading.Semaphore(1)
         self._gpu_occupancy = gpu_occupancy or query_cuda_occupancy
         self._cuda_block = cuda_start_block if gpu_occupancy is None else None
         self._gpu_idle_since: float | None = None
@@ -1502,7 +1516,76 @@ class SubtitlePipeline:
             "write_delta_label": format_write_delta(delta),
             "display_ms": display_ms,
             "in_file_comments": sum(1 for item in placements if item.in_file),
+            "speech_generation": speech_generation(seg) if speech_cues else None,
         }
+
+    def speech_preview(self, segment_id: str, cue_index: int, generation: str) -> bytes:
+        """所有確認済みの音声SRTのcueを、確定録画から前後の余白付きで切り出したWAVを返す。
+
+        LookupError=区間なし、ValueError=cue・範囲の不正、RuntimeError=世代不一致・削除中・
+        録画を利用できない・切り出し失敗。
+        """
+        with self.engine.connect() as connection:
+            seg = connection.execute(sa.select(segments).where(segments.c.id == segment_id)).first()
+            sess = (
+                connection.execute(sa.select(sessions.c.ended_at).where(sessions.c.id == seg.session_id)).first()
+                if seg is not None else None
+            )
+        if seg is None or seg.state != "valid" or not seg.path or sess is None or sess.ended_at is None:
+            raise LookupError("対象の録画区間が見つかりません")
+        if not self._preview_slot.acquire(timeout=PREVIEW_WAIT_SECONDS):
+            raise RuntimeError("別の試聴を準備中です。少し待ってから再生してください")
+        try:
+            with self._session_lock(seg.session_id):
+                if self._archive_deletion_recorded(seg.session_id):
+                    raise RuntimeError("アーカイブの削除処理が開始されているため試聴できません")
+                with self.engine.connect() as connection:
+                    seg = connection.execute(sa.select(segments).where(segments.c.id == segment_id)).first()
+                if seg is None or seg.state != "valid" or not seg.path:
+                    raise LookupError("対象の録画区間が見つかりません")
+                if not seg.speech_path or not seg.speech_volume_id or not seg.speech_file_id:
+                    raise RuntimeError("音声字幕が更新されました。表示を更新してください")
+                if generation != speech_generation(seg):
+                    raise RuntimeError("音声字幕が更新されました。表示を更新してください")
+                try:
+                    srt = checked_local_path(Path(seg.speech_path))
+                    if file_identity(srt) != (int(seg.speech_volume_id), int(seg.speech_file_id)):
+                        raise RuntimeError("音声字幕が更新されました。表示を更新してください")
+                    cues = parse_srt(srt)
+                except (OSError, ValueError):
+                    raise RuntimeError("音声字幕を読み取れません") from None
+                cue = next((item for item in cues if int(item["index"]) == cue_index), None)
+                if cue is None:
+                    raise ValueError("指定した発話が見つかりません")
+                duration = int(seg.duration_ms or 0)
+                start, end = int(cue["start_ms"]), int(cue["end_ms"])
+                if end <= start or start < 0 or (duration and start >= duration):
+                    raise ValueError("発話の時刻範囲が無効です")
+                clip_start = max(0, start - PREVIEW_PAD_MS)
+                clip_end = end + PREVIEW_PAD_MS
+                if duration:
+                    clip_end = min(clip_end, duration)
+                clip_end = min(clip_end, clip_start + PREVIEW_MAX_MS)
+                video = Path(seg.path)
+                try:
+                    if file_identity(video) != (int(seg.volume_id), int(seg.file_id)):
+                        raise RuntimeError("元の録画を利用できません")
+                except (OSError, TypeError, ValueError):
+                    raise RuntimeError("元の録画を利用できません") from None
+                try:
+                    tools = MediaTools.resolve(self.settings["paths"]["ffmpeg_bin"])
+                except (OSError, ValueError) as exc:
+                    raise RuntimeError(f"FFmpegを利用できません: {exc}") from None
+                with tempfile.TemporaryDirectory(dir=self.work_dir, prefix=".preview-") as tmpdir:
+                    clip = Path(tmpdir) / "preview.wav"
+                    try:
+                        tools.extract_clip(video, clip, clip_start, clip_end, PREVIEW_TIMEOUT_SECONDS)
+                        return clip.read_bytes()
+                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                        logger.warning("speech preview failed segment_id=%s cue=%s reason=%s", segment_id, cue_index, exc)
+                        raise RuntimeError("試聴用の音声を切り出せませんでした") from None
+        finally:
+            self._preview_slot.release()
 
     def list_bare_sessions(self, *, collecting: bool, page: int, size: int) -> tuple[list[dict], int]:
         """有効な録画区間が無いセッション。収集中と、確定後の動画なしを分ける。"""
