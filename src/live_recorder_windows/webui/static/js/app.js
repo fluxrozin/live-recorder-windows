@@ -985,7 +985,8 @@
         $("#save-text").dataset.result = pending ? `保存しました（再起動後に反映される設定 ${pending}件）` : "保存しました";
         if (values["web.display_font"]) document.documentElement.dataset.font = values["web.display_font"];
         refresh();
-        toast("設定を保存しました");
+        const migration = result.json.migration_pending;
+        toast(migration ? `設定を保存しました。旧保存先に録画が ${migration}件あります。システム状態の「保存先の移行」から移せます` : "設定を保存しました");
         return;
       }
       if (fieldErrors.confirm_retention_expansion && rcDialog) {
@@ -1572,6 +1573,31 @@
       } catch {
         toast("照合の取消結果は未確認です", true);
       } finally { recCancel.disabled = false; markRegions(["system"]); }
+      return;
+    }
+    const migStart = event.target.closest("#migration-start");
+    if (migStart) {
+      migStart.disabled = true;
+      try {
+        const result = await api("POST", "/api/v1/storage/migrations");
+        if (result.ok) { toast("保存先の移行を開始しました"); markRegions(["system"]); }
+        else toast(errorText(result), true);
+      } catch {
+        toast("移行の受付は未確認です。最新の実行状態を確認します", true);
+        markRegions(["system"]);
+      } finally { migStart.disabled = false; }
+      return;
+    }
+    const migCancel = event.target.closest("#migration-cancel");
+    if (migCancel) {
+      migCancel.disabled = true;
+      try {
+        const result = await api("POST", `/api/v1/storage/migrations/cancel?run_id=${migCancel.dataset.runId}`);
+        if (result.ok) toast(result.json.cancelling ? "処理中の録画を終えたら移行を中止します" : "移行は実行されていません");
+        else toast(errorText(result), true);
+      } catch {
+        toast("移行の中止結果は未確認です", true);
+      } finally { migCancel.disabled = false; markRegions(["system"]); }
       return;
     }
     const modelDl = event.target.closest("[data-model-download]");

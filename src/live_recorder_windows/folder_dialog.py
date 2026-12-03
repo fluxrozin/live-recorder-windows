@@ -22,6 +22,7 @@ _FOS_PATHMUSTEXIST = 0x800
 _FOS_DONTADDTORECENT = 0x02000000
 _SIGDN_FILESYSPATH = 0x80058000
 _ERROR_CANCELLED = 1223
+_HRESULT_CANCELLED = 0x80070000 | _ERROR_CANCELLED  # HRESULT_FROM_WIN32(ERROR_CANCELLED)
 _WS_EX_TOPMOST = 0x00000008
 _WS_EX_TOOLWINDOW = 0x00000080
 _WS_POPUP = 0x80000000
@@ -101,18 +102,35 @@ def _create_dialog():
     return dialog
 
 
+# IFileDialog の vtable 番号（IUnknown 0-2、IModalWindow::Show 3 に続く宣言順）
+_SHOW = 3
+_SET_OPTIONS = 9
+_GET_OPTIONS = 10
+_SET_FOLDER = 12
+_SET_TITLE = 17
+_SET_OK_BUTTON_LABEL = 18
+_GET_RESULT = 20
+
+
+def _configure(dialog) -> None:
+    options = wintypes.DWORD()
+    _method(dialog, _GET_OPTIONS, HRESULT, POINTER(wintypes.DWORD))(byref(options))
+    _method(dialog, _SET_OPTIONS, HRESULT, wintypes.DWORD)(
+        options.value | _FOS_PICKFOLDERS | _FOS_FORCEFILESYSTEM | _FOS_PATHMUSTEXIST
+        | _FOS_NOCHANGEDIR | _FOS_DONTADDTORECENT,
+    )
+    _method(dialog, _SET_TITLE, HRESULT, wintypes.LPCWSTR)("保存先フォルダを選択")
+    _method(dialog, _SET_OK_BUTTON_LABEL, HRESULT, wintypes.LPCWSTR)("このフォルダを選択")
+
+
 def probe_folder_dialog() -> None:
-    """ダイアログを表示せず、フォルダ選択に必要なCOMオブジェクトを作って解放する。"""
+    """ダイアログを表示せず、表示直前までの設定を実際のCOMで行って解放する。"""
     code = _ole32.CoInitializeEx(None, _COINIT_APARTMENTTHREADED) & 0xFFFFFFFF
     if code not in {0, 1}:
         raise OSError(f"CoInitializeEx failed: {code:#x}")
     dialog = _create_dialog()
     try:
-        options = wintypes.DWORD()
-        _method(dialog, 10, HRESULT, POINTER(wintypes.DWORD))(byref(options))
-        _method(dialog, 9, HRESULT, wintypes.DWORD)(
-            options.value | _FOS_PICKFOLDERS | _FOS_FORCEFILESYSTEM | _FOS_PATHMUSTEXIST,
-        )
+        _configure(dialog)
     finally:
         _release(dialog)
 
@@ -125,7 +143,7 @@ def _shell_item(path: str):
 
 def _result_path(dialog) -> str:
     item = c_void_p()
-    _method(dialog, 19, HRESULT, POINTER(c_void_p))(byref(item))
+    _method(dialog, _GET_RESULT, HRESULT, POINTER(c_void_p))(byref(item))
     try:
         text = c_void_p()
         _method(item, 5, HRESULT, wintypes.DWORD, POINTER(c_void_p))(_SIGDN_FILESYSPATH, byref(text))
@@ -156,14 +174,7 @@ def _show(initial: str | None) -> str | None:
     hwnd = None
     attached = None
     try:
-        options = wintypes.DWORD()
-        _method(dialog, 10, HRESULT, POINTER(wintypes.DWORD))(byref(options))
-        _method(dialog, 9, HRESULT, wintypes.DWORD)(
-            options.value | _FOS_PICKFOLDERS | _FOS_FORCEFILESYSTEM | _FOS_PATHMUSTEXIST
-            | _FOS_NOCHANGEDIR | _FOS_DONTADDTORECENT,
-        )
-        _method(dialog, 13, HRESULT, wintypes.LPCWSTR)("保存先フォルダを選択")
-        _method(dialog, 14, HRESULT, wintypes.LPCWSTR)("このフォルダを選択")
+        _configure(dialog)
         if initial:
             try:
                 item = _shell_item(initial)
@@ -171,14 +182,14 @@ def _show(initial: str | None) -> str | None:
                 item = None
             if item:
                 try:
-                    _method(dialog, 12, HRESULT, c_void_p)(item)
+                    _method(dialog, _SET_FOLDER, HRESULT, c_void_p)(item)
                 finally:
                     _release(item)
         hwnd, attached = _owner_window()
         try:
-            _method(dialog, 3, HRESULT, wintypes.HWND)(hwnd or 0)
+            _method(dialog, _SHOW, HRESULT, wintypes.HWND)(hwnd or 0)
         except OSError as exc:
-            if exc.winerror == _ERROR_CANCELLED:
+            if (exc.winerror or 0) & 0xFFFFFFFF in {_HRESULT_CANCELLED, _ERROR_CANCELLED}:
                 return None
             raise
         return _result_path(dialog)

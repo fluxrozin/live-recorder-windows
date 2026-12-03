@@ -79,6 +79,7 @@
 | 10.4.1         | 10.4.1 削除対象の同一性と競合防止                                       | [storage-spec.md](storage-spec.md#r-10-4-1)               |
 | 10.5           | 10.5 データ整合性                                                       | [storage-spec.md](storage-spec.md#r-10-5)                 |
 | 10.5.1         | 10.5.1 手動ストレージ照合                                               | [storage-spec.md](storage-spec.md#r-10-5-1)               |
+| 10.5.2         | 10.5.2 保存先の移行                                                     | [storage-spec.md](storage-spec.md#r-10-5-2)               |
 | 11             | 11. Web管理画面                                                         | [ui-spec.md](ui-spec.md#r-11)                             |
 | 11.1           | 11.1 基本方針・主要7画面                                                | [ui-spec.md](ui-spec.md#r-11-1)                           |
 | 11.1.1         | 11.1.1 自動更新の競合と操作状態の保全                                   | [web-spec.md](web-spec.md#r-11-1-1)                       |

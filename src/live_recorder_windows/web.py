@@ -260,6 +260,7 @@ class Web:
             "/api/v1/streamers": self.api_streamers_list, "/api/v1/speech": self.api_speech_list,
             "/api/v1/models": self.api_models_list, "/api/v1/settings": self.api_settings,
             "/api/v1/storage/reconcile/latest": self.api_reconcile_latest,
+            "/api/v1/storage/migrations/latest": self.api_migration_latest,
             "/api/v1/diagnose": self.api_diagnose,
         }.items():
             app.add_api_route(path, handler, methods=["GET"], response_class=HTMLResponse if not path.startswith("/api") else JSONResponse)
@@ -269,6 +270,8 @@ class Web:
         app.add_api_route("/api/v1/sessions/{session_id}", self.api_session_delete, methods=["DELETE"])
         app.add_api_route("/api/v1/storage/reconcile", self.api_reconcile_start, methods=["POST"], status_code=202)
         app.add_api_route("/api/v1/storage/reconcile/cancel", self.api_reconcile_cancel, methods=["POST"])
+        app.add_api_route("/api/v1/storage/migrations", self.api_migration_start, methods=["POST"], status_code=202)
+        app.add_api_route("/api/v1/storage/migrations/cancel", self.api_migration_cancel, methods=["POST"])
         app.add_api_route("/api/v1/streamers", self.api_streamer_create, methods=["POST"], status_code=201)
         app.add_api_route("/api/v1/streamers/{streamer_id}", self.api_streamer_update, methods=["PATCH"])
         app.add_api_route("/api/v1/streamers/{streamer_id}", self.api_streamer_delete, methods=["DELETE"])
@@ -1178,6 +1181,7 @@ class Web:
             cap=capacity, capacity=capacity, summary=summary, failures=list(self.recorder.failures),
             secrets=self.secret_states(ALL_LABELS),
             reconcile=self.service.reconciler.latest(),
+            migration=self.service.migrator.latest(), migration_pending=await asyncio.to_thread(self.service.migrator.pending),
             diag=diag_payload, resources=resources,
         )
 
@@ -1190,6 +1194,7 @@ class Web:
             "_system_body.html", sys=self.system_model(), cap=self.capacity(),
             failures=list(self.recorder.failures), diag=diag_payload,
             reconcile=self.service.reconciler.latest(),
+            migration=self.service.migrator.latest(), migration_pending=await asyncio.to_thread(self.service.migrator.pending),
         )
 
     async def partial_system_storage(self, request: Request):
@@ -1415,7 +1420,10 @@ class Web:
             self.service.subtitles.release_environment_blocked()
         self.service.events.notify("settings", "dashboard", "system")
         model = self.settings_model()
-        return {"revision": model["revision"], "pending_restart": [row["key"] for row in model["rows"] if row["pending"]]}
+        result = {"revision": model["revision"], "pending_restart": [row["key"] for row in model["rows"] if row["pending"]]}
+        if "paths.recording_root" in values:
+            result["migration_pending"] = self.service.migrator.pending()
+        return result
 
     async def api_secret_write(self, ref: str, request: Request):
         name = self.secret_name(ref)
@@ -1711,6 +1719,20 @@ class Web:
 
     async def api_reconcile_latest(self, request: Request):
         return {"result": self.service.reconciler.latest()}
+
+    async def api_migration_start(self, request: Request):
+        if not self.service.recording_ready:
+            raise Rejected(409, "新しい保存先を使用できないため移行できません")
+        return self.service.migrator.start()
+
+    async def api_migration_cancel(self, request: Request):
+        run_id = request.query_params.get("run_id")
+        if run_id is not None and not SESSION_ID.fullmatch(run_id):
+            raise Rejected(422, "移行実行IDが不正です")
+        return self.service.migrator.cancel(run_id)
+
+    async def api_migration_latest(self, request: Request):
+        return {"result": self.service.migrator.latest(), "pending": await asyncio.to_thread(self.service.migrator.pending)}
 
     async def api_diagnose(self, request: Request):
         payload, _ = await asyncio.to_thread(maint_svc.diagnose, self.service.target)

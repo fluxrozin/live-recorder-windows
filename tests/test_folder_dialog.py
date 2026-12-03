@@ -17,6 +17,21 @@ def test_folder_dialog_object_can_be_created():
     folder_dialog.probe_folder_dialog()
 
 
+@pytest.mark.parametrize("winerror", [-2147023673, 1223])
+def test_cancelled_folder_dialog_returns_none(monkeypatch, winerror):
+    def fake_method(_pointer, index, *_types):
+        def call(*_args):
+            if index == folder_dialog._SHOW:
+                raise OSError(None, "cancelled", None, winerror)
+            return 0
+        return call
+
+    monkeypatch.setattr(folder_dialog, "_create_dialog", lambda: None)
+    monkeypatch.setattr(folder_dialog, "_owner_window", lambda: (None, None))
+    monkeypatch.setattr(folder_dialog, "_method", fake_method)
+    assert folder_dialog._show(None) is None
+
+
 def test_second_folder_dialog_is_rejected(monkeypatch):
     started = threading.Event()
     release = threading.Event()

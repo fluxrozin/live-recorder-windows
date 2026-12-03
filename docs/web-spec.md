@@ -329,6 +329,9 @@ CLIと限定復旧・実効値・診断JSONの固定契約は [Windows仕様](wi
 | POST /api/v1/storage/reconcile        | 202、単一照合受付。実行中なら現在の実行状態を返す。対象は管理中の保存先（任意パス指定不可）。                                                                                    |
 | GET /api/v1/storage/reconcile/latest  | 最新実行・最新結果（未実施ならnull）。確認対象数、確認済み数、分類別件数と表示上限付き異常明細を返す。管理範囲内の `file` は照合ルートからの相対パス。過去結果の永続保持は不要。 |
 | POST /api/v1/storage/reconcile/cancel | Webは `run_id` を付け、対象実行を照合する。終了済み・別の実行IDの場合は `cancelling: false` と最新結果を返す。既存のIDなしの呼び出しは現在実行を対象とする。                     |
+| POST /api/v1/storage/migrations        | 202、保存先の移行（要求§10.5.2）の単一実行受付。実行中なら現在の実行状態を返す。保存先が使用不可なら409。移行先は現在の保存先（任意パス指定不可）。 |
+| GET /api/v1/storage/migrations/latest  | `result`（最新実行、未実施ならnull。状態・理由・対象件数・移行件数・飛ばした件数と理由・容量）と `pending`（旧保存先にある確定済み録画の件数）。 |
+| POST /api/v1/storage/migrations/cancel | `run_id` を付けて中止を受け付け、処理中の録画を終えてから止める。終了済み・別IDなら `cancelling: false` と最新結果を返す。 |
 
 録画詳細の取得では削除状態を `archive.state` で示す。対象のDB行が消えた後も削除台帳の確定結果があれば `deleted: true` を返し、削除処理が未確定なら `archive.state: "incomplete"` とする。履歴と詳細の部分更新にも確認済みの結果を反映する。
 

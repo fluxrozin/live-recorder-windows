@@ -25,6 +25,7 @@ from .maintenance import (
     run_retention_sweep,
 )
 from .media import MediaTools
+from .migration import StorageMigrator, recover_migration
 from .models import ModelManager
 from .monitor import MonitorScheduler, make_probe_fn
 from .recorder import Events, Recorder, Rejected
@@ -79,6 +80,8 @@ MUTATIONS = [
     ("DELETE", re.compile(r"/api/v1/sessions/[0-9a-f]{32}")),
     ("POST", re.compile(r"/api/v1/storage/reconcile")),
     ("POST", re.compile(r"/api/v1/storage/reconcile/cancel")),
+    ("POST", re.compile(r"/api/v1/storage/migrations")),
+    ("POST", re.compile(r"/api/v1/storage/migrations/cancel")),
     ("POST", re.compile(r"/api/v1/streamers")),
     ("PATCH", re.compile(r"/api/v1/streamers/[1-9][0-9]{0,9}")),
     ("DELETE", re.compile(r"/api/v1/streamers/[1-9][0-9]{0,9}")),
@@ -152,6 +155,13 @@ class Service:
         )
         self.recorder.ready_media = recording_ready
         self.reconciler = StorageReconciler(engine, settings, recording_root, self.instance_id, self.recorder, self.events)
+        try:
+            recover_migration(engine, target.control)
+        except Exception as exc:  # 復旧できなくても起動は続け、途中経過は次回に再試行する
+            logger.warning("storage migration recovery failed: %s", exc)
+        self.migrator = StorageMigrator(
+            engine, target.control, settings, self.recorder, self.events, lambda: self.recorder.recording,
+        )
         self.code_revision = compute_code_revision()
         self.started_at_utc = datetime.now(UTC).isoformat()
         self.interrupted = self.recorder.recover_interrupted()
@@ -347,6 +357,7 @@ class Service:
                     )
                     self._maint_stop.set()
                     self.reconciler.cancel()
+                    self.migrator.cancel()
                     budget = SESSION_STOP_BUDGET_SECONDS if session else None
                     await asyncio.to_thread(self._stop_workers, budget)
                     if session:
@@ -363,6 +374,7 @@ class Service:
                 self.stopping = True
                 self._maint_stop.set()
                 self.reconciler.cancel()
+                self.migrator.cancel()
                 self._stop_workers()
 
     def _stop_workers(self, budget: float | None = None) -> None:

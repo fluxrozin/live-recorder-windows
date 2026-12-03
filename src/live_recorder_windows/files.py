@@ -223,6 +223,23 @@ def replace_owned(
             raise ctypes.WinError(ctypes.get_last_error())
 
 
+def move_owned(source: Path, destination: Path, expected_id: tuple[int, int]) -> None:
+    """同一ボリューム上の照合済みファイルを、既存名を置き換えずに別フォルダへ移す。"""
+    source = checked_local_path(source)
+    destination = checked_local_path(destination)
+    if source == destination:
+        raise ValueError("移動元と移動先が同じです")
+    with (
+        _owned_handle(destination.parent, directory=True) as (_, _, directory),
+        _owned_handle(source) as (api, handle, details),
+    ):
+        if _identity(details, source) != expected_id:
+            raise ValueError("移動前にファイル実体が変更されました")
+        if directory.st_dev != expected_id[0]:
+            raise ValueError("移動先が同一ボリュームではありません")
+        _rename_handle(api, handle, destination, replace_existing=False)
+
+
 def remove_owned(path: Path, expected_id: tuple[int, int], *, require_empty: bool = False) -> None:
     with _owned_handle(checked_local_path(path)) as (api, handle, details):
         if _identity(details, path) != expected_id or (require_empty and details.st_size):
