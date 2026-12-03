@@ -513,6 +513,17 @@ AGENTS.mdは共通行動規範を一元管理し、製品仕様や作業群の�
 - [u-15-comparison-verification](verification-catalog.md#u-15-comparison-verification)
 - [u-5-4-display](design-system.md#u-5-4-display)
 - [u-5-4-screen](ui-spec.md#u-5-4-screen)
+- [extended-ass-status](extended-ass-spec.md#extended-ass-status)
+- [extended-ass-flow](extended-ass-spec.md#extended-ass-flow)
+- [extended-ass-artifacts](extended-ass-spec.md#extended-ass-artifacts)
+- [extended-ass-states](extended-ass-spec.md#extended-ass-states)
+- [extended-ass-acceptance](extended-ass-spec.md#extended-ass-acceptance)
+- [extended-ass-preview](extended-ass-design.md#extended-ass-preview)
+- [extended-ass-http](extended-ass-design.md#extended-ass-http)
+- [extended-ass-pipeline](extended-ass-design.md#extended-ass-pipeline)
+- [extended-ass-format](extended-ass-design.md#extended-ass-format)
+- [extended-ass-runtime](extended-ass-design.md#extended-ass-runtime)
+- [extended-ass-eval](extended-ass-design.md#extended-ass-eval)
 
 ## 担当正本
 
