@@ -1,6 +1,6 @@
 [project]
 name = "live-recorder-windows"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.3"
 description = "Automatically record livestreams, capture live chat, and generate subtitles."
 readme = "README.md"
 authors = [
