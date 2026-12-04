@@ -41,6 +41,13 @@ def _int(value: str | None) -> int | None:
         return None
 
 
+def _float(value: str | None) -> float | None:
+    try:
+        return float(value) if value not in (None, "") else None
+    except ValueError:
+        return None
+
+
 def _speaker(name: str) -> tuple[str, str | None]:
     if name == "T01:sample":
         return "target_sample", "T01"
@@ -129,6 +136,8 @@ def parse_extended_ass(content: str) -> dict:
             "asr_uncertain": effect.get("aq") == "unc",
             "overlap": effect.get("ov") == "1",
             "ambiguous": effect.get("amb") == "1",
+            "sim_target": _float(effect.get("st")),
+            "sim_other": _float(effect.get("so")),
             "body": text, "notes": [],
         })
     by_cue: dict[int, dict] = {}

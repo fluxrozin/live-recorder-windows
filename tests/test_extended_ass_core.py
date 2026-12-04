@@ -420,15 +420,20 @@ def test_extended_ass_worker_pipeline_and_cli_exit_codes(tmp_path, monkeypatch):
 
     def fake_py(_wav, _mf, _dur):
         sp = np.zeros(300, dtype=np.float32)
+        sp[0:75] = 0.9  # 参照サンプル cue 1（0-1500ms）の発話
         sp[80:115] = 0.9  # 未認識 1600-2300ms 付近
         ov = np.zeros(300, dtype=np.float32)
         return sp, ov, 20.0
 
     def fake_emb(_wav, _mf, spans):
-        return {k: (t_vec if k >= 1 else o_vec) for k, _, _ in spans}
+        return {k: (t_vec if k >= 1 else o_vec) for k, *_ in spans}
 
-    def fake_reasr(_wav, _cands, *_args):
-        return [{"start_ms": 1520, "end_ms": 1780, "text": "補完された発話"}]
+    def fake_reasr(_wav, _cands, *_args, **_kwargs):
+        return [
+            {"start_ms": 1520, "end_ms": 1780, "text": "補完された発話"},
+            {"kind": "rejected", "start_ms": 2400, "end_ms": 3100, "reason": "low_logprob"},
+            {"kind": "rejected", "start_ms": 4000, "end_ms": 4900, "reason": "no_speech"},
+        ]
 
     pipe_res = run_worker_pipeline(
         wav, base_req, pyannote_fn=fake_py, embed_fn=fake_emb, reasr_fn=fake_reasr,
@@ -436,9 +441,14 @@ def test_extended_ass_worker_pipeline_and_cli_exit_codes(tmp_path, monkeypatch):
     assert len(pipe_res["standard_events"]) == 2
     assert len(pipe_res["recovered_events"]) == 1
     assert pipe_res["recovered_events"][0]["speaker_role"] == "target_candidate"
+    assert pipe_res["recovered_events"][0]["sim_target"] == 1.0
+    assert pipe_res["pipeline_version"] == "planA-c1"
+    # 発話として聞き取ったが品質基準を満たさなかった候補だけを NOTE 注釈（op=amb）に残し、no_speech は残さない
+    assert [n["note_kind"] for n in pipe_res["note_events"]] == ["amb"]
+    assert "reason=low_logprob" in pipe_res["note_events"][0]["text"]
 
     # 再ASR例外時は reasr_error を記録して標準発話を維持
-    def failing_reasr(*_args):
+    def failing_reasr(*_args, **_kwargs):
         raise RuntimeError("whisper boom")
 
     err_res = run_worker_pipeline(
@@ -512,13 +522,13 @@ def test_extended_ass_worker_pipeline_and_cli_exit_codes(tmp_path, monkeypatch):
         assert 1 in embs and 2 not in embs
         # 録画・コメント取得へCPUを残すため、両セッションともスレッド数を制限する
         assert len(created_options) == 2
-        assert all(o.intra_op_num_threads == 4 and o.inter_op_num_threads == 1 for o in created_options)
+        assert all(o.intra_op_num_threads == 8 and o.inter_op_num_threads == 1 for o in created_options)
         mp.setattr("live_recorder_windows.extended_ass_worker.os.cpu_count", lambda: None)
         _extract_embeddings(wav_long, ws_file, [(1, 0, 1000)])
         assert created_options[-1].intra_op_num_threads == 1
         cands = [{"pad_start_ms": 0, "pad_end_ms": 1000}, {"pad_start_ms": 0, "pad_end_ms": 10}]
         rec = _run_local_reasr(wav_long, cands, str(tmp_path), "ja", "cpu", "int8", [])
-        assert len(rec) == 1 and rec[0]["text"] == "局所再認識の発話"
+        assert len(rec) == 1 and rec[0]["text"] == "局所再認識の発話" and rec[0]["kind"] == "recovered"
         assert _run_local_reasr(wav_long, [], str(tmp_path), "ja", "cpu", "int8", []) == []
 
         # EA-R6: 品質属性が None のセグメントはフェイルクローズで除外される
@@ -535,7 +545,9 @@ def test_extended_ass_worker_pipeline_and_cli_exit_codes(tmp_path, monkeypatch):
                 ], SimpleNamespace()
 
         mp.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=NoneAttrWhisperModel))
-        assert _run_local_reasr(wav_long, cands, str(tmp_path), "ja", "cpu", "int8", []) == []
+        none_attr = _run_local_reasr(wav_long, cands, str(tmp_path), "ja", "cpu", "int8", [])
+        assert not [r for r in none_attr if r["kind"] == "recovered"]
+        assert [r["reason"] for r in none_attr if r["kind"] == "rejected"] == ["no_speech"]
 
     # EA-R5: duration_ms 端数でも床丸めで End <= duration_ms を厳密保証
     assert clamp_ass_cs_pair(10_006, 10_006, 10_006) == (999, 1000)

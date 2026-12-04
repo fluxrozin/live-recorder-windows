@@ -12,19 +12,26 @@ from pathlib import Path
 import numpy as np
 
 from .extended_ass_audio import (
+    NOTE_REJECTION_REASONS,
+    PIPELINE_VERSION,
     PYANNOTE_STEP_SAMPLES,
     PYANNOTE_WINDOW_SAMPLES,
     SAMPLE_RATE,
+    SPLIT_MAX_CUES,
     attribute_standard_cues,
+    choose_split,
     classify_embedding,
     compute_kaldi_fbank,
-    filter_reasr_utterance,
+    effective_speech_ms,
+    embedding_scores,
     find_unrecognized_candidates,
     l2_normalize,
     normalize_for_reasr,
     powerset_to_speech_and_overlap,
     read_wav_slice_float32,
+    reasr_rejection_reason,
     speech_balanced_halves,
+    split_boundary_candidates,
     wav_duration_ms,
 )
 
@@ -40,7 +47,7 @@ def verify_file_sha256(path: Path, expected_sha256: str) -> bool:
 def _cpu_session(ort, model_file: Path):
     """録画・コメント取得へCPUを残すため、スレッド数を物理コア相当の半分へ制限したCPUセッションを作る。"""
     options = ort.SessionOptions()
-    options.intra_op_num_threads = max(1, (os.cpu_count() or 2) // 4)
+    options.intra_op_num_threads = max(1, (os.cpu_count() or 2) // 2)
     options.inter_op_num_threads = 1
     return ort.InferenceSession(str(model_file), sess_options=options, providers=["CPUExecutionProvider"])
 
@@ -122,9 +129,15 @@ def _run_local_reasr(
     device: str,
     compute_type: str,
     standard_cues: list[dict],
+    split_cues: list[dict] | None = None,
 ) -> list[dict]:
-    """未認識候補区間のみ faster-whisper で局所再ASRし、厳格フィルタ通過発話を返す。"""
-    if not candidates:
+    """未認識候補区間のみ faster-whisper で局所再ASRし、結果を種別付きの一覧で返す。
+
+    - `kind` 省略または `"recovered"`：厳格フィルタを通過した補完発話。
+    - `"rejected"`：発話は検出されたが採用発話が無かった候補（`reason` 付き。標準本文との重複は除く）。
+    - `"words"`：`split_cues` の各cueの単語時刻（混在cue分割用、同じモデル読込で実行）。
+    """
+    if not candidates and not split_cues:
         return []
     if device == "cuda":
         from .speech_worker import _register_cuda_dlls
@@ -133,7 +146,7 @@ def _run_local_reasr(
     from faster_whisper import WhisperModel
 
     model = WhisperModel(whisper_dir, device=device, compute_type=compute_type, local_files_only=True)
-    recovered: list[dict] = []
+    results: list[dict] = []
     try:
         for cand in candidates:
             pad_s = int(cand["pad_start_ms"])
@@ -150,6 +163,8 @@ def _run_local_reasr(
                 condition_on_previous_text=False,
                 vad_filter=False,
             )
+            accepted = 0
+            reasons: list[str] = []
             for seg in segs_iter:
                 text = (seg.text or "").strip()
                 abs_start = max(pad_s, min(pad_e, pad_s + round(float(seg.start) * 1000)))
@@ -157,7 +172,7 @@ def _run_local_reasr(
                 raw_nsp = getattr(seg, "no_speech_prob", None)
                 raw_lp = getattr(seg, "avg_logprob", None)
                 raw_cr = getattr(seg, "compression_ratio", None)
-                if filter_reasr_utterance(
+                reason = reasr_rejection_reason(
                     text=text,
                     start_ms=abs_start,
                     end_ms=abs_end,
@@ -165,12 +180,45 @@ def _run_local_reasr(
                     avg_logprob=-9.0 if raw_lp is None else float(raw_lp),
                     compression_ratio=9.0 if raw_cr is None else float(raw_cr),
                     standard_cues=standard_cues,
-                ):
-                    recovered.append({"start_ms": abs_start, "end_ms": abs_end, "text": text})
+                )
+                if reason is None:
+                    accepted += 1
+                    results.append({"kind": "recovered", "start_ms": abs_start, "end_ms": abs_end, "text": text})
+                else:
+                    reasons.append(reason)
+            # 標準本文の重複として除いた候補は既に標準cueが表しているため注記しない
+            if not accepted and "duplicate_of_standard" not in reasons:
+                results.append({
+                    "kind": "rejected",
+                    "start_ms": int(cand.get("start_ms", pad_s)),
+                    "end_ms": int(cand.get("end_ms", pad_e)),
+                    "reason": reasons[0] if reasons else "no_text",
+                })
+        for cue in split_cues or []:
+            c_s, c_e = int(cue["start_ms"]), int(cue["end_ms"])
+            raw_wav = read_wav_slice_float32(wav_path, c_s, c_e)
+            if raw_wav.size < 400:
+                continue
+            segs_iter, _info = model.transcribe(
+                raw_wav,
+                language=language,
+                beam_size=5,
+                temperature=0.0,
+                condition_on_previous_text=False,
+                vad_filter=False,
+                word_timestamps=True,
+            )
+            words = []
+            for seg in segs_iter:
+                for word in getattr(seg, "words", None) or []:
+                    w_s = max(c_s, min(c_e, c_s + round(float(word.start) * 1000)))
+                    w_e = max(w_s, min(c_e, c_s + round(float(word.end) * 1000)))
+                    words.append({"start_ms": w_s, "end_ms": w_e, "word": str(word.word)})
+            results.append({"kind": "words", "cue_id": int(cue["index"]), "words": words})
     finally:
         del model
         gc.collect()
-    return recovered
+    return results
 
 
 def run_worker_pipeline(
@@ -198,8 +246,13 @@ def run_worker_pipeline(
         ef = max(sf + 1, min(len(overlap_prob), int(cue["end_ms"] / frame_ms) + 1))
         overlap_ratios[cid] = float(np.mean(overlap_prob[sf:ef] >= 0.5)) if ef > sf else 0.0
 
-    # Stage 2: CPU WeSpeaker ResNet34-LM（標準cue＋>=4s cueの発話量均等な前後半サブウィンドウ）
+    # Stage 2: CPU WeSpeaker ResNet34-LM（標準cue＋>=4s cueの発話量均等な前後半サブウィンドウ）。
+    # 有効発話長（pyannote 発話フレーム合計）は参照サンプルの極短判定に使う。
     spans = [(int(c["index"]), int(c["start_ms"]), int(c["end_ms"])) for c in cues]
+    speech_ms_by_cue = {
+        int(c["index"]): effective_speech_ms(int(c["start_ms"]), int(c["end_ms"]), speech_prob, frame_ms)
+        for c in cues
+    }
     half_spans: list[tuple[int, int, int]] = []
     half_map: dict[int, tuple[int, int]] = {}
     next_key = -1
@@ -227,9 +280,21 @@ def run_worker_pipeline(
         embeddings=cue_embs,
         overlap_ratios=overlap_ratios,
         subwindow_embeddings=sub_embs,
+        speech_ms=speech_ms_by_cue,
     )
+    ref_target = attr_result["ref_target"]
+    other_centroids = attr_result["other_centroids"]
+    suppress_target = attr_result["suppress_target"]
 
-    # Stage 3: 未認識 >=600ms 候補の局所再ASR
+    # 混在cue（話者切替を検知した amb=1 の標準cue）は単語時刻で分割を試みる。対象候補を抑制中は分割しない
+    cues_by_id = {int(c["index"]): c for c in cues}
+    split_cues = [] if suppress_target else [
+        cues_by_id[int(ev["cue_id"])]
+        for ev in attr_result["attributed"]
+        if ev.get("ambiguous_conflict") and int(ev["cue_id"]) in cues_by_id
+    ][:SPLIT_MAX_CUES]
+
+    # Stage 3: 未認識 >=600ms 候補の局所再ASR（同じモデル読込で混在cueの単語時刻も取る）
     candidates = find_unrecognized_candidates(
         speech_prob=speech_prob,
         frame_ms=frame_ms,
@@ -237,9 +302,9 @@ def run_worker_pipeline(
         duration_ms=duration_ms,
     )
     reasr_error: str | None = None
-    recovered_raw: list[dict] = []
+    reasr_out: list[dict] = []
     try:
-        recovered_raw = reasr_fn(
+        reasr_out = reasr_fn(
             wav_path,
             candidates,
             str(request["whisper_model_dir"]),
@@ -247,40 +312,109 @@ def run_worker_pipeline(
             str(request["device"]),
             str(request["compute_type"]),
             cues,
+            split_cues=split_cues,
         )
     except Exception as exc:
         reasr_error = str(exc)[:200]
+    recovered_raw = [u for u in reasr_out if u.get("kind", "recovered") == "recovered"]
+    rejected_raw = [u for u in reasr_out if u.get("kind") == "rejected"]
+    words_by_cue = {int(u["cue_id"]): list(u["words"]) for u in reasr_out if u.get("kind") == "words"}
 
-    # Stage 4: 再ASR通過発話の WeSpeaker 話者照合
+    # Stage 4: 再ASR通過発話と分割境界候補の WeSpeaker 話者照合（1回のセッションでまとめて抽出）
+    embed_requests: list[tuple[int, int, int]] = []
+    for i, utt in enumerate(recovered_raw):
+        embed_requests.append((i + 1, int(utt["start_ms"]), int(utt["end_ms"])))
+    split_plans: dict[int, list[dict]] = {}
+    key = 100_000
+    for cid, words in words_by_cue.items():
+        cands = split_boundary_candidates(cue=cues_by_id[cid], words=words)
+        for cand in cands:
+            cand["left_key"], cand["right_key"] = key, key + 1
+            embed_requests.append((key, int(cues_by_id[cid]["start_ms"]), cand["boundary_ms"]))
+            embed_requests.append((key + 1, cand["boundary_ms"], int(cues_by_id[cid]["end_ms"])))
+            key += 2
+        if cands:
+            split_plans[cid] = cands
+    extra_embs = embed_fn(wav_path, wespeaker_file, embed_requests) if embed_requests else {}
+
     recovered_events: list[dict] = []
-    if recovered_raw:
-        rec_spans = [(i + 1, int(u["start_ms"]), int(u["end_ms"])) for i, u in enumerate(recovered_raw)]
-        rec_embs = embed_fn(wav_path, wespeaker_file, rec_spans)
-        for i, utt in enumerate(recovered_raw):
-            vec = rec_embs.get(i + 1)
-            if vec is None:
+    for i, utt in enumerate(recovered_raw):
+        vec = extra_embs.get(i + 1)
+        sim_t = sim_o = None
+        if vec is None:
+            role, sid = "unknown", None
+        else:
+            role, sid = classify_embedding(vec, ref_target, other_centroids)
+            sim_t, sim_o = embedding_scores(vec, ref_target, other_centroids)
+            if suppress_target and role == "target_candidate":
                 role, sid = "unknown", None
-            else:
-                role, sid = classify_embedding(vec, attr_result["ref_target"], attr_result["other_centroids"])
-                if attr_result["suppress_target"] and role == "target_candidate":
-                    role, sid = "unknown", None
-            recovered_events.append({
-                "start_ms": int(utt["start_ms"]),
-                "end_ms": int(utt["end_ms"]),
-                "text": str(utt["text"]),
-                "speaker_role": role,
-                "speaker_id": sid,
+        recovered_events.append({
+            "start_ms": int(utt["start_ms"]),
+            "end_ms": int(utt["end_ms"]),
+            "text": str(utt["text"]),
+            "speaker_role": role,
+            "speaker_id": sid,
+            "speaker_quality": "normal" if role != "unknown" else "uncertain",
+            "asr_quality": "normal",
+            "overlap": False,
+            "ambiguous_conflict": False,
+            "sim_target": sim_t,
+            "sim_other": sim_o,
+        })
+
+    # 分割を採用できたcueは、標準行を分割後の2行（op=split）に置き換え、原文を ORIG 注釈で1回だけ残す
+    standard_events: list[dict] = []
+    note_events: list[dict] = []
+    split_count = 0
+    for ev in attr_result["attributed"]:
+        cid = int(ev["cue_id"])
+        plan = None
+        if cid in split_plans:
+            plan = choose_split(
+                candidates=split_plans[cid],
+                part_embeddings=[(extra_embs.get(c["left_key"]), extra_embs.get(c["right_key"])) for c in split_plans[cid]],
+                ref_target=ref_target,
+                other_centroids=other_centroids,
+            )
+        if plan is None:
+            standard_events.append(ev)
+            continue
+        split_count += 1
+        cue = cues_by_id[cid]
+        note_events.append({
+            "note_kind": "orig", "cue_id": cid,
+            "start_ms": int(cue["start_ms"]), "end_ms": int(cue["end_ms"]), "text": str(cue["text"]),
+        })
+        for (s, e), text, (role, sid, sim_t, sim_o) in (
+            ((int(cue["start_ms"]), plan["boundary_ms"]), plan["left_text"], plan["left"]),
+            ((plan["boundary_ms"], int(cue["end_ms"])), plan["right_text"], plan["right"]),
+        ):
+            standard_events.append({
+                "cue_id": cid, "start_ms": s, "end_ms": e, "text": text, "merge_op": "split",
+                "speaker_role": role, "speaker_id": sid,
                 "speaker_quality": "normal" if role != "unknown" else "uncertain",
-                "asr_quality": "normal",
-                "overlap": False,
-                "ambiguous_conflict": False,
+                "asr_quality": "normal", "overlap": bool(ev.get("overlap")), "ambiguous_conflict": False,
+                "sample_flagged": False, "sim_target": sim_t, "sim_other": sim_o,
             })
 
+    for rej in rejected_raw:
+        if rej.get("reason") not in NOTE_REJECTION_REASONS:
+            continue
+        note_events.append({
+            "note_kind": "amb", "cue_id": None,
+            "start_ms": int(rej["start_ms"]), "end_ms": int(rej["end_ms"]),
+            "text": f"untranscribed_speech reason={rej['reason']}",
+        })
+
     return {
-        "standard_events": attr_result["attributed"],
+        "pipeline_version": PIPELINE_VERSION,
+        "standard_events": standard_events,
         "recovered_events": recovered_events,
+        "note_events": note_events,
         "sample_quality_issues": attr_result["sample_issues"],
         "reasr_candidate_count": len(candidates),
+        "split_attempted": len(split_plans),
+        "split_count": split_count,
         "reasr_error": reasr_error,
     }
 

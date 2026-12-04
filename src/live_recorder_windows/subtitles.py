@@ -36,6 +36,7 @@ from .extended_ass_render import (
     EXTENDED_ASS_FORMAT_VERSION,
     ExtendedAssMeta,
     ExtendedCommentEvent,
+    ExtendedNoteEvent,
     ExtendedSpeechEvent,
     render_extended_ass,
 )
@@ -2021,7 +2022,7 @@ class SubtitlePipeline:
                     end_ms=int(item["end_ms"]),
                     text=str(item["text"]),
                     standard_cue_id=int(item["cue_id"]),
-                    merge_op="standard",
+                    merge_op="split" if item.get("merge_op") == "split" else "standard",
                     speaker_role=str(item.get("speaker_role", "unknown")),
                     speaker_id=item.get("speaker_id"),
                     speaker_quality=str(item.get("speaker_quality", "normal")),
@@ -2029,6 +2030,8 @@ class SubtitlePipeline:
                     overlap=bool(item.get("overlap", False)),
                     ambiguous_conflict=bool(item.get("ambiguous_conflict", False)),
                     sample_flagged=bool(item.get("sample_flagged", False)),
+                    sim_target=item.get("sim_target"),
+                    sim_other=item.get("sim_other"),
                 ))
                 ev_seq += 1
             for item in worker_out.get("recovered_events", []):
@@ -2045,8 +2048,21 @@ class SubtitlePipeline:
                     asr_quality=str(item.get("asr_quality", "normal")),
                     overlap=bool(item.get("overlap", False)),
                     ambiguous_conflict=bool(item.get("ambiguous_conflict", False)),
+                    sim_target=item.get("sim_target"),
+                    sim_other=item.get("sim_other"),
                 ))
                 ev_seq += 1
+            note_events = [
+                ExtendedNoteEvent(
+                    event_id=f"N{idx_n:04d}",
+                    start_ms=int(item["start_ms"]),
+                    end_ms=int(item["end_ms"]),
+                    text=str(item["text"]),
+                    note_kind="orig" if item.get("note_kind") == "orig" else "amb",
+                    standard_cue_id=int(item["cue_id"]) if item.get("cue_id") is not None else None,
+                )
+                for idx_n, item in enumerate(worker_out.get("note_events") or [], start=1)
+            ]
 
             # completed vs partial 判定
             sample_issues = list(worker_out.get("sample_quality_issues") or [])
@@ -2103,6 +2119,7 @@ class SubtitlePipeline:
                 models_used=models_used,
                 speech_language=language,
                 speech_device=device,
+                pipeline_version=str(worker_out.get("pipeline_version") or "unknown"),
             )
             try:
                 width, height, _ = tools.probe_geometry(fresh_video, 15.0)
@@ -2111,7 +2128,7 @@ class SubtitlePipeline:
             ass_bytes = render_extended_ass(
                 meta=meta,
                 speech_events=speech_events,
-                note_events=[],
+                note_events=note_events,
                 comment_events=comment_events,
                 width=width,
                 height=height,
