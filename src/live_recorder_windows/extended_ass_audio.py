@@ -46,19 +46,6 @@ _REASR_STOCK_PHRASES = _HALLUCINATIONS | frozenset({
     "笑",
 })
 
-_POWERSET_CLASSES = np.array(
-    [
-        [0, 0, 0],
-        [1, 0, 0],
-        [0, 1, 0],
-        [0, 0, 1],
-        [1, 1, 0],
-        [1, 0, 1],
-        [0, 1, 1],
-    ],
-    dtype=np.float32,
-)
-
 
 def read_wav_slice_float32(wav_path: Path, start_ms: int, end_ms: int) -> np.ndarray:
     """16kHz 16bit モノラル中間WAVから整数サンプル番号で正確にスライスする。"""

@@ -445,3 +445,23 @@ def test_extended_ass_worker_pipeline_and_cli_exit_codes(tmp_path, monkeypatch):
         rec = _run_local_reasr(wav_long, cands, str(tmp_path), "ja", "cpu", "int8", [])
         assert len(rec) == 1 and rec[0]["text"] == "局所再認識の発話"
         assert _run_local_reasr(wav_long, [], str(tmp_path), "ja", "cpu", "int8", []) == []
+
+        # EA-R6: 品質属性が None のセグメントはフェイルクローズで除外される
+        class NoneAttrWhisperModel:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def transcribe(self, _wav, **_kwargs):
+                return [
+                    SimpleNamespace(
+                        start=0.05, end=0.55, text="属性欠損の発話",
+                        no_speech_prob=None, avg_logprob=None, compression_ratio=None,
+                    )
+                ], SimpleNamespace()
+
+        mp.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=NoneAttrWhisperModel))
+        assert _run_local_reasr(wav_long, cands, str(tmp_path), "ja", "cpu", "int8", []) == []
+
+    # EA-R5: duration_ms 端数でも床丸めで End <= duration_ms を厳密保証
+    assert clamp_ass_cs_pair(10_006, 10_006, 10_006) == (999, 1000)
+    assert clamp_ass_cs_pair(9_995, 10_009, 10_009) == (999, 1000)

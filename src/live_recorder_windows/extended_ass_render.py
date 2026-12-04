@@ -39,7 +39,7 @@ def _format_ass_cs(cs: int) -> str:
 
 def clamp_ass_cs_pair(start_ms: int, end_ms: int, duration_ms: int) -> tuple[int, int]:
     """10ms単位（センチ秒）丸め後も Start < End（最低10ms）かつ媒体長以内を保証する。"""
-    max_cs = max(1, round(max(10, int(duration_ms)) / 10))
+    max_cs = max(1, int(duration_ms) // 10)
     start_cs = max(0, min(max_cs, round(max(0, int(start_ms)) / 10)))
     end_cs = max(0, min(max_cs, round(max(0, int(end_ms)) / 10)))
     if end_cs <= start_cs:

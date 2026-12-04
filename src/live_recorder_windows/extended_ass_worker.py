@@ -146,13 +146,16 @@ def _run_local_reasr(
                 text = (seg.text or "").strip()
                 abs_start = max(pad_s, min(pad_e, pad_s + round(float(seg.start) * 1000)))
                 abs_end = max(abs_start, min(pad_e, pad_s + round(float(seg.end) * 1000)))
+                raw_nsp = getattr(seg, "no_speech_prob", None)
+                raw_lp = getattr(seg, "avg_logprob", None)
+                raw_cr = getattr(seg, "compression_ratio", None)
                 if filter_reasr_utterance(
                     text=text,
                     start_ms=abs_start,
                     end_ms=abs_end,
-                    no_speech_prob=float(getattr(seg, "no_speech_prob", 1.0) or 0.0),
-                    avg_logprob=float(getattr(seg, "avg_logprob", -9.0) or 0.0),
-                    compression_ratio=float(getattr(seg, "compression_ratio", 9.0) or 0.0),
+                    no_speech_prob=1.0 if raw_nsp is None else float(raw_nsp),
+                    avg_logprob=-9.0 if raw_lp is None else float(raw_lp),
+                    compression_ratio=9.0 if raw_cr is None else float(raw_cr),
                     standard_cues=standard_cues,
                 ):
                     recovered.append({"start_ms": abs_start, "end_ms": abs_end, "text": text})

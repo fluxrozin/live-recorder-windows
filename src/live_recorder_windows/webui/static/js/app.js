@@ -711,6 +711,8 @@
   let sampleResetNotice = "";
   let sampleSubmitting = false;
   let syncingSamples = false;
+  let lastSampleListSig = "";
+  let lastSampleWarnSig = "";
   function sampleStorageKey(segmentId) {
     return `lr:extended-ass-samples:${segmentId}`;
   }
@@ -814,70 +816,74 @@
       if (emptyEl) emptyEl.hidden = items.length > 0;
       if (listEl) {
         listEl.hidden = items.length === 0;
-        listEl.textContent = "";
-        for (const item of items) {
-          const li = document.createElement("li");
-          li.className = "sample-item";
-          li.dataset.sampleCue = String(item.cue_id);
+        const listSig = `${meta.generation}|${items.map((item) => item.cue_id).join(",")}`;
+        if (listSig !== lastSampleListSig) {
+          lastSampleListSig = listSig;
+          listEl.textContent = "";
+          for (const item of items) {
+            const li = document.createElement("li");
+            li.className = "sample-item";
+            li.dataset.sampleCue = String(item.cue_id);
 
-          const head = document.createElement("div");
-          head.className = "sample-item-head";
-          const idSpan = document.createElement("strong");
-          idSpan.className = "num";
-          idSpan.textContent = `cue#${item.cue_id}`;
-          const rangeSpan = document.createElement("span");
-          rangeSpan.className = "sub num";
-          rangeSpan.textContent = `${item.start_label}〜${item.end_label}（${formatSec(item.duration_ms)}秒）`;
-          head.append(idSpan, rangeSpan);
+            const head = document.createElement("div");
+            head.className = "sample-item-head";
+            const idSpan = document.createElement("strong");
+            idSpan.className = "num";
+            idSpan.textContent = `cue#${item.cue_id}`;
+            const rangeSpan = document.createElement("span");
+            rangeSpan.className = "sub num";
+            rangeSpan.textContent = `${item.start_label}〜${item.end_label}（${formatSec(item.duration_ms)}秒）`;
+            head.append(idSpan, rangeSpan);
 
-          if (item.overlaps) {
-            const tag = document.createElement("span");
-            tag.className = "chip chip-warn";
-            tag.textContent = "他発話と重複";
-            head.append(tag);
+            if (item.overlaps) {
+              const tag = document.createElement("span");
+              tag.className = "chip chip-warn";
+              tag.textContent = "他発話と重複";
+              head.append(tag);
+            }
+            if (item.short) {
+              const tag = document.createElement("span");
+              tag.className = "chip chip-idle";
+              tag.textContent = "極短";
+              head.append(tag);
+            }
+
+            const body = document.createElement("div");
+            body.className = "sample-item-excerpt sub break-anywhere";
+            body.textContent = item.excerpt || "";
+
+            const controls = document.createElement("div");
+            controls.className = "sample-item-actions";
+            const playBtn = document.createElement("button");
+            playBtn.type = "button";
+            playBtn.className = "kind kind-speech kind-play";
+            playBtn.dataset.speechPreview = meta.segmentId;
+            playBtn.dataset.cue = String(item.cue_id);
+            playBtn.dataset.gen = meta.generation;
+            playBtn.setAttribute("aria-pressed", "false");
+            playBtn.setAttribute("aria-label", `選択サンプル cue#${item.cue_id} を再試聴`);
+            playBtn.title = "試聴";
+            const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+            svg.setAttribute("class", "ni");
+            svg.setAttribute("aria-hidden", "true");
+            const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+            use.setAttribute("href", "#i-play");
+            svg.append(use);
+            playBtn.append(svg);
+
+            const removeBtn = document.createElement("button");
+            removeBtn.type = "button";
+            removeBtn.className = "btn btn-xs";
+            removeBtn.dataset.sampleRemove = String(item.cue_id);
+            removeBtn.textContent = "取り消し";
+            controls.append(playBtn, removeBtn);
+
+            const main = document.createElement("div");
+            main.className = "sample-item-main";
+            main.append(head, body);
+            li.append(main, controls);
+            listEl.append(li);
           }
-          if (item.short) {
-            const tag = document.createElement("span");
-            tag.className = "chip chip-idle";
-            tag.textContent = "極短";
-            head.append(tag);
-          }
-
-          const body = document.createElement("div");
-          body.className = "sample-item-excerpt sub break-anywhere";
-          body.textContent = item.excerpt || "";
-
-          const controls = document.createElement("div");
-          controls.className = "sample-item-actions";
-          const playBtn = document.createElement("button");
-          playBtn.type = "button";
-          playBtn.className = "kind kind-speech kind-play";
-          playBtn.dataset.speechPreview = meta.segmentId;
-          playBtn.dataset.cue = String(item.cue_id);
-          playBtn.dataset.gen = meta.generation;
-          playBtn.setAttribute("aria-pressed", "false");
-          playBtn.setAttribute("aria-label", `選択サンプル cue#${item.cue_id} を再試聴`);
-          playBtn.title = "試聴";
-          const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-          svg.setAttribute("class", "ni");
-          svg.setAttribute("aria-hidden", "true");
-          const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
-          use.setAttribute("href", "#i-play");
-          svg.append(use);
-          playBtn.append(svg);
-
-          const removeBtn = document.createElement("button");
-          removeBtn.type = "button";
-          removeBtn.className = "btn btn-xs";
-          removeBtn.dataset.sampleRemove = String(item.cue_id);
-          removeBtn.textContent = "取り消し";
-          controls.append(playBtn, removeBtn);
-
-          const main = document.createElement("div");
-          main.className = "sample-item-main";
-          main.append(head, body);
-          li.append(main, controls);
-          listEl.append(li);
         }
       }
 
@@ -885,11 +891,15 @@
       const warnEl = $("[data-sample-warnings]", samplePanel);
       if (warnEl) {
         warnEl.hidden = warnings.length === 0;
-        warnEl.textContent = "";
-        for (const msg of warnings) {
-          const p = document.createElement("p");
-          p.textContent = msg;
-          warnEl.append(p);
+        const warnSig = warnings.join("\n");
+        if (warnSig !== lastSampleWarnSig) {
+          lastSampleWarnSig = warnSig;
+          warnEl.textContent = "";
+          for (const msg of warnings) {
+            const p = document.createElement("p");
+            p.textContent = msg;
+            warnEl.append(p);
+          }
         }
       }
 

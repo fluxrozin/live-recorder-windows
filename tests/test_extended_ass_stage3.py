@@ -388,3 +388,135 @@ def test_preservation_migration_reconciler_logs_and_5_ui_screens(tmp_path):
         assert not moved_ext.exists()
     finally:
         engine.dispose()
+
+
+def test_extended_ass_review_fixes_security_concurrency_and_header_consistency(tmp_path, monkeypatch):
+    """独立レビュー指摘 EA-R1〜EA-R4・EA-R7 の境界条件回帰テスト。"""
+    service, engine, recording = _make_service(tmp_path, 18313)
+    try:
+        video, gen = _seed_recording(engine, recording, srt_state="held")
+        _install_fake_ready_models(service.models)
+        service.settings["subtitles"]["speech"]["speech_device"] = "cpu"
+        seg_id = "b" * 32
+        ext_file = video.with_name(video.stem + "_extended.ass")
+
+        # EA-R7: srt_state="held"（コメント未収録 partial）時はヘッダー comment_counts も 0 に揃う
+        def ok_worker(_video_path, _req):
+            return "ok", {
+                "standard_events": [
+                    {"cue_id": 1, "start_ms": 200, "end_ms": 1200, "text": "テスト発話1", "speaker_role": "target_sample", "speaker_id": "T01"},
+                    {"cue_id": 2, "start_ms": 1300, "end_ms": 1900, "text": "テスト発話2", "speaker_role": "target_candidate", "speaker_id": "T01"},
+                ],
+                "recovered_events": [],
+                "sample_quality_issues": [],
+                "reasr_error": None,
+            }, ""
+
+        service.subtitles.extended_ass_worker_fn = ok_worker
+        service.subtitles.request_extended_ass(seg_id, speech_generation_id=gen, cue_ids=[1])
+        res_r7 = service.subtitles._run_extended_ass_for_segment(seg_id)
+        assert res_r7["extended_ass_state"] == "partial"
+        header_text = ext_file.read_text(encoding="utf-8-sig")
+        assert "; comment_counts received_fallback=0 outside=0 gap_excluded=0" in header_text
+        assert "テストコメント" not in header_text
+
+        # EA-R1 (a): ワーカー実行中に stop() が立ったら公開せず failed
+        ext_file.unlink()
+        with engine.begin() as conn:
+            conn.execute(segments.update().where(segments.c.id == seg_id).values(
+                srt_state="valid", extended_ass_path=None, extended_ass_volume_id=None, extended_ass_file_id=None,
+            ))
+
+        def stop_midway_worker(_video_path, _req):
+            service.subtitles._stop.set()
+            return ok_worker(_video_path, _req)
+
+        service.subtitles.extended_ass_worker_fn = stop_midway_worker
+        service.subtitles.request_extended_ass(seg_id, speech_generation_id=gen, cue_ids=[1])
+        res_r1a = service.subtitles._run_extended_ass_for_segment(seg_id)
+        assert res_r1a["extended_ass_state"] == "failed"
+        assert not ext_file.exists()
+        service.subtitles._stop.clear()
+
+        # EA-R1 (b): ワーカー実行中にDB側が中断 failed へ確定済みなら公開もDB上書きもしない
+        def db_interrupted_worker(_video_path, _req):
+            with engine.begin() as conn:
+                conn.execute(segments.update().where(segments.c.id == seg_id).values(
+                    extended_ass_state="failed", extended_ass_error="中断確定済み",
+                ))
+            return ok_worker(_video_path, _req)
+
+        service.subtitles.extended_ass_worker_fn = db_interrupted_worker
+        service.subtitles.request_extended_ass(seg_id, speech_generation_id=gen, cue_ids=[1])
+        res_r1b = service.subtitles._run_extended_ass_for_segment(seg_id)
+        assert res_r1b["extended_ass_state"] == "failed"
+        assert not ext_file.exists()
+        with engine.connect() as conn:
+            row_r1b = conn.execute(sa.select(segments).where(segments.c.id == seg_id)).first()
+            assert row_r1b.extended_ass_state == "failed" and row_r1b.extended_ass_error == "中断確定済み"
+
+        # EA-R2: 受付後に録画実体が別ファイルへ差し替わったら、抽出・ワーカー起動前に failed
+        worker_called: list[int] = []
+        service.subtitles.extended_ass_worker_fn = lambda _vp, _req: (worker_called.append(1) or ok_worker(_vp, _req))
+        service.subtitles.request_extended_ass(seg_id, speech_generation_id=gen, cue_ids=[1])
+        video.unlink()
+        video.write_bytes(b"replaced-external-file")
+        res_r2 = service.subtitles._run_extended_ass_for_segment(seg_id)
+        assert res_r2["extended_ass_state"] == "failed" and "所有" in (res_r2.get("error") or "")
+        assert worker_called == []
+        # 以降の検証のため動画の所有IDを同期
+        new_vid = file_identity(video)
+        with engine.begin() as conn:
+            conn.execute(segments.update().where(segments.c.id == seg_id).values(
+                volume_id=str(new_vid[0]), file_id=str(new_vid[1]),
+            ))
+
+        # EA-R4: 拡張ASS pending 中は release_environment_blocked() と run_speech_for_segment() が音声SRTを再開しない
+        with engine.begin() as conn:
+            conn.execute(segments.update().where(segments.c.id == seg_id).values(
+                speech_state="blocked",
+                speech_error="モデル large-v3 が未取得です",
+            ))
+        service.subtitles.request_extended_ass(seg_id, speech_generation_id=gen, cue_ids=[1])
+        assert service.subtitles.release_environment_blocked() == 0
+        speech_res = service.subtitles.run_speech_for_segment(seg_id)
+        assert speech_res["speech_state"] == "blocked"
+        with engine.connect() as conn:
+            assert conn.scalar(sa.select(segments.c.speech_state).where(segments.c.id == seg_id)) == "blocked"
+
+        # EA-R3: 動的待機タイムアウト短縮・割込み耐性・stop() 時クリア
+        with engine.begin() as conn:
+            conn.execute(segments.update().where(segments.c.id == seg_id).values(extended_ass_state="none"))
+        service.settings["subtitles"]["speech"]["speech_device"] = "cuda"
+        service.subtitles.request_extended_ass(seg_id, speech_generation_id=gen, cue_ids=[1])
+        service.subtitles._deferred_extended_ass[seg_id] = time.monotonic() + 1.5
+        assert 0.1 <= service.subtitles._next_queue_timeout() <= 2.0
+        service.subtitles._deferred_extended_ass.clear()
+        # CUDA 空き待ち（WAIT_SETTLE）から 2秒間隔再確認で観測失効せず着手できる
+        fake_now = [100.0]
+        monkeypatch.setattr("live_recorder_windows.subtitles.time.monotonic", lambda: fake_now[0])
+        service.subtitles._cuda_block = lambda: None
+        service.subtitles._gpu_idle_since = None
+        service.subtitles._gpu_observed_at = None
+        service.subtitles._gpu_occupancy = lambda: GpuSample(
+            observable=True, gpu_util=5, encoder_util=0, decoder_util=0, memory_used_mib=1000, memory_total_mib=10000,
+        )
+        service.subtitles.extended_ass_worker_fn = ok_worker
+        r_wait1 = service.subtitles._run_extended_ass_for_segment(seg_id)
+        assert r_wait1["extended_ass_state"] == "pending"
+        # 2.0秒後（3秒未満のためさらに1回 WAIT_SETTLE 観測を更新）
+        fake_now[0] = 102.0
+        assert service.subtitles._requeue_deferred_extended_ass() == 1
+        r_wait2 = service.subtitles._run_extended_ass_for_segment(seg_id)
+        assert r_wait2["extended_ass_state"] == "pending"
+        # 4.0秒後（3.0s 継続到達かつ 8.0s 失効内 -> 実行開始して完了！）
+        fake_now[0] = 104.0
+        assert service.subtitles._requeue_deferred_extended_ass() == 1
+        r_done = service.subtitles._run_extended_ass_for_segment(seg_id)
+        assert r_done["extended_ass_state"] == "completed"
+        # stop() で _deferred_extended_ass がクリアされる
+        service.subtitles._deferred_extended_ass["dummy"] = fake_now[0] + 2.0
+        service.subtitles.stop(timeout=1.0)
+        assert service.subtitles._deferred_extended_ass == {}
+    finally:
+        engine.dispose()
