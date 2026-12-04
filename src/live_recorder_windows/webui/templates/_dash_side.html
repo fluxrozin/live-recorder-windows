@@ -5,6 +5,8 @@
   <div class="panel-head"><h2 id="system-title">システム・字幕・外部</h2></div>
   <dl class="kv">
     <div><dt>バックエンド</dt><dd class="num">正常 · 稼働 {{ system.uptime|hms }}</dd></div>
+    {% set degraded = (system.health or [])|selectattr("degraded")|list %}
+    {% if degraded %}<div><dt>取得の連続失敗</dt><dd>{% for h in degraded %}<a class="queue-attn" href="/system#acq-health-title">{{ h.platform|svc }}の{{ h.kind_label }} {{ h.streak }} 回連続</a>{% if not loop.last %} · {% endif %}{% endfor %}</dd></div>{% endif %}
     <div><dt>最大監視間隔</dt><dd class="num">
       <details class="span-fold" data-view-id="monitor-span">
         <summary>{{ monitor_span.closed }}</summary>

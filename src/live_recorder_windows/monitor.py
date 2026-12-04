@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 
 import sqlalchemy as sa
 
+from . import health
 from .capture import (
     Broadcast,
     BroadcastIdentityConflict,
@@ -395,6 +396,7 @@ class MonitorScheduler:
             )
         self._last_checked_monotonic[sid] = now_m
         self._status[platform].last_error = update_values["last_error"]
+        self._record_health(platform, probe, is_failure)
         if consecutive == warn_threshold:
             self.warnings.append({
                 "at": now_iso, "platform": platform, "account": streamer_row["normalized_id"],
@@ -404,6 +406,19 @@ class MonitorScheduler:
 
         self.events.notify("streamers", "dashboard", "system")
         return probe
+
+    def _record_health(self, platform: str, probe: ProbeResult, is_failure: bool) -> None:
+        """サービス側の健全性だけを残す。配信者IDの誤り（未検出）や制限は経路の障害に数えない。"""
+        if probe.state in {"LIVE", "OFFLINE"}:
+            ok = True
+        elif is_failure and probe.state != "RESTRICTED" and "not_found" not in (probe.reason or ""):
+            ok = False
+        else:
+            return
+        try:
+            health.record(self.engine, platform, "monitor", ok, probe.reason or probe.state)
+        except Exception:
+            logger.debug("monitor health record failed", exc_info=True)
 
     def _stamp_platform_end(self, broadcast_id: int | None) -> None:
         if not broadcast_id:

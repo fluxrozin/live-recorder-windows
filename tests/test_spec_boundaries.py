@@ -618,6 +618,38 @@ def test_subtitle_recovery_requeues_pending_work_and_releases_environment_blocks
         engine.dispose()
 
 
+def test_subtitle_start_recovers_interrupted_extended_ass_before_releasing_blocks(tmp_path):
+    """EA-R11: 前回中断した拡張ASSを回収してから環境起因 blocked を解除する。"""
+    engine = _engine(tmp_path)
+    try:
+        started = datetime(2026, 1, 1, tzinfo=UTC).isoformat()
+        with engine.begin() as connection:
+            broadcast_id = connection.execute(broadcasts.insert().values(
+                platform="twitcasting", external_id="8", account="caster", title="",
+            )).inserted_primary_key[0]
+            connection.execute(sessions.insert().values(
+                id="q" * 32, broadcast_id=broadcast_id, started_at=started, ended_at=started,
+                recording_state="valid", comment_state="complete",
+            ))
+            connection.execute(segments.insert().values(
+                id="seg-interrupted", session_id="q" * 32, state="valid", segment_no=1,
+                temporary_path=str(tmp_path / "interrupted.part"), srt_state="complete",
+                speech_state="blocked", speech_error="モデル large-v3 が未取得です", ass_state="complete",
+                extended_ass_state="running",
+            ))
+        pipeline = SubtitlePipeline(engine, _settings(), None, None)
+        pipeline._worker = lambda: None
+        pipeline.start()
+        pipeline.stop(timeout=1)
+        with engine.connect() as connection:
+            row = connection.execute(segments.select().where(segments.c.id == "seg-interrupted")).one()
+        assert row.extended_ass_state == "failed"
+        assert row.speech_state == "pending"
+        assert row.speech_error is None
+    finally:
+        engine.dispose()
+
+
 def test_tiktok_stream_id_and_probe_stop_before_http(tmp_path):
     nested = json.dumps({"common": {"stream_id": "live-77"}})
     assert tiktok._extract_stream_id({"streamData": {"pull_data": {"stream_data": nested}}}) == "live-77"

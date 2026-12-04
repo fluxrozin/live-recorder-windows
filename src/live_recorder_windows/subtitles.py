@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 import os
 import queue
 import re
@@ -14,7 +13,6 @@ import sys
 import tempfile
 import threading
 import time
-import unicodedata
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -40,6 +38,8 @@ from .extended_ass_render import (
     ExtendedSpeechEvent,
     render_extended_ass,
 )
+from .extended_ass_render import allocate_comment_lane as _allocate_comment_lane
+from .extended_ass_render import estimate_comment_lines as _estimate_comment_lines
 from .extended_ass_view import filter_events, parse_extended_ass
 from .files import (
     checked_local_path,
@@ -348,23 +348,31 @@ def adjust_speech_cues(cues: list[dict], duration_ms: int, ass_settings: dict) -
     return adjusted
 
 
-def _estimate_comment_lines(escaped_text: str, avail_width: int, font_size: int) -> int:
-    """折返し後の見かけ行数を推定し、複数行コメントが上段レーンと重なるのを防ぐ。"""
-    chars_per_line = max(1.0, avail_width / max(font_size, 1))
-    total = 0
-    for segment in escaped_text.split("\\N"):
-        em = sum(1.0 if unicodedata.east_asian_width(ch) in {"W", "F"} else 0.55 for ch in segment)
-        total += max(1, math.ceil(em / chars_per_line))
-    return max(1, total)
+def speech_timing_summary(payload: dict, *, extract_ms: int, child_ms: int) -> dict:
+    """推論子の処理内訳を、区間ごとの起動費用（起動・import・モデル読込）と推論本体に分けて集計する。"""
+    raw = payload.get("timings_ms") if isinstance(payload, dict) else None
+    timings = {key: int(value) for key, value in (raw or {}).items() if isinstance(value, (int, float))}
+    inside = sum(timings.values())
+    startup = timings.get("import", 0) + timings.get("model_load", 0) + max(0, child_ms - inside)
+    inference = timings.get("transcribe", 0) + timings.get("word_timestamps", 0)
+    audio_ms = payload.get("audio_ms") if isinstance(payload, dict) else None
+    return {
+        "extract_ms": extract_ms, "child_ms": child_ms, "startup_ms": startup, "inference_ms": inference,
+        "startup_share": round(startup / child_ms, 3) if child_ms > 0 else None,
+        "realtime_factor": round(inference / audio_ms, 3) if isinstance(audio_ms, int) and audio_ms > 0 else None,
+        "timings_ms": timings,
+    }
 
 
-def _allocate_comment_lane(lane_free_at: list[int], start: int, span: int) -> int | None:
-    """下段から連続する空きレーン（span行分）を探索する。"""
-    limit = len(lane_free_at) - span + 1
-    for lane in range(max(0, limit)):
-        if all(lane_free_at[slot] <= start for slot in range(lane, lane + span)):
-            return lane
-    return None
+def log_speech_timings(segment_id: str, payload: dict, *, extract_ms: int, child_ms: int) -> dict:
+    summary = speech_timing_summary(payload, extract_ms=extract_ms, child_ms=child_ms)
+    logger.info(
+        "音声認識 内訳 segment=%s 抽出=%sms 推論子=%sms 起動費用=%sms（%s） 推論=%sms 実時間比=%s 詳細=%s",
+        segment_id, summary["extract_ms"], summary["child_ms"], summary["startup_ms"],
+        "—" if summary["startup_share"] is None else f"{summary['startup_share']:.0%}",
+        summary["inference_ms"], summary["realtime_factor"], summary["timings_ms"],
+    )
+    return summary
 
 
 def render_ass(
@@ -669,9 +677,11 @@ class SubtitlePipeline:
 
     def start(self) -> None:
         self._cleanup_orphan_temp_dirs()
-        self.release_environment_blocked()
         reconcile_subtitle_replacements(self.engine)
+        # 中断回収を先に行う。解除は拡張ASSが pending/running の区間を飛ばすため、
+        # 逆順だと前回中断した区間の環境起因 blocked が次回起動まで残る（EA-R11）。
         self._recover_interrupted_extended_ass("前回の拡張ASS処理が中断されたため失敗として回収しました")
+        self.release_environment_blocked()
         with self.engine.begin() as connection:
             connection.execute(segments.update().where(segments.c.speech_state == "running").values(speech_state="pending"))
         self.recover_pending()
@@ -1278,10 +1288,13 @@ class SubtitlePipeline:
             "vad_filter": self.settings["subtitles"]["speech"]["vad_filter"],
             "vad_parameters": self.settings["subtitles"]["speech"]["vad"],
         }
-        with tempfile.TemporaryDirectory(dir=self.work_dir, prefix=".speech-") as tmpdir:
+        # 停止で止めた子（FFmpeg・推論子）がWindows上でまだファイルを掴んでいると削除に失敗する。
+        # 残った .speech-* は次回起動の _cleanup_orphan_temp_dirs が消すので、停止結果を例外で潰さない。
+        with tempfile.TemporaryDirectory(dir=self.work_dir, prefix=".speech-", ignore_cleanup_errors=True) as tmpdir:
             wav = Path(tmpdir) / "audio.wav"
             out_file = Path(tmpdir) / "stdout.json"
             err_file = Path(tmpdir) / "stderr.txt"
+            extract_started = time.monotonic()
             try:
                 tools.extract_wav(
                     video_path, wav, min(timeout, 300.0), self.settings["recording"]["ffmpeg"]["log_level"],
@@ -1292,7 +1305,8 @@ class SubtitlePipeline:
             if self._stop.is_set():
                 return "interrupted", [], "停止要求により音声認識を中断しました"
             job = Job()
-            deadline = time.monotonic() + timeout
+            child_started = time.monotonic()
+            deadline = child_started + timeout
             try:
                 with out_file.open("wb") as stdout_fp, err_file.open("wb") as stderr_fp:
                     proc = subprocess.Popen(
@@ -1321,6 +1335,8 @@ class SubtitlePipeline:
             finally:
                 if job.handle:
                     job.close()
+            child_ms = round((time.monotonic() - child_started) * 1000)
+            extract_ms = round((child_started - extract_started) * 1000)
             out = out_file.read_bytes() if out_file.is_file() else b""
             err = err_file.read_bytes() if err_file.is_file() else b""
             if proc.returncode == 3:
@@ -1357,6 +1373,7 @@ class SubtitlePipeline:
                 segment_id, len(cues), raw_count, text_count, filtered_count, word_state,
                 params["vad_parameters"], quality_counts(cues), filter_counts,
             )
+            log_speech_timings(segment_id, payload, extract_ms=extract_ms, child_ms=child_ms)
             return "completed", cues, reason
 
     # ------------------------------------------------------------ 統合ASS生成
@@ -2333,7 +2350,7 @@ class SubtitlePipeline:
 
     def search_speech_hits(
         self, *, query: str, author: str, platform: str, account: str, session_id: str,
-        from_utc: str | None, to_utc: str | None,
+        from_utc: str | None, to_utc: str | None, author_mode: str = "",
     ) -> list[dict]:
         """管理済み音声SRTを、配信者の登録名とIDで絞ってから本文検索する。話者の同定ではない。"""
         def like(column, raw: str):
@@ -2361,11 +2378,23 @@ class SubtitlePipeline:
         if session_id:
             stmt = stmt.where(segments.c.session_id == session_id)
         if author:
-            stmt = stmt.where(sa.or_(
-                like(broadcasts.c.account, author),
-                like(streamers.c.display_name, author),
-                like(streamers.c.normalized_id, author),
-            ))
+            # 音声の「投稿者」は配信者で絞る。IDのモードは配信者ID、表示名のモードは登録の表示名だけを見る。
+            handle = author.lstrip("@")
+            if author_mode == "id_exact":
+                stmt = stmt.where(sa.or_(
+                    sa.func.lower(broadcasts.c.account) == handle.lower(),
+                    sa.func.lower(streamers.c.normalized_id) == handle.lower(),
+                ))
+            elif author_mode == "id":
+                stmt = stmt.where(sa.or_(like(broadcasts.c.account, handle), like(streamers.c.normalized_id, handle)))
+            elif author_mode == "name":
+                stmt = stmt.where(like(streamers.c.display_name, author))
+            else:
+                stmt = stmt.where(sa.or_(
+                    like(broadcasts.c.account, author),
+                    like(streamers.c.display_name, author),
+                    like(streamers.c.normalized_id, author),
+                ))
         with self.engine.connect() as connection:
             rows = connection.execute(stmt).mappings().all()
         needle = query.strip().casefold()

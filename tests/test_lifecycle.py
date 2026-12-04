@@ -378,6 +378,17 @@ def test_deleted_local_area_is_uninitialized_until_initialize(tmp_path, monkeypa
     shutil.rmtree(target.config.parent)
     target.initialize()
     assert json.loads(target.owner_file.read_text(encoding="utf-8")) == {"project_root": str(repo)}
+    # 通常運用のインスタンスが既定の固定ポートを使っていても結果が変わらないよう、空きポートへ差し替える。
+    import re
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        free_port = probe.getsockname()[1]
+    text = target.config.read_text(encoding="utf-8")
+    patched, count = re.subn(r"(?m)^web_port = \d+$", f"web_port = {free_port}", text)
+    assert count == 1
+    target.config.write_text(patched, encoding="utf-8")
     ready = inspect(target)
     assert ready["reason"] == "ready"
     assert ready["state"] == "inspection_only"

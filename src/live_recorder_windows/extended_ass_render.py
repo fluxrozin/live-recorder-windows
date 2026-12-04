@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import re
+import unicodedata
 from dataclasses import dataclass, field
 
 EXTENDED_ASS_FORMAT_VERSION = "extended-ass-v1"
@@ -256,6 +258,34 @@ def _header_comments(meta: ExtendedAssMeta) -> list[str]:
     return lines
 
 
+def estimate_comment_lines(escaped_text: str, avail_width: int, font_size: int) -> int:
+    """折返し後の見かけ行数を推定し、複数行コメントが上段レーンと重なるのを防ぐ。"""
+    chars_per_line = max(1.0, avail_width / max(font_size, 1))
+    total = 0
+    for segment in escaped_text.split("\\N"):
+        em = sum(1.0 if unicodedata.east_asian_width(ch) in {"W", "F"} else 0.55 for ch in segment)
+        total += max(1, math.ceil(em / chars_per_line))
+    return max(1, total)
+
+
+def allocate_comment_lane(lane_free_at: list[int], start: int, span: int) -> int | None:
+    """下段から連続する空きレーン（span行分）を探索する。空きがなければ None。"""
+    limit = len(lane_free_at) - span + 1
+    for lane in range(max(0, limit)):
+        if all(lane_free_at[slot] <= start for slot in range(lane, lane + span)):
+            return lane
+    return None
+
+
+def place_comment_lane(lane_free_at: list[int], start: int, span: int) -> int:
+    """省略しない配置。空きレーンを優先し、飽和時は最も早く空く連続レーンへ重ねる。"""
+    lane = allocate_comment_lane(lane_free_at, start, span)
+    if lane is not None:
+        return lane
+    limit = max(1, len(lane_free_at) - span + 1)
+    return min(range(limit), key=lambda base: (max(lane_free_at[base:base + span]), base))
+
+
 def render_extended_ass(
     *,
     meta: ExtendedAssMeta,
@@ -325,13 +355,20 @@ def render_extended_ass(
         line = f"Dialogue: 1,{_format_ass_cs(start_cs)},{_format_ass_cs(end_cs)},Speech,{name},0,0,0,{effect},{text}"
         rows.append((int(ev.start_ms), 1, int(ev.end_ms), ev.event_id, line))
 
+    # 統合ASSと同じ衝突回避（折返し行数分の連続レーン）。拡張ASSはコメント省略ゼロのため、
+    # 飽和時も捨てずに最も早く空くレーンへ重ねる。
+    avail_width = max(comment_fs, width - margin_h * 2)
+    lane_free_at = [0] * max_lanes
     ordered_comments = sorted(comment_events, key=lambda c: (int(c.start_ms), int(c.end_ms), int(c.comment_id)))
-    for idx, cmt in enumerate(ordered_comments):
+    for cmt in ordered_comments:
         text = escape_ass_text(cmt.text)
         if not text:
             continue
         start_cs, end_cs = clamp_ass_cs_pair(cmt.start_ms, cmt.end_ms, meta.duration_ms)
-        lane = idx % max_lanes
+        span = min(max_lanes, estimate_comment_lines(text, avail_width, comment_fs))
+        lane = place_comment_lane(lane_free_at, start_cs * 10, span)
+        for slot in range(lane, lane + span):
+            lane_free_at[slot] = max(lane_free_at[slot], end_cs * 10)
         margin_v = margin_v_speech + speech_stack + lane * lane_step
         effect = format_comment_effect(cmt)
         line = f"Dialogue: 0,{_format_ass_cs(start_cs)},{_format_ass_cs(end_cs)},Comment,,0,0,{margin_v},{effect},{text}"

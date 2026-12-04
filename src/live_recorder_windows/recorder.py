@@ -16,6 +16,7 @@ from uuid import uuid4
 
 import sqlalchemy as sa
 
+from . import health
 from .capture import (
     Broadcast,
     Comment,
@@ -520,7 +521,41 @@ class Recorder:
                 self.failures.appendleft({
                     "at": datetime.now(UTC), "platform": item.platform, "account": item.account, "reason": redact_diagnostic(error)[:200],
                 })
+            self._record_health(item, error)
             self.events.notify("sessions", "dashboard", "history", "system", "streamers", "speech")
+
+    # 録画経路の異常に数えない終了。利用者・設定・停止・配信側の制限や終了は経路の健全性と無関係。
+    _HEALTH_NEUTRAL_END = {"manual_stop", "config_disabled", "shutdown", "interrupted", "restricted"}
+
+    def _record_health(self, item: Active, error: str | None) -> None:
+        """終わった取得の結果を、サービス別の健全性記録（再起動後も保持）へ反映する。"""
+        try:
+            with self.engine.connect() as connection:
+                row = connection.execute(sa.select(
+                    sessions.c.recording_state, sessions.c.comment_state, sessions.c.end_reason,
+                    sessions.c.comment_saved, sessions.c.comment_failed, sessions.c.comment_end_reason,
+                ).where(sessions.c.id == item.id)).first()
+            if row is None:
+                return
+            if row.recording_state == "valid":
+                health.record(self.engine, item.platform, "recording", True)
+            elif row.end_reason not in self._HEALTH_NEUTRAL_END:
+                # 動画が無い終了のうち、例外か、取得を試みて失敗した記録（録画の欠損）があるものだけを数える。
+                # 取得を試す前に配信が終わっただけの場合は経路の失敗にしない（誤った異常表示を避ける）。
+                with self.engine.connect() as connection:
+                    attempt_gap = connection.scalar(sa.select(collection_gaps.c.reason).where(
+                        collection_gaps.c.session_id == item.id, collection_gaps.c.job_kind == "recording",
+                    ).order_by(collection_gaps.c.id.desc()).limit(1))
+                if error or row.end_reason == "failed" or attempt_gap:
+                    reason = error or attempt_gap or "failed"
+                    health.record(self.engine, item.platform, "recording", False, redact_diagnostic(reason)[:200])
+            if row.comment_state == "failed" or (row.comment_failed and not row.comment_saved):
+                reason = redact_diagnostic(row.comment_end_reason or "comment_failed")[:200]
+                health.record(self.engine, item.platform, "comment", False, reason)
+            elif row.comment_state in {"complete", "partial"}:
+                health.record(self.engine, item.platform, "comment", True)
+        except Exception:
+            logger.debug("capture health record failed", exc_info=True)
 
     def _run_fixture(self, item: Active, url: str) -> None:
         broadcast = Broadcast("fixture", "loopback", uuid4().hex, "ローカル試験入力", streamer_id=item.streamer_id)

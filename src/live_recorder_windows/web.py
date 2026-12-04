@@ -25,7 +25,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, FileSystemLoader, pass_context, select_autoescape
 
-from . import __version__
+from . import __version__, health
 from . import maintenance as maint_svc
 from . import settings_meta as meta
 from . import streamers as streamer_svc
@@ -138,6 +138,74 @@ def suppressed_reasons(connection) -> dict[tuple[str, str], str]:
         if key not in found or reason == "ended_unconfirmed":
             found[key] = reason
     return found
+
+
+# 投稿者の検索方法。既定（空）は従来どおり表示名・ID・旧表記のいずれかに部分一致。
+AUTHOR_MODES = {"": "表示名・IDのどれか", "id": "IDだけ", "id_exact": "IDの完全一致", "name": "表示名だけ"}
+
+
+def _like_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def comment_author_condition(author: str, mode: str):
+    """コメントの投稿者条件。IDは先頭の@を外し、完全一致は大文字小文字を区別しない。"""
+    if mode in {"id", "id_exact"}:
+        handle = author.lstrip("@")
+        if mode == "id_exact":
+            return sa.func.lower(comments.c.author_id) == handle.lower()
+        return comments.c.author_id.like(f"%{_like_escape(handle)}%", escape="\\")
+    pattern = f"%{_like_escape(author)}%"
+    if mode == "name":
+        # 旧データは表示名を author にだけ持つため、author_name が空の行は author で照合する。
+        return sa.or_(
+            comments.c.author_name.like(pattern, escape="\\"),
+            sa.and_(comments.c.author_name.is_(None), comments.c.author.like(pattern, escape="\\")),
+        )
+    return sa.or_(
+        comments.c.author.like(pattern, escape="\\"),
+        comments.c.author_id.like(pattern, escape="\\"),
+        comments.c.author_name.like(pattern, escape="\\"),
+    )
+
+
+# 区間の壁時計（取得プロセスの稼働範囲）と再生時間の差がこれ以上なら、停滞・欠落の手がかりとして注記する。
+WALL_GAP_NOTICE_MS = 10_000
+
+
+def elapsed_label(ms) -> str:
+    """処理時間などの短い経過表示（例: 45秒、2分31秒、1時間02分）。"""
+    if ms is None:
+        return "—"
+    total = max(0, int(round(float(ms) / 1000)))
+    if total < 60:
+        return f"{total}秒"
+    hours, rest = divmod(total, 3600)
+    minutes, seconds = divmod(rest, 60)
+    return f"{hours}時間{minutes:02}分" if hours else f"{minutes}分{seconds:02}秒"
+
+
+def segment_wall_timing(part: dict) -> dict | None:
+    """保存済みの壁時計範囲と再生時間から、表示用の範囲と差（壁時計−再生時間）を返す。"""
+    started, ended, duration = part.get("wall_started_at"), part.get("wall_ended_at"), part.get("duration_ms")
+    if not started or not ended:
+        return None
+    try:
+        wall_ms = int((datetime.fromisoformat(ended) - datetime.fromisoformat(started)).total_seconds() * 1000)
+    except (TypeError, ValueError):
+        return None
+    if wall_ms < 0:
+        return None
+    gap_ms = wall_ms - int(duration) if isinstance(duration, int) else None
+    try:
+        shifts = json.loads(part.get("timeline_shifts_json") or "[]")
+    except (TypeError, ValueError):
+        shifts = []
+    return {
+        "started_at": started, "ended_at": ended, "wall_ms": wall_ms, "gap_ms": gap_ms,
+        "notice": gap_ms is not None and gap_ms >= WALL_GAP_NOTICE_MS,
+        "shifts": len(shifts) if isinstance(shifts, list) else 0,
+    }
 
 
 def monitor_badge(state: str, reason: str | None = None) -> tuple[str, str]:
@@ -265,6 +333,9 @@ class Web:
             show=lambda v: ("有効" if v else "無効") if isinstance(v, bool) else meta.display_token(v),
         )
         self.env.filters["who"] = self.who
+        self.env.filters["elapsed"] = elapsed_label
+        self.env.globals["author_modes"] = AUTHOR_MODES
+        self.env.globals["wall_timing"] = segment_wall_timing
         self.env.globals["qs"] = lambda params, **extra: urlencode({k: v for k, v in {**params, **extra}.items() if v is not None and v != ""})
         self.env.globals["avatar_mark"] = avatar_mark
         self.env.globals["monitor_badge"] = monitor_badge
@@ -642,7 +713,15 @@ class Web:
             "models": service.models.list_models(),
             "speech_device": self.settings["subtitles"]["speech"]["speech_device"],
             "speech_model": self.settings["subtitles"]["speech"]["speech_model"],
+            "health": self._health_rows(),
         }
+
+    def _health_rows(self) -> list[dict]:
+        try:
+            return health.snapshot(self.service.engine)
+        except Exception:
+            logger.debug("health snapshot failed", exc_info=True)
+            return []
 
     def _page_params(self, request: Request):
         params = request.query_params
@@ -989,8 +1068,11 @@ class Web:
         order = params.get("order") or order_default
         if order not in {"asc", "desc"}:
             raise Rejected(422, "並び順が不正です")
+        author_mode = params.get("author_mode") or ""
+        if author_mode not in AUTHOR_MODES:
+            raise Rejected(422, "投稿者の検索方法が不正です")
         return {
-            "q": q, "author": author_q, "platform": platform, "account": account,
+            "q": q, "author": author_q, "author_mode": author_mode, "platform": platform, "account": account,
             "date_from": date_from, "date_to": date_to, "order": order,
         }
 
@@ -1025,12 +1107,7 @@ class Web:
                 cond = comments.c.body.like(f"%{_esc(filters['q'])}%", escape="\\")
                 base, cnt = base.where(cond), cnt.where(cond)
             if filters["author"]:
-                pat = f"%{_esc(filters['author'])}%"
-                cond = sa.or_(
-                    comments.c.author.like(pat, escape="\\"),
-                    comments.c.author_id.like(pat, escape="\\"),
-                    comments.c.author_name.like(pat, escape="\\"),
-                )
+                cond = comment_author_condition(filters["author"], filters["author_mode"])
                 base, cnt = base.where(cond), cnt.where(cond)
             total = connection.scalar(cnt.where(*date_conditions)) or 0
             rows = connection.execute(
@@ -1065,6 +1142,7 @@ class Web:
         speech_hits = [] if kind == "comment" or blocked else self.service.subtitles.search_speech_hits(
             query=filters["q"], author=filters["author"], platform=query_platform,
             account=account_id, session_id=session_id, from_utc=from_utc, to_utc=to_utc,
+            author_mode=filters["author_mode"],
         )
 
         def _esc(val: str) -> str:
@@ -1084,12 +1162,7 @@ class Web:
         if filters["q"]:
             conds.append(comments.c.body.like(f"%{_esc(filters['q'])}%", escape="\\"))
         if filters["author"]:
-            pat = f"%{_esc(filters['author'])}%"
-            conds.append(sa.or_(
-                comments.c.author.like(pat, escape="\\"),
-                comments.c.author_id.like(pat, escape="\\"),
-                comments.c.author_name.like(pat, escape="\\"),
-            ))
+            conds.append(comment_author_condition(filters["author"], filters["author_mode"]))
         if query_platform and not blocked:
             conds.append(broadcasts.c.platform == query_platform)
         if account_id and not blocked:

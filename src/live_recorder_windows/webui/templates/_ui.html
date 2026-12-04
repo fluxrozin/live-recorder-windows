@@ -83,6 +83,20 @@
 {% if c.author_id %}<div class="sub">@{{ c.author_id }}</div>{% endif %}
 {% endmacro %}
 
+{# 行コピー（タブ区切り1行）用。本文・投稿者の改行とタブは空白へ畳み、1件を必ず1行にする。 #}
+{% macro one_line(value) %}{{ (value or "")|replace("\t", " ")|replace("\r\n", " ")|replace("\n", " ")|replace("\r", " ")|trim }}{% endmacro %}
+{% macro author_text(c) %}{% if c.is_anonymous %}匿名コメント{% if c.anonymous_number %}#{{ c.anonymous_number }}{% endif %}{% else %}{{ one_line(c.author_name or c.author or "投稿者不明") }}{% endif %}{% if c.author_id %} @{{ one_line(c.author_id) }}{% endif %}{% endmacro %}
+
+{# 表の行選択とコピー操作。scope 内の tr[data-copy-line] を対象にする（app.js）。 #}
+{% macro copy_actions(label) %}
+<span class="actions copy-actions">
+  <button type="button" class="btn btn-sm" data-copy-rows="selected" disabled>選択した行をコピー</button>
+  <button type="button" class="btn btn-sm" data-copy-rows="visible" aria-describedby="copy-rows-note-{{ label }}">表示中の行をコピー</button>
+  <span class="sr-only" id="copy-rows-note-{{ label }}">画面に読み込まれている{{ label }}を、時刻・投稿者・本文のタブ区切りでコピーします</span>
+</span>
+{% endmacro %}
+{% macro copy_pick(key, label) %}<input type="checkbox" class="copy-pick" data-copy-pick data-focus-key="pick-{{ key }}" aria-label="{{ label }}をコピー対象にする">{% endmacro %}
+
 {# 管理一覧のページ送り。リンクとGETフォームだけで動き、状態はURLに残す。
    表示範囲・最初／最後・前後2ページの番号（間は省略）・ページ指定（10ページ以上）・表示件数を示す。
    表示件数の変更は全てのページ番号（*page）を外して1ページ目へ戻す。page_size を共有する

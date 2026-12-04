@@ -314,6 +314,7 @@
         applyLiveMetrics(content);
       } else if (appendOnly) {
         mergeMore(el, content);
+        restoreCopyPicks(el);
       } else {
         const scroll = new Map($$("[data-preserve-scroll]", el).map((node) => [node.dataset.preserveScroll, node.scrollLeft]));
         const details = "details[data-log-entry], details[data-view-id]";
@@ -322,6 +323,7 @@
         const active = document.activeElement;
         const heldFocus = active && el.contains(active) ? focusKey(active) : null;
         el.innerHTML = content;
+        restoreCopyPicks(el);
         if (name === "recording_detail") restoreSyncDrafts(el);
         restoreNotices(el);
         for (const node of $$("[data-preserve-scroll]", el)) node.scrollLeft = scroll.get(node.dataset.preserveScroll) ?? 0;
@@ -2254,6 +2256,11 @@
       }
       return;
     }
+    const copyRows = event.target.closest("[data-copy-rows]");
+    if (copyRows) {
+      await copyTableRows(copyRows);
+      return;
+    }
     const copyBtn = event.target.closest("[data-copy-target]");
     if (copyBtn) {
       const target = document.getElementById(copyBtn.dataset.copyTarget);
@@ -2263,6 +2270,64 @@
       }
     }
   });
+  // 字幕表の行コピー。選択は表の自動更新・追加読込をまたいで保持する（scope と行キーで識別）。
+  const copyPicks = new Set();
+  function copyPickKey(row) {
+    const scope = row.closest("[data-copy-scope]");
+    return `${scope ? scope.dataset.copyScope : ""}|${row.dataset.key || ""}`;
+  }
+  function syncCopyButtons(scope) {
+    const count = $$("tr[data-copy-line] [data-copy-pick]", scope).filter((box) => box.checked).length;
+    const button = $("[data-copy-rows='selected']", scope);
+    if (!button) return;
+    button.disabled = count === 0;
+    const label = count ? `選択した${count}行をコピー` : "選択した行をコピー";
+    if (button.textContent !== label) button.textContent = label;
+  }
+  function restoreCopyPicks(root) {
+    for (const scope of $$("[data-copy-scope]", root)) {
+      for (const box of $$("tr[data-copy-line] [data-copy-pick]", scope)) {
+        box.checked = copyPicks.has(copyPickKey(box.closest("tr")));
+      }
+      syncCopyButtons(scope);
+    }
+  }
+  async function copyTableRows(button) {
+    const scope = button.closest("[data-copy-scope]");
+    if (!scope) return;
+    const selected = button.dataset.copyRows === "selected";
+    const rows = $$("tr[data-copy-line]", scope).filter((row) => {
+      if (!selected) return true;
+      const box = $("[data-copy-pick]", row);
+      return Boolean(box && box.checked);
+    });
+    if (!rows.length) {
+      toast(selected ? "コピーする行を選んでください" : "コピーできる行がありません", true);
+      return;
+    }
+    const lines = rows.map((row) => row.dataset.copyLine);
+    const text = [scope.dataset.copyHeader || "", ...lines].filter(Boolean).join("\n") + "\n";
+    try {
+      if (!navigator.clipboard) throw new Error("clipboard unavailable");
+      await navigator.clipboard.writeText(text);
+      toast(`${rows.length}行をコピーしました（タブ区切り）`);
+    } catch {
+      toast("クリップボードへコピーできませんでした", true);
+    }
+  }
+  document.addEventListener("change", (event) => {
+    const box = event.target.closest("[data-copy-pick]");
+    if (!box) return;
+    const row = box.closest("tr");
+    if (!row) return;
+    const key = copyPickKey(row);
+    if (box.checked) copyPicks.add(key);
+    else copyPicks.delete(key);
+    const scope = box.closest("[data-copy-scope]");
+    if (scope) syncCopyButtons(scope);
+  });
+  restoreCopyPicks(document);
+
   function confirmAutoStop(name) {
     const dialog = $("#auto-stop-dialog");
     if (!dialog) return Promise.resolve(true);

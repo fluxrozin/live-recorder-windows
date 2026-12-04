@@ -171,6 +171,44 @@ def test_render_extended_ass_contract_and_header():
     assert "; collection_gaps=none" in txt2
 
 
+def test_extended_ass_comment_lanes_avoid_overlap_without_omitting():
+    """統合ASSと同じ衝突回避を使い、飽和時も省略せず最も早く空くレーンへ重ねる。"""
+    import re
+
+    meta = ExtendedAssMeta(
+        session_id="s", segment_id="g", segment_no=1, duration_ms=60_000, started_at=None, sync_method=None,
+        speech_generation="1-1", speech_from_last_good=False, samples=[], srt_state="valid",
+        sync_offset_ms=0, timeline_shift_enabled=False, timeline_shifts=[], media_write_delta_ms=None,
+        received_fallback_count=0, outside_comment_count=0, gap_excluded_comment_count=0,
+        collection_gaps=[], result_kind="completed", partial_reasons=[], sample_quality_issues=[],
+        models_used={}, speech_language="ja", speech_device="cpu",
+    )
+    ass_settings = {
+        "speech_font_size": 48, "comment_font_size": 36, "outline_width": 2,
+        "shadow_width": 1, "font_name": "Noto Sans JP",
+    }
+    # 先行コメントが早く終わる→2件目は同じ最下段へ戻る。長文は複数段を占有し、同時刻の次は上へ逃げる。
+    comments = [
+        ExtendedCommentEvent("C0001", 1, 1000, 2000, "短い"),
+        ExtendedCommentEvent("C0002", 2, 3000, 8000, "長い" * 60),
+        ExtendedCommentEvent("C0003", 3, 3000, 8000, "同時"),
+    ] + [ExtendedCommentEvent(f"C{i:04d}", i, 20_000, 25_000, f"飽和{i}") for i in range(10, 30)]
+    text = render_extended_ass(
+        meta=meta, speech_events=[], note_events=[], comment_events=comments,
+        width=1920, height=1080, ass_settings=ass_settings,
+    ).decode("utf-8-sig")
+    margins = {}
+    for line in text.splitlines():
+        match = re.match(r"Dialogue: 0,[^,]+,[^,]+,Comment,,0,0,(\d+),id=(C\d+);", line)
+        if match:
+            margins[match.group(2)] = int(match.group(1))
+    assert len(margins) == 23  # 省略ゼロ
+    assert margins["C0002"] == margins["C0001"]  # 終了済みの最下段を再利用（旧方式は巡回で上段へずれた）
+    assert margins["C0003"] > margins["C0002"]  # 長文が占有する段の上へ
+    lanes_used = {margins[f"C{i:04d}"] for i in range(10, 30)}
+    assert len(lanes_used) == 8  # 横長は8段上限。20件は8段に分散し、捨てない
+
+
 def test_audio_math_clustering_attribution_and_reasr_filters(tmp_path):
     wav = tmp_path / "test.wav"
     _write_test_wav(wav, seconds=1.5)

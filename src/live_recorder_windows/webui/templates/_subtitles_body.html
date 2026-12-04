@@ -36,6 +36,7 @@
           {% else %}{{ ui.badge("warn", r.speech_state|sp) }}{% endif %}
           {% if r.speech_last_good_at and r.speech_state in ("failed", "blocked") %}<span class="sub">前回正常版を保持（{{ r.speech_last_good_at|dt }}）</span>{% endif %}
           {% if r.speech_state in ("running", "blocked", "failed") %}<span class="sub">{{ r.speech_model or "—" }} / {{ r.speech_device|show or "—" }}{% if r.speech_language %} · {{ r.speech_language }}{% endif %}</span>{% endif %}
+          {% if r.speech_duration_ms and r.speech_state in ("completed", "empty", "failed") %}<span class="sub">処理 {{ r.speech_duration_ms|elapsed }}</span>{% endif %}
         </div>
         <div><span class="sub">統合ASS</span>
           {% if r.ass_state == "completed" %}{{ ui.badge("live", "完了") }}
@@ -54,6 +55,7 @@
           {% elif ext_st == "partial" or ext_st == "blocked" %}{{ ui.badge("warn", ext_st|ext_ass) }}
           {% elif ext_st == "failed" %}{{ ui.badge("error", "失敗") }}
           {% else %}{{ ui.badge("idle", "未生成") }}{% endif %}
+          {% if r.extended_ass_duration_ms and ext_st in ("completed", "partial", "failed") %}<span class="sub">処理 {{ r.extended_ass_duration_ms|elapsed }}</span>{% endif %}
           {% if r.extended_ass_path %}<span class="sub">{% if r.extended_ass_needs_regen %}再生成必要{% elif r.extended_ass_published_kind == "partial" %}公開済み部分版{% else %}公開済み完全版{% endif %}</span>{% endif %}
         </div>
       </div>

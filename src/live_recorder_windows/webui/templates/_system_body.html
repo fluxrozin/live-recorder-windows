@@ -32,6 +32,20 @@
     {% endfor %}
   </dl>
 </section>
+<section class="panel panel-flush" aria-labelledby="acq-health-title">
+  <div class="panel-head"><h2 id="acq-health-title">取得の健全性</h2>{% if sys.health|selectattr("degraded")|list %}{{ ui.badge("warn", "連続失敗あり") }}{% endif %}</div>
+  {% if sys.health %}
+  <div class="table-wrap" tabindex="0" role="region" aria-label="取得の健全性の表（横にスクロールできます）"><table class="table"><caption class="sr-only">サービスと処理ごとの最終成功・最終失敗・連続失敗（再起動後も保持）</caption>
+    <thead><tr><th scope="col">サービス・処理</th><th scope="col">最終成功</th><th scope="col">最終失敗・理由</th><th scope="col" class="right">連続失敗</th></tr></thead>
+    <tbody>{% for h in sys.health %}<tr>
+      <td>{{ h.platform|svc }} · {{ h.kind_label }}</td>
+      <td class="num nowrap">{{ h.last_success_at|dt("%Y/%m/%d %H:%M") if h.last_success_at else "—" }}</td>
+      <td>{% if h.last_failure_at %}<span class="num nowrap">{{ h.last_failure_at|dt("%Y/%m/%d %H:%M") }}</span>{% if h.last_reason %}<div class="sub break-anywhere">{{ h.last_reason }}</div>{% endif %}{% else %}—{% endif %}</td>
+      <td class="right num">{% if h.degraded %}{{ ui.badge("warn", h.streak ~ " 回") }}{% else %}{{ h.streak }}{% endif %}</td>
+    </tr>{% endfor %}</tbody></table></div>
+  <p class="sub panel-body">再起動後も保持します。録画が続けて失敗するときは、Streamlink（{{ sys.streamlink }}）がサービス側の変更に追いついていない可能性があります。<a href="/logs?level=WARNING">ログ</a>で理由を確かめてください。</p>
+  {% endif %}
+</section>
 <section class="panel panel-flush" aria-labelledby="fail-title">
   <div class="panel-head"><h2 id="fail-title">直近の取得失敗</h2></div>
   {% if failures %}

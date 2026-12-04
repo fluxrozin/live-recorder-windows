@@ -117,6 +117,16 @@ uv run --locked playwright install chromium
 | `--tb=long`                       | 失敗のトレースを最後まで出す                                                       |
 | `--cov --cov-report=term-missing` | 端末に未実行行を出す。各ファイル 80% 未満は計測の失敗                              |
 
+### UI のシナリオ確認
+
+架空データで全画面を開く開発専用サーバーです。運用データ・録画先・秘密に触れず、外部へ接続しません。監視・録画・字幕生成は動きません。ルートは未作成の場所を指定します（既存なら中身を再利用）。
+
+```powershell
+uv run --locked python scripts/ui_fixture.py <未作成の専用ルート> --scenario stress --port 8093
+```
+
+`--scenario` は `empty`（初回起動）、`stress`（大量・長文・連続失敗・壁時計との差）、`error`（保存先が使えない・失敗と保留の混在）です。同じデータで全画面の描画とインラインのスクリプト・スタイルが無いことを `tests/test_ui_scenarios.py` が確かめます。axe-core（参考扱い）や目視は、このサーバーへ実ブラウザを向けて行います。
+
 ## 静的検査
 
 ruff の対象は Python 3.12、行長 120、選択ルールは E / F / I / UP です。E501 は無視します。`alembic/versions` は検査から除外します。
@@ -149,5 +159,15 @@ uv run --locked python scripts/generate_icons.py --check-only
 uv run --locked python scripts/prepare_dedicated.py <専用ルートの絶対パス> --port <未使用ポート>
 uv run --locked python scripts/probe_live.py --project-root <専用ルートの絶対パス> --account <account> --expires <タイムゾーン付きISO8601> --duration <秒> --api-requests <回数> --confirmed-shared-budget
 ```
+
+音声字幕の認識条件の比較（実音声・GPU 推論の許可が必要。モデルは取得済みのローカルディレクトリを指定し、取得はしません）：
+
+```powershell
+uv run --locked python scripts/speech_eval.py run <16kHzモノラルWAV> <モデルディレクトリ> <出力先> --label t0 --temperature 0.0
+uv run --locked python scripts/speech_eval.py run <16kHzモノラルWAV> <モデルディレクトリ> <出力先> --label tlist --temperature 0.0,0.2,0.4,0.6
+uv run --locked python scripts/speech_eval.py compare <正解SRT> <出力先>\t0_speech.srt <出力先>\tlist_speech.srt
+```
+
+`run` は製品と同じ推論子で認識し、音声SRTと処理内訳（起動・モデル読込・推論の時間）を書きます。既存のファイルは上書きしません。`compare` は読むだけで、窓CER・cue数・開始／終了の誤差（中央値・95パーセンタイル）・正解に無い発話を出します。運用中の処理内訳は、ログの「音声認識 内訳」でも確かめられます。
 
 `prepare_dedicated.py` は、未作成の指定ルートへ専用の設定、データ先、状態先、録画先を作ります。`probe_live.py` は、許可済みのツイキャス 1 件を確認するスクリプトです。`--expires` にはタイムゾーンが必要です。`--confirmed-shared-budget` を付けた実行だけが、共有の外部予算を使う確認として進みます。

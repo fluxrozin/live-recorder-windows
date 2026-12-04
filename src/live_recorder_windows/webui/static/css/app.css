@@ -8,6 +8,7 @@ h1, h2, h3 { line-height: 1.3; margin: 0; }
 .num { font-variant-numeric: tabular-nums; }
 .muted { color: var(--lr-text-muted); font-size: var(--lr-fs-aux); }
 .sub { color: var(--lr-text-muted); font-size: var(--lr-fs-aux); word-break: auto-phrase; } /* 日本語を語の途中で折り返さない（非対応ブラウザは従来どおり） */
+.sub.sub-warn { color: var(--lr-warn); font-weight: 600; }
 .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 .skip { position: absolute; left: 8px; top: -56px; z-index: 100; padding: 8px 14px; background: var(--lr-surface); border: 2px solid var(--lr-focus); border-radius: var(--lr-r-md); font-weight: 600; }
 .skip:focus { top: 8px; }
@@ -309,8 +310,12 @@ dialog::backdrop { background: rgb(18 25 38 / 38%); }
 
 .cred-head { margin-top: 28px; }
 
-.table-comments th:nth-child(1) { width: 110px; }
-.table-comments th:nth-child(2) { width: 180px; }
+/* 先頭はコピー対象の選択列（col-pick）。幅指定は2列目以降へ。 */
+.table-comments th:nth-child(2) { width: 110px; }
+.table-comments th:nth-child(3) { width: 180px; }
+.table :is(th, td).col-pick { width: 32px; padding-right: 0; vertical-align: top; }
+.copy-pick { width: 16px; height: 16px; margin: 2px 0 0; cursor: pointer; accent-color: var(--lr-accent); }
+.copy-actions { margin-left: auto; }
 
 /* ---------- M5 共通拡張（配信者並べ替え・無効トグル・ログ） ---------- */
 .toggle input:disabled + .track { opacity: .45; cursor: not-allowed; }
@@ -578,8 +583,8 @@ tr.reorder-target { outline: 2px dashed var(--lr-accent); outline-offset: -2px; 
 .filters .select { min-width: 0; width: auto; max-width: 100%; }
 .filters .field.grow .input { width: 100%; }
 .table-cues td { vertical-align: top; }
-.table-cues th:nth-child(4), .table-cues td:nth-child(4) { width: 150px; }
-.table-cues td:nth-child(4) { overflow-wrap: anywhere; }
+.table-cues th:nth-child(5), .table-cues td:nth-child(5) { width: 150px; }
+.table-cues td:nth-child(5) { overflow-wrap: anywhere; }
 .chip > span[aria-hidden="true"] { margin-right: -3px; }
 .kind { display: inline-flex; align-items: center; min-height: 24px; padding: 2px 8px; border-radius: var(--lr-r-sm); font-size: var(--lr-fs-caption); font-weight: 600; white-space: nowrap; }
 .kind-comment { color: var(--lr-cmt); background: color-mix(in srgb, var(--lr-cmt) 9%, #fff); }
