@@ -328,7 +328,10 @@
         for (const node of $$(details, el)) node.open = expanded.has(detailKey(node));
         if (heldFocus) restoreFocus(el, heldFocus);
         if (name === "subtitles") syncSpeechRetry(el);
-        if (name === "subtitle-status") applyViewerSavedOffset(el);
+        if (name === "subtitle-status") {
+          applyViewerSavedOffset(el);
+          syncExtendedAssSamples();
+        }
         for (const more of $$("[data-more]", el)) moreStatus(el, more);
         watchMore(el);
         tick();
@@ -586,8 +589,14 @@
   // プレイヤーは部分更新の外に1つだけ置く。行の差し替え・続き読込の後も、再生中のcueを
   // 区間＋cue＋字幕世代で探して表示を戻し、字幕世代が変わったら止める。
   const speechPlayer = $("[data-speech-player]");
+  const speechLive = $("[data-speech-live]");
   let speechPlaying = null;
   const speechKey = (button) => `${button.dataset.speechPreview}|${button.dataset.cue}|${button.dataset.gen}`;
+  function announceSpeech(message) {
+    if (!speechLive) return;
+    speechLive.textContent = "";
+    requestAnimationFrame(() => { speechLive.textContent = message; });
+  }
   function paintSpeech() {
     let found = false;
     for (const button of $$("[data-speech-preview]")) {
@@ -602,7 +611,8 @@
     }
     return found;
   }
-  function stopSpeech() {
+  function stopSpeech(notify = false) {
+    const wasPlaying = speechPlaying !== null;
     speechPlaying = null;
     if (speechPlayer) {
       speechPlayer.pause();
@@ -610,6 +620,7 @@
       speechPlayer.load();
     }
     paintSpeech();
+    if (notify && wasPlaying) announceSpeech("発話の試聴を停止しました");
   }
   async function reportSpeechError(entry) {
     if (!entry || entry.reported) return;
@@ -654,11 +665,13 @@
       if (speechPlaying) {
         speechPlaying.loading = false;
         paintSpeech();
+        announceSpeech("発話の試聴を再生しています");
       }
     });
     speechPlayer.addEventListener("ended", () => {
       speechPlaying = null;
       paintSpeech();
+      announceSpeech("発話の試聴が終了しました");
     });
     speechPlayer.addEventListener("error", () => {
       if (speechPlaying && speechPlayer.getAttribute("src") === speechPlaying.url) reportSpeechError(speechPlaying);
@@ -666,12 +679,19 @@
     document.addEventListener("click", (event) => {
       const button = event.target.closest("[data-speech-preview]");
       if (!button) return;
-      if (speechPlaying?.key === speechKey(button)) stopSpeech();
+      if (speechPlaying?.key === speechKey(button)) stopSpeech(true);
       else playSpeech(button);
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape" || event.defaultPrevented || !speechPlaying) return;
+      if (document.querySelector("dialog[open]")) return;
+      event.preventDefault();
+      stopSpeech(true);
     });
     const cues = $("[data-region='subtitle-cues']");
     if (cues) {
       new MutationObserver(() => {
+        syncExtendedAssSamples();
         if (!speechPlaying || paintSpeech()) return;
         const playing = speechPlaying;
         const regenerated = $$("[data-speech-preview]", cues)
@@ -679,6 +699,333 @@
         if (regenerated) stopSpeech();
       }).observe(cues, { childList: true, subtree: true });
     }
+  }
+
+  // ---------- 字幕ビューワー：拡張ASS 対象話者サンプル選択 ----------
+  const SAMPLE_MAX_COUNT = 20;
+  const SAMPLE_REC_MIN = 3;
+  const SAMPLE_REC_MAX = 5;
+  const SAMPLE_REC_MIN_MS = 10_000;
+  const SAMPLE_REC_MAX_MS = 60_000;
+  const samplePanel = $("[data-sample-panel]");
+  let sampleResetNotice = "";
+  let sampleSubmitting = false;
+  let syncingSamples = false;
+  function sampleStorageKey(segmentId) {
+    return `lr:extended-ass-samples:${segmentId}`;
+  }
+  function viewerMeta() {
+    const marker = $("[data-region='subtitle-status'] [data-saved-offset]") || $("[data-saved-offset]");
+    if (!marker) return null;
+    return {
+      segmentId: marker.dataset.segmentId || "",
+      generation: marker.dataset.speechGeneration || "",
+      cueTotal: Number(marker.dataset.speechCueTotal || "0"),
+      extState: marker.dataset.extendedAssState || "none",
+      canGenerate: marker.dataset.extendedAssCanGenerate === "1",
+      cannotReason: marker.dataset.extendedAssCannotReason || "",
+      protectedComplete: marker.dataset.extendedAssProtectedComplete === "1",
+    };
+  }
+  function loadSampleStore(segmentId) {
+    try {
+      const raw = sessionStorage.getItem(sampleStorageKey(segmentId));
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed.generation !== "string" || !Array.isArray(parsed.items)) return null;
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+  function saveSampleStore(segmentId, generation, items) {
+    try {
+      if (!generation || !items.length) {
+        sessionStorage.removeItem(sampleStorageKey(segmentId));
+      } else {
+        sessionStorage.setItem(sampleStorageKey(segmentId), JSON.stringify({ generation, items }));
+      }
+    } catch { /* sessionStorage が使えない環境は無視 */ }
+  }
+  function currentSamples(meta) {
+    if (!meta || !meta.segmentId) return [];
+    const stored = loadSampleStore(meta.segmentId);
+    if (!stored) return [];
+    if (!meta.generation || stored.generation !== meta.generation) {
+      saveSampleStore(meta.segmentId, "", []);
+      if (stored.items.length > 0) {
+        sampleResetNotice = "音声字幕の世代が更新されたため、選択していたサンプルをリセットしました。再選択してください。";
+      }
+      return [];
+    }
+    return stored.items
+      .filter((item) => item && Number.isInteger(item.cue_id) && item.cue_id >= 1)
+      .sort((a, b) => a.cue_id - b.cue_id)
+      .slice(0, SAMPLE_MAX_COUNT);
+  }
+  function formatSec(ms) {
+    const sec = Math.max(0, Number(ms || 0)) / 1000;
+    return sec >= 10 ? sec.toFixed(1) : sec.toFixed(2);
+  }
+  function buildSampleWarnings(items) {
+    const warnings = [];
+    if (sampleResetNotice) warnings.push(sampleResetNotice);
+    if (!items.length) return warnings;
+    if (items.length < SAMPLE_REC_MIN) {
+      warnings.push(`推奨件数は ${SAMPLE_REC_MIN}〜${SAMPLE_REC_MAX} 件です（現在 ${items.length} 件）。少ないと推定が不安定になることがあります。`);
+    } else if (items.length > SAMPLE_REC_MAX) {
+      warnings.push(`推奨件数は ${SAMPLE_REC_MIN}〜${SAMPLE_REC_MAX} 件です（現在 ${items.length} 件）。多すぎると他話者が混入しやすくなります。`);
+    }
+    const totalMs = items.reduce((sum, item) => sum + (Number(item.duration_ms) || 0), 0);
+    if (totalMs < SAMPLE_REC_MIN_MS) {
+      warnings.push(`合計発話時間が短めです（現在 ${formatSec(totalMs)} 秒 · 目安 10〜30 秒）。`);
+    } else if (totalMs > SAMPLE_REC_MAX_MS) {
+      warnings.push(`合計発話時間が長めです（現在 ${formatSec(totalMs)} 秒 · 目安 10〜30 秒）。`);
+    }
+    const shorts = items.filter((item) => item.short).map((item) => `cue#${item.cue_id}`);
+    if (shorts.length) {
+      warnings.push(`極端に短い発話（1.5秒未満）が含まれています：${shorts.join(", ")}`);
+    }
+    const overlaps = items.filter((item) => item.overlaps).map((item) => `cue#${item.cue_id}`);
+    if (overlaps.length) {
+      warnings.push(`SRT時刻上で他発話と重なる候補が含まれています：${overlaps.join(", ")}（単独発話への変更を推奨）`);
+    }
+    return warnings;
+  }
+  function syncExtendedAssSamples() {
+    if (!samplePanel || syncingSamples) return;
+    syncingSamples = true;
+    try {
+      const meta = viewerMeta();
+      if (!meta || meta.segmentId !== samplePanel.dataset.samplePanel) return;
+      const items = currentSamples(meta);
+      const selectedIds = new Set(items.map((item) => item.cue_id));
+      const totalMs = items.reduce((sum, item) => sum + (Number(item.duration_ms) || 0), 0);
+
+      const countEl = $("[data-sample-count]", samplePanel);
+      if (countEl) {
+        const nextCount = items.length
+          ? `選択 ${items.length} 件（合計 ${formatSec(totalMs)} 秒 · 推奨 3〜5 件 · 10〜30 秒）`
+          : "選択 0 件（推奨 3〜5 件 · 合計 10〜30 秒）";
+        if (countEl.textContent !== nextCount) countEl.textContent = nextCount;
+      }
+      const emptyEl = $("[data-sample-empty]", samplePanel);
+      const listEl = $("[data-sample-list]", samplePanel);
+      if (emptyEl) emptyEl.hidden = items.length > 0;
+      if (listEl) {
+        listEl.hidden = items.length === 0;
+        listEl.textContent = "";
+        for (const item of items) {
+          const li = document.createElement("li");
+          li.className = "sample-item";
+          li.dataset.sampleCue = String(item.cue_id);
+
+          const head = document.createElement("div");
+          head.className = "sample-item-head";
+          const idSpan = document.createElement("strong");
+          idSpan.className = "num";
+          idSpan.textContent = `cue#${item.cue_id}`;
+          const rangeSpan = document.createElement("span");
+          rangeSpan.className = "sub num";
+          rangeSpan.textContent = `${item.start_label}〜${item.end_label}（${formatSec(item.duration_ms)}秒）`;
+          head.append(idSpan, rangeSpan);
+
+          if (item.overlaps) {
+            const tag = document.createElement("span");
+            tag.className = "chip chip-warn";
+            tag.textContent = "他発話と重複";
+            head.append(tag);
+          }
+          if (item.short) {
+            const tag = document.createElement("span");
+            tag.className = "chip chip-idle";
+            tag.textContent = "極短";
+            head.append(tag);
+          }
+
+          const body = document.createElement("div");
+          body.className = "sample-item-excerpt sub break-anywhere";
+          body.textContent = item.excerpt || "";
+
+          const controls = document.createElement("div");
+          controls.className = "sample-item-actions";
+          const playBtn = document.createElement("button");
+          playBtn.type = "button";
+          playBtn.className = "kind kind-speech kind-play";
+          playBtn.dataset.speechPreview = meta.segmentId;
+          playBtn.dataset.cue = String(item.cue_id);
+          playBtn.dataset.gen = meta.generation;
+          playBtn.setAttribute("aria-pressed", "false");
+          playBtn.setAttribute("aria-label", `選択サンプル cue#${item.cue_id} を再試聴`);
+          playBtn.title = "試聴";
+          const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+          svg.setAttribute("class", "ni");
+          svg.setAttribute("aria-hidden", "true");
+          const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+          use.setAttribute("href", "#i-play");
+          svg.append(use);
+          playBtn.append(svg);
+
+          const removeBtn = document.createElement("button");
+          removeBtn.type = "button";
+          removeBtn.className = "btn btn-xs";
+          removeBtn.dataset.sampleRemove = String(item.cue_id);
+          removeBtn.textContent = "取り消し";
+          controls.append(playBtn, removeBtn);
+
+          const main = document.createElement("div");
+          main.className = "sample-item-main";
+          main.append(head, body);
+          li.append(main, controls);
+          listEl.append(li);
+        }
+      }
+
+      const warnings = buildSampleWarnings(items);
+      const warnEl = $("[data-sample-warnings]", samplePanel);
+      if (warnEl) {
+        warnEl.hidden = warnings.length === 0;
+        warnEl.textContent = "";
+        for (const msg of warnings) {
+          const p = document.createElement("p");
+          p.textContent = msg;
+          warnEl.append(p);
+        }
+      }
+
+      const overwriteWrap = $("[data-sample-overwrite-wrap]", samplePanel);
+      const overwriteBox = $("[data-allow-partial-overwrite]", samplePanel);
+      if (overwriteWrap) overwriteWrap.hidden = !meta.protectedComplete;
+      if (overwriteBox && !meta.protectedComplete) overwriteBox.checked = false;
+
+      const genBtn = $("[data-generate-extended-ass]", samplePanel);
+      const clearBtn = $("[data-sample-clear]", samplePanel);
+      const reasonEl = $("[data-sample-blocked-reason]", samplePanel);
+      if (genBtn) {
+        genBtn.disabled = sampleSubmitting || !meta.canGenerate || !meta.generation || items.length === 0;
+      }
+      if (clearBtn) {
+        clearBtn.disabled = sampleSubmitting || items.length === 0;
+      }
+      if (reasonEl) {
+        reasonEl.textContent = meta.canGenerate ? "" : meta.cannotReason;
+        reasonEl.hidden = meta.canGenerate || !meta.cannotReason;
+      }
+
+      for (const btn of $$("[data-sample-toggle]")) {
+        if (btn.dataset.tooLong === "1") continue;
+        const cid = Number(btn.dataset.cue);
+        const on = selectedIds.has(cid) && btn.dataset.gen === meta.generation;
+        const pressed = on ? "true" : "false";
+        if (btn.getAttribute("aria-pressed") !== pressed) btn.setAttribute("aria-pressed", pressed);
+        const nextLabel = on ? "選択済み" : "サンプルに追加";
+        if (btn.textContent !== nextLabel) btn.textContent = nextLabel;
+        btn.closest("tr")?.classList.toggle("is-sample", on);
+      }
+      paintSpeech();
+    } finally {
+      syncingSamples = false;
+    }
+  }
+  if (samplePanel) {
+    document.addEventListener("click", async (event) => {
+      const toggle = event.target.closest("[data-sample-toggle]");
+      if (toggle) {
+        if (toggle.disabled || toggle.dataset.tooLong === "1") return;
+        const meta = viewerMeta();
+        if (!meta || !meta.generation || toggle.dataset.gen !== meta.generation) {
+          toast("音声字幕の世代が更新されました。画面を更新してから再選択してください", true);
+          syncExtendedAssSamples();
+          return;
+        }
+        sampleResetNotice = "";
+        const items = currentSamples(meta);
+        const cid = Number(toggle.dataset.cue);
+        const exists = items.some((item) => item.cue_id === cid);
+        let next;
+        if (exists) {
+          next = items.filter((item) => item.cue_id !== cid);
+        } else {
+          if (items.length >= SAMPLE_MAX_COUNT) {
+            toast(`サンプルは最大 ${SAMPLE_MAX_COUNT} 件まで選択できます`, true);
+            return;
+          }
+          next = [...items, {
+            cue_id: cid,
+            start_ms: Number(toggle.dataset.startMs || "0"),
+            end_ms: Number(toggle.dataset.endMs || "0"),
+            duration_ms: Number(toggle.dataset.durationMs || "0"),
+            start_label: toggle.dataset.startLabel || "",
+            end_label: toggle.dataset.endLabel || "",
+            overlaps: toggle.dataset.overlaps === "1",
+            short: toggle.dataset.short === "1",
+            excerpt: toggle.dataset.excerpt || "",
+          }].sort((a, b) => a.cue_id - b.cue_id);
+        }
+        saveSampleStore(meta.segmentId, meta.generation, next);
+        syncExtendedAssSamples();
+        return;
+      }
+      const remove = event.target.closest("[data-sample-remove]");
+      if (remove) {
+        const meta = viewerMeta();
+        if (!meta) return;
+        sampleResetNotice = "";
+        const cid = Number(remove.dataset.sampleRemove);
+        const next = currentSamples(meta).filter((item) => item.cue_id !== cid);
+        saveSampleStore(meta.segmentId, meta.generation, next);
+        syncExtendedAssSamples();
+        return;
+      }
+      const clear = event.target.closest("[data-sample-clear]");
+      if (clear) {
+        const meta = viewerMeta();
+        if (!meta) return;
+        sampleResetNotice = "";
+        saveSampleStore(meta.segmentId, "", []);
+        syncExtendedAssSamples();
+        return;
+      }
+      const generate = event.target.closest("[data-generate-extended-ass]");
+      if (generate) {
+        const meta = viewerMeta();
+        if (!meta || !meta.segmentId) return;
+        const items = currentSamples(meta);
+        if (!items.length || !meta.generation) {
+          toast("対象話者のサンプルを1件以上選択してください", true);
+          return;
+        }
+        const overwriteBox = $("[data-allow-partial-overwrite]", samplePanel);
+        const payload = {
+          speech_generation: meta.generation,
+          cue_ids: items.map((item) => item.cue_id),
+          allow_partial_overwrite: Boolean(meta.protectedComplete && overwriteBox?.checked),
+        };
+        sampleSubmitting = true;
+        syncExtendedAssSamples();
+        actionNotice(`extended-ass:${meta.segmentId}`, "");
+        try {
+          const result = await api("POST", `/api/v1/segments/${encodeURIComponent(meta.segmentId)}/extended-ass`, payload);
+          if (result.ok) {
+            toast("拡張ASSの生成を受け付けました");
+            actionNotice(`extended-ass:${meta.segmentId}`, "");
+            markRegions(["speech", "history"]);
+          } else {
+            const msg = errorText(result);
+            actionNotice(`extended-ass:${meta.segmentId}`, msg);
+            toast(msg, true);
+          }
+        } catch {
+          actionNotice(`extended-ass:${meta.segmentId}`, "拡張ASSの生成要求を送信できませんでした。");
+          toast("拡張ASSの生成要求を送信できませんでした", true);
+        } finally {
+          sampleSubmitting = false;
+          syncExtendedAssSamples();
+          schedule(0);
+        }
+      }
+    });
+    syncExtendedAssSamples();
   }
 
   function syncSpeechRetry(scope) {

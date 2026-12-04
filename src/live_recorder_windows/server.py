@@ -91,6 +91,7 @@ MUTATIONS = [
     ("POST", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,65}/comment-srt")),
     ("POST", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,65}/speech")),
     ("POST", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,65}/ass")),
+    ("POST", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,65}/extended-ass")),
     ("POST", re.compile(r"/api/v1/speech/retry-failed")),
     ("POST", re.compile(r"/api/v1/models/[a-z0-9-]{2,40}/download")),
     ("PUT", re.compile(r"/api/v1/settings")),
@@ -162,6 +163,7 @@ class Service:
         self.migrator = StorageMigrator(
             engine, target.control, settings, self.recorder, self.events, lambda: self.recorder.recording,
         )
+        self.subtitles.migration_running = lambda: self.migrator.running
         self.code_revision = compute_code_revision()
         self.started_at_utc = datetime.now(UTC).isoformat()
         self.interrupted = self.recorder.recover_interrupted()
@@ -302,7 +304,10 @@ class Service:
             "stopping": self.stopping, "recording_active": None if count is None else count > 0,
             "recording_count": count,
             "refresh_slow_ms": self.settings["web"]["refresh_slow_ms"],
-            "processing_active": bool(self.recorder.totals().get("speech_running", 0) > 0),
+            "processing_active": bool(
+                (totals := self.recorder.totals()).get("speech_running", 0) > 0
+                or totals.get("extended_ass_running", 0) > 0
+            ),
             "maintenance_pending": maint_kind is not None,
             "maintenance_kind": maint_kind,
             "heartbeat_state": hb_state,

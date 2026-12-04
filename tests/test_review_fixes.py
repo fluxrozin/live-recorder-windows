@@ -1289,7 +1289,8 @@ def test_rv2_07_rv2_08_rv2_09_monitor_recorder_naming_and_recovery(tmp_path):
         pipe = SubtitlePipeline(engine, settings, None, Events())
         recovered = pipe.recover_pending()
         assert recovered >= 1
-        assert ("comment", "seg_srt_pend") in list(pipe._queue.queue)
+        assert ("comment", "seg_srt_pend") in pipe._queued
+        assert any(item[2:] == ("comment", "seg_srt_pend") for item in pipe._queue.queue)
 
         # 3) MonitorScheduler backoff, platform_ended_at via Active.broadcast_id, and orphan_candidate -> ended_unconfirmed.
         probe_results = [ProbeResult("ERROR", reason="net"), ProbeResult("OFFLINE"), ProbeResult("OFFLINE")]

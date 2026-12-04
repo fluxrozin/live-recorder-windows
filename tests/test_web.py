@@ -59,7 +59,7 @@ def test_system_diagnosis_runs_off_event_loop_and_reuses_snapshot(monkeypatch):
 def test_existing_revision_0001_database_is_upgraded_once(tmp_path):
     import sqlalchemy as sa
 
-    from live_recorder_windows.database import open_database
+    from live_recorder_windows.database import SCHEMA_REVISION, open_database
 
     path = tmp_path / "old.sqlite3"
     open_database(path, 1000).dispose()
@@ -72,7 +72,7 @@ def test_existing_revision_0001_database_is_upgraded_once(tmp_path):
     try:
         with upgraded.connect() as connection:
             assert "mode" in {column["name"] for column in sa.inspect(connection).get_columns("sessions")}
-            assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all() == ["0006"]
+            assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all() == [SCHEMA_REVISION]
     finally:
         upgraded.dispose()
     open_database(path, 1000).dispose()  # 2回目は何も変更せず開ける
@@ -81,7 +81,7 @@ def test_existing_revision_0001_database_is_upgraded_once(tmp_path):
 def test_0004_upgrade_preserves_duplicate_rows_and_holds_migration(tmp_path):
     from contextlib import closing
 
-    from live_recorder_windows.database import open_database
+    from live_recorder_windows.database import SCHEMA_REVISION, open_database
 
     path = tmp_path / "old-0004.sqlite3"
     open_database(path, 1000).dispose()
@@ -102,7 +102,7 @@ def test_0004_upgrade_preserves_duplicate_rows_and_holds_migration(tmp_path):
         db.execute("UPDATE segments SET segment_no = 2 WHERE id = 'b'")
     open_database(path, 1000).dispose()
     with closing(sqlite3.connect(path)) as db, db:
-        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == ("0006",)
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (SCHEMA_REVISION,)
         assert db.execute("SELECT auto_suppressed_reason, auto_suppressed_at FROM broadcasts").fetchone() == (
             "manual_stop", "2026-11-01T00:00:00+00:00",
         )

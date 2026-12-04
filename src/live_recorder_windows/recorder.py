@@ -846,6 +846,11 @@ class Recorder:
             speech_counts = dict(connection.execute(
                 sa.select(segments.c.speech_state, sa.func.count()).where(segments.c.state == "valid").group_by(segments.c.speech_state)
             ).all())
+            extended_ass_running = connection.scalar(
+                sa.select(sa.func.count()).select_from(segments).where(
+                    segments.c.state == "valid", segments.c.extended_ass_state == "running",
+                )
+            ) or 0
         for row in sub_paths:
             for path in row:
                 if path:
@@ -864,6 +869,7 @@ class Recorder:
             "speech_pending": speech_counts.get("pending", 0),
             "speech_running": speech_counts.get("running", 0),
             "speech_failed": speech_counts.get("failed", 0) + speech_counts.get("blocked", 0),
+            "extended_ass_running": extended_ass_running,
         }
 
 

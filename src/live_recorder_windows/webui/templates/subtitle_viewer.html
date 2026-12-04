@@ -54,6 +54,29 @@
       <div class="field-error" data-action-notice="sync:{{ segment_id }}" role="status" hidden></div>
     </form>
   </section>
+  <section class="panel sample-panel" id="extended-ass-panel" data-sample-panel="{{ segment_id }}" aria-labelledby="extended-ass-title">
+    <div class="panel-head">
+      <h2 id="extended-ass-title">拡張ASS（対象話者サンプル）</h2>
+      <span class="muted" data-sample-count>選択 0 件（推奨 3〜5 件 · 合計 10〜30 秒）</span>
+    </div>
+    <p class="sub">下の時系列で対象人物の声が単独で明瞭に聞こえる発話を試聴し、「サンプルに追加」で複数選んでください（試聴の前後余白はサンプル範囲に含まれません。30秒超の発話は対象外）。</p>
+    <div class="sample-empty sub" data-sample-empty>まだサンプルが選択されていません。</div>
+    <ul class="sample-list" data-sample-list hidden aria-label="現在の編集中サンプル一覧"></ul>
+    <div class="sample-warnings" data-sample-warnings role="status" aria-live="polite" hidden></div>
+    <div class="sample-overwrite" data-sample-overwrite-wrap{{ '' if extended_ass.protected_existing_complete else ' hidden' }}>
+      <label class="toggle">
+        <input type="checkbox" id="allow-partial-{{ segment_id }}" data-allow-partial-overwrite="{{ segment_id }}">
+        <span class="track" aria-hidden="true"></span>
+        <span>理由を確認したうえで、既存の完全版を部分結果で上書きして再生成する</span>
+      </label>
+    </div>
+    <div class="actions sample-actions">
+      <button type="button" class="btn btn-sm btn-primary" data-generate-extended-ass="{{ segment_id }}" disabled>拡張ASSを生成</button>
+      <button type="button" class="btn btn-sm" data-sample-clear="{{ segment_id }}" disabled>選択をすべて解除</button>
+      <span class="sub" data-sample-blocked-reason{% if extended_ass.can_generate %} hidden{% endif %}>{{ extended_ass.cannot_generate_reason or '' }}</span>
+    </div>
+    <div class="field-error" data-action-notice="extended-ass:{{ segment_id }}" role="status" hidden></div>
+  </section>
   <form class="filters panel" method="get" action="/subtitles/{{ segment_id }}" aria-label="字幕ビューワーの絞り込み">
     <div class="field"><label for="cue-kind">種別</label>
       <select class="select" id="cue-kind" name="kind">
@@ -70,5 +93,6 @@
   </form>
   <div data-region="subtitle-cues" data-src="/partials/subtitles/{{ segment_id }}?{{ qs({'q': q, 'kind': kind, 'page': page, 'page_size': size, 'sync_offset_ms': preview_offset if previewing_offset else '', 'use_timeline_shifts': ('1' if preview_use_shifts else '0') if previewing_shifts else ''}) }}" data-on="speech history comments">{% include "_subtitle_cues.html" %}</div>
   <audio data-speech-player preload="none" hidden></audio>
+  <div class="sr-only" data-speech-live role="status" aria-live="polite"></div>
 </div>
 {% endblock %}

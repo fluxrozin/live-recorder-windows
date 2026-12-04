@@ -348,7 +348,7 @@ def _archive_delete_block_reason(control_dir: Path, active: bool, ended_at: str 
     if ended_at is None:
         return "取得が確定終了していないセッションは削除できません"
     busy_states = {"pending", "running", "publishing"}
-    if any(part.get(column) in busy_states for part in parts for column in ("state", "srt_state", "ass_state")):
+    if any(part.get(column) in busy_states for part in parts for column in ("state", "srt_state", "ass_state", "extended_ass_state")):
         return "字幕生成または確定処理が進行中のため削除できません"
     if any(part.get("speech_state") in {"running", "publishing"} for part in parts):
         return "字幕生成または確定処理が進行中のため削除できません"

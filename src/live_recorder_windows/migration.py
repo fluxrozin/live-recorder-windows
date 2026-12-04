@@ -110,7 +110,7 @@ def _plan(engine, control: Path, root: Path, root_volume: int, session_id: str, 
         return None
     if sess.ended_at is None:
         raise Skip("取得が確定終了していません")
-    if any(getattr(seg, col) in _BUSY for seg in segs for col in ("state", "srt_state", "ass_state")) or any(
+    if any(getattr(seg, col) in _BUSY for seg in segs for col in ("state", "srt_state", "ass_state", "extended_ass_state")) or any(
         seg.speech_state in {"running", "publishing"} for seg in segs
     ):
         raise Skip("字幕生成または確定処理が進行中です")

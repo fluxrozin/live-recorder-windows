@@ -92,6 +92,10 @@ SRT_LABEL = {
 }
 SPEECH_LABEL = {"pending": "待機中", "running": "処理中", "completed": "完了", "empty": "発話なし", "failed": "失敗", "blocked": "保留", None: "—"}
 ASS_LABEL = {"pending": "待機中", "running": "処理中", "completed": "完了", "partial": "部分結果", "empty": "対象なし", "failed": "失敗", "blocked": "保留", None: "—"}
+EXTENDED_ASS_LABEL = {
+    "none": "未生成", "pending": "待機中", "running": "処理中", "completed": "完了",
+    "partial": "部分結果", "failed": "失敗", "blocked": "保留", None: "未生成",
+}
 COMMENT_LABEL = {"complete": "収集完了", "partial": "一部のみ", "failed": "収集失敗", "active": "収集中", "restricted": "アクセス制限",
                  "changed_broadcast": "配信変更"}
 MONITOR_LABEL = {"LIVE": "配信中", "OFFLINE": "オフライン", "UNKNOWN": "状態不明", "ERROR": "エラー", "DISABLED": "監視OFF"}
@@ -250,6 +254,7 @@ class Web:
             svc=lambda v: SERVICE_LABEL.get(v, v), mode=lambda v: MODE_LABEL.get(v, v),
             rec=lambda v: REC_LABEL.get(v, v), srt=lambda v: SRT_LABEL.get(v, v),
             sp=lambda v: SPEECH_LABEL.get(v, v), ass=lambda v: ASS_LABEL.get(v, v),
+            ext_ass=lambda v: EXTENDED_ASS_LABEL.get(v, v),
             cmt=lambda v: COMMENT_LABEL.get(v, v), mon=lambda v: MONITOR_LABEL.get(v, v),
             fname=lambda v: Path(v).name if v else "—",
             num=lambda v: "—" if v is None else f"{v:,}", iso=lambda v: v.isoformat(),
@@ -308,6 +313,9 @@ class Web:
         app.add_api_route("/api/v1/segments/{segment_id}/comment-srt", self.api_regen_comment_srt, methods=["POST"])
         app.add_api_route("/api/v1/segments/{segment_id}/speech", self.api_regen_speech, methods=["POST"], status_code=202)
         app.add_api_route("/api/v1/segments/{segment_id}/ass", self.api_regen_ass, methods=["POST"], status_code=202)
+        app.add_api_route(
+            "/api/v1/segments/{segment_id}/extended-ass", self.api_generate_extended_ass, methods=["POST"], status_code=202,
+        )
         app.add_api_route(
             "/api/v1/segments/{segment_id}/speech-cues/{cue_id}/preview", self.api_speech_preview,
             methods=["GET"], response_class=Response,
@@ -1699,6 +1707,43 @@ class Web:
             return await asyncio.to_thread(self.service.subtitles.request_ass_regen, segment_id)
         except ValueError as exc:
             raise Rejected(404, str(exc)) from None
+        except RuntimeError as exc:
+            raise Rejected(409, str(exc)) from None
+
+    async def api_generate_extended_ass(self, segment_id: str, request: Request):
+        """拡張ASS生成要求（拡張ASS HTTP契約 MUST）。"""
+        if not SEGMENT_ID.fullmatch(segment_id):
+            raise Rejected(404, "対象の録画区間が見つかりません")
+        body = await self.read_json(request)
+        allowed = {"speech_generation", "cue_ids", "allow_partial_overwrite"}
+        if not set(body).issubset(allowed) or "speech_generation" not in body or "cue_ids" not in body:
+            raise Rejected(422, "speech_generation と cue_ids を指定してください")
+        generation = body["speech_generation"]
+        if type(generation) is not str or not re.fullmatch(r"[0-9]{1,40}-[0-9]{1,40}", generation):
+            raise Rejected(422, "音声字幕の世代が不正です")
+        allow_partial = body.get("allow_partial_overwrite", False)
+        if type(allow_partial) is not bool:
+            raise Rejected(422, "allow_partial_overwrite は真偽値で指定してください")
+        cue_ids = body["cue_ids"]
+        if (
+            not isinstance(cue_ids, list)
+            or not (1 <= len(cue_ids) <= 20)
+            or any(type(cid) is not int or cid < 1 for cid in cue_ids)
+            or len(set(cue_ids)) != len(cue_ids)
+        ):
+            raise Rejected(422, "cue_ids は重複のない 1〜20 件の正整数で指定してください")
+        try:
+            return await asyncio.to_thread(
+                self.service.subtitles.request_extended_ass,
+                segment_id,
+                speech_generation_id=generation,
+                cue_ids=cue_ids,
+                allow_partial_overwrite=allow_partial,
+            )
+        except LookupError as exc:
+            raise Rejected(404, str(exc)) from None
+        except ValueError as exc:
+            raise Rejected(422, str(exc)) from None
         except RuntimeError as exc:
             raise Rejected(409, str(exc)) from None
 
