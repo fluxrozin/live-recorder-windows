@@ -57,6 +57,11 @@ def _should_backoff(probe: ProbeResult) -> bool:
     return probe.state == "ERROR" or probe.reason in {"rate_limited_429", "http_403_unconfirmed"}
 
 
+def _oldest_checked(rows: list[dict], checked: dict[int, float]) -> dict:
+    """最終確認が最も古い対象を返す。未確認は 0.0、同時刻なら小さいIDを先にする。"""
+    return min(rows, key=lambda row: (checked.get(row["id"], 0.0), row["id"]))
+
+
 @dataclass
 class EndingTrack:
     first_offline_monotonic: float
@@ -88,7 +93,6 @@ class MonitorScheduler:
         self.stop_event = threading.Event()
         self.lock = threading.Lock()
         self._threads: list[threading.Thread] = []
-        self._rr_index: dict[str, int] = {"tiktok": 0, "twitcasting": 0}
         self._ending: dict[str, EndingTrack] = {}  # session_id -> EndingTrack
         self._orphan_since: dict[str, float] = {}  # session_id -> monotonic
         self._backoff_until: dict[int, float] = {}  # streamer_id -> monotonic
@@ -297,15 +301,12 @@ class MonitorScheduler:
         # 稼働中を優先しても、未稼働の対象から確認機会を奪い続けない。連続2回まで。
         streak = self._active_streak.get(platform, 0)
         if due_active and not (streak >= 2 and due_idle):
-            chosen_active = min(due_active, key=lambda row: checked.get(row["id"], 0.0))
+            chosen_active = _oldest_checked(due_active, checked)
             self._active_streak[platform] = streak + 1
             self.check_streamer(chosen_active, now_monotonic=now_m)
             return
         if due_idle:
-            count = len(due_idle)
-            start_idx = self._rr_index.get(platform, 0) % count
-            chosen_idle = due_idle[start_idx]
-            self._rr_index[platform] = (start_idx + 1) % count
+            chosen_idle = _oldest_checked(due_idle, checked)
             self._active_streak[platform] = 0
             self.check_streamer(chosen_idle, now_monotonic=now_m)
             return
@@ -314,26 +315,21 @@ class MonitorScheduler:
             with self.lock:
                 self._status[platform].skipped_internal += 1
             return
-        count = len(targets)
-        start_idx = self._rr_index.get(platform, 0) % count
-        chosen = None
-        for offset in range(count):
-            idx = (start_idx + offset) % count
-            candidate = dict(targets[idx]._mapping)
+        eligible = []
+        for row in targets:
+            candidate = dict(row._mapping)
             active = self.recorder.find_active_for_account(platform, candidate["normalized_id"])
             if active is None and backoffs.get(candidate["id"], 0.0) > now_m:
                 continue
             if per_streamer_gap > 0 and candidate["id"] in checked:
                 if now_m - checked[candidate["id"]] < per_streamer_gap:
                     continue
-            self._rr_index[platform] = (idx + 1) % count
-            chosen = candidate
-            break
-        if chosen is None:
+            eligible.append(candidate)
+        if not eligible:
             with self.lock:
                 self._status[platform].skipped_internal += 1
             return
-        self.check_streamer(chosen, now_monotonic=now_m)
+        self.check_streamer(_oldest_checked(eligible, checked), now_monotonic=now_m)
 
     def check_streamer(self, streamer_row: dict, *, now_monotonic: float | None = None) -> ProbeResult:
         """単一配信者の状態を確認し、監視状態・終了猶予・自動録画起動を反映する。"""

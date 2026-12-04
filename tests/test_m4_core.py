@@ -741,3 +741,90 @@ def test_tiktok_rate_redesign_advanced_settings_and_403_no_global_cooldown(tmp_p
                 "sid", "instant", None, 60.0, http_client=hc,
             )
     assert len(started_bcasts) == 1 and started_bcasts[0].external_id == "st-retry"
+
+
+def test_twitcasting_patrol_does_not_starve_second_id(tmp_path):
+    """候補リストの添字で回すと、ID順2番目が永久に飛ばされる。最古確認なら5人が公平に回る。"""
+    import threading
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    _, settings = read_toml(Path("config.toml"))
+    settings["monitoring"]["tiktok_min_gap_seconds"] = 0.0
+    settings["monitoring"]["twitcasting_min_gap_seconds"] = 0.0
+    engine = open_database(tmp_path / "fair.sqlite3", 5000)
+    try:
+        rows = [
+            create_streamer(engine, platform="twitcasting", identifier=f"tc_fair_{index}", recording_enabled=False)
+            for index in range(5)
+        ]
+        rows.sort(key=lambda row: row["id"])
+        second = rows[1]["normalized_id"]
+        seen: list[tuple[str, float]] = []
+        moment = {"t": 0.0}
+
+        class StubRecorder:
+            def __init__(self):
+                self.lock = threading.Lock()
+                self.active = {}
+
+            def find_active_for_account(self, platform, account):
+                for item in self.active.values():
+                    if item.platform == platform and item.account == account:
+                        return item
+                return None
+
+            def start_auto(self, broadcast, streamer_id, *, resume_instant=False):
+                return None
+
+            def open_session_id(self, platform, account, external_id=None):
+                return None
+
+            def close_open_session(self, session_id, *, reason, unconfirmed=False):
+                return False
+
+            def stop_internal(self, session_id, reason, unconfirmed=False):
+                return None
+
+        def _probe(_platform, account):
+            seen.append((account, moment["t"]))
+            return ProbeResult("OFFLINE")
+
+        recorder = StubRecorder()
+        sched = MonitorScheduler(settings, engine, recorder, Events(), probe_fn=_probe)
+        step = 1.6
+        moment["t"] = 100.0
+        for _ in range(40):
+            sched._tick_once("twitcasting", now_monotonic=moment["t"])
+            moment["t"] += step
+
+        by_account: dict[str, list[float]] = {row["normalized_id"]: [] for row in rows}
+        for account, checked_at in seen:
+            by_account[account].append(checked_at)
+        fair = len(rows) * step
+        for account, times in by_account.items():
+            assert len(times) >= 2, account
+            gaps = [times[index] - times[index - 1] for index in range(1, len(times))]
+            assert max(gaps) <= fair + step, (account, max(gaps), fair)
+
+        active_row = rows[1]
+        before_active = len(by_account[second])
+        recorder.active["live"] = SimpleNamespace(
+            id="live", platform="twitcasting", account=second, streamer_id=active_row["id"],
+            thread=None, orphan_candidate=False, broadcast_id=0, external_id=None, room_id=None,
+        )
+        for _ in range(24):
+            sched._tick_once("twitcasting", now_monotonic=moment["t"])
+            moment["t"] += step
+        during_active = sum(1 for account, _checked_at in seen if account == second) - before_active
+        assert during_active >= 1
+
+        recorder.active.clear()
+        released = sum(1 for account, _checked_at in seen if account == second)
+        for _ in range(15):
+            sched._tick_once("twitcasting", now_monotonic=moment["t"])
+            moment["t"] += step
+        after_release = sum(1 for account, _checked_at in seen if account == second)
+        assert after_release > released
+    finally:
+        engine.dispose()
