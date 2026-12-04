@@ -225,6 +225,16 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
             if ppath == "/partials/system/storage":
                 assert 'id="cap-title"' in presp.text and 'id="reconcile-title"' not in presp.text
 
+        # Extended ASS jobs count toward the dashboard's subtitle KPI and get their own queue row.
+        with engine.begin() as conn:
+            conn.execute(segments.update().where(segments.c.id == sid).values(extended_ass_state="pending"))
+        kpi = client.get("/partials/dashboard/kpi").text
+        assert "処理中 0 / 待機 1 · うち拡張ASS 1" in kpi
+        side = client.get("/partials/dashboard/side").text
+        assert "拡張ASSキュー" in side and "待機 1 · 処理中 0 · 保留/失敗 0" in side
+        with engine.begin() as conn:
+            conn.execute(segments.update().where(segments.c.id == sid).values(extended_ass_state="none"))
+
         # The segment viewer finds the utterance. Comment cross-search stays on the subtitle screen.
         assert "おはよう発話" in client.get(f"/subtitles/{sid}?q=おはよう").text
         assert "こんにちはテスト" in client.get("/subtitles/search?q=テスト").text

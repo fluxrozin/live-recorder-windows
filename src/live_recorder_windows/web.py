@@ -526,6 +526,9 @@ class Web:
             speech_counts = dict(connection.execute(
                 sa.select(segments.c.speech_state, sa.func.count()).where(segments.c.state == "valid").group_by(segments.c.speech_state)
             ).all())
+            ext_counts = dict(connection.execute(
+                sa.select(segments.c.extended_ass_state, sa.func.count()).where(segments.c.state == "valid").group_by(segments.c.extended_ass_state)
+            ).all())
             suppressed = suppressed_reasons(connection)
         live = {(r.platform, r.normalized_id) for r in registered if r.monitor_state == "LIVE"}
         live.update((r["platform"], r["account"]) for r in rows if r["broadcast_id"] is not None and not r["broadcast_ended"])
@@ -535,7 +538,9 @@ class Web:
                "size": sum(sizes) if sizes else None, "comments": sum(row["comments"] for row in rows),
                "monitored": monitored, "registered": registered_total, "live": live_count,
                "collecting": sum(row["comment_state"] == "active" and not row["stopping"] for row in rows),
-               "speech_pending": speech_counts.get("pending", 0), "speech_running": speech_counts.get("running", 0)}
+               "speech_pending": speech_counts.get("pending", 0) + ext_counts.get("pending", 0),
+               "speech_running": speech_counts.get("running", 0) + ext_counts.get("running", 0),
+               "extended_ass_active": ext_counts.get("pending", 0) + ext_counts.get("running", 0)}
         suppressed_live = [
             {"platform": platform, "account": account, "message": SUPPRESS_NOTICE.get(reason, "この配信の自動録画は止めています。")}
             for (platform, account), reason in suppressed.items()

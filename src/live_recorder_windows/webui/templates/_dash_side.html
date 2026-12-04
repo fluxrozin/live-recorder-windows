@@ -14,6 +14,7 @@
       </details>
     </dd></div>
     <div><dt>音声字幕キュー</dt><dd class="num"><a href="/subtitles">待機 {{ capacity.totals.speech_pending }} · 処理中 {{ capacity.totals.speech_running }} · 保留/失敗 {{ capacity.totals.speech_failed }}</a></dd></div>
+    <div><dt>拡張ASSキュー</dt><dd class="num"><a href="/subtitles">待機 {{ capacity.totals.extended_ass_pending }} · 処理中 {{ capacity.totals.extended_ass_running }} · 保留/失敗 {{ capacity.totals.extended_ass_failed }}</a></dd></div>
     <div><dt>コメントSRT保留</dt><dd class="num">{{ capacity.totals.pending_srt }} 件</dd></div>
     <div><dt>本日の確定録画／保存コメント</dt><dd class="num">{{ summary.today_records|num }} 件 ／ {{ summary.today_comments|num }} 件</dd></div>
   </dl>

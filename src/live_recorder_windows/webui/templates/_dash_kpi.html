@@ -23,6 +23,6 @@
   <div class="metric{% if kpi.speech_running or kpi.speech_pending %} is-speech{% endif %}">
     <p class="metric-label">{{ ui.icon("caption") }}<span>字幕生成中</span></p>
     <p class="metric-value num">{{ (kpi.speech_pending + kpi.speech_running)|num }}</p>
-    <p class="metric-hint">処理中 {{ kpi.speech_running|num }} / 待機 {{ kpi.speech_pending|num }}</p>
+    <p class="metric-hint">処理中 {{ kpi.speech_running|num }} / 待機 {{ kpi.speech_pending|num }}{% if kpi.extended_ass_active %} · うち拡張ASS {{ kpi.extended_ass_active|num }}{% endif %}</p>
   </div>
 </section>
