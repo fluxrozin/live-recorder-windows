@@ -25,6 +25,7 @@ from .extended_ass_audio import (
     effective_speech_ms,
     embedding_scores,
     find_unrecognized_candidates,
+    is_short_unknown,
     l2_normalize,
     normalize_for_reasr,
     powerset_to_speech_and_overlap,
@@ -340,15 +341,17 @@ def run_worker_pipeline(
     recovered_events: list[dict] = []
     for i, utt in enumerate(recovered_raw):
         vec = extra_embs.get(i + 1)
+        utt_dur = int(utt["end_ms"]) - int(utt["start_ms"])
         sim_t = sim_o = None
         if vec is None:
             role, sid = "unknown", None
         else:
-            role, sid = classify_embedding(vec, ref_target, other_centroids)
+            role, sid = classify_embedding(vec, ref_target, other_centroids, duration_ms=utt_dur)
             sim_t, sim_o = embedding_scores(vec, ref_target, other_centroids)
             if suppress_target and role == "target_candidate":
                 role, sid = "unknown", None
         recovered_events.append({
+            "speaker_short": is_short_unknown(role, utt_dur) and not suppress_target and ref_target is not None,
             "start_ms": int(utt["start_ms"]),
             "end_ms": int(utt["end_ms"]),
             "text": str(utt["text"]),

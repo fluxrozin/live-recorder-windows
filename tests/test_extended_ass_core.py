@@ -442,7 +442,7 @@ def test_extended_ass_worker_pipeline_and_cli_exit_codes(tmp_path, monkeypatch):
     assert len(pipe_res["recovered_events"]) == 1
     assert pipe_res["recovered_events"][0]["speaker_role"] == "target_candidate"
     assert pipe_res["recovered_events"][0]["sim_target"] == 1.0
-    assert pipe_res["pipeline_version"] == "planA-c1"
+    assert pipe_res["pipeline_version"] == "planA-d1"
     # 発話として聞き取ったが品質基準を満たさなかった候補だけを NOTE 注釈（op=amb）に残し、no_speech は残さない
     assert [n["note_kind"] for n in pipe_res["note_events"]] == ["amb"]
     assert "reason=low_logprob" in pipe_res["note_events"][0]["text"]

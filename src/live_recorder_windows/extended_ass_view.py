@@ -133,6 +133,7 @@ def parse_extended_ass(content: str) -> dict:
             "role": role, "speaker_id": speaker_id,
             "sample_flagged": effect.get("sample") == "1",
             "speaker_uncertain": effect.get("sq") == "unc",
+            "speaker_short": effect.get("short") == "1",
             "asr_uncertain": effect.get("aq") == "unc",
             "overlap": effect.get("ov") == "1",
             "ambiguous": effect.get("amb") == "1",

@@ -2114,6 +2114,7 @@ class SubtitlePipeline:
                     overlap=bool(item.get("overlap", False)),
                     ambiguous_conflict=bool(item.get("ambiguous_conflict", False)),
                     sample_flagged=bool(item.get("sample_flagged", False)),
+                    speaker_short=bool(item.get("speaker_short", False)),
                     sim_target=item.get("sim_target"),
                     sim_other=item.get("sim_other"),
                 ))
@@ -2132,6 +2133,7 @@ class SubtitlePipeline:
                     asr_quality=str(item.get("asr_quality", "normal")),
                     overlap=bool(item.get("overlap", False)),
                     ambiguous_conflict=bool(item.get("ambiguous_conflict", False)),
+                    speaker_short=bool(item.get("speaker_short", False)),
                     sim_target=item.get("sim_target"),
                     sim_other=item.get("sim_other"),
                 ))

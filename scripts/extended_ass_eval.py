@@ -27,8 +27,8 @@ from live_recorder_windows.subtitles import parse_srt
 SHORT_MS = 1_500
 TRUTH_VALUES = {"T", "O", "M", "N", "?"}
 TEMPLATE_FIELDS = ["event_id", "start", "end", "dur_ms", "speaker", "op", "flags", "text", "truth", "memo"]
-FLAG_KEYS = (("sample_flagged", "sample"), ("speaker_uncertain", "sq"), ("asr_uncertain", "aq"),
-             ("overlap", "ov"), ("ambiguous", "amb"))
+FLAG_KEYS = (("sample_flagged", "sample"), ("speaker_uncertain", "sq"), ("speaker_short", "short"),
+             ("asr_uncertain", "aq"), ("overlap", "ov"), ("ambiguous", "amb"))
 
 
 def _read_ass(path: Path) -> tuple[dict, list[dict], str]:

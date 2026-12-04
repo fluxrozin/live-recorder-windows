@@ -30,6 +30,12 @@ TARGET_SIM_THRESHOLD = 0.50
 OTHER_SIM_THRESHOLD = 0.50
 CONTRAST_MARGIN_THRESHOLD = 0.10
 SOLO_SIM_THRESHOLD = 0.52
+# 段階D（2026-12-04）：短い発話は埋め込みが不安定で、同一話者でも参照との類似度の分布が下がる
+# （単独配信の対象話者判定の中央値 8秒以上0.70→1.5秒未満0.57）。対象話者の類似度しきい値だけを
+# 1.5秒で0、0.5秒以下で最大0.07まで線形に下げる。対比マージン・他話者帰属・混在cue分割は緩めない
+SHORT_SPEAKER_MS = 1_500
+SHORT_SPEAKER_FLOOR_MS = 500
+SHORT_SPEAKER_MAX_RELAX = 0.07
 SOLO_SWITCH_MAX_SIM = 0.30
 SWITCH_MIN_CUE_MS = 4_000
 SWITCH_MIN_HALF_SPEECH_MS = 1_500
@@ -44,7 +50,7 @@ REASR_MIN_AVG_LOGPROB = -0.65
 REASR_MAX_COMPRESSION_RATIO = 1.2
 
 # 段階C（2026-12-04）：アルゴリズム世代。閾値・特徴量の作り方を変えたら更新し、拡張ASSヘッダーへ出力する
-PIPELINE_VERSION = "planA-c1"
+PIPELINE_VERSION = "planA-d1"
 # 有効発話長は pyannote 発話確率 >= 0.50 のフレーム合計（参照サンプルの極短判定に使う）。
 # 埋め込みは区間全体の音声で作る：発話部分だけの埋め込みは2人配信の実録画で相手話者クラスタ（17件）を
 # 消して他話者帰属を0件にしたため採用しない（段階C診断、docs/extended-ass-design.md）
@@ -406,27 +412,45 @@ def evaluate_sample_quality(
     return issues
 
 
+def short_speaker_relax(duration_ms: int | None) -> float:
+    """短い発話の対象話者しきい値の引き下げ幅（1.5秒以上・長さ不明は0、0.5秒以下は最大0.07）。"""
+    if duration_ms is None or duration_ms >= SHORT_SPEAKER_MS:
+        return 0.0
+    span = SHORT_SPEAKER_MS - SHORT_SPEAKER_FLOOR_MS
+    ratio = min(1.0, (SHORT_SPEAKER_MS - max(0, int(duration_ms))) / span)
+    return round(SHORT_SPEAKER_MAX_RELAX * ratio, 4)
+
+
+def is_short_unknown(role: str, duration_ms: int) -> bool:
+    """埋め込み判定で話者不明となった1.5秒未満の発話（声が一致しないのではなく、短く判定できない可能性が高い）。"""
+    return role == "unknown" and int(duration_ms) < SHORT_SPEAKER_MS
+
+
 def classify_embedding(
     vec: np.ndarray,
     ref_target: np.ndarray | None,
     other_centroids: list[tuple[str, np.ndarray]],
+    *,
+    duration_ms: int | None = None,
 ) -> tuple[str, str | None]:
     """単一埋め込みを (speaker_role, speaker_id) へ分類する。
 
     判定ガード `G0x` が1件でもあれば単独配信フォールバックを使わず対比マージン判定とし、
     最も近い重心がガードの場合は話者IDを付けず unknown とする。
+    `duration_ms` を渡すと、1.5秒未満では対象話者の類似度しきい値だけを発話長に応じて下げる。
     """
     if ref_target is None:
         return "unknown", None
+    relax = short_speaker_relax(duration_ms)
     sim_t = cosine_similarity(vec, ref_target)
     if not other_centroids:
-        return ("target_candidate", "T01") if sim_t >= SOLO_SIM_THRESHOLD else ("unknown", None)
+        return ("target_candidate", "T01") if sim_t >= SOLO_SIM_THRESHOLD - relax else ("unknown", None)
     best_other_id, best_other_sim = max(
         ((sid, cosine_similarity(vec, cvec)) for sid, cvec in other_centroids),
         key=lambda item: item[1],
     )
     margin = sim_t - best_other_sim
-    if sim_t >= TARGET_SIM_THRESHOLD and margin >= CONTRAST_MARGIN_THRESHOLD:
+    if sim_t >= TARGET_SIM_THRESHOLD - relax and margin >= CONTRAST_MARGIN_THRESHOLD:
         return "target_candidate", "T01"
     if (
         best_other_sim >= OTHER_SIM_THRESHOLD
@@ -579,13 +603,15 @@ def attribute_standard_cues(
         if vec is None:
             role, sid = "unknown", None
         else:
-            role, sid = classify_embedding(vec, ref_target, other_centroids)
+            role, sid = classify_embedding(vec, ref_target, other_centroids, duration_ms=dur)
             sim_t, sim_o = embedding_scores(vec, ref_target, other_centroids)
             if suppress_target and role == "target_candidate":
                 role, sid = "unknown", None
         attributed.append({
             "sim_target": sim_t,
             "sim_other": sim_o,
+            # サンプル品質異常で対象候補を抑制した場合は短さが理由ではないため付けない
+            "speaker_short": is_short_unknown(role, dur) and not suppress_target and ref_target is not None,
             "cue_id": cid,
             "start_ms": int(cue["start_ms"]),
             "end_ms": int(cue["end_ms"]),
