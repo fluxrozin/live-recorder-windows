@@ -255,11 +255,10 @@ def speech_publish_plan(
     return "publish", ""
 
 
-def render_speech_srt(cues: list[dict], duration_ms: int) -> bytes:
-    """音声認識結果をUTF-8 SRTへ変換する。空・逆転・媒体の外は出さず、掛かるcueだけ媒体長へ収める。"""
+def _published_speech_cues(cues: list[dict], duration_ms: int):
+    """SRTと個別診断で公開順・時刻・除外条件を揃える。"""
     if duration_ms <= 0:
-        return b""
-    out = []
+        return
     for cue in sorted(cues, key=lambda c: (c["start_ms"], c["end_ms"])):
         body = ASS_CONTROL_RE.sub("", str(cue.get("text", ""))).strip()
         if not body:
@@ -272,7 +271,15 @@ def render_speech_srt(cues: list[dict], duration_ms: int) -> bytes:
         end = min(duration_ms, end)
         if end <= start:
             continue
-        out.append(f"{len(out) + 1}\n{_timecode(start)} --> {_timecode(end)}\n{body}")
+        yield {**cue, "start_ms": start, "end_ms": end, "text": body}
+
+
+def render_speech_srt(cues: list[dict], duration_ms: int) -> bytes:
+    """有効な音声cueをUTF-8 SRTへ変換する。"""
+    out = [
+        f"{index}\n{_timecode(cue['start_ms'])} --> {_timecode(cue['end_ms'])}\n{cue['text']}"
+        for index, cue in enumerate(_published_speech_cues(cues, duration_ms), 1)
+    ]
     return ("\n\n".join(out) + "\n").encode("utf-8") if out else b""
 
 
@@ -1069,6 +1076,8 @@ class SubtitlePipeline:
                 return {"segment_id": seg_id, "speech_state": "failed"}
 
             cue_count = len(parse_srt(target))
+            for summary in abnormal_cue_summaries(list(_published_speech_cues(cues, int(seg.duration_ms or 0)))):
+                logger.info("音声cue診断 segment=%s %s", seg_id, summary)
             with self.engine.begin() as connection:
                 connection.execute(segments.update().where(segments.c.id == seg_id).values(
                     speech_state="completed", speech_path=str(target), speech_volume_id=str(vol),
@@ -1208,8 +1217,6 @@ class SubtitlePipeline:
                 segment_id, len(cues), raw_count, text_count, filtered_count, word_state,
                 params["vad_parameters"], quality_counts(cues), filter_counts,
             )
-            for summary in abnormal_cue_summaries(cues):
-                logger.info("音声cue診断 segment=%s %s", segment_id, summary)
             return "completed", cues, reason
 
     # ------------------------------------------------------------ 統合ASS生成

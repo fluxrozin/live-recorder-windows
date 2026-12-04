@@ -15,6 +15,8 @@ from live_recorder_windows.files import file_identity
 from live_recorder_windows.media import MediaTools
 from live_recorder_windows.runtime import Target, prepare_dedicated
 from live_recorder_windows.server import Service
+from live_recorder_windows.speech_quality import SpeechCue, SpeechWord, refine_cue_times
+from live_recorder_windows.subtitles import render_speech_srt
 
 
 def _make_tone_mp4(path: Path) -> None:
@@ -77,9 +79,17 @@ def test_viewer_is_one_column_and_speech_rows_preview(tmp_path, monkeypatch):
         video = recording / "s001.mp4"
         _make_tone_mp4(video)
         speech = recording / "s001_speech.srt"
+        corrected_srt = render_speech_srt(
+            refine_cue_times(
+                [SpeechCue(48.6, 50.0, "続く発話")],
+                (SpeechWord("続く発話", 47.0, 48.0),),
+            ),
+            90_000,
+        ).decode("utf-8")
         speech.write_text(
             "1\n00:00:01,000 --> 00:00:02,000\n最初の発話\n\n2\n00:00:00,500 --> 00:00:45,000\n長い発話\n\n"
-            "3\n00:00:47,000 --> 00:00:48,000\n続く発話\n\n4\n00:00:48,300 --> 00:00:49,000\n直後の発話\n\n"
+            + corrected_srt.replace("1\n", "3\n", 1) + "\n"
+            "4\n00:00:48,300 --> 00:00:49,000\n直後の発話\n\n"
             "5\n00:00:52,000 --> 00:01:21,500\n境界長の単独発話\n",
             encoding="utf-8",
         )
@@ -125,6 +135,10 @@ def test_viewer_is_one_column_and_speech_rows_preview(tmp_path, monkeypatch):
         # 種別欄の2段目：発話は音声SRTの1始まり連番、コメントはDB連番
         assert ">cue#1</div>" in text and ">cue#5</div>" in text
         assert ">comment#1</div>" in comment_row
+        corrected_row = text.split('data-key="s3"', 1)[1].split("</tr>", 1)[0]
+        assert 'data-cue="3"' in corrected_row
+        assert 'data-start-ms="47000" data-end-ms="48000"' in corrected_row
+        assert ">続く発話</td>" in corrected_row
 
         url = f"/api/v1/segments/{segment_id}/speech-cues/1/preview?generation={generation}"
         response = client.get(url)

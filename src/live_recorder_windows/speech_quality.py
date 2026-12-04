@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 
 _MAX_COMPRESSION_RATIO = 2.4
@@ -27,6 +28,8 @@ _PARTIAL_CHAR_LOOP = re.compile(r"(.{1,6})\1{5,}")
 _SPOKEN_GAP = 1.0
 # 境界の丸めで区間の外に出た語は、内側にあるものとして扱う。
 _SEGMENT_EDGE = 0.05
+_WIDE_ALIGNMENT_EDGE = 3.0
+_WIDE_ALIGNMENT_MIN_CHARS = 3
 # 端や語の間にこれより長い空きがあるcueは、時刻を動かさずフラグだけ付ける。
 _IDLE_GAP = 3.0
 
@@ -141,14 +144,13 @@ def collect_speech_words(raw_words) -> tuple[SpeechWord, ...]:
 def refine_cue_times(cues: list[SpeechCue], words: tuple[SpeechWord, ...]) -> list[dict]:
     """本文の先頭と末尾に合う一塊の語へ開始と終了だけを寄せる。文章は変えない。"""
     ordered = tuple(sorted(words, key=lambda word: (word.start, word.end)))
+    cues = [cue for cue in cues if cue.text.strip() and cue.end > cue.start]
+    alignments = _resolve_alignments(cues, ordered)
     previous: str | None = None
     previous_end = 0.0
     refined: list[dict] = []
-    for cue in cues:
+    for cue, (start, end, source, extra) in zip(cues, alignments):
         text = cue.text.strip()
-        if not text or cue.end <= cue.start:
-            continue
-        start, end, source, extra = _select_alignment(cue, ordered)
         start_ms, end_ms = _ms_pair(start, end)
         raw_start_ms, raw_end_ms = _ms_pair(cue.start, cue.end)
         flags = _quality_flags(text, start, end, cue, previous, previous_end)
@@ -182,12 +184,61 @@ def quality_counts(cues: list[dict]) -> dict[str, int]:
     counts: dict[str, int] = {}
     for cue in cues:
         source = cue.get("timing_source")
-        if source in {"word_alignment", "approximate_alignment"}:
+        if source in {"word_alignment", "approximate_alignment", "wide_word_alignment"}:
             counts[source] = counts.get(source, 0) + 1
         for flag in cue.get("quality_flags") or ():
             if isinstance(flag, str) and flag and flag != source:
                 counts[flag] = counts.get(flag, 0) + 1
     return counts
+
+
+def _resolve_alignments(cues: list[SpeechCue], words: tuple[SpeechWord, ...]) -> list[tuple[float, float, str, str | None]]:
+    """Keep established alignments and resolve wider matches together."""
+    resolved = [_select_alignment(cue, words) for cue in cues]
+    fixed = [i for i, match in enumerate(resolved) if match[2] != "segment"]
+    wider: dict[int, tuple[float, float]] = {}
+    for index, cue in enumerate(cues):
+        if resolved[index][3] != "alignment_miss":
+            continue
+        compact = _fold(cue.text, compat=True)
+        if len(compact) < _WIDE_ALIGNMENT_MIN_CHARS:
+            continue
+        inside = _words_in_window(words, max(0.0, cue.start - _WIDE_ALIGNMENT_EDGE), cue.end + _WIDE_ALIGNMENT_EDGE)
+        matches = _unique_spans([
+            span for run in _dense_runs(inside) for span in _covers(compact, run, compat=True)
+            if span[1] > span[0]
+        ])
+        if len(matches) == 1:
+            wider[index] = matches[0]
+        elif len(matches) > 1:
+            resolved[index] = (cue.start, cue.end, "segment", "ambiguous_alignment")
+
+    # Use original chronology, including stable ordering for identical boundaries.
+    order = sorted(range(len(cues)), key=lambda i: (cues[i].start, cues[i].end, i))
+    rank = {index: position for position, index in enumerate(order)}
+
+    def conflicts(i: int, a: tuple[float, float], j: int, b: tuple[float, float]) -> bool:
+        return a[1] > b[0] if rank[i] < rank[j] else b[1] > a[0]
+
+    rejected: set[int] = set()
+    for i, span in wider.items():
+        if any(conflicts(i, span, j, resolved[j][:2]) for j in fixed):
+            rejected.add(i)
+        for j, other in wider.items():
+            if j > i and conflicts(i, span, j, other):
+                rejected.update((i, j))
+    for i, (start, end) in wider.items():
+        if i in rejected:
+            resolved[i] = (cues[i].start, cues[i].end, "segment", "alignment_conflict")
+        else:
+            resolved[i] = (start, end, "wide_word_alignment", "wide_word_alignment")
+    return resolved
+
+
+def _words_in_window(words: tuple[SpeechWord, ...], start: float, end: float) -> list[SpeechWord]:
+    first = bisect_left(words, start, key=lambda word: word.start)
+    last = bisect_right(words, end, key=lambda word: word.start)
+    return [word for word in words[first:last] if word.text and word.end <= end]
 
 
 def _select_alignment(
@@ -196,10 +247,7 @@ def _select_alignment(
     """完全一致、互換正規化、一箇所の近似の順。候補が複数なら寄せない。"""
     if not words:
         return cue.start, cue.end, "segment", None
-    inside = [
-        word for word in words
-        if word.text and word.start >= cue.start - _SEGMENT_EDGE and word.end <= cue.end + _SEGMENT_EDGE
-    ]
+    inside = _words_in_window(words, cue.start - _SEGMENT_EDGE, cue.end + _SEGMENT_EDGE)
     runs = _dense_runs(inside)
     exact = _unique_spans(_exact_spans(cue, runs, compat=False))
     if len(exact) > 1:
@@ -337,10 +385,7 @@ def _covers(compact: str, run: list[SpeechWord], *, compat: bool) -> list[tuple[
 
 def _word_window_flag(start: float, end: float, words: tuple[SpeechWord, ...]) -> str | None:
     """語が無いことと、語の間の長い空きを別のフラグにする。時刻は変えない。"""
-    inside = [
-        word for word in words
-        if word.text and word.start >= start - _SEGMENT_EDGE and word.end <= end + _SEGMENT_EDGE
-    ]
+    inside = _words_in_window(words, start - _SEGMENT_EDGE, end + _SEGMENT_EDGE)
     if not inside:
         return "no_word_times"
     if inside[0].start - start > _IDLE_GAP or end - inside[-1].end > _IDLE_GAP:
@@ -350,7 +395,7 @@ def _word_window_flag(start: float, end: float, words: tuple[SpeechWord, ...]) -
     return None
 
 
-_DIAGNOSTIC_FLAGS = frozenset({"unaligned_long", "ambiguous_alignment", "no_word_times", "overlap"})
+_DIAGNOSTIC_FLAGS = frozenset({"unaligned_long", "ambiguous_alignment", "no_word_times", "overlap", "alignment_miss", "alignment_conflict"})
 
 
 def abnormal_cue_summaries(cues: list[dict]) -> list[str]:
@@ -362,6 +407,7 @@ def abnormal_cue_summaries(cues: list[dict]) -> list[str]:
             continue
         summaries.append(
             f"#{index} {cue.get('start_ms')}-{cue.get('end_ms')} {cue.get('timing_source')} {','.join(flags)}"
+            f" raw={cue.get('raw_start_ms')}-{cue.get('raw_end_ms')}"
         )
     return summaries
 

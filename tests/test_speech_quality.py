@@ -70,10 +70,10 @@ def test_one_second_gap_blocks_cross_run_alignment():
     assert cues[0]["timing_source"] == "segment"
 
 
-def test_words_outside_segment_edge_are_ignored():
+def test_words_outside_wide_alignment_window_are_ignored():
     cues = refine_cue_times(
         [_cue(10.0, 12.0, "24時まで働くのに")],
-        _words(("24時", 9.0, 9.4), ("まで", 9.4, 9.6), ("働く", 9.6, 9.8), ("のに", 9.8, 9.94)),
+        _words(("24時", 6.99, 7.4), ("まで", 7.4, 7.6), ("働く", 7.6, 7.8), ("のに", 7.8, 7.94)),
     )
     assert cues[0]["timing_source"] == "segment"
 
@@ -516,3 +516,34 @@ def test_all_filtered_hallucinations_resolve_as_empty_not_dropped(tmp_path, monk
     assert av_skew_ms(None, 0.047) == 0
     assert finite_seconds("N/A") is None
     assert finite_seconds("nan") is None
+
+
+def test_wide_alignment_recovers_consecutive_late_subtitles():
+    cues = refine_cue_times(
+        [_cue(46.9, 52.8, "first"), _cue(52.8, 54.8, "second")],
+        _words(("first", 45.36, 46.28), ("second", 51.22, 52.34)),
+    )
+    assert [(c["start_ms"], c["end_ms"], c["text"]) for c in cues] == [
+        (45360, 46280, "first"), (51220, 52340, "second"),
+    ]
+    assert all(c["timing_source"] == "wide_word_alignment" for c in cues)
+
+
+@pytest.mark.parametrize(
+    ("cues", "words", "expected"),
+    [
+        ([(10, 12, "alpha")], [("alpha", 14, 15)], ["wide_word_alignment"]),
+        ([(10, 12, "yes")], [("yes", 14, 15), ("yes", 8, 9)], ["ambiguous_alignment"]),
+        ([(10, 12, "ok")], [("ok", 8, 9)], ["alignment_miss"]),
+        ([(10, 11, "yes"), (12, 13, "yes")], [("yes", 11.2, 11.8)],
+         ["alignment_conflict", "alignment_conflict"]),
+        ([(10, 11, "alpha"), (12, 13, "beta")], [("beta", 10.1, 10.3), ("alpha", 11.2, 11.8)],
+         ["alignment_conflict", "alignment_conflict"]),
+        ([(10, 11, "yes"), (12, 13, "yes")], [("yes", 12.1, 12.8)],
+         ["alignment_conflict", "word_alignment"]),
+    ],
+)
+def test_wide_alignment_boundaries_and_conflicts(cues, words, expected):
+    refined = refine_cue_times([_cue(*cue) for cue in cues], _words(*words))
+    actual = [c["timing_source"] if c["timing_source"] != "segment" else c["quality_flags"][0] for c in refined]
+    assert actual == expected
