@@ -15,7 +15,6 @@ from .extended_ass_audio import (
     PYANNOTE_STEP_SAMPLES,
     PYANNOTE_WINDOW_SAMPLES,
     SAMPLE_RATE,
-    SWITCH_MIN_CUE_MS,
     attribute_standard_cues,
     classify_embedding,
     compute_kaldi_fbank,
@@ -25,6 +24,7 @@ from .extended_ass_audio import (
     normalize_for_reasr,
     powerset_to_speech_and_overlap,
     read_wav_slice_float32,
+    speech_balanced_halves,
     wav_duration_ms,
 )
 
@@ -190,20 +190,20 @@ def run_worker_pipeline(
         ef = max(sf + 1, min(len(overlap_prob), int(cue["end_ms"] / frame_ms) + 1))
         overlap_ratios[cid] = float(np.mean(overlap_prob[sf:ef] >= 0.5)) if ef > sf else 0.0
 
-    # Stage 2: CPU WeSpeaker ResNet34-LM（標準cue＋>=4s前後半サブウィンドウ）
+    # Stage 2: CPU WeSpeaker ResNet34-LM（標準cue＋>=4s cueの発話量均等な前後半サブウィンドウ）
     spans = [(int(c["index"]), int(c["start_ms"]), int(c["end_ms"])) for c in cues]
     half_spans: list[tuple[int, int, int]] = []
     half_map: dict[int, tuple[int, int]] = {}
     next_key = -1
     for cue in cues:
         cid = int(cue["index"])
-        s_ms, e_ms = int(cue["start_ms"]), int(cue["end_ms"])
-        if e_ms - s_ms >= SWITCH_MIN_CUE_MS:
-            mid = (s_ms + e_ms) // 2
+        halves = speech_balanced_halves(int(cue["start_ms"]), int(cue["end_ms"]), speech_prob, frame_ms)
+        if halves is not None:
+            (s1, e1), (s2, e2) = halves
             k1, k2 = next_key, next_key - 1
             next_key -= 2
-            half_spans.append((k1, s_ms, mid))
-            half_spans.append((k2, mid, e_ms))
+            half_spans.append((k1, s1, e1))
+            half_spans.append((k2, s2, e2))
             half_map[cid] = (k1, k2)
     all_embs = embed_fn(wav_path, wespeaker_file, spans + half_spans)
     cue_embs = {k: v for k, v in all_embs.items() if k >= 1}

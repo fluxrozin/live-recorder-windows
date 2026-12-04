@@ -29,6 +29,7 @@ from live_recorder_windows.extended_ass_audio import (
     normalize_for_reasr,
     powerset_to_speech_and_overlap,
     read_wav_slice_float32,
+    speech_balanced_halves,
     wav_duration_ms,
 )
 from live_recorder_windows.extended_ass_render import (
@@ -270,6 +271,43 @@ def test_audio_math_clustering_attribution_and_reasr_filters(tmp_path):
         subwindow_embeddings={2: (t_vec, o_vec)},
     )
     assert {i["kind"] for i in issues} == {"too_short", "mixed", "missing"}
+
+    # 対抗クラスタ有り：前後半の絶対類似度が低くても（無音・BGM・抑揚差）、両半分が対象寄り／中立なら混線扱いしない
+    weak_vec = l2_normalize(np.array([0.3, 0.1, 0.95, 0.0], dtype=np.float32))
+    assert cosine_similarity(t_vec, weak_vec) < 0.30
+    sample_cues = {cid: {"index": cid, "start_ms": 0, "end_ms": 6000} for cid in (1, 2, 3)}
+    no_false_mixed = evaluate_sample_quality(
+        cues_by_id=sample_cues, sample_ids=[1, 2, 3], embeddings={1: t_vec, 2: t_vec, 3: t_vec},
+        other_centroids=[("S01", o_vec)], subwindow_embeddings={2: (t_vec, weak_vec)}, ref_target=t_vec,
+    )
+    assert no_false_mixed == []
+    # 一方が対象・他方が対抗話者へ明確に寄る真の切替は混線として検知
+    true_mixed = evaluate_sample_quality(
+        cues_by_id=sample_cues, sample_ids=[1, 2, 3], embeddings={1: t_vec, 2: t_vec, 3: t_vec},
+        other_centroids=[("S01", o_vec)], subwindow_embeddings={2: (t_vec, o_vec)}, ref_target=t_vec,
+    )
+    assert [(i["cue_id"], i["kind"]) for i in true_mixed] == [(2, "mixed")]
+
+    # 対抗クラスタ不在：前後半の類似度が低くても両半分が対象話者寄りなら切替としない
+    half_a = l2_normalize(np.array([0.75, 0.0, 0.66, 0.0], dtype=np.float32))
+    half_b = l2_normalize(np.array([0.6, 0.0, -0.3, 0.74], dtype=np.float32))
+    assert cosine_similarity(half_a, half_b) < 0.30
+    assert detect_speaker_switch(half_a, half_b, t_vec, []) is False
+    assert evaluate_sample_quality(
+        cues_by_id=sample_cues, sample_ids=[1, 2, 3], embeddings={1: t_vec, 2: t_vec, 3: t_vec},
+        other_centroids=[], subwindow_embeddings={2: (half_a, half_b)}, ref_target=t_vec,
+    ) == []
+
+    # 発話量均等な前後半分割：末尾無音を除外し、発話不足cueは検査しない
+    frame = 20.0
+    sp_prob = np.zeros(1000, dtype=np.float32)
+    sp_prob[0:200] = 0.9  # 0-4000ms 発話、4000-10000ms 無音
+    assert speech_balanced_halves(0, 10_000, sp_prob, frame) == ((0, 2000), (2000, 4000))
+    assert speech_balanced_halves(0, 3_000, sp_prob, frame) is None  # 4s未満
+    short_prob = np.zeros(1000, dtype=np.float32)
+    short_prob[0:100] = 0.9  # 2s発話のみ（各半分1.5s未満）
+    assert speech_balanced_halves(0, 10_000, short_prob, frame) is None
+    assert speech_balanced_halves(0, 6_000, np.zeros(0, dtype=np.float32), frame) == ((0, 3000), (3000, 6000))
 
     # 未認識候補抽出（>=600ms + 隣接標準cue境界クランプ）
     prob = np.zeros(500, dtype=np.float32)

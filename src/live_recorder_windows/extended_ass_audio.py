@@ -24,7 +24,10 @@ TARGET_SIM_THRESHOLD = 0.50
 OTHER_SIM_THRESHOLD = 0.50
 CONTRAST_MARGIN_THRESHOLD = 0.10
 SOLO_SIM_THRESHOLD = 0.52
+SOLO_SWITCH_MAX_SIM = 0.30
 SWITCH_MIN_CUE_MS = 4_000
+SWITCH_MIN_HALF_SPEECH_MS = 1_500
+SWITCH_SPEECH_THRESHOLD = 0.50
 SAMPLE_MIN_SPEECH_MS = 500
 REASR_MIN_DURATION_MS = 600
 REASR_PAD_MS = 200
@@ -178,6 +181,40 @@ def is_repetition_loop_text(text: str, duration_ms: int) -> bool:
     return False
 
 
+def speech_balanced_halves(
+    start_ms: int,
+    end_ms: int,
+    speech_prob: np.ndarray,
+    frame_ms: float,
+) -> tuple[tuple[int, int], tuple[int, int]] | None:
+    """>=4s cueの話者切替検査用に、発話量が等しい前半／後半区間を返す。
+
+    cue時間の単純2分割では末尾の無音・BGMが片側へ偏り、同一話者でも埋め込みが乖離する。
+    pyannote発話確率で前後の非発話を除き、発話フレーム数が半々になる位置で分割する。
+    各半分の発話が SWITCH_MIN_HALF_SPEECH_MS 未満なら埋め込みが不安定なため検査しない。
+    """
+    if end_ms - start_ms < SWITCH_MIN_CUE_MS:
+        return None
+    n_frames = int(speech_prob.shape[0])
+    if n_frames == 0 or frame_ms <= 0:
+        mid = (start_ms + end_ms) // 2
+        return (start_ms, mid), (mid, end_ms)
+    sf = max(0, min(n_frames, int(math.floor(start_ms / frame_ms))))
+    ef = max(sf, min(n_frames, int(math.ceil(end_ms / frame_ms))))
+    active = np.flatnonzero(speech_prob[sf:ef] >= SWITCH_SPEECH_THRESHOLD)
+    if active.size * frame_ms < 2 * SWITCH_MIN_HALF_SPEECH_MS:
+        return None
+    first_f = sf + int(active[0])
+    last_f = sf + int(active[-1]) + 1
+    split_f = sf + int(active[active.size // 2])
+    s_ms = max(start_ms, round(first_f * frame_ms))
+    e_ms = min(end_ms, round(last_f * frame_ms))
+    mid_ms = max(s_ms, min(e_ms, round(split_f * frame_ms)))
+    if mid_ms <= s_ms or e_ms <= mid_ms:
+        return None
+    return (s_ms, mid_ms), (mid_ms, e_ms)
+
+
 def agglomerative_cosine_clusters(embeddings: np.ndarray, threshold: float) -> list[list[int]]:
     """平均連結の貪欲コサイン凝集クラスタリング（大きいクラスタ順）。"""
     n = int(embeddings.shape[0])
@@ -256,8 +293,13 @@ def evaluate_sample_quality(
     embeddings: dict[int, np.ndarray],
     other_centroids: list[tuple[str, np.ndarray]],
     subwindow_embeddings: dict[int, tuple[np.ndarray, np.ndarray]] | None = None,
+    ref_target: np.ndarray | None = None,
 ) -> list[dict]:
-    """参照サンプルの有効長・話者切替・LOO一貫性・対抗クラスタ優位を検査し異常一覧を返す。"""
+    """参照サンプルの有効長・話者切替・LOO一貫性・対抗クラスタ優位を検査し異常一覧を返す。
+
+    混線（話者切替）は通常cueと同じ段階1検証済みの前半／後半マージン比較で判定する。
+    参照は自己混入を避けるため他サンプル重心（LOO）を優先し、単一サンプル時のみ ref_target を使う。
+    """
     issues: list[dict] = []
     valid_vecs = {cid: embeddings[cid] for cid in sample_ids if cid in embeddings}
     for cid in sample_ids:
@@ -271,7 +313,9 @@ def evaluate_sample_quality(
             continue
         if subwindow_embeddings and cid in subwindow_embeddings:
             first_v, second_v = subwindow_embeddings[cid]
-            if cosine_similarity(first_v, second_v) < 0.30:
+            rest_vecs = [vec for other_id, vec in valid_vecs.items() if other_id != cid]
+            switch_ref = l2_normalize(np.mean(rest_vecs, axis=0)) if rest_vecs else ref_target
+            if detect_speaker_switch(first_v, second_v, switch_ref, other_centroids):
                 issues.append({"cue_id": cid, "kind": "mixed", "reason": "単一サンプル内で声の変化・混線が疑われます"})
                 continue
         if len(valid_vecs) >= 2:
@@ -327,7 +371,12 @@ def detect_speaker_switch(
         return (m1 >= CONTRAST_MARGIN_THRESHOLD and m2 <= -CONTRAST_MARGIN_THRESHOLD) or (
             m1 <= -CONTRAST_MARGIN_THRESHOLD and m2 >= CONTRAST_MARGIN_THRESHOLD
         )
-    return cosine_similarity(first_vec, second_vec) < 0.30
+    # 対抗クラスタ不在（単独配信）：短い半区間同士の絶対類似度は同一話者でも0.3前後まで揺れるため、
+    # 一方が対象話者に一致し、他方が背景話者水準（段階1実測の最大 sim_T=+0.298）まで離れた場合のみ切替とする。
+    if cosine_similarity(first_vec, second_vec) >= SOLO_SWITCH_MAX_SIM:
+        return False
+    s1, s2 = cosine_similarity(first_vec, ref_target), cosine_similarity(second_vec, ref_target)
+    return max(s1, s2) >= SOLO_SIM_THRESHOLD and min(s1, s2) < SOLO_SWITCH_MAX_SIM
 
 
 def attribute_standard_cues(
@@ -350,6 +399,7 @@ def attribute_standard_cues(
         embeddings=embeddings,
         other_centroids=other_centroids,
         subwindow_embeddings=subwindow_embeddings,
+        ref_target=ref_target,
     )
     suppress_target = bool(sample_issues)
     issue_by_cue = {int(item["cue_id"]): item for item in sample_issues}
