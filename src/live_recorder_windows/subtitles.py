@@ -2016,6 +2016,7 @@ class SubtitlePipeline:
                 duration_ms=int(fresh.duration_ms or 0),
                 started_at=fresh.started_at,
                 sync_method=fresh.sync_method,
+                head_lead_ms=fresh.head_lead_ms,
                 speech_generation=str(snapshot.get("speech_generation") or ""),
                 speech_from_last_good=bool(snapshot.get("speech_from_last_good")),
                 samples=list(snapshot.get("samples") or []),

@@ -577,3 +577,108 @@ def test_viewer_api_and_ass_sync_with_timeline_shifts(tmp_path, monkeypatch):
         assert "0:00:18.00,0:00:20.00,Comment" in ass_off
     finally:
         engine.dispose()
+
+
+# ------------------------------------------------------------ 録画先頭のまとめ取得（head lead）
+
+
+def _packets(duration_s: float, *, step: float = 0.02, origin: float = 1.4) -> list[tuple[float, int | None]]:
+    count = int(duration_s / step)
+    return [(origin + i * step, 188 * (i + 1)) for i in range(count)]
+
+
+def _checkpoints(packets, t0: int, burst_ms: int, *, stall: tuple[int, int] | None = None) -> list[tuple[int, int]]:
+    """媒体先頭 burst_ms 分を t0 に一括書込し、以後は実時間で書き込んだ約1秒ごとのチェックポイント。"""
+    origin = packets[0][0]
+    result: list[tuple[int, int]] = []
+    last_media = -1_000
+    for pts, pos in packets:
+        media = round((pts - origin) * 1000)
+        if media - last_media < 1_000 and pos != packets[-1][1]:
+            continue
+        last_media = media
+        wall = t0 + max(0, media - burst_ms)
+        if stall and media >= stall[0]:
+            wall = max(wall, t0 + stall[0] - burst_ms + stall[1])
+        result.append((pos, wall))
+    return result
+
+
+def test_head_lead_measures_initial_burst():
+    from live_recorder_windows.media import _head_lead_from_packets
+
+    packets = _packets(60)
+    t0 = 1_764_756_000_000
+    lead = _head_lead_from_packets(packets, _checkpoints(packets, t0, 15_000), t0)
+    assert 14_000 <= lead <= 15_000
+
+
+def test_head_lead_zero_without_evidence():
+    from live_recorder_windows.media import _head_lead_from_packets
+
+    packets = _packets(60)
+    t0 = 1_764_756_000_000
+    assert _head_lead_from_packets(packets, _checkpoints(packets, t0, 0), t0) == 0
+    assert _head_lead_from_packets(packets, _checkpoints(packets, t0, 600), t0) == 0  # 閾値未満
+    assert _head_lead_from_packets(packets, [], t0) == 0
+    assert _head_lead_from_packets(packets, None, t0) == 0
+    no_pos = [(pts, None) for pts, _ in packets]
+    assert _head_lead_from_packets(no_pos, _checkpoints(packets, t0, 15_000), t0) == 0
+    assert _head_lead_from_packets(packets[:5], _checkpoints(packets, t0, 15_000), t0) == 0
+    # 一括書込の途中・直後で録画が終わり、実時間書込の裏付けが無い
+    short = _packets(18)
+    assert _head_lead_from_packets(short, _checkpoints(short, t0, 15_000), t0) == 0
+    whole = _packets(2)
+    assert _head_lead_from_packets(whole, _checkpoints(whole, t0, 2_000), t0) == 0
+    # 上限超過は採用しない
+    long_packets = _packets(200, step=0.1)
+    assert _head_lead_from_packets(long_packets, _checkpoints(long_packets, t0, 130_000), t0) == 0
+
+
+def test_head_lead_not_inflated_by_stall_catchup():
+    from live_recorder_windows.media import _head_lead_from_packets
+
+    packets = _packets(60)
+    t0 = 1_764_756_000_000
+    # 媒体20秒目以降が5秒遅れて書かれ、その後追い付いても、先頭の実測値は変わらない
+    with_stall = _checkpoints(packets, t0, 3_000, stall=(20_000, 5_000))
+    lead = _head_lead_from_packets(packets, with_stall, t0)
+    assert 2_000 <= lead <= 3_000
+
+
+def test_head_lead_window_stops_at_pts_discontinuity_and_respects_trim():
+    from live_recorder_windows.media import _head_lead_from_packets, _trim_raw_packets
+
+    t0 = 1_764_756_000_000
+    before = _packets(10)
+    after = [(pts + 30.0, pos + 10_000_000) for pts, pos in _packets(30)]
+    packets = before + after
+    checkpoints = _checkpoints(before, t0, 0) + [(after[-1][1], t0 - 60_000)]
+    # 不連続点より後ろの（矛盾した）チェックポイントは窓に入らない
+    assert _head_lead_from_packets(packets, checkpoints, t0) == 0
+
+    trimmed = _trim_raw_packets(_packets(40), 4.0)
+    assert abs(trimmed[0][0] - (1.4 + 4.0)) < 0.06
+    first_wall = t0 + 4_000  # 最初の書込 + プリロール除去分
+    lead = _head_lead_from_packets(trimmed, _checkpoints(trimmed, first_wall, 6_000), first_wall)
+    assert 5_000 <= lead <= 6_000
+
+
+def test_ffmpeg_simulation_analyse_timeline_head_burst(sim_media, tmp_path):
+    """実ffprobeのraw pos とチェックポイントから、先頭8秒の一括書込を実測し誤った区分補正を出さない。"""
+    tools: MediaTools = sim_media["tools"]
+    raw = sim_media["ts_0_20"]
+    mp4 = tmp_path / "burst.mp4"
+    budget = FinalizationBudget(time.monotonic() + 30)
+    duration_ms = tools.remux(raw, mp4, budget, "warning")
+    packets = tools._probe_packet_timeline(raw, "a:0", budget)
+    t0 = 1_764_756_000_000
+    checkpoints = _checkpoints([item for item in packets if item[1] is not None], t0, 8_000)
+    shifts, lead = tools.analyse_timeline(
+        raw, mp4, budget, duration_ms=duration_ms, checkpoints=checkpoints,
+        first_wall_ms=t0, last_write_ms=checkpoints[-1][1],
+    )
+    assert shifts == []
+    assert 7_000 <= lead <= 8_100
+    shifts, lead = tools.analyse_timeline(raw, mp4, budget, duration_ms=duration_ms, checkpoints=None, first_wall_ms=t0)
+    assert shifts == [] and lead == 0

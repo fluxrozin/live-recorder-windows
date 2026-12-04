@@ -6,8 +6,8 @@ from alembic.config import Config
 
 from .files import checked_local_path
 
-SCHEMA_REVISION = "0007"
-KNOWN_PRIOR_REVISIONS = {"0001", "0002", "0003", "0004", "0005", "0006"}
+SCHEMA_REVISION = "0008"
+KNOWN_PRIOR_REVISIONS = {"0001", "0002", "0003", "0004", "0005", "0006", "0007"}
 
 metadata = sa.MetaData()
 
@@ -103,6 +103,7 @@ segments = sa.Table(
     sa.Column("duration_ms", sa.Integer),
     sa.Column("started_at", sa.String),
     sa.Column("sync_method", sa.String),
+    sa.Column("head_lead_ms", sa.Integer),
     sa.Column("size_bytes", sa.Integer),
     sa.Column("raw_volume_id", sa.String),
     sa.Column("raw_file_id", sa.String),

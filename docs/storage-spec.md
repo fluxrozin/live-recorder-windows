@@ -389,6 +389,7 @@ TikTokの種別付きIDは既存の外部ID列に保持し、実Room IDは別列
 - media_start_pts（取得可能なら）
 - sync_offset_ms（取得可能なら）
 - sync_method（取得可能なら）
+- head_lead_ms（録画先頭のまとめ取得を実測補正した量。無ければ空）
 - last_write_at（最後の媒体書込時刻。取得可能なら）
 - timeline_shifts（確定時に検出したファイル内PTS不連続の区分補正点。無ければ空）
 - timeline_shift_enabled（ファイル内区分補正の有効／無効。既定有効）

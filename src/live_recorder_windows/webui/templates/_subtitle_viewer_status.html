@@ -31,7 +31,7 @@
   </p>
   {% endif %}
 </div>
-<p class="sub">{{ {"first_write_observed": "書込み開始基準", "first_write_plus_preroll_trim": "配信前映像を除いた時刻基準"}.get(seg.sync_method, "時刻基準は未確認") }}。保存済みの補正は {{ saved_offset|num }} ms。ファイル外 {{ outside|num }} 件{% if gap_excluded %}（うち欠落区間 {{ gap_excluded|num }} 件）{% endif %}。受信時刻 {{ received_fallback|num }} 件（区間内）。</p>
+<p class="sub">{{ {"first_write_observed": "書込み開始基準", "first_write_plus_preroll_trim": "配信前映像を除いた時刻基準", "first_write_observed_head_burst_measured": "書込み開始基準（録画先頭のまとめ取得を実測補正）", "first_write_plus_preroll_trim_head_burst_measured": "配信前映像を除いた時刻基準（録画先頭のまとめ取得を実測補正）"}.get(seg.sync_method, "時刻基準は未確認") }}{% if seg.head_lead_ms %}：媒体0秒を最初の書込より <span class="num">{{ "%.1f"|format(seg.head_lead_ms / 1000) }}秒</span> 前に置いています{% endif %}。保存済みの補正は {{ saved_offset|num }} ms。ファイル外 {{ outside|num }} 件{% if gap_excluded %}（うち欠落区間 {{ gap_excluded|num }} 件）{% endif %}。受信時刻 {{ received_fallback|num }} 件（区間内）。</p>
 {% if timeline_shifts %}<p class="sub">ファイル内区分補正（{{ "適用中" if saved_use_shifts else "無効" }}）：{% for item in timeline_shifts %}{% if not loop.first %} / {% endif %}<span class="num">{{ item.media_ms|cue }}</span> に <span class="num">{{ "%.1f"|format(item.wall_gap_ms / 1000) }}秒</span>（{{ "PTS圧縮" if item.kind == "pts_compressed" else "PTSリセット＋書込時刻" }}）{% endfor %}。</p>{% endif %}
 {% if write_delta_label %}<p class="sub">{{ write_delta_label }}。全体の書込差そのものは補正へ自動では入れません。</p>{% endif %}
 {% if seg.platform == "twitcasting" %}<p class="sub">ツイキャスの投稿時刻は秒単位です。</p>{% endif %}

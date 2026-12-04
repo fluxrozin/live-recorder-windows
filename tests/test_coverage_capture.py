@@ -222,3 +222,45 @@ def test_capture_finalize_fallback_collision_and_recovery(tmp_path, monkeypatch)
         assert s1_state == "held" and s2_state == "held"
     finally:
         engine.dispose()
+
+
+def test_finalize_applies_measured_head_lead(tmp_path):
+    """実測した録画先頭のまとめ取得分だけ started_at を最初の書込より前へ戻し、根拠を保存する。"""
+    engine = open_database(tmp_path / "cap-head.sqlite3", 5000)
+    settings = _settings()
+    try:
+        for seg_id, lead, expected_method in (
+            ("segh1", 12_000, "first_write_observed_head_burst_measured"),
+            ("segh2", 0, "first_write_observed"),
+        ):
+            raw, now = _seed_session(engine, tmp_path, session_id=f"s-{seg_id}", seg_id=seg_id)
+            raw.write_bytes(b"rawdata")
+            cand = tmp_path / f".{seg_id}.remux.part"
+            seen: dict = {}
+
+            class _Tools:
+                def remux(self, *_a, **_k):
+                    cand.write_bytes(b"mp4")
+                    return 60_000
+
+                def analyse_timeline(self, *_a, **kwargs):
+                    seen.update(kwargs)
+                    return [], lead
+
+            first = 1_764_756_000.0
+            last_write = first + 50.0
+            capture.finalize_segment_media(
+                engine, settings, seg_id, tmp_path, raw, cand, f"{seg_id}_s001.mp4",
+                first, last_write, _Tools(), "fixture", now, expected_raw_id=file_identity(raw),
+                write_checkpoints=[(1, 1)],
+            )
+            assert seen["first_wall_ms"] == 1_764_756_000_000
+            assert seen["last_write_ms"] == 1_764_756_050_000
+            with engine.connect() as conn:
+                row = conn.execute(sa.select(segments).where(segments.c.id == seg_id)).first()
+            started = datetime.fromisoformat(row.started_at)
+            assert started == datetime.fromtimestamp(first - lead / 1000, UTC)
+            assert row.sync_method == expected_method
+            assert row.head_lead_ms == (lead or None)
+    finally:
+        engine.dispose()

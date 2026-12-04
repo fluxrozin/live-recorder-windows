@@ -114,6 +114,7 @@ class ExtendedAssMeta:
     models_used: dict[str, str]
     speech_language: str
     speech_device: str
+    head_lead_ms: int | None = None
     adopted_stages: list[str] = field(default_factory=lambda: [
         "vad_osd(pyannote-seg-3)",
         "speaker_embedding(wespeaker-resnet34-lm)",
@@ -191,6 +192,7 @@ def _header_comments(meta: ExtendedAssMeta) -> list[str]:
         (
             f"; comment_sync srt_state={_escape_header_value(meta.srt_state or 'none')} "
             f"sync_offset_ms={int(meta.sync_offset_ms)} "
+            f"head_lead_ms={int(meta.head_lead_ms) if meta.head_lead_ms else 0} "
             f"timeline_shift_enabled={'true' if meta.timeline_shift_enabled else 'false'} "
             f"media_write_delta_ms={meta.media_write_delta_ms if meta.media_write_delta_ms is not None else 'unknown'}"
         ),

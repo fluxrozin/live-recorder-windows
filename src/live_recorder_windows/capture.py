@@ -955,6 +955,7 @@ def finalize_segment_media(
         raise ValueError("録画一時ファイルの所有世代が変わりました")
     budget = FinalizationBudget(time.monotonic() + float(policy["finalize_timeout_seconds"]), capture_stop)
     timeline_shifts = []
+    head_lead_ms = 0
     with pin_media_input(raw, raw_identity):
         trim = 0.0
         if platform == "twitcasting":
@@ -973,7 +974,14 @@ def finalize_segment_media(
             first_media_iso = datetime.fromtimestamp(first + trim, UTC).isoformat()
             last_write_iso = datetime.fromtimestamp(last_write, UTC).isoformat() if last_write else None
             delta_for_shifts = media_write_delta_ms(first_media_iso, last_write_iso, duration_ms)
-            if hasattr(tools, "detect_timeline_shifts"):
+            if hasattr(tools, "analyse_timeline"):
+                timeline_shifts, head_lead_ms = tools.analyse_timeline(
+                    raw, candidate, budget,
+                    duration_ms=duration_ms, trim_seconds=trim, checkpoints=write_checkpoints,
+                    first_wall_ms=int(round((first + trim) * 1000)),
+                    last_write_ms=int(round(last_write * 1000)) if last_write else None,
+                )
+            elif hasattr(tools, "detect_timeline_shifts"):
                 timeline_shifts = tools.detect_timeline_shifts(
                     raw, candidate, budget,
                     duration_ms=duration_ms, trim_seconds=trim,
@@ -1005,13 +1013,17 @@ def finalize_segment_media(
             ext = ".flv" if "flv" in kind else ".ts"
             filename = filename[:-4] + ext if filename.endswith(".mp4") else filename + ext
     destination = folder / filename
-    first_media = datetime.fromtimestamp(first + trim, UTC)
+    # 録画先頭でまとめて書き込まれた分（実測できた場合のみ）だけ媒体0秒を最初の書込より前へ戻す。
+    first_media = datetime.fromtimestamp(first + trim - head_lead_ms / 1000, UTC)
     last_write_at = datetime.fromtimestamp(last_write, UTC).isoformat() if last_write else None
     delta_ms = media_write_delta_ms(first_media.isoformat(), last_write_at, duration_ms)
     shifts_json = dump_timeline_shifts(timeline_shifts)
+    sync_method = "first_write_plus_preroll_trim" if trim else "first_write_observed"
+    if head_lead_ms:
+        sync_method += "_head_burst_measured"
     logger.info(
-        "segment timeline seg_id=%s duration_ms=%s write_delta_ms=%s shifts=%d shift_total_ms=%d detail=%s",
-        seg_id, duration_ms, delta_ms if delta_ms is not None else "unknown",
+        "segment timeline seg_id=%s duration_ms=%s head_lead_ms=%d write_delta_ms=%s shifts=%d shift_total_ms=%d detail=%s",
+        seg_id, duration_ms, head_lead_ms, delta_ms if delta_ms is not None else "unknown",
         len(timeline_shifts), sum(item.wall_gap_ms for item in timeline_shifts),
         format_write_delta(delta_ms) or "unknown",
     )
@@ -1042,7 +1054,7 @@ def finalize_segment_media(
                 last_write_at=last_write_at,
                 timeline_shifts_json=shifts_json,
                 timeline_shift_enabled=True,
-                sync_method="first_write_plus_preroll_trim" if trim else "first_write_observed",
+                sync_method=sync_method, head_lead_ms=head_lead_ms or None,
                 size_bytes=publish_from.stat().st_size, wall_ended_at=wall_end,
             ))
         publish_media(publish_from, destination, identity)

@@ -232,6 +232,49 @@ class MediaTools:
         """
         if duration_ms <= 0:
             return []
+        packets = self._probe_timeline_packets(raw_path, mp4_path, budget)
+        if packets is None:
+            return []
+        raw_packets, mp4_packets = packets
+        return _detect_shifts_from_packets(
+            raw_packets, mp4_packets, duration_ms=duration_ms,
+            trim_seconds=trim_seconds, checkpoints=checkpoints, write_delta_ms=write_delta_ms,
+        )
+
+    def analyse_timeline(
+        self, raw_path: Path, mp4_path: Path, budget: FinalizationBudget, *,
+        duration_ms: int, trim_seconds: float = 0.0,
+        checkpoints: list[tuple[int, int]] | None = None,
+        first_wall_ms: int | None = None,
+        last_write_ms: int | None = None,
+    ) -> tuple[list[TimelineShift], int]:
+        """区分補正点と、録画先頭のまとめ取得量（head lead、ミリ秒）を同じパケット列から求める。
+
+        head lead は書込チェックポイントとrawパケットのPTSで実測できたときだけ正の値になる。
+        区分補正の書込差判定は、head lead を差し引いた開始時刻で計算し直してから行う。
+        """
+        if duration_ms <= 0:
+            return [], 0
+        packets = self._probe_timeline_packets(raw_path, mp4_path, budget)
+        if packets is None:
+            return [], 0
+        raw_packets, mp4_packets = packets
+        head_lead = 0
+        if first_wall_ms is not None and checkpoints:
+            head_lead = _head_lead_from_packets(_trim_raw_packets(raw_packets, trim_seconds), checkpoints, first_wall_ms)
+        write_delta_ms = None
+        if first_wall_ms is not None and last_write_ms is not None:
+            write_delta_ms = (last_write_ms - (first_wall_ms - head_lead)) - int(duration_ms)
+        shifts = _detect_shifts_from_packets(
+            raw_packets, mp4_packets, duration_ms=duration_ms,
+            trim_seconds=trim_seconds, checkpoints=checkpoints, write_delta_ms=write_delta_ms,
+        )
+        return shifts, head_lead
+
+    def _probe_timeline_packets(
+        self, raw_path: Path, mp4_path: Path, budget: FinalizationBudget,
+    ) -> tuple[list[tuple[float, int | None]], list[tuple[float, int | None]]] | None:
+        """rawと確定MP4の同じストリームのパケット列。解析不能ならNone（MediaInterruptedは伝播）。"""
         try:
             _, _, has_audio = self.probe_geometry(mp4_path, max(1.0, min(budget.remaining([str(self.ffprobe)]), 10.0)))
             selector = "a:0" if has_audio else "v:0"
@@ -241,11 +284,8 @@ class MediaTools:
             raise
         except Exception as exc:
             logger.warning("timeline shift detection skipped detail=%s", exc)
-            return []
-        return _detect_shifts_from_packets(
-            raw_packets, mp4_packets, duration_ms=duration_ms,
-            trim_seconds=trim_seconds, checkpoints=checkpoints, write_delta_ms=write_delta_ms,
-        )
+            return None
+        return raw_packets, mp4_packets
 
     def _probe_packet_timeline(
         self, path: Path, selector: str, budget: FinalizationBudget,
@@ -506,6 +546,12 @@ _CHECKPOINT_INTERVAL_SECONDS = 1.0
 _CHECKPOINT_MAX_ITEMS = 20_000
 _PTS_DISCONT_THRESHOLD_SECONDS = 0.5
 _MIN_TIMELINE_SHIFT_MS = 1_000
+_MIN_HEAD_LEAD_MS = 1_000
+_MAX_HEAD_LEAD_MS = 120_000
+# 上限より長く見ることで、上限を超える一括書込を上限値として誤採用しない。
+_HEAD_LEAD_WINDOW_MS = 180_000
+_HEAD_LEAD_MIN_SAMPLES = 10
+_HEAD_LEAD_CONFIRM_MS = 5_000
 
 
 def _append_checkpoint(checkpoints: list[tuple[int, int]], byte_offset: int, wall_ms: int) -> None:
@@ -540,6 +586,63 @@ def _wall_ms_at_pos(checkpoints: list[tuple[int, int]], byte_pos: int) -> int | 
     return checkpoints[lo][1]
 
 
+def _trim_raw_packets(
+    raw_packets: list[tuple[float, int | None]], trim_seconds: float,
+) -> list[tuple[float, int | None]]:
+    """プリロール除去後の確定媒体0秒に対応するrawパケット以降を返す。"""
+    if trim_seconds <= 0.0 or not raw_packets:
+        return raw_packets
+    cutoff = raw_packets[0][0] + trim_seconds - 0.05
+    start_idx = next((idx for idx, (pts, _) in enumerate(raw_packets) if pts >= cutoff), len(raw_packets))
+    return raw_packets[start_idx:]
+
+
+def _head_lead_from_packets(
+    raw_packets: list[tuple[float, int | None]],
+    checkpoints: list[tuple[int, int]] | None,
+    first_wall_ms: int,
+) -> int:
+    """録画先頭でまとめて書き込まれた媒体の長さ（ミリ秒）を実測する。
+
+    各パケットについて「書込を確認した壁時計 − 媒体時刻」を求め、その最小値を媒体0秒の壁時計とする。
+    実時間配信はlive edgeより先を書けないため、停滞後の追いつきではこの最小値は小さくならない。
+    チェックポイントは書込確認の上限時刻なので、誤差は補正不足側に寄る。
+    実測できない・閾値外のときは0（最初の書込時刻を基準のまま使う）。
+    """
+    if not checkpoints or len(raw_packets) < _HEAD_LEAD_MIN_SAMPLES:
+        return 0
+    origin = raw_packets[0][0]
+    previous = origin
+    best: int | None = None
+    best_media = 0
+    last_media = 0
+    samples = 0
+    for pts, pos in raw_packets:
+        if abs(pts - previous) >= _PTS_DISCONT_THRESHOLD_SECONDS:
+            break
+        previous = pts
+        media_ms = round((pts - origin) * 1000)
+        if media_ms > _HEAD_LEAD_WINDOW_MS:
+            break
+        if pos is None:
+            continue
+        wall_ms = _wall_ms_at_pos(checkpoints, pos)
+        if wall_ms is None:
+            continue
+        anchor = wall_ms - media_ms
+        if best is None or anchor < best:
+            best, best_media = anchor, media_ms
+        last_media = media_ms
+        samples += 1
+    # 一括書込の後に実時間の書込が続いた裏付けが無ければ（録画が一括書込の途中で終わった等）採用しない。
+    if best is None or samples < _HEAD_LEAD_MIN_SAMPLES or last_media - best_media < _HEAD_LEAD_CONFIRM_MS:
+        return 0
+    lead = int(first_wall_ms) - best
+    if lead < _MIN_HEAD_LEAD_MS or lead > _MAX_HEAD_LEAD_MS:
+        return 0
+    return lead
+
+
 def _detect_shifts_from_packets(
     raw_packets: list[tuple[float, int | None]],
     mp4_packets: list[tuple[float, int | None]],
@@ -552,14 +655,9 @@ def _detect_shifts_from_packets(
     """rawと確定MP4のパケット時刻列から、MP4側で実際に詰まったPTS不連続点だけを抽出する。"""
     if len(raw_packets) < 2 or len(mp4_packets) < 2 or duration_ms <= 0:
         return []
-    raw_trimmed = raw_packets
-    if trim_seconds > 0.0:
-        raw_origin = raw_packets[0][0]
-        cutoff = raw_origin + trim_seconds - 0.05
-        start_idx = next((idx for idx, (pts, _) in enumerate(raw_packets) if pts >= cutoff), len(raw_packets))
-        raw_trimmed = raw_packets[start_idx:]
-        if len(raw_trimmed) < 2:
-            return []
+    raw_trimmed = _trim_raw_packets(raw_packets, trim_seconds)
+    if len(raw_trimmed) < 2:
+        return []
 
     mp4_origin = mp4_packets[0][0]
     mp4_len = len(mp4_packets)
