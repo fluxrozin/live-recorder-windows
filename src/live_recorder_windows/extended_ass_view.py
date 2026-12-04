@@ -1,0 +1,180 @@
+"""区間ビューワー向けに、管理済み拡張ASSを読み取り専用で解析する（拡張ASS仕様「ビューワー表示」）。
+
+`extended_ass_render.render_extended_ass` の出力形式だけを対象にする。ファイルは変更しない。
+"""
+
+from __future__ import annotations
+
+import re
+
+_TIME_RE = re.compile(r"^(\d+):(\d{2}):(\d{2})\.(\d{2})$")
+_SPEECH_OPS = {"split": "split", "comp": "partial_complement", "new": "new", "ovl": "overlap"}
+EVENT_SPEAKERS = ("all", "target", "other", "unknown", "comment")
+EVENT_OPS = ("all", "edited", "uncertain")
+
+
+def _ass_ms(value: str) -> int | None:
+    match = _TIME_RE.match(value.strip())
+    if not match:
+        return None
+    h, m, s, cs = (int(part) for part in match.groups())
+    return ((h * 60 + m) * 60 + s) * 1000 + cs * 10
+
+
+def _effect(value: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for part in value.split(";"):
+        key, sep, val = part.partition("=")
+        if sep and key.strip():
+            out[key.strip()] = val.strip()
+    return out
+
+
+def _text(value: str) -> str:
+    return value.replace("\\N", "\n").replace("\\n", "\n").strip()
+
+
+def _int(value: str | None) -> int | None:
+    try:
+        return int(value) if value not in (None, "") else None
+    except ValueError:
+        return None
+
+
+def _speaker(name: str) -> tuple[str, str | None]:
+    if name == "T01:sample":
+        return "target_sample", "T01"
+    if name == "T01:cand":
+        return "target_candidate", "T01"
+    if name.endswith(":cand"):
+        return "other", name.split(":", 1)[0] or None
+    return "unknown", None
+
+
+def _header(lines: list[str]) -> dict:
+    header: dict = {}
+    for line in lines:
+        if not line.startswith(";"):
+            continue
+        body = line[1:].strip()
+        for key in ("result_kind", "speech_generation", "speech_from_last_good", "sync_offset_ms", "timeline_shift_enabled"):
+            match = re.search(rf"(?:^|\s){key}=(\S+)", body)
+            if match and key not in header:
+                header[key] = match.group(1)
+        if body.startswith("result_kind=") and "partial_reasons=" in body:
+            header["partial_reasons"] = body.split("partial_reasons=", 1)[1].strip()
+        elif body.startswith("reference_samples="):
+            header["reference_samples"] = body.split("=", 1)[1].strip()
+    return header
+
+
+def parse_extended_ass(content: str) -> dict:
+    """拡張ASSの本文を、表示用の発話・コメント・注記イベントへ分解する。
+
+    戻り値の events は時刻順（ファイル順）。ORIG/NOTE 注記は同じ標準cueの発話へ `notes` として添え、
+    対応する発話が無い注記だけを単独の `note` 行として残す。
+    """
+    lines = content.lstrip("﻿").splitlines()
+    header_lines: list[str] = []
+    events: list[dict] = []
+    notes: list[dict] = []
+    in_events = False
+    for raw in lines:
+        line = raw.rstrip("\r")
+        if line.startswith("["):
+            in_events = line.strip() == "[Events]"
+            continue
+        if not in_events:
+            header_lines.append(line)
+            continue
+        kind, sep, rest = line.partition(":")
+        if not sep or kind not in ("Dialogue", "Comment"):
+            continue
+        fields = rest.lstrip().split(",", 9)
+        if len(fields) < 10:
+            continue
+        _layer, start, end, style, name, _ml, _mr, _mv, effect_raw, text_raw = fields
+        start_ms, end_ms = _ass_ms(start), _ass_ms(end)
+        if start_ms is None or end_ms is None:
+            continue
+        effect = _effect(effect_raw)
+        text = _text(text_raw)
+        if kind == "Comment":
+            notes.append({
+                "kind": "note",
+                "note_kind": "orig" if name == "ORIG" else "amb",
+                "start_ms": start_ms, "end_ms": end_ms,
+                "cue_id": _int(effect.get("cue")), "body": text,
+            })
+            continue
+        if style == "Comment":
+            events.append({
+                "kind": "comment",
+                "start_ms": start_ms, "end_ms": end_ms,
+                "comment_id": _int(effect.get("cid")),
+                "received_fallback": effect.get("ts") == "recv",
+                "body": text,
+            })
+            continue
+        role, speaker_id = _speaker(name)
+        events.append({
+            "kind": "speech",
+            "start_ms": start_ms, "end_ms": end_ms,
+            "event_id": effect.get("id") or "",
+            "cue_id": _int(effect.get("cue")),
+            "op": _SPEECH_OPS.get(effect.get("op", ""), "standard"),
+            "role": role, "speaker_id": speaker_id,
+            "sample_flagged": effect.get("sample") == "1",
+            "speaker_uncertain": effect.get("sq") == "unc",
+            "asr_uncertain": effect.get("aq") == "unc",
+            "overlap": effect.get("ov") == "1",
+            "ambiguous": effect.get("amb") == "1",
+            "body": text, "notes": [],
+        })
+    by_cue: dict[int, dict] = {}
+    for event in events:
+        if event["kind"] == "speech" and event["cue_id"] is not None:
+            by_cue.setdefault(event["cue_id"], event)
+    orphan: list[dict] = []
+    for note in notes:
+        owner = by_cue.get(note["cue_id"]) if note["cue_id"] is not None else None
+        if owner is not None:
+            owner["notes"].append(note)
+        else:
+            orphan.append(note)
+    if orphan:
+        merged = events + orphan
+        merged.sort(key=lambda item: (item["start_ms"], 0 if item["kind"] == "note" else 1))
+        events = merged
+    return {"header": _header(header_lines), "events": events}
+
+
+def filter_events(events: list[dict], *, speaker: str = "all", op: str = "all", query: str = "") -> list[dict]:
+    """話者・処理・本文で表示イベントを絞り込む。"""
+    needle = query.strip().casefold()
+    out = []
+    for event in events:
+        kind = event["kind"]
+        if speaker == "comment" and kind != "comment":
+            continue
+        if speaker in ("target", "other", "unknown"):
+            if kind != "speech":
+                continue
+            role = event["role"]
+            if speaker == "target" and role not in ("target_sample", "target_candidate"):
+                continue
+            if speaker == "other" and role != "other":
+                continue
+            if speaker == "unknown" and role != "unknown":
+                continue
+        if op == "edited" and not (kind == "speech" and event["op"] != "standard"):
+            continue
+        if op == "uncertain" and not (kind == "speech" and (
+            event["speaker_uncertain"] or event["asr_uncertain"] or event["overlap"]
+            or event["ambiguous"] or event["sample_flagged"]
+        )):
+            continue
+        if needle and needle not in str(event["body"]).casefold():
+            continue
+        out.append(event)
+    return out

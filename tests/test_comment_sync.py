@@ -352,7 +352,7 @@ def test_cross_search_attributes_speech_to_the_registered_streamer(tmp_path):
         viewer = client.get(f"/subtitles/{segment_id}")
         assert viewer.status_code == 200 and "おはよう発話" in viewer.text
         # UI§8.1.1：見出しは「表示名 @ID」
-        assert '"viewer-title">配信者A @streamer-a <span' in viewer.text
+        assert '"viewer-title">配信者A @streamer-a / ' in viewer.text
         comments_only = client.get("/subtitles/search?kind=comment").text
         assert "こんにちはテスト" in comments_only and "おはよう発話" not in comments_only and '<div class="sub">音声</div>' not in comments_only
         speech_only = client.get("/subtitles/search?kind=speech").text

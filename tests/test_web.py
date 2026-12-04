@@ -643,6 +643,7 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path):
                     ))
                 with page.expect_response(f"**/partials/subtitles/{part}**"):
                     page.goto(f"{base}/subtitles/{part}")
+                page.locator("details[data-tool='sync'] > summary").click()
                 offset = page.locator(f'[data-sync-offset="{part}"]')
                 offset.fill("2500")
                 offset.blur()

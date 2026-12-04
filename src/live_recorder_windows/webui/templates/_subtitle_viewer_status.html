@@ -14,27 +14,9 @@
   data-extended-ass-cannot-reason="{{ ext.cannot_generate_reason or '' }}"
   data-extended-ass-protected-complete="{{ '1' if ext.protected_existing_complete else '0' }}"
 ></span>
-<div class="measures" aria-label="この区間の字幕">
-  <div class="measure"><span class="measure-label">コメントSRT</span><span class="measure-value">{{ seg.srt_state|srt }} · {{ in_file_comments|num }} 件</span></div>
-  <div class="measure"><span class="measure-label">音声SRT</span><span class="measure-value">{{ seg.speech_state|sp }}{% if seg.speech_cue_count is not none %} · {{ seg.speech_cue_count|num }} cue{% endif %}</span></div>
-  <div class="measure"><span class="measure-label">統合ASS</span><span class="measure-value">{{ seg.ass_state|ass }}{% if seg.ass_omitted_comments %} · 省略 {{ seg.ass_omitted_comments|num }} 件{% endif %}</span></div>
-  <div class="measure"><span class="measure-label">拡張ASS</span><span class="measure-value">{% if pub.exists %}{% if pub.needs_regen %}旧版・再生成必要{% elif pub.kind == "partial" %}最新部分版{% else %}最新完全版{% endif %}{% else %}公開版なし{% endif %}{% if att.state != "none" %} · 試行 {{ att.state|ext_ass }}{% endif %}</span></div>
-</div>
-<div class="ext-ass-status-box" aria-label="拡張ASSの公開済み版と最新試行">
-  <p class="sub">
-    <strong>公開済み拡張ASS：</strong>{% if pub.exists %}{% if pub.kind == "partial" %}部分版{% else %}完全版{% endif %}（{{ pub.published_at|dt }}）{% if pub.needs_regen %} · <strong>再生成必要</strong>{% endif %}{% if pub.snapshot and pub.snapshot.cue_ids %} · サンプル {% for cid in pub.snapshot.cue_ids %}{% if not loop.first %}, {% endif %}cue#{{ cid }}{% endfor %}{% endif %}{% else %}なし{% endif %}
-    {% if not ext.can_generate and ext.cannot_generate_reason %} · {{ ext.cannot_generate_reason }}{% endif %}
-  </p>
-  {% if att.state != "none" or att.error %}
-  <p class="sub">
-    <strong>最新試行：</strong>{{ att.state|ext_ass }}{% if att.updated_at %}（{{ att.updated_at|dt }}）{% endif %}{% if att.snapshot and att.snapshot.cue_ids %} · サンプル {% for cid in att.snapshot.cue_ids %}{% if not loop.first %}, {% endif %}cue#{{ cid }}{% endfor %}{% endif %}{% if ext.protected_existing_complete %} · <strong>既存の完全版を保護しているため未公開</strong>{% endif %}{% if att.error %} · 理由：{{ att.error }}{% endif %}
-  </p>
-  {% endif %}
-</div>
-<p class="sub">{{ {"first_write_observed": "書込み開始基準", "first_write_plus_preroll_trim": "配信前映像を除いた時刻基準", "first_write_observed_head_burst_measured": "書込み開始基準（録画先頭のまとめ取得を実測補正）", "first_write_plus_preroll_trim_head_burst_measured": "配信前映像を除いた時刻基準（録画先頭のまとめ取得を実測補正）"}.get(seg.sync_method, "時刻基準は未確認") }}{% if seg.head_lead_ms %}：媒体0秒を最初の書込より <span class="num">{{ "%.1f"|format(seg.head_lead_ms / 1000) }}秒</span> 前に置いています{% endif %}。保存済みの補正は {{ saved_offset|num }} ms。ファイル外 {{ outside|num }} 件{% if gap_excluded %}（うち欠落区間 {{ gap_excluded|num }} 件）{% endif %}。受信時刻 {{ received_fallback|num }} 件（区間内）。</p>
-{% if timeline_shifts %}<p class="sub">ファイル内区分補正（{{ "適用中" if saved_use_shifts else "無効" }}）：{% for item in timeline_shifts %}{% if not loop.first %} / {% endif %}<span class="num">{{ item.media_ms|cue }}</span> に <span class="num">{{ "%.1f"|format(item.wall_gap_ms / 1000) }}秒</span>（{{ "PTS圧縮" if item.kind == "pts_compressed" else "PTSリセット＋書込時刻" }}）{% endfor %}。</p>{% endif %}
-{% if write_delta_label %}<p class="sub">{{ write_delta_label }}。全体の書込差そのものは補正へ自動では入れません。</p>{% endif %}
-{% if seg.platform == "twitcasting" %}<p class="sub">ツイキャスの投稿時刻は秒単位です。</p>{% endif %}
-{% if seg.speech_state in ("running", "blocked", "failed") %}
-<p class="sub">{{ seg.speech_model or "—" }} / {{ seg.speech_device|show or "—" }}{% if seg.speech_language %} · 言語 {{ seg.speech_language }}{% endif %}</p>
-{% endif %}
+<ul class="status-chips" role="list" aria-label="この区間の字幕">
+  <li class="status-chip"><span class="status-chip-label">コメントSRT</span> <b>{{ seg.srt_state|srt }}</b> <span class="num">{{ in_file_comments|num }} 件</span></li>
+  <li class="status-chip"><span class="status-chip-label">音声SRT</span> <b>{{ seg.speech_state|sp }}</b>{% if seg.speech_cue_count is not none %} <span class="num">{{ seg.speech_cue_count|num }} cue</span>{% endif %}{% if seg.speech_state in ("running", "blocked", "failed") %} <span class="sub">{{ seg.speech_model or "—" }} / {{ seg.speech_device|show or "—" }}{% if seg.speech_language %} · {{ seg.speech_language }}{% endif %}</span>{% endif %}</li>
+  <li class="status-chip"><span class="status-chip-label">統合ASS</span> <b>{{ seg.ass_state|ass }}</b>{% if seg.ass_omitted_comments %} <span class="num">省略 {{ seg.ass_omitted_comments|num }} 件</span>{% endif %}</li>
+  <li class="status-chip"><span class="status-chip-label">拡張ASS</span> <b>{% if pub.exists %}{% if pub.needs_regen %}旧版・再生成必要{% elif pub.kind == "partial" %}最新部分版{% else %}最新完全版{% endif %}{% else %}公開版なし{% endif %}</b>{% if pub.exists %} <span class="num">{{ pub.published_at|dt }}</span>{% endif %}{% if att.state in ("pending", "running", "failed", "blocked") or (att.state == "partial" and ext.protected_existing_complete) %} <span class="sub">試行 {{ att.state|ext_ass }}</span>{% endif %}</li>
+</ul>

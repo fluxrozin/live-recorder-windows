@@ -1,0 +1,210 @@
+"""字幕画面の整理（一覧→区間ビューワー、折りたたみツール、拡張ASS表示）の契約。"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+import sqlalchemy as sa
+from starlette.testclient import TestClient
+
+from live_recorder_windows.database import comments, segments
+from live_recorder_windows.extended_ass_render import (
+    ExtendedAssMeta,
+    ExtendedCommentEvent,
+    ExtendedNoteEvent,
+    ExtendedSpeechEvent,
+    render_extended_ass,
+)
+from live_recorder_windows.extended_ass_view import filter_events, parse_extended_ass
+from live_recorder_windows.files import file_identity
+from test_extended_ass_stage2 import SAMPLE_SRT, _make_service, _seed_segment
+
+ASS_SETTINGS = {"speech_font_size": 48, "comment_font_size": 36, "outline_width": 2, "shadow_width": 0, "font_name": "Noto Sans JP"}
+
+
+def _meta(**overrides) -> ExtendedAssMeta:
+    values = dict(
+        session_id="a" * 32, segment_id="b" * 32, segment_no=1, duration_ms=120_000,
+        started_at="2026-12-04T00:00:00+00:00", sync_method="first_write_observed",
+        speech_generation="1-1", speech_from_last_good=False,
+        samples=[{"cue_id": 3, "start_ms": 4000, "end_ms": 6000}], srt_state="valid",
+        sync_offset_ms=250, timeline_shift_enabled=True, timeline_shifts=[], media_write_delta_ms=None,
+        received_fallback_count=1, outside_comment_count=0, gap_excluded_comment_count=0, collection_gaps=[],
+        result_kind="completed", partial_reasons=[], sample_quality_issues=[],
+        models_used={"seg": "pyannote"}, speech_language="ja", speech_device="cpu",
+    )
+    values.update(overrides)
+    return ExtendedAssMeta(**values)
+
+
+def _render(comment_id: int = 1) -> bytes:
+    return render_extended_ass(
+        meta=_meta(),
+        speech_events=[
+            ExtendedSpeechEvent("E0001", 1000, 2000, "前半です", standard_cue_id=1, merge_op="split", speaker_role="target_candidate", speaker_id="T01"),
+            ExtendedSpeechEvent("E0002", 2000, 3000, "後半です", standard_cue_id=1, merge_op="split", speaker_role="other", speaker_id="S02", speaker_quality="uncertain"),
+            ExtendedSpeechEvent("E0003", 4000, 6000, "サンプル発話", standard_cue_id=3, speaker_role="target_sample", speaker_id="T01"),
+            ExtendedSpeechEvent("E0004", 6500, 7000, "うん", merge_op="new", asr_quality="uncertain", overlap=True),
+        ],
+        note_events=[ExtendedNoteEvent("N0001", 1000, 3000, "前半です後半です", note_kind="orig", standard_cue_id=1)],
+        comment_events=[ExtendedCommentEvent("C0001", comment_id, 5000, 8000, "こんにちは 花子", time_basis="received_fallback")],
+        width=1920, height=1080, ass_settings=ASS_SETTINGS,
+    )
+
+
+def test_parse_extended_ass_round_trips_renderer_output():
+    parsed = parse_extended_ass(_render().decode("utf-8-sig"))
+    assert parsed["header"]["result_kind"] == "completed"
+    assert parsed["header"]["sync_offset_ms"] == "250"
+    assert parsed["header"]["timeline_shift_enabled"] == "true"
+    events = parsed["events"]
+    speech = [e for e in events if e["kind"] == "speech"]
+    assert [e["role"] for e in speech] == ["target_candidate", "other", "target_sample", "unknown"]
+    assert speech[0]["op"] == "split" and speech[0]["cue_id"] == 1
+    assert speech[1]["speaker_id"] == "S02" and speech[1]["speaker_uncertain"] is True
+    assert speech[3]["op"] == "new" and speech[3]["asr_uncertain"] and speech[3]["overlap"] and speech[3]["cue_id"] is None
+    # ORIG注記は同じ標準cueの最初の発話に添え、単独行にしない（二重計上しない）
+    assert [n["body"] for n in speech[0]["notes"]] == ["前半です後半です"]
+    assert not [e for e in events if e["kind"] == "note"]
+    comment = next(e for e in events if e["kind"] == "comment")
+    assert comment["comment_id"] == 1 and comment["received_fallback"] is True
+    assert [e["start_ms"] for e in events] == sorted(e["start_ms"] for e in events)
+
+    assert [e["body"] for e in filter_events(events, speaker="target")] == ["前半です", "サンプル発話"]
+    assert [e["body"] for e in filter_events(events, speaker="unknown")] == ["うん"]
+    assert [e["kind"] for e in filter_events(events, speaker="comment")] == ["comment"]
+    assert [e["body"] for e in filter_events(events, op="edited")] == ["前半です", "後半です", "うん"]
+    assert [e["body"] for e in filter_events(events, op="uncertain")] == ["後半です", "うん"]
+    assert [e["body"] for e in filter_events(events, query="サンプル")] == ["サンプル発話"]
+
+
+def test_parse_extended_ass_keeps_orphan_notes_and_skips_malformed_lines():
+    text = (
+        "[Script Info]\n; result_kind=partial partial_reasons=sample_mismatch\n\n[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Comment: 0,0:00:01.00,0:00:02.00,Speech,NOTE,0,0,0,id=N1;cue=9;op=amb,判定不能\n"
+        "Dialogue: broken line\n"
+        "Dialogue: 1,0:00:03.00,0:00:04.00,Speech,UNK,0,0,0,id=E1;cue=2,本文,カンマ入り\n"
+    )
+    parsed = parse_extended_ass(text)
+    assert parsed["header"]["result_kind"] == "partial"
+    assert parsed["header"]["partial_reasons"] == "sample_mismatch"
+    kinds = [(e["kind"], e["body"]) for e in parsed["events"]]
+    assert kinds == [("note", "判定不能"), ("speech", "本文,カンマ入り")]
+
+
+def _publish_extended(engine, recording, body: bytes, **extra):
+    path = recording / "b_extended.ass"
+    path.write_bytes(body)
+    vol, fid = file_identity(path)
+    values = {
+        "extended_ass_path": str(path), "extended_ass_volume_id": str(vol), "extended_ass_file_id": str(fid),
+        "extended_ass_published_kind": "completed", "extended_ass_state": "completed",
+        "extended_ass_published_at": datetime(2026, 12, 4, 0, 5, tzinfo=UTC).isoformat(),
+        **extra,
+    }
+    with engine.begin() as conn:
+        conn.execute(segments.update().where(segments.c.id == "b" * 32).values(**values))
+    return path
+
+
+def test_viewer_extended_view_reads_owned_file_and_filters(tmp_path):
+    service, engine, recording = _make_service(tmp_path, 18261)
+    try:
+        _seed_segment(engine, recording, srt_text=SAMPLE_SRT)
+        client = TestClient(service.app, base_url="http://127.0.0.1:18261")
+        seg = "b" * 32
+
+        # 公開版が無い間は拡張ASSへの切替を無効にし、直接開いても理由を示す
+        html = client.get(f"/subtitles/{seg}").text
+        assert '<span aria-disabled="true" title="公開済みの拡張ASSはありません">拡張ASS</span>' in html
+        assert "公開済みの拡張ASSはありません" in client.get(f"/subtitles/{seg}?view=extended").text
+
+        with engine.begin() as conn:
+            comment_id = int(conn.execute(comments.insert().values(
+                session_id="a" * 32, event_id="ev-1", body="こんにちは", author="花子", author_id="hanako",
+                received_at=datetime(2026, 12, 4, 0, 0, 5, tzinfo=UTC).isoformat(),
+            )).inserted_primary_key[0])
+        _publish_extended(engine, recording, _render(comment_id))
+        html = client.get(f"/subtitles/{seg}").text
+        assert f'href="/subtitles/{seg}?view=extended"' in html
+
+        ext = client.get(f"/subtitles/{seg}?view=extended").text
+        assert "時系列（拡張ASS）" in ext
+        assert "T01 候補" in ext and "S02 候補" in ext and "T01 サンプル" in ext and "話者不明" in ext
+        assert "元の標準cue#1：前半です後半です" in ext
+        assert "新規補完" in ext and "認識不確実" in ext and "受信時刻を代用" in ext
+        assert "@hanako" in ext
+        assert "生成時 <span class=\"num\">250</span> ms" in ext
+        # 拡張ASS表示中は補正の入力欄を出さない（ファイル固定値のため）
+        assert "data-sync-offset" not in ext and 'id="cue-speaker"' in ext
+
+        target = client.get(f"/partials/subtitles/{seg}?view=extended&speaker=target").text
+        assert "T01 候補" in target and "S02 候補" not in target and "話者不明" not in target
+        edited = client.get(f"/partials/subtitles/{seg}?view=extended&op=edited").text
+        assert "サンプル発話" not in edited and "うん" in edited
+
+        # 所有世代が一致しない（置換された）ファイルは解析しない
+        (recording / "b_extended.ass").unlink()
+        (recording / "b_extended.ass").write_bytes(_render(comment_id))
+        stale = client.get(f"/subtitles/{seg}?view=extended").text
+        assert "拡張ASSファイルを確認できません" in stale and "前半です" not in stale
+
+        assert client.get(f"/subtitles/{seg}?view=bogus").status_code == 422
+        assert client.get(f"/partials/subtitles/{seg}?view=extended&speaker=x").status_code == 422
+    finally:
+        engine.dispose()
+
+
+def test_viewer_layout_tools_and_sibling_navigation(tmp_path):
+    service, engine, recording = _make_service(tmp_path, 18262)
+    try:
+        _seed_segment(engine, recording, srt_text=SAMPLE_SRT)
+        with engine.begin() as conn:
+            row = dict(conn.execute(sa.select(segments).where(segments.c.id == "b" * 32)).mappings().one())
+            row.update(id="c" * 32, segment_no=2, temporary_path=row["temporary_path"] + "2", path=row["path"] + "2", speech_path=None,
+                       speech_volume_id=None, speech_file_id=None)
+            conn.execute(segments.insert().values(**row))
+        client = TestClient(service.app, base_url="http://127.0.0.1:18262")
+        html = client.get(f"/subtitles/{'b' * 32}").text
+        # 一覧との並列切替は置かず、一覧へ戻る導線と同じセッションの前後区間を示す
+        assert "統合ビューワー" not in html and "data-subtitles-back" in html
+        assert f'href="/subtitles/{"c" * 32}" rel="next"' in html
+        assert "区間1 / 2" in html
+        # 補正と拡張ASS作成は折りたたみ（既定は閉じる）
+        assert '<details class="panel tool" data-tool="sync">' in html
+        assert 'data-tool="extended-ass" data-sample-panel=' in html
+        for part, marker in (("", "status-chips"), ("sync", "sync-basis"), ("ext", "ext-ass-status-box")):
+            response = client.get(f"/partials/subtitles/{'b' * 32}/status?part={part}")
+            assert response.status_code == 200 and marker in response.text
+        assert client.get(f"/partials/subtitles/{'b' * 32}/status?part=x").status_code == 422
+        second = client.get(f"/subtitles/{'c' * 32}").text
+        assert f'href="/subtitles/{"b" * 32}" rel="prev"' in second
+    finally:
+        engine.dispose()
+
+
+def test_list_has_open_action_need_filter_and_folded_sections(tmp_path):
+    service, engine, recording = _make_service(tmp_path, 18263)
+    try:
+        _seed_segment(engine, recording, srt_text=SAMPLE_SRT)
+        client = TestClient(service.app, base_url="http://127.0.0.1:18263")
+        html = client.get("/subtitles").text
+        assert "統合ビューワー" not in html
+        assert f'href="/subtitles/{"b" * 32}" aria-label="ビューワーで開く' in html
+        assert 'data-view-id="regen-' in html and "data-regen-speech" in html and "data-regen-ass" in html
+        assert 'data-view-id="subtitles-bare"' in html and "区間のないセッション" in html
+        assert '<details class="filter-more" data-view-id="subtitles-filter-more">' in html
+        assert '<details class="filter-more" data-view-id="subtitles-filter-more" open>' in client.get("/subtitles?srt=valid").text
+
+        assert "ビューワーで開く" not in client.get("/subtitles?need=attention").text
+        with engine.begin() as conn:
+            conn.execute(segments.update().where(segments.c.id == "b" * 32).values(ass_state="failed"))
+        assert "ビューワーで開く" in client.get("/subtitles?need=attention").text
+        assert "ビューワーで開く" not in client.get("/subtitles?need=active").text
+        with engine.begin() as conn:
+            conn.execute(segments.update().where(segments.c.id == "b" * 32).values(ass_state="completed", speech_state="running"))
+        assert "ビューワーで開く" in client.get("/subtitles?need=active").text
+        assert client.get("/subtitles?need=bogus").status_code == 422
+    finally:
+        engine.dispose()

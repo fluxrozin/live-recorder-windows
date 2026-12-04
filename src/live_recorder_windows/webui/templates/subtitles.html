@@ -4,10 +4,6 @@
 <div class="page-head">
   <h1>字幕</h1>
   <div class="actions">
-    <nav class="view-switch" aria-label="字幕の表示">
-      <a href="/subtitles" aria-current="page">区間一覧</a>
-      {% if rows %}<a href="/subtitles/{{ rows[0].id }}">統合ビューワー</a>{% else %}<span aria-disabled="true">統合ビューワー</span>{% endif %}
-    </nav>
     <a class="btn" href="/subtitles/search">横断検索</a>
     <button type="button" class="btn btn-primary" id="retry-failed-speech" data-open="speech-retry-dialog"{{ ' disabled' if not summary.failed }}>失敗した {{ summary.failed|num }} 件を一括再試行</button>
   </div>
@@ -20,6 +16,17 @@
       <option value="twitcasting"{{ ' selected' if platform == 'twitcasting' }}>ツイキャス</option>
       {% if dedicated %}<option value="fixture"{{ ' selected' if platform == 'fixture' }}>ローカル試験入力</option>{% endif %}
     </select></div>
+  <div class="field"><label for="sub-account">配信者</label>
+    {{ ui.broadcaster("sub-account", account, broadcasters) }}</div>
+  <div class="field"><label for="sub-need">字幕の状態</label>
+    <select class="select" id="sub-need" name="need">
+      <option value="">すべて</option>
+      <option value="attention"{{ ' selected' if need == 'attention' }} title="4種字幕のいずれかが失敗・保留・部分結果、または再生成必要">要対応</option>
+      <option value="active"{{ ' selected' if need == 'active' }}>処理中・待機中</option>
+    </select></div>
+  <details class="filter-more" data-view-id="subtitles-filter-more"{{ ' open' if detail_filtered }}>
+  <summary>詳細条件{% if detail_filtered %}（適用中）{% endif %}</summary>
+  <div class="filter-more-body">
   <div class="field"><label for="sub-srt">コメントSRT</label>
     <select class="select" id="sub-srt" name="srt">
       <option value="">すべて</option>
@@ -62,15 +69,15 @@
       <option value="blocked"{{ ' selected' if extended_ass_state == 'blocked' }}>保留</option>
       <option value="failed"{{ ' selected' if extended_ass_state == 'failed' }}>失敗</option>
     </select></div>
-  <div class="field"><label for="sub-account">配信者</label>
-    {{ ui.broadcaster("sub-account", account, broadcasters) }}</div>
   <div class="field"><label for="sub-session">セッションID</label>
     <input class="input" id="sub-session" name="session_id" type="search" value="{{ session_id }}"></div>
+  </div>
+  </details>
   <input type="hidden" name="page_size" value="{{ size }}">
   <button type="submit" class="btn">絞り込む</button>
-  {% if platform or state or srt_state or ass_state or extended_ass_state or account or session_id %}<a class="btn" href="/subtitles">解除</a>{% endif %}
+  {% if platform or state or srt_state or ass_state or extended_ass_state or account or session_id or need %}<a class="btn" href="/subtitles">解除</a>{% endif %}
 </form>
-<div data-region="subtitles" data-src="/partials/subtitles?{{ qs({'platform': platform, 'state': state, 'srt': srt_state, 'ass': ass_state, 'extended_ass': extended_ass_state, 'account': account, 'session_id': session_id, 'page': page, 'page_size': size, 'collect_page': collect_page, 'bare_page': bare_page}) }}" data-on="speech history comments">{% include "_subtitles_body.html" %}</div>
+<div data-region="subtitles" data-src="/partials/subtitles?{{ qs({'platform': platform, 'state': state, 'srt': srt_state, 'ass': ass_state, 'extended_ass': extended_ass_state, 'account': account, 'session_id': session_id, 'need': need, 'page': page, 'page_size': size, 'collect_page': collect_page, 'bare_page': bare_page}) }}" data-on="speech history comments">{% include "_subtitles_body.html" %}</div>
 {% endblock %}
 {% block dialogs %}
 <dialog id="speech-retry-dialog" aria-labelledby="speech-retry-title">

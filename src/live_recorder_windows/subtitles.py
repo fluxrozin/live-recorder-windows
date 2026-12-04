@@ -39,6 +39,7 @@ from .extended_ass_render import (
     ExtendedSpeechEvent,
     render_extended_ass,
 )
+from .extended_ass_view import filter_events, parse_extended_ass
 from .files import (
     checked_local_path,
     file_identity,
@@ -427,6 +428,34 @@ def render_ass(
     events.sort(key=lambda item: (item[0], item[1]))
     body = header + "\n" + "\n".join(line for _, _, line in events) + "\n"
     return body.encode("utf-8-sig"), omitted
+
+
+_EXTENDED_VIEW_MAX_BYTES = 64 * 1024 * 1024
+_extended_view_cache: dict[str, tuple[tuple, dict]] = {}
+
+
+def _read_extended_ass(path: str, volume_id, file_id) -> dict | None:
+    """所有世代が一致する拡張ASSだけを読み、解析結果を (識別子, 更新時刻, 大きさ) 単位で再利用する。"""
+    if not volume_id or not file_id:
+        return None
+    try:
+        target = checked_local_path(Path(path))
+        if not target.is_file() or file_identity(target) != (int(volume_id), int(file_id)):
+            return None
+        stat = target.stat()
+        if stat.st_size > _EXTENDED_VIEW_MAX_BYTES:
+            return None
+        key = (int(volume_id), int(file_id), stat.st_mtime_ns, stat.st_size)
+        cached = _extended_view_cache.get(str(target))
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        parsed = parse_extended_ass(target.read_bytes().decode("utf-8-sig"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if len(_extended_view_cache) >= 8:
+        _extended_view_cache.pop(next(iter(_extended_view_cache)))
+    _extended_view_cache[str(target)] = (key, parsed)
+    return parsed
 
 
 def _owned_subtitle(path: str | None, volume_id, file_id) -> bool:
@@ -2243,7 +2272,7 @@ class SubtitlePipeline:
             seg = connection.execute(
                 sa.select(
                     segments, sessions.c.ended_at.label("session_ended_at"), sessions.c.comment_state,
-                    broadcasts.c.platform, broadcasts.c.account,
+                    broadcasts.c.platform, broadcasts.c.account, broadcasts.c.title,
                 )
                 .select_from(segments.join(sessions, segments.c.session_id == sessions.c.id).join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id))
                 .where(segments.c.id == segment_id)
@@ -2256,6 +2285,7 @@ class SubtitlePipeline:
             overrides = {segment_id: preview_offset} if preview_offset is not None else None
             shift_overrides = {segment_id: bool(preview_use_shifts)} if preview_use_shifts is not None else None
             clocks = self._clocks_for(connection, [seg["session_id"]], overrides, shift_overrides).get(seg["session_id"], [])
+            siblings = self._sibling_segments(connection, seg["session_id"])
         try:
             started = datetime.fromisoformat(seg["started_at"])
         except ValueError:
@@ -2397,6 +2427,70 @@ class SubtitlePipeline:
             "speech_generation": speech_gen,
             "speech_cue_total": len(speech_cues),
             "extended_ass": _extended_ass_summary(seg_dict, speech_cue_total=len(speech_cues), speech_gen=speech_gen),
+            "siblings": siblings,
+        }
+
+    @staticmethod
+    def _sibling_segments(connection, session_id: str) -> list[dict]:
+        """同じセッションの有効区間（区間ビューワーの前後移動用）。"""
+        return [
+            {"id": row.id, "segment_no": row.segment_no}
+            for row in connection.execute(
+                sa.select(segments.c.id, segments.c.segment_no)
+                .where(segments.c.session_id == session_id, segments.c.state == "valid")
+                .order_by(segments.c.segment_no.asc())
+            ).all()
+        ]
+
+    def read_extended_timeline(
+        self, segment_id: str, *, query: str = "", speaker: str = "all", op: str = "all",
+        page: int = 1, size: int = 50,
+    ) -> dict | None:
+        """公開済み拡張ASSを所有確認のうえ読み取り専用で解析し、区間ビューワーの時系列にする。"""
+        with self.engine.connect() as connection:
+            seg = connection.execute(sa.select(segments).where(segments.c.id == segment_id)).mappings().first()
+            if seg is None or seg["state"] != "valid" or not seg["started_at"]:
+                return None
+            parsed = None
+            reason = "none"
+            if seg["extended_ass_path"]:
+                parsed = _read_extended_ass(seg["extended_ass_path"], seg["extended_ass_volume_id"], seg["extended_ass_file_id"])
+                reason = "ok" if parsed is not None else "unavailable"
+            events = parsed["events"] if parsed else []
+            comment_ids = [e["comment_id"] for e in events if e["kind"] == "comment" and e["comment_id"] is not None]
+            authors = {}
+            if comment_ids:
+                authors = {
+                    row.id: row for row in connection.execute(
+                        sa.select(comments).where(comments.c.session_id == seg["session_id"], comments.c.id.in_(comment_ids))
+                    ).all()
+                }
+        try:
+            started = datetime.fromisoformat(seg["started_at"])
+        except ValueError:
+            return None
+        header = parsed["header"] if parsed else {}
+        shifts = parse_timeline_shifts(seg["timeline_shifts_json"])
+        active_shifts = shifts if header.get("timeline_shift_enabled") == "true" else ()
+        filtered = filter_events(events, speaker=speaker, op=op, query=query)
+        start_idx = (page - 1) * size
+        rows = []
+        for event in filtered[start_idx:start_idx + size]:
+            row = dict(event)
+            row["absolute_at"] = (started + timedelta(milliseconds=media_to_wall_offset(int(event["start_ms"]), active_shifts))).isoformat()
+            if event["kind"] == "comment":
+                source = authors.get(event["comment_id"])
+                row["author_row"] = source
+                if source is not None and source.body:
+                    row["body"] = source.body
+            rows.append(row)
+        return {
+            "ext_reason": reason,
+            "ext_header": header,
+            "ext_rows": rows,
+            "ext_total": len(filtered),
+            "ext_speech_total": sum(1 for e in events if e["kind"] == "speech"),
+            "ext_comment_total": sum(1 for e in events if e["kind"] == "comment"),
         }
 
     def speech_preview(self, segment_id: str, cue_index: int, generation: str, *, check_only: bool = False) -> bytes | None:
@@ -2520,7 +2614,7 @@ class SubtitlePipeline:
         self, *, page: int, size: int, platform: str | None = None, state: str | None = None,
         session_id: str | None = None, account: str | None = None,
         srt_state: str | None = None, ass_state: str | None = None,
-        extended_ass_state: str | None = None,
+        extended_ass_state: str | None = None, need: str | None = None,
     ) -> tuple[list[dict], int, dict]:
         base = (
             sa.select(
@@ -2550,6 +2644,15 @@ class SubtitlePipeline:
             conds.append(segments.c.session_id == session_id)
         if account:
             conds.append(broadcasts.c.account == account)
+        state_cols = (segments.c.srt_state, segments.c.speech_state, segments.c.ass_state, segments.c.extended_ass_state)
+        if need == "attention":
+            conds.append(sa.or_(
+                *(col.in_(("failed", "blocked", "held", "partial")) for col in state_cols),
+                segments.c.ass_needs_regen.is_(True),
+                sa.and_(segments.c.extended_ass_path.is_not(None), segments.c.extended_ass_needs_regen.is_(True)),
+            ))
+        elif need == "active":
+            conds.append(sa.or_(*(col.in_(("pending", "running")) for col in state_cols)))
         for c in conds:
             base, count_q = base.where(c), count_q.where(c)
         with self.engine.connect() as connection:

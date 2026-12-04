@@ -1038,6 +1038,42 @@
     syncExtendedAssSamples();
   }
 
+  // ---------- 字幕：一覧への戻り先と、区間ビューワーの折りたたみツール ----------
+  const SUBTITLES_LIST_KEY = "lr:subtitles-list";
+  if (location.pathname === "/subtitles") {
+    try { sessionStorage.setItem(SUBTITLES_LIST_KEY, `${location.pathname}${location.search}`); } catch { /* 無視 */ }
+  }
+  const backLink = $("[data-subtitles-back]");
+  if (backLink) {
+    try {
+      const stored = sessionStorage.getItem(SUBTITLES_LIST_KEY);
+      if (stored && stored.startsWith("/subtitles") && !stored.startsWith("//")) backLink.setAttribute("href", stored);
+    } catch { /* 無視 */ }
+  }
+  const viewerRoot = $("[data-viewer]");
+  if (viewerRoot) {
+    const toolKey = (name) => `lr:viewer-tool:${name}`;
+    const applySampling = () => {
+      const ext = $("details[data-tool='extended-ass']", viewerRoot);
+      viewerRoot.classList.toggle("is-sampling", Boolean(ext?.open) && !viewerRoot.classList.contains("is-extended"));
+    };
+    for (const tool of $$("details[data-tool]", viewerRoot)) {
+      const name = tool.dataset.tool;
+      let remembered = null;
+      try { remembered = sessionStorage.getItem(toolKey(name)); } catch { /* 無視 */ }
+      if (remembered === "1") tool.open = true;
+      if (name === "extended-ass") {
+        const meta = viewerMeta();
+        if (meta && currentSamples(meta).length) tool.open = true;
+      }
+      tool.addEventListener("toggle", () => {
+        try { sessionStorage.setItem(toolKey(name), tool.open ? "1" : "0"); } catch { /* 無視 */ }
+        applySampling();
+      });
+    }
+    applySampling();
+  }
+
   function syncSpeechRetry(scope) {
     const source = $("[data-speech-failed]", scope);
     const button = $("#retry-failed-speech");
@@ -2037,6 +2073,8 @@
             delete region.dataset.moreLast;
           }
           setPreviewOffsetField(id, offset, offset, useShifts, useShifts);
+          const savedLabel = document.querySelector("[data-sync-saved-label]");
+          if (savedLabel) savedLabel.textContent = offset.toLocaleString("ja-JP");
         } else actionNotice(`sync:${id}`, result.ok ? "コメントSRTを確定できませんでした。" : errorText(result));
         const excluded = result.json?.excluded;
         const received = result.json?.received_fallback;

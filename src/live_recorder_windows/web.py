@@ -31,6 +31,7 @@ from . import settings_meta as meta
 from . import streamers as streamer_svc
 from .configuration import CHOICES, configured_path, normalize_operating_config, read_toml, validate
 from .database import broadcasts, comments, segments, sessions, streamers
+from .extended_ass_view import EVENT_OPS, EVENT_SPEAKERS
 from .files import checked_local_path
 from .folder_dialog import FolderDialogBusy, pick_folder
 from .host_resources import sample_resources
@@ -86,6 +87,8 @@ SRT_STATES = ("pending", "running", "held", "valid", "none", "failed")
 ASS_STATES = ("pending", "running", "blocked", "failed", "completed", "partial", "empty")
 SPEECH_STATES = ("pending", "running", "blocked", "failed", "completed", "empty")
 EXTENDED_ASS_STATES = ("none", "pending", "running", "completed", "partial", "failed", "blocked")
+EXT_EVENT_SPEAKERS = EVENT_SPEAKERS
+EXT_EVENT_OPS = EVENT_OPS
 REC_LABEL = {"valid": "保存済み", "held": "保留", "active": "録画中"}
 SRT_LABEL = {
     "valid": "完了", "none": "対象なし", "held": "保留", "pending": "待機中",
@@ -1121,7 +1124,10 @@ class Web:
         extended_ass_state = params.get("extended_ass") or ""
         account = params.get("account") or ""
         session_id = params.get("session_id") or ""
+        need = params.get("need") or ""
         if platform not in ("", *self._filter_platforms()) or state not in ("", *SPEECH_STATES):
+            raise Rejected(422, "絞り込み条件が不正です")
+        if need not in ("", "attention", "active"):
             raise Rejected(422, "絞り込み条件が不正です")
         if srt_state not in ("", *SRT_STATES) or ass_state not in ("", *ASS_STATES) or extended_ass_state not in ("", *EXTENDED_ASS_STATES):
             raise Rejected(422, "絞り込み条件が不正です")
@@ -1138,7 +1144,7 @@ class Web:
                 page=page, size=size, platform=query_platform or None, state=state or None,
                 session_id=session_id or None, account=account_id or None,
                 srt_state=srt_state or None, ass_state=ass_state or None,
-                extended_ass_state=extended_ass_state or None,
+                extended_ass_state=extended_ass_state or None, need=need or None,
             )
         collecting, collect_total = self.service.subtitles.list_bare_sessions(collecting=True, page=collect_page, size=size)
         bare, bare_total = self.service.subtitles.list_bare_sessions(collecting=False, page=bare_page, size=size)
@@ -1146,7 +1152,8 @@ class Web:
             "rows": rows, "total": total, "summary": summary, "page": page, "size": size,
             "pages": max(1, math.ceil(total / size)), "platform": platform, "state": state,
             "srt_state": srt_state, "ass_state": ass_state, "extended_ass_state": extended_ass_state,
-            "account": account, "session_id": session_id,
+            "account": account, "session_id": session_id, "need": need,
+            "detail_filtered": bool(state or srt_state or ass_state or extended_ass_state or session_id),
             "broadcasters": self.broadcaster_choices(account),
             "collecting": collecting, "collect_total": collect_total, "collect_page": collect_page,
             "collect_pages": max(1, math.ceil(collect_total / size)),
@@ -1169,6 +1176,11 @@ class Web:
         kind = params.get("kind") or "all"
         if kind not in {"all", "comment", "speech"}:
             raise Rejected(422, "種別の指定が不正です")
+        view = params.get("view") or "combined"
+        speaker = params.get("speaker") or "all"
+        op = params.get("op") or "all"
+        if view not in {"combined", "extended"} or speaker not in EXT_EVENT_SPEAKERS or op not in EXT_EVENT_OPS:
+            raise Rejected(422, "表示の指定が不正です")
         raw_offset = params.get("sync_offset_ms")
         preview = None
         if raw_offset not in (None, ""):
@@ -1187,12 +1199,30 @@ class Web:
                 preview_use_shifts = False
             else:
                 raise Rejected(422, "区分補正の指定は 0 または 1 で指定してください")
+        extended = view == "extended"
+        if extended:
+            # 拡張ASSはファイルの固定値を表示するため、補正プレビューは適用しない
+            preview = preview_use_shifts = None
         timeline = self.service.subtitles.read_timeline(
-            segment_id, query=q, kind=kind, page=page, size=size,
+            segment_id, query="" if extended else q, kind="all" if extended else kind,
+            page=1 if extended else page, size=1 if extended else size,
             preview_offset=preview, preview_use_shifts=preview_use_shifts,
         )
         if timeline is None:
             return None
+        ext_view = {}
+        if extended:
+            ext_view = self.service.subtitles.read_extended_timeline(
+                segment_id, query=q, speaker=speaker, op=op, page=page, size=size,
+            ) or {"ext_reason": "unavailable", "ext_header": {}, "ext_rows": [], "ext_total": 0,
+                  "ext_speech_total": 0, "ext_comment_total": 0}
+            for row in ext_view["ext_rows"]:
+                if row["kind"] == "comment" and row.get("author_row") is not None:
+                    source = row["author_row"]
+                    for key in ("author", "author_id", "author_name", "is_anonymous", "anonymous_number", "platform"):
+                        if hasattr(source, key):
+                            row[key] = getattr(source, key)
+                row.pop("author_row", None)
         segment = timeline["segment"]
         try:
             segment_start = datetime.fromisoformat(segment["started_at"])
@@ -1208,9 +1238,15 @@ class Web:
             and preview_use_shifts is not None
             and preview_use_shifts != timeline["saved_use_shifts"]
         )
+        siblings = timeline["siblings"]
+        position = next((i for i, item in enumerate(siblings) if item["id"] == segment_id), None)
+        total = ext_view["ext_total"] if extended else timeline["total"]
         return {
-            **timeline, "segment_id": segment_id, "q": q, "kind": kind, "page": page, "size": size,
-            "pages": max(1, math.ceil(timeline["total"] / size)), "can_save": can_save,
+            **timeline, **ext_view, "segment_id": segment_id, "q": q, "kind": kind, "page": page, "size": size,
+            "view": view, "speaker": speaker, "op": op,
+            "prev_segment": siblings[position - 1] if position else None,
+            "next_segment": siblings[position + 1] if position is not None and position + 1 < len(siblings) else None,
+            "pages": max(1, math.ceil(total / size)), "can_save": can_save,
             "previewing": previewing_offset or previewing_shifts,
             "previewing_offset": previewing_offset,
             "previewing_shifts": previewing_shifts,
@@ -1226,13 +1262,17 @@ class Web:
         model = self._viewer_model(request.path_params["segment_id"], request)
         if model is None:
             raise Rejected(404, "対象の録画区間が見つかりません")
-        return self.render("_subtitle_cues.html", **model)
+        return self.render("_subtitle_ext_events.html" if model["view"] == "extended" else "_subtitle_cues.html", **model)
 
     async def partial_subtitle_status(self, request: Request):
         model = self._viewer_model(request.path_params["segment_id"], request)
         if model is None:
             raise Rejected(404, "対象の録画区間が見つかりません")
-        return self.render("_subtitle_viewer_status.html", **model)
+        part = request.query_params.get("part") or ""
+        templates = {"": "_subtitle_viewer_status.html", "sync": "_subtitle_sync_basis.html", "ext": "_subtitle_ext_status.html"}
+        if part not in templates:
+            raise Rejected(422, "表示の指定が不正です")
+        return self.render(templates[part], **model)
 
     async def subtitle_session_page(self, request: Request):
         model = self._session_comments(request.path_params["session_id"], request)
