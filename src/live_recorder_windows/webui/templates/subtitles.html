@@ -51,15 +51,26 @@
       <option value="blocked"{{ ' selected' if ass_state == 'blocked' }}>保留</option>
       <option value="failed"{{ ' selected' if ass_state == 'failed' }}>失敗</option>
     </select></div>
+  <div class="field"><label for="sub-ext-ass">拡張ASS</label>
+    <select class="select" id="sub-ext-ass" name="extended_ass">
+      <option value="">すべて</option>
+      <option value="none"{{ ' selected' if extended_ass_state == 'none' }}>未生成</option>
+      <option value="pending"{{ ' selected' if extended_ass_state == 'pending' }}>待機中</option>
+      <option value="running"{{ ' selected' if extended_ass_state == 'running' }}>処理中</option>
+      <option value="completed"{{ ' selected' if extended_ass_state == 'completed' }}>完了</option>
+      <option value="partial"{{ ' selected' if extended_ass_state == 'partial' }}>部分結果</option>
+      <option value="blocked"{{ ' selected' if extended_ass_state == 'blocked' }}>保留</option>
+      <option value="failed"{{ ' selected' if extended_ass_state == 'failed' }}>失敗</option>
+    </select></div>
   <div class="field"><label for="sub-account">配信者</label>
     {{ ui.broadcaster("sub-account", account, broadcasters) }}</div>
   <div class="field"><label for="sub-session">セッションID</label>
     <input class="input" id="sub-session" name="session_id" type="search" value="{{ session_id }}"></div>
   <input type="hidden" name="page_size" value="{{ size }}">
   <button type="submit" class="btn">絞り込む</button>
-  {% if platform or state or srt_state or ass_state or account or session_id %}<a class="btn" href="/subtitles">解除</a>{% endif %}
+  {% if platform or state or srt_state or ass_state or extended_ass_state or account or session_id %}<a class="btn" href="/subtitles">解除</a>{% endif %}
 </form>
-<div data-region="subtitles" data-src="/partials/subtitles?{{ qs({'platform': platform, 'state': state, 'srt': srt_state, 'ass': ass_state, 'account': account, 'session_id': session_id, 'page': page, 'page_size': size, 'collect_page': collect_page, 'bare_page': bare_page}) }}" data-on="speech history comments">{% include "_subtitles_body.html" %}</div>
+<div data-region="subtitles" data-src="/partials/subtitles?{{ qs({'platform': platform, 'state': state, 'srt': srt_state, 'ass': ass_state, 'extended_ass': extended_ass_state, 'account': account, 'session_id': session_id, 'page': page, 'page_size': size, 'collect_page': collect_page, 'bare_page': bare_page}) }}" data-on="speech history comments">{% include "_subtitles_body.html" %}</div>
 {% endblock %}
 {% block dialogs %}
 <dialog id="speech-retry-dialog" aria-labelledby="speech-retry-title">

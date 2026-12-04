@@ -14,6 +14,9 @@
     <div><dt>自動削除</dt><dd>{{ {"disk_usage_unavailable": "保存先の容量を確認できないため保留しています", "capacity_not_released": "削除可能なアーカイブだけでは容量不足を解消できません", "restore_pending": "未完了の復元処理があるため保留しています"}.get(sys.retention.reason, sys.retention.reason) }}</dd></div>
     {% endif %}
     <div><dt>音声字幕設定 / キュー</dt><dd class="num">{{ sys.speech_model }} ({{ sys.speech_device|show }}) · 待機 {{ cap.totals.speech_pending }} / 処理中 {{ cap.totals.speech_running }} / 保留・失敗 {{ cap.totals.speech_failed }}</dd></div>
+    {% set ext_models = sys.models|selectattr("purpose", "equalto", "extended_ass")|list %}
+    {% set ext_ready = ext_models|selectattr("state", "equalto", "ready")|list|length %}
+    <div><dt>拡張ASSモデル / キュー</dt><dd class="num">ONNXモデル {{ ext_ready }} / {{ ext_models|length }} 取得済み · 待機 {{ cap.totals.extended_ass_pending }} / 処理中 {{ cap.totals.extended_ass_running }} / 保留・失敗 {{ cap.totals.extended_ass_failed }}</dd></div>
     <div><dt>トレイ・自動起動登録</dt><dd>{% if diag.components.tray and diag.components.tray.autostart and diag.components.tray.autostart.registered %}登録済み（対象{{ "一致" if diag.components.tray.target_match else "不一致" }}）{% else %}未登録（CLI単独稼働は正常）{% endif %}</dd></div>
     <div><dt>対象 / インスタンスID</dt><dd class="num">{{ "専用試験対象" if sys.dedicated else "通常運用" }} · {{ sys.instance_id }}</dd></div>
   </dl>

@@ -287,13 +287,13 @@ def test_extended_ass_http_contract_validation_and_conflicts(tmp_path, monkeypat
         _, gen2, _ = _seed_segment(engine, recording, session_id="a" * 32, segment_id="c" * 32, segment_no=2, srt_text=SAMPLE_SRT, broadcast_id=bid)
         assert client.post(f"/api/v1/segments/{'c' * 32}/extended-ass", json={"speech_generation": gen2, "cue_ids": [1]}, headers=headers).status_code == 409
 
-        # 段階2既定ワーカー：完了を偽らず blocked へ遷移
+        # 段階3接続済み：必須モデル未取得時は完了を偽らず blocked へ遷移
         res = service.subtitles._run_extended_ass_for_segment("b" * 32)
         assert res["extended_ass_state"] == "blocked"
         with engine.connect() as conn:
             row = conn.execute(segments.select().where(segments.c.id == "b" * 32)).first()
             assert row.extended_ass_state == "blocked"
-            assert "段階3" in (row.extended_ass_error or "")
+            assert "未取得" in (row.extended_ass_error or "")
             snap = json.loads(row.extended_ass_attempt_snapshot_json)
             assert snap["cue_ids"] == [1, 3, 5]
             assert snap["speech_generation"] == gen

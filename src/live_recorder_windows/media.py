@@ -845,8 +845,8 @@ def media_filename(
     tail = f"_{segment_label(segment_no)}"
     limit = 70
     if folder is not None:
-        # 最長の字幕名（_comment.srt）と衝突回避の接尾辞が MAX_PATH の手前に収まる長さ。
-        room = 240 - len(str(folder)) - 1 - len(prefix) - len(tail) - len("_comment.srt")
+        # 最長の字幕名（_extended.ass）と衝突回避の接尾辞が MAX_PATH の手前に収まる長さ。
+        room = 240 - len(str(folder)) - 1 - len(prefix) - len(tail) - len("_extended.ass")
         if room < 8:
             raise ValueError("保存先のパスが長すぎてファイル名を作れません")
         limit = min(70, room)

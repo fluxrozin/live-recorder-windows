@@ -935,10 +935,10 @@ def run_capture(
 
 
 def _output_occupied(folder: Path, filename: str) -> bool:
-    """動画名に加え、同じ語幹の字幕3種が既にあるときも衝突とみなす。"""
+    """動画名に加え、同じ語幹の字幕4種が既にあるときも衝突とみなす。"""
     stem = filename.rsplit(".", 1)[0]
     return any((folder / name).exists() for name in (
-        filename, f"{stem}_comment.srt", f"{stem}_speech.srt", f"{stem}.ass",
+        filename, f"{stem}_comment.srt", f"{stem}_speech.srt", f"{stem}.ass", f"{stem}_extended.ass",
     ))
 
 

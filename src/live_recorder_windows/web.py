@@ -85,6 +85,7 @@ NAV = [
 SRT_STATES = ("pending", "running", "held", "valid", "none", "failed")
 ASS_STATES = ("pending", "running", "blocked", "failed", "completed", "partial", "empty")
 SPEECH_STATES = ("pending", "running", "blocked", "failed", "completed", "empty")
+EXTENDED_ASS_STATES = ("none", "pending", "running", "completed", "partial", "failed", "blocked")
 REC_LABEL = {"valid": "保存済み", "held": "保留", "active": "録画中"}
 SRT_LABEL = {
     "valid": "完了", "none": "対象なし", "held": "保留", "pending": "待機中",
@@ -656,14 +657,20 @@ class Web:
         with self.service.engine.connect() as connection:
             assets = connection.execute(sa.select(
                 broadcasts.c.platform, broadcasts.c.account, segments.c.path, segments.c.size_bytes,
-                segments.c.srt_path, segments.c.speech_path, segments.c.ass_path,
+                segments.c.srt_path, segments.c.speech_path, segments.c.ass_path, segments.c.extended_ass_path,
             ).select_from(segments.join(sessions).join(broadcasts)).where(segments.c.state == "valid")).all()
         totals: dict[tuple[str, str], int] = {}
         seen = set()
         unknown = 0
         for row in assets:
             key = (row.platform, row.account)
-            for raw_path, recorded_size in ((row.path, row.size_bytes), (row.srt_path, None), (row.speech_path, None), (row.ass_path, None)):
+            for raw_path, recorded_size in (
+                (row.path, row.size_bytes),
+                (row.srt_path, None),
+                (row.speech_path, None),
+                (row.ass_path, None),
+                (row.extended_ass_path, None),
+            ):
                 if not raw_path:
                     continue
                 normalized = os.path.normcase(os.path.normpath(raw_path))
@@ -1111,11 +1118,12 @@ class Web:
         state = params.get("state") or ""
         srt_state = params.get("srt") or ""
         ass_state = params.get("ass") or ""
+        extended_ass_state = params.get("extended_ass") or ""
         account = params.get("account") or ""
         session_id = params.get("session_id") or ""
         if platform not in ("", *self._filter_platforms()) or state not in ("", *SPEECH_STATES):
             raise Rejected(422, "絞り込み条件が不正です")
-        if srt_state not in ("", *SRT_STATES) or ass_state not in ("", *ASS_STATES):
+        if srt_state not in ("", *SRT_STATES) or ass_state not in ("", *ASS_STATES) or extended_ass_state not in ("", *EXTENDED_ASS_STATES):
             raise Rejected(422, "絞り込み条件が不正です")
         if session_id and not SESSION_ID.fullmatch(session_id):
             raise Rejected(422, "セッションIDが不正です")
@@ -1130,13 +1138,14 @@ class Web:
                 page=page, size=size, platform=query_platform or None, state=state or None,
                 session_id=session_id or None, account=account_id or None,
                 srt_state=srt_state or None, ass_state=ass_state or None,
+                extended_ass_state=extended_ass_state or None,
             )
         collecting, collect_total = self.service.subtitles.list_bare_sessions(collecting=True, page=collect_page, size=size)
         bare, bare_total = self.service.subtitles.list_bare_sessions(collecting=False, page=bare_page, size=size)
         return {
             "rows": rows, "total": total, "summary": summary, "page": page, "size": size,
             "pages": max(1, math.ceil(total / size)), "platform": platform, "state": state,
-            "srt_state": srt_state, "ass_state": ass_state,
+            "srt_state": srt_state, "ass_state": ass_state, "extended_ass_state": extended_ass_state,
             "account": account, "session_id": session_id,
             "broadcasters": self.broadcaster_choices(account),
             "collecting": collecting, "collect_total": collect_total, "collect_page": collect_page,

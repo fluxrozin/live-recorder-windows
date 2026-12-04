@@ -45,6 +45,7 @@ FILE_COLUMNS = (
     ("srt_path", "srt_volume_id", "srt_file_id"),
     ("speech_path", "speech_volume_id", "speech_file_id"),
     ("ass_path", "ass_volume_id", "ass_file_id"),
+    ("extended_ass_path", "extended_ass_volume_id", "extended_ass_file_id"),
 )
 LAST_GOOD_COLUMNS = ("speech_last_good_path", "ass_last_good_path")
 _BUSY = {"pending", "running", "publishing"}

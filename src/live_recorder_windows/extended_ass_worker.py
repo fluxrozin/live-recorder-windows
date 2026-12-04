@@ -1,0 +1,323 @@
+"""拡張ASS 案Aの隔離子プロセス入口（完全オフライン・段階ロード・VRAM解放・終了コード0/1/3）。"""
+
+from __future__ import annotations
+
+import gc
+import hashlib
+import json
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+
+from .extended_ass_audio import (
+    PYANNOTE_STEP_SAMPLES,
+    PYANNOTE_WINDOW_SAMPLES,
+    SAMPLE_RATE,
+    SWITCH_MIN_CUE_MS,
+    attribute_standard_cues,
+    classify_embedding,
+    compute_kaldi_fbank,
+    filter_reasr_utterance,
+    find_unrecognized_candidates,
+    l2_normalize,
+    normalize_for_reasr,
+    powerset_to_speech_and_overlap,
+    read_wav_slice_float32,
+    wav_duration_ms,
+)
+
+
+def verify_file_sha256(path: Path, expected_sha256: str) -> bool:
+    digest = hashlib.sha256()
+    with path.open("rb") as fp:
+        for chunk in iter(lambda: fp.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest().lower() == expected_sha256.lower()
+
+
+def _run_pyannote_timeline(wav_path: Path, model_file: Path, duration_ms: int) -> tuple[np.ndarray, np.ndarray, float]:
+    """CPU上の pyannote-seg-3 で全編の (speech_prob, overlap_prob, frame_ms) を算出する。"""
+    import onnxruntime as ort
+
+    sess = ort.InferenceSession(str(model_file), providers=["CPUExecutionProvider"])
+    try:
+        input_name = sess.get_inputs()[0].name
+        # 10秒窓・5秒ステップで全編をスライス推論してフレーム単位で平均統合する
+        probe = np.zeros((1, 1, PYANNOTE_WINDOW_SAMPLES), dtype=np.float32)
+        frames_per_window = int(sess.run(None, {input_name: probe})[0].shape[1])
+        frame_ms = 10_000.0 / frames_per_window
+        total_frames = max(frames_per_window, int(round(duration_ms / frame_ms)) + 2)
+        sp_sum = np.zeros(total_frames, dtype=np.float64)
+        ov_sum = np.zeros(total_frames, dtype=np.float64)
+        counts = np.zeros(total_frames, dtype=np.float64)
+
+        step_ms = int(round(PYANNOTE_STEP_SAMPLES * 1000 / SAMPLE_RATE))
+        win_ms = int(round(PYANNOTE_WINDOW_SAMPLES * 1000 / SAMPLE_RATE))
+        pos_ms = 0
+        while pos_ms < max(duration_ms, 1):
+            wav = read_wav_slice_float32(wav_path, pos_ms, pos_ms + win_ms)
+            if wav.size < PYANNOTE_WINDOW_SAMPLES:
+                wav = np.pad(wav, (0, PYANNOTE_WINDOW_SAMPLES - wav.size))
+            logits = sess.run(None, {input_name: wav[None, None, :]})[0][0]
+            sp, ov = powerset_to_speech_and_overlap(logits)
+            start_f = int(round(pos_ms / frame_ms))
+            end_f = min(total_frames, start_f + frames_per_window)
+            n = end_f - start_f
+            if n > 0:
+                sp_sum[start_f:end_f] += sp[:n]
+                ov_sum[start_f:end_f] += ov[:n]
+                counts[start_f:end_f] += 1.0
+            if pos_ms + win_ms >= duration_ms:
+                break
+            pos_ms += step_ms
+        valid = counts > 0
+        speech_prob = np.zeros(total_frames, dtype=np.float32)
+        overlap_prob = np.zeros(total_frames, dtype=np.float32)
+        speech_prob[valid] = (sp_sum[valid] / counts[valid]).astype(np.float32)
+        overlap_prob[valid] = (ov_sum[valid] / counts[valid]).astype(np.float32)
+        return speech_prob, overlap_prob, frame_ms
+    finally:
+        del sess
+        gc.collect()
+
+
+def _extract_embeddings(
+    wav_path: Path, model_file: Path, spans: list[tuple[int, int, int]],
+) -> dict[int, np.ndarray]:
+    """CPU上の WeSpeaker ResNet34-LM で指定区間群の L2 正規化256次元埋め込みを抽出する。"""
+    import onnxruntime as ort
+
+    sess = ort.InferenceSession(str(model_file), providers=["CPUExecutionProvider"])
+    try:
+        input_name = sess.get_inputs()[0].name
+        out: dict[int, np.ndarray] = {}
+        for key, start_ms, end_ms in spans:
+            wav = read_wav_slice_float32(wav_path, start_ms, end_ms)
+            if wav.size < 400:
+                continue
+            feats = compute_kaldi_fbank(wav)[None, :, :]
+            emb = sess.run(None, {input_name: feats})[0][0]
+            out[key] = l2_normalize(emb)
+        return out
+    finally:
+        del sess
+        gc.collect()
+
+
+def _run_local_reasr(
+    wav_path: Path,
+    candidates: list[dict],
+    whisper_dir: str,
+    language: str,
+    device: str,
+    compute_type: str,
+    standard_cues: list[dict],
+) -> list[dict]:
+    """未認識候補区間のみ faster-whisper で局所再ASRし、厳格フィルタ通過発話を返す。"""
+    if not candidates:
+        return []
+    if device == "cuda":
+        from .speech_worker import _register_cuda_dlls
+
+        _register_cuda_dlls()
+    from faster_whisper import WhisperModel
+
+    model = WhisperModel(whisper_dir, device=device, compute_type=compute_type, local_files_only=True)
+    recovered: list[dict] = []
+    try:
+        for cand in candidates:
+            pad_s = int(cand["pad_start_ms"])
+            pad_e = int(cand["pad_end_ms"])
+            raw_wav = read_wav_slice_float32(wav_path, pad_s, pad_e)
+            if raw_wav.size < 400:
+                continue
+            norm_wav, _gain = normalize_for_reasr(raw_wav)
+            segs_iter, _info = model.transcribe(
+                norm_wav,
+                language=language,
+                beam_size=5,
+                temperature=0.0,
+                condition_on_previous_text=False,
+                vad_filter=False,
+            )
+            for seg in segs_iter:
+                text = (seg.text or "").strip()
+                abs_start = max(pad_s, min(pad_e, pad_s + round(float(seg.start) * 1000)))
+                abs_end = max(abs_start, min(pad_e, pad_s + round(float(seg.end) * 1000)))
+                if filter_reasr_utterance(
+                    text=text,
+                    start_ms=abs_start,
+                    end_ms=abs_end,
+                    no_speech_prob=float(getattr(seg, "no_speech_prob", 1.0) or 0.0),
+                    avg_logprob=float(getattr(seg, "avg_logprob", -9.0) or 0.0),
+                    compression_ratio=float(getattr(seg, "compression_ratio", 9.0) or 0.0),
+                    standard_cues=standard_cues,
+                ):
+                    recovered.append({"start_ms": abs_start, "end_ms": abs_end, "text": text})
+    finally:
+        del model
+        gc.collect()
+    return recovered
+
+
+def run_worker_pipeline(
+    wav_path: Path,
+    request: dict,
+    *,
+    pyannote_fn=_run_pyannote_timeline,
+    embed_fn=_extract_embeddings,
+    reasr_fn=_run_local_reasr,
+) -> dict:
+    """案Aパイプラインの段階実行（テスト時は3関数をモック注入可能）。"""
+    cues = list(request["standard_cues"])
+    sample_ids = [int(x) for x in request["sample_ids"]]
+    duration_ms = int(request.get("duration_ms") or wav_duration_ms(wav_path))
+    pyannote_file = Path(request["pyannote_model_file"])
+    wespeaker_file = Path(request["wespeaker_model_file"])
+
+    # Stage 1: CPU pyannote-seg-3
+    speech_prob, overlap_prob, frame_ms = pyannote_fn(wav_path, pyannote_file, duration_ms)
+
+    overlap_ratios: dict[int, float] = {}
+    for cue in cues:
+        cid = int(cue["index"])
+        sf = max(0, min(len(overlap_prob) - 1, int(cue["start_ms"] / frame_ms)))
+        ef = max(sf + 1, min(len(overlap_prob), int(cue["end_ms"] / frame_ms) + 1))
+        overlap_ratios[cid] = float(np.mean(overlap_prob[sf:ef] >= 0.5)) if ef > sf else 0.0
+
+    # Stage 2: CPU WeSpeaker ResNet34-LM（標準cue＋>=4s前後半サブウィンドウ）
+    spans = [(int(c["index"]), int(c["start_ms"]), int(c["end_ms"])) for c in cues]
+    half_spans: list[tuple[int, int, int]] = []
+    half_map: dict[int, tuple[int, int]] = {}
+    next_key = -1
+    for cue in cues:
+        cid = int(cue["index"])
+        s_ms, e_ms = int(cue["start_ms"]), int(cue["end_ms"])
+        if e_ms - s_ms >= SWITCH_MIN_CUE_MS:
+            mid = (s_ms + e_ms) // 2
+            k1, k2 = next_key, next_key - 1
+            next_key -= 2
+            half_spans.append((k1, s_ms, mid))
+            half_spans.append((k2, mid, e_ms))
+            half_map[cid] = (k1, k2)
+    all_embs = embed_fn(wav_path, wespeaker_file, spans + half_spans)
+    cue_embs = {k: v for k, v in all_embs.items() if k >= 1}
+    sub_embs = {
+        cid: (all_embs[k1], all_embs[k2])
+        for cid, (k1, k2) in half_map.items()
+        if k1 in all_embs and k2 in all_embs
+    }
+
+    attr_result = attribute_standard_cues(
+        cues=cues,
+        sample_ids=sample_ids,
+        embeddings=cue_embs,
+        overlap_ratios=overlap_ratios,
+        subwindow_embeddings=sub_embs,
+    )
+
+    # Stage 3: 未認識 >=600ms 候補の局所再ASR
+    candidates = find_unrecognized_candidates(
+        speech_prob=speech_prob,
+        frame_ms=frame_ms,
+        standard_cues=cues,
+        duration_ms=duration_ms,
+    )
+    reasr_error: str | None = None
+    recovered_raw: list[dict] = []
+    try:
+        recovered_raw = reasr_fn(
+            wav_path,
+            candidates,
+            str(request["whisper_model_dir"]),
+            str(request["language"]),
+            str(request["device"]),
+            str(request["compute_type"]),
+            cues,
+        )
+    except Exception as exc:
+        reasr_error = str(exc)[:200]
+
+    # Stage 4: 再ASR通過発話の WeSpeaker 話者照合
+    recovered_events: list[dict] = []
+    if recovered_raw:
+        rec_spans = [(i + 1, int(u["start_ms"]), int(u["end_ms"])) for i, u in enumerate(recovered_raw)]
+        rec_embs = embed_fn(wav_path, wespeaker_file, rec_spans)
+        for i, utt in enumerate(recovered_raw):
+            vec = rec_embs.get(i + 1)
+            if vec is None:
+                role, sid = "unknown", None
+            else:
+                role, sid = classify_embedding(vec, attr_result["ref_target"], attr_result["other_centroids"])
+                if attr_result["suppress_target"] and role == "target_candidate":
+                    role, sid = "unknown", None
+            recovered_events.append({
+                "start_ms": int(utt["start_ms"]),
+                "end_ms": int(utt["end_ms"]),
+                "text": str(utt["text"]),
+                "speaker_role": role,
+                "speaker_id": sid,
+                "speaker_quality": "normal" if role != "unknown" else "uncertain",
+                "asr_quality": "normal",
+                "overlap": False,
+                "ambiguous_conflict": False,
+            })
+
+    return {
+        "standard_events": attr_result["attributed"],
+        "recovered_events": recovered_events,
+        "sample_quality_issues": attr_result["sample_issues"],
+        "reasr_candidate_count": len(candidates),
+        "reasr_error": reasr_error,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    args = sys.argv[1:] if argv is None else argv
+    if len(args) != 3:
+        sys.stderr.write("usage: extended_ass_worker <wav> <request_json> <result_json>\n")
+        return 2
+    wav_path, req_path, out_path = Path(args[0]), Path(args[1]), Path(args[2])
+    request = json.loads(req_path.read_text(encoding="utf-8"))
+
+    # 完全オフライン・トークン非継承（要求§7.9・拡張ASS安全契約）
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["HF_HOME"] = str(Path(request["whisper_model_dir"]).parent / ".hf-home")
+    for token_var in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "LIVE_RECORDER_HF_TOKEN"):
+        os.environ.pop(token_var, None)
+
+    try:
+        import onnxruntime  # noqa: F401
+    except Exception as exc:
+        sys.stderr.write(f"BLOCKED: onnxruntime unavailable: {exc}\n")
+        return 3
+
+    for key, sha_key in (
+        ("pyannote_model_file", "pyannote_sha256"),
+        ("wespeaker_model_file", "wespeaker_sha256"),
+    ):
+        model_file = Path(request[key])
+        if not model_file.is_file():
+            sys.stderr.write(f"BLOCKED: model file missing: {model_file.name}\n")
+            return 3
+        expected = request.get(sha_key)
+        if expected and not verify_file_sha256(model_file, str(expected)):
+            sys.stderr.write(f"BLOCKED: model SHA-256 mismatch: {model_file.name}\n")
+            return 3
+
+    try:
+        result = run_worker_pipeline(wav_path, request)
+    except Exception as exc:
+        sys.stderr.write(f"FAILED: extended ASS worker error: {exc}\n")
+        return 1
+
+    out_path.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

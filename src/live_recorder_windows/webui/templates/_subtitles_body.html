@@ -1,5 +1,5 @@
 {% import "_ui.html" as ui %}
-{% set params = {"platform": platform, "state": state, "srt": srt_state, "ass": ass_state, "account": account, "session_id": session_id, "page_size": size, "collect_page": collect_page, "bare_page": bare_page} %}
+{% set params = {"platform": platform, "state": state, "srt": srt_state, "ass": ass_state, "extended_ass": extended_ass_state, "account": account, "session_id": session_id, "page_size": size, "collect_page": collect_page, "bare_page": bare_page} %}
 <div class="measures" aria-label="音声字幕の集計" data-speech-failed="{{ summary.failed }}">
   <div class="measure"><span class="measure-label">待機・処理中</span><span class="measure-value num">{{ (summary.pending + summary.running)|num }} 件</span></div>
   <div class="measure"><span class="measure-label">完了</span><span class="measure-value num">{{ summary.completed|num }} 件</span></div>
@@ -9,7 +9,7 @@
 <section class="panel panel-grouped" aria-labelledby="sub-table-title">
   <div class="panel-head"><h2 id="sub-table-title">録画区間ごとの字幕</h2><span class="muted">全 {{ total|num }} 区間</span></div>
   {% if rows %}
-  <ul class="rich-rows" role="list" aria-label="保存済み録画区間のコメントSRT、音声SRT、統合ASS">
+  <ul class="rich-rows" role="list" aria-label="保存済み録画区間のコメントSRT、音声SRT、統合ASS、拡張ASS">
     {% for r in rows %}
     <li class="seg-row">
       {% set name = r|who(true) %}
@@ -46,6 +46,16 @@
           {% if r.ass_needs_regen %}<span class="sub">再生成推奨</span>{% endif %}
           {% if r.ass_omitted_comments %}<span class="sub">省略 {{ r.ass_omitted_comments }} 件</span>{% endif %}
         </div>
+        <div><span class="sub">拡張ASS</span>
+          {% set ext_st = r.extended_ass_state or "none" %}
+          {% if ext_st == "completed" %}{{ ui.badge("live", "完了") }}
+          {% elif ext_st == "running" %}{{ ui.badge("cmt", "処理中", True) }}
+          {% elif ext_st == "pending" %}{{ ui.badge("idle", "待機中") }}
+          {% elif ext_st == "partial" or ext_st == "blocked" %}{{ ui.badge("warn", ext_st|ext_ass) }}
+          {% elif ext_st == "failed" %}{{ ui.badge("error", "失敗") }}
+          {% else %}{{ ui.badge("idle", "未生成") }}{% endif %}
+          {% if r.extended_ass_path %}<span class="sub">{% if r.extended_ass_needs_regen %}再生成必要{% elif r.extended_ass_published_kind == "partial" %}公開済み部分版{% else %}公開済み完全版{% endif %}</span>{% endif %}
+        </div>
       </div>
       <div class="seg-actions">
         <button type="button" class="btn btn-sm" data-regen-speech="{{ r.id }}" aria-label="音声SRT再生成（{{ name }} 区間{{ r.segment_no }}）"{{ ' disabled' if not r.session_ended_at or r.speech_state in ('pending', 'running') }}>音声SRT再生成</button>
@@ -57,7 +67,7 @@
   {{ ui.pager("/subtitles", params, page, pages, total, label="区間一覧の") }}
   {% elif page > pages %}
   <div class="empty"><h2>このページには録画区間がありません</h2><p><a href="/subtitles?{{ qs(params, page=pages) }}">最後のページを表示</a></p></div>
-  {% elif platform or state or srt_state or ass_state or account or session_id %}
+  {% elif platform or state or srt_state or ass_state or extended_ass_state or account or session_id %}
   <div class="empty"><h2>条件に一致する録画区間はありません</h2><p><a href="/subtitles">条件を解除</a></p></div>
   {% else %}
   <div class="empty"><h2>対象の録画区間はありません</h2><p><a href="/recordings">録画履歴で取得状況を確認</a></p></div>

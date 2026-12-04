@@ -53,12 +53,14 @@
       {% endfor %}
       {% if name == "音声字幕" %}
       <div class="group-head cred-head"><h3>モデル管理（明示取得のみ）</h3></div>
-      <p class="sub panel-body">音声認識モデルは起動・推論・診断時に自動取得しません。許可済みの配布元から明示操作でのみ取得します。</p>
+      <p class="sub panel-body">音声認識モデルおよび拡張ASS用ONNXモデルは起動・推論・診断時に自動取得しません。許可済みの配布元から明示操作でのみ取得します（拡張ASS用2モデルは非gatedのためトークン不要で取得可能）。</p>
       <div data-region="models" data-src="/api/v1/models" data-on="settings speech system">
-      {% for m in models %}
+      {% for purpose_key, purpose_label in [("speech", "音声認識モデル"), ("extended_ass", "拡張ASSモデル（話者推定・未認識発話検出）")] %}
+      <div class="sub panel-body"><strong>{{ purpose_label }}</strong></div>
+      {% for m in models if m.purpose == purpose_key %}
       <div class="setting-row" data-model-row="{{ m.name }}">
         <div>
-          <div class="setting-name">{{ m.label }} {% if m.in_use %}{{ ui.badge("cmt", "使用中設定") }}{% endif %}</div>
+          <div class="setting-name">{{ m.label }} {% if m.purpose == "speech" and m.in_use %}{{ ui.badge("cmt", "使用中設定") }}{% elif m.purpose == "extended_ass" %}{{ ui.badge("idle", "拡張ASS必須") }}{% endif %}</div>
           <div class="sub" data-model-meta>{{ m.repo_id }}{% if m.revision %} · rev {{ m.revision }}{% endif %}</div>
           <div class="field-error" data-model-error{{ ' hidden' if not m.error }}>{{ m.error or '' }}</div>
         </div>
@@ -72,6 +74,7 @@
           <button type="button" class="btn btn-sm" data-model-download="{{ m.name }}"{{ ' disabled' if m.state in ('ready', 'downloading') }}>{{ "再試行" if m.state == "failed" else "モデルを取得" }}</button>
         </div>
       </div>
+      {% endfor %}
       {% endfor %}
       </div>
       {% endif %}

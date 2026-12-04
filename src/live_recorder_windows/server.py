@@ -26,7 +26,7 @@ from .maintenance import (
 )
 from .media import MediaTools
 from .migration import StorageMigrator, recover_migration
-from .models import ModelManager
+from .models import ALLOWED_MODELS, ModelManager
 from .monitor import MonitorScheduler, make_probe_fn
 from .recorder import Events, Recorder, Rejected
 from .recovery import save_last_good
@@ -142,7 +142,11 @@ class Service:
         self.subtitles = SubtitlePipeline(
             engine, settings, self.models, self.events, archive_control=target.control, work_dir=self.state_dir,
         )
-        self.models.on_ready = lambda _name: self.subtitles.release_environment_blocked()
+        self.models.on_ready = lambda name: (
+            self.subtitles.release_environment_blocked()
+            if ALLOWED_MODELS.get(name, {}).get("purpose") == "speech"
+            else None
+        )
         self.config_generation = hashlib.sha256(target.config.read_bytes()).hexdigest()
         self._tiktok_http = None
         if self.allow_external and probe_fn is None:

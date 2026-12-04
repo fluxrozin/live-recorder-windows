@@ -14,7 +14,7 @@ from .files import checked_local_path, file_identity, publish_new, remove_owned,
 
 logger = logging.getLogger("live_recorder_windows")
 PREFIX = "subtitle_replace:"
-SUFFIXES = {"srt": "_comment.srt", "speech": "_speech.srt", "ass": ".ass"}
+SUFFIXES = {"srt": "_comment.srt", "speech": "_speech.srt", "ass": ".ass", "extended_ass": "_extended.ass"}
 
 
 def reserve_subtitle_replacement(engine, segment_id, kind, target, temporary, old_id, new_id) -> Path:

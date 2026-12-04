@@ -839,18 +839,18 @@ class Recorder:
                 sa.func.coalesce(sa.func.sum(segments.c.size_bytes), 0), sa.func.count(segments.c.srt_path),
             ).where(segments.c.state == "valid")).one()
             sub_paths = connection.execute(
-                sa.select(segments.c.srt_path, segments.c.speech_path, segments.c.ass_path).where(segments.c.state == "valid")
+                sa.select(
+                    segments.c.srt_path, segments.c.speech_path, segments.c.ass_path, segments.c.extended_ass_path,
+                ).where(segments.c.state == "valid")
             ).all()
             finished = connection.scalar(sa.select(sa.func.count()).select_from(sessions).where(sessions.c.ended_at.is_not(None)))
             pending_srt = connection.scalar(sa.select(sa.func.count()).select_from(segments).where(segments.c.srt_state == "held"))
             speech_counts = dict(connection.execute(
                 sa.select(segments.c.speech_state, sa.func.count()).where(segments.c.state == "valid").group_by(segments.c.speech_state)
             ).all())
-            extended_ass_running = connection.scalar(
-                sa.select(sa.func.count()).select_from(segments).where(
-                    segments.c.state == "valid", segments.c.extended_ass_state == "running",
-                )
-            ) or 0
+            ext_counts = dict(connection.execute(
+                sa.select(segments.c.extended_ass_state, sa.func.count()).where(segments.c.state == "valid").group_by(segments.c.extended_ass_state)
+            ).all())
         for row in sub_paths:
             for path in row:
                 if path:
@@ -869,7 +869,9 @@ class Recorder:
             "speech_pending": speech_counts.get("pending", 0),
             "speech_running": speech_counts.get("running", 0),
             "speech_failed": speech_counts.get("failed", 0) + speech_counts.get("blocked", 0),
-            "extended_ass_running": extended_ass_running,
+            "extended_ass_pending": ext_counts.get("pending", 0),
+            "extended_ass_running": ext_counts.get("running", 0),
+            "extended_ass_failed": ext_counts.get("failed", 0) + ext_counts.get("blocked", 0),
         }
 
 
