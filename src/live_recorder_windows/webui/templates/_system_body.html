@@ -17,7 +17,7 @@
     {% set ext_models = sys.models|selectattr("purpose", "equalto", "extended_ass")|list %}
     {% set ext_ready = ext_models|selectattr("state", "equalto", "ready")|list|length %}
     <div><dt>拡張ASSモデル / キュー</dt><dd class="num">ONNXモデル {{ ext_ready }} / {{ ext_models|length }} 取得済み · 待機 {{ cap.totals.extended_ass_pending }} / 処理中 {{ cap.totals.extended_ass_running }} / 保留・失敗 {{ cap.totals.extended_ass_failed }}</dd></div>
-    <div><dt>トレイ・自動起動登録</dt><dd>{% if diag.components.tray and diag.components.tray.autostart and diag.components.tray.autostart.registered %}登録済み（対象{{ "一致" if diag.components.tray.target_match else "不一致" }}）{% else %}未登録（CLI単独稼働は正常）{% endif %}</dd></div>
+    <div><dt>トレイ・自動起動登録</dt><dd>{% if diag.components.tray and diag.components.tray.autostart and diag.components.tray.autostart.registered %}{% if diag.components.tray.target_match %}登録済み{% else %}登録済み（このアプリとは別の起動先）{% endif %}{% else %}未登録（CLI単独稼働は正常）{% endif %}</dd></div>
     <div><dt>対象 / インスタンスID</dt><dd class="num">{{ "専用試験対象" if sys.dedicated else "通常運用" }} · {{ sys.instance_id }}</dd></div>
   </dl>
 </section>
@@ -26,7 +26,7 @@
   <dl class="kv">
     {% for key, m in sys.monitor.items() %}
     <div>
-      <dt class="mon-name">{% if m.external_enabled %}{{ ui.badge("live", "外部接続", name="外部接続：有効") }}{% else %}{{ ui.badge("warn", "外部接続", name="外部接続：保留中") }}{% endif %}<span class="mon-id"><span class="mon-service">{{ key|svc }}</span><span class="sub">持続 {{ "%g"|format(m.configured_rate) }} 回/分 · バースト {{ "%g"|format(m.min_gap_seconds) }} 秒 · 同一配信者 {{ m.per_streamer_interval_seconds }} 秒</span></span></dt>
+      <dt class="mon-name">{% if m.external_enabled %}{{ ui.badge("live", "外部接続", name="外部接続：有効") }}{% else %}{{ ui.badge("warn", "外部接続", name="外部接続：保留中", title="外部への確認を保留しています") }}{% endif %}<span class="mon-id"><span class="mon-service">{{ key|svc }}</span><span class="sub">持続 {{ "%g"|format(m.configured_rate) }} 回/分 · バースト {{ "%g"|format(m.min_gap_seconds) }} 秒 · 同一配信者 {{ m.per_streamer_interval_seconds }} 秒</span></span></dt>
       <dd><div class="num">送信 {{ m.sent_count }} · 内部見送り {{ m.skipped_internal }}</div><div>最終巡回成功 {{ m.last_cycle_at|dt("%Y/%m/%d %H:%M:%S") }}{% if m.cycle_error %} · {{ ui.badge("warn", "監視巡回に失敗・再試行中") }}{% endif %}</div></dd>
     </div>
     {% endfor %}

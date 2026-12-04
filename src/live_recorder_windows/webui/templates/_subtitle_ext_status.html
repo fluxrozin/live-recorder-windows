@@ -4,7 +4,7 @@
 <div class="ext-ass-status-box" aria-label="拡張ASSの公開済み版と最新試行">
   <p class="sub">
     <strong>公開済み拡張ASS：</strong>{% if pub.exists %}{% if pub.kind == "partial" %}部分版{% else %}完全版{% endif %}（{{ pub.published_at|dt }}）{% if pub.needs_regen %} · <strong>再生成必要</strong>{% endif %}{% if pub.snapshot and pub.snapshot.cue_ids %} · サンプル {% for cid in pub.snapshot.cue_ids %}{% if not loop.first %}, {% endif %}cue#{{ cid }}{% endfor %}{% endif %}{% else %}なし{% endif %}
-    {% if not ext.can_generate and ext.cannot_generate_reason %} · {{ ext.cannot_generate_reason }}{% endif %}
+    {# 生成できない理由は「拡張ASSを生成」ボタンの横に出すため、ここでは繰り返さない。 #}
   </p>
   {% if att.state != "none" or att.error %}
   <p class="sub">

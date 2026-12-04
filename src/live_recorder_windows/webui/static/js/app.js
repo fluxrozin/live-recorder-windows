@@ -352,7 +352,10 @@
   }
   document.addEventListener("close", (event) => {
     const opener = dialogOpeners.get(event.target);
-    if (opener?.isConnected && !opener.disabled) opener.focus({ preventScroll: true });
+    // 閉じたメニューの中の項目から開いたときは、メニューのボタンへ戻す。
+    const menu = opener?.closest?.("details.menu:not([open])");
+    const target = menu ? $("summary", menu) : opener;
+    if (target?.isConnected && !target.disabled) target.focus({ preventScroll: true });
     schedule(0);
   }, true);
   document.addEventListener("pointerdown", (event) => {
@@ -2344,6 +2347,24 @@
       return;
     }
     if (event.target.id === "se-mon") { $("#se-rec").disabled = !event.target.checked; }
+  });
+
+  // 行末のメニュー（details.menu）：外側のクリック・項目の選択・Escapeで閉じる。
+  document.addEventListener("click", (event) => {
+    for (const menu of $$("details.menu[open]")) {
+      if (!menu.contains(event.target) || event.target.closest(".menu-body button")) menu.open = false;
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    const menu = event.target.closest?.("details.menu[open]");
+    if (menu) { menu.open = false; $("summary", menu).focus(); }
+  });
+
+  // フィルターの選択肢は変えた時点で反映する（文字入力と日付は「絞り込む」かEnterで確定）。
+  document.addEventListener("change", (event) => {
+    const select = event.target.closest("form.filters select");
+    if (select && !select.closest(".filter-more")) select.form.requestSubmit();
   });
 
   const addStreamerForm = $("#streamer-add-form");

@@ -84,6 +84,25 @@ def test_streamer_url_for_other_service_names_the_right_service():
     assert "サービスを「ツイキャス」" in twitcasting_url.value.message
 
 
+def test_streamer_list_relative_time_and_probe_reason_labels():
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    from live_recorder_windows.web import Web
+
+    now = datetime(2026, 12, 5, 12, 0, 0, tzinfo=UTC)
+    stub = SimpleNamespace(dt=lambda value, fmt: value.strftime(fmt))
+    assert Web.ago(stub, None) == "未確認"
+    assert Web.ago(stub, (now - timedelta(seconds=20)).isoformat(), now) == "20秒前"
+    assert Web.ago(stub, now - timedelta(minutes=5), now) == "5分前"
+    assert Web.ago(stub, now - timedelta(hours=3), now) == "3時間前"
+    assert Web.ago(stub, now - timedelta(days=2), now) == ""
+    assert Web.probe_reason("rate_limited_429") == "アクセスが制限されています（429）"
+    assert Web.probe_reason("http_502") == "HTTP 502 エラー"
+    assert Web.probe_reason("missing_live_room") == "応答を確認できませんでした"
+    assert Web.probe_reason("接続がタイムアウトしました") == "接続がタイムアウトしました"
+
+
 def test_twitcasting_colon_usernames_and_encoded_urls(tmp_path):
     valid_cases = [
         ("https://twitcasting.tv/c:sample_01", "c:sample_01"),

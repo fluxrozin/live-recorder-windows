@@ -5,8 +5,8 @@
   <h1>配信者一覧</h1>
   <div class="actions">
     <div class="order-mode" role="group" aria-label="表示順の切替" data-config-rev="{{ config_revision }}">
-      <button type="button" class="btn btn-sm{{ ' btn-primary' if order_mode == 'default' }}" data-order-mode="default" aria-pressed="{{ 'true' if order_mode == 'default' else 'false' }}">既定順</button>
-      <button type="button" class="btn btn-sm{{ ' btn-primary' if order_mode == 'custom' }}" data-order-mode="custom" aria-pressed="{{ 'true' if order_mode == 'custom' else 'false' }}">カスタム順</button>
+      <button type="button" class="btn btn-sm" data-order-mode="default" aria-pressed="{{ 'true' if order_mode == 'default' else 'false' }}">既定順</button>
+      <button type="button" class="btn btn-sm" data-order-mode="custom" aria-pressed="{{ 'true' if order_mode == 'custom' else 'false' }}">カスタム順</button>
     </div>
     <button type="button" class="btn btn-primary" data-open="streamer-add-dialog">配信者を追加</button>
   </div>

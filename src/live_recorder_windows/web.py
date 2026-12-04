@@ -254,7 +254,7 @@ class Web:
         self.pick_folder = pick_folder
         self.env = Environment(loader=FileSystemLoader(ROOT / "templates"), autoescape=select_autoescape(["html"]), trim_blocks=True, lstrip_blocks=True)
         self.env.filters.update(
-            dt=self.dt, dtms=self.dtms, size=self.size, hms=self.hms, cue=self.cue_clock,
+            dt=self.dt, dtms=self.dtms, ago=self.ago, probe_reason=self.probe_reason, size=self.size, hms=self.hms, cue=self.cue_clock,
             svc=lambda v: SERVICE_LABEL.get(v, v), mode=lambda v: MODE_LABEL.get(v, v),
             rec=lambda v: REC_LABEL.get(v, v), srt=lambda v: SRT_LABEL.get(v, v),
             sp=lambda v: SPEECH_LABEL.get(v, v), ass=lambda v: ASS_LABEL.get(v, v),
@@ -356,6 +356,39 @@ class Web:
         if isinstance(value, str):
             value = datetime.fromisoformat(value)
         return value.astimezone(self.zone()).strftime(fmt)
+
+    def ago(self, value, now=None):
+        """新しさが大事な時刻の相対表記。1日以上前・未来は空文字（呼び出し側が絶対日時だけを出す）。"""
+        if not value:
+            return "未確認"
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value)
+        seconds = ((now or datetime.now(UTC)) - value).total_seconds()
+        if seconds < 0 or seconds >= 86400:
+            return ""
+        if seconds < 60:
+            return f"{int(seconds)}秒前"
+        if seconds < 3600:
+            return f"{int(seconds // 60)}分前"
+        return f"{int(seconds // 3600)}時間前"
+
+    @staticmethod
+    def probe_reason(reason):
+        """配信確認の失敗理由（短い内部コードまたは秘匿済みの例外文）を利用者向けにする。"""
+        if not reason:
+            return ""
+        labels = {
+            "rate_limited_429": "アクセスが制限されています（429）", "http_403_unconfirmed": "アクセスが拒否されました（403）",
+            "external_probe_not_enabled": "外部への確認が無効です", "identity_unconfirmed": "IDを確認できません",
+            USER_NOT_FOUND_REASON: "ユーザーが見つかりません",
+        }
+        if reason in labels:
+            return labels[reason]
+        if re.fullmatch(r"http_\d{3}", reason):
+            return f"HTTP {reason[5:]} エラー"
+        if re.fullmatch(r"[a-z0-9_:]+", reason):
+            return "応答を確認できませんでした"
+        return reason
 
     def dtms(self, value, fmt="%H:%M:%S"):
         if not value:

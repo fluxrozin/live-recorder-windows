@@ -302,7 +302,8 @@ class Recorder:
         if callable(media_ready):
             self.ready_media = bool(media_ready(self.settings, self.recording))
         if self.settings["runtime"]["disable_scheduler"]:
-            return False, "保守モード（disable_scheduler）のため新規開始を抑止しています"
+            # 文言の disable_scheduler は理由コードの判定（scheduler_disabled）にも使う。
+            return False, "保守モードのため新規録画の開始を止めています（設定 runtime.disable_scheduler）"
         if not self.ready_media:
             return False, "保存先が使えないため録画を開始できません"
         return True, ""

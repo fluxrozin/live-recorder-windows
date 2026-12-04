@@ -13,8 +13,10 @@
         </ul>
       </details>
     </dd></div>
-    <div><dt>音声字幕キュー</dt><dd class="num"><a href="/subtitles">待機 {{ capacity.totals.speech_pending }} · 処理中 {{ capacity.totals.speech_running }} · 保留/失敗 {{ capacity.totals.speech_failed }}</a></dd></div>
-    <div><dt>拡張ASSキュー</dt><dd class="num"><a href="/subtitles">待機 {{ capacity.totals.extended_ass_pending }} · 処理中 {{ capacity.totals.extended_ass_running }} · 保留/失敗 {{ capacity.totals.extended_ass_failed }}</a></dd></div>
+    {# 待機・処理中は処理中の一覧へ、保留/失敗は1件以上のときだけ強調して要対応の一覧へ進める。 #}
+    {% macro queue(pending, running, failed) %}<a href="/subtitles?need=active">待機 {{ pending }} · 処理中 {{ running }}</a> · {% if failed %}<a class="queue-attn" href="/subtitles?need=attention">保留/失敗 {{ failed }}</a>{% else %}保留/失敗 0{% endif %}{% endmacro %}
+    <div><dt>音声字幕キュー</dt><dd class="num">{{ queue(capacity.totals.speech_pending, capacity.totals.speech_running, capacity.totals.speech_failed) }}</dd></div>
+    <div><dt>拡張ASSキュー</dt><dd class="num">{{ queue(capacity.totals.extended_ass_pending, capacity.totals.extended_ass_running, capacity.totals.extended_ass_failed) }}</dd></div>
     <div><dt>コメントSRT保留</dt><dd class="num">{{ capacity.totals.pending_srt }} 件</dd></div>
     <div><dt>本日の確定録画／保存コメント</dt><dd class="num">{{ summary.today_records|num }} 件 ／ {{ summary.today_comments|num }} 件</dd></div>
   </dl>
