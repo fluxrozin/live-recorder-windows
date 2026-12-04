@@ -6,7 +6,7 @@
 
 ## 実装状態
 
-2026-12-03、利用者決定で拡張ASS・発話試聴および4種字幕共通のファイル内途中欠落区分補正（[取得仕様](capture-spec.md#in-file-timeline-shifts)・[字幕仕様](subtitle-spec.md#r-7-7)）を現行製品の標準機能とした。契約は本仕様・[設計](extended-ass-design.md)と関連正本へ同期済み。発話試聴とファイル内途中欠落区分補正は実装済み（実録画・実音声での確認は未実施）。サンプル選択と拡張ASS生成は未実装であり、利用不可。
+2026-12-03、利用者決定で拡張ASS・発話試聴および4種字幕共通のファイル内途中欠落区分補正（[取得仕様](capture-spec.md#in-file-timeline-shifts)・[字幕仕様](subtitle-spec.md#r-7-7)）を現行製品の標準機能とした。契約は本仕様・[設計](extended-ass-design.md)と関連正本へ同期済み。2026-12-04、段階1（技術実証・案A）を完了し、採用モデル・補完工程の採否・判定規則を [設計書](extended-ass-design.md#extended-ass-poc-decisions) へ確定した。発話試聴とファイル内途中欠落区分補正は実装済み（実録画・実音声でのUI確認は未実施）。サンプル選択と拡張ASS生成は未実装であり、利用不可。
 
 <a id="extended-ass-flow"></a>
 
