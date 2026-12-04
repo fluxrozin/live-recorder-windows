@@ -74,6 +74,16 @@ def test_streamer_input_normalization_and_rejection():
             parse_streamer_input(bad_plat, bad_val)
 
 
+def test_streamer_url_for_other_service_names_the_right_service():
+    with pytest.raises(StreamerError) as tiktok_url:
+        parse_streamer_input("twitcasting", "https://www.tiktok.com/@alpha/live")
+    assert tiktok_url.value.message == "TikTokのURLです。サービスを「TikTok」にしてください"
+    assert tiktok_url.value.fields == {"platform": tiktok_url.value.message}
+    with pytest.raises(StreamerError) as twitcasting_url:
+        parse_streamer_input("tiktok", "https://twitcasting.tv/alpha")
+    assert "サービスを「ツイキャス」" in twitcasting_url.value.message
+
+
 def test_twitcasting_colon_usernames_and_encoded_urls(tmp_path):
     valid_cases = [
         ("https://twitcasting.tv/c:sample_01", "c:sample_01"),

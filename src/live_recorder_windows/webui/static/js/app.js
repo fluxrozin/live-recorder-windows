@@ -2348,6 +2348,18 @@
 
   const addStreamerForm = $("#streamer-add-form");
   if (addStreamerForm) {
+    // URLのホストからサービスを合わせる。IDだけの入力では選択を変えない。
+    const SERVICE_BY_HOST = [[/^https?:\/\/(?:www\.|m\.)?tiktok\.com(?:[/?#]|$)/i, "tiktok", "TikTok"], [/^https?:\/\/twitcasting\.tv(?:[/?#]|$)/i, "twitcasting", "ツイキャス"]];
+    $("#sa-id").addEventListener("input", (event) => {
+      const note = $("#sa-detected");
+      const hit = SERVICE_BY_HOST.find(([pattern]) => pattern.test(event.target.value.trim()));
+      if (!hit) { note.textContent = ""; return; }
+      const select = $("#sa-platform");
+      if (select.value !== hit[1]) { select.value = hit[1]; note.textContent = `URLからサービスを「${hit[2]}」に合わせました`; }
+      $("#sa-err").textContent = "";
+    });
+    $("#sa-platform").addEventListener("change", () => { $("#sa-detected").textContent = ""; });
+    addStreamerForm.addEventListener("reset", () => { $("#sa-detected").textContent = ""; $("#sa-err").textContent = ""; });
     addStreamerForm.addEventListener("submit", async (event) => {
       event.preventDefault();
       const err = $("#sa-err"); err.textContent = "";

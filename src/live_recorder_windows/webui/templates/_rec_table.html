@@ -1,4 +1,6 @@
 {% import "_ui.html" as ui %}
+{# 日付は見出しにあるため、同じ日の時刻は時:分:秒だけ。別の日にまたがる時刻だけ月日を付ける。 #}
+{% macro when(value, day) %}<span class="num">{{ value|dt("%H:%M:%S" if value|dt("%Y/%m/%d") == day else "%m/%d %H:%M:%S") }}</span>{% endmacro %}
 {% set params = {"platform": platform, "mode": mode, "account": account|default(""), "state": state|default(""), "date_from": date_from|default(""), "date_to": date_to|default(""), "page_size": size} %}
 <section class="panel panel-grouped" aria-labelledby="rec-title">
   <div class="panel-head"><h2 id="rec-title">取得履歴（{{ total|num }}件）</h2></div>
@@ -18,8 +20,11 @@
       <div class="person">{{ ui.avatar(r|who, r.platform ~ ":" ~ r.account) }}<div>
         <a id="recording-{{ r.id }}" class="rich-name" href="/recordings/{{ r.id }}?{{ qs(params, page=page) }}">{{ name }}</a>
         <div>{{ (r.title or "")|trim or "無題" }}</div>
-        <div class="sub">{{ r.platform|svc }} · {{ r.mode|mode }} · 取得 <span class="num">{{ r.started_at|dt("%Y/%m/%d %H:%M:%S") }}</span> — {% if r.ended_at %}<span class="num">{{ r.ended_at|dt("%Y/%m/%d %H:%M:%S") }}</span>{% elif r.end_reason == "manual_stop" %}手動停止のため不明{% elif r.end_reason == "interrupted" %}中断のため不明{% else %}未確定{% endif %}</div>
-        <div class="sub">配信 {% if r.platform_started_at %}<span class="num">{{ r.platform_started_at|dt("%Y/%m/%d %H:%M:%S") }}</span>{% else %}開始未確認{% endif %} — {% if r.platform_ended_at %}<span class="num">{{ r.platform_ended_at|dt("%Y/%m/%d %H:%M:%S") }}</span>{% elif r.end_reason == "manual_stop" %}手動停止のため不明{% else %}終了未確認{% endif %}</div>
+        <div class="sub">{{ r.platform|svc }} · {{ r.mode|mode }} · 取得 {{ when(r.started_at, day) }} — {% if r.ended_at %}{{ when(r.ended_at, day) }}{% elif r.end_reason == "manual_stop" %}手動停止のため不明{% elif r.end_reason == "interrupted" %}中断のため不明{% else %}未確定{% endif %}</div>
+        {# 配信の開始・終了は、取得と分単位で異なるか、開始が未確認か、終了が分かっているときだけ出す（取得と同じなら繰り返さない）。 #}
+        {% if not r.platform_started_at or r.platform_ended_at or r.platform_started_at|dt("%Y%m%d%H%M") != r.started_at|dt("%Y%m%d%H%M") %}
+        <div class="sub">配信 {% if r.platform_started_at %}{{ when(r.platform_started_at, day) }}{% else %}開始未確認{% endif %} — {% if r.platform_ended_at %}{{ when(r.platform_ended_at, day) }}{% elif r.end_reason == "manual_stop" %}手動停止のため不明{% else %}終了未確認{% endif %}</div>
+        {% endif %}
       </div></div>
       <div class="trio">
         <span><b>{{ r.duration_ms|hms(ms=True) }}</b><small>録画時間</small></span>

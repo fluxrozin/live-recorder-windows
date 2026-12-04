@@ -755,7 +755,24 @@ def test_history_badges_separate_saved_video_from_confirmed_gaps():
     both = render(gap_count=1, unverified_count=1)
     assert "一部のみ保存" in both and "欠損あり" in both
     tail = render(uncertain_gap_count=1)
-    assert "録画あり" in tail and "末尾などの区間未確認" in tail and "一部のみ保存" not in tail
+    # 未確認区間はバッジにせず、主バッジの説明と画面外の文言に添える。
+    assert "録画あり" in tail and "末尾など未確認の区間があります" in tail and "一部のみ保存" not in tail
+    assert tail.count('class="badge ') == 1
+    assert "中断" in render(ended_at=None)
+    assert "コメントのみ" in render(recording_state="invalid", comments=3)
+    assert "録画なし" in render(recording_state="invalid")
+
+    for name in ("srt", "sp", "ass"):
+        env.filters[name] = lambda value: str(value)
+    chips = env.get_template("_ui.html").module.sub_chips
+
+    def chip_text(srt, speech, ass):
+        return chips(SimpleNamespace(srt_states=srt, speech_states=speech, ass_states=ass))
+
+    assert "3種完了" in chip_text("valid", "completed", "completed")
+    assert "未生成" in chip_text(None, None, None) and chip_text(None, None, None).count('class="chip ') == 1
+    mixed = chip_text("valid", "failed", "partial")
+    assert "3種完了" not in mixed and mixed.count('class="chip ') == 3
 
     for name in ("fname", "rec", "hms", "size", "srt", "sp", "ass", "dt"):
         env.filters[name] = lambda value, *args, **_kwargs: "" if value is None else str(value)

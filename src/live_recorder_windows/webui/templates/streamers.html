@@ -47,8 +47,10 @@
         <option value="tiktok">TikTok</option>
       </select></div>
     <div class="field"><label for="sa-id">ユーザーID または プロフィールURL</label>
-      <input class="input" id="sa-id" name="identifier" type="text" autocomplete="off" required aria-describedby="sa-err">
-      <div class="sub">TikTok: ID / @ID / https://www.tiktok.com/@ID（/live可） · ツイキャス: ID / https://twitcasting.tv/ID</div></div>
+      <input class="input" id="sa-id" name="identifier" type="text" autocomplete="off" required aria-describedby="sa-detected sa-err">
+      <div class="sub">TikTok: ID / @ID / https://www.tiktok.com/@ID（/live可） · ツイキャス: ID / https://twitcasting.tv/ID。URLを入れるとサービスを自動で合わせます。</div>
+      <div class="sub" id="sa-detected" aria-live="polite"></div>
+      <div class="field-error" id="sa-err" role="alert"></div></div>
     <div class="field"><label for="sa-name">表示名（任意・100文字以内）</label>
       <input class="input" id="sa-name" name="display_name" type="text" maxlength="100" autocomplete="off"></div>
     <div class="field">
@@ -56,7 +58,6 @@
       <label class="toggle"><input type="checkbox" id="sa-rec" name="recording_enabled" checked><span class="track" aria-hidden="true"></span><span>自動録画を有効にする（コメント収集も同時に有効）</span></label>
       <div class="sub">監視をOFFにして登録しても、自動録画の選択はそのまま保存します。登録後に監視がOFFの間は、自動録画の変更は保留されます。</div>
     </div>
-    <div class="field-error" id="sa-err" role="alert"></div>
     <div class="dialog-foot">
       <button type="button" class="btn" data-close>キャンセル</button>
       <button type="submit" class="btn btn-primary" id="sa-submit">追加する</button>
