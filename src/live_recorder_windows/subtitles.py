@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import queue
 import re
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -217,12 +219,34 @@ def adjust_speech_cues(cues: list[dict], duration_ms: int, ass_settings: dict) -
         if next_start - orig_end <= gap_ms:
             end = min(duration_ms, next_start, orig_end)
         else:
-            target = round(len(cue["text"]) * sec_per_char * 1000)
-            desired = max(min_ms, min(max_ms, target))
-            end = min(duration_ms, next_start, start + desired)
+            chars = len("".join(cue["text"].split()))
+            limit = max(min_ms, min(max_ms, round(chars * sec_per_char * 1000)))
+            # 無音へ伸びた過長cueは文字数基準の上限へ短縮し、極短cueは最短表示秒数だけ保証する。
+            capped = min(orig_end, start + limit)
+            visible_end = max(capped, start + min_ms)
+            end = min(duration_ms, next_start, visible_end)
         if end > start:
             adjusted.append({"start_ms": start, "end_ms": end, "text": cue["text"]})
     return adjusted
+
+
+def _estimate_comment_lines(escaped_text: str, avail_width: int, font_size: int) -> int:
+    """折返し後の見かけ行数を推定し、複数行コメントが上段レーンと重なるのを防ぐ。"""
+    chars_per_line = max(1.0, avail_width / max(font_size, 1))
+    total = 0
+    for segment in escaped_text.split("\\N"):
+        em = sum(1.0 if unicodedata.east_asian_width(ch) in {"W", "F"} else 0.55 for ch in segment)
+        total += max(1, math.ceil(em / chars_per_line))
+    return max(1, total)
+
+
+def _allocate_comment_lane(lane_free_at: list[int], start: int, span: int) -> int | None:
+    """下段から連続する空きレーン（span行分）を探索する。"""
+    limit = len(lane_free_at) - span + 1
+    for lane in range(max(0, limit)):
+        if all(lane_free_at[slot] <= start for slot in range(lane, lane + span)):
+            return lane
+    return None
 
 
 def render_ass(
@@ -238,13 +262,14 @@ def render_ass(
     font_name = str(ass_settings["font_name"])
     margin_h = max(20, round(width * 0.04))
     margin_v_speech = max(24, round(height * 0.04))
+    top_margin = max(24, round(height * 0.04))
 
     header = "\n".join([
         "[Script Info]",
         "ScriptType: v4.00+",
         f"PlayResX: {width}",
         f"PlayResY: {height}",
-        "WrapStyle: 1",
+        "WrapStyle: 0",
         "ScaledBorderAndShadow: yes",
         "",
         "[V4+ Styles]",
@@ -266,10 +291,12 @@ def render_ass(
         if text:
             events.append((cue["start_ms"], 0, f"Dialogue: 1,{_ass_time(cue['start_ms'])},{_ass_time(cue['end_ms'])},Speech,,0,0,0,,{text}"))
 
-    # コメントのレーン割当（音声の上側に最大6レーン、飽和時は決定的に縮退して省略数を記録）
+    # コメントのレーン割当（音声の上側へ折返し行数分の連続レーンを確保、飽和時は決定的に省略数を記録）
     lane_step = max(24, round(comment_fs * 1.35))
     speech_stack = round(speech_fs * 2.8)
-    max_lanes = max(1, min(6, (height - margin_v_speech - speech_stack) // lane_step))
+    lane_cap = 12 if height > width else 8
+    max_lanes = max(1, min(lane_cap, (height - top_margin - margin_v_speech - speech_stack) // lane_step))
+    avail_width = max(comment_fs, width - margin_h * 2)
     lane_free_at = [0] * max_lanes
     omitted = 0
     for cue in sorted(comment_cues, key=lambda c: (c["start_ms"], c["end_ms"])):
@@ -278,11 +305,13 @@ def render_ass(
             continue
         start = max(0, min(duration_ms - 1, cue["start_ms"]))
         end = max(start + 1, min(duration_ms, cue["end_ms"]))
-        lane = next((i for i, free_at in enumerate(lane_free_at) if free_at <= start), None)
+        span = min(max_lanes, _estimate_comment_lines(text, avail_width, comment_fs))
+        lane = _allocate_comment_lane(lane_free_at, start, span)
         if lane is None:
             omitted += 1
             continue
-        lane_free_at[lane] = end
+        for slot in range(lane, lane + span):
+            lane_free_at[slot] = end
         margin_v = margin_v_speech + speech_stack + lane * lane_step
         events.append((start, 1, f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Comment,,0,0,{margin_v},,{text}"))
 
@@ -1024,10 +1053,14 @@ class SubtitlePipeline:
             raw_count = raw_count if isinstance(raw_count, int) else 0
             text_count = payload.get("text_count", raw_count)
             text_count = text_count if isinstance(text_count, int) else 0
+            filtered_count = payload.get("filtered_count", 0)
+            filtered_count = filtered_count if isinstance(filtered_count, int) and filtered_count >= 0 else 0
+            filter_counts = payload.get("filter_counts")
+            filter_counts = filter_counts if isinstance(filter_counts, dict) else {}
             word_state = payload.get("word_timestamps")
             if payload.get("audio") == "empty":
                 reason = "empty_audio"
-            elif (raw_count > 0 or text_count > 0) and not cues:
+            elif (text_count > raw_count or max(0, raw_count - filtered_count) > 0) and not cues:
                 reason = "raw_cues_dropped"
             elif word_state in {"skipped", "unavailable"}:
                 reason = "word_timestamps_skipped"
@@ -1036,9 +1069,9 @@ class SubtitlePipeline:
             if reason == "word_timestamps_skipped":
                 logger.warning("語時刻を取得できなかったため、既存の音声SRTがある再生成は前回を保持します")
             logger.info(
-                "音声認識 segment=%s cue=%s raw=%s text=%s words=%s vad=%s %s",
-                segment_id, len(cues), raw_count, text_count, word_state,
-                params["vad_parameters"], quality_counts(cues),
+                "音声認識 segment=%s cue=%s raw=%s text=%s filtered=%s words=%s vad=%s %s filter=%s",
+                segment_id, len(cues), raw_count, text_count, filtered_count, word_state,
+                params["vad_parameters"], quality_counts(cues), filter_counts,
             )
             for summary in abnormal_cue_summaries(cues):
                 logger.info("音声cue診断 segment=%s %s", segment_id, summary)

@@ -81,6 +81,25 @@ def read_toml(path: Path) -> tuple[bytes, dict]:
     return raw, tomllib.loads(raw.decode("utf-8"))
 
 
+def _check_temperature(value) -> None:
+    """単一の有限数（0〜1）または1〜10件のフォールバック温度配列を検証する。"""
+    low, high = RANGES["subtitles.speech.temperature"]
+    if type(value) in (int, float):
+        if not math.isfinite(value) or not low <= value <= high:
+            raise ValueError("subtitles.speech.temperature: out of range")
+        return
+    if type(value) is list:
+        if not 1 <= len(value) <= 10:
+            raise ValueError("subtitles.speech.temperature: must have 1 to 10 values")
+        for item in value:
+            if type(item) not in (int, float):
+                raise ValueError("subtitles.speech.temperature: invalid type")
+            if not math.isfinite(item) or not low <= item <= high:
+                raise ValueError("subtitles.speech.temperature: out of range")
+        return
+    raise ValueError("subtitles.speech.temperature: invalid type")
+
+
 def _check_fields(values: dict, defaults: dict, prefix: str = "") -> None:
     if values.keys() != defaults.keys():
         missing, unknown = defaults.keys() - values.keys(), values.keys() - defaults.keys()
@@ -88,6 +107,9 @@ def _check_fields(values: dict, defaults: dict, prefix: str = "") -> None:
     for name, expected in defaults.items():
         key = f"{prefix}.{name}" if prefix else name
         value = values[name]
+        if key == "subtitles.speech.temperature":
+            _check_temperature(value)
+            continue
         numeric = type(expected) is float or key.endswith("_monitor_rate") or key.endswith("_gib")
         valid_types = (int, float) if numeric else (type(expected),)
         if type(value) not in valid_types:

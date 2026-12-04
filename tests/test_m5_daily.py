@@ -103,15 +103,16 @@ def test_ass_rendering_keeps_emoji_and_lane_saturation():
         "shadow_width": 0,
     }
     speech = [{"start_ms": 500, "end_ms": 1500, "text": "テスト発話🎉☺{tag}\\n"}]
-    # 10 simultaneous comments at t=1000ms must saturate 6 lanes and deterministically omit 4.
+    # 10 simultaneous comments at t=1000ms must saturate 8 landscape lanes and deterministically omit 2.
     cmts = [{"start_ms": 1000, "end_ms": 5000, "text": f"コメント{i}🔥"} for i in range(10)]
     raw, omitted = render_ass(speech_cues=speech, comment_cues=cmts, duration_ms=10_000, width=1920, height=1080, ass_settings=ass_cfg)
     assert raw.startswith(b"\xef\xbb\xbf")  # UTF-8 BOM
     text = raw.decode("utf-8-sig")
+    assert "WrapStyle: 0" in text
     assert "Style: Speech,EAW CONSOLE," in text
     assert "🎉" in text and "🔥" in text and "☺" in text
     assert "｛tag｝" in text
-    assert omitted == 4
+    assert omitted == 2
 
 
 def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):

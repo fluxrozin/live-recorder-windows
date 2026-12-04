@@ -113,7 +113,7 @@
   - LLMのトークン消費を抑えるため、既定値（例：`merge_op=standard`, `speaker_quality=normal`, `asr_quality=normal`, `overlap=false`, `time_basis=posted`）は `Effect` から省略し、非既定値と追跡必須IDのみ短縮キー（意味を取り違えにくい名称）で記述してヘッダー凡例で定義する。`Effect` の先頭語はASS標準エフェクト名（`Banner` / `Scroll up` / `Scroll down` / `Karaoke`）と衝突しない形式とし、外部プレイヤー（MPC-HC / VLC / mpv等）で無害に無視されることを検証する。
   - 混在cueの分割（`split`）および既存発話の部分補完（`partial_complement`）では、`Dialogue:` は常に1発話1行として二重発話カウントを防ぎ、元の標準cue原文は標準ASSの10列形式に従う非表示注釈行 `Comment: 0,Start,End,Speech,<Name>,0,0,0,<Effect>,<元標準本文>` として元標準cueごとに**1回だけ**記録し、`standard_cue_id` によって対応する `Dialogue:` とファイル単体で一意に復元できるようにする。
   - 実名への帰属は付与せず、字幕本文・コメントに含まれるASS制御文字・改行は既存のエスケープ処理で安全化し、本文によるメタデータ偽装を防ぐ。
-- **コメント非省略と決定ソート**：拡張ASSはLLM分析入力を主目的とし、コメント用レーンの表示上限を理由にコメントを落とさない。外部プレイヤーでの標準ASS互換を保つため、コメントの `MarginV` は既存レーン数（最大6レーン）で循環割当（または固定レーン）し、画面外へはみ出させない。出力行は `(start_ms, 種別順[note→speech→comment], end_ms, event_id / comment_id)` の決定的な順序で整列し、`split` / `partial_complement` で先頭発話が元cueと同一開始時刻の場合に原文 `Comment:` が対応する最初の `Dialogue:` の直前へ配置されるようにする（先頭発話の開始時刻がずれた場合も `standard_cue_id` で一意に対応づける）。
+- **コメント非省略と決定ソート**：拡張ASSはLLM分析入力を主目的とし、コメント用レーンの表示上限を理由にコメントを落とさない。外部プレイヤーでの標準ASS互換を保つため、コメントの `MarginV` は既存レーン上限（縦長最大12・横長最大8）で循環割当（または固定レーン）し、画面外へはみ出させない。出力行は `(start_ms, 種別順[note→speech→comment], end_ms, event_id / comment_id)` の決定的な順序で整列し、`split` / `partial_complement` で先頭発話が元cueと同一開始時刻の場合に原文 `Comment:` が対応する最初の `Dialogue:` の直前へ配置されるようにする（先頭発話の開始時刻がずれた場合も `standard_cue_id` で一意に対応づける）。
 - **LLMへの事後入力**：音声発話と投稿コメントを区別した資料として扱い、対象者に関する記述は帰属根拠と発話時刻を参照できる形にする。話者不明や帰属が曖昧な発話は会話の文脈に使い、対象人物の直接発言として引用しない。受信時刻代用コメント（`ts=recv` 等）は発話との厳密な前後関係に誤差を含み得る前提で解釈する。
 
 <a id="extended-ass-runtime"></a>

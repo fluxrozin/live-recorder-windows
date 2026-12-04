@@ -69,7 +69,7 @@ anonymous_ws_retry_seconds = 30
 
 [subtitles.comments]
 # 高度設定（GUI非表示）。有限数0.1〜60秒、丸め後1ms以上。停止中に直接編集、再起動。既存字幕は一括更新しない。
-comment_srt_duration_seconds = 3.0
+comment_srt_duration_seconds = 5.0
 
 [subtitles.speech]
 # large-v3/large-v3-turbo。次回試行。
@@ -78,8 +78,8 @@ speech_model = "large-v3"
 speech_language = "ja"
 # cuda/cpu、暗黙フォールバックなし。次回試行。
 speech_device = "cuda"
-# faster-whisper の温度。0〜1。再起動。
-temperature = 0.0
+# faster-whisper の温度。単一の有限数（0〜1）または1〜10件の配列（フォールバック列）。再起動。
+temperature = [0.0, 0.2, 0.4, 0.6]
 # 直前区間の本文を次区間の条件にするか（true/false）。falseは繰返し誤認識を抑える。再起動。
 condition_on_previous_text = false
 # Silero VADで無音区間を除外するか（true/false）。パラメータは [subtitles.speech.vad]。再起動。
@@ -205,7 +205,7 @@ threshold = 0.5
 # 音声とみなす最短長。整数0〜60000ms。0は短い相づちをVADで落とさない。再起動。
 min_speech_duration_ms = 0
 # 区切りとみなす最短無音。整数0〜60000ms。再起動。
-min_silence_duration_ms = 1000
+min_silence_duration_ms = 2000
 # 音声区間の前後に付ける余白。整数0〜10000ms。再起動。
 speech_pad_ms = 400
 

@@ -499,11 +499,11 @@ def test_viewer_api_and_ass_sync_with_timeline_shifts(tmp_path, monkeypatch):
         assert res["gap_excluded"] == 1
         assert res["timeline_shift_enabled"] is True
         srt_text = (recording / "s001_comment.srt").read_text(encoding="utf-8")
-        assert "00:00:05,000 --> 00:00:08,000\n前半コメント" in srt_text
-        assert "00:00:13,000 --> 00:00:16,000\n後半コメント" in srt_text
+        assert "00:00:05,000 --> 00:00:10,000\n前半コメント" in srt_text
+        assert "00:00:13,000 --> 00:00:18,000\n後半コメント" in srt_text
         assert "欠落穴コメント" not in srt_text
         ass_text = (recording / "s001.ass").read_text(encoding="utf-8-sig")
-        assert "0:00:13.00,0:00:16.00,Comment" in ass_text
+        assert "0:00:13.00,0:00:18.00,Comment" in ass_text
         assert "欠落穴コメント" not in ass_text
 
         # 横断検索の音声ヒット時刻も区分補正後の壁時計（10:00:18）に揃う
@@ -571,7 +571,7 @@ def test_viewer_api_and_ass_sync_with_timeline_shifts(tmp_path, monkeypatch):
         assert saved_off.json()["timeline_shift_enabled"] is False
         assert saved_off.json()["gap_excluded"] == 0
         srt_off = (recording / "s001_comment.srt").read_text(encoding="utf-8")
-        assert "00:00:12,000 --> 00:00:15,000\n欠落穴コメント" in srt_off
+        assert "00:00:12,000 --> 00:00:17,000\n欠落穴コメント" in srt_off
         assert "00:00:18,000 --> 00:00:20,000\n後半コメント" in srt_off
         ass_off = (recording / "s001.ass").read_text(encoding="utf-8-sig")
         assert "0:00:18.00,0:00:20.00,Comment" in ass_off

@@ -37,12 +37,20 @@ def _register_cuda_dlls() -> list[Path]:
     return registered
 
 
+def _normalize_temperature(raw) -> float | tuple[float, ...]:
+    """温度設定を単一値またはフォールバック列へ正規化する。"""
+    if isinstance(raw, (list, tuple)) and raw:
+        values = tuple(float(item) for item in raw)
+        return values[0] if len(values) == 1 else values
+    return float(raw)
+
+
 def _transcribe_options(language: str, params: dict, *, word_timestamps: bool = False) -> dict:
     """本文用と語時刻用で同じ認識条件を使う。語時刻は探索位置を進めるため別推論にする。"""
     options = {
         "language": language,
         "beam_size": int(params.get("beam_size", 5)),
-        "temperature": float(params.get("temperature", 0.0)),
+        "temperature": _normalize_temperature(params.get("temperature", 0.0)),
         "condition_on_previous_text": bool(params.get("condition_on_previous_text", False)),
         "vad_filter": bool(params.get("vad_filter", True)),
         "vad_parameters": params.get("vad_parameters") or None,
@@ -92,12 +100,16 @@ def main() -> int:
         audio = _load_wav_float32(wav_path)
         if audio.size == 0:
             sys.stdout.buffer.write(json.dumps(
-                {"cues": [], "raw_cue_count": 0, "text_count": 0, "audio": "empty", "word_timestamps": "ok"},
+                {
+                    "cues": [], "raw_cue_count": 0, "text_count": 0,
+                    "filtered_count": 0, "filter_counts": {},
+                    "audio": "empty", "word_timestamps": "ok",
+                },
                 ensure_ascii=False,
             ).encode("utf-8"))
             sys.stdout.buffer.flush()
             return 0
-        from live_recorder_windows.speech_quality import SpeechCue, collect_speech_words, refine_cue_times
+        from live_recorder_windows.speech_quality import SpeechCue, collect_speech_words, keep_stable, refine_cue_times
 
         options = _transcribe_options(language, params)
         segments_iter, _info = model.transcribe(audio, **options)
@@ -121,9 +133,11 @@ def main() -> int:
                 avg_logprob=float(getattr(seg, "avg_logprob", 0.0) or 0.0),
                 no_speech_prob=float(getattr(seg, "no_speech_prob", 0.0) or 0.0),
             ))
+        kept, filter_counts = keep_stable(raw)
+        filtered_count = sum(filter_counts.values())
         words: tuple = ()
         word_timestamps = "ok"
-        if raw:
+        if kept:
             try:
                 timed_iter, _timed_info = model.transcribe(
                     audio, **_transcribe_options(language, params, word_timestamps=True),
@@ -137,9 +151,10 @@ def main() -> int:
             except Exception as exc:
                 word_timestamps = "skipped"
                 sys.stderr.write(f"word timestamps skipped: {exc}\n")
-        cues = refine_cue_times(raw, words)
+        cues = refine_cue_times(kept, words)
         payload = {
             "cues": cues, "raw_cue_count": len(raw), "text_count": text_count,
+            "filtered_count": filtered_count, "filter_counts": filter_counts,
             "audio": "ok", "word_timestamps": word_timestamps,
         }
         sys.stdout.buffer.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))

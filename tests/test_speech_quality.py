@@ -348,6 +348,167 @@ def test_real_segment_id_is_accepted_for_regen():
 def test_audio_filter_uses_one_resample_and_average_downmix_stage():
     assert speech_audio_filter(0) == "aresample=async=1:osr=16000"
     assert speech_audio_filter(47) == "adelay=47:all=1,aresample=async=1:osr=16000"
+
+
+def test_keep_stable_drops_hallucinations_and_preserves_bgm_and_short_interjections():
+    from live_recorder_windows.speech_quality import keep_stable
+
+    raw = [
+        _cue(0.0, 2.0, "BGMありの実発話", avg_logprob=-1.2, no_speech_prob=0.2),
+        _cue(2.0, 4.0, "無音の低確信幻覚", avg_logprob=-1.2, no_speech_prob=0.7),
+        _cue(4.0, 34.0, "圧縮率超過の崩壊窓", compression_ratio=3.1),
+        _cue(34.0, 64.0, "みるもが" + "不" * 30),
+        _cue(64.0, 66.0, "ああああああ"),
+        _cue(66.0, 68.0, "えーーーーー"),
+        _cue(68.0, 70.0, "ご視聴ありがとうございました"),
+        _cue(70.0, 72.0, "！？・・・"),
+        _cue(72.0, 74.0, "うん。うん。うん。"),
+        _cue(74.0, 76.0, "あらしにほまっと引っ掛けの服ですかね?"),
+        _cue(76.0, 78.0, "あらしにほまっと引っ掛けの服ですかね?"),
+        *(_cue(80.0 + i * 2.0, 82.0 + i * 2.0, "ん") for i in range(6)),
+    ]
+    kept, counts = keep_stable(raw)
+    texts = [cue.text for cue in kept]
+    assert texts == [
+        "BGMありの実発話",
+        "ああああああ",
+        "えーーーーー",
+        "あらしにほまっと引っ掛けの服ですかね?",
+        "ん",
+        "ん",
+        "ん",
+        "ん",
+    ]
+    assert counts == {
+        "low_logprob_no_speech": 1,
+        "high_compression": 1,
+        "char_loop": 1,
+        "stock_phrase": 1,
+        "no_lexical": 1,
+        "repeated_clause": 1,
+        "repeat_cue": 3,
+    }
+
+
+def test_temperature_fallback_validation_and_worker_options():
+    import copy
+    from pathlib import Path
+
+    from live_recorder_windows.configuration import read_toml, validate
+    from live_recorder_windows.speech_worker import _transcribe_options
+
+    _, defaults = read_toml(Path(__file__).resolve().parents[1] / "config.toml")
+    assert defaults["subtitles"]["speech"]["temperature"] == [0.0, 0.2, 0.4, 0.6]
+    assert defaults["subtitles"]["speech"]["vad"]["min_silence_duration_ms"] == 2000
+    assert defaults["subtitles"]["comments"]["comment_srt_duration_seconds"] == 5.0
+
+    # 単一floatの既存運用TOMLも互換受理する
+    scalar_cfg = copy.deepcopy(defaults)
+    scalar_cfg["subtitles"]["speech"]["temperature"] = 0.0
+    validate(scalar_cfg, defaults)
+
+    for bad in ([], [0.0] * 11, [True], [-0.1], [1.2], [float("nan")], "0.0"):
+        bad_cfg = copy.deepcopy(defaults)
+        bad_cfg["subtitles"]["speech"]["temperature"] = bad
+        with pytest.raises(ValueError, match="temperature"):
+            validate(bad_cfg, defaults)
+
+    assert _transcribe_options("ja", {"temperature": 0.0})["temperature"] == 0.0
+    assert _transcribe_options("ja", {"temperature": [0.0]})["temperature"] == 0.0
+    assert _transcribe_options("ja", {"temperature": [0.0, 0.2, 0.4, 0.6]})["temperature"] == (0.0, 0.2, 0.4, 0.6)
+
+
+def test_adjust_speech_cues_caps_overlong_without_bloating_short_utterances():
+    from live_recorder_windows.subtitles import adjust_speech_cues
+
+    ass_cfg = {
+        "speech_gap_threshold_seconds": 0.4,
+        "speech_seconds_per_character": 0.4,
+        "speech_min_duration_seconds": 2.5,
+        "speech_max_duration_seconds": 10.0,
+    }
+    # 1秒の早口発話（空白除外12文字→上限4.8秒）は2.5秒保証に留め、4.8秒へ過延長しない
+    fast = adjust_speech_cues([{"start_ms": 0, "end_ms": 1_000, "text": "すごくない? むずくない?"}], 60_000, ass_cfg)
+    assert fast[0]["end_ms"] == 2_500
+    # 4.5秒の自然な発話（18文字→上限7.2秒）は元の4.5秒をそのまま維持する
+    natural = adjust_speech_cues([{"start_ms": 0, "end_ms": 4_500, "text": "あ" * 18}], 60_000, ass_cfg)
+    assert natural[0]["end_ms"] == 4_500
+    # 無音へ伸びた15秒の過長cue（空白除外10文字→上限4.0秒）は4.0秒へ短縮する
+    bloated = adjust_speech_cues([{"start_ms": 0, "end_ms": 15_000, "text": "あ い う え お か き く け こ"}], 60_000, ass_cfg)
+    assert bloated[0]["end_ms"] == 4_000
+
+
+def test_render_ass_uses_wrap_style_zero_and_reserves_multiline_comment_lanes():
+    from live_recorder_windows.subtitles import render_ass
+
+    ass_cfg = {
+        "speech_gap_threshold_seconds": 0.4,
+        "speech_seconds_per_character": 0.4,
+        "speech_min_duration_seconds": 2.5,
+        "speech_max_duration_seconds": 10.0,
+        "font_name": "EAW CONSOLE",
+        "speech_font_size": 42,
+        "comment_font_size": 28,
+        "outline_width": 2,
+        "shadow_width": 0,
+    }
+    long_comment = "あ" * 45 + " (投稿者 | @user_a)"
+    short_comment = "短いコメント (投稿者 | @user_b)"
+    raw, omitted = render_ass(
+        speech_cues=[],
+        comment_cues=[
+            {"start_ms": 1000, "end_ms": 6000, "text": long_comment},
+            {"start_ms": 1500, "end_ms": 6500, "text": short_comment},
+        ],
+        duration_ms=10_000, width=960, height=1920, ass_settings=ass_cfg,
+    )
+    assert omitted == 0
+    text = raw.decode("utf-8-sig")
+    assert "WrapStyle: 0" in text
+    comment_lines = [line for line in text.splitlines() if line.startswith("Dialogue: 0,")]
+    assert len(comment_lines) == 2
+    mv1, mv2 = int(comment_lines[0].split(",")[7]), int(comment_lines[1].split(",")[7])
+    # 960幅・fs=25 では long_comment が2行以上になるため、次コメントは2レーン以上上へ配置される
+    lane_step = max(24, round(25 * 1.35))
+    assert mv2 - mv1 >= lane_step * 2
+
+
+def test_all_filtered_hallucinations_resolve_as_empty_not_dropped(tmp_path, monkeypatch):
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from live_recorder_windows.configuration import read_toml
+    from live_recorder_windows.database import open_database
+    from live_recorder_windows.recorder import Events
+    from live_recorder_windows.subtitles import SubtitlePipeline
+
+    _, settings = read_toml(Path(__file__).resolve().parents[1] / "config.toml")
+    engine = open_database(tmp_path / "filtered.sqlite3", 5000)
+    models = SimpleNamespace(is_ready=lambda _m: True, model_path=lambda _m: tmp_path / "model")
+    pipe = SubtitlePipeline(engine, settings, models, Events(), work_dir=tmp_path)
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"mp4")
+    tools = SimpleNamespace(extract_wav=lambda _v, wav, *_a, **_kw: wav.write_bytes(b""))
+    real_popen = subprocess.Popen
+
+    def _popen(_cmd, *_args, **kwargs):
+        code = (
+            "import json,sys; sys.stdout.buffer.write(json.dumps("
+            "{'cues':[],'raw_cue_count':2,'text_count':2,'filtered_count':2,"
+            "'filter_counts':{'stock_phrase':2},'audio':'ok','word_timestamps':'ok'}).encode())"
+        )
+        return real_popen([sys.executable, "-c", code], stdout=kwargs.get("stdout"), stderr=kwargs.get("stderr"))
+
+    try:
+        monkeypatch.setattr("live_recorder_windows.subtitles.subprocess.Popen", _popen)
+        status, cues, reason = pipe._run_worker_subprocess(tools, video, "large-v3", "ja", "cpu", "seg-empty")
+        assert status == "completed"
+        assert cues == []
+        assert reason == ""
+        assert speech_publish_plan(cues, 60_000, word_timestamps_skipped=False, has_existing=True)[0] == "empty"
+    finally:
+        engine.dispose()
     assert "ochl" not in speech_audio_filter(47)
     assert speech_audio_filter(-47) == "atrim=start=0.047,asetpts=PTS-STARTPTS,aresample=async=1:osr=16000"
     assert av_skew_ms(0.0, 0.047) == 47

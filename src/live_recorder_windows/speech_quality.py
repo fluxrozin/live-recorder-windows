@@ -1,4 +1,4 @@
-"""音声cueの語時刻補正と品質フラグ（本文は変えない。除外フィルタは行わない）。"""
+"""音声cueの品質フィルタ、語時刻補正、および診断フラグ（採用本文は変えない）。"""
 
 from __future__ import annotations
 
@@ -10,7 +10,9 @@ _MAX_COMPRESSION_RATIO = 2.4
 _MIN_AVG_LOGPROB = -1.0
 _MIN_REPEAT_CHARS = 12
 _REPEAT_WINDOW = 30.0
+_MAX_SHORT_REPEAT_RUN = 4
 _MIN_LOOP_UNIT = 4
+_PARTIAL_LOOP_MIN_CHARS = 12
 _LONG_SPAN = 30.0
 _SPARSE_MIN_SECONDS = 8.0
 _SPARSE_SECONDS_PER_CHAR = 1.5
@@ -20,6 +22,7 @@ _APPROX_MAX_SPAN = 4
 _APPROX_MAX_DISTANCE = 2
 _CLAUSE_SPLIT = re.compile(r"[。．.！!？?、,，]+")
 _SEPARATORS = re.compile(r"[\s\u3000。．.！!？?、,，・…]+")
+_PARTIAL_CHAR_LOOP = re.compile(r"(.{1,6})\1{5,}")
 # これ以上空いた語は、同じ発話の塊に入れない。
 _SPOKEN_GAP = 1.0
 # 境界の丸めで区間の外に出た語は、内側にあるものとして扱う。
@@ -27,7 +30,7 @@ _SEGMENT_EDGE = 0.05
 # 端や語の間にこれより長い空きがあるcueは、時刻を動かさずフラグだけ付ける。
 _IDLE_GAP = 3.0
 
-# 無音で出やすい定型句。本文全体がこの句だけのときフラグを付ける。削除はしない。
+# 無音で出やすい定型句。本文全体がこの句だけのとき除外・フラグ対象にする。
 _HALLUCINATIONS = frozenset({
     "ご視聴ありがとうございました",
     "ご視聴ありがとうございます",
@@ -55,6 +58,66 @@ class SpeechCue:
     compression_ratio: float = 0.0
     avg_logprob: float = 0.0
     no_speech_prob: float = 0.0
+
+
+def keep_stable(cues: list[SpeechCue]) -> tuple[list[SpeechCue], dict[str, int]]:
+    """反復崩壊・無音定型句・無音低確信などの明らかな幻覚cueを除外し、理由別件数を返す。
+
+    BGM重畳時の実発話を落とさないよう、avg_logprob < -1.0 単独では除外せず
+    no_speech_prob >= 0.6 と複合したときだけ除外する。採用した本文は改変しない。
+    """
+    kept: list[SpeechCue] = []
+    counts: dict[str, int] = {}
+    previous: str | None = None
+    previous_end = 0.0
+    repeat_run = 0
+
+    def _drop(reason: str) -> None:
+        counts[reason] = counts.get(reason, 0) + 1
+
+    for cue in cues:
+        text = cue.text.strip()
+        if not text or cue.end <= cue.start:
+            continue
+        if cue.compression_ratio > _MAX_COMPRESSION_RATIO:
+            _drop("high_compression")
+            continue
+        if cue.avg_logprob < _MIN_AVG_LOGPROB and cue.no_speech_prob >= _HIGH_NO_SPEECH:
+            _drop("low_logprob_no_speech")
+            continue
+        if not _has_lexical(text):
+            _drop("no_lexical")
+            continue
+        if _normalize(text) in _HALLUCINATIONS:
+            _drop("stock_phrase")
+            continue
+        if _clause_repeats(text):
+            _drop("repeated_clause")
+            continue
+        if _char_loop(text):
+            _drop("char_loop")
+            continue
+        if previous == text and cue.start - previous_end < _REPEAT_WINDOW:
+            repeat_run += 1
+            previous_end = max(previous_end, cue.end)
+            if len(text) >= _MIN_REPEAT_CHARS or repeat_run > _MAX_SHORT_REPEAT_RUN:
+                _drop("repeat_cue")
+                continue
+        else:
+            previous = text
+            previous_end = cue.end
+            repeat_run = 1
+        kept.append(
+            SpeechCue(
+                start=cue.start,
+                end=cue.end,
+                text=text,
+                compression_ratio=cue.compression_ratio,
+                avg_logprob=cue.avg_logprob,
+                no_speech_prob=cue.no_speech_prob,
+            )
+        )
+    return kept, counts
 
 
 def collect_speech_words(raw_words) -> tuple[SpeechWord, ...]:
@@ -367,6 +430,9 @@ def _char_loop(text: str) -> bool:
     compact = _SEPARATORS.sub("", text)
     if len(compact) < _MIN_LOOP_UNIT * 3:
         return False
+    for match in _PARTIAL_CHAR_LOOP.finditer(compact):
+        if len(match.group(0)) >= _PARTIAL_LOOP_MIN_CHARS:
+            return True
     limit = len(compact) // 3
     for size in range(_MIN_LOOP_UNIT, limit + 1):
         if len(compact) % size:
