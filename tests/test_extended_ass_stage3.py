@@ -254,7 +254,7 @@ def test_extended_ass_publish_protection_guards_and_temp_cleanup(tmp_path, monke
         service.subtitles.request_extended_ass("b" * 32, speech_generation_id=gen, cue_ids=[1])
         res_ok = service.subtitles._run_extended_ass_for_segment("b" * 32)
         assert res_ok["extended_ass_state"] == "completed"
-        ext_file = video.with_name(video.stem + "_extended.ass")
+        ext_file = video.with_name(video.stem + ".ass")  # 拡張ASSは動画と同名
         assert ext_file.is_file()
         content = ext_file.read_text(encoding="utf-8-sig")
         assert "T01:sample" in content and "T01:cand" in content and "S01:cand" in content
@@ -398,7 +398,7 @@ def test_extended_ass_review_fixes_security_concurrency_and_header_consistency(t
         _install_fake_ready_models(service.models)
         service.settings["subtitles"]["speech"]["speech_device"] = "cpu"
         seg_id = "b" * 32
-        ext_file = video.with_name(video.stem + "_extended.ass")
+        ext_file = video.with_name(video.stem + ".ass")
 
         # EA-R7: srt_state="held"（コメント未収録 partial）時はヘッダー comment_counts も 0 に揃う
         def ok_worker(_video_path, _req):

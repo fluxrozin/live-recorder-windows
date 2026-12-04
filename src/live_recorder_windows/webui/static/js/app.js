@@ -1043,6 +1043,52 @@
     syncExtendedAssSamples();
   }
 
+  // ---------- 拡張ASSの削除（標準ASSを動画同名へ戻す） ----------
+  const extDeleteDialog = $("#ext-ass-delete-dialog");
+  if (extDeleteDialog) {
+    const extDeleteMessage = $("[data-ext-ass-delete-message]", extDeleteDialog);
+    document.addEventListener("click", (event) => {
+      const button = event.target.closest("[data-delete-extended-ass]");
+      if (!button || button.disabled) return;
+      if (extDeleteMessage) extDeleteMessage.textContent = "";
+      dialogOpeners.set(extDeleteDialog, button);
+      extDeleteDialog.showModal();
+      $("[data-default-focus]", extDeleteDialog).focus();
+    });
+    let extDeleting = false;
+    $("#ext-ass-delete-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (extDeleting) return;
+      extDeleting = true;
+      const segmentId = extDeleteDialog.dataset.segment;
+      const submit = $("button[type=submit]", extDeleteDialog);
+      if (submit) submit.disabled = true;
+      try {
+        const result = await api("DELETE", `/api/v1/segments/${encodeURIComponent(segmentId)}/extended-ass`);
+        if (result.ok) {
+          extDeleteDialog.close();
+          const body = result.json || {};
+          toast(body.standard_exists && !body.standard_restored
+            ? "拡張ASSを削除しました。標準ASSの名前は次の照合時に戻します"
+            : "拡張ASSを削除しました");
+          if (new URLSearchParams(location.search).get("view") === "extended") {
+            location.assign(`/subtitles/${encodeURIComponent(segmentId)}`);
+            return;
+          }
+          markRegions(["speech", "history"]);
+          schedule(0);
+        } else if (extDeleteMessage) {
+          extDeleteMessage.textContent = errorText(result);
+        }
+      } catch {
+        if (extDeleteMessage) extDeleteMessage.textContent = "拡張ASSの削除要求を送信できませんでした。";
+      } finally {
+        extDeleting = false;
+        if (submit) submit.disabled = false;
+      }
+    });
+  }
+
   // ---------- 字幕：一覧への戻り先と、区間ビューワーの折りたたみツール ----------
   const SUBTITLES_LIST_KEY = "lr:subtitles-list";
   if (location.pathname === "/subtitles") {

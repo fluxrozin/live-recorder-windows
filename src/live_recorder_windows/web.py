@@ -321,6 +321,9 @@ class Web:
             "/api/v1/segments/{segment_id}/extended-ass", self.api_generate_extended_ass, methods=["POST"], status_code=202,
         )
         app.add_api_route(
+            "/api/v1/segments/{segment_id}/extended-ass", self.api_delete_extended_ass, methods=["DELETE"],
+        )
+        app.add_api_route(
             "/api/v1/segments/{segment_id}/speech-cues/{cue_id}/preview", self.api_speech_preview,
             methods=["GET"], response_class=Response,
         )
@@ -1797,6 +1800,17 @@ class Web:
             raise Rejected(404, str(exc)) from None
         except ValueError as exc:
             raise Rejected(422, str(exc)) from None
+        except RuntimeError as exc:
+            raise Rejected(409, str(exc)) from None
+
+    async def api_delete_extended_ass(self, segment_id: str):
+        """公開済み拡張ASSの削除。標準ASSを動画同名の `.ass` へ戻す。"""
+        if not SEGMENT_ID.fullmatch(segment_id):
+            raise Rejected(404, "対象の録画区間が見つかりません")
+        try:
+            return await asyncio.to_thread(self.service.subtitles.delete_extended_ass, segment_id)
+        except LookupError as exc:
+            raise Rejected(404, str(exc)) from None
         except RuntimeError as exc:
             raise Rejected(409, str(exc)) from None
 

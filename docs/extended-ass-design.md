@@ -33,6 +33,7 @@
 | 対象操作 | 競合条件 | 振る舞い |
 | --- | --- | --- |
 | `POST /api/v1/segments/{segment_id}/extended-ass` | 未収束、音声SRT実体なし／0cue／世代不一致、対象区間の `speech_state` または `srt_state` が `pending` / `running`、同一セッションに拡張ASS `pending` / `running` がある、アーカイブ削除中、保存先移行中 | **409 Conflict** で拒否 |
+| `DELETE /api/v1/segments/{segment_id}/extended-ass` | 当該区間の拡張ASSまたは通常統合ASSが `pending` / `running`、公開済み拡張ASSなし、拡張ASSファイルの所有・世代不一致、字幕置換の照合未完了、保存先未接続、アーカイブ削除中、保存先移行中（2026-12-04 利用者決定で追加。CSRF必須の変更操作） | **409 Conflict** で拒否（区間なしは404）。成功時は200で `deleted`・`standard_restored`・`standard_exists` を返し、拡張ASSを最新試行を含めて `none` に戻し、通常統合ASSを動画同名へ戻す |
 | `POST /api/v1/segments/{segment_id}/comment-srt` | 同一セッションのいずれかの区間に拡張ASS `pending` / `running` がある（兄弟区間のコメント再割当を含むためセッション単位で保護） | **409 Conflict** で拒否 |
 | `POST /api/v1/segments/{segment_id}/speech` | 当該区間の拡張ASSが `pending` / `running` である | **409 Conflict** で拒否 |
 | `POST /api/v1/speech/retry-failed` | 拡張ASSが `pending` / `running` の区間 | 当該区間を競合として拒否（他区間は継続） |
@@ -92,7 +93,7 @@
 
 ## 拡張ASSのデータ契約と帰属表現
 
-拡張ファイル名は [命名規則](storage-spec.md#r-10-3)（`{stem}_extended.ass`）に従い、UTF-8 BOM付き・標準ASS（`[Script Info]` / `[V4+ Styles]` / `[Events]`）互換のテキスト形式とする。
+拡張ファイル名は [命名規則](storage-spec.md#r-10-3-ass-same-name)（動画同名の `{stem}.ass`。通常統合ASSは `{stem}_normal.ass` へ移る。旧名 `{stem}_extended.ass` は次の再生成・削除時に移行）に従い、UTF-8 BOM付き・標準ASS（`[Script Info]` / `[V4+ Styles]` / `[Events]`）互換のテキスト形式とする。
 
 ### 論理イベントモデル
 
@@ -132,8 +133,9 @@
   - アーカイブ削除・自動削除・保存先移行および同一セッションのコメントSRT／音声SRT／通常ASS更新は既存のセッション排他（`session_work_lock`）と上記「競合・排他マトリクス」で整合を保つ。拡張ASSが `pending` または `running` のセッションは削除を409で拒否し、保存先移行（`StorageMigrator`）では対象外として理由付きスキップ（`Skip`）する。
 - **永続化・ストレージ保全**：
   - `segments`（ファイル内区分補正 `timeline_shifts_json`・`timeline_shift_enabled` は `0006_timeline_shifts.py` で追加済み；拡張ASS列を次revision `0007` として追加し、`KNOWN_PRIOR_REVISIONS` 互換移行を維持、既存行は `none` で初期化）に、**公開済み成果物の組**（管理パス `extended_ass_path`・`extended_ass_volume_id`・`extended_ass_file_id`・完全／部分区分・公開日時・公開時スナップショット：入力 `speech_generation` と前回正常版由来フラグ、選択 `cue_ids` と時刻範囲、コメント同期条件 `sync_offset_ms`・`timeline_shift_enabled`・`srt_state`、使用モデル・revision・主要推論条件・形式バージョン）、**最新試行の組**（試行ID・状態 `none`/`pending`/`running`/`completed`/`partial`/`failed`/`blocked`・理由・所要時間・試行時スナップショット・`allow_partial_overwrite`・更新日時）、および `extended_ass_needs_regen` を独立して記録する（生音声や話者特徴量は保存しない。録画実体の `volume_id`/`file_id` は保存先移行時の二重管理不整合を避けるため `segments` 本体列を正とし複製しない。パス列は `*_path` 命名を維持し `GET /api/v1/speech` 等のJSON応答へ絶対パスを出さない）。
-  - 既存のセッション排他と所有・世代照合（`media_ops.py` の `SUFFIXES` へ `"extended_ass": "_extended.ass"` を追加し、`extended_ass_volume_id` / `extended_ass_file_id` で照合）を使い、公開直前に現在の入力・同期条件・所有を再確認し、一時ファイルから非上書き公開または管理済み正常版の安全置換を行う。
-  - 新規録画のパス長予約（`media.py` の `media_filename`）および既存ファイル衝突検査（`capture.py` の `_output_occupied`）は `{stem}_extended.ass`（13文字）を含む全4種字幕を基準に確保する。旧基準（`_comment.srt` 12文字）で確定済みの既存録画で拡張ASSのパスがWindows安全上限を超える場合は、既存ファイルを改名せず理由付き失敗（`failed`）として保全する。
+  - 既存のセッション排他と所有・世代照合（`media_ops.py` の `SUFFIXES` は通常統合ASSに `.ass`／`_normal.ass`、拡張ASSに `.ass`／旧名 `_extended.ass` を許し、`*_volume_id` / `*_file_id` で照合）を使い、公開直前に現在の入力・同期条件・所有を再確認し、一時ファイルから非上書き公開または管理済み正常版の安全置換を行う。
+  - **動画同名の明け渡し（2026-12-04 利用者決定）**：拡張ASSの公開時は `ass_layout:{segment_id}` を `app_state` に記録してから、動画同名の通常統合ASSを同じ実体のまま `_normal.ass` へ移し（移動先に既存ファイルがあれば公開中止）、旧名の拡張ASSがあれば動画同名へ移してから公開・置換する。公開できなかった場合と拡張ASSの削除後は、拡張ASSが動画同名に無く `.ass` が空いていれば `_normal.ass` を戻す。各移動の直後にDBの管理パス（`ass_last_good_path` を含む）を更新し、中断した場合は `reconcile_subtitle_replacements` の最後に記録のある区間だけ、DBの所有世代を候補名から探してパスを直し、上記の戻しを行う（置換の復旧が残る区間は後回し、照合できない物は動かさない）。通常統合ASSの書込先は `standard_ass_target` で決める。
+  - 新規録画のパス長予約（`media.py` の `media_filename`）は最長の `{stem}_extended.ass`（13文字）基準を維持し、既存ファイル衝突検査（`capture.py` の `_output_occupied`）は `_normal.ass` と旧名 `_extended.ass` も含める。拡張ASSの生成前と公開前は `{stem}_normal.ass` の長さで上限を判定し、超える既存録画は改名せず理由付き失敗（`failed`）として保全する。
   - アーカイブ削除・容量集計・保存先の移行・読取専用ストレージ照合のすべてに管理済み拡張ASSを含める。 [既存の置換・削除契約](storage-spec.md#d-block-1683)
 - **5画面とログの表示責務**：
   - `/subtitles`：4種字幕の個別絞り込み（`extended_ass` は `none` / `pending` / `running` / `completed` / `partial` / `failed` / `blocked`）と、最新試行・公開済み正常版・再生成必要の区別。

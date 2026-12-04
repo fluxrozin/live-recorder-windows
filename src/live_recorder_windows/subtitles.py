@@ -62,7 +62,16 @@ from .gpu_idle import (
 from .logs import stored_reason
 from .maintenance import archive_delete_phase
 from .media import Job, MediaInterrupted, MediaTools, child_environment, format_write_delta, media_write_delta_ms
-from .media_ops import publish_initial_subtitle, reconcile_subtitle_replacements, reserve_subtitle_replacement
+from .media_ops import (
+    ass_names,
+    mark_ass_layout,
+    move_ass,
+    publish_initial_subtitle,
+    reconcile_subtitle_replacements,
+    reserve_subtitle_replacement,
+    settle_ass_layout,
+    standard_ass_target,
+)
 from .models import ALLOWED_MODELS, EXTENDED_ASS_REQUIRED_MODELS
 from .speech_quality import abnormal_cue_summaries, quality_counts
 
@@ -1474,7 +1483,7 @@ class SubtitlePipeline:
                             ass_updated_at=now_iso, ass_needs_regen=True,
                         ))
                     return {"segment_id": seg_id, "ass_state": "failed", "preserved_last_good": True}
-                target = video_path.with_name(video_path.stem + ".ass")
+                target = standard_ass_target(seg)
                 existing_id = (int(seg.ass_volume_id), int(seg.ass_file_id)) if seg.ass_volume_id and seg.ass_file_id else None
                 vol, fid = _publish_or_replace(
                     target, ass_bytes, existing_path=seg.ass_path, existing_id=existing_id,
@@ -1699,6 +1708,81 @@ class SubtitlePipeline:
         self.events.notify("speech", "history", "dashboard", "system")
         return {"segment_id": seg_id, "attempt_id": attempt_id, "state": "pending"}
 
+    def delete_extended_ass(self, seg_id: str) -> dict:
+        """公開済み拡張ASSを削除し、標準ASSを動画同名の `.ass` へ戻す。"""
+        with self.engine.connect() as connection:
+            seg = connection.execute(sa.select(segments.c.session_id, segments.c.state).where(segments.c.id == seg_id)).first()
+        if seg is None or seg.state != "valid":
+            raise LookupError("保存済みの録画区間が見つかりません")
+        with self._session_lock(seg.session_id):
+            if self._archive_deletion_recorded(seg.session_id):
+                raise RuntimeError("アーカイブの削除処理が開始されているため拡張ASSを削除できません")
+            if self.migration_running and self.migration_running():
+                raise RuntimeError("保存先の移行が進行中のため拡張ASSを削除できません")
+            with self.engine.connect() as connection:
+                seg = connection.execute(sa.select(segments).where(segments.c.id == seg_id)).first()
+            if seg is None or seg.state != "valid":
+                raise LookupError("保存済みの録画区間が見つかりません")
+            if seg.extended_ass_state in ("pending", "running"):
+                raise RuntimeError("拡張ASSを待機中または生成中のため削除できません")
+            if seg.ass_state in ("pending", "running"):
+                raise RuntimeError("統合ASSの処理が完了するまでお待ちください")
+            if not reconcile_subtitle_replacements(self.engine, seg.session_id):
+                raise RuntimeError("字幕の置換状態を照合できないため削除できません")
+            with self.engine.connect() as connection:
+                seg = connection.execute(sa.select(segments).where(segments.c.id == seg_id)).one()
+            if not seg.extended_ass_path:
+                raise RuntimeError("削除できる拡張ASSはありません")
+            target = Path(seg.extended_ass_path)
+            if not volume_mounted(target):
+                raise RuntimeError("保存先ドライブが接続されていないため削除できません")
+            recorded = (
+                (int(seg.extended_ass_volume_id), int(seg.extended_ass_file_id))
+                if seg.extended_ass_volume_id and seg.extended_ass_file_id else None
+            )
+            mark_ass_layout(self.engine, seg_id)
+            try:
+                checked = checked_local_path(target)
+                current = file_identity(checked) if checked.exists() else None
+                if current is not None:
+                    if current != recorded:
+                        raise ValueError("拡張ASSファイルの所有・世代を確認できないため削除しません")
+                    remove_owned(checked, recorded)
+            except (OSError, ValueError) as exc:
+                settle_ass_layout(self.engine, seg.session_id)
+                raise RuntimeError(str(exc)[:200]) from None
+            now_iso = datetime.now(UTC).isoformat()
+            with self.engine.begin() as connection:
+                connection.execute(segments.update().where(segments.c.id == seg_id).values(
+                    extended_ass_path=None,
+                    extended_ass_volume_id=None,
+                    extended_ass_file_id=None,
+                    extended_ass_published_kind=None,
+                    extended_ass_published_at=None,
+                    extended_ass_published_snapshot_json=None,
+                    extended_ass_needs_regen=False,
+                    extended_ass_state="none",
+                    extended_ass_attempt_id=None,
+                    extended_ass_error=None,
+                    extended_ass_duration_ms=None,
+                    extended_ass_attempt_snapshot_json=None,
+                    extended_ass_allow_partial_overwrite=False,
+                    extended_ass_updated_at=now_iso,
+                ))
+            restored = settle_ass_layout(self.engine, seg.session_id)
+            with self.engine.connect() as connection:
+                ass_path = connection.scalar(sa.select(segments.c.ass_path).where(segments.c.id == seg_id))
+        _extended_view_cache.pop(str(target), None)
+        logger.info("extended ASS deleted for segment %s", seg_id)
+        self.events.notify("speech", "history", "dashboard", "system")
+        main = ass_names(Path(seg.path))[0]
+        return {
+            "segment_id": seg_id,
+            "deleted": True,
+            "standard_restored": bool(restored and ass_path and Path(ass_path) == main),
+            "standard_exists": bool(ass_path),
+        }
+
     def _mark_extended_ass(
         self, seg_id: str, *, expected_state: str, new_state: str, error: str | None = None,
         duration_ms: int | None = None,
@@ -1856,8 +1940,8 @@ class SubtitlePipeline:
             self._mark_extended_ass(seg_id, expected_state="pending", new_state="failed", error=reason)
             return {"segment_id": seg_id, "extended_ass_state": "failed", "error": reason}
         video_path = checked_local_path(Path(seg.path))
-        target = video_path.with_name(video_path.stem + "_extended.ass")
-        if len(str(target)) > EXTENDED_ASS_MAX_PATH_LEN:
+        # 拡張ASSは動画同名の `.ass`、標準ASSは `_normal.ass` へ移るため長い方で判定する
+        if len(str(ass_names(video_path)[1])) > EXTENDED_ASS_MAX_PATH_LEN:
             reason = "拡張ASSの保存先パスがWindowsの上限を超えるため生成を中止しました（既存ファイルは変更していません）"
             self._mark_extended_ass(seg_id, expected_state="pending", new_state="failed", error=reason)
             return {"segment_id": seg_id, "extended_ass_state": "failed", "error": reason}
@@ -1980,8 +2064,8 @@ class SubtitlePipeline:
                 fresh_video = checked_local_path(Path(fresh.path))
                 if file_identity(fresh_video) != (int(fresh.volume_id), int(fresh.file_id)):
                     raise ValueError("録画ファイルの所有・世代が一致しません")
-                publish_target = fresh_video.with_name(fresh_video.stem + "_extended.ass")
-                if len(str(publish_target)) > EXTENDED_ASS_MAX_PATH_LEN:
+                publish_target, normal_target, legacy_target = ass_names(fresh_video)
+                if len(str(normal_target)) > EXTENDED_ASS_MAX_PATH_LEN:
                     raise ValueError("拡張ASSの保存先パスがWindowsの上限を超えるため公開を中止しました")
                 if not reconcile_subtitle_replacements(self.engine, fresh.session_id):
                     raise ValueError("字幕の置換状態を照合できません")
@@ -2138,13 +2222,29 @@ class SubtitlePipeline:
                 (int(fresh.extended_ass_volume_id), int(fresh.extended_ass_file_id))
                 if fresh.extended_ass_volume_id and fresh.extended_ass_file_id else None
             )
+            existing_path = fresh.extended_ass_path
             try:
+                # 動画同名の `.ass` を拡張ASSへ明け渡す（標準ASSは `_normal.ass`、旧名の拡張ASSは移行）
+                mark_ass_layout(self.engine, seg_id)
+                standard_id = (
+                    (int(fresh.ass_volume_id), int(fresh.ass_file_id))
+                    if fresh.ass_volume_id and fresh.ass_file_id else None
+                )
+                if fresh.ass_path and Path(fresh.ass_path) == publish_target and standard_id:
+                    if normal_target.exists():
+                        raise ValueError(f"{normal_target.name} が既にあるため公開を中止しました（既存ファイルは変更していません）")
+                    move_ass(self.engine, seg_id, "ass", publish_target, normal_target, standard_id)
+                if existing_path and existing_id and Path(existing_path) == legacy_target and legacy_target.is_file():
+                    move_ass(self.engine, seg_id, "extended_ass", legacy_target, publish_target, existing_id)
+                    existing_path = str(publish_target)
                 vol, fid = _publish_or_replace(
-                    publish_target, ass_bytes, existing_path=fresh.extended_ass_path, existing_id=existing_id,
+                    publish_target, ass_bytes, existing_path=existing_path, existing_id=existing_id,
                     operation=(self.engine, seg_id, "extended_ass"),
                 )
             except (OSError, ValueError) as exc:
                 reason = str(exc)[:200]
+                # 公開できなかった場合は標準ASSを動画同名へ戻す（照合できない物は動かさない）
+                reconcile_subtitle_replacements(self.engine, fresh.session_id)
                 self._mark_extended_ass(seg_id, expected_state="running", new_state="failed", error=reason, duration_ms=elapsed_ms)
                 return {"segment_id": seg_id, "extended_ass_state": "failed", "error": reason}
 
