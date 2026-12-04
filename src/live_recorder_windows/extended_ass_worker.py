@@ -37,11 +37,19 @@ def verify_file_sha256(path: Path, expected_sha256: str) -> bool:
     return digest.hexdigest().lower() == expected_sha256.lower()
 
 
+def _cpu_session(ort, model_file: Path):
+    """録画・コメント取得へCPUを残すため、スレッド数を物理コア相当の半分へ制限したCPUセッションを作る。"""
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = max(1, (os.cpu_count() or 2) // 4)
+    options.inter_op_num_threads = 1
+    return ort.InferenceSession(str(model_file), sess_options=options, providers=["CPUExecutionProvider"])
+
+
 def _run_pyannote_timeline(wav_path: Path, model_file: Path, duration_ms: int) -> tuple[np.ndarray, np.ndarray, float]:
     """CPU上の pyannote-seg-3 で全編の (speech_prob, overlap_prob, frame_ms) を算出する。"""
     import onnxruntime as ort
 
-    sess = ort.InferenceSession(str(model_file), providers=["CPUExecutionProvider"])
+    sess = _cpu_session(ort, model_file)
     try:
         input_name = sess.get_inputs()[0].name
         # 10秒窓・5秒ステップで全編をスライス推論してフレーム単位で平均統合する
@@ -89,7 +97,7 @@ def _extract_embeddings(
     """CPU上の WeSpeaker ResNet34-LM で指定区間群の L2 正規化256次元埋め込みを抽出する。"""
     import onnxruntime as ort
 
-    sess = ort.InferenceSession(str(model_file), providers=["CPUExecutionProvider"])
+    sess = _cpu_session(ort, model_file)
     try:
         input_name = sess.get_inputs()[0].name
         out: dict[int, np.ndarray] = {}

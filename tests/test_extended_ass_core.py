@@ -26,6 +26,7 @@ from live_recorder_windows.extended_ass_audio import (
     find_unrecognized_candidates,
     is_repetition_loop_text,
     l2_normalize,
+    labelled_centroids,
     normalize_for_reasr,
     powerset_to_speech_and_overlap,
     read_wav_slice_float32,
@@ -256,6 +257,26 @@ def test_audio_math_clustering_attribution_and_reasr_filters(tmp_path):
     assert p_by_id[4]["speaker_role"] == "unknown"
     assert p_by_id[5]["speaker_role"] == "unknown" and p_by_id[5]["sample_flagged"] is True
 
+    # 参照に近いが対象と断定できない自動クラスタ（類似度0.50〜0.65）は判定ガードとして残し、
+    # 単独配信フォールバックで声の似た他話者を T01 へ誤帰属しない
+    g_vec = l2_normalize(np.array([0.53, float(np.sqrt(1 - 0.53 ** 2)), 0.0, 0.0], dtype=np.float32))
+    assert 0.52 <= cosine_similarity(g_vec, t_vec) < 0.55
+    g_cues = [{"index": i, "start_ms": i * 3000, "end_ms": i * 3000 + 2000, "text": f"発話{i}"} for i in range(1, 9)]
+    g_embs = {1: t_vec, 2: t_vec, 3: t_vec, 4: g_vec, 5: g_vec, 6: g_vec, 7: g_vec, 8: t_vec}
+    ref, centroids = build_speaker_centroids(cues=g_cues, embeddings=g_embs, sample_ids=[1, 2, 3])
+    assert [sid for sid, _ in centroids] == ["G01"] and labelled_centroids(centroids) == []
+    assert classify_embedding(g_vec, ref, []) == ("target_candidate", "T01")  # 修正前の単独配信判定（誤帰属）
+    assert classify_embedding(g_vec, ref, centroids) == ("unknown", None)
+    guarded = {row["cue_id"]: row for row in attribute_standard_cues(
+        cues=g_cues, sample_ids=[1, 2, 3], embeddings=g_embs,
+    )["attributed"]}
+    assert guarded[7]["speaker_role"] == "unknown" and guarded[7]["speaker_id"] is None
+    assert guarded[8]["speaker_role"] == "target_candidate"
+    # ガードは話者IDを持つ対抗話者より優先されず、対抗話者に近いcueは従来どおり S01
+    mixed_centroids = [("G01", g_vec), ("S01", o_vec)]
+    assert classify_embedding(o_vec, t_vec, mixed_centroids) == ("other", "S01")
+    assert labelled_centroids(mixed_centroids)[0][0] == "S01"
+
     # 単独配信フォールバック・極短/混線サンプル検査・切替検知
     assert build_speaker_centroids(cues=cues, embeddings={}, sample_ids=[1]) == (None, [])
     assert classify_embedding(t_vec, None, []) == ("unknown", None)
@@ -445,9 +466,16 @@ def test_extended_ass_worker_pipeline_and_cli_exit_codes(tmp_path, monkeypatch):
         _run_pyannote_timeline,
     )
 
+    created_options: list = []
+
+    class FakeSessionOptions:
+        intra_op_num_threads = 0
+        inter_op_num_threads = 0
+
     class FakeSession:
-        def __init__(self, path, providers=None):
+        def __init__(self, path, sess_options=None, providers=None):
             self.path = str(path)
+            created_options.append(sess_options)
 
         def get_inputs(self):
             return [SimpleNamespace(name="input_values" if "py" in self.path else "feats")]
@@ -473,12 +501,21 @@ def test_extended_ass_worker_pipeline_and_cli_exit_codes(tmp_path, monkeypatch):
     wav_long = tmp_path / "long.wav"
     _write_test_wav(wav_long, seconds=12.0)
     with monkeypatch.context() as mp:
-        mp.setitem(sys.modules, "onnxruntime", SimpleNamespace(InferenceSession=FakeSession))
+        mp.setitem(sys.modules, "onnxruntime", SimpleNamespace(
+            InferenceSession=FakeSession, SessionOptions=FakeSessionOptions,
+        ))
         mp.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=FakeWhisperModel))
+        mp.setattr("live_recorder_windows.extended_ass_worker.os.cpu_count", lambda: 16)
         sp, ov, fms = _run_pyannote_timeline(wav_long, py_file, 12_000)
         assert sp.shape[0] >= 50 and fms == 200.0 and float(np.mean(sp)) > 0.8 and ov.shape == sp.shape
         embs = _extract_embeddings(wav_long, ws_file, [(1, 0, 1000), (2, 0, 10)])
         assert 1 in embs and 2 not in embs
+        # 録画・コメント取得へCPUを残すため、両セッションともスレッド数を制限する
+        assert len(created_options) == 2
+        assert all(o.intra_op_num_threads == 4 and o.inter_op_num_threads == 1 for o in created_options)
+        mp.setattr("live_recorder_windows.extended_ass_worker.os.cpu_count", lambda: None)
+        _extract_embeddings(wav_long, ws_file, [(1, 0, 1000)])
+        assert created_options[-1].intra_op_num_threads == 1
         cands = [{"pad_start_ms": 0, "pad_end_ms": 1000}, {"pad_start_ms": 0, "pad_end_ms": 10}]
         rec = _run_local_reasr(wav_long, cands, str(tmp_path), "ja", "cpu", "int8", [])
         assert len(rec) == 1 and rec[0]["text"] == "局所再認識の発話"
@@ -503,3 +540,73 @@ def test_extended_ass_worker_pipeline_and_cli_exit_codes(tmp_path, monkeypatch):
     # EA-R5: duration_ms 端数でも床丸めで End <= duration_ms を厳密保証
     assert clamp_ass_cs_pair(10_006, 10_006, 10_006) == (999, 1000)
     assert clamp_ass_cs_pair(9_995, 10_009, 10_009) == (999, 1000)
+
+
+def test_cluster_input_is_capped_by_even_time_subsampling(monkeypatch):
+    """O(n^3) の凝集クラスタリングへ渡すcue数を上限内へ時刻順の等間隔間引きで抑える。"""
+    import live_recorder_windows.extended_ass_audio as audio
+
+    seen: list[int] = []
+    real = audio.agglomerative_cosine_clusters
+
+    def spy(mat, threshold):
+        seen.append(int(mat.shape[0]))
+        return real(mat, threshold)
+
+    monkeypatch.setattr(audio, "CLUSTER_MAX_CUES", 10)
+    monkeypatch.setattr(audio, "agglomerative_cosine_clusters", spy)
+    t_vec = l2_normalize(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32))
+    o_vec = l2_normalize(np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32))
+    cues = [{"index": i, "start_ms": i * 3000, "end_ms": i * 3000 + 2000, "text": "x"} for i in range(1, 41)]
+    embs = {i: (t_vec if i % 2 else o_vec) for i in range(1, 41)}
+    ref, centroids = audio.build_speaker_centroids(cues=cues, embeddings=embs, sample_ids=[1, 3, 5])
+    assert seen and all(n == 10 for n in seen)
+    # 間引き後も両話者が残り、対抗話者 S01 が構築される
+    assert cosine_similarity(ref, t_vec) > 0.99 and [sid for sid, _ in centroids] == ["S01"]
+
+
+def test_extended_ass_subprocess_runs_below_normal_priority(tmp_path, monkeypatch):
+    """拡張ASS推論子は録画・コメント取得を妨げないよう通常未満の優先度で起動する。"""
+    import subprocess
+    import threading
+
+    import live_recorder_windows.subtitles as subtitles_mod
+
+    launched: dict = {}
+
+    class FakeTools:
+        def extract_wav(self, _video, wav, *_args, **_kwargs):
+            _write_test_wav(wav, seconds=0.1)
+
+    class FakeProc:
+        returncode = 0
+
+        def __init__(self, args, **kwargs):
+            launched["creationflags"] = kwargs.get("creationflags", 0)
+            Path(args[-1]).write_text(json.dumps({"standard_events": []}), encoding="utf-8")
+
+        def poll(self):
+            return 0
+
+    class FakeJob:
+        handle = None
+
+        def attach(self, _proc):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(subtitles_mod.subprocess, "Popen", FakeProc)
+    monkeypatch.setattr(subtitles_mod, "Job", FakeJob)
+    fake_self = SimpleNamespace(
+        work_dir=str(tmp_path),
+        settings={"recording": {"ffmpeg": {"log_level": "error"}}},
+        _stop=threading.Event(),
+    )
+    status, payload, _reason = subtitles_mod.SubtitlePipeline._run_extended_ass_subprocess(
+        fake_self, FakeTools(), tmp_path / "video.mp4", {"standard_cues": []}, 30.0,
+    )
+    assert status == "ok" and payload == {"standard_events": []}
+    assert launched["creationflags"] & subprocess.BELOW_NORMAL_PRIORITY_CLASS
+    assert launched["creationflags"] & subprocess.CREATE_NO_WINDOW

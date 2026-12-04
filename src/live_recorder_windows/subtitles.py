@@ -1744,7 +1744,8 @@ class SubtitlePipeline:
                         [sys.executable, "-I", "-X", "utf8", "-m", "live_recorder_windows.extended_ass_worker",
                          str(wav), str(req_file), str(out_file)],
                         stdout=subprocess.DEVNULL, stderr=stderr_fp, env=child_environment(),
-                        creationflags=subprocess.CREATE_NO_WINDOW,
+                        # 録画・コメント取得を優先させるため推論子は通常より低い優先度で動かす
+                        creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS,
                     )
                     job.attach(proc)
                     while proc.poll() is None:

@@ -19,7 +19,12 @@ CLUSTER_MIN_CUE_MS = 1_500
 CLUSTER_MAX_CUE_MS = 20_000
 CLUSTER_SIM_THRESHOLD = 0.55
 CLUSTER_SIM_FALLBACK = 0.50
+# 凝集クラスタリングは O(n^3) のため、対象cueを時刻順の等間隔間引きで上限内に収める（重心構築のみに使用）
+CLUSTER_MAX_CUES = 2_000
 SAMPLE_BLEND_THRESHOLD = 0.65
+# 参照との類似度が [TARGET_SIM_THRESHOLD, SAMPLE_BLEND_THRESHOLD) の自動クラスタは、対象とも他話者とも
+# 断定できないため話者IDを付けない判定ガードとして保持する（単独配信フォールバックでの誤帰属防止）
+GUARD_ID_PREFIX = "G"
 TARGET_SIM_THRESHOLD = 0.50
 OTHER_SIM_THRESHOLD = 0.50
 CONTRAST_MARGIN_THRESHOLD = 0.10
@@ -216,7 +221,10 @@ def speech_balanced_halves(
 
 
 def agglomerative_cosine_clusters(embeddings: np.ndarray, threshold: float) -> list[list[int]]:
-    """平均連結の貪欲コサイン凝集クラスタリング（大きいクラスタ順）。"""
+    """L2正規化重心同士のコサイン類似度で併合する貪欲凝集クラスタリング（大きいクラスタ順）。
+
+    併合ごとに重心の類似度行列を再計算するため O(n^3)。呼び出し側で件数上限を設ける。
+    """
     n = int(embeddings.shape[0])
     if n == 0:
         return []
@@ -249,7 +257,11 @@ def build_speaker_centroids(
     sample_ids: list[int],
     overlap_ratios: dict[int, float] | None = None,
 ) -> tuple[np.ndarray | None, list[tuple[str, np.ndarray]]]:
-    """利用者サンプルを必須アンカー ref_target とし、対抗話者クラスタ重心を構築する。"""
+    """利用者サンプルを必須アンカー ref_target とし、対抗話者クラスタ重心を構築する。
+
+    戻り値の重心一覧には、話者IDを付ける対抗話者 `S0x` と、参照に近いが対象と断定できない
+    判定ガード `G0x` が含まれる（`labelled_centroids` で `S0x` だけを取り出せる）。
+    """
     sample_vecs = [embeddings[cid] for cid in sample_ids if cid in embeddings]
     if not sample_vecs:
         return None, []
@@ -264,6 +276,9 @@ def build_speaker_centroids(
     ]
     if len(clean_ids) < 3:
         return ref_target, []
+    if len(clean_ids) > CLUSTER_MAX_CUES:
+        picks = np.unique(np.linspace(0, len(clean_ids) - 1, CLUSTER_MAX_CUES).round().astype(int))
+        clean_ids = [clean_ids[int(i)] for i in picks]
 
     min_size = max(3, min(15, int(len(clean_ids) * 0.08)))
     mat = np.stack([embeddings[cid] for cid in clean_ids], axis=0)
@@ -274,6 +289,7 @@ def build_speaker_centroids(
     other_centroids: list[tuple[str, np.ndarray]] = []
     target_blend: list[np.ndarray] = list(sample_vecs)
     other_idx = 1
+    guard_idx = 1
     for cls in clusters:
         centroid = l2_normalize(np.mean(mat[cls], axis=0))
         sim_to_ref = cosine_similarity(centroid, ref_target)
@@ -282,8 +298,16 @@ def build_speaker_centroids(
         elif sim_to_ref < TARGET_SIM_THRESHOLD:
             other_centroids.append((f"S{other_idx:02d}", centroid))
             other_idx += 1
+        else:
+            other_centroids.append((f"{GUARD_ID_PREFIX}{guard_idx:02d}", centroid))
+            guard_idx += 1
     final_target = l2_normalize(np.mean(target_blend, axis=0))
     return final_target, other_centroids
+
+
+def labelled_centroids(centroids: list[tuple[str, np.ndarray]]) -> list[tuple[str, np.ndarray]]:
+    """判定ガード `G0x` を除き、話者IDを付ける対抗話者 `S0x` の重心だけを返す。"""
+    return [(sid, vec) for sid, vec in centroids if not sid.startswith(GUARD_ID_PREFIX)]
 
 
 def evaluate_sample_quality(
@@ -335,7 +359,11 @@ def classify_embedding(
     ref_target: np.ndarray | None,
     other_centroids: list[tuple[str, np.ndarray]],
 ) -> tuple[str, str | None]:
-    """単一埋め込みを (speaker_role, speaker_id) へ分類する。"""
+    """単一埋め込みを (speaker_role, speaker_id) へ分類する。
+
+    判定ガード `G0x` が1件でもあれば単独配信フォールバックを使わず対比マージン判定とし、
+    最も近い重心がガードの場合は話者IDを付けず unknown とする。
+    """
     if ref_target is None:
         return "unknown", None
     sim_t = cosine_similarity(vec, ref_target)
@@ -348,7 +376,11 @@ def classify_embedding(
     margin = sim_t - best_other_sim
     if sim_t >= TARGET_SIM_THRESHOLD and margin >= CONTRAST_MARGIN_THRESHOLD:
         return "target_candidate", "T01"
-    if best_other_sim >= OTHER_SIM_THRESHOLD and margin <= -CONTRAST_MARGIN_THRESHOLD:
+    if (
+        best_other_sim >= OTHER_SIM_THRESHOLD
+        and margin <= -CONTRAST_MARGIN_THRESHOLD
+        and not best_other_id.startswith(GUARD_ID_PREFIX)
+    ):
         return "other", best_other_id
     return "unknown", None
 
@@ -393,11 +425,13 @@ def attribute_standard_cues(
     ref_target, other_centroids = build_speaker_centroids(
         cues=cues, embeddings=embeddings, sample_ids=sample_ids, overlap_ratios=overlap_ratios,
     )
+    # サンプル品質検査と話者切替検知は従来どおり話者IDを持つ対抗クラスタだけで判定する（ガードは帰属判定専用）
+    speaker_centroids = labelled_centroids(other_centroids)
     sample_issues = evaluate_sample_quality(
         cues_by_id=cues_by_id,
         sample_ids=sample_ids,
         embeddings=embeddings,
-        other_centroids=other_centroids,
+        other_centroids=speaker_centroids,
         subwindow_embeddings=subwindow_embeddings,
         ref_target=ref_target,
     )
@@ -452,7 +486,7 @@ def attribute_standard_cues(
 
         if dur >= SWITCH_MIN_CUE_MS and subwindow_embeddings and cid in subwindow_embeddings:
             v1, v2 = subwindow_embeddings[cid]
-            if detect_speaker_switch(v1, v2, ref_target, other_centroids):
+            if detect_speaker_switch(v1, v2, ref_target, speaker_centroids):
                 attributed.append({
                     "cue_id": cid,
                     "start_ms": int(cue["start_ms"]),
