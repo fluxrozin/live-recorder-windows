@@ -2,11 +2,28 @@
 
 from __future__ import annotations
 
+import os
 import socket
+import tempfile
 import threading
 from pathlib import Path
 
 import pytest
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_configure(config: pytest.Config) -> None:
+    # Windows sandbox temp paths can consume the media filename budget before
+    # tests add their own directories. xdist isolates workers below basetemp.
+    if os.name != "nt" or config.option.basetemp is not None or os.environ.get("PYTEST_DEBUG_TEMPROOT"):
+        return
+    cache = config.rootpath / ".pytest_cache"
+    if len(str(cache)) + 16 >= len(tempfile.gettempdir()):
+        return
+    cache.mkdir(exist_ok=True)
+    work = tempfile.TemporaryDirectory(prefix="pt-", dir=cache)
+    config.add_cleanup(work.cleanup)
+    config.option.basetemp = str(Path(work.name) / "t")
 
 
 class LocalFileServer:

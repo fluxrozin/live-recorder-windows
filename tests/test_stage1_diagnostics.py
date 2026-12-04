@@ -8,10 +8,12 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from live_recorder_windows import health
-from live_recorder_windows.database import broadcasts, collection_gaps, open_database, sessions
+from live_recorder_windows.database import app_state, broadcasts, collection_gaps, open_database, sessions
 from live_recorder_windows.monitor import MonitorScheduler, ProbeResult
-from live_recorder_windows.recorder import Recorder
+from live_recorder_windows.recorder import Events, Recorder
 from live_recorder_windows.subtitles import speech_timing_summary
 
 REPO = Path(__file__).resolve().parents[1]
@@ -49,6 +51,22 @@ def test_health_record_counts_streaks_and_throttles_success_writes(tmp_path):
 
         health.record(engine, "fixture", "recording", False, "ignored")  # 対象外のサービスは記録しない
         assert {r["platform"] for r in health.snapshot(engine)} == {"tiktok", "twitcasting"}
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("raw", ["{", "[]", '{"last_success_at":"invalid"}'])
+def test_health_replaces_unreadable_saved_state_on_next_success(tmp_path, raw):
+    engine = _engine(tmp_path)
+    try:
+        with engine.begin() as connection:
+            connection.execute(app_state.insert().values(key="health:tiktok:signing", value=raw))
+        now = datetime(2026, 12, 5, tzinfo=UTC)
+        health.record(engine, "tiktok", "signing", True, now=now)
+        row = _row(engine, "tiktok", "signing")
+        assert row["last_success_at"] == now.isoformat()
+        assert row["recorded"] and not row["degraded"]
+        assert row["failures"] == row["streak"] == 0
     finally:
         engine.dispose()
 
@@ -120,6 +138,24 @@ def test_recorder_health_counts_only_attempted_failures(tmp_path):
         record(recorder, item("e" * 32), None)
         assert _row(engine, "tiktok", "recording")["streak"] == 0
         assert _row(engine, "tiktok", "comment")["last_reason"] == "sign_rejected"
+    finally:
+        engine.dispose()
+
+
+def test_recording_history_applies_local_date_and_exclusive_utc_bounds(tmp_path):
+    engine = _engine(tmp_path)
+    try:
+        _session(engine, "kept", mode="instant")
+        _session(engine, "other-mode", mode="auto")
+        _session(engine, "other-state", mode="instant", recording_state="valid")
+        recorder = Recorder(None, None, engine, tmp_path, None, Events())
+        filters = {"platform": "tiktok", "mode": "instant", "account": "caster", "state": "held"}
+        rows, total = recorder.history(1, 10, **filters, date_from="2026-12-05", date_to="2026-12-05")
+        assert total == 1 and [row["id"] for row in rows] == ["kept"]
+        rows, total = recorder.history(
+            1, 10, **filters, date_from_utc="2026-12-04T00:00:00+00:00", date_to_utc="2026-12-05T00:00:00+00:00",
+        )
+        assert rows == [] and total == 0
     finally:
         engine.dispose()
 

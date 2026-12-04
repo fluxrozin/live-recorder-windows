@@ -110,6 +110,38 @@ def test_0004_upgrade_preserves_duplicate_rows_and_holds_migration(tmp_path):
             db.execute("UPDATE segments SET segment_no = 1 WHERE id = 'b'")
 
 
+@pytest.mark.parametrize("revision", ["0002", "0003", "0007"])
+def test_upgrade_recreates_missing_schema_and_preserves_recording_rows(tmp_path, revision):
+    from contextlib import closing
+
+    from live_recorder_windows.database import SCHEMA_REVISION, open_database
+
+    path = tmp_path / "prior.sqlite3"
+    open_database(path, 1000).dispose()
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("INSERT INTO broadcasts(id, platform, external_id, account, title) VALUES (1, 'fixture', '1', 'loopback', '')")
+        db.execute("""INSERT INTO sessions(id, broadcast_id, started_at, recording_state, comment_state)
+                      VALUES ('session', 1, '2026-11-01T00:00:00+00:00', 'held', 'failed')""")
+        db.execute("INSERT INTO segments(id, session_id, state, temporary_path) VALUES ('part', 'session', 'held', 'keep.part')")
+        if revision == "0007":
+            db.execute("ALTER TABLE segments DROP COLUMN head_lead_ms")
+        else:
+            db.execute("DROP TABLE collection_gaps")
+            db.execute("ALTER TABLE segments DROP COLUMN last_write_at")
+            if revision == "0002":
+                db.execute("DROP INDEX ix_comments_session_time")
+        db.execute("UPDATE alembic_version SET version_num = ?", (revision,))
+
+    open_database(path, 1000).dispose()
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (SCHEMA_REVISION,)
+        assert db.execute("SELECT temporary_path, last_write_at, head_lead_ms FROM segments").fetchall() == [
+            ("keep.part", None, None),
+        ]
+        assert db.execute("SELECT count(*) FROM collection_gaps").fetchone() == (0,)
+        assert "ix_comments_session_time" in {row[1] for row in db.execute("PRAGMA index_list(comments)")}
+
+
 @pytest.mark.serial  # 専用バックエンドが固定ポートを1つ所有する。
 def test_instant_recording_vertical_path_through_http(tmp_path, local_file_server):
     if sys.platform != "win32":

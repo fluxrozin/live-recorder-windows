@@ -3,6 +3,7 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -345,7 +346,14 @@ def test_server_start_uses_selector_event_loop_on_windows(tmp_path, monkeypatch)
     assert seen and "Selector" in seen[0]
 
 
-def test_deleted_local_area_is_uninitialized_until_initialize(tmp_path, monkeypatch):
+@pytest.fixture
+def local_appdata_outside_checkout():
+    # Normal operation rejects LOCALAPPDATA inside the project checkout.
+    with tempfile.TemporaryDirectory() as directory:
+        yield Path(directory)
+
+
+def test_deleted_local_area_is_uninitialized_until_initialize(local_appdata_outside_checkout, monkeypatch):
     if sys.platform != "win32":
         pytest.skip("Windows local app data paths")
     import shutil
@@ -353,9 +361,7 @@ def test_deleted_local_area_is_uninitialized_until_initialize(tmp_path, monkeypa
     from live_recorder_windows.recovery import inspect
     from live_recorder_windows.runtime import Target, effective_config
 
-    local = tmp_path.resolve() / "Local"
-    local.mkdir()
-    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    monkeypatch.setenv("LOCALAPPDATA", str(local_appdata_outside_checkout))
     repo = Path(__file__).resolve().parents[1]
     target = Target.resolve(repo)
 
@@ -393,6 +399,27 @@ def test_deleted_local_area_is_uninitialized_until_initialize(tmp_path, monkeypa
     assert ready["reason"] == "ready"
     assert ready["state"] == "inspection_only"
     assert ready["safely_stopped"] is True
+
+
+def test_recovery_inspection_reports_port_conflict_without_mutating_target(tmp_path):
+    from live_recorder_windows.recovery import inspect
+    from live_recorder_windows.runtime import Target
+
+    root = tmp_path / "recovery"
+    with socket.socket() as listener:
+        if sys.platform == "win32":
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        prepare_dedicated(Path.cwd(), root, listener.getsockname()[1])
+        target = Target.resolve(root)
+        original = target.config.read_bytes()
+        report = inspect(target)
+
+    assert report["state"] == "held" and report["reason"] == "port_in_use"
+    assert report["safely_stopped"] is True
+    assert target.config.read_bytes() == original
+    assert not target.endpoint.exists() and not target.run_lock.exists()
 
 
 def test_session_control_handler_marks_only_session_end():

@@ -53,13 +53,13 @@
 uv run --locked pytest -n auto -m "not serial and not live and not hardware" --cov --cov-report=term-missing
 if ($LASTEXITCODE -eq 0) {
   uv run --locked pytest -n 0 -m "serial and not live and not hardware" --cov --cov-append --cov-report=term-missing --cov-report=html
-}
-if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 5) {
-  uv run --locked python -c "from tests.coverage_floor import assert_module_floor; assert_module_floor()"
+  if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 5) {
+    uv run --locked python -c "from tests.coverage_floor import assert_module_floor; assert_module_floor()"
+  }
 }
 ```
 
-最後のコマンドは、計測された各ソースファイルが 80% 以上であるときだけ終了コード 0 です。2本目が収集 0 件で終了コード 5 のときは、`serial` が無い状態です。そのときの全体は 1本目です。HTML も要るときは、1本目に `--cov-report=html` を足して先頭からやり直します。
+最後のコマンドは、`src/live_recorder_windows/` 以下の各 Python ファイル（Alembic マイグレーションを含む）が、行と分岐を合わせたカバレッジで 80% 以上のときだけ終了コード 0 です。2本目が収集 0 件で終了コード 5 のときは、`serial` が無い状態です。そのときの全体は 1本目です。HTML も要るときは、1本目に `--cov-report=html` を足して先頭からやり直します。
 
 終了コードが 0 でも、`skip` がある試験は未実施です。
 

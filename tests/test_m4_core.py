@@ -8,7 +8,7 @@ import pytest
 
 from live_recorder_windows.capture import Broadcast, Comment, safe_streamer_dir
 from live_recorder_windows.configuration import read_toml
-from live_recorder_windows.database import broadcasts, open_database, sessions
+from live_recorder_windows.database import broadcasts, open_database, sessions, streamers
 from live_recorder_windows.monitor import MonitorScheduler, ProbeResult, max_patrol_interval_seconds
 from live_recorder_windows.recorder import Events
 from live_recorder_windows.retry_budget import (
@@ -147,6 +147,23 @@ def test_twitcasting_colon_usernames_and_encoded_urls(tmp_path):
     try:
         folder = safe_streamer_dir(engine, "g:10891234567890")
         assert ":" not in folder and folder.startswith("g_10891234567890_")
+    finally:
+        engine.dispose()
+
+
+def test_registration_compacts_sort_orders_without_changing_existing_order(tmp_path):
+    engine = open_database(tmp_path / "app.sqlite3", 5000)
+    try:
+        first = create_streamer(engine, platform="tiktok", identifier="first")
+        second = create_streamer(engine, platform="twitcasting", identifier="second")
+        with engine.begin() as connection:
+            connection.execute(streamers.update().where(streamers.c.id == first["id"]).values(sort_order=2_000_000_000))
+        third = create_streamer(engine, platform="tiktok", identifier="third")
+        rows, revision = list_streamers(engine, order_mode="custom")
+        assert [(row["id"], row["sort_order"]) for row in rows] == [
+            (second["id"], 1), (first["id"], 2), (third["id"], 3),
+        ]
+        assert revision == 3
     finally:
         engine.dispose()
 
