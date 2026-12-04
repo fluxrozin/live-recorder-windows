@@ -430,6 +430,41 @@ def render_ass(
     return body.encode("utf-8-sig"), omitted
 
 
+def _preview_window(start: int, end: int, others: list[tuple[int, int]], duration: int) -> tuple[int, int]:
+    """試聴の切り出し範囲。発話本体を上限30秒まで最優先で確保し、残り枠で隣の発話に入らない前後余白を配分する。"""
+    if end <= start or start < 0 or (duration and start >= duration):
+        raise ValueError("発話の時刻範囲が無効です")
+    body_end = min(end, start + PREVIEW_MAX_MS)
+    if duration:
+        body_end = min(body_end, duration)
+    slack = max(0, PREVIEW_MAX_MS - (body_end - start))
+    before = [o_end for _, o_end in others if o_end <= start]
+    after = [o_start for o_start, _ in others if o_start >= end]
+    min_start = max([0, start - PREVIEW_PAD_MS, *before])
+    max_end = min([body_end + PREVIEW_PAD_MS, *after])
+    if duration:
+        max_end = min(max_end, duration)
+    want_before = max(0, start - min_start)
+    want_after = max(0, max_end - body_end)
+    if want_before + want_after <= slack:
+        pad_before, pad_after = want_before, want_after
+    else:
+        half = slack // 2
+        pad_before = min(want_before, half)
+        pad_after = min(want_after, slack - pad_before)
+        pad_before = min(want_before, slack - pad_after)
+    return start - pad_before, body_end + pad_after
+
+
+def extended_ass_generation(seg) -> str | None:
+    """公開済み拡張ASSの世代（所有識別子）。置換公開でファイル識別子が変わると別世代になる。"""
+    get = seg.get if isinstance(seg, dict) else (lambda key: getattr(seg, key, None))
+    vol, fid = get("extended_ass_volume_id"), get("extended_ass_file_id")
+    if not get("extended_ass_path") or not vol or not fid:
+        return None
+    return f"{int(vol)}-{int(fid)}"
+
+
 _EXTENDED_VIEW_MAX_BYTES = 64 * 1024 * 1024
 _extended_view_cache: dict[str, tuple[tuple, dict]] = {}
 
@@ -2486,6 +2521,7 @@ class SubtitlePipeline:
             rows.append(row)
         return {
             "ext_reason": reason,
+            "ext_generation": extended_ass_generation(seg) if parsed else None,
             "ext_header": header,
             "ext_rows": rows,
             "ext_total": len(filtered),
@@ -2536,55 +2572,82 @@ class SubtitlePipeline:
                 cue = next((item for item in cues if int(item["index"]) == cue_index), None)
                 if cue is None:
                     raise ValueError("指定した発話が見つかりません")
-                duration = int(seg.duration_ms or 0)
-                start, end = int(cue["start_ms"]), int(cue["end_ms"])
-                if end <= start or start < 0 or (duration and start >= duration):
-                    raise ValueError("発話の時刻範囲が無効です")
-                # cue本体を上限30秒まで最優先で確保し、残り枠で隣の発話に入らない前後余白を配分する
-                body_end = min(end, start + PREVIEW_MAX_MS)
-                if duration:
-                    body_end = min(body_end, duration)
-                slack = max(0, PREVIEW_MAX_MS - (body_end - start))
-                before = [int(item["end_ms"]) for item in cues if item is not cue and int(item["end_ms"]) <= start]
-                after = [int(item["start_ms"]) for item in cues if item is not cue and int(item["start_ms"]) >= end]
-                min_start = max([0, start - PREVIEW_PAD_MS, *before])
-                max_end = min([body_end + PREVIEW_PAD_MS, *after])
-                if duration:
-                    max_end = min(max_end, duration)
-                want_before = max(0, start - min_start)
-                want_after = max(0, max_end - body_end)
-                if want_before + want_after <= slack:
-                    pad_before, pad_after = want_before, want_after
-                else:
-                    half = slack // 2
-                    pad_before = min(want_before, half)
-                    pad_after = min(want_after, slack - pad_before)
-                    pad_before = min(want_before, slack - pad_after)
-                clip_start = start - pad_before
-                clip_end = body_end + pad_after
-                video = Path(seg.path)
-                try:
-                    if file_identity(video) != (int(seg.volume_id), int(seg.file_id)):
-                        raise RuntimeError("元の録画を利用できません")
-                except (OSError, TypeError, ValueError):
-                    raise RuntimeError("元の録画を利用できません") from None
-                try:
-                    tools = MediaTools.resolve(self.settings["paths"]["ffmpeg_bin"])
-                except (OSError, ValueError) as exc:
-                    raise RuntimeError(f"FFmpegを利用できません: {exc}") from None
-                if check_only:
-                    return None
-                with tempfile.TemporaryDirectory(dir=self.work_dir, prefix=".preview-") as tmpdir:
-                    clip = Path(tmpdir) / "preview.wav"
-                    try:
-                        tools.extract_clip(video, clip, clip_start, clip_end, PREVIEW_TIMEOUT_SECONDS)
-                        return clip.read_bytes()
-                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-                        logger.warning("speech preview failed segment_id=%s cue=%s reason=%s", segment_id, cue_index, exc)
-                        raise RuntimeError("試聴用の音声を切り出せませんでした") from None
+                ranges = [(int(item["start_ms"]), int(item["end_ms"])) for item in cues if item is not cue]
+                clip_start, clip_end = _preview_window(int(cue["start_ms"]), int(cue["end_ms"]), ranges, int(seg.duration_ms or 0))
+                return self._cut_preview(seg, clip_start, clip_end, check_only=check_only, log_ref=f"cue={cue_index}")
         finally:
             if acquired:
                 self._preview_slot.release()
+
+    def extended_event_preview(
+        self, segment_id: str, event_id: str, generation: str, *, check_only: bool = False,
+    ) -> bytes | None:
+        """公開済み拡張ASSに実在する発話イベントの媒体範囲を、確定録画から前後の余白付きで切り出す。
+
+        所有・世代を照合できた管理済み拡張ASSの `Dialogue`（Style=Speech）だけを対象にし、任意の時刻は受け付けない。
+        LookupError=区間なし、ValueError=イベント・範囲の不正、RuntimeError=世代不一致・削除中・録画を利用できない・切り出し失敗。
+        """
+        with self.engine.connect() as connection:
+            seg = connection.execute(sa.select(segments).where(segments.c.id == segment_id)).first()
+            sess = (
+                connection.execute(sa.select(sessions.c.ended_at).where(sessions.c.id == seg.session_id)).first()
+                if seg is not None else None
+            )
+        if seg is None or seg.state != "valid" or not seg.path or sess is None or sess.ended_at is None:
+            raise LookupError("対象の録画区間が見つかりません")
+        acquired = False
+        if not check_only:
+            if not self._preview_slot.acquire(timeout=PREVIEW_WAIT_SECONDS):
+                raise RuntimeError("別の試聴を準備中です。少し待ってから再生してください")
+            acquired = True
+        try:
+            with self._session_lock(seg.session_id):
+                if self._archive_deletion_recorded(seg.session_id):
+                    raise RuntimeError("アーカイブの削除処理が開始されているため試聴できません")
+                with self.engine.connect() as connection:
+                    seg = connection.execute(sa.select(segments).where(segments.c.id == segment_id)).first()
+                if seg is None or seg.state != "valid" or not seg.path:
+                    raise LookupError("対象の録画区間が見つかりません")
+                if not seg.extended_ass_path or generation != extended_ass_generation(seg):
+                    raise RuntimeError("拡張ASSが更新されました。表示を更新してください")
+                parsed = _read_extended_ass(seg.extended_ass_path, seg.extended_ass_volume_id, seg.extended_ass_file_id)
+                if parsed is None:
+                    raise RuntimeError("拡張ASSを読み取れません")
+                speech = [item for item in parsed["events"] if item["kind"] == "speech"]
+                event = next((item for item in speech if item["event_id"] == event_id), None)
+                if event is None:
+                    raise ValueError("指定した発話が見つかりません")
+                ranges = [(int(item["start_ms"]), int(item["end_ms"])) for item in speech if item is not event]
+                clip_start, clip_end = _preview_window(
+                    int(event["start_ms"]), int(event["end_ms"]), ranges, int(seg.duration_ms or 0),
+                )
+                return self._cut_preview(seg, clip_start, clip_end, check_only=check_only, log_ref=f"event={event_id}")
+        finally:
+            if acquired:
+                self._preview_slot.release()
+
+    def _cut_preview(self, seg, clip_start: int, clip_end: int, *, check_only: bool, log_ref: str) -> bytes | None:
+        """所有確認済みの確定録画から試聴範囲をWAVで切り出す（呼び出し側が区間ロックと試聴枠を保持する）。"""
+        video = Path(seg.path)
+        try:
+            if file_identity(video) != (int(seg.volume_id), int(seg.file_id)):
+                raise RuntimeError("元の録画を利用できません")
+        except (OSError, TypeError, ValueError):
+            raise RuntimeError("元の録画を利用できません") from None
+        try:
+            tools = MediaTools.resolve(self.settings["paths"]["ffmpeg_bin"])
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"FFmpegを利用できません: {exc}") from None
+        if check_only:
+            return None
+        with tempfile.TemporaryDirectory(dir=self.work_dir, prefix=".preview-") as tmpdir:
+            clip = Path(tmpdir) / "preview.wav"
+            try:
+                tools.extract_clip(video, clip, clip_start, clip_end, PREVIEW_TIMEOUT_SECONDS)
+                return clip.read_bytes()
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                logger.warning("speech preview failed segment_id=%s %s reason=%s", seg.id, log_ref, exc)
+                raise RuntimeError("試聴用の音声を切り出せませんでした") from None
 
     def list_bare_sessions(self, *, collecting: bool, page: int, size: int) -> tuple[list[dict], int]:
         """有効な録画区間が無いセッション。収集中と、確定後の動画なしを分ける。"""

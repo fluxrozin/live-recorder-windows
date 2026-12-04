@@ -591,7 +591,7 @@
   const speechPlayer = $("[data-speech-player]");
   const speechLive = $("[data-speech-live]");
   let speechPlaying = null;
-  const speechKey = (button) => `${button.dataset.speechPreview}|${button.dataset.cue}|${button.dataset.gen}`;
+  const speechKey = (button) => `${button.dataset.speechPreview}|${button.dataset.extEvent ? `e:${button.dataset.extEvent}` : button.dataset.cue}|${button.dataset.gen}`;
   function announceSpeech(message) {
     if (!speechLive) return;
     speechLive.textContent = "";
@@ -642,9 +642,14 @@
   }
   async function playSpeech(button) {
     const params = new URLSearchParams({ generation: button.dataset.gen });
+    const segment = encodeURIComponent(button.dataset.speechPreview);
+    // 拡張ASSの行は、公開済みファイルに実在するイベントの範囲（分割の片側・新規補完を含む）を試聴する
+    const path = button.dataset.extEvent
+      ? `extended-ass/events/${encodeURIComponent(button.dataset.extEvent)}`
+      : `speech-cues/${encodeURIComponent(button.dataset.cue)}`;
     const entry = {
       key: speechKey(button), gen: button.dataset.gen, segment: button.dataset.speechPreview, loading: true, reported: false,
-      url: `/api/v1/segments/${encodeURIComponent(button.dataset.speechPreview)}/speech-cues/${encodeURIComponent(button.dataset.cue)}/preview?${params}`,
+      url: `/api/v1/segments/${segment}/${path}/preview?${params}`,
     };
     speechPlaying = entry;
     speechPlayer.src = entry.url;

@@ -324,6 +324,10 @@ class Web:
             "/api/v1/segments/{segment_id}/speech-cues/{cue_id}/preview", self.api_speech_preview,
             methods=["GET"], response_class=Response,
         )
+        app.add_api_route(
+            "/api/v1/segments/{segment_id}/extended-ass/events/{event_id}/preview", self.api_extended_event_preview,
+            methods=["GET"], response_class=Response,
+        )
         app.add_api_route("/api/v1/speech/retry-failed", self.api_retry_failed_speech, methods=["POST"], status_code=202)
         app.add_api_route("/api/v1/models/{model_name}/download", self.api_model_download, methods=["POST"], status_code=202)
         app.add_api_route("/api/v1/settings", self.api_save_settings, methods=["PUT"])
@@ -1805,12 +1809,29 @@ class Web:
         generation = request.query_params.get("generation") or ""
         if not re.fullmatch(r"[0-9]{1,40}-[0-9]{1,40}", generation):
             raise Rejected(422, "音声字幕の世代が指定されていません")
+        return await self._preview_response(
+            request, self.service.subtitles.speech_preview, segment_id, int(cue_id), generation,
+        )
+
+    async def api_extended_event_preview(self, segment_id: str, event_id: str, request: Request):
+        """拡張ASSの発話イベント試聴。公開済みファイルの世代を照合し、実在するイベント範囲だけを返す。"""
+        if not SEGMENT_ID.fullmatch(segment_id):
+            raise Rejected(404, "対象の録画区間が見つかりません")
+        if not re.fullmatch(r"E\d{1,7}", event_id):
+            raise Rejected(422, "発話の指定が不正です")
+        generation = request.query_params.get("generation") or ""
+        if not re.fullmatch(r"[0-9]{1,40}-[0-9]{1,40}", generation):
+            raise Rejected(422, "拡張ASSの世代が指定されていません")
+        return await self._preview_response(
+            request, self.service.subtitles.extended_event_preview, segment_id, event_id, generation,
+        )
+
+    async def _preview_response(self, request: Request, fn, *args):
+        """試聴の共通応答。Accept: application/json は切り出しを伴わない検証だけを行い204を返す。"""
         accept = request.headers.get("accept", "").lower()
         check_only = any(part.split(";", 1)[0].strip() == "application/json" for part in accept.split(","))
         try:
-            audio = await asyncio.to_thread(
-                self.service.subtitles.speech_preview, segment_id, int(cue_id), generation, check_only=check_only,
-            )
+            audio = await asyncio.to_thread(fn, *args, check_only=check_only)
         except LookupError as exc:
             raise Rejected(404, str(exc)) from None
         except ValueError as exc:

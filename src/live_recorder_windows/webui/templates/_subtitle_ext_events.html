@@ -32,7 +32,7 @@
         {% if row.kind == "speech" %}
         <tr data-key="e{{ row.event_id or loop.index }}" class="is-speech">
           <td class="num nowrap"><span>{{ row.start_ms|cue }}</span><div class="sub">{{ row.end_ms|cue }}</div><div class="sub"><time datetime="{{ row.absolute_at }}">{{ row.absolute_at|dtms }}</time></div></td>
-          <td><span class="speaker speaker-{{ row.role }}">{{ ROLE.get(row.role) or ((row.speaker_id or "S") ~ " 候補") }}</span><div class="sub num nowrap">{% if row.cue_id is not none %}cue#{{ row.cue_id }}{% else %}新規{% endif %}</div></td>
+          <td><span class="kind-cell"><span class="speaker speaker-{{ row.role }}">{{ ROLE.get(row.role) or ((row.speaker_id or "S") ~ " 候補") }}</span>{% if ext_generation and row.event_id %}<button type="button" class="kind kind-speech kind-play" data-speech-preview="{{ segment_id }}" data-ext-event="{{ row.event_id }}" data-gen="{{ ext_generation }}" data-focus-key="ext-{{ row.event_id }}" aria-pressed="false" aria-label="発話を試聴 {{ row.start_ms|cue }}" title="試聴">{{ ui.icon("play") }}</button>{% endif %}</span><div class="sub num nowrap">{% if row.cue_id is not none %}cue#{{ row.cue_id }}{% else %}新規{% endif %}</div></td>
           <td class="break-anywhere comment-body">{{ row.body }}{% for note in row.notes %}<div class="ext-orig">{% if note.note_kind == "orig" %}元の標準cue#{{ note.cue_id }}：{% else %}判定メモ：{% endif %}{{ note.body }}</div>{% endfor %}</td>
           <td><span class="flags">
             {% if row.role == "target_sample" %}<span class="flag">参照サンプル</span>{% endif %}

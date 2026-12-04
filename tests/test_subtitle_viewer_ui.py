@@ -17,6 +17,7 @@ from live_recorder_windows.extended_ass_render import (
 )
 from live_recorder_windows.extended_ass_view import filter_events, parse_extended_ass
 from live_recorder_windows.files import file_identity
+from live_recorder_windows.media import MediaTools
 from test_extended_ass_stage2 import SAMPLE_SRT, _make_service, _seed_segment
 
 ASS_SETTINGS = {"speech_font_size": 48, "comment_font_size": 36, "outline_width": 2, "shadow_width": 0, "font_name": "Noto Sans JP"}
@@ -152,6 +153,63 @@ def test_viewer_extended_view_reads_owned_file_and_filters(tmp_path):
 
         assert client.get(f"/subtitles/{seg}?view=bogus").status_code == 422
         assert client.get(f"/partials/subtitles/{seg}?view=extended&speaker=x").status_code == 422
+    finally:
+        engine.dispose()
+
+
+def test_extended_event_preview_plays_only_published_event_ranges(tmp_path, monkeypatch):
+    service, engine, recording = _make_service(tmp_path, 18264)
+    try:
+        _seed_segment(engine, recording, srt_text=SAMPLE_SRT)
+        seg = "b" * 32
+        path = _publish_extended(engine, recording, _render())
+        vol, fid = file_identity(path)
+        gen = f"{vol}-{fid}"
+        client = TestClient(service.app, base_url="http://127.0.0.1:18264")
+
+        html = client.get(f"/subtitles/{seg}?view=extended").text
+        # 発話行（新規補完を含む）だけに試聴ボタン。コメント行には置かない
+        assert html.count("data-ext-event=") == 4
+        assert f'data-ext-event="E0004" data-gen="{gen}"' in html
+        comment_row = html.split('data-key="c1"', 1)[1].split("</tr>", 1)[0]
+        assert "data-speech-preview" not in comment_row
+
+        seen = {"calls": 0}
+
+        def fake_clip(self, source, destination, start_ms, end_ms, timeout):
+            seen["calls"] += 1
+            seen["range"] = (start_ms, end_ms)
+            destination.write_bytes(b"RIFF")
+            return destination
+
+        monkeypatch.setattr(MediaTools, "extract_clip", fake_clip)
+        base = f"/api/v1/segments/{seg}/extended-ass/events"
+        # 分割の後半だけ：前は分割の前半（〜2.0秒）、後ろは次の発話（4.0秒〜）の手前まで
+        response = client.get(f"{base}/E0002/preview?generation={gen}")
+        assert response.status_code == 200 and response.headers["content-type"] == "audio/wav"
+        assert response.headers["cache-control"] == "no-store" and response.headers["accept-ranges"] == "none"
+        assert seen["range"] == (2000, 4000)
+        # 標準cueを持たない新規補完も、そのイベントの範囲だけを切り出す
+        assert client.get(f"{base}/E0004/preview?generation={gen}").status_code == 200
+        assert seen["range"] == (6000, 8000)
+        calls = seen["calls"]
+        assert client.get(f"{base}/E0004/preview?generation={gen}", headers={"Accept": "application/json"}).status_code == 204
+        assert seen["calls"] == calls
+
+        assert client.get(f"{base}/E0099/preview?generation={gen}").status_code == 422
+        assert client.get(f"{base}/C0001/preview?generation={gen}").status_code == 422
+        assert client.get(f"{base}/N0001/preview?generation={gen}").status_code == 422
+        assert client.get(f"{base}/E0002/preview").status_code == 422
+        stale = client.get(f"{base}/E0002/preview?generation=1-2")
+        assert stale.status_code == 409 and "更新されました" in stale.json()["error"]["message"]
+        assert client.get(f"/api/v1/segments/{'z' * 32}/extended-ass/events/E0002/preview?generation={gen}").status_code == 404
+        assert client.get(f"{base}/E0002/preview?generation={gen}", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+
+        # 所有世代が一致しないファイルは解析せず、試聴もしない
+        path.unlink()
+        path.write_bytes(_render())
+        refused = client.get(f"{base}/E0002/preview?generation={gen}")
+        assert refused.status_code == 409 and "読み取れません" in refused.json()["error"]["message"]
     finally:
         engine.dispose()
 
