@@ -20,6 +20,7 @@ from uuid import uuid4
 import sqlalchemy as sa
 
 from .comment_srt import (
+    CommentPlacement,
     SegmentClock,
     _timecode,
     assign_comments,
@@ -353,7 +354,8 @@ def speech_timing_summary(payload: dict, *, extract_ms: int, child_ms: int) -> d
     raw = payload.get("timings_ms") if isinstance(payload, dict) else None
     timings = {key: int(value) for key, value in (raw or {}).items() if isinstance(value, (int, float))}
     inside = sum(timings.values())
-    startup = timings.get("import", 0) + timings.get("model_load", 0) + max(0, child_ms - inside)
+    startup = sum(timings.get(key, 0) for key in ("worker_setup", "cuda_setup", "import", "model_load"))
+    startup += max(0, child_ms - inside)
     inference = timings.get("transcribe", 0) + timings.get("word_timestamps", 0)
     audio_ms = payload.get("audio_ms") if isinstance(payload, dict) else None
     return {
@@ -2331,7 +2333,7 @@ class SubtitlePipeline:
                 grouped.setdefault(row.session_id, []).append(clock)
         return grouped
 
-    def comment_segment_ids(self, rows) -> dict[int, str]:
+    def comment_placements(self, rows) -> dict[int, CommentPlacement]:
         """横断検索の各コメントが、ビューワー上で属する区間。媒体が無ければ載らない。"""
         session_ids = list({row.session_id for row in rows})
         if not session_ids:
@@ -2341,11 +2343,11 @@ class SubtitlePipeline:
         grouped: dict[str, list] = {}
         for row in rows:
             grouped.setdefault(row.session_id, []).append(row)
-        found: dict[int, str] = {}
+        found: dict[int, CommentPlacement] = {}
         display_ms = round(self.settings["subtitles"]["comments"]["comment_srt_duration_seconds"] * 1000)
         for session_id, session_rows in grouped.items():
             for item in place_comments(session_rows, clocks.get(session_id, []), display_ms):
-                found[item.comment_id] = item.segment_id
+                found[item.comment_id] = item
         return found
 
     def search_speech_hits(
@@ -2436,6 +2438,8 @@ class SubtitlePipeline:
                     "segment_id": seg["id"],
                     "session_id": seg["session_id"],
                     "cue_index": int(cue["index"]),
+                    "start_ms": int(cue["start_ms"]),
+                    "end_ms": int(cue["end_ms"]),
                     "sort_at": stamp,
                     "posted_at": stamp,
                     "received_at": stamp,

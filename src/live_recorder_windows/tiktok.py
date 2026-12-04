@@ -17,6 +17,7 @@ from uuid import uuid4
 import httpx
 import sqlalchemy as sa
 
+from . import health
 from .capture import (
     Broadcast,
     Comment,
@@ -512,6 +513,13 @@ def collect_tiktok_comments(
         stats.pop("resume_at", None)
         _apply_verdict(verdict, window)
 
+    def _signing_health(ok: bool, reason: str | None = None) -> None:
+        if engine is not None:
+            try:
+                health.record(engine, "tiktok", "signing", ok, reason)
+            except Exception:
+                logger.debug("signature health record failed", exc_info=True)
+
     async def _run_once() -> bool:
         """1回の接続サイクルを実行する。再接続すべき一時切断なら True を返す。"""
         from TikTokLive import TikTokLiveClient
@@ -643,7 +651,15 @@ def collect_tiktok_comments(
             known_room = _clean_id(buf.expected_room_id)
             if known_room and known_room.isdecimal():
                 start_kwargs["room_id"] = int(known_room)
-            ws_task = await asyncio.wait_for(client.start(**start_kwargs), timeout=connect_timeout)
+            from TikTokLive.client.errors import SignAPIError, SignatureRateLimitError
+
+            try:
+                ws_task = await asyncio.wait_for(client.start(**start_kwargs), timeout=connect_timeout)
+            except SignAPIError as exc:
+                reason = "signing_rate_limited" if isinstance(exc, SignatureRateLimitError) else "signing_" + exc.reason.name.lower()
+                _signing_health(False, reason)
+                raise
+            _signing_health(True)
             connect_started = time.monotonic()
             while not stop.is_set() and time.monotonic() < deadline and not disconnected.is_set():
                 if ws_task is not None and ws_task.done():

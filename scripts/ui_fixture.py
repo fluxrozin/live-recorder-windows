@@ -140,6 +140,17 @@ def seed(engine, rec: Path, scenario: str) -> None:
         _error_extras(engine, rec)
 
 
+def scenario_pages(scenario: str) -> list[str]:
+    pages = ["/", "/streamers", "/recordings", "/subtitles", "/subtitles/search", "/system", "/logs", "/settings"]
+    if scenario != "empty":
+        sid = DETAIL_SESSION
+        pages += [f"/recordings/{sid}", f"/subtitles/{sid}", f"/subtitles/session/{sid}", "/subtitles/search?q=%E3%81%93"]
+    if scenario == "stress":
+        sid = STRESS_SESSION
+        pages += [f"/recordings/{sid}", f"/subtitles/{sid}", f"/subtitles/session/{sid}?author=same_name_1&author_mode=id_exact"]
+    return pages
+
+
 def unavailable_recording_root(config: Path, root: Path) -> None:
     """error シナリオ用。専用ルート内の存在しない場所を保存先にして「保存先が使えない」状態を作る。"""
     text = config.read_text(encoding="utf-8")

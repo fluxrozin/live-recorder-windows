@@ -17,10 +17,10 @@ from .database import app_state
 
 KEY_PREFIX = "health:"
 PLATFORMS = ("tiktok", "twitcasting")
-KINDS = ("monitor", "recording", "comment")
-KIND_LABEL = {"monitor": "監視", "recording": "録画", "comment": "コメント"}
+KINDS = ("monitor", "recording", "comment", "signing")
+KIND_LABEL = {"monitor": "監視", "recording": "録画", "comment": "コメント", "signing": "署名"}
 # 連続してこの回数失敗したら、経路の異常を疑う表示にする。
-DEGRADED_STREAK = {"monitor": 10, "recording": 3, "comment": 3}
+DEGRADED_STREAK = {"monitor": 10, "recording": 3, "comment": 3, "signing": 3}
 # 成功が続く間はこの間隔より頻繁に書き込まない（監視は毎分数回あるため）。
 _SUCCESS_WRITE_INTERVAL = timedelta(minutes=5)
 _LOCK = threading.Lock()
@@ -28,6 +28,10 @@ _LOCK = threading.Lock()
 
 def _key(platform: str, kind: str) -> str:
     return f"{KEY_PREFIX}{platform}:{kind}"
+
+
+def _supported(platform: str, kind: str) -> bool:
+    return platform in PLATFORMS and kind in KINDS and (kind != "signing" or platform == "tiktok")
 
 
 def _load(raw: str | None) -> dict:
@@ -40,7 +44,7 @@ def _load(raw: str | None) -> dict:
 
 def record(engine, platform: str, kind: str, ok: bool, reason: str | None = None, *, now: datetime | None = None) -> None:
     """成功／失敗を1件反映する。記録の失敗は本処理を止めない（呼び出し側で握る）。"""
-    if platform not in PLATFORMS or kind not in KINDS:
+    if not _supported(platform, kind):
         return
     moment = now or datetime.now(UTC)
     key = _key(platform, kind)
@@ -78,6 +82,8 @@ def snapshot(engine) -> list[dict]:
     result = []
     for platform in PLATFORMS:
         for kind in KINDS:
+            if not _supported(platform, kind):
+                continue
             data = _load(rows.get(_key(platform, kind)))
             streak = int(data.get("streak", 0) or 0)
             result.append({

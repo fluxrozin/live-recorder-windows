@@ -806,15 +806,38 @@ private:
             }
             if (obj.value("recording_active").isBool()) {
                 webReady_ = configLoaded_ && !obj.value("stopping").toBool(true);
+                const auto warnings = obj.value("streamlink_warning_services");
+                if (warnings.isArray()) {
+                    QStringList current;
+                    QStringList newlyDegraded;
+                    for (const auto &entry : warnings.toArray()) {
+                        const auto service = entry.toString();
+                        const QString label = service == "tiktok" ? QStringLiteral("TikTok")
+                            : service == "twitcasting" ? QStringLiteral("ツイキャス") : QString{};
+                        if (label.isEmpty() || current.contains(label))
+                            continue;
+                        current.append(label);
+                        if (!streamlinkWarnings_.contains(label))
+                            newlyDegraded.append(label);
+                    }
+                    streamlinkWarnings_ = current;
+                    if (!selfTest_ && !newlyDegraded.isEmpty())
+                        tray_.showMessage(QStringLiteral("録画の連続失敗"),
+                            QStringLiteral("%1：Streamlink経路の状態をシステム画面で確認してください。")
+                                .arg(newlyDegraded.join(QStringLiteral("、"))),
+                            QSystemTrayIcon::Warning, 4000);
+                }
+                const QString warningTip = streamlinkWarnings_.isEmpty() ? QString{}
+                    : QStringLiteral("\n録画の連続失敗：%1").arg(streamlinkWarnings_.join(QStringLiteral("、")));
                 const bool rec = obj.value("recording_active").toBool();
                 const int recCount = obj.value("recording_count").toInt(0);
                 recordingActive_ = rec ? 1 : 0;
                 if (rec) {
-                    setVisualState("recording", QStringLiteral("LiveRecorder — 録画中（%1件）").arg(recCount), maintPending);
+                    setVisualState("recording", QStringLiteral("LiveRecorder — 録画中（%1件）").arg(recCount) + warningTip, maintPending);
                 } else if (obj.value("processing_active").toBool()) {
-                    setVisualState("processing", QStringLiteral("LiveRecorder — 字幕後処理中"), maintPending);
+                    setVisualState("processing", QStringLiteral("LiveRecorder — 字幕後処理中") + warningTip, maintPending);
                 } else {
-                    setVisualState("monitoring", QStringLiteral("LiveRecorder — 待機中／監視中"), maintPending);
+                    setVisualState("monitoring", QStringLiteral("LiveRecorder — 待機中／監視中") + warningTip, maintPending);
                 }
                 if (openAfterCheck && webReady_ && !QDesktopServices::openUrl(QUrl(checkedUrl)))
                     tray_.showMessage(QStringLiteral("管理画面を開けません"), checkedUrl, QSystemTrayIcon::Warning, 4000);
@@ -1256,6 +1279,7 @@ private:
     bool maintenanceMode_ = false;
     bool startFailed_ = false;
     int recordingActive_ = -1; // -1 unknown, 0 idle, 1 recording
+    QStringList streamlinkWarnings_;
     quint64 generation_ = 0;
     QString instanceId_;
     QString lastOwnedInstanceId_;

@@ -125,7 +125,7 @@ uv run --locked playwright install chromium
 uv run --locked python scripts/ui_fixture.py <未作成の専用ルート> --scenario stress --port 8093
 ```
 
-`--scenario` は `empty`（初回起動）、`stress`（大量・長文・連続失敗・壁時計との差）、`error`（保存先が使えない・失敗と保留の混在）です。同じデータで全画面の描画とインラインのスクリプト・スタイルが無いことを `tests/test_ui_scenarios.py` が確かめます。axe-core（参考扱い）や目視は、このサーバーへ実ブラウザを向けて行います。
+`--scenario` は `empty`（初回起動）、`stress`（大量・長文・連続失敗・壁時計との差）、`error`（保存先が使えない・失敗と保留の混在）です。同じデータで全画面の描画とインラインのスクリプト・スタイルが無いことを `tests/test_ui_scenarios.py` が確かめます。axe-core（参考扱い）はサーバー起動後に `uv run --locked python ui/compare-redesign/tools/axe_report.py http://127.0.0.1:8093 --scenario stress` で確認します。起動したシナリオと同じ名前を渡し、目視・操作も同じサーバーに対して行います。
 
 ## 静的検査
 

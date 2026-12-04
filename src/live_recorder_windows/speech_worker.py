@@ -94,8 +94,10 @@ def main() -> int:
     os.environ["HF_HOME"] = str(Path(model_dir).parent / ".hf-home")
     for token_var in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "LIVE_RECORDER_HF_TOKEN"):
         os.environ.pop(token_var, None)
+    lap("worker_setup")
     if device == "cuda":
         _register_cuda_dlls()
+        lap("cuda_setup")
     try:
         from faster_whisper import WhisperModel
     except Exception as exc:

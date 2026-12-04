@@ -9,12 +9,14 @@ from __future__ import annotations
 import html
 import importlib.util
 import re
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
-from live_recorder_windows.database import open_database
+from live_recorder_windows import health
+from live_recorder_windows.database import open_database, segments
 from live_recorder_windows.runtime import Target, prepare_dedicated
 from live_recorder_windows.server import Service
 
@@ -44,23 +46,12 @@ def _service(tmp_path: Path, scenario: str):
     return service, engine
 
 
-def _pages(scenario: str) -> list[str]:
-    pages = ["/", "/streamers", "/recordings", "/subtitles", "/subtitles/search", "/system", "/logs", "/settings"]
-    if scenario != "empty":
-        sid = ui_fixture.DETAIL_SESSION
-        pages += [f"/recordings/{sid}", f"/subtitles/{sid}", f"/subtitles/session/{sid}", "/subtitles/search?q=%E3%81%93"]
-    if scenario == "stress":
-        sid = ui_fixture.STRESS_SESSION
-        pages += [f"/recordings/{sid}", f"/subtitles/{sid}", f"/subtitles/session/{sid}?author=same_name_1&author_mode=id_exact"]
-    return pages
-
-
 @pytest.mark.parametrize("scenario", ui_fixture.SCENARIOS)
 def test_every_page_renders_in_each_scenario(tmp_path, scenario):
     service, engine = _service(tmp_path, scenario)
     try:
         client = TestClient(service.app, base_url=HOST)
-        for path in _pages(scenario):
+        for path in ui_fixture.scenario_pages(scenario):
             response = client.get(path)
             assert response.status_code == 200, (scenario, path, response.text[:300])
             assert "default-src 'self'" in response.headers["content-security-policy"]
@@ -103,13 +94,32 @@ def test_stress_detail_shows_comment_breakdown_wall_gap_and_processing_times(tmp
         engine.dispose()
 
 
+@pytest.mark.parametrize("kind", ["speech", "extended_ass"])
+def test_running_subtitle_shows_elapsed_time(tmp_path, kind):
+    service, engine = _service(tmp_path, "stress")
+    try:
+        started = datetime.now(UTC).isoformat()
+        with engine.begin() as connection:
+            connection.execute(segments.update().where(segments.c.session_id == ui_fixture.STRESS_SESSION).values(
+                {f"{kind}_state": "running", f"{kind}_updated_at": started},
+            ))
+        client = TestClient(service.app, base_url=HOST)
+        for url in ("/subtitles", f"/recordings/{ui_fixture.STRESS_SESSION}"):
+            assert f'data-elapsed-from="{started}"' in client.get(url).text
+    finally:
+        engine.dispose()
+
+
 def test_acquisition_health_is_shown_on_system_and_dashboard(tmp_path):
     service, engine = _service(tmp_path, "stress")
     try:
+        health.record(engine, "tiktok", "signing", False, "signing_rate_limited")
         client = TestClient(service.app, base_url=HOST)
         system = client.get("/system").text
         assert "取得の健全性" in system and "連続失敗あり" in system
         assert "No playable streams found（架空 3）" in system
+        assert "signing_rate_limited" in system
+        assert client.get("/api/v1/health").json()["streamlink_warning_services"] == ["tiktok"]
         side = client.get("/partials/dashboard/side").text
         assert "取得の連続失敗" in side and "TikTokの録画 4 回連続" in side
     finally:
@@ -166,6 +176,7 @@ def test_rows_carry_tab_separated_copy_lines(tmp_path):
         assert viewer_lines and all(line.count("\t") == 4 for line in viewer_lines)
         search = client.get("/subtitles/search?q=%E3%82%B3%E3%83%A1%E3%83%B3%E3%83%88").text
         search_lines = [html.unescape(value) for value in re.findall(r'data-copy-line="([^"]*)"', search)]
-        assert search_lines and all(line.count("\t") == 4 for line in search_lines)
+        assert search_lines and all(line.count("\t") == 5 for line in search_lines)
+        assert any(re.match(r"\d\d:\d\d:\d\d\.\d{3}〜", line.split("\t")[1]) for line in search_lines)
     finally:
         engine.dispose()

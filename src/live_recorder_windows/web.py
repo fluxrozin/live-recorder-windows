@@ -1180,7 +1180,7 @@ class Web:
             total = len(speech_hits)
             rows = speech_hits[(page - 1) * size:(page - 1) * size + size]
             return {
-                "rows": rows, "homes": {}, "total": total, "session_id": session_id, "kind": kind,
+                "rows": rows, "placements": {}, "total": total, "session_id": session_id, "kind": kind,
                 "broadcasters": self.broadcaster_choices(filters["account"]),
                 **filters, "page": page, "size": size, "pages": max(1, math.ceil(total / size)),
             }
@@ -1189,9 +1189,9 @@ class Web:
             with engine.connect() as connection:
                 total = connection.scalar(counted) or 0
                 rows = connection.execute(columns.order_by(*ord_cols).limit(size).offset((page - 1) * size)).all()
-            homes = self.service.subtitles.comment_segment_ids(rows)
+            placements = self.service.subtitles.comment_placements(rows)
             return {
-                "rows": rows, "homes": homes, "total": total, "session_id": session_id, "kind": kind,
+                "rows": rows, "placements": placements, "total": total, "session_id": session_id, "kind": kind,
                 "broadcasters": self.broadcaster_choices(filters["account"]),
                 **filters, "page": page, "size": size, "pages": max(1, math.ceil(total / size)),
             }
@@ -1225,9 +1225,9 @@ class Web:
                     rows.append(row)
             else:
                 rows.append(payload[1])
-        homes = self.service.subtitles.comment_segment_ids([row for row in rows if not isinstance(row, dict)])
+        placements = self.service.subtitles.comment_placements([row for row in rows if not isinstance(row, dict)])
         return {
-            "rows": rows, "homes": homes, "total": total, "session_id": session_id, "kind": kind,
+            "rows": rows, "placements": placements, "total": total, "session_id": session_id, "kind": kind,
             "broadcasters": self.broadcaster_choices(filters["account"]),
             **filters, "page": page, "size": size, "pages": max(1, math.ceil(total / size)),
         }

@@ -547,6 +547,9 @@ def test_rv2_02_tiktok_quality_and_comment_client_contract(tmp_path):
     import asyncio
     from types import SimpleNamespace
 
+    from TikTokLive.client.errors import SignAPIError
+
+    from live_recorder_windows import health
     from live_recorder_windows.capture import Broadcast
     from live_recorder_windows.configuration import read_toml
     from live_recorder_windows.tiktok import TIKTOK_QUALITY, collect_tiktok_comments
@@ -600,13 +603,32 @@ def test_rv2_02_tiktok_quality_and_comment_client_contract(tmp_path):
 
     broadcast = Broadcast("tiktok", "streamer01", "stream-999", "live", room_id="room-1")
     budget = Budget(tmp_path / "tt_b.sqlite3", lock_path=tmp_path / "tt_b.lock")
+    engine = open_database(tmp_path / "signing-health.sqlite3", 5000)
+
+    class FailedSignClient(FakeClient):
+        async def start(self, **kwargs):
+            stop_ev.set()
+            raise SignAPIError(SignAPIError.ErrorReason.CONNECT_ERROR, "synthetic remote response")
+
+    collect_tiktok_comments(
+        broadcast, saved_comments.extend, time.monotonic() + 30, stop_ev,
+        budget=budget, expires=time.time() + 60, api_key="euler-secret-key", settings=settings,
+        expected_room_id="room-1", client_factory=FailedSignClient, engine=engine,
+    )
+    signing = next(row for row in health.snapshot(engine) if row["kind"] == "signing")
+    assert signing["streak"] == 1 and signing["last_reason"] == "signing_connect_error"
+    stop_ev.clear()
+
     stats = collect_tiktok_comments(
         broadcast, lambda batch: saved_comments.extend(batch),
         time.monotonic() + 30.0, stop_ev,
         budget=budget, expires=time.time() + 60.0,
         api_key="euler-secret-key", settings=settings,
-        expected_room_id="room-1", client_factory=FakeClient,
+        expected_room_id="room-1", client_factory=FakeClient, engine=engine,
     )
+    signing = next(row for row in health.snapshot(engine) if row["kind"] == "signing")
+    assert signing["streak"] == 0 and signing["last_success_at"]
+    engine.dispose()
     assert stats["state"] == "complete"
     assert captured_kwargs["unique_id"] == "streamer01"
     assert captured_kwargs["web_kwargs"]["signer_kwargs"]["sign_api_key"] == "euler-secret-key"

@@ -14,7 +14,7 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
-from . import __version__, web
+from . import __version__, health, web
 from .database import open_database
 from .files import write_new
 from .logs import configure_file_logging, redact
@@ -290,6 +290,14 @@ class Service:
         except Exception:
             pass
         ready = count is not None and not self.stopping
+        streamlink_warning_services = None
+        if ready:
+            try:
+                streamlink_warning_services = [
+                    row["platform"] for row in health.degraded(self.engine) if row["kind"] == "recording"
+                ]
+            except Exception:
+                logger.debug("streamlink health read failed", exc_info=True)
         if not ready:
             count = None
         recording_ok = self.recorder.availability()[0]
@@ -308,6 +316,7 @@ class Service:
             "checked_at": datetime.now(UTC).isoformat(), "alive": True, "ready": ready,
             "stopping": self.stopping, "recording_active": None if count is None else count > 0,
             "recording_count": count,
+            "streamlink_warning_services": streamlink_warning_services,
             "refresh_slow_ms": self.settings["web"]["refresh_slow_ms"],
             "processing_active": bool(
                 (totals := self.recorder.totals()).get("speech_running", 0) > 0

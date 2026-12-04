@@ -126,7 +126,7 @@ def test_recorder_health_counts_only_attempted_failures(tmp_path):
 
 def test_speech_timing_summary_separates_startup_from_inference():
     payload = {
-        "timings_ms": {"import": 1800, "model_load": 3400, "audio_read": 20, "transcribe": 9000,
+        "timings_ms": {"cuda_setup": 300, "import": 1500, "model_load": 3400, "audio_read": 20, "transcribe": 9000,
                        "word_timestamps": 7000, "refine": 5},
         "audio_ms": 60_000,
     }
