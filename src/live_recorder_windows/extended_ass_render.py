@@ -121,6 +121,8 @@ class ExtendedAssMeta:
     speech_device: str
     head_lead_ms: int | None = None
     pipeline_version: str = "unknown"
+    # True：品質異常のサンプルを参照から外し、残りのサンプルで判定した（対象候補は抑制していない）
+    sample_issues_excluded: bool = False
     adopted_stages: list[str] = field(default_factory=lambda: [
         "vad_osd(pyannote-seg-3)",
         "speaker_embedding(wespeaker-resnet34-lm)",
@@ -234,7 +236,8 @@ def _header_comments(meta: ExtendedAssMeta) -> list[str]:
             f"cue#{item.get('cue_id')}:{_escape_header_value(item.get('reason', ''))}"
             for item in meta.sample_quality_issues
         )
-        lines.append(f"; sample_quality_issues={issue_desc}")
+        handling = "excluded_from_reference" if meta.sample_issues_excluded else "target_candidates_suppressed"
+        lines.append(f"; sample_quality_issues={issue_desc} handling={handling}")
     model_desc = ", ".join(f"{k}={_escape_header_value(v)}" for k, v in meta.models_used.items())
     lines.extend([
         f"; models={model_desc} language={_escape_header_value(meta.speech_language)} device={_escape_header_value(meta.speech_device)}",

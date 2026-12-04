@@ -249,13 +249,20 @@ def test_audio_math_clustering_attribution_and_reasr_filters(tmp_path):
     assert by_id[9]["speaker_role"] == "unknown" and by_id[9]["ambiguous_conflict"] is True
     assert by_id[10]["asr_quality"] == "uncertain" and by_id[10]["speaker_role"] == "unknown"
 
-    # 他話者混入サンプル → 品質異常検知 & target_candidate 抑制
+    # 他話者混入サンプル → 品質異常検知し、異常サンプルを参照から外して残り（過半）で判定を続ける
     poisoned = attribute_standard_cues(cues=cues, sample_ids=[1, 2, 5], embeddings=embs)
-    assert poisoned["suppress_target"] is True
+    assert poisoned["suppress_target"] is False and poisoned["excluded_sample_ids"] == [5]
     assert any(i["cue_id"] == 5 and i["kind"] == "mismatch" for i in poisoned["sample_issues"])
     p_by_id = {row["cue_id"]: row for row in poisoned["attributed"]}
-    assert p_by_id[4]["speaker_role"] == "unknown"
+    assert p_by_id[4]["speaker_role"] == "target_candidate"
     assert p_by_id[5]["speaker_role"] == "unknown" and p_by_id[5]["sample_flagged"] is True
+    assert p_by_id[6]["speaker_role"] == "other"
+    # 過半を保てない（2件中1件が別話者）→ どちらが正しい参照か断定できず target_candidate を抑制
+    halved = attribute_standard_cues(cues=cues, sample_ids=[1, 5], embeddings=embs)
+    assert halved["suppress_target"] is True and halved["excluded_sample_ids"] == []
+    h_by_id = {row["cue_id"]: row for row in halved["attributed"]}
+    assert h_by_id[4]["speaker_role"] == "unknown"
+    assert h_by_id[1]["sample_flagged"] is True and h_by_id[5]["sample_flagged"] is True
 
     # 参照に近いが対象と断定できない自動クラスタ（類似度0.50〜0.65）は判定ガードとして残し、
     # 単独配信フォールバックで声の似た他話者を T01 へ誤帰属しない
@@ -442,7 +449,8 @@ def test_extended_ass_worker_pipeline_and_cli_exit_codes(tmp_path, monkeypatch):
     assert len(pipe_res["recovered_events"]) == 1
     assert pipe_res["recovered_events"][0]["speaker_role"] == "target_candidate"
     assert pipe_res["recovered_events"][0]["sim_target"] == 1.0
-    assert pipe_res["pipeline_version"] == "planA-d1"
+    assert pipe_res["pipeline_version"] == "planA-e1"
+    assert pipe_res["target_suppressed"] is False and pipe_res["sample_excluded_ids"] == []
     # 発話として聞き取ったが品質基準を満たさなかった候補だけを NOTE 注釈（op=amb）に残し、no_speech は残さない
     assert [n["note_kind"] for n in pipe_res["note_events"]] == ["amb"]
     assert "reason=low_logprob" in pipe_res["note_events"][0]["text"]

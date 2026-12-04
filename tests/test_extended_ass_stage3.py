@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 
 from live_recorder_windows.capture import _output_occupied
 from live_recorder_windows.database import broadcasts, collection_gaps, comments, open_database, segments, sessions
+from live_recorder_windows.extended_ass_view import parse_extended_ass
 from live_recorder_windows.files import file_identity
 from live_recorder_windows.gpu_idle import GpuSample
 from live_recorder_windows.logs import read_logs
@@ -283,7 +284,24 @@ def test_extended_ass_publish_protection_guards_and_temp_cleanup(tmp_path, monke
         service.subtitles.request_extended_ass("b" * 32, speech_generation_id=gen, cue_ids=[1], allow_partial_overwrite=True)
         res_over = service.subtitles._run_extended_ass_for_segment("b" * 32)
         assert res_over["extended_ass_state"] == "partial"
-        assert "sample_quality_issues=cue#1:別話者混入" in ext_file.read_text(encoding="utf-8-sig")
+        assert "sample_quality_issues=cue#1:別話者混入 handling=target_candidates_suppressed" in ext_file.read_text(encoding="utf-8-sig")
+
+        # 異常サンプルを参照から外して判定できた場合は完全版とし、除外をヘッダーに残す
+        def excluded_worker(_video_path, _req):
+            out = ok_worker(_video_path, _req)[1]
+            out["sample_quality_issues"] = [{"cue_id": 3, "kind": "mismatch", "reason": "声の一致度が低い"}]
+            out["sample_excluded_ids"] = [3]
+            out["target_suppressed"] = False
+            return "ok", out, ""
+
+        service.subtitles.extended_ass_worker_fn = excluded_worker
+        service.subtitles.request_extended_ass("b" * 32, speech_generation_id=gen, cue_ids=[1])
+        res_excl = service.subtitles._run_extended_ass_for_segment("b" * 32)
+        assert res_excl["extended_ass_state"] == "completed"
+        excl_text = ext_file.read_text(encoding="utf-8-sig")
+        assert "result_kind=completed partial_reasons=none" in excl_text
+        assert "sample_quality_issues=cue#3:声の一致度が低い handling=excluded_from_reference" in excl_text
+        assert parse_extended_ass(excl_text)["header"]["sample_excluded"] == "cue#3:声の一致度が低い"
 
         # 公開直前に同期条件が変わったら公開中止（前回正常版保護で failed）
         def mutating_worker(_video_path, _req):

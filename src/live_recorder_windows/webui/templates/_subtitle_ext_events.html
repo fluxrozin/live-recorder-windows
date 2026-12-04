@@ -12,6 +12,7 @@
     {% if pub.snapshot and pub.snapshot.cue_ids %}<span>参照サンプル {% for cid in pub.snapshot.cue_ids %}{% if not loop.first %}, {% endif %}cue#{{ cid }}{% endfor %}</span>{% endif %}
     <span>入力 音声SRT：{{ "前回正常版" if head.speech_from_last_good == "true" else "生成時の最新版" }}</span>
     {% if head.sync_offset_ms is defined %}<span>コメント補正：生成時 <span class="num">{{ head.sync_offset_ms }}</span> ms（ファイル固定）</span>{% endif %}
+    {% if head.sample_excluded %}<span>参照から除外したサンプル：{{ head.sample_excluded }}</span>{% endif %}
     {% if head.result_kind == "partial" and head.partial_reasons and head.partial_reasons != "none" %}<span>部分結果の理由：{{ head.partial_reasons }}</span>{% endif %}
   </div>
   {% if pub.needs_regen %}<p class="ext-stale" role="note">この拡張ASSは旧版です。音声SRT・コメントSRT・同期補正が更新されたため、現在の字幕とは内容が異なる場合があります（再生成必要）。</p>{% endif %}

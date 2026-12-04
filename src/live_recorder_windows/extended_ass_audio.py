@@ -41,6 +41,9 @@ SWITCH_MIN_CUE_MS = 4_000
 SWITCH_MIN_HALF_SPEECH_MS = 1_500
 SWITCH_SPEECH_THRESHOLD = 0.50
 SAMPLE_MIN_SPEECH_MS = 500
+# 段階E（2026-12-04）：品質異常のサンプルは参照から外し、残りのサンプルで参照を作り直して再検査する。
+# 残りが SAMPLE_MIN_KEPT 件未満、または除外数以下（過半を保てない）なら従来どおり対象候補の付与を控える
+SAMPLE_MIN_KEPT = 2
 REASR_MIN_DURATION_MS = 600
 REASR_PAD_MS = 200
 REASR_MAX_GAIN = 4.0
@@ -50,7 +53,7 @@ REASR_MIN_AVG_LOGPROB = -0.65
 REASR_MAX_COMPRESSION_RATIO = 1.2
 
 # 段階C（2026-12-04）：アルゴリズム世代。閾値・特徴量の作り方を変えたら更新し、拡張ASSヘッダーへ出力する
-PIPELINE_VERSION = "planA-d1"
+PIPELINE_VERSION = "planA-e1"
 # 有効発話長は pyannote 発話確率 >= 0.50 のフレーム合計（参照サンプルの極短判定に使う）。
 # 埋め込みは区間全体の音声で作る：発話部分だけの埋め込みは2人配信の実録画で相手話者クラスタ（17件）を
 # 消して他話者帰属を0件にしたため採用しない（段階C診断、docs/extended-ass-design.md）
@@ -513,24 +516,43 @@ def attribute_standard_cues(
     """全標準cueの品質検査・話者帰属を実行し、イベント属性とサンプル品質異常を返す。
 
     埋め込みで判定した発話には根拠スコア `sim_target` / `sim_other`（小数2桁のコサイン類似度）を添える。
+    品質異常のサンプルは参照から外して残りで参照を作り直し、異常が無くなるまで再検査する。残りが
+    `SAMPLE_MIN_KEPT` 件未満または除外数以下になった場合だけ、全サンプルの参照のまま対象候補の付与を控える。
     """
     cues_by_id = {int(c["index"]): c for c in cues}
     sample_set = set(sample_ids)
-    ref_target, other_centroids = build_speaker_centroids(
-        cues=cues, embeddings=embeddings, sample_ids=sample_ids, overlap_ratios=overlap_ratios,
-    )
-    # サンプル品質検査と話者切替検知は従来どおり話者IDを持つ対抗クラスタだけで判定する（ガードは帰属判定専用）
-    speaker_centroids = labelled_centroids(other_centroids)
-    sample_issues = evaluate_sample_quality(
-        cues_by_id=cues_by_id,
-        sample_ids=sample_ids,
-        embeddings=embeddings,
-        other_centroids=speaker_centroids,
-        subwindow_embeddings=subwindow_embeddings,
-        ref_target=ref_target,
-        speech_ms=speech_ms,
-    )
-    suppress_target = bool(sample_issues)
+    active = list(sample_ids)
+    sample_issues: list[dict] = []
+    initial: tuple | None = None
+    suppress_target = False
+    while True:
+        ref_target, other_centroids = build_speaker_centroids(
+            cues=cues, embeddings=embeddings, sample_ids=active, overlap_ratios=overlap_ratios,
+        )
+        # サンプル品質検査と話者切替検知は従来どおり話者IDを持つ対抗クラスタだけで判定する（ガードは帰属判定専用）
+        speaker_centroids = labelled_centroids(other_centroids)
+        if initial is None:
+            initial = (ref_target, other_centroids, speaker_centroids)
+        issues = evaluate_sample_quality(
+            cues_by_id=cues_by_id,
+            sample_ids=active,
+            embeddings=embeddings,
+            other_centroids=speaker_centroids,
+            subwindow_embeddings=subwindow_embeddings,
+            ref_target=ref_target,
+            speech_ms=speech_ms,
+        )
+        if not issues:
+            break
+        sample_issues.extend(issues)
+        flagged = {int(item["cue_id"]) for item in issues}
+        active = [cid for cid in active if cid not in flagged]
+        if len(active) < SAMPLE_MIN_KEPT or len(active) <= len(sample_ids) - len(active):
+            # 過半を保てない：どれが正しい参照か断定できないため、全サンプルの参照で対象候補を控える
+            suppress_target = True
+            ref_target, other_centroids, speaker_centroids = initial
+            break
+    excluded_ids = [] if suppress_target else [cid for cid in sample_ids if cid not in active]
     issue_by_cue = {int(item["cue_id"]): item for item in sample_issues}
 
     attributed: list[dict] = []
@@ -629,6 +651,7 @@ def attribute_standard_cues(
         "ref_target": ref_target,
         "other_centroids": other_centroids,
         "sample_issues": sample_issues,
+        "excluded_sample_ids": excluded_ids,
         "suppress_target": suppress_target,
         "attributed": attributed,
     }

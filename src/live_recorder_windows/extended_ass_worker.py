@@ -415,6 +415,8 @@ def run_worker_pipeline(
         "recovered_events": recovered_events,
         "note_events": note_events,
         "sample_quality_issues": attr_result["sample_issues"],
+        "sample_excluded_ids": attr_result["excluded_sample_ids"],
+        "target_suppressed": suppress_target,
         "reasr_candidate_count": len(candidates),
         "split_attempted": len(split_plans),
         "split_count": split_count,

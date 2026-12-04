@@ -72,6 +72,9 @@ def _header(lines: list[str]) -> dict:
             header["partial_reasons"] = body.split("partial_reasons=", 1)[1].strip()
         elif body.startswith("reference_samples="):
             header["reference_samples"] = body.split("=", 1)[1].strip()
+        elif body.startswith("sample_quality_issues=") and body.endswith(" handling=excluded_from_reference"):
+            # 品質異常のサンプルを参照から外して判定した完全版（除外したサンプルと理由）
+            header["sample_excluded"] = body[len("sample_quality_issues="):-len(" handling=excluded_from_reference")].strip()
     return header
 
 

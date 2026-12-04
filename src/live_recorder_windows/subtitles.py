@@ -2152,8 +2152,10 @@ class SubtitlePipeline:
 
             # completed vs partial 判定
             sample_issues = list(worker_out.get("sample_quality_issues") or [])
+            # 異常サンプルを参照から外して判定できた場合は完全版とし、ヘッダーに除外を記録する
+            target_suppressed = bool(worker_out.get("target_suppressed", bool(sample_issues)))
             partial_reasons: list[str] = []
-            if sample_issues:
+            if sample_issues and target_suppressed:
                 issue_str = "・".join(f"cue#{i.get('cue_id')}({i.get('reason', '')})" for i in sample_issues)
                 partial_reasons.append(f"参照サンプル品質異常により対象候補付与を抑制（{issue_str}）")
             if not include_comments:
@@ -2202,6 +2204,7 @@ class SubtitlePipeline:
                 result_kind=result_kind,
                 partial_reasons=partial_reasons,
                 sample_quality_issues=sample_issues,
+                sample_issues_excluded=bool(sample_issues) and not target_suppressed,
                 models_used=models_used,
                 speech_language=language,
                 speech_device=device,
