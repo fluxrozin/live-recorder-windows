@@ -264,6 +264,8 @@ public:
 
         pollTimer_.setSingleShot(false);
         connect(&pollTimer_, &QTimer::timeout, this, &TrayController::pollHealth);
+        statusSyncTimer_.setSingleShot(true);
+        connect(&statusSyncTimer_, &QTimer::timeout, this, &TrayController::onStatusSyncTimer);
         retryTimer_.setSingleShot(true);
         connect(&retryTimer_, &QTimer::timeout, this, &TrayController::onRetryTimer);
 
@@ -427,8 +429,29 @@ private:
         refreshAutoStartCheck();
     }
 
+    enum class StatusRefreshReason {
+        Normal,
+        HealthFailure,
+        BackgroundSync,
+    };
+
+    void scheduleStatusSync() {
+        if (selfTest_ || !configLoaded_ || operationInFlight_ || retryTimer_.isActive())
+            return;
+        statusSyncTimer_.start(pollIntervalMs_);
+    }
+
+    void onStatusSyncTimer() {
+        if (selfTest_ || !configLoaded_ || operationInFlight_ || retryTimer_.isActive())
+            return;
+        refreshStatus(StatusRefreshReason::BackgroundSync);
+    }
+
     void setVisualState(const QString &stateKey, const QString &tooltip, bool showRecovery = false) {
-        currentVisualState_ = stateKey;
+        if (stateKey != currentVisualState_) {
+            logLine(QStringLiteral("visual state %1 -> %2").arg(currentVisualState_, stateKey));
+            currentVisualState_ = stateKey;
+        }
         tray_.setIcon(icons_.value(stateKey, icons_["error"]));
         tray_.setToolTip(tooltip);
         actRecovery_->setVisible(showRecovery);
@@ -580,13 +603,20 @@ private:
             });
     }
 
-    void refreshStatus() {
+    void refreshStatus(StatusRefreshReason reason = StatusRefreshReason::Normal) {
+        if (operationInFlight_)
+            return;
+        statusSyncTimer_.stop();
         const quint64 gen = ++generation_;
-        openWebRequested_ = false;
-        webReady_ = false;
-        actOpenWeb_->setEnabled(false);
-        runCli({"status", "--json"}, cliTimeoutMs_, [this, gen](int code, const QByteArray &out, const QByteArray &, bool timedOut) {
-            if (gen != generation_)
+        const QString prevInstanceId = instanceId_;
+        const QString prevBackendUrl = backendUrl_;
+        if (reason != StatusRefreshReason::BackgroundSync) {
+            openWebRequested_ = false;
+            webReady_ = false;
+            actOpenWeb_->setEnabled(false);
+        }
+        runCli({"status", "--json"}, cliTimeoutMs_, [this, gen, reason, prevInstanceId, prevBackendUrl](int code, const QByteArray &out, const QByteArray &, bool timedOut) {
+            if (gen != generation_ || operationInFlight_)
                 return;
             const auto st = QJsonDocument::fromJson(out).object();
             const QString state = st.value("state").toString("unknown");
@@ -612,9 +642,22 @@ private:
                 backendUrl_.clear();
                 recordingActive_ = -1;
                 pollTimer_.stop();
-                setVisualState("error", QStringLiteral("LiveRecorder — 状態不明または競合"), true);
-                if ((wasRunning || restartAllowed) && restartAllowed && !manualStopExpected_ && !maintenanceMode_)
-                    scheduleFiniteRestart();
+                const bool budgetExhausted = retryIndex_ >= restartDelaysSec_.size();
+                if (currentVisualState_ != QLatin1String("error")) {
+                    logLine(QStringLiteral("status error state=%1 code=%2 timed_out=%3 restart_allowed=%4")
+                        .arg(state).arg(code).arg(timedOut).arg(restartAllowed));
+                }
+                if (!(reason == StatusRefreshReason::BackgroundSync && budgetExhausted && restartAllowed))
+                    setVisualState("error", QStringLiteral("LiveRecorder — 状態不明または競合"), true);
+                if ((wasRunning || restartAllowed) && restartAllowed && !manualStopExpected_ && !maintenanceMode_) {
+                    if (reason == StatusRefreshReason::BackgroundSync && budgetExhausted) {
+                        scheduleStatusSync();
+                    } else {
+                        scheduleFiniteRestart();
+                    }
+                } else {
+                    scheduleStatusSync();
+                }
                 return;
             }
             if (state == "stopped" || state == "uninitialized") {
@@ -626,33 +669,44 @@ private:
                 backendUrl_.clear();
                 recordingActive_ = -1;
                 pollTimer_.stop();
-                setVisualState("stopped", QStringLiteral("LiveRecorder — 停止済み"), state == "uninitialized" || maintPending);
+                if (!(reason == StatusRefreshReason::BackgroundSync && startFailed_)) {
+                    startFailed_ = false;
+                    setVisualState("stopped", QStringLiteral("LiveRecorder — 停止済み"), state == "uninitialized" || maintPending);
+                }
                 if (shouldAutoStart) {
                     logLine(QStringLiteral("initial launch on stopped backend; auto-starting"));
                     onStart(false);
                     return;
                 }
-                if (wasRunning && restartAllowed && !manualStopExpected_ && !maintenanceMode_)
+                if (wasRunning && restartAllowed && !manualStopExpected_ && !maintenanceMode_) {
                     scheduleFiniteRestart();
+                    return;
+                }
+                scheduleStatusSync();
                 return;
             }
             if (state == "starting" || state == "stopping") {
                 initialLaunch_ = false;
+                startFailed_ = false;
                 pollTimer_.stop();
                 setVisualState("transition",
                     state == "starting" ? QStringLiteral("LiveRecorder — 起動中") : QStringLiteral("LiveRecorder — 停止処理中"),
                     maintPending);
                 QTimer::singleShot(1000, this, [this, gen] {
                     if (gen == generation_ && !operationInFlight_)
-                        refreshStatus();
+                        refreshStatus(StatusRefreshReason::Normal);
                 });
                 return;
             }
             if (state == "running") {
                 initialLaunch_ = false;
-                instanceId_ = st.value("instance_id").toString();
+                startFailed_ = false;
+                const QString newInstanceId = st.value("instance_id").toString();
+                const QString newUrl = st.value("url").toString();
+                const bool instanceChanged = newInstanceId != prevInstanceId || newUrl != prevBackendUrl;
+                instanceId_ = newInstanceId;
                 lastOwnedInstanceId_ = instanceId_;
-                backendUrl_ = st.value("url").toString();
+                backendUrl_ = newUrl;
                 retryIndex_ = 0;
                 manualStopExpected_ = false;
                 flushPendingLogs();
@@ -663,6 +717,14 @@ private:
                 if (maintPending && maintKind == "restart" && !operationInFlight_) {
                     logLine(QStringLiteral("staged restart request detected; executing safe restart"));
                     onStop(true, false);
+                    return;
+                }
+                if (instanceChanged && !prevInstanceId.isEmpty()) {
+                    network_.clearConnectionCache();
+                    logLine(QStringLiteral("adopted restarted backend instance_id=%1").arg(instanceId_));
+                }
+                if (reason == StatusRefreshReason::HealthFailure && !instanceChanged) {
+                    pollTimer_.start(pollIntervalMs_);
                     return;
                 }
                 pollHealth();
@@ -678,7 +740,9 @@ private:
         if (url.scheme() != "http" || url.host() != "127.0.0.1" || url.port() < 1024) {
             openWebRequested_ = false;
             webReady_ = false;
+            pollTimer_.stop();
             setVisualState("error", QStringLiteral("LiveRecorder — 管理画面のURLを確認できません"), true);
+            scheduleStatusSync();
             return;
         }
         const QString checkedUrl = backendUrl_;
@@ -686,6 +750,7 @@ private:
         url.setPath("/api/v1/health");
         QNetworkRequest req(url);
         req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+        req.setRawHeader("Connection", "close");
         req.setTransferTimeout(healthTimeoutMs_);
         const quint64 gen = generation_;
         healthInFlight_ = true;
@@ -701,9 +766,17 @@ private:
             if (reply->error() != QNetworkReply::NoError) {
                 openWebRequested_ = false;
                 recordingActive_ = -1;
+                pollTimer_.stop();
+                network_.clearConnectionCache();
+                if (currentVisualState_ != QLatin1String("error")) {
+                    logLine(QStringLiteral("health request failed error=%1 http=%2 detail=%3")
+                        .arg(static_cast<int>(reply->error()))
+                        .arg(reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt())
+                        .arg(reply->errorString().left(160)));
+                }
                 setVisualState("error", QStringLiteral("LiveRecorder — バックエンド応答なし"), true);
                 notifyFailureOnce(QStringLiteral("バックエンド応答なし"), QStringLiteral("状態を再確認しています。復旧しない場合は右クリックの「復旧・保守...」をご確認ください。"));
-                refreshStatus();
+                refreshStatus(StatusRefreshReason::HealthFailure);
                 return;
             }
             const auto obj = QJsonDocument::fromJson(reply->readAll()).object();
@@ -713,7 +786,12 @@ private:
             if (!ownerOk || !obj.value("ready").toBool()) {
                 openWebRequested_ = false;
                 recordingActive_ = -1;
+                pollTimer_.stop();
+                network_.clearConnectionCache();
+                logLine(QStringLiteral("health mismatch or not ready; refreshing status owner_ok=%1 ready=%2")
+                    .arg(ownerOk).arg(obj.value("ready").toBool()));
                 setVisualState("error", QStringLiteral("LiveRecorder — 対象不一致または準備未完了"), true);
+                refreshStatus(StatusRefreshReason::HealthFailure);
                 return;
             }
             failureNotified_ = false;
@@ -754,6 +832,8 @@ private:
         if (operationInFlight_ || cliPath_.isEmpty())
             return;
         retryTimer_.stop();
+        statusSyncTimer_.stop();
+        startFailed_ = false;
         if (!autoRestart)
             manualStopExpected_ = false;
         operationInFlight_ = true;
@@ -778,7 +858,9 @@ private:
         logLine(QStringLiteral("startDetached auto=%1 ok=%2 pid=%3").arg(autoRestart).arg(ok).arg(pid));
         if (!ok) {
             operationInFlight_ = false;
+            startFailed_ = true;
             setVisualState("error", QStringLiteral("LiveRecorder — バックエンドの起動に失敗しました（復旧・保守を確認）"), true);
+            scheduleStatusSync();
             return;
         }
         const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
@@ -821,7 +903,9 @@ private:
                 refreshStatus();
                 return;
             }
+            startFailed_ = true;
             setVisualState("error", QStringLiteral("LiveRecorder — バックエンドの起動に失敗しました（復旧・保守を確認）"), true);
+            scheduleStatusSync();
         });
     }
 
@@ -832,7 +916,9 @@ private:
         // 確認ダイアログ表示中に自動再起動タイマーや重複操作が割り込まないよう先に抑止する。
         operationInFlight_ = true;
         retryTimer_.stop();
+        statusSyncTimer_.stop();
         pollTimer_.stop();
+        startFailed_ = false;
         // 停止表示以外で録画中または録画状態不明なら確認必須（既定キャンセル）
         if (currentVisualState_ != QLatin1String("stopped") && recordingActive_ != 0) {
             if (!confirmDialog(QStringLiteral("停止の確認"),
@@ -853,6 +939,7 @@ private:
                 setVisualState("error", QStringLiteral("LiveRecorder — 停止を確認できませんでした"), true);
                 QMessageBox::warning(nullptr, QStringLiteral("停止に失敗しました"),
                     QStringLiteral("安全停止を確認できなかったためトレイを維持します。\n%1").arg(QString::fromUtf8(err).left(200)));
+                scheduleStatusSync();
                 return;
             }
             instanceId_.clear();
@@ -883,6 +970,7 @@ private:
             return;
         }
         retryTimer_.stop();
+        statusSyncTimer_.stop();
         manualStopExpected_ = true;
         if (lastOwnedInstanceId_.isEmpty()) {
             logLine(QStringLiteral("session end confirmed; owned instance unknown"));
@@ -893,9 +981,11 @@ private:
     }
 
     void scheduleFiniteRestart() {
+        statusSyncTimer_.stop();
         if (retryIndex_ >= restartDelaysSec_.size()) {
             logLine(QStringLiteral("finite restart budget exhausted"));
             setVisualState("error", QStringLiteral("LiveRecorder — 自動再起動の上限に達しました"), true);
+            scheduleStatusSync();
             return;
         }
         const int sec = restartDelaysSec_[retryIndex_++];
@@ -1164,6 +1254,7 @@ private:
     bool failureNotified_ = false;
     bool manualStopExpected_ = false;
     bool maintenanceMode_ = false;
+    bool startFailed_ = false;
     int recordingActive_ = -1; // -1 unknown, 0 idle, 1 recording
     quint64 generation_ = 0;
     QString instanceId_;
@@ -1191,6 +1282,7 @@ private:
     QSystemTrayIcon tray_;
     QNetworkAccessManager network_;
     QTimer pollTimer_;
+    QTimer statusSyncTimer_;
     QTimer retryTimer_;
 };
 

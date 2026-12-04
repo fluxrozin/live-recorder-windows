@@ -625,3 +625,176 @@ def test_stop_waits_until_owned_process_actually_exits(tmp_path):
             stuck.kill()
             stuck.wait(timeout=5)
 
+
+def test_status_reports_stopping_during_graceful_stop_window_only(tmp_path):
+    if sys.platform != "win32":
+        pytest.skip("Windows CLI and owned filesystem paths")
+    from live_recorder_windows.files import write_new
+    from live_recorder_windows.runtime import Target, json_bytes, process_creation_time, status
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    root = tmp_path.resolve() / "graceful_stop_window"
+    prepare_dedicated(Path.cwd(), root, port)
+    target = Target.resolve(root)
+
+    holder_script = (
+        "import msvcrt, sys, time\n"
+        "f = open(sys.argv[1], 'a+b')\n"
+        "f.seek(0)\n"
+        "msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)\n"
+        "print('LOCKED', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    holder = subprocess.Popen(
+        [sys.executable, "-c", holder_script, str(target.run_lock)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        assert holder.stdout is not None and holder.stdout.readline().strip() == b"LOCKED"
+        created = process_creation_time(holder.pid)
+        assert created is not None
+        write_new(target.endpoint, json_bytes({
+            "project_root": str(target.root),
+            "instance_id": "stop-win-1",
+            "pid": holder.pid,
+            "pid_created_at": created,
+            "started_at": "2020-01-01T00:00:00+00:00",
+            "settings": {
+                "server": {"web_port": port},
+                "runtime": {"shutdown_timeout_seconds": 30},
+                "tray": {"advanced": {"health_timeout_seconds": 0.2}},
+            },
+        }))
+        # 1) 停止要求なし・起動猶予超過のHTTP不通は unknown。
+        assert status(target)[0]["state"] == "unknown"
+
+        # 2) 通常停止要求の予算内は stopping。
+        write_new(target.stop_intent_file, json_bytes({"instance_id": "stop-win-1", "intent": "manual_stop"}))
+        write_new(target.stop_file, json_bytes({"instance_id": "stop-win-1"}))
+        assert status(target)[0]["state"] == "stopping"
+
+        # 3) recovery_stop では stop_unresponsive の再確認契約を維持するため unknown のまま。
+        target.stop_intent_file.write_bytes(json_bytes({"instance_id": "stop-win-1", "intent": "recovery_stop"}))
+        assert status(target)[0]["state"] == "unknown"
+
+        # 4) manual_stop でも停止予算を超過した mtime は unknown。
+        target.stop_intent_file.write_bytes(json_bytes({"instance_id": "stop-win-1", "intent": "manual_stop"}))
+        old_ts = time.time() - 120.0
+        os.utime(target.stop_file, (old_ts, old_ts))
+        assert status(target)[0]["state"] == "unknown"
+    finally:
+        if holder.poll() is None:
+            holder.kill()
+            holder.wait(timeout=5)
+
+
+@pytest.mark.serial
+def test_tray_recovers_monitoring_after_external_backend_restart(tmp_path):
+    if sys.platform != "win32":
+        pytest.skip("Windows Qt tray client")
+    tray_exe = Path(os.environ.get("LIVE_RECORDER_TEST_QT_EXE", "windows/client/build/run/LiveRecorder.exe")).resolve()
+    cli_exe = Path(sys.executable).with_name("live-recorder.exe")
+    if not tray_exe.is_file() or not cli_exe.is_file():
+        pytest.skip("Built LiveRecorder.exe or live-recorder.exe not found")
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    root = tmp_path.resolve() / "tray_external_restart"
+    prepare_dedicated(Path.cwd(), root, port)
+    cfg_path = root / ".local-checks/config.toml"
+    cfg = tomlkit.parse(cfg_path.read_text(encoding="utf-8"))
+    cfg["tray"]["advanced"]["status_poll_interval_seconds"] = 1
+    cfg["tray"]["advanced"]["health_timeout_seconds"] = 1
+    cfg_path.write_text(tomlkit.dumps(cfg), encoding="utf-8")
+
+    command = [str(cli_exe), "--project-root", str(root)]
+    tray_log = root / "state/logs/tray.log"
+
+    def read_log() -> str:
+        return tray_log.read_text(encoding="utf-8", errors="replace") if tray_log.is_file() else ""
+
+    def last_visual_state(text: str) -> str | None:
+        states = [line.rsplit(" -> ", 1)[1].strip() for line in text.splitlines() if "visual state " in line and " -> " in line]
+        return states[-1] if states else None
+
+    def wait_running(previous_id: str | None = None) -> str:
+        for _ in range(100):
+            res = subprocess.run([*command, "status", "--json"], capture_output=True, timeout=10)
+            if res.returncode == 0:
+                payload = json.loads(res.stdout)
+                if payload.get("state") == "running" and payload.get("instance_id") and payload.get("instance_id") != previous_id:
+                    return str(payload["instance_id"])
+            time.sleep(0.2)
+        pytest.fail("Backend did not reach running state with a new instance_id")
+
+    tray = subprocess.Popen(
+        [str(tray_exe), "--project-root", str(root), "--cli", str(cli_exe)],
+        cwd=str(root),
+    )
+    external_backends: list[subprocess.Popen] = []
+    try:
+        first_id = wait_running()
+        for _ in range(50):
+            if last_visual_state(read_log()) == "monitoring":
+                break
+            time.sleep(0.2)
+        assert last_visual_state(read_log()) == "monitoring", read_log()
+
+        # 1) トレイを起動したまま外部から即座に停止→再起動し、新インスタンスへ追従して monitoring に戻ることを確認。
+        subprocess.run([*command, "stop"], capture_output=True, timeout=45, check=True)
+        ext1 = subprocess.Popen([*command, "start"], cwd=str(root), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        external_backends.append(ext1)
+        second_id = wait_running(previous_id=first_id)
+        for _ in range(50):
+            log_text = read_log()
+            if last_visual_state(log_text) == "monitoring" and (
+                f"adopted restarted backend instance_id={second_id}" in log_text
+                or log_text.count(" -> monitoring") >= 2
+            ):
+                break
+            time.sleep(0.2)
+        time.sleep(1.5)
+        assert last_visual_state(read_log()) == "monitoring", read_log()
+
+        # 2) 外部停止後にトレイが一度 stopped を観測したあと、外部から再起動しても monitoring に追従することを確認。
+        subprocess.run([*command, "stop"], capture_output=True, timeout=45, check=True)
+        ext1.wait(timeout=10)
+        for _ in range(50):
+            if last_visual_state(read_log()) == "stopped":
+                break
+            time.sleep(0.2)
+        assert last_visual_state(read_log()) == "stopped", read_log()
+
+        ext2 = subprocess.Popen([*command, "start"], cwd=str(root), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        external_backends.append(ext2)
+        _ = wait_running(previous_id=second_id)
+        for _ in range(50):
+            if last_visual_state(read_log()) == "monitoring":
+                break
+            time.sleep(0.2)
+        assert last_visual_state(read_log()) == "monitoring", read_log()
+    finally:
+        if tray.poll() is None:
+            tray.terminate()
+            try:
+                tray.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                tray.kill()
+                tray.wait(timeout=5)
+        st = subprocess.run([*command, "status", "--json"], capture_output=True, timeout=10)
+        if st.returncode == 0 and json.loads(st.stdout).get("state") in {"running", "starting", "stopping"}:
+            subprocess.run([*command, "stop"], capture_output=True, timeout=45, check=True)
+        for proc in external_backends:
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+        assert json.loads(subprocess.run([*command, "status", "--json"], capture_output=True, timeout=10, check=True).stdout)["state"] == "stopped"
+
+
