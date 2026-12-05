@@ -9,7 +9,7 @@
       <tbody>
         {% for h in history %}
         {% set name = h|who(true) %}
-        <tr data-session="{{ h.id }}">
+        <tr class="row-link" data-session="{{ h.id }}">
           <td><div class="who">{{ ui.avatar(h|who, h.platform ~ ":" ~ h.account) }}<div class="cell2">
             <a class="name clip" href="/recordings/{{ h.id }}">{{ name }}</a>
             <span class="sub muted clip">{{ h.platform|svc }}{% if h.title %} · {{ h.title }}{% endif %}</span>

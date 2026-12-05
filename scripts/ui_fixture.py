@@ -33,6 +33,7 @@ SCENARIOS = ("empty", "stress", "error")
 # 各シナリオで画面確認に使う代表ID（架空）。
 DETAIL_SESSION = "04" * 16
 STRESS_SESSION = "a0" * 16
+MULTI_SESSION = "b0" * 16
 
 
 def _redesign_seed():
@@ -112,6 +113,31 @@ def _stress_extras(engine, rec: Path) -> None:
                 body=("長文コメント" * 12) if i % 37 == 0 else f"コメント{i}\nタブ\tを含む本文",
                 recording_offset_ms=(5 + i * 5) * 1000, saved_at=_iso(posted),
             ))
+        # 3区間の録画（完了／失敗／処理中）：字幕マトリクスの集約と、一覧の要対応・処理中を確かめる。
+        start = BASE - timedelta(hours=6)
+        bid = int(conn.execute(broadcasts.insert().values(
+            platform="twitcasting", external_id="fx-multi", account="mizuki_lab", title="3区間に分かれた架空配信",
+            platform_started_at=_iso(start), platform_ended_at=_iso(start + timedelta(minutes=95)),
+        )).inserted_primary_key[0])
+        conn.execute(sessions.insert().values(
+            id=MULTI_SESSION, broadcast_id=bid, started_at=_iso(start), ended_at=_iso(start + timedelta(minutes=96)),
+            converged_at=_iso(start + timedelta(minutes=96)), recording_state="valid", comment_state="complete",
+            mode="auto", recording_reconnects=2, end_reason="broadcast_ended",
+        ))
+        for no, (speech, ext, error) in enumerate((
+            ("completed", "completed", None), ("failed", "none", "CUDAのメモリが不足しました（架空）"), ("running", "none", None),
+        ), start=1):
+            part_start = start + timedelta(minutes=(no - 1) * 32)
+            conn.execute(segments.insert().values(
+                id=f"{no:02d}" + "b" * 30, session_id=MULTI_SESSION, segment_no=no, state="valid",
+                path=str(rec / f"mizuki_lab_multi_seg{no:03d}.mp4"), duration_ms=30 * 60_000,
+                temporary_path=str(rec / f"mizuki_lab_multi_seg{no:03d}.part"),
+                started_at=_iso(part_start), wall_started_at=_iso(part_start), wall_ended_at=_iso(part_start + timedelta(minutes=30)),
+                size_bytes=400_000_000, raw_retained=False, srt_state="valid", speech_state=speech,
+                speech_error=error, speech_updated_at=_iso(BASE - timedelta(minutes=3)) if speech == "running" else None,
+                ass_state="completed" if speech == "completed" else ("blocked" if speech == "failed" else "pending"),
+                extended_ass_state=ext,
+            ))
     moment = BASE.astimezone(UTC)
     health.record(engine, "tiktok", "monitor", True, now=moment)
     health.record(engine, "twitcasting", "comment", True, now=moment)
@@ -156,6 +182,7 @@ def scenario_pages(scenario: str) -> list[str]:
     if scenario == "stress":
         sid = STRESS_SESSION
         pages += [f"/recordings/{sid}", f"/subtitles/{sid}", f"/subtitles/session/{sid}?author=same_name_1&author_mode=id_exact"]
+        pages += [f"/recordings/{MULTI_SESSION}", "/recordings?need=attention", "/recordings?need=active", "/recordings?q=zzz"]
     return pages
 
 

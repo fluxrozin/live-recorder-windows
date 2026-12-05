@@ -2282,7 +2282,7 @@
     if (copyBtn) {
       const target = document.getElementById(copyBtn.dataset.copyTarget);
       if (target && navigator.clipboard) {
-        try { await navigator.clipboard.writeText(target.textContent.trim()); toast(copyBtn.dataset.copyTarget.startsWith("log-") ? "ログ詳細をコピーしました" : "パスをコピーしました"); }
+        try { await navigator.clipboard.writeText(target.textContent.trim()); toast(copyBtn.dataset.copyTarget.startsWith("log-") ? "ログ詳細をコピーしました" : copyBtn.dataset.copyTarget === "session-id" ? "セッションIDをコピーしました" : "パスをコピーしました"); }
         catch { toast("クリップボードへコピーできませんでした", true); }
       }
     }
@@ -2474,11 +2474,58 @@
     if (menu) { menu.open = false; $("summary", menu).focus(); }
   });
 
-  // フィルターの選択肢は変えた時点で反映する（文字入力と日付は「絞り込む」かEnterで確定）。
+  // 行全体のリンク：操作要素以外のクリックで行の名前リンクへ移る（配信者の行は詳細パネル側で扱う）。
+  document.addEventListener("click", (event) => {
+    if (event.defaultPrevented || event.button !== 0) return;
+    const row = event.target.closest("tr.row-link");
+    if (!row || row.dataset.streamerId || event.target.closest("a, button, input, select, label, summary, details")) return;
+    if (getSelection()?.toString()) return;
+    const link = $("a.name", row);
+    if (!link) return;
+    if (event.ctrlKey || event.metaKey) window.open(link.href, "_blank", "noopener");
+    else link.click();
+  });
+
+  // フィルターの選択肢は変えた時点で反映する。data-live-filter の検索欄は入力の区切り（0.5秒）で送り、
+  // 読み込み後に同じ欄へカーソルを戻す。ポップオーバー内の日付等は「適用」かEnterで確定。
+  const LIVE_FOCUS = "lr-live-filter-focus";
+  const liveSubmit = (form, field) => {
+    if (field?.id) { try { sessionStorage.setItem(LIVE_FOCUS, field.id); } catch { /* 保存できなくても送信する */ } }
+    form.requestSubmit();
+  };
   document.addEventListener("change", (event) => {
     const select = event.target.closest("form.filters select");
-    if (select && !select.closest(".filter-more")) select.form.requestSubmit();
+    if (select && !select.closest(".filter-more, .pop-body")) liveSubmit(select.form, select);
   });
+  let liveTimer = 0;
+  document.addEventListener("input", (event) => {
+    const field = event.target.closest("form[data-live-filter] input[type=search]");
+    if (!field || event.isComposing) return;
+    clearTimeout(liveTimer);
+    liveTimer = setTimeout(() => liveSubmit(field.form, field), 500);
+  });
+  document.addEventListener("compositionend", (event) => {
+    const field = event.target.closest?.("form[data-live-filter] input[type=search]");
+    if (field) field.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  document.addEventListener("submit", (event) => {
+    clearTimeout(liveTimer);
+    // 絞り込みのGET送信では空の項目をURLに載せない（送信直後に元へ戻す）。
+    const form = event.target;
+    if (!form.matches?.("form.filters") || (form.method || "get").toLowerCase() !== "get") return;
+    const blanks = $$("input[name], select[name]", form).filter((field) => !field.disabled && field.value === "");
+    blanks.forEach((field) => { field.disabled = true; });
+    setTimeout(() => blanks.forEach((field) => { field.disabled = false; }), 0);
+  }, true);
+  try {
+    const focusId = sessionStorage.getItem(LIVE_FOCUS);
+    sessionStorage.removeItem(LIVE_FOCUS);
+    const field = focusId && document.getElementById(focusId);
+    if (field?.closest("form[data-live-filter]")) {
+      field.focus();
+      if (field.type === "search") field.setSelectionRange(field.value.length, field.value.length);
+    }
+  } catch { /* 復元できなくても表示は続ける */ }
 
   const addStreamerForm = $("#streamer-add-form");
   if (addStreamerForm) {

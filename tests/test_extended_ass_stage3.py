@@ -375,7 +375,7 @@ def test_preservation_migration_reconciler_logs_and_5_ui_screens(tmp_path):
 
         rec_page = client.get(f"/recordings/{'a' * 32}")
         assert rec_page.status_code == 200
-        assert "取得区間と4種字幕" in rec_page.text and ext_file.name in rec_page.text and "テスト拡張ASS失敗ログ" in rec_page.text
+        assert 'id="files-title"' in rec_page.text and "拡張ASS" in rec_page.text and ext_file.name in rec_page.text and "テスト拡張ASS失敗ログ" in rec_page.text
 
         set_page = client.get("/settings")
         assert set_page.status_code == 200

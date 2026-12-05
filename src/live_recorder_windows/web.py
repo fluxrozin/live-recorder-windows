@@ -296,7 +296,7 @@ def log_when_input(value: str, *, end: bool) -> str:
     return wall.strftime("%Y/%m/%d ") + ("23:59:59" if end else "00:00:00")
 
 
-# 字幕4種のマトリクス（UI再設計B）。区間が複数なら最も悪い状態と「完了 n/m」にまとめる。
+# 字幕4種のマトリクス（UI再設計B）。区間が複数なら最も悪い状態（失敗＞保留・部分＞処理中）と「完了 n/m」にまとめる。
 SUBTITLE_KINDS = (
     ("srt_list", "コメントSRT", SRT_LABEL),
     ("speech_list", "音声SRT", SPEECH_LABEL),
@@ -318,7 +318,7 @@ def subtitle_cell(states: list[str | None], labels: dict) -> dict:
     done = sum(state in _SUB_DONE for state in states)
     worst = None
     for cls, members in (
-        ("fail", {"failed"}), ("run", {"running", "pending"}), ("part", {"held", "blocked", "partial"}),
+        ("fail", {"failed"}), ("part", {"held", "blocked", "partial"}), ("run", {"running", "pending"}),
     ):
         hit = next((state for state in states if state in members), None)
         if hit:
@@ -330,6 +330,14 @@ def subtitle_cell(states: list[str | None], labels: dict) -> dict:
         cls, label = worst
     text = f"{label} {done}/{total}" if total > 1 else (labels.get(states[0], states[0]) if worst is None and done else label)
     return {"cls": cls, "text": text}
+
+
+def subtitle_kind_cell(state: str | None, key: str) -> dict:
+    """区間1つ・字幕1種の状態（録画詳細の「ファイル」表）。key は SUBTITLE_KINDS の列名。"""
+    labels = next(labels for column, _, labels in SUBTITLE_KINDS if column == key)
+    if key == "ext_list" and state is None:
+        state = "none"
+    return subtitle_cell([state], labels)
 
 
 def subtitle_matrix(row) -> list[dict]:
@@ -402,6 +410,7 @@ class Web:
         self.env.globals["avatar_mark"] = avatar_mark
         self.env.globals["monitor_badge"] = monitor_badge
         self.env.globals["sub_matrix"] = subtitle_matrix
+        self.env.globals["sub_cell"] = subtitle_kind_cell
         app = service.app
         app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
         for path, handler in {
@@ -808,7 +817,7 @@ class Web:
             items.append({
                 "level": "err", "title": f"字幕 {failed:,} 件が失敗しました",
                 "detail": "失敗した録画を開いて原因を確認し、再生成できます",
-                "links": [("一覧", "/subtitles?need=attention", "")],
+                "links": [("録画を見る", "/recordings?need=attention", "")],
             })
         if not available and reason and "保守モード" in reason:
             items.append({"level": "warn", "title": "新規録画を止めています（保守モード）", "detail": reason, "links": []})
@@ -1215,9 +1224,13 @@ class Web:
         state = params.get("state") or ""
         if state not in ("", "valid", "held"):
             raise Rejected(422, "状態の絞り込みが不正です")
+        need = params.get("need") or ""
+        if need not in ("", "attention", "active"):
+            raise Rejected(422, "表示の切替が不正です")
         return {
             "page": page, "page_size": size, "platform": platform or "", "mode": mode or "",
-            "account": (params.get("account") or "").strip()[:100], "state": state,
+            "account": (params.get("account") or "").strip()[:100], "state": state, "need": need,
+            "q": (params.get("q") or "").strip()[:100],
             "date_from": self._date_param(params.get("date_from")),
             "date_to": self._date_param(params.get("date_to")),
         }
@@ -1227,17 +1240,23 @@ class Web:
         from_utc, to_utc = self._date_range_utc(filters["date_from"], filters["date_to"])
         page, size = filters["page"], filters["page_size"]
         query_platform, account_id, blocked = self._narrow_broadcaster(filters["platform"], filters["account"])
+        narrowed = {
+            "account": account_id or None, "state": filters["state"] or None, "q": filters["q"] or None,
+            "date_from_utc": from_utc, "date_to_utc": to_utc,
+        }
         if blocked:
-            rows, total = [], 0
+            rows, total, need_counts = [], 0, {"": 0, "attention": 0, "active": 0}
         else:
             rows, total = self.recorder.history(
                 page, size, query_platform or None, filters["mode"] or None,
-                account=account_id or None, state=filters["state"] or None,
-                date_from_utc=from_utc, date_to_utc=to_utc,
+                need=filters["need"] or None, **narrowed,
             )
+            need_counts = self.recorder.history_need_counts(query_platform or None, filters["mode"] or None, **narrowed)
         return {
             **filters, "size": size, "rows": rows, "total": total,
-            "pages": max(1, math.ceil(total / size)),
+            "pages": max(1, math.ceil(total / size)), "need_counts": need_counts,
+            "filtered": bool(filters["platform"] or filters["mode"] or filters["account"] or filters["state"]
+                             or filters["q"] or filters["need"] or filters["date_from"] or filters["date_to"]),
             "broadcasters": self.broadcaster_choices(filters["account"]),
         }
 
@@ -1281,8 +1300,8 @@ class Web:
         await asyncio.to_thread(self._recording_folders, detail)
         history_filters = self._history_filters(request) if "page" in request.query_params else None
         return self.render(
-            "recording_detail.html", **self.frame("film", "録画", crumbs=[("録画", "/recordings")], narrow=True),
-            s=detail, history_filters=history_filters,
+            "recording_detail.html", **self.frame("film", "録画", crumbs=[("録画", "/recordings")]),
+            s=detail, history_filters=history_filters, tab="overview",
         )
 
     async def partial_recording_detail(self, session_id: str, request: Request):

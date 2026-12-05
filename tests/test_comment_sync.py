@@ -196,8 +196,8 @@ def test_offset_persists_only_after_publish_and_detail_shows_editor(tmp_path, mo
         assert "data-sync-offset=" not in page.text
         assert f'href="/subtitles/{first_id}"' in page.text
         assert "範囲外 1 件" in page.text
-        assert '<span class="num">区間1</span>' in page.text
-        assert '<span class="num">区間2</span>' in page.text
+        assert 'colspan="5">区間1</th>' in page.text
+        assert 'colspan="5">区間2</th>' in page.text
         assert ">s1<" not in page.text
         assert "書込み開始基準" not in page.text
         assert "受信時刻" not in page.text

@@ -762,7 +762,7 @@ class Recorder:
 
     def history(
         self, page: int, size: int, platform: str | None, mode: str | None,
-        *, account: str | None = None, state: str | None = None,
+        *, account: str | None = None, state: str | None = None, q: str | None = None, need: str | None = None,
         date_from: str | None = None, date_to: str | None = None,
         date_from_utc: str | None = None, date_to_utc: str | None = None,
     ) -> tuple[list[dict], int]:
@@ -815,9 +815,31 @@ class Recorder:
             .select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id).outerjoin(seg_agg, seg_agg.c.session_id == sessions.c.id))
             .where(sa.or_(sessions.c.ended_at.is_not(None), sessions.c.recording_state != "active"))
         )
-        count = sa.select(sa.func.count()).select_from(
+        count = self._history_count_query()
+        conditions = self._history_conditions(
+            platform, mode, account=account, state=state, q=q, need=need,
+            date_from=date_from, date_to=date_to, date_from_utc=date_from_utc, date_to_utc=date_to_utc,
+        )
+        for cond in conditions:
+            query, count = query.where(cond), count.where(cond)
+        with self.engine.connect() as connection:
+            total = connection.scalar(count) or 0
+            rows = connection.execute(query.order_by(sessions.c.started_at.desc(), sessions.c.id.desc()).limit(size).offset((page - 1) * size))
+            return [dict(row._mapping) for row in rows], total
+
+    @staticmethod
+    def _history_count_query():
+        return sa.select(sa.func.count()).select_from(
             sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
         ).where(sa.or_(sessions.c.ended_at.is_not(None), sessions.c.recording_state != "active"))
+
+    @staticmethod
+    def _history_conditions(
+        platform: str | None, mode: str | None, *, account: str | None = None, state: str | None = None,
+        q: str | None = None, need: str | None = None,
+        date_from: str | None = None, date_to: str | None = None,
+        date_from_utc: str | None = None, date_to_utc: str | None = None,
+    ) -> list:
         conditions = []
         if platform:
             conditions.append(broadcasts.c.platform == platform)
@@ -827,6 +849,25 @@ class Recorder:
             conditions.append(broadcasts.c.account == account)
         if state:
             conditions.append(sessions.c.recording_state == state)
+        if q:
+            pattern = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            conditions.append(sa.or_(
+                broadcasts.c.title.ilike(pattern, escape="\\"), broadcasts.c.account.ilike(pattern, escape="\\"),
+            ))
+        if need:
+            # 要対応：字幕の失敗・保留・部分結果・再生成待ちか、録画の保留。処理中：字幕の待機・処理中。
+            # 字幕一覧（`subtitles.list_segments` の need）と同じ条件を録画単位にまとめる。
+            state_cols = (segments.c.srt_state, segments.c.speech_state, segments.c.ass_state, segments.c.extended_ass_state)
+            if need == "attention":
+                hit = sa.or_(
+                    *(col.in_(("failed", "blocked", "held", "partial")) for col in state_cols),
+                    segments.c.ass_needs_regen.is_(True),
+                    sa.and_(segments.c.extended_ass_path.is_not(None), segments.c.extended_ass_needs_regen.is_(True)),
+                )
+            else:
+                hit = sa.or_(*(col.in_(("pending", "running")) for col in state_cols))
+            exists = sa.exists().where(segments.c.session_id == sessions.c.id, segments.c.state == "valid", hit)
+            conditions.append(sa.or_(exists, sessions.c.recording_state == "held") if need == "attention" else exists)
         if date_from_utc:
             conditions.append(sessions.c.started_at >= date_from_utc)
         elif date_from:
@@ -835,12 +876,19 @@ class Recorder:
             conditions.append(sessions.c.started_at < date_to_utc)
         elif date_to:
             conditions.append(sessions.c.started_at <= date_to + "T23:59:59+00:00")
-        for cond in conditions:
-            query, count = query.where(cond), count.where(cond)
+        return conditions
+
+    def history_need_counts(self, platform: str | None, mode: str | None, **filters) -> dict[str, int]:
+        """録画一覧の表示切替（すべて／要対応／処理中）ごとの件数。ほかの絞り込みはそのまま掛ける。"""
+        filters.pop("need", None)
+        counts = {}
         with self.engine.connect() as connection:
-            total = connection.scalar(count) or 0
-            rows = connection.execute(query.order_by(sessions.c.started_at.desc(), sessions.c.id.desc()).limit(size).offset((page - 1) * size))
-            return [dict(row._mapping) for row in rows], total
+            for key in ("", "attention", "active"):
+                count = self._history_count_query()
+                for cond in self._history_conditions(platform, mode, need=key or None, **filters):
+                    count = count.where(cond)
+                counts[key] = connection.scalar(count) or 0
+        return counts
 
     def broadcaster_stats(self, platform: str, account: str) -> dict:
         """配信者（サービス＋ID）単位の取得実績。進行中を含み、録画時間とサイズは確定した動画だけを足す。"""

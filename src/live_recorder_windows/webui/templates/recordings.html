@@ -1,38 +1,56 @@
 {% extends "base.html" %}
 {% import "_ui.html" as ui %}
 {% block content %}
-<div class="page-head"><h1>録画</h1></div>
+{% set base_q = {'q': q, 'platform': platform, 'mode': mode, 'account': account, 'state': state, 'date_from': date_from, 'date_to': date_to} %}
+{% set extra = (1 if mode else 0) + (1 if state else 0) + (1 if date_from or date_to else 0) %}
+<div class="head">
+  <h1>録画</h1>
+  <span class="muted head-meta">{{ need_counts[""]|num }}件</span>
+</div>
 {% if running %}
-<div class="notice notice-info" role="status">稼働中のセッションが {{ running|length }} 件あります。<a href="/">ダッシュボードで確認する</a></div>
+<div class="banner info" role="status"><span class="ic" aria-hidden="true">i</span><span>録画中が {{ running|length }} 件あります。終了するとこの一覧に載ります。</span><a href="/">ホームで確認</a></div>
 {% endif %}
-<form class="filters" method="get" action="/recordings" aria-label="録画履歴の絞り込み">
-  <div class="field"><label for="f-platform">サービス</label>
-    <select class="select" id="f-platform" name="platform">
-      <option value="">すべて</option>
-      <option value="tiktok"{{ ' selected' if platform == 'tiktok' }}>TikTok</option>
-      <option value="twitcasting"{{ ' selected' if platform == 'twitcasting' }}>ツイキャス</option>
-      {% if dedicated %}<option value="fixture"{{ ' selected' if platform == 'fixture' }}>ローカル試験入力</option>{% endif %}
-    </select></div>
-  <div class="field"><label for="f-mode">録画方式</label>
-    <select class="select" id="f-mode" name="mode"><option value="">すべて</option><option value="instant"{{ ' selected' if mode == 'instant' }}>インスタント</option><option value="auto"{{ ' selected' if mode == 'auto' }}>自動</option></select></div>
-  <div class="field"><label for="f-state">状態</label>
-    <select class="select" id="f-state" name="state"><option value="">すべて</option><option value="valid"{{ ' selected' if state == 'valid' }}>{{ "valid"|rec }}</option><option value="held"{{ ' selected' if state == 'held' }}>{{ "held"|rec }}</option></select></div>
-  <div class="field"><label for="f-account">配信者</label>
-    {{ ui.broadcaster("f-account", account, broadcasters) }}</div>
-  <div class="field"><label for="f-from">開始日</label>
-    <div class="dt-field" data-dt-field="date">
-      <input class="input" id="f-from" name="date_from" type="text" autocomplete="off" spellcheck="false" placeholder="YYYY/MM/DD" value="{{ date_from.replace('-', '/') }}">
-      <button type="button" class="btn dt-open" aria-haspopup="dialog" aria-controls="f-from-pop" aria-label="開始日のカレンダー">{{ ui.icon("calendar") }}</button>
-      <div id="f-from-pop" class="dt-pop" hidden role="dialog" aria-label="開始日"></div>
-    </div></div>
-  <div class="field"><label for="f-to">終了日</label>
-    <div class="dt-field" data-dt-field="date">
-      <input class="input" id="f-to" name="date_to" type="text" autocomplete="off" spellcheck="false" placeholder="YYYY/MM/DD" value="{{ date_to.replace('-', '/') }}">
-      <button type="button" class="btn dt-open" aria-haspopup="dialog" aria-controls="f-to-pop" aria-label="終了日のカレンダー">{{ ui.icon("calendar") }}</button>
-      <div id="f-to-pop" class="dt-pop" hidden role="dialog" aria-label="終了日"></div>
-    </div></div>
-  <button type="submit" class="btn">絞り込む</button>
-  {% if platform or mode or state or account or date_from or date_to %}<a class="btn" href="/recordings">解除</a>{% endif %}
+{# 絞り込みは変えた時点で反映（検索は入力の区切りで送る）。録画方式・状態・期間はポップオーバーにまとめる。 #}
+<form class="toolbar filters" method="get" action="/recordings" aria-label="録画の絞り込み" data-live-filter>
+  <div class="search toolbar-search">{{ ui.icon("search") }}<input class="input" id="rf-q" name="q" type="search" value="{{ q }}" placeholder="配信者ID・タイトルで検索" aria-label="配信者ID・タイトルで検索"></div>
+  {{ ui.broadcaster("f-account", account, broadcasters, all_label="すべての配信者", cls="select select-sm", aria="配信者") }}
+  <select class="select select-sm" id="f-platform" name="platform" aria-label="サービス">
+    <option value="">すべてのサービス</option>
+    <option value="tiktok"{{ ' selected' if platform == 'tiktok' }}>TikTok</option>
+    <option value="twitcasting"{{ ' selected' if platform == 'twitcasting' }}>ツイキャス</option>
+    {% if dedicated %}<option value="fixture"{{ ' selected' if platform == 'fixture' }}>ローカル試験入力</option>{% endif %}
+  </select>
+  <details class="pop filter-pop" data-view-id="rec-filter-more">
+    <summary class="filter-btn{{ ' on' if extra }}">絞り込み{% if extra %} <span class="n">{{ extra }}</span>{% endif %}</summary>
+    <div class="pop-body filter-body">
+      <div class="field"><label for="f-mode">録画方式</label>
+        <select class="select" id="f-mode" name="mode"><option value="">すべて</option><option value="instant"{{ ' selected' if mode == 'instant' }}>インスタント</option><option value="auto"{{ ' selected' if mode == 'auto' }}>自動</option></select></div>
+      <div class="field"><label for="f-state">録画の状態</label>
+        <select class="select" id="f-state" name="state"><option value="">すべて</option><option value="valid"{{ ' selected' if state == 'valid' }}>{{ "valid"|rec }}</option><option value="held"{{ ' selected' if state == 'held' }}>{{ "held"|rec }}</option></select></div>
+      <div class="field"><label for="f-from">開始日（から）</label>
+        <div class="dt-field" data-dt-field="date">
+          <input class="input" id="f-from" name="date_from" type="text" autocomplete="off" spellcheck="false" placeholder="YYYY/MM/DD" value="{{ date_from.replace('-', '/') }}">
+          <button type="button" class="btn dt-open" aria-haspopup="dialog" aria-controls="f-from-pop" aria-label="開始日のカレンダー">{{ ui.icon("calendar") }}</button>
+          <div id="f-from-pop" class="dt-pop" hidden role="dialog" aria-label="開始日"></div>
+        </div></div>
+      <div class="field"><label for="f-to">開始日（まで）</label>
+        <div class="dt-field" data-dt-field="date">
+          <input class="input" id="f-to" name="date_to" type="text" autocomplete="off" spellcheck="false" placeholder="YYYY/MM/DD" value="{{ date_to.replace('-', '/') }}">
+          <button type="button" class="btn dt-open" aria-haspopup="dialog" aria-controls="f-to-pop" aria-label="終了日のカレンダー">{{ ui.icon("calendar") }}</button>
+          <div id="f-to-pop" class="dt-pop" hidden role="dialog" aria-label="終了日"></div>
+        </div></div>
+      <div class="pop-foot"><button type="submit" class="btn btn-sm btn-primary">適用</button></div>
+    </div>
+  </details>
+  {% if need %}<input type="hidden" name="need" value="{{ need }}">{% endif %}
+  <span class="spacer"></span>
+  <nav class="seg" aria-label="表示">
+    {% for key, label in [("", "すべて"), ("attention", "要対応"), ("active", "処理中")] %}
+    <a href="/recordings?{{ qs(base_q, need=key) }}"{% if need == key %} aria-current="page"{% endif %}>{{ label }}<span class="n">{{ need_counts[key]|num }}</span></a>
+    {% endfor %}
+  </nav>
+  {% if q or platform or mode or account or state or date_from or date_to %}<a class="btn btn-sm ghost" href="/recordings{% if need %}?need={{ need }}{% endif %}">条件を解除</a>{% endif %}
+  <noscript><button type="submit" class="btn btn-sm">絞り込む</button></noscript>
 </form>
-<div data-region="recordings" data-src="/partials/recordings?{{ qs({'platform': platform, 'mode': mode, 'account': account, 'state': state, 'date_from': date_from, 'date_to': date_to, 'page': page, 'page_size': size}) }}" data-on="history sessions speech *">{% include "_rec_table.html" %}</div>
+<div data-region="recordings" data-src="/partials/recordings?{{ qs(base_q, need=need, page=page, page_size=size) }}" data-on="history sessions speech *">{% include "_rec_table.html" %}</div>
 {% endblock %}

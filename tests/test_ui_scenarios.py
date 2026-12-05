@@ -76,6 +76,48 @@ def test_templates_have_no_inline_script_style_or_handlers():
     assert offenders == []
 
 
+def test_recordings_list_matrix_need_views_and_search(tmp_path):
+    """録画一覧：3区間の録画は最も悪い状態と完了数で示し、要対応・処理中・検索・空状態を分ける。"""
+    service, engine = _service(tmp_path, "stress")
+    try:
+        client = TestClient(service.app, base_url=HOST)
+        multi = ui_fixture.MULTI_SESSION
+        page = client.get("/recordings").text
+        assert f'data-session="{multi}"' in page and "3 区間" in page
+        assert "音声SRT：失敗 1/3" in page  # 完了・失敗・処理中の3区間は失敗が優先
+        assert "統合ASS：保留 1/3" in page  # 保留は処理中より優先（利用者の対応が要る）
+        counts = re.search(r'need=attention"[^>]*>要対応<span class="n">(\d+)</span>', page)
+        assert counts and int(counts.group(1)) >= 1
+        attention = client.get("/recordings?need=attention").text
+        active = client.get("/recordings?need=active").text
+        assert f'data-session="{multi}"' in attention and f'data-session="{multi}"' in active
+        assert f'data-session="{ui_fixture.STRESS_SESSION}"' not in attention
+        assert 'aria-current="page">要対応' in attention
+        searched = client.get("/recordings?q=mizuki").text
+        assert f'data-session="{multi}"' in searched and f'data-session="{ui_fixture.STRESS_SESSION}"' not in searched
+        assert f'data-session="{multi}"' in client.get("/recordings?q=3区間").text
+        assert "条件に合う録画はありません" in client.get("/recordings?q=zzz").text
+        assert client.get("/recordings?need=bogus").status_code == 422
+        partial = client.get("/partials/recordings?need=active").text
+        assert f'data-session="{multi}"' in partial and "<html" not in partial
+        detail = client.get(f"/recordings/{multi}").text
+        assert "<title>mizuki_lab | 録画 | LiveRecorder</title>" in detail
+        assert detail.count('scope="rowgroup"') == 3 and "CUDAのメモリが不足しました（架空）" in detail
+        assert 'aria-current="page">概要' in detail and "セッションIDをコピー" in detail
+    finally:
+        engine.dispose()
+
+
+def test_recordings_empty_state_distinguishes_first_run(tmp_path):
+    service, engine = _service(tmp_path, "empty")
+    try:
+        client = TestClient(service.app, base_url=HOST)
+        assert "まだ録画はありません" in client.get("/recordings").text
+        assert "条件に合う録画はありません" in client.get("/recordings?q=x").text
+    finally:
+        engine.dispose()
+
+
 def test_stress_detail_shows_comment_breakdown_wall_gap_and_processing_times(tmp_path):
     service, engine = _service(tmp_path, "stress")
     try:

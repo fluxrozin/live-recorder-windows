@@ -89,9 +89,9 @@
 </label>
 {% endmacro %}
 
-{% macro broadcaster(field_id, account, choices) %}
-<select class="select" id="{{ field_id }}" name="account">
-  <option value="">すべて</option>
+{% macro broadcaster(field_id, account, choices, all_label="すべて", cls="select", aria=None) %}
+<select class="{{ cls }}" id="{{ field_id }}" name="account"{% if aria %} aria-label="{{ aria }}"{% endif %}>
+  <option value="">{{ all_label }}</option>
   {% for item in choices %}<option value="{{ item.value }}"{{ ' selected' if account == item.value }}>{{ item.label }}</option>{% endfor %}
 </select>
 {% endmacro %}
