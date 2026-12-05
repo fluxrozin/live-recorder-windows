@@ -268,6 +268,7 @@
 | 2.10.1 | 2.10.1 タイポグラフィ                                | [design-system.md](design-system.md#u-2-10-1)             |
 | 2.10.2 | 2.10.2 余白・角丸・寸法                              | [design-system.md](design-system.md#u-2-10-2)             |
 | 2.10.3 | 2.10.3 単一ライトテーマの色                          | [design-system.md](design-system.md#u-2-10-3)             |
+| 2.11   | 2.11 恒久的なUI設計原則（DESIGN）                    | [design-system.md](design-system.md#u-2-11)               |
 | 3      | 3. 情報アーキテクチャ：8つの主要ナビ＋下位ビュー     | [ui-spec.md](ui-spec.md#u-3)                              |
 | 3.1    | 3.1 「主要ナビゲーション数」と「画面数」を分ける     | [ui-spec.md](ui-spec.md#u-3-1)                            |
 | 3.2    | 3.2 主要ナビと下位ビューの階層                       | [ui-spec.md](ui-spec.md#u-3-2)                            |
