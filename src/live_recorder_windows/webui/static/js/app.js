@@ -151,6 +151,12 @@
     if (count !== undefined) state.recording = count;
     const shown = count === undefined ? null : count;
     updateBrand(shown);
+    const navRec = $("#nav-rec-count");
+    if (navRec) {
+      navRec.hidden = unconfirmed || !shown;
+      const n = navRec.querySelector("[data-n]");
+      if (n && shown) n.textContent = String(shown);
+    }
     const top = $("#top-badge");
     const key = `${shown}:${Boolean(state.stopping)}:${Boolean(state.processing)}:${unconfirmed}`;
     if (top && top.dataset.renderedState !== key) {

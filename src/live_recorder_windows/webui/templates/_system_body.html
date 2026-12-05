@@ -43,7 +43,7 @@
       <td>{% if h.last_failure_at %}<span class="num nowrap">{{ h.last_failure_at|dt("%Y/%m/%d %H:%M") }}</span>{% if h.last_reason %}<div class="sub break-anywhere">{{ h.last_reason }}</div>{% endif %}{% else %}—{% endif %}</td>
       <td class="right num">{% if h.degraded %}{{ ui.badge("warn", h.streak ~ " 回") }}{% else %}{{ h.streak }}{% endif %}</td>
     </tr>{% endfor %}</tbody></table></div>
-  <p class="sub panel-body">再起動後も保持します。録画が続けて失敗するときは、Streamlink（{{ sys.streamlink }}）がサービス側の変更に追いついていない可能性があります。<a href="/logs?level=WARNING">ログ</a>で理由を確かめてください。</p>
+  <p class="sub panel-body">再起動後も保持します。録画が続けて失敗するときは、Streamlink（{{ sys.streamlink }}）がサービス側の変更に追いついていない可能性があります。<a href="/system/logs?level=WARNING">ログ</a>で理由を確かめてください。</p>
   <details class="panel-body"><summary>Streamlink の更新手順</summary>
     <p><a href="https://github.com/streamlink/streamlink/releases" referrerpolicy="no-referrer">公式リリース</a>で対象サービスの修正を確認します。開発用環境で <code>pyproject.toml</code> の採用版を更新し、<code>uv lock --upgrade-package streamlink</code> と <code>uv sync --locked</code> を実行します。専用環境で録画を検証した版を、運用停止中に反映します。</p>
   </details>

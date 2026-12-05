@@ -144,9 +144,9 @@ def test_dashboard_recent_alert_row_links_to_filtered_logs(tmp_path):
         side = client.get("/partials/dashboard/side").text
         assert "警告・エラー（24時間）" in side
         since = "2026/12/04%2012%3A00"
-        assert f'class="queue-attn" href="/logs?level=ERROR&amp;date_from={since}">エラー 1</a>' in side
-        assert f'href="/logs?level=WARNING&amp;date_from={since}">警告 3</a>' in side
-        logs = client.get(f"/logs?level=ERROR&date_from={since}")  # リンク先の条件が通り、入力欄へ戻る
+        assert f'class="queue-attn" href="/system/logs?level=ERROR&amp;date_from={since}">エラー 1</a>' in side
+        assert f'href="/system/logs?level=WARNING&amp;date_from={since}">警告 3</a>' in side
+        logs = client.get(f"/system/logs?level=ERROR&date_from={since}")  # リンク先の条件が通り、入力欄へ戻る
         assert logs.status_code == 200 and "2026/12/04 12:00" in logs.text
     finally:
         engine.dispose()
@@ -192,7 +192,7 @@ def test_author_modes_separate_same_display_name_and_keep_filters(tmp_path):
         assert paged.count("author_mode=id_exact") >= 2  # 自動更新の取得先とページ送りに条件が残る
         assert '<option value="id_exact" selected>' in paged
         assert client.get(f"/subtitles/session/{sid}?author_mode=bogus").status_code == 422
-        search = client.get("/partials/subtitles/search?author=same_name_3&author_mode=id_exact&kind=comment&page_size=200")
+        search = client.get("/partials/search?author=same_name_3&author_mode=id_exact&kind=comment&page_size=200")
         assert "全 150 件" in search.text
     finally:
         engine.dispose()
@@ -215,7 +215,7 @@ def test_rows_carry_tab_separated_copy_lines(tmp_path):
         viewer = client.get(f"/subtitles/{ui_fixture.DETAIL_SESSION}").text
         viewer_lines = [html.unescape(value) for value in re.findall(r'data-copy-line="([^"]*)"', viewer)]
         assert viewer_lines and all(line.count("\t") == 4 for line in viewer_lines)
-        search = client.get("/subtitles/search?q=%E3%82%B3%E3%83%A1%E3%83%B3%E3%83%88").text
+        search = client.get("/search?q=%E3%82%B3%E3%83%A1%E3%83%B3%E3%83%88").text
         search_lines = [html.unescape(value) for value in re.findall(r'data-copy-line="([^"]*)"', search)]
         assert search_lines and all(line.count("\t") == 5 for line in search_lines)
         assert any(re.match(r"\d\d:\d\d:\d\d\.\d{3}〜", line.split("\t")[1]) for line in search_lines)

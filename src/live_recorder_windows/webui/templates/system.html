@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% import "_ui.html" as ui %}
 {% block content %}
-<div class="page-head"><h1>システム状態</h1></div>
+<div class="page-head"><h1>システム</h1></div>
 <div class="layout-main">
   <div class="stack" data-region="system" data-src="/partials/system" data-on="system sessions dashboard speech streamers history *" data-periodic="true">{% include "_system_body.html" %}</div>
   <div class="stack">

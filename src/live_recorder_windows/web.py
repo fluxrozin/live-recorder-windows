@@ -79,10 +79,10 @@ DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 LOG_WHEN_RE = re.compile(
     r"(?P<y>\d{4})[-/](?P<m>\d{2})[-/](?P<d>\d{2})(?:[T ](?P<h>\d{2}):(?P<min>\d{2})(?::(?P<s>\d{2}))?)?"
 )
+# 主要ナビ6項目（UI§3.1）。キーは現在地の判定とアイコン（#i-{key}）を兼ねる。
 NAV = [
-    ("運用・データ", [("/", "dash", "ダッシュボード"), ("/streamers", "users", "配信者一覧"), ("/recordings", "film", "録画履歴"),
-                  ("/subtitles", "caption", "字幕")]),
-    ("管理", [("/system", "pulse", "システム状態"), ("/logs", "list", "ログ"), ("/settings", "gear", "設定")]),
+    ("/", "home", "ホーム"), ("/streamers", "users", "配信者"), ("/recordings", "film", "録画"),
+    ("/search", "search", "検索"), ("/system", "pulse", "システム"), ("/settings", "gear", "設定"),
 ]
 SRT_STATES = ("pending", "running", "held", "valid", "none", "failed")
 ASS_STATES = ("pending", "running", "blocked", "failed", "completed", "partial", "empty")
@@ -346,17 +346,17 @@ class Web:
             "/": self.dashboard, "/streamers": self.streamers_page, "/recordings": self.recordings,
             "/streamers/{streamer_id}": self.streamer_detail_page,
             "/partials/streamers/{streamer_id}": self.partial_streamer_detail,
-            "/subtitles": self.subtitles_page, "/subtitles/search": self.subtitle_search_page,
+            "/subtitles": self.subtitles_page, "/search": self.subtitle_search_page,
             "/subtitles/session/{session_id}": self.subtitle_session_page,
             "/subtitles/{segment_id}": self.subtitle_viewer_page,
-            "/system": self.system, "/logs": self.logs_page, "/settings": self.settings_page,
+            "/system": self.system, "/system/logs": self.logs_page, "/settings": self.settings_page,
             "/recordings/{session_id}": self.recording_detail,
             "/partials/dashboard/{region}": self.partial, "/partials/live-metrics": self.partial_live_metrics,
             "/partials/recordings": self.partial_recordings,
             "/partials/recordings/{session_id}": self.partial_recording_detail,
             "/partials/streamers": self.partial_streamers,
             "/partials/subtitles": self.partial_subtitles,
-            "/partials/subtitles/search": self.partial_subtitle_search,
+            "/partials/search": self.partial_subtitle_search,
             "/partials/subtitles/session/{session_id}": self.partial_subtitle_session,
             "/partials/subtitles/{segment_id}/status": self.partial_subtitle_status,
             "/partials/subtitles/{segment_id}": self.partial_subtitle_viewer,
@@ -532,11 +532,35 @@ class Web:
         body = self.env.get_template(name).render(**context)
         return HTMLResponse(body, status_code=status)
 
-    def frame(self, active: str, title: str, **extra):
+    def nav_counts(self) -> dict:
+        """ナビの件数（配信者の登録数・録画の件数）。読めないときは出さない。"""
+        try:
+            with self.service.engine.connect() as connection:
+                users = connection.scalar(sa.select(sa.func.count()).select_from(streamers).where(
+                    streamers.c.registered.is_(True), streamers.c.archived_at.is_(None),
+                )) or 0
+                films = connection.scalar(sa.select(sa.func.count()).select_from(sessions)) or 0
+        except Exception:
+            logger.debug("nav counts failed", exc_info=True)
+            return {}
+        return {"users": users, "film": films}
+
+    def shell_capacity(self) -> dict | None:
+        """サイドバー下部の1行メーター（保存先の空き）。内訳はシステム画面だけに置く。"""
+        try:
+            cap = self.capacity()
+        except Exception:
+            logger.debug("shell capacity failed", exc_info=True)
+            return None
+        cap["low"] = cap["free"] is not None and cap["free"] < cap["min_free"] * GIB
+        return cap
+
+    def frame(self, active: str | None, title: str, crumbs=None, page_title: str | None = None, narrow: bool = False, **extra):
         s = self.settings
-        group = next(g for g, items in NAV for _, key, _ in items if key == active)
         return dict(
-            nav=NAV, active=active, title=title, group=group, font=s["web"]["display_font"], csrf=self.service.csrf, v=self.asset_v,
+            nav=NAV, nav_counts=self.nav_counts(), shell_capacity=self.shell_capacity(),
+            active=active, title=title, page_title=page_title, crumbs=crumbs or [], narrow=narrow,
+            font=s["web"]["display_font"], csrf=self.service.csrf, v=self.asset_v,
             slow=s["web"]["refresh_slow_ms"], metrics=METRICS_INTERVAL_MS,
             reconnect=s["web"]["sse"]["reconnect_interval_ms"], timeout=s["web"]["sse"]["heartbeat_timeout_seconds"],
             rec_count=sum(row["recording"] for row in self.recorder.active_rows()), observed=self.dt(datetime.now(UTC), "%H:%M:%S"), port=s["server"]["web_port"],
@@ -881,7 +905,7 @@ class Web:
         return sample_resources(include_gpu=self.settings["subtitles"]["speech"]["speech_device"] == "cuda")
 
     async def dashboard(self, request: Request):
-        return self.render("dashboard.html", **self.frame("dash", "ダッシュボード"), **self.dashboard_model(),
+        return self.render("dashboard.html", **self.frame("home", "ホーム"), **self.dashboard_model(),
                            summary=await self.dashboard_diagnostics(), monitor_span=self.monitor_span())
 
     async def partial(self, region: str, request: Request):
@@ -989,7 +1013,7 @@ class Web:
         model = self._streamer_detail_model(streamer_id)
         if model is None:
             return self.error_page(404, "対象の配信者が見つかりません")
-        return self.render("streamer_detail.html", **self.frame("users", "配信者詳細"), **model)
+        return self.render("streamer_detail.html", **self.frame("users", "配信者", crumbs=[("配信者", "/streamers")]), **model)
 
     async def partial_streamer_detail(self, streamer_id: str):
         model = self._streamer_detail_model(streamer_id)
@@ -999,7 +1023,7 @@ class Web:
         return self.render("_streamer_detail_body.html", **model)
 
     async def streamers_page(self, request: Request):
-        return self.render("streamers.html", **self.frame("users", "配信者一覧"), **self.streamers_model(request))
+        return self.render("streamers.html", **self.frame("users", "配信者"), **self.streamers_model(request))
 
     async def partial_streamers(self, request: Request):
         return self.render("_streamers_table.html", **self.streamers_model(request))
@@ -1047,7 +1071,7 @@ class Web:
 
     async def recordings(self, request: Request):
         return self.render(
-            "recordings.html", **self.frame("film", "録画履歴"),
+            "recordings.html", **self.frame("film", "録画"),
             running=self.recorder.active_rows(), **self._recordings_model(request),
         )
 
@@ -1085,7 +1109,7 @@ class Web:
         await asyncio.to_thread(self._recording_folders, detail)
         history_filters = self._history_filters(request) if "page" in request.query_params else None
         return self.render(
-            "recording_detail.html", **self.frame("film", "録画セッション"),
+            "recording_detail.html", **self.frame("film", "録画", crumbs=[("録画", "/recordings")], narrow=True),
             s=detail, history_filters=history_filters,
         )
 
@@ -1340,7 +1364,7 @@ class Web:
         }
 
     async def subtitles_page(self, request: Request):
-        return self.render("subtitles.html", **self.frame("caption", "字幕"), **self.subtitles_model(request))
+        return self.render("subtitles.html", **self.frame("film", "字幕", crumbs=[("録画", "/recordings")]), **self.subtitles_model(request))
 
     async def partial_subtitles(self, request: Request):
         return self.render("_subtitles_body.html", **self.subtitles_model(request))
@@ -1434,7 +1458,7 @@ class Web:
         model = self._viewer_model(request.path_params["segment_id"], request)
         if model is None:
             return self.error_page(404, "対象の録画区間が見つかりません")
-        return self.render("subtitle_viewer.html", **self.frame("caption", "字幕"), **model)
+        return self.render("subtitle_viewer.html", **self.frame("film", "字幕", crumbs=[("録画", "/recordings")]), **model)
 
     async def partial_subtitle_viewer(self, request: Request):
         model = self._viewer_model(request.path_params["segment_id"], request)
@@ -1456,7 +1480,7 @@ class Web:
         model = self._session_comments(request.path_params["session_id"], request)
         if model is None:
             return self.error_page(404, "対象のセッションが見つかりません")
-        return self.render("subtitle_session.html", **self.frame("caption", "字幕"), **model)
+        return self.render("subtitle_session.html", **self.frame("film", "字幕", crumbs=[("録画", "/recordings")]), **model)
 
     async def partial_subtitle_session(self, request: Request):
         model = self._session_comments(request.path_params["session_id"], request)
@@ -1466,7 +1490,7 @@ class Web:
 
     async def subtitle_search_page(self, request: Request):
         model = await asyncio.to_thread(self._search_comments, request)
-        return self.render("subtitle_search.html", **self.frame("caption", "字幕"), **model)
+        return self.render("subtitle_search.html", **self.frame("search", "検索"), **model)
 
     async def partial_subtitle_search(self, request: Request):
         model = await asyncio.to_thread(self._search_comments, request)
@@ -1486,7 +1510,7 @@ class Web:
         )
         capacity = self.capacity()
         return self.render(
-            "system.html", **self.frame("pulse", "システム状態"), sys=self.system_model(),
+            "system.html", **self.frame("pulse", "システム"), sys=self.system_model(),
             cap=capacity, capacity=capacity, summary=summary, failures=list(self.recorder.failures),
             secrets=self.secret_states(ALL_LABELS),
             reconcile=self.service.reconciler.latest(),
@@ -1543,13 +1567,13 @@ class Web:
         }
 
     async def logs_page(self, request: Request):
-        return self.render("logs.html", **self.frame("list", "ログ"), **(await self._logs_model(request)))
+        return self.render("logs.html", **self.frame("pulse", "ログ", crumbs=[("システム", "/system")]), **(await self._logs_model(request)))
 
     async def partial_logs(self, request: Request):
         return self.render("_logs_table.html", **(await self._logs_model(request)))
 
     def error_page(self, status: int, message: str):
-        return self.render("error.html", status=status, **self.frame("dash", "エラー"), message=message, code=status)
+        return self.render("error.html", status=status, **self.frame(None, "エラー"), message=message, code=status)
 
     # ------------------------------------------------------------ 設定・秘密・モデル管理
     def secret_states(self, mapping=LABELS):
@@ -1572,7 +1596,7 @@ class Web:
     async def settings_page(self, request: Request):
         model = self.settings_model()
         return self.render(
-            "settings.html", **self.frame("gear", "設定"), categories=meta.CATEGORIES,
+            "settings.html", **self.frame("gear", "設定", narrow=True), categories=meta.CATEGORIES,
             secrets=self.secret_states(LABELS), speech_secrets=self.secret_states(SPEECH_LABELS),
             models=self.service.models.list_models(), **model,
         )

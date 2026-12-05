@@ -141,7 +141,7 @@ def test_logs_page_filters_by_local_time(tmp_path):
                 recording_state="active", comment_state="active", mode="auto",
             ))
         client = TestClient(service.app, base_url="http://127.0.0.1:18241")
-        page = client.get("/logs", params={"date_from": "2026-11-02T10:00:45", "date_to": "2026-11-02T10:00:45"})
+        page = client.get("/system/logs", params={"date_from": "2026-11-02T10:00:45", "date_to": "2026-11-02T10:00:45"})
         assert page.status_code == 200
         assert 'type="datetime-local"' not in page.text
         assert page.text.count('data-dt-field') == 2
@@ -152,21 +152,21 @@ def test_logs_page_filters_by_local_time(tmp_path):
         assert "before-second" not in page.text
         assert "after-second" not in page.text
 
-        day = client.get("/logs", params={"date_from": "2026-11-02", "date_to": "2026-11-02"})
+        day = client.get("/system/logs", params={"date_from": "2026-11-02", "date_to": "2026-11-02"})
         assert day.status_code == 200
         assert 'value="2026/11/02 00:00:00"' in day.text
         assert 'value="2026/11/02 23:59:59"' in day.text
         assert "at-second" in day.text
 
-        assert client.get("/logs", params={"date_from": "2026-11-02T10:00:46", "date_to": "2026-11-02T10:00:45"}).status_code == 422
-        assert client.get("/logs", params={"date_from": "2026-02-31"}).status_code == 422
+        assert client.get("/system/logs", params={"date_from": "2026-11-02T10:00:46", "date_to": "2026-11-02T10:00:45"}).status_code == 422
+        assert client.get("/system/logs", params={"date_from": "2026-02-31"}).status_code == 422
         recordings = client.get("/recordings", params={"date_from": "2026/11/02", "date_to": "2026-11-02"})
         assert recordings.status_code == 200
         assert recordings.text.count('data-dt-field="date"') == 2
         assert recordings.text.count('value="2026/11/02"') == 2
         assert 'type="date"' not in recordings.text
         assert client.get("/recordings", params={"date_from": "2026-11-02T10:00:45"}).status_code == 422
-        search = client.get("/subtitles/search", params={"date_from": "2026/11/02", "date_to": "2026-11-02"})
+        search = client.get("/search", params={"date_from": "2026/11/02", "date_to": "2026-11-02"})
         assert search.status_code == 200
         assert search.text.count('data-dt-field="date"') == 2
         assert search.text.count('value="2026/11/02"') == 2

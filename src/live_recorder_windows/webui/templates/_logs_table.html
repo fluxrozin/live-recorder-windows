@@ -37,13 +37,13 @@
       </tbody>
     </table>
   </div>
-  {{ ui.pager("/logs", params, page, pages, total) }}
+  {{ ui.pager("/system/logs", params, page, pages, total) }}
   {% elif page > pages %}
-  <div class="empty"><h2>このページにはログがありません</h2><p><a href="/logs?{{ qs(params, page=pages) }}">最後のページを表示</a></p></div>
+  <div class="empty"><h2>このページにはログがありません</h2><p><a href="/system/logs?{{ qs(params, page=pages) }}">最後のページを表示</a></p></div>
   {% elif report.unavailable and not report.oldest %}
-  <div class="empty"><h2>ログを取得できませんでした</h2><p><a href="/logs?{{ qs(params, page=page) }}">この条件で読み直す</a></p></div>
+  <div class="empty"><h2>ログを取得できませんでした</h2><p><a href="/system/logs?{{ qs(params, page=page) }}">この条件で読み直す</a></p></div>
   {% elif not report.oldest and not report.limited %}
   <div class="empty"><h2>表示できるログがありません</h2></div>
   {% else %}
-  <div class="empty"><h2>確認できた範囲に条件と一致するログはありません</h2>{% if origin or level or q or source or date_from or date_to %}<p><a href="/logs">条件を解除</a></p>{% endif %}</div>
+  <div class="empty"><h2>確認できた範囲に条件と一致するログはありません</h2>{% if origin or level or q or source or date_from or date_to %}<p><a href="/system/logs">条件を解除</a></p>{% endif %}</div>
   {% endif %}

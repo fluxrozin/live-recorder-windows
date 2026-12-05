@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% import "_ui.html" as ui %}
 {% block content %}
-<div class="page-head"><h1>録画履歴</h1></div>
+<div class="page-head"><h1>録画</h1></div>
 {% if running %}
 <div class="notice notice-info" role="status">稼働中のセッションが {{ running|length }} 件あります。<a href="/">ダッシュボードで確認する</a></div>
 {% endif %}

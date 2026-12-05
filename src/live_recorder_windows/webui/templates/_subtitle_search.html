@@ -19,10 +19,10 @@
       <td class="break-anywhere comment-body">{{ c.body }}</td>
     </tr>{% endfor %}</tbody>
   </table></div>
-  {{ ui.more("/subtitles/search", "/partials/subtitles/search", params, page, pages, total, size, rows) }}
+  {{ ui.more("/search", "/partials/search", params, page, pages, total, size, rows) }}
   {% elif page > pages %}
-  <div class="empty"><h2>このページには結果がありません</h2><p><a href="/subtitles/search?{{ qs(params, page=pages) }}">最後のページを表示</a></p></div>
+  <div class="empty"><h2>このページには結果がありません</h2><p><a href="/search?{{ qs(params, page=pages) }}">最後のページを表示</a></p></div>
   {% elif q or author or account or platform or date_from or date_to or kind != "all" %}
-  <div class="empty"><h2>条件に一致する字幕はありません</h2><p><a href="/subtitles/search">条件を解除</a></p></div>
+  <div class="empty"><h2>条件に一致する字幕はありません</h2><p><a href="/search">条件を解除</a></p></div>
   {% else %}<div class="empty"><h2>保存された字幕はありません</h2></div>{% endif %}
 </section>

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -186,13 +187,21 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
         headers = {"X-CSRF-Token": service.csrf, "Origin": f"http://127.0.0.1:{settings['server']['web_port']}"}
 
         for path in [
-            "/", "/streamers", "/recordings", f"/recordings/{sid}", f"/subtitles/session/{sid}", "/subtitles/search?q=テスト",
-            "/subtitles", f"/subtitles/{sid}?q=おはよう", "/system", "/logs", "/settings",
+            "/", "/streamers", "/recordings", f"/recordings/{sid}", f"/subtitles/session/{sid}", "/search?q=テスト",
+            "/subtitles", f"/subtitles/{sid}?q=おはよう", "/system", "/system/logs", "/settings",
         ]:
             resp = client.get(path)
             assert resp.status_code == 200, f"{path} failed: {resp.status_code}"
             assert "default-src 'self'" in resp.headers.get("content-security-policy", "")
             assert 'data-region="shell"' in resp.text
+            # 主要ナビは6項目で、名前・順序・URLが固定（UI§3.1）。旧URLの /logs・/subtitles/search は持たない。
+            assert re.findall(r'<a class="nav-link" href="([^"]+)"', resp.text) == [
+                "/", "/streamers", "/recordings", "/search", "/system", "/settings",
+            ]
+            assert re.findall(r'<span class="nav-name">([^<]+)</span>', resp.text) == [
+                "ホーム", "配信者", "録画", "検索", "システム", "設定",
+            ]
+            assert "Operations Console" not in resp.text and 'class="topbar"' not in resp.text
             if path == "/":
                 assert 'id="resources-title"' not in resp.text
                 assert 'data-region="resources"' not in resp.text
@@ -215,7 +224,7 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
             "/partials/dashboard/kpi", "/partials/dashboard/sessions", "/partials/dashboard/history", "/partials/dashboard/side",
             "/partials/system/resources", "/partials/live-metrics",
             "/partials/streamers", "/partials/recordings", f"/partials/recordings/{sid}",
-            f"/partials/subtitles/session/{sid}", "/partials/subtitles/search?q=テスト",
+            f"/partials/subtitles/session/{sid}", "/partials/search?q=テスト",
             "/partials/subtitles", f"/partials/subtitles/{sid}?q=おはよう", "/partials/system", "/partials/system/storage", "/partials/logs",
         ]:
             presp = client.get(ppath)
@@ -237,12 +246,14 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
 
         # The segment viewer finds the utterance. Comment cross-search stays on the subtitle screen.
         assert "おはよう発話" in client.get(f"/subtitles/{sid}?q=おはよう").text
-        assert "こんにちはテスト" in client.get("/subtitles/search?q=テスト").text
+        assert "こんにちはテスト" in client.get("/search?q=テスト").text
+        assert client.get("/logs").status_code == 404
+        assert client.get("/subtitles/search?q=テスト").status_code in (404, 422)
         assert client.get("/comments").status_code == 404
         assert client.get("/speech").status_code == 404
         assert client.get("/speech/cues").status_code == 404
         # Logs page shows real backend log entries
-        assert "service initialized" in client.get("/logs").text
+        assert "service initialized" in client.get("/system/logs").text
         # M6 maintenance operations are now connected on /system
         system_html = client.get("/system").text
         assert "DBバックアップ・停止中復元" not in system_html
@@ -252,7 +263,7 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
         res_hf = client.put("/api/v1/credentials/hf_token_env", json={"value": "hf_secret_dummy_value"}, headers=headers)
         assert res_hf.status_code == 200
         assert "hf_secret_dummy_value" not in client.get("/settings").text
-        assert "hf_secret_dummy_value" not in client.get("/logs").text
+        assert "hf_secret_dummy_value" not in client.get("/system/logs").text
 
         # Model download without explicit grant safely rejected with 409 (no network call)
         res_dl = client.post("/api/v1/models/large-v3/download", headers=headers)

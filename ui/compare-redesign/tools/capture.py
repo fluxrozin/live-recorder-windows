@@ -16,9 +16,9 @@ PAGES = [
     ("subtitles", "/subtitles"),
     ("subtitle-viewer", "/subtitles/04040404040404040404040404040404"),
     ("subtitle-session", "/subtitles/session/04040404040404040404040404040404"),
-    ("subtitle-search", "/subtitles/search?q=%E3%81%93%E3%82%93"),
+    ("subtitle-search", "/search?q=%E3%81%93%E3%82%93"),
     ("system", "/system"),
-    ("logs", "/logs"),
+    ("logs", "/system/logs"),
     ("settings", "/settings"),
 ]
 

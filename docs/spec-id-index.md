@@ -82,7 +82,7 @@
 | 10.5.1         | 10.5.1 手動ストレージ照合                                               | [storage-spec.md](storage-spec.md#r-10-5-1)               |
 | 10.5.2         | 10.5.2 保存先の移行                                                     | [storage-spec.md](storage-spec.md#r-10-5-2)               |
 | 11             | 11. Web管理画面                                                         | [ui-spec.md](ui-spec.md#r-11)                             |
-| 11.1           | 11.1 基本方針・主要7画面                                                | [ui-spec.md](ui-spec.md#r-11-1)                           |
+| 11.1           | 11.1 基本方針・主要6画面                                                | [ui-spec.md](ui-spec.md#r-11-1)                           |
 | 11.1.1         | 11.1.1 自動更新の競合と操作状態の保全                                   | [web-spec.md](web-spec.md#r-11-1-1)                       |
 | 11.1.2         | 11.1.2 SSEによるリアルタイム更新                                        | [web-spec.md](web-spec.md#r-11-1-2)                       |
 | 11.2           | 11.2 ダッシュボード（`/`）                                              | [ui-spec.md](ui-spec.md#r-11-2)                           |
@@ -92,7 +92,7 @@
 | 11.5           | 11.5 字幕（`/subtitles`）                                               | [ui-spec.md](ui-spec.md#r-11-5)                           |
 | 11.6           | 11.6 システム状態（`/system`）                                          | [ui-spec.md](ui-spec.md#r-11-6)                           |
 | 11.6.1         | 11.6.1 照合と診断操作                                                   | [ui-spec.md](ui-spec.md#r-11-6-1)                         |
-| 11.7           | 11.7 ログ（`/logs`）                                                    | [ui-spec.md](ui-spec.md#r-11-7)                           |
+| 11.7           | 11.7 ログ（`/system/logs`）                                                    | [ui-spec.md](ui-spec.md#r-11-7)                           |
 | 11.8           | 11.8 設定（`/settings`）                                                | [settings-spec.md](settings-spec.md#r-11-8)               |
 | 11.8.1         | 11.8.1 統合設定リファレンス（設定値の正本）                             | [settings-spec.md](settings-spec.md#r-11-8-1)             |
 | 11.8.2         | 11.8.2 配信者・表示状態・高度な設定                                     | [settings-spec.md](settings-spec.md#r-11-8-2)             |
@@ -269,7 +269,7 @@
 | 2.10.2 | 2.10.2 余白・角丸・寸法                              | [design-system.md](design-system.md#u-2-10-2)             |
 | 2.10.3 | 2.10.3 単一ライトテーマの色                          | [design-system.md](design-system.md#u-2-10-3)             |
 | 2.11   | 2.11 恒久的なUI設計原則（DESIGN）                    | [design-system.md](design-system.md#u-2-11)               |
-| 3      | 3. 情報アーキテクチャ：8つの主要ナビ＋下位ビュー     | [ui-spec.md](ui-spec.md#u-3)                              |
+| 3      | 3. 情報アーキテクチャ：6つの主要ナビ＋下位ビュー     | [ui-spec.md](ui-spec.md#u-3)                              |
 | 3.1    | 3.1 「主要ナビゲーション数」と「画面数」を分ける     | [ui-spec.md](ui-spec.md#u-3-1)                            |
 | 3.2    | 3.2 主要ナビと下位ビューの階層                       | [ui-spec.md](ui-spec.md#u-3-2)                            |
 | 3.3    | 3.3 画面を分ける判断基準                             | [ui-spec.md](ui-spec.md#u-3-3)                            |
@@ -332,7 +332,7 @@
 | 11.3   | 11.3 機能別ヘルスと収集統計                          | [ui-spec.md](ui-spec.md#u-11-3)                           |
 | 11.4   | 11.4 ストレージ照合の操作                            | [ui-spec.md](ui-spec.md#u-11-4)                           |
 | 11.5   | 11.5 診断の比較軸と照合分類                          | [ui-spec.md](ui-spec.md#u-11-5)                           |
-| 12     | 12. ログ（`/logs`）                                  | [ui-spec.md](ui-spec.md#u-12)                             |
+| 12     | 12. ログ（`/system/logs`）                                  | [ui-spec.md](ui-spec.md#u-12)                             |
 | 12.1   | 12.1 画面の役割と表示範囲                            | [ui-spec.md](ui-spec.md#u-12-1)                           |
 | 12.2   | 12.2 検索・絞り込み・閲覧                            | [ui-spec.md](ui-spec.md#u-12-2)                           |
 | 12.3   | 12.3 システム状態・録画履歴との双方向導線            | [ui-spec.md](ui-spec.md#u-12-3)                           |
@@ -540,7 +540,7 @@ AGENTS.mdは共通行動規範を一元管理し、製品仕様や作業群の�
 | `extended-ass-design.md`    | 拡張ASSの処理・HTTP・成果物・比較検証            |
 | `storage-spec.md`           | DB・媒体・容量・保全・復元                      |
 | `settings-spec.md`          | 設定・秘密・型・反映                            |
-| `ui-spec.md`                | 主要7画面・情報設計・画面固有操作・比較採用条件 |
+| `ui-spec.md`                | 主要6画面・情報設計・画面固有操作・比較採用条件 |
 | `design-system.md`          | 共通デザイン・状態・操作文法・WCAG適合設計      |
 | `web-spec.md`               | Web実装・HTTP・SSE・操作照合・ブラウザ状態      |
 | `windows-spec.md`           | Windows起動・診断・運用・Python保守             |

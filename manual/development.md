@@ -35,7 +35,7 @@ uv run --locked python scripts/generate_icons.py --check-only
 
 実行するコマンドは [開発コマンドリファレンス](dev-commands.md) にまとめています。通常の pytest は `live` / `hardware` を除外し、外部通信・通常データへのアクセスを拒否します。分離できない資源を使う試験は `@pytest.mark.serial` です。カバレッジを計測するときは、各ソースファイルの行と分岐が 80% 以上であることを必須とします。秘密の参照名は配布 `config.toml` の `[credentials]`、実値の保存は [設定の固定契約](../docs/settings-spec.md#r-11-8-3) に従います。
 
-実ブラウザ（Microsoft Edge / Chrome）と `tests/assets/axe-core/axe.min.js`（4.14.1, MPL-2.0）で、主要7画面と下位ビューの WCAG 2.2（参考）、狭幅（1440〜320px）、操作回帰を検証します。
+実ブラウザ（Microsoft Edge / Chrome）と `tests/assets/axe-core/axe.min.js`（4.14.1, MPL-2.0）で、主要6画面と下位ビューの WCAG 2.2（参考）、幅（1440〜1024px、1024px未満は簡易リフロー）、操作回帰を検証します。
 
 ## 5. 実配信・実音声・GPU・モデル取得・実サインイン試験
 

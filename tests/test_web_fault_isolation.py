@@ -145,7 +145,7 @@ def test_web_failures_do_not_interrupt_running_capture(tmp_path, local_file_serv
 
             # 2) 不正・過大な要求（入口で拒否されるだけで、他へ波及しない）
             assert client.get("/recordings?page=0").status_code == 422
-            assert client.get("/subtitles/search?" + "q=" + "x" * 9000).status_code == 413
+            assert client.get("/search?" + "q=" + "x" * 9000).status_code == 413
             assert client.post("/api/v1/sessions/instant", headers=headers, content=b"{broken").status_code in (400, 415, 422)
             assert client.post("/api/v1/sessions/instant", headers={**headers, "Content-Type": "application/json"},
                                content=b"{broken").status_code in (400, 422)
@@ -156,7 +156,7 @@ def test_web_failures_do_not_interrupt_running_capture(tmp_path, local_file_serv
 
             def hammer() -> None:
                 with httpx.Client(base_url=base, trust_env=False, timeout=120) as own:
-                    for path in ("/subtitles/search?q=%E3%83%AD", "/recordings", "/logs", "/system", "/subtitles", "/"):
+                    for path in ("/search?q=%E3%83%AD", "/recordings", "/system/logs", "/system", "/subtitles", "/"):
                         response = own.get(path)
                         if response.status_code != 200:
                             failures.append(f"{path} {response.status_code}")

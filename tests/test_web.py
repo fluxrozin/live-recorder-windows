@@ -185,11 +185,11 @@ def test_instant_recording_vertical_path_through_http(tmp_path, local_file_serve
 
             # 画面の基本・HTTP防御
             page = client.get("/")
-            assert page.status_code == 200 and "ダッシュボード" in page.text
+            assert page.status_code == 200 and "<h1>ホーム</h1>" in page.text
             assert "default-src 'self'" in page.headers["content-security-policy"] and page.headers["cache-control"] == "no-store"
             token = re.search(r'name="csrf-token" content="([^"]+)"', page.text).group(1)
             assert client.get("/static/css/app.css").headers["cache-control"].startswith("public")
-            for path in ("/streamers", "/recordings", "/subtitles", "/subtitles/search", "/system", "/logs", "/settings"):
+            for path in ("/streamers", "/recordings", "/subtitles", "/search", "/system", "/system/logs", "/settings"):
                 assert client.get(path).status_code == 200, path
             assert client.post("/api/v1/health").status_code == 405
             url = f"hls://http://127.0.0.1:{server.port}/index.m3u8"
@@ -428,7 +428,7 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
                 logs_page.add_init_script("""window.EventSource = class extends EventSource {
                     constructor(url) { super(url); window.liveEvents = this; }
                 }""")
-                logs_page.goto(f"{base}/logs", wait_until="networkidle")
+                logs_page.goto(f"{base}/system/logs", wait_until="networkidle")
                 service.settings["web"]["refresh_slow_ms"] = 100
                 with logs_page.expect_response("**/api/v1/health"):
                     logs_page.evaluate("window.liveEvents.dispatchEvent(new Event('ready'))")
@@ -973,7 +973,7 @@ def test_sidebar_navigation_keeps_confirmed_shell(tmp_path):
                 page.route("**/partials/**", hold)
                 page.route("**/api/v1/models", hold)
                 page.route("**/api/v1/settings", hold)
-                hrefs = ["/", "/streamers", "/recordings", "/subtitles", "/system", "/logs", "/settings"]
+                hrefs = ["/", "/streamers", "/recordings", "/search", "/system", "/settings"]
                 for href in hrefs:
                     paused[0] = True
                     with page.expect_response("**/api/v1/health") as caught:
