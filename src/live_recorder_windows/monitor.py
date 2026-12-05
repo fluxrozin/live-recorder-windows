@@ -16,6 +16,7 @@ from .capture import (
     BroadcastIdentityConflict,
     ensure_broadcast,
     mark_platform_ended,
+    note_live_observation,
     same_known_live,
     same_tiktok_live,
 )
@@ -99,6 +100,7 @@ class MonitorScheduler:
         self._backoff_until: dict[int, float] = {}  # streamer_id -> monotonic
         self._backoff_delay: dict[int, float] = {}  # streamer_id -> seconds
         self._last_checked_monotonic: dict[int, float] = {}  # streamer_id -> monotonic
+        self._live_noted: dict[int, float] = {}  # broadcast_id -> monotonic（最終LIVE確認の書込間引き）
         self._twitcasting_yield_toggle = False
         self._active_streak: dict[str, int] = {"tiktok": 0, "twitcasting": 0}
         self._status: dict[str, ServiceMonitorStatus] = {
@@ -407,6 +409,22 @@ class MonitorScheduler:
         self.events.notify("streamers", "dashboard", "system")
         return probe
 
+    LIVE_NOTE_INTERVAL = 60.0  # 秒。最終LIVE確認は分単位で足りるため、毎回の確認では書き込まない
+
+    def _note_live(self, broadcast_id: int | None, broadcast, now_m: float) -> None:
+        """同一配信と確認したLIVE応答を、最終LIVE確認と空タイトルの補完へ反映する（失敗は監視を止めない）。"""
+        if not broadcast_id:
+            return
+        last = self._live_noted.get(int(broadcast_id))
+        if last is not None and now_m - last < self.LIVE_NOTE_INTERVAL:
+            return
+        try:
+            with self.engine.begin() as connection:
+                note_live_observation(connection, broadcast_id, getattr(broadcast, "title", None), datetime.now(UTC).isoformat())
+            self._live_noted[int(broadcast_id)] = now_m
+        except Exception:
+            logger.debug("live observation note failed", exc_info=True)
+
     def _record_health(self, platform: str, probe: ProbeResult, is_failure: bool) -> None:
         """サービス側の健全性だけを残す。配信者IDの誤り（未検出）や制限は経路の障害に数えない。"""
         if probe.state in {"LIVE", "OFFLINE"}:
@@ -511,6 +529,7 @@ class MonitorScheduler:
                     with self.engine.begin() as connection:
                         connection.exec_driver_sql("BEGIN IMMEDIATE")
                         existing_bid = ensure_broadcast(connection, replace(probe.broadcast, streamer_id=streamer_row["id"])).id
+                    self._note_live(existing_bid, probe.broadcast, now_m)
                     suppressed, reason = is_broadcast_auto_suppressed(self.engine, existing_bid)
                     if suppressed:
                         self.recorder.close_open_session(
@@ -534,6 +553,7 @@ class MonitorScheduler:
                 # 終了猶予中または孤立候補からのLIVE復帰は元のセッションを維持する
                 self._ending.pop(active.id, None)
                 self._orphan_since.pop(active.id, None)
+                self._note_live(getattr(active, "broadcast_id", None), probe.broadcast, now_m)
                 return
             if not (streamer_row["monitoring_enabled"] and streamer_row["recording_enabled"]):
                 return
@@ -541,6 +561,7 @@ class MonitorScheduler:
             with self.engine.begin() as connection:
                 connection.exec_driver_sql("BEGIN IMMEDIATE")
                 existing_bid = ensure_broadcast(connection, replace(probe.broadcast, streamer_id=streamer_row["id"])).id
+            self._note_live(existing_bid, probe.broadcast, now_m)
             suppressed, _ = is_broadcast_auto_suppressed(self.engine, existing_bid)
             if suppressed:
                 return

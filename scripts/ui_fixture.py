@@ -69,20 +69,28 @@ def _stress_extras(engine, rec: Path) -> None:
         end = start + timedelta(minutes=50)
         bid = int(conn.execute(broadcasts.insert().values(
             platform="tiktok", external_id="fx-stress", account="sora_hinata", title="大量コメントの架空配信",
-            platform_started_at=_iso(start),
+            platform_started_at=_iso(start), platform_ended_at=_iso(end - timedelta(seconds=20)),
+            last_seen_live_at=_iso(end - timedelta(minutes=1)),
         )).inserted_primary_key[0])
         conn.execute(sessions.insert().values(
             id=STRESS_SESSION, broadcast_id=bid, started_at=_iso(start), ended_at=_iso(end), converged_at=_iso(end),
+            # タイトルが分かる前に命名が固定された例（原文タイトルは後から補完された）。
+            naming_stem="sora_hinata_20261202_113208_tiktok_無題", naming_directory=str(rec),
             recording_state="valid", comment_state="partial", mode="auto",
             comment_received=640, comment_saved=600, comment_duplicates=28, comment_dropped=12, comment_failed=1,
             comment_reconnects=3, comment_last_received_at=_iso(end - timedelta(seconds=5)),
             comment_end_reason="tiktok_comment:reconnect_exhausted", recording_reconnects=2, end_reason="broadcast_ended",
         ))
-        media = rec / "stress_sample.mp4"
+        # 命名の語幹どおりの動画名にし、所有IDも記録する（「無題」の付け直しを画面から試せる）。
+        media = rec / "sora_hinata_20261202_113208_tiktok_無題_seg001.mp4"
         media.write_bytes(b"\0" * 2048)
+        from live_recorder_windows.files import file_identity
+
+        media_vol, media_fid = file_identity(media)
         conn.execute(segments.insert().values(
             id=STRESS_SESSION, session_id=STRESS_SESSION, segment_no=1, state="valid",
             temporary_path=str(media.with_suffix(".part")), path=str(media),
+            volume_id=str(media_vol), file_id=str(media_fid),
             duration_ms=45 * 60_000, started_at=_iso(start), wall_started_at=_iso(start), wall_ended_at=_iso(end),
             last_write_at=_iso(end), size_bytes=1_200_000_000, raw_retained=False,
             srt_state="valid", speech_state="completed", ass_state="completed",

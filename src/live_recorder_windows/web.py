@@ -27,6 +27,7 @@ from jinja2 import Environment, FileSystemLoader, pass_context, select_autoescap
 
 from . import __version__, health
 from . import maintenance as maint_svc
+from . import retitle as retitle_svc
 from . import settings_meta as meta
 from . import streamers as streamer_svc
 from .configuration import CHOICES, configured_path, normalize_operating_config, read_toml, validate
@@ -375,6 +376,7 @@ class Web:
         app.add_api_route("/api/v1/sessions/instant/{request_id}", self.api_instant_result, methods=["GET"])
         app.add_api_route("/api/v1/sessions/{session_id}/stop", self.api_stop, methods=["POST"], status_code=202)
         app.add_api_route("/api/v1/sessions/{session_id}", self.api_session_delete, methods=["DELETE"])
+        app.add_api_route("/api/v1/sessions/{session_id}/retitle", self.api_session_retitle, methods=["POST"])
         app.add_api_route("/api/v1/storage/reconcile", self.api_reconcile_start, methods=["POST"], status_code=202)
         app.add_api_route("/api/v1/storage/reconcile/cancel", self.api_reconcile_cancel, methods=["POST"])
         app.add_api_route("/api/v1/storage/migrations", self.api_migration_start, methods=["POST"], status_code=202)
@@ -845,7 +847,26 @@ class Web:
             item["share"] = share
         return {"top": top, "other": other, "other_share": shares[-1] if shares else 0, "total": total,
                 "unknown": unknown, "checked_at": now, "recording_root": str(self.recorder.recording),
-                "today_records": today_records, "today_comments": today_comments}
+                "today_records": today_records, "today_comments": today_comments,
+                "recent_alerts": self._recent_alerts(now)}
+
+    def _recent_alerts(self, now: datetime) -> dict:
+        """直近24時間の警告・エラー件数（ログとセッションの記録）。読めないときは None として未確認を出す。"""
+        since = now - timedelta(hours=24)
+        since_local = since.astimezone(self.zone()).strftime("%Y/%m/%d %H:%M")
+        counts: dict[str, int | None] = {}
+        for level in ("WARNING", "ERROR", "CRITICAL"):
+            try:
+                _entries, total, _files, _report = read_logs(
+                    self.service.state_dir, level=level, date_from_utc=since.isoformat(),
+                    page=1, size=1, data_dir=self.service.data_dir,
+                )
+                counts[level] = total
+            except Exception:
+                logger.debug("recent alert count failed level=%s", level, exc_info=True)
+                counts[level] = None
+        errors = None if counts["ERROR"] is None or counts["CRITICAL"] is None else counts["ERROR"] + counts["CRITICAL"]
+        return {"warnings": counts["WARNING"], "errors": errors, "since_local": since_local}
 
     async def dashboard_diagnostics(self):
         async with self._dashboard_diagnostics_lock:
@@ -1023,6 +1044,7 @@ class Web:
         if detail is None:
             return self.error_page(404, "対象のセッションが見つかりません")
         detail["archive"] = await asyncio.to_thread(maint_svc.archive_delete_status, self.service.target.control, detail)
+        detail["retitle"] = await asyncio.to_thread(self.retitle_status, session_id)
         await asyncio.to_thread(self._recording_folders, detail)
         history_filters = self._history_filters(request) if "page" in request.query_params else None
         return self.render(
@@ -1042,6 +1064,7 @@ class Web:
             raise Rejected(404, "対象のセッションが見つかりません")
         detail["archive"] = await asyncio.to_thread(maint_svc.archive_delete_status, self.service.target.control, detail)
         if request.query_params.get("part") == "status":
+            detail["retitle"] = await asyncio.to_thread(self.retitle_status, session_id)
             return self.render("_recording_status.html", s=detail)
         await asyncio.to_thread(self._recording_folders, detail)
         return self.render("_recording_detail_body.html", s=detail)
@@ -2054,6 +2077,52 @@ class Web:
         self.service.events.notify("history", "dashboard", "speech", "system")
         self._dashboard_diagnostics_expires = 0.0
         return res
+
+    def _maintenance_busy(self, session_id: str) -> bool:
+        """保存先の移行・ストレージ照合・アーカイブ削除のいずれかが動いている（付け直しを待たせる）。"""
+        latest = self.service.reconciler.latest() or {}
+        return bool(
+            self.service.migrator.running or latest.get("state") == "running"
+            or maint_svc.archive_delete_phase(self.service.target.control, session_id)
+        )
+
+    def retitle_status(self, session_id: str) -> dict | None:
+        """録画詳細に出す付け直しの可否。「無題」で決まったセッション以外は None（表示しない）。"""
+        try:
+            plan = retitle_svc.plan_retitle(
+                self.service.engine, session_id, active_ids=set(self.recorder.active),
+                busy=self._maintenance_busy(session_id),
+            )
+        except LookupError:
+            return None
+        except retitle_svc.RetitleRefused as exc:
+            if exc.code == "not_applicable":
+                return None
+            return {"allowed": False, "reason": str(exc)}
+        except (OSError, ValueError) as exc:
+            return {"allowed": False, "reason": str(exc)[:200]}
+        example = next((item for item in plan["files"] if item["column"] == "path"), plan["files"][0])
+        return {"allowed": True, "reason": None, "files": len(plan["files"]),
+                "old_name": Path(example["src"]).name, "new_name": Path(example["dst"]).name}
+
+    async def api_session_retitle(self, session_id: str, request: Request):
+        if not SESSION_ID.fullmatch(session_id):
+            raise Rejected(404, "対象のセッションが見つかりません")
+        try:
+            result = await asyncio.to_thread(
+                retitle_svc.retitle_session, self.service.engine, self.service.target.control, session_id,
+                active_ids=set(self.recorder.active), busy=self._maintenance_busy(session_id),
+            )
+        except LookupError as exc:
+            raise Rejected(404, str(exc)) from None
+        except retitle_svc.RetitleRefused as exc:
+            raise Rejected(409, str(exc)) from None
+        except (RuntimeError, ValueError, OSError) as exc:
+            logger.warning("session retitle failed session_id=%s: %s", session_id, exc)
+            raise Rejected(409, "付け直しを完了できませんでした。元の名前に戻しています。ログを確認してください") from None
+        finally:
+            self.service.events.notify("history", "speech", "system")
+        return result
 
     async def api_reconcile_start(self, request: Request):
         return self.service.reconciler.start()

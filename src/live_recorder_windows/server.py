@@ -30,6 +30,7 @@ from .models import ALLOWED_MODELS, ModelManager
 from .monitor import MonitorScheduler, make_probe_fn
 from .recorder import Events, Recorder, Rejected
 from .recovery import save_last_good
+from .retitle import recover_retitle
 from .runtime import (
     Target,
     _release_dead_runtime_locked,
@@ -77,6 +78,7 @@ MAX_BODY = 1024 * 1024
 MUTATIONS = [
     ("POST", re.compile(r"/api/v1/sessions/instant")),
     ("POST", re.compile(r"/api/v1/sessions/[0-9a-f]{32}/stop")),
+    ("POST", re.compile(r"/api/v1/sessions/[0-9a-f]{32}/retitle")),
     ("DELETE", re.compile(r"/api/v1/sessions/[0-9a-f]{32}")),
     ("POST", re.compile(r"/api/v1/storage/reconcile")),
     ("POST", re.compile(r"/api/v1/storage/reconcile/cancel")),
@@ -165,6 +167,10 @@ class Service:
             recover_migration(engine, target.control)
         except Exception as exc:  # 復旧できなくても起動は続け、途中経過は次回に再試行する
             logger.warning("storage migration recovery failed: %s", exc)
+        try:
+            recover_retitle(engine, target.control)
+        except Exception as exc:  # 同上。照合できない物は動かさず、途中経過を残す
+            logger.warning("retitle recovery failed: %s", exc)
         self.migrator = StorageMigrator(
             engine, target.control, settings, self.recorder, self.events, lambda: self.recorder.recording,
         )

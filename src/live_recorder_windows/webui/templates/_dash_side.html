@@ -20,6 +20,8 @@
     <div><dt>音声字幕キュー</dt><dd class="num">{{ queue(capacity.totals.speech_pending, capacity.totals.speech_running, capacity.totals.speech_failed) }}</dd></div>
     <div><dt>拡張ASSキュー</dt><dd class="num">{{ queue(capacity.totals.extended_ass_pending, capacity.totals.extended_ass_running, capacity.totals.extended_ass_failed) }}</dd></div>
     <div><dt>コメントSRT保留</dt><dd class="num">{{ capacity.totals.pending_srt }} 件</dd></div>
+    {% set alerts = summary.recent_alerts if summary and summary.recent_alerts else none %}
+    <div><dt>警告・エラー（24時間）</dt><dd class="num">{% if not alerts or alerts.warnings is none or alerts.errors is none %}未確認{% else %}{% set since = alerts.since_local|urlencode %}{% if alerts.errors %}<a class="queue-attn" href="/logs?level=ERROR&amp;date_from={{ since }}">エラー {{ alerts.errors|num }}</a>{% else %}エラー 0{% endif %} · {% if alerts.warnings %}<a href="/logs?level=WARNING&amp;date_from={{ since }}">警告 {{ alerts.warnings|num }}</a>{% else %}警告 0{% endif %}{% endif %}</dd></div>
     <div><dt>本日の確定録画／保存コメント</dt><dd class="num">{{ summary.today_records|num }} 件 ／ {{ summary.today_comments|num }} 件</dd></div>
   </dl>
 </section>

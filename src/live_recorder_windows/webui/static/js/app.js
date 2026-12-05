@@ -199,7 +199,7 @@
   const FOCUS_ATTRS = [
     "data-stop", "data-edit-streamer", "data-del-streamer", "data-check-streamer", "data-handle",
     "data-regen-comment", "data-regen-speech", "data-regen-ass", "data-open", "data-order-mode",
-    "data-model-download", "data-focus-key", "data-copy-target", "data-preserve-scroll",
+    "data-model-download", "data-focus-key", "data-copy-target", "data-preserve-scroll", "data-retitle",
   ];
   function focusKey(node) {
     if (!(node instanceof Element) || node === document.body) return null;
@@ -2328,6 +2328,37 @@
   });
   restoreCopyPicks(document);
 
+  // 設定の表示フォント：Noto Sans JP がこのPCに無いと黙って代替書体になるため、実フォントの有無を示す。
+  // フォントは配布しない方針（verification-catalog §実フォント）。ローカルの判定だけで外部へ取りに行かない。
+  for (const note of $$("[data-font-check]")) {
+    const family = note.dataset.fontCheck;
+    const apply = () => {
+      let installed = false;
+      try { installed = document.fonts.check(`16px "${family}"`, "あ") && localFontRenders(family); } catch { installed = false; }
+      note.textContent = installed
+        ? `${family} はこのPCにインストールされています。`
+        : `${family} はこのPCに見つかりません。選ぶと Yu Gothic UI などで代わりに表示されます。使うときは公式配布元から入手してインストールしてください（通常運用マニュアル §2）。`;
+      note.classList.toggle("sub-warn", !installed);
+      note.hidden = false;
+    };
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(apply);
+    else apply();
+  }
+  // document.fonts.check は未知のローカル書体でも true を返す実装があるため、描画幅でも確かめる。
+  function localFontRenders(family) {
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return true;
+    const sample = "あいうえおアイウエオ漢字ABCabc0123";
+    const widths = ["monospace", "serif"].map((base) => {
+      ctx.font = `32px ${base}`;
+      const plain = ctx.measureText(sample).width;
+      ctx.font = `32px "${family}", ${base}`;
+      return Math.abs(ctx.measureText(sample).width - plain) > 0.5;
+    });
+    return widths.some(Boolean);
+  }
+
   function confirmAutoStop(name) {
     const dialog = $("#auto-stop-dialog");
     if (!dialog) return Promise.resolve(true);
@@ -2566,6 +2597,47 @@
       unresolved = true;
       check.hidden = false;
       await checkDeletionStatus();
+    });
+  }
+
+  // 「無題」で決まったファイル名を配信タイトルへ付け直す（録画詳細）。名前はボタンの値で開くたびに入れ直す。
+  const retitleForm = $("#retitle-form");
+  if (retitleForm) {
+    const dialog = $("#retitle-dialog");
+    const error = $("#rt-err");
+    const submit = $("#rt-submit");
+    document.addEventListener("click", (event) => {
+      const opener = event.target.closest("[data-retitle]");
+      if (!opener || opener.disabled) return;
+      dialog.dataset.sessionId = opener.dataset.retitle;
+      $("#rt-files").textContent = opener.dataset.files || "";
+      $("#rt-old").textContent = opener.dataset.old || "";
+      $("#rt-new").textContent = opener.dataset.new || "";
+      error.textContent = "";
+      submit.disabled = false;
+      dialogOpeners.set(dialog, opener);
+      dialog.showModal();
+      $("[data-default-focus]", dialog)?.focus();
+    });
+    retitleForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (submit.disabled || !dialog.dataset.sessionId) return;
+      error.textContent = "";
+      submit.disabled = true;
+      try {
+        const result = await api("POST", `/api/v1/sessions/${dialog.dataset.sessionId}/retitle`, {});
+        if (result.ok) {
+          dialog.close();
+          toast(`ファイル名を付け直しました（${result.json?.renamed_files ?? 0} 件）`);
+        } else {
+          error.textContent = errorText(result);
+          submit.disabled = result.status >= 500;
+        }
+      } catch {
+        error.textContent = "結果を確認できませんでした。画面を更新して名前を確かめてください";
+      } finally {
+        markRegions(["history"]);
+      }
     });
   }
 

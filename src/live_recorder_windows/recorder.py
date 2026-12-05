@@ -839,7 +839,7 @@ class Recorder:
                 sessions, broadcasts.c.platform, broadcasts.c.account, broadcasts.c.external_id,
                 broadcasts.c.room_id, broadcasts.c.title, broadcasts.c.auto_suppressed_at,
                 broadcasts.c.auto_suppressed_reason,
-                broadcasts.c.platform_started_at, broadcasts.c.platform_ended_at,
+                broadcasts.c.platform_started_at, broadcasts.c.platform_ended_at, broadcasts.c.last_seen_live_at,
             ).select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)).where(sessions.c.id == session_id)).first()
             if row is None:
                 return None

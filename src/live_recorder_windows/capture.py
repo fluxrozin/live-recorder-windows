@@ -211,6 +211,27 @@ def mark_platform_ended(connection, broadcast_id: int | None, ended_at: str) -> 
     )
 
 
+def note_live_observation(connection, broadcast_id: int | None, title: str | None, seen_at: str | None) -> None:
+    """同一と確認できたLIVE応答を配信へ反映する。最終LIVE確認を進め、空のタイトルだけを後着値で埋める。
+
+    命名に使ったタイトル・日時は固定のまま（storage-spec 命名規則）。原文タイトルの既存値は上書きしない。
+    """
+    if not broadcast_id:
+        return
+    values: dict = {}
+    if seen_at:
+        values["last_seen_live_at"] = seen_at
+    cleaned = (title or "").strip()
+    if cleaned:
+        connection.execute(
+            broadcasts.update()
+            .where(broadcasts.c.id == int(broadcast_id), sa.func.trim(sa.func.coalesce(broadcasts.c.title, "")) == "")
+            .values(title=cleaned)
+        )
+    if values:
+        connection.execute(broadcasts.update().where(broadcasts.c.id == int(broadcast_id)).values(**values))
+
+
 def compare_tiktok_live(stream_id, room_id, observed_stream_id, observed_room_id) -> bool | None:
     if room_id and observed_room_id and room_id != observed_room_id:
         return False
@@ -300,6 +321,8 @@ def ensure_broadcast(connection, broadcast: Broadcast):
                 updates["room_id"] = broadcast.room_id
         if updates:
             connection.execute(broadcasts.update().where(broadcasts.c.id == existing.id).values(**updates))
+        if (broadcast.title or "").strip() and not (existing.title or "").strip():
+            note_live_observation(connection, existing.id, broadcast.title, None)
         return existing
 
     statement = insert(broadcasts).values(

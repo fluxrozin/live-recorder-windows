@@ -88,6 +88,8 @@ def test_stress_detail_shows_comment_breakdown_wall_gap_and_processing_times(tmp
         assert "途中欠落 1 か所" in page
         assert "処理 2分31秒</div>" in page and "large-v3 / GPU" in page
         assert "処理 2分52秒" in page  # 拡張ASS
+        assert "最終LIVE確認 2026/12/02 12:21:08" in page and "猶予後に確定した時刻" in page
+        assert "ファイル名はタイトルが分かる前に決まったため「無題」のままです" in page
         status = client.get(f"/partials/recordings/{ui_fixture.STRESS_SESSION}?part=status").text
         assert "コメントの内訳" in status
     finally:
@@ -132,6 +134,45 @@ def test_acquisition_health_is_shown_on_system_and_dashboard(tmp_path):
         assert "取得の健全性" in client.get("/system").text
     finally:
         engine.dispose()
+
+
+def test_dashboard_recent_alert_row_links_to_filtered_logs(tmp_path):
+    service, engine = _service(tmp_path, "empty")
+    try:
+        client = TestClient(service.app, base_url=HOST)
+        service.web._recent_alerts = lambda _now: {"warnings": 3, "errors": 1, "since_local": "2026/12/04 12:00"}
+        side = client.get("/partials/dashboard/side").text
+        assert "警告・エラー（24時間）" in side
+        since = "2026/12/04%2012%3A00"
+        assert f'class="queue-attn" href="/logs?level=ERROR&amp;date_from={since}">エラー 1</a>' in side
+        assert f'href="/logs?level=WARNING&amp;date_from={since}">警告 3</a>' in side
+        logs = client.get(f"/logs?level=ERROR&date_from={since}")  # リンク先の条件が通り、入力欄へ戻る
+        assert logs.status_code == 200 and "2026/12/04 12:00" in logs.text
+    finally:
+        engine.dispose()
+
+    service, engine = _service_fresh(tmp_path, "zero")
+    try:
+        client = TestClient(service.app, base_url=HOST)
+        service.web._recent_alerts = lambda _now: {"warnings": 0, "errors": 0, "since_local": "2026/12/04 12:00"}
+        side = client.get("/partials/dashboard/side").text
+        assert "エラー 0 · 警告 0" in side and "level=ERROR" not in side
+    finally:
+        engine.dispose()
+
+    service, engine = _service_fresh(tmp_path, "unknown")
+    try:
+        client = TestClient(service.app, base_url=HOST)
+        service.web._recent_alerts = lambda _now: {"warnings": None, "errors": None, "since_local": ""}
+        assert "未確認" in client.get("/partials/dashboard/side").text
+    finally:
+        engine.dispose()
+
+
+def _service_fresh(tmp_path: Path, name: str):
+    """同じテスト内で別の空ルートを作る（診断のキャッシュを分けるため）。"""
+    (tmp_path / name).mkdir()
+    return _service(tmp_path / name, "empty")
 
 
 def test_author_modes_separate_same_display_name_and_keep_filters(tmp_path):

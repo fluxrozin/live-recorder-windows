@@ -934,12 +934,13 @@ def segment_label(segment_no: int) -> str:
     return f"seg{segment_no:03d}"
 
 
-def media_filename(
-    platform: str, account: str, stamp: str, title: str, *, segment_no: int = 1, folder: Path | None = None,
-) -> str:
+UNTITLED = "無題"
+
+
+def safe_title_component(title: str | None, prefix: str, *, segment_no: int = 1, folder: Path | None = None) -> str:
+    """ファイル名のタイトル部分。禁止文字を置き換え、パス長に収まるよう切り詰める。空なら「無題」。"""
     normalized = unicodedata.normalize("NFC", title or "")
     safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", normalized).strip(" .")
-    prefix = f"{account}_{stamp}_{platform}_"
     tail = f"_{segment_label(segment_no)}"
     limit = 70
     if folder is not None:
@@ -948,8 +949,15 @@ def media_filename(
         if room < 8:
             raise ValueError("保存先のパスが長すぎてファイル名を作れません")
         limit = min(70, room)
-    safe = safe[:limit].rstrip(" .") or "無題"
-    return f"{prefix}{safe}{tail}.mp4"
+    return safe[:limit].rstrip(" .") or UNTITLED
+
+
+def media_filename(
+    platform: str, account: str, stamp: str, title: str, *, segment_no: int = 1, folder: Path | None = None,
+) -> str:
+    prefix = f"{account}_{stamp}_{platform}_"
+    safe = safe_title_component(title, prefix, segment_no=segment_no, folder=folder)
+    return f"{prefix}{safe}_{segment_label(segment_no)}.mp4"
 
 
 def publish_media(candidate: Path, final: Path, identity: tuple[int, int]) -> None:

@@ -6,8 +6,8 @@ from alembic.config import Config
 
 from .files import checked_local_path
 
-SCHEMA_REVISION = "0008"
-KNOWN_PRIOR_REVISIONS = {"0001", "0002", "0003", "0004", "0005", "0006", "0007"}
+SCHEMA_REVISION = "0009"
+KNOWN_PRIOR_REVISIONS = {"0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008"}
 
 metadata = sa.MetaData()
 
@@ -57,6 +57,7 @@ broadcasts = sa.Table(
     sa.Column("title", sa.String, nullable=False, server_default=""),
     sa.Column("platform_started_at", sa.String),
     sa.Column("platform_ended_at", sa.String),
+    sa.Column("last_seen_live_at", sa.String),
     sa.Column("auto_suppressed_at", sa.String),
     sa.Column("auto_suppressed_reason", sa.String),
     sa.UniqueConstraint("platform", "external_id"),
