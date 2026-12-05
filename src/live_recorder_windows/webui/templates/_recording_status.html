@@ -24,8 +24,10 @@
   <div><span class="k">開始</span><span class="v">{{ s.started_at|dt("%Y/%m/%d %H:%M:%S") }}</span></div>
   <div><span class="k">終了</span><span class="v">{{ s.ended_at|dt("%Y/%m/%d %H:%M:%S") if s.ended_at else "取得中" }}</span></div>
   {% set total = namespace(ms=0, size=0) %}{% for p in valid_parts %}{% set total.ms = total.ms + (p.duration_ms or 0) %}{% set total.size = total.size + (p.size_bytes or 0) %}{% endfor %}
-  <div><span class="k">長さ</span><span class="v">{{ total.ms|hms(ms=True) if valid_parts else "—" }}</span></div>
-  <div><span class="k">サイズ</span><span class="v">{{ total.size|size if valid_parts else "—" }}</span></div>
+  {# 取得中は確定した区間がまだ無いため、ホームの録画中の行と同じく経過時間と取得中のファイルの大きさをライブで出す。 #}
+  {% set live = s.live_activity %}
+  <div><span class="k">{{ "経過" if live else "長さ" }}</span><span class="v">{% if live and live.recording %}<span data-elapsed-from="{{ live.started|iso }}">—</span>{% elif live %}—{% else %}{{ total.ms|hms(ms=True) if valid_parts else "—" }}{% endif %}</span></div>
+  <div><span class="k">サイズ</span><span class="v">{% if live %}<span data-live-size="{{ s.id }}">{{ live.size_bytes|size }}</span>{% else %}{{ total.size|size if valid_parts else "—" }}{% endif %}</span></div>
   <div><span class="k">コメント</span><span class="v"><span data-live-comments="{{ s.id }}">{{ s.comments|num }}</span></span></div>
   {% if s.segments|length > 1 %}<div><span class="k">区間</span><span class="v">{{ s.segments|length }}</span></div>{% endif %}
   <div><span class="k">再接続</span><span class="v">録画 {{ s.recording_reconnects|num }} · コメント {{ s.comment_reconnects|num }}</span></div>
@@ -37,8 +39,9 @@
     <dt>配信タイトル</dt><dd>{{ (s.title or "")|trim or "無題" }}{% if s.retitle %}<div class="sub muted">ファイル名はタイトルが分かる前に決まったため「無題」のままです{% if not s.retitle.allowed %}。付け直しはできません：{{ s.retitle.reason }}{% endif %}</div>
       {% elif (s.title or "")|trim and s.naming_stem and "無題" in s.naming_stem %}<div class="sub muted">ファイル名はタイトルが分かる前に決まったため「無題」のままです</div>{% endif %}</dd>
     <dt>配信の開始 / 終了</dt><dd class="num">{{ s.platform_started_at|dt("%Y/%m/%d %H:%M:%S") if s.platform_started_at else "開始未確認" }} — {% if s.platform_ended_at %}{{ s.platform_ended_at|dt("%Y/%m/%d %H:%M:%S") }}{% elif s.manual_stop %}手動停止のため不明{% else %}終了未確認{% endif %}{% if s.last_seen_live_at %}<div class="sub muted"{% if s.platform_ended_at %} title="終了は、最終LIVE確認から猶予後に確定した時刻です"{% endif %}>最終LIVE確認 {{ s.last_seen_live_at|dt("%Y/%m/%d %H:%M:%S") }}{% if s.platform_ended_at %}<span class="sr-only"> · 終了は猶予後に確定した時刻</span>{% endif %}</div>{% endif %}</dd>
-    <dt>コメント収集</dt><dd>{% if s.live_activity %}{{ s.live_activity.comment_state|cmt if s.live_activity.comment_state else "未確認" }}{% elif s.active %}未確認{% else %}{{ s.comment_state|cmt }}{% endif %} · <a href="/recordings/{{ s.id }}/timeline?seg=all">{{ s.comments|num }} 件を見る</a></dd>
-    <dt>コメントの内訳</dt><dd class="num">{% if s.comment_received or s.comment_dropped %}受信 {{ s.comment_received|num }} · 重複除外 {{ s.comment_duplicates|num }} · 保存 {{ s.comment_saved|num }}{% if s.comment_dropped %} · 破棄 {{ s.comment_dropped|num }}{% endif %}{% else %}受信なし{% endif %}{% if s.comment_failed %} · 収集エラーあり{% endif %}
+    <dt>コメント収集</dt><dd>{% if s.live_activity %}{{ s.live_activity.comment_state|cmt if s.live_activity.comment_state else "未確認" }}{% elif s.active %}未確認{% else %}{{ s.comment_state|cmt }}{% endif %} · <a href="/recordings/{{ s.id }}/timeline?seg=all"><span data-live-comments="{{ s.id }}">{{ s.comments|num }}</span> 件を見る</a></dd>
+    {# 収集中は件数をライブで更新するため、受信なしでも内訳の形で出す。 #}
+    <dt>コメントの内訳</dt><dd class="num">{% if live or s.comment_received or s.comment_dropped %}{% macro n(key, value) %}{% if live %}<span data-live-{{ key }}="{{ s.id }}">{{ value|num }}</span>{% else %}{{ value|num }}{% endif %}{% endmacro %}受信 {{ n("received", s.comment_received) }} · 重複除外 {{ n("duplicates", s.comment_duplicates) }} · 保存 {{ n("saved", s.comment_saved) }}{% if s.comment_dropped %} · 破棄 {{ s.comment_dropped|num }}{% endif %}{% else %}受信なし{% endif %}{% if s.comment_failed %} · 収集エラーあり{% endif %}
       <div class="sub muted">最終受信 {{ s.comment_last_received_at|dt("%Y/%m/%d %H:%M:%S") if s.comment_last_received_at else "—" }}{% if s.comment_dropped %}<span class="sr-only"> · 破棄は配信の照合が取れない、または保存できなかったコメント</span>{% endif %}</div></dd>
     {% set reasons = {"manual_stop": "利用者が停止", "config_disabled": "監視または自動録画を無効化", "broadcast_ended": "配信終了を確認", "ended_unconfirmed": "配信終了は未確認", "shutdown": "アプリを停止", "interrupted": "前回起動中に中断", "restricted": "サービスの制限", "failed": "録画処理に失敗", "completed": "録画処理を終了", "collection_deadline": "収集期限に到達"} %}
     <dt>終了理由</dt><dd>{{ reasons.get(s.end_reason, "詳細はログを確認" if s.end_reason else "—") }}</dd>

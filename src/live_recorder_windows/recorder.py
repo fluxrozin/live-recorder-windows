@@ -744,6 +744,7 @@ class Recorder:
                         size = None
                 saved = connection.execute(sa.select(
                     sessions.c.started_at, sessions.c.comment_state, broadcasts.c.title, broadcasts.c.platform_ended_at,
+                    sessions.c.comment_received, sessions.c.comment_duplicates, sessions.c.comment_saved,
                 ).join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id).where(sessions.c.id == item.id)).first()
                 count = connection.scalar(sa.select(sa.func.count()).select_from(comments).where(comments.c.session_id == item.id))
                 recording = bool(size and not getattr(item.stop, "recording_complete", False) and not item.stopping)
@@ -757,6 +758,9 @@ class Recorder:
                     "registered": saved is not None, "recording": recording, "comment_state": comment_state,
                     "title": saved.title if saved else "", "broadcast_id": item.broadcast_id,
                     "broadcast_ended": bool(saved and saved.platform_ended_at),
+                    "comment_received": saved.comment_received if saved else 0,
+                    "comment_duplicates": saved.comment_duplicates if saved else 0,
+                    "comment_saved": saved.comment_saved if saved else 0,
                 })
         return sorted(rows, key=lambda row: row["started"], reverse=True)
 

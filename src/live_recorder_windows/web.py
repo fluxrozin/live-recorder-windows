@@ -1134,7 +1134,11 @@ class Web:
 
         return JSONResponse({
             "sessions": [
-                {"id": row["id"], "size": self.size(row["size_bytes"]), "comments": num(row["comments"])}
+                {
+                    "id": row["id"], "size": self.size(row["size_bytes"]), "comments": num(row["comments"]),
+                    "received": num(row["comment_received"]), "duplicates": num(row["comment_duplicates"]),
+                    "saved": num(row["comment_saved"]),
+                }
                 for row in rows
             ],
             "kpi": {"size": self.size(total), "comments": num(comments)},

@@ -8,6 +8,7 @@ import re
 import socket
 import threading
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -77,6 +78,53 @@ def test_rb3_rb4_shell_capacity_is_reused_and_nav_count_matches_list(tmp_path, m
         with engine.connect() as connection:
             assert connection.scalar(sa.select(sa.func.count()).select_from(sessions)) == listed + 1
     finally:
+        engine.dispose()
+
+
+def test_recording_detail_shows_live_progress_while_capturing(tmp_path):
+    """実配信の確認で見つかった録画詳細の3点：取得中も経過・サイズをライブで出し、コメントの内訳を
+    ライブ更新の対象にし、区間が未確定の間は「範囲外」を出さない。"""
+    from live_recorder_windows.database import segments
+    from live_recorder_windows.recorder import Active
+
+    port = 18142
+    service, engine = _service(tmp_path, port)
+    sid = ui_fixture.STRESS_SESSION
+    try:
+        client = TestClient(service.app, base_url=f"http://127.0.0.1:{port}")
+        part = tmp_path / "capturing.ts"
+        part.write_bytes(b"x" * 4096)
+        with engine.begin() as connection:
+            connection.execute(sessions.update().where(sessions.c.id == sid).values(
+                ended_at=None, recording_state="active", comment_received=7, comment_duplicates=1, comment_saved=6,
+            ))
+            first = connection.scalar(sa.select(sa.func.min(segments.c.id)).where(segments.c.session_id == sid))
+            connection.execute(segments.delete().where(segments.c.session_id == sid, segments.c.id != first))
+            connection.execute(segments.update().where(segments.c.id == first).values(state="pending", temporary_path=str(part)))
+            platform, account = connection.execute(sa.text(
+                "select b.platform, b.account from sessions s join broadcasts b on b.id = s.broadcast_id where s.id = :sid"
+            ), {"sid": sid}).one()
+        recorder = service.recorder
+        recorder.active[sid] = Active(sid, platform, account, "auto", datetime.now(UTC), threading.Event())
+
+        page = client.get(f"/recordings/{sid}").text
+        assert f'data-live-size="{sid}">4 KiB<' in page or f'data-live-size="{sid}">4.0 KiB<' in page
+        assert "data-elapsed-from=" in page and '<span class="k">経過</span>' in page
+        for key, value in (("received", "7"), ("duplicates", "1"), ("saved", "6")):
+            assert f'data-live-{key}="{sid}">{value}<' in page
+        assert page.count(f'data-live-comments="{sid}"') == 2
+        assert "範囲外" not in page
+        metrics = client.get("/partials/live-metrics").json()["sessions"]
+        row = next(r for r in metrics if r["id"] == sid)
+        assert (row["received"], row["duplicates"], row["saved"]) == ("7", "1", "6")
+
+        # 確定後（稼働中でなくなったら）は、従来どおり確定区間の長さと割当ての結果を出す。
+        recorder.active.pop(sid)
+        page = client.get(f"/recordings/{sid}").text
+        assert '<span class="k">長さ</span>' in page and "受信 7 · 重複除外 1 · 保存 6" in page
+        assert "範囲外" in page
+    finally:
+        service.recorder.active.pop(sid, None)
         engine.dispose()
 
 

@@ -11,7 +11,8 @@
   {% for folder in s.segments|selectattr("folder_for_display", "defined")|map(attribute="folder_for_display")|unique %}
   <p class="sub muted storage-location">保存先フォルダ <span id="media-folder-{{ loop.index }}" class="break-anywhere">{{ folder }}</span> <button type="button" class="btn btn-sm ghost" data-copy-target="media-folder-{{ loop.index }}">パスをコピー</button></p>
   {% endfor %}
-  {% if s.comment_excluded %}<p class="sub muted">コメントのうち、セッション全体の範囲外 {{ s.comment_excluded|num }} 件はどの字幕にも入れていません。</p>{% endif %}
+  {# 取得中は区間が確定しておらず、コメントの割当ては確定後に決まる（範囲外と数えない）。 #}
+  {% if s.comment_excluded and not s.active %}<p class="sub muted">コメントのうち、セッション全体の範囲外 {{ s.comment_excluded|num }} 件はどの字幕にも入れていません。</p>{% endif %}
   {% if s.segments %}
   <div class="card table-wrap" data-preserve-scroll="segments">
     <table class="t files-table">
