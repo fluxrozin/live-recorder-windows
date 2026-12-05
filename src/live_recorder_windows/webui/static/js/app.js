@@ -2605,7 +2605,10 @@
       if (selected) row.setAttribute("aria-current", "true"); else row.removeAttribute("aria-current");
     }
   }
+  let panelRequest = 0;
   function closeStreamerPanel() {
+    // 読込中の選択も取り消す（閉じたあとに読込が終わってパネルが開き直らないようにする）。
+    panelRequest += 1;
     const panel = $("#streamer-panel");
     if (!panel || panel.hidden) return;
     const opener = $(`#streamers-tbody [data-panel-open="${CSS.escape($(".streamer-detail", panel)?.dataset.streamerId || "")}"]`);
@@ -2618,7 +2621,6 @@
     markStreamerSelection();
     opener?.focus();
   }
-  let panelRequest = 0;
   async function openStreamerPanel(id) {
     const panel = $("#streamer-panel");
     const src = `/partials/streamers/${encodeURIComponent(id)}/panel`;
@@ -2656,6 +2658,22 @@
       if (event.key === "Escape" && !$("dialog[open]") && !event.target.closest?.("details[open]")) closeStreamerPanel();
     });
     new MutationObserver(markStreamerSelection).observe(regionEl("streamers"), { childList: true });
+  }
+
+  // ---------- 録画詳細の「一覧へ戻る」：最後に開いた録画一覧（絞り込み・ページ）をセッションに覚えて戻す ----------
+  const RECORDINGS_LIST_KEY = "lr:recordings-list";
+  if (location.pathname === "/recordings") {
+    try { sessionStorage.setItem(RECORDINGS_LIST_KEY, location.search); } catch { /* 保存できなくても一覧は使える */ }
+  }
+  const recordingsBack = $("[data-recordings-back]");
+  if (recordingsBack?.hidden) {
+    let stored = null;
+    try { stored = sessionStorage.getItem(RECORDINGS_LIST_KEY); } catch { /* 読めなければ出さない */ }
+    // 一覧のクエリ文字列だけを受け取り、別のパスや別のホストへは向けない。
+    if (stored !== null && (stored === "" || stored.startsWith("?"))) {
+      recordingsBack.setAttribute("href", `/recordings${stored}#recording-${encodeURIComponent(recordingsBack.dataset.recordingsBack)}`);
+      recordingsBack.hidden = false;
+    }
   }
 
   // ---------- M6 保守操作（アーカイブ削除。照合ボタンは領域更新後も効くよう文書へ委譲） ----------

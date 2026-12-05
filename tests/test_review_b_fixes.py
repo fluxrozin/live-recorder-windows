@@ -150,6 +150,35 @@ def test_rb1_rb2_archive_delete_returns_to_list_and_preview_offset_survives_filt
                 page.wait_for_url(re.compile(r"sync_offset_ms=1200"), timeout=5000)
                 assert "未保存の補正" in page.locator("[data-region='subtitle-cues']").inner_text()
                 assert errors == []
+
+                # 任意改善：タイムライン・ログのタブでも、最後に開いた録画一覧（条件付き）へ戻れる。
+                page.goto(f"{base}/recordings?q=mizuki", wait_until="networkidle")
+                for tab in ("timeline", "logs"):
+                    page.goto(f"{base}/recordings/{sid}/{tab}", wait_until="networkidle")
+                    back = page.locator(f'[data-recordings-back="{sid}"]')
+                    assert back.is_visible() and back.get_attribute("href") == f"/recordings?q=mizuki#recording-{sid}"
+                # 一覧を経ずに開いた新しいタブ（セッションが空）では出さない。
+                fresh = browser.new_page()
+                fresh.goto(f"{base}/recordings/{sid}/timeline", wait_until="networkidle")
+                assert fresh.locator(f'[data-recordings-back="{sid}"]').is_hidden()
+                fresh.close()
+
+                # 任意改善：配信者パネルの読込中に Esc で閉じたら、読込が終わっても開き直さない。
+                held = []
+                page.goto(f"{base}/streamers", wait_until="networkidle")
+                page.route("**/partials/streamers/*/panel", lambda route: held.append(route))  # 応答を保留する
+                page.locator("#streamers-tbody [data-panel-open]").first.click()
+                for _ in range(100):
+                    if held:
+                        break
+                    page.wait_for_timeout(50)
+                assert held, "panel request was not issued"
+                page.keyboard.press("Escape")
+                with page.expect_response("**/partials/streamers/*/panel"):
+                    held[0].continue_()
+                page.wait_for_timeout(300)
+                assert page.locator("#streamer-panel").is_hidden() and "/streamers/" not in page.url
+                assert errors == []
             finally:
                 browser.close()
     finally:
