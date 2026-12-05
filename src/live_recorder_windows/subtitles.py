@@ -1095,7 +1095,7 @@ class SubtitlePipeline:
         device = speech_cfg["speech_device"]
         if self.models is not None and not self.models.is_ready(model_name):
             if self._block_unstarted_speech(
-                seg_id, f"モデル {model_name} が未取得です（設定＞音声字幕のモデル管理から取得してください）",
+                seg_id, f"モデル {model_name} が未取得です（設定＞モデルから取得してください）",
             ):
                 self.run_ass_for_segment(seg_id)
             return
@@ -1279,7 +1279,7 @@ class SubtitlePipeline:
         self, tools: MediaTools, video_path: Path, model_name: str, language: str, device: str, segment_id: str,
     ):
         if not self.models.is_ready(model_name):
-            return "blocked", [], f"モデル {model_name} が未取得です（設定＞音声字幕のモデル管理から取得してください）"
+            return "blocked", [], f"モデル {model_name} が未取得です（設定＞モデルから取得してください）"
         adv = self.settings["subtitles"]["speech"]["advanced"]
         compute_type = adv["cuda_compute_type"] if device == "cuda" else adv["cpu_compute_type"]
         timeout = float(adv["worker_timeout_seconds"])
@@ -1929,7 +1929,7 @@ class SubtitlePipeline:
         if self.models is not None:
             missing_models = [m for m in required_models if not self.models.is_ready(m)]
             if missing_models:
-                reason = f"拡張ASS用モデルが未取得です（{', '.join(missing_models)}：設定＞音声字幕のモデル管理から取得してください）"
+                reason = f"拡張ASS用モデルが未取得です（{', '.join(missing_models)}：設定＞モデルから取得してください）"
                 self._mark_extended_ass(seg_id, expected_state="pending", new_state="blocked", error=reason)
                 return {"segment_id": seg_id, "extended_ass_state": "blocked", "error": reason}
 

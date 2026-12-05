@@ -335,7 +335,7 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
                 page.goto(f"{base}/settings", wait_until="networkidle")
                 # 初期表示は「録画・保存」タブ（tab-0）。監視タブは置かない
                 tabs = page.locator("[role=tab]")
-                assert [tabs.nth(i).inner_text().strip() for i in range(tabs.count())] == ["録画・保存", "音声字幕", "表示", "認証情報", "詳細設定"]
+                assert [tabs.nth(i).inner_text().strip() for i in range(tabs.count())] == ["録画・保存", "音声字幕", "モデル", "表示", "認証情報", "詳細設定"]
                 for hidden in (
                     "recording.max_concurrent_recordings",
                     "recording.reconnect_max_attempts",
@@ -345,14 +345,14 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
                     assert page.locator(f'[data-key="{hidden}"]').count() == 0
                 assert page.locator("#tab-0").get_attribute("aria-selected") == "true"
                 assert page.locator("#pause-toggle").count() == 0
-                page.locator("#tab-3").click()
+                page.locator("#tab-4").click()
                 assert page.locator("#credentials").is_visible()
-                assert page.locator("#cat-3 [data-secret='twitcasting_client_id_env']").is_visible()
-                assert page.locator("#cat-3 [data-secret='hf_token_env']").is_visible()
+                assert page.locator("#cat-4 [data-secret='twitcasting_client_id_env']").is_visible()
+                assert page.locator("#cat-4 [data-secret='hf_token_env']").is_visible()
                 assert page.locator("#cat-1 [data-secret]").count() == 0
-                assert page.locator("#cat-4 [data-secret]").count() == 0
+                assert page.locator("#cat-5 [data-secret]").count() == 0
                 assert page.locator("#toml-path").count() == 0
-                assert "高度設定（運用TOMLの直接編集）" not in page.locator("#cat-4").inner_text()
+                assert "高度設定（運用TOMLの直接編集）" not in page.locator("#cat-5").inner_text()
 
                 # 「音声字幕」タブ（tab-1）へ切替
                 page.locator("#tab-1").click()
@@ -366,25 +366,29 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
                 lang_input.fill("en")
                 assert page.locator("#save").is_enabled()
 
-                # モデル取得ボタンをクリック
+                # 音声字幕にはモデル管理を置かず、「モデル」タブ（tab-2）へ切替えて取得する
+                assert page.locator("#cat-1 [data-model-row]").count() == 0
+                page.locator("#tab-2").click()
+                assert page.locator("#models").is_visible()
+                assert page.url.endswith("#cat-2")
                 dl_btn = page.locator('[data-model-download="large-v3"]')
                 dl_btn.click()
 
-                # タブが「音声字幕」のまま維持され、「録画・保存」へ飛ばされないこと
+                # タブが「モデル」のまま維持され、「録画・保存」へ飛ばされないこと
                 page.locator('[data-model-row="large-v3"] [data-model-badge]').get_by_text("取得中").wait_for(timeout=5000)
-                assert page.locator("#tab-1").get_attribute("aria-selected") == "true"
-                assert page.locator("#cat-1").is_visible()
+                assert page.locator("#tab-2").get_attribute("aria-selected") == "true"
+                assert page.locator("#cat-2").is_visible()
                 assert page.locator("#cat-0").is_hidden()
                 assert dl_btn.is_disabled()
                 assert lang_input.input_value() == "en"
                 assert page.locator("#toasts .toast").count() >= 1
 
-                # ダウンロード完了後、完了状態が「音声字幕」タブのまま反映されること
+                # ダウンロード完了後、完了状態が「モデル」タブのまま反映されること
                 download_gate.set()
                 wait_for(lambda: any(m["state"] == "ready" for m in service.models.list_models()), 5, "model did not finish")
                 page.locator('[data-model-row="large-v3"] [data-model-badge]').get_by_text("取得済み").wait_for(timeout=5000)
                 assert "rev-ui-test" in page.locator('[data-model-row="large-v3"] [data-model-meta]').text_content()
-                assert page.locator("#tab-1").get_attribute("aria-selected") == "true"
+                assert page.locator("#tab-2").get_attribute("aria-selected") == "true"
                 assert lang_input.input_value() == "en"
 
                 # 非表示タブでは自動取得を延期し、復帰時に同期する
@@ -412,6 +416,13 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
                 assert page2.locator("#tab-1").get_attribute("aria-selected") == "true"
                 assert page2.locator("#cat-1").is_visible()
                 page2.close()
+
+                # ダッシュボード等からの /settings#models で「モデル」タブが初期選択されること
+                page3 = browser.new_page()
+                page3.goto(f"{base}/settings#models", wait_until="networkidle")
+                assert page3.locator("#tab-2").get_attribute("aria-selected") == "true"
+                assert page3.locator("[data-model-row]").first.is_visible()
+                page3.close()
 
                 logs_page = browser.new_page()
                 logs_page.add_init_script("""window.EventSource = class extends EventSource {

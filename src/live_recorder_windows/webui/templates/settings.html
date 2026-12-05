@@ -15,7 +15,7 @@
     {% for name in categories %}
     {% set ci = loop.index0 %}
     <section class="panel settings-panel" role="tabpanel" id="cat-{{ ci }}" aria-labelledby="tab-{{ ci }}"{{ ' hidden' if ci != 0 }}>
-      <div class="panel-head"><h2{% if name == "認証情報" %} id="credentials"{% endif %}>{{ name }}</h2></div>
+      <div class="panel-head"><h2{% if name == "認証情報" %} id="credentials"{% elif name == "モデル" %} id="models"{% endif %}>{{ name }}</h2></div>
       {% for r in rows if r.category == ci %}
       <div class="setting-row" data-row="{{ r.key }}">
         <div>
@@ -51,12 +51,11 @@
         </div>
       </div>
       {% endfor %}
-      {% if name == "音声字幕" %}
-      <div class="group-head cred-head"><h3>モデル管理（明示取得のみ）</h3></div>
-      <p class="sub panel-body">音声認識モデルおよび拡張ASS用ONNXモデルは起動・推論・診断時に自動取得しません。許可済みの配布元から明示操作でのみ取得します（拡張ASS用2モデルは非gatedのためトークン不要で取得可能）。</p>
+      {% if name == "モデル" %}
+      <p class="sub panel-body">起動・推論・診断のときに自動では取得しません。取得はここで操作したときだけ行い、すぐに始まります（「設定を保存」は不要です）。拡張ASS用の2モデルはトークンなしで取得できます。</p>
       <div data-region="models" data-src="/api/v1/models" data-on="settings speech system">
       {% for purpose_key, purpose_label in [("speech", "音声認識モデル"), ("extended_ass", "拡張ASSモデル（話者推定・未認識発話検出）")] %}
-      <div class="sub panel-body"><strong>{{ purpose_label }}</strong></div>
+      <div class="group-head"><h3>{{ purpose_label }}</h3></div>
       {% for m in models if m.purpose == purpose_key %}
       <div class="setting-row" data-model-row="{{ m.name }}">
         <div>
