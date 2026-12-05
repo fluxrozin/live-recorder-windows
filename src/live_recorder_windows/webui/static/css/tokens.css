@@ -81,10 +81,10 @@
   --lr-page-narrow: 1240px;
   --lr-control-h: 32px;
   --lr-control-h-sm: 28px;
-  /* 行高：表40px・時系列32px・リスト48px（§2.11 情報密度） */
-  --lr-row: 40px;
-  --lr-row-dense: 32px;
-  --lr-row-list: 48px;
+  /* 行高：表46px・時系列34px・リスト54px（§2.11 情報密度。2026-12-06 窮屈さの解消で拡大） */
+  --lr-row: 46px;
+  --lr-row-dense: 34px;
+  --lr-row-list: 54px;
   --lr-panel-w: 500px;
   --lr-shadow-float: 0 8px 24px rgb(16 24 40 / 12%);
   --lr-shadow-raised: 0 1px 2px rgb(16 24 40 / 4%);

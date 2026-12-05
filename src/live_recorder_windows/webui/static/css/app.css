@@ -463,7 +463,7 @@ table[data-reordering="true"] tbody tr:not(.reorder-selected):hover { background
 
 /* ======================================================================
    UI再設計B 共通部品（docs/design-system.md §2.11）
-   表40px・時系列32px・リスト48px、状態は点＋語（例外だけピル）、面は2段、ウェイトは400/600。
+   表46px・時系列34px・リスト54px、状態は点＋語（例外だけピル）、面は2段、ウェイトは400/600。
    ====================================================================== */
 a.name { color: var(--lr-text); text-decoration: none; font-weight: 600; }
 a.name:hover { color: var(--lr-accent); text-decoration: underline; }
@@ -496,29 +496,29 @@ a.name:hover { color: var(--lr-accent); text-decoration: underline; }
 
 /* 表 */
 table.t { width: 100%; border-collapse: collapse; font-size: var(--lr-fs-aux); }
-.t th { height: 32px; padding: 0 12px; text-align: left; font-weight: 400; font-size: var(--lr-fs-caption); color: var(--lr-text-muted); border-bottom: 1px solid var(--lr-border); white-space: nowrap; background: var(--lr-surface-sub); }
-.t td { height: var(--lr-row); padding: 4px 12px; border-bottom: 1px solid var(--lr-border); vertical-align: middle; }
+.t th { height: 34px; padding: 0 14px; text-align: left; font-weight: 400; font-size: var(--lr-fs-caption); color: var(--lr-text-muted); border-bottom: 1px solid var(--lr-border); white-space: nowrap; background: var(--lr-surface-sub); }
+.t td { height: var(--lr-row); padding: 7px 14px; border-bottom: 1px solid var(--lr-border); vertical-align: middle; }
 .t tbody tr:last-child td { border-bottom: 0; }
 .t tbody tr:hover td { background: var(--lr-surface-sub); }
-.t th:first-child, .t td:first-child { padding-left: 16px; }
-.t th:last-child, .t td:last-child { padding-right: 16px; }
+.t th:first-child, .t td:first-child { padding-left: 18px; }
+.t th:last-child, .t td:last-child { padding-right: 18px; }
 .t .r, .t th.r { text-align: right; }
 .t td.r, .t td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .t .c { text-align: center; }
 .t .w-act { width: 1%; white-space: nowrap; text-align: right; }
 .t .w-act .btn + .btn, .t .w-act .btn + .menu { margin-left: 6px; }
-.t.dense td { height: var(--lr-row-dense); padding-top: 2px; padding-bottom: 2px; }
+.t.dense td { height: var(--lr-row-dense); padding-top: 4px; padding-bottom: 4px; }
 .t.list td { height: var(--lr-row-list); }
 .t tr.group td, .t tr.group th { height: 30px; background: var(--lr-surface-sub); font-size: var(--lr-fs-caption); font-weight: 600; color: var(--lr-text-sub); text-align: left; }
 .t tr.sel td { background: var(--lr-selected); }
 .t tr.sel td:first-child { box-shadow: inset 2px 0 0 var(--lr-accent); }
 .t tr.row-link { cursor: pointer; }
-.t tbody th[scope="row"] { height: var(--lr-row); padding: 4px 12px 4px 16px; font-size: var(--lr-fs-aux); color: var(--lr-text); background: none; white-space: normal; border-bottom: 1px solid var(--lr-border); font-weight: 400; }
+.t tbody th[scope="row"] { height: var(--lr-row); padding: 7px 14px 7px 18px; font-size: var(--lr-fs-aux); color: var(--lr-text); background: none; white-space: normal; border-bottom: 1px solid var(--lr-border); font-weight: 400; }
 .t tbody:not(:last-child) tr:last-child :is(td, th) { border-bottom: 1px solid var(--lr-border); }
 .t tbody tr:hover th[scope="row"] { background: var(--lr-surface-sub); }
 .card > .t th:first-child, .card > .table-wrap > .t th:first-child { border-top-left-radius: var(--lr-r-lg); }
 .card > .t th:last-child, .card > .table-wrap > .t th:last-child { border-top-right-radius: var(--lr-r-lg); }
-.cell2 { display: grid; line-height: 1.35; min-width: 0; }
+.cell2 { display: grid; gap: 2px; line-height: 1.4; min-width: 0; }
 .cell2 > * { min-width: 0; }
 .sub { font-size: var(--lr-fs-caption); }
 
@@ -548,7 +548,9 @@ html:is([data-stale="true"], [data-hidden="true"]) .st.pulse::before { animation
 .pill.accent { background: var(--lr-accent-soft); color: var(--lr-accent); }
 
 /* 字幕4種のマトリクス（列見出しで意味を与え、セルは記号。意味はツールチップと画面外の語） */
-.subm, .subm-head { display: inline-grid; grid-template-columns: repeat(4, 22px); gap: 2px; justify-items: center; }
+/* 見出し（コメ・音声・統合・拡張）が隣と接して見えないよう、各列に字間を残す */
+.subm, .subm-head { display: inline-grid; grid-template-columns: repeat(4, 30px); gap: 6px; justify-items: center; }
+@media (max-width: 1279px) { .subm, .subm-head { grid-template-columns: repeat(4, 26px); gap: 3px; } }
 .subm-head { font-size: 0.65625rem; color: var(--lr-text-muted); font-weight: 400; }
 .g { width: 16px; height: 16px; border-radius: 4px; display: grid; place-items: center; font-size: 10px; font-weight: 600; line-height: 1; }
 .g.ok { background: var(--lr-live-bg); color: var(--lr-live); }
@@ -657,7 +659,7 @@ details.fold > :not(summary) { margin: 0 18px 14px; }
 
 /* 要対応（受信箱型）のリスト */
 .inbox { display: grid; list-style: none; margin: 0; padding: 0; }
-.inbox > li { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; gap: 12px; align-items: center; min-height: var(--lr-row-list); padding: 8px 16px; border-bottom: 1px solid var(--lr-border); }
+.inbox > li { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; gap: 12px; align-items: center; min-height: var(--lr-row-list); padding: 10px 18px; border-bottom: 1px solid var(--lr-border); }
 .inbox > li:last-child { border-bottom: 0; }
 .inbox .ic { width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center; font-size: 11px; font-weight: 600; color: #fff; }
 .inbox .ic.err { background: var(--lr-err); }
@@ -703,6 +705,13 @@ details.fold > :not(summary) { margin: 0 18px 14px; }
 .who { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .who .avatar { width: 24px; height: 24px; font-size: 0.6875rem; flex: none; }
 .who .cell2 { max-width: 420px; }
+/* 表の自動幅で名前列が潰れないよう、名前の最小幅を確保する */
+.t .who .cell2 { min-width: 8rem; }
+@media (max-width: 1279px) {
+  .t th, .t td, .t tbody th[scope="row"] { padding-left: 10px; padding-right: 10px; }
+  .t th:first-child, .t td:first-child { padding-left: 14px; }
+  .t th:last-child, .t td:last-child { padding-right: 14px; }
+}
 .instant-inline { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .instant-url { width: 360px; max-width: 100%; }
 .instant-msg { flex-basis: 100%; display: flex; justify-content: flex-end; gap: 12px; }
@@ -743,7 +752,9 @@ details.fold > :not(summary) { margin: 0 18px 14px; }
 .streamer-table .toggle { justify-content: center; }
 .streamer-table .who .cell2 { max-width: 320px; }
 .streamer-table .monitor-reason { max-width: 260px; }
-.streamer-table td.w-act .row-menu { display: inline-block; }
+.streamer-table td.w-act .row-menu { display: inline-block; vertical-align: middle; }
+/* 詳細パネルを開いている間は、パネル見出しの「今すぐ確認」を使う */
+.split.has-panel .streamer-table .row-check { display: none; }
 .sidepanel .avatar { width: 32px; height: 32px; flex: none; }
 .sidepanel .cell2 h2 { font-size: 1.125rem; font-weight: 600; margin: 0; overflow-wrap: anywhere; }
 .sidepanel .streamer-detail { display: flex; flex-direction: column; gap: 12px; }
@@ -755,6 +766,8 @@ details.fold > :not(summary) { margin: 0 18px 14px; }
 /* パネルを開いているときは一覧の補助列を畳み、名前と状態・切替を残す */
 .split.has-panel .col-wide { display: none; }
 @media (max-width: 1279px) { .split.has-panel .col-wide { display: table-cell; } }
+/* 1280px未満は最終配信を畳み（詳細パネルで確認できる）、今すぐ確認と名前の幅を残す */
+@media (max-width: 1279px) { .streamer-table .col-last-live, .split.has-panel .streamer-table .col-last-live { display: none; } }
 
 /* 録画詳細（見出し・状態の行・ファイル表） */
 .rec-head { flex-wrap: nowrap; }

@@ -30,7 +30,7 @@
           <th scope="col" class="c">監視</th>
           <th scope="col" class="c">自動録画</th>
           <th scope="col" class="col-wide">最終確認</th>
-          <th scope="col" class="col-wide">最終配信</th>
+          <th scope="col" class="col-wide col-last-live">最終配信</th>
           <th scope="col" class="r col-wide">録画</th>
           <th scope="col" class="w-act"><span class="sr-only">操作</span></th>
         </tr>
@@ -74,14 +74,14 @@
           <td class="c">{{ ui.row_toggle("data-toggle-mon", r.id, r.monitoring_enabled, "監視", r.display_name ~ " の監視") }}</td>
           <td class="c">{{ ui.row_toggle("data-toggle-rec", r.id, r.recording_enabled, "自動録画", r.display_name ~ " の自動録画（コメント収集含む）", not r.monitoring_enabled) }}</td>
           <td class="num col-wide last-seen">{{ last_checked(r) }}</td>
-          <td class="num col-wide">{% if r.monitor_state == "LIVE" and r.monitoring_enabled %}<span class="faint">配信中</span>{% elif r.last_live_at %}{{ r.last_live_at|dt("%Y/%m/%d %H:%M") }}{% else %}<span class="faint">記録なし</span>{% endif %}</td>
+          <td class="num col-wide col-last-live">{% if r.monitor_state == "LIVE" and r.monitoring_enabled %}<span class="faint">配信中</span>{% elif r.last_live_at %}{{ r.last_live_at|dt("%Y/%m/%d %H:%M") }}{% else %}<span class="faint">記録なし</span>{% endif %}</td>
           <td class="r col-wide">{{ r.recordings|num }}</td>
           <td class="w-act">
-            {# 確認・録画一覧・編集・削除は行末のメニュー。削除は区切って赤で置く。 #}
+            {# 今すぐ確認は行に直接置く（詳細パネルを開いている間はパネル側の同じ操作を使うため畳む）。録画一覧・編集・削除は行末のメニュー。削除は区切って赤で置く。 #}
+            <button type="button" class="btn btn-sm row-check" data-check-streamer="{{ r.id }}"{{ ' disabled' if not r.monitoring_enabled }} aria-label="{{ r.display_name }} の配信状態を今すぐ確認">今すぐ確認</button>
             <details class="menu row-menu pop" data-view-id="streamer-menu-{{ r.id }}">
               <summary class="btn btn-sm ghost btn-icon" aria-label="{{ r.display_name }} のその他の操作">{{ ui.icon("more") }}</summary>
               <div class="menu-body pop-body right">
-                <button type="button" data-check-streamer="{{ r.id }}"{{ ' disabled' if not r.monitoring_enabled }} aria-label="{{ r.display_name }} の配信状態を今すぐ確認">今すぐ確認</button>
                 <a href="/recordings?platform={{ r.platform }}&account={{ (r.platform ~ '/' ~ r.normalized_id)|urlencode }}" aria-label="{{ r.display_name }} の録画">録画を見る</a>
                 <button type="button" data-edit-streamer="{{ r.id }}" aria-label="{{ r.display_name }} を編集">編集</button>
                 <hr class="menu-sep">
