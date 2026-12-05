@@ -517,7 +517,7 @@ def test_viewer_api_and_ass_sync_with_timeline_shifts(tmp_path, monkeypatch):
 
         client = TestClient(service.app, base_url="http://127.0.0.1:18195")
         # 区分点あり区間ではチェックボックス・区分点一覧・欠落区間コメントが表示される
-        viewer = client.get(f"/subtitles/{seg_shift_id}")
+        viewer = client.get(f"/recordings/{session_id}/timeline?seg={seg_shift_id}")
         assert viewer.status_code == 200
         assert "途中欠落の区分補正を適用する" in viewer.text
         assert "PTSリセット＋書込時刻" in viewer.text
@@ -525,13 +525,13 @@ def test_viewer_api_and_ass_sync_with_timeline_shifts(tmp_path, monkeypatch):
         assert "うち欠落区間 1 件" in viewer.text
 
         # 区分点なし区間ではチェックボックスを出さない
-        plain_viewer = client.get(f"/subtitles/{seg_plain_id}")
+        plain_viewer = client.get(f"/recordings/{session_id}/timeline?seg={seg_plain_id}")
         assert plain_viewer.status_code == 200
         assert "途中欠落の区分補正を適用する" not in plain_viewer.text
 
         # プレビュー OFF（DB・ファイル不変）と 422 検証
-        assert client.get(f"/partials/subtitles/{seg_shift_id}?use_timeline_shifts=invalid").status_code == 422
-        preview_off = client.get(f"/partials/subtitles/{seg_shift_id}?use_timeline_shifts=0")
+        assert client.get(f"/partials/recordings/{session_id}/timeline?seg={seg_shift_id}&use_timeline_shifts=invalid").status_code == 422
+        preview_off = client.get(f"/partials/recordings/{session_id}/timeline?seg={seg_shift_id}&use_timeline_shifts=0")
         assert preview_off.status_code == 200
         assert "区分補正 無効" in preview_off.text
         assert "欠落区間（ファイル外）" not in preview_off.text

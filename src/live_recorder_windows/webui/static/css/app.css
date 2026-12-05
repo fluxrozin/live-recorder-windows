@@ -751,6 +751,8 @@ html:is([data-stale="true"], [data-hidden="true"]) .st.pulse::before { animation
 .seg > :is(button, a):hover { color: var(--lr-text); }
 .seg > :is([aria-pressed="true"], [aria-current="page"], [aria-current="true"]) { background: var(--lr-surface); color: var(--lr-text); font-weight: 600; box-shadow: 0 1px 2px rgb(16 24 40 / 10%), 0 0 0 1px rgb(16 24 40 / 4%); }
 .seg > [aria-disabled="true"], .seg > :disabled { color: var(--lr-text-disabled); cursor: not-allowed; }
+.seg > .seg-off { display: inline-flex; align-items: center; height: 26px; padding: 0 10px; font-size: var(--lr-fs-aux); white-space: nowrap; }
+.seg-parts { align-self: flex-start; }
 .seg .n { margin-left: 4px; color: var(--lr-text-muted); font-variant-numeric: tabular-nums; font-weight: 400; }
 .search { position: relative; display: inline-flex; min-width: 0; }
 .search .input { padding-left: 30px; width: 100%; }

@@ -13,7 +13,7 @@
     {% if sys.retention and sys.retention.state == "held" %}
     <div><dt>自動削除</dt><dd>{{ {"disk_usage_unavailable": "保存先の容量を確認できないため保留しています", "capacity_not_released": "削除可能なアーカイブだけでは容量不足を解消できません", "restore_pending": "未完了の復元処理があるため保留しています"}.get(sys.retention.reason, sys.retention.reason) }}</dd></div>
     {% endif %}
-    <div><dt>音声字幕設定 / キュー</dt><dd class="num">{{ sys.speech_model }} ({{ sys.speech_device|show }}) · 待機 {{ cap.totals.speech_pending }} / 処理中 {{ cap.totals.speech_running }} / 保留・失敗 {{ cap.totals.speech_failed }}</dd></div>
+    <div><dt>音声字幕設定 / キュー</dt><dd class="num">{{ sys.speech_model }} ({{ sys.speech_device|show }}) · 待機 {{ cap.totals.speech_pending }} / 処理中 {{ cap.totals.speech_running }} / 保留・失敗 {{ cap.totals.speech_failed }}{% if sys.speech_retryable %}<div class="actions"><button type="button" class="btn btn-sm" id="retry-failed-speech" data-open="speech-retry-dialog">失敗した {{ sys.speech_retryable|num }} 件を一括再試行</button></div>{% endif %}</dd></div>
     {% set ext_models = sys.models|selectattr("purpose", "equalto", "extended_ass")|list %}
     {% set ext_ready = ext_models|selectattr("state", "equalto", "ready")|list|length %}
     <div><dt>拡張ASSモデル / キュー</dt><dd class="num">ONNXモデル {{ ext_ready }} / {{ ext_models|length }} 取得済み · 待機 {{ cap.totals.extended_ass_pending }} / 処理中 {{ cap.totals.extended_ass_running }} / 保留・失敗 {{ cap.totals.extended_ass_failed }}</dd></div>

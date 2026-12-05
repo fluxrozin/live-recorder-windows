@@ -89,7 +89,7 @@
 | 11.2.1         | 11.2.1 補足診断情報                                                     | [ui-spec.md](ui-spec.md#r-11-2-1)                         |
 | 11.3           | 11.3 配信者一覧（`/streamers`）                                         | [ui-spec.md](ui-spec.md#r-11-3)                           |
 | 11.4           | 11.4 録画履歴（`/recordings`）・配信セッション詳細                      | [ui-spec.md](ui-spec.md#r-11-4)                           |
-| 11.5           | 11.5 字幕（`/subtitles`）                                               | [ui-spec.md](ui-spec.md#r-11-5)                           |
+| 11.5           | 11.5 録画詳細：タイムライン（`/recordings/{session_id}/timeline`）      | [ui-spec.md](ui-spec.md#r-11-5)                           |
 | 11.6           | 11.6 システム状態（`/system`）                                          | [ui-spec.md](ui-spec.md#r-11-6)                           |
 | 11.6.1         | 11.6.1 照合と診断操作                                                   | [ui-spec.md](ui-spec.md#r-11-6-1)                         |
 | 11.7           | 11.7 ログ（`/system/logs`）                                                    | [ui-spec.md](ui-spec.md#r-11-7)                           |
@@ -97,7 +97,7 @@
 | 11.8.1         | 11.8.1 統合設定リファレンス（設定値の正本）                             | [settings-spec.md](settings-spec.md#r-11-8-1)             |
 | 11.8.2         | 11.8.2 配信者・表示状態・高度な設定                                     | [settings-spec.md](settings-spec.md#r-11-8-2)             |
 | 11.8.3         | 11.8.3 起動環境・秘密情報（Web設定・固定項目）                          | [settings-spec.md](settings-spec.md#r-11-8-3)             |
-| 11.9           | 11.9 字幕（`/subtitles`）                                               | [subtitle-spec.md](subtitle-spec.md#r-11-9)               |
+| 11.9           | 11.9 字幕（録画一覧・録画詳細のタイムライン）                           | [subtitle-spec.md](subtitle-spec.md#r-11-9)               |
 | 12             | 12. 明示的に実装しない機能                                              | [product-spec.md](product-spec.md#r-12)                   |
 | 13             | 13. セキュリティ                                                        | [product-spec.md](product-spec.md#r-13)                   |
 | 13.1           | 13.1 Webログインを設けない場合の運用境界                                | [product-spec.md](product-spec.md#r-13-1)                 |
@@ -320,12 +320,12 @@
 | 9.2.1  | 9.2.1 概要の並列比較と次の操作                       | [ui-spec.md](ui-spec.md#u-9-2-1)                          |
 | 9.3    | 9.3 セグメント・SRT・欠損の見せ方                    | [ui-spec.md](ui-spec.md#u-9-3)                            |
 | 9.3.1  | 9.3.1 セグメントを親とする成果物のまとまり           | [ui-spec.md](ui-spec.md#u-9-3-1)                          |
-| 10     | 10. 字幕のコメント原文と横断検索（`/subtitles`）     | [ui-spec.md](ui-spec.md#u-10)                             |
+| 10     | 10. コメント原文と横断検索（タイムライン・`/search`） | [ui-spec.md](ui-spec.md#u-10)                             |
 | 10.1   | 10.1 画面の役割                                      | [ui-spec.md](ui-spec.md#u-10-1)                           |
 | 10.2   | 10.2 検索・結果                                      | [ui-spec.md](ui-spec.md#u-10-2)                           |
 | 10.2.1 | 10.2.1 本文を中心とする閲覧構造                      | [ui-spec.md](ui-spec.md#u-10-2-1)                         |
 | 10.3   | 10.3 SRTへの導線                                     | [ui-spec.md](ui-spec.md#u-10-3)                           |
-| 10A    | 10A. 字幕一覧と区間ビューワー（要求§11.9）           | [ui-spec.md](ui-spec.md#u-10a)                            |
+| 10A    | 10A. 字幕の状態と区間のタイムライン（要求§11.9）     | [ui-spec.md](ui-spec.md#u-10a)                            |
 | 11     | 11. システム状態（`/system`）                        | [ui-spec.md](ui-spec.md#u-11)                             |
 | 11.1   | 11.1 ホーム・ログとの責務分離                      | [ui-spec.md](ui-spec.md#u-11-1)                           |
 | 11.2   | 11.2 異常の要約と診断情報                            | [ui-spec.md](ui-spec.md#u-11-2)                           |

@@ -365,17 +365,18 @@ def test_preservation_migration_reconciler_logs_and_5_ui_screens(tmp_path):
             time.sleep(0.05)
         assert rec_res["state"] == "completed" and rec_res["anomaly_total"] == 0
 
-        # 5) 5画面のHTML確認（/subtitles 絞り込み・/recordings/{id}・/settings・/system）
+        # 5) 画面のHTML確認（録画一覧の要対応・/recordings/{id}・/settings・/system）
         client = TestClient(service.app, base_url="http://127.0.0.1:18312")
-        sub_page = client.get("/subtitles?extended_ass=failed")
-        assert sub_page.status_code == 200
-        assert "拡張ASS" in sub_page.text and "再生成必要" in sub_page.text
-        assert client.get("/subtitles?extended_ass=completed").text.count("seg-row") == 0
-        assert client.get("/subtitles?extended_ass=bogus").status_code == 422
+        need_page = client.get("/recordings?need=attention")
+        assert need_page.status_code == 200
+        assert f'data-session="{"a" * 32}"' in need_page.text and "拡張ASS" in need_page.text
+        assert f'data-session="{"a" * 32}"' not in client.get("/recordings?need=active").text
+        assert client.get("/recordings?need=bogus").status_code == 422
+        assert client.get("/subtitles?extended_ass=failed").status_code == 404
 
         rec_page = client.get(f"/recordings/{'a' * 32}")
         assert rec_page.status_code == 200
-        assert 'id="files-title"' in rec_page.text and "拡張ASS" in rec_page.text and ext_file.name in rec_page.text and "テスト拡張ASS失敗ログ" in rec_page.text
+        assert 'id="files-title"' in rec_page.text and "拡張ASS" in rec_page.text and ext_file.name in rec_page.text and "テスト拡張ASS失敗ログ" in rec_page.text and "再生成必要" in rec_page.text
 
         set_page = client.get("/settings")
         assert set_page.status_code == 200

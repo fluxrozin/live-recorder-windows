@@ -417,20 +417,17 @@ class Web:
             "/": self.dashboard, "/streamers": self.streamers_page, "/recordings": self.recordings,
             "/streamers/{streamer_id}": self.streamer_detail_page,
             "/partials/streamers/{streamer_id}/panel": self.partial_streamer_panel,
-            "/subtitles": self.subtitles_page, "/search": self.subtitle_search_page,
-            "/subtitles/session/{session_id}": self.subtitle_session_page,
-            "/subtitles/{segment_id}": self.subtitle_viewer_page,
+            "/search": self.subtitle_search_page,
+            "/recordings/{session_id}/timeline": self.recording_timeline,
             "/system": self.system, "/system/logs": self.logs_page, "/settings": self.settings_page,
             "/recordings/{session_id}": self.recording_detail,
             "/partials/dashboard/{region}": self.partial, "/partials/live-metrics": self.partial_live_metrics,
             "/partials/recordings": self.partial_recordings,
             "/partials/recordings/{session_id}": self.partial_recording_detail,
             "/partials/streamers": self.partial_streamers,
-            "/partials/subtitles": self.partial_subtitles,
             "/partials/search": self.partial_subtitle_search,
-            "/partials/subtitles/session/{session_id}": self.partial_subtitle_session,
-            "/partials/subtitles/{segment_id}/status": self.partial_subtitle_status,
-            "/partials/subtitles/{segment_id}": self.partial_subtitle_viewer,
+            "/partials/recordings/{session_id}/timeline": self.partial_timeline,
+            "/partials/recordings/{session_id}/timeline/status": self.partial_timeline_status,
             "/partials/system": self.partial_system,
             "/partials/system/resources": self.partial_system_resources,
             "/partials/system/storage": self.partial_system_storage,
@@ -903,6 +900,7 @@ class Web:
             "scheduler_disabled": self.settings["runtime"]["disable_scheduler"],
             "twitcasting": all(service.secrets.get(names[k]) for k in ("twitcasting_client_id_env", "twitcasting_client_secret_env")),
             "interrupted": service.interrupted,
+            "speech_retryable": service.subtitles.list_segments(page=1, size=1)[2]["failed"],
             "retention": service.last_retention,
             "monitor": service.monitor.diagnostics(),
             "models": service.models.list_models(),
@@ -1554,12 +1552,6 @@ class Web:
             "bare_pages": max(1, math.ceil(bare_total / size)),
         }
 
-    async def subtitles_page(self, request: Request):
-        return self.render("subtitles.html", **self.frame("film", "字幕", crumbs=[("録画", "/recordings")]), **self.subtitles_model(request))
-
-    async def partial_subtitles(self, request: Request):
-        return self.render("_subtitles_body.html", **self.subtitles_model(request))
-
     def _viewer_model(self, segment_id: str, request: Request) -> dict | None:
         if not SEGMENT_ID.fullmatch(segment_id):
             raise Rejected(422, "区間IDが不正です")
@@ -1645,39 +1637,72 @@ class Web:
             "previewing_shifts": previewing_shifts,
         }
 
-    async def subtitle_viewer_page(self, request: Request):
-        model = self._viewer_model(request.path_params["segment_id"], request)
-        if model is None:
-            return self.error_page(404, "対象の録画区間が見つかりません")
-        return self.render("subtitle_viewer.html", **self.frame("film", "字幕", crumbs=[("録画", "/recordings")]), **model)
+    # ------------------------------------------------------------ 録画詳細：タイムライン
+    def _timeline_segments(self, session_id: str) -> list[dict] | None:
+        """タイムラインで選べる区間（有効な区間だけ、番号順）。セッションが無ければ None。"""
+        with self.service.engine.connect() as connection:
+            if connection.scalar(sa.select(sessions.c.id).where(sessions.c.id == session_id)) is None:
+                return None
+            rows = connection.execute(
+                sa.select(segments.c.id, segments.c.segment_no)
+                .where(segments.c.session_id == session_id, segments.c.state == "valid")
+                .order_by(segments.c.segment_no.asc())
+            ).all()
+        return [{"id": row.id, "segment_no": row.segment_no} for row in rows]
 
-    async def partial_subtitle_viewer(self, request: Request):
-        model = self._viewer_model(request.path_params["segment_id"], request)
+    def _timeline_model(self, session_id: str, request: Request) -> dict | None:
+        """録画1件のタイムライン。seg で区間を選ぶ（既定は最初の有効な区間）。
+        seg=all と有効な区間の無い録画は、セッション全体のコメントだけを示す。"""
+        if not SESSION_ID.fullmatch(session_id):
+            return None
+        parts = self._timeline_segments(session_id)
+        if parts is None:
+            return None
+        seg = request.query_params.get("seg") or ""
+        if seg and seg != "all" and seg not in {part["id"] for part in parts}:
+            raise Rejected(404, "対象の録画区間が見つかりません")
+        if seg == "all" or not parts:
+            model = self._session_comments(session_id, request)
+            if model is None:
+                return None
+            return {**model, "mode": "comments", "parts": parts, "seg": "all" if parts else ""}
+        seg = seg or parts[0]["id"]
+        model = self._viewer_model(seg, request)
         if model is None:
             raise Rejected(404, "対象の録画区間が見つかりません")
+        return {**model, "mode": "segment", "parts": parts, "seg": seg}
+
+    async def recording_timeline(self, session_id: str, request: Request):
+        detail = self.recorder.detail(session_id) if SESSION_ID.fullmatch(session_id) else None
+        if detail is None:
+            return self.error_page(404, "対象のセッションが見つかりません")
+        model = await asyncio.to_thread(self._timeline_model, session_id, request)
+        if model is None:
+            return self.error_page(404, "対象のセッションが見つかりません")
+        return self.render(
+            "recording_timeline.html", **self.frame("film", "録画", crumbs=[("録画", "/recordings")]),
+            **model, s=detail, tab="timeline", history_filters=None,
+        )
+
+    async def partial_timeline(self, session_id: str, request: Request):
+        model = await asyncio.to_thread(self._timeline_model, session_id, request)
+        if model is None:
+            raise Rejected(404, "対象のセッションが見つかりません")
+        if model["mode"] == "comments":
+            return self.render("_subtitle_session.html", **model)
         return self.render("_subtitle_ext_events.html" if model["view"] == "extended" else "_subtitle_cues.html", **model)
 
-    async def partial_subtitle_status(self, request: Request):
-        model = self._viewer_model(request.path_params["segment_id"], request)
+    async def partial_timeline_status(self, session_id: str, request: Request):
+        model = await asyncio.to_thread(self._timeline_model, session_id, request)
         if model is None:
+            raise Rejected(404, "対象のセッションが見つかりません")
+        if model["mode"] != "segment":
             raise Rejected(404, "対象の録画区間が見つかりません")
         part = request.query_params.get("part") or ""
         templates = {"": "_subtitle_viewer_status.html", "sync": "_subtitle_sync_basis.html", "ext": "_subtitle_ext_status.html"}
         if part not in templates:
             raise Rejected(422, "表示の指定が不正です")
         return self.render(templates[part], **model)
-
-    async def subtitle_session_page(self, request: Request):
-        model = self._session_comments(request.path_params["session_id"], request)
-        if model is None:
-            return self.error_page(404, "対象のセッションが見つかりません")
-        return self.render("subtitle_session.html", **self.frame("film", "字幕", crumbs=[("録画", "/recordings")]), **model)
-
-    async def partial_subtitle_session(self, request: Request):
-        model = self._session_comments(request.path_params["session_id"], request)
-        if model is None:
-            raise Rejected(404, "対象のセッションが見つかりません")
-        return self.render("_subtitle_session.html", **model)
 
     async def subtitle_search_page(self, request: Request):
         model = await asyncio.to_thread(self._search_comments, request)

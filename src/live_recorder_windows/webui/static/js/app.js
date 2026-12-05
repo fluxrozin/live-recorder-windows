@@ -335,7 +335,6 @@
         for (const node of $$("[data-preserve-scroll]", el)) node.scrollLeft = scroll.get(node.dataset.preserveScroll) ?? 0;
         for (const node of $$(details, el)) node.open = expanded.has(detailKey(node));
         if (heldFocus) restoreFocus(el, heldFocus);
-        if (name === "subtitles") syncSpeechRetry(el);
         if (name === "head") syncInstant();
         if (name === "subtitle-status") {
           applyViewerSavedOffset(el);
@@ -1084,7 +1083,8 @@
             ? "拡張ASSを削除しました。標準ASSの名前は次の照合時に戻します"
             : "拡張ASSを削除しました");
           if (new URLSearchParams(location.search).get("view") === "extended") {
-            location.assign(`/subtitles/${encodeURIComponent(segmentId)}`);
+            const sessionId = $("[data-viewer]")?.dataset.session || "";
+            location.assign(`/recordings/${encodeURIComponent(sessionId)}/timeline?seg=${encodeURIComponent(segmentId)}`);
             return;
           }
           markRegions(["speech", "history"]);
@@ -1101,18 +1101,7 @@
     });
   }
 
-  // ---------- 字幕：一覧への戻り先と、区間ビューワーの折りたたみツール ----------
-  const SUBTITLES_LIST_KEY = "lr:subtitles-list";
-  if (location.pathname === "/subtitles") {
-    try { sessionStorage.setItem(SUBTITLES_LIST_KEY, `${location.pathname}${location.search}`); } catch { /* 無視 */ }
-  }
-  const backLink = $("[data-subtitles-back]");
-  if (backLink) {
-    try {
-      const stored = sessionStorage.getItem(SUBTITLES_LIST_KEY);
-      if (stored && stored.startsWith("/subtitles") && !stored.startsWith("//")) backLink.setAttribute("href", stored);
-    } catch { /* 無視 */ }
-  }
+  // ---------- タイムライン：折りたたみツール（時刻補正・拡張ASSのサンプル選択） ----------
   const viewerRoot = $("[data-viewer]");
   if (viewerRoot) {
     const toolKey = (name) => `lr:viewer-tool:${name}`;
@@ -1144,16 +1133,6 @@
   function syncInstant() {
     const submit = $("#instant-submit");
     if (submit && !$("#instant-url")?.readOnly) submit.disabled = !instantAvailable();
-  }
-  function syncSpeechRetry(scope) {
-    const source = $("[data-speech-failed]", scope);
-    const button = $("#retry-failed-speech");
-    if (!source || !button) return;
-    const count = Number(source.dataset.speechFailed);
-    if (!Number.isFinite(count)) return;
-    const label = `失敗した ${count.toLocaleString("en-US")} 件を一括再試行`;
-    if (button.textContent !== label) button.textContent = label;
-    button.disabled = count === 0;
   }
   function restoreNotices(scope) {
     for (const item of $$("[data-action-notice]", scope)) {
@@ -2787,7 +2766,7 @@
           toast("失敗した音声字幕 " + result.json.queued + " 件の再試行を受け付けました");
         } else error.textContent = errorText(result);
       } catch {
-        error.textContent = "再試行の受付を確認できませんでした。音声字幕の一覧で現在の状態を確認してください";
+        error.textContent = "再試行の受付を確認できませんでした。システムの音声字幕のキューで現在の状態を確認してください";
       } finally {
         button.disabled = false;
         markRegions(["history", "speech", "dashboard"]);

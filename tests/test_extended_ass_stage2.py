@@ -464,10 +464,10 @@ def test_viewer_html_shows_published_vs_attempt_and_partial_overwrite_ui(tmp_pat
         )
         assert video.is_file()
         client = TestClient(service.app, base_url="http://127.0.0.1:18244")
-        html = client.get(f"/subtitles/{'b' * 32}").text
+        html = client.get(f"/recordings/{'a' * 32}/timeline?seg={'b' * 32}").text
 
-        # 1列順と新パネルの存在
-        assert html.index('id="viewer-title"') < html.index('id="sync-title"') < html.index('id="extended-ass-title"') < html.index('id="cue-kind"') < html.index('data-region="subtitle-cues"')
+        # 1列順（録画のタブ → ツールバー → 折りたたみツール → 時系列）と新パネルの存在
+        assert html.index('aria-label="録画の表示"') < html.index('id="cue-q"') < html.index('id="sync-title"') < html.index('id="extended-ass-title"') < html.index('data-region="subtitle-cues"')
         # 公開済み版（cue#1, cue#3）と最新試行（cue#2, cue#4）の分離表示・完全版保護
         assert "公開済み拡張ASS" in html and "再生成必要" in html
         assert "cue#1, cue#3" in html
@@ -485,7 +485,7 @@ def test_viewer_html_shows_published_vs_attempt_and_partial_overwrite_ui(tmp_pat
             conn.execute(segments.update().where(segments.c.id == "b" * 32).values(
                 speech_state="empty", speech_path=None, speech_volume_id=None, speech_file_id=None,
             ))
-        empty_html = client.get(f"/subtitles/{'b' * 32}").text
+        empty_html = client.get(f"/recordings/{'a' * 32}/timeline?seg={'b' * 32}").text
         assert "音声SRTが0cueのため現在は再生成不可" in empty_html
     finally:
         engine.dispose()

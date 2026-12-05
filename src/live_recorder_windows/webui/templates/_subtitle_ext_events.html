@@ -1,5 +1,6 @@
 {% import "_ui.html" as ui %}
-{% set params = {"view": "extended", "q": q, "speaker": speaker, "op": op, "page_size": size} %}
+{% set tl = "/recordings/" ~ segment.session_id ~ "/timeline" %}{% set tlp = "/partials/recordings/" ~ segment.session_id ~ "/timeline" %}
+{% set params = {"seg": segment_id, "view": "extended", "q": q, "speaker": speaker, "op": op, "page_size": size} %}
 {% set pub = extended_ass.published %}
 {% set head = ext_header or {} %}
 {% set ROLE = {"target_sample": "T01 サンプル", "target_candidate": "T01 候補", "unknown": "話者不明"} %}
@@ -64,14 +65,14 @@
       </tbody>
     </table>
   </div>
-  {{ ui.more("/subtitles/" ~ segment_id, "/partials/subtitles/" ~ segment_id, params, page, pages, ext_total, size, ext_rows) }}
+  {{ ui.more(tl, tlp, params, page, pages, ext_total, size, ext_rows) }}
   {% elif ext_reason == "none" %}
-  <div class="empty"><h2>公開済みの拡張ASSはありません</h2><p>「拡張ASSを作成」で対象話者のサンプルを選んで生成すると、ここで内容を確認できます。</p></div>
+  <div class="empty"><h2>公開済みの拡張ASSはありません</h2><p>「拡張ASSを作る…」で対象話者のサンプルを選んで生成すると、ここで内容を確認できます。</p></div>
   {% elif ext_reason == "unavailable" %}
   <div class="empty"><h2>拡張ASSファイルを確認できません</h2><p>管理しているファイルが見つからないか、別の内容に置き換わっています。録画詳細で状態を確認してください。</p></div>
   {% elif page > pages %}
-  <div class="empty"><h2>このページには字幕がありません</h2><p><a href="/subtitles/{{ segment_id }}?{{ qs(params, page=pages) }}">最後のページを表示</a></p></div>
+  <div class="empty"><h2>このページには字幕がありません</h2><p><a href="{{ tl }}?{{ qs(params, page=pages) }}">最後のページを表示</a></p></div>
   {% else %}
-  <div class="empty"><h2>条件に一致するイベントはありません</h2><p><a href="/subtitles/{{ segment_id }}?view=extended">条件を解除</a></p></div>
+  <div class="empty"><h2>条件に一致するイベントはありません</h2><p><a href="{{ tl }}?seg={{ segment_id }}&amp;view=extended">条件を解除</a></p></div>
   {% endif %}
 </section>

@@ -187,8 +187,8 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
         headers = {"X-CSRF-Token": service.csrf, "Origin": f"http://127.0.0.1:{settings['server']['web_port']}"}
 
         for path in [
-            "/", "/streamers", "/recordings", f"/recordings/{sid}", f"/subtitles/session/{sid}", "/search?q=テスト",
-            "/subtitles", f"/subtitles/{sid}?q=おはよう", "/system", "/system/logs", "/settings",
+            "/", "/streamers", "/recordings", f"/recordings/{sid}", f"/recordings/{sid}/timeline?seg=all", "/search?q=テスト",
+            f"/recordings/{sid}/timeline?seg={sid}&q=おはよう", "/system", "/system/logs", "/settings",
         ]:
             resp = client.get(path)
             assert resp.status_code == 200, f"{path} failed: {resp.status_code}"
@@ -224,8 +224,8 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
             "/partials/dashboard/head", "/partials/dashboard/sessions", "/partials/dashboard/history", "/partials/dashboard/attention",
             "/partials/system/resources", "/partials/live-metrics",
             "/partials/streamers", "/partials/recordings", f"/partials/recordings/{sid}",
-            f"/partials/subtitles/session/{sid}", "/partials/search?q=テスト",
-            "/partials/subtitles", f"/partials/subtitles/{sid}?q=おはよう", "/partials/system", "/partials/system/storage", "/partials/logs",
+            f"/partials/recordings/{sid}/timeline?seg=all", "/partials/search?q=テスト",
+            f"/partials/recordings/{sid}/timeline?seg={sid}&q=おはよう", f"/partials/recordings/{sid}/timeline/status?seg={sid}", "/partials/system", "/partials/system/storage", "/partials/logs",
         ]:
             presp = client.get(ppath)
             assert presp.status_code == 200, f"{ppath} failed: {presp.status_code}"
@@ -251,10 +251,14 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
             conn.execute(segments.update().where(segments.c.id == sid).values(extended_ass_state="none"))
 
         # The segment viewer finds the utterance. Comment cross-search stays on the subtitle screen.
-        assert "おはよう発話" in client.get(f"/subtitles/{sid}?q=おはよう").text
+        assert "おはよう発話" in client.get(f"/recordings/{sid}/timeline?seg={sid}&q=おはよう").text
         assert "こんにちはテスト" in client.get("/search?q=テスト").text
         assert client.get("/logs").status_code == 404
         assert client.get("/subtitles/search?q=テスト").status_code in (404, 422)
+        # 字幕画面は録画詳細のタイムラインへ統合し、旧URLは転送せずに廃止（UI§3.1）。
+        for gone in ("/subtitles", f"/subtitles/{sid}", f"/subtitles/session/{sid}", "/partials/subtitles",
+                     f"/partials/subtitles/{sid}", f"/partials/subtitles/session/{sid}"):
+            assert client.get(gone).status_code == 404, gone
         assert client.get("/comments").status_code == 404
         assert client.get("/speech").status_code == 404
         assert client.get("/speech/cues").status_code == 404

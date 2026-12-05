@@ -189,7 +189,7 @@ def test_instant_recording_vertical_path_through_http(tmp_path, local_file_serve
             assert "default-src 'self'" in page.headers["content-security-policy"] and page.headers["cache-control"] == "no-store"
             token = re.search(r'name="csrf-token" content="([^"]+)"', page.text).group(1)
             assert client.get("/static/css/app.css").headers["cache-control"].startswith("public")
-            for path in ("/streamers", "/recordings", "/subtitles", "/search", "/system", "/system/logs", "/settings"):
+            for path in ("/streamers", "/recordings", "/search", "/system", "/system/logs", "/settings"):
                 assert client.get(path).status_code == 200, path
             assert client.post("/api/v1/health").status_code == 405
             url = f"hls://http://127.0.0.1:{server.port}/index.m3u8"
@@ -232,7 +232,7 @@ def test_instant_recording_vertical_path_through_http(tmp_path, local_file_serve
             assert not list((root / "recordings").rglob("*.part")) or detail["segments"][0]["raw_retained"] is False
             history = client.get("/recordings")
             assert history.status_code == 200 and session in history.text
-            assert "ローカル試験コメント" in client.get(f"/subtitles/session/{session}").text
+            assert "ローカル試験コメント" in client.get(f"/recordings/{session}/timeline?seg=all").text
             assert client.get("/comments").status_code == 404
             assert client.get("/speech").status_code == 404
             assert client.get("/api/v1/health").json()["recording_count"] == 0
@@ -681,13 +681,13 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path):
                         temporary_path=str(rec / ".fixture.part"), started_at=stamp, duration_ms=1000,
                         volume_id=str(volume_id), file_id=str(file_id), srt_state="none", speech_state="empty", ass_state="empty",
                     ))
-                with page.expect_response(f"**/partials/subtitles/{part}**"):
-                    page.goto(f"{base}/subtitles/{part}")
+                with page.expect_response(f"**/partials/recordings/{sid}/timeline**"):
+                    page.goto(f"{base}/recordings/{sid}/timeline?seg={part}")
                 page.locator("details[data-tool='sync'] > summary").click()
                 offset = page.locator(f'[data-sync-offset="{part}"]')
                 offset.fill("2500")
                 offset.blur()
-                with page.expect_response(f"**/partials/subtitles/{part}**"):
+                with page.expect_response(f"**/partials/recordings/{sid}/timeline**"):
                     page.evaluate("""window.liveEvents.dispatchEvent(new MessageEvent("change",
                         {data: JSON.stringify({regions: ["history"]})}))""")
                 expect(offset).to_have_value("2500")

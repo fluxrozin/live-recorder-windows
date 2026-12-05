@@ -14,7 +14,7 @@
     <tr data-key="{{ row_key }}" data-copy-line="{{ copy_line }}">
       <td class="col-pick">{{ ui.copy_pick(row_key, ("音声 " if c.kind == "speech" else "コメント ") ~ (c.posted_at or c.received_at)|dt("%m/%d %H:%M:%S")) }}</td>
       <td class="num nowrap">{% if c.kind == "speech" %}{{ c.posted_at|dt("%m/%d %H:%M:%S") }}<div class="sub">音声</div>{% else %}{{ (c.posted_at or c.received_at)|dt("%m/%d %H:%M:%S") }}{% if not c.posted_at %}<div class="sub">受信時刻（投稿時刻不明）</div>{% endif %}{% endif %}</td>
-      {% set name = c|who(true) %}<td class="nowrap">{% if c.kind == "speech" %}<a href="/subtitles/{{ c.segment_id }}">{{ name }}</a>{% elif placement %}<a href="/subtitles/{{ placement.segment_id }}">{{ name }}</a>{% else %}<a href="/subtitles/session/{{ c.session_id }}">{{ name }}</a>{% endif %}<div class="sub">{{ c.platform|svc }}</div></td>
+      {% set name = c|who(true) %}<td class="nowrap">{% if c.kind == "speech" %}<a href="/recordings/{{ c.session_id }}/timeline?seg={{ c.segment_id }}&amp;kind=speech">{{ name }}</a>{% elif placement %}<a href="/recordings/{{ c.session_id }}/timeline?seg={{ placement.segment_id }}&amp;kind=comment">{{ name }}</a>{% else %}<a href="/recordings/{{ c.session_id }}/timeline?seg=all">{{ name }}</a>{% endif %}<div class="sub">{{ c.platform|svc }}</div></td>
       <td>{{ ui.author(c) }}</td>
       <td class="break-anywhere comment-body">{{ c.body }}</td>
     </tr>{% endfor %}</tbody>

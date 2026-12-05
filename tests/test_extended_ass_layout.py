@@ -101,7 +101,7 @@ def test_generate_moves_standard_to_normal_and_delete_restores(tmp_path):
 
         # 削除済みでは 409、ビューワーに削除ボタンは出ない
         assert client.delete(f"/api/v1/segments/{SEG}/extended-ass", headers=headers).status_code == 409
-        assert "data-delete-extended-ass" not in client.get(f"/subtitles/{SEG}").text
+        assert "data-delete-extended-ass" not in client.get(f"/recordings/{SESSION}/timeline?seg={SEG}").text
     finally:
         engine.dispose()
 
@@ -116,7 +116,7 @@ def test_viewer_shows_delete_button_and_rejects_while_busy(tmp_path):
         assert normal.is_file() and Path(_row(engine).ass_path) == normal
 
         client = TestClient(service.app, base_url="http://127.0.0.1:18322")
-        page = client.get(f"/subtitles/{SEG}").text
+        page = client.get(f"/recordings/{SESSION}/timeline?seg={SEG}").text
         assert "data-delete-extended-ass" in page and "ext-ass-delete-dialog" in page
 
         # 待機中・生成中は削除しない
@@ -125,7 +125,7 @@ def test_viewer_shows_delete_button_and_rejects_while_busy(tmp_path):
         headers = {"X-CSRF-Token": service.csrf}
         busy = client.delete(f"/api/v1/segments/{SEG}/extended-ass", headers=headers)
         assert busy.status_code == 409 and main.is_file()
-        status = client.get(f"/partials/subtitles/{SEG}/status?part=ext").text
+        status = client.get(f"/partials/recordings/{SESSION}/timeline/status?seg={SEG}&part=ext").text
         assert "data-delete-extended-ass" in status and "disabled" in status
 
         # 外部で差し替わった拡張ASSは削除せず、標準ASSも動かさない

@@ -10,3 +10,16 @@
   </div>
 </div>
 {% endblock %}
+{% block dialogs %}
+<dialog id="speech-retry-dialog" aria-labelledby="speech-retry-title">
+  <form class="dialog-body" id="speech-retry-form" method="dialog">
+    <h2 id="speech-retry-title">失敗した音声字幕を再試行しますか？</h2>
+    <p>対象は全セッションの失敗した音声字幕です。環境回復待ちで保留中の区間は対象外です。</p>
+    <div class="field-error" id="speech-retry-error" role="alert"></div>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-close data-default-focus>キャンセル</button>
+      <button type="submit" class="btn btn-primary" id="speech-retry-submit">再試行を受け付ける</button>
+    </div>
+  </form>
+</dialog>
+{% endblock %}

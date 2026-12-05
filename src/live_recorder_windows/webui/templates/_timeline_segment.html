@@ -1,0 +1,134 @@
+{% import "_ui.html" as ui %}
+{# タイムライン：区間1つの時系列（統合＝コメント＋発話、または拡張ASS）。
+   ツール（コメントの時刻補正・拡張ASSのサンプル選択）はツールバー直下の折りたたみ。 #}
+{% set seg_q = {"seg": segment_id} %}
+{% set extended = view == "extended" %}
+{% set pub = extended_ass.published %}
+<div class="stack viewer{{ ' is-extended' if extended }}" data-viewer="{{ segment_id }}" data-session="{{ segment.session_id }}">
+  <div data-region="subtitle-status" data-src="{{ tlp }}/status?seg={{ segment_id }}" data-on="speech history comments">{% include "_subtitle_viewer_status.html" %}</div>
+
+  <form class="toolbar filters viewer-filter" method="get" action="{{ tl }}" aria-label="タイムラインの絞り込み" data-live-filter>
+    <input type="hidden" name="seg" value="{{ segment_id }}">
+    <nav class="seg" aria-label="表示する種別">
+      <a href="{{ tl }}?{{ qs(seg_q) }}"{% if not extended and kind == 'all' %} aria-current="page"{% endif %}>すべて</a>
+      <a href="{{ tl }}?{{ qs(seg_q, kind='comment') }}"{% if not extended and kind == 'comment' %} aria-current="page"{% endif %}>コメント</a>
+      <a href="{{ tl }}?{{ qs(seg_q, kind='speech') }}"{% if not extended and kind == 'speech' %} aria-current="page"{% endif %}>発話</a>
+      {% if pub.exists %}<a href="{{ tl }}?{{ qs(seg_q, view='extended') }}"{% if extended %} aria-current="page"{% endif %}>拡張ASS</a>{% else %}<span class="seg-off" aria-disabled="true" title="公開済みの拡張ASSはありません">拡張ASS</span>{% endif %}
+    </nav>
+    {% if extended %}
+    <input type="hidden" name="view" value="extended">
+    <select class="select select-sm" id="cue-speaker" name="speaker" aria-label="話者">
+      <option value="all"{{ ' selected' if speaker == 'all' }}>すべての話者</option>
+      <option value="target"{{ ' selected' if speaker == 'target' }}>対象話者（T01）</option>
+      <option value="other"{{ ' selected' if speaker == 'other' }}>その他の話者</option>
+      <option value="unknown"{{ ' selected' if speaker == 'unknown' }}>話者不明</option>
+      <option value="comment"{{ ' selected' if speaker == 'comment' }}>コメント</option>
+    </select>
+    <select class="select select-sm" id="cue-op" name="op" aria-label="処理">
+      <option value="all"{{ ' selected' if op == 'all' }}>すべての処理</option>
+      <option value="edited"{{ ' selected' if op == 'edited' }}>分割・補完・新規のみ</option>
+      <option value="uncertain"{{ ' selected' if op == 'uncertain' }}>不確実・競合あり</option>
+    </select>
+    {% else %}
+    {% if kind != 'all' %}<input type="hidden" name="kind" value="{{ kind }}">{% endif %}
+    {% endif %}
+    <div class="search toolbar-search">{{ ui.icon("search") }}<input class="input" id="cue-q" name="q" type="search" value="{{ q }}" placeholder="本文で検索" aria-label="本文で検索"></div>
+    <input type="hidden" name="page_size" value="{{ size }}">
+    {% if previewing_offset %}<input type="hidden" name="sync_offset_ms" value="{{ preview_offset }}">{% endif %}
+    {% if previewing_shifts %}<input type="hidden" name="use_timeline_shifts" value="{{ '1' if preview_use_shifts else '0' }}">{% endif %}
+    <span class="spacer"></span>
+    {% if q or speaker != 'all' or op != 'all' %}<a class="btn btn-sm ghost" href="{{ tl }}?{{ qs(seg_q, view='extended' if extended else '', kind=kind if kind != 'all' else '') }}">条件を解除</a>{% endif %}
+    <noscript><button type="submit" class="btn btn-sm">絞り込む</button></noscript>
+  </form>
+
+  <div class="viewer-tools">
+    <details class="tool" data-tool="sync"{{ ' open' if previewing }}>
+      <summary class="btn btn-sm"><span class="tool-name" id="sync-title">コメントの時刻 ±</span><span class="tool-val">保存済み <span class="num" data-sync-saved-label>{{ saved_offset|num }}</span> ms</span>{% if previewing %}<span class="pill accent">未保存</span>{% endif %}</summary>
+      <div class="tool-body card">
+        <div data-region="subtitle-sync-basis" data-src="{{ tlp }}/status?seg={{ segment_id }}&part=sync" data-on="speech history comments">{% include "_subtitle_sync_basis.html" %}</div>
+        {% if extended %}
+        <p class="sub">拡張ASSは生成時の補正で固定されたファイルを表示しているため、補正のプレビューと保存は <a href="{{ tl }}?{{ qs(seg_q) }}">「すべて」の表示</a> で行います。</p>
+        {% else %}
+        <form class="sync-form" id="sync-form-{{ segment_id }}" aria-label="コメント同期補正">
+          <div class="sync-row">
+            <div class="field"><label for="sync-{{ segment_id }}">補正（ms）</label>
+              <input class="input input-num" id="sync-{{ segment_id }}" type="number" inputmode="numeric" step="1" min="-600000" max="600000" value="{{ preview_offset }}" data-base="{{ saved_offset }}" data-sync-offset="{{ segment_id }}" aria-describedby="sync-help-{{ segment_id }}">
+            </div>
+            <div class="actions">
+              <button type="button" class="btn btn-sm" data-offset-step="-100">−100</button>
+              <button type="button" class="btn btn-sm" data-offset-step="-10">−10</button>
+              <button type="button" class="btn btn-sm" data-offset-step="10">+10</button>
+              <button type="button" class="btn btn-sm" data-offset-step="100">+100</button>
+              <button type="button" class="btn btn-sm" data-offset-reset>リセット</button>
+            </div>
+            <div class="actions">
+              <button type="button" class="btn btn-sm" data-preview-offset="{{ segment_id }}">プレビューに反映</button>
+              <button type="button" class="btn btn-sm btn-primary" data-regen-comment="{{ segment_id }}"{{ ' disabled' if not can_save }}>保存して再生成</button>
+            </div>
+          </div>
+          {% if timeline_shifts %}
+          <div class="sync-row">
+            <label class="toggle">
+              <input type="checkbox" id="sync-shifts-{{ segment_id }}" data-use-timeline-shifts="{{ segment_id }}" data-base-shifts="{{ '1' if saved_use_shifts else '0' }}"{{ ' checked' if preview_use_shifts }}>
+              <span class="track" aria-hidden="true"></span>
+              <span>途中欠落の区分補正を適用する（{{ timeline_shifts|length }} 件のPTS不連続）</span>
+            </label>
+          </div>
+          {% endif %}
+          <p class="sub" id="sync-help-{{ segment_id }}">正の値でコメントを遅らせ、負の値で早めます。音声の時刻は変わりません。プレビューはファイルを変更しません。</p>
+          <div class="field-error" data-action-notice="sync:{{ segment_id }}" role="status" hidden></div>
+        </form>
+        {% endif %}
+      </div>
+    </details>
+
+    <details class="tool sample-panel" id="extended-ass-panel" data-tool="extended-ass" data-sample-panel="{{ segment_id }}">
+      <summary class="btn btn-sm"><span class="tool-name" id="extended-ass-title">拡張ASSを作る…</span><span class="tool-val" data-sample-count>選択 0 件（推奨 3〜5 件 · 合計 10〜30 秒）</span></summary>
+      <div class="tool-body card">
+        <div data-region="subtitle-ext-status" data-src="{{ tlp }}/status?seg={{ segment_id }}&part=ext" data-on="speech history comments">{% include "_subtitle_ext_status.html" %}</div>
+        {% if extended %}
+        <p class="sub">サンプルは <a href="{{ tl }}?{{ qs(seg_q) }}">「すべて」の表示</a> の発話行から選びます。選択中のサンプルはここで確認・生成できます。</p>
+        {% else %}
+        <p class="sub">下の時系列で ▶ 試聴し、対象人物の声が単独で明瞭に聞こえる発話を「サンプルに追加」で複数選んでください（試聴の前後余白はサンプル範囲に含まれません。30秒超の発話は対象外）。</p>
+        {% endif %}
+        <div class="sample-empty sub" data-sample-empty>まだサンプルが選択されていません。</div>
+        <ul class="sample-list" data-sample-list hidden aria-label="現在の編集中サンプル一覧"></ul>
+        <div class="sample-warnings" data-sample-warnings role="status" aria-live="polite" hidden></div>
+        <div class="sample-overwrite" data-sample-overwrite-wrap{{ '' if extended_ass.protected_existing_complete else ' hidden' }}>
+          <label class="toggle">
+            <input type="checkbox" id="allow-partial-{{ segment_id }}" data-allow-partial-overwrite="{{ segment_id }}">
+            <span class="track" aria-hidden="true"></span>
+            <span>理由を確認したうえで、既存の完全版を部分結果で上書きして再生成する</span>
+          </label>
+        </div>
+        <div class="actions sample-actions">
+          <button type="button" class="btn btn-sm btn-primary" data-generate-extended-ass="{{ segment_id }}" disabled>拡張ASSを生成</button>
+          <button type="button" class="btn btn-sm" data-sample-clear="{{ segment_id }}" disabled>選択をすべて解除</button>
+          <span class="sub" data-sample-blocked-reason{% if extended_ass.can_generate %} hidden{% endif %}>{{ extended_ass.cannot_generate_reason or '' }}</span>
+        </div>
+        <div class="field-error" data-action-notice="extended-ass:{{ segment_id }}" role="status" hidden></div>
+      </div>
+    </details>
+  </div>
+
+  <dialog id="ext-ass-delete-dialog" aria-labelledby="ext-ass-del-title" data-segment="{{ segment_id }}">
+    <form class="dialog-body" id="ext-ass-delete-form" method="dialog">
+      <h2 id="ext-ass-del-title">拡張ASSを削除</h2>
+      <p>公開済みの拡張ASSファイルを削除します。元に戻せません。</p>
+      <p class="sub">標準ASS（<code>_normal.ass</code>）は動画と同じ名前の <code>.ass</code> に戻ります。録画・音声SRT・コメントSRTは変更しません。もう一度使うには、サンプルを選んで再生成してください。</p>
+      <p class="field-error" data-ext-ass-delete-message role="status"></p>
+      <div class="dialog-foot">
+        <button type="button" class="btn" data-close data-default-focus>キャンセル</button>
+        <button type="submit" class="btn btn-danger-solid">削除する</button>
+      </div>
+    </form>
+  </dialog>
+
+  {% if extended %}
+  <div data-region="subtitle-cues" data-src="{{ tlp }}?{{ qs(seg_q, view='extended', q=q, speaker=speaker, op=op, page=page, page_size=size) }}" data-on="speech history comments">{% include "_subtitle_ext_events.html" %}</div>
+  {% else %}
+  <div data-region="subtitle-cues" data-src="{{ tlp }}?{{ qs(seg_q, q=q, kind=kind, page=page, page_size=size, sync_offset_ms=preview_offset if previewing_offset else '', use_timeline_shifts=('1' if preview_use_shifts else '0') if previewing_shifts else '') }}" data-on="speech history comments">{% include "_subtitle_cues.html" %}</div>
+  {% endif %}
+  <audio data-speech-player preload="none" hidden></audio>
+  <div class="sr-only" data-speech-live role="status" aria-live="polite"></div>
+</div>

@@ -32,7 +32,7 @@
           <td>{% if wt %}<div class="sub muted" title="取得プロセスが動いていた時刻の範囲（壁時計）">取得 {{ wt.started_at|dt("%H:%M:%S") }}–{{ wt.ended_at|dt("%H:%M:%S") }}</div>
             {% if wt.notice %}<div class="sub sub-warn">再生時間が壁時計より{{ wt.gap_ms|elapsed }}短い</div>{% endif %}
             {% if wt.shifts %}<div class="sub muted">途中欠落 {{ wt.shifts }} か所</div>{% endif %}{% else %}<span class="faint">—</span>{% endif %}</td>
-          <td class="w-act">{% if p.state == "valid" %}<a class="btn btn-sm ghost" href="/subtitles/{{ p.id }}">タイムライン</a>{% endif %}</td>
+          <td class="w-act">{% if p.state == "valid" %}<a class="btn btn-sm ghost" href="/recordings/{{ s.id }}/timeline?seg={{ p.id }}">タイムライン</a>{% endif %}</td>
         </tr>
         <tr>
           <th scope="row">コメントSRT</th>
@@ -46,21 +46,21 @@
           <td>{% if archive_pending %}<span class="st warn">確認保留</span>{% else %}{{ state(sub_cell(p.speech_state, "speech_list")) }}{% endif %}{% if p.speech_state == "running" and p.speech_updated_at %} <span class="sub muted">経過 <span data-elapsed-from="{{ p.speech_updated_at }}">—</span></span>{% endif %}</td>
           <td class="r"><span class="faint">—</span></td>
           <td>{% if p.speech_duration_ms and p.speech_state in ("completed", "empty", "failed") %}<div class="sub nowrap" title="モデルの読み込みから認識・公開までの時間">処理 {{ p.speech_duration_ms|elapsed }}</div>{% if p.speech_model %}<div class="sub muted nowrap">{{ p.speech_model }}{% if p.speech_device %} / {{ "GPU" if p.speech_device == "cuda" else "CPU" }}{% endif %}</div>{% endif %}{% endif %}{% if p.speech_error %}<div class="sub">{{ p.speech_error }}</div>{% endif %}{% if not (p.speech_duration_ms or p.speech_error) %}<span class="faint">—</span>{% endif %}</td>
-          <td class="w-act"></td>
+          <td class="w-act">{% if p.state == "valid" and not archive_pending %}<button type="button" class="btn btn-sm ghost" data-regen-speech="{{ p.id }}" aria-label="音声SRT再生成（区間{{ p.segment_no }}）"{{ ' disabled' if not s.ended_at or p.speech_state in ('pending', 'running') }}>再生成</button>{% endif %}</td>
         </tr>
         <tr>
           <th scope="row">統合ASS</th>
           <td>{% if archive_pending %}<span class="st warn">確認保留</span>{% else %}{{ state(sub_cell(p.ass_state, "ass_list")) }}{% endif %}</td>
           <td class="r">{% if p.ass_omitted_comments %}<span class="sub muted">省略 {{ p.ass_omitted_comments }} 件</span>{% else %}<span class="faint">—</span>{% endif %}</td>
-          <td>{% if p.ass_error %}<div class="sub">{{ p.ass_error }}</div>{% else %}<span class="faint">—</span>{% endif %}</td>
-          <td class="w-act"></td>
+          <td>{% if p.ass_error %}<div class="sub">{{ p.ass_error }}</div>{% else %}<span class="faint">—</span>{% endif %}{% if p.ass_needs_regen %}<div class="sub muted">再生成推奨</div>{% endif %}</td>
+          <td class="w-act">{% if p.state == "valid" and not archive_pending %}<button type="button" class="btn btn-sm ghost" data-regen-ass="{{ p.id }}" aria-label="統合ASS再生成（区間{{ p.segment_no }}）"{{ ' disabled' if not s.ended_at or p.ass_state in ('pending', 'running') or p.srt_state in ('pending', 'running') or p.speech_state in ('pending', 'running') }}>再生成</button>{% endif %}</td>
         </tr>
         <tr>
           <th scope="row"><div class="cell2"><span>拡張ASS</span>{% if p.extended_ass_path %}<span class="sub muted break-anywhere">{{ p.extended_ass_path|fname }}</span>{% endif %}</div></th>
           <td>{% if archive_pending %}<span class="st warn">確認保留</span>{% else %}{{ state(sub_cell(p.extended_ass_state, "ext_list")) }}{% endif %}{% if p.extended_ass_state == "running" and p.extended_ass_updated_at %} <span class="sub muted">経過 <span data-elapsed-from="{{ p.extended_ass_updated_at }}">—</span></span>{% endif %}{% if p.extended_ass_path and p.extended_ass_needs_regen %} <span class="pill warn">再生成必要</span>{% endif %}</td>
           <td class="r"><span class="faint">—</span></td>
           <td>{% if p.extended_ass_duration_ms and p.extended_ass_state in ("completed", "partial", "failed") %}<div class="sub nowrap" title="音声の抽出から話者推定・公開までの時間">処理 {{ p.extended_ass_duration_ms|elapsed }}</div>{% endif %}{% if p.extended_ass_error %}<div class="sub">{{ p.extended_ass_error }}</div>{% endif %}{% if not (p.extended_ass_duration_ms or p.extended_ass_error) %}<span class="faint">—</span>{% endif %}</td>
-          <td class="w-act">{% if p.state == "valid" and p.extended_ass_path %}<a class="btn btn-sm ghost" href="/subtitles/{{ p.id }}?view=extended">開く</a>{% endif %}</td>
+          <td class="w-act">{% if p.state == "valid" and p.extended_ass_path %}<a class="btn btn-sm ghost" href="/recordings/{{ s.id }}/timeline?seg={{ p.id }}&amp;view=extended">開く</a>{% endif %}</td>
         </tr>
       </tbody>
       {% endfor %}

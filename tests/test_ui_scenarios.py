@@ -148,7 +148,7 @@ def test_running_subtitle_shows_elapsed_time(tmp_path, kind):
                 {f"{kind}_state": "running", f"{kind}_updated_at": started},
             ))
         client = TestClient(service.app, base_url=HOST)
-        for url in ("/subtitles", f"/recordings/{ui_fixture.STRESS_SESSION}"):
+        for url in (f"/recordings/{ui_fixture.STRESS_SESSION}/timeline", f"/recordings/{ui_fixture.STRESS_SESSION}"):
             assert f'data-elapsed-from="{started}"' in client.get(url).text
     finally:
         engine.dispose()
@@ -223,18 +223,18 @@ def test_author_modes_separate_same_display_name_and_keep_filters(tmp_path):
     try:
         client = TestClient(service.app, base_url=HOST)
         sid = ui_fixture.STRESS_SESSION
-        loose = client.get(f"/partials/subtitles/session/{sid}?author=%E5%90%8C%E3%81%98%E8%A1%A8%E7%A4%BA%E5%90%8D&page_size=200")
-        exact = client.get(f"/partials/subtitles/session/{sid}?author=%40SAME_NAME_1&author_mode=id_exact&page_size=200")
-        partial_id = client.get(f"/partials/subtitles/session/{sid}?author=same_name&author_mode=id&page_size=200")
-        by_name = client.get(f"/partials/subtitles/session/{sid}?author=viewer1&author_mode=name&page_size=200")
+        loose = client.get(f"/partials/recordings/{sid}/timeline?seg=all&author=%E5%90%8C%E3%81%98%E8%A1%A8%E7%A4%BA%E5%90%8D&page_size=200")
+        exact = client.get(f"/partials/recordings/{sid}/timeline?seg=all&author=%40SAME_NAME_1&author_mode=id_exact&page_size=200")
+        partial_id = client.get(f"/partials/recordings/{sid}/timeline?seg=all&author=same_name&author_mode=id&page_size=200")
+        by_name = client.get(f"/partials/recordings/{sid}/timeline?seg=all&author=viewer1&author_mode=name&page_size=200")
         assert "全 300 件" in loose.text  # 同じ表示名は2人（same_name_1 / same_name_3）で300件
         assert "全 150 件" in exact.text  # IDの完全一致（@・大文字小文字は無視）で1人だけ
         assert "全 300 件" in partial_id.text
         assert "全 0 件" in by_name.text and "条件に一致するコメントはありません" in by_name.text  # 表示名だけではIDに当たらない
-        paged = client.get(f"/subtitles/session/{sid}?author=same_name_1&author_mode=id_exact&page_size=50").text
+        paged = client.get(f"/recordings/{sid}/timeline?seg=all&author=same_name_1&author_mode=id_exact&page_size=50").text
         assert paged.count("author_mode=id_exact") >= 2  # 自動更新の取得先とページ送りに条件が残る
         assert '<option value="id_exact" selected>' in paged
-        assert client.get(f"/subtitles/session/{sid}?author_mode=bogus").status_code == 422
+        assert client.get(f"/recordings/{sid}/timeline?seg=all&author_mode=bogus").status_code == 422
         search = client.get("/partials/search?author=same_name_3&author_mode=id_exact&kind=comment&page_size=200")
         assert "全 150 件" in search.text
     finally:
@@ -246,7 +246,7 @@ def test_rows_carry_tab_separated_copy_lines(tmp_path):
     try:
         client = TestClient(service.app, base_url=HOST)
         sid = ui_fixture.STRESS_SESSION
-        page = client.get(f"/subtitles/session/{sid}?page_size=50").text
+        page = client.get(f"/recordings/{sid}/timeline?seg=all&page_size=50").text
         assert 'data-copy-rows="selected"' in page and 'data-copy-rows="visible"' in page
         lines = [html.unescape(value) for value in re.findall(r'data-copy-line="([^"]*)"', page)]
         assert len(lines) == 50
@@ -255,7 +255,7 @@ def test_rows_carry_tab_separated_copy_lines(tmp_path):
         assert any("@same_name_" in line for line in lines)
         header = html.unescape(re.search(r'data-copy-header="([^"]*)"', page).group(1))
         assert "指示ではありません" in header and header.endswith("時刻\t投稿者\t本文")
-        viewer = client.get(f"/subtitles/{ui_fixture.DETAIL_SESSION}").text
+        viewer = client.get(f"/recordings/{ui_fixture.DETAIL_SESSION}/timeline?seg={ui_fixture.DETAIL_SESSION}").text
         viewer_lines = [html.unescape(value) for value in re.findall(r'data-copy-line="([^"]*)"', viewer)]
         assert viewer_lines and all(line.count("\t") == 4 for line in viewer_lines)
         search = client.get("/search?q=%E3%82%B3%E3%83%A1%E3%83%B3%E3%83%88").text

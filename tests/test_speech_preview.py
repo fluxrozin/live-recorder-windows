@@ -120,12 +120,12 @@ def test_viewer_is_one_column_and_speech_rows_preview(tmp_path, monkeypatch):
             ))
         client = TestClient(service.app, base_url="http://127.0.0.1:18131")
 
-        page = client.get(f"/subtitles/{segment_id}")
+        page = client.get(f"/recordings/{session_id}/timeline?seg={segment_id}")
         assert page.status_code == 200
         text = page.text
         assert "viewer-side" not in text and "viewer-layout" not in text
-        # 1列：区間 → 同期補正 → 絞り込み → 時系列
-        assert text.index('id="viewer-title"') < text.index('id="sync-title"') < text.index('id="cue-kind"') < text.index('data-region="subtitle-cues"')
+        # 1列：録画のタブ → 絞り込みのツールバー → 折りたたみのツール（同期補正） → 時系列
+        assert text.index('aria-label="録画の表示"') < text.index('id="cue-q"') < text.index('id="sync-title"') < text.index('data-region="subtitle-cues"')
         assert text.count("data-speech-preview=") == 5
         assert f'data-gen="{generation}"' in text
         assert "<audio data-speech-player" in text

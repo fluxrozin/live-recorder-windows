@@ -259,7 +259,7 @@ def test_r05_r06_r07_r08_r09_web_contracts_retention_restore_and_tz_dates(tmp_pa
 
         # R-08: インライン style は、目安位置とアバター色の2種類だけ。
         allowed_style = re.compile(r"^--mark: \d{1,3}%$|^background: #[0-9a-fA-F]{6}; color: #fff;$")
-        for path in ("/", "/streamers", "/recordings", "/subtitles", "/search", "/system", "/system/logs", "/settings"):
+        for path in ("/", "/streamers", "/recordings", "/search", "/system", "/system/logs", "/settings"):
             res = client.get(path)
             assert res.status_code == 200, path
             styles = re.findall(r'\sstyle="([^"]*)"', res.text)

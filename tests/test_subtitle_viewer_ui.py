@@ -22,6 +22,9 @@ from test_extended_ass_stage2 import SAMPLE_SRT, _make_service, _seed_segment
 
 ASS_SETTINGS = {"speech_font_size": 48, "comment_font_size": 36, "outline_width": 2, "shadow_width": 0, "font_name": "Noto Sans JP"}
 
+TL = "/recordings/" + "a" * 32 + "/timeline"
+TLP = "/partials/recordings/" + "a" * 32 + "/timeline"
+
 
 def _meta(**overrides) -> ExtendedAssMeta:
     values = dict(
@@ -117,9 +120,9 @@ def test_viewer_extended_view_reads_owned_file_and_filters(tmp_path):
         seg = "b" * 32
 
         # 公開版が無い間は拡張ASSへの切替を無効にし、直接開いても理由を示す
-        html = client.get(f"/subtitles/{seg}").text
-        assert '<span aria-disabled="true" title="公開済みの拡張ASSはありません">拡張ASS</span>' in html
-        assert "公開済みの拡張ASSはありません" in client.get(f"/subtitles/{seg}?view=extended").text
+        html = client.get(f"{TL}?seg={seg}").text
+        assert '<span class="seg-off" aria-disabled="true" title="公開済みの拡張ASSはありません">拡張ASS</span>' in html
+        assert "公開済みの拡張ASSはありません" in client.get(f"{TL}?seg={seg}&view=extended").text
 
         with engine.begin() as conn:
             comment_id = int(conn.execute(comments.insert().values(
@@ -127,10 +130,10 @@ def test_viewer_extended_view_reads_owned_file_and_filters(tmp_path):
                 received_at=datetime(2026, 12, 4, 0, 0, 5, tzinfo=UTC).isoformat(),
             )).inserted_primary_key[0])
         _publish_extended(engine, recording, _render(comment_id))
-        html = client.get(f"/subtitles/{seg}").text
-        assert f'href="/subtitles/{seg}?view=extended"' in html
+        html = client.get(f"{TL}?seg={seg}").text
+        assert f'href="{TL}?seg={seg}&amp;view=extended"' in html
 
-        ext = client.get(f"/subtitles/{seg}?view=extended").text
+        ext = client.get(f"{TL}?seg={seg}&view=extended").text
         assert "時系列（拡張ASS）" in ext
         assert "T01 候補" in ext and "S02 候補" in ext and "T01 サンプル" in ext and "話者不明" in ext
         assert "元の標準cue#1：前半です後半です" in ext
@@ -140,19 +143,21 @@ def test_viewer_extended_view_reads_owned_file_and_filters(tmp_path):
         # 拡張ASS表示中は補正の入力欄を出さない（ファイル固定値のため）
         assert "data-sync-offset" not in ext and 'id="cue-speaker"' in ext
 
-        target = client.get(f"/partials/subtitles/{seg}?view=extended&speaker=target").text
+        target = client.get(f"{TLP}?seg={seg}&view=extended&speaker=target").text
         assert "T01 候補" in target and "S02 候補" not in target and "話者不明" not in target
-        edited = client.get(f"/partials/subtitles/{seg}?view=extended&op=edited").text
+        edited = client.get(f"{TLP}?seg={seg}&view=extended&op=edited").text
         assert "サンプル発話" not in edited and "うん" in edited
 
         # 所有世代が一致しない（置換された）ファイルは解析しない
         (recording / "b_extended.ass").unlink()
         (recording / "b_extended.ass").write_bytes(_render(comment_id))
-        stale = client.get(f"/subtitles/{seg}?view=extended").text
+        stale = client.get(f"{TL}?seg={seg}&view=extended").text
         assert "拡張ASSファイルを確認できません" in stale and "前半です" not in stale
 
-        assert client.get(f"/subtitles/{seg}?view=bogus").status_code == 422
-        assert client.get(f"/partials/subtitles/{seg}?view=extended&speaker=x").status_code == 422
+        assert client.get(f"{TL}?seg={seg}&view=bogus").status_code == 422
+        assert client.get(f"{TL}?seg={'z' * 32}").status_code == 404  # 別の録画の区間・存在しない区間
+        assert client.get(f"/subtitles/{seg}").status_code == 404  # 旧URLは転送せずに廃止
+        assert client.get(f"{TLP}?seg={seg}&view=extended&speaker=x").status_code == 422
     finally:
         engine.dispose()
 
@@ -167,7 +172,7 @@ def test_extended_event_preview_plays_only_published_event_ranges(tmp_path, monk
         gen = f"{vol}-{fid}"
         client = TestClient(service.app, base_url="http://127.0.0.1:18264")
 
-        html = client.get(f"/subtitles/{seg}?view=extended").text
+        html = client.get(f"{TL}?seg={seg}&view=extended").text
         # 発話行（新規補完を含む）だけに試聴ボタン。コメント行には置かない
         assert html.count("data-ext-event=") == 4
         assert f'data-ext-event="E0004" data-gen="{gen}"' in html
@@ -224,45 +229,46 @@ def test_viewer_layout_tools_and_sibling_navigation(tmp_path):
                        speech_volume_id=None, speech_file_id=None)
             conn.execute(segments.insert().values(**row))
         client = TestClient(service.app, base_url="http://127.0.0.1:18262")
-        html = client.get(f"/subtitles/{'b' * 32}").text
-        # 一覧との並列切替は置かず、一覧へ戻る導線と同じセッションの前後区間を示す
-        assert "統合ビューワー" not in html and "data-subtitles-back" in html
-        assert f'href="/subtitles/{"c" * 32}" rel="next"' in html
-        assert "区間1 / 2" in html
+        html = client.get(TL).text  # 区間を指定しなければ最初の区間
+        # 録画詳細のタブの中で、同じ録画の区間を切り替える（全体のコメントも選べる）
+        assert 'aria-current="page">タイムライン' in html
+        assert f'href="{TL}?seg={"c" * 32}">区間2</a>' in html
+        assert f'href="{TL}?seg={"b" * 32}" aria-current="page">区間1</a>' in html
+        assert f'href="{TL}?seg=all">全体のコメント</a>' in html
         # 補正と拡張ASS作成は折りたたみ（既定は閉じる）
-        assert '<details class="panel tool" data-tool="sync">' in html
+        assert '<details class="tool" data-tool="sync">' in html
         assert 'data-tool="extended-ass" data-sample-panel=' in html
         for part, marker in (("", "status-chips"), ("sync", "sync-basis"), ("ext", "ext-ass-status-box")):
-            response = client.get(f"/partials/subtitles/{'b' * 32}/status?part={part}")
+            response = client.get(f"{TLP}/status?seg={'b' * 32}&part={part}")
             assert response.status_code == 200 and marker in response.text
-        assert client.get(f"/partials/subtitles/{'b' * 32}/status?part=x").status_code == 422
-        second = client.get(f"/subtitles/{'c' * 32}").text
-        assert f'href="/subtitles/{"b" * 32}" rel="prev"' in second
+        assert client.get(f"{TLP}/status?seg={'b' * 32}&part=x").status_code == 422
+        assert client.get(f"{TLP}/status?seg=all").status_code == 404
+        second = client.get(f"{TL}?seg={'c' * 32}").text
+        assert f'href="{TL}?seg={"c" * 32}" aria-current="page">区間2</a>' in second
     finally:
         engine.dispose()
 
 
-def test_list_has_open_action_need_filter_and_folded_sections(tmp_path):
+def test_recordings_need_filter_regen_actions_and_timeline_links(tmp_path):
+    """旧字幕一覧の役割：要対応・処理中の絞り込みは録画一覧、区間ごとの再生成は録画詳細のファイル表。"""
     service, engine, recording = _make_service(tmp_path, 18263)
     try:
         _seed_segment(engine, recording, srt_text=SAMPLE_SRT)
         client = TestClient(service.app, base_url="http://127.0.0.1:18263")
-        html = client.get("/subtitles").text
-        assert "統合ビューワー" not in html
-        assert f'href="/subtitles/{"b" * 32}" aria-label="ビューワーで開く' in html
-        assert 'data-view-id="regen-' in html and "data-regen-speech" in html and "data-regen-ass" in html
-        assert 'data-view-id="subtitles-bare"' in html and "区間のないセッション" in html
-        assert '<details class="filter-more" data-view-id="subtitles-filter-more">' in html
-        assert '<details class="filter-more" data-view-id="subtitles-filter-more" open>' in client.get("/subtitles?srt=valid").text
+        row = f'data-session="{"a" * 32}"'
+        detail = client.get(f"/recordings/{'a' * 32}").text
+        assert f'data-regen-speech="{"b" * 32}"' in detail and f'data-regen-ass="{"b" * 32}"' in detail
+        assert f'href="{TL}?seg={"b" * 32}">タイムライン</a>' in detail
+        assert client.get("/subtitles").status_code == 404
 
-        assert "ビューワーで開く" not in client.get("/subtitles?need=attention").text
+        assert row not in client.get("/recordings?need=attention").text
         with engine.begin() as conn:
             conn.execute(segments.update().where(segments.c.id == "b" * 32).values(ass_state="failed"))
-        assert "ビューワーで開く" in client.get("/subtitles?need=attention").text
-        assert "ビューワーで開く" not in client.get("/subtitles?need=active").text
+        assert row in client.get("/recordings?need=attention").text
+        assert row not in client.get("/recordings?need=active").text
         with engine.begin() as conn:
             conn.execute(segments.update().where(segments.c.id == "b" * 32).values(ass_state="completed", speech_state="running"))
-        assert "ビューワーで開く" in client.get("/subtitles?need=active").text
-        assert client.get("/subtitles?need=bogus").status_code == 422
+        assert row in client.get("/recordings?need=active").text
+        assert client.get("/recordings?need=bogus").status_code == 422
     finally:
         engine.dispose()

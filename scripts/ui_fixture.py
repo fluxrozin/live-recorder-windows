@@ -175,14 +175,14 @@ def seed(engine, rec: Path, scenario: str) -> None:
 
 
 def scenario_pages(scenario: str) -> list[str]:
-    pages = ["/", "/streamers", "/recordings", "/subtitles", "/search", "/system", "/system/logs", "/settings"]
+    pages = ["/", "/streamers", "/recordings", "/search", "/system", "/system/logs", "/settings"]
     if scenario != "empty":
         sid = DETAIL_SESSION
-        pages += ["/streamers/1", f"/recordings/{sid}", f"/subtitles/{sid}", f"/subtitles/session/{sid}", "/search?q=%E3%81%93"]
+        pages += ["/streamers/1", f"/recordings/{sid}", f"/recordings/{sid}/timeline", f"/recordings/{sid}/timeline?seg=all", "/search?q=%E3%81%93"]
     if scenario == "stress":
         sid = STRESS_SESSION
-        pages += [f"/recordings/{sid}", f"/subtitles/{sid}", f"/subtitles/session/{sid}?author=same_name_1&author_mode=id_exact"]
-        pages += [f"/recordings/{MULTI_SESSION}", "/recordings?need=attention", "/recordings?need=active", "/recordings?q=zzz"]
+        pages += [f"/recordings/{sid}", f"/recordings/{sid}/timeline", f"/recordings/{sid}/timeline?seg=all&author=same_name_1&author_mode=id_exact"]
+        pages += [f"/recordings/{MULTI_SESSION}", f"/recordings/{MULTI_SESSION}/timeline?seg=02" + "b" * 30, "/recordings?need=attention", "/recordings?need=active", "/recordings?q=zzz"]
     return pages
 
 

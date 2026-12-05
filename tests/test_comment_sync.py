@@ -194,7 +194,8 @@ def test_offset_persists_only_after_publish_and_detail_shows_editor(tmp_path, mo
         page = client.get(f"/partials/recordings/{session_id}")
         assert page.status_code == 200
         assert "data-sync-offset=" not in page.text
-        assert f'href="/subtitles/{first_id}"' in page.text
+        assert f'href="/recordings/{session_id}/timeline?seg={first_id}"' in page.text
+        assert "s001.mp4" in page.text
         assert "範囲外 1 件" in page.text
         assert 'colspan="5">区間1</th>' in page.text
         assert 'colspan="5">区間2</th>' in page.text
@@ -202,34 +203,28 @@ def test_offset_persists_only_after_publish_and_detail_shows_editor(tmp_path, mo
         assert "書込み開始基準" not in page.text
         assert "受信時刻" not in page.text
         assert "媒体は書込期間より" not in page.text
-        listing = client.get("/subtitles")
-        assert listing.status_code == 200 and "demo" in listing.text and "収集中（区間未確定）" in listing.text
-        head, region = listing.text.split('data-region="subtitles"', 1)
-        assert 'href="/search"' in head and 'id="retry-failed-speech"' in head
-        assert 'id="retry-failed-speech"' not in region
-        partial = client.get("/partials/subtitles")
-        assert partial.status_code == 200 and 'id="retry-failed-speech"' not in partial.text
-        assert 'data-speech-failed="' in partial.text
-        assert ">demo</a> / live / 区間1" in listing.text
-        assert "ツイキャス · 2026/11/29 10:00:00" in listing.text
-        assert '<div class="sub break-anywhere">s001.mp4</div>' in listing.text
-        assert " cue" not in listing.text
+        # 旧字幕一覧は転送せずに廃止。録画の行は録画一覧、失敗の再試行はシステムに置く。
+        for gone in ("/subtitles", "/partials/subtitles", f"/subtitles/{first_id}", f"/subtitles/session/{session_id}"):
+            assert client.get(gone).status_code == 404
+        listing = client.get("/recordings")
+        assert listing.status_code == 200 and "demo" in listing.text and " cue" not in listing.text
+        assert 'id="retry-failed-speech"' not in client.get("/system").text  # 失敗0件では出さない
         assert client.get("/search?q=本編").status_code == 200
         assert "本編" in client.get("/search?q=本編").text
-        viewer = client.get(f"/subtitles/{first_id}")
+        viewer = client.get(f"/recordings/{session_id}/timeline?seg={first_id}")
         assert viewer.status_code == 200
-        assert '<span class="num">区間1</span>' in viewer.text
+        assert f'?seg={first_id}" aria-current="page">区間1</a>' in viewer.text
         assert "書込み開始基準" in viewer.text
         assert "受信時刻 1 件" in viewer.text
         assert "媒体は書込期間より10.0秒短い" in viewer.text
         assert 'data-sync-offset="' + first_id + '"' in viewer.text
         assert 'data-base="5000"' in viewer.text
         assert "開始前" in viewer.text and "ファイルに含まれません" not in viewer.text
-        assert '<span class="kind kind-comment">コメント</span>' in viewer.text and ">発話</option>" in viewer.text
+        assert '<span class="kind kind-comment">コメント</span>' in viewer.text and ">発話</a>" in viewer.text
         assert "<div>視聴者</div>" in viewer.text and '<div class="sub">@viewer</div>' in viewer.text
         assert "<td>音声</td>" not in viewer.text and ">音声</option>" not in viewer.text
         assert "ツイキャスの投稿時刻は秒単位です。" in viewer.text
-        before = client.get(f"/partials/subtitles/{first_id}?sync_offset_ms=-400")
+        before = client.get(f"/partials/recordings/{session_id}/timeline?seg={first_id}&sync_offset_ms=-400")
         assert before.status_code == 200 and "未保存の補正" in before.text
         with engine.connect() as connection:
             preview_offset = connection.execute(sa.select(segments.c.sync_offset_ms).where(segments.c.id == first_id)).scalar_one()
@@ -330,7 +325,7 @@ def test_cross_search_attributes_speech_to_the_registered_streamer(tmp_path):
         speech_hit = client.get("/search?q=おはよう")
         assert speech_hit.status_code == 200
         assert "おはよう発話" in speech_hit.text and "配信者A" in speech_hit.text and "@streamer-a" in speech_hit.text
-        assert f'href="/subtitles/{segment_id}"' in speech_hit.text
+        assert f'href="/recordings/{session_id}/timeline?seg={segment_id}&amp;kind=speech' in speech_hit.text
         assert '<div class="sub">音声</div>' in speech_hit.text
         assert "こんにちはテスト" not in speech_hit.text
         partial = client.get("/partials/search?q=おはよう")
@@ -349,10 +344,10 @@ def test_cross_search_attributes_speech_to_the_registered_streamer(tmp_path):
         assert mixed.index("ゲストの声") < mixed.index("こんにちはテスト") < mixed.index("おはよう発話")
         assert "おはよう発話" not in client.get("/search?q=おはよう&date_from=2026-11-30&date_to=2026-11-30").text
         assert "おはよう発話" in client.get("/search?q=おはよう&date_from=2026-11-29&date_to=2026-11-29").text
-        viewer = client.get(f"/subtitles/{segment_id}")
+        viewer = client.get(f"/recordings/{session_id}/timeline?seg={segment_id}")
         assert viewer.status_code == 200 and "おはよう発話" in viewer.text
         # UI§8.1.1：見出しは「表示名 @ID」
-        assert '"viewer-title">配信者A @streamer-a / ' in viewer.text
+        assert '<h1>配信者A' in viewer.text and '@streamer-a' in viewer.text
         comments_only = client.get("/search?kind=comment").text
         assert "こんにちはテスト" in comments_only and "おはよう発話" not in comments_only and '<div class="sub">音声</div>' not in comments_only
         speech_only = client.get("/search?kind=speech").text
@@ -375,15 +370,15 @@ def test_cross_search_attributes_speech_to_the_registered_streamer(tmp_path):
         assert "おはよう発話" not in client.get("/search?account=tiktok/instant-only").text
         assert client.get("/search?account=not-a-choice").status_code == 422
         assert 'value="twitcasting/streamer-a"' in client.get("/recordings").text
-        assert 'value="tiktok/instant-only"' in client.get("/subtitles").text
+        assert 'value="tiktok/instant-only"' in client.get("/recordings").text
         with engine.begin() as connection:
             connection.execute(segments.update().where(segments.c.id == segment_id).values(speech_file_id="1" if speech_id[1] != 1 else "2"))
         assert "おはよう発話" not in client.get("/search?q=おはよう").text
         assert "こんにちはテスト" in client.get("/search?q=テスト").text
-        for path in ("/search", "/subtitles", "/recordings"):
+        for path in ("/search", "/recordings"):
             assert "ローカル試験入力" in client.get(path).text
         service.target = replace(service.target, dedicated=False)
-        for path in ("/search", "/subtitles", "/recordings", "/partials/search", "/partials/subtitles", "/partials/recordings"):
+        for path in ("/search", "/recordings", "/partials/search", "/partials/recordings"):
             assert "ローカル試験入力" not in client.get(path).text
             assert client.get(f"{path}?platform=fixture").status_code == 422
     finally:

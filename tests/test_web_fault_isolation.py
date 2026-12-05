@@ -156,7 +156,7 @@ def test_web_failures_do_not_interrupt_running_capture(tmp_path, local_file_serv
 
             def hammer() -> None:
                 with httpx.Client(base_url=base, trust_env=False, timeout=120) as own:
-                    for path in ("/search?q=%E3%83%AD", "/recordings", "/system/logs", "/system", "/subtitles", "/"):
+                    for path in ("/search?q=%E3%83%AD", "/recordings", "/system/logs", "/system", "/"):
                         response = own.get(path)
                         if response.status_code != 200:
                             failures.append(f"{path} {response.status_code}")
