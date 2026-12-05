@@ -123,12 +123,20 @@ SUPPRESS_NOTICE = {
 
 
 def suppressed_reasons(connection) -> dict[tuple[str, str], str]:
-    """終了未確認を優先して、配信が終わっていない抑止理由を返す。"""
+    """終了未確認を優先して、配信が終わっていない抑止理由を返す。
+
+    手動停止した配信は終了時刻が記録されないため、同じ配信者の新しい配信が記録された時点で終わったものとみなす
+    （新しい配信の録画中に、前の配信の抑止を出し続けない）。"""
+    newer = broadcasts.alias("newer")
     rows = connection.execute(sa.select(
         broadcasts.c.platform, broadcasts.c.account, broadcasts.c.auto_suppressed_reason,
     ).where(
         broadcasts.c.auto_suppressed_at.is_not(None),
         broadcasts.c.platform_ended_at.is_(None),
+        ~sa.exists().where(
+            newer.c.platform == broadcasts.c.platform, newer.c.account == broadcasts.c.account,
+            newer.c.id > broadcasts.c.id,
+        ),
     )).all()
     found: dict[tuple[str, str], str] = {}
     for row in rows:
@@ -1138,6 +1146,7 @@ class Web:
                     "id": row["id"], "size": self.size(row["size_bytes"]), "comments": num(row["comments"]),
                     "received": num(row["comment_received"]), "duplicates": num(row["comment_duplicates"]),
                     "saved": num(row["comment_saved"]),
+                    "last_received": self.dt(row["comment_last_received_at"], "%Y/%m/%d %H:%M:%S"),
                 }
                 for row in rows
             ],

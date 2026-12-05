@@ -543,8 +543,8 @@
       const id = CSS.escape(row.id);
       for (const el of $$(`[data-live-size="${id}"]`)) replaceText(el, row.size);
       for (const el of $$(`[data-live-comments="${id}"]`)) replaceText(el, row.comments);
-      for (const key of ["received", "duplicates", "saved"]) {
-        for (const el of $$(`[data-live-${key}="${id}"]`)) replaceText(el, row[key]);
+      for (const [key, attr] of [["received", "received"], ["duplicates", "duplicates"], ["saved", "saved"], ["last_received", "last-received"]]) {
+        for (const el of $$(`[data-live-${attr}="${id}"]`)) replaceText(el, row[key]);
       }
     }
   }

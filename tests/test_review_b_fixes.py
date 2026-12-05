@@ -97,6 +97,7 @@ def test_recording_detail_shows_live_progress_while_capturing(tmp_path):
         with engine.begin() as connection:
             connection.execute(sessions.update().where(sessions.c.id == sid).values(
                 ended_at=None, recording_state="active", comment_received=7, comment_duplicates=1, comment_saved=6,
+                comment_last_received_at="2026-12-05T16:11:27+00:00",
             ))
             first = connection.scalar(sa.select(sa.func.min(segments.c.id)).where(segments.c.session_id == sid))
             connection.execute(segments.delete().where(segments.c.session_id == sid, segments.c.id != first))
@@ -117,6 +118,13 @@ def test_recording_detail_shows_live_progress_while_capturing(tmp_path):
         metrics = client.get("/partials/live-metrics").json()["sessions"]
         row = next(r for r in metrics if r["id"] == sid)
         assert (row["received"], row["duplicates"], row["saved"]) == ("7", "1", "6")
+        assert row["last_received"].endswith(":11:27") and f'data-live-last-received="{sid}"' in page
+
+        # 停止の受付中は、「詳細」のコメント収集も帯と同じく終了中と出す。
+        recorder.active[sid].stopping = True
+        page = client.get(f"/recordings/{sid}").text
+        assert "<dt>コメント収集</dt><dd>終了中" in page
+        recorder.active[sid].stopping = False
 
         # 確定後（稼働中でなくなったら）は、従来どおり確定区間の長さと割当ての結果を出す。
         recorder.active.pop(sid)
@@ -125,6 +133,31 @@ def test_recording_detail_shows_live_progress_while_capturing(tmp_path):
         assert "範囲外" in page
     finally:
         service.recorder.active.pop(sid, None)
+        engine.dispose()
+
+
+def test_manual_stop_suppression_ends_when_a_newer_broadcast_starts(tmp_path):
+    """手動停止した配信は終了時刻が無いまま残る。同じ配信者の新しい配信が記録されたら、前の抑止は出さない。"""
+    from live_recorder_windows.database import broadcasts
+    from live_recorder_windows.web import suppressed_reasons
+
+    engine = open_database(tmp_path / "suppress.sqlite3", 5000)
+    try:
+        now = datetime.now(UTC).isoformat()
+        with engine.begin() as connection:
+            connection.execute(broadcasts.insert().values(
+                platform="twitcasting", external_id="old", account="caster", title="",
+                auto_suppressed_at=now, auto_suppressed_reason="manual_stop",
+            ))
+            assert suppressed_reasons(connection) == {("twitcasting", "caster"): "manual_stop"}
+            connection.execute(broadcasts.insert().values(platform="twitcasting", external_id="new", account="caster", title=""))
+            # 別の配信者の新しい配信は関係しない。
+            connection.execute(broadcasts.insert().values(
+                platform="tiktok", external_id="t1", account="other", title="",
+                auto_suppressed_at=now, auto_suppressed_reason="ended_unconfirmed",
+            ))
+            assert suppressed_reasons(connection) == {("tiktok", "other"): "ended_unconfirmed"}
+    finally:
         engine.dispose()
 
 
