@@ -473,7 +473,8 @@ def test_render_ass_uses_wrap_style_zero_and_reserves_multiline_comment_lanes():
     assert mv2 - mv1 >= lane_step * 2
 
 
-def test_all_filtered_hallucinations_resolve_as_empty_not_dropped(tmp_path, monkeypatch):
+def test_all_filtered_hallucinations_resolve_as_empty_not_dropped(tmp_path, monkeypatch, caplog):
+    import logging
     import sys
     from pathlib import Path
     from types import SimpleNamespace
@@ -496,16 +497,20 @@ def test_all_filtered_hallucinations_resolve_as_empty_not_dropped(tmp_path, monk
         code = (
             "import json,sys; sys.stdout.buffer.write(json.dumps("
             "{'cues':[],'raw_cue_count':2,'text_count':2,'filtered_count':2,"
-            "'filter_counts':{'stock_phrase':2},'audio':'ok','word_timestamps':'ok'}).encode())"
+            "'filter_counts':{'stock_phrase':2},'audio':'ok','word_timestamps':'ok',"
+            "'recognition':'clips','clip_count':3,'clip_dropped':0}).encode())"
         )
         return real_popen([sys.executable, "-c", code], stdout=kwargs.get("stdout"), stderr=kwargs.get("stderr"))
 
     try:
         monkeypatch.setattr("live_recorder_windows.subtitles.subprocess.Popen", _popen)
+        caplog.set_level(logging.INFO, logger="live_recorder_windows")
         status, cues, reason = pipe._run_worker_subprocess(tools, video, "large-v3", "ja", "cpu", "seg-empty")
         assert status == "completed"
         assert cues == []
         assert reason == ""
+        # 区間ごとの認識の方式・区間数・区間外で捨てた数が診断ログに残る（長尺の処理時間の切り分け用）。
+        assert "recognition=clips clips=3 clip_dropped=0" in caplog.text
         assert speech_publish_plan(cues, 60_000, word_timestamps_skipped=False, has_existing=True)[0] == "empty"
     finally:
         engine.dispose()
@@ -568,6 +573,27 @@ def test_clips_keep_cues_and_words_inside_the_spoken_region():
     assert "clip_timestamps" not in _transcribe_options("ja", {"vad_filter": False})
 
 
+def test_alignment_stays_inside_the_cue_clip():
+    """区間ごとに認識したときは、拡大探索も cue の属する区間の語だけを使う（別の区間の語は別の発話）。"""
+    # 隣の区間にだけ同じ本文の語がある：区間を渡さなければ拡大探索で寄るが、渡せば寄せない。
+    cue, word = [_cue(10.0, 12.0, "alpha")], _words(("alpha", 14.2, 14.8))
+    assert refine_cue_times(cue, word)[0]["timing_source"] == "wide_word_alignment"
+    clipped = refine_cue_times(cue, word, [(10.0, 12.5), (14.0, 16.0)])[0]
+    assert (clipped["timing_source"], clipped["quality_flags"][0]) == ("segment", "alignment_miss")
+    assert (clipped["start_ms"], clipped["end_ms"]) == (10000, 12000)
+
+    # 最短無音を短くして区間の間が1秒未満になっても、語の塊が区間をまたがない。
+    cue = [_cue(10.5, 11.4, "abcdef")]
+    words = _words(("abc", 11.0, 11.4), ("def", 12.1, 12.5))
+    assert refine_cue_times(cue, words)[0]["end_ms"] == 12500
+    kept = refine_cue_times(cue, words, [(10.0, 11.5), (12.0, 13.5)])[0]
+    assert kept["end_ms"] <= 11500 and kept["timing_source"] == "segment"
+
+    # 同じ区間の中なら、これまでどおり寄せる。
+    same = refine_cue_times([_cue(10.0, 12.0, "alpha")], _words(("alpha", 13.0, 13.6)), [(9.5, 16.0)])[0]
+    assert (same["start_ms"], same["end_ms"], same["timing_source"]) == (13000, 13600, "wide_word_alignment")
+
+
 def test_speech_worker_recognizes_each_spoken_region(tmp_path, monkeypatch):
     import io
     import json
@@ -607,11 +633,14 @@ def test_speech_worker_recognizes_each_spoken_region(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=_Model))
     monkeypatch.setitem(sys.modules, "faster_whisper.vad", vad)
     monkeypatch.setattr(sys, "stdout", SimpleNamespace(buffer=stdout))
+    # main() は HF の環境変数を設定・削除する。後続の試験へ漏らさないよう、元の値へ戻す対象に登録する。
+    for key in ("HF_HUB_OFFLINE", "HF_HOME", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "LIVE_RECORDER_HF_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
     params = json.dumps({"vad_filter": True, "vad_parameters": {"threshold": 0.5}})
     monkeypatch.setattr(sys, "argv", ["speech_worker", str(wav), str(tmp_path), "ja", "cpu", "int8", params])
     assert worker.main() == 0
     payload = json.loads(stdout.getvalue().decode("utf-8"))
-    assert payload["recognition"] == "clips" and payload["clip_count"] == 1
+    assert payload["recognition"] == "clips" and payload["clip_count"] == 1 and payload["clip_dropped"] == 0
     assert all(call["clip_timestamps"] == [68.82, 71.6] and call["vad_filter"] is False for call in calls)
     [cue] = payload["cues"]
     assert (cue["start_ms"], cue["end_ms"], cue["timing_source"]) == (68900, 69600, "word_alignment")

@@ -1370,10 +1370,13 @@ class SubtitlePipeline:
                 reason = ""
             if reason == "word_timestamps_skipped":
                 logger.warning("語時刻を取得できなかったため、既存の音声SRTがある再生成は前回を保持します")
+            # 区間ごとに認識したか・区間の数・区間の外へ出て捨てた本文の数（長尺の処理時間との切り分け用）。
             logger.info(
-                "音声認識 segment=%s cue=%s raw=%s text=%s filtered=%s words=%s vad=%s %s filter=%s",
+                "音声認識 segment=%s cue=%s raw=%s text=%s filtered=%s words=%s vad=%s %s filter=%s"
+                " recognition=%s clips=%s clip_dropped=%s",
                 segment_id, len(cues), raw_count, text_count, filtered_count, word_state,
                 params["vad_parameters"], quality_counts(cues), filter_counts,
+                payload.get("recognition", "—"), payload.get("clip_count"), payload.get("clip_dropped", 0),
             )
             log_speech_timings(segment_id, payload, extract_ms=extract_ms, child_ms=child_ms)
             return "completed", cues, reason

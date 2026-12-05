@@ -129,10 +129,15 @@ def clamp_to_clip(start: float, end: float, clips: list[tuple[float, float]] | N
     clips が None（区間に分けずに認識した）ときはそのまま返す。収めた結果が空になれば None。"""
     if not clips:
         return (start, end) if clips is None else None
-    index = max(0, bisect_right([clip[0] for clip in clips], start + _SEGMENT_EDGE) - 1)
-    clip_start, clip_end = clips[index]
+    clip_start, clip_end = _clip_of(start, clips)
     clamped = (max(start, clip_start), min(end, clip_end))
     return clamped if clamped[1] > clamped[0] else None
+
+
+def _clip_of(start: float, clips: list[tuple[float, float]]) -> tuple[float, float]:
+    """開始が属する声の区間（区間の開始で二分探索し、毎回の配列作成をしない）。clips は空でないこと。"""
+    index = max(0, bisect_right(clips, start + _SEGMENT_EDGE, key=lambda clip: clip[0]) - 1)
+    return clips[index]
 
 
 def collect_speech_words(raw_words) -> tuple[SpeechWord, ...]:
@@ -153,11 +158,16 @@ def collect_speech_words(raw_words) -> tuple[SpeechWord, ...]:
     return tuple(collected)
 
 
-def refine_cue_times(cues: list[SpeechCue], words: tuple[SpeechWord, ...]) -> list[dict]:
-    """本文の先頭と末尾に合う一塊の語へ開始と終了だけを寄せる。文章は変えない。"""
+def refine_cue_times(
+    cues: list[SpeechCue], words: tuple[SpeechWord, ...], clips: list[tuple[float, float]] | None = None,
+) -> list[dict]:
+    """本文の先頭と末尾に合う一塊の語へ開始と終了だけを寄せる。文章は変えない。
+
+    clips（声のある区間ごとに認識したときの区間）を渡すと、通常・拡大の探索とも cue が属する区間の語だけを使う。
+    区間ごとの認識では本文と語が同じ区間から出るため、別の区間の語は必ず別の発話である。"""
     ordered = tuple(sorted(words, key=lambda word: (word.start, word.end)))
     cues = [cue for cue in cues if cue.text.strip() and cue.end > cue.start]
-    alignments = _resolve_alignments(cues, ordered)
+    alignments = _resolve_alignments(cues, ordered, clips or None)
     previous: str | None = None
     previous_end = 0.0
     refined: list[dict] = []
@@ -204,9 +214,14 @@ def quality_counts(cues: list[dict]) -> dict[str, int]:
     return counts
 
 
-def _resolve_alignments(cues: list[SpeechCue], words: tuple[SpeechWord, ...]) -> list[tuple[float, float, str, str | None]]:
-    """Keep established alignments and resolve wider matches together."""
-    resolved = [_select_alignment(cue, words) for cue in cues]
+def _resolve_alignments(
+    cues: list[SpeechCue], words: tuple[SpeechWord, ...], clips: list[tuple[float, float]] | None = None,
+) -> list[tuple[float, float, str, str | None]]:
+    """Keep established alignments and resolve wider matches together.
+
+    With clips, every search window is cut to the clip the cue starts in."""
+    bounds = [_clip_of(cue.start, clips) if clips else (float("-inf"), float("inf")) for cue in cues]
+    resolved = [_select_alignment(cue, words, bound) for cue, bound in zip(cues, bounds)]
     fixed = [i for i, match in enumerate(resolved) if match[2] != "segment"]
     wider: dict[int, tuple[float, float]] = {}
     for index, cue in enumerate(cues):
@@ -215,7 +230,10 @@ def _resolve_alignments(cues: list[SpeechCue], words: tuple[SpeechWord, ...]) ->
         compact = _fold(cue.text, compat=True)
         if len(compact) < _WIDE_ALIGNMENT_MIN_CHARS:
             continue
-        inside = _words_in_window(words, max(0.0, cue.start - _WIDE_ALIGNMENT_EDGE), cue.end + _WIDE_ALIGNMENT_EDGE)
+        low, high = bounds[index]
+        inside = _words_in_window(
+            words, max(0.0, cue.start - _WIDE_ALIGNMENT_EDGE, low), min(cue.end + _WIDE_ALIGNMENT_EDGE, high),
+        )
         matches = _unique_spans([
             span for run in _dense_runs(inside) for span in _covers(compact, run, compat=True)
             if span[1] > span[0]
@@ -254,12 +272,12 @@ def _words_in_window(words: tuple[SpeechWord, ...], start: float, end: float) ->
 
 
 def _select_alignment(
-    cue: SpeechCue, words: tuple[SpeechWord, ...],
+    cue: SpeechCue, words: tuple[SpeechWord, ...], bound: tuple[float, float] = (float("-inf"), float("inf")),
 ) -> tuple[float, float, str, str | None]:
-    """完全一致、互換正規化、一箇所の近似の順。候補が複数なら寄せない。"""
+    """完全一致、互換正規化、一箇所の近似の順。候補が複数なら寄せない。bound は探索してよい区間。"""
     if not words:
         return cue.start, cue.end, "segment", None
-    inside = _words_in_window(words, cue.start - _SEGMENT_EDGE, cue.end + _SEGMENT_EDGE)
+    inside = _words_in_window(words, max(cue.start - _SEGMENT_EDGE, bound[0]), min(cue.end + _SEGMENT_EDGE, bound[1]))
     runs = _dense_runs(inside)
     exact = _unique_spans(_exact_spans(cue, runs, compat=False))
     if len(exact) > 1:

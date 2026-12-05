@@ -45,6 +45,14 @@ def test_rb5_comment_srt_without_comments_counts_as_done():
     """コメントSRTの「対象なし」は生成待ちではない。完了と混ざっても「一部未生成」と出さない。"""
     assert subtitle_cell(["valid", "none"], SRT_LABEL) == {"cls": "ok", "text": "完了 2/2"}
     assert subtitle_cell(["none", "none"], SRT_LABEL)["text"] == SRT_LABEL["none"]
+    # 「対象なし」と未生成が混ざるときは、全体を「対象なし」にせず未生成の区間があると示す。
+    assert subtitle_cell(["none", None], SRT_LABEL) == {"cls": "none", "text": "一部未生成 1/2"}
+    assert subtitle_cell([None, None], SRT_LABEL)["text"] == "未生成"
+    # 録画一覧の集計は未生成を "-" で返す。コメントSRTの未生成を「対象なし」に見せない。
+    from live_recorder_windows.web import subtitle_matrix
+    srt = subtitle_matrix({"srt_list": "-", "speech_list": "-", "ass_list": "-", "ext_list": "-"})[0]
+    assert srt["text"] == "未生成"
+    assert subtitle_matrix({"srt_list": "none,-", "speech_list": "", "ass_list": "", "ext_list": ""})[0]["text"] == "一部未生成 1/2"
     # 音声SRTの none は従来どおり未生成として数える。
     assert subtitle_cell(["valid", "none"], SPEECH_LABEL) == {"cls": "none", "text": "一部未生成 1/2"}
 

@@ -457,6 +457,9 @@ def test_speech_worker_rejects_arguments_and_empty_audio(tmp_path, monkeypatch):
         handle.setsampwidth(2)
         handle.setframerate(16000)
     monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=lambda *a, **k: object()))
+    # main() は HF の環境変数を設定・削除する。後続の試験へ漏らさないよう、元の値へ戻す対象に登録する。
+    for key in ("HF_HUB_OFFLINE", "HF_HOME", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "LIVE_RECORDER_HF_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(sys, "argv", ["speech_worker", str(wav), str(tmp_path), "ja", "cpu", "int8", "{}"])
     assert worker.main() == 0
 
@@ -534,6 +537,12 @@ def test_live_metrics_keep_activity_badges_in_place():
     assert events.sent[-1] == ("sessions", "streamers")
     recorder._notify_live_changes([row(size_bytes=120, comments=4, title="next", stopping=True)])
     assert len(events.sent) == 5
+    # 重複だけを受けたとき：サイズ・保存件数は変わらず、内訳（受信・重複除外・最終受信）だけが変わる。
+    dup = {"comment_received": 7, "comment_duplicates": 3, "comment_last_received_at": "2026-12-06T03:12:35+00:00"}
+    recorder._notify_live_changes([row(size_bytes=120, comments=4, title="next", stopping=True, **dup)])
+    assert events.sent[-1] == ("metrics",)
+    recorder._notify_live_changes([row(size_bytes=120, comments=4, title="next", stopping=True, **dup)])
+    assert len(events.sent) == 6
 
     root = Path(__file__).parents[1] / "src" / "live_recorder_windows" / "webui" / "templates"
     sessions = (root / "_dash_sessions.html").read_text(encoding="utf-8")

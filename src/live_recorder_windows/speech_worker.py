@@ -159,6 +159,8 @@ def main() -> int:
         lap("vad")
         raw: list[SpeechCue] = []
         text_count = 0
+        # 本文はあるが、属する区間へ収めると空になった（区間の後の無音にだけ出た）セグメント。診断用。
+        clip_dropped = 0
         # 声のある区間が無ければ認識しない（全体を渡すと無音から幻覚が出やすい）。
         segments_iter = model.transcribe(audio, **_transcribe_options(language, params, clips=clips))[0] if clips != [] else ()
         for seg in segments_iter:
@@ -171,6 +173,7 @@ def main() -> int:
             except (TypeError, ValueError):
                 continue
             if bounds is None:
+                clip_dropped += 1
                 continue
             start, end = bounds
             raw.append(SpeechCue(
@@ -204,15 +207,17 @@ def main() -> int:
                 word_timestamps = "skipped"
                 sys.stderr.write(f"word timestamps skipped: {exc}\n")
         lap("word_timestamps")
-        cues = refine_cue_times(kept, words)
+        cues = refine_cue_times(kept, words, clips)
         lap("refine")
         payload = {
             "cues": cues, "raw_cue_count": len(raw), "text_count": text_count,
             "filtered_count": filtered_count, "filter_counts": filter_counts,
             "audio": "ok", "word_timestamps": word_timestamps, "timings_ms": timings,
             "audio_ms": round(audio.size / 16),
-            # 区間ごとに認識したか（"clips"）、全体を認識したか（"whole"）と区間の数。診断用。
+            # 区間ごとに認識したか（"clips"）、全体を認識したか（"whole"）と区間の数、区間の外へ出て捨てた本文の数。
+            # 親（subtitles.py）が診断ログへ出す。
             "recognition": "whole" if clips is None else "clips", "clip_count": None if clips is None else len(clips),
+            "clip_dropped": clip_dropped,
         }
         sys.stdout.buffer.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
         sys.stdout.buffer.flush()

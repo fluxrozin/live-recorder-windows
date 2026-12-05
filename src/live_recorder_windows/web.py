@@ -125,8 +125,9 @@ SUPPRESS_NOTICE = {
 def suppressed_reasons(connection) -> dict[tuple[str, str], str]:
     """終了未確認を優先して、配信が終わっていない抑止理由を返す。
 
-    手動停止した配信は終了時刻が記録されないため、同じ配信者の新しい配信が記録された時点で終わったものとみなす
-    （新しい配信の録画中に、前の配信の抑止を出し続けない）。"""
+    抑止した配信（手動停止・終了未確認）は終了時刻が記録されないことがあるため、同じ配信者の新しい配信が
+    記録された時点で終わったものとみなす（新しい配信の録画中に、前の配信の抑止を出し続けない）。
+    表示だけの判定で、自動録画を止める判定（capture）は配信ごとの抑止をそのまま使う。"""
     newer = broadcasts.alias("newer")
     rows = connection.execute(sa.select(
         broadcasts.c.platform, broadcasts.c.account, broadcasts.c.auto_suppressed_reason,
@@ -318,11 +319,13 @@ _SUB_NONE = {"none", None}
 def subtitle_cell(states: list[str | None], labels: dict) -> dict:
     """1種類の字幕の状態（区間ごと）から、マトリクスの1セルを作る。"""
     total = len(states)
-    if not total or all(state in _SUB_NONE for state in states):
-        text = "未生成" if total else "対象の動画なし"
-        if total and states[0] == "none" and labels is SRT_LABEL:
-            text = labels["none"]
-        return {"cls": "none", "text": text}
+    if not total:
+        return {"cls": "none", "text": "対象の動画なし"}
+    if labels is SRT_LABEL and all(state == "none" for state in states):
+        return {"cls": "none", "text": labels["none"]}
+    # コメントSRTで「対象なし」と未生成（None）が混ざるときは、下の集計で「一部未生成」にする。
+    if all(state in _SUB_NONE for state in states) and not (labels is SRT_LABEL and "none" in states):
+        return {"cls": "none", "text": "未生成"}
     # コメントSRTの none は「対象なし」（コメントが無い区間）で、生成待ちではないため完了と同じに数える。
     done_states = _SUB_DONE | {"none"} if labels is SRT_LABEL else _SUB_DONE
     done = sum(state in done_states for state in states)
@@ -355,7 +358,8 @@ def subtitle_matrix(row) -> list[dict]:
     cells = []
     for key, name, labels in SUBTITLE_KINDS:
         raw = row.get(key) if isinstance(row, dict) else getattr(row, key, None)
-        states = [None if part == "" else part for part in raw.split(",")] if raw else []
+        # 未生成は recorder.history が "-" で返す（"" は旧形式・試験用）。
+        states = [None if part in {"", "-"} else part for part in raw.split(",")] if raw else []
         cell = subtitle_cell(states, labels)
         cells.append({**cell, "name": name})
     return cells

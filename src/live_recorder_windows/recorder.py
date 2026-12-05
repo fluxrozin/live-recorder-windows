@@ -235,9 +235,13 @@ class Recorder:
         self._live_labels: set[tuple] = set()
         self._live_sizes = None
         self._live_comments = None
+        self._live_breakdown = None
 
     def _notify_live_changes(self, rows: list[dict]) -> None:
-        """バッジや見出しが変わるときだけ一覧を作り直す。サイズと件数は数値更新に分ける。"""
+        """バッジや見出しが変わるときだけ一覧を作り直す。サイズと件数は数値更新に分ける。
+
+        コメントの内訳（受信・重複除外・最終受信）は、重複だけを受けると保存件数が増えずに変わるため、
+        数値更新（metrics）の対象に含める。コメントの一覧（comments）は保存件数が変わったときだけ読み直す。"""
         badges = {
             (row["id"], row["registered"], row["recording"], row["comment_state"], row["stopping"])
             for row in rows
@@ -245,6 +249,11 @@ class Recorder:
         labels = {(row["id"], row["broadcast_id"], row["broadcast_ended"], row["title"]) for row in rows}
         sizes = tuple(sorted((row["id"], row["size_bytes"]) for row in rows))
         comments = tuple(sorted((row["id"], row["comments"]) for row in rows))
+        breakdown = tuple(sorted(
+            (row["id"], row.get("comment_received"), row.get("comment_duplicates"), row.get("comment_saved"),
+             row.get("comment_last_received_at") or "")
+            for row in rows
+        ))
         if badges != self._live_badges or labels != self._live_labels:
             regions = ["sessions"]
             if badges != self._live_badges:
@@ -252,7 +261,7 @@ class Recorder:
             self.events.notify(*regions)
         else:
             regions = []
-            if sizes != self._live_sizes or comments != self._live_comments:
+            if sizes != self._live_sizes or comments != self._live_comments or breakdown != self._live_breakdown:
                 regions.append("metrics")
             if comments != self._live_comments:
                 regions.append("comments")
@@ -262,6 +271,7 @@ class Recorder:
         self._live_labels = labels
         self._live_sizes = sizes
         self._live_comments = comments
+        self._live_breakdown = breakdown
 
     def _tick(self) -> None:
         while not self.ticker_stop.wait(METRICS_INTERVAL_MS / 1000):
@@ -788,8 +798,10 @@ class Recorder:
                 sa.func.group_concat(sa.distinct(segments.c.speech_state)).label("speech_states"),
                 sa.func.group_concat(sa.distinct(segments.c.ass_state)).label("ass_states"),
                 # 字幕4種のマトリクス用：有効な区間ごとの状態（重複を残す。最も悪い状態と完了数を出す）
+                # 未生成（NULL）は group_concat で落ちないよう "-" にし、web.subtitle_matrix が None に戻す
+                # （コメントSRTの "none" は「対象なし」で、未生成とは区別する）。
                 *(
-                    sa.func.group_concat(sa.case((segments.c.state == "valid", sa.func.coalesce(column, "none")))).label(label)
+                    sa.func.group_concat(sa.case((segments.c.state == "valid", sa.func.coalesce(column, "-")))).label(label)
                     for column, label in (
                         (segments.c.srt_state, "srt_list"), (segments.c.speech_state, "speech_list"),
                         (segments.c.ass_state, "ass_list"), (segments.c.extended_ass_state, "ext_list"),
