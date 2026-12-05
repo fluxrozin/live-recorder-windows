@@ -1419,6 +1419,7 @@
     const panels = $$("[role=tabpanel]", scope);
     const saveButton = $("#save");
     const discardButton = $("#discard");
+    const saveBar = $("#savebar");
     const browseButton = $("[data-browse-folder]", scope);
     let revision = scope.dataset.revision;
     let saving = false;
@@ -1452,6 +1453,8 @@
       $("#save-text").textContent = saving ? "保存中…" : errors ? `入力エラー ${errors}件（未保存 ${total}件）` : total ? `未保存 ${total}件` : $("#save-text").dataset.result || "変更なし";
       saveButton.disabled = saving || !total;
       discardButton.disabled = saving || !total;
+      // 保存バーは未保存の変更・入力エラー・保存中のときだけ出す（別操作での更新の知らせは CSS 側で出す）。
+      saveBar.toggleAttribute("data-idle", !total && !errors && !saving);
       if (browseButton) browseButton.disabled = saving || browseButton.dataset.busy === "1";
       window.onbeforeunload = (total || reorder.status === "editing" || reorder.status === "saving")
         ? (event) => { event.preventDefault(); }
@@ -1559,10 +1562,12 @@
           saving = false;
           refresh();
           $("#save-text").textContent = "最新の保存値と照合しました。残った未保存の変更を確認してください";
+          saveBar.removeAttribute("data-idle");
         } catch {
           saving = false;
           refresh();
           $("#save-text").textContent = "保存結果は未確認です。入力は保持されています";
+          saveBar.removeAttribute("data-idle");
         }
         return;
       }
@@ -1580,7 +1585,8 @@
         if (values["web.display_font"]) document.documentElement.dataset.font = values["web.display_font"];
         refresh();
         const migration = result.json.migration_pending;
-        toast(migration ? `設定を保存しました。旧保存先に録画が ${migration}件あります。システム状態の「保存先の移行」から移せます` : "設定を保存しました");
+        const saved = pending ? `設定を保存しました。再起動後に反映される設定が ${pending}件あります` : "設定を保存しました";
+        toast(migration ? `${saved}。旧保存先に録画が ${migration}件あります。システムの「保存先の移行」から移せます` : saved);
         return;
       }
       if (fieldErrors.confirm_retention_expansion && rcDialog) {
@@ -1718,7 +1724,8 @@
         const row = $(`[data-model-row="${m.name}"]`);
         if (!row) continue;
         const meta = $("[data-model-meta]", row);
-        if (meta) meta.textContent = m.revision ? `${m.repo_id} · rev ${m.revision}` : m.repo_id;
+        const note = meta?.dataset.modelNote || "";
+        if (meta) meta.textContent = m.revision ? [note, `rev ${m.revision}`].filter(Boolean).join(" · ") : note;
         const err = $("[data-model-error]", row);
         if (err) { err.textContent = m.error || ""; err.hidden = !m.error; }
         const badgeBox = $("[data-model-badge]", row);

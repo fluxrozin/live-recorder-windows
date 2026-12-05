@@ -1831,7 +1831,7 @@ class Web:
             rows.append({"key": key, "label": label, "help": help_, "category": category, "kind": kind, "unit": unit, "when": when,
                          "value": saved_value, "effective": effective, "default": meta.lookup(defaults, key), "pending": saved_value != effective,
                          "choices": [(c, meta.CHOICE_LABELS.get(c, c)) for c in sorted(CHOICES.get(key, ()))],
-                         "range": meta.range_of(key), "id": key.replace(".", "-")})
+                         "range": meta.range_of(key), "id": key.replace(".", "-"), "ident": key in meta.IDENTIFIER_KEYS})
         return {"revision": hashlib.sha256(raw).hexdigest(), "rows": rows}
 
     async def settings_page(self, request: Request):
@@ -1839,7 +1839,7 @@ class Web:
         return self.render(
             "settings.html", **self.frame("gear", "設定", narrow=True), categories=meta.CATEGORIES,
             secrets=self.secret_states(LABELS), speech_secrets=self.secret_states(SPEECH_LABELS),
-            models=self.service.models.list_models(), **model,
+            models=self.service.models.list_models(), model_notes=meta.MODEL_NOTES, **model,
         )
 
     async def api_settings(self, request: Request):

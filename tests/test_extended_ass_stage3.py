@@ -381,7 +381,7 @@ def test_preservation_migration_reconciler_logs_and_5_ui_screens(tmp_path):
         set_page = client.get("/settings")
         assert set_page.status_code == 200
         assert "pyannote-seg-3" in set_page.text and "wespeaker-resnet34-lm" in set_page.text
-        assert "拡張ASSモデル" in set_page.text
+        assert "<h4>拡張ASS（話者の推定）</h4>" in set_page.text  # 音声字幕の「モデル」の中
 
         sys_page = client.get("/system")
         assert sys_page.status_code == 200

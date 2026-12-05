@@ -15,12 +15,12 @@
     {% for name in categories %}
     {% set ci = loop.index0 %}
     <section class="panel settings-panel" role="tabpanel" id="cat-{{ ci }}" aria-labelledby="tab-{{ ci }}"{{ ' hidden' if ci != 0 }}>
-      <div class="panel-head"><h2{% if name == "認証情報" %} id="credentials"{% elif name == "モデル" %} id="models"{% endif %}>{{ name }}</h2></div>
+      <div class="panel-head"><h2{% if name == "認証情報" %} id="credentials"{% endif %}>{{ name }}</h2></div>
       {% for r in rows if r.category == ci %}
       <div class="setting-row" data-row="{{ r.key }}">
         <div>
           <div class="setting-name"><label for="f-{{ r.id }}">{{ r.label }}</label> <span class="dirty-mark" data-dirty-mark hidden aria-label="変更あり">●</span></div>
-          <div class="sub" id="h-{{ r.id }}">{{ r.help }}</div>
+          {% if r.help %}<div class="sub" id="h-{{ r.id }}">{{ r.help }}</div>{% endif %}
         </div>
         <div class="setting-input">
           <div class="setting-line">
@@ -31,7 +31,7 @@
               {% for value, label in r.choices %}<option value="{{ value }}"{{ ' selected' if value == r.value }}>{{ label }}</option>{% endfor %}
             </select>
             {% elif r.kind in ("number", "int") %}
-            <input class="input input-num" id="f-{{ r.id }}" type="number" inputmode="decimal" step="{{ '1' if r.kind == 'int' else 'any' }}"{% if r.range %} min="{{ r.range[0] }}" max="{{ r.range[1] }}"{% endif %} value="{{ r.value }}" data-key="{{ r.key }}" data-kind="{{ r.kind }}" data-initial="{{ r.value }}" aria-describedby="h-{{ r.id }} e-{{ r.id }}">
+            <input class="input input-num{{ ' input-ident' if r.ident }}" id="f-{{ r.id }}" type="number" inputmode="decimal" step="{{ '1' if r.kind == 'int' else 'any' }}"{% if r.range %} min="{{ r.range[0] }}" max="{{ r.range[1] }}"{% endif %} value="{{ r.value }}" data-key="{{ r.key }}" data-kind="{{ r.kind }}" data-initial="{{ r.value }}" aria-describedby="h-{{ r.id }} e-{{ r.id }}">
             {% elif r.kind == "path" %}
             <div class="path-field">
               <input class="input input-path" id="f-{{ r.id }}" type="text" value="{{ r.value }}" readonly data-key="{{ r.key }}" data-kind="path" data-initial="{{ r.value }}" autocomplete="off" spellcheck="false" aria-describedby="h-{{ r.id }} e-{{ r.id }}">
@@ -45,22 +45,24 @@
           <div class="field-error" id="e-{{ r.id }}" role="alert" data-error-for="{{ r.key }}"></div>
         </div>
         <div class="when">
-          <div>反映：{{ r.when }}</div>
+          {# 反映時期は「保存したらすぐ」以外だけ、初期値は今の値と違うときだけ示す（ラベルとの重複を避ける）。 #}
+          {% if r.when not in ("保存後", "保存直後") %}<div>反映：{{ r.when }}</div>{% endif %}
           {% if r.pending %}<div><span class="pending-tag">再起動待ち</span> 稼働中の値 <span class="num">{{ r.effective|show }}</span></div>{% endif %}
-          <div>初期値 <span class="num">{{ r.default|show }}</span></div>
+          {% if r.default != r.value %}<div>初期値 <span class="num">{{ r.default|show }}</span></div>{% endif %}
         </div>
       </div>
       {% endfor %}
-      {% if name == "モデル" %}
-      <p class="sub panel-body">起動・推論・診断のときに自動では取得しません。取得はここで操作したときだけ行い、すぐに始まります（「設定を保存」は不要です）。拡張ASS用の2モデルはトークンなしで取得できます。</p>
+      {% if name == "音声字幕" %}
+      <div class="group-head" id="models"><h3>モデル</h3></div>
+      <p class="sub panel-body">自動では取得しません。［モデルを取得］を押すとすぐに始まります（保存は不要です）。</p>
       <div data-region="models" data-src="/api/v1/models" data-on="settings speech system">
-      {% for purpose_key, purpose_label in [("speech", "音声認識モデル"), ("extended_ass", "拡張ASSモデル（話者推定・未認識発話検出）")] %}
-      <div class="group-head"><h3>{{ purpose_label }}</h3></div>
+      {% for purpose_key, purpose_label in [("speech", "音声認識"), ("extended_ass", "拡張ASS（話者の推定）")] %}
+      <div class="group-head group-sub"><h4>{{ purpose_label }}</h4></div>
       {% for m in models if m.purpose == purpose_key %}
       <div class="setting-row" data-model-row="{{ m.name }}">
         <div>
-          <div class="setting-name">{{ m.label }} {% if m.purpose == "speech" and m.in_use %}{{ ui.badge("cmt", "使用中設定") }}{% elif m.purpose == "extended_ass" %}{{ ui.badge("idle", "拡張ASS必須") }}{% endif %}</div>
-          <div class="sub" data-model-meta>{{ m.repo_id }}{% if m.revision %} · rev {{ m.revision }}{% endif %}</div>
+          <div class="setting-name">{{ m.label }}{% if m.purpose == "speech" and m.in_use %} <span class="sub">（使用中）</span>{% endif %}</div>
+          <div class="sub" data-model-meta data-model-note="{{ model_notes.get(m.name, '') }}">{{ model_notes.get(m.name, '') }}{% if m.revision %} · rev {{ m.revision }}{% endif %}</div>
           <div class="field-error" data-model-error{{ ' hidden' if not m.error }}>{{ m.error or '' }}</div>
         </div>
         <div data-model-badge>
@@ -115,7 +117,7 @@
       {% endif %}
     </section>
     {% endfor %}
-    <div class="savebar">
+    <div class="savebar" id="savebar" data-idle>
       <div class="sub" id="settings-version" data-region="settings-version" data-src="/api/v1/settings" data-on="settings" role="status"></div>
       <span class="save-state" id="save-state" role="status"><span class="dirty-dot" id="dirty-dot" hidden></span><span id="save-text">変更なし</span></span>
       <div class="actions"><button type="button" class="btn" id="discard" disabled>変更を破棄</button><button type="button" class="btn btn-primary" id="save" disabled>設定を保存</button></div>
