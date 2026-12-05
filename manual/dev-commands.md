@@ -149,6 +149,14 @@ uv run --locked python scripts/generate_icons.py --check-only
 .\windows\client\build\run\LiveRecorder.exe --project-root (Get-Location).Path --self-test
 ```
 
+トレイの判定ロジック（health 応答の解釈、自動起動の登録状態、有限再起動）の単体試験は、製品の exe を作り直さずに次で実行します（Qt6::Test、CTest）。
+
+```powershell
+.\windows\client\build.ps1 -Test
+```
+
+Qt は `-QtPrefix`、環境変数 `QT_PREFIX`、PATH 上の `qtpaths6`／`qtpaths`、`C:\Qt` と `%LOCALAPPDATA%\Qt` の `msvc2022_64` の順に探します。MSVC x64 キット以外は使いません。
+
 `--check-only` は生成物を書き換えず、共通パレットからの再生成結果と一致するかを確認します。`--self-test` は 6 状態の ICO 読込と CLI の status 応答を確認し、`tray.log` へは書きません。
 
 ## 許可が必要な確認

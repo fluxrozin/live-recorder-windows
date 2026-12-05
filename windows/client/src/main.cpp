@@ -39,6 +39,8 @@
 #include <functional>
 #include <memory>
 
+#include "tray_logic.h"
+
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -354,22 +356,11 @@ private:
     }
 
     QString expectedRunCommand() const {
-        const QString exe = QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
-        const QString root = QDir::toNativeSeparators(projectRoot_);
-        return QStringLiteral("\"%1\" --project-root \"%2\"").arg(exe, root);
+        return tray::runCommandFor(QCoreApplication::applicationFilePath(), projectRoot_);
     }
 
     bool isPreviousRunCommand(const QString &command) const {
-        const auto parts = QProcess::splitCommand(command);
-        if (parts.size() != 3 || parts[1] != "--project-root")
-            return false;
-        const QFileInfo exe(QDir::fromNativeSeparators(parts[0]));
-        const QFileInfo root(QDir::fromNativeSeparators(parts[2]));
-        const QString registeredRoot = root.canonicalFilePath();
-        return exe.isAbsolute() && root.isAbsolute()
-            && exe.fileName().compare(QStringLiteral("LiveRecorder.exe"), Qt::CaseInsensitive) == 0
-            && !registeredRoot.isEmpty()
-            && registeredRoot.compare(QFileInfo(projectRoot_).canonicalFilePath(), Qt::CaseInsensitive) == 0;
+        return tray::classifyRunCommand(command, expectedRunCommand(), projectRoot_) == tray::RunRegistration::PreviousPath;
     }
 
     void refreshAutoStartCheck() {
@@ -780,74 +771,45 @@ private:
                 return;
             }
             const auto obj = QJsonDocument::fromJson(reply->readAll()).object();
-            const QString reportedRoot = QDir::cleanPath(QDir::fromNativeSeparators(obj.value("project_root").toString()));
-            const bool ownerOk = !instanceId_.isEmpty() && obj.value("instance_id").toString() == instanceId_
-                && reportedRoot.compare(QDir::cleanPath(projectRoot_), Qt::CaseInsensitive) == 0;
-            if (!ownerOk || !obj.value("ready").toBool()) {
+            const tray::HealthView view = tray::interpretHealth(obj, instanceId_, projectRoot_, configLoaded_, streamlinkWarnings_);
+            if (view.kind == tray::HealthView::Kind::Mismatch) {
                 openWebRequested_ = false;
                 recordingActive_ = -1;
                 pollTimer_.stop();
                 network_.clearConnectionCache();
                 logLine(QStringLiteral("health mismatch or not ready; refreshing status owner_ok=%1 ready=%2")
-                    .arg(ownerOk).arg(obj.value("ready").toBool()));
-                setVisualState("error", QStringLiteral("LiveRecorder — 対象不一致または準備未完了"), true);
+                    .arg(view.ownerOk).arg(view.ready));
+                setVisualState(view.stateKey, view.tooltip, view.showRecovery);
                 refreshStatus(StatusRefreshReason::HealthFailure);
                 return;
             }
             failureNotified_ = false;
-            const bool maintPending = obj.value("maintenance_pending").toBool(false);
-            const QString maintKind = obj.value("maintenance_kind").toString();
-            maintenanceMode_ = maintPending;
-            if (maintPending && maintKind == "restart" && !operationInFlight_) {
+            maintenanceMode_ = view.maintenancePending;
+            if (view.restartRequested && !operationInFlight_) {
                 openWebRequested_ = false;
                 logLine(QStringLiteral("staged restart detected via health; executing safe restart"));
                 onStop(true, false);
                 return;
             }
-            if (obj.value("recording_active").isBool()) {
-                webReady_ = configLoaded_ && !obj.value("stopping").toBool(true);
-                const auto warnings = obj.value("streamlink_warning_services");
-                if (warnings.isArray()) {
-                    QStringList current;
-                    QStringList newlyDegraded;
-                    for (const auto &entry : warnings.toArray()) {
-                        const auto service = entry.toString();
-                        const QString label = service == "tiktok" ? QStringLiteral("TikTok")
-                            : service == "twitcasting" ? QStringLiteral("ツイキャス") : QString{};
-                        if (label.isEmpty() || current.contains(label))
-                            continue;
-                        current.append(label);
-                        if (!streamlinkWarnings_.contains(label))
-                            newlyDegraded.append(label);
-                    }
-                    streamlinkWarnings_ = current;
-                    if (!selfTest_ && !newlyDegraded.isEmpty())
-                        tray_.showMessage(QStringLiteral("録画の連続失敗"),
-                            QStringLiteral("%1：Streamlink経路の状態をシステム画面で確認してください。")
-                                .arg(newlyDegraded.join(QStringLiteral("、"))),
-                            QSystemTrayIcon::Warning, 4000);
-                }
-                const QString warningTip = streamlinkWarnings_.isEmpty() ? QString{}
-                    : QStringLiteral("\n録画の連続失敗：%1").arg(streamlinkWarnings_.join(QStringLiteral("、")));
-                const bool rec = obj.value("recording_active").toBool();
-                const int recCount = obj.value("recording_count").toInt(0);
-                recordingActive_ = rec ? 1 : 0;
-                if (rec) {
-                    setVisualState("recording", QStringLiteral("LiveRecorder — 録画中（%1件）").arg(recCount) + warningTip, maintPending);
-                } else if (obj.value("processing_active").toBool()) {
-                    setVisualState("processing", QStringLiteral("LiveRecorder — 字幕後処理中") + warningTip, maintPending);
-                } else {
-                    setVisualState("monitoring", QStringLiteral("LiveRecorder — 待機中／監視中") + warningTip, maintPending);
-                }
-                if (openAfterCheck && webReady_ && !QDesktopServices::openUrl(QUrl(checkedUrl)))
-                    tray_.showMessage(QStringLiteral("管理画面を開けません"), checkedUrl, QSystemTrayIcon::Warning, 4000);
-                if (!openAfterCheck && openWebRequested_)
-                    pollHealth();
-            } else {
+            if (view.kind == tray::HealthView::Kind::Unknown) {
                 openWebRequested_ = false;
                 recordingActive_ = -1;
-                setVisualState("error", QStringLiteral("LiveRecorder — 録画状態不明"), true);
+                setVisualState(view.stateKey, view.tooltip, view.showRecovery);
+                return;
             }
+            webReady_ = view.webReady;
+            streamlinkWarnings_ = view.warnings;
+            if (!selfTest_ && !view.newlyDegraded.isEmpty())
+                tray_.showMessage(QStringLiteral("録画の連続失敗"),
+                    QStringLiteral("%1：Streamlink経路の状態をシステム画面で確認してください。")
+                        .arg(view.newlyDegraded.join(QStringLiteral("、"))),
+                    QSystemTrayIcon::Warning, 4000);
+            recordingActive_ = view.recordingActive;
+            setVisualState(view.stateKey, view.tooltip, view.showRecovery);
+            if (openAfterCheck && webReady_ && !QDesktopServices::openUrl(QUrl(checkedUrl)))
+                tray_.showMessage(QStringLiteral("管理画面を開けません"), checkedUrl, QSystemTrayIcon::Warning, 4000);
+            if (!openAfterCheck && openWebRequested_)
+                pollHealth();
         });
     }
 
@@ -1005,13 +967,15 @@ private:
 
     void scheduleFiniteRestart() {
         statusSyncTimer_.stop();
-        if (retryIndex_ >= restartDelaysSec_.size()) {
+        const auto delay = tray::restartDelayAt(restartDelaysSec_, retryIndex_);
+        if (!delay) {
             logLine(QStringLiteral("finite restart budget exhausted"));
             setVisualState("error", QStringLiteral("LiveRecorder — 自動再起動の上限に達しました"), true);
             scheduleStatusSync();
             return;
         }
-        const int sec = restartDelaysSec_[retryIndex_++];
+        ++retryIndex_;
+        const int sec = *delay;
         logLine(QStringLiteral("scheduling restart attempt=%1 delay=%2s").arg(retryIndex_).arg(sec));
         setVisualState("transition", QStringLiteral("LiveRecorder — %1秒後に再起動を再試行").arg(sec));
         retryTimer_.start(sec * 1000);
