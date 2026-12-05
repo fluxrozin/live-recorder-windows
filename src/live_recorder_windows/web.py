@@ -343,6 +343,20 @@ def subtitle_matrix(row) -> list[dict]:
     return cells
 
 
+# 配信者一覧の表示切替（UI再設計B）。空は「すべて」。
+STREAMER_VIEWS = ("", "live", "error", "off")
+
+
+def streamer_view_match(row: dict, view: str) -> bool:
+    if view == "live":
+        return bool(row["monitoring_enabled"]) and row["monitor_state"] == "LIVE"
+    if view == "error":
+        return bool(row["monitoring_enabled"]) and row["monitor_state"] in ("ERROR", "UNKNOWN") and bool(row.get("last_error"))
+    if view == "off":
+        return not row["monitoring_enabled"]
+    return True
+
+
 def monitor_resolved(state: str, reason: str | None = None) -> bool:
     """配信中件数を未確認にしないでよいか。配信不可は配信していない事実として扱う。"""
     return state in {"LIVE", "OFFLINE"} or (state == "UNKNOWN" and reason == USER_NOT_FOUND_REASON)
@@ -393,7 +407,7 @@ class Web:
         for path, handler in {
             "/": self.dashboard, "/streamers": self.streamers_page, "/recordings": self.recordings,
             "/streamers/{streamer_id}": self.streamer_detail_page,
-            "/partials/streamers/{streamer_id}": self.partial_streamer_detail,
+            "/partials/streamers/{streamer_id}/panel": self.partial_streamer_panel,
             "/subtitles": self.subtitles_page, "/search": self.subtitle_search_page,
             "/subtitles/session/{session_id}": self.subtitle_session_page,
             "/subtitles/{segment_id}": self.subtitle_viewer_page,
@@ -1092,16 +1106,22 @@ class Web:
         query = (params.get("q") or "").strip()[:100]
         if platform not in ("", "tiktok", "twitcasting") or monitoring not in ("", "on", "off"):
             raise Rejected(422, "絞り込み条件が不正です")
+        view = params.get("view") or ""
+        if view not in STREAMER_VIEWS:
+            raise Rejected(422, "絞り込み条件が不正です")
         order_mode = self.settings["web"]["streamer_order_mode"]
         rows, revision = streamer_svc.list_streamers(
             self.service.engine, order_mode=order_mode, platform=platform or None,
             monitoring=monitoring or None, query=query or None,
         )
         self._decorate_streamers(rows)
-        filtered = bool(platform or monitoring or query)
+        # 表示の切替（すべて／配信中／エラー／監視OFF）は、サービス・検索で絞った件数から数える。
+        counts = {key: sum(1 for row in rows if streamer_view_match(row, key)) for key in STREAMER_VIEWS}
+        rows = [row for row in rows if streamer_view_match(row, view)]
+        filtered = bool(platform or monitoring or query or view)
         return {
             "rows": rows, "order_revision": revision, "order_mode": order_mode,
-            "platform": platform, "monitoring": monitoring, "q": query,
+            "platform": platform, "monitoring": monitoring, "q": query, "view": view, "view_counts": counts,
             "can_reorder": (order_mode == "custom" and not filtered and len(rows) > 1),
             "filtered": filtered,
             "config_revision": hashlib.sha256(self.service.target.config.read_bytes()).hexdigest(),
@@ -1118,7 +1138,16 @@ class Web:
                 ).where(sessions.c.ended_at.is_(None), sessions.c.mode == "auto")).all()
             }
             suppressed = suppressed_reasons(connection)
+            recordings = {
+                (row.platform, row.account): int(row.n)
+                for row in connection.execute(sa.select(
+                    broadcasts.c.platform, broadcasts.c.account, sa.func.count(sessions.c.id).label("n"),
+                ).select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)).group_by(
+                    broadcasts.c.platform, broadcasts.c.account,
+                )).all()
+            }
         for row in rows:
+            row["recordings"] = recordings.get((row["platform"], row["normalized_id"]), 0)
             act = active_map.get((row["platform"], row["normalized_id"]))
             row["active_session"] = act
             row["recording_active"] = bool(act and act["recording"])
@@ -1150,21 +1179,23 @@ class Web:
             "stats": self.recorder.broadcaster_stats(row["platform"], row["normalized_id"]),
         }
 
-    async def streamer_detail_page(self, streamer_id: str):
+    async def streamer_detail_page(self, streamer_id: str, request: Request):
+        """配信者の直接URLは、その行を選んだ一覧（右の詳細パネル）を返す。"""
         model = self._streamer_detail_model(streamer_id)
         if model is None:
             return self.error_page(404, "対象の配信者が見つかりません")
-        return self.render("streamer_detail.html", **self.frame("users", "配信者", crumbs=[("配信者", "/streamers")]), **model)
+        return self.render("streamers.html", **self.frame("users", "配信者", page_title=f"{model['r']['display_name']} | 配信者"),
+                           **self.streamers_model(request), panel=model)
 
-    async def partial_streamer_detail(self, streamer_id: str):
+    async def partial_streamer_panel(self, streamer_id: str):
         model = self._streamer_detail_model(streamer_id)
         if model is None:
-            return HTMLResponse('<div class="empty"><h2>この配信者は一覧にありません</h2>'
-                                '<p><a href="/streamers">配信者一覧へ</a></p></div>')
-        return self.render("_streamer_detail_body.html", **model)
+            return HTMLResponse('<div class="empty-state"><b>この配信者は一覧にありません</b>'
+                                '<a href="/streamers">選択を外す</a></div>')
+        return self.render("_streamer_panel.html", **model)
 
     async def streamers_page(self, request: Request):
-        return self.render("streamers.html", **self.frame("users", "配信者"), **self.streamers_model(request))
+        return self.render("streamers.html", **self.frame("users", "配信者"), **self.streamers_model(request), panel=None)
 
     async def partial_streamers(self, request: Request):
         return self.render("_streamers_table.html", **self.streamers_model(request))

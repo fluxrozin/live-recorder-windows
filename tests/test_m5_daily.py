@@ -288,23 +288,27 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
         mode_rev = client.get("/api/v1/streamers").json()["order_revision"]
         config_rev = client.get("/api/v1/settings").json()["revision"]
         assert client.put("/api/v1/streamers/order-mode", json={"mode": "custom", "revision": mode_rev, "config_revision": config_rev}, headers=headers).status_code == 200
-        # 一覧の行は配信者詳細へのリンク。履歴は行のメニュー、最終配信・最終録画は詳細だけに出す。
+        # 一覧の行は選ぶと右の詳細パネルを開く（名前は /streamers/{id} へのリンク）。録画への導線は行のメニュー。
         listed = client.get("/streamers").text
-        assert f'class="rich-name row-link" href="/streamers/{s2_id}"' in listed
-        assert 'aria-label="ベータ の録画履歴"' in listed
-        assert "最終確認 / 録画" not in listed and "配信 記録なし" not in listed
+        assert f'href="/streamers/{s2_id}" data-panel-open="{s2_id}"' in listed
+        assert 'aria-label="ベータ の録画"' in listed
+        assert 'data-region="streamer-panel"' not in listed  # 未選択ではパネルは閉じている
+        # 直接URLは、その行を選んだ一覧と詳細パネルを返す。
         detail = client.get(f"/streamers/{s1_id}")
         assert detail.status_code == 200
-        for text in ("取得セッション", "合計録画時間", "平均録画時間", "合計サイズ", "保存コメント", "最終配信", "最終録画"):
+        assert 'class="split has-panel"' in detail.text and f'data-src="/partials/streamers/{s1_id}/panel"' in detail.text
+        assert f'class="row-link sel" data-streamer-id="{s1_id}"' in detail.text
+        for text in ("合計の長さ", "サイズ", "コメント", "最終配信", "最終録画", "録画一覧で見る"):
             assert text in detail.text
         assert "account=tiktok/alpha_1" in detail.text
-        assert client.get(f"/partials/streamers/{s1_id}").status_code == 200
+        assert client.get(f"/partials/streamers/{s1_id}/panel").status_code == 200
         assert client.get("/streamers/999999").status_code == 404
         assert client.get("/streamers/abc").status_code == 404
+        assert client.get("/streamers?view=bad").status_code == 422
 
         assert client.delete(f"/api/v1/streamers/{s1_id}", headers=headers).status_code == 200
         assert client.get(f"/streamers/{s1_id}").status_code == 404
-        assert "この配信者は一覧にありません" in client.get(f"/partials/streamers/{s1_id}").text
+        assert "この配信者は一覧にありません" in client.get(f"/partials/streamers/{s1_id}/panel").text
     finally:
         engine.dispose()
 

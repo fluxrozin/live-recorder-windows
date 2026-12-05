@@ -875,3 +875,25 @@ dl.kv2 dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
   .banner { grid-template-columns: 20px minmax(0, 1fr); }
   .banner > .actions { grid-column: 2; }
 }
+
+/* 配信者（UI再設計B）：全幅の一覧＋右の詳細パネル */
+.head-meta { font-size: var(--lr-fs-aux); }
+.toolbar-search { width: 280px; }
+.select-sm { min-height: var(--lr-control-h-sm); padding-top: 0; padding-bottom: 0; width: auto; }
+.reorder-bar { display: flex; align-items: center; gap: 8px; padding: 8px 16px; border-bottom: 1px solid var(--lr-border); }
+.streamer-table .toggle-name { display: none; }
+.streamer-table .toggle { justify-content: center; }
+.streamer-table .who .cell2 { max-width: 320px; }
+.streamer-table .monitor-reason { max-width: 260px; }
+.streamer-table td.w-act .row-menu { display: inline-block; }
+.sidepanel .avatar { width: 32px; height: 32px; flex: none; }
+.sidepanel .cell2 h2 { font-size: 1.125rem; font-weight: 600; margin: 0; overflow-wrap: anywhere; }
+.sidepanel .streamer-detail { display: flex; flex-direction: column; gap: 12px; }
+.panel-actions { display: flex; align-items: center; gap: 8px; }
+.panel-state { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; }
+.panel-state .toggle-name { display: inline; }
+.sidepanel .facts { padding: 12px 16px; gap: 8px 24px; }
+.sidepanel dl.kv2 { padding: 4px 0 0; }
+/* パネルを開いているときは一覧の補助列を畳み、名前と状態・切替を残す */
+.split.has-panel .col-wide { display: none; }
+@media (max-width: 1279px) { .split.has-panel .col-wide { display: table-cell; } }

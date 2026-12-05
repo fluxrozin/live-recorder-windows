@@ -1962,10 +1962,10 @@
       return;
     }
     // 並べ替え中の名前は詳細へのリンクではなく、行の一部として扱う。
-    if (reorder.status !== "idle" && event.target.closest(".row-link")) event.preventDefault();
+    if (reorder.status !== "idle" && event.target.closest("[data-panel-open]")) event.preventDefault();
     if (reorder.status === "editing" && reorder.mode === "pointer") {
       const row = event.target.closest("tr[data-streamer-id]");
-      if (row && !event.target.closest("button, input, label, a:not(.row-link)")) {
+      if (row && !event.target.closest("button, input, label, summary, a:not([data-panel-open])")) {
         const idx = reorder.draft.indexOf(Number(row.dataset.streamerId));
         if (idx >= 0) { moveReorder(idx); commitReorder(); }
         return;
@@ -2545,11 +2545,75 @@
       try {
         const result = await api("DELETE", `/api/v1/streamers/${dialog.dataset.streamerId}`);
         // 詳細画面で削除したときは、対象がなくなるので一覧へ戻る。
-        if (result.ok && $(".streamer-detail")) window.location.assign("/streamers");
-        else if (result.ok) { dialog.close(); toast("配信者を削除しました（履歴は保持されます）"); markRegions(["streamers"]); }
+        if (result.ok && $(`#streamer-panel .streamer-detail[data-streamer-id="${dialog.dataset.streamerId}"]`)) closeStreamerPanel();
+        if (result.ok) { dialog.close(); toast("配信者を削除しました（履歴は保持されます）"); markRegions(["streamers"]); }
         else $("#sd-err").textContent = errorText(result);
       } finally { submit.disabled = false; }
     });
+  }
+
+  // ---------- 配信者の詳細パネル（全幅一覧の右。1280px未満はドロワー）。選択はURLと同期する ----------
+  const streamerSplit = $("#streamer-split");
+  function streamerListUrl() {
+    const src = regionEl("streamers")?.dataset.src || "/partials/streamers";
+    const query = src.split("?")[1] || "";
+    return `/streamers${query ? `?${query}` : ""}`;
+  }
+  function markStreamerSelection() {
+    const panel = $("#streamer-panel");
+    const id = panel && !panel.hidden ? $(".streamer-detail", panel)?.dataset.streamerId : null;
+    for (const row of $$("#streamers-tbody tr[data-streamer-id]")) {
+      const selected = row.dataset.streamerId === id;
+      row.classList.toggle("sel", selected);
+      if (selected) row.setAttribute("aria-current", "true"); else row.removeAttribute("aria-current");
+    }
+  }
+  function closeStreamerPanel() {
+    const panel = $("#streamer-panel");
+    if (!panel || panel.hidden) return;
+    const opener = $(`#streamers-tbody [data-panel-open="${CSS.escape($(".streamer-detail", panel)?.dataset.streamerId || "")}"]`);
+    panel.hidden = true;
+    panel.replaceChildren();
+    for (const name of ["data-region", "data-on", "data-src", "aria-label"]) panel.removeAttribute(name);
+    streamerSplit.classList.remove("has-panel");
+    history.replaceState(null, "", streamerListUrl());
+    document.title = "配信者 | LiveRecorder";
+    markStreamerSelection();
+    opener?.focus();
+  }
+  async function openStreamerPanel(id) {
+    const panel = $("#streamer-panel");
+    const src = `/partials/streamers/${encodeURIComponent(id)}/panel`;
+    const response = await fetch(src, { cache: "no-store", signal: AbortSignal.timeout(TIMEOUT) }).catch(() => null);
+    if (!response) { toast("詳細を読み込めませんでした", true); return; }
+    panel.innerHTML = await response.text();
+    Object.assign(panel.dataset, { region: "streamer-panel", on: "streamers sessions history", src });
+    const name = $(".streamer-detail", panel)?.dataset.name;
+    if (name) panel.setAttribute("aria-label", `${name} の詳細`);
+    panel.hidden = false;
+    streamerSplit.classList.add("has-panel");
+    const query = streamerListUrl().split("?")[1];
+    history.replaceState(null, "", `/streamers/${id}${query ? `?${query}` : ""}`);
+    if (name) document.title = `${name} | 配信者 | LiveRecorder`;
+    markStreamerSelection();
+    $("#panel-title", panel)?.setAttribute("tabindex", "-1");
+    if (matchMedia("(max-width: 1279px)").matches) $("#panel-title", panel)?.focus();
+  }
+  if (streamerSplit) {
+    streamerSplit.addEventListener("click", (event) => {
+      if (event.target.closest("[data-panel-close]")) { event.preventDefault(); closeStreamerPanel(); return; }
+      if (reorder.status !== "idle") return;
+      if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      const link = event.target.closest("[data-panel-open]");
+      const row = event.target.closest("#streamers-tbody tr[data-streamer-id]");
+      if (!link && (!row || event.target.closest("button, input, label, summary, details, a"))) return;
+      event.preventDefault();
+      openStreamerPanel(link ? link.dataset.panelOpen : row.dataset.streamerId);
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && !$("dialog[open]") && !event.target.closest?.("details[open]")) closeStreamerPanel();
+    });
+    new MutationObserver(markStreamerSelection).observe(regionEl("streamers"), { childList: true });
   }
 
   // ---------- M6 保守操作（アーカイブ削除。照合ボタンは領域更新後も効くよう文書へ委譲） ----------

@@ -69,7 +69,7 @@ Webのコードを別リポジトリやWindows側へ置かない。画面とJSON
 | ------------------------- | -------------------------------- | -------------------------------------------------- | ----------------- |
 | `/`                       | ホーム                           | `web.py` → `webui/templates/dashboard.html`        | HTML              |
 | `/streamers`              | 配信者一覧・追加／編集           | `web.py` → `webui/templates/streamers.html`        | HTML              |
-| `/streamers/{id}`         | 配信者詳細（状態・統計）         | `web.py` → `webui/templates/streamer_detail.html`  | HTML              |
+| `/streamers/{id}`         | 該当行を選んだ配信者一覧（右の詳細パネル付き。パネル部分は `/partials/streamers/{id}/panel`） | `web.py` → `webui/templates/streamers.html`  | HTML              |
 | `/recordings`             | 録画履歴                         | `web.py` → `webui/templates/recordings.html`       | HTML              |
 | `/recordings/{id}`        | 配信セッション詳細               | `web.py` → `webui/templates/recording_detail.html` | HTML              |
 | `/subtitles`              | 字幕の区間一覧                   | `web.py` → `webui/templates/subtitles.html`        | HTML              |
