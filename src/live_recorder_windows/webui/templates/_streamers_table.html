@@ -20,7 +20,7 @@
           <th scope="col" class="col-account">配信者</th>
           <th scope="col" class="col-state">配信・稼働状態</th>
           <th scope="col" class="col-settings">監視・自動録画</th>
-          <th scope="col" class="col-last">最終確認 / 録画</th>
+          <th scope="col" class="col-last">最終確認</th>
           <th scope="col" class="right">操作</th>
         </tr>
       </thead>
@@ -48,9 +48,10 @@
             <div class="person">
               {{ ui.avatar(r.display_name, r.platform ~ ":" ~ r.normalized_id) }}
               <div>
-                <strong>{{ r.display_name }}</strong>
-                <div class="sub">{{ r.platform|svc }} · @{{ r.normalized_id }} · <a href="/recordings?platform={{ r.platform }}&account={{ (r.platform ~ '/' ~ r.normalized_id)|urlencode }}">履歴</a></div>
-                <div class="sub last-seen-inline">確認 {% set rel = r.last_checked_at|ago %}{% if not r.last_checked_at %}未確認{% elif rel %}{{ rel }}<span class="muted">（<time datetime="{{ r.last_checked_at }}">{{ r.last_checked_at|dt("%Y/%m/%d %H:%M:%S") }}</time>）</span>{% else %}<time datetime="{{ r.last_checked_at }}">{{ r.last_checked_at|dt("%Y/%m/%d %H:%M:%S") }}</time>{% endif %} · 配信 {{ r.last_live_at|dt("%Y/%m/%d %H:%M:%S") if r.last_live_at else "記録なし" }} · 録画 {{ r.last_recorded_at|dt("%Y/%m/%d %H:%M:%S") if r.last_recorded_at else "記録なし" }}</div>
+                {# 行全体を配信者詳細へのリンクにする（名前リンクを行いっぱいに広げ、操作部品は上に置く）。 #}
+                <a class="rich-name row-link" href="/streamers/{{ r.id }}">{{ r.display_name }}</a>
+                <div class="sub">{{ r.platform|svc }} · @{{ r.normalized_id }}</div>
+                <div class="sub last-seen-inline">確認 {% set rel = r.last_checked_at|ago %}{% if not r.last_checked_at %}未確認{% elif rel %}{{ rel }}<span class="muted">（<time datetime="{{ r.last_checked_at }}">{{ r.last_checked_at|dt("%Y/%m/%d %H:%M:%S") }}</time>）</span>{% else %}<time datetime="{{ r.last_checked_at }}">{{ r.last_checked_at|dt("%Y/%m/%d %H:%M:%S") }}</time>{% endif %}</div>
               </div>
             </div>
           </td>
@@ -65,24 +66,25 @@
             <div class="sub monitor-reason">{{ r.last_error|probe_reason }}{% if (r.consecutive_failures or 0) > 1 %}（連続 {{ r.consecutive_failures }} 回）{% endif %}</div>
             {% endif %}
           </td>
-          <td>
+          <td class="cell-settings">
             <div class="toggle-pair">
               {{ ui.row_toggle("data-toggle-mon", r.id, r.monitoring_enabled, "監視", r.display_name ~ " の監視") }}
               {{ ui.row_toggle("data-toggle-rec", r.id, r.recording_enabled, "自動録画", r.display_name ~ " の自動録画（コメント収集含む）", not r.monitoring_enabled) }}
             </div>
           </td>
           <td class="num last-seen">
-            <div>確認 {% set rel = r.last_checked_at|ago %}{% if not r.last_checked_at %}未確認{% elif rel %}{{ rel }}<span class="muted">（<time datetime="{{ r.last_checked_at }}">{{ r.last_checked_at|dt("%Y/%m/%d %H:%M:%S") }}</time>）</span>{% else %}<time datetime="{{ r.last_checked_at }}">{{ r.last_checked_at|dt("%Y/%m/%d %H:%M:%S") }}</time>{% endif %}</div>
-            <div class="sub">配信 {{ r.last_live_at|dt("%Y/%m/%d %H:%M:%S") if r.last_live_at else "記録なし" }} · 録画 {{ r.last_recorded_at|dt("%Y/%m/%d %H:%M:%S") if r.last_recorded_at else "記録なし" }}</div>
+            {% set rel = r.last_checked_at|ago %}{% if not r.last_checked_at %}未確認{% elif rel %}{{ rel }}<span class="muted">（<time datetime="{{ r.last_checked_at }}">{{ r.last_checked_at|dt("%Y/%m/%d %H:%M:%S") }}</time>）</span>{% else %}<time datetime="{{ r.last_checked_at }}">{{ r.last_checked_at|dt("%Y/%m/%d %H:%M:%S") }}</time>{% endif %}
           </td>
-          <td class="right nowrap">
+          <td class="right nowrap cell-actions">
             <span class="actions actions-end">
               <button type="button" class="btn btn-sm" data-check-streamer="{{ r.id }}"{{ ' disabled' if not r.monitoring_enabled }} aria-label="{{ r.display_name }} の配信状態を今すぐ確認">今すぐ確認</button>
-              {# 編集・削除は行末のメニューにまとめ、削除を常時目立たせない。 #}
+              {# 履歴・編集・削除は行末のメニューにまとめ、削除を常時目立たせない。 #}
               <details class="menu row-menu" data-view-id="streamer-menu-{{ r.id }}">
                 <summary class="btn btn-sm" aria-label="{{ r.display_name }} のその他の操作">…</summary>
                 <div class="menu-body">
+                  <a class="btn btn-sm" href="/recordings?platform={{ r.platform }}&account={{ (r.platform ~ '/' ~ r.normalized_id)|urlencode }}" aria-label="{{ r.display_name }} の録画履歴">録画履歴</a>
                   <button type="button" class="btn btn-sm" data-edit-streamer="{{ r.id }}" aria-label="{{ r.display_name }} を編集">編集</button>
+                  <hr class="menu-sep">
                   <button type="button" class="btn btn-sm btn-danger" data-del-streamer="{{ r.id }}" data-del-name="{{ r.display_name }}" aria-label="{{ r.display_name }} を削除">削除</button>
                 </div>
               </details>

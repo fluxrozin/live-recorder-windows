@@ -833,6 +833,28 @@ class Recorder:
             rows = connection.execute(query.order_by(sessions.c.started_at.desc(), sessions.c.id.desc()).limit(size).offset((page - 1) * size))
             return [dict(row._mapping) for row in rows], total
 
+    def broadcaster_stats(self, platform: str, account: str) -> dict:
+        """配信者（サービス＋ID）単位の取得実績。進行中を含み、録画時間とサイズは確定した動画だけを足す。"""
+        owned = sa.and_(broadcasts.c.platform == platform, broadcasts.c.account == account)
+        joined = sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
+        valid = joined.join(segments, sa.and_(segments.c.session_id == sessions.c.id, segments.c.state == "valid"))
+        with self.engine.connect() as connection:
+            total, first, latest = connection.execute(sa.select(
+                sa.func.count(), sa.func.min(sessions.c.started_at), sa.func.max(sessions.c.started_at),
+            ).select_from(joined).where(owned)).one()
+            recorded, duration, size = connection.execute(sa.select(
+                sa.func.count(sa.distinct(sessions.c.id)), sa.func.sum(segments.c.duration_ms),
+                sa.func.sum(segments.c.size_bytes),
+            ).select_from(valid).where(owned)).one()
+            saved = connection.scalar(sa.select(sa.func.count()).select_from(
+                joined.join(comments, comments.c.session_id == sessions.c.id),
+            ).where(owned)) or 0
+        return {
+            "sessions": total, "recorded": recorded, "duration_ms": duration, "size_bytes": size,
+            "average_ms": duration // recorded if recorded and duration is not None else None,
+            "comments": saved, "first_started_at": first, "latest_started_at": latest,
+        }
+
     def detail(self, session_id: str) -> dict | None:
         with self.engine.connect() as connection:
             row = connection.execute(sa.select(

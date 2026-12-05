@@ -152,7 +152,7 @@ def scenario_pages(scenario: str) -> list[str]:
     pages = ["/", "/streamers", "/recordings", "/subtitles", "/subtitles/search", "/system", "/logs", "/settings"]
     if scenario != "empty":
         sid = DETAIL_SESSION
-        pages += [f"/recordings/{sid}", f"/subtitles/{sid}", f"/subtitles/session/{sid}", "/subtitles/search?q=%E3%81%93"]
+        pages += ["/streamers/1", f"/recordings/{sid}", f"/subtitles/{sid}", f"/subtitles/session/{sid}", "/subtitles/search?q=%E3%81%93"]
     if scenario == "stress":
         sid = STRESS_SESSION
         pages += [f"/recordings/{sid}", f"/subtitles/{sid}", f"/subtitles/session/{sid}?author=same_name_1&author_mode=id_exact"]

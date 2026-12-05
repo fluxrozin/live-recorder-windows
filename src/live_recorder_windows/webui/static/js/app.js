@@ -1946,9 +1946,11 @@
       else { moveReorder(reorder.draft.indexOf(id)); }
       return;
     }
+    // 並べ替え中の名前は詳細へのリンクではなく、行の一部として扱う。
+    if (reorder.status !== "idle" && event.target.closest(".row-link")) event.preventDefault();
     if (reorder.status === "editing" && reorder.mode === "pointer") {
       const row = event.target.closest("tr[data-streamer-id]");
-      if (row && !event.target.closest("button, input, label, a")) {
+      if (row && !event.target.closest("button, input, label, a:not(.row-link)")) {
         const idx = reorder.draft.indexOf(Number(row.dataset.streamerId));
         if (idx >= 0) { moveReorder(idx); commitReorder(); }
         return;
@@ -1971,7 +1973,7 @@
     }
     const editBtn = event.target.closest("[data-edit-streamer]");
     if (editBtn) {
-      const row = editBtn.closest("tr[data-streamer-id]");
+      const row = editBtn.closest("[data-streamer-id]");
       const dialog = $("#streamer-edit-dialog");
       dialog.dataset.streamerId = row.dataset.streamerId;
       $("#se-target").textContent = `${row.dataset.platform} · @${row.dataset.nid}（IDは変更できません）`;
@@ -2527,7 +2529,9 @@
       const submit = $("#sd-submit"); submit.disabled = true;
       try {
         const result = await api("DELETE", `/api/v1/streamers/${dialog.dataset.streamerId}`);
-        if (result.ok) { dialog.close(); toast("配信者を削除しました（履歴は保持されます）"); markRegions(["streamers"]); }
+        // 詳細画面で削除したときは、対象がなくなるので一覧へ戻る。
+        if (result.ok && $(".streamer-detail")) window.location.assign("/streamers");
+        else if (result.ok) { dialog.close(); toast("配信者を削除しました（履歴は保持されます）"); markRegions(["streamers"]); }
         else $("#sd-err").textContent = errorText(result);
       } finally { submit.disabled = false; }
     });

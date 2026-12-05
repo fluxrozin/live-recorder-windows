@@ -1,0 +1,99 @@
+{% import "_ui.html" as ui %}
+{# 切替・確認・編集・削除は一覧の行と同じ data 属性で同じ処理につなぐ。 #}
+{% set history_url = "/recordings?platform=" ~ r.platform ~ "&account=" ~ ((r.platform ~ "/" ~ r.normalized_id)|urlencode) %}
+<div class="stack streamer-detail" data-streamer-id="{{ r.id }}" data-name="{{ r.display_name }}" data-platform="{{ r.platform }}" data-nid="{{ r.normalized_id }}" data-mon="{{ 'true' if r.monitoring_enabled else 'false' }}" data-rec="{{ 'true' if r.recording_enabled else 'false' }}" data-auto-live="{{ 'true' if r.auto_open else 'false' }}">
+  <div class="page-head">
+    <div class="person">
+      {{ ui.avatar(r.display_name, r.platform ~ ":" ~ r.normalized_id) }}
+      <div>
+        <h1>{{ r.display_name }}</h1>
+        <div class="sub">{{ r.platform|svc }} · @{{ r.normalized_id }}</div>
+      </div>
+    </div>
+    <div class="actions">
+      <a class="btn" href="/streamers">配信者一覧へ戻る</a>
+      <button type="button" class="btn" data-check-streamer="{{ r.id }}"{{ ' disabled' if not r.monitoring_enabled }}>今すぐ確認</button>
+      <button type="button" class="btn" data-edit-streamer="{{ r.id }}">編集</button>
+      <button type="button" class="btn btn-danger" data-del-streamer="{{ r.id }}" data-del-name="{{ r.display_name }}">削除</button>
+    </div>
+  </div>
+  <span class="field-error" data-action-notice="check:{{ r.id }}" role="status" hidden></span>
+
+  <section class="panel" aria-labelledby="sd-state-title">
+    <div class="panel-head"><h2 id="sd-state-title">現在の状態と設定</h2></div>
+    <span class="badges">
+      {% set kind, label = monitor_badge(r.monitor_state, r.last_error) %}
+      {{ ui.badge(kind, label, r.monitor_state == "LIVE") }}
+      {% if r.active_session %}{{ ui.session_badges(r.active_session) }}{% elif r.auto_hold %}{{ ui.badge("warn", r.auto_hold) }}{% endif %}
+    </span>
+    {% if r.monitoring_enabled and r.monitor_state in ("ERROR", "UNKNOWN") and r.last_error %}
+    <div class="sub monitor-reason">{{ r.last_error|probe_reason }}{% if (r.consecutive_failures or 0) > 1 %}（連続 {{ r.consecutive_failures }} 回）{% endif %}</div>
+    {% endif %}
+    {% if r.active_session and r.active_session.registered %}<p><a href="/recordings/{{ r.active_session.id }}">進行中の録画セッションを見る</a></p>{% endif %}
+    <div class="toggle-pair">
+      {{ ui.row_toggle("data-toggle-mon", r.id, r.monitoring_enabled, "監視", r.display_name ~ " の監視") }}
+      {{ ui.row_toggle("data-toggle-rec", r.id, r.recording_enabled, "自動録画", r.display_name ~ " の自動録画（コメント収集含む）", not r.monitoring_enabled) }}
+    </div>
+    <dl class="kv">
+      <div><dt>最終確認</dt><dd class="num">{% set rel = r.last_checked_at|ago %}{% if not r.last_checked_at %}未確認{% elif rel %}{{ rel }}<span class="muted">（<time datetime="{{ r.last_checked_at }}">{{ r.last_checked_at|dt("%Y/%m/%d %H:%M:%S") }}</time>）</span>{% else %}<time datetime="{{ r.last_checked_at }}">{{ r.last_checked_at|dt("%Y/%m/%d %H:%M:%S") }}</time>{% endif %}</dd></div>
+      <div><dt>最終配信</dt><dd class="num">{{ r.last_live_at|dt("%Y/%m/%d %H:%M:%S") if r.last_live_at else "記録なし" }}</dd></div>
+      <div><dt>最終録画</dt><dd class="num">{{ r.last_recorded_at|dt("%Y/%m/%d %H:%M:%S") if r.last_recorded_at else "記録なし" }}</dd></div>
+      <div><dt>登録日時</dt><dd class="num">{{ r.created_at|dt("%Y/%m/%d %H:%M:%S") }}</dd></div>
+    </dl>
+  </section>
+
+  <section aria-labelledby="sd-stats-title">
+    <h2 id="sd-stats-title" class="sr-only">統計</h2>
+    <div class="metrics">
+      <div class="metric">
+        <p class="metric-label">取得セッション</p>
+        <p class="metric-value num">{{ stats.sessions|num }}</p>
+        <p class="metric-hint">録画あり {{ stats.recorded|num }}</p>
+      </div>
+      <div class="metric">
+        <p class="metric-label">合計録画時間</p>
+        <p class="metric-value num">{{ stats.duration_ms|hms(ms=True) }}</p>
+        <p class="metric-hint">確定した動画のみ</p>
+      </div>
+      <div class="metric">
+        <p class="metric-label">平均録画時間</p>
+        <p class="metric-value num">{{ stats.average_ms|hms(ms=True) }}</p>
+        <p class="metric-hint">録画あり1件あたり</p>
+      </div>
+      <div class="metric">
+        <p class="metric-label">合計サイズ</p>
+        <p class="metric-value num">{{ stats.size_bytes|size }}</p>
+        <p class="metric-hint">確定した動画のみ</p>
+      </div>
+      <div class="metric">
+        <p class="metric-label">保存コメント</p>
+        <p class="metric-value num">{{ stats.comments|num }}</p>
+        <p class="metric-hint">件</p>
+      </div>
+    </div>
+    {% if stats.first_started_at %}
+    <p class="sub">取得の記録：{{ stats.first_started_at|dt("%Y/%m/%d %H:%M") }} 〜 {{ stats.latest_started_at|dt("%Y/%m/%d %H:%M") }}</p>
+    {% endif %}
+  </section>
+
+  <section class="panel panel-grouped" aria-labelledby="sd-history-title">
+    <div class="panel-head"><h2 id="sd-history-title">直近の録画</h2><a class="btn btn-sm" href="{{ history_url }}">録画履歴をすべて見る</a></div>
+    {% if history %}
+    <ul class="rich-rows" role="list" aria-label="直近の録画セッション">
+      {% for h in history %}
+      <li class="hist-row" data-session="{{ h.id }}">
+        <div class="person"><div>
+          <a href="/recordings/{{ h.id }}">{{ (h.title or "")|trim or "無題" }}</a>
+          <div class="sub"><span class="num">{{ h.started_at|dt("%Y/%m/%d %H:%M:%S") }}</span> · {{ h.mode|mode }}</div>
+        </div></div>
+        <span class="num" aria-label="録画時間 {{ h.duration_ms|hms(ms=True) }}">{{ h.duration_ms|hms(ms=True) }}</span>
+        <span class="num" aria-label="サイズ {{ h.size_bytes|size }}">{{ h.size_bytes|size }}</span>
+        {{ ui.history_badges(h) }}
+      </li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <div class="empty"><h2>終了した録画セッションはありません</h2></div>
+    {% endif %}
+  </section>
+</div>

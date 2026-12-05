@@ -64,43 +64,5 @@
     </div>
   </form>
 </dialog>
-<dialog id="streamer-edit-dialog" aria-labelledby="se-title">
-  <form class="dialog-body" id="streamer-edit-form" method="dialog" novalidate>
-    <h2 id="se-title">配信者を編集</h2>
-    <p class="sub" id="se-target"></p>
-    <div class="field"><label for="se-name">表示名（100文字以内）</label>
-      <input class="input" id="se-name" name="display_name" type="text" maxlength="100" autocomplete="off"></div>
-    <div class="field">
-      <label class="toggle"><input type="checkbox" id="se-mon" name="monitoring_enabled"><span class="track" aria-hidden="true"></span><span>監視を有効にする</span></label>
-      <label class="toggle"><input type="checkbox" id="se-rec" name="recording_enabled"><span class="track" aria-hidden="true"></span><span>自動録画を有効にする（コメント収集も同時に有効）</span></label>
-      <div class="sub">監視がOFFの間は自動録画を変更できません（設定値は保持されます）。</div>
-    </div>
-    <div class="field-error" id="se-err" role="alert"></div>
-    <div class="dialog-foot">
-      <button type="button" class="btn" data-close>キャンセル</button>
-      <button type="submit" class="btn btn-primary" id="se-submit">保存する</button>
-    </div>
-  </form>
-</dialog>
-<dialog id="streamer-del-dialog" aria-labelledby="sd-title">
-  <form class="dialog-body" id="streamer-del-form" method="dialog">
-    <h2 id="sd-title">配信者を一覧から削除しますか？</h2>
-    <p>対象：<strong id="sd-name"></strong><br>監視対象から除外します。進行中の自動録画がある場合は、その録画を確定終了します。いま動いているインスタント録画は止めません。過去の録画履歴とコメントは保持されます。</p>
-    <div class="field-error" id="sd-err" role="alert"></div>
-    <div class="dialog-foot">
-      <button type="button" class="btn" data-close data-default-focus>キャンセル</button>
-      <button type="submit" class="btn btn-danger-solid" id="sd-submit">削除する</button>
-    </div>
-  </form>
-</dialog>
-<dialog id="auto-stop-dialog" aria-labelledby="as-title">
-  <form class="dialog-body" method="dialog">
-    <h2 id="as-title">自動録画を終了しますか？</h2>
-    <p><strong id="as-name"></strong>の進行中の自動録画を確定終了します。いま動いているインスタント録画は止めません。</p>
-    <div class="dialog-foot">
-      <button type="button" class="btn" data-close data-default-focus>キャンセル</button>
-      <button type="submit" class="btn btn-danger-solid" value="stop">終了して変更する</button>
-    </div>
-  </form>
-</dialog>
+{% include "_streamer_dialogs.html" %}
 {% endblock %}

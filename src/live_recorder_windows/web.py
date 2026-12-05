@@ -344,6 +344,8 @@ class Web:
         app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
         for path, handler in {
             "/": self.dashboard, "/streamers": self.streamers_page, "/recordings": self.recordings,
+            "/streamers/{streamer_id}": self.streamer_detail_page,
+            "/partials/streamers/{streamer_id}": self.partial_streamer_detail,
             "/subtitles": self.subtitles_page, "/subtitles/search": self.subtitle_search_page,
             "/subtitles/session/{session_id}": self.subtitle_session_page,
             "/subtitles/{segment_id}": self.subtitle_viewer_page,
@@ -930,6 +932,18 @@ class Web:
             self.service.engine, order_mode=order_mode, platform=platform or None,
             monitoring=monitoring or None, query=query or None,
         )
+        self._decorate_streamers(rows)
+        filtered = bool(platform or monitoring or query)
+        return {
+            "rows": rows, "order_revision": revision, "order_mode": order_mode,
+            "platform": platform, "monitoring": monitoring, "q": query,
+            "can_reorder": (order_mode == "custom" and not filtered and len(rows) > 1),
+            "filtered": filtered,
+            "config_revision": hashlib.sha256(self.service.target.config.read_bytes()).hexdigest(),
+        }
+
+    def _decorate_streamers(self, rows: list[dict]) -> None:
+        """一覧と詳細で同じ稼働状態（進行中セッション・自動録画の保留理由）を行に付ける。"""
         active_map = {(r["platform"], r["account"]): r for r in self.recorder.active_rows()}
         with self.service.engine.connect() as connection:
             open_auto = {
@@ -952,14 +966,37 @@ class Web:
                 reason = suppressed.get((row["platform"], row["normalized_id"]))
                 if reason:
                     row["auto_hold"] = SUPPRESS_BADGE.get(reason, "自動録画停止")
-        filtered = bool(platform or monitoring or query)
+
+    def _streamer_detail_model(self, streamer_id: str) -> dict | None:
+        """一覧に載る正式登録の配信者だけを対象にする。"""
+        if not (streamer_id.isascii() and streamer_id.isdigit() and len(streamer_id) <= 18):
+            return None
+        with self.service.engine.connect() as connection:
+            found = connection.execute(sa.select(streamers).where(
+                streamers.c.id == int(streamer_id), streamers.c.registered.is_(True), streamers.c.archived_at.is_(None),
+            )).first()
+        if found is None:
+            return None
+        row = dict(found._mapping)
+        self._decorate_streamers([row])
+        history, _ = self.recorder.history(1, 5, row["platform"], None, account=row["normalized_id"])
         return {
-            "rows": rows, "order_revision": revision, "order_mode": order_mode,
-            "platform": platform, "monitoring": monitoring, "q": query,
-            "can_reorder": (order_mode == "custom" and not filtered and len(rows) > 1),
-            "filtered": filtered,
-            "config_revision": hashlib.sha256(self.service.target.config.read_bytes()).hexdigest(),
+            "r": row, "history": history,
+            "stats": self.recorder.broadcaster_stats(row["platform"], row["normalized_id"]),
         }
+
+    async def streamer_detail_page(self, streamer_id: str):
+        model = self._streamer_detail_model(streamer_id)
+        if model is None:
+            return self.error_page(404, "対象の配信者が見つかりません")
+        return self.render("streamer_detail.html", **self.frame("users", "配信者詳細"), **model)
+
+    async def partial_streamer_detail(self, streamer_id: str):
+        model = self._streamer_detail_model(streamer_id)
+        if model is None:
+            return HTMLResponse('<div class="empty"><h2>この配信者は一覧にありません</h2>'
+                                '<p><a href="/streamers">配信者一覧へ</a></p></div>')
+        return self.render("_streamer_detail_body.html", **model)
 
     async def streamers_page(self, request: Request):
         return self.render("streamers.html", **self.frame("users", "配信者一覧"), **self.streamers_model(request))

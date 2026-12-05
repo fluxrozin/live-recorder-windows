@@ -310,6 +310,7 @@
 | 8.1    | 8.1 一覧の構造                                       | [ui-spec.md](ui-spec.md#u-8-1)                            |
 | 8.1.1  | 8.1.1 一覧の列グループと行操作                       | [ui-spec.md](ui-spec.md#u-8-1-1)                          |
 | 8.1.2  | 8.1.2 カスタム順の操作品質                           | [ui-spec.md](ui-spec.md#u-8-1-2)                          |
+| 8.1.3  | 8.1.3 配信者詳細                                    | [ui-spec.md](ui-spec.md#u-8-1-3)                          |
 | 8.2    | 8.2 追加・編集                                       | [ui-spec.md](ui-spec.md#u-8-2)                            |
 | 9      | 9. 録画履歴（`/recordings`）・セッション詳細         | [ui-spec.md](ui-spec.md#u-9)                              |
 | 9.1    | 9.1 一覧は録画セッション単位                         | [ui-spec.md](ui-spec.md#u-9-1)                            |
