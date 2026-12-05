@@ -781,6 +781,14 @@ class Recorder:
                 sa.func.group_concat(sa.distinct(segments.c.srt_state)).label("srt_states"),
                 sa.func.group_concat(sa.distinct(segments.c.speech_state)).label("speech_states"),
                 sa.func.group_concat(sa.distinct(segments.c.ass_state)).label("ass_states"),
+                # 字幕4種のマトリクス用：有効な区間ごとの状態（重複を残す。最も悪い状態と完了数を出す）
+                *(
+                    sa.func.group_concat(sa.case((segments.c.state == "valid", sa.func.coalesce(column, "none")))).label(label)
+                    for column, label in (
+                        (segments.c.srt_state, "srt_list"), (segments.c.speech_state, "speech_list"),
+                        (segments.c.ass_state, "ass_list"), (segments.c.extended_ass_state, "ext_list"),
+                    )
+                ),
             ).group_by(segments.c.session_id).subquery()
         )
         gap_count = sa.select(sa.func.count()).select_from(collection_gaps).where(
@@ -801,6 +809,7 @@ class Recorder:
                 seg_agg.c.duration_ms, seg_agg.c.size_bytes,
                 seg_agg.c.srt_state, seg_agg.c.speech_state, seg_agg.c.ass_state, seg_agg.c.segment_state,
                 seg_agg.c.srt_states, seg_agg.c.speech_states, seg_agg.c.ass_states,
+                seg_agg.c.srt_list, seg_agg.c.speech_list, seg_agg.c.ass_list, seg_agg.c.ext_list,
                 cmt_count.label("comments"), gap_count.label("gap_count"), uncertain_gaps.label("uncertain_gap_count"),
             )
             .select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id).outerjoin(seg_agg, seg_agg.c.session_id == sessions.c.id))

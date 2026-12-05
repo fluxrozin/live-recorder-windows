@@ -134,12 +134,12 @@ def test_web_failures_do_not_interrupt_running_capture(tmp_path, local_file_serv
             def broken(*_args, **_kwargs):
                 raise RuntimeError("injected web failure")
 
-            original = service.web.dashboard_model
-            service.web.dashboard_model = broken
+            original = service.web.home_head
+            service.web.home_head = broken
             try:
                 assert client.get("/").status_code == 500
             finally:
-                service.web.dashboard_model = original
+                service.web.home_head = original
             assert client.get("/").status_code == 200
             still_recording("unhandled exception in a page handler")
 

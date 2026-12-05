@@ -296,6 +296,53 @@ def log_when_input(value: str, *, end: bool) -> str:
     return wall.strftime("%Y/%m/%d ") + ("23:59:59" if end else "00:00:00")
 
 
+# 字幕4種のマトリクス（UI再設計B）。区間が複数なら最も悪い状態と「完了 n/m」にまとめる。
+SUBTITLE_KINDS = (
+    ("srt_list", "コメントSRT", SRT_LABEL),
+    ("speech_list", "音声SRT", SPEECH_LABEL),
+    ("ass_list", "統合ASS", ASS_LABEL),
+    ("ext_list", "拡張ASS", EXTENDED_ASS_LABEL),
+)
+_SUB_DONE = {"valid", "completed", "empty"}
+_SUB_NONE = {"none", None}
+
+
+def subtitle_cell(states: list[str | None], labels: dict) -> dict:
+    """1種類の字幕の状態（区間ごと）から、マトリクスの1セルを作る。"""
+    total = len(states)
+    if not total or all(state in _SUB_NONE for state in states):
+        text = "未生成" if total else "対象の動画なし"
+        if total and states[0] == "none" and labels is SRT_LABEL:
+            text = labels["none"]
+        return {"cls": "none", "text": text}
+    done = sum(state in _SUB_DONE for state in states)
+    worst = None
+    for cls, members in (
+        ("fail", {"failed"}), ("run", {"running", "pending"}), ("part", {"held", "blocked", "partial"}),
+    ):
+        hit = next((state for state in states if state in members), None)
+        if hit:
+            worst = (cls, labels.get(hit, hit))
+            break
+    if worst is None:
+        cls, label = ("ok", "完了") if done == total else ("none", "一部未生成")
+    else:
+        cls, label = worst
+    text = f"{label} {done}/{total}" if total > 1 else (labels.get(states[0], states[0]) if worst is None and done else label)
+    return {"cls": cls, "text": text}
+
+
+def subtitle_matrix(row) -> list[dict]:
+    """録画1件の字幕4種（コメントSRT・音声SRT・統合ASS・拡張ASS）のセル。"""
+    cells = []
+    for key, name, labels in SUBTITLE_KINDS:
+        raw = row.get(key) if isinstance(row, dict) else getattr(row, key, None)
+        states = [None if part == "" else part for part in raw.split(",")] if raw else []
+        cell = subtitle_cell(states, labels)
+        cells.append({**cell, "name": name})
+    return cells
+
+
 def monitor_resolved(state: str, reason: str | None = None) -> bool:
     """配信中件数を未確認にしないでよいか。配信不可は配信していない事実として扱う。"""
     return state in {"LIVE", "OFFLINE"} or (state == "UNKNOWN" and reason == USER_NOT_FOUND_REASON)
@@ -340,6 +387,7 @@ class Web:
         self.env.globals["qs"] = lambda params, **extra: urlencode({k: v for k, v in {**params, **extra}.items() if v is not None and v != ""})
         self.env.globals["avatar_mark"] = avatar_mark
         self.env.globals["monitor_badge"] = monitor_badge
+        self.env.globals["sub_matrix"] = subtitle_matrix
         app = service.app
         app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
         for path, handler in {
@@ -687,6 +735,102 @@ class Web:
                 "available": available, "reason": reason, "failures": list(self.recorder.failures)[:3],
                 "system": self.system_model()}
 
+    def home_head(self) -> dict:
+        """ホームの見出し行（監視・配信の件数と最大監視間隔）と、保存先が使えないときの帯。"""
+        available, reason = self.recorder.availability()
+        activity = self.dashboard_activity()
+        return {"available": available, "reason": reason, "kpi": activity["kpi"],
+                "media_ready": self.service.recording_ready, "recording_root": str(self.recorder.recording),
+                "monitor_span": self.monitor_span()}
+
+    def home_attention(self, summary: dict | None) -> dict:
+        """ホームの「要対応」。原因と次の操作を1か所へ集める。初回は同じ位置に「はじめに」を出す。"""
+        system = self.system_model()
+        activity = self.dashboard_activity()
+        totals = self.recorder.totals()
+        available, reason = self.recorder.availability()
+        ready_models = [m for m in system["models"] if m.get("state") == "ready"]
+        with self.service.engine.connect() as connection:
+            by_platform = dict(connection.execute(sa.select(streamers.c.platform, sa.func.count()).where(
+                streamers.c.registered.is_(True), streamers.c.archived_at.is_(None),
+            ).group_by(streamers.c.platform)).all())
+            has_history = connection.scalar(sa.select(sa.func.count()).select_from(sessions)) or 0
+        registered = sum(by_platform.values())
+        first_run = not registered and not has_history
+        items = self._attention_items(system, activity, totals, available, reason, ready_models, by_platform, summary)
+        if first_run:
+            cap = self.shell_capacity()
+            steps = [
+                {"done": bool(system["media_ready"]), "title": "保存先を確認する" if not system["media_ready"] else "保存先を確認しました",
+                 "detail": system["root"] + (f" · 空き {self.size(cap['free'])}" if cap and cap["free"] is not None else ""),
+                 "href": "/settings#cat-0", "label": "変更" if system["media_ready"] else "設定する"},
+                {"done": False, "title": "監視する配信者を追加する", "detail": "配信が始まると自動で録画します",
+                 "href": "/streamers", "label": "配信者を追加", "primary": True},
+                {"done": bool(ready_models), "title": "音声字幕のモデルを取得する" if not ready_models else "音声字幕のモデルを取得しました",
+                 "detail": "話した言葉を字幕にするのに必要です", "href": "/settings#models", "label": "取得" if not ready_models else "確認"},
+                {"done": bool(system["twitcasting"]), "title": "ツイキャスの認証情報を登録する" if not system["twitcasting"] else "ツイキャスの認証情報を登録しました",
+                 "detail": "ツイキャスの配信者を監視するときだけ必要です", "href": "/settings#credentials", "label": "登録する" if not system["twitcasting"] else "確認"},
+            ]
+            # 初回は手順と重なるお知らせ（認証情報・モデル）を出さず、実際の失敗・警告だけを添える。
+            return {"setup": steps, "entries": [item for item in items if item["level"] != "info"]}
+        return {"setup": None, "entries": items}
+
+    def _attention_items(self, system, activity, totals, available, reason, ready_models, by_platform, summary) -> list[dict]:
+        items: list[dict] = []
+        for row in system["health"]:
+            if row["degraded"]:
+                items.append({
+                    "level": "err", "title": f"{SERVICE_LABEL.get(row['platform'], row['platform'])}の{row['kind_label']}が {row['streak']} 回続けて失敗しています",
+                    "detail": (row["last_reason"] or "") + (f" · 最終 {self.dt(row['last_failure_at'], '%H:%M')}" if row["last_failure_at"] else ""),
+                    "links": [("ログ", f"/system/logs?{urlencode({'level': 'WARNING'})}", "ghost"), ("システム", "/system#acq-health-title", "")],
+                })
+        for failure in list(self.recorder.failures)[:3]:
+            items.append({
+                "level": "err", "title": f"{SERVICE_LABEL.get(failure['platform'], failure['platform'])}（{failure['account']}）の録画を開始できませんでした",
+                "detail": f"{failure['reason']} · {self.dt(failure['at'], '%H:%M:%S')}", "links": [],
+            })
+        failed = (totals["speech_failed"] or 0) + (totals["extended_ass_failed"] or 0)
+        if failed:
+            items.append({
+                "level": "err", "title": f"字幕 {failed:,} 件が失敗しました",
+                "detail": "失敗した録画を開いて原因を確認し、再生成できます",
+                "links": [("一覧", "/subtitles?need=attention", "")],
+            })
+        if not available and reason and "保守モード" in reason:
+            items.append({"level": "warn", "title": "新規録画を止めています（保守モード）", "detail": reason, "links": []})
+        for item in activity["suppressed_live"]:
+            items.append({
+                "level": "warn", "title": f"{SERVICE_LABEL.get(item['platform'], item['platform'])}（{item['account']}）の自動録画を止めています",
+                "detail": item["message"], "links": [],
+            })
+        cap = self.shell_capacity()
+        if cap and cap["low"]:
+            items.append({
+                "level": "warn", "title": "保存先の空きが最低空き容量を下回っています",
+                "detail": f"空き {self.size(cap['free'])} · 最低 {cap['min_free']} GiB",
+                "links": [("保存先", "/system#storage-title", "")],
+            })
+        alerts = (summary or {}).get("recent_alerts") or {}
+        if alerts.get("errors"):
+            since = alerts["since_local"]
+            items.append({
+                "level": "warn", "title": f"直近24時間にエラーが {alerts['errors']:,} 件あります",
+                "detail": f"警告 {alerts['warnings']:,} 件" if alerts.get("warnings") is not None else "",
+                "links": [("ログ", f"/system/logs?{urlencode({'level': 'ERROR', 'date_from': since})}", "")],
+            })
+        if by_platform.get("twitcasting") and not system["twitcasting"]:
+            items.append({
+                "level": "info", "title": "ツイキャスの認証情報が未登録です",
+                "detail": f"ツイキャスの配信者は監視できません（{by_platform['twitcasting']:,}名）",
+                "links": [("登録する", "/settings#credentials", "")],
+            })
+        if not ready_models:
+            items.append({
+                "level": "info", "title": "音声字幕のモデルが未取得です", "detail": "話した言葉を字幕にするのに必要です",
+                "links": [("取得", "/settings#models", "")],
+            })
+        return items
+
     def monitor_span(self) -> dict:
         """監視ONの登録者から、サービス別の確認間隔と、その最長を返す。"""
         mon = self.settings["monitoring"]
@@ -905,25 +1049,22 @@ class Web:
         return sample_resources(include_gpu=self.settings["subtitles"]["speech"]["speech_device"] == "cuda")
 
     async def dashboard(self, request: Request):
-        return self.render("dashboard.html", **self.frame("home", "ホーム"), **self.dashboard_model(),
-                           summary=await self.dashboard_diagnostics(), monitor_span=self.monitor_span())
+        summary = await self.dashboard_diagnostics()
+        history, _ = self.recorder.history(1, 5, None, None)
+        return self.render("dashboard.html", **self.frame("home", "ホーム"), **self.dashboard_activity(),
+                           head=self.home_head(), attention=self.home_attention(summary), history=history)
 
     async def partial(self, region: str, request: Request):
-        if region not in {"head", "kpi", "sessions", "side", "history"}:
+        if region not in {"head", "sessions", "attention", "history"}:
             return self.error_page(404, "領域が見つかりません")
         if region == "head":
-            available, reason = self.recorder.availability()
-            return self.render("_dash_head.html", available=available, reason=reason)
-        if region == "side":
-            return self.render("_dash_side.html", capacity=self.capacity(), system=self.system_model(),
-                               summary=await self.dashboard_diagnostics(), monitor_span=self.monitor_span())
+            return self.render("_dash_head.html", head=self.home_head())
+        if region == "attention":
+            return self.render("_dash_attention.html", attention=self.home_attention(await self.dashboard_diagnostics()))
         if region == "history":
             history, _ = self.recorder.history(1, 5, None, None)
             return self.render("_dash_history.html", history=history)
-        if region == "sessions":
-            return self.render("_dash_sessions.html", **self.dashboard_activity(),
-                               system=self.system_model(), failures=list(self.recorder.failures)[:3])
-        return self.render("_dash_kpi.html", **self.dashboard_activity())
+        return self.render("_dash_sessions.html", **self.dashboard_activity())
 
     def partial_live_metrics(self):
         """稼働中のサイズとコメント件数だけ。バッジDOMは置き換えない。"""

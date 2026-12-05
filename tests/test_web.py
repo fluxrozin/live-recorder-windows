@@ -215,7 +215,7 @@ def test_instant_recording_vertical_path_through_http(tmp_path, local_file_serve
                 return next((row for row in data["active"] if row["id"] == session and row["size_bytes"] and row["comments"]), None)
 
             wait_for(active, 30, "capture never produced media and comments")
-            assert "稼働中セッション（1件）" in client.get("/partials/dashboard/sessions").text
+            assert '<h2 id="sessions-title">録画中</h2><span class="count">1</span>' in client.get("/partials/dashboard/sessions").text
             assert client.get("/api/v1/health").json()["recording_count"] == 1
 
             # 共通手動停止 → 確定 → コメントSRT → 履歴
@@ -516,16 +516,14 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path):
                 with page.expect_response("**/partials/dashboard/sessions"):
                     page.goto(f"{base}/", wait_until="domcontentloaded")
                 title = page.locator("#sessions-title")
-                link = page.locator("[data-region=sessions] a[href='/streamers']")
-
-                def mark_stale():
-                    page.evaluate("() => { document.querySelector('#sessions-title').textContent = 'STALE'; }")
-
-                mark_stale()
+                # 初回は「はじめに」の配信者追加リンク。録画の変更でも要対応の領域は追従し、フォーカスを保つ。
+                guide = page.locator("#attention-title")
+                link = page.locator("[data-region=attention] a[href='/streamers']")
+                page.evaluate("() => { document.querySelector('#attention-title').textContent = 'STALE'; }")
                 link.focus()
-                with page.expect_response("**/partials/dashboard/sessions"):
+                with page.expect_response("**/partials/dashboard/attention"):
                     page.evaluate(change)
-                assert "稼働中セッション" in title.inner_text()
+                assert guide.text_content() == "はじめに"
                 expect(link).to_be_focused()
 
                 page.evaluate("""() => {
@@ -537,21 +535,21 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path):
                 }""")
                 with page.expect_response("**/api/v1/health"):
                     page.evaluate(change)
-                assert title.inner_text() == "STALE"
+                assert title.text_content() == "STALE"
                 with page.expect_response("**/partials/dashboard/sessions"):
                     page.locator("#region-hold").blur()
-                assert "稼働中セッション" in title.inner_text()
+                assert title.text_content() == "録画中"
 
                 page.evaluate("""() => {
-                    document.querySelector('#instant-dialog').showModal();
+                    document.querySelector('#stop-dialog').showModal();
                     document.querySelector('#sessions-title').textContent = 'STALE';
                 }""")
                 sessions_hits = []
                 page.on("request", lambda req: sessions_hits.append(req.url) if "/partials/dashboard/sessions" in req.url else None)
                 with page.expect_response("**/partials/dashboard/sessions"):
                     page.evaluate(change)
-                expect(title).to_contain_text("稼働中セッション")
-                page.locator("#instant-dialog [data-close]").click()
+                expect(title).to_contain_text("録画中")
+                page.locator("#stop-dialog [data-close]").click()
 
                 page.evaluate("""() => {
                     const button = document.createElement('button');
@@ -565,24 +563,23 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path):
                 with page.expect_response("**/partials/dashboard/sessions"):
                     page.evaluate(change)
                 expect(page.locator("#temp-stop")).to_have_count(0)
-                assert page.evaluate("() => document.activeElement?.id") == "sessions-title"
+                # 0件の録画中は区画ごと隠れるため、消えたボタンにフォーカスを残さない。
+                assert page.evaluate("() => document.activeElement?.id") != "temp-stop"
 
                 session_row = """() => {
                   const started = new Date(Date.now() - 65000).toISOString();
                   document.querySelector('[data-region=sessions]').innerHTML = `
-                    <section class="panel panel-grouped" aria-labelledby="sessions-title">
-                      <div class="panel-head"><h2 id="sessions-title">稼働中セッション（1件）</h2></div>
-                      <ul class="rich-rows" role="list" aria-label="稼働中の録画セッション">
-                        <li class="rich-row" data-session="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">
-                          <div class="rich-main"><div><a class="rich-name" href="/recordings/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">配信者A</a><div class="sub">配信タイトル</div></div></div>
-                          <div class="trio">
-                            <span><b><span data-elapsed-from="${started}">00:01:05</span></b><small>取得経過</small></span>
-                            <span><b>0 B</b><small>サイズ</small></span>
-                            <span><b>0</b><small>コメント</small></span>
-                          </div>
-                          <div class="row-end"><button type="button" class="btn btn-sm btn-danger" data-stop="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" data-name="配信者A" aria-label="配信者Aの録画を停止"><svg class="ni" aria-hidden="true"><use href="#i-stop"></use></svg>停止</button></div>
-                        </li>
-                      </ul>
+                    <section class="section" aria-labelledby="sessions-title" data-rec-count="1">
+                      <div class="section-head"><h2 id="sessions-title">録画中</h2><span class="count">1</span></div>
+                      <div class="card table-wrap"><table class="t"><tbody>
+                        <tr data-session="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">
+                          <td><div class="who"><div class="cell2"><a class="name clip" href="/recordings/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">配信者A</a><span class="sub muted clip">配信タイトル</span></div></div></td>
+                          <td><span class="st rec pulse">録画中</span></td><td><span class="st cmt pulse">収集中</span></td>
+                          <td class="r"><span data-elapsed-from="${started}">00:01:05</span></td>
+                          <td class="r"><span>0 B</span></td><td class="r"><span>0</span></td>
+                          <td class="w-act"><button type="button" class="btn btn-sm" data-stop="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" data-name="配信者A" aria-label="配信者Aの録画を停止">停止…</button></td>
+                        </tr>
+                      </tbody></table></div>
                     </section>`;
                 }"""
                 wide = """() => window.liveEvents.dispatchEvent(new MessageEvent('change', {data: JSON.stringify({regions: ['sessions','dashboard','history']})}))"""

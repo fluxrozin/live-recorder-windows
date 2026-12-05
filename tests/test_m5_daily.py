@@ -205,7 +205,7 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
             if path == "/":
                 assert 'id="resources-title"' not in resp.text
                 assert 'data-region="resources"' not in resp.text
-                assert 'id="capacity-title"' in resp.text
+                assert 'id="capacity-title"' not in resp.text  # 容量の内訳はシステムだけ
                 assert "最大監視間隔" in resp.text
             if path == "/system":
                 assert resp.text.find('id="fail-title"') < resp.text.find('id="reconcile-title"') < resp.text.find('id="resources-title"')
@@ -221,7 +221,7 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
 
         # All partial endpoints return 200
         for ppath in [
-            "/partials/dashboard/kpi", "/partials/dashboard/sessions", "/partials/dashboard/history", "/partials/dashboard/side",
+            "/partials/dashboard/head", "/partials/dashboard/sessions", "/partials/dashboard/history", "/partials/dashboard/attention",
             "/partials/system/resources", "/partials/live-metrics",
             "/partials/streamers", "/partials/recordings", f"/partials/recordings/{sid}",
             f"/partials/subtitles/session/{sid}", "/partials/search?q=テスト",
@@ -237,10 +237,16 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
         # Extended ASS jobs count toward the dashboard's subtitle KPI and get their own queue row.
         with engine.begin() as conn:
             conn.execute(segments.update().where(segments.c.id == sid).values(extended_ass_state="pending"))
-        kpi = client.get("/partials/dashboard/kpi").text
-        assert "処理中 0 / 待機 1 · うち拡張ASS 1" in kpi
-        side = client.get("/partials/dashboard/side").text
-        assert "拡張ASSキュー" in side and "待機 1 · 処理中 0</a> · 保留/失敗 0" in side
+        kpi = client.get("/api/v1/dashboard").json()["kpi"]
+        assert kpi["speech_pending"] == 1 and kpi["extended_ass_active"] == 1
+        def failed_count() -> int:
+            found = re.search(r"字幕 (\d+) 件が失敗しました", client.get("/partials/dashboard/attention").text)
+            return int(found.group(1)) if found else 0
+
+        before = failed_count()
+        with engine.begin() as conn:
+            conn.execute(segments.update().where(segments.c.id == sid).values(extended_ass_state="failed"))
+        assert failed_count() == before + 1  # 拡張ASSの失敗も要対応の字幕失敗に数える
         with engine.begin() as conn:
             conn.execute(segments.update().where(segments.c.id == sid).values(extended_ass_state="none"))
 
@@ -474,34 +480,30 @@ def test_system_monitor_quota_display(tmp_path):
         settings = client.get("/settings")
         assert settings.status_code == 200
         assert "Hugging Face トークン（任意）" in settings.text
-        side = client.get("/partials/dashboard/side")
-        assert side.status_code == 200
-        assert 'href="/system#reconcile-title"' not in side.text
-        assert '<h2 id="system-title">システム・字幕・外部</h2>' in side.text
-        assert 'href="/system"' not in side.text
-        assert "録画先" not in side.text
-        assert "録画ツール" not in side.text
-        assert "ツイキャス認証情報" not in side.text
-        assert "最大監視間隔" in side.text
-        assert 'data-view-id="monitor-span"' in side.text
-        assert "<summary>対象なし</summary>" in side.text
-        assert ">TikTok</span> <span>対象なし</span>" in side.text
-        assert ">ツイキャス</span> <span>対象なし</span>" in side.text
-        dashboard = client.get("/").text
+        assert client.get("/partials/dashboard/side").status_code == 404  # 再設計B：右列・KPIは廃止
+        assert client.get("/partials/dashboard/kpi").status_code == 404
         head = client.get("/partials/dashboard/head").text
-        sessions = client.get("/partials/dashboard/sessions").text
-        for rendered in (dashboard, head):
-            assert "配信者を追加・管理" not in rendered
-            assert 'data-open="instant-dialog"' in rendered
-        for rendered in (dashboard, sessions):
-            assert '<a href="/streamers">配信者一覧</a>から登録できます。' in rendered
-            assert 'class="btn btn-sm" href="/recordings">録画履歴' not in rendered
-        assert 'href="/recordings">一覧へ</a>' in dashboard
+        # 最大監視間隔は見出し直下の1行に置き、開閉は部分更新後も保つ（data-view-id）。
+        assert 'data-view-id="monitor-span"' in head
+        assert "<summary>最大監視間隔 対象なし</summary>" in head
+        assert ">TikTok</span> <span>対象なし</span>" in head
+        assert ">ツイキャス</span> <span>対象なし</span>" in head
+        for word in ("録画先", "録画ツール", "ツイキャス認証情報"):
+            assert word not in head
+        dashboard = client.get("/").text
+        attention = client.get("/partials/dashboard/attention").text
+        # URL録画は見出し行の入力欄（ダイアログではない）
+        assert 'id="instant-form"' in dashboard and 'data-open="instant-dialog"' not in dashboard
+        # 初回は要対応の位置に「はじめに」。配信者の追加へ案内する。
+        for rendered in (dashboard, attention):
+            assert '<h2 id="attention-title">はじめに</h2>' in rendered
+            assert 'href="/streamers">配信者を追加</a>' in rendered
+        assert "まだ録画はありません" in dashboard and 'href="/recordings">すべて表示</a>' not in dashboard
         create_streamer(engine, platform="tiktok", identifier="span_tt")
         create_streamer(engine, platform="twitcasting", identifier="span_tc")
-        assert 'href="/streamers"' not in client.get("/partials/dashboard/sessions").text
-        opened = client.get("/partials/dashboard/side").text
-        assert "<summary>TikTok 8秒（1人）</summary>" in opened
+        assert "はじめに" not in client.get("/partials/dashboard/attention").text
+        opened = client.get("/partials/dashboard/head").text
+        assert "<summary>最大監視間隔 TikTok 8秒（1人）</summary>" in opened
         assert ">ツイキャス</span> <span>3秒（1人）</span>" in opened
     finally:
         engine.dispose()

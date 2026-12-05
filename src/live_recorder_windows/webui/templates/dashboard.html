@@ -2,37 +2,27 @@
 {% import "_ui.html" as ui %}
 {% block content %}
 <div data-region="live-metrics" data-src="/partials/live-metrics" data-on="metrics" hidden></div>
-<div class="stack" data-region="head" data-src="/partials/dashboard/head" data-on="settings dashboard system">{% include "_dash_head.html" %}</div>
-<div data-region="kpi" data-src="/partials/dashboard/kpi" data-on="sessions dashboard streamers speech">{% include "_dash_kpi.html" %}</div>
-<div class="layout-main">
-  <div class="stack">
-    <div data-region="sessions" data-src="/partials/dashboard/sessions" data-on="sessions dashboard">{% include "_dash_sessions.html" %}</div>
-    <div data-region="history" data-src="/partials/dashboard/history" data-on="history sessions dashboard">{% include "_dash_history.html" %}</div>
-  </div>
-  <div class="stack" data-region="side" data-src="/partials/dashboard/side" data-on="system dashboard history settings speech">{% include "_dash_side.html" %}</div>
+{# 見出し行：URL録画の入力欄は部分更新の外に置き、入力中の値を守る。開始可否と理由は head 領域から反映する。 #}
+<div class="head home-head">
+  <h1>ホーム</h1>
+  <span class="spacer"></span>
+  <form class="instant-inline" id="instant-form" novalidate>
+    <div class="search instant-url">{{ ui.icon("link") }}<input class="input" id="instant-url" name="url" type="url" autocomplete="off" required
+      placeholder="配信URLを貼り付けて録画（TikTok / ツイキャス）" aria-label="配信URL" aria-describedby="instant-error instant-note"></div>
+    <button type="submit" class="btn btn-primary" id="instant-submit"{% if not head.available %} disabled{% endif %}>{{ ui.icon("rec") }}録画を開始</button>
+  </form>
+  <div class="instant-msg"><span class="field-error" id="instant-error" role="alert"></span><a id="instant-existing" hidden>該当する録画を開く</a></div>
 </div>
+<div class="stack" data-region="head" data-src="/partials/dashboard/head" data-on="settings dashboard system streamers">{% include "_dash_head.html" %}</div>
+<div data-region="sessions" data-src="/partials/dashboard/sessions" data-on="sessions dashboard">{% include "_dash_sessions.html" %}</div>
+<div data-region="attention" data-src="/partials/dashboard/attention" data-on="system dashboard speech settings streamers history sessions">{% include "_dash_attention.html" %}</div>
+<div data-region="history" data-src="/partials/dashboard/history" data-on="history sessions dashboard speech">{% include "_dash_history.html" %}</div>
 {% endblock %}
 {% block dialogs %}
-<dialog id="instant-dialog" aria-labelledby="instant-title">
-  <form class="dialog-body" id="instant-form" method="dialog" novalidate>
-    <h2 id="instant-title">インスタント録画</h2>
-    <p class="sub">配信URLを指定すると、その配信の録画とコメント収集を開始します。継続監視への登録はありません。対応URL：<span class="num">https://www.tiktok.com/@ID/live</span> または <span class="num">https://twitcasting.tv/ID</span>{% if system.dedicated %}（専用試験対象ではローカルのHLS試験入力も可）{% endif %}</p>
-    <div class="field">
-      <label for="instant-url">配信URL</label>
-      <input class="input" id="instant-url" name="url" type="url" autocomplete="off" required aria-describedby="instant-error">
-      <div class="field-error" id="instant-error" role="alert"></div>
-      <a id="instant-existing" hidden>該当する録画セッションを確認</a>
-    </div>
-    <div class="dialog-foot">
-      <button type="button" class="btn" data-close>キャンセル</button>
-      <button type="submit" class="btn btn-primary" id="instant-submit">録画を開始</button>
-    </div>
-  </form>
-</dialog>
 <dialog id="stop-dialog" aria-labelledby="stop-title">
   <form class="dialog-body" id="stop-form" method="dialog">
     <h2 id="stop-title">録画を停止しますか？</h2>
-    <p>対象：<strong id="stop-name"></strong><br>録画とコメント収集を安全停止し、取得済みの媒体を確定します。同じ配信の自動録画再開は抑止され、配信者設定は維持されます。確定後はインスタント録画で新しく開始できます。</p>
+    <p>対象：<strong id="stop-name"></strong><br>録画とコメント収集を安全停止し、取得済みの媒体を確定します。同じ配信の自動録画再開は抑止され、配信者設定は維持されます。確定後はURL録画で新しく開始できます。</p>
     <div class="field-error" id="stop-error" role="alert"></div>
     <div class="dialog-foot">
       <button type="button" class="btn" data-close data-default-focus>キャンセル</button>

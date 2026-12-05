@@ -85,7 +85,7 @@
 | 11.1           | 11.1 基本方針・主要6画面                                                | [ui-spec.md](ui-spec.md#r-11-1)                           |
 | 11.1.1         | 11.1.1 自動更新の競合と操作状態の保全                                   | [web-spec.md](web-spec.md#r-11-1-1)                       |
 | 11.1.2         | 11.1.2 SSEによるリアルタイム更新                                        | [web-spec.md](web-spec.md#r-11-1-2)                       |
-| 11.2           | 11.2 ダッシュボード（`/`）                                              | [ui-spec.md](ui-spec.md#r-11-2)                           |
+| 11.2           | 11.2 ホーム（`/`）                                                      | [ui-spec.md](ui-spec.md#r-11-2)                           |
 | 11.2.1         | 11.2.1 補足診断情報                                                     | [ui-spec.md](ui-spec.md#r-11-2-1)                         |
 | 11.3           | 11.3 配信者一覧（`/streamers`）                                         | [ui-spec.md](ui-spec.md#r-11-3)                           |
 | 11.4           | 11.4 録画履歴（`/recordings`）・配信セッション詳細                      | [ui-spec.md](ui-spec.md#r-11-4)                           |
@@ -301,12 +301,12 @@
 | 6.5.1  | 6.5.1 日時・経過時間の表示契約                       | [design-system.md](design-system.md#u-6-5-1)              |
 | 6.6    | 6.6 複合セル・検索・共通デザインシステム             | [design-system.md](design-system.md#u-6-6)                |
 | 6.7    | 6.7 URL・ブラウザ履歴の状態契約                      | [web-spec.md](web-spec.md#u-6-7)                          |
-| 7      | 7. ダッシュボード（`/`）                             | [ui-spec.md](ui-spec.md#u-7)                              |
+| 7      | 7. ホーム（`/`）                                     | [ui-spec.md](ui-spec.md#u-7)                              |
 | 7.1    | 7.1 主な役割                                         | [ui-spec.md](ui-spec.md#u-7-1)                            |
 | 7.2    | 7.2 情報の優先順位                                   | [ui-spec.md](ui-spec.md#u-7-2)                            |
-| 7.2.1  | 7.2.1 インスタント録画と取得操作                     | [ui-spec.md](ui-spec.md#u-7-2-1)                          |
+| 7.2.1  | 7.2.1 URL録画と取得操作                              | [ui-spec.md](ui-spec.md#u-7-2-1)                          |
 | 7.3    | 7.3 補足診断の配置                                   | [ui-spec.md](ui-spec.md#u-7-3)                            |
-| 7.4    | 7.4 概況・稼働中セッション・容量の表示契約           | [ui-spec.md](ui-spec.md#u-7-4)                            |
+| 7.4    | 7.4 録画中・容量の表示契約                           | [ui-spec.md](ui-spec.md#u-7-4)                            |
 | 8      | 8. 配信者一覧（`/streamers`）                        | [ui-spec.md](ui-spec.md#u-8)                              |
 | 8.1    | 8.1 一覧の構造                                       | [ui-spec.md](ui-spec.md#u-8-1)                            |
 | 8.1.1  | 8.1.1 一覧の列グループと行操作                       | [ui-spec.md](ui-spec.md#u-8-1-1)                          |
@@ -327,7 +327,7 @@
 | 10.3   | 10.3 SRTへの導線                                     | [ui-spec.md](ui-spec.md#u-10-3)                           |
 | 10A    | 10A. 字幕一覧と区間ビューワー（要求§11.9）           | [ui-spec.md](ui-spec.md#u-10a)                            |
 | 11     | 11. システム状態（`/system`）                        | [ui-spec.md](ui-spec.md#u-11)                             |
-| 11.1   | 11.1 ダッシュボード・ログとの責務分離                | [ui-spec.md](ui-spec.md#u-11-1)                           |
+| 11.1   | 11.1 ホーム・ログとの責務分離                      | [ui-spec.md](ui-spec.md#u-11-1)                           |
 | 11.2   | 11.2 異常の要約と診断情報                            | [ui-spec.md](ui-spec.md#u-11-2)                           |
 | 11.3   | 11.3 機能別ヘルスと収集統計                          | [ui-spec.md](ui-spec.md#u-11-3)                           |
 | 11.4   | 11.4 ストレージ照合の操作                            | [ui-spec.md](ui-spec.md#u-11-4)                           |

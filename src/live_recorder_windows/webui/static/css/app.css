@@ -847,3 +847,31 @@ dl.kv2 dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
   .main { padding: 16px 16px 40px; }
   .toolbar > .search { flex: 1 1 200px; }
 }
+
+/* ホーム（UI再設計B）：見出し行にURL録画、1行の監視状況、録画中→要対応→最近の録画 */
+.who { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.who .avatar { width: 24px; height: 24px; font-size: 0.6875rem; flex: none; }
+.who .cell2 { max-width: 420px; }
+.instant-inline { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.instant-url { width: 360px; max-width: 100%; }
+.instant-msg { flex-basis: 100%; display: flex; justify-content: flex-end; gap: 12px; }
+.instant-msg .field-error { min-height: 0; }
+.instant-msg:has(.field-error:empty):has(#instant-existing[hidden]) { display: none; }
+.home-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; margin-top: -12px; font-size: var(--lr-fs-aux); color: var(--lr-text-muted); }
+.home-meta .span-fold summary { cursor: pointer; }
+.home-meta .span-fold[open] { flex-basis: 100%; }
+.home-meta .span-fold ul { list-style: none; display: flex; gap: 16px; margin: 4px 0 0; padding: 0; }
+.home-meta .span-fold li { display: flex; gap: 6px; }
+.instant-note:empty { display: none; }
+.instant-note { margin: -8px 0 0; color: var(--lr-warn); }
+@media (max-width: 1023px) { .instant-inline { flex: 1 1 100%; } .instant-url { flex: 1; width: auto; } }
+.main > [data-region]:not(:has(> :not([hidden]))) { display: none; }
+.inbox .t2, .inbox .t1 { overflow-wrap: anywhere; }
+@media (max-width: 1023px) {
+  .instant-inline { flex-wrap: wrap; }
+  .instant-inline .btn { flex: none; }
+  .inbox > li { grid-template-columns: 20px minmax(0, 1fr); }
+  .inbox > li > .actions { grid-column: 2; flex-wrap: wrap; }
+  .banner { grid-template-columns: 20px minmax(0, 1fr); }
+  .banner > .actions { grid-column: 2; }
+}

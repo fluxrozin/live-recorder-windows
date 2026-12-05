@@ -34,6 +34,24 @@
 </span>
 {% endmacro %}
 
+{# 録画の結果（UI再設計B）：正常は点＋語、例外（中断・一部のみ・録画なし・欠損）だけピル。 #}
+{% macro rec_result(row) %}
+{% set uncertain = "末尾など未確認の区間があります（詳細で確認）" if row.uncertain_gap_count else "" %}
+<span class="multi">
+{% if not row.ended_at %}<span class="pill warn" title="アプリの停止などで終了処理が済んでいません{{ '。' ~ uncertain if uncertain }}">中断</span>
+{% elif row.recording_state == "valid" and row.unverified_count %}<span class="st ok">保存済み</span><span class="pill warn" title="保存した動画のほかに、無効または未確定のファイルがあります{{ '。' ~ uncertain if uncertain }}">一部のみ</span>
+{% elif row.recording_state == "valid" %}<span class="st ok"{% if uncertain %} title="{{ uncertain }}"{% endif %}>保存済み</span>
+{% elif row.comments %}<span class="st off" title="確定した動画はなく、コメントだけ残っています{{ '。' ~ uncertain if uncertain }}">コメントのみ</span>
+{% else %}<span class="pill warn" title="確定した動画がありません{{ '。' ~ uncertain if uncertain }}">録画なし</span>{% endif %}
+{% if row.gap_count %}<span class="pill warn" title="取れなかった区間があります（詳細で確認）">欠損 {{ row.gap_count }}</span>{% endif %}
+{% if uncertain %}<span class="sr-only">{{ uncertain }}</span>{% endif %}
+</span>
+{% endmacro %}
+
+{# 字幕4種のマトリクス。列見出しは sub_matrix_head。セルの意味はツールチップと画面外の語で伝える。 #}
+{% macro sub_matrix_head() %}<span class="subm-head" title="コメントSRT・音声SRT・統合ASS・拡張ASS"><span aria-hidden="true">コメ</span><span aria-hidden="true">音声</span><span aria-hidden="true">統合</span><span aria-hidden="true">拡張</span><span class="sr-only">字幕（コメントSRT・音声SRT・統合ASS・拡張ASS）</span></span>{% endmacro %}
+{% macro sub_matrix_cells(row) %}<span class="subm">{% for cell in sub_matrix(row) %}<i class="g {{ cell.cls }}" title="{{ cell.name }}：{{ cell.text }}"><span class="sr-only">{{ cell.name }}：{{ cell.text }}</span></i>{% endfor %}</span>{% endmacro %}
+
 {# 字幕1種の状態チップ。states は単一値または区間ごとの値のカンマ区切り。表示語は既存の状態ラベルを使う。 #}
 {% macro sub_chip(label, states, label_filter) %}
 {% set values = (states or "").split(",")|reject("equalto", "")|list %}

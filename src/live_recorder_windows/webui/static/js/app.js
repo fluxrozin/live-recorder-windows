@@ -336,6 +336,7 @@
         for (const node of $$(details, el)) node.open = expanded.has(detailKey(node));
         if (heldFocus) restoreFocus(el, heldFocus);
         if (name === "subtitles") syncSpeechRetry(el);
+        if (name === "head") syncInstant();
         if (name === "subtitle-status") {
           applyViewerSavedOffset(el);
           syncExtendedAssSamples();
@@ -1136,6 +1137,14 @@
     applySampling();
   }
 
+  // ホームのURL録画：開始できるかは見出し直下の領域（保存先・保守モード）から反映する。
+  function instantAvailable() {
+    return $("[data-instant-available]")?.dataset.instantAvailable !== "0";
+  }
+  function syncInstant() {
+    const submit = $("#instant-submit");
+    if (submit && !$("#instant-url")?.readOnly) submit.disabled = !instantAvailable();
+  }
   function syncSpeechRetry(scope) {
     const source = $("[data-speech-failed]", scope);
     const button = $("#retry-failed-speech");
@@ -1330,7 +1339,7 @@
       submit.disabled = true;
       field.readOnly = true;
       const accepted = () => {
-        $("#instant-dialog").close();
+        $("#instant-dialog")?.close();
         field.value = "";
         rid = requestId();
         unknown = false;
@@ -1362,8 +1371,8 @@
         unknown = true;
         await reconcileStart();
       } finally {
-        submit.disabled = false;
-        submit.textContent = unknown ? "受付を確認する" : "録画を開始";
+        submit.disabled = !instantAvailable();
+        submit.lastChild.textContent = unknown ? "受付を確認する" : "録画を開始";
         field.readOnly = unknown;
       }
     });

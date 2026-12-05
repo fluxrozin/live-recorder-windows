@@ -122,15 +122,15 @@ def test_acquisition_health_is_shown_on_system_and_dashboard(tmp_path):
         assert "No playable streams found（架空 3）" in system
         assert "signing_rate_limited" in system
         assert client.get("/api/v1/health").json()["streamlink_warning_services"] == ["tiktok"]
-        side = client.get("/partials/dashboard/side").text
-        assert "取得の連続失敗" in side and "TikTokの録画 4 回連続" in side
+        attention = client.get("/partials/dashboard/attention").text
+        assert "TikTokの録画が 4 回続けて失敗しています" in attention and 'href="/system#acq-health-title"' in attention
     finally:
         engine.dispose()
 
     service, engine = _service(tmp_path, "empty")
     try:
         client = TestClient(service.app, base_url=HOST)
-        assert "取得の連続失敗" not in client.get("/partials/dashboard/side").text
+        assert "回続けて失敗" not in client.get("/partials/dashboard/attention").text
         assert "取得の健全性" in client.get("/system").text
     finally:
         engine.dispose()
@@ -141,11 +141,12 @@ def test_dashboard_recent_alert_row_links_to_filtered_logs(tmp_path):
     try:
         client = TestClient(service.app, base_url=HOST)
         service.web._recent_alerts = lambda _now: {"warnings": 3, "errors": 1, "since_local": "2026/12/04 12:00"}
-        side = client.get("/partials/dashboard/side").text
-        assert "警告・エラー（24時間）" in side
+        # 要対応にエラーの件数とログ（同じ条件）への導線。エラーが0件なら出さない。
+        attention = client.get("/partials/dashboard/attention").text
+        since = "2026%2F12%2F04+12%3A00"
+        assert "直近24時間にエラーが 1 件あります" in attention and "警告 3 件" in attention
+        assert f'href="/system/logs?level=ERROR&amp;date_from={since}">ログ</a>' in attention
         since = "2026/12/04%2012%3A00"
-        assert f'class="queue-attn" href="/system/logs?level=ERROR&amp;date_from={since}">エラー 1</a>' in side
-        assert f'href="/system/logs?level=WARNING&amp;date_from={since}">警告 3</a>' in side
         logs = client.get(f"/system/logs?level=ERROR&date_from={since}")  # リンク先の条件が通り、入力欄へ戻る
         assert logs.status_code == 200 and "2026/12/04 12:00" in logs.text
     finally:
@@ -155,8 +156,8 @@ def test_dashboard_recent_alert_row_links_to_filtered_logs(tmp_path):
     try:
         client = TestClient(service.app, base_url=HOST)
         service.web._recent_alerts = lambda _now: {"warnings": 0, "errors": 0, "since_local": "2026/12/04 12:00"}
-        side = client.get("/partials/dashboard/side").text
-        assert "エラー 0 · 警告 0" in side and "level=ERROR" not in side
+        attention = client.get("/partials/dashboard/attention").text
+        assert "直近24時間にエラー" not in attention and "level=ERROR" not in attention
     finally:
         engine.dispose()
 
@@ -164,7 +165,7 @@ def test_dashboard_recent_alert_row_links_to_filtered_logs(tmp_path):
     try:
         client = TestClient(service.app, base_url=HOST)
         service.web._recent_alerts = lambda _now: {"warnings": None, "errors": None, "since_local": ""}
-        assert "未確認" in client.get("/partials/dashboard/side").text
+        assert "直近24時間にエラー" not in client.get("/partials/dashboard/attention").text
     finally:
         engine.dispose()
 

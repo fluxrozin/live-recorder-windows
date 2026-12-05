@@ -537,13 +537,14 @@ def test_live_metrics_keep_activity_badges_in_place():
 
     root = Path(__file__).parents[1] / "src" / "live_recorder_windows" / "webui" / "templates"
     sessions = (root / "_dash_sessions.html").read_text(encoding="utf-8")
-    assert "ui.avatar" not in sessions
+    assert 'class="st rec pulse"' in sessions and 'class="st cmt pulse"' in sessions  # 録画とコメントは独立の列
     assert 'data-live-size="{{ r.id }}"' in sessions
     assert 'data-live-comments="{{ r.id }}"' in sessions
     dashboard = (root / "dashboard.html").read_text(encoding="utf-8")
     assert 'data-region="live-metrics"' in dashboard
     assert 'data-on="sessions dashboard"' in dashboard
-    assert 'data-on="sessions dashboard streamers speech"' in dashboard
+    assert 'data-region="kpi"' not in dashboard and 'data-region="side"' not in dashboard
+    assert 'data-on="system dashboard speech settings streamers history sessions"' in dashboard
     assert "metrics" not in dashboard.split('data-region="sessions"', 1)[1].split(">", 1)[0]
     detail = (root / "recording_detail.html").read_text(encoding="utf-8")
     assert 'data-on="sessions history speech *"' in detail

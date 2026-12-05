@@ -1,9 +1,23 @@
-{% import "_ui.html" as ui %}
-<div class="page-head">
-  <h1>ホーム</h1>
-  <div class="actions">
-    <button type="button" class="btn btn-primary" data-open="instant-dialog"{% if not available %} aria-describedby="instant-note" disabled{% endif %}>{{ ui.icon("rec") }}インスタント録画</button>
-  </div>
+{# ホームの見出し直下：監視・配信の件数（1行）と、保存先が使えないときの閉じられない帯。URL録画の開始可否もここから反映する。 #}
+{% set k = head.kpi %}
+<div class="home-meta" data-instant-available="{{ 1 if head.available else 0 }}">
+  {% if k.monitored is none %}<span>監視停止中（登録 {{ k.registered|num }}）</span>{% else %}<span>監視中 <span class="num">{{ k.monitored|num }} / {{ k.registered|num }}</span></span>{% endif %}
+  <span aria-hidden="true">·</span>
+  <span>配信中 {% if k.live is none %}未確認{% else %}<span class="num">{{ k.live|num }}</span>{% endif %}</span>
+  <span aria-hidden="true">·</span>
+  <details class="span-fold" data-view-id="monitor-span">
+    <summary>最大監視間隔 {{ head.monitor_span.closed }}</summary>
+    <ul>
+      {% for item in head.monitor_span.services %}<li><span>{{ item.label }}</span> <span>{{ item.text }}</span></li>{% endfor %}
+    </ul>
+  </details>
 </div>
+{% if not head.media_ready %}
+<div class="banner err" role="alert">
+  <span class="ic" aria-hidden="true">!</span>
+  <div><div class="t1">録画の保存先が使えません</div><div class="t2">{{ head.recording_root }} に書き込めないため、新しい録画を開始できません</div></div>
+  <span class="actions"><a class="btn btn-sm btn-primary" href="/settings#cat-0">保存先を変更</a></span>
+</div>
+{% endif %}
 {# 保守モードはWebの設定項目ではないため、設定画面へは誘導しない。 #}
-{% if not available %}<div class="notice" id="instant-note" role="status">{{ reason }}{% if "保守モード" not in (reason or "") %} <a href="/settings#cat-0">録画・保存の設定</a>{% endif %}</div>{% endif %}
+<p class="instant-note sub" id="instant-note">{% if not head.available %}URL録画を開始できません：{{ head.reason }}{% if head.media_ready and "保守モード" not in (head.reason or "") %} <a href="/settings#cat-0">録画・保存の設定</a>{% endif %}{% endif %}</p>
