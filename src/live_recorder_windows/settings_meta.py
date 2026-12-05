@@ -33,7 +33,7 @@ FIELDS = [
     ("paths.recording_root", "保存先", "確定した録画と字幕を置くフォルダ", 0, "path", "", "新規セッションから", True),
     ("storage.min_free_gib", "最低空き容量", "下回ると新しい録画を始めません", 0, "number", "GiB", "次回の容量確認から", True),
     ("storage.archive_retention_days", "アーカイブ保存期限", "録画の終了からの日数。0は無期限", 0, "int", "日", "次回の保守から", True),
-    ("storage.auto_delete_enabled", "自動削除", "保存期限を過ぎた録画、または空き容量が最低を下回ったときの古い録画を削除します", 0, "bool", "", "次回の保守から", True),
+    ("storage.auto_delete_enabled", "自動削除", "保存期限を過ぎた録画、または空き容量が最低を下回ったときの古い録画を、動画・全字幕・コメント・履歴ごと一括で削除します", 0, "bool", "", "次回の保守から", True),
     ("subtitles.speech.speech_model", "音声認識モデル", "取得は下の「モデル」で行います", 1, "select", "", "次回の試行から", True),
     ("subtitles.speech.speech_language", "認識言語", "言語コード（例：ja）", 1, "text", "", "次回の試行から", True),
     ("subtitles.speech.speech_device", "実行デバイス", "使えないときは別のデバイスに切り替えず、失敗として示します", 1, "select", "", "次回の試行から", True),

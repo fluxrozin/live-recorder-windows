@@ -217,7 +217,12 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
                 assert 'data-src="/partials/system/resources"' in resp.text
             if path == "/settings":
                 assert 'data-region="models"' in resp.text
-                assert 'data-src="/partials/' not in resp.text
+                # 設定の本文は部分HTMLで置き換えない（サイドバーのメーター領域は本文の外）。
+                main = resp.text[resp.text.index('<main'):]
+                assert 'data-src="/partials/' not in main
+                assert 'data-src="/partials/shell/side"' in resp.text
+                side = client.get("/partials/shell/side")
+                assert side.status_code == 200 and 'data-nav-users="' in side.text and 'data-nav-film="' in side.text
             else:
                 assert "data-region=" in resp.text, f"{path} missing SSE data-region"
                 assert 'data-src="/partials/' in resp.text, f"{path} missing SSE partial src"

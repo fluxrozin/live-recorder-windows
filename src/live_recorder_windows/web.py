@@ -423,6 +423,7 @@ class Web:
             "/system": self.system, "/system/logs": self.logs_page, "/settings": self.settings_page,
             "/recordings/{session_id}": self.recording_detail,
             "/partials/dashboard/{region}": self.partial, "/partials/live-metrics": self.partial_live_metrics,
+            "/partials/shell/side": self.partial_shell_side,
             "/partials/recordings": self.partial_recordings,
             "/partials/recordings/{session_id}": self.partial_recording_detail,
             "/partials/streamers": self.partial_streamers,
@@ -603,13 +604,16 @@ class Web:
         return HTMLResponse(body, status_code=status)
 
     def nav_counts(self) -> dict:
-        """ナビの件数（配信者の登録数・録画の件数）。読めないときは出さない。"""
+        """ナビの件数（配信者の登録数・録画の件数）。読めないときは出さない。1回の問い合わせで両方を数える。"""
         try:
             with self.service.engine.connect() as connection:
-                users = connection.scalar(sa.select(sa.func.count()).select_from(streamers).where(
-                    streamers.c.registered.is_(True), streamers.c.archived_at.is_(None),
-                )) or 0
-                films = connection.scalar(sa.select(sa.func.count()).select_from(sessions)) or 0
+                users, films = connection.execute(sa.select(
+                    sa.select(sa.func.count()).select_from(streamers).where(
+                        streamers.c.registered.is_(True), streamers.c.archived_at.is_(None),
+                    ).scalar_subquery(),
+                    sa.select(sa.func.count()).select_from(sessions).scalar_subquery(),
+                )).one()
+                users, films = users or 0, films or 0
         except Exception:
             logger.debug("nav counts failed", exc_info=True)
             return {}
@@ -624,6 +628,10 @@ class Web:
             return None
         cap["low"] = cap["free"] is not None and cap["free"] < cap["min_free"] * GIB
         return cap
+
+    async def partial_shell_side(self):
+        """サイドバーの保存先メーターとナビの件数。録画・配信者・保存先の変化で読み直す。"""
+        return self.render("_side_meter.html", nav_counts=self.nav_counts(), shell_capacity=self.shell_capacity())
 
     def frame(self, active: str | None, title: str, crumbs=None, page_title: str | None = None, narrow: bool = False, **extra):
         s = self.settings
@@ -757,19 +765,21 @@ class Web:
                 "available": available, "reason": reason, "failures": list(self.recorder.failures)[:3],
                 "system": self.system_model()}
 
-    def home_head(self) -> dict:
+    def home_head(self, activity: dict | None = None) -> dict:
         """ホームの見出し行（監視・配信の件数と最大監視間隔）と、保存先が使えないときの帯。"""
         available, reason = self.recorder.availability()
-        activity = self.dashboard_activity()
+        activity = activity or self.dashboard_activity()
         return {"available": available, "reason": reason, "kpi": activity["kpi"],
                 "media_ready": self.service.recording_ready, "recording_root": str(self.recorder.recording),
                 "monitor_span": self.monitor_span()}
 
-    def home_attention(self, summary: dict | None) -> dict:
-        """ホームの「要対応」。原因と次の操作を1か所へ集める。初回は同じ位置に「はじめに」を出す。"""
-        system = self.system_model()
-        activity = self.dashboard_activity()
-        totals = self.recorder.totals()
+    def home_attention(self, summary: dict | None, activity: dict | None = None, cap: dict | None = None) -> dict:
+        """ホームの「要対応」。原因と次の操作を1か所へ集める。初回は同じ位置に「はじめに」を出す。
+        activity・cap は同じリクエストで求めた値を使い回す（無ければここで求める）。"""
+        system = self.system_model(with_retry=False)
+        activity = activity or self.dashboard_activity()
+        cap = cap or self.shell_capacity()
+        totals = cap["totals"] if cap else self.recorder.totals()
         available, reason = self.recorder.availability()
         ready_models = [m for m in system["models"] if m.get("state") == "ready"]
         with self.service.engine.connect() as connection:
@@ -779,9 +789,8 @@ class Web:
             has_history = connection.scalar(sa.select(sa.func.count()).select_from(sessions)) or 0
         registered = sum(by_platform.values())
         first_run = not registered and not has_history
-        items = self._attention_items(system, activity, totals, available, reason, ready_models, by_platform, summary)
+        items = self._attention_items(system, activity, totals, cap, available, reason, ready_models, by_platform, summary)
         if first_run:
-            cap = self.shell_capacity()
             steps = [
                 {"done": bool(system["media_ready"]), "title": "保存先を確認する" if not system["media_ready"] else "保存先を確認しました",
                  "detail": system["root"] + (f" · 空き {self.size(cap['free'])}" if cap and cap["free"] is not None else ""),
@@ -797,7 +806,7 @@ class Web:
             return {"setup": steps, "entries": [item for item in items if item["level"] != "info"]}
         return {"setup": None, "entries": items}
 
-    def _attention_items(self, system, activity, totals, available, reason, ready_models, by_platform, summary) -> list[dict]:
+    def _attention_items(self, system, activity, totals, cap, available, reason, ready_models, by_platform, summary) -> list[dict]:
         items: list[dict] = []
         for row in system["health"]:
             if row["degraded"]:
@@ -825,7 +834,6 @@ class Web:
                 "level": "warn", "title": f"{SERVICE_LABEL.get(item['platform'], item['platform'])}（{item['account']}）の自動録画を止めています",
                 "detail": item["message"], "links": [],
             })
-        cap = self.shell_capacity()
         if cap and cap["low"]:
             items.append({
                 "level": "warn", "title": "保存先の空きが最低空き容量を下回っています",
@@ -891,7 +899,8 @@ class Web:
             closed = f"{longest['label']} {longest['text']}"
         return {"closed": closed, "services": services}
 
-    def system_model(self):
+    def system_model(self, *, with_retry: bool = True):
+        """with_retry=False は失敗の一括再試行の件数（区間の集計）を省く。ホームの要対応は使わない。"""
         service = self.service
         names = self.settings["credentials"]
         tools = service.tools
@@ -902,7 +911,7 @@ class Web:
             "scheduler_disabled": self.settings["runtime"]["disable_scheduler"],
             "twitcasting": all(service.secrets.get(names[k]) for k in ("twitcasting_client_id_env", "twitcasting_client_secret_env")),
             "interrupted": service.interrupted,
-            "speech_retryable": service.subtitles.list_segments(page=1, size=1)[2]["failed"],
+            "speech_retryable": service.subtitles.list_segments(page=1, size=1)[2]["failed"] if with_retry else None,
             "retention": service.last_retention,
             "monitor": service.monitor.diagnostics(),
             "models": service.models.list_models(),
@@ -1078,8 +1087,11 @@ class Web:
     async def dashboard(self, request: Request):
         summary = await self.dashboard_diagnostics()
         history, _ = self.recorder.history(1, 5, None, None)
-        return self.render("dashboard.html", **self.frame("home", "ホーム"), **self.dashboard_activity(),
-                           head=self.home_head(), attention=self.home_attention(summary), history=history)
+        # 稼働中の行と保存容量は、シェル・見出し・要対応で同じ値を使う。
+        activity = self.dashboard_activity()
+        frame = self.frame("home", "ホーム")
+        return self.render("dashboard.html", **frame, **activity, head=self.home_head(activity),
+                           attention=self.home_attention(summary, activity, frame["shell_capacity"]), history=history)
 
     async def partial(self, region: str, request: Request):
         if region not in {"head", "sessions", "attention", "history"}:

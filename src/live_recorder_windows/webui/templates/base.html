@@ -47,19 +47,14 @@
     <nav class="nav" aria-label="主要ナビゲーション">
       <ul>
         {% for href, key, name in nav %}
-        <li><a class="nav-link" href="{{ href }}"{% if key == active %} aria-current="page"{% endif %} title="{{ name }}">{{ ui.icon(key) }}<span class="nav-name">{{ name }}</span>{% if key == "home" %}<span class="nav-count rec" id="nav-rec-count"{% if not rec_count %} hidden{% endif %}><span aria-hidden="true">● </span><span class="sr-only">録画中 </span><span data-n>{{ rec_count or 0 }}</span></span>{% elif nav_counts.get(key) is not none %}<span class="nav-count">{{ nav_counts[key]|num }}</span>{% endif %}</a></li>
+        <li><a class="nav-link" href="{{ href }}"{% if key == active %} aria-current="page"{% endif %} title="{{ name }}">{{ ui.icon(key) }}<span class="nav-name">{{ name }}</span>{% if key == "home" %}<span class="nav-count rec" id="nav-rec-count"{% if not rec_count %} hidden{% endif %}><span aria-hidden="true">● </span><span class="sr-only">録画中 </span><span data-n>{{ rec_count or 0 }}</span></span>{% elif key in ("users", "film") %}<span class="nav-count" data-nav-count="{{ key }}"{% if nav_counts.get(key) is none %} hidden{% endif %}>{{ nav_counts.get(key, 0)|num }}</span>{% endif %}</a></li>
         {% endfor %}
       </ul>
     </nav>
     <div class="sidebar-foot">
       <span id="top-badge" data-rec-count="{{ rec_count or 0 }}" data-region="shell" data-src="/api/v1/health" data-on="sessions dashboard speech system" aria-live="polite">{% if rec_count %}{{ ui.badge("rec", "録画中 " ~ rec_count ~ "件", True) }}{% else %}{{ ui.badge("idle", "録画していません") }}{% endif %}</span>
       <span class="fresh num" id="freshness" data-stale="false">表示時点 {{ observed }}</span>
-      {% if shell_capacity %}{% set cap = shell_capacity %}
-      <a class="side-meter" href="/system#storage-title" title="録画の保存先の使用量">
-        <span class="side-meter-row"><span>保存先</span><span class="num">{% if cap.free is not none %}空き {{ cap.free|size }}{% else %}未確認{% endif %}</span></span>
-        <meter class="meter-line{{ ' meter-over' if cap.low }}" min="0" max="100" value="{{ cap.percent or 0 }}" aria-hidden="true"></meter>
-      </a>
-      {% endif %}
+      <div class="side-live" data-region="shell-side" data-src="/partials/shell/side" data-on="streamers sessions history system settings">{% include "_side_meter.html" %}</div>
       <span class="side-ver num">v{{ app_version }} · ポート {{ port }}</span>
     </div>
   </aside>

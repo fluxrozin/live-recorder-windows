@@ -881,14 +881,18 @@ class Recorder:
     def history_need_counts(self, platform: str | None, mode: str | None, **filters) -> dict[str, int]:
         """録画一覧の表示切替（すべて／要対応／処理中）ごとの件数。ほかの絞り込みはそのまま掛ける。"""
         filters.pop("need", None)
-        counts = {}
+        base = self._history_conditions(platform, mode, **filters)
+        # 要対応・処理中の条件は need を付けたときに末尾へ足される1件。3つを1回の集計で数える。
+        extra = {key: self._history_conditions(None, None, need=key)[-1] for key in ("attention", "active")}
+        query = sa.select(
+            sa.func.count(),
+            *(sa.func.coalesce(sa.func.sum(sa.case((cond, 1), else_=0)), 0) for cond in extra.values()),
+        ).select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)).where(
+            sa.or_(sessions.c.ended_at.is_not(None), sessions.c.recording_state != "active"), *base,
+        )
         with self.engine.connect() as connection:
-            for key in ("", "attention", "active"):
-                count = self._history_count_query()
-                for cond in self._history_conditions(platform, mode, need=key or None, **filters):
-                    count = count.where(cond)
-                counts[key] = connection.scalar(count) or 0
-        return counts
+            total, attention, active = connection.execute(query).one()
+        return {"": total or 0, "attention": attention or 0, "active": active or 0}
 
     def broadcaster_stats(self, platform: str, account: str) -> dict:
         """配信者（サービス＋ID）単位の取得実績。進行中を含み、録画時間とサイズは確定した動画だけを足す。"""

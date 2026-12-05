@@ -336,6 +336,7 @@
         for (const node of $$(details, el)) node.open = expanded.has(detailKey(node));
         if (heldFocus) restoreFocus(el, heldFocus);
         if (name === "head") syncInstant();
+        if (name === "shell-side") syncNavCounts(el);
         if (name === "subtitle-status") {
           applyViewerSavedOffset(el);
           syncExtendedAssSamples();
@@ -1121,6 +1122,18 @@
   // ホームのURL録画：開始できるかは見出し直下の領域（保存先・保守モード）から反映する。
   function instantAvailable() {
     return $("[data-instant-available]")?.dataset.instantAvailable !== "0";
+  }
+  // サイドバーの件数：保存先メーターの領域に載る data-nav-* をナビの件数へ写す（読めないときは隠す）。
+  function syncNavCounts(scope) {
+    const source = $("[data-nav-users]", scope);
+    if (!source) return;
+    for (const key of ["users", "film"]) {
+      const target = $(`[data-nav-count="${key}"]`);
+      const raw = source.dataset[key === "users" ? "navUsers" : "navFilm"];
+      if (!target) continue;
+      target.hidden = raw === "";
+      if (raw !== "") target.textContent = Number(raw).toLocaleString("en-US");
+    }
   }
   function syncInstant() {
     const submit = $("#instant-submit");
@@ -2605,12 +2618,17 @@
     markStreamerSelection();
     opener?.focus();
   }
+  let panelRequest = 0;
   async function openStreamerPanel(id) {
     const panel = $("#streamer-panel");
     const src = `/partials/streamers/${encodeURIComponent(id)}/panel`;
+    // 連続で選んだときは最後の選択だけを反映し、失敗応答はパネルへ差し込まない。
+    const ticket = ++panelRequest;
     const response = await fetch(src, { cache: "no-store", signal: AbortSignal.timeout(TIMEOUT) }).catch(() => null);
-    if (!response) { toast("詳細を読み込めませんでした", true); return; }
-    panel.innerHTML = await response.text();
+    const html = response?.ok ? await response.text().catch(() => null) : null;
+    if (ticket !== panelRequest) return;
+    if (html === null) { toast("詳細を読み込めませんでした", true); return; }
+    panel.innerHTML = html;
     Object.assign(panel.dataset, { region: "streamer-panel", on: "streamers sessions history", src });
     const name = $(".streamer-detail", panel)?.dataset.name;
     if (name) panel.setAttribute("aria-label", `${name} の詳細`);
