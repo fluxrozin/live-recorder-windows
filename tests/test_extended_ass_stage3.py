@@ -385,7 +385,7 @@ def test_preservation_migration_reconciler_logs_and_5_ui_screens(tmp_path):
 
         sys_page = client.get("/system")
         assert sys_page.status_code == 200
-        assert "拡張ASSモデル / キュー" in sys_page.text and "ONNXモデル 2 / 2 取得済み" in sys_page.text
+        assert ">拡張ASS</dt>" in sys_page.text and "話者モデル 2 / 2 取得済み" in sys_page.text
 
         # 6) 保存先移行（StorageMigrator）が _extended.ass も一緒に移行する
         new_root = tmp_path / "new_recordings"

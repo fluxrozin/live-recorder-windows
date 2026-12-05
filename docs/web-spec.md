@@ -73,6 +73,7 @@ Webのコードを別リポジトリやWindows側へ置かない。画面とJSON
 | `/recordings`             | 録画履歴                         | `web.py` → `webui/templates/recordings.html`       | HTML              |
 | `/recordings/{id}`        | 配信セッション詳細               | `web.py` → `webui/templates/recording_detail.html` | HTML              |
 | `/recordings/{id}/timeline` | 録画詳細のタイムライン（`?seg=` で区間、`seg=all` で全体のコメント、`?view=extended` で拡張ASS表示） | `web.py` → `webui/templates/recording_timeline.html` | HTML              |
+| `/recordings/{id}/logs`   | 録画詳細のログタブ（その録画のセッションIDを含む行。部分更新は `/partials/logs?session={id}`） | `web.py` → `webui/templates/recording_logs.html` | HTML              |
 | `/search`                 | コメントと音声の横断検索         | `web.py` → `webui/templates/subtitle_search.html`  | HTML              |
 | `/system`                 | システム健康状態・障害の診断要約 | `web.py` → `webui/templates/system.html`           | HTML              |
 | `/system/logs`            | システムのログタブ（検索・閲覧） | `web.py` → `webui/templates/logs.html`             | HTML              |

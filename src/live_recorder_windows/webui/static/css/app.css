@@ -794,6 +794,28 @@ html:is([data-stale="true"], [data-hidden="true"]) .st.pulse::before { animation
 dl.kv2 { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 7px 16px; margin: 0; padding: 14px 18px; font-size: var(--lr-fs-aux); }
 dl.kv2 dt { color: var(--lr-text-muted); white-space: nowrap; }
 dl.kv2 dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+dl.kv2 > div { display: contents; }
+@media (min-width: 1280px) { dl.kv2.kv2-cols { grid-template-columns: max-content minmax(0, 1fr) max-content minmax(0, 1fr); } }
+/* システム：折りたたみのカード・異常行の導線・監視枠 */
+details.fold > summary { display: flex; align-items: baseline; gap: 10px; padding: 12px 18px; cursor: pointer; list-style: none; }
+details.fold > summary::-webkit-details-marker { display: none; }
+details.fold > summary::before { content: "▸"; color: var(--lr-text-muted); font-size: var(--lr-fs-caption); }
+details.fold[open] > summary::before { content: "▾"; }
+details.fold > summary .card-title { padding: 0; }
+details.fold > summary .count { color: var(--lr-text-muted); font-size: var(--lr-fs-aux); }
+details.fold > :not(summary) { margin: 0 18px 14px; }
+.row-actions { display: flex; gap: 6px; margin-top: 4px; }
+.mon-card dl.kv { padding: 8px 18px 14px; }
+/* ログ：1行32px。開いた行だけ原文と操作を出す */
+.log-table .log-source { color: var(--lr-text-sub); max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+.log-entry > summary { display: block; cursor: pointer; overflow-wrap: anywhere; list-style: none; }
+.log-entry > summary::-webkit-details-marker { display: none; }
+.log-entry > summary::before { content: "▸ "; color: var(--lr-text-muted); }
+.log-entry[open] > summary::before { content: "▾ "; }
+.log-table td:last-child { width: 100%; max-width: 0; }
+.log-entry:not([open]) > summary { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.log-table.dense td { vertical-align: top; padding-top: 6px; }
+.log-detail { display: flex; flex-direction: column; gap: 6px; padding: 8px 0 4px; }
 
 /* 空状態：「まだない」と「絞り込みで0件」を分ける（文言はテンプレート側） */
 .empty-state { display: grid; justify-items: center; gap: 6px; padding: 32px 24px; text-align: center; color: var(--lr-text-muted); font-size: var(--lr-fs-aux); }

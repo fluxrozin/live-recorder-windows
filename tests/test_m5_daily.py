@@ -188,7 +188,7 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
 
         for path in [
             "/", "/streamers", "/recordings", f"/recordings/{sid}", f"/recordings/{sid}/timeline?seg=all", "/search?q=テスト",
-            f"/recordings/{sid}/timeline?seg={sid}&q=おはよう", "/system", "/system/logs", "/settings",
+            f"/recordings/{sid}/timeline?seg={sid}&q=おはよう", f"/recordings/{sid}/logs", "/system", "/system/logs", "/settings",
         ]:
             resp = client.get(path)
             assert resp.status_code == 200, f"{path} failed: {resp.status_code}"
@@ -208,8 +208,11 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
                 assert 'id="capacity-title"' not in resp.text  # 容量の内訳はシステムだけ
                 assert "最大監視間隔" in resp.text
             if path == "/system":
-                assert resp.text.find('id="fail-title"') < resp.text.find('id="reconcile-title"') < resp.text.find('id="resources-title"')
-                assert resp.text.find('id="resources-title"') < resp.text.find('id="cap-title"')
+                # 状態タブ：取得の健全性 → 字幕の処理 → リソース → 保存先（容量・照合） → 構成
+                assert resp.text.find('id="acq-health-title"') < resp.text.find('id="fail-title"') < resp.text.find('id="speech-title"')
+                assert resp.text.find('id="speech-title"') < resp.text.find('id="resources-title"') < resp.text.find('id="cap-title"')
+                assert resp.text.find('id="cap-title"') < resp.text.find('id="reconcile-title"') < resp.text.find('id="config-title"')
+                assert 'id="auth-title"' not in resp.text  # 認証情報パネルは置かず、未登録は健全性で示す
                 assert 'data-region="resources"' in resp.text
                 assert 'data-src="/partials/system/resources"' in resp.text
             if path == "/settings":
@@ -225,14 +228,14 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
             "/partials/system/resources", "/partials/live-metrics",
             "/partials/streamers", "/partials/recordings", f"/partials/recordings/{sid}",
             f"/partials/recordings/{sid}/timeline?seg=all", "/partials/search?q=テスト",
-            f"/partials/recordings/{sid}/timeline?seg={sid}&q=おはよう", f"/partials/recordings/{sid}/timeline/status?seg={sid}", "/partials/system", "/partials/system/storage", "/partials/logs",
+            f"/partials/recordings/{sid}/timeline?seg={sid}&q=おはよう", f"/partials/recordings/{sid}/timeline/status?seg={sid}", "/partials/system", "/partials/system/storage", "/partials/system/config", "/partials/logs", f"/partials/logs?session={sid}",
         ]:
             presp = client.get(ppath)
             assert presp.status_code == 200, f"{ppath} failed: {presp.status_code}"
             if ppath == "/partials/system":
-                assert 'id="fail-title"' in presp.text and 'id="reconcile-title"' in presp.text
+                assert 'id="fail-title"' in presp.text and 'id="reconcile-title"' not in presp.text
             if ppath == "/partials/system/storage":
-                assert 'id="cap-title"' in presp.text and 'id="reconcile-title"' not in presp.text
+                assert 'id="cap-title"' in presp.text and 'id="reconcile-title"' in presp.text
 
         # Extended ASS jobs count toward the dashboard's subtitle KPI and get their own queue row.
         with engine.begin() as conn:
@@ -481,7 +484,7 @@ def test_system_monitor_quota_display(tmp_path):
         assert "ツイキャス Client ID" in page.text
         assert "ツイキャス Client Secret" in page.text
         assert "Hugging Face トークン（任意）" not in page.text
-        assert ">Hugging Face トークン<" in page.text
+        assert ">Hugging Face トークン<" not in page.text  # 任意のトークンは設定で確認する
         assert "設定で登録" not in page.text
         assert 'href="#reconcile-title"' not in page.text
         assert "ストレージ照合を実行" in page.text

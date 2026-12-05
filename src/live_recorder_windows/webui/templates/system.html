@@ -1,14 +1,13 @@
 {% extends "base.html" %}
 {% import "_ui.html" as ui %}
 {% block content %}
-<div class="page-head"><h1>システム</h1></div>
-<div class="layout-main">
-  <div class="stack" data-region="system" data-src="/partials/system" data-on="system sessions dashboard speech streamers history *" data-periodic="true">{% include "_system_body.html" %}</div>
-  <div class="stack">
-    <div data-region="resources" data-src="/partials/system/resources" data-on="settings" data-periodic="metrics">{% include "_system_resources.html" %}</div>
-    <div class="stack" data-region="storage" data-src="/partials/system/storage" data-on="system *">{% include "_system_storage.html" %}</div>
-  </div>
-</div>
+<div class="head"><h1>システム</h1></div>
+{% with tab="status" %}{% include "_system_tabs.html" %}{% endwith %}
+{# 状態タブ：取得の健全性 → 字幕の処理 → リソースと保存先 → 構成。 #}
+<div class="stack" data-region="system" data-src="/partials/system" data-on="system sessions dashboard speech streamers history *" data-periodic="true">{% include "_system_body.html" %}</div>
+<div data-region="resources" data-src="/partials/system/resources" data-on="settings" data-periodic="metrics">{% include "_system_resources.html" %}</div>
+<div class="stack" data-region="storage" data-src="/partials/system/storage" data-on="system *">{% include "_system_storage.html" %}</div>
+<div data-region="system-config" data-src="/partials/system/config" data-on="system settings *" data-periodic="true">{% include "_system_config.html" %}</div>
 {% endblock %}
 {% block dialogs %}
 <dialog id="speech-retry-dialog" aria-labelledby="speech-retry-title">

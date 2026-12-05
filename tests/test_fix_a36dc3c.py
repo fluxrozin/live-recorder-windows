@@ -342,7 +342,7 @@ def test_dashboard_groups_the_same_display_name(tmp_path: Path):
         assert '<h3 class="cap-breakdown">配信者別の保存容量</h3>' in system.text
         assert system.text.count('class="cap-stack"') == 1
         assert system.text.count(">同じ人<") == 1 and "六人" not in system.text
-        assert system.text.find('id="fail-title"') < system.text.find('id="reconcile-title"') < system.text.find('id="resources-title"')
+        assert system.text.find('id="fail-title"') < system.text.find('id="resources-title"') < system.text.find('id="cap-title"') < system.text.find('id="reconcile-title"')
         assert 'id="reconcile-start"' in system.text and 'id="reconcile-cancel"' not in system.text
         assert "保存容量・ストレージ照合" not in system.text
         service.reconciler._latest = {
@@ -350,7 +350,7 @@ def test_dashboard_groups_the_same_display_name(tmp_path: Path):
             "checked": 0, "target_count": None, "ok": 0, "anomaly_total": 0, "unconfirmed": 0,
             "anomalies": [], "issue_counts": {}, "truncated": False,
         }
-        running = client.get("/partials/system").text
+        running = client.get("/partials/system/storage").text  # 照合は保存先の部分更新
         assert 'id="reconcile-cancel"' in running and 'data-run-id="running-view"' in running
         assert 'id="reconcile-start"' not in running
         assert "<dt>確定した録画</dt>" not in system.text

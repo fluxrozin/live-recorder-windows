@@ -1,7 +1,80 @@
+{% import "_ui.html" as ui %}
+{# システム・状態タブの保存先：使用可否と新規録画の開始、容量の内訳（システムだけ）、ストレージ照合、保存先の移行（対象があるときだけ）。 #}
+<section class="section" aria-labelledby="storage-title">
+  <div class="section-head"><h2 id="storage-title">保存先</h2>
+    {% if sys.media_ready %}<span class="st ok">使用可</span>{% else %}<span class="st err">使用できません</span>{% endif %}</div>
+  <div class="card">
+    <dl class="kv2">
+      <div><dt>保存先</dt><dd>{% if sys.media_ready %}使用可{% else %}<span class="st warn">未成立（録画を開始できません）</span>{% endif %}</dd></div>
+      <div><dt>新規録画の開始</dt><dd>{% if sys.scheduler_disabled %}<span class="st warn">保守モードで止めています</span>{% elif not sys.media_ready %}<span class="st warn">保存先が使えないため保留</span>{% else %}許可{% endif %}</dd></div>
+      {% if sys.retention and sys.retention.state == "held" %}
+      <div><dt>自動削除</dt><dd>{{ {"disk_usage_unavailable": "保存先の容量を確認できないため保留しています", "capacity_not_released": "削除可能なアーカイブだけでは容量不足を解消できません", "restore_pending": "未完了の復元処理があるため保留しています"}.get(sys.retention.reason, sys.retention.reason) }}</dd></div>
+      {% endif %}
+    </dl>
+  </div>
+</section>
 {% with capacity_id="cap-title", warn_href="/settings#cat-0", warn_label="保存条件" %}
 {% include "_capacity_panel.html" %}
 {% endwith %}
-<section class="panel" aria-labelledby="auth-title">
-  <div class="panel-head"><h2 id="auth-title">認証情報</h2><a class="btn btn-sm" href="/settings#credentials">設定で変更</a></div>
-  <dl class="kv">{% for s in secrets %}<div><dt>{% if s.ref == "hf_token_env" %}Hugging Face トークン{% else %}{{ s.label }}{% endif %}</dt><dd>{{ {"unset": "未設定", "stored": "設定済み", "environment": "環境変数で設定済み", "unreadable": "復号できません（再入力が必要）"}[s.state] }}</dd></div>{% endfor %}</dl>
+<section class="section" aria-labelledby="reconcile-title">
+  <div class="section-head"><h2 id="reconcile-title">ストレージ照合</h2>
+    <span class="sub muted">保存先のファイルと記録が一致しているかを確かめます</span><span class="spacer"></span>
+    {% if reconcile and reconcile.state == 'running' %}
+    <button type="button" class="btn btn-sm" id="reconcile-cancel" data-run-id="{{ reconcile.run_id }}">ストレージ照合を取消</button>
+    {% else %}
+    <button type="button" class="btn btn-sm" id="reconcile-start">ストレージ照合を実行</button>
+    {% endif %}</div>
+  <div class="card">
+    <dl class="kv2">
+      <div><dt>最新の照合</dt><dd id="reconcile-status">{% if reconcile %}{{ {"running": "実行中", "completed": "完了", "partial": "一部のみ確認", "failed": "失敗", "cancelled": "取消済み"}.get(reconcile.state, "状態不明") }}{% else %}未実施{% endif %}</dd></div>
+      {% if reconcile %}
+      <div><dt>開始／終了</dt><dd class="num">{{ reconcile.started_at|dt }} ／ {{ reconcile.finished_at|dt }}</dd></div>
+      <div><dt>管理ファイル</dt><dd class="num">確認 {{ reconcile.checked }}{% if reconcile.target_count is not none %} / {{ reconcile.target_count }}{% endif %} · 正常 {{ reconcile.ok }} · 確認不能 {{ reconcile.unconfirmed }}{% if reconcile.target_count is not none and reconcile.target_count > reconcile.checked %} · 未調査 {{ reconcile.target_count - reconcile.checked }}{% endif %}</dd></div>
+      <div><dt>異常・所見</dt><dd class="num">{{ reconcile.anomaly_total }} 件{% if reconcile.truncated %}（うち {{ reconcile.anomalies|length }} 件を表示）{% endif %}</dd></div>
+      <div><dt>実行ID</dt><dd class="num break-anywhere">{{ reconcile.run_id }}</dd></div>
+      {% endif %}
+    </dl>
+    {% if reconcile and reconcile.issue_counts %}
+    {% set issues = {"outside_root": "管理範囲外", "missing": "不在", "identity_mismatch": "実体が不一致", "size_mismatch": "サイズが不一致", "orphan_temp": "残存する一時ファイル", "unregistered": "未登録ファイル"} %}
+    <details data-view-id="reconcile-{{ reconcile.run_id }}">
+      <summary>異常・所見の内訳</summary>
+      <ul>
+      {% for kind, count in reconcile.issue_counts|dictsort %}
+        {% set items = reconcile.anomalies|selectattr("issue", "equalto", kind)|list %}
+        <li>{{ issues.get(kind, "分類不明") }} {{ count }} 件{% if count != items|length %}（表示 {{ items|length }} 件）{% endif %}
+          <ul>{% for item in items %}<li class="log-msg">{{ item.file }}{% if item.segment_id %} · 区間 {{ item.segment_id }}{% endif %}</li>{% endfor %}</ul>
+        </li>
+      {% endfor %}
+      </ul>
+    </details>
+    {% endif %}
+  </div>
 </section>
+{% if migration_pending or migration %}
+<section class="section" aria-labelledby="migration-title">
+  <div class="section-head"><h2 id="migration-title">保存先の移行</h2><span class="spacer"></span>
+    {% if migration and migration.state == 'running' %}
+    <button type="button" class="btn btn-sm" id="migration-cancel" data-run-id="{{ migration.run_id }}">移行を中止</button>
+    {% else %}
+    <button type="button" class="btn btn-sm" id="migration-start"{{ ' disabled' if not migration_pending }}>現在の保存先へ移行</button>
+    {% endif %}</div>
+  <div class="card">
+    <p class="sub">以前の保存先にある確定済みの録画（動画・字幕）を現在の保存先へ移し、記録を付け替えます。録画中・処理中の録画は飛ばします。</p>
+    <dl class="kv2">
+      <div><dt>以前の保存先にある録画</dt><dd class="num" id="migration-pending">{{ migration_pending }} 件</dd></div>
+      {% if migration %}
+      <div><dt>最新の移行</dt><dd>{{ {"running": "実行中", "completed": "完了", "cancelled": "中止", "failed": "失敗"}.get(migration.state, "状態不明") }}{% if migration.reason %} · {{ migration.reason }}{% endif %}</dd></div>
+      <div><dt>開始／終了</dt><dd class="num">{{ migration.started_at|dt }} ／ {{ migration.finished_at|dt }}</dd></div>
+      <div><dt>録画</dt><dd class="num">移行 {{ migration.migrated }}{% if migration.target_count is not none %} / {{ migration.target_count }}{% endif %} · 飛ばした {{ migration.skipped }}</dd></div>
+      {% if migration.bytes_total %}<div><dt>容量</dt><dd class="num">{{ migration.bytes_done|size }} / {{ migration.bytes_total|size }}</dd></div>{% endif %}
+      {% endif %}
+    </dl>
+    {% if migration and migration.skipped_items %}
+    <details data-view-id="migration-{{ migration.run_id }}">
+      <summary>飛ばした録画</summary>
+      <ul>{% for item in migration.skipped_items %}<li class="log-msg"><a href="/recordings/{{ item.session_id }}">{{ item.session_id }}</a> · {{ item.reason }}</li>{% endfor %}</ul>
+    </details>
+    {% endif %}
+  </div>
+</section>
+{% endif %}

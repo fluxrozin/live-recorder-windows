@@ -13,5 +13,5 @@
 <nav class="tabs" aria-label="録画の表示">
   <a href="/recordings/{{ s.id }}"{% if tab == "overview" %} aria-current="page"{% endif %}>概要</a>
   <a href="/recordings/{{ s.id }}/timeline"{% if tab == "timeline" %} aria-current="page"{% endif %}>タイムライン</a>
-  <a href="/system/logs?q={{ s.id }}"{% if tab == "logs" %} aria-current="page"{% endif %}>ログ</a>
+  <a href="/recordings/{{ s.id }}/logs"{% if tab == "logs" %} aria-current="page"{% endif %}>ログ</a>
 </nav>

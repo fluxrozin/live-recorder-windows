@@ -1,0 +1,7 @@
+{% extends "base.html" %}
+{% block page_title %}{{ s|who(true) }} | ログ{% endblock %}
+{# 録画詳細のログタブ。システムのログと同じ部品で、この録画のセッションIDを含む行だけを示す。 #}
+{% block content %}
+{% include "_recording_head.html" %}
+{% include "_logs_toolbar.html" %}
+{% endblock %}

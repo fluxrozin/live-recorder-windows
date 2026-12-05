@@ -130,6 +130,8 @@ def test_logs_page_filters_by_local_time(tmp_path):
             stream.write("2026-11-02T10:00:44+0900 INFO [fixture] before-second\n")
             stream.write("2026-11-02T10:00:45+0900 INFO [fixture] at-second\n")
             stream.write("2026-11-02T10:00:46+0900 INFO [fixture] after-second\n")
+            stream.write(f"2026-11-02T10:00:47+0900 WARNING [fixture] own-session session={'a' * 32}\n")
+            stream.write(f"2026-11-02T10:00:48+0900 WARNING [fixture] other-session session={'b' * 32}\n")
         now = datetime.now(UTC).isoformat()
         sid = "a" * 32
         with engine.begin() as conn:
@@ -160,6 +162,18 @@ def test_logs_page_filters_by_local_time(tmp_path):
 
         assert client.get("/system/logs", params={"date_from": "2026-11-02T10:00:46", "date_to": "2026-11-02T10:00:45"}).status_code == 422
         assert client.get("/system/logs", params={"date_from": "2026-02-31"}).status_code == 422
+        # 録画詳細のログタブ：同じ部品で、その録画のセッションIDを含む行だけを示す（語句の検索欄は出さない）。
+        own = client.get(f"/recordings/{sid}/logs")
+        assert own.status_code == 200 and 'aria-current="page">ログ</a>' in own.text
+        assert "own-session" in own.text and "other-session" not in own.text and "at-second" not in own.text
+        assert 'id="lg-q"' not in own.text and f'data-src="/partials/logs?session={sid}' in own.text
+        assert "own-session" in client.get(f"/recordings/{sid}/logs", params={"level": "WARNING"}).text
+        assert "own-session" not in client.get(f"/recordings/{sid}/logs", params={"level": "ERROR"}).text
+        partial = client.get("/partials/logs", params={"session": sid}).text
+        assert "own-session" in partial and "other-session" not in partial
+        assert client.get("/partials/logs", params={"session": "not-a-session"}).status_code == 422
+        assert client.get(f"/recordings/{'c' * 32}/logs").status_code == 404
+        assert "other-session" in client.get("/system/logs").text  # システムのログは全件
         recordings = client.get("/recordings", params={"date_from": "2026/11/02", "date_to": "2026-11-02"})
         assert recordings.status_code == 200
         assert recordings.text.count('data-dt-field="date"') == 2

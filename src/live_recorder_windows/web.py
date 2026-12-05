@@ -419,6 +419,7 @@ class Web:
             "/partials/streamers/{streamer_id}/panel": self.partial_streamer_panel,
             "/search": self.subtitle_search_page,
             "/recordings/{session_id}/timeline": self.recording_timeline,
+            "/recordings/{session_id}/logs": self.recording_logs,
             "/system": self.system, "/system/logs": self.logs_page, "/settings": self.settings_page,
             "/recordings/{session_id}": self.recording_detail,
             "/partials/dashboard/{region}": self.partial, "/partials/live-metrics": self.partial_live_metrics,
@@ -431,6 +432,7 @@ class Web:
             "/partials/system": self.partial_system,
             "/partials/system/resources": self.partial_system_resources,
             "/partials/system/storage": self.partial_system_storage,
+            "/partials/system/config": self.partial_system_config,
             "/partials/logs": self.partial_logs,
             "/api/v1/events": self.events_stream,
             "/api/v1/dashboard": self.api_dashboard, "/api/v1/system": self.api_system,
@@ -907,6 +909,10 @@ class Web:
             "speech_device": self.settings["subtitles"]["speech"]["speech_device"],
             "speech_model": self.settings["subtitles"]["speech"]["speech_model"],
             "health": self._health_rows(),
+            # 必須の認証情報（ツイキャス・署名）だけを未登録として示す。任意のトークンは設定で確認する。
+            "missing_secrets": [
+                s for s in self.secret_states(LABELS) if s["state"] in ("unset", "unreadable")
+            ],
         }
 
     def _health_rows(self) -> list[dict]:
@@ -1728,7 +1734,6 @@ class Web:
         return self.render(
             "system.html", **self.frame("pulse", "システム"), sys=self.system_model(),
             cap=capacity, capacity=capacity, summary=summary, failures=list(self.recorder.failures),
-            secrets=self.secret_states(ALL_LABELS),
             reconcile=self.service.reconciler.latest(),
             migration=self.service.migrator.latest(), migration_pending=await asyncio.to_thread(self.service.migrator.pending),
             diag=diag_payload, resources=resources,
@@ -1742,24 +1747,31 @@ class Web:
         return self.render(
             "_system_body.html", sys=self.system_model(), cap=self.capacity(),
             failures=list(self.recorder.failures), diag=diag_payload,
-            reconcile=self.service.reconciler.latest(),
-            migration=self.service.migrator.latest(), migration_pending=await asyncio.to_thread(self.service.migrator.pending),
         )
 
     async def partial_system_storage(self, request: Request):
         capacity = self.capacity()
         return self.render(
-            "_system_storage.html", capacity=capacity, summary=await self.dashboard_diagnostics(),
-            secrets=self.secret_states(ALL_LABELS),
+            "_system_storage.html", sys=self.system_model(), capacity=capacity, summary=await self.dashboard_diagnostics(),
+            reconcile=self.service.reconciler.latest(),
+            migration=self.service.migrator.latest(), migration_pending=await asyncio.to_thread(self.service.migrator.pending),
         )
 
-    async def _logs_model(self, request: Request) -> dict:
+    async def partial_system_config(self, request: Request):
+        return self.render("_system_config.html", sys=self.system_model(), diag=await self.diagnostic_snapshot())
+
+    async def _logs_model(self, request: Request, session: str | None = None) -> dict:
         page, size = self._page_params(request)
         params = request.query_params
         level = (params.get("level") or "").upper()
         if level not in ("", *LOG_LEVELS):
             raise Rejected(422, "ログレベルが不正です")
-        q = (params.get("q") or "").strip()[:200]
+        if session is None:
+            session = (params.get("session") or "").strip()
+        if session and not SESSION_ID.fullmatch(session):
+            raise Rejected(422, "セッションIDが不正です")
+        # 録画のログはセッションIDを含む行（ログ本文の session= と失敗記録）に絞る。IDは32桁で他の語と重ならない。
+        q = session or (params.get("q") or "").strip()[:200]
         source = (params.get("source") or "").strip()[:100]
         origin = (params.get("origin") or "").strip()
         if origin not in ("", *[key for key, _label in LOG_ORIGINS]):
@@ -1774,7 +1786,8 @@ class Web:
         )
         return {
             "entries": entries, "total": total, "files": files, "report": report,
-            "level": level, "q": q, "source": source, "origin": origin, "origins": LOG_ORIGINS,
+            "session": session, "logs_url": f"/recordings/{session}/logs" if session else "/system/logs",
+            "level": level, "q": "" if session else q, "source": source, "origin": origin, "origins": LOG_ORIGINS,
             "date_from": date_from, "date_to": date_to,
             "date_from_input": log_when_input(date_from, end=False),
             "date_to_input": log_when_input(date_to, end=True),
@@ -1783,7 +1796,19 @@ class Web:
         }
 
     async def logs_page(self, request: Request):
-        return self.render("logs.html", **self.frame("pulse", "ログ", crumbs=[("システム", "/system")]), **(await self._logs_model(request)))
+        return self.render(
+            "logs.html", **self.frame("pulse", "ログ", crumbs=[("システム", "/system")]),
+            **(await self._logs_model(request, session="")),
+        )
+
+    async def recording_logs(self, session_id: str, request: Request):
+        detail = self.recorder.detail(session_id) if SESSION_ID.fullmatch(session_id) else None
+        if detail is None:
+            return self.error_page(404, "対象のセッションが見つかりません")
+        return self.render(
+            "recording_logs.html", **self.frame("film", "録画", crumbs=[("録画", "/recordings")]),
+            **(await self._logs_model(request, session=session_id)), s=detail, tab="logs", history_filters=None,
+        )
 
     async def partial_logs(self, request: Request):
         return self.render("_logs_table.html", **(await self._logs_model(request)))

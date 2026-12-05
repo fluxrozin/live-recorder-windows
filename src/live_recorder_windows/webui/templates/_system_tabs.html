@@ -1,0 +1,4 @@
+<nav class="tabs" aria-label="システムの表示">
+  <a href="/system"{% if tab == "status" %} aria-current="page"{% endif %}>状態</a>
+  <a href="/system/logs"{% if tab == "logs" %} aria-current="page"{% endif %}>ログ</a>
+</nav>
