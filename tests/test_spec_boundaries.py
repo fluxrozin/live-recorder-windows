@@ -543,19 +543,19 @@ def test_silent_known_prefix_trims_at_the_next_keyframe(tmp_path, monkeypatch):
     first, second = "a" * 32, "b" * 32
     monkeypatch.setattr(twitcasting_preroll, "CYCLE", (first,))
 
-    def fake_run(args, **_kwargs):
+    def fake_run(_budget, args):
         command = " ".join(str(part) for part in args)
         if "framehash" in command:
-            return SimpleNamespace(stdout=f"#\n0, {first}\n1, {second}\n", stderr="")
+            return subprocess.CompletedProcess(args, 0, f"#\n0, {first}\n1, {second}\n".encode(), b"")
         if "ffprobe" in command:
             payload = {"frames": [
                 {"best_effort_timestamp_time": "0.000", "key_frame": 1},
                 {"best_effort_timestamp_time": "0.400", "key_frame": 1},
             ]}
-            return SimpleNamespace(stdout=json.dumps(payload), stderr="")
-        return SimpleNamespace(stdout="", stderr="max_volume: -inf dB\n")
+            return subprocess.CompletedProcess(args, 0, json.dumps(payload).encode(), b"")
+        return subprocess.CompletedProcess(args, 0, b"", b"max_volume: -inf dB\n")
 
-    monkeypatch.setattr(twitcasting_preroll.subprocess, "run", fake_run)
+    monkeypatch.setattr(twitcasting_preroll.FinalizationBudget, "run", fake_run)
     tools = SimpleNamespace(ffmpeg="ffmpeg", ffprobe="ffprobe")
     trim = twitcasting_preroll.analyse_head(tools, tmp_path / "prefix.mp4", time.monotonic() + 15)
     assert trim == pytest.approx(0.4)
@@ -614,6 +614,38 @@ def test_subtitle_recovery_requeues_pending_work_and_releases_environment_blocks
                 segments.select().where(segments.c.id == "seg-pending")
             ).one().speech_state
         assert state == "pending"
+    finally:
+        engine.dispose()
+
+
+def test_subtitle_start_recovers_interrupted_extended_ass_before_releasing_blocks(tmp_path):
+    """EA-R11: 前回中断した拡張ASSを回収してから環境起因 blocked を解除する。"""
+    engine = _engine(tmp_path)
+    try:
+        started = datetime(2026, 1, 1, tzinfo=UTC).isoformat()
+        with engine.begin() as connection:
+            broadcast_id = connection.execute(broadcasts.insert().values(
+                platform="twitcasting", external_id="8", account="caster", title="",
+            )).inserted_primary_key[0]
+            connection.execute(sessions.insert().values(
+                id="q" * 32, broadcast_id=broadcast_id, started_at=started, ended_at=started,
+                recording_state="valid", comment_state="complete",
+            ))
+            connection.execute(segments.insert().values(
+                id="seg-interrupted", session_id="q" * 32, state="valid", segment_no=1,
+                temporary_path=str(tmp_path / "interrupted.part"), srt_state="complete",
+                speech_state="blocked", speech_error="モデル large-v3 が未取得です", ass_state="complete",
+                extended_ass_state="running",
+            ))
+        pipeline = SubtitlePipeline(engine, _settings(), None, None)
+        pipeline._worker = lambda: None
+        pipeline.start()
+        pipeline.stop(timeout=1)
+        with engine.connect() as connection:
+            row = connection.execute(segments.select().where(segments.c.id == "seg-interrupted")).one()
+        assert row.extended_ass_state == "failed"
+        assert row.speech_state == "pending"
+        assert row.speech_error is None
     finally:
         engine.dispose()
 

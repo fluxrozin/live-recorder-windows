@@ -13,6 +13,17 @@
 <div class="stack" data-region="recording_detail" data-src="/partials/recordings/{{ s.id }}" data-on="sessions history speech *">{% include "_recording_detail_body.html" %}</div>
 {% endblock %}
 {% block dialogs %}
+<dialog id="retitle-dialog" aria-labelledby="rt-title">
+  <form class="dialog-body" id="retitle-form" method="dialog">
+    <h2 id="rt-title">ファイル名を配信タイトルに合わせますか？</h2>
+    <p>このセッションの動画と字幕 <span id="rt-files"></span> 件の名前の「無題」を、配信タイトルに置き換えます。同じフォルダの中で名前だけを変え、中身・日時・区間番号は変えません。</p>
+    <dl class="kv"><div><dt>変更前（例）</dt><dd class="break-anywhere" id="rt-old"></dd></div>
+      <div><dt>変更後（例）</dt><dd class="break-anywhere" id="rt-new"></dd></div></dl>
+    <p>動画プレイヤーなどでファイルを開いているときは閉じてください。付け直しは1回だけで、元の名前には戻せません。</p>
+    <div class="field-error" id="rt-err" role="alert"></div>
+    <div class="dialog-foot"><button type="button" class="btn" data-close data-default-focus>キャンセル</button><button type="submit" class="btn btn-primary" id="rt-submit">名前を付け直す</button></div>
+  </form>
+</dialog>
 <dialog id="stop-dialog" aria-labelledby="stop-title">
   <form class="dialog-body" id="stop-form" method="dialog">
     <h2 id="stop-title">録画を停止しますか？</h2>

@@ -138,7 +138,7 @@ def test_failed_collection_publishes_only_comments_inside_the_recording(tmp_path
         assert result["srt_state"] == "valid"
         assert result["excluded"] == 1
         srt = video.with_name("inside_comment.srt").read_text(encoding="utf-8")
-        assert "00:00:01,000 --> 00:00:04,000" in srt
+        assert "00:00:01,000 --> 00:00:06,000" in srt
         assert "本編のコメント 🎁 (視聴者 | @viewer)" in srt
         assert "-->" not in srt.split("本編のコメント")[0].splitlines()[-1]
         assert early not in srt

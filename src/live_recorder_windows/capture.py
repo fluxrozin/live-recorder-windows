@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 import sqlalchemy as sa
 from sqlalchemy.dialects.sqlite import insert
 
-from .comment_srt import SegmentClock, assign_comments, render_assigned
+from .comment_srt import SegmentClock, assign_comments, dump_timeline_shifts, render_assigned, segment_clock_from_row
 from .database import app_state, broadcasts, comments, segments, sessions, streamers
 from .files import (
     checked_local_path,
@@ -32,6 +32,7 @@ from .files import (
 )
 from .logs import redact_diagnostic
 from .media import (
+    FinalizationBudget,
     MediaInterrupted,
     MediaTools,
     capture_stream,
@@ -210,6 +211,27 @@ def mark_platform_ended(connection, broadcast_id: int | None, ended_at: str) -> 
     )
 
 
+def note_live_observation(connection, broadcast_id: int | None, title: str | None, seen_at: str | None) -> None:
+    """同一と確認できたLIVE応答を配信へ反映する。最終LIVE確認を進め、空のタイトルだけを後着値で埋める。
+
+    命名に使ったタイトル・日時は固定のまま（storage-spec 命名規則）。原文タイトルの既存値は上書きしない。
+    """
+    if not broadcast_id:
+        return
+    values: dict = {}
+    if seen_at:
+        values["last_seen_live_at"] = seen_at
+    cleaned = (title or "").strip()
+    if cleaned:
+        connection.execute(
+            broadcasts.update()
+            .where(broadcasts.c.id == int(broadcast_id), sa.func.trim(sa.func.coalesce(broadcasts.c.title, "")) == "")
+            .values(title=cleaned)
+        )
+    if values:
+        connection.execute(broadcasts.update().where(broadcasts.c.id == int(broadcast_id)).values(**values))
+
+
 def compare_tiktok_live(stream_id, room_id, observed_stream_id, observed_room_id) -> bool | None:
     if room_id and observed_room_id and room_id != observed_room_id:
         return False
@@ -299,6 +321,8 @@ def ensure_broadcast(connection, broadcast: Broadcast):
                 updates["room_id"] = broadcast.room_id
         if updates:
             connection.execute(broadcasts.update().where(broadcasts.c.id == existing.id).values(**updates))
+        if (broadcast.title or "").strip() and not (existing.title or "").strip():
+            note_live_observation(connection, existing.id, broadcast.title, None)
         return existing
 
     statement = insert(broadcasts).values(
@@ -571,6 +595,7 @@ def run_capture(
     valid_segments = prior_valid
     comment_state = "failed"
     last_attempt_detail = ""
+    recoverable_segment_id = None
     loop_end = "completed"
     rec_budget_key = budget_owner_key(mode, broadcast_id, identifier, "recording")
     max_reconnects = settings["recording"]["reconnect_max_attempts"]
@@ -578,7 +603,7 @@ def run_capture(
     delay = retry_policy["retry_initial_delay_seconds"]
 
     def _recording_loop() -> tuple[Path | None, int, int, str]:
-        nonlocal reconnects, delay, last_attempt_detail
+        nonlocal reconnects, delay, last_attempt_detail, recoverable_segment_id
         seg_no = 1
         if resuming:
             with engine.connect() as connection:
@@ -716,14 +741,10 @@ def run_capture(
             wall_end = datetime.now(UTC).isoformat()
             if first is not None and raw.is_file() and raw.stat().st_size > 0:
                 try:
-                    limit = float(settings["recording"]["ffmpeg"]["finalize_timeout_seconds"])
-                    shut = getattr(stop, "shutdown_deadline", None)
-                    if stop.is_set() and isinstance(shut, int | float):
-                        limit = min(limit, max(0.05, float(shut) - time.monotonic()))
                     final_path = finalize_segment_media(
                         engine, settings, seg_id, folder, raw, candidate, filename, first, last_write, tools,
-                        broadcast.platform, wall_end, timeout=limit, expected_raw_id=diag.get("raw_identity"),
-                        stop=stop,
+                        broadcast.platform, wall_end, expected_raw_id=diag.get("raw_identity"), capture_stop=stop,
+                        write_checkpoints=diag.get("write_checkpoints"),
                     )
                     if previous_valid_end:
                         record_gap(
@@ -735,6 +756,20 @@ def run_capture(
                     valid_count += 1
                     seg_no += 1
                     delay = retry_policy["retry_initial_delay_seconds"]
+                except MediaInterrupted:
+                    with engine.begin() as connection:
+                        saved = connection.execute(segments.update().where(
+                            segments.c.id == seg_id, segments.c.state == "pending", segments.c.candidate_path.is_(None),
+                        ).values(
+                            started_at=datetime.fromtimestamp(first, UTC).isoformat(),
+                            last_write_at=datetime.fromtimestamp(last_write, UTC).isoformat() if last_write else None,
+                            wall_ended_at=wall_end,
+                        ))
+                        if saved.rowcount == 1:
+                            recoverable_segment_id = seg_id
+                    logger.warning("recording finalization interrupted by shutdown session_id=%s segment_id=%s", identifier, seg_id)
+                    loop_end = "stopped"
+                    break
                 except PrerollOnly:
                     if _hold_or_discard_raw(engine, seg_id, raw, diag.get("raw_identity"), wall_end, discard_content=True):
                         seg_no += 1
@@ -820,7 +855,9 @@ def run_capture(
         return result
 
     try:
-        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="capture") as pool:
+        pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="capture")
+        wait_pool = True
+        try:
             recording_future = pool.submit(_recording_loop)
             collection_future = pool.submit(collect)
             loop_end = "completed"
@@ -866,9 +903,18 @@ def run_capture(
                                 break
                     comment_local_stop.set()
                 try:
-                    comment_state = collection_future.result()
+                    shutdown_deadline = getattr(stop, "shutdown_deadline", None)
+                    if shutdown_deadline is not None:
+                        comment_state = collection_future.result(timeout=max(0.1, shutdown_deadline - time.monotonic()))
+                    else:
+                        comment_state = collection_future.result()
+                except TimeoutError:
+                    wait_pool = False
+                    comment_state = "partial" if getattr(stop, "comment_progress", None) == "active" else "failed"
                 except Exception:
                     comment_state = "failed"
+        finally:
+            pool.shutdown(wait=wait_pool, cancel_futures=not wait_pool)
         if valid_segments == 0:
             if last_attempt_detail:
                 raise ValueError(f"書込済み映像データがありません（{last_attempt_detail}）")
@@ -901,7 +947,7 @@ def run_capture(
                 ended_unconfirmed=sa.case((sessions.c.manual_stop, False), else_=reason == "ended_unconfirmed"),
             ))
             connection.execute(segments.update().where(
-                segments.c.session_id == identifier, segments.c.state == "pending",
+                segments.c.session_id == identifier, segments.c.state == "pending", segments.c.id != recoverable_segment_id,
             ).values(state="held", wall_ended_at=now_iso))
             if reason == "broadcast_ended":
                 mark_platform_ended(connection, broadcast_id, now_iso)
@@ -912,53 +958,85 @@ def run_capture(
 
 
 def _output_occupied(folder: Path, filename: str) -> bool:
-    """動画名に加え、同じ語幹の字幕3種が既にあるときも衝突とみなす。"""
+    """動画名に加え、同じ語幹の字幕（拡張ASS時の `_normal.ass`・旧名の `_extended.ass` を含む）があるときも衝突とみなす。"""
     stem = filename.rsplit(".", 1)[0]
     return any((folder / name).exists() for name in (
-        filename, f"{stem}_comment.srt", f"{stem}_speech.srt", f"{stem}.ass",
+        filename, f"{stem}_comment.srt", f"{stem}_speech.srt", f"{stem}.ass", f"{stem}_normal.ass",
+        f"{stem}_extended.ass",
     ))
 
 
 def finalize_segment_media(
     engine, settings, seg_id, folder, raw, candidate, filename, first, last_write, tools, platform, wall_end: str,
-    timeout: float | None = None, expected_raw_id: tuple[int, int] | None = None,
-    stop: threading.Event | None = None,
+    *, expected_raw_id: tuple[int, int] | None = None,
+    capture_stop: threading.Event | None = None,
+    write_checkpoints: list[tuple[int, int]] | None = None,
 ) -> Path:
     policy = settings["recording"]["ffmpeg"]
     check_capacity(engine, settings, folder, raw.stat().st_size, remux=True)
     raw_identity = file_identity(raw)
     if expected_raw_id is not None and raw_identity != expected_raw_id:
         raise ValueError("録画一時ファイルの所有世代が変わりました")
-    budget = policy["finalize_timeout_seconds"] if timeout is None else timeout
-    deadline = time.monotonic() + max(0.05, float(budget))
+    budget = FinalizationBudget(time.monotonic() + float(policy["finalize_timeout_seconds"]), capture_stop)
+    timeline_shifts = []
+    head_lead_ms = 0
     with pin_media_input(raw, raw_identity):
         trim = 0.0
         if platform == "twitcasting":
             from .twitcasting_preroll import analyse_head
 
-            trim = analyse_head(tools, raw, deadline, stop)
+            trim = analyse_head(tools, raw, budget)
         candidate_identity = None
         with engine.begin() as connection:
             connection.execute(segments.update().where(segments.c.id == seg_id).values(candidate_path=str(candidate)))
         try:
             with reserve_media_output(candidate) as candidate_identity:
+                # 強制終了後の再起動で、この世代の変換途中ファイルだけを照合・削除できるよう記録する。
+                with engine.begin() as connection:
+                    connection.execute(segments.update().where(segments.c.id == seg_id).values(
+                        volume_id=str(candidate_identity[0]), file_id=str(candidate_identity[1]),
+                    ))
                 duration_ms = tools.remux(
-                    raw, candidate, max(0.001, deadline - time.monotonic()), policy["log_level"], trim=trim,
-                    reserved_output=True, stop=stop,
+                    raw, candidate, budget, policy["log_level"], trim=trim, reserved_output=True,
                 )
             publish_from, identity = candidate, candidate_identity
+            first_media_iso = datetime.fromtimestamp(first + trim, UTC).isoformat()
+            last_write_iso = datetime.fromtimestamp(last_write, UTC).isoformat() if last_write else None
+            delta_for_shifts = media_write_delta_ms(first_media_iso, last_write_iso, duration_ms)
+            if hasattr(tools, "analyse_timeline"):
+                timeline_shifts, head_lead_ms = tools.analyse_timeline(
+                    raw, candidate, budget,
+                    duration_ms=duration_ms, trim_seconds=trim, checkpoints=write_checkpoints,
+                    first_wall_ms=int(round((first + trim) * 1000)),
+                    last_write_ms=int(round(last_write * 1000)) if last_write else None,
+                )
+            elif hasattr(tools, "detect_timeline_shifts"):
+                timeline_shifts = tools.detect_timeline_shifts(
+                    raw, candidate, budget,
+                    duration_ms=duration_ms, trim_seconds=trim,
+                    checkpoints=write_checkpoints, write_delta_ms=delta_for_shifts,
+                )
         except Exception as exc:
             interrupted = isinstance(exc, MediaInterrupted)
+            candidate_removed = False
             if candidate_identity:
                 try:
                     remove_owned(candidate, candidate_identity)
+                    candidate_removed = True
+                except FileNotFoundError:
+                    candidate_removed = True
                 except (OSError, ValueError):
                     pass
             if interrupted:
+                if candidate_removed:
+                    with engine.begin() as connection:
+                        connection.execute(segments.update().where(segments.c.id == seg_id).values(
+                            candidate_path=None, volume_id=None, file_id=None,
+                        ))
                 raise
             if trim > 0:
                 raise ValueError("確認済みプリロールを除去できなかったため正式公開しません") from exc
-            codec, file_format, duration_ms = tools.probe(raw, max(0.001, deadline - time.monotonic()))
+            codec, file_format, duration_ms = tools.probe(raw, budget)
             if not codec or not duration_ms or file_identity(raw) != raw_identity:
                 raise
             publish_from, identity = raw, raw_identity
@@ -966,12 +1044,19 @@ def finalize_segment_media(
             ext = ".flv" if "flv" in kind else ".ts"
             filename = filename[:-4] + ext if filename.endswith(".mp4") else filename + ext
     destination = folder / filename
-    first_media = datetime.fromtimestamp(first + trim, UTC)
+    # 録画先頭でまとめて書き込まれた分（実測できた場合のみ）だけ媒体0秒を最初の書込より前へ戻す。
+    first_media = datetime.fromtimestamp(first + trim - head_lead_ms / 1000, UTC)
     last_write_at = datetime.fromtimestamp(last_write, UTC).isoformat() if last_write else None
     delta_ms = media_write_delta_ms(first_media.isoformat(), last_write_at, duration_ms)
+    shifts_json = dump_timeline_shifts(timeline_shifts)
+    sync_method = "first_write_plus_preroll_trim" if trim else "first_write_observed"
+    if head_lead_ms:
+        sync_method += "_head_burst_measured"
     logger.info(
-        "segment timeline seg_id=%s duration_ms=%s write_delta_ms=%s detail=%s",
-        seg_id, duration_ms, delta_ms if delta_ms is not None else "unknown", format_write_delta(delta_ms) or "unknown",
+        "segment timeline seg_id=%s duration_ms=%s head_lead_ms=%d write_delta_ms=%s shifts=%d shift_total_ms=%d detail=%s",
+        seg_id, duration_ms, head_lead_ms, delta_ms if delta_ms is not None else "unknown",
+        len(timeline_shifts), sum(item.wall_gap_ms for item in timeline_shifts),
+        format_write_delta(delta_ms) or "unknown",
     )
     with engine.connect() as connection:
         session_id = connection.scalar(sa.select(segments.c.session_id).where(segments.c.id == seg_id))
@@ -998,7 +1083,9 @@ def finalize_segment_media(
                 file_id=str(identity[1]), started_at=first_media.isoformat(), duration_ms=duration_ms,
                 raw_volume_id=str(raw_identity[0]), raw_file_id=str(raw_identity[1]),
                 last_write_at=last_write_at,
-                sync_method="first_write_plus_preroll_trim" if trim else "first_write_observed",
+                timeline_shifts_json=shifts_json,
+                timeline_shift_enabled=True,
+                sync_method=sync_method, head_lead_ms=head_lead_ms or None,
                 size_bytes=publish_from.stat().st_size, wall_ended_at=wall_end,
             ))
         publish_media(publish_from, destination, identity)
@@ -1094,7 +1181,7 @@ def recover_recording_parts(engine, ended_at: str, settings: dict | None = None)
                 continue
             raw_id = int(row.raw_volume_id), int(row.raw_file_id)
             with session_work_lock(row.session_id):
-                if row.candidate_path:
+                if row.candidate_path and not _discard_interrupted_candidate(engine, row, raw):
                     continue
                 finalized = False
                 if tools is not None:
@@ -1108,6 +1195,32 @@ def recover_recording_parts(engine, ended_at: str, settings: dict | None = None)
             logger.warning("raw recording held for segment %s", row.id)
 
 
+def _discard_interrupted_candidate(engine, row, raw: Path) -> bool:
+    """変換中の強制終了で残った同一世代の変換途中ファイルだけを削除し、再確定できる状態へ戻す。"""
+    candidate = checked_local_path(Path(row.candidate_path))
+    if candidate != raw.parent / f".{row.id}.remux.part" or not volume_mounted(candidate):
+        return False
+    try:
+        candidate.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if not row.volume_id or not row.file_id:
+            return False
+        expected = int(row.volume_id), int(row.file_id)
+        if file_identity(candidate) != expected:
+            return False
+        try:
+            remove_owned(candidate, expected)
+        except FileNotFoundError:
+            pass
+    with engine.begin() as connection:
+        cleared = connection.execute(segments.update().where(
+            segments.c.id == row.id, segments.c.state == "pending", segments.c.candidate_path == row.candidate_path,
+        ).values(candidate_path=None, volume_id=None, file_id=None))
+    return cleared.rowcount == 1
+
+
 def _finalize_verified_raw(engine, settings, tools, row, raw: Path, raw_id: tuple[int, int], ended_at: str) -> bool:
     """所有世代・保存先・開始時刻・再生可能長が揃う生ファイルだけ既存の確定処理へ渡す。"""
     if not row.naming_directory or not row.naming_stem or not row.wall_started_at or not row.segment_no:
@@ -1118,12 +1231,13 @@ def _finalize_verified_raw(engine, settings, tools, row, raw: Path, raw_id: tupl
     _codec, _fmt, duration = tools.probe(raw, 10)
     if not duration:
         return False
-    started = datetime.fromisoformat(row.wall_started_at)
+    started = datetime.fromisoformat(row.started_at or row.wall_started_at)
+    last_write = datetime.fromisoformat(row.last_write_at).timestamp() if row.last_write_at else raw.stat().st_mtime
     filename = f"{row.naming_stem}_{segment_label(int(row.segment_no))}.mp4"
     candidate = folder / f".{row.id}.remux.part"
     finalize_segment_media(
         engine, settings, row.id, folder, raw, candidate, filename,
-        started.timestamp(), raw.stat().st_mtime, tools, row.platform, ended_at,
+        started.timestamp(), last_write, tools, row.platform, row.wall_ended_at or ended_at,
         expected_raw_id=raw_id,
     )
     return True
@@ -1144,20 +1258,20 @@ def generate_session_comment_srts(engine, settings, session_id: str, comment_sta
     usable = []
     for seg in segs:
         now_iso = datetime.now(UTC).isoformat()
-        if not seg.started_at or not seg.duration_ms or not seg.path:
+        clock = segment_clock_from_row(seg)
+        if clock is None or not seg.path:
             with engine.begin() as connection:
                 connection.execute(segments.update().where(segments.c.id == seg.id).values(
                     srt_state="held", srt_error="同期基準が不足しています", srt_updated_at=now_iso,
                 ))
             continue
-        clocks.append(SegmentClock(
-            seg.id, seg.segment_no, datetime.fromisoformat(seg.started_at), seg.duration_ms, seg.sync_offset_ms or 0,
-        ))
+        clocks.append(clock)
         usable.append(seg)
     assignment = assign_comments(rows, clocks)
     logger.info(
-        "comment srt session=%s excluded=%s received_fallback=%s",
+        "comment srt session=%s excluded=%s gap_excluded=%s received_fallback=%s",
         session_id, assignment.excluded,
+        {key: value for key, value in assignment.gap_excluded.items() if value},
         {key: value for key, value in assignment.received_fallback.items() if value},
     )
     for seg in usable:

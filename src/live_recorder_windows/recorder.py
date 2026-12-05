@@ -16,6 +16,7 @@ from uuid import uuid4
 
 import sqlalchemy as sa
 
+from . import health
 from .capture import (
     Broadcast,
     Comment,
@@ -29,7 +30,7 @@ from .capture import (
     same_tiktok_live,
     tiktok_identity,
 )
-from .comment_srt import SegmentClock, assign_comments
+from .comment_srt import SegmentClock, assign_comments, segment_clock_from_row
 from .database import broadcasts, collection_gaps, comments, segments, sessions, streamers
 from .logs import redact_diagnostic
 from .retry_budget import is_auto_recording_blocked, record_gap, suppress_broadcast_auto
@@ -277,13 +278,14 @@ class Recorder:
         self.ticker_stop.set()
         with self.lock:
             items = list(self.active.values())
-        if timeout is None:
-            runtime_cfg = self.settings["runtime"]
-            timeout = min(
-                float(runtime_cfg["recording_shutdown_timeout_seconds"]),
-                float(runtime_cfg["force_stop_boundary_seconds"]),
-            )
-        deadline = time.monotonic() + max(0.0, timeout)
+        runtime_cfg = self.settings["runtime"]
+        allowance = min(
+            float(runtime_cfg["recording_shutdown_timeout_seconds"]),
+            float(runtime_cfg["force_stop_boundary_seconds"]),
+        )
+        if timeout is not None:
+            allowance = min(allowance, timeout)
+        deadline = time.monotonic() + max(0.0, allowance)
         with self.lock:
             for item in items:
                 item.stopping = True
@@ -301,7 +303,8 @@ class Recorder:
         if callable(media_ready):
             self.ready_media = bool(media_ready(self.settings, self.recording))
         if self.settings["runtime"]["disable_scheduler"]:
-            return False, "保守モード（disable_scheduler）のため新規開始を抑止しています"
+            # 文言の disable_scheduler は理由コードの判定（scheduler_disabled）にも使う。
+            return False, "保守モードのため新規録画の開始を止めています（設定 runtime.disable_scheduler）"
         if not self.ready_media:
             return False, "保存先が使えないため録画を開始できません"
         return True, ""
@@ -380,7 +383,9 @@ class Recorder:
 
             sid = ensure_unregistered_streamer(self.engine, platform, account) if platform in {"tiktok", "twitcasting"} else None
             item = Active(uuid4().hex, platform, account, "instant", datetime.now(UTC), threading.Event(), streamer_id=sid)
-            item.thread = threading.Thread(target=self._guard, args=(item, runner, canonical), name="capture-" + item.id[:8])
+            item.thread = threading.Thread(
+                target=self._guard, args=(item, runner, canonical), name="capture-" + item.id[:8], daemon=True,
+            )
             self.active[item.id] = item
             result = {"session_id": item.id, "state": "accepted", "platform": platform, "mode": "instant"}
             self.requests[request_id] = result
@@ -453,7 +458,9 @@ class Recorder:
                 datetime.now(UTC), threading.Event(), streamer_id=streamer_id,
                 external_id=broadcast.external_id, room_id=broadcast.room_id, initial_broadcast=broadcast,
             )
-            item.thread = threading.Thread(target=self._guard, args=(item, runner, url), name="capture-" + item.id[:8])
+            item.thread = threading.Thread(
+                target=self._guard, args=(item, runner, url), name="capture-" + item.id[:8], daemon=True,
+            )
             self.active[item.id] = item
             self._set_auto_hold(broadcast.platform, broadcast.account, None)
             item.thread.start()
@@ -514,7 +521,41 @@ class Recorder:
                 self.failures.appendleft({
                     "at": datetime.now(UTC), "platform": item.platform, "account": item.account, "reason": redact_diagnostic(error)[:200],
                 })
+            self._record_health(item, error)
             self.events.notify("sessions", "dashboard", "history", "system", "streamers", "speech")
+
+    # 録画経路の異常に数えない終了。利用者・設定・停止・配信側の制限や終了は経路の健全性と無関係。
+    _HEALTH_NEUTRAL_END = {"manual_stop", "config_disabled", "shutdown", "interrupted", "restricted"}
+
+    def _record_health(self, item: Active, error: str | None) -> None:
+        """終わった取得の結果を、サービス別の健全性記録（再起動後も保持）へ反映する。"""
+        try:
+            with self.engine.connect() as connection:
+                row = connection.execute(sa.select(
+                    sessions.c.recording_state, sessions.c.comment_state, sessions.c.end_reason,
+                    sessions.c.comment_saved, sessions.c.comment_failed, sessions.c.comment_end_reason,
+                ).where(sessions.c.id == item.id)).first()
+            if row is None:
+                return
+            if row.recording_state == "valid":
+                health.record(self.engine, item.platform, "recording", True)
+            elif row.end_reason not in self._HEALTH_NEUTRAL_END:
+                # 動画が無い終了のうち、例外か、取得を試みて失敗した記録（録画の欠損）があるものだけを数える。
+                # 取得を試す前に配信が終わっただけの場合は経路の失敗にしない（誤った異常表示を避ける）。
+                with self.engine.connect() as connection:
+                    attempt_gap = connection.scalar(sa.select(collection_gaps.c.reason).where(
+                        collection_gaps.c.session_id == item.id, collection_gaps.c.job_kind == "recording",
+                    ).order_by(collection_gaps.c.id.desc()).limit(1))
+                if error or row.end_reason == "failed" or attempt_gap:
+                    reason = error or attempt_gap or "failed"
+                    health.record(self.engine, item.platform, "recording", False, redact_diagnostic(reason)[:200])
+            if row.comment_state == "failed" or (row.comment_failed and not row.comment_saved):
+                reason = redact_diagnostic(row.comment_end_reason or "comment_failed")[:200]
+                health.record(self.engine, item.platform, "comment", False, reason)
+            elif row.comment_state in {"complete", "partial"}:
+                health.record(self.engine, item.platform, "comment", True)
+        except Exception:
+            logger.debug("capture health record failed", exc_info=True)
 
     def _run_fixture(self, item: Active, url: str) -> None:
         broadcast = Broadcast("fixture", "loopback", uuid4().hex, "ローカル試験入力", streamer_id=item.streamer_id)
@@ -792,13 +833,35 @@ class Recorder:
             rows = connection.execute(query.order_by(sessions.c.started_at.desc(), sessions.c.id.desc()).limit(size).offset((page - 1) * size))
             return [dict(row._mapping) for row in rows], total
 
+    def broadcaster_stats(self, platform: str, account: str) -> dict:
+        """配信者（サービス＋ID）単位の取得実績。進行中を含み、録画時間とサイズは確定した動画だけを足す。"""
+        owned = sa.and_(broadcasts.c.platform == platform, broadcasts.c.account == account)
+        joined = sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
+        valid = joined.join(segments, sa.and_(segments.c.session_id == sessions.c.id, segments.c.state == "valid"))
+        with self.engine.connect() as connection:
+            total, first, latest = connection.execute(sa.select(
+                sa.func.count(), sa.func.min(sessions.c.started_at), sa.func.max(sessions.c.started_at),
+            ).select_from(joined).where(owned)).one()
+            recorded, duration, size = connection.execute(sa.select(
+                sa.func.count(sa.distinct(sessions.c.id)), sa.func.sum(segments.c.duration_ms),
+                sa.func.sum(segments.c.size_bytes),
+            ).select_from(valid).where(owned)).one()
+            saved = connection.scalar(sa.select(sa.func.count()).select_from(
+                joined.join(comments, comments.c.session_id == sessions.c.id),
+            ).where(owned)) or 0
+        return {
+            "sessions": total, "recorded": recorded, "duration_ms": duration, "size_bytes": size,
+            "average_ms": duration // recorded if recorded and duration is not None else None,
+            "comments": saved, "first_started_at": first, "latest_started_at": latest,
+        }
+
     def detail(self, session_id: str) -> dict | None:
         with self.engine.connect() as connection:
             row = connection.execute(sa.select(
                 sessions, broadcasts.c.platform, broadcasts.c.account, broadcasts.c.external_id,
                 broadcasts.c.room_id, broadcasts.c.title, broadcasts.c.auto_suppressed_at,
                 broadcasts.c.auto_suppressed_reason,
-                broadcasts.c.platform_started_at, broadcasts.c.platform_ended_at,
+                broadcasts.c.platform_started_at, broadcasts.c.platform_ended_at, broadcasts.c.last_seen_live_at,
             ).select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)).where(sessions.c.id == session_id)).first()
             if row is None:
                 return None
@@ -812,15 +875,11 @@ class Recorder:
         value["segments"] = [dict(part._mapping) for part in parts]
         clocks: list[SegmentClock] = []
         for part in value["segments"]:
-            if part["state"] != "valid" or not part["started_at"] or not part["duration_ms"]:
+            if part["state"] != "valid":
                 continue
-            try:
-                started = datetime.fromisoformat(part["started_at"])
-            except ValueError:
-                continue
-            clocks.append(SegmentClock(
-                part["id"], part["segment_no"], started, part["duration_ms"], part["sync_offset_ms"] or 0,
-            ))
+            clock = segment_clock_from_row(part)
+            if clock is not None:
+                clocks.append(clock)
         assignment = assign_comments(comment_rows, clocks)
         value["comment_excluded"] = assignment.excluded
         value["gaps"] = [dict(g._mapping) for g in gaps]
@@ -838,12 +897,17 @@ class Recorder:
                 sa.func.coalesce(sa.func.sum(segments.c.size_bytes), 0), sa.func.count(segments.c.srt_path),
             ).where(segments.c.state == "valid")).one()
             sub_paths = connection.execute(
-                sa.select(segments.c.srt_path, segments.c.speech_path, segments.c.ass_path).where(segments.c.state == "valid")
+                sa.select(
+                    segments.c.srt_path, segments.c.speech_path, segments.c.ass_path, segments.c.extended_ass_path,
+                ).where(segments.c.state == "valid")
             ).all()
             finished = connection.scalar(sa.select(sa.func.count()).select_from(sessions).where(sessions.c.ended_at.is_not(None)))
             pending_srt = connection.scalar(sa.select(sa.func.count()).select_from(segments).where(segments.c.srt_state == "held"))
             speech_counts = dict(connection.execute(
                 sa.select(segments.c.speech_state, sa.func.count()).where(segments.c.state == "valid").group_by(segments.c.speech_state)
+            ).all())
+            ext_counts = dict(connection.execute(
+                sa.select(segments.c.extended_ass_state, sa.func.count()).where(segments.c.state == "valid").group_by(segments.c.extended_ass_state)
             ).all())
         for row in sub_paths:
             for path in row:
@@ -863,6 +927,9 @@ class Recorder:
             "speech_pending": speech_counts.get("pending", 0),
             "speech_running": speech_counts.get("running", 0),
             "speech_failed": speech_counts.get("failed", 0) + speech_counts.get("blocked", 0),
+            "extended_ass_pending": ext_counts.get("pending", 0),
+            "extended_ass_running": ext_counts.get("running", 0),
+            "extended_ass_failed": ext_counts.get("failed", 0) + ext_counts.get("blocked", 0),
         }
 
 

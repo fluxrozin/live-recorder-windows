@@ -1,8 +1,8 @@
 {% macro icon(name) %}<svg class="ni" aria-hidden="true"><use href="#i-{{ name }}"/></svg>{% endmacro %}
 
-{% macro badge(kind, label, pulse=False, name=None) %}
-{% if kind == "error" %}<span class="badge badge-error"{% if name %} aria-label="{{ name }}"{% endif %}><i class="mark" aria-hidden="true">✕</i>{{ label }}</span>
-{% else %}<span class="badge badge-{{ kind }}{{ ' pulse' if pulse }}"{% if name %} aria-label="{{ name }}"{% endif %}><i aria-hidden="true"></i>{{ label }}</span>{% endif %}
+{% macro badge(kind, label, pulse=False, name=None, title=None, mark=True) %}
+{% if kind == "error" %}<span class="badge badge-error"{% if name %} aria-label="{{ name }}"{% endif %}{% if title %} title="{{ title }}"{% endif %}>{% if mark %}<i class="mark" aria-hidden="true">✕</i>{% endif %}{{ label }}</span>
+{% else %}<span class="badge badge-{{ kind }}{{ ' pulse' if pulse }}"{% if name %} aria-label="{{ name }}"{% endif %}{% if title %} title="{{ title }}"{% endif %}>{% if mark %}<i aria-hidden="true"></i>{% endif %}{{ label }}</span>{% endif %}
 {% endmacro %}
 
 {% macro avatar(label, identity) %}{% set mark = avatar_mark(label, identity) %}<span class="avatar avatar-c{{ mark.color_index }}" aria-hidden="true">{{ mark.mark }}</span>{% endmacro %}
@@ -20,15 +20,17 @@
 </span>
 {% endmacro %}
 
+{# 録画結果は先頭1つ＋確定欠損だけをバッジにする。未確認区間は一覧で強調せず、説明に添えて詳細の「欠損・中断記録」へ委ねる。 #}
 {% macro history_badges(row) %}
+{% set uncertain = "末尾など未確認の区間があります（詳細で確認）" if row.uncertain_gap_count else "" %}
 <span class="badges">
-{% if not row.ended_at %}{{ badge("warn", "中断・未確定") }}
-{% elif row.recording_state == "valid" and row.unverified_count %}{{ badge("warn", "一部のみ保存") }}
-{% elif row.recording_state == "valid" %}{{ badge("live", "録画あり") }}
-{% elif row.comments %}{{ badge("idle", "録画なし・コメントあり") }}
-{% else %}{{ badge("warn", "録画未確定") }}{% endif %}
-{% if row.gap_count %}{{ badge("warn", "欠損あり") }}{% endif %}
-{% if row.uncertain_gap_count %}{{ badge("idle", "末尾などの区間未確認") }}{% endif %}
+{% if not row.ended_at %}{{ badge("warn", "中断", title=("アプリの停止などで終了処理が済んでいません" ~ ("。" ~ uncertain if uncertain else ""))) }}
+{% elif row.recording_state == "valid" and row.unverified_count %}{{ badge("warn", "一部のみ保存", title=("保存した動画のほかに、無効または未確定のファイルがあります" ~ ("。" ~ uncertain if uncertain else ""))) }}
+{% elif row.recording_state == "valid" %}{{ badge("live", "録画あり", title=(uncertain or None)) }}
+{% elif row.comments %}{{ badge("idle", "コメントのみ", title=("確定した動画はなく、コメントだけ残っています" ~ ("。" ~ uncertain if uncertain else ""))) }}
+{% else %}{{ badge("warn", "録画なし", title=("確定した動画がありません" ~ ("。" ~ uncertain if uncertain else ""))) }}{% endif %}
+{% if row.gap_count %}{{ badge("warn", "欠損あり", title="取れなかった区間があります（詳細で確認）") }}{% endif %}
+{% if uncertain %}<span class="sr-only">{{ uncertain }}</span>{% endif %}
 </span>
 {% endmacro %}
 
@@ -46,8 +48,17 @@
 {% endif %}
 {% endmacro %}
 
+{# 3種がそろって完了、またはそろって未生成のときは1つのチップにまとめる。どれかが異なるときだけ種別ごとに並べる。 #}
 {% macro sub_chips(row) %}
-<span class="chips">{{ sub_chip("コメント", row.srt_states, "srt") }}{{ sub_chip("音声", row.speech_states, "sp") }}{{ sub_chip("ASS", row.ass_states, "ass") }}</span>
+{% set ns = namespace(all_ok=True, all_none=True) %}
+{% for states in [row.srt_states, row.speech_states, row.ass_states] %}
+{% set values = (states or "").split(",")|reject("equalto", "")|list %}
+{% if values %}{% set ns.all_none = False %}{% endif %}
+{% if not values or values|reject("in", ["valid", "completed"])|list %}{% set ns.all_ok = False %}{% endif %}
+{% endfor %}
+<span class="chips">{% if ns.all_ok %}<span class="chip chip-ok" title="コメントSRT・音声SRT・統合ASS"><span>字幕</span>3種完了</span>
+{% elif ns.all_none %}<span class="chip chip-idle" title="コメントSRT・音声SRT・統合ASS"><span>字幕</span>未生成</span>
+{% else %}{{ sub_chip("コメント", row.srt_states, "srt") }}{{ sub_chip("音声", row.speech_states, "sp") }}{{ sub_chip("ASS", row.ass_states, "ass") }}{% endif %}</span>
 {% endmacro %}
 
 {# 一覧行の切替。最後の要素は JS が ON/OFF に書き換える状態文言（画面外）。見えるラベルは項目名。 #}
@@ -71,6 +82,20 @@
 <div>{% if c.is_anonymous %}匿名コメント{% if c.anonymous_number %}#{{ c.anonymous_number }}{% endif %}{% else %}{{ c.author_name or c.author or "投稿者不明" }}{% endif %}</div>
 {% if c.author_id %}<div class="sub">@{{ c.author_id }}</div>{% endif %}
 {% endmacro %}
+
+{# 行コピー（タブ区切り1行）用。本文・投稿者の改行とタブは空白へ畳み、1件を必ず1行にする。 #}
+{% macro one_line(value) %}{{ (value or "")|replace("\t", " ")|replace("\r\n", " ")|replace("\n", " ")|replace("\r", " ")|trim }}{% endmacro %}
+{% macro author_text(c) %}{% if c.is_anonymous %}匿名コメント{% if c.anonymous_number %}#{{ c.anonymous_number }}{% endif %}{% else %}{{ one_line(c.author_name or c.author or "投稿者不明") }}{% endif %}{% if c.author_id %} @{{ one_line(c.author_id) }}{% endif %}{% endmacro %}
+
+{# 表の行選択とコピー操作。scope 内の tr[data-copy-line] を対象にする（app.js）。 #}
+{% macro copy_actions(label) %}
+<span class="actions copy-actions">
+  <button type="button" class="btn btn-sm" data-copy-rows="selected" disabled>選択した行をコピー</button>
+  <button type="button" class="btn btn-sm" data-copy-rows="visible" aria-describedby="copy-rows-note-{{ label }}">表示中の行をコピー</button>
+  <span class="sr-only" id="copy-rows-note-{{ label }}">画面に読み込まれている{{ label }}を、時刻・投稿者・本文のタブ区切りでコピーします</span>
+</span>
+{% endmacro %}
+{% macro copy_pick(key, label) %}<input type="checkbox" class="copy-pick" data-copy-pick data-focus-key="pick-{{ key }}" aria-label="{{ label }}をコピー対象にする">{% endmacro %}
 
 {# 管理一覧のページ送り。リンクとGETフォームだけで動き、状態はURLに残す。
    表示範囲・最初／最後・前後2ページの番号（間は省略）・ページ指定（10ページ以上）・表示件数を示す。

@@ -17,6 +17,7 @@ from uuid import uuid4
 import httpx
 import sqlalchemy as sa
 
+from . import health
 from .capture import (
     Broadcast,
     Comment,
@@ -200,7 +201,7 @@ def probe_room(
     http: httpx.Client, budget: Budget, account: str, settings: dict, *, expires: float,
     stop: threading.Event | None = None,
 ) -> TikTokProbe:
-    # 定期監視レートは MonitorScheduler._loop 側で tiktok_monitor_rate（既定5回/分）に従い、
+    # 定期監視レートは MonitorScheduler._loop 側で tiktok_monitor_rate（既定8回/分）に従い、
     # 共有枠はサービス上限（MONITOR_MAX_PER_MIN=10回/分）で管理して手動確認・インスタント録画の余裕を確保する。
     budget.reserve(MONITOR_SCOPE, maximum=MONITOR_MAX_PER_MIN, seconds=60.0, expires=expires)
     min_gap = float(settings.get("monitoring", {}).get("tiktok_min_gap_seconds", 3.0))
@@ -512,6 +513,13 @@ def collect_tiktok_comments(
         stats.pop("resume_at", None)
         _apply_verdict(verdict, window)
 
+    def _signing_health(ok: bool, reason: str | None = None) -> None:
+        if engine is not None:
+            try:
+                health.record(engine, "tiktok", "signing", ok, reason)
+            except Exception:
+                logger.debug("signature health record failed", exc_info=True)
+
     async def _run_once() -> bool:
         """1回の接続サイクルを実行する。再接続すべき一時切断なら True を返す。"""
         from TikTokLive import TikTokLiveClient
@@ -643,7 +651,15 @@ def collect_tiktok_comments(
             known_room = _clean_id(buf.expected_room_id)
             if known_room and known_room.isdecimal():
                 start_kwargs["room_id"] = int(known_room)
-            ws_task = await asyncio.wait_for(client.start(**start_kwargs), timeout=connect_timeout)
+            from TikTokLive.client.errors import SignAPIError, SignatureRateLimitError
+
+            try:
+                ws_task = await asyncio.wait_for(client.start(**start_kwargs), timeout=connect_timeout)
+            except SignAPIError as exc:
+                reason = "signing_rate_limited" if isinstance(exc, SignatureRateLimitError) else "signing_" + exc.reason.name.lower()
+                _signing_health(False, reason)
+                raise
+            _signing_health(True)
             connect_started = time.monotonic()
             while not stop.is_set() and time.monotonic() < deadline and not disconnected.is_set():
                 if ws_task is not None and ws_task.done():
@@ -663,20 +679,21 @@ def collect_tiktok_comments(
                     raise exc
         finally:
             closing = True
+            close_budget = max(0.2, float(settings["runtime"]["comment_shutdown_timeout_seconds"]))
             try:
-                await asyncio.wait_for(client.disconnect(), timeout=settings["runtime"]["comment_shutdown_timeout_seconds"])
+                await asyncio.wait_for(client.disconnect(), timeout=close_budget)
             except Exception:
                 pass
             if ws_task is not None and not ws_task.done():
                 ws_task.cancel()
                 try:
-                    await ws_task
+                    await asyncio.wait_for(ws_task, timeout=min(2.0, close_budget))
                 except BaseException:
                     pass
             web_client = getattr(client, "_web", None)
             if web_client is not None and hasattr(web_client, "close"):
                 try:
-                    await web_client.close()
+                    await asyncio.wait_for(web_client.close(), timeout=min(2.0, close_budget))
                 except Exception:
                     pass
             stats["dropped"] += buf.dropped

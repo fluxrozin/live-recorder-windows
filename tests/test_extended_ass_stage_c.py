@@ -1,0 +1,203 @@
+"""拡張ASS 段階C（案Aの範囲内の精度改善）の合成データ試験。"""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+
+import numpy as np
+
+from live_recorder_windows.extended_ass_audio import (
+    build_speaker_centroids,
+    choose_split,
+    cosine_similarity,
+    effective_speech_ms,
+    evaluate_sample_quality,
+    l2_normalize,
+    split_boundary_candidates,
+)
+from live_recorder_windows.extended_ass_render import (
+    ExtendedAssMeta,
+    ExtendedNoteEvent,
+    ExtendedSpeechEvent,
+    format_speech_effect,
+    render_extended_ass,
+)
+from live_recorder_windows.extended_ass_view import parse_extended_ass
+from live_recorder_windows.extended_ass_worker import run_worker_pipeline
+
+T_VEC = l2_normalize(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32))
+O_VEC = l2_normalize(np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32))
+
+
+def test_effective_speech_ms_counts_only_speech_frames():
+    sp = np.zeros(500, dtype=np.float32)  # 20ms/フレーム・10秒
+    sp[50:100] = 0.9   # 1000-2000ms
+    sp[105:150] = 0.9  # 2100-3000ms
+    sp[300:320] = 0.9  # 6000-6400ms
+    assert effective_speech_ms(0, 10_000, sp, 20.0) == 1000 + 900 + 400
+    assert effective_speech_ms(1500, 2500, sp, 20.0) == 500 + 400  # 区間内に丸める
+    assert effective_speech_ms(100, 900, np.zeros(0, dtype=np.float32), 20.0) == 800  # 発話確率なし
+    assert effective_speech_ms(900, 900, sp, 20.0) == 0
+
+
+def test_sample_too_short_uses_effective_speech_length():
+    cues = {1: {"index": 1, "start_ms": 0, "end_ms": 3000}, 2: {"index": 2, "start_ms": 4000, "end_ms": 7000}}
+    emb = {1: T_VEC, 2: T_VEC}
+    ok = evaluate_sample_quality(cues_by_id=cues, sample_ids=[1, 2], embeddings=emb, other_centroids=[])
+    assert ok == []
+    issues = evaluate_sample_quality(
+        cues_by_id=cues, sample_ids=[1, 2], embeddings=emb, other_centroids=[], speech_ms={1: 300, 2: 2500},
+    )
+    assert [(i["cue_id"], i["kind"]) for i in issues] == [(1, "too_short")]
+
+
+def test_auto_cluster_cannot_outvote_human_reference():
+    # 参照1件に対し、参照と 0.65 以上一致する自動クラスタ（少しずれた声）を補助統合する
+    drift = l2_normalize(np.array([0.8, 0.0, 0.6, 0.0], dtype=np.float32))
+    cues = [{"index": 1, "start_ms": 0, "end_ms": 3000}]
+    emb = {1: T_VEC}
+    for i in range(2, 30):
+        cues.append({"index": i, "start_ms": i * 4000, "end_ms": i * 4000 + 3000})
+        emb[i] = drift
+    ref, others = build_speaker_centroids(cues=cues, embeddings=emb, sample_ids=[1])
+    assert others == []
+    # 自動クラスタがサンプル件数以下なら、段階1（サンプル1票＋クラスタ1票の単純平均）と同一の参照になる
+    cluster = l2_normalize(np.mean([T_VEC] + [drift] * 28, axis=0))  # サンプルcue自身もクラスタに入る
+    assert np.allclose(ref, l2_normalize(np.mean([T_VEC, cluster], axis=0)), atol=1e-6)
+    # 自動クラスタが複数あっても、参照サンプル1件に対して自動側は1票分までしか寄らない
+    drift2 = l2_normalize(np.array([0.8, 0.0, 0.0, 0.6], dtype=np.float32))
+    for i in range(30, 60):
+        cues.append({"index": i, "start_ms": i * 4000, "end_ms": i * 4000 + 3000})
+        emb[i] = drift2
+    ref3, _ = build_speaker_centroids(cues=cues, embeddings=emb, sample_ids=[1])
+    old_style = l2_normalize(T_VEC + drift + drift2)  # 旧方式：サンプル1票＋クラスタ2票
+    assert cosine_similarity(ref3, T_VEC) > cosine_similarity(old_style, T_VEC)
+
+
+def test_split_boundary_maps_word_boundary_onto_standard_text():
+    cue = {"index": 9, "start_ms": 10_000, "end_ms": 16_000, "text": "前半の発話です 後半は別の人"}
+    words = [
+        {"start_ms": 10_000, "end_ms": 11_400, "word": " 前半の"},
+        {"start_ms": 11_500, "end_ms": 12_900, "word": "発話です"},
+        {"start_ms": 13_100, "end_ms": 14_500, "word": " 後半は"},
+        {"start_ms": 14_600, "end_ms": 15_800, "word": "別の人"},
+    ]
+    cands = split_boundary_candidates(cue=cue, words=words)
+    assert [(c["boundary_ms"], c["left_text"], c["right_text"]) for c in cands] == [
+        (11_450, "前半の", "発話です 後半は別の人"),
+        (13_000, "前半の発話です", "後半は別の人"),
+        (14_550, "前半の発話です 後半は", "別の人"),
+    ]
+    # 再認識本文が標準本文と大きく異なる場合は分割しない
+    wrong = [dict(w, word="あいうえお") for w in words]
+    assert split_boundary_candidates(cue=cue, words=wrong) == []
+
+    chosen = choose_split(
+        candidates=cands,
+        part_embeddings=[(T_VEC, l2_normalize(T_VEC + O_VEC)), (T_VEC, O_VEC), (T_VEC, T_VEC)],
+        ref_target=T_VEC,
+        other_centroids=[],
+    )
+    # 片側だけが対象で、他側が背景話者水準（sim_T < 0.30）まで離れた境界だけを採る
+    assert chosen is not None and chosen["boundary_ms"] == 13_000
+    assert chosen["left"][0] == "target_candidate" and chosen["right"][0] == "unknown"
+    assert choose_split(candidates=cands[:1], part_embeddings=[(T_VEC, T_VEC)], ref_target=T_VEC, other_centroids=[]) is None
+
+
+def _pipeline_request() -> dict:
+    cues = [{"index": i, "start_ms": (i - 1) * 4000, "end_ms": (i - 1) * 4000 + 3000, "text": f"対象{i}"} for i in range(1, 6)]
+    cues.append({"index": 6, "start_ms": 20_000, "end_ms": 26_000, "text": "前半の発話です後半は別の人"})
+    return {
+        "standard_cues": cues, "sample_ids": [1, 2, 3], "duration_ms": 30_000,
+        "pyannote_model_file": "py.onnx", "wespeaker_model_file": "ws.onnx", "whisper_model_dir": "w",
+        "language": "ja", "device": "cpu", "compute_type": "int8",
+    }
+
+
+def test_pipeline_splits_switching_cue_and_keeps_original_once(tmp_path):
+    def fake_py(_wav, _mf, _dur):
+        return np.full(1500, 0.9, dtype=np.float32), np.zeros(1500, dtype=np.float32), 20.0
+
+    def fake_emb(_wav, _mf, spans):
+        out = {}
+        for key, *_ in spans:
+            if key >= 100_000:
+                out[key] = T_VEC if key % 2 == 0 else O_VEC   # 分割境界：左=対象・右=別人
+            elif key < 0:
+                out[key] = T_VEC if key % 2 else O_VEC        # 前後半：前半=対象・後半=別人（話者切替）
+            else:
+                out[key] = T_VEC
+        return out
+
+    def fake_reasr(_wav, _cands, *_args, split_cues=None, **_kwargs):
+        assert [c["index"] for c in split_cues] == [6]
+        return [{"kind": "words", "cue_id": 6, "words": [
+            {"start_ms": 20_000, "end_ms": 22_900, "word": "前半の発話です"},
+            {"start_ms": 23_100, "end_ms": 26_000, "word": "後半は別の人"},
+        ]}]
+
+    res = run_worker_pipeline(tmp_path / "x.wav", _pipeline_request(),
+                              pyannote_fn=fake_py, embed_fn=fake_emb, reasr_fn=fake_reasr)
+    rows = [e for e in res["standard_events"] if e["cue_id"] == 6]
+    assert res["split_count"] == 1
+    assert [(r["merge_op"], r["start_ms"], r["end_ms"], r["text"], r["speaker_role"]) for r in rows] == [
+        ("split", 20_000, 23_000, "前半の発話です", "target_candidate"),
+        ("split", 23_000, 26_000, "後半は別の人", "unknown"),
+    ]
+    origs = [n for n in res["note_events"] if n["note_kind"] == "orig"]
+    assert origs == [{"note_kind": "orig", "cue_id": 6, "start_ms": 20_000, "end_ms": 26_000, "text": "前半の発話です後半は別の人"}]
+    # 分割できなかった場合は従来どおり amb=1 の標準行を保つ
+    res2 = run_worker_pipeline(tmp_path / "x.wav", _pipeline_request(), pyannote_fn=fake_py, embed_fn=fake_emb,
+                               reasr_fn=lambda *_a, **_k: [])
+    kept = [e for e in res2["standard_events"] if e["cue_id"] == 6]
+    assert len(kept) == 1 and kept[0]["ambiguous_conflict"] and kept[0].get("merge_op", "standard") == "standard"
+    assert res2["note_events"] == []
+
+
+def _meta() -> ExtendedAssMeta:
+    return ExtendedAssMeta(
+        session_id="s", segment_id="g", segment_no=1, duration_ms=60_000, started_at=None, sync_method=None,
+        speech_generation="1-2", speech_from_last_good=False, samples=[], srt_state="valid", sync_offset_ms=0,
+        timeline_shift_enabled=True, timeline_shifts=[], media_write_delta_ms=None, received_fallback_count=0,
+        outside_comment_count=0, gap_excluded_comment_count=0, collection_gaps=[], result_kind="completed",
+        partial_reasons=[], sample_quality_issues=[], models_used={}, speech_language="ja", speech_device="cpu",
+        pipeline_version="planA-c1",
+    )
+
+
+def test_render_scores_version_and_check_validates_split(tmp_path):
+    ev = ExtendedSpeechEvent("E0001", 0, 1000, "x", standard_cue_id=1, speaker_role="target_candidate",
+                             speaker_id="T01", sim_target=0.6234, sim_other=-0.05)
+    assert format_speech_effect(ev) == "id=E0001;cue=1;st=0.62;so=-0.05"
+    speech = [
+        ExtendedSpeechEvent("E0001", 1000, 3000, "前半", standard_cue_id=1, merge_op="split",
+                            speaker_role="target_candidate", speaker_id="T01", sim_target=0.7),
+        ExtendedSpeechEvent("E0002", 3000, 5000, "後半", standard_cue_id=1, merge_op="split",
+                            speaker_role="unknown", speaker_quality="uncertain", sim_target=0.1),
+    ]
+    notes = [
+        ExtendedNoteEvent("N0001", 1000, 5000, "前半 後半", note_kind="orig", standard_cue_id=1),
+        ExtendedNoteEvent("N0002", 6000, 7000, "unadopted_speech_candidate duration_ms=1000 reason=low_logprob", note_kind="amb"),
+    ]
+    settings = {"speech_font_size": 48, "comment_font_size": 36, "outline_width": 2, "shadow_width": 1, "font_name": "X"}
+    content = render_extended_ass(meta=_meta(), speech_events=speech, note_events=notes, comment_events=[],
+                                  width=1920, height=1080, ass_settings=settings).decode("utf-8-sig")
+    assert "; pipeline_version=planA-c1" in content and "NOT probabilities" in content
+    parsed = parse_extended_ass(content)
+    first = next(e for e in parsed["events"] if e["kind"] == "speech")
+    assert first["sim_target"] == 0.7 and first["notes"][0]["note_kind"] == "orig"
+
+    spec = importlib.util.spec_from_file_location(
+        "extended_ass_eval", Path(__file__).resolve().parents[1] / "scripts" / "extended_ass_eval.py",
+    )
+    ev_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ev_mod)
+    srt = tmp_path / "speech.srt"
+    srt.write_text("1\n00:00:01,000 --> 00:00:05,000\n前半 後半\n", encoding="utf-8")
+    ass = tmp_path / "a_extended.ass"
+    ass.write_text(content, encoding="utf-8-sig")
+    assert ev_mod.run_check(ass, srt, None)["ok"] is True
+    # 分割本文が原文と食い違えば本文改変として検出する
+    ass.write_text(content.replace(",後半\n", ",後半です\n"), encoding="utf-8-sig")
+    assert ev_mod.run_check(ass, srt, None)["standard_text_mismatch"] == [1]

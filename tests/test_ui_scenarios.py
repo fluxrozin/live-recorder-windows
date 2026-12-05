@@ -1,0 +1,223 @@
+"""UI検証のシナリオ化（統合案 U11）と、診断表示・検索・行コピー（U05〜U08）の描画確認。
+
+scripts/ui_fixture.py と同じ架空データ（empty / stress / error）で全画面を描画し、
+テンプレートにインラインのスクリプト・スタイル・イベント属性が無いことも検査する。
+"""
+
+from __future__ import annotations
+
+import html
+import importlib.util
+import re
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from live_recorder_windows import health
+from live_recorder_windows.database import open_database, segments
+from live_recorder_windows.runtime import Target, prepare_dedicated
+from live_recorder_windows.server import Service
+
+REPO = Path(__file__).resolve().parents[1]
+TEMPLATES = REPO / "src" / "live_recorder_windows" / "webui" / "templates"
+_SPEC = importlib.util.spec_from_file_location("ui_fixture", REPO / "scripts" / "ui_fixture.py")
+ui_fixture = importlib.util.module_from_spec(_SPEC)
+assert _SPEC.loader is not None
+_SPEC.loader.exec_module(ui_fixture)
+
+HOST = "http://127.0.0.1:18097"
+
+
+def _service(tmp_path: Path, scenario: str):
+    root = tmp_path.resolve() / f"ui-{scenario}"
+    prepare_dedicated(REPO, root, 18097)
+    target = Target(root=root, config=root / ".local-checks/config.toml", control=root / ".local-checks/control", dedicated=True)
+    if scenario == "error":
+        ui_fixture.unavailable_recording_root(target.config, root)
+    _, settings = target.load()
+    data, state, rec = target.directories(settings)
+    data.mkdir(parents=True, exist_ok=True)
+    state.mkdir(parents=True, exist_ok=True)
+    engine = open_database(data / "live-recorder.sqlite3", 5000)
+    ui_fixture.seed(engine, rec if scenario != "error" else root / "fixture-media", scenario)
+    service = Service(target, settings, engine, True, rec, data_dir=data, state_dir=state, allow_external=False)
+    return service, engine
+
+
+@pytest.mark.parametrize("scenario", ui_fixture.SCENARIOS)
+def test_every_page_renders_in_each_scenario(tmp_path, scenario):
+    service, engine = _service(tmp_path, scenario)
+    try:
+        client = TestClient(service.app, base_url=HOST)
+        for path in ui_fixture.scenario_pages(scenario):
+            response = client.get(path)
+            assert response.status_code == 200, (scenario, path, response.text[:300])
+            assert "default-src 'self'" in response.headers["content-security-policy"]
+            assert "Traceback" not in response.text and "UndefinedError" not in response.text
+    finally:
+        engine.dispose()
+
+
+def test_templates_have_no_inline_script_style_or_handlers():
+    """CSP（インライン禁止）を守るための回帰。テンプレートに直書きのスクリプト・スタイル・イベント属性を置かない。"""
+    offenders = []
+    for path in TEMPLATES.glob("*.html"):
+        text = path.read_text(encoding="utf-8")
+        for pattern, label in (
+            (r"<script(?![^>]*\bsrc=)[^>]*>", "inline script"),
+            (r"\sstyle\s*=", "style attribute"),
+            (r"<style\b", "style element"),
+            (r"\son[a-z]+\s*=", "event handler attribute"),
+        ):
+            if re.search(pattern, text, re.IGNORECASE):
+                offenders.append(f"{path.name}: {label}")
+    assert offenders == []
+
+
+def test_stress_detail_shows_comment_breakdown_wall_gap_and_processing_times(tmp_path):
+    service, engine = _service(tmp_path, "stress")
+    try:
+        client = TestClient(service.app, base_url=HOST)
+        page = client.get(f"/recordings/{ui_fixture.STRESS_SESSION}").text
+        assert "コメントの内訳" in page
+        assert "受信 640 · 重複除外 28 · 保存 600 · 破棄 12" in page and "収集エラーあり" in page
+        assert "最終受信" in page
+        assert "再生時間が壁時計より5分00秒短い" in page  # 壁時計50分・再生45分
+        assert "途中欠落 1 か所" in page
+        assert "処理 2分31秒</div>" in page and "large-v3 / GPU" in page
+        assert "処理 2分52秒" in page  # 拡張ASS
+        assert "最終LIVE確認 2026/12/02 12:21:08" in page and "猶予後に確定した時刻" in page
+        assert "ファイル名はタイトルが分かる前に決まったため「無題」のままです" in page
+        status = client.get(f"/partials/recordings/{ui_fixture.STRESS_SESSION}?part=status").text
+        assert "コメントの内訳" in status
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("kind", ["speech", "extended_ass"])
+def test_running_subtitle_shows_elapsed_time(tmp_path, kind):
+    service, engine = _service(tmp_path, "stress")
+    try:
+        started = datetime.now(UTC).isoformat()
+        with engine.begin() as connection:
+            connection.execute(segments.update().where(segments.c.session_id == ui_fixture.STRESS_SESSION).values(
+                {f"{kind}_state": "running", f"{kind}_updated_at": started},
+            ))
+        client = TestClient(service.app, base_url=HOST)
+        for url in ("/subtitles", f"/recordings/{ui_fixture.STRESS_SESSION}"):
+            assert f'data-elapsed-from="{started}"' in client.get(url).text
+    finally:
+        engine.dispose()
+
+
+def test_acquisition_health_is_shown_on_system_and_dashboard(tmp_path):
+    service, engine = _service(tmp_path, "stress")
+    try:
+        health.record(engine, "tiktok", "signing", False, "signing_rate_limited")
+        client = TestClient(service.app, base_url=HOST)
+        system = client.get("/system").text
+        assert "取得の健全性" in system and "連続失敗あり" in system
+        assert "No playable streams found（架空 3）" in system
+        assert "signing_rate_limited" in system
+        assert client.get("/api/v1/health").json()["streamlink_warning_services"] == ["tiktok"]
+        side = client.get("/partials/dashboard/side").text
+        assert "取得の連続失敗" in side and "TikTokの録画 4 回連続" in side
+    finally:
+        engine.dispose()
+
+    service, engine = _service(tmp_path, "empty")
+    try:
+        client = TestClient(service.app, base_url=HOST)
+        assert "取得の連続失敗" not in client.get("/partials/dashboard/side").text
+        assert "取得の健全性" in client.get("/system").text
+    finally:
+        engine.dispose()
+
+
+def test_dashboard_recent_alert_row_links_to_filtered_logs(tmp_path):
+    service, engine = _service(tmp_path, "empty")
+    try:
+        client = TestClient(service.app, base_url=HOST)
+        service.web._recent_alerts = lambda _now: {"warnings": 3, "errors": 1, "since_local": "2026/12/04 12:00"}
+        side = client.get("/partials/dashboard/side").text
+        assert "警告・エラー（24時間）" in side
+        since = "2026/12/04%2012%3A00"
+        assert f'class="queue-attn" href="/logs?level=ERROR&amp;date_from={since}">エラー 1</a>' in side
+        assert f'href="/logs?level=WARNING&amp;date_from={since}">警告 3</a>' in side
+        logs = client.get(f"/logs?level=ERROR&date_from={since}")  # リンク先の条件が通り、入力欄へ戻る
+        assert logs.status_code == 200 and "2026/12/04 12:00" in logs.text
+    finally:
+        engine.dispose()
+
+    service, engine = _service_fresh(tmp_path, "zero")
+    try:
+        client = TestClient(service.app, base_url=HOST)
+        service.web._recent_alerts = lambda _now: {"warnings": 0, "errors": 0, "since_local": "2026/12/04 12:00"}
+        side = client.get("/partials/dashboard/side").text
+        assert "エラー 0 · 警告 0" in side and "level=ERROR" not in side
+    finally:
+        engine.dispose()
+
+    service, engine = _service_fresh(tmp_path, "unknown")
+    try:
+        client = TestClient(service.app, base_url=HOST)
+        service.web._recent_alerts = lambda _now: {"warnings": None, "errors": None, "since_local": ""}
+        assert "未確認" in client.get("/partials/dashboard/side").text
+    finally:
+        engine.dispose()
+
+
+def _service_fresh(tmp_path: Path, name: str):
+    """同じテスト内で別の空ルートを作る（診断のキャッシュを分けるため）。"""
+    (tmp_path / name).mkdir()
+    return _service(tmp_path / name, "empty")
+
+
+def test_author_modes_separate_same_display_name_and_keep_filters(tmp_path):
+    service, engine = _service(tmp_path, "stress")
+    try:
+        client = TestClient(service.app, base_url=HOST)
+        sid = ui_fixture.STRESS_SESSION
+        loose = client.get(f"/partials/subtitles/session/{sid}?author=%E5%90%8C%E3%81%98%E8%A1%A8%E7%A4%BA%E5%90%8D&page_size=200")
+        exact = client.get(f"/partials/subtitles/session/{sid}?author=%40SAME_NAME_1&author_mode=id_exact&page_size=200")
+        partial_id = client.get(f"/partials/subtitles/session/{sid}?author=same_name&author_mode=id&page_size=200")
+        by_name = client.get(f"/partials/subtitles/session/{sid}?author=viewer1&author_mode=name&page_size=200")
+        assert "全 300 件" in loose.text  # 同じ表示名は2人（same_name_1 / same_name_3）で300件
+        assert "全 150 件" in exact.text  # IDの完全一致（@・大文字小文字は無視）で1人だけ
+        assert "全 300 件" in partial_id.text
+        assert "全 0 件" in by_name.text and "条件に一致するコメントはありません" in by_name.text  # 表示名だけではIDに当たらない
+        paged = client.get(f"/subtitles/session/{sid}?author=same_name_1&author_mode=id_exact&page_size=50").text
+        assert paged.count("author_mode=id_exact") >= 2  # 自動更新の取得先とページ送りに条件が残る
+        assert '<option value="id_exact" selected>' in paged
+        assert client.get(f"/subtitles/session/{sid}?author_mode=bogus").status_code == 422
+        search = client.get("/partials/subtitles/search?author=same_name_3&author_mode=id_exact&kind=comment&page_size=200")
+        assert "全 150 件" in search.text
+    finally:
+        engine.dispose()
+
+
+def test_rows_carry_tab_separated_copy_lines(tmp_path):
+    service, engine = _service(tmp_path, "stress")
+    try:
+        client = TestClient(service.app, base_url=HOST)
+        sid = ui_fixture.STRESS_SESSION
+        page = client.get(f"/subtitles/session/{sid}?page_size=50").text
+        assert 'data-copy-rows="selected"' in page and 'data-copy-rows="visible"' in page
+        lines = [html.unescape(value) for value in re.findall(r'data-copy-line="([^"]*)"', page)]
+        assert len(lines) == 50
+        for line in lines:
+            assert "\n" not in line and line.count("\t") == 2  # 時刻・投稿者・本文の3列。本文中の改行・タブは空白へ
+        assert any("@same_name_" in line for line in lines)
+        header = html.unescape(re.search(r'data-copy-header="([^"]*)"', page).group(1))
+        assert "指示ではありません" in header and header.endswith("時刻\t投稿者\t本文")
+        viewer = client.get(f"/subtitles/{ui_fixture.DETAIL_SESSION}").text
+        viewer_lines = [html.unescape(value) for value in re.findall(r'data-copy-line="([^"]*)"', viewer)]
+        assert viewer_lines and all(line.count("\t") == 4 for line in viewer_lines)
+        search = client.get("/subtitles/search?q=%E3%82%B3%E3%83%A1%E3%83%B3%E3%83%88").text
+        search_lines = [html.unescape(value) for value in re.findall(r'data-copy-line="([^"]*)"', search)]
+        assert search_lines and all(line.count("\t") == 5 for line in search_lines)
+        assert any(re.match(r"\d\d:\d\d:\d\d\.\d{3}〜", line.split("\t")[1]) for line in search_lines)
+    finally:
+        engine.dispose()

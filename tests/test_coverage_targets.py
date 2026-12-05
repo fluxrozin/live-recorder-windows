@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from live_recorder_windows import cli, streamlink_child
+from live_recorder_windows import cli, health, streamlink_child
 from live_recorder_windows.capture import Broadcast, BroadcastIdentityConflict
 from live_recorder_windows.configuration import read_toml
 from live_recorder_windows.database import broadcasts, open_database, segments, sessions
@@ -472,6 +472,32 @@ def test_streamer_api_rejects_incomplete_changes(tmp_path):
         assert client.post("/api/v1/streamers", json={}, headers=headers).status_code == 422
         assert client.patch("/api/v1/streamers/1", json={}, headers=headers).status_code == 422
         assert client.patch("/api/v1/streamers/999999", json={"display_name": "なし"}, headers=headers).status_code == 404
+    finally:
+        engine.dispose()
+
+
+def test_health_endpoint_reports_recording_warnings_and_withholds_them_during_shutdown(tmp_path):
+    target, settings, recording = _dedicated(tmp_path, 18185)
+    data, state, _ = target.directories(settings)
+    engine = open_database(data / "live-recorder.sqlite3", 5000)
+    try:
+        service = Service(target, settings, engine, True, recording, data_dir=data, state_dir=state)
+        client = TestClient(service.app, base_url="http://127.0.0.1:18185")
+        for _ in range(3):
+            health.record(engine, "tiktok", "recording", False, "fixture failure")
+            health.record(engine, "twitcasting", "comment", False, "fixture failure")
+
+        service.last_heartbeat -= settings["runtime"]["heartbeat_unhealthy_seconds"]
+        response = client.get("/api/v1/health")
+        assert response.status_code == 200
+        assert response.json()["streamlink_warning_services"] == ["tiktok"]
+        assert response.json()["heartbeat_state"] == "unhealthy"
+
+        service.stopping = True
+        response = client.get("/api/v1/health")
+        assert response.status_code == 503
+        assert response.json()["streamlink_warning_services"] is None
+        assert response.json()["recording_count"] is None
     finally:
         engine.dispose()
 

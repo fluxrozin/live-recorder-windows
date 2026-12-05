@@ -75,6 +75,7 @@
 | 10.1.1         | 10.1.1 リポジトリの標準フォルダ・ファイル構成                           | [storage-spec.md](storage-spec.md#r-10-1-1)               |
 | 10.2           | 10.2 録画保存先                                                         | [storage-spec.md](storage-spec.md#r-10-2)                 |
 | 10.3           | 10.3 ファイル名                                                         | [storage-spec.md](storage-spec.md#r-10-3)                 |
+| 10.3（ASS同名） | 動画同名のASS（拡張ASS時の `_normal.ass`・旧名移行）                     | [storage-spec.md](storage-spec.md#r-10-3-ass-same-name)   |
 | 10.4           | 10.4 保存容量管理・アーカイブ削除                                       | [storage-spec.md](storage-spec.md#r-10-4)                 |
 | 10.4.1         | 10.4.1 削除対象の同一性と競合防止                                       | [storage-spec.md](storage-spec.md#r-10-4-1)               |
 | 10.5           | 10.5 データ整合性                                                       | [storage-spec.md](storage-spec.md#r-10-5)                 |
@@ -309,6 +310,7 @@
 | 8.1    | 8.1 一覧の構造                                       | [ui-spec.md](ui-spec.md#u-8-1)                            |
 | 8.1.1  | 8.1.1 一覧の列グループと行操作                       | [ui-spec.md](ui-spec.md#u-8-1-1)                          |
 | 8.1.2  | 8.1.2 カスタム順の操作品質                           | [ui-spec.md](ui-spec.md#u-8-1-2)                          |
+| 8.1.3  | 8.1.3 配信者詳細                                    | [ui-spec.md](ui-spec.md#u-8-1-3)                          |
 | 8.2    | 8.2 追加・編集                                       | [ui-spec.md](ui-spec.md#u-8-2)                            |
 | 9      | 9. 録画履歴（`/recordings`）・セッション詳細         | [ui-spec.md](ui-spec.md#u-9)                              |
 | 9.1    | 9.1 一覧は録画セッション単位                         | [ui-spec.md](ui-spec.md#u-9-1)                            |
@@ -322,7 +324,7 @@
 | 10.2   | 10.2 検索・結果                                      | [ui-spec.md](ui-spec.md#u-10-2)                           |
 | 10.2.1 | 10.2.1 本文を中心とする閲覧構造                      | [ui-spec.md](ui-spec.md#u-10-2-1)                         |
 | 10.3   | 10.3 SRTへの導線                                     | [ui-spec.md](ui-spec.md#u-10-3)                           |
-| 10A    | 10A. 字幕一覧と統合ビューワー（要求§11.9）           | [ui-spec.md](ui-spec.md#u-10a)                            |
+| 10A    | 10A. 字幕一覧と区間ビューワー（要求§11.9）           | [ui-spec.md](ui-spec.md#u-10a)                            |
 | 11     | 11. システム状態（`/system`）                        | [ui-spec.md](ui-spec.md#u-11)                             |
 | 11.1   | 11.1 ダッシュボード・ログとの責務分離                | [ui-spec.md](ui-spec.md#u-11-1)                           |
 | 11.2   | 11.2 異常の要約と診断情報                            | [ui-spec.md](ui-spec.md#u-11-2)                           |
@@ -513,6 +515,18 @@ AGENTS.mdは共通行動規範を一元管理し、製品仕様や作業群の�
 - [u-15-comparison-verification](verification-catalog.md#u-15-comparison-verification)
 - [u-5-4-display](design-system.md#u-5-4-display)
 - [u-5-4-screen](ui-spec.md#u-5-4-screen)
+- [extended-ass-status](extended-ass-spec.md#extended-ass-status)
+- [extended-ass-flow](extended-ass-spec.md#extended-ass-flow)
+- [extended-ass-artifacts](extended-ass-spec.md#extended-ass-artifacts)
+- [extended-ass-states](extended-ass-spec.md#extended-ass-states)
+- [extended-ass-acceptance](extended-ass-spec.md#extended-ass-acceptance)
+- [extended-ass-preview](extended-ass-design.md#extended-ass-preview)
+- [extended-ass-http](extended-ass-design.md#extended-ass-http)
+- [extended-ass-pipeline](extended-ass-design.md#extended-ass-pipeline)
+- [extended-ass-format](extended-ass-design.md#extended-ass-format)
+- [extended-ass-runtime](extended-ass-design.md#extended-ass-runtime)
+- [extended-ass-eval](extended-ass-design.md#extended-ass-eval)
+- [extended-ass-poc-decisions](extended-ass-design.md#extended-ass-poc-decisions)
 
 ## 担当正本
 

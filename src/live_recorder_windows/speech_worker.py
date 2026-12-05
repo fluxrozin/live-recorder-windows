@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 import wave
 from pathlib import Path
 
@@ -37,12 +38,20 @@ def _register_cuda_dlls() -> list[Path]:
     return registered
 
 
+def _normalize_temperature(raw) -> float | tuple[float, ...]:
+    """温度設定を単一値またはフォールバック列へ正規化する。"""
+    if isinstance(raw, (list, tuple)) and raw:
+        values = tuple(float(item) for item in raw)
+        return values[0] if len(values) == 1 else values
+    return float(raw)
+
+
 def _transcribe_options(language: str, params: dict, *, word_timestamps: bool = False) -> dict:
     """本文用と語時刻用で同じ認識条件を使う。語時刻は探索位置を進めるため別推論にする。"""
     options = {
         "language": language,
         "beam_size": int(params.get("beam_size", 5)),
-        "temperature": float(params.get("temperature", 0.0)),
+        "temperature": _normalize_temperature(params.get("temperature", 0.0)),
         "condition_on_previous_text": bool(params.get("condition_on_previous_text", False)),
         "vad_filter": bool(params.get("vad_filter", True)),
         "vad_parameters": params.get("vad_parameters") or None,
@@ -71,33 +80,51 @@ def main() -> int:
         return 2
     wav_path, model_dir, language, device, compute_type, params_json = sys.argv[1:]
     params = json.loads(params_json)
+    # 処理内訳（ミリ秒）。区間ごとに推論子を起動する費用と推論本体を分けて測る（U09・ウォームワーカー判断の根拠）。
+    timings: dict[str, int] = {}
+    mark = time.perf_counter()
+
+    def lap(name: str) -> None:
+        nonlocal mark
+        now = time.perf_counter()
+        timings[name] = round((now - mark) * 1000)
+        mark = now
     # ライブラリ既定キャッシュやトークンを継承せず完全オフライン読込を強制する（要求§7.9）
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["HF_HOME"] = str(Path(model_dir).parent / ".hf-home")
     for token_var in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "LIVE_RECORDER_HF_TOKEN"):
         os.environ.pop(token_var, None)
+    lap("worker_setup")
     if device == "cuda":
         _register_cuda_dlls()
+        lap("cuda_setup")
     try:
         from faster_whisper import WhisperModel
     except Exception as exc:
         sys.stderr.write(f"BLOCKED: faster-whisper unavailable: {exc}\n")
         return 3
+    lap("import")
     try:
         model = WhisperModel(model_dir, device=device, compute_type=compute_type, local_files_only=True)
     except Exception as exc:
         sys.stderr.write(f"BLOCKED: model load failed ({device}/{compute_type}): {exc}\n")
         return 3
+    lap("model_load")
     try:
         audio = _load_wav_float32(wav_path)
+        lap("audio_read")
         if audio.size == 0:
             sys.stdout.buffer.write(json.dumps(
-                {"cues": [], "raw_cue_count": 0, "text_count": 0, "audio": "empty", "word_timestamps": "ok"},
+                {
+                    "cues": [], "raw_cue_count": 0, "text_count": 0,
+                    "filtered_count": 0, "filter_counts": {},
+                    "audio": "empty", "word_timestamps": "ok", "timings_ms": timings,
+                },
                 ensure_ascii=False,
             ).encode("utf-8"))
             sys.stdout.buffer.flush()
             return 0
-        from live_recorder_windows.speech_quality import SpeechCue, collect_speech_words, refine_cue_times
+        from live_recorder_windows.speech_quality import SpeechCue, collect_speech_words, keep_stable, refine_cue_times
 
         options = _transcribe_options(language, params)
         segments_iter, _info = model.transcribe(audio, **options)
@@ -121,9 +148,12 @@ def main() -> int:
                 avg_logprob=float(getattr(seg, "avg_logprob", 0.0) or 0.0),
                 no_speech_prob=float(getattr(seg, "no_speech_prob", 0.0) or 0.0),
             ))
+        lap("transcribe")
+        kept, filter_counts = keep_stable(raw)
+        filtered_count = sum(filter_counts.values())
         words: tuple = ()
         word_timestamps = "ok"
-        if raw:
+        if kept:
             try:
                 timed_iter, _timed_info = model.transcribe(
                     audio, **_transcribe_options(language, params, word_timestamps=True),
@@ -137,10 +167,14 @@ def main() -> int:
             except Exception as exc:
                 word_timestamps = "skipped"
                 sys.stderr.write(f"word timestamps skipped: {exc}\n")
-        cues = refine_cue_times(raw, words)
+        lap("word_timestamps")
+        cues = refine_cue_times(kept, words)
+        lap("refine")
         payload = {
             "cues": cues, "raw_cue_count": len(raw), "text_count": text_count,
-            "audio": "ok", "word_timestamps": word_timestamps,
+            "filtered_count": filtered_count, "filter_counts": filter_counts,
+            "audio": "ok", "word_timestamps": word_timestamps, "timings_ms": timings,
+            "audio_ms": round(audio.size / 16),
         }
         sys.stdout.buffer.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
         sys.stdout.buffer.flush()

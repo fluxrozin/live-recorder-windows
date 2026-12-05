@@ -5,4 +5,5 @@
     <button type="button" class="btn btn-primary" data-open="instant-dialog"{% if not available %} aria-describedby="instant-note" disabled{% endif %}>{{ ui.icon("rec") }}インスタント録画</button>
   </div>
 </div>
-{% if not available %}<div class="notice" id="instant-note" role="status">{{ reason }} <a href="/settings#cat-0">録画・保存の設定</a></div>{% endif %}
+{# 保守モードはWebの設定項目ではないため、設定画面へは誘導しない。 #}
+{% if not available %}<div class="notice" id="instant-note" role="status">{{ reason }}{% if "保守モード" not in (reason or "") %} <a href="/settings#cat-0">録画・保存の設定</a>{% endif %}</div>{% endif %}

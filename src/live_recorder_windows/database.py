@@ -6,8 +6,8 @@ from alembic.config import Config
 
 from .files import checked_local_path
 
-SCHEMA_REVISION = "0005"
-KNOWN_PRIOR_REVISIONS = {"0001", "0002", "0003", "0004"}
+SCHEMA_REVISION = "0009"
+KNOWN_PRIOR_REVISIONS = {"0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008"}
 
 metadata = sa.MetaData()
 
@@ -57,6 +57,7 @@ broadcasts = sa.Table(
     sa.Column("title", sa.String, nullable=False, server_default=""),
     sa.Column("platform_started_at", sa.String),
     sa.Column("platform_ended_at", sa.String),
+    sa.Column("last_seen_live_at", sa.String),
     sa.Column("auto_suppressed_at", sa.String),
     sa.Column("auto_suppressed_reason", sa.String),
     sa.UniqueConstraint("platform", "external_id"),
@@ -103,6 +104,7 @@ segments = sa.Table(
     sa.Column("duration_ms", sa.Integer),
     sa.Column("started_at", sa.String),
     sa.Column("sync_method", sa.String),
+    sa.Column("head_lead_ms", sa.Integer),
     sa.Column("size_bytes", sa.Integer),
     sa.Column("raw_volume_id", sa.String),
     sa.Column("raw_file_id", sa.String),
@@ -118,6 +120,8 @@ segments = sa.Table(
     sa.Column("wall_ended_at", sa.String),
     sa.Column("last_write_at", sa.String),
     sa.Column("sync_offset_ms", sa.Integer, nullable=False, server_default="0"),
+    sa.Column("timeline_shifts_json", sa.Text),
+    sa.Column("timeline_shift_enabled", sa.Boolean, nullable=False, server_default=sa.true()),
     sa.Column("srt_error", sa.String),
     sa.Column("srt_updated_at", sa.String),
     sa.Column("speech_state", sa.String),
@@ -144,6 +148,20 @@ segments = sa.Table(
     sa.Column("ass_last_good_path", sa.String),
     sa.Column("ass_last_good_at", sa.String),
     sa.Column("ass_needs_regen", sa.Boolean, nullable=False, server_default=sa.false()),
+    sa.Column("extended_ass_path", sa.String, unique=True),
+    sa.Column("extended_ass_volume_id", sa.String),
+    sa.Column("extended_ass_file_id", sa.String),
+    sa.Column("extended_ass_published_kind", sa.String),
+    sa.Column("extended_ass_published_at", sa.String),
+    sa.Column("extended_ass_published_snapshot_json", sa.Text),
+    sa.Column("extended_ass_needs_regen", sa.Boolean, nullable=False, server_default=sa.false()),
+    sa.Column("extended_ass_state", sa.String, nullable=False, server_default="none"),
+    sa.Column("extended_ass_attempt_id", sa.String),
+    sa.Column("extended_ass_error", sa.String),
+    sa.Column("extended_ass_duration_ms", sa.Integer),
+    sa.Column("extended_ass_attempt_snapshot_json", sa.Text),
+    sa.Column("extended_ass_allow_partial_overwrite", sa.Boolean, nullable=False, server_default=sa.false()),
+    sa.Column("extended_ass_updated_at", sa.String),
 )
 
 comments = sa.Table(

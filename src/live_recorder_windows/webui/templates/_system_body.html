@@ -14,7 +14,10 @@
     <div><dt>自動削除</dt><dd>{{ {"disk_usage_unavailable": "保存先の容量を確認できないため保留しています", "capacity_not_released": "削除可能なアーカイブだけでは容量不足を解消できません", "restore_pending": "未完了の復元処理があるため保留しています"}.get(sys.retention.reason, sys.retention.reason) }}</dd></div>
     {% endif %}
     <div><dt>音声字幕設定 / キュー</dt><dd class="num">{{ sys.speech_model }} ({{ sys.speech_device|show }}) · 待機 {{ cap.totals.speech_pending }} / 処理中 {{ cap.totals.speech_running }} / 保留・失敗 {{ cap.totals.speech_failed }}</dd></div>
-    <div><dt>トレイ・自動起動登録</dt><dd>{% if diag.components.tray and diag.components.tray.autostart and diag.components.tray.autostart.registered %}登録済み（対象{{ "一致" if diag.components.tray.target_match else "不一致" }}）{% else %}未登録（CLI単独稼働は正常）{% endif %}</dd></div>
+    {% set ext_models = sys.models|selectattr("purpose", "equalto", "extended_ass")|list %}
+    {% set ext_ready = ext_models|selectattr("state", "equalto", "ready")|list|length %}
+    <div><dt>拡張ASSモデル / キュー</dt><dd class="num">ONNXモデル {{ ext_ready }} / {{ ext_models|length }} 取得済み · 待機 {{ cap.totals.extended_ass_pending }} / 処理中 {{ cap.totals.extended_ass_running }} / 保留・失敗 {{ cap.totals.extended_ass_failed }}</dd></div>
+    <div><dt>トレイ・自動起動登録</dt><dd>{% if diag.components.tray and diag.components.tray.autostart and diag.components.tray.autostart.registered %}{% if diag.components.tray.target_match %}登録済み{% else %}登録済み（このアプリとは別の起動先）{% endif %}{% else %}未登録（CLI単独稼働は正常）{% endif %}</dd></div>
     <div><dt>対象 / インスタンスID</dt><dd class="num">{{ "専用試験対象" if sys.dedicated else "通常運用" }} · {{ sys.instance_id }}</dd></div>
   </dl>
 </section>
@@ -23,11 +26,28 @@
   <dl class="kv">
     {% for key, m in sys.monitor.items() %}
     <div>
-      <dt class="mon-name">{% if m.external_enabled %}{{ ui.badge("live", "外部接続", name="外部接続：有効") }}{% else %}{{ ui.badge("warn", "外部接続", name="外部接続：保留中") }}{% endif %}<span class="mon-id"><span class="mon-service">{{ key|svc }}</span><span class="sub">持続 {{ "%g"|format(m.configured_rate) }} 回/分 · バースト {{ "%g"|format(m.min_gap_seconds) }} 秒 · 同一配信者 {{ m.per_streamer_interval_seconds }} 秒</span></span></dt>
+      <dt class="mon-name">{% if m.external_enabled %}{{ ui.badge("live", "外部接続", name="外部接続：有効") }}{% else %}{{ ui.badge("warn", "外部接続", name="外部接続：保留中", title="外部への確認を保留しています") }}{% endif %}<span class="mon-id"><span class="mon-service">{{ key|svc }}</span><span class="sub">持続 {{ "%g"|format(m.configured_rate) }} 回/分 · バースト {{ "%g"|format(m.min_gap_seconds) }} 秒 · 同一配信者 {{ m.per_streamer_interval_seconds }} 秒</span></span></dt>
       <dd><div class="num">送信 {{ m.sent_count }} · 内部見送り {{ m.skipped_internal }}</div><div>最終巡回成功 {{ m.last_cycle_at|dt("%Y/%m/%d %H:%M:%S") }}{% if m.cycle_error %} · {{ ui.badge("warn", "監視巡回に失敗・再試行中") }}{% endif %}</div></dd>
     </div>
     {% endfor %}
   </dl>
+</section>
+<section class="panel panel-flush" aria-labelledby="acq-health-title">
+  <div class="panel-head"><h2 id="acq-health-title">取得の健全性</h2>{% if sys.health|selectattr("degraded")|list %}{{ ui.badge("warn", "連続失敗あり") }}{% endif %}</div>
+  {% if sys.health %}
+  <div class="table-wrap" tabindex="0" role="region" aria-label="取得の健全性の表（横にスクロールできます）"><table class="table"><caption class="sr-only">サービスと処理ごとの最終成功・最終失敗・連続失敗（再起動後も保持）</caption>
+    <thead><tr><th scope="col">サービス・処理</th><th scope="col">最終成功</th><th scope="col">最終失敗・理由</th><th scope="col" class="right">連続失敗</th></tr></thead>
+    <tbody>{% for h in sys.health %}<tr>
+      <td>{{ h.platform|svc }} · {{ h.kind_label }}</td>
+      <td class="num nowrap">{{ h.last_success_at|dt("%Y/%m/%d %H:%M") if h.last_success_at else "—" }}</td>
+      <td>{% if h.last_failure_at %}<span class="num nowrap">{{ h.last_failure_at|dt("%Y/%m/%d %H:%M") }}</span>{% if h.last_reason %}<div class="sub break-anywhere">{{ h.last_reason }}</div>{% endif %}{% else %}—{% endif %}</td>
+      <td class="right num">{% if h.degraded %}{{ ui.badge("warn", h.streak ~ " 回") }}{% else %}{{ h.streak }}{% endif %}</td>
+    </tr>{% endfor %}</tbody></table></div>
+  <p class="sub panel-body">再起動後も保持します。録画が続けて失敗するときは、Streamlink（{{ sys.streamlink }}）がサービス側の変更に追いついていない可能性があります。<a href="/logs?level=WARNING">ログ</a>で理由を確かめてください。</p>
+  <details class="panel-body"><summary>Streamlink の更新手順</summary>
+    <p><a href="https://github.com/streamlink/streamlink/releases" referrerpolicy="no-referrer">公式リリース</a>で対象サービスの修正を確認します。開発用環境で <code>pyproject.toml</code> の採用版を更新し、<code>uv lock --upgrade-package streamlink</code> と <code>uv sync --locked</code> を実行します。専用環境で録画を検証した版を、運用停止中に反映します。</p>
+  </details>
+  {% endif %}
 </section>
 <section class="panel panel-flush" aria-labelledby="fail-title">
   <div class="panel-head"><h2 id="fail-title">直近の取得失敗</h2></div>

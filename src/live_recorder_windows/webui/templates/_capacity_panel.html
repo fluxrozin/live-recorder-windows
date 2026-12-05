@@ -1,8 +1,13 @@
 <section class="panel" aria-labelledby="{{ capacity_id }}">
   <div class="panel-head"><h2 id="{{ capacity_id }}">保存容量</h2></div>
-  <div class="meter-row"><span>保存容量 <span class="num">{{ capacity.managed|size }} / 空き {{ capacity.free|size }}</span></span><span class="num">{% if capacity.percent is not none %}{{ capacity.percent }}%{% endif %}</span></div>
+  {# 主の値は録画先の空き。棒は「保存容量＋空き」を全体とし、塗りが保存容量（割合はその塗りの比率）。 #}
+  <div class="meter-row cap-free"><span>空き容量</span><b class="num">{% if capacity.free is not none %}{{ capacity.free|size }}{% else %}未確認{% endif %}</b></div>
   {% if capacity.percent is not none %}<meter min="0" max="100" value="{{ capacity.percent }}" aria-label="保存容量と空きの割合"></meter>{% endif %}
-  <div class="sub tight-top">最低空き容量 <span class="num">{{ capacity.min_free }} GiB</span></div>
+  <div class="cap-key sub tight-top">
+    <span><i class="cap-swatch cap-key-used" aria-hidden="true"></i>保存容量 <span class="num">{{ capacity.managed|size }}</span>{% if capacity.percent is not none %}（<span class="num">{{ capacity.percent }}%</span>）{% endif %}</span>
+    <span><i class="cap-swatch cap-key-free" aria-hidden="true"></i>空き</span>
+  </div>
+  <div class="sub tight-top">最低空き容量 <span class="num">{{ capacity.min_free }} GiB</span>{% if capacity.free is not none and capacity.free >= capacity.min_free * 1073741824 %} · 下回るまで <span class="num">{{ (capacity.free - (capacity.min_free * 1073741824)|int)|size }}</span>{% endif %}</div>
   {% if capacity.free is not none and capacity.free < capacity.min_free * 1073741824 %}
   <p class="notice"><strong>最低空き容量を下回っています。</strong> <a href="{{ warn_href }}">{{ warn_label }}</a></p>
   {% endif %}

@@ -1,0 +1,20 @@
+{% set ext = extended_ass %}
+{% set pub = ext.published %}
+{% set att = ext.attempt %}
+<div class="ext-ass-status-box" aria-label="拡張ASSの公開済み版と最新試行">
+  <p class="sub">
+    <strong>公開済み拡張ASS：</strong>{% if pub.exists %}{% if pub.kind == "partial" %}部分版{% else %}完全版{% endif %}（{{ pub.published_at|dt }}）{% if pub.needs_regen %} · <strong>再生成必要</strong>{% endif %}{% if pub.snapshot and pub.snapshot.cue_ids %} · サンプル {% for cid in pub.snapshot.cue_ids %}{% if not loop.first %}, {% endif %}cue#{{ cid }}{% endfor %}{% endif %}{% else %}なし{% endif %}
+    {# 生成できない理由は「拡張ASSを生成」ボタンの横に出すため、ここでは繰り返さない。 #}
+  </p>
+  {% if att.state != "none" or att.error %}
+  <p class="sub">
+    <strong>最新試行：</strong>{{ att.state|ext_ass }}{% if att.updated_at %}（{{ att.updated_at|dt }}）{% endif %}{% if att.snapshot and att.snapshot.cue_ids %} · サンプル {% for cid in att.snapshot.cue_ids %}{% if not loop.first %}, {% endif %}cue#{{ cid }}{% endfor %}{% endif %}{% if ext.protected_existing_complete %} · <strong>既存の完全版を保護しているため未公開</strong>{% endif %}{% if att.error %} · 理由：{{ att.error }}{% endif %}
+  </p>
+  {% endif %}
+  {% if pub.exists %}
+  <div class="actions">
+    <button type="button" class="btn btn-sm btn-danger" data-delete-extended-ass="{{ segment_id }}"{% if att.state in ("pending", "running") %} disabled title="拡張ASSを待機中または生成中のため削除できません"{% endif %}>拡張ASSを削除</button>
+    <span class="sub">削除すると標準ASSが動画と同じ名前に戻ります。</span>
+  </div>
+  {% endif %}
+</div>

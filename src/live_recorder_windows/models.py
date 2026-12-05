@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -15,16 +16,71 @@ from .files import checked_local_path
 from .logs import redact
 
 ALLOWED_MODELS = {
-    "large-v3": {"repo_id": "Systran/faster-whisper-large-v3", "label": "Whisper large-v3"},
-    "large-v3-turbo": {"repo_id": "mobiuslabsgmbh/faster-whisper-large-v3-turbo", "label": "Whisper large-v3-turbo"},
+    "large-v3": {
+        "repo_id": "Systran/faster-whisper-large-v3",
+        "label": "Whisper large-v3",
+        "purpose": "speech",
+        "kind": "whisper",
+        "required_files": ("model.bin", "config.json"),
+    },
+    "large-v3-turbo": {
+        "repo_id": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+        "label": "Whisper large-v3-turbo",
+        "purpose": "speech",
+        "kind": "whisper",
+        "required_files": ("model.bin", "config.json"),
+    },
+    "pyannote-seg-3": {
+        "repo_id": "onnx-community/pyannote-segmentation-3.0",
+        "label": "pyannote segmentation 3.0 (ONNX)",
+        "purpose": "extended_ass",
+        "kind": "onnx",
+        "required_files": ("onnx/model.onnx",),
+        "pinned_revision": "733a93b6473d019a773298e08cefa686894b1854",
+        "sha256": {
+            "onnx/model.onnx": "057ee564753071c0b09b5b611648b50ac188d50846bff5f01e9f7bbf1591ea25",
+        },
+    },
+    "wespeaker-resnet34-lm": {
+        "repo_id": "Wespeaker/wespeaker-voxceleb-resnet34-LM",
+        "label": "WeSpeaker ResNet34-LM (ONNX)",
+        "purpose": "extended_ass",
+        "kind": "onnx",
+        "required_files": ("voxceleb_resnet34_LM.onnx",),
+        "pinned_revision": "f0c48c298fd835726c27956a5d617bad7115627e",
+        "sha256": {
+            "voxceleb_resnet34_LM.onnx": "7bb2f06e9df17cdf1ef14ee8a15ab08ed28e8d0ef5054ee135741560df2ec068",
+        },
+    },
 }
 REQUIRED_MODEL_FILES = ("model.bin", "config.json")
+EXTENDED_ASS_REQUIRED_MODELS = ("pyannote-seg-3", "wespeaker-resnet34-lm")
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fp:
+        for chunk in iter(lambda: fp.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest().lower()
 
 
 def _default_hf_download(repo_id: str, staging_dir: Path, token: str | None) -> str:
     """許可済み配布元（Hugging Face）から一時ディレクトリへ取得し確定revisionを返す。"""
-    from huggingface_hub import HfApi, snapshot_download
+    from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 
+    meta = next((item for item in ALLOWED_MODELS.values() if item["repo_id"] == repo_id), None)
+    if meta and meta.get("kind") == "onnx":
+        revision = str(meta["pinned_revision"])
+        for rel_file in meta["required_files"]:
+            hf_hub_download(
+                repo_id=repo_id,
+                filename=rel_file,
+                revision=revision,
+                local_dir=str(staging_dir),
+                token=token or False,
+            )
+        return revision
     api = HfApi(token=token or False)
     info = api.model_info(repo_id, token=token or False)
     revision = str(info.sha or "main")
@@ -58,6 +114,12 @@ class ModelManager:
             raise ValueError("許可されていないモデル名です")
         return checked_local_path(self.models_dir / name)
 
+    def model_file_path(self, name: str) -> Path:
+        """ONNXモデル等の主実体ファイルパスを返す。"""
+        base = self.model_path(name)
+        required = ALLOWED_MODELS[name]["required_files"]
+        return checked_local_path(base / required[0])
+
     def read_manifest(self, name: str) -> dict | None:
         manifest = self.model_path(name) / "manifest.json"
         if not manifest.is_file():
@@ -69,7 +131,8 @@ class ModelManager:
         if not isinstance(data, dict) or data.get("complete") is not True or data.get("model") != name:
             return None
         target = self.model_path(name)
-        if not all((target / req).is_file() for req in REQUIRED_MODEL_FILES):
+        required = ALLOWED_MODELS[name]["required_files"]
+        if not all((target / req).is_file() for req in required):
             return None
         return data
 
@@ -92,12 +155,14 @@ class ModelManager:
                 state = "failed"
             else:
                 state = "not_installed"
+            purpose = meta.get("purpose", "speech")
             items.append({
                 "name": name,
                 "label": meta["label"],
+                "purpose": purpose,
                 "repo_id": meta["repo_id"],
                 "state": state,
-                "in_use": name == configured,
+                "in_use": name == configured if purpose == "speech" else True,
                 "revision": manifest.get("revision") if manifest else None,
                 "completed_at": manifest.get("completed_at") if manifest else None,
                 "path": str(self.model_path(name)),
@@ -107,25 +172,37 @@ class ModelManager:
         return items
 
     def _run_download(self, name: str) -> None:
-        repo_id = ALLOWED_MODELS[name]["repo_id"]
+        meta = ALLOWED_MODELS[name]
+        repo_id = meta["repo_id"]
+        required = meta["required_files"]
+        expected_hashes: dict[str, str] = meta.get("sha256") or {}
         self.models_dir.mkdir(parents=True, exist_ok=True)
         staging = checked_local_path(self.models_dir / f".{name}.downloading-{uuid4().hex[:8]}")
         staging.mkdir(parents=True, exist_ok=True)
         token = self.secrets.get(self.settings["credentials"]["hf_token_env"])
         try:
             revision = str(self.download_fn(repo_id, staging, token) or "unknown")
-            missing = [req for req in REQUIRED_MODEL_FILES if not (staging / req).is_file()]
+            missing = [req for req in required if not (staging / req).is_file()]
             if missing:
                 raise ValueError(f"取得結果に必要ファイルが不足しています: {', '.join(missing)}")
+            recorded_hashes: dict[str, str] = {}
+            for rel_file, expected in expected_hashes.items():
+                actual = _file_sha256(staging / rel_file)
+                if actual != expected.lower():
+                    raise ValueError(f"取得ファイルのSHA-256整合検証に失敗しました: {rel_file}")
+                recorded_hashes[rel_file] = actual
             completed_at = datetime.now(UTC).isoformat()
             manifest_payload = {
                 "model": name,
+                "purpose": meta.get("purpose", "speech"),
                 "repo_id": repo_id,
                 "revision": revision,
                 "complete": True,
                 "completed_at": completed_at,
-                "required_files": list(REQUIRED_MODEL_FILES),
+                "required_files": list(required),
             }
+            if recorded_hashes:
+                manifest_payload["sha256"] = recorded_hashes
             handle, tmp_manifest = tempfile.mkstemp(dir=staging, prefix=".manifest-")
             try:
                 with os.fdopen(handle, "w", encoding="utf-8") as stream:

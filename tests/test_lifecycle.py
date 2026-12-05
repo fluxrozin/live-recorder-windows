@@ -3,6 +3,7 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -154,19 +155,29 @@ def test_tray_first_launch_starts_dedicated_backend_without_precreating_state(tm
 
     # The dedicated state path now contains a marker for the wrong project.
     marker = root / "state/.live-recorder-owner.json"
-    original_marker = marker.read_bytes()
     prior_log = tray_log.read_bytes()
     marker.write_text(json.dumps({"project_root": str(root / "other"), "path": str(root / "state")}), encoding="utf-8")
-    rejected_tray = subprocess.Popen([str(tray_exe), "--project-root", str(root), "--cli", str(cli_exe)], cwd=str(root))
-    try:
-        time.sleep(2)
-        assert rejected_tray.poll() is None
-        assert tray_log.read_bytes() == prior_log
-    finally:
-        if rejected_tray.poll() is None:
-            rejected_tray.terminate()
-            rejected_tray.wait(timeout=5)
-        marker.write_bytes(original_marker)
+    with socket.socket() as port_blocker:
+        port_blocker.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        port_blocker.bind(("127.0.0.1", port))
+        rejected_tray = subprocess.Popen([str(tray_exe), "--project-root", str(root), "--cli", str(cli_exe)], cwd=str(root))
+        try:
+            time.sleep(2)
+            assert rejected_tray.poll() is None
+            assert tray_log.read_bytes() == prior_log
+        finally:
+            if rejected_tray.poll() is None:
+                rejected_tray.terminate()
+                try:
+                    rejected_tray.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    rejected_tray.kill()
+                    rejected_tray.wait(timeout=5)
+            st = subprocess.run([*command, "status", "--json"], capture_output=True, timeout=10)
+            if st.returncode == 0 and json.loads(st.stdout).get("state") in {"running", "starting"}:
+                subprocess.run([*command, "stop"], capture_output=True, timeout=45, check=True)
+    # 偽マーカーは復元せず残すことで、遅れて到達した start があっても所有不一致で確実に終了する。
+    assert json.loads(subprocess.run([*command, "status", "--json"], capture_output=True, timeout=10, check=True).stdout)["state"] == "stopped"
 
 
 def test_recovery_clear_stale_and_utf8_stderr(tmp_path):
@@ -335,7 +346,14 @@ def test_server_start_uses_selector_event_loop_on_windows(tmp_path, monkeypatch)
     assert seen and "Selector" in seen[0]
 
 
-def test_deleted_local_area_is_uninitialized_until_initialize(tmp_path, monkeypatch):
+@pytest.fixture
+def local_appdata_outside_checkout():
+    # Normal operation rejects LOCALAPPDATA inside the project checkout.
+    with tempfile.TemporaryDirectory() as directory:
+        yield Path(directory)
+
+
+def test_deleted_local_area_is_uninitialized_until_initialize(local_appdata_outside_checkout, monkeypatch):
     if sys.platform != "win32":
         pytest.skip("Windows local app data paths")
     import shutil
@@ -343,9 +361,7 @@ def test_deleted_local_area_is_uninitialized_until_initialize(tmp_path, monkeypa
     from live_recorder_windows.recovery import inspect
     from live_recorder_windows.runtime import Target, effective_config
 
-    local = tmp_path.resolve() / "Local"
-    local.mkdir()
-    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    monkeypatch.setenv("LOCALAPPDATA", str(local_appdata_outside_checkout))
     repo = Path(__file__).resolve().parents[1]
     target = Target.resolve(repo)
 
@@ -368,10 +384,42 @@ def test_deleted_local_area_is_uninitialized_until_initialize(tmp_path, monkeypa
     shutil.rmtree(target.config.parent)
     target.initialize()
     assert json.loads(target.owner_file.read_text(encoding="utf-8")) == {"project_root": str(repo)}
+    # 通常運用のインスタンスが既定の固定ポートを使っていても結果が変わらないよう、空きポートへ差し替える。
+    import re
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        free_port = probe.getsockname()[1]
+    text = target.config.read_text(encoding="utf-8")
+    patched, count = re.subn(r"(?m)^web_port = \d+$", f"web_port = {free_port}", text)
+    assert count == 1
+    target.config.write_text(patched, encoding="utf-8")
     ready = inspect(target)
     assert ready["reason"] == "ready"
     assert ready["state"] == "inspection_only"
     assert ready["safely_stopped"] is True
+
+
+def test_recovery_inspection_reports_port_conflict_without_mutating_target(tmp_path):
+    from live_recorder_windows.recovery import inspect
+    from live_recorder_windows.runtime import Target
+
+    root = tmp_path / "recovery"
+    with socket.socket() as listener:
+        if sys.platform == "win32":
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        prepare_dedicated(Path.cwd(), root, listener.getsockname()[1])
+        target = Target.resolve(root)
+        original = target.config.read_bytes()
+        report = inspect(target)
+
+    assert report["state"] == "held" and report["reason"] == "port_in_use"
+    assert report["safely_stopped"] is True
+    assert target.config.read_bytes() == original
+    assert not target.endpoint.exists() and not target.run_lock.exists()
 
 
 def test_session_control_handler_marks_only_session_end():
@@ -533,3 +581,258 @@ def test_explicit_start_continues_after_completed_manual_stop(tmp_path, monkeypa
     with pytest.raises(RuntimeError, match="started-past-gate"):
         start(target)
     assert not target.stop_intent_file.exists()
+
+
+def test_stop_waits_until_owned_process_actually_exits(tmp_path):
+    if sys.platform != "win32":
+        pytest.skip("Windows CLI and owned filesystem paths")
+    from live_recorder_windows.files import write_new
+    from live_recorder_windows.runtime import Target, json_bytes, process_creation_time, stop
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    root = tmp_path.resolve() / "stop_waits_exit"
+    prepare_dedicated(Path.cwd(), root, port)
+    target = Target.resolve(root)
+
+    # ロック解放・制御ファイル削除後も一定時間プロセスが生存するバックエンドを模擬する。
+    linger_script = (
+        "import msvcrt, pathlib, sys, time\n"
+        "lock_p, ep_p, stop_p = map(pathlib.Path, sys.argv[1:4])\n"
+        "linger = float(sys.argv[4])\n"
+        "f = lock_p.open('a+b')\n"
+        "f.seek(0)\n"
+        "msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)\n"
+        "print('READY', flush=True)\n"
+        "while not stop_p.exists():\n"
+        "    time.sleep(0.05)\n"
+        "stop_p.unlink(missing_ok=True)\n"
+        "ep_p.unlink(missing_ok=True)\n"
+        "f.seek(0)\n"
+        "msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)\n"
+        "f.close()\n"
+        "time.sleep(linger)\n"
+    )
+
+    def spawn(linger: float, timeout_s: float):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", linger_script, str(target.run_lock), str(target.endpoint), str(target.stop_file), str(linger)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert proc.stdout is not None and proc.stdout.readline().strip() == b"READY"
+        created = process_creation_time(proc.pid)
+        assert created is not None
+        write_new(target.endpoint, json_bytes({
+            "project_root": str(target.root),
+            "instance_id": f"linger-{proc.pid}",
+            "pid": proc.pid,
+            "pid_created_at": created,
+            "started_at": "2020-01-01T00:00:00+00:00",
+            "settings": {
+                "server": {"web_port": port},
+                "runtime": {"shutdown_timeout_seconds": timeout_s},
+                "tray": {"advanced": {"health_timeout_seconds": 0.2, "shutdown_reply_grace_seconds": 0.2}},
+            },
+        }))
+        return proc
+
+    # 1) 期限内に実プロセスが終了すれば、終了後に stopped を返す。
+    exiting = spawn(linger=0.6, timeout_s=3.0)
+    try:
+        started_at = time.monotonic()
+        res = stop(target)
+        elapsed = time.monotonic() - started_at
+        assert res["state"] == "stopped"
+        assert exiting.poll() == 0
+        assert elapsed >= 0.5
+    finally:
+        if exiting.poll() is None:
+            exiting.kill()
+            exiting.wait(timeout=5)
+
+    # 2) ロック解放後もプロセスが終了しない場合は停止完了と偽らず TimeoutError にする。
+    stuck = spawn(linger=10.0, timeout_s=0.4)
+    try:
+        with pytest.raises(TimeoutError, match="停止完了を確認できません"):
+            stop(target)
+        assert stuck.poll() is None
+    finally:
+        if stuck.poll() is None:
+            stuck.kill()
+            stuck.wait(timeout=5)
+
+
+def test_status_reports_stopping_during_graceful_stop_window_only(tmp_path):
+    if sys.platform != "win32":
+        pytest.skip("Windows CLI and owned filesystem paths")
+    from live_recorder_windows.files import write_new
+    from live_recorder_windows.runtime import Target, json_bytes, process_creation_time, status
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    root = tmp_path.resolve() / "graceful_stop_window"
+    prepare_dedicated(Path.cwd(), root, port)
+    target = Target.resolve(root)
+
+    holder_script = (
+        "import msvcrt, sys, time\n"
+        "f = open(sys.argv[1], 'a+b')\n"
+        "f.seek(0)\n"
+        "msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)\n"
+        "print('LOCKED', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    holder = subprocess.Popen(
+        [sys.executable, "-c", holder_script, str(target.run_lock)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        assert holder.stdout is not None and holder.stdout.readline().strip() == b"LOCKED"
+        created = process_creation_time(holder.pid)
+        assert created is not None
+        write_new(target.endpoint, json_bytes({
+            "project_root": str(target.root),
+            "instance_id": "stop-win-1",
+            "pid": holder.pid,
+            "pid_created_at": created,
+            "started_at": "2020-01-01T00:00:00+00:00",
+            "settings": {
+                "server": {"web_port": port},
+                "runtime": {"shutdown_timeout_seconds": 30},
+                "tray": {"advanced": {"health_timeout_seconds": 0.2}},
+            },
+        }))
+        # 1) 停止要求なし・起動猶予超過のHTTP不通は unknown。
+        assert status(target)[0]["state"] == "unknown"
+
+        # 2) 通常停止要求の予算内は stopping。
+        write_new(target.stop_intent_file, json_bytes({"instance_id": "stop-win-1", "intent": "manual_stop"}))
+        write_new(target.stop_file, json_bytes({"instance_id": "stop-win-1"}))
+        assert status(target)[0]["state"] == "stopping"
+
+        # 3) recovery_stop では stop_unresponsive の再確認契約を維持するため unknown のまま。
+        target.stop_intent_file.write_bytes(json_bytes({"instance_id": "stop-win-1", "intent": "recovery_stop"}))
+        assert status(target)[0]["state"] == "unknown"
+
+        # 4) manual_stop でも停止予算を超過した mtime は unknown。
+        target.stop_intent_file.write_bytes(json_bytes({"instance_id": "stop-win-1", "intent": "manual_stop"}))
+        old_ts = time.time() - 120.0
+        os.utime(target.stop_file, (old_ts, old_ts))
+        assert status(target)[0]["state"] == "unknown"
+    finally:
+        if holder.poll() is None:
+            holder.kill()
+            holder.wait(timeout=5)
+
+
+@pytest.mark.serial
+def test_tray_recovers_monitoring_after_external_backend_restart(tmp_path):
+    if sys.platform != "win32":
+        pytest.skip("Windows Qt tray client")
+    tray_exe = Path(os.environ.get("LIVE_RECORDER_TEST_QT_EXE", "windows/client/build/run/LiveRecorder.exe")).resolve()
+    cli_exe = Path(sys.executable).with_name("live-recorder.exe")
+    if not tray_exe.is_file() or not cli_exe.is_file():
+        pytest.skip("Built LiveRecorder.exe or live-recorder.exe not found")
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    root = tmp_path.resolve() / "tray_external_restart"
+    prepare_dedicated(Path.cwd(), root, port)
+    cfg_path = root / ".local-checks/config.toml"
+    cfg = tomlkit.parse(cfg_path.read_text(encoding="utf-8"))
+    cfg["tray"]["advanced"]["status_poll_interval_seconds"] = 1
+    cfg["tray"]["advanced"]["health_timeout_seconds"] = 1
+    cfg_path.write_text(tomlkit.dumps(cfg), encoding="utf-8")
+
+    command = [str(cli_exe), "--project-root", str(root)]
+    tray_log = root / "state/logs/tray.log"
+
+    def read_log() -> str:
+        return tray_log.read_text(encoding="utf-8", errors="replace") if tray_log.is_file() else ""
+
+    def last_visual_state(text: str) -> str | None:
+        states = [line.rsplit(" -> ", 1)[1].strip() for line in text.splitlines() if "visual state " in line and " -> " in line]
+        return states[-1] if states else None
+
+    def wait_running(previous_id: str | None = None) -> str:
+        for _ in range(100):
+            res = subprocess.run([*command, "status", "--json"], capture_output=True, timeout=10)
+            if res.returncode == 0:
+                payload = json.loads(res.stdout)
+                if payload.get("state") == "running" and payload.get("instance_id") and payload.get("instance_id") != previous_id:
+                    return str(payload["instance_id"])
+            time.sleep(0.2)
+        pytest.fail("Backend did not reach running state with a new instance_id")
+
+    tray = subprocess.Popen(
+        [str(tray_exe), "--project-root", str(root), "--cli", str(cli_exe)],
+        cwd=str(root),
+    )
+    external_backends: list[subprocess.Popen] = []
+    try:
+        first_id = wait_running()
+        for _ in range(50):
+            if last_visual_state(read_log()) == "monitoring":
+                break
+            time.sleep(0.2)
+        assert last_visual_state(read_log()) == "monitoring", read_log()
+
+        # 1) トレイを起動したまま外部から即座に停止→再起動し、新インスタンスへ追従して monitoring に戻ることを確認。
+        subprocess.run([*command, "stop"], capture_output=True, timeout=45, check=True)
+        ext1 = subprocess.Popen([*command, "start"], cwd=str(root), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        external_backends.append(ext1)
+        second_id = wait_running(previous_id=first_id)
+        for _ in range(50):
+            log_text = read_log()
+            if last_visual_state(log_text) == "monitoring" and (
+                f"adopted restarted backend instance_id={second_id}" in log_text
+                or log_text.count(" -> monitoring") >= 2
+            ):
+                break
+            time.sleep(0.2)
+        time.sleep(1.5)
+        assert last_visual_state(read_log()) == "monitoring", read_log()
+
+        # 2) 外部停止後にトレイが一度 stopped を観測したあと、外部から再起動しても monitoring に追従することを確認。
+        subprocess.run([*command, "stop"], capture_output=True, timeout=45, check=True)
+        ext1.wait(timeout=10)
+        for _ in range(50):
+            if last_visual_state(read_log()) == "stopped":
+                break
+            time.sleep(0.2)
+        assert last_visual_state(read_log()) == "stopped", read_log()
+
+        ext2 = subprocess.Popen([*command, "start"], cwd=str(root), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        external_backends.append(ext2)
+        _ = wait_running(previous_id=second_id)
+        for _ in range(50):
+            if last_visual_state(read_log()) == "monitoring":
+                break
+            time.sleep(0.2)
+        assert last_visual_state(read_log()) == "monitoring", read_log()
+    finally:
+        if tray.poll() is None:
+            tray.terminate()
+            try:
+                tray.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                tray.kill()
+                tray.wait(timeout=5)
+        st = subprocess.run([*command, "status", "--json"], capture_output=True, timeout=10)
+        if st.returncode == 0 and json.loads(st.stdout).get("state") in {"running", "starting", "stopping"}:
+            subprocess.run([*command, "stop"], capture_output=True, timeout=45, check=True)
+        for proc in external_backends:
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+        assert json.loads(subprocess.run([*command, "status", "--json"], capture_output=True, timeout=10, check=True).stdout)["state"] == "stopped"
+
+

@@ -130,3 +130,128 @@ def test_cpu_device_does_not_wait_for_the_gpu(tmp_path):
         assert started == [sid]
     finally:
         pipe.engine.dispose()
+
+
+def test_cuda_start_block_and_nvml_fallback_branches(monkeypatch):
+    import ctypes
+    from types import SimpleNamespace
+
+    from live_recorder_windows import gpu_idle
+
+    monkeypatch.setattr(gpu_idle, "_devices_seen", False)
+    monkeypatch.setattr(gpu_idle, "_library", lambda: None)
+    assert gpu_idle.cuda_start_block() == "absent"
+    assert gpu_idle.query_cuda_occupancy() == GpuSample(False)
+
+    class _BadCount:
+        def nvmlDeviceGetCount_v2(self, _ptr):
+            raise OSError("boom")
+
+    monkeypatch.setattr(gpu_idle, "_library", lambda: _BadCount())
+    assert gpu_idle.cuda_start_block() == "absent"
+
+    class _ZeroCount:
+        def nvmlDeviceGetCount_v2(self, ptr):
+            ptr._obj.value = 0
+            return gpu_idle.NVML_SUCCESS
+
+    monkeypatch.setattr(gpu_idle, "_library", lambda: _ZeroCount())
+    assert gpu_idle.cuda_start_block() == "absent"
+    assert gpu_idle.query_cuda_occupancy() == GpuSample(False)
+
+    class _FakeNvml:
+        def __init__(self, *, count=2, handle_ok=True, util_ok=True, enc_ok=True, mem_ok=True, zero_total=False):
+            self.count = count
+            self.handle_ok = handle_ok
+            self.util_ok = util_ok
+            self.enc_ok = enc_ok
+            self.mem_ok = mem_ok
+            self.zero_total = zero_total
+
+        def nvmlDeviceGetCount_v2(self, ptr):
+            ptr._obj.value = self.count
+            return gpu_idle.NVML_SUCCESS
+
+        def nvmlDeviceGetHandleByIndex_v2(self, index, ptr):
+            if not self.handle_ok:
+                return 1
+            ptr._obj.value = index + 1
+            return gpu_idle.NVML_SUCCESS
+
+        def nvmlDeviceGetUtilizationRates(self, _handle, ptr):
+            if not self.util_ok:
+                return 1
+            ptr._obj.gpu = 5
+            ptr._obj.memory = 5
+            return gpu_idle.NVML_SUCCESS
+
+        def nvmlDeviceGetEncoderUtilization(self, _handle, val, _period):
+            if not self.enc_ok:
+                return 1
+            val._obj.value = 3
+            return gpu_idle.NVML_SUCCESS
+
+        def nvmlDeviceGetDecoderUtilization(self, _handle, val, _period):
+            val._obj.value = 2
+            return gpu_idle.NVML_SUCCESS
+
+        def nvmlDeviceGetMemoryInfo(self, handle, ptr):
+            if not self.mem_ok:
+                return 1
+            if self.zero_total:
+                ptr._obj.total = 512 * 1024
+                ptr._obj.used = 0
+                return gpu_idle.NVML_SUCCESS
+            mib = 1024 * 1024
+            if handle.value == 1:
+                ptr._obj.total = 1000 * mib
+                ptr._obj.used = 500 * mib
+            else:
+                ptr._obj.total = 1000 * mib
+                ptr._obj.used = 100 * mib
+            return gpu_idle.NVML_SUCCESS
+
+    monkeypatch.setattr(gpu_idle, "_library", lambda: _FakeNvml())
+    assert gpu_idle.cuda_start_block() is None
+    sample = gpu_idle.query_cuda_occupancy()
+    assert sample == GpuSample(True, 5, 3, 2, 500, 1000)
+
+    # Once a device was seen, subsequent read errors stay None (wait instead of absent)
+    monkeypatch.setattr(gpu_idle, "_library", lambda: None)
+    assert gpu_idle.cuda_start_block() is None
+    monkeypatch.setattr(gpu_idle, "_library", lambda: _BadCount())
+    assert gpu_idle.cuda_start_block() is None
+    monkeypatch.setattr(gpu_idle, "_library", lambda: _ZeroCount())
+    assert gpu_idle.cuda_start_block() is None
+
+    monkeypatch.setattr(gpu_idle, "_library", lambda: _FakeNvml(handle_ok=False))
+    assert gpu_idle.query_cuda_occupancy() == GpuSample(False)
+    monkeypatch.setattr(gpu_idle, "_library", lambda: _FakeNvml(util_ok=False))
+    assert gpu_idle.query_cuda_occupancy() == GpuSample(False)
+    monkeypatch.setattr(gpu_idle, "_library", lambda: _FakeNvml(enc_ok=False))
+    assert gpu_idle.query_cuda_occupancy() == GpuSample(False)
+    monkeypatch.setattr(gpu_idle, "_library", lambda: _FakeNvml(mem_ok=False))
+    assert gpu_idle.query_cuda_occupancy() == GpuSample(False)
+    monkeypatch.setattr(gpu_idle, "_library", lambda: _FakeNvml(count=1, zero_total=True))
+    assert gpu_idle.query_cuda_occupancy() == GpuSample(False)
+
+    # _library() failure paths
+    monkeypatch.undo()
+    monkeypatch.setattr(gpu_idle, "_nvml", None)
+    monkeypatch.setattr(ctypes, "WinDLL", lambda _name: (_ for _ in ()).throw(OSError("no dll")))
+    assert gpu_idle._library() is None
+
+    monkeypatch.setattr(ctypes, "WinDLL", lambda _name: SimpleNamespace())
+    assert gpu_idle._library() is None
+
+    def _fail_init():
+        return 99
+
+    monkeypatch.setattr(ctypes, "WinDLL", lambda _name: SimpleNamespace(nvmlInit_v2=_fail_init))
+    assert gpu_idle._library() is None
+
+    def _ok_init():
+        return gpu_idle.NVML_SUCCESS
+
+    monkeypatch.setattr(ctypes, "WinDLL", lambda _name: SimpleNamespace(nvmlInit_v2=_ok_init))
+    assert gpu_idle._library() is None

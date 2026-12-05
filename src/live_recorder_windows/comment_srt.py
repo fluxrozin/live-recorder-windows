@@ -2,12 +2,99 @@
 
 from __future__ import annotations
 
+import json
 import re
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from datetime import datetime
 
 CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 TIMECODE_LINE_RE = re.compile(r"^\s*\d{1,2}:\d{2}:\d{2}[,\.]\d{3}\s*-->")
+ALLOWED_SHIFT_KINDS = frozenset({"pts_compressed", "pts_reset_wall"})
+
+
+@dataclass(frozen=True)
+class TimelineShift:
+    """確定媒体内で時間が詰まったPTS不連続点（4種字幕・ビューワー共通）。"""
+
+    media_ms: int
+    wall_gap_ms: int
+    kind: str
+
+
+def parse_timeline_shifts(raw: str | None) -> tuple[TimelineShift, ...]:
+    """DB保存JSONから妥当な区分補正点一覧を媒体時刻昇順で復元する。"""
+    if not raw:
+        return ()
+    try:
+        items = json.loads(raw)
+    except (TypeError, ValueError):
+        return ()
+    if not isinstance(items, list):
+        return ()
+    parsed: list[TimelineShift] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        media_ms = item.get("media_ms")
+        wall_gap_ms = item.get("wall_gap_ms")
+        kind = item.get("kind")
+        if (
+            type(media_ms) is not int
+            or type(wall_gap_ms) is not int
+            or not isinstance(kind, str)
+            or media_ms <= 0
+            or wall_gap_ms <= 0
+            or kind not in ALLOWED_SHIFT_KINDS
+        ):
+            continue
+        parsed.append(TimelineShift(media_ms=media_ms, wall_gap_ms=wall_gap_ms, kind=kind))
+    parsed.sort(key=lambda item: (item.media_ms, item.wall_gap_ms, item.kind))
+    return tuple(parsed)
+
+
+def dump_timeline_shifts(shifts: Sequence[TimelineShift]) -> str | None:
+    """区分補正点一覧を正規化JSON文字列へ変換する。空なら None。"""
+    valid = [
+        item for item in shifts
+        if item.media_ms > 0 and item.wall_gap_ms > 0 and item.kind in ALLOWED_SHIFT_KINDS
+    ]
+    if not valid:
+        return None
+    valid.sort(key=lambda item: (item.media_ms, item.wall_gap_ms, item.kind))
+    payload = [
+        {"media_ms": int(item.media_ms), "wall_gap_ms": int(item.wall_gap_ms), "kind": item.kind}
+        for item in valid
+    ]
+    return json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
+
+
+def map_wall_offset_to_media(raw_ms: int, shifts: Sequence[TimelineShift]) -> tuple[int, bool]:
+    """壁時計基準の相対時刻（ベース補正込み）を媒体相対時刻へ区分線形写像する。
+
+    戻り値は (media_ms, in_gap)。欠落の穴の内側に入った場合は (shift.media_ms, True) を返す。
+    """
+    cumulative = 0
+    for shift in shifts:
+        gap_start = shift.media_ms + cumulative
+        gap_end = gap_start + shift.wall_gap_ms
+        if raw_ms < gap_start:
+            return raw_ms - cumulative, False
+        if raw_ms < gap_end:
+            return shift.media_ms, True
+        cumulative += shift.wall_gap_ms
+    return raw_ms - cumulative, False
+
+
+def media_to_wall_offset(media_ms: int, shifts: Sequence[TimelineShift]) -> int:
+    """媒体相対時刻から、適用中の区分補正を加えた壁時計相対時刻（ミリ秒）を返す。"""
+    cumulative = 0
+    for shift in shifts:
+        if shift.media_ms <= media_ms:
+            cumulative += shift.wall_gap_ms
+        else:
+            break
+    return media_ms + cumulative
 
 
 def _timecode(milliseconds: int) -> str:
@@ -78,6 +165,45 @@ class SegmentClock:
     started_at: datetime
     duration_ms: int
     sync_offset_ms: int
+    timeline_shifts: tuple[TimelineShift, ...] = ()
+    timeline_shift_enabled: bool = True
+
+    @property
+    def active_shifts(self) -> tuple[TimelineShift, ...]:
+        return self.timeline_shifts if self.timeline_shift_enabled else ()
+
+
+def _row_field(row, key: str, default=None):
+    if isinstance(row, dict):
+        return row.get(key, default)
+    return getattr(row, key, default)
+
+
+def segment_clock_from_row(
+    row, *, sync_offset_ms: int | None = None, timeline_shift_enabled: bool | None = None,
+) -> SegmentClock | None:
+    """DBのセグメント行／辞書から SegmentClock を組み立てる。基準不足なら None。"""
+    started_raw = _row_field(row, "started_at")
+    duration_ms = _row_field(row, "duration_ms")
+    if not started_raw or not duration_ms or int(duration_ms) <= 0:
+        return None
+    try:
+        started = datetime.fromisoformat(started_raw)
+    except ValueError:
+        return None
+    offset = int(_row_field(row, "sync_offset_ms", 0) or 0) if sync_offset_ms is None else int(sync_offset_ms)
+    shifts = parse_timeline_shifts(_row_field(row, "timeline_shifts_json"))
+    raw_enabled = _row_field(row, "timeline_shift_enabled", True)
+    enabled = (True if raw_enabled is None else bool(raw_enabled)) if timeline_shift_enabled is None else bool(timeline_shift_enabled)
+    return SegmentClock(
+        str(_row_field(row, "id")),
+        int(_row_field(row, "segment_no", 1) or 1),
+        started,
+        int(duration_ms),
+        offset,
+        shifts,
+        enabled,
+    )
 
 
 @dataclass(frozen=True)
@@ -93,6 +219,7 @@ class CommentAssignment:
     cues: dict[str, list[AssignedCue]]
     excluded: int
     received_fallback: dict[str, int]
+    gap_excluded: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -105,6 +232,7 @@ class CommentPlacement:
     end_ms: int | None
     in_file: bool
     used_received: bool
+    in_gap: bool = False
 
 
 def _comment_instant(row) -> tuple[datetime, bool] | None:
@@ -117,14 +245,21 @@ def _comment_instant(row) -> tuple[datetime, bool] | None:
     return None
 
 
+def _mapped_media_start(instant: datetime, clock: SegmentClock, *, apply_sync_offset: bool = True) -> tuple[int, bool]:
+    base_ms = round((instant - clock.started_at).total_seconds() * 1000)
+    raw_ms = base_ms + clock.sync_offset_ms if apply_sync_offset else base_ms
+    return map_wall_offset_to_media(raw_ms, clock.active_shifts)
+
+
 def assign_comments(rows, clocks: list[SegmentClock]) -> CommentAssignment:
     """補正後の時刻が範囲内の区間へ、1コメントにつき1区間だけ割り当てる。
 
-    複数区間に入るときは、補正前の時刻がその媒体範囲に入る区間のうち最小の区間番号を優先する。
-    それが無ければ、補正後に入る区間のうち最小の区間番号とする。範囲外は除外し、0秒へ丸めない。
+    複数区間に入るときは、ベース補正前の時刻がその媒体範囲に入る区間のうち最小の区間番号を優先する。
+    それが無ければ、補正後に入る区間のうち最小の区間番号とする。範囲外・ファイル内欠落の穴は除外し、0秒や前後へ丸めない。
     """
     cues: dict[str, list[AssignedCue]] = {clock.segment_id: [] for clock in clocks}
     received = {clock.segment_id: 0 for clock in clocks}
+    gap_excluded = {clock.segment_id: 0 for clock in clocks}
     excluded = 0
     for row in rows:
         parsed = _comment_instant(row)
@@ -135,15 +270,22 @@ def assign_comments(rows, clocks: list[SegmentClock]) -> CommentAssignment:
         if not text:
             continue
         matches: list[tuple[SegmentClock, int, bool]] = []
+        gap_hits: list[SegmentClock] = []
         for clock in clocks:
             if clock.duration_ms <= 0:
                 continue
-            start = round((instant - clock.started_at).total_seconds() * 1000) + clock.sync_offset_ms
+            start, in_gap = _mapped_media_start(instant, clock, apply_sync_offset=True)
+            if in_gap:
+                gap_hits.append(clock)
+                continue
             if 0 <= start < clock.duration_ms:
-                uncorrected = start - clock.sync_offset_ms
-                matches.append((clock, start, 0 <= uncorrected < clock.duration_ms))
+                uncorrected, unc_in_gap = _mapped_media_start(instant, clock, apply_sync_offset=False)
+                matches.append((clock, start, (not unc_in_gap) and 0 <= uncorrected < clock.duration_ms))
         if not matches:
             excluded += 1
+            if gap_hits:
+                target = min(gap_hits, key=lambda item: (item.segment_no, item.segment_id))
+                gap_excluded[target.segment_id] += 1
             continue
         natural = [item for item in matches if item[2]]
         pool = natural or matches
@@ -151,11 +293,7 @@ def assign_comments(rows, clocks: list[SegmentClock]) -> CommentAssignment:
         cues[clock.segment_id].append(AssignedCue(getattr(row, "id", 0), start, text, used_received))
         if used_received:
             received[clock.segment_id] += 1
-    return CommentAssignment(cues, excluded, received)
-
-
-def _media_start_ms(instant: datetime, clock: SegmentClock) -> int:
-    return round((instant - clock.started_at).total_seconds() * 1000) + clock.sync_offset_ms
+    return CommentAssignment(cues, excluded, received, gap_excluded)
 
 
 def _matching_segment(instant: datetime, clocks: list[SegmentClock]) -> tuple[SegmentClock, int] | None:
@@ -164,10 +302,12 @@ def _matching_segment(instant: datetime, clocks: list[SegmentClock]) -> tuple[Se
     for clock in clocks:
         if clock.duration_ms <= 0:
             continue
-        start = _media_start_ms(instant, clock)
+        start, in_gap = _mapped_media_start(instant, clock, apply_sync_offset=True)
+        if in_gap:
+            continue
         if 0 <= start < clock.duration_ms:
-            uncorrected = start - clock.sync_offset_ms
-            matches.append((clock, start, 0 <= uncorrected < clock.duration_ms))
+            uncorrected, unc_in_gap = _mapped_media_start(instant, clock, apply_sync_offset=False)
+            matches.append((clock, start, (not unc_in_gap) and 0 <= uncorrected < clock.duration_ms))
     if not matches:
         return None
     natural = [item for item in matches if item[2]]
@@ -180,6 +320,7 @@ def place_comments(rows, clocks: list[SegmentClock], display_ms: int) -> list[Co
     """ビューワー用に、セッションの全コメントをどれか1区間へ置く。
 
     ファイルに入るコメントは assign_comments と同じ区間と開始時刻にする。
+    ファイル内欠落の穴に入ったコメントは当該区間の欠落位置へ in_file=False, in_gap=True で置く。
     範囲外はファイルへ出さず、最初の区間より前と区間のあいだは次に来る区間へ負の相対時刻、
     最後の区間より後はその区間へ媒体長以上の相対時刻で置く。時刻が無いコメントは最初の区間の末尾へ置く。
     """
@@ -203,16 +344,23 @@ def place_comments(rows, clocks: list[SegmentClock], display_ms: int) -> list[Co
             end = min(clock.duration_ms, start + span)
             placed.append(CommentPlacement(comment_id, clock.segment_id, start, end, True, used_received))
             continue
-        negative = []
+        gap_matches: list[tuple[SegmentClock, int]] = []
+        negative: list[tuple[SegmentClock, int]] = []
         for clock in ordered:
-            start = _media_start_ms(instant, clock)
-            if start < 0:
+            start, in_gap = _mapped_media_start(instant, clock, apply_sync_offset=True)
+            if in_gap:
+                gap_matches.append((clock, start))
+            elif start < 0:
                 negative.append((clock, start))
+        if gap_matches:
+            clock, start = min(gap_matches, key=lambda item: (item[0].segment_no, item[0].segment_id))
+            placed.append(CommentPlacement(comment_id, clock.segment_id, start, start, False, used_received, in_gap=True))
+            continue
         if negative:
             clock, start = min(negative, key=lambda item: (item[0].segment_no, item[0].segment_id))
             placed.append(CommentPlacement(comment_id, clock.segment_id, start, start + span, False, used_received))
             continue
-        start = _media_start_ms(instant, last)
+        start, _ = _mapped_media_start(instant, last, apply_sync_offset=True)
         placed.append(CommentPlacement(comment_id, last.segment_id, start, start + span, False, used_received))
     return placed
 
@@ -230,8 +378,12 @@ def render_assigned(cues: list[AssignedCue], duration_ms: int, display_ms: int) 
 
 
 def render_srt(
-    rows, first_media: datetime, duration_ms: int, display_ms: int, *, sync_offset_ms: int = 0,
+    rows, first_media: datetime, duration_ms: int, display_ms: int, *,
+    sync_offset_ms: int = 0, timeline_shifts: Sequence[TimelineShift] = (), timeline_shift_enabled: bool = True,
 ) -> bytes:
-    clock = SegmentClock("segment", 1, first_media, duration_ms, sync_offset_ms)
+    clock = SegmentClock(
+        "segment", 1, first_media, duration_ms, sync_offset_ms,
+        tuple(timeline_shifts), timeline_shift_enabled,
+    )
     assignment = assign_comments(rows, [clock])
     return render_assigned(assignment.cues["segment"], duration_ms, display_ms)

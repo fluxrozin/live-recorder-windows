@@ -59,7 +59,7 @@ def test_system_diagnosis_runs_off_event_loop_and_reuses_snapshot(monkeypatch):
 def test_existing_revision_0001_database_is_upgraded_once(tmp_path):
     import sqlalchemy as sa
 
-    from live_recorder_windows.database import open_database
+    from live_recorder_windows.database import SCHEMA_REVISION, open_database
 
     path = tmp_path / "old.sqlite3"
     open_database(path, 1000).dispose()
@@ -72,7 +72,7 @@ def test_existing_revision_0001_database_is_upgraded_once(tmp_path):
     try:
         with upgraded.connect() as connection:
             assert "mode" in {column["name"] for column in sa.inspect(connection).get_columns("sessions")}
-            assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all() == ["0005"]
+            assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all() == [SCHEMA_REVISION]
     finally:
         upgraded.dispose()
     open_database(path, 1000).dispose()  # 2回目は何も変更せず開ける
@@ -81,7 +81,7 @@ def test_existing_revision_0001_database_is_upgraded_once(tmp_path):
 def test_0004_upgrade_preserves_duplicate_rows_and_holds_migration(tmp_path):
     from contextlib import closing
 
-    from live_recorder_windows.database import open_database
+    from live_recorder_windows.database import SCHEMA_REVISION, open_database
 
     path = tmp_path / "old-0004.sqlite3"
     open_database(path, 1000).dispose()
@@ -102,12 +102,44 @@ def test_0004_upgrade_preserves_duplicate_rows_and_holds_migration(tmp_path):
         db.execute("UPDATE segments SET segment_no = 2 WHERE id = 'b'")
     open_database(path, 1000).dispose()
     with closing(sqlite3.connect(path)) as db, db:
-        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == ("0005",)
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (SCHEMA_REVISION,)
         assert db.execute("SELECT auto_suppressed_reason, auto_suppressed_at FROM broadcasts").fetchone() == (
             "manual_stop", "2026-11-01T00:00:00+00:00",
         )
         with pytest.raises(sqlite3.IntegrityError):
             db.execute("UPDATE segments SET segment_no = 1 WHERE id = 'b'")
+
+
+@pytest.mark.parametrize("revision", ["0002", "0003", "0007"])
+def test_upgrade_recreates_missing_schema_and_preserves_recording_rows(tmp_path, revision):
+    from contextlib import closing
+
+    from live_recorder_windows.database import SCHEMA_REVISION, open_database
+
+    path = tmp_path / "prior.sqlite3"
+    open_database(path, 1000).dispose()
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("INSERT INTO broadcasts(id, platform, external_id, account, title) VALUES (1, 'fixture', '1', 'loopback', '')")
+        db.execute("""INSERT INTO sessions(id, broadcast_id, started_at, recording_state, comment_state)
+                      VALUES ('session', 1, '2026-11-01T00:00:00+00:00', 'held', 'failed')""")
+        db.execute("INSERT INTO segments(id, session_id, state, temporary_path) VALUES ('part', 'session', 'held', 'keep.part')")
+        if revision == "0007":
+            db.execute("ALTER TABLE segments DROP COLUMN head_lead_ms")
+        else:
+            db.execute("DROP TABLE collection_gaps")
+            db.execute("ALTER TABLE segments DROP COLUMN last_write_at")
+            if revision == "0002":
+                db.execute("DROP INDEX ix_comments_session_time")
+        db.execute("UPDATE alembic_version SET version_num = ?", (revision,))
+
+    open_database(path, 1000).dispose()
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (SCHEMA_REVISION,)
+        assert db.execute("SELECT temporary_path, last_write_at, head_lead_ms FROM segments").fetchall() == [
+            ("keep.part", None, None),
+        ]
+        assert db.execute("SELECT count(*) FROM collection_gaps").fetchone() == (0,)
+        assert "ix_comments_session_time" in {row[1] for row in db.execute("PRAGMA index_list(comments)")}
 
 
 @pytest.mark.serial  # 専用バックエンドが固定ポートを1つ所有する。
@@ -303,7 +335,7 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
                 page.goto(f"{base}/settings", wait_until="networkidle")
                 # 初期表示は「録画・保存」タブ（tab-0）。監視タブは置かない
                 tabs = page.locator("[role=tab]")
-                assert [tabs.nth(i).inner_text().strip() for i in range(tabs.count())] == ["録画・保存", "音声字幕", "表示", "認証情報", "詳細設定"]
+                assert [tabs.nth(i).inner_text().strip() for i in range(tabs.count())] == ["録画・保存", "音声字幕", "モデル", "表示", "認証情報", "詳細設定"]
                 for hidden in (
                     "recording.max_concurrent_recordings",
                     "recording.reconnect_max_attempts",
@@ -313,14 +345,14 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
                     assert page.locator(f'[data-key="{hidden}"]').count() == 0
                 assert page.locator("#tab-0").get_attribute("aria-selected") == "true"
                 assert page.locator("#pause-toggle").count() == 0
-                page.locator("#tab-3").click()
+                page.locator("#tab-4").click()
                 assert page.locator("#credentials").is_visible()
-                assert page.locator("#cat-3 [data-secret='twitcasting_client_id_env']").is_visible()
-                assert page.locator("#cat-3 [data-secret='hf_token_env']").is_visible()
+                assert page.locator("#cat-4 [data-secret='twitcasting_client_id_env']").is_visible()
+                assert page.locator("#cat-4 [data-secret='hf_token_env']").is_visible()
                 assert page.locator("#cat-1 [data-secret]").count() == 0
-                assert page.locator("#cat-4 [data-secret]").count() == 0
+                assert page.locator("#cat-5 [data-secret]").count() == 0
                 assert page.locator("#toml-path").count() == 0
-                assert "高度設定（運用TOMLの直接編集）" not in page.locator("#cat-4").inner_text()
+                assert "高度設定（運用TOMLの直接編集）" not in page.locator("#cat-5").inner_text()
 
                 # 「音声字幕」タブ（tab-1）へ切替
                 page.locator("#tab-1").click()
@@ -334,25 +366,29 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
                 lang_input.fill("en")
                 assert page.locator("#save").is_enabled()
 
-                # モデル取得ボタンをクリック
+                # 音声字幕にはモデル管理を置かず、「モデル」タブ（tab-2）へ切替えて取得する
+                assert page.locator("#cat-1 [data-model-row]").count() == 0
+                page.locator("#tab-2").click()
+                assert page.locator("#models").is_visible()
+                assert page.url.endswith("#cat-2")
                 dl_btn = page.locator('[data-model-download="large-v3"]')
                 dl_btn.click()
 
-                # タブが「音声字幕」のまま維持され、「録画・保存」へ飛ばされないこと
+                # タブが「モデル」のまま維持され、「録画・保存」へ飛ばされないこと
                 page.locator('[data-model-row="large-v3"] [data-model-badge]').get_by_text("取得中").wait_for(timeout=5000)
-                assert page.locator("#tab-1").get_attribute("aria-selected") == "true"
-                assert page.locator("#cat-1").is_visible()
+                assert page.locator("#tab-2").get_attribute("aria-selected") == "true"
+                assert page.locator("#cat-2").is_visible()
                 assert page.locator("#cat-0").is_hidden()
                 assert dl_btn.is_disabled()
                 assert lang_input.input_value() == "en"
                 assert page.locator("#toasts .toast").count() >= 1
 
-                # ダウンロード完了後、完了状態が「音声字幕」タブのまま反映されること
+                # ダウンロード完了後、完了状態が「モデル」タブのまま反映されること
                 download_gate.set()
                 wait_for(lambda: any(m["state"] == "ready" for m in service.models.list_models()), 5, "model did not finish")
                 page.locator('[data-model-row="large-v3"] [data-model-badge]').get_by_text("取得済み").wait_for(timeout=5000)
                 assert "rev-ui-test" in page.locator('[data-model-row="large-v3"] [data-model-meta]').text_content()
-                assert page.locator("#tab-1").get_attribute("aria-selected") == "true"
+                assert page.locator("#tab-2").get_attribute("aria-selected") == "true"
                 assert lang_input.input_value() == "en"
 
                 # 非表示タブでは自動取得を延期し、復帰時に同期する
@@ -380,6 +416,13 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
                 assert page2.locator("#tab-1").get_attribute("aria-selected") == "true"
                 assert page2.locator("#cat-1").is_visible()
                 page2.close()
+
+                # ダッシュボード等からの /settings#models で「モデル」タブが初期選択されること
+                page3 = browser.new_page()
+                page3.goto(f"{base}/settings#models", wait_until="networkidle")
+                assert page3.locator("#tab-2").get_attribute("aria-selected") == "true"
+                assert page3.locator("[data-model-row]").first.is_visible()
+                page3.close()
 
                 logs_page = browser.new_page()
                 logs_page.add_init_script("""window.EventSource = class extends EventSource {
@@ -643,6 +686,7 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path):
                     ))
                 with page.expect_response(f"**/partials/subtitles/{part}**"):
                     page.goto(f"{base}/subtitles/{part}")
+                page.locator("details[data-tool='sync'] > summary").click()
                 offset = page.locator(f'[data-sync-offset="{part}"]')
                 offset.fill("2500")
                 offset.blur()

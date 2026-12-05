@@ -103,15 +103,16 @@ def test_ass_rendering_keeps_emoji_and_lane_saturation():
         "shadow_width": 0,
     }
     speech = [{"start_ms": 500, "end_ms": 1500, "text": "テスト発話🎉☺{tag}\\n"}]
-    # 10 simultaneous comments at t=1000ms must saturate 6 lanes and deterministically omit 4.
+    # 10 simultaneous comments at t=1000ms must saturate 8 landscape lanes and deterministically omit 2.
     cmts = [{"start_ms": 1000, "end_ms": 5000, "text": f"コメント{i}🔥"} for i in range(10)]
     raw, omitted = render_ass(speech_cues=speech, comment_cues=cmts, duration_ms=10_000, width=1920, height=1080, ass_settings=ass_cfg)
     assert raw.startswith(b"\xef\xbb\xbf")  # UTF-8 BOM
     text = raw.decode("utf-8-sig")
+    assert "WrapStyle: 0" in text
     assert "Style: Speech,EAW CONSOLE," in text
     assert "🎉" in text and "🔥" in text and "☺" in text
     assert "｛tag｝" in text
-    assert omitted == 4
+    assert omitted == 2
 
 
 def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
@@ -224,6 +225,16 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
             if ppath == "/partials/system/storage":
                 assert 'id="cap-title"' in presp.text and 'id="reconcile-title"' not in presp.text
 
+        # Extended ASS jobs count toward the dashboard's subtitle KPI and get their own queue row.
+        with engine.begin() as conn:
+            conn.execute(segments.update().where(segments.c.id == sid).values(extended_ass_state="pending"))
+        kpi = client.get("/partials/dashboard/kpi").text
+        assert "処理中 0 / 待機 1 · うち拡張ASS 1" in kpi
+        side = client.get("/partials/dashboard/side").text
+        assert "拡張ASSキュー" in side and "待機 1 · 処理中 0</a> · 保留/失敗 0" in side
+        with engine.begin() as conn:
+            conn.execute(segments.update().where(segments.c.id == sid).values(extended_ass_state="none"))
+
         # The segment viewer finds the utterance. Comment cross-search stays on the subtitle screen.
         assert "おはよう発話" in client.get(f"/subtitles/{sid}?q=おはよう").text
         assert "こんにちはテスト" in client.get("/subtitles/search?q=テスト").text
@@ -260,7 +271,23 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
         mode_rev = client.get("/api/v1/streamers").json()["order_revision"]
         config_rev = client.get("/api/v1/settings").json()["revision"]
         assert client.put("/api/v1/streamers/order-mode", json={"mode": "custom", "revision": mode_rev, "config_revision": config_rev}, headers=headers).status_code == 200
+        # 一覧の行は配信者詳細へのリンク。履歴は行のメニュー、最終配信・最終録画は詳細だけに出す。
+        listed = client.get("/streamers").text
+        assert f'class="rich-name row-link" href="/streamers/{s2_id}"' in listed
+        assert 'aria-label="ベータ の録画履歴"' in listed
+        assert "最終確認 / 録画" not in listed and "配信 記録なし" not in listed
+        detail = client.get(f"/streamers/{s1_id}")
+        assert detail.status_code == 200
+        for text in ("取得セッション", "合計録画時間", "平均録画時間", "合計サイズ", "保存コメント", "最終配信", "最終録画"):
+            assert text in detail.text
+        assert "account=tiktok/alpha_1" in detail.text
+        assert client.get(f"/partials/streamers/{s1_id}").status_code == 200
+        assert client.get("/streamers/999999").status_code == 404
+        assert client.get("/streamers/abc").status_code == 404
+
         assert client.delete(f"/api/v1/streamers/{s1_id}", headers=headers).status_code == 200
+        assert client.get(f"/streamers/{s1_id}").status_code == 404
+        assert "この配信者は一覧にありません" in client.get(f"/partials/streamers/{s1_id}").text
     finally:
         engine.dispose()
 
@@ -398,7 +425,7 @@ def test_system_monitor_quota_display(tmp_path):
         api = client.get("/api/v1/system")
         assert api.status_code == 200
         mon = api.json()["monitor"]
-        assert mon["tiktok"]["configured_rate"] == 5.0
+        assert mon["tiktok"]["configured_rate"] == 8.0
         assert mon["tiktok"]["min_gap_seconds"] == 3.0
         assert mon["tiktok"]["per_streamer_interval_seconds"] == 8
         assert mon["twitcasting"]["configured_rate"] == 45.0
@@ -410,12 +437,12 @@ def test_system_monitor_quota_display(tmp_path):
             assert r.status_code == 200
             assert '<span class="mon-service">TikTok</span>' in r.text
             assert '<span class="mon-service">ツイキャス</span>' in r.text
-            assert "持続 5 回/分 · バースト 3 秒 · 同一配信者 8 秒" in r.text
+            assert "持続 8 回/分 · バースト 3 秒 · 同一配信者 8 秒" in r.text
             assert "持続 45 回/分 · バースト 1 秒 · 同一配信者 3 秒" in r.text
             assert "TikTok（持続" not in r.text
             tiktok_at = r.text.index('<span class="mon-service">TikTok</span>')
             twitcasting_at = r.text.index('<span class="mon-service">ツイキャス</span>')
-            assert tiktok_at < r.text.index("持続 5 回/分 · バースト 3 秒 · 同一配信者 8 秒") < twitcasting_at
+            assert tiktok_at < r.text.index("持続 8 回/分 · バースト 3 秒 · 同一配信者 8 秒") < twitcasting_at
             held = 'aria-label="外部接続：保留中"'
             assert r.text.rfind(held, 0, tiktok_at) != -1
             assert tiktok_at < r.text.find(held, tiktok_at) < twitcasting_at
@@ -463,7 +490,7 @@ def test_system_monitor_quota_display(tmp_path):
         create_streamer(engine, platform="twitcasting", identifier="span_tc")
         assert 'href="/streamers"' not in client.get("/partials/dashboard/sessions").text
         opened = client.get("/partials/dashboard/side").text
-        assert "<summary>TikTok 12.1秒（1人）</summary>" in opened
+        assert "<summary>TikTok 8秒（1人）</summary>" in opened
         assert ">ツイキャス</span> <span>3秒（1人）</span>" in opened
     finally:
         engine.dispose()

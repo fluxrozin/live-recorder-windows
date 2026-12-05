@@ -547,6 +547,9 @@ def test_rv2_02_tiktok_quality_and_comment_client_contract(tmp_path):
     import asyncio
     from types import SimpleNamespace
 
+    from TikTokLive.client.errors import SignAPIError
+
+    from live_recorder_windows import health
     from live_recorder_windows.capture import Broadcast
     from live_recorder_windows.configuration import read_toml
     from live_recorder_windows.tiktok import TIKTOK_QUALITY, collect_tiktok_comments
@@ -600,13 +603,32 @@ def test_rv2_02_tiktok_quality_and_comment_client_contract(tmp_path):
 
     broadcast = Broadcast("tiktok", "streamer01", "stream-999", "live", room_id="room-1")
     budget = Budget(tmp_path / "tt_b.sqlite3", lock_path=tmp_path / "tt_b.lock")
+    engine = open_database(tmp_path / "signing-health.sqlite3", 5000)
+
+    class FailedSignClient(FakeClient):
+        async def start(self, **kwargs):
+            stop_ev.set()
+            raise SignAPIError(SignAPIError.ErrorReason.CONNECT_ERROR, "synthetic remote response")
+
+    collect_tiktok_comments(
+        broadcast, saved_comments.extend, time.monotonic() + 30, stop_ev,
+        budget=budget, expires=time.time() + 60, api_key="euler-secret-key", settings=settings,
+        expected_room_id="room-1", client_factory=FailedSignClient, engine=engine,
+    )
+    signing = next(row for row in health.snapshot(engine) if row["kind"] == "signing")
+    assert signing["streak"] == 1 and signing["last_reason"] == "signing_connect_error"
+    stop_ev.clear()
+
     stats = collect_tiktok_comments(
         broadcast, lambda batch: saved_comments.extend(batch),
         time.monotonic() + 30.0, stop_ev,
         budget=budget, expires=time.time() + 60.0,
         api_key="euler-secret-key", settings=settings,
-        expected_room_id="room-1", client_factory=FakeClient,
+        expected_room_id="room-1", client_factory=FakeClient, engine=engine,
     )
+    signing = next(row for row in health.snapshot(engine) if row["kind"] == "signing")
+    assert signing["streak"] == 0 and signing["last_success_at"]
+    engine.dispose()
     assert stats["state"] == "complete"
     assert captured_kwargs["unique_id"] == "streamer01"
     assert captured_kwargs["web_kwargs"]["signer_kwargs"]["sign_api_key"] == "euler-secret-key"
@@ -755,7 +777,24 @@ def test_history_badges_separate_saved_video_from_confirmed_gaps():
     both = render(gap_count=1, unverified_count=1)
     assert "一部のみ保存" in both and "欠損あり" in both
     tail = render(uncertain_gap_count=1)
-    assert "録画あり" in tail and "末尾などの区間未確認" in tail and "一部のみ保存" not in tail
+    # 未確認区間はバッジにせず、主バッジの説明と画面外の文言に添える。
+    assert "録画あり" in tail and "末尾など未確認の区間があります" in tail and "一部のみ保存" not in tail
+    assert tail.count('class="badge ') == 1
+    assert "中断" in render(ended_at=None)
+    assert "コメントのみ" in render(recording_state="invalid", comments=3)
+    assert "録画なし" in render(recording_state="invalid")
+
+    for name in ("srt", "sp", "ass"):
+        env.filters[name] = lambda value: str(value)
+    chips = env.get_template("_ui.html").module.sub_chips
+
+    def chip_text(srt, speech, ass):
+        return chips(SimpleNamespace(srt_states=srt, speech_states=speech, ass_states=ass))
+
+    assert "3種完了" in chip_text("valid", "completed", "completed")
+    assert "未生成" in chip_text(None, None, None) and chip_text(None, None, None).count('class="chip ') == 1
+    mixed = chip_text("valid", "failed", "partial")
+    assert "3種完了" not in mixed and mixed.count('class="chip ') == 3
 
     for name in ("fname", "rec", "hms", "size", "srt", "sp", "ass", "dt"):
         env.filters[name] = lambda value, *args, **_kwargs: "" if value is None else str(value)
@@ -1289,7 +1328,8 @@ def test_rv2_07_rv2_08_rv2_09_monitor_recorder_naming_and_recovery(tmp_path):
         pipe = SubtitlePipeline(engine, settings, None, Events())
         recovered = pipe.recover_pending()
         assert recovered >= 1
-        assert ("comment", "seg_srt_pend") in list(pipe._queue.queue)
+        assert ("comment", "seg_srt_pend") in pipe._queued
+        assert any(item[2:] == ("comment", "seg_srt_pend") for item in pipe._queue.queue)
 
         # 3) MonitorScheduler backoff, platform_ended_at via Active.broadcast_id, and orphan_candidate -> ended_unconfirmed.
         probe_results = [ProbeResult("ERROR", reason="net"), ProbeResult("OFFLINE"), ProbeResult("OFFLINE")]

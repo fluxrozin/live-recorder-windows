@@ -1,6 +1,6 @@
 {% import "_ui.html" as ui %}
 <section class="panel panel-flush" aria-labelledby="segments-title">
-  <div class="panel-head"><h2 id="segments-title">取得区間と3種字幕（{{ s.segments|length }}）</h2>
+  <div class="panel-head"><h2 id="segments-title">取得区間と4種字幕（{{ s.segments|length }}）</h2>
     {% for folder in s.segments|selectattr("folder_for_display", "defined")|map(attribute="folder_for_display")|unique %}
     <div class="storage-location"><span class="sub">保存先フォルダ</span>
       <span id="media-folder-{{ loop.index }}" class="break-anywhere">{{ folder }}</span>
@@ -11,8 +11,8 @@
     {% if s.platform == "twitcasting" %}<p class="sub">ツイキャスの投稿時刻は秒単位です。</p>{% endif %}</div>
   {% if s.segments %}
   <div class="table-wrap" data-preserve-scroll="segments" tabindex="0" role="region" aria-label="取得区間と字幕の表"><table class="table">
-    <caption class="sr-only">取得した区間の確定状態と3種字幕</caption>
-    <thead><tr><th scope="col">区間 / ファイル</th><th scope="col">状態</th><th scope="col" class="right">録画時間 / サイズ</th><th scope="col">コメントSRT</th><th scope="col">音声SRT</th><th scope="col">統合ASS</th><th scope="col" class="right">字幕操作</th></tr></thead>
+    <caption class="sr-only">取得した区間の確定状態と4種字幕</caption>
+    <thead><tr><th scope="col">区間 / ファイル</th><th scope="col">状態</th><th scope="col" class="right">録画時間 / サイズ</th><th scope="col">コメントSRT</th><th scope="col">音声SRT</th><th scope="col">統合ASS</th><th scope="col">拡張ASS</th><th scope="col" class="right">字幕操作</th></tr></thead>
     <tbody>
       {% for p in s.segments %}
       <tr>
@@ -21,10 +21,15 @@
           {% elif p.deletion_media == "verified" and s.archive.state == "incomplete" %}{{ ui.badge("warn", "管理媒体が残存") }}
           {% elif s.archive.state in ("running", "incomplete", "unknown", "deleted") %}{{ ui.badge("warn", "削除状態の確認待ち") }}
           {% elif p.state == "valid" %}{{ ui.badge("live", p.state|rec) }}{% elif p.state == "pending" %}{{ ui.badge("idle", "取得中") }}{% else %}{{ ui.badge("warn", p.state) }}{% endif %}{% if p.raw_retained and p.state == "valid" %} {{ ui.badge("warn", "仮ファイル残存") }}{% endif %}</td>
-        <td class="right num nowrap"><div>{{ p.duration_ms|hms(ms=True) }}</div><div class="sub">{{ p.size_bytes|size }}</div></td>
+        {% set wt = wall_timing(p) %}
+        <td class="right num nowrap"><div>{{ p.duration_ms|hms(ms=True) }}</div><div class="sub">{{ p.size_bytes|size }}</div>
+          {% if wt %}<div class="sub" title="取得プロセスが動いていた時刻の範囲（壁時計）">取得 {{ wt.started_at|dt("%H:%M:%S") }}–{{ wt.ended_at|dt("%H:%M:%S") }}</div>
+          {% if wt.notice %}<div class="sub sub-warn">再生時間が壁時計より{{ wt.gap_ms|elapsed }}短い</div>{% endif %}
+          {% if wt.shifts %}<div class="sub">途中欠落 {{ wt.shifts }} か所</div>{% endif %}{% endif %}</td>
         <td>{% if s.archive.state in ("running", "incomplete", "unknown", "deleted") %}確認保留{% else %}{{ p.srt_state|srt }}{% endif %}{% if p.srt_error %}<div class="sub">{{ p.srt_error }}</div>{% endif %}</td>
-        <td>{% if s.archive.state in ("running", "incomplete", "unknown", "deleted") %}確認保留{% else %}{{ p.speech_state|sp }}{% endif %}{% if p.speech_error %}<div class="sub">{{ p.speech_error }}</div>{% endif %}</td>
+        <td>{% if s.archive.state in ("running", "incomplete", "unknown", "deleted") %}確認保留{% else %}{{ p.speech_state|sp }}{% endif %}{% if p.speech_state == "running" and p.speech_updated_at %}<span class="sub">経過 <span data-elapsed-from="{{ p.speech_updated_at }}">—</span></span>{% endif %}{% if p.speech_duration_ms and p.speech_state in ("completed", "empty", "failed") %}<div class="sub nowrap" title="モデルの読み込みから認識・公開までの時間">処理 {{ p.speech_duration_ms|elapsed }}</div>{% if p.speech_model %}<div class="sub nowrap">{{ p.speech_model }}{% if p.speech_device %} / {{ "GPU" if p.speech_device == "cuda" else "CPU" }}{% endif %}</div>{% endif %}{% endif %}{% if p.speech_error %}<div class="sub">{{ p.speech_error }}</div>{% endif %}</td>
         <td>{% if s.archive.state in ("running", "incomplete", "unknown", "deleted") %}確認保留{% else %}{{ p.ass_state|ass }}{% endif %}{% if p.ass_omitted_comments %}<div class="sub">省略 {{ p.ass_omitted_comments }} 件</div>{% endif %}{% if p.ass_error %}<div class="sub">{{ p.ass_error }}</div>{% endif %}</td>
+        <td>{% if s.archive.state in ("running", "incomplete", "unknown", "deleted") %}確認保留{% else %}{{ (p.extended_ass_state or "none")|ext_ass }}{% endif %}{% if p.extended_ass_state == "running" and p.extended_ass_updated_at %}<span class="sub">経過 <span data-elapsed-from="{{ p.extended_ass_updated_at }}">—</span></span>{% endif %}{% if p.extended_ass_duration_ms and p.extended_ass_state in ("completed", "partial", "failed") %}<div class="sub nowrap" title="音声の抽出から話者推定・公開までの時間">処理 {{ p.extended_ass_duration_ms|elapsed }}</div>{% endif %}{% if p.extended_ass_path %}<div class="sub break-anywhere">{{ p.extended_ass_path|fname }}{% if p.extended_ass_needs_regen %} · 再生成必要{% endif %}</div>{% endif %}{% if p.extended_ass_error %}<div class="sub">{{ p.extended_ass_error }}</div>{% endif %}</td>
         <td class="right nowrap">
           {% if p.state == "valid" %}<a class="btn btn-sm" href="/subtitles/{{ p.id }}">字幕を見る</a>{% else %}—{% endif %}
         </td>
