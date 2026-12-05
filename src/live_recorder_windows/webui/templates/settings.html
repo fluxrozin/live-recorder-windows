@@ -87,7 +87,7 @@
       </div>
       {% endif %}
       {% if name == "認証情報" %}
-      <p class="sub panel-body">登録した値は画面・API・ログに表示されません。空欄では何も変更しません。登録・削除した内容は、再起動後に反映されます。</p>
+      <p class="sub panel-body">保存した値は表示しません。空欄では変更せず、反映は再起動後です。</p>
       {% for s in secrets %}
       <form class="setting-row" data-secret="{{ s.ref }}" novalidate>
         <div><div class="setting-name"><label for="s-{{ s.ref }}">{{ s.label }}</label></div>

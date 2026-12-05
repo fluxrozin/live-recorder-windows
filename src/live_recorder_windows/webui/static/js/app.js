@@ -543,9 +543,6 @@
       for (const el of $$(`[data-live-size="${id}"]`)) replaceText(el, row.size);
       for (const el of $$(`[data-live-comments="${id}"]`)) replaceText(el, row.comments);
     }
-    const kpi = content.kpi || {};
-    replaceText($('[data-live-kpi="size"]'), kpi.size);
-    replaceText($('[data-live-kpi="comments"]'), kpi.comments);
   }
   function setPeriodicRefresh(interval) {
     if (!Number.isInteger(interval) || interval < 100 || interval > 3600000 || periodicMs === interval) return;
@@ -587,11 +584,6 @@
     const pending = (el) => pendingState.has(el.closest("[data-region]")?.dataset.region);
     for (const el of $$("[data-elapsed-from]")) {
       if (!pending(el)) el.textContent = hms((now - Date.parse(el.dataset.elapsedFrom)) / 1000);
-    }
-    for (const el of $$("[data-elapsed-total]")) {
-      if (pending(el)) continue;
-      const starts = el.dataset.elapsedTotal.split(",").filter(Boolean);
-      el.textContent = hms(starts.reduce((sum, value) => sum + (now - Date.parse(value)) / 1000, 0));
     }
   }
   setInterval(tick, 1000);
@@ -1318,7 +1310,6 @@
       submit.disabled = true;
       field.readOnly = true;
       const accepted = () => {
-        $("#instant-dialog")?.close();
         field.value = "";
         rid = requestId();
         unknown = false;

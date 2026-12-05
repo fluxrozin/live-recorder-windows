@@ -748,7 +748,7 @@ def test_tiktok_instant_comment_collection_uses_session_broadcast(tmp_path):
 
 
 def test_history_badges_separate_saved_video_from_confirmed_gaps():
-    """確定欠損は「欠損あり」だけにし、無効・未確定ファイルだけを「一部のみ保存」にする。"""
+    """確定欠損は「欠損」だけにし、無効・未確定ファイルだけを「一部のみ」にする（再設計Bの rec_result）。"""
     from types import SimpleNamespace
 
     from jinja2 import Environment, FileSystemLoader, select_autoescape
@@ -759,7 +759,7 @@ def test_history_badges_separate_saved_video_from_confirmed_gaps():
     )
     env.filters["num"] = lambda value: "" if value is None else str(value)
     env.filters["cmt"] = lambda value: str(value)
-    badges = env.get_template("_ui.html").module.history_badges
+    badges = env.get_template("_ui.html").module.rec_result
 
     def render(**fields):
         base = {
@@ -770,31 +770,31 @@ def test_history_badges_separate_saved_video_from_confirmed_gaps():
         return badges(SimpleNamespace(**base))
 
     saved_with_gap = render(gap_count=1, comments=2)
-    assert "録画あり" in saved_with_gap and "欠損あり" in saved_with_gap
-    assert "一部のみ保存" not in saved_with_gap
+    assert "保存済み" in saved_with_gap and "欠損 1" in saved_with_gap
+    assert "一部のみ" not in saved_with_gap
     unverified = render(unverified_count=1)
-    assert "一部のみ保存" in unverified and "欠損あり" not in unverified
+    assert "一部のみ" in unverified and "欠損" not in unverified
     both = render(gap_count=1, unverified_count=1)
-    assert "一部のみ保存" in both and "欠損あり" in both
+    assert "一部のみ" in both and "欠損 1" in both
     tail = render(uncertain_gap_count=1)
-    # 未確認区間はバッジにせず、主バッジの説明と画面外の文言に添える。
-    assert "録画あり" in tail and "末尾など未確認の区間があります" in tail and "一部のみ保存" not in tail
-    assert tail.count('class="badge ') == 1
+    # 未確認区間はピルにせず、主状態の説明と画面外の文言に添える（正常は点＋語、例外だけピル）。
+    assert "保存済み" in tail and "末尾など未確認の区間があります" in tail and "一部のみ" not in tail
+    assert tail.count('class="pill ') == 0
     assert "中断" in render(ended_at=None)
     assert "コメントのみ" in render(recording_state="invalid", comments=3)
     assert "録画なし" in render(recording_state="invalid")
 
-    for name in ("srt", "sp", "ass"):
-        env.filters[name] = lambda value: str(value)
-    chips = env.get_template("_ui.html").module.sub_chips
+    # 字幕4種のマトリクス：区間ごとの状態は最も悪い状態と完了数で集約する。
+    from live_recorder_windows.web import subtitle_matrix
 
-    def chip_text(srt, speech, ass):
-        return chips(SimpleNamespace(srt_states=srt, speech_states=speech, ass_states=ass))
+    def cells(**lists):
+        return {c["name"]: c for c in subtitle_matrix({"srt_list": "", "speech_list": "", "ass_list": "", "ext_list": "", **lists})}
 
-    assert "3種完了" in chip_text("valid", "completed", "completed")
-    assert "未生成" in chip_text(None, None, None) and chip_text(None, None, None).count('class="chip ') == 1
-    mixed = chip_text("valid", "failed", "partial")
-    assert "3種完了" not in mixed and mixed.count('class="chip ') == 3
+    done = cells(srt_list="valid", speech_list="completed", ass_list="completed")
+    assert [done[k]["cls"] for k in ("コメントSRT", "音声SRT", "統合ASS")] == ["ok", "ok", "ok"]
+    mixed = cells(speech_list="completed,completed,failed", ass_list="completed,completed")
+    assert mixed["音声SRT"]["cls"] == "fail" and mixed["音声SRT"]["text"].endswith("2/3")
+    assert mixed["統合ASS"]["cls"] == "ok" and mixed["統合ASS"]["text"] == "完了 2/2"
 
     for name in ("fname", "rec", "hms", "size", "srt", "sp", "ass", "dt"):
         env.filters[name] = lambda value, *args, **_kwargs: "" if value is None else str(value)

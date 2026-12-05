@@ -45,7 +45,7 @@
   {% if q or author or author_mode or date_from or date_to or order != 'asc' %}<a class="btn btn-sm ghost" href="{{ tl }}{% if seg %}?seg={{ seg }}{% endif %}">条件を解除</a>{% endif %}
   <noscript><button type="submit" class="btn btn-sm">検索</button></noscript>
 </form>
-<p class="sub muted">媒体の0秒が確定するまでは、相対時刻と補正は出しません。{% if not parts %}この録画には動画が無いため、コメントだけを示します。{% endif %}</p>
+{% if not parts %}<p class="sub muted">この録画には動画が無いため、コメントだけを示します。</p>{% endif %}
 <div data-region="subtitle-session" data-src="{{ tlp }}?{{ qs({'seg': seg, 'q': q, 'author': author, 'author_mode': author_mode, 'date_from': date_from, 'date_to': date_to, 'order': order, 'page': page, 'page_size': size}) }}" data-on="comments sessions history *">{% include "_subtitle_session.html" %}</div>
 {% else %}
 {% include "_timeline_segment.html" %}

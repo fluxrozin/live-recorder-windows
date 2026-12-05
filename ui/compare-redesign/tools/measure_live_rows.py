@@ -1,7 +1,7 @@
-"""稼働中セッションの行を、実テンプレート（`_dash_sessions.html`）と実CSSで描いて幅ごとに測る（開発用）。
+"""録画中の行を、実テンプレート（`_dash_sessions.html`）と実CSSで描いて幅ごとに測る（開発用）。
 
-架空データでは録画処理を起動しないため稼働中の行が出ない。製品の Jinja 環境で架空の稼働中行を描き、
-実ダッシュボードの sessions 領域へ差し込んで、名前列の幅・数値列の段・横あふれを測る。
+架空データでは録画処理を起動しないため録画中の行が出ない。製品の Jinja 環境で架空の録画中行を描き、
+実ホームの sessions 領域へ差し込んで、行の高さ・配信列の幅・横あふれを測る（再設計Bの表 `.t`）。
 
     uv run --locked python ui/compare-redesign/tools/measure_live_rows.py <未作成または既存の専用ルート> [--shots <撮影先>]
 """
@@ -75,7 +75,7 @@ def main() -> None:
     while not server.started:
         time.sleep(0.05)
     html = service.web.env.get_template("_dash_sessions.html").render(
-        rows=fake_rows(), failures=[], system={"media_ready": True, "twitcasting": True, "models": []})
+        rows=fake_rows(), kpi={"recording": 3}, failures=[], system={"media_ready": True, "twitcasting": True, "models": []})
     try:
         with sync_playwright() as pw:
             b = pw.chromium.launch(channel="msedge")
@@ -89,16 +89,14 @@ def main() -> None:
                 page.set_viewport_size({"width": w, "height": 900})
                 page.wait_for_timeout(150)
                 m = page.evaluate("""() => {
-                  const rows = [...document.querySelectorAll('[data-region=sessions] .rich-row')];
-                  const r = rows[0], main = r.querySelector('.rich-main'), trio = r.querySelector('.trio');
-                  const list = r.parentElement.getBoundingClientRect().width;
-                  return {list: Math.round(list), name: Math.round(main.getBoundingClientRect().width),
-                          trioBelow: trio.getBoundingClientRect().top >= main.getBoundingClientRect().bottom - 1,
-                          trioLeft: Math.round(trio.getBoundingClientRect().left - main.getBoundingClientRect().left),
+                  const rows = [...document.querySelectorAll('[data-region=sessions] tr[data-session]')];
+                  const r = rows[0], name = r.querySelector('td');
+                  const list = r.closest('table').getBoundingClientRect().width;
+                  return {list: Math.round(list), name: Math.round(name.getBoundingClientRect().width),
+                          height: Math.round(r.getBoundingClientRect().height),
                           over: document.documentElement.scrollWidth - document.documentElement.clientWidth};
                 }""")
-                print(f"{w}px: 一覧 {m['list']}px 名前列 {m['name']}px 数値列{'2段目' if m['trioBelow'] else '同じ段'}"
-                      f"（名前からの左ずれ {m['trioLeft']}px） 横あふれ {m['over']}px")
+                print(f"{w}px: 表 {m['list']}px 配信列 {m['name']}px 行の高さ {m['height']}px 横あふれ {m['over']}px")
                 if a.shots and w in (1440, 1250, 1101, 1024, 390):
                     a.shots.mkdir(parents=True, exist_ok=True)
                     page.locator("[data-region=sessions]").screenshot(path=a.shots / f"live-rows-{w}.png")
