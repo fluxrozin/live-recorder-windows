@@ -1,8 +1,8 @@
 {% macro icon(name) %}<svg class="ni" aria-hidden="true"><use href="#i-{{ name }}"/></svg>{% endmacro %}
 
-{% macro badge(kind, label, pulse=False, name=None, title=None) %}
-{% if kind == "error" %}<span class="badge badge-error"{% if name %} aria-label="{{ name }}"{% endif %}{% if title %} title="{{ title }}"{% endif %}><i class="mark" aria-hidden="true">✕</i>{{ label }}</span>
-{% else %}<span class="badge badge-{{ kind }}{{ ' pulse' if pulse }}"{% if name %} aria-label="{{ name }}"{% endif %}{% if title %} title="{{ title }}"{% endif %}><i aria-hidden="true"></i>{{ label }}</span>{% endif %}
+{% macro badge(kind, label, pulse=False, name=None, title=None, mark=True) %}
+{% if kind == "error" %}<span class="badge badge-error"{% if name %} aria-label="{{ name }}"{% endif %}{% if title %} title="{{ title }}"{% endif %}>{% if mark %}<i class="mark" aria-hidden="true">✕</i>{% endif %}{{ label }}</span>
+{% else %}<span class="badge badge-{{ kind }}{{ ' pulse' if pulse }}"{% if name %} aria-label="{{ name }}"{% endif %}{% if title %} title="{{ title }}"{% endif %}>{% if mark %}<i aria-hidden="true"></i>{% endif %}{{ label }}</span>{% endif %}
 {% endmacro %}
 
 {% macro avatar(label, identity) %}{% set mark = avatar_mark(label, identity) %}<span class="avatar avatar-c{{ mark.color_index }}" aria-hidden="true">{{ mark.mark }}</span>{% endmacro %}

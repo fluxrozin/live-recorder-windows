@@ -18,9 +18,9 @@
         <tr>
           <td class="num nowrap">{{ e.timestamp|dt("%Y/%m/%d %H:%M:%S") }}</td>
           <td class="nowrap">
-            {% if e.level in ("ERROR", "CRITICAL") %}{{ ui.badge("error", e.level) }}
-            {% elif e.level == "WARNING" %}{{ ui.badge("warn", e.level) }}
-            {% else %}{{ ui.badge("idle", e.level) }}{% endif %}
+            {% if e.level in ("ERROR", "CRITICAL") %}{{ ui.badge("error", e.level, mark=False) }}
+            {% elif e.level == "WARNING" %}{{ ui.badge("warn", e.level, mark=False) }}
+            {% else %}{{ ui.badge("idle", e.level, mark=False) }}{% endif %}
           </td>
           <td>{{ e.source }}</td>
           <td>
