@@ -123,6 +123,18 @@ def keep_stable(cues: list[SpeechCue]) -> tuple[list[SpeechCue], dict[str, int]]
     return kept, counts
 
 
+def clamp_to_clip(start: float, end: float, clips: list[tuple[float, float]] | None) -> tuple[float, float] | None:
+    """開始が属する声の区間へ収める。区間ごとに認識しても、終わりの時刻が区間の後の無音へ出ることがある。
+
+    clips が None（区間に分けずに認識した）ときはそのまま返す。収めた結果が空になれば None。"""
+    if not clips:
+        return (start, end) if clips is None else None
+    index = max(0, bisect_right([clip[0] for clip in clips], start + _SEGMENT_EDGE) - 1)
+    clip_start, clip_end = clips[index]
+    clamped = (max(start, clip_start), min(end, clip_end))
+    return clamped if clamped[1] > clamped[0] else None
+
+
 def collect_speech_words(raw_words) -> tuple[SpeechWord, ...]:
     """faster-whisper の語時刻を、空の語と逆転を除いて取り出す。"""
     collected: list[SpeechWord] = []

@@ -356,7 +356,7 @@ def speech_timing_summary(payload: dict, *, extract_ms: int, child_ms: int) -> d
     inside = sum(timings.values())
     startup = sum(timings.get(key, 0) for key in ("worker_setup", "cuda_setup", "import", "model_load"))
     startup += max(0, child_ms - inside)
-    inference = timings.get("transcribe", 0) + timings.get("word_timestamps", 0)
+    inference = timings.get("vad", 0) + timings.get("transcribe", 0) + timings.get("word_timestamps", 0)
     audio_ms = payload.get("audio_ms") if isinstance(payload, dict) else None
     return {
         "extract_ms": extract_ms, "child_ms": child_ms, "startup_ms": startup, "inference_ms": inference,

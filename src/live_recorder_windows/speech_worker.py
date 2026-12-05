@@ -46,8 +46,13 @@ def _normalize_temperature(raw) -> float | tuple[float, ...]:
     return float(raw)
 
 
-def _transcribe_options(language: str, params: dict, *, word_timestamps: bool = False) -> dict:
-    """本文用と語時刻用で同じ認識条件を使う。語時刻は探索位置を進めるため別推論にする。"""
+def _transcribe_options(
+    language: str, params: dict, *, word_timestamps: bool = False, clips: list[tuple[float, float]] | None = None,
+) -> dict:
+    """本文用と語時刻用で同じ認識条件を使う。語時刻は探索位置を進めるため別推論にする。
+
+    clips（声のある区間）を渡すと、区間ごとに認識する。無音を除いてつないだ音声を認識すると、
+    除いた無音をまたぐ区切りが元の時刻へ戻ったときに無音の上へ伸びるため、VADは区間を求めるだけに使う。"""
     options = {
         "language": language,
         "beam_size": int(params.get("beam_size", 5)),
@@ -56,9 +61,26 @@ def _transcribe_options(language: str, params: dict, *, word_timestamps: bool = 
         "vad_filter": bool(params.get("vad_filter", True)),
         "vad_parameters": params.get("vad_parameters") or None,
     }
+    if clips is not None:
+        options["vad_filter"] = False
+        options["vad_parameters"] = None
+        options["clip_timestamps"] = [edge for clip in clips for edge in clip]
     if word_timestamps:
         options["word_timestamps"] = True
     return options
+
+
+def _speech_clips(audio, params: dict) -> list[tuple[float, float]] | None:
+    """基本VADで声のある区間（秒）を求める。VADを使わない設定、またはVADを読めないときは None（全体を認識）。"""
+    if not bool(params.get("vad_filter", True)):
+        return None
+    try:
+        from faster_whisper.vad import VadOptions, get_speech_timestamps
+    except Exception as exc:
+        sys.stderr.write(f"speech clips unavailable: {exc}\n")
+        return None
+    chunks = get_speech_timestamps(audio, VadOptions(**(params.get("vad_parameters") or {})))
+    return [(chunk["start"] / 16000, chunk["end"] / 16000) for chunk in chunks]
 
 
 def _load_wav_float32(path: str | Path):
@@ -124,22 +146,33 @@ def main() -> int:
             ).encode("utf-8"))
             sys.stdout.buffer.flush()
             return 0
-        from live_recorder_windows.speech_quality import SpeechCue, collect_speech_words, keep_stable, refine_cue_times
+        from live_recorder_windows.speech_quality import (
+            SpeechCue,
+            SpeechWord,
+            clamp_to_clip,
+            collect_speech_words,
+            keep_stable,
+            refine_cue_times,
+        )
 
-        options = _transcribe_options(language, params)
-        segments_iter, _info = model.transcribe(audio, **options)
+        clips = _speech_clips(audio, params)
+        lap("vad")
         raw: list[SpeechCue] = []
         text_count = 0
+        # 声のある区間が無ければ認識しない（全体を渡すと無音から幻覚が出やすい）。
+        segments_iter = model.transcribe(audio, **_transcribe_options(language, params, clips=clips))[0] if clips != [] else ()
         for seg in segments_iter:
             text = (seg.text or "").strip()
             if not text:
                 continue
             text_count += 1
             try:
-                start = float(seg.start)
-                end = float(seg.end)
+                bounds = clamp_to_clip(float(seg.start), float(seg.end), clips)
             except (TypeError, ValueError):
                 continue
+            if bounds is None:
+                continue
+            start, end = bounds
             raw.append(SpeechCue(
                 start=start,
                 end=end,
@@ -156,11 +189,14 @@ def main() -> int:
         if kept:
             try:
                 timed_iter, _timed_info = model.transcribe(
-                    audio, **_transcribe_options(language, params, word_timestamps=True),
+                    audio, **_transcribe_options(language, params, word_timestamps=True, clips=clips),
                 )
                 collected = []
                 for seg in timed_iter:
-                    collected.extend(collect_speech_words(getattr(seg, "words", None)))
+                    for word in collect_speech_words(getattr(seg, "words", None)):
+                        bounds = clamp_to_clip(word.start, word.end, clips)
+                        if bounds is not None:
+                            collected.append(SpeechWord(word.raw, *bounds))
                 words = tuple(collected)
                 if not words:
                     word_timestamps = "unavailable"
@@ -175,6 +211,8 @@ def main() -> int:
             "filtered_count": filtered_count, "filter_counts": filter_counts,
             "audio": "ok", "word_timestamps": word_timestamps, "timings_ms": timings,
             "audio_ms": round(audio.size / 16),
+            # 区間ごとに認識したか（"clips"）、全体を認識したか（"whole"）と区間の数。診断用。
+            "recognition": "whole" if clips is None else "clips", "clip_count": None if clips is None else len(clips),
         }
         sys.stdout.buffer.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
         sys.stdout.buffer.flush()

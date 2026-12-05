@@ -82,7 +82,7 @@ speech_device = "cuda"
 temperature = [0.0, 0.2, 0.4, 0.6]
 # 直前区間の本文を次区間の条件にするか（true/false）。falseは繰返し誤認識を抑える。再起動。
 condition_on_previous_text = false
-# Silero VADで無音区間を除外するか（true/false）。パラメータは [subtitles.speech.vad]。再起動。
+# Silero VADで声のある区間を求め、区間ごとに認識するか（true/false）。パラメータは [subtitles.speech.vad]。再起動。
 vad_filter = true
 
 [web]

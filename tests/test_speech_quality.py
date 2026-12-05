@@ -547,3 +547,80 @@ def test_wide_alignment_boundaries_and_conflicts(cues, words, expected):
     refined = refine_cue_times([_cue(*cue) for cue in cues], _words(*words))
     actual = [c["timing_source"] if c["timing_source"] != "segment" else c["quality_flags"][0] for c in refined]
     assert actual == expected
+
+
+def test_clips_keep_cues_and_words_inside_the_spoken_region():
+    """声のある区間ごとに認識し、区間の後の無音へ出た終わりを区間へ収める（実配信で43〜70秒に伸びたcueの再発防止）。"""
+    from live_recorder_windows.speech_quality import clamp_to_clip
+    from live_recorder_windows.speech_worker import _transcribe_options
+
+    clips = [(0.02, 43.38), (59.98, 60.82), (68.82, 71.6)]
+    assert clamp_to_clip(59.98, 62.44, clips) == (59.98, 60.82)
+    assert clamp_to_clip(40.9, 44.86, clips) == (40.9, 43.38)
+    assert clamp_to_clip(59.96, 60.3, clips) == (59.98, 60.3)  # 丸めで区間の手前に出た開始
+    assert clamp_to_clip(61.0, 62.0, clips) is None  # 区間の後の無音だけのもの
+    assert clamp_to_clip(1.0, 2.0, None) == (1.0, 2.0)  # VADなしは全体を認識し、そのまま
+    assert clamp_to_clip(1.0, 2.0, []) is None
+
+    options = _transcribe_options("ja", {"vad_filter": True, "vad_parameters": {"threshold": 0.5}}, clips=clips)
+    assert options["clip_timestamps"] == [0.02, 43.38, 59.98, 60.82, 68.82, 71.6]
+    assert options["vad_filter"] is False and options["vad_parameters"] is None
+    assert "clip_timestamps" not in _transcribe_options("ja", {"vad_filter": False})
+
+
+def test_speech_worker_recognizes_each_spoken_region(tmp_path, monkeypatch):
+    import io
+    import json
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    import live_recorder_windows.speech_worker as worker
+
+    wav = tmp_path / "speech.wav"
+    with wave.open(str(wav), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(16000)
+        handle.writeframes(b"\x01\x00" * 16000 * 80)
+    calls = []
+
+    class _Seg:
+        def __init__(self, text, start, end, words=None):
+            self.text, self.start, self.end, self.words = text, start, end, words
+            self.compression_ratio, self.avg_logprob, self.no_speech_prob = 1.0, -0.2, 0.0
+
+    class _Model:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def transcribe(self, _audio, **options):
+            calls.append(options)
+            word = SimpleNamespace
+            if options.get("word_timestamps"):
+                return iter([_Seg("了解", 68.8, 73.0, [word(word="了解", start=68.9, end=69.6)])]), None
+            return iter([_Seg("了解", 68.8, 73.06)]), None
+
+    vad = ModuleType("faster_whisper.vad")
+    vad.VadOptions = lambda **kwargs: kwargs
+    vad.get_speech_timestamps = lambda _audio, _options: [{"start": 68.82 * 16000, "end": 71.6 * 16000}]
+    stdout = io.BytesIO()
+    monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=_Model))
+    monkeypatch.setitem(sys.modules, "faster_whisper.vad", vad)
+    monkeypatch.setattr(sys, "stdout", SimpleNamespace(buffer=stdout))
+    params = json.dumps({"vad_filter": True, "vad_parameters": {"threshold": 0.5}})
+    monkeypatch.setattr(sys, "argv", ["speech_worker", str(wav), str(tmp_path), "ja", "cpu", "int8", params])
+    assert worker.main() == 0
+    payload = json.loads(stdout.getvalue().decode("utf-8"))
+    assert payload["recognition"] == "clips" and payload["clip_count"] == 1
+    assert all(call["clip_timestamps"] == [68.82, 71.6] and call["vad_filter"] is False for call in calls)
+    [cue] = payload["cues"]
+    assert (cue["start_ms"], cue["end_ms"], cue["timing_source"]) == (68900, 69600, "word_alignment")
+
+    # 声のある区間が無ければ認識しない。
+    calls.clear()
+    stdout.seek(0)
+    stdout.truncate(0)
+    vad.get_speech_timestamps = lambda _audio, _options: []
+    assert worker.main() == 0
+    payload = json.loads(stdout.getvalue().decode("utf-8"))
+    assert calls == [] and payload["cues"] == [] and payload["clip_count"] == 0
