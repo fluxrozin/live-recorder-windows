@@ -991,6 +991,11 @@ def finalize_segment_media(
             connection.execute(segments.update().where(segments.c.id == seg_id).values(candidate_path=str(candidate)))
         try:
             with reserve_media_output(candidate) as candidate_identity:
+                # 強制終了後の再起動で、この世代の変換途中ファイルだけを照合・削除できるよう記録する。
+                with engine.begin() as connection:
+                    connection.execute(segments.update().where(segments.c.id == seg_id).values(
+                        volume_id=str(candidate_identity[0]), file_id=str(candidate_identity[1]),
+                    ))
                 duration_ms = tools.remux(
                     raw, candidate, budget, policy["log_level"], trim=trim, reserved_output=True,
                 )
@@ -1025,7 +1030,9 @@ def finalize_segment_media(
             if interrupted:
                 if candidate_removed:
                     with engine.begin() as connection:
-                        connection.execute(segments.update().where(segments.c.id == seg_id).values(candidate_path=None))
+                        connection.execute(segments.update().where(segments.c.id == seg_id).values(
+                            candidate_path=None, volume_id=None, file_id=None,
+                        ))
                 raise
             if trim > 0:
                 raise ValueError("確認済みプリロールを除去できなかったため正式公開しません") from exc
@@ -1174,7 +1181,7 @@ def recover_recording_parts(engine, ended_at: str, settings: dict | None = None)
                 continue
             raw_id = int(row.raw_volume_id), int(row.raw_file_id)
             with session_work_lock(row.session_id):
-                if row.candidate_path:
+                if row.candidate_path and not _discard_interrupted_candidate(engine, row, raw):
                     continue
                 finalized = False
                 if tools is not None:
@@ -1186,6 +1193,32 @@ def recover_recording_parts(engine, ended_at: str, settings: dict | None = None)
                     _hold_or_discard_raw(engine, row.id, raw, raw_id, ended_at)
         except (OSError, ValueError, subprocess.SubprocessError):
             logger.warning("raw recording held for segment %s", row.id)
+
+
+def _discard_interrupted_candidate(engine, row, raw: Path) -> bool:
+    """変換中の強制終了で残った同一世代の変換途中ファイルだけを削除し、再確定できる状態へ戻す。"""
+    candidate = checked_local_path(Path(row.candidate_path))
+    if candidate != raw.parent / f".{row.id}.remux.part" or not volume_mounted(candidate):
+        return False
+    try:
+        candidate.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if not row.volume_id or not row.file_id:
+            return False
+        expected = int(row.volume_id), int(row.file_id)
+        if file_identity(candidate) != expected:
+            return False
+        try:
+            remove_owned(candidate, expected)
+        except FileNotFoundError:
+            pass
+    with engine.begin() as connection:
+        cleared = connection.execute(segments.update().where(
+            segments.c.id == row.id, segments.c.state == "pending", segments.c.candidate_path == row.candidate_path,
+        ).values(candidate_path=None, volume_id=None, file_id=None))
+    return cleared.rowcount == 1
 
 
 def _finalize_verified_raw(engine, settings, tools, row, raw: Path, raw_id: tuple[int, int], ended_at: str) -> bool:

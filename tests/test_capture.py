@@ -224,6 +224,57 @@ def test_stop_saves_video(tmp_path, monkeypatch, platform, mode, reason, shutdow
         engine.dispose()
 
 
+@pytest.mark.parametrize("leftover", ["owned", "absent", "foreign"])
+def test_recover_raw_after_crash_during_remux(tmp_path, leftover):
+    """変換中の強制終了で残った同一世代の変換途中ファイルだけを削除して再確定する。"""
+    tools = MediaTools.resolve()
+    _, settings = read_toml(Path("config.toml"))
+    raw = tmp_path / ".seg.recording.part"
+    candidate = tmp_path / ".seg.remux.part"
+    subprocess.run([
+        str(tools.ffmpeg), "-v", "error", "-f", "lavfi", "-i", "color=s=160x90:r=25", "-t", "2",
+        "-c:v", "libx264", "-f", "mpegts", str(raw),
+    ], check=True, timeout=15)
+    raw_id = file_identity(raw)
+    ids = {}
+    if leftover != "absent":
+        candidate.write_bytes(b"partial remux output")
+        if leftover == "owned":
+            volume, file_id = file_identity(candidate)
+            ids = {"volume_id": str(volume), "file_id": str(file_id)}
+        else:
+            ids = {"volume_id": "1", "file_id": "1"}
+    engine = open_database(tmp_path / "media.sqlite3", 5000)
+    try:
+        now = datetime.now(UTC).isoformat()
+        with engine.begin() as conn:
+            bid = conn.execute(broadcasts.insert().values(
+                platform="tiktok", external_id="x", account="loop_user",
+            )).inserted_primary_key[0]
+            conn.execute(sessions.insert().values(
+                id="s", broadcast_id=bid, started_at=now, recording_state="recording", comment_state="complete",
+                naming_directory=str(tmp_path), naming_stem="clip",
+            ))
+            conn.execute(segments.insert().values(
+                id="seg", session_id="s", state="pending", temporary_path=str(raw), candidate_path=str(candidate),
+                raw_volume_id=str(raw_id[0]), raw_file_id=str(raw_id[1]), segment_no=1, wall_started_at=now,
+                **ids,
+            ))
+        recover_recording_parts(engine, now, settings)
+        with engine.connect() as conn:
+            part = conn.execute(segments.select()).one()
+        if leftover == "foreign":
+            assert part.state == "pending" and part.candidate_path == str(candidate)
+            assert candidate.read_bytes() == b"partial remux output" and raw.exists()
+        else:
+            assert part.state == "valid" and Path(part.path).suffix == ".mp4"
+            assert tools.probe(Path(part.path), 5)[2] == 2000
+            assert file_identity(Path(part.path)) == (int(part.volume_id), int(part.file_id))
+            assert not raw.exists() and not candidate.exists()
+    finally:
+        engine.dispose()
+
+
 def test_shutdown_deadline_interrupts_running_media_child(monkeypatch):
     stop = threading.Event()
     popen = subprocess.Popen
