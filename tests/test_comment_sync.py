@@ -326,7 +326,7 @@ def test_cross_search_attributes_speech_to_the_registered_streamer(tmp_path):
         assert speech_hit.status_code == 200
         assert "おはよう発話" in speech_hit.text and "配信者A" in speech_hit.text and "@streamer-a" in speech_hit.text
         assert f'href="/recordings/{session_id}/timeline?seg={segment_id}&amp;kind=speech' in speech_hit.text
-        assert '<div class="sub">音声</div>' in speech_hit.text
+        assert '<span class="kind kind-speech">発話</span>' in speech_hit.text
         assert "こんにちはテスト" not in speech_hit.text
         partial = client.get("/partials/search?q=おはよう")
         assert partial.status_code == 200 and "おはよう発話" in partial.text and "配信者A" in partial.text
@@ -337,7 +337,7 @@ def test_cross_search_attributes_speech_to_the_registered_streamer(tmp_path):
         by_commenter = client.get("/search?author=花子").text
         assert "こんにちはテスト" in by_commenter
         assert "おはよう発話" not in by_commenter
-        assert '<div class="sub">音声</div>' not in by_commenter
+        assert '<span class="kind kind-speech">発話</span>' not in by_commenter
         assert "こんにちはテスト" in client.get("/search?q=テスト").text
         assert "おはよう発話" not in client.get("/search?q=テスト").text
         mixed = client.get("/search").text
@@ -349,10 +349,10 @@ def test_cross_search_attributes_speech_to_the_registered_streamer(tmp_path):
         # UI§8.1.1：見出しは「表示名 @ID」
         assert '<h1>配信者A' in viewer.text and '@streamer-a' in viewer.text
         comments_only = client.get("/search?kind=comment").text
-        assert "こんにちはテスト" in comments_only and "おはよう発話" not in comments_only and '<div class="sub">音声</div>' not in comments_only
+        assert "こんにちはテスト" in comments_only and "おはよう発話" not in comments_only and '<span class="kind kind-speech">発話</span>' not in comments_only
         speech_only = client.get("/search?kind=speech").text
         assert "おはよう発話" in speech_only and "ゲストの声" in speech_only and "こんにちはテスト" not in speech_only
-        assert 'value="speech" selected' in speech_only and "kind=speech" in speech_only
+        assert 'aria-current="page">発話</a>' in speech_only and "kind=speech" in speech_only
         speech_partial = client.get("/partials/search?kind=speech").text
         assert "おはよう発話" in speech_partial and "こんにちはテスト" not in speech_partial
         assert client.get("/search?kind=other").status_code == 422

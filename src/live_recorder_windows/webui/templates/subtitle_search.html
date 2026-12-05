@@ -1,38 +1,54 @@
 {% extends "base.html" %}
 {% import "_ui.html" as ui %}
 {% block content %}
-<div class="page-head">
-  <h1>検索</h1>
-</div>
-<form class="filters" method="get" action="/search" aria-label="横断検索">
-  <input type="hidden" name="page_size" value="{{ size }}">
-  <div class="field"><label for="ca-kind">種別</label>
-    <select class="select" id="ca-kind" name="kind"><option value="all"{{ ' selected' if kind == 'all' }}>すべて</option><option value="comment"{{ ' selected' if kind == 'comment' }}>コメント</option><option value="speech"{{ ' selected' if kind == 'speech' }}>音声字幕</option></select></div>
-  <div class="field"><label for="ca-q">本文</label><input class="input" id="ca-q" name="q" type="search" value="{{ q }}" placeholder="キーワード"></div>
-  <div class="field"><label for="ca-a">投稿者</label><input class="input" id="ca-a" name="author" type="search" value="{{ author }}" aria-describedby="ca-am-note"></div>
-  <div class="field"><label for="ca-am">投稿者の照合</label>
-    <select class="select" id="ca-am" name="author_mode">{% for value, label in author_modes.items() %}<option value="{{ value }}"{{ ' selected' if author_mode == value }}>{{ label }}</option>{% endfor %}</select>
-    <span class="sub" id="ca-am-note">音声字幕は配信者の表示名・IDで絞ります</span></div>
-  <div class="field"><label for="ca-p">サービス</label>
-    <select class="select" id="ca-p" name="platform"><option value="">すべて</option><option value="tiktok"{{ ' selected' if platform == 'tiktok' }}>TikTok</option><option value="twitcasting"{{ ' selected' if platform == 'twitcasting' }}>ツイキャス</option>{% if dedicated %}<option value="fixture"{{ ' selected' if platform == 'fixture' }}>ローカル試験入力</option>{% endif %}</select></div>
-  <div class="field"><label for="ca-acc">配信者</label>{{ ui.broadcaster("ca-acc", account, broadcasters) }}</div>
-  <div class="field"><label for="ca-session">セッションID</label><input class="input" id="ca-session" name="session_id" type="search" value="{{ session_id }}"></div>
-  <div class="field"><label for="ca-from">開始日</label>
-    <div class="dt-field" data-dt-field="date">
-      <input class="input" id="ca-from" name="date_from" type="text" autocomplete="off" spellcheck="false" placeholder="YYYY/MM/DD" value="{{ date_from.replace('-', '/') }}">
-      <button type="button" class="btn dt-open" aria-haspopup="dialog" aria-controls="ca-from-pop" aria-label="開始日のカレンダー">{{ ui.icon("calendar") }}</button>
-      <div id="ca-from-pop" class="dt-pop" hidden role="dialog" aria-label="開始日"></div>
-    </div></div>
-  <div class="field"><label for="ca-to">終了日</label>
-    <div class="dt-field" data-dt-field="date">
-      <input class="input" id="ca-to" name="date_to" type="text" autocomplete="off" spellcheck="false" placeholder="YYYY/MM/DD" value="{{ date_to.replace('-', '/') }}">
-      <button type="button" class="btn dt-open" aria-haspopup="dialog" aria-controls="ca-to-pop" aria-label="終了日のカレンダー">{{ ui.icon("calendar") }}</button>
-      <div id="ca-to-pop" class="dt-pop" hidden role="dialog" aria-label="終了日"></div>
-    </div></div>
-  <div class="field"><label for="ca-ord">時刻順</label>
-    <select class="select" id="ca-ord" name="order"><option value="desc"{{ ' selected' if order == 'desc' }}>新しい順</option><option value="asc"{{ ' selected' if order == 'asc' }}>古い順</option></select></div>
-  <button type="submit" class="btn">検索</button>
-  {% if q or author or author_mode or platform or account or session_id or date_from or date_to or order != "desc" or kind != "all" %}<a class="btn" href="/search">解除</a>{% endif %}
+{% set base_q = {'q': q, 'author': author, 'author_mode': author_mode, 'platform': platform, 'account': account, 'session_id': session_id, 'date_from': date_from, 'date_to': date_to, 'order': order} %}
+{% set extra = (1 if author_mode else 0) + (1 if platform else 0) + (1 if session_id else 0) + (1 if date_from or date_to else 0) + (1 if order != "desc" else 0) %}
+{# 検索：本文の検索欄を見出しの横に置き、種別の切替・投稿者・配信者・絞り込みを1行にまとめる。変えた時点で反映する。 #}
+<form class="filters search-form" method="get" action="/search" aria-label="横断検索" data-live-filter>
+  <div class="head">
+    <h1>検索</h1>
+    <div class="search head-search">{{ ui.icon("search") }}<input class="input" id="ca-q" name="q" type="search" value="{{ q }}" placeholder="コメントと発話の本文を検索" aria-label="本文で検索"></div>
+  </div>
+  <div class="toolbar">
+    <nav class="seg" aria-label="種別">
+      {% for key, label in [("all", "すべて"), ("comment", "コメント"), ("speech", "発話")] %}
+      <a href="/search?{{ qs(base_q, kind=key if key != 'all' else '') }}"{% if kind == key %} aria-current="page"{% endif %}>{{ label }}</a>
+      {% endfor %}
+    </nav>
+    {% if kind != "all" %}<input type="hidden" name="kind" value="{{ kind }}">{% endif %}
+    <div class="search toolbar-search">{{ ui.icon("users") }}<input class="input" id="ca-a" name="author" type="search" value="{{ author }}" placeholder="投稿者" aria-label="投稿者" aria-describedby="ca-am-note"></div>
+    {{ ui.broadcaster("ca-acc", account, broadcasters, all_label="すべての配信者", cls="select select-sm", aria="配信者") }}
+    <details class="pop filter-pop" data-view-id="search-filter-more">
+      <summary class="filter-btn{{ ' on' if extra }}">絞り込み{% if extra %} <span class="n">{{ extra }}</span>{% endif %}</summary>
+      <div class="pop-body filter-body">
+        <div class="field"><label for="ca-am">投稿者の照合</label>
+          <select class="select" id="ca-am" name="author_mode">{% for value, label in author_modes.items() %}<option value="{{ value }}"{{ ' selected' if author_mode == value }}>{{ label }}</option>{% endfor %}</select>
+          <span class="sub" id="ca-am-note">発話は配信者の表示名・IDで絞ります</span></div>
+        <div class="field"><label for="ca-p">サービス</label>
+          <select class="select" id="ca-p" name="platform"><option value="">すべて</option><option value="tiktok"{{ ' selected' if platform == 'tiktok' }}>TikTok</option><option value="twitcasting"{{ ' selected' if platform == 'twitcasting' }}>ツイキャス</option>{% if dedicated %}<option value="fixture"{{ ' selected' if platform == 'fixture' }}>ローカル試験入力</option>{% endif %}</select></div>
+        <div class="field"><label for="ca-session">セッションID</label><input class="input" id="ca-session" name="session_id" type="search" value="{{ session_id }}"></div>
+        <div class="field"><label for="ca-from">開始日</label>
+          <div class="dt-field" data-dt-field="date">
+            <input class="input" id="ca-from" name="date_from" type="text" autocomplete="off" spellcheck="false" placeholder="YYYY/MM/DD" value="{{ date_from.replace('-', '/') }}">
+            <button type="button" class="btn dt-open" aria-haspopup="dialog" aria-controls="ca-from-pop" aria-label="開始日のカレンダー">{{ ui.icon("calendar") }}</button>
+            <div id="ca-from-pop" class="dt-pop" hidden role="dialog" aria-label="開始日"></div>
+          </div></div>
+        <div class="field"><label for="ca-to">終了日</label>
+          <div class="dt-field" data-dt-field="date">
+            <input class="input" id="ca-to" name="date_to" type="text" autocomplete="off" spellcheck="false" placeholder="YYYY/MM/DD" value="{{ date_to.replace('-', '/') }}">
+            <button type="button" class="btn dt-open" aria-haspopup="dialog" aria-controls="ca-to-pop" aria-label="終了日のカレンダー">{{ ui.icon("calendar") }}</button>
+            <div id="ca-to-pop" class="dt-pop" hidden role="dialog" aria-label="終了日"></div>
+          </div></div>
+        <div class="field"><label for="ca-ord">時刻順</label>
+          <select class="select" id="ca-ord" name="order"><option value="desc"{{ ' selected' if order == 'desc' }}>新しい順</option><option value="asc"{{ ' selected' if order == 'asc' }}>古い順</option></select></div>
+        <div class="pop-foot"><button type="submit" class="btn btn-sm btn-primary">適用</button></div>
+      </div>
+    </details>
+    <input type="hidden" name="page_size" value="{{ size }}">
+    <span class="spacer"></span>
+    {% if q or author or author_mode or platform or account or session_id or date_from or date_to or order != "desc" or kind != "all" %}<a class="btn btn-sm ghost" href="/search">条件を解除</a>{% endif %}
+    <noscript><button type="submit" class="btn btn-sm">検索</button></noscript>
+  </div>
 </form>
-<div data-region="subtitle-search" data-src="/partials/search?{{ qs({'q': q, 'author': author, 'author_mode': author_mode, 'kind': kind, 'platform': platform, 'account': account, 'session_id': session_id, 'date_from': date_from, 'date_to': date_to, 'order': order, 'page': page, 'page_size': size}) }}" data-on="comments sessions history *">{% include "_subtitle_search.html" %}</div>
+<div data-region="subtitle-search" data-src="/partials/search?{{ qs(base_q, kind=kind, page=page, page_size=size) }}" data-on="comments sessions history *">{% include "_subtitle_search.html" %}</div>
 {% endblock %}

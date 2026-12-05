@@ -887,6 +887,13 @@ dl.kv2 dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 
 /* 配信者（UI再設計B）：全幅の一覧＋右の詳細パネル */
 .head-meta { font-size: var(--lr-fs-aux); }
+.search-form { display: flex; flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 12px; }
+.head-search { flex: 1 1 320px; max-width: 520px; }
+.head-search .input { width: 100%; }
+.search-form .toolbar .select-sm { max-width: 200px; }
+.search-form .toolbar .toolbar-search { width: 200px; }
+.search-table td:nth-child(2) { width: 1%; }
+.search-table .comment-body { min-width: 280px; }
 .toolbar-search { width: 280px; }
 .select-sm { min-height: var(--lr-control-h-sm); padding-top: 0; padding-bottom: 0; width: auto; }
 .reorder-bar { display: flex; align-items: center; gap: 8px; padding: 8px 16px; border-bottom: 1px solid var(--lr-border); }
