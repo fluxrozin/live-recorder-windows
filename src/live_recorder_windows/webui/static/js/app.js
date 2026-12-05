@@ -1247,7 +1247,7 @@
     }
   }
   function setPreviewOffsetField(id, offset, saved, useShifts = null, savedShifts = null) {
-    const form = document.querySelector("form[aria-label='字幕ビューワーの絞り込み']");
+    const form = document.querySelector("form.viewer-filter");
     if (!form) return;
     let hidden = form.querySelector("input[name='sync_offset_ms']");
     if (String(offset) === String(saved)) {
@@ -2670,8 +2670,10 @@
 
     function deletedArchive() {
       dialog.close();
-      const history = $('a[href^="/recordings"]', $(".page-head"));
-      window.location.assign(history?.href || "/recordings");
+      // 一覧から開いたときは見出しの「一覧へ戻る」（絞り込み付き）へ、無ければ録画一覧へ戻る。
+      const head = $(".rec-head");
+      const back = head ? $('a[href^="/recordings"]', head) : null;
+      window.location.assign(back?.href || "/recordings");
     }
 
     async function checkDeletionStatus() {

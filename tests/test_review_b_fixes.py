@@ -1,0 +1,158 @@
+"""再設計Bの独立横断レビュー（対象 75b223b）の指摘 RB-1〜RB-5 の回帰。"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import re
+import socket
+import threading
+import time
+from pathlib import Path
+
+import pytest
+import sqlalchemy as sa
+from fastapi.testclient import TestClient
+
+from live_recorder_windows.database import open_database, sessions
+from live_recorder_windows.runtime import Target, prepare_dedicated
+from live_recorder_windows.server import Service
+from live_recorder_windows.web import SPEECH_LABEL, SRT_LABEL, subtitle_cell
+
+REPO = Path(__file__).resolve().parents[1]
+_SPEC = importlib.util.spec_from_file_location("ui_fixture", REPO / "scripts" / "ui_fixture.py")
+ui_fixture = importlib.util.module_from_spec(_SPEC)
+assert _SPEC.loader is not None
+_SPEC.loader.exec_module(ui_fixture)
+
+
+def _service(tmp_path: Path, port: int):
+    root = tmp_path.resolve() / f"rb-{port}"
+    prepare_dedicated(REPO, root, port)
+    target = Target(root=root, config=root / ".local-checks/config.toml", control=root / ".local-checks/control", dedicated=True)
+    _, settings = target.load()
+    data, state, rec = target.directories(settings)
+    data.mkdir(parents=True, exist_ok=True)
+    state.mkdir(parents=True, exist_ok=True)
+    engine = open_database(data / "live-recorder.sqlite3", 5000)
+    ui_fixture.seed(engine, rec, "stress")
+    service = Service(target, settings, engine, True, rec, data_dir=data, state_dir=state, allow_external=False)
+    return service, engine
+
+
+def test_rb5_comment_srt_without_comments_counts_as_done():
+    """コメントSRTの「対象なし」は生成待ちではない。完了と混ざっても「一部未生成」と出さない。"""
+    assert subtitle_cell(["valid", "none"], SRT_LABEL) == {"cls": "ok", "text": "完了 2/2"}
+    assert subtitle_cell(["none", "none"], SRT_LABEL)["text"] == SRT_LABEL["none"]
+    # 音声SRTの none は従来どおり未生成として数える。
+    assert subtitle_cell(["valid", "none"], SPEECH_LABEL) == {"cls": "none", "text": "一部未生成 1/2"}
+
+
+def test_rb3_rb4_shell_capacity_is_reused_and_nav_count_matches_list(tmp_path, monkeypatch):
+    port = 18141
+    service, engine = _service(tmp_path, port)
+    try:
+        client = TestClient(service.app, base_url=f"http://127.0.0.1:{port}")
+        web = service.web
+        calls = []
+        original = web.capacity
+        monkeypatch.setattr(web, "capacity", lambda: calls.append(1) or original())
+        # RB-3：サイドバーのメーターは画面の描画・部分更新ごとに容量を集計し直さない。
+        for path in ("/", "/streamers", "/partials/shell/side", "/partials/shell/side", "/recordings"):
+            assert client.get(path).status_code == 200
+        assert len(calls) == 1
+        # 保存先の条件（最低空き容量）が変われば読み直す。
+        service.settings["storage"]["min_free_gib"] += 1
+        assert client.get("/partials/shell/side").status_code == 200
+        assert len(calls) == 2
+
+        # RB-4：録画中のセッションは録画一覧に載らないため、ナビの件数にも数えない。
+        with engine.begin() as connection:
+            connection.execute(sessions.update().where(sessions.c.id == ui_fixture.STRESS_SESSION).values(
+                ended_at=None, recording_state="active",
+            ))
+        listed = int(re.search(r'<span class="muted head-meta">([\d,]+)件</span>', client.get("/recordings").text).group(1).replace(",", ""))
+        side = client.get("/partials/shell/side").text
+        assert int(re.search(r'data-nav-film="(\d+)"', side).group(1)) == listed
+        with engine.connect() as connection:
+            assert connection.scalar(sa.select(sa.func.count()).select_from(sessions)) == listed + 1
+    finally:
+        engine.dispose()
+
+
+def _serve(service):
+    import uvicorn
+
+    config = uvicorn.Config(service.app, host="127.0.0.1", port=service.settings["server"]["web_port"], lifespan="off", access_log=False)
+    server = uvicorn.Server(config)
+    server.install_signal_handlers = lambda: None
+
+    def run() -> None:
+        async def serve() -> None:
+            service.events.loop = asyncio.get_running_loop()
+            await server.serve()
+
+        asyncio.run(serve())
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not server.started:
+        if time.monotonic() > deadline:
+            raise AssertionError("uvicorn server did not start")
+        time.sleep(0.05)
+    return server, thread
+
+
+def test_rb1_rb2_archive_delete_returns_to_list_and_preview_offset_survives_filters(tmp_path):
+    from playwright.sync_api import sync_playwright
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    service, engine = _service(tmp_path, port)
+    server, thread = _serve(service)
+    base = f"http://127.0.0.1:{port}"
+    sid = ui_fixture.DETAIL_SESSION
+    try:
+        with sync_playwright() as p:
+            browser = None
+            for launch_kwargs in ({"channel": "chrome", "args": ["--no-sandbox"]}, {"channel": "msedge", "args": ["--no-sandbox"]}, {}):
+                try:
+                    browser = p.chromium.launch(**launch_kwargs)
+                    break
+                except Exception:
+                    continue
+            if browser is None:
+                pytest.skip("No Playwright Chromium/Chrome/Edge browser available")
+            try:
+                page = browser.new_page()
+                errors: list[str] = []
+                page.on("pageerror", lambda exc: errors.append(str(exc)))
+
+                # RB-1：削除の成功応答のあと、一覧（開いたときの絞り込み付き）へ戻る。媒体は消さないよう応答だけ差し替える。
+                page.route(f"**/api/v1/sessions/{sid}", lambda route: route.fulfill(json={"deleted": True})
+                           if route.request.method == "DELETE" else route.continue_())
+                page.goto(f"{base}/recordings/{sid}?page=1&q=mizuki", wait_until="networkidle")
+                page.evaluate("() => document.querySelector('#archive-del-dialog').showModal()")
+                page.locator("#ad-submit").click()
+                page.wait_for_url(re.compile(r"/recordings\?.*q=mizuki"), timeout=5000)
+                assert errors == []
+
+                # RB-2：補正のプレビューは、絞り込みフォームの送信（検索の自動送信）でも保たれる。
+                page.goto(f"{base}/recordings/{sid}/timeline?seg={sid}", wait_until="networkidle")
+                page.locator('details[data-tool="sync"] > summary').click()
+                page.locator(f'[data-sync-offset="{sid}"]').fill("1200")
+                with page.expect_response(lambda r: "sync_offset_ms=1200" in r.url):
+                    page.locator(f'[data-preview-offset="{sid}"]').click()
+                assert page.locator("form.viewer-filter input[name='sync_offset_ms']").input_value() == "1200"
+                page.locator("#cue-q").fill("x")
+                page.wait_for_url(re.compile(r"sync_offset_ms=1200"), timeout=5000)
+                assert "未保存の補正" in page.locator("[data-region='subtitle-cues']").inner_text()
+                assert errors == []
+            finally:
+                browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        engine.dispose()

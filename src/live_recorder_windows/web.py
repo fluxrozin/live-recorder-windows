@@ -315,7 +315,9 @@ def subtitle_cell(states: list[str | None], labels: dict) -> dict:
         if total and states[0] == "none" and labels is SRT_LABEL:
             text = labels["none"]
         return {"cls": "none", "text": text}
-    done = sum(state in _SUB_DONE for state in states)
+    # コメントSRTの none は「対象なし」（コメントが無い区間）で、生成待ちではないため完了と同じに数える。
+    done_states = _SUB_DONE | {"none"} if labels is SRT_LABEL else _SUB_DONE
+    done = sum(state in done_states for state in states)
     worst = None
     for cls, members in (
         ("fail", {"failed"}), ("part", {"held", "blocked", "partial"}), ("run", {"running", "pending"}),
@@ -388,6 +390,8 @@ class Web:
         self._dashboard_diagnostics_lock = asyncio.Lock()
         self._dashboard_diagnostics_cache = None
         self._dashboard_diagnostics_expires = 0.0
+        self._shell_capacity_cache = None
+        self._shell_capacity_expires = 0.0
         self.asset_v = asset_version()
         self.pick_folder = pick_folder
         self.env = Environment(loader=FileSystemLoader(ROOT / "templates"), autoescape=select_autoescape(["html"]), trim_blocks=True, lstrip_blocks=True)
@@ -611,7 +615,10 @@ class Web:
                     sa.select(sa.func.count()).select_from(streamers).where(
                         streamers.c.registered.is_(True), streamers.c.archived_at.is_(None),
                     ).scalar_subquery(),
-                    sa.select(sa.func.count()).select_from(sessions).scalar_subquery(),
+                    # 録画一覧と同じ条件（終了した録画、または録画中でないもの）で数える。
+                    sa.select(sa.func.count()).select_from(sessions).where(
+                        sa.or_(sessions.c.ended_at.is_not(None), sessions.c.recording_state != "active"),
+                    ).scalar_subquery(),
                 )).one()
                 users, films = users or 0, films or 0
         except Exception:
@@ -620,13 +627,21 @@ class Web:
         return {"users": users, "film": films}
 
     def shell_capacity(self) -> dict | None:
-        """サイドバー下部の1行メーター（保存先の空き）。内訳はシステム画面だけに置く。"""
+        """サイドバー下部の1行メーター（保存先の空き）。内訳はシステム画面だけに置く。
+        容量の集計は字幕ファイルを1件ずつ調べるため、画面の描画や部分更新のたびには行わず、
+        保存先・最低空き容量が同じ間は容量確認の間隔（maintenance.disk_check_interval_seconds）だけ使い回す。"""
+        key = (str(self.recorder.recording), self.settings["storage"]["min_free_gib"])
+        now = time.monotonic()
+        if self._shell_capacity_cache is not None and self._shell_capacity_cache[0] == key and now < self._shell_capacity_expires:
+            return self._shell_capacity_cache[1]
         try:
             cap = self.capacity()
         except Exception:
             logger.debug("shell capacity failed", exc_info=True)
             return None
         cap["low"] = cap["free"] is not None and cap["free"] < cap["min_free"] * GIB
+        self._shell_capacity_cache = (key, cap)
+        self._shell_capacity_expires = now + self.settings["maintenance"]["disk_check_interval_seconds"]
         return cap
 
     async def partial_shell_side(self):
@@ -751,12 +766,14 @@ class Web:
                "speech_pending": speech_counts.get("pending", 0) + ext_counts.get("pending", 0),
                "speech_running": speech_counts.get("running", 0) + ext_counts.get("running", 0),
                "extended_ass_active": ext_counts.get("pending", 0) + ext_counts.get("running", 0)}
+        # ホームの要対応に出す字幕の失敗件数（音声字幕と拡張ASSの失敗・保留）。公開APIの kpi には含めない。
+        subtitle_failed = sum(counts.get(key, 0) for counts in (speech_counts, ext_counts) for key in ("failed", "blocked"))
         suppressed_live = [
             {"platform": platform, "account": account, "message": SUPPRESS_NOTICE.get(reason, "この配信の自動録画は止めています。")}
             for (platform, account), reason in suppressed.items()
             if (platform, account) in live
         ]
-        return {"rows": rows, "kpi": kpi, "suppressed_live": suppressed_live}
+        return {"rows": rows, "kpi": kpi, "suppressed_live": suppressed_live, "subtitle_failed": subtitle_failed}
 
     def dashboard_model(self):
         history, _ = self.recorder.history(1, 5, None, None)
@@ -775,11 +792,11 @@ class Web:
 
     def home_attention(self, summary: dict | None, activity: dict | None = None, cap: dict | None = None) -> dict:
         """ホームの「要対応」。原因と次の操作を1か所へ集める。初回は同じ位置に「はじめに」を出す。
-        activity・cap は同じリクエストで求めた値を使い回す（無ければここで求める）。"""
+        activity・cap は同じリクエストで求めた値を使い回す（無ければここで求める）。
+        字幕の失敗件数は区間の状態の集計（activity）から数え、容量の集計（cap、間隔ごとに使い回す）に頼らない。"""
         system = self.system_model(with_retry=False)
         activity = activity or self.dashboard_activity()
         cap = cap or self.shell_capacity()
-        totals = cap["totals"] if cap else self.recorder.totals()
         available, reason = self.recorder.availability()
         ready_models = [m for m in system["models"] if m.get("state") == "ready"]
         with self.service.engine.connect() as connection:
@@ -789,7 +806,7 @@ class Web:
             has_history = connection.scalar(sa.select(sa.func.count()).select_from(sessions)) or 0
         registered = sum(by_platform.values())
         first_run = not registered and not has_history
-        items = self._attention_items(system, activity, totals, cap, available, reason, ready_models, by_platform, summary)
+        items = self._attention_items(system, activity, cap, available, reason, ready_models, by_platform, summary)
         if first_run:
             steps = [
                 {"done": bool(system["media_ready"]), "title": "保存先を確認する" if not system["media_ready"] else "保存先を確認しました",
@@ -806,7 +823,7 @@ class Web:
             return {"setup": steps, "entries": [item for item in items if item["level"] != "info"]}
         return {"setup": None, "entries": items}
 
-    def _attention_items(self, system, activity, totals, cap, available, reason, ready_models, by_platform, summary) -> list[dict]:
+    def _attention_items(self, system, activity, cap, available, reason, ready_models, by_platform, summary) -> list[dict]:
         items: list[dict] = []
         for row in system["health"]:
             if row["degraded"]:
@@ -820,7 +837,7 @@ class Web:
                 "level": "err", "title": f"{SERVICE_LABEL.get(failure['platform'], failure['platform'])}（{failure['account']}）の録画を開始できませんでした",
                 "detail": f"{failure['reason']} · {self.dt(failure['at'], '%H:%M:%S')}", "links": [],
             })
-        failed = (totals["speech_failed"] or 0) + (totals["extended_ass_failed"] or 0)
+        failed = activity["subtitle_failed"]
         if failed:
             items.append({
                 "level": "err", "title": f"字幕 {failed:,} 件が失敗しました",
@@ -900,7 +917,7 @@ class Web:
         return {"closed": closed, "services": services}
 
     def system_model(self, *, with_retry: bool = True):
-        """with_retry=False は失敗の一括再試行の件数（区間の集計）を省く。ホームの要対応は使わない。"""
+        """with_retry=False は失敗の一括再試行の件数（区間の集計）を省く。使うのはシステムの上段（_system_body）だけ。"""
         service = self.service
         names = self.settings["credentials"]
         tools = service.tools
@@ -1764,13 +1781,13 @@ class Web:
     async def partial_system_storage(self, request: Request):
         capacity = self.capacity()
         return self.render(
-            "_system_storage.html", sys=self.system_model(), capacity=capacity, summary=await self.dashboard_diagnostics(),
+            "_system_storage.html", sys=self.system_model(with_retry=False), capacity=capacity, summary=await self.dashboard_diagnostics(),
             reconcile=self.service.reconciler.latest(),
             migration=self.service.migrator.latest(), migration_pending=await asyncio.to_thread(self.service.migrator.pending),
         )
 
     async def partial_system_config(self, request: Request):
-        return self.render("_system_config.html", sys=self.system_model(), diag=await self.diagnostic_snapshot())
+        return self.render("_system_config.html", sys=self.system_model(with_retry=False), diag=await self.diagnostic_snapshot())
 
     async def _logs_model(self, request: Request, session: str | None = None) -> dict:
         page, size = self._page_params(request)
@@ -2474,7 +2491,7 @@ class Web:
                 "sessions": [{k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in row.items()} for row in model["rows"]]}
 
     async def api_system(self, request: Request):
-        model = self.system_model()
+        model = self.system_model(with_retry=False)
         return {"as_of": datetime.now(UTC).isoformat(), "instance_id": model["instance_id"], "uptime_seconds": round(model["uptime"]),
                 "media_root_ready": model["media_ready"], "scheduler_disabled": model["scheduler_disabled"], "streamlink": model["streamlink"],
                 "ffmpeg": None if not model["tools"] else model["tools"].release, "twitcasting_credentials": model["twitcasting"],
