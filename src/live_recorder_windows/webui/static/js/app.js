@@ -36,35 +36,22 @@
     const total = Math.max(0, Math.floor(seconds));
     return [Math.floor(total / 3600), Math.floor(total % 3600 / 60), total % 60].map((v) => String(v).padStart(2, "0")).join(":");
   };
+  // トーストは自動で消える。「閉じる」ボタンは置かず、本体のクリックで消す（2026-12-06 利用者判断）。
+  // マウスを乗せている間は読めるよう消すのを止める。
   function toast(message, error = false) {
     const item = document.createElement("div");
     item.className = "toast" + (error ? " toast-error" : "");
     item.setAttribute("role", error ? "alert" : "status");
-    const text = document.createElement("span");
-    text.textContent = message;
-    const close = document.createElement("button");
-    close.type = "button";
-    close.className = "btn btn-sm";
-    close.textContent = "閉じる";
+    item.title = "クリックで閉じる";
+    item.textContent = message;
     const hold = error ? 9000 : 4500;
     let timer;
-    let hovered = false;
-    let focused = false;
-    const updateTimer = () => {
-      clearTimeout(timer);
-      if (!hovered && !focused) timer = setTimeout(() => item.remove(), hold);
-    };
-    close.addEventListener("click", () => { clearTimeout(timer); item.remove(); });
-    item.addEventListener("mouseenter", () => { hovered = true; updateTimer(); });
-    item.addEventListener("mouseleave", () => { hovered = false; updateTimer(); });
-    item.addEventListener("focusin", () => { focused = true; updateTimer(); });
-    item.addEventListener("focusout", (event) => {
-      focused = item.contains(event.relatedTarget);
-      updateTimer();
-    });
-    item.append(text, close);
+    const start = () => { clearTimeout(timer); timer = setTimeout(() => item.remove(), hold); };
+    item.addEventListener("click", () => { clearTimeout(timer); item.remove(); });
+    item.addEventListener("mouseenter", () => clearTimeout(timer));
+    item.addEventListener("mouseleave", start);
     $("#toasts").append(item);
-    updateTimer();
+    start();
   }
   async function api(method, url, data, timeout = TIMEOUT) {
     const response = await fetch(url, {

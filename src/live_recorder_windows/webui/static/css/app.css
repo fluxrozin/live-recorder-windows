@@ -688,7 +688,7 @@ details.fold > :not(summary) { margin: 0 18px 14px; }
 .scrim { display: none; }
 
 /* 一時的な通知（トースト）だけが反転面を使う */
-.toast { background: var(--lr-inverse); color: var(--lr-on-inverse); border-radius: 10px; font-weight: 400; }
+.toast { background: var(--lr-inverse); color: var(--lr-on-inverse); border-radius: 10px; font-weight: 400; cursor: pointer; }
 .toast-error { background: var(--lr-error-text); }
 
 /* 1280px未満：配信者の詳細パネルを一覧の上に重ねるドロワーにする */
