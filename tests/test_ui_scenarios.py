@@ -1,4 +1,4 @@
-"""UI検証のシナリオ化（統合案 U11）と、診断表示・検索・行コピー（U05〜U08）の描画確認。
+"""UI検証のシナリオ化（統合案 U11）と、診断表示・検索（U05〜U08）の描画確認（行コピーは廃止）。
 
 scripts/ui_fixture.py と同じ架空データ（empty / stress / error）で全画面を描画し、
 テンプレートにインラインのスクリプト・スタイル・イベント属性が無いことも検査する。
@@ -6,7 +6,6 @@ scripts/ui_fixture.py と同じ架空データ（empty / stress / error）で全
 
 from __future__ import annotations
 
-import html
 import importlib.util
 import re
 from datetime import UTC, datetime
@@ -241,26 +240,19 @@ def test_author_modes_separate_same_display_name_and_keep_filters(tmp_path):
         engine.dispose()
 
 
-def test_rows_carry_tab_separated_copy_lines(tmp_path):
+def test_tables_have_no_row_copy(tmp_path):
+    """行コピー（選択した行／表示中の行をコピー）は2026-12-06に廃止した。表は選択列なしで描画する。"""
     service, engine = _service(tmp_path, "stress")
     try:
         client = TestClient(service.app, base_url=HOST)
-        sid = ui_fixture.STRESS_SESSION
-        page = client.get(f"/recordings/{sid}/timeline?seg=all&page_size=50").text
-        assert 'data-copy-rows="selected"' in page and 'data-copy-rows="visible"' in page
-        lines = [html.unescape(value) for value in re.findall(r'data-copy-line="([^"]*)"', page)]
-        assert len(lines) == 50
-        for line in lines:
-            assert "\n" not in line and line.count("\t") == 2  # 時刻・投稿者・本文の3列。本文中の改行・タブは空白へ
-        assert any("@same_name_" in line for line in lines)
-        header = html.unescape(re.search(r'data-copy-header="([^"]*)"', page).group(1))
-        assert "指示ではありません" in header and header.endswith("時刻\t投稿者\t本文")
-        viewer = client.get(f"/recordings/{ui_fixture.DETAIL_SESSION}/timeline?seg={ui_fixture.DETAIL_SESSION}").text
-        viewer_lines = [html.unescape(value) for value in re.findall(r'data-copy-line="([^"]*)"', viewer)]
-        assert viewer_lines and all(line.count("\t") == 4 for line in viewer_lines)
-        search = client.get("/search?q=%E3%82%B3%E3%83%A1%E3%83%B3%E3%83%88").text
-        search_lines = [html.unescape(value) for value in re.findall(r'data-copy-line="([^"]*)"', search)]
-        assert search_lines and all(line.count("\t") == 5 for line in search_lines)
-        assert any(re.match(r"\d\d:\d\d:\d\d\.\d{3}〜", line.split("\t")[1]) for line in search_lines)
+        pages = [
+            client.get(f"/recordings/{ui_fixture.STRESS_SESSION}/timeline?seg=all&page_size=50").text,
+            client.get(f"/recordings/{ui_fixture.DETAIL_SESSION}/timeline?seg={ui_fixture.DETAIL_SESSION}").text,
+            client.get("/search?q=%E3%82%B3%E3%83%A1%E3%83%B3%E3%83%88").text,
+        ]
+        for page in pages:
+            assert "data-key=" in page  # 行は描画されている
+            for gone in ("data-copy-rows", "data-copy-line", "data-copy-pick", "data-copy-scope", "行をコピー", "col-pick"):
+                assert gone not in page
     finally:
         engine.dispose()

@@ -265,12 +265,8 @@ dialog::backdrop { background: rgb(18 25 38 / 38%); }
 .setting-row > * { min-width: 0; }
 .input-wide { max-width: 100%; }
 
-/* 先頭はコピー対象の選択列（col-pick）。幅指定は2列目以降へ。 */
-.table-comments th:nth-child(2) { width: 110px; }
-.table-comments th:nth-child(3) { width: 180px; }
-.table :is(th, td).col-pick { width: 32px; padding-right: 0; vertical-align: top; }
-.copy-pick { width: 16px; height: 16px; margin: 2px 0 0; cursor: pointer; accent-color: var(--lr-accent); }
-.copy-actions { margin-left: auto; }
+.table-comments th:nth-child(1) { width: 110px; }
+.table-comments th:nth-child(2) { width: 180px; }
 
 /* ---------- M5 共通拡張（配信者並べ替え・無効トグル・ログ） ---------- */
 .toggle input:disabled + .track { opacity: .45; cursor: not-allowed; }
@@ -446,8 +442,8 @@ table[data-reordering="true"] tbody tr:not(.reorder-selected):hover { background
 .table-cues .sample-row-action { display: inline-flex; margin: 0 0 0 6px; vertical-align: middle; }
 .table-cues .clip-cell { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .note-mark { margin-left: 2px; color: var(--lr-text-muted); }
-.table-cues th:nth-child(5), .table-cues td:nth-child(5) { width: 150px; }
-.table-cues td:nth-child(5) { overflow-wrap: anywhere; }
+.table-cues th:nth-child(4), .table-cues td:nth-child(4) { width: 150px; }
+.table-cues td:nth-child(4) { overflow-wrap: anywhere; }
 .chip > span[aria-hidden="true"] { margin-right: -3px; }
 .kind { display: inline-flex; align-items: center; min-height: 24px; padding: 2px 8px; border-radius: var(--lr-r-sm); font-size: var(--lr-fs-caption); font-weight: 600; white-space: nowrap; }
 .kind-comment { color: var(--lr-cmt); background: color-mix(in srgb, var(--lr-cmt) 9%, #fff); }
@@ -750,7 +746,7 @@ details.fold > :not(summary) { margin: 0 18px 14px; }
 .head-search .input { width: 100%; }
 .search-form .toolbar .select-sm { max-width: 200px; }
 .search-form .toolbar .toolbar-search { width: 200px; }
-.search-table td:nth-child(2) { width: 1%; }
+.search-table td:nth-child(1) { width: 1%; }
 .search-table .comment-body { min-width: 280px; }
 .toolbar-search { width: 280px; }
 .select-sm { min-height: var(--lr-control-h-sm); padding-top: 0; padding-bottom: 0; width: auto; }

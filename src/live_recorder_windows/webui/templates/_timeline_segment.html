@@ -13,7 +13,8 @@
       <a href="{{ tl }}?{{ qs(seg_q) }}"{% if not extended and kind == 'all' %} aria-current="page"{% endif %}>すべて</a>
       <a href="{{ tl }}?{{ qs(seg_q, kind='comment') }}"{% if not extended and kind == 'comment' %} aria-current="page"{% endif %}>コメント</a>
       <a href="{{ tl }}?{{ qs(seg_q, kind='speech') }}"{% if not extended and kind == 'speech' %} aria-current="page"{% endif %}>発話</a>
-      {% if pub.exists %}<a href="{{ tl }}?{{ qs(seg_q, view='extended') }}"{% if extended %} aria-current="page"{% endif %}>拡張ASS</a>{% else %}<span class="seg-off" aria-disabled="true" title="公開済みの拡張ASSはありません">拡張ASS</span>{% endif %}
+      {# 両方を置き、拡張ASSの状態欄（部分更新）の data-ext-published に合わせて JS が切り替える（生成・削除後に再読込なしで反映）。 #}
+      <a href="{{ tl }}?{{ qs(seg_q, view='extended') }}" data-ext-nav="on"{% if extended %} aria-current="page"{% endif %}{% if not pub.exists %} hidden{% endif %}>拡張ASS</a><span class="seg-off" data-ext-nav="off" aria-disabled="true" title="公開済みの拡張ASSはありません"{% if pub.exists %} hidden{% endif %}>拡張ASS</span>
     </nav>
     {% if extended %}
     <input type="hidden" name="view" value="extended">
@@ -43,7 +44,7 @@
 
   <div class="viewer-tools">
     <details class="tool" data-tool="sync"{{ ' open' if previewing }}>
-      <summary class="btn btn-sm"><span class="tool-name" id="sync-title">コメントの時刻 ±</span><span class="tool-val">保存済み <span class="num" data-sync-saved-label>{{ saved_offset|num }}</span> ms</span>{% if previewing %}<span class="pill accent">未保存</span>{% endif %}</summary>
+      <summary class="btn btn-sm"><span class="tool-name" id="sync-title">コメントの時刻補正</span><span class="tool-val">保存済み <span class="num" data-sync-saved-label>{{ saved_offset|num }}</span> ms</span>{% if previewing %}<span class="pill accent">未保存</span>{% endif %}</summary>
       <div class="tool-body card">
         <div data-region="subtitle-sync-basis" data-src="{{ tlp }}/status?seg={{ segment_id }}&part=sync" data-on="speech history comments">{% include "_subtitle_sync_basis.html" %}</div>
         {% if extended %}
@@ -83,7 +84,7 @@
     </details>
 
     <details class="tool sample-panel" id="extended-ass-panel" data-tool="extended-ass" data-sample-panel="{{ segment_id }}">
-      <summary class="btn btn-sm"><span class="tool-name" id="extended-ass-title">拡張ASSを作る…</span><span class="tool-val" data-sample-count>選択 0 件（推奨 3〜5 件 · 合計 10〜30 秒）</span></summary>
+      <summary class="btn btn-sm"><span class="tool-name" id="extended-ass-title">拡張ASS作成</span><span class="tool-val" data-sample-count>選択 0 件（推奨 3〜5 件 · 合計 10〜30 秒）</span></summary>
       <div class="tool-body card">
         <div data-region="subtitle-ext-status" data-src="{{ tlp }}/status?seg={{ segment_id }}&part=ext" data-on="speech history comments">{% include "_subtitle_ext_status.html" %}</div>
         {% if extended %}

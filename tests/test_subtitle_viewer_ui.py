@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 
 import sqlalchemy as sa
@@ -120,8 +121,11 @@ def test_viewer_extended_view_reads_owned_file_and_filters(tmp_path):
         seg = "b" * 32
 
         # 公開版が無い間は拡張ASSへの切替を無効にし、直接開いても理由を示す
+        # （切替は両方を置いて hidden で示し、状態欄の部分更新 data-ext-published に合わせて JS が切り替える）
         html = client.get(f"{TL}?seg={seg}").text
-        assert '<span class="seg-off" aria-disabled="true" title="公開済みの拡張ASSはありません">拡張ASS</span>' in html
+        assert '<span class="seg-off" data-ext-nav="off" aria-disabled="true" title="公開済みの拡張ASSはありません">拡張ASS</span>' in html
+        assert re.search(r'<a [^>]*data-ext-nav="on"[^>]* hidden>拡張ASS</a>', html)
+        assert 'data-ext-published="false"' in client.get(f"{TLP}/status?seg={seg}&part=ext").text
         assert "公開済みの拡張ASSはありません" in client.get(f"{TL}?seg={seg}&view=extended").text
 
         with engine.begin() as conn:
@@ -131,7 +135,10 @@ def test_viewer_extended_view_reads_owned_file_and_filters(tmp_path):
             )).inserted_primary_key[0])
         _publish_extended(engine, recording, _render(comment_id))
         html = client.get(f"{TL}?seg={seg}").text
-        assert f'href="{TL}?seg={seg}&amp;view=extended"' in html
+        assert f'<a href="{TL}?seg={seg}&amp;view=extended" data-ext-nav="on">拡張ASS</a>' in html
+        assert re.search(r'<span class="seg-off" data-ext-nav="off"[^>]* hidden>', html)
+        # 生成直後は状態欄の部分更新だけが届く（ページは再読込しない）。ここが公開ありを伝える
+        assert 'data-ext-published="true"' in client.get(f"{TLP}/status?seg={seg}&part=ext").text
 
         ext = client.get(f"{TL}?seg={seg}&view=extended").text
         assert "時系列（拡張ASS）" in ext
