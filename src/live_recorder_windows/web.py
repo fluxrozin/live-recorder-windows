@@ -1978,7 +1978,7 @@ class Web:
             raise Rejected(422, "選んだフォルダは保存先に使えません")
         try:
             path = checked_local_path(configured_path(chosen))
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:  # 構文不正・長すぎるパスは OSError(WinError 123 等) になる
             raise Rejected(422, "選んだフォルダは保存先に使えません") from exc
         if not path.is_dir() or len(str(path)) > 260:
             raise Rejected(422, "選んだフォルダは保存先に使えません")

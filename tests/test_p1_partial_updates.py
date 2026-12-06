@@ -12,12 +12,11 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-import sqlalchemy as sa
 from starlette.testclient import TestClient
 
-from live_recorder_windows.database import segments
 from live_recorder_windows.capture import Broadcast
 from live_recorder_windows.configuration import read_toml
+from live_recorder_windows.database import segments
 from live_recorder_windows.external import Budget
 from live_recorder_windows.runtime import prepare_dedicated
 from live_recorder_windows.twitcasting import TwitCasting

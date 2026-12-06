@@ -137,7 +137,8 @@ def test_web_failures_do_not_interrupt_running_capture(tmp_path, local_file_serv
             original = service.web.home_head
             service.web.home_head = broken
             try:
-                assert client.get("/").status_code == 500
+                # 未処理例外ではサーバーが接続を閉じる。使い回しの競合（WinError 10053/10054）を避けるため再利用させない。
+                assert client.get("/", headers={"Connection": "close"}).status_code == 500
             finally:
                 service.web.home_head = original
             assert client.get("/").status_code == 200
