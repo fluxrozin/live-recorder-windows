@@ -468,20 +468,14 @@ def test_system_monitor_quota_display(tmp_path):
         for path in ("/system", "/partials/system"):
             r = client.get(path)
             assert r.status_code == 200
-            assert '<span class="mon-service">TikTok</span>' in r.text
-            assert '<span class="mon-service">ツイキャス</span>' in r.text
-            assert "持続 8 回/分 · バースト 3 秒 · 同一配信者 8 秒" in r.text
-            assert "持続 45 回/分 · バースト 1 秒 · 同一配信者 3 秒" in r.text
-            assert "TikTok（持続" not in r.text
-            tiktok_at = r.text.index('<span class="mon-service">TikTok</span>')
-            twitcasting_at = r.text.index('<span class="mon-service">ツイキャス</span>')
+            # 監視の送信枠は取得の健全性の表のサービス行に置く（サービス1行・処理の列）
+            assert 'class="mon-service"' not in r.text and 'id="mon-title"' not in r.text
+            tiktok_at = r.text.index('<span class="health-service">TikTok</span>')
+            twitcasting_at = r.text.index('<span class="health-service">ツイキャス</span>')
             assert tiktok_at < r.text.index("持続 8 回/分 · バースト 3 秒 · 同一配信者 8 秒") < twitcasting_at
-            held = 'aria-label="外部接続：保留中"'
-            assert r.text.rfind(held, 0, tiktok_at) != -1
-            assert tiktok_at < r.text.find(held, tiktok_at) < twitcasting_at
-            assert ">外部接続：保留中<" not in r.text
-            assert ">外部接続：有効<" not in r.text
-            assert "· 外部接続：" not in r.text
+            assert twitcasting_at < r.text.index("持続 45 回/分 · バースト 1 秒 · 同一配信者 3 秒")
+            assert tiktok_at < r.text.find("外部接続 保留中", tiktok_at) < twitcasting_at
+            assert "TikTok（持続" not in r.text
         page = client.get("/system")
         assert page.status_code == 200
         assert ">保存先<" in page.text

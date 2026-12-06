@@ -1,34 +1,45 @@
 {% import "_ui.html" as ui %}
-{# システム・状態タブの上段：取得の健全性（異常の行だけ理由と導線）と字幕の処理。 #}
-{% set degraded = sys.health|selectattr("degraded")|list %}
+{# システム・状態タブの上段：取得の健全性と字幕の処理。
+   取得の健全性はサービス1行・処理（監視・録画・コメント・署名）の列に畳み、監視の送信枠も同じ行に置く。
+   連続失敗は表の上の帯に1件ずつ理由と導線を出し、それ以外の最終失敗の理由は折りたたみの一覧に置く。 #}
+{% set hv = health_services(sys.health, sys.monitor) %}
 <section class="section" aria-labelledby="acq-health-title">
   <div class="section-head"><h2 id="acq-health-title">取得の健全性</h2>
-    {% if degraded %}<span class="st warn">連続失敗あり</span>{% elif sys.health %}<span class="st ok">正常</span>{% endif %}</div>
+    {% if hv.degraded %}<span class="st warn">{{ hv.degraded|length }} 件 連続失敗</span>{% elif sys.health %}<span class="st ok">正常</span>{% endif %}
+    <span class="spacer"></span>{% if hv.services|length > 1 %}<span class="sub muted">{{ hv.services|length }} サービス{{ " · 異常のあるサービスを先頭に表示" if hv.degraded }}</span>{% endif %}</div>
   {% if sys.missing_secrets %}
   <div class="banner warn" role="status"><span class="ic" aria-hidden="true">!</span><span>認証情報を確認してください：{% for s in sys.missing_secrets %}<span class="nowrap">{{ s.label }}（{{ "復号できません（再入力が必要）" if s.state == "unreadable" else "未登録" }}）</span>{{ "、" if not loop.last }}{% endfor %}</span><a href="/settings#credentials">設定で入力</a></div>
   {% endif %}
-  {% if sys.health %}
-  <div class="card table-wrap" tabindex="0" role="region" aria-label="取得の健全性の表（横にスクロールできます）"><table class="t">
-    <caption class="sr-only">サービスと処理ごとの最終成功・最終失敗・連続失敗（再起動後も保持）</caption>
-    <thead><tr><th scope="col">サービス・処理</th><th scope="col">状態</th><th scope="col">最終成功</th><th scope="col">最終失敗</th></tr></thead>
-    <tbody>{% for h in sys.health %}<tr>
-      <th scope="row">{{ h.platform|svc }} · {{ h.kind_label }}</th>
-      <td>{% if h.degraded %}<span class="st warn">連続 {{ h.streak }} 回失敗</span><div class="row-actions"><a class="btn btn-xs ghost" href="/system/logs?level=WARNING">ログ</a><a class="btn btn-xs ghost" href="#streamlink-howto">更新手順</a></div>{% elif h.streak %}<span class="st off">失敗 {{ h.streak }} 回</span>{% else %}<span class="st ok">正常</span>{% endif %}</td>
-      <td class="num nowrap">{{ h.last_success_at|dt("%Y/%m/%d %H:%M") if h.last_success_at else "—" }}</td>
-      <td>{% if h.last_failure_at %}<span class="num nowrap">{{ h.last_failure_at|dt("%Y/%m/%d %H:%M") }}</span>{% if h.last_reason %}<div class="sub break-anywhere{{ '' if h.degraded else ' muted' }}">{{ h.last_reason }}</div>{% endif %}{% else %}—{% endif %}</td>
-    </tr>{% endfor %}</tbody></table></div>
-  {% endif %}
-  <div class="card mon-card">
-    <h3 class="card-title" id="mon-title">監視の送信枠</h3>
-    <dl class="kv">
-      {% for key, m in sys.monitor.items() %}
-      <div>
-        <dt class="mon-name">{% if m.external_enabled %}{{ ui.badge("live", "外部接続", name="外部接続：有効") }}{% else %}{{ ui.badge("warn", "外部接続", name="外部接続：保留中", title="外部への確認を保留しています") }}{% endif %}<span class="mon-id"><span class="mon-service">{{ key|svc }}</span><span class="sub">持続 {{ "%g"|format(m.configured_rate) }} 回/分 · バースト {{ "%g"|format(m.min_gap_seconds) }} 秒 · 同一配信者 {{ m.per_streamer_interval_seconds }} 秒</span></span></dt>
-        <dd><div class="num">送信 {{ m.sent_count }} · 内部見送り {{ m.skipped_internal }}</div><div>最終巡回成功 {{ m.last_cycle_at|dt("%Y/%m/%d %H:%M:%S") }}{% if m.cycle_error %} · <span class="st warn">監視巡回に失敗・再試行中</span>{% endif %}</div></dd>
-      </div>
+  {% for h in hv.degraded %}
+  <div class="banner warn health-alert" role="status"><span class="ic" aria-hidden="true">!</span>
+    <div><div class="t1">{{ h.platform|svc }} · {{ h.kind_label }}が連続 {{ h.streak }} 回失敗</div>
+      <div class="t2 break-anywhere">最終 {{ h.last_failure_at|dt("%Y/%m/%d %H:%M") }}{% if h.last_reason %} · {{ h.last_reason }}{% endif %}{% if h.last_success_at %} · 最終成功 {{ h.last_success_at|dt("%Y/%m/%d %H:%M") }}{% endif %}</div></div>
+    <div class="actions"><a class="btn btn-sm ghost" href="/system/logs?level=WARNING">ログ</a>{% if h.kind == "recording" %}<a class="btn btn-sm ghost" href="#streamlink-howto">更新手順</a>{% endif %}</div></div>
+  {% endfor %}
+  {% if hv.services %}
+  <div class="card table-wrap" tabindex="0" role="region" aria-label="取得の健全性の表（横にスクロールできます）"><table class="t health-table">
+    <caption class="sr-only">サービスごとの処理の最終成功・連続失敗（再起動後も保持）と監視の送信枠</caption>
+    <thead><tr><th scope="col">サービス</th>{% for kind, label in hv.kinds %}<th scope="col">{{ label }}</th>{% endfor %}<th scope="col" class="col-quota">監視の送信枠</th></tr></thead>
+    <tbody>{% for s in hv.services %}{% set m = s.monitor %}<tr>
+      <th scope="row"><div class="cell2"><span class="health-service">{{ s.platform|svc }}</span>{% if m %}<span class="sub {{ 'muted' if m.external_enabled else 'sub-warn' }}"{% if not m.external_enabled %} title="外部への確認を保留しています"{% endif %}>外部接続 {{ "有効" if m.external_enabled else "保留中" }}</span>{% endif %}</div></th>
+      {% for h in s.cells %}{% set label = hv.kinds[loop.index0][1] %}
+      <td>{% if h is none %}<span class="faint" title="このサービスには無い処理です">—</span>
+        {% elif h.degraded %}<div class="cell2"><span class="st warn">連続 {{ h.streak }} 回</span><span class="sub muted num">{{ "成功 " ~ (h.last_success_at|dt_recent) if h.last_success_at else "成功の記録なし" }}</span></div>
+        {% elif not h.recorded %}<span class="st off" title="まだ記録がありません">未記録</span>
+        {% else %}<div class="cell2"><span class="st {{ 'off' if h.streak else 'ok' }}" title="最終成功 {{ h.last_success_at|dt('%Y/%m/%d %H:%M') }}">{% if h.streak %}失敗 {{ h.streak }} 回{% else %}<span class="num">{{ h.last_success_at|dt_recent }}</span>{% endif %}</span>{% if h.last_failure_at %}<span class="sub muted num"{% if h.last_reason %} title="{{ h.last_reason }}"{% endif %}>{{ ("成功 " ~ (h.last_success_at|dt_recent) if h.last_success_at else "成功の記録なし") if h.streak else "失敗 " ~ (h.last_failure_at|dt_recent) }}</span>{% endif %}</div>{% endif %}</td>
       {% endfor %}
-    </dl>
-  </div>
+      <td class="col-quota">{% if m %}<div class="cell2"><span class="num">送信 {{ m.sent_count }} · 見送り {{ m.skipped_internal }}</span><span class="sub muted" title="持続 {{ '%g'|format(m.configured_rate) }} 回/分 · バースト {{ '%g'|format(m.min_gap_seconds) }} 秒 · 同一配信者 {{ m.per_streamer_interval_seconds }} 秒">持続 {{ "%g"|format(m.configured_rate) }} 回/分 · 巡回 {{ m.last_cycle_at|dt_recent }}</span>{% if m.cycle_error %}<span class="sub sub-warn">巡回に失敗・再試行中</span>{% endif %}</div>{% else %}<span class="faint">—</span>{% endif %}</td>
+    </tr>{% endfor %}</tbody></table></div>
+  <p class="sub muted health-note">各処理の時刻は最終成功です（今日は時刻だけ）。送信枠のバースト・同一配信者の間隔は補足に重ねると出ます。</p>
+  {% endif %}
+  {% if hv.failures %}
+  <details class="card fold" data-view-id="system-health-failures">
+    <summary><h3 class="card-title">処理ごとの最終失敗</h3><span class="count">{{ hv.failures|length }}</span></summary>
+    <div class="table-wrap" tabindex="0" role="region" aria-label="表（横にスクロールできます）"><table class="t"><caption class="sr-only">サービスと処理ごとの最終失敗と理由（連続失敗中のものは上の帯に出す）</caption>
+      <thead><tr><th scope="col">サービス・処理</th><th scope="col">時刻</th><th scope="col">理由</th></tr></thead>
+      <tbody>{% for h in hv.failures %}<tr><th scope="row">{{ h.platform|svc }} · {{ h.kind_label }}</th><td class="num nowrap">{{ h.last_failure_at|dt("%Y/%m/%d %H:%M") }}</td><td class="break-anywhere">{{ h.last_reason or "—" }}</td></tr>{% endfor %}</tbody></table></div>
+  </details>
+  {% endif %}
   <details class="card fold" data-view-id="system-failures">
     <summary><h3 id="fail-title" class="card-title">直近の取得失敗</h3><span class="count">{{ failures|length }}</span></summary>
     {% if failures %}

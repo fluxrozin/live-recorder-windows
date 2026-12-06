@@ -153,15 +153,41 @@ def test_running_subtitle_shows_elapsed_time(tmp_path, kind):
         engine.dispose()
 
 
+def test_recent_time_label_drops_date_only_for_today():
+    from zoneinfo import ZoneInfo
+
+    from live_recorder_windows.web import Web
+
+    class _Zone:
+        def zone(self):
+            return ZoneInfo("Asia/Tokyo")
+
+    now = datetime(2026, 12, 6, 1, 0, tzinfo=UTC)  # 東京 10:00
+    assert Web.dt_recent(_Zone(), "2026-12-06T00:05:00+00:00", now=now) == "09:05"
+    assert Web.dt_recent(_Zone(), "2026-12-05T14:59:00+00:00", now=now) == "12/05 23:59"
+    assert Web.dt_recent(_Zone(), None, now=now) == "—"
+
+
 def test_acquisition_health_is_shown_on_system_and_dashboard(tmp_path):
     service, engine = _service(tmp_path, "stress")
     try:
         health.record(engine, "tiktok", "signing", False, "signing_rate_limited")
         client = TestClient(service.app, base_url=HOST)
         system = client.get("/system").text
-        assert "取得の健全性" in system and "連続失敗あり" in system
-        assert "No playable streams found（架空 3）" in system
-        assert "signing_rate_limited" in system
+        assert "取得の健全性" in system and "1 件 連続失敗" in system
+        # サービス1行・処理の列：行はサービスの数だけ、列は監視・録画・コメント・署名と送信枠
+        table = system[system.index('class="t health-table"'):]
+        table = table[:table.index("</table>")]
+        assert table.count("<tr>") == 3  # 見出し＋2サービス
+        assert all(f'<th scope="col">{label}</th>' in table for label in ("監視", "録画", "コメント", "署名"))
+        # 連続失敗は表の上の帯に理由と導線（録画だけ更新手順）、表のセルは回数だけ
+        alert = system[system.index("health-alert"):system.index('class="t health-table"')]
+        assert "TikTok · 録画が連続 4 回失敗" in alert and "No playable streams found（架空 3）" in alert
+        assert 'href="#streamlink-howto"' in alert and "連続 4 回" in table
+        assert table.index("TikTok") < table.index("ツイキャス")  # 異常のあるサービスが先頭
+        # 連続失敗に達しない最終失敗の理由は折りたたみの一覧に出す
+        folded = system[system.index("処理ごとの最終失敗"):]
+        assert "TikTok · 署名" in folded[:folded.index("</details>")] and "signing_rate_limited" in folded[:folded.index("</details>")]
         assert client.get("/api/v1/health").json()["streamlink_warning_services"] == ["tiktok"]
         attention = client.get("/partials/dashboard/attention").text
         assert "TikTokの録画が 4 回続けて失敗しています" in attention and 'href="/system#acq-health-title"' in attention

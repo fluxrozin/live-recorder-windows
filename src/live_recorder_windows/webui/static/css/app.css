@@ -126,11 +126,6 @@ html:is([data-stale="true"], [data-hidden="true"]) .badge.pulse i { animation: n
 .kv > div { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--lr-border); }
 .kv > div:last-child { border-bottom: 0; }
 .kv dt { color: var(--lr-text-muted); }
-.kv > div:has(> .mon-name) { align-items: flex-start; }
-.kv .mon-name { display: flex; align-items: center; gap: 12px; flex: 1; min-width: 0; color: var(--lr-text); }
-.kv .mon-id { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.kv .mon-service { font-weight: 600; line-height: 1.3; }
-.kv .mon-name .badge { flex: none; }
 .kv dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
 .kv .span-fold { display: inline-block; max-width: 100%; text-align: right; }
 .kv .span-fold summary { cursor: pointer; }
@@ -630,8 +625,16 @@ details.fold[open] > summary::before { content: "▾"; }
 details.fold > summary .card-title { padding: 0; }
 details.fold > summary .count { color: var(--lr-text-muted); font-size: var(--lr-fs-aux); }
 details.fold > :not(summary) { margin: 0 18px 14px; }
-.row-actions { display: flex; gap: 6px; margin-top: 4px; }
-.mon-card dl.kv { padding: 8px 18px 14px; }
+/* 取得の健全性：サービス1行・処理の列（サービスが増えても行が1つずつ増えるだけ）。1行目は基線で揃える */
+.health-table { table-layout: fixed; min-width: 640px; }
+.health-table thead th:first-child { width: 17%; }
+.health-table .col-quota { width: 24%; }
+.health-table td, .health-table tbody th[scope="row"] { vertical-align: baseline; }
+.health-table .health-service { font-weight: 600; color: var(--lr-text); }
+.health-table td .cell2 { white-space: nowrap; }
+.health-table .col-quota .cell2 { white-space: normal; }
+.health-alert .actions { display: flex; gap: 6px; }
+.health-note { margin: -8px 0 0; }
 /* ログ：1行32px。開いた行だけ原文と操作を出す */
 .log-table .log-source { color: var(--lr-text-sub); max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
 .log-entry > summary { display: block; cursor: pointer; overflow-wrap: anywhere; list-style: none; }

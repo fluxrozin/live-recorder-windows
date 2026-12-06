@@ -379,6 +379,39 @@ def streamer_view_match(row: dict, view: str) -> bool:
     return True
 
 
+def health_services(rows: list[dict], monitor: dict) -> dict:
+    """取得の健全性をサービス1行・処理の列へ畳む（サービスが増えても行は1つずつ）。
+
+    対象外の処理（ツイキャスの署名など）は None。連続失敗のあるサービスを先頭へ、次に失敗の残るサービス。
+    """
+    kinds = [(kind, health.KIND_LABEL[kind]) for kind in health.KINDS if any(row["kind"] == kind for row in rows)]
+    order: list[str] = []
+    cells: dict[str, dict] = {}
+    for row in rows:
+        if row["platform"] not in cells:
+            order.append(row["platform"])
+            cells[row["platform"]] = {}
+        cells[row["platform"]][row["kind"]] = row
+    services = []
+    for index, platform in enumerate(order):
+        own = cells[platform]
+        services.append({
+            "platform": platform,
+            "cells": [own.get(kind) for kind, _ in kinds],
+            "degraded": any(row["degraded"] for row in own.values()),
+            "failing": any(row["streak"] for row in own.values()),
+            "monitor": monitor.get(platform),
+            "index": index,
+        })
+    services.sort(key=lambda s: (not s["degraded"], not s["failing"], s["index"]))
+    return {
+        "kinds": kinds,
+        "services": services,
+        "degraded": [row for row in rows if row["degraded"]],
+        "failures": [row for row in rows if row["last_failure_at"] and not row["degraded"]],
+    }
+
+
 def monitor_resolved(state: str, reason: str | None = None) -> bool:
     """配信中件数を未確認にしないでよいか。配信不可は配信していない事実として扱う。"""
     return state in {"LIVE", "OFFLINE"} or (state == "UNKNOWN" and reason == USER_NOT_FOUND_REASON)
@@ -427,6 +460,8 @@ class Web:
         self.env.globals["monitor_badge"] = monitor_badge
         self.env.globals["sub_matrix"] = subtitle_matrix
         self.env.globals["sub_cell"] = subtitle_kind_cell
+        self.env.globals["health_services"] = health_services
+        self.env.filters["dt_recent"] = self.dt_recent
         app = service.app
         app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
         for path, handler in {
@@ -518,6 +553,17 @@ class Web:
         if isinstance(value, str):
             value = datetime.fromisoformat(value)
         return value.astimezone(self.zone()).strftime(fmt)
+
+    def dt_recent(self, value, now=None):
+        """表示タイムゾーンで今日なら時刻だけ、それより前は月日も付ける（狭いセル向け）。"""
+        if not value:
+            return "—"
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value)
+        zone = self.zone()
+        local = value.astimezone(zone)
+        today = (now or datetime.now(UTC)).astimezone(zone).date()
+        return local.strftime("%H:%M" if local.date() == today else "%m/%d %H:%M")
 
     def ago(self, value, now=None):
         """新しさが大事な時刻の相対表記。1日以上前・未来は空文字（呼び出し側が絶対日時だけを出す）。"""
