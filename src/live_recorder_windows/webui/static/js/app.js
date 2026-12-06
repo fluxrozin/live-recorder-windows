@@ -1764,6 +1764,7 @@
     if (editing || saving) window.onbeforeunload = (event) => { event.preventDefault(); };
     else if (!$("#save")) window.onbeforeunload = null;
     table.dataset.reordering = String(editing);
+    if (!(editing && reorder.mode === "drag")) delete table.dataset.dragging;
     const cancelBtn = $("#reorder-cancel");
     const saveBtn = $("#reorder-save");
     if (cancelBtn) { cancelBtn.hidden = !(editing || saving); cancelBtn.disabled = saving; }
@@ -1790,13 +1791,33 @@
     syncReorderUI();
     return true;
   }
+  // 行の表示上のずれ（入れ替えアニメーション中の translateY）。位置の判定はずれを除いた配置で行う。
+  const rowShift = (row) => {
+    const t = getComputedStyle(row).transform;
+    return t && t !== "none" ? new DOMMatrixReadOnly(t).m42 : 0;
+  };
+  const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
   function applyDraftDom(orderIds) {
     const tbody = $("#streamers-tbody");
     if (!tbody) return;
-    const map = new Map(reorderRows().map((r) => [Number(r.dataset.streamerId), r]));
+    const rows = reorderRows();
+    // FLIP：並べ替え前の見た目の位置を覚え、移動後に差分から元の位置へ戻して短く滑らせる。
+    const before = new Map(rows.map((r) => [r, r.getBoundingClientRect().top]));
+    const map = new Map(rows.map((r) => [Number(r.dataset.streamerId), r]));
     for (const id of orderIds) {
       const row = map.get(id);
       if (row) tbody.appendChild(row);
+    }
+    if (reduceMotion.matches) return;
+    for (const row of rows) {
+      const delta = before.get(row) - (row.getBoundingClientRect().top - rowShift(row));
+      if (Math.abs(delta) < 1) continue;
+      row.style.transition = "none";
+      row.style.transform = `translateY(${delta}px)`;
+      row.getBoundingClientRect();
+      row.style.transition = "transform 160ms ease-out";
+      row.style.transform = "";
+      row.addEventListener("transitionend", () => { row.style.transition = ""; }, { once: true });
     }
   }
   function moveReorder(targetIndex) {
@@ -1897,6 +1918,15 @@
     reorder.suppressClick = true;
     event.dataTransfer.effectAllowed = "move";
     event.dataTransfer.setData("text/plain", String(id));
+    // ポインターに追従する像は取っ手ではなく行全体にする（つかんだ位置を保つ）。
+    const row = handle.closest("tr[data-streamer-id]");
+    if (row) {
+      const rect = row.getBoundingClientRect();
+      event.dataTransfer.setDragImage(row, event.clientX - rect.left, event.clientY - rect.top);
+      // 像を写し取った後で、一覧に残る元の行を移動先の枠（プレースホルダー）の見た目にする。
+      const table = $("#streamers-table");
+      setTimeout(() => { if (table && reorder.status === "editing" && reorder.mode === "drag") table.dataset.dragging = "true"; }, 0);
+    }
   });
   document.addEventListener("dragover", (event) => {
     if (reorder.status !== "editing" || reorder.mode !== "drag") return;
@@ -1907,7 +1937,8 @@
     const over = reorder.draft.indexOf(Number(row.dataset.streamerId));
     if (from < 0 || over < 0) return;
     const rect = row.getBoundingClientRect();
-    const after = event.clientY > rect.top + rect.height / 2;
+    const top = rect.top - rowShift(row);
+    const after = event.clientY > top + rect.height / 2;
     let insertAt = over + (after ? 1 : 0);
     if (from < insertAt) insertAt -= 1;
     if (insertAt !== from) moveReorder(insertAt);

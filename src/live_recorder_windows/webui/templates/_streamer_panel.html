@@ -48,7 +48,7 @@
       <thead><tr><th>配信・開始</th><th class="r">長さ</th><th>結果</th></tr></thead>
       <tbody>
         {% for h in history %}
-        <tr data-session="{{ h.id }}">
+        <tr class="row-link" data-session="{{ h.id }}">
           <td><div class="cell2"><a class="name clip" href="/recordings/{{ h.id }}">{{ (h.title or "")|trim or "無題" }}</a><span class="sub muted num">{{ h.started_at|dt("%Y/%m/%d %H:%M") }}</span></div></td>
           <td class="r">{% if h.duration_ms %}{{ h.duration_ms|hms(ms=True) }}{% else %}<span class="faint">—</span>{% endif %}</td>
           <td>{{ ui.rec_result(h) }}</td>

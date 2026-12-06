@@ -283,13 +283,20 @@ dialog::backdrop { background: rgb(18 25 38 / 38%); }
 .menu.row-menu > summary::after { content: none; }
 .monitor-reason { margin-top: 4px; max-width: 16rem; color: var(--lr-error-text, var(--lr-text)); }
 .col-handle { width: 42px; padding-right: 4px !important; }
-.drag-handle { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; padding: 0; border: 0; border-radius: var(--lr-r-md); background: transparent; color: var(--lr-text-muted); cursor: grab; transition: background var(--lr-motion), color var(--lr-motion); }
-.drag-handle .ni { width: 16px; height: 16px; fill: currentColor; stroke: none; }
-.drag-handle:hover { background: var(--lr-hover); color: var(--lr-text); }
+/* 取っ手は見慣れた三本線だけにし、背景や枠を付けない。キーボードのフォーカスは取っ手ではなく行全体で示す。 */
+.drag-handle { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: var(--lr-r-sm); background: transparent; color: var(--lr-text-disabled); cursor: grab; transition: color var(--lr-motion); }
+.drag-handle .ni { width: 16px; height: 16px; stroke-width: 1.6; }
+.drag-handle:hover, tr:hover .drag-handle { color: var(--lr-text-sub); }
 .drag-handle:active, .drag-handle[aria-pressed="true"] { color: var(--lr-accent); cursor: grabbing; }
+.drag-handle:focus-visible { outline: none; color: var(--lr-accent); }
+tr:has(> td > .drag-handle:focus-visible) { outline: 2px solid var(--lr-focus); outline-offset: -2px; }
+.t tbody tr:has(> td > .drag-handle:focus-visible) td { background: var(--lr-accent-soft); }
 tr.reorder-selected { background: color-mix(in srgb, var(--lr-accent) 14%, #fff); }
 tr.reorder-selected td { border-top: 1px solid color-mix(in srgb, var(--lr-accent) 45%, transparent); border-bottom: 1px solid color-mix(in srgb, var(--lr-accent) 45%, transparent); }
 tr.reorder-selected td:first-child { box-shadow: inset 4px 0 0 var(--lr-accent); }
+/* ドラッグ中、一覧に残る元の行は移動先を示す枠（中身は薄く）にする。ポインターには行全体の像が追従する。 */
+table[data-dragging="true"] tr.reorder-selected { outline: 2px dashed var(--lr-accent-line); outline-offset: -2px; }
+table[data-dragging="true"] tr.reorder-selected td { background: var(--lr-accent-soft); box-shadow: none; opacity: .4; }
 table[data-reordering="true"] tbody tr:not(.reorder-selected):hover { background: color-mix(in srgb, var(--lr-accent) 6%, #fff); cursor: pointer; }
 .log-msg { font-family: ui-monospace, Consolas, monospace; font-size: var(--lr-fs-aux); overflow-wrap: anywhere; }
 
