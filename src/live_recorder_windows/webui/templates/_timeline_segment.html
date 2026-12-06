@@ -9,10 +9,9 @@
 
   <form class="toolbar filters viewer-filter" method="get" action="{{ tl }}" aria-label="タイムラインの絞り込み" data-live-filter>
     <input type="hidden" name="seg" value="{{ segment_id }}">
-    <nav class="seg" aria-label="表示する種別">
-      <a href="{{ tl }}?{{ qs(seg_q) }}"{% if not extended and kind == 'all' %} aria-current="page"{% endif %}>すべて</a>
-      <a href="{{ tl }}?{{ qs(seg_q, kind='comment') }}"{% if not extended and kind == 'comment' %} aria-current="page"{% endif %}>コメント</a>
-      <a href="{{ tl }}?{{ qs(seg_q, kind='speech') }}"{% if not extended and kind == 'speech' %} aria-current="page"{% endif %}>発話</a>
+    {# 表示は統合ASS（コメントSRT＋音声SRTから作る統合表示）と拡張ASSの2つ。種別・話者・処理は各表示の絞り込みに置く。 #}
+    <nav class="seg" aria-label="表示する字幕">
+      <a href="{{ tl }}?{{ qs(seg_q) }}"{% if not extended %} aria-current="page"{% endif %}>統合ASS</a>
       {# 両方を置き、拡張ASSの状態欄（部分更新）の data-ext-published に合わせて JS が切り替える（生成・削除後に再読込なしで反映）。 #}
       <a href="{{ tl }}?{{ qs(seg_q, view='extended') }}" data-ext-nav="on"{% if extended %} aria-current="page"{% endif %}{% if not pub.exists %} hidden{% endif %}>拡張ASS</a><span class="seg-off" data-ext-nav="off" aria-disabled="true" title="公開済みの拡張ASSはありません"{% if pub.exists %} hidden{% endif %}>拡張ASS</span>
     </nav>
@@ -31,14 +30,18 @@
       <option value="uncertain"{{ ' selected' if op == 'uncertain' }}>不確実・競合あり</option>
     </select>
     {% else %}
-    {% if kind != 'all' %}<input type="hidden" name="kind" value="{{ kind }}">{% endif %}
+    <select class="select select-sm" id="cue-kind" name="kind" aria-label="種別">
+      <option value="all"{{ ' selected' if kind == 'all' }}>すべての種別</option>
+      <option value="comment"{{ ' selected' if kind == 'comment' }}>コメント</option>
+      <option value="speech"{{ ' selected' if kind == 'speech' }}>発話</option>
+    </select>
     {% endif %}
     <div class="search toolbar-search">{{ ui.icon("search") }}<input class="input" id="cue-q" name="q" type="search" value="{{ q }}" placeholder="本文で検索" aria-label="本文で検索"></div>
     <input type="hidden" name="page_size" value="{{ size }}">
     {% if previewing_offset %}<input type="hidden" name="sync_offset_ms" value="{{ preview_offset }}">{% endif %}
     {% if previewing_shifts %}<input type="hidden" name="use_timeline_shifts" value="{{ '1' if preview_use_shifts else '0' }}">{% endif %}
     <span class="spacer"></span>
-    {% if q or speaker != 'all' or op != 'all' %}<a class="btn btn-sm ghost" href="{{ tl }}?{{ qs(seg_q, view='extended' if extended else '', kind=kind if kind != 'all' else '') }}">条件を解除</a>{% endif %}
+    {% if q or (extended and (speaker != 'all' or op != 'all')) or (not extended and kind != 'all') %}<a class="btn btn-sm ghost" href="{{ tl }}?{{ qs(seg_q, view='extended' if extended else '') }}">条件を解除</a>{% endif %}
     <noscript><button type="submit" class="btn btn-sm">絞り込む</button></noscript>
   </form>
 
@@ -48,7 +51,7 @@
       <div class="tool-body card">
         <div data-region="subtitle-sync-basis" data-src="{{ tlp }}/status?seg={{ segment_id }}&part=sync" data-on="speech history comments">{% include "_subtitle_sync_basis.html" %}</div>
         {% if extended %}
-        <p class="sub">拡張ASSは生成時の補正で固定されたファイルを表示しているため、補正のプレビューと保存は <a href="{{ tl }}?{{ qs(seg_q) }}">「すべて」の表示</a> で行います。</p>
+        <p class="sub">拡張ASSは生成時の補正で固定されたファイルを表示しているため、補正のプレビューと保存は <a href="{{ tl }}?{{ qs(seg_q) }}">統合ASSの表示</a> で行います。</p>
         {% else %}
         <form class="sync-form" id="sync-form-{{ segment_id }}" aria-label="コメント同期補正">
           <div class="sync-row">
@@ -88,7 +91,7 @@
       <div class="tool-body card">
         <div data-region="subtitle-ext-status" data-src="{{ tlp }}/status?seg={{ segment_id }}&part=ext" data-on="speech history comments">{% include "_subtitle_ext_status.html" %}</div>
         {% if extended %}
-        <p class="sub">サンプルは <a href="{{ tl }}?{{ qs(seg_q) }}">「すべて」の表示</a> の発話行から選びます。選択中のサンプルはここで確認・生成できます。</p>
+        <p class="sub">サンプルは <a href="{{ tl }}?{{ qs(seg_q) }}">統合ASSの表示</a> の発話行から選びます。選択中のサンプルはここで確認・生成できます。</p>
         {% else %}
         <p class="sub">下の時系列で ▶ 試聴し、対象人物の声が単独で明瞭に聞こえる発話を「サンプルに追加」で複数選んでください（試聴の前後余白はサンプル範囲に含まれません。30秒超の発話は対象外）。</p>
         {% endif %}

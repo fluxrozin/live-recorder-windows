@@ -220,7 +220,7 @@ def test_offset_persists_only_after_publish_and_detail_shows_editor(tmp_path, mo
         assert 'data-sync-offset="' + first_id + '"' in viewer.text
         assert 'data-base="5000"' in viewer.text
         assert "開始前" in viewer.text and "ファイルに含まれません" not in viewer.text
-        assert '<span class="kind kind-comment">コメント</span>' in viewer.text and ">発話</a>" in viewer.text
+        assert '<span class="kind kind-comment">コメント</span>' in viewer.text and ">発話</option>" in viewer.text
         assert 'title="@viewer">視聴者</span>' in viewer.text and '<span class="sr-only"> @viewer</span>' in viewer.text
         assert "<td>音声</td>" not in viewer.text and ">音声</option>" not in viewer.text
         assert "ツイキャスの投稿時刻は秒単位です。" in viewer.text
