@@ -277,6 +277,8 @@ public:
             if (reason == QSystemTrayIcon::DoubleClick)
                 onOpenWeb();
         });
+        // 通知（バルーン）を押したら管理画面を開く。
+        connect(&tray_, &QSystemTrayIcon::messageClicked, this, [this]() { onOpenWeb(); });
 
         pollTimer_.setSingleShot(false);
         connect(&pollTimer_, &QTimer::timeout, this, &TrayController::pollHealth);
@@ -818,6 +820,11 @@ private:
             }
             webReady_ = view.webReady;
             streamlinkWarnings_ = view.warnings;
+            // 録画開始・録画失敗・コメント収集失敗・容量不足（要求§18.3）。種類のON/OFFはバックエンドが反映済み。
+            const tray::NoticeBatch notices = tray::takeNewNotices(obj.value(QStringLiteral("notices")), instanceId_, noticeCursor_);
+            if (!selfTest_ && notices.count > 0)
+                tray_.showMessage(notices.title, notices.body,
+                    notices.warning ? QSystemTrayIcon::Warning : QSystemTrayIcon::Information, 6000);
             if (!selfTest_ && !view.newlyDegraded.isEmpty())
                 tray_.showMessage(QStringLiteral("録画の連続失敗"),
                     QStringLiteral("%1：Streamlink経路の状態をシステム画面で確認してください。")
@@ -1307,6 +1314,7 @@ private:
     QAction *actStopQuit_ = nullptr;
     QAction *actTrayQuit_ = nullptr;
     QSystemTrayIcon tray_;
+    tray::NoticeCursor noticeCursor_;  // health の notices をどこまで通知したか
     QNetworkAccessManager network_;
     QTimer pollTimer_;
     QTimer statusSyncTimer_;

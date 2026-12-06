@@ -170,6 +170,36 @@ private slots:
         QVERIFY(tray::restartBudgetRecovered(0, 120000, stable));
     }
 
+    void noticesSkipBacklogThenShowNewAndRestartedInstance() {
+        const auto notices = [](qint64 seq, QJsonArray items) {
+            return QJsonValue(QJsonObject{{"seq", seq}, {"items", items}});
+        };
+        const auto item = [](qint64 seq, const char *kind, const char *title) {
+            return QJsonObject{{"seq", seq}, {"kind", kind}, {"title", title}, {"body", "b"}};
+        };
+        tray::NoticeCursor cursor;
+        // トレイ起動直後はたまっていた分を出さない
+        auto batch = tray::takeNewNotices(notices(2, {item(1, "recording_started", "a"), item(2, "low_disk_space", "b")}), "i1", cursor);
+        QCOMPARE(batch.count, 0);
+        QCOMPARE(cursor.seq, qint64(2));
+        // 増えた1件だけ出す
+        batch = tray::takeNewNotices(notices(3, {item(2, "low_disk_space", "b"), item(3, "recording_started", "開始")}), "i1", cursor);
+        QCOMPARE(batch.count, 1);
+        QCOMPARE(batch.title, QStringLiteral("開始"));
+        QVERIFY(!batch.warning);
+        // 変化なしなら出さない
+        QCOMPARE(tray::takeNewNotices(notices(3, {item(3, "recording_started", "開始")}), "i1", cursor).count, 0);
+        // バックエンドが入れ替わったら新しいインスタンスの通知をすべて出す（まとめて1回）
+        batch = tray::takeNewNotices(notices(2, {item(1, "recording_failed", "失敗"), item(2, "comment_failed", "コメント")}), "i2", cursor);
+        QCOMPARE(batch.count, 2);
+        QVERIFY(batch.warning);
+        QVERIFY(batch.body.contains(QStringLiteral("失敗")));
+        // 不正な値・インスタンス不明では出さず、位置も変えない
+        QCOMPARE(tray::takeNewNotices(QJsonValue(), "i2", cursor).count, 0);
+        QCOMPARE(tray::takeNewNotices(notices(9, {item(9, "recording_failed", "x")}), "", cursor).count, 0);
+        QCOMPARE(cursor.seq, qint64(2));
+    }
+
     // main.cpp の recoverRestartBudgetIfStable と同じ手順：障害を見つけた時点で、最後の running 観測からの稼働時間で判定する。
     void failureAfterLongRunRestartsFromIndexZeroButQuickFailuresAdvance() {
         const qint64 stable = 60000;

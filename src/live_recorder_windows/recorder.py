@@ -140,6 +140,8 @@ class Recorder:
         self.auto_holds: dict[tuple[str, str], str] = {}
         self.ticker_stop = threading.Event()
         self.admission_closed = False
+        self.notices = None  # トレイ通知（server が Notices を渡す）
+        self._started_noticed: set[str] = set()
         self._reset_live_changes()
 
     # ------------------------------------------------------------ 起動・終了
@@ -282,8 +284,50 @@ class Recorder:
             try:
                 rows = self.active_rows()
                 self._notify_live_changes(rows)
+                self._notice_recording_started(rows)
             except Exception as exc:
                 logger.warning("metrics refresh failed: %s", type(exc).__name__)
+
+    # ------------------------------------------------------------ トレイ通知（要求§18.3）
+    def _notice_label(self, platform: str, account: str, title: str | None = None) -> str:
+        name = account
+        try:
+            with self.engine.connect() as connection:
+                display = connection.scalar(sa.select(streamers.c.display_name).where(
+                    streamers.c.platform == platform, streamers.c.normalized_id == account,
+                ).limit(1))
+            if display:
+                name = display
+        except Exception:
+            logger.debug("notice label read failed", exc_info=True)
+        label = f"{name}（{SERVICE_LABEL.get(platform, platform)}）"
+        return f"{label}：{title}" if title else label
+
+    def _notice_recording_started(self, rows: list[dict]) -> None:
+        """映像の書込が始まったセッションを1回だけ通知する（受付ではなく実開始）。"""
+        if self.notices is None:
+            return
+        for row in rows:
+            if row["recording"] and row["id"] not in self._started_noticed:
+                self._started_noticed.add(row["id"])
+                self.notices.add(
+                    "recording_started", "録画を開始しました",
+                    self._notice_label(row["platform"], row["account"], row.get("title")),
+                    key=f"recording_started:{row['id']}",
+                )
+        self._started_noticed &= {row["id"] for row in rows}
+
+    def _notice_end(self, item: "Active", row, recording_failed: bool, reason: str | None) -> None:
+        """終わった取得の失敗を通知する。利用者・設定・停止による終了は通知しない。"""
+        if self.notices is None or row.end_reason in self._HEALTH_NEUTRAL_END:
+            return
+        label = self._notice_label(item.platform, item.account)
+        if recording_failed:
+            detail = redact_diagnostic(reason or "failed")[:120]
+            self.notices.add("recording_failed", "録画できませんでした", f"{label}　{detail}", key=f"recording_failed:{item.id}")
+        if row.comment_state == "failed" or (row.comment_failed and not row.comment_saved):
+            detail = redact_diagnostic(row.comment_end_reason or "comment_failed")[:120]
+            self.notices.add("comment_failed", "コメントを取得できませんでした", f"{label}　{detail}", key=f"comment_failed:{item.id}")
 
     def close_admission(self) -> None:
         with self.lock:
@@ -565,6 +609,7 @@ class Recorder:
                 ).where(sessions.c.id == item.id)).first()
             if row is None:
                 return
+            recording_failed, failed_reason = False, None
             if row.recording_state == "valid":
                 health.record(self.engine, item.platform, "recording", True)
             elif row.end_reason not in self._HEALTH_NEUTRAL_END:
@@ -576,12 +621,14 @@ class Recorder:
                     ).order_by(collection_gaps.c.id.desc()).limit(1))
                 if error or row.end_reason == "failed" or attempt_gap:
                     reason = error or attempt_gap or "failed"
+                    recording_failed, failed_reason = True, reason
                     health.record(self.engine, item.platform, "recording", False, redact_diagnostic(reason)[:200])
             if row.comment_state == "failed" or (row.comment_failed and not row.comment_saved):
                 reason = redact_diagnostic(row.comment_end_reason or "comment_failed")[:200]
                 health.record(self.engine, item.platform, "comment", False, reason)
             elif row.comment_state in {"complete", "partial"}:
                 health.record(self.engine, item.platform, "comment", True)
+            self._notice_end(item, row, recording_failed, failed_reason)
         except Exception:
             logger.debug("capture health record failed", exc_info=True)
 

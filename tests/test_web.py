@@ -335,7 +335,7 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
                 page.goto(f"{base}/settings", wait_until="networkidle")
                 # 初期表示は「録画・保存」タブ（tab-0）。監視タブは置かない
                 tabs = page.locator("[role=tab]")
-                assert [tabs.nth(i).inner_text().strip() for i in range(tabs.count())] == ["録画・保存", "音声字幕", "表示", "認証情報", "詳細設定"]
+                assert [tabs.nth(i).inner_text().strip() for i in range(tabs.count())] == ["録画・保存", "音声字幕", "表示", "通知", "認証情報", "詳細設定"]
                 for hidden in (
                     "recording.max_concurrent_recordings",
                     "recording.reconnect_max_attempts",
@@ -347,14 +347,16 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
                 assert page.locator("#pause-toggle").count() == 0
                 # 保存バーは未保存の変更があるときだけ出す
                 assert page.locator("#savebar").is_hidden()
-                page.locator("#tab-3").click()
+                page.locator("#tab-4").click()
                 assert page.locator("#credentials").is_visible()
-                assert page.locator("#cat-3 [data-secret='twitcasting_client_id_env']").is_visible()
-                assert page.locator("#cat-3 [data-secret='hf_token_env']").is_visible()
+                assert page.locator("#cat-4 [data-secret='twitcasting_client_id_env']").is_visible()
+                assert page.locator("#cat-4 [data-secret='hf_token_env']").is_visible()
                 assert page.locator("#cat-1 [data-secret]").count() == 0
-                assert page.locator("#cat-4 [data-secret]").count() == 0
+                assert page.locator("#cat-5 [data-secret]").count() == 0
                 assert page.locator("#toml-path").count() == 0
-                assert "高度設定（運用TOMLの直接編集）" not in page.locator("#cat-4").inner_text()
+                assert "高度設定（運用TOMLの直接編集）" not in page.locator("#cat-5").inner_text()
+                # 「通知」タブ（tab-3）に4種類のON/OFFがある
+                assert page.locator("#cat-3 [data-kind='bool']").count() == 4
 
                 # 「音声字幕」タブ（tab-1）へ切替
                 page.locator("#tab-1").click()

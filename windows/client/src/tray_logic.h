@@ -41,6 +41,24 @@ HealthView interpretHealth(const QJsonObject &health, const QString &instanceId,
 // "tiktok" / "twitcasting" を表示名へ。未知の値と重複は捨てる。
 QStringList streamlinkWarningLabels(const QJsonValue &services);
 
+// health の notices（直近の通知）をどこまで見たか。トレイのWindows通知（要求§18.3）。
+struct NoticeCursor {
+    QString instanceId;  // 空なら未接触（トレイ起動直後）
+    qint64 seq = -1;
+};
+
+// 今回バルーンに出す内容。count==0 なら出さない。
+struct NoticeBatch {
+    int count = 0;
+    QString title;
+    QString body;
+    bool warning = false;  // 失敗・容量不足を含む
+};
+
+// cursor を進め、新しい通知をまとめる。トレイ起動直後の初回はたまっていた分を出さない。
+// バックエンドが入れ替わった（instance_id が変わった）ときは、新しいインスタンスの通知をすべて出す。
+NoticeBatch takeNewNotices(const QJsonValue &notices, const QString &instanceId, NoticeCursor &cursor);
+
 // HKCU Run に登録するコマンド。
 QString runCommandFor(const QString &exePath, const QString &projectRoot);
 

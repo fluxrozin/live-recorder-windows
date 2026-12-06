@@ -7,6 +7,50 @@
 
 namespace tray {
 
+NoticeBatch takeNewNotices(const QJsonValue &notices, const QString &instanceId, NoticeCursor &cursor) {
+    NoticeBatch batch;
+    if (!notices.isObject() || instanceId.isEmpty())
+        return batch;
+    const QJsonObject obj = notices.toObject();
+    const qint64 seq = obj.value(QStringLiteral("seq")).toInteger(-1);
+    if (seq < 0)
+        return batch;
+    qint64 after = cursor.seq;
+    if (cursor.instanceId.isEmpty()) {
+        after = seq;  // トレイ起動直後：たまっていた分は出さない
+    } else if (cursor.instanceId != instanceId) {
+        after = 0;  // 新しいバックエンド：最初からすべて出す
+    } else if (seq < cursor.seq) {
+        after = seq;  // 同じインスタンスで巻き戻った（想定外）：現在位置から
+    }
+    cursor.instanceId = instanceId;
+    cursor.seq = seq;
+    QStringList titles;
+    QString lastBody;
+    for (const auto &entry : obj.value(QStringLiteral("items")).toArray()) {
+        const QJsonObject item = entry.toObject();
+        const qint64 itemSeq = item.value(QStringLiteral("seq")).toInteger(-1);
+        if (itemSeq <= after || itemSeq > seq)
+            continue;
+        const QString title = item.value(QStringLiteral("title")).toString().left(60);
+        if (title.isEmpty())
+            continue;
+        titles.append(title);
+        lastBody = item.value(QStringLiteral("body")).toString().left(200);
+        if (item.value(QStringLiteral("kind")).toString() != QLatin1String("recording_started"))
+            batch.warning = true;
+    }
+    batch.count = static_cast<int>(titles.size());
+    if (batch.count == 1) {
+        batch.title = titles.first();
+        batch.body = lastBody;
+    } else if (batch.count > 1) {
+        batch.title = QStringLiteral("LiveRecorder の通知（%1件）").arg(batch.count);
+        batch.body = titles.join(QLatin1Char('\n')).left(200);
+    }
+    return batch;
+}
+
 QStringList streamlinkWarningLabels(const QJsonValue &services) {
     QStringList labels;
     if (!services.isArray())

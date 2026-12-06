@@ -1,9 +1,10 @@
-"""主要12設定のGUI用メタデータ（薄い明示写像）。型・範囲の検証は configuration.validate が正本。"""
+"""主要16設定のGUI用メタデータ（薄い明示写像）。型・範囲の検証は configuration.validate が正本。"""
 
 from .configuration import CHOICES, RANGES
 
 # 2026-12-05 再設計B：モデルの取得は「音声字幕」の中に置く（独立したタブにしない）。
-CATEGORIES = ["録画・保存", "音声字幕", "表示", "認証情報", "詳細設定"]
+# 2026-12-07：トレイのWindows通知の種類ごとのON/OFFを「通知」に置く。
+CATEGORIES = ["録画・保存", "音声字幕", "表示", "通知", "認証情報", "詳細設定"]
 # 数値入力でも量ではなく識別子として読む項目（左揃えにする）。
 IDENTIFIER_KEYS = {"server.web_port"}
 # モデルの2段目。リポジトリ名ではなく、何に使うかを一般の言葉で示す。
@@ -39,8 +40,12 @@ FIELDS = [
     ("subtitles.speech.speech_device", "実行デバイス", "使えないときは別のデバイスに切り替えず、失敗として示します", 1, "select", "", "次回の試行から", True),
     ("web.display_timezone", "表示タイムゾーン", "IANAのタイムゾーン名（例：Asia/Tokyo）", 2, "text", "", "保存後", True),
     ("web.display_font", "表示フォント", "", 2, "select", "", "保存後", True),
-    ("logging.log_level", "ログレベル", "これより低いレベルのログは記録しません", 4, "select", "", "保存直後", True),
-    ("server.web_port", "固定Webポート", "1024〜65535", 4, "int", "", "再起動後", False),
+    ("notifications.recording_started", "録画開始", "映像の書込が始まったとき", 3, "bool", "", "保存直後", True),
+    ("notifications.recording_failed", "録画失敗", "映像を取得できずに終わったとき（手動停止などは除く）", 3, "bool", "", "保存直後", True),
+    ("notifications.comment_failed", "コメント収集失敗", "コメントを取得できずに終わったとき", 3, "bool", "", "保存直後", True),
+    ("notifications.low_disk_space", "容量不足", "録画先の空きが最低空き容量を下回ったとき。回復するまで再通知しません", 3, "bool", "", "保存直後", True),
+    ("logging.log_level", "ログレベル", "これより低いレベルのログは記録しません", 5, "select", "", "保存直後", True),
+    ("server.web_port", "固定Webポート", "1024〜65535", 5, "int", "", "再起動後", False),
 ]
 KEYS = {field[0]: field for field in FIELDS}
 CHOICE_KEYS = {key: sorted(CHOICES[key]) for key in CHOICES if key in KEYS}

@@ -214,6 +214,16 @@ def normalize_operating_config(values: MutableMapping, defaults: dict) -> None:
     storage = values.get("storage")
     if isinstance(storage, MutableMapping) and "max_recording_gib" not in defaults.get("storage", {}):
         storage.pop("max_recording_gib", None)
+    # 2026-12-07 追加の通知設定。旧い運用コピーには無いので配布初期値で補う（既存の値は変えない）。
+    notifications = defaults.get("notifications")
+    if isinstance(notifications, dict):
+        current = values.get("notifications")
+        if current is None:
+            values["notifications"] = dict(notifications)
+        elif isinstance(current, MutableMapping):
+            for key, value in notifications.items():
+                if key not in current:
+                    current[key] = value
 
 
 def load_configuration(distribution: Path, operating: Path) -> tuple[bytes, dict]:

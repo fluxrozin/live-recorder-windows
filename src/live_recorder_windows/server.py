@@ -1,9 +1,11 @@
 import asyncio
 import hashlib
 import logging
+import math
 import os
 import re
 import secrets
+import shutil
 import sys
 import threading
 import time
@@ -28,6 +30,7 @@ from .media import MediaTools
 from .migration import StorageMigrator, recover_migration
 from .models import ALLOWED_MODELS, ModelManager
 from .monitor import MonitorScheduler, make_probe_fn
+from .notices import Notices
 from .recorder import Events, Recorder, Rejected
 from .recovery import save_last_good
 from .retitle import recover_retitle
@@ -162,6 +165,8 @@ class Service:
             tiktok_http_client=self._tiktok_http,
         )
         self.recorder.ready_media = recording_ready
+        self.notices = Notices(settings)
+        self.recorder.notices = self.notices
         self.reconciler = StorageReconciler(engine, settings, recording_root, self.instance_id, self.recorder, self.events)
         try:
             recover_migration(engine, target.control)
@@ -221,7 +226,9 @@ class Service:
 
     def _maintenance_loop(self) -> None:
         interval = max(1, int(self.settings["maintenance"]["disk_check_interval_seconds"]))
+        self._check_low_disk()
         while not self._maint_stop.wait(interval):
+            self._check_low_disk()
             try:
                 with self.retention_lock:
                     previous = self.last_retention
@@ -238,6 +245,27 @@ class Service:
                     self.events.notify("history", "dashboard", "speech", "system")
             except Exception as exc:
                 logger.warning("maintenance loop error: %s", exc)
+
+    LOW_DISK_KEY = "low_disk_space"
+
+    def _check_low_disk(self) -> None:
+        """録画先の空きが最低空き容量を下回ったら1回通知し、回復したら次の不足を通知できるようにする。"""
+        if not self.recording_ready:
+            return
+        root = self.recorder.recording
+        try:
+            free = shutil.disk_usage(root).free
+        except (OSError, ValueError):
+            return
+        minimum = math.ceil(float(self.settings["storage"]["min_free_gib"]) * 1024**3)
+        if free < minimum:
+            self.notices.add(
+                "low_disk_space", "録画先の空き容量が不足しています",
+                f"空き {free / 1024**3:.1f} GiB（最低 {self.settings['storage']['min_free_gib']} GiB）。新しい録画を始めません。",
+                key=self.LOW_DISK_KEY,
+            )
+        else:
+            self.notices.forget(self.LOW_DISK_KEY)
 
     async def rejected(self, request: Request, exc: Rejected):
         if request.url.path.startswith("/api/"):
@@ -338,6 +366,7 @@ class Service:
             "maintenance_pending": maint_kind is not None,
             "maintenance_kind": maint_kind,
             "heartbeat_state": hb_state,
+            "notices": self.notices.snapshot(),
             "features": {"media_root_ready": self.recording_ready, "recording": "ready" if recording_ok else "held"},
         }, status_code=200 if ready else 503)
 
