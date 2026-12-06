@@ -1,5 +1,5 @@
 {% import "_ui.html" as ui %}
-{# ログの表：1行32px（時刻・レベル・出力元・要約）。行を開くと 要約 → 原文 → 操作 の順に出す。 #}
+{# ログの表：1行32px（時刻・レベル・出力元・要約）。行を開くと 要約 → 原文 の順に出す（原文は文字選択でコピーできる）。 #}
 {% set params = {"origin": origin, "level": level, "q": q, "source": source, "date_from": date_from, "date_to": date_to, "page_size": size} %}
 <section class="section" aria-labelledby="logs-title">
   <div class="section-head"><h2 id="logs-title" class="sr-only">ログ</h2><span class="count">全 {{ total|num }} 件</span></div>
@@ -22,9 +22,7 @@
               <summary>{{ e.summary }}</summary>
               <div class="log-detail">
                 <div class="sub muted num">{{ e.timestamp|dt("%Y/%m/%d %H:%M:%S") }} · {{ e.level }} · {{ e.source }} · {{ e.file }}</div>
-                <div class="log-msg" id="log-{{ loop.index }}-message">{{ e.message }}</div>
-                <div class="actions"><button type="button" class="btn btn-sm" data-copy-target="log-{{ loop.index }}-message"
-                  data-focus-key="copy-{{ e.position }}">ログ詳細をコピー</button></div>
+                <div class="log-msg">{{ e.message }}</div>
               </div>
             </details>
           </td>

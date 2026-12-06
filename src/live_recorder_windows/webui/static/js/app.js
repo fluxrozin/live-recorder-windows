@@ -2307,7 +2307,7 @@
     if (copyBtn) {
       const target = document.getElementById(copyBtn.dataset.copyTarget);
       if (target && navigator.clipboard) {
-        try { await navigator.clipboard.writeText(target.textContent.trim()); toast(copyBtn.dataset.copyTarget.startsWith("log-") ? "ログ詳細をコピーしました" : copyBtn.dataset.copyTarget === "session-id" ? "セッションIDをコピーしました" : "パスをコピーしました"); }
+        try { await navigator.clipboard.writeText(target.textContent.trim()); toast(copyBtn.dataset.copyTarget === "session-id" ? "セッションIDをコピーしました" : "パスをコピーしました"); }
         catch { toast("クリップボードへコピーできませんでした", true); }
       }
     }
