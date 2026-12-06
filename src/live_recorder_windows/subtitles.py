@@ -2461,9 +2461,12 @@ class SubtitlePipeline:
 
     def read_timeline(
         self, segment_id: str, *, query: str = "", kind: str = "all", page: int = 1, size: int = 50,
-        preview_offset: int | None = None, preview_use_shifts: bool | None = None,
+        preview_offset: int | None = None, preview_use_shifts: bool | None = None, at_ms: int | None = None,
     ) -> dict | None:
-        """コメント原文と管理済み音声SRTを、ファイルを書かずに1本の時刻順へ読む。"""
+        """コメント原文と管理済み音声SRTを、ファイルを書かずに1本の時刻順へ読む。
+
+        at_ms を渡すと、その再生位置以降の最初の行を含むページを返し、その行に anchor を付ける。
+        """
         with self.engine.connect() as connection:
             seg = connection.execute(
                 sa.select(
@@ -2596,6 +2599,12 @@ class SubtitlePipeline:
 
         timeline.sort(key=sort_key)
         total = len(timeline)
+        if at_ms is not None:
+            anchor = next((i for i, item in enumerate(timeline)
+                           if item["start_ms"] is not None and item["start_ms"] >= at_ms and not item["in_gap"]), None)
+            if anchor is not None:
+                timeline[anchor] = {**timeline[anchor], "anchor": True}
+                page = anchor // size + 1
         start_idx = (page - 1) * size
         delta = media_write_delta_ms(seg["started_at"], seg["last_write_at"], seg["duration_ms"])
         saved_offset = int(seg["sync_offset_ms"] or 0)
@@ -2605,6 +2614,7 @@ class SubtitlePipeline:
             "segment": seg_dict,
             "rows": timeline[start_idx:start_idx + size],
             "total": total,
+            "page": page,
             "speech_reason": speech_reason,
             "received_fallback": received_fallback,
             "outside": outside,

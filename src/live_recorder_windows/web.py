@@ -27,6 +27,7 @@ from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, FileSystemLoader, pass_context, select_autoescape
 
 from . import __version__, health
+from . import comment_stats
 from . import maintenance as maint_svc
 from . import retitle as retitle_svc
 from . import settings_meta as meta
@@ -1287,9 +1288,14 @@ class Web:
         row = dict(found._mapping)
         self._decorate_streamers([row])
         history, _ = self.recorder.history(1, 5, row["platform"], None, account=row["normalized_id"])
+        people = comment_stats.session_people_counts(self.service.engine, [h["id"] for h in history])
+        for h in history:
+            h["people"] = people.get(h["id"], 0)
+            h["speed"] = comment_stats.per_minute(h["comments"] or 0, h["duration_ms"])
         return {
             "r": row, "history": history,
             "stats": self.recorder.broadcaster_stats(row["platform"], row["normalized_id"]),
+            "regulars": comment_stats.regulars(self.service.engine, row["platform"], row["normalized_id"]),
         }
 
     async def streamer_detail_page(self, streamer_id: str, request: Request):
@@ -1395,6 +1401,14 @@ class Web:
             except (OSError, TypeError, ValueError):
                 continue
 
+    def _comment_activity(self, detail: dict) -> dict | None:
+        """コメント統計。取得中・削除処理中・確定した動画が無い録画では出さない。"""
+        if detail["active"] or detail["archive"].get("state") in ("running", "incomplete", "unknown", "deleted"):
+            return None
+        if not any(part["state"] == "valid" for part in detail["segments"]):
+            return None
+        return comment_stats.session_activity(self.service.engine, self.service.subtitles.settings, detail["id"])
+
     async def recording_detail(self, session_id: str, request: Request):
         detail = self.recorder.detail(session_id) if SESSION_ID.fullmatch(session_id) else None
         if detail is None:
@@ -1402,6 +1416,7 @@ class Web:
         detail["archive"] = await asyncio.to_thread(maint_svc.archive_delete_status, self.service.target.control, detail)
         detail["retitle"] = await asyncio.to_thread(self.retitle_status, session_id)
         await asyncio.to_thread(self._recording_folders, detail)
+        detail["activity"] = await asyncio.to_thread(self._comment_activity, detail)
         history_filters = self._history_filters(request) if "page" in request.query_params else None
         return self.render(
             "recording_detail.html", **self.frame("film", "録画", crumbs=[("録画", "/recordings")]),
@@ -1423,6 +1438,7 @@ class Web:
             detail["retitle"] = await asyncio.to_thread(self.retitle_status, session_id)
             return self.render("_recording_status.html", s=detail)
         await asyncio.to_thread(self._recording_folders, detail)
+        detail["activity"] = await asyncio.to_thread(self._comment_activity, detail)
         return self.render("_recording_detail_body.html", s=detail)
 
     # ------------------------------------------------------------ コメント
@@ -1680,6 +1696,12 @@ class Web:
             preview = int(raw_offset)
             if preview < -600_000 or preview > 600_000:
                 raise Rejected(422, "時刻補正は -600000〜600000 の整数ミリ秒で指定してください")
+        raw_at = params.get("at")
+        at_ms = None
+        if raw_at not in (None, ""):
+            if not re.fullmatch(r"\d{1,10}", raw_at):
+                raise Rejected(422, "再生位置は0以上の整数ミリ秒で指定してください")
+            at_ms = int(raw_at)
         raw_shifts = params.get("use_timeline_shifts")
         preview_use_shifts = None
         if raw_shifts not in (None, ""):
@@ -1698,9 +1720,12 @@ class Web:
             segment_id, query="" if extended else q, kind="all" if extended else kind,
             page=1 if extended else page, size=1 if extended else size,
             preview_offset=preview, preview_use_shifts=preview_use_shifts,
+            at_ms=None if extended else at_ms,
         )
         if timeline is None:
             return None
+        if not extended:
+            page = timeline["page"]
         ext_view = {}
         if extended:
             ext_view = self.service.subtitles.read_extended_timeline(

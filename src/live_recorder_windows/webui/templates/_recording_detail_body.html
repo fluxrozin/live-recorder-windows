@@ -69,6 +69,65 @@
   </div>
   {% else %}<div class="card empty-state"><b>確定した区間はまだありません</b></div>{% endif %}
 </section>
+{% set a = s.activity %}
+{% if a %}
+{# コメント統計：1分ごとの発話＋コメント件数の濃淡（クリックでタイムラインのその時刻へ）・上位ピーク・人の内訳・速度。 #}
+<section class="section" aria-labelledby="activity-title">
+  <div class="section-head"><h2 id="activity-title">コメントの盛り上がり</h2><span class="spacer"></span>
+    <span class="sub muted heat-legend" aria-hidden="true">少 {% for n in range(5) %}<i class="heat-{{ n }}"></i>{% endfor %} 多</span></div>
+  <div class="card activity">
+    <div class="facts" aria-label="コメント統計">
+      <div><span class="k">コメント</span><span class="v">{{ a.comments|num }}</span></div>
+      <div><span class="k">コメントした人</span><span class="v">{{ a.people|num }}</span></div>
+      <div><span class="k">匿名</span><span class="v">{{ a.anonymous|num }}</span></div>
+      <div><span class="k">平均速度</span><span class="v">{% if a.speed_avg is not none %}{{ "%.1f"|format(a.speed_avg) }} 件/分{% else %}—{% endif %}</span></div>
+      <div><span class="k">最大速度（1分間）</span><span class="v">{% if a.speed_max is not none %}{{ a.speed_max|num }} 件/分{% else %}—{% endif %}</span></div>
+    </div>
+    {% for part in a.parts %}
+    <div class="heat-part">
+      {% if a.multi %}<span class="sub muted">区間{{ part.segment_no }}</span>{% endif %}
+      {# CSPでstyle属性を使えないため、幅は再生位置（ms）を座標にしたSVGで表す。 #}
+      <svg class="heat" viewBox="0 0 {{ part.duration_ms }} 28" preserveAspectRatio="none" aria-hidden="true" focusable="false">
+        {% for b in part.bins %}<a href="/recordings/{{ s.id }}/timeline?seg={{ part.segment_id }}&amp;at={{ b.start_ms }}#at" tabindex="-1"><rect class="heat-cell heat-{{ b.level }}" x="{{ b.start_ms }}" y="0" width="{{ b.end_ms - b.start_ms }}" height="28"><title>{{ b.start_ms|cue }}〜：発話 {{ b.speech|num }}／コメント {{ b.comment|num }}（計 {{ b.total|num }}）</title></rect></a>{% endfor %}
+        {% for x in part.shifts %}<line class="heat-shift" x1="{{ x }}" x2="{{ x }}" y1="0" y2="28"><title>途中欠落</title></line>{% endfor %}
+      </svg>
+      <div class="heat-axis" aria-hidden="true"><span>{{ 0|cue }}</span><span>{{ part.duration_ms|cue }}</span></div>
+    </div>
+    {% endfor %}
+    <p class="sub muted">1分ごとの発話とコメントの件数を、録画の再生位置で並べています。色を押すとタイムラインのその時刻を開きます。{% if a.parts|map(attribute="shifts")|select|list %}橙の線は途中欠落の位置です。{% endif %}{% if a.speech_missing %}音声SRTが未作成または確認できない区間は、発話を数えていません。{% endif %}</p>
+    <div class="activity-tables">
+      <div class="table-wrap">
+        <table class="t dense">
+          <caption class="cap">盛り上がりの上位{{ a.peaks|length }}か所</caption>
+          <thead><tr><th scope="col">再生位置</th><th scope="col" class="r">計</th><th scope="col" class="r">発話</th><th scope="col" class="r">コメント</th></tr></thead>
+          <tbody>
+            {% for p in a.peaks %}
+            <tr><th scope="row" class="num nowrap"><a href="/recordings/{{ s.id }}/timeline?seg={{ p.segment_id }}&amp;at={{ p.start_ms }}#at">{% if a.multi %}区間{{ p.segment_no }} {% endif %}{{ p.start_ms|cue }}〜</a></th>
+              <td class="r num">{{ p.total|num }}</td><td class="r num">{{ p.speech|num }}</td><td class="r num">{{ p.comment|num }}</td></tr>
+            {% else %}
+            <tr><td colspan="4" class="muted">発話もコメントもありません</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <div class="table-wrap">
+        <table class="t dense">
+          <caption class="cap">コメントの多い人（上位{{ a.top|length }}人{% if a.anonymous %}・匿名 {{ a.anonymous|num }} 件は含めない{% endif %}）</caption>
+          <thead><tr><th scope="col">投稿者</th><th scope="col" class="r">コメント</th></tr></thead>
+          <tbody>
+            {% for p in a.top %}
+            <tr><th scope="row" class="clip-cell"><a href="/search?kind=comment&amp;session_id={{ s.id }}&amp;{% if p.author_id %}author={{ p.author_id|urlencode }}&amp;author_mode=id_exact{% else %}author={{ p.name|urlencode }}&amp;author_mode=name{% endif %}"{% if p.author_id %} title="@{{ p.author_id }}"{% endif %}>{{ p.name }}</a></th>
+              <td class="r num">{{ p.count|num }}</td></tr>
+            {% else %}
+            <tr><td colspan="2" class="muted">匿名でないコメントはありません</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</section>
+{% endif %}
 {% if s.gaps %}
 <section class="section" aria-labelledby="gaps-title">
   <div class="section-head"><h2 id="gaps-title">欠損・中断記録</h2><span class="count">{{ s.gaps|length }}</span></div>

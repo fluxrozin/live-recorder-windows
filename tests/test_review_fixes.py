@@ -796,7 +796,7 @@ def test_history_badges_separate_saved_video_from_confirmed_gaps():
     assert mixed["音声SRT"]["cls"] == "fail" and mixed["音声SRT"]["text"].endswith("2/3")
     assert mixed["統合ASS"]["cls"] == "ok" and mixed["統合ASS"]["text"] == "完了 2/2"
 
-    for name in ("fname", "rec", "hms", "size", "srt", "sp", "ass", "dt"):
+    for name in ("fname", "rec", "hms", "size", "srt", "sp", "ass", "dt", "cue"):
         env.filters[name] = lambda value, *args, **_kwargs: "" if value is None else str(value)
     detail = env.get_template("_recording_detail_body.html").render(s=SimpleNamespace(
         segments=[], platform="tiktok", active=False, comment_excluded=0,

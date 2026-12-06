@@ -45,12 +45,15 @@
     <div class="section-head"><h2 id="sd-history-title">録画</h2><span class="count">{{ stats.sessions|num }}</span><span class="spacer"></span><a class="more" href="{{ history_url }}">録画一覧で見る</a></div>
     {% if history %}
     <div class="card"><table class="t">
-      <thead><tr><th>配信・開始</th><th class="r">長さ</th><th>結果</th></tr></thead>
+      <thead><tr><th>配信・開始</th><th class="r">長さ</th><th class="r">コメント</th><th class="r">人数</th><th class="r" title="コメント数÷動画の長さ">速度</th><th>結果</th></tr></thead>
       <tbody>
         {% for h in history %}
         <tr class="row-link" data-session="{{ h.id }}">
           <td><div class="cell2"><a class="name clip" href="/recordings/{{ h.id }}">{{ (h.title or "")|trim or "無題" }}</a><span class="sub muted num">{{ h.started_at|dt("%Y/%m/%d %H:%M") }}</span></div></td>
           <td class="r">{% if h.duration_ms %}{{ h.duration_ms|hms(ms=True) }}{% else %}<span class="faint">—</span>{% endif %}</td>
+          <td class="r num">{{ (h.comments or 0)|num }}</td>
+          <td class="r num">{{ h.people|num }}</td>
+          <td class="r num nowrap">{% if h.speed is not none %}{{ "%.1f"|format(h.speed) }}<span class="sub muted"> 件/分</span>{% else %}<span class="faint">—</span>{% endif %}</td>
           <td>{{ ui.rec_result(h) }}</td>
         </tr>
         {% endfor %}
@@ -60,6 +63,23 @@
     <div class="card empty-state"><b>終了した録画はまだありません</b></div>
     {% endif %}
   </section>
+  {% if regulars %}
+  <section class="section" aria-labelledby="sd-regulars-title">
+    <div class="section-head"><h2 id="sd-regulars-title">常連</h2><span class="sub muted">コメントした配信回数の多い人（全期間・匿名を除く）</span></div>
+    <div class="card"><table class="t">
+      <thead><tr><th scope="col">投稿者</th><th scope="col" class="r">配信回数</th><th scope="col" class="r">コメント</th></tr></thead>
+      <tbody>
+        {% for p in regulars %}
+        <tr>
+          <th scope="row" class="clip-cell"><a href="/search?kind=comment&amp;platform={{ r.platform }}&amp;account={{ (r.platform ~ '/' ~ r.normalized_id)|urlencode }}&amp;{% if p.author_id %}author={{ p.author_id|urlencode }}&amp;author_mode=id_exact{% else %}author={{ p.name|urlencode }}&amp;author_mode=name{% endif %}"{% if p.author_id %} title="@{{ p.author_id }}"{% endif %}>{{ p.name }}</a></th>
+          <td class="r num">{{ p.sessions|num }}</td>
+          <td class="r num">{{ p.count|num }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table></div>
+  </section>
+  {% endif %}
   <dl class="kv2">
     <dt>最終配信</dt><dd class="num">{{ r.last_live_at|dt("%Y/%m/%d %H:%M") if r.last_live_at else "記録なし" }}</dd>
     <dt>最終録画</dt><dd class="num">{{ r.last_recorded_at|dt("%Y/%m/%d %H:%M") if r.last_recorded_at else "記録なし" }}</dd>

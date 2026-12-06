@@ -34,6 +34,12 @@
   --lr-share-3: #8E6BC7;
   --lr-share-4: #5B8FC9;
   --lr-share-other: #C9CED6;
+  /* コメントの盛り上がり（1分ごとの発話＋コメント件数）の濃淡。0は件数なし、4が録画内の最大付近。 */
+  --lr-heat-0: #F2F4F7;
+  --lr-heat-1: #D5DCF8;
+  --lr-heat-2: #A3B2EE;
+  --lr-heat-3: #6A80E0;
+  --lr-heat-4: #3550D4;
   /* 字幕の発話区分の文字色（内訳色とは独立）。 */
   --lr-speech: #5925DC;
   --lr-speech-bg: #F4F3FF;

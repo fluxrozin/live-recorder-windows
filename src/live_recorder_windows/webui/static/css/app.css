@@ -612,6 +612,26 @@ html:is([data-stale="true"], [data-hidden="true"]) .st.pulse::before { animation
 .facts dt, .facts .k { font-size: var(--lr-fs-caption); color: var(--lr-text-muted); white-space: nowrap; }
 .facts dd, .facts .v { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .facts .note { font-size: var(--lr-fs-caption); color: var(--lr-warn); font-weight: 400; }
+/* コメントの盛り上がり：1分ごとの発話＋コメント件数を濃淡で示す1次元ヒートマップ。件数は下の表と行のツールチップで読む。 */
+.activity { display: grid; gap: 12px; padding: 14px 18px; }
+.activity .facts { padding: 0; }
+.heat-part { display: grid; gap: 4px; }
+.heat { display: block; width: 100%; height: 28px; border-radius: var(--lr-r-sm); background: var(--lr-heat-0); }
+.heat .heat-cell { stroke: var(--lr-surface); stroke-width: 1px; vector-effect: non-scaling-stroke; cursor: pointer; }
+.heat a:hover .heat-cell { stroke: var(--lr-text); stroke-width: 2px; }
+.heat-0 { fill: var(--lr-heat-0); background: var(--lr-heat-0); }
+.heat-1 { fill: var(--lr-heat-1); background: var(--lr-heat-1); }
+.heat-2 { fill: var(--lr-heat-2); background: var(--lr-heat-2); }
+.heat-3 { fill: var(--lr-heat-3); background: var(--lr-heat-3); }
+.heat-4 { fill: var(--lr-heat-4); background: var(--lr-heat-4); }
+.heat .heat-shift { stroke: var(--lr-warn-dot); stroke-width: 2px; vector-effect: non-scaling-stroke; pointer-events: none; }
+.heat-axis { display: flex; justify-content: space-between; gap: 8px; font-size: var(--lr-fs-caption); color: var(--lr-text-muted); font-variant-numeric: tabular-nums; }
+.heat-legend { display: inline-flex; align-items: center; gap: 2px; }
+.heat-legend i { display: inline-block; width: 12px; height: 10px; border-radius: 2px; }
+.activity-tables { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; }
+.table-cues tr.is-anchor > td { box-shadow: inset 0 2px 0 var(--lr-accent); }
+.table-cues tr.is-anchor { scroll-margin-top: 96px; }
+.t caption.cap { caption-side: top; text-align: left; padding: 0 0 6px; font-size: var(--lr-fs-aux); font-weight: 600; color: var(--lr-text-sub); }
 dl.kv2 { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 7px 16px; margin: 0; padding: 14px 18px; font-size: var(--lr-fs-aux); }
 dl.kv2 dt { color: var(--lr-text-muted); white-space: nowrap; }
 dl.kv2 dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }

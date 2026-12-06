@@ -19,7 +19,7 @@
       <tbody data-more-rows>
         {% for row in rows %}
         {% set row_key %}{% if row.kind == 'speech' %}s{{ row.cue_index }}{% else %}c{{ row.comment_id }}{% endif %}{% endset %}
-        <tr data-key="{{ row_key }}"{% if row.kind == "speech" %} class="is-speech"{% endif %}>
+        <tr data-key="{{ row_key }}"{% if row.anchor %} id="at"{% endif %} class="{% if row.kind == 'speech' %}is-speech{% endif %}{% if row.anchor %} is-anchor{% endif %}">
           {# 1行に収める（時系列は32px級）。日付・投稿時刻・受信時刻・終了位置はツールチップと画面外の語で添える。
              投稿時刻は、置いた時刻（補正後）と違うときだけ添える。 #}
           {% set note %}{% if row.absolute_at %}{% if row.show_date %}{{ row.absolute_at|dt("%Y/%m/%d") }}{% endif %}{% if row.kind == "comment" and row.posted_at %}{% if row.posted_at|dtms != row.absolute_at|dtms %} 投稿 {{ row.posted_at|dtms }}{% endif %}{% elif row.kind == "comment" %} 受信時刻（投稿時刻不明） {{ row.received_at|dtms }}{% endif %}{% elif row.received_at %}受信 {{ row.received_at|dtms }}{% endif %}{% endset %}
