@@ -2370,7 +2370,7 @@
     if (copyBtn) {
       const target = document.getElementById(copyBtn.dataset.copyTarget);
       if (target && navigator.clipboard) {
-        try { await navigator.clipboard.writeText(target.textContent.trim()); toast(copyBtn.dataset.copyTarget === "session-id" ? "セッションIDをコピーしました" : "パスをコピーしました"); }
+        try { await navigator.clipboard.writeText(target.textContent.trim()); toast("パスをコピーしました"); }
         catch { toast("クリップボードへコピーできませんでした", true); }
       }
     }

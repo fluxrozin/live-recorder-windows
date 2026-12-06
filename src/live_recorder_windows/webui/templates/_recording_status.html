@@ -1,5 +1,5 @@
 {% import "_ui.html" as ui %}
-{# 録画詳細・概要の上半分：状態の行（停止・…メニュー）、「録画の記録」の帯、詳細の定義リスト。 #}
+{# 録画詳細・概要の上半分：状態の行（停止・名前の付け直し・アーカイブ削除）、「録画の記録」の帯、詳細の定義リスト。 #}
 {% set archive_pending = s.archive.state in ("running", "incomplete", "unknown", "deleted") %}
 {% set valid_parts = s.segments|selectattr("state", "equalto", "valid")|list %}
 <div class="rec-state-row">
@@ -15,12 +15,6 @@
   {% set archive_note = s.archive.reason if s.archive.reason and not (s.active or s.live_activity) else "" %}
   {% if archive_note %}<span class="sub muted rec-archive-note" id="archive-del-note" role="status">{{ archive_note }}</span>{% endif %}
   <button type="button" class="btn btn-sm btn-danger" data-open="archive-del-dialog"{{ ' disabled' if not s.archive.allowed }}{{ ' aria-describedby="archive-del-note"'|safe if archive_note }}>{{ "削除を再試行…" if s.archive.state == "incomplete" else "アーカイブを削除…" }}</button>
-  <details class="menu pop" data-view-id="recording-menu">
-    <summary class="btn btn-sm ghost btn-icon" aria-label="この録画のその他の操作">{{ ui.icon("more") }}</summary>
-    <div class="menu-body pop-body right">
-      <button type="button" data-copy-target="session-id">セッションIDをコピー</button>
-    </div>
-  </details>
 </div>
 <section class="card facts" aria-label="録画の記録">
   <div><span class="k">開始</span><span class="v">{{ s.started_at|dt("%Y/%m/%d %H:%M:%S") }}</span></div>
@@ -49,6 +43,6 @@
     <dt>終了理由</dt><dd>{{ reasons.get(s.end_reason, "詳細はログを確認" if s.end_reason else "—") }}</dd>
     {% if s.auto_suppressed_reason == "manual_stop" %}<dt>同一配信の自動録画</dt><dd>手動停止により抑止中。確定後はインスタント録画で新しく開始できます。</dd>
     {% elif s.auto_suppressed_reason == "ended_unconfirmed" %}<dt>同一配信の自動録画</dt><dd>終了を確認できないため、この配信の自動録画は止めています。続きはインスタント録画で開始できます。</dd>{% endif %}
-    <dt>セッションID</dt><dd class="num"><span id="session-id">{{ s.id }}</span></dd>
+    <dt>セッションID</dt><dd class="num">{{ s.id }}</dd>
   </dl>
 </section>
