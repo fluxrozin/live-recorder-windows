@@ -377,6 +377,11 @@ def test_preservation_migration_reconciler_logs_and_5_ui_screens(tmp_path):
         rec_page = client.get(f"/recordings/{'a' * 32}")
         assert rec_page.status_code == 200
         assert 'id="files-title"' in rec_page.text and "拡張ASS" in rec_page.text and ext_file.name in rec_page.text and "テスト拡張ASS失敗ログ" in rec_page.text and "再生成必要" in rec_page.text
+        # ファイル表は字幕の各行にも2段目に実際のファイル名を出す（未作成の行は名前だけ）
+        with engine.connect() as conn:
+            speech_path = conn.execute(sa.select(segments.c.speech_path).where(segments.c.id == "b" * 32)).scalar_one()
+        assert f'<span>音声SRT</span><span class="sub muted break-anywhere">{Path(speech_path).name}</span>' in rec_page.text
+        assert "<div class=\"cell2\"><span>コメントSRT</span></div>" in rec_page.text
 
         set_page = client.get("/settings")
         assert set_page.status_code == 200

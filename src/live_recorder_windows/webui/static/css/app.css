@@ -526,8 +526,9 @@ table.t { width: 100%; border-collapse: collapse; font-size: var(--lr-fs-aux); }
 .sub { font-size: var(--lr-fs-caption); }
 
 /* 状態：点＋語。ピルは例外状態だけ */
-.st { display: inline-flex; align-items: center; gap: 6px; font-size: var(--lr-fs-aux); color: var(--lr-text-sub); white-space: nowrap; }
-.st::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--lr-idle); flex: none; }
+/* 印は中央、文字は基線で並べる：箱の基線を文字から取り、基線揃えの表で文字の行と揃うようにする（印が先頭の項目だと印の下端が基線になる） */
+.st { display: inline-flex; align-items: baseline; gap: 6px; font-size: var(--lr-fs-aux); color: var(--lr-text-sub); white-space: nowrap; }
+.st::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--lr-idle); flex: none; align-self: center; }
 .st.rec { color: var(--lr-rec); font-weight: 600; }
 .st.rec::before { background: var(--lr-rec); box-shadow: 0 0 0 3px color-mix(in srgb, var(--lr-rec) 15%, transparent); }
 .st.live { color: var(--lr-live); }
@@ -778,7 +779,8 @@ details.fold > :not(summary) { margin: 0 18px 14px; }
 .rec-state-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .rec-state-row .spacer { flex: 1; }
 .card-title { font-size: var(--lr-fs-body); font-weight: 600; margin: 0; padding: 12px 18px 0; }
-.files-table td, .files-table th[scope="row"] { vertical-align: top; padding-top: 10px; padding-bottom: 10px; }
+/* 名前（2行）・状態の印・量・処理・操作ボタンの1行目を同じ基線に揃える（上揃えだと部品ごとの行箱の差で縦がずれる） */
+.t.files-table td, .t.files-table tbody th[scope="row"] { vertical-align: baseline; padding-top: 10px; padding-bottom: 10px; }
 .storage-location { margin: 0; }
 .rec-table .who .cell2 { max-width: 360px; }
 .menu-note { margin: 2px 10px 6px; max-width: 260px; font-size: var(--lr-fs-caption); color: var(--lr-text-muted); white-space: normal; }
