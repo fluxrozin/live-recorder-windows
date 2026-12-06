@@ -4,7 +4,7 @@ from pathlib import Path
 
 
 def _authored_version() -> str:
-    # インストールメタデータは PEP 440 で 0.1.0a3 に正規化されるため、画面と API は pyproject.toml の表記を使う。
+    # インストールメタデータは PEP 440 で 0.1.0a4 に正規化されるため、画面と API は pyproject.toml の表記を使う。
     for parent in Path(__file__).resolve().parents:
         pyproject = parent / "pyproject.toml"
         if pyproject.is_file() and (parent / "src" / "live_recorder_windows").is_dir():

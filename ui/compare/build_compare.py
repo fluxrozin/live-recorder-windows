@@ -158,7 +158,7 @@ def shell(v, active, body, style="side"):
                 f'<div class="tr">{rec_top()}{fresh}</div></header><main class="mn">{body}</main></div>')
     group = NAV_GROUP[active]
     crumb = f'<span class="mut">{group}</span><span class="mut">/</span><b>{NAV_LABEL[active]}</b>'
-    foot = '<div class="sf"><div>LiveRecorder v0.1.0-alpha.3</div><div class="num">ポート 8082</div></div>'
+    foot = '<div class="sf"><div>LiveRecorder v0.1.0-alpha.4</div><div class="num">ポート 8082</div></div>'
     return (f'<div class="sh {style}"><aside class="sb">{brand(v)}<nav class="nv" aria-label="主要ナビゲーション">{nav}</nav>{foot}</aside>'
             f'<div class="mc"><header class="tb"><div class="cr">{crumb}</div><div class="tr">{rec_top()}{pause}{fresh}</div></header>'
             f'<main class="mn">{body}</main></div></div>')
