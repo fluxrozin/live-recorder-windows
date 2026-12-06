@@ -10,13 +10,15 @@
   {% if s.active and not s.stopping %}<button type="button" class="btn btn-sm btn-danger" data-stop="{{ s.id }}" data-name="{{ s|who(true) }}">停止</button>{% endif %}
   <span class="spacer"></span>
   {% if s.retitle and s.retitle.allowed %}<button type="button" class="btn btn-sm" data-retitle="{{ s.id }}" data-files="{{ s.retitle.files }}" data-old="{{ s.retitle.old_name }}" data-new="{{ s.retitle.new_name }}">ファイル名をタイトルに合わせる</button>{% endif %}
+  {# アーカイブ削除はメニューに隠さず状態の行に直接置く（2026-12-06 利用者判断）。押せない理由はボタンの横に出す。
+     取得中は停止ボタンがあり理由が自明なため、理由の文は省く。 #}
+  {% set archive_note = s.archive.reason if s.archive.reason and not (s.active or s.live_activity) else "" %}
+  {% if archive_note %}<span class="sub muted rec-archive-note" id="archive-del-note" role="status">{{ archive_note }}</span>{% endif %}
+  <button type="button" class="btn btn-sm btn-danger" data-open="archive-del-dialog"{{ ' disabled' if not s.archive.allowed }}{{ ' aria-describedby="archive-del-note"'|safe if archive_note }}>{{ "削除を再試行…" if s.archive.state == "incomplete" else "アーカイブを削除…" }}</button>
   <details class="menu pop" data-view-id="recording-menu">
     <summary class="btn btn-sm ghost btn-icon" aria-label="この録画のその他の操作">{{ ui.icon("more") }}</summary>
     <div class="menu-body pop-body right">
       <button type="button" data-copy-target="session-id">セッションIDをコピー</button>
-      <hr class="menu-sep">
-      <button type="button" class="danger" data-open="archive-del-dialog"{{ ' disabled' if not s.archive.allowed }}>{{ "削除を再試行…" if s.archive.state == "incomplete" else "アーカイブを削除…" }}</button>
-      {% if s.archive.reason %}<p class="menu-note" role="status">{{ s.archive.reason }}</p>{% endif %}
     </div>
   </details>
 </div>

@@ -796,4 +796,4 @@ details.fold > :not(summary) { margin: 0 18px 14px; }
 .t.files-table td, .t.files-table tbody th[scope="row"] { vertical-align: baseline; padding-top: 10px; padding-bottom: 10px; }
 .storage-location { margin: 0; }
 .rec-table .who .cell2 { max-width: 360px; }
-.menu-note { margin: 2px 10px 6px; max-width: 260px; font-size: var(--lr-fs-caption); color: var(--lr-text-muted); white-space: normal; }
+.rec-archive-note { max-width: 360px; }

@@ -114,6 +114,11 @@ def test_recordings_list_matrix_need_views_and_search(tmp_path):
         assert "<title>mizuki_lab | 録画 | LiveRecorder</title>" in detail
         assert detail.count('scope="rowgroup"') == 3 and "CUDAのメモリが不足しました（架空）" in detail
         assert 'aria-current="page">概要' in detail and "セッションIDをコピー" in detail
+        # アーカイブ削除は「…」メニューに隠さず、状態の行に直接置く（2026-12-06 利用者判断）。
+        status = detail[detail.index('class="rec-state-row"'):detail.index('data-view-id="recording-menu"')]
+        assert 'class="btn btn-sm btn-danger" data-open="archive-del-dialog"' in status
+        menu = detail[detail.index('data-view-id="recording-menu"'):detail.index('aria-label="録画の記録"')]
+        assert "archive-del-dialog" not in menu
     finally:
         engine.dispose()
 
