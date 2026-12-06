@@ -14,6 +14,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 from .files import checked_local_path
@@ -127,6 +128,7 @@ class Secrets:
 
     def __init__(self, root: Path):
         self.path = checked_local_path(root / ".env")
+        self._write_lock = threading.Lock()  # 同じプロセス内の保存・削除は順に処理する（ファイルロックは待たない）
         self.reload()
         self._encrypt_plaintext()
         self.stored = self._saved.copy()
@@ -191,7 +193,7 @@ class Secrets:
         """各秘密行を transform(name, stored) で置き換える（None なら行を消す）。未知行と順序は保つ。"""
         lock = self.path.with_name(".env.lock")
         lock.touch(exist_ok=True)
-        with exclusive(lock):
+        with self._write_lock, exclusive(lock):
             lines = self.path.read_text(encoding="utf-8").splitlines() if self.path.is_file() else []
             kept: list[str] = []
             seen = False

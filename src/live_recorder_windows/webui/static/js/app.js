@@ -2645,13 +2645,16 @@
       if (selected) row.setAttribute("aria-current", "true"); else row.removeAttribute("aria-current");
     }
   }
-  // 1280px未満はパネルがドロワー（一覧の上に重なる）。出している間は一覧側とフィルターを inert にして、Tab が背面へ出ないようにする。
+  // 1280px未満はパネルがドロワー（一覧の上に重なる）。出している間は背面（一覧・絞り込み・左のサイドバー）を inert にして、Tab が背面へ出ないようにする。
   const drawerQuery = matchMedia("(width < 1280px)");
   function syncDrawerInert() {
     const panel = $("#streamer-panel");
     const on = Boolean(panel && !panel.hidden && drawerQuery.matches);
-    // 一覧の領域と、同じ main 内の見出し・絞り込みなど（パネルの外）。サイドバーは対象にしない。
-    const outside = [regionEl("streamers"), ...[...(streamerSplit?.parentElement?.children || [])].filter((el) => el !== streamerSplit)];
+    // 一覧の領域と、同じ main 内の見出し・絞り込みなど（パネルの外）、スクリムの下になるサイドバーとスキップリンク。
+    const outside = [
+      regionEl("streamers"), $(".sidebar"), $(".skip"),
+      ...[...(streamerSplit?.parentElement?.children || [])].filter((el) => el !== streamerSplit),
+    ];
     for (const el of outside) if (el) el.inert = on;
   }
   drawerQuery.addEventListener("change", syncDrawerInert);

@@ -97,6 +97,24 @@ def test_pipeline_makes_partial_complement_and_overlap(tmp_path):
     assert res["overlap_candidate_count"] >= 2
 
 
+def test_overlap_is_not_added_when_host_cue_speaker_is_unknown(tmp_path):
+    """所属cueの話者が不明なら別人と判断できないので、重複発話を足さない（R-3、安全側）。"""
+
+    def emb_without_cue11(wav, mf, spans):
+        out = _fake_emb(wav, mf, spans)
+        out.pop(11, None)  # cue11 の埋め込みが取れず、話者不明になる
+        return out
+
+    res = run_worker_pipeline(tmp_path / "x.wav", _request(), pyannote_fn=_fake_py,
+                              embed_fn=emb_without_cue11, reasr_fn=_fake_reasr)
+    std = {e["cue_id"]: e for e in res["standard_events"]}
+    assert std[11]["speaker_id"] is None
+    assert res["overlap_candidate_count"] >= 1
+    assert not [e for e in res["recovered_events"] if e.get("merge_op") == "overlap"]
+    assert res["overlap_count"] == 0
+    assert "相づち" not in [e["text"] for e in res["recovered_events"]]
+
+
 def test_merge_partial_complements_guards():
     base = {"cue_id": 1, "start_ms": 1000, "end_ms": 2000, "text": "あ", "speaker_role": "target_candidate",
             "speaker_id": "T01", "asr_quality": "normal", "ambiguous_conflict": False}

@@ -370,9 +370,10 @@ def run_worker_pipeline(
                 role, sid = "unknown", None
         overlap_cue = utt.get("overlap_cue_id")
         if overlap_cue is not None:
-            # 重複発話は、話者が確定し、所属cueの話者と別人のときだけ採用する（同じ発話の別読みを重ねない）
+            # 重複発話は、両方の話者が確定し、所属cueの話者と別人のときだけ採用する（同じ発話の別読みを重ねない）。
+            # 所属cueの話者が不明なら別人と判断できないので、安全側で追加しない
             host_sid = speaker_by_cue.get(int(overlap_cue))
-            if sid is None or role == "unknown" or sid == host_sid:
+            if sid is None or role == "unknown" or host_sid is None or sid == host_sid:
                 continue
         recovered_events.append({
             **({"merge_op": "overlap"} if overlap_cue is not None else {}),

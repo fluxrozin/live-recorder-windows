@@ -127,6 +127,62 @@ def test_secret_write_and_delete_run_off_the_event_loop(tmp_path, monkeypatch):
         engine.dispose()
 
 
+# ------------------------------------------------------------ R-2 同時保存
+def test_concurrent_secret_writes_are_serialised_in_process(tmp_path, monkeypatch):
+    import contextlib
+    import threading
+
+    from live_recorder_windows import secrets_env
+
+    real = secrets_env.exclusive
+
+    @contextlib.contextmanager
+    def slow(path):
+        with real(path):
+            threading.Event().wait(0.05)  # 保存が重なる時間を作る
+            yield
+
+    monkeypatch.setattr(secrets_env, "exclusive", slow)
+    store = secrets_env.Secrets(tmp_path)
+    names = [f"LIVE_RECORDER_R2_{i}" for i in range(6)]
+    errors: list[BaseException] = []
+    start = threading.Barrier(len(names))
+
+    def save(name):
+        start.wait()
+        try:
+            store.write(name, f"v-{name}")
+        except BaseException as exc:  # noqa: BLE001 - 失敗を集めて検査する
+            errors.append(exc)
+
+    workers = [threading.Thread(target=save, args=(name,)) for name in names]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    assert errors == []
+    reloaded = secrets_env.Secrets(tmp_path)
+    assert all(reloaded.get(name) == f"v-{name}" for name in names)
+
+
+def test_secret_write_busy_from_another_process_is_a_409(tmp_path, monkeypatch):
+    from live_recorder_windows.runtime import Busy
+
+    service, engine, client, headers, _ = _client(tmp_path)
+    try:
+        def busy(*_a):
+            raise Busy("対象を排他できません")
+
+        monkeypatch.setattr(service.secrets, "write", busy)
+        ref = "twitcasting_client_id_env"
+        saved = client.put(f"/api/v1/credentials/{ref}", headers=headers, json={"value": "abc"})
+        deleted = client.delete(f"/api/v1/credentials/{ref}", headers=headers)
+        assert saved.status_code == 409 and deleted.status_code == 409
+        assert "更新中" in saved.text
+    finally:
+        engine.dispose()
+
+
 # ------------------------------------------------------------ P-9 巻き戻しの控え
 def _plan(tmp_path):
     src = tmp_path / "src.bin"
@@ -273,3 +329,15 @@ def test_narrow_widths_fold_columns_and_drawer_contract():
     menu = js.split("details.menu[open]\");\n    if (menu)")[1].split("\n")[0]
     assert "event.preventDefault()" in menu  # メニューの Esc はパネルへ渡さない
     assert "!event.defaultPrevented && !$(\"dialog[open]\")" in js
+
+
+# ------------------------------------------------------------ R-4・R-5（実ブラウザの確認は別途。ここは回帰の目印）
+def test_drawer_inert_covers_sidebar():
+    js = (WEBUI / "static" / "js" / "app.js").read_text(encoding="utf-8")
+    body = js.split("function syncDrawerInert() {")[1].split("\n  }\n")[0]
+    assert '$(".sidebar")' in body and '$(".skip")' in body  # スクリムの下のサイドバーへ Tab が出ない
+
+
+def test_streamer_reason_is_narrowed_below_1440_without_panel():
+    css = (WEBUI / "static" / "css" / "app.css").read_text(encoding="utf-8")
+    assert "@media (width < 1440px) { .streamer-table .monitor-reason { max-width: 130px; } }" in css

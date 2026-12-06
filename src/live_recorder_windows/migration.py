@@ -56,6 +56,10 @@ class Skip(Exception):
     """この録画は移行せず、理由を結果に残す。"""
 
 
+class RollbackIncomplete(RuntimeError):
+    """戻せなかった控えが残っている。上書きしないよう、この実行を止める。"""
+
+
 # ------------------------------------------------------------ 途中経過
 def _journal_path(control: Path) -> Path:
     return checked_local_path(control / MIGRATION_JOURNAL)
@@ -282,6 +286,8 @@ def migrate_session(engine, control: Path, root: Path, session_id: str, *, activ
     """1件を移す。移した計画を返し、移す物が無ければ None。移せない理由は Skip。"""
     root = checked_local_path(root)
     with session_work_lock(session_id):
+        if _journal_path(control).exists():  # 前回の控えを新しい計画で上書きしない
+            raise RollbackIncomplete("前回の移行の後始末が残っています。再起動後に再試行してください")
         plan = _plan(engine, control, root, root.stat().st_dev, session_id, active)
         if plan is None:
             return None
@@ -289,10 +295,13 @@ def migrate_session(engine, control: Path, root: Path, session_id: str, *, activ
         try:
             _move(plan, control, progress)
             _commit(engine, plan)  # 1トランザクション。失敗時はDBが変わらないので戻してよい
-        except BaseException:
-            if not _rollback(plan):  # 戻せなかった物があれば控えを残し、次回起動で再試行する
+        except BaseException as exc:
+            stuck = _rollback(plan)
+            if not stuck:
                 _write_journal(control, None)
-            raise
+                raise
+            # 戻せなかった物があれば控えを残し、次回起動で再試行する。同じ実行も止める
+            raise RollbackIncomplete(f"移行を戻せなかったファイルがあります: {', '.join(stuck)}") from exc
         plan["phase"] = "committed"
         _write_journal(control, plan)
         _finish(plan, control)
@@ -473,6 +482,10 @@ class StorageMigrator:
                     )
                     with self._lock:
                         self._latest["migrated"] += 1
+                except RollbackIncomplete as exc:
+                    logger.warning("storage migration stopped session=%s: %s", session_id, exc)
+                    state, reason = "failed", str(exc)
+                    break
                 except (Skip, OSError, ValueError, RuntimeError) as exc:
                     logger.warning("storage migration skipped session=%s: %s", session_id, exc)
                     with self._lock:

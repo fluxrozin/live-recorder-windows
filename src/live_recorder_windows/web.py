@@ -40,6 +40,7 @@ from .logs import LEVELS as LOG_LEVELS
 from .logs import LOG_ORIGINS, read_logs
 from .monitor import max_patrol_interval_seconds
 from .recorder import METRICS_INTERVAL_MS, MODE_LABEL, REQUEST_ID, SERVICE_LABEL, Rejected
+from .runtime import Busy
 from .secrets_env import ALL_LABELS, LABELS, SPEECH_LABELS, SecretEnvironmentLocked
 from .streamers import StreamerError, avatar_mark
 from .tiktok import USER_NOT_FOUND_REASON
@@ -2114,6 +2115,8 @@ class Web:
             await asyncio.to_thread(self.service.secrets.write, name, value)
         except SecretEnvironmentLocked as exc:
             raise Rejected(409, str(exc)) from exc
+        except Busy as exc:  # 別プロセスが .env を更新中
+            raise Rejected(409, "認証情報を別の処理が更新中です。少し待ってから再度保存してください") from exc
         except ValueError as exc:
             raise Rejected(422, str(exc)) from exc
         logger.info("credential updated ref=%s", ref)
@@ -2125,6 +2128,8 @@ class Web:
             await asyncio.to_thread(self.service.secrets.write, name, None)
         except SecretEnvironmentLocked as exc:
             raise Rejected(409, str(exc)) from exc
+        except Busy as exc:  # 別プロセスが .env を更新中
+            raise Rejected(409, "認証情報を別の処理が更新中です。少し待ってから再度削除してください") from exc
         except ValueError as exc:
             raise Rejected(422, str(exc)) from exc
         logger.info("credential deleted ref=%s", ref)

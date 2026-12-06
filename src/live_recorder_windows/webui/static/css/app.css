@@ -775,8 +775,10 @@ details.fold > :not(summary) { margin: 0 18px 14px; }
 @media (width < 1280px) { .split.has-panel .col-wide { display: table-cell; } }
 /* 1280px未満は最終配信を畳み（詳細パネルで確認できる）、今すぐ確認と名前の幅を残す */
 @media (width < 1280px) { .streamer-table .col-last-live, .split.has-panel .streamer-table .col-last-live { display: none; } }
-/* 1280px未満：録画数の列も畳み（行末のメニューの「録画を見る」で確認できる）、状態の理由の幅を絞って、1024px で表が横にあふれないようにする */
-@media (width < 1280px) { .streamer-table .col-rec, .split.has-panel .streamer-table .col-rec { display: none; } .streamer-table .monitor-reason { max-width: 130px; } }
+/* 1280px未満：録画数の列も畳む（行末のメニューの「録画を見る」で確認できる） */
+@media (width < 1280px) { .streamer-table .col-rec, .split.has-panel .streamer-table .col-rec { display: none; } }
+/* 1440px未満：状態の理由の幅を絞り、1024〜1439px で表が横にあふれないようにする（1280px以上は録画列も残る） */
+@media (width < 1440px) { .streamer-table .monitor-reason { max-width: 130px; } }
 /* 詳細パネルを横に並べている間（1280px以上）も、状態の理由の幅を絞って一覧の横あふれを避ける */
 .split.has-panel .streamer-table .monitor-reason { max-width: 130px; }
 /* 1280px未満：録画一覧のサイズ列を畳む（録画の詳細で確認できる） */
