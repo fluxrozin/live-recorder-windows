@@ -84,10 +84,13 @@
   state.timeLabel = (fresh?.textContent.match(/(\d{2}:\d{2}:\d{2})/) || [])[1] || clock(new Date());
   function showFresh() {
     if (!fresh) return;
-    root.dataset.stale = String(state.stale);
+    // 値が変わったときだけ書く（部分更新のたびに同じ文字を書き直すと、その都度描き直しになる）
+    const stale = String(state.stale);
+    if (root.dataset.stale !== stale) root.dataset.stale = stale;
+    if (fresh.dataset.stale !== stale) fresh.dataset.stale = stale;
     const time = state.timeLabel || clock(state.lastOk);
-    fresh.dataset.stale = String(state.stale);
-    fresh.textContent = state.stale ? `古い情報の可能性（最終取得 ${time}）` : `表示時点 ${time}`;
+    const text = state.stale ? `古い情報の可能性（最終取得 ${time}）` : `表示時点 ${time}`;
+    if (fresh.textContent !== text) fresh.textContent = text;
   }
   function markOk(name) {
     state.failed.delete(name);
@@ -153,9 +156,10 @@
     updateBrand(shown);
     const navRec = $("#nav-rec-count");
     if (navRec) {
-      navRec.hidden = unconfirmed || !shown;
+      const hide = Boolean(unconfirmed || !shown);
+      if (navRec.hidden !== hide) navRec.hidden = hide;
       const n = navRec.querySelector("[data-n]");
-      if (n && shown) n.textContent = String(shown);
+      if (n && shown) replaceText(n, String(shown));
     }
     const top = $("#top-badge");
     const key = `${shown}:${Boolean(state.stopping)}:${Boolean(state.processing)}:${unconfirmed}`;
@@ -280,6 +284,33 @@
     if (active && el.contains(active) && active.matches("input:not([type=checkbox]):not([type=radio]), select, textarea")) return true;
     return readingSelection(el);
   }
+  // 新しい部分HTMLが今の表示と同じ形（要素名・子の数）なら、差のある文字と属性だけを直す。
+  // 開閉状態（details の open）は保ち、入力欄を含む領域や形が違うときは false を返して全置換に任せる。
+  function patchRegion(el, html) {
+    if (el.querySelector("input, select, textarea")) return false;
+    const next = document.createElement("template");
+    next.innerHTML = html;
+    const same = (a, b) => {
+      if (a.nodeType !== b.nodeType || a.nodeName !== b.nodeName || a.childNodes.length !== b.childNodes.length) return false;
+      for (let i = 0; i < a.childNodes.length; i += 1) if (!same(a.childNodes[i], b.childNodes[i])) return false;
+      return true;
+    };
+    const holder = { nodeType: 1, nodeName: "#region", childNodes: el.childNodes };
+    if (!same(holder, { nodeType: 1, nodeName: "#region", childNodes: next.content.childNodes })) return false;
+    const apply = (a, b) => {
+      if (a.nodeType !== Node.ELEMENT_NODE) {
+        if (a.nodeValue !== b.nodeValue) a.nodeValue = b.nodeValue;
+        return;
+      }
+      for (const { name } of [...a.attributes]) {
+        if (!b.hasAttribute(name) && !(name === "open" && a.nodeName === "DETAILS")) a.removeAttribute(name);
+      }
+      for (const { name, value } of b.attributes) if (a.getAttribute(name) !== value) a.setAttribute(name, value);
+      for (let i = 0; i < a.childNodes.length; i += 1) apply(a.childNodes[i], b.childNodes[i]);
+    };
+    for (let i = 0; i < el.childNodes.length; i += 1) apply(el.childNodes[i], next.content.childNodes[i]);
+    return true;
+  }
   function schedule(delay) {
     clearTimeout(state.timer);
     if (!state.dirty.size) return;
@@ -327,7 +358,8 @@
         const expanded = new Set($$(details, el).filter((node) => node.open).map(detailKey));
         const active = document.activeElement;
         const heldFocus = active && el.contains(active) ? focusKey(active) : null;
-        el.innerHTML = content;
+        // 構造が同じなら変わった文字と属性だけを書き換える（毎秒の全置換で画面全体を描き直さない）。
+        if (!patchRegion(el, content)) el.innerHTML = content;
         syncExtendedNav();
         if (name === "recording_detail") restoreSyncDrafts(el);
         restoreNotices(el);
@@ -1133,8 +1165,8 @@
       const target = $(`[data-nav-count="${key}"]`);
       const raw = source.dataset[key === "users" ? "navUsers" : "navFilm"];
       if (!target) continue;
-      target.hidden = raw === "";
-      if (raw !== "") target.textContent = Number(raw).toLocaleString("en-US");
+      if (target.hidden !== (raw === "")) target.hidden = raw === "";
+      if (raw !== "") replaceText(target, Number(raw).toLocaleString("en-US"));
     }
   }
   function syncInstant() {
@@ -1150,8 +1182,9 @@
   }
   function restoreNotices(scope) {
     for (const item of $$("[data-action-notice]", scope)) {
-      item.textContent = actionNotices.get(item.dataset.actionNotice) || "";
-      item.hidden = !item.textContent;
+      const text = actionNotices.get(item.dataset.actionNotice) || "";
+      if (item.textContent !== text) item.textContent = text;
+      if (item.hidden !== !text) item.hidden = !text;
     }
   }
   function actionNotice(key, message) {

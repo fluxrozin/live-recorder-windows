@@ -14,7 +14,7 @@
   <div class="banner warn health-alert" role="status"><span class="ic" aria-hidden="true">!</span>
     <div><div class="t1">{{ h.platform|svc }} · {{ h.kind_label }}が連続 {{ h.streak }} 回失敗</div>
       <div class="t2 break-anywhere">最終 {{ h.last_failure_at|dt("%Y/%m/%d %H:%M") }}{% if h.last_reason %} · {{ h.last_reason }}{% endif %}{% if h.last_success_at %} · 最終成功 {{ h.last_success_at|dt("%Y/%m/%d %H:%M") }}{% endif %}</div></div>
-    <div class="actions"><a class="btn btn-sm ghost" href="/system/logs?level=WARNING">ログ</a>{% if h.kind == "recording" %}<a class="btn btn-sm ghost" href="#streamlink-howto">更新手順</a>{% endif %}</div></div>
+    <div class="actions"><a class="btn btn-sm ghost" href="/system/logs?level=WARNING">ログ</a></div></div>
   {% endfor %}
   {% if hv.services %}
   <div class="card table-wrap" tabindex="0" role="region" aria-label="取得の健全性の表（横にスクロールできます）"><table class="t health-table">
@@ -47,10 +47,6 @@
       <thead><tr><th scope="col">時刻</th><th scope="col">対象</th><th scope="col">理由</th></tr></thead>
       <tbody>{% for f in failures %}<tr><td class="num nowrap">{{ f.at|dt("%Y/%m/%d %H:%M:%S") }}</td><td>{{ f.platform|svc }} · {{ f.account }}</td><td class="break-anywhere">{{ f.reason }}</td></tr>{% endfor %}</tbody></table></div>
     {% else %}<p class="sub muted">記録された取得失敗はありません（この実行中のみ保持）。</p>{% endif %}
-  </details>
-  <details class="card fold" id="streamlink-howto" data-view-id="streamlink-howto">
-    <summary><span class="card-title">録画が続けて失敗するとき（Streamlink の更新手順）</span></summary>
-    <p class="sub">Streamlink（{{ sys.streamlink }}）がサービス側の変更に追いついていない可能性があります。<a href="https://github.com/streamlink/streamlink/releases" referrerpolicy="no-referrer">公式リリース</a>で対象サービスの修正を確認し、開発用環境で <code>pyproject.toml</code> の採用版を更新して <code>uv lock --upgrade-package streamlink</code> と <code>uv sync --locked</code> を実行します。専用環境で録画を検証した版を、運用停止中に反映します。</p>
   </details>
 </section>
 <section class="section" aria-labelledby="speech-title">

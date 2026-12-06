@@ -180,10 +180,11 @@ def test_acquisition_health_is_shown_on_system_and_dashboard(tmp_path):
         table = table[:table.index("</table>")]
         assert table.count("<tr>") == 3  # 見出し＋2サービス
         assert all(f'<th scope="col">{label}</th>' in table for label in ("監視", "録画", "コメント", "署名"))
-        # 連続失敗は表の上の帯に理由と導線（録画だけ更新手順）、表のセルは回数だけ
+        # 連続失敗は表の上の帯に理由とログへの導線、表のセルは回数だけ。Streamlink の更新手順は画面に置かない
         alert = system[system.index("health-alert"):system.index('class="t health-table"')]
         assert "TikTok · 録画が連続 4 回失敗" in alert and "No playable streams found（架空 3）" in alert
-        assert 'href="#streamlink-howto"' in alert and "連続 4 回" in table
+        assert 'href="/system/logs?level=WARNING"' in alert and "連続 4 回" in table
+        assert "streamlink-howto" not in system and "更新手順" not in system
         assert table.index("TikTok") < table.index("ツイキャス")  # 異常のあるサービスが先頭
         # 連続失敗に達しない最終失敗の理由は折りたたみの一覧に出す
         folded = system[system.index("処理ごとの最終失敗"):]
