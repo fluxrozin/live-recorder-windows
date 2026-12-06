@@ -4,7 +4,7 @@
 {% set base_q = {'platform': platform, 'monitoring': monitoring, 'q': q} %}
 <div class="head">
   <h1>配信者</h1>
-  <span class="muted head-meta">{{ view_counts[""]|num }}名 · 監視中 {{ (view_counts[""] - view_counts["off"])|num }}</span>
+  <span class="muted head-meta" data-list-head>{{ view_counts[""]|num }}名 · 監視中 {{ (view_counts[""] - view_counts["off"])|num }}</span>
   <span class="spacer"></span>
   <div class="seg order-mode" role="group" aria-label="並べ替え" data-config-rev="{{ config_revision }}">
     <button type="button" data-order-mode="default" aria-pressed="{{ 'true' if order_mode == 'default' else 'false' }}">既定順</button>
@@ -25,7 +25,7 @@
   <span class="spacer"></span>
   <nav class="seg" aria-label="表示">
     {% for key, label in [("", "すべて"), ("live", "配信中"), ("error", "エラー"), ("off", "監視OFF")] %}
-    <a href="/streamers?{{ qs(base_q, view=key) }}"{% if view == key %} aria-current="page"{% endif %}>{{ label }}<span class="n">{{ view_counts[key]|num }}</span></a>
+    <a data-count-key="{{ key }}" href="/streamers?{{ qs(base_q, view=key) }}"{% if view == key %} aria-current="page"{% endif %}>{{ label }}<span class="n">{{ view_counts[key]|num }}</span></a>
     {% endfor %}
   </nav>
   {% if q or platform or monitoring %}<a class="btn btn-sm ghost" href="/streamers{% if view %}?view={{ view }}{% endif %}">条件を解除</a>{% endif %}

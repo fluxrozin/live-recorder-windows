@@ -286,6 +286,7 @@
   }
   // 新しい部分HTMLが今の表示と同じ形（要素名・子の数）なら、差のある文字と属性だけを直す。
   // 開閉状態（details の open）は保ち、入力欄を含む領域や形が違うときは false を返して全置換に任せる。
+  let onCuesPatched = () => {};
   function patchRegion(el, html) {
     if (el.querySelector("input, select, textarea")) return false;
     const next = document.createElement("template");
@@ -359,7 +360,12 @@
         const active = document.activeElement;
         const heldFocus = active && el.contains(active) ? focusKey(active) : null;
         // 構造が同じなら変わった文字と属性だけを書き換える（毎秒の全置換で画面全体を描き直さない）。
-        if (!patchRegion(el, content)) el.innerHTML = content;
+        // 属性・文字だけの書き換えは childList の MutationObserver を動かさないため、状態を戻す処理を明示的に呼ぶ。
+        if (patchRegion(el, content)) {
+          const cues = $("[data-region='subtitle-cues']");
+          if (cues && (el === cues || el.contains(cues) || cues.contains(el))) onCuesPatched();
+          if (name === "streamers") markStreamerSelection();
+        } else el.innerHTML = content;
         syncExtendedNav();
         if (name === "recording_detail") restoreSyncDrafts(el);
         restoreNotices(el);
@@ -368,6 +374,7 @@
         if (heldFocus) restoreFocus(el, heldFocus);
         if (name === "head") syncInstant();
         if (name === "shell-side") syncNavCounts(el);
+        if (name === "streamers" || name === "recordings") syncListCounts(el);
         if (name === "subtitle-status") {
           applyViewerSavedOffset(el);
           syncExtendedAssSamples();
@@ -733,14 +740,15 @@
     });
     const cues = $("[data-region='subtitle-cues']");
     if (cues) {
-      new MutationObserver(() => {
+      onCuesPatched = () => {
         syncExtendedAssSamples();
         if (!speechPlaying || paintSpeech()) return;
         const playing = speechPlaying;
         const regenerated = $$("[data-speech-preview]", cues)
           .some((button) => button.dataset.speechPreview === playing.segment && button.dataset.gen !== playing.gen);
         if (regenerated) stopSpeech();
-      }).observe(cues, { childList: true, subtree: true });
+      };
+      new MutationObserver(() => onCuesPatched()).observe(cues, { childList: true, subtree: true });
     }
   }
 
@@ -1167,6 +1175,28 @@
       if (!target) continue;
       if (target.hidden !== (raw === "")) target.hidden = raw === "";
       if (raw !== "") replaceText(target, Number(raw).toLocaleString("en-US"));
+    }
+  }
+  // 一覧の見出し件数・表示の切替の件数・録画中の案内は部分更新の領域の外にあるため、部分応答の data-* から写す。
+  function syncListCounts(scope) {
+    const source = $("[data-list-counts]", scope);
+    if (!source) return;
+    const head = $("[data-list-head]");
+    if (head && source.dataset.head) replaceText(head, source.dataset.head);
+    let counts = {};
+    try { counts = JSON.parse(source.dataset.counts || "{}"); } catch { /* 読めなければ件数は据え置く */ }
+    for (const link of $$("a[data-count-key] .n")) {
+      const key = link.parentElement.dataset.countKey;
+      if (key in counts) replaceText(link, Number(counts[key]).toLocaleString("en-US"));
+    }
+    if (source.dataset.running !== undefined) {
+      const banner = $("[data-running-banner]");
+      const running = Number(source.dataset.running);
+      if (banner) {
+        banner.hidden = running === 0;
+        const n = $("[data-running-n]", banner);
+        if (n) replaceText(n, String(running));
+      }
     }
   }
   function syncInstant() {
@@ -2471,7 +2501,7 @@
   document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") return;
     const menu = event.target.closest?.("details.menu[open]");
-    if (menu) { menu.open = false; $("summary", menu).focus(); }
+    if (menu) { event.preventDefault(); menu.open = false; $("summary", menu).focus(); } // 他の Esc 処理（詳細パネル・試聴）へ渡さない
   });
 
   // 行全体のリンク：操作要素以外のクリックで行の名前リンクへ移る（配信者の行は詳細パネル側で扱う）。
@@ -2615,6 +2645,16 @@
       if (selected) row.setAttribute("aria-current", "true"); else row.removeAttribute("aria-current");
     }
   }
+  // 1280px未満はパネルがドロワー（一覧の上に重なる）。出している間は一覧側とフィルターを inert にして、Tab が背面へ出ないようにする。
+  const drawerQuery = matchMedia("(width < 1280px)");
+  function syncDrawerInert() {
+    const panel = $("#streamer-panel");
+    const on = Boolean(panel && !panel.hidden && drawerQuery.matches);
+    // 一覧の領域と、同じ main 内の見出し・絞り込みなど（パネルの外）。サイドバーは対象にしない。
+    const outside = [regionEl("streamers"), ...[...(streamerSplit?.parentElement?.children || [])].filter((el) => el !== streamerSplit)];
+    for (const el of outside) if (el) el.inert = on;
+  }
+  drawerQuery.addEventListener("change", syncDrawerInert);
   let panelRequest = 0;
   function closeStreamerPanel() {
     // 読込中の選択も取り消す（閉じたあとに読込が終わってパネルが開き直らないようにする）。
@@ -2626,6 +2666,7 @@
     panel.replaceChildren();
     for (const name of ["data-region", "data-on", "data-src", "aria-label"]) panel.removeAttribute(name);
     streamerSplit.classList.remove("has-panel");
+    syncDrawerInert();
     history.replaceState(null, "", streamerListUrl());
     document.title = "配信者 | LiveRecorder";
     markStreamerSelection();
@@ -2651,7 +2692,8 @@
     if (name) document.title = `${name} | 配信者 | LiveRecorder`;
     markStreamerSelection();
     $("#panel-title", panel)?.setAttribute("tabindex", "-1");
-    if (matchMedia("(max-width: 1279px)").matches) $("#panel-title", panel)?.focus();
+    syncDrawerInert();
+    if (drawerQuery.matches) $("#panel-title", panel)?.focus();
   }
   if (streamerSplit) {
     streamerSplit.addEventListener("click", (event) => {
@@ -2665,9 +2707,15 @@
       openStreamerPanel(link ? link.dataset.panelOpen : row.dataset.streamerId);
     });
     document.addEventListener("keydown", (event) => {
-      if (event.key === "Escape" && !$("dialog[open]") && !event.target.closest?.("details[open]")) closeStreamerPanel();
+      if (event.key === "Escape" && !event.defaultPrevented && !$("dialog[open]") && !event.target.closest?.("details[open]")) closeStreamerPanel();
     });
     new MutationObserver(markStreamerSelection).observe(regionEl("streamers"), { childList: true });
+    // URL を直接開いてパネルが出ている場合も、ドロワーなら背面を止めて最初のフォーカスをパネルへ移す。
+    const initialTitle = $("#streamer-panel:not([hidden]) #panel-title");
+    if (initialTitle) {
+      syncDrawerInert();
+      if (drawerQuery.matches) { initialTitle.setAttribute("tabindex", "-1"); initialTitle.focus(); }
+    }
   }
 
   // ---------- 録画詳細の「一覧へ戻る」：最後に開いた録画一覧（絞り込み・ページ）をセッションに覚えて戻す ----------

@@ -5,11 +5,10 @@
 {% set extra = (1 if mode else 0) + (1 if state else 0) + (1 if date_from or date_to else 0) %}
 <div class="head">
   <h1>録画</h1>
-  <span class="muted head-meta">{{ need_counts[""]|num }}件</span>
+  <span class="muted head-meta" data-list-head>{{ need_counts[""]|num }}件</span>
 </div>
-{% if running %}
-<div class="banner info" role="status"><span class="ic" aria-hidden="true">i</span><span>録画中が {{ running|length }} 件あります。終了するとこの一覧に載ります。</span><a href="/">ホームで確認</a></div>
-{% endif %}
+{# 録画中の案内は領域の外にあるため、常に置いて件数 0 のあいだだけ隠す（app.js の syncListCounts が合わせる）。 #}
+<div class="banner info" role="status" data-running-banner{% if not running %} hidden{% endif %}><span class="ic" aria-hidden="true">i</span><span>録画中が <span data-running-n>{{ running|length }}</span> 件あります。終了するとこの一覧に載ります。</span><a href="/">ホームで確認</a></div>
 {# 絞り込みは変えた時点で反映（検索は入力の区切りで送る）。録画方式・状態・期間はポップオーバーにまとめる。 #}
 <form class="toolbar filters" method="get" action="/recordings" aria-label="録画の絞り込み" data-live-filter>
   <div class="search toolbar-search">{{ ui.icon("search") }}<input class="input" id="rf-q" name="q" type="search" value="{{ q }}" placeholder="配信者ID・タイトルで検索" aria-label="配信者ID・タイトルで検索"></div>
@@ -46,7 +45,7 @@
   <span class="spacer"></span>
   <nav class="seg" aria-label="表示">
     {% for key, label in [("", "すべて"), ("attention", "要対応"), ("active", "処理中")] %}
-    <a href="/recordings?{{ qs(base_q, need=key) }}"{% if need == key %} aria-current="page"{% endif %}>{{ label }}<span class="n">{{ need_counts[key]|num }}</span></a>
+    <a data-count-key="{{ key }}" href="/recordings?{{ qs(base_q, need=key) }}"{% if need == key %} aria-current="page"{% endif %}>{{ label }}<span class="n">{{ need_counts[key]|num }}</span></a>
     {% endfor %}
   </nav>
   {% if q or platform or mode or account or state or date_from or date_to %}<a class="btn btn-sm ghost" href="/recordings{% if need %}?need={{ need }}{% endif %}">条件を解除</a>{% endif %}

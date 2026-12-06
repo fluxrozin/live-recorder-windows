@@ -222,7 +222,8 @@ def main() -> None:
     engine = open_database(data / "live-recorder.sqlite3", 5000)
     if fresh:
         seed(engine, rec if args.scenario != "error" else root / "fixture-media", args.scenario)
-    service = Service(target, settings, engine, True, rec, data_dir=data, state_dir=state, allow_external=False)
+    # error は保存先が使えない状態（recording_ready=False）で起動し、ホームの「録画の保存先が使えません」の帯も観察できる。
+    service = Service(target, settings, engine, args.scenario != "error", rec, data_dir=data, state_dir=state, allow_external=False)
     config = uvicorn.Config(service.app, host="127.0.0.1", port=args.port, lifespan="off", access_log=False)
     server = uvicorn.Server(config)
 

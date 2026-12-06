@@ -71,15 +71,16 @@ def _transcribe_options(
 
 
 def _speech_clips(audio, params: dict) -> list[tuple[float, float]] | None:
-    """基本VADで声のある区間（秒）を求める。VADを使わない設定、またはVADを読めないときは None（全体を認識）。"""
+    """基本VADで声のある区間（秒）を求める。VADを使わない設定、またはVADを読めない・実行に失敗したときは None。
+    None のとき呼び出し側は vad_filter=False で全体を認識する（内部VADも同じ原因で失敗しうるため使わない）。"""
     if not bool(params.get("vad_filter", True)):
         return None
     try:
         from faster_whisper.vad import VadOptions, get_speech_timestamps
+        chunks = get_speech_timestamps(audio, VadOptions(**(params.get("vad_parameters") or {})))
     except Exception as exc:
         sys.stderr.write(f"speech clips unavailable: {exc}\n")
         return None
-    chunks = get_speech_timestamps(audio, VadOptions(**(params.get("vad_parameters") or {})))
     return [(chunk["start"] / 16000, chunk["end"] / 16000) for chunk in chunks]
 
 
@@ -156,6 +157,8 @@ def main() -> int:
         )
 
         clips = _speech_clips(audio, params)
+        if clips is None and bool(params.get("vad_filter", True)):
+            params = {**params, "vad_filter": False}  # 基本VADが使えない。全体を認識する（内部VADも使わない）
         lap("vad")
         raw: list[SpeechCue] = []
         text_count = 0

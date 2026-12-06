@@ -1827,7 +1827,7 @@ class SubtitlePipeline:
         self, tools: MediaTools, video_path: Path, request_payload: dict, timeout: float,
     ) -> tuple[str, dict | None, str]:
         """全編16kHzモノラル中間WAVを1回抽出し、隔離子プロセスで案Aパイプラインを実行する。"""
-        with tempfile.TemporaryDirectory(dir=self.work_dir, prefix=".extended-ass-") as tmpdir:
+        with tempfile.TemporaryDirectory(dir=self.work_dir, prefix=".extended-ass-", ignore_cleanup_errors=True) as tmpdir:
             base = Path(tmpdir)
             wav = base / "intermediate_16k_mono.wav"
             req_file = base / "request.json"
@@ -2128,7 +2128,7 @@ class SubtitlePipeline:
                     end_ms=int(item["end_ms"]),
                     text=str(item["text"]),
                     standard_cue_id=int(item["cue_id"]),
-                    merge_op="split" if item.get("merge_op") == "split" else "standard",
+                    merge_op=item["merge_op"] if item.get("merge_op") in ("split", "partial_complement") else "standard",
                     speaker_role=str(item.get("speaker_role", "unknown")),
                     speaker_id=item.get("speaker_id"),
                     speaker_quality=str(item.get("speaker_quality", "normal")),
@@ -2148,7 +2148,7 @@ class SubtitlePipeline:
                     end_ms=int(item["end_ms"]),
                     text=str(item["text"]),
                     standard_cue_id=None,
-                    merge_op="new",
+                    merge_op="overlap" if item.get("merge_op") == "overlap" else "new",
                     speaker_role=str(item.get("speaker_role", "unknown")),
                     speaker_id=item.get("speaker_id"),
                     speaker_quality=str(item.get("speaker_quality", "normal")),
@@ -2653,12 +2653,12 @@ class SubtitlePipeline:
             events = parsed["events"] if parsed else []
             comment_ids = [e["comment_id"] for e in events if e["kind"] == "comment" and e["comment_id"] is not None]
             authors = {}
-            if comment_ids:
-                authors = {
-                    row.id: row for row in connection.execute(
-                        sa.select(comments).where(comments.c.session_id == seg["session_id"], comments.c.id.in_(comment_ids))
-                    ).all()
-                }
+            for offset in range(0, len(comment_ids), 500):  # SQLite の変数上限を避けるため500件ずつ
+                chunk = comment_ids[offset:offset + 500]
+                for row in connection.execute(
+                    sa.select(comments).where(comments.c.session_id == seg["session_id"], comments.c.id.in_(chunk))
+                ).all():
+                    authors[row.id] = row
         try:
             started = datetime.fromisoformat(seg["started_at"])
         except ValueError:
@@ -2799,7 +2799,7 @@ class SubtitlePipeline:
             raise RuntimeError(f"FFmpegを利用できません: {exc}") from None
         if check_only:
             return None
-        with tempfile.TemporaryDirectory(dir=self.work_dir, prefix=".preview-") as tmpdir:
+        with tempfile.TemporaryDirectory(dir=self.work_dir, prefix=".preview-", ignore_cleanup_errors=True) as tmpdir:
             clip = Path(tmpdir) / "preview.wav"
             try:
                 tools.extract_clip(video, clip, clip_start, clip_end, PREVIEW_TIMEOUT_SECONDS)

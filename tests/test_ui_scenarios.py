@@ -41,8 +41,19 @@ def _service(tmp_path: Path, scenario: str):
     state.mkdir(parents=True, exist_ok=True)
     engine = open_database(data / "live-recorder.sqlite3", 5000)
     ui_fixture.seed(engine, rec if scenario != "error" else root / "fixture-media", scenario)
-    service = Service(target, settings, engine, True, rec, data_dir=data, state_dir=state, allow_external=False)
+    service = Service(target, settings, engine, scenario != "error", rec, data_dir=data, state_dir=state, allow_external=False)
     return service, engine
+
+
+def test_error_scenario_shows_unavailable_recording_root_banner(tmp_path):
+    """保存先が使えない状態（error）では、ホームに閉じられない帯を出す。使える状態では出さない。"""
+    for scenario, expected in (("error", True), ("stress", False)):
+        service, engine = _service(tmp_path, scenario)
+        try:
+            client = TestClient(service.app, base_url=HOST)
+            assert ("録画の保存先が使えません" in client.get("/").text) is expected, scenario
+        finally:
+            engine.dispose()
 
 
 @pytest.mark.parametrize("scenario", ui_fixture.SCENARIOS)

@@ -98,6 +98,13 @@ def run_check(ass_path: Path, speech_srt: Path, comment_srt: Path | None) -> dic
             joined = "".join("".join(r["body"].split()) for r in sorted(split_rows, key=lambda r: r["start_ms"]))
             if len(origs) != 1 or origs[0]["body"] != expected or joined != "".join(expected.split()):
                 text_mismatch.append(cue["index"])
+        comp_rows = [r for r in rows if r["op"] == "partial_complement"]
+        if comp_rows:
+            # 部分補完行は ORIG 注釈が1回だけ原文どおりにあり、補完後の本文が原文（空白除去）を含むこと
+            origs = [n for r in rows for n in r["notes"] if n["note_kind"] == "orig"]
+            body = "".join("".join(r["body"].split()) for r in sorted(comp_rows, key=lambda r: r["start_ms"]))
+            if len(origs) != 1 or origs[0]["body"] != expected or "".join(expected.split()) not in body:
+                text_mismatch.append(cue["index"])
     result = {
         "speech_srt_cues": len(srt_cues),
         "missing_standard_cues": missing,

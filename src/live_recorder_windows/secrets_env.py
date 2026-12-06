@@ -60,11 +60,25 @@ if sys.platform == "win32":
         buffer = ctypes.create_string_buffer(data, len(data))
         return _Blob(len(data), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_char))), buffer
 
+    _crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _blob_ptr = ctypes.POINTER(_Blob)
+    _crypt32.CryptProtectData.argtypes = [
+        _blob_ptr, wintypes.LPCWSTR, _blob_ptr, ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, _blob_ptr,
+    ]
+    _crypt32.CryptProtectData.restype = wintypes.BOOL
+    _crypt32.CryptUnprotectData.argtypes = [
+        _blob_ptr, ctypes.c_void_p, _blob_ptr, ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, _blob_ptr,
+    ]
+    _crypt32.CryptUnprotectData.restype = wintypes.BOOL
+    _kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    _kernel32.LocalFree.restype = ctypes.c_void_p
+
     def _call(function, data: bytes, entropy: bytes) -> bytes:
         source, source_buffer = _blob(data)
         extra, extra_buffer = _blob(entropy)
         out = _Blob()
-        if function is ctypes.windll.crypt32.CryptProtectData:
+        if function is _crypt32.CryptProtectData:
             ok = function(ctypes.byref(source), "LiveRecorder secret", ctypes.byref(extra), None, None,
                           _CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(out))
         else:
@@ -72,14 +86,14 @@ if sys.platform == "win32":
                           _CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(out))
         del source_buffer, extra_buffer
         if not ok:
-            raise SecretUnavailable(f"DPAPI処理に失敗しました（WinError {ctypes.GetLastError()}）")
+            raise SecretUnavailable(f"DPAPI処理に失敗しました（WinError {ctypes.get_last_error()}）")
         try:
             return ctypes.string_at(out.pbData, out.cbData)
         finally:
-            ctypes.windll.kernel32.LocalFree(out.pbData)
+            _kernel32.LocalFree(out.pbData)
 
     def protect(name: str, value: str) -> str:
-        sealed = _call(ctypes.windll.crypt32.CryptProtectData, value.encode("utf-8"), (_ENTROPY + name).encode("ascii"))
+        sealed = _call(_crypt32.CryptProtectData, value.encode("utf-8"), (_ENTROPY + name).encode("ascii"))
         return PREFIX + base64.b64encode(sealed).decode("ascii")
 
     def unprotect(name: str, stored: str) -> str:
@@ -89,7 +103,7 @@ if sys.platform == "win32":
             sealed = base64.b64decode(stored[len(PREFIX):], validate=True)
         except ValueError as exc:
             raise SecretUnavailable("暗号化された値の形式が不正です") from exc
-        plain = _call(ctypes.windll.crypt32.CryptUnprotectData, sealed, (_ENTROPY + name).encode("ascii"))
+        plain = _call(_crypt32.CryptUnprotectData, sealed, (_ENTROPY + name).encode("ascii"))
         try:
             return plain.decode("utf-8")
         except UnicodeDecodeError as exc:

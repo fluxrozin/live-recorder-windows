@@ -17,6 +17,7 @@ DB更新後なら途中経過を消すだけ、DB更新前なら新名を旧名�
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 
 import sqlalchemy as sa
@@ -61,7 +62,10 @@ def _write_journal(control: Path, value: dict | None) -> None:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".pending")
-    temporary.write_bytes(json_bytes(value))
+    with temporary.open("wb") as stream:
+        stream.write(json_bytes(value))
+        stream.flush()
+        os.fsync(stream.fileno())
     temporary.replace(path)
 
 

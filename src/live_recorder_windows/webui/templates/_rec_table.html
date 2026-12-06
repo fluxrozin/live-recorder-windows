@@ -1,12 +1,13 @@
 {% import "_ui.html" as ui %}
 {# 録画一覧：ホームの「最近の録画」と同じ列。時刻は年月日＋時:分、字幕は4種のマトリクス（区間が複数なら最も悪い状態と完了数）。 #}
 {% set params = {"q": q|default(""), "platform": platform, "mode": mode, "account": account|default(""), "state": state|default(""), "need": need|default(""), "date_from": date_from|default(""), "date_to": date_to|default(""), "page_size": size} %}
+<span hidden data-list-counts data-head="{{ need_counts['']|num }}件" data-counts="{{ need_counts|tojson|forceescape }}"{% if running is defined %} data-running="{{ running|length }}"{% endif %}></span>
 <section class="card" aria-labelledby="rec-title">
   <h2 id="rec-title" class="sr-only">録画（{{ total|num }}件）</h2>
   {% if rows %}
   <div class="table-wrap" data-preserve-scroll="recordings">
     <table class="t list rec-table" aria-labelledby="rec-title">
-      <thead><tr><th scope="col">配信</th><th scope="col">開始</th><th scope="col" class="r">長さ</th><th scope="col" class="r">サイズ</th><th scope="col" class="r">コメント</th><th scope="col">結果</th><th scope="col">{{ ui.sub_matrix_head() }}</th></tr></thead>
+      <thead><tr><th scope="col">配信</th><th scope="col">開始</th><th scope="col" class="r">長さ</th><th scope="col" class="r col-size">サイズ</th><th scope="col" class="r">コメント</th><th scope="col">結果</th><th scope="col">{{ ui.sub_matrix_head() }}</th></tr></thead>
       <tbody>
         {% for r in rows %}
         {% set name = r|who(true) %}
@@ -17,7 +18,7 @@
           </div></div></td>
           <td class="num">{{ r.started_at|dt("%Y/%m/%d %H:%M") }}</td>
           <td class="r">{% if r.duration_ms %}{{ r.duration_ms|hms(ms=True) }}{% else %}<span class="faint">—</span>{% endif %}{% if (r.segment_count or 0) > 1 %}<div class="sub muted">{{ r.segment_count }} 区間</div>{% endif %}</td>
-          <td class="r">{% if r.size_bytes %}{{ r.size_bytes|size }}{% else %}<span class="faint">—</span>{% endif %}</td>
+          <td class="r col-size">{% if r.size_bytes %}{{ r.size_bytes|size }}{% else %}<span class="faint">—</span>{% endif %}</td>
           <td class="r">{{ r.comments|num }}{% if r.comment_state and r.comment_state not in ("complete", "active") %}<div class="sub muted">{{ r.comment_state|cmt }}</div>{% endif %}</td>
           <td>{{ ui.rec_result(r) }}</td>
           <td>{{ ui.sub_matrix_cells(r) }}</td>

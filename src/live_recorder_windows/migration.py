@@ -290,8 +290,8 @@ def migrate_session(engine, control: Path, root: Path, session_id: str, *, activ
             _move(plan, control, progress)
             _commit(engine, plan)  # 1トランザクション。失敗時はDBが変わらないので戻してよい
         except BaseException:
-            _rollback(plan)
-            _write_journal(control, None)
+            if not _rollback(plan):  # 戻せなかった物があれば控えを残し、次回起動で再試行する
+                _write_journal(control, None)
             raise
         plan["phase"] = "committed"
         _write_journal(control, plan)
@@ -300,9 +300,10 @@ def migrate_session(engine, control: Path, root: Path, session_id: str, *, activ
 
 
 # ------------------------------------------------------------ 復旧
-def _rollback(plan: dict) -> None:
-    """DB更新前の状態へ戻す。元ファイルは別ボリュームなら無傷、同一ボリュームなら戻す。"""
+def _rollback(plan: dict) -> list[str]:
+    """DB更新前の状態へ戻す。元ファイルは別ボリュームなら無傷、同一ボリュームなら戻す。戻せなかったファイル名を返す。"""
     created = []
+    stuck: list[str] = []
     for item in plan["files"]:
         source, destination = Path(item["src"]), Path(item["dst"])
         try:
@@ -321,9 +322,11 @@ def _rollback(plan: dict) -> None:
                 remove_owned(destination, tuple(item["dst_id"]))
                 created.append(destination)
         except (OSError, ValueError) as exc:
+            stuck.append(destination.name)
             logger.warning("storage migration rollback incomplete session=%s file=%s: %s",
                            plan["session_id"], destination.name, exc)
     _remove_empty_dirs(created, Path(plan["dest_root"]))
+    return stuck
 
 
 def _committed_in_db(engine, plan: dict) -> bool:
@@ -348,7 +351,8 @@ def recover_migration(engine, control: Path) -> str | None:
         _finish(plan, control)
         logger.info("storage migration completed after restart session=%s", plan["session_id"])
         return "completed"
-    _rollback(plan)
+    if _rollback(plan):
+        return None  # 戻せない物が残る。控えを残して次回も試す
     _write_journal(control, None)
     logger.info("storage migration rolled back after restart session=%s", plan["session_id"])
     return "rolled_back"

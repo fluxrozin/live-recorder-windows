@@ -4,7 +4,7 @@
 <div class="streamer-detail" data-streamer-id="{{ r.id }}" data-name="{{ r.display_name }}" data-platform="{{ r.platform }}" data-nid="{{ r.normalized_id }}" data-mon="{{ 'true' if r.monitoring_enabled else 'false' }}" data-rec="{{ 'true' if r.recording_enabled else 'false' }}" data-auto-live="{{ 'true' if r.auto_open else 'false' }}">
   <div class="sidepanel-head">
     {{ ui.avatar(r.display_name, r.platform ~ ":" ~ r.normalized_id) }}
-    <div class="cell2"><h2 id="panel-title">{{ r.display_name }}</h2><span class="sub muted">{{ r.platform|svc }} · @{{ r.normalized_id }}</span></div>
+    <div class="cell2"><h2 id="panel-title" tabindex="-1">{{ r.display_name }}</h2><span class="sub muted">{{ r.platform|svc }} · @{{ r.normalized_id }}</span></div>
     <span class="spacer"></span>
     <a class="btn btn-sm ghost btn-icon" href="/streamers" data-panel-close aria-label="詳細を閉じる">{{ ui.icon("x") }}</a>
   </div>

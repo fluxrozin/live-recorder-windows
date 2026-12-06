@@ -286,10 +286,16 @@ def _log_inclusive(parsed: tuple[datetime, str], zone) -> datetime:
 def _log_exclusive(parsed: tuple[datetime, str], zone) -> datetime:
     wall, precision = parsed
     if precision == "day":
-        nxt = wall.date() + timedelta(days=1)
+        try:
+            nxt = wall.date() + timedelta(days=1)
+        except OverflowError:
+            raise Rejected(422, "日付が扱える範囲を超えています") from None
         return _first_valid_utc(datetime(nxt.year, nxt.month, nxt.day), zone)
     start = _first_valid_utc(wall, zone)
-    return start + (timedelta(minutes=1) if precision == "minute" else timedelta(seconds=1))
+    try:
+        return start + (timedelta(minutes=1) if precision == "minute" else timedelta(seconds=1))
+    except OverflowError:
+        raise Rejected(422, "日付が扱える範囲を超えています") from None
 
 
 def log_when_input(value: str, *, end: bool) -> str:
@@ -975,7 +981,7 @@ class Web:
         return {"closed": closed, "services": services}
 
     def system_model(self, *, with_retry: bool = True):
-        """with_retry=False は失敗の一括再試行の件数（区間の集計）を省く。使うのはシステムの上段（_system_body）だけ。"""
+        """with_retry=False は失敗の一括再試行の件数（区間の集計）を省く。既定（True）で呼ぶのはシステム画面本体と _system_body。省くのは再試行の件数を使わない呼び出し（ダッシュボードの活動・システムの保存先／設定の部分更新・api_system）。"""
         service = self.service
         names = self.settings["credentials"]
         tools = service.tools
@@ -1363,7 +1369,7 @@ class Web:
         )
 
     async def partial_recordings(self, request: Request):
-        return self.render("_rec_table.html", **self._recordings_model(request))
+        return self.render("_rec_table.html", running=self.recorder.active_rows(), **self._recordings_model(request))
 
     @staticmethod
     def _recording_folders(detail: dict) -> None:
@@ -2015,6 +2021,10 @@ class Web:
         unknown = [key for key in values if key not in meta.KEYS]
         if unknown:
             raise Rejected(422, "編集できない設定キーが含まれています", fields={key: "編集できません" for key in unknown})
+        if "paths.recording_root" in values and (
+            self.service.migrator.running or (self.service.reconciler.latest() or {}).get("state") == "running"
+        ):
+            raise Rejected(409, "保存先の移行または照合の実行中は、保存先を変更できません。完了してからやり直してください")
         return await asyncio.to_thread(self._save_settings, revision, values, confirm_expansion)
 
     def _save_settings(self, revision, values, confirm_expansion):
@@ -2101,7 +2111,7 @@ class Web:
         if set(body) != {"value"} or not isinstance(value, str) or not value:
             raise Rejected(422, "値が空です。変更しない場合は送信しないでください")
         try:
-            self.service.secrets.write(name, value)
+            await asyncio.to_thread(self.service.secrets.write, name, value)
         except SecretEnvironmentLocked as exc:
             raise Rejected(409, str(exc)) from exc
         except ValueError as exc:
@@ -2112,7 +2122,7 @@ class Web:
     async def api_secret_delete(self, ref: str, request: Request):
         name = self.secret_name(ref)
         try:
-            self.service.secrets.write(name, None)
+            await asyncio.to_thread(self.service.secrets.write, name, None)
         except SecretEnvironmentLocked as exc:
             raise Rejected(409, str(exc)) from exc
         except ValueError as exc:

@@ -130,6 +130,8 @@ class ExtendedAssMeta:
         "speaker_embedding(wespeaker-resnet34-lm)",
         "local_reasr(faster-whisper)",
         "mixed_cue_split(word_timestamps)",
+        "partial_complement(adjacent_same_speaker)",
+        "overlap_utterance(local_reasr_different_speaker)",
     ])
     rejected_stages: list[str] = field(default_factory=lambda: [
         "3dspeaker-campplus-zh-en(rejected_in_poc)",

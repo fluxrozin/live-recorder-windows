@@ -15,7 +15,7 @@
       <td class="num nowrap">{{ at|dt("%H:%M:%S") }}<div class="sub muted">{{ at|dt("%Y/%m/%d") }}{% if c.kind != "speech" and not c.posted_at %} · 受信時刻{% endif %}</div></td>
       <td>{% if c.kind == "speech" %}<span class="kind kind-speech">発話</span>{% else %}<span class="kind kind-comment">コメント</span>{% endif %}</td>
       {% set name = c|who(true) %}
-      <td class="nowrap">{% if c.kind == "speech" %}<a class="name" href="/recordings/{{ c.session_id }}/timeline?seg={{ c.segment_id }}&amp;kind=speech">{{ name }}</a><div class="sub muted num">{{ c.platform|svc }} · {{ c.start_ms|cue }}</div>
+      <td class="nowrap rec-cell">{% if c.kind == "speech" %}<a class="name" href="/recordings/{{ c.session_id }}/timeline?seg={{ c.segment_id }}&amp;kind=speech">{{ name }}</a><div class="sub muted num">{{ c.platform|svc }} · {{ c.start_ms|cue }}</div>
         {% elif placement %}<a class="name" href="/recordings/{{ c.session_id }}/timeline?seg={{ placement.segment_id }}&amp;kind=comment">{{ name }}</a><div class="sub muted num">{{ c.platform|svc }} · {% if placement.in_file %}{{ placement.start_ms|cue }}{% elif placement.in_gap %}欠落区間{% else %}範囲外{% endif %}</div>
         {% else %}<a class="name" href="/recordings/{{ c.session_id }}/timeline?seg=all">{{ name }}</a><div class="sub muted">{{ c.platform|svc }} · 動画なし</div>{% endif %}</td>
       <td>{{ ui.author(c) }}</td>

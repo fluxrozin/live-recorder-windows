@@ -24,9 +24,11 @@ from .extended_ass_audio import (
     compute_kaldi_fbank,
     effective_speech_ms,
     embedding_scores,
+    find_overlap_candidates,
     find_unrecognized_candidates,
     is_short_unknown,
     l2_normalize,
+    merge_partial_complements,
     normalize_for_reasr,
     powerset_to_speech_and_overlap,
     read_wav_slice_float32,
@@ -184,11 +186,15 @@ def _run_local_reasr(
                 )
                 if reason is None:
                     accepted += 1
-                    results.append({"kind": "recovered", "start_ms": abs_start, "end_ms": abs_end, "text": text})
+                    item = {"kind": "recovered", "start_ms": abs_start, "end_ms": abs_end, "text": text}
+                    if cand.get("overlap_cue_id") is not None:
+                        item["overlap_cue_id"] = int(cand["overlap_cue_id"])
+                    results.append(item)
                 else:
                     reasons.append(reason)
-            # 標準本文の重複として除いた候補は既に標準cueが表しているため注記しない
-            if not accepted and "duplicate_of_standard" not in reasons:
+            # 標準本文の重複として除いた候補は既に標準cueが表しているため注記しない。
+            # 重複発話の候補は標準cueが既にある時間帯なので、採用できなくても注記しない
+            if not accepted and "duplicate_of_standard" not in reasons and cand.get("overlap_cue_id") is None:
                 results.append({
                     "kind": "rejected",
                     "start_ms": int(cand.get("start_ms", pad_s)),
@@ -302,12 +308,24 @@ def run_worker_pipeline(
         standard_cues=cues,
         duration_ms=duration_ms,
     )
+    # 重複発話候補：重なり確率の高い標準cue内の重複区間（サンプル・判定不能cueは除く）
+    overlap_candidates = find_overlap_candidates(
+        speech_prob=speech_prob,
+        overlap_prob=overlap_prob,
+        frame_ms=frame_ms,
+        standard_cues=cues,
+        overlap_ratios=overlap_ratios,
+        skip_cue_ids=set(sample_ids) | {
+            int(ev["cue_id"]) for ev in attr_result["attributed"] if ev.get("ambiguous_conflict")
+        },
+    )
+    speaker_by_cue = {int(ev["cue_id"]): ev.get("speaker_id") for ev in attr_result["attributed"]}
     reasr_error: str | None = None
     reasr_out: list[dict] = []
     try:
         reasr_out = reasr_fn(
             wav_path,
-            candidates,
+            candidates + overlap_candidates,
             str(request["whisper_model_dir"]),
             str(request["language"]),
             str(request["device"]),
@@ -350,7 +368,14 @@ def run_worker_pipeline(
             sim_t, sim_o = embedding_scores(vec, ref_target, other_centroids)
             if suppress_target and role == "target_candidate":
                 role, sid = "unknown", None
+        overlap_cue = utt.get("overlap_cue_id")
+        if overlap_cue is not None:
+            # 重複発話は、話者が確定し、所属cueの話者と別人のときだけ採用する（同じ発話の別読みを重ねない）
+            host_sid = speaker_by_cue.get(int(overlap_cue))
+            if sid is None or role == "unknown" or sid == host_sid:
+                continue
         recovered_events.append({
+            **({"merge_op": "overlap"} if overlap_cue is not None else {}),
             "speaker_short": is_short_unknown(role, utt_dur) and not suppress_target and ref_target is not None,
             "start_ms": int(utt["start_ms"]),
             "end_ms": int(utt["end_ms"]),
@@ -359,7 +384,7 @@ def run_worker_pipeline(
             "speaker_id": sid,
             "speaker_quality": "normal" if role != "unknown" else "uncertain",
             "asr_quality": "normal",
-            "overlap": False,
+            "overlap": overlap_cue is not None,
             "ambiguous_conflict": False,
             "sim_target": sim_t,
             "sim_other": sim_o,
@@ -400,6 +425,12 @@ def run_worker_pipeline(
                 "sample_flagged": False, "sim_target": sim_t, "sim_other": sim_o,
             })
 
+    # 標準cue境界へ隣接する同一話者の補完発話は、標準行へ反映した1行（部分補完）にし、原文をORIG注釈で1回だけ残す
+    standard_events, recovered_events, comp_notes = merge_partial_complements(
+        standard_events=standard_events, recovered_events=recovered_events,
+    )
+    note_events.extend(comp_notes)
+
     for rej in rejected_raw:
         if rej.get("reason") not in NOTE_REJECTION_REASONS:
             continue
@@ -418,6 +449,9 @@ def run_worker_pipeline(
         "sample_excluded_ids": attr_result["excluded_sample_ids"],
         "target_suppressed": suppress_target,
         "reasr_candidate_count": len(candidates),
+        "overlap_candidate_count": len(overlap_candidates),
+        "partial_complement_count": len(comp_notes),
+        "overlap_count": sum(1 for ev in recovered_events if ev.get("merge_op") == "overlap"),
         "split_attempted": len(split_plans),
         "split_count": split_count,
         "reasr_error": reasr_error,

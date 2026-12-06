@@ -331,7 +331,7 @@ class Service:
             "maintenance_pending": maint_kind is not None,
             "maintenance_kind": maint_kind,
             "heartbeat_state": hb_state,
-            "features": {"media_root_ready": self.recording_ready, "recording": "ready" if recording_ok else "held", "external": "held"},
+            "features": {"media_root_ready": self.recording_ready, "recording": "ready" if recording_ok else "held"},
         }, status_code=200 if ready else 503)
 
     def _session_budget(self) -> bool:

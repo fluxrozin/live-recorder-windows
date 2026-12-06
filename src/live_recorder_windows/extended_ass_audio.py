@@ -53,7 +53,15 @@ REASR_MIN_AVG_LOGPROB = -0.65
 REASR_MAX_COMPRESSION_RATIO = 1.2
 
 # 段階C（2026-12-04）：アルゴリズム世代。閾値・特徴量の作り方を変えたら更新し、拡張ASSヘッダーへ出力する
-PIPELINE_VERSION = "planA-e1"
+PIPELINE_VERSION = "planA-e2"
+
+# 部分補完（comp）：標準cue境界へ隣接する同一話者の補完発話を1つの発話へ反映する
+COMP_MAX_GAP_MS = 400
+COMP_MAX_PER_CUE = 2
+# 重複発話（ovl）：重なり確率の高い標準cue内で、別話者の同時発話だけを局所再ASRで拾う
+OVL_MIN_MS = 1_000
+OVL_MIN_RATIO = 0.35
+OVL_MAX_CANDIDATES = 100
 # 有効発話長は pyannote 発話確率 >= 0.50 のフレーム合計（参照サンプルの極短判定に使う）。
 # 埋め込みは区間全体の音声で作る：発話部分だけの埋め込みは2人配信の実録画で相手話者クラスタ（17件）を
 # 消して他話者帰属を0件にしたため採用しない（段階C診断、docs/extended-ass-design.md）
@@ -711,6 +719,130 @@ def find_unrecognized_candidates(
             "duration_ms": end_ms - start_ms,
         })
     return candidates
+
+
+def find_overlap_candidates(
+    *,
+    speech_prob: np.ndarray,
+    overlap_prob: np.ndarray,
+    frame_ms: float,
+    standard_cues: list[dict],
+    overlap_ratios: dict[int, float],
+    skip_cue_ids: set[int] | None = None,
+    min_duration_ms: int = OVL_MIN_MS,
+    pad_ms: int = REASR_PAD_MS,
+    max_candidates: int = OVL_MAX_CANDIDATES,
+) -> list[dict]:
+    """重なり確率の高い標準cue内の連続重複区間（>=1.0s）を局所再ASR候補にする（重複発話 `overlap` 用）。
+
+    候補は所属cueの範囲内へクランプし、`overlap_cue_id` で所属cueを示す。サンプル指定cueと反復ループcueは対象外。
+    """
+    n_frames = min(int(speech_prob.shape[0]), int(overlap_prob.shape[0]))
+    skip = skip_cue_ids or set()
+    hot = (speech_prob[:n_frames] >= 0.50) & (overlap_prob[:n_frames] >= 0.50)
+    out: list[dict] = []
+    for cue in standard_cues:
+        cid = int(cue["index"])
+        c_s, c_e = int(cue["start_ms"]), int(cue["end_ms"])
+        if cid in skip or overlap_ratios.get(cid, 0.0) < OVL_MIN_RATIO:
+            continue
+        if is_repetition_loop_text(str(cue.get("text", "")), c_e - c_s):
+            continue
+        s_f = max(0, int(math.floor(c_s / frame_ms)))
+        e_f = min(n_frames, int(math.ceil(c_e / frame_ms)))
+        idx = s_f
+        while idx < e_f:
+            if not hot[idx]:
+                idx += 1
+                continue
+            run_s = idx
+            while idx < e_f and hot[idx]:
+                idx += 1
+            start_ms = max(c_s, round(run_s * frame_ms))
+            end_ms = min(c_e, round(idx * frame_ms))
+            if end_ms - start_ms < min_duration_ms:
+                continue
+            out.append({
+                "start_ms": start_ms,
+                "end_ms": end_ms,
+                "pad_start_ms": max(c_s, start_ms - pad_ms),
+                "pad_end_ms": min(c_e, end_ms + pad_ms),
+                "duration_ms": end_ms - start_ms,
+                "overlap_cue_id": cid,
+            })
+    out.sort(key=lambda item: -item["duration_ms"])
+    return sorted(out[:max_candidates], key=lambda item: item["start_ms"])
+
+
+def _join_complement(first: str, second: str) -> str:
+    """補完本文を標準本文へつなぐ。英数字どうしが接する場合だけ空白を挟む。"""
+    first, second = first.strip(), second.strip()
+    if first and second and first[-1].isascii() and first[-1].isalnum() and second[0].isascii() and second[0].isalnum():
+        return f"{first} {second}"
+    return f"{first}{second}"
+
+
+def merge_partial_complements(
+    *,
+    standard_events: list[dict],
+    recovered_events: list[dict],
+    max_gap_ms: int = COMP_MAX_GAP_MS,
+) -> tuple[list[dict], list[dict], list[dict]]:
+    """標準cue境界へ隣接する同一話者の補完発話を、標準行へ反映した1行（`partial_complement`）にする。
+
+    戻り値は (標準側イベント, 補完しきれず新規発話として残る補完発話, 元の標準cue原文の ORIG 注釈)。
+    話者が確定していない（話者不明）・別話者・サンプル行・判定不能／反復ループの標準行へは結合しない。
+    """
+    events = [dict(ev) for ev in standard_events]
+    originals: dict[int, dict] = {}
+    merged_count: dict[int, int] = {}
+    remaining: list[dict] = []
+    for utt in sorted(recovered_events, key=lambda item: int(item["start_ms"])):
+        sid = utt.get("speaker_id")
+        if utt.get("merge_op") == "overlap" or not sid or utt.get("speaker_role") == "unknown":
+            remaining.append(utt)
+            continue
+        u_s, u_e = int(utt["start_ms"]), int(utt["end_ms"])
+        best: tuple[int, dict, bool] | None = None
+        for ev in events:
+            if (
+                ev.get("speaker_id") != sid
+                or ev.get("speaker_role") == "target_sample"
+                or ev.get("sample_flagged")
+                or ev.get("ambiguous_conflict")
+                or ev.get("asr_quality") != "normal"
+                or ev.get("merge_op") == "split"
+                or merged_count.get(int(ev["cue_id"]), 0) >= COMP_MAX_PER_CUE
+            ):
+                continue
+            e_s, e_e = int(ev["start_ms"]), int(ev["end_ms"])
+            before = u_e <= e_s + 50 and e_s - u_e <= max_gap_ms
+            after = u_s >= e_e - 50 and u_s - e_e <= max_gap_ms
+            if not (before or after):
+                continue
+            gap = max(0, e_s - u_e) if before else max(0, u_s - e_e)
+            if best is None or gap < best[0]:
+                best = (gap, ev, before)
+        if best is None:
+            remaining.append(utt)
+            continue
+        _gap, ev, before = best
+        cid = int(ev["cue_id"])
+        originals.setdefault(cid, {
+            "note_kind": "orig", "cue_id": cid,
+            "start_ms": int(ev["start_ms"]), "end_ms": int(ev["end_ms"]), "text": str(ev["text"]),
+        })
+        merged_count[cid] = merged_count.get(cid, 0) + 1
+        text = str(utt["text"])
+        if before:
+            ev["text"] = _join_complement(text, str(ev["text"]))
+            ev["start_ms"] = min(int(ev["start_ms"]), u_s)
+        else:
+            ev["text"] = _join_complement(str(ev["text"]), text)
+            ev["end_ms"] = max(int(ev["end_ms"]), u_e)
+        ev["merge_op"] = "partial_complement"
+        ev["overlap"] = bool(ev.get("overlap")) or bool(utt.get("overlap"))
+    return events, remaining, list(originals.values())
 
 
 def filter_reasr_utterance(

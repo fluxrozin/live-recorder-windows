@@ -484,14 +484,17 @@ def test_extended_ass_worker_pipeline_and_cli_exit_codes(tmp_path, monkeypatch):
         wav, base_req, pyannote_fn=fake_py, embed_fn=fake_emb, reasr_fn=fake_reasr,
     )
     assert len(pipe_res["standard_events"]) == 2
-    assert len(pipe_res["recovered_events"]) == 1
-    assert pipe_res["recovered_events"][0]["speaker_role"] == "target_candidate"
-    assert pipe_res["recovered_events"][0]["sim_target"] == 1.0
-    assert pipe_res["pipeline_version"] == "planA-e1"
+    # 補完発話は cue2 の直前（20ms）で同一話者のため、cue2 へ反映した部分補完（comp）1行になる
+    assert pipe_res["recovered_events"] == []
+    comp_row = pipe_res["standard_events"][1]
+    assert comp_row["merge_op"] == "partial_complement" and comp_row["text"] == "補完された発話長い発話"
+    assert comp_row["speaker_role"] == "target_candidate" and comp_row["start_ms"] == 1520
+    assert pipe_res["pipeline_version"] == "planA-e2"
     assert pipe_res["target_suppressed"] is False and pipe_res["sample_excluded_ids"] == []
-    # 発話として聞き取ったが品質基準を満たさなかった候補だけを NOTE 注釈（op=amb）に残し、no_speech は残さない
-    assert [n["note_kind"] for n in pipe_res["note_events"]] == ["amb"]
-    assert "reason=low_logprob" in pipe_res["note_events"][0]["text"]
+    # 原文はORIG注釈で1回だけ残し、品質基準を満たさなかった候補だけを NOTE 注釈（op=amb）に残す（no_speech は残さない）
+    assert [n["note_kind"] for n in pipe_res["note_events"]] == ["orig", "amb"]
+    assert pipe_res["note_events"][0]["text"] == "長い発話" and pipe_res["note_events"][0]["cue_id"] == 2
+    assert "reason=low_logprob" in pipe_res["note_events"][1]["text"]
 
     # 再ASR例外時は reasr_error を記録して標準発話を維持
     def failing_reasr(*_args, **_kwargs):
@@ -508,7 +511,7 @@ def test_extended_ass_worker_pipeline_and_cli_exit_codes(tmp_path, monkeypatch):
     with monkeypatch.context() as mp:
         mp.setattr("live_recorder_windows.extended_ass_worker.run_worker_pipeline", lambda _w, _r: pipe_res)
         assert worker_main([str(wav), str(req_path), str(out_path)]) == 0
-        assert json.loads(out_path.read_text(encoding="utf-8"))["recovered_events"][0]["text"] == "補完された発話"
+        assert json.loads(out_path.read_text(encoding="utf-8"))["standard_events"][1]["text"] == "補完された発話長い発話"
     with monkeypatch.context() as mp:
         mp.setattr("live_recorder_windows.extended_ass_worker.run_worker_pipeline", lambda _w, _r: (_ for _ in ()).throw(RuntimeError("crash")))
         assert worker_main([str(wav), str(req_path), str(out_path)]) == 1

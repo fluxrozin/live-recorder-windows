@@ -549,7 +549,7 @@ html:is([data-stale="true"], [data-hidden="true"]) .st.pulse::before { animation
 /* 字幕4種のマトリクス（列見出しで意味を与え、セルは記号。意味はツールチップと画面外の語） */
 /* 見出し（コメ・音声・統合・拡張）が隣と接して見えないよう、各列に字間を残す */
 .subm, .subm-head { display: inline-grid; grid-template-columns: repeat(4, 30px); gap: 6px; justify-items: center; }
-@media (max-width: 1279px) { .subm, .subm-head { grid-template-columns: repeat(4, 26px); gap: 3px; } }
+@media (width < 1280px) { .subm, .subm-head { grid-template-columns: repeat(4, 26px); gap: 3px; } }
 .subm-head { font-size: 0.65625rem; color: var(--lr-text-muted); font-weight: 400; }
 .g { width: 16px; height: 16px; border-radius: 4px; display: grid; place-items: center; font-size: 10px; font-weight: 600; line-height: 1; }
 .g.ok { background: var(--lr-live-bg); color: var(--lr-live); }
@@ -616,7 +616,7 @@ dl.kv2 { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 
 dl.kv2 dt { color: var(--lr-text-muted); white-space: nowrap; }
 dl.kv2 dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 dl.kv2 > div { display: contents; }
-@media (min-width: 1280px) { dl.kv2.kv2-cols { grid-template-columns: max-content minmax(0, 1fr) max-content minmax(0, 1fr); } }
+@media (width >= 1280px) { dl.kv2.kv2-cols { grid-template-columns: max-content minmax(0, 1fr) max-content minmax(0, 1fr); } }
 /* システム：折りたたみのカード・異常行の導線・監視枠 */
 details.fold > summary { display: flex; align-items: baseline; gap: 10px; padding: 12px 18px; cursor: pointer; list-style: none; }
 details.fold > summary::-webkit-details-marker { display: none; }
@@ -692,7 +692,7 @@ details.fold > :not(summary) { margin: 0 18px 14px; }
 .toast-error { background: var(--lr-error-text); }
 
 /* 1280px未満：配信者の詳細パネルを一覧の上に重ねるドロワーにする */
-@media (max-width: 1279px) {
+@media (width < 1280px) {
   .split.has-panel { grid-template-columns: minmax(0, 1fr); }
   .split .sidepanel { position: fixed; top: 0; right: 0; bottom: 0; width: min(480px, 92vw); max-height: none; border-radius: 0; border-width: 0 0 0 1px; z-index: 40; box-shadow: -12px 0 32px rgb(16 24 40 / 16%); }
   .split.has-panel .scrim { display: block; position: fixed; inset: 0; background: var(--lr-scrim); z-index: 35; }
@@ -714,7 +714,7 @@ details.fold > :not(summary) { margin: 0 18px 14px; }
 .who .cell2 { max-width: 420px; }
 /* 表の自動幅で名前列が潰れないよう、名前の最小幅を確保する */
 .t .who .cell2 { min-width: 8rem; }
-@media (max-width: 1279px) {
+@media (width < 1280px) {
   .t th, .t td, .t tbody th[scope="row"] { padding-left: 10px; padding-right: 10px; }
   .t th:first-child, .t td:first-child { padding-left: 14px; }
   .t th:last-child, .t td:last-child { padding-right: 14px; }
@@ -772,9 +772,17 @@ details.fold > :not(summary) { margin: 0 18px 14px; }
 .sidepanel dl.kv2 { padding: 4px 0 0; }
 /* パネルを開いているときは一覧の補助列を畳み、名前と状態・切替を残す */
 .split.has-panel .col-wide { display: none; }
-@media (max-width: 1279px) { .split.has-panel .col-wide { display: table-cell; } }
+@media (width < 1280px) { .split.has-panel .col-wide { display: table-cell; } }
 /* 1280px未満は最終配信を畳み（詳細パネルで確認できる）、今すぐ確認と名前の幅を残す */
-@media (max-width: 1279px) { .streamer-table .col-last-live, .split.has-panel .streamer-table .col-last-live { display: none; } }
+@media (width < 1280px) { .streamer-table .col-last-live, .split.has-panel .streamer-table .col-last-live { display: none; } }
+/* 1280px未満：録画数の列も畳み（行末のメニューの「録画を見る」で確認できる）、状態の理由の幅を絞って、1024px で表が横にあふれないようにする */
+@media (width < 1280px) { .streamer-table .col-rec, .split.has-panel .streamer-table .col-rec { display: none; } .streamer-table .monitor-reason { max-width: 130px; } }
+/* 詳細パネルを横に並べている間（1280px以上）も、状態の理由の幅を絞って一覧の横あふれを避ける */
+.split.has-panel .streamer-table .monitor-reason { max-width: 130px; }
+/* 1280px未満：録画一覧のサイズ列を畳む（録画の詳細で確認できる） */
+@media (width < 1280px) { .col-size { display: none; } }
+/* 1280px未満：検索結果の「録画」列は長い配信者名を省略して、表の横あふれを避ける */
+@media (width < 1280px) { .search-table .rec-cell .name, .search-table .rec-cell .sub { display: block; max-width: 200px; overflow: hidden; text-overflow: ellipsis; } }
 
 /* 録画詳細（見出し・状態の行・ファイル表） */
 .rec-head { flex-wrap: nowrap; }
