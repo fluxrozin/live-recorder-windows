@@ -1,22 +1,31 @@
 {% import "_ui.html" as ui %}
-{% set params = {"q": q, "author": author, "kind": kind, "platform": platform, "account": account, "session_id": session_id, "date_from": date_from, "date_to": date_to, "order": order, "page_size": size} %}
-<section class="panel panel-flush" aria-labelledby="c-title">
-  <div class="panel-head"><h2 id="c-title">横断検索</h2><span class="muted" data-more-total>全 {{ total|num }} 件</span></div>
+{# 検索結果：タイムラインと同じ列（時刻・種別・投稿者・本文）に「録画」列（配信者と再生位置）を足す。録画名から該当位置のタイムラインを開く。 #}
+{% set params = {"q": q, "author": author, "author_mode": author_mode, "kind": kind, "platform": platform, "account": account, "session_id": session_id, "date_from": date_from, "date_to": date_to, "order": order, "page_size": size} %}
+<section class="section" aria-labelledby="c-title">
+  <div class="section-head"><h2 id="c-title">結果</h2><span class="count" data-more-total>全 {{ total|num }} 件</span></div>
   {% if rows %}
-  <div class="table-wrap" tabindex="0" role="region" aria-label="表（横にスクロールできます）"><table class="table table-comments">
-    <caption class="sr-only">コメントと音声の横断検索結果</caption>
-    <thead><tr><th scope="col">時刻</th><th scope="col">配信者</th><th scope="col">投稿者</th><th scope="col">本文</th></tr></thead>
-    <tbody data-more-rows>{% for c in rows %}<tr data-key="{% if c.kind == 'speech' %}s{{ c.segment_id }}:{{ c.cue_index }}{% else %}c{{ c.id }}{% endif %}">
-      <td class="num nowrap">{% if c.kind == "speech" %}{{ c.posted_at|dt("%m/%d %H:%M:%S") }}<div class="sub">音声</div>{% else %}{{ (c.posted_at or c.received_at)|dt("%m/%d %H:%M:%S") }}{% if not c.posted_at %}<div class="sub">受信時刻（投稿時刻不明）</div>{% endif %}{% endif %}</td>
-      {% set name = c|who(true) %}<td class="nowrap">{% if c.kind == "speech" %}<a href="/subtitles/{{ c.segment_id }}">{{ name }}</a>{% elif homes.get(c.id) %}<a href="/subtitles/{{ homes.get(c.id) }}">{{ name }}</a>{% else %}<a href="/subtitles/session/{{ c.session_id }}">{{ name }}</a>{% endif %}<div class="sub">{{ c.platform|svc }}</div></td>
+  <div class="card table-wrap" tabindex="0" role="region" aria-label="表（横にスクロールできます）"><table class="t search-table">
+    <caption class="sr-only">コメントと発話の横断検索結果</caption>
+    <thead><tr><th scope="col">時刻</th><th scope="col">種別</th><th scope="col">録画</th><th scope="col">投稿者</th><th scope="col">本文</th></tr></thead>
+    <tbody data-more-rows>{% for c in rows %}
+      {% set row_key %}{% if c.kind == 'speech' %}s{{ c.segment_id }}:{{ c.cue_index }}{% else %}c{{ c.id }}{% endif %}{% endset %}
+      {% set placement = placements.get(c.id) %}
+      {% set at = c.posted_at if c.kind == "speech" else (c.posted_at or c.received_at) %}
+    <tr data-key="{{ row_key }}"{% if c.kind == "speech" %} class="is-speech"{% endif %}>
+      <td class="num nowrap">{{ at|dt("%H:%M:%S") }}<div class="sub muted">{{ at|dt("%Y/%m/%d") }}{% if c.kind != "speech" and not c.posted_at %} · 受信時刻{% endif %}</div></td>
+      <td>{% if c.kind == "speech" %}<span class="kind kind-speech">発話</span>{% else %}<span class="kind kind-comment">コメント</span>{% endif %}</td>
+      {% set name = c|who(true) %}
+      <td class="nowrap rec-cell">{% if c.kind == "speech" %}<a class="name" href="/recordings/{{ c.session_id }}/timeline?seg={{ c.segment_id }}&amp;kind=speech">{{ name }}</a><div class="sub muted num">{{ c.platform|svc }} · {{ c.start_ms|cue }}</div>
+        {% elif placement %}<a class="name" href="/recordings/{{ c.session_id }}/timeline?seg={{ placement.segment_id }}&amp;kind=comment">{{ name }}</a><div class="sub muted num">{{ c.platform|svc }} · {% if placement.in_file %}{{ placement.start_ms|cue }}{% elif placement.in_gap %}欠落区間{% else %}範囲外{% endif %}</div>
+        {% else %}<a class="name" href="/recordings/{{ c.session_id }}/timeline?seg=all">{{ name }}</a><div class="sub muted">{{ c.platform|svc }} · 動画なし</div>{% endif %}</td>
       <td>{{ ui.author(c) }}</td>
       <td class="break-anywhere comment-body">{{ c.body }}</td>
     </tr>{% endfor %}</tbody>
   </table></div>
-  {{ ui.more("/subtitles/search", "/partials/subtitles/search", params, page, pages, total, size, rows) }}
+  {{ ui.more("/search", "/partials/search", params, page, pages, total, size, rows) }}
   {% elif page > pages %}
-  <div class="empty"><h2>このページには結果がありません</h2><p><a href="/subtitles/search?{{ qs(params, page=pages) }}">最後のページを表示</a></p></div>
-  {% elif q or author or account or platform or date_from or date_to or kind != "all" %}
-  <div class="empty"><h2>条件に一致する字幕はありません</h2><p><a href="/subtitles/search">条件を解除</a></p></div>
-  {% else %}<div class="empty"><h2>保存された字幕はありません</h2></div>{% endif %}
+  <div class="card empty-state"><b>このページには結果がありません</b><a href="/search?{{ qs(params, page=pages) }}">最後のページを表示</a></div>
+  {% elif q or author or account or platform or session_id or date_from or date_to or kind != "all" %}
+  <div class="card empty-state"><b>条件に一致するコメント・発話はありません</b><a href="/search">条件を解除</a></div>
+  {% else %}<div class="card empty-state"><b>保存されたコメント・発話はまだありません</b></div>{% endif %}
 </section>

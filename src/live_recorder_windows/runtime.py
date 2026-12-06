@@ -399,6 +399,8 @@ def status(target: Target) -> tuple[dict, dict | None]:
                 age = (datetime.now(UTC) - started_dt).total_seconds()
                 if -5.0 <= age <= STARTUP_GRACE_SECONDS:
                     body["state"] = "starting"
+            if body["state"] == "unknown" and _within_graceful_stop_window(target, endpoint):
+                body["state"] = "stopping"
         except (NameError, ValueError, TypeError):
             pass
         return body, None
@@ -409,6 +411,29 @@ def status(target: Target) -> tuple[dict, dict | None]:
         recording_state="unknown" if count is None else ("active" if count else "inactive"),
     )
     return body, endpoint
+
+
+def _within_graceful_stop_window(target: Target, endpoint: dict) -> bool:
+    """Return True while an owned backend is closing HTTP within its graceful stop budget."""
+    instance_id = endpoint.get("instance_id")
+    if not isinstance(instance_id, str) or not instance_id:
+        return False
+    if not target.stop_file.is_file() or not target.stop_intent_file.is_file():
+        return False
+    try:
+        stop_body = read_json(target.stop_file)
+        intent_body = read_json(target.stop_intent_file)
+        if stop_body.get("instance_id") != instance_id or intent_body.get("instance_id") != instance_id:
+            return False
+        if intent_body.get("intent") not in {"manual_stop", _SESSION_STOP_INTENT}:
+            return False
+        budget = endpoint.get("settings", {}).get("runtime", {}).get("shutdown_timeout_seconds", 30)
+        if isinstance(budget, bool) or not isinstance(budget, (int, float)) or not 1 <= float(budget) <= 600:
+            return False
+        stop_age = time.time() - target.stop_file.stat().st_mtime
+        return -5.0 <= stop_age <= float(budget)
+    except (OSError, ValueError, TypeError):
+        return False
 
 
 def _read_owned_busy_endpoint(target: Target) -> dict | None:
@@ -570,6 +595,10 @@ def stop(target: Target) -> dict:
     while time.monotonic() < deadline:
         stopped, current = status(target)
         if stopped["state"] == "stopped":
+            # ロック解放・制御ファイル削除後も、別プロセスのバックエンドが終了処理中の可能性があるため実終了を確認する。
+            if endpoint.get("pid") != os.getpid() and is_owned_process_alive(endpoint)[0]:
+                time.sleep(0.1)
+                continue
             _adopt_legacy_after_stop(target)
             return stopped
         if current and current["instance_id"] != endpoint["instance_id"]:

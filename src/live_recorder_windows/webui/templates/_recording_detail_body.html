@@ -1,61 +1,92 @@
 {% import "_ui.html" as ui %}
-<section class="panel panel-flush" aria-labelledby="segments-title">
-  <div class="panel-head"><h2 id="segments-title">取得区間と3種字幕（{{ s.segments|length }}）</h2>
-    {% for folder in s.segments|selectattr("folder_for_display", "defined")|map(attribute="folder_for_display")|unique %}
-    <div class="storage-location"><span class="sub">保存先フォルダ</span>
-      <span id="media-folder-{{ loop.index }}" class="break-anywhere">{{ folder }}</span>
-      <button type="button" class="btn btn-sm" data-copy-target="media-folder-{{ loop.index }}">パスをコピー</button>
-    </div>
-    {% endfor %}
-    {% if s.comment_excluded %}<p class="sub">セッション全体の範囲外 {{ s.comment_excluded|num }} 件</p>{% endif %}
-    {% if s.platform == "twitcasting" %}<p class="sub">ツイキャスの投稿時刻は秒単位です。</p>{% endif %}</div>
+{# 録画詳細・概要の下半分：「ファイル」表（動画と字幕4種。各行の2段目に実際の管理ファイル名（未作成なら出さない）。区間が複数のときだけ区間の見出しを出す）と欠損・収集の記録。 #}
+{% set archive_pending = s.archive.state in ("running", "incomplete", "unknown", "deleted") %}
+{% macro state(cell) %}<span class="st {{ {'ok': 'ok', 'run': 'run', 'fail': 'err', 'part': 'warn'}.get(cell.cls, 'off') }}">{{ cell.text }}</span>{% endmacro %}
+<section class="section" aria-labelledby="files-title">
+  <div class="section-head"><h2 id="files-title">ファイル</h2>
+    {% if s.segments|length > 1 %}<span class="count">{{ s.segments|length }} 区間</span>{% endif %}
+    <span class="spacer"></span>
+    {% if s.platform == "twitcasting" %}<span class="sub muted">ツイキャスの投稿時刻は秒単位です。</span>{% endif %}
+  </div>
+  {% for folder in s.segments|selectattr("folder_for_display", "defined")|map(attribute="folder_for_display")|unique %}
+  <p class="sub muted storage-location">保存先フォルダ <span id="media-folder-{{ loop.index }}" class="break-anywhere">{{ folder }}</span> <button type="button" class="btn btn-sm ghost" data-copy-target="media-folder-{{ loop.index }}">パスをコピー</button></p>
+  {% endfor %}
+  {# 取得中は区間が確定しておらず、コメントの割当ては確定後に決まる（範囲外と数えない）。 #}
+  {% if s.comment_excluded and not s.active %}<p class="sub muted">コメントのうち、セッション全体の範囲外 {{ s.comment_excluded|num }} 件はどの字幕にも入れていません。</p>{% endif %}
   {% if s.segments %}
-  <div class="table-wrap" data-preserve-scroll="segments" tabindex="0" role="region" aria-label="取得区間と字幕の表"><table class="table">
-    <caption class="sr-only">取得した区間の確定状態と3種字幕</caption>
-    <thead><tr><th scope="col">区間 / ファイル</th><th scope="col">状態</th><th scope="col" class="right">録画時間 / サイズ</th><th scope="col">コメントSRT</th><th scope="col">音声SRT</th><th scope="col">統合ASS</th><th scope="col" class="right">字幕操作</th></tr></thead>
-    <tbody>
+  <div class="card table-wrap" data-preserve-scroll="segments">
+    <table class="t files-table">
+      <caption class="sr-only">動画と字幕4種の状態</caption>
+      <thead><tr><th scope="col">ファイル</th><th scope="col">状態</th><th scope="col" class="r">量</th><th scope="col">処理</th><th scope="col" class="w-act"><span class="sr-only">操作</span></th></tr></thead>
       {% for p in s.segments %}
-      <tr>
-        <td><span class="num">区間{{ p.segment_no }}</span><div class="sub">{{ p.path|fname }}</div></td>
-        <td>{% if p.deletion_media == "absent" %}{{ ui.badge("warn", "削除試行後に媒体不在") }}
-          {% elif p.deletion_media == "verified" and s.archive.state == "incomplete" %}{{ ui.badge("warn", "管理媒体が残存") }}
-          {% elif s.archive.state in ("running", "incomplete", "unknown", "deleted") %}{{ ui.badge("warn", "削除状態の確認待ち") }}
-          {% elif p.state == "valid" %}{{ ui.badge("live", p.state|rec) }}{% elif p.state == "pending" %}{{ ui.badge("idle", "取得中") }}{% else %}{{ ui.badge("warn", p.state) }}{% endif %}{% if p.raw_retained and p.state == "valid" %} {{ ui.badge("warn", "仮ファイル残存") }}{% endif %}</td>
-        <td class="right num nowrap"><div>{{ p.duration_ms|hms(ms=True) }}</div><div class="sub">{{ p.size_bytes|size }}</div></td>
-        <td>{% if s.archive.state in ("running", "incomplete", "unknown", "deleted") %}確認保留{% else %}{{ p.srt_state|srt }}{% endif %}{% if p.srt_error %}<div class="sub">{{ p.srt_error }}</div>{% endif %}</td>
-        <td>{% if s.archive.state in ("running", "incomplete", "unknown", "deleted") %}確認保留{% else %}{{ p.speech_state|sp }}{% endif %}{% if p.speech_error %}<div class="sub">{{ p.speech_error }}</div>{% endif %}</td>
-        <td>{% if s.archive.state in ("running", "incomplete", "unknown", "deleted") %}確認保留{% else %}{{ p.ass_state|ass }}{% endif %}{% if p.ass_omitted_comments %}<div class="sub">省略 {{ p.ass_omitted_comments }} 件</div>{% endif %}{% if p.ass_error %}<div class="sub">{{ p.ass_error }}</div>{% endif %}</td>
-        <td class="right nowrap">
-          {% if p.state == "valid" %}<a class="btn btn-sm" href="/subtitles/{{ p.id }}">字幕を見る</a>{% else %}—{% endif %}
-        </td>
-      </tr>
+      <tbody>
+        {% if s.segments|length > 1 %}<tr class="group"><th scope="rowgroup" colspan="5">区間{{ p.segment_no }}</th></tr>{% endif %}
+        {% set wt = wall_timing(p) %}
+        <tr>
+          <th scope="row"><div class="cell2"><span>動画</span><span class="sub muted break-anywhere">{{ p.path|fname }}</span></div></th>
+          <td>{% if p.deletion_media == "absent" %}<span class="st warn">削除試行後に媒体不在</span>
+            {% elif p.deletion_media == "verified" and s.archive.state == "incomplete" %}<span class="st warn">管理媒体が残存</span>
+            {% elif archive_pending %}<span class="st warn">削除状態の確認待ち</span>
+            {% elif p.state == "valid" %}<span class="st ok">{{ p.state|rec }}</span>{% elif p.state == "pending" %}<span class="st run">取得中</span>{% else %}<span class="st warn">{{ p.state|rec }}</span>{% endif %}
+            {% if p.raw_retained and p.state == "valid" %}<span class="pill warn">仮ファイル残存</span>{% endif %}</td>
+          <td class="r num nowrap">{{ p.duration_ms|hms(ms=True) }}<div class="sub muted">{{ p.size_bytes|size }}</div></td>
+          <td>{% if wt %}<div class="sub muted" title="取得プロセスが動いていた時刻の範囲（壁時計）">取得 {{ wt.started_at|dt("%H:%M:%S") }}–{{ wt.ended_at|dt("%H:%M:%S") }}</div>
+            {% if wt.notice %}<div class="sub sub-warn">再生時間が壁時計より{{ wt.gap_ms|elapsed }}短い</div>{% endif %}
+            {% if wt.shifts %}<div class="sub muted">途中欠落 {{ wt.shifts }} か所</div>{% endif %}{% else %}<span class="faint">—</span>{% endif %}</td>
+          <td class="w-act">{% if p.state == "valid" %}<a class="btn btn-sm ghost" href="/recordings/{{ s.id }}/timeline?seg={{ p.id }}">タイムライン</a>{% endif %}</td>
+        </tr>
+        <tr>
+          <th scope="row"><div class="cell2"><span>コメントSRT</span>{% if p.srt_path %}<span class="sub muted break-anywhere">{{ p.srt_path|fname }}</span>{% endif %}</div></th>
+          <td>{% if archive_pending %}<span class="st warn">確認保留</span>{% else %}{{ state(sub_cell(p.srt_state, "srt_list")) }}{% endif %}</td>
+          <td class="r"><span class="faint">—</span></td>
+          <td>{% if p.srt_error %}<div class="sub">{{ p.srt_error }}</div>{% else %}<span class="faint">—</span>{% endif %}</td>
+          <td class="w-act"></td>
+        </tr>
+        <tr>
+          <th scope="row"><div class="cell2"><span>音声SRT</span>{% if p.speech_path %}<span class="sub muted break-anywhere">{{ p.speech_path|fname }}</span>{% endif %}</div></th>
+          <td>{% if archive_pending %}<span class="st warn">確認保留</span>{% else %}{{ state(sub_cell(p.speech_state, "speech_list")) }}{% endif %}{% if p.speech_state == "running" and p.speech_updated_at %} <span class="sub muted">経過 <span data-elapsed-from="{{ p.speech_updated_at }}">—</span></span>{% endif %}</td>
+          <td class="r"><span class="faint">—</span></td>
+          <td>{% if p.speech_duration_ms and p.speech_state in ("completed", "empty", "failed") %}<div class="sub nowrap" title="モデルの読み込みから認識・公開までの時間">処理 {{ p.speech_duration_ms|elapsed }}</div>{% if p.speech_model %}<div class="sub muted nowrap">{{ p.speech_model }}{% if p.speech_device %} / {{ "GPU" if p.speech_device == "cuda" else "CPU" }}{% endif %}</div>{% endif %}{% endif %}{% if p.speech_error %}<div class="sub">{{ p.speech_error }}</div>{% endif %}{% if not (p.speech_duration_ms or p.speech_error) %}<span class="faint">—</span>{% endif %}</td>
+          <td class="w-act">{% if p.state == "valid" and not archive_pending %}<button type="button" class="btn btn-sm ghost" data-regen-speech="{{ p.id }}" aria-label="音声SRT再生成（区間{{ p.segment_no }}）"{{ ' disabled' if not s.ended_at or p.speech_state in ('pending', 'running') }}>再生成</button>{% endif %}</td>
+        </tr>
+        <tr>
+          <th scope="row"><div class="cell2"><span>統合ASS</span>{% if p.ass_path %}<span class="sub muted break-anywhere">{{ p.ass_path|fname }}</span>{% endif %}</div></th>
+          <td>{% if archive_pending %}<span class="st warn">確認保留</span>{% else %}{{ state(sub_cell(p.ass_state, "ass_list")) }}{% endif %}</td>
+          <td class="r">{% if p.ass_omitted_comments %}<span class="sub muted">省略 {{ p.ass_omitted_comments }} 件</span>{% else %}<span class="faint">—</span>{% endif %}</td>
+          <td>{% if p.ass_error %}<div class="sub">{{ p.ass_error }}</div>{% else %}<span class="faint">—</span>{% endif %}{% if p.ass_needs_regen %}<div class="sub muted">再生成推奨</div>{% endif %}</td>
+          <td class="w-act">{% if p.state == "valid" and not archive_pending %}<button type="button" class="btn btn-sm ghost" data-regen-ass="{{ p.id }}" aria-label="統合ASS再生成（区間{{ p.segment_no }}）"{{ ' disabled' if not s.ended_at or p.ass_state in ('pending', 'running') or p.srt_state in ('pending', 'running') or p.speech_state in ('pending', 'running') }}>再生成</button>{% endif %}</td>
+        </tr>
+        <tr>
+          <th scope="row"><div class="cell2"><span>拡張ASS</span>{% if p.extended_ass_path %}<span class="sub muted break-anywhere">{{ p.extended_ass_path|fname }}</span>{% endif %}</div></th>
+          <td>{% if archive_pending %}<span class="st warn">確認保留</span>{% else %}{{ state(sub_cell(p.extended_ass_state, "ext_list")) }}{% endif %}{% if p.extended_ass_state == "running" and p.extended_ass_updated_at %} <span class="sub muted">経過 <span data-elapsed-from="{{ p.extended_ass_updated_at }}">—</span></span>{% endif %}{% if p.extended_ass_path and p.extended_ass_needs_regen %} <span class="pill warn">再生成必要</span>{% endif %}</td>
+          <td class="r"><span class="faint">—</span></td>
+          <td>{% if p.extended_ass_duration_ms and p.extended_ass_state in ("completed", "partial", "failed") %}<div class="sub nowrap" title="音声の抽出から話者推定・公開までの時間">処理 {{ p.extended_ass_duration_ms|elapsed }}</div>{% endif %}{% if p.extended_ass_error %}<div class="sub">{{ p.extended_ass_error }}</div>{% endif %}{% if not (p.extended_ass_duration_ms or p.extended_ass_error) %}<span class="faint">—</span>{% endif %}</td>
+          <td class="w-act">{% if p.state == "valid" and p.extended_ass_path %}<a class="btn btn-sm ghost" href="/recordings/{{ s.id }}/timeline?seg={{ p.id }}&amp;view=extended">開く</a>{% endif %}</td>
+        </tr>
+      </tbody>
       {% endfor %}
-    </tbody></table></div>
-  {% else %}<div class="empty"><p>確定した区間はまだありません。</p></div>{% endif %}
+    </table>
+  </div>
+  {% else %}<div class="card empty-state"><b>確定した区間はまだありません</b></div>{% endif %}
 </section>
 {% if s.gaps %}
-<section class="panel panel-flush" aria-labelledby="gaps-title">
-  <div class="panel-head"><h2 id="gaps-title">欠損・中断記録（{{ s.gaps|length }}）</h2></div>
-  <div class="table-wrap" data-preserve-scroll="gaps" tabindex="0" role="region" aria-label="欠損と中断の表"><table class="table">
-    <caption class="sr-only">録画およびコメント収集の欠損・中断記録</caption>
-    <thead><tr><th scope="col">種別</th><th scope="col">区分</th><th scope="col">開始 — 終了</th><th scope="col">理由</th></tr></thead>
-    <tbody>
-      {% for g in s.gaps %}
-      <tr>
-        <td>{{ "録画" if g.job_kind == "recording" else "コメント" }}</td>
-        <td>{{ {"confirmed": "確定欠損", "tail_candidate": "終了間際の未確認区間", "manual_stop": "手動停止", "worker_restart": "ワーカー再起動", "boundary_unknown": "境界未照合"}.get(g.gap_kind, "未確認区間") }}</td>
-        <td class="num nowrap">{% if g.started_at %}{{ g.started_at|dt("%Y/%m/%d %H:%M:%S") }}{% elif g.gap_kind == "manual_stop" or g.reason == "manual_stop" %}手動停止のため不明{% else %}開始不明{% endif %} — {% if g.ended_at %}{{ g.ended_at|dt("%Y/%m/%d %H:%M:%S") }}{% elif g.gap_kind == "manual_stop" or g.reason == "manual_stop" %}手動停止のため不明{% else %}終了未確認{% endif %}</td>
-        <td>{% set gap_labels = {"manual_stop": "利用者による停止", "worker_restart": "アプリの再起動", "preroll_only": "配信前映像のみ", "recording_reconnect": "録画の再接続", "empty_recording_attempt": "録画データなし", "written_media_start_unconfirmed": "録画の開始位置を確認できません"} %}{{ gap_labels.get(g.reason) or gap_labels.get(g.reason.split(":")[0], "ログに原因を残しています") }}<div class="sub"><a href="/logs?q={{ s.id }}">ログで確認</a></div></td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table></div>
+<section class="section" aria-labelledby="gaps-title">
+  <div class="section-head"><h2 id="gaps-title">欠損・中断記録</h2><span class="count">{{ s.gaps|length }}</span></div>
+  <div class="card table-wrap" data-preserve-scroll="gaps">
+    <table class="t">
+      <caption class="sr-only">録画およびコメント収集の欠損・中断記録</caption>
+      <thead><tr><th scope="col">種別</th><th scope="col">区分</th><th scope="col">開始 — 終了</th><th scope="col">理由</th></tr></thead>
+      <tbody>
+        {% for g in s.gaps %}
+        <tr>
+          <td>{{ "録画" if g.job_kind == "recording" else "コメント" }}</td>
+          <td>{{ {"confirmed": "確定欠損", "tail_candidate": "終了間際の未確認区間", "manual_stop": "手動停止", "worker_restart": "ワーカー再起動", "boundary_unknown": "境界未照合"}.get(g.gap_kind, "未確認区間") }}</td>
+          <td class="num nowrap">{% if g.started_at %}{{ g.started_at|dt("%Y/%m/%d %H:%M:%S") }}{% elif g.gap_kind == "manual_stop" or g.reason == "manual_stop" %}手動停止のため不明{% else %}開始不明{% endif %} — {% if g.ended_at %}{{ g.ended_at|dt("%Y/%m/%d %H:%M:%S") }}{% elif g.gap_kind == "manual_stop" or g.reason == "manual_stop" %}手動停止のため不明{% else %}終了未確認{% endif %}</td>
+          <td>{% set gap_labels = {"manual_stop": "利用者による停止", "worker_restart": "アプリの再起動", "preroll_only": "配信前映像のみ", "recording_reconnect": "録画の再接続", "empty_recording_attempt": "録画データなし", "written_media_start_unconfirmed": "録画の開始位置を確認できません"} %}{{ gap_labels.get(g.reason) or gap_labels.get(g.reason.split(":")[0], "ログに原因を残しています") }} <a href="/recordings/{{ s.id }}/logs">ログで確認</a></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
 </section>
 {% endif %}
-
-<section class="panel" aria-labelledby="archive-operation-title">
-  <div class="panel-head"><h2 id="archive-operation-title">アーカイブの削除</h2></div>
-  {% if s.archive.reason %}<p role="status">{{ s.archive.reason }}</p>{% endif %}
-  <p>動画、すべての字幕、コメント、録画履歴をまとめて削除します。空になった日付フォルダと配信者フォルダも外します。</p>
-  <button type="button" class="btn btn-danger" data-open="archive-del-dialog"{{ ' disabled' if not s.archive.allowed }}>{{ "削除を再試行" if s.archive.state == "incomplete" else "アーカイブを削除" }}</button>
-</section>

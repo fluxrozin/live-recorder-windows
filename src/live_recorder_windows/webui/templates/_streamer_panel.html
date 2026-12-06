@@ -1,0 +1,68 @@
+{% import "_ui.html" as ui %}
+{# 配信者の詳細パネル。切替・確認・編集・削除は一覧の行と同じ data 属性で同じ処理につなぐ。 #}
+{% set history_url = "/recordings?platform=" ~ r.platform ~ "&account=" ~ ((r.platform ~ "/" ~ r.normalized_id)|urlencode) %}
+<div class="streamer-detail" data-streamer-id="{{ r.id }}" data-name="{{ r.display_name }}" data-platform="{{ r.platform }}" data-nid="{{ r.normalized_id }}" data-mon="{{ 'true' if r.monitoring_enabled else 'false' }}" data-rec="{{ 'true' if r.recording_enabled else 'false' }}" data-auto-live="{{ 'true' if r.auto_open else 'false' }}">
+  <div class="sidepanel-head">
+    {{ ui.avatar(r.display_name, r.platform ~ ":" ~ r.normalized_id) }}
+    <div class="cell2"><h2 id="panel-title" tabindex="-1">{{ r.display_name }}</h2><span class="sub muted">{{ r.platform|svc }} · @{{ r.normalized_id }}</span></div>
+    <span class="spacer"></span>
+    <a class="btn btn-sm ghost btn-icon" href="/streamers" data-panel-close aria-label="詳細を閉じる">{{ ui.icon("x") }}</a>
+  </div>
+  <div class="panel-actions">
+    <button type="button" class="btn btn-sm" data-check-streamer="{{ r.id }}"{{ ' disabled' if not r.monitoring_enabled }}>今すぐ確認</button>
+    <button type="button" class="btn btn-sm" data-edit-streamer="{{ r.id }}">編集</button>
+    <details class="menu pop" data-view-id="panel-menu-{{ r.id }}">
+      <summary class="btn btn-sm ghost btn-icon" aria-label="{{ r.display_name }} のその他の操作">{{ ui.icon("more") }}</summary>
+      <div class="menu-body pop-body">
+        <a href="{{ history_url }}">録画一覧で見る</a>
+        <hr class="menu-sep">
+        <button type="button" class="danger" data-del-streamer="{{ r.id }}" data-del-name="{{ r.display_name }}">削除…</button>
+      </div>
+    </details>
+  </div>
+  <span class="field-error" data-action-notice="check:{{ r.id }}" role="status" hidden></span>
+  <div class="panel-state">
+    {% set act = r.active_session %}
+    {% if act and act.stopping %}<span class="st warn">停止を受付中</span>
+    {% elif act and act.recording %}<span class="st rec pulse">録画中</span>{% if act.registered %} <a href="/recordings/{{ act.id }}">録画を開く</a>{% endif %}
+    {% elif act %}<span class="st cmt pulse">コメント収集中</span>
+    {% elif r.auto_hold %}<span class="st warn">{{ r.auto_hold }}</span>
+    {% else %}{% set kind, label = monitor_badge(r.monitor_state, r.last_error) %}<span class="st {{ {'live': 'live', 'error': 'err', 'warn': 'warn'}.get(kind, 'off') }}">{{ label }}</span>{% endif %}
+    {{ ui.row_toggle("data-toggle-mon", r.id, r.monitoring_enabled, "監視", r.display_name ~ " の監視") }}
+    {{ ui.row_toggle("data-toggle-rec", r.id, r.recording_enabled, "自動録画", r.display_name ~ " の自動録画（コメント収集含む）", not r.monitoring_enabled) }}
+  </div>
+  {% if r.monitoring_enabled and r.monitor_state in ("ERROR", "UNKNOWN") and r.last_error %}
+  <p class="sub monitor-reason">{{ r.last_error|probe_reason }}{% if (r.consecutive_failures or 0) > 1 %}（連続 {{ r.consecutive_failures }} 回）{% endif %}</p>
+  {% endif %}
+  <p class="sub muted">最終確認 {% if r.last_checked_at %}<time datetime="{{ r.last_checked_at }}">{{ r.last_checked_at|dt("%Y/%m/%d %H:%M:%S") }}</time>{% set rel = r.last_checked_at|ago %}{% if rel %}（{{ rel }}）{% endif %}{% else %}未確認{% endif %}</p>
+  <section class="card facts" aria-label="統計">
+    <div><span class="k">録画</span><span class="v">{{ stats.sessions|num }}</span></div>
+    <div><span class="k">合計の長さ</span><span class="v">{{ stats.duration_ms|hms(ms=True) }}</span></div>
+    <div><span class="k">サイズ</span><span class="v">{{ stats.size_bytes|size }}</span></div>
+    <div><span class="k">コメント</span><span class="v">{{ stats.comments|num }}</span></div>
+  </section>
+  <section class="section" aria-labelledby="sd-history-title">
+    <div class="section-head"><h2 id="sd-history-title">録画</h2><span class="count">{{ stats.sessions|num }}</span><span class="spacer"></span><a class="more" href="{{ history_url }}">録画一覧で見る</a></div>
+    {% if history %}
+    <div class="card"><table class="t">
+      <thead><tr><th>配信・開始</th><th class="r">長さ</th><th>結果</th></tr></thead>
+      <tbody>
+        {% for h in history %}
+        <tr class="row-link" data-session="{{ h.id }}">
+          <td><div class="cell2"><a class="name clip" href="/recordings/{{ h.id }}">{{ (h.title or "")|trim or "無題" }}</a><span class="sub muted num">{{ h.started_at|dt("%Y/%m/%d %H:%M") }}</span></div></td>
+          <td class="r">{% if h.duration_ms %}{{ h.duration_ms|hms(ms=True) }}{% else %}<span class="faint">—</span>{% endif %}</td>
+          <td>{{ ui.rec_result(h) }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table></div>
+    {% else %}
+    <div class="card empty-state"><b>終了した録画はまだありません</b></div>
+    {% endif %}
+  </section>
+  <dl class="kv2">
+    <dt>最終配信</dt><dd class="num">{{ r.last_live_at|dt("%Y/%m/%d %H:%M") if r.last_live_at else "記録なし" }}</dd>
+    <dt>最終録画</dt><dd class="num">{{ r.last_recorded_at|dt("%Y/%m/%d %H:%M") if r.last_recorded_at else "記録なし" }}</dd>
+    <dt>登録</dt><dd class="num">{{ r.created_at|dt("%Y/%m/%d") }}</dd>
+  </dl>
+</div>

@@ -1,0 +1,17 @@
+{# システム・状態タブの最下段：構成（2列の定義リスト）。 #}
+<section class="section" aria-labelledby="config-title">
+  <div class="section-head"><h2 id="config-title">構成</h2></div>
+  <div class="card">
+    <dl class="kv2 kv2-cols">
+      <div><dt>稼働時間</dt><dd class="num">{{ sys.uptime|hms }}</dd></div>
+      <div><dt>診断の結果</dt><dd>{{ {"ok": "正常", "partial": "一部要確認", "unavailable": "確認できません", "target_mismatch": "対象が一致しません"}.get(diag.status, "未確認") }} <span class="sub muted num">{{ diag.observed_at|dt }}</span></dd></div>
+      <div><dt>コード版</dt><dd class="num">{{ diag.code_revision or "—" }}</dd></div>
+      <div><dt>FFmpeg / ffprobe</dt><dd class="num">{% if sys.tools %}{{ sys.tools.release }}（HTTPS {{ "対応" if sys.tools.https else "非対応" }}）{% else %}<span class="st err">確認できません</span> {{ sys.tools_error }}{% endif %}</dd></div>
+      <div><dt>Streamlink</dt><dd class="num">{{ sys.streamlink }}</dd></div>
+      <div><dt>前回中断した取得</dt><dd class="num">{{ sys.interrupted }} 件（起動時に照合）</dd></div>
+      <div><dt>トレイ・自動起動</dt><dd>{% if diag.components.tray and diag.components.tray.autostart and diag.components.tray.autostart.registered %}{% if diag.components.tray.target_match %}登録済み{% else %}登録済み（このアプリとは別の起動先）{% endif %}{% else %}未登録（このアプリ単独でも動きます）{% endif %}</dd></div>
+      <div><dt>実行対象</dt><dd>{{ "専用の試験環境" if sys.dedicated else "通常運用" }}</dd></div>
+      <div><dt>インスタンスID</dt><dd class="num break-anywhere">{{ sys.instance_id }}</dd></div>
+    </dl>
+  </div>
+</section>

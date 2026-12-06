@@ -1,0 +1,31 @@
+{# 要対応：原因と次の操作を1か所に。初回は同じ位置に「はじめに」。何もなければ区画を出さない。 #}
+{% if attention.setup %}
+{% set done = attention.setup|selectattr("done")|list|length %}
+<section class="section" aria-labelledby="attention-title">
+  <div class="section-head"><h2 id="attention-title">はじめに</h2><span class="count">{{ done }} / {{ attention.setup|length }} 完了</span></div>
+  <ol class="card inbox">
+    {% for step in attention.setup %}
+    <li{% if step.done %} class="done"{% endif %}>
+      <span class="ic {{ 'ok' if step.done else 'step' }}" aria-hidden="true">{{ "✓" if step.done else loop.index }}</span>
+      <div class="cell2"><span class="t1">{{ step.title }}</span><span class="t2">{{ step.detail }}</span></div>
+      <span class="actions"><a class="btn btn-sm{{ ' btn-primary' if step.primary and not step.done }}{{ ' ghost' if step.done }}" href="{{ step.href }}">{{ step.label }}</a></span>
+    </li>
+    {% endfor %}
+  </ol>
+</section>
+{% endif %}
+{% if attention.entries %}
+{% set hid = "issues-title" if attention.setup else "attention-title" %}
+<section class="section" aria-labelledby="{{ hid }}">
+  <div class="section-head"><h2 id="{{ hid }}">要対応</h2><span class="count">{{ attention.entries|length }}</span></div>
+  <ul class="card inbox">
+    {% for item in attention.entries %}
+    <li>
+      <span class="ic {{ item.level }}" aria-hidden="true">{{ "i" if item.level == "info" else "!" }}</span>
+      <div class="cell2"><span class="t1"><span class="sr-only">{{ {"err": "エラー：", "warn": "注意：", "info": "お知らせ："}[item.level] }}</span>{{ item.title }}</span>{% if item.detail %}<span class="t2">{{ item.detail }}</span>{% endif %}</div>
+      <span class="actions">{% for label, href, kind in item.links %}<a class="btn btn-sm{{ ' ' ~ kind if kind }}" href="{{ href }}">{{ label }}</a>{% endfor %}</span>
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}

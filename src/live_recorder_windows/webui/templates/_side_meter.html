@@ -1,0 +1,8 @@
+{# サイドバー下部の保存先メーターとナビの件数。件数は data-nav-* から app.js がナビへ写す。 #}
+<span hidden data-nav-users="{{ nav_counts.get('users', '') }}" data-nav-film="{{ nav_counts.get('film', '') }}"></span>
+{% if shell_capacity %}{% set cap = shell_capacity %}
+<a class="side-meter" href="/system#storage-title" title="録画の保存先の使用量">
+  <span class="side-meter-row"><span>保存先</span><span class="num">{% if cap.free is not none %}空き {{ cap.free|size }}{% else %}未確認{% endif %}</span></span>
+  <meter class="meter-line{{ ' meter-over' if cap.low }}" min="0" max="100" value="{{ cap.percent or 0 }}" aria-hidden="true"></meter>
+</a>
+{% endif %}

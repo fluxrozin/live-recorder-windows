@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from live_recorder_windows import cli, streamlink_child
+from live_recorder_windows import cli, health, streamlink_child
 from live_recorder_windows.capture import Broadcast, BroadcastIdentityConflict
 from live_recorder_windows.configuration import read_toml
 from live_recorder_windows.database import broadcasts, open_database, segments, sessions
@@ -457,6 +457,9 @@ def test_speech_worker_rejects_arguments_and_empty_audio(tmp_path, monkeypatch):
         handle.setsampwidth(2)
         handle.setframerate(16000)
     monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=lambda *a, **k: object()))
+    # main() は HF の環境変数を設定・削除する。後続の試験へ漏らさないよう、元の値へ戻す対象に登録する。
+    for key in ("HF_HUB_OFFLINE", "HF_HOME", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "LIVE_RECORDER_HF_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(sys, "argv", ["speech_worker", str(wav), str(tmp_path), "ja", "cpu", "int8", "{}"])
     assert worker.main() == 0
 
@@ -472,6 +475,32 @@ def test_streamer_api_rejects_incomplete_changes(tmp_path):
         assert client.post("/api/v1/streamers", json={}, headers=headers).status_code == 422
         assert client.patch("/api/v1/streamers/1", json={}, headers=headers).status_code == 422
         assert client.patch("/api/v1/streamers/999999", json={"display_name": "なし"}, headers=headers).status_code == 404
+    finally:
+        engine.dispose()
+
+
+def test_health_endpoint_reports_recording_warnings_and_withholds_them_during_shutdown(tmp_path):
+    target, settings, recording = _dedicated(tmp_path, 18185)
+    data, state, _ = target.directories(settings)
+    engine = open_database(data / "live-recorder.sqlite3", 5000)
+    try:
+        service = Service(target, settings, engine, True, recording, data_dir=data, state_dir=state)
+        client = TestClient(service.app, base_url="http://127.0.0.1:18185")
+        for _ in range(3):
+            health.record(engine, "tiktok", "recording", False, "fixture failure")
+            health.record(engine, "twitcasting", "comment", False, "fixture failure")
+
+        service.last_heartbeat -= settings["runtime"]["heartbeat_unhealthy_seconds"]
+        response = client.get("/api/v1/health")
+        assert response.status_code == 200
+        assert response.json()["streamlink_warning_services"] == ["tiktok"]
+        assert response.json()["heartbeat_state"] == "unhealthy"
+
+        service.stopping = True
+        response = client.get("/api/v1/health")
+        assert response.status_code == 503
+        assert response.json()["streamlink_warning_services"] is None
+        assert response.json()["recording_count"] is None
     finally:
         engine.dispose()
 
@@ -508,23 +537,30 @@ def test_live_metrics_keep_activity_badges_in_place():
     assert events.sent[-1] == ("sessions", "streamers")
     recorder._notify_live_changes([row(size_bytes=120, comments=4, title="next", stopping=True)])
     assert len(events.sent) == 5
+    # 重複だけを受けたとき：サイズ・保存件数は変わらず、内訳（受信・重複除外・最終受信）だけが変わる。
+    dup = {"comment_received": 7, "comment_duplicates": 3, "comment_last_received_at": "2026-12-06T03:12:35+00:00"}
+    recorder._notify_live_changes([row(size_bytes=120, comments=4, title="next", stopping=True, **dup)])
+    assert events.sent[-1] == ("metrics",)
+    recorder._notify_live_changes([row(size_bytes=120, comments=4, title="next", stopping=True, **dup)])
+    assert len(events.sent) == 6
 
     root = Path(__file__).parents[1] / "src" / "live_recorder_windows" / "webui" / "templates"
     sessions = (root / "_dash_sessions.html").read_text(encoding="utf-8")
-    assert "ui.avatar" not in sessions
+    assert 'class="st rec pulse"' in sessions and 'class="st cmt pulse"' in sessions  # 録画とコメントは独立の列
     assert 'data-live-size="{{ r.id }}"' in sessions
     assert 'data-live-comments="{{ r.id }}"' in sessions
     dashboard = (root / "dashboard.html").read_text(encoding="utf-8")
     assert 'data-region="live-metrics"' in dashboard
     assert 'data-on="sessions dashboard"' in dashboard
-    assert 'data-on="sessions dashboard streamers speech"' in dashboard
+    assert 'data-region="kpi"' not in dashboard and 'data-region="side"' not in dashboard
+    assert 'data-on="system dashboard speech settings streamers history sessions"' in dashboard
     assert "metrics" not in dashboard.split('data-region="sessions"', 1)[1].split(">", 1)[0]
     detail = (root / "recording_detail.html").read_text(encoding="utf-8")
     assert 'data-on="sessions history speech *"' in detail
     assert 'data-on="sessions history speech metrics *"' not in detail
     assert "session_badges" not in (root / "_recording_detail_body.html").read_text(encoding="utf-8")
     assert 'data-live-comments="{{ s.id }}"' in (root / "_recording_status.html").read_text(encoding="utf-8")
-    comments = (root / "subtitle_session.html").read_text(encoding="utf-8")
+    comments = (root / "recording_timeline.html").read_text(encoding="utf-8")
     assert 'data-on="comments sessions history *"' in comments
 
 

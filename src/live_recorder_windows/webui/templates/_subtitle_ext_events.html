@@ -1,0 +1,78 @@
+{% import "_ui.html" as ui %}
+{% set tl = "/recordings/" ~ segment.session_id ~ "/timeline" %}{% set tlp = "/partials/recordings/" ~ segment.session_id ~ "/timeline" %}
+{% set params = {"seg": segment_id, "view": "extended", "q": q, "speaker": speaker, "op": op, "page_size": size} %}
+{% set pub = extended_ass.published %}
+{% set head = ext_header or {} %}
+{% set ROLE = {"target_sample": "T01 サンプル", "target_candidate": "T01 候補", "unknown": "話者不明"} %}
+{% set OP = {"split": "分割", "partial_complement": "部分補完", "new": "新規補完", "overlap": "重複発話"} %}
+<section class="panel panel-flush" aria-labelledby="cues-title">
+  <div class="panel-head"><h2 id="cues-title">時系列（拡張ASS）</h2><span class="muted" data-more-total>全 {{ ext_total|num }} 件 · 発話 {{ ext_speech_total|num }} · コメント {{ ext_comment_total|num }}</span></div>
+  {% if ext_reason == "ok" %}
+  <div class="ext-conditions" aria-label="表示中の拡張ASSの条件">
+    <span><strong>公開済み {{ "部分版" if head.result_kind == "partial" else "完全版" }}</strong>（{{ pub.published_at|dt }}）</span>
+    {% if pub.snapshot and pub.snapshot.cue_ids %}<span>参照サンプル {% for cid in pub.snapshot.cue_ids %}{% if not loop.first %}, {% endif %}cue#{{ cid }}{% endfor %}</span>{% endif %}
+    <span>入力 音声SRT：{{ "前回正常版" if head.speech_from_last_good == "true" else "生成時の最新版" }}</span>
+    {% if head.sync_offset_ms is defined %}<span>コメント補正：生成時 <span class="num">{{ head.sync_offset_ms }}</span> ms（ファイル固定）</span>{% endif %}
+    {% if head.sample_excluded %}<span>参照から除外したサンプル：{{ head.sample_excluded }}</span>{% endif %}
+    {% if head.result_kind == "partial" and head.partial_reasons and head.partial_reasons != "none" %}<span>部分結果の理由：{{ head.partial_reasons }}</span>{% endif %}
+  </div>
+  {% if pub.needs_regen %}<p class="ext-stale" role="note">この拡張ASSは旧版です。音声SRT・コメントSRT・同期補正が更新されたため、現在の字幕とは内容が異なる場合があります（再生成必要）。</p>{% endif %}
+  <p class="sub ext-note">話者「T01 候補」は機械推定で、本人と確認されたものではありません。</p>
+  {% endif %}
+  {% if ext_rows %}
+  <div class="table-wrap" data-preserve-scroll="ext-events" tabindex="0" role="region" aria-label="表（横にスクロールできます）">
+    <table class="table table-cues table-ext">
+      <caption class="sr-only">拡張ASSの発話・コメントの時系列</caption>
+      <thead><tr>
+        <th scope="col">相対時刻</th>
+        <th scope="col">話者・種別</th>
+        <th scope="col">本文</th>
+        <th scope="col">処理・確信度</th>
+      </tr></thead>
+      <tbody data-more-rows>
+        {% for row in ext_rows %}
+        {% if row.kind == "speech" %}
+        <tr data-key="e{{ row.event_id or loop.index }}" class="is-speech">
+          <td class="num nowrap"><span>{{ row.start_ms|cue }}</span><div class="sub">{{ row.end_ms|cue }}</div><div class="sub"><time datetime="{{ row.absolute_at }}">{{ row.absolute_at|dtms }}</time></div></td>
+          <td><span class="kind-cell"><span class="speaker speaker-{{ row.role }}">{{ ROLE.get(row.role) or ((row.speaker_id or "S") ~ " 候補") }}</span>{% if ext_generation and row.event_id %}<button type="button" class="kind kind-speech kind-play" data-speech-preview="{{ segment_id }}" data-ext-event="{{ row.event_id }}" data-gen="{{ ext_generation }}" data-focus-key="ext-{{ row.event_id }}" aria-pressed="false" aria-label="発話を試聴 {{ row.start_ms|cue }}" title="試聴">{{ ui.icon("play") }}</button>{% endif %}</span><div class="sub num nowrap">{% if row.cue_id is not none %}cue#{{ row.cue_id }}{% else %}新規{% endif %}</div></td>
+          <td class="break-anywhere comment-body">{{ row.body }}{% for note in row.notes %}<div class="ext-orig">{% if note.note_kind == "orig" %}元の標準cue#{{ note.cue_id }}：{% else %}判定メモ：{% endif %}{{ note.body }}</div>{% endfor %}</td>
+          <td><span class="flags">
+            {% if row.role == "target_sample" %}<span class="flag">参照サンプル</span>{% endif %}
+            {% if row.op != "standard" %}<span class="flag flag-edit">{{ OP.get(row.op, row.op) }}</span>{% elif row.role != "target_sample" %}<span class="flag">標準</span>{% endif %}
+            {% if row.sample_flagged %}<span class="flag flag-warn">サンプル品質異常</span>{% endif %}
+            {% if row.speaker_short %}<span class="flag" title="1.5秒未満の短い発話のため、声で話者を判定できませんでした">短発話で判定保留</span>{% elif row.speaker_uncertain %}<span class="flag">話者不確実</span>{% endif %}
+            {% if row.asr_uncertain %}<span class="flag">認識不確実</span>{% endif %}
+            {% if row.overlap %}<span class="flag">重なり</span>{% endif %}
+            {% if row.ambiguous %}<span class="flag flag-warn">競合</span>{% endif %}
+          </span></td>
+        </tr>
+        {% elif row.kind == "comment" %}
+        <tr data-key="c{{ row.comment_id }}">
+          <td class="num nowrap"><span>{{ row.start_ms|cue }}</span><div class="sub"><time datetime="{{ row.absolute_at }}">{{ row.absolute_at|dtms }}</time></div></td>
+          <td><span class="kind kind-comment">コメント</span><div class="sub num nowrap">comment#{{ row.comment_id }}</div></td>
+          <td class="break-anywhere comment-body">{{ row.body }}{% if row.author is defined %}<div class="sub">{% if row.is_anonymous %}匿名コメント{% if row.anonymous_number %}#{{ row.anonymous_number }}{% endif %}{% else %}{{ row.author_name or row.author or "投稿者不明" }}{% endif %}{% if row.author_id %} · @{{ row.author_id }}{% endif %}</div>{% endif %}</td>
+          <td>{% if row.received_fallback %}<span class="flags"><span class="flag">受信時刻を代用</span></span>{% endif %}</td>
+        </tr>
+        {% else %}
+        <tr data-key="n{{ row.start_ms }}-{{ row.cue_id }}-{{ loop.index }}">
+          <td class="num nowrap">{{ row.start_ms|cue }}</td>
+          <td><span class="flag">注記</span>{% if row.cue_id is not none %}<div class="sub num">cue#{{ row.cue_id }}</div>{% endif %}</td>
+          <td class="break-anywhere comment-body">{{ row.body }}</td>
+          <td></td>
+        </tr>
+        {% endif %}
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {{ ui.more(tl, tlp, params, page, pages, ext_total, size, ext_rows) }}
+  {% elif ext_reason == "none" %}
+  <div class="empty"><h2>公開済みの拡張ASSはありません</h2><p>「拡張ASS作成」で対象話者のサンプルを選んで生成すると、ここで内容を確認できます。</p></div>
+  {% elif ext_reason == "unavailable" %}
+  <div class="empty"><h2>拡張ASSファイルを確認できません</h2><p>管理しているファイルが見つからないか、別の内容に置き換わっています。録画詳細で状態を確認してください。</p></div>
+  {% elif page > pages %}
+  <div class="empty"><h2>このページには字幕がありません</h2><p><a href="{{ tl }}?{{ qs(params, page=pages) }}">最後のページを表示</a></p></div>
+  {% else %}
+  <div class="empty"><h2>条件に一致するイベントはありません</h2><p><a href="{{ tl }}?seg={{ segment_id }}&amp;view=extended">条件を解除</a></p></div>
+  {% endif %}
+</section>

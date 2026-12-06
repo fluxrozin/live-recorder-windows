@@ -1,39 +1,6 @@
 {% extends "base.html" %}
-{% import "_ui.html" as ui %}
 {% block content %}
-<div class="page-head"><h1>ログ</h1></div>
-<section class="panel panel-flush logs-panel" aria-labelledby="logs-title">
-  <form class="filters" method="get" action="/logs" aria-label="ログの絞り込み">
-    <div class="field"><label for="lg-origin">ソース</label>
-      <select class="select" id="lg-origin" name="origin">
-        <option value="">すべて</option>
-        {% for key, label in origins %}<option value="{{ key }}"{{ ' selected' if origin == key }}>{{ label }}</option>{% endfor %}
-      </select></div>
-    <div class="field"><label for="lg-level">レベル</label>
-      <select class="select" id="lg-level" name="level">
-        <option value="">すべて</option>
-        {% for lv in levels %}<option value="{{ lv }}"{{ ' selected' if level == lv }}>{{ lv }}</option>{% endfor %}
-      </select></div>
-    {# ブラウザ標準の日時選択は日本語表示で和暦を出すため、西暦だけのカレンダーを使う。 #}
-    <div class="field"><label for="lg-from">開始</label>
-      <div class="dt-field" data-dt-field>
-        <input class="input" id="lg-from" name="date_from" type="text" autocomplete="off" spellcheck="false" placeholder="YYYY/MM/DD HH:MM:SS" value="{{ date_from_input }}">
-        <button type="button" class="btn dt-open" aria-haspopup="dialog" aria-controls="lg-from-pop" aria-label="開始のカレンダー">{{ ui.icon("calendar") }}</button>
-        <div id="lg-from-pop" class="dt-pop" hidden role="dialog" aria-label="開始日時"></div>
-      </div></div>
-    <div class="field"><label for="lg-to">終了</label>
-      <div class="dt-field" data-dt-field data-dt-default="end">
-        <input class="input" id="lg-to" name="date_to" type="text" autocomplete="off" spellcheck="false" placeholder="YYYY/MM/DD HH:MM:SS" value="{{ date_to_input }}">
-        <button type="button" class="btn dt-open" aria-haspopup="dialog" aria-controls="lg-to-pop" aria-label="終了のカレンダー">{{ ui.icon("calendar") }}</button>
-        <div id="lg-to-pop" class="dt-pop" hidden role="dialog" aria-label="終了日時"></div>
-      </div></div>
-    <div class="field"><label for="lg-q">キーワード / セッションID</label>
-      <input class="input" id="lg-q" name="q" type="search" value="{{ q }}" placeholder="語句・IDで絞り込み"></div>
-    <div class="field"><label for="lg-source">出力元</label>
-      <input class="input" id="lg-source" name="source" type="search" value="{{ source }}" placeholder="ロガー名"></div>
-    <button type="submit" class="btn">絞り込む</button>
-    {% if origin or level or q or source or date_from or date_to %}<a class="btn" href="/logs">解除</a>{% endif %}
-  </form>
-  <div data-region="logs" data-src="/partials/logs?{{ qs({'origin': origin, 'level': level, 'q': q, 'source': source, 'date_from': date_from, 'date_to': date_to, 'page': page, 'page_size': size}) }}" data-on="sessions history system streamers speech dashboard *" data-periodic="true">{% include "_logs_table.html" %}</div>
-</section>
+<div class="head"><h1>システム</h1></div>
+{% with tab="logs" %}{% include "_system_tabs.html" %}{% endwith %}
+{% include "_logs_toolbar.html" %}
 {% endblock %}

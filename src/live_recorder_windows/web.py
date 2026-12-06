@@ -21,16 +21,18 @@ from zoneinfo import ZoneInfo
 import sqlalchemy as sa
 import tomlkit
 from fastapi import Request
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, FileSystemLoader, pass_context, select_autoescape
 
-from . import __version__
+from . import __version__, health
 from . import maintenance as maint_svc
+from . import retitle as retitle_svc
 from . import settings_meta as meta
 from . import streamers as streamer_svc
 from .configuration import CHOICES, configured_path, normalize_operating_config, read_toml, validate
 from .database import broadcasts, comments, segments, sessions, streamers
+from .extended_ass_view import EVENT_OPS, EVENT_SPEAKERS
 from .files import checked_local_path
 from .folder_dialog import FolderDialogBusy, pick_folder
 from .host_resources import sample_resources
@@ -38,6 +40,7 @@ from .logs import LEVELS as LOG_LEVELS
 from .logs import LOG_ORIGINS, read_logs
 from .monitor import max_patrol_interval_seconds
 from .recorder import METRICS_INTERVAL_MS, MODE_LABEL, REQUEST_ID, SERVICE_LABEL, Rejected
+from .runtime import Busy
 from .secrets_env import ALL_LABELS, LABELS, SPEECH_LABELS, SecretEnvironmentLocked
 from .streamers import StreamerError, avatar_mark
 from .tiktok import USER_NOT_FOUND_REASON
@@ -77,14 +80,17 @@ DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 LOG_WHEN_RE = re.compile(
     r"(?P<y>\d{4})[-/](?P<m>\d{2})[-/](?P<d>\d{2})(?:[T ](?P<h>\d{2}):(?P<min>\d{2})(?::(?P<s>\d{2}))?)?"
 )
+# 主要ナビ6項目（UI§3.1）。キーは現在地の判定とアイコン（#i-{key}）を兼ねる。
 NAV = [
-    ("運用・データ", [("/", "dash", "ダッシュボード"), ("/streamers", "users", "配信者一覧"), ("/recordings", "film", "録画履歴"),
-                  ("/subtitles", "caption", "字幕")]),
-    ("管理", [("/system", "pulse", "システム状態"), ("/logs", "list", "ログ"), ("/settings", "gear", "設定")]),
+    ("/", "home", "ホーム"), ("/streamers", "users", "配信者"), ("/recordings", "film", "録画"),
+    ("/search", "search", "検索"), ("/system", "pulse", "システム"), ("/settings", "gear", "設定"),
 ]
 SRT_STATES = ("pending", "running", "held", "valid", "none", "failed")
 ASS_STATES = ("pending", "running", "blocked", "failed", "completed", "partial", "empty")
 SPEECH_STATES = ("pending", "running", "blocked", "failed", "completed", "empty")
+EXTENDED_ASS_STATES = ("none", "pending", "running", "completed", "partial", "failed", "blocked")
+EXT_EVENT_SPEAKERS = EVENT_SPEAKERS
+EXT_EVENT_OPS = EVENT_OPS
 REC_LABEL = {"valid": "保存済み", "held": "保留", "active": "録画中"}
 SRT_LABEL = {
     "valid": "完了", "none": "対象なし", "held": "保留", "pending": "待機中",
@@ -92,6 +98,10 @@ SRT_LABEL = {
 }
 SPEECH_LABEL = {"pending": "待機中", "running": "処理中", "completed": "完了", "empty": "発話なし", "failed": "失敗", "blocked": "保留", None: "—"}
 ASS_LABEL = {"pending": "待機中", "running": "処理中", "completed": "完了", "partial": "部分結果", "empty": "対象なし", "failed": "失敗", "blocked": "保留", None: "—"}
+EXTENDED_ASS_LABEL = {
+    "none": "未生成", "pending": "待機中", "running": "処理中", "completed": "完了",
+    "partial": "部分結果", "failed": "失敗", "blocked": "保留", None: "未生成",
+}
 COMMENT_LABEL = {"complete": "収集完了", "partial": "一部のみ", "failed": "収集失敗", "active": "収集中", "restricted": "アクセス制限",
                  "changed_broadcast": "配信変更"}
 MONITOR_LABEL = {"LIVE": "配信中", "OFFLINE": "オフライン", "UNKNOWN": "状態不明", "ERROR": "エラー", "DISABLED": "監視OFF"}
@@ -114,12 +124,21 @@ SUPPRESS_NOTICE = {
 
 
 def suppressed_reasons(connection) -> dict[tuple[str, str], str]:
-    """終了未確認を優先して、配信が終わっていない抑止理由を返す。"""
+    """終了未確認を優先して、配信が終わっていない抑止理由を返す。
+
+    抑止した配信（手動停止・終了未確認）は終了時刻が記録されないことがあるため、同じ配信者の新しい配信が
+    記録された時点で終わったものとみなす（新しい配信の録画中に、前の配信の抑止を出し続けない）。
+    表示だけの判定で、自動録画を止める判定（capture）は配信ごとの抑止をそのまま使う。"""
+    newer = broadcasts.alias("newer")
     rows = connection.execute(sa.select(
         broadcasts.c.platform, broadcasts.c.account, broadcasts.c.auto_suppressed_reason,
     ).where(
         broadcasts.c.auto_suppressed_at.is_not(None),
         broadcasts.c.platform_ended_at.is_(None),
+        ~sa.exists().where(
+            newer.c.platform == broadcasts.c.platform, newer.c.account == broadcasts.c.account,
+            newer.c.id > broadcasts.c.id,
+        ),
     )).all()
     found: dict[tuple[str, str], str] = {}
     for row in rows:
@@ -130,6 +149,74 @@ def suppressed_reasons(connection) -> dict[tuple[str, str], str]:
         if key not in found or reason == "ended_unconfirmed":
             found[key] = reason
     return found
+
+
+# 投稿者の検索方法。既定（空）は従来どおり表示名・ID・旧表記のいずれかに部分一致。
+AUTHOR_MODES = {"": "表示名・IDのどれか", "id": "IDだけ", "id_exact": "IDの完全一致", "name": "表示名だけ"}
+
+
+def _like_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def comment_author_condition(author: str, mode: str):
+    """コメントの投稿者条件。IDは先頭の@を外し、完全一致は大文字小文字を区別しない。"""
+    if mode in {"id", "id_exact"}:
+        handle = author.lstrip("@")
+        if mode == "id_exact":
+            return sa.func.lower(comments.c.author_id) == handle.lower()
+        return comments.c.author_id.like(f"%{_like_escape(handle)}%", escape="\\")
+    pattern = f"%{_like_escape(author)}%"
+    if mode == "name":
+        # 旧データは表示名を author にだけ持つため、author_name が空の行は author で照合する。
+        return sa.or_(
+            comments.c.author_name.like(pattern, escape="\\"),
+            sa.and_(comments.c.author_name.is_(None), comments.c.author.like(pattern, escape="\\")),
+        )
+    return sa.or_(
+        comments.c.author.like(pattern, escape="\\"),
+        comments.c.author_id.like(pattern, escape="\\"),
+        comments.c.author_name.like(pattern, escape="\\"),
+    )
+
+
+# 区間の壁時計（取得プロセスの稼働範囲）と再生時間の差がこれ以上なら、停滞・欠落の手がかりとして注記する。
+WALL_GAP_NOTICE_MS = 10_000
+
+
+def elapsed_label(ms) -> str:
+    """処理時間などの短い経過表示（例: 45秒、2分31秒、1時間02分）。"""
+    if ms is None:
+        return "—"
+    total = max(0, int(round(float(ms) / 1000)))
+    if total < 60:
+        return f"{total}秒"
+    hours, rest = divmod(total, 3600)
+    minutes, seconds = divmod(rest, 60)
+    return f"{hours}時間{minutes:02}分" if hours else f"{minutes}分{seconds:02}秒"
+
+
+def segment_wall_timing(part: dict) -> dict | None:
+    """保存済みの壁時計範囲と再生時間から、表示用の範囲と差（壁時計−再生時間）を返す。"""
+    started, ended, duration = part.get("wall_started_at"), part.get("wall_ended_at"), part.get("duration_ms")
+    if not started or not ended:
+        return None
+    try:
+        wall_ms = int((datetime.fromisoformat(ended) - datetime.fromisoformat(started)).total_seconds() * 1000)
+    except (TypeError, ValueError):
+        return None
+    if wall_ms < 0:
+        return None
+    gap_ms = wall_ms - int(duration) if isinstance(duration, int) else None
+    try:
+        shifts = json.loads(part.get("timeline_shifts_json") or "[]")
+    except (TypeError, ValueError):
+        shifts = []
+    return {
+        "started_at": started, "ended_at": ended, "wall_ms": wall_ms, "gap_ms": gap_ms,
+        "notice": gap_ms is not None and gap_ms >= WALL_GAP_NOTICE_MS,
+        "shifts": len(shifts) if isinstance(shifts, list) else 0,
+    }
 
 
 def monitor_badge(state: str, reason: str | None = None) -> tuple[str, str]:
@@ -200,10 +287,16 @@ def _log_inclusive(parsed: tuple[datetime, str], zone) -> datetime:
 def _log_exclusive(parsed: tuple[datetime, str], zone) -> datetime:
     wall, precision = parsed
     if precision == "day":
-        nxt = wall.date() + timedelta(days=1)
+        try:
+            nxt = wall.date() + timedelta(days=1)
+        except OverflowError:
+            raise Rejected(422, "日付が扱える範囲を超えています") from None
         return _first_valid_utc(datetime(nxt.year, nxt.month, nxt.day), zone)
     start = _first_valid_utc(wall, zone)
-    return start + (timedelta(minutes=1) if precision == "minute" else timedelta(seconds=1))
+    try:
+        return start + (timedelta(minutes=1) if precision == "minute" else timedelta(seconds=1))
+    except OverflowError:
+        raise Rejected(422, "日付が扱える範囲を超えています") from None
 
 
 def log_when_input(value: str, *, end: bool) -> str:
@@ -217,6 +310,113 @@ def log_when_input(value: str, *, end: bool) -> str:
     if precision == "minute":
         return wall.strftime("%Y/%m/%d %H:%M:") + ("59" if end else "00")
     return wall.strftime("%Y/%m/%d ") + ("23:59:59" if end else "00:00:00")
+
+
+# 字幕4種のマトリクス（UI再設計B）。区間が複数なら最も悪い状態（失敗＞保留・部分＞処理中）と「完了 n/m」にまとめる。
+SUBTITLE_KINDS = (
+    ("srt_list", "コメントSRT", SRT_LABEL),
+    ("speech_list", "音声SRT", SPEECH_LABEL),
+    ("ass_list", "統合ASS", ASS_LABEL),
+    ("ext_list", "拡張ASS", EXTENDED_ASS_LABEL),
+)
+_SUB_DONE = {"valid", "completed", "empty"}
+_SUB_NONE = {"none", None}
+
+
+def subtitle_cell(states: list[str | None], labels: dict) -> dict:
+    """1種類の字幕の状態（区間ごと）から、マトリクスの1セルを作る。"""
+    total = len(states)
+    if not total:
+        return {"cls": "none", "text": "対象の動画なし"}
+    if labels is SRT_LABEL and all(state == "none" for state in states):
+        return {"cls": "none", "text": labels["none"]}
+    # コメントSRTで「対象なし」と未生成（None）が混ざるときは、下の集計で「一部未生成」にする。
+    if all(state in _SUB_NONE for state in states) and not (labels is SRT_LABEL and "none" in states):
+        return {"cls": "none", "text": "未生成"}
+    # コメントSRTの none は「対象なし」（コメントが無い区間）で、生成待ちではないため完了と同じに数える。
+    done_states = _SUB_DONE | {"none"} if labels is SRT_LABEL else _SUB_DONE
+    done = sum(state in done_states for state in states)
+    worst = None
+    for cls, members in (
+        ("fail", {"failed"}), ("part", {"held", "blocked", "partial"}), ("run", {"running", "pending"}),
+    ):
+        hit = next((state for state in states if state in members), None)
+        if hit:
+            worst = (cls, labels.get(hit, hit))
+            break
+    if worst is None:
+        cls, label = ("ok", "完了") if done == total else ("none", "一部未生成")
+    else:
+        cls, label = worst
+    text = f"{label} {done}/{total}" if total > 1 else (labels.get(states[0], states[0]) if worst is None and done else label)
+    return {"cls": cls, "text": text}
+
+
+def subtitle_kind_cell(state: str | None, key: str) -> dict:
+    """区間1つ・字幕1種の状態（録画詳細の「ファイル」表）。key は SUBTITLE_KINDS の列名。"""
+    labels = next(labels for column, _, labels in SUBTITLE_KINDS if column == key)
+    if key == "ext_list" and state is None:
+        state = "none"
+    return subtitle_cell([state], labels)
+
+
+def subtitle_matrix(row) -> list[dict]:
+    """録画1件の字幕4種（コメントSRT・音声SRT・統合ASS・拡張ASS）のセル。"""
+    cells = []
+    for key, name, labels in SUBTITLE_KINDS:
+        raw = row.get(key) if isinstance(row, dict) else getattr(row, key, None)
+        # 未生成は recorder.history が "-" で返す（"" は旧形式・試験用）。
+        states = [None if part in {"", "-"} else part for part in raw.split(",")] if raw else []
+        cell = subtitle_cell(states, labels)
+        cells.append({**cell, "name": name})
+    return cells
+
+
+# 配信者一覧の表示切替（UI再設計B）。空は「すべて」。
+STREAMER_VIEWS = ("", "live", "error", "off")
+
+
+def streamer_view_match(row: dict, view: str) -> bool:
+    if view == "live":
+        return bool(row["monitoring_enabled"]) and row["monitor_state"] == "LIVE"
+    if view == "error":
+        return bool(row["monitoring_enabled"]) and row["monitor_state"] in ("ERROR", "UNKNOWN") and bool(row.get("last_error"))
+    if view == "off":
+        return not row["monitoring_enabled"]
+    return True
+
+
+def health_services(rows: list[dict], monitor: dict) -> dict:
+    """取得の健全性をサービス1行・処理の列へ畳む（サービスが増えても行は1つずつ）。
+
+    対象外の処理（ツイキャスの署名など）は None。連続失敗のあるサービスを先頭へ、次に失敗の残るサービス。
+    """
+    kinds = [(kind, health.KIND_LABEL[kind]) for kind in health.KINDS if any(row["kind"] == kind for row in rows)]
+    order: list[str] = []
+    cells: dict[str, dict] = {}
+    for row in rows:
+        if row["platform"] not in cells:
+            order.append(row["platform"])
+            cells[row["platform"]] = {}
+        cells[row["platform"]][row["kind"]] = row
+    services = []
+    for index, platform in enumerate(order):
+        own = cells[platform]
+        services.append({
+            "platform": platform,
+            "cells": [own.get(kind) for kind, _ in kinds],
+            "degraded": any(row["degraded"] for row in own.values()),
+            "failing": any(row["streak"] for row in own.values()),
+            "monitor": monitor.get(platform),
+            "index": index,
+        })
+    services.sort(key=lambda s: (not s["degraded"], not s["failing"], s["index"]))
+    return {
+        "kinds": kinds,
+        "services": services,
+        "degraded": [row for row in rows if row["degraded"]],
+        "failures": [row for row in rows if row["last_failure_at"] and not row["degraded"]],
+    }
 
 
 def monitor_resolved(state: str, reason: str | None = None) -> bool:
@@ -242,44 +442,56 @@ class Web:
         self._dashboard_diagnostics_lock = asyncio.Lock()
         self._dashboard_diagnostics_cache = None
         self._dashboard_diagnostics_expires = 0.0
+        self._shell_capacity_cache = None
+        self._shell_capacity_expires = 0.0
         self.asset_v = asset_version()
         self.pick_folder = pick_folder
         self.env = Environment(loader=FileSystemLoader(ROOT / "templates"), autoescape=select_autoescape(["html"]), trim_blocks=True, lstrip_blocks=True)
         self.env.filters.update(
-            dt=self.dt, dtms=self.dtms, size=self.size, hms=self.hms, cue=self.cue_clock,
+            dt=self.dt, dtms=self.dtms, ago=self.ago, probe_reason=self.probe_reason, size=self.size, hms=self.hms, cue=self.cue_clock,
             svc=lambda v: SERVICE_LABEL.get(v, v), mode=lambda v: MODE_LABEL.get(v, v),
             rec=lambda v: REC_LABEL.get(v, v), srt=lambda v: SRT_LABEL.get(v, v),
             sp=lambda v: SPEECH_LABEL.get(v, v), ass=lambda v: ASS_LABEL.get(v, v),
+            ext_ass=lambda v: EXTENDED_ASS_LABEL.get(v, v),
             cmt=lambda v: COMMENT_LABEL.get(v, v), mon=lambda v: MONITOR_LABEL.get(v, v),
             fname=lambda v: Path(v).name if v else "—",
             num=lambda v: "—" if v is None else f"{v:,}", iso=lambda v: v.isoformat(),
             show=lambda v: ("有効" if v else "無効") if isinstance(v, bool) else meta.display_token(v),
         )
         self.env.filters["who"] = self.who
+        self.env.filters["elapsed"] = elapsed_label
+        self.env.globals["author_modes"] = AUTHOR_MODES
+        self.env.globals["wall_timing"] = segment_wall_timing
         self.env.globals["qs"] = lambda params, **extra: urlencode({k: v for k, v in {**params, **extra}.items() if v is not None and v != ""})
         self.env.globals["avatar_mark"] = avatar_mark
         self.env.globals["monitor_badge"] = monitor_badge
+        self.env.globals["sub_matrix"] = subtitle_matrix
+        self.env.globals["sub_cell"] = subtitle_kind_cell
+        self.env.globals["health_services"] = health_services
+        self.env.filters["dt_recent"] = self.dt_recent
         app = service.app
         app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
         for path, handler in {
             "/": self.dashboard, "/streamers": self.streamers_page, "/recordings": self.recordings,
-            "/subtitles": self.subtitles_page, "/subtitles/search": self.subtitle_search_page,
-            "/subtitles/session/{session_id}": self.subtitle_session_page,
-            "/subtitles/{segment_id}": self.subtitle_viewer_page,
-            "/system": self.system, "/logs": self.logs_page, "/settings": self.settings_page,
+            "/streamers/{streamer_id}": self.streamer_detail_page,
+            "/partials/streamers/{streamer_id}/panel": self.partial_streamer_panel,
+            "/search": self.subtitle_search_page,
+            "/recordings/{session_id}/timeline": self.recording_timeline,
+            "/recordings/{session_id}/logs": self.recording_logs,
+            "/system": self.system, "/system/logs": self.logs_page, "/settings": self.settings_page,
             "/recordings/{session_id}": self.recording_detail,
             "/partials/dashboard/{region}": self.partial, "/partials/live-metrics": self.partial_live_metrics,
+            "/partials/shell/side": self.partial_shell_side,
             "/partials/recordings": self.partial_recordings,
             "/partials/recordings/{session_id}": self.partial_recording_detail,
             "/partials/streamers": self.partial_streamers,
-            "/partials/subtitles": self.partial_subtitles,
-            "/partials/subtitles/search": self.partial_subtitle_search,
-            "/partials/subtitles/session/{session_id}": self.partial_subtitle_session,
-            "/partials/subtitles/{segment_id}/status": self.partial_subtitle_status,
-            "/partials/subtitles/{segment_id}": self.partial_subtitle_viewer,
+            "/partials/search": self.partial_subtitle_search,
+            "/partials/recordings/{session_id}/timeline": self.partial_timeline,
+            "/partials/recordings/{session_id}/timeline/status": self.partial_timeline_status,
             "/partials/system": self.partial_system,
             "/partials/system/resources": self.partial_system_resources,
             "/partials/system/storage": self.partial_system_storage,
+            "/partials/system/config": self.partial_system_config,
             "/partials/logs": self.partial_logs,
             "/api/v1/events": self.events_stream,
             "/api/v1/dashboard": self.api_dashboard, "/api/v1/system": self.api_system,
@@ -295,6 +507,7 @@ class Web:
         app.add_api_route("/api/v1/sessions/instant/{request_id}", self.api_instant_result, methods=["GET"])
         app.add_api_route("/api/v1/sessions/{session_id}/stop", self.api_stop, methods=["POST"], status_code=202)
         app.add_api_route("/api/v1/sessions/{session_id}", self.api_session_delete, methods=["DELETE"])
+        app.add_api_route("/api/v1/sessions/{session_id}/retitle", self.api_session_retitle, methods=["POST"])
         app.add_api_route("/api/v1/storage/reconcile", self.api_reconcile_start, methods=["POST"], status_code=202)
         app.add_api_route("/api/v1/storage/reconcile/cancel", self.api_reconcile_cancel, methods=["POST"])
         app.add_api_route("/api/v1/storage/migrations", self.api_migration_start, methods=["POST"], status_code=202)
@@ -308,6 +521,20 @@ class Web:
         app.add_api_route("/api/v1/segments/{segment_id}/comment-srt", self.api_regen_comment_srt, methods=["POST"])
         app.add_api_route("/api/v1/segments/{segment_id}/speech", self.api_regen_speech, methods=["POST"], status_code=202)
         app.add_api_route("/api/v1/segments/{segment_id}/ass", self.api_regen_ass, methods=["POST"], status_code=202)
+        app.add_api_route(
+            "/api/v1/segments/{segment_id}/extended-ass", self.api_generate_extended_ass, methods=["POST"], status_code=202,
+        )
+        app.add_api_route(
+            "/api/v1/segments/{segment_id}/extended-ass", self.api_delete_extended_ass, methods=["DELETE"],
+        )
+        app.add_api_route(
+            "/api/v1/segments/{segment_id}/speech-cues/{cue_id}/preview", self.api_speech_preview,
+            methods=["GET"], response_class=Response,
+        )
+        app.add_api_route(
+            "/api/v1/segments/{segment_id}/extended-ass/events/{event_id}/preview", self.api_extended_event_preview,
+            methods=["GET"], response_class=Response,
+        )
         app.add_api_route("/api/v1/speech/retry-failed", self.api_retry_failed_speech, methods=["POST"], status_code=202)
         app.add_api_route("/api/v1/models/{model_name}/download", self.api_model_download, methods=["POST"], status_code=202)
         app.add_api_route("/api/v1/settings", self.api_save_settings, methods=["PUT"])
@@ -333,6 +560,50 @@ class Web:
         if isinstance(value, str):
             value = datetime.fromisoformat(value)
         return value.astimezone(self.zone()).strftime(fmt)
+
+    def dt_recent(self, value, now=None):
+        """表示タイムゾーンで今日なら時刻だけ、それより前は月日も付ける（狭いセル向け）。"""
+        if not value:
+            return "—"
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value)
+        zone = self.zone()
+        local = value.astimezone(zone)
+        today = (now or datetime.now(UTC)).astimezone(zone).date()
+        return local.strftime("%H:%M" if local.date() == today else "%m/%d %H:%M")
+
+    def ago(self, value, now=None):
+        """新しさが大事な時刻の相対表記。1日以上前・未来は空文字（呼び出し側が絶対日時だけを出す）。"""
+        if not value:
+            return "未確認"
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value)
+        seconds = ((now or datetime.now(UTC)) - value).total_seconds()
+        if seconds < 0 or seconds >= 86400:
+            return ""
+        if seconds < 60:
+            return f"{int(seconds)}秒前"
+        if seconds < 3600:
+            return f"{int(seconds // 60)}分前"
+        return f"{int(seconds // 3600)}時間前"
+
+    @staticmethod
+    def probe_reason(reason):
+        """配信確認の失敗理由（短い内部コードまたは秘匿済みの例外文）を利用者向けにする。"""
+        if not reason:
+            return ""
+        labels = {
+            "rate_limited_429": "アクセスが制限されています（429）", "http_403_unconfirmed": "アクセスが拒否されました（403）",
+            "external_probe_not_enabled": "外部への確認が無効です", "identity_unconfirmed": "IDを確認できません",
+            USER_NOT_FOUND_REASON: "ユーザーが見つかりません",
+        }
+        if reason in labels:
+            return labels[reason]
+        if re.fullmatch(r"http_\d{3}", reason):
+            return f"HTTP {reason[5:]} エラー"
+        if re.fullmatch(r"[a-z0-9_:]+", reason):
+            return "応答を確認できませんでした"
+        return reason
 
     def dtms(self, value, fmt="%H:%M:%S"):
         if not value:
@@ -401,11 +672,53 @@ class Web:
         body = self.env.get_template(name).render(**context)
         return HTMLResponse(body, status_code=status)
 
-    def frame(self, active: str, title: str, **extra):
+    def nav_counts(self) -> dict:
+        """ナビの件数（配信者の登録数・録画の件数）。読めないときは出さない。1回の問い合わせで両方を数える。"""
+        try:
+            with self.service.engine.connect() as connection:
+                users, films = connection.execute(sa.select(
+                    sa.select(sa.func.count()).select_from(streamers).where(
+                        streamers.c.registered.is_(True), streamers.c.archived_at.is_(None),
+                    ).scalar_subquery(),
+                    # 録画一覧と同じ条件（終了した録画、または録画中でないもの）で数える。
+                    sa.select(sa.func.count()).select_from(sessions).where(
+                        sa.or_(sessions.c.ended_at.is_not(None), sessions.c.recording_state != "active"),
+                    ).scalar_subquery(),
+                )).one()
+                users, films = users or 0, films or 0
+        except Exception:
+            logger.debug("nav counts failed", exc_info=True)
+            return {}
+        return {"users": users, "film": films}
+
+    def shell_capacity(self) -> dict | None:
+        """サイドバー下部の1行メーター（保存先の空き）。内訳はシステム画面だけに置く。
+        容量の集計は字幕ファイルを1件ずつ調べるため、画面の描画や部分更新のたびには行わず、
+        保存先・最低空き容量が同じ間は容量確認の間隔（maintenance.disk_check_interval_seconds）だけ使い回す。"""
+        key = (str(self.recorder.recording), self.settings["storage"]["min_free_gib"])
+        now = time.monotonic()
+        if self._shell_capacity_cache is not None and self._shell_capacity_cache[0] == key and now < self._shell_capacity_expires:
+            return self._shell_capacity_cache[1]
+        try:
+            cap = self.capacity()
+        except Exception:
+            logger.debug("shell capacity failed", exc_info=True)
+            return None
+        cap["low"] = cap["free"] is not None and cap["free"] < cap["min_free"] * GIB
+        self._shell_capacity_cache = (key, cap)
+        self._shell_capacity_expires = now + self.settings["maintenance"]["disk_check_interval_seconds"]
+        return cap
+
+    async def partial_shell_side(self):
+        """サイドバーの保存先メーターとナビの件数。録画・配信者・保存先の変化で読み直す。"""
+        return self.render("_side_meter.html", nav_counts=self.nav_counts(), shell_capacity=self.shell_capacity())
+
+    def frame(self, active: str | None, title: str, crumbs=None, page_title: str | None = None, narrow: bool = False, **extra):
         s = self.settings
-        group = next(g for g, items in NAV for _, key, _ in items if key == active)
         return dict(
-            nav=NAV, active=active, title=title, group=group, font=s["web"]["display_font"], csrf=self.service.csrf, v=self.asset_v,
+            nav=NAV, nav_counts=self.nav_counts(), shell_capacity=self.shell_capacity(),
+            active=active, title=title, page_title=page_title, crumbs=crumbs or [], narrow=narrow,
+            font=s["web"]["display_font"], csrf=self.service.csrf, v=self.asset_v,
             slow=s["web"]["refresh_slow_ms"], metrics=METRICS_INTERVAL_MS,
             reconnect=s["web"]["sse"]["reconnect_interval_ms"], timeout=s["web"]["sse"]["heartbeat_timeout_seconds"],
             rec_count=sum(row["recording"] for row in self.recorder.active_rows()), observed=self.dt(datetime.now(UTC), "%H:%M:%S"), port=s["server"]["web_port"],
@@ -503,6 +816,9 @@ class Web:
             speech_counts = dict(connection.execute(
                 sa.select(segments.c.speech_state, sa.func.count()).where(segments.c.state == "valid").group_by(segments.c.speech_state)
             ).all())
+            ext_counts = dict(connection.execute(
+                sa.select(segments.c.extended_ass_state, sa.func.count()).where(segments.c.state == "valid").group_by(segments.c.extended_ass_state)
+            ).all())
             suppressed = suppressed_reasons(connection)
         live = {(r.platform, r.normalized_id) for r in registered if r.monitor_state == "LIVE"}
         live.update((r["platform"], r["account"]) for r in rows if r["broadcast_id"] is not None and not r["broadcast_ended"])
@@ -512,13 +828,17 @@ class Web:
                "size": sum(sizes) if sizes else None, "comments": sum(row["comments"] for row in rows),
                "monitored": monitored, "registered": registered_total, "live": live_count,
                "collecting": sum(row["comment_state"] == "active" and not row["stopping"] for row in rows),
-               "speech_pending": speech_counts.get("pending", 0), "speech_running": speech_counts.get("running", 0)}
+               "speech_pending": speech_counts.get("pending", 0) + ext_counts.get("pending", 0),
+               "speech_running": speech_counts.get("running", 0) + ext_counts.get("running", 0),
+               "extended_ass_active": ext_counts.get("pending", 0) + ext_counts.get("running", 0)}
+        # ホームの要対応に出す字幕の失敗件数（音声字幕と拡張ASSの失敗・保留）。公開APIの kpi には含めない。
+        subtitle_failed = sum(counts.get(key, 0) for counts in (speech_counts, ext_counts) for key in ("failed", "blocked"))
         suppressed_live = [
             {"platform": platform, "account": account, "message": SUPPRESS_NOTICE.get(reason, "この配信の自動録画は止めています。")}
             for (platform, account), reason in suppressed.items()
             if (platform, account) in live
         ]
-        return {"rows": rows, "kpi": kpi, "suppressed_live": suppressed_live}
+        return {"rows": rows, "kpi": kpi, "suppressed_live": suppressed_live, "subtitle_failed": subtitle_failed}
 
     def dashboard_model(self):
         history, _ = self.recorder.history(1, 5, None, None)
@@ -526,6 +846,102 @@ class Web:
         return {**self.dashboard_activity(), "history": history, "capacity": self.capacity(),
                 "available": available, "reason": reason, "failures": list(self.recorder.failures)[:3],
                 "system": self.system_model()}
+
+    def home_head(self, activity: dict | None = None) -> dict:
+        """ホームの見出し行（監視・配信の件数と最大監視間隔）と、保存先が使えないときの帯。"""
+        available, reason = self.recorder.availability()
+        activity = activity or self.dashboard_activity()
+        return {"available": available, "reason": reason, "kpi": activity["kpi"],
+                "media_ready": self.service.recording_ready, "recording_root": str(self.recorder.recording),
+                "monitor_span": self.monitor_span()}
+
+    def home_attention(self, summary: dict | None, activity: dict | None = None, cap: dict | None = None) -> dict:
+        """ホームの「要対応」。原因と次の操作を1か所へ集める。初回は同じ位置に「はじめに」を出す。
+        activity・cap は同じリクエストで求めた値を使い回す（無ければここで求める）。
+        字幕の失敗件数は区間の状態の集計（activity）から数え、容量の集計（cap、間隔ごとに使い回す）に頼らない。"""
+        system = self.system_model(with_retry=False)
+        activity = activity or self.dashboard_activity()
+        cap = cap or self.shell_capacity()
+        available, reason = self.recorder.availability()
+        ready_models = [m for m in system["models"] if m.get("state") == "ready"]
+        with self.service.engine.connect() as connection:
+            by_platform = dict(connection.execute(sa.select(streamers.c.platform, sa.func.count()).where(
+                streamers.c.registered.is_(True), streamers.c.archived_at.is_(None),
+            ).group_by(streamers.c.platform)).all())
+            has_history = connection.scalar(sa.select(sa.func.count()).select_from(sessions)) or 0
+        registered = sum(by_platform.values())
+        first_run = not registered and not has_history
+        items = self._attention_items(system, activity, cap, available, reason, ready_models, by_platform, summary)
+        if first_run:
+            steps = [
+                {"done": bool(system["media_ready"]), "title": "保存先を確認する" if not system["media_ready"] else "保存先を確認しました",
+                 "detail": system["root"] + (f" · 空き {self.size(cap['free'])}" if cap and cap["free"] is not None else ""),
+                 "href": "/settings#cat-0", "label": "変更" if system["media_ready"] else "設定する"},
+                {"done": False, "title": "監視する配信者を追加する", "detail": "配信が始まると自動で録画します",
+                 "href": "/streamers", "label": "配信者を追加", "primary": True},
+                {"done": bool(ready_models), "title": "音声字幕のモデルを取得する" if not ready_models else "音声字幕のモデルを取得しました",
+                 "detail": "話した言葉を字幕にするのに必要です", "href": "/settings#models", "label": "取得" if not ready_models else "確認"},
+                {"done": bool(system["twitcasting"]), "title": "ツイキャスの認証情報を登録する" if not system["twitcasting"] else "ツイキャスの認証情報を登録しました",
+                 "detail": "ツイキャスの配信者を監視するときだけ必要です", "href": "/settings#credentials", "label": "登録する" if not system["twitcasting"] else "確認"},
+            ]
+            # 初回は手順と重なるお知らせ（認証情報・モデル）を出さず、実際の失敗・警告だけを添える。
+            return {"setup": steps, "entries": [item for item in items if item["level"] != "info"]}
+        return {"setup": None, "entries": items}
+
+    def _attention_items(self, system, activity, cap, available, reason, ready_models, by_platform, summary) -> list[dict]:
+        items: list[dict] = []
+        for row in system["health"]:
+            if row["degraded"]:
+                items.append({
+                    "level": "err", "title": f"{SERVICE_LABEL.get(row['platform'], row['platform'])}の{row['kind_label']}が {row['streak']} 回続けて失敗しています",
+                    "detail": (row["last_reason"] or "") + (f" · 最終 {self.dt(row['last_failure_at'], '%H:%M')}" if row["last_failure_at"] else ""),
+                    "links": [("ログ", f"/system/logs?{urlencode({'level': 'WARNING'})}", "ghost"), ("システム", "/system#acq-health-title", "")],
+                })
+        for failure in list(self.recorder.failures)[:3]:
+            items.append({
+                "level": "err", "title": f"{SERVICE_LABEL.get(failure['platform'], failure['platform'])}（{failure['account']}）の録画を開始できませんでした",
+                "detail": f"{failure['reason']} · {self.dt(failure['at'], '%H:%M:%S')}", "links": [],
+            })
+        failed = activity["subtitle_failed"]
+        if failed:
+            items.append({
+                "level": "err", "title": f"字幕 {failed:,} 件が失敗しました",
+                "detail": "失敗した録画を開いて原因を確認し、再生成できます",
+                "links": [("録画を見る", "/recordings?need=attention", "")],
+            })
+        if not available and reason and "保守モード" in reason:
+            items.append({"level": "warn", "title": "新規録画を止めています（保守モード）", "detail": reason, "links": []})
+        for item in activity["suppressed_live"]:
+            items.append({
+                "level": "warn", "title": f"{SERVICE_LABEL.get(item['platform'], item['platform'])}（{item['account']}）の自動録画を止めています",
+                "detail": item["message"], "links": [],
+            })
+        if cap and cap["low"]:
+            items.append({
+                "level": "warn", "title": "保存先の空きが最低空き容量を下回っています",
+                "detail": f"空き {self.size(cap['free'])} · 最低 {cap['min_free']} GiB",
+                "links": [("保存先", "/system#storage-title", "")],
+            })
+        alerts = (summary or {}).get("recent_alerts") or {}
+        if alerts.get("errors"):
+            since = alerts["since_local"]
+            items.append({
+                "level": "warn", "title": f"直近24時間にエラーが {alerts['errors']:,} 件あります",
+                "detail": f"警告 {alerts['warnings']:,} 件" if alerts.get("warnings") is not None else "",
+                "links": [("ログ", f"/system/logs?{urlencode({'level': 'ERROR', 'date_from': since})}", "")],
+            })
+        if by_platform.get("twitcasting") and not system["twitcasting"]:
+            items.append({
+                "level": "info", "title": "ツイキャスの認証情報が未登録です",
+                "detail": f"ツイキャスの配信者は監視できません（{by_platform['twitcasting']:,}名）",
+                "links": [("登録する", "/settings#credentials", "")],
+            })
+        if not ready_models:
+            items.append({
+                "level": "info", "title": "音声字幕のモデルが未取得です", "detail": "話した言葉を字幕にするのに必要です",
+                "links": [("取得", "/settings#models", "")],
+            })
+        return items
 
     def monitor_span(self) -> dict:
         """監視ONの登録者から、サービス別の確認間隔と、その最長を返す。"""
@@ -565,7 +981,8 @@ class Web:
             closed = f"{longest['label']} {longest['text']}"
         return {"closed": closed, "services": services}
 
-    def system_model(self):
+    def system_model(self, *, with_retry: bool = True):
+        """with_retry=False は失敗の一括再試行の件数（区間の集計）を省く。既定（True）で呼ぶのはシステム画面本体と _system_body。省くのは再試行の件数を使わない呼び出し（ダッシュボードの活動・システムの保存先／設定の部分更新・api_system）。"""
         service = self.service
         names = self.settings["credentials"]
         tools = service.tools
@@ -576,12 +993,25 @@ class Web:
             "scheduler_disabled": self.settings["runtime"]["disable_scheduler"],
             "twitcasting": all(service.secrets.get(names[k]) for k in ("twitcasting_client_id_env", "twitcasting_client_secret_env")),
             "interrupted": service.interrupted,
+            "speech_retryable": service.subtitles.list_segments(page=1, size=1)[2]["failed"] if with_retry else None,
             "retention": service.last_retention,
             "monitor": service.monitor.diagnostics(),
             "models": service.models.list_models(),
             "speech_device": self.settings["subtitles"]["speech"]["speech_device"],
             "speech_model": self.settings["subtitles"]["speech"]["speech_model"],
+            "health": self._health_rows(),
+            # 必須の認証情報（ツイキャス・署名）だけを未登録として示す。任意のトークンは設定で確認する。
+            "missing_secrets": [
+                s for s in self.secret_states(LABELS) if s["state"] in ("unset", "unreadable")
+            ],
         }
+
+    def _health_rows(self) -> list[dict]:
+        try:
+            return health.snapshot(self.service.engine)
+        except Exception:
+            logger.debug("health snapshot failed", exc_info=True)
+            return []
 
     def _page_params(self, request: Request):
         params = request.query_params
@@ -644,14 +1074,20 @@ class Web:
         with self.service.engine.connect() as connection:
             assets = connection.execute(sa.select(
                 broadcasts.c.platform, broadcasts.c.account, segments.c.path, segments.c.size_bytes,
-                segments.c.srt_path, segments.c.speech_path, segments.c.ass_path,
+                segments.c.srt_path, segments.c.speech_path, segments.c.ass_path, segments.c.extended_ass_path,
             ).select_from(segments.join(sessions).join(broadcasts)).where(segments.c.state == "valid")).all()
         totals: dict[tuple[str, str], int] = {}
         seen = set()
         unknown = 0
         for row in assets:
             key = (row.platform, row.account)
-            for raw_path, recorded_size in ((row.path, row.size_bytes), (row.srt_path, None), (row.speech_path, None), (row.ass_path, None)):
+            for raw_path, recorded_size in (
+                (row.path, row.size_bytes),
+                (row.srt_path, None),
+                (row.speech_path, None),
+                (row.ass_path, None),
+                (row.extended_ass_path, None),
+            ):
                 if not raw_path:
                     continue
                 normalized = os.path.normcase(os.path.normpath(raw_path))
@@ -699,7 +1135,26 @@ class Web:
             item["share"] = share
         return {"top": top, "other": other, "other_share": shares[-1] if shares else 0, "total": total,
                 "unknown": unknown, "checked_at": now, "recording_root": str(self.recorder.recording),
-                "today_records": today_records, "today_comments": today_comments}
+                "today_records": today_records, "today_comments": today_comments,
+                "recent_alerts": self._recent_alerts(now)}
+
+    def _recent_alerts(self, now: datetime) -> dict:
+        """直近24時間の警告・エラー件数（ログとセッションの記録）。読めないときは None として未確認を出す。"""
+        since = now - timedelta(hours=24)
+        since_local = since.astimezone(self.zone()).strftime("%Y/%m/%d %H:%M")
+        counts: dict[str, int | None] = {}
+        for level in ("WARNING", "ERROR", "CRITICAL"):
+            try:
+                _entries, total, _files, _report = read_logs(
+                    self.service.state_dir, level=level, date_from_utc=since.isoformat(),
+                    page=1, size=1, data_dir=self.service.data_dir,
+                )
+                counts[level] = total
+            except Exception:
+                logger.debug("recent alert count failed level=%s", level, exc_info=True)
+                counts[level] = None
+        errors = None if counts["ERROR"] is None or counts["CRITICAL"] is None else counts["ERROR"] + counts["CRITICAL"]
+        return {"warnings": counts["WARNING"], "errors": errors, "since_local": since_local}
 
     async def dashboard_diagnostics(self):
         async with self._dashboard_diagnostics_lock:
@@ -712,25 +1167,25 @@ class Web:
         return sample_resources(include_gpu=self.settings["subtitles"]["speech"]["speech_device"] == "cuda")
 
     async def dashboard(self, request: Request):
-        return self.render("dashboard.html", **self.frame("dash", "ダッシュボード"), **self.dashboard_model(),
-                           summary=await self.dashboard_diagnostics(), monitor_span=self.monitor_span())
+        summary = await self.dashboard_diagnostics()
+        history, _ = self.recorder.history(1, 5, None, None)
+        # 稼働中の行と保存容量は、シェル・見出し・要対応で同じ値を使う。
+        activity = self.dashboard_activity()
+        frame = self.frame("home", "ホーム")
+        return self.render("dashboard.html", **frame, **activity, head=self.home_head(activity),
+                           attention=self.home_attention(summary, activity, frame["shell_capacity"]), history=history)
 
     async def partial(self, region: str, request: Request):
-        if region not in {"head", "kpi", "sessions", "side", "history"}:
+        if region not in {"head", "sessions", "attention", "history"}:
             return self.error_page(404, "領域が見つかりません")
         if region == "head":
-            available, reason = self.recorder.availability()
-            return self.render("_dash_head.html", available=available, reason=reason)
-        if region == "side":
-            return self.render("_dash_side.html", capacity=self.capacity(), system=self.system_model(),
-                               summary=await self.dashboard_diagnostics(), monitor_span=self.monitor_span())
+            return self.render("_dash_head.html", head=self.home_head())
+        if region == "attention":
+            return self.render("_dash_attention.html", attention=self.home_attention(await self.dashboard_diagnostics()))
         if region == "history":
             history, _ = self.recorder.history(1, 5, None, None)
             return self.render("_dash_history.html", history=history)
-        if region == "sessions":
-            return self.render("_dash_sessions.html", **self.dashboard_activity(),
-                               system=self.system_model(), failures=list(self.recorder.failures)[:3])
-        return self.render("_dash_kpi.html", **self.dashboard_activity())
+        return self.render("_dash_sessions.html", **self.dashboard_activity())
 
     def partial_live_metrics(self):
         """稼働中のサイズとコメント件数だけ。バッジDOMは置き換えない。"""
@@ -744,7 +1199,12 @@ class Web:
 
         return JSONResponse({
             "sessions": [
-                {"id": row["id"], "size": self.size(row["size_bytes"]), "comments": num(row["comments"])}
+                {
+                    "id": row["id"], "size": self.size(row["size_bytes"]), "comments": num(row["comments"]),
+                    "received": num(row["comment_received"]), "duplicates": num(row["comment_duplicates"]),
+                    "saved": num(row["comment_saved"]),
+                    "last_received": self.dt(row["comment_last_received_at"], "%Y/%m/%d %H:%M:%S"),
+                }
                 for row in rows
             ],
             "kpi": {"size": self.size(total), "comments": num(comments)},
@@ -758,11 +1218,29 @@ class Web:
         query = (params.get("q") or "").strip()[:100]
         if platform not in ("", "tiktok", "twitcasting") or monitoring not in ("", "on", "off"):
             raise Rejected(422, "絞り込み条件が不正です")
+        view = params.get("view") or ""
+        if view not in STREAMER_VIEWS:
+            raise Rejected(422, "絞り込み条件が不正です")
         order_mode = self.settings["web"]["streamer_order_mode"]
         rows, revision = streamer_svc.list_streamers(
             self.service.engine, order_mode=order_mode, platform=platform or None,
             monitoring=monitoring or None, query=query or None,
         )
+        self._decorate_streamers(rows)
+        # 表示の切替（すべて／配信中／エラー／監視OFF）は、サービス・検索で絞った件数から数える。
+        counts = {key: sum(1 for row in rows if streamer_view_match(row, key)) for key in STREAMER_VIEWS}
+        rows = [row for row in rows if streamer_view_match(row, view)]
+        filtered = bool(platform or monitoring or query or view)
+        return {
+            "rows": rows, "order_revision": revision, "order_mode": order_mode,
+            "platform": platform, "monitoring": monitoring, "q": query, "view": view, "view_counts": counts,
+            "can_reorder": (order_mode == "custom" and not filtered and len(rows) > 1),
+            "filtered": filtered,
+            "config_revision": hashlib.sha256(self.service.target.config.read_bytes()).hexdigest(),
+        }
+
+    def _decorate_streamers(self, rows: list[dict]) -> None:
+        """一覧と詳細で同じ稼働状態（進行中セッション・自動録画の保留理由）を行に付ける。"""
         active_map = {(r["platform"], r["account"]): r for r in self.recorder.active_rows()}
         with self.service.engine.connect() as connection:
             open_auto = {
@@ -772,7 +1250,16 @@ class Web:
                 ).where(sessions.c.ended_at.is_(None), sessions.c.mode == "auto")).all()
             }
             suppressed = suppressed_reasons(connection)
+            recordings = {
+                (row.platform, row.account): int(row.n)
+                for row in connection.execute(sa.select(
+                    broadcasts.c.platform, broadcasts.c.account, sa.func.count(sessions.c.id).label("n"),
+                ).select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)).group_by(
+                    broadcasts.c.platform, broadcasts.c.account,
+                )).all()
+            }
         for row in rows:
+            row["recordings"] = recordings.get((row["platform"], row["normalized_id"]), 0)
             act = active_map.get((row["platform"], row["normalized_id"]))
             row["active_session"] = act
             row["recording_active"] = bool(act and act["recording"])
@@ -785,17 +1272,42 @@ class Web:
                 reason = suppressed.get((row["platform"], row["normalized_id"]))
                 if reason:
                     row["auto_hold"] = SUPPRESS_BADGE.get(reason, "自動録画停止")
-        filtered = bool(platform or monitoring or query)
+
+    def _streamer_detail_model(self, streamer_id: str) -> dict | None:
+        """一覧に載る正式登録の配信者だけを対象にする。"""
+        if not (streamer_id.isascii() and streamer_id.isdigit() and len(streamer_id) <= 18):
+            return None
+        with self.service.engine.connect() as connection:
+            found = connection.execute(sa.select(streamers).where(
+                streamers.c.id == int(streamer_id), streamers.c.registered.is_(True), streamers.c.archived_at.is_(None),
+            )).first()
+        if found is None:
+            return None
+        row = dict(found._mapping)
+        self._decorate_streamers([row])
+        history, _ = self.recorder.history(1, 5, row["platform"], None, account=row["normalized_id"])
         return {
-            "rows": rows, "order_revision": revision, "order_mode": order_mode,
-            "platform": platform, "monitoring": monitoring, "q": query,
-            "can_reorder": (order_mode == "custom" and not filtered and len(rows) > 1),
-            "filtered": filtered,
-            "config_revision": hashlib.sha256(self.service.target.config.read_bytes()).hexdigest(),
+            "r": row, "history": history,
+            "stats": self.recorder.broadcaster_stats(row["platform"], row["normalized_id"]),
         }
 
+    async def streamer_detail_page(self, streamer_id: str, request: Request):
+        """配信者の直接URLは、その行を選んだ一覧（右の詳細パネル）を返す。"""
+        model = self._streamer_detail_model(streamer_id)
+        if model is None:
+            return self.error_page(404, "対象の配信者が見つかりません")
+        return self.render("streamers.html", **self.frame("users", "配信者", page_title=f"{model['r']['display_name']} | 配信者"),
+                           **self.streamers_model(request), panel=model)
+
+    async def partial_streamer_panel(self, streamer_id: str):
+        model = self._streamer_detail_model(streamer_id)
+        if model is None:
+            return HTMLResponse('<div class="empty-state"><b>この配信者は一覧にありません</b>'
+                                '<a href="/streamers">選択を外す</a></div>')
+        return self.render("_streamer_panel.html", **model)
+
     async def streamers_page(self, request: Request):
-        return self.render("streamers.html", **self.frame("users", "配信者一覧"), **self.streamers_model(request))
+        return self.render("streamers.html", **self.frame("users", "配信者"), **self.streamers_model(request), panel=None)
 
     async def partial_streamers(self, request: Request):
         return self.render("_streamers_table.html", **self.streamers_model(request))
@@ -815,9 +1327,13 @@ class Web:
         state = params.get("state") or ""
         if state not in ("", "valid", "held"):
             raise Rejected(422, "状態の絞り込みが不正です")
+        need = params.get("need") or ""
+        if need not in ("", "attention", "active"):
+            raise Rejected(422, "表示の切替が不正です")
         return {
             "page": page, "page_size": size, "platform": platform or "", "mode": mode or "",
-            "account": (params.get("account") or "").strip()[:100], "state": state,
+            "account": (params.get("account") or "").strip()[:100], "state": state, "need": need,
+            "q": (params.get("q") or "").strip()[:100],
             "date_from": self._date_param(params.get("date_from")),
             "date_to": self._date_param(params.get("date_to")),
         }
@@ -827,28 +1343,34 @@ class Web:
         from_utc, to_utc = self._date_range_utc(filters["date_from"], filters["date_to"])
         page, size = filters["page"], filters["page_size"]
         query_platform, account_id, blocked = self._narrow_broadcaster(filters["platform"], filters["account"])
+        narrowed = {
+            "account": account_id or None, "state": filters["state"] or None, "q": filters["q"] or None,
+            "date_from_utc": from_utc, "date_to_utc": to_utc,
+        }
         if blocked:
-            rows, total = [], 0
+            rows, total, need_counts = [], 0, {"": 0, "attention": 0, "active": 0}
         else:
             rows, total = self.recorder.history(
                 page, size, query_platform or None, filters["mode"] or None,
-                account=account_id or None, state=filters["state"] or None,
-                date_from_utc=from_utc, date_to_utc=to_utc,
+                need=filters["need"] or None, **narrowed,
             )
+            need_counts = self.recorder.history_need_counts(query_platform or None, filters["mode"] or None, **narrowed)
         return {
             **filters, "size": size, "rows": rows, "total": total,
-            "pages": max(1, math.ceil(total / size)),
+            "pages": max(1, math.ceil(total / size)), "need_counts": need_counts,
+            "filtered": bool(filters["platform"] or filters["mode"] or filters["account"] or filters["state"]
+                             or filters["q"] or filters["need"] or filters["date_from"] or filters["date_to"]),
             "broadcasters": self.broadcaster_choices(filters["account"]),
         }
 
     async def recordings(self, request: Request):
         return self.render(
-            "recordings.html", **self.frame("film", "録画履歴"),
+            "recordings.html", **self.frame("film", "録画"),
             running=self.recorder.active_rows(), **self._recordings_model(request),
         )
 
     async def partial_recordings(self, request: Request):
-        return self.render("_rec_table.html", **self._recordings_model(request))
+        return self.render("_rec_table.html", running=self.recorder.active_rows(), **self._recordings_model(request))
 
     @staticmethod
     def _recording_folders(detail: dict) -> None:
@@ -877,11 +1399,12 @@ class Web:
         if detail is None:
             return self.error_page(404, "対象のセッションが見つかりません")
         detail["archive"] = await asyncio.to_thread(maint_svc.archive_delete_status, self.service.target.control, detail)
+        detail["retitle"] = await asyncio.to_thread(self.retitle_status, session_id)
         await asyncio.to_thread(self._recording_folders, detail)
         history_filters = self._history_filters(request) if "page" in request.query_params else None
         return self.render(
-            "recording_detail.html", **self.frame("film", "録画セッション"),
-            s=detail, history_filters=history_filters,
+            "recording_detail.html", **self.frame("film", "録画", crumbs=[("録画", "/recordings")]),
+            s=detail, history_filters=history_filters, tab="overview",
         )
 
     async def partial_recording_detail(self, session_id: str, request: Request):
@@ -896,6 +1419,7 @@ class Web:
             raise Rejected(404, "対象のセッションが見つかりません")
         detail["archive"] = await asyncio.to_thread(maint_svc.archive_delete_status, self.service.target.control, detail)
         if request.query_params.get("part") == "status":
+            detail["retitle"] = await asyncio.to_thread(self.retitle_status, session_id)
             return self.render("_recording_status.html", s=detail)
         await asyncio.to_thread(self._recording_folders, detail)
         return self.render("_recording_detail_body.html", s=detail)
@@ -922,8 +1446,11 @@ class Web:
         order = params.get("order") or order_default
         if order not in {"asc", "desc"}:
             raise Rejected(422, "並び順が不正です")
+        author_mode = params.get("author_mode") or ""
+        if author_mode not in AUTHOR_MODES:
+            raise Rejected(422, "投稿者の検索方法が不正です")
         return {
-            "q": q, "author": author_q, "platform": platform, "account": account,
+            "q": q, "author": author_q, "author_mode": author_mode, "platform": platform, "account": account,
             "date_from": date_from, "date_to": date_to, "order": order,
         }
 
@@ -958,12 +1485,7 @@ class Web:
                 cond = comments.c.body.like(f"%{_esc(filters['q'])}%", escape="\\")
                 base, cnt = base.where(cond), cnt.where(cond)
             if filters["author"]:
-                pat = f"%{_esc(filters['author'])}%"
-                cond = sa.or_(
-                    comments.c.author.like(pat, escape="\\"),
-                    comments.c.author_id.like(pat, escape="\\"),
-                    comments.c.author_name.like(pat, escape="\\"),
-                )
+                cond = comment_author_condition(filters["author"], filters["author_mode"])
                 base, cnt = base.where(cond), cnt.where(cond)
             total = connection.scalar(cnt.where(*date_conditions)) or 0
             rows = connection.execute(
@@ -998,6 +1520,7 @@ class Web:
         speech_hits = [] if kind == "comment" or blocked else self.service.subtitles.search_speech_hits(
             query=filters["q"], author=filters["author"], platform=query_platform,
             account=account_id, session_id=session_id, from_utc=from_utc, to_utc=to_utc,
+            author_mode=filters["author_mode"],
         )
 
         def _esc(val: str) -> str:
@@ -1017,12 +1540,7 @@ class Web:
         if filters["q"]:
             conds.append(comments.c.body.like(f"%{_esc(filters['q'])}%", escape="\\"))
         if filters["author"]:
-            pat = f"%{_esc(filters['author'])}%"
-            conds.append(sa.or_(
-                comments.c.author.like(pat, escape="\\"),
-                comments.c.author_id.like(pat, escape="\\"),
-                comments.c.author_name.like(pat, escape="\\"),
-            ))
+            conds.append(comment_author_condition(filters["author"], filters["author_mode"]))
         if query_platform and not blocked:
             conds.append(broadcasts.c.platform == query_platform)
         if account_id and not blocked:
@@ -1040,7 +1558,7 @@ class Web:
             total = len(speech_hits)
             rows = speech_hits[(page - 1) * size:(page - 1) * size + size]
             return {
-                "rows": rows, "homes": {}, "total": total, "session_id": session_id, "kind": kind,
+                "rows": rows, "placements": {}, "total": total, "session_id": session_id, "kind": kind,
                 "broadcasters": self.broadcaster_choices(filters["account"]),
                 **filters, "page": page, "size": size, "pages": max(1, math.ceil(total / size)),
             }
@@ -1049,9 +1567,9 @@ class Web:
             with engine.connect() as connection:
                 total = connection.scalar(counted) or 0
                 rows = connection.execute(columns.order_by(*ord_cols).limit(size).offset((page - 1) * size)).all()
-            homes = self.service.subtitles.comment_segment_ids(rows)
+            placements = self.service.subtitles.comment_placements(rows)
             return {
-                "rows": rows, "homes": homes, "total": total, "session_id": session_id, "kind": kind,
+                "rows": rows, "placements": placements, "total": total, "session_id": session_id, "kind": kind,
                 "broadcasters": self.broadcaster_choices(filters["account"]),
                 **filters, "page": page, "size": size, "pages": max(1, math.ceil(total / size)),
             }
@@ -1085,9 +1603,9 @@ class Web:
                     rows.append(row)
             else:
                 rows.append(payload[1])
-        homes = self.service.subtitles.comment_segment_ids([row for row in rows if not isinstance(row, dict)])
+        placements = self.service.subtitles.comment_placements([row for row in rows if not isinstance(row, dict)])
         return {
-            "rows": rows, "homes": homes, "total": total, "session_id": session_id, "kind": kind,
+            "rows": rows, "placements": placements, "total": total, "session_id": session_id, "kind": kind,
             "broadcasters": self.broadcaster_choices(filters["account"]),
             **filters, "page": page, "size": size, "pages": max(1, math.ceil(total / size)),
         }
@@ -1099,11 +1617,15 @@ class Web:
         state = params.get("state") or ""
         srt_state = params.get("srt") or ""
         ass_state = params.get("ass") or ""
+        extended_ass_state = params.get("extended_ass") or ""
         account = params.get("account") or ""
         session_id = params.get("session_id") or ""
+        need = params.get("need") or ""
         if platform not in ("", *self._filter_platforms()) or state not in ("", *SPEECH_STATES):
             raise Rejected(422, "絞り込み条件が不正です")
-        if srt_state not in ("", *SRT_STATES) or ass_state not in ("", *ASS_STATES):
+        if need not in ("", "attention", "active"):
+            raise Rejected(422, "絞り込み条件が不正です")
+        if srt_state not in ("", *SRT_STATES) or ass_state not in ("", *ASS_STATES) or extended_ass_state not in ("", *EXTENDED_ASS_STATES):
             raise Rejected(422, "絞り込み条件が不正です")
         if session_id and not SESSION_ID.fullmatch(session_id):
             raise Rejected(422, "セッションIDが不正です")
@@ -1118,26 +1640,22 @@ class Web:
                 page=page, size=size, platform=query_platform or None, state=state or None,
                 session_id=session_id or None, account=account_id or None,
                 srt_state=srt_state or None, ass_state=ass_state or None,
+                extended_ass_state=extended_ass_state or None, need=need or None,
             )
         collecting, collect_total = self.service.subtitles.list_bare_sessions(collecting=True, page=collect_page, size=size)
         bare, bare_total = self.service.subtitles.list_bare_sessions(collecting=False, page=bare_page, size=size)
         return {
             "rows": rows, "total": total, "summary": summary, "page": page, "size": size,
             "pages": max(1, math.ceil(total / size)), "platform": platform, "state": state,
-            "srt_state": srt_state, "ass_state": ass_state,
-            "account": account, "session_id": session_id,
+            "srt_state": srt_state, "ass_state": ass_state, "extended_ass_state": extended_ass_state,
+            "account": account, "session_id": session_id, "need": need,
+            "detail_filtered": bool(state or srt_state or ass_state or extended_ass_state or session_id),
             "broadcasters": self.broadcaster_choices(account),
             "collecting": collecting, "collect_total": collect_total, "collect_page": collect_page,
             "collect_pages": max(1, math.ceil(collect_total / size)),
             "bare": bare, "bare_total": bare_total, "bare_page": bare_page,
             "bare_pages": max(1, math.ceil(bare_total / size)),
         }
-
-    async def subtitles_page(self, request: Request):
-        return self.render("subtitles.html", **self.frame("caption", "字幕"), **self.subtitles_model(request))
-
-    async def partial_subtitles(self, request: Request):
-        return self.render("_subtitles_body.html", **self.subtitles_model(request))
 
     def _viewer_model(self, segment_id: str, request: Request) -> dict | None:
         if not SEGMENT_ID.fullmatch(segment_id):
@@ -1148,6 +1666,11 @@ class Web:
         kind = params.get("kind") or "all"
         if kind not in {"all", "comment", "speech"}:
             raise Rejected(422, "種別の指定が不正です")
+        view = params.get("view") or "combined"
+        speaker = params.get("speaker") or "all"
+        op = params.get("op") or "all"
+        if view not in {"combined", "extended"} or speaker not in EXT_EVENT_SPEAKERS or op not in EXT_EVENT_OPS:
+            raise Rejected(422, "表示の指定が不正です")
         raw_offset = params.get("sync_offset_ms")
         preview = None
         if raw_offset not in (None, ""):
@@ -1156,11 +1679,40 @@ class Web:
             preview = int(raw_offset)
             if preview < -600_000 or preview > 600_000:
                 raise Rejected(422, "時刻補正は -600000〜600000 の整数ミリ秒で指定してください")
+        raw_shifts = params.get("use_timeline_shifts")
+        preview_use_shifts = None
+        if raw_shifts not in (None, ""):
+            lowered = raw_shifts.strip().lower()
+            if lowered in {"1", "true"}:
+                preview_use_shifts = True
+            elif lowered in {"0", "false"}:
+                preview_use_shifts = False
+            else:
+                raise Rejected(422, "区分補正の指定は 0 または 1 で指定してください")
+        extended = view == "extended"
+        if extended:
+            # 拡張ASSはファイルの固定値を表示するため、補正プレビューは適用しない
+            preview = preview_use_shifts = None
         timeline = self.service.subtitles.read_timeline(
-            segment_id, query=q, kind=kind, page=page, size=size, preview_offset=preview,
+            segment_id, query="" if extended else q, kind="all" if extended else kind,
+            page=1 if extended else page, size=1 if extended else size,
+            preview_offset=preview, preview_use_shifts=preview_use_shifts,
         )
         if timeline is None:
             return None
+        ext_view = {}
+        if extended:
+            ext_view = self.service.subtitles.read_extended_timeline(
+                segment_id, query=q, speaker=speaker, op=op, page=page, size=size,
+            ) or {"ext_reason": "unavailable", "ext_header": {}, "ext_rows": [], "ext_total": 0,
+                  "ext_speech_total": 0, "ext_comment_total": 0}
+            for row in ext_view["ext_rows"]:
+                if row["kind"] == "comment" and row.get("author_row") is not None:
+                    source = row["author_row"]
+                    for key in ("author", "author_id", "author_name", "is_anonymous", "anonymous_number", "platform"):
+                        if hasattr(source, key):
+                            row[key] = getattr(source, key)
+                row.pop("author_row", None)
         segment = timeline["segment"]
         try:
             segment_start = datetime.fromisoformat(segment["started_at"])
@@ -1170,45 +1722,96 @@ class Web:
         for row in timeline["rows"]:
             row["show_date"] = bool(row["absolute_at"] and self.dt(row["absolute_at"], "%Y/%m/%d") != segment_day)
         can_save = bool(segment["session_ended_at"]) and segment["srt_state"] not in ("pending", "running")
+        previewing_offset = preview is not None and preview != timeline["saved_offset"]
+        previewing_shifts = (
+            bool(timeline["timeline_shifts"])
+            and preview_use_shifts is not None
+            and preview_use_shifts != timeline["saved_use_shifts"]
+        )
+        siblings = timeline["siblings"]
+        position = next((i for i, item in enumerate(siblings) if item["id"] == segment_id), None)
+        total = ext_view["ext_total"] if extended else timeline["total"]
         return {
-            **timeline, "segment_id": segment_id, "q": q, "kind": kind, "page": page, "size": size,
-            "pages": max(1, math.ceil(timeline["total"] / size)), "can_save": can_save,
-            "previewing": preview is not None and preview != timeline["saved_offset"],
+            **timeline, **ext_view, "segment_id": segment_id, "q": q, "kind": kind, "page": page, "size": size,
+            "view": view, "speaker": speaker, "op": op,
+            "prev_segment": siblings[position - 1] if position else None,
+            "next_segment": siblings[position + 1] if position is not None and position + 1 < len(siblings) else None,
+            "pages": max(1, math.ceil(total / size)), "can_save": can_save,
+            "previewing": previewing_offset or previewing_shifts,
+            "previewing_offset": previewing_offset,
+            "previewing_shifts": previewing_shifts,
         }
 
-    async def subtitle_viewer_page(self, request: Request):
-        model = self._viewer_model(request.path_params["segment_id"], request)
-        if model is None:
-            return self.error_page(404, "対象の録画区間が見つかりません")
-        return self.render("subtitle_viewer.html", **self.frame("caption", "字幕"), **model)
+    # ------------------------------------------------------------ 録画詳細：タイムライン
+    def _timeline_segments(self, session_id: str) -> list[dict] | None:
+        """タイムラインで選べる区間（有効な区間だけ、番号順）。セッションが無ければ None。"""
+        with self.service.engine.connect() as connection:
+            if connection.scalar(sa.select(sessions.c.id).where(sessions.c.id == session_id)) is None:
+                return None
+            rows = connection.execute(
+                sa.select(segments.c.id, segments.c.segment_no)
+                .where(segments.c.session_id == session_id, segments.c.state == "valid")
+                .order_by(segments.c.segment_no.asc())
+            ).all()
+        return [{"id": row.id, "segment_no": row.segment_no} for row in rows]
 
-    async def partial_subtitle_viewer(self, request: Request):
-        model = self._viewer_model(request.path_params["segment_id"], request)
+    def _timeline_model(self, session_id: str, request: Request) -> dict | None:
+        """録画1件のタイムライン。seg で区間を選ぶ（既定は最初の有効な区間）。
+        seg=all と有効な区間の無い録画は、セッション全体のコメントだけを示す。"""
+        if not SESSION_ID.fullmatch(session_id):
+            return None
+        parts = self._timeline_segments(session_id)
+        if parts is None:
+            return None
+        seg = request.query_params.get("seg") or ""
+        if seg and seg != "all" and seg not in {part["id"] for part in parts}:
+            raise Rejected(404, "対象の録画区間が見つかりません")
+        if seg == "all" or not parts:
+            model = self._session_comments(session_id, request)
+            if model is None:
+                return None
+            return {**model, "mode": "comments", "parts": parts, "seg": "all" if parts else ""}
+        seg = seg or parts[0]["id"]
+        model = self._viewer_model(seg, request)
         if model is None:
             raise Rejected(404, "対象の録画区間が見つかりません")
-        return self.render("_subtitle_cues.html", **model)
+        return {**model, "mode": "segment", "parts": parts, "seg": seg}
 
-    async def partial_subtitle_status(self, request: Request):
-        model = self._viewer_model(request.path_params["segment_id"], request)
-        if model is None:
-            raise Rejected(404, "対象の録画区間が見つかりません")
-        return self.render("_subtitle_viewer_status.html", **model)
-
-    async def subtitle_session_page(self, request: Request):
-        model = self._session_comments(request.path_params["session_id"], request)
+    async def recording_timeline(self, session_id: str, request: Request):
+        detail = self.recorder.detail(session_id) if SESSION_ID.fullmatch(session_id) else None
+        if detail is None:
+            return self.error_page(404, "対象のセッションが見つかりません")
+        model = await asyncio.to_thread(self._timeline_model, session_id, request)
         if model is None:
             return self.error_page(404, "対象のセッションが見つかりません")
-        return self.render("subtitle_session.html", **self.frame("caption", "字幕"), **model)
+        return self.render(
+            "recording_timeline.html", **self.frame("film", "録画", crumbs=[("録画", "/recordings")]),
+            **model, s=detail, tab="timeline", history_filters=None,
+        )
 
-    async def partial_subtitle_session(self, request: Request):
-        model = self._session_comments(request.path_params["session_id"], request)
+    async def partial_timeline(self, session_id: str, request: Request):
+        model = await asyncio.to_thread(self._timeline_model, session_id, request)
         if model is None:
             raise Rejected(404, "対象のセッションが見つかりません")
-        return self.render("_subtitle_session.html", **model)
+        if model["mode"] == "comments":
+            return self.render("_subtitle_session.html", **model)
+        return self.render("_subtitle_ext_events.html" if model["view"] == "extended" else "_subtitle_cues.html", **model)
+
+    async def partial_timeline_status(self, session_id: str, request: Request):
+        model = await asyncio.to_thread(self._timeline_model, session_id, request)
+        if model is None:
+            raise Rejected(404, "対象のセッションが見つかりません")
+        if model["mode"] != "segment":
+            raise Rejected(404, "対象の録画区間が見つかりません")
+        part = request.query_params.get("part") or ""
+        templates = {"": "_subtitle_viewer_status.html", "sync": "_subtitle_sync_basis.html", "ext": "_subtitle_ext_status.html"}
+        if part not in templates:
+            raise Rejected(422, "表示の指定が不正です")
+        return self.render(templates[part], **model)
 
     async def subtitle_search_page(self, request: Request):
         model = await asyncio.to_thread(self._search_comments, request)
-        return self.render("subtitle_search.html", **self.frame("caption", "字幕"), **model)
+        return self.render("subtitle_search.html", **self.frame("search", "検索"), **model)
 
     async def partial_subtitle_search(self, request: Request):
         model = await asyncio.to_thread(self._search_comments, request)
@@ -1228,9 +1831,8 @@ class Web:
         )
         capacity = self.capacity()
         return self.render(
-            "system.html", **self.frame("pulse", "システム状態"), sys=self.system_model(),
+            "system.html", **self.frame("pulse", "システム"), sys=self.system_model(),
             cap=capacity, capacity=capacity, summary=summary, failures=list(self.recorder.failures),
-            secrets=self.secret_states(ALL_LABELS),
             reconcile=self.service.reconciler.latest(),
             migration=self.service.migrator.latest(), migration_pending=await asyncio.to_thread(self.service.migrator.pending),
             diag=diag_payload, resources=resources,
@@ -1244,24 +1846,31 @@ class Web:
         return self.render(
             "_system_body.html", sys=self.system_model(), cap=self.capacity(),
             failures=list(self.recorder.failures), diag=diag_payload,
-            reconcile=self.service.reconciler.latest(),
-            migration=self.service.migrator.latest(), migration_pending=await asyncio.to_thread(self.service.migrator.pending),
         )
 
     async def partial_system_storage(self, request: Request):
         capacity = self.capacity()
         return self.render(
-            "_system_storage.html", capacity=capacity, summary=await self.dashboard_diagnostics(),
-            secrets=self.secret_states(ALL_LABELS),
+            "_system_storage.html", sys=self.system_model(with_retry=False), capacity=capacity, summary=await self.dashboard_diagnostics(),
+            reconcile=self.service.reconciler.latest(),
+            migration=self.service.migrator.latest(), migration_pending=await asyncio.to_thread(self.service.migrator.pending),
         )
 
-    async def _logs_model(self, request: Request) -> dict:
+    async def partial_system_config(self, request: Request):
+        return self.render("_system_config.html", sys=self.system_model(with_retry=False), diag=await self.diagnostic_snapshot())
+
+    async def _logs_model(self, request: Request, session: str | None = None) -> dict:
         page, size = self._page_params(request)
         params = request.query_params
         level = (params.get("level") or "").upper()
         if level not in ("", *LOG_LEVELS):
             raise Rejected(422, "ログレベルが不正です")
-        q = (params.get("q") or "").strip()[:200]
+        if session is None:
+            session = (params.get("session") or "").strip()
+        if session and not SESSION_ID.fullmatch(session):
+            raise Rejected(422, "セッションIDが不正です")
+        # 録画のログはセッションIDを含む行（ログ本文の session= と失敗記録）に絞る。IDは32桁で他の語と重ならない。
+        q = session or (params.get("q") or "").strip()[:200]
         source = (params.get("source") or "").strip()[:100]
         origin = (params.get("origin") or "").strip()
         if origin not in ("", *[key for key, _label in LOG_ORIGINS]):
@@ -1276,7 +1885,8 @@ class Web:
         )
         return {
             "entries": entries, "total": total, "files": files, "report": report,
-            "level": level, "q": q, "source": source, "origin": origin, "origins": LOG_ORIGINS,
+            "session": session, "logs_url": f"/recordings/{session}/logs" if session else "/system/logs",
+            "level": level, "q": "" if session else q, "source": source, "origin": origin, "origins": LOG_ORIGINS,
             "date_from": date_from, "date_to": date_to,
             "date_from_input": log_when_input(date_from, end=False),
             "date_to_input": log_when_input(date_to, end=True),
@@ -1285,13 +1895,25 @@ class Web:
         }
 
     async def logs_page(self, request: Request):
-        return self.render("logs.html", **self.frame("list", "ログ"), **(await self._logs_model(request)))
+        return self.render(
+            "logs.html", **self.frame("pulse", "ログ", crumbs=[("システム", "/system")]),
+            **(await self._logs_model(request, session="")),
+        )
+
+    async def recording_logs(self, session_id: str, request: Request):
+        detail = self.recorder.detail(session_id) if SESSION_ID.fullmatch(session_id) else None
+        if detail is None:
+            return self.error_page(404, "対象のセッションが見つかりません")
+        return self.render(
+            "recording_logs.html", **self.frame("film", "録画", crumbs=[("録画", "/recordings")]),
+            **(await self._logs_model(request, session=session_id)), s=detail, tab="logs", history_filters=None,
+        )
 
     async def partial_logs(self, request: Request):
         return self.render("_logs_table.html", **(await self._logs_model(request)))
 
     def error_page(self, status: int, message: str):
-        return self.render("error.html", status=status, **self.frame("dash", "エラー"), message=message, code=status)
+        return self.render("error.html", status=status, **self.frame(None, "エラー"), message=message, code=status)
 
     # ------------------------------------------------------------ 設定・秘密・モデル管理
     def secret_states(self, mapping=LABELS):
@@ -1308,15 +1930,15 @@ class Web:
             rows.append({"key": key, "label": label, "help": help_, "category": category, "kind": kind, "unit": unit, "when": when,
                          "value": saved_value, "effective": effective, "default": meta.lookup(defaults, key), "pending": saved_value != effective,
                          "choices": [(c, meta.CHOICE_LABELS.get(c, c)) for c in sorted(CHOICES.get(key, ()))],
-                         "range": meta.range_of(key), "id": key.replace(".", "-")})
+                         "range": meta.range_of(key), "id": key.replace(".", "-"), "ident": key in meta.IDENTIFIER_KEYS})
         return {"revision": hashlib.sha256(raw).hexdigest(), "rows": rows}
 
     async def settings_page(self, request: Request):
         model = self.settings_model()
         return self.render(
-            "settings.html", **self.frame("gear", "設定"), categories=meta.CATEGORIES,
+            "settings.html", **self.frame("gear", "設定", narrow=True), categories=meta.CATEGORIES,
             secrets=self.secret_states(LABELS), speech_secrets=self.secret_states(SPEECH_LABELS),
-            models=self.service.models.list_models(), **model,
+            models=self.service.models.list_models(), model_notes=meta.MODEL_NOTES, **model,
         )
 
     async def api_settings(self, request: Request):
@@ -1400,6 +2022,10 @@ class Web:
         unknown = [key for key in values if key not in meta.KEYS]
         if unknown:
             raise Rejected(422, "編集できない設定キーが含まれています", fields={key: "編集できません" for key in unknown})
+        if "paths.recording_root" in values and (
+            self.service.migrator.running or (self.service.reconciler.latest() or {}).get("state") == "running"
+        ):
+            raise Rejected(409, "保存先の移行または照合の実行中は、保存先を変更できません。完了してからやり直してください")
         return await asyncio.to_thread(self._save_settings, revision, values, confirm_expansion)
 
     def _save_settings(self, revision, values, confirm_expansion):
@@ -1486,9 +2112,11 @@ class Web:
         if set(body) != {"value"} or not isinstance(value, str) or not value:
             raise Rejected(422, "値が空です。変更しない場合は送信しないでください")
         try:
-            self.service.secrets.write(name, value)
+            await asyncio.to_thread(self.service.secrets.write, name, value)
         except SecretEnvironmentLocked as exc:
             raise Rejected(409, str(exc)) from exc
+        except Busy as exc:  # 別プロセスが .env を更新中
+            raise Rejected(409, "認証情報を別の処理が更新中です。少し待ってから再度保存してください") from exc
         except ValueError as exc:
             raise Rejected(422, str(exc)) from exc
         logger.info("credential updated ref=%s", ref)
@@ -1497,9 +2125,11 @@ class Web:
     async def api_secret_delete(self, ref: str, request: Request):
         name = self.secret_name(ref)
         try:
-            self.service.secrets.write(name, None)
+            await asyncio.to_thread(self.service.secrets.write, name, None)
         except SecretEnvironmentLocked as exc:
             raise Rejected(409, str(exc)) from exc
+        except Busy as exc:  # 別プロセスが .env を更新中
+            raise Rejected(409, "認証情報を別の処理が更新中です。少し待ってから再度削除してください") from exc
         except ValueError as exc:
             raise Rejected(422, str(exc)) from exc
         logger.info("credential deleted ref=%s", ref)
@@ -1641,13 +2271,18 @@ class Web:
         body = await self.read_json(request) if request.headers.get("content-length", "0") != "0" else {}
         offset = body.get("sync_offset_ms")
         expected = body.get("expected_sync_offset_ms")
+        use_shifts = body.get("use_timeline_shifts")
+        expected_use_shifts = body.get("expected_use_timeline_shifts")
         if any(value is not None and (type(value) is not int or not -600_000 <= value <= 600_000)
                for value in (offset, expected)):
             raise Rejected(422, "時刻補正は -600000〜600000 ms の整数で指定してください")
+        if any(value is not None and type(value) is not bool for value in (use_shifts, expected_use_shifts)):
+            raise Rejected(422, "区分補正の有効指定は真偽値で指定してください")
         try:
             return await asyncio.to_thread(
                 self.service.subtitles.regenerate_comment_srt, segment_id,
                 sync_offset_ms=offset, expected_sync_offset_ms=expected,
+                use_timeline_shifts=use_shifts, expected_use_timeline_shifts=expected_use_shifts,
             )
         except ValueError as exc:
             raise Rejected(404, str(exc)) from None
@@ -1673,6 +2308,96 @@ class Web:
             raise Rejected(404, str(exc)) from None
         except RuntimeError as exc:
             raise Rejected(409, str(exc)) from None
+
+    async def api_generate_extended_ass(self, segment_id: str, request: Request):
+        """拡張ASS生成要求（拡張ASS HTTP契約 MUST）。"""
+        if not SEGMENT_ID.fullmatch(segment_id):
+            raise Rejected(404, "対象の録画区間が見つかりません")
+        body = await self.read_json(request)
+        allowed = {"speech_generation", "cue_ids", "allow_partial_overwrite"}
+        if not set(body).issubset(allowed) or "speech_generation" not in body or "cue_ids" not in body:
+            raise Rejected(422, "speech_generation と cue_ids を指定してください")
+        generation = body["speech_generation"]
+        if type(generation) is not str or not re.fullmatch(r"[0-9]{1,40}-[0-9]{1,40}", generation):
+            raise Rejected(422, "音声字幕の世代が不正です")
+        allow_partial = body.get("allow_partial_overwrite", False)
+        if type(allow_partial) is not bool:
+            raise Rejected(422, "allow_partial_overwrite は真偽値で指定してください")
+        cue_ids = body["cue_ids"]
+        if (
+            not isinstance(cue_ids, list)
+            or not (1 <= len(cue_ids) <= 20)
+            or any(type(cid) is not int or cid < 1 for cid in cue_ids)
+            or len(set(cue_ids)) != len(cue_ids)
+        ):
+            raise Rejected(422, "cue_ids は重複のない 1〜20 件の正整数で指定してください")
+        try:
+            return await asyncio.to_thread(
+                self.service.subtitles.request_extended_ass,
+                segment_id,
+                speech_generation_id=generation,
+                cue_ids=cue_ids,
+                allow_partial_overwrite=allow_partial,
+            )
+        except LookupError as exc:
+            raise Rejected(404, str(exc)) from None
+        except ValueError as exc:
+            raise Rejected(422, str(exc)) from None
+        except RuntimeError as exc:
+            raise Rejected(409, str(exc)) from None
+
+    async def api_delete_extended_ass(self, segment_id: str):
+        """公開済み拡張ASSの削除。標準ASSを動画同名の `.ass` へ戻す。"""
+        if not SEGMENT_ID.fullmatch(segment_id):
+            raise Rejected(404, "対象の録画区間が見つかりません")
+        try:
+            return await asyncio.to_thread(self.service.subtitles.delete_extended_ass, segment_id)
+        except LookupError as exc:
+            raise Rejected(404, str(exc)) from None
+        except RuntimeError as exc:
+            raise Rejected(409, str(exc)) from None
+
+    async def api_speech_preview(self, segment_id: str, cue_id: str, request: Request):
+        """発話試聴（拡張ASS設計のHTTP契約）。字幕世代を照合し、cueの前後を含む短いWAVだけを返す。"""
+        if not SEGMENT_ID.fullmatch(segment_id):
+            raise Rejected(404, "対象の録画区間が見つかりません")
+        if not re.fullmatch(r"\d{1,7}", cue_id):
+            raise Rejected(422, "発話の指定が不正です")
+        generation = request.query_params.get("generation") or ""
+        if not re.fullmatch(r"[0-9]{1,40}-[0-9]{1,40}", generation):
+            raise Rejected(422, "音声字幕の世代が指定されていません")
+        return await self._preview_response(
+            request, self.service.subtitles.speech_preview, segment_id, int(cue_id), generation,
+        )
+
+    async def api_extended_event_preview(self, segment_id: str, event_id: str, request: Request):
+        """拡張ASSの発話イベント試聴。公開済みファイルの世代を照合し、実在するイベント範囲だけを返す。"""
+        if not SEGMENT_ID.fullmatch(segment_id):
+            raise Rejected(404, "対象の録画区間が見つかりません")
+        if not re.fullmatch(r"E\d{1,7}", event_id):
+            raise Rejected(422, "発話の指定が不正です")
+        generation = request.query_params.get("generation") or ""
+        if not re.fullmatch(r"[0-9]{1,40}-[0-9]{1,40}", generation):
+            raise Rejected(422, "拡張ASSの世代が指定されていません")
+        return await self._preview_response(
+            request, self.service.subtitles.extended_event_preview, segment_id, event_id, generation,
+        )
+
+    async def _preview_response(self, request: Request, fn, *args):
+        """試聴の共通応答。Accept: application/json は切り出しを伴わない検証だけを行い204を返す。"""
+        accept = request.headers.get("accept", "").lower()
+        check_only = any(part.split(";", 1)[0].strip() == "application/json" for part in accept.split(","))
+        try:
+            audio = await asyncio.to_thread(fn, *args, check_only=check_only)
+        except LookupError as exc:
+            raise Rejected(404, str(exc)) from None
+        except ValueError as exc:
+            raise Rejected(422, str(exc)) from None
+        except RuntimeError as exc:
+            raise Rejected(409, str(exc)) from None
+        if check_only:
+            return Response(status_code=204)
+        return Response(audio, media_type="audio/wav", headers={"Accept-Ranges": "none"})
 
     async def api_retry_failed_speech(self, request: Request):
         return await asyncio.to_thread(self.service.subtitles.retry_failed_speech)
@@ -1762,6 +2487,52 @@ class Web:
         self._dashboard_diagnostics_expires = 0.0
         return res
 
+    def _maintenance_busy(self, session_id: str) -> bool:
+        """保存先の移行・ストレージ照合・アーカイブ削除のいずれかが動いている（付け直しを待たせる）。"""
+        latest = self.service.reconciler.latest() or {}
+        return bool(
+            self.service.migrator.running or latest.get("state") == "running"
+            or maint_svc.archive_delete_phase(self.service.target.control, session_id)
+        )
+
+    def retitle_status(self, session_id: str) -> dict | None:
+        """録画詳細に出す付け直しの可否。「無題」で決まったセッション以外は None（表示しない）。"""
+        try:
+            plan = retitle_svc.plan_retitle(
+                self.service.engine, session_id, active_ids=set(self.recorder.active),
+                busy=self._maintenance_busy(session_id),
+            )
+        except LookupError:
+            return None
+        except retitle_svc.RetitleRefused as exc:
+            if exc.code == "not_applicable":
+                return None
+            return {"allowed": False, "reason": str(exc)}
+        except (OSError, ValueError) as exc:
+            return {"allowed": False, "reason": str(exc)[:200]}
+        example = next((item for item in plan["files"] if item["column"] == "path"), plan["files"][0])
+        return {"allowed": True, "reason": None, "files": len(plan["files"]),
+                "old_name": Path(example["src"]).name, "new_name": Path(example["dst"]).name}
+
+    async def api_session_retitle(self, session_id: str, request: Request):
+        if not SESSION_ID.fullmatch(session_id):
+            raise Rejected(404, "対象のセッションが見つかりません")
+        try:
+            result = await asyncio.to_thread(
+                retitle_svc.retitle_session, self.service.engine, self.service.target.control, session_id,
+                active_ids=set(self.recorder.active), busy=self._maintenance_busy(session_id),
+            )
+        except LookupError as exc:
+            raise Rejected(404, str(exc)) from None
+        except retitle_svc.RetitleRefused as exc:
+            raise Rejected(409, str(exc)) from None
+        except (RuntimeError, ValueError, OSError) as exc:
+            logger.warning("session retitle failed session_id=%s: %s", session_id, exc)
+            raise Rejected(409, "付け直しを完了できませんでした。元の名前に戻しています。ログを確認してください") from None
+        finally:
+            self.service.events.notify("history", "speech", "system")
+        return result
+
     async def api_reconcile_start(self, request: Request):
         return self.service.reconciler.start()
 
@@ -1798,7 +2569,7 @@ class Web:
                 "sessions": [{k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in row.items()} for row in model["rows"]]}
 
     async def api_system(self, request: Request):
-        model = self.system_model()
+        model = self.system_model(with_retry=False)
         return {"as_of": datetime.now(UTC).isoformat(), "instance_id": model["instance_id"], "uptime_seconds": round(model["uptime"]),
                 "media_root_ready": model["media_ready"], "scheduler_disabled": model["scheduler_disabled"], "streamlink": model["streamlink"],
                 "ffmpeg": None if not model["tools"] else model["tools"].release, "twitcasting_credentials": model["twitcasting"],

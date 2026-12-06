@@ -14,7 +14,7 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
-from . import __version__, web
+from . import __version__, health, web
 from .database import open_database
 from .files import write_new
 from .logs import configure_file_logging, redact
@@ -26,10 +26,11 @@ from .maintenance import (
 )
 from .media import MediaTools
 from .migration import StorageMigrator, recover_migration
-from .models import ModelManager
+from .models import ALLOWED_MODELS, ModelManager
 from .monitor import MonitorScheduler, make_probe_fn
 from .recorder import Events, Recorder, Rejected
 from .recovery import save_last_good
+from .retitle import recover_retitle
 from .runtime import (
     Target,
     _release_dead_runtime_locked,
@@ -77,6 +78,7 @@ MAX_BODY = 1024 * 1024
 MUTATIONS = [
     ("POST", re.compile(r"/api/v1/sessions/instant")),
     ("POST", re.compile(r"/api/v1/sessions/[0-9a-f]{32}/stop")),
+    ("POST", re.compile(r"/api/v1/sessions/[0-9a-f]{32}/retitle")),
     ("DELETE", re.compile(r"/api/v1/sessions/[0-9a-f]{32}")),
     ("POST", re.compile(r"/api/v1/storage/reconcile")),
     ("POST", re.compile(r"/api/v1/storage/reconcile/cancel")),
@@ -91,6 +93,8 @@ MUTATIONS = [
     ("POST", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,65}/comment-srt")),
     ("POST", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,65}/speech")),
     ("POST", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,65}/ass")),
+    ("POST", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,65}/extended-ass")),
+    ("DELETE", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,65}/extended-ass")),
     ("POST", re.compile(r"/api/v1/speech/retry-failed")),
     ("POST", re.compile(r"/api/v1/models/[a-z0-9-]{2,40}/download")),
     ("PUT", re.compile(r"/api/v1/settings")),
@@ -141,7 +145,11 @@ class Service:
         self.subtitles = SubtitlePipeline(
             engine, settings, self.models, self.events, archive_control=target.control, work_dir=self.state_dir,
         )
-        self.models.on_ready = lambda _name: self.subtitles.release_environment_blocked()
+        self.models.on_ready = lambda name: (
+            self.subtitles.release_environment_blocked()
+            if ALLOWED_MODELS.get(name, {}).get("purpose") == "speech"
+            else None
+        )
         self.config_generation = hashlib.sha256(target.config.read_bytes()).hexdigest()
         self._tiktok_http = None
         if self.allow_external and probe_fn is None:
@@ -159,9 +167,14 @@ class Service:
             recover_migration(engine, target.control)
         except Exception as exc:  # 復旧できなくても起動は続け、途中経過は次回に再試行する
             logger.warning("storage migration recovery failed: %s", exc)
+        try:
+            recover_retitle(engine, target.control)
+        except Exception as exc:  # 同上。照合できない物は動かさず、途中経過を残す
+            logger.warning("retitle recovery failed: %s", exc)
         self.migrator = StorageMigrator(
             engine, target.control, settings, self.recorder, self.events, lambda: self.recorder.recording,
         )
+        self.subtitles.migration_running = lambda: self.migrator.running
         self.code_revision = compute_code_revision()
         self.started_at_utc = datetime.now(UTC).isoformat()
         self.interrupted = self.recorder.recover_interrupted()
@@ -234,6 +247,7 @@ class Service:
     def _secure(self, response, request: Request):
         static = request.url.path.startswith("/static/")
         response.headers["Cache-Control"] = "public, max-age=31536000, immutable" if static else "no-store"
+        response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
@@ -256,7 +270,8 @@ class Service:
         allowed = self.origin_for.get(hosts[0]) if len(hosts) == 1 else None
         if allowed is None or (origins and origins != [allowed]):
             return self._secure(JSONResponse(error_body(403, "許可されていない接続元です"), status_code=403), request)
-        if request.url.path == "/api/v1/events" and request.headers.get("sec-fetch-site") == "cross-site":
+        is_preview = request.url.path.startswith("/api/v1/segments/") and request.url.path.endswith("/preview")
+        if (request.url.path == "/api/v1/events" or is_preview) and request.headers.get("sec-fetch-site") == "cross-site":
             return self._secure(JSONResponse(error_body(403, "別サイトからの接続は受け付けません"), status_code=403), request)
         if request.method not in {"GET", "HEAD"}:
             if request.headers.get("sec-fetch-site") == "cross-site":
@@ -281,6 +296,14 @@ class Service:
         except Exception:
             pass
         ready = count is not None and not self.stopping
+        streamlink_warning_services = None
+        if ready:
+            try:
+                streamlink_warning_services = [
+                    row["platform"] for row in health.degraded(self.engine) if row["kind"] == "recording"
+                ]
+            except Exception:
+                logger.debug("streamlink health read failed", exc_info=True)
         if not ready:
             count = None
         recording_ok = self.recorder.availability()[0]
@@ -299,12 +322,16 @@ class Service:
             "checked_at": datetime.now(UTC).isoformat(), "alive": True, "ready": ready,
             "stopping": self.stopping, "recording_active": None if count is None else count > 0,
             "recording_count": count,
+            "streamlink_warning_services": streamlink_warning_services,
             "refresh_slow_ms": self.settings["web"]["refresh_slow_ms"],
-            "processing_active": bool(self.recorder.totals().get("speech_running", 0) > 0),
+            "processing_active": bool(
+                (totals := self.recorder.totals()).get("speech_running", 0) > 0
+                or totals.get("extended_ass_running", 0) > 0
+            ),
             "maintenance_pending": maint_kind is not None,
             "maintenance_kind": maint_kind,
             "heartbeat_state": hb_state,
-            "features": {"media_root_ready": self.recording_ready, "recording": "ready" if recording_ok else "held", "external": "held"},
+            "features": {"media_root_ready": self.recording_ready, "recording": "ready" if recording_ok else "held"},
         }, status_code=200 if ready else 503)
 
     def _session_budget(self) -> bool:
@@ -401,7 +428,7 @@ class Service:
                 logger.error("%s stop failed: %s", label, redact(str(exc)))
 
         threads = [
-            threading.Thread(target=_join, args=("recorder", lambda: self.recorder.shutdown(max(0.05, deadline - time.monotonic()))), daemon=True),
+            threading.Thread(target=_join, args=("recorder", lambda: self.recorder.shutdown(deadline - time.monotonic())), daemon=True),
             threading.Thread(target=_join, args=("subtitles", lambda: self.subtitles.stop(max(0.05, deadline - time.monotonic()))), daemon=True),
         ]
         for thread in threads:

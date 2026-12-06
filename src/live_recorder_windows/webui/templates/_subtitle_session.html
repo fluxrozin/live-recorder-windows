@@ -1,25 +1,27 @@
 {% import "_ui.html" as ui %}
-{% set params = {"q": q, "author": author, "date_from": date_from, "date_to": date_to, "order": order, "page_size": size} %}
+{% set tl = "/recordings/" ~ session_id ~ "/timeline" %}{% set tlp = "/partials/recordings/" ~ session_id ~ "/timeline" %}
+{% set params = {"seg": seg, "q": q, "author": author, "author_mode": author_mode, "date_from": date_from, "date_to": date_to, "order": order, "page_size": size} %}
 <section class="panel panel-flush" aria-labelledby="c-title">
   <div class="panel-head"><h2 id="c-title">{{ info|who(true) }}（{{ info.platform|svc }}）· {{ info.started_at|dt("%Y/%m/%d %H:%M") }} のコメント</h2><span class="muted" data-more-total>{{ info.comment_state|cmt }} · 全 {{ total|num }} 件</span></div>
   {% if rows %}
   <div class="table-wrap" tabindex="0" role="region" aria-label="表（横にスクロールできます）"><table class="table table-comments">
     <caption class="sr-only">コメント本文</caption>
     <thead><tr><th scope="col">時刻</th><th scope="col">投稿者</th><th scope="col">本文</th></tr></thead>
-    <tbody data-more-rows>{% for c in rows %}<tr data-key="c{{ c.id }}">
+    <tbody data-more-rows>{% for c in rows %}
+    <tr data-key="c{{ c.id }}">
       <td class="num nowrap">{{ (c.posted_at or c.received_at)|dt("%H:%M:%S") }}{% if not c.posted_at %}<div class="sub">受信時刻（投稿時刻不明）</div>{% endif %}</td>
       <td>{{ ui.author(c) }}</td>
       <td class="break-anywhere comment-body">{{ c.body }}</td>
     </tr>{% endfor %}</tbody>
   </table></div>
-  {{ ui.more("/subtitles/session/" ~ session_id, "/partials/subtitles/session/" ~ session_id, params, page, pages, total, size, rows) }}
+  {{ ui.more(tl, tlp, params, page, pages, total, size, rows) }}
   {% elif page > pages %}
-  <div class="empty"><h2>このページにはコメントがありません</h2><p><a href="/subtitles/session/{{ session_id }}?{{ qs(params, page=pages) }}">最後のページを表示</a></p></div>
+  <div class="empty"><h2>このページにはコメントがありません</h2><p><a href="{{ tl }}?{{ qs(params, page=pages) }}">最後のページを表示</a></p></div>
   {% elif info.comment_state == "active" and not (q or author or date_from or date_to) %}
   <div class="empty"><h2>コメント収集中です</h2></div>
   {% elif info.comment_state == "failed" and not (q or author or date_from or date_to) %}
   <div class="empty"><h2>コメントを取得できませんでした</h2><p><a href="/recordings/{{ session_id }}">録画詳細で収集状態を確認</a></p></div>
   {% elif q or author or date_from or date_to %}
-  <div class="empty"><h2>条件に一致するコメントはありません</h2><p><a href="/subtitles/session/{{ session_id }}">条件を解除</a></p></div>
+  <div class="empty"><h2>条件に一致するコメントはありません</h2><p><a href="{{ tl }}{% if seg %}?seg={{ seg }}{% endif %}">条件を解除</a></p></div>
   {% else %}<div class="empty"><h2>保存されたコメントはありません</h2></div>{% endif %}
 </section>

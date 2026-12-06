@@ -8,7 +8,7 @@ import pytest
 
 from live_recorder_windows.capture import Broadcast, Comment, safe_streamer_dir
 from live_recorder_windows.configuration import read_toml
-from live_recorder_windows.database import broadcasts, open_database, sessions
+from live_recorder_windows.database import broadcasts, open_database, sessions, streamers
 from live_recorder_windows.monitor import MonitorScheduler, ProbeResult, max_patrol_interval_seconds
 from live_recorder_windows.recorder import Events
 from live_recorder_windows.retry_budget import (
@@ -74,6 +74,35 @@ def test_streamer_input_normalization_and_rejection():
             parse_streamer_input(bad_plat, bad_val)
 
 
+def test_streamer_url_for_other_service_names_the_right_service():
+    with pytest.raises(StreamerError) as tiktok_url:
+        parse_streamer_input("twitcasting", "https://www.tiktok.com/@alpha/live")
+    assert tiktok_url.value.message == "TikTokのURLです。サービスを「TikTok」にしてください"
+    assert tiktok_url.value.fields == {"platform": tiktok_url.value.message}
+    with pytest.raises(StreamerError) as twitcasting_url:
+        parse_streamer_input("tiktok", "https://twitcasting.tv/alpha")
+    assert "サービスを「ツイキャス」" in twitcasting_url.value.message
+
+
+def test_streamer_list_relative_time_and_probe_reason_labels():
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    from live_recorder_windows.web import Web
+
+    now = datetime(2026, 12, 5, 12, 0, 0, tzinfo=UTC)
+    stub = SimpleNamespace(dt=lambda value, fmt: value.strftime(fmt))
+    assert Web.ago(stub, None) == "未確認"
+    assert Web.ago(stub, (now - timedelta(seconds=20)).isoformat(), now) == "20秒前"
+    assert Web.ago(stub, now - timedelta(minutes=5), now) == "5分前"
+    assert Web.ago(stub, now - timedelta(hours=3), now) == "3時間前"
+    assert Web.ago(stub, now - timedelta(days=2), now) == ""
+    assert Web.probe_reason("rate_limited_429") == "アクセスが制限されています（429）"
+    assert Web.probe_reason("http_502") == "HTTP 502 エラー"
+    assert Web.probe_reason("missing_live_room") == "応答を確認できませんでした"
+    assert Web.probe_reason("接続がタイムアウトしました") == "接続がタイムアウトしました"
+
+
 def test_twitcasting_colon_usernames_and_encoded_urls(tmp_path):
     valid_cases = [
         ("https://twitcasting.tv/c:sample_01", "c:sample_01"),
@@ -118,6 +147,23 @@ def test_twitcasting_colon_usernames_and_encoded_urls(tmp_path):
     try:
         folder = safe_streamer_dir(engine, "g:10891234567890")
         assert ":" not in folder and folder.startswith("g_10891234567890_")
+    finally:
+        engine.dispose()
+
+
+def test_registration_compacts_sort_orders_without_changing_existing_order(tmp_path):
+    engine = open_database(tmp_path / "app.sqlite3", 5000)
+    try:
+        first = create_streamer(engine, platform="tiktok", identifier="first")
+        second = create_streamer(engine, platform="twitcasting", identifier="second")
+        with engine.begin() as connection:
+            connection.execute(streamers.update().where(streamers.c.id == first["id"]).values(sort_order=2_000_000_000))
+        third = create_streamer(engine, platform="tiktok", identifier="third")
+        rows, revision = list_streamers(engine, order_mode="custom")
+        assert [(row["id"], row["sort_order"]) for row in rows] == [
+            (second["id"], 1), (first["id"], 2), (third["id"], 3),
+        ]
+        assert revision == 3
     finally:
         engine.dispose()
 
@@ -741,3 +787,90 @@ def test_tiktok_rate_redesign_advanced_settings_and_403_no_global_cooldown(tmp_p
                 "sid", "instant", None, 60.0, http_client=hc,
             )
     assert len(started_bcasts) == 1 and started_bcasts[0].external_id == "st-retry"
+
+
+def test_twitcasting_patrol_does_not_starve_second_id(tmp_path):
+    """候補リストの添字で回すと、ID順2番目が永久に飛ばされる。最古確認なら5人が公平に回る。"""
+    import threading
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    _, settings = read_toml(Path("config.toml"))
+    settings["monitoring"]["tiktok_min_gap_seconds"] = 0.0
+    settings["monitoring"]["twitcasting_min_gap_seconds"] = 0.0
+    engine = open_database(tmp_path / "fair.sqlite3", 5000)
+    try:
+        rows = [
+            create_streamer(engine, platform="twitcasting", identifier=f"tc_fair_{index}", recording_enabled=False)
+            for index in range(5)
+        ]
+        rows.sort(key=lambda row: row["id"])
+        second = rows[1]["normalized_id"]
+        seen: list[tuple[str, float]] = []
+        moment = {"t": 0.0}
+
+        class StubRecorder:
+            def __init__(self):
+                self.lock = threading.Lock()
+                self.active = {}
+
+            def find_active_for_account(self, platform, account):
+                for item in self.active.values():
+                    if item.platform == platform and item.account == account:
+                        return item
+                return None
+
+            def start_auto(self, broadcast, streamer_id, *, resume_instant=False):
+                return None
+
+            def open_session_id(self, platform, account, external_id=None):
+                return None
+
+            def close_open_session(self, session_id, *, reason, unconfirmed=False):
+                return False
+
+            def stop_internal(self, session_id, reason, unconfirmed=False):
+                return None
+
+        def _probe(_platform, account):
+            seen.append((account, moment["t"]))
+            return ProbeResult("OFFLINE")
+
+        recorder = StubRecorder()
+        sched = MonitorScheduler(settings, engine, recorder, Events(), probe_fn=_probe)
+        step = 1.6
+        moment["t"] = 100.0
+        for _ in range(40):
+            sched._tick_once("twitcasting", now_monotonic=moment["t"])
+            moment["t"] += step
+
+        by_account: dict[str, list[float]] = {row["normalized_id"]: [] for row in rows}
+        for account, checked_at in seen:
+            by_account[account].append(checked_at)
+        fair = len(rows) * step
+        for account, times in by_account.items():
+            assert len(times) >= 2, account
+            gaps = [times[index] - times[index - 1] for index in range(1, len(times))]
+            assert max(gaps) <= fair + step, (account, max(gaps), fair)
+
+        active_row = rows[1]
+        before_active = len(by_account[second])
+        recorder.active["live"] = SimpleNamespace(
+            id="live", platform="twitcasting", account=second, streamer_id=active_row["id"],
+            thread=None, orphan_candidate=False, broadcast_id=0, external_id=None, room_id=None,
+        )
+        for _ in range(24):
+            sched._tick_once("twitcasting", now_monotonic=moment["t"])
+            moment["t"] += step
+        during_active = sum(1 for account, _checked_at in seen if account == second) - before_active
+        assert during_active >= 1
+
+        recorder.active.clear()
+        released = sum(1 for account, _checked_at in seen if account == second)
+        for _ in range(15):
+            sched._tick_once("twitcasting", now_monotonic=moment["t"])
+            moment["t"] += step
+        after_release = sum(1 for account, _checked_at in seen if account == second)
+        assert after_release > released
+    finally:
+        engine.dispose()

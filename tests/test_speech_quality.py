@@ -70,10 +70,10 @@ def test_one_second_gap_blocks_cross_run_alignment():
     assert cues[0]["timing_source"] == "segment"
 
 
-def test_words_outside_segment_edge_are_ignored():
+def test_words_outside_wide_alignment_window_are_ignored():
     cues = refine_cue_times(
         [_cue(10.0, 12.0, "24時まで働くのに")],
-        _words(("24時", 9.0, 9.4), ("まで", 9.4, 9.6), ("働く", 9.6, 9.8), ("のに", 9.8, 9.94)),
+        _words(("24時", 6.99, 7.4), ("まで", 7.4, 7.6), ("働く", 7.6, 7.8), ("のに", 7.8, 7.94)),
     )
     assert cues[0]["timing_source"] == "segment"
 
@@ -348,6 +348,172 @@ def test_real_segment_id_is_accepted_for_regen():
 def test_audio_filter_uses_one_resample_and_average_downmix_stage():
     assert speech_audio_filter(0) == "aresample=async=1:osr=16000"
     assert speech_audio_filter(47) == "adelay=47:all=1,aresample=async=1:osr=16000"
+
+
+def test_keep_stable_drops_hallucinations_and_preserves_bgm_and_short_interjections():
+    from live_recorder_windows.speech_quality import keep_stable
+
+    raw = [
+        _cue(0.0, 2.0, "BGMありの実発話", avg_logprob=-1.2, no_speech_prob=0.2),
+        _cue(2.0, 4.0, "無音の低確信幻覚", avg_logprob=-1.2, no_speech_prob=0.7),
+        _cue(4.0, 34.0, "圧縮率超過の崩壊窓", compression_ratio=3.1),
+        _cue(34.0, 64.0, "みるもが" + "不" * 30),
+        _cue(64.0, 66.0, "ああああああ"),
+        _cue(66.0, 68.0, "えーーーーー"),
+        _cue(68.0, 70.0, "ご視聴ありがとうございました"),
+        _cue(70.0, 72.0, "！？・・・"),
+        _cue(72.0, 74.0, "うん。うん。うん。"),
+        _cue(74.0, 76.0, "あらしにほまっと引っ掛けの服ですかね?"),
+        _cue(76.0, 78.0, "あらしにほまっと引っ掛けの服ですかね?"),
+        *(_cue(80.0 + i * 2.0, 82.0 + i * 2.0, "ん") for i in range(6)),
+    ]
+    kept, counts = keep_stable(raw)
+    texts = [cue.text for cue in kept]
+    assert texts == [
+        "BGMありの実発話",
+        "ああああああ",
+        "えーーーーー",
+        "あらしにほまっと引っ掛けの服ですかね?",
+        "ん",
+        "ん",
+        "ん",
+        "ん",
+    ]
+    assert counts == {
+        "low_logprob_no_speech": 1,
+        "high_compression": 1,
+        "char_loop": 1,
+        "stock_phrase": 1,
+        "no_lexical": 1,
+        "repeated_clause": 1,
+        "repeat_cue": 3,
+    }
+
+
+def test_temperature_fallback_validation_and_worker_options():
+    import copy
+    from pathlib import Path
+
+    from live_recorder_windows.configuration import read_toml, validate
+    from live_recorder_windows.speech_worker import _transcribe_options
+
+    _, defaults = read_toml(Path(__file__).resolve().parents[1] / "config.toml")
+    assert defaults["subtitles"]["speech"]["temperature"] == [0.0, 0.2, 0.4, 0.6]
+    assert defaults["subtitles"]["speech"]["vad"]["min_silence_duration_ms"] == 2000
+    assert defaults["subtitles"]["comments"]["comment_srt_duration_seconds"] == 5.0
+
+    # 単一floatの既存運用TOMLも互換受理する
+    scalar_cfg = copy.deepcopy(defaults)
+    scalar_cfg["subtitles"]["speech"]["temperature"] = 0.0
+    validate(scalar_cfg, defaults)
+
+    for bad in ([], [0.0] * 11, [True], [-0.1], [1.2], [float("nan")], "0.0"):
+        bad_cfg = copy.deepcopy(defaults)
+        bad_cfg["subtitles"]["speech"]["temperature"] = bad
+        with pytest.raises(ValueError, match="temperature"):
+            validate(bad_cfg, defaults)
+
+    assert _transcribe_options("ja", {"temperature": 0.0})["temperature"] == 0.0
+    assert _transcribe_options("ja", {"temperature": [0.0]})["temperature"] == 0.0
+    assert _transcribe_options("ja", {"temperature": [0.0, 0.2, 0.4, 0.6]})["temperature"] == (0.0, 0.2, 0.4, 0.6)
+
+
+def test_adjust_speech_cues_caps_overlong_without_bloating_short_utterances():
+    from live_recorder_windows.subtitles import adjust_speech_cues
+
+    ass_cfg = {
+        "speech_gap_threshold_seconds": 0.4,
+        "speech_seconds_per_character": 0.4,
+        "speech_min_duration_seconds": 2.5,
+        "speech_max_duration_seconds": 10.0,
+    }
+    # 1秒の早口発話（空白除外12文字→上限4.8秒）は2.5秒保証に留め、4.8秒へ過延長しない
+    fast = adjust_speech_cues([{"start_ms": 0, "end_ms": 1_000, "text": "すごくない? むずくない?"}], 60_000, ass_cfg)
+    assert fast[0]["end_ms"] == 2_500
+    # 4.5秒の自然な発話（18文字→上限7.2秒）は元の4.5秒をそのまま維持する
+    natural = adjust_speech_cues([{"start_ms": 0, "end_ms": 4_500, "text": "あ" * 18}], 60_000, ass_cfg)
+    assert natural[0]["end_ms"] == 4_500
+    # 無音へ伸びた15秒の過長cue（空白除外10文字→上限4.0秒）は4.0秒へ短縮する
+    bloated = adjust_speech_cues([{"start_ms": 0, "end_ms": 15_000, "text": "あ い う え お か き く け こ"}], 60_000, ass_cfg)
+    assert bloated[0]["end_ms"] == 4_000
+
+
+def test_render_ass_uses_wrap_style_zero_and_reserves_multiline_comment_lanes():
+    from live_recorder_windows.subtitles import render_ass
+
+    ass_cfg = {
+        "speech_gap_threshold_seconds": 0.4,
+        "speech_seconds_per_character": 0.4,
+        "speech_min_duration_seconds": 2.5,
+        "speech_max_duration_seconds": 10.0,
+        "font_name": "EAW CONSOLE",
+        "speech_font_size": 42,
+        "comment_font_size": 28,
+        "outline_width": 2,
+        "shadow_width": 0,
+    }
+    long_comment = "あ" * 45 + " (投稿者 | @user_a)"
+    short_comment = "短いコメント (投稿者 | @user_b)"
+    raw, omitted = render_ass(
+        speech_cues=[],
+        comment_cues=[
+            {"start_ms": 1000, "end_ms": 6000, "text": long_comment},
+            {"start_ms": 1500, "end_ms": 6500, "text": short_comment},
+        ],
+        duration_ms=10_000, width=960, height=1920, ass_settings=ass_cfg,
+    )
+    assert omitted == 0
+    text = raw.decode("utf-8-sig")
+    assert "WrapStyle: 0" in text
+    comment_lines = [line for line in text.splitlines() if line.startswith("Dialogue: 0,")]
+    assert len(comment_lines) == 2
+    mv1, mv2 = int(comment_lines[0].split(",")[7]), int(comment_lines[1].split(",")[7])
+    # 960幅・fs=25 では long_comment が2行以上になるため、次コメントは2レーン以上上へ配置される
+    lane_step = max(24, round(25 * 1.35))
+    assert mv2 - mv1 >= lane_step * 2
+
+
+def test_all_filtered_hallucinations_resolve_as_empty_not_dropped(tmp_path, monkeypatch, caplog):
+    import logging
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from live_recorder_windows.configuration import read_toml
+    from live_recorder_windows.database import open_database
+    from live_recorder_windows.recorder import Events
+    from live_recorder_windows.subtitles import SubtitlePipeline
+
+    _, settings = read_toml(Path(__file__).resolve().parents[1] / "config.toml")
+    engine = open_database(tmp_path / "filtered.sqlite3", 5000)
+    models = SimpleNamespace(is_ready=lambda _m: True, model_path=lambda _m: tmp_path / "model")
+    pipe = SubtitlePipeline(engine, settings, models, Events(), work_dir=tmp_path)
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"mp4")
+    tools = SimpleNamespace(extract_wav=lambda _v, wav, *_a, **_kw: wav.write_bytes(b""))
+    real_popen = subprocess.Popen
+
+    def _popen(_cmd, *_args, **kwargs):
+        code = (
+            "import json,sys; sys.stdout.buffer.write(json.dumps("
+            "{'cues':[],'raw_cue_count':2,'text_count':2,'filtered_count':2,"
+            "'filter_counts':{'stock_phrase':2},'audio':'ok','word_timestamps':'ok',"
+            "'recognition':'clips','clip_count':3,'clip_dropped':0}).encode())"
+        )
+        return real_popen([sys.executable, "-c", code], stdout=kwargs.get("stdout"), stderr=kwargs.get("stderr"))
+
+    try:
+        monkeypatch.setattr("live_recorder_windows.subtitles.subprocess.Popen", _popen)
+        caplog.set_level(logging.INFO, logger="live_recorder_windows")
+        status, cues, reason = pipe._run_worker_subprocess(tools, video, "large-v3", "ja", "cpu", "seg-empty")
+        assert status == "completed"
+        assert cues == []
+        assert reason == ""
+        # 区間ごとの認識の方式・区間数・区間外で捨てた数が診断ログに残る（長尺の処理時間の切り分け用）。
+        assert "recognition=clips clips=3 clip_dropped=0" in caplog.text
+        assert speech_publish_plan(cues, 60_000, word_timestamps_skipped=False, has_existing=True)[0] == "empty"
+    finally:
+        engine.dispose()
     assert "ochl" not in speech_audio_filter(47)
     assert speech_audio_filter(-47) == "atrim=start=0.047,asetpts=PTS-STARTPTS,aresample=async=1:osr=16000"
     assert av_skew_ms(0.0, 0.047) == 47
@@ -355,3 +521,135 @@ def test_audio_filter_uses_one_resample_and_average_downmix_stage():
     assert av_skew_ms(None, 0.047) == 0
     assert finite_seconds("N/A") is None
     assert finite_seconds("nan") is None
+
+
+def test_wide_alignment_recovers_consecutive_late_subtitles():
+    cues = refine_cue_times(
+        [_cue(46.9, 52.8, "first"), _cue(52.8, 54.8, "second")],
+        _words(("first", 45.36, 46.28), ("second", 51.22, 52.34)),
+    )
+    assert [(c["start_ms"], c["end_ms"], c["text"]) for c in cues] == [
+        (45360, 46280, "first"), (51220, 52340, "second"),
+    ]
+    assert all(c["timing_source"] == "wide_word_alignment" for c in cues)
+
+
+@pytest.mark.parametrize(
+    ("cues", "words", "expected"),
+    [
+        ([(10, 12, "alpha")], [("alpha", 14, 15)], ["wide_word_alignment"]),
+        ([(10, 12, "yes")], [("yes", 14, 15), ("yes", 8, 9)], ["ambiguous_alignment"]),
+        ([(10, 12, "ok")], [("ok", 8, 9)], ["alignment_miss"]),
+        ([(10, 11, "yes"), (12, 13, "yes")], [("yes", 11.2, 11.8)],
+         ["alignment_conflict", "alignment_conflict"]),
+        ([(10, 11, "alpha"), (12, 13, "beta")], [("beta", 10.1, 10.3), ("alpha", 11.2, 11.8)],
+         ["alignment_conflict", "alignment_conflict"]),
+        ([(10, 11, "yes"), (12, 13, "yes")], [("yes", 12.1, 12.8)],
+         ["alignment_conflict", "word_alignment"]),
+    ],
+)
+def test_wide_alignment_boundaries_and_conflicts(cues, words, expected):
+    refined = refine_cue_times([_cue(*cue) for cue in cues], _words(*words))
+    actual = [c["timing_source"] if c["timing_source"] != "segment" else c["quality_flags"][0] for c in refined]
+    assert actual == expected
+
+
+def test_clips_keep_cues_and_words_inside_the_spoken_region():
+    """声のある区間ごとに認識し、区間の後の無音へ出た終わりを区間へ収める（実配信で43〜70秒に伸びたcueの再発防止）。"""
+    from live_recorder_windows.speech_quality import clamp_to_clip
+    from live_recorder_windows.speech_worker import _transcribe_options
+
+    clips = [(0.02, 43.38), (59.98, 60.82), (68.82, 71.6)]
+    assert clamp_to_clip(59.98, 62.44, clips) == (59.98, 60.82)
+    assert clamp_to_clip(40.9, 44.86, clips) == (40.9, 43.38)
+    assert clamp_to_clip(59.96, 60.3, clips) == (59.98, 60.3)  # 丸めで区間の手前に出た開始
+    assert clamp_to_clip(61.0, 62.0, clips) is None  # 区間の後の無音だけのもの
+    assert clamp_to_clip(1.0, 2.0, None) == (1.0, 2.0)  # VADなしは全体を認識し、そのまま
+    assert clamp_to_clip(1.0, 2.0, []) is None
+
+    options = _transcribe_options("ja", {"vad_filter": True, "vad_parameters": {"threshold": 0.5}}, clips=clips)
+    assert options["clip_timestamps"] == [0.02, 43.38, 59.98, 60.82, 68.82, 71.6]
+    assert options["vad_filter"] is False and options["vad_parameters"] is None
+    assert "clip_timestamps" not in _transcribe_options("ja", {"vad_filter": False})
+
+
+def test_alignment_stays_inside_the_cue_clip():
+    """区間ごとに認識したときは、拡大探索も cue の属する区間の語だけを使う（別の区間の語は別の発話）。"""
+    # 隣の区間にだけ同じ本文の語がある：区間を渡さなければ拡大探索で寄るが、渡せば寄せない。
+    cue, word = [_cue(10.0, 12.0, "alpha")], _words(("alpha", 14.2, 14.8))
+    assert refine_cue_times(cue, word)[0]["timing_source"] == "wide_word_alignment"
+    clipped = refine_cue_times(cue, word, [(10.0, 12.5), (14.0, 16.0)])[0]
+    assert (clipped["timing_source"], clipped["quality_flags"][0]) == ("segment", "alignment_miss")
+    assert (clipped["start_ms"], clipped["end_ms"]) == (10000, 12000)
+
+    # 最短無音を短くして区間の間が1秒未満になっても、語の塊が区間をまたがない。
+    cue = [_cue(10.5, 11.4, "abcdef")]
+    words = _words(("abc", 11.0, 11.4), ("def", 12.1, 12.5))
+    assert refine_cue_times(cue, words)[0]["end_ms"] == 12500
+    kept = refine_cue_times(cue, words, [(10.0, 11.5), (12.0, 13.5)])[0]
+    assert kept["end_ms"] <= 11500 and kept["timing_source"] == "segment"
+
+    # 同じ区間の中なら、これまでどおり寄せる。
+    same = refine_cue_times([_cue(10.0, 12.0, "alpha")], _words(("alpha", 13.0, 13.6)), [(9.5, 16.0)])[0]
+    assert (same["start_ms"], same["end_ms"], same["timing_source"]) == (13000, 13600, "wide_word_alignment")
+
+
+def test_speech_worker_recognizes_each_spoken_region(tmp_path, monkeypatch):
+    import io
+    import json
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    import live_recorder_windows.speech_worker as worker
+
+    wav = tmp_path / "speech.wav"
+    with wave.open(str(wav), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(16000)
+        handle.writeframes(b"\x01\x00" * 16000 * 80)
+    calls = []
+
+    class _Seg:
+        def __init__(self, text, start, end, words=None):
+            self.text, self.start, self.end, self.words = text, start, end, words
+            self.compression_ratio, self.avg_logprob, self.no_speech_prob = 1.0, -0.2, 0.0
+
+    class _Model:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def transcribe(self, _audio, **options):
+            calls.append(options)
+            word = SimpleNamespace
+            if options.get("word_timestamps"):
+                return iter([_Seg("了解", 68.8, 73.0, [word(word="了解", start=68.9, end=69.6)])]), None
+            return iter([_Seg("了解", 68.8, 73.06)]), None
+
+    vad = ModuleType("faster_whisper.vad")
+    vad.VadOptions = lambda **kwargs: kwargs
+    vad.get_speech_timestamps = lambda _audio, _options: [{"start": 68.82 * 16000, "end": 71.6 * 16000}]
+    stdout = io.BytesIO()
+    monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=_Model))
+    monkeypatch.setitem(sys.modules, "faster_whisper.vad", vad)
+    monkeypatch.setattr(sys, "stdout", SimpleNamespace(buffer=stdout))
+    # main() は HF の環境変数を設定・削除する。後続の試験へ漏らさないよう、元の値へ戻す対象に登録する。
+    for key in ("HF_HUB_OFFLINE", "HF_HOME", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "LIVE_RECORDER_HF_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
+    params = json.dumps({"vad_filter": True, "vad_parameters": {"threshold": 0.5}})
+    monkeypatch.setattr(sys, "argv", ["speech_worker", str(wav), str(tmp_path), "ja", "cpu", "int8", params])
+    assert worker.main() == 0
+    payload = json.loads(stdout.getvalue().decode("utf-8"))
+    assert payload["recognition"] == "clips" and payload["clip_count"] == 1 and payload["clip_dropped"] == 0
+    assert all(call["clip_timestamps"] == [68.82, 71.6] and call["vad_filter"] is False for call in calls)
+    [cue] = payload["cues"]
+    assert (cue["start_ms"], cue["end_ms"], cue["timing_source"]) == (68900, 69600, "word_alignment")
+
+    # 声のある区間が無ければ認識しない。
+    calls.clear()
+    stdout.seek(0)
+    stdout.truncate(0)
+    vad.get_speech_timestamps = lambda _audio, _options: []
+    assert worker.main() == 0
+    payload = json.loads(stdout.getvalue().decode("utf-8"))
+    assert calls == [] and payload["cues"] == [] and payload["clip_count"] == 0

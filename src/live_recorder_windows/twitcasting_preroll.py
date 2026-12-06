@@ -1,11 +1,9 @@
 import json
 import re
 import subprocess
-import threading
-import time
 from pathlib import Path
 
-from .media import Job, MediaInterrupted
+from .media import FinalizationBudget, MediaInterrupted
 
 # Exact frame fingerprints of the known clip, not a heuristic for black frames.
 CYCLE = tuple(json.loads(Path(__file__).with_suffix(".json").read_text(encoding="utf-8"))["frame_md5"])
@@ -18,56 +16,19 @@ class PrerollOnly(ValueError):
     pass
 
 
-def analyse_head(tools, source: Path, deadline: float, stop: threading.Event | None = None) -> float:
+def analyse_head(tools, source: Path, deadline: float | FinalizationBudget) -> float:
     """Return a proven, keyframe-aligned trim; preserve unrecognized content."""
     ffmpeg = [str(tools.ffmpeg), "-nostdin", "-protocol_whitelist", "file,pipe", "-i", str(source)]
+    budget = deadline if isinstance(deadline, FinalizationBudget) else FinalizationBudget(deadline)
 
     def execute(args):
-        if stop is not None and stop.is_set():
-            raise MediaInterrupted("停止要求によりプリロール解析を中断しました")
-        if stop is None:
-            return subprocess.run(
-                args, capture_output=True, timeout=max(0.001, deadline - time.monotonic()),
-                text=True, errors="replace", check=True,
-            )
-        job = Job()
-        proc = None
-        try:
-            proc = subprocess.Popen(
-                args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            job.attach(proc)
-            while proc.poll() is None:
-                if stop is not None and stop.is_set():
-                    job.close()
-                    proc.wait(timeout=5)
-                    raise MediaInterrupted("停止要求によりプリロール解析を中断しました")
-                if time.monotonic() >= deadline:
-                    job.close()
-                    proc.wait(timeout=5)
-                    raise subprocess.TimeoutExpired(args, max(0.001, deadline - time.monotonic()))
-                if stop is not None:
-                    stop.wait(0.1)
-                else:
-                    time.sleep(0.1)
-            stdout = proc.stdout.read() if proc.stdout else ""
-            stderr = proc.stderr.read() if proc.stderr else ""
-            if proc.returncode != 0:
-                raise subprocess.CalledProcessError(proc.returncode, args, stdout, stderr)
-            return subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
-        finally:
-            if proc is not None:
-                if proc.stdout is not None:
-                    proc.stdout.close()
-                if proc.stderr is not None:
-                    proc.stderr.close()
-            if job.handle:
-                job.close()
+        result = budget.run(args)
+        result.check_returncode()
+        return result
 
     try:
         hashed = execute([*ffmpeg, "-v", "error", "-t", str(HEAD_SECONDS), "-map", "0:v:0",
-                          "-f", "framehash", "-hash", "md5", "-"]).stdout
+                          "-f", "framehash", "-hash", "md5", "-"]).stdout.decode("utf-8", errors="replace")
         frames = tuple(value for line in hashed.splitlines() if not line.startswith("#")
                        if MD5.fullmatch(value := line.rsplit(",", 1)[-1].strip()))
         matched = 0
@@ -88,12 +49,12 @@ def analyse_head(tools, source: Path, deadline: float, stop: threading.Event | N
             if not 0 < end < HEAD_SECONDS:
                 return 0.0
         else:
-            _, _, duration = tools.probe(source, max(0.001, deadline - time.monotonic()))
+            _, _, duration = tools.probe(source, budget)
             if not duration or duration >= HEAD_SECONDS * 1000 or len(frames) != len(data):
                 return 0.0
             end = duration / 1000
         audio = execute([*ffmpeg, "-t", str(end), "-map", "0:a:0?", "-vn",
-                         "-af", "volumedetect", "-f", "null", "-"]).stderr
+                         "-af", "volumedetect", "-f", "null", "-"]).stderr.decode("utf-8", errors="replace")
         level = VOLUME.search(audio)
         if level is None or float(level.group(1)) > -80:
             return 0.0

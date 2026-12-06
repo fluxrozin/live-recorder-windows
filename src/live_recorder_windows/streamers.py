@@ -130,6 +130,11 @@ def parse_streamer_input(platform: str, raw: str) -> tuple[str, str]:
         raise StreamerError(422, "対応プラットフォームは tiktok または twitcasting です", {"platform": "未対応のサービスです"})
     text = _check_raw_input(raw)
     if "://" in text:
+        host = (urlsplit(text).hostname or "").lower()
+        other = {"tiktok": ("twitcasting", TWITCASTING_HOSTS, "ツイキャス"), "twitcasting": ("tiktok", TIKTOK_HOSTS, "TikTok")}[platform]
+        if host in other[1]:
+            message = f"{other[2]}のURLです。サービスを「{other[2]}」にしてください"
+            raise StreamerError(422, message, {"platform": message})
         if platform == "tiktok":
             _, path = _parse_https_url(text, TIKTOK_HOSTS)
             match = re.fullmatch(r"/@([^/]+)(?:/live)?/?", path)

@@ -1,40 +1,48 @@
 {% extends "base.html" %}
 {% import "_ui.html" as ui %}
 {% block content %}
-<div class="page-head">
-  <h1>配信者一覧</h1>
-  <div class="actions">
-    <div class="order-mode" role="group" aria-label="表示順の切替" data-config-rev="{{ config_revision }}">
-      <button type="button" class="btn btn-sm{{ ' btn-primary' if order_mode == 'default' }}" data-order-mode="default" aria-pressed="{{ 'true' if order_mode == 'default' else 'false' }}">既定順</button>
-      <button type="button" class="btn btn-sm{{ ' btn-primary' if order_mode == 'custom' }}" data-order-mode="custom" aria-pressed="{{ 'true' if order_mode == 'custom' else 'false' }}">カスタム順</button>
-    </div>
-    <button type="button" class="btn btn-primary" data-open="streamer-add-dialog">配信者を追加</button>
+{% set base_q = {'platform': platform, 'monitoring': monitoring, 'q': q} %}
+<div class="head">
+  <h1>配信者</h1>
+  <span class="muted head-meta" data-list-head>{{ view_counts[""]|num }}名 · 監視中 {{ (view_counts[""] - view_counts["off"])|num }}</span>
+  <span class="spacer"></span>
+  <div class="seg order-mode" role="group" aria-label="並べ替え" data-config-rev="{{ config_revision }}">
+    <button type="button" data-order-mode="default" aria-pressed="{{ 'true' if order_mode == 'default' else 'false' }}">既定順</button>
+    <button type="button" data-order-mode="custom" aria-pressed="{{ 'true' if order_mode == 'custom' else 'false' }}">カスタム順</button>
   </div>
+  <button type="button" class="btn btn-primary" data-open="streamer-add-dialog">配信者を追加</button>
 </div>
-<form class="filters" method="get" action="/streamers" aria-label="配信者の絞り込み">
-  <div class="field"><label for="sf-platform">サービス</label>
-    <select class="select" id="sf-platform" name="platform">
-      <option value="">すべて</option>
-      <option value="tiktok"{{ ' selected' if platform == 'tiktok' }}>TikTok</option>
-      <option value="twitcasting"{{ ' selected' if platform == 'twitcasting' }}>ツイキャス</option>
-    </select></div>
-  <div class="field"><label for="sf-mon">監視</label>
-    <select class="select" id="sf-mon" name="monitoring">
-      <option value="">すべて</option>
-      <option value="on"{{ ' selected' if monitoring == 'on' }}>監視ON</option>
-      <option value="off"{{ ' selected' if monitoring == 'off' }}>監視OFF</option>
-    </select></div>
-  <div class="field"><label for="sf-q">検索（ID・表示名）</label>
-    <input class="input" id="sf-q" name="q" type="search" value="{{ q }}" placeholder="名前またはID"></div>
-  <button type="submit" class="btn">絞り込む</button>
-  {% if filtered %}<a class="btn" href="/streamers">解除</a>{% endif %}
+{# 絞り込みは変えた時点で反映（検索は入力の区切りで送る）。表示の切替は件数付きのセグメント。 #}
+<form class="toolbar filters" method="get" action="/streamers" aria-label="配信者の絞り込み" data-live-filter>
+  <div class="search toolbar-search">{{ ui.icon("search") }}<input class="input" id="sf-q" name="q" type="search" value="{{ q }}" placeholder="名前・IDで検索" aria-label="名前・IDで検索"></div>
+  <select class="select select-sm" id="sf-platform" name="platform" aria-label="サービス">
+    <option value="">すべてのサービス</option>
+    <option value="tiktok"{{ ' selected' if platform == 'tiktok' }}>TikTok</option>
+    <option value="twitcasting"{{ ' selected' if platform == 'twitcasting' }}>ツイキャス</option>
+  </select>
+  {% if monitoring %}<input type="hidden" name="monitoring" value="{{ monitoring }}">{% endif %}
+  {% if view %}<input type="hidden" name="view" value="{{ view }}">{% endif %}
+  <span class="spacer"></span>
+  <nav class="seg" aria-label="表示">
+    {% for key, label in [("", "すべて"), ("live", "配信中"), ("error", "エラー"), ("off", "監視OFF")] %}
+    <a data-count-key="{{ key }}" href="/streamers?{{ qs(base_q, view=key) }}"{% if view == key %} aria-current="page"{% endif %}>{{ label }}<span class="n">{{ view_counts[key]|num }}</span></a>
+    {% endfor %}
+  </nav>
+  {% if q or platform or monitoring %}<a class="btn btn-sm ghost" href="/streamers{% if view %}?view={{ view }}{% endif %}">条件を解除</a>{% endif %}
+  <noscript><button type="submit" class="btn btn-sm">絞り込む</button></noscript>
 </form>
 {% if order_mode == "custom" and filtered %}
-<div class="notice notice-info" role="status">カスタム順の並べ替えは絞り込み解除時のみ操作できます。</div>
+<div class="notice notice-info" role="status">カスタム順の並べ替えは、絞り込みと表示の切替を解除したときだけ操作できます。</div>
 {% endif %}
 <div id="reorder-live" class="sr-only" aria-live="polite"></div>
-<div data-region="streamers" data-src="/partials/streamers?{{ qs({'platform': platform, 'monitoring': monitoring, 'q': q}) }}" data-on="streamers sessions">
-  {% include "_streamers_table.html" %}
+<div class="split{{ ' has-panel' if panel }}" id="streamer-split">
+  <div data-region="streamers" data-src="/partials/streamers?{{ qs(base_q, view=view) }}" data-on="streamers sessions">
+    {% include "_streamers_table.html" %}
+  </div>
+  <aside class="card sidepanel" id="streamer-panel"{% if panel %} data-region="streamer-panel" data-on="streamers sessions history" data-src="/partials/streamers/{{ panel.r.id }}/panel" aria-label="{{ panel.r.display_name }} の詳細"{% else %} hidden{% endif %}>
+    {% if panel %}{% with r=panel.r, history=panel.history, stats=panel.stats %}{% include "_streamer_panel.html" %}{% endwith %}{% endif %}
+  </aside>
+  <a class="scrim" href="/streamers?{{ qs(base_q, view=view) }}" data-panel-close aria-label="詳細を閉じる"></a>
 </div>
 {% endblock %}
 {% block dialogs %}
@@ -47,59 +55,21 @@
         <option value="tiktok">TikTok</option>
       </select></div>
     <div class="field"><label for="sa-id">ユーザーID または プロフィールURL</label>
-      <input class="input" id="sa-id" name="identifier" type="text" autocomplete="off" required aria-describedby="sa-err">
-      <div class="sub">TikTok: ID / @ID / https://www.tiktok.com/@ID（/live可） · ツイキャス: ID / https://twitcasting.tv/ID</div></div>
+      <input class="input" id="sa-id" name="identifier" type="text" autocomplete="off" required aria-describedby="sa-detected sa-err">
+      <div class="sub">TikTok: ID / @ID / https://www.tiktok.com/@ID（/live可） · ツイキャス: ID / https://twitcasting.tv/ID。URLを入れるとサービスを自動で合わせます。</div>
+      <div class="sub" id="sa-detected" aria-live="polite"></div>
+      <div class="field-error" id="sa-err" role="alert"></div></div>
     <div class="field"><label for="sa-name">表示名（任意・100文字以内）</label>
       <input class="input" id="sa-name" name="display_name" type="text" maxlength="100" autocomplete="off"></div>
     <div class="field">
       <label class="toggle"><input type="checkbox" id="sa-mon" name="monitoring_enabled" checked><span class="track" aria-hidden="true"></span><span>監視を有効にする</span></label>
       <label class="toggle"><input type="checkbox" id="sa-rec" name="recording_enabled" checked><span class="track" aria-hidden="true"></span><span>自動録画を有効にする（コメント収集も同時に有効）</span></label>
-      <div class="sub">監視をOFFにして登録しても、自動録画の選択はそのまま保存します。登録後に監視がOFFの間は、自動録画の変更は保留されます。</div>
     </div>
-    <div class="field-error" id="sa-err" role="alert"></div>
     <div class="dialog-foot">
       <button type="button" class="btn" data-close>キャンセル</button>
       <button type="submit" class="btn btn-primary" id="sa-submit">追加する</button>
     </div>
   </form>
 </dialog>
-<dialog id="streamer-edit-dialog" aria-labelledby="se-title">
-  <form class="dialog-body" id="streamer-edit-form" method="dialog" novalidate>
-    <h2 id="se-title">配信者を編集</h2>
-    <p class="sub" id="se-target"></p>
-    <div class="field"><label for="se-name">表示名（100文字以内）</label>
-      <input class="input" id="se-name" name="display_name" type="text" maxlength="100" autocomplete="off"></div>
-    <div class="field">
-      <label class="toggle"><input type="checkbox" id="se-mon" name="monitoring_enabled"><span class="track" aria-hidden="true"></span><span>監視を有効にする</span></label>
-      <label class="toggle"><input type="checkbox" id="se-rec" name="recording_enabled"><span class="track" aria-hidden="true"></span><span>自動録画を有効にする（コメント収集も同時に有効）</span></label>
-      <div class="sub">監視がOFFの間は自動録画を変更できません（設定値は保持されます）。</div>
-    </div>
-    <div class="field-error" id="se-err" role="alert"></div>
-    <div class="dialog-foot">
-      <button type="button" class="btn" data-close>キャンセル</button>
-      <button type="submit" class="btn btn-primary" id="se-submit">保存する</button>
-    </div>
-  </form>
-</dialog>
-<dialog id="streamer-del-dialog" aria-labelledby="sd-title">
-  <form class="dialog-body" id="streamer-del-form" method="dialog">
-    <h2 id="sd-title">配信者を一覧から削除しますか？</h2>
-    <p>対象：<strong id="sd-name"></strong><br>監視対象から除外します。進行中の自動録画がある場合は、その録画を確定終了します。いま動いているインスタント録画は止めません。過去の録画履歴とコメントは保持されます。</p>
-    <div class="field-error" id="sd-err" role="alert"></div>
-    <div class="dialog-foot">
-      <button type="button" class="btn" data-close data-default-focus>キャンセル</button>
-      <button type="submit" class="btn btn-danger-solid" id="sd-submit">削除する</button>
-    </div>
-  </form>
-</dialog>
-<dialog id="auto-stop-dialog" aria-labelledby="as-title">
-  <form class="dialog-body" method="dialog">
-    <h2 id="as-title">自動録画を終了しますか？</h2>
-    <p><strong id="as-name"></strong>の進行中の自動録画を確定終了します。いま動いているインスタント録画は止めません。</p>
-    <div class="dialog-foot">
-      <button type="button" class="btn" data-close data-default-focus>キャンセル</button>
-      <button type="submit" class="btn btn-danger-solid" value="stop">終了して変更する</button>
-    </div>
-  </form>
-</dialog>
+{% include "_streamer_dialogs.html" %}
 {% endblock %}

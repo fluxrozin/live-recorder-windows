@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -103,15 +104,16 @@ def test_ass_rendering_keeps_emoji_and_lane_saturation():
         "shadow_width": 0,
     }
     speech = [{"start_ms": 500, "end_ms": 1500, "text": "テスト発話🎉☺{tag}\\n"}]
-    # 10 simultaneous comments at t=1000ms must saturate 6 lanes and deterministically omit 4.
+    # 10 simultaneous comments at t=1000ms must saturate 8 landscape lanes and deterministically omit 2.
     cmts = [{"start_ms": 1000, "end_ms": 5000, "text": f"コメント{i}🔥"} for i in range(10)]
     raw, omitted = render_ass(speech_cues=speech, comment_cues=cmts, duration_ms=10_000, width=1920, height=1080, ass_settings=ass_cfg)
     assert raw.startswith(b"\xef\xbb\xbf")  # UTF-8 BOM
     text = raw.decode("utf-8-sig")
+    assert "WrapStyle: 0" in text
     assert "Style: Speech,EAW CONSOLE," in text
     assert "🎉" in text and "🔥" in text and "☺" in text
     assert "｛tag｝" in text
-    assert omitted == 4
+    assert omitted == 2
 
 
 def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
@@ -185,53 +187,91 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
         headers = {"X-CSRF-Token": service.csrf, "Origin": f"http://127.0.0.1:{settings['server']['web_port']}"}
 
         for path in [
-            "/", "/streamers", "/recordings", f"/recordings/{sid}", f"/subtitles/session/{sid}", "/subtitles/search?q=テスト",
-            "/subtitles", f"/subtitles/{sid}?q=おはよう", "/system", "/logs", "/settings",
+            "/", "/streamers", "/recordings", f"/recordings/{sid}", f"/recordings/{sid}/timeline?seg=all", "/search?q=テスト",
+            f"/recordings/{sid}/timeline?seg={sid}&q=おはよう", f"/recordings/{sid}/logs", "/system", "/system/logs", "/settings",
         ]:
             resp = client.get(path)
             assert resp.status_code == 200, f"{path} failed: {resp.status_code}"
             assert "default-src 'self'" in resp.headers.get("content-security-policy", "")
             assert 'data-region="shell"' in resp.text
+            # 主要ナビは6項目で、名前・順序・URLが固定（UI§3.1）。旧URLの /logs・/subtitles/search は持たない。
+            assert re.findall(r'<a class="nav-link" href="([^"]+)"', resp.text) == [
+                "/", "/streamers", "/recordings", "/search", "/system", "/settings",
+            ]
+            assert re.findall(r'<span class="nav-name">([^<]+)</span>', resp.text) == [
+                "ホーム", "配信者", "録画", "検索", "システム", "設定",
+            ]
+            assert "Operations Console" not in resp.text and 'class="topbar"' not in resp.text
             if path == "/":
                 assert 'id="resources-title"' not in resp.text
                 assert 'data-region="resources"' not in resp.text
-                assert 'id="capacity-title"' in resp.text
+                assert 'id="capacity-title"' not in resp.text  # 容量の内訳はシステムだけ
                 assert "最大監視間隔" in resp.text
             if path == "/system":
-                assert resp.text.find('id="fail-title"') < resp.text.find('id="reconcile-title"') < resp.text.find('id="resources-title"')
-                assert resp.text.find('id="resources-title"') < resp.text.find('id="cap-title"')
+                # 状態タブ：取得の健全性 → 字幕の処理 → リソース → 保存先（容量・照合） → 構成
+                assert resp.text.find('id="acq-health-title"') < resp.text.find('id="fail-title"') < resp.text.find('id="speech-title"')
+                assert resp.text.find('id="speech-title"') < resp.text.find('id="resources-title"') < resp.text.find('id="cap-title"')
+                assert resp.text.find('id="cap-title"') < resp.text.find('id="reconcile-title"') < resp.text.find('id="config-title"')
+                assert 'id="auth-title"' not in resp.text  # 認証情報パネルは置かず、未登録は健全性で示す
                 assert 'data-region="resources"' in resp.text
                 assert 'data-src="/partials/system/resources"' in resp.text
             if path == "/settings":
                 assert 'data-region="models"' in resp.text
-                assert 'data-src="/partials/' not in resp.text
+                # 設定の本文は部分HTMLで置き換えない（サイドバーのメーター領域は本文の外）。
+                main = resp.text[resp.text.index('<main'):]
+                assert 'data-src="/partials/' not in main
+                assert 'data-src="/partials/shell/side"' in resp.text
+                side = client.get("/partials/shell/side")
+                assert side.status_code == 200 and 'data-nav-users="' in side.text and 'data-nav-film="' in side.text
             else:
                 assert "data-region=" in resp.text, f"{path} missing SSE data-region"
                 assert 'data-src="/partials/' in resp.text, f"{path} missing SSE partial src"
 
         # All partial endpoints return 200
         for ppath in [
-            "/partials/dashboard/kpi", "/partials/dashboard/sessions", "/partials/dashboard/history", "/partials/dashboard/side",
+            "/partials/dashboard/head", "/partials/dashboard/sessions", "/partials/dashboard/history", "/partials/dashboard/attention",
             "/partials/system/resources", "/partials/live-metrics",
             "/partials/streamers", "/partials/recordings", f"/partials/recordings/{sid}",
-            f"/partials/subtitles/session/{sid}", "/partials/subtitles/search?q=テスト",
-            "/partials/subtitles", f"/partials/subtitles/{sid}?q=おはよう", "/partials/system", "/partials/system/storage", "/partials/logs",
+            f"/partials/recordings/{sid}/timeline?seg=all", "/partials/search?q=テスト",
+            f"/partials/recordings/{sid}/timeline?seg={sid}&q=おはよう", f"/partials/recordings/{sid}/timeline/status?seg={sid}", "/partials/system", "/partials/system/storage", "/partials/system/config", "/partials/logs", f"/partials/logs?session={sid}",
         ]:
             presp = client.get(ppath)
             assert presp.status_code == 200, f"{ppath} failed: {presp.status_code}"
             if ppath == "/partials/system":
-                assert 'id="fail-title"' in presp.text and 'id="reconcile-title"' in presp.text
+                assert 'id="fail-title"' in presp.text and 'id="reconcile-title"' not in presp.text
             if ppath == "/partials/system/storage":
-                assert 'id="cap-title"' in presp.text and 'id="reconcile-title"' not in presp.text
+                assert 'id="cap-title"' in presp.text and 'id="reconcile-title"' in presp.text
+
+        # Extended ASS jobs count toward the dashboard's subtitle KPI and get their own queue row.
+        with engine.begin() as conn:
+            conn.execute(segments.update().where(segments.c.id == sid).values(extended_ass_state="pending"))
+        kpi = client.get("/api/v1/dashboard").json()["kpi"]
+        assert kpi["speech_pending"] == 1 and kpi["extended_ass_active"] == 1
+        def failed_count() -> int:
+            found = re.search(r"字幕 (\d+) 件が失敗しました", client.get("/partials/dashboard/attention").text)
+            return int(found.group(1)) if found else 0
+
+        before = failed_count()
+        with engine.begin() as conn:
+            conn.execute(segments.update().where(segments.c.id == sid).values(extended_ass_state="failed"))
+        assert failed_count() == before + 1  # 拡張ASSの失敗も要対応の字幕失敗に数える
+        with engine.begin() as conn:
+            conn.execute(segments.update().where(segments.c.id == sid).values(extended_ass_state="none"))
 
         # The segment viewer finds the utterance. Comment cross-search stays on the subtitle screen.
-        assert "おはよう発話" in client.get(f"/subtitles/{sid}?q=おはよう").text
-        assert "こんにちはテスト" in client.get("/subtitles/search?q=テスト").text
+        assert "おはよう発話" in client.get(f"/recordings/{sid}/timeline?seg={sid}&q=おはよう").text
+        assert "こんにちはテスト" in client.get("/search?q=テスト").text
+        assert client.get("/logs").status_code == 404
+        assert client.get("/subtitles/search?q=テスト").status_code in (404, 422)
+        # 字幕画面は録画詳細のタイムラインへ統合し、旧URLは転送せずに廃止（UI§3.1）。
+        for gone in ("/subtitles", f"/subtitles/{sid}", f"/subtitles/session/{sid}", "/partials/subtitles",
+                     f"/partials/subtitles/{sid}", f"/partials/subtitles/session/{sid}"):
+            assert client.get(gone).status_code == 404, gone
         assert client.get("/comments").status_code == 404
         assert client.get("/speech").status_code == 404
         assert client.get("/speech/cues").status_code == 404
         # Logs page shows real backend log entries
-        assert "service initialized" in client.get("/logs").text
+        assert "service initialized" in client.get("/system/logs").text
         # M6 maintenance operations are now connected on /system
         system_html = client.get("/system").text
         assert "DBバックアップ・停止中復元" not in system_html
@@ -241,7 +281,7 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
         res_hf = client.put("/api/v1/credentials/hf_token_env", json={"value": "hf_secret_dummy_value"}, headers=headers)
         assert res_hf.status_code == 200
         assert "hf_secret_dummy_value" not in client.get("/settings").text
-        assert "hf_secret_dummy_value" not in client.get("/logs").text
+        assert "hf_secret_dummy_value" not in client.get("/system/logs").text
 
         # Model download without explicit grant safely rejected with 409 (no network call)
         res_dl = client.post("/api/v1/models/large-v3/download", headers=headers)
@@ -260,7 +300,27 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
         mode_rev = client.get("/api/v1/streamers").json()["order_revision"]
         config_rev = client.get("/api/v1/settings").json()["revision"]
         assert client.put("/api/v1/streamers/order-mode", json={"mode": "custom", "revision": mode_rev, "config_revision": config_rev}, headers=headers).status_code == 200
+        # 一覧の行は選ぶと右の詳細パネルを開く（名前は /streamers/{id} へのリンク）。録画への導線は行のメニュー。
+        listed = client.get("/streamers").text
+        assert f'href="/streamers/{s2_id}" data-panel-open="{s2_id}"' in listed
+        assert 'aria-label="ベータ の録画"' in listed
+        assert 'data-region="streamer-panel"' not in listed  # 未選択ではパネルは閉じている
+        # 直接URLは、その行を選んだ一覧と詳細パネルを返す。
+        detail = client.get(f"/streamers/{s1_id}")
+        assert detail.status_code == 200
+        assert 'class="split has-panel"' in detail.text and f'data-src="/partials/streamers/{s1_id}/panel"' in detail.text
+        assert f'class="row-link sel" data-streamer-id="{s1_id}"' in detail.text
+        for text in ("合計の長さ", "サイズ", "コメント", "最終配信", "最終録画", "録画一覧で見る"):
+            assert text in detail.text
+        assert "account=tiktok/alpha_1" in detail.text
+        assert client.get(f"/partials/streamers/{s1_id}/panel").status_code == 200
+        assert client.get("/streamers/999999").status_code == 404
+        assert client.get("/streamers/abc").status_code == 404
+        assert client.get("/streamers?view=bad").status_code == 422
+
         assert client.delete(f"/api/v1/streamers/{s1_id}", headers=headers).status_code == 200
+        assert client.get(f"/streamers/{s1_id}").status_code == 404
+        assert "この配信者は一覧にありません" in client.get(f"/partials/streamers/{s1_id}/panel").text
     finally:
         engine.dispose()
 
@@ -398,7 +458,7 @@ def test_system_monitor_quota_display(tmp_path):
         api = client.get("/api/v1/system")
         assert api.status_code == 200
         mon = api.json()["monitor"]
-        assert mon["tiktok"]["configured_rate"] == 5.0
+        assert mon["tiktok"]["configured_rate"] == 8.0
         assert mon["tiktok"]["min_gap_seconds"] == 3.0
         assert mon["tiktok"]["per_streamer_interval_seconds"] == 8
         assert mon["twitcasting"]["configured_rate"] == 45.0
@@ -408,20 +468,14 @@ def test_system_monitor_quota_display(tmp_path):
         for path in ("/system", "/partials/system"):
             r = client.get(path)
             assert r.status_code == 200
-            assert '<span class="mon-service">TikTok</span>' in r.text
-            assert '<span class="mon-service">ツイキャス</span>' in r.text
-            assert "持続 5 回/分 · バースト 3 秒 · 同一配信者 8 秒" in r.text
-            assert "持続 45 回/分 · バースト 1 秒 · 同一配信者 3 秒" in r.text
+            # 監視の送信枠は取得の健全性の表のサービス行に置く（サービス1行・処理の列）
+            assert 'class="mon-service"' not in r.text and 'id="mon-title"' not in r.text
+            tiktok_at = r.text.index('<span class="health-service">TikTok</span>')
+            twitcasting_at = r.text.index('<span class="health-service">ツイキャス</span>')
+            assert tiktok_at < r.text.index("持続 8 回/分 · バースト 3 秒 · 同一配信者 8 秒") < twitcasting_at
+            assert twitcasting_at < r.text.index("持続 45 回/分 · バースト 1 秒 · 同一配信者 3 秒")
+            assert tiktok_at < r.text.find("外部接続 保留中", tiktok_at) < twitcasting_at
             assert "TikTok（持続" not in r.text
-            tiktok_at = r.text.index('<span class="mon-service">TikTok</span>')
-            twitcasting_at = r.text.index('<span class="mon-service">ツイキャス</span>')
-            assert tiktok_at < r.text.index("持続 5 回/分 · バースト 3 秒 · 同一配信者 8 秒") < twitcasting_at
-            held = 'aria-label="外部接続：保留中"'
-            assert r.text.rfind(held, 0, tiktok_at) != -1
-            assert tiktok_at < r.text.find(held, tiktok_at) < twitcasting_at
-            assert ">外部接続：保留中<" not in r.text
-            assert ">外部接続：有効<" not in r.text
-            assert "· 外部接続：" not in r.text
         page = client.get("/system")
         assert page.status_code == 200
         assert ">保存先<" in page.text
@@ -429,41 +483,37 @@ def test_system_monitor_quota_display(tmp_path):
         assert "ツイキャス Client ID" in page.text
         assert "ツイキャス Client Secret" in page.text
         assert "Hugging Face トークン（任意）" not in page.text
-        assert ">Hugging Face トークン<" in page.text
+        assert ">Hugging Face トークン<" not in page.text  # 任意のトークンは設定で確認する
         assert "設定で登録" not in page.text
         assert 'href="#reconcile-title"' not in page.text
         assert "ストレージ照合を実行" in page.text
         settings = client.get("/settings")
         assert settings.status_code == 200
         assert "Hugging Face トークン（任意）" in settings.text
-        side = client.get("/partials/dashboard/side")
-        assert side.status_code == 200
-        assert 'href="/system#reconcile-title"' not in side.text
-        assert '<h2 id="system-title">システム・字幕・外部</h2>' in side.text
-        assert 'href="/system"' not in side.text
-        assert "録画先" not in side.text
-        assert "録画ツール" not in side.text
-        assert "ツイキャス認証情報" not in side.text
-        assert "最大監視間隔" in side.text
-        assert 'data-view-id="monitor-span"' in side.text
-        assert "<summary>対象なし</summary>" in side.text
-        assert ">TikTok</span> <span>対象なし</span>" in side.text
-        assert ">ツイキャス</span> <span>対象なし</span>" in side.text
-        dashboard = client.get("/").text
+        assert client.get("/partials/dashboard/side").status_code == 404  # 再設計B：右列・KPIは廃止
+        assert client.get("/partials/dashboard/kpi").status_code == 404
         head = client.get("/partials/dashboard/head").text
-        sessions = client.get("/partials/dashboard/sessions").text
-        for rendered in (dashboard, head):
-            assert "配信者を追加・管理" not in rendered
-            assert 'data-open="instant-dialog"' in rendered
-        for rendered in (dashboard, sessions):
-            assert '<a href="/streamers">配信者一覧</a>から登録できます。' in rendered
-            assert 'class="btn btn-sm" href="/recordings">録画履歴' not in rendered
-        assert 'href="/recordings">一覧へ</a>' in dashboard
+        # 最大監視間隔は見出し直下の1行に置き、開閉は部分更新後も保つ（data-view-id）。
+        assert 'data-view-id="monitor-span"' in head
+        assert "<summary>最大監視間隔 対象なし</summary>" in head
+        assert ">TikTok</span> <span>対象なし</span>" in head
+        assert ">ツイキャス</span> <span>対象なし</span>" in head
+        for word in ("録画先", "録画ツール", "ツイキャス認証情報"):
+            assert word not in head
+        dashboard = client.get("/").text
+        attention = client.get("/partials/dashboard/attention").text
+        # URL録画は見出し行の入力欄（ダイアログではない）
+        assert 'id="instant-form"' in dashboard and 'data-open="instant-dialog"' not in dashboard
+        # 初回は要対応の位置に「はじめに」。配信者の追加へ案内する。
+        for rendered in (dashboard, attention):
+            assert '<h2 id="attention-title">はじめに</h2>' in rendered
+            assert 'href="/streamers">配信者を追加</a>' in rendered
+        assert "まだ録画はありません" in dashboard and 'href="/recordings">すべて表示</a>' not in dashboard
         create_streamer(engine, platform="tiktok", identifier="span_tt")
         create_streamer(engine, platform="twitcasting", identifier="span_tc")
-        assert 'href="/streamers"' not in client.get("/partials/dashboard/sessions").text
-        opened = client.get("/partials/dashboard/side").text
-        assert "<summary>TikTok 12.1秒（1人）</summary>" in opened
+        assert "はじめに" not in client.get("/partials/dashboard/attention").text
+        opened = client.get("/partials/dashboard/head").text
+        assert "<summary>最大監視間隔 TikTok 8秒（1人）</summary>" in opened
         assert ">ツイキャス</span> <span>3秒（1人）</span>" in opened
     finally:
         engine.dispose()

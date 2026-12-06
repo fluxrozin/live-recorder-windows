@@ -1,16 +1,19 @@
-"""音声cueの語時刻補正と品質フラグ（本文は変えない。除外フィルタは行わない）。"""
+"""音声cueの品質フィルタ、語時刻補正、および診断フラグ（採用本文は変えない）。"""
 
 from __future__ import annotations
 
 import re
 import unicodedata
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 
 _MAX_COMPRESSION_RATIO = 2.4
 _MIN_AVG_LOGPROB = -1.0
 _MIN_REPEAT_CHARS = 12
 _REPEAT_WINDOW = 30.0
+_MAX_SHORT_REPEAT_RUN = 4
 _MIN_LOOP_UNIT = 4
+_PARTIAL_LOOP_MIN_CHARS = 12
 _LONG_SPAN = 30.0
 _SPARSE_MIN_SECONDS = 8.0
 _SPARSE_SECONDS_PER_CHAR = 1.5
@@ -20,14 +23,17 @@ _APPROX_MAX_SPAN = 4
 _APPROX_MAX_DISTANCE = 2
 _CLAUSE_SPLIT = re.compile(r"[。．.！!？?、,，]+")
 _SEPARATORS = re.compile(r"[\s\u3000。．.！!？?、,，・…]+")
+_PARTIAL_CHAR_LOOP = re.compile(r"(.{1,6})\1{5,}")
 # これ以上空いた語は、同じ発話の塊に入れない。
 _SPOKEN_GAP = 1.0
 # 境界の丸めで区間の外に出た語は、内側にあるものとして扱う。
 _SEGMENT_EDGE = 0.05
+_WIDE_ALIGNMENT_EDGE = 3.0
+_WIDE_ALIGNMENT_MIN_CHARS = 3
 # 端や語の間にこれより長い空きがあるcueは、時刻を動かさずフラグだけ付ける。
 _IDLE_GAP = 3.0
 
-# 無音で出やすい定型句。本文全体がこの句だけのときフラグを付ける。削除はしない。
+# 無音で出やすい定型句。本文全体がこの句だけのとき除外・フラグ対象にする。
 _HALLUCINATIONS = frozenset({
     "ご視聴ありがとうございました",
     "ご視聴ありがとうございます",
@@ -57,6 +63,83 @@ class SpeechCue:
     no_speech_prob: float = 0.0
 
 
+def keep_stable(cues: list[SpeechCue]) -> tuple[list[SpeechCue], dict[str, int]]:
+    """反復崩壊・無音定型句・無音低確信などの明らかな幻覚cueを除外し、理由別件数を返す。
+
+    BGM重畳時の実発話を落とさないよう、avg_logprob < -1.0 単独では除外せず
+    no_speech_prob >= 0.6 と複合したときだけ除外する。採用した本文は改変しない。
+    """
+    kept: list[SpeechCue] = []
+    counts: dict[str, int] = {}
+    previous: str | None = None
+    previous_end = 0.0
+    repeat_run = 0
+
+    def _drop(reason: str) -> None:
+        counts[reason] = counts.get(reason, 0) + 1
+
+    for cue in cues:
+        text = cue.text.strip()
+        if not text or cue.end <= cue.start:
+            continue
+        if cue.compression_ratio > _MAX_COMPRESSION_RATIO:
+            _drop("high_compression")
+            continue
+        if cue.avg_logprob < _MIN_AVG_LOGPROB and cue.no_speech_prob >= _HIGH_NO_SPEECH:
+            _drop("low_logprob_no_speech")
+            continue
+        if not _has_lexical(text):
+            _drop("no_lexical")
+            continue
+        if _normalize(text) in _HALLUCINATIONS:
+            _drop("stock_phrase")
+            continue
+        if _clause_repeats(text):
+            _drop("repeated_clause")
+            continue
+        if _char_loop(text):
+            _drop("char_loop")
+            continue
+        if previous == text and cue.start - previous_end < _REPEAT_WINDOW:
+            repeat_run += 1
+            previous_end = max(previous_end, cue.end)
+            if len(text) >= _MIN_REPEAT_CHARS or repeat_run > _MAX_SHORT_REPEAT_RUN:
+                _drop("repeat_cue")
+                continue
+        else:
+            previous = text
+            previous_end = cue.end
+            repeat_run = 1
+        kept.append(
+            SpeechCue(
+                start=cue.start,
+                end=cue.end,
+                text=text,
+                compression_ratio=cue.compression_ratio,
+                avg_logprob=cue.avg_logprob,
+                no_speech_prob=cue.no_speech_prob,
+            )
+        )
+    return kept, counts
+
+
+def clamp_to_clip(start: float, end: float, clips: list[tuple[float, float]] | None) -> tuple[float, float] | None:
+    """開始が属する声の区間へ収める。区間ごとに認識しても、終わりの時刻が区間の後の無音へ出ることがある。
+
+    clips が None（区間に分けずに認識した）ときはそのまま返す。収めた結果が空になれば None。"""
+    if not clips:
+        return (start, end) if clips is None else None
+    clip_start, clip_end = _clip_of(start, clips)
+    clamped = (max(start, clip_start), min(end, clip_end))
+    return clamped if clamped[1] > clamped[0] else None
+
+
+def _clip_of(start: float, clips: list[tuple[float, float]]) -> tuple[float, float]:
+    """開始が属する声の区間（区間の開始で二分探索し、毎回の配列作成をしない）。clips は空でないこと。"""
+    index = max(0, bisect_right(clips, start + _SEGMENT_EDGE, key=lambda clip: clip[0]) - 1)
+    return clips[index]
+
+
 def collect_speech_words(raw_words) -> tuple[SpeechWord, ...]:
     """faster-whisper の語時刻を、空の語と逆転を除いて取り出す。"""
     collected: list[SpeechWord] = []
@@ -75,17 +158,21 @@ def collect_speech_words(raw_words) -> tuple[SpeechWord, ...]:
     return tuple(collected)
 
 
-def refine_cue_times(cues: list[SpeechCue], words: tuple[SpeechWord, ...]) -> list[dict]:
-    """本文の先頭と末尾に合う一塊の語へ開始と終了だけを寄せる。文章は変えない。"""
+def refine_cue_times(
+    cues: list[SpeechCue], words: tuple[SpeechWord, ...], clips: list[tuple[float, float]] | None = None,
+) -> list[dict]:
+    """本文の先頭と末尾に合う一塊の語へ開始と終了だけを寄せる。文章は変えない。
+
+    clips（声のある区間ごとに認識したときの区間）を渡すと、通常・拡大の探索とも cue が属する区間の語だけを使う。
+    区間ごとの認識では本文と語が同じ区間から出るため、別の区間の語は必ず別の発話である。"""
     ordered = tuple(sorted(words, key=lambda word: (word.start, word.end)))
+    cues = [cue for cue in cues if cue.text.strip() and cue.end > cue.start]
+    alignments = _resolve_alignments(cues, ordered, clips or None)
     previous: str | None = None
     previous_end = 0.0
     refined: list[dict] = []
-    for cue in cues:
+    for cue, (start, end, source, extra) in zip(cues, alignments):
         text = cue.text.strip()
-        if not text or cue.end <= cue.start:
-            continue
-        start, end, source, extra = _select_alignment(cue, ordered)
         start_ms, end_ms = _ms_pair(start, end)
         raw_start_ms, raw_end_ms = _ms_pair(cue.start, cue.end)
         flags = _quality_flags(text, start, end, cue, previous, previous_end)
@@ -119,7 +206,7 @@ def quality_counts(cues: list[dict]) -> dict[str, int]:
     counts: dict[str, int] = {}
     for cue in cues:
         source = cue.get("timing_source")
-        if source in {"word_alignment", "approximate_alignment"}:
+        if source in {"word_alignment", "approximate_alignment", "wide_word_alignment"}:
             counts[source] = counts.get(source, 0) + 1
         for flag in cue.get("quality_flags") or ():
             if isinstance(flag, str) and flag and flag != source:
@@ -127,16 +214,70 @@ def quality_counts(cues: list[dict]) -> dict[str, int]:
     return counts
 
 
+def _resolve_alignments(
+    cues: list[SpeechCue], words: tuple[SpeechWord, ...], clips: list[tuple[float, float]] | None = None,
+) -> list[tuple[float, float, str, str | None]]:
+    """Keep established alignments and resolve wider matches together.
+
+    With clips, every search window is cut to the clip the cue starts in."""
+    bounds = [_clip_of(cue.start, clips) if clips else (float("-inf"), float("inf")) for cue in cues]
+    resolved = [_select_alignment(cue, words, bound) for cue, bound in zip(cues, bounds)]
+    fixed = [i for i, match in enumerate(resolved) if match[2] != "segment"]
+    wider: dict[int, tuple[float, float]] = {}
+    for index, cue in enumerate(cues):
+        if resolved[index][3] != "alignment_miss":
+            continue
+        compact = _fold(cue.text, compat=True)
+        if len(compact) < _WIDE_ALIGNMENT_MIN_CHARS:
+            continue
+        low, high = bounds[index]
+        inside = _words_in_window(
+            words, max(0.0, cue.start - _WIDE_ALIGNMENT_EDGE, low), min(cue.end + _WIDE_ALIGNMENT_EDGE, high),
+        )
+        matches = _unique_spans([
+            span for run in _dense_runs(inside) for span in _covers(compact, run, compat=True)
+            if span[1] > span[0]
+        ])
+        if len(matches) == 1:
+            wider[index] = matches[0]
+        elif len(matches) > 1:
+            resolved[index] = (cue.start, cue.end, "segment", "ambiguous_alignment")
+
+    # Use original chronology, including stable ordering for identical boundaries.
+    order = sorted(range(len(cues)), key=lambda i: (cues[i].start, cues[i].end, i))
+    rank = {index: position for position, index in enumerate(order)}
+
+    def conflicts(i: int, a: tuple[float, float], j: int, b: tuple[float, float]) -> bool:
+        return a[1] > b[0] if rank[i] < rank[j] else b[1] > a[0]
+
+    rejected: set[int] = set()
+    for i, span in wider.items():
+        if any(conflicts(i, span, j, resolved[j][:2]) for j in fixed):
+            rejected.add(i)
+        for j, other in wider.items():
+            if j > i and conflicts(i, span, j, other):
+                rejected.update((i, j))
+    for i, (start, end) in wider.items():
+        if i in rejected:
+            resolved[i] = (cues[i].start, cues[i].end, "segment", "alignment_conflict")
+        else:
+            resolved[i] = (start, end, "wide_word_alignment", "wide_word_alignment")
+    return resolved
+
+
+def _words_in_window(words: tuple[SpeechWord, ...], start: float, end: float) -> list[SpeechWord]:
+    first = bisect_left(words, start, key=lambda word: word.start)
+    last = bisect_right(words, end, key=lambda word: word.start)
+    return [word for word in words[first:last] if word.text and word.end <= end]
+
+
 def _select_alignment(
-    cue: SpeechCue, words: tuple[SpeechWord, ...],
+    cue: SpeechCue, words: tuple[SpeechWord, ...], bound: tuple[float, float] = (float("-inf"), float("inf")),
 ) -> tuple[float, float, str, str | None]:
-    """完全一致、互換正規化、一箇所の近似の順。候補が複数なら寄せない。"""
+    """完全一致、互換正規化、一箇所の近似の順。候補が複数なら寄せない。bound は探索してよい区間。"""
     if not words:
         return cue.start, cue.end, "segment", None
-    inside = [
-        word for word in words
-        if word.text and word.start >= cue.start - _SEGMENT_EDGE and word.end <= cue.end + _SEGMENT_EDGE
-    ]
+    inside = _words_in_window(words, max(cue.start - _SEGMENT_EDGE, bound[0]), min(cue.end + _SEGMENT_EDGE, bound[1]))
     runs = _dense_runs(inside)
     exact = _unique_spans(_exact_spans(cue, runs, compat=False))
     if len(exact) > 1:
@@ -274,10 +415,7 @@ def _covers(compact: str, run: list[SpeechWord], *, compat: bool) -> list[tuple[
 
 def _word_window_flag(start: float, end: float, words: tuple[SpeechWord, ...]) -> str | None:
     """語が無いことと、語の間の長い空きを別のフラグにする。時刻は変えない。"""
-    inside = [
-        word for word in words
-        if word.text and word.start >= start - _SEGMENT_EDGE and word.end <= end + _SEGMENT_EDGE
-    ]
+    inside = _words_in_window(words, start - _SEGMENT_EDGE, end + _SEGMENT_EDGE)
     if not inside:
         return "no_word_times"
     if inside[0].start - start > _IDLE_GAP or end - inside[-1].end > _IDLE_GAP:
@@ -287,7 +425,7 @@ def _word_window_flag(start: float, end: float, words: tuple[SpeechWord, ...]) -
     return None
 
 
-_DIAGNOSTIC_FLAGS = frozenset({"unaligned_long", "ambiguous_alignment", "no_word_times", "overlap"})
+_DIAGNOSTIC_FLAGS = frozenset({"unaligned_long", "ambiguous_alignment", "no_word_times", "overlap", "alignment_miss", "alignment_conflict"})
 
 
 def abnormal_cue_summaries(cues: list[dict]) -> list[str]:
@@ -299,6 +437,7 @@ def abnormal_cue_summaries(cues: list[dict]) -> list[str]:
             continue
         summaries.append(
             f"#{index} {cue.get('start_ms')}-{cue.get('end_ms')} {cue.get('timing_source')} {','.join(flags)}"
+            f" raw={cue.get('raw_start_ms')}-{cue.get('raw_end_ms')}"
         )
     return summaries
 
@@ -367,6 +506,9 @@ def _char_loop(text: str) -> bool:
     compact = _SEPARATORS.sub("", text)
     if len(compact) < _MIN_LOOP_UNIT * 3:
         return False
+    for match in _PARTIAL_CHAR_LOOP.finditer(compact):
+        if len(match.group(0)) >= _PARTIAL_LOOP_MIN_CHARS:
+            return True
     limit = len(compact) // 3
     for size in range(_MIN_LOOP_UNIT, limit + 1):
         if len(compact) % size:

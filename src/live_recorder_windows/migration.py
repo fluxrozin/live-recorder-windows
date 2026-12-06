@@ -45,6 +45,7 @@ FILE_COLUMNS = (
     ("srt_path", "srt_volume_id", "srt_file_id"),
     ("speech_path", "speech_volume_id", "speech_file_id"),
     ("ass_path", "ass_volume_id", "ass_file_id"),
+    ("extended_ass_path", "extended_ass_volume_id", "extended_ass_file_id"),
 )
 LAST_GOOD_COLUMNS = ("speech_last_good_path", "ass_last_good_path")
 _BUSY = {"pending", "running", "publishing"}
@@ -53,6 +54,10 @@ _CHUNK = 4 * 1024 * 1024
 
 class Skip(Exception):
     """この録画は移行せず、理由を結果に残す。"""
+
+
+class RollbackIncomplete(RuntimeError):
+    """戻せなかった控えが残っている。上書きしないよう、この実行を止める。"""
 
 
 # ------------------------------------------------------------ 途中経過
@@ -110,7 +115,7 @@ def _plan(engine, control: Path, root: Path, root_volume: int, session_id: str, 
         return None
     if sess.ended_at is None:
         raise Skip("取得が確定終了していません")
-    if any(getattr(seg, col) in _BUSY for seg in segs for col in ("state", "srt_state", "ass_state")) or any(
+    if any(getattr(seg, col) in _BUSY for seg in segs for col in ("state", "srt_state", "ass_state", "extended_ass_state")) or any(
         seg.speech_state in {"running", "publishing"} for seg in segs
     ):
         raise Skip("字幕生成または確定処理が進行中です")
@@ -281,6 +286,8 @@ def migrate_session(engine, control: Path, root: Path, session_id: str, *, activ
     """1件を移す。移した計画を返し、移す物が無ければ None。移せない理由は Skip。"""
     root = checked_local_path(root)
     with session_work_lock(session_id):
+        if _journal_path(control).exists():  # 前回の控えを新しい計画で上書きしない
+            raise RollbackIncomplete("前回の移行の後始末が残っています。再起動後に再試行してください")
         plan = _plan(engine, control, root, root.stat().st_dev, session_id, active)
         if plan is None:
             return None
@@ -288,10 +295,13 @@ def migrate_session(engine, control: Path, root: Path, session_id: str, *, activ
         try:
             _move(plan, control, progress)
             _commit(engine, plan)  # 1トランザクション。失敗時はDBが変わらないので戻してよい
-        except BaseException:
-            _rollback(plan)
-            _write_journal(control, None)
-            raise
+        except BaseException as exc:
+            stuck = _rollback(plan)
+            if not stuck:
+                _write_journal(control, None)
+                raise
+            # 戻せなかった物があれば控えを残し、次回起動で再試行する。同じ実行も止める
+            raise RollbackIncomplete(f"移行を戻せなかったファイルがあります: {', '.join(stuck)}") from exc
         plan["phase"] = "committed"
         _write_journal(control, plan)
         _finish(plan, control)
@@ -299,9 +309,10 @@ def migrate_session(engine, control: Path, root: Path, session_id: str, *, activ
 
 
 # ------------------------------------------------------------ 復旧
-def _rollback(plan: dict) -> None:
-    """DB更新前の状態へ戻す。元ファイルは別ボリュームなら無傷、同一ボリュームなら戻す。"""
+def _rollback(plan: dict) -> list[str]:
+    """DB更新前の状態へ戻す。元ファイルは別ボリュームなら無傷、同一ボリュームなら戻す。戻せなかったファイル名を返す。"""
     created = []
+    stuck: list[str] = []
     for item in plan["files"]:
         source, destination = Path(item["src"]), Path(item["dst"])
         try:
@@ -320,9 +331,11 @@ def _rollback(plan: dict) -> None:
                 remove_owned(destination, tuple(item["dst_id"]))
                 created.append(destination)
         except (OSError, ValueError) as exc:
+            stuck.append(destination.name)
             logger.warning("storage migration rollback incomplete session=%s file=%s: %s",
                            plan["session_id"], destination.name, exc)
     _remove_empty_dirs(created, Path(plan["dest_root"]))
+    return stuck
 
 
 def _committed_in_db(engine, plan: dict) -> bool:
@@ -347,7 +360,8 @@ def recover_migration(engine, control: Path) -> str | None:
         _finish(plan, control)
         logger.info("storage migration completed after restart session=%s", plan["session_id"])
         return "completed"
-    _rollback(plan)
+    if _rollback(plan):
+        return None  # 戻せない物が残る。控えを残して次回も試す
     _write_journal(control, None)
     logger.info("storage migration rolled back after restart session=%s", plan["session_id"])
     return "rolled_back"
@@ -468,6 +482,10 @@ class StorageMigrator:
                     )
                     with self._lock:
                         self._latest["migrated"] += 1
+                except RollbackIncomplete as exc:
+                    logger.warning("storage migration stopped session=%s: %s", session_id, exc)
+                    state, reason = "failed", str(exc)
+                    break
                 except (Skip, OSError, ValueError, RuntimeError) as exc:
                     logger.warning("storage migration skipped session=%s: %s", session_id, exc)
                     with self._lock:

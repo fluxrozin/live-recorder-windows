@@ -1,48 +1,43 @@
 {% import "_ui.html" as ui %}
-{% set params = {"q": q, "kind": kind, "page_size": size, "sync_offset_ms": preview_offset if previewing else ""} %}
+{% set tl = "/recordings/" ~ segment.session_id ~ "/timeline" %}{% set tlp = "/partials/recordings/" ~ segment.session_id ~ "/timeline" %}
+{% set params = {"seg": segment_id, "q": q, "kind": kind, "page_size": size, "sync_offset_ms": preview_offset if previewing_offset else "", "use_timeline_shifts": ("1" if preview_use_shifts else "0") if previewing_shifts else ""} %}
 {% set seg = segment %}
 <section class="panel panel-flush" aria-labelledby="cues-title">
-  <div class="panel-head"><h2 id="cues-title">時系列</h2><span class="muted" data-more-total>全 {{ total|num }} 件{% if previewing %} · 未保存の補正 {{ preview_offset|num }} ms{% endif %}</span></div>
+  <div class="panel-head"><h2 id="cues-title">時系列</h2><span class="muted" data-more-total>全 {{ total|num }} 件{% if previewing %} · 未保存の補正 {{ preview_offset|num }} ms{% if previewing_shifts %}（区分補正 {{ "有効" if preview_use_shifts else "無効" }}）{% endif %}{% endif %}</span></div>
   {% if previewing %}<p class="sub">この表は保存前の補正です。音声SRTと統合ASSは変わっていません。</p>{% endif %}
   {% if rows %}
   <div class="table-wrap" data-preserve-scroll="cues" tabindex="0" role="region" aria-label="表（横にスクロールできます）">
-    <table class="table table-cues">
+    <table class="table table-cues t dense">
       <caption class="sr-only">コメントと音声字幕の時系列</caption>
       <thead><tr>
-        <th scope="col">絶対時刻</th>
-        <th scope="col">相対時刻</th>
+        <th scope="col">時刻</th>
+        <th scope="col">再生位置</th>
         <th scope="col">種別</th>
         <th scope="col">投稿者</th>
         <th scope="col">本文</th>
       </tr></thead>
       <tbody data-more-rows>
         {% for row in rows %}
-        <tr data-key="{% if row.kind == 'speech' %}s{{ row.cue_index }}{% else %}c{{ row.comment_id }}{% endif %}"{% if row.kind == "speech" %} class="is-speech"{% endif %}>
-          <td class="num nowrap">
-            {% if row.absolute_at %}
-            <time datetime="{{ row.absolute_at }}">{{ row.absolute_at|dtms }}</time>
-            {% if row.show_date %}<div class="sub">{{ row.absolute_at|dt("%Y/%m/%d") }}</div>{% endif %}
-            {% if row.kind == "comment" and row.posted_at %}<div class="sub">投稿 {{ row.posted_at|dtms }}</div>
-            {% elif row.kind == "comment" %}<div class="sub">受信時刻（投稿時刻不明） {{ row.received_at|dtms }}</div>{% endif %}
-            {% else %}—{% if row.received_at %}<div class="sub">受信 {{ row.received_at|dtms }}</div>{% endif %}{% endif %}
-          </td>
-          <td class="num nowrap">
-            <span>{{ row.start_ms|cue }}</span>
-            <div class="sub">{{ row.end_ms|cue }}</div>
-          </td>
-          <td>{% if row.kind == "speech" %}<span class="kind kind-speech">発話</span>{% else %}<span class="kind kind-comment">コメント</span>{% endif %}</td>
-          <td>{% if row.kind == "speech" %}—{% else %}{{ ui.author(row) }}{% endif %}</td>
+        {% set row_key %}{% if row.kind == 'speech' %}s{{ row.cue_index }}{% else %}c{{ row.comment_id }}{% endif %}{% endset %}
+        <tr data-key="{{ row_key }}"{% if row.kind == "speech" %} class="is-speech"{% endif %}>
+          {# 1行に収める（時系列は32px級）。日付・投稿時刻・受信時刻・終了位置はツールチップと画面外の語で添える。
+             投稿時刻は、置いた時刻（補正後）と違うときだけ添える。 #}
+          {% set note %}{% if row.absolute_at %}{% if row.show_date %}{{ row.absolute_at|dt("%Y/%m/%d") }}{% endif %}{% if row.kind == "comment" and row.posted_at %}{% if row.posted_at|dtms != row.absolute_at|dtms %} 投稿 {{ row.posted_at|dtms }}{% endif %}{% elif row.kind == "comment" %} 受信時刻（投稿時刻不明） {{ row.received_at|dtms }}{% endif %}{% elif row.received_at %}受信 {{ row.received_at|dtms }}{% endif %}{% endset %}
+          <td class="num nowrap"{% if note|trim %} title="{{ note|trim }}"{% endif %}>{% if row.absolute_at %}<time datetime="{{ row.absolute_at }}">{{ row.absolute_at|dtms }}</time>{% else %}—{% endif %}{% if note|trim %}<span class="sr-only">（{{ note|trim }}）</span><span class="note-mark" aria-hidden="true">*</span>{% endif %}</td>
+          <td class="num nowrap"{% if not row.in_gap %} title="〜 {{ row.end_ms|cue }}"{% endif %}>{{ row.start_ms|cue }}{% if row.in_gap %} <span class="muted">欠落区間（ファイル外）</span>{% else %}<span class="sr-only">〜 終了 {{ row.end_ms|cue }}</span>{% endif %}</td>
+          <td>{% if row.kind == "speech" %}<span class="kind-cell"><span class="kind kind-speech">発話</span>{% if speech_generation %}<button type="button" class="kind kind-speech kind-play" data-speech-preview="{{ segment_id }}" data-cue="{{ row.cue_index }}" data-gen="{{ speech_generation }}" data-focus-key="speech-{{ row.cue_index }}" aria-pressed="false" aria-label="発話を試聴 {{ row.start_ms|cue }}" title="試聴">{{ ui.icon("play") }}</button>{% endif %}</span>{% else %}<span class="kind kind-comment">コメント</span>{% endif %}<span class="sr-only">{% if row.kind == "speech" %}cue#{{ row.cue_index }}{% else %}comment#{{ row.comment_id }}{% endif %}</span>{% if row.kind == "speech" and speech_generation %}{% set excerpt = row.body|replace('\r', ' ')|replace('\n', ' ') %}<div class="sample-row-action"><button type="button" class="btn btn-xs sample-toggle" data-sample-toggle="{{ segment_id }}" data-cue="{{ row.cue_index }}" data-gen="{{ speech_generation }}" data-start-ms="{{ row.start_ms }}" data-end-ms="{{ row.end_ms }}" data-duration-ms="{{ row.duration_ms }}" data-start-label="{{ row.start_ms|cue }}" data-end-label="{{ row.end_ms|cue }}" data-overlaps="{{ '1' if row.overlaps_other_cue else '0' }}" data-too-long="{{ '1' if row.too_long_for_sample else '0' }}" data-short="{{ '1' if row.short_for_sample else '0' }}" data-excerpt="{{ excerpt[:48] }}" data-focus-key="sample-{{ row.cue_index }}" aria-pressed="false"{% if row.too_long_for_sample %} disabled title="30秒超のため対象外"{% endif %}>{% if row.too_long_for_sample %}対象外{% else %}サンプルに追加{% endif %}</button>{% if row.too_long_for_sample %}<span class="sr-only">30秒超のため対象外</span>{% endif %}</div>{% endif %}</td>
+          <td class="clip-cell">{% if row.kind == "speech" %}<span class="faint">—</span>{% elif row.is_anonymous %}匿名コメント{% if row.anonymous_number %}#{{ row.anonymous_number }}{% endif %}{% else %}<span{% if row.author_id %} title="@{{ row.author_id }}"{% endif %}>{{ row.author_name or row.author or "投稿者不明" }}</span>{% if row.author_id %}<span class="sr-only"> @{{ row.author_id }}</span>{% endif %}{% endif %}</td>
           <td class="break-anywhere comment-body">{{ row.body }}</td>
         </tr>
         {% endfor %}
       </tbody>
     </table>
   </div>
-  {{ ui.more("/subtitles/" ~ segment_id, "/partials/subtitles/" ~ segment_id, params, page, pages, total, size, rows) }}
+  {{ ui.more(tl, tlp, params, page, pages, total, size, rows) }}
   {% elif page > pages %}
-  <div class="empty"><h2>このページには字幕がありません</h2><p><a href="/subtitles/{{ segment_id }}?{{ qs(params, page=pages) }}">最後のページを表示</a></p></div>
+  <div class="empty"><h2>このページには字幕がありません</h2><p><a href="{{ tl }}?{{ qs(params, page=pages) }}">最後のページを表示</a></p></div>
   {% elif q or kind != "all" %}
-  <div class="empty"><h2>条件に一致する字幕はありません</h2><p><a href="/subtitles/{{ segment_id }}">条件を解除</a></p></div>
+  <div class="empty"><h2>条件に一致する字幕はありません</h2><p><a href="{{ tl }}?seg={{ segment_id }}">条件を解除</a></p></div>
   {% elif speech_reason == "not_generated" %}
   <div class="empty"><h2>この区間に表示できるコメントと音声はありません</h2><p>音声SRTはまだ生成されていません。</p></div>
   {% elif speech_reason == "unavailable" %}

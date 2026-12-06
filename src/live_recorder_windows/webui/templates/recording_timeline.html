@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% import "_ui.html" as ui %}
+{% block page_title %}{{ s|who(true) }} | タイムライン{% endblock %}
+{# 録画詳細のタイムラインタブ。区間を選び、コメントと発話（または拡張ASS）を時系列の表で読む。
+   有効な区間が無い録画と seg=all は、セッション全体のコメントだけを示す。 #}
+{% set tl = "/recordings/" ~ s.id ~ "/timeline" %}
+{% set tlp = "/partials/recordings/" ~ s.id ~ "/timeline" %}
+{% block content %}
+{% include "_recording_head.html" %}
+{% if parts|length > 1 or (parts and mode == "comments") %}
+<nav class="seg seg-parts" aria-label="区間">
+  <a href="{{ tl }}?seg=all"{% if mode == "comments" %} aria-current="page"{% endif %}>全体のコメント</a>
+  {% for part in parts %}<a href="{{ tl }}?seg={{ part.id }}"{% if mode == "segment" and seg == part.id %} aria-current="page"{% endif %}>区間{{ part.segment_no }}</a>{% endfor %}
+</nav>
+{% endif %}
+{% if mode == "comments" %}
+<form class="toolbar filters" method="get" action="{{ tl }}" aria-label="コメントの絞り込み" data-live-filter>
+  {% if seg %}<input type="hidden" name="seg" value="{{ seg }}">{% endif %}
+  <div class="search toolbar-search">{{ ui.icon("search") }}<input class="input" id="cs-q" name="q" type="search" value="{{ q }}" placeholder="本文で検索" aria-label="本文で検索"></div>
+  <div class="search toolbar-search">{{ ui.icon("users") }}<input class="input" id="cs-a" name="author" type="search" value="{{ author }}" placeholder="投稿者" aria-label="投稿者"></div>
+  <select class="select select-sm" id="cs-am" name="author_mode" aria-label="投稿者の照合">{% for value, label in author_modes.items() %}<option value="{{ value }}"{{ ' selected' if author_mode == value }}>{{ label }}</option>{% endfor %}</select>
+  <details class="pop filter-pop" data-view-id="timeline-comment-more">
+    {% set extra = (1 if date_from or date_to else 0) + (1 if order != "asc" else 0) %}
+    <summary class="filter-btn{{ ' on' if extra }}">絞り込み{% if extra %} <span class="n">{{ extra }}</span>{% endif %}</summary>
+    <div class="pop-body filter-body">
+      <div class="field"><label for="cs-from">開始日</label>
+        <div class="dt-field" data-dt-field="date">
+          <input class="input" id="cs-from" name="date_from" type="text" autocomplete="off" spellcheck="false" placeholder="YYYY/MM/DD" value="{{ date_from.replace('-', '/') }}">
+          <button type="button" class="btn dt-open" aria-haspopup="dialog" aria-controls="cs-from-pop" aria-label="開始日のカレンダー">{{ ui.icon("calendar") }}</button>
+          <div id="cs-from-pop" class="dt-pop" hidden role="dialog" aria-label="開始日"></div>
+        </div></div>
+      <div class="field"><label for="cs-to">終了日</label>
+        <div class="dt-field" data-dt-field="date">
+          <input class="input" id="cs-to" name="date_to" type="text" autocomplete="off" spellcheck="false" placeholder="YYYY/MM/DD" value="{{ date_to.replace('-', '/') }}">
+          <button type="button" class="btn dt-open" aria-haspopup="dialog" aria-controls="cs-to-pop" aria-label="終了日のカレンダー">{{ ui.icon("calendar") }}</button>
+          <div id="cs-to-pop" class="dt-pop" hidden role="dialog" aria-label="終了日"></div>
+        </div></div>
+      <div class="field"><label for="cs-ord">時刻順</label>
+        <select class="select" id="cs-ord" name="order"><option value="asc"{{ ' selected' if order == 'asc' }}>昇順</option><option value="desc"{{ ' selected' if order == 'desc' }}>降順</option></select></div>
+      <div class="pop-foot"><button type="submit" class="btn btn-sm btn-primary">適用</button></div>
+    </div>
+  </details>
+  <input type="hidden" name="page_size" value="{{ size }}">
+  <span class="spacer"></span>
+  {% if q or author or author_mode or date_from or date_to or order != 'asc' %}<a class="btn btn-sm ghost" href="{{ tl }}{% if seg %}?seg={{ seg }}{% endif %}">条件を解除</a>{% endif %}
+  <noscript><button type="submit" class="btn btn-sm">検索</button></noscript>
+</form>
+{% if not parts %}<p class="sub muted">この録画には動画が無いため、コメントだけを示します。</p>{% endif %}
+<div data-region="subtitle-session" data-src="{{ tlp }}?{{ qs({'seg': 'all', 'q': q, 'author': author, 'author_mode': author_mode, 'date_from': date_from, 'date_to': date_to, 'order': order, 'page': page, 'page_size': size}) }}" data-on="comments sessions history *">{% include "_subtitle_session.html" %}</div>
+{% else %}
+{% include "_timeline_segment.html" %}
+{% endif %}
+{% endblock %}

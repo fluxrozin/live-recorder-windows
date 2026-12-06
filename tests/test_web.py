@@ -59,7 +59,7 @@ def test_system_diagnosis_runs_off_event_loop_and_reuses_snapshot(monkeypatch):
 def test_existing_revision_0001_database_is_upgraded_once(tmp_path):
     import sqlalchemy as sa
 
-    from live_recorder_windows.database import open_database
+    from live_recorder_windows.database import SCHEMA_REVISION, open_database
 
     path = tmp_path / "old.sqlite3"
     open_database(path, 1000).dispose()
@@ -72,7 +72,7 @@ def test_existing_revision_0001_database_is_upgraded_once(tmp_path):
     try:
         with upgraded.connect() as connection:
             assert "mode" in {column["name"] for column in sa.inspect(connection).get_columns("sessions")}
-            assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all() == ["0005"]
+            assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all() == [SCHEMA_REVISION]
     finally:
         upgraded.dispose()
     open_database(path, 1000).dispose()  # 2回目は何も変更せず開ける
@@ -81,7 +81,7 @@ def test_existing_revision_0001_database_is_upgraded_once(tmp_path):
 def test_0004_upgrade_preserves_duplicate_rows_and_holds_migration(tmp_path):
     from contextlib import closing
 
-    from live_recorder_windows.database import open_database
+    from live_recorder_windows.database import SCHEMA_REVISION, open_database
 
     path = tmp_path / "old-0004.sqlite3"
     open_database(path, 1000).dispose()
@@ -102,12 +102,44 @@ def test_0004_upgrade_preserves_duplicate_rows_and_holds_migration(tmp_path):
         db.execute("UPDATE segments SET segment_no = 2 WHERE id = 'b'")
     open_database(path, 1000).dispose()
     with closing(sqlite3.connect(path)) as db, db:
-        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == ("0005",)
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (SCHEMA_REVISION,)
         assert db.execute("SELECT auto_suppressed_reason, auto_suppressed_at FROM broadcasts").fetchone() == (
             "manual_stop", "2026-11-01T00:00:00+00:00",
         )
         with pytest.raises(sqlite3.IntegrityError):
             db.execute("UPDATE segments SET segment_no = 1 WHERE id = 'b'")
+
+
+@pytest.mark.parametrize("revision", ["0002", "0003", "0007"])
+def test_upgrade_recreates_missing_schema_and_preserves_recording_rows(tmp_path, revision):
+    from contextlib import closing
+
+    from live_recorder_windows.database import SCHEMA_REVISION, open_database
+
+    path = tmp_path / "prior.sqlite3"
+    open_database(path, 1000).dispose()
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("INSERT INTO broadcasts(id, platform, external_id, account, title) VALUES (1, 'fixture', '1', 'loopback', '')")
+        db.execute("""INSERT INTO sessions(id, broadcast_id, started_at, recording_state, comment_state)
+                      VALUES ('session', 1, '2026-11-01T00:00:00+00:00', 'held', 'failed')""")
+        db.execute("INSERT INTO segments(id, session_id, state, temporary_path) VALUES ('part', 'session', 'held', 'keep.part')")
+        if revision == "0007":
+            db.execute("ALTER TABLE segments DROP COLUMN head_lead_ms")
+        else:
+            db.execute("DROP TABLE collection_gaps")
+            db.execute("ALTER TABLE segments DROP COLUMN last_write_at")
+            if revision == "0002":
+                db.execute("DROP INDEX ix_comments_session_time")
+        db.execute("UPDATE alembic_version SET version_num = ?", (revision,))
+
+    open_database(path, 1000).dispose()
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (SCHEMA_REVISION,)
+        assert db.execute("SELECT temporary_path, last_write_at, head_lead_ms FROM segments").fetchall() == [
+            ("keep.part", None, None),
+        ]
+        assert db.execute("SELECT count(*) FROM collection_gaps").fetchone() == (0,)
+        assert "ix_comments_session_time" in {row[1] for row in db.execute("PRAGMA index_list(comments)")}
 
 
 @pytest.mark.serial  # 専用バックエンドが固定ポートを1つ所有する。
@@ -153,11 +185,11 @@ def test_instant_recording_vertical_path_through_http(tmp_path, local_file_serve
 
             # 画面の基本・HTTP防御
             page = client.get("/")
-            assert page.status_code == 200 and "ダッシュボード" in page.text
+            assert page.status_code == 200 and "<h1>ホーム</h1>" in page.text
             assert "default-src 'self'" in page.headers["content-security-policy"] and page.headers["cache-control"] == "no-store"
             token = re.search(r'name="csrf-token" content="([^"]+)"', page.text).group(1)
             assert client.get("/static/css/app.css").headers["cache-control"].startswith("public")
-            for path in ("/streamers", "/recordings", "/subtitles", "/subtitles/search", "/system", "/logs", "/settings"):
+            for path in ("/streamers", "/recordings", "/search", "/system", "/system/logs", "/settings"):
                 assert client.get(path).status_code == 200, path
             assert client.post("/api/v1/health").status_code == 405
             url = f"hls://http://127.0.0.1:{server.port}/index.m3u8"
@@ -183,7 +215,7 @@ def test_instant_recording_vertical_path_through_http(tmp_path, local_file_serve
                 return next((row for row in data["active"] if row["id"] == session and row["size_bytes"] and row["comments"]), None)
 
             wait_for(active, 30, "capture never produced media and comments")
-            assert "稼働中セッション（1件）" in client.get("/partials/dashboard/sessions").text
+            assert '<h2 id="sessions-title">録画中</h2><span class="count">1</span>' in client.get("/partials/dashboard/sessions").text
             assert client.get("/api/v1/health").json()["recording_count"] == 1
 
             # 共通手動停止 → 確定 → コメントSRT → 履歴
@@ -200,7 +232,7 @@ def test_instant_recording_vertical_path_through_http(tmp_path, local_file_serve
             assert not list((root / "recordings").rglob("*.part")) or detail["segments"][0]["raw_retained"] is False
             history = client.get("/recordings")
             assert history.status_code == 200 and session in history.text
-            assert "ローカル試験コメント" in client.get(f"/subtitles/session/{session}").text
+            assert "ローカル試験コメント" in client.get(f"/recordings/{session}/timeline?seg=all").text
             assert client.get("/comments").status_code == 404
             assert client.get("/speech").status_code == 404
             assert client.get("/api/v1/health").json()["recording_count"] == 0
@@ -313,6 +345,8 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
                     assert page.locator(f'[data-key="{hidden}"]').count() == 0
                 assert page.locator("#tab-0").get_attribute("aria-selected") == "true"
                 assert page.locator("#pause-toggle").count() == 0
+                # 保存バーは未保存の変更があるときだけ出す
+                assert page.locator("#savebar").is_hidden()
                 page.locator("#tab-3").click()
                 assert page.locator("#credentials").is_visible()
                 assert page.locator("#cat-3 [data-secret='twitcasting_client_id_env']").is_visible()
@@ -333,8 +367,12 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
                 lang_input = page.locator('[data-key="subtitles.speech.speech_language"]')
                 lang_input.fill("en")
                 assert page.locator("#save").is_enabled()
+                assert page.locator("#savebar").is_visible()
 
-                # モデル取得ボタンをクリック
+                # モデルの取得は「音声字幕」タブの中に置く（リポジトリ名は出さない）
+                assert page.locator("#cat-1 [data-model-row]").count() == 4
+                assert page.locator("#models").is_visible()
+                assert "Systran/" not in page.locator("#cat-1").inner_text()
                 dl_btn = page.locator('[data-model-download="large-v3"]')
                 dl_btn.click()
 
@@ -352,6 +390,7 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
                 wait_for(lambda: any(m["state"] == "ready" for m in service.models.list_models()), 5, "model did not finish")
                 page.locator('[data-model-row="large-v3"] [data-model-badge]').get_by_text("取得済み").wait_for(timeout=5000)
                 assert "rev-ui-test" in page.locator('[data-model-row="large-v3"] [data-model-meta]').text_content()
+                assert "精度を優先" in page.locator('[data-model-row="large-v3"] [data-model-meta]').text_content()
                 assert page.locator("#tab-1").get_attribute("aria-selected") == "true"
                 assert lang_input.input_value() == "en"
 
@@ -381,11 +420,18 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
                 assert page2.locator("#cat-1").is_visible()
                 page2.close()
 
+                # ホーム等からの /settings#models で「音声字幕」タブのモデルが初期表示されること
+                page3 = browser.new_page()
+                page3.goto(f"{base}/settings#models", wait_until="networkidle")
+                assert page3.locator("#tab-1").get_attribute("aria-selected") == "true"
+                assert page3.locator("[data-model-row]").first.is_visible()
+                page3.close()
+
                 logs_page = browser.new_page()
                 logs_page.add_init_script("""window.EventSource = class extends EventSource {
                     constructor(url) { super(url); window.liveEvents = this; }
                 }""")
-                logs_page.goto(f"{base}/logs", wait_until="networkidle")
+                logs_page.goto(f"{base}/system/logs", wait_until="networkidle")
                 service.settings["web"]["refresh_slow_ms"] = 100
                 with logs_page.expect_response("**/api/v1/health"):
                     logs_page.evaluate("window.liveEvents.dispatchEvent(new Event('ready'))")
@@ -473,16 +519,14 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path):
                 with page.expect_response("**/partials/dashboard/sessions"):
                     page.goto(f"{base}/", wait_until="domcontentloaded")
                 title = page.locator("#sessions-title")
-                link = page.locator("[data-region=sessions] a[href='/streamers']")
-
-                def mark_stale():
-                    page.evaluate("() => { document.querySelector('#sessions-title').textContent = 'STALE'; }")
-
-                mark_stale()
+                # 初回は「はじめに」の配信者追加リンク。録画の変更でも要対応の領域は追従し、フォーカスを保つ。
+                guide = page.locator("#attention-title")
+                link = page.locator("[data-region=attention] a[href='/streamers']")
+                page.evaluate("() => { document.querySelector('#attention-title').textContent = 'STALE'; }")
                 link.focus()
-                with page.expect_response("**/partials/dashboard/sessions"):
+                with page.expect_response("**/partials/dashboard/attention"):
                     page.evaluate(change)
-                assert "稼働中セッション" in title.inner_text()
+                assert guide.text_content() == "はじめに"
                 expect(link).to_be_focused()
 
                 page.evaluate("""() => {
@@ -494,21 +538,21 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path):
                 }""")
                 with page.expect_response("**/api/v1/health"):
                     page.evaluate(change)
-                assert title.inner_text() == "STALE"
+                assert title.text_content() == "STALE"
                 with page.expect_response("**/partials/dashboard/sessions"):
                     page.locator("#region-hold").blur()
-                assert "稼働中セッション" in title.inner_text()
+                assert title.text_content() == "録画中"
 
                 page.evaluate("""() => {
-                    document.querySelector('#instant-dialog').showModal();
+                    document.querySelector('#stop-dialog').showModal();
                     document.querySelector('#sessions-title').textContent = 'STALE';
                 }""")
                 sessions_hits = []
                 page.on("request", lambda req: sessions_hits.append(req.url) if "/partials/dashboard/sessions" in req.url else None)
                 with page.expect_response("**/partials/dashboard/sessions"):
                     page.evaluate(change)
-                expect(title).to_contain_text("稼働中セッション")
-                page.locator("#instant-dialog [data-close]").click()
+                expect(title).to_contain_text("録画中")
+                page.locator("#stop-dialog [data-close]").click()
 
                 page.evaluate("""() => {
                     const button = document.createElement('button');
@@ -522,24 +566,23 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path):
                 with page.expect_response("**/partials/dashboard/sessions"):
                     page.evaluate(change)
                 expect(page.locator("#temp-stop")).to_have_count(0)
-                assert page.evaluate("() => document.activeElement?.id") == "sessions-title"
+                # 0件の録画中は区画ごと隠れるため、消えたボタンにフォーカスを残さない。
+                assert page.evaluate("() => document.activeElement?.id") != "temp-stop"
 
                 session_row = """() => {
                   const started = new Date(Date.now() - 65000).toISOString();
                   document.querySelector('[data-region=sessions]').innerHTML = `
-                    <section class="panel panel-grouped" aria-labelledby="sessions-title">
-                      <div class="panel-head"><h2 id="sessions-title">稼働中セッション（1件）</h2></div>
-                      <ul class="rich-rows" role="list" aria-label="稼働中の録画セッション">
-                        <li class="rich-row" data-session="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">
-                          <div class="rich-main"><div><a class="rich-name" href="/recordings/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">配信者A</a><div class="sub">配信タイトル</div></div></div>
-                          <div class="trio">
-                            <span><b><span data-elapsed-from="${started}">00:01:05</span></b><small>取得経過</small></span>
-                            <span><b>0 B</b><small>サイズ</small></span>
-                            <span><b>0</b><small>コメント</small></span>
-                          </div>
-                          <div class="row-end"><button type="button" class="btn btn-sm btn-danger" data-stop="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" data-name="配信者A" aria-label="配信者Aの録画を停止"><svg class="ni" aria-hidden="true"><use href="#i-stop"></use></svg>停止</button></div>
-                        </li>
-                      </ul>
+                    <section class="section" aria-labelledby="sessions-title" data-rec-count="1">
+                      <div class="section-head"><h2 id="sessions-title">録画中</h2><span class="count">1</span></div>
+                      <div class="card table-wrap"><table class="t"><tbody>
+                        <tr data-session="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">
+                          <td><div class="who"><div class="cell2"><a class="name clip" href="/recordings/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">配信者A</a><span class="sub muted clip">配信タイトル</span></div></div></td>
+                          <td><span class="st rec pulse">録画中</span></td><td><span class="st cmt pulse">収集中</span></td>
+                          <td class="r"><span data-elapsed-from="${started}">00:01:05</span></td>
+                          <td class="r"><span>0 B</span></td><td class="r"><span>0</span></td>
+                          <td class="w-act"><button type="button" class="btn btn-sm" data-stop="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" data-name="配信者A" aria-label="配信者Aの録画を停止">停止…</button></td>
+                        </tr>
+                      </tbody></table></div>
                     </section>`;
                 }"""
                 wide = """() => window.liveEvents.dispatchEvent(new MessageEvent('change', {data: JSON.stringify({regions: ['sessions','dashboard','history']})}))"""
@@ -641,12 +684,13 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path):
                         temporary_path=str(rec / ".fixture.part"), started_at=stamp, duration_ms=1000,
                         volume_id=str(volume_id), file_id=str(file_id), srt_state="none", speech_state="empty", ass_state="empty",
                     ))
-                with page.expect_response(f"**/partials/subtitles/{part}**"):
-                    page.goto(f"{base}/subtitles/{part}")
+                with page.expect_response(f"**/partials/recordings/{sid}/timeline**"):
+                    page.goto(f"{base}/recordings/{sid}/timeline?seg={part}")
+                page.locator("details[data-tool='sync'] > summary").click()
                 offset = page.locator(f'[data-sync-offset="{part}"]')
                 offset.fill("2500")
                 offset.blur()
-                with page.expect_response(f"**/partials/subtitles/{part}**"):
+                with page.expect_response(f"**/partials/recordings/{sid}/timeline**"):
                     page.evaluate("""window.liveEvents.dispatchEvent(new MessageEvent("change",
                         {data: JSON.stringify({regions: ["history"]})}))""")
                 expect(offset).to_have_value("2500")
@@ -929,7 +973,7 @@ def test_sidebar_navigation_keeps_confirmed_shell(tmp_path):
                 page.route("**/partials/**", hold)
                 page.route("**/api/v1/models", hold)
                 page.route("**/api/v1/settings", hold)
-                hrefs = ["/", "/streamers", "/recordings", "/subtitles", "/system", "/logs", "/settings"]
+                hrefs = ["/", "/streamers", "/recordings", "/search", "/system", "/settings"]
                 for href in hrefs:
                     paused[0] = True
                     with page.expect_response("**/api/v1/health") as caught:

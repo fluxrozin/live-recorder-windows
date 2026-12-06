@@ -1,24 +1,33 @@
-/* 採用UI A-2 Heritage Grouped のデザイントークン（単一ライトテーマ）。画面側で数値を直書きせずここを参照する。 */
+/* UI再設計B（ライブラリ＋マスター・ディテール）のデザイントークン（単一ライトテーマ）。
+   画面側で数値・色を直書きせずここを参照する（docs/design-system.md §2.11）。 */
 :root {
-  --lr-bg: #F5F6F8;
-  --lr-sidebar: #EEF0F3;
+  --lr-bg: #F6F7F9;
+  --lr-sidebar: #FBFBFC;
   --lr-surface: #FFFFFF;
-  --lr-surface-sub: #F6F7F9;
-  --lr-hover: #F1F3F6;
-  --lr-selected: #E8EBF0;
-  --lr-border: #E2E6EC;
-  --lr-border-strong: #CDD3DD;
-  --lr-control-border: #7C879A;
+  --lr-surface-sub: #F9FAFB;
+  --lr-hover: #F2F4F7;
+  --lr-selected: #EEF1FD;
+  --lr-border: #E4E7EC;
+  --lr-border-strong: #D0D5DD;
+  --lr-control-border: #C4CAD4;
+  --lr-seg-bg: #EDEFF3;
 
-  --lr-text: #121926;
-  --lr-text-sub: #4F5B6D;
-  --lr-text-muted: #5B6779;
-  --lr-text-disabled: #8A94A6;
+  --lr-text: #111827;
+  --lr-text-sub: #475467;
+  --lr-text-muted: #667085;
+  --lr-text-disabled: #98A2B3;
 
   --lr-accent: #3550D4;
-  --lr-accent-hover: #3048C4;
-  /* 保存容量の内訳。順位の識別色であり、使用率や稼働状態の意味色ではない。
-     彩度を抑えた多色で隣り合う区間の色相を変え、区間の境目は白線で区切る。その他は無彩色に退かせる。 */
+  --lr-accent-hover: #2B44BD;
+  --lr-accent-soft: #EEF1FD;
+  --lr-accent-line: #C7D0F5;
+  --lr-focus: #3550D4;
+  --lr-on-accent: #FFFFFF;
+  /* 反転面：すぐ消える通知（トースト）だけに使う。保存バー等の残る状態には使わない。 */
+  --lr-inverse: #111827;
+  --lr-on-inverse: #FFFFFF;
+
+  /* 保存容量の内訳。順位の識別色であり、使用率や稼働状態の意味色ではない。 */
   --lr-share-0: #3550D4;
   --lr-share-1: #2E9C8F;
   --lr-share-2: #D08A2E;
@@ -26,50 +35,68 @@
   --lr-share-4: #5B8FC9;
   --lr-share-other: #C9CED6;
   /* 字幕の発話区分の文字色（内訳色とは独立）。 */
-  --lr-speech: #5C4D9A;
-  --lr-accent-soft: rgb(53 80 212 / 8%);
-  --lr-focus: #3D5AE0;
-  --lr-on-accent: #FFFFFF;
+  --lr-speech: #5925DC;
+  --lr-speech-bg: #F4F3FF;
+  --lr-comment-bg: #EEF4FF;
+  --lr-comment-fg: #3538CD;
 
-  /* 状態の意味色。色だけで伝えず、必ずラベル・記号を併用する。 */
-  --lr-live: #0B7A5E;
-  --lr-rec: #C2333D;
+  /* 状態の意味色。状態だけに使い、リンクや装飾には使わない。色だけで伝えず語を併記する。 */
+  --lr-live: #079455;
+  --lr-live-bg: #DCFAE6;
+  --lr-rec: #D92D20;
   --lr-cmt: #1F6FAE;
-  --lr-warn: #92570A;
-  --lr-idle: #525D6E;
-  --lr-error-mark: #EF2020;
+  --lr-warn: #B54708;
+  --lr-warn-dot: #F79009;
+  --lr-warn-bg: #FFFAEB;
+  --lr-err: #B42318;
+  --lr-err-bg: #FEF3F2;
+  --lr-err-line: #FECDCA;
+  --lr-idle: #98A2B3;
+  --lr-error-mark: #D92D20;
+  --lr-error-text: #B42318;
+  --lr-danger-hover: #A82B34;
+  --lr-mark-bg: #FEF0C7;
 
-  --lr-font-win: "Segoe UI Variable", "Segoe UI", "Yu Gothic UI", "Meiryo UI", sans-serif;
+  --lr-font-win: "Segoe UI Variable Text", "Segoe UI", "Yu Gothic UI", "Meiryo UI", sans-serif;
   --lr-font-noto: "Noto Sans JP", "Yu Gothic UI", sans-serif;
-  --lr-font-mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  --lr-font-mono: "Cascadia Mono", Consolas, ui-monospace, monospace;
 
-  /* 文字階層（CSS px） */
-  --lr-fs-page: 1.375rem;
-  --lr-fs-section: 1rem;
+  /* 文字階層（CSS px）。ウェイトは 400 と 600 の2段。 */
+  --lr-fs-page: 1.25rem;
+  --lr-fs-section: 0.9375rem;
   --lr-fs-body: 0.875rem;
   --lr-fs-aux: 0.8125rem;
   --lr-fs-caption: 0.75rem;
-  --lr-fs-kpi: 1.75rem;
+  --lr-fs-kpi: 1.125rem;
+  --lr-w-regular: 400;
+  --lr-w-strong: 600;
 
-  /* 余白スケール・角丸・寸法 */
+  /* 余白スケール・角丸（6 / 8 と円）・寸法 */
   --lr-s1: 4px; --lr-s2: 8px; --lr-s3: 12px; --lr-s4: 16px; --lr-s5: 20px; --lr-s6: 24px; --lr-s7: 32px;
-  --lr-r-sm: 4px; --lr-r-md: 6px; --lr-r-lg: 8px; --lr-r-dialog: 12px;
-  --lr-sidebar-w: 232px;
-  --lr-topbar-h: 52px;
-  --lr-content-max: 1320px;
-  --lr-control-h: 36px;
-  --lr-control-h-sm: 30px;
-  --lr-shadow-float: 0 4px 14px rgb(18 25 38 / 9%);
-  --lr-shadow-raised: 0 1px 2px rgb(18 25 38 / 8%);
+  --lr-r-sm: 6px; --lr-r-md: 6px; --lr-r-lg: 8px; --lr-r-dialog: 8px;
+  --lr-sidebar-w: 216px;
+  --lr-rail-w: 56px;
+  --lr-topbar-h: 0px;
+  --lr-content-max: none;
+  --lr-page-narrow: 1240px;
+  --lr-control-h: 32px;
+  --lr-control-h-sm: 28px;
+  /* 行高：表46px・時系列34px・リスト54px（§2.11 情報密度。2026-12-06 窮屈さの解消で拡大） */
+  --lr-row: 46px;
+  --lr-row-dense: 34px;
+  --lr-row-list: 54px;
+  --lr-panel-w: 500px;
+  --lr-shadow-float: 0 8px 24px rgb(16 24 40 / 12%);
+  --lr-shadow-raised: 0 1px 2px rgb(16 24 40 / 4%);
+  --lr-shadow-panel: 0 8px 24px rgb(16 24 40 / 8%);
+  --lr-scrim: rgb(16 24 40 / 28%);
   --lr-motion: 140ms ease;
   --lr-on-dark-error: #FF8A92;
 
-  /* A-2 のグループ行。数値・状態の列は固定トラックで揃える（内容幅にしない）。 */
-  --lr-row-pad-x: 18px;
+  /* 旧A-2の固定トラック（段階的に廃止する画面だけが参照） */
+  --lr-row-pad-x: 16px;
   --lr-trio-w: 300px;
   --lr-chips-w: 284px;
-  --lr-danger-hover: #A82B34;
-  --lr-error-text: #8F1D27;
 }
 
 html { font-size: 16px; }

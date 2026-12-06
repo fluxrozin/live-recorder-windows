@@ -13,12 +13,12 @@ PAGES = [
     ("streamers", "/streamers"),
     ("recordings", "/recordings"),
     ("recording-detail", "/recordings/04040404040404040404040404040404"),
-    ("subtitles", "/subtitles"),
-    ("subtitle-viewer", "/subtitles/04040404040404040404040404040404"),
-    ("subtitle-session", "/subtitles/session/04040404040404040404040404040404"),
-    ("subtitle-search", "/subtitles/search?q=%E3%81%93%E3%82%93"),
+    ("recording-timeline", "/recordings/04040404040404040404040404040404/timeline"),
+    ("recording-comments", "/recordings/04040404040404040404040404040404/timeline?seg=all"),
+    ("recording-logs", "/recordings/04040404040404040404040404040404/logs"),
+    ("search", "/search?q=%E3%81%93%E3%82%93"),
     ("system", "/system"),
-    ("logs", "/logs"),
+    ("logs", "/system/logs"),
     ("settings", "/settings"),
 ]
 

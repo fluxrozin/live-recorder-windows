@@ -1,0 +1,43 @@
+{% import "_ui.html" as ui %}
+{# ログのツールバー（システムのログタブと録画のログタブで共通）。変えた時点で反映し、検索は入力の区切りで送る。
+   録画のログタブはその録画のセッションIDで絞るため、語句の検索欄を出さない。 #}
+{% set base_q = {'origin': origin, 'q': q, 'source': source, 'date_from': date_from, 'date_to': date_to} %}
+{% set extra = (1 if source else 0) + (1 if date_from or date_to else 0) %}
+{% set level_labels = {"ERROR": "エラー", "WARNING": "警告", "INFO": "情報", "DEBUG": "デバッグ", "CRITICAL": "重大"} %}
+<form class="toolbar filters" method="get" action="{{ logs_url }}" aria-label="ログの絞り込み" data-live-filter>
+  <nav class="seg" aria-label="レベル">
+    <a href="{{ logs_url }}?{{ qs(base_q) }}"{% if not level %} aria-current="page"{% endif %}>すべて</a>
+    {% for lv in levels|reverse if lv != "CRITICAL" %}<a href="{{ logs_url }}?{{ qs(base_q, level=lv) }}"{% if level == lv %} aria-current="page"{% endif %}>{{ level_labels.get(lv, lv) }}</a>{% endfor %}
+  </nav>
+  {% if level %}<input type="hidden" name="level" value="{{ level }}">{% endif %}
+  {% if not session %}<div class="search toolbar-search">{{ ui.icon("search") }}<input class="input" id="lg-q" name="q" type="search" value="{{ q }}" placeholder="語句・セッションIDで検索" aria-label="語句・セッションIDで検索"></div>{% endif %}
+  <select class="select select-sm" id="lg-origin" name="origin" aria-label="ソース">
+    <option value="">すべてのソース</option>
+    {% for key, label in origins %}<option value="{{ key }}"{{ ' selected' if origin == key }}>{{ label }}</option>{% endfor %}
+  </select>
+  <details class="pop filter-pop" data-view-id="logs-filter-more">
+    <summary class="filter-btn{{ ' on' if extra }}">絞り込み{% if extra %} <span class="n">{{ extra }}</span>{% endif %}</summary>
+    <div class="pop-body filter-body">
+      <div class="field"><label for="lg-source">出力元</label>
+        <input class="input" id="lg-source" name="source" type="search" value="{{ source }}" placeholder="ロガー名"></div>
+      {# ブラウザ標準の日時選択は日本語表示で和暦を出すため、西暦だけのカレンダーを使う。 #}
+      <div class="field"><label for="lg-from">開始</label>
+        <div class="dt-field" data-dt-field>
+          <input class="input" id="lg-from" name="date_from" type="text" autocomplete="off" spellcheck="false" placeholder="YYYY/MM/DD HH:MM:SS" value="{{ date_from_input }}">
+          <button type="button" class="btn dt-open" aria-haspopup="dialog" aria-controls="lg-from-pop" aria-label="開始のカレンダー">{{ ui.icon("calendar") }}</button>
+          <div id="lg-from-pop" class="dt-pop" hidden role="dialog" aria-label="開始日時"></div>
+        </div></div>
+      <div class="field"><label for="lg-to">終了</label>
+        <div class="dt-field" data-dt-field data-dt-default="end">
+          <input class="input" id="lg-to" name="date_to" type="text" autocomplete="off" spellcheck="false" placeholder="YYYY/MM/DD HH:MM:SS" value="{{ date_to_input }}">
+          <button type="button" class="btn dt-open" aria-haspopup="dialog" aria-controls="lg-to-pop" aria-label="終了のカレンダー">{{ ui.icon("calendar") }}</button>
+          <div id="lg-to-pop" class="dt-pop" hidden role="dialog" aria-label="終了日時"></div>
+        </div></div>
+      <div class="pop-foot"><button type="submit" class="btn btn-sm btn-primary">適用</button></div>
+    </div>
+  </details>
+  <span class="spacer"></span>
+  {% if origin or level or q or source or date_from or date_to %}<a class="btn btn-sm ghost" href="{{ logs_url }}">条件を解除</a>{% endif %}
+  <noscript><button type="submit" class="btn btn-sm">絞り込む</button></noscript>
+</form>
+<div data-region="logs" data-src="/partials/logs?{{ qs(base_q, session=session, level=level, page=page, page_size=size) }}" data-on="sessions history system streamers speech dashboard *" data-periodic="true">{% include "_logs_table.html" %}</div>

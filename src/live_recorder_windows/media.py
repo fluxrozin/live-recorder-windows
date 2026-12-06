@@ -11,12 +11,14 @@ import tempfile
 import threading
 import time
 import unicodedata
+from contextlib import suppress
 from ctypes import wintypes
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .comment_srt import TimelineShift
 from .configuration import configured_path
 from .files import checked_local_path, file_identity, publish_new
 
@@ -24,7 +26,7 @@ logger = logging.getLogger("live_recorder_windows")
 
 
 class MediaInterrupted(RuntimeError):
-    """停止要求で FFmpeg 抽出を打ち切った。"""
+    """停止処理のため媒体処理を打ち切った。"""
 
 TWITCASTING_QUALITY = {
     "best": "hls_high,hls_medium,hls_low",
@@ -81,6 +83,56 @@ class Job:
 
 
 @dataclass(frozen=True)
+class FinalizationBudget:
+    """媒体確定の期限。取り込み停止後も有効で、アプリ終了時だけ短縮する。"""
+
+    deadline: float
+    capture_stop: threading.Event | None = None
+
+    def remaining(self, command: list[str]) -> float:
+        now = time.monotonic()
+        shutdown = getattr(self.capture_stop, "shutdown_deadline", None)
+        if shutdown is not None and now >= shutdown:
+            raise MediaInterrupted("アプリ終了の猶予を使い切ったため録画の確定を中断しました")
+        remaining = self.deadline - now
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(command, 0)
+        return min(remaining, shutdown - now) if shutdown is not None else remaining
+
+    def run(self, command: list[str]) -> subprocess.CompletedProcess:
+        self.remaining(command)
+        # プリロール解析やFFmpegの診断出力がパイプを満杯にしても停止しないようにする。
+        with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+            job = Job()
+            process = None
+            try:
+                process = subprocess.Popen(
+                    command, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                job.attach(process)
+                while True:
+                    wait = min(0.1, self.remaining(command))
+                    try:
+                        code = process.wait(timeout=wait)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+                self.remaining(command)
+                stdout.seek(0)
+                return subprocess.CompletedProcess(command, code, stdout.read(), _stderr_tail(stderr))
+            finally:
+                try:
+                    job.close()
+                finally:
+                    if process is not None and process.poll() is None:
+                        with suppress(ProcessLookupError):
+                            process.kill()
+                        with suppress(subprocess.TimeoutExpired):
+                            process.wait(timeout=0.1)
+
+
+@dataclass(frozen=True)
 class MediaTools:
     ffmpeg: Path
     ffprobe: Path
@@ -116,12 +168,19 @@ class MediaTools:
             raise ValueError("FFmpeg／ffprobeのバージョンと機能を確認できません") from exc
         return cls(*paths, versions[0], "https" in protocols.split())
 
-    def probe(self, path: Path, timeout: float) -> tuple[str, str, int | None]:
-        details = json.loads(subprocess.check_output([
+    def probe(self, path: Path, timeout: float | FinalizationBudget) -> tuple[str, str, int | None]:
+        command = [
             str(self.ffprobe), "-v", "error", "-protocol_whitelist", "file,pipe",
             "-show_entries", "format=format_name,duration:stream=codec_name,codec_type",
             "-of", "json", str(path),
-        ], stderr=subprocess.DEVNULL, timeout=timeout))
+        ]
+        if isinstance(timeout, FinalizationBudget):
+            result = timeout.run(command)
+            result.check_returncode()
+            output = result.stdout
+        else:
+            output = subprocess.check_output(command, stderr=subprocess.DEVNULL, timeout=timeout)
+        details = json.loads(output)
         def _codec(kind: str) -> str | None:
             for stream in details.get("streams", []):
                 if stream.get("codec_type") != kind:
@@ -138,57 +197,134 @@ class MediaTools:
         seconds = float(details["format"].get("duration", "nan"))
         return codec, file_format, round(seconds * 1000) if math.isfinite(seconds) and seconds > 0 else None
 
-    def remux(self, source: Path, destination: Path, timeout: float, log_level: str, *,
-              trim: float = 0, reserved_output: bool = False, stop: threading.Event | None = None) -> int:
+    def remux(self, source: Path, destination: Path, budget: FinalizationBudget, log_level: str, *,
+              trim: float = 0, reserved_output: bool = False) -> int:
         source = checked_local_path(source)
         destination = checked_local_path(destination)
-        end = time.monotonic() + timeout
-        codec, _, _ = self.probe(source, timeout)
+        codec, _, _ = self.probe(source, budget)
         parameters = [] if codec != "hevc" else ["-tag:v", "hvc1"]
         streams = ["-map", "0:v:0", "-map", "0:a:0?"]
         seek = ["-ss", str(trim)] if trim else []
-        if stop is not None and stop.is_set():
-            raise MediaInterrupted("停止要求により確定処理を中断しました")
         command = [
             str(self.ffmpeg), "-hide_banner", "-loglevel", log_level, "-nostdin", "-y" if reserved_output else "-n",
             "-protocol_whitelist", "file,pipe", *seek, "-i", str(source), *streams,
             "-c", "copy", *parameters, "-movflags", "+faststart", "-f", "mp4", str(destination),
         ]
-        job = Job()
-        proc = None
-        try:
-            proc = subprocess.Popen(
-                command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            job.attach(proc)
-            while proc.poll() is None:
-                if stop is not None and stop.is_set():
-                    job.close()
-                    proc.wait(timeout=5)
-                    raise MediaInterrupted("停止要求により確定処理を中断しました")
-                if time.monotonic() >= end:
-                    job.close()
-                    proc.wait(timeout=5)
-                    raise subprocess.TimeoutExpired(command, timeout)
-                if stop is not None:
-                    stop.wait(0.2)
-                else:
-                    time.sleep(0.2)
-            stderr = proc.stderr.read() if proc.stderr else b""
-            if proc.returncode != 0:
-                detail = _summarize_stderr(stderr) or f"exit {proc.returncode}"
-                logger.warning("ffmpeg remux failed exit=%s detail=%s", proc.returncode, detail)
-                raise RuntimeError(f"ffmpeg確定に失敗しました ({detail})")
-        finally:
-            if proc is not None and proc.stderr is not None:
-                proc.stderr.close()
-            if job.handle:
-                job.close()
-        final_codec, file_format, duration = self.probe(destination, max(0.001, end - time.monotonic()))
+        result = budget.run(command)
+        if result.returncode != 0:
+            detail = _summarize_stderr(result.stderr) or f"exit {result.returncode}"
+            logger.warning("ffmpeg remux failed exit=%s detail=%s", result.returncode, detail)
+            raise RuntimeError(f"ffmpeg確定に失敗しました ({detail})")
+        final_codec, file_format, duration = self.probe(destination, budget)
         if codec != final_codec or "mp4" not in file_format.split(",") or not duration:
             raise ValueError("確定候補のMP4を検証できません")
         return duration
+
+    def detect_timeline_shifts(
+        self, raw_path: Path, mp4_path: Path, budget: FinalizationBudget, *,
+        duration_ms: int, trim_seconds: float = 0.0,
+        checkpoints: list[tuple[int, int]] | None = None,
+        write_delta_ms: int | None = None,
+    ) -> list[TimelineShift]:
+        """確定前のrawと確定MP4のパケットPTSを突合し、MP4側で実際に詰まったPTS不連続点を返す。
+
+        解析不能・ffprobe失敗時は空リストを返し、録画確定自体は失敗させない（MediaInterruptedは伝播）。
+        """
+        if duration_ms <= 0:
+            return []
+        packets = self._probe_timeline_packets(raw_path, mp4_path, budget)
+        if packets is None:
+            return []
+        raw_packets, mp4_packets = packets
+        return _detect_shifts_from_packets(
+            raw_packets, mp4_packets, duration_ms=duration_ms,
+            trim_seconds=trim_seconds, checkpoints=checkpoints, write_delta_ms=write_delta_ms,
+        )
+
+    def analyse_timeline(
+        self, raw_path: Path, mp4_path: Path, budget: FinalizationBudget, *,
+        duration_ms: int, trim_seconds: float = 0.0,
+        checkpoints: list[tuple[int, int]] | None = None,
+        first_wall_ms: int | None = None,
+        last_write_ms: int | None = None,
+    ) -> tuple[list[TimelineShift], int]:
+        """区分補正点と、録画先頭のまとめ取得量（head lead、ミリ秒）を同じパケット列から求める。
+
+        head lead は書込チェックポイントとrawパケットのPTSで実測できたときだけ正の値になる。
+        区分補正の書込差判定は、head lead を差し引いた開始時刻で計算し直してから行う。
+        """
+        if duration_ms <= 0:
+            return [], 0
+        packets = self._probe_timeline_packets(raw_path, mp4_path, budget)
+        if packets is None:
+            return [], 0
+        raw_packets, mp4_packets = packets
+        head_lead = 0
+        if first_wall_ms is not None and checkpoints:
+            head_lead = _head_lead_from_packets(_trim_raw_packets(raw_packets, trim_seconds), checkpoints, first_wall_ms)
+        write_delta_ms = None
+        if first_wall_ms is not None and last_write_ms is not None:
+            write_delta_ms = (last_write_ms - (first_wall_ms - head_lead)) - int(duration_ms)
+        shifts = _detect_shifts_from_packets(
+            raw_packets, mp4_packets, duration_ms=duration_ms,
+            trim_seconds=trim_seconds, checkpoints=checkpoints, write_delta_ms=write_delta_ms,
+        )
+        return shifts, head_lead
+
+    def _probe_timeline_packets(
+        self, raw_path: Path, mp4_path: Path, budget: FinalizationBudget,
+    ) -> tuple[list[tuple[float, int | None]], list[tuple[float, int | None]]] | None:
+        """rawと確定MP4の同じストリームのパケット列。解析不能ならNone（MediaInterruptedは伝播）。"""
+        try:
+            _, _, has_audio = self.probe_geometry(mp4_path, max(1.0, min(budget.remaining([str(self.ffprobe)]), 10.0)))
+            selector = "a:0" if has_audio else "v:0"
+            raw_packets = self._probe_packet_timeline(raw_path, selector, budget)
+            mp4_packets = self._probe_packet_timeline(mp4_path, selector, budget)
+        except MediaInterrupted:
+            raise
+        except Exception as exc:
+            logger.warning("timeline shift detection skipped detail=%s", exc)
+            return None
+        return raw_packets, mp4_packets
+
+    def _probe_packet_timeline(
+        self, path: Path, selector: str, budget: FinalizationBudget,
+    ) -> list[tuple[float, int | None]]:
+        """指定ストリームの各パケットの (時刻秒, rawバイト位置) を compact 形式で高速取得する。"""
+        command = [
+            str(self.ffprobe), "-v", "error", "-protocol_whitelist", "file,pipe",
+            "-select_streams", selector,
+            "-show_entries", "packet=pts_time,dts_time,pos",
+            "-of", "compact=p=0:nk=0", str(checked_local_path(path)),
+        ]
+        result = budget.run(command)
+        if result.returncode != 0:
+            raise RuntimeError(f"ffprobe packet scan failed (exit {result.returncode})")
+        packets: list[tuple[float, int | None]] = []
+        for line in result.stdout.decode("utf-8", errors="replace").splitlines():
+            if not line:
+                continue
+            pts = dts = None
+            pos: int | None = None
+            for token in line.split("|"):
+                if "=" not in token:
+                    continue
+                key, value = token.split("=", 1)
+                if key == "pts_time":
+                    pts = finite_seconds(value)
+                elif key == "dts_time":
+                    dts = finite_seconds(value)
+                elif key == "pos":
+                    try:
+                        parsed_pos = int(value)
+                        if parsed_pos >= 0:
+                            pos = parsed_pos
+                    except ValueError:
+                        pass
+            stamp = pts if pts is not None else dts
+            if stamp is not None:
+                packets.append((stamp, pos))
+        return packets
 
 
     def probe_geometry(self, path: Path, timeout: float) -> tuple[int, int, bool]:
@@ -267,6 +403,68 @@ class MediaTools:
                     job.close()
         return destination
 
+    def extract_clip(self, source: Path, destination: Path, start_ms: int, end_ms: int, timeout: float) -> Path:
+        """発話試聴用に、音声字幕と同じ時刻基準の範囲だけを48kHzステレオWAVへ切り出す。
+
+        `extract_wav` は映像の先頭パケットを0秒とし、音声のずれを詰めるか空白で埋める
+        （ずれが20ms以下なら音声の先頭が0秒）。同じ原点を求め、入力側の -ss で目的の
+        位置へ直接シークして全編のデコードを避ける。
+        """
+        source = checked_local_path(source)
+        destination = checked_local_path(destination)
+        if end_ms <= start_ms or start_ms < 0:
+            raise ValueError("試聴範囲が不正です")
+        deadline = time.monotonic() + timeout
+        origin, file_start = self._clip_origin(source, timeout)
+        seek = max(0.0, origin + start_ms / 1000 - file_start)
+        command = [
+            str(self.ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-protocol_whitelist", "file,pipe", "-ss", f"{seek:.3f}", "-i", str(source),
+            "-map", "0:a:0", "-vn", "-t", f"{(end_ms - start_ms) / 1000:.3f}",
+            # 範囲の先頭が音声開始より前なら、0秒から無音で埋めて時刻を揃える
+            "-af", "aresample=async=1:first_pts=0:osr=48000", "-ac", "2",
+            "-c:a", "pcm_s16le", "-f", "wav", str(destination),
+        ]
+        job = Job()
+        with tempfile.TemporaryFile(dir=destination.parent) as err_fp:
+            proc = subprocess.Popen(
+                command, stdout=subprocess.DEVNULL, stderr=err_fp,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            try:
+                job.attach(proc)
+                while proc.poll() is None:
+                    if time.monotonic() >= deadline:
+                        job.close()
+                        proc.wait(timeout=5)
+                        raise subprocess.TimeoutExpired(proc.args, timeout)
+                    time.sleep(0.05)
+                if proc.returncode != 0:
+                    detail = _summarize_stderr(_stderr_tail(err_fp)) or f"ffmpeg が終了コード {proc.returncode} で失敗しました"
+                    raise RuntimeError(detail)
+            finally:
+                if job.handle:
+                    job.close()
+        return destination
+
+    def _clip_origin(self, source: Path, timeout: float) -> tuple[float, float]:
+        """音声字幕の0秒に当たる媒体時刻と、ファイルの開始時刻（-ss の基準）を秒で返す。"""
+        video_packet = self._packet_start(source, "v:0", timeout)
+        audio_packet = self._packet_start(source, "a:0", timeout)
+        video_declared, audio_declared = self._declared_starts(source, timeout)
+        video = video_packet if video_packet is not None else video_declared
+        audio = audio_packet if audio_packet is not None else audio_declared
+        payload = self._probe_json(source, ["-show_entries", "format=start_time"], timeout)
+        file_start = finite_seconds((payload.get("format") or {}).get("start_time"))
+        if file_start is None:
+            known = [value for value in (video, audio) if value is not None]
+            file_start = min(known) if known else 0.0
+        if audio is None:
+            return file_start, file_start
+        if video is None or abs(av_skew_ms(video, audio)) <= 20:
+            return audio, file_start
+        return video, file_start
+
     def _av_skew_ms(self, source: Path, timeout: float) -> int:
         """先頭パケットPTSから音声が映像よりどれだけ遅れるか（ミリ秒、音声先行は負）。"""
         video_packet = self._packet_start(source, "v:0", timeout)
@@ -342,6 +540,186 @@ def av_skew_ms(video_start: float | None, audio_start: float | None) -> int:
     if video_start is None or audio_start is None:
         return 0
     return int(round((audio_start - video_start) * 1000))
+
+
+_CHECKPOINT_INTERVAL_SECONDS = 1.0
+_CHECKPOINT_MAX_ITEMS = 20_000
+_PTS_DISCONT_THRESHOLD_SECONDS = 0.5
+_MIN_TIMELINE_SHIFT_MS = 1_000
+_MIN_HEAD_LEAD_MS = 1_000
+_MAX_HEAD_LEAD_MS = 120_000
+# 上限より長く見ることで、上限を超える一括書込を上限値として誤採用しない。
+_HEAD_LEAD_WINDOW_MS = 180_000
+_HEAD_LEAD_MIN_SAMPLES = 10
+_HEAD_LEAD_CONFIRM_MS = 5_000
+
+
+def _append_checkpoint(checkpoints: list[tuple[int, int]], byte_offset: int, wall_ms: int) -> None:
+    if byte_offset <= 0:
+        return
+    if checkpoints and checkpoints[-1][0] == byte_offset:
+        return
+    checkpoints.append((byte_offset, wall_ms))
+    if len(checkpoints) > _CHECKPOINT_MAX_ITEMS:
+        # 先頭と末尾を保ちながら偶数点を間引いてメモリ上限を維持する。
+        last = checkpoints[-1]
+        checkpoints[:] = checkpoints[::2]
+        if checkpoints[-1] != last:
+            checkpoints.append(last)
+
+
+def _wall_ms_at_pos(checkpoints: list[tuple[int, int]], byte_pos: int) -> int | None:
+    """指定バイト位置がディスクへ書き込まれた観測壁時計（ミリ秒）を返す。"""
+    if not checkpoints or byte_pos < 0:
+        return None
+    lo, hi = 0, len(checkpoints) - 1
+    if byte_pos <= checkpoints[0][0]:
+        return checkpoints[0][1]
+    if byte_pos > checkpoints[hi][0]:
+        return checkpoints[hi][1]
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if checkpoints[mid][0] < byte_pos:
+            lo = mid + 1
+        else:
+            hi = mid
+    return checkpoints[lo][1]
+
+
+def _trim_raw_packets(
+    raw_packets: list[tuple[float, int | None]], trim_seconds: float,
+) -> list[tuple[float, int | None]]:
+    """プリロール除去後の確定媒体0秒に対応するrawパケット以降を返す。"""
+    if trim_seconds <= 0.0 or not raw_packets:
+        return raw_packets
+    cutoff = raw_packets[0][0] + trim_seconds - 0.05
+    start_idx = next((idx for idx, (pts, _) in enumerate(raw_packets) if pts >= cutoff), len(raw_packets))
+    return raw_packets[start_idx:]
+
+
+def _head_lead_from_packets(
+    raw_packets: list[tuple[float, int | None]],
+    checkpoints: list[tuple[int, int]] | None,
+    first_wall_ms: int,
+) -> int:
+    """録画先頭でまとめて書き込まれた媒体の長さ（ミリ秒）を実測する。
+
+    各パケットについて「書込を確認した壁時計 − 媒体時刻」を求め、その最小値を媒体0秒の壁時計とする。
+    実時間配信はlive edgeより先を書けないため、停滞後の追いつきではこの最小値は小さくならない。
+    チェックポイントは書込確認の上限時刻なので、誤差は補正不足側に寄る。
+    実測できない・閾値外のときは0（最初の書込時刻を基準のまま使う）。
+    """
+    if not checkpoints or len(raw_packets) < _HEAD_LEAD_MIN_SAMPLES:
+        return 0
+    origin = raw_packets[0][0]
+    previous = origin
+    best: int | None = None
+    best_media = 0
+    last_media = 0
+    samples = 0
+    for pts, pos in raw_packets:
+        if abs(pts - previous) >= _PTS_DISCONT_THRESHOLD_SECONDS:
+            break
+        previous = pts
+        media_ms = round((pts - origin) * 1000)
+        if media_ms > _HEAD_LEAD_WINDOW_MS:
+            break
+        if pos is None:
+            continue
+        wall_ms = _wall_ms_at_pos(checkpoints, pos)
+        if wall_ms is None:
+            continue
+        anchor = wall_ms - media_ms
+        if best is None or anchor < best:
+            best, best_media = anchor, media_ms
+        last_media = media_ms
+        samples += 1
+    # 一括書込の後に実時間の書込が続いた裏付けが無ければ（録画が一括書込の途中で終わった等）採用しない。
+    if best is None or samples < _HEAD_LEAD_MIN_SAMPLES or last_media - best_media < _HEAD_LEAD_CONFIRM_MS:
+        return 0
+    lead = int(first_wall_ms) - best
+    if lead < _MIN_HEAD_LEAD_MS or lead > _MAX_HEAD_LEAD_MS:
+        return 0
+    return lead
+
+
+def _detect_shifts_from_packets(
+    raw_packets: list[tuple[float, int | None]],
+    mp4_packets: list[tuple[float, int | None]],
+    *,
+    duration_ms: int,
+    trim_seconds: float = 0.0,
+    checkpoints: list[tuple[int, int]] | None = None,
+    write_delta_ms: int | None = None,
+) -> list[TimelineShift]:
+    """rawと確定MP4のパケット時刻列から、MP4側で実際に詰まったPTS不連続点だけを抽出する。"""
+    if len(raw_packets) < 2 or len(mp4_packets) < 2 or duration_ms <= 0:
+        return []
+    raw_trimmed = _trim_raw_packets(raw_packets, trim_seconds)
+    if len(raw_trimmed) < 2:
+        return []
+
+    mp4_origin = mp4_packets[0][0]
+    mp4_len = len(mp4_packets)
+    idx_offset = mp4_len - len(raw_trimmed)
+    raw_shifts: list[TimelineShift] = []
+    reset_total_ms = 0
+
+    for i in range(1, len(raw_trimmed)):
+        prev_raw, prev_pos = raw_trimmed[i - 1]
+        curr_raw, curr_pos = raw_trimmed[i]
+        raw_delta = curr_raw - prev_raw
+        if -_PTS_DISCONT_THRESHOLD_SECONDS < raw_delta < _PTS_DISCONT_THRESHOLD_SECONDS:
+            continue
+        # -c copy では末尾基準のインデックス対応が最も安定する（プリロール境界差を吸収）。
+        j = max(1, min(mp4_len - 1, i + idx_offset))
+        mp4_delta = mp4_packets[j][0] - mp4_packets[j - 1][0]
+        media_ms = round((mp4_packets[j][0] - mp4_origin) * 1000)
+        if media_ms <= 0 or media_ms >= duration_ms:
+            continue
+
+        if raw_delta >= _PTS_DISCONT_THRESHOLD_SECONDS:
+            # 正のPTSジャンプがMP4側で保持されているなら mp4_delta ≒ raw_delta となり誤補正しない。
+            # 近傍±2パケットに同等のジャンプが残っていないかも確認し、境界ズレによる誤検知を防ぐ。
+            window_max = max(
+                mp4_packets[k][0] - mp4_packets[k - 1][0]
+                for k in range(max(1, j - 2), min(mp4_len, j + 3))
+            )
+            effective_mp4_delta = window_max if window_max >= _PTS_DISCONT_THRESHOLD_SECONDS else mp4_delta
+            compressed_ms = round((raw_delta - effective_mp4_delta) * 1000)
+            if compressed_ms >= _MIN_TIMELINE_SHIFT_MS:
+                raw_shifts.append(TimelineShift(media_ms=media_ms, wall_gap_ms=compressed_ms, kind="pts_compressed"))
+        else:
+            # PTSリセット／逆行がMP4で連続化された場合のみ、録画中壁時計チェックポイント＋全体書込差で裏付ける。
+            if (
+                abs(mp4_delta) >= _PTS_DISCONT_THRESHOLD_SECONDS
+                or not checkpoints
+                or prev_pos is None
+                or curr_pos is None
+                or write_delta_ms is None
+                or write_delta_ms < _MIN_TIMELINE_SHIFT_MS
+            ):
+                continue
+            wall_before = _wall_ms_at_pos(checkpoints, prev_pos)
+            wall_after = _wall_ms_at_pos(checkpoints, curr_pos)
+            if wall_before is None or wall_after is None:
+                continue
+            gap_ms = (wall_after - wall_before) - round(max(0.0, mp4_delta) * 1000)
+            if gap_ms >= _MIN_TIMELINE_SHIFT_MS and reset_total_ms + gap_ms <= write_delta_ms + 2_000:
+                raw_shifts.append(TimelineShift(media_ms=media_ms, wall_gap_ms=gap_ms, kind="pts_reset_wall"))
+                reset_total_ms += gap_ms
+
+    if not raw_shifts:
+        return []
+    raw_shifts.sort(key=lambda item: (item.media_ms, item.wall_gap_ms, item.kind))
+    merged: list[TimelineShift] = []
+    for item in raw_shifts:
+        if merged and abs(item.media_ms - merged[-1].media_ms) <= 100 and item.kind == merged[-1].kind:
+            prev = merged[-1]
+            merged[-1] = TimelineShift(media_ms=prev.media_ms, wall_gap_ms=prev.wall_gap_ms + item.wall_gap_ms, kind=prev.kind)
+        else:
+            merged.append(item)
+    return merged
 
 
 def child_environment() -> dict[str, str]:
@@ -447,6 +825,8 @@ def capture_stream(
             last_write = None
             previous_size = 0
             last_progress = time.monotonic()
+            last_checkpoint_mono: float | None = None
+            checkpoints: list[tuple[int, int]] = []
             return_code = None
             timed_out = None
             try:
@@ -460,6 +840,15 @@ def capture_stream(
                     size = os.fstat(output.fileno()).st_size
                     if size > previous_size:
                         written_at = time.time()
+                        written_ms = int(round(written_at * 1000))
+                        # 停滞明けの書込では、停滞直前の書込位置・時刻もチェックポイントへ残す。
+                        if last_write is not None and now - last_progress >= _CHECKPOINT_INTERVAL_SECONDS:
+                            _append_checkpoint(checkpoints, previous_size, int(round(last_write * 1000)))
+                            _append_checkpoint(checkpoints, size, written_ms)
+                            last_checkpoint_mono = now
+                        elif last_checkpoint_mono is None or now - last_checkpoint_mono >= _CHECKPOINT_INTERVAL_SECONDS:
+                            _append_checkpoint(checkpoints, size, written_ms)
+                            last_checkpoint_mono = now
                         first = first or written_at
                         last_write = written_at
                         previous_size, last_progress = size, now
@@ -476,9 +865,13 @@ def capture_stream(
                                 first = first or written_at
                                 last_write = written_at
                                 previous_size = size
+                        if last_write is not None and previous_size > 0:
+                            _append_checkpoint(checkpoints, previous_size, int(round(last_write * 1000)))
                         return first, last_write
                     if now - last_progress >= (startup if first is None else stall):
                         timed_out = "startup_timeout" if first is None else "stall_timeout"
+                        if last_write is not None and previous_size > 0:
+                            _append_checkpoint(checkpoints, previous_size, int(round(last_write * 1000)))
                         return first, last_write
                     stop.wait(min(0.10, max(0, end - now)))
             finally:
@@ -497,6 +890,7 @@ def capture_stream(
                         "bytes_written": previous_size,
                         "timed_out": timed_out,
                         "stderr": stderr_summary,
+                        "write_checkpoints": checkpoints,
                     })
                 if is_external and (return_code not in (None, 0) or previous_size == 0 or timed_out):
                     logger.warning(
@@ -540,22 +934,30 @@ def segment_label(segment_no: int) -> str:
     return f"seg{segment_no:03d}"
 
 
-def media_filename(
-    platform: str, account: str, stamp: str, title: str, *, segment_no: int = 1, folder: Path | None = None,
-) -> str:
+UNTITLED = "無題"
+
+
+def safe_title_component(title: str | None, prefix: str, *, segment_no: int = 1, folder: Path | None = None) -> str:
+    """ファイル名のタイトル部分。禁止文字を置き換え、パス長に収まるよう切り詰める。空なら「無題」。"""
     normalized = unicodedata.normalize("NFC", title or "")
     safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", normalized).strip(" .")
-    prefix = f"{account}_{stamp}_{platform}_"
     tail = f"_{segment_label(segment_no)}"
     limit = 70
     if folder is not None:
-        # 最長の字幕名（_comment.srt）と衝突回避の接尾辞が MAX_PATH の手前に収まる長さ。
-        room = 240 - len(str(folder)) - 1 - len(prefix) - len(tail) - len("_comment.srt")
+        # 最長の字幕名（_extended.ass）と衝突回避の接尾辞が MAX_PATH の手前に収まる長さ。
+        room = 240 - len(str(folder)) - 1 - len(prefix) - len(tail) - len("_extended.ass")
         if room < 8:
             raise ValueError("保存先のパスが長すぎてファイル名を作れません")
         limit = min(70, room)
-    safe = safe[:limit].rstrip(" .") or "無題"
-    return f"{prefix}{safe}{tail}.mp4"
+    return safe[:limit].rstrip(" .") or UNTITLED
+
+
+def media_filename(
+    platform: str, account: str, stamp: str, title: str, *, segment_no: int = 1, folder: Path | None = None,
+) -> str:
+    prefix = f"{account}_{stamp}_{platform}_"
+    safe = safe_title_component(title, prefix, segment_no=segment_no, folder=folder)
+    return f"{prefix}{safe}_{segment_label(segment_no)}.mp4"
 
 
 def publish_media(candidate: Path, final: Path, identity: tuple[int, int]) -> None:

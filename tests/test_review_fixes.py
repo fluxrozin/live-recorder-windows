@@ -259,7 +259,7 @@ def test_r05_r06_r07_r08_r09_web_contracts_retention_restore_and_tz_dates(tmp_pa
 
         # R-08: インライン style は、目安位置とアバター色の2種類だけ。
         allowed_style = re.compile(r"^--mark: \d{1,3}%$|^background: #[0-9a-fA-F]{6}; color: #fff;$")
-        for path in ("/", "/streamers", "/recordings", "/subtitles", "/subtitles/search", "/system", "/logs", "/settings"):
+        for path in ("/", "/streamers", "/recordings", "/search", "/system", "/system/logs", "/settings"):
             res = client.get(path)
             assert res.status_code == 200, path
             styles = re.findall(r'\sstyle="([^"]*)"', res.text)
@@ -547,6 +547,9 @@ def test_rv2_02_tiktok_quality_and_comment_client_contract(tmp_path):
     import asyncio
     from types import SimpleNamespace
 
+    from TikTokLive.client.errors import SignAPIError
+
+    from live_recorder_windows import health
     from live_recorder_windows.capture import Broadcast
     from live_recorder_windows.configuration import read_toml
     from live_recorder_windows.tiktok import TIKTOK_QUALITY, collect_tiktok_comments
@@ -600,13 +603,32 @@ def test_rv2_02_tiktok_quality_and_comment_client_contract(tmp_path):
 
     broadcast = Broadcast("tiktok", "streamer01", "stream-999", "live", room_id="room-1")
     budget = Budget(tmp_path / "tt_b.sqlite3", lock_path=tmp_path / "tt_b.lock")
+    engine = open_database(tmp_path / "signing-health.sqlite3", 5000)
+
+    class FailedSignClient(FakeClient):
+        async def start(self, **kwargs):
+            stop_ev.set()
+            raise SignAPIError(SignAPIError.ErrorReason.CONNECT_ERROR, "synthetic remote response")
+
+    collect_tiktok_comments(
+        broadcast, saved_comments.extend, time.monotonic() + 30, stop_ev,
+        budget=budget, expires=time.time() + 60, api_key="euler-secret-key", settings=settings,
+        expected_room_id="room-1", client_factory=FailedSignClient, engine=engine,
+    )
+    signing = next(row for row in health.snapshot(engine) if row["kind"] == "signing")
+    assert signing["streak"] == 1 and signing["last_reason"] == "signing_connect_error"
+    stop_ev.clear()
+
     stats = collect_tiktok_comments(
         broadcast, lambda batch: saved_comments.extend(batch),
         time.monotonic() + 30.0, stop_ev,
         budget=budget, expires=time.time() + 60.0,
         api_key="euler-secret-key", settings=settings,
-        expected_room_id="room-1", client_factory=FakeClient,
+        expected_room_id="room-1", client_factory=FakeClient, engine=engine,
     )
+    signing = next(row for row in health.snapshot(engine) if row["kind"] == "signing")
+    assert signing["streak"] == 0 and signing["last_success_at"]
+    engine.dispose()
     assert stats["state"] == "complete"
     assert captured_kwargs["unique_id"] == "streamer01"
     assert captured_kwargs["web_kwargs"]["signer_kwargs"]["sign_api_key"] == "euler-secret-key"
@@ -726,7 +748,7 @@ def test_tiktok_instant_comment_collection_uses_session_broadcast(tmp_path):
 
 
 def test_history_badges_separate_saved_video_from_confirmed_gaps():
-    """確定欠損は「欠損あり」だけにし、無効・未確定ファイルだけを「一部のみ保存」にする。"""
+    """確定欠損は「欠損」だけにし、無効・未確定ファイルだけを「一部のみ」にする（再設計Bの rec_result）。"""
     from types import SimpleNamespace
 
     from jinja2 import Environment, FileSystemLoader, select_autoescape
@@ -737,7 +759,7 @@ def test_history_badges_separate_saved_video_from_confirmed_gaps():
     )
     env.filters["num"] = lambda value: "" if value is None else str(value)
     env.filters["cmt"] = lambda value: str(value)
-    badges = env.get_template("_ui.html").module.history_badges
+    badges = env.get_template("_ui.html").module.rec_result
 
     def render(**fields):
         base = {
@@ -748,14 +770,31 @@ def test_history_badges_separate_saved_video_from_confirmed_gaps():
         return badges(SimpleNamespace(**base))
 
     saved_with_gap = render(gap_count=1, comments=2)
-    assert "録画あり" in saved_with_gap and "欠損あり" in saved_with_gap
-    assert "一部のみ保存" not in saved_with_gap
+    assert "保存済み" in saved_with_gap and "欠損 1" in saved_with_gap
+    assert "一部のみ" not in saved_with_gap
     unverified = render(unverified_count=1)
-    assert "一部のみ保存" in unverified and "欠損あり" not in unverified
+    assert "一部のみ" in unverified and "欠損" not in unverified
     both = render(gap_count=1, unverified_count=1)
-    assert "一部のみ保存" in both and "欠損あり" in both
+    assert "一部のみ" in both and "欠損 1" in both
     tail = render(uncertain_gap_count=1)
-    assert "録画あり" in tail and "末尾などの区間未確認" in tail and "一部のみ保存" not in tail
+    # 未確認区間はピルにせず、主状態の説明と画面外の文言に添える（正常は点＋語、例外だけピル）。
+    assert "保存済み" in tail and "末尾など未確認の区間があります" in tail and "一部のみ" not in tail
+    assert tail.count('class="pill ') == 0
+    assert "中断" in render(ended_at=None)
+    assert "コメントのみ" in render(recording_state="invalid", comments=3)
+    assert "録画なし" in render(recording_state="invalid")
+
+    # 字幕4種のマトリクス：区間ごとの状態は最も悪い状態と完了数で集約する。
+    from live_recorder_windows.web import subtitle_matrix
+
+    def cells(**lists):
+        return {c["name"]: c for c in subtitle_matrix({"srt_list": "", "speech_list": "", "ass_list": "", "ext_list": "", **lists})}
+
+    done = cells(srt_list="valid", speech_list="completed", ass_list="completed")
+    assert [done[k]["cls"] for k in ("コメントSRT", "音声SRT", "統合ASS")] == ["ok", "ok", "ok"]
+    mixed = cells(speech_list="completed,completed,failed", ass_list="completed,completed")
+    assert mixed["音声SRT"]["cls"] == "fail" and mixed["音声SRT"]["text"].endswith("2/3")
+    assert mixed["統合ASS"]["cls"] == "ok" and mixed["統合ASS"]["text"] == "完了 2/2"
 
     for name in ("fname", "rec", "hms", "size", "srt", "sp", "ass", "dt"):
         env.filters[name] = lambda value, *args, **_kwargs: "" if value is None else str(value)
@@ -1289,7 +1328,8 @@ def test_rv2_07_rv2_08_rv2_09_monitor_recorder_naming_and_recovery(tmp_path):
         pipe = SubtitlePipeline(engine, settings, None, Events())
         recovered = pipe.recover_pending()
         assert recovered >= 1
-        assert ("comment", "seg_srt_pend") in list(pipe._queue.queue)
+        assert ("comment", "seg_srt_pend") in pipe._queued
+        assert any(item[2:] == ("comment", "seg_srt_pend") for item in pipe._queue.queue)
 
         # 3) MonitorScheduler backoff, platform_ended_at via Active.broadcast_id, and orphan_candidate -> ended_unconfirmed.
         probe_results = [ProbeResult("ERROR", reason="net"), ProbeResult("OFFLINE"), ProbeResult("OFFLINE")]

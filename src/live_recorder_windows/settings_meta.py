@@ -2,7 +2,17 @@
 
 from .configuration import CHOICES, RANGES
 
+# 2026-12-05 再設計B：モデルの取得は「音声字幕」の中に置く（独立したタブにしない）。
 CATEGORIES = ["録画・保存", "音声字幕", "表示", "認証情報", "詳細設定"]
+# 数値入力でも量ではなく識別子として読む項目（左揃えにする）。
+IDENTIFIER_KEYS = {"server.web_port"}
+# モデルの2段目。リポジトリ名ではなく、何に使うかを一般の言葉で示す。
+MODEL_NOTES = {
+    "large-v3": "精度を優先します。GPUでの処理に向いています",
+    "large-v3-turbo": "速さを優先します。精度はわずかに下がります",
+    "pyannote-seg-3": "話している区間と、話す人の切り替わりを見つけます",
+    "wespeaker-resnet34-lm": "声の特徴から、同じ人の発話をまとめます",
+}
 CHOICE_LABELS = {
     "windows": "Windows標準", "noto-sans-jp": "Noto Sans JP",
     "best": "最高画質（best）", "high": "高画質（high）", "medium": "中画質（medium）",
@@ -19,18 +29,18 @@ def display_token(value):
 
 # (完全キー, 表示名, 補足, カテゴリ番号, 種別, 単位, 反映, 稼働中に反映するか)
 FIELDS = [
-    ("recording.recording_quality", "録画品質", "Streamlinkへ渡す品質指定", 0, "select", "", "次の録画試行から", True),
-    ("paths.recording_root", "保存先", "確定した録画・字幕を置くフォルダ。フォルダを選択して指定します。", 0, "path", "", "新規セッションから", True),
-    ("storage.min_free_gib", "最低空き容量", "下回ると新規録画を抑止", 0, "number", "GiB", "次回の容量確認から", True),
-    ("storage.archive_retention_days", "アーカイブ保存期限", "確定終了からの日数（0は無期限）", 0, "int", "日", "次回の保守から", True),
-    ("storage.auto_delete_enabled", "自動削除", "保存期限を過ぎた、または最低空き容量を下回ったアーカイブの一括自動削除", 0, "bool", "", "次回の保守から", True),
-    ("subtitles.speech.speech_model", "音声認識モデル", "文字起こしに使うモデル", 1, "select", "", "次回の試行から", True),
-    ("subtitles.speech.speech_language", "認識言語", "Whisperの言語コード", 1, "text", "", "次回の試行から", True),
-    ("subtitles.speech.speech_device", "実行デバイス", "暗黙のフォールバックはありません", 1, "select", "", "次回の試行から", True),
-    ("web.display_timezone", "表示タイムゾーン", "IANAタイムゾーン名", 2, "text", "", "保存後", True),
-    ("web.display_font", "表示フォント", "Windows標準またはNoto Sans JP", 2, "select", "", "保存後", True),
-    ("logging.log_level", "ログレベル", "記録するログの最小レベル", 4, "select", "", "保存直後", True),
-    ("server.web_port", "固定Webポート", "1024〜65535。変更は再起動後に反映", 4, "int", "", "再起動後", False),
+    ("recording.recording_quality", "録画品質", "", 0, "select", "", "次の録画試行から", True),
+    ("paths.recording_root", "保存先", "確定した録画と字幕を置くフォルダ", 0, "path", "", "新規セッションから", True),
+    ("storage.min_free_gib", "最低空き容量", "下回ると新しい録画を始めません", 0, "number", "GiB", "次回の容量確認から", True),
+    ("storage.archive_retention_days", "アーカイブ保存期限", "録画の終了からの日数。0は無期限", 0, "int", "日", "次回の保守から", True),
+    ("storage.auto_delete_enabled", "自動削除", "保存期限を過ぎた録画、または空き容量が最低を下回ったときの古い録画を、動画・全字幕・コメント・履歴ごと一括で削除します", 0, "bool", "", "次回の保守から", True),
+    ("subtitles.speech.speech_model", "音声認識モデル", "取得は下の「モデル」で行います", 1, "select", "", "次回の試行から", True),
+    ("subtitles.speech.speech_language", "認識言語", "言語コード（例：ja）", 1, "text", "", "次回の試行から", True),
+    ("subtitles.speech.speech_device", "実行デバイス", "使えないときは別のデバイスに切り替えず、失敗として示します", 1, "select", "", "次回の試行から", True),
+    ("web.display_timezone", "表示タイムゾーン", "IANAのタイムゾーン名（例：Asia/Tokyo）", 2, "text", "", "保存後", True),
+    ("web.display_font", "表示フォント", "", 2, "select", "", "保存後", True),
+    ("logging.log_level", "ログレベル", "これより低いレベルのログは記録しません", 4, "select", "", "保存直後", True),
+    ("server.web_port", "固定Webポート", "1024〜65535", 4, "int", "", "再起動後", False),
 ]
 KEYS = {field[0]: field for field in FIELDS}
 CHOICE_KEYS = {key: sorted(CHOICES[key]) for key in CHOICES if key in KEYS}

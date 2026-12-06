@@ -231,3 +231,48 @@ def test_migrator_runs_every_pending_session_and_reports_skips(env):
     assert result["target_count"] == 2 and result["migrated"] == 1 and result["skipped"] == 1
     assert result["skipped_items"][0]["session_id"] == "b" * 32
     assert runner.pending() == 1
+
+
+def _wait(runner):
+    for _ in range(200):
+        if not runner.running:
+            break
+        threading.Event().wait(0.05)
+    return runner.latest()
+
+
+def test_stuck_rollback_stops_run_and_keeps_journal_for_recovery(env, monkeypatch):
+    """1件目を戻せなかったら控えを残して実行を止め、2件目の計画で上書きしない（R-1）。"""
+    engine, old_root, new_root, control = env
+    monkeypatch.setattr(migration, "_same_volume", lambda *_: False)
+    _session(engine, old_root, SID)
+    _session(engine, old_root, "b" * 32)
+
+    def broken(*_args):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(migration, "_commit", broken)
+    monkeypatch.setattr(migration, "_rollback", lambda plan: ["aaaa_seg001.mp4"])
+    runner = StorageMigrator(engine, control, {"storage": {"min_free_gib": 0}}, _Recorder(), _Events(), lambda: new_root)
+    runner.start()
+    result = _wait(runner)
+
+    assert result["state"] == "failed" and "戻せなかった" in result["reason"]
+    assert result["migrated"] == 0 and result["skipped"] == 0
+    journal = migration._read_journal(control)
+    assert journal is not None and journal["phase"] == "copying"
+    first = journal["session_id"]
+    other = ({SID, "b" * 32} - {first}).pop()
+    assert not (new_root / "demo" / "2026-11-09" / f"{other[:4]}_seg001.mp4").exists()
+
+    # 次の実行も控えを上書きせずに止まる
+    runner.start()
+    result = _wait(runner)
+    assert result["state"] == "failed" and "後始末" in result["reason"]
+    assert migration._read_journal(control)["session_id"] == first
+
+    monkeypatch.undo()
+    assert recover_migration(engine, control) == "rolled_back"
+    assert not (control / MIGRATION_JOURNAL).exists()
+    assert (old_root / "demo" / "2026-11-09" / f"{first[:4]}_seg001.mp4").is_file()
+    assert not (new_root / "demo" / "2026-11-09" / f"{first[:4]}_seg001.mp4").exists()

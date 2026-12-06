@@ -1,0 +1,995 @@
+"""拡張ASS 案A（非PyTorch・ONNX Runtime + faster-whisper）の純粋音声・話者推定アルゴリズム。"""
+
+from __future__ import annotations
+
+import difflib
+import math
+import wave
+from pathlib import Path
+
+import numpy as np
+
+from .speech_quality import _HALLUCINATIONS, _char_loop, _clause_repeats, _has_lexical, _normalize
+
+SAMPLE_RATE = 16_000
+PYANNOTE_WINDOW_SAMPLES = 160_000  # 10.0秒
+PYANNOTE_STEP_SAMPLES = 80_000     # 5.0秒（50%オーバーラップ）
+
+# 段階1で確定した内部定数（DESIGN: docs/extended-ass-design.md#extended-ass-poc-decisions）
+CLUSTER_MIN_CUE_MS = 1_500
+CLUSTER_MAX_CUE_MS = 20_000
+CLUSTER_SIM_THRESHOLD = 0.55
+CLUSTER_SIM_FALLBACK = 0.50
+# 凝集クラスタリングは O(n^3) のため、対象cueを時刻順の等間隔間引きで上限内に収める（重心構築のみに使用）
+CLUSTER_MAX_CUES = 2_000
+SAMPLE_BLEND_THRESHOLD = 0.65
+# 参照との類似度が [TARGET_SIM_THRESHOLD, SAMPLE_BLEND_THRESHOLD) の自動クラスタは、対象とも他話者とも
+# 断定できないため話者IDを付けない判定ガードとして保持する（単独配信フォールバックでの誤帰属防止）
+GUARD_ID_PREFIX = "G"
+TARGET_SIM_THRESHOLD = 0.50
+OTHER_SIM_THRESHOLD = 0.50
+CONTRAST_MARGIN_THRESHOLD = 0.10
+SOLO_SIM_THRESHOLD = 0.52
+# 段階D（2026-12-04）：短い発話は埋め込みが不安定で、同一話者でも参照との類似度の分布が下がる
+# （単独配信の対象話者判定の中央値 8秒以上0.70→1.5秒未満0.57）。対象話者の類似度しきい値だけを
+# 1.5秒で0、0.5秒以下で最大0.07まで線形に下げる。対比マージン・他話者帰属・混在cue分割は緩めない
+SHORT_SPEAKER_MS = 1_500
+SHORT_SPEAKER_FLOOR_MS = 500
+SHORT_SPEAKER_MAX_RELAX = 0.07
+SOLO_SWITCH_MAX_SIM = 0.30
+SWITCH_MIN_CUE_MS = 4_000
+SWITCH_MIN_HALF_SPEECH_MS = 1_500
+SWITCH_SPEECH_THRESHOLD = 0.50
+SAMPLE_MIN_SPEECH_MS = 500
+# 段階E（2026-12-04）：品質異常のサンプルは参照から外し、残りのサンプルで参照を作り直して再検査する。
+# 残りが SAMPLE_MIN_KEPT 件未満、または除外数以下（過半を保てない）なら従来どおり対象候補の付与を控える
+SAMPLE_MIN_KEPT = 2
+REASR_MIN_DURATION_MS = 600
+REASR_PAD_MS = 200
+REASR_MAX_GAIN = 4.0
+REASR_TARGET_RMS = 0.08
+REASR_MAX_NO_SPEECH_PROB = 0.35
+REASR_MIN_AVG_LOGPROB = -0.65
+REASR_MAX_COMPRESSION_RATIO = 1.2
+
+# 段階C（2026-12-04）：アルゴリズム世代。閾値・特徴量の作り方を変えたら更新し、拡張ASSヘッダーへ出力する
+PIPELINE_VERSION = "planA-e2"
+
+# 部分補完（comp）：標準cue境界へ隣接する同一話者の補完発話を1つの発話へ反映する
+COMP_MAX_GAP_MS = 400
+COMP_MAX_PER_CUE = 2
+# 重複発話（ovl）：重なり確率の高い標準cue内で、別話者の同時発話だけを局所再ASRで拾う
+OVL_MIN_MS = 1_000
+OVL_MIN_RATIO = 0.35
+OVL_MAX_CANDIDATES = 100
+# 有効発話長は pyannote 発話確率 >= 0.50 のフレーム合計（参照サンプルの極短判定に使う）。
+# 埋め込みは区間全体の音声で作る：発話部分だけの埋め込みは2人配信の実録画で相手話者クラスタ（17件）を
+# 消して他話者帰属を0件にしたため採用しない（段階C診断、docs/extended-ass-design.md）
+EFFECTIVE_SPEECH_THRESHOLD = 0.50
+# 混在cueの単語時刻分割：各部分の最短長、標準本文と再認識本文の一致率下限、cueあたりの境界候補上限
+SPLIT_MIN_PART_MS = 1_000
+SPLIT_MIN_TEXT_RATIO = 0.80
+SPLIT_MAX_BOUNDARIES = 12
+SPLIT_MAX_CUES = 200
+# 未採用候補のうち NOTE 注釈に残す理由。Whisperが発話と認めない候補（no_speech・本文なし）はBGM・物音が大半で
+# LLMには雑音になるため残さず、発話として聞き取ったが品質基準を満たさなかった候補だけを残す
+NOTE_REJECTION_REASONS = frozenset({"low_logprob", "repetitive"})
+
+_REASR_STOCK_PHRASES = _HALLUCINATIONS | frozenset({
+    "お疲れ様でした",
+    "おつかれさまでした",
+    "ありがとうございました",
+    "ありがとうございます",
+    "おやすみなさい",
+    "おやすみです",
+    "wwww",
+    "www",
+    "笑",
+})
+
+
+def read_wav_slice_float32(wav_path: Path, start_ms: int, end_ms: int) -> np.ndarray:
+    """16kHz 16bit モノラル中間WAVから整数サンプル番号で正確にスライスする。"""
+    with wave.open(str(wav_path), "rb") as reader:
+        sr = reader.getframerate()
+        ch = reader.getnchannels()
+        sw = reader.getsampwidth()
+        if sr != SAMPLE_RATE or ch != 1 or sw != 2:
+            raise ValueError(f"16kHz 16bit モノラルWAVではありません: sr={sr} ch={ch} sw={sw}")
+        total_frames = reader.getnframes()
+        start_frame = max(0, min(total_frames, (int(start_ms) * sr) // 1000))
+        end_frame = max(start_frame, min(total_frames, (int(end_ms) * sr) // 1000))
+        reader.setpos(start_frame)
+        raw = reader.readframes(end_frame - start_frame)
+    if not raw:
+        return np.zeros(0, dtype=np.float32)
+    return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+def wav_duration_ms(wav_path: Path) -> int:
+    with wave.open(str(wav_path), "rb") as reader:
+        return round(reader.getnframes() * 1000 / reader.getframerate())
+
+
+def _hz_to_mel_kaldi(hz: np.ndarray | float) -> np.ndarray | float:
+    return 1127.0 * np.log(1.0 + np.asarray(hz, dtype=np.float64) / 700.0)
+
+
+def _mel_filterbank_kaldi(num_bins: int = 80, n_fft: int = 512, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
+    fft_bin_width = sample_rate / n_fft
+    mel_low = float(_hz_to_mel_kaldi(20.0))
+    mel_high = float(_hz_to_mel_kaldi(sample_rate / 2.0))
+    mel_delta = (mel_high - mel_low) / (num_bins + 1)
+    freqs = np.arange(n_fft // 2 + 1, dtype=np.float64) * fft_bin_width
+    mels = _hz_to_mel_kaldi(freqs)
+    fb = np.zeros((n_fft // 2 + 1, num_bins), dtype=np.float32)
+    for b in range(num_bins):
+        left = mel_low + b * mel_delta
+        center = mel_low + (b + 1) * mel_delta
+        right = mel_low + (b + 2) * mel_delta
+        fb[:, b] = np.maximum(0.0, np.minimum((mels - left) / (center - left), (right - mels) / (right - center))).astype(np.float32)
+    return fb
+
+
+_FBANK_MATRIX = _mel_filterbank_kaldi()
+
+
+def compute_kaldi_fbank(waveform: np.ndarray, *, preemphasis: float = 0.97, cmvn: bool = True) -> np.ndarray:
+    """WeSpeaker ResNet34-LM 用の Kaldi 互換80次元ログメルFbank (T, 80) を純NumPyで算出する。"""
+    x = np.asarray(waveform, dtype=np.float32).reshape(-1)
+    frame_len, frame_shift = 400, 160
+    if x.size < frame_len:
+        x = np.pad(x, (0, frame_len - x.size))
+    x = x * 32768.0
+    num_frames = 1 + (x.size - frame_len) // frame_shift
+    strides = (x.strides[0] * frame_shift, x.strides[0])
+    frames = np.lib.stride_tricks.as_strided(x, shape=(num_frames, frame_len), strides=strides).copy()
+    frames -= frames.mean(axis=1, keepdims=True)
+    if preemphasis > 0.0:
+        shifted = np.empty_like(frames)
+        shifted[:, 0] = frames[:, 0]
+        shifted[:, 1:] = frames[:, :-1]
+        frames = frames - preemphasis * shifted
+    n = np.arange(frame_len, dtype=np.float32)
+    povey = np.power(0.5 - 0.5 * np.cos(2.0 * math.pi * n / (frame_len - 1)), 0.85)
+    frames *= povey[None, :]
+    spec = np.fft.rfft(frames, n=512, axis=1)
+    power = (spec.real ** 2 + spec.imag ** 2).astype(np.float32)
+    feats = np.log(np.maximum(power @ _FBANK_MATRIX, np.finfo(np.float32).eps)).astype(np.float32)
+    if cmvn and feats.shape[0] > 0:
+        feats -= feats.mean(axis=0, keepdims=True)
+    return feats
+
+
+def powerset_to_speech_and_overlap(logits_7: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """pyannote-segmentation-3.0 の7クラスロジットから (speech_prob, overlap_prob) を算出する。"""
+    shifted = logits_7 - np.max(logits_7, axis=-1, keepdims=True)
+    exp = np.exp(shifted)
+    probs = exp / np.sum(exp, axis=-1, keepdims=True)
+    speech_prob = 1.0 - probs[:, 0]
+    overlap_prob = probs[:, 4] + probs[:, 5] + probs[:, 6]
+    return speech_prob.astype(np.float32), overlap_prob.astype(np.float32)
+
+
+def l2_normalize(vector: np.ndarray) -> np.ndarray:
+    v = np.asarray(vector, dtype=np.float32).reshape(-1)
+    norm = float(np.linalg.norm(v))
+    return v / norm if norm > 1e-12 else v
+
+
+def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
+    va = np.asarray(a, dtype=np.float32).reshape(-1)
+    vb = np.asarray(b, dtype=np.float32).reshape(-1)
+    denom = float(np.linalg.norm(va) * np.linalg.norm(vb))
+    return float(np.dot(va, vb) / denom) if denom > 1e-12 else 0.0
+
+
+def compute_rms_dbfs(waveform: np.ndarray) -> float:
+    x = np.asarray(waveform, dtype=np.float32).reshape(-1)
+    if x.size == 0:
+        return -120.0
+    rms = float(np.sqrt(np.mean(x * x)))
+    return 20.0 * math.log10(rms) if rms > 1e-9 else -120.0
+
+
+def normalize_for_reasr(waveform: np.ndarray, *, max_gain: float = REASR_MAX_GAIN) -> tuple[np.ndarray, float]:
+    """局所再ASR用にゲイン上限（4.0x）付きで音量を正規化する。"""
+    x = np.asarray(waveform, dtype=np.float32).reshape(-1)
+    if x.size == 0:
+        return x, 1.0
+    rms = float(np.sqrt(np.mean(x * x)))
+    if rms <= 1e-6:
+        return x, 1.0
+    gain = min(float(max_gain), max(0.5, REASR_TARGET_RMS / rms))
+    scaled = np.clip(x * gain, -0.98, 0.98).astype(np.float32)
+    return scaled, round(gain, 2)
+
+
+def is_repetition_loop_text(text: str, duration_ms: int) -> bool:
+    """標準SRTに含まれる長尺反復ループ等を speech_quality の規則で検知する。"""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    if _clause_repeats(cleaned) or _char_loop(cleaned):
+        return True
+    if int(duration_ms) >= 25_000 and len(cleaned) >= 20:
+        norm = _normalize(cleaned)
+        if len(norm) >= 12 and len(set(norm)) <= 4:
+            return True
+    return False
+
+
+def speech_balanced_halves(
+    start_ms: int,
+    end_ms: int,
+    speech_prob: np.ndarray,
+    frame_ms: float,
+) -> tuple[tuple[int, int], tuple[int, int]] | None:
+    """>=4s cueの話者切替検査用に、発話量が等しい前半／後半区間を返す。
+
+    cue時間の単純2分割では末尾の無音・BGMが片側へ偏り、同一話者でも埋め込みが乖離する。
+    pyannote発話確率で前後の非発話を除き、発話フレーム数が半々になる位置で分割する。
+    各半分の発話が SWITCH_MIN_HALF_SPEECH_MS 未満なら埋め込みが不安定なため検査しない。
+    """
+    if end_ms - start_ms < SWITCH_MIN_CUE_MS:
+        return None
+    n_frames = int(speech_prob.shape[0])
+    if n_frames == 0 or frame_ms <= 0:
+        mid = (start_ms + end_ms) // 2
+        return (start_ms, mid), (mid, end_ms)
+    sf = max(0, min(n_frames, int(math.floor(start_ms / frame_ms))))
+    ef = max(sf, min(n_frames, int(math.ceil(end_ms / frame_ms))))
+    active = np.flatnonzero(speech_prob[sf:ef] >= SWITCH_SPEECH_THRESHOLD)
+    if active.size * frame_ms < 2 * SWITCH_MIN_HALF_SPEECH_MS:
+        return None
+    first_f = sf + int(active[0])
+    last_f = sf + int(active[-1]) + 1
+    split_f = sf + int(active[active.size // 2])
+    s_ms = max(start_ms, round(first_f * frame_ms))
+    e_ms = min(end_ms, round(last_f * frame_ms))
+    mid_ms = max(s_ms, min(e_ms, round(split_f * frame_ms)))
+    if mid_ms <= s_ms or e_ms <= mid_ms:
+        return None
+    return (s_ms, mid_ms), (mid_ms, e_ms)
+
+
+def effective_speech_ms(
+    start_ms: int,
+    end_ms: int,
+    speech_prob: np.ndarray,
+    frame_ms: float,
+) -> int:
+    """区間内の有効発話長（pyannote 発話確率 >= 0.50 のフレーム合計、区間内に丸める）。
+
+    発話確率が無い場合は区間長を返す。
+    """
+    start_ms, end_ms = int(start_ms), int(end_ms)
+    if end_ms <= start_ms:
+        return 0
+    n_frames = int(speech_prob.shape[0])
+    if n_frames == 0 or frame_ms <= 0:
+        return end_ms - start_ms
+    sf = max(0, min(n_frames, int(math.floor(start_ms / frame_ms))))
+    ef = max(sf, min(n_frames, int(math.ceil(end_ms / frame_ms))))
+    total = 0
+    for f in np.flatnonzero(speech_prob[sf:ef] >= EFFECTIVE_SPEECH_THRESHOLD) + sf:
+        total += max(0, min(end_ms, round((f + 1) * frame_ms)) - max(start_ms, round(f * frame_ms)))
+    return total
+
+
+def agglomerative_cosine_clusters(embeddings: np.ndarray, threshold: float) -> list[list[int]]:
+    """L2正規化重心同士のコサイン類似度で併合する貪欲凝集クラスタリング（大きいクラスタ順）。
+
+    併合ごとに重心の類似度行列を再計算するため O(n^3)。呼び出し側で件数上限を設ける。
+    """
+    n = int(embeddings.shape[0])
+    if n == 0:
+        return []
+    normed = np.stack([l2_normalize(embeddings[i]) for i in range(n)], axis=0)
+    clusters: list[list[int]] = [[i] for i in range(n)]
+    centroids: list[np.ndarray] = [normed[i] for i in range(n)]
+    while len(clusters) > 1:
+        mat = np.stack(centroids, axis=0)
+        sim = mat @ mat.T
+        np.fill_diagonal(sim, -2.0)
+        flat = int(np.argmax(sim))
+        i, j = divmod(flat, len(clusters))
+        if float(sim[i, j]) < threshold:
+            break
+        if i > j:
+            i, j = j, i
+        merged = clusters[i] + clusters[j]
+        clusters[i] = merged
+        centroids[i] = l2_normalize(np.mean(normed[merged], axis=0))
+        clusters.pop(j)
+        centroids.pop(j)
+    clusters.sort(key=len, reverse=True)
+    return clusters
+
+
+def build_speaker_centroids(
+    *,
+    cues: list[dict],
+    embeddings: dict[int, np.ndarray],
+    sample_ids: list[int],
+    overlap_ratios: dict[int, float] | None = None,
+) -> tuple[np.ndarray | None, list[tuple[str, np.ndarray]]]:
+    """利用者サンプルを必須アンカー ref_target とし、対抗話者クラスタ重心を構築する。
+
+    戻り値の重心一覧には、話者IDを付ける対抗話者 `S0x` と、参照に近いが対象と断定できない
+    判定ガード `G0x` が含まれる（`labelled_centroids` で `S0x` だけを取り出せる）。
+    参照へ補助統合する自動クラスタの寄与はサンプル件数分までに抑え、人手の参照が自動補助に負けないようにする。
+    （有効発話長による重心の重み付けは、単独配信の実録画で対象話者の判定を減らしたため採用しない。）
+    """
+    sample_vecs = [embeddings[cid] for cid in sample_ids if cid in embeddings]
+    if not sample_vecs:
+        return None, []
+    ref_target = l2_normalize(np.mean(sample_vecs, axis=0))
+
+    clean_ids = [
+        int(c["index"])
+        for c in cues
+        if int(c["index"]) in embeddings
+        and CLUSTER_MIN_CUE_MS <= (int(c["end_ms"]) - int(c["start_ms"])) <= CLUSTER_MAX_CUE_MS
+        and (overlap_ratios or {}).get(int(c["index"]), 0.0) < 0.50
+    ]
+    if len(clean_ids) < 3:
+        return ref_target, []
+    if len(clean_ids) > CLUSTER_MAX_CUES:
+        picks = np.unique(np.linspace(0, len(clean_ids) - 1, CLUSTER_MAX_CUES).round().astype(int))
+        clean_ids = [clean_ids[int(i)] for i in picks]
+
+    min_size = max(3, min(15, int(len(clean_ids) * 0.08)))
+    mat = np.stack([embeddings[cid] for cid in clean_ids], axis=0)
+    clusters = [cls for cls in agglomerative_cosine_clusters(mat, CLUSTER_SIM_THRESHOLD) if len(cls) >= min_size]
+    if not clusters:
+        clusters = [cls for cls in agglomerative_cosine_clusters(mat, CLUSTER_SIM_FALLBACK) if len(cls) >= min_size]
+
+    other_centroids: list[tuple[str, np.ndarray]] = []
+    blend: list[np.ndarray] = []
+    other_idx = 1
+    guard_idx = 1
+    for cls in clusters:
+        centroid = l2_normalize(np.mean(mat[cls], axis=0))
+        sim_to_ref = cosine_similarity(centroid, ref_target)
+        if sim_to_ref >= SAMPLE_BLEND_THRESHOLD:
+            blend.append(centroid)
+        elif sim_to_ref < TARGET_SIM_THRESHOLD:
+            other_centroids.append((f"S{other_idx:02d}", centroid))
+            other_idx += 1
+        else:
+            other_centroids.append((f"{GUARD_ID_PREFIX}{guard_idx:02d}", centroid))
+            guard_idx += 1
+    if not blend:
+        return ref_target, other_centroids
+    # 段階1は「サンプル各1票＋自動クラスタ各1票」の平均。自動側の票数をサンプル件数で頭打ちにする
+    # （自動クラスタがサンプル件数以下なら段階1と同一の参照になる）
+    auto_votes = float(min(len(blend), len(sample_vecs)))
+    auto_centroid = l2_normalize(np.mean(blend, axis=0))
+    final_target = l2_normalize(np.sum(sample_vecs, axis=0) + auto_centroid * auto_votes)
+    return final_target, other_centroids
+
+
+def labelled_centroids(centroids: list[tuple[str, np.ndarray]]) -> list[tuple[str, np.ndarray]]:
+    """判定ガード `G0x` を除き、話者IDを付ける対抗話者 `S0x` の重心だけを返す。"""
+    return [(sid, vec) for sid, vec in centroids if not sid.startswith(GUARD_ID_PREFIX)]
+
+
+def evaluate_sample_quality(
+    *,
+    cues_by_id: dict[int, dict],
+    sample_ids: list[int],
+    embeddings: dict[int, np.ndarray],
+    other_centroids: list[tuple[str, np.ndarray]],
+    subwindow_embeddings: dict[int, tuple[np.ndarray, np.ndarray]] | None = None,
+    ref_target: np.ndarray | None = None,
+    speech_ms: dict[int, int] | None = None,
+) -> list[dict]:
+    """参照サンプルの有効長・話者切替・LOO一貫性・対抗クラスタ優位を検査し異常一覧を返す。
+
+    有効長は `speech_ms`（pyannote 発話フレーム合計）があればそれを、無ければcue長を使う。
+    混線（話者切替）は通常cueと同じ段階1検証済みの前半／後半マージン比較で判定する。
+    参照は自己混入を避けるため他サンプル重心（LOO）を優先し、単一サンプル時のみ ref_target を使う。
+    """
+    issues: list[dict] = []
+    valid_vecs = {cid: embeddings[cid] for cid in sample_ids if cid in embeddings}
+    for cid in sample_ids:
+        cue = cues_by_id.get(cid)
+        if cue is None or cid not in valid_vecs:
+            issues.append({"cue_id": cid, "kind": "missing", "reason": "参照音声を取得できません"})
+            continue
+        dur = int(cue["end_ms"]) - int(cue["start_ms"])
+        if speech_ms and cid in speech_ms:
+            dur = int(speech_ms[cid])
+        if dur < SAMPLE_MIN_SPEECH_MS:
+            issues.append({"cue_id": cid, "kind": "too_short", "reason": f"有効発話長が不足しています（{dur}ms）"})
+            continue
+        if subwindow_embeddings and cid in subwindow_embeddings:
+            first_v, second_v = subwindow_embeddings[cid]
+            rest_vecs = [vec for other_id, vec in valid_vecs.items() if other_id != cid]
+            switch_ref = l2_normalize(np.mean(rest_vecs, axis=0)) if rest_vecs else ref_target
+            if detect_speaker_switch(first_v, second_v, switch_ref, other_centroids):
+                issues.append({"cue_id": cid, "kind": "mixed", "reason": "単一サンプル内で声の変化・混線が疑われます"})
+                continue
+        if len(valid_vecs) >= 2:
+            rest = [vec for other_id, vec in valid_vecs.items() if other_id != cid]
+            rest_centroid = l2_normalize(np.mean(rest, axis=0))
+            sim_rest = cosine_similarity(valid_vecs[cid], rest_centroid)
+            max_other = max((cosine_similarity(valid_vecs[cid], vec) for _, vec in other_centroids), default=-1.0)
+            if max_other >= OTHER_SIM_THRESHOLD and (max_other - sim_rest) >= 0.15:
+                issues.append({"cue_id": cid, "kind": "mismatch", "reason": "他話者クラスタに近く別話者混入の疑いがあります"})
+            elif sim_rest < 0.35:
+                issues.append({"cue_id": cid, "kind": "mismatch", "reason": f"他サンプルとの声の一致度が低い状態です（sim={sim_rest:.2f}）"})
+    return issues
+
+
+def short_speaker_relax(duration_ms: int | None) -> float:
+    """短い発話の対象話者しきい値の引き下げ幅（1.5秒以上・長さ不明は0、0.5秒以下は最大0.07）。"""
+    if duration_ms is None or duration_ms >= SHORT_SPEAKER_MS:
+        return 0.0
+    span = SHORT_SPEAKER_MS - SHORT_SPEAKER_FLOOR_MS
+    ratio = min(1.0, (SHORT_SPEAKER_MS - max(0, int(duration_ms))) / span)
+    return round(SHORT_SPEAKER_MAX_RELAX * ratio, 4)
+
+
+def is_short_unknown(role: str, duration_ms: int) -> bool:
+    """埋め込み判定で話者不明となった1.5秒未満の発話（声が一致しないのではなく、短く判定できない可能性が高い）。"""
+    return role == "unknown" and int(duration_ms) < SHORT_SPEAKER_MS
+
+
+def classify_embedding(
+    vec: np.ndarray,
+    ref_target: np.ndarray | None,
+    other_centroids: list[tuple[str, np.ndarray]],
+    *,
+    duration_ms: int | None = None,
+) -> tuple[str, str | None]:
+    """単一埋め込みを (speaker_role, speaker_id) へ分類する。
+
+    判定ガード `G0x` が1件でもあれば単独配信フォールバックを使わず対比マージン判定とし、
+    最も近い重心がガードの場合は話者IDを付けず unknown とする。
+    `duration_ms` を渡すと、1.5秒未満では対象話者の類似度しきい値だけを発話長に応じて下げる。
+    """
+    if ref_target is None:
+        return "unknown", None
+    relax = short_speaker_relax(duration_ms)
+    sim_t = cosine_similarity(vec, ref_target)
+    if not other_centroids:
+        return ("target_candidate", "T01") if sim_t >= SOLO_SIM_THRESHOLD - relax else ("unknown", None)
+    best_other_id, best_other_sim = max(
+        ((sid, cosine_similarity(vec, cvec)) for sid, cvec in other_centroids),
+        key=lambda item: item[1],
+    )
+    margin = sim_t - best_other_sim
+    if sim_t >= TARGET_SIM_THRESHOLD - relax and margin >= CONTRAST_MARGIN_THRESHOLD:
+        return "target_candidate", "T01"
+    if (
+        best_other_sim >= OTHER_SIM_THRESHOLD
+        and margin <= -CONTRAST_MARGIN_THRESHOLD
+        and not best_other_id.startswith(GUARD_ID_PREFIX)
+    ):
+        return "other", best_other_id
+    return "unknown", None
+
+
+def embedding_scores(
+    vec: np.ndarray,
+    ref_target: np.ndarray | None,
+    other_centroids: list[tuple[str, np.ndarray]],
+) -> tuple[float | None, float | None]:
+    """判定根拠の (対象参照との類似度, 最も近い対抗重心との類似度) を小数2桁で返す（確率ではない）。"""
+    if ref_target is None:
+        return None, None
+    sim_t = round(cosine_similarity(vec, ref_target), 2)
+    if not other_centroids:
+        return sim_t, None
+    return sim_t, round(max(cosine_similarity(vec, cvec) for _, cvec in other_centroids), 2)
+
+
+def detect_speaker_switch(
+    first_vec: np.ndarray,
+    second_vec: np.ndarray,
+    ref_target: np.ndarray | None,
+    other_centroids: list[tuple[str, np.ndarray]],
+) -> bool:
+    """4秒以上cueの前半／後半で真の話者切替が起きているか判定する。"""
+    if ref_target is None:
+        return False
+    if other_centroids:
+        def _margin(v: np.ndarray) -> float:
+            s_t = cosine_similarity(v, ref_target)
+            s_o = max(cosine_similarity(v, cvec) for _, cvec in other_centroids)
+            return s_t - s_o
+        m1, m2 = _margin(first_vec), _margin(second_vec)
+        return (m1 >= CONTRAST_MARGIN_THRESHOLD and m2 <= -CONTRAST_MARGIN_THRESHOLD) or (
+            m1 <= -CONTRAST_MARGIN_THRESHOLD and m2 >= CONTRAST_MARGIN_THRESHOLD
+        )
+    # 対抗クラスタ不在（単独配信）：短い半区間同士の絶対類似度は同一話者でも0.3前後まで揺れるため、
+    # 一方が対象話者に一致し、他方が背景話者水準（段階1実測の最大 sim_T=+0.298）まで離れた場合のみ切替とする。
+    if cosine_similarity(first_vec, second_vec) >= SOLO_SWITCH_MAX_SIM:
+        return False
+    s1, s2 = cosine_similarity(first_vec, ref_target), cosine_similarity(second_vec, ref_target)
+    return max(s1, s2) >= SOLO_SIM_THRESHOLD and min(s1, s2) < SOLO_SWITCH_MAX_SIM
+
+
+def attribute_standard_cues(
+    *,
+    cues: list[dict],
+    sample_ids: list[int],
+    embeddings: dict[int, np.ndarray],
+    overlap_ratios: dict[int, float] | None = None,
+    subwindow_embeddings: dict[int, tuple[np.ndarray, np.ndarray]] | None = None,
+    speech_ms: dict[int, int] | None = None,
+) -> dict:
+    """全標準cueの品質検査・話者帰属を実行し、イベント属性とサンプル品質異常を返す。
+
+    埋め込みで判定した発話には根拠スコア `sim_target` / `sim_other`（小数2桁のコサイン類似度）を添える。
+    品質異常のサンプルは参照から外して残りで参照を作り直し、異常が無くなるまで再検査する。残りが
+    `SAMPLE_MIN_KEPT` 件未満または除外数以下になった場合だけ、全サンプルの参照のまま対象候補の付与を控える。
+    """
+    cues_by_id = {int(c["index"]): c for c in cues}
+    sample_set = set(sample_ids)
+    active = list(sample_ids)
+    sample_issues: list[dict] = []
+    initial: tuple | None = None
+    suppress_target = False
+    while True:
+        ref_target, other_centroids = build_speaker_centroids(
+            cues=cues, embeddings=embeddings, sample_ids=active, overlap_ratios=overlap_ratios,
+        )
+        # サンプル品質検査と話者切替検知は従来どおり話者IDを持つ対抗クラスタだけで判定する（ガードは帰属判定専用）
+        speaker_centroids = labelled_centroids(other_centroids)
+        if initial is None:
+            initial = (ref_target, other_centroids, speaker_centroids)
+        issues = evaluate_sample_quality(
+            cues_by_id=cues_by_id,
+            sample_ids=active,
+            embeddings=embeddings,
+            other_centroids=speaker_centroids,
+            subwindow_embeddings=subwindow_embeddings,
+            ref_target=ref_target,
+            speech_ms=speech_ms,
+        )
+        if not issues:
+            break
+        sample_issues.extend(issues)
+        flagged = {int(item["cue_id"]) for item in issues}
+        active = [cid for cid in active if cid not in flagged]
+        if len(active) < SAMPLE_MIN_KEPT or len(active) <= len(sample_ids) - len(active):
+            # 過半を保てない：どれが正しい参照か断定できないため、全サンプルの参照で対象候補を控える
+            suppress_target = True
+            ref_target, other_centroids, speaker_centroids = initial
+            break
+    excluded_ids = [] if suppress_target else [cid for cid in sample_ids if cid not in active]
+    issue_by_cue = {int(item["cue_id"]): item for item in sample_issues}
+
+    attributed: list[dict] = []
+    for cue in cues:
+        cid = int(cue["index"])
+        dur = int(cue["end_ms"]) - int(cue["start_ms"])
+        ov_flag = (overlap_ratios or {}).get(cid, 0.0) >= 0.35
+        loop_flag = is_repetition_loop_text(str(cue.get("text", "")), dur)
+
+        if loop_flag:
+            attributed.append({
+                "cue_id": cid,
+                "start_ms": int(cue["start_ms"]),
+                "end_ms": int(cue["end_ms"]),
+                "text": str(cue["text"]),
+                "speaker_role": "unknown",
+                "speaker_id": None,
+                "speaker_quality": "uncertain",
+                "asr_quality": "uncertain",
+                "overlap": ov_flag,
+                "ambiguous_conflict": False,
+                "sample_flagged": cid in sample_set,
+            })
+            continue
+
+        if cid in sample_set:
+            issue = issue_by_cue.get(cid)
+            if issue and issue["kind"] in ("mixed", "mismatch"):
+                role, sid, sq, flagged = "unknown", None, "uncertain", True
+            elif issue:
+                role, sid, sq, flagged = "target_sample", "T01", "uncertain", False
+            else:
+                role, sid, sq, flagged = "target_sample", "T01", "normal", False
+            attributed.append({
+                "cue_id": cid,
+                "start_ms": int(cue["start_ms"]),
+                "end_ms": int(cue["end_ms"]),
+                "text": str(cue["text"]),
+                "speaker_role": role,
+                "speaker_id": sid,
+                "speaker_quality": sq,
+                "asr_quality": "normal",
+                "overlap": ov_flag,
+                "ambiguous_conflict": False,
+                "sample_flagged": flagged,
+            })
+            continue
+
+        if dur >= SWITCH_MIN_CUE_MS and subwindow_embeddings and cid in subwindow_embeddings:
+            v1, v2 = subwindow_embeddings[cid]
+            if detect_speaker_switch(v1, v2, ref_target, speaker_centroids):
+                attributed.append({
+                    "cue_id": cid,
+                    "start_ms": int(cue["start_ms"]),
+                    "end_ms": int(cue["end_ms"]),
+                    "text": str(cue["text"]),
+                    "speaker_role": "unknown",
+                    "speaker_id": None,
+                    "speaker_quality": "uncertain",
+                    "asr_quality": "normal",
+                    "overlap": ov_flag,
+                    "ambiguous_conflict": True,
+                    "sample_flagged": False,
+                })
+                continue
+
+        vec = embeddings.get(cid)
+        sim_t: float | None = None
+        sim_o: float | None = None
+        if vec is None:
+            role, sid = "unknown", None
+        else:
+            role, sid = classify_embedding(vec, ref_target, other_centroids, duration_ms=dur)
+            sim_t, sim_o = embedding_scores(vec, ref_target, other_centroids)
+            if suppress_target and role == "target_candidate":
+                role, sid = "unknown", None
+        attributed.append({
+            "sim_target": sim_t,
+            "sim_other": sim_o,
+            # サンプル品質異常で対象候補を抑制した場合は短さが理由ではないため付けない
+            "speaker_short": is_short_unknown(role, dur) and not suppress_target and ref_target is not None,
+            "cue_id": cid,
+            "start_ms": int(cue["start_ms"]),
+            "end_ms": int(cue["end_ms"]),
+            "text": str(cue["text"]),
+            "speaker_role": role,
+            "speaker_id": sid,
+            "speaker_quality": "normal" if role != "unknown" else "uncertain",
+            "asr_quality": "normal",
+            "overlap": ov_flag,
+            "ambiguous_conflict": False,
+            "sample_flagged": False,
+        })
+
+    return {
+        "ref_target": ref_target,
+        "other_centroids": other_centroids,
+        "sample_issues": sample_issues,
+        "excluded_sample_ids": excluded_ids,
+        "suppress_target": suppress_target,
+        "attributed": attributed,
+    }
+
+
+def find_unrecognized_candidates(
+    *,
+    speech_prob: np.ndarray,
+    frame_ms: float,
+    standard_cues: list[dict],
+    duration_ms: int,
+    speech_threshold: float = 0.50,
+    min_duration_ms: int = REASR_MIN_DURATION_MS,
+    pad_ms: int = REASR_PAD_MS,
+) -> list[dict]:
+    """pyannote発話区間から標準SRTと非重複の >=600ms 候補を抽出し、隣接標準cue境界へクランプする。"""
+    n_frames = int(speech_prob.shape[0])
+    if n_frames == 0 or duration_ms <= 0:
+        return []
+    active = speech_prob >= speech_threshold
+    # 標準SRTで既にカバーされているフレームを除外
+    covered = np.zeros(n_frames, dtype=bool)
+    ordered_cues = sorted(standard_cues, key=lambda c: (int(c["start_ms"]), int(c["end_ms"])))
+    for cue in ordered_cues:
+        s_f = max(0, int(math.floor(int(cue["start_ms"]) / frame_ms)))
+        e_f = min(n_frames, int(math.ceil(int(cue["end_ms"]) / frame_ms)))
+        if e_f > s_f:
+            covered[s_f:e_f] = True
+    unrecognized = active & (~covered)
+
+    candidates: list[dict] = []
+    idx = 0
+    while idx < n_frames:
+        if not unrecognized[idx]:
+            idx += 1
+            continue
+        start_f = idx
+        while idx < n_frames and unrecognized[idx]:
+            idx += 1
+        end_f = idx
+        start_ms = max(0, min(duration_ms, round(start_f * frame_ms)))
+        end_ms = max(start_ms, min(duration_ms, round(end_f * frame_ms)))
+        if end_ms - start_ms < min_duration_ms:
+            continue
+        prev_end = max((int(c["end_ms"]) for c in ordered_cues if int(c["end_ms"]) <= start_ms), default=0)
+        next_start = min((int(c["start_ms"]) for c in ordered_cues if int(c["start_ms"]) >= end_ms), default=duration_ms)
+        # 隣接標準cue境界へ厳密クランプ（境界にじみ二重認識の防止）
+        pad_start_ms = max(prev_end, start_ms - pad_ms)
+        pad_end_ms = min(next_start, end_ms + pad_ms)
+        if pad_end_ms <= pad_start_ms:
+            continue
+        candidates.append({
+            "start_ms": start_ms,
+            "end_ms": end_ms,
+            "pad_start_ms": pad_start_ms,
+            "pad_end_ms": pad_end_ms,
+            "duration_ms": end_ms - start_ms,
+        })
+    return candidates
+
+
+def find_overlap_candidates(
+    *,
+    speech_prob: np.ndarray,
+    overlap_prob: np.ndarray,
+    frame_ms: float,
+    standard_cues: list[dict],
+    overlap_ratios: dict[int, float],
+    skip_cue_ids: set[int] | None = None,
+    min_duration_ms: int = OVL_MIN_MS,
+    pad_ms: int = REASR_PAD_MS,
+    max_candidates: int = OVL_MAX_CANDIDATES,
+) -> list[dict]:
+    """重なり確率の高い標準cue内の連続重複区間（>=1.0s）を局所再ASR候補にする（重複発話 `overlap` 用）。
+
+    候補は所属cueの範囲内へクランプし、`overlap_cue_id` で所属cueを示す。サンプル指定cueと反復ループcueは対象外。
+    """
+    n_frames = min(int(speech_prob.shape[0]), int(overlap_prob.shape[0]))
+    skip = skip_cue_ids or set()
+    hot = (speech_prob[:n_frames] >= 0.50) & (overlap_prob[:n_frames] >= 0.50)
+    out: list[dict] = []
+    for cue in standard_cues:
+        cid = int(cue["index"])
+        c_s, c_e = int(cue["start_ms"]), int(cue["end_ms"])
+        if cid in skip or overlap_ratios.get(cid, 0.0) < OVL_MIN_RATIO:
+            continue
+        if is_repetition_loop_text(str(cue.get("text", "")), c_e - c_s):
+            continue
+        s_f = max(0, int(math.floor(c_s / frame_ms)))
+        e_f = min(n_frames, int(math.ceil(c_e / frame_ms)))
+        idx = s_f
+        while idx < e_f:
+            if not hot[idx]:
+                idx += 1
+                continue
+            run_s = idx
+            while idx < e_f and hot[idx]:
+                idx += 1
+            start_ms = max(c_s, round(run_s * frame_ms))
+            end_ms = min(c_e, round(idx * frame_ms))
+            if end_ms - start_ms < min_duration_ms:
+                continue
+            out.append({
+                "start_ms": start_ms,
+                "end_ms": end_ms,
+                "pad_start_ms": max(c_s, start_ms - pad_ms),
+                "pad_end_ms": min(c_e, end_ms + pad_ms),
+                "duration_ms": end_ms - start_ms,
+                "overlap_cue_id": cid,
+            })
+    out.sort(key=lambda item: -item["duration_ms"])
+    return sorted(out[:max_candidates], key=lambda item: item["start_ms"])
+
+
+def _join_complement(first: str, second: str) -> str:
+    """補完本文を標準本文へつなぐ。英数字どうしが接する場合だけ空白を挟む。"""
+    first, second = first.strip(), second.strip()
+    if first and second and first[-1].isascii() and first[-1].isalnum() and second[0].isascii() and second[0].isalnum():
+        return f"{first} {second}"
+    return f"{first}{second}"
+
+
+def merge_partial_complements(
+    *,
+    standard_events: list[dict],
+    recovered_events: list[dict],
+    max_gap_ms: int = COMP_MAX_GAP_MS,
+) -> tuple[list[dict], list[dict], list[dict]]:
+    """標準cue境界へ隣接する同一話者の補完発話を、標準行へ反映した1行（`partial_complement`）にする。
+
+    戻り値は (標準側イベント, 補完しきれず新規発話として残る補完発話, 元の標準cue原文の ORIG 注釈)。
+    話者が確定していない（話者不明）・別話者・サンプル行・判定不能／反復ループの標準行へは結合しない。
+    """
+    events = [dict(ev) for ev in standard_events]
+    originals: dict[int, dict] = {}
+    merged_count: dict[int, int] = {}
+    remaining: list[dict] = []
+    for utt in sorted(recovered_events, key=lambda item: int(item["start_ms"])):
+        sid = utt.get("speaker_id")
+        if utt.get("merge_op") == "overlap" or not sid or utt.get("speaker_role") == "unknown":
+            remaining.append(utt)
+            continue
+        u_s, u_e = int(utt["start_ms"]), int(utt["end_ms"])
+        best: tuple[int, dict, bool] | None = None
+        for ev in events:
+            if (
+                ev.get("speaker_id") != sid
+                or ev.get("speaker_role") == "target_sample"
+                or ev.get("sample_flagged")
+                or ev.get("ambiguous_conflict")
+                or ev.get("asr_quality") != "normal"
+                or ev.get("merge_op") == "split"
+                or merged_count.get(int(ev["cue_id"]), 0) >= COMP_MAX_PER_CUE
+            ):
+                continue
+            e_s, e_e = int(ev["start_ms"]), int(ev["end_ms"])
+            before = u_e <= e_s + 50 and e_s - u_e <= max_gap_ms
+            after = u_s >= e_e - 50 and u_s - e_e <= max_gap_ms
+            if not (before or after):
+                continue
+            gap = max(0, e_s - u_e) if before else max(0, u_s - e_e)
+            if best is None or gap < best[0]:
+                best = (gap, ev, before)
+        if best is None:
+            remaining.append(utt)
+            continue
+        _gap, ev, before = best
+        cid = int(ev["cue_id"])
+        originals.setdefault(cid, {
+            "note_kind": "orig", "cue_id": cid,
+            "start_ms": int(ev["start_ms"]), "end_ms": int(ev["end_ms"]), "text": str(ev["text"]),
+        })
+        merged_count[cid] = merged_count.get(cid, 0) + 1
+        text = str(utt["text"])
+        if before:
+            ev["text"] = _join_complement(text, str(ev["text"]))
+            ev["start_ms"] = min(int(ev["start_ms"]), u_s)
+        else:
+            ev["text"] = _join_complement(str(ev["text"]), text)
+            ev["end_ms"] = max(int(ev["end_ms"]), u_e)
+        ev["merge_op"] = "partial_complement"
+        ev["overlap"] = bool(ev.get("overlap")) or bool(utt.get("overlap"))
+    return events, remaining, list(originals.values())
+
+
+def filter_reasr_utterance(
+    *,
+    text: str,
+    start_ms: int,
+    end_ms: int,
+    no_speech_prob: float,
+    avg_logprob: float,
+    compression_ratio: float,
+    standard_cues: list[dict],
+) -> bool:
+    """段階1確定の厳格フィルタ＋古典幻覚除外＋隣接標準cueテキスト重複ガード。"""
+    return reasr_rejection_reason(
+        text=text, start_ms=start_ms, end_ms=end_ms, no_speech_prob=no_speech_prob,
+        avg_logprob=avg_logprob, compression_ratio=compression_ratio, standard_cues=standard_cues,
+    ) is None
+
+
+def reasr_rejection_reason(
+    *,
+    text: str,
+    start_ms: int,
+    end_ms: int,
+    no_speech_prob: float,
+    avg_logprob: float,
+    compression_ratio: float,
+    standard_cues: list[dict],
+) -> str | None:
+    """厳格フィルタで不採用になる理由コード（採用なら None）。`NOTE` 注釈の理由に使う。"""
+    cleaned = (text or "").strip()
+    if not cleaned or end_ms <= start_ms:
+        return "empty"
+    if no_speech_prob > REASR_MAX_NO_SPEECH_PROB:
+        return "no_speech"
+    if avg_logprob < REASR_MIN_AVG_LOGPROB:
+        return "low_logprob"
+    if compression_ratio > REASR_MAX_COMPRESSION_RATIO:
+        return "repetitive"
+    if not _has_lexical(cleaned):
+        return "no_lexical"
+    norm = _normalize(cleaned)
+    if norm in _REASR_STOCK_PHRASES or _clause_repeats(cleaned) or _char_loop(cleaned):
+        return "stock_phrase"
+    # 隣接500ms以内の標準cueと本文が重複・包含関係なら二重発話として除外
+    for cue in standard_cues:
+        if int(cue["end_ms"]) + 500 < start_ms or int(cue["start_ms"]) - 500 > end_ms:
+            continue
+        cue_norm = _normalize(str(cue.get("text", "")))
+        if cue_norm and (norm == cue_norm or (len(norm) >= 4 and (norm in cue_norm or cue_norm in norm))):
+            return "duplicate_of_standard"
+    return None
+
+
+def _strip_spaces(text: str) -> tuple[str, list[int]]:
+    """空白を除いた文字列と、各文字の元位置を返す。"""
+    chars: list[str] = []
+    positions: list[int] = []
+    for pos, ch in enumerate(text):
+        if not ch.isspace():
+            chars.append(ch)
+            positions.append(pos)
+    return "".join(chars), positions
+
+
+def split_boundary_candidates(
+    *,
+    cue: dict,
+    words: list[dict],
+) -> list[dict]:
+    """混在cueの分割境界候補（単語境界）を、標準本文の分割位置へ対応づけて返す。
+
+    再認識本文と標準本文（空白除去）の一致率が `SPLIT_MIN_TEXT_RATIO` 未満なら候補なし。
+    境界の文字位置が一致ブロックの内側にある単語境界だけを採り、標準本文をそこで2分割する。
+    両側が `SPLIT_MIN_PART_MS` 以上の候補から、時間的に均等な最大 `SPLIT_MAX_BOUNDARIES` 件を返す。
+    """
+    start_ms, end_ms = int(cue["start_ms"]), int(cue["end_ms"])
+    std_text = str(cue.get("text", ""))
+    std_compact, std_pos = _strip_spaces(std_text)
+    word_texts = [_strip_spaces(str(w.get("word", "")))[0] for w in words]
+    asr_compact = "".join(word_texts)
+    if not std_compact or not asr_compact or len(words) < 2:
+        return []
+    matcher = difflib.SequenceMatcher(None, asr_compact, std_compact, autojunk=False)
+    if matcher.ratio() < SPLIT_MIN_TEXT_RATIO:
+        return []
+    blocks = matcher.get_matching_blocks()
+    candidates: list[dict] = []
+    offset = 0
+    for i in range(len(words) - 1):
+        offset += len(word_texts[i])
+        boundary_ms = int(round((int(words[i]["end_ms"]) + int(words[i + 1]["start_ms"])) / 2))
+        if boundary_ms - start_ms < SPLIT_MIN_PART_MS or end_ms - boundary_ms < SPLIT_MIN_PART_MS:
+            continue
+        std_index = None
+        for a, b, size in blocks:
+            if size and a < offset < a + size:
+                std_index = b + (offset - a)
+                break
+            if size and offset == a + size and offset < len(asr_compact):
+                std_index = b + size
+                break
+        if std_index is None or std_index <= 0 or std_index >= len(std_compact):
+            continue
+        cut = std_pos[std_index]
+        left, right = std_text[:cut].strip(), std_text[cut:].strip()
+        if not left or not right:
+            continue
+        candidates.append({"boundary_ms": boundary_ms, "left_text": left, "right_text": right})
+    if len(candidates) > SPLIT_MAX_BOUNDARIES:
+        picks = np.unique(np.linspace(0, len(candidates) - 1, SPLIT_MAX_BOUNDARIES).round().astype(int))
+        candidates = [candidates[int(i)] for i in picks]
+    return candidates
+
+
+def choose_split(
+    *,
+    candidates: list[dict],
+    part_embeddings: list[tuple[np.ndarray | None, np.ndarray | None]],
+    ref_target: np.ndarray | None,
+    other_centroids: list[tuple[str, np.ndarray]],
+) -> dict | None:
+    """各境界の左右埋め込みから、片側が対象・他側が明確に対象外となる最良の分割を選ぶ。
+
+    対象外側は対抗話者 `S0x` と判定されるか、対象参照との類似度が背景話者水準（`SOLO_SWITCH_MAX_SIM`）未満のときだけ認める。
+    どの境界も条件を満たさなければ None（呼び出し側は従来どおり `amb=1` の標準行を保つ）。
+    """
+    if ref_target is None:
+        return None
+    best: dict | None = None
+    best_gap = -1.0
+    for cand, (left_vec, right_vec) in zip(candidates, part_embeddings, strict=True):
+        if left_vec is None or right_vec is None:
+            continue
+        sides = []
+        for vec in (left_vec, right_vec):
+            role, sid = classify_embedding(vec, ref_target, other_centroids)
+            sim_t, sim_o = embedding_scores(vec, ref_target, other_centroids)
+            sides.append((role, sid, sim_t, sim_o))
+        roles = [s[0] for s in sides]
+        if roles.count("target_candidate") != 1:
+            continue
+        other_side = sides[roles.index("target_candidate") ^ 1]
+        if not (other_side[0] == "other" or (other_side[2] is not None and other_side[2] < SOLO_SWITCH_MAX_SIM)):
+            continue
+        gap = abs((sides[0][2] or 0.0) - (sides[1][2] or 0.0))
+        if gap > best_gap:
+            best_gap = gap
+            best = {**cand, "left": sides[0], "right": sides[1]}
+    return best

@@ -230,7 +230,8 @@ class TwitCasting:
                         return "partial" if confirmed else "failed"
             try:
                 polls += 1
-                checked_live = polls == 1 or polls % 4 == 0
+                # 終了を一度見たあと（猶予中）は毎回確かめ、LIVE へ戻ったことを見逃さない。
+                checked_live = polls == 1 or polls % 4 == 0 or offline_since is not None
                 if checked_live:
                     ended = self._broadcast_ended(movie, deadline)
                 else:

@@ -6,7 +6,6 @@ import os
 import re
 from datetime import UTC, datetime
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -314,8 +313,9 @@ def test_dashboard_groups_the_same_display_name(tmp_path: Path):
         settings_page = client.get("/settings")
         assert raw.status_code == 200 and system.status_code == 200
         assert 'aria-labelledby="history-title"' in raw.text
-        # 直近の録画履歴も表示名とIDを出すため、容量内訳の検査からは外す
-        page = SimpleNamespace(text=re.sub(r'<section[^>]*aria-labelledby="history-title".*?</section>', "", raw.text, flags=re.S))
+        # 再設計B：容量の内訳はシステムだけに置く。ホームは保存容量パネルを持たない。
+        assert 'class="cap-stack"' not in raw.text and 'id="capacity-title"' not in raw.text
+        page = system
         assert page.text.count(">同じ人<") == 1
         assert page.text.count('class="cap-stack"') == 1
         assert 'aria-label="同じ人の保存容量"' not in page.text
@@ -329,7 +329,7 @@ def test_dashboard_groups_the_same_display_name(tmp_path: Path):
         assert sum(widths) == 10000
         assert '<h3 class="cap-breakdown">配信者別の保存容量</h3>' in page.text
         assert 'href="/system#reconcile-title"' not in page.text
-        assert '<h2 id="capacity-title">保存容量</h2>' in page.text
+        assert '<h2 id="cap-title">保存容量</h2>' in page.text
         assert 'data-view-id="capacity-breakdown"' not in page.text
         assert "3.0 MiB" in page.text
         assert "alice ·" not in page.text and "bob ·" not in page.text
@@ -342,7 +342,7 @@ def test_dashboard_groups_the_same_display_name(tmp_path: Path):
         assert '<h3 class="cap-breakdown">配信者別の保存容量</h3>' in system.text
         assert system.text.count('class="cap-stack"') == 1
         assert system.text.count(">同じ人<") == 1 and "六人" not in system.text
-        assert system.text.find('id="fail-title"') < system.text.find('id="reconcile-title"') < system.text.find('id="resources-title"')
+        assert system.text.find('id="fail-title"') < system.text.find('id="resources-title"') < system.text.find('id="cap-title"') < system.text.find('id="reconcile-title"')
         assert 'id="reconcile-start"' in system.text and 'id="reconcile-cancel"' not in system.text
         assert "保存容量・ストレージ照合" not in system.text
         service.reconciler._latest = {
@@ -350,7 +350,7 @@ def test_dashboard_groups_the_same_display_name(tmp_path: Path):
             "checked": 0, "target_count": None, "ok": 0, "anomaly_total": 0, "unconfirmed": 0,
             "anomalies": [], "issue_counts": {}, "truncated": False,
         }
-        running = client.get("/partials/system").text
+        running = client.get("/partials/system/storage").text  # 照合は保存先の部分更新
         assert 'id="reconcile-cancel"' in running and 'data-run-id="running-view"' in running
         assert 'id="reconcile-start"' not in running
         assert "<dt>確定した録画</dt>" not in system.text

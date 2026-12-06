@@ -130,6 +130,8 @@ def test_logs_page_filters_by_local_time(tmp_path):
             stream.write("2026-11-02T10:00:44+0900 INFO [fixture] before-second\n")
             stream.write("2026-11-02T10:00:45+0900 INFO [fixture] at-second\n")
             stream.write("2026-11-02T10:00:46+0900 INFO [fixture] after-second\n")
+            stream.write(f"2026-11-02T10:00:47+0900 WARNING [fixture] own-session session={'a' * 32}\n")
+            stream.write(f"2026-11-02T10:00:48+0900 WARNING [fixture] other-session session={'b' * 32}\n")
         now = datetime.now(UTC).isoformat()
         sid = "a" * 32
         with engine.begin() as conn:
@@ -141,8 +143,10 @@ def test_logs_page_filters_by_local_time(tmp_path):
                 recording_state="active", comment_state="active", mode="auto",
             ))
         client = TestClient(service.app, base_url="http://127.0.0.1:18241")
-        page = client.get("/logs", params={"date_from": "2026-11-02T10:00:45", "date_to": "2026-11-02T10:00:45"})
+        page = client.get("/system/logs", params={"date_from": "2026-11-02T10:00:45", "date_to": "2026-11-02T10:00:45"})
         assert page.status_code == 200
+        # 重要度の切替：DEBUG は「デバッグ」と書く（「詳細」は行の展開や詳細設定と紛れるため使わない）
+        assert ">デバッグ</a>" in page.text and ">詳細</a>" not in page.text
         assert 'type="datetime-local"' not in page.text
         assert page.text.count('data-dt-field') == 2
         assert page.text.count('href="#i-calendar"') == 2
@@ -152,28 +156,40 @@ def test_logs_page_filters_by_local_time(tmp_path):
         assert "before-second" not in page.text
         assert "after-second" not in page.text
 
-        day = client.get("/logs", params={"date_from": "2026-11-02", "date_to": "2026-11-02"})
+        day = client.get("/system/logs", params={"date_from": "2026-11-02", "date_to": "2026-11-02"})
         assert day.status_code == 200
         assert 'value="2026/11/02 00:00:00"' in day.text
         assert 'value="2026/11/02 23:59:59"' in day.text
         assert "at-second" in day.text
 
-        assert client.get("/logs", params={"date_from": "2026-11-02T10:00:46", "date_to": "2026-11-02T10:00:45"}).status_code == 422
-        assert client.get("/logs", params={"date_from": "2026-02-31"}).status_code == 422
+        assert client.get("/system/logs", params={"date_from": "2026-11-02T10:00:46", "date_to": "2026-11-02T10:00:45"}).status_code == 422
+        assert client.get("/system/logs", params={"date_from": "2026-02-31"}).status_code == 422
+        # 録画詳細のログタブ：同じ部品で、その録画のセッションIDを含む行だけを示す（語句の検索欄は出さない）。
+        own = client.get(f"/recordings/{sid}/logs")
+        assert own.status_code == 200 and 'aria-current="page">ログ</a>' in own.text
+        assert "own-session" in own.text and "other-session" not in own.text and "at-second" not in own.text
+        assert 'id="lg-q"' not in own.text and f'data-src="/partials/logs?session={sid}' in own.text
+        assert "own-session" in client.get(f"/recordings/{sid}/logs", params={"level": "WARNING"}).text
+        assert "own-session" not in client.get(f"/recordings/{sid}/logs", params={"level": "ERROR"}).text
+        partial = client.get("/partials/logs", params={"session": sid}).text
+        assert "own-session" in partial and "other-session" not in partial
+        assert client.get("/partials/logs", params={"session": "not-a-session"}).status_code == 422
+        assert client.get(f"/recordings/{'c' * 32}/logs").status_code == 404
+        assert "other-session" in client.get("/system/logs").text  # システムのログは全件
         recordings = client.get("/recordings", params={"date_from": "2026/11/02", "date_to": "2026-11-02"})
         assert recordings.status_code == 200
         assert recordings.text.count('data-dt-field="date"') == 2
         assert recordings.text.count('value="2026/11/02"') == 2
         assert 'type="date"' not in recordings.text
         assert client.get("/recordings", params={"date_from": "2026-11-02T10:00:45"}).status_code == 422
-        search = client.get("/subtitles/search", params={"date_from": "2026/11/02", "date_to": "2026-11-02"})
+        search = client.get("/search", params={"date_from": "2026/11/02", "date_to": "2026-11-02"})
         assert search.status_code == 200
         assert search.text.count('data-dt-field="date"') == 2
         assert search.text.count('value="2026/11/02"') == 2
         assert 'type="date"' not in search.text
-        original = client.get(f"/subtitles/session/{sid}", params={"date_from": "2026/11/02"})
+        original = client.get(f"/recordings/{sid}/timeline", params={"seg": "all", "date_from": "2026/11/02"})
         assert original.status_code == 200
-        assert "コメント原文" in original.text
+        assert 'aria-label="コメントの絞り込み"' in original.text  # 区間の無い録画は全体のコメントだけを示す
         assert original.text.count('data-dt-field="date"') == 2
         assert 'value="2026/11/02"' in original.text
         assert 'type="date"' not in original.text

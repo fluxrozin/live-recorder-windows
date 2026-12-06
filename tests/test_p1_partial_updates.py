@@ -1,0 +1,188 @@
+"""統合レビュー P1（U-1・U-2・U-3・C-1）の回帰試験。"""
+
+from __future__ import annotations
+
+import asyncio
+import socket
+import threading
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+import sqlalchemy as sa
+from starlette.testclient import TestClient
+
+from live_recorder_windows.database import segments
+from live_recorder_windows.capture import Broadcast
+from live_recorder_windows.configuration import read_toml
+from live_recorder_windows.external import Budget
+from live_recorder_windows.runtime import prepare_dedicated
+from live_recorder_windows.twitcasting import TwitCasting
+from test_extended_ass_stage2 import SAMPLE_SRT, _make_service, _seed_segment
+from test_web import wait_for
+
+
+# ---------------------------------------------------------------- C-1
+def _collect_twitcasting(tmp_path, live_flags, *, grace, seconds=0.6):
+    created = int(datetime.now(UTC).timestamp())
+    calls = {"live": 0}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "current_live" in str(req.url):
+            calls["live"] += 1
+            index = min(calls["live"], len(live_flags)) - 1
+            return httpx.Response(200, json={"movie": {
+                "id": "777", "is_live": live_flags[index], "is_protected": False,
+                "is_membership": False, "is_premier": False, "title": "tc", "created": created,
+            }})
+        return httpx.Response(200, json={
+            "movie_id": "777", "all_count": 1,
+            "comments": [{"id": "1", "message": "m", "created": created, "from_user": {"screen_id": "viewer", "name": "Viewer"}}],
+        })
+
+    _, settings = read_toml(Path("config.toml"))
+    settings["monitoring"]["twitcasting_min_gap_seconds"] = 0
+    settings["monitoring"]["end_grace_seconds"] = grace
+    settings["comments"]["twitcasting"]["twitcasting_comment_poll_seconds"] = 0.01
+    budget = Budget(tmp_path / "budget.sqlite3")
+    grant = SimpleNamespace(account="bob", expires=time.time() + 120, api_requests=1000)
+    stop = threading.Event()
+    movie = Broadcast("twitcasting", "bob", "777", "tc")
+    started = time.monotonic()
+    with httpx.Client(base_url="https://apiv2.twitcasting.tv", transport=httpx.MockTransport(handler)) as client:
+        adapter = TwitCasting(client, budget, grant, settings)
+        adapter.collect(movie, lambda _events: None, datetime.fromtimestamp(created - 5, UTC), time.monotonic() + seconds, stop)
+    return calls["live"], time.monotonic() - started
+
+
+def test_comments_recheck_official_api_every_poll_during_the_end_grace(tmp_path):
+    """終了を一度見たあとの猶予中は、毎回確かめ直す。LIVE へ戻れば収集を続け、猶予後も確かめずに打ち切らない。"""
+    checks, elapsed = _collect_twitcasting(tmp_path, [False, True], grace=0.03)
+    assert checks >= 3
+    assert elapsed >= 0.5  # 期限まで収集が続く
+
+
+def test_comments_still_end_after_the_grace_when_the_broadcast_really_ended(tmp_path):
+    checks, elapsed = _collect_twitcasting(tmp_path, [False], grace=0.03)
+    assert elapsed < 0.5  # 猶予後に終わる
+    assert checks >= 2  # 猶予中も確かめている
+
+
+# ---------------------------------------------------------------- U-2・U-3（HTML）
+def test_comment_mode_partial_url_pins_seg_all_even_without_a_valid_segment(tmp_path):
+    service, engine, recording = _make_service(tmp_path, 18291)
+    try:
+        _seed_segment(engine, recording, srt_text=SAMPLE_SRT)
+        with engine.begin() as conn:
+            conn.execute(segments.update().where(segments.c.id == "b" * 32).values(state="held"))
+        client = TestClient(service.app, base_url="http://127.0.0.1:18291")
+        tl = "/recordings/" + "a" * 32 + "/timeline"
+        html = client.get(tl).text
+        assert 'data-region="subtitle-session"' in html
+        data_src = html.split('data-region="subtitle-session" data-src="', 1)[1].split('"', 1)[0]
+        assert "seg=all" in data_src
+        # 区間が確定しても、同じ URL の部分取得はコメント原文のまま（区間の cue 表を返さない）
+        with engine.begin() as conn:
+            conn.execute(segments.update().where(segments.c.id == "b" * 32).values(state="valid"))
+        partial = client.get(data_src.replace("&amp;", "&"))
+        assert partial.status_code == 200
+        assert 'data-speech-preview' not in partial.text and 'data-cue-id' not in partial.text
+    finally:
+        engine.dispose()
+
+
+def test_list_partials_carry_counts_and_pages_expose_their_targets(tmp_path):
+    service, engine, recording = _make_service(tmp_path, 18292)
+    try:
+        client = TestClient(service.app, base_url="http://127.0.0.1:18292")
+        streamers_page = client.get("/streamers").text
+        assert "data-list-head" in streamers_page and 'data-count-key="live"' in streamers_page
+        part = client.get("/partials/streamers").text
+        assert "data-list-counts" in part and "data-head=" in part and "data-counts=" in part
+        recordings_page = client.get("/recordings").text
+        assert "data-list-head" in recordings_page and "data-running-banner" in recordings_page
+        assert 'data-count-key="attention"' in recordings_page
+        rec_part = client.get("/partials/recordings").text
+        assert "data-list-counts" in rec_part and "data-running=" in rec_part
+    finally:
+        engine.dispose()
+
+
+# ---------------------------------------------------------------- U-1・U-3（実ブラウザ）
+def test_streamer_partial_refresh_keeps_selection_and_updates_header_counts(tmp_path):
+    import uvicorn
+    from playwright.sync_api import expect, sync_playwright
+
+    from live_recorder_windows.database import open_database
+    from live_recorder_windows.runtime import Target
+    from live_recorder_windows.server import Service
+    from live_recorder_windows.streamers import create_streamer, update_streamer
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    root = tmp_path.resolve() / "ui_p1_streamers"
+    prepare_dedicated(Path.cwd(), root, port)
+    target = Target.resolve(root)
+    _, settings = target.load()
+    data, state, rec = target.directories(settings)
+    data.mkdir(parents=True, exist_ok=True)
+    state.mkdir(parents=True, exist_ok=True)
+    engine = open_database(data / "live-recorder.sqlite3", 5000)
+    s1 = create_streamer(engine, platform="tiktok", identifier="p1_one", display_name="One")
+    s2 = create_streamer(engine, platform="tiktok", identifier="p1_two", display_name="Two")
+    update_streamer(engine, s1["id"], monitoring_enabled=True)
+    update_streamer(engine, s2["id"], monitoring_enabled=True)
+    service = Service(target, settings, engine, True, rec, data_dir=data, state_dir=state, allow_external=False)
+    uv_server = uvicorn.Server(uvicorn.Config(service.app, host="127.0.0.1", port=port, lifespan="off", access_log=False))
+    uv_server.install_signal_handlers = lambda: None
+
+    def _run_server() -> None:
+        async def _serve() -> None:
+            service.events.loop = asyncio.get_running_loop()
+            await uv_server.serve()
+
+        asyncio.run(_serve())
+
+    thread = threading.Thread(target=_run_server, daemon=True)
+    thread.start()
+    try:
+        wait_for(lambda: uv_server.started, 10, "uvicorn server did not start")
+        with sync_playwright() as p:
+            browser = None
+            for kwargs in ({"channel": "chrome", "args": ["--no-sandbox"]}, {"channel": "msedge", "args": ["--no-sandbox"]}, {}):
+                try:
+                    browser = p.chromium.launch(**kwargs)
+                    break
+                except Exception:
+                    continue
+            if browser is None:
+                pytest.skip("No Playwright Chromium/Chrome/Edge browser available")
+            try:
+                page = browser.new_page()
+                page.goto(f"http://127.0.0.1:{port}/streamers/{s1['id']}", wait_until="networkidle")
+                row = page.locator(f'#streamers-tbody tr[data-streamer-id="{s1["id"]}"]')
+                assert row.get_attribute("aria-current") == "true"
+                assert "監視中 2" in page.locator("[data-list-head]").inner_text()
+                # 通知後の再取得で一覧が書き換わっても、選択行の表示は残る（配信者一覧は入力欄を含むため全置換）。
+                update_streamer(engine, s1["id"], display_name="One renamed")
+                service.events.notify("streamers")
+                expect(row).to_contain_text("One renamed", timeout=8000)
+                assert row.get_attribute("aria-current") == "true"
+                assert "sel" in (row.get_attribute("class") or "").split()                # 監視 OFF：見出し・切替の件数も合わせる
+                update_streamer(engine, s2["id"], display_name="Two renamed", monitoring_enabled=False)
+                service.events.notify("streamers")
+                expect(page.locator("[data-list-head]")).to_contain_text("監視中 1", timeout=8000)
+                assert row.get_attribute("aria-current") == "true"
+                assert "sel" in (row.get_attribute("class") or "").split()
+                off = page.locator('a[data-count-key="off"] .n').inner_text()
+                assert off == "1"
+            finally:
+                browser.close()
+    finally:
+        uv_server.should_exit = True
+        thread.join(timeout=10)
+        engine.dispose()

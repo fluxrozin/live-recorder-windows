@@ -17,6 +17,107 @@ def test_folder_dialog_object_can_be_created():
     folder_dialog.probe_folder_dialog()
 
 
+def test_folder_dialog_internal_paths_and_errors(tmp_path, monkeypatch):
+    import ctypes
+    from types import SimpleNamespace
+
+    # probe_folder_dialog fails when CoInitializeEx returns an error HRESULT
+    monkeypatch.setattr(folder_dialog, "_ole32", SimpleNamespace(CoInitializeEx=lambda *_: 0x80010106))
+    with pytest.raises(OSError, match="CoInitializeEx failed"):
+        folder_dialog.probe_folder_dialog()
+    monkeypatch.undo()
+
+    # _shell_item resolves an existing local folder and can be released cleanly
+    folder_dialog.probe_folder_dialog()
+    item = folder_dialog._shell_item(str(tmp_path))
+    assert item.value
+    folder_dialog._release(item)
+
+    # _owner_window creates and cleans up an owner window
+    hwnd, attached = folder_dialog._owner_window()
+    try:
+        assert hwnd
+    finally:
+        if attached:
+            folder_dialog._user32.AttachThreadInput(attached[0], attached[1], False)
+        if hwnd:
+            folder_dialog._user32.DestroyWindow(hwnd)
+
+    # _result_path reads display name and frees COM task memory
+    freed = []
+    fake_buf = ctypes.create_unicode_buffer(r"C:\Picked\Folder")
+
+    def fake_result_method(pointer, index, *_types):
+        def call(*args):
+            if index == folder_dialog._GET_RESULT:
+                args[0]._obj.value = 1234
+            elif index == 5:
+                args[1]._obj.value = ctypes.addressof(fake_buf)
+            return 0
+        return call
+
+    monkeypatch.setattr(folder_dialog, "_method", fake_result_method)
+    monkeypatch.setattr(folder_dialog, "_release", lambda _ptr: None)
+    monkeypatch.setattr(folder_dialog, "_ole32", SimpleNamespace(CoTaskMemFree=lambda ptr: freed.append(ptr.value)))
+    assert folder_dialog._result_path(ctypes.c_void_p(1)) == r"C:\Picked\Folder"
+    assert freed == [ctypes.addressof(fake_buf)]
+    monkeypatch.undo()
+
+    # _show with valid initial folder, attached thread input, and normal completion
+    detached = []
+    destroyed = []
+    released = []
+    set_folders = []
+
+    def fake_show_method(_pointer, index, *_types):
+        def call(*args):
+            if index == folder_dialog._SET_FOLDER:
+                set_folders.append(args[0])
+            return 0
+        return call
+
+    monkeypatch.setattr(folder_dialog, "_create_dialog", lambda: ctypes.c_void_p(10))
+    monkeypatch.setattr(folder_dialog, "_configure", lambda _dlg: None)
+    monkeypatch.setattr(folder_dialog, "_shell_item", lambda _p: ctypes.c_void_p(20))
+    monkeypatch.setattr(folder_dialog, "_owner_window", lambda: (99, (1, 2)))
+    monkeypatch.setattr(folder_dialog, "_method", fake_show_method)
+    monkeypatch.setattr(folder_dialog, "_result_path", lambda _dlg: r"C:\Chosen")
+    monkeypatch.setattr(folder_dialog, "_release", lambda ptr: released.append(ptr.value))
+    monkeypatch.setattr(
+        folder_dialog,
+        "_user32",
+        SimpleNamespace(
+            AttachThreadInput=lambda a, b, f: detached.append((a, b, f)),
+            DestroyWindow=lambda h: destroyed.append(h),
+        ),
+    )
+    assert folder_dialog._show(str(tmp_path)) == r"C:\Chosen"
+    assert len(set_folders) == 1
+    assert detached == [(1, 2, False)]
+    assert destroyed == [99]
+    assert released == [20, 10]
+
+    # _show ignores OSError from _shell_item and re-raises non-cancel OSError from Show
+    monkeypatch.setattr(folder_dialog, "_shell_item", lambda _p: (_ for _ in ()).throw(OSError("bad path")))
+
+    def fake_error_show(_pointer, index, *_types):
+        def call(*_args):
+            if index == folder_dialog._SHOW:
+                raise OSError(None, "unexpected", None, 5)
+            return 0
+        return call
+
+    monkeypatch.setattr(folder_dialog, "_method", fake_error_show)
+    with pytest.raises(OSError, match="unexpected"):
+        folder_dialog._show(str(tmp_path))
+    monkeypatch.undo()
+
+    # pick_folder propagates worker exceptions
+    monkeypatch.setattr(folder_dialog, "_show", lambda _initial: (_ for _ in ()).throw(RuntimeError("dialog boom")))
+    with pytest.raises(RuntimeError, match="dialog boom"):
+        folder_dialog.pick_folder(None)
+
+
 @pytest.mark.parametrize("winerror", [-2147023673, 1223])
 def test_cancelled_folder_dialog_returns_none(monkeypatch, winerror):
     def fake_method(_pointer, index, *_types):

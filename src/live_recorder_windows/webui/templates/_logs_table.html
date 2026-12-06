@@ -1,35 +1,29 @@
 {% import "_ui.html" as ui %}
+{# ログの表：1行32px（時刻・レベル・出力元・要約）。行を開くと 要約 → 原文 の順に出す（原文は文字選択でコピーできる）。 #}
 {% set params = {"origin": origin, "level": level, "q": q, "source": source, "date_from": date_from, "date_to": date_to, "page_size": size} %}
-  <div class="panel-head"><h2 id="logs-title">ログ</h2><span class="muted">全 {{ total|num }} 件</span></div>
-  {% if report.limited or report.unavailable or report.unparsed %}
-  <div class="panel-body">
-    {% if report.limited %}<p class="notice notice-info">読取中にログが切り替わりました。この結果には含まれない行があります。</p>{% endif %}
-    {% if report.unavailable %}<p class="notice notice-info">一部のログを取得できませんでした（{{ report.unavailable|join("、") }}）。</p>{% endif %}
-    {% if report.unparsed %}<p class="notice notice-info">日時と出力元を判定できない行があります。</p>{% endif %}
-  </div>
-  {% endif %}
+<section class="section" aria-labelledby="logs-title">
+  <div class="section-head"><h2 id="logs-title" class="sr-only">ログ</h2><span class="count">全 {{ total|num }} 件</span></div>
+  {% if report.limited %}<p class="notice notice-info">読取中にログが切り替わりました。この結果には含まれない行があります。</p>{% endif %}
+  {% if report.unavailable %}<p class="notice notice-info">一部のログを取得できませんでした（{{ report.unavailable|join("、") }}）。</p>{% endif %}
+  {% if report.unparsed %}<p class="notice notice-info">日時と出力元を判定できない行があります。</p>{% endif %}
   {% if entries %}
-  <div class="table-wrap" data-preserve-scroll="logs-table" tabindex="0" role="region" aria-label="表（横にスクロールできます）">
-    <table class="table">
+  <div class="card table-wrap" data-preserve-scroll="logs-table" tabindex="0" role="region" aria-label="表（横にスクロールできます）">
+    <table class="t dense log-table">
       <caption class="sr-only">ログ一覧</caption>
-      <thead><tr><th scope="col">時刻</th><th scope="col">レベル</th><th scope="col">出力元</th><th scope="col">メッセージ</th></tr></thead>
+      <thead><tr><th scope="col">時刻</th><th scope="col">レベル</th><th scope="col">出力元</th><th scope="col">内容</th></tr></thead>
       <tbody>
         {% for e in entries %}
         <tr>
-          <td class="num nowrap">{{ e.timestamp|dt("%Y/%m/%d %H:%M:%S") }}</td>
-          <td class="nowrap">
-            {% if e.level in ("ERROR", "CRITICAL") %}{{ ui.badge("error", e.level) }}
-            {% elif e.level == "WARNING" %}{{ ui.badge("warn", e.level) }}
-            {% else %}{{ ui.badge("idle", e.level) }}{% endif %}
-          </td>
-          <td>{{ e.source }}</td>
+          <td class="num nowrap">{{ e.timestamp|dt("%m/%d %H:%M:%S") }}</td>
+          <td class="nowrap">{% if e.level in ("ERROR", "CRITICAL") %}<span class="st err">{{ e.level }}</span>{% elif e.level == "WARNING" %}<span class="st warn">{{ e.level }}</span>{% else %}<span class="st off">{{ e.level }}</span>{% endif %}</td>
+          <td class="nowrap log-source">{{ e.source }}</td>
           <td>
-            <details data-log-entry="{{ e.position }}">
+            <details class="log-entry" data-log-entry="{{ e.position }}">
               <summary>{{ e.summary }}</summary>
-              <div class="sub">{{ e.timestamp }} · {{ e.level }} · {{ e.source }} · {{ e.file }}</div>
-              <div class="log-msg" id="log-{{ loop.index }}-message">{{ e.message }}</div>
-              <button type="button" class="btn btn-sm" data-copy-target="log-{{ loop.index }}-message"
-                data-focus-key="copy-{{ e.position }}">ログ詳細をコピー</button>
+              <div class="log-detail">
+                <div class="sub muted num">{{ e.timestamp|dt("%Y/%m/%d %H:%M:%S") }} · {{ e.level }} · {{ e.source }} · {{ e.file }}</div>
+                <div class="log-msg">{{ e.message }}</div>
+              </div>
             </details>
           </td>
         </tr>
@@ -37,13 +31,14 @@
       </tbody>
     </table>
   </div>
-  {{ ui.pager("/logs", params, page, pages, total) }}
+  {{ ui.pager(logs_url, params, page, pages, total) }}
   {% elif page > pages %}
-  <div class="empty"><h2>このページにはログがありません</h2><p><a href="/logs?{{ qs(params, page=pages) }}">最後のページを表示</a></p></div>
+  <div class="card empty-state"><b>このページにはログがありません</b><a href="{{ logs_url }}?{{ qs(params, page=pages) }}">最後のページを表示</a></div>
   {% elif report.unavailable and not report.oldest %}
-  <div class="empty"><h2>ログを取得できませんでした</h2><p><a href="/logs?{{ qs(params, page=page) }}">この条件で読み直す</a></p></div>
+  <div class="card empty-state"><b>ログを取得できませんでした</b><a href="{{ logs_url }}?{{ qs(params, page=page) }}">この条件で読み直す</a></div>
   {% elif not report.oldest and not report.limited %}
-  <div class="empty"><h2>表示できるログがありません</h2></div>
+  <div class="card empty-state"><b>表示できるログがありません</b></div>
   {% else %}
-  <div class="empty"><h2>確認できた範囲に条件と一致するログはありません</h2>{% if origin or level or q or source or date_from or date_to %}<p><a href="/logs">条件を解除</a></p>{% endif %}</div>
+  <div class="card empty-state"><b>{{ "この録画に関するログは見つかりません" if session else "確認できた範囲に条件と一致するログはありません" }}</b>{% if origin or level or q or source or date_from or date_to %}<a href="{{ logs_url }}">条件を解除</a>{% endif %}</div>
   {% endif %}
+</section>

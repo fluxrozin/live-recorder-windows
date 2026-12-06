@@ -1,14 +1,26 @@
-"""書込専用の秘密保存（ルート .env）。値は返さず、設定済み／未設定だけを公開する。"""
+"""書込専用の秘密保存（ルート .env）。値は返さず、設定済み／未設定だけを公開する。
 
+値は Windows DPAPI（現在のユーザー）で暗号化して `NAME="dpapi:v1:<base64>"` として置く。ファイルは所有者だけが
+読めるACLにする。バックアップやドライブの複製からも平文が読まれないようにするためで、同じWindowsユーザーで
+なければ復号できない（別のPC・ユーザーへ移したときは「復号できません」と表示し、再入力を求める）。
+旧版の平文の値は読み込み時に暗号化して書き直す。プロセス環境変数が優先する扱いは従来どおり。
+"""
+
+import base64
 import ctypes
+import logging
 import os
 import re
 import subprocess
+import sys
 import tempfile
+import threading
 from pathlib import Path
 
 from .files import checked_local_path
 from .runtime import exclusive
+
+logger = logging.getLogger("live_recorder_windows")
 
 NAME = re.compile(r"LIVE_RECORDER_[A-Z0-9_]{1,64}")
 LABELS = {
@@ -20,6 +32,12 @@ SPEECH_LABELS = {
     "hf_token_env": "Hugging Face トークン（任意）",
 }
 ALL_LABELS = {**LABELS, **SPEECH_LABELS}
+PREFIX = "dpapi:v1:"
+_ENTROPY = "live-recorder-windows/secret/v1/"
+
+
+class SecretUnavailable(RuntimeError):
+    """DPAPI を使えない、または復号できない。"""
 
 
 def _parse(text: str) -> dict[str, str]:
@@ -31,6 +49,76 @@ def _parse(text: str) -> dict[str, str]:
     return values
 
 
+if sys.platform == "win32":
+    from ctypes import wintypes
+
+    class _Blob(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+    _CRYPTPROTECT_UI_FORBIDDEN = 0x1
+
+    def _blob(data: bytes) -> tuple[_Blob, ctypes.Array]:
+        buffer = ctypes.create_string_buffer(data, len(data))
+        return _Blob(len(data), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_char))), buffer
+
+    _crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _blob_ptr = ctypes.POINTER(_Blob)
+    _crypt32.CryptProtectData.argtypes = [
+        _blob_ptr, wintypes.LPCWSTR, _blob_ptr, ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, _blob_ptr,
+    ]
+    _crypt32.CryptProtectData.restype = wintypes.BOOL
+    _crypt32.CryptUnprotectData.argtypes = [
+        _blob_ptr, ctypes.c_void_p, _blob_ptr, ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, _blob_ptr,
+    ]
+    _crypt32.CryptUnprotectData.restype = wintypes.BOOL
+    _kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    _kernel32.LocalFree.restype = ctypes.c_void_p
+
+    def _call(function, data: bytes, entropy: bytes) -> bytes:
+        source, source_buffer = _blob(data)
+        extra, extra_buffer = _blob(entropy)
+        out = _Blob()
+        if function is _crypt32.CryptProtectData:
+            ok = function(ctypes.byref(source), "LiveRecorder secret", ctypes.byref(extra), None, None,
+                          _CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(out))
+        else:
+            ok = function(ctypes.byref(source), None, ctypes.byref(extra), None, None,
+                          _CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(out))
+        del source_buffer, extra_buffer
+        if not ok:
+            raise SecretUnavailable(f"DPAPI処理に失敗しました（WinError {ctypes.get_last_error()}）")
+        try:
+            return ctypes.string_at(out.pbData, out.cbData)
+        finally:
+            _kernel32.LocalFree(out.pbData)
+
+    def protect(name: str, value: str) -> str:
+        sealed = _call(_crypt32.CryptProtectData, value.encode("utf-8"), (_ENTROPY + name).encode("ascii"))
+        return PREFIX + base64.b64encode(sealed).decode("ascii")
+
+    def unprotect(name: str, stored: str) -> str:
+        if not stored.startswith(PREFIX):
+            return stored
+        try:
+            sealed = base64.b64decode(stored[len(PREFIX):], validate=True)
+        except ValueError as exc:
+            raise SecretUnavailable("暗号化された値の形式が不正です") from exc
+        plain = _call(_crypt32.CryptUnprotectData, sealed, (_ENTROPY + name).encode("ascii"))
+        try:
+            return plain.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise SecretUnavailable("復号した値を読めません") from exc
+else:  # 製品はWindows専用。開発環境の補助として平文のまま扱う。
+    def protect(name: str, value: str) -> str:
+        return value
+
+    def unprotect(name: str, stored: str) -> str:
+        if stored.startswith(PREFIX):
+            raise SecretUnavailable("このOSではDPAPIで保存した値を復号できません")
+        return stored
+
+
 class SecretEnvironmentLocked(ValueError):
     """プロセス環境変数が優先されている名前はファイルから変更しない。"""
 
@@ -40,20 +128,53 @@ class Secrets:
 
     def __init__(self, root: Path):
         self.path = checked_local_path(root / ".env")
+        self._write_lock = threading.Lock()  # 同じプロセス内の保存・削除は順に処理する（ファイルロックは待たない）
         self.reload()
+        self._encrypt_plaintext()
         self.stored = self._saved.copy()
 
     def get(self, name: str) -> str | None:
         return os.environ.get(name) or self.stored.get(name) or None
 
     def state(self, name: str) -> str:
-        """unset / stored / environment のいずれか（値は返さない）。"""
+        """unset / stored / environment / unreadable のいずれか（値は返さない）。"""
         if os.environ.get(name):
             return "environment"
+        if name in self._unreadable:
+            return "unreadable"
         return "stored" if self._saved.get(name) else "unset"
 
     def reload(self) -> None:
-        self._saved = _parse(self.path.read_text(encoding="utf-8")) if self.path.is_file() else {}
+        raw = _parse(self.path.read_text(encoding="utf-8")) if self.path.is_file() else {}
+        self._raw = raw
+        self._saved, self._unreadable = self._decrypt(raw)
+
+    @staticmethod
+    def _decrypt(raw: dict[str, str]) -> tuple[dict[str, str], set[str]]:
+        saved: dict[str, str] = {}
+        unreadable: set[str] = set()
+        for name, stored in raw.items():
+            if not stored:
+                continue
+            try:
+                saved[name] = unprotect(name, stored)
+            except SecretUnavailable:
+                unreadable.add(name)  # 別ユーザー・別PCへ移した値など。値は推測せず未設定扱い＋再入力の案内
+        return saved, unreadable
+
+    def _encrypt_plaintext(self) -> None:
+        """旧版の平文の値を暗号化して書き直す。書き直せなくても読み込んだ値はそのまま使う。"""
+        if sys.platform != "win32":
+            return
+        plain = [name for name, stored in self._raw.items() if stored and not stored.startswith(PREFIX)]
+        if not plain:
+            return
+        try:
+            self._rewrite(lambda name, stored: protect(name, stored) if stored and not stored.startswith(PREFIX) else stored)
+            # 名前・値は出さず、件数と例外の種類だけを残す。
+            logger.info(".env converted to DPAPI entries=%d", len(plain))
+        except (OSError, SecretUnavailable, subprocess.SubprocessError, ValueError) as exc:
+            logger.warning(".env DPAPI conversion deferred kind=%s", type(exc).__name__)
 
     def write(self, name: str, value: str | None) -> None:
         """value=None で削除。ルート .env を共通ロック下で原子的に更新し、未知行を保持する。"""
@@ -61,13 +182,38 @@ class Secrets:
             raise SecretEnvironmentLocked("プロセス環境変数が優先されているため変更できません")
         if not NAME.fullmatch(name) or (value is not None and (not value or len(value) > 512 or any(c in value for c in "\r\n\x00\"'"))):
             raise ValueError("秘密の名前または値が不正です")
+        sealed = protect(name, value) if value is not None else None
+
+        def transform(key: str, stored: str) -> str | None:
+            return sealed if key == name else stored
+
+        self._rewrite(transform, ensure=name if sealed is not None else None)
+
+    def _rewrite(self, transform, ensure: str | None = None) -> None:
+        """各秘密行を transform(name, stored) で置き換える（None なら行を消す）。未知行と順序は保つ。"""
         lock = self.path.with_name(".env.lock")
         lock.touch(exist_ok=True)
-        with exclusive(lock):
+        with self._write_lock, exclusive(lock):
             lines = self.path.read_text(encoding="utf-8").splitlines() if self.path.is_file() else []
-            kept = [line for line in lines if line.partition("=")[0].strip() != name]
-            if value is not None:
-                kept.append(f'{name}="{value}"')
+            kept: list[str] = []
+            seen = False
+            for line in lines:
+                key, separator, value = line.partition("=")
+                key = key.strip()
+                if not (separator and NAME.fullmatch(key)):
+                    kept.append(line)
+                    continue
+                if key == ensure:
+                    if seen:
+                        continue  # 重複行は1行にまとめる
+                    seen = True
+                replaced = transform(key, value.strip().strip('"'))
+                if replaced is not None:
+                    kept.append(f'{key}="{replaced}"')
+            if ensure is not None and not seen:
+                replaced = transform(ensure, "")
+                if replaced is not None:
+                    kept.append(f'{ensure}="{replaced}"')
             handle, tmp_name = tempfile.mkstemp(dir=self.path.parent, prefix=".env-pending-")
             temporary = Path(tmp_name)
             try:
@@ -77,10 +223,11 @@ class Secrets:
                     stream.flush()
                     os.fsync(stream.fileno())
                 os.replace(temporary, self.path)
-                self._saved = _parse(self.path.read_text(encoding="utf-8"))
             except BaseException:
                 temporary.unlink(missing_ok=True)
                 raise
+            self._raw = _parse(self.path.read_text(encoding="utf-8"))
+            self._saved, self._unreadable = self._decrypt(self._raw)
 
 
 def _owner_only(path: Path) -> None:

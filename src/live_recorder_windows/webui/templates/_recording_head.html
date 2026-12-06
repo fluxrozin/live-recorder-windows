@@ -1,0 +1,19 @@
+{% import "_ui.html" as ui %}
+{# 録画詳細の見出しとタブ（概要／タイムライン／ログ）。tab は表示中のタブ。 #}
+{% set tab = tab|default("overview") %}
+<div class="head rec-head">
+  {{ ui.avatar(s|who, s.platform ~ ":" ~ s.account) }}
+  <div class="cell2">
+    <h1>{{ s|who(true) }}</h1>
+    <span class="sub muted">{{ s.platform|svc }}{% if s.mode == "instant" %} · インスタント{% endif %} · {{ (s.title or "")|trim or "無題" }} · <span class="num">{{ s.started_at|dt("%Y/%m/%d %H:%M") }}</span></span>
+  </div>
+  <span class="spacer"></span>
+  {# 一覧へ戻る：概要は一覧の条件をURLで受け取る。タイムライン・ログのタブは q・page を自分の絞り込みに使うため、
+     最後に開いた録画一覧の条件（app.js がセッションに保存）があるときだけ JS が出す。 #}
+  <a class="btn btn-sm ghost" data-recordings-back="{{ s.id }}" href="{% if history_filters %}/recordings?{{ qs(history_filters) }}{% else %}/recordings{% endif %}#recording-{{ s.id }}"{% if not history_filters %} hidden{% endif %}>一覧へ戻る</a>
+</div>
+<nav class="tabs" aria-label="録画の表示">
+  <a href="/recordings/{{ s.id }}"{% if tab == "overview" %} aria-current="page"{% endif %}>概要</a>
+  <a href="/recordings/{{ s.id }}/timeline"{% if tab == "timeline" %} aria-current="page"{% endif %}>タイムライン</a>
+  <a href="/recordings/{{ s.id }}/logs"{% if tab == "logs" %} aria-current="page"{% endif %}>ログ</a>
+</nav>
