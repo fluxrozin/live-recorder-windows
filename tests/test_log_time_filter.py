@@ -145,6 +145,8 @@ def test_logs_page_filters_by_local_time(tmp_path):
         client = TestClient(service.app, base_url="http://127.0.0.1:18241")
         page = client.get("/system/logs", params={"date_from": "2026-11-02T10:00:45", "date_to": "2026-11-02T10:00:45"})
         assert page.status_code == 200
+        # 重要度の切替：DEBUG は「デバッグ」と書く（「詳細」は行の展開や詳細設定と紛れるため使わない）
+        assert ">デバッグ</a>" in page.text and ">詳細</a>" not in page.text
         assert 'type="datetime-local"' not in page.text
         assert page.text.count('data-dt-field') == 2
         assert page.text.count('href="#i-calendar"') == 2

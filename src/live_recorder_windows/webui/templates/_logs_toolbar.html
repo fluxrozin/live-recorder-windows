@@ -3,7 +3,7 @@
    録画のログタブはその録画のセッションIDで絞るため、語句の検索欄を出さない。 #}
 {% set base_q = {'origin': origin, 'q': q, 'source': source, 'date_from': date_from, 'date_to': date_to} %}
 {% set extra = (1 if source else 0) + (1 if date_from or date_to else 0) %}
-{% set level_labels = {"ERROR": "エラー", "WARNING": "警告", "INFO": "情報", "DEBUG": "詳細", "CRITICAL": "重大"} %}
+{% set level_labels = {"ERROR": "エラー", "WARNING": "警告", "INFO": "情報", "DEBUG": "デバッグ", "CRITICAL": "重大"} %}
 <form class="toolbar filters" method="get" action="{{ logs_url }}" aria-label="ログの絞り込み" data-live-filter>
   <nav class="seg" aria-label="レベル">
     <a href="{{ logs_url }}?{{ qs(base_q) }}"{% if not level %} aria-current="page"{% endif %}>すべて</a>
