@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -14,6 +16,8 @@ from uuid import uuid4
 
 from .files import checked_local_path
 from .logs import redact
+
+logger = logging.getLogger("live_recorder_windows")
 
 ALLOWED_MODELS = {
     "large-v3": {
@@ -108,6 +112,40 @@ class ModelManager:
         self.lock = threading.Lock()
         self._jobs: dict[str, dict] = {}
         self._threads: dict[str, threading.Thread] = {}
+
+    def cleanup_residue(self) -> int:
+        """起動時に、取得中断で残った `.{モデル名}.downloading-*` と `.{モデル名}.replaced-*` だけを掃除する。
+
+        命名が許可モデル名と完全一致するもののみ対象。`.replaced-*` は置換途中で最終ディレクトリが
+        無いときだけ旧版として戻し、それ以外は削除する。取得中のジョブがあれば何もしない。
+        """
+        removed = 0
+        with self.lock:
+            if any(job.get("state") == "downloading" for job in self._jobs.values()):
+                return 0
+        try:
+            if not self.models_dir.is_dir():
+                return 0
+            entries = list(self.models_dir.iterdir())
+        except OSError:
+            return 0
+        for entry in entries:
+            for name in ALLOWED_MODELS:
+                for kind in ("downloading", "replaced"):
+                    if not re.fullmatch(rf"\.{re.escape(name)}\.{kind}-[0-9a-f]{{8}}", entry.name):
+                        continue
+                    try:
+                        if not entry.is_dir() or entry.is_symlink():
+                            continue
+                        final_dir = self.model_path(name)
+                        if kind == "replaced" and not final_dir.exists():
+                            os.replace(entry, final_dir)
+                        else:
+                            shutil.rmtree(entry)
+                        removed += 1
+                    except OSError as exc:
+                        logger.warning("model residue cleanup skipped name=%s: %s", entry.name, type(exc).__name__)
+        return removed
 
     def model_path(self, name: str) -> Path:
         if name not in ALLOWED_MODELS:

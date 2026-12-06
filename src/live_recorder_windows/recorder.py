@@ -139,6 +139,7 @@ class Recorder:
         self._uncertain: dict[tuple[str, str], dict] = {}
         self.auto_holds: dict[tuple[str, str], str] = {}
         self.ticker_stop = threading.Event()
+        self.admission_closed = False
         self._reset_live_changes()
 
     # ------------------------------------------------------------ 起動・終了
@@ -284,9 +285,15 @@ class Recorder:
             except Exception as exc:
                 logger.warning("metrics refresh failed: %s", type(exc).__name__)
 
-    def shutdown(self, timeout: float | None = None) -> None:
+    def close_admission(self) -> None:
+        with self.lock:
+            self.admission_closed = True
+
+    def shutdown(self, timeout: float | None = None) -> int:
+        """停止対象を確定して終了させる。期限内に終わらなかったスレッド数を返す。"""
         self.ticker_stop.set()
         with self.lock:
+            self.admission_closed = True
             items = list(self.active.values())
         runtime_cfg = self.settings["runtime"]
         allowance = min(
@@ -303,12 +310,18 @@ class Recorder:
                 item.stop.end_reason = item.end_reason
                 item.stop.shutdown_deadline = deadline
                 item.stop.set()
+        unreclaimed = 0
         for item in items:
             if item.thread and item.thread.is_alive():
                 item.thread.join(max(0.0, deadline - time.monotonic()))
+                if item.thread.is_alive():
+                    unreclaimed += 1
+        return unreclaimed
 
     # ------------------------------------------------------------ 開始（共通経路）
     def availability(self) -> tuple[bool, str]:
+        if self.admission_closed:
+            return False, "停止処理中のため新規録画の開始を受け付けません"
         media_ready = getattr(self.target, "media_ready", None)
         if callable(media_ready):
             self.ready_media = bool(media_ready(self.settings, self.recording))
@@ -408,6 +421,8 @@ class Recorder:
     def start_auto(self, broadcast: Broadcast, streamer_id: int, *, resume_instant: bool = False) -> dict | None:
         """監視検知からの自動録画開始（インスタントと同じ共通予約・排他経路）。"""
         with self.lock:
+            if self.admission_closed:
+                return None
             if not self._flush_uncertain(broadcast.platform, broadcast.account):
                 logger.warning(
                     "auto recording skipped platform=%s account=%s reason=end_state_unpersisted",
@@ -504,15 +519,17 @@ class Recorder:
         except Exception as exc:
             error = str(exc) or type(exc).__name__
         finally:
-            reason = item.end_reason or getattr(item.stop, "end_reason", None) or (
-                "manual_stop" if item.manual_stop else ("failed" if error else "completed")
-            )
-            pending = {
-                "item_id": item.id, "manual_stop": item.manual_stop, "end_reason": reason,
-                "ended_unconfirmed": item.ended_unconfirmed, "error": error,
-            }
+            pending = None
             try:
                 with self.lock:
+                    # 終了理由は手動停止などの状態変更と同じロック内で確定する（同時停止を completed で上書きしない）。
+                    reason = item.end_reason or getattr(item.stop, "end_reason", None) or (
+                        "manual_stop" if item.manual_stop else ("failed" if error else "completed")
+                    )
+                    pending = {
+                        "item_id": item.id, "manual_stop": item.manual_stop, "end_reason": reason,
+                        "ended_unconfirmed": item.ended_unconfirmed, "error": error,
+                    }
                     self._write_end_locked(**pending)
                     self.active.pop(item.id, None)
                     self._uncertain.pop((item.platform, item.account), None)
@@ -522,7 +539,8 @@ class Recorder:
                 )
                 with self.lock:
                     self.active.pop(item.id, None)
-                    self._uncertain[(item.platform, item.account)] = pending
+                    if pending is not None:
+                        self._uncertain[(item.platform, item.account)] = pending
             if error:
                 logger.warning(
                     "capture failed platform=%s account=%s mode=%s reason=%s",
@@ -969,6 +987,16 @@ class Recorder:
             value["stopping"] = bool(active and active.stopping)
         value["live_activity"] = next((row for row in self.active_rows() if row["id"] == session_id), None) if active else None
         return value
+
+    def processing_active(self) -> bool:
+        """字幕・拡張ASSの処理中件数だけを見る軽量判定（health用。ファイルstatは行わない）。"""
+        with self.engine.connect() as connection:
+            return bool(connection.scalar(
+                sa.select(sa.func.count()).select_from(segments).where(
+                    segments.c.state == "valid",
+                    sa.or_(segments.c.speech_state == "running", segments.c.extended_ass_state == "running"),
+                ).limit(1)
+            ))
 
     def totals(self) -> dict:
         with self.engine.connect() as connection:

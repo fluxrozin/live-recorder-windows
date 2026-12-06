@@ -106,4 +106,8 @@ std::optional<int> restartDelayAt(const QList<int> &delaysSec, int index) {
     return delaysSec[index];
 }
 
+bool restartBudgetRecovered(qint64 runningSinceMs, qint64 nowMs, qint64 stableMs) {
+    return runningSinceMs >= 0 && nowMs - runningSinceMs >= stableMs;
+}
+
 }  // namespace tray

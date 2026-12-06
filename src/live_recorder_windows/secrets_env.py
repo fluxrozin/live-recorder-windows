@@ -234,7 +234,7 @@ def _owner_only(path: Path) -> None:
     buffer = ctypes.create_unicode_buffer(32768)
     size = ctypes.windll.kernel32.GetSystemDirectoryW(buffer, len(buffer))
     if not 0 < size < len(buffer):
-        raise ValueError("Windowsシステムディレクトリを確認できません")
+        raise SecretUnavailable("Windowsシステムディレクトリを確認できません")
     system = Path(buffer.value)
     result = subprocess.run(
         [str(system / "whoami.exe"), "/user", "/fo", "csv", "/nh"],
@@ -242,7 +242,7 @@ def _owner_only(path: Path) -> None:
     )
     match = re.search(rb'"(S-1-[0-9]+(?:-[0-9]+)+)"', result.stdout)
     if not match:
-        raise ValueError("現在のWindowsユーザーSIDを確認できません")
+        raise SecretUnavailable("現在のWindowsユーザーSIDを確認できません")
     sid = match[1].decode("ascii")
     subprocess.run(
         [str(system / "icacls.exe"), str(path), "/inheritance:r", "/grant:r", f"*{sid}:F"],

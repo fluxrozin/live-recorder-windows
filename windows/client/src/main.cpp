@@ -8,6 +8,7 @@
 #include <QCommandLineParser>
 #include <QCryptographicHash>
 #include <QDateTime>
+#include <QUuid>
 #include <QDesktopServices>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -104,13 +105,26 @@ void writeOwnedStopFiles(const QString &projectRoot, const QString &instanceId) 
     const QString current = QDir::cleanPath(QDir::fromNativeSeparators(projectRoot));
     if (ownerRoot.isEmpty() || ownerRoot.compare(current, Qt::CaseInsensitive) != 0)
         return;
+    // 同じフォルダの一時ファイルへ全量を書いてから、非上書きで目的名へ置く（空・書きかけを見せない）。
     const auto writeIfAbsent = [](const QString &path, const QJsonObject &body) {
         if (QFileInfo::exists(path))
             return;
-        QFile file(path);
-        if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly))
-            return;
-        file.write(QJsonDocument(body).toJson(QJsonDocument::Compact));
+        const QString temporary = path + QStringLiteral(".") + QUuid::createUuid().toString(QUuid::Id128).left(12)
+                                  + QStringLiteral(".tmp");
+        {
+            QFile file(temporary);
+            if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly))
+                return;
+            const QByteArray bytes = QJsonDocument(body).toJson(QJsonDocument::Compact);
+            if (file.write(bytes) != bytes.size() || !file.flush()) {
+                file.close();
+                QFile::remove(temporary);
+                return;
+            }
+        }
+        // QFile::rename は既存の目的名があると失敗する（上書きしない）。
+        if (!QFile::rename(temporary, path))
+            QFile::remove(temporary);
     };
     writeIfAbsent(QDir(control).filePath("stop-intent.json"), {{"instance_id", instanceId}, {"intent", "session_stop"}});
     writeIfAbsent(QDir(control).filePath("stop.json"), {{"instance_id", instanceId}});
@@ -633,6 +647,7 @@ private:
                 backendUrl_.clear();
                 recordingActive_ = -1;
                 pollTimer_.stop();
+                recoverRestartBudgetIfStable();
                 const bool budgetExhausted = retryIndex_ >= restartDelaysSec_.size();
                 if (currentVisualState_ != QLatin1String("error")) {
                     logLine(QStringLiteral("status error state=%1 code=%2 timed_out=%3 restart_allowed=%4")
@@ -698,7 +713,11 @@ private:
                 instanceId_ = newInstanceId;
                 lastOwnedInstanceId_ = instanceId_;
                 backendUrl_ = newUrl;
-                retryIndex_ = 0;
+                // 起動直後に落ちる再起動を無限に続けないよう、一定時間続けて稼働した後だけ回数を戻す。
+                if (runningSinceMs_ < 0 || instanceChanged)
+                    runningSinceMs_ = QDateTime::currentMSecsSinceEpoch();
+                if (tray::restartBudgetRecovered(runningSinceMs_, QDateTime::currentMSecsSinceEpoch(), kStableRunMs))
+                    retryIndex_ = 0;
                 manualStopExpected_ = false;
                 flushPendingLogs();
                 if (!configLoaded_) {
@@ -965,7 +984,16 @@ private:
         logLine(QStringLiteral("session stop files written; completion left to backend"));
     }
 
+    // 最後に running を観測した時刻から十分長く稼働していたなら、今回の停止は新しい障害として数え直す。
+    // 稼働中は refreshStatus が呼ばれないため、回復の判定は障害を見つけた時点（再起動を予約する直前）で行う。
+    void recoverRestartBudgetIfStable() {
+        if (tray::restartBudgetRecovered(runningSinceMs_, QDateTime::currentMSecsSinceEpoch(), kStableRunMs))
+            retryIndex_ = 0;
+        runningSinceMs_ = -1;
+    }
+
     void scheduleFiniteRestart() {
+        recoverRestartBudgetIfStable();
         statusSyncTimer_.stop();
         const auto delay = tray::restartDelayAt(restartDelaysSec_, retryIndex_);
         if (!delay) {
@@ -975,6 +1003,7 @@ private:
             return;
         }
         ++retryIndex_;
+        runningSinceMs_ = -1;
         const int sec = *delay;
         logLine(QStringLiteral("scheduling restart attempt=%1 delay=%2s").arg(retryIndex_).arg(sec));
         setVisualState("transition", QStringLiteral("LiveRecorder — %1秒後に再起動を再試行").arg(sec));
@@ -1092,7 +1121,8 @@ private:
                             QStringLiteral("HTTP応答がない所有バックエンドを停止し、残骸実行情報を整理します。進行中の録画がある場合は中断される可能性があります。続行しますか？"))) {
                         retryTimer_.stop();
                         manualStopExpected_ = true;
-                        runCli({"recovery", "stop-unresponsive", "--confirm", "--expect-instance", runtimeInstance}, shutdownTimeoutMs_ + 10000,
+                        operationInFlight_ = true;
+                        runCli({"recovery", "stop-unresponsive","--confirm", "--expect-instance", runtimeInstance}, shutdownTimeoutMs_ + 10000,
                             [this](int rc, const QByteArray &o, const QByteArray &e, bool) {
                                 const auto res = QJsonDocument::fromJson(o).object();
                                 const QString method = res.value("method").toString();
@@ -1110,12 +1140,14 @@ private:
                                     body,
                                     QStringLiteral("バックエンドの停止または整理に失敗しました。"),
                                     rc, o, e);
+                                operationInFlight_ = false;
                                 bootstrapConfig();
                             });
                     }
                 } else if (btnClearStale && clicked == btnClearStale) {
                     if (confirmDialog(QStringLiteral("残骸実行情報の整理確認"),
                             QStringLiteral("前回終了時に残存した実行情報（endpoint.json / stop.json）を整理します。続行しますか？"))) {
+                        operationInFlight_ = true;
                         runCli({"recovery", "clear-stale", "--confirm", "--expect-instance", runtimeInstance}, cliTimeoutMs_,
                             [this](int rc, const QByteArray &o, const QByteArray &e, bool) {
                                 showActionResult(
@@ -1124,6 +1156,7 @@ private:
                                     QStringLiteral("トレイメニューの「起動」からバックエンドを再開できます。"),
                                     QStringLiteral("残骸実行情報の整理に失敗しました。"),
                                     rc, o, e);
+                                operationInFlight_ = false;
                                 bootstrapConfig();
                             });
                     }
@@ -1162,6 +1195,7 @@ private:
                             bootstrapConfig();
                         });
                 } else if (btnRollback && clicked == btnRollback) {
+                    operationInFlight_ = true;
                     runCli({"recovery", "rollback", "--confirm"}, cliTimeoutMs_,
                         [this](int rc, const QByteArray &o, const QByteArray &e, bool) {
                             showActionResult(
@@ -1170,6 +1204,7 @@ private:
                                 QStringLiteral("状態を確認のうえ、トレイメニューの「起動」から再開してください。"),
                                 QStringLiteral("未完了復元の差戻しに失敗しました。"),
                                 rc, o, e);
+                            operationInFlight_ = false;
                             bootstrapConfig();
                         });
                 }
@@ -1205,12 +1240,14 @@ private:
             updates.append({QStringLiteral("paths.state_dir"), stateEdit->text().trimmed()});
         if (updates.isEmpty())
             return;
+        operationInFlight_ = true;
         applyConfigUpdates(updates, 0, QStringList());
     }
 
     void applyConfigUpdates(const QList<QPair<QString, QString>> &updates, int idx, QStringList results) {
         if (idx >= updates.size()) {
             QMessageBox::information(nullptr, QStringLiteral("設定変更結果"), results.join("\n"));
+            operationInFlight_ = false;
             bootstrapConfig();
             return;
         }
@@ -1255,6 +1292,8 @@ private:
     int shutdownTimeoutMs_ = 35000;
     QList<int> restartDelaysSec_ = {5, 15, 30};
     int retryIndex_ = 0;
+    qint64 runningSinceMs_ = -1;
+    static constexpr qint64 kStableRunMs = 60000;
 
     QHash<QString, QIcon> icons_;
     QWidget *anchor_ = nullptr;

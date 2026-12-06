@@ -10,6 +10,7 @@ import logging
 import math
 import os
 import re
+import subprocess
 import threading
 import time
 from datetime import UTC, date, datetime, timedelta
@@ -41,7 +42,7 @@ from .logs import LOG_ORIGINS, read_logs
 from .monitor import max_patrol_interval_seconds
 from .recorder import METRICS_INTERVAL_MS, MODE_LABEL, REQUEST_ID, SERVICE_LABEL, Rejected
 from .runtime import Busy
-from .secrets_env import ALL_LABELS, LABELS, SPEECH_LABELS, SecretEnvironmentLocked
+from .secrets_env import ALL_LABELS, LABELS, SPEECH_LABELS, SecretEnvironmentLocked, SecretUnavailable
 from .streamers import StreamerError, avatar_mark
 from .tiktok import USER_NOT_FOUND_REASON
 
@@ -2119,6 +2120,9 @@ class Web:
             raise Rejected(409, "認証情報を別の処理が更新中です。少し待ってから再度保存してください") from exc
         except ValueError as exc:
             raise Rejected(422, str(exc)) from exc
+        except (SecretUnavailable, OSError, subprocess.SubprocessError) as exc:
+            logger.warning("secret write unavailable ref=%s error=%s", ref, type(exc).__name__)
+            raise Rejected(503, "認証情報の保存先を利用できません。しばらくしてから再度お試しください") from None
         logger.info("credential updated ref=%s", ref)
         return {"ref": ref, "state": self.service.secrets.state(name), "restart_required": True}
 
@@ -2132,6 +2136,9 @@ class Web:
             raise Rejected(409, "認証情報を別の処理が更新中です。少し待ってから再度削除してください") from exc
         except ValueError as exc:
             raise Rejected(422, str(exc)) from exc
+        except (SecretUnavailable, OSError, subprocess.SubprocessError) as exc:
+            logger.warning("secret write unavailable ref=%s error=%s", ref, type(exc).__name__)
+            raise Rejected(503, "認証情報の保存先を利用できません。しばらくしてから再度お試しください") from None
         logger.info("credential deleted ref=%s", ref)
         return {"ref": ref, "state": self.service.secrets.state(name), "restart_required": True}
 
@@ -2528,6 +2535,8 @@ class Web:
             raise Rejected(409, str(exc)) from None
         except (RuntimeError, ValueError, OSError) as exc:
             logger.warning("session retitle failed session_id=%s: %s", session_id, exc)
+            if getattr(exc, "retitle_rollback_incomplete", False):
+                raise Rejected(409, "付け直しを完了できず、元の名前にも戻し切れていません。再起動して復旧してください。ログを確認してください") from None
             raise Rejected(409, "付け直しを完了できませんでした。元の名前に戻しています。ログを確認してください") from None
         finally:
             self.service.events.notify("history", "speech", "system")

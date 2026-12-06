@@ -57,4 +57,9 @@ RunRegistration classifyRunCommand(const QString &current, const QString &expect
 // 有限の自動再起動。index 番目の待ち秒数。上限を超えたら空。
 std::optional<int> restartDelayAt(const QList<int> &delaysSec, int index);
 
+// 自動再起動の試行回数を戻してよいか。running を観測した最初の時刻 runningSinceMs から
+// stableMs 以上続けて稼働した後だけ true（起動直後に落ちる再起動を無限に続けないため）。
+// runningSinceMs が負（未観測）のときは false。
+bool restartBudgetRecovered(qint64 runningSinceMs, qint64 nowMs, qint64 stableMs);
+
 }  // namespace tray

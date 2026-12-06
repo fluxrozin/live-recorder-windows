@@ -226,3 +226,56 @@ def test_detail_shows_button_and_api_renames(tmp_path):
         assert client.post(f"/api/v1/sessions/{'c' * 32}/retitle", headers=headers, json={}).status_code == 404
     finally:
         engine.dispose()
+
+
+def test_residual_journal_refuses_another_retitle_and_keeps_it(tmp_path):
+    engine, folder, control = _setup(tmp_path)
+    try:
+        (control / "retitle.json").write_text('{"session_id": "other", "files": []}', encoding="utf-8")
+        before = sorted(p.name for p in folder.iterdir())
+        with pytest.raises(RetitleRefused):
+            retitle_session(engine, control, SID, active_ids=set())
+        assert sorted(p.name for p in folder.iterdir()) == before
+        assert json.loads((control / "retitle.json").read_text(encoding="utf-8"))["session_id"] == "other"
+    finally:
+        engine.dispose()
+
+
+def test_retitle_lock_is_process_wide_and_journal_temporaries_are_unique(tmp_path, monkeypatch):
+    """session_work_lock はセッション単位。共通の途中経過ファイルは、別セッションでも _RETITLE_LOCK で守る。"""
+    import threading
+
+    engine, folder, control = _setup(tmp_path, second_segment=False, extended=False)
+    try:
+        temporaries: list[str] = []
+        real_replace = Path.replace
+
+        def spy(self, target):
+            if self.name.endswith(".pending"):
+                temporaries.append(self.name)
+            return real_replace(self, target)
+
+        monkeypatch.setattr(Path, "replace", spy)
+        done = threading.Event()
+        errors: list[BaseException] = []
+
+        def run():
+            try:
+                retitle_session(engine, control, SID, active_ids=set())
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+            finally:
+                done.set()
+
+        with retitle._RETITLE_LOCK:  # 別セッションの付け直しが実行中の状態
+            worker = threading.Thread(target=run)
+            worker.start()
+            assert not done.wait(0.5)  # 別セッションでも待たされる（session_work_lock だけでは止まらない）
+            assert not (control / "retitle.json").exists()
+        worker.join(30)
+        assert done.is_set() and not errors
+        assert temporaries and all(name != "retitle.json.pending" for name in temporaries)
+        assert all(name.startswith("retitle.json.") and name.endswith(".pending") for name in temporaries)
+        assert len(set(temporaries)) == len(temporaries)
+    finally:
+        engine.dispose()

@@ -1445,3 +1445,74 @@ def test_read_apis_cover_sessions_models_and_reconcile(tmp_path):
         assert finished is not None
     finally:
         engine.dispose()
+
+
+def test_stopping_service_rejects_mutations_and_secret_store_failure_is_503(tmp_path, monkeypatch):
+    from live_recorder_windows.secrets_env import SecretUnavailable
+
+    target, settings, recording = _dedicated(tmp_path, 18186)
+    data, state, _ = target.directories(settings)
+    engine = open_database(data / "live-recorder.sqlite3", 5000)
+    try:
+        service = Service(target, settings, engine, True, recording, data_dir=data, state_dir=state)
+        port = settings["server"]["web_port"]
+        client = TestClient(service.app, base_url=f"http://127.0.0.1:{port}")
+        headers = {"X-CSRF-Token": service.csrf, "Origin": f"http://127.0.0.1:{port}"}
+
+        def unavailable(name, value):
+            raise SecretUnavailable("DPAPI処理に失敗しました")
+
+        monkeypatch.setattr(service.secrets, "write", unavailable)
+        ref = next(iter(__import__("live_recorder_windows.secrets_env", fromlist=["ALL_LABELS"]).ALL_LABELS))
+        for method, body in (("put", {"value": "dummy-value"}), ("delete", None)):
+            response = getattr(client, method)(f"/api/v1/credentials/{ref}", headers=headers, **({"json": body} if body else {}))
+            assert response.status_code == 503 and "dummy-value" not in response.text
+
+        service.stopping = True
+        blocked = client.post("/api/v1/sessions/instant", json={"url": "https://www.tiktok.com/@x/live", "request_id": "r" * 16}, headers=headers)
+        assert blocked.status_code == 503 and "停止処理中" in blocked.text
+        assert service.recorder.active == {}
+        stopping = client.put(f"/api/v1/credentials/{ref}", json={"value": "dummy-value"}, headers=headers)
+        assert stopping.status_code == 503 and "停止処理中" in stopping.text
+    finally:
+        engine.dispose()
+
+
+def test_stop_file_read_tolerates_empty_or_broken_json(tmp_path):
+    target, settings, recording = _dedicated(tmp_path, 18187)
+    data, state, _ = target.directories(settings)
+    engine = open_database(data / "live-recorder.sqlite3", 5000)
+    try:
+        service = Service(target, settings, engine, True, recording, data_dir=data, state_dir=state)
+        stop_file = target.stop_file
+        stop_file.parent.mkdir(parents=True, exist_ok=True)
+        assert service._stop_file_requested() is False  # ファイル無し
+        for content in ("", "{", "[1]", '{"instance_id": "other"}'):
+            stop_file.write_text(content, encoding="utf-8")
+            assert service._stop_file_requested() is False
+        stop_file.write_text(json.dumps({"instance_id": service.instance_id}), encoding="utf-8")
+        assert service._stop_file_requested() is True
+    finally:
+        engine.dispose()
+
+
+def test_secret_write_environment_failure_is_503_but_invalid_input_stays_422(tmp_path, monkeypatch):
+    from live_recorder_windows import secrets_env
+
+    target, settings, recording = _dedicated(tmp_path, 18188)
+    data, state, _ = target.directories(settings)
+    engine = open_database(data / "live-recorder.sqlite3", 5000)
+    try:
+        service = Service(target, settings, engine, True, recording, data_dir=data, state_dir=state)
+        port = settings["server"]["web_port"]
+        client = TestClient(service.app, base_url=f"http://127.0.0.1:{port}")
+        headers = {"X-CSRF-Token": service.csrf, "Origin": f"http://127.0.0.1:{port}"}
+        ref = next(iter(secrets_env.ALL_LABELS))
+        # SIDを取得できない環境（whoami の出力が想定外）。入力ではなく環境の問題なので 503。
+        monkeypatch.setattr(secrets_env.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=b"", returncode=0))
+        broken = client.put(f"/api/v1/credentials/{ref}", headers=headers, json={"value": "dummy-value"})
+        assert broken.status_code == 503 and "dummy-value" not in broken.text
+        invalid = client.put(f"/api/v1/credentials/{ref}", headers=headers, json={"value": "bad\nvalue"})
+        assert invalid.status_code == 422
+    finally:
+        engine.dispose()

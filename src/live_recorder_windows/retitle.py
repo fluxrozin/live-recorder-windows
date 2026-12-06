@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from pathlib import Path
+from uuid import uuid4
 
 import sqlalchemy as sa
 
@@ -31,6 +33,8 @@ from .runtime import json_bytes, read_json
 logger = logging.getLogger("live_recorder_windows")
 
 JOURNAL = "retitle.json"
+# 途中経過は全セッション共通の1ファイルなので、プロセス内では付け直しを直列化する。
+_RETITLE_LOCK = threading.Lock()
 FILE_COLUMNS = (
     ("path", "volume_id", "file_id"),
     ("srt_path", "srt_volume_id", "srt_file_id"),
@@ -61,7 +65,7 @@ def _write_journal(control: Path, value: dict | None) -> None:
         path.unlink(missing_ok=True)
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".pending")
+    temporary = path.with_name(f"{path.name}.{uuid4().hex[:12]}.pending")
     with temporary.open("wb") as stream:
         stream.write(json_bytes(value))
         stream.flush()
@@ -204,9 +208,11 @@ def _committed_in_db(engine, plan: dict) -> bool:
 
 def retitle_session(engine, control: Path, session_id: str, *, active_ids: set[str], busy: bool = False) -> dict:
     """付け直しを実行し、結果（新旧の語幹と改名したファイル数）を返す。"""
-    with session_work_lock(session_id):
+    with _RETITLE_LOCK, session_work_lock(session_id):
         if not reconcile_subtitle_replacements(engine, session_id):
             raise RetitleRefused("字幕の置き換えが途中のまま残っているため、照合が終わってから操作してください")
+        if _journal_path(control).exists():
+            raise RetitleRefused("前回の付け直しの途中経過が残っています。再起動して復旧してから操作してください")
         plan = plan_retitle(engine, session_id, active_ids=active_ids, busy=busy)
         plan["phase"] = "renaming"
         _write_journal(control, plan)
@@ -214,9 +220,12 @@ def retitle_session(engine, control: Path, session_id: str, *, active_ids: set[s
             for item in plan["files"]:
                 move_owned(Path(item["src"]), Path(item["dst"]), tuple(item["id"]))
             _commit(engine, plan)
-        except BaseException:
+        except BaseException as exc:
             stuck = _rollback(plan)
-            if not stuck:
+            if stuck:
+                # 途中経過は残す（起動時復旧が続きを試す）。呼び出し側が文言を変えられるよう印を付ける。
+                exc.retitle_rollback_incomplete = True  # type: ignore[attr-defined]
+            else:
                 _write_journal(control, None)
             raise
         _write_journal(control, None)

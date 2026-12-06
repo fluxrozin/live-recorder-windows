@@ -368,6 +368,7 @@ def save_comments(engine, session_id: str, events: list[Comment], *, batch_size:
     if isinstance(raw_start, str) and raw_start:
         origin = datetime.fromisoformat(raw_start)
     total_inserted = 0
+    dropped = 0
     for start in range(0, len(events), step):
         chunk = events[start:start + step]
         rows = [
@@ -384,6 +385,14 @@ def save_comments(engine, session_id: str, events: list[Comment], *, batch_size:
             for event in chunk
         ]
         with engine.begin() as connection:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            closed = connection.execute(
+                sa.select(sessions.c.converged_at, sessions.c.ended_at).where(sessions.c.id == session_id)
+            ).first()
+            if closed is None or closed.converged_at is not None or closed.ended_at is not None:
+                # 期限超過で置き去りにした収集の後着書込みは、収束済みセッションへ入れない（受信境界）。
+                dropped += len(rows)
+                continue
             result = connection.execute(statement, rows)
             inserted = max(0, result.rowcount)
             duplicates = max(0, len(rows) - inserted)
@@ -397,6 +406,8 @@ def save_comments(engine, session_id: str, events: list[Comment], *, batch_size:
                 )
             )
         total_inserted += inserted
+    if dropped:
+        logger.warning("late comments rejected after convergence session=%s count=%d", session_id[:8], dropped)
     return total_inserted
 
 

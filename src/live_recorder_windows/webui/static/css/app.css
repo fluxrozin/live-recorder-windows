@@ -781,6 +781,11 @@ details.fold > :not(summary) { margin: 0 18px 14px; }
 @media (width < 1440px) { .streamer-table .monitor-reason { max-width: 130px; } }
 /* 詳細パネルを横に並べている間（1280px以上）も、状態の理由の幅を絞って一覧の横あふれを避ける */
 .split.has-panel .streamer-table .monitor-reason { max-width: 130px; }
+/* 1280〜1439px で詳細パネルを開くと一覧が約93px横にあふれるため、名前と状態の理由の幅だけを絞る（全文はパネルで読める） */
+@media (1280px <= width < 1440px) {
+  .split.has-panel .t.streamer-table .who .cell2 { min-width: 5rem; max-width: 8rem; }
+  .split.has-panel .streamer-table .monitor-reason { max-width: 80px; }
+}
 /* 1280px未満：録画一覧のサイズ列を畳む（録画の詳細で確認できる） */
 @media (width < 1280px) { .col-size { display: none; } }
 /* 1280px未満：検索結果の「録画」列は長い配信者名を省略して、表の横あふれを避ける */

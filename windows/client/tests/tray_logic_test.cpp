@@ -160,6 +160,37 @@ private slots:
         QVERIFY(!tray::restartDelayAt(delays, 3).has_value());
         QVERIFY(!tray::restartDelayAt(delays, -1).has_value());
     }
+
+    void restartBudgetRecoversOnlyAfterStableRun() {
+        const qint64 stable = 60000;
+        QVERIFY(!tray::restartBudgetRecovered(-1, 100000, stable));      // 未観測
+        QVERIFY(!tray::restartBudgetRecovered(1000, 1000, stable));      // 観測直後
+        QVERIFY(!tray::restartBudgetRecovered(1000, 60999, stable));     // 安定時間の手前
+        QVERIFY(tray::restartBudgetRecovered(1000, 61000, stable));      // ちょうど安定時間
+        QVERIFY(tray::restartBudgetRecovered(0, 120000, stable));
+    }
+
+    // main.cpp の recoverRestartBudgetIfStable と同じ手順：障害を見つけた時点で、最後の running 観測からの稼働時間で判定する。
+    void failureAfterLongRunRestartsFromIndexZeroButQuickFailuresAdvance() {
+        const qint64 stable = 60000;
+        int retryIndex = 2;
+        qint64 runningSince = -1;
+        const auto onFailure = [&](qint64 now) {
+            if (tray::restartBudgetRecovered(runningSince, now, stable))
+                retryIndex = 0;
+            runningSince = -1;
+            ++retryIndex;
+        };
+        runningSince = 1000;       // 再起動後に running を観測
+        onFailure(1000 + 3600000); // 1時間稼働してから落ちた
+        QCOMPARE(retryIndex, 1);   // 0から数え直す
+        runningSince = 5000;
+        onFailure(5000 + 20000);   // 20秒で落ちた
+        QCOMPARE(retryIndex, 2);   // 数が進む
+        runningSince = 90000;
+        onFailure(90000 + 59000);  // 59秒で落ちた
+        QCOMPARE(retryIndex, 3);
+    }
 };
 
 QTEST_GUILESS_MAIN(TrayLogicTest)

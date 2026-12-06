@@ -698,7 +698,8 @@ class SubtitlePipeline:
             next_wake = min(self._deferred_extended_ass.values())
         return min(5.0, max(0.1, next_wake - time.monotonic()))
 
-    def stop(self, timeout: float | None = None) -> None:
+    def stop(self, timeout: float | None = None) -> int:
+        """字幕処理を止める。期限内に回収できなかったワーカー数（0または1）を返す。"""
         self._stop.set()
         with self._lock:
             self._deferred_extended_ass.clear()
@@ -709,6 +710,7 @@ class SubtitlePipeline:
         if self._thread:
             self._thread.join(timeout=budget)
         self._recover_interrupted_extended_ass("停止要求により拡張ASS処理を中断しました")
+        return 1 if self._thread is not None and self._thread.is_alive() else 0
 
     def recover_pending(self, *, include_running: bool = True) -> int:
         """未投入・未完了字幕（収束済みセッション）を検出して再投入する（要求§7.8）。"""

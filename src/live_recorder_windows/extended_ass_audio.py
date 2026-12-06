@@ -280,29 +280,40 @@ def effective_speech_ms(
 def agglomerative_cosine_clusters(embeddings: np.ndarray, threshold: float) -> list[list[int]]:
     """L2正規化重心同士のコサイン類似度で併合する貪欲凝集クラスタリング（大きいクラスタ順）。
 
-    併合ごとに重心の類似度行列を再計算するため O(n^3)。呼び出し側で件数上限を設ける。
+    類似度行列を最初に1回だけ作り、併合ごとに併合先の行・列だけを増分更新する（併合ごとの全再計算はしない）。
+    併合対象の選択順（行優先の最初の最大値）は全再計算方式と同じ。
     """
     n = int(embeddings.shape[0])
     if n == 0:
         return []
     normed = np.stack([l2_normalize(embeddings[i]) for i in range(n)], axis=0)
-    clusters: list[list[int]] = [[i] for i in range(n)]
-    centroids: list[np.ndarray] = [normed[i] for i in range(n)]
-    while len(clusters) > 1:
-        mat = np.stack(centroids, axis=0)
-        sim = mat @ mat.T
-        np.fill_diagonal(sim, -2.0)
+    members: list[list[int] | None] = [[i] for i in range(n)]
+    centroids = normed.copy()
+    sim = centroids @ centroids.T
+    np.fill_diagonal(sim, -2.0)
+    alive = n
+    mask = np.ones(n, dtype=bool)
+    while alive > 1:
         flat = int(np.argmax(sim))
-        i, j = divmod(flat, len(clusters))
+        i, j = divmod(flat, n)
         if float(sim[i, j]) < threshold:
             break
         if i > j:
             i, j = j, i
-        merged = clusters[i] + clusters[j]
-        clusters[i] = merged
+        merged = members[i] + members[j]
+        members[i] = merged
+        members[j] = None
         centroids[i] = l2_normalize(np.mean(normed[merged], axis=0))
-        clusters.pop(j)
-        centroids.pop(j)
+        mask[j] = False
+        row = centroids @ centroids[i]
+        row[~mask] = -np.inf
+        sim[i, :] = row
+        sim[:, i] = row
+        sim[i, i] = -2.0
+        sim[j, :] = -np.inf
+        sim[:, j] = -np.inf
+        alive -= 1
+    clusters = [m for m in members if m is not None]
     clusters.sort(key=len, reverse=True)
     return clusters
 

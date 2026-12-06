@@ -231,7 +231,10 @@ class Service:
                     )
                 if self.last_retention.get("state") == "held" and self.last_retention != previous:
                     self.events.notify("dashboard", "system")
-                if self.last_retention.get("deleted", 0) or self.last_retention.get("deferred", 0):
+                deleted = self.last_retention.get("deleted", 0)
+                deferred = self.last_retention.get("deferred", 0)
+                # 保留が続くだけの周期では通知せず、削除が起きたか保留件数が変わったときだけ知らせる。
+                if deleted or (deferred and deferred != (previous or {}).get("deferred", 0)):
                     self.events.notify("history", "dashboard", "speech", "system")
             except Exception as exc:
                 logger.warning("maintenance loop error: %s", exc)
@@ -278,6 +281,8 @@ class Service:
                 return self._secure(JSONResponse(error_body(403, "別サイトからの操作は受け付けません"), status_code=403), request)
             if not any(request.method == method and pattern.fullmatch(request.url.path) for method, pattern in MUTATIONS):
                 return self._secure(JSONResponse(error_body(405, "この操作は公開されていません"), status_code=405), request)
+            if self.stopping:
+                return self._secure(JSONResponse(error_body(503, "停止処理中のため操作を受け付けません"), status_code=503), request)
             try:
                 self.web.authorize(request)
                 length = request.headers.get("content-length", "0")
@@ -306,6 +311,11 @@ class Service:
                 logger.debug("streamlink health read failed", exc_info=True)
         if not ready:
             count = None
+        try:
+            processing_active = self.recorder.processing_active()
+        except Exception:
+            logger.debug("processing state read failed", exc_info=True)
+            processing_active = False
         recording_ok = self.recorder.availability()[0]
         maint_req = read_maintenance_request(self.target)
         maint_kind = maint_req.get("kind") if isinstance(maint_req, dict) else None
@@ -324,10 +334,7 @@ class Service:
             "recording_count": count,
             "streamlink_warning_services": streamlink_warning_services,
             "refresh_slow_ms": self.settings["web"]["refresh_slow_ms"],
-            "processing_active": bool(
-                (totals := self.recorder.totals()).get("speech_running", 0) > 0
-                or totals.get("extended_ass_running", 0) > 0
-            ),
+            "processing_active": processing_active,
             "maintenance_pending": maint_kind is not None,
             "maintenance_kind": maint_kind,
             "heartbeat_state": hb_state,
@@ -345,6 +352,16 @@ class Service:
             return False
         return False
 
+    def _stop_file_requested(self) -> bool:
+        """自分宛ての停止要求ファイルがあるか。空・書きかけ・不正JSONは「まだ無い」として次周期で読み直す。"""
+        try:
+            if not self.target.stop_file.exists():
+                return False
+            request = read_json(self.target.stop_file)
+        except (OSError, ValueError):
+            return False
+        return isinstance(request, dict) and request.get("instance_id") == self.instance_id
+
     async def serve(self, sock):
         self._session_handler = install_session_stop_handler(self._session_stop)
         self.events.loop = asyncio.get_running_loop()
@@ -354,6 +371,10 @@ class Service:
         )
         server = uvicorn.Server(config)
         self.recorder.start_ticker()
+        try:
+            self.models.cleanup_residue()
+        except Exception:
+            logger.warning("model residue cleanup failed", exc_info=True)
         self.subtitles.start()
         self.monitor.start()
         self._maint_thread = threading.Thread(target=self._maintenance_loop, name="maintenance", daemon=True)
@@ -373,12 +394,10 @@ class Service:
                     server.should_exit = True
                     break
                 session = self._session_budget()
-                requested = False
-                if self.target.stop_file.exists():
-                    request = read_json(self.target.stop_file)
-                    requested = request.get("instance_id") == self.instance_id
+                requested = self._stop_file_requested()
                 if session or requested:
                     self.stopping = True
+                    self.recorder.close_admission()
                     logger.info(
                         "graceful stop requested instance_id=%s session=%s", self.instance_id, session,
                     )
@@ -427,16 +446,28 @@ class Service:
                 errors.append(exc)
                 logger.error("%s stop failed: %s", label, redact(str(exc)))
 
+        unreclaimed = {"recorder": 0, "subtitles": 0}
+
+        def _recorder_stop() -> None:
+            unreclaimed["recorder"] = int(self.recorder.shutdown(deadline - time.monotonic()) or 0)
+
+        def _subtitles_stop() -> None:
+            unreclaimed["subtitles"] = int(self.subtitles.stop(max(0.05, deadline - time.monotonic())) or 0)
+
         threads = [
-            threading.Thread(target=_join, args=("recorder", lambda: self.recorder.shutdown(deadline - time.monotonic())), daemon=True),
-            threading.Thread(target=_join, args=("subtitles", lambda: self.subtitles.stop(max(0.05, deadline - time.monotonic()))), daemon=True),
+            threading.Thread(target=_join, args=("recorder", _recorder_stop), daemon=True),
+            threading.Thread(target=_join, args=("subtitles", _subtitles_stop), daemon=True),
         ]
         for thread in threads:
             thread.start()
         for thread in threads:
             thread.join(max(0.0, deadline - time.monotonic()))
-        if any(thread.is_alive() for thread in threads) or errors:
-            logger.error("shutdown budget exhausted or a worker stop failed instance_id=%s", self.instance_id)
+        if any(thread.is_alive() for thread in threads) or errors or any(unreclaimed.values()):
+            logger.error(
+                "shutdown budget exhausted or a worker stop failed instance_id=%s unreclaimed_recorder=%d "
+                "unreclaimed_subtitles=%d stop_errors=%d",
+                self.instance_id, unreclaimed["recorder"], unreclaimed["subtitles"], len(errors),
+            )
 
 
 def start(target: Target, *, auto_restart: bool = False):

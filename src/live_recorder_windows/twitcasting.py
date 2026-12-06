@@ -654,6 +654,16 @@ def resolve_pubsub_ws_url(movie_id: str, *, timeout: float = 15.0, http_client: 
             client.close()
 
 
+class _HelperStop:
+    """匿名番号補助専用の停止。収集全体の停止か、補助専用Eventのどちらかで止まる。"""
+
+    def __init__(self, outer, local: threading.Event):
+        self._outer, self._local = outer, local
+
+    def is_set(self) -> bool:
+        return self._local.is_set() or self._outer.is_set()
+
+
 def run_anonymous_ws_helper(
     engine, session_id: str, movie_id: str, ws_url: str | None, settings: dict, stop, *,
     pending_numbers: dict[str, int] | None = None, connect_fn=None, resolve_fn=None,
@@ -784,10 +794,12 @@ def record_live(
             pending_anon: dict[str, int] = {}
             ws_thread = None
             session_key = active_id[0]
+            helper_local_stop = threading.Event()
+            helper_stop = _HelperStop(comment_stop, helper_local_stop)
             if http_client is None or ws_url is not None:
                 ws_thread = threading.Thread(
                     target=run_anonymous_ws_helper,
-                    args=(engine, session_key, movie.external_id, ws_url, settings, comment_stop),
+                    args=(engine, session_key, movie.external_id, ws_url, settings, helper_stop),
                     kwargs={"pending_numbers": pending_anon, "budget": budget},
                     name=f"tc-anon-ws-{session_key[:8]}",
                     daemon=True,
@@ -815,6 +827,8 @@ def record_live(
                     engine=engine, session_id=active_id[0],
                 )
             finally:
+                # 収集が自力で終わっても補助の接続・予算消費を続けさせない（専用Eventを先に立てる）。
+                helper_local_stop.set()
                 if ws_thread is not None:
                     ws_thread.join(timeout=2.0)
 
