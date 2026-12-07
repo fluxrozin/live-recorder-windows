@@ -31,6 +31,7 @@ struct HealthView {
     bool ready = false;
     bool maintenancePending = false;
     bool restartRequested = false;  // 保守の再起動要求（実行中の操作が無いときだけ呼び出し側が安全再起動する）
+    bool restoreRequested = false;  // 管理画面で選ばれたDB復元の要求（停止→復元→再起動を呼び出し側が行う）
     QStringList warnings;      // Streamlink 経路の連続失敗があるサービス（表示名）
     QStringList newlyDegraded;  // 前回から新たに加わったもの（通知対象）
 };

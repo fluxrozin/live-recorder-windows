@@ -66,8 +66,8 @@ def test_old_operating_config_gets_notification_defaults_without_changing_values
     assert partial.unwrap()["notifications"]["low_disk_space"] is True
 
 
-def test_settings_meta_lists_sixteen_main_keys_with_a_notification_category():
-    assert len(meta.FIELDS) == 16
+def test_settings_meta_lists_seventeen_main_keys_with_a_notification_category():
+    assert len(meta.FIELDS) == 17
     category = meta.CATEGORIES.index("通知")
     keys = [field[0] for field in meta.FIELDS if field[3] == category]
     assert keys == [f"notifications.{kind}" for kind in KINDS]

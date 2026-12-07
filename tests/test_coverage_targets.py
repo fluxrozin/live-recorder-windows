@@ -101,7 +101,7 @@ def test_cli_reads_and_writes_a_stopped_dedicated_root(tmp_path, capsys):
     assert cli.main([*args, "config", "set", "logging.log_level", "INFO"]) == 0
     assert cli.main([*args, "config", "show", "--effective", "--json"]) == 0
     assert cli.main([*args, "recovery", "inspect", "--json"]) == 0
-    assert cli.main([*args, "recovery", "restore", str(tmp_path / "missing.sqlite3"), "--confirm"]) == 1
+    assert cli.main([*args, "recovery", "restore", "--confirm"]) == 1  # 復元要求が無い
     assert cli.main([*args, "config", "set", "logging.log_level", "NOPE"]) == 1
     assert cli.main([*args, "diagnose", "--json"]) in {0, 1, 2}
 

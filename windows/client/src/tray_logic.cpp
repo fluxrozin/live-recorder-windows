@@ -82,6 +82,8 @@ HealthView interpretHealth(const QJsonObject &health, const QString &instanceId,
     view.maintenancePending = health.value("maintenance_pending").toBool(false);
     view.restartRequested = view.maintenancePending
         && health.value("maintenance_kind").toString() == QLatin1String("restart");
+    view.restoreRequested = view.maintenancePending
+        && health.value("maintenance_kind").toString() == QLatin1String("restore");
     if (!health.value("recording_active").isBool()) {
         view.kind = HealthView::Kind::Unknown;
         view.stateKey = QStringLiteral("error");

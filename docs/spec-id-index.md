@@ -125,7 +125,7 @@
 | 15.2.1         | 15.2.1 単一実行方式とデータ保護                                         | [windows-spec.md](windows-spec.md#r-15-2-1)               |
 | 15.2.1 CLI     | CLIとstatus JSON                                                        | [windows-spec.md](windows-spec.md#r-15-2-1-cli)           |
 | 15.2.1 外部枠  | 外部通信排他と永続予算                                                  | [capture-spec.md](capture-spec.md#r-15-2-1-budget)        |
-| 15.2.1 復元    | 停止中DB復元                                                            | [storage-spec.md](storage-spec.md#r-15-2-1-restore)       |
+| 15.2.1 復元    | DBの自動バックアップと停止中復元                                        | [storage-spec.md](storage-spec.md#r-15-2-1-restore)       |
 | 15.3           | 15.3 Windows固有の運用・プロセス管理                                    | [windows-spec.md](windows-spec.md#r-15-3)                 |
 | 15.4           | 15.4 Windowsネイティブクライアント（初期必須）                          | [tray-spec.md](tray-spec.md#r-15-4)                       |
 | 15.4.1         | 15.4.1 トレイ操作と状態                                                 | [tray-spec.md](tray-spec.md#r-15-4-1)                     |
@@ -561,7 +561,7 @@ AGENTS.mdは共通行動規範を一元管理し、製品仕様や作業群の�
 | 外部配信・録画・コメント・外部枠         | [capture-spec.md](capture-spec.md)                                                                     |
 | 字幕自動処理・再生成                     | [subtitle-spec.md](subtitle-spec.md)                                                                   |
 | 媒体保全・DB・削除・復元                 | [storage-spec.md](storage-spec.md)                                                                     |
-| 102キー・主要16キー・秘密                 | [settings-spec.md](settings-spec.md)                                                                   |
+| 103キー・主要17キー・秘密                 | [settings-spec.md](settings-spec.md)                                                                   |
 | 画面・情報設計・比較採用の固定結果       | [ui-spec.md](ui-spec.md)                                                                               |
 | 共通デザイン・状態・アクセシビリティ設計 | [design-system.md](design-system.md)                                                                   |
 | Web技術・HTTP・SSE・操作照合             | [web-spec.md](web-spec.md)                                                                             |

@@ -512,6 +512,9 @@ class Web:
         app.add_api_route("/api/v1/sessions/{session_id}/retitle", self.api_session_retitle, methods=["POST"])
         app.add_api_route("/api/v1/storage/reconcile", self.api_reconcile_start, methods=["POST"], status_code=202)
         app.add_api_route("/api/v1/storage/reconcile/cancel", self.api_reconcile_cancel, methods=["POST"])
+        app.add_api_route("/api/v1/backups", self.api_backup_create, methods=["POST"], status_code=201)
+        app.add_api_route("/api/v1/backups/restore", self.api_backup_restore, methods=["POST"], status_code=202)
+        app.add_api_route("/api/v1/backups/restore", self.api_backup_restore_cancel, methods=["DELETE"])
         app.add_api_route("/api/v1/storage/migrations", self.api_migration_start, methods=["POST"], status_code=202)
         app.add_api_route("/api/v1/storage/migrations/cancel", self.api_migration_cancel, methods=["POST"])
         app.add_api_route("/api/v1/streamers", self.api_streamer_create, methods=["POST"], status_code=201)
@@ -1861,7 +1864,7 @@ class Web:
             cap=capacity, capacity=capacity, summary=summary, failures=list(self.recorder.failures),
             reconcile=self.service.reconciler.latest(),
             migration=self.service.migrator.latest(), migration_pending=await asyncio.to_thread(self.service.migrator.pending),
-            diag=diag_payload, resources=resources,
+            diag=diag_payload, resources=resources, backup=await asyncio.to_thread(self.backup_model),
         )
 
     async def partial_system_resources(self, request: Request):
@@ -1880,7 +1883,67 @@ class Web:
             "_system_storage.html", sys=self.system_model(with_retry=False), capacity=capacity, summary=await self.dashboard_diagnostics(),
             reconcile=self.service.reconciler.latest(),
             migration=self.service.migrator.latest(), migration_pending=await asyncio.to_thread(self.service.migrator.pending),
+            backup=await asyncio.to_thread(self.backup_model),
         )
+
+    def backup_model(self) -> dict:
+        """システム画面のDBバックアップ欄：保存先・世代一覧（要約付き）・直近の結果・復元の待ち状態。"""
+        settings, target = self.service.settings, self.service.target
+        error = None
+        try:
+            items = maint_svc.list_backups(maint_svc.backup_directory(settings), summarize=True)
+        except (OSError, ValueError):
+            items, error = [], "バックアップ先を確認できません。設定の「DBのバックアップ先」を確かめてください"
+        staged = maint_svc.read_maintenance_request(target)
+        staged = staged if staged and staged.get("kind") == "restore" else None
+        staged_label = None
+        if staged:
+            created = next((item["created_at"] for item in items if item["name"] == staged.get("backup_name")), None)
+            staged_label = f"{self.dt(created)} のバックアップ" if created else "選んだバックアップ"
+        return {
+            "dir": settings["paths"]["backup_dir"], "entries": items, "keep": maint_svc.BACKUP_KEEP,
+            "last": self.service.last_backup, "error": error, "staged": staged, "staged_label": staged_label,
+            "restore_pending": target.has_pending_restore(),
+        }
+
+    async def api_backup_create(self, request: Request):
+        try:
+            result = await asyncio.to_thread(self.service.run_backup)
+        except RuntimeError as exc:
+            raise Rejected(409, str(exc)) from None
+        return result
+
+    async def api_backup_restore(self, request: Request):
+        body = await self.read_json(request)
+        name = body.get("name")
+        if set(body) != {"name"} or type(name) is not str:
+            raise Rejected(422, "復元するバックアップを指定してください")
+        if self.service.stopping:
+            raise Rejected(409, "停止処理中のため復元を受け付けられません")
+        if self.service.migrator.running:
+            raise Rejected(409, "保存先の移行中は復元を受け付けられません。完了してからやり直してください")
+        target = self.service.target
+        try:
+            await asyncio.to_thread(
+                maint_svc.stage_backup_restore, target, self.service.settings,
+                instance_id=self.service.instance_id, config_revision=self.service.config_generation or "", name=name,
+            )
+        except FileNotFoundError as exc:
+            raise Rejected(404, str(exc)) from None
+        except ValueError as exc:
+            raise Rejected(422, str(exc)) from None
+        except RuntimeError as exc:
+            raise Rejected(409, str(exc)) from None
+        logger.info("database restore staged backup=%s", name)
+        self.service.events.notify("system")
+        return {"state": "staged", "name": name}
+
+    async def api_backup_restore_cancel(self, request: Request):
+        cancelled = await asyncio.to_thread(maint_svc.cancel_staged_restore, self.service.target)
+        if cancelled:
+            logger.info("database restore request cancelled")
+            self.service.events.notify("system")
+        return {"cancelled": cancelled}
 
     async def partial_system_config(self, request: Request):
         return self.render("_system_config.html", sys=self.system_model(with_retry=False), diag=await self.diagnostic_snapshot())
@@ -2087,11 +2150,12 @@ class Web:
             if (expanding or (after["storage"]["auto_delete_enabled"] and not approved)) and not confirm_expansion:
                 raise Rejected(409, "自動削除の対象が広がるため明示確認が必要です",
                                fields={"confirm_retention_expansion": "保存期限または容量条件を確認してください"})
-            if "paths.recording_root" in values:
-                try:
-                    checked_local_path(configured_path(after["paths"]["recording_root"]))
-                except ValueError as exc:
-                    raise Rejected(422, "入力を確認してください", fields={"paths.recording_root": str(exc)}) from exc
+            for path_key in ("paths.recording_root", "paths.backup_dir"):
+                if path_key in values:
+                    try:
+                        checked_local_path(configured_path(meta.lookup(after, path_key)))
+                    except (ValueError, OSError) as exc:
+                        raise Rejected(422, "入力を確認してください", fields={path_key: str(exc)}) from exc
 
         try:
             merged = self._atomic_update_toml_locked(_apply, retention_changed=retention_changed)

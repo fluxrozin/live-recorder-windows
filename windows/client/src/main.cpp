@@ -686,6 +686,12 @@ private:
                     onStart(false);
                     return;
                 }
+                if (maintPending && maintKind == "restore") {
+                    // 停止中に残った復元要求は、ここで実行する（起動はしない：止めたのは利用者のため）
+                    executeStagedRestore(false);
+                    if (operationInFlight_)
+                        return;
+                }
                 if (wasRunning && restartAllowed && !manualStopExpected_ && !maintenanceMode_) {
                     scheduleFiniteRestart();
                     return;
@@ -730,6 +736,11 @@ private:
                     logLine(QStringLiteral("staged restart request detected; executing safe restart"));
                     onStop(true, false);
                     return;
+                }
+                if (maintPending && maintKind == "restore" && !operationInFlight_) {
+                    executeStagedRestore(true);
+                    if (operationInFlight_)
+                        return;
                 }
                 if (instanceChanged && !prevInstanceId.isEmpty()) {
                     network_.clearConnectionCache();
@@ -811,6 +822,13 @@ private:
                 logLine(QStringLiteral("staged restart detected via health; executing safe restart"));
                 onStop(true, false);
                 return;
+            }
+            if (view.restoreRequested && !operationInFlight_) {
+                executeStagedRestore(true);
+                if (operationInFlight_) {
+                    openWebRequested_ = false;
+                    return;
+                }
             }
             if (view.kind == tray::HealthView::Kind::Unknown) {
                 openWebRequested_ = false;
@@ -920,7 +938,7 @@ private:
         });
     }
 
-    void onStop(bool restartAfter, bool quitAfter) {
+    void onStop(bool restartAfter, bool quitAfter, bool confirmed = false) {
         if (operationInFlight_)
             return;
         ++generation_;
@@ -930,10 +948,11 @@ private:
         statusSyncTimer_.stop();
         pollTimer_.stop();
         startFailed_ = false;
-        // 停止表示以外で録画中または録画状態不明なら確認必須（既定キャンセル）
-        if (currentVisualState_ != QLatin1String("stopped") && recordingActive_ != 0) {
+        // 停止表示以外で録画中または録画状態不明なら確認必須（既定キャンセル）。管理画面で確認済みの操作は除く。
+        if (!confirmed && currentVisualState_ != QLatin1String("stopped") && recordingActive_ != 0) {
             if (!confirmDialog(QStringLiteral("停止の確認"),
                     QStringLiteral("録画中または録画状態が不明です。バックエンドを安全停止しますか？"))) {
+                afterStop_ = nullptr;
                 operationInFlight_ = false;
                 refreshStatus();
                 return;
@@ -945,6 +964,8 @@ private:
         setVisualState("transition", restartAfter ? QStringLiteral("LiveRecorder — 再起動中") : QStringLiteral("LiveRecorder — 停止処理中"));
         runCli({"stop"}, shutdownTimeoutMs_, [this, restartAfter, quitAfter](int code, const QByteArray &, const QByteArray &err, bool timedOut) {
             operationInFlight_ = false;
+            auto continuation = std::move(afterStop_);
+            afterStop_ = nullptr;
             if (code != 0 || timedOut) {
                 logLine(QStringLiteral("stop failed code=%1 timeout=%2").arg(code).arg(timedOut));
                 setVisualState("error", QStringLiteral("LiveRecorder — 停止を確認できませんでした"), true);
@@ -962,12 +983,70 @@ private:
                 QCoreApplication::quit();
                 return;
             }
+            if (continuation) {
+                continuation();
+                return;
+            }
             if (restartAfter) {
                 onStart(false);
             } else {
                 refreshStatus();
             }
         });
+    }
+
+    // 管理画面で選ばれたDB復元：稼働中なら安全停止してから、停止中の保守入口（CLI）で復元し、結果を知らせて再起動する。
+    void executeStagedRestore(bool backendRunning) {
+        if (operationInFlight_)
+            return;
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        if (lastRestoreAttemptMs_ >= 0 && nowMs - lastRestoreAttemptMs_ < kRestoreRetryGapMs)
+            return;  // 前回の試行で要求が残った場合に、停止と起動を繰り返さない
+        lastRestoreAttemptMs_ = nowMs;
+        logLine(QStringLiteral("staged restore detected running=%1").arg(backendRunning));
+        if (backendRunning) {
+            afterStop_ = [this] { runStagedRestore(true); };
+            onStop(false, false, true);
+            return;
+        }
+        runStagedRestore(false);
+    }
+
+    void runStagedRestore(bool startAfter) {
+        operationInFlight_ = true;
+        ++generation_;
+        setVisualState("transition", QStringLiteral("LiveRecorder — DBを復元中"));
+        runCli({"recovery", "restore", "--confirm"}, kRestoreTimeoutMs,
+            [this, startAfter](int rc, const QByteArray &out, const QByteArray &err, bool timedOut) {
+                operationInFlight_ = false;
+                const auto res = QJsonDocument::fromJson(out).object();
+                const QString state = res.value("state").toString();
+                logLine(QStringLiteral("staged restore finished state=%1 code=%2 timed_out=%3").arg(state).arg(rc).arg(timedOut));
+                if (state == QLatin1String("restored")) {
+                    tray_.showMessage(QStringLiteral("DBを復元しました"),
+                        QStringLiteral("選んだバックアップの状態に戻しました。バックエンドを再起動します。"),
+                        QSystemTrayIcon::Information, 6000);
+                } else if (state == QLatin1String("rolled_back")) {
+                    tray_.showMessage(QStringLiteral("DBを復元できませんでした"),
+                        QStringLiteral("復元前の状態に戻しました。%1").arg(res.value("reason").toString().left(120)),
+                        QSystemTrayIcon::Warning, 8000);
+                } else if (state == QLatin1String("held_stopped") || timedOut) {
+                    // 差し戻せなかった・結果不明：起動せず、復旧・保守での確認へ案内する
+                    showActionResult(QStringLiteral("DBの復元"), QString(), QString(),
+                        QStringLiteral("DBの復元を完了できませんでした。右クリックの「復旧・保守...」で「未完了復元を差戻し」を行ってください。"),
+                        1, out, err);
+                    refreshStatus();
+                    return;
+                } else {
+                    // 復元を始める前に止まった（DBは変わっていない）。理由を知らせて元どおり起動する
+                    tray_.showMessage(QStringLiteral("DBを復元できませんでした"),
+                        QString::fromUtf8(err).trimmed().left(160), QSystemTrayIcon::Warning, 8000);
+                }
+                if (startAfter)
+                    onStart(false);
+                else
+                    refreshStatus();
+            });
     }
 
     void requestSessionStop() {
@@ -1301,6 +1380,11 @@ private:
     int retryIndex_ = 0;
     qint64 runningSinceMs_ = -1;
     static constexpr qint64 kStableRunMs = 60000;
+    // DB復元：停止が終わったら続けて行う処理と、同じ要求で失敗を繰り返さないための最終試行時刻。
+    std::function<void()> afterStop_;
+    qint64 lastRestoreAttemptMs_ = -1;
+    static constexpr qint64 kRestoreRetryGapMs = 300000;
+    static constexpr int kRestoreTimeoutMs = 300000;
 
     QHash<QString, QIcon> icons_;
     QWidget *anchor_ = nullptr;

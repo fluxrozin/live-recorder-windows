@@ -1,0 +1,40 @@
+{# システム・状態タブ：DBのバックアップ（1日1回の自動・世代一覧・今すぐ作成）と復元の要求。復元の実行はトレイが停止中に行う。 #}
+{% set bk = backup %}
+<section class="section" aria-labelledby="backup-title">
+  <div class="section-head"><h2 id="backup-title">DBのバックアップ</h2>
+    <span class="sub muted">1日1回自動で取り、新しい{{ bk.keep }}世代を残します</span><span class="spacer"></span>
+    <button type="button" class="btn btn-sm" id="backup-now"{{ ' disabled' if bk.staged or bk.restore_pending }}>今すぐバックアップ</button></div>
+  <div class="card">
+    <dl class="kv2">
+      <div><dt>保存先</dt><dd class="break-anywhere">{{ bk.dir }} <a class="sub" href="/settings#cat-0">変更</a></dd></div>
+      <div><dt>直近の作成</dt><dd>{% if bk.last and bk.last.state == "failed" %}<span class="st err">失敗</span>（{{ bk.last.at|dt }}）· {{ bk.last.reason }}{% elif bk.entries %}{{ bk.entries[0].created_at|dt }}{% else %}まだありません{% endif %}</dd></div>
+    </dl>
+    {% if bk.error %}<p class="field-error">{{ bk.error }}</p>{% endif %}
+    {% if bk.restore_pending %}
+    <p class="field-error">前回の復元が完了していません。トレイを右クリックし「復旧・保守...」の「未完了復元を差戻し」で元に戻してください。</p>
+    {% elif bk.staged %}
+    <div class="notice" role="status">
+      <p><strong>復元を待っています：</strong>{{ bk.staged_label }}。トレイがバックエンドを停止して復元し、再起動します（トレイが起動していないときは、トレイを起動してください）。</p>
+      <button type="button" class="btn btn-sm" id="backup-restore-cancel">復元を取り消す</button>
+    </div>
+    {% endif %}
+    {% if bk.entries %}
+    <div class="table-wrap">
+      <table class="table" aria-describedby="backup-title">
+        <thead><tr><th scope="col">作成日時</th><th scope="col" class="num">サイズ</th><th scope="col" class="num">録画</th><th scope="col" class="num">配信者</th><th scope="col"><span class="sr-only">操作</span></th></tr></thead>
+        <tbody>
+        {% for item in bk.entries %}
+          <tr>
+            <td class="num">{{ item.created_at|dt }}</td>
+            <td class="num">{{ item.size_bytes|size }}</td>
+            <td class="num">{{ item.sessions|num if item.sessions is not none else "—" }}</td>
+            <td class="num">{{ item.streamers|num if item.streamers is not none else "—" }}</td>
+            <td>{% if item.restorable %}<button type="button" class="btn btn-sm" data-backup-restore="{{ item.name }}" data-label="{{ item.created_at|dt }}"{{ ' disabled' if bk.staged or bk.restore_pending }}>このバックアップに戻す</button>{% else %}<span class="sub muted">{{ item.reason }}</span>{% endif %}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+  </div>
+</section>

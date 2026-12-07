@@ -52,12 +52,12 @@ def _make_sample_mp4(path: Path) -> None:
     ], check=True, timeout=30)
 
 
-def test_distribution_config_102_keys_and_safe_defaults():
+def test_distribution_config_103_keys_and_safe_defaults():
     _, dist = read_toml(Path("config.toml"))
     validate(dist, dist)
     flat = _flatten(dist)
-    # 2026-12-07 通知の4キー（notifications.*）を追加して102キー
-    assert len(flat) == 102, f"expected 102 keys, got {len(flat)}"
+    # 2026-12-07 通知の4キー（notifications.*）を追加して102キー、DBのバックアップ先（paths.backup_dir）で103キー
+    assert len(flat) == 103, f"expected 103 keys, got {len(flat)}"
     assert "max_recording_gib" not in dist["storage"]
     assert "existing_recording_roots" not in dist["paths"]
     assert "existing_roots_confirmed" not in dist["paths"]

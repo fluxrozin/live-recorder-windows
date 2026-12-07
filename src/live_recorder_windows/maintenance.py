@@ -21,6 +21,7 @@ import sqlalchemy as sa
 
 from .capture import ensure_broadcast, stored_broadcast
 from .database import (
+    KNOWN_PRIOR_REVISIONS,
     SCHEMA_REVISION,
     broadcasts,
     collection_gaps,
@@ -1017,6 +1018,180 @@ def rollback_pending_restore(target: Target) -> dict:
         open_database(db_path, settings["database"]["busy_timeout_ms"]).dispose()
         remove_owned(active_marker, file_identity(active_marker))
         return {"state": "rolled_back", "backup_path": str(backup)}
+
+
+# ------------------------------------------------------------ 自動バックアップ・世代管理・復元要求
+BACKUP_KEEP = 7
+BACKUP_INTERVAL = timedelta(hours=24)
+BACKUP_NAME = re.compile(r"^live-recorder-(\d{8}T\d{6}Z)\.sqlite3$")
+_summary_cache: dict[tuple, dict] = {}
+
+
+def backup_directory(settings: dict) -> Path:
+    from .configuration import configured_path
+
+    return checked_local_path(configured_path(settings["paths"]["backup_dir"]))
+
+
+def _backup_summary(path: Path) -> dict:
+    """一覧表示用の軽い要約（読取専用・整合性検査なし）。読めないファイルは理由だけ返す。"""
+    stat = path.stat()
+    key = (str(path), stat.st_size, stat.st_mtime_ns)
+    if key in _summary_cache:
+        return _summary_cache[key]
+    summary: dict = {"schema_revision": None, "sessions": None, "streamers": None, "restorable": False, "reason": None}
+    try:
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
+            versions = [r[0] for r in db.execute("SELECT version_num FROM alembic_version").fetchall()]
+            summary["schema_revision"] = versions[0] if len(versions) == 1 else None
+            summary["sessions"] = db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+            summary["streamers"] = db.execute(
+                "SELECT COUNT(*) FROM streamers WHERE registered = 1 AND archived_at IS NULL"
+            ).fetchone()[0]
+    except sqlite3.Error:
+        summary["reason"] = "ファイルを読み取れません"
+    if summary["reason"] is None:
+        if summary["schema_revision"] == SCHEMA_REVISION or summary["schema_revision"] in KNOWN_PRIOR_REVISIONS:
+            summary["restorable"] = True
+        else:
+            summary["reason"] = "このアプリより新しい、または不明な形式です"
+    _summary_cache[key] = summary
+    return summary
+
+
+def list_backups(directory: Path, *, summarize: bool = False) -> list[dict]:
+    """アプリが作ったバックアップ（命名規則に合うファイルだけ）を新しい順に返す。"""
+    if not directory.is_dir():
+        return []
+    items = []
+    for path in directory.iterdir():
+        match = BACKUP_NAME.match(path.name)
+        if not match or not path.is_file():
+            continue
+        created = datetime.strptime(match.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+        item = {"name": path.name, "path": path, "created_at": created.isoformat(), "size_bytes": path.stat().st_size}
+        if summarize:
+            item.update(_backup_summary(path))
+        items.append(item)
+    return sorted(items, key=lambda item: item["name"], reverse=True)
+
+
+def backup_due(directory: Path, now: datetime | None = None) -> bool:
+    latest = list_backups(directory)
+    if not latest:
+        return True
+    return (now or datetime.now(UTC)) - datetime.fromisoformat(latest[0]["created_at"]) >= BACKUP_INTERVAL
+
+
+def create_backup(db_path: Path, directory: Path, *, keep: int = BACKUP_KEEP, now: datetime | None = None) -> dict:
+    """命名規則どおりの新しいバックアップを作り、古い世代を keep 件まで減らす。"""
+    now = now or datetime.now(UTC)
+    directory.mkdir(parents=True, exist_ok=True)
+    result = backup_database(db_path, directory / f"live-recorder-{now:%Y%m%dT%H%M%SZ}.sqlite3")
+    removed = 0
+    for old in list_backups(directory)[keep:]:
+        try:
+            old["path"].unlink()
+            removed += 1
+        except OSError:
+            pass
+    return {**result, "name": Path(result["path"]).name, "removed": removed}
+
+
+def resolve_backup(directory: Path, name: str) -> Path:
+    """一覧の名前だけを受け付け、バックアップ先の中の実在ファイルへ解決する（任意パスは受け付けない）。"""
+    if type(name) is not str or not BACKUP_NAME.match(name):
+        raise ValueError("バックアップの指定が不正です")
+    path = checked_local_path(directory / name)
+    if path.parent != directory or not path.is_file():
+        raise FileNotFoundError("指定したバックアップが見つかりません")
+    return path
+
+
+def stage_backup_restore(target: Target, settings: dict, *, instance_id: str, config_revision: str, name: str) -> dict:
+    """Webで選んだバックアップの復元要求を保存する。実行はトレイがバックエンドを止めてから行う。"""
+    path = resolve_backup(backup_directory(settings), name)
+    summary = _backup_summary(path)
+    if not summary["restorable"]:
+        raise ValueError(f"このバックアップは復元できません（{summary['reason']}）")
+    if target.has_pending_restore():
+        raise RuntimeError("未完了の復元処理があります。トレイの「復旧・保守」で差し戻してください")
+    req_path = target.control / MAINT_REQUEST
+    req_path.parent.mkdir(parents=True, exist_ok=True)
+    identity = file_identity(path)
+    payload = {
+        "kind": "restore",
+        "project_root": str(target.root),
+        "instance_id": instance_id,
+        "config_revision": config_revision,
+        "candidate_path": str(path),
+        "backup_name": name,
+        "volume_id": str(identity[0]),
+        "file_id": str(identity[1]),
+        "staged_at": datetime.now(UTC).isoformat(),
+    }
+    req_path.unlink(missing_ok=True)
+    write_new(req_path, json_bytes(payload))
+    return payload
+
+
+def cancel_staged_restore(target: Target) -> bool:
+    req = read_maintenance_request(target)
+    if not req or req.get("kind") != "restore":
+        return False
+    (target.control / MAINT_REQUEST).unlink(missing_ok=True)
+    return True
+
+
+def _prepare_restore_candidate(target: Target, source: Path) -> Path:
+    """候補を制御領域へ写し、旧い形式なら写しだけを今の形式へ上げる（元のバックアップは変えない）。"""
+    copy = checked_local_path(target.control / f"restore-candidate-{uuid4().hex}.sqlite3")
+    backup_database(source, copy)
+    try:
+        with closing(sqlite3.connect(copy)) as db:
+            versions = [r[0] for r in db.execute("SELECT version_num FROM alembic_version").fetchall()]
+        if len(versions) == 1 and versions[0] in KNOWN_PRIOR_REVISIONS:
+            _, settings = target.load()
+            open_database(copy, settings["database"]["busy_timeout_ms"]).dispose()
+        # 交換は本体ファイルだけを写すため、WALの中身を本体へ戻して単独で完結させる
+        with closing(sqlite3.connect(copy)) as db:
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            db.execute("PRAGMA journal_mode=DELETE")
+        for suffix in ("-wal", "-shm"):
+            Path(str(copy) + suffix).unlink(missing_ok=True)
+        return copy
+    except BaseException:
+        _remove_candidate_copy(copy)
+        raise
+
+
+def _remove_candidate_copy(copy: Path) -> None:
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        Path(str(copy) + suffix).unlink(missing_ok=True)
+
+
+def execute_staged_restore(target: Target) -> dict:
+    """保存済みの復元要求を停止中に実行する（トレイ／CLIの保守入口）。要求は結果にかかわらず使い切る。"""
+    target.check_owner(allow_pending_restore=True)
+    if target.endpoint.exists() or target.stop_file.exists():
+        raise RuntimeError("バックエンドの安全停止が確認できないため復元を実行できません")
+    req = read_maintenance_request(target)
+    if not req or req.get("kind") != "restore":
+        raise ValueError("実行待ちの復元要求がありません")
+    try:
+        source = checked_local_path(Path(req["candidate_path"]))
+        expected = (int(req["volume_id"]), int(req["file_id"]))
+        if not source.is_file() or file_identity(source) != expected:
+            raise ValueError("復元候補ファイルの同一性が確認時点と一致しません")
+        prepared = _prepare_restore_candidate(target, source)
+        try:
+            result = execute_stopped_restore(target, prepared)
+        finally:
+            _remove_candidate_copy(prepared)
+        return {**result, "backup_name": req.get("backup_name")}
+    finally:
+        if not target.has_pending_restore():
+            (target.control / MAINT_REQUEST).unlink(missing_ok=True)
 
 
 # ------------------------------------------------------------ 読取専用診断JSON（設計§17.3）

@@ -1200,8 +1200,9 @@ def test_rv2_05_health_maintenance_and_cli_restore_identity(tmp_path):
     raw_cand = cand.read_bytes()
     cand.unlink()
     cand.write_bytes(raw_cand)
-    rc = cli.main(["--project-root", str(root), "recovery", "restore", str(cand), "--confirm"])
+    rc = cli.main(["--project-root", str(root), "recovery", "restore", "--confirm"])
     assert rc == 1
+    assert not target.maint_request_file.exists()  # 失敗した要求は使い切る
 
 
 def test_rv2_06_twitcasting_anon_ws_url_budget_and_collect_retry(tmp_path):

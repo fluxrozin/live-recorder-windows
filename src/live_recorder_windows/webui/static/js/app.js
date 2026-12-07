@@ -1486,7 +1486,7 @@
     const saveButton = $("#save");
     const discardButton = $("#discard");
     const saveBar = $("#savebar");
-    const browseButton = $("[data-browse-folder]", scope);
+    const browseButtons = $$("[data-browse-folder]", scope);
     let revision = scope.dataset.revision;
     let saving = false;
     const read = (field) => field.dataset.kind === "bool" ? field.checked : field.value;
@@ -1521,7 +1521,7 @@
       discardButton.disabled = saving || !total;
       // 保存バーは未保存の変更・入力エラー・保存中のときだけ出す（別操作での更新の知らせは CSS 側で出す）。
       saveBar.toggleAttribute("data-idle", !total && !errors && !saving);
-      if (browseButton) browseButton.disabled = saving || browseButton.dataset.busy === "1";
+      for (const browseButton of browseButtons) browseButton.disabled = saving || browseButton.dataset.busy === "1";
       window.onbeforeunload = (total || reorder.status === "editing" || reorder.status === "saving")
         ? (event) => { event.preventDefault(); }
         : null;
@@ -1555,7 +1555,7 @@
       });
     });
     fields.forEach((field) => field.addEventListener("input", () => { clearError(field); delete $("#save-text").dataset.result; refresh(); }));
-    if (browseButton) {
+    for (const browseButton of browseButtons) {
       browseButton.addEventListener("click", async () => {
         const field = document.getElementById(browseButton.getAttribute("aria-controls"));
         if (!field || saving || browseButton.dataset.busy === "1") return;
@@ -2304,6 +2304,42 @@
       } finally { recCancel.disabled = false; markRegions(["system"]); }
       return;
     }
+    const backupNow = event.target.closest("#backup-now");
+    if (backupNow) {
+      backupNow.disabled = true;
+      try {
+        const result = await api("POST", "/api/v1/backups");
+        if (result.ok) toast("DBのバックアップを作成しました");
+        else toast(errorText(result), true);
+      } catch {
+        toast("バックアップの結果を確認できませんでした。一覧を読み直します", true);
+      } finally { backupNow.disabled = false; markRegions(["system"]); }
+      return;
+    }
+    const backupRestore = event.target.closest("[data-backup-restore]");
+    if (backupRestore && !backupRestore.disabled) {
+      const dialog = $("#backup-restore-dialog");
+      dialog.dataset.name = backupRestore.dataset.backupRestore;
+      $("#backup-restore-name").textContent = `${backupRestore.dataset.label} のバックアップ`;
+      $("#backup-restore-error").textContent = "";
+      $("#backup-restore-submit").disabled = false;
+      dialogOpeners.set(dialog, backupRestore);
+      dialog.showModal();
+      $("[data-default-focus]", dialog).focus();
+      return;
+    }
+    const backupCancel = event.target.closest("#backup-restore-cancel");
+    if (backupCancel) {
+      backupCancel.disabled = true;
+      try {
+        const result = await api("DELETE", "/api/v1/backups/restore");
+        if (result.ok) toast(result.json.cancelled ? "復元を取り消しました" : "待っている復元はありません");
+        else toast(errorText(result), true);
+      } catch {
+        toast("取り消しの結果を確認できませんでした", true);
+      } finally { backupCancel.disabled = false; markRegions(["system"]); }
+      return;
+    }
     const migStart = event.target.closest("#migration-start");
     if (migStart) {
       migStart.disabled = true;
@@ -2833,6 +2869,33 @@
         error.textContent = "結果を確認できませんでした。画面を更新して名前を確かめてください";
       } finally {
         markRegions(["history"]);
+      }
+    });
+  }
+
+  const backupRestoreForm = $("#backup-restore-form");
+  if (backupRestoreForm) {
+    backupRestoreForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const dialog = $("#backup-restore-dialog");
+      const button = $("#backup-restore-submit");
+      const error = $("#backup-restore-error");
+      if (button.disabled) return;
+      button.disabled = true;
+      error.textContent = "";
+      try {
+        const result = await api("POST", "/api/v1/backups/restore", { name: dialog.dataset.name });
+        if (result.ok) {
+          dialog.close();
+          toast("復元を受け付けました。トレイがバックエンドを停止して復元し、再起動します");
+        } else {
+          error.textContent = errorText(result);
+          button.disabled = result.status >= 500;
+        }
+      } catch {
+        error.textContent = "受付を確認できませんでした。システム画面で復元の待ち状態を確かめてください";
+      } finally {
+        markRegions(["system"]);
       }
     });
   }

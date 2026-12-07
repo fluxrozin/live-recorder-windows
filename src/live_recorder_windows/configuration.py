@@ -147,7 +147,7 @@ def validate(values: dict, defaults: dict) -> None:
     if values["config_version"] != defaults["config_version"] or values["credentials"] != defaults["credentials"]:
         raise ValueError("固定の設定版・秘密参照名が一致しません")
     paths = values["paths"]
-    for key in ("data_dir", "state_dir", "recording_root"):
+    for key in ("data_dir", "state_dir", "recording_root", "backup_dir"):
         try:
             configured_path(paths[key])
         except ValueError as exc:
@@ -191,6 +191,8 @@ OPTIONAL_ADVANCED_KEYS = frozenset({
     "monitoring.tiktok_per_streamer_interval_seconds",
     "monitoring.twitcasting_min_gap_seconds",
     "monitoring.twitcasting_per_streamer_interval_seconds",
+    # 2026-12-07 追加のDBバックアップ保存先。旧い運用コピーには無いので配布初期値で補う。
+    "paths.backup_dir",
 })
 
 

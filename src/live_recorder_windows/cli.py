@@ -73,8 +73,8 @@ def main(argv=None):
     repair.add_argument("--confirm", action="store_true", required=True)
     rollback = recovery.add_parser("rollback")
     rollback.add_argument("--confirm", action="store_true", required=True)
+    # 管理画面で選んで保存された復元要求を、停止中に実行する（任意パスは受け付けない）
     restore = recovery.add_parser("restore")
-    restore.add_argument("candidate", type=Path)
     restore.add_argument("--confirm", action="store_true", required=True)
     clear_stale_cmd = recovery.add_parser("clear-stale")
     clear_stale_cmd.add_argument("--confirm", action="store_true", required=True)
@@ -124,7 +124,7 @@ def main(argv=None):
             _write(payload, True)
             return code
         elif args.command == "backup":
-            print("データベースのバックアップは初期製品では提供していません。バックエンドを停止したあと、データベースファイルを利用者自身でコピーしてください。", file=sys.stderr)
+            print("CLIからはバックアップを作成しません。DBのバックアップは1日1回自動で作成し、管理画面のシステム画面から今すぐ作成できます。", file=sys.stderr)
             return 1
         elif args.command == "config":
             if args.action == "validate":
@@ -199,8 +199,9 @@ def main(argv=None):
             elif args.action == "rollback":
                 _write(maintenance.rollback_pending_restore(target), True)
             elif args.action == "restore":
-                print("データベースの復元は初期製品では提供していません。バックエンドを停止したあと、データベースファイルを利用者自身で差し替えてください。", file=sys.stderr)
-                return 1
+                result = maintenance.execute_staged_restore(target)
+                _write(result, True)
+                return 0 if result.get("state") == "restored" else 1
             elif args.action == "clear-stale":
                 _write(actions.clear_stale(target, expect_instance=args.expect_instance), True)
             elif args.action == "stop-unresponsive":

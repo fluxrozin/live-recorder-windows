@@ -10,6 +10,22 @@
 <div data-region="system-config" data-src="/partials/system/config" data-on="system settings *" data-periodic="true">{% include "_system_config.html" %}</div>
 {% endblock %}
 {% block dialogs %}
+<dialog id="backup-restore-dialog" aria-labelledby="backup-restore-title">
+  <form class="dialog-body" id="backup-restore-form" method="dialog">
+    <h2 id="backup-restore-title">このバックアップに戻しますか？</h2>
+    <p><strong id="backup-restore-name"></strong> の状態に戻します。トレイがバックエンドを停止して復元し、再起動します。録画中の録画は止まります。</p>
+    <ul class="sub">
+      <li>このバックアップより後の録画・コメントの記録は消えます。動画・字幕ファイルは消えませんが、アプリの管理から外れます。</li>
+      <li>その後に削除したアーカイブは復活しません。手動停止による自動録画の抑止と、外部APIの利用回数は今の値を引き継ぎます。</li>
+      <li>復元の直前に今のDBを退避します。復元に失敗したときは自動で元に戻します。</li>
+    </ul>
+    <div class="field-error" id="backup-restore-error" role="alert"></div>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-close data-default-focus>キャンセル</button>
+      <button type="submit" class="btn btn-danger-solid" id="backup-restore-submit">復元する</button>
+    </div>
+  </form>
+</dialog>
 <dialog id="speech-retry-dialog" aria-labelledby="speech-retry-title">
   <form class="dialog-body" id="speech-retry-form" method="dialog">
     <h2 id="speech-retry-title">失敗した音声字幕を再試行しますか？</h2>

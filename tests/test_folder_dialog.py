@@ -263,12 +263,12 @@ def test_settings_page_applies_the_selected_folder(tmp_path):
                 page.goto(f"{base}/settings", wait_until="domcontentloaded")
                 field = page.locator('[data-key="paths.recording_root"]')
                 expect(field).to_have_attribute("readonly", "")
-                browse = page.locator("[data-browse-folder]")
+                browse = page.locator("[data-browse-folder][aria-controls='f-paths-recording_root']")
                 expect(browse).to_have_attribute("aria-label", "フォルダを選択")
                 expect(browse).to_have_text("")
                 inside = page.evaluate("""() => {
                   const field = document.querySelector('[data-key="paths.recording_root"]');
-                  const button = document.querySelector("[data-browse-folder]");
+                  const button = document.querySelector("[data-browse-folder][aria-controls='f-paths-recording_root']");
                   const a = field.getBoundingClientRect();
                   const b = button.getBoundingClientRect();
                   return b.left >= a.left && b.right <= a.right + 1 && b.top >= a.top && b.bottom <= a.bottom + 1;

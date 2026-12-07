@@ -98,8 +98,13 @@ private slots:
         QVERIFY(view.restartRequested);
         QCOMPARE(view.kind, HealthView::Kind::Monitoring);  // 操作中で再起動を見送るときも表示は出す
         QVERIFY(view.showRecovery);
+        QVERIFY(!view.restoreRequested);
         body["maintenance_kind"] = "restore";
-        QVERIFY(!tray::interpretHealth(body, "inst-1", root, true, {}).restartRequested);
+        const auto restore = tray::interpretHealth(body, "inst-1", root, true, {});
+        QVERIFY(!restore.restartRequested);
+        QVERIFY(restore.restoreRequested);
+        body["maintenance_pending"] = false;
+        QVERIFY(!tray::interpretHealth(body, "inst-1", root, true, {}).restoreRequested);
     }
 
     void streamlinkWarningsDedupeAndReportOnlyNewOnes() {

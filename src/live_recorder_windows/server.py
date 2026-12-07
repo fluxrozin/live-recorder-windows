@@ -6,6 +6,7 @@ import os
 import re
 import secrets
 import shutil
+import sqlite3
 import sys
 import threading
 import time
@@ -22,7 +23,10 @@ from .files import write_new
 from .logs import configure_file_logging, redact
 from .maintenance import (
     StorageReconciler,
+    backup_directory,
+    backup_due,
     compute_code_revision,
+    create_backup,
     read_maintenance_request,
     run_retention_sweep,
 )
@@ -87,6 +91,9 @@ MUTATIONS = [
     ("POST", re.compile(r"/api/v1/storage/reconcile/cancel")),
     ("POST", re.compile(r"/api/v1/storage/migrations")),
     ("POST", re.compile(r"/api/v1/storage/migrations/cancel")),
+    ("POST", re.compile(r"/api/v1/backups")),
+    ("POST", re.compile(r"/api/v1/backups/restore")),
+    ("DELETE", re.compile(r"/api/v1/backups/restore")),
     ("POST", re.compile(r"/api/v1/streamers")),
     ("PATCH", re.compile(r"/api/v1/streamers/[1-9][0-9]{0,9}")),
     ("DELETE", re.compile(r"/api/v1/streamers/[1-9][0-9]{0,9}")),
@@ -138,6 +145,9 @@ class Service:
         self.stopping = False
         self._stop_lock = threading.Lock()
         self.retention_lock = threading.Lock()
+        self.backup_lock = threading.Lock()
+        self.last_backup: dict | None = None  # 直近のバックアップ試行の結果（成功・失敗）。画面の表示用
+        self._backup_retry_at = 0.0
         self._workers_stopped = False
         self.started = time.monotonic()
         self.last_heartbeat = self.started
@@ -227,8 +237,10 @@ class Service:
     def _maintenance_loop(self) -> None:
         interval = max(1, int(self.settings["maintenance"]["disk_check_interval_seconds"]))
         self._check_low_disk()
+        self.run_backup(automatic=True)
         while not self._maint_stop.wait(interval):
             self._check_low_disk()
+            self.run_backup(automatic=True)
             try:
                 with self.retention_lock:
                     previous = self.last_retention
@@ -245,6 +257,46 @@ class Service:
                     self.events.notify("history", "dashboard", "speech", "system")
             except Exception as exc:
                 logger.warning("maintenance loop error: %s", exc)
+
+    def run_backup(self, *, automatic: bool = False) -> dict | None:
+        """DBのバックアップを1つ作る。自動では前回から24時間たったときだけ。復元待ち・停止中は取らない。"""
+        if self.stopping or self.target.has_pending_restore() or self.target.maint_request_file.exists():
+            if automatic:
+                return None
+            raise RuntimeError("復元の実行待ちまたは停止処理中のため、バックアップを作成できません")
+        if not self.backup_lock.acquire(blocking=False):
+            if automatic:
+                return None
+            raise RuntimeError("バックアップを作成中です")
+        try:
+            # 自動で失敗したら1時間は再試行しない（ログを毎分埋めない）
+            if automatic and time.monotonic() < self._backup_retry_at:
+                return None
+            try:
+                directory = backup_directory(self.settings)
+                if automatic and not backup_due(directory):
+                    return None
+                result = create_backup(self.data_dir / "live-recorder.sqlite3", directory)
+            except FileExistsError as exc:
+                if automatic:
+                    return None
+                raise RuntimeError("直前に同じ時刻のバックアップを作成済みです。少し待ってからやり直してください") from exc
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                self._backup_retry_at = time.monotonic() + 3600
+                logger.warning("database backup failed automatic=%s error=%s", automatic, type(exc).__name__)
+                self.last_backup = {
+                    "state": "failed", "at": datetime.now(UTC).isoformat(), "automatic": automatic,
+                    "reason": "バックアップ先に書き込めません" if isinstance(exc, OSError) else "データベースを読み取れません",
+                }
+                if not automatic:
+                    raise RuntimeError(self.last_backup["reason"]) from exc
+                return self.last_backup
+            logger.info("database backup created automatic=%s removed=%d", automatic, result["removed"])
+            self.last_backup = {"state": "ok", "at": result["created_at"], "automatic": automatic, "name": result["name"]}
+            self.events.notify("system")
+            return self.last_backup
+        finally:
+            self.backup_lock.release()
 
     LOW_DISK_KEY = "low_disk_space"
 
