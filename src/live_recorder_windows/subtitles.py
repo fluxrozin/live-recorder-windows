@@ -20,6 +20,14 @@ from uuid import uuid4
 
 import sqlalchemy as sa
 
+from .ass_layout import (
+    join_ass_lines,
+    line_width_em,
+    speech_max_lines,
+    speech_stack_height,
+    split_speech,
+    wrap_ass_text,
+)
 from .comment_srt import (
     CommentPlacement,
     SegmentClock,
@@ -41,7 +49,6 @@ from .extended_ass_render import (
     render_extended_ass,
 )
 from .extended_ass_render import allocate_comment_lane as _allocate_comment_lane
-from .extended_ass_render import estimate_comment_lines as _estimate_comment_lines
 from .extended_ass_view import filter_events, parse_extended_ass
 from .files import (
     checked_local_path,
@@ -419,6 +426,10 @@ def render_ass(
     margin_h = max(20, round(width * 0.04))
     margin_v_speech = max(24, round(height * 0.04))
     top_margin = max(24, round(height * 0.04))
+    speech_stack = speech_stack_height(width, height, speech_fs)
+    speech_lines = speech_max_lines(width, height)
+    speech_em = line_width_em(width, margin_h, speech_fs)
+    comment_em = line_width_em(width, margin_h, comment_fs)
 
     header = "\n".join([
         "[Script Info]",
@@ -435,7 +446,7 @@ def render_ass(
         f"Style: Speech,{font_name},{speech_fs},&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
         f"0,0,0,0,100,100,0,0,1,{outline},{shadow},2,{margin_h},{margin_h},{margin_v_speech},1",
         f"Style: Comment,{font_name},{comment_fs},&H0000FFFF,&H000000FF,&H00000000,&H80000000,"
-        f"0,0,0,0,100,100,0,0,1,{outline},{shadow},2,{margin_h},{margin_h},{margin_v_speech + round(speech_fs * 2.8)},1",
+        f"0,0,0,0,100,100,0,0,1,{outline},{shadow},2,{margin_h},{margin_h},{margin_v_speech + speech_stack},1",
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
@@ -444,15 +455,18 @@ def render_ass(
     events: list[tuple[int, int, str]] = []
     for cue in adjust_speech_cues(speech_cues, duration_ms, ass_settings):
         text = _escape_ass(cue["text"])
-        if text:
-            events.append((cue["start_ms"], 0, f"Dialogue: 1,{_ass_time(cue['start_ms'])},{_ass_time(cue['end_ms'])},Speech,,0,0,0,,{text}"))
+        if not text:
+            continue
+        start_cs = max(0, round(cue["start_ms"] / 10))
+        end_cs = max(start_cs, round(cue["end_ms"] / 10))
+        lines = wrap_ass_text(text, speech_em)
+        for piece_start, piece_end, piece in split_speech(lines, speech_lines, start_cs, end_cs):
+            events.append((piece_start * 10, 0, f"Dialogue: 1,{_ass_time(piece_start * 10)},{_ass_time(piece_end * 10)},Speech,,0,0,0,,{join_ass_lines(piece)}"))
 
     # コメントのレーン割当（音声の上側へ折返し行数分の連続レーンを確保、飽和時は決定的に省略数を記録）
     lane_step = max(24, round(comment_fs * 1.35))
-    speech_stack = round(speech_fs * 2.8)
     lane_cap = 12 if height > width else 8
     max_lanes = max(1, min(lane_cap, (height - top_margin - margin_v_speech - speech_stack) // lane_step))
-    avail_width = max(comment_fs, width - margin_h * 2)
     lane_free_at = [0] * max_lanes
     omitted = 0
     for cue in sorted(comment_cues, key=lambda c: (c["start_ms"], c["end_ms"])):
@@ -461,7 +475,8 @@ def render_ass(
             continue
         start = max(0, min(duration_ms - 1, cue["start_ms"]))
         end = max(start + 1, min(duration_ms, cue["end_ms"]))
-        span = min(max_lanes, _estimate_comment_lines(text, avail_width, comment_fs))
+        lines = wrap_ass_text(text, comment_em)
+        span = max(1, min(max_lanes, len(lines)))
         lane = _allocate_comment_lane(lane_free_at, start, span)
         if lane is None:
             omitted += 1
@@ -469,7 +484,7 @@ def render_ass(
         for slot in range(lane, lane + span):
             lane_free_at[slot] = end
         margin_v = margin_v_speech + speech_stack + lane * lane_step
-        events.append((start, 1, f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Comment,,0,0,{margin_v},,{text}"))
+        events.append((start, 1, f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Comment,,0,0,{margin_v},,{join_ass_lines(lines)}"))
 
     if not events:
         return b"", omitted

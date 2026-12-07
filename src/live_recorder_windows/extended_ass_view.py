@@ -30,8 +30,14 @@ def _effect(value: str) -> dict[str, str]:
     return out
 
 
-def _text(value: str) -> str:
-    return value.replace("\\N", "\n").replace("\\n", "\n").strip()
+def _text(value: str, wraps: str = "") -> str:
+    """`\\N` を改行へ戻す。生成時に折返しで入れた `\\N`（`wr=`）は取り除く。strip はしない。"""
+    auto = {int(i) for i in wraps.split(".") if i.isdigit()}
+    segments = value.replace("\\n", "\\N").split("\\N")
+    out = segments[0]
+    for index, segment in enumerate(segments[1:]):
+        out += ("" if index in auto else "\n") + segment
+    return out
 
 
 def _int(value: str | None) -> int | None:
@@ -88,6 +94,7 @@ def parse_extended_ass(content: str) -> dict:
     header_lines: list[str] = []
     events: list[dict] = []
     notes: list[dict] = []
+    parts: dict[str, dict] = {}
     in_events = False
     for raw in lines:
         line = raw.rstrip("\r")
@@ -108,13 +115,13 @@ def parse_extended_ass(content: str) -> dict:
         if start_ms is None or end_ms is None:
             continue
         effect = _effect(effect_raw)
-        text = _text(text_raw)
+        text = _text(text_raw, effect.get("wr", ""))
         if kind == "Comment":
             notes.append({
                 "kind": "note",
                 "note_kind": "orig" if name == "ORIG" else "amb",
                 "start_ms": start_ms, "end_ms": end_ms,
-                "cue_id": _int(effect.get("cue")), "body": text,
+                "cue_id": _int(effect.get("cue")), "body": text.strip(),
             })
             continue
         if style == "Comment":
@@ -123,8 +130,17 @@ def parse_extended_ass(content: str) -> dict:
                 "start_ms": start_ms, "end_ms": end_ms,
                 "comment_id": _int(effect.get("cid")),
                 "received_fallback": effect.get("ts") == "recv",
-                "body": text,
+                "body": text.strip(),
             })
+            continue
+        if effect.get("nl") == "1":
+            text += "\n"
+        # 表示用に分割した片は1発話へ戻す（本文を連結し、終端を延ばす）
+        event_id = effect.get("id") or ""
+        if effect.get("part") and event_id in parts:
+            first = parts[event_id]
+            first["body"] += text
+            first["end_ms"] = max(first["end_ms"], end_ms)
             continue
         role, speaker_id = _speaker(name)
         events.append({
@@ -144,6 +160,10 @@ def parse_extended_ass(content: str) -> dict:
             "sim_other": _float(effect.get("so")),
             "body": text, "notes": [],
         })
+        if effect.get("part"):
+            parts[event_id] = events[-1]
+    for event in events:
+        event["body"] = event["body"].strip()
     by_cue: dict[int, dict] = {}
     for event in events:
         if event["kind"] == "speech" and event["cue_id"] is not None:
