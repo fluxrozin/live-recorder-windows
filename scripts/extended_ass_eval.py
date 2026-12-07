@@ -7,7 +7,8 @@ docs/extended-ass-design.md#extended-ass-eval の比較試験に使う。生成�
   check     標準音声cueとコメントの非消失・二重発話カウントの不変条件を検査する
   stats     話者帰属・不確実性フラグ・重複発話の件数と時間を集計する（TSE検討の判断材料）
   template  人手の正解付け用CSV（UTF-8 BOM）を出力する
-  score     正解付け済みCSVから誤帰属率・回収率・誤追加率を対で算出する
+  score     正解付け済みCSVから誤帰属率・回収率・誤追加率を対で算出する。--windows を指定すると、
+            抽出評価（speech_eval.py kit）の評価窓とラベルで、層の重みを付けた推定と95%区間を出す
   compact   LLM比較用の簡潔な文字起こし形式へ変換し、文字数を比較する
 """
 
@@ -300,7 +301,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("ass", type=Path)
     p.add_argument("--out", type=Path, required=True)
     p = sub.add_parser("score")
-    p.add_argument("csv", type=Path)
+    p.add_argument("csv", type=Path, nargs="?")
+    p.add_argument("--windows", type=Path, help="評価キットのフォルダ（windows.json がある）")
+    p.add_argument("--labels", type=Path, help="ラベルページで保存したJSON")
+    p.add_argument("--a", type=Path, help="方式Aの _extended.ass を置いたフォルダ（既定は <windows>/baseline）")
+    p.add_argument("--b", type=Path, help="方式Bのフォルダ")
+    p.add_argument("--split", choices=("dev", "final", "all"), default="dev")
     p = sub.add_parser("compact")
     p.add_argument("ass", type=Path)
     p.add_argument("--out", type=Path, required=True)
@@ -319,6 +325,21 @@ def main(argv: list[str] | None = None) -> int:
         original = len(args.ass.read_text(encoding="utf-8-sig"))
         print(json.dumps({"ass_chars": original, "compact_chars": len(text),
                           "ratio": _ratio(len(text), original)}, ensure_ascii=False))
+        return 0
+    if args.command == "score" and (args.csv is None) == (args.windows is None):
+        parser.error("score は CSV か --windows のどちらか一方を指定します")
+    if args.command == "score" and args.windows is not None:
+        if args.labels is None:
+            parser.error("--windows には --labels が必要です")
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from speech_eval_score import run_speaker_score
+
+        try:
+            result = run_speaker_score(
+                args.windows, args.labels, args.a or args.windows / "baseline", args.b, split=args.split)
+        except ValueError as exc:
+            parser.error(str(exc))
+        print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     if args.command == "check":
         result = run_check(args.ass, args.speech_srt, args.comment_srt)

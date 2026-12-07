@@ -3,7 +3,13 @@
 同じ音声に対する認識条件（例：温度の固定 [0.0] と現行の [0.0, 0.2, 0.4, 0.6]）を、
 同じ素材・同じ指標で比べるために使う。統合案 U09（docs 外の reports/ を参照）。
 
+抽出評価（全文に正解を付けず、時刻で固定した評価窓だけに人手ラベルを付ける）は
+docs/extended-ass-design.md#speech-sample-eval を参照。
+
 サブコマンド:
+  kit       録画1本ぶんの約10分の切り出し音声と評価窓を追加し、時刻を固定する（FFmpeg・CPUのVADのみ）。
+  labelpage 評価窓の試聴とラベル入力を行う単一のローカルHTMLを作る。
+  score     方式A・Bを同じ評価窓で比べる（重み付き推定と95%区間、ラベル不要の自動指標）。
   run      16kHz モノラル WAV を製品と同じ推論子（live_recorder_windows.speech_worker）で認識し、
            音声SRTと処理内訳（JSON）を書き出す。実音声・GPU推論の許可が要る（AGENTS.md §5）。
            モデルは取得済みのローカルディレクトリを指定し、取得は行わない。
@@ -19,23 +25,27 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
+import io
 import json
 import statistics
 import subprocess
 import sys
-import unicodedata
 import wave
 from pathlib import Path
 
-from live_recorder_windows.subtitles import parse_srt, render_speech_srt
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import speech_eval_kit  # noqa: E402
+import speech_eval_score  # noqa: E402
+from speech_eval_kit import normalize  # noqa: E402
+
+from live_recorder_windows.subtitles import parse_srt, render_speech_srt  # noqa: E402
 
 WINDOW_MS = 30_000
-_DROP = {"P", "Z", "C", "S"}  # 句読点・空白・制御・記号は文字誤りに数えない
-
-
-def normalize(text: str) -> str:
-    folded = unicodedata.normalize("NFKC", text).casefold()
-    return "".join(ch for ch in folded if unicodedata.category(ch)[0] not in _DROP)
+OUT_DIR = Path("local-artifacts/speech-eval")
+LABEL_PAD_MS = 2_000
 
 
 def edit_distance(left: str, right: str) -> int:
@@ -127,6 +137,9 @@ def run(wav: Path, model_dir: Path, out_dir: Path, *, label: str, params: dict, 
     if srt.exists():
         raise SystemExit(f"既存のファイルを上書きしません: {srt}")
     srt.write_bytes(render_speech_srt(payload["cues"], duration_ms))
+    # score の「語時刻と対応できた率」に使う。切り出しIDを label にすれば出力フォルダをそのまま比較できる。
+    (out_dir / f"{label}_cues.json").write_text(
+        json.dumps({"cues": payload["cues"]}, ensure_ascii=False), encoding="utf-8")
     summary = {
         "label": label, "params": params, "srt": str(srt), "cues": len(payload["cues"]),
         "raw_cue_count": payload.get("raw_cue_count"), "filter_counts": payload.get("filter_counts"),
@@ -135,6 +148,49 @@ def run(wav: Path, model_dir: Path, out_dir: Path, *, label: str, params: dict, 
     }
     (out_dir / f"{label}_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     return summary
+
+
+def build_label_page(kit_dir: Path, out: Path) -> dict:
+    """評価窓の音声（前後2秒を含む）を埋め込んだ単一HTMLを作る。サーバーも外部通信も使わない。"""
+    kit = speech_eval_kit.load_kit(kit_dir)
+    if not kit["windows"]:
+        raise SystemExit(f"評価窓がありません。先に kit を実行してください: {kit_dir}")
+    method = speech_eval_score.load_method(kit_dir / "baseline", kit)
+    clips = {c["id"]: c for r in kit["recordings"].values() for c in r["clips"]}
+    windows = []
+    for window in kit["windows"]:
+        clip = clips[window["clip"]]
+        start = max(clip["start_ms"], window["start_ms"] - LABEL_PAD_MS)
+        end = min(clip["end_ms"], window["end_ms"] + LABEL_PAD_MS)
+        frames = speech_eval_kit.read_frames(
+            kit_dir / clip["audio"], start - clip["start_ms"], end - clip["start_ms"])
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as handle:
+            handle.setnchannels(1)
+            handle.setsampwidth(2)
+            handle.setframerate(speech_eval_kit.RATE)
+            handle.writeframes(frames)
+        cues = sorted(method.window_cues(window), key=lambda c: (c["start_ms"], c["end_ms"]))
+        # 層・重み・話者推定はラベル付けの先入観になるのでページへ入れない。
+        windows.append({
+            "id": window["id"], "recording": window["recording"],
+            "start_ms": window["start_ms"], "end_ms": window["end_ms"], "audio_start_ms": start,
+            "boundary": window["boundary"], "prefill_text": "\n".join(c["text"] for c in cues),
+            "audio": base64.b64encode(buffer.getvalue()).decode("ascii"),
+        })
+    first = next(iter(kit["recordings"].values()))
+    # ファイル名はどの録画かを見分けるために出す（ページはGit除外の評価フォルダに置く）。
+    recordings = [{
+        "key": name, "label": r["label"], "file": r.get("source_name", ""), "duration_ms": r["duration_ms"],
+        "final": r["split"] == "final",
+    } for name, r in kit["recordings"].items()]
+    data = {"kit_id": hashlib.sha256(f"{first['segment_id']}:{first['seed']}".encode()).hexdigest()[:12],
+            "recordings": recordings, "windows": windows}
+    template = Path(__file__).resolve().with_name("speech_eval_labelpage.html").read_text(encoding="utf-8")
+    page = template.replace("__DATA__", json.dumps(data, ensure_ascii=False).replace("<", "\\u003c"))
+    out.write_text(page, encoding="utf-8")
+    return {"out": str(out), "windows": len(windows), "boundary": sum(w["boundary"] for w in windows),
+            "megabytes": round(out.stat().st_size / 1_048_576, 1)}
 
 
 def _base_params(config: Path) -> dict:
@@ -150,6 +206,8 @@ def _base_params(config: Path) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
     p_run = sub.add_parser("run", help="推論子で認識し、SRTと内訳を書き出す（実音声・GPUの許可が要る）")
@@ -165,7 +223,56 @@ def main(argv: list[str] | None = None) -> int:
     p_cmp = sub.add_parser("compare", help="正解SRTと候補SRTを比べる（読取のみ）")
     p_cmp.add_argument("reference", type=Path)
     p_cmp.add_argument("candidates", type=Path, nargs="+")
+    p_kit = sub.add_parser("kit", help="録画1本ぶんの切り出し音声と評価窓を追加する")
+    p_kit.add_argument("name", help="録画の短い名前（例 long）。出力ファイル名に使う")
+    p_kit.add_argument("segment_id", help="DBの区間ID（前方一致可）")
+    p_kit.add_argument("--quota", type=int, required=True, help="この録画の評価窓数")
+    p_kit.add_argument("--split", choices=("dev", "final"), default="dev", help="final は閾値調整に使わない")
+    p_kit.add_argument("--boundary", type=int, help="境界クリックを付ける窓数（既定は約4分の1）")
+    p_kit.add_argument("--out", type=Path, default=OUT_DIR)
+    p_kit.add_argument("--db", type=Path, help="既定は現在ユーザーのDB（読み取り専用で開く）")
+    p_kit.add_argument("--log-dir", type=Path)
+    p_kit.add_argument("--ffmpeg-bin", default="")
+    p_kit.add_argument("--judge-sheet", type=Path, help="試聴判定済みの引用CSV（回帰確認用）")
+    p_kit.add_argument("--seed", type=int, default=20261207)
+    p_page = sub.add_parser("labelpage", help="ラベル入力用の単一HTMLを作る")
+    p_page.add_argument("--kit", type=Path, default=OUT_DIR)
+    p_page.add_argument("--out", type=Path, help="既定は <kit>/labelpage.html（作り直すと置き換える）")
+    p_score = sub.add_parser("score", help="方式A（とB）を評価窓で採点する")
+    p_score.add_argument("--kit", type=Path, default=OUT_DIR)
+    p_score.add_argument("--labels", type=Path, help="省略時はラベル不要の指標と回帰確認だけ")
+    p_score.add_argument("--a", type=Path, help="方式Aの出力フォルダ（既定は <kit>/baseline）")
+    p_score.add_argument("--b", type=Path, help="方式Bの出力フォルダ")
+    p_score.add_argument("--split", choices=("dev", "final", "all"), default="dev")
+    p_score.add_argument("--replicates", type=int, default=2000)
+    p_score.add_argument("--out", type=Path, help="結果JSONの保存先（本文は含まない）")
     args = parser.parse_args(argv)
+    if args.command == "kit":
+        data_root = speech_eval_kit.default_data_root()
+        report = speech_eval_kit.run_kit(
+            args.out, args.name, args.segment_id, quota=args.quota, split=args.split, boundary=args.boundary,
+            db=args.db or data_root / "data" / "live-recorder.sqlite3",
+            log_dir=args.log_dir or data_root / "state" / "logs",
+            ffmpeg_bin=args.ffmpeg_bin, judge_sheet=args.judge_sheet, seed=args.seed,
+        )
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    if args.command == "labelpage":
+        report = build_label_page(args.kit, args.out or args.kit / "labelpage.html")
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    if args.command == "score":
+        try:
+            result = speech_eval_score.run_score(
+                args.kit, args.labels, args.a or args.kit / "baseline", args.b,
+                split=args.split, replicates=args.replicates)
+        except ValueError as exc:
+            parser.error(str(exc))
+        text = json.dumps(result, ensure_ascii=False, indent=2)
+        if args.out:
+            args.out.write_text(text, encoding="utf-8")
+        print(text)
+        return 0
     if args.command == "compare":
         print(json.dumps(compare(args.reference, args.candidates), ensure_ascii=False, indent=2))
         return 0
