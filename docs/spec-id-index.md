@@ -529,6 +529,7 @@ AGENTS.mdは共通行動規範を一元管理し、製品仕様や作業群の�
 - [extended-ass-eval](extended-ass-design.md#extended-ass-eval)
 - [speech-sample-eval](extended-ass-design.md#speech-sample-eval)
 - [extended-ass-poc-decisions](extended-ass-design.md#extended-ass-poc-decisions)
+- [speaker-profile-direction](extended-ass-design.md#speaker-profile-direction)
 
 ## 担当正本
 
