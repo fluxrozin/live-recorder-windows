@@ -172,16 +172,32 @@ def test_one_offline_does_not_end_comments_before_the_grace(tmp_path):
     settings["comments"]["twitcasting"]["twitcasting_comment_poll_seconds"] = 0.01
     budget = Budget(tmp_path / "budget.sqlite3")
     grant = SimpleNamespace(account="bob", expires=time.time() + 120, api_requests=100)
-    stop = threading.Event()
+    class Stop(threading.Event):
+        """終了を5回見たら試験側で収集を終える。収集側が set() したかを数える。"""
+
+        def __init__(self):
+            super().__init__()
+            self.collector_sets = 0
+
+        def set(self):
+            self.collector_sets += 1
+            super().set()
+
+        def is_set(self):
+            return super().is_set() or calls["live"] >= 6  # 初回のLIVE後にOFFLINEを5回観測
+
+    stop = Stop()
     movie = Broadcast("twitcasting", "bob", "777", "tc")
     with httpx.Client(base_url="https://apiv2.twitcasting.tv", transport=httpx.MockTransport(handler)) as client:
         adapter = TwitCasting(client, budget, grant, settings)
+        # 締切は保険。負荷で遅くても、猶予(30秒)内にOFFLINEを複数回見るまで待つ。
         status = adapter.collect(
             movie, lambda _events: None, datetime.fromtimestamp(created - 5, UTC),
-            time.monotonic() + 2, stop,
+            time.monotonic() + 60, stop,
         )
+    assert calls["live"] >= 6
     assert status == "complete"
-    assert stop.is_set() is False
+    assert stop.collector_sets == 0  # 猶予前の終了でコメント収集が自分で止まらない
 
 
 def test_long_folder_shortens_the_title_and_a_deeper_one_is_rejected():

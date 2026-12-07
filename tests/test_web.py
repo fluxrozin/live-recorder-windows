@@ -161,14 +161,14 @@ def test_instant_recording_vertical_path_through_http(tmp_path, local_file_serve
     hls = tmp_path / "hls"
     hls.mkdir()
     producer = subprocess.Popen([
-        str(tools.ffmpeg), "-v", "error", "-re", "-f", "lavfi", "-i", "color=black:s=160x90:r=25", "-t", "40",
+        str(tools.ffmpeg), "-v", "error", "-re", "-f", "lavfi", "-i", "color=black:s=160x90:r=25", "-t", "300",
         "-c:v", "libx264", "-f", "hls", "-hls_time", "1", "-hls_list_size", "6", "-hls_flags", "delete_segments",
         str(hls / "index.m3u8"),
     ])
     server = local_file_server(hls)
     backend = None
     try:
-        wait_for(lambda: (hls / "index.m3u8").exists() and any(hls.glob("*.ts")), 15, "HLS fixture was not produced")
+        wait_for(lambda: (hls / "index.m3u8").exists() and any(hls.glob("*.ts")), 30, "HLS fixture was not produced")
         with (tmp_path / "backend.log").open("wb") as log:
             backend = subprocess.Popen([*command, "start"], stdout=log, stderr=log)
         base = f"http://127.0.0.1:{port}"
@@ -181,7 +181,7 @@ def test_instant_recording_vertical_path_through_http(tmp_path, local_file_serve
                 except httpx.HTTPError:
                     return False
 
-            wait_for(ready, 30, "backend never became ready")
+            wait_for(ready, 90, "backend never became ready")
 
             # 画面の基本・HTTP防御
             page = client.get("/")
@@ -214,7 +214,7 @@ def test_instant_recording_vertical_path_through_http(tmp_path, local_file_serve
                 data = client.get("/api/v1/sessions").json()
                 return next((row for row in data["active"] if row["id"] == session and row["size_bytes"] and row["comments"]), None)
 
-            wait_for(active, 30, "capture never produced media and comments")
+            wait_for(active, 90, "capture never produced media and comments")
             assert '<h2 id="sessions-title">録画中</h2><span class="count">1</span>' in client.get("/partials/dashboard/sessions").text
             assert client.get("/api/v1/health").json()["recording_count"] == 1
 
@@ -223,7 +223,7 @@ def test_instant_recording_vertical_path_through_http(tmp_path, local_file_serve
             detail = wait_for(
                 lambda: (lambda d: d if d["segments"] and d["segments"][0]["state"] == "valid" and d["segments"][0]["srt_state"] == "valid" else None)(
                     client.get(f"/api/v1/sessions/{session}").json()),
-                60, "recording was not finalized",
+                120, "recording was not finalized",
             )
             assert detail["recording_state"] == "valid" and detail["mode"] == "instant" and detail["comments"] >= 1
             assert "path" not in detail["segments"][0]

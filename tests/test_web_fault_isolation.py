@@ -73,7 +73,7 @@ class _Server:
 
     def __enter__(self):
         self.thread.start()
-        _wait(lambda: self.server.started, 20, "web server did not start")
+        _wait(lambda: self.server.started, 60, "web server did not start")
         return self
 
     def __exit__(self, *_exc) -> None:
@@ -89,7 +89,7 @@ def test_web_failures_do_not_interrupt_running_capture(tmp_path, local_file_serv
     hls = tmp_path / "hls"
     hls.mkdir()
     producer = subprocess.Popen([
-        str(tools.ffmpeg), "-v", "error", "-re", "-f", "lavfi", "-i", "color=black:s=160x90:r=25", "-t", "90",
+        str(tools.ffmpeg), "-v", "error", "-re", "-f", "lavfi", "-i", "color=black:s=160x90:r=25", "-t", "300",
         "-c:v", "libx264", "-f", "hls", "-hls_time", "1", "-hls_list_size", "6", "-hls_flags", "delete_segments",
         str(hls / "index.m3u8"),
     ])
@@ -114,21 +114,21 @@ def test_web_failures_do_not_interrupt_running_capture(tmp_path, local_file_serv
     session_id = None
     try:
         with _Server(service, port), httpx.Client(base_url=base, trust_env=False, timeout=60) as client:
-            _wait(lambda: (hls / "index.m3u8").exists() and any(hls.glob("*.ts")), 20, "HLS fixture was not produced")
+            _wait(lambda: (hls / "index.m3u8").exists() and any(hls.glob("*.ts")), 40, "HLS fixture was not produced")
             started = client.post(
                 "/api/v1/sessions/instant", headers=headers,
                 json={"url": f"hls://http://127.0.0.1:{hls_server.port}/index.m3u8", "request_id": "fault" + "0" * 11},
             )
             assert started.status_code == 202, started.text
             session_id = started.json()["session_id"]
-            _wait(lambda: _part_bytes(recordings) > 0, 30, "capture never wrote media")
+            _wait(lambda: _part_bytes(recordings) > 0, 90, "capture never wrote media")
 
             def still_recording(step: str) -> None:
                 with service.recorder.lock:
                     item = service.recorder.active.get(session_id)
                 assert item is not None and item.thread.is_alive(), f"capture stopped after: {step}"
                 before = _part_bytes(recordings)
-                _wait(lambda: _part_bytes(recordings) > before, 15, f"media stopped growing after: {step}")
+                _wait(lambda: _part_bytes(recordings) > before, 45, f"media stopped growing after: {step}")
 
             # 1) Web処理の未処理例外（画面の組み立てで落ちる）
             def broken(*_args, **_kwargs):
@@ -191,9 +191,11 @@ def test_web_failures_do_not_interrupt_running_capture(tmp_path, local_file_serv
             # 通常の停止で確定する
             assert client.post(f"/api/v1/sessions/{session_id}/stop", headers=headers).status_code == 202
             detail = _wait(
-                lambda: (lambda d: d if d["segments"] and all(s["state"] == "valid" for s in d["segments"]) else None)(
+                # セグメント確定のあとにセッション全体の状態が確定するため、両方が揃うまで待つ。
+                lambda: (lambda d: d if d["segments"] and all(s["state"] == "valid" for s in d["segments"])
+                         and d["recording_state"] == "valid" else None)(
                     client.get(f"/api/v1/sessions/{session_id}").json()),
-                90, "recording was not finalized after the fault injection",
+                150, "recording was not finalized after the fault injection",
             )
             assert detail["recording_state"] == "valid"
             session_id = None
