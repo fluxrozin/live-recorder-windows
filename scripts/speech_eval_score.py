@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import math
 import random
 from pathlib import Path
 
@@ -116,9 +117,10 @@ def reference_text(label: dict) -> str | None:
 
 # --- 窓ごとの値 ----------------------------------------------------------------
 
-def edit_counts(reference: str, hypothesis: str) -> tuple[int, int, int]:
-    """(置換, 挿入, 削除)。"""
-    previous = [(j, 0, j, 0) for j in range(len(hypothesis) + 1)]  # (距離, 置換, 挿入, 削除)
+def edit_counts(reference: str, hypothesis: str, lead: int = 0, tail: int = 0) -> tuple[int, int, int]:
+    """(置換, 挿入, 削除)。仮説の先頭 lead 文字・末尾 tail 文字は、誤りに数えず落とせる。"""
+    # (距離, 置換, 挿入, 削除)
+    previous = [(max(0, j - lead), 0, max(0, j - lead), 0) for j in range(len(hypothesis) + 1)]
     for i, char in enumerate(reference, 1):
         current = [(i, 0, 0, i)]
         for j, other in enumerate(hypothesis, 1):
@@ -131,8 +133,31 @@ def edit_counts(reference: str, hypothesis: str) -> tuple[int, int, int]:
             ]
             current.append(min(options, key=lambda item: item[0]))
         previous = current
-    _distance, substitutions, insertions, deletions = previous[-1]
+    _distance, substitutions, insertions, deletions = min(
+        previous[max(0, len(hypothesis) - tail):], key=lambda item: item[0])
     return substitutions, insertions, deletions
+
+
+def window_text(window: dict, method: Method) -> tuple[str, int, int]:
+    """(窓に掛かる cue の本文, 先頭で落とせる文字数, 末尾で落とせる文字数)。
+
+    窓端をまたぐ cue は一部だけが窓の発話なので、はみ出した時間の割合ぶんは数えなくてよい文字にする。
+    こうしないと、cue の区切り方の違いが聞き逃しや余分な本文に化ける。
+    """
+    start, end = window["start_ms"], window["end_ms"]
+    cues = sorted(
+        (c for c in method.cues.get(window["recording"], [])
+         if overlap_ms(c["start_ms"], c["end_ms"], start, end) > 0),
+        key=lambda c: (c["start_ms"], c["end_ms"]))
+    texts = [normalize(c["text"]) for c in cues]
+    lead = tail = 0
+    if cues:
+        first, last = cues[0], cues[-1]
+        before = max(0, start - first["start_ms"]) / (first["end_ms"] - first["start_ms"])
+        after = max(0, last["end_ms"] - end) / (last["end_ms"] - last["start_ms"])
+        lead = math.ceil(len(texts[0]) * before)
+        tail = math.ceil(len(texts[-1]) * after)
+    return "".join(texts), lead, tail
 
 
 def text_values(window: dict, label: dict, method: Method) -> dict[str, tuple[float, float]]:
@@ -140,9 +165,8 @@ def text_values(window: dict, label: dict, method: Method) -> dict[str, tuple[fl
     reference = reference_text(label)
     if reference is None:
         return {}
-    cues = sorted(method.window_cues(window), key=lambda c: (c["start_ms"], c["end_ms"]))
-    hypothesis = normalize("".join(c["text"] for c in cues))
-    substitutions, insertions, deletions = edit_counts(reference, hypothesis)
+    hypothesis, lead, tail = window_text(window, method)
+    substitutions, insertions, deletions = edit_counts(reference, hypothesis, lead, tail)
     values = {
         "cer": (substitutions + insertions + deletions, len(reference)),
         "insertion_rate": (insertions, len(reference)),
@@ -151,7 +175,8 @@ def text_values(window: dict, label: dict, method: Method) -> dict[str, tuple[fl
     if reference:
         values["missed_window_rate"] = (int(not hypothesis), 1)
     else:
-        values["hallucinated_window_rate"] = (int(bool(hypothesis)), 1)
+        # 発話なしの窓は、中心が窓にある cue だけを誤追加とする（またぐ cue の端は数えない）
+        values["hallucinated_window_rate"] = (int(bool(method.window_cues(window))), 1)
     return values
 
 

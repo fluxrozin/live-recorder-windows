@@ -8,6 +8,8 @@ docs/extended-ass-design.md#speech-sample-eval を参照。
 
 サブコマンド:
   kit       録画1本ぶんの約10分の切り出し音声と評価窓を追加し、時刻を固定する（FFmpeg・CPUのVADのみ）。
+  expand    固定済みの窓とラベルを残して、評価窓を増やす。
+  refresh   作り直した字幕を比較の基準へ控え直す（窓・重みは変えない。後から expand はできない）。
   labelpage 評価窓の試聴とラベル入力を行う単一のローカルHTMLを作る。
   score     方式A・Bを同じ評価窓で比べる（重み付き推定と95%区間、ラベル不要の自動指標）。
   run      16kHz モノラル WAV を製品と同じ推論子（live_recorder_windows.speech_worker）で認識し、
@@ -178,6 +180,9 @@ def build_label_page(kit_dir: Path, out: Path) -> dict:
             "boundary": window["boundary"], "prefill_text": "\n".join(c["text"] for c in cues),
             "audio": base64.b64encode(buffer.getvalue()).decode("ascii"),
         })
+    # 後から足した窓も同じ録画の中に並べる（「次へ」が別の録画へ飛ばないように）。番号は固定順のまま。
+    order = {name: index for index, name in enumerate(kit["recordings"])}
+    windows.sort(key=lambda w: order[w["recording"]])
     first = next(iter(kit["recordings"].values()))
     # ファイル名はどの録画かを見分けるために出す（ページはGit除外の評価フォルダに置く）。
     recordings = [{
@@ -235,6 +240,14 @@ def main(argv: list[str] | None = None) -> int:
     p_kit.add_argument("--ffmpeg-bin", default="")
     p_kit.add_argument("--judge-sheet", type=Path, help="試聴判定済みの引用CSV（回帰確認用）")
     p_kit.add_argument("--seed", type=int, default=20261207)
+    p_expand = sub.add_parser("expand", help="固定済みの窓を残して、録画の評価窓を増やす")
+    p_expand.add_argument("name")
+    p_expand.add_argument("--quota", type=int, required=True, help="増やした後のこの録画の窓数")
+    p_expand.add_argument("--boundary", type=int, help="足す窓のうち境界クリックを付ける数（既定は固定済みと同じ割合）")
+    p_expand.add_argument("--kit", type=Path, default=OUT_DIR)
+    p_refresh = sub.add_parser("refresh", help="作り直した字幕を比較の基準へ控え直す（窓は変えない）")
+    p_refresh.add_argument("name")
+    p_refresh.add_argument("--kit", type=Path, default=OUT_DIR)
     p_page = sub.add_parser("labelpage", help="ラベル入力用の単一HTMLを作る")
     p_page.add_argument("--kit", type=Path, default=OUT_DIR)
     p_page.add_argument("--out", type=Path, help="既定は <kit>/labelpage.html（作り直すと置き換える）")
@@ -255,6 +268,16 @@ def main(argv: list[str] | None = None) -> int:
             log_dir=args.log_dir or data_root / "state" / "logs",
             ffmpeg_bin=args.ffmpeg_bin, judge_sheet=args.judge_sheet, seed=args.seed,
         )
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    if args.command == "expand":
+        report = speech_eval_kit.expand_kit(args.kit, args.name, quota=args.quota, boundary=args.boundary)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    if args.command == "refresh":
+        data_root = speech_eval_kit.default_data_root()
+        report = speech_eval_kit.refresh_baseline(
+            args.kit, args.name, db=data_root / "data" / "live-recorder.sqlite3", log_dir=data_root / "state" / "logs")
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
     if args.command == "labelpage":

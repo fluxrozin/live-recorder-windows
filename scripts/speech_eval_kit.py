@@ -400,6 +400,139 @@ def build_regression(sheet: Path, recording: str, cues: list[dict]) -> tuple[lis
 
 # --- kit ----------------------------------------------------------------------
 
+def _generation(segment: dict) -> str:
+    return f"{segment['speech_volume_id']}-{segment['speech_file_id']}"
+
+
+def copy_baseline(segment: dict, name: str, baseline_dir: Path, log_dir: Path) -> tuple[list, list, str, bool]:
+    """現行の出力を控える（方式A・比較の基準。公開物は読むだけ）。(cue, 拡張ASSの発話, 状態, 診断の有無)。"""
+    srt_path = Path(segment["speech_path"])
+    shutil.copyfile(srt_path, baseline_dir / f"{name}_speech.srt")
+    cues, diagnosed = baseline_cues(parse_srt(srt_path), log_cue_diagnostics(log_dir, segment["id"]))
+    _write_json(baseline_dir / f"{name}_cues.json", {"cues": cues})
+    events: list[dict] = []
+    state = "none"
+    extended = segment.get("extended_ass_path")
+    if extended and Path(extended).is_file():
+        shutil.copyfile(extended, baseline_dir / f"{name}_extended.ass")
+        parsed = parse_extended_ass(Path(extended).read_text(encoding="utf-8-sig"))
+        events = [e for e in parsed["events"] if e["kind"] == "speech"]
+        state = "current" if parsed["header"].get("speech_generation") == _generation(segment) else "stale"
+    return cues, events, state, diagnosed
+
+
+def clip_candidates(
+    name: str, clip: dict, clip_path: Path, cues: list[dict], events: list[dict],
+) -> tuple[list[dict], int, int]:
+    """切り出し1本の候補窓。(候補, 窓にできなかった声のms, 声のms)。"""
+    offset = clip["start_ms"]
+    base, chunks = vad_chunks(clip_path)
+    found, missed = candidate_windows(chunks, clip["end_ms"] - offset, base)
+    candidates = []
+    for a, b, voiced in found:
+        features = window_features(offset + a, offset + b, voiced, cues, events)
+        if voiced and any(c < edge < d for edge in (a, b) for c, d in base):
+            features.append("soft_edge")  # 声らしさの低い所で区切った窓
+        candidates.append({
+            "id": f"{name}-{offset + a:08d}", "recording": name, "clip": clip["id"],
+            "start_ms": offset + a, "end_ms": offset + b,
+            "features": features, "stratum": stratum_of(features),
+        })
+    return candidates, missed, sum(b - a for a, b in chunks)
+
+
+def extend_sample(
+    candidates: list[dict], existing: list[dict], quota: int, rng: random.Random,
+) -> tuple[list[dict], dict]:
+    """固定済みの窓を残し、同じ層の未抽出の候補から系統抽出で足す。重みは合計の抽出数で付け直す。"""
+    by_stratum: dict[str, list[dict]] = {}
+    for item in sorted(candidates, key=lambda c: c["start_ms"]):
+        by_stratum.setdefault(item["stratum"], []).append(item)
+    allocation = allocate({n: len(v) for n, v in by_stratum.items()}, quota)
+    taken = {w["id"] for w in existing}
+    added: list[dict] = []
+    for name, count in allocation.items():
+        kept = [w for w in existing if w["stratum"] == name]
+        rest = [c for c in by_stratum[name] if c["id"] not in taken]
+        extra = count - len(kept)
+        if extra < 0:
+            raise SystemExit(f"層 {name} は固定済みの窓数が新しい配分を超えます")
+        step = len(rest) / extra if extra else 0
+        offset = rng.random() * step
+        added += [dict(rest[min(len(rest) - 1, int(offset + k * step))]) for k in range(extra)]
+        for window in kept + added:
+            if window["stratum"] == name:
+                window["weight"] = round(len(by_stratum[name]) / count, 4)
+    return sorted(added, key=lambda c: c["start_ms"]), allocation
+
+
+def expand_kit(out: Path, name: str, *, quota: int, boundary: int | None = None) -> dict:
+    """録画の評価窓を quota 個まで増やす。固定済みの窓のIDと時刻（付けたラベル）は変えない。
+
+    層は固定時と同じでなければならないので、現行出力を控え直す（refresh）前の控えから作り直して照合する。
+    """
+    kit = load_kit(out)
+    recording = kit["recordings"].get(name)
+    if recording is None:
+        raise SystemExit(f"{name} の評価窓がありません")
+    if recording.get("refreshed"):
+        raise SystemExit("控えを更新した後は層を再現できないため、窓を増やせません")
+    baseline = out / "baseline"
+    cues = json.loads((baseline / f"{name}_cues.json").read_text(encoding="utf-8"))["cues"]
+    events: list[dict] = []
+    if recording["extended"] != "none":  # 固定時に無かった拡張ASSは層に使っていない
+        parsed = parse_extended_ass((baseline / f"{name}_extended.ass").read_text(encoding="utf-8-sig"))
+        events = [e for e in parsed["events"] if e["kind"] == "speech"]
+    candidates = [c for clip in recording["clips"]
+                  for c in clip_candidates(name, clip, out / clip["audio"], cues, events)[0]]
+    existing = [w for w in kit["windows"] if w["recording"] == name]
+    population: dict[str, int] = {}
+    for item in candidates:
+        population[item["stratum"]] = population.get(item["stratum"], 0) + 1
+    by_id = {c["id"]: c for c in candidates}
+    if population != recording["population"] or any(
+        w["id"] not in by_id or (w["stratum"], w["end_ms"]) != (by_id[w["id"]]["stratum"], by_id[w["id"]]["end_ms"])
+        for w in existing
+    ):
+        raise SystemExit("固定時の候補窓を再現できません。控えや音声が変わっています")
+    if quota <= len(existing):
+        raise SystemExit(f"{name} は固定済みが{len(existing)}窓です")
+    rng = random.Random(f"{recording['seed']}:{name}:{quota}")
+    added, allocation = extend_sample(candidates, existing, quota, rng)
+    marked = sum(w["boundary"] for w in existing)
+    mark_boundary(added, round(len(added) * marked / len(existing)) if boundary is None else boundary, rng)
+    for window in added:
+        window["split"] = recording["split"]
+    recording["allocation"] = allocation
+    kit["windows"] += added
+    _write_json(out / "windows.json", kit)
+    return {
+        "recording": name, "windows": len(existing) + len(added), "added": len(added),
+        "boundary": marked + sum(w["boundary"] for w in added), "allocation": allocation,
+    }
+
+
+def refresh_baseline(out: Path, name: str, *, db: Path, log_dir: Path) -> dict:
+    """利用者が字幕を作り直したとき、控えを現行出力へ置き換える。窓・重み・ラベルは変えない。
+
+    最初の控えは `baseline-sampled/` に残す（層を決めた根拠）。
+    """
+    kit = load_kit(out)
+    recording = kit["recordings"].get(name)
+    if recording is None:
+        raise SystemExit(f"{name} の評価窓がありません")
+    segment = read_segment(db, recording["segment_id"])
+    baseline, sampled = out / "baseline", out / "baseline-sampled"
+    sampled.mkdir(exist_ok=True)
+    for path in baseline.glob(f"{name}_*"):
+        if not (sampled / path.name).exists():
+            shutil.copyfile(path, sampled / path.name)
+    _cues, _events, state, diagnosed = copy_baseline(segment, name, baseline, log_dir)
+    recording.update(
+        refreshed=True, speech_generation=_generation(segment), extended_now=state, cue_diagnostics=diagnosed)
+    _write_json(out / "windows.json", kit)
+    return {"recording": name, "extended": state, "cue_diagnostics": diagnosed}
+
 def load_kit(out: Path) -> dict:
     path = out / "windows.json"
     if not path.is_file():
@@ -428,24 +561,12 @@ def run_kit(
     segment = read_segment(db, segment_id)
     source = Path(segment["path"])
     duration_ms = int(segment["duration_ms"])
-    srt_path = Path(segment["speech_path"])
     audio_dir, baseline_dir = out / "audio", out / "baseline"
     audio_dir.mkdir(parents=True, exist_ok=True)
     baseline_dir.mkdir(parents=True, exist_ok=True)
 
-    # 現行の出力を控える（方式A・比較の基準。公開物は読むだけ）。
-    shutil.copyfile(srt_path, baseline_dir / f"{name}_speech.srt")
-    cues, diagnosed = baseline_cues(parse_srt(srt_path), log_cue_diagnostics(log_dir, segment["id"]))
-    _write_json(baseline_dir / f"{name}_cues.json", {"cues": cues})
-    events: list[dict] = []
-    extended_state = "none"
-    generation = f"{segment['speech_volume_id']}-{segment['speech_file_id']}"
-    extended = segment.get("extended_ass_path")
-    if extended and Path(extended).is_file():
-        shutil.copyfile(extended, baseline_dir / f"{name}_extended.ass")
-        parsed = parse_extended_ass(Path(extended).read_text(encoding="utf-8-sig"))
-        events = [e for e in parsed["events"] if e["kind"] == "speech"]
-        extended_state = "current" if parsed["header"].get("speech_generation") == generation else "stale"
+    cues, events, extended_state, diagnosed = copy_baseline(segment, name, baseline_dir, log_dir)
+    generation = _generation(segment)
 
     tools = MediaTools.resolve(ffmpeg_bin)
     width, height, _has_audio = tools.probe_geometry(source, 30.0)
@@ -460,19 +581,10 @@ def run_kit(
             clip_path = audio_dir / f"{clip_id}.wav"
             write_wav(clip_path, read_frames(full, start_ms, end_ms))
             clips.append({"id": clip_id, "start_ms": start_ms, "end_ms": end_ms, "audio": f"audio/{clip_id}.wav"})
-            base, chunks = vad_chunks(clip_path)
-            found, missed = candidate_windows(chunks, end_ms - start_ms, base)
-            voiced_ms += sum(b - a for a, b in chunks)
+            found, missed, voiced = clip_candidates(name, clips[-1], clip_path, cues, events)
+            candidates += found
+            voiced_ms += voiced
             uncovered += missed
-            for a, b, voiced in found:
-                features = window_features(start_ms + a, start_ms + b, voiced, cues, events)
-                if voiced and any(c < edge < d for edge in (a, b) for c, d in base):
-                    features.append("soft_edge")  # 声らしさの低い所で区切った窓
-                candidates.append({
-                    "id": f"{name}-{start_ms + a:08d}", "recording": name, "clip": clip_id,
-                    "start_ms": start_ms + a, "end_ms": start_ms + b,
-                    "features": features, "stratum": stratum_of(features),
-                })
 
     rng = random.Random(f"{seed}:{name}")
     chosen, population, allocation = sample_windows(candidates, quota, rng)

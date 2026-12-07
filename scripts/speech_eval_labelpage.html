@@ -101,6 +101,7 @@
     <h2>聞く</h2>
     <div class="row">
       <button id="play" class="primary">▶ 窓を再生 <kbd>Space</kbd></button>
+      <button id="restart">⏮ 最初から <kbd>R</kbd></button>
       <button id="playWide">前後2秒も再生 <kbd>P</kbd></button>
       <label>速さ <select id="speed"><option>1</option><option>0.75</option><option>0.5</option><option>1.25</option></select></label>
     </div>
@@ -147,7 +148,7 @@ let storable = true;
 try { state = Object.assign(state, JSON.parse(localStorage.getItem(STORE) || "{}")); } catch (e) { storable = false; }
 state.index = Math.max(0, Math.min(DATA.windows.length - 1, state.index));
 if (!state.changedAt && Object.values(state.labels).some((l) => l.touched)) state.changedAt = 1;
-let context = null, source = null, buffer = null, playStart = 0, playOffset = 0, raf = 0, shownRecording = null;
+let context = null, source = null, buffer = null, playStart = 0, playOffset = 0, playEnd = 0, paused = null, raf = 0, shownRecording = null;
 
 // --- 状態 ---------------------------------------------------------------
 const blank = (win) => ({ speaker: "", text: state.prefill ? win.prefill_text : "", text_confirmed: false,
@@ -208,19 +209,37 @@ function play(fromMs, toMs) {
   stop();
   context.resume();
   source = context.createBufferSource();
-  source.buffer = buffer;
+  const rate = buffer.sampleRate;
+  const first = Math.min(buffer.length - 1, Math.max(0, Math.round(fromMs / 1000 * rate)));
+  const last = Math.max(first + 1, Math.min(buffer.length, Math.round(toMs / 1000 * rate)));
+  const part = context.createBuffer(1, last - first, rate);
+  part.copyToChannel(buffer.getChannelData(0).subarray(first, last), 0);
+  source.buffer = part;
   source.playbackRate.value = Number($("speed").value);
   source.connect(context.destination);
   playOffset = fromMs / 1000;
   playStart = context.currentTime;
+  playEnd = toMs;
+  paused = null;
   source.onended = () => { source = null; draw(); };
-  source.start(0, playOffset, Math.max(0.05, (toMs - fromMs) / 1000));
+  source.start();
   const tick = () => { if (source) { draw(); raf = requestAnimationFrame(tick); } };
   tick();
 }
 function playWindow() {
   const win = current();
-  if (source) { stop(); draw(); return; }
+  if (source) {  // 一時停止。もう一度で続きから
+    const at = (playOffset + (context.currentTime - playStart) * source.playbackRate.value) * 1000;
+    stop();
+    paused = at < playEnd ? { id: win.id, at, end: playEnd } : null;
+    draw();
+    return;
+  }
+  if (paused && paused.id === win.id) play(paused.at, paused.end);
+  else restartWindow();
+}
+function restartWindow() {
+  const win = current();
   play(win.start_ms - win.audio_start_ms, win.end_ms - win.audio_start_ms);
 }
 function playWide() {
@@ -228,6 +247,9 @@ function playWide() {
   play(0, buffer ? buffer.duration * 1000 : 0);
 }
 function draw() {
+  const held = paused && current().id === paused.id;
+  const caption = `${source ? "⏸ 一時停止" : held ? "▶ 続きから" : "▶ 窓を再生"} <kbd>Space</kbd>`;
+  if ($("play").innerHTML !== caption) $("play").innerHTML = caption;
   const canvas = $("wave");
   const width = canvas.width = canvas.clientWidth;
   const height = canvas.height = canvas.clientHeight;
@@ -251,8 +273,8 @@ function draw() {
   const line = (ms, color) => { g.fillStyle = color; g.fillRect(x(ms - win.audio_start_ms) - 1, 0, 3, height); };
   for (const [a, b] of l.boundaries) { line(a, "#16a34a"); line(b, "#dc2626"); }
   if (l.pending !== null) line(l.pending, "#16a34a");
-  if (source) {
-    const ms = (playOffset + (context.currentTime - playStart) * source.playbackRate.value) * 1000;
+  if (source || held) {
+    const ms = source ? (playOffset + (context.currentTime - playStart) * source.playbackRate.value) * 1000 : paused.at;
     g.fillStyle = "#f59e0b";
     g.fillRect(x(ms), 0, 2, height);
   }
@@ -448,6 +470,7 @@ $("unintelligible").onchange = () => {
   $("unintelligible").blur();
 };
 $("play").onclick = () => { $("play").blur(); playWindow(); };
+$("restart").onclick = () => { $("restart").blur(); restartWindow(); };
 $("playWide").onclick = () => { $("playWide").blur(); playWide(); };
 $("confirm").onclick = confirmText;
 $("edit").onclick = () => $("text").focus();
@@ -470,7 +493,11 @@ $("wave").onclick = (event) => {
   const win = current(), rect = $("wave").getBoundingClientRect();
   const offset = Math.round((event.clientX - rect.left) / rect.width * buffer.duration * 1000);
   const l = label(win);
-  if (event.shiftKey || !win.boundary || l.speaker === "N") { play(offset, buffer.duration * 1000); return; }
+  if (event.shiftKey || !win.boundary || l.speaker === "N") {
+    // 青の中を押したら窓の終わりで止める。白を押したときは最後まで
+    const from = win.start_ms - win.audio_start_ms, to = win.end_ms - win.audio_start_ms;
+    play(offset, offset >= from && offset < to ? to : buffer.duration * 1000); return;
+  }
   const at = win.audio_start_ms + offset;
   if (l.pending === null) l.pending = at;
   else if (at > l.pending) { l.boundaries.push([l.pending, at]); l.pending = null; }
@@ -496,6 +523,7 @@ document.addEventListener("keydown", (event) => {
   if (event.code === "Space") { event.preventDefault(); playWindow(); }
   else if (speaker) setSpeaker(speaker);
   else if (key === "P") playWide();
+  else if (key === "R") restartWindow();
   else if (key === "J" || event.key === "ArrowRight") go(state.index + 1);
   else if (key === "K" || event.key === "ArrowLeft") go(state.index - 1);
   else if (key === "G") goUnfinished();

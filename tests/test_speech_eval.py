@@ -347,3 +347,25 @@ def test_run_output_names_match_method_folder_convention(tmp_path, monkeypatch):
              compute_type="float16")
     assert (tmp_path / "out" / "solo_c1_speech.srt").is_file()
     assert json.loads((tmp_path / "out" / "solo_c1_cues.json").read_text(encoding="utf-8")) == payload
+
+
+def test_extend_sample_keeps_fixed_windows_and_reweights():
+    candidates = [
+        {"id": f"w{i:02d}", "start_ms": i * 1000, "stratum": "short" if i % 2 else "plain", "features": []}
+        for i in range(40)
+    ]
+    fixed, _population, _allocation = kit_tool.sample_windows(candidates, 6, random.Random(1))
+    before = [w["id"] for w in fixed]
+    added, allocation = kit_tool.extend_sample(candidates, fixed, 12, random.Random(2))
+    everything = fixed + added
+    assert [w["id"] for w in fixed] == before
+    assert len({w["id"] for w in everything}) == 12 == sum(allocation.values())
+    for window in everything:
+        assert window["weight"] == round(20 / allocation[window["stratum"]], 4)
+
+
+def test_straddling_cue_overhang_is_not_counted():
+    counts = score_tool.edit_counts
+    assert counts("いうえ", "あいうえお", 1, 1) == (0, 0, 0)
+    assert counts("いうえ", "あいうえお") == (0, 2, 0)
+    assert counts("あいうえ", "あいうえ", 2, 2) == (0, 0, 0)
