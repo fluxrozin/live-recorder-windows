@@ -523,6 +523,111 @@ def test_all_filtered_hallucinations_resolve_as_empty_not_dropped(tmp_path, monk
     assert finite_seconds("nan") is None
 
 
+def test_clause_repeats_detects_run_even_with_different_surrounding_clauses():
+    from live_recorder_windows.speech_quality import _clause_repeats
+
+    # 前後に別の節が付いていても、2文字以上の同じ節が3回以上連続したら検出する。
+    assert _clause_repeats("えっと、そうそう、そうそう、そうそう") is True
+    assert _clause_repeats("そうそう、そうそう、そうそう、えっと") is True
+    assert _clause_repeats("あ、い、う") is False
+    assert _clause_repeats("うん、うん") is False  # 2回だけは反復としない
+
+
+def test_char_loop_detects_embedded_partial_repeat_with_surrounding_text():
+    from live_recorder_windows.speech_quality import _char_loop
+
+    # 今は全体一致でなければ見逃す（前後に文言が付くと検出できない）。
+    text = "まあ" + "今日はいい天気です" * 3 + "ね"
+    assert _char_loop(text) is True
+    assert _char_loop("今日はいい天気です" * 3) is True  # 全体一致は従来どおり検出する
+    assert _char_loop("あいうえおかきくけこさしすせそたな") is False
+
+
+def test_keep_stable_conditional_stock_phrase_needs_high_no_speech_prob():
+    from live_recorder_windows.speech_quality import keep_stable
+
+    # 実際の挨拶（無音確率が低い）は除外しない。
+    real = [_cue(0.0, 1.0, "ありがとうございました", no_speech_prob=0.1)]
+    kept, counts = keep_stable(real)
+    assert [cue.text for cue in kept] == ["ありがとうございました"]
+    assert counts == {}
+
+    # 無音らしさが高いとき（no_speech_prob >= 0.6）だけ除外する。
+    silent = [_cue(0.0, 1.0, "ありがとうございました", no_speech_prob=0.7)]
+    kept2, counts2 = keep_stable(silent)
+    assert kept2 == []
+    assert counts2 == {"stock_phrase_no_speech": 1}
+
+    # 既存の無条件除外4件は変えない。
+    always = [_cue(0.0, 1.0, "ご視聴ありがとうございました", no_speech_prob=0.0)]
+    kept3, counts3 = keep_stable(always)
+    assert kept3 == []
+    assert counts3 == {"stock_phrase": 1}
+
+
+_SPEECH_ADJUST_ASS_CFG = {
+    "speech_gap_threshold_seconds": 0.4,
+    "speech_seconds_per_character": 0.4,
+    "speech_min_duration_seconds": 2.5,
+    "speech_max_duration_seconds": 10.0,
+}
+
+
+def test_adjust_speech_cues_keeps_overlapping_cues_without_dropping_either():
+    from live_recorder_windows.subtitles import adjust_speech_cues
+
+    # 再現例：開始が同じで時刻が重なる発話が ``end = min(next_start, orig_end)`` で長さ0になり、
+    # 片方（B）が消えていた。
+    cues = [
+        {"start_ms": 1000, "end_ms": 3000, "text": "A long"},
+        {"start_ms": 1000, "end_ms": 2000, "text": "B"},
+    ]
+    adjusted = adjust_speech_cues(cues, 10_000, _SPEECH_ADJUST_ASS_CFG)
+    assert {c["text"] for c in adjusted} == {"A long", "B"}
+    assert all(c["end_ms"] > c["start_ms"] for c in adjusted)
+    # 同じグループへまとめられ、表示時間を共有し、SRTの元の順（入力順）を保つ。
+    assert len({c["group"] for c in adjusted}) == 1
+    assert len({(c["start_ms"], c["end_ms"]) for c in adjusted}) == 1
+    assert [c["text"] for c in sorted(adjusted, key=lambda c: c["order"])] == ["A long", "B"]
+
+
+def test_adjust_speech_cues_does_not_truncate_offset_overlap_to_the_gap():
+    from live_recorder_windows.subtitles import adjust_speech_cues
+
+    # レビュー再現例：時刻が重なる [{1000-3000 'X'}, {1040-4000 'Y'}] で、調整前に next_start
+    # へ切り詰めていたため X が 1.00-1.04 の40ms表示になっていた（グループ化は切り詰め前に行う）。
+    cues = [
+        {"start_ms": 1000, "end_ms": 3000, "text": "X"},
+        {"start_ms": 1040, "end_ms": 4000, "text": "Y"},
+    ]
+    adjusted = adjust_speech_cues(cues, 10_000, _SPEECH_ADJUST_ASS_CFG)
+    assert len(adjusted) == 2
+    assert all(c["start_ms"] == 1000 for c in adjusted)
+    assert all(c["end_ms"] - c["start_ms"] >= 2500 for c in adjusted)  # 最短表示時間を確保
+    assert [c["text"] for c in sorted(adjusted, key=lambda c: c["order"])] == ["X", "Y"]
+
+
+def test_adjust_speech_cues_merges_short_near_adjacent_utterances_to_reach_minimum():
+    from live_recorder_windows.subtitles import adjust_speech_cues
+
+    # レビュー再現例：間がほとんどない短い発話が0.5秒ずつの別々のDialogueになり読めなかった。
+    # 間が speech_gap_threshold_seconds 以下で、まとめないと最短表示時間を確保できない場合は
+    # 行数上限の範囲で1つにまとめる。
+    cues = [
+        {"start_ms": 0, "end_ms": 300, "text": "うん"},
+        {"start_ms": 500, "end_ms": 800, "text": "そう"},
+        {"start_ms": 1000, "end_ms": 1300, "text": "ね"},
+    ]
+    adjusted = adjust_speech_cues(cues, 60_000, _SPEECH_ADJUST_ASS_CFG)
+    assert len(adjusted) == 3
+    assert len({c["group"] for c in adjusted}) == 1
+    starts_ends = {(c["start_ms"], c["end_ms"]) for c in adjusted}
+    assert len(starts_ends) == 1
+    (start, end), = starts_ends
+    assert start == 0 and end - start >= 2500
+    assert [c["text"] for c in sorted(adjusted, key=lambda c: c["order"])] == ["うん", "そう", "ね"]
+
+
 def test_wide_alignment_recovers_consecutive_late_subtitles():
     cues = refine_cue_times(
         [_cue(46.9, 52.8, "first"), _cue(52.8, 54.8, "second")],

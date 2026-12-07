@@ -21,6 +21,8 @@ from uuid import uuid4
 import sqlalchemy as sa
 
 from .ass_layout import (
+    clamp_ass_cs_pair,
+    format_ass_cs,
     join_ass_lines,
     line_width_em,
     speech_max_lines,
@@ -342,14 +344,6 @@ def render_speech_srt(cues: list[dict], duration_ms: int) -> bytes:
     return ("\n\n".join(out) + "\n").encode("utf-8") if out else b""
 
 
-def _ass_time(ms: int) -> str:
-    cs = max(0, round(ms / 10))
-    s, cs = divmod(cs, 100)
-    m, s = divmod(s, 60)
-    h, m = divmod(m, 60)
-    return f"{h}:{m:02}:{s:02}.{cs:02}"
-
-
 def _escape_ass(text: str) -> str:
     """ASS制御文字・タグ・改行を安全化する。絵文字は本文に残す（要求§7.10）。"""
     cleaned = ASS_CONTROL_RE.sub("", text)
@@ -359,29 +353,90 @@ def _escape_ass(text: str) -> str:
 
 
 def adjust_speech_cues(cues: list[dict], duration_ms: int, ass_settings: dict) -> list[dict]:
-    """音声cueの表示秒数を要求§7.10の規則で調整する。"""
+    """音声cueの表示秒数を要求§7.10の規則で調整する。
+
+    開始が同じ・時刻が重なる発話は、ここでは時刻を切り詰めない（`render_ass` が1つの
+    `Dialogue` へまとめる）。「次の発話」は自分より後に始まる最初のcueとし、それが自分の
+    開始以前（＝重なっている）なら表示時間の上限として使わない。
+    """
     gap_ms = round(float(ass_settings["speech_gap_threshold_seconds"]) * 1000)
     sec_per_char = float(ass_settings["speech_seconds_per_character"])
     min_ms = round(float(ass_settings["speech_min_duration_seconds"]) * 1000)
     max_ms = round(float(ass_settings["speech_max_duration_seconds"]) * 1000)
-    ordered = sorted(cues, key=lambda c: (c["start_ms"], c["end_ms"]))
-    adjusted = []
-    for idx, cue in enumerate(ordered):
+
+    # 1) 切り詰め前の元の時刻で、重なる発話・まとめないと最短表示時間を確保できない近接発話を
+    #    1つのグループへまとめる（SRTの元の順を `order` として保持する）。
+    indexed = []
+    for order, cue in enumerate(cues):
         start = max(0, min(duration_ms - 1, cue["start_ms"]))
-        orig_end = max(start + 1, min(duration_ms, cue["end_ms"]))
-        next_start = ordered[idx + 1]["start_ms"] if idx + 1 < len(ordered) else duration_ms
-        if next_start - orig_end <= gap_ms:
-            end = min(duration_ms, next_start, orig_end)
-        else:
-            chars = len("".join(cue["text"].split()))
-            limit = max(min_ms, min(max_ms, round(chars * sec_per_char * 1000)))
-            # 無音へ伸びた過長cueは文字数基準の上限へ短縮し、極短cueは最短表示秒数だけ保証する。
-            capped = min(orig_end, start + limit)
-            visible_end = max(capped, start + min_ms)
-            end = min(duration_ms, next_start, visible_end)
+        end = max(start + 1, min(duration_ms, cue["end_ms"]))
         if end > start:
-            adjusted.append({"start_ms": start, "end_ms": end, "text": cue["text"]})
+            indexed.append({"order": order, "start_ms": start, "end_ms": end, "text": cue["text"]})
+    groups = _chain_merge_near_groups(_group_overlapping_speech_cues(indexed), gap_ms, min_ms)
+
+    # 2) 各グループを1発話として表示時間を調整する（既存の近接・遠方の規則を適用）。
+    adjusted = []
+    for group_idx, group in enumerate(groups):
+        group_start = min(c["start_ms"] for c in group)
+        group_end = max(c["end_ms"] for c in group)
+        next_start = min(c["start_ms"] for c in groups[group_idx + 1]) if group_idx + 1 < len(groups) else duration_ms
+        if next_start - group_end <= gap_ms:
+            # 続く発話（グループ）が近い：next_start を超えない範囲で最短表示時間まで延ばす
+            # （自身の終了より手前へは縮めない）。
+            floor_end = max(group_end, group_start + min_ms)
+            end = min(duration_ms, next_start, floor_end)
+        else:
+            chars = sum(len("".join(c["text"].split())) for c in group)
+            limit = max(min_ms, min(max_ms, round(chars * sec_per_char * 1000)))
+            # 無音へ伸びた過長グループは文字数基準の上限へ短縮し、極短グループは最短表示秒数だけ保証する。
+            capped = min(group_end, group_start + limit)
+            visible_end = max(capped, group_start + min_ms)
+            end = min(duration_ms, next_start, visible_end)
+        if end <= group_start:
+            continue
+        for member in sorted(group, key=lambda c: c["order"]):
+            adjusted.append({
+                "start_ms": group_start, "end_ms": end, "text": member["text"],
+                "order": member["order"], "group": group_idx, "own_start_ms": member["start_ms"],
+            })
     return adjusted
+
+
+def _group_overlapping_speech_cues(cues: list[dict]) -> list[list[dict]]:
+    """時刻が重なる発話を推移的に1つのグループへまとめる（端点接触は重なりとしない）。SRTの元の順を保つ。"""
+    ordered = sorted(cues, key=lambda c: (c["start_ms"], c["end_ms"], c["order"]))
+    groups: list[list[dict]] = []
+    group_end = -1
+    for cue in ordered:
+        if groups and cue["start_ms"] < group_end:
+            groups[-1].append(cue)
+            group_end = max(group_end, cue["end_ms"])
+        else:
+            groups.append([cue])
+            group_end = cue["end_ms"]
+    return groups
+
+
+def _chain_merge_near_groups(groups: list[list[dict]], gap_ms: int, min_ms: int) -> list[list[dict]]:
+    """間が `gap_ms` 以下で、まとめないと最短表示時間 `min_ms` を確保できないグループを連鎖的に結合する。"""
+    merged: list[list[dict]] = []
+    idx = 0
+    while idx < len(groups):
+        current = list(groups[idx])
+        cur_start = min(c["start_ms"] for c in current)
+        cur_end = max(c["end_ms"] for c in current)
+        while idx + 1 < len(groups):
+            later = groups[idx + 1]
+            later_start = min(c["start_ms"] for c in later)
+            if later_start - cur_end <= gap_ms and cur_end - cur_start < min_ms:
+                current += later
+                cur_end = max(cur_end, max(c["end_ms"] for c in later))
+                idx += 1
+            else:
+                break
+        merged.append(current)
+        idx += 1
+    return merged
 
 
 def speech_timing_summary(payload: dict, *, extract_ms: int, child_ms: int) -> dict:
@@ -410,6 +465,62 @@ def log_speech_timings(segment_id: str, payload: dict, *, extract_ms: int, child
         summary["inference_ms"], summary["realtime_factor"], summary["timings_ms"],
     )
     return summary
+
+
+def _speech_group_pieces(
+    group: list[dict], max_lines: int, speech_em: float, start_cs: int, end_cs: int,
+) -> list[tuple[int, int, list]]:
+    """グループ内のcueをcueの境目で片に分け、各片の開始をその片の最初のcueの元の開始時刻に合わせる。
+
+    1つのcueの行数だけで上限を超える場合に限り、そのcue内を文字数比例（`split_speech`）で分ける。
+    """
+    blocks: list[tuple[int, list]] = []
+    for cue in group:
+        text = _escape_ass(cue["text"])
+        if not text:
+            continue
+        lines = wrap_ass_text(text, speech_em, max_lines)
+        if not lines:
+            continue
+        own_cs = max(start_cs, min(end_cs, round(cue["own_start_ms"] / 10)))
+        blocks.append((own_cs, lines))
+    if not blocks:
+        return []
+    if sum(len(lines) for _, lines in blocks) <= max_lines:
+        merged = [line for _, lines in blocks for line in lines]
+        return [(start_cs, end_cs, merged)]
+
+    packed: list[tuple[int, list]] = []
+    current_start: int | None = None
+    current_lines: list = []
+    for own_cs, lines in blocks:
+        if len(lines) > max_lines:
+            if current_lines:
+                packed.append((current_start, current_lines))
+                current_lines = []
+            packed.append((own_cs, lines))
+            continue
+        if current_lines and len(current_lines) + len(lines) > max_lines:
+            packed.append((current_start, current_lines))
+            current_lines = []
+        if not current_lines:
+            current_start = own_cs
+        current_lines.extend(lines)
+    if current_lines:
+        packed.append((current_start, current_lines))
+
+    out: list[tuple[int, int, list]] = []
+    prev_end = start_cs
+    for index, (own_cs, lines) in enumerate(packed):
+        piece_start = max(start_cs, own_cs, prev_end)
+        next_start = packed[index + 1][0] if index + 1 < len(packed) else end_cs
+        piece_end = max(piece_start + 1, min(end_cs, max(piece_start, next_start)))
+        if len(lines) > max_lines:
+            out.extend(split_speech(lines, max_lines, piece_start, piece_end))
+        else:
+            out.append((piece_start, piece_end, lines))
+        prev_end = piece_end
+    return out
 
 
 def render_ass(
@@ -453,15 +564,20 @@ def render_ass(
     ])
 
     events: list[tuple[int, int, str]] = []
+    speech_groups: dict[int, list[dict]] = {}
+    group_order: list[int] = []
     for cue in adjust_speech_cues(speech_cues, duration_ms, ass_settings):
-        text = _escape_ass(cue["text"])
-        if not text:
-            continue
-        start_cs = max(0, round(cue["start_ms"] / 10))
-        end_cs = max(start_cs, round(cue["end_ms"] / 10))
-        lines = wrap_ass_text(text, speech_em)
-        for piece_start, piece_end, piece in split_speech(lines, speech_lines, start_cs, end_cs):
-            events.append((piece_start * 10, 0, f"Dialogue: 1,{_ass_time(piece_start * 10)},{_ass_time(piece_end * 10)},Speech,,0,0,0,,{join_ass_lines(piece)}"))
+        gid = cue["group"]
+        if gid not in speech_groups:
+            speech_groups[gid] = []
+            group_order.append(gid)
+        speech_groups[gid].append(cue)
+    for gid in group_order:
+        # グループ内はSRTの元の順（入力順）で上下に並べる。全メンバーが同じ表示時間を持つ。
+        group = sorted(speech_groups[gid], key=lambda c: c["order"])
+        start_cs, end_cs = clamp_ass_cs_pair(group[0]["start_ms"], group[0]["end_ms"], duration_ms)
+        for piece_start, piece_end, piece in _speech_group_pieces(group, speech_lines, speech_em, start_cs, end_cs):
+            events.append((piece_start * 10, 0, f"Dialogue: 1,{format_ass_cs(piece_start)},{format_ass_cs(piece_end)},Speech,,0,0,0,,{join_ass_lines(piece)}"))
 
     # コメントのレーン割当（音声の上側へ折返し行数分の連続レーンを確保、飽和時は決定的に省略数を記録）
     lane_step = max(24, round(comment_fs * 1.35))
@@ -484,7 +600,8 @@ def render_ass(
         for slot in range(lane, lane + span):
             lane_free_at[slot] = end
         margin_v = margin_v_speech + speech_stack + lane * lane_step
-        events.append((start, 1, f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Comment,,0,0,{margin_v},,{join_ass_lines(lines)}"))
+        start_cs, end_cs = clamp_ass_cs_pair(start, end, duration_ms)
+        events.append((start, 1, f"Dialogue: 0,{format_ass_cs(start_cs)},{format_ass_cs(end_cs)},Comment,,0,0,{margin_v},,{join_ass_lines(lines)}"))
 
     if not events:
         return b"", omitted

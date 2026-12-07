@@ -99,6 +99,99 @@ def test_comment_wraps_and_reserves_lanes_without_splitting():
     assert int(long_row[7]) == round(1920 * 0.04) + round(42 * 3.8)
 
 
+def test_opening_bracket_is_not_left_at_line_end():
+    # 旧実装では「あいうえおかきくけ「」で改行され、開き括弧が行末に残っていた（行末禁則違反）。
+    lines = wrap_ass_text("あいうえおかきくけ「こさしすせそ", 10)
+    texts = [t for t, _ in lines]
+    assert texts == ["あいうえおかきくけ", "「こさしすせそ"]
+    assert "".join(texts) == "あいうえおかきくけ「こさしすせそ"
+
+
+def test_balanced_wrap_avoids_short_orphan_last_line():
+    # max_lines を渡すと、2行に収まる場合は最終行に1〜3文字だけ残す分割を避けて行の長さをそろえる。
+    lines = wrap_ass_text("あいうえおかきくけこさ", 10, max_lines=2)
+    texts = [t for t, _ in lines]
+    assert texts == ["あいうえお", "かきくけこさ"]
+    assert "".join(texts) == "あいうえおかきくけこさ"
+    # 行数が上限を超えるときは split_speech が別の片に分けるため、ここでは調整しない。
+    unlimited = wrap_ass_text("あいうえおかきくけこさ", 10)
+    assert [t for t, _ in unlimited] == ["あいうえおかきくけこ", "さ"]
+
+
+def test_grapheme_width_merges_zwj_and_ignores_zero_width_modifiers():
+    # ZWJ連結の家族絵文字は全体で約1文字幅（旧実装は構成要素ごとに数えて5.65文字分になっていた）。
+    family = "\U0001f468‍\U0001f469‍\U0001f467‍\U0001f466"
+    assert display_width_em(family) <= 1.5
+    assert display_width_em(family) < display_width_em("あ" * 4)
+
+    # 異体字セレクタ・肌色修飾子・結合文字は幅0（土台の文字と同じ幅のまま）。
+    base_emoji = "❤"
+    assert display_width_em(base_emoji + "️") == display_width_em(base_emoji)
+    thumbs = "\U0001f44d"
+    assert display_width_em(thumbs + "\U0001f3fb") == display_width_em(thumbs)
+    kana = "あ"
+    assert display_width_em(kana + "゙") == display_width_em(kana)
+
+    # 国旗（地域指示子2文字）は1文字幅。
+    flag = "\U0001f1ef\U0001f1f5"
+    assert display_width_em(flag) == 1.0
+
+
+def test_render_ass_end_time_never_exceeds_media_length():
+    duration_ms = 12_345  # 10ms単位に丸まらない媒体長
+    raw, _ = render_ass(
+        speech_cues=[{"start_ms": 0, "end_ms": duration_ms, "text": "あ"}],
+        comment_cues=[{"start_ms": 0, "end_ms": duration_ms, "text": "コメント"}],
+        duration_ms=duration_ms, width=1920, height=1080, ass_settings=_CFG,
+    )
+    text = raw.decode("utf-8-sig")
+
+    def _ms(value: str) -> int:
+        h, m, rest = value.split(":")
+        s, cs = rest.split(".")
+        return (((int(h) * 60 + int(m)) * 60 + int(s)) * 100 + int(cs)) * 10
+
+    ends = [line.split(",")[2] for line in text.splitlines() if line.startswith("Dialogue:")]
+    assert ends
+    assert all(_ms(end) <= duration_ms for end in ends)
+
+
+def test_overlapping_speech_cues_merge_into_one_stacked_dialogue_without_dropping_text():
+    # 再現例：開始が同じで時刻が重なる発話が ``end = min(next_start, ...)`` により長さ0になり消えていた。
+    raw, _ = render_ass(
+        speech_cues=[
+            {"start_ms": 1000, "end_ms": 3000, "text": "A long"},
+            {"start_ms": 1000, "end_ms": 2000, "text": "B"},
+        ],
+        comment_cues=[], duration_ms=10_000, width=1920, height=1080, ass_settings=_CFG,
+    )
+    rows = _dialogues(raw, "Speech")
+    assert len(rows) == 1
+    # グループの自然な長さ(2秒)が最短表示秒数(2.5秒)未満のため3.5秒まで延びる。
+    assert rows[0][1] == "0:00:01.00" and rows[0][2] == "0:00:03.50"
+    # グループ内はSRTの元の順（入力順）に並べる。終了が早い順ではない。
+    assert rows[0][9] == "A long\\NB"
+
+
+def test_merged_group_split_by_line_cap_starts_each_piece_at_its_own_cue_time():
+    # 再現例：間がほとんどない3発話が1グループにまとまり行数上限(2行)を超えるとき、
+    # 片の境目はcueの境目に合わせ、各片は自分の最初のcueの元の開始時刻から表示する
+    # （文字数比例で後ろへ遅れさせない）。
+    raw, _ = render_ass(
+        speech_cues=[
+            {"start_ms": 0, "end_ms": 300, "text": "うん"},
+            {"start_ms": 500, "end_ms": 800, "text": "そう"},
+            {"start_ms": 1000, "end_ms": 1300, "text": "ね"},
+        ],
+        comment_cues=[], duration_ms=60_000, width=1920, height=1080, ass_settings=_CFG,
+    )
+    rows = _dialogues(raw, "Speech")
+    assert len(rows) == 2
+    assert rows[0][1] == "0:00:00.00" and rows[0][2] == "0:00:01.00" and rows[0][9] == "うん\\Nそう"
+    assert rows[1][1] == "0:00:01.00" and rows[1][2] == "0:00:02.50" and rows[1][9] == "ね"
+    assert "".join(row[9].replace("\\N", "") for row in rows) == "うんそうね"
+
+
 def test_extended_ass_split_pieces_are_merged_back_in_viewer():
     speech = "これは長い発話です。" * 12 + "end of a rather long english sentence " * 4 + "終"
     comment = "コメント" * 40

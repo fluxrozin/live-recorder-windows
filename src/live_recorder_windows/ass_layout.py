@@ -1,4 +1,4 @@
-"""統合ASSと拡張ASSで共有する、生成時の折返し・分割の規則（要求§7.10）。
+"""統合ASSと拡張ASSで共有する、生成時の折返し・分割・時刻丸めの規則（要求§7.10）。
 
 libass / VSFilter は空白でしか折り返さないため、日本語は生成時に `\\N` を入れる。
 入力は `_escape_ass` / `escape_ass_text` 済みの文字列（バックスラッシュは `\\N` だけ）。
@@ -15,13 +15,57 @@ _MIN_PIECE_CS = 100
 _BREAK_AFTER = set("、。，．！？!?…‥）」』】］｝〉》〕)]}")
 # 行頭禁則（強制改行でもこの直前では切らない）。
 _NOT_AT_LINE_START = _BREAK_AFTER | set("・：；:;,.ーぁぃぅぇぉっゃゅょァィゥェォッャュョ々")
+# 行末禁則（開き括弧を行末に残さない。次行の先頭へ回す）。
+_OPENING_BRACKETS = set("「『（【［｛〈《〔([{")
 
 Line = tuple[str, bool]  # (行の本文, この行の直後の改行が自動挿入か)
 
+_COMBINING_CATEGORIES = ("Mn", "Mc", "Me")
+_VARIATION_SELECTORS = ("︎", "️")
+_ZWJ = "‍"
+
+
+def _is_skin_tone_modifier(ch: str) -> bool:
+    return "\U0001f3fb" <= ch <= "\U0001f3ff"
+
+
+def _is_regional_indicator(ch: str) -> bool:
+    return "\U0001f1e6" <= ch <= "\U0001f1ff"
+
+
+def _clusters(text: str) -> list[str]:
+    """見た目の1文字（結合文字・異体字セレクタ・肌色修飾子・ZWJ連結・国旗の地域指示子対）単位へ分ける。"""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        j = i + 1
+        if _is_regional_indicator(text[i]) and j < n and _is_regional_indicator(text[j]):
+            j += 1
+        while j < n:
+            ch = text[j]
+            if unicodedata.category(ch) in _COMBINING_CATEGORIES or ch in _VARIATION_SELECTORS or _is_skin_tone_modifier(ch):
+                j += 1
+                continue
+            if ch == _ZWJ and j + 1 < n:
+                j += 2
+                continue
+            break
+        out.append(text[i:j])
+        i = j
+    return out
+
+
+def _cluster_width(cluster: str) -> float:
+    """1クラスタの見かけの幅（全角相当＝1、半角相当＝0.55）。ZWJ連結・結合文字は先頭文字で判定する。"""
+    if len(cluster) == 2 and _is_regional_indicator(cluster[0]) and _is_regional_indicator(cluster[1]):
+        return 1.0
+    return 1.0 if unicodedata.east_asian_width(cluster[0]) in {"W", "F"} else 0.55
+
 
 def display_width_em(text: str) -> float:
-    """見かけの幅の見積もり（全角＝1、半角＝0.55）。"""
-    return sum(1.0 if unicodedata.east_asian_width(ch) in {"W", "F"} else 0.55 for ch in text)
+    """見かけの幅の見積もり。ZWJ連結の絵文字・国旗は1文字分、異体字セレクタ・結合文字・肌色修飾子は幅0とする。"""
+    return sum(_cluster_width(cluster) for cluster in _clusters(text))
 
 
 def line_width_em(width: int, margin_h: int, font_size: int) -> float:
@@ -42,63 +86,105 @@ def _is_ascii_word(ch: str) -> bool:
     return ch.isascii() and (ch.isalnum() or ch in "'_")
 
 
-def _joins_previous(text: str, pos: int) -> bool:
-    """結合文字・異体字セレクタ・ZWJ連結など、直前の文字と分けてはいけない位置か。"""
-    ch = text[pos]
-    return (
-        unicodedata.category(ch).startswith("M")
-        or ch == "\u200d"
-        or text[pos - 1] == "\u200d"
-        or "\U0001f3fb" <= ch <= "\U0001f3ff"
-    )
-
-
-def _break_position(text: str, max_em: float) -> int:
-    used = 0.0
-    fit = 0
-    for ch in text:
-        used += display_width_em(ch)
-        if used > max_em and not ch.isspace():
-            break
-        fit += 1
-    fit = max(1, fit)
-    if fit >= len(text):
-        return len(text)
-
-    # 句読点・閉じ括弧・空白の直後。短すぎる行になる位置は使わない。
-    for pos in range(fit, 0, -1):
-        if display_width_em(text[:pos]) < max_em * 0.5:
-            break
-        prev, nxt = text[pos - 1], text[pos]
-        if (prev in _BREAK_AFTER or prev.isspace()) and not nxt.isspace() and nxt not in _NOT_AT_LINE_START:
-            return pos
-
-    pos = fit
-    if _is_ascii_word(text[pos - 1]) and _is_ascii_word(text[pos]):
-        start = pos
-        while start > 0 and _is_ascii_word(text[start - 1]):
-            start -= 1
-        if start > 0:
-            return start
-    while pos > 1 and (text[pos] in _NOT_AT_LINE_START or _joins_previous(text, pos)):
+def _avoid_opening_bracket_at_end(clusters: list[str], pos: int) -> int:
+    """開き括弧が行末（pos直前）に残るなら、行頭へ回すため位置を前へ動かす。"""
+    while pos > 1 and clusters[pos - 1] in _OPENING_BRACKETS:
         pos -= 1
     return pos
 
 
-def wrap_ass_text(escaped: str, max_em: float) -> list[Line]:
-    """折返し後の行。空白は行末に残すので、自動改行を除いて連結すると元の本文に戻る。"""
+def _break_position(clusters: list[str], max_em: float) -> int:
+    used = 0.0
+    fit = 0
+    for cluster in clusters:
+        used += _cluster_width(cluster)
+        if used > max_em and not cluster.isspace():
+            break
+        fit += 1
+    fit = max(1, fit)
+    if fit >= len(clusters):
+        return len(clusters)
+
+    # 句読点・閉じ括弧・空白の直後。短すぎる行になる位置は使わない。
+    for pos in range(fit, 0, -1):
+        if sum(_cluster_width(c) for c in clusters[:pos]) < max_em * 0.5:
+            break
+        prev, nxt = clusters[pos - 1], clusters[pos]
+        if (prev in _BREAK_AFTER or prev.isspace()) and not nxt.isspace() and nxt not in _NOT_AT_LINE_START:
+            candidate = _avoid_opening_bracket_at_end(clusters, pos)
+            if candidate > 0:
+                return candidate
+
+    pos = fit
+    if _is_ascii_word(clusters[pos - 1]) and _is_ascii_word(clusters[pos]):
+        start = pos
+        while start > 0 and _is_ascii_word(clusters[start - 1]):
+            start -= 1
+        if start > 0:
+            pos = start
+    while pos > 1 and clusters[pos] in _NOT_AT_LINE_START:
+        pos -= 1
+    return max(1, _avoid_opening_bracket_at_end(clusters, pos))
+
+
+def _rstrip_width(clusters: list[str]) -> float:
+    end = len(clusters)
+    while end > 0 and clusters[end - 1].isspace():
+        end -= 1
+    return sum(_cluster_width(c) for c in clusters[:end])
+
+
+def _rebalance_tail(lines: list[Line], max_em: float) -> list[Line]:
+    """行数が上限内に収まるとき、最終行に1〜3文字だけ残る分割を避けて行の長さをそろえる。"""
+    if len(lines) < 2:
+        return lines
+    last_text, _ = lines[-1]
+    stripped_last = last_text.rstrip()
+    if not stripped_last or len(stripped_last) > 3:
+        return lines
+    prev_text, _ = lines[-2]
+    combined = _clusters(prev_text + last_text)
+    total = sum(_cluster_width(c) for c in combined)
+    target = max(1.0, total / 2)
+    cap = min(max_em, target)
+    pos = _break_position(combined, cap)
+    if pos <= 0 or pos >= len(combined):
+        return lines
+    if sum(_cluster_width(c) for c in combined[:pos]) > max_em:
+        return lines
+    new_last = "".join(combined[pos:])
+    if len(new_last.rstrip()) <= 3:
+        return lines
+    new_first = "".join(combined[:pos])
+    return lines[:-2] + [(new_first, True), (new_last, lines[-1][1])]
+
+
+def _wrap_paragraph(paragraph: str, max_em: float, max_lines: int | None) -> list[Line]:
+    rest = _clusters(paragraph)
+    out: list[Line] = []
+    while _rstrip_width(rest) > max_em:
+        pos = _break_position(rest, max_em)
+        if pos >= len(rest):
+            break
+        out.append(("".join(rest[:pos]), True))
+        rest = rest[pos:]
+    out.append(("".join(rest), False))
+    if max_lines and 1 < len(out) <= max_lines:
+        out = _rebalance_tail(out, max_em)
+    return out
+
+
+def wrap_ass_text(escaped: str, max_em: float, max_lines: int | None = None) -> list[Line]:
+    """折返し後の行。空白は行末に残すので、自動改行を除いて連結すると元の本文に戻る。
+
+    max_lines を渡すと、折返し後の行数がその上限内に収まる場合に限り、最終行に1〜3文字だけ
+    残る分割を避けて行の長さをそろえる（上限を超える発話は `split_speech` で複数片へ分ける）。
+    """
     lines: list[Line] = []
     for paragraph in escaped.split("\\N"):
-        rest = paragraph
-        if not rest.strip():
+        if not paragraph.strip():
             continue
-        while display_width_em(rest.rstrip()) > max_em:
-            pos = _break_position(rest, max_em)
-            if pos >= len(rest):
-                break
-            lines.append((rest[:pos], True))
-            rest = rest[pos:]
-        lines.append((rest, False))
+        lines.extend(_wrap_paragraph(paragraph, max_em, max_lines))
     return lines
 
 
@@ -152,3 +238,26 @@ def split_speech(lines: list[Line], max_lines: int, start_cs: int, end_cs: int) 
         out.append((cursor, end, piece))
         cursor = end
     return out
+
+
+def format_ass_cs(cs: int) -> str:
+    """センチ秒を ASS の `H:MM:SS.CC` 時刻表記へ変換する。"""
+    cs = max(0, int(cs))
+    s, cs = divmod(cs, 100)
+    m, s = divmod(s, 60)
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02}:{s:02}.{cs:02}"
+
+
+def clamp_ass_cs_pair(start_ms: int, end_ms: int, duration_ms: int) -> tuple[int, int]:
+    """10ms単位（センチ秒）丸め後も Start < End（最低10ms）かつ媒体長以内を保証する。"""
+    max_cs = max(1, int(duration_ms) // 10)
+    start_cs = max(0, min(max_cs, round(max(0, int(start_ms)) / 10)))
+    end_cs = max(0, min(max_cs, round(max(0, int(end_ms)) / 10)))
+    if end_cs <= start_cs:
+        if start_cs < max_cs:
+            end_cs = start_cs + 1
+        else:
+            end_cs = max_cs
+            start_cs = max(0, end_cs - 1)
+    return start_cs, end_cs

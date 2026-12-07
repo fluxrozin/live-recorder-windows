@@ -13,7 +13,9 @@ _MIN_REPEAT_CHARS = 12
 _REPEAT_WINDOW = 30.0
 _MAX_SHORT_REPEAT_RUN = 4
 _MIN_LOOP_UNIT = 4
-_PARTIAL_LOOP_MIN_CHARS = 12
+_MAX_LOOP_UNIT = 20
+_MIN_LOOP_REPEATS = 3
+_MIN_LOOP_TOTAL_CHARS = 18
 _LONG_SPAN = 30.0
 _SPARSE_MIN_SECONDS = 8.0
 _SPARSE_SECONDS_PER_CHAR = 1.5
@@ -23,7 +25,6 @@ _APPROX_MAX_SPAN = 4
 _APPROX_MAX_DISTANCE = 2
 _CLAUSE_SPLIT = re.compile(r"[。．.！!？?、,，]+")
 _SEPARATORS = re.compile(r"[\s\u3000。．.！!？?、,，・…]+")
-_PARTIAL_CHAR_LOOP = re.compile(r"(.{1,6})\1{5,}")
 # これ以上空いた語は、同じ発話の塊に入れない。
 _SPOKEN_GAP = 1.0
 # 境界の丸めで区間の外に出た語は、内側にあるものとして扱う。
@@ -39,6 +40,20 @@ _HALLUCINATIONS = frozenset({
     "ご視聴ありがとうございます",
     "チャンネル登録よろしくお願いします",
     "thanksforwatching",
+})
+
+# 無音らしさが高い（no_speech_prob >= 0.6）ときだけ除外する定型句。実際の挨拶・反応を守るため、
+# 無音確率が低いときは除外しない（`extended_ass_audio._REASR_STOCK_PHRASES` 追加分と同じ語彙）。
+_CONDITIONAL_STOCK_PHRASES = frozenset({
+    "お疲れ様でした",
+    "おつかれさまでした",
+    "ありがとうございました",
+    "ありがとうございます",
+    "おやすみなさい",
+    "おやすみです",
+    "wwww",
+    "www",
+    "笑",
 })
 
 
@@ -93,6 +108,9 @@ def keep_stable(cues: list[SpeechCue]) -> tuple[list[SpeechCue], dict[str, int]]
             continue
         if _normalize(text) in _HALLUCINATIONS:
             _drop("stock_phrase")
+            continue
+        if cue.no_speech_prob >= _HIGH_NO_SPEECH and _normalize(text) in _CONDITIONAL_STOCK_PHRASES:
+            _drop("stock_phrase_no_speech")
             continue
         if _clause_repeats(text):
             _drop("repeated_clause")
@@ -464,6 +482,8 @@ def _quality_flags(
         flags.append("no_lexical")
     if _normalize(text) in _HALLUCINATIONS:
         flags.append("stock_phrase")
+    elif cue.no_speech_prob >= _HIGH_NO_SPEECH and _normalize(text) in _CONDITIONAL_STOCK_PHRASES:
+        flags.append("stock_phrase_no_speech")
     if _clause_repeats(text):
         flags.append("repeated_clause")
     if _char_loop(text):
@@ -498,24 +518,58 @@ def _fold(text: str, *, compat: bool) -> str:
 
 
 def _clause_repeats(text: str) -> bool:
+    """前後に別の節が付いていても、2文字以上の同じ節が3回以上連続したら真。"""
     parts = [part.strip() for part in _CLAUSE_SPLIT.split(text) if part.strip()]
-    return len(parts) >= 3 and all(part == parts[0] for part in parts)
+    run = 1
+    for previous, current in zip(parts, parts[1:]):
+        run = run + 1 if current == previous else 1
+        if run >= 3 and len(current) >= 2:
+            return True
+    return False
+
+
+def _max_consecutive_repeats(compact: str, start: int, size: int) -> int:
+    n = len(compact)
+    unit = compact[start:start + size]
+    reps = 1
+    pos = start + size
+    while pos + size <= n and compact[pos:pos + size] == unit:
+        reps += 1
+        pos += size
+    return reps
 
 
 def _char_loop(text: str) -> bool:
+    """全体が単位の反復、短い単位（1〜6文字）の6回以上連続、または4〜20文字の単位が3回以上連続
+    （合計18文字以上）で文中に出れば真（前後に別の文言があっても検出する）。"""
     compact = _SEPARATORS.sub("", text)
-    if len(compact) < _MIN_LOOP_UNIT * 3:
+    n = len(compact)
+    if n < _MIN_LOOP_UNIT * _MIN_LOOP_REPEATS:
         return False
-    for match in _PARTIAL_CHAR_LOOP.finditer(compact):
-        if len(match.group(0)) >= _PARTIAL_LOOP_MIN_CHARS:
-            return True
-    limit = len(compact) // 3
+    # 全体が単位の反復で割り切れる場合（合計文字数の下限は問わない）。
+    limit = n // _MIN_LOOP_REPEATS
     for size in range(_MIN_LOOP_UNIT, limit + 1):
-        if len(compact) % size:
+        if n % size:
             continue
         unit = compact[:size]
-        if unit * (len(compact) // size) == compact:
+        if unit * (n // size) == compact:
             return True
+    # 短い単位（1〜6文字）が文中で6回以上連続（反復部分の合計12文字以上）。
+    for size in range(1, 7):
+        if size * 6 > n:
+            break
+        for start in range(0, n - size * 6 + 1):
+            reps = _max_consecutive_repeats(compact, start, size)
+            if reps >= 6 and size * reps >= 12:
+                return True
+    # 4〜20文字の単位が文中で3回以上連続（合計18文字以上）。
+    for size in range(_MIN_LOOP_UNIT, _MAX_LOOP_UNIT + 1):
+        if size * _MIN_LOOP_REPEATS > n:
+            break
+        for start in range(0, n - size * _MIN_LOOP_REPEATS + 1):
+            reps = _max_consecutive_repeats(compact, start, size)
+            if reps >= _MIN_LOOP_REPEATS and size * reps >= _MIN_LOOP_TOTAL_CHARS:
+                return True
     return False
 
 

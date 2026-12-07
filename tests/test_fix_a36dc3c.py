@@ -50,6 +50,8 @@ def test_speech_cue_extends_short_and_shortens_long_gaps():
         [{"start_ms": 0, "end_ms": 20_000, "text": "あ"}], 60_000, ASS,
     )
     assert long[0]["end_ms"] == 2500
+    # 間が0.4秒以内で、まとめないと最短表示時間(2.5秒)を確保できない連続発話は
+    # 1グループにまとめて表示時間を調整する（本文は落とさずSRTは変えない）。
     close = adjust_speech_cues(
         [
             {"start_ms": 0, "end_ms": 1000, "text": "あ"},
@@ -57,7 +59,18 @@ def test_speech_cue_extends_short_and_shortens_long_gaps():
         ],
         60_000, ASS,
     )
-    assert close[0]["end_ms"] == 1000
+    assert len({c["group"] for c in close}) == 1
+    assert all(c["start_ms"] == 0 and c["end_ms"] == 2500 for c in close)
+    assert [c["text"] for c in sorted(close, key=lambda c: c["order"])] == ["あ", "い"]
+    # 自身の元の終了時刻が最短表示時間を既に満たしているときは延長しない。
+    already_long = adjust_speech_cues(
+        [
+            {"start_ms": 0, "end_ms": 3000, "text": "あ"},
+            {"start_ms": 3200, "end_ms": 4000, "text": "い"},
+        ],
+        60_000, ASS,
+    )
+    assert already_long[0]["end_ms"] == 3000
 
 
 def test_redact_masks_bearer_and_the_log_file(tmp_path: Path):
