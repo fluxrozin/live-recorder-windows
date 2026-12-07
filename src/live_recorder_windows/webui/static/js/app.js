@@ -946,10 +946,9 @@
       if (overwriteWrap) overwriteWrap.hidden = !meta.protectedComplete;
       if (overwriteBox && !meta.protectedComplete) overwriteBox.checked = false;
 
-      const genBtn = $("[data-generate-extended-ass]", samplePanel);
       const clearBtn = $("[data-sample-clear]", samplePanel);
       const reasonEl = $("[data-sample-blocked-reason]", samplePanel);
-      if (genBtn) {
+      for (const genBtn of samplePanel.querySelectorAll("[data-generate-extended-ass]")) {
         genBtn.disabled = sampleSubmitting || !meta.canGenerate || !meta.generation || items.length === 0;
       }
       if (clearBtn) {
@@ -1044,19 +1043,23 @@
           return;
         }
         const overwriteBox = $("[data-allow-partial-overwrite]", samplePanel);
+        const allSegments = generate.dataset.allSegments === "1";
         const payload = {
           speech_generation: meta.generation,
           cue_ids: items.map((item) => item.cue_id),
           allow_partial_overwrite: Boolean(meta.protectedComplete && overwriteBox?.checked),
         };
+        if (allSegments) payload.all_segments = true;
         sampleSubmitting = true;
         syncExtendedAssSamples();
         actionNotice(`extended-ass:${meta.segmentId}`, "");
         try {
           const result = await api("POST", `/api/v1/segments/${encodeURIComponent(meta.segmentId)}/extended-ass`, payload);
           if (result.ok) {
-            toast("拡張ASSの生成を受け付けました");
-            actionNotice(`extended-ass:${meta.segmentId}`, "");
+            const skipped = (allSegments && result.json?.skipped) || [];
+            const queued = (allSegments && result.json?.queued) || [];
+            toast(allSegments ? `拡張ASSの生成を ${queued.length} 区間で受け付けました` : "拡張ASSの生成を受け付けました");
+            actionNotice(`extended-ass:${meta.segmentId}`, skipped.map((item) => `区間${item.segment_no}は作成しません（${item.reason}）`).join(" / "));
             markRegions(["speech", "history"]);
           } else {
             const msg = errorText(result);

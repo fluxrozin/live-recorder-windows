@@ -245,6 +245,7 @@ def test_extended_ass_http_contract_validation_and_conflicts(tmp_path, monkeypat
             {"speech_generation": gen, "cue_ids": [True]},
             {"speech_generation": gen, "cue_ids": [0]},
             {"speech_generation": gen, "cue_ids": [1], "allow_partial_overwrite": "yes"},
+            {"speech_generation": gen, "cue_ids": [1], "all_segments": 1},
             {"speech_generation": gen, "cue_ids": [99]},   # 不存在 cue_id
             {"speech_generation": gen, "cue_ids": [6]},    # 30秒超 cue
         ]

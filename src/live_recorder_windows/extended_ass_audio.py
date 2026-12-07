@@ -22,6 +22,8 @@ CLUSTER_SIM_THRESHOLD = 0.55
 CLUSTER_SIM_FALLBACK = 0.50
 # 凝集クラスタリングは O(n^3) のため、対象cueを時刻順の等間隔間引きで上限内に収める（重心構築のみに使用）
 CLUSTER_MAX_CUES = 2_000
+# 同じ録画の別区間から切り出した参照サンプルのキー（標準cueの連番・半区間の負キーと重ならない）
+EXTERNAL_SAMPLE_KEY_BASE = 1_000_000
 SAMPLE_BLEND_THRESHOLD = 0.65
 # 参照との類似度が [TARGET_SIM_THRESHOLD, SAMPLE_BLEND_THRESHOLD) の自動クラスタは、対象とも他話者とも
 # 断定できないため話者IDを付けない判定ガードとして保持する（単独配信フォールバックでの誤帰属防止）
@@ -531,14 +533,19 @@ def attribute_standard_cues(
     overlap_ratios: dict[int, float] | None = None,
     subwindow_embeddings: dict[int, tuple[np.ndarray, np.ndarray]] | None = None,
     speech_ms: dict[int, int] | None = None,
+    external_cues: dict[int, dict] | None = None,
 ) -> dict:
     """全標準cueの品質検査・話者帰属を実行し、イベント属性とサンプル品質異常を返す。
+
+    `external_cues` は同じ録画の別区間から切り出した参照サンプル（キーは `EXTERNAL_SAMPLE_KEY_BASE` 以上）。
+    参照・品質検査にだけ使い、この区間のイベントにはしない。
 
     埋め込みで判定した発話には根拠スコア `sim_target` / `sim_other`（小数2桁のコサイン類似度）を添える。
     品質異常のサンプルは参照から外して残りで参照を作り直し、異常が無くなるまで再検査する。残りが
     `SAMPLE_MIN_KEPT` 件未満または除外数以下になった場合だけ、全サンプルの参照のまま対象候補の付与を控える。
     """
     cues_by_id = {int(c["index"]): c for c in cues}
+    cues_by_id.update({int(key): cue for key, cue in (external_cues or {}).items()})
     sample_set = set(sample_ids)
     active = list(sample_ids)
     sample_issues: list[dict] = []

@@ -10,7 +10,7 @@
   {% if ext_reason == "ok" %}
   <div class="ext-conditions" aria-label="表示中の拡張ASSの条件">
     <span><strong>公開済み {{ "部分版" if head.result_kind == "partial" else "完全版" }}</strong>（{{ pub.published_at|dt }}）</span>
-    {% if pub.snapshot and pub.snapshot.cue_ids %}<span>参照サンプル {% for cid in pub.snapshot.cue_ids %}{% if not loop.first %}, {% endif %}cue#{{ cid }}{% endfor %}</span>{% endif %}
+    {% if pub.snapshot and (pub.snapshot.samples or pub.snapshot.cue_ids) %}<span>参照サンプル {% for s in (pub.snapshot.samples or []) %}{% if not loop.first %}, {% endif %}{% if s.segment_no %}区間{{ s.segment_no }} {% endif %}cue#{{ s.cue_id }}{% else %}{% for cid in pub.snapshot.cue_ids %}{% if not loop.first %}, {% endif %}cue#{{ cid }}{% endfor %}{% endfor %}</span>{% endif %}
     <span>入力 音声SRT：{{ "前回正常版" if head.speech_from_last_good == "true" else "生成時の最新版" }}</span>
     {% if head.sync_offset_ms is defined %}<span>コメント補正：生成時 <span class="num">{{ head.sync_offset_ms }}</span> ms（ファイル固定）</span>{% endif %}
     {% if head.sample_excluded %}<span>参照から除外したサンプル：{{ head.sample_excluded }}</span>{% endif %}

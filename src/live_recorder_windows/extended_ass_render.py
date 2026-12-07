@@ -191,9 +191,15 @@ def format_comment_effect(event: ExtendedCommentEvent) -> str:
     return ";".join(parts)
 
 
+def _sample_ref(item: dict) -> str:
+    """参照サンプルの識別子。同じ録画の別区間から使ったサンプルは `segN:` を前に付ける（時刻はその区間の媒体時刻）。"""
+    prefix = f"seg{int(item['segment_no'])}:" if item.get("segment_no") is not None else ""
+    return f"{prefix}cue#{item.get('cue_id')}"
+
+
 def _header_comments(meta: ExtendedAssMeta) -> list[str]:
     sample_desc = ", ".join(
-        f"cue#{s['cue_id']}({int(s['start_ms'])}-{int(s['end_ms'])}ms)" for s in meta.samples
+        f"{_sample_ref(s)}({int(s['start_ms'])}-{int(s['end_ms'])}ms)" for s in meta.samples
     ) or "none"
     if meta.timeline_shifts:
         shift_desc = ", ".join(
@@ -221,6 +227,8 @@ def _header_comments(meta: ExtendedAssMeta) -> list[str]:
             f"outside={int(meta.outside_comment_count)} gap_excluded={int(meta.gap_excluded_comment_count)}"
         ),
     ]
+    if any(s.get("segment_no") is not None for s in meta.samples):
+        lines.insert(5, "; reference_samples_source=segN:cue#M is a sample from segment N of the same session; its times are that segment's media time, not this file's")
     if meta.collection_gaps:
         for gap in meta.collection_gaps:
             ended = gap.get("ended_at") or "unconfirmed_end"
@@ -237,7 +245,7 @@ def _header_comments(meta: ExtendedAssMeta) -> list[str]:
     lines.append(f"; result_kind={_escape_header_value(meta.result_kind)} partial_reasons={reasons}")
     if meta.sample_quality_issues:
         issue_desc = "; ".join(
-            f"cue#{item.get('cue_id')}:{_escape_header_value(item.get('reason', ''))}"
+            f"{_sample_ref(item)}:{_escape_header_value(item.get('reason', ''))}"
             for item in meta.sample_quality_issues
         )
         handling = "excluded_from_reference" if meta.sample_issues_excluded else "target_candidates_suppressed"

@@ -2346,7 +2346,7 @@ class Web:
         if not SEGMENT_ID.fullmatch(segment_id):
             raise Rejected(404, "対象の録画区間が見つかりません")
         body = await self.read_json(request)
-        allowed = {"speech_generation", "cue_ids", "allow_partial_overwrite"}
+        allowed = {"speech_generation", "cue_ids", "allow_partial_overwrite", "all_segments"}
         if not set(body).issubset(allowed) or "speech_generation" not in body or "cue_ids" not in body:
             raise Rejected(422, "speech_generation と cue_ids を指定してください")
         generation = body["speech_generation"]
@@ -2355,6 +2355,9 @@ class Web:
         allow_partial = body.get("allow_partial_overwrite", False)
         if type(allow_partial) is not bool:
             raise Rejected(422, "allow_partial_overwrite は真偽値で指定してください")
+        all_segments = body.get("all_segments", False)
+        if type(all_segments) is not bool:
+            raise Rejected(422, "all_segments は真偽値で指定してください")
         cue_ids = body["cue_ids"]
         if (
             not isinstance(cue_ids, list)
@@ -2370,6 +2373,7 @@ class Web:
                 speech_generation_id=generation,
                 cue_ids=cue_ids,
                 allow_partial_overwrite=allow_partial,
+                all_segments=all_segments,
             )
         except LookupError as exc:
             raise Rejected(404, str(exc)) from None

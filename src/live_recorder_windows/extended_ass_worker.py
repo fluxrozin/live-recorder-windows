@@ -281,6 +281,31 @@ def run_worker_pipeline(
         if k1 in all_embs and k2 in all_embs
     }
 
+    # 同じ録画の別区間から切り出した参照サンプル（1件1WAV、0ms起点）。参照と品質検査にだけ使う
+    external_cues: dict[int, dict] = {}
+    for item in request.get("external_samples") or []:
+        key = int(item["key"])
+        clip = Path(item["wav"])
+        clip_ms = wav_duration_ms(clip)
+        if clip_ms <= 0:
+            continue
+        clip_prob, _clip_overlap, clip_frame = pyannote_fn(clip, pyannote_file, clip_ms)
+        external_cues[key] = {"index": key, "start_ms": 0, "end_ms": clip_ms, "text": ""}
+        speech_ms_by_cue[key] = effective_speech_ms(0, clip_ms, clip_prob, clip_frame)
+        clip_spans = [(key, 0, clip_ms)]
+        halves = speech_balanced_halves(0, clip_ms, clip_prob, clip_frame)
+        if halves is not None:
+            (s1, e1), (s2, e2) = halves
+            k1, k2 = next_key, next_key - 1
+            next_key -= 2
+            clip_spans += [(k1, s1, e1), (k2, s2, e2)]
+        clip_embs = embed_fn(clip, wespeaker_file, clip_spans)
+        if key in clip_embs:
+            cue_embs[key] = clip_embs[key]
+        if halves is not None and k1 in clip_embs and k2 in clip_embs:
+            sub_embs[key] = (clip_embs[k1], clip_embs[k2])
+        sample_ids.append(key)
+
     attr_result = attribute_standard_cues(
         cues=cues,
         sample_ids=sample_ids,
@@ -288,6 +313,7 @@ def run_worker_pipeline(
         overlap_ratios=overlap_ratios,
         subwindow_embeddings=sub_embs,
         speech_ms=speech_ms_by_cue,
+        external_cues=external_cues,
     )
     ref_target = attr_result["ref_target"]
     other_centroids = attr_result["other_centroids"]

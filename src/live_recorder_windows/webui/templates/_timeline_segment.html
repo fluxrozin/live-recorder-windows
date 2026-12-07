@@ -107,6 +107,7 @@
         </div>
         <div class="actions sample-actions">
           <button type="button" class="btn btn-sm btn-primary" data-generate-extended-ass="{{ segment_id }}" disabled>拡張ASSを生成</button>
+          {% if siblings|length > 1 %}<button type="button" class="btn btn-sm" data-generate-extended-ass="{{ segment_id }}" data-all-segments="1" disabled title="同じ録画のほかの区間は、この区間で選んだサンプルの声を参照して順に作成します">このサンプルで全{{ siblings|length }}区間を作成</button>{% endif %}
           <button type="button" class="btn btn-sm" data-sample-clear="{{ segment_id }}" disabled>選択をすべて解除</button>
           <span class="sub" data-sample-blocked-reason{% if extended_ass.can_generate %} hidden{% endif %}>{{ extended_ass.cannot_generate_reason or '' }}</span>
         </div>

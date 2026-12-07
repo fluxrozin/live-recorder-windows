@@ -1,14 +1,16 @@
 {% set ext = extended_ass %}
 {% set pub = ext.published %}
 {% set att = ext.attempt %}
+{# 参照サンプル。同じ録画の別区間から使ったサンプルは「区間N cue#M」と区間を添える。 #}
+{% macro sample_refs(snap) %}{% if snap and (snap.samples or snap.cue_ids) %} · サンプル {% for s in (snap.samples or []) %}{% if not loop.first %}, {% endif %}{% if s.segment_no %}区間{{ s.segment_no }} {% endif %}cue#{{ s.cue_id }}{% else %}{% for cid in snap.cue_ids %}{% if not loop.first %}, {% endif %}cue#{{ cid }}{% endfor %}{% endfor %}{% endif %}{% endmacro %}
 <div class="ext-ass-status-box" aria-label="拡張ASSの公開済み版と最新試行" data-ext-published="{{ 'true' if pub.exists else 'false' }}">
   <p class="sub">
-    <strong>公開済み拡張ASS：</strong>{% if pub.exists %}{% if pub.kind == "partial" %}部分版{% else %}完全版{% endif %}（{{ pub.published_at|dt }}）{% if pub.needs_regen %} · <strong>再生成必要</strong>{% endif %}{% if pub.snapshot and pub.snapshot.cue_ids %} · サンプル {% for cid in pub.snapshot.cue_ids %}{% if not loop.first %}, {% endif %}cue#{{ cid }}{% endfor %}{% endif %}{% else %}なし{% endif %}
+    <strong>公開済み拡張ASS：</strong>{% if pub.exists %}{% if pub.kind == "partial" %}部分版{% else %}完全版{% endif %}（{{ pub.published_at|dt }}）{% if pub.needs_regen %} · <strong>再生成必要</strong>{% endif %}{{ sample_refs(pub.snapshot) }}{% else %}なし{% endif %}
     {# 生成できない理由は「拡張ASSを生成」ボタンの横に出すため、ここでは繰り返さない。 #}
   </p>
   {% if att.state != "none" or att.error %}
   <p class="sub">
-    <strong>最新試行：</strong>{{ att.state|ext_ass }}{% if att.updated_at %}（{{ att.updated_at|dt }}）{% endif %}{% if att.snapshot and att.snapshot.cue_ids %} · サンプル {% for cid in att.snapshot.cue_ids %}{% if not loop.first %}, {% endif %}cue#{{ cid }}{% endfor %}{% endif %}{% if ext.protected_existing_complete %} · <strong>既存の完全版を保護しているため未公開</strong>{% endif %}{% if att.error %} · 理由：{{ att.error }}{% endif %}
+    <strong>最新試行：</strong>{{ att.state|ext_ass }}{% if att.updated_at %}（{{ att.updated_at|dt }}）{% endif %}{{ sample_refs(att.snapshot) }}{% if ext.protected_existing_complete %} · <strong>既存の完全版を保護しているため未公開</strong>{% endif %}{% if att.error %} · 理由：{{ att.error }}{% endif %}
   </p>
   {% endif %}
   {% if pub.exists %}
