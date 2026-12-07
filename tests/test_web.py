@@ -221,7 +221,9 @@ def test_instant_recording_vertical_path_through_http(tmp_path, local_file_serve
             # 共通手動停止 → 確定 → コメントSRT → 履歴
             assert client.post(f"/api/v1/sessions/{session}/stop", headers=headers).status_code == 202
             detail = wait_for(
-                lambda: (lambda d: d if d["segments"] and d["segments"][0]["state"] == "valid" and d["segments"][0]["srt_state"] == "valid" else None)(
+                # セグメントとSRTの確定は、セッション全体の状態確定より先になり得るため、揃うまで待つ。
+                lambda: (lambda d: d if d["segments"] and d["segments"][0]["state"] == "valid" and d["segments"][0]["srt_state"] == "valid"
+                         and d["recording_state"] == "valid" else None)(
                     client.get(f"/api/v1/sessions/{session}").json()),
                 120, "recording was not finalized",
             )
