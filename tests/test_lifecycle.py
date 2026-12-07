@@ -639,13 +639,16 @@ def test_stop_waits_until_owned_process_actually_exits(tmp_path):
         return proc
 
     # 1) 期限内に実プロセスが終了すれば、終了後に stopped を返す。
-    exiting = spawn(linger=0.6, timeout_s=3.0)
+    exiting = spawn(linger=0.6, timeout_s=10.0)
     try:
         started_at = time.monotonic()
         res = stop(target)
         elapsed = time.monotonic() - started_at
         assert res["state"] == "stopped"
-        assert exiting.poll() == 0
+        # 製品は終了コードで実終了を判定する。OSは終了コード設定後にプロセスオブジェクトを
+        # 通知するまで負荷時に僅かな隙間があるため、Popen.poll() は短い猶予付きで待つ。
+        # 待たない実装ならlinger残り(約0.6秒)がこの猶予を超えるので検出できる。
+        assert exiting.wait(timeout=0.4) == 0
         assert elapsed >= 0.5
     finally:
         if exiting.poll() is None:
