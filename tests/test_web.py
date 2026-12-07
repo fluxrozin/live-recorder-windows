@@ -265,7 +265,7 @@ def test_instant_recording_vertical_path_through_http(tmp_path, local_file_serve
     assert json.loads(subprocess.run([*command, "status", "--json"], capture_output=True, timeout=20).stdout)["state"] == "stopped"
 
 
-def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path):
+def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path, browser_port):
     """設定の「音声字幕」タブでモデル取得を押しても「録画・保存」タブへ戻らず、その場で状態更新される。"""
     import asyncio
 
@@ -276,9 +276,7 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
     from live_recorder_windows.runtime import Target
     from live_recorder_windows.server import Service
 
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
+    port = browser_port
 
     root = tmp_path.resolve() / "ui_models"
     prepare_dedicated(Path.cwd(), root, port)
@@ -460,7 +458,7 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path)
         engine.dispose()
 
 
-def test_resting_focus_does_not_stall_region_refresh(tmp_path):
+def test_resting_focus_does_not_stall_region_refresh(tmp_path, browser_port):
     """操作対象と本文選択を保護し、独立領域と静止フォーカスでは更新を継続する。"""
     import asyncio
 
@@ -471,9 +469,7 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path):
     from live_recorder_windows.runtime import Target
     from live_recorder_windows.server import Service
 
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
+    port = browser_port
 
     root = tmp_path.resolve() / "ui_refresh"
     prepare_dedicated(Path.cwd(), root, port)
@@ -800,7 +796,7 @@ def test_custom_order_mode_succeeds_on_legacy_config_toml(tmp_path):
         engine.dispose()
 
 
-def test_streamers_click_then_multiple_arrow_keys_reorder(tmp_path):
+def test_streamers_click_then_multiple_arrow_keys_reorder(tmp_path, browser_port):
     """ハンドルをクリック選択した後も矢印キーを複数回連続入力して Enter で確定できる。"""
     import asyncio
 
@@ -812,9 +808,7 @@ def test_streamers_click_then_multiple_arrow_keys_reorder(tmp_path):
     from live_recorder_windows.server import Service
     from live_recorder_windows.streamers import create_streamer
 
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
+    port = browser_port
 
     root = tmp_path.resolve() / "ui_reorder_kb"
     prepare_dedicated(Path.cwd(), root, port)
@@ -882,7 +876,7 @@ def test_streamers_click_then_multiple_arrow_keys_reorder(tmp_path):
         engine.dispose()
 
 
-def test_sidebar_navigation_keeps_confirmed_shell(tmp_path):
+def test_sidebar_navigation_keeps_confirmed_shell(tmp_path, browser_port):
     """画面遷移と変更通知の再取得中も、確認済みの録画バッジと表示時点を未確認に落とさない。"""
     import asyncio
 
@@ -893,9 +887,7 @@ def test_sidebar_navigation_keeps_confirmed_shell(tmp_path):
     from live_recorder_windows.runtime import Target
     from live_recorder_windows.server import Service
 
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
+    port = browser_port
     root = tmp_path.resolve() / "ui_nav_fresh"
     prepare_dedicated(Path.cwd(), root, port)
     target = Target.resolve(root)

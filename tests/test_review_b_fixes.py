@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import re
-import socket
 import threading
 import time
 from datetime import UTC, datetime
@@ -193,12 +192,10 @@ def _serve(service):
     return server, thread
 
 
-def test_rb1_rb2_archive_delete_returns_to_list_and_preview_offset_survives_filters(tmp_path):
+def test_rb1_rb2_archive_delete_returns_to_list_and_preview_offset_survives_filters(tmp_path, browser_port):
     from playwright.sync_api import sync_playwright
 
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
+    port = browser_port
     service, engine = _service(tmp_path, port)
     server, thread = _serve(service)
     base = f"http://127.0.0.1:{port}"

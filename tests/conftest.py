@@ -96,6 +96,23 @@ class LocalFileServer:
             connection.close()
 
 
+# Chromiumが ERR_UNSAFE_PORT で接続を拒む1024番以上のポート。
+_BROWSER_BLOCKED_PORTS = frozenset(
+    {1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, *range(6665, 6670), 6679, 6697, 10080}
+)
+
+
+@pytest.fixture
+def browser_port() -> int:
+    """実ブラウザで開ける空きポート。"""
+    while True:
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+        if port >= 1024 and port not in _BROWSER_BLOCKED_PORTS:
+            return port
+
+
 @pytest.fixture
 def local_file_server():
     servers: list[LocalFileServer] = []

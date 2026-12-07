@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import socket
 import threading
 import time
 from datetime import UTC, datetime
@@ -25,7 +24,7 @@ from test_web import wait_for
 
 
 # ---------------------------------------------------------------- C-1
-def _collect_twitcasting(tmp_path, live_flags, *, grace, seconds=0.6):
+def _collect_twitcasting(tmp_path, live_flags, *, grace, end_after=None):
     created = int(datetime.now(UTC).timestamp())
     calls = {"live": 0}
 
@@ -48,25 +47,38 @@ def _collect_twitcasting(tmp_path, live_flags, *, grace, seconds=0.6):
     settings["comments"]["twitcasting"]["twitcasting_comment_poll_seconds"] = 0.01
     budget = Budget(tmp_path / "budget.sqlite3")
     grant = SimpleNamespace(account="bob", expires=time.time() + 120, api_requests=1000)
-    stop = threading.Event()
+
+    class Stop(threading.Event):
+        """end_after 回の確認で試験側が収集を終える。収集側が set() した回数も数える。"""
+
+        collector_sets = 0
+
+        def set(self):
+            self.collector_sets += 1
+            super().set()
+
+        def is_set(self):
+            return super().is_set() or (end_after is not None and calls["live"] >= end_after)
+
+    stop = Stop()
     movie = Broadcast("twitcasting", "bob", "777", "tc")
-    started = time.monotonic()
     with httpx.Client(base_url="https://apiv2.twitcasting.tv", transport=httpx.MockTransport(handler)) as client:
         adapter = TwitCasting(client, budget, grant, settings)
-        adapter.collect(movie, lambda _events: None, datetime.fromtimestamp(created - 5, UTC), time.monotonic() + seconds, stop)
-    return calls["live"], time.monotonic() - started
+        adapter.collect(movie, lambda _events: None, datetime.fromtimestamp(created - 5, UTC), time.monotonic() + 60, stop)  # 締切は保険
+    return calls["live"], stop.collector_sets
 
 
 def test_comments_recheck_official_api_every_poll_during_the_end_grace(tmp_path):
     """終了を一度見たあとの猶予中は、毎回確かめ直す。LIVE へ戻れば収集を続け、猶予後も確かめずに打ち切らない。"""
-    checks, elapsed = _collect_twitcasting(tmp_path, [False, True], grace=0.03)
-    assert checks >= 3
-    assert elapsed >= 0.5  # 期限まで収集が続く
+    # 確認の間隔は0.01秒以上あるので、10回目は猶予0.03秒を過ぎている。
+    checks, collector_sets = _collect_twitcasting(tmp_path, [False, True], grace=0.03, end_after=10)
+    assert checks >= 10
+    assert collector_sets == 0  # 収集側からは打ち切らない
 
 
 def test_comments_still_end_after_the_grace_when_the_broadcast_really_ended(tmp_path):
-    checks, elapsed = _collect_twitcasting(tmp_path, [False], grace=0.03)
-    assert elapsed < 0.5  # 猶予後に終わる
+    checks, collector_sets = _collect_twitcasting(tmp_path, [False], grace=0.03)
+    assert collector_sets == 1  # 締切を待たず、猶予後に収集側が終える
     assert checks >= 2  # 猶予中も確かめている
 
 
@@ -111,7 +123,7 @@ def test_list_partials_carry_counts_and_pages_expose_their_targets(tmp_path):
 
 
 # ---------------------------------------------------------------- U-1・U-3（実ブラウザ）
-def test_streamer_partial_refresh_keeps_selection_and_updates_header_counts(tmp_path):
+def test_streamer_partial_refresh_keeps_selection_and_updates_header_counts(tmp_path, browser_port):
     import uvicorn
     from playwright.sync_api import expect, sync_playwright
 
@@ -120,9 +132,7 @@ def test_streamer_partial_refresh_keeps_selection_and_updates_header_counts(tmp_
     from live_recorder_windows.server import Service
     from live_recorder_windows.streamers import create_streamer, update_streamer
 
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
+    port = browser_port
     root = tmp_path.resolve() / "ui_p1_streamers"
     prepare_dedicated(Path.cwd(), root, port)
     target = Target.resolve(root)
