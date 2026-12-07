@@ -91,6 +91,8 @@ EXTENDED_ASS_MAX_SAMPLES = 20
 EXTENDED_ASS_SAMPLE_SHORT_MS = 1_500
 EXTENDED_ASS_SAMPLE_MAX_MS = PREVIEW_MAX_MS
 EXTENDED_ASS_GPU_RETRY_SECONDS = 2.0
+# GPU遅延の再投入が続いても recover_pending を飢餓させない最大間隔（通常のキュー待機上限と同じ）
+_RECOVER_PENDING_MAX_INTERVAL_SECONDS = 5.0
 EXTENDED_ASS_MAX_PATH_LEN = 250
 # 別区間から切り出した参照サンプルのワーカー上のキー（extended_ass_audio.EXTERNAL_SAMPLE_KEY_BASE と同じ値。
 # 本体プロセスへ numpy を読み込まないよう値を写す）
@@ -632,6 +634,7 @@ class SubtitlePipeline:
         self._seq = 0
         self._queued: set[tuple[str, str]] = set()
         self._deferred_extended_ass: dict[str, float] = {}
+        self._last_recover_at = float("-inf")
         self._session_locks: dict[str, threading.Lock] = {}
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -713,8 +716,21 @@ class SubtitlePipeline:
         with self.engine.begin() as connection:
             connection.execute(segments.update().where(segments.c.speech_state == "running").values(speech_state="pending"))
         self.recover_pending()
+        self._last_recover_at = time.monotonic()
         self._thread = threading.Thread(target=self._worker, name="subtitle-pipeline", daemon=True)
         self._thread.start()
+
+    def _on_queue_idle(self) -> None:
+        """キューが空のときの保守処理。遅延再投入があっても recover_pending を一定間隔で必ず実行する（EA-R10）。"""
+        requeued = self._requeue_deferred_extended_ass()
+        now = time.monotonic()
+        if requeued > 0 and now - self._last_recover_at < _RECOVER_PENDING_MAX_INTERVAL_SECONDS:
+            return
+        self._last_recover_at = now
+        try:
+            self.recover_pending(include_running=True)
+        except Exception:
+            logger.exception("subtitle pipeline recover_pending error")
 
     def _next_queue_timeout(self) -> float:
         """遅延中の拡張ASSがある場合は最短起床時刻に合わせて待機上限を短縮する。"""
@@ -837,12 +853,7 @@ class SubtitlePipeline:
             try:
                 _prio, _seq, kind, seg_id = self._queue.get(timeout=self._next_queue_timeout())
             except queue.Empty:
-                if self._requeue_deferred_extended_ass() > 0:
-                    continue
-                try:
-                    self.recover_pending(include_running=True)
-                except Exception:
-                    logger.exception("subtitle pipeline recover_pending error")
+                self._on_queue_idle()
                 continue
             if kind == "__stop__":
                 break

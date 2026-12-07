@@ -650,6 +650,30 @@ def test_subtitle_start_recovers_interrupted_extended_ass_before_releasing_block
         engine.dispose()
 
 
+def test_idle_tick_runs_recover_pending_even_while_gpu_deferral_requeues(tmp_path, monkeypatch):
+    """EA-R10: GPU空き待ちの遅延再投入が続いても recover_pending は上限間隔で実行される。"""
+    engine = _engine(tmp_path)
+    try:
+        pipeline = SubtitlePipeline(engine, _settings(), None, None)
+        now = [1000.0]
+        monkeypatch.setattr("live_recorder_windows.subtitles.time.monotonic", lambda: now[0])
+        calls: list[float] = []
+        monkeypatch.setattr(pipeline, "recover_pending", lambda include_running=True: calls.append(now[0]) or 0)
+        enqueued: list[str] = []
+        monkeypatch.setattr(pipeline, "_enqueue", lambda kind, seg_id: enqueued.append(seg_id) or True)
+
+        # 起動直後の回収済み扱い。以降、毎回 GPU 遅延が期限切れで再投入される状況を 12秒分（2秒間隔）再現する。
+        pipeline._last_recover_at = now[0]
+        for _ in range(6):
+            now[0] += 2.0
+            pipeline._deferred_extended_ass["seg-x"] = now[0] - 0.1
+            pipeline._on_queue_idle()
+        assert enqueued == ["seg-x"] * 6
+        # 回収から5秒以上経過した tick（1006 と 1012）で実行され、それ以外は遅延再投入だけで済ませる。
+        assert calls == [1006.0, 1012.0]
+    finally:
+        engine.dispose()
+
 def test_tiktok_stream_id_and_probe_stop_before_http(tmp_path):
     nested = json.dumps({"common": {"stream_id": "live-77"}})
     assert tiktok._extract_stream_id({"streamData": {"pull_data": {"stream_data": nested}}}) == "live-77"

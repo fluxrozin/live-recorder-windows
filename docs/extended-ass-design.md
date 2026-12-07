@@ -130,7 +130,7 @@
 - **設定契約**：既存の98キー固定契約（[設定仕様](settings-spec.md#r-11-8-1)）を維持し、試聴余白・クリップ上限・サンプル適格長・件数上限・品質目安・照合閾値などの内部調整値は内部定数とする（利用者による変更が必須と実証された場合のみ正本同期で設定キーを追加する）。
 - **同時実行・GPU空き待ち・タイムアウト・中断回収**：
   - 推論は既存の音声SRTワーカーと共通排他（同時1件）とする。録画・コメント取得へ影響させないため、隔離子プロセスは `BELOW_NORMAL_PRIORITY_CLASS` で起動し、ONNX Runtime のCPUセッションは `intra_op_num_threads = 論理CPU数 / 2`（最低1）・`inter_op_num_threads = 1` に制限する。`SubtitlePipeline` のキューを優先度付きにし、待機中の自動音声SRTより手動要求の拡張ASSを優先して着手できるが、実行中の試行は中断しない。
-  - `speech_device == "cuda"` のときは既存のGPU空き待ち条件（使用率20%未満・使用中メモリ60%未満が3秒継続）と `worker_timeout_seconds`・停止猶予 `speech_shutdown_timeout_seconds` を共用する。稼働中にGPUビジーで待機した拡張ASSは、起動時回収（`recover_pending`）へ載せず、ワーカーのメモリ内スケジュールで有限間隔（ビジーループ禁止）の遅延再確認を行う。拡張ASSが `running` の間は `GET /api/v1/health` の `processing_active` を `true` として報告し、トレイや保守停止の誤判定を防ぐ。
+  - `speech_device == "cuda"` のときは既存のGPU空き待ち条件（使用率20%未満・使用中メモリ60%未満が3秒継続）と `worker_timeout_seconds`・停止猶予 `speech_shutdown_timeout_seconds` を共用する。稼働中にGPUビジーで待機した拡張ASSは、起動時回収（`recover_pending`）へ載せず、ワーカーのメモリ内スケジュールで有限間隔（ビジーループ禁止）の遅延再確認を行う。この遅延再投入が続く間も、ワーカーは最後の `recover_pending` から5秒を超えた時点で必ず `recover_pending` を実行する（通常の待機上限と同じ間隔。遅延再投入だけで飢餓させない。EA-R10）。拡張ASSが `running` の間は `GET /api/v1/health` の `processing_active` を `true` として報告し、トレイや保守停止の誤判定を防ぐ。
   - アプリ停止要求や異常終了で中断した試行は、**`running` だけでなく未着手の `pending` も含めて**前回正常版を保護したうえで中断失敗（`failed`、理由付き）として確定・起動時回収する（停止要求時の `running` 中断も音声SRTのように `pending` へ戻さない）。再起動時の自動再実行およびモデル取得完了時（`on_ready`）の自動再投入は行わず、常に利用者の明示操作を待つ。
   - アーカイブ削除・自動削除・保存先移行および同一セッションのコメントSRT／音声SRT／通常ASS更新は既存のセッション排他（`session_work_lock`）と上記「競合・排他マトリクス」で整合を保つ。拡張ASSが `pending` または `running` のセッションは削除を409で拒否し、保存先移行（`StorageMigrator`）では対象外として理由付きスキップ（`Skip`）する。
 - **永続化・ストレージ保全**：
