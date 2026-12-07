@@ -70,8 +70,15 @@ class Job:
             raise error
 
     def attach(self, process):
-        if not self.api.AssignProcessToJobObject(self.handle, int(process._handle)):
-            raise ctypes.WinError(ctypes.get_last_error())
+        if self.api.AssignProcessToJobObject(self.handle, int(process._handle)):
+            return
+        error = ctypes.get_last_error()
+        if error == 5:  # ERROR_ACCESS_DENIED: 短命の子は割当前に終了し得る。
+            # 終了処理中はまだ通知されていないことがあるため、短く待って確かめる。
+            with suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=1)
+                return  # 終了済みなら束ねる対象がない。成否は呼び出し側が終了コードで判定する。
+        raise ctypes.WinError(error)
 
     def close(self):
         try:
