@@ -18,7 +18,7 @@ from live_recorder_windows.extended_ass_render import ExtendedAssMeta, render_ex
 from live_recorder_windows.extended_ass_worker import run_worker_pipeline
 from live_recorder_windows.files import file_identity
 from live_recorder_windows.subtitles import _cut_wav, sample_label
-from tests.test_extended_ass_stage3 import _install_fake_ready_models, _make_service, _seed_recording
+from test_extended_ass_stage3 import _install_fake_ready_models, _make_service, _seed_recording
 
 SID, SEG1, SEG2, SEG3 = "a" * 32, "b" * 32, "c" * 32, "d" * 32
 
