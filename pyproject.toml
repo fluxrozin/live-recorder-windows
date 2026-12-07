@@ -49,9 +49,14 @@ environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
 testpaths = ["tests"]
 addopts = "-q --strict-markers -m 'not live and not hardware'"
 markers = [
-    "serial: requires exclusive access to a non-isolatable resource; run separately with -n 0",
+    "serial: requires exclusive access to a non-isolatable resource; skipped on xdist workers, run separately with -n 0",
     "live: requires explicitly authorized external livestream access",
     "hardware: requires explicitly authorized hardware or OS integration outside ordinary local tests",
+]
+
+filterwarnings = [
+    # TikTokLive内部のimportが出す警告。依存側で直るまで、この1件だけを抑える。
+    'ignore:websockets\.exceptions\.InvalidStatusCode is deprecated:DeprecationWarning:TikTokLive\.client\.ws\.ws_connect',
 ]
 
 [tool.coverage.run]

@@ -26,6 +26,16 @@ def pytest_configure(config: pytest.Config) -> None:
     config.option.basetemp = str(Path(work.name) / "t")
 
 
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    # xdistワーカー上では他の試験と同時に動くため、serial試験は実行しない。
+    if not hasattr(config, "workerinput"):
+        return
+    skip = pytest.mark.skip(reason='serial試験は -n 0 -m "serial and not live and not hardware" で別に実行する')
+    for item in items:
+        if item.get_closest_marker("serial"):
+            item.add_marker(skip)
+
+
 class LocalFileServer:
     """要求されたファイルを1回だけ返し、書き込み側を静かに閉じる。"""
 

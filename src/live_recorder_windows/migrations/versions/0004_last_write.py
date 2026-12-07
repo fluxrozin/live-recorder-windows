@@ -20,6 +20,12 @@ def upgrade():
         existing_cols = {col["name"] for col in inspector.get_columns(table.name)}
         for col in table.columns:
             if col.name not in existing_cols:
-                copied = col.copy()
-                copied.unique = False
-                op.add_column(table.name, copied)
+                # 外部キーと一意制約は列追加に含めない（SQLiteのADD COLUMN）。
+                added = sa.Column(
+                    col.name,
+                    col.type,
+                    primary_key=col.primary_key,
+                    nullable=col.nullable,
+                    server_default=None if col.server_default is None else col.server_default.arg,
+                )
+                op.add_column(table.name, added)
