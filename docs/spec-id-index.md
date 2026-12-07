@@ -182,7 +182,7 @@
 | 9.7      | 9.7 collection_gaps                                                     | [storage-spec.md](storage-spec.md#d-9-7)                  |
 | 9.8      | 9.8 設定の永続化（DBテーブルなし）                                      | [settings-spec.md](settings-spec.md#d-9-8)                |
 | 9.9      | 9.9 runtime_instances                                                   | [storage-spec.md](storage-spec.md#d-9-9)                  |
-| 9.10     | 9.10 system_events                                                      | [storage-spec.md](storage-spec.md#d-9-10)                 |
+| 9.10     | 9.10 障害・事象の記録（専用テーブルなし）                               | [storage-spec.md](storage-spec.md#d-9-10)                 |
 | 9.11     | 9.11 deletion_operations                                                | [storage-spec.md](storage-spec.md#d-9-11)                 |
 | 10.1.1   | 10.1.1 リポジトリ・配置設計                                             | [product-spec.md](product-spec.md#d-10-1-1)               |
 | 10.1.1.1 | 10.1.1.1 フォルダ・ファイル構成                                         | [product-spec.md](product-spec.md#d-10-1-1-1)             |
