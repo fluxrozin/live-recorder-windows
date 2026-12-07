@@ -217,13 +217,20 @@ def boundary_errors(window: dict, label: dict, method: Method) -> list[tuple[int
     return result
 
 
+def alignment_values(window: dict, method: Method) -> dict[str, tuple[float, float]]:
+    """窓の cue のうち語時刻と対応できた割合（ラベル不要。出所が分かる cue だけを数える）。"""
+    sources = [c.get("timing_source") for c in method.window_cues(window)]
+    known = [source for source in sources if source and source != "unknown"]
+    return {"word_aligned_share": (sum(source != "segment" for source in known), len(known))}
+
+
 # --- 推定 ----------------------------------------------------------------------
 
 LOWER_IS_BETTER = {
     "cer", "insertion_rate", "deletion_rate", "hallucinated_window_rate", "missed_window_rate",
     "speaker_misattribution", "target_misattribution", "start_median_ms", "start_p95_ms", "end_median_ms", "end_p95_ms",
 }
-HIGHER_IS_BETTER = {"speaker_recall", "target_recall"}
+HIGHER_IS_BETTER = {"speaker_recall", "target_recall", "word_aligned_share"}
 MIN_WINDOWS = 5
 
 
@@ -574,6 +581,9 @@ def run_score(
             speaker_windows, [table(speaker_values, speaker_windows, m) for m in methods], names,
             replicates=replicates, seed=seed),
         "boundary": compare_boundaries(labelled, labels, methods, names, replicates=replicates, seed=seed),
+        "alignment": compare_ratios(
+            covered, [{w["id"]: alignment_values(w, m) for w in covered} for m in methods], names,
+            replicates=replicates, seed=seed),
         "automatic": {n: automatic_metrics(kit, m, recordings, methods) for n, m in zip(names, methods)},
     }
     regression = kit_dir / "regression.json"

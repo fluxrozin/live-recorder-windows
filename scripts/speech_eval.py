@@ -121,20 +121,26 @@ def compare(reference_path: Path, candidates: list[Path]) -> dict:
 
 
 def run(wav: Path, model_dir: Path, out_dir: Path, *, label: str, params: dict, language: str,
-        device: str, compute_type: str) -> dict:
+        device: str, compute_type: str, align: str | None = None) -> dict:
     with wave.open(str(wav), "rb") as handle:
         if handle.getframerate() != 16_000 or handle.getnchannels() != 1 or handle.getsampwidth() != 2:
             raise SystemExit("16kHz・モノラル・16bit の WAV を指定してください")
         duration_ms = round(handle.getnframes() * 1000 / 16_000)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if align is None:
+        worker = ["-m", "live_recorder_windows.speech_worker"]
+    else:
+        # 語時刻の求め方を比べる開発用の推論子（製品の推論子の main をそのまま呼ぶ）。
+        script = Path(__file__).resolve().with_name("speech_eval_align.py")
+        worker = [str(script), align, str((out_dir / f"{label}_align.json").resolve())]
     completed = subprocess.run(
-        [sys.executable, "-I", "-X", "utf8", "-m", "live_recorder_windows.speech_worker",
+        [sys.executable, "-I", "-X", "utf8", *worker,
          str(wav), str(model_dir), language, device, compute_type, json.dumps(params)],
         capture_output=True, check=False,
     )
     if completed.returncode != 0:
         raise SystemExit(completed.stderr.decode("utf-8", errors="replace").strip() or f"exit {completed.returncode}")
     payload = json.loads(completed.stdout.decode("utf-8"))
-    out_dir.mkdir(parents=True, exist_ok=True)
     srt = out_dir / f"{label}_speech.srt"
     if srt.exists():
         raise SystemExit(f"既存のファイルを上書きしません: {srt}")
@@ -143,7 +149,7 @@ def run(wav: Path, model_dir: Path, out_dir: Path, *, label: str, params: dict, 
     (out_dir / f"{label}_cues.json").write_text(
         json.dumps({"cues": payload["cues"]}, ensure_ascii=False), encoding="utf-8")
     summary = {
-        "label": label, "params": params, "srt": str(srt), "cues": len(payload["cues"]),
+        "label": label, "align": align, "params": params, "srt": str(srt), "cues": len(payload["cues"]),
         "raw_cue_count": payload.get("raw_cue_count"), "filter_counts": payload.get("filter_counts"),
         "word_timestamps": payload.get("word_timestamps"), "timings_ms": payload.get("timings_ms"),
         "audio_ms": payload.get("audio_ms"),
@@ -225,6 +231,8 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--language", default="ja")
     p_run.add_argument("--device", default="cuda", choices=("cuda", "cpu"))
     p_run.add_argument("--compute-type", default="float16")
+    p_run.add_argument("--align", choices=("current", "fixed-text"),
+                       help="語時刻の求め方を比べる（speech_eval_align.py。省略時は製品の推論子）")
     p_cmp = sub.add_parser("compare", help="正解SRTと候補SRTを比べる（読取のみ）")
     p_cmp.add_argument("reference", type=Path)
     p_cmp.add_argument("candidates", type=Path, nargs="+")
@@ -304,7 +312,7 @@ def main(argv: list[str] | None = None) -> int:
         values = [float(item) for item in args.temperature.split(",") if item.strip()]
         params["temperature"] = values[0] if len(values) == 1 else values
     summary = run(args.wav, args.model_dir, args.out_dir, label=args.label, params=params,
-                  language=args.language, device=args.device, compute_type=args.compute_type)
+                  language=args.language, device=args.device, compute_type=args.compute_type, align=args.align)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 
