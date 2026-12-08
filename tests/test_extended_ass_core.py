@@ -32,6 +32,7 @@ from live_recorder_windows.extended_ass_audio import (
     read_wav_slice_float32,
     reasr_rejection_reason,
     speech_balanced_halves,
+    split_boundary_candidates,
     wav_duration_ms,
 )
 from live_recorder_windows.extended_ass_render import (
@@ -497,7 +498,7 @@ def test_extended_ass_worker_pipeline_and_cli_exit_codes(tmp_path, monkeypatch):
     comp_row = pipe_res["standard_events"][1]
     assert comp_row["merge_op"] == "partial_complement" and comp_row["text"] == "補完された発話長い発話"
     assert comp_row["speaker_role"] == "target_candidate" and comp_row["start_ms"] == 1520
-    assert pipe_res["pipeline_version"] == "planA-e3"
+    assert pipe_res["pipeline_version"] == "planA-e4"
     assert pipe_res["target_suppressed"] is False and pipe_res["sample_excluded_ids"] == []
     # 原文はORIG注釈で1回だけ残し、品質基準を満たさなかった候補だけを NOTE 注釈（op=amb）に残す（no_speech は残さない）
     assert [n["note_kind"] for n in pipe_res["note_events"]] == ["orig", "amb"]
@@ -998,3 +999,16 @@ def test_local_reasr_requires_strong_speech_evidence_near_no_speech_limit(
         standard_cues=[],
         mean_speech_prob=mean_speech_prob,
     ) == reason
+
+
+def test_split_boundary_skips_a_small_kana_but_keeps_a_later_word_boundary():
+    cue = {"start_ms": 0, "end_ms": 6000, "text": "いいなぁ 次の話です"}
+    words = [
+        {"word": "いいな", "start_ms": 0, "end_ms": 1800},
+        {"word": "ぁ", "start_ms": 1800, "end_ms": 3000},
+        {"word": "次の話です", "start_ms": 3000, "end_ms": 6000},
+    ]
+
+    assert split_boundary_candidates(cue=cue, words=words) == [
+        {"boundary_ms": 3000, "left_text": "いいなぁ", "right_text": "次の話です"}
+    ]

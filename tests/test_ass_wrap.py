@@ -81,6 +81,16 @@ def test_split_time_is_proportional_with_floor():
     assert sum(len(p[2]) for p in tiny) == 3
 
 
+def test_split_moves_a_line_to_keep_a_short_tail_with_its_context():
+    lines = [("あ" * 15, True), ("い" * 15, True), ("う" * 15 + "チェッ", True), ("クを", False)]
+    pieces = split_speech(lines, 3, 100, 1500)
+
+    assert [piece[2] for piece in pieces] == [lines[:2], lines[2:]]
+    assert pieces[0][0] == 100 and pieces[-1][1] == 1500
+    assert pieces[0][1] == pieces[1][0]
+    assert all(end - start >= 100 for start, end, _ in pieces)
+
+
 def test_comment_wraps_and_reserves_lanes_without_splitting():
     raw, omitted = render_ass(
         speech_cues=[],

@@ -58,7 +58,7 @@ REASR_MIN_AVG_LOGPROB = -0.65
 REASR_MAX_COMPRESSION_RATIO = 1.2
 
 # 段階C（2026-12-04）：アルゴリズム世代。閾値・特徴量の作り方を変えたら更新し、拡張ASSヘッダーへ出力する
-PIPELINE_VERSION = "planA-e3"
+PIPELINE_VERSION = "planA-e4"
 
 # 部分補完（comp）：標準cue境界へ隣接する同一話者の補完発話を1つの発話へ反映する
 COMP_MAX_GAP_MS = 400
@@ -76,6 +76,7 @@ SPLIT_MIN_PART_MS = 1_000
 SPLIT_MIN_TEXT_RATIO = 0.80
 SPLIT_MAX_BOUNDARIES = 12
 SPLIT_MAX_CUES = 200
+_SPLIT_NONSTARTING_KANA = frozenset("ぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶー")
 # 未採用候補のうち NOTE 注釈に残す理由。Whisperが発話と認めない候補（no_speech・本文なし）はBGM・物音が大半で
 # LLMには雑音になるため残さず、発話として聞き取ったが品質基準を満たさなかった候補だけを残す
 NOTE_REJECTION_REASONS = frozenset({"low_logprob", "repetitive"})
@@ -1421,6 +1422,8 @@ def split_boundary_candidates(
         cut = std_pos[std_index]
         left, right = std_text[:cut].strip(), std_text[cut:].strip()
         if not left or not right:
+            continue
+        if right[0] in _SPLIT_NONSTARTING_KANA and not std_text[cut - 1].isspace():
             continue
         candidates.append({"boundary_ms": boundary_ms, "left_text": left, "right_text": right})
     if len(candidates) > SPLIT_MAX_BOUNDARIES:

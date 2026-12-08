@@ -204,6 +204,7 @@ def auto_break_indexes(lines: list[Line]) -> list[int]:
 def split_speech(lines: list[Line], max_lines: int, start_cs: int, end_cs: int) -> list[tuple[int, int, list[Line]]]:
     """行数上限を超える発話を、時間順に連続する片へ分ける。
 
+    自動改行で生じた末尾の1〜3文字は、可能なら前の行と同じ片に入れる。
     時間は空白を除く文字数に比例させる。最短1秒（全体が足りなければ均等）に満たない片は
     最短へ固定し、残りを他の片へ比例配分する。片数がセンチ秒数を超える極端な場合だけ、
     本文を落とさないため行数上限を超えてまとめる。
@@ -215,6 +216,11 @@ def split_speech(lines: list[Line], max_lines: int, start_cs: int, end_cs: int) 
     while -(-len(lines) // per_piece) > total:
         per_piece += 1
     pieces = [lines[i:i + per_piece] for i in range(0, len(lines), per_piece)]
+    if len(pieces) > 1 and len(pieces[-1]) == 1 and len(pieces[-2]) > 1:
+        tail_text, _ = pieces[-1][0]
+        _, auto_break = pieces[-2][-1]
+        if auto_break and len(_clusters(tail_text.strip())) <= 3:
+            pieces[-1].insert(0, pieces[-2].pop())
     weights = [max(1, sum(len("".join(text.split())) for text, _ in piece)) for piece in pieces]
     floor = max(1, min(_MIN_PIECE_CS, total // len(pieces)))
 
