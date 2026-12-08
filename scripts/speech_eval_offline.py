@@ -474,78 +474,93 @@ def _cover(spans, start: float, end: float) -> float:
     return sum(max(0, min(end, b) - max(start, a)) for a, b in spans)
 
 
-def run_gaps() -> dict:
-    kit = load_kit(KIT)
-    labels = load_labels(KIT / "labels.json")
+SHORT_GAP = "区切りの中の6字未満"
+
+
+def iter_gaps(kit: dict, labels: dict, split: str):
+    """本文固定の整列の出力で削除された文字のまとまりを、窓ごとに分類して返す。"""
     method = load_method(FIXED, kit)
     others = [load_method(folder, kit) for folder in ensemble.OTHERS]
     clips = {c["id"]: c for r in kit["recordings"].values() for c in r["clips"]}
     cache: dict = {}
+    for window in kit["windows"]:
+        if window["split"] != split:
+            continue
+        reference = reference_text(labels[window["id"]])
+        if not reference:
+            continue
+        if window["clip"] not in cache:
+            cache[window["clip"]] = _gap_context(kit, clips[window["clip"]])
+        vad, fine, dropped, timed, spans = cache[window["clip"]]
+        hypothesis, lead, tail = window_text(window, method)
+        cues = sorted(
+            (c for c in method.cues[window["recording"]]
+             if overlap_ms(c["start_ms"], c["end_ms"], window["start_ms"], window["end_ms"]) > 0),
+            key=lambda c: (c["start_ms"], c["end_ms"]))
+        times: list = []
+        cue_of_char: list[int] = []
+        for number, cue in enumerate(cues):
+            count = len(normalize(cue["text"]))
+            chars = timed.get((cue["start_ms"], cue["end_ms"], cue["text"].replace("\n", "")), [])
+            if len(chars) != count:
+                step = (cue["end_ms"] - cue["start_ms"]) / max(1, count)
+                chars = [(cue["start_ms"] + step * i, cue["start_ms"] + step * (i + 1)) for i in range(count)]
+            times += chars
+            cue_of_char += [number] * count
+        deleted, _states = align_reference(reference, hypothesis, lead, tail)
+        other_states = [align_reference(reference, *window_text(window, m))[1] for m in others]
+        groups: dict[int, list[int]] = collections.defaultdict(list)
+        for position, index in deleted:
+            groups[index].append(position)
+        for index, positions in groups.items():
+            start = max(window["start_ms"], times[index - 1][1]) if index > 0 else window["start_ms"]
+            end = min(window["end_ms"], times[index][0]) if index < len(times) else window["end_ms"]
+            end = max(start, end)
+            text = "".join(reference[i] for i in positions)
+            holes = [(a, b) for a, b in fine if min(b, end) > max(a, start)]
+            uncovered = sum(max(0, _cover([(max(a, start), min(b, end))], start, end)
+                                - _cover(spans, max(a, start), min(b, end))) for a, b in holes)
+            outside = (end - start) - _cover(vad, start, end)
+            if any(_cover([(a, b)], start, end) > 0 and len(text) >= 2 and text in normalize(t)
+                   for a, b, t in dropped):
+                kind = "本文フィルタ"
+            elif outside >= 500 or (not cues and _cover(vad, window["start_ms"], window["end_ms"])
+                                    < 0.5 * (window["end_ms"] - window["start_ms"])):
+                kind = "VADの外"
+            elif uncovered >= 500:
+                kind = "Whisperが声を飛ばした"
+            elif len(positions) >= 6:
+                kind = "区切りの中の6字以上"
+            else:
+                kind = SHORT_GAP
+            yield {
+                "window": window, "kind": kind, "text": text, "positions": positions, "start_ms": start,
+                "end_ms": end, "place": gap_position(index, cue_of_char),
+                "states": [[s[p] for p in positions] for s in other_states],  # 方式ごと→文字ごと
+            }
+
+
+def run_gaps() -> dict:
+    kit = load_kit(KIT)
+    labels = load_labels(KIT / "labels.json")
     report: dict = {}
     for split in SPLITS:
         counts: collections.Counter = collections.Counter()
         kinds_windows: dict[str, set] = collections.defaultdict(set)
         short: dict[str, collections.Counter] = {k: collections.Counter() for k in ("position", "word", "agreement")}
         runs: collections.Counter = collections.Counter()
-        reference_chars = 0
-        for window in kit["windows"]:
-            if window["split"] != split:
-                continue
-            reference = reference_text(labels[window["id"]])
-            if not reference:
-                continue
-            reference_chars += len(reference)
-            if window["clip"] not in cache:
-                cache[window["clip"]] = _gap_context(kit, clips[window["clip"]])
-            vad, fine, dropped, timed, spans = cache[window["clip"]]
-            hypothesis, lead, tail = window_text(window, method)
-            cues = sorted(
-                (c for c in method.cues[window["recording"]]
-                 if overlap_ms(c["start_ms"], c["end_ms"], window["start_ms"], window["end_ms"]) > 0),
-                key=lambda c: (c["start_ms"], c["end_ms"]))
-            times: list = []
-            cue_of_char: list[int] = []
-            for number, cue in enumerate(cues):
-                count = len(normalize(cue["text"]))
-                chars = timed.get((cue["start_ms"], cue["end_ms"], cue["text"].replace("\n", "")), [])
-                if len(chars) != count:
-                    step = (cue["end_ms"] - cue["start_ms"]) / max(1, count)
-                    chars = [(cue["start_ms"] + step * i, cue["start_ms"] + step * (i + 1)) for i in range(count)]
-                times += chars
-                cue_of_char += [number] * count
-            deleted, _states = align_reference(reference, hypothesis, lead, tail)
-            other_states = [align_reference(reference, *window_text(window, m))[1] for m in others]
-            groups: dict[int, list[int]] = collections.defaultdict(list)
-            for position, index in deleted:
-                groups[index].append(position)
-            for index, positions in groups.items():
-                start = max(window["start_ms"], times[index - 1][1]) if index > 0 else window["start_ms"]
-                end = min(window["end_ms"], times[index][0]) if index < len(times) else window["end_ms"]
-                end = max(start, end)
-                text = "".join(reference[i] for i in positions)
-                holes = [(a, b) for a, b in fine if min(b, end) > max(a, start)]
-                uncovered = sum(max(0, _cover([(max(a, start), min(b, end))], start, end)
-                                    - _cover(spans, max(a, start), min(b, end))) for a, b in holes)
-                outside = (end - start) - _cover(vad, start, end)
-                if any(_cover([(a, b)], start, end) > 0 and len(text) >= 2 and text in normalize(t)
-                       for a, b, t in dropped):
-                    kind = "本文フィルタ"
-                elif outside >= 500 or (not cues and _cover(vad, window["start_ms"], window["end_ms"])
-                                        < 0.5 * (window["end_ms"] - window["start_ms"])):
-                    kind = "VADの外"
-                elif uncovered >= 500:
-                    kind = "Whisperが声を飛ばした"
-                elif len(positions) >= 6:
-                    kind = "区切りの中の6字以上"
-                else:
-                    kind = "区切りの中の6字未満"
-                    runs["short"] += 1
-                    short["position"][gap_position(index, cue_of_char)] += len(positions)
-                    short["word"][word_kind(text)] += len(positions)
-                    for position in positions:
-                        short["agreement"][agreement([s[position] for s in other_states])] += 1
-                counts[kind] += len(positions)
-                kinds_windows[kind].add(window["id"])
+        reference_chars = sum(
+            len(reference_text(labels[w["id"]]) or "") for w in kit["windows"] if w["split"] == split)
+        for gap in iter_gaps(kit, labels, split):
+            size = len(gap["positions"])
+            if gap["kind"] == SHORT_GAP:
+                runs["short"] += 1
+                short["position"][gap["place"]] += size
+                short["word"][word_kind(gap["text"])] += size
+                for states in zip(*gap["states"]):
+                    short["agreement"][agreement(list(states))] += 1
+            counts[gap["kind"]] += size
+            kinds_windows[gap["kind"]].add(gap["window"]["id"])
         report[split] = {
             "reference_chars": reference_chars, "deleted": sum(counts.values()),
             "origin": {k: {"chars": n, "windows": len(kinds_windows[k])} for k, n in counts.most_common()},

@@ -142,23 +142,27 @@ def _load_qwen():
     return recognize
 
 
-def realign(out: Path) -> dict:
-    """認識し直さず、Qwen の区間本文へ Cohere の整列で語時刻を付ける。"""
+def realign(out: Path, source_name: str = "qwen3-asr", name: str = REALIGNED) -> dict:
+    """認識し直さず、別の方式（既定は Qwen）の区間本文へ Cohere の整列で語時刻を付ける。"""
     import torch
     from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
 
     os.environ["HF_HUB_OFFLINE"] = "1"
     kit = json.loads((asr_bench.KIT / "windows.json").read_text(encoding="utf-8"))
-    source = json.loads((out / "qwen3-asr.words.json").read_text(encoding="utf-8"))
+    source = json.loads((out / f"{source_name}.words.json").read_text(encoding="utf-8"))
     if asr_bench.product_speech_busy():
         raise SystemExit("製品の音声字幕が実行中です。終わってから実行してください")
+    vram = asr_bench.VramPeak()
+    started = time.perf_counter()
     path = str(asr_bench.model_dir("cohere-2"))
     processor = AutoProcessor.from_pretrained(path, local_files_only=True)
     model = AutoModelForSpeechSeq2Seq.from_pretrained(
         path, dtype=torch.bfloat16, device_map="cuda:0", local_files_only=True, use_kernels=False)
-    spent, failed = 0.0, 0
+    load_seconds = time.perf_counter() - started
+    spent, failed, audio_seconds = 0.0, 0, 0.0
     for clip_id, clip in _kit_clips(kit):
         audio = asr_bench.read_wave(asr_bench.KIT / clip["audio"])
+        audio_seconds += len(audio) / 16000
         for row in source["clips"][clip_id]:
             row["words"] = []
             if not _letters(row["text"]):
@@ -177,8 +181,10 @@ def realign(out: Path) -> dict:
             row["words"] = [(w["text"], *w["timestamp"]) for w in timed[0]["chunks"]]
             spent += time.perf_counter() - begin
             failed += not row["words"]
-    meta = {"name": REALIGNED, "process_seconds": round(spent, 1), "unaligned_chunks": failed}
-    asr_bench.write_json(out / f"{REALIGNED}.words.json", {"meta": meta, "clips": source["clips"]})
+    meta = {"name": name, "process_seconds": round(spent, 1), "unaligned_chunks": failed,
+            "load_seconds": round(load_seconds, 1), "audio_seconds": round(audio_seconds, 1),
+            "peak_vram_mib": vram.close()}
+    asr_bench.write_json(out / f"{name}.words.json", {"meta": meta, "clips": source["clips"]})
     return meta
 
 
