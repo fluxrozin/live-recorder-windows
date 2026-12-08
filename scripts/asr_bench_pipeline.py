@@ -142,7 +142,7 @@ def _load_qwen():
     return recognize
 
 
-def realign(out: Path, source_name: str = "qwen3-asr", name: str = REALIGNED) -> dict:
+def realign(out: Path, source_name: str = "qwen3-asr", name: str = REALIGNED, model_key: str = "cohere-2") -> dict:
     """認識し直さず、別の方式（既定は Qwen）の区間本文へ Cohere の整列で語時刻を付ける。"""
     import torch
     from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
@@ -154,7 +154,7 @@ def realign(out: Path, source_name: str = "qwen3-asr", name: str = REALIGNED) ->
         raise SystemExit("製品の音声字幕が実行中です。終わってから実行してください")
     vram = asr_bench.VramPeak()
     started = time.perf_counter()
-    path = str(asr_bench.model_dir("cohere-2"))
+    path = str(asr_bench.model_dir(model_key))
     processor = AutoProcessor.from_pretrained(path, local_files_only=True)
     model = AutoModelForSpeechSeq2Seq.from_pretrained(
         path, dtype=torch.bfloat16, device_map="cuda:0", local_files_only=True, use_kernels=False)
