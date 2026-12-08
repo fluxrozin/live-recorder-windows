@@ -273,7 +273,7 @@ class Service:
             if automatic and time.monotonic() < self._backup_retry_at:
                 return None
             try:
-                directory = backup_directory(self.settings)
+                directory = backup_directory(self.target, self.settings)
                 if automatic and not backup_due(directory):
                     return None
                 result = create_backup(self.data_dir / "live-recorder.sqlite3", directory)

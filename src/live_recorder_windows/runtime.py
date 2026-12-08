@@ -294,6 +294,7 @@ def prepare_dedicated(source: Path, root: Path, port: int) -> None:
     settings = tomlkit.parse(raw.decode("utf-8"))
     for key, directory in (("data_dir", "data"), ("state_dir", "state"), ("recording_root", "recordings")):
         settings["paths"][key] = str(root / directory)
+    settings["paths"]["backup_dir"] = str(root / "data" / "backups")
     settings["server"]["web_port"] = port
     settings["runtime"]["disable_scheduler"] = True
     validate(settings.unwrap(), defaults)

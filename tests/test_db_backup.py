@@ -51,6 +51,13 @@ def _broadcast_ids(db_path: Path) -> list[str]:
         return [row[0] for row in db.execute("SELECT external_id FROM broadcasts ORDER BY id")]
 
 
+def test_dedicated_default_backup_directory_is_inside_root(tmp_path):
+    root = tmp_path.resolve() / "inst"
+    prepare_dedicated(Path.cwd(), root, 8082)
+    _, settings = Target.resolve(root).load()
+    assert Path(settings["paths"]["backup_dir"]) == root / "data" / "backups"
+
+
 def test_backup_names_retention_and_due(tmp_path):
     db_path = tmp_path / "live.sqlite3"
     open_database(db_path, 1000).dispose()
@@ -134,9 +141,11 @@ def test_automatic_backup_runs_once_per_interval(tmp_path):
         assert service.run_backup(automatic=True)["state"] == "ok"
         assert service.run_backup(automatic=True) is None  # 24時間たっていない
         assert len(list_backups(data / "backups")) == 1
-        settings["paths"]["backup_dir"] = "relative\\path"  # 使えない保存先は失敗として残し、1時間は再試行しない
+        outside = tmp_path.resolve() / "unowned"
+        settings["paths"]["backup_dir"] = str(outside)
         failed = service.run_backup(automatic=True)
         assert failed["state"] == "failed" and service.last_backup == failed
+        assert not outside.exists()
         assert service.run_backup(automatic=True) is None
     finally:
         engine.dispose()

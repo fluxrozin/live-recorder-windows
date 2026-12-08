@@ -1891,7 +1891,7 @@ class Web:
         settings, target = self.service.settings, self.service.target
         error = None
         try:
-            items = maint_svc.list_backups(maint_svc.backup_directory(settings), summarize=True)
+            items = maint_svc.list_backups(maint_svc.backup_directory(target, settings), summarize=True)
         except (OSError, ValueError):
             items, error = [], "バックアップ先を確認できません。設定の「DBのバックアップ先」を確かめてください"
         staged = maint_svc.read_maintenance_request(target)

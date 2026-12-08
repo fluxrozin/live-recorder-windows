@@ -1027,10 +1027,13 @@ BACKUP_NAME = re.compile(r"^live-recorder-(\d{8}T\d{6}Z)\.sqlite3$")
 _summary_cache: dict[tuple, dict] = {}
 
 
-def backup_directory(settings: dict) -> Path:
+def backup_directory(target: Target, settings: dict) -> Path:
     from .configuration import configured_path
 
-    return checked_local_path(configured_path(settings["paths"]["backup_dir"]))
+    directory = checked_local_path(configured_path(settings["paths"]["backup_dir"]))
+    if target.dedicated and target.root not in directory.parents:
+        raise ValueError("専用対象のバックアップ先は専用プロジェクトルート内に限定します")
+    return directory
 
 
 def _backup_summary(path: Path) -> dict:
@@ -1110,7 +1113,7 @@ def resolve_backup(directory: Path, name: str) -> Path:
 
 def stage_backup_restore(target: Target, settings: dict, *, instance_id: str, config_revision: str, name: str) -> dict:
     """Webで選んだバックアップの復元要求を保存する。実行はトレイがバックエンドを止めてから行う。"""
-    path = resolve_backup(backup_directory(settings), name)
+    path = resolve_backup(backup_directory(target, settings), name)
     summary = _backup_summary(path)
     if not summary["restorable"]:
         raise ValueError(f"このバックアップは復元できません（{summary['reason']}）")
