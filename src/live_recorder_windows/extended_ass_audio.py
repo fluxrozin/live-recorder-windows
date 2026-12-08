@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .speech_quality import _HALLUCINATIONS, _char_loop, _clause_repeats, _has_lexical, _normalize
+from .speech_quality import _HALLUCINATIONS, _has_lexical, _normalize, looks_repetitive
 
 SAMPLE_RATE = 16_000
 PYANNOTE_WINDOW_SAMPLES = 160_000  # 10.0秒
@@ -311,7 +311,7 @@ def is_repetition_loop_text(text: str, duration_ms: int) -> bool:
     cleaned = (text or "").strip()
     if not cleaned:
         return False
-    if _clause_repeats(cleaned) or _char_loop(cleaned):
+    if looks_repetitive(cleaned):
         return True
     if int(duration_ms) >= 25_000 and len(cleaned) >= 20:
         norm = _normalize(cleaned)
@@ -512,17 +512,19 @@ def agglomerative_linkage_clusters(
     if n == 0:
         return []
     normed = np.stack([l2_normalize(embeddings[i]) for i in range(n)], axis=0)
-    pair_sim = (normed @ normed.T).astype(np.float64)
-    sim = pair_sim.copy()
+    sim = (normed @ normed.T).astype(np.float64)
     np.fill_diagonal(sim, -2.0)
     members: list[list[int] | None] = [[i] for i in range(n)]
     sizes = np.ones(n, dtype=np.float64)
     mask = np.ones(n, dtype=bool)
+    # 行ごとの最大値と列番号を保持し、併合のたびに n×n 全体を走査しない（結果は全体走査と同じ順序）
+    best_j = np.argmax(sim, axis=1)
+    best_s = sim[np.arange(n), best_j]
     alive = n
     while alive > 1:
-        flat = int(np.argmax(sim))
-        i, j = divmod(flat, n)
-        if float(sim[i, j]) < threshold:
+        i = int(np.argmax(best_s))
+        j = int(best_j[i])
+        if float(best_s[i]) < threshold:
             break
         if i > j:
             i, j = j, i
@@ -541,7 +543,18 @@ def agglomerative_linkage_clusters(
         sim[i, i] = -2.0
         sim[j, :] = -np.inf
         sim[:, j] = -np.inf
+        best_s[j] = -np.inf
         alive -= 1
+        stale = mask & ((best_j == i) | (best_j == j))
+        stale[i] = True
+        for k in np.flatnonzero(stale):
+            best_j[k] = int(np.argmax(sim[k]))
+            best_s[k] = sim[k, best_j[k]]
+        col = sim[:, i]
+        better = mask & ((col > best_s) | ((col == best_s) & (best_j > i)))
+        better[i] = False
+        best_j[better] = i
+        best_s[better] = col[better]
     clusters = [m for m in members if m is not None]
     clusters.sort(key=len, reverse=True)
     return clusters
@@ -560,8 +573,13 @@ def build_anchor_guided_centroids(
     blend_threshold: float = 0.70,
     blend_margin: float = 0.25,
     max_blend_weight: float = 0.30,
+    stats: dict | None = None,
 ) -> tuple[np.ndarray | None, list[tuple[str, np.ndarray]]]:
     """利用者参照サンプルをアンカーに、非対象候補群だけで対抗クラスタを構築する半教師あり重心構築。
+
+    `stats` を渡すと、調査用に `target_excluded`（参照に近いため対抗クラスタの材料から外したcue数）、
+    `dropped_clusters`（参照に近すぎて S0x にもガードにもしなかったクラスタ数）、`blended`（参照へ補助統合したcue数）を書く。
+    参照サンプルが短い・質が悪いと、声の近い同席者が `target_excluded` 側に入り対抗クラスタを作れない点に注意する。
 
     1) 参照サンプル平均 ref_raw を先に算出する。
     2) ref_raw と類似度が target_exclusion_sim 未満のクリーン発話だけを対象に UPGMA / 完全連結で
@@ -569,6 +587,8 @@ def build_anchor_guided_centroids(
     3) 参照への自動補助統合は、超高純度（>= blend_threshold）・高マージン（>= blend_margin）・
        長時間（>= 2.5s）・低重複（< 0.10）のcueのみに限定し、重みも max_blend_weight 以下へ抑える。
     """
+    report = stats if stats is not None else {}
+    report.update({"target_excluded": 0, "dropped_clusters": 0, "blended": 0})
     sample_vecs = [embeddings[cid] for cid in sample_ids if cid in embeddings]
     if not sample_vecs:
         return None, []
@@ -587,6 +607,7 @@ def build_anchor_guided_centroids(
         int(c["index"]) for c in clean_cues
         if cosine_similarity(embeddings[int(c["index"])], ref_raw) < target_exclusion_sim
     ]
+    report["target_excluded"] = len(clean_cues) - len(non_target_ids)
     other_centroids: list[tuple[str, np.ndarray]] = []
     if len(non_target_ids) >= 3:
         if len(non_target_ids) > CLUSTER_MAX_CUES:
@@ -608,6 +629,8 @@ def build_anchor_guided_centroids(
             elif sim_to_ref < SAMPLE_BLEND_THRESHOLD:
                 other_centroids.append((f"{GUARD_ID_PREFIX}{guard_idx:02d}", centroid))
                 guard_idx += 1
+            else:
+                report["dropped_clusters"] += 1
 
     if max_blend_weight <= 0.0:
         return ref_raw, other_centroids
@@ -627,12 +650,34 @@ def build_anchor_guided_centroids(
             if sim_t - best_o < blend_margin:
                 continue
         pure_target_vecs.append(vec)
+    report["blended"] = len(pure_target_vecs)
     if not pure_target_vecs:
         return ref_raw, other_centroids
     aux_centroid = l2_normalize(np.mean(pure_target_vecs, axis=0))
     weight = min(float(max_blend_weight), len(pure_target_vecs) / (len(sample_vecs) + len(pure_target_vecs)))
     final_target = l2_normalize(ref_raw * (1.0 - weight) + aux_centroid * weight)
     return final_target, other_centroids
+
+
+AS_NORM_SELF_SIM = 0.9999
+
+
+def build_as_norm_cohort(
+    vectors: list[np.ndarray],
+    reference: np.ndarray,
+    *,
+    max_reference_sim: float = 0.30,
+    min_size: int = 5,
+) -> np.ndarray | None:
+    """AS-Norm のコホート（非対象の埋め込みの群）を作る。参照との類似度が低いものだけを使う。
+
+    足りない（`min_size` 未満）ときは None を返し、呼び出し側は通常の判定へ戻す。
+    """
+    ref = l2_normalize(reference)
+    picked = [l2_normalize(v) for v in vectors if v is not None and cosine_similarity(v, ref) < max_reference_sim]
+    if len(picked) < min_size:
+        return None
+    return np.stack(picked, axis=0)
 
 
 def as_norm_score(
@@ -645,15 +690,22 @@ def as_norm_score(
     """適応的対称スコア正規化（AS-Norm）による較正類似度。
 
     BGM・チャンネル特性・短発話による生コサイン類似度の全体シフトを相殺する。
+    コホートは別人（非対象）の埋め込みの群とする（`build_as_norm_cohort`）。対象話者の発話を含めると、
+    本物の対象ほど z 値が下がる。採点する埋め込み自身（類似度≒1）はここでコホートから外す。
     """
     raw = cosine_similarity(vec, centroid)
     if cohort.ndim != 2 or cohort.shape[0] < 3:
         return raw
     v = l2_normalize(vec)
     c = l2_normalize(centroid)
-    k = min(max(2, int(top_k)), int(cohort.shape[0]))
-    s_c = np.sort(cohort @ c)[-k:]
-    s_v = np.sort(cohort @ v)[-k:]
+    to_v = cohort @ v
+    keep = to_v < AS_NORM_SELF_SIM
+    if int(np.count_nonzero(keep)) < 3:
+        return raw
+    pool = cohort[keep]
+    k = min(max(2, int(top_k)), int(pool.shape[0]))
+    s_c = np.sort(pool @ c)[-k:]
+    s_v = np.sort(to_v[keep])[-k:]
     mu_c, std_c = float(np.mean(s_c)), max(float(np.std(s_c)), 1e-4)
     mu_v, std_v = float(np.mean(s_v)), max(float(np.std(s_v)), 1e-4)
     return 0.5 * ((raw - mu_c) / std_c + (raw - mu_v) / std_v)
@@ -707,14 +759,22 @@ def smooth_short_unknowns_temporally(
     """前後を同一の高確信話者に挟まれた短い継続 UNK 発話だけを安全側で補完する。
 
     対抗話者側が優位な発話、重複（overlap）、混在（ambiguous）には一切適用しない。
+    `S0x` に挟まれた場合は、`sim_other` が直前の話者の重心との類似度であることを確かめるため、
+    発話に最も近い対抗重心のID（`other_id`、`nearest_other_id` で求める）が前後とも同じ `S0x` のときだけ補完する。
+    発話の形は評価の形（`role`・`ambiguous`）と製品ワーカーの形（`speaker_role`・`ambiguous_conflict`）の両方を受け付ける。
     """
     ordered = [dict(ev) for ev in events]
     n = len(ordered)
     if n < 3:
         return ordered
+    role_key = "speaker_role" if ordered and "role" not in ordered[0] and "speaker_role" in ordered[0] else "role"
+
+    def ambiguous(ev: dict) -> bool:
+        return bool(ev.get("ambiguous") or ev.get("ambiguous_conflict"))
+
     for i in range(1, n - 1):
         cur = ordered[i]
-        if cur.get("role") != "unknown" or cur.get("overlap") or cur.get("ambiguous"):
+        if cur.get(role_key) != "unknown" or cur.get("overlap") or ambiguous(cur):
             continue
         dur = int(cur["end_ms"]) - int(cur["start_ms"])
         if dur > max_short_ms:
@@ -729,17 +789,19 @@ def smooth_short_unknowns_temporally(
             continue
         sim_t, sim_o = cur.get("sim_target"), cur.get("sim_other")
         if prev_sid == "T01":
-            prev_sim = prev_ev.get("sim_target") if prev_ev.get("role") != "target_sample" else 1.0
-            next_sim = next_ev.get("sim_target") if next_ev.get("role") != "target_sample" else 1.0
+            prev_sim = prev_ev.get("sim_target") if prev_ev.get(role_key) != "target_sample" else 1.0
+            next_sim = next_ev.get("sim_target") if next_ev.get(role_key) != "target_sample" else 1.0
             if (prev_sim or 0.0) < min_anchor_sim or (next_sim or 0.0) < min_anchor_sim:
                 continue
             if sim_t is None or sim_t < min_short_sim:
                 continue
             if sim_o is not None and sim_t <= sim_o:
                 continue
-            cur["role"] = "target_candidate"
+            cur[role_key] = "target_candidate"
             cur["speaker_id"] = "T01"
         else:
+            if any(ev.get("other_id") != prev_sid for ev in (prev_ev, cur, next_ev)):
+                continue
             prev_sim = prev_ev.get("sim_other")
             next_sim = next_ev.get("sim_other")
             if (prev_sim or 0.0) < min_anchor_sim or (next_sim or 0.0) < min_anchor_sim:
@@ -748,7 +810,7 @@ def smooth_short_unknowns_temporally(
                 continue
             if sim_t is not None and sim_o <= sim_t:
                 continue
-            cur["role"] = "other"
+            cur[role_key] = "other"
             cur["speaker_id"] = prev_sid
     return ordered
 
@@ -867,6 +929,13 @@ def embedding_scores(
     if not other_centroids:
         return sim_t, None
     return sim_t, round(max(cosine_similarity(vec, cvec) for _, cvec in other_centroids), 2)
+
+
+def nearest_other_id(vec: np.ndarray, other_centroids: list[tuple[str, np.ndarray]]) -> str | None:
+    """`embedding_scores` の `so` と同じ重心（ガード `G0x` を含む最も近い対抗重心）のIDを返す。"""
+    if not other_centroids:
+        return None
+    return max(other_centroids, key=lambda item: cosine_similarity(vec, item[1]))[0]
 
 
 def detect_speaker_switch(
@@ -1275,7 +1344,7 @@ def reasr_rejection_reason(
     if not _has_lexical(cleaned):
         return "no_lexical"
     norm = _normalize(cleaned)
-    if norm in _REASR_STOCK_PHRASES or _clause_repeats(cleaned) or _char_loop(cleaned):
+    if norm in _REASR_STOCK_PHRASES or looks_repetitive(cleaned):
         return "stock_phrase"
     # 隣接500ms以内の標準cueと本文が重複・包含関係なら二重発話として除外
     for cue in standard_cues:

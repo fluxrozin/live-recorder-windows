@@ -525,6 +525,11 @@ def _fold(text: str, *, compat: bool) -> str:
     return _SEPARATORS.sub("", text).casefold()
 
 
+def looks_repetitive(text: str) -> bool:
+    """本文フィルタと同じ定義で、節の反復または文字列の反復ループを含むなら真（サンプル候補の判定などで共有する）。"""
+    return _clause_repeats(text) or _char_loop(text)
+
+
 def _clause_repeats(text: str) -> bool:
     """前後に別の節が付いていても、2文字以上の同じ節が3回以上連続したら真。"""
     parts = [part.strip() for part in _CLAUSE_SPLIT.split(text) if part.strip()]

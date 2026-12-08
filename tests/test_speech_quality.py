@@ -785,3 +785,11 @@ def test_speech_worker_recognizes_each_spoken_region(tmp_path, monkeypatch):
     assert worker.main() == 0
     payload = json.loads(stdout.getvalue().decode("utf-8"))
     assert calls == [] and payload["cues"] == [] and payload["clip_count"] == 0
+
+
+def test_looks_repetitive_shares_the_filter_definition():
+    from live_recorder_windows.speech_quality import looks_repetitive
+
+    assert looks_repetitive("えっと、そうそう、そうそう、そうそう") is True
+    assert looks_repetitive("今日はいい天気です" * 3) is True
+    assert looks_repetitive("今日はいい天気ですね") is False

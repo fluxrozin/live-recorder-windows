@@ -895,7 +895,7 @@ def test_attribute_standard_cues_caches_clustering_across_sample_exclusions(monk
     assert calls == 1
 
 
-def test_attribution_summary_includes_mix_and_clusters_and_viewer_parses_it():
+def test_attribution_summary_includes_amb_and_other_ids_and_viewer_parses_it():
     from live_recorder_windows.extended_ass_view import parse_extended_ass
 
     meta = ExtendedAssMeta(
@@ -917,7 +917,20 @@ def test_attribution_summary_includes_mix_and_clusters_and_viewer_parses_it():
     ).decode("utf-8-sig")
     parsed = parse_extended_ass(raw)
     summary = parsed["header"]["attribution_summary"]
-    assert "mix=1" in summary and "clusters=T01,S01" in summary
+    assert "amb=1" in summary and "other_ids=S01" in summary
+    assert "; legend_summary:" in raw and "other_ids=" in raw.split("; legend_summary:", 1)[1]
+
+    solo = render_extended_ass(
+        meta=meta,
+        speech_events=[
+            ExtendedSpeechEvent("E0001", 0, 2000, "本人", standard_cue_id=1, speaker_role="target_candidate", speaker_id="T01"),
+            ExtendedSpeechEvent("E0002", 2000, 3000, "不明", standard_cue_id=2, speaker_role="unknown", speaker_short=True),
+        ],
+        note_events=[], comment_events=[], width=1920, height=1080, ass_settings=ass_settings,
+    ).decode("utf-8-sig")
+    solo_summary = parse_extended_ass(solo)["header"]["attribution_summary"]
+    # 他話者0件でも「配信者だけ」と読める表記にしない
+    assert "other_ids=none" in solo_summary and "T01_only" not in solo
 
 
 def test_packet_start_uses_minimum_pts_across_b_frame_reordering(monkeypatch, tmp_path):

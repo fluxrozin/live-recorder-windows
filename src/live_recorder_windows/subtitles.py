@@ -84,7 +84,7 @@ from .media_ops import (
     standard_ass_target,
 )
 from .models import ALLOWED_MODELS, EXTENDED_ASS_REQUIRED_MODELS
-from .speech_quality import _char_loop, _clause_repeats, abnormal_cue_summaries, quality_counts
+from .speech_quality import abnormal_cue_summaries, looks_repetitive, quality_counts
 
 logger = logging.getLogger("live_recorder_windows")
 
@@ -2881,8 +2881,7 @@ class SubtitlePipeline:
             sample_recommended = (
                 3_000 <= cue_duration <= 10_000
                 and not overlaps
-                and not _char_loop(str(cue["text"]))
-                and not _clause_repeats(str(cue["text"]))
+                and not looks_repetitive(str(cue["text"]))
             )
             timeline.append({
                 "kind": "speech",

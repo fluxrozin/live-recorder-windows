@@ -183,3 +183,92 @@ def test_step3_2_variants_replay_and_restore_product_globals():
         events, _ = tool.replay(recording, tool.VARIANTS[name], MODELS)
         assert len(events) == 7
         assert (audio.classify_embedding, audio.build_speaker_centroids, worker.attribute_standard_cues) == originals
+
+
+def test_as_norm_excludes_the_scored_vector_and_cohort_keeps_only_far_cues():
+    rng = np.random.default_rng(3)
+    impostors = np.stack([audio.l2_normalize(rng.standard_normal(16).astype(np.float32)) for _ in range(20)])
+    probe = audio.l2_normalize(rng.standard_normal(16).astype(np.float32))
+    centroid = audio.l2_normalize(probe + 0.1 * impostors[0])
+    # 採点する埋め込み自身がコホートに混ざっても、除いたときと同じ値になる
+    with_self = np.vstack([impostors, probe[None, :]])
+    assert abs(audio.as_norm_score(probe, centroid, with_self) - audio.as_norm_score(probe, centroid, impostors)) < 1e-9
+
+    ref = _vector(1, 0, 0)
+    vectors = [ref, _vector(0.9, 0.1, 0), *[_vector(0, 1, 0.1 * i) for i in range(6)], None]
+    cohort = audio.build_as_norm_cohort(vectors, ref)
+    assert cohort is not None and cohort.shape[0] == 6
+    assert audio.build_as_norm_cohort(vectors[:4], ref) is None  # 足りなければ通常の判定へ戻す
+
+
+def test_as_norm_variant_records_cohort_size_without_target_cues():
+    t_vec, o_vec = _vector(1, 0, 0), _vector(0, 1, 0)
+    recording = _recording([t_vec, t_vec, t_vec, o_vec, o_vec, o_vec, o_vec, _vector(0, 0.9, 0.4)])
+    _events, captured = tool.replay(recording, tool.VARIANTS["anchor-avg+asnorm"], MODELS)
+    assert captured["as_norm_cohort"] == 5 and "_cohort" not in captured
+    assert captured["centroid_stats"]["target_excluded"] == 3
+
+
+def test_temporal_smoothing_requires_the_same_nearest_other_speaker():
+    def ev(role, sid, start, end, sim_o, other_id, sim_t=0.1):
+        return {"role": role, "speaker_id": sid, "start_ms": start, "end_ms": end, "overlap": False,
+                "ambiguous": False, "sim_target": sim_t, "sim_other": sim_o, "other_id": other_id}
+
+    matched = [ev("other", "S01", 0, 3000, 0.8, "S01"), ev("unknown", None, 3100, 4000, 0.5, "S01"),
+               ev("other", "S01", 4100, 7000, 0.8, "S01")]
+    assert audio.smooth_short_unknowns_temporally(matched)[1]["speaker_id"] == "S01"
+    # 最も近い重心が S02 の発話には、前後が S01 でも S01 を付けない
+    mismatched = [dict(e) for e in matched]
+    mismatched[1]["other_id"] = "S02"
+    assert audio.smooth_short_unknowns_temporally(mismatched)[1]["role"] == "unknown"
+
+    # 製品ワーカーの発話の形（speaker_role・ambiguous_conflict）も受け付ける
+    product = [{**{k: v for k, v in e.items() if k not in ("role", "ambiguous")},
+                "speaker_role": e["role"], "ambiguous_conflict": False} for e in matched]
+    out = audio.smooth_short_unknowns_temporally(product)
+    assert out[1]["speaker_role"] == "other" and "role" not in out[1]
+
+
+def test_linkage_clustering_matches_full_scan_reference():
+    def reference(embeddings, threshold, linkage):
+        n = embeddings.shape[0]
+        normed = np.stack([audio.l2_normalize(v) for v in embeddings])
+        sim = (normed @ normed.T).astype(np.float64)
+        np.fill_diagonal(sim, -2.0)
+        members = [[i] for i in range(n)]
+        sizes = np.ones(n)
+        mask = np.ones(n, dtype=bool)
+        while mask.sum() > 1:
+            i, j = divmod(int(np.argmax(sim)), n)
+            if sim[i, j] < threshold:
+                break
+            i, j = min(i, j), max(i, j)
+            members[i] += members[j]
+            members[j] = None
+            mask[j] = False
+            row = (sim[i] * sizes[i] + sim[j] * sizes[j]) / (sizes[i] + sizes[j]) if linkage == "average" \
+                else np.minimum(sim[i], sim[j])
+            sizes[i] += sizes[j]
+            row[~mask] = -np.inf
+            sim[i], sim[:, i] = row, row
+            sim[i, i] = -2.0
+            sim[j], sim[:, j] = -np.inf, -np.inf
+        return sorted((sorted(m) for m in members if m is not None), key=lambda m: (-len(m), m))
+
+    rng = np.random.default_rng(11)
+    centers = rng.standard_normal((4, 24))
+    data = np.vstack([c + 0.6 * rng.standard_normal((15, 24)) for c in centers]).astype(np.float32)
+    for linkage in ("average", "complete"):
+        for threshold in (0.3, 0.5, 0.7):
+            got = sorted((sorted(m) for m in audio.agglomerative_linkage_clusters(data, threshold, linkage=linkage)),
+                         key=lambda m: (-len(m), m))
+            assert got == reference(data, threshold, linkage)
+
+
+def test_anchor_guided_stats_count_dropped_clusters():
+    t_vec, o_vec = _vector(1, 0, 0), _vector(0, 1, 0)
+    cues = [{"index": i, "start_ms": i * 4000, "end_ms": i * 4000 + 3000} for i in range(1, 9)]
+    embs = {1: t_vec, 2: t_vec, 3: o_vec, 4: o_vec, 5: o_vec, 6: o_vec, 7: t_vec, 8: t_vec}
+    stats: dict = {}
+    audio.build_anchor_guided_centroids(cues=cues, embeddings=embs, sample_ids=[1, 2], stats=stats)
+    assert stats["target_excluded"] == 4 and stats["dropped_clusters"] == 0

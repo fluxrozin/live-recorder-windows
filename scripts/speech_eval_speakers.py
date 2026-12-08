@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import inspect
 import json
 import re
 import sqlite3
@@ -126,7 +127,8 @@ class Variant:
     constants: 帰属処理の全体で定数を差し替える。
     centroids: `(現行の関数, 呼び出し引数) -> (参照, 対抗重心)`。
     veto: `(発話) -> bool`。真の `T01` 候補は `UNK` にする。
-    as_norm: True のとき録画内埋め込みコホートで AS-Norm 較正分類を使う。
+    as_norm: True のとき AS-Norm 較正分類を使う。コホートは録画内で参照サンプルから遠いcueの埋め込みだけ
+        （`audio.build_as_norm_cohort`）。足りなければ通常の判定へ戻し、件数を `captured["as_norm_cohort"]` に残す。
     postprocess: `(events) -> events`。帰属後の時間連続性スムージング等。
     """
 
@@ -136,17 +138,26 @@ class Variant:
         self.centroids, self.veto, self.as_norm, self.postprocess = centroids, veto, as_norm, postprocess
 
     @contextlib.contextmanager
-    def applied(self, captured: dict, cohort: np.ndarray | None = None):
+    def applied(self, captured: dict, cohort_fn=None):
         originals = (audio.classify_embedding, audio.build_speaker_centroids, worker.attribute_standard_cues)
         classify, build, attribute = originals
 
         def classify_with(*args, **kwargs):
             with _patched(self.thresholds):
-                if self.as_norm and cohort is not None and cohort.ndim == 2 and cohort.shape[0] >= 5:
-                    return audio.classify_embedding_as_norm(*args, cohort=cohort, **kwargs)
+                if self.as_norm and cohort_fn is not None:
+                    # 埋め込みがそろった最初の判定の時点で、1回だけコホートを作る
+                    if "as_norm_cohort" not in captured:
+                        cohort = cohort_fn()
+                        captured["_cohort"] = cohort
+                        captured["as_norm_cohort"] = 0 if cohort is None else int(cohort.shape[0])
+                    cohort = captured.get("_cohort")
+                    if cohort is not None:
+                        return audio.classify_embedding_as_norm(*args, cohort=cohort, **kwargs)
                 return classify(*args, **kwargs)
 
         def build_with(**kwargs):
+            if "stats" in inspect.signature(self.centroids).parameters:
+                return self.centroids(build, kwargs, stats=captured.setdefault("centroid_stats", {}))
             return self.centroids(build, kwargs)
 
         def attribute_capture(**kwargs):
@@ -168,13 +179,8 @@ def replay(recording: Recording, variant: Variant, models: tuple[Path, Path] | N
     """(発話の一覧, 帰属の内部値)。発話は媒体時刻で、控えの発話と同じ区切り。"""
     models = models or _models()
     duration = round(len(recording.timeline[0]) * recording.timeline[2])
-    cohort = None
-    if variant.as_norm:
-        vecs = [v for v in recording.vectors.values() if v is not None]
-        if vecs:
-            cohort = np.stack([audio.l2_normalize(v) for v in vecs], axis=0)
     captured: dict = {}
-    with variant.applied(captured, cohort=cohort):
+    with variant.applied(captured, cohort_fn=lambda: as_norm_cohort(recording)):
         result = worker.run_worker_pipeline(recording.wav, {
             "standard_cues": recording.cues, "sample_ids": recording.sample_ids, "duration_ms": duration,
             "pyannote_model_file": str(models[0]), "wespeaker_model_file": str(models[1]),
@@ -205,17 +211,33 @@ def replay(recording: Recording, variant: Variant, models: tuple[Path, Path] | N
                         role, sid = "unknown", None
             vec = recording.vectors.get(span)
             sim_t, sim_o = (None, None) if vec is None else audio.embedding_scores(vec, ref, others)
+            other_id = None if vec is None or ref is None else audio.nearest_other_id(vec, others)
             event = {
                 "role": role, "speaker_id": sid, "start_ms": start, "end_ms": end, "op": op, "cue_id": cue_id,
                 "overlap": bool(base["overlap"]), "ambiguous": ambiguous, "sim_target": sim_t, "sim_other": sim_o,
-                "span": span,
+                "other_id": other_id, "span": span,
             }
             if variant.veto and role == "target_candidate" and variant.veto(event, recording, captured):
                 event["role"], event["speaker_id"] = "unknown", None
             events.append(event)
     if variant.postprocess:
         events = variant.postprocess(events)
+    captured.pop("_cohort", None)
     return events, captured
+
+
+def as_norm_cohort(recording: Recording) -> np.ndarray | None:
+    """参照サンプルのcueの埋め込みの平均から遠いcueだけを AS-Norm のコホートにする（採点対象の自身は採点時に外す）。"""
+    wanted = set(recording.sample_ids)
+    samples = [
+        recording.vectors.get((int(c["start_ms"]), int(c["end_ms"])))
+        for c in recording.cues if int(c["index"]) in wanted
+    ]
+    samples = [v for v in samples if v is not None]
+    if not samples:
+        return None
+    reference = audio.l2_normalize(np.mean(samples, axis=0))
+    return audio.build_as_norm_cohort(list(recording.vectors.values()), reference)
 
 
 def samples_only_reference(build, kwargs):
@@ -242,17 +264,17 @@ def short_or_overlap(event, _recording, _captured) -> bool:
     return event["overlap"] or event["end_ms"] - event["start_ms"] < audio.SHORT_SPEAKER_MS
 
 
-def anchor_guided_average(_build, kwargs):
+def anchor_guided_average(_build, kwargs, stats=None):
     return audio.build_anchor_guided_centroids(
         cues=kwargs["cues"], embeddings=kwargs["embeddings"], sample_ids=kwargs["sample_ids"],
-        overlap_ratios=kwargs.get("overlap_ratios"), linkage="average",
+        overlap_ratios=kwargs.get("overlap_ratios"), linkage="average", stats=stats,
     )
 
 
-def anchor_guided_complete(_build, kwargs):
+def anchor_guided_complete(_build, kwargs, stats=None):
     return audio.build_anchor_guided_centroids(
         cues=kwargs["cues"], embeddings=kwargs["embeddings"], sample_ids=kwargs["sample_ids"],
-        overlap_ratios=kwargs.get("overlap_ratios"), linkage="complete",
+        overlap_ratios=kwargs.get("overlap_ratios"), linkage="complete", stats=stats,
     )
 
 
@@ -394,14 +416,23 @@ def compare(recordings: dict[str, Recording], variants: list[Variant], split: st
     """先頭の案を基準に、各案を同じ窓どうしで比べる。"""
     names, windows, labels = labelled_windows(split)
     outputs = {}
+    diagnostics: dict[str, dict] = {}
     for variant in variants:
-        events = {n: replay(recordings[n], variant)[0] for n in names}
+        events = {}
+        for n in names:
+            events[n], captured = replay(recordings[n], variant)
+            # 変種の内部値（AS-Norm のコホート件数、アンカー誘導の除外・破棄・補助統合の件数）
+            info = {key: captured[key] for key in ("as_norm_cohort", "centroid_stats") if key in captured}
+            if info:
+                diagnostics.setdefault(variant.name, {})[n] = info
         outputs[variant.name] = (events, tables_for(windows, labels, events))
     base_name = variants[0].name
     result = {}
     for variant in variants:
         events, table = outputs[variant.name]
         entry: dict = {"regression": regression_speakers(names, events)}
+        if variant.name in diagnostics:
+            entry["diagnostics"] = diagnostics[variant.name]
         entry["recording_time_share"] = time_share(events)
         if variant.name != base_name:
             compared = score.compare_ratios(windows, [outputs[base_name][1], table], ["A", "B"],

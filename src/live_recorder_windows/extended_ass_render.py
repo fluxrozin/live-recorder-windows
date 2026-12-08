@@ -199,11 +199,11 @@ def _speaker_bucket(role: str) -> str:
 
 
 def _attribution_summary_line(speech_events: list[ExtendedSpeechEvent]) -> str:
-    """T01・S0x・UNKの件数と発話時間割合、UNK_short・混在件数・検出話者クラスタをまとめる。"""
+    """T01・S0x・UNKの件数と発話時間割合、UNK_short・競合（amb=1）件数・帰属済みの他話者IDをまとめる。"""
     counts = {"T01": 0, "S0x": 0, "UNK": 0}
     durations = {"T01": 0, "S0x": 0, "UNK": 0}
     unk_short = 0
-    mix_count = 0
+    amb_count = 0
     other_ids: set[str] = set()
     total_duration = 0
     for ev in speech_events:
@@ -217,7 +217,7 @@ def _attribution_summary_line(speech_events: list[ExtendedSpeechEvent]) -> str:
         if bucket == "UNK" and ev.speaker_short:
             unk_short += 1
         if ev.ambiguous_conflict:
-            mix_count += 1
+            amb_count += 1
         if bucket == "S0x" and ev.speaker_id:
             other_ids.add(ev.speaker_id)
 
@@ -225,8 +225,9 @@ def _attribution_summary_line(speech_events: list[ExtendedSpeechEvent]) -> str:
         return f"{(ms / total_duration * 100):.1f}%" if total_duration else "0.0%"
 
     parts = " ".join(f"{name}(n={counts[name]},dur={_pct(durations[name])})" for name in ("T01", "S0x", "UNK"))
-    clusters = ",".join(["T01", *sorted(other_ids)]) if other_ids else "T01_only"
-    return f"; attribution_summary {parts} UNK_short={unk_short} mix={mix_count} clusters={clusters}"
+    # 「他の話者がいない」と読まれないよう、S0x が付いた発話のIDだけを並べ、0件は none とする
+    other = ",".join(sorted(other_ids)) if other_ids else "none"
+    return f"; attribution_summary {parts} UNK_short={unk_short} amb={amb_count} other_ids={other}"
 
 
 def _header_comments(meta: ExtendedAssMeta, speech_events: list[ExtendedSpeechEvent]) -> list[str]:
@@ -292,6 +293,7 @@ def _header_comments(meta: ExtendedAssMeta, speech_events: list[ExtendedSpeechEv
         "; legend_name: T01:sample=user_sample | T01:cand=target_candidate | S01:cand..=other_speaker_candidate | UNK=unknown_speaker | ORIG=original_standard_cue_note | NOTE=ambiguity_note | (empty)=viewer_comment",
         "; legend_effect: id=event_id | cue=standard_cue_id | op=split/comp/new/ovl/orig/amb (omitted=standard) | sample=1(flagged_sample) | sq=unc(speaker_uncertain) | short=1(UNK_because_utterance_under_1.5s_too_short_to_judge_voice) | aq=unc(asr_uncertain) | ov=1(overlap) | amb=1(ambiguous_conflict) | st=similarity_to_target_reference | so=similarity_to_nearest_other_speaker | cid=comment_db_id | ts=recv(received_time_fallback) | part=n/m(one_utterance_split_into_m_pieces_for_display; same_id; join_Text_in_order_without_separator, or with a newline after a piece with nl=1) | wr=i.j(these_zero-based_\\N_in_Text_are_display_wraps, not part of the text)",
         "; legend_score: st/so are cosine similarities of voice embeddings (-1..1), NOT probabilities. T01:cand needs st>=0.50 and st-so>=0.10 (st>=0.52 when no so); for utterances under 1.5s the st requirement is lowered linearly by up to 0.07 (at <=0.5s). Use them only to rank confidence.",
+        "; legend_summary: attribution_summary counts Dialogue utterances only. UNK_short=UNK utterances with short=1 | amb=utterances with amb=1 | other_ids=S0x IDs given to at least one utterance (none = no utterance got an S0x ID; this is NOT evidence that only the target speaker talks, and says nothing about who the UNK utterances are).",
         "; llm_rules: Analyze Dialogue lines (Style=Speech for spoken utterances, Style=Comment for viewer comments). Do NOT double-count Comment: ORIG note lines as separate utterances; Comment: NOTE lines mark detected speech that was not transcribed reliably. Dialogue lines sharing one id (part=n/m) are ONE utterance; count them once.",
         "; llm_rules: Never attribute UNK utterances to the target speaker (UNK with short=1 is undetermined, not evidence of another speaker); never confuse comment authors with speech speakers; ts=recv comments have approximate timing.",
         "; llm_rules: Do not resolve UNK by elimination (e.g., a low S0x count does not mean UNK must be S0x or must be the target). In a session with little S01/other speech and much UNK, many UNK utterances can still be the target speaker's own speech; UNK stays undetermined either way.",
