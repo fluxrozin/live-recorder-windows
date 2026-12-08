@@ -317,7 +317,7 @@ class Recorder:
                 )
         self._started_noticed &= {row["id"] for row in rows}
 
-    def _notice_end(self, item: "Active", row, recording_failed: bool, reason: str | None) -> None:
+    def _notice_end(self, item: Active, row, recording_failed: bool, reason: str | None) -> None:
         """終わった取得の失敗を通知する。利用者・設定・停止による終了は通知しない。"""
         if self.notices is None or row.end_reason in self._HEALTH_NEUTRAL_END:
             return

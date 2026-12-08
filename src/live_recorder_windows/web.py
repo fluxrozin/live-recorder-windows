@@ -1,4 +1,4 @@
-"""採用UI（A-2 Heritage Grouped）のページ・部分更新・操作API。業務処理は共通サービスを呼ぶ。"""
+"""採用UI（再設計B）のページ・部分更新・操作API。業務処理は共通サービスを呼ぶ。"""
 
 from __future__ import annotations
 
@@ -26,8 +26,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, FileSystemLoader, pass_context, select_autoescape
 
-from . import __version__, health
-from . import comment_stats
+from . import __version__, comment_stats, health
 from . import maintenance as maint_svc
 from . import retitle as retitle_svc
 from . import settings_meta as meta

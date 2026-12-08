@@ -8,13 +8,15 @@ from dataclasses import dataclass, field
 from .ass_layout import (
     auto_break_indexes,
     clamp_ass_cs_pair,
-    format_ass_cs as _format_ass_cs,
     join_ass_lines,
     line_width_em,
     speech_max_lines,
     speech_stack_height,
     split_speech,
     wrap_ass_text,
+)
+from .ass_layout import (
+    format_ass_cs as _format_ass_cs,
 )
 
 EXTENDED_ASS_FORMAT_VERSION = "extended-ass-v1"
