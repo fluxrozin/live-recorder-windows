@@ -12,8 +12,10 @@ import time
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from live_recorder_windows.capture import Broadcast, ensure_broadcast
@@ -32,9 +34,11 @@ from live_recorder_windows.maintenance import (
     record_deleted_archive,
 )
 from live_recorder_windows.media import MediaTools
+from live_recorder_windows.recorder import Recorder
 from live_recorder_windows.retry_budget import get_budget, reserve_attempt, suppress_broadcast_auto
 from live_recorder_windows.runtime import Target, json_bytes, prepare_dedicated, write_new
 from live_recorder_windows.server import Service
+from live_recorder_windows.web import Web
 
 
 def _flatten(d: dict, prefix: str = "") -> dict:
@@ -238,9 +242,13 @@ def _archive_for_restore(db_path, video, subtitle, *, naming_directory=None, srt
     ("current", None, "restored", "valid"),
     ("legacy", None, "restored", "valid"),
     ("old", "missing-video", "restored", "held"),
-    ("current", "missing-subtitle", "restored", "held"),
-    ("current", "missing-subtitle-id", "restored", "held"),
-    ("current", "mismatched-subtitle-id", "restored", "held"),
+    ("old", "one-missing-video", "restored", "valid"),
+    ("current", "missing-subtitle", "restored", "valid"),
+    ("current", "missing-speech", "restored", "valid"),
+    ("current", "missing-ass", "restored", "valid"),
+    ("current", "missing-extended_ass", "restored", "valid"),
+    ("current", "missing-subtitle-id", "restored", "valid"),
+    ("current", "mismatched-subtitle-id", "restored", "valid"),
     ("outside-session", None, "rolled_back", None),
     ("control", None, "rolled_back", None),
     ("data", None, "rolled_back", None),
@@ -280,8 +288,32 @@ def test_stopped_restore_checks_session_media(tmp_path, location, media_change, 
     elif media_change == "mismatched-subtitle-id":
         srt_identity = file_identity(video)
     candidate = tmp_path / "archive.sqlite3"
-    _archive_for_restore(candidate, video, subtitle, naming_directory=naming_directory, srt_identity=srt_identity)
-    if media_change == "missing-video":
+    sid = _archive_for_restore(candidate, video, subtitle, naming_directory=naming_directory, srt_identity=srt_identity)
+    missing_kind = media_change.removeprefix("missing-") if media_change else ""
+    if missing_kind in {"speech", "ass", "extended_ass"}:
+        other_sub = directory / ("fixture_" + missing_kind + (".srt" if missing_kind == "speech" else ".ass"))
+        other_sub.write_bytes(b"other subtitle")
+        vol, fid = file_identity(other_sub)
+        engine = open_database(candidate, 5000)
+        with engine.begin() as conn:
+            conn.execute(segments.update().where(segments.c.id == sid).values({
+                f"{missing_kind}_path": str(other_sub), f"{missing_kind}_volume_id": str(vol),
+                f"{missing_kind}_file_id": str(fid), f"{missing_kind}_state": "completed",
+            }))
+        engine.dispose()
+        other_sub.unlink()
+    if media_change == "one-missing-video":
+        other = directory / "other.mp4"
+        other.write_bytes(b"second video")
+        volume, fid = file_identity(other)
+        engine = open_database(candidate, 5000)
+        with engine.begin() as conn:
+            conn.execute(segments.insert().values(
+                id="second", session_id=sid, segment_no=2, state="valid", path=str(other),
+                volume_id=str(volume), file_id=str(fid), temporary_path=str(other.with_suffix(".part")),
+            ))
+        engine.dispose()
+    if media_change in {"missing-video", "one-missing-video"}:
         video.unlink()
     elif media_change == "missing-subtitle":
         subtitle.unlink()
@@ -289,20 +321,48 @@ def test_stopped_restore_checks_session_media(tmp_path, location, media_change, 
     result = execute_stopped_restore(target, candidate)
     assert result["state"] == restore_state, result
     if restore_state == "restored":
-        assert result["media_held"] == (segment_state == "held")
+        assert result["media_held"] == int(media_change is not None)
     engine = open_database(db_path, 5000)
     try:
         with engine.connect() as conn:
-            assert conn.scalar(segments.select().with_only_columns(segments.c.state)) == segment_state
+            states = dict(conn.execute(segments.select().with_only_columns(segments.c.id, segments.c.state)).all())
+        if restore_state == "restored":
+            recorder = Recorder(target, settings, engine, recording, None, None)
+            detail = recorder.detail(sid)
+            row = recorder.history(1, 10, None, None)[0][0]
+            expected_state = "held" if media_change == "missing-video" else "valid"
+            assert row["recording_state"] == detail["recording_state"] == expected_state
+            assert row["file_count"] == int(expected_state == "valid")
+            assert row["unverified_count"] == int(media_change in {"missing-video", "one-missing-video"})
+            assert row["srt_state"] == ("held" if media_change and "subtitle" in media_change else "valid")
+            if missing_kind in {"speech", "ass", "extended_ass"}:
+                assert detail["segments"][0][f"{missing_kind}_state"] == "blocked"
+            assert recorder.history(1, 10, None, None, need="attention")[1] == int(bool(media_change))
+            assert recorder.history_need_counts(None, None)["attention"] == int(bool(media_change))
+            if media_change in {"missing-video", "one-missing-video", "missing-subtitle"}:
+                env = Web(SimpleNamespace(app=FastAPI(), settings=settings)).env
+                detail["archive"] = archive_delete_status(target.control, detail)
+                badge = env.get_template("_ui.html").module.rec_result(row)
+                status = env.get_template("_recording_status.html").render(s=detail)
+                for view in (badge, status):
+                    assert ("保存済み" in view) == (expected_state == "valid")
+                    assert ("一部のみ" in view) == (media_change == "one-missing-video")
+                    if expected_state == "held":
+                        assert "保留" in view
+                files = env.get_template("_recording_detail_body.html").render(s=detail)
+                if media_change == "missing-subtitle":
+                    assert "復元時に字幕ファイルの実体を確認できませんでした" in files
+        assert states.get(sid) == ("held" if media_change == "one-missing-video" else segment_state)
     finally:
         engine.dispose()
-    if media_change != "missing-video":
+    if media_change not in {"missing-video", "one-missing-video"}:
         assert video.read_bytes() == b"fixture video"
     if media_change != "missing-subtitle":
         assert subtitle.read_bytes() == b"fixture subtitle"
 
 
-def test_restore_preserves_interrupted_archive_deletion_for_retry(tmp_path):
+@pytest.mark.parametrize("older_candidate", [False, True])
+def test_restore_preserves_interrupted_archive_deletion_for_retry(tmp_path, older_candidate):
     root = tmp_path.resolve() / "inst"
     prepare_dedicated(Path.cwd(), root, 18092)
     target = Target.resolve(root)
@@ -317,12 +377,21 @@ def test_restore_preserves_interrupted_archive_deletion_for_retry(tmp_path):
     sid = _archive_for_restore(db_path, video, subtitle)
     candidate = tmp_path / "archive.sqlite3"
     backup_database(db_path, candidate)
+    if older_candidate:
+        # The subtitle was published after the backup and before deletion started.
+        with closing(sqlite3.connect(candidate)) as db, db:
+            db.execute("UPDATE segments SET srt_path=NULL, srt_volume_id=NULL, srt_file_id=NULL, srt_state=NULL")
     record_deleted_archive(target.control, sid, "fixture", "fixture", phase="started")
     video.unlink()
 
     assert sid not in list_deleted_archive_ids(target.control)
-    result = execute_stopped_restore(target, candidate)
-    assert result["state"] == "restored" and result["purged_deleted_archives"] == 0
+    if older_candidate:
+        with pytest.raises(ValueError, match="削除"):
+            execute_stopped_restore(target, candidate)
+        assert not target.has_pending_restore()
+    else:
+        result = execute_stopped_restore(target, candidate)
+        assert result["state"] == "restored" and result["purged_deleted_archives"] == 0
     assert archive_delete_phase(target.control, sid) == "started"
     assert subtitle.read_bytes() == b"fixture subtitle"
     engine = open_database(db_path, 5000)
@@ -330,7 +399,7 @@ def test_restore_preserves_interrupted_archive_deletion_for_retry(tmp_path):
         with engine.connect() as conn:
             session = conn.execute(sessions.select()).one()
             part = dict(conn.execute(segments.select()).mappings().one())
-        assert session.id == sid and part["state"] == "held"
+        assert session.id == sid and part["state"] == ("valid" if older_candidate else "held")
         status = archive_delete_status(target.control, {
             "id": session.id, "active": False, "ended_at": session.ended_at, "segments": [part],
         })

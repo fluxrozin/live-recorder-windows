@@ -25,6 +25,7 @@
 {% set uncertain = "末尾など未確認の区間があります（詳細で確認）" if row.uncertain_gap_count else "" %}
 <span class="multi">
 {% if not row.ended_at %}<span class="pill warn" title="アプリの停止などで終了処理が済んでいません{{ '。' ~ uncertain if uncertain }}">中断</span>
+{% elif row.held_count and not row.file_count %}<span class="st warn" title="動画ファイルの確認が必要です">保留</span>
 {% elif row.recording_state == "valid" and row.unverified_count %}<span class="st ok">保存済み</span><span class="pill warn" title="保存した動画のほかに、無効または未確定のファイルがあります{{ '。' ~ uncertain if uncertain }}">一部のみ</span>
 {% elif row.recording_state == "valid" %}<span class="st ok"{% if uncertain %} title="{{ uncertain }}"{% endif %}>保存済み</span>
 {% elif row.comments %}<span class="st off" title="確定した動画はなく、コメントだけ残っています{{ '。' ~ uncertain if uncertain }}">コメントのみ</span>

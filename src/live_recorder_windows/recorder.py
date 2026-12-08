@@ -852,7 +852,8 @@ class Recorder:
                 segments.c.session_id,
                 sa.func.count(segments.c.id).label("segment_count"),
                 sa.func.count(sa.case((segments.c.state == "valid", 1))).label("file_count"),
-                sa.func.count(sa.case((segments.c.state.in_(("invalid", "pending")), 1))).label("unverified_count"),
+                sa.func.count(sa.case((segments.c.state.in_(("invalid", "pending", "held")), 1))).label("unverified_count"),
+                sa.func.count(sa.case((segments.c.state == "held", 1))).label("held_count"),
                 sa.func.sum(sa.case((segments.c.state == "valid", segments.c.duration_ms))).label("duration_ms"),
                 sa.func.sum(sa.case((segments.c.state == "valid", segments.c.size_bytes))).label("size_bytes"),
                 sa.func.max(segments.c.srt_state).label("srt_state"),
@@ -888,7 +889,7 @@ class Recorder:
                 sessions.c.comment_state, sessions.c.mode, sessions.c.end_reason, sessions.c.ended_unconfirmed,
                 broadcasts.c.platform, broadcasts.c.account, broadcasts.c.title,
                 broadcasts.c.platform_started_at, broadcasts.c.platform_ended_at,
-                seg_agg.c.segment_count, seg_agg.c.file_count, seg_agg.c.unverified_count,
+                seg_agg.c.segment_count, seg_agg.c.file_count, seg_agg.c.unverified_count, seg_agg.c.held_count,
                 seg_agg.c.duration_ms, seg_agg.c.size_bytes,
                 seg_agg.c.srt_state, seg_agg.c.speech_state, seg_agg.c.ass_state, seg_agg.c.segment_state,
                 seg_agg.c.srt_states, seg_agg.c.speech_states, seg_agg.c.ass_states,
@@ -949,7 +950,10 @@ class Recorder:
                 )
             else:
                 hit = sa.or_(*(col.in_(("pending", "running")) for col in state_cols))
-            exists = sa.exists().where(segments.c.session_id == sessions.c.id, segments.c.state == "valid", hit)
+            segment_hit = sa.and_(segments.c.state == "valid", hit)
+            if need == "attention":
+                segment_hit = sa.or_(segments.c.state == "held", segment_hit)
+            exists = sa.exists().where(segments.c.session_id == sessions.c.id, segment_hit)
             conditions.append(sa.or_(exists, sessions.c.recording_state == "held") if need == "attention" else exists)
         if date_from_utc:
             conditions.append(sessions.c.started_at >= date_from_utc)

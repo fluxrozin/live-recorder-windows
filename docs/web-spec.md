@@ -333,7 +333,7 @@ CLIと限定復旧・実効値・診断JSONの固定契約は [Windows仕様](wi
 | GET /api/v1/storage/migrations/latest  | `result`（最新実行、未実施ならnull。状態・理由・対象件数・移行件数・飛ばした件数と理由・容量）と `pending`（旧保存先にある確定済み録画の件数）。 |
 | POST /api/v1/storage/migrations/cancel | `run_id` を付けて中止を受け付け、処理中の録画を終えてから止める。終了済み・別IDなら `cancelling: false` と最新結果を返す。 |
 | POST /api/v1/backups                   | 201、DBのバックアップを今すぐ作る（[保全仕様](storage-spec.md#r-15-2-1-restore)）。停止中・復元の要求中・復元未完了・作成中は409。結果は `state`（`ok`／`failed`）・`at`・`name`／`reason`。 |
-| POST /api/v1/backups/restore           | 202、本文は `{"name": "<一覧のファイル名>"}` だけ。アプリが作ったバックアップだけを受け付け、復元の要求を保存する（DBは交換しない）。名前不正・復元できない形式は422、無いものは404、停止中・移行中・復元未完了は409。要求済みなら新しい要求で置き換える。 |
+| POST /api/v1/backups/restore           | 202、本文は `{"name": "<一覧のファイル名>", "selection": "<一覧で受け取った照合値>"}`。表示時の設定版・保存先・ファイル実体と一致する候補の復元要求を保存する。入力不正・復元できない形式は422、候補不在は404。選択後の変更、停止中・移行中・復元要求済み・復元未完了は409。 |
 | DELETE /api/v1/backups/restore         | 実行前の復元の要求を取り消す。`{"cancelled": bool}`。 |
 
 録画詳細の取得では削除状態を `archive.state` で示す。対象のDB行が消えた後も削除台帳の確定結果があれば `deleted: true` を返し、削除処理が未確定なら `archive.state: "incomplete"` とする。履歴と詳細の部分更新にも確認済みの結果を反映する。

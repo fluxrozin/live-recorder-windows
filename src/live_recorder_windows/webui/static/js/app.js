@@ -2320,6 +2320,7 @@
     if (backupRestore && !backupRestore.disabled) {
       const dialog = $("#backup-restore-dialog");
       dialog.dataset.name = backupRestore.dataset.backupRestore;
+      dialog.dataset.selection = backupRestore.dataset.selection;
       $("#backup-restore-name").textContent = `${backupRestore.dataset.label} のバックアップ`;
       $("#backup-restore-error").textContent = "";
       $("#backup-restore-submit").disabled = false;
@@ -2884,13 +2885,15 @@
       button.disabled = true;
       error.textContent = "";
       try {
-        const result = await api("POST", "/api/v1/backups/restore", { name: dialog.dataset.name });
+        const result = await api("POST", "/api/v1/backups/restore", {
+          name: dialog.dataset.name, selection: dialog.dataset.selection,
+        });
         if (result.ok) {
           dialog.close();
           toast("復元を受け付けました。トレイがバックエンドを停止して復元し、再起動します");
         } else {
           error.textContent = errorText(result);
-          button.disabled = result.status >= 500;
+          button.disabled = result.status === 409 || result.status >= 500;
         }
       } catch {
         error.textContent = "受付を確認できませんでした。システム画面で復元の待ち状態を確かめてください";

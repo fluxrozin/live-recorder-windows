@@ -1891,7 +1891,9 @@ class Web:
         settings, target = self.service.settings, self.service.target
         error = None
         try:
-            items = maint_svc.list_backups(maint_svc.backup_directory(target, settings), summarize=True)
+            items = maint_svc.list_backups(
+                maint_svc.backup_directory(target, settings), summarize=True, config_revision=self.service.config_generation,
+            )
         except (OSError, ValueError):
             items, error = [], "バックアップ先を確認できません。設定の「DBのバックアップ先」を確かめてください"
         staged = maint_svc.read_maintenance_request(target)
@@ -1916,7 +1918,10 @@ class Web:
     async def api_backup_restore(self, request: Request):
         body = await self.read_json(request)
         name = body.get("name")
-        if set(body) != {"name"} or type(name) is not str:
+        selection = body.get("selection")
+        if set(body) != {"name", "selection"} or type(name) is not str or not (
+            isinstance(selection, str) and re.fullmatch(r"[0-9a-f]{64}", selection)
+        ):
             raise Rejected(422, "復元するバックアップを指定してください")
         if self.service.stopping:
             raise Rejected(409, "停止処理中のため復元を受け付けられません")
@@ -1927,7 +1932,7 @@ class Web:
             await asyncio.to_thread(
                 maint_svc.stage_backup_restore, target, self.service.settings,
                 instance_id=self.service.instance_id, config_revision=self.service.config_generation or "", name=name,
-                active_data_dir=self.service.data_dir,
+                active_data_dir=self.service.data_dir, selection=selection,
             )
         except FileNotFoundError as exc:
             raise Rejected(404, str(exc)) from None

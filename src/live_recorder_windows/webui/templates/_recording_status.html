@@ -6,6 +6,7 @@
   {% if s.live_activity %}{{ ui.session_badges(s.live_activity) }}
   {% elif s.active %}<span class="st warn">取得状態を確認中</span>
   {% elif archive_pending %}<span class="st warn">アーカイブの状態を確認</span>
+  {% elif s.segments|selectattr("state", "equalto", "held")|list %}{% if valid_parts %}<span class="st ok">保存済み</span><span class="pill warn">一部のみ</span>{% else %}<span class="st warn">保留</span>{% endif %}
   {% else %}<span class="st {{ 'ok' if s.recording_state == 'valid' else 'warn' }}">{{ s.recording_state|rec }}</span>{% endif %}
   {% if s.active and not s.stopping %}<button type="button" class="btn btn-sm btn-danger" data-stop="{{ s.id }}" data-name="{{ s|who(true) }}">停止</button>{% endif %}
   <span class="spacer"></span>

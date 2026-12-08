@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -82,6 +85,8 @@ def test_backup_names_retention_and_due(tmp_path):
     for day in range(BACKUP_KEEP + 2):
         result = create_backup(db_path, directory, now=start + timedelta(days=day))
     assert result["name"] == "live-recorder-20261209T000000Z.sqlite3" and result["removed"] == 1
+    with pytest.raises(maintenance.BackupNameCollision):
+        create_backup(db_path, directory, now=start + timedelta(days=8))
     names = [item["name"] for item in list_backups(directory) if item["name"] != unowned.name]
     assert len(names) == BACKUP_KEEP and names[0] == result["name"] and names[-1].startswith("live-recorder-20261203")
     assert (directory / "other.sqlite3").is_file()
@@ -131,7 +136,9 @@ def test_web_backup_now_stage_and_cancel_restore(tmp_path):
 
         assert client.post("/api/v1/backups/restore", json={"name": "../x"}, headers=headers).status_code == 422
         assert client.post("/api/v1/backups/restore", json={"name": name, "x": 1}, headers=headers).status_code == 422
-        staged = client.post("/api/v1/backups/restore", json={"name": name}, headers=headers)
+        selection = re.search(r'data-selection="([0-9a-f]{64})"', page)[1]
+        assert client.post("/api/v1/backups/restore", json={"name": name}, headers=headers).status_code == 422
+        staged = client.post("/api/v1/backups/restore", json={"name": name, "selection": selection}, headers=headers)
         assert staged.status_code == 202
         health = client.get("/api/v1/health").json()
         assert health["maintenance_pending"] is True and health["maintenance_kind"] == "restore"
@@ -321,12 +328,111 @@ def test_rollback_clears_legacy_request_before_releasing_marker(tmp_path):
     _add_broadcast(db_path, "interrupted")
     (target.control / RESTORE_MARKER).write_bytes(json_bytes({
         "project_root": str(target.root), "db_path": str(db_path), "backup_path": str(backup),
+        "db_identity": file_identity(db_path), "backup_identity": file_identity(backup),
     }))
     assert rollback_pending_restore(target)["state"] == "rolled_back"
     assert read_maintenance_request(target) is None and not target.has_pending_restore()
     assert _broadcast_ids(db_path) == ["before-restore"]
     with pytest.raises(ValueError, match="復元要求がありません"):
         execute_staged_restore(target)
+
+
+@pytest.mark.parametrize("replaced", ["db", "backup"])
+@pytest.mark.parametrize("recorded", [True, False])
+def test_rollback_refuses_rebound_file_without_touching_db_or_marker(tmp_path, replaced, recorded):
+    target, _, data, _, _ = _root(tmp_path, 18339)
+    db_path = data / "live-recorder.sqlite3"
+    backup = target.control / "restore-backup-fixture.sqlite3"
+    open_database(db_path, 1000).dispose()
+    _add_broadcast(db_path, "backup")
+    backup_database(db_path, backup)
+    _add_broadcast(db_path, "live")
+    marker = target.control / RESTORE_MARKER
+    record = {"project_root": str(target.root), "db_path": str(db_path), "backup_path": str(backup)}
+    if recorded:
+        record.update(db_identity=file_identity(db_path), backup_identity=file_identity(backup))
+    marker.write_bytes(json_bytes(record))
+    path = db_path if replaced == "db" else backup
+    original = path.with_suffix(".original")
+    path.rename(original)
+    open_database(path, 1000).dispose()
+    _add_broadcast(path, "unrelated")
+    wal = Path(str(db_path) + "-wal")
+    wal.write_bytes(b"fixture sidecar")
+    files = (db_path, backup, original, wal, marker)
+    before = [p.read_bytes() for p in files]
+    with pytest.raises(ValueError, match="実体"):
+        rollback_pending_restore(target)
+    assert [p.read_bytes() for p in files] == before
+
+
+@pytest.mark.parametrize("failure", ["absent", "corrupt", "missing-table", "wrong-owner"])
+def test_malformed_legacy_restore_keeps_marker_and_request(tmp_path, failure):
+    target, _, data, _, _ = _root(tmp_path, 18339)
+    db_path = data / "live-recorder.sqlite3"
+    if failure == "corrupt":
+        db_path.write_bytes(b"fixture damaged database")
+    elif failure == "missing-table":
+        open_database(db_path, 1000).dispose()
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute("DROP TABLE comments")
+    elif failure == "wrong-owner":
+        open_database(db_path, 1000).dispose()
+        (data / ".live-recorder-owner.json").write_bytes(json_bytes({"project_root": "other"}))
+    marker = target.control / "restore.json"
+    marker.write_bytes(json_bytes({"project_root": str(target.root)}))
+    target.maint_request_file.write_bytes(b"{}")
+    before = db_path.read_bytes() if db_path.exists() else None
+    with pytest.raises((ValueError, FileNotFoundError)):
+        rollback_pending_restore(target)
+    assert marker.exists() and target.maint_request_file.exists()
+    assert (db_path.read_bytes() if db_path.exists() else None) == before
+
+
+@pytest.mark.parametrize("change", ["directory", "file"])
+def test_web_restore_refuses_stale_dialog_with_same_backup_name(tmp_path, change):
+    target, settings, data, state, recording = _root(tmp_path, 18331)
+    db_path = data / "live-recorder.sqlite3"
+    engine = open_database(db_path, 1000)
+    try:
+        service = Service(target, settings, engine, True, recording, data_dir=data, state_dir=state)
+        origin = f"http://127.0.0.1:{settings['server']['web_port']}"
+        client = TestClient(service.app, base_url=origin)
+        headers = {"Origin": origin, "X-CSRF-Token": service.csrf}
+        _add_broadcast(db_path, "first")
+        directory = data / "backups"
+        name = create_backup(db_path, directory)["name"]
+
+        def selected():
+            page = client.get("/system").text
+            return re.search(r'data-selection="([0-9a-f]{64})"', page)[1]
+
+        selection = selected()
+        _add_broadcast(db_path, "second")
+        if change == "directory":
+            other_dir = data / "other-backups"
+            backup_database(db_path, other_dir / name)
+            response = client.put("/api/v1/settings", headers=headers, json={
+                "revision": _revision(target), "values": {"paths.backup_dir": str(other_dir)},
+            })
+            assert response.status_code == 200
+        else:
+            (directory / name).rename(directory / "original.sqlite3")
+            backup_database(db_path, directory / name)
+        _add_broadcast(db_path, "live")
+        body = {"name": name, "selection": selection}
+        assert client.post("/api/v1/backups/restore", json=body, headers=headers).status_code == 409
+        assert not target.maint_request_file.exists()
+        assert _broadcast_ids(db_path) == ["first", "second", "live"]
+        body["selection"] = selected()
+        assert client.post("/api/v1/backups/restore", json=body, headers=headers).status_code == 202
+        candidate = Path(read_maintenance_request(target)["candidate_path"])
+        _add_broadcast(candidate, "after-confirmation")
+        with pytest.raises(ValueError, match="候補が変更"):
+            execute_staged_restore(target)
+        assert _broadcast_ids(db_path) == ["first", "second", "live"]
+    finally:
+        engine.dispose()
 
 
 def test_backup_retention_preserves_replaced_and_reports_locked_generation(tmp_path):
@@ -367,14 +473,95 @@ def test_backup_pruning_failure_is_visible_and_retried(tmp_path):
             for day in range(BACKUP_KEEP)
         ]
         first = directory / names[0]
+        worker = """
+import sys
+from pathlib import Path
+from live_recorder_windows.database import open_database
+from live_recorder_windows.runtime import Target
+from live_recorder_windows.server import Service
+target = Target.resolve(Path(sys.argv[1]))
+_, settings = target.load()
+data, state, recording = target.directories(settings)
+engine = open_database(data / "live-recorder.sqlite3", 5000)
+service = Service(target, settings, engine, True, recording, data_dir=data, state_dir=state, allow_external=False)
+assert service.last_backup is None
+assert service.run_backup(automatic=True)["state"] == sys.argv[2]
+engine.dispose()
+"""
         with pin_media_input(first, file_identity(first)):
             response = client.post("/api/v1/backups", headers=headers)
             assert response.status_code == 409 and "古い世代の整理に失敗" in response.text
             assert "古い世代の整理に失敗" in client.get("/system").text
             assert service.run_backup(automatic=True) is None
-        service._backup_retry_at = 0
-        assert service.run_backup(automatic=True)["state"] == "ok"
+            subprocess.run([sys.executable, "-c", worker, str(target.root), "failed"], check=True, timeout=30)
+        subprocess.run([sys.executable, "-c", worker, str(target.root), "ok"], check=True, timeout=30)
         assert not first.exists()
         assert len(list_backups(directory)) == BACKUP_KEEP
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("phase", ["copying", "ready", "published", "collision"])
+def test_interrupted_backup_publication_is_owned_after_restart(tmp_path, phase):
+    target, settings, data, state, recording = _root(tmp_path, 18343)
+    db_path = data / "live-recorder.sqlite3"
+    directory = data / "backups"
+    engine = open_database(db_path, 5000)
+    try:
+        worker = """
+import os, sys
+from pathlib import Path
+from live_recorder_windows import maintenance
+db, folder, owner = map(Path, sys.argv[1:4])
+phase = sys.argv[4]
+publish = maintenance.publish_new
+if phase == "copying":
+    def incomplete(source, staging):
+        assert staging.with_name(staging.stem[1:]).with_suffix(".owner.json").exists()
+        staging.write_bytes(b"partial private snapshot")
+        os._exit(73)
+    maintenance._copy_snapshot = incomplete
+def crash_at_publish(source, destination, **kwargs):
+    if maintenance.BACKUP_NAME.fullmatch(destination.name):
+        if phase == "published":
+            publish(source, destination, **kwargs)
+        elif phase == "collision":
+            destination.write_bytes(b"user file")
+        os._exit(73)
+    publish(source, destination, **kwargs)
+maintenance.publish_new = crash_at_publish
+maintenance.create_backup(db, folder, owner=owner,
+    now=maintenance.datetime.now(maintenance.UTC) - maintenance.timedelta(minutes=1))
+"""
+        child = subprocess.run([sys.executable, "-c", worker, str(db_path), str(directory), str(target.root), phase], timeout=30)
+        assert child.returncode == 73
+        copy = directory / "live-recorder-20000101T000000Z.sqlite3"
+        copy.write_bytes(db_path.read_bytes())
+        # 同じ所有記録を複製しても、一時ファイルの実体が異なれば公開しない。
+        other = directory / ".live-recorder-20000102T000000Z.sqlite3.pending"
+        other.write_bytes(copy.read_bytes())
+        other_receipt = directory / "live-recorder-20000102T000000Z.owner.json"
+        receipt = next(directory.glob("*.owner.json"))
+        other_receipt.write_bytes(receipt.read_bytes())
+        assert len(list_backups(directory)) == 1 + int(phase in {"published", "collision"})
+        _add_broadcast(db_path, "after-interruption")
+        service = Service(target, settings, engine, True, recording, data_dir=data, state_dir=state)
+        attempt = service.run_backup(automatic=True)
+        if phase in {"copying", "collision"}:
+            assert attempt["state"] == "ok" and not receipt.exists()
+        else:
+            assert attempt is None and receipt.exists()
+        assert not backup_due(directory, owner=target.root)
+        backups = list_backups(directory)
+        assert len(backups) == 2 + int(phase == "collision") and backups[-1]["path"] == copy
+        assert _broadcast_ids(backups[0]["path"]) == (["after-interruption"] if attempt else [])
+        if phase == "collision":
+            assert backups[1]["path"].read_bytes() == b"user file"
+        assert not list(directory.glob("*.copying"))
+        assert list(directory.glob("*.pending")) == [other]
+        assert other.is_file() and other_receipt.is_file()
+        later = datetime.now(UTC) + timedelta(days=1)
+        assert create_backup(db_path, directory, keep=1, now=later, owner=target.root)["removed"] == 1
+        assert not backups[0]["path"].exists() and copy.exists()
     finally:
         engine.dispose()

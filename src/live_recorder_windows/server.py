@@ -22,14 +22,14 @@ from .database import open_database
 from .files import write_new
 from .logs import configure_file_logging, redact
 from .maintenance import (
+    BackupNameCollision,
     StorageReconciler,
     backup_directory,
-    backup_due,
     compute_code_revision,
     create_backup,
-    prune_backup_generations,
     read_maintenance_request,
     run_retention_sweep,
+    run_scheduled_backup,
 )
 from .media import MediaTools
 from .migration import StorageMigrator, recover_migration
@@ -275,18 +275,17 @@ class Service:
                 return None
             try:
                 directory = backup_directory(self.target, self.settings)
-                if automatic and not backup_due(directory, owner=self.target.root):
-                    if not self.last_backup or not self.last_backup.get("prune_failed"):
+                db_path = self.data_dir / "live-recorder.sqlite3"
+                if automatic:
+                    result = run_scheduled_backup(db_path, directory, self.target.root)
+                    if result is None:
                         return None
-                    removed, failed = prune_backup_generations(directory, self.target.root)
-                    result = {"created_at": self.last_backup["at"], "name": self.last_backup["name"],
-                              "removed": removed, "prune_failed": failed}
                 else:
-                    result = create_backup(self.data_dir / "live-recorder.sqlite3", directory, owner=self.target.root)
-            except FileExistsError as exc:
+                    result = create_backup(db_path, directory, owner=self.target.root)
+            except BackupNameCollision as exc:
                 if automatic:
                     return None
-                raise RuntimeError("直前に同じ時刻のバックアップを作成済みです。少し待ってからやり直してください") from exc
+                raise RuntimeError("同じ時刻のバックアップ名は使用中です。少し待ってからやり直してください") from exc
             except (OSError, ValueError, sqlite3.Error) as exc:
                 self._backup_retry_at = time.monotonic() + 3600
                 logger.warning("database backup failed automatic=%s error=%s", automatic, type(exc).__name__)
@@ -294,6 +293,7 @@ class Service:
                     "state": "failed", "at": datetime.now(UTC).isoformat(), "automatic": automatic,
                     "reason": "バックアップ先に書き込めません" if isinstance(exc, OSError) else "データベースを読み取れません",
                 }
+                self.events.notify("system")
                 if not automatic:
                     raise RuntimeError(self.last_backup["reason"]) from exc
                 return self.last_backup
@@ -629,10 +629,10 @@ def start(target: Target, *, auto_restart: bool = False):
                     try:
                         if target.stop_file.exists() and read_json(target.stop_file) == {"instance_id": service.instance_id}:
                             target.stop_file.unlink()
-                    except (OSError, ValueError):
-                        pass
-                    try:
-                        if target.endpoint.exists() and read_json(target.endpoint).get("instance_id") == service.instance_id:
+                        # A remaining stop request needs the endpoint for generation-checked recovery.
+                        if (not target.stop_file.exists() and target.endpoint.exists()
+                                and read_json(target.endpoint).get("instance_id") == service.instance_id):
                             target.endpoint.unlink()
-                    except (OSError, ValueError):
-                        pass
+                    except (OSError, ValueError) as exc:
+                        logger.warning("runtime cleanup held instance_id=%s error=%s",
+                                       service.instance_id, type(exc).__name__)

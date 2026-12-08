@@ -158,6 +158,33 @@ def test_settings_revision_is_the_hash_of_the_config_file(web):
     assert revision == hashlib.sha256(web.target.config.read_bytes()).hexdigest()
 
 
+def test_backup_directory_file_rejected_at_save_and_reported_at_runtime(web, monkeypatch):
+    revision, _ = _settings_state(web)
+    folder = web.data_dir / "backup-location"
+    folder.write_bytes(b"user file")
+    values = {"paths.backup_dir": str(folder)}
+    response = _put(web, revision=revision, values=values)
+    assert response.status_code == 422 and "paths.backup_dir" in response.text
+    assert _settings_state(web)[0] == revision
+    folder.unlink()
+    assert _put(web, revision=revision, values=values).status_code == 200
+    # 設定・開始時の検査を通過後、mkdir の直前に同名の通常ファイルが現れる。
+    mkdir = Path.mkdir
+
+    def replace_before_mkdir(path, *args, **kwargs):
+        if path == folder and not path.exists():
+            path.write_bytes(b"replacement")
+        return mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", replace_before_mkdir)
+    failed = web.run_backup(automatic=True)
+    assert failed["state"] == "failed" and failed["reason"] in web.client.get("/system").text
+    assert web.run_backup(automatic=True) is None
+    response = web.client.post("/api/v1/backups", headers=web.h)
+    assert response.status_code == 409 and "書き込めません" in response.text
+    assert folder.read_bytes() == b"replacement"
+
+
 @pytest.mark.parametrize("web", ["legacy_backup_config"], indirect=True)
 def test_settings_save_backup_directory_in_legacy_config(web):
     raw = web.target.config.read_bytes()

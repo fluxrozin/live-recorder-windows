@@ -585,7 +585,7 @@ def _release_dead_runtime_locked(target: Target) -> dict:
         return {"state": "absent", "reason": "absent", "removed": []}
 
     removed = []
-    for path in (target.endpoint, target.stop_file, target.stop_intent_file):
+    for path in (target.stop_file, target.stop_intent_file, target.endpoint):
         if path.exists():
             path.unlink()
             removed.append(path.name)

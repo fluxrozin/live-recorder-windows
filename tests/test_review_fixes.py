@@ -72,6 +72,8 @@ def test_r01_pending_restore_marker_blocks_start_and_allows_rollback(tmp_path):
         "db_path": str(db_path),
         "backup_path": str(backup_path),
         "candidate_path": str(backup_path),
+        "db_identity": file_identity(db_path),
+        "backup_identity": file_identity(backup_path),
         "started_at": datetime.now(UTC).isoformat(),
     }))
 
@@ -1398,6 +1400,7 @@ def test_rv2_10_backup_owner_repair_lock_legacy_marker_and_subtitle_restore_chec
     assert rep["state"] == "repaired"
 
     # 2) Legacy restore.json blocks delete_archive and can be cleared by rollback_pending_restore.
+    write_new(data / ".live-recorder-owner.json", json_bytes({"project_root": str(root), "path": str(data)}))
     legacy = target.control / "restore.json"
     write_new(legacy, json_bytes({"project_root": str(target.root), "legacy": True}))
     engine = open_database(db_path, 5000)

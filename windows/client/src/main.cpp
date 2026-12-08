@@ -1293,9 +1293,13 @@ private:
                     setVisualState("transition", QStringLiteral("LiveRecorder — DBを差戻し中"));
                     runCli({"recovery", "rollback", "--confirm"}, std::nullopt,
                         [this](int rc, const QByteArray &o, const QByteArray &e, bool) {
+                            const bool clearedLegacy = QJsonDocument::fromJson(o).object().value("state").toString()
+                                == QLatin1String("cleared_legacy_marker");
                             showActionResult(
                                 QStringLiteral("未完了復元の差戻し"),
-                                QStringLiteral("未完了の復元を差し戻しました。"),
+                                clearedLegacy
+                                    ? QStringLiteral("現行DBの整合性を確認し、旧版の未完了復元記録を解除しました。")
+                                    : QStringLiteral("未完了の復元を差し戻しました。"),
                                 QStringLiteral("状態を確認のうえ、トレイメニューの「起動」から再開してください。"),
                                 QStringLiteral("未完了復元の差戻しに失敗しました。"),
                                 rc, o, e);

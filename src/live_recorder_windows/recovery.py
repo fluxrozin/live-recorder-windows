@@ -213,10 +213,10 @@ def _cleanup_stale_files_locked(
         raise ValueError("対象プロセスの終了を確認できません")
     entries = _runtime_files(target, endpoint)
     if endpoint_exists:
-        entries.append((target.endpoint, identity))
         if allow_restore_request and (request := _abandoned_restore_request(target, endpoint)) is not None:
-            # Leave the endpoint in place if request cancellation fails.
-            entries.insert(0, request)
+            entries.append(request)
+        # Keep the generation available until all its other files have been removed.
+        entries.append((target.endpoint, identity))
     for path, identity in entries:
         remove_owned(path, identity)
     return [path.name for path, _ in entries]

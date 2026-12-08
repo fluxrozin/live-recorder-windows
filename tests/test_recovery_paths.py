@@ -6,6 +6,7 @@ import os
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -141,6 +142,41 @@ def test_clear_stale_cancels_restore_requested_for_dead_backend(target, dead_pro
     result = recovery.clear_stale(target, expect_instance="gen-1")
     assert set(result["removed"]) == {"maintenance-request.json", "endpoint.json", "stop.json"}
     assert recovery.inspect(target)["reason"] == "ready"
+
+
+@pytest.mark.serial
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows の削除共有違反を実際に発生させる")
+def test_locked_stop_during_backend_shutdown_keeps_generation_for_restore_recovery(target):
+    from live_recorder_windows.runtime import read_json, status
+
+    with subprocess.Popen([sys.executable, "-m", "live_recorder_windows.cli", "--project-root",
+                           str(target.root), "start"]) as backend:
+        try:
+            deadline = time.monotonic() + 30
+            while status(target)[0]["state"] != "running":
+                assert backend.poll() is None and time.monotonic() < deadline
+                time.sleep(0.1)
+            endpoint = read_json(target.endpoint)
+            instance = endpoint["instance_id"]
+            _staged_restore(target, instance_id=instance)
+            with target.stop_file.open("xb") as locked:
+                locked.write(json_bytes({"instance_id": instance}))
+                locked.flush()
+                assert backend.wait(timeout=30) == 0
+                assert read_json(target.endpoint) == endpoint
+                with pytest.raises(OSError) as denied:
+                    recovery.clear_stale(target, expect_instance=instance)
+                assert denied.value.winerror == 32
+                assert target.maint_request_file.exists() and target.endpoint.exists()
+            assert recovery.inspect(target)["runtime_instance_id"] == instance
+            assert set(recovery.clear_stale(target, expect_instance=instance)["removed"]) == {
+                "maintenance-request.json", "stop.json", "endpoint.json",
+            }
+            assert recovery.inspect(target)["reason"] == "ready"
+        finally:
+            if backend.poll() is None:
+                backend.kill()
+                backend.wait(timeout=10)
 
 
 @pytest.mark.parametrize("blocked_by", ["active", "unknown_process", "locked", "marker", "other_generation", "foreign_owner"])

@@ -30,6 +30,7 @@ from .database import (
     retry_budgets,
     segments,
     sessions,
+    verify_existing_schema,
 )
 from .files import (
     checked_local_path,
@@ -97,7 +98,7 @@ def record_deleted_archive(
         )
 
 
-def list_deleted_archive_ids(control_dir: Path) -> set[str]:
+def list_deleted_archive_ids(control_dir: Path, *, phase: str = "completed") -> set[str]:
     path = _preservation_path(control_dir)
     if not path.is_file():
         return set()
@@ -105,10 +106,9 @@ def list_deleted_archive_ids(control_dir: Path) -> set[str]:
         columns = {row[1] for row in db.execute("PRAGMA table_info(deleted_archives)")}
         if not columns:
             return set()
-        query = "SELECT session_id FROM deleted_archives"
         if "phase" in columns:
-            query += " WHERE phase = 'completed'"
-        return {row[0] for row in db.execute(query)}
+            return {row[0] for row in db.execute("SELECT session_id FROM deleted_archives WHERE phase = ?", (phase,))}
+        return {row[0] for row in db.execute("SELECT session_id FROM deleted_archives")} if phase == "completed" else set()
 
 
 def archive_delete_phase(control_dir: Path, session_id: str) -> str | None:
@@ -456,6 +456,15 @@ def _remove_empty_archive_dirs(removed_files: list[Path]) -> int:
     return removed
 
 
+_ARCHIVE_MEDIA = (
+    ("path", "volume_id", "file_id"),
+    ("srt_path", "srt_volume_id", "srt_file_id"),
+    ("speech_path", "speech_volume_id", "speech_file_id"),
+    ("ass_path", "ass_volume_id", "ass_file_id"),
+    ("extended_ass_path", "extended_ass_volume_id", "extended_ass_file_id"),
+)
+
+
 def delete_archive(
     engine, control_dir: Path, session_id: str, *, active_session_ids: set[str], capacity_volume_id: int | None = None,
 ) -> dict:
@@ -485,13 +494,7 @@ def delete_archive(
 
         targets: list[tuple[Path, tuple[int, int]]] = []
         for seg in segs:
-            for path_col, vol_col, fid_col in (
-                ("path", "volume_id", "file_id"),
-                ("srt_path", "srt_volume_id", "srt_file_id"),
-                ("speech_path", "speech_volume_id", "speech_file_id"),
-                ("ass_path", "ass_volume_id", "ass_file_id"),
-                ("extended_ass_path", "extended_ass_volume_id", "extended_ass_file_id"),
-            ):
+            for path_col, vol_col, fid_col in _ARCHIVE_MEDIA:
                 raw_path = getattr(seg, path_col, None)
                 if not raw_path:
                     continue
@@ -730,6 +733,16 @@ class StorageReconciler:
 
 
 # ------------------------------------------------------------ SQLite Online Backup・停止中DB復元
+_BACKUP_WARNING = "バックアップには過去のコメント本文や投稿者情報が含まれます。保管場所を管理し、不要時は安全に削除してください。"
+
+
+def _copy_snapshot(source: Path, staging: Path) -> None:
+    with closing(sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)) as src, closing(sqlite3.connect(staging)) as dst:
+        # 未公開の専用出力。コピー中断時のジャーナルに本文を残さない。
+        dst.execute("PRAGMA journal_mode=MEMORY")
+        src.backup(dst)
+
+
 def backup_database(db_path: Path, destination: Path) -> dict:
     """SQLite Online Backup API で一貫したスナップショットを非上書き保存する。"""
     source = checked_local_path(db_path)
@@ -743,8 +756,7 @@ def backup_database(db_path: Path, destination: Path) -> dict:
     os.close(handle)
     tmp_path = checked_local_path(Path(tmp_name))
     try:
-        with closing(sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)) as src, closing(sqlite3.connect(tmp_path)) as dst:
-            src.backup(dst)
+        _copy_snapshot(source, tmp_path)
         identity = file_identity(tmp_path)
         publish_new(tmp_path, dest, expected_id=identity)
         return {
@@ -752,7 +764,7 @@ def backup_database(db_path: Path, destination: Path) -> dict:
             "identity": identity,
             "size_bytes": dest.stat().st_size,
             "created_at": datetime.now(UTC).isoformat(),
-            "warning": "バックアップには過去のコメント本文や投稿者情報が含まれます。保管場所を管理し、不要時は安全に削除してください。",
+            "warning": _BACKUP_WARNING,
         }
     except BaseException:
         tmp_path.unlink(missing_ok=True)
@@ -872,6 +884,24 @@ def _preserve_capture_guards(connection, live_broadcasts, live_budgets) -> tuple
     return preserved_suppressions, preserved_budgets
 
 
+def _check_interrupted_deletions(control: Path, live_db: sqlite3.Connection, candidate: Path) -> None:
+    pending = list_deleted_archive_ids(control, phase="started")
+    if not pending:
+        return
+    columns = ", ".join(column for media in _ARCHIVE_MEDIA for column in media)
+    query = (
+        "SELECT b.platform, b.account, b.external_id, s.ended_at, g.id, temporary_path, "
+        f"candidate_path, raw_volume_id, raw_file_id, {columns} "
+        "FROM sessions s JOIN broadcasts b ON b.id=s.broadcast_id "
+        "LEFT JOIN segments g ON g.session_id=s.id WHERE s.id=? ORDER BY g.id"
+    )
+    with closing(sqlite3.connect(f"{candidate.as_uri()}?mode=ro", uri=True)) as saved:
+        for sid in pending:
+            current = [tuple(row) for row in live_db.execute(query, (sid,))]
+            if current != saved.execute(query, (sid,)).fetchall():
+                raise ValueError("削除が中断したアーカイブの管理情報が復元候補と異なります。削除を再試行してください")
+
+
 def execute_stopped_restore(target: Target, candidate_path: Path, *, expected_identity: tuple[int, int] | None = None) -> dict:
     """停止中DB復元（排他→現行退避→DB外マーカー→WAL非混在交換→非巻戻り／削除記録／媒体照合→確定または差戻し）。"""
     target.check_owner(allow_pending_restore=True)
@@ -938,6 +968,7 @@ def _execute_stopped_restore_locked(
         with pin_media_input(db_path, db_id):
             with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as live_db:
                 live_db.row_factory = sqlite3.Row
+                _check_interrupted_deletions(target.control, live_db, cand)
                 live_broadcasts = {
                     row["id"]: row for row in live_db.execute(
                         "SELECT id, platform, account, external_id, title, room_id, auto_suppressed_at, auto_suppressed_reason "
@@ -946,6 +977,8 @@ def _execute_stopped_restore_locked(
                 }
                 live_budgets = [dict(row) for row in live_db.execute("SELECT * FROM retry_budgets")]
             backup_id = backup_database(db_path, backup_dest)["identity"]
+    elif list_deleted_archive_ids(target.control, phase="started"):
+        raise ValueError("削除が中断したアーカイブの管理情報を現行DBから確認できません")
 
     # DB外マーカー作成
     write_new(marker, json_bytes({
@@ -992,36 +1025,38 @@ def _execute_stopped_restore_locked(
                 ).where(segments.c.state == "valid")
                 for seg in conn.execute(valid_segments).all():
                     directory = checked_local_path(Path(seg.naming_directory)) if seg.naming_directory else None
-                    seg_held = not seg.path
-                    for pcol, vcol, fcol in (
-                        ("path", "volume_id", "file_id"),
-                        ("srt_path", "srt_volume_id", "srt_file_id"),
-                        ("speech_path", "speech_volume_id", "speech_file_id"),
-                        ("ass_path", "ass_volume_id", "ass_file_id"),
-                        ("extended_ass_path", "extended_ass_volume_id", "extended_ass_file_id"),
-                    ):
+                    changes = {} if seg.path else {"state": "held"}
+                    for pcol, vcol, fcol in _ARCHIVE_MEDIA:
                         raw_p = getattr(seg, pcol, None)
+                        kind = pcol.removesuffix("_path")
                         if not raw_p:
-                            continue
-                        managed_path = checked_local_path(Path(raw_p))
-                        in_session = managed_path.parent == directory if directory else checked_root in managed_path.parents
-                        if (not in_session
-                                or any(overlaps(managed_path, root) for root in protected)
-                                or (target.dedicated and project_root not in managed_path.parents)):
-                            raise ValueError(f"復元候補に管理録画ルート外のパスが含まれます: {managed_path.name}")
-                        vol = getattr(seg, vcol, None)
-                        fid = getattr(seg, fcol, None)
-                        if not vol or not fid:
-                            seg_held = True
-                            continue
-                        try:
-                            if file_identity(managed_path) != (int(vol), int(fid)):
-                                seg_held = True
-                        except (OSError, ValueError):
-                            seg_held = True
-                    if seg_held:
-                        conn.execute(segments.update().where(segments.c.id == seg.id).values(state="held"))
+                            if pcol == "path" or getattr(seg, f"{kind}_state") not in {"valid", "completed", "partial"}:
+                                continue
+                        else:
+                            managed_path = checked_local_path(Path(raw_p))
+                            in_session = managed_path.parent == directory if directory else checked_root in managed_path.parents
+                            if (not in_session
+                                    or any(overlaps(managed_path, root) for root in protected)
+                                    or (target.dedicated and project_root not in managed_path.parents)):
+                                raise ValueError(f"復元候補に管理録画ルート外のパスが含まれます: {managed_path.name}")
+                            try:
+                                if file_identity(managed_path) == (int(getattr(seg, vcol)), int(getattr(seg, fcol))):
+                                    continue
+                            except (OSError, TypeError, ValueError):
+                                pass
+                        if pcol == "path":
+                            changes["state"] = "held"
+                        else:
+                            changes[f"{kind}_state"] = "held" if kind == "srt" else "blocked"
+                            changes[f"{kind}_error"] = "復元時に字幕ファイルの実体を確認できませんでした"
+                    if changes:
+                        conn.execute(segments.update().where(segments.c.id == seg.id).values(**changes))
                         media_held += 1
+                valid_video = sa.exists().where(segments.c.session_id == sessions.c.id, segments.c.state == "valid")
+                held_video = sa.exists().where(segments.c.session_id == sessions.c.id, segments.c.state == "held")
+                conn.execute(sessions.update().where(
+                    sessions.c.recording_state == "valid", held_video, ~valid_video,
+                ).values(recording_state="held"))
         finally:
             engine.dispose()
 
@@ -1063,20 +1098,31 @@ def rollback_pending_restore(target: Target) -> dict:
         data = read_json(active_marker)
         if data.get("project_root") != str(target.root):
             raise ValueError("復元記録の所有を確認できません")
+        _, settings = target.load()
+        data_dir, _, _ = target.directories(settings)
+        db_path, db_id = _owned_restore_db(target, data_dir)
         if "backup_path" not in data or "db_path" not in data:
-            if active_marker != legacy_marker:
+            if active_marker != legacy_marker or "backup_path" in data or "db_path" in data:
                 raise ValueError("復元記録の退避先または差戻し先を確認できません")
-            _clear_restore_marker(target, active_marker, marker_id)
+            with pin_media_input(db_path, db_id):
+                engine = sa.create_engine("sqlite://", creator=lambda: sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True))
+                try:
+                    with engine.connect() as connection:
+                        verify_existing_schema(connection)
+                except (sa.exc.SQLAlchemyError, ValueError) as exc:
+                    raise ValueError("現行DBの整合性または形式を確認できないため、復元記録を保持します") from exc
+                finally:
+                    engine.dispose()
+                _clear_restore_marker(target, active_marker, marker_id)
             return {"state": "cleared_legacy_marker"}
         backup = checked_local_path(Path(data["backup_path"]))
         if backup.parent != target.control or not backup.name.startswith("restore-backup-") or backup.suffix != ".sqlite3":
             raise ValueError("退避DBの保管先を確認できません")
-        _, settings = target.load()
-        data_dir, _, _ = target.directories(settings)
-        db_path, db_id = _owned_restore_db(target, data_dir)
-        if Path(data["db_path"]) != db_path or (data.get("db_identity") and tuple(data["db_identity"]) != db_id):
+        if Path(data["db_path"]) != db_path or data.get("db_identity") != list(db_id):
             raise ValueError("差戻し先DBの所有または実体が復元時と一致しません")
-        backup_id = tuple(data["backup_identity"]) if data.get("backup_identity") else file_identity(backup)
+        backup_id = file_identity(backup)
+        if data.get("backup_identity") != list(backup_id):
+            raise ValueError("退避DBの実体が復元時と一致しません")
         with pin_media_input(backup, backup_id):
             inspect_restore_candidate(backup)
             _copy_restore_db(backup, db_path, db_id)
@@ -1103,13 +1149,22 @@ def backup_directory(target: Target, settings: dict) -> Path:
         protected.extend((target.root, target.config.parent.parent / "live-recorder-windows-shared"))
     if any(overlaps(directory, path) for path in protected):
         raise ValueError("保護領域はバックアップ先にできません")
+    if directory.exists() and not directory.is_dir():
+        raise NotADirectoryError("DBのバックアップ先にはフォルダーを指定してください")
     return directory
+
+
+def _backup_selection(path: Path, identity: tuple[int, int], revision: str) -> str:
+    stat = path.stat()
+    return hashlib.sha256(json_bytes({
+        "path": str(path), "identity": identity, "mtime": stat.st_mtime_ns, "size": stat.st_size, "revision": revision,
+    })).hexdigest()
 
 
 def _backup_summary(path: Path) -> dict:
     """一覧表示用の軽い要約（読取専用・整合性検査なし）。読めないファイルは理由だけ返す。"""
     stat = path.stat()
-    key = (str(path), stat.st_size, stat.st_mtime_ns)
+    key = (str(path), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
     if key in _summary_cache:
         return _summary_cache[key]
     summary: dict = {"schema_revision": None, "sessions": None, "streamers": None, "restorable": False, "reason": None}
@@ -1132,7 +1187,7 @@ def _backup_summary(path: Path) -> dict:
     return summary
 
 
-def list_backups(directory: Path, *, summarize: bool = False) -> list[dict]:
+def list_backups(directory: Path, *, summarize: bool = False, config_revision: str = "") -> list[dict]:
     """旧版を含む復元候補を新しい順に返す。世代整理には別途所有確認が必要。"""
     if not directory.is_dir():
         return []
@@ -1151,7 +1206,13 @@ def list_backups(directory: Path, *, summarize: bool = False) -> list[dict]:
             continue
         item = {"name": path.name, "path": path, "created_at": created.isoformat(), "size_bytes": size}
         if summarize:
-            item.update(_backup_summary(path))
+            try:
+                identity = file_identity(path)
+                with pin_media_input(path, identity):
+                    item.update(_backup_summary(path))
+                    item["selection"] = _backup_selection(path, identity, config_revision)
+            except (OSError, ValueError):
+                item.update(restorable=False, sessions=None, streamers=None, reason="ファイルの実体を確認できません")
         items.append(item)
     return sorted(items, key=lambda item: item["name"], reverse=True)
 
@@ -1177,9 +1238,9 @@ def backup_due(directory: Path, now: datetime | None = None, *, owner: Path | No
     return (now or datetime.now(UTC)) - datetime.fromisoformat(latest[0]["created_at"]) >= BACKUP_INTERVAL
 
 
-def prune_backup_generations(directory: Path, owner: Path, keep: int = BACKUP_KEEP) -> tuple[int, int]:
+def _prune_generations(excess) -> tuple[int, int]:
     removed = failed = 0
-    for old, identity, receipt, receipt_id in list(_managed_backups(directory, owner))[keep:]:
+    for old, identity, receipt, receipt_id in excess:
         try:
             remove_owned(old["path"], identity)
             removed += 1
@@ -1187,6 +1248,52 @@ def prune_backup_generations(directory: Path, owner: Path, keep: int = BACKUP_KE
         except (OSError, ValueError):
             failed += 1
     return removed, failed
+
+
+class BackupNameCollision(FileExistsError):
+    """保存先で同じ秒の世代名が使用中。"""
+
+
+def _resume_backup_publications(directory: Path, owner: Path) -> None:
+    if not directory.is_dir():
+        return
+    for staged in directory.glob(".live-recorder-*.sqlite3.*"):
+        if staged.suffix not in {".copying", ".pending"}:
+            continue
+        path = directory / staged.stem[1:]
+        if not BACKUP_NAME.fullmatch(path.name):
+            continue
+        receipt = path.with_suffix(".owner.json")
+        try:
+            receipt_id = file_identity(receipt)
+            with pin_media_input(receipt, receipt_id):
+                identity = file_identity(staged)
+                if read_json(receipt) != {"owner": str(owner), "identity": list(identity)}:
+                    continue
+                if staged.suffix == ".pending" and not path.exists():
+                    try:
+                        publish_new(staged, path, expected_id=identity)
+                        continue
+                    except FileExistsError:
+                        pass
+                # 未完了コピー、または利用者が先に確定名を使用した場合。所有実体だけを片付ける。
+                remove_owned(staged, identity)
+            remove_owned(receipt, receipt_id)
+        except (FileNotFoundError, ValueError):
+            continue
+
+
+def run_scheduled_backup(db_path: Path, directory: Path, owner: Path) -> dict | None:
+    _resume_backup_publications(directory, owner)
+    managed = list(_managed_backups(directory, owner))
+    if managed:
+        latest = managed[0][0]
+        if datetime.now(UTC) - datetime.fromisoformat(latest["created_at"]) < BACKUP_INTERVAL:
+            if len(managed) <= BACKUP_KEEP:
+                return None
+            removed, failed = _prune_generations(managed[BACKUP_KEEP:])
+            return {"created_at": latest["created_at"], "name": latest["name"], "removed": removed, "prune_failed": failed}
+    return create_backup(db_path, directory, owner=owner)
 
 
 def create_backup(
@@ -1199,13 +1306,30 @@ def create_backup(
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"live-recorder-{now:%Y%m%dT%H%M%SZ}.sqlite3"
     receipt = path.with_suffix(".owner.json")
-    if receipt.exists():
-        raise FileExistsError("指定時刻のバックアップの所有記録がすでにあります")
-    result = backup_database(db_path, path)
-    # 出力を公開した実体のIDを使い、公開後に同名へ置かれたファイルを採用しない。
-    write_new(receipt, json_bytes({"owner": str(owner), "identity": result.pop("identity")}))
-    removed, prune_failed = prune_backup_generations(directory, owner, keep)
-    return {**result, "name": path.name, "removed": removed, "prune_failed": prune_failed}
+    staged = directory / f".{path.name}.pending"
+    copying = directory / f".{path.name}.copying"
+    if path.exists() or receipt.exists() or staged.exists() or copying.exists():
+        raise BackupNameCollision("指定時刻のバックアップ名はすでに使われています")
+    try:
+        with checked_local_path(copying).open("xb"):
+            identity = file_identity(copying)
+    except FileExistsError as exc:
+        raise BackupNameCollision("指定時刻のバックアップ名はすでに使われています") from exc
+    with open_owned_for_update(copying, identity) as stream:
+        write_new(receipt, json_bytes({"owner": str(owner), "identity": identity}))
+        _copy_snapshot(checked_local_path(db_path), copying)
+        os.fsync(stream.fileno())
+        size = os.fstat(stream.fileno()).st_size
+    # コピー完了を同一実体の改名で記録してから、復元候補一覧に公開する。
+    publish_new(copying, staged, expected_id=identity)
+    try:
+        publish_new(staged, path, expected_id=identity)
+    except FileExistsError as exc:
+        _resume_backup_publications(directory, owner)
+        raise BackupNameCollision("指定時刻のバックアップ名はすでに使われています") from exc
+    removed, prune_failed = _prune_generations(list(_managed_backups(directory, owner))[keep:])
+    return {"created_at": now.isoformat(), "size_bytes": size, "warning": _BACKUP_WARNING,
+            "path": str(path), "name": path.name, "removed": removed, "prune_failed": prune_failed}
 
 
 def resolve_backup(directory: Path, name: str) -> Path:
@@ -1220,7 +1344,7 @@ def resolve_backup(directory: Path, name: str) -> Path:
 
 def stage_backup_restore(
     target: Target, settings: dict, *, instance_id: str, config_revision: str, name: str,
-    active_data_dir: Path | None = None,
+    active_data_dir: Path | None = None, selection: str | None = None,
 ) -> dict:
     """Webで選んだバックアップの復元要求を保存する。実行はトレイがバックエンドを止めてから行う。"""
     raw, current = target.load()
@@ -1237,6 +1361,9 @@ def stage_backup_restore(
     path = resolve_backup(directory, name)
     identity = file_identity(path)
     with pin_media_input(path, identity):
+        current_selection = _backup_selection(path, identity, config_revision)
+        if selection is not None and selection != current_selection:
+            raise RuntimeError("選択後に設定またはバックアップが変更されました。一覧から選び直してください")
         summary = _backup_summary(path)
     if not summary["restorable"]:
         raise ValueError(f"このバックアップは復元できません（{summary['reason']}）")
@@ -1251,6 +1378,7 @@ def stage_backup_restore(
         "config_revision": config_revision,
         "candidate_path": str(path),
         "backup_name": name,
+        "selection": current_selection,
         "db_path": str(db_path),
         "db_identity": db_id,
         "volume_id": str(identity[0]),
@@ -1330,6 +1458,8 @@ def execute_staged_restore(target: Target) -> dict:
                 raise ValueError("復元候補が確認時点の保存先と一致しません")
             expected = (int(req["volume_id"]), int(req["file_id"]))
             with pin_media_input(source, expected):
+                if "selection" in req and req["selection"] != _backup_selection(source, expected, req["config_revision"]):
+                    raise ValueError("復元要求後に候補が変更されました。バックアップを選び直してください")
                 prepared = _prepare_restore_candidate(target, source)
             try:
                 prepared_id = file_identity(prepared)

@@ -29,7 +29,7 @@
             <td class="num">{{ item.size_bytes|size }}</td>
             <td class="num">{{ item.sessions|num if item.sessions is not none else "—" }}</td>
             <td class="num">{{ item.streamers|num if item.streamers is not none else "—" }}</td>
-            <td>{% if item.restorable %}<button type="button" class="btn btn-sm" data-backup-restore="{{ item.name }}" data-label="{{ item.created_at|dt }}"{{ ' disabled' if bk.staged or bk.restore_pending }}>このバックアップに戻す</button>{% else %}<span class="sub muted">{{ item.reason }}</span>{% endif %}</td>
+            <td>{% if item.restorable %}<button type="button" class="btn btn-sm" data-backup-restore="{{ item.name }}" data-selection="{{ item.selection }}" data-label="{{ item.created_at|dt }}"{{ ' disabled' if bk.staged or bk.restore_pending }}>このバックアップに戻す</button>{% else %}<span class="sub muted">{{ item.reason }}</span>{% endif %}</td>
           </tr>
         {% endfor %}
         </tbody>

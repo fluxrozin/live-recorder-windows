@@ -211,6 +211,21 @@ collection_gaps = sa.Table(
 )
 
 
+def verify_existing_schema(connection: sa.Connection) -> None:
+    inspector = sa.inspect(connection)
+    tables = set(inspector.get_table_names())
+    if tables != set(metadata.tables) | {"alembic_version"}:
+        raise ValueError("既存DBのスキーマを確認できません")
+    if connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all() != [SCHEMA_REVISION]:
+        raise ValueError("既存DBのAlembic版を確認できません")
+    for name, table in metadata.tables.items():
+        if {column["name"] for column in inspector.get_columns(name)} != set(table.c.keys()):
+            raise ValueError("既存DBの構造とマイグレーションが一致しません")
+    check = connection.exec_driver_sql("PRAGMA quick_check").scalars().all()
+    if check != ["ok"]:
+        raise ValueError("既存DBの整合性を確認できません")
+
+
 def open_database(path: Path, timeout_ms: int) -> sa.Engine:
     path = checked_local_path(path)
     existed = path.exists()
@@ -233,18 +248,7 @@ def open_database(path: Path, timeout_ms: int) -> sa.Engine:
                     command.upgrade(config, "head")
         with engine.connect() as connection:
             if existed:
-                inspector = sa.inspect(connection)
-                tables = set(inspector.get_table_names())
-                if tables != set(metadata.tables) | {"alembic_version"}:
-                    raise ValueError("既存DBのスキーマを確認できません")
-                if connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all() != [SCHEMA_REVISION]:
-                    raise ValueError("既存DBのAlembic版を確認できません")
-                for name, table in metadata.tables.items():
-                    if {column["name"] for column in inspector.get_columns(name)} != set(table.c.keys()):
-                        raise ValueError("既存DBの構造とマイグレーションが一致しません")
-                check = connection.exec_driver_sql("PRAGMA quick_check").scalars().all()
-                if check != ["ok"]:
-                    raise ValueError("既存DBの整合性を確認できません")
+                verify_existing_schema(connection)
             if connection.exec_driver_sql("PRAGMA journal_mode=WAL").scalar_one() != "wal":
                 raise ValueError("SQLite WALモードを利用できません")
         if not existed:
