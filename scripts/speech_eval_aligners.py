@@ -274,7 +274,7 @@ def cohere(out: Path, name: str) -> dict:
 def build(out: Path) -> dict:
     from speech_eval_kit import load_kit
 
-    from live_recorder_windows.subtitles import render_speech_srt
+    from live_recorder_windows.subtitles import parse_srt, render_speech_srt
 
     kit = load_kit(asr_bench.KIT)
     report: dict = {}
@@ -286,12 +286,13 @@ def build(out: Path) -> dict:
             current = e1._current_cues(clip_id)
             cues, counts = e1.retime(current, payload["clips"][clip_id])
             totals.update(counts)
-            identical += [c["text"] for c in cues] == [c["text"] for c in current]
             target = out / name
             target.mkdir(parents=True, exist_ok=True)
-            (target / f"{clip_id}_speech.srt").write_bytes(
-                render_speech_srt(cues, clip["end_ms"] - clip["start_ms"]))
+            srt_path = target / f"{clip_id}_speech.srt"
+            srt_path.write_bytes(render_speech_srt(cues, clip["end_ms"] - clip["start_ms"]))
             asr_bench.write_json(target / f"{clip_id}_cues.json", {"cues": cues})
+            # 確定SRTを読み戻し、順序含め現行と1文字も違わないことを検証する
+            identical += [c["text"] for c in parse_srt(srt_path)] == [c["text"] for c in current]
         report[name] = {
             "alignment": e1.alignment_summary([row for rows in payload["clips"].values() for row in rows]),
             "clips_with_identical_text": identical, **totals,
@@ -322,11 +323,26 @@ def score(out: Path) -> dict:
     labels_path = asr_bench.KIT / "labels.json"
     kit, labels = load_kit(asr_bench.KIT), load_labels(labels_path)
     reader = asr_bench.kana_reader()
-    folders = {"A": pipeline.BASELINE_DIR, **{name: out / name for name in ALIGNERS}}
+    folders = {"A": pipeline.BASELINE_DIR}
+    disqualified: dict[str, list[str]] = {}
+    eligible_aligners: list[str] = []
+    for name in ALIGNERS:
+        mismatched = e1.verify_identical_cue_texts(kit, pipeline.BASELINE_DIR, out / name)
+        if mismatched:
+            disqualified[name] = mismatched
+        else:
+            folders[name] = out / name
+            eligible_aligners.append(name)
     loaded = {name: load_method(folder, kit) for name, folder in folders.items()}
     methods = list(loaded.values())
-    pairs = [(base, name) for base in ("A", REFERENCE) for name in ALIGNERS if name != base]
-    report: dict = {"runs": {name: _read(out / f"{name}.words.json")["meta"] for name in ALIGNERS}}
+    pairs = [
+        (base, name) for base in ("A", REFERENCE) for name in eligible_aligners
+        if base in loaded and name != base
+    ]
+    report: dict = {
+        "runs": {name: _read(out / f"{name}.words.json")["meta"] for name in ALIGNERS},
+        "disqualified": disqualified,
+    }
     for split in ("dev", "final"):
         recordings = [n for n, r in kit["recordings"].items() if r["split"] == split]
         windows = [w for w in kit["windows"]

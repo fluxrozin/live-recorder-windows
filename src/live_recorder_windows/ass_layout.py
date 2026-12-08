@@ -60,11 +60,13 @@ def _cluster_width(cluster: str) -> float:
     """1クラスタの見かけの幅（全角相当＝1、半角相当＝0.55）。ZWJ連結・結合文字は先頭文字で判定する。"""
     if len(cluster) == 2 and _is_regional_indicator(cluster[0]) and _is_regional_indicator(cluster[1]):
         return 1.0
-    return 1.0 if unicodedata.east_asian_width(cluster[0]) in {"W", "F"} else 0.55
+    if "\ufe0f" in cluster or "\u20e3" in cluster:
+        return 1.0
+    return 1.0 if unicodedata.east_asian_width(cluster[0]) in {"W", "F", "A"} else 0.55
 
 
 def display_width_em(text: str) -> float:
-    """見かけの幅の見積もり。ZWJ連結の絵文字・国旗は1文字分、異体字セレクタ・結合文字・肌色修飾子は幅0とする。"""
+    """見かけの幅の見積もり。ZWJ連結・国旗・絵文字異体字(VS16)・EAW全角/曖昧は1文字幅、結合文字・肌色修飾子は幅0とする。"""
     return sum(_cluster_width(cluster) for cluster in _clusters(text))
 
 
@@ -151,6 +153,8 @@ def _rebalance_tail(lines: list[Line], max_em: float) -> list[Line]:
     if pos <= 0 or pos >= len(combined):
         return lines
     if sum(_cluster_width(c) for c in combined[:pos]) > max_em:
+        return lines
+    if _rstrip_width(combined[pos:]) > max_em:
         return lines
     new_last = "".join(combined[pos:])
     if len(new_last.rstrip()) <= 3:

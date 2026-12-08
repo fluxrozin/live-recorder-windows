@@ -509,12 +509,25 @@ def _speech_group_pieces(
     if current_lines:
         packed.append((current_start, current_lines))
 
+    total = max(1, end_cs - start_cs)
+    # センチ秒数より片数が多い極端な場合だけ、終了上限 end_cs を超えず本文も落とさないよう末尾からまとめる。
+    while len(packed) > total:
+        prev_start, prev_lines = packed[-2]
+        _, last_lines = packed.pop()
+        packed[-1] = (prev_start, prev_lines + last_lines)
+
     out: list[tuple[int, int, list]] = []
     prev_end = start_cs
     for index, (own_cs, lines) in enumerate(packed):
-        piece_start = max(start_cs, own_cs, prev_end)
-        next_start = packed[index + 1][0] if index + 1 < len(packed) else end_cs
-        piece_end = max(piece_start + 1, min(end_cs, max(piece_start, next_start)))
+        remaining = len(packed) - 1 - index
+        latest_start = end_cs - remaining - 1
+        piece_start = min(latest_start, max(start_cs, own_cs, prev_end))
+        if remaining == 0:
+            piece_end = end_cs
+        else:
+            next_start = packed[index + 1][0]
+            latest_end = end_cs - remaining
+            piece_end = min(latest_end, max(piece_start + 1, next_start))
         if len(lines) > max_lines:
             out.extend(split_speech(lines, max_lines, piece_start, piece_end))
         else:
@@ -1486,7 +1499,7 @@ class SubtitlePipeline:
                         [sys.executable, "-I", "-X", "utf8", "-m", "live_recorder_windows.speech_worker",
                          str(wav), str(self.models.model_path(model_name)), language, device, compute_type, json.dumps(params)],
                         stdout=stdout_fp, stderr=stderr_fp, env=child_environment(),
-                        creationflags=subprocess.CREATE_NO_WINDOW,
+                        creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS,
                     )
                     job.attach(proc)
                     while proc.poll() is None:
@@ -2076,24 +2089,37 @@ class SubtitlePipeline:
                 return "interrupted", None, "停止要求により拡張ASS処理を中断しました"
             external = request_payload.get("external_samples") or []
             if external:
-                # 別区間のサンプル：元の区間を同じ方式で抽出し、サンプル範囲だけを1件1WAVへ切り出す（元のWAVは消す）
+                # 別区間のサンプル：サンプル範囲だけを直接16kHz WAVへ切り出し、元区間の全編デコードを避ける
                 clips: list[dict] = []
-                for index, video in enumerate(dict.fromkeys(item["video"] for item in external)):
-                    source_wav = base / f"source_{index}.wav"
-                    try:
-                        tools.extract_wav(
-                            Path(video), source_wav, min(timeout, 300.0),
-                            self.settings["recording"]["ffmpeg"]["log_level"], stop=self._stop,
-                        )
-                    except MediaInterrupted:
-                        return "interrupted", None, "停止要求により拡張ASS処理を中断しました"
+                if hasattr(tools, "extract_wav_slice"):
                     for item in external:
-                        if item["video"] != video:
-                            continue
                         clip = base / f"sample_{int(item['key'])}.wav"
-                        _cut_wav(source_wav, clip, int(item["start_ms"]), int(item["end_ms"]))
+                        try:
+                            tools.extract_wav_slice(
+                                Path(item["video"]), clip, int(item["start_ms"]), int(item["end_ms"]),
+                                min(timeout, 60.0), self.settings["recording"]["ffmpeg"]["log_level"],
+                                stop=self._stop,
+                            )
+                        except MediaInterrupted:
+                            return "interrupted", None, "停止要求により拡張ASS処理を中断しました"
                         clips.append({"key": int(item["key"]), "wav": str(clip)})
-                    source_wav.unlink(missing_ok=True)
+                else:
+                    for index, video in enumerate(dict.fromkeys(item["video"] for item in external)):
+                        source_wav = base / f"source_{index}.wav"
+                        try:
+                            tools.extract_wav(
+                                Path(video), source_wav, min(timeout, 300.0),
+                                self.settings["recording"]["ffmpeg"]["log_level"], stop=self._stop,
+                            )
+                        except MediaInterrupted:
+                            return "interrupted", None, "停止要求により拡張ASS処理を中断しました"
+                        for item in external:
+                            if item["video"] != video:
+                                continue
+                            clip = base / f"sample_{int(item['key'])}.wav"
+                            _cut_wav(source_wav, clip, int(item["start_ms"]), int(item["end_ms"]))
+                            clips.append({"key": int(item["key"]), "wav": str(clip)})
+                        source_wav.unlink(missing_ok=True)
                 request_payload = {**request_payload, "external_samples": clips}
             req_file.write_text(json.dumps(request_payload, ensure_ascii=False), encoding="utf-8")
             job = Job()
@@ -2272,8 +2298,11 @@ class SubtitlePipeline:
                     "key": int(item["key"]), "video": str(source_video),
                     "start_ms": int(item["start_ms"]), "end_ms": int(item["end_ms"]),
                 })
-            # 元区間の中間WAVも一時的に並ぶため、その分の空きも確かめる
-            source_bytes = sum(int(max(1, row.duration_ms or 0) / 1000 * 32_000 * 2) for row in sources.values())
+            # 別区間のサンプルは対象範囲だけを局所抽出するため、サンプル合計長分の空きを確かめる
+            source_bytes = sum(
+                int(max(1, int(item["end_ms"]) - int(item["start_ms"])) / 1000 * 32_000 * 2)
+                for item in external_specs
+            )
             if free_bytes < needed_bytes + source_bytes:
                 reason = "一時作業領域の空き容量が不足しているため拡張ASSを開始できません"
                 self._mark_extended_ass(seg_id, expected_state="pending", new_state="failed", error=reason)

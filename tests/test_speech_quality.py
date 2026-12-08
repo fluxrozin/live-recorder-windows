@@ -333,6 +333,33 @@ def test_extract_wav_delays_and_trims_from_packet_times(tmp_path):
     assert _pcm_rms(lead_wav, 0, 200) < 400
 
 
+def test_extract_wav_slice_matches_full_extract_with_two_stage_seek(tmp_path):
+    try:
+        tools = MediaTools.resolve()
+    except (OSError, ValueError):
+        pytest.skip("ffmpeg is not available")
+    src = tmp_path / "eight_sec.mp4"
+    full_wav = tmp_path / "full.wav"
+    slice_wav = tmp_path / "slice.wav"
+    # 0〜6.5秒は無音、6.5〜8.0秒は 880Hz サイン波（pre_seek > 0 の2段シーク経路を実FFmpegで検証）
+    subprocess.run([
+        str(tools.ffmpeg), "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "testsrc=duration=8:size=160x90:rate=15",
+        "-f", "lavfi", "-i", "aevalsrc='if(gte(t,6.5),0.5*sin(2*PI*880*t),0)':s=16000:d=8",
+        "-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(src),
+    ], check=True, timeout=30)
+    tools.extract_wav(src, full_wav, 30)
+    tools.extract_wav_slice(src, slice_wav, 6_000, 7_000, 30)
+    with wave.open(str(slice_wav), "rb") as reader:
+        assert (reader.getframerate(), reader.getnchannels(), reader.getsampwidth()) == (16_000, 1, 2)
+        assert abs(reader.getnframes() - 16_000) <= 640
+    # 切り出し前半（元6.0〜6.35秒）は無音、後半（元6.65〜6.95秒）はサイン波が揃っていること
+    assert _pcm_rms(slice_wav, 50, 350) < 400
+    assert _pcm_rms(slice_wav, 650, 950) > 1000
+    assert _pcm_rms(full_wav, 6_050, 6_350) < 400
+    assert _pcm_rms(full_wav, 6_650, 6_950) > 1000
+
+
 def test_real_segment_id_is_accepted_for_regen():
     from live_recorder_windows.server import MUTATIONS
     from live_recorder_windows.web import SEGMENT_ID

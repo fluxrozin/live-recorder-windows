@@ -677,3 +677,196 @@ def test_extended_ass_subprocess_runs_below_normal_priority(tmp_path, monkeypatc
     assert status == "ok" and payload == {"standard_events": []}
     assert launched["creationflags"] & subprocess.BELOW_NORMAL_PRIORITY_CLASS
     assert launched["creationflags"] & subprocess.CREATE_NO_WINDOW
+
+
+def test_read_wav_slice_from_reader_matches_path_helper(tmp_path):
+    from live_recorder_windows.extended_ass_audio import read_wav_slice_from_reader
+
+    wav_path = tmp_path / "sample.wav"
+    _write_test_wav(wav_path, seconds=2.0)
+    expected = read_wav_slice_float32(wav_path, 250, 1250)
+    with wave.open(str(wav_path), "rb") as reader:
+        actual = read_wav_slice_from_reader(reader, 250, 1250)
+    assert np.array_equal(actual, expected)
+
+
+def test_worker_handles_empty_overlap_prob_and_marks_short_split_unknown(tmp_path):
+    wav_path = tmp_path / "audio.wav"
+    _write_test_wav(wav_path, seconds=5.0)
+    t_vec = l2_normalize(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32))
+    u_vec = l2_normalize(np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32))
+    cues = [
+        {"index": 1, "start_ms": 0, "end_ms": 2000, "text": "参照1"},
+        {"index": 2, "start_ms": 2000, "end_ms": 4000, "text": "参照2"},
+        {"index": 3, "start_ms": 4000, "end_ms": 8200, "text": "前半と後半"},
+    ]
+    req = {
+        "standard_cues": cues, "sample_ids": [1, 2], "duration_ms": 9000,
+        "pyannote_model_file": "py.onnx", "wespeaker_model_file": "ws.onnx",
+        "whisper_model_dir": "w", "language": "ja", "device": "cpu", "compute_type": "int8",
+    }
+
+    # 空の overlap_prob でも NaN や例外を起こさないこと
+    res_empty = run_worker_pipeline(
+        wav_path, req,
+        pyannote_fn=lambda *_a: (np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.float32), 20.0),
+        embed_fn=lambda _w, _m, spans: {k: t_vec for k, _, _ in spans},
+        reasr_fn=lambda *_a, **_k: [],
+    )
+    assert len(res_empty["standard_events"]) == 3
+
+    # op=split で unknown かつ <1500ms の片へ speaker_short=True が付くこと
+    def fake_embed(_w, _m, spans):
+        out = {}
+        for k, s, e in spans:
+            if k in (1, 2):
+                out[k] = t_vec
+            elif k == 3:
+                out[k] = l2_normalize(t_vec + u_vec)
+            elif k < 0:
+                out[k] = t_vec if s == 4000 else u_vec
+            else:
+                out[k] = t_vec if e <= 7000 else u_vec
+        return out
+
+    def fake_reasr(*_a, split_cues=None, **_k):
+        if not split_cues:
+            return []
+        return [{
+            "kind": "words", "cue_id": 3,
+            "words": [
+                {"start_ms": 4000, "end_ms": 7000, "word": "前半と"},
+                {"start_ms": 7000, "end_ms": 8200, "word": "後半"},
+            ],
+        }]
+
+    res_split = run_worker_pipeline(
+        wav_path, req,
+        pyannote_fn=lambda *_a: (np.full(500, 0.9, dtype=np.float32), np.zeros(500, dtype=np.float32), 20.0),
+        embed_fn=fake_embed,
+        reasr_fn=fake_reasr,
+    )
+    split_parts = [ev for ev in res_split["standard_events"] if ev.get("merge_op") == "split"]
+    assert len(split_parts) == 2
+    right_part = max(split_parts, key=lambda ev: ev["start_ms"])
+    assert right_part["speaker_role"] == "unknown"
+    assert right_part["speaker_short"] is True
+
+
+def test_extended_ass_external_samples_use_slice_extraction_without_full_decode(tmp_path, monkeypatch):
+    """別区間サンプル抽出は extract_wav_slice を使い、元区間の全編 WAV デコードを行わない。"""
+    import threading
+
+    import live_recorder_windows.subtitles as subtitles_mod
+
+    full_extracts: list[Path] = []
+    slice_extracts: list[tuple[Path, int, int]] = []
+
+    class FakeTools:
+        def extract_wav(self, video, wav, *_args, **_kwargs):
+            full_extracts.append(Path(video))
+            _write_test_wav(wav, seconds=0.1)
+
+        def extract_wav_slice(self, video, wav, start_ms, end_ms, *_args, **_kwargs):
+            slice_extracts.append((Path(video), start_ms, end_ms))
+            _write_test_wav(wav, seconds=(end_ms - start_ms) / 1000)
+
+    class FakeProc:
+        returncode = 0
+
+        def __init__(self, args, **_kwargs):
+            Path(args[-1]).write_text(json.dumps({"standard_events": []}), encoding="utf-8")
+
+        def poll(self):
+            return 0
+
+    class FakeJob:
+        handle = None
+
+        def attach(self, _proc):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(subtitles_mod.subprocess, "Popen", FakeProc)
+    monkeypatch.setattr(subtitles_mod, "Job", FakeJob)
+    fake_self = SimpleNamespace(
+        work_dir=str(tmp_path),
+        settings={"recording": {"ffmpeg": {"log_level": "error"}}},
+        _stop=threading.Event(),
+    )
+    source_video = tmp_path / "seg1.mp4"
+    target_video = tmp_path / "seg2.mp4"
+    status, _payload, _reason = subtitles_mod.SubtitlePipeline._run_extended_ass_subprocess(
+        fake_self,
+        FakeTools(),
+        target_video,
+        {
+            "standard_cues": [],
+            "external_samples": [
+                {"key": 1_000_001, "video": str(source_video), "start_ms": 1000, "end_ms": 3000},
+                {"key": 1_000_002, "video": str(source_video), "start_ms": 5000, "end_ms": 7000},
+            ],
+        },
+        30.0,
+    )
+    assert status == "ok"
+    assert full_extracts == [target_video]
+    assert slice_extracts == [(source_video, 1000, 3000), (source_video, 5000, 7000)]
+
+
+def test_speech_worker_subprocess_runs_below_normal_priority(tmp_path, monkeypatch):
+    """音声SRT推論子も拡張ASS子プロセスと同様に通常未満の優先度で起動する。"""
+    import subprocess
+    import threading
+
+    import live_recorder_windows.subtitles as subtitles_mod
+
+    launched: dict = {}
+
+    class FakeTools:
+        def extract_wav(self, _video, wav, *_args, **_kwargs):
+            _write_test_wav(wav, seconds=0.1)
+
+    class FakeProc:
+        returncode = 0
+
+        def __init__(self, _args, **kwargs):
+            launched["creationflags"] = kwargs.get("creationflags", 0)
+            kwargs["stdout"].write(json.dumps({"cues": []}).encode("utf-8"))
+            kwargs["stdout"].flush()
+
+        def poll(self):
+            return 0
+
+    class FakeJob:
+        handle = None
+
+        def attach(self, _proc):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(subtitles_mod.subprocess, "Popen", FakeProc)
+    monkeypatch.setattr(subtitles_mod, "Job", FakeJob)
+    fake_self = SimpleNamespace(
+        work_dir=str(tmp_path),
+        models=SimpleNamespace(is_ready=lambda _m: True, model_path=lambda _m: tmp_path / "model"),
+        settings={
+            "recording": {"ffmpeg": {"log_level": "error"}},
+            "subtitles": {"speech": {
+                "temperature": [0.0], "condition_on_previous_text": False, "vad_filter": True, "vad": {},
+                "advanced": {"cuda_compute_type": "float16", "cpu_compute_type": "int8",
+                             "worker_timeout_seconds": 30, "beam_size": 5},
+            }},
+        },
+        _stop=threading.Event(),
+    )
+    status, cues, _reason = subtitles_mod.SubtitlePipeline._run_worker_subprocess(
+        fake_self, FakeTools(), tmp_path / "v.mp4", "large-v3", "ja", "cpu", "seg1",
+    )
+    assert status == "completed" and cues == []
+    assert launched["creationflags"] & subprocess.BELOW_NORMAL_PRIORITY_CLASS
+    assert launched["creationflags"] & subprocess.CREATE_NO_WINDOW

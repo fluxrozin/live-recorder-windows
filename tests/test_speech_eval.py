@@ -280,6 +280,23 @@ def test_score_pairs_methods_on_the_same_windows_with_weights_and_intervals(tmp_
     assert speaker["target_misattribution"]["B"] > 0  # 同席者の窓を対象話者にした
     boundary = result["boundary"]["start_median_ms"]
     assert boundary["A"] == 1_000 and boundary["B"] == 0 and boundary["verdict"] == "改善"
+    # 次回評価計画の事前固定指標（>=1s件数・<=0.25s/0.5s割合・p75・最大・符号付き中央値・全対応参考値）
+    assert result["boundary"]["start_ge_1000ms_count"]["A"] == 6
+    assert result["boundary"]["start_ge_1000ms_count"]["B"] == 0
+    assert result["boundary"]["start_ge_1000ms_count"]["verdict"] == "改善"
+    assert result["boundary"]["edges_ge_1000ms_count"]["A"] == 6
+    assert result["boundary"]["edges_ge_1000ms_count"]["B"] == 0
+    assert result["boundary"]["edges_ge_1000ms_count"]["verdict"] == "改善"
+    assert result["boundary"]["edges_ge_2000ms_count"]["A"] == 0
+    assert result["boundary"]["start_within_250ms_share"]["A"] == 0.0
+    assert result["boundary"]["start_within_250ms_share"]["B"] == 1.0
+    assert result["boundary"]["start_within_500ms_share"]["A"] == 0.0
+    assert result["boundary"]["start_within_500ms_share"]["B"] == 1.0
+    assert result["boundary"]["start_p75_ms"]["A"] == 1_000 and result["boundary"]["start_max_ms"]["A"] == 1_000
+    assert result["boundary"]["start_signed_median_ms"]["A"] == 1_000
+    assert result["boundary"]["start_signed_median_ms"]["B"] == 0
+    assert result["boundary"]["per_method_all_matched"]["A"]["matched_utterances"] == 6
+    assert result["boundary"]["per_method_all_matched"]["B"]["edges_ge_1000ms_count"] == 0
     assert result["automatic"]["B"]["word_aligned_share"] == 1.0
     assert result["automatic"]["A"]["cues"] == 14 and result["automatic"]["A"]["extended_unk_share"] == 0.5
     assert "あいう" not in json.dumps(result, ensure_ascii=False)

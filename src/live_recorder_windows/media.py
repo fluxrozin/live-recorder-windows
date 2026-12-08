@@ -410,6 +410,69 @@ class MediaTools:
                     job.close()
         return destination
 
+    def extract_wav_slice(
+        self, source: Path, destination: Path, start_ms: int, end_ms: int, timeout: float,
+        log_level: str = "warning", *, stop: threading.Event | None = None,
+    ) -> Path:
+        """確定動画の指定範囲だけを音声字幕と同じ0秒基準で16kHzモノラルWAVへ抽出する。
+
+        2段シーク（目標5秒前までの高速シーク＋入力後の精密トリム）により、長尺動画から
+        参照サンプル数秒だけを切り出す際の全編デコードを回避する。
+        """
+        source = checked_local_path(source)
+        destination = checked_local_path(destination)
+        if end_ms <= start_ms or start_ms < 0:
+            raise ValueError("抽出範囲が不正です")
+        if stop is not None and stop.is_set():
+            raise MediaInterrupted("停止要求により音声抽出を中断しました")
+        end = time.monotonic() + timeout
+        origin, file_start = self._clip_origin(source, timeout)
+        seek = max(0.0, origin + start_ms / 1000 - file_start)
+        pre_seek = max(0.0, seek - 5.0) if seek > 5.0 else 0.0
+        post_seek = max(0.0, seek - pre_seek)
+        command = [
+            str(self.ffmpeg), "-hide_banner", "-loglevel", log_level, "-nostdin", "-y",
+            "-protocol_whitelist", "file,pipe", "-dts_delta_threshold", "86400",
+        ]
+        if pre_seek > 0.0:
+            command.extend(["-ss", f"{pre_seek:.3f}"])
+        command.extend(["-i", str(source), "-map", "0:a:0", "-vn"])
+        if post_seek > 0.0:
+            command.extend(["-ss", f"{post_seek:.3f}"])
+        command.extend([
+            "-t", f"{(end_ms - start_ms) / 1000:.3f}",
+            "-af", "aresample=async=1:first_pts=0:osr=16000", "-ac", "1", "-ar", "16000",
+            "-c:a", "pcm_s16le", "-f", "wav", str(destination),
+        ])
+        job = Job()
+        with tempfile.TemporaryFile(dir=destination.parent) as err_fp:
+            proc = subprocess.Popen(
+                command, stdout=subprocess.DEVNULL, stderr=err_fp,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            try:
+                job.attach(proc)
+                while proc.poll() is None:
+                    if stop is not None and stop.is_set():
+                        job.close()
+                        proc.wait(timeout=5)
+                        raise MediaInterrupted("停止要求により音声抽出を中断しました")
+                    if time.monotonic() >= end:
+                        job.close()
+                        proc.wait(timeout=5)
+                        raise subprocess.TimeoutExpired(proc.args, timeout)
+                    if stop is not None:
+                        stop.wait(0.1)
+                    else:
+                        time.sleep(0.1)
+                if proc.returncode != 0:
+                    detail = _summarize_stderr(_stderr_tail(err_fp)) or f"ffmpeg が終了コード {proc.returncode} で失敗しました"
+                    raise RuntimeError(detail)
+            finally:
+                if job.handle:
+                    job.close()
+        return destination
+
     def extract_clip(self, source: Path, destination: Path, start_ms: int, end_ms: int, timeout: float) -> Path:
         """発話試聴用に、音声字幕と同じ時刻基準の範囲だけを48kHzステレオWAVへ切り出す。
 

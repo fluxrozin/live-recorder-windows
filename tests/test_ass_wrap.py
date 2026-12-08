@@ -124,9 +124,13 @@ def test_grapheme_width_merges_zwj_and_ignores_zero_width_modifiers():
     assert display_width_em(family) <= 1.5
     assert display_width_em(family) < display_width_em("あ" * 4)
 
-    # 異体字セレクタ・肌色修飾子・結合文字は幅0（土台の文字と同じ幅のまま）。
-    base_emoji = "❤"
-    assert display_width_em(base_emoji + "️") == display_width_em(base_emoji)
+    # テキスト異体字セレクタ(VS15)・肌色修飾子・結合文字は幅0（土台の文字と同じ幅のまま）。
+    # 絵文字異体字セレクタ(VS16)・keycap・East Asian Ambiguous(A) は全角相当の1文字幅。
+    base_heart = "❤"
+    assert display_width_em(base_heart + "\ufe0e") == display_width_em(base_heart)
+    assert display_width_em(base_heart + "\ufe0f") == 1.0
+    assert display_width_em("1\ufe0f\u20e3") == 1.0
+    assert display_width_em("…") == 1.0 and display_width_em("♪") == 1.0
     thumbs = "\U0001f44d"
     assert display_width_em(thumbs + "\U0001f3fb") == display_width_em(thumbs)
     kana = "あ"
@@ -220,3 +224,34 @@ def test_extended_ass_split_pieces_are_merged_back_in_viewer():
     assert (merged["body"], merged["start_ms"], merged["end_ms"]) == (speech, 1000, 15_000)
     [cmt] = [e for e in events if e["kind"] == "comment"]
     assert cmt["body"] == comment
+
+
+def test_rebalance_tail_never_overflows_max_em():
+    # 旧実装は _rebalance_tail が前半幅しか検査せず、英単語戻し等で後半行が max_em (10.0) を超えていた（10.8em）。
+    text = "あ" + "a" * 16 + "いう"
+    lines = wrap_ass_text(text, max_em=10.0, max_lines=2)
+    assert len(lines) == 2
+    assert all(display_width_em(line.rstrip()) <= 10.0 for line, _ in lines)
+    assert "".join(line for line, _ in lines) == text
+
+
+def test_speech_group_pieces_never_exceed_end_cs_or_duration():
+    from live_recorder_windows.subtitles import _speech_group_pieces
+
+    # 再現1：後続cueの own_start_ms がグループ末尾 end_cs に達していても、piece_end が end_cs を超えない。
+    group = [
+        {"own_start_ms": 0, "text": "あ"},
+        {"own_start_ms": 1000, "text": "い"},
+        {"own_start_ms": 2500, "text": "う"},
+    ]
+    pieces = _speech_group_pieces(group, max_lines=2, speech_em=20.0, start_cs=0, end_cs=250)
+    assert len(pieces) == 2
+    assert all(0 <= s < e <= 250 for s, e, _ in pieces)
+    assert pieces[0][1] <= pieces[1][0] and pieces[-1][1] == 250
+    assert "".join(text for _, _, lines in pieces for text, _ in lines) == "あいう"
+
+    # 再現2：1センチ秒しかない極小グループに上限超えの複数cueが入っても、end_cs/媒体長を超えず本文を落とさない。
+    tiny_pieces = _speech_group_pieces(group, max_lines=1, speech_em=20.0, start_cs=999, end_cs=1000)
+    assert tiny_pieces
+    assert all(999 <= s < e <= 1000 for s, e, _ in tiny_pieces)
+    assert "".join(text for _, _, lines in tiny_pieces for text, _ in lines) == "あいう"

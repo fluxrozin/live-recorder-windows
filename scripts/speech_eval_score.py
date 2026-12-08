@@ -205,16 +205,24 @@ def speaker_values(window: dict, label: dict, method: Method) -> dict[str, tuple
     return values
 
 
-def boundary_errors(window: dict, label: dict, method: Method) -> list[tuple[int, int] | None]:
-    """正解の発話ごとの (開始の差, 終了の差)。重なる cue が無ければ None。"""
+def boundary_signed_errors(window: dict, label: dict, method: Method) -> list[tuple[int, int] | None]:
+    """正解の発話ごとの符号付き (開始の差, 終了の差)（負=早い、正=遅い）。重なる cue が無ければ None。"""
     cues = method.cues.get(window["recording"], [])
     result: list[tuple[int, int] | None] = []
     for start, end in label.get("boundaries") or []:
         hits = [c for c in cues if overlap_ms(c["start_ms"], c["end_ms"], start, end) > min(100, (end - start) // 2)]
         result.append(
-            (abs(min(c["start_ms"] for c in hits) - start), abs(max(c["end_ms"] for c in hits) - end)) if hits else None
+            (min(c["start_ms"] for c in hits) - start, max(c["end_ms"] for c in hits) - end) if hits else None
         )
     return result
+
+
+def boundary_errors(window: dict, label: dict, method: Method) -> list[tuple[int, int] | None]:
+    """正解の発話ごとの (開始の差, 終了の差) の絶対値。重なる cue が無ければ None。"""
+    return [
+        None if item is None else (abs(item[0]), abs(item[1]))
+        for item in boundary_signed_errors(window, label, method)
+    ]
 
 
 def alignment_values(window: dict, method: Method) -> dict[str, tuple[float, float]]:
@@ -228,10 +236,18 @@ def alignment_values(window: dict, method: Method) -> dict[str, tuple[float, flo
 
 LOWER_IS_BETTER = {
     "cer", "insertion_rate", "deletion_rate", "hallucinated_window_rate", "missed_window_rate",
-    "speaker_misattribution", "target_misattribution", "start_median_ms", "start_p95_ms", "end_median_ms", "end_p95_ms",
+    "speaker_misattribution", "target_misattribution",
+    "start_median_ms", "start_p75_ms", "start_p95_ms", "start_max_ms",
+    "end_median_ms", "end_p75_ms", "end_p95_ms", "end_max_ms",
+    "start_ge_1000ms_count", "end_ge_1000ms_count", "edges_ge_1000ms_count",
+    "start_ge_2000ms_count", "end_ge_2000ms_count", "edges_ge_2000ms_count",
     "reading_cer", "reading_insertion_rate", "reading_deletion_rate",
 }
-HIGHER_IS_BETTER = {"speaker_recall", "target_recall", "word_aligned_share"}
+HIGHER_IS_BETTER = {
+    "speaker_recall", "target_recall", "word_aligned_share",
+    "start_within_250ms_share", "end_within_250ms_share",
+    "start_within_500ms_share", "end_within_500ms_share",
+}
 MIN_WINDOWS = 5
 
 
@@ -336,7 +352,11 @@ def compare_boundaries(
     windows: list[dict], labels: dict, methods: list[Method], names: list[str], *, replicates: int, seed: int,
 ) -> dict:
     marked = [w for w in windows if labels[w["id"]].get("boundaries") and labels[w["id"]].get("speaker") != "N"]
-    errors = [{w["id"]: boundary_errors(w, labels[w["id"]], m) for w in marked} for m in methods]
+    signed = [{w["id"]: boundary_signed_errors(w, labels[w["id"]], m) for w in marked} for m in methods]
+    errors = [
+        {wid: [None if item is None else (abs(item[0]), abs(item[1])) for item in items] for wid, items in table.items()}
+        for table in signed
+    ]
     if not marked:
         return {}
     matched = sum(
@@ -346,27 +366,97 @@ def compare_boundaries(
         "windows": len(marked), "utterances": sum(len(labels[w["id"]]["boundaries"]) for w in marked),
         "unmatched": {n: sum(1 for w in marked for e in table[w["id"]] if e is None) for n, table in zip(names, errors)},
     }
+
+    def _compare_metric(metric_name: str, tables: list[dict], estimator, *, round_output: bool = False) -> dict:
+        entry: dict = {
+            name: (_round(estimator(marked, table)) if round_output else estimator(marked, table))
+            for name, table in zip(names, tables)
+        }
+        if len(methods) == 2 and entry[names[0]] is not None:
+            def difference(sample, estimator=estimator):
+                a, b = estimator(sample, tables[0]), estimator(sample, tables[1])
+                return None if a is None or b is None else b - a
+
+            low, high = interval(marked, difference, replicates=replicates, seed=seed)
+            diff_val = difference(marked)
+            entry["diff_b_minus_a"] = _round(diff_val) if round_output else diff_val
+            entry["ci95"] = [_round(low), _round(high)] if round_output else [low, high]
+            entry["verdict"] = verdict(metric_name, low, high, matched)
+        return entry
+
+    def _matched_rows(sample: list[dict], table: dict, position: int) -> list[tuple[float, int]]:
+        rows: list[tuple[float, int]] = []
+        for window in sample:
+            wid = window["id"]
+            for index, item in enumerate(table[wid]):
+                if item is not None and all(t[wid][index] is not None for t in errors):
+                    rows.append((window["weight"], item[position]))
+        return rows
+
     for edge, position in (("start", 0), ("end", 1)):
-        for suffix, q in (("median_ms", 0.5), ("p95_ms", 0.95)):
-            def estimate(sample, table, position=position, q=q):
-                rows = []
-                for window in sample:
-                    for index, item in enumerate(table[window["id"]]):
-                        if item is not None and all(t[window["id"]][index] is not None for t in errors):
-                            rows.append((window["weight"], item[position]))
-                return weighted_percentile(rows, q)
+        for suffix, q in (("median_ms", 0.5), ("p75_ms", 0.75), ("p95_ms", 0.95)):
+            result[f"{edge}_{suffix}"] = _compare_metric(
+                f"{edge}_{suffix}", errors,
+                lambda sample, table, pos=position, q=q: weighted_percentile(_matched_rows(sample, table, pos), q),
+            )
+        result[f"{edge}_max_ms"] = _compare_metric(
+            f"{edge}_max_ms", errors,
+            lambda sample, table, pos=position: (
+                max((val for _, val in rows), default=None) if (rows := _matched_rows(sample, table, pos)) else None
+            ),
+        )
+        result[f"{edge}_signed_median_ms"] = _compare_metric(
+            f"{edge}_signed_median_ms", signed,
+            lambda sample, table, pos=position: weighted_percentile(_matched_rows(sample, table, pos), 0.5),
+        )
+        for threshold_ms in (250, 500):
+            metric_name = f"{edge}_within_{threshold_ms}ms_share"
+            result[metric_name] = _compare_metric(
+                metric_name, errors,
+                lambda sample, table, pos=position, thr=threshold_ms: (
+                    (sum(w for w, v in rows if v <= thr) / total_w)
+                    if (rows := _matched_rows(sample, table, pos)) and (total_w := sum(w for w, _ in rows))
+                    else None
+                ),
+                round_output=True,
+            )
+        for threshold_ms in (1000, 2000):
+            metric_name = f"{edge}_ge_{threshold_ms}ms_count"
+            result[metric_name] = _compare_metric(
+                metric_name, errors,
+                lambda sample, table, pos=position, thr=threshold_ms: (
+                    sum(1 for _, v in rows if v >= thr) if (rows := _matched_rows(sample, table, pos)) else None
+                ),
+            )
 
-            entry: dict = {name: estimate(marked, table) for name, table in zip(names, errors)}
-            if len(methods) == 2 and entry[names[0]] is not None:
-                def difference(sample, estimate=estimate):
-                    a, b = estimate(sample, errors[0]), estimate(sample, errors[1])
-                    return None if a is None or b is None else b - a
+    for threshold_ms in (1000, 2000):
+        metric_name = f"edges_ge_{threshold_ms}ms_count"
 
-                low, high = interval(marked, difference, replicates=replicates, seed=seed)
-                entry["diff_b_minus_a"] = difference(marked)
-                entry["ci95"] = [low, high]
-                entry["verdict"] = verdict(f"{edge}_{suffix}", low, high, matched)
-            result[f"{edge}_{suffix}"] = entry
+        def _edges_over(sample: list[dict], table: dict, thr: int = threshold_ms) -> int | None:
+            s_rows = _matched_rows(sample, table, 0)
+            e_rows = _matched_rows(sample, table, 1)
+            if not s_rows and not e_rows:
+                return None
+            return sum(1 for _, v in s_rows if v >= thr) + sum(1 for _, v in e_rows if v >= thr)
+
+        result[metric_name] = _compare_metric(metric_name, errors, _edges_over)
+
+    # 参考：方式ごとに対応が付いた全発話（他方式との積集合を取らない全体母集団）の値
+    per_method: dict[str, dict] = {}
+    for name, table in zip(names, errors):
+        s_all = [(w["weight"], item[0]) for w in marked for item in table[w["id"]] if item is not None]
+        e_all = [(w["weight"], item[1]) for w in marked for item in table[w["id"]] if item is not None]
+        per_method[name] = {
+            "matched_utterances": len(s_all),
+            "start_median_ms": weighted_percentile(s_all, 0.5),
+            "start_p95_ms": weighted_percentile(s_all, 0.95),
+            "end_median_ms": weighted_percentile(e_all, 0.5),
+            "end_p95_ms": weighted_percentile(e_all, 0.95),
+            "edges_ge_1000ms_count": (
+                (sum(1 for _, v in s_all if v >= 1000) + sum(1 for _, v in e_all if v >= 1000)) if s_all else None
+            ),
+        }
+    result["per_method_all_matched"] = per_method
     return result
 
 

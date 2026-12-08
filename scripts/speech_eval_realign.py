@@ -83,21 +83,28 @@ def letter_times(text: str, words: list) -> tuple[list[tuple[float, float] | Non
 
 
 def retime(cues: list[dict], rows: list[dict]) -> tuple[list[dict], dict]:
-    """cue の本文と区切りは変えず、開始・終了だけを整列した文字の時刻にする（時刻は区間内の秒）。"""
-    spans: dict[int, list[tuple[float, float]]] = collections.defaultdict(list)
+    """cue の本文と区切りは変えず、開始・終了だけを整列した文字の時刻にする（時刻は区間内の秒）。
+
+    cue 先頭または末尾の文字に時刻が付かない場合は、一部文字だけで区間を不当に切り詰めないよう
+    安全側で現行 cue の時刻をそのまま維持する。
+    """
+    slots: dict[int, list[tuple[float, float] | None]] = collections.defaultdict(list)
     for row in rows:
         times, _missed = letter_times(row["text"], row["words"])
+        low, high = row["start"], row["end"]
         for owner, time in zip(row["owners"], times):
-            if time is not None:
-                low, high = row["start"], row["end"]
-                spans[owner].append(tuple(min(max(low + t, low), high) for t in time))
+            if time is None:
+                slots[owner].append(None)
+            else:
+                slots[owner].append(tuple(min(max(low + t, low), high) for t in time))
     result, counts = [], {"cues": len(cues), "kept_current_time": 0, "floored_end": 0}
     for number, cue in enumerate(cues):
-        found = spans.get(number)
-        if not found:
+        cue_slots = slots.get(number)
+        if not cue_slots or cue_slots[0] is None or cue_slots[-1] is None:
             counts["kept_current_time"] += 1
             result.append({**cue, "timing_source": "segment"})
             continue
+        found = [item for item in cue_slots if item is not None]
         start = round(min(a for a, _z in found) * 1000)
         end = round(max(z for _a, z in found) * 1000)
         if end < start + round(MIN_SECONDS * 1000):
@@ -105,6 +112,22 @@ def retime(cues: list[dict], rows: list[dict]) -> tuple[list[dict], dict]:
             counts["floored_end"] += 1
         result.append({"start_ms": start, "end_ms": end, "text": cue["text"], "timing_source": "word_alignment"})
     return result, counts
+
+
+def verify_identical_cue_texts(kit: dict, baseline_dir: Path, method_dir: Path) -> list[str]:
+    """確定出力 SRT の cue 本文列が現行（baseline）と順序含め完全一致しない切り出しID一覧を返す。"""
+    from live_recorder_windows.subtitles import parse_srt
+
+    mismatched: list[str] = []
+    for clip_id, _clip in pipeline._kit_clips(kit):
+        base_srt = baseline_dir / f"{clip_id}_speech.srt"
+        cand_srt = method_dir / f"{clip_id}_speech.srt"
+        if not base_srt.is_file() or not cand_srt.is_file():
+            mismatched.append(clip_id)
+            continue
+        if [c["text"] for c in parse_srt(cand_srt)] != [c["text"] for c in parse_srt(base_srt)]:
+            mismatched.append(clip_id)
+    return mismatched
 
 
 def alignment_summary(rows: list[dict]) -> dict:
@@ -189,18 +212,22 @@ def build(out: Path) -> dict:
             RULED: [{"start_ms": round(c["start"] * 1000), "end_ms": round(c["end"] * 1000), "text": c["text"],
                      "timing_source": "word_alignment" if c["timed"] else "segment"} for c in ruled],
         }
+        from live_recorder_windows.subtitles import parse_srt
+
         expected = collections.Counter("".join(normalize(c["text"]) for c in current))
         for name, cues in outputs.items():
-            # E1 は cue の本文がそのまま、E2 は文字の過不足がないことを確かめる
-            if name == RETIMED:
-                identical[name] += sorted(c["text"] for c in cues) == sorted(c["text"] for c in current)
-            else:
-                identical[name] += collections.Counter("".join(normalize(c["text"]) for c in cues)) == expected
             target = out / name
             target.mkdir(parents=True, exist_ok=True)
             data = render_speech_srt(cues, clip["end_ms"] - clip["start_ms"])
-            (target / f"{clip_id}_speech.srt").write_bytes(data)
+            srt_path = target / f"{clip_id}_speech.srt"
+            srt_path.write_bytes(data)
             asr_bench.write_json(target / f"{clip_id}_cues.json", {"cues": cues})
+            # 確定SRTを読み戻して検証：E1はcue本文列が順序含め完全一致、E2は正規化文字の過不足なし
+            rendered = parse_srt(srt_path)
+            if name == RETIMED:
+                identical[name] += [c["text"] for c in rendered] == [c["text"] for c in current]
+            else:
+                identical[name] += collections.Counter("".join(normalize(c["text"]) for c in rendered)) == expected
     report = {
         "alignment": alignment_summary([row for items in payload["clips"].values() for row in items]),
         "clips": len(clips), "clips_with_identical_text": identical,
@@ -224,8 +251,13 @@ def score(out: Path) -> dict:
         "A": pipeline.BASELINE_DIR, "B1": timing / "large-v3-a", "B2": timing / "large-v3-b",
         "D": pipeline.OUT / "cohere-2", "E1": out / RETIMED, "E2": out / RULED,
     }
+    disqualified: dict[str, list[str]] = {}
+    e1_mismatched = verify_identical_cue_texts(kit, pipeline.BASELINE_DIR, folders["E1"])
+    if e1_mismatched:
+        disqualified["E1"] = e1_mismatched
+        folders.pop("E1")
     loaded = {name: load_method(folder, kit) for name, folder in folders.items()}
-    report: dict = {"run": _read(out / f"{ALIGNED}.words.json")["meta"]}
+    report: dict = {"run": _read(out / f"{ALIGNED}.words.json")["meta"], "disqualified": disqualified}
     for split in ("dev", "final"):
         recordings = [n for n, r in kit["recordings"].items() if r["split"] == split]
         windows = [w for w in kit["windows"]
@@ -238,6 +270,8 @@ def score(out: Path) -> dict:
             values = automatic_metrics(kit, method, recordings, list(loaded.values()))
             entry["automatic"][name] = {k: values[k] for k in ("cues", "short_cues_lt_1_5s", "overlapping_cues")}
         for a, b in PAIRS:
+            if a not in loaded or b not in loaded:
+                continue
             scored = run_score(asr_bench.KIT, labels_path, folders[a], folders[b], split=split)
             reading = pipeline.reading_scores(kit, labels, [loaded[a], loaded[b]], ["A", "B"], split, reader)
             entry["pairs"][f"{a}->{b}"] = {

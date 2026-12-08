@@ -90,22 +90,27 @@ _REASR_STOCK_PHRASES = _HALLUCINATIONS | frozenset({
 })
 
 
-def read_wav_slice_float32(wav_path: Path, start_ms: int, end_ms: int) -> np.ndarray:
-    """16kHz 16bit モノラル中間WAVから整数サンプル番号で正確にスライスする。"""
-    with wave.open(str(wav_path), "rb") as reader:
-        sr = reader.getframerate()
-        ch = reader.getnchannels()
-        sw = reader.getsampwidth()
-        if sr != SAMPLE_RATE or ch != 1 or sw != 2:
-            raise ValueError(f"16kHz 16bit モノラルWAVではありません: sr={sr} ch={ch} sw={sw}")
-        total_frames = reader.getnframes()
-        start_frame = max(0, min(total_frames, (int(start_ms) * sr) // 1000))
-        end_frame = max(start_frame, min(total_frames, (int(end_ms) * sr) // 1000))
-        reader.setpos(start_frame)
-        raw = reader.readframes(end_frame - start_frame)
+def read_wav_slice_from_reader(reader: wave.Wave_read, start_ms: int, end_ms: int) -> np.ndarray:
+    """開済みの16kHz 16bit モノラルWAVリーダーから整数サンプル番号で正確にスライスする。"""
+    sr = reader.getframerate()
+    ch = reader.getnchannels()
+    sw = reader.getsampwidth()
+    if sr != SAMPLE_RATE or ch != 1 or sw != 2:
+        raise ValueError(f"16kHz 16bit モノラルWAVではありません: sr={sr} ch={ch} sw={sw}")
+    total_frames = reader.getnframes()
+    start_frame = max(0, min(total_frames, (int(start_ms) * sr) // 1000))
+    end_frame = max(start_frame, min(total_frames, (int(end_ms) * sr) // 1000))
+    reader.setpos(start_frame)
+    raw = reader.readframes(end_frame - start_frame)
     if not raw:
         return np.zeros(0, dtype=np.float32)
     return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+def read_wav_slice_float32(wav_path: Path, start_ms: int, end_ms: int) -> np.ndarray:
+    """16kHz 16bit モノラル中間WAVから整数サンプル番号で正確にスライスする。"""
+    with wave.open(str(wav_path), "rb") as reader:
+        return read_wav_slice_from_reader(reader, start_ms, end_ms)
 
 
 def wav_duration_ms(wav_path: Path) -> int:

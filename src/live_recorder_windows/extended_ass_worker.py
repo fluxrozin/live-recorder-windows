@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import sys
+import wave
 from pathlib import Path
 
 import numpy as np
@@ -31,7 +32,7 @@ from .extended_ass_audio import (
     merge_partial_complements,
     normalize_for_reasr,
     powerset_to_speech_and_overlap,
-    read_wav_slice_float32,
+    read_wav_slice_from_reader,
     reasr_rejection_reason,
     speech_balanced_halves,
     split_boundary_candidates,
@@ -74,22 +75,23 @@ def _run_pyannote_timeline(wav_path: Path, model_file: Path, duration_ms: int) -
         step_ms = int(round(PYANNOTE_STEP_SAMPLES * 1000 / SAMPLE_RATE))
         win_ms = int(round(PYANNOTE_WINDOW_SAMPLES * 1000 / SAMPLE_RATE))
         pos_ms = 0
-        while pos_ms < max(duration_ms, 1):
-            wav = read_wav_slice_float32(wav_path, pos_ms, pos_ms + win_ms)
-            if wav.size < PYANNOTE_WINDOW_SAMPLES:
-                wav = np.pad(wav, (0, PYANNOTE_WINDOW_SAMPLES - wav.size))
-            logits = sess.run(None, {input_name: wav[None, None, :]})[0][0]
-            sp, ov = powerset_to_speech_and_overlap(logits)
-            start_f = int(round(pos_ms / frame_ms))
-            end_f = min(total_frames, start_f + frames_per_window)
-            n = end_f - start_f
-            if n > 0:
-                sp_sum[start_f:end_f] += sp[:n]
-                ov_sum[start_f:end_f] += ov[:n]
-                counts[start_f:end_f] += 1.0
-            if pos_ms + win_ms >= duration_ms:
-                break
-            pos_ms += step_ms
+        with wave.open(str(wav_path), "rb") as reader:
+            while pos_ms < max(duration_ms, 1):
+                wav = read_wav_slice_from_reader(reader, pos_ms, pos_ms + win_ms)
+                if wav.size < PYANNOTE_WINDOW_SAMPLES:
+                    wav = np.pad(wav, (0, PYANNOTE_WINDOW_SAMPLES - wav.size))
+                logits = sess.run(None, {input_name: wav[None, None, :]})[0][0]
+                sp, ov = powerset_to_speech_and_overlap(logits)
+                start_f = int(round(pos_ms / frame_ms))
+                end_f = min(total_frames, start_f + frames_per_window)
+                n = end_f - start_f
+                if n > 0:
+                    sp_sum[start_f:end_f] += sp[:n]
+                    ov_sum[start_f:end_f] += ov[:n]
+                    counts[start_f:end_f] += 1.0
+                if pos_ms + win_ms >= duration_ms:
+                    break
+                pos_ms += step_ms
         valid = counts > 0
         speech_prob = np.zeros(total_frames, dtype=np.float32)
         overlap_prob = np.zeros(total_frames, dtype=np.float32)
@@ -111,13 +113,14 @@ def _extract_embeddings(
     try:
         input_name = sess.get_inputs()[0].name
         out: dict[int, np.ndarray] = {}
-        for key, start_ms, end_ms in spans:
-            wav = read_wav_slice_float32(wav_path, start_ms, end_ms)
-            if wav.size < 400:
-                continue
-            feats = compute_kaldi_fbank(wav)[None, :, :]
-            emb = sess.run(None, {input_name: feats})[0][0]
-            out[key] = l2_normalize(emb)
+        with wave.open(str(wav_path), "rb") as reader:
+            for key, start_ms, end_ms in spans:
+                wav = read_wav_slice_from_reader(reader, start_ms, end_ms)
+                if wav.size < 400:
+                    continue
+                feats = compute_kaldi_fbank(wav)[None, :, :]
+                emb = sess.run(None, {input_name: feats})[0][0]
+                out[key] = l2_normalize(emb)
         return out
     finally:
         del sess
@@ -151,77 +154,78 @@ def _run_local_reasr(
     model = WhisperModel(whisper_dir, device=device, compute_type=compute_type, local_files_only=True)
     results: list[dict] = []
     try:
-        for cand in candidates:
-            pad_s = int(cand["pad_start_ms"])
-            pad_e = int(cand["pad_end_ms"])
-            raw_wav = read_wav_slice_float32(wav_path, pad_s, pad_e)
-            if raw_wav.size < 400:
-                continue
-            norm_wav, _gain = normalize_for_reasr(raw_wav)
-            segs_iter, _info = model.transcribe(
-                norm_wav,
-                language=language,
-                beam_size=5,
-                temperature=0.0,
-                condition_on_previous_text=False,
-                vad_filter=False,
-            )
-            accepted = 0
-            reasons: list[str] = []
-            for seg in segs_iter:
-                text = (seg.text or "").strip()
-                abs_start = max(pad_s, min(pad_e, pad_s + round(float(seg.start) * 1000)))
-                abs_end = max(abs_start, min(pad_e, pad_s + round(float(seg.end) * 1000)))
-                raw_nsp = getattr(seg, "no_speech_prob", None)
-                raw_lp = getattr(seg, "avg_logprob", None)
-                raw_cr = getattr(seg, "compression_ratio", None)
-                reason = reasr_rejection_reason(
-                    text=text,
-                    start_ms=abs_start,
-                    end_ms=abs_end,
-                    no_speech_prob=1.0 if raw_nsp is None else float(raw_nsp),
-                    avg_logprob=-9.0 if raw_lp is None else float(raw_lp),
-                    compression_ratio=9.0 if raw_cr is None else float(raw_cr),
-                    standard_cues=standard_cues,
+        with wave.open(str(wav_path), "rb") as reader:
+            for cand in candidates:
+                pad_s = int(cand["pad_start_ms"])
+                pad_e = int(cand["pad_end_ms"])
+                raw_wav = read_wav_slice_from_reader(reader, pad_s, pad_e)
+                if raw_wav.size < 400:
+                    continue
+                norm_wav, _gain = normalize_for_reasr(raw_wav)
+                segs_iter, _info = model.transcribe(
+                    norm_wav,
+                    language=language,
+                    beam_size=5,
+                    temperature=0.0,
+                    condition_on_previous_text=False,
+                    vad_filter=False,
                 )
-                if reason is None:
-                    accepted += 1
-                    item = {"kind": "recovered", "start_ms": abs_start, "end_ms": abs_end, "text": text}
-                    if cand.get("overlap_cue_id") is not None:
-                        item["overlap_cue_id"] = int(cand["overlap_cue_id"])
-                    results.append(item)
-                else:
-                    reasons.append(reason)
-            # 標準本文の重複として除いた候補は既に標準cueが表しているため注記しない。
-            # 重複発話の候補は標準cueが既にある時間帯なので、採用できなくても注記しない
-            if not accepted and "duplicate_of_standard" not in reasons and cand.get("overlap_cue_id") is None:
-                results.append({
-                    "kind": "rejected",
-                    "start_ms": int(cand.get("start_ms", pad_s)),
-                    "end_ms": int(cand.get("end_ms", pad_e)),
-                    "reason": reasons[0] if reasons else "no_text",
-                })
-        for cue in split_cues or []:
-            c_s, c_e = int(cue["start_ms"]), int(cue["end_ms"])
-            raw_wav = read_wav_slice_float32(wav_path, c_s, c_e)
-            if raw_wav.size < 400:
-                continue
-            segs_iter, _info = model.transcribe(
-                raw_wav,
-                language=language,
-                beam_size=5,
-                temperature=0.0,
-                condition_on_previous_text=False,
-                vad_filter=False,
-                word_timestamps=True,
-            )
-            words = []
-            for seg in segs_iter:
-                for word in getattr(seg, "words", None) or []:
-                    w_s = max(c_s, min(c_e, c_s + round(float(word.start) * 1000)))
-                    w_e = max(w_s, min(c_e, c_s + round(float(word.end) * 1000)))
-                    words.append({"start_ms": w_s, "end_ms": w_e, "word": str(word.word)})
-            results.append({"kind": "words", "cue_id": int(cue["index"]), "words": words})
+                accepted = 0
+                reasons: list[str] = []
+                for seg in segs_iter:
+                    text = (seg.text or "").strip()
+                    abs_start = max(pad_s, min(pad_e, pad_s + round(float(seg.start) * 1000)))
+                    abs_end = max(abs_start, min(pad_e, pad_s + round(float(seg.end) * 1000)))
+                    raw_nsp = getattr(seg, "no_speech_prob", None)
+                    raw_lp = getattr(seg, "avg_logprob", None)
+                    raw_cr = getattr(seg, "compression_ratio", None)
+                    reason = reasr_rejection_reason(
+                        text=text,
+                        start_ms=abs_start,
+                        end_ms=abs_end,
+                        no_speech_prob=1.0 if raw_nsp is None else float(raw_nsp),
+                        avg_logprob=-9.0 if raw_lp is None else float(raw_lp),
+                        compression_ratio=9.0 if raw_cr is None else float(raw_cr),
+                        standard_cues=standard_cues,
+                    )
+                    if reason is None:
+                        accepted += 1
+                        item = {"kind": "recovered", "start_ms": abs_start, "end_ms": abs_end, "text": text}
+                        if cand.get("overlap_cue_id") is not None:
+                            item["overlap_cue_id"] = int(cand["overlap_cue_id"])
+                        results.append(item)
+                    else:
+                        reasons.append(reason)
+                # 標準本文の重複として除いた候補は既に標準cueが表しているため注記しない。
+                # 重複発話の候補は標準cueが既にある時間帯なので、採用できなくても注記しない
+                if not accepted and "duplicate_of_standard" not in reasons and cand.get("overlap_cue_id") is None:
+                    results.append({
+                        "kind": "rejected",
+                        "start_ms": int(cand.get("start_ms", pad_s)),
+                        "end_ms": int(cand.get("end_ms", pad_e)),
+                        "reason": reasons[0] if reasons else "no_text",
+                    })
+            for cue in split_cues or []:
+                c_s, c_e = int(cue["start_ms"]), int(cue["end_ms"])
+                raw_wav = read_wav_slice_from_reader(reader, c_s, c_e)
+                if raw_wav.size < 400:
+                    continue
+                segs_iter, _info = model.transcribe(
+                    raw_wav,
+                    language=language,
+                    beam_size=5,
+                    temperature=0.0,
+                    condition_on_previous_text=False,
+                    vad_filter=False,
+                    word_timestamps=True,
+                )
+                words = []
+                for seg in segs_iter:
+                    for word in getattr(seg, "words", None) or []:
+                        w_s = max(c_s, min(c_e, c_s + round(float(word.start) * 1000)))
+                        w_e = max(w_s, min(c_e, c_s + round(float(word.end) * 1000)))
+                        words.append({"start_ms": w_s, "end_ms": w_e, "word": str(word.word)})
+                results.append({"kind": "words", "cue_id": int(cue["index"]), "words": words})
     finally:
         del model
         gc.collect()
@@ -247,10 +251,14 @@ def run_worker_pipeline(
     speech_prob, overlap_prob, frame_ms = pyannote_fn(wav_path, pyannote_file, duration_ms)
 
     overlap_ratios: dict[int, float] = {}
+    n_ov = len(overlap_prob)
     for cue in cues:
         cid = int(cue["index"])
-        sf = max(0, min(len(overlap_prob) - 1, int(cue["start_ms"] / frame_ms)))
-        ef = max(sf + 1, min(len(overlap_prob), int(cue["end_ms"] / frame_ms) + 1))
+        if n_ov == 0:
+            overlap_ratios[cid] = 0.0
+            continue
+        sf = max(0, min(n_ov - 1, int(cue["start_ms"] / frame_ms)))
+        ef = max(sf + 1, min(n_ov, int(cue["end_ms"] / frame_ms) + 1))
         overlap_ratios[cid] = float(np.mean(overlap_prob[sf:ef] >= 0.5)) if ef > sf else 0.0
 
     # Stage 2: CPU WeSpeaker ResNet34-LM（標準cue＋>=4s cueの発話量均等な前後半サブウィンドウ）。
@@ -447,6 +455,7 @@ def run_worker_pipeline(
             standard_events.append({
                 "cue_id": cid, "start_ms": s, "end_ms": e, "text": text, "merge_op": "split",
                 "speaker_role": role, "speaker_id": sid,
+                "speaker_short": is_short_unknown(role, e - s) and not suppress_target and ref_target is not None,
                 "speaker_quality": "normal" if role != "unknown" else "uncertain",
                 "asr_quality": "normal", "overlap": bool(ev.get("overlap")), "ambiguous_conflict": False,
                 "sample_flagged": False, "sim_target": sim_t, "sim_other": sim_o,
