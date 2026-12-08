@@ -483,6 +483,22 @@ def _legacy_deletion_ledger(target):
             db.execute("ALTER TABLE deleted_archives DROP COLUMN legacy_source")
 
 
+def _run_restore_cli(target, backup):
+    raw, settings = target.load()
+    stage_backup_restore(target, settings, instance_id="dedicated", name=backup.name,
+                         config_revision=hashlib.sha256(raw).hexdigest())
+    return subprocess.run([sys.executable, "-m", "live_recorder_windows.cli", "--project-root", str(target.root),
+                           "recovery", "restore", "--confirm"], capture_output=True, encoding="utf-8", timeout=30)
+
+
+def _switch_data_directory(target, directory):
+    result = subprocess.run([sys.executable, "-m", "live_recorder_windows.cli", "--project-root", str(target.root),
+                             "config", "set", "paths.data_dir", str(directory)],
+                            capture_output=True, encoding="utf-8", timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert target.directories(target.load()[1])[0] == directory
+
+
 @pytest.mark.parametrize("recovery", [
     "startup", "restore", "legacy", "wrong-db", "wrong-broadcast",
     "legacy-wrong-account", "legacy-wrong-volume", "legacy-media",
@@ -553,10 +569,8 @@ def test_legacy_deletion_survives_older_restore_and_restart(interrupted_deletion
     command = [sys.executable, "-m", "live_recorder_windows.cli", "--project-root", str(target.root)]
 
     def cli_restore(path):
-        stage_backup_restore(target, settings, instance_id="dedicated", name=path.name,
-                             config_revision=hashlib.sha256(target.config.read_bytes()).hexdigest())
-        child = subprocess.run([*command, "recovery", "restore", "--confirm"], capture_output=True, timeout=30)
-        assert child.returncode == 0, child.stderr.decode("utf-8", errors="replace")
+        child = _run_restore_cli(target, path)
+        assert child.returncode == 0, child.stderr
         return json.loads(child.stdout)
 
     assert cli_restore(earlier)["purged_deleted_archives"] == 0
@@ -597,13 +611,60 @@ def test_legacy_deletion_survives_older_restore_and_restart(interrupted_deletion
         assert not (recording / f"deleted.{suffix}").exists()
 
 
-@pytest.mark.parametrize("change", ["platform", "account", "external_id", "media", "db-file", "unverified-source"])
+def test_legacy_deletion_after_switching_data_directory(interrupted_deletion):
+    target, db_a, earlier, candidate = interrupted_deletion
+    _legacy_deletion_ledger(target)
+    sid, retained = "3" * 32, "4" * 32
+    _, settings = target.load()
+    _, _, recording = target.directories(settings)
+    data_b = target.root / "data-b"
+    data_b.mkdir()
+    write_new(data_b / ".live-recorder-owner.json", json_bytes({"project_root": str(target.root), "path": str(data_b)}))
+    db_b = data_b / db_a.name
+    open_database(db_b, 5000).dispose()
+    original_a = file_identity(db_a), db_a.read_bytes()
+    # Bの初回復元で候補から配信情報が入る。次の復元でその配信を根拠にはできない。
+    with closing(sqlite3.connect(earlier)) as db, db:
+        db.execute("INSERT INTO broadcasts(platform,account,external_id,title) VALUES ('fixture','fixture',?,'')",
+                   (f"restore-{sid}",))
+
+    _switch_data_directory(target, data_b)
+    result = _run_restore_cli(target, earlier)
+    assert result.returncode == 0 and json.loads(result.stdout)["state"] == "restored", result.stderr
+    with closing(sqlite3.connect(db_b)) as db:
+        assert db.execute("SELECT external_id FROM broadcasts").fetchall() == [(f"restore-{sid}",)]
+        assert not db.execute("SELECT id FROM sessions").fetchall()
+    before = db_b.read_bytes()
+    refused = _run_restore_cli(target, candidate)
+    assert refused.returncode == 1 and "削除" in refused.stderr
+    assert db_b.read_bytes() == before and not target.has_pending_restore()
+    assert (file_identity(db_a), db_a.read_bytes()) == original_a
+
+    _switch_data_directory(target, db_a.parent)
+    result = _run_restore_cli(target, candidate)
+    assert result.returncode == 0, result.stderr
+    restored = json.loads(result.stdout)
+    assert restored["state"] == "restored" and restored["purged_deleted_archives"] == 1
+    assert archive_delete_phase(target.control, sid) == "started"
+    with closing(sqlite3.connect(db_a)) as db:
+        assert db.execute("SELECT id FROM sessions").fetchall() == [(retained,)]
+        assert db.execute("SELECT session_id, state FROM segments").fetchall() == [(retained, "valid")]
+    for suffix in ("mp4", "srt"):
+        assert not (recording / f"deleted.{suffix}").exists()
+        assert (recording / f"retained.{suffix}").read_bytes() == b"retained"
+    assert db_b.read_bytes() == before
+
+
+@pytest.mark.parametrize("change", [
+    "platform", "account", "external_id", "media", "db-file",
+    "unverified-source", "unverified-replaced", "unverified-moved", "unverified-old-record",
+])
 def test_legacy_second_restore_requires_independent_evidence(interrupted_deletion, change):
     target, db_path, earlier, candidate = interrupted_deletion
     _legacy_deletion_ledger(target)
     sid = "3" * 32
     external_id = f"restore-{sid}"
-    if change == "unverified-source":
+    if change.startswith("unverified"):
         # 最初の候補だけに配信があっても、次の候補の除外根拠にしない。
         with closing(sqlite3.connect(db_path)) as db, db:
             db.execute("DELETE FROM broadcasts WHERE external_id=?", (external_id,))
@@ -618,13 +679,28 @@ def test_legacy_second_restore_requires_independent_evidence(interrupted_deletio
         _, settings = target.load()
         replacement = target.directories(settings)[2] / "deleted.srt"
         replacement.write_bytes(b"replacement")
-    elif change == "db-file":
+    elif change in {"db-file", "unverified-replaced"}:
         original = db_path.with_name("original.sqlite3")
         db_path.rename(original)
         backup_database(original, db_path)
-    with pytest.raises(ValueError, match="削除"):
-        execute_stopped_restore(target, candidate)
-    assert archive_delete_phase(target.control, sid) == "started" and not target.has_pending_restore()
+        assert file_identity(original) != file_identity(db_path)
+    elif change == "unverified-moved":
+        data = target.root / "moved"
+        data.mkdir()
+        write_new(data / ".live-recorder-owner.json", json_bytes({"project_root": str(target.root), "path": str(data)}))
+        identity = file_identity(db_path)
+        db_path = db_path.rename(data / db_path.name)
+        assert file_identity(db_path) == identity
+        _switch_data_directory(target, data)
+    elif change == "unverified-old-record":
+        with closing(sqlite3.connect(target.control / "preservation.sqlite3")) as db, db:
+            db.execute("UPDATE deleted_archives SET legacy_source='' WHERE session_id=?", (sid,))
+    before = db_path.read_bytes()
+    refused = _run_restore_cli(target, candidate)
+    assert refused.returncode == 1 and "削除" in refused.stderr
+    assert archive_delete_phase(target.control, sid) == "started"
+    assert not target.has_pending_restore() and not target.maint_request_file.exists()
+    assert db_path.read_bytes() == before
     with closing(sqlite3.connect(db_path)) as db:
         assert db.execute("SELECT id FROM sessions").fetchall() == []
     if change == "media":
