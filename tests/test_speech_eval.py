@@ -214,6 +214,8 @@ def test_label_page_embeds_audio_and_hides_sampling_information(built_kit):
         {"key": "solo", "label": "録画A", "file": "video", "duration_ms": 60_000, "final": False}]
     assert first["recording"] == "solo"
     assert "http://" not in html and "https://" not in html
+    for tag_id in ("bgm", "bg_voice", "overlap", "quiet"):
+        assert f'"{tag_id}"' in html
 
 
 # --- score ----------------------------------------------------------------------

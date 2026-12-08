@@ -55,8 +55,8 @@
   .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   canvas { width: 100%; height: 120px; border: 1px solid var(--line); border-radius: 6px; display: block; margin-top: 8px; cursor: crosshair; }
   #boundaryNote { background: #eff6ff; border-radius: 6px; padding: 8px 10px; margin-top: 8px; font-size: 14px; }
-  #speakers button { min-width: 7.5em; padding: 10px 12px; }
-  #speakers button.on { background: var(--blue); border-color: var(--blue); color: #fff; font-weight: bold; }
+  #speakers button, #windowTags button { min-width: 7.5em; padding: 10px 12px; }
+  #speakers button.on, #windowTags button.on { background: var(--blue); border-color: var(--blue); color: #fff; font-weight: bold; }
   textarea { width: 100%; font: inherit; font-size: 18px; min-height: 5.5em; padding: 8px; border: 2px dashed var(--part); border-radius: 6px; margin-bottom: 8px; }
   textarea.confirmed { border: 2px solid var(--done); background: #f0fdf4; }
   textarea:disabled { border: 1px solid var(--line); background: var(--panel); color: var(--muted); }
@@ -116,6 +116,10 @@
     <div class="row" id="speakers"></div>
   </section>
   <section class="card">
+    <h2>窓の印（複数可・任意）</h2>
+    <div class="row" id="windowTags"></div>
+  </section>
+  <section class="card">
     <h2>② 本文を聞こえたとおりに直して確定する</h2>
     <textarea id="text" aria-label="本文"></textarea>
     <div class="row">
@@ -131,7 +135,7 @@
   </nav>
   <details>
     <summary>書き方とキー操作</summary>
-    <p>色の付いた範囲（窓）の声だけを書き取ります。話者は <kbd>T</kbd> 配信者／<kbd>O</kbd> 他の人／<kbd>M</kbd> 混在／<kbd>N</kbd> 発話なし／<kbd>?</kbd> 判断できない。</p>
+    <p>色の付いた範囲（窓）の声だけを書き取ります。話者は <kbd>T</kbd> 配信者／<kbd>O</kbd> 他の人／<kbd>M</kbd> 混在／<kbd>N</kbd> 発話なし／<kbd>?</kbd> 判断できない。窓の印は <kbd>1</kbd> BGM／<kbd>2</kbd> 背景の声／<kbd>3</kbd> 重なり／<kbd>4</kbd> 小声（複数可）。</p>
     <p>入力欄の中では <kbd>Enter</kbd> で確定、<kbd>Shift</kbd>+<kbd>Enter</kbd> で改行、<kbd>Ctrl</kbd>+<kbd>Space</kbd> で再生、<kbd>Esc</kbd> で欄から抜けます。<kbd>←</kbd><kbd>→</kbd> でも前後の窓へ移れます。</p>
     <p>途中の入力はこのブラウザに自動で残ります。区切りのよいところで「ファイルに保存」を押してください。</p>
   </details>
@@ -141,6 +145,7 @@
 "use strict";
 const DATA = __DATA__;
 const SPEAKERS = [["T", "配信者"], ["O", "他の人"], ["M", "混在"], ["N", "発話なし"], ["?", "判断できない"]];
+const TAGS = [["bgm", "1", "BGM"], ["bg_voice", "2", "背景の声"], ["overlap", "3", "重なり"], ["quiet", "4", "小声"]];
 const STORE = "speech-eval:" + DATA.kit_id;
 const $ = (id) => document.getElementById(id);
 let state = { labels: {}, prefill: true, index: 0, changedAt: 0, savedAt: 0 };
@@ -152,7 +157,7 @@ let context = null, source = null, buffer = null, playStart = 0, playOffset = 0,
 
 // --- 状態 ---------------------------------------------------------------
 const blank = (win) => ({ speaker: "", text: state.prefill ? win.prefill_text : "", text_confirmed: false,
-  unintelligible: false, boundaries: [], pending: null, prefill: state.prefill, touched: false });
+  unintelligible: false, boundaries: [], tags: [], pending: null, prefill: state.prefill, touched: false });
 function label(win) {
   if (!state.labels[win.id]) state.labels[win.id] = blank(win);
   return state.labels[win.id];
@@ -354,6 +359,12 @@ function render() {
     button.classList.toggle("on", on);
     button.setAttribute("aria-pressed", String(on));
   }
+  const activeTags = new Set(l.tags || []);
+  for (const button of $("windowTags").children) {
+    const on = activeTags.has(button.dataset.value);
+    button.classList.toggle("on", on);
+    button.setAttribute("aria-pressed", String(on));
+  }
   $("prefill").value = state.prefill ? "1" : "0";
   renderTodo();
   renderProgress();
@@ -387,6 +398,15 @@ function setSpeaker(value) {
   const l = label(current());
   l.speaker = l.speaker === value ? "" : value;
   $("message").textContent = "";
+  changed(l);
+  render();
+}
+function toggleTag(value) {
+  const l = label(current());
+  const next = new Set(l.tags || []);
+  if (next.has(value)) next.delete(value);
+  else next.add(value);
+  l.tags = TAGS.map(([id]) => id).filter((id) => next.has(id));
   changed(l);
   render();
 }
@@ -426,6 +446,13 @@ SPEAKERS.forEach(([value, name]) => {
   button.append(element("kbd", "", value), ` ${name}`);
   button.onclick = () => { setSpeaker(value); button.blur(); };
   $("speakers").appendChild(button);
+});
+TAGS.forEach(([value, hotkey, name]) => {
+  const button = element("button");
+  button.dataset.value = value;
+  button.append(element("kbd", "", hotkey), ` ${name}`);
+  button.onclick = () => { toggleTag(value); button.blur(); };
+  $("windowTags").appendChild(button);
 });
 for (const recording of DATA.recordings) {
   const box = element("div", "recording");
@@ -520,8 +547,10 @@ document.addEventListener("keydown", (event) => {
   if (["BUTTON", "SUMMARY"].includes(event.target.tagName) && ["Enter", " "].includes(event.key)) return;
   const key = event.key.toUpperCase();
   const speaker = { T: "T", O: "O", M: "M", N: "N", "?": "?", "/": "?" }[key];
+  const tagKey = { "1": "bgm", "2": "bg_voice", "3": "overlap", "4": "quiet" }[event.key];
   if (event.code === "Space") { event.preventDefault(); playWindow(); }
   else if (speaker) setSpeaker(speaker);
+  else if (tagKey) toggleTag(tagKey);
   else if (key === "P") playWide();
   else if (key === "R") restartWindow();
   else if (key === "J" || event.key === "ArrowRight") go(state.index + 1);
@@ -538,7 +567,7 @@ function exported() {
     const l = state.labels[win.id];
     if (!l || !l.touched) continue;
     labels[win.id] = { speaker: l.speaker, text: l.text, text_confirmed: l.text_confirmed,
-      unintelligible: l.unintelligible, boundaries: l.boundaries, prefill: l.prefill };
+      unintelligible: l.unintelligible, boundaries: l.boundaries, tags: l.tags || [], prefill: l.prefill };
   }
   return { version: 1, kit_id: DATA.kit_id, saved_at: new Date().toISOString(), labels };
 }
@@ -558,7 +587,7 @@ $("load").onchange = async () => {
   if (!file) return;
   const loaded = JSON.parse(await file.text());
   for (const [id, value] of Object.entries(loaded.labels || {})) {
-    state.labels[id] = Object.assign({ pending: null, touched: true, boundaries: [] }, value);
+    state.labels[id] = Object.assign({ pending: null, touched: true, boundaries: [], tags: [] }, value);
   }
   $("load").value = "";
   state.changedAt = Date.now();

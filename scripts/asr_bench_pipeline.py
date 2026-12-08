@@ -47,22 +47,23 @@ def _kit_clips(kit: dict) -> list[tuple[str, dict]]:
 
 # --- vad ------------------------------------------------------------------------
 
-def run_vad(out: Path) -> dict:
+def run_vad(out: Path, kit_dir: Path | None = None) -> dict:
     from faster_whisper.vad import VadOptions, get_speech_timestamps
     from speech_eval_kit import load_kit
 
+    kit_root = kit_dir or asr_bench.KIT
     speech = tomllib.loads((ROOT / "config.toml").read_text(encoding="utf-8"))["subtitles"]["speech"]
     options = VadOptions(**speech["vad"], max_speech_duration_s=MAX_CHUNK_SECONDS)
     chunks, seconds = {}, {}
-    for clip_id, clip in _kit_clips(load_kit(asr_bench.KIT)):
-        audio = asr_bench.read_wave(asr_bench.KIT / clip["audio"])
+    for clip_id, clip in _kit_clips(load_kit(kit_root)):
+        audio = asr_bench.read_wave(kit_root / clip["audio"])
         begin = time.perf_counter()
         spans = get_speech_timestamps(audio, options)
         seconds[clip_id] = round(time.perf_counter() - begin, 3)
         chunks[clip_id] = [[span["start"] / 16000, span["end"] / 16000] for span in spans]
     asr_bench.write_json(out / "vad.json", {"chunks": chunks, "seconds": seconds})
     lengths = [end - start for spans in chunks.values() for start, end in spans]
-    return {"clips": len(chunks), "chunks": len(lengths), "longest_seconds": round(max(lengths), 1),
+    return {"clips": len(chunks), "chunks": len(lengths), "longest_seconds": round(max(lengths), 1) if lengths else 0.0,
             "speech_seconds": round(sum(lengths), 1)}
 
 
@@ -142,13 +143,17 @@ def _load_qwen():
     return recognize
 
 
-def realign(out: Path, source_name: str = "qwen3-asr", name: str = REALIGNED, model_key: str = "cohere-2") -> dict:
+def realign(
+    out: Path, source_name: str = "qwen3-asr", name: str = REALIGNED, model_key: str = "cohere-2", *,
+    kit_dir: Path | None = None,
+) -> dict:
     """認識し直さず、別の方式（既定は Qwen）の区間本文へ Cohere の整列で語時刻を付ける。"""
     import torch
     from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
 
+    kit_root = kit_dir or asr_bench.KIT
     os.environ["HF_HUB_OFFLINE"] = "1"
-    kit = json.loads((asr_bench.KIT / "windows.json").read_text(encoding="utf-8"))
+    kit = json.loads((kit_root / "windows.json").read_text(encoding="utf-8"))
     source = json.loads((out / f"{source_name}.words.json").read_text(encoding="utf-8"))
     if asr_bench.product_speech_busy():
         raise SystemExit("製品の音声字幕が実行中です。終わってから実行してください")
@@ -161,7 +166,7 @@ def realign(out: Path, source_name: str = "qwen3-asr", name: str = REALIGNED, mo
     load_seconds = time.perf_counter() - started
     spent, failed, audio_seconds = 0.0, 0, 0.0
     for clip_id, clip in _kit_clips(kit):
-        audio = asr_bench.read_wave(asr_bench.KIT / clip["audio"])
+        audio = asr_bench.read_wave(kit_root / clip["audio"])
         audio_seconds += len(audio) / 16000
         for row in source["clips"][clip_id]:
             row["words"] = []

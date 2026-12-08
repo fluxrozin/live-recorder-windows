@@ -147,26 +147,37 @@ def alignment_summary(rows: list[dict]) -> dict:
 
 # --- prepare --------------------------------------------------------------------
 
-def _current_cues(clip_id: str) -> list[dict]:
+def _current_cues(clip_id: str, baseline_dir: Path | None = None) -> list[dict]:
     from live_recorder_windows.subtitles import parse_srt
 
-    return parse_srt(pipeline.BASELINE_DIR / f"{clip_id}_speech.srt")
+    root = baseline_dir or pipeline.BASELINE_DIR
+    return parse_srt(root / f"{clip_id}_speech.srt")
 
 
-def prepare(out: Path) -> dict:
+def prepare(
+    out: Path,
+    kit_dir: Path | None = None,
+    *,
+    vad_path: Path | None = None,
+    baseline_dir: Path | None = None,
+    align_dir: Path | None = None,
+) -> dict:
     from speech_eval_kit import load_kit
     from speech_eval_split import cue_words
 
-    kit = load_kit(asr_bench.KIT)
-    chunks = _read(pipeline.OUT / "vad.json")["chunks"]
-    fixed = asr_bench.KIT / "align-b"
+    kit_root = kit_dir or asr_bench.KIT
+    kit = load_kit(kit_root)
+    base_dir = baseline_dir or (kit_root / "align-a")
+    fixed = align_dir or (kit_root / "align-b")
+    vad_file = vad_path or (out / "vad.json" if (out / "vad.json").is_file() else pipeline.OUT / "vad.json")
+    chunks = _read(vad_file)["chunks"]
     clips, count = {}, 0
     for clip_id, _clip in pipeline._kit_clips(kit):
         details = {(c["start_ms"], c["end_ms"], c["text"]): c
-                   for c in _read(pipeline.BASELINE_DIR / f"{clip_id}_cues.json")["cues"]}
+                   for c in _read(base_dir / f"{clip_id}_cues.json")["cues"]}
         dump = _read(fixed / f"{clip_id}_align.json")
         words = []
-        for cue in _current_cues(clip_id):
+        for cue in _current_cues(clip_id, base_dir):
             found = cue_words(details[(cue["start_ms"], cue["end_ms"], cue["text"])], dump)
             if "".join(w for w, _a, _z in found).strip() != cue["text"]:
                 raise SystemExit(f"{clip_id}: 本文固定の整列に同じ本文がありません（{cue['start_ms']}ms）")

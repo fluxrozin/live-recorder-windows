@@ -44,6 +44,7 @@ COHERE = ("cohere-2", "cohere-2-nano")
 CTC = ("ctc-chars", "ctc-pieces")
 ALIGNERS = (*COHERE, *CTC)
 REFERENCE = "cohere-2"
+WINDOW_TAGS = ("bgm", "bg_voice", "overlap", "quiet")
 BLANK = 0  # config.json の pad_token_id（語彙では "<unk>" の位置）
 RATE = 16000
 FRAME_SECONDS = 320 / RATE
@@ -256,11 +257,11 @@ def ctc(out: Path) -> dict:
             **{f"viterbi_seconds_{name}": round(spent[name], 1) for name in CTC}}
 
 
-def cohere(out: Path, name: str) -> dict:
+def cohere(out: Path, name: str, kit_dir: Path | None = None) -> dict:
     os.environ["HF_HOME"] = str(asr_bench.BENCH / "models" / "hf-home")
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
-    pipeline.realign(out, e1.SOURCE, name, model_key=name)
+    pipeline.realign(out, e1.SOURCE, name, model_key=name, kit_dir=kit_dir)
     path = out / f"{name}.words.json"
     payload = _read(path)
     payload["meta"] |= {"device": "GPU", "peak_ram_mib": peak_ram_mib(),
@@ -269,21 +270,30 @@ def cohere(out: Path, name: str) -> dict:
     return payload["meta"]
 
 
+def _active_aligners(out: Path, aligners: tuple[str, ...] | None = None) -> tuple[str, ...]:
+    if aligners is not None:
+        return aligners
+    present = tuple(name for name in ALIGNERS if (out / f"{name}.words.json").is_file())
+    return present or COHERE
+
+
 # --- build ----------------------------------------------------------------------
 
-def build(out: Path) -> dict:
+def build(out: Path, kit_dir: Path | None = None, *, aligners: tuple[str, ...] | None = None) -> dict:
     from speech_eval_kit import load_kit
 
     from live_recorder_windows.subtitles import parse_srt, render_speech_srt
 
-    kit = load_kit(asr_bench.KIT)
+    kit_root = kit_dir or asr_bench.KIT
+    baseline_dir = kit_root / "align-a"
+    kit = load_kit(kit_root)
     report: dict = {}
-    for name in ALIGNERS:
+    for name in _active_aligners(out, aligners):
         payload = _read(out / f"{name}.words.json")
         totals: collections.Counter = collections.Counter()
         identical = 0
         for clip_id, clip in pipeline._kit_clips(kit):
-            current = e1._current_cues(clip_id)
+            current = e1._current_cues(clip_id, baseline_dir)
             cues, counts = e1.retime(current, payload["clips"][clip_id])
             totals.update(counts)
             target = out / name
@@ -316,18 +326,99 @@ def common_labels(windows: list[dict], labels: dict, methods: list) -> dict:
     return result
 
 
-def score(out: Path) -> dict:
+def evaluate_next_plan(pairs: dict, disqualified: dict[str, list[str]] | None = None) -> dict:
+    """2026-12-08 事前固定計画（#speech-next-eval-plan）の採用条件・2.0/nano 選定を機械判定する。"""
+    bad = disqualified or {}
+    checks: dict[str, dict] = {}
+    for name in COHERE:
+        pair = pairs.get(f"A->{name}")
+        boundary = (pair or {}).get("boundary_common") or {}
+        if name in bad or not boundary:
+            checks[name] = {
+                "eligible": False, "disqualified": name in bad, "passes": False,
+                "median_improved": False, "ge_1000ms_not_worse": False, "p95_not_worse": False,
+            }
+            continue
+        median_improved = (
+            boundary.get("start_median_ms", {}).get("verdict") == "改善"
+            and boundary.get("end_median_ms", {}).get("verdict") == "改善"
+        )
+        ge_keys = [k for k in ("edges_ge_1000ms_count", "start_ge_1000ms_count", "end_ge_1000ms_count") if k in boundary]
+        ge_not_worse = bool(ge_keys) and all(boundary[k].get("verdict") != "悪化" for k in ge_keys)
+        p95_not_worse = (
+            boundary.get("start_p95_ms", {}).get("verdict") != "悪化"
+            and boundary.get("end_p95_ms", {}).get("verdict") != "悪化"
+        )
+        checks[name] = {
+            "eligible": True, "disqualified": False,
+            "median_improved": median_improved,
+            "ge_1000ms_not_worse": ge_not_worse,
+            "p95_not_worse": p95_not_worse,
+            "passes": median_improved and ge_not_worse and p95_not_worse,
+        }
+    pass_20 = checks["cohere-2"]["passes"]
+    pass_nano = checks["cohere-2-nano"]["passes"]
+    nano_regressed_metrics: list[str] = []
+    if pass_20 and pass_nano:
+        head_to_head = (pairs.get("cohere-2->cohere-2-nano") or {}).get("boundary_common") or {}
+        for key in (
+            "start_median_ms", "end_median_ms", "start_p95_ms", "end_p95_ms",
+            "edges_ge_1000ms_count", "start_ge_1000ms_count", "end_ge_1000ms_count",
+        ):
+            if head_to_head.get(key, {}).get("verdict") == "悪化":
+                nano_regressed_metrics.append(key)
+        selected = "cohere-2" if nano_regressed_metrics else "cohere-2-nano"
+    elif pass_nano:
+        selected = "cohere-2-nano"
+    elif pass_20:
+        selected = "cohere-2"
+    else:
+        selected = None
+    return {
+        "adopt_e1": selected is not None,
+        "selected_candidate": selected,
+        "checks": checks,
+        "nano_regressed_vs_2_0": nano_regressed_metrics,
+    }
+
+
+def describe_by_tags(windows: list[dict], labels: dict, methods: list, names: list[str]) -> dict:
+    """窓タグ（BGM・背景の声・重なり・小声）ごとの境界誤差の記述集計（判定には使わない）。"""
+    from speech_eval_score import compare_boundaries
+
+    extra = sorted({
+        tag for w in windows for tag in (labels.get(w["id"], {}).get("tags") or []) if tag not in WINDOW_TAGS
+    })
+    summary: dict[str, dict] = {}
+    for tag in (*WINDOW_TAGS, *extra):
+        subset = [w for w in windows if tag in (labels.get(w["id"], {}).get("tags") or [])]
+        boundary = compare_boundaries(subset, labels, methods, names, replicates=1, seed=1) if subset else {}
+        summary[tag] = {"windows": len(subset), "boundary": boundary}
+    return summary
+
+
+def score(
+    out: Path,
+    kit_dir: Path | None = None,
+    *,
+    aligners: tuple[str, ...] | None = None,
+    splits: tuple[str, ...] = ("dev", "final"),
+    replicates: int = 2000,
+) -> dict:
     from speech_eval_kit import load_kit
     from speech_eval_score import automatic_metrics, compare_boundaries, load_labels, load_method, run_score
 
-    labels_path = asr_bench.KIT / "labels.json"
-    kit, labels = load_kit(asr_bench.KIT), load_labels(labels_path)
+    kit_root = kit_dir or asr_bench.KIT
+    baseline_dir = kit_root / "align-a"
+    labels_path = kit_root / "labels.json"
+    kit, labels = load_kit(kit_root), load_labels(labels_path)
     reader = asr_bench.kana_reader()
-    folders = {"A": pipeline.BASELINE_DIR}
+    active = _active_aligners(out, aligners)
+    folders = {"A": baseline_dir}
     disqualified: dict[str, list[str]] = {}
     eligible_aligners: list[str] = []
-    for name in ALIGNERS:
-        mismatched = e1.verify_identical_cue_texts(kit, pipeline.BASELINE_DIR, out / name)
+    for name in active:
+        mismatched = e1.verify_identical_cue_texts(kit, baseline_dir, out / name)
         if mismatched:
             disqualified[name] = mismatched
         else:
@@ -340,32 +431,37 @@ def score(out: Path) -> dict:
         if base in loaded and name != base
     ]
     report: dict = {
-        "runs": {name: _read(out / f"{name}.words.json")["meta"] for name in ALIGNERS},
+        "runs": {
+            name: _read(out / f"{name}.words.json")["meta"]
+            for name in active if (out / f"{name}.words.json").is_file()
+        },
         "disqualified": disqualified,
     }
-    for split in ("dev", "final"):
-        recordings = [n for n, r in kit["recordings"].items() if r["split"] == split]
+    for split in splits:
+        recordings = [n for n, r in kit["recordings"].items() if split == "all" or r["split"] == split]
         windows = [w for w in kit["windows"]
-                   if w["split"] == split and labels.get(w["id"], {}).get("speaker")
+                   if (split == "all" or w["split"] == split) and labels.get(w["id"], {}).get("speaker")
                    and all(m.covers(w["recording"], w["start_ms"], w["end_ms"]) for m in methods)]
         shared = common_labels(windows, labels, methods)
         entry: dict = {
             "boundary": compare_boundaries(windows, labels, methods, list(loaded), replicates=1, seed=1),
             "common_utterances": sum(
                 len(v["boundaries"]) for w, v in ((w, shared[w["id"]]) for w in windows) if v.get("speaker") != "N"),
+            "by_tag": describe_by_tags(windows, labels, methods, list(loaded)),
             "automatic": {}, "pairs": {},
         }
         for name, method in loaded.items():
             values = automatic_metrics(kit, method, recordings, methods)
             entry["automatic"][name] = {k: values[k] for k in ("cues", "short_cues_lt_1_5s", "overlapping_cues")}
         for a, b in pairs:
-            scored = run_score(asr_bench.KIT, labels_path, folders[a], folders[b], split=split)
+            scored = run_score(kit_root, labels_path, folders[a], folders[b], split=split, replicates=replicates)
             reading = pipeline.reading_scores(kit, labels, [loaded[a], loaded[b]], ["A", "B"], split, reader)
             boundary = compare_boundaries(
-                windows, shared, [loaded[a], loaded[b]], ["A", "B"], replicates=2000, seed=1)
+                windows, shared, [loaded[a], loaded[b]], ["A", "B"], replicates=replicates, seed=1)
             entry["pairs"][f"{a}->{b}"] = {
                 "boundary_common": boundary, "boundary_pairwise": scored["boundary"],
                 "cer": scored["text"]["cer"], "reading_cer": reading["reading_cer"]}
+        entry["next_plan_decision"] = evaluate_next_plan(entry["pairs"], disqualified)
         report[split] = entry
     asr_bench.write_json(out / "score.json", report)
     return report
@@ -373,18 +469,32 @@ def score(out: Path) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("command", choices=("prepare", "export", "cohere", "ctc", "build", "score"))
+    parser.add_argument("command", choices=("vad", "prepare", "export", "cohere", "ctc", "build", "score"))
     parser.add_argument("model", nargs="?", choices=COHERE)
-    parser.add_argument("--out", type=Path, default=OUT)
+    parser.add_argument("--kit", type=Path, default=asr_bench.KIT, help="評価キットのフォルダ（新規録画時は別フォルダを指定）")
+    parser.add_argument("--out", type=Path, help="整列出力先（既定は <kit>/aligners）")
+    parser.add_argument("--aligners", help="対象の整列器をカンマ区切りで指定（省略時は出力済みのものを自動検出）")
+    parser.add_argument("--split", choices=("dev", "final", "all"), help="score の対象 split（省略時は dev と final）")
     args = parser.parse_args(argv)
     if (args.command == "cohere") != (args.model is not None):
         parser.error("モデル名は cohere だけで指定します")
+    out = args.out or (args.kit / "aligners")
+    aligners = tuple(item.strip() for item in args.aligners.split(",") if item.strip()) if args.aligners else None
     if args.command == "export":
         report = export()
+    elif args.command == "vad":
+        report = pipeline.run_vad(out, kit_dir=args.kit)
+    elif args.command == "prepare":
+        report = e1.prepare(out, kit_dir=args.kit)
     elif args.command == "cohere":
-        report = cohere(args.out, args.model)
+        report = cohere(out, args.model, kit_dir=args.kit)
+    elif args.command == "ctc":
+        report = ctc(out)
+    elif args.command == "build":
+        report = build(out, kit_dir=args.kit, aligners=aligners)
     else:
-        report = {"prepare": e1.prepare, "ctc": ctc, "build": build, "score": score}[args.command](args.out)
+        splits = (args.split,) if args.split else ("dev", "final")
+        report = score(out, kit_dir=args.kit, aligners=aligners, splits=splits)
     print(json.dumps(report, ensure_ascii=False))
     return 0
 
