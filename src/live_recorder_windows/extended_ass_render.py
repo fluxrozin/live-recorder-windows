@@ -355,6 +355,8 @@ def render_extended_ass(
         f"PlayResY: {height}",
         "WrapStyle: 0",
         "ScaledBorderAndShadow: yes",
+        # 色を動画の色空間で変換しない（プレイヤーごとの色ずれを避ける）
+        "YCbCr Matrix: None",
         "",
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "

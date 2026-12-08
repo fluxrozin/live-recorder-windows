@@ -492,6 +492,7 @@ def test_render_ass_uses_wrap_style_zero_and_reserves_multiline_comment_lanes():
     assert omitted == 0
     text = raw.decode("utf-8-sig")
     assert "WrapStyle: 0" in text
+    assert "YCbCr Matrix: None" in text
     comment_lines = [line for line in text.splitlines() if line.startswith("Dialogue: 0,")]
     assert len(comment_lines) == 2
     mv1, mv2 = int(comment_lines[0].split(",")[7]), int(comment_lines[1].split(",")[7])
@@ -741,6 +742,7 @@ def test_speech_worker_recognizes_each_spoken_region(tmp_path, monkeypatch):
         handle.setframerate(16000)
         handle.writeframes(b"\x01\x00" * 16000 * 80)
     calls = []
+    order = []
 
     class _Seg:
         def __init__(self, text, start, end, words=None):
@@ -753,6 +755,7 @@ def test_speech_worker_recognizes_each_spoken_region(tmp_path, monkeypatch):
 
         def transcribe(self, _audio, **options):
             calls.append(options)
+            order.append("transcribe")
             word = SimpleNamespace
             if options.get("word_timestamps"):
                 return iter([_Seg("了解", 68.8, 73.0, [word(word="了解", start=68.9, end=69.6)])]), None
@@ -770,7 +773,10 @@ def test_speech_worker_recognizes_each_spoken_region(tmp_path, monkeypatch):
         monkeypatch.delenv(key, raising=False)
     params = json.dumps({"vad_filter": True, "vad_parameters": {"threshold": 0.5}})
     monkeypatch.setattr(sys, "argv", ["speech_worker", str(wav), str(tmp_path), "ja", "cpu", "int8", params])
+    monkeypatch.setattr(worker, "_seed_sampling", lambda: order.append("seed"))
     assert worker.main() == 0
+    # 本文と語時刻の2回の認識は、どちらも同じ種へ戻してから始める（ASR-2）
+    assert order == ["seed", "transcribe", "seed", "transcribe"]
     payload = json.loads(stdout.getvalue().decode("utf-8"))
     assert payload["recognition"] == "clips" and payload["clip_count"] == 1 and payload["clip_dropped"] == 0
     assert all(call["clip_timestamps"] == [68.82, 71.6] and call["vad_filter"] is False for call in calls)

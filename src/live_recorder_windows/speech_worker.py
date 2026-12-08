@@ -46,6 +46,19 @@ def _normalize_temperature(raw) -> float | tuple[float, ...]:
     return float(raw)
 
 
+SAMPLING_SEED = 1
+
+
+def _seed_sampling() -> None:
+    """CTranslate2 のサンプリング乱数を固定の種へ戻す（各 transcribe の直前に呼ぶ）。"""
+    try:
+        import ctranslate2
+
+        ctranslate2.set_random_seed(SAMPLING_SEED)
+    except Exception:
+        pass
+
+
 def _transcribe_options(
     language: str, params: dict, *, word_timestamps: bool = False, clips: list[tuple[float, float]] | None = None,
 ) -> dict:
@@ -165,12 +178,7 @@ def main() -> int:
         # 本文はあるが、属する区間へ収めると空になった（区間の後の無音にだけ出た）セグメント。診断用。
         clip_dropped = 0
         # 温度フォールバック時のサンプリングを再現可能にするため乱数シードを固定する。
-        try:
-            import ctranslate2
-
-            ctranslate2.set_random_seed(1)
-        except Exception:
-            pass
+        _seed_sampling()
         # 声のある区間が無ければ認識しない（全体を渡すと無音から幻覚が出やすい）。
         segments_iter = model.transcribe(audio, **_transcribe_options(language, params, clips=clips))[0] if clips != [] else ()
         for seg in segments_iter:
@@ -201,6 +209,8 @@ def main() -> int:
         word_timestamps = "ok"
         if kept:
             try:
+                # 語時刻の認識も本文の認識と同じ乱数列から始め、温度切替時の本文の食い違いを減らす
+                _seed_sampling()
                 timed_iter, _timed_info = model.transcribe(
                     audio, **_transcribe_options(language, params, word_timestamps=True, clips=clips),
                 )

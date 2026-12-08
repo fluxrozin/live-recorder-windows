@@ -918,6 +918,7 @@ def test_attribution_summary_includes_amb_and_other_ids_and_viewer_parses_it():
     parsed = parse_extended_ass(raw)
     summary = parsed["header"]["attribution_summary"]
     assert "amb=1" in summary and "other_ids=S01" in summary
+    assert "\nYCbCr Matrix: None\n" in raw.replace("\r\n", "\n")
     assert "; legend_summary:" in raw and "other_ids=" in raw.split("; legend_summary:", 1)[1]
 
     solo = render_extended_ass(
