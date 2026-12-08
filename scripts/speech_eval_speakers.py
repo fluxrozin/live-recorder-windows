@@ -297,6 +297,8 @@ VARIANTS = {v.name: v for v in (
     Variant("anchor-complete", centroids=anchor_guided_complete),
     Variant("anchor-avg+smooth", centroids=anchor_guided_average, postprocess=audio.smooth_short_unknowns_temporally),
     Variant("anchor-avg+asnorm", centroids=anchor_guided_average, as_norm=True),
+    # 現行の重心のまま AS-Norm だけを使う（アンカー誘導の影響と切り分ける）
+    Variant("asnorm", as_norm=True),
     Variant("anchor-avg+asnorm+smooth", centroids=anchor_guided_average, as_norm=True,
             postprocess=audio.smooth_short_unknowns_temporally),
 )}
