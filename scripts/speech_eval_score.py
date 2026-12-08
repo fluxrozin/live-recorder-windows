@@ -229,6 +229,7 @@ def alignment_values(window: dict, method: Method) -> dict[str, tuple[float, flo
 LOWER_IS_BETTER = {
     "cer", "insertion_rate", "deletion_rate", "hallucinated_window_rate", "missed_window_rate",
     "speaker_misattribution", "target_misattribution", "start_median_ms", "start_p95_ms", "end_median_ms", "end_p95_ms",
+    "reading_cer", "reading_insertion_rate", "reading_deletion_rate",
 }
 HIGHER_IS_BETTER = {"speaker_recall", "target_recall", "word_aligned_share"}
 MIN_WINDOWS = 5
