@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import socket
@@ -32,6 +33,7 @@ from live_recorder_windows.maintenance import (
     inspect_restore_candidate,
     list_deleted_archive_ids,
     record_deleted_archive,
+    stage_backup_restore,
 )
 from live_recorder_windows.media import MediaTools
 from live_recorder_windows.recorder import Recorder
@@ -420,19 +422,23 @@ def test_deleted_archive_ids_include_legacy_completed_rows(tmp_path):
     assert list_deleted_archive_ids(tmp_path) == {"old-session"}
 
 
-@pytest.mark.parametrize("recovery", [
-    "startup", "restore", "legacy", "wrong-db", "wrong-broadcast",
-    "legacy-wrong-account", "legacy-wrong-volume", "legacy-media",
-])
-def test_committed_archive_deletion_survives_interruption(tmp_path, recovery, monkeypatch):
+@pytest.fixture
+def interrupted_deletion(tmp_path, browser_port):
     root = tmp_path.resolve() / "inst"
-    prepare_dedicated(Path.cwd(), root, 18092)
+    prepare_dedicated(Path.cwd(), root, browser_port)
     target = Target.resolve(root)
     _, settings = target.load()
     data, state, recording = target.directories(settings)
     data.mkdir()
     state.mkdir()
     db_path = data / "live-recorder.sqlite3"
+    for folder in (data, state):
+        write_new(folder / ".live-recorder-owner.json", json_bytes({"project_root": str(root), "path": str(folder)}))
+    backups = Path(settings["paths"]["backup_dir"])
+    backups.mkdir()
+    earlier = backups / "live-recorder-20261201T000000Z.sqlite3"
+    open_database(db_path, 5000).dispose()
+    backup_database(db_path, earlier)
     for name in ("deleted", "retained"):
         video = recording / f"{name}.mp4"
         subtitle = recording / f"{name}.srt"
@@ -441,7 +447,7 @@ def test_committed_archive_deletion_survives_interruption(tmp_path, recovery, mo
         _archive_for_restore(db_path, video, subtitle, sid=("3" if name == "deleted" else "4") * 32)
     sid = "3" * 32
     retained = "4" * 32
-    candidate = tmp_path / "before-delete.sqlite3"
+    candidate = backups / "live-recorder-20261202T000000Z.sqlite3"
     backup_database(db_path, candidate)
     with closing(sqlite3.connect(db_path)) as db, db:
         db.execute("UPDATE segments SET state='held' WHERE session_id=?", (retained,))
@@ -467,12 +473,27 @@ maintenance.delete_archive(open_database(Path(sys.argv[1]), 5000), Path(sys.argv
         assert db.execute("SELECT id FROM sessions").fetchall() == [(retained,)]
     assert not (recording / "deleted.mp4").exists()
     assert not (recording / "deleted.srt").exists()
+    return target, db_path, earlier, candidate
 
+
+def _legacy_deletion_ledger(target):
+    with closing(sqlite3.connect(target.control / "preservation.sqlite3")) as db, db:
+        db.execute("ALTER TABLE deleted_archives DROP COLUMN db_identity")
+        if "legacy_source" in {row[1] for row in db.execute("PRAGMA table_info(deleted_archives)")}:
+            db.execute("ALTER TABLE deleted_archives DROP COLUMN legacy_source")
+
+
+@pytest.mark.parametrize("recovery", [
+    "startup", "restore", "legacy", "wrong-db", "wrong-broadcast",
+    "legacy-wrong-account", "legacy-wrong-volume", "legacy-media",
+])
+def test_committed_archive_deletion_survives_interruption(interrupted_deletion, recovery, monkeypatch):
+    target, db_path, _, candidate = interrupted_deletion
+    _, settings = target.load()
+    data, state, recording = target.directories(settings)
+    sid, retained = "3" * 32, "4" * 32
     if recovery.startswith("legacy"):
-        # Recreate the pre-fix ledger, which had no DB generation information.
-        with closing(sqlite3.connect(target.control / "preservation.sqlite3")) as db, db:
-            if "db_identity" in {row[1] for row in db.execute("PRAGMA table_info(deleted_archives)")}:
-                db.execute("ALTER TABLE deleted_archives DROP COLUMN db_identity")
+        _legacy_deletion_ledger(target)
     if recovery == "legacy-wrong-account":
         with closing(sqlite3.connect(candidate)) as db, db:
             db.execute("UPDATE broadcasts SET account='other' WHERE external_id=?", (f"restore-{sid}",))
@@ -507,11 +528,107 @@ maintenance.delete_archive(open_database(Path(sys.argv[1]), 5000), Path(sys.argv
             engine.dispose()
     result = execute_stopped_restore(target, candidate)
     assert result["state"] == "restored" and result["purged_deleted_archives"] == 1
-    assert archive_delete_phase(target.control, sid) == ("started" if recovery == "legacy" else "completed")
+    assert archive_delete_phase(target.control, sid) == ("started" if recovery.startswith("legacy") else "completed")
     with closing(sqlite3.connect(db_path)) as db:
         assert db.execute("SELECT id FROM sessions").fetchall() == [(retained,)]
         assert db.execute("SELECT session_id, state FROM segments").fetchall() == [(retained, "valid")]
     assert (recording / "retained.mp4").read_bytes() == b"retained"
+
+
+@pytest.mark.serial
+def test_legacy_deletion_survives_older_restore_and_restart(interrupted_deletion):
+    target, db_path, earlier, candidate = interrupted_deletion
+    _, settings = target.load()
+    _, state, recording = target.directories(settings)
+    _legacy_deletion_ledger(target)
+    sid, retained = "3" * 32, "4" * 32
+    engine = open_database(db_path, 5000)
+    try:
+        with engine.connect() as conn:
+            bid = conn.scalar(sessions.select().with_only_columns(sessions.c.broadcast_id).where(sessions.c.id == retained))
+        suppress_broadcast_auto(engine, bid)
+        assert reserve_attempt(engine, owner_key=f"auto:{bid}:recording", job_kind="recording", max_attempts=1)[0]
+    finally:
+        engine.dispose()
+    command = [sys.executable, "-m", "live_recorder_windows.cli", "--project-root", str(target.root)]
+
+    def cli_restore(path):
+        stage_backup_restore(target, settings, instance_id="dedicated", name=path.name,
+                             config_revision=hashlib.sha256(target.config.read_bytes()).hexdigest())
+        child = subprocess.run([*command, "recovery", "restore", "--confirm"], capture_output=True, timeout=30)
+        assert child.returncode == 0, child.stderr.decode("utf-8", errors="replace")
+        return json.loads(child.stdout)
+
+    assert cli_restore(earlier)["purged_deleted_archives"] == 0
+    with closing(sqlite3.connect(db_path)) as db:
+        assert db.execute("SELECT id FROM sessions").fetchall() == []
+        assert db.execute("SELECT external_id FROM broadcasts").fetchall() == [(f"restore-{retained}",)]
+    log_path = state / "test-startup.log"
+    with log_path.open("wb") as log:
+        backend = subprocess.Popen([*command, "start"], stdout=log, stderr=log)
+    try:
+        for _ in range(40):
+            health = subprocess.run([*command, "status", "--json"], capture_output=True, timeout=10)
+            if json.loads(health.stdout)["state"] == "running":
+                break
+            assert backend.poll() is None, log_path.read_text(encoding="utf-8", errors="replace")
+            time.sleep(0.1)
+        else:
+            pytest.fail("専用バックエンドが起動しませんでした")
+        assert archive_delete_phase(target.control, sid) == "started"
+        subprocess.run([*command, "stop"], check=True, capture_output=True, timeout=45)
+        assert backend.wait(15) == 0
+    finally:
+        if backend.poll() is None:
+            backend.kill()
+            backend.wait(10)
+    result = cli_restore(candidate)
+    assert result["state"] == "restored" and result["purged_deleted_archives"] == 1
+    assert archive_delete_phase(target.control, sid) == "started"
+    with closing(sqlite3.connect(db_path)) as db:
+        assert db.execute("SELECT id FROM sessions").fetchall() == [(retained,)]
+        assert db.execute("SELECT session_id, state FROM segments").fetchall() == [(retained, "valid")]
+        bid, reason = db.execute("SELECT id, auto_suppressed_reason FROM broadcasts WHERE external_id=?",
+                                 (f"restore-{retained}",)).fetchone()
+        assert reason == "manual_stop"
+        assert db.execute("SELECT owner_key, initial_used FROM retry_budgets").fetchall() == [(f"auto:{bid}:recording", 1)]
+    for suffix in ("mp4", "srt"):
+        assert (recording / f"retained.{suffix}").read_bytes() == b"retained"
+        assert not (recording / f"deleted.{suffix}").exists()
+
+
+@pytest.mark.parametrize("change", ["platform", "account", "external_id", "media", "db-file", "unverified-source"])
+def test_legacy_second_restore_requires_independent_evidence(interrupted_deletion, change):
+    target, db_path, earlier, candidate = interrupted_deletion
+    _legacy_deletion_ledger(target)
+    sid = "3" * 32
+    external_id = f"restore-{sid}"
+    if change == "unverified-source":
+        # 最初の候補だけに配信があっても、次の候補の除外根拠にしない。
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute("DELETE FROM broadcasts WHERE external_id=?", (external_id,))
+        with closing(sqlite3.connect(earlier)) as db, db:
+            db.execute("INSERT INTO broadcasts(platform,account,external_id,title) VALUES ('fixture','fixture',?,'')",
+                       (external_id,))
+    assert execute_stopped_restore(target, earlier)["state"] == "restored"
+    if change in {"platform", "account", "external_id"}:
+        with closing(sqlite3.connect(candidate)) as db, db:
+            db.execute(f"UPDATE broadcasts SET {change}='other' WHERE external_id=?", (external_id,))
+    elif change == "media":
+        _, settings = target.load()
+        replacement = target.directories(settings)[2] / "deleted.srt"
+        replacement.write_bytes(b"replacement")
+    elif change == "db-file":
+        original = db_path.with_name("original.sqlite3")
+        db_path.rename(original)
+        backup_database(original, db_path)
+    with pytest.raises(ValueError, match="削除"):
+        execute_stopped_restore(target, candidate)
+    assert archive_delete_phase(target.control, sid) == "started" and not target.has_pending_restore()
+    with closing(sqlite3.connect(db_path)) as db:
+        assert db.execute("SELECT id FROM sessions").fetchall() == []
+    if change == "media":
+        assert replacement.read_bytes() == b"replacement"
 
 
 @pytest.mark.serial

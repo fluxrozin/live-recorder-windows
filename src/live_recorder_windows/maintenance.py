@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import re
@@ -14,6 +15,7 @@ import time
 import tomllib
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
 
@@ -80,6 +82,8 @@ def _ensure_deleted_archive_table(db) -> None:
         db.execute("ALTER TABLE deleted_archives ADD COLUMN phase TEXT NOT NULL DEFAULT 'completed'")
     if "db_identity" not in columns:
         db.execute("ALTER TABLE deleted_archives ADD COLUMN db_identity TEXT")
+    if "legacy_source" not in columns:
+        db.execute("ALTER TABLE deleted_archives ADD COLUMN legacy_source TEXT")
 
 
 def record_deleted_archive(
@@ -95,7 +99,7 @@ def record_deleted_archive(
             "INSERT INTO deleted_archives(session_id, platform, account, external_id, deleted_at, reason, phase, db_identity) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(session_id) DO UPDATE SET external_id=excluded.external_id, phase=excluded.phase, "
-            "deleted_at=excluded.deleted_at, reason=excluded.reason, db_identity=excluded.db_identity",
+            "deleted_at=excluded.deleted_at, reason=excluded.reason, db_identity=excluded.db_identity, legacy_source=NULL",
             (session_id, platform, account, external_id, datetime.now(UTC).isoformat(), reason, phase,
              f"{db_identity[0]}:{db_identity[1]}" if db_identity else None),
         )
@@ -889,14 +893,19 @@ def _preserve_capture_guards(connection, live_broadcasts, live_budgets) -> tuple
     return preserved_suppressions, preserved_budgets
 
 
+def _session_rows_absent(db: sqlite3.Connection, sid: str) -> bool:
+    return db.execute(
+        "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE id=?1) "
+        "AND NOT EXISTS (SELECT 1 FROM segments WHERE session_id=?1) "
+        "AND NOT EXISTS (SELECT 1 FROM comments WHERE session_id=?1) "
+        "AND NOT EXISTS (SELECT 1 FROM collection_gaps WHERE session_id=?1)", (sid,),
+    ).fetchone() is not None
+
+
 def _session_removed_from_broadcast(db: sqlite3.Connection, sid: str, platform: str, account: str, external_id: str) -> bool:
     return db.execute(
-        "SELECT 1 FROM broadcasts WHERE platform=?1 AND account=?2 AND external_id=?3 "
-        "AND NOT EXISTS (SELECT 1 FROM sessions WHERE id=?4) "
-        "AND NOT EXISTS (SELECT 1 FROM segments WHERE session_id=?4) "
-        "AND NOT EXISTS (SELECT 1 FROM comments WHERE session_id=?4) "
-        "AND NOT EXISTS (SELECT 1 FROM collection_gaps WHERE session_id=?4)", (platform, account, external_id, sid),
-    ).fetchone() is not None
+        "SELECT 1 FROM broadcasts WHERE platform=? AND account=? AND external_id=?", (platform, account, external_id),
+    ).fetchone() is not None and _session_rows_absent(db, sid)
 
 
 def reconcile_committed_deletions(control: Path, db_path: Path) -> None:
@@ -947,7 +956,23 @@ def _recorded_files_absent(candidate_rows: list[sqlite3.Row]) -> bool:
     return True
 
 
-def _check_interrupted_deletions(control: Path, live_db: sqlite3.Connection, candidate: Path) -> set[str]:
+def _verify_legacy_deletion_source(
+    ledger: sqlite3.Connection, live_db: sqlite3.Connection, db_id: tuple[int, int], claim: sqlite3.Row,
+) -> bool:
+    sid = claim["session_id"]
+    broadcast = (claim["platform"], claim["account"], claim["external_id"])
+    # 当該DB実体・削除試行・配信に結び付ける。候補の配信行から照合結果を作り直さない。
+    evidence = json.dumps([db_id, sid, *broadcast, claim["deleted_at"]])
+    observed = claim["legacy_source"]
+    if observed is None:
+        observed = evidence if _session_removed_from_broadcast(live_db, sid, *broadcast) else ""
+        ledger.execute("UPDATE deleted_archives SET legacy_source=? WHERE session_id=?", (observed, sid))
+    return observed == evidence
+
+
+def _check_interrupted_deletions(
+    control: Path, live_db: sqlite3.Connection, db_id: tuple[int, int], candidate: Path,
+) -> set[str]:
     pending = list_deleted_archive_ids(control, phase="started")
     if not pending:
         return set()
@@ -960,24 +985,23 @@ def _check_interrupted_deletions(control: Path, live_db: sqlite3.Connection, can
     )
     excluded = set()
     with (closing(sqlite3.connect(f"{candidate.as_uri()}?mode=ro", uri=True)) as saved,
-          closing(sqlite3.connect(f"{_preservation_path(control).as_uri()}?mode=ro", uri=True)) as ledger):
+          closing(sqlite3.connect(_preservation_path(control))) as ledger, ledger):
         saved.row_factory = ledger.row_factory = sqlite3.Row
+        _ensure_deleted_archive_table(ledger)
         for sid in pending:
             current = [tuple(row) for row in live_db.execute(query, (sid,))]
             candidate_rows = saved.execute(query, (sid,)).fetchall()
+            if not current:
+                claim = ledger.execute("SELECT * FROM deleted_archives WHERE session_id=?", (sid,)).fetchone()
+                if claim["db_identity"] is None:
+                    broadcast = (claim["platform"], claim["account"], claim["external_id"])
+                    source_matches = _verify_legacy_deletion_source(ledger, live_db, db_id, claim)
+                    if (candidate_rows and source_matches and tuple(candidate_rows[0][:3]) == broadcast
+                            and _session_rows_absent(live_db, sid) and _recorded_files_absent(candidate_rows)):
+                        excluded.add(sid)
+                        continue
             if current == [tuple(row) for row in candidate_rows]:
                 continue
-            if not current and candidate_rows:
-                # 旧台帳は削除元DBの世代を持たない。媒体不在と配信記録が一致すれば
-                # 候補の行だけを除外できるが、削除完了は推定しない。
-                claim = ledger.execute("SELECT * FROM deleted_archives WHERE session_id=?", (sid,)).fetchone()
-                broadcast = tuple(candidate_rows[0][:3])
-                if (("db_identity" not in claim.keys() or claim["db_identity"] is None)
-                        and broadcast == (claim["platform"], claim["account"], claim["external_id"])
-                        and _session_removed_from_broadcast(live_db, sid, *broadcast)
-                        and _recorded_files_absent(candidate_rows)):
-                    excluded.add(sid)
-                    continue
             raise ValueError("削除が中断したアーカイブの管理情報が復元候補と異なります。削除を再試行してください")
     return excluded
 
@@ -1050,7 +1074,7 @@ def _execute_stopped_restore_locked(
             reconcile_committed_deletions(target.control, db_path)
             with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as live_db:
                 live_db.row_factory = sqlite3.Row
-                excluded = _check_interrupted_deletions(target.control, live_db, cand)
+                excluded = _check_interrupted_deletions(target.control, live_db, db_id, cand)
                 live_broadcasts = {
                     row["id"]: row for row in live_db.execute(
                         "SELECT id, platform, account, external_id, title, room_id, auto_suppressed_at, auto_suppressed_reason "
@@ -1237,7 +1261,6 @@ def rollback_pending_restore(target: Target) -> dict:
 BACKUP_KEEP = 7
 BACKUP_INTERVAL = timedelta(hours=24)
 BACKUP_NAME = re.compile(r"^live-recorder-(\d{8}T\d{6}Z)\.sqlite3$")
-_summary_cache: dict[tuple, dict] = {}
 
 
 def backup_directory(target: Target, settings: dict) -> Path:
@@ -1260,26 +1283,30 @@ class _BackupSidecarError(ValueError):
     """The selected file is not a standalone snapshot."""
 
 
-def _backup_selection(path: Path, identity: tuple[int, int], revision: str) -> str:
+def _require_standalone_backup(path: Path) -> None:
     for suffix in ("-wal", "-shm", "-journal"):
         try:
             Path(str(path) + suffix).lstat()
         except FileNotFoundError:
             continue
         raise _BackupSidecarError("WALまたはジャーナルが付属する候補です。単独で完結したバックアップを選んでください")
+
+
+def _backup_selection(path: Path, identity: tuple[int, int], revision: str) -> str:
+    _require_standalone_backup(path)
+    # 呼出し元は、要約の取得または復元用の複製が終わるまでこの実体の書込み・改名を禁止する。
+    with path.open("rb") as source:
+        digest = hashlib.file_digest(source, "sha256").hexdigest()
     stat = path.stat()
     return hashlib.sha256(json_bytes({
-        "standalone": True,
+        "standalone": True, "sha256": digest,
         "path": str(path), "identity": identity, "mtime": stat.st_mtime_ns, "size": stat.st_size, "revision": revision,
     })).hexdigest()
 
 
-def _backup_summary(path: Path) -> dict:
-    """一覧表示用の軽い要約（読取専用・整合性検査なし）。読めないファイルは理由だけ返す。"""
-    stat = path.stat()
-    key = (str(path), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
-    if key in _summary_cache:
-        return _summary_cache[key]
+@lru_cache(maxsize=128)
+def _backup_summary(path: Path, selection: str) -> dict:
+    """内容照合済みの選択ごとに一覧の要約を再利用する。"""
     summary: dict = {"schema_revision": None, "sessions": None, "streamers": None, "restorable": False, "reason": None}
     try:
         with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)) as db:
@@ -1296,7 +1323,6 @@ def _backup_summary(path: Path) -> dict:
             summary["restorable"] = True
         else:
             summary["reason"] = "このアプリより新しい、または不明な形式です"
-    _summary_cache[key] = summary
     return summary
 
 
@@ -1323,7 +1349,7 @@ def list_backups(directory: Path, *, summarize: bool = False, config_revision: s
                 identity = file_identity(path)
                 with pin_media_input(path, identity):
                     item["selection"] = _backup_selection(path, identity, config_revision)
-                    item.update(_backup_summary(path))
+                    item.update(_backup_summary(path, item["selection"]))
             except _BackupSidecarError as exc:
                 item.update(restorable=False, sessions=None, streamers=None, reason=str(exc))
             except (OSError, ValueError):
@@ -1482,7 +1508,7 @@ def stage_backup_restore(
         current_selection = _backup_selection(path, identity, config_revision)
         if selection is not None and selection != current_selection:
             raise RuntimeError("選択後に設定またはバックアップが変更されました。一覧から選び直してください")
-        summary = _backup_summary(path)
+        summary = _backup_summary(path, current_selection)
     if not summary["restorable"]:
         raise ValueError(f"このバックアップは復元できません（{summary['reason']}）")
     if target.has_pending_restore():
@@ -1580,8 +1606,7 @@ def execute_staged_restore(target: Target) -> dict:
                     raise ValueError("復元要求後に候補が変更されました。バックアップを選び直してください")
                 prepared = _prepare_restore_candidate(target, source)
                 try:
-                    if req["selection"] != _backup_selection(source, expected, req["config_revision"]):
-                        raise ValueError("複製中に復元候補が変更されました。バックアップを選び直してください")
+                    _require_standalone_backup(source)
                 except (OSError, ValueError):
                     _remove_candidate_copy(prepared)
                     raise

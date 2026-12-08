@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import sqlite3
 import subprocess
@@ -466,6 +467,69 @@ def test_malformed_legacy_restore_keeps_marker_and_request(tmp_path, failure):
         rollback_pending_restore(target)
     assert marker.exists() and target.maint_request_file.exists()
     assert (db_path.read_bytes() if db_path.exists() else None) == before
+
+
+def test_same_file_attributes_cannot_reuse_a_restore_selection(tmp_path):
+    target, settings, data, state, recording = _root(tmp_path, 18331)
+    live = data / "live-recorder.sqlite3"
+    engine = open_database(live, 1000)
+    try:
+        service = Service(target, settings, engine, True, recording, data_dir=data, state_dir=state)
+        origin = "http://127.0.0.1:18331"
+        client = TestClient(service.app, base_url=origin)
+        headers = {"Origin": origin, "X-CSRF-Token": service.csrf}
+        directory = data / "backups"
+        _add_broadcast(live, "initial")
+        name = create_backup(live, directory)["name"]
+        _add_broadcast(live, "live-only")
+        candidate = directory / name
+        stat = candidate.stat()
+        identity = file_identity(candidate)
+        first = candidate.read_bytes()
+        edited = data / "edited.sqlite3"
+        edited.write_bytes(first)
+        with closing(sqlite3.connect(edited)) as db, db:
+            db.execute("UPDATE broadcasts SET external_id='updated'")
+            db.execute("INSERT INTO streamers(platform,normalized_id,display_name,search_key,created_at,updated_at) "
+                       "VALUES ('fixture','test','test','test','0','0')")
+        second = edited.read_bytes()
+        assert first != second and len(first) == len(second)
+
+        def overwrite(content):
+            candidate.write_bytes(content)
+            os.utime(candidate, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            assert (file_identity(candidate), candidate.stat().st_size, candidate.stat().st_mtime_ns) == (
+                identity, stat.st_size, stat.st_mtime_ns,
+            )
+
+        def select(streamer_count):
+            page = client.get("/system").text
+            button = rf'data-backup-restore="{re.escape(name)}" data-selection="([0-9a-f]{{64}})"'
+            match = re.search(rf'<td class="num">{streamer_count}</td>\s*<td><button [^>]*?{button}', page)
+            assert match is not None
+            return {"name": name, "selection": match[1]}
+
+        def stage(body):
+            return client.post("/api/v1/backups/restore", json=body, headers=headers).status_code
+
+        old = select(0)
+        overwrite(second)
+        assert stage(old) == 409 and not target.maint_request_file.exists()
+        assert _broadcast_ids(live) == ["initial", "live-only"]
+        selected = select(1)
+        assert selected != old and stage(selected) == 202
+        overwrite(first)
+        with pytest.raises(ValueError, match="候補が変更"):
+            execute_staged_restore(target)
+        assert _broadcast_ids(live) == ["initial", "live-only"]
+        assert not target.maint_request_file.exists() and not target.has_pending_restore()
+        overwrite(second)
+        assert stage(select(1)) == 202
+        engine.dispose()
+        assert execute_staged_restore(target)["state"] == "restored"
+        assert _broadcast_ids(live) == ["updated"]
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.parametrize("change", ["directory", "file"])
