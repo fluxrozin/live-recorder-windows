@@ -26,6 +26,38 @@ def test_attach_accepts_child_that_already_exited(exit_code):
         job.close()
 
 
+def test_close_returns_after_grandchild_released_inherited_output(tmp_path):
+    """venvのpython.exeは起動器で、実体の孫が出力ハンドルを継承する。close後は書込拒否の共有でも開ける。"""
+    import time
+
+    from live_recorder_windows.files import file_identity, pin_media_input
+
+    target = tmp_path / "capture.part"
+    for _ in range(5):
+        target.unlink(missing_ok=True)
+        job = Job()
+        with target.open("xb", buffering=0) as output:
+            process = subprocess.Popen(
+                [sys.executable, "-I", "-c", "import sys, time; sys.stdout.write('x'); sys.stdout.flush(); time.sleep(60)"],
+                stdout=output, creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            try:
+                job.attach(process)
+                deadline = time.monotonic() + 30
+                while target.stat().st_size == 0 and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert target.stat().st_size > 0
+                members = job._member_handles()
+                for member in members:
+                    job.api.CloseHandle(member)
+                assert len(members) >= 1
+            finally:
+                job.close()
+                process.wait(timeout=5)
+        with pin_media_input(target, file_identity(target)):  # 孫が残っているとWinError 32
+            pass
+
+
 @pytest.mark.parametrize("error", [5, 6])
 def test_attach_still_fails_for_running_child(monkeypatch, error):
     import ctypes

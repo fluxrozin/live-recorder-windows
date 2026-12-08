@@ -48,6 +48,10 @@ class _ExtendedLimit(ctypes.Structure):
     _fields_ = [("basic", _BasicLimit), ("io", ctypes.c_ulonglong * 6), ("memory", ctypes.c_size_t * 4)]
 
 
+class _ProcessIdList(ctypes.Structure):
+    _fields_ = [("assigned", wintypes.DWORD), ("listed", wintypes.DWORD), ("ids", ctypes.c_size_t * 64)]
+
+
 class Job:
     """Hold Windows ownership of this process tree until it is reaped."""
 
@@ -59,6 +63,13 @@ class Job:
         self.api.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
         self.api.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
         self.api.CloseHandle.argtypes = [wintypes.HANDLE]
+        self.api.QueryInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD, wintypes.LPDWORD,
+        ]
+        self.api.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        self.api.OpenProcess.restype = wintypes.HANDLE
+        self.api.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        self.api.WaitForSingleObject.restype = wintypes.DWORD
         self.handle = self.api.CreateJobObjectW(None, None)
         if not self.handle:
             raise ctypes.WinError(ctypes.get_last_error())
@@ -80,13 +91,35 @@ class Job:
                 return  # 終了済みなら束ねる対象がない。成否は呼び出し側が終了コードで判定する。
         raise ctypes.WinError(error)
 
-    def close(self):
+    def close(self, wait_seconds: float = 5.0):
+        # 直接の子（venvのpython.exeは起動器）だけでなく孫も、継承した出力ハンドルを持つ。
+        # 終了指示は非同期なので、全員の終了（=ハンドルの解放）を待ってから返す。
+        members = self._member_handles()
         try:
             self.api.TerminateJobObject(self.handle, 1)
         finally:
             handle, self.handle = self.handle, None
+            try:
+                deadline = time.monotonic() + wait_seconds
+                for member in members:
+                    self.api.WaitForSingleObject(member, max(0, int((deadline - time.monotonic()) * 1000)))
+            finally:
+                for member in members:
+                    self.api.CloseHandle(member)
             if not self.api.CloseHandle(handle):
                 raise ctypes.WinError(ctypes.get_last_error())
+
+    def _member_handles(self) -> list[int]:
+        """所属プロセスの待機用ハンドル。開けないものは既に終了しているので待たない。"""
+        listing = _ProcessIdList()
+        # JobObjectBasicProcessIdList。64件を超えるとERROR_MORE_DATAでも先頭分は埋まる。
+        self.api.QueryInformationJobObject(self.handle, 3, ctypes.byref(listing), ctypes.sizeof(listing), None)
+        handles = []
+        for pid in listing.ids[:min(listing.listed, len(listing.ids))]:
+            member = self.api.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+            if member:
+                handles.append(member)
+        return handles
 
 
 @dataclass(frozen=True)
