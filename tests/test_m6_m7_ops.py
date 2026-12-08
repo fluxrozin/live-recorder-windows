@@ -210,16 +210,15 @@ def test_archive_delete_reconcile_backup_restore_and_diagnose(tmp_path):
     assert bad_code == 3 and bad_diag["status"] == "target_mismatch"
 
 
-def _archive_for_restore(db_path, video, subtitle, *, naming_directory=None, srt_identity=None):
+def _archive_for_restore(db_path, video, subtitle, *, naming_directory=None, srt_identity=None, sid="3" * 32):
     now = datetime.now(UTC).isoformat()
-    sid = "3" * 32
     volume, file_id = file_identity(video)
     srt_volume, srt_file = file_identity(subtitle) if srt_identity is None else srt_identity
     engine = open_database(db_path, 5000)
     try:
         with engine.begin() as conn:
             bid = conn.execute(broadcasts.insert().values(
-                platform="fixture", external_id="restore", account="fixture", title="sample",
+                platform="fixture", external_id=f"restore-{sid}", account="fixture", title="sample",
             )).inserted_primary_key[0]
             conn.execute(sessions.insert().values(
                 id=sid, broadcast_id=bid, started_at=now, ended_at=now, converged_at=now,
@@ -419,6 +418,100 @@ def test_deleted_archive_ids_include_legacy_completed_rows(tmp_path):
         db.execute("CREATE TABLE deleted_archives(session_id TEXT PRIMARY KEY)")
         db.execute("INSERT INTO deleted_archives VALUES ('old-session')")
     assert list_deleted_archive_ids(tmp_path) == {"old-session"}
+
+
+@pytest.mark.parametrize("recovery", [
+    "startup", "restore", "legacy", "wrong-db", "wrong-broadcast",
+    "legacy-wrong-account", "legacy-wrong-volume", "legacy-media",
+])
+def test_committed_archive_deletion_survives_interruption(tmp_path, recovery, monkeypatch):
+    root = tmp_path.resolve() / "inst"
+    prepare_dedicated(Path.cwd(), root, 18092)
+    target = Target.resolve(root)
+    _, settings = target.load()
+    data, state, recording = target.directories(settings)
+    data.mkdir()
+    state.mkdir()
+    db_path = data / "live-recorder.sqlite3"
+    for name in ("deleted", "retained"):
+        video = recording / f"{name}.mp4"
+        subtitle = recording / f"{name}.srt"
+        video.write_bytes(name.encode())
+        subtitle.write_bytes(name.encode())
+        _archive_for_restore(db_path, video, subtitle, sid=("3" if name == "deleted" else "4") * 32)
+    sid = "3" * 32
+    retained = "4" * 32
+    candidate = tmp_path / "before-delete.sqlite3"
+    backup_database(db_path, candidate)
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("UPDATE segments SET state='held' WHERE session_id=?", (retained,))
+
+    # Exit the dedicated process between the live DB commit and the preservation commit.
+    crash = """
+import os, sys
+from pathlib import Path
+from live_recorder_windows import maintenance
+from live_recorder_windows.database import open_database
+original = maintenance.record_deleted_archive
+def interrupt(*args, **kwargs):
+    if kwargs.get("phase") == "completed":
+        os._exit(71)
+    return original(*args, **kwargs)
+maintenance.record_deleted_archive = interrupt
+maintenance.delete_archive(open_database(Path(sys.argv[1]), 5000), Path(sys.argv[2]), sys.argv[3], active_session_ids=set())
+"""
+    child = subprocess.run([sys.executable, "-c", crash, str(db_path), str(target.control), sid], timeout=30)
+    assert child.returncode == 71
+    assert archive_delete_phase(target.control, sid) == "started"
+    with closing(sqlite3.connect(db_path)) as db:
+        assert db.execute("SELECT id FROM sessions").fetchall() == [(retained,)]
+    assert not (recording / "deleted.mp4").exists()
+    assert not (recording / "deleted.srt").exists()
+
+    if recovery.startswith("legacy"):
+        # Recreate the pre-fix ledger, which had no DB generation information.
+        with closing(sqlite3.connect(target.control / "preservation.sqlite3")) as db, db:
+            if "db_identity" in {row[1] for row in db.execute("PRAGMA table_info(deleted_archives)")}:
+                db.execute("ALTER TABLE deleted_archives DROP COLUMN db_identity")
+    if recovery == "legacy-wrong-account":
+        with closing(sqlite3.connect(candidate)) as db, db:
+            db.execute("UPDATE broadcasts SET account='other' WHERE external_id=?", (f"restore-{sid}",))
+    if recovery == "legacy-wrong-volume":
+        with closing(sqlite3.connect(candidate)) as db, db:
+            db.execute("UPDATE segments SET volume_id='-1' WHERE session_id=?", (sid,))
+    if recovery == "legacy-media":
+        (recording / "deleted.mp4").write_bytes(b"replacement")
+    if recovery == "wrong-db":
+        db_path.rename(data / "original.sqlite3")
+        backup_database(data / "original.sqlite3", db_path)
+    if recovery == "wrong-broadcast":
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute("UPDATE broadcasts SET account='other' WHERE external_id=?", (f"restore-{sid}",))
+
+    if recovery not in {"startup", "restore", "legacy"}:
+        with pytest.raises(ValueError, match="削除"):
+            execute_stopped_restore(target, candidate)
+        assert archive_delete_phase(target.control, sid) == "started"
+        assert not target.has_pending_restore()
+        if recovery == "legacy-media":
+            assert (recording / "deleted.mp4").read_bytes() == b"replacement"
+        return
+
+    if recovery == "startup":
+        monkeypatch.setattr("live_recorder_windows.server.configure_file_logging", lambda *_: state / "app.log")
+        engine = open_database(db_path, 5000)
+        try:
+            Service(target, settings, engine, True, recording, data_dir=data, state_dir=state)
+            assert archive_delete_phase(target.control, sid) == "completed"
+        finally:
+            engine.dispose()
+    result = execute_stopped_restore(target, candidate)
+    assert result["state"] == "restored" and result["purged_deleted_archives"] == 1
+    assert archive_delete_phase(target.control, sid) == ("started" if recovery == "legacy" else "completed")
+    with closing(sqlite3.connect(db_path)) as db:
+        assert db.execute("SELECT id FROM sessions").fetchall() == [(retained,)]
+        assert db.execute("SELECT session_id, state FROM segments").fetchall() == [(retained, "valid")]
+    assert (recording / "retained.mp4").read_bytes() == b"retained"
 
 
 @pytest.mark.serial

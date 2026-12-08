@@ -10,6 +10,7 @@
       <div><dt>直近の作成</dt><dd>{% if bk.last and bk.last.state == "failed" %}<span class="st err">失敗</span>（{{ bk.last.at|dt }}）· {{ bk.last.reason }}{% elif bk.entries %}{{ bk.entries[0].created_at|dt }}{% else %}まだありません{% endif %}</dd></div>
     </dl>
     {% if bk.error %}<p class="field-error">{{ bk.error }}</p>{% endif %}
+    {% if bk.recovery_failures %}<p class="field-error">{{ bk.recovery_failures }}件の中断したバックアップの整理を再試行します（1時間後）。</p>{% endif %}
     {% if bk.restore_pending %}
     <p class="field-error">前回の復元が完了していません。トレイを右クリックし「復旧・保守...」の「未完了復元を差戻し」で元に戻してください。</p>
     {% elif bk.staged %}

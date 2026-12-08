@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from datetime import UTC, datetime
+from pathlib import Path
 from uuid import uuid4
 
 import uvicorn
@@ -28,6 +29,8 @@ from .maintenance import (
     compute_code_revision,
     create_backup,
     read_maintenance_request,
+    reconcile_committed_deletions,
+    resume_backup_publications,
     run_retention_sweep,
     run_scheduled_backup,
 )
@@ -142,6 +145,10 @@ class Service:
         self.data_dir = data_dir or default_data
         self.state_dir = state_dir or default_state
         self.log_file = configure_file_logging(self.state_dir, settings)
+        try:
+            reconcile_committed_deletions(target.control, self.data_dir / "live-recorder.sqlite3")
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            logger.warning("archive deletion reconciliation deferred: %s", type(exc).__name__)
         self.instance_id = str(uuid4())
         self.stopping = False
         self._stop_lock = threading.Lock()
@@ -149,6 +156,9 @@ class Service:
         self.backup_lock = threading.Lock()
         self.last_backup: dict | None = None  # 直近のバックアップ試行の結果（成功・失敗）。画面の表示用
         self._backup_retry_at = 0.0
+        self.backup_recovery_failures = 0
+        self._backup_recovery_retry_at = 0.0
+        self._backup_recovery_directory: Path | None = None
         self._workers_stopped = False
         self.started = time.monotonic()
         self.last_heartbeat = self.started
@@ -271,12 +281,25 @@ class Service:
             raise RuntimeError("バックアップを作成中です")
         try:
             # 自動で失敗したら1時間は再試行しない（ログを毎分埋めない）
-            if automatic and time.monotonic() < self._backup_retry_at:
+            now = time.monotonic()
+            creation_wait = automatic and now < self._backup_retry_at
+            if creation_wait and not (self.backup_recovery_failures and now >= self._backup_recovery_retry_at):
                 return None
             try:
                 directory = backup_directory(self.target, self.settings)
                 db_path = self.data_dir / "live-recorder.sqlite3"
                 if automatic:
+                    if directory != self._backup_recovery_directory or now >= self._backup_recovery_retry_at:
+                        failed = resume_backup_publications(directory, self.target.root)
+                        self._backup_recovery_directory = directory
+                        self._backup_recovery_retry_at = now + 3600 if failed else 0.0
+                        if failed:
+                            logger.warning("interrupted database backup recovery failed count=%d", failed)
+                        if failed != self.backup_recovery_failures:
+                            self.backup_recovery_failures = failed
+                            self.events.notify("system")
+                    if creation_wait:
+                        return None
                     result = run_scheduled_backup(db_path, directory, self.target.root)
                     if result is None:
                         return None

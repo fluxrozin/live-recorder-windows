@@ -78,11 +78,13 @@ def _ensure_deleted_archive_table(db) -> None:
         db.execute("ALTER TABLE deleted_archives ADD COLUMN external_id TEXT")
     if "phase" not in columns:
         db.execute("ALTER TABLE deleted_archives ADD COLUMN phase TEXT NOT NULL DEFAULT 'completed'")
+    if "db_identity" not in columns:
+        db.execute("ALTER TABLE deleted_archives ADD COLUMN db_identity TEXT")
 
 
 def record_deleted_archive(
     control_dir: Path, session_id: str, platform: str, account: str, reason: str = "user_delete",
-    *, external_id: str | None = None, phase: str = "completed",
+    *, external_id: str | None = None, phase: str = "completed", db_identity: tuple[int, int] | None = None,
 ) -> None:
     path = _preservation_path(control_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -90,11 +92,12 @@ def record_deleted_archive(
         db.execute("PRAGMA synchronous=FULL")
         _ensure_deleted_archive_table(db)
         db.execute(
-            "INSERT INTO deleted_archives(session_id, platform, account, external_id, deleted_at, reason, phase) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?) "
+            "INSERT INTO deleted_archives(session_id, platform, account, external_id, deleted_at, reason, phase, db_identity) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(session_id) DO UPDATE SET external_id=excluded.external_id, phase=excluded.phase, "
-            "deleted_at=excluded.deleted_at, reason=excluded.reason",
-            (session_id, platform, account, external_id, datetime.now(UTC).isoformat(), reason, phase),
+            "deleted_at=excluded.deleted_at, reason=excluded.reason, db_identity=excluded.db_identity",
+            (session_id, platform, account, external_id, datetime.now(UTC).isoformat(), reason, phase,
+             f"{db_identity[0]}:{db_identity[1]}" if db_identity else None),
         )
 
 
@@ -534,6 +537,7 @@ def delete_archive(
 
         record_deleted_archive(
             control_dir, session_id, platform, account, external_id=external_id, phase="started",
+            db_identity=file_identity(Path(engine.url.database)),
         )
         removed_files = 0
         removed_paths: list[Path] = []
@@ -736,14 +740,15 @@ class StorageReconciler:
 _BACKUP_WARNING = "バックアップには過去のコメント本文や投稿者情報が含まれます。保管場所を管理し、不要時は安全に削除してください。"
 
 
-def _copy_snapshot(source: Path, staging: Path) -> None:
-    with closing(sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)) as src, closing(sqlite3.connect(staging)) as dst:
+def _copy_snapshot(source: Path, staging: Path, *, standalone: bool = False) -> None:
+    uri = f"{source.as_uri()}?mode=ro" + ("&immutable=1" if standalone else "")
+    with closing(sqlite3.connect(uri, uri=True)) as src, closing(sqlite3.connect(staging)) as dst:
         # 未公開の専用出力。コピー中断時のジャーナルに本文を残さない。
         dst.execute("PRAGMA journal_mode=MEMORY")
         src.backup(dst)
 
 
-def backup_database(db_path: Path, destination: Path) -> dict:
+def backup_database(db_path: Path, destination: Path, *, standalone: bool = False) -> dict:
     """SQLite Online Backup API で一貫したスナップショットを非上書き保存する。"""
     source = checked_local_path(db_path)
     dest = checked_local_path(destination)
@@ -756,7 +761,7 @@ def backup_database(db_path: Path, destination: Path) -> dict:
     os.close(handle)
     tmp_path = checked_local_path(Path(tmp_name))
     try:
-        _copy_snapshot(source, tmp_path)
+        _copy_snapshot(source, tmp_path, standalone=standalone)
         identity = file_identity(tmp_path)
         publish_new(tmp_path, dest, expected_id=identity)
         return {
@@ -884,22 +889,97 @@ def _preserve_capture_guards(connection, live_broadcasts, live_budgets) -> tuple
     return preserved_suppressions, preserved_budgets
 
 
-def _check_interrupted_deletions(control: Path, live_db: sqlite3.Connection, candidate: Path) -> None:
+def _session_removed_from_broadcast(db: sqlite3.Connection, sid: str, platform: str, account: str, external_id: str) -> bool:
+    return db.execute(
+        "SELECT 1 FROM broadcasts WHERE platform=?1 AND account=?2 AND external_id=?3 "
+        "AND NOT EXISTS (SELECT 1 FROM sessions WHERE id=?4) "
+        "AND NOT EXISTS (SELECT 1 FROM segments WHERE session_id=?4) "
+        "AND NOT EXISTS (SELECT 1 FROM comments WHERE session_id=?4) "
+        "AND NOT EXISTS (SELECT 1 FROM collection_gaps WHERE session_id=?4)", (platform, account, external_id, sid),
+    ).fetchone() is not None
+
+
+def reconcile_committed_deletions(control: Path, db_path: Path) -> None:
+    """起動・停止中復元の排他下で、削除元DBのコミットが済んだ台帳のみ確定する。"""
+    if not list_deleted_archive_ids(control, phase="started"):
+        return
+    with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as live:
+        # Windows の SQLite ハンドルが改名・削除を拒む間にDBの実体を取得する。
+        identity = file_identity(db_path)
+        with closing(sqlite3.connect(_preservation_path(control))) as ledger, ledger:
+            if "db_identity" not in {row[1] for row in ledger.execute("PRAGMA table_info(deleted_archives)")}:
+                return
+            generation = f"{identity[0]}:{identity[1]}"
+            pending = ledger.execute(
+                "SELECT session_id, platform, account, external_id FROM deleted_archives "
+                "WHERE phase='started' AND db_identity=?", (generation,),
+            ).fetchall()
+            for sid, platform, account, external_id in pending:
+                if _session_removed_from_broadcast(live, sid, platform, account, external_id):
+                    ledger.execute(
+                        "UPDATE deleted_archives SET phase='completed' WHERE session_id=? AND phase='started' AND db_identity=?",
+                        (sid, generation),
+                    )
+
+
+def _recorded_files_absent(candidate_rows: list[sqlite3.Row]) -> bool:
+    paths = (("temporary_path", "raw_volume_id"), ("candidate_path", None),
+             *((path, volume) for path, volume, _ in _ARCHIVE_MEDIA))
+    for row in candidate_rows:
+        for key, volume in paths:
+            if not row[key]:
+                continue
+            try:
+                path = checked_local_path(Path(row[key]))
+                if not volume_mounted(path):
+                    return False
+                if volume and row[volume] and Path(path.anchor).stat().st_dev != int(row[volume]):
+                    return False
+            except (OSError, ValueError):
+                return False
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError):
+                return False
+            return False
+    return True
+
+
+def _check_interrupted_deletions(control: Path, live_db: sqlite3.Connection, candidate: Path) -> set[str]:
     pending = list_deleted_archive_ids(control, phase="started")
     if not pending:
-        return
+        return set()
     columns = ", ".join(column for media in _ARCHIVE_MEDIA for column in media)
     query = (
         "SELECT b.platform, b.account, b.external_id, s.ended_at, g.id, temporary_path, "
         f"candidate_path, raw_volume_id, raw_file_id, {columns} "
-        "FROM sessions s JOIN broadcasts b ON b.id=s.broadcast_id "
+        "FROM sessions s LEFT JOIN broadcasts b ON b.id=s.broadcast_id "
         "LEFT JOIN segments g ON g.session_id=s.id WHERE s.id=? ORDER BY g.id"
     )
-    with closing(sqlite3.connect(f"{candidate.as_uri()}?mode=ro", uri=True)) as saved:
+    excluded = set()
+    with (closing(sqlite3.connect(f"{candidate.as_uri()}?mode=ro", uri=True)) as saved,
+          closing(sqlite3.connect(f"{_preservation_path(control).as_uri()}?mode=ro", uri=True)) as ledger):
+        saved.row_factory = ledger.row_factory = sqlite3.Row
         for sid in pending:
             current = [tuple(row) for row in live_db.execute(query, (sid,))]
-            if current != saved.execute(query, (sid,)).fetchall():
-                raise ValueError("削除が中断したアーカイブの管理情報が復元候補と異なります。削除を再試行してください")
+            candidate_rows = saved.execute(query, (sid,)).fetchall()
+            if current == [tuple(row) for row in candidate_rows]:
+                continue
+            if not current and candidate_rows:
+                # 旧台帳は削除元DBの世代を持たない。媒体不在と配信記録が一致すれば
+                # 候補の行だけを除外できるが、削除完了は推定しない。
+                claim = ledger.execute("SELECT * FROM deleted_archives WHERE session_id=?", (sid,)).fetchone()
+                broadcast = tuple(candidate_rows[0][:3])
+                if (("db_identity" not in claim.keys() or claim["db_identity"] is None)
+                        and broadcast == (claim["platform"], claim["account"], claim["external_id"])
+                        and _session_removed_from_broadcast(live_db, sid, *broadcast)
+                        and _recorded_files_absent(candidate_rows)):
+                    excluded.add(sid)
+                    continue
+            raise ValueError("削除が中断したアーカイブの管理情報が復元候補と異なります。削除を再試行してください")
+    return excluded
 
 
 def execute_stopped_restore(target: Target, candidate_path: Path, *, expected_identity: tuple[int, int] | None = None) -> dict:
@@ -964,11 +1044,13 @@ def _execute_stopped_restore_locked(
     live_budgets: list[dict] = []
     backup_dest = checked_local_path(target.control / f"restore-backup-{uuid4().hex}.sqlite3")
     backup_id = None
+    excluded = set()
     if db_id:
         with pin_media_input(db_path, db_id):
+            reconcile_committed_deletions(target.control, db_path)
             with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as live_db:
                 live_db.row_factory = sqlite3.Row
-                _check_interrupted_deletions(target.control, live_db, cand)
+                excluded = _check_interrupted_deletions(target.control, live_db, cand)
                 live_broadcasts = {
                     row["id"]: row for row in live_db.execute(
                         "SELECT id, platform, account, external_id, title, room_id, auto_suppressed_at, auto_suppressed_reason "
@@ -998,7 +1080,7 @@ def _execute_stopped_restore_locked(
         # 復元後検証＋削除済みアーカイブ非復活＋停止抑止／試行予算の非巻戻り＋媒体照合
         engine = open_database(db_path, settings["database"]["busy_timeout_ms"])
         try:
-            deleted_ids = list_deleted_archive_ids(target.control)
+            deleted_ids = list_deleted_archive_ids(target.control) | excluded
             purged = 0
             media_held = 0
             with engine.begin() as conn:
@@ -1083,6 +1165,33 @@ def _execute_stopped_restore_locked(
         return {"state": "held_stopped", "reason": str(exc)[:200], "marker": str(marker)}
 
 
+def _verify_legacy_restore_db(target: Target, db_path: Path, timeout_ms: int) -> None:
+    journals = [p for suffix in ("-wal", "-journal") if (p := Path(str(db_path) + suffix)).exists()]
+    try:
+        if not journals:
+            # 停止排他・実体固定済み。空のWAL/SHMを作らず、現行形式なら複製も省く。
+            uri = f"{db_path.as_uri()}?mode=ro&immutable=1"
+            engine = sa.create_engine("sqlite://", creator=lambda: sqlite3.connect(uri, uri=True))
+            try:
+                with engine.connect() as connection:
+                    versions = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all()
+                    if len(versions) != 1 or versions[0] not in KNOWN_PRIOR_REVISIONS:
+                        verify_existing_schema(connection)
+                        return
+            finally:
+                engine.dispose()
+        # 未反映のWALや旧スキーマは停止中の写しで開く。SHMは写し側で再生成される。
+        with tempfile.TemporaryDirectory(dir=target.control) as directory:
+            copy = Path(directory) / db_path.name
+            shutil.copyfile(db_path, copy)
+            for journal in journals:
+                with pin_media_input(journal, file_identity(journal)):
+                    shutil.copyfile(journal, copy.parent / journal.name)
+            open_database(copy, timeout_ms).dispose()
+    except (sa.exc.SQLAlchemyError, sqlite3.Error, ValueError) as exc:
+        raise ValueError("現行DBの整合性または形式を確認できないため、復元記録を保持します") from exc
+
+
 def rollback_pending_restore(target: Target) -> dict:
     """未完了復元マーカーが残っている場合に退避DBへ差し戻す（限定復旧入口）。"""
     target.check_owner(allow_pending_restore=True)
@@ -1105,14 +1214,7 @@ def rollback_pending_restore(target: Target) -> dict:
             if active_marker != legacy_marker or "backup_path" in data or "db_path" in data:
                 raise ValueError("復元記録の退避先または差戻し先を確認できません")
             with pin_media_input(db_path, db_id):
-                engine = sa.create_engine("sqlite://", creator=lambda: sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True))
-                try:
-                    with engine.connect() as connection:
-                        verify_existing_schema(connection)
-                except (sa.exc.SQLAlchemyError, ValueError) as exc:
-                    raise ValueError("現行DBの整合性または形式を確認できないため、復元記録を保持します") from exc
-                finally:
-                    engine.dispose()
+                _verify_legacy_restore_db(target, db_path, settings["database"]["busy_timeout_ms"])
                 _clear_restore_marker(target, active_marker, marker_id)
             return {"state": "cleared_legacy_marker"}
         backup = checked_local_path(Path(data["backup_path"]))
@@ -1154,9 +1256,20 @@ def backup_directory(target: Target, settings: dict) -> Path:
     return directory
 
 
+class _BackupSidecarError(ValueError):
+    """The selected file is not a standalone snapshot."""
+
+
 def _backup_selection(path: Path, identity: tuple[int, int], revision: str) -> str:
+    for suffix in ("-wal", "-shm", "-journal"):
+        try:
+            Path(str(path) + suffix).lstat()
+        except FileNotFoundError:
+            continue
+        raise _BackupSidecarError("WALまたはジャーナルが付属する候補です。単独で完結したバックアップを選んでください")
     stat = path.stat()
     return hashlib.sha256(json_bytes({
+        "standalone": True,
         "path": str(path), "identity": identity, "mtime": stat.st_mtime_ns, "size": stat.st_size, "revision": revision,
     })).hexdigest()
 
@@ -1169,7 +1282,7 @@ def _backup_summary(path: Path) -> dict:
         return _summary_cache[key]
     summary: dict = {"schema_revision": None, "sessions": None, "streamers": None, "restorable": False, "reason": None}
     try:
-        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)) as db:
             versions = [r[0] for r in db.execute("SELECT version_num FROM alembic_version").fetchall()]
             summary["schema_revision"] = versions[0] if len(versions) == 1 else None
             summary["sessions"] = db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
@@ -1209,8 +1322,10 @@ def list_backups(directory: Path, *, summarize: bool = False, config_revision: s
             try:
                 identity = file_identity(path)
                 with pin_media_input(path, identity):
-                    item.update(_backup_summary(path))
                     item["selection"] = _backup_selection(path, identity, config_revision)
+                    item.update(_backup_summary(path))
+            except _BackupSidecarError as exc:
+                item.update(restorable=False, sessions=None, streamers=None, reason=str(exc))
             except (OSError, ValueError):
                 item.update(restorable=False, sessions=None, streamers=None, reason="ファイルの実体を確認できません")
         items.append(item)
@@ -1254,9 +1369,11 @@ class BackupNameCollision(FileExistsError):
     """保存先で同じ秒の世代名が使用中。"""
 
 
-def _resume_backup_publications(directory: Path, owner: Path) -> None:
+def resume_backup_publications(directory: Path, owner: Path) -> int:
+    """中断された世代ごとに回収し、I/Oエラーで再試行が必要な件数を返す。"""
+    failed = 0
     if not directory.is_dir():
-        return
+        return failed
     for staged in directory.glob(".live-recorder-*.sqlite3.*"):
         if staged.suffix not in {".copying", ".pending"}:
             continue
@@ -1281,10 +1398,12 @@ def _resume_backup_publications(directory: Path, owner: Path) -> None:
             remove_owned(receipt, receipt_id)
         except (FileNotFoundError, ValueError):
             continue
+        except OSError:
+            failed += 1
+    return failed
 
 
 def run_scheduled_backup(db_path: Path, directory: Path, owner: Path) -> dict | None:
-    _resume_backup_publications(directory, owner)
     managed = list(_managed_backups(directory, owner))
     if managed:
         latest = managed[0][0]
@@ -1325,7 +1444,6 @@ def create_backup(
     try:
         publish_new(staged, path, expected_id=identity)
     except FileExistsError as exc:
-        _resume_backup_publications(directory, owner)
         raise BackupNameCollision("指定時刻のバックアップ名はすでに使われています") from exc
     removed, prune_failed = _prune_generations(list(_managed_backups(directory, owner))[keep:])
     return {"created_at": now.isoformat(), "size_bytes": size, "warning": _BACKUP_WARNING,
@@ -1410,7 +1528,7 @@ def cancel_staged_restore(target: Target) -> bool:
 def _prepare_restore_candidate(target: Target, source: Path) -> Path:
     """候補を制御領域へ写し、旧い形式なら写しだけを今の形式へ上げる（元のバックアップは変えない）。"""
     copy = checked_local_path(target.control / f"restore-candidate-{uuid4().hex}.sqlite3")
-    backup_database(source, copy)
+    backup_database(source, copy, standalone=True)
     try:
         with closing(sqlite3.connect(copy)) as db:
             versions = [r[0] for r in db.execute("SELECT version_num FROM alembic_version").fetchall()]
@@ -1458,9 +1576,15 @@ def execute_staged_restore(target: Target) -> dict:
                 raise ValueError("復元候補が確認時点の保存先と一致しません")
             expected = (int(req["volume_id"]), int(req["file_id"]))
             with pin_media_input(source, expected):
-                if "selection" in req and req["selection"] != _backup_selection(source, expected, req["config_revision"]):
+                if req.get("selection") != _backup_selection(source, expected, req["config_revision"]):
                     raise ValueError("復元要求後に候補が変更されました。バックアップを選び直してください")
                 prepared = _prepare_restore_candidate(target, source)
+                try:
+                    if req["selection"] != _backup_selection(source, expected, req["config_revision"]):
+                        raise ValueError("複製中に復元候補が変更されました。バックアップを選び直してください")
+                except (OSError, ValueError):
+                    _remove_candidate_copy(prepared)
+                    raise
             try:
                 prepared_id = file_identity(prepared)
                 with pin_media_input(prepared, prepared_id):

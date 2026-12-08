@@ -10,12 +10,13 @@ import sys
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import tomlkit
 from fastapi.testclient import TestClient
 
-from live_recorder_windows import cli, maintenance
+from live_recorder_windows import cli, maintenance, server
 from live_recorder_windows.database import SCHEMA_REVISION, open_database
 from live_recorder_windows.files import file_identity, pin_media_input
 from live_recorder_windows.maintenance import (
@@ -189,6 +190,84 @@ def test_staged_restore_rolls_db_back_and_consumes_request(tmp_path):
     assert not list(target.control.glob("restore-candidate-*"))
     # 要求が無ければ何もしない
     assert cli.main(["--project-root", str(target.root), "recovery", "restore", "--confirm"]) == 1
+
+
+def test_restore_requires_new_selection_even_with_matching_file_ids(tmp_path):
+    target, settings, data, _, _ = _root(tmp_path, 18333)
+    live = data / "live-recorder.sqlite3"
+    open_database(live, 1000).dispose()
+    name = create_backup(live, data / "backups")["name"]
+    _add_broadcast(live, "current")
+    args = dict(instance_id="i", config_revision=_revision(target), name=name)
+    request = stage_backup_restore(target, settings, **args)
+    del request["selection"]
+    target.maint_request_file.write_bytes(json_bytes(request))
+    with pytest.raises(ValueError, match="選び直し"):
+        execute_staged_restore(target)
+    assert not target.maint_request_file.exists() and not target.has_pending_restore()
+    assert _broadcast_ids(live) == ["current"]
+    stage_backup_restore(target, settings, **args)
+    assert execute_staged_restore(target)["state"] == "restored"
+    assert _broadcast_ids(live) == []
+
+
+def test_wal_only_change_rejected_at_selection_and_execution(tmp_path, monkeypatch):
+    target, settings, data, _, _ = _root(tmp_path, 18333)
+    live = data / "live-recorder.sqlite3"
+    open_database(live, 1000).dispose()
+    _add_broadcast(live, "current")
+    directory = data / "backups"
+    directory.mkdir()
+    candidate = directory / "live-recorder-20261201T000000Z.sqlite3"
+    source = data / "fixture.sqlite3"
+    open_database(source, 1000).dispose()
+    with closing(sqlite3.connect(source)) as db:
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        candidate.write_bytes(source.read_bytes())
+        _add_broadcast(source, "wal-only")
+        assert _broadcast_ids(source) == ["wal-only"]
+        wal_bytes = Path(str(source) + "-wal").read_bytes()
+    before = candidate.read_bytes()
+    args = dict(instance_id="i", config_revision=_revision(target), name=candidate.name)
+    selection = list_backups(directory, summarize=True, config_revision=_revision(target))[0]["selection"]
+    wal = Path(str(candidate) + "-wal")
+    wal.write_bytes(wal_bytes)
+    with closing(sqlite3.connect(f"{candidate.as_uri()}?mode=ro", uri=True)) as db:
+        assert db.execute("SELECT external_id FROM broadcasts").fetchall() == [("wal-only",)]
+    assert candidate.read_bytes() == before
+    assert "WAL" in list_backups(directory, summarize=True)[0]["reason"]
+    with pytest.raises(ValueError, match="WAL"):
+        stage_backup_restore(target, settings, selection=selection, **args)
+    assert not target.maint_request_file.exists()
+    wal.unlink()
+    Path(str(candidate) + "-shm").unlink(missing_ok=True)
+    # fe8f15e の照合値には WAL の有無を含まない。WAL 消失後も本体の属性は同じ。
+    stat = candidate.stat()
+    legacy_selection = hashlib.sha256(json_bytes({
+        "path": str(candidate), "identity": file_identity(candidate), "mtime": stat.st_mtime_ns,
+        "size": stat.st_size, "revision": _revision(target),
+    })).hexdigest()
+    with pytest.raises(RuntimeError, match="選び直し"):
+        stage_backup_restore(target, settings, selection=legacy_selection, **args)
+    stage_backup_restore(target, settings, selection=selection, **args)
+    wal.write_bytes(wal_bytes)
+    with pytest.raises(ValueError, match="WAL"):
+        execute_staged_restore(target)
+    assert candidate.read_bytes() == before and wal.read_bytes() == wal_bytes
+    assert not target.maint_request_file.exists() and not target.has_pending_restore()
+    assert _broadcast_ids(live) == ["current"]
+    wal.unlink()
+    stage_backup_restore(target, settings, selection=selection, **args)
+
+    def attach_wal_then_copy(source, dest, **kwargs):
+        if source == candidate:
+            wal.write_bytes(wal_bytes)
+        return backup_database(source, dest, **kwargs)
+
+    monkeypatch.setattr(maintenance, "backup_database", attach_wal_then_copy)
+    with pytest.raises(ValueError, match="WAL"):
+        execute_staged_restore(target)
+    assert _broadcast_ids(live) == ["current"] and not list(target.control.glob("restore-candidate-*"))
 
 
 def test_staged_restore_upgrades_an_older_backup_copy(tmp_path):
@@ -563,5 +642,66 @@ maintenance.create_backup(db, folder, owner=owner,
         later = datetime.now(UTC) + timedelta(days=1)
         assert create_backup(db_path, directory, keep=1, now=later, owner=target.root)["removed"] == 1
         assert not backups[0]["path"].exists() and copy.exists()
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("suffix", [".copying", ".pending"])
+@pytest.mark.parametrize("already_due", [False, True])
+def test_locked_abandoned_backup_does_not_delay_daily_creation(tmp_path, monkeypatch, suffix, already_due):
+    target, settings, data, state, recording = _root(tmp_path, 18344)
+    db_path = data / "live-recorder.sqlite3"
+    directory = data / "backups"
+    engine = open_database(db_path, 5000)
+    now = datetime.now(UTC).replace(microsecond=0)
+    try:
+        abandoned = create_backup(db_path, directory, now=now - timedelta(days=9), owner=target.root)
+        abandoned_path = Path(abandoned["path"])
+        staged = directory / f".{abandoned_path.name}{suffix}"
+        abandoned_path.rename(staged)
+        user_copy = directory / "live-recorder-20000101T000000Z.sqlite3"
+        user_copy.write_bytes(b"user copy")
+        latest = now - timedelta(days=1) if already_due else now - timedelta(hours=23, minutes=59)
+        for offset in reversed(range(BACKUP_KEEP)):
+            create_backup(db_path, directory, now=latest - timedelta(days=offset), owner=target.root)
+
+        clock = 1000
+        monkeypatch.setattr(server, "time", SimpleNamespace(monotonic=lambda: clock))
+        service = Service(target, settings, engine, True, recording, data_dir=data, state_dir=state)
+        client = TestClient(service.app, base_url="http://127.0.0.1:18344")
+        warning = "中断したバックアップの整理を再試行します"
+        with pin_media_input(staged, file_identity(staged)):
+            if not already_due:
+                assert service.run_backup(automatic=True) is None
+                assert warning in client.get("/system").text
+                assert staged.exists()
+
+                class TwoMinutesLater(datetime):
+                    @classmethod
+                    def now(cls, tz=None):
+                        return now + timedelta(minutes=2)
+
+                clock += 120
+                monkeypatch.setattr(maintenance, "datetime", TwoMinutesLater)
+            _add_broadcast(db_path, "after-interruption")
+            result = service.run_backup(automatic=True)
+            assert result["state"] == "ok"
+            assert _broadcast_ids(directory / result["name"]) == ["after-interruption"]
+            assert warning in client.get("/system").text
+            assert len(list_backups(directory)) == BACKUP_KEEP + 1
+
+            restarted = Service(target, settings, engine, True, recording, data_dir=data, state_dir=state)
+            assert restarted.run_backup(automatic=True) is None
+            restarted_client = TestClient(restarted.app, base_url="http://127.0.0.1:18344")
+            assert warning in restarted_client.get("/system").text
+        clock += 3599
+        assert restarted.run_backup(automatic=True) is None
+        assert staged.exists()
+        clock += 1
+        restarted.run_backup(automatic=True)
+        assert not staged.exists() and not abandoned_path.with_suffix(".owner.json").exists()
+        assert warning not in restarted_client.get("/system").text
+        assert len(list_backups(directory)) == BACKUP_KEEP + 1
+        assert user_copy.read_bytes() == b"user copy"
     finally:
         engine.dispose()

@@ -1904,6 +1904,7 @@ class Web:
             staged_label = f"{self.dt(created)} のバックアップ" if created else "選んだバックアップ"
         return {
             "dir": settings["paths"]["backup_dir"], "entries": items, "keep": maint_svc.BACKUP_KEEP,
+            "recovery_failures": self.service.backup_recovery_failures,
             "last": self.service.last_backup, "error": error, "staged": staged, "staged_label": staged_label,
             "restore_pending": target.has_pending_restore(),
         }

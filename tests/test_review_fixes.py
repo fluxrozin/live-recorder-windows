@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import subprocess
+import sys
 import threading
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -51,6 +53,73 @@ def _make_sample_mp4(path: Path) -> None:
         "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(path),
     ], check=True, timeout=30)
+
+
+@pytest.mark.parametrize("state", ["valid-0008", "damaged-0008-in-wal"])
+def test_legacy_rollback_validates_prior_schema_before_normal_start(tmp_path, browser_port, state):
+    from live_recorder_windows import cli
+    from live_recorder_windows.database import SCHEMA_REVISION
+
+    root = tmp_path.resolve() / "legacy"
+    prepare_dedicated(Path.cwd(), root, browser_port)
+    target = Target.resolve(root)
+    _, settings = target.load()
+    data = target.directories(settings)[0]
+    data.mkdir()
+    write_new(data / ".live-recorder-owner.json", json_bytes({"project_root": str(root), "path": str(data)}))
+    db_path = data / "live-recorder.sqlite3"
+    open_database(db_path, 1000).dispose()
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("ALTER TABLE broadcasts DROP COLUMN last_seen_live_at")
+        db.execute("UPDATE alembic_version SET version_num = '0008'")
+        db.execute("INSERT INTO broadcasts(platform, external_id, account) VALUES ('fixture','prior-broadcast','test')")
+    damaged = state == "damaged-0008-in-wal"
+    if damaged:
+        # 未チェックポイントのWALにだけ欠損を残す。正常に見える本体だけで判定してはいけない。
+        subprocess.run([
+            sys.executable, "-c",
+            "import os, sqlite3, sys\n"
+            "db = sqlite3.connect(sys.argv[1])\n"
+            "db.execute('DROP TABLE comments')\n"
+            "db.commit()\n"
+            "os._exit(0)",
+            str(db_path),
+        ], check=True, timeout=10)
+        assert Path(f"{db_path}-wal").stat().st_size > 0
+    marker = target.control / "restore.json"
+    marker_raw = json_bytes({"project_root": str(root)})
+    request_raw = json_bytes({"kind": "restore", "project_root": str(root)})
+    write_new(marker, marker_raw)
+    write_new(target.maint_request_file, request_raw)
+    def database_files():
+        return {p.name: p.read_bytes() for p in data.glob(f"{db_path.name}*")}
+
+    original = database_files()
+    args = ["--project-root", str(root)]
+    code = cli.main([*args, "recovery", "rollback", "--confirm"])
+    assert database_files() == original
+    if damaged:
+        assert code == 1
+        assert marker.read_bytes() == marker_raw and target.maint_request_file.read_bytes() == request_raw
+        assert cli.main([*args, "start"]) == 1
+        return
+
+    assert code == 0
+    assert not marker.exists() and not target.maint_request_file.exists()
+    with subprocess.Popen([sys.executable, "-m", "live_recorder_windows.cli", *args, "start"]) as backend:
+        try:
+            deadline = time.monotonic() + 30
+            while status(target)[0]["state"] != "running":
+                assert backend.poll() is None and time.monotonic() < deadline
+                time.sleep(0.1)
+            assert cli.main([*args, "stop"]) == 0
+            assert backend.wait(timeout=15) == 0
+        finally:
+            if backend.poll() is None:
+                backend.kill()
+    with closing(sqlite3.connect(db_path)) as db:
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (SCHEMA_REVISION,)
+        assert db.execute("SELECT external_id, last_seen_live_at FROM broadcasts").fetchall() == [("prior-broadcast", None)]
 
 
 def test_r01_pending_restore_marker_blocks_start_and_allows_rollback(tmp_path):
