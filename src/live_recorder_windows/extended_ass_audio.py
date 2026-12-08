@@ -168,14 +168,108 @@ def compute_kaldi_fbank(waveform: np.ndarray, *, preemphasis: float = 0.97, cmvn
     return feats
 
 
-def powerset_to_speech_and_overlap(logits_7: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """pyannote-segmentation-3.0 の7クラスロジットから (speech_prob, overlap_prob) を算出する。"""
+def powerset_to_local_speakers(logits_7: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """pyannote-segmentation-3.0 の7クラスロジットから (speech_prob, overlap_prob, single_speaker_probs) を算出する。
+
+    `single_speaker_probs` は形状 (T, 3) で、クラス 1〜3（局所話者1・2・3の純粋単一話者確率）を保持する。
+    """
     shifted = logits_7 - np.max(logits_7, axis=-1, keepdims=True)
     exp = np.exp(shifted)
     probs = exp / np.sum(exp, axis=-1, keepdims=True)
     speech_prob = 1.0 - probs[:, 0]
     overlap_prob = probs[:, 4] + probs[:, 5] + probs[:, 6]
-    return speech_prob.astype(np.float32), overlap_prob.astype(np.float32)
+    single_speaker_probs = probs[:, 1:4]
+    return (
+        speech_prob.astype(np.float32),
+        overlap_prob.astype(np.float32),
+        single_speaker_probs.astype(np.float32),
+    )
+
+
+def powerset_to_speech_and_overlap(logits_7: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """pyannote-segmentation-3.0 の7クラスロジットから (speech_prob, overlap_prob) を算出する。"""
+    speech_prob, overlap_prob, _ = powerset_to_local_speakers(logits_7)
+    return speech_prob, overlap_prob
+
+
+def extract_pure_speaker_segments(
+    single_speaker_probs: np.ndarray,
+    frame_ms: float,
+    *,
+    window_start_ms: int = 0,
+    min_prob: float = 0.50,
+    min_duration_ms: int = 1_000,
+    merge_gap_ms: int = 150,
+) -> list[dict]:
+    """powerset の単一話者確率 (T, 3) から、連続した純粋単一話者サブ区間を抽出する。
+
+    WeSpeaker ONNX はフレーム重み入力を持たないため、不連続フレームの継ぎ接ぎではなく
+    連続した単一話者区間（>= min_duration_ms）単位で埋め込み抽出できるよう区間を返す。
+    """
+    if single_speaker_probs.ndim != 2 or single_speaker_probs.shape[1] != 3 or single_speaker_probs.shape[0] == 0:
+        return []
+    n_frames = int(single_speaker_probs.shape[0])
+    dom_spk = np.argmax(single_speaker_probs, axis=1)
+    dom_prob = single_speaker_probs[np.arange(n_frames), dom_spk]
+    active = np.where(dom_prob >= min_prob, dom_spk, -1)
+
+    raw_runs: list[list[int]] = []
+    idx = 0
+    while idx < n_frames:
+        spk = int(active[idx])
+        if spk < 0:
+            idx += 1
+            continue
+        start_f = idx
+        while idx < n_frames and int(active[idx]) == spk:
+            idx += 1
+        raw_runs.append([spk, start_f, idx])
+
+    merged: list[list[int]] = []
+    max_gap_frames = max(0, int(round(merge_gap_ms / frame_ms)))
+    for spk, start_f, end_f in raw_runs:
+        if merged and merged[-1][0] == spk and start_f - merged[-1][2] <= max_gap_frames:
+            merged[-1][2] = end_f
+        else:
+            merged.append([spk, start_f, end_f])
+
+    out: list[dict] = []
+    for spk, start_f, end_f in merged:
+        s_ms = window_start_ms + round(start_f * frame_ms)
+        e_ms = window_start_ms + round(end_f * frame_ms)
+        if e_ms - s_ms < min_duration_ms:
+            continue
+        out.append({
+            "local_speaker": spk,
+            "start_ms": s_ms,
+            "end_ms": e_ms,
+            "mean_prob": round(float(np.mean(single_speaker_probs[start_f:end_f, spk])), 4),
+        })
+    return out
+
+
+def detect_local_speaker_switches(
+    single_speaker_probs: np.ndarray,
+    frame_ms: float,
+    *,
+    window_start_ms: int = 0,
+    min_prob: float = 0.50,
+    min_turn_ms: int = 500,
+) -> list[dict]:
+    """powerset の単一話者確率 (T, 3) から任意位置の局所話者切替点を検出する。"""
+    turns = extract_pure_speaker_segments(
+        single_speaker_probs, frame_ms,
+        window_start_ms=window_start_ms, min_prob=min_prob, min_duration_ms=min_turn_ms,
+    )
+    switches: list[dict] = []
+    for left, right in zip(turns, turns[1:]):
+        if left["local_speaker"] != right["local_speaker"]:
+            switches.append({
+                "switch_ms": (int(left["end_ms"]) + int(right["start_ms"])) // 2,
+                "from_speaker": int(left["local_speaker"]),
+                "to_speaker": int(right["local_speaker"]),
+            })
+    return switches
 
 
 def l2_normalize(vector: np.ndarray) -> np.ndarray:
@@ -403,6 +497,260 @@ def build_speaker_centroids(
     auto_centroid = l2_normalize(np.mean(blend, axis=0))
     final_target = l2_normalize(np.sum(sample_vecs, axis=0) + auto_centroid * auto_votes)
     return final_target, other_centroids
+
+
+def agglomerative_linkage_clusters(
+    embeddings: np.ndarray, threshold: float, *, linkage: str = "average",
+) -> list[list[int]]:
+    """平均連結（UPGMA）または完全連結（Complete Linkage）の凝集クラスタリング（大きいクラスタ順）。
+
+    重心連結（centroid linkage）で起きやすいノイジー発話経由の連鎖併合を抑止する。
+    """
+    if linkage not in ("average", "complete"):
+        raise ValueError(f"未対応の連結方式です: {linkage}")
+    n = int(embeddings.shape[0])
+    if n == 0:
+        return []
+    normed = np.stack([l2_normalize(embeddings[i]) for i in range(n)], axis=0)
+    pair_sim = (normed @ normed.T).astype(np.float64)
+    sim = pair_sim.copy()
+    np.fill_diagonal(sim, -2.0)
+    members: list[list[int] | None] = [[i] for i in range(n)]
+    sizes = np.ones(n, dtype=np.float64)
+    mask = np.ones(n, dtype=bool)
+    alive = n
+    while alive > 1:
+        flat = int(np.argmax(sim))
+        i, j = divmod(flat, n)
+        if float(sim[i, j]) < threshold:
+            break
+        if i > j:
+            i, j = j, i
+        si, sj = sizes[i], sizes[j]
+        members[i] = members[i] + members[j]  # type: ignore[operator]
+        members[j] = None
+        sizes[i] = si + sj
+        mask[j] = False
+        if linkage == "average":
+            new_row = (sim[i, :] * si + sim[j, :] * sj) / (si + sj)
+        else:
+            new_row = np.minimum(sim[i, :], sim[j, :])
+        new_row[~mask] = -np.inf
+        sim[i, :] = new_row
+        sim[:, i] = new_row
+        sim[i, i] = -2.0
+        sim[j, :] = -np.inf
+        sim[:, j] = -np.inf
+        alive -= 1
+    clusters = [m for m in members if m is not None]
+    clusters.sort(key=len, reverse=True)
+    return clusters
+
+
+def build_anchor_guided_centroids(
+    *,
+    cues: list[dict],
+    embeddings: dict[int, np.ndarray],
+    sample_ids: list[int],
+    overlap_ratios: dict[int, float] | None = None,
+    linkage: str = "average",
+    cluster_threshold: float = 0.60,
+    cluster_fallback: float = 0.55,
+    target_exclusion_sim: float = 0.55,
+    blend_threshold: float = 0.70,
+    blend_margin: float = 0.25,
+    max_blend_weight: float = 0.30,
+) -> tuple[np.ndarray | None, list[tuple[str, np.ndarray]]]:
+    """利用者参照サンプルをアンカーに、非対象候補群だけで対抗クラスタを構築する半教師あり重心構築。
+
+    1) 参照サンプル平均 ref_raw を先に算出する。
+    2) ref_raw と類似度が target_exclusion_sim 未満のクリーン発話だけを対象に UPGMA / 完全連結で
+       対抗クラスタを構築するため、配信者と同席者が連鎖併合して S01 が消滅する事故を構造的に防ぐ。
+    3) 参照への自動補助統合は、超高純度（>= blend_threshold）・高マージン（>= blend_margin）・
+       長時間（>= 2.5s）・低重複（< 0.10）のcueのみに限定し、重みも max_blend_weight 以下へ抑える。
+    """
+    sample_vecs = [embeddings[cid] for cid in sample_ids if cid in embeddings]
+    if not sample_vecs:
+        return None, []
+    ref_raw = l2_normalize(np.mean(sample_vecs, axis=0))
+
+    clean_cues = [
+        c for c in cues
+        if int(c["index"]) in embeddings
+        and CLUSTER_MIN_CUE_MS <= (int(c["end_ms"]) - int(c["start_ms"])) <= CLUSTER_MAX_CUE_MS
+        and (overlap_ratios or {}).get(int(c["index"]), 0.0) < 0.50
+    ]
+    if len(clean_cues) < 3:
+        return ref_raw, []
+
+    non_target_ids = [
+        int(c["index"]) for c in clean_cues
+        if cosine_similarity(embeddings[int(c["index"])], ref_raw) < target_exclusion_sim
+    ]
+    other_centroids: list[tuple[str, np.ndarray]] = []
+    if len(non_target_ids) >= 3:
+        if len(non_target_ids) > CLUSTER_MAX_CUES:
+            picks = np.unique(np.linspace(0, len(non_target_ids) - 1, CLUSTER_MAX_CUES).round().astype(int))
+            non_target_ids = [non_target_ids[int(i)] for i in picks]
+        min_size = max(3, min(8, int(len(non_target_ids) * 0.08)))
+        mat = np.stack([embeddings[cid] for cid in non_target_ids], axis=0)
+        clusters = [cls for cls in agglomerative_linkage_clusters(mat, cluster_threshold, linkage=linkage) if len(cls) >= min_size]
+        if not clusters:
+            clusters = [cls for cls in agglomerative_linkage_clusters(mat, cluster_fallback, linkage=linkage) if len(cls) >= min_size]
+        other_idx = 1
+        guard_idx = 1
+        for cls in clusters:
+            centroid = l2_normalize(np.mean(mat[cls], axis=0))
+            sim_to_ref = cosine_similarity(centroid, ref_raw)
+            if sim_to_ref < TARGET_SIM_THRESHOLD:
+                other_centroids.append((f"S{other_idx:02d}", centroid))
+                other_idx += 1
+            elif sim_to_ref < SAMPLE_BLEND_THRESHOLD:
+                other_centroids.append((f"{GUARD_ID_PREFIX}{guard_idx:02d}", centroid))
+                guard_idx += 1
+
+    if max_blend_weight <= 0.0:
+        return ref_raw, other_centroids
+
+    pure_target_vecs: list[np.ndarray] = []
+    for c in clean_cues:
+        cid = int(c["index"])
+        dur = int(c["end_ms"]) - int(c["start_ms"])
+        if dur < 2_500 or (overlap_ratios or {}).get(cid, 0.0) >= 0.10:
+            continue
+        vec = embeddings[cid]
+        sim_t = cosine_similarity(vec, ref_raw)
+        if sim_t < blend_threshold:
+            continue
+        if other_centroids:
+            best_o = max(cosine_similarity(vec, ovec) for _, ovec in other_centroids)
+            if sim_t - best_o < blend_margin:
+                continue
+        pure_target_vecs.append(vec)
+    if not pure_target_vecs:
+        return ref_raw, other_centroids
+    aux_centroid = l2_normalize(np.mean(pure_target_vecs, axis=0))
+    weight = min(float(max_blend_weight), len(pure_target_vecs) / (len(sample_vecs) + len(pure_target_vecs)))
+    final_target = l2_normalize(ref_raw * (1.0 - weight) + aux_centroid * weight)
+    return final_target, other_centroids
+
+
+def as_norm_score(
+    vec: np.ndarray,
+    centroid: np.ndarray,
+    cohort: np.ndarray,
+    *,
+    top_k: int = 30,
+) -> float:
+    """適応的対称スコア正規化（AS-Norm）による較正類似度。
+
+    BGM・チャンネル特性・短発話による生コサイン類似度の全体シフトを相殺する。
+    """
+    raw = cosine_similarity(vec, centroid)
+    if cohort.ndim != 2 or cohort.shape[0] < 3:
+        return raw
+    v = l2_normalize(vec)
+    c = l2_normalize(centroid)
+    k = min(max(2, int(top_k)), int(cohort.shape[0]))
+    s_c = np.sort(cohort @ c)[-k:]
+    s_v = np.sort(cohort @ v)[-k:]
+    mu_c, std_c = float(np.mean(s_c)), max(float(np.std(s_c)), 1e-4)
+    mu_v, std_v = float(np.mean(s_v)), max(float(np.std(s_v)), 1e-4)
+    return 0.5 * ((raw - mu_c) / std_c + (raw - mu_v) / std_v)
+
+
+def classify_embedding_as_norm(
+    vec: np.ndarray,
+    ref_target: np.ndarray | None,
+    other_centroids: list[tuple[str, np.ndarray]],
+    cohort: np.ndarray,
+    *,
+    duration_ms: int | None = None,
+    top_k: int = 30,
+    min_raw_target: float = 0.42,
+    min_raw_other: float = 0.42,
+    as_norm_target_threshold: float = 1.8,
+    as_norm_other_threshold: float = 1.8,
+    as_norm_margin: float = 0.8,
+) -> tuple[str, str | None]:
+    """生コサイン下限と AS-Norm スコア・マージンを併用した話者判定。"""
+    if ref_target is None:
+        return "unknown", None
+    if cohort.ndim != 2 or cohort.shape[0] < 5:
+        return classify_embedding(vec, ref_target, other_centroids, duration_ms=duration_ms)
+    raw_t = cosine_similarity(vec, ref_target)
+    z_t = as_norm_score(vec, ref_target, cohort, top_k=top_k)
+    relax = short_speaker_relax(duration_ms)
+    if not other_centroids:
+        if raw_t >= max(min_raw_target, SOLO_SIM_THRESHOLD - relax) and z_t >= as_norm_target_threshold:
+            return "target_candidate", "T01"
+        return "unknown", None
+    scored_others = [(sid, cosine_similarity(vec, ovec), as_norm_score(vec, ovec, cohort, top_k=top_k))
+                     for sid, ovec in other_centroids]
+    best_sid, best_raw_o, best_z_o = max(scored_others, key=lambda item: item[2])
+    margin_z = z_t - best_z_o
+    if raw_t >= max(min_raw_target, TARGET_SIM_THRESHOLD - relax) and z_t >= as_norm_target_threshold and margin_z >= as_norm_margin:
+        return "target_candidate", "T01"
+    if not best_sid.startswith(GUARD_ID_PREFIX) and best_raw_o >= min_raw_other and best_z_o >= as_norm_other_threshold and -margin_z >= as_norm_margin:
+        return "other", best_sid
+    return "unknown", None
+
+
+def smooth_short_unknowns_temporally(
+    events: list[dict],
+    *,
+    max_gap_ms: int = 350,
+    max_short_ms: int = SHORT_SPEAKER_MS,
+    min_anchor_sim: float = 0.65,
+    min_short_sim: float = 0.38,
+) -> list[dict]:
+    """前後を同一の高確信話者に挟まれた短い継続 UNK 発話だけを安全側で補完する。
+
+    対抗話者側が優位な発話、重複（overlap）、混在（ambiguous）には一切適用しない。
+    """
+    ordered = [dict(ev) for ev in events]
+    n = len(ordered)
+    if n < 3:
+        return ordered
+    for i in range(1, n - 1):
+        cur = ordered[i]
+        if cur.get("role") != "unknown" or cur.get("overlap") or cur.get("ambiguous"):
+            continue
+        dur = int(cur["end_ms"]) - int(cur["start_ms"])
+        if dur > max_short_ms:
+            continue
+        prev_ev, next_ev = ordered[i - 1], ordered[i + 1]
+        prev_sid, next_sid = prev_ev.get("speaker_id"), next_ev.get("speaker_id")
+        if not prev_sid or prev_sid != next_sid:
+            continue
+        if int(cur["start_ms"]) - int(prev_ev["end_ms"]) > max_gap_ms:
+            continue
+        if int(next_ev["start_ms"]) - int(cur["end_ms"]) > max_gap_ms:
+            continue
+        sim_t, sim_o = cur.get("sim_target"), cur.get("sim_other")
+        if prev_sid == "T01":
+            prev_sim = prev_ev.get("sim_target") if prev_ev.get("role") != "target_sample" else 1.0
+            next_sim = next_ev.get("sim_target") if next_ev.get("role") != "target_sample" else 1.0
+            if (prev_sim or 0.0) < min_anchor_sim or (next_sim or 0.0) < min_anchor_sim:
+                continue
+            if sim_t is None or sim_t < min_short_sim:
+                continue
+            if sim_o is not None and sim_t <= sim_o:
+                continue
+            cur["role"] = "target_candidate"
+            cur["speaker_id"] = "T01"
+        else:
+            prev_sim = prev_ev.get("sim_other")
+            next_sim = next_ev.get("sim_other")
+            if (prev_sim or 0.0) < min_anchor_sim or (next_sim or 0.0) < min_anchor_sim:
+                continue
+            if sim_o is None or sim_o < min_short_sim:
+                continue
+            if sim_t is not None and sim_o <= sim_t:
+                continue
+            cur["role"] = "other"
+            cur["speaker_id"] = prev_sid
+    return ordered
 
 
 def labelled_centroids(centroids: list[tuple[str, np.ndarray]]) -> list[tuple[str, np.ndarray]]:

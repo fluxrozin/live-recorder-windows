@@ -95,3 +95,91 @@ def test_source_table_splits_misattribution_and_abstention_by_reason():
     assert result["misattributed"]["reason"] == {"類似度0.65以上": {"utterances": 1, "time_share": 1.0}}
     assert result["target_unk"]["reason"]["1.5秒未満"] == {"utterances": 1, "time_share": 0.25}
     assert result["target_unk"]["reason"]["類似度0.40-0.50"] == {"utterances": 1, "time_share": 0.75}
+
+
+def test_powerset_local_speakers_extracts_pure_segments_and_arbitrary_switches():
+    # 1フレーム=100ms, 50フレーム=5.0秒:
+    # 0.0-1.5s: 局所話者0(class1), 1.5-2.0s: 重複(class4), 2.0-3.2s: 局所話者1(class2), 3.2-4.6s: 局所話者0(class1)
+    logits = np.full((50, 7), -5.0, dtype=np.float32)
+    logits[0:15, 1] = 5.0
+    logits[15:20, 4] = 5.0
+    logits[20:32, 2] = 5.0
+    logits[32:46, 1] = 5.0
+    logits[46:50, 0] = 5.0
+
+    sp, ov, single = audio.powerset_to_local_speakers(logits)
+    assert sp.shape == (50,) and ov.shape == (50,) and single.shape == (50, 3)
+    assert float(ov[16]) > 0.9 and float(single[16].max()) < 0.05
+
+    segs = audio.extract_pure_speaker_segments(single, frame_ms=100.0, min_duration_ms=1_000)
+    assert [(s["local_speaker"], s["start_ms"], s["end_ms"]) for s in segs] == [
+        (0, 0, 1500), (1, 2000, 3200), (0, 3200, 4600),
+    ]
+    switches = audio.detect_local_speaker_switches(single, frame_ms=100.0, min_turn_ms=500)
+    assert [(sw["from_speaker"], sw["to_speaker"]) for sw in switches] == [(0, 1), (1, 0)]
+
+
+def test_anchor_guided_clustering_prevents_chaining_contamination_and_preserves_s01():
+    t_vec = _vector(1.0, 0.0, 0.0)
+    o_vec = _vector(0.0, 1.0, 0.0)
+    bridge = _vector(0.65, 0.65, 0.0)  # 配信者と同席者の中間（連鎖併合の橋渡し）
+    cues = [{"index": i, "start_ms": i * 4000, "end_ms": i * 4000 + 3000, "text": f"発話{i}"} for i in range(1, 12)]
+    embs = {
+        1: t_vec, 2: t_vec, 3: t_vec, 4: t_vec,
+        5: bridge,
+        6: o_vec, 7: o_vec, 8: o_vec, 9: o_vec, 10: o_vec, 11: o_vec,
+    }
+    ref, others = audio.build_anchor_guided_centroids(cues=cues, embeddings=embs, sample_ids=[1, 2], linkage="average")
+    assert audio.cosine_similarity(ref, t_vec) > 0.99
+    assert [sid for sid, _ in others] == ["S01"]
+    assert audio.cosine_similarity(others[0][1], o_vec) > 0.99
+
+
+def test_as_norm_calibrates_common_bgm_shift():
+    # 全発話に共通BGM成分が乗って生コサインが底上げされても、AS-Norm で対象と対抗を識別できること
+    rng = np.random.default_rng(7)
+    dim = 64
+    bgm = np.zeros(dim, dtype=np.float32)
+    t_axis = np.zeros(dim, dtype=np.float32)
+    o_axis = np.zeros(dim, dtype=np.float32)
+    t_axis[0], o_axis[1], bgm[2] = 1.0, 1.0, 1.0
+    ref = audio.l2_normalize(0.7 * t_axis + 0.7 * bgm)
+    other = audio.l2_normalize(0.7 * o_axis + 0.7 * bgm)
+    cohort = np.stack([
+        audio.l2_normalize(0.7 * bgm + 0.7 * audio.l2_normalize(rng.standard_normal(dim).astype(np.float32)))
+        for _ in range(30)
+    ], axis=0)
+    probe_t = audio.l2_normalize(0.68 * t_axis + 0.72 * bgm)
+    probe_o = audio.l2_normalize(0.68 * o_axis + 0.72 * bgm)
+    assert audio.as_norm_score(probe_t, ref, cohort) > audio.as_norm_score(probe_t, other, cohort)
+    assert audio.classify_embedding_as_norm(probe_t, ref, [("S01", other)], cohort) == ("target_candidate", "T01")
+    assert audio.classify_embedding_as_norm(probe_o, ref, [("S01", other)], cohort) == ("other", "S01")
+
+
+def test_temporal_smoothing_rescues_sandwiched_short_unk_safely():
+    events = [
+        {"role": "target_candidate", "speaker_id": "T01", "start_ms": 0, "end_ms": 3000,
+         "overlap": False, "ambiguous": False, "sim_target": 0.75, "sim_other": 0.15},
+        {"role": "unknown", "speaker_id": None, "start_ms": 3100, "end_ms": 4000,
+         "overlap": False, "ambiguous": False, "sim_target": 0.44, "sim_other": 0.18},
+        {"role": "target_candidate", "speaker_id": "T01", "start_ms": 4100, "end_ms": 7000,
+         "overlap": False, "ambiguous": False, "sim_target": 0.72, "sim_other": 0.12},
+        # overlap=True の短発話は絶対に救済しない
+        {"role": "unknown", "speaker_id": None, "start_ms": 7100, "end_ms": 8000,
+         "overlap": True, "ambiguous": False, "sim_target": 0.45, "sim_other": 0.10},
+        {"role": "target_candidate", "speaker_id": "T01", "start_ms": 8100, "end_ms": 11000,
+         "overlap": False, "ambiguous": False, "sim_target": 0.78, "sim_other": 0.10},
+    ]
+    smoothed = audio.smooth_short_unknowns_temporally(events)
+    assert smoothed[1]["role"] == "target_candidate" and smoothed[1]["speaker_id"] == "T01"
+    assert smoothed[3]["role"] == "unknown" and smoothed[3]["speaker_id"] is None
+
+
+def test_step3_2_variants_replay_and_restore_product_globals():
+    t_vec, o_vec = _vector(1, 0, 0), _vector(0, 1, 0)
+    recording = _recording([t_vec, t_vec, t_vec, o_vec, o_vec, o_vec, o_vec])
+    originals = (audio.classify_embedding, audio.build_speaker_centroids, worker.attribute_standard_cues)
+    for name in ("anchor-avg", "anchor-complete", "anchor-avg+smooth", "anchor-avg+asnorm", "anchor-avg+asnorm+smooth"):
+        events, _ = tool.replay(recording, tool.VARIANTS[name], MODELS)
+        assert len(events) == 7
+        assert (audio.classify_embedding, audio.build_speaker_centroids, worker.attribute_standard_cues) == originals

@@ -126,20 +126,24 @@ class Variant:
     constants: 帰属処理の全体で定数を差し替える。
     centroids: `(現行の関数, 呼び出し引数) -> (参照, 対抗重心)`。
     veto: `(発話) -> bool`。真の `T01` 候補は `UNK` にする。
+    as_norm: True のとき録画内埋め込みコホートで AS-Norm 較正分類を使う。
+    postprocess: `(events) -> events`。帰属後の時間連続性スムージング等。
     """
 
     def __init__(self, name: str, *, thresholds: dict | None = None, constants: dict | None = None,
-                 centroids=None, veto=None) -> None:
+                 centroids=None, veto=None, as_norm: bool = False, postprocess=None) -> None:
         self.name, self.thresholds, self.constants = name, thresholds or {}, constants or {}
-        self.centroids, self.veto = centroids, veto
+        self.centroids, self.veto, self.as_norm, self.postprocess = centroids, veto, as_norm, postprocess
 
     @contextlib.contextmanager
-    def applied(self, captured: dict):
+    def applied(self, captured: dict, cohort: np.ndarray | None = None):
         originals = (audio.classify_embedding, audio.build_speaker_centroids, worker.attribute_standard_cues)
         classify, build, attribute = originals
 
         def classify_with(*args, **kwargs):
             with _patched(self.thresholds):
+                if self.as_norm and cohort is not None and cohort.ndim == 2 and cohort.shape[0] >= 5:
+                    return audio.classify_embedding_as_norm(*args, cohort=cohort, **kwargs)
                 return classify(*args, **kwargs)
 
         def build_with(**kwargs):
@@ -164,8 +168,13 @@ def replay(recording: Recording, variant: Variant, models: tuple[Path, Path] | N
     """(発話の一覧, 帰属の内部値)。発話は媒体時刻で、控えの発話と同じ区切り。"""
     models = models or _models()
     duration = round(len(recording.timeline[0]) * recording.timeline[2])
+    cohort = None
+    if variant.as_norm:
+        vecs = [v for v in recording.vectors.values() if v is not None]
+        if vecs:
+            cohort = np.stack([audio.l2_normalize(v) for v in vecs], axis=0)
     captured: dict = {}
-    with variant.applied(captured):
+    with variant.applied(captured, cohort=cohort):
         result = worker.run_worker_pipeline(recording.wav, {
             "standard_cues": recording.cues, "sample_ids": recording.sample_ids, "duration_ms": duration,
             "pyannote_model_file": str(models[0]), "wespeaker_model_file": str(models[1]),
@@ -204,6 +213,8 @@ def replay(recording: Recording, variant: Variant, models: tuple[Path, Path] | N
             if variant.veto and role == "target_candidate" and variant.veto(event, recording, captured):
                 event["role"], event["speaker_id"] = "unknown", None
             events.append(event)
+    if variant.postprocess:
+        events = variant.postprocess(events)
     return events, captured
 
 
@@ -231,6 +242,20 @@ def short_or_overlap(event, _recording, _captured) -> bool:
     return event["overlap"] or event["end_ms"] - event["start_ms"] < audio.SHORT_SPEAKER_MS
 
 
+def anchor_guided_average(_build, kwargs):
+    return audio.build_anchor_guided_centroids(
+        cues=kwargs["cues"], embeddings=kwargs["embeddings"], sample_ids=kwargs["sample_ids"],
+        overlap_ratios=kwargs.get("overlap_ratios"), linkage="average",
+    )
+
+
+def anchor_guided_complete(_build, kwargs):
+    return audio.build_anchor_guided_centroids(
+        cues=kwargs["cues"], embeddings=kwargs["embeddings"], sample_ids=kwargs["sample_ids"],
+        overlap_ratios=kwargs.get("overlap_ratios"), linkage="complete",
+    )
+
+
 VARIANTS = {v.name: v for v in (
     Variant("base"),
     Variant("short-overlap-unk", veto=short_or_overlap),
@@ -245,6 +270,13 @@ VARIANTS = {v.name: v for v in (
     Variant("cluster-0.60+target-0.45+margin-0.20",
             constants={"CLUSTER_SIM_THRESHOLD": 0.60, "CLUSTER_SIM_FALLBACK": 0.55},
             thresholds={"TARGET_SIM_THRESHOLD": 0.45, "SOLO_SIM_THRESHOLD": 0.47, "CONTRAST_MARGIN_THRESHOLD": 0.20}),
+    # Step 3-2 試作候補（アンカー誘導クラスタリング・AS-Norm・安全側時間連続性スムージング）
+    Variant("anchor-avg", centroids=anchor_guided_average),
+    Variant("anchor-complete", centroids=anchor_guided_complete),
+    Variant("anchor-avg+smooth", centroids=anchor_guided_average, postprocess=audio.smooth_short_unknowns_temporally),
+    Variant("anchor-avg+asnorm", centroids=anchor_guided_average, as_norm=True),
+    Variant("anchor-avg+asnorm+smooth", centroids=anchor_guided_average, as_norm=True,
+            postprocess=audio.smooth_short_unknowns_temporally),
 )}
 
 
@@ -333,8 +365,11 @@ def ratio(windows: list[dict], table: dict, metric: str) -> float | None:
 
 def regression_speakers(split_names: list[str], events: dict[str, list[dict]]) -> dict:
     """試聴済みの引用の帰属（重み付き推定には入れない）。正解の話者ごとに T01/S0x/UNK の件数。"""
-    rows = json.loads((KIT / "regression.json").read_text(encoding="utf-8"))
+    reg_path = KIT / "regression.json"
     counts = {truth: {"T01": 0, "S0x": 0, "UNK": 0} for truth in ("T", "O")}
+    if not reg_path.is_file():
+        return counts
+    rows = json.loads(reg_path.read_text(encoding="utf-8"))
     for row in rows:
         if row["recording"] not in split_names or row["speaker"] not in counts:
             continue
@@ -388,14 +423,18 @@ def time_share(events: dict[str, list[dict]]) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
+    global KIT, CACHE
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("command", choices=("prepare", "sources", "sweep", "compare"))
+    parser.add_argument("--kit", type=Path, default=KIT, help="評価キットのフォルダ（新規録画時は別フォルダを指定）")
     parser.add_argument("--split", choices=("dev", "final"), default="dev")
     parser.add_argument("--variants", nargs="+", choices=sorted(VARIANTS), default=list(VARIANTS))
     parser.add_argument("--cluster", choices=("base", "cluster-0.60", "cluster-0.65"), default="base",
                         help="sweep で使うまとまりの作り方")
     args = parser.parse_args(argv)
+    KIT = args.kit
+    CACHE = KIT / "speakers"
     started = time.perf_counter()
     names, _windows, _labels = labelled_windows(args.split)
     recordings = {name: load_recording(name) for name in names}
