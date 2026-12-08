@@ -388,3 +388,41 @@ def test_straddling_cue_overhang_is_not_counted():
     assert counts("いうえ", "あいうえお", 1, 1) == (0, 0, 0)
     assert counts("いうえ", "あいうえお") == (0, 2, 0)
     assert counts("あいうえ", "あいうえ", 2, 2) == (0, 0, 0)
+
+
+def test_boundary_fragmentation_detects_over_splitting_and_low_iou():
+    method = score_tool.Method()
+    # 正解 [1000, 4000]（3秒）を3つの1秒cueへ細切れに分割したケース（両端誤差は0だが断片化=3, IoU=1/3）
+    method.cues["r"] = [
+        {"start_ms": 1000, "end_ms": 2000},
+        {"start_ms": 2000, "end_ms": 3000},
+        {"start_ms": 3000, "end_ms": 4000},
+    ]
+    window = {"id": "w1", "recording": "r", "weight": 1.0}
+    labels = {"w1": {"speaker": "T", "boundaries": [[1000, 4000]]}}
+    assert score_tool.boundary_errors(window, labels["w1"], method) == [(0, 0)]
+    frag = score_tool.compare_boundaries([window], labels, [method], ["A"], replicates=1, seed=1)["fragmentation"]["A"]
+    assert frag["mean_cues_per_utterance"] == 3.0
+    assert frag["multi_cue_utterances"] == 1
+    assert frag["mean_best_iou"] == pytest.approx(1 / 3, abs=1e-3)
+
+
+def test_regression_gate_cli_passes_on_improvement_and_fails_on_regression(tmp_path, capsys):
+    m = _score_material(tmp_path)
+    # A->B は CER・境界とも改善（悪化なし）→ 終了コード 0
+    rc_ok = tool.main([
+        "score", "--kit", str(m["out"]), "--labels", str(m["labels"]),
+        "--a", str(m["a"]), "--b", str(m["b"]), "--replicates", "200", "--gate",
+    ])
+    ok_out = json.loads(capsys.readouterr().out)
+    assert rc_ok == 0 and ok_out["regression_gate"]["passed"] is True
+
+    # B->A は CER・境界とも悪化 → 終了コード 1
+    rc_ng = tool.main([
+        "score", "--kit", str(m["out"]), "--labels", str(m["labels"]),
+        "--a", str(m["b"]), "--b", str(m["a"]), "--replicates", "200", "--gate",
+    ])
+    ng_out = json.loads(capsys.readouterr().out)
+    assert rc_ng == 1 and ng_out["regression_gate"]["passed"] is False
+    assert "text.cer" in ng_out["regression_gate"]["regressed"]
+    assert "boundary.start_median_ms" in ng_out["regression_gate"]["regressed"]

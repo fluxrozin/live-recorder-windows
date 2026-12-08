@@ -3029,6 +3029,10 @@ class SubtitlePipeline:
             "ext_total": len(filtered),
             "ext_speech_total": sum(1 for e in events if e["kind"] == "speech"),
             "ext_comment_total": sum(1 for e in events if e["kind"] == "comment"),
+            "ext_other_speakers": sorted({
+                str(e["speaker_id"]) for e in events
+                if e["kind"] == "speech" and e["role"] == "other" and e.get("speaker_id")
+            }),
         }
 
     def speech_preview(self, segment_id: str, cue_index: int, generation: str, *, check_only: bool = False) -> bytes | None:

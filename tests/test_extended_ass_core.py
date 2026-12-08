@@ -929,3 +929,31 @@ def test_packet_start_uses_minimum_pts_across_b_frame_reordering(monkeypatch, tm
         lambda *_a, **_k: {"packets": [{"pts_time": "0.133"}, {"pts_time": "0.067"}, {"pts_time": "0.000"}]},
     )
     assert tools._packet_start(tmp_path / "bframes.mp4", "v:0", 5.0) == 0.0
+
+
+def test_extended_ass_view_filters_by_individual_other_speaker_and_unk_reason():
+    from live_recorder_windows.extended_ass_view import filter_events, is_valid_speaker_filter
+
+    assert is_valid_speaker_filter("S01") and is_valid_speaker_filter("unknown_short") and is_valid_speaker_filter("unknown_other")
+    assert not is_valid_speaker_filter("S1") and not is_valid_speaker_filter("T01")
+    events = [
+        {"kind": "speech", "role": "target_candidate", "speaker_id": "T01", "speaker_short": False,
+         "op": "standard", "speaker_uncertain": False, "asr_uncertain": False, "overlap": False,
+         "ambiguous": False, "sample_flagged": False, "body": "本人"},
+        {"kind": "speech", "role": "other", "speaker_id": "S01", "speaker_short": False,
+         "op": "standard", "speaker_uncertain": False, "asr_uncertain": False, "overlap": False,
+         "ambiguous": False, "sample_flagged": False, "body": "同席1"},
+        {"kind": "speech", "role": "other", "speaker_id": "S02", "speaker_short": False,
+         "op": "standard", "speaker_uncertain": False, "asr_uncertain": False, "overlap": False,
+         "ambiguous": False, "sample_flagged": False, "body": "同席2"},
+        {"kind": "speech", "role": "unknown", "speaker_id": None, "speaker_short": True,
+         "op": "standard", "speaker_uncertain": True, "asr_uncertain": False, "overlap": False,
+         "ambiguous": False, "sample_flagged": False, "body": "短い不明"},
+        {"kind": "speech", "role": "unknown", "speaker_id": None, "speaker_short": False,
+         "op": "standard", "speaker_uncertain": True, "asr_uncertain": False, "overlap": False,
+         "ambiguous": True, "sample_flagged": False, "body": "競合不明"},
+    ]
+    assert [e["body"] for e in filter_events(events, speaker="S01")] == ["同席1"]
+    assert [e["body"] for e in filter_events(events, speaker="S02")] == ["同席2"]
+    assert [e["body"] for e in filter_events(events, speaker="unknown_short")] == ["短い不明"]
+    assert [e["body"] for e in filter_events(events, speaker="unknown_other")] == ["競合不明"]

@@ -267,6 +267,8 @@ def main(argv: list[str] | None = None) -> int:
     p_score.add_argument("--split", choices=("dev", "final", "all"), default="dev")
     p_score.add_argument("--replicates", type=int, default=2000)
     p_score.add_argument("--out", type=Path, help="結果JSONの保存先（本文は含まない）")
+    p_score.add_argument("--gate", action="store_true",
+                         help="2方式比較で主要指標に悪化判定があれば終了コード1で落とす最小回帰ゲート")
     args = parser.parse_args(argv)
     if args.command == "kit":
         data_root = speech_eval_kit.default_data_root()
@@ -299,11 +301,17 @@ def main(argv: list[str] | None = None) -> int:
                 split=args.split, replicates=args.replicates)
         except ValueError as exc:
             parser.error(str(exc))
+        exit_code = 0
+        if args.gate:
+            gate = speech_eval_score.regression_gate(result)
+            result["regression_gate"] = gate
+            if not gate["passed"]:
+                exit_code = 1
         text = json.dumps(result, ensure_ascii=False, indent=2)
         if args.out:
             args.out.write_text(text, encoding="utf-8")
         print(text)
-        return 0
+        return exit_code
     if args.command == "compare":
         print(json.dumps(compare(args.reference, args.candidates), ensure_ascii=False, indent=2))
         return 0

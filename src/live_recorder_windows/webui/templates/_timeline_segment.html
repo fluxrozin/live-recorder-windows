@@ -21,7 +21,12 @@
       <option value="all"{{ ' selected' if speaker == 'all' }}>すべての話者</option>
       <option value="target"{{ ' selected' if speaker == 'target' }}>対象話者（T01）</option>
       <option value="other"{{ ' selected' if speaker == 'other' }}>その他の話者</option>
-      <option value="unknown"{{ ' selected' if speaker == 'unknown' }}>話者不明</option>
+      {% for sid in ext_other_speakers or [] %}
+      <option value="{{ sid }}"{{ ' selected' if speaker == sid }}>{{ sid }} 候補のみ</option>
+      {% endfor %}
+      <option value="unknown"{{ ' selected' if speaker == 'unknown' }}>話者不明（すべて）</option>
+      <option value="unknown_short"{{ ' selected' if speaker == 'unknown_short' }}>話者不明（短発話）</option>
+      <option value="unknown_other"{{ ' selected' if speaker == 'unknown_other' }}>話者不明（声不一致・競合）</option>
       <option value="comment"{{ ' selected' if speaker == 'comment' }}>コメント</option>
     </select>
     <select class="select select-sm" id="cue-op" name="op" aria-label="処理">

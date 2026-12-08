@@ -8,9 +8,15 @@ from __future__ import annotations
 import re
 
 _TIME_RE = re.compile(r"^(\d+):(\d{2}):(\d{2})\.(\d{2})$")
+_OTHER_SPEAKER_RE = re.compile(r"^S\d{2}$")
 _SPEECH_OPS = {"split": "split", "comp": "partial_complement", "new": "new", "ovl": "overlap"}
-EVENT_SPEAKERS = ("all", "target", "other", "unknown", "comment")
+EVENT_SPEAKERS = ("all", "target", "other", "unknown", "unknown_short", "unknown_other", "comment")
 EVENT_OPS = ("all", "edited", "uncertain")
+
+
+def is_valid_speaker_filter(value: str) -> bool:
+    """拡張ASSビューの話者フィルタ値として妥当か（固定分類または S01/S02 等の個別ID）。"""
+    return value in EVENT_SPEAKERS or bool(_OTHER_SPEAKER_RE.fullmatch(value))
 
 
 def _ass_ms(value: str) -> int | None:
@@ -192,7 +198,7 @@ def filter_events(events: list[dict], *, speaker: str = "all", op: str = "all", 
         kind = event["kind"]
         if speaker == "comment" and kind != "comment":
             continue
-        if speaker in ("target", "other", "unknown"):
+        if speaker in ("target", "other", "unknown", "unknown_short", "unknown_other") or _OTHER_SPEAKER_RE.fullmatch(speaker):
             if kind != "speech":
                 continue
             role = event["role"]
@@ -201,6 +207,12 @@ def filter_events(events: list[dict], *, speaker: str = "all", op: str = "all", 
             if speaker == "other" and role != "other":
                 continue
             if speaker == "unknown" and role != "unknown":
+                continue
+            if speaker == "unknown_short" and not (role == "unknown" and event["speaker_short"]):
+                continue
+            if speaker == "unknown_other" and not (role == "unknown" and not event["speaker_short"]):
+                continue
+            if _OTHER_SPEAKER_RE.fullmatch(speaker) and not (role == "other" and event.get("speaker_id") == speaker):
                 continue
         if op == "edited" and not (kind == "speech" and event["op"] != "standard"):
             continue

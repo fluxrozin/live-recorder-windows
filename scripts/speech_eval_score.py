@@ -225,6 +225,25 @@ def boundary_errors(window: dict, label: dict, method: Method) -> list[tuple[int
     ]
 
 
+def boundary_fragmentation(window: dict, label: dict, method: Method) -> list[tuple[int, float] | None]:
+    """正解の発話ごとの (重なったcue数, 最長一致cueとのIoU)。過剰分割の検出漏れを防ぐ補助指標。"""
+    cues = method.cues.get(window["recording"], [])
+    result: list[tuple[int, float] | None] = []
+    for start, end in label.get("boundaries") or []:
+        hits = [c for c in cues if overlap_ms(c["start_ms"], c["end_ms"], start, end) > min(100, (end - start) // 2)]
+        if not hits:
+            result.append(None)
+            continue
+        best_iou = 0.0
+        for cue in hits:
+            inter = overlap_ms(cue["start_ms"], cue["end_ms"], start, end)
+            union = max(cue["end_ms"], end) - min(cue["start_ms"], start)
+            if union > 0:
+                best_iou = max(best_iou, inter / union)
+        result.append((len(hits), best_iou))
+    return result
+
+
 def alignment_values(window: dict, method: Method) -> dict[str, tuple[float, float]]:
     """窓の cue のうち語時刻と対応できた割合（ラベル不要。出所が分かる cue だけを数える）。"""
     sources = [c.get("timing_source") for c in method.window_cues(window)]
@@ -457,6 +476,26 @@ def compare_boundaries(
             ),
         }
     result["per_method_all_matched"] = per_method
+
+    # 補助：1正解発話あたりの対応cue数（断片化率）と最長一致IoU（全方式で対応が付いた発話）
+    frag_tables = [{w["id"]: boundary_fragmentation(w, labels[w["id"]], m) for w in marked} for m in methods]
+    fragmentation: dict[str, dict] = {}
+    for name, ftable in zip(names, frag_tables):
+        items = [
+            ftable[w["id"]][idx]
+            for w in marked
+            for idx in range(len(ftable[w["id"]]))
+            if ftable[w["id"]][idx] is not None and all(t[w["id"]][idx] is not None for t in errors)
+        ]
+        if items:
+            fragmentation[name] = {
+                "mean_cues_per_utterance": round(sum(c for c, _ in items) / len(items), 3),
+                "multi_cue_utterances": sum(1 for c, _ in items if c >= 2),
+                "mean_best_iou": round(sum(iou for _, iou in items) / len(items), 4),
+            }
+        else:
+            fragmentation[name] = {"mean_cues_per_utterance": None, "multi_cue_utterances": 0, "mean_best_iou": None}
+    result["fragmentation"] = fragmentation
     return result
 
 
@@ -630,6 +669,39 @@ def run_speaker_score(
             ("target", "T"), ("other", "O"), ("mixed", "M"), ("no_speech", "N"), ("undecidable", "?"))}},
         "metrics": compare_ratios(windows, tables, names, replicates=replicates, seed=seed),
     }
+
+
+GATE_METRICS: tuple[tuple[str, str], ...] = (
+    ("text", "cer"),
+    ("text", "hallucinated_window_rate"),
+    ("text", "missed_window_rate"),
+    ("boundary", "start_median_ms"),
+    ("boundary", "end_median_ms"),
+    ("boundary", "start_p95_ms"),
+    ("boundary", "end_p95_ms"),
+    ("boundary", "edges_ge_1000ms_count"),
+    ("speaker", "target_misattribution"),
+    ("speaker", "speaker_misattribution"),
+    ("speaker", "target_recall"),
+    ("speaker", "speaker_recall"),
+)
+
+
+def regression_gate(
+    score_result: dict, *, metrics: tuple[tuple[str, str], ...] = GATE_METRICS,
+) -> dict:
+    """2方式比較の結果で主要指標に「悪化」判定が無いかを検査する最小回帰ゲート。"""
+    checked: list[str] = []
+    regressed: list[str] = []
+    for section, name in metrics:
+        entry = (score_result.get(section) or {}).get(name)
+        if not isinstance(entry, dict) or "verdict" not in entry:
+            continue
+        label = f"{section}.{name}"
+        checked.append(label)
+        if entry["verdict"] == "悪化":
+            regressed.append(label)
+    return {"passed": not regressed, "regressed": regressed, "checked": checked}
 
 
 # --- score ----------------------------------------------------------------------

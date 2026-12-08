@@ -34,7 +34,7 @@ from . import settings_meta as meta
 from . import streamers as streamer_svc
 from .configuration import CHOICES, configured_path, normalize_operating_config, read_toml, validate
 from .database import broadcasts, comments, segments, sessions, streamers
-from .extended_ass_view import EVENT_OPS, EVENT_SPEAKERS
+from .extended_ass_view import EVENT_OPS, EVENT_SPEAKERS, is_valid_speaker_filter
 from .files import checked_local_path
 from .folder_dialog import FolderDialogBusy, pick_folder
 from .host_resources import sample_resources
@@ -1689,7 +1689,7 @@ class Web:
         view = params.get("view") or "combined"
         speaker = params.get("speaker") or "all"
         op = params.get("op") or "all"
-        if view not in {"combined", "extended"} or speaker not in EXT_EVENT_SPEAKERS or op not in EXT_EVENT_OPS:
+        if view not in {"combined", "extended"} or not is_valid_speaker_filter(speaker) or op not in EXT_EVENT_OPS:
             raise Rejected(422, "表示の指定が不正です")
         raw_offset = params.get("sync_offset_ms")
         preview = None
@@ -1734,7 +1734,7 @@ class Web:
             ext_view = self.service.subtitles.read_extended_timeline(
                 segment_id, query=q, speaker=speaker, op=op, page=page, size=size,
             ) or {"ext_reason": "unavailable", "ext_header": {}, "ext_rows": [], "ext_total": 0,
-                  "ext_speech_total": 0, "ext_comment_total": 0}
+                  "ext_speech_total": 0, "ext_comment_total": 0, "ext_other_speakers": []}
             for row in ext_view["ext_rows"]:
                 if row["kind"] == "comment" and row.get("author_row") is not None:
                     source = row["author_row"]
