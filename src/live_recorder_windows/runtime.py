@@ -68,6 +68,30 @@ def is_owned_process_alive(endpoint: dict) -> tuple[bool, int | None]:
     return True, pid
 
 
+def is_recorded_process_gone(endpoint: dict) -> bool:
+    """Confirm the recorded Windows process has exited, including when its PID was reused."""
+    pid, expected = endpoint.get("pid"), endpoint.get("pid_created_at")
+    if sys.platform != "win32" or type(pid) is not int or not 0 < pid <= 0xFFFFFFFF:
+        return False
+    if type(expected) is not int or expected <= 0:
+        return False
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    handle = ctypes.c_void_p(kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, pid))
+    if not handle:
+        return ctypes.get_last_error() == 87  # ERROR_INVALID_PARAMETER: no process with this PID
+    try:
+        result = kernel32.WaitForSingleObject(handle, 0)
+        if result == 0:  # WAIT_OBJECT_0: the process terminated
+            return True
+        if result != 258:  # WAIT_TIMEOUT: the process is still running
+            return False
+        actual = _live_process_creation_time(kernel32, handle)
+        return actual is not None and actual != expected
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def terminate_owned_process(endpoint: dict, *, confirm_current, wait_ms: int = 5000) -> bool:
     """Terminate an owned backend process after verifying PID and creation time."""
     pid, created = endpoint.get("pid"), endpoint.get("pid_created_at")

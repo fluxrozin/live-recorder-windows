@@ -72,6 +72,16 @@ def file_identity(path: Path) -> tuple[int, int]:
     return _identity(checked_local_path(path).stat(), path)
 
 
+@contextmanager
+def open_owned_for_update(path: Path, expected_id: tuple[int, int]):
+    """Hold the destination open without delete sharing before writing any bytes."""
+    path = checked_local_path(path)
+    with _owned_handle(path.parent, directory=True) as (_, _, directory), path.open("r+b") as stream:
+        if directory.st_dev != expected_id[0] or _identity(os.fstat(stream.fileno()), path) != expected_id:
+            raise ValueError("書込先のファイル実体が確認時点と一致しません")
+        yield stream
+
+
 def owned_file_size(path: Path, expected_id: tuple[int, int]) -> int:
     info = checked_local_path(path).stat()
     return info.st_size if _identity(info, path) == expected_id else 0
@@ -93,7 +103,8 @@ def _owned_handle(path: Path, *, directory=False, pinned_input=False, pinned_out
     api.CreateFileW.restype = wintypes.HANDLE
     api.SetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
     api.CloseHandle.argtypes = [wintypes.HANDLE]
-    access = 0xA0 if directory else (0x80 if pinned_input or pinned_output else 0x10080)
+    # データアクセスを要求しない属性専用ハンドルでは、Windowsが共有モードを強制しない。
+    access = 0xA0 if directory else (0x80000000 if pinned_input else 0x80 if pinned_output else 0x10080)
     flags = 0x02200000 if directory else 0x00200000  # BACKUP_SEMANTICS / OPEN_REPARSE_POINT
     handle = api.CreateFileW(str(path), access, 3 if directory or pinned_output else 1, None, 3, flags, None)
     if handle == ctypes.c_void_p(-1).value:

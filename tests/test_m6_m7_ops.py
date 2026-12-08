@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -19,11 +21,15 @@ from live_recorder_windows.configuration import read_toml, validate
 from live_recorder_windows.database import broadcasts, comments, open_database, segments, sessions
 from live_recorder_windows.files import file_identity
 from live_recorder_windows.maintenance import (
+    archive_delete_phase,
+    archive_delete_status,
     backup_database,
+    delete_archive,
     diagnose,
     execute_stopped_restore,
     inspect_restore_candidate,
     list_deleted_archive_ids,
+    record_deleted_archive,
 )
 from live_recorder_windows.media import MediaTools
 from live_recorder_windows.retry_budget import get_budget, reserve_attempt, suppress_broadcast_auto
@@ -198,6 +204,152 @@ def test_archive_delete_reconcile_backup_restore_and_diagnose(tmp_path):
     write_new(owner_file, json_bytes({"project_root": str(tmp_path / "other-root")}))
     bad_diag, bad_code = diagnose(target)
     assert bad_code == 3 and bad_diag["status"] == "target_mismatch"
+
+
+def _archive_for_restore(db_path, video, subtitle, *, naming_directory=None, srt_identity=None):
+    now = datetime.now(UTC).isoformat()
+    sid = "3" * 32
+    volume, file_id = file_identity(video)
+    srt_volume, srt_file = file_identity(subtitle) if srt_identity is None else srt_identity
+    engine = open_database(db_path, 5000)
+    try:
+        with engine.begin() as conn:
+            bid = conn.execute(broadcasts.insert().values(
+                platform="fixture", external_id="restore", account="fixture", title="sample",
+            )).inserted_primary_key[0]
+            conn.execute(sessions.insert().values(
+                id=sid, broadcast_id=bid, started_at=now, ended_at=now, converged_at=now,
+                recording_state="valid", comment_state="complete", mode="instant",
+                naming_directory=str(naming_directory) if naming_directory else None,
+            ))
+            conn.execute(segments.insert().values(
+                id=sid, session_id=sid, state="valid", temporary_path=str(video.with_suffix(".part")),
+                path=str(video), volume_id=str(volume), file_id=str(file_id), duration_ms=2000,
+                srt_path=str(subtitle), srt_volume_id=str(srt_volume) if srt_volume else None,
+                srt_file_id=str(srt_file) if srt_file else None, srt_state="valid", raw_retained=False,
+            ))
+    finally:
+        engine.dispose()
+    return sid
+
+
+@pytest.mark.parametrize(("location", "media_change", "restore_state", "segment_state"), [
+    ("old", None, "restored", "valid"),
+    ("current", None, "restored", "valid"),
+    ("legacy", None, "restored", "valid"),
+    ("old", "missing-video", "restored", "held"),
+    ("current", "missing-subtitle", "restored", "held"),
+    ("current", "missing-subtitle-id", "restored", "held"),
+    ("current", "mismatched-subtitle-id", "restored", "held"),
+    ("outside-session", None, "rolled_back", None),
+    ("control", None, "rolled_back", None),
+    ("data", None, "rolled_back", None),
+    ("state", None, "rolled_back", None),
+])
+def test_stopped_restore_checks_session_media(tmp_path, location, media_change, restore_state, segment_state):
+    root = tmp_path.resolve() / "inst"
+    prepare_dedicated(Path.cwd(), root, 18092)
+    target = Target.resolve(root)
+    _, settings = target.load()
+    data, state, recording = target.directories(settings)
+    data.mkdir()
+    db_path = data / "live-recorder.sqlite3"
+    open_database(db_path, 5000).dispose()
+
+    media_root = {
+        "old": root / "previous-recordings",
+        "outside-session": root / "other-recordings",
+        "control": target.control,
+        "data": data,
+        "state": state,
+    }.get(location, recording)
+    directory = media_root / "fixture" / "2026-11-27"
+    directory.mkdir(parents=True)
+    video = directory / "fixture_20261127_120000_tiktok_live_seg001.mp4"
+    subtitle = video.with_suffix(".srt")
+    video.write_bytes(b"fixture video")
+    subtitle.write_bytes(b"fixture subtitle")
+    naming_directory = directory
+    if location == "legacy":
+        naming_directory = None
+    elif location == "outside-session":
+        naming_directory = recording / "fixture" / "2026-11-27"
+    srt_identity = None
+    if media_change == "missing-subtitle-id":
+        srt_identity = (file_identity(subtitle)[0], None)
+    elif media_change == "mismatched-subtitle-id":
+        srt_identity = file_identity(video)
+    candidate = tmp_path / "archive.sqlite3"
+    _archive_for_restore(candidate, video, subtitle, naming_directory=naming_directory, srt_identity=srt_identity)
+    if media_change == "missing-video":
+        video.unlink()
+    elif media_change == "missing-subtitle":
+        subtitle.unlink()
+
+    result = execute_stopped_restore(target, candidate)
+    assert result["state"] == restore_state, result
+    if restore_state == "restored":
+        assert result["media_held"] == (segment_state == "held")
+    engine = open_database(db_path, 5000)
+    try:
+        with engine.connect() as conn:
+            assert conn.scalar(segments.select().with_only_columns(segments.c.state)) == segment_state
+    finally:
+        engine.dispose()
+    if media_change != "missing-video":
+        assert video.read_bytes() == b"fixture video"
+    if media_change != "missing-subtitle":
+        assert subtitle.read_bytes() == b"fixture subtitle"
+
+
+def test_restore_preserves_interrupted_archive_deletion_for_retry(tmp_path):
+    root = tmp_path.resolve() / "inst"
+    prepare_dedicated(Path.cwd(), root, 18092)
+    target = Target.resolve(root)
+    _, settings = target.load()
+    data, _, recording = target.directories(settings)
+    data.mkdir()
+    db_path = data / "live-recorder.sqlite3"
+    video = recording / "fixture.mp4"
+    subtitle = recording / "fixture_comment.srt"
+    video.write_bytes(b"fixture video")
+    subtitle.write_bytes(b"fixture subtitle")
+    sid = _archive_for_restore(db_path, video, subtitle)
+    candidate = tmp_path / "archive.sqlite3"
+    backup_database(db_path, candidate)
+    record_deleted_archive(target.control, sid, "fixture", "fixture", phase="started")
+    video.unlink()
+
+    assert sid not in list_deleted_archive_ids(target.control)
+    result = execute_stopped_restore(target, candidate)
+    assert result["state"] == "restored" and result["purged_deleted_archives"] == 0
+    assert archive_delete_phase(target.control, sid) == "started"
+    assert subtitle.read_bytes() == b"fixture subtitle"
+    engine = open_database(db_path, 5000)
+    try:
+        with engine.connect() as conn:
+            session = conn.execute(sessions.select()).one()
+            part = dict(conn.execute(segments.select()).mappings().one())
+        assert session.id == sid and part["state"] == "held"
+        status = archive_delete_status(target.control, {
+            "id": session.id, "active": False, "ended_at": session.ended_at, "segments": [part],
+        })
+        assert status["state"] == "incomplete" and status["allowed"]
+        assert part["deletion_media"] == "absent"
+        deletion = delete_archive(engine, target.control, sid, active_session_ids=set())
+        assert deletion["removed_files"] == 1
+        assert not subtitle.exists()
+        assert archive_delete_phase(target.control, sid) == "completed"
+        assert list_deleted_archive_ids(target.control) == {sid}
+    finally:
+        engine.dispose()
+
+
+def test_deleted_archive_ids_include_legacy_completed_rows(tmp_path):
+    with closing(sqlite3.connect(tmp_path / "preservation.sqlite3")) as db, db:
+        db.execute("CREATE TABLE deleted_archives(session_id TEXT PRIMARY KEY)")
+        db.execute("INSERT INTO deleted_archives VALUES ('old-session')")
+    assert list_deleted_archive_ids(tmp_path) == {"old-session"}
 
 
 @pytest.mark.serial

@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+import tomlkit
 from fastapi.testclient import TestClient
 
 from live_recorder_windows.database import broadcasts, comments, open_database, segments, sessions
@@ -26,11 +27,15 @@ def _free_port() -> int:
 
 
 @pytest.fixture
-def web(tmp_path):
+def web(tmp_path, request):
     port = _free_port()
     root = tmp_path.resolve() / "inst"
     prepare_dedicated(Path.cwd(), root, port)
     target = Target.resolve(root)
+    if getattr(request, "param", None) == "legacy_backup_config":
+        document = tomlkit.parse(target.config.read_text(encoding="utf-8"))
+        del document["paths"]["backup_dir"]
+        target.config.write_bytes(tomlkit.dumps(document).encode("utf-8"))
     _, settings = target.load()
     data, state, recording = target.directories(settings)
     for d in (data, state, recording):
@@ -151,6 +156,27 @@ def _put(web, **body):
 def test_settings_revision_is_the_hash_of_the_config_file(web):
     revision, _ = _settings_state(web)
     assert revision == hashlib.sha256(web.target.config.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("web", ["legacy_backup_config"], indirect=True)
+def test_settings_save_backup_directory_in_legacy_config(web):
+    raw = web.target.config.read_bytes()
+    revision, _ = _settings_state(web)
+    assert revision == hashlib.sha256(raw).hexdigest()
+    backup_dir = web.data_dir / "custom-backups"
+    values = {"paths.backup_dir": str(backup_dir)}
+
+    saved = _put(web, revision=revision, values=values)
+    assert saved.status_code == 200
+    current_revision, settings = _settings_state(web)
+    assert current_revision == saved.json()["revision"] == web.config_generation
+    assert settings["values"]["paths.backup_dir"] == str(backup_dir)
+    assert settings["effective"]["paths.backup_dir"] == str(backup_dir)
+    assert _put(web, revision=revision, values=values).status_code == 409
+
+    created = web.client.post("/api/v1/backups", headers=web.h)
+    assert created.status_code == 201
+    assert (backup_dir / created.json()["name"]).is_file()
 
 
 @pytest.mark.parametrize(

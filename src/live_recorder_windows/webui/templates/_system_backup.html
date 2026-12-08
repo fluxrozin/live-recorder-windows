@@ -2,7 +2,7 @@
 {% set bk = backup %}
 <section class="section" aria-labelledby="backup-title">
   <div class="section-head"><h2 id="backup-title">DBのバックアップ</h2>
-    <span class="sub muted">1日1回自動で取り、新しい{{ bk.keep }}世代を残します</span><span class="spacer"></span>
+    <span class="sub muted">1日1回自動で取り、所有を確認できた新しい{{ bk.keep }}世代を残します</span><span class="spacer"></span>
     <button type="button" class="btn btn-sm" id="backup-now"{{ ' disabled' if bk.staged or bk.restore_pending }}>今すぐバックアップ</button></div>
   <div class="card">
     <dl class="kv2">

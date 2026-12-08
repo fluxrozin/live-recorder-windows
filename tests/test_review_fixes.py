@@ -61,6 +61,7 @@ def test_r01_pending_restore_marker_blocks_start_and_allows_rollback(tmp_path):
     data, state, _ = target.directories(settings)
     data.mkdir(parents=True, exist_ok=True)
     state.mkdir(parents=True, exist_ok=True)
+    write_new(data / ".live-recorder-owner.json", json_bytes({"project_root": str(root), "path": str(data)}))
     db_path = data / "live-recorder.sqlite3"
     open_database(db_path, 5000).dispose()
 

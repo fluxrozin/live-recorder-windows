@@ -1927,6 +1927,7 @@ class Web:
             await asyncio.to_thread(
                 maint_svc.stage_backup_restore, target, self.service.settings,
                 instance_id=self.service.instance_id, config_revision=self.service.config_generation or "", name=name,
+                active_data_dir=self.service.data_dir,
             )
         except FileNotFoundError as exc:
             raise Rejected(404, str(exc)) from None
@@ -1934,12 +1935,17 @@ class Web:
             raise Rejected(422, str(exc)) from None
         except RuntimeError as exc:
             raise Rejected(409, str(exc)) from None
+        except OSError as exc:
+            raise Rejected(409, "復元候補または復元先の実体を確認できません。状態を確認して再試行してください") from exc
         logger.info("database restore staged backup=%s", name)
         self.service.events.notify("system")
         return {"state": "staged", "name": name}
 
     async def api_backup_restore_cancel(self, request: Request):
-        cancelled = await asyncio.to_thread(maint_svc.cancel_staged_restore, self.service.target)
+        try:
+            cancelled = await asyncio.to_thread(maint_svc.cancel_staged_restore, self.service.target)
+        except (OSError, ValueError) as exc:
+            raise Rejected(409, "復元要求を取り消せませんでした。最新の状態を確認してください") from exc
         if cancelled:
             logger.info("database restore request cancelled")
             self.service.events.notify("system")
@@ -2084,8 +2090,8 @@ class Web:
             raise Rejected(409, "設定ファイルがプロセス外で変更されています。停止して内容を確認してから再起動してください")
         document = tomlkit.parse(raw.decode("utf-8"))
         defaults = read_toml(target.root / "config.toml")[1]
-        updater(document, raw)
         normalize_operating_config(document, defaults)
+        updater(document, raw)
         merged = document.unwrap()
         validate(merged, defaults)
         target.directories(merged)
@@ -2153,7 +2159,10 @@ class Web:
             for path_key in ("paths.recording_root", "paths.backup_dir"):
                 if path_key in values:
                     try:
-                        checked_local_path(configured_path(meta.lookup(after, path_key)))
+                        if path_key == "paths.backup_dir":
+                            maint_svc.backup_directory(self.service.target, after)
+                        else:
+                            checked_local_path(configured_path(meta.lookup(after, path_key)))
                     except (ValueError, OSError) as exc:
                         raise Rejected(422, "入力を確認してください", fields={path_key: str(exc)}) from exc
 

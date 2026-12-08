@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import socket
+import subprocess
 import sys
 from pathlib import Path
 
@@ -10,7 +12,7 @@ import pytest
 
 from live_recorder_windows import recovery
 from live_recorder_windows.files import write_new
-from live_recorder_windows.runtime import Target, json_bytes, prepare_dedicated
+from live_recorder_windows.runtime import Busy, Target, exclusive, json_bytes, prepare_dedicated, process_creation_time
 
 
 def _free_port() -> int:
@@ -102,6 +104,69 @@ def test_clear_stale_refuses_while_maintenance_or_restore_is_pending(target):
     with pytest.raises(ValueError, match="保守・復元"):
         recovery.clear_stale(target)
     assert target.endpoint.exists()
+
+
+@pytest.fixture
+def dead_process():
+    with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE) as child:
+        created = process_creation_time(child.pid)
+        assert created is not None
+        child.stdin.close()
+        child.wait(timeout=10)
+        return {"pid": child.pid, "pid_created_at": created}
+
+
+def _staged_restore(target, **overrides):
+    request = {
+        "kind": "restore", "project_root": str(target.root), "instance_id": "gen-1",
+        "candidate_path": str(target.root / "backup.sqlite3"), **overrides,
+    }
+    write_new(target.maint_request_file, json_bytes(request))
+
+
+def test_clear_stale_cancels_restore_requested_for_dead_backend(target, dead_process):
+    _endpoint(target, **dead_process)
+    _staged_restore(target)
+    write_new(target.stop_file, json_bytes({"instance_id": "gen-1"}))
+
+    report = recovery.inspect(target)
+    assert report["stale_runtime_state"] is True and report["runtime_instance_id"] == "gen-1"
+    with pytest.raises(ValueError):
+        recovery.clear_stale(target)
+    with pytest.raises(ValueError):
+        recovery.stop_unresponsive(target, expect_instance="gen-1")
+    with pytest.raises(ValueError, match="起動世代"):
+        recovery.clear_stale(target, expect_instance="gen-2")
+
+    result = recovery.clear_stale(target, expect_instance="gen-1")
+    assert set(result["removed"]) == {"maintenance-request.json", "endpoint.json", "stop.json"}
+    assert recovery.inspect(target)["reason"] == "ready"
+
+
+@pytest.mark.parametrize("blocked_by", ["active", "unknown_process", "locked", "marker", "other_generation", "foreign_owner"])
+def test_clear_stale_keeps_restore_request_without_all_safety_checks(target, dead_process, blocked_by):
+    if blocked_by == "active":
+        dead_process = {"pid": os.getpid(), "pid_created_at": process_creation_time(os.getpid())}
+    elif blocked_by == "unknown_process":
+        dead_process = {}
+    _endpoint(target, **dead_process)
+    if blocked_by == "other_generation":
+        _staged_restore(target, instance_id="gen-2")
+    elif blocked_by == "foreign_owner":
+        _staged_restore(target, project_root=str(target.root.parent))
+    else:
+        _staged_restore(target)
+    if blocked_by == "marker":
+        write_new(target.restore_marker, json_bytes({}))
+
+    if blocked_by == "locked":
+        with exclusive(target.run_lock, create=True), pytest.raises(Busy):
+            recovery.clear_stale(target, expect_instance="gen-1")
+    else:
+        assert recovery.inspect(target)["stale_runtime_state"] is False
+        with pytest.raises(ValueError):
+            recovery.clear_stale(target, expect_instance="gen-1")
+    assert target.endpoint.exists() and target.maint_request_file.exists()
 
 
 def test_stop_unresponsive_with_free_lock_only_clears_files(target):

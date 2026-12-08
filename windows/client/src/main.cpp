@@ -39,6 +39,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 
 #include "tray_logic.h"
 
@@ -472,7 +473,7 @@ private:
         actTrayQuit_->setEnabled(!busy && !configLoaded_);
     }
 
-    void runCli(const QStringList &args, int timeoutMs, std::function<void(int, const QByteArray &, const QByteArray &, bool)> callback) {
+    void runCli(const QStringList &args, std::optional<int> timeoutMs, std::function<void(int, const QByteArray &, const QByteArray &, bool)> callback) {
         if (cliPath_.isEmpty()) {
             callback(-1, {}, "Python CLI (.venv/Scripts/live-recorder.exe) not found", false);
             return;
@@ -533,7 +534,8 @@ private:
         proc->setWorkingDirectory(projectRoot_);
         proc->setStandardInputFile(QProcess::nullDevice());
         hideCliWindow(*proc);
-        timer->start(timeoutMs);
+        if (timeoutMs)
+            timer->start(*timeoutMs);
         proc->start(cliPath_, fullArgs);
     }
 
@@ -1016,12 +1018,13 @@ private:
         operationInFlight_ = true;
         ++generation_;
         setVisualState("transition", QStringLiteral("LiveRecorder — DBを復元中"));
-        runCli({"recovery", "restore", "--confirm"}, kRestoreTimeoutMs,
-            [this, startAfter](int rc, const QByteArray &out, const QByteArray &err, bool timedOut) {
+        // DBの交換と差戻しはCLI応答期限で中断せず、完了まで他の操作を抑止する。
+        runCli({"recovery", "restore", "--confirm"}, std::nullopt,
+            [this, startAfter](int rc, const QByteArray &out, const QByteArray &err, bool) {
                 operationInFlight_ = false;
                 const auto res = QJsonDocument::fromJson(out).object();
                 const QString state = res.value("state").toString();
-                logLine(QStringLiteral("staged restore finished state=%1 code=%2 timed_out=%3").arg(state).arg(rc).arg(timedOut));
+                logLine(QStringLiteral("staged restore finished state=%1 code=%2").arg(state).arg(rc));
                 if (state == QLatin1String("restored")) {
                     tray_.showMessage(QStringLiteral("DBを復元しました"),
                         QStringLiteral("選んだバックアップの状態に戻しました。バックエンドを再起動します。"),
@@ -1030,7 +1033,7 @@ private:
                     tray_.showMessage(QStringLiteral("DBを復元できませんでした"),
                         QStringLiteral("復元前の状態に戻しました。%1").arg(res.value("reason").toString().left(120)),
                         QSystemTrayIcon::Warning, 8000);
-                } else if (state == QLatin1String("held_stopped") || timedOut) {
+                } else if (state == QLatin1String("held_stopped")) {
                     // 差し戻せなかった・結果不明：起動せず、復旧・保守での確認へ案内する
                     showActionResult(QStringLiteral("DBの復元"), QString(), QString(),
                         QStringLiteral("DBの復元を完了できませんでした。右クリックの「復旧・保守...」で「未完了復元を差戻し」を行ってください。"),
@@ -1157,14 +1160,15 @@ private:
     }
 
     void onRecoveryDialog() {
+        if (operationInFlight_)
+            return;
         runCli({"recovery", "inspect", "--json"}, kBootstrapTimeoutMs,
             [this](int code, const QByteArray &out, const QByteArray &err, bool) {
+                if (operationInFlight_)
+                    return;
                 const QString summary = code == 0 ? QString::fromUtf8(out) : QString::fromUtf8(err);
                 const auto obj = QJsonDocument::fromJson(out).object();
                 const auto sources = obj.value("sources").toArray();
-                const auto maintReq = obj.value("maintenance_request").toObject();
-                const bool hasRestoreReq = maintReq.value("kind").toString() == "restore"
-                    && !maintReq.value("candidate_path").toString().isEmpty();
                 const bool restorePending = obj.value("restore_pending").toBool(false);
                 const bool safelyStopped = obj.value("safely_stopped").toBool(false);
                 const bool freshTarget = obj.value("reason").toString() == QLatin1String("uninitialized");
@@ -1190,7 +1194,6 @@ private:
                 QPushButton *btnInit = freshTarget ? box.addButton(QStringLiteral("初期化して起動"), QMessageBox::AcceptRole) : nullptr;
                 QPushButton *btnStopUnresp = unresponsiveOwned ? box.addButton(QStringLiteral("応答しないバックエンドを停止"), QMessageBox::ActionRole) : nullptr;
                 QPushButton *btnClearStale = staleRuntime ? box.addButton(QStringLiteral("残骸実行情報を整理"), QMessageBox::ActionRole) : nullptr;
-                Q_UNUSED(hasRestoreReq);
                 QPushButton *btnConfig = safelyStopped ? box.addButton(QStringLiteral("ポート・パス設定を変更..."), QMessageBox::ActionRole) : nullptr;
                 QPushButton *btnLastGood = hasLastGood ? box.addButton(QStringLiteral("最後の正常版へ修復"), QMessageBox::ActionRole) : nullptr;
                 QPushButton *btnDefaults = hasDefaults ? box.addButton(QStringLiteral("配布初期値へ修復"), QMessageBox::ActionRole) : nullptr;
@@ -1198,6 +1201,8 @@ private:
                 box.addButton(QMessageBox::Close);
                 box.exec();
 
+                if (operationInFlight_)
+                    return;
                 auto *clicked = box.clickedButton();
                 if (btnInit && clicked == btnInit) {
                     uninitializedTarget_ = true;
@@ -1232,7 +1237,8 @@ private:
                     }
                 } else if (btnClearStale && clicked == btnClearStale) {
                     if (confirmDialog(QStringLiteral("残骸実行情報の整理確認"),
-                            QStringLiteral("前回終了時に残存した実行情報（endpoint.json / stop.json）を整理します。続行しますか？"))) {
+                            QStringLiteral("前回の実行情報を整理し、同じ起動の未実行のDB復元要求が残っていれば取り消します。続行しますか？"))) {
+                        initialLaunch_ = false;
                         operationInFlight_ = true;
                         runCli({"recovery", "clear-stale", "--confirm", "--expect-instance", runtimeInstance}, cliTimeoutMs_,
                             [this](int rc, const QByteArray &o, const QByteArray &e, bool) {
@@ -1281,8 +1287,11 @@ private:
                             bootstrapConfig();
                         });
                 } else if (btnRollback && clicked == btnRollback) {
+                    initialLaunch_ = false;
                     operationInFlight_ = true;
-                    runCli({"recovery", "rollback", "--confirm"}, cliTimeoutMs_,
+                    ++generation_;
+                    setVisualState("transition", QStringLiteral("LiveRecorder — DBを差戻し中"));
+                    runCli({"recovery", "rollback", "--confirm"}, std::nullopt,
                         [this](int rc, const QByteArray &o, const QByteArray &e, bool) {
                             showActionResult(
                                 QStringLiteral("未完了復元の差戻し"),
@@ -1384,7 +1393,6 @@ private:
     std::function<void()> afterStop_;
     qint64 lastRestoreAttemptMs_ = -1;
     static constexpr qint64 kRestoreRetryGapMs = 300000;
-    static constexpr int kRestoreTimeoutMs = 300000;
 
     QHash<QString, QIcon> icons_;
     QWidget *anchor_ = nullptr;

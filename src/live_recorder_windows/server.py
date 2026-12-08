@@ -27,6 +27,7 @@ from .maintenance import (
     backup_due,
     compute_code_revision,
     create_backup,
+    prune_backup_generations,
     read_maintenance_request,
     run_retention_sweep,
 )
@@ -274,9 +275,14 @@ class Service:
                 return None
             try:
                 directory = backup_directory(self.target, self.settings)
-                if automatic and not backup_due(directory):
-                    return None
-                result = create_backup(self.data_dir / "live-recorder.sqlite3", directory)
+                if automatic and not backup_due(directory, owner=self.target.root):
+                    if not self.last_backup or not self.last_backup.get("prune_failed"):
+                        return None
+                    removed, failed = prune_backup_generations(directory, self.target.root)
+                    result = {"created_at": self.last_backup["at"], "name": self.last_backup["name"],
+                              "removed": removed, "prune_failed": failed}
+                else:
+                    result = create_backup(self.data_dir / "live-recorder.sqlite3", directory, owner=self.target.root)
             except FileExistsError as exc:
                 if automatic:
                     return None
@@ -293,7 +299,14 @@ class Service:
                 return self.last_backup
             logger.info("database backup created automatic=%s removed=%d", automatic, result["removed"])
             self.last_backup = {"state": "ok", "at": result["created_at"], "automatic": automatic, "name": result["name"]}
+            if result["prune_failed"]:
+                self._backup_retry_at = time.monotonic() + 3600
+                self.last_backup.update(state="failed", prune_failed=result["prune_failed"],
+                                        reason="バックアップは作成済みですが、古い世代の整理に失敗しました")
+                logger.warning("database backup pruning failed count=%d", result["prune_failed"])
             self.events.notify("system")
+            if result["prune_failed"] and not automatic:
+                raise RuntimeError(self.last_backup["reason"])
             return self.last_backup
         finally:
             self.backup_lock.release()

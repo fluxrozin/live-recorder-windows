@@ -3,6 +3,7 @@ import socket
 import tempfile
 import time
 from contextlib import nullcontext
+from pathlib import Path
 from uuid import uuid4
 
 import tomlkit
@@ -14,6 +15,7 @@ from .runtime import (
     Target,
     exclusive,
     is_owned_process_alive,
+    is_recorded_process_gone,
     json_bytes,
     read_json,
     status,
@@ -32,9 +34,9 @@ def _owned_endpoint(target: Target, expect_instance: str | None = None) -> tuple
     return endpoint, identity
 
 
-def _check_runtime_recovery(target: Target) -> None:
+def _check_runtime_recovery(target: Target, *, allow_restore_request: bool = False) -> None:
     target.check_owner()
-    if target.recovery_marker.exists() or target.maint_request_file.exists():
+    if target.recovery_marker.exists() or (target.maint_request_file.exists() and not allow_restore_request):
         raise ValueError("実行情報の復旧より先に保守・復元状態を確認してください")
 
 
@@ -48,6 +50,22 @@ def _runtime_files(target: Target, endpoint: dict):
             if path == target.stop_file:
                 entries.append((path, identity))
     return entries
+
+
+def _abandoned_restore_request(target: Target, endpoint: dict) -> tuple[Path, tuple[int, int]] | None:
+    from .maintenance import read_maintenance_request
+
+    path = target.maint_request_file
+    if not path.exists():
+        return None
+    identity = file_identity(path)
+    request = read_maintenance_request(target)
+    if (request is None or request.get("kind") != "restore" or request.get("instance_id") != endpoint["instance_id"]
+            or identity != file_identity(path)):
+        raise ValueError("残存する保守・復元要求の所有または起動世代が一致しません")
+    if not is_recorded_process_gone(endpoint):
+        raise ValueError("復元を要求したバックエンドの終了を確認できません")
+    return path, identity
 
 
 def _inspection_body(target: Target, *, state: str, reason: str, detail: str) -> dict:
@@ -102,12 +120,17 @@ def inspect(target: Target) -> dict:
         restore_pending = target.has_pending_restore()
         with (exclusive(target.run_lock) if target.run_lock.exists() else nullcontext()):
             if target.endpoint.exists() or target.stop_file.exists():
-                _check_runtime_recovery(target)
+                _check_runtime_recovery(target, allow_restore_request=True)
                 ep, _ = _owned_endpoint(target)
                 _runtime_files(target, ep)
+                abandoned_request = _abandoned_restore_request(target, ep)
                 runtime_instance_id = ep["instance_id"]
                 stale_runtime_state = True
-                detail = "確認済みの前回実行情報が残存しています。整理すると再起動できます。"
+                detail = (
+                    "前回のバックエンドが残した実行情報と未実行のDB復元要求を整理すると、再起動できます。"
+                    if abandoned_request else
+                    "確認済みの前回実行情報が残存しています。整理すると再起動できます。"
+                )
                 raise ValueError("停止未確認")
             safely_stopped = True
             if restore_pending:
@@ -176,10 +199,14 @@ def inspect(target: Target) -> dict:
     }
 
 
-def _cleanup_stale_files_locked(target: Target, snapshot: tuple[dict, tuple[int, int]]) -> list[str]:
-    _check_runtime_recovery(target)
+def _cleanup_stale_files_locked(
+    target: Target, snapshot: tuple[dict, tuple[int, int]], *, allow_restore_request: bool = False,
+) -> list[str]:
+    _check_runtime_recovery(target, allow_restore_request=allow_restore_request)
     endpoint, identity = snapshot
     endpoint_exists = target.endpoint.exists()
+    if allow_restore_request and not endpoint_exists:
+        raise ValueError("確認後に実行情報が変更されました")
     if endpoint_exists and _owned_endpoint(target, endpoint["instance_id"]) != snapshot:
         raise ValueError("確認後に実行情報が変更されました")
     if endpoint_exists and is_owned_process_alive(endpoint)[0]:
@@ -187,20 +214,25 @@ def _cleanup_stale_files_locked(target: Target, snapshot: tuple[dict, tuple[int,
     entries = _runtime_files(target, endpoint)
     if endpoint_exists:
         entries.append((target.endpoint, identity))
+        if allow_restore_request and (request := _abandoned_restore_request(target, endpoint)) is not None:
+            # Leave the endpoint in place if request cancellation fails.
+            entries.insert(0, request)
     for path, identity in entries:
         remove_owned(path, identity)
     return [path.name for path, _ in entries]
 
 
 def clear_stale(target: Target, *, expect_instance: str | None = None) -> dict:
-    """Clear owned stale endpoint.json / stop.json / stop-intent.json only when run_lock is free."""
-    _check_runtime_recovery(target)
+    """Clear owned stale runtime files and a confirmed instance's unexecuted restore request."""
+    target.check_owner()
+    allow_restore_request = expect_instance is not None
     with exclusive(target.run_lock, create=True):
         if not target.endpoint.exists() and not target.stop_file.exists() and expect_instance is None:
+            _check_runtime_recovery(target)
             removed = []
         else:
             snapshot = _owned_endpoint(target, expect_instance)
-            removed = _cleanup_stale_files_locked(target, snapshot)
+            removed = _cleanup_stale_files_locked(target, snapshot, allow_restore_request=allow_restore_request)
     return {"state": "cleared", "project_root": str(target.root), "removed": removed}
 
 
