@@ -81,6 +81,8 @@ def _header(lines: list[str]) -> dict:
         elif body.startswith("sample_quality_issues=") and body.endswith(" handling=excluded_from_reference"):
             # 品質異常のサンプルを参照から外して判定した完全版（除外したサンプルと理由）
             header["sample_excluded"] = body[len("sample_quality_issues="):-len(" handling=excluded_from_reference")].strip()
+        elif body.startswith("attribution_summary "):
+            header["attribution_summary"] = body[len("attribution_summary "):].strip()
     return header
 
 

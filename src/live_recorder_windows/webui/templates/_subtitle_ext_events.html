@@ -14,6 +14,7 @@
     <span>入力 音声SRT：{{ "前回正常版" if head.speech_from_last_good == "true" else "生成時の最新版" }}</span>
     {% if head.sync_offset_ms is defined %}<span>コメント補正：生成時 <span class="num">{{ head.sync_offset_ms }}</span> ms（ファイル固定）</span>{% endif %}
     {% if head.sample_excluded %}<span>参照から除外したサンプル：{{ head.sample_excluded }}</span>{% endif %}
+    {% if head.attribution_summary %}<span>話者集計：<span class="num">{{ head.attribution_summary }}</span></span>{% endif %}
     {% if head.result_kind == "partial" and head.partial_reasons and head.partial_reasons != "none" %}<span>部分結果の理由：{{ head.partial_reasons }}</span>{% endif %}
   </div>
   {% if pub.needs_regen %}<p class="ext-stale" role="note">この拡張ASSは旧版です。音声SRT・コメントSRT・同期補正が更新されたため、現在の字幕とは内容が異なる場合があります（再生成必要）。</p>{% endif %}
@@ -44,6 +45,7 @@
             {% if row.asr_uncertain %}<span class="flag">認識不確実</span>{% endif %}
             {% if row.overlap %}<span class="flag">重なり</span>{% endif %}
             {% if row.ambiguous %}<span class="flag flag-warn">競合</span>{% endif %}
+            {% if row.sim_target is not none %}<span class="flag num" title="声の埋め込みコサイン類似度（対象参照 st / 対抗話者 so）">st={{ "%.2f"|format(row.sim_target) }}{% if row.sim_other is not none %} / so={{ "%.2f"|format(row.sim_other) }}{% endif %}</span>{% endif %}
           </span></td>
         </tr>
         {% elif row.kind == "comment" %}

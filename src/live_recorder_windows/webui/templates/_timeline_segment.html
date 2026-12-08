@@ -34,6 +34,7 @@
       <option value="all"{{ ' selected' if kind == 'all' }}>すべての種別</option>
       <option value="comment"{{ ' selected' if kind == 'comment' }}>コメント</option>
       <option value="speech"{{ ' selected' if kind == 'speech' }}>発話</option>
+      <option value="sample_recommended"{{ ' selected' if kind == 'sample_recommended' }}>サンプル候補（3〜10秒・非重複）</option>
     </select>
     {% endif %}
     <div class="search toolbar-search">{{ ui.icon("search") }}<input class="input" id="cue-q" name="q" type="search" value="{{ q }}" placeholder="本文で検索" aria-label="本文で検索"></div>

@@ -142,14 +142,22 @@ def keep_stable(cues: list[SpeechCue]) -> tuple[list[SpeechCue], dict[str, int]]
 
 
 def clamp_to_clip(start: float, end: float, clips: list[tuple[float, float]] | None) -> tuple[float, float] | None:
-    """開始が属する声の区間へ収める。区間ごとに認識しても、終わりの時刻が区間の後の無音へ出ることがある。
+    """開始が属する声の区間へ収める。区間と区間の間で始まり次の区間へ重なる場合は次の区間へ収める。
 
-    clips が None（区間に分けずに認識した）ときはそのまま返す。収めた結果が空になれば None。"""
+    clips が None（区間に分けずに認識した）ときはそのまま返す。どの区間にも重ならなければ None。"""
     if not clips:
         return (start, end) if clips is None else None
-    clip_start, clip_end = _clip_of(start, clips)
+    index = max(0, bisect_right(clips, start + _SEGMENT_EDGE, key=lambda clip: clip[0]) - 1)
+    clip_start, clip_end = clips[index]
     clamped = (max(start, clip_start), min(end, clip_end))
-    return clamped if clamped[1] > clamped[0] else None
+    if clamped[1] > clamped[0]:
+        return clamped
+    if index + 1 < len(clips):
+        next_start, next_end = clips[index + 1]
+        clamped_next = (max(start, next_start), min(end, next_end))
+        if clamped_next[1] > clamped_next[0]:
+            return clamped_next
+    return None
 
 
 def _clip_of(start: float, clips: list[tuple[float, float]]) -> tuple[float, float]:

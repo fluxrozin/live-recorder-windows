@@ -1684,7 +1684,7 @@ class Web:
         params = request.query_params
         q = (params.get("q") or "").strip()[:200]
         kind = params.get("kind") or "all"
-        if kind not in {"all", "comment", "speech"}:
+        if kind not in {"all", "comment", "speech", "sample_recommended"}:
             raise Rejected(422, "種別の指定が不正です")
         view = params.get("view") or "combined"
         speaker = params.get("speaker") or "all"

@@ -325,12 +325,41 @@ def agglomerative_cosine_clusters(embeddings: np.ndarray, threshold: float) -> l
     return clusters
 
 
+def _cluster_clean_embeddings(
+    *,
+    cues: list[dict],
+    embeddings: dict[int, np.ndarray],
+    overlap_ratios: dict[int, float] | None = None,
+) -> list[np.ndarray]:
+    """クリーン発話から凝集クラスタ重心一覧を1回だけ算出する（参照サンプルに依存しない）。"""
+    clean_ids = [
+        int(c["index"])
+        for c in cues
+        if int(c["index"]) in embeddings
+        and CLUSTER_MIN_CUE_MS <= (int(c["end_ms"]) - int(c["start_ms"])) <= CLUSTER_MAX_CUE_MS
+        and (overlap_ratios or {}).get(int(c["index"]), 0.0) < 0.50
+    ]
+    if len(clean_ids) < 3:
+        return []
+    if len(clean_ids) > CLUSTER_MAX_CUES:
+        picks = np.unique(np.linspace(0, len(clean_ids) - 1, CLUSTER_MAX_CUES).round().astype(int))
+        clean_ids = [clean_ids[int(i)] for i in picks]
+
+    min_size = max(3, min(15, int(len(clean_ids) * 0.08)))
+    mat = np.stack([embeddings[cid] for cid in clean_ids], axis=0)
+    clusters = [cls for cls in agglomerative_cosine_clusters(mat, CLUSTER_SIM_THRESHOLD) if len(cls) >= min_size]
+    if not clusters:
+        clusters = [cls for cls in agglomerative_cosine_clusters(mat, CLUSTER_SIM_FALLBACK) if len(cls) >= min_size]
+    return [l2_normalize(np.mean(mat[cls], axis=0)) for cls in clusters]
+
+
 def build_speaker_centroids(
     *,
     cues: list[dict],
     embeddings: dict[int, np.ndarray],
     sample_ids: list[int],
     overlap_ratios: dict[int, float] | None = None,
+    precomputed_cluster_centroids: list[np.ndarray] | None = None,
 ) -> tuple[np.ndarray | None, list[tuple[str, np.ndarray]]]:
     """利用者サンプルを必須アンカー ref_target とし、対抗話者クラスタ重心を構築する。
 
@@ -344,31 +373,19 @@ def build_speaker_centroids(
         return None, []
     ref_target = l2_normalize(np.mean(sample_vecs, axis=0))
 
-    clean_ids = [
-        int(c["index"])
-        for c in cues
-        if int(c["index"]) in embeddings
-        and CLUSTER_MIN_CUE_MS <= (int(c["end_ms"]) - int(c["start_ms"])) <= CLUSTER_MAX_CUE_MS
-        and (overlap_ratios or {}).get(int(c["index"]), 0.0) < 0.50
-    ]
-    if len(clean_ids) < 3:
+    cluster_centroids = (
+        _cluster_clean_embeddings(cues=cues, embeddings=embeddings, overlap_ratios=overlap_ratios)
+        if precomputed_cluster_centroids is None
+        else precomputed_cluster_centroids
+    )
+    if not cluster_centroids:
         return ref_target, []
-    if len(clean_ids) > CLUSTER_MAX_CUES:
-        picks = np.unique(np.linspace(0, len(clean_ids) - 1, CLUSTER_MAX_CUES).round().astype(int))
-        clean_ids = [clean_ids[int(i)] for i in picks]
-
-    min_size = max(3, min(15, int(len(clean_ids) * 0.08)))
-    mat = np.stack([embeddings[cid] for cid in clean_ids], axis=0)
-    clusters = [cls for cls in agglomerative_cosine_clusters(mat, CLUSTER_SIM_THRESHOLD) if len(cls) >= min_size]
-    if not clusters:
-        clusters = [cls for cls in agglomerative_cosine_clusters(mat, CLUSTER_SIM_FALLBACK) if len(cls) >= min_size]
 
     other_centroids: list[tuple[str, np.ndarray]] = []
     blend: list[np.ndarray] = []
     other_idx = 1
     guard_idx = 1
-    for cls in clusters:
-        centroid = l2_normalize(np.mean(mat[cls], axis=0))
+    for centroid in cluster_centroids:
         sim_to_ref = cosine_similarity(centroid, ref_target)
         if sim_to_ref >= SAMPLE_BLEND_THRESHOLD:
             blend.append(centroid)
@@ -556,9 +573,11 @@ def attribute_standard_cues(
     sample_issues: list[dict] = []
     initial: tuple | None = None
     suppress_target = False
+    cached_clusters = _cluster_clean_embeddings(cues=cues, embeddings=embeddings, overlap_ratios=overlap_ratios)
     while True:
         ref_target, other_centroids = build_speaker_centroids(
             cues=cues, embeddings=embeddings, sample_ids=active, overlap_ratios=overlap_ratios,
+            precomputed_cluster_centroids=cached_clusters,
         )
         # サンプル品質検査と話者切替検知は従来どおり話者IDを持つ対抗クラスタだけで判定する（ガードは帰属判定専用）
         speaker_centroids = labelled_centroids(other_centroids)

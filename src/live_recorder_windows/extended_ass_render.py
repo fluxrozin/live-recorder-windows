@@ -199,10 +199,12 @@ def _speaker_bucket(role: str) -> str:
 
 
 def _attribution_summary_line(speech_events: list[ExtendedSpeechEvent]) -> str:
-    """T01・S0x・UNKの件数と発話時間の割合、UNKのうち short=1 の件数（話者帰属の俯瞰用）。"""
+    """T01・S0x・UNKの件数と発話時間割合、UNK_short・混在件数・検出話者クラスタをまとめる。"""
     counts = {"T01": 0, "S0x": 0, "UNK": 0}
     durations = {"T01": 0, "S0x": 0, "UNK": 0}
     unk_short = 0
+    mix_count = 0
+    other_ids: set[str] = set()
     total_duration = 0
     for ev in speech_events:
         if not escape_ass_text(ev.text):
@@ -214,12 +216,17 @@ def _attribution_summary_line(speech_events: list[ExtendedSpeechEvent]) -> str:
         total_duration += duration
         if bucket == "UNK" and ev.speaker_short:
             unk_short += 1
+        if ev.ambiguous_conflict:
+            mix_count += 1
+        if bucket == "S0x" and ev.speaker_id:
+            other_ids.add(ev.speaker_id)
 
     def _pct(ms: int) -> str:
         return f"{(ms / total_duration * 100):.1f}%" if total_duration else "0.0%"
 
     parts = " ".join(f"{name}(n={counts[name]},dur={_pct(durations[name])})" for name in ("T01", "S0x", "UNK"))
-    return f"; attribution_summary {parts} UNK_short={unk_short}"
+    clusters = ",".join(["T01", *sorted(other_ids)]) if other_ids else "T01_only"
+    return f"; attribution_summary {parts} UNK_short={unk_short} mix={mix_count} clusters={clusters}"
 
 
 def _header_comments(meta: ExtendedAssMeta, speech_events: list[ExtendedSpeechEvent]) -> list[str]:

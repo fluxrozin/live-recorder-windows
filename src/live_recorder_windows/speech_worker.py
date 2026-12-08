@@ -164,6 +164,13 @@ def main() -> int:
         text_count = 0
         # 本文はあるが、属する区間へ収めると空になった（区間の後の無音にだけ出た）セグメント。診断用。
         clip_dropped = 0
+        # 温度フォールバック時のサンプリングを再現可能にするため乱数シードを固定する。
+        try:
+            import ctranslate2
+
+            ctranslate2.set_random_seed(1)
+        except Exception:
+            pass
         # 声のある区間が無ければ認識しない（全体を渡すと無音から幻覚が出やすい）。
         segments_iter = model.transcribe(audio, **_transcribe_options(language, params, clips=clips))[0] if clips != [] else ()
         for seg in segments_iter:

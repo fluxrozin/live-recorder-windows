@@ -84,7 +84,7 @@ from .media_ops import (
     standard_ass_target,
 )
 from .models import ALLOWED_MODELS, EXTENDED_ASS_REQUIRED_MODELS
-from .speech_quality import abnormal_cue_summaries, quality_counts
+from .speech_quality import _char_loop, _clause_repeats, abnormal_cue_summaries, quality_counts
 
 logger = logging.getLogger("live_recorder_windows")
 
@@ -2877,6 +2877,13 @@ class SubtitlePipeline:
         for cue in speech_cues:
             absolute = started + timedelta(milliseconds=media_to_wall_offset(int(cue["start_ms"]), active_shifts))
             cue_duration = int(cue["end_ms"]) - int(cue["start_ms"])
+            overlaps = int(cue["index"]) in overlapping_cues
+            sample_recommended = (
+                3_000 <= cue_duration <= 10_000
+                and not overlaps
+                and not _char_loop(str(cue["text"]))
+                and not _clause_repeats(str(cue["text"]))
+            )
             timeline.append({
                 "kind": "speech",
                 "start_ms": cue["start_ms"],
@@ -2896,9 +2903,10 @@ class SubtitlePipeline:
                 "body": cue["text"],
                 "comment_id": None,
                 "cue_index": cue["index"],
-                "overlaps_other_cue": int(cue["index"]) in overlapping_cues,
+                "overlaps_other_cue": overlaps,
                 "too_long_for_sample": cue_duration > EXTENDED_ASS_SAMPLE_MAX_MS,
                 "short_for_sample": cue_duration < EXTENDED_ASS_SAMPLE_SHORT_MS,
+                "sample_recommended": sample_recommended,
             })
         needle = query.strip().casefold()
         if needle or kind != "all":
@@ -2907,6 +2915,8 @@ class SubtitlePipeline:
                 if kind == "comment" and item["kind"] != "comment":
                     continue
                 if kind == "speech" and item["kind"] != "speech":
+                    continue
+                if kind == "sample_recommended" and not (item["kind"] == "speech" and item.get("sample_recommended")):
                     continue
                 if needle and needle not in str(item["body"]).casefold():
                     continue

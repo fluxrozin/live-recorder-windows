@@ -487,14 +487,23 @@ class MediaTools:
         deadline = time.monotonic() + timeout
         origin, file_start = self._clip_origin(source, timeout)
         seek = max(0.0, origin + start_ms / 1000 - file_start)
+        pre_seek = max(0.0, seek - 5.0) if seek > 5.0 else 0.0
+        post_seek = max(0.0, seek - pre_seek)
         command = [
             str(self.ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-            "-protocol_whitelist", "file,pipe", "-ss", f"{seek:.3f}", "-i", str(source),
-            "-map", "0:a:0", "-vn", "-t", f"{(end_ms - start_ms) / 1000:.3f}",
+            "-protocol_whitelist", "file,pipe", "-dts_delta_threshold", "86400",
+        ]
+        if pre_seek > 0.0:
+            command.extend(["-ss", f"{pre_seek:.3f}"])
+        command.extend(["-i", str(source), "-map", "0:a:0", "-vn"])
+        if post_seek > 0.0:
+            command.extend(["-ss", f"{post_seek:.3f}"])
+        command.extend([
+            "-t", f"{(end_ms - start_ms) / 1000:.3f}",
             # 範囲の先頭が音声開始より前なら、0秒から無音で埋めて時刻を揃える
             "-af", "aresample=async=1:first_pts=0:osr=48000", "-ac", "2",
             "-c:a", "pcm_s16le", "-f", "wav", str(destination),
-        ]
+        ])
         job = Job()
         with tempfile.TemporaryFile(dir=destination.parent) as err_fp:
             proc = subprocess.Popen(
@@ -546,15 +555,20 @@ class MediaTools:
         )
 
     def _packet_start(self, source: Path, selector: str, timeout: float) -> float | None:
+        # Bフレームを含む映像では復号順の先頭パケットが表示順の最小PTSとは限らないため先頭16パケットの最小PTSを採る。
         payload = self._probe_json(source, [
             "-select_streams", selector,
             "-show_entries", "packet=pts_time",
-            "-read_intervals", "0%+#1",
+            "-read_intervals", "0%+#16",
         ], timeout)
         packets = payload.get("packets") if isinstance(payload, dict) else None
-        if not packets or not isinstance(packets[0], dict):
+        if not packets:
             return None
-        return finite_seconds(packets[0].get("pts_time"))
+        pts_values = [
+            value for packet in packets if isinstance(packet, dict)
+            if (value := finite_seconds(packet.get("pts_time"))) is not None
+        ]
+        return min(pts_values) if pts_values else None
 
     def _declared_starts(self, source: Path, timeout: float) -> tuple[float | None, float | None]:
         payload = self._probe_json(source, ["-show_entries", "stream=codec_type,start_time"], timeout)
@@ -750,10 +764,10 @@ def _detect_shifts_from_packets(
 
         if raw_delta >= _PTS_DISCONT_THRESHOLD_SECONDS:
             # 正のPTSジャンプがMP4側で保持されているなら mp4_delta ≒ raw_delta となり誤補正しない。
-            # 近傍±2パケットに同等のジャンプが残っていないかも確認し、境界ズレによる誤検知を防ぐ。
+            # 途中パケット落ちで添字がずれても拾えるよう近傍±8パケットの最大ジャンプを確認する。
             window_max = max(
                 mp4_packets[k][0] - mp4_packets[k - 1][0]
-                for k in range(max(1, j - 2), min(mp4_len, j + 3))
+                for k in range(max(1, j - 8), min(mp4_len, j + 9))
             )
             effective_mp4_delta = window_max if window_max >= _PTS_DISCONT_THRESHOLD_SECONDS else mp4_delta
             compressed_ms = round((raw_delta - effective_mp4_delta) * 1000)

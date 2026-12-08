@@ -870,3 +870,62 @@ def test_speech_worker_subprocess_runs_below_normal_priority(tmp_path, monkeypat
     assert status == "completed" and cues == []
     assert launched["creationflags"] & subprocess.BELOW_NORMAL_PRIORITY_CLASS
     assert launched["creationflags"] & subprocess.CREATE_NO_WINDOW
+
+
+def test_attribute_standard_cues_caches_clustering_across_sample_exclusions(monkeypatch):
+    """異常サンプル除外ループでも凝集クラスタリングは1回しか実行しない。"""
+    import live_recorder_windows.extended_ass_audio as audio
+
+    calls = 0
+    real = audio.agglomerative_cosine_clusters
+
+    def spy(mat, threshold):
+        nonlocal calls
+        calls += 1
+        return real(mat, threshold)
+
+    monkeypatch.setattr(audio, "agglomerative_cosine_clusters", spy)
+    t_vec = l2_normalize(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32))
+    o_vec = l2_normalize(np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32))
+    cues = [{"index": i, "start_ms": i * 3000, "end_ms": i * 3000 + 2500, "text": f"発話{i}"} for i in range(1, 11)]
+    # cue 1..3 は対象話者、cue 4..10 は対抗話者。サンプルに誤って cue 4 を混ぜても除外ループでクラスタリングは1回のみ。
+    embs = {i: (t_vec if i <= 3 else o_vec) for i in range(1, 11)}
+    res = attribute_standard_cues(cues=cues, sample_ids=[1, 2, 3, 4], embeddings=embs)
+    assert res["excluded_sample_ids"] == [4]
+    assert calls == 1
+
+
+def test_attribution_summary_includes_mix_and_clusters_and_viewer_parses_it():
+    from live_recorder_windows.extended_ass_view import parse_extended_ass
+
+    meta = ExtendedAssMeta(
+        session_id="s" * 32, segment_id="g" * 32, segment_no=1, duration_ms=10_000, started_at=None, sync_method=None,
+        speech_generation="1-2", speech_from_last_good=False, samples=[], srt_state="valid", sync_offset_ms=0,
+        timeline_shift_enabled=False, timeline_shifts=[], media_write_delta_ms=None, received_fallback_count=0,
+        outside_comment_count=0, gap_excluded_comment_count=0, collection_gaps=[], result_kind="completed",
+        partial_reasons=[], sample_quality_issues=[], models_used={}, speech_language="ja", speech_device="cpu",
+    )
+    ass_settings = {"speech_font_size": 42, "comment_font_size": 28, "outline_width": 2, "shadow_width": 0, "font_name": "X"}
+    raw = render_extended_ass(
+        meta=meta,
+        speech_events=[
+            ExtendedSpeechEvent("E0001", 0, 2000, "本人", standard_cue_id=1, speaker_role="target_candidate", speaker_id="T01"),
+            ExtendedSpeechEvent("E0002", 2000, 4000, "相手", standard_cue_id=2, speaker_role="other", speaker_id="S01"),
+            ExtendedSpeechEvent("E0003", 4000, 6000, "混在", standard_cue_id=3, speaker_role="unknown", ambiguous_conflict=True),
+        ],
+        note_events=[], comment_events=[], width=1920, height=1080, ass_settings=ass_settings,
+    ).decode("utf-8-sig")
+    parsed = parse_extended_ass(raw)
+    summary = parsed["header"]["attribution_summary"]
+    assert "mix=1" in summary and "clusters=T01,S01" in summary
+
+
+def test_packet_start_uses_minimum_pts_across_b_frame_reordering(monkeypatch, tmp_path):
+    from live_recorder_windows.media import MediaTools
+
+    tools = MediaTools(ffmpeg=Path("ffmpeg"), ffprobe=Path("ffprobe"), release="", https=False)
+    monkeypatch.setattr(
+        MediaTools, "_probe_json",
+        lambda *_a, **_k: {"packets": [{"pts_time": "0.133"}, {"pts_time": "0.067"}, {"pts_time": "0.000"}]},
+    )
+    assert tools._packet_start(tmp_path / "bframes.mp4", "v:0", 5.0) == 0.0

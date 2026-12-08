@@ -273,15 +273,14 @@ def test_speech_clips_returns_none_when_vad_fails_and_main_disables_internal_vad
 
 
 # ------------------------------------------------------------ L-1 区間の間で始まるcue
-def test_clamp_to_clip_gap_start_overlapping_next_clip_is_dropped_today():
-    """区間と区間の間（声の無い部分）で始まり、次の区間と重なるcue。
-    clamp_to_clip 単体では、直前の区間へ当てはめて空になり None（落ちる）。
-    製品経路（clip_timestamps で区間ごとに認識）では、開始が区間の開始より前に出ることは確かめられていないため、
-    現在の動きを記録するだけで、挙動は変えない。起きると確かめられたら次の区間へ収めるよう直す。"""
+def test_clamp_to_clip_gap_start_overlapping_next_clip_clamps_to_next_clip():
+    """区間と区間の間（声の無い部分）で始まり、次の区間と重なるcueは次の区間へ収める。
+    どの区間とも重ならない純粋な無音ギャップ内のcueは従来どおり None（除外）を返す。"""
     from live_recorder_windows.speech_quality import clamp_to_clip
 
     clips = [(0.0, 10.0), (20.0, 30.0)]
-    assert clamp_to_clip(15.0, 25.0, clips) is None
+    assert clamp_to_clip(15.0, 25.0, clips) == (20.0, 25.0)
+    assert clamp_to_clip(11.0, 19.0, clips) is None
     assert clamp_to_clip(19.96, 25.0, clips) == (20.0, 25.0)  # 区間の開始の丸め誤差（0.05秒以内）は次の区間へ収まる
 
 
