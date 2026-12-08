@@ -611,7 +611,8 @@ def test_legacy_deletion_survives_older_restore_and_restart(interrupted_deletion
         assert not (recording / f"deleted.{suffix}").exists()
 
 
-def test_legacy_deletion_after_switching_data_directory(interrupted_deletion):
+@pytest.mark.parametrize("copy_method", ["file", "sqlite"])
+def test_legacy_deletion_after_switching_data_directory(interrupted_deletion, copy_method):
     target, db_a, earlier, candidate = interrupted_deletion
     _legacy_deletion_ledger(target)
     sid, retained = "3" * 32, "4" * 32
@@ -628,6 +629,7 @@ def test_legacy_deletion_after_switching_data_directory(interrupted_deletion):
         db.execute("INSERT INTO broadcasts(platform,account,external_id,title) VALUES ('fixture','fixture',?,'')",
                    (f"restore-{sid}",))
 
+    backups = earlier.read_bytes(), candidate.read_bytes()
     _switch_data_directory(target, data_b)
     result = _run_restore_cli(target, earlier)
     assert result.returncode == 0 and json.loads(result.stdout)["state"] == "restored", result.stderr
@@ -641,6 +643,22 @@ def test_legacy_deletion_after_switching_data_directory(interrupted_deletion):
     assert (file_identity(db_a), db_a.read_bytes()) == original_a
 
     _switch_data_directory(target, db_a.parent)
+    original = db_a.rename(db_a.with_name("original-a.sqlite3"))
+    if copy_method == "file":
+        db_a.write_bytes(before)
+    else:
+        backup_database(db_b, db_a)
+        with closing(sqlite3.connect(db_a)) as db, db:
+            db.execute("UPDATE broadcasts SET title='unrelated change'")
+    assert file_identity(db_a) not in (file_identity(db_b), original_a[0])
+    copied = db_a.read_bytes()
+    refused = _run_restore_cli(target, candidate)
+    assert refused.returncode == 1 and "削除" in refused.stderr
+    assert db_a.read_bytes() == copied and not target.has_pending_restore() and not target.maint_request_file.exists()
+    assert archive_delete_phase(target.control, sid) == "started"
+    db_a.rename(db_a.with_name("copy-of-b.sqlite3"))
+    original.rename(db_a)
+    assert (file_identity(db_a), db_a.read_bytes()) == original_a
     result = _run_restore_cli(target, candidate)
     assert result.returncode == 0, result.stderr
     restored = json.loads(result.stdout)
@@ -653,11 +671,21 @@ def test_legacy_deletion_after_switching_data_directory(interrupted_deletion):
         assert not (recording / f"deleted.{suffix}").exists()
         assert (recording / f"retained.{suffix}").read_bytes() == b"retained"
     assert db_b.read_bytes() == before
+    if copy_method == "sqlite":
+        # Aの実体IDが照合済みでも、Bの内容で上書きした後に無関係な世代を復元して根拠を作り直せない。
+        db_a.write_bytes(before)
+        assert file_identity(db_a) == original_a[0]
+        unrelated = _run_restore_cli(target, earlier)
+        assert unrelated.returncode == 0 and json.loads(unrelated.stdout)["state"] == "restored", unrelated.stderr
+        copied = db_a.read_bytes()
+        refused = _run_restore_cli(target, candidate)
+        assert refused.returncode == 1 and "削除" in refused.stderr and db_a.read_bytes() == copied
+    assert (earlier.read_bytes(), candidate.read_bytes()) == backups
 
 
 @pytest.mark.parametrize("change", [
     "platform", "account", "external_id", "media", "db-file",
-    "unverified-source", "unverified-replaced", "unverified-moved", "unverified-old-record",
+    "unverified-source", "unverified-replaced", "unverified-moved", "unverified-old-record", "unverified-old-locations",
 ])
 def test_legacy_second_restore_requires_independent_evidence(interrupted_deletion, change):
     target, db_path, earlier, candidate = interrupted_deletion
@@ -692,9 +720,15 @@ def test_legacy_second_restore_requires_independent_evidence(interrupted_deletio
         db_path = db_path.rename(data / db_path.name)
         assert file_identity(db_path) == identity
         _switch_data_directory(target, data)
-    elif change == "unverified-old-record":
+    elif change in {"unverified-old-record", "unverified-old-locations"}:
+        # 以前の版は復元したDBに出所を記録しない。識別できないコピーが後から現れる場合を再現する。
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute("DELETE FROM app_state WHERE key LIKE 'restore:legacy-deletion:%'")
+        old_evidence = "" if change == "unverified-old-record" else json.dumps({
+            "unverified": [[str(target.root / "other" / db_path.name), [1, 2]]],
+        })
         with closing(sqlite3.connect(target.control / "preservation.sqlite3")) as db, db:
-            db.execute("UPDATE deleted_archives SET legacy_source='' WHERE session_id=?", (sid,))
+            db.execute("UPDATE deleted_archives SET legacy_source=? WHERE session_id=?", (old_evidence, sid))
     before = db_path.read_bytes()
     refused = _run_restore_cli(target, candidate)
     assert refused.returncode == 1 and "削除" in refused.stderr

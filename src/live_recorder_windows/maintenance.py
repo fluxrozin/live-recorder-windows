@@ -956,6 +956,10 @@ def _recorded_files_absent(candidate_rows: list[sqlite3.Row]) -> bool:
     return True
 
 
+def _legacy_restore_key(claim: sqlite3.Row) -> str:
+    return f"restore:legacy-deletion:{claim['session_id']}:{claim['deleted_at']}"
+
+
 def _verify_legacy_deletion_source(
     ledger: sqlite3.Connection, live_db: sqlite3.Connection, db_path: Path, db_id: tuple[int, int], claim: sqlite3.Row,
 ) -> bool:
@@ -964,11 +968,19 @@ def _verify_legacy_deletion_source(
     # 当該DB実体・削除試行・配信に結び付ける。候補の配信行から照合結果を作り直さない。
     evidence = json.dumps([db_id, sid, *broadcast, claim["deleted_at"]])
     observed = claim["legacy_source"]
+    origin = live_db.execute("SELECT value FROM app_state WHERE key=?", (_legacy_restore_key(claim),)).fetchone()
+    if origin is not None:
+        # 復元で入った配信は初回の根拠にしない。元から照合済みの同じ復元先だけが再利用できる。
+        return origin[0] == json.dumps(db_id) and observed == evidence
     if observed is not None and not observed.startswith("{"):
         # 旧版の一致記録は同じ実体だけに有効。旧版の空文字は照合先不明のため再利用できない。
         return observed == evidence
 
-    unverified = json.loads(observed)["unverified"] if observed is not None else []
+    checks = json.loads(observed) if observed is not None else {"unverified": [], "marked_copies": True}
+    if not checks.get("marked_copies"):
+        # パスと実体IDしか残さなかった版では、未識別のDBと過去の復元結果のコピーを区別できない。
+        return False
+    unverified = checks["unverified"]
     path_key, identity = os.path.normcase(db_path), list(db_id)
     if [path_key, identity] in unverified:
         return False
@@ -979,17 +991,17 @@ def _verify_legacy_deletion_source(
         observed = evidence
     else:
         unverified.append([path_key, identity])
-        observed = json.dumps({"unverified": unverified})
+        observed = json.dumps(checks)
     ledger.execute("UPDATE deleted_archives SET legacy_source=? WHERE session_id=?", (observed, sid))
     return matches
 
 
 def _check_interrupted_deletions(
     control: Path, live_db: sqlite3.Connection, db_path: Path, db_id: tuple[int, int], candidate: Path,
-) -> set[str]:
+) -> tuple[set[str], dict[str, str]]:
     pending = list_deleted_archive_ids(control, phase="started")
     if not pending:
-        return set()
+        return set(), {}
     columns = ", ".join(column for media in _ARCHIVE_MEDIA for column in media)
     query = (
         "SELECT b.platform, b.account, b.external_id, s.ended_at, g.id, temporary_path, "
@@ -998,6 +1010,7 @@ def _check_interrupted_deletions(
         "LEFT JOIN segments g ON g.session_id=s.id WHERE s.id=? ORDER BY g.id"
     )
     excluded = set()
+    legacy_sources = {}
     with (closing(sqlite3.connect(f"{candidate.as_uri()}?mode=ro", uri=True)) as saved,
           closing(sqlite3.connect(_preservation_path(control))) as ledger, ledger):
         saved.row_factory = ledger.row_factory = sqlite3.Row
@@ -1005,19 +1018,19 @@ def _check_interrupted_deletions(
         for sid in pending:
             current = [tuple(row) for row in live_db.execute(query, (sid,))]
             candidate_rows = saved.execute(query, (sid,)).fetchall()
-            if not current:
-                claim = ledger.execute("SELECT * FROM deleted_archives WHERE session_id=?", (sid,)).fetchone()
-                if claim["db_identity"] is None:
-                    broadcast = (claim["platform"], claim["account"], claim["external_id"])
-                    source_matches = _verify_legacy_deletion_source(ledger, live_db, db_path, db_id, claim)
-                    if (candidate_rows and source_matches and tuple(candidate_rows[0][:3]) == broadcast
-                            and _session_rows_absent(live_db, sid) and _recorded_files_absent(candidate_rows)):
-                        excluded.add(sid)
-                        continue
+            claim = ledger.execute("SELECT * FROM deleted_archives WHERE session_id=?", (sid,)).fetchone()
+            if claim["db_identity"] is None:
+                broadcast = (claim["platform"], claim["account"], claim["external_id"])
+                source_matches = not current and _verify_legacy_deletion_source(ledger, live_db, db_path, db_id, claim)
+                legacy_sources[_legacy_restore_key(claim)] = json.dumps(db_id) if source_matches else "unverified"
+                if (candidate_rows and source_matches and tuple(candidate_rows[0][:3]) == broadcast
+                        and _session_rows_absent(live_db, sid) and _recorded_files_absent(candidate_rows)):
+                    excluded.add(sid)
+                    continue
             if current == [tuple(row) for row in candidate_rows]:
                 continue
             raise ValueError("削除が中断したアーカイブの管理情報が復元候補と異なります。削除を再試行してください")
-    return excluded
+    return excluded, legacy_sources
 
 
 def execute_stopped_restore(target: Target, candidate_path: Path, *, expected_identity: tuple[int, int] | None = None) -> dict:
@@ -1057,6 +1070,21 @@ def _clear_restore_marker(target: Target, marker: Path, identity: tuple[int, int
     remove_owned(marker, identity)
 
 
+def _install_restore_candidate(candidate: Path, destination: Path, db_id: tuple[int, int] | None,
+                               control: Path, legacy_sources: dict[str, str]) -> None:
+    if not legacy_sources:
+        _copy_restore_db(candidate, destination, db_id)
+        return
+    # 交換後の追記では、中断時に由来のないDB本体が残る。単独で完結した専用コピーに記録してから交換する。
+    with tempfile.TemporaryDirectory(dir=control) as directory:
+        marked = Path(directory) / "candidate.sqlite3"
+        shutil.copyfile(candidate, marked)
+        with closing(sqlite3.connect(marked)) as db, db:
+            db.execute("PRAGMA journal_mode=DELETE")
+            db.executemany("INSERT OR REPLACE INTO app_state(key,value) VALUES (?,?)", legacy_sources.items())
+        _copy_restore_db(marked, destination, db_id)
+
+
 def _execute_stopped_restore_locked(
     target: Target, candidate_path: Path, *, expected_identity: tuple[int, int] | None = None,
     expected_db_identity: tuple[int, int] | None = None,
@@ -1083,12 +1111,13 @@ def _execute_stopped_restore_locked(
     backup_dest = checked_local_path(target.control / f"restore-backup-{uuid4().hex}.sqlite3")
     backup_id = None
     excluded = set()
+    legacy_sources = {}
     if db_id:
         with pin_media_input(db_path, db_id):
             reconcile_committed_deletions(target.control, db_path)
             with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as live_db:
                 live_db.row_factory = sqlite3.Row
-                excluded = _check_interrupted_deletions(target.control, live_db, db_path, db_id, cand)
+                excluded, legacy_sources = _check_interrupted_deletions(target.control, live_db, db_path, db_id, cand)
                 live_broadcasts = {
                     row["id"]: row for row in live_db.execute(
                         "SELECT id, platform, account, external_id, title, room_id, auto_suppressed_at, auto_suppressed_reason "
@@ -1113,7 +1142,7 @@ def _execute_stopped_restore_locked(
     marker_id = file_identity(marker)
 
     try:
-        _copy_restore_db(cand, db_path, db_id)
+        _install_restore_candidate(cand, db_path, db_id, target.control, legacy_sources)
 
         # 復元後検証＋削除済みアーカイブ非復活＋停止抑止／試行予算の非巻戻り＋媒体照合
         engine = open_database(db_path, settings["database"]["busy_timeout_ms"])
