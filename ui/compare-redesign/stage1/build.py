@@ -195,7 +195,7 @@ def shell(active, body, style="side", title="LiveRecorder"):
         nav += f'<div class="ng"><div class="gl">{g}</div><ul>{links}</ul></div>'
     crumb = f'<span class="mut">{NAV_GROUP[active]}</span><span class="mut sep">/</span><b>{NAV_LABEL[active]}</b>'
     top = f'{badge("rec", "録画中 3件", True)}<span class="fr num">表示時点 {OBSERVED}</span>'
-    foot = '<div class="sf"><div>LiveRecorder v0.1.0-alpha.5</div><div class="num">ポート 8082</div></div>'
+    foot = '<div class="sf"><div>LiveRecorder v0.1.0-beta.1</div><div class="num">ポート 8082</div></div>'
     brand = f'<div class="br">{logo()}<div class="bt"><b>{title}</b><span>Operations Console</span></div></div>'
     return (f'<div class="app {style}"><aside class="sb">{brand}<nav class="nv" aria-label="主要ナビゲーション">{nav}</nav>{foot}</aside>'
             f'<div class="mc"><header class="tb"><div class="cr">{crumb}</div><div class="tr">{top}</div></header>'
