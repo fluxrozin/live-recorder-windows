@@ -187,6 +187,7 @@ def _run_local_reasr(
                         avg_logprob=-9.0 if raw_lp is None else float(raw_lp),
                         compression_ratio=9.0 if raw_cr is None else float(raw_cr),
                         standard_cues=standard_cues,
+                        mean_speech_prob=cand.get("mean_speech_prob"),
                     )
                     if reason is None:
                         accepted += 1

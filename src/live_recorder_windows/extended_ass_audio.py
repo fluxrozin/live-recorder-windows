@@ -51,11 +51,14 @@ REASR_PAD_MS = 200
 REASR_MAX_GAIN = 4.0
 REASR_TARGET_RMS = 0.08
 REASR_MAX_NO_SPEECH_PROB = 0.35
+REASR_CORROBORATED_NO_SPEECH_LIMIT = 0.36
+REASR_CORROBORATING_SPEECH_PROB = 0.90
+REASR_CORROBORATED_MIN_LOGPROB = -0.45
 REASR_MIN_AVG_LOGPROB = -0.65
 REASR_MAX_COMPRESSION_RATIO = 1.2
 
 # 段階C（2026-12-04）：アルゴリズム世代。閾値・特徴量の作り方を変えたら更新し、拡張ASSヘッダーへ出力する
-PIPELINE_VERSION = "planA-e2"
+PIPELINE_VERSION = "planA-e3"
 
 # 部分補完（comp）：標準cue境界へ隣接する同一話者の補完発話を1つの発話へ反映する
 COMP_MAX_GAP_MS = 400
@@ -1176,6 +1179,7 @@ def find_unrecognized_candidates(
             "pad_start_ms": pad_start_ms,
             "pad_end_ms": pad_end_ms,
             "duration_ms": end_ms - start_ms,
+            "mean_speech_prob": float(np.mean(speech_prob[start_f:end_f], dtype=np.float64)),
         })
     return candidates
 
@@ -1330,12 +1334,20 @@ def reasr_rejection_reason(
     avg_logprob: float,
     compression_ratio: float,
     standard_cues: list[dict],
+    mean_speech_prob: float | None = None,
 ) -> str | None:
     """厳格フィルタで不採用になる理由コード（採用なら None）。`NOTE` 注釈の理由に使う。"""
     cleaned = (text or "").strip()
     if not cleaned or end_ms <= start_ms:
         return "empty"
-    if no_speech_prob > REASR_MAX_NO_SPEECH_PROB:
+    no_speech_limit = REASR_MAX_NO_SPEECH_PROB
+    if (
+        mean_speech_prob is not None
+        and mean_speech_prob >= REASR_CORROBORATING_SPEECH_PROB
+        and avg_logprob >= REASR_CORROBORATED_MIN_LOGPROB
+    ):
+        no_speech_limit = REASR_CORROBORATED_NO_SPEECH_LIMIT
+    if no_speech_prob > no_speech_limit:
         return "no_speech"
     if avg_logprob < REASR_MIN_AVG_LOGPROB:
         return "low_logprob"

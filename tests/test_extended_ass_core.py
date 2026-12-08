@@ -30,6 +30,7 @@ from live_recorder_windows.extended_ass_audio import (
     normalize_for_reasr,
     powerset_to_speech_and_overlap,
     read_wav_slice_float32,
+    reasr_rejection_reason,
     speech_balanced_halves,
     wav_duration_ms,
 )
@@ -392,6 +393,7 @@ def test_audio_math_clustering_attribution_and_reasr_filters(tmp_path):
     cands = find_unrecognized_candidates(speech_prob=prob, frame_ms=20.0, standard_cues=std_cues, duration_ms=10_000)
     assert len(cands) == 1
     assert cands[0]["pad_start_ms"] == 2900  # 3000 - 200 ではなく prev_end=2900 にクランプ
+    assert cands[0]["mean_speech_prob"] == pytest.approx(0.9)
     assert cands[0]["pad_end_ms"] == 4100    # 4000 + 200 ではなく next_start=4100 にクランプ
 
     # 厳格再ASRフィルタ＋古典幻覚除外＋隣接cue重複ガード
@@ -495,7 +497,7 @@ def test_extended_ass_worker_pipeline_and_cli_exit_codes(tmp_path, monkeypatch):
     comp_row = pipe_res["standard_events"][1]
     assert comp_row["merge_op"] == "partial_complement" and comp_row["text"] == "補完された発話長い発話"
     assert comp_row["speaker_role"] == "target_candidate" and comp_row["start_ms"] == 1520
-    assert pipe_res["pipeline_version"] == "planA-e2"
+    assert pipe_res["pipeline_version"] == "planA-e3"
     assert pipe_res["target_suppressed"] is False and pipe_res["sample_excluded_ids"] == []
     # 原文はORIG注釈で1回だけ残し、品質基準を満たさなかった候補だけを NOTE 注釈（op=amb）に残す（no_speech は残さない）
     assert [n["note_kind"] for n in pipe_res["note_events"]] == ["orig", "amb"]
@@ -971,3 +973,28 @@ def test_extended_ass_view_filters_by_individual_other_speaker_and_unk_reason():
     assert [e["body"] for e in filter_events(events, speaker="S02")] == ["同席2"]
     assert [e["body"] for e in filter_events(events, speaker="unknown_short")] == ["短い不明"]
     assert [e["body"] for e in filter_events(events, speaker="unknown_other")] == ["競合不明"]
+
+
+@pytest.mark.parametrize(
+    ("mean_speech_prob", "no_speech_prob", "avg_logprob", "reason"),
+    [
+        (0.96, 0.3555, -0.43, None),
+        (None, 0.3555, -0.43, "no_speech"),
+        (0.75, 0.3555, -0.43, "no_speech"),
+        (0.96, 0.37, -0.43, "no_speech"),
+        (0.96, 0.3555, -0.56, "no_speech"),
+    ],
+)
+def test_local_reasr_requires_strong_speech_evidence_near_no_speech_limit(
+    mean_speech_prob, no_speech_prob, avg_logprob, reason,
+):
+    assert reasr_rejection_reason(
+        text="次の電車を待ちます",
+        start_ms=1000,
+        end_ms=3000,
+        no_speech_prob=no_speech_prob,
+        avg_logprob=avg_logprob,
+        compression_ratio=1.15,
+        standard_cues=[],
+        mean_speech_prob=mean_speech_prob,
+    ) == reason
