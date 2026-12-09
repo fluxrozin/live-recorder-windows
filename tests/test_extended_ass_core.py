@@ -628,6 +628,7 @@ def test_extended_ass_worker_pipeline_and_cli_exit_codes(tmp_path, monkeypatch):
         cands = [{"pad_start_ms": 0, "pad_end_ms": 1000}, {"pad_start_ms": 0, "pad_end_ms": 10}]
         rec = _run_local_reasr(wav_long, cands, str(tmp_path), "ja", "cpu", "int8", [])
         assert len(rec) == 1 and rec[0]["text"] == "局所再認識の発話" and rec[0]["kind"] == "recovered"
+        assert rec[0]["avg_logprob"] == -0.3
         assert _run_local_reasr(wav_long, [], str(tmp_path), "ja", "cpu", "int8", []) == []
 
         # EA-R6: 品質属性が None のセグメントはフェイルクローズで除外される

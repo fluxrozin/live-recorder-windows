@@ -195,7 +195,7 @@
   // 停止ボタンやリンク、表のスクロール枠にフォーカスが残っていても表示は追従する。
   const FOCUS_ATTRS = [
     "data-stop", "data-edit-streamer", "data-del-streamer", "data-check-streamer", "data-handle",
-    "data-regen-comment", "data-export-srt", "data-regen-speech", "data-regen-ass", "data-open", "data-order-mode",
+    "data-regen-comment", "data-export-srt", "data-regen-speech", "data-regen-ass", "data-cancel-speech", "data-cancel-extended-ass", "data-open", "data-order-mode",
     "data-model-download", "data-focus-key", "data-copy-target", "data-preserve-scroll", "data-retitle",
   ];
   function focusKey(node) {
@@ -763,6 +763,7 @@
       cueTotal: Number(marker.dataset.speechCueTotal || "0"),
       extState: marker.dataset.extendedAssState || "none",
       canGenerate: marker.dataset.extendedAssCanGenerate === "1",
+      sessionActive: marker.dataset.extendedAssSessionActive === "1",
       cannotReason: marker.dataset.extendedAssCannotReason || "",
       protectedComplete: marker.dataset.extendedAssProtectedComplete === "1",
     };
@@ -950,7 +951,10 @@
       const reasonEl = $("[data-sample-blocked-reason]", samplePanel);
       for (const genBtn of samplePanel.querySelectorAll("[data-generate-extended-ass]")) {
         genBtn.disabled = sampleSubmitting || !meta.canGenerate || !meta.generation || items.length === 0;
+        genBtn.hidden = meta.sessionActive;
       }
+      const cancelBtn = $("[data-cancel-extended-ass]", samplePanel);
+      if (cancelBtn) cancelBtn.hidden = !meta.sessionActive;
       if (clearBtn) {
         clearBtn.disabled = sampleSubmitting || items.length === 0;
       }
@@ -2297,6 +2301,25 @@
         toast("統合ASSの受付を確認できませんでした。区間の字幕状態を読み直します", true);
         markRegions(["history", "speech"]);
       } finally { regenAss.disabled = false; }
+      return;
+    }
+    const cancelJob = event.target.closest("[data-cancel-speech], [data-cancel-extended-ass]");
+    if (cancelJob) {
+      const speechId = cancelJob.dataset.cancelSpeech;
+      const path = speechId
+        ? `/api/v1/segments/${speechId}/speech/cancel`
+        : `/api/v1/segments/${cancelJob.dataset.cancelExtendedAss}/extended-ass/cancel`;
+      cancelJob.disabled = true;
+      try {
+        const result = await api("POST", path);
+        if (result.ok) toast(result.json.cancelling ? "中止を受け付けました" : "中止する処理はありません（すでに終了しています）");
+        else toast(errorText(result), true);
+      } catch {
+        toast("中止の受付は未確認です。区間の字幕状態を読み直します", true);
+      } finally {
+        cancelJob.disabled = false;
+        markRegions(["history", "speech", "dashboard"]);
+      }
       return;
     }
     const recStart = event.target.closest("#reconcile-start");

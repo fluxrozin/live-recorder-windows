@@ -74,7 +74,7 @@ class SpeechCue:
     end: float
     text: str
     compression_ratio: float = 0.0
-    avg_logprob: float = 0.0
+    avg_logprob: float | None = None
     no_speech_prob: float = 0.0
 
 
@@ -100,7 +100,7 @@ def keep_stable(cues: list[SpeechCue]) -> tuple[list[SpeechCue], dict[str, int]]
         if cue.compression_ratio > _MAX_COMPRESSION_RATIO:
             _drop("high_compression")
             continue
-        if cue.avg_logprob < _MIN_AVG_LOGPROB and cue.no_speech_prob >= _HIGH_NO_SPEECH:
+        if _low_logprob(cue.avg_logprob) and cue.no_speech_prob >= _HIGH_NO_SPEECH:
             _drop("low_logprob_no_speech")
             continue
         if not _has_lexical(text):
@@ -478,13 +478,17 @@ def _flag_overlaps(cues: list[dict]) -> None:
                 cue["quality_flags"].append("overlap")
 
 
+def _low_logprob(value: float | None) -> bool:
+    return value is not None and value < _MIN_AVG_LOGPROB
+
+
 def _quality_flags(
     text: str, start: float, end: float, cue: SpeechCue, previous: str | None, previous_end: float,
 ) -> list[str]:
     flags: list[str] = []
     if cue.compression_ratio > _MAX_COMPRESSION_RATIO:
         flags.append("high_compression")
-    if cue.avg_logprob < _MIN_AVG_LOGPROB:
+    if _low_logprob(cue.avg_logprob):
         flags.append("low_logprob")
     if not _has_lexical(text):
         flags.append("no_lexical")

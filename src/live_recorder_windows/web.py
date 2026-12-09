@@ -528,6 +528,10 @@ class Web:
         app.add_api_route("/api/v1/segments/{segment_id}/speech-srt", self.api_export_speech_srt, methods=["POST"])
         app.add_api_route("/api/v1/segments/{segment_id}/speech", self.api_regen_speech, methods=["POST"], status_code=202)
         app.add_api_route("/api/v1/segments/{segment_id}/ass", self.api_regen_ass, methods=["POST"], status_code=202)
+        app.add_api_route("/api/v1/segments/{segment_id}/speech/cancel", self.api_cancel_speech, methods=["POST"])
+        app.add_api_route(
+            "/api/v1/segments/{segment_id}/extended-ass/cancel", self.api_cancel_extended_ass, methods=["POST"],
+        )
         app.add_api_route(
             "/api/v1/segments/{segment_id}/extended-ass", self.api_generate_extended_ass, methods=["POST"], status_code=202,
         )
@@ -2430,6 +2434,26 @@ class Web:
         try:
             return await asyncio.to_thread(self.service.subtitles.request_speech_regen, segment_id)
         except ValueError as exc:
+            raise Rejected(404, str(exc)) from None
+        except RuntimeError as exc:
+            raise Rejected(409, str(exc)) from None
+
+    async def api_cancel_speech(self, segment_id: str):
+        if not SEGMENT_ID.fullmatch(segment_id):
+            raise Rejected(404, "対象の区間が見つかりません")
+        try:
+            return await asyncio.to_thread(self.service.subtitles.cancel_speech, segment_id)
+        except ValueError as exc:
+            raise Rejected(404, str(exc)) from None
+        except RuntimeError as exc:
+            raise Rejected(409, str(exc)) from None
+
+    async def api_cancel_extended_ass(self, segment_id: str):
+        if not SEGMENT_ID.fullmatch(segment_id):
+            raise Rejected(404, "対象の録画区間が見つかりません")
+        try:
+            return await asyncio.to_thread(self.service.subtitles.cancel_extended_ass, segment_id)
+        except LookupError as exc:
             raise Rejected(404, str(exc)) from None
         except RuntimeError as exc:
             raise Rejected(409, str(exc)) from None

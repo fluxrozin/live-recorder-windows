@@ -191,7 +191,10 @@ def _run_local_reasr(
                     )
                     if reason is None:
                         accepted += 1
-                        item = {"kind": "recovered", "start_ms": abs_start, "end_ms": abs_end, "text": text}
+                        item = {
+                            "kind": "recovered", "start_ms": abs_start, "end_ms": abs_end, "text": text,
+                            "avg_logprob": float(raw_lp) if raw_lp is not None else None,
+                        }
                         if cand.get("overlap_cue_id") is not None:
                             item["overlap_cue_id"] = int(cand["overlap_cue_id"])
                         results.append(item)
@@ -420,6 +423,7 @@ def run_worker_pipeline(
             "speaker_id": sid,
             "speaker_quality": "normal" if role != "unknown" else "uncertain",
             "asr_quality": "normal",
+            "avg_logprob": utt.get("avg_logprob"),
             "overlap": overlap_cue is not None,
             "ambiguous_conflict": False,
             "sim_target": sim_t,

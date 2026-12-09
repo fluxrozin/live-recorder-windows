@@ -24,6 +24,8 @@
 | `GET /api/v1/segments/{segment_id}/extended-ass/events/{event_id}/preview?generation={extended_ass_generation}` | タイムラインの拡張ASS表示から使う（2026-12-04 利用者決定）。公開済み拡張ASSの世代（`{volume}-{file}`）と所有を照合し、そのファイルに実在する発話イベント（`Dialogue`・Style=Speech、`event_id` は `E` に数字）の媒体範囲を、cue試聴と同じ前後余白・上限秒数（余白は他の発話イベントに入らない）で返す。注記・コメント行と任意の時刻は受け付けない。応答ヘッダー、Host・Origin・`Sec-Fetch-Site` 検証、`Accept: application/json` の検証のみ応答、試聴の同時実行枠と削除中の拒否はcue試聴と同じ。世代不一致は409。 |
 | `POST /api/v1/segments/{segment_id}/extended-ass` | JSON `{ "speech_generation": "...", "cue_ids": [1, 5, ...], "allow_partial_overwrite": false }`（`allow_partial_overwrite` は任意真偽値、省略時 `false`）を受け取り、CSRF・Host・Origin・`Sec-Fetch-Site: cross-site` 検証と、所有・収束・世代・選択件数／範囲・重複・最大cue長・競合の検証後に非同期生成を受け付ける。DBの確定発話（最新試行が失敗・保留でも保持中の前回正常版を含む）に1件以上の有効cueがあり、かつ当該区間の音声SRTが `pending` / `running` でないことを条件とする。`cue_ids` は重複なしの正整数（真偽値不可）で **1〜20件**（APIハード制限；推奨3〜5件は品質目安）、各cueは試聴上限長（現行30秒）以内とし、サーバー側で昇順正規化して固定する。受付成功は `202 Accepted` で `{ "segment_id": "...", "attempt_id": "...", "state": "pending" }` を返し、完了を偽らない。必須モデル未取得や実行環境不足の場合も受付自体は拒否せず `202` で受け付けた後、ワーカー開始前検証で理由付き `blocked` へ遷移させる（既存の音声SRT経路と同じ運用）。既存完全版保護により部分結果が未公開となった後の明示上書きは、未公開の一時ファイルをディスクへ保持せず、利用者が理由を確認したうえで `allow_partial_overwrite: true` を指定して再生成を要求する方式とする。最新状態は既存のタイムライン／一覧の部分更新と既存SSE通知名 `speech`（履歴側は `history`）で追従する。 |
 
+取消・中止の `POST /api/v1/segments/{segment_id}/extended-ass/cancel` は [Web仕様のAPI表](web-spec.md#d-17) に従う。取消の意味は [拡張ASS仕様](extended-ass-spec.md#extended-ass-cancel) とし、中止要求は `session_work_lock` 内で受け付けて公開と競合させない。
+
 不存在は404、無効な入力（未知キー、不正型、`cue_ids` の重複・件数1〜20件外・存在しないcue ID・無効な時刻範囲・試聴上限長超えのcue、`allow_partial_overwrite` の非真偽値）は422、防御拒否は403とする。既存のCSPの同一オリジン内で提供し、任意の媒体パスや全編の配信を許可しない。クライアントは実ファイル名や公開済み成果物のダウンロードURLを送信・取得しない。新たなSSE通知名や拡張ASS一覧JSON APIは設けない。
 
 #### 競合・排他マトリクス（MUST）
@@ -122,6 +124,8 @@
   - LLMのトークン消費を抑えるため、既定値（`merge_op=standard`, `speaker_quality=normal`, `asr_quality=normal`, `overlap=false`, `ambiguous_conflict=false`, `time_basis=posted`）は `Effect` から省略し、非既定値と追跡必須IDのみ以下の確定キー構文（先頭は常に `id=` としASS標準エフェクト名 `Banner` / `Scroll up` / `Scroll down` / `Karaoke` と衝突させない）で記述してヘッダー凡例で定義する。外部プレイヤー（MPC-HC / VLC / mpv等）で無害に無視されることを検証する。
     - **`Name` 列（カンマ禁止）**：音声 `Dialogue:` は `T01:sample`（`target_sample`）、`T01:cand`（`target_candidate`）、`S01:cand` / `S02:cand`…（`other`）、`UNK`（`unknown`；混線・不一致の品質異常サンプル行も安全側で `UNK` とし `Effect` へ `sample=1;sq=unc` を付与して参照指定の事実を残す）。`note`（`Comment:`）行は原文注釈 `ORIG`、判定不能注釈 `NOTE`。コメント `Dialogue:` は空欄。
     - **`Effect` 列（カンマ禁止・`;` 区切り）**：音声 `Dialogue:` は `id=E0001`（必須）に続けて標準cue由来のみ `cue=<N>`、非既定属性のみ `op=split|comp|new|ovl`・`sample=1`・`sq=unc`・`short=1`（`UNK` の `speaker_short` のみ）・`aq=unc`・`ov=1`・`amb=1` を付与し、話者埋め込みで判定した発話（参照サンプル行・反復ループ行・話者切替で `amb=1` とした行を除く）には根拠スコア `st=<対象参照とのコサイン類似度>`、対抗重心があるときは `so=<最も近い対抗重心とのコサイン類似度>`（いずれも小数2桁）を末尾に付与。注釈 `Comment:` は `id=N0001;cue=<N>;op=orig` または `id=N0001;op=amb`（未採用候補の本文は `untranscribed_speech reason=<low_logprob|repetitive>`）。コメント `Dialogue:` は `id=C0001;cid=<comment_id>`（受信時刻代用時のみ `;ts=recv` を付与）。
+  - 文字起こしの認識スコアは `asr_lp=<avg_logprob>`（小数2桁）を音声 `Dialogue:` の `Effect` に追加する。標準発話は音声認識の確定時にSQLiteの `transcript_json` に保存した値、`op=new`／`op=ovl` は採用した局所再認識の値を使う。スコアを保持していない既存発話、欠損・無効値、`op=split`／`op=comp`、注釈と視聴者コメントには付けない。デコード区間で共有され得るモデルのスコアであり、0に近いほどモデルの評価は高いが、本文の正答率への換算には使わない。互換性のある任意キーの追加なので形式版は `extended-ass-v1` を維持する。
+    - 2026-12-09に、採用版 [faster-whisper 1.2.1](https://github.com/SYSTRAN/faster-whisper/blob/v1.2.1/faster_whisper/transcribe.py#L1258-L1280) の値の由来と、[libassの `Effect` の扱い](https://github.com/libass/libass/wiki/ASS-File-Format-Guide#effects)を確認した。ローカル試験でスコアの保存・公開・省略を確認し、FFmpeg/libassで合成字幕を描画してスコアの有無で同一フレームになることを確認した。実音声とMPC-HCでの追加属性の確認は未実施。同日、利用者がこのスコア出力・関連試験・仕様同期のローカルコミットを許可した。
   - 混在cueの分割（`split`）および既存発話の部分補完（`partial_complement`）では、`Dialogue:` は1発話1行（表示のため分割した片は同じ `id=` と `part=n/m` で1発話と分かる形）として二重発話カウントを防ぎ、元の標準cue原文は標準ASSの10列形式に従う非表示注釈行 `Comment: 0,Start,End,Speech,<Name>,0,0,0,<Effect>,<元標準本文>` として元標準cueごとに**1回だけ**記録し、`standard_cue_id` によって対応する `Dialogue:` とファイル単体で一意に復元できるようにする。
   - **表示用の折返し・分割**：[統合ASSと共通の規則](subtitle-spec.md#r-7-10-ass-wrap)を適用する。分割した発話の各片は同じ `Name`・`Effect` に `part=n/m` を付け、片の境目が本文の改行だった場合だけ `nl=1` を付ける。自動で入れた `\N` は、`Text` 内の `\N` の0始まり順番を `wr=0.1` の形で記録する（発話・コメント）。区間ビューワーは自動改行を除き、片を連結して1発話（全体の媒体範囲、試聴も同じ）として表示する。ヘッダーの凡例・LLM向け規則にも記載する。
   - 実名への帰属は付与せず、字幕本文・コメントに含まれるASS制御文字・改行は既存のエスケープ処理で安全化し、本文によるメタデータ偽装を防ぐ。
@@ -153,7 +157,7 @@
   - `/system`：拡張ASSを含む推論依存・モデル・キュー・障害要約。
   - `/settings`：「音声字幕」での音声認識・拡張ASS用モデルの用途別一覧、明示取得、状態表示（将来の gated モデル導入時は同意案内を含む）。
   - `/system/logs`：拡張ASSの実行・失敗ログは既存の「音声認識」ソース分類（および `app.log`・DB台帳読取）へ統合して時系列調査できるようにする。
-- **初期対象外（実装しない基盤）**：cueの部分範囲指定、余白有無の2種試聴、処理途中キャンセル・詳細段階進捗バー、通常音声SRT側への品質フラグ永続化、汎用ジョブ基盤・多世代管理エンジン（公開済み版と最新試行の2組のみ保持）、未公開部分結果の一時ファイル保持による再推論なし公開、製品API全体の独自エラーコード細分化基盤。
+- **初期対象外（実装しない基盤）**：cueの部分範囲指定、余白有無の2種試聴、詳細段階進捗バー、通常音声SRT側への品質フラグ永続化、汎用ジョブ基盤・多世代管理エンジン（公開済み版と最新試行の2組のみ保持）、未公開部分結果の一時ファイル保持による再推論なし公開、製品API全体の独自エラーコード細分化基盤。
 
 <a id="extended-ass-eval"></a>
 

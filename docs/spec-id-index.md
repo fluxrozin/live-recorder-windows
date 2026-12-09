@@ -507,6 +507,7 @@ AGENTS.mdは共通行動規範を一元管理し、製品仕様や作業群の�
 
 - [d-15-3-collection](capture-spec.md#d-15-3-collection)
 - [d-15-3-subtitle](subtitle-spec.md#d-15-3-subtitle)
+- [speech-cancel](subtitle-spec.md#speech-cancel)
 - [d-15-9-verification](verification-catalog.md#d-15-9-verification)
 - [d-web-acceptance](verification-catalog.md#d-web-acceptance)
 - [d-web-safe-operations](web-spec.md#d-web-safe-operations)
@@ -520,6 +521,7 @@ AGENTS.mdは共通行動規範を一元管理し、製品仕様や作業群の�
 - [extended-ass-flow](extended-ass-spec.md#extended-ass-flow)
 - [extended-ass-artifacts](extended-ass-spec.md#extended-ass-artifacts)
 - [extended-ass-states](extended-ass-spec.md#extended-ass-states)
+- [extended-ass-cancel](extended-ass-spec.md#extended-ass-cancel)
 - [extended-ass-acceptance](extended-ass-spec.md#extended-ass-acceptance)
 - [extended-ass-preview](extended-ass-design.md#extended-ass-preview)
 - [extended-ass-http](extended-ass-design.md#extended-ass-http)
