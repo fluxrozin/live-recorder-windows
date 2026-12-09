@@ -183,7 +183,8 @@ def test_render_scores_version_and_check_validates_split(tmp_path):
     settings = {"speech_font_size": 48, "comment_font_size": 36, "outline_width": 2, "shadow_width": 1, "font_name": "X"}
     content = render_extended_ass(meta=_meta(), speech_events=speech, note_events=notes, comment_events=[],
                                   width=1920, height=1080, ass_settings=settings).decode("utf-8-sig")
-    assert "; pipeline_version=planA-c1" in content and "NOT probabilities" in content
+    assert "; pipeline_version=planA-c1" in content
+    assert any(line.startswith("; legend_score:") and "確率ではなく" in line for line in content.splitlines())
     parsed = parse_extended_ass(content)
     first = next(e for e in parsed["events"] if e["kind"] == "speech")
     assert first["sim_target"] == 0.7 and first["notes"][0]["note_kind"] == "orig"
