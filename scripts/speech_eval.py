@@ -248,6 +248,7 @@ def main(argv: list[str] | None = None) -> int:
     p_kit.add_argument("--ffmpeg-bin", default="")
     p_kit.add_argument("--judge-sheet", type=Path, help="試聴判定済みの引用CSV（回帰確認用）")
     p_kit.add_argument("--seed", type=int, default=20261207)
+    p_kit.add_argument("--label", help="ページに出す録画の呼び名（既定はキット内の順に 録画A, 録画B, …）")
     p_expand = sub.add_parser("expand", help="固定済みの窓を残して、録画の評価窓を増やす")
     p_expand.add_argument("name")
     p_expand.add_argument("--quota", type=int, required=True, help="増やした後のこの録画の窓数")
@@ -276,7 +277,7 @@ def main(argv: list[str] | None = None) -> int:
             args.out, args.name, args.segment_id, quota=args.quota, split=args.split, boundary=args.boundary,
             db=args.db or data_root / "data" / "live-recorder.sqlite3",
             log_dir=args.log_dir or data_root / "state" / "logs",
-            ffmpeg_bin=args.ffmpeg_bin, judge_sheet=args.judge_sheet, seed=args.seed,
+            ffmpeg_bin=args.ffmpeg_bin, judge_sheet=args.judge_sheet, seed=args.seed, label=args.label,
         )
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0

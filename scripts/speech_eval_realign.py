@@ -168,7 +168,8 @@ def prepare(
     kit_root = kit_dir or asr_bench.KIT
     kit = load_kit(kit_root)
     base_dir = baseline_dir or (kit_root / "align-a")
-    fixed = align_dir or (kit_root / "align-b")
+    # `run --align fixed-text` は製品の出力と整列の記録を同じフォルダへ書くため、align-b が無ければ align-a を読む。
+    fixed = align_dir or (kit_root / "align-b" if (kit_root / "align-b").is_dir() else base_dir)
     vad_file = vad_path or (out / "vad.json" if (out / "vad.json").is_file() else pipeline.OUT / "vad.json")
     chunks = _read(vad_file)["chunks"]
     clips, count = {}, 0

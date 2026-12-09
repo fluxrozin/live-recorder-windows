@@ -568,7 +568,7 @@ def _write_json(path: Path, value) -> None:
 
 def run_kit(
     out: Path, name: str, segment_id: str, *, quota: int, split: str, boundary: int | None, db: Path, log_dir: Path,
-    ffmpeg_bin: str, judge_sheet: Path | None, seed: int,
+    ffmpeg_bin: str, judge_sheet: Path | None, seed: int, label: str | None = None,
 ) -> dict:
     """録画1本ぶんの切り出し・評価窓・現行出力の控えを追加する。固定済みの窓は作り直さない。"""
     from live_recorder_windows.media import MediaTools
@@ -611,7 +611,8 @@ def run_kit(
     mark_boundary(chosen, round(len(chosen) / 4) if boundary is None else boundary, rng)
     for window in chosen:
         window["split"] = split
-    label = f"録画{chr(ord('A') + len(kit['recordings']))}"
+    # 別のキットでも録画の呼び名を通しで揃えられるよう、明示した表示名を優先する。
+    label = label or f"録画{chr(ord('A') + len(kit['recordings']))}"
     kit["recordings"][name] = {
         "label": label, "segment_id": segment["id"], "source_name": source.stem, "split": split,
         "duration_ms": duration_ms,
