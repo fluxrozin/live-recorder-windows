@@ -130,7 +130,7 @@ def run(wav: Path, model_dir: Path, out_dir: Path, *, label: str, params: dict, 
     if align is None:
         worker = ["-m", "live_recorder_windows.speech_worker"]
     else:
-        # 語時刻の求め方を比べる開発用の推論子（製品の推論子の main をそのまま呼ぶ）。
+        # 整列の区切りと語も書き出す開発用の推論子（製品の推論子の main をそのまま呼ぶ）。
         script = Path(__file__).resolve().with_name("speech_eval_align.py")
         worker = [str(script), align, str((out_dir / f"{label}_align.json").resolve())]
     completed = subprocess.run(
@@ -231,8 +231,8 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--language", default="ja")
     p_run.add_argument("--device", default="cuda", choices=("cuda", "cpu"))
     p_run.add_argument("--compute-type", default="float16")
-    p_run.add_argument("--align", choices=("current", "fixed-text"),
-                       help="語時刻の求め方を比べる（speech_eval_align.py。省略時は製品の推論子）")
+    p_run.add_argument("--align", choices=("fixed-text",),
+                       help="整列の区切りと語も書き出す（speech_eval_align.py。省略時は製品の推論子）")
     p_cmp = sub.add_parser("compare", help="正解SRTと候補SRTを比べる（読取のみ）")
     p_cmp.add_argument("reference", type=Path)
     p_cmp.add_argument("candidates", type=Path, nargs="+")

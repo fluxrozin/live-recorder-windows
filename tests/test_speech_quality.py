@@ -98,7 +98,7 @@ def test_flags_keep_the_text():
         (),
     )
     assert cues[0]["text"] == "ご視聴ありがとうございました"
-    assert "stock_phrase" in cues[0]["quality_flags"]
+    assert "stock_phrase_no_speech" in cues[0]["quality_flags"]
     assert "high_compression" in cues[0]["quality_flags"]
     assert "low_logprob" in cues[0]["quality_flags"]
     assert "high_no_speech" in cues[0]["quality_flags"]
@@ -387,7 +387,7 @@ def test_keep_stable_drops_hallucinations_and_preserves_bgm_and_short_interjecti
         _cue(34.0, 64.0, "みるもが" + "不" * 30),
         _cue(64.0, 66.0, "ああああああ"),
         _cue(66.0, 68.0, "えーーーーー"),
-        _cue(68.0, 70.0, "ご視聴ありがとうございました"),
+        _cue(68.0, 70.0, "Thanks for watching"),
         _cue(70.0, 72.0, "！？・・・"),
         _cue(72.0, 74.0, "うん。うん。うん。"),
         _cue(74.0, 76.0, "あらしにほまっと引っ掛けの服ですかね?"),
@@ -586,11 +586,54 @@ def test_keep_stable_conditional_stock_phrase_needs_high_no_speech_prob():
     assert kept2 == []
     assert counts2 == {"stock_phrase_no_speech": 1}
 
-    # 既存の無条件除外4件は変えない。
-    always = [_cue(0.0, 1.0, "ご視聴ありがとうございました", no_speech_prob=0.0)]
-    kept3, counts3 = keep_stable(always)
-    assert kept3 == []
-    assert counts3 == {"stock_phrase": 1}
+    # 配信の締めで本人が言いうる日本語の定型句も、無音確率が低ければ残す（2026-12-09 利用者決定）。
+    closings = ("ご視聴ありがとうございました", "ご視聴ありがとうございます。", "チャンネル登録よろしくお願いします")
+    spoken = [_cue(i * 2.0, i * 2.0 + 1.0, text, no_speech_prob=0.59) for i, text in enumerate(closings)]
+    assert [cue.text for cue in keep_stable(spoken)[0]] == list(closings)
+    quiet = [_cue(i * 2.0, i * 2.0 + 1.0, text, no_speech_prob=0.6) for i, text in enumerate(closings)]
+    assert keep_stable(quiet) == ([], {"stock_phrase_no_speech": 3})
+
+    # 英語の定型句だけは無音確率に関係なく除外する。
+    always = [_cue(0.0, 1.0, "Thanks for watching.", no_speech_prob=0.0)]
+    assert keep_stable(always) == ([], {"stock_phrase": 1})
+
+    # 拡張ASSの局所再認識（補完で足す発話）の除外語彙は変えない。
+    from live_recorder_windows.extended_ass_audio import _REASR_STOCK_PHRASES
+
+    assert _REASR_STOCK_PHRASES == {
+        "ご視聴ありがとうございました", "ご視聴ありがとうございます", "チャンネル登録よろしくお願いします",
+        "thanksforwatching", "お疲れ様でした", "おつかれさまでした", "ありがとうございました", "ありがとうございます",
+        "おやすみなさい", "おやすみです", "wwww", "www", "笑",
+    }
+
+
+def test_adjust_speech_cues_tightens_only_groups_without_word_times():
+    """語時刻に合わせられなかった発話は「1文字0.2秒＋1秒」まで締める（最短2.5秒・最長10秒は同じ）。"""
+    from live_recorder_windows.subtitles import adjust_speech_cues
+
+    def end_of(chars: int, source: str | None = "segment", end_ms: int = 15_000) -> int:
+        cue = {"start_ms": 0, "end_ms": end_ms, "text": "あ" * chars}
+        if source:
+            cue["timing_source"] = source
+        return adjust_speech_cues([cue], 60_000, _SPEECH_ADJUST_ASS_CFG)[0]["end_ms"]
+
+    assert end_of(20) == 5_000
+    assert end_of(20, None) == 8_000  # 以前の保存形式
+    assert end_of(20, "word_alignment") == 8_000
+    assert end_of(20, "approximate_alignment") == end_of(20, "wide_word_alignment") == 8_000
+    assert end_of(3) == 2_500
+    assert end_of(80) == 10_000
+    assert end_of(20, end_ms=3_000) == 3_000  # 上限より短い発話は延ばさない
+    # 設定の1文字秒数のほうが短ければ、そちらを使う（締める方向だけ）。
+    tight = {**_SPEECH_ADJUST_ASS_CFG, "speech_seconds_per_character": 0.1}
+    cue = {"start_ms": 0, "end_ms": 15_000, "text": "あ" * 40, "timing_source": "segment"}
+    assert adjust_speech_cues([cue], 60_000, tight)[0]["end_ms"] == 4_000
+    # まとめた表示は、1件でも語時刻なしの発話を含めば締める。
+    group = [
+        {"start_ms": 0, "end_ms": 12_000, "text": "あ" * 10, "timing_source": "word_alignment"},
+        {"start_ms": 1_000, "end_ms": 12_000, "text": "い" * 10, "timing_source": "segment"},
+    ]
+    assert {c["end_ms"] for c in adjust_speech_cues(group, 60_000, _SPEECH_ADJUST_ASS_CFG)} == {5_000}
 
 
 _SPEECH_ADJUST_ASS_CFG = {
@@ -756,10 +799,13 @@ def test_speech_worker_recognizes_each_spoken_region(tmp_path, monkeypatch):
         def transcribe(self, _audio, **options):
             calls.append(options)
             order.append("transcribe")
-            word = SimpleNamespace
-            if options.get("word_timestamps"):
-                return iter([_Seg("了解", 68.8, 73.0, [word(word="了解", start=68.9, end=69.6)])]), None
             return iter([_Seg("了解", 68.8, 73.06)]), None
+
+    def align(_model, _audio, segments, language, clip_timestamps):
+        order.append("align")
+        assert ([s.text for s in segments], language, clip_timestamps) == (["了解"], "ja", [68.82, 71.6])
+        # 区間の後の無音へ出た語は区間へ収め、区間の外だけの語は捨てる。
+        return [[{"word": "了解", "start": 68.9, "end": 69.6}, {"word": "外", "start": 72.0, "end": 73.0}]]
 
     vad = ModuleType("faster_whisper.vad")
     vad.VadOptions = lambda **kwargs: kwargs
@@ -774,14 +820,17 @@ def test_speech_worker_recognizes_each_spoken_region(tmp_path, monkeypatch):
     params = json.dumps({"vad_filter": True, "vad_parameters": {"threshold": 0.5}})
     monkeypatch.setattr(sys, "argv", ["speech_worker", str(wav), str(tmp_path), "ja", "cpu", "int8", params])
     monkeypatch.setattr(worker, "_seed_sampling", lambda: order.append("seed"))
+    monkeypatch.setattr(worker, "_align_words", align)
     assert worker.main() == 0
-    # 本文と語時刻の2回の認識は、どちらも同じ種へ戻してから始める（ASR-2）
-    assert order == ["seed", "transcribe", "seed", "transcribe"]
+    # 認識は1回だけで、語時刻は認識した区切りへ当てる（本文を認識し直さない）。
+    assert order == ["seed", "transcribe", "align"]
+    assert "word_timestamps" not in calls[0]
     payload = json.loads(stdout.getvalue().decode("utf-8"))
     assert payload["recognition"] == "clips" and payload["clip_count"] == 1 and payload["clip_dropped"] == 0
     assert all(call["clip_timestamps"] == [68.82, 71.6] and call["vad_filter"] is False for call in calls)
     [cue] = payload["cues"]
     assert (cue["start_ms"], cue["end_ms"], cue["timing_source"]) == (68900, 69600, "word_alignment")
+    assert cue["words"] == [[68900, 69600, "了解"]]
 
     # 声のある区間が無ければ認識しない。
     calls.clear()

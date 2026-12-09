@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from bisect import bisect_left, bisect_right
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 _MAX_COMPRESSION_RATIO = 2.4
 _MIN_AVG_LOGPROB = -1.0
@@ -36,15 +36,15 @@ _IDLE_GAP = 3.0
 
 # 無音で出やすい定型句。本文全体がこの句だけのとき除外・フラグ対象にする。
 _HALLUCINATIONS = frozenset({
-    "ご視聴ありがとうございました",
-    "ご視聴ありがとうございます",
-    "チャンネル登録よろしくお願いします",
     "thanksforwatching",
 })
 
 # 無音らしさが高い（no_speech_prob >= 0.6）ときだけ除外する定型句。実際の挨拶・反応を守るため、
-# 無音確率が低いときは除外しない（`extended_ass_audio._REASR_STOCK_PHRASES` 追加分と同じ語彙）。
+# 無音確率が低いときは除外しない（拡張ASSの局所再認識は `extended_ass_audio._REASR_STOCK_PHRASES` で無条件に除外する）。
 _CONDITIONAL_STOCK_PHRASES = frozenset({
+    "ご視聴ありがとうございました",
+    "ご視聴ありがとうございます",
+    "チャンネル登録よろしくお願いします",
     "お疲れ様でした",
     "おつかれさまでした",
     "ありがとうございました",
@@ -76,6 +76,9 @@ class SpeechCue:
     compression_ratio: float = 0.0
     avg_logprob: float | None = None
     no_speech_prob: float = 0.0
+    # 本文の認識の何番目の区切りか。この区切りのトークンに当てた語時刻を words に持たせる。
+    segment: int = -1
+    words: tuple[SpeechWord, ...] = ()
 
 
 def keep_stable(cues: list[SpeechCue]) -> tuple[list[SpeechCue], dict[str, int]]:
@@ -128,16 +131,7 @@ def keep_stable(cues: list[SpeechCue]) -> tuple[list[SpeechCue], dict[str, int]]
             previous = text
             previous_end = cue.end
             repeat_run = 1
-        kept.append(
-            SpeechCue(
-                start=cue.start,
-                end=cue.end,
-                text=text,
-                compression_ratio=cue.compression_ratio,
-                avg_logprob=cue.avg_logprob,
-                no_speech_prob=cue.no_speech_prob,
-            )
-        )
+        kept.append(replace(cue, text=text))
     return kept, counts
 
 
@@ -223,6 +217,8 @@ def refine_cue_times(
             "no_speech_prob": cue.no_speech_prob,
             "quality_flags": flags,
         })
+        if cue.words:
+            refined[-1]["words"] = [[*_ms_pair(word.start, word.end), word.raw] for word in cue.words]
     _flag_overlaps(refined)
     return refined
 

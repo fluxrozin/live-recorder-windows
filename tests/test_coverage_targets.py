@@ -1090,7 +1090,8 @@ def test_speech_worker_reports_load_transcription_and_word_time_failures(tmp_pat
         handle.setsampwidth(2)
         handle.setframerate(16000)
         handle.writeframes(b"\x00\x00" * 160)
-    argv = ["speech_worker", str(wav), str(tmp_path), "ja", "cpu", "int8", "{}"]
+    # VADは切る。本物の faster-whisper が読み込み済みだと、無音の入力は認識が呼ばれない。
+    argv = ["speech_worker", str(wav), str(tmp_path), "ja", "cpu", "int8", '{"vad_filter": false}']
     touched = ("HF_HUB_OFFLINE", "HF_HOME", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "LIVE_RECORDER_HF_TOKEN", "PATH")
     before = {key: os.environ.get(key) for key in touched}
     stdout, stderr = io.BytesIO(), io.StringIO()
@@ -1107,16 +1108,11 @@ def test_speech_worker_reports_load_transcription_and_word_time_failures(tmp_pat
         def __init__(self, *args, **kwargs):
             pass
 
-        def transcribe(self, _audio, **options):
-            if options.get("word_timestamps"):
-                return iter([_Seg("other", 0.0, 1.0)]), None
+        def transcribe(self, _audio, **_options):
             return iter([_Seg("  ", 0.0, 1.0), _Seg("bad", "nope", 1.0), _Seg("hello", 0.0, 1.0)]), None
 
-    class _WordsFail(_Ready):
-        def transcribe(self, _audio, **options):
-            if options.get("word_timestamps"):
-                raise RuntimeError("words")
-            return iter([_Seg("hello", 0.0, 1.0)]), None
+    def _words_fail(*_args):
+        raise RuntimeError("words")
 
     class _LoadFail:
         def __init__(self, *args, **kwargs):
@@ -1136,12 +1132,13 @@ def test_speech_worker_reports_load_transcription_and_word_time_failures(tmp_pat
         monkeypatch.setattr(sys, "argv", argv)
         assert worker.main() == 1
         monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=_Ready))
+        monkeypatch.setattr(worker, "_align_words", lambda _m, _a, segments, _l, _c: [[] for _ in segments])
         assert worker.main() == 0
         ready = json.loads(stdout.getvalue().decode("utf-8"))
         assert ready["word_timestamps"] == "unavailable" and ready["text_count"] == 2
         stdout.seek(0)
         stdout.truncate(0)
-        monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=_WordsFail))
+        monkeypatch.setattr(worker, "_align_words", _words_fail)
         assert worker.main() == 0
         skipped = json.loads(stdout.getvalue().decode("utf-8"))
         assert skipped["word_timestamps"] == "skipped"

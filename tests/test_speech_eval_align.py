@@ -1,4 +1,4 @@
-"""本文固定の語時刻合わせ直し（開発用の比較ツール）。合成データだけで、推論はしない。"""
+"""語時刻の評価指標と、整列の書き出しを使う実行経路（開発用ツール）。合成データだけで、推論はしない。"""
 
 from __future__ import annotations
 
@@ -9,62 +9,11 @@ import wave
 from pathlib import Path
 from types import SimpleNamespace
 
-import numpy as np
-
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 import speech_eval as tool  # noqa: E402
-import speech_eval_align as align  # noqa: E402
 import speech_eval_score as score  # noqa: E402
-
-
-def test_seek_clips_follow_faster_whisper_frame_rounding():
-    assert align.seek_clips([0.5, 2.0, 40.004, 99.0], 100, 6000) == [(50, 200), (4000, 6000)]
-    assert align.seek_clips(None, 100, 6000) == [(0, 6000)]
-    assert align.seek_clips("0", 100, 6000) == [(0, 6000)]
-
-
-def test_window_size_stops_at_clip_end_and_at_thirty_seconds():
-    clips = [(50, 200), (200, 9000)]
-    assert align.window_size(50, clips, 9000, 3000) == 150
-    assert align.window_size(120, clips, 9000, 3000) == 80
-    assert align.window_size(200, clips, 9000, 3000) == 3000
-    assert align.window_size(7000, clips, 9000, 3000) == 2000
-
-
-class _FakeModel:
-    frames_per_second = 100
-    feature_extractor = SimpleNamespace(nb_max_frames=3000)
-
-    def __init__(self):
-        self.calls = []
-
-    def encode(self, features):
-        return features.shape[-1]
-
-    def add_word_timestamps(self, groups, tokenizer, encoded, size, prepend, append, last_speech_timestamp):
-        (rows,) = groups
-        self.calls.append((rows[0]["seek"], size, encoded, [r["tokens"] for r in rows], last_speech_timestamp))
-        for row in rows:
-            row["words"] = [{"word": f"w{t}", "start": row["start"], "end": row["end"]} for t in row["tokens"]]
-
-
-def test_align_segments_keeps_tokens_and_groups_segments_of_the_same_window():
-    segments = [
-        SimpleNamespace(seek=100, start=1.0, end=2.0, tokens=[1]),
-        SimpleNamespace(seek=100, start=2.0, end=3.0, tokens=[2, 3]),
-        SimpleNamespace(seek=1000, start=10.0, end=11.0, tokens=[4]),
-    ]
-    model = _FakeModel()
-    words = align.align_segments(
-        model, None, np.zeros((80, 5001)), segments, [1.0, 4.0, 10.0, 45.0],
-        pad=lambda features: features,
-        last_end=lambda rows: rows[-1]["words"][-1]["end"], punctuations=("", ""),
-    )
-    assert [[w["word"] for w in group] for group in words] == [["w1"], ["w2", "w3"], ["w4"]]
-    # 窓ごとに1回、区間の終わりまでか30秒の長さで符号化し、直前の発話の終わりを次の窓へ渡す。
-    assert model.calls == [(100, 300, 300, [[1], [2, 3]], 0.0), (1000, 3000, 3000, [[4]], 3.0)]
 
 
 def test_word_aligned_share_counts_only_cues_of_the_window_with_a_known_source():

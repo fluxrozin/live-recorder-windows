@@ -82,6 +82,9 @@ _SPLIT_NONSTARTING_KANA = frozenset("ぁぃぅぇぉっゃゅょゎゕゖァィ�
 NOTE_REJECTION_REASONS = frozenset({"low_logprob", "repetitive"})
 
 _REASR_STOCK_PHRASES = _HALLUCINATIONS | frozenset({
+    "ご視聴ありがとうございました",
+    "ご視聴ありがとうございます",
+    "チャンネル登録よろしくお願いします",
     "お疲れ様でした",
     "おつかれさまでした",
     "ありがとうございました",

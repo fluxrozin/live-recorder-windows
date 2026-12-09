@@ -255,6 +255,15 @@ def read_transcript(seg) -> list[dict] | None:
     return json.loads(payload) if payload is not None else None
 
 
+# 発話ごとの付帯情報。words は [[開始ms, 終了ms, 語], ...]。以前の行には無い。
+_CUE_DETAIL_KEYS = ("timing_source", "quality_flags", "no_speech_prob", "compression_ratio", "words")
+
+
+def _plain_cue(cue: dict) -> dict:
+    """付帯情報を除いた発話。検索結果と拡張ASSの入力には渡さない。"""
+    return {key: value for key, value in cue.items() if key not in _CUE_DETAIL_KEYS}
+
+
 def new_transcript_generation() -> str:
     token = uuid4().int
     return f"{token >> 64}-{token & ((1 << 64) - 1)}"
@@ -390,6 +399,10 @@ def _escape_ass(text: str) -> str:
     return cleaned.strip()
 
 
+_UNALIGNED_SECONDS_PER_CHAR = 0.2
+_UNALIGNED_EXTRA_SECONDS = 1.0
+
+
 def adjust_speech_cues(cues: list[dict], duration_ms: int, ass_settings: dict) -> list[dict]:
     """音声cueの表示秒数を要求§7.10の規則で調整する。
 
@@ -409,7 +422,10 @@ def adjust_speech_cues(cues: list[dict], duration_ms: int, ass_settings: dict) -
         start = max(0, min(duration_ms - 1, cue["start_ms"]))
         end = max(start + 1, min(duration_ms, cue["end_ms"]))
         if end > start:
-            indexed.append({"order": order, "start_ms": start, "end_ms": end, "text": cue["text"]})
+            indexed.append({
+                "order": order, "start_ms": start, "end_ms": end, "text": cue["text"],
+                "unaligned": cue.get("timing_source") == "segment",
+            })
     groups = _chain_merge_near_groups(_group_overlapping_speech_cues(indexed), gap_ms, min_ms)
 
     # 2) 各グループを1発話として表示時間を調整する（既存の近接・遠方の規則を適用）。
@@ -425,7 +441,11 @@ def adjust_speech_cues(cues: list[dict], duration_ms: int, ass_settings: dict) -
             end = min(duration_ms, next_start, floor_end)
         else:
             chars = sum(len("".join(c["text"].split())) for c in group)
-            limit = max(min_ms, min(max_ms, round(chars * sec_per_char * 1000)))
+            seconds = chars * sec_per_char
+            if any(c["unaligned"] for c in group):
+                # 語時刻に合わせられなかった発話は終了が声より後まで残りやすいため、話速に近い上限へ締める。
+                seconds = min(seconds, chars * _UNALIGNED_SECONDS_PER_CHAR + _UNALIGNED_EXTRA_SECONDS)
+            limit = max(min_ms, min(max_ms, round(seconds * 1000)))
             # 無音へ伸びた過長グループは文字数基準の上限へ短縮し、極短グループは最短表示秒数だけ保証する。
             capped = min(group_end, group_start + limit)
             visible_end = max(capped, group_start + min_ms)
@@ -1449,13 +1469,16 @@ class SubtitlePipeline:
                 return {"segment_id": seg_id, "speech_state": "failed", "error": hold_reason}
             if plan == "empty":
                 return self._finish_speech_empty(seg, None, started_m)
+            published = list(_published_speech_cues(cues, int(seg.duration_ms or 0)))
             transcript = []
-            for index, cue in enumerate(_published_speech_cues(cues, int(seg.duration_ms or 0)), 1):
+            for index, cue in enumerate(published, 1):
                 entry = {"index": index, "start_ms": cue["start_ms"], "end_ms": cue["end_ms"], "text": cue["text"]}
                 if cue.get("avg_logprob") is not None:
                     entry["avg_logprob"] = cue["avg_logprob"]
+                entry.update((key, cue[key]) for key in _CUE_DETAIL_KEYS if key in cue)
                 transcript.append(entry)
-            for summary in abnormal_cue_summaries(transcript):
+            # 診断は元時刻（raw_start_ms 等、保存しない）も出すため、保存前のcueを渡す。
+            for summary in abnormal_cue_summaries(published):
                 logger.info("音声cue診断 segment=%s %s", seg_id, summary)
             return self._commit_transcript(seg, transcript, elapsed_ms, now_iso)
 
@@ -1463,7 +1486,7 @@ class SubtitlePipeline:
         state = "completed" if cues else "empty"
         with self.engine.begin() as connection:
             connection.execute(segments.update().where(segments.c.id == seg.id).values(
-                speech_state=state, transcript_json=json.dumps(cues, ensure_ascii=False),
+                speech_state=state, transcript_json=json.dumps(cues, ensure_ascii=False, separators=(",", ":")),
                 transcript_generation=new_transcript_generation(), speech_cue_count=len(cues),
                 speech_duration_ms=elapsed_ms, speech_error=reason, speech_updated_at=now_iso,
                 speech_last_good_at=now_iso, ass_needs_regen=True, ass_state="pending",
@@ -2430,7 +2453,7 @@ class SubtitlePipeline:
         ws_manifest = self.models.read_manifest("wespeaker-resnet34-lm") if self.models is not None else None
         asr_manifest = self.models.read_manifest(model_name) if self.models is not None else None
         worker_request = {
-            "standard_cues": standard_cues,
+            "standard_cues": [_plain_cue(cue) for cue in standard_cues],
             "sample_ids": [int(cid) for cid in snapshot.get("cue_ids", [])],
             "duration_ms": int(seg.duration_ms or 0),
             "pyannote_model_file": str(self.models.model_file_path("pyannote-seg-3")) if self.models is not None else "",
@@ -3384,7 +3407,7 @@ class SubtitlePipeline:
                 if needle and needle not in cue["text"].casefold():
                     continue
                 all_cues.append({
-                    **cue,
+                    **_plain_cue(cue),
                     "segment_id": seg["id"],
                     "session_id": seg["session_id"],
                     "segment_no": seg["segment_no"],

@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import os
 import sys
 import time
 import wave
+from dataclasses import replace
+from itertools import groupby
 from pathlib import Path
+from types import SimpleNamespace
 
 _DLL_HANDLES: list = []
 
@@ -60,10 +64,8 @@ def _seed_sampling() -> None:
         pass
 
 
-def _transcribe_options(
-    language: str, params: dict, *, word_timestamps: bool = False, clips: list[tuple[float, float]] | None = None,
-) -> dict:
-    """本文用と語時刻用で同じ認識条件を使う。語時刻は探索位置を進めるため別推論にする。
+def _transcribe_options(language: str, params: dict, *, clips: list[tuple[float, float]] | None = None) -> dict:
+    """本文の認識条件。語時刻はここでは取らない（取ると次の窓の開始位置が変わるため、認識後に本文を固定して当てる）。
 
     clips（声のある区間）を渡すと、区間ごとに認識する。無音を除いてつないだ音声を認識すると、
     除いた無音をまたぐ区切りが元の時刻へ戻ったときに無音の上へ伸びるため、VADは区間を求めるだけに使う。"""
@@ -79,9 +81,51 @@ def _transcribe_options(
         options["vad_filter"] = False
         options["vad_parameters"] = None
         options["clip_timestamps"] = [edge for clip in clips for edge in clip]
-    if word_timestamps:
-        options["word_timestamps"] = True
     return options
+
+
+def _seek_clips(clip_timestamps: list[float] | None, frames_per_second: float, content_frames: int) -> list[tuple[int, int]]:
+    """faster-whisper の `generate_segments` と同じく、区間（秒）を特徴量フレームの組にする。"""
+    points = [round(edge * frames_per_second) for edge in clip_timestamps or ()] or [0]
+    if len(points) % 2:
+        points.append(content_frames)
+    return [(start, min(end, content_frames)) for start, end in zip(points[::2], points[1::2])]
+
+
+def _window_size(seek: int, clips: list[tuple[int, int]], content_frames: int, max_frames: int) -> int:
+    """本文を認識した窓のフレーム数（窓の開始 `seek` が属する区間の終わりまで、最長30秒）。"""
+    end = next((end for start, end in clips if start <= seek < end), content_frames)
+    return min(max_frames, content_frames - seek, end - seek)
+
+
+def _align_words(model, audio, segments: list, language: str, clip_timestamps: list[float] | None) -> list[list[dict]]:
+    """本文の認識で得たトークンを固定し、認識したときと同じ窓へ当てて、区切りごとの語時刻を返す。
+
+    faster-whisper の `add_word_timestamps`（クロスアテンション＋DTW の `find_alignment`）を使う。
+    本文は認識し直さない。音声は無音を除かずに渡して認識していること（区切りの窓位置が一致する）。"""
+    from faster_whisper.audio import pad_or_trim
+    from faster_whisper.tokenizer import Tokenizer
+    from faster_whisper.utils import get_end
+
+    tokenizer = Tokenizer(model.hf_tokenizer, model.model.is_multilingual, task="transcribe", language=language)
+    defaults = inspect.signature(model.transcribe).parameters
+    punctuations = (defaults["prepend_punctuations"].default, defaults["append_punctuations"].default)
+    features = model.feature_extractor(audio)
+    content_frames = features.shape[-1] - 1
+    clips = _seek_clips(clip_timestamps, model.frames_per_second, content_frames)
+    words: list[list[dict]] = []
+    last_speech = 0.0
+    # 同じ窓（seek）の区切りは、認識時と同じくまとめて当てる。
+    for seek, group in groupby(segments, key=lambda segment: segment.seek):
+        rows = [{"seek": seek, "start": s.start, "end": s.end, "tokens": s.tokens} for s in group]
+        size = _window_size(seek, clips, content_frames, model.feature_extractor.nb_max_frames)
+        encoded = model.encode(pad_or_trim(features[:, seek : seek + size]))
+        model.add_word_timestamps([rows], tokenizer, encoded, size, *punctuations, last_speech_timestamp=last_speech)
+        end = get_end(rows)
+        if end is not None:
+            last_speech = end
+        words.extend(row.get("words", []) for row in rows)
+    return words
 
 
 def _speech_clips(audio, params: dict) -> list[tuple[float, float]] | None:
@@ -181,8 +225,12 @@ def main() -> int:
         # 温度フォールバック時のサンプリングを再現可能にするため乱数シードを固定する。
         _seed_sampling()
         # 声のある区間が無ければ認識しない（全体を渡すと無音から幻覚が出やすい）。
-        segments_iter = model.transcribe(audio, **_transcribe_options(language, params, clips=clips))[0] if clips != [] else ()
+        options = _transcribe_options(language, params, clips=clips)
+        segments_iter = model.transcribe(audio, **options)[0] if clips != [] else ()
+        # 認識した区切りすべて（語時刻は窓ごとの全トークンへ当てる）。
+        recognized: list = []
         for seg in segments_iter:
+            recognized.append(seg)
             text = (seg.text or "").strip()
             if not text:
                 continue
@@ -204,6 +252,7 @@ def main() -> int:
                 compression_ratio=float(getattr(seg, "compression_ratio", 0.0) or 0.0),
                 avg_logprob=logprob if logprob is not None and math.isfinite(logprob) else None,
                 no_speech_prob=float(getattr(seg, "no_speech_prob", 0.0) or 0.0),
+                segment=len(recognized) - 1,
             ))
         lap("transcribe")
         kept, filter_counts = keep_stable(raw)
@@ -212,21 +261,21 @@ def main() -> int:
         word_timestamps = "ok"
         if kept:
             try:
-                # 語時刻の認識も本文の認識と同じ乱数列から始め、温度切替時の本文の食い違いを減らす
-                _seed_sampling()
-                timed_iter, _timed_info = model.transcribe(
-                    audio, **_transcribe_options(language, params, word_timestamps=True, clips=clips),
-                )
-                collected = []
-                for seg in timed_iter:
-                    for word in collect_speech_words(getattr(seg, "words", None)):
+                aligned: list[tuple] = []
+                for group in _align_words(model, audio, recognized, language, options.get("clip_timestamps")):
+                    collected = []
+                    for word in collect_speech_words(SimpleNamespace(**item) for item in group):
                         bounds = clamp_to_clip(word.start, word.end, clips)
                         if bounds is not None:
                             collected.append(SpeechWord(word.raw, *bounds))
-                words = tuple(collected)
-                if not words:
+                    aligned.append(tuple(collected))
+                words = tuple(word for group in aligned for word in group)
+                if words:
+                    kept = [replace(cue, words=aligned[cue.segment]) for cue in kept]
+                else:
                     word_timestamps = "unavailable"
             except Exception as exc:
+                words = ()
                 word_timestamps = "skipped"
                 sys.stderr.write(f"word timestamps skipped: {exc}\n")
         lap("word_timestamps")

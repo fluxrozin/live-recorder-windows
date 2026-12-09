@@ -243,10 +243,15 @@ def test_extended_ass_publish_protection_guards_and_temp_cleanup(tmp_path, monke
         with engine.begin() as conn:
             row = conn.execute(segments.select().where(segments.c.id == "b" * 32)).one()
             transcript = json.loads(row.transcript_json)
-            transcript[0]["avg_logprob"] = -0.82
+            transcript[0].update(
+                avg_logprob=-0.82, timing_source="segment", quality_flags=["alignment_miss"],
+                no_speech_prob=0.1, compression_ratio=1.0, words=[[200, 1200, "テスト発話1"]],
+            )
             conn.execute(segments.update().where(segments.c.id == row.id).values(transcript_json=json.dumps(transcript)))
 
         def ok_worker(_video_path, _req):
+            # 発話の付帯情報は拡張ASSの推論子へ渡さない
+            assert all(set(cue) <= {"index", "start_ms", "end_ms", "text", "avg_logprob"} for cue in _req["standard_cues"])
             return "ok", {
                 "standard_events": [
                     {"cue_id": 1, "start_ms": 200, "end_ms": 1200, "text": "テスト発話1", "speaker_role": "target_sample", "speaker_id": "T01"},
@@ -445,6 +450,8 @@ def test_extended_ass_review_fixes_security_concurrency_and_header_consistency(t
         with engine.begin() as conn:
             conn.execute(segments.update().where(segments.c.id == seg_id).values(started_at=None))
         def ok_worker(_video_path, _req):
+            # 発話の付帯情報は拡張ASSの推論子へ渡さない
+            assert all(set(cue) <= {"index", "start_ms", "end_ms", "text", "avg_logprob"} for cue in _req["standard_cues"])
             return "ok", {
                 "standard_events": [
                     {"cue_id": 1, "start_ms": 200, "end_ms": 1200, "text": "テスト発話1", "speaker_role": "target_sample", "speaker_id": "T01"},

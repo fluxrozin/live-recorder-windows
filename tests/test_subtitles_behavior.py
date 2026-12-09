@@ -279,6 +279,36 @@ def test_speech_export_reads_the_committed_transcript(world):
     assert subtitles.speech_generation(_seg(world)) == "1-1"
 
 
+def test_speech_attempt_saves_cue_details_without_changing_outputs(world, monkeypatch, caplog):
+    tools = SimpleNamespace(probe_geometry=lambda *_args: (640, 360, True))
+    monkeypatch.setattr(subtitles.MediaTools, "resolve", lambda _path: tools)
+    worker_cue = {
+        "start_ms": 100, "end_ms": 1100, "raw_start_ms": 50, "raw_end_ms": 1200, "text": "発話です",
+        "timing_source": "segment", "avg_logprob": -0.5, "compression_ratio": 1.1, "no_speech_prob": 0.2,
+        "quality_flags": ["alignment_miss"], "words": [[120, 600, "発話"], [600, 900, "です"]],
+    }
+    world.pipe.transcribe_fn = lambda *_args: ("completed", [worker_cue], "")
+    with caplog.at_level("INFO"):
+        assert world.pipe.run_speech_for_segment("seg1")["speech_state"] == "completed"
+
+    stored = _seg(world).transcript_json
+    saved = {
+        "index": 1, "start_ms": 100, "end_ms": 1100, "text": "発話です", "avg_logprob": -0.5,
+        "timing_source": "segment", "quality_flags": ["alignment_miss"], "no_speech_prob": 0.2,
+        "compression_ratio": 1.1, "words": [[120, 600, "発話"], [600, 900, "です"]],
+    }
+    assert subtitles.read_transcript(_seg(world)) == [saved]
+    assert '[[120,600,"発話"],[600,900,"です"]]' in stored  # 長尺向けに空白を入れない
+    assert "#1 100-1100 segment alignment_miss raw=50-1200" in caplog.text
+
+    # 検索と手動のSRT出力は付帯情報の影響を受けない
+    cues, total, _available, _reason = world.pipe.read_cues(segment_id="seg1")
+    assert total == 1 and not set(subtitles._CUE_DETAIL_KEYS) & set(cues[0])
+    assert world.pipe.export_speech_srt("seg1")["export_state"] == "valid"
+    target = world.video.with_name("clip_s001_speech.srt")
+    assert target.read_bytes() == "1\n00:00:00,100 --> 00:00:01,100\n発話です\n".encode()
+
+
 def test_speech_export_preserves_unowned_sidecar(world):
     target = world.video.with_name("clip_s001_speech.srt")
     target.write_bytes(b"foreign")
