@@ -51,8 +51,8 @@ def _publish_once(service, engine, generation: str):
     """公開済み版を1つ作り、(パス, 内容) を返す。"""
     service.subtitles.extended_ass_worker_fn = _publishing_worker
     service.subtitles.request_extended_ass(SEG1, speech_generation_id=generation, cue_ids=[1])
-    assert service.subtitles._run_extended_ass_for_segment(SEG1)["extended_ass_state"] == "completed"
-    path = subtitles.Path(_row(engine).extended_ass_path)
+    assert service.subtitles._run_extended_ass_for_segment(SEG1)["ass_state"] == "completed"
+    path = subtitles.Path(_row(engine).ass_path)
     return path, path.read_bytes()
 
 
@@ -176,14 +176,13 @@ def test_cancel_closes_the_running_child_processes(tmp_path, monkeypatch):
 
 def test_pending_extended_ass_of_every_segment_is_cancelled_and_published_version_kept(tmp_path):
     service, engine, recording, generation, client, headers = _setup(tmp_path, 18355)
-    url = f"/api/v1/segments/{SEG1}/extended-ass"
+    url = f"/api/v1/segments/{SEG1}/ass"
     try:
         _add_segment(engine, recording, SEG2, 2)
         _install_fake_ready_models(service.models)
         published, content = _publish_once(service, engine, generation)
         service.subtitles.request_extended_ass(SEG1, speech_generation_id=generation, cue_ids=[1], all_segments=True)
         service.subtitles._deferred_extended_ass[SEG2] = 0.0
-        ass_state = _row(engine).ass_state
         assert client.delete(url, headers=headers).status_code == 409
         assert client.post(f"/api/v1/segments/{SEG1}/speech", headers=headers).status_code == 409
         assert client.post(f"{url}/cancel").status_code == 403
@@ -192,22 +191,22 @@ def test_pending_extended_ass_of_every_segment_is_cancelled_and_published_versio
         assert reply.json() == {"segment_id": SEG1, "cancelling": True, "state": "failed"}
         for seg_id in (SEG1, SEG2):
             row = _row(engine, seg_id)
-            assert (row.extended_ass_state, row.extended_ass_error) == ("failed", USER_CANCELLED_REASON)
+            assert (row.ass_state, row.ass_error) == ("failed", USER_CANCELLED_REASON)
         assert service.subtitles._deferred_extended_ass == {}
         assert not any(kind == "extended_ass" for kind, _ in service.subtitles._queued)
         row = _row(engine)
-        assert (row.extended_ass_path, row.extended_ass_published_kind, row.ass_state) == (
-            str(published), "completed", ass_state,
+        assert (row.ass_path, row.ass_kind, row.ass_partial) == (
+            str(published), "extended", False,
         )
         assert published.read_bytes() == content
 
         service.subtitles.extended_ass_worker_fn = lambda *_a: (_ for _ in ()).throw(AssertionError("実行しない"))
         for seg_id in (SEG1, SEG2):
-            assert service.subtitles._run_extended_ass_for_segment(seg_id)["extended_ass_state"] == "failed"
+            assert service.subtitles._run_extended_ass_for_segment(seg_id)["ass_state"] == "failed"
         assert client.post(f"{url}/cancel", headers=headers).json()["cancelling"] is False
         # 拒否が解ける
         service.subtitles.request_extended_ass(SEG1, speech_generation_id=generation, cue_ids=[1])
-        assert _row(engine).extended_ass_state == "pending"
+        assert _row(engine).ass_state == "pending"
     finally:
         engine.dispose()
 
@@ -228,11 +227,11 @@ def test_running_extended_ass_is_aborted_before_publishing(tmp_path):
         service.subtitles.request_extended_ass(SEG1, speech_generation_id=generation, cue_ids=[2], all_segments=True)
         result = service.subtitles._run_extended_ass_for_segment(SEG1)
 
-        assert result["extended_ass_state"] == "failed"
+        assert result["ass_state"] == "failed"
         row = _row(engine)
-        assert (row.extended_ass_state, row.extended_ass_error) == ("failed", USER_ABORTED_REASON)
-        assert row.extended_ass_path == str(published) and published.read_bytes() == content
-        assert _row(engine, SEG2).extended_ass_error == USER_CANCELLED_REASON
+        assert (row.ass_state, row.ass_error) == ("failed", USER_ABORTED_REASON)
+        assert row.ass_path == str(published) and published.read_bytes() == content
+        assert _row(engine, SEG2).ass_error == USER_CANCELLED_REASON
         assert service.subtitles._cancel == {} and not service.subtitles._stop.is_set()
     finally:
         engine.dispose()
@@ -246,12 +245,12 @@ def test_injected_extended_ass_runner_and_orphan_running_state(tmp_path):
         )
         service.subtitles.request_extended_ass(SEG1, speech_generation_id=generation, cue_ids=[1])
         service.subtitles._run_extended_ass_for_segment(SEG1)
-        assert (_row(engine).extended_ass_state, _row(engine).extended_ass_error) == ("failed", USER_ABORTED_REASON)
+        assert (_row(engine).ass_state, _row(engine).ass_error) == ("failed", USER_ABORTED_REASON)
 
         # 実行中の試行が無い running はその場で確定する
         with engine.begin() as conn:
             conn.execute(segments.update().where(segments.c.id == SEG1).values(
-                extended_ass_state="running", speech_state="running",
+                ass_state="running", ass_attempt_kind="extended", speech_state="running",
             ))
         assert service.subtitles.cancel_extended_ass(SEG1)["state"] == "failed"
         assert service.subtitles.cancel_speech(SEG1)["state"] == "failed"
@@ -262,7 +261,7 @@ def test_injected_extended_ass_runner_and_orphan_running_state(tmp_path):
 def test_cancel_api_rejections(tmp_path):
     service, engine, _, _, client, headers = _setup(tmp_path, 18358)
     try:
-        for kind in ("speech", "extended-ass"):
+        for kind in ("speech", "ass"):
             missing = client.post(f"/api/v1/segments/{'z' * 32}/{kind}/cancel", headers=headers)
             assert missing.status_code == 404
         with engine.begin() as conn:
@@ -295,7 +294,7 @@ def test_pages_swap_the_start_button_for_cancel_while_active(tmp_path):
 
         with engine.begin() as conn:
             conn.execute(segments.update().where(segments.c.id == SEG1).values(speech_state="pending"))
-            conn.execute(segments.update().where(segments.c.id == SEG2).values(extended_ass_state="running"))
+            conn.execute(segments.update().where(segments.c.id == SEG2).values(ass_state="running", ass_attempt_kind="extended"))
         detail, timeline = pages()
         # 行ごとに再生成か中止のどちらか一方
         assert [SEG2 in item for item in button(detail, "data-regen-speech")] == [True]

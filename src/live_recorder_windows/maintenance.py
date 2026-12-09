@@ -361,7 +361,7 @@ def _archive_delete_block_reason(control_dir: Path, active: bool, ended_at: str 
     if ended_at is None:
         return "取得が確定終了していないセッションは削除できません"
     busy_states = {"pending", "running", "publishing"}
-    if any(part.get(column) in busy_states for part in parts for column in ("state", "srt_state", "ass_state", "extended_ass_state")):
+    if any(part.get(column) in busy_states for part in parts for column in ("state", "srt_state", "ass_state")):
         return "字幕生成または確定処理が進行中のため削除できません"
     if any(part.get("speech_state") in {"running", "publishing"} for part in parts):
         return "字幕生成または確定処理が進行中のため削除できません"
@@ -468,7 +468,6 @@ _ARCHIVE_MEDIA = (
     ("srt_path", "srt_volume_id", "srt_file_id"),
     ("speech_path", "speech_volume_id", "speech_file_id"),
     ("ass_path", "ass_volume_id", "ass_file_id"),
-    ("extended_ass_path", "extended_ass_volume_id", "extended_ass_file_id"),
 )
 
 
@@ -651,7 +650,6 @@ class StorageReconciler:
                     ("comment_srt", "srt_path", "srt_volume_id", "srt_file_id", None),
                     ("speech_srt", "speech_path", "speech_volume_id", "speech_file_id", None),
                     ("ass", "ass_path", "ass_volume_id", "ass_file_id", None),
-                    ("extended_ass", "extended_ass_path", "extended_ass_volume_id", "extended_ass_file_id", None),
                 ):
                     raw_p = getattr(seg, pcol, None)
                     if raw_p:

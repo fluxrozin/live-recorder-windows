@@ -550,8 +550,8 @@ html:is([data-stale="true"], [data-hidden="true"]) .st.pulse::before { animation
 
 /* 字幕4種のマトリクス（列見出しで意味を与え、セルは記号。意味はツールチップと画面外の語） */
 /* 見出し（コメ・音声・統合・拡張）が隣と接して見えないよう、各列に字間を残す */
-.subm, .subm-head { display: inline-grid; grid-template-columns: repeat(4, 30px); gap: 6px; justify-items: center; }
-@media (width < 1280px) { .subm, .subm-head { grid-template-columns: repeat(4, 26px); gap: 3px; } }
+.subm, .subm-head { display: inline-grid; grid-template-columns: repeat(3, 30px); gap: 6px; justify-items: center; }
+@media (width < 1280px) { .subm, .subm-head { grid-template-columns: repeat(3, 26px); gap: 3px; } }
 .subm-head { font-size: 0.65625rem; color: var(--lr-text-muted); font-weight: 400; }
 .g { width: 16px; height: 16px; border-radius: 4px; display: grid; place-items: center; font-size: 10px; font-weight: 600; line-height: 1; }
 .g.ok { background: var(--lr-live-bg); color: var(--lr-live); }

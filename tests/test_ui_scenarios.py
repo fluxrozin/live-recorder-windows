@@ -95,7 +95,7 @@ def test_recordings_list_matrix_need_views_and_search(tmp_path):
         page = client.get("/recordings").text
         assert f'data-session="{multi}"' in page and "3 区間" in page
         assert "文字起こし：失敗 1/3" in page  # 完了・失敗・処理中の3区間は失敗が優先
-        assert "統合ASS：保留 1/3" in page  # 保留は処理中より優先（利用者の対応が要る）
+        assert "ASS：保留 1/3" in page  # 保留は処理中より優先（利用者の対応が要る）
         counts = re.search(r'need=attention"[^>]*>要対応<span class="n">(\d+)</span>', page)
         assert counts and int(counts.group(1)) >= 1
         attention = client.get("/recordings?need=attention").text
@@ -152,15 +152,16 @@ def test_stress_detail_shows_comment_breakdown_wall_gap_and_processing_times(tmp
         engine.dispose()
 
 
-@pytest.mark.parametrize("kind", ["speech", "extended_ass"])
+@pytest.mark.parametrize("kind", ["speech", "ass"])
 def test_running_subtitle_shows_elapsed_time(tmp_path, kind):
     service, engine = _service(tmp_path, "stress")
     try:
         started = datetime.now(UTC).isoformat()
+        vals = {f"{kind}_state": "running", f"{kind}_updated_at": started}
+        if kind == "ass":
+            vals["ass_attempt_kind"] = "extended"
         with engine.begin() as connection:
-            connection.execute(segments.update().where(segments.c.session_id == ui_fixture.STRESS_SESSION).values(
-                {f"{kind}_state": "running", f"{kind}_updated_at": started},
-            ))
+            connection.execute(segments.update().where(segments.c.session_id == ui_fixture.STRESS_SESSION).values(vals))
         client = TestClient(service.app, base_url=HOST)
         for url in (f"/recordings/{ui_fixture.STRESS_SESSION}/timeline", f"/recordings/{ui_fixture.STRESS_SESSION}"):
             assert f'data-elapsed-from="{started}"' in client.get(url).text

@@ -77,14 +77,10 @@ from .logs import stored_reason
 from .maintenance import archive_delete_phase
 from .media import Job, MediaInterrupted, MediaTools, child_environment, format_write_delta, media_write_delta_ms
 from .media_ops import (
-    ass_names,
-    mark_ass_layout,
-    move_ass,
+    ass_target,
     publish_initial_subtitle,
     reconcile_subtitle_replacements,
     reserve_subtitle_replacement,
-    settle_ass_layout,
-    standard_ass_target,
 )
 from .models import ALIGN_MODEL, ALLOWED_MODELS, EXTENDED_ASS_REQUIRED_MODELS
 from .speech_quality import (
@@ -124,7 +120,7 @@ USER_CANCELLED_REASON = "利用者が取り消しました"
 USER_ABORTED_REASON = "利用者が中止しました"
 _CANCEL_COLUMNS = {
     "speech": ("speech_state", "speech_error", "speech_updated_at"),
-    "extended_ass": ("extended_ass_state", "extended_ass_error", "extended_ass_updated_at"),
+    "extended_ass": ("ass_state", "ass_error", "ass_updated_at"),
 }
 
 
@@ -211,13 +207,14 @@ def _parse_json_dict(raw: str | None) -> dict | None:
 
 
 def _extended_ass_summary(seg: dict, *, speech_cue_total: int, speech_gen: str | None, session_active: bool) -> dict:
-    """区間ビューワー向けに公開済み成果物と最新試行の2組を分離してまとめる。"""
-    published_exists = bool(seg.get("extended_ass_path"))
-    published_kind = seg.get("extended_ass_published_kind")
-    attempt_state = seg.get("extended_ass_state") or "none"
-    allow_partial = bool(seg.get("extended_ass_allow_partial_overwrite"))
-    published_snapshot = _parse_json_dict(seg.get("extended_ass_published_snapshot_json"))
-    attempt_snapshot = _parse_json_dict(seg.get("extended_ass_attempt_snapshot_json"))
+    """区間ビューワー向けに公開済み拡張ASSと最新試行の2組を分離してまとめる。"""
+    published_exists = bool(seg.get("ass_path") and seg.get("ass_kind") == "extended")
+    published_kind = ("partial" if seg.get("ass_partial") else "completed") if published_exists else None
+    is_ext_attempt = seg.get("ass_attempt_kind") == "extended"
+    attempt_state = (seg.get("ass_state") or "none") if is_ext_attempt else "none"
+    allow_partial = bool(seg.get("ass_allow_partial_overwrite")) if is_ext_attempt else False
+    published_snapshot = _parse_json_dict(seg.get("ass_published_snapshot_json")) if published_exists else None
+    attempt_snapshot = _parse_json_dict(seg.get("ass_attempt_snapshot_json")) if is_ext_attempt else None
     protected_complete = bool(
         published_exists and published_kind == "completed" and attempt_state == "partial" and not allow_partial
     )
@@ -245,16 +242,16 @@ def _extended_ass_summary(seg: dict, *, speech_cue_total: int, speech_gen: str |
         "published": {
             "exists": published_exists,
             "kind": published_kind,
-            "published_at": seg.get("extended_ass_published_at"),
-            "needs_regen": bool(seg.get("extended_ass_needs_regen")),
+            "published_at": seg.get("ass_last_good_at") if published_exists else None,
+            "needs_regen": bool(seg.get("ass_needs_regen")) if published_exists else False,
             "snapshot": published_snapshot,
         },
         "attempt": {
             "state": attempt_state,
-            "attempt_id": seg.get("extended_ass_attempt_id"),
-            "error": seg.get("extended_ass_error"),
-            "duration_ms": seg.get("extended_ass_duration_ms"),
-            "updated_at": seg.get("extended_ass_updated_at"),
+            "attempt_id": seg.get("ass_attempt_id") if is_ext_attempt else None,
+            "error": seg.get("ass_error") if is_ext_attempt else None,
+            "duration_ms": seg.get("ass_duration_ms") if is_ext_attempt else None,
+            "updated_at": seg.get("ass_updated_at") if is_ext_attempt else None,
             "allow_partial_overwrite": allow_partial,
             "snapshot": attempt_snapshot,
         },
@@ -272,7 +269,7 @@ def _restorable_samples(seg: dict, speech_cues: list[dict], speech_gen: str | No
     音声字幕の世代が現在と一致するときだけ `items` に入れる。違うときは `stale` で、空のまま通知する。
     別区間から借りたサンプル（`segment_no` あり）は、この区間の選択へ入れない。
     """
-    snapshot = _parse_json_dict(seg.get("extended_ass_attempt_snapshot_json")) or {}
+    snapshot = _parse_json_dict(seg.get("ass_attempt_snapshot_json")) or {}
     own_ids: list[int] = []
     for sample in snapshot.get("samples") or []:
         if isinstance(sample, dict) and sample.get("segment_no") is None and isinstance(sample.get("cue_id"), int):
@@ -826,8 +823,8 @@ def _preview_window(start: int, end: int, others: list[tuple[int, int]], duratio
 def extended_ass_generation(seg) -> str | None:
     """公開済み拡張ASSの世代（所有識別子）。置換公開でファイル識別子が変わると別世代になる。"""
     get = seg.get if isinstance(seg, dict) else (lambda key: getattr(seg, key, None))
-    vol, fid = get("extended_ass_volume_id"), get("extended_ass_file_id")
-    if not get("extended_ass_path") or not vol or not fid:
+    vol, fid = get("ass_volume_id"), get("ass_file_id")
+    if get("ass_kind") != "extended" or not get("ass_path") or not vol or not fid:
         return None
     return f"{int(vol)}-{int(fid)}"
 
@@ -959,11 +956,14 @@ class SubtitlePipeline:
         with self.engine.begin() as connection:
             result = connection.execute(
                 segments.update()
-                .where(segments.c.extended_ass_state.in_(("pending", "running")))
+                .where(
+                    segments.c.ass_attempt_kind == "extended",
+                    segments.c.ass_state.in_(("pending", "running")),
+                )
                 .values(
-                    extended_ass_state="failed",
-                    extended_ass_error=stored_reason(reason),
-                    extended_ass_updated_at=now_iso,
+                    ass_state="failed",
+                    ass_error=stored_reason(reason),
+                    ass_updated_at=now_iso,
                 )
             )
             return int(result.rowcount or 0)
@@ -975,7 +975,8 @@ class SubtitlePipeline:
             .where(
                 segments.c.session_id == session_id,
                 segments.c.state == "valid",
-                segments.c.extended_ass_state.in_(("pending", "running")),
+                segments.c.ass_attempt_kind == "extended",
+                segments.c.ass_state.in_(("pending", "running")),
             )
         )
         return bool(count)
@@ -1067,7 +1068,10 @@ class SubtitlePipeline:
         count = 0
         with self.engine.connect() as connection:
             rows = connection.execute(
-                sa.select(segments.c.id, segments.c.session_id, segments.c.speech_state, segments.c.ass_state)
+                sa.select(
+                    segments.c.id, segments.c.session_id, segments.c.speech_state,
+                    segments.c.ass_state, segments.c.ass_kind, segments.c.ass_attempt_kind,
+                )
                 .select_from(segments.join(sessions, segments.c.session_id == sessions.c.id))
                 .where(
                     sessions.c.ended_at.is_not(None),
@@ -1086,7 +1090,12 @@ class SubtitlePipeline:
             if row.speech_state is None or row.speech_state in states:
                 if self._enqueue("speech", row.id):
                     count += 1
-            elif row.speech_state != "running" and (row.ass_state is None or row.ass_state in states):
+            elif (
+                row.speech_state != "running"
+                and row.ass_attempt_kind != "extended"
+                and row.ass_kind != "extended"
+                and (row.ass_state is None or row.ass_state in states)
+            ):
                 if self._enqueue("ass", row.id):
                     count += 1
         return count
@@ -1095,7 +1104,7 @@ class SubtitlePipeline:
         mapping = {
             "speech": (segments.c.speech_state, "speech_error", "speech_updated_at"),
             "ass": (segments.c.ass_state, "ass_error", "ass_updated_at"),
-            "extended_ass": (segments.c.extended_ass_state, "extended_ass_error", "extended_ass_updated_at"),
+            "extended_ass": (segments.c.ass_state, "ass_error", "ass_updated_at"),
         }
         if kind not in mapping:
             return
@@ -1113,7 +1122,7 @@ class SubtitlePipeline:
             rows = connection.execute(sa.select(segments).where(segments.c.speech_state == "blocked")).all()
             released = []
             for row in rows:
-                if row.extended_ass_state in ("pending", "running"):
+                if row.ass_attempt_kind == "extended" and row.ass_state in ("pending", "running"):
                     continue
                 if not _environment_block(row.speech_error):
                     continue
@@ -1276,19 +1285,30 @@ class SubtitlePipeline:
                     item.id for item in usable
                     if before.cues.get(item.id, []) != assignment.cues.get(item.id, [])
                 ]
+                by_id = {item.id: item for item in usable}
+                changed_sync = offset != seg.sync_offset_ms or effective_use_shifts != saved_use_shifts
+                enqueue_standard: list[str] = []
                 with self.engine.begin() as connection:
                     connection.execute(segments.update().where(segments.c.id == seg_id).values(
-                        sync_offset_ms=offset, timeline_shift_enabled=effective_use_shifts,
-                        extended_ass_needs_regen=bool(seg.extended_ass_needs_regen) or (
-                            bool(seg.extended_ass_path) and (offset != seg.sync_offset_ms or effective_use_shifts != saved_use_shifts)
+                        sync_offset_ms=offset,
+                        timeline_shift_enabled=effective_use_shifts,
+                        ass_needs_regen=bool(seg.ass_needs_regen) or (
+                            bool(seg.ass_path and seg.ass_kind == "extended") and changed_sync
                         ),
                     ))
-                    if affected:
-                        connection.execute(segments.update().where(segments.c.id.in_(affected)).values(
-                            ass_needs_regen=True, ass_state="pending",
-                            extended_ass_needs_regen=segments.c.extended_ass_path.is_not(None),
-                        ))
-                for affected_id in affected:
+                    for affected_id in affected:
+                        target_item = by_id.get(affected_id)
+                        if target_item is not None and target_item.ass_path and target_item.ass_kind == "extended":
+                            # 拡張ASS公開中は自動で標準ASSへ上書きせず、再生成必要だけを示す
+                            connection.execute(segments.update().where(segments.c.id == affected_id).values(
+                                ass_needs_regen=True,
+                            ))
+                        else:
+                            connection.execute(segments.update().where(segments.c.id == affected_id).values(
+                                ass_needs_regen=True, ass_state="pending", ass_attempt_kind="standard",
+                            ))
+                            enqueue_standard.append(affected_id)
+                for affected_id in enqueue_standard:
                     self._enqueue("ass", affected_id)
                 stored = {"segment_id": seg_id, "saved": True, "sync_offset_ms": offset}
             stored.update(
@@ -1491,7 +1511,7 @@ class SubtitlePipeline:
                 seg = connection.execute(sa.select(segments).where(segments.c.id == seg_id)).first()
             if seg is None or seg.speech_state == "running":
                 return {"segment_id": seg_id, "speech_state": "running"}
-            if seg.extended_ass_state in ("pending", "running"):
+            if seg.ass_attempt_kind == "extended" and seg.ass_state in ("pending", "running"):
                 return {"segment_id": seg_id, "speech_state": seg.speech_state or "pending"}
             if seg.speech_state == "failed" and seg.speech_error in (USER_CANCELLED_REASON, USER_ABORTED_REASON):
                 return {"segment_id": seg_id, "speech_state": "cancelled"}
@@ -1610,13 +1630,16 @@ class SubtitlePipeline:
         model_name: str | None = None, language: str | None = None, device: str | None = None,
     ) -> dict:
         state = "completed" if cues else "empty"
+        has_extended = bool(seg.ass_path and seg.ass_kind == "extended")
         values: dict[str, object] = {
             "speech_state": state, "transcript_json": json.dumps(cues, ensure_ascii=False, separators=(",", ":")),
             "transcript_generation": new_transcript_generation(), "speech_cue_count": len(cues),
             "speech_duration_ms": elapsed_ms, "speech_error": reason, "speech_updated_at": now_iso,
-            "speech_last_good_at": now_iso, "ass_needs_regen": True, "ass_state": "pending",
-            "extended_ass_needs_regen": bool(seg.extended_ass_path) or bool(seg.extended_ass_needs_regen),
+            "speech_last_good_at": now_iso, "ass_needs_regen": True,
         }
+        if not has_extended:
+            values["ass_state"] = "pending"
+            values["ass_attempt_kind"] = "standard"
         if model_name is not None:
             values["speech_model"] = model_name
         if language is not None:
@@ -1860,6 +1883,11 @@ class SubtitlePipeline:
                 seg = connection.execute(sa.select(segments).where(segments.c.id == seg_id)).first()
             if seg.speech_state in (None, "pending", "running"):
                 return {"segment_id": seg_id, "ass_state": seg.ass_state or "pending"}
+            if seg.ass_kind == "extended" and seg.ass_path:
+                # 拡張ASS公開中は標準ASSで自動上書きせず保持する（A1）
+                return {"segment_id": seg_id, "ass_state": seg.ass_state or "completed", "preserved_extended": True}
+            if seg.ass_attempt_kind == "extended" and seg.ass_state in ("pending", "running"):
+                return {"segment_id": seg_id, "ass_state": seg.ass_state}
             if not reconcile_subtitle_replacements(self.engine, seg.session_id):
                 return {"segment_id": seg_id, "ass_state": "held"}
             now_iso = datetime.now(UTC).isoformat()
@@ -1907,9 +1935,9 @@ class SubtitlePipeline:
                             return {"segment_id": seg_id, "ass_state": "failed"}
                     with self.engine.begin() as connection:
                         connection.execute(segments.update().where(segments.c.id == seg_id).values(
-                            ass_state="empty", ass_path=None, ass_volume_id=None, ass_file_id=None,
+                            ass_state="empty", ass_kind=None, ass_path=None, ass_volume_id=None, ass_file_id=None,
                             ass_partial=False, ass_omitted_comments=0, ass_error=None,
-                            ass_updated_at=now_iso, ass_needs_regen=False,
+                            ass_updated_at=now_iso, ass_needs_regen=False, ass_attempt_kind="standard",
                         ))
                     return {"segment_id": seg_id, "ass_state": "empty"}
                 # 入力不明・失敗・blocked時は既存ASSを保持（対象なしを偽らない）
@@ -1917,7 +1945,7 @@ class SubtitlePipeline:
                 state = "blocked" if seg.speech_state == "blocked" else "failed"
                 with self.engine.begin() as connection:
                     connection.execute(segments.update().where(segments.c.id == seg_id).values(
-                        ass_state=state, ass_error=reason, ass_updated_at=now_iso, ass_needs_regen=bool(seg.ass_path),
+                        ass_state=state, ass_attempt_kind="standard", ass_error=reason, ass_updated_at=now_iso, ass_needs_regen=bool(seg.ass_path),
                     ))
                 return {"segment_id": seg_id, "ass_state": state}
 
@@ -1958,7 +1986,7 @@ class SubtitlePipeline:
                             ass_updated_at=now_iso, ass_needs_regen=True,
                         ))
                     return {"segment_id": seg_id, "ass_state": "failed", "preserved_last_good": True}
-                target = standard_ass_target(seg)
+                target = ass_target(video_path)
                 existing_id = (int(seg.ass_volume_id), int(seg.ass_file_id)) if seg.ass_volume_id and seg.ass_file_id else None
                 vol, fid = _publish_or_replace(
                     target, ass_bytes, existing_path=seg.ass_path, existing_id=existing_id,
@@ -1967,7 +1995,7 @@ class SubtitlePipeline:
             except (OSError, ValueError) as exc:
                 with self.engine.begin() as connection:
                     connection.execute(segments.update().where(segments.c.id == seg_id).values(
-                        ass_state="failed", ass_error=str(exc)[:200], ass_updated_at=now_iso, ass_needs_regen=True,
+                        ass_state="failed", ass_attempt_kind="standard", ass_error=str(exc)[:200], ass_updated_at=now_iso, ass_needs_regen=True,
                     ))
                 return {"segment_id": seg_id, "ass_state": "failed"}
 
@@ -1983,6 +2011,7 @@ class SubtitlePipeline:
             with self.engine.begin() as connection:
                 connection.execute(segments.update().where(segments.c.id == seg_id).values(
                     ass_state="partial" if partial else "completed",
+                    ass_kind="standard", ass_attempt_kind="standard",
                     ass_path=str(target), ass_volume_id=str(vol), ass_file_id=str(fid),
                     ass_partial=partial, ass_omitted_comments=omitted, ass_error=partial_reason,
                     ass_updated_at=now_iso, ass_last_good_path=str(target), ass_last_good_at=now_iso,
@@ -2011,12 +2040,12 @@ class SubtitlePipeline:
                 raise RuntimeError("アーカイブの削除処理が開始されているため字幕を更新できません")
             with self.engine.begin() as connection:
                 current = connection.execute(
-                    sa.select(segments.c.speech_state, segments.c.extended_ass_state)
+                    sa.select(segments.c.speech_state, segments.c.ass_state, segments.c.ass_attempt_kind)
                     .where(segments.c.id == seg_id, segments.c.state == "valid")
                 ).first()
                 if current is None:
                     raise ValueError("保存済みの録画区間が見つかりません")
-                if current.extended_ass_state in ("pending", "running"):
+                if current.ass_attempt_kind == "extended" and current.ass_state in ("pending", "running"):
                     raise RuntimeError("この区間は拡張ASSを生成中のため音声SRTを再生成できません")
                 if current.speech_state == "running":
                     raise RuntimeError("この区間はすでに処理中です")
@@ -2103,11 +2132,12 @@ class SubtitlePipeline:
             with self.engine.connect() as connection:
                 active = connection.scalars(sa.select(segments.c.id).where(
                     segments.c.session_id == seg.session_id,
-                    segments.c.extended_ass_state.in_(("pending", "running")),
+                    segments.c.ass_attempt_kind == "extended",
+                    segments.c.ass_state.in_(("pending", "running")),
                 )).all()
             cancelled = [target for target in active if self._cancel_segment("extended_ass", target)]
             with self.engine.connect() as connection:
-                state = connection.scalar(sa.select(segments.c.extended_ass_state).where(segments.c.id == seg_id))
+                state = connection.scalar(sa.select(segments.c.ass_state).where(segments.c.id == seg_id))
         self.events.notify("speech", "history", "dashboard", "system")
         return {"segment_id": seg_id, "cancelling": bool(cancelled), "state": state}
 
@@ -2117,10 +2147,10 @@ class SubtitlePipeline:
             segments.c.session_id.in_(ended_sessions),
             segments.c.state == "valid",
             segments.c.speech_state == "failed",
-            sa.or_(
-                segments.c.extended_ass_state.is_(None),
-                segments.c.extended_ass_state.not_in(("pending", "running")),
-            ),
+            sa.not_(sa.and_(
+                segments.c.ass_attempt_kind == "extended",
+                segments.c.ass_state.in_(("pending", "running")),
+            )),
         )
         with self.engine.connect() as connection:
             targets = connection.execute(
@@ -2157,14 +2187,18 @@ class SubtitlePipeline:
                 raise RuntimeError("アーカイブの削除処理が開始されているため字幕を更新できません")
             with self.engine.begin() as connection:
                 current = connection.execute(
-                    sa.select(segments.c.speech_state, segments.c.ass_state)
+                    sa.select(segments.c.speech_state, segments.c.ass_state, segments.c.ass_kind, segments.c.ass_path)
                     .where(segments.c.id == seg_id)
                 ).first()
                 if current is None:
                     raise ValueError("保存済みの録画区間が見つかりません")
                 if current.ass_state in ("pending", "running") or current.speech_state in ("pending", "running"):
                     raise RuntimeError("字幕処理の終了を待っています")
-                connection.execute(segments.update().where(segments.c.id == seg_id).values(ass_state="pending"))
+                if current.ass_kind == "extended" and current.ass_path:
+                    raise RuntimeError("拡張ASSが公開されているため標準ASSで上書きできません。標準へ戻す場合はタイムラインから拡張ASSを削除してください")
+                connection.execute(segments.update().where(segments.c.id == seg_id).values(
+                    ass_state="pending", ass_attempt_kind="standard",
+                ))
             self._enqueue("ass", seg_id)
         self.events.notify("speech")
         return {"segment_id": seg_id, "state": "accepted"}
@@ -2261,13 +2295,14 @@ class SubtitlePipeline:
                     if external_for_target:
                         snapshot["external_samples"] = external_for_target
                     connection.execute(segments.update().where(segments.c.id == target.id).values(
-                        extended_ass_state="pending",
-                        extended_ass_attempt_id=attempt,
-                        extended_ass_error=None,
-                        extended_ass_duration_ms=None,
-                        extended_ass_attempt_snapshot_json=json.dumps(snapshot, ensure_ascii=False),
-                        extended_ass_allow_partial_overwrite=bool(allow_partial_overwrite),
-                        extended_ass_updated_at=datetime.now(UTC).isoformat(),
+                        ass_state="pending",
+                        ass_attempt_kind="extended",
+                        ass_attempt_id=attempt,
+                        ass_error=None,
+                        ass_duration_ms=None,
+                        ass_attempt_snapshot_json=json.dumps(snapshot, ensure_ascii=False),
+                        ass_allow_partial_overwrite=bool(allow_partial_overwrite),
+                        ass_updated_at=datetime.now(UTC).isoformat(),
                     ))
             for target, *_rest in plans:
                 self._enqueue("extended_ass", target.id)
@@ -2321,7 +2356,7 @@ class SubtitlePipeline:
         }
 
     def delete_extended_ass(self, seg_id: str) -> dict:
-        """公開済み拡張ASSを削除し、標準ASSを動画同名の `.ass` へ戻す。"""
+        """公開済み拡張ASSを削除し、標準ASS（フォールバック）を再生成して動画同名の `.ass` へ戻す。"""
         with self.engine.connect() as connection:
             seg = connection.execute(sa.select(segments.c.session_id, segments.c.state).where(segments.c.id == seg_id)).first()
         if seg is None or seg.state != "valid":
@@ -2335,24 +2370,23 @@ class SubtitlePipeline:
                 seg = connection.execute(sa.select(segments).where(segments.c.id == seg_id)).first()
             if seg is None or seg.state != "valid":
                 raise LookupError("保存済みの録画区間が見つかりません")
-            if seg.extended_ass_state in ("pending", "running"):
-                raise RuntimeError("拡張ASSを待機中または生成中のため削除できません")
             if seg.ass_state in ("pending", "running"):
-                raise RuntimeError("統合ASSの処理が完了するまでお待ちください")
+                if seg.ass_attempt_kind == "extended":
+                    raise RuntimeError("拡張ASSを待機中または生成中のため削除できません")
+                raise RuntimeError("ASSの処理が完了するまでお待ちください")
             if not reconcile_subtitle_replacements(self.engine, seg.session_id):
                 raise RuntimeError("字幕の置換状態を照合できないため削除できません")
             with self.engine.connect() as connection:
                 seg = connection.execute(sa.select(segments).where(segments.c.id == seg_id)).one()
-            if not seg.extended_ass_path:
+            if seg.ass_kind != "extended" or not seg.ass_path:
                 raise RuntimeError("削除できる拡張ASSはありません")
-            target = Path(seg.extended_ass_path)
+            target = Path(seg.ass_path)
             if not volume_mounted(target):
                 raise RuntimeError("保存先ドライブが接続されていないため削除できません")
             recorded = (
-                (int(seg.extended_ass_volume_id), int(seg.extended_ass_file_id))
-                if seg.extended_ass_volume_id and seg.extended_ass_file_id else None
+                (int(seg.ass_volume_id), int(seg.ass_file_id))
+                if seg.ass_volume_id and seg.ass_file_id else None
             )
-            mark_ass_layout(self.engine, seg_id)
             try:
                 checked = checked_local_path(target)
                 current = file_identity(checked) if checked.exists() else None
@@ -2361,38 +2395,42 @@ class SubtitlePipeline:
                         raise ValueError("拡張ASSファイルの所有・世代を確認できないため削除しません")
                     remove_owned(checked, recorded)
             except (OSError, ValueError) as exc:
-                settle_ass_layout(self.engine, seg.session_id)
                 raise RuntimeError(str(exc)[:200]) from None
             now_iso = datetime.now(UTC).isoformat()
             with self.engine.begin() as connection:
                 connection.execute(segments.update().where(segments.c.id == seg_id).values(
-                    extended_ass_path=None,
-                    extended_ass_volume_id=None,
-                    extended_ass_file_id=None,
-                    extended_ass_published_kind=None,
-                    extended_ass_published_at=None,
-                    extended_ass_published_snapshot_json=None,
-                    extended_ass_needs_regen=False,
-                    extended_ass_state="none",
-                    extended_ass_attempt_id=None,
-                    extended_ass_error=None,
-                    extended_ass_duration_ms=None,
-                    extended_ass_attempt_snapshot_json=None,
-                    extended_ass_allow_partial_overwrite=False,
-                    extended_ass_updated_at=now_iso,
+                    ass_kind=None,
+                    ass_path=None,
+                    ass_volume_id=None,
+                    ass_file_id=None,
+                    ass_partial=False,
+                    ass_omitted_comments=0,
+                    ass_last_good_path=None,
+                    ass_last_good_at=None,
+                    ass_published_snapshot_json=None,
+                    ass_needs_regen=False,
+                    ass_state="pending",
+                    ass_attempt_kind="standard",
+                    ass_attempt_id=None,
+                    ass_error=None,
+                    ass_duration_ms=None,
+                    ass_attempt_snapshot_json=None,
+                    ass_allow_partial_overwrite=False,
+                    ass_updated_at=now_iso,
                 ))
-            restored = settle_ass_layout(self.engine, seg.session_id)
+            regen_res = self.run_ass_for_segment(seg_id)
             with self.engine.connect() as connection:
                 ass_path = connection.scalar(sa.select(segments.c.ass_path).where(segments.c.id == seg_id))
         _extended_view_cache.pop(str(target), None)
-        logger.info("extended ASS deleted for segment %s", seg_id)
+        logger.info("extended ASS deleted and standard ASS regenerated for segment %s", seg_id)
         self.events.notify("speech", "history", "dashboard", "system")
-        main = ass_names(Path(seg.path))[0]
+        main = ass_target(Path(seg.path))
         return {
             "segment_id": seg_id,
             "deleted": True,
-            "standard_restored": bool(restored and ass_path and Path(ass_path) == main),
+            "standard_restored": bool(ass_path and Path(ass_path) == main),
             "standard_exists": bool(ass_path),
+            "ass_state": regen_res.get("ass_state"),
         }
 
     def _mark_extended_ass(
@@ -2400,16 +2438,21 @@ class SubtitlePipeline:
         duration_ms: int | None = None,
     ) -> None:
         values: dict[str, object] = {
-            "extended_ass_state": new_state,
-            "extended_ass_error": stored_reason(error) if error else None,
-            "extended_ass_updated_at": datetime.now(UTC).isoformat(),
+            "ass_state": new_state,
+            "ass_attempt_kind": "extended",
+            "ass_error": stored_reason(error) if error else None,
+            "ass_updated_at": datetime.now(UTC).isoformat(),
         }
         if duration_ms is not None:
-            values["extended_ass_duration_ms"] = int(duration_ms)
+            values["ass_duration_ms"] = int(duration_ms)
         with self.engine.begin() as connection:
             connection.execute(
                 segments.update()
-                .where(segments.c.id == seg_id, segments.c.extended_ass_state == expected_state)
+                .where(
+                    segments.c.id == seg_id,
+                    segments.c.ass_attempt_kind == "extended",
+                    segments.c.ass_state == expected_state,
+                )
                 .values(**values)
             )
 
@@ -2527,10 +2570,11 @@ class SubtitlePipeline:
                     segments.update()
                     .where(
                         segments.c.id == seg.id,
-                        segments.c.extended_ass_state == "pending",
-                        segments.c.extended_ass_attempt_id == seg.extended_ass_attempt_id,
+                        segments.c.ass_attempt_kind == "extended",
+                        segments.c.ass_state == "pending",
+                        segments.c.ass_attempt_id == seg.ass_attempt_id,
                     )
-                    .values(extended_ass_state="running", extended_ass_error=None, extended_ass_updated_at=datetime.now(UTC).isoformat())
+                    .values(ass_state="running", ass_error=None, ass_updated_at=datetime.now(UTC).isoformat())
                 ).rowcount
             if not updated:
                 return None
@@ -2542,24 +2586,24 @@ class SubtitlePipeline:
         self._mark_extended_ass(
             seg_id, expected_state="running", new_state="failed", error=USER_ABORTED_REASON, duration_ms=duration_ms,
         )
-        return {"segment_id": seg_id, "extended_ass_state": "failed", "error": USER_ABORTED_REASON}
+        return {"segment_id": seg_id, "ass_state": "failed", "error": USER_ABORTED_REASON}
 
     def _extended_ass_attempt(self, seg_id: str) -> dict:
         """拡張ASSの本実行（開始前検証・GPU空き待ち・隔離子プロセス・公開直前再検証・安全公開）。"""
         with self.engine.connect() as connection:
             seg = connection.execute(sa.select(segments).where(segments.c.id == seg_id)).first()
-        if seg is None or seg.state != "valid" or seg.extended_ass_state != "pending":
-            return {"segment_id": seg_id, "extended_ass_state": seg.extended_ass_state if seg else "missing"}
+        if seg is None or seg.state != "valid" or seg.ass_attempt_kind != "extended" or seg.ass_state != "pending":
+            return {"segment_id": seg_id, "ass_state": seg.ass_state if seg else "missing"}
 
         # テスト注入フック（extended_ass_fn）はモデルチェック前に直接委譲
         if self.extended_ass_fn is not None:
             started_m = time.monotonic()
             cancel = self._start_extended_ass_attempt(seg)
             if cancel is None:
-                return {"segment_id": seg_id, "extended_ass_state": seg.extended_ass_state}
-            snapshot = _parse_json_dict(seg.extended_ass_attempt_snapshot_json) or {}
+                return {"segment_id": seg_id, "ass_state": seg.ass_state}
+            snapshot = _parse_json_dict(seg.ass_attempt_snapshot_json) or {}
             result = self.extended_ass_fn(
-                seg_id, seg.extended_ass_attempt_id, snapshot, bool(seg.extended_ass_allow_partial_overwrite),
+                seg_id, seg.ass_attempt_id, snapshot, bool(seg.ass_allow_partial_overwrite),
             )
             elapsed_ms = round((time.monotonic() - started_m) * 1000)
             if cancel.is_set():
@@ -2569,9 +2613,9 @@ class SubtitlePipeline:
                 seg_id, expected_state="running", new_state=final_state,
                 error=(result or {}).get("error"), duration_ms=elapsed_ms,
             )
-            return {"segment_id": seg_id, "extended_ass_state": final_state}
+            return {"segment_id": seg_id, "ass_state": final_state}
 
-        snapshot = _parse_json_dict(seg.extended_ass_attempt_snapshot_json) or {}
+        snapshot = _parse_json_dict(seg.ass_attempt_snapshot_json) or {}
         speech_cfg = self.settings["subtitles"]["speech"]
         model_name = str(snapshot.get("speech_model") or speech_cfg["speech_model"])
         language = str(snapshot.get("speech_language") or speech_cfg["speech_language"])
@@ -2587,20 +2631,20 @@ class SubtitlePipeline:
             if missing_models:
                 reason = f"拡張ASS用モデルが未取得です（{', '.join(missing_models)}：設定＞モデルから取得してください）"
                 self._mark_extended_ass(seg_id, expected_state="pending", new_state="blocked", error=reason)
-                return {"segment_id": seg_id, "extended_ass_state": "blocked", "error": reason}
+                return {"segment_id": seg_id, "ass_state": "blocked", "error": reason}
 
         # 2) CUDA有無・GPU空き待ち（ビジー時は recover_pending に載せず有限間隔で遅延再確認）
         if device == "cuda" and self._cuda_block is not None and self._cuda_block() == "absent":
             reason = "CUDAデバイスまたはドライバが無いため拡張ASSを開始できません"
             self._mark_extended_ass(seg_id, expected_state="pending", new_state="blocked", error=reason)
-            return {"segment_id": seg_id, "extended_ass_state": "blocked", "error": reason}
+            return {"segment_id": seg_id, "ass_state": "blocked", "error": reason}
         if device == "cuda":
             wait = self._cuda_wait_reason()
             if wait:
                 with self._lock:
                     self._deferred_extended_ass[seg_id] = time.monotonic() + EXTENDED_ASS_GPU_RETRY_SECONDS
                 self._mark_extended_ass(seg_id, expected_state="pending", new_state="pending", error=wait)
-                return {"segment_id": seg_id, "extended_ass_state": "pending", "error": wait}
+                return {"segment_id": seg_id, "ass_state": "pending", "error": wait}
 
         # 3) パス長・作業領域空き容量・録画／字幕の事前検証
         if (
@@ -2611,13 +2655,12 @@ class SubtitlePipeline:
         ):
             reason = "対象録画または発話データの情報が不足しています"
             self._mark_extended_ass(seg_id, expected_state="pending", new_state="failed", error=reason)
-            return {"segment_id": seg_id, "extended_ass_state": "failed", "error": reason}
+            return {"segment_id": seg_id, "ass_state": "failed", "error": reason}
         video_path = checked_local_path(Path(seg.path))
-        # 拡張ASSは動画同名の `.ass`、標準ASSは `_normal.ass` へ移るため長い方で判定する
-        if len(str(ass_names(video_path)[1])) > EXTENDED_ASS_MAX_PATH_LEN:
+        if len(str(ass_target(video_path))) > EXTENDED_ASS_MAX_PATH_LEN:
             reason = "拡張ASSの保存先パスがWindowsの上限を超えるため生成を中止しました（既存ファイルは変更していません）"
             self._mark_extended_ass(seg_id, expected_state="pending", new_state="failed", error=reason)
-            return {"segment_id": seg_id, "extended_ass_state": "failed", "error": reason}
+            return {"segment_id": seg_id, "ass_state": "failed", "error": reason}
         work_root = Path(self.work_dir) if self.work_dir else Path(tempfile.gettempdir())
         work_root.mkdir(parents=True, exist_ok=True)
         needed_bytes = int(max(1, seg.duration_ms or 0) / 1000 * 32_000 * 2) + 64 * 1024 * 1024
@@ -2628,7 +2671,7 @@ class SubtitlePipeline:
         if free_bytes < needed_bytes:
             reason = "一時作業領域の空き容量が不足しているため拡張ASSを開始できません"
             self._mark_extended_ass(seg_id, expected_state="pending", new_state="failed", error=reason)
-            return {"segment_id": seg_id, "extended_ass_state": "failed", "error": reason}
+            return {"segment_id": seg_id, "ass_state": "failed", "error": reason}
         try:
             if file_identity(video_path) != (int(seg.volume_id), int(seg.file_id)):
                 raise ValueError("録画ファイルの所有・世代が一致しません")
@@ -2639,7 +2682,7 @@ class SubtitlePipeline:
         except (OSError, TypeError, ValueError) as exc:
             reason = str(exc)[:200]
             self._mark_extended_ass(seg_id, expected_state="pending", new_state="failed", error=reason)
-            return {"segment_id": seg_id, "extended_ass_state": "failed", "error": reason}
+            return {"segment_id": seg_id, "ass_state": "failed", "error": reason}
         # 3b) 別区間のサンプル：同じ録画の元区間の動画が今も所有確認できること
         external_request: list[dict] = []
         external_specs = list(snapshot.get("external_samples") or [])
@@ -2662,7 +2705,7 @@ class SubtitlePipeline:
                 except (OSError, TypeError, ValueError):
                     reason = f"サンプル元の区間{item.get('segment_no')}の録画を利用できません"
                     self._mark_extended_ass(seg_id, expected_state="pending", new_state="failed", error=reason)
-                    return {"segment_id": seg_id, "extended_ass_state": "failed", "error": reason}
+                    return {"segment_id": seg_id, "ass_state": "failed", "error": reason}
                 external_request.append({
                     "key": int(item["key"]), "video": str(source_video),
                     "start_ms": int(item["start_ms"]), "end_ms": int(item["end_ms"]),
@@ -2675,13 +2718,13 @@ class SubtitlePipeline:
             if free_bytes < needed_bytes + source_bytes:
                 reason = "一時作業領域の空き容量が不足しているため拡張ASSを開始できません"
                 self._mark_extended_ass(seg_id, expected_state="pending", new_state="failed", error=reason)
-                return {"segment_id": seg_id, "extended_ass_state": "failed", "error": reason}
+                return {"segment_id": seg_id, "ass_state": "failed", "error": reason}
 
         # 4) running 遷移・隔離ワーカー実行
         started_m = time.monotonic()
         cancel = self._start_extended_ass_attempt(seg)
         if cancel is None:
-            return {"segment_id": seg_id, "extended_ass_state": seg.extended_ass_state}
+            return {"segment_id": seg_id, "ass_state": seg.ass_state}
 
         py_meta = ALLOWED_MODELS["pyannote-seg-3"]
         ws_meta = ALLOWED_MODELS["wespeaker-resnet34-lm"]
@@ -2722,7 +2765,7 @@ class SubtitlePipeline:
                 seg_id, expected_state="running", new_state=final_state,
                 error=worker_reason or "拡張ASS生成に失敗しました", duration_ms=elapsed_ms,
             )
-            return {"segment_id": seg_id, "extended_ass_state": final_state, "error": worker_reason}
+            return {"segment_id": seg_id, "ass_state": final_state, "error": worker_reason}
 
         # 5) 公開直前の再検証・コメント正本構築・ASS生成・既存完全版保護・安全公開
         with self._session_lock(seg.session_id):
@@ -2732,11 +2775,11 @@ class SubtitlePipeline:
             if self._stop.is_set():
                 reason = "停止要求により拡張ASSの公開を中止しました"
                 self._mark_extended_ass(seg_id, expected_state="running", new_state="failed", error=reason, duration_ms=elapsed_ms)
-                return {"segment_id": seg_id, "extended_ass_state": "failed", "error": reason}
+                return {"segment_id": seg_id, "ass_state": "failed", "error": reason}
             if self._archive_deletion_recorded(seg.session_id):
                 reason = "アーカイブ削除が開始されたため拡張ASSの公開を中止しました"
                 self._mark_extended_ass(seg_id, expected_state="running", new_state="failed", error=reason, duration_ms=elapsed_ms)
-                return {"segment_id": seg_id, "extended_ass_state": "failed", "error": reason}
+                return {"segment_id": seg_id, "ass_state": "failed", "error": reason}
             with self.engine.connect() as connection:
                 fresh = connection.execute(sa.select(segments).where(segments.c.id == seg_id)).first()
                 sess = connection.execute(sa.select(sessions).where(sessions.c.id == seg.session_id)).first()
@@ -2750,13 +2793,13 @@ class SubtitlePipeline:
             if fresh is None or fresh.state != "valid" or sess is None or sess.ended_at is None:
                 reason = "公開前の再検証で対象区間を確認できませんでした"
                 self._mark_extended_ass(seg_id, expected_state="running", new_state="failed", error=reason, duration_ms=elapsed_ms)
-                return {"segment_id": seg_id, "extended_ass_state": "failed", "error": reason}
-            if fresh.extended_ass_state != "running" or fresh.extended_ass_attempt_id != seg.extended_ass_attempt_id:
-                return {"segment_id": seg_id, "extended_ass_state": fresh.extended_ass_state or "failed"}
+                return {"segment_id": seg_id, "ass_state": "failed", "error": reason}
+            if fresh.ass_attempt_kind != "extended" or fresh.ass_state != "running" or fresh.ass_attempt_id != seg.ass_attempt_id:
+                return {"segment_id": seg_id, "ass_state": fresh.ass_state or "failed"}
             if (fresh.path, fresh.volume_id, fresh.file_id) != (seg.path, seg.volume_id, seg.file_id):
                 reason = "生成中に録画ファイルの配置または所有が変更されたため公開を中止しました（前回正常版を保護）"
                 self._mark_extended_ass(seg_id, expected_state="running", new_state="failed", error=reason, duration_ms=elapsed_ms)
-                return {"segment_id": seg_id, "extended_ass_state": "failed", "error": reason}
+                return {"segment_id": seg_id, "ass_state": "failed", "error": reason}
             fresh_shift_enabled = True if fresh.timeline_shift_enabled is None else bool(fresh.timeline_shift_enabled)
             if (
                 speech_generation(fresh) != snapshot.get("speech_generation")
@@ -2765,20 +2808,20 @@ class SubtitlePipeline:
             ):
                 reason = "生成中に音声字幕またはコメント同期条件が変更されたため公開を中止しました（前回正常版を保護）"
                 self._mark_extended_ass(seg_id, expected_state="running", new_state="failed", error=reason, duration_ms=elapsed_ms)
-                return {"segment_id": seg_id, "extended_ass_state": "failed", "error": reason}
+                return {"segment_id": seg_id, "ass_state": "failed", "error": reason}
             try:
                 fresh_video = checked_local_path(Path(fresh.path))
                 if file_identity(fresh_video) != (int(fresh.volume_id), int(fresh.file_id)):
                     raise ValueError("録画ファイルの所有・世代が一致しません")
-                publish_target, normal_target, legacy_target = ass_names(fresh_video)
-                if len(str(normal_target)) > EXTENDED_ASS_MAX_PATH_LEN:
+                publish_target = ass_target(fresh_video)
+                if len(str(publish_target)) > EXTENDED_ASS_MAX_PATH_LEN:
                     raise ValueError("拡張ASSの保存先パスがWindowsの上限を超えるため公開を中止しました")
                 if not reconcile_subtitle_replacements(self.engine, fresh.session_id):
                     raise ValueError("字幕の置換状態を照合できません")
             except (OSError, TypeError, ValueError) as exc:
                 reason = str(exc)[:200]
                 self._mark_extended_ass(seg_id, expected_state="running", new_state="failed", error=reason, duration_ms=elapsed_ms)
-                return {"segment_id": seg_id, "extended_ass_state": "failed", "error": reason}
+                return {"segment_id": seg_id, "ass_state": "failed", "error": reason}
 
             assignment = assign_comments(comment_rows, clocks)
             assigned = assignment.cues.get(seg_id, [])
@@ -2904,12 +2947,12 @@ class SubtitlePipeline:
             result_kind = "partial" if partial_reasons else "completed"
 
             # 既存完全版保護（allow_partial_overwrite=False なら劣化上書きしない）
-            allow_partial = bool(fresh.extended_ass_allow_partial_overwrite)
-            existing_complete = bool(fresh.extended_ass_path and fresh.extended_ass_published_kind == "completed")
+            allow_partial = bool(fresh.ass_allow_partial_overwrite)
+            existing_complete = bool(fresh.ass_path and fresh.ass_kind == "extended" and not fresh.ass_partial)
             if existing_complete and result_kind == "partial" and not allow_partial:
                 reason = "既存の完全版を保護しているため部分結果は未公開：" + " / ".join(partial_reasons)
                 self._mark_extended_ass(seg_id, expected_state="running", new_state="partial", error=reason, duration_ms=elapsed_ms)
-                return {"segment_id": seg_id, "extended_ass_state": "partial", "preserved_complete": True}
+                return {"segment_id": seg_id, "ass_state": "partial", "preserved_complete": True}
 
             shifts = parse_timeline_shifts(fresh.timeline_shifts_json)
             models_used = {
@@ -2963,34 +3006,26 @@ class SubtitlePipeline:
                 ass_settings=self.settings["subtitles"]["ass"],
             )
             existing_id = (
-                (int(fresh.extended_ass_volume_id), int(fresh.extended_ass_file_id))
-                if fresh.extended_ass_volume_id and fresh.extended_ass_file_id else None
+                (int(fresh.ass_volume_id), int(fresh.ass_file_id))
+                if fresh.ass_volume_id and fresh.ass_file_id else None
             )
-            existing_path = fresh.extended_ass_path
+            existing_path = fresh.ass_path
+            legacy_to_remove: tuple[Path, tuple[int, int]] | None = None
             try:
-                # 動画同名の `.ass` を拡張ASSへ明け渡す（標準ASSは `_normal.ass`、旧名の拡張ASSは移行）
-                mark_ass_layout(self.engine, seg_id)
-                standard_id = (
-                    (int(fresh.ass_volume_id), int(fresh.ass_file_id))
-                    if fresh.ass_volume_id and fresh.ass_file_id else None
-                )
-                if fresh.ass_path and Path(fresh.ass_path) == publish_target and standard_id:
-                    if normal_target.exists():
-                        raise ValueError(f"{normal_target.name} が既にあるため公開を中止しました（既存ファイルは変更していません）")
-                    move_ass(self.engine, seg_id, "ass", publish_target, normal_target, standard_id)
-                if existing_path and existing_id and Path(existing_path) == legacy_target and legacy_target.is_file():
-                    move_ass(self.engine, seg_id, "extended_ass", legacy_target, publish_target, existing_id)
-                    existing_path = str(publish_target)
+                if existing_path and existing_id and Path(existing_path) != publish_target:
+                    # 旧名 `_extended.ass` 等から動画同名の `.ass` へ移行する
+                    legacy_to_remove = (Path(existing_path), existing_id)
+                    existing_path = None
+                    existing_id = None
                 vol, fid = _publish_or_replace(
                     publish_target, ass_bytes, existing_path=existing_path, existing_id=existing_id,
-                    operation=(self.engine, seg_id, "extended_ass"),
+                    operation=(self.engine, seg_id, "ass"),
                 )
             except (OSError, ValueError) as exc:
                 reason = str(exc)[:200]
-                # 公開できなかった場合は標準ASSを動画同名へ戻す（照合できない物は動かさない）
                 reconcile_subtitle_replacements(self.engine, fresh.session_id)
                 self._mark_extended_ass(seg_id, expected_state="running", new_state="failed", error=reason, duration_ms=elapsed_ms)
-                return {"segment_id": seg_id, "extended_ass_state": "failed", "error": reason}
+                return {"segment_id": seg_id, "ass_state": "failed", "error": reason}
 
             done_iso = datetime.now(UTC).isoformat()
             pub_snapshot = {
@@ -3006,27 +3041,37 @@ class SubtitlePipeline:
                     segments.update()
                     .where(
                         segments.c.id == seg_id,
-                        segments.c.extended_ass_state == "running",
-                        segments.c.extended_ass_attempt_id == seg.extended_ass_attempt_id,
+                        segments.c.ass_attempt_kind == "extended",
+                        segments.c.ass_state == "running",
+                        segments.c.ass_attempt_id == seg.ass_attempt_id,
                     )
                     .values(
-                        extended_ass_path=str(publish_target),
-                        extended_ass_volume_id=str(vol),
-                        extended_ass_file_id=str(fid),
-                        extended_ass_published_kind=result_kind,
-                        extended_ass_published_at=done_iso,
-                        extended_ass_published_snapshot_json=json.dumps(pub_snapshot, ensure_ascii=False),
-                        extended_ass_needs_regen=False,
-                        extended_ass_state=result_kind,
-                        extended_ass_error=partial_note,
-                        extended_ass_duration_ms=elapsed_ms,
-                        extended_ass_updated_at=done_iso,
+                        ass_kind="extended",
+                        ass_path=str(publish_target),
+                        ass_volume_id=str(vol),
+                        ass_file_id=str(fid),
+                        ass_partial=(result_kind == "partial"),
+                        ass_omitted_comments=0,
+                        ass_last_good_path=str(publish_target),
+                        ass_last_good_at=done_iso,
+                        ass_published_snapshot_json=json.dumps(pub_snapshot, ensure_ascii=False),
+                        ass_needs_regen=False,
+                        ass_state=result_kind,
+                        ass_attempt_kind="extended",
+                        ass_error=partial_note,
+                        ass_duration_ms=elapsed_ms,
+                        ass_updated_at=done_iso,
                     )
                 )
             reconcile_subtitle_replacements(self.engine, fresh.session_id)
+            if legacy_to_remove is not None:
+                try:
+                    remove_owned(checked_local_path(legacy_to_remove[0]), legacy_to_remove[1])
+                except (OSError, ValueError):
+                    pass
             return {
                 "segment_id": seg_id,
-                "extended_ass_state": result_kind,
+                "ass_state": result_kind,
                 "recovered": len(worker_out.get("recovered_events", [])),
             }
 
@@ -3388,8 +3433,8 @@ class SubtitlePipeline:
                 return None
             parsed = None
             reason = "none"
-            if seg["extended_ass_path"]:
-                parsed = _read_extended_ass(seg["extended_ass_path"], seg["extended_ass_volume_id"], seg["extended_ass_file_id"])
+            if seg["ass_kind"] == "extended" and seg["ass_path"]:
+                parsed = _read_extended_ass(seg["ass_path"], seg["ass_volume_id"], seg["ass_file_id"])
                 reason = "ok" if parsed is not None else "unavailable"
             events = parsed["events"] if parsed else []
             comment_ids = [e["comment_id"] for e in events if e["kind"] == "comment" and e["comment_id"] is not None]
@@ -3505,9 +3550,9 @@ class SubtitlePipeline:
                     seg = connection.execute(sa.select(segments).where(segments.c.id == segment_id)).first()
                 if seg is None or seg.state != "valid" or not seg.path:
                     raise LookupError("対象の録画区間が見つかりません")
-                if not seg.extended_ass_path or generation != extended_ass_generation(seg):
+                if seg.ass_kind != "extended" or not seg.ass_path or generation != extended_ass_generation(seg):
                     raise RuntimeError("拡張ASSが更新されました。表示を更新してください")
-                parsed = _read_extended_ass(seg.extended_ass_path, seg.extended_ass_volume_id, seg.extended_ass_file_id)
+                parsed = _read_extended_ass(seg.ass_path, seg.ass_volume_id, seg.ass_file_id)
                 if parsed is None:
                     raise RuntimeError("拡張ASSを読み取れません")
                 speech = [item for item in parsed["events"] if item["kind"] == "speech"]
@@ -3574,7 +3619,7 @@ class SubtitlePipeline:
         self, *, page: int, size: int, platform: str | None = None, state: str | None = None,
         session_id: str | None = None, account: str | None = None,
         srt_state: str | None = None, ass_state: str | None = None,
-        extended_ass_state: str | None = None, need: str | None = None,
+        ass_kind: str | None = None, need: str | None = None,
     ) -> tuple[list[dict], int, dict]:
         base = (
             sa.select(
@@ -3599,19 +3644,18 @@ class SubtitlePipeline:
             conds.append(segments.c.srt_state == srt_state)
         if ass_state:
             conds.append(segments.c.ass_state == ass_state)
-        if extended_ass_state:
-            conds.append(segments.c.extended_ass_state == extended_ass_state)
+        if ass_kind:
+            conds.append(segments.c.ass_kind == ass_kind)
         if session_id:
             conds.append(segments.c.session_id == session_id)
         if account:
             conds.append(broadcasts.c.account == account)
-        state_cols = (segments.c.srt_state, segments.c.speech_state, segments.c.ass_state, segments.c.extended_ass_state)
+        state_cols = (segments.c.srt_state, segments.c.speech_state, segments.c.ass_state)
         if need == "attention":
             conds.append(sa.or_(
                 *(col.in_(("failed", "blocked", "held", "partial", "needs_transcription")) for col in state_cols),
                 segments.c.speech_export_state == "failed",
                 segments.c.ass_needs_regen.is_(True),
-                sa.and_(segments.c.extended_ass_path.is_not(None), segments.c.extended_ass_needs_regen.is_(True)),
             ))
         elif need == "active":
             conds.append(sa.or_(*(col.in_(("pending", "running")) for col in state_cols)))

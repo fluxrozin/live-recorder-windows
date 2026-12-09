@@ -252,7 +252,7 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
 
         # Extended ASS jobs count toward the dashboard's subtitle KPI and get their own queue row.
         with engine.begin() as conn:
-            conn.execute(segments.update().where(segments.c.id == sid).values(extended_ass_state="pending"))
+            conn.execute(segments.update().where(segments.c.id == sid).values(ass_state="pending", ass_attempt_kind="extended"))
         kpi = client.get("/api/v1/dashboard").json()["kpi"]
         assert kpi["speech_pending"] == 1 and kpi["extended_ass_active"] == 1
         def failed_count() -> int:
@@ -261,10 +261,10 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
 
         before = failed_count()
         with engine.begin() as conn:
-            conn.execute(segments.update().where(segments.c.id == sid).values(extended_ass_state="failed"))
+            conn.execute(segments.update().where(segments.c.id == sid).values(ass_state="failed", ass_attempt_kind="extended"))
         assert failed_count() == before + 1  # 拡張ASSの失敗も要対応の字幕失敗に数える
         with engine.begin() as conn:
-            conn.execute(segments.update().where(segments.c.id == sid).values(extended_ass_state="none"))
+            conn.execute(segments.update().where(segments.c.id == sid).values(ass_state="completed", ass_attempt_kind="standard"))
 
         # The segment viewer finds the utterance. Comment cross-search stays on the subtitle screen.
         assert "おはよう発話" in client.get(f"/recordings/{sid}/timeline?seg={sid}&q=おはよう").text

@@ -677,7 +677,7 @@
     const segment = encodeURIComponent(button.dataset.speechPreview);
     // 拡張ASSの行は、公開済みファイルに実在するイベントの範囲（分割の片側・新規補完を含む）を試聴する
     const path = button.dataset.extEvent
-      ? `extended-ass/events/${encodeURIComponent(button.dataset.extEvent)}`
+      ? `ass/events/${encodeURIComponent(button.dataset.extEvent)}`
       : `speech-cues/${encodeURIComponent(button.dataset.cue)}`;
     const entry = {
       key: speechKey(button), gen: button.dataset.gen, segment: button.dataset.speechPreview, loading: true, reported: false,
@@ -1098,7 +1098,7 @@
         syncExtendedAssSamples();
         actionNotice(`extended-ass:${meta.segmentId}`, "");
         try {
-          const result = await api("POST", `/api/v1/segments/${encodeURIComponent(meta.segmentId)}/extended-ass`, payload);
+          const result = await api("POST", `/api/v1/segments/${encodeURIComponent(meta.segmentId)}/ass`, payload);
           if (result.ok) {
             const skipped = (allSegments && result.json?.skipped) || [];
             const queued = (allSegments && result.json?.queued) || [];
@@ -1144,12 +1144,12 @@
       const submit = $("button[type=submit]", extDeleteDialog);
       if (submit) submit.disabled = true;
       try {
-        const result = await api("DELETE", `/api/v1/segments/${encodeURIComponent(segmentId)}/extended-ass`);
+        const result = await api("DELETE", `/api/v1/segments/${encodeURIComponent(segmentId)}/ass`);
         if (result.ok) {
           extDeleteDialog.close();
           const body = result.json || {};
-          toast(body.standard_exists && !body.standard_restored
-            ? "拡張ASSを削除しました。標準ASSの名前は次の照合時に戻します"
+          toast(body.standard_restored
+            ? "拡張ASSを削除し、標準ASSを再生成しました"
             : "拡張ASSを削除しました");
           if (new URLSearchParams(location.search).get("view") === "extended") {
             const sessionId = $("[data-viewer]")?.dataset.session || "";
@@ -2335,10 +2335,10 @@
       regenAss.disabled = true;
       try {
         const result = await api("POST", `/api/v1/segments/${regenAss.dataset.regenAss}/ass`);
-        if (result.ok) { toast("統合ASSの再生成を受け付けました"); markRegions(["history", "speech"]); }
+        if (result.ok) { toast("ASSの再生成を受け付けました"); markRegions(["history", "speech"]); }
         else toast(errorText(result), true);
       } catch {
-        toast("統合ASSの受付を確認できませんでした。区間の字幕状態を読み直します", true);
+        toast("ASSの受付を確認できませんでした。区間の字幕状態を読み直します", true);
         markRegions(["history", "speech"]);
       } finally { regenAss.disabled = false; }
       return;
@@ -2348,7 +2348,7 @@
       const speechId = cancelJob.dataset.cancelSpeech;
       const path = speechId
         ? `/api/v1/segments/${speechId}/speech/cancel`
-        : `/api/v1/segments/${cancelJob.dataset.cancelExtendedAss}/extended-ass/cancel`;
+        : `/api/v1/segments/${cancelJob.dataset.cancelExtendedAss}/ass/cancel`;
       cancelJob.disabled = true;
       try {
         const result = await api("POST", path);

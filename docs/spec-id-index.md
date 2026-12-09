@@ -75,7 +75,7 @@
 | 10.1.1         | 10.1.1 リポジトリの標準フォルダ・ファイル構成                           | [storage-spec.md](storage-spec.md#r-10-1-1)               |
 | 10.2           | 10.2 録画保存先                                                         | [storage-spec.md](storage-spec.md#r-10-2)                 |
 | 10.3           | 10.3 ファイル名                                                         | [storage-spec.md](storage-spec.md#r-10-3)                 |
-| 10.3（ASS同名） | 動画同名のASS（拡張ASS時の `_normal.ass`・旧名移行）                     | [storage-spec.md](storage-spec.md#r-10-3-ass-same-name)   |
+| 10.3（ASS同名） | 動画同名の単一ASS（標準／拡張の一本化・旧名移行）                       | [storage-spec.md](storage-spec.md#r-10-3-ass-same-name)   |
 | 10.4           | 10.4 保存容量管理・アーカイブ削除                                       | [storage-spec.md](storage-spec.md#r-10-4)                 |
 | 10.4.1         | 10.4.1 削除対象の同一性と競合防止                                       | [storage-spec.md](storage-spec.md#r-10-4-1)               |
 | 10.5           | 10.5 データ整合性                                                       | [storage-spec.md](storage-spec.md#r-10-5)                 |

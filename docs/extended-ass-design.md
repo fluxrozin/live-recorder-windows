@@ -21,10 +21,10 @@
 | 操作 | 契約 |
 | --- | --- |
 | `GET /api/v1/segments/{segment_id}/speech-cues/{cue_id}/preview?generation={speech_generation}` | DBの確定発話の世代（`transcript_generation`）と録画の所有を照合し、当該cueの前後余白・上限秒数付きの試聴用音声を同一オリジンに返す。応答は `Cache-Control: no-store`、`Cross-Origin-Resource-Policy: same-origin`、`Accept-Ranges: none` とする。既存のHost・Origin検証と `Sec-Fetch-Site: cross-site` 拒否（403）を適用する。`Accept: application/json` が明示された場合はFFmpeg切り出しを実行せず、所有・世代・cue・録画実体・削除状態・FFmpeg解決の検証のみ行い、正常なら `204 No Content`、異常なら通常の404／422／409エラーJSONを返す。 |
-| `GET /api/v1/segments/{segment_id}/extended-ass/events/{event_id}/preview?generation={extended_ass_generation}` | タイムラインの拡張ASS表示から使う（2026-12-04 利用者決定）。公開済み拡張ASSの世代（`{volume}-{file}`）と所有を照合し、そのファイルに実在する発話イベント（`Dialogue`・Style=Speech、`event_id` は `E` に数字）の媒体範囲を、cue試聴と同じ前後余白・上限秒数（余白は他の発話イベントに入らない）で返す。注記・コメント行と任意の時刻は受け付けない。応答ヘッダー、Host・Origin・`Sec-Fetch-Site` 検証、`Accept: application/json` の検証のみ応答、試聴の同時実行枠と削除中の拒否はcue試聴と同じ。世代不一致は409。 |
-| `POST /api/v1/segments/{segment_id}/extended-ass` | JSON `{ "speech_generation": "...", "cue_ids": [1, 5, ...], "allow_partial_overwrite": false }`（`allow_partial_overwrite` は任意真偽値、省略時 `false`）を受け取り、CSRF・Host・Origin・`Sec-Fetch-Site: cross-site` 検証と、所有・収束・世代・選択件数／範囲・重複・最大cue長・競合の検証後に非同期生成を受け付ける。DBの確定発話（最新試行が失敗・保留でも保持中の前回正常版を含む）に1件以上の有効cueがあり、かつ当該区間の音声SRTが `pending` / `running` でないことを条件とする。`cue_ids` は重複なしの正整数（真偽値不可）で **1〜20件**（APIハード制限；推奨3〜5件は品質目安）、各cueは試聴上限長（現行30秒）以内とし、サーバー側で昇順正規化して固定する。受付成功は `202 Accepted` で `{ "segment_id": "...", "attempt_id": "...", "state": "pending" }` を返し、完了を偽らない。必須モデル未取得や実行環境不足の場合も受付自体は拒否せず `202` で受け付けた後、ワーカー開始前検証で理由付き `blocked` へ遷移させる（既存の音声SRT経路と同じ運用）。既存完全版保護により部分結果が未公開となった後の明示上書きは、未公開の一時ファイルをディスクへ保持せず、利用者が理由を確認したうえで `allow_partial_overwrite: true` を指定して再生成を要求する方式とする。最新状態は既存のタイムライン／一覧の部分更新と既存SSE通知名 `speech`（履歴側は `history`）で追従する。 |
+| `GET /api/v1/segments/{segment_id}/ass/events/{event_id}/preview?generation={extended_ass_generation}` | タイムラインの拡張ASS表示から使う（2026-12-09 単一ASS APIへ統合）。公開済み拡張ASS（`ass_kind=extended`）の世代（`{volume}-{file}`）と所有を照合し、そのファイルに実在する発話イベント（`Dialogue`・Style=Speech、`event_id` は `E` に数字）の媒体範囲を、cue試聴と同じ前後余白・上限秒数（余白は他の発話イベントに入らない）で返す。注記・コメント行と任意の時刻は受け付けない。応答ヘッダー、Host・Origin・`Sec-Fetch-Site` 検証、`Accept: application/json` の検証のみ応答、試聴の同時実行枠と削除中の拒否はcue試聴と同じ。世代不一致は409。 |
+| `POST /api/v1/segments/{segment_id}/ass` | 単一ASS生成・再生成エンドポイント（2026-12-09 利用者決定で統合）。空本文または `{"mode": "standard"}` で標準ASS（フォールバック）を再生成し、JSON `{ "speech_generation": "...", "cue_ids": [1, 5, ...], "allow_partial_overwrite": false }`（`allow_partial_overwrite`・`all_segments` は任意真偽値、省略時 `false`）で拡張ASSを生成する。CSRF・Host・Origin・`Sec-Fetch-Site: cross-site` 検証と、所有・収束・世代・選択件数／範囲・重複・最大cue長・競合の検証後に非同期生成を受け付ける。DBの確定発話（最新試行が失敗・保留でも保持中の前回正常版を含む）に1件以上の有効cueがあり、かつ当該区間の音声SRTが `pending` / `running` でないことを条件とする。`cue_ids` は重複なしの正整数（真偽値不可）で **1〜20件**（APIハード制限；推奨3〜5件は品質目安）、各cueは試聴上限長（現行30秒）以内とし、サーバー側で昇順正規化して固定する。受付成功は `202 Accepted` で `{ "segment_id": "...", "attempt_id": "...", "state": "pending" }` を返し、完了を偽らない。必須モデル未取得や実行環境不足の場合も受付自体は拒否せず `202` で受け付けた後、ワーカー開始前検証で理由付き `blocked` へ遷移させる（既存の音声SRT経路と同じ運用）。既存完全版保護により部分結果が未公開となった後の明示上書きは、未公開の一時ファイルをディスクへ保持せず、利用者が理由を確認したうえで `allow_partial_overwrite: true` を指定して再生成を要求する方式とする。最新状態は既存のタイムライン／一覧の部分更新と既存SSE通知名 `speech`（履歴側は `history`）で追従する。 |
 
-取消・中止の `POST /api/v1/segments/{segment_id}/extended-ass/cancel` は [Web仕様のAPI表](web-spec.md#d-17) に従う。取消の意味は [拡張ASS仕様](extended-ass-spec.md#extended-ass-cancel) とし、中止要求は `session_work_lock` 内で受け付けて公開と競合させない。
+取消・中止の `POST /api/v1/segments/{segment_id}/ass/cancel` は [Web仕様のAPI表](web-spec.md#d-17) に従う。取消の意味は [拡張ASS仕様](extended-ass-spec.md#extended-ass-cancel) とし、中止要求は `session_work_lock` 内で受け付けて公開と競合させない。
 
 不存在は404、無効な入力（未知キー、不正型、`cue_ids` の重複・件数1〜20件外・存在しないcue ID・無効な時刻範囲・試聴上限長超えのcue、`allow_partial_overwrite` の非真偽値）は422、防御拒否は403とする。既存のCSPの同一オリジン内で提供し、任意の媒体パスや全編の配信を許可しない。クライアントは実ファイル名や公開済み成果物のダウンロードURLを送信・取得しない。新たなSSE通知名や拡張ASS一覧JSON APIは設けない。
 
@@ -34,8 +34,8 @@
 
 | 対象操作 | 競合条件 | 振る舞い |
 | --- | --- | --- |
-| `POST /api/v1/segments/{segment_id}/extended-ass` | 未収束、DBの発話なし／0cue／世代不一致、対象区間の `speech_state` が `pending` / `running`、同一セッションに拡張ASS `pending` / `running` がある、アーカイブ削除中、保存先移行中 | **409 Conflict** で拒否 |
-| `DELETE /api/v1/segments/{segment_id}/extended-ass` | 当該区間の拡張ASSまたは通常統合ASSが `pending` / `running`、公開済み拡張ASSなし、拡張ASSファイルの所有・世代不一致、字幕置換の照合未完了、保存先未接続、アーカイブ削除中、保存先移行中（2026-12-04 利用者決定で追加。CSRF必須の変更操作） | **409 Conflict** で拒否（区間なしは404）。成功時は200で `deleted`・`standard_restored`・`standard_exists` を返し、拡張ASSを最新試行を含めて `none` に戻し、通常統合ASSを動画同名へ戻す |
+| `POST /api/v1/segments/{segment_id}/ass` | 未収束、DBの発話なし／0cue／世代不一致、対象区間の `speech_state` が `pending` / `running`、同一セッションに拡張ASS `pending` / `running` がある、アーカイブ削除中、保存先移行中、または拡張ASS公開中の標準ASS上書き要求 | **409 Conflict** で拒否 |
+| `DELETE /api/v1/segments/{segment_id}/ass` | 当該区間のASSが `pending` / `running`、公開済み拡張ASSなし、ASSファイルの所有・世代不一致、字幕置換の照合未完了、保存先未接続、アーカイブ削除中、保存先移行中（2026-12-09 単一ASSへ統合。CSRF必須の変更操作） | **409 Conflict** で拒否（区間なしは404）。成功時は200で `deleted`・`standard_restored`・`standard_exists`・`ass_state` を返し、拡張ASSを削除したうえで標準ASS（フォールバック）を再生成して動画同名 `.ass` へ戻す |
 | `POST /api/v1/segments/{segment_id}/comment-sync` | 同一セッションのいずれかの区間に拡張ASS `pending` / `running` がある（兄弟区間のコメント再割当を含むためセッション単位で保護） | **409 Conflict** で拒否 |
 | `POST /api/v1/segments/{segment_id}/speech` | 当該区間の拡張ASSが `pending` / `running` である | **409 Conflict** で拒否 |
 | `POST /api/v1/speech/retry-failed` | 拡張ASSが `pending` / `running` の区間 | 当該区間を競合として拒否（他区間は継続） |
@@ -99,7 +99,7 @@
 
 ## 拡張ASSのデータ契約と帰属表現
 
-拡張ファイル名は [命名規則](storage-spec.md#r-10-3-ass-same-name)（動画同名の `{stem}.ass`。通常統合ASSは `{stem}_normal.ass` へ移る。旧名 `{stem}_extended.ass` は次の再生成・削除時に移行）に従い、UTF-8 BOM付き・標準ASS（`[Script Info]` / `[V4+ Styles]` / `[Events]`）互換のテキスト形式とする。
+拡張ファイル名は [命名規則](storage-spec.md#r-10-3-ass-same-name)（動画同名の `{stem}.ass` 単一成果物。旧名 `{stem}_extended.ass` は次の再生成時に移行）に従い、UTF-8 BOM付き・標準ASS（`[Script Info]` / `[V4+ Styles]` / `[Events]`）互換のテキスト形式とする。
 
 ### 論理イベントモデル
 
@@ -145,10 +145,9 @@
   - アプリ停止要求や異常終了で中断した試行は、**`running` だけでなく未着手の `pending` も含めて**前回正常版を保護したうえで中断失敗（`failed`、理由付き）として確定・起動時回収する（停止要求時の `running` 中断も音声SRTのように `pending` へ戻さない）。再起動時の自動再実行およびモデル取得完了時（`on_ready`）の自動再投入は行わず、常に利用者の明示操作を待つ。
   - アーカイブ削除・自動削除・保存先移行および同一セッションのコメントSRT／音声SRT／通常ASS更新は既存のセッション排他（`session_work_lock`）と上記「競合・排他マトリクス」で整合を保つ。拡張ASSが `pending` または `running` のセッションは削除を409で拒否し、保存先移行（`StorageMigrator`）では対象外として理由付きスキップ（`Skip`）する。
 - **永続化・ストレージ保全**：
-  - `segments`（ファイル内区分補正 `timeline_shifts_json`・`timeline_shift_enabled` は `0006_timeline_shifts.py` で追加済み；拡張ASS列を次revision `0007` として追加し、`KNOWN_PRIOR_REVISIONS` 互換移行を維持、既存行は `none` で初期化）に、**公開済み成果物の組**（管理パス `extended_ass_path`・`extended_ass_volume_id`・`extended_ass_file_id`・完全／部分区分・公開日時・公開時スナップショット：入力 `speech_generation` と前回正常版由来フラグ、選択 `cue_ids` と時刻範囲、コメント同期条件 `sync_offset_ms`・`timeline_shift_enabled`・`srt_state`、使用モデル・revision・主要推論条件・形式バージョン）、**最新試行の組**（試行ID・状態 `none`/`pending`/`running`/`completed`/`partial`/`failed`/`blocked`・理由・所要時間・試行時スナップショット・`allow_partial_overwrite`・更新日時）、および `extended_ass_needs_regen` を独立して記録する（生音声や話者特徴量は保存しない。録画実体の `volume_id`/`file_id` は保存先移行時の二重管理不整合を避けるため `segments` 本体列を正とし複製しない。パス列は `*_path` 命名を維持し `GET /api/v1/speech` 等のJSON応答へ絶対パスを出さない）。
-  - 既存のセッション排他と所有・世代照合（`media_ops.py` の `SUFFIXES` は通常統合ASSに `.ass`／`_normal.ass`、拡張ASSに `.ass`／旧名 `_extended.ass` を許し、`*_volume_id` / `*_file_id` で照合）を使い、公開直前に現在の入力・同期条件・所有を再確認し、一時ファイルから非上書き公開または管理済み正常版の安全置換を行う。
-  - **動画同名の明け渡し（2026-12-04 利用者決定）**：拡張ASSの公開時は `ass_layout:{segment_id}` を `app_state` に記録してから、動画同名の通常統合ASSを同じ実体のまま `_normal.ass` へ移し（移動先に既存ファイルがあれば公開中止）、旧名の拡張ASSがあれば動画同名へ移してから公開・置換する。公開できなかった場合と拡張ASSの削除後は、拡張ASSが動画同名に無く `.ass` が空いていれば `_normal.ass` を戻す。各移動の直後にDBの管理パス（`ass_last_good_path` を含む）を更新し、中断した場合は `reconcile_subtitle_replacements` の最後に記録のある区間だけ、DBの所有世代を候補名から探してパスを直し、上記の戻しを行う（置換の復旧が残る区間は後回し、照合できない物は動かさない）。通常統合ASSの書込先は `standard_ass_target` で決める。
-  - 新規録画のパス長予約（`media.py` の `media_filename`）は最長の `{stem}_extended.ass`（13文字）基準を維持し、既存ファイル衝突検査（`capture.py` の `_output_occupied`）は `_normal.ass` と旧名 `_extended.ass` も含める。拡張ASSの生成前と公開前は `{stem}_normal.ass` の長さで上限を判定し、超える既存録画は改名せず理由付き失敗（`failed`）として保全する。
+  - `segments`（`0011_unify_ass.py` で単一ASS成果物へ統合し、`KNOWN_PRIOR_REVISIONS` 互換移行を維持）に、単一ASSの**公開済み成果物**（`ass_kind`：`standard`／`extended`、管理パス `ass_path`・`ass_volume_id`・`ass_file_id`、`ass_partial`、`ass_omitted_comments`、`ass_last_good_path`、`ass_last_good_at`、`ass_published_snapshot_json`、`ass_needs_regen`）と、**最新試行**（`ass_attempt_kind`：`standard`／`extended`、`ass_state`、`ass_attempt_id`、`ass_error`、`ass_duration_ms`、`ass_attempt_snapshot_json`、`ass_allow_partial_overwrite`、`ass_updated_at`）を一本化して記録する（生音声や話者特徴量は保存しない。録画実体の `volume_id`/`file_id` は保存先移行時の二重管理不整合を避けるため `segments` 本体列を正とし複製しない。パス列は `*_path` 命名を維持し `GET /api/v1/speech` 等のJSON応答へ絶対パスを出さない）。
+  - 既存のセッション排他と所有・世代照合（`media_ops.py` の `SUFFIXES["ass"]` は `.ass` と移行用の旧名 `_extended.ass` を許し、`ass_volume_id` / `ass_file_id` で照合）を使い、公開直前に現在の入力・同期条件・所有を再確認し、一時ファイルから非上書き公開または管理済み正常版の安全置換を行う（`_normal.ass` への退避・入替えは行わない）。
+  - 新規録画のパス長予約（`media.py` の `media_filename`）は最長の `{stem}_extended.ass`（13文字）基準を維持し、既存ファイル衝突検査（`capture.py` の `_output_occupied`）は残存する `_normal.ass` と旧名 `_extended.ass` も含める。拡張ASSの生成前と公開前は `{stem}.ass` の長さで上限を判定し、超える既存録画は改名せず理由付き失敗（`failed`）として保全する。
   - アーカイブ削除・容量集計・保存先の移行・読取専用ストレージ照合のすべてに管理済み拡張ASSを含める。 [既存の置換・削除契約](storage-spec.md#d-block-1683)
 - **5画面とログの表示責務**：
   - `/recordings`・`/recordings/{session_id}`：録画一覧の4種字幕の列と「要対応／処理中」の切替（拡張ASSの `failed` / `blocked` / `partial` と再生成必要は要対応）、録画詳細のファイル表での最新試行・公開済み正常版・再生成必要の区別。

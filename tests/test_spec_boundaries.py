@@ -631,8 +631,9 @@ def test_subtitle_start_recovers_interrupted_extended_ass_before_releasing_block
             connection.execute(segments.insert().values(
                 id="seg-interrupted", session_id="q" * 32, state="valid", segment_no=1,
                 temporary_path=str(tmp_path / "interrupted.part"), srt_state="complete",
-                speech_state="blocked", speech_error="モデル large-v3 が未取得です", ass_state="complete",
-                extended_ass_state="running",
+                speech_state="blocked", speech_error="モデル large-v3 が未取得です",
+                ass_state="running",
+                ass_attempt_kind="extended",
             ))
         pipeline = SubtitlePipeline(engine, _settings(), None, None)
         pipeline._worker = lambda: None
@@ -640,7 +641,7 @@ def test_subtitle_start_recovers_interrupted_extended_ass_before_releasing_block
         pipeline.stop(timeout=1)
         with engine.connect() as connection:
             row = connection.execute(segments.select().where(segments.c.id == "seg-interrupted")).one()
-        assert row.extended_ass_state == "failed"
+        assert row.ass_state == "failed"
         assert row.speech_state == "pending"
         assert row.speech_error is None
     finally:

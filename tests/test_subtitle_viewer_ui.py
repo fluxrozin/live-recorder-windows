@@ -103,9 +103,11 @@ def _publish_extended(engine, recording, body: bytes, **extra):
     path.write_bytes(body)
     vol, fid = file_identity(path)
     values = {
-        "extended_ass_path": str(path), "extended_ass_volume_id": str(vol), "extended_ass_file_id": str(fid),
-        "extended_ass_published_kind": "completed", "extended_ass_state": "completed",
-        "extended_ass_published_at": datetime(2026, 12, 4, 0, 5, tzinfo=UTC).isoformat(),
+        "ass_kind": "extended", "ass_attempt_kind": "extended",
+        "ass_path": str(path), "ass_volume_id": str(vol), "ass_file_id": str(fid),
+        "ass_partial": False, "ass_state": "completed",
+        "ass_last_good_path": str(path),
+        "ass_last_good_at": datetime(2026, 12, 4, 0, 5, tzinfo=UTC).isoformat(),
         **extra,
     }
     with engine.begin() as conn:
@@ -202,7 +204,7 @@ def test_extended_event_preview_plays_only_published_event_ranges(tmp_path, monk
             return destination
 
         monkeypatch.setattr(MediaTools, "extract_clip", fake_clip)
-        base = f"/api/v1/segments/{seg}/extended-ass/events"
+        base = f"/api/v1/segments/{seg}/ass/events"
         # 分割の後半だけ：前は分割の前半（〜2.0秒）、後ろは次の発話（4.0秒〜）の手前まで
         response = client.get(f"{base}/E0002/preview?generation={gen}")
         assert response.status_code == 200 and response.headers["content-type"] == "audio/wav"
@@ -221,7 +223,7 @@ def test_extended_event_preview_plays_only_published_event_ranges(tmp_path, monk
         assert client.get(f"{base}/E0002/preview").status_code == 422
         stale = client.get(f"{base}/E0002/preview?generation=1-2")
         assert stale.status_code == 409 and "更新されました" in stale.json()["error"]["message"]
-        assert client.get(f"/api/v1/segments/{'z' * 32}/extended-ass/events/E0002/preview?generation={gen}").status_code == 404
+        assert client.get(f"/api/v1/segments/{'z' * 32}/ass/events/E0002/preview?generation={gen}").status_code == 404
         assert client.get(f"{base}/E0002/preview?generation={gen}", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
 
         # 所有世代が一致しないファイルは解析せず、試聴もしない

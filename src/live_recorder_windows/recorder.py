@@ -863,14 +863,14 @@ class Recorder:
                 sa.func.group_concat(sa.distinct(segments.c.srt_state)).label("srt_states"),
                 sa.func.group_concat(sa.distinct(segments.c.speech_state)).label("speech_states"),
                 sa.func.group_concat(sa.distinct(segments.c.ass_state)).label("ass_states"),
-                # 字幕4種のマトリクス用：有効な区間ごとの状態（重複を残す。最も悪い状態と完了数を出す）
+                # 字幕3種のマトリクス用：有効な区間ごとの状態（重複を残す。最も悪い状態と完了数を出す）
                 # 未生成（NULL）は group_concat で落ちないよう "-" にし、web.subtitle_matrix が None に戻す
                 # （コメントSRTの "none" は「対象なし」で、未生成とは区別する）。
                 *(
                     sa.func.group_concat(sa.case((segments.c.state == "valid", sa.func.coalesce(column, "-")))).label(label)
                     for column, label in (
                         (segments.c.srt_state, "srt_list"), (segments.c.speech_state, "speech_list"),
-                        (segments.c.ass_state, "ass_list"), (segments.c.extended_ass_state, "ext_list"),
+                        (segments.c.ass_state, "ass_list"), (segments.c.ass_kind, "ass_kind_list"),
                     )
                 ),
             ).group_by(segments.c.session_id).subquery()
@@ -893,7 +893,7 @@ class Recorder:
                 seg_agg.c.duration_ms, seg_agg.c.size_bytes,
                 seg_agg.c.srt_state, seg_agg.c.speech_state, seg_agg.c.ass_state, seg_agg.c.segment_state,
                 seg_agg.c.srt_states, seg_agg.c.speech_states, seg_agg.c.ass_states,
-                seg_agg.c.srt_list, seg_agg.c.speech_list, seg_agg.c.ass_list, seg_agg.c.ext_list,
+                seg_agg.c.srt_list, seg_agg.c.speech_list, seg_agg.c.ass_list, seg_agg.c.ass_kind_list,
                 cmt_count.label("comments"), gap_count.label("gap_count"), uncertain_gaps.label("uncertain_gap_count"),
             )
             .select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id).outerjoin(seg_agg, seg_agg.c.session_id == sessions.c.id))
@@ -941,13 +941,12 @@ class Recorder:
         if need:
             # 要対応：字幕の失敗・保留・部分結果・再生成待ちか、録画の保留。処理中：字幕の待機・処理中。
             # 字幕一覧（`subtitles.list_segments` の need）と同じ条件を録画単位にまとめる。
-            state_cols = (segments.c.srt_state, segments.c.speech_state, segments.c.ass_state, segments.c.extended_ass_state)
+            state_cols = (segments.c.srt_state, segments.c.speech_state, segments.c.ass_state)
             if need == "attention":
                 hit = sa.or_(
                     *(col.in_(("failed", "blocked", "held", "partial", "needs_transcription")) for col in state_cols),
                     segments.c.speech_export_state == "failed",
                     segments.c.ass_needs_regen.is_(True),
-                    sa.and_(segments.c.extended_ass_path.is_not(None), segments.c.extended_ass_needs_regen.is_(True)),
                 )
             else:
                 hit = sa.or_(*(col.in_(("pending", "running")) for col in state_cols))
@@ -1049,7 +1048,7 @@ class Recorder:
             return bool(connection.scalar(
                 sa.select(sa.func.count()).select_from(segments).where(
                     segments.c.state == "valid",
-                    sa.or_(segments.c.speech_state == "running", segments.c.extended_ass_state == "running"),
+                    sa.or_(segments.c.speech_state == "running", segments.c.ass_state == "running"),
                 ).limit(1)
             ))
 
@@ -1060,7 +1059,7 @@ class Recorder:
             ).where(segments.c.state == "valid")).one()
             sub_paths = connection.execute(
                 sa.select(
-                    segments.c.srt_path, segments.c.speech_path, segments.c.ass_path, segments.c.extended_ass_path,
+                    segments.c.srt_path, segments.c.speech_path, segments.c.ass_path,
                 ).where(segments.c.state == "valid")
             ).all()
             finished = connection.scalar(sa.select(sa.func.count()).select_from(sessions).where(sessions.c.ended_at.is_not(None)))
@@ -1069,7 +1068,9 @@ class Recorder:
                 sa.select(segments.c.speech_state, sa.func.count()).where(segments.c.state == "valid").group_by(segments.c.speech_state)
             ).all())
             ext_counts = dict(connection.execute(
-                sa.select(segments.c.extended_ass_state, sa.func.count()).where(segments.c.state == "valid").group_by(segments.c.extended_ass_state)
+                sa.select(segments.c.ass_state, sa.func.count())
+                .where(segments.c.state == "valid", segments.c.ass_attempt_kind == "extended")
+                .group_by(segments.c.ass_state)
             ).all())
         for row in sub_paths:
             for path in row:

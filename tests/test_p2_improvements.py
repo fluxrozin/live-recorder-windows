@@ -38,7 +38,7 @@ def test_extended_timeline_queries_comment_ids_in_chunks(tmp_path, monkeypatch):
             id="seg1", session_id="s1", state="valid", segment_no=1, temporary_path="x.part", path="x.mp4",
             volume_id="1", file_id="1", started_at=now, wall_started_at=now, duration_ms=1000,
             srt_state="none", speech_state="none", ass_state="none", raw_retained=False,
-            extended_ass_path="x.ass", extended_ass_volume_id="1", extended_ass_file_id="2"))
+            ass_kind="extended", ass_path="x.ass", ass_volume_id="1", ass_file_id="2"))
         conn.execute(comments.insert(), [
             {"session_id": "s1", "event_id": f"e{i}", "received_at": now, "author": "u", "body": f"c{i}"}
             for i in range(1, total + 1)

@@ -313,12 +313,11 @@ def log_when_input(value: str, *, end: bool) -> str:
     return wall.strftime("%Y/%m/%d ") + ("23:59:59" if end else "00:00:00")
 
 
-# 字幕4種のマトリクス（UI再設計B）。区間が複数なら最も悪い状態（失敗＞保留・部分＞処理中）と「完了 n/m」にまとめる。
+# 字幕3種のマトリクス（UI再設計B＋ASS一本化）。区間が複数なら最も悪い状態（失敗＞保留・部分＞処理中）と「完了 n/m」にまとめる。
 SUBTITLE_KINDS = (
     ("srt_list", "コメントSRT", SRT_LABEL),
     ("speech_list", "文字起こし", SPEECH_LABEL),
-    ("ass_list", "統合ASS", ASS_LABEL),
-    ("ext_list", "拡張ASS", EXTENDED_ASS_LABEL),
+    ("ass_list", "ASS", ASS_LABEL),
 )
 _SUB_DONE = {"valid", "completed", "empty"}
 _SUB_NONE = {"none", None}
@@ -357,19 +356,28 @@ def subtitle_cell(states: list[str | None], labels: dict) -> dict:
 def subtitle_kind_cell(state: str | None, key: str) -> dict:
     """区間1つ・字幕1種の状態（録画詳細の「ファイル」表）。key は SUBTITLE_KINDS の列名。"""
     labels = next(labels for column, _, labels in SUBTITLE_KINDS if column == key)
-    if key == "ext_list" and state is None:
-        state = "none"
     return subtitle_cell([state], labels)
 
 
 def subtitle_matrix(row) -> list[dict]:
-    """録画1件の字幕4種（コメントSRT・音声SRT・統合ASS・拡張ASS）のセル。"""
+    """録画1件の字幕3種（コメントSRT・文字起こし・ASS）のセル。"""
     cells = []
+    raw_kinds = row.get("ass_kind_list") if isinstance(row, dict) else getattr(row, "ass_kind_list", None)
+    ass_kinds = [None if part in {"", "-"} else part for part in raw_kinds.split(",")] if raw_kinds else []
     for key, name, labels in SUBTITLE_KINDS:
         raw = row.get(key) if isinstance(row, dict) else getattr(row, key, None)
         # 未生成は recorder.history が "-" で返す（"" は旧形式・試験用）。
         states = [None if part in {"", "-"} else part for part in raw.split(",")] if raw else []
         cell = subtitle_cell(states, labels)
+        if key == "ass_list" and ass_kinds and cell["cls"] in ("ok", "part"):
+            ext_count = sum(kind == "extended" for kind in ass_kinds)
+            std_count = sum(kind == "standard" for kind in ass_kinds)
+            if ext_count == len(ass_kinds):
+                cell["text"] = f"{cell['text']}（拡張）"
+            elif ext_count > 0:
+                cell["text"] = f"{cell['text']}（拡張 {ext_count}/{len(ass_kinds)}）"
+            elif std_count > 0:
+                cell["text"] = f"{cell['text']}（標準）"
         cells.append({**cell, "name": name})
     return cells
 
@@ -527,23 +535,16 @@ class Web:
         app.add_api_route("/api/v1/segments/{segment_id}/comment-sync", self.api_save_comment_sync, methods=["POST"])
         app.add_api_route("/api/v1/segments/{segment_id}/speech-srt", self.api_export_speech_srt, methods=["POST"])
         app.add_api_route("/api/v1/segments/{segment_id}/speech", self.api_regen_speech, methods=["POST"], status_code=202)
-        app.add_api_route("/api/v1/segments/{segment_id}/ass", self.api_regen_ass, methods=["POST"], status_code=202)
+        app.add_api_route("/api/v1/segments/{segment_id}/ass", self.api_ass, methods=["POST"], status_code=202)
+        app.add_api_route("/api/v1/segments/{segment_id}/ass", self.api_delete_ass, methods=["DELETE"])
         app.add_api_route("/api/v1/segments/{segment_id}/speech/cancel", self.api_cancel_speech, methods=["POST"])
-        app.add_api_route(
-            "/api/v1/segments/{segment_id}/extended-ass/cancel", self.api_cancel_extended_ass, methods=["POST"],
-        )
-        app.add_api_route(
-            "/api/v1/segments/{segment_id}/extended-ass", self.api_generate_extended_ass, methods=["POST"], status_code=202,
-        )
-        app.add_api_route(
-            "/api/v1/segments/{segment_id}/extended-ass", self.api_delete_extended_ass, methods=["DELETE"],
-        )
+        app.add_api_route("/api/v1/segments/{segment_id}/ass/cancel", self.api_cancel_ass, methods=["POST"])
         app.add_api_route(
             "/api/v1/segments/{segment_id}/speech-cues/{cue_id}/preview", self.api_speech_preview,
             methods=["GET"], response_class=Response,
         )
         app.add_api_route(
-            "/api/v1/segments/{segment_id}/extended-ass/events/{event_id}/preview", self.api_extended_event_preview,
+            "/api/v1/segments/{segment_id}/ass/events/{event_id}/preview", self.api_ass_event_preview,
             methods=["GET"], response_class=Response,
         )
         app.add_api_route("/api/v1/speech/retry-failed", self.api_retry_failed_speech, methods=["POST"], status_code=202)
@@ -828,7 +829,9 @@ class Web:
                 sa.select(segments.c.speech_state, sa.func.count()).where(segments.c.state == "valid").group_by(segments.c.speech_state)
             ).all())
             ext_counts = dict(connection.execute(
-                sa.select(segments.c.extended_ass_state, sa.func.count()).where(segments.c.state == "valid").group_by(segments.c.extended_ass_state)
+                sa.select(segments.c.ass_state, sa.func.count())
+                .where(segments.c.state == "valid", segments.c.ass_attempt_kind == "extended")
+                .group_by(segments.c.ass_state)
             ).all())
             suppressed = suppressed_reasons(connection)
         live = {(r.platform, r.normalized_id) for r in registered if r.monitor_state == "LIVE"}
@@ -1085,7 +1088,7 @@ class Web:
         with self.service.engine.connect() as connection:
             assets = connection.execute(sa.select(
                 broadcasts.c.platform, broadcasts.c.account, segments.c.path, segments.c.size_bytes,
-                segments.c.srt_path, segments.c.speech_path, segments.c.ass_path, segments.c.extended_ass_path,
+                segments.c.srt_path, segments.c.speech_path, segments.c.ass_path,
             ).select_from(segments.join(sessions).join(broadcasts)).where(segments.c.state == "valid")).all()
         totals: dict[tuple[str, str], int] = {}
         seen = set()
@@ -1097,7 +1100,6 @@ class Web:
                 (row.srt_path, None),
                 (row.speech_path, None),
                 (row.ass_path, None),
-                (row.extended_ass_path, None),
             ):
                 if not raw_path:
                     continue
@@ -1643,7 +1645,7 @@ class Web:
         state = params.get("state") or ""
         srt_state = params.get("srt") or ""
         ass_state = params.get("ass") or ""
-        extended_ass_state = params.get("extended_ass") or ""
+        ass_kind = params.get("ass_kind") or ""
         account = params.get("account") or ""
         session_id = params.get("session_id") or ""
         need = params.get("need") or ""
@@ -1651,7 +1653,7 @@ class Web:
             raise Rejected(422, "絞り込み条件が不正です")
         if need not in ("", "attention", "active"):
             raise Rejected(422, "絞り込み条件が不正です")
-        if srt_state not in ("", *SRT_STATES) or ass_state not in ("", *ASS_STATES) or extended_ass_state not in ("", *EXTENDED_ASS_STATES):
+        if srt_state not in ("", *SRT_STATES) or ass_state not in ("", *ASS_STATES) or ass_kind not in ("", "standard", "extended"):
             raise Rejected(422, "絞り込み条件が不正です")
         if session_id and not SESSION_ID.fullmatch(session_id):
             raise Rejected(422, "セッションIDが不正です")
@@ -1666,16 +1668,16 @@ class Web:
                 page=page, size=size, platform=query_platform or None, state=state or None,
                 session_id=session_id or None, account=account_id or None,
                 srt_state=srt_state or None, ass_state=ass_state or None,
-                extended_ass_state=extended_ass_state or None, need=need or None,
+                ass_kind=ass_kind or None, need=need or None,
             )
         collecting, collect_total = self.service.subtitles.list_bare_sessions(collecting=True, page=collect_page, size=size)
         bare, bare_total = self.service.subtitles.list_bare_sessions(collecting=False, page=bare_page, size=size)
         return {
             "rows": rows, "total": total, "summary": summary, "page": page, "size": size,
             "pages": max(1, math.ceil(total / size)), "platform": platform, "state": state,
-            "srt_state": srt_state, "ass_state": ass_state, "extended_ass_state": extended_ass_state,
+            "srt_state": srt_state, "ass_state": ass_state, "ass_kind": ass_kind,
             "account": account, "session_id": session_id, "need": need,
-            "detail_filtered": bool(state or srt_state or ass_state or extended_ass_state or session_id),
+            "detail_filtered": bool(state or srt_state or ass_state or ass_kind or session_id),
             "broadcasters": self.broadcaster_choices(account),
             "collecting": collecting, "collect_total": collect_total, "collect_page": collect_page,
             "collect_pages": max(1, math.ceil(collect_total / size)),
@@ -2449,7 +2451,7 @@ class Web:
         except RuntimeError as exc:
             raise Rejected(409, str(exc)) from None
 
-    async def api_cancel_extended_ass(self, segment_id: str):
+    async def api_cancel_ass(self, segment_id: str):
         if not SEGMENT_ID.fullmatch(segment_id):
             raise Rejected(404, "対象の録画区間が見つかりません")
         try:
@@ -2459,22 +2461,27 @@ class Web:
         except RuntimeError as exc:
             raise Rejected(409, str(exc)) from None
 
-    async def api_regen_ass(self, segment_id: str, request: Request):
-        if not SEGMENT_ID.fullmatch(segment_id):
-            raise Rejected(404, "対象の区間が見つかりません")
-        try:
-            return await asyncio.to_thread(self.service.subtitles.request_ass_regen, segment_id)
-        except ValueError as exc:
-            raise Rejected(404, str(exc)) from None
-        except RuntimeError as exc:
-            raise Rejected(409, str(exc)) from None
-
-    async def api_generate_extended_ass(self, segment_id: str, request: Request):
-        """拡張ASS生成要求（拡張ASS HTTP契約 MUST）。"""
+    async def api_ass(self, segment_id: str, request: Request):
+        """単一ASS生成要求。空または mode=standard で標準ASS、speech_generation/cue_ids 指定で拡張ASSを生成する。"""
         if not SEGMENT_ID.fullmatch(segment_id):
             raise Rejected(404, "対象の録画区間が見つかりません")
-        body = await self.read_json(request)
-        allowed = {"speech_generation", "cue_ids", "allow_partial_overwrite", "all_segments"}
+        raw = await request.body()
+        if not raw or not raw.strip():
+            body: dict = {}
+        else:
+            body = await self.read_json(request)
+        mode = body.get("mode")
+        if mode is not None and mode not in ("standard", "extended"):
+            raise Rejected(422, "mode は standard または extended を指定してください")
+        is_extended = mode == "extended" or bool(set(body) - {"mode"})
+        if not is_extended:
+            try:
+                return await asyncio.to_thread(self.service.subtitles.request_ass_regen, segment_id)
+            except ValueError as exc:
+                raise Rejected(404, str(exc)) from None
+            except RuntimeError as exc:
+                raise Rejected(409, str(exc)) from None
+        allowed = {"mode", "speech_generation", "cue_ids", "allow_partial_overwrite", "all_segments"}
         if not set(body).issubset(allowed) or "speech_generation" not in body or "cue_ids" not in body:
             raise Rejected(422, "speech_generation と cue_ids を指定してください")
         generation = body["speech_generation"]
@@ -2510,8 +2517,8 @@ class Web:
         except RuntimeError as exc:
             raise Rejected(409, str(exc)) from None
 
-    async def api_delete_extended_ass(self, segment_id: str):
-        """公開済み拡張ASSの削除。標準ASSを動画同名の `.ass` へ戻す。"""
+    async def api_delete_ass(self, segment_id: str):
+        """公開済み拡張ASSを削除し、標準ASS（フォールバック）を再生成して `.ass` へ戻す。"""
         if not SEGMENT_ID.fullmatch(segment_id):
             raise Rejected(404, "対象の録画区間が見つかりません")
         try:
@@ -2534,7 +2541,7 @@ class Web:
             request, self.service.subtitles.speech_preview, segment_id, int(cue_id), generation,
         )
 
-    async def api_extended_event_preview(self, segment_id: str, event_id: str, request: Request):
+    async def api_ass_event_preview(self, segment_id: str, event_id: str, request: Request):
         """拡張ASSの発話イベント試聴。公開済みファイルの世代を照合し、実在するイベント範囲だけを返す。"""
         if not SEGMENT_ID.fullmatch(segment_id):
             raise Rejected(404, "対象の録画区間が見つかりません")

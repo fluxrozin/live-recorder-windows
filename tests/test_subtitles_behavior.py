@@ -149,9 +149,10 @@ def test_extended_generation_token_requires_complete_ownership():
     gen = subtitles.extended_ass_generation if hasattr(subtitles, "extended_ass_generation") else None
     if gen is None:
         pytest.skip("世代関数名が異なる")
-    assert gen({"extended_ass_path": "p", "extended_ass_volume_id": "1", "extended_ass_file_id": "2"}) == "1-2"
-    assert gen({"extended_ass_path": "p", "extended_ass_volume_id": None, "extended_ass_file_id": "2"}) is None
-    assert gen(SimpleNamespace(extended_ass_path="", extended_ass_volume_id="1", extended_ass_file_id="2")) is None
+    assert gen({"ass_kind": "extended", "ass_path": "p", "ass_volume_id": "1", "ass_file_id": "2"}) == "1-2"
+    assert gen({"ass_kind": "standard", "ass_path": "p", "ass_volume_id": "1", "ass_file_id": "2"}) is None
+    assert gen({"ass_kind": "extended", "ass_path": "p", "ass_volume_id": None, "ass_file_id": "2"}) is None
+    assert gen(SimpleNamespace(ass_kind="extended", ass_path="", ass_volume_id="1", ass_file_id="2")) is None
 
 
 # ---------------------------------------------------------------- パイプライン

@@ -95,8 +95,8 @@ def _stress_extras(engine, rec: Path) -> None:
             duration_ms=45 * 60_000, started_at=_iso(start), wall_started_at=_iso(start), wall_ended_at=_iso(end),
             last_write_at=_iso(end), size_bytes=1_200_000_000, raw_retained=False,
             srt_state="valid", speech_state="completed", ass_state="completed",
+            ass_kind="extended", ass_attempt_kind="extended", ass_duration_ms=172_000,
             speech_cue_count=812, speech_model="large-v3", speech_device="cuda", speech_duration_ms=151_000,
-            extended_ass_state="completed", extended_ass_duration_ms=172_000,
             timeline_shifts_json='[{"media_ms": 1200000, "wall_gap_ms": 300000, "kind": "pts_compressed"}]',
         ))
         conn.execute(collection_gaps.insert().values(
@@ -136,7 +136,8 @@ def _stress_extras(engine, rec: Path) -> None:
                 size_bytes=400_000_000, raw_retained=False, srt_state="valid", speech_state=speech,
                 speech_error=error, speech_updated_at=_iso(BASE - timedelta(minutes=3)) if speech == "running" else None,
                 ass_state="completed" if speech == "completed" else ("blocked" if speech == "failed" else "pending"),
-                extended_ass_state=ext,
+                ass_kind="extended" if ext == "completed" else None,
+                ass_attempt_kind="extended" if ext == "completed" else "standard",
             ))
     moment = BASE.astimezone(UTC)
     health.record(engine, "tiktok", "monitor", True, now=moment)
@@ -153,7 +154,7 @@ def _error_extras(engine, rec: Path) -> None:
     with engine.begin() as conn:
         conn.execute(segments.update().values(
             speech_state="failed", speech_error="CUDAのメモリが不足しました（架空）",
-            extended_ass_state="failed", extended_ass_error="参照サンプルを確認できません（架空）",
+            ass_state="failed", ass_attempt_kind="extended", ass_error="参照サンプルを確認できません（架空）",
         ).where(segments.c.state == "valid"))
     moment = BASE.astimezone(UTC)
     for kind in ("monitor", "recording", "comment"):

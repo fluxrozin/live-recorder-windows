@@ -6,8 +6,8 @@ from alembic.config import Config
 
 from .files import checked_local_path
 
-SCHEMA_REVISION = "0010"
-KNOWN_PRIOR_REVISIONS = {"0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009"}
+SCHEMA_REVISION = "0011"
+KNOWN_PRIOR_REVISIONS = {"0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0010"}
 
 metadata = sa.MetaData()
 
@@ -141,6 +141,7 @@ segments = sa.Table(
     sa.Column("speech_last_good_path", sa.String),
     sa.Column("speech_last_good_at", sa.String),
     sa.Column("ass_state", sa.String),
+    sa.Column("ass_kind", sa.String),
     sa.Column("ass_path", sa.String, unique=True),
     sa.Column("ass_volume_id", sa.String),
     sa.Column("ass_file_id", sa.String),
@@ -151,20 +152,12 @@ segments = sa.Table(
     sa.Column("ass_last_good_path", sa.String),
     sa.Column("ass_last_good_at", sa.String),
     sa.Column("ass_needs_regen", sa.Boolean, nullable=False, server_default=sa.false()),
-    sa.Column("extended_ass_path", sa.String, unique=True),
-    sa.Column("extended_ass_volume_id", sa.String),
-    sa.Column("extended_ass_file_id", sa.String),
-    sa.Column("extended_ass_published_kind", sa.String),
-    sa.Column("extended_ass_published_at", sa.String),
-    sa.Column("extended_ass_published_snapshot_json", sa.Text),
-    sa.Column("extended_ass_needs_regen", sa.Boolean, nullable=False, server_default=sa.false()),
-    sa.Column("extended_ass_state", sa.String, nullable=False, server_default="none"),
-    sa.Column("extended_ass_attempt_id", sa.String),
-    sa.Column("extended_ass_error", sa.String),
-    sa.Column("extended_ass_duration_ms", sa.Integer),
-    sa.Column("extended_ass_attempt_snapshot_json", sa.Text),
-    sa.Column("extended_ass_allow_partial_overwrite", sa.Boolean, nullable=False, server_default=sa.false()),
-    sa.Column("extended_ass_updated_at", sa.String),
+    sa.Column("ass_published_snapshot_json", sa.Text),
+    sa.Column("ass_attempt_kind", sa.String),
+    sa.Column("ass_attempt_id", sa.String),
+    sa.Column("ass_duration_ms", sa.Integer),
+    sa.Column("ass_attempt_snapshot_json", sa.Text),
+    sa.Column("ass_allow_partial_overwrite", sa.Boolean, nullable=False, server_default=sa.false()),
 )
 
 comments = sa.Table(

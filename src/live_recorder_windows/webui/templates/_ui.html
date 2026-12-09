@@ -35,8 +35,8 @@
 </span>
 {% endmacro %}
 
-{# 字幕4種のマトリクス。列見出しは sub_matrix_head。セルの意味はツールチップと画面外の語で伝える。 #}
-{% macro sub_matrix_head() %}<span class="subm-head" title="コメントSRT・文字起こし・統合ASS・拡張ASS"><span aria-hidden="true">コメ</span><span aria-hidden="true">音声</span><span aria-hidden="true">統合</span><span aria-hidden="true">拡張</span><span class="sr-only">字幕（コメントSRT・文字起こし・統合ASS・拡張ASS）</span></span>{% endmacro %}
+{# 字幕3種のマトリクス。列見出しは sub_matrix_head。セルの意味はツールチップと画面外の語で伝える。 #}
+{% macro sub_matrix_head() %}<span class="subm-head" title="コメントSRT・文字起こし・ASS"><span aria-hidden="true">コメ</span><span aria-hidden="true">音声</span><span aria-hidden="true">ASS</span><span class="sr-only">字幕（コメントSRT・文字起こし・ASS）</span></span>{% endmacro %}
 {% macro sub_matrix_cells(row) %}<span class="subm">{% for cell in sub_matrix(row) %}<i class="g {{ cell.cls }}" title="{{ cell.name }}：{{ cell.text }}"><span class="sr-only">{{ cell.name }}：{{ cell.text }}</span></i>{% endfor %}</span>{% endmacro %}
 
 {# 一覧行の切替。最後の要素は JS が ON/OFF に書き換える状態文言（画面外）。見えるラベルは項目名。 #}

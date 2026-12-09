@@ -51,7 +51,7 @@ def _add_segment(engine, recording: Path, seg_id: str, segment_no: int, *, with_
 def _snapshot(engine, seg_id: str) -> tuple[str, dict]:
     with engine.connect() as conn:
         row = conn.execute(sa.select(segments).where(segments.c.id == seg_id)).first()
-    return row.extended_ass_state, json.loads(row.extended_ass_attempt_snapshot_json or "{}")
+    return row.ass_state, json.loads(row.ass_attempt_snapshot_json or "{}")
 
 
 def test_external_sample_key_base_matches_worker():
@@ -73,7 +73,7 @@ def test_all_segments_queues_peers_with_source_samples_and_skips_ineligible(tmp_
         state1, snap1 = _snapshot(engine, SEG1)
         state2, snap2 = _snapshot(engine, SEG2)
         state3, _ = _snapshot(engine, SEG3)
-        assert (state1, state2) == ("pending", "pending") and state3 in (None, "none")
+        assert (state1, state2) == ("pending", "pending") and state3 != "pending"
         assert snap1["cue_ids"] == [1, 2] and "external_samples" not in snap1
         assert snap2["cue_ids"] == []
         ext = snap2["external_samples"]
@@ -104,7 +104,7 @@ def test_all_segments_queues_peers_with_source_samples_and_skips_ineligible(tmp_
 
         service.subtitles.extended_ass_worker_fn = worker
         res2 = service.subtitles._run_extended_ass_for_segment(SEG2)
-        assert res2["extended_ass_state"] == "completed", res2
+        assert res2["ass_state"] == "completed", res2
         req = seen[0]
         assert req["sample_ids"] == []
         assert [(e["video"], e["start_ms"], e["end_ms"]) for e in req["external_samples"]] == [
@@ -130,7 +130,7 @@ def test_peer_fails_when_source_video_is_gone(tmp_path):
         called: list[int] = []
         service.subtitles.extended_ass_worker_fn = lambda *_a: called.append(1) or ("failed", None, "x")
         res = service.subtitles._run_extended_ass_for_segment(SEG2)
-        assert res["extended_ass_state"] == "failed" and res["error"] == "サンプル元の区間1の録画を利用できません"
+        assert res["ass_state"] == "failed" and res["error"] == "サンプル元の区間1の録画を利用できません"
         assert called == []
     finally:
         engine.dispose()

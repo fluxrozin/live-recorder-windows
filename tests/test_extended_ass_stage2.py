@@ -180,14 +180,14 @@ def test_0006_upgrade_to_0007_preserves_segments(tmp_path):
             row = conn.execute(
                 sa.select(
                     segments.c.id,
-                    segments.c.extended_ass_state,
-                    segments.c.extended_ass_needs_regen,
-                    segments.c.extended_ass_allow_partial_overwrite,
+                    segments.c.ass_kind,
+                    segments.c.ass_needs_regen,
+                    segments.c.ass_allow_partial_overwrite,
                 ).where(segments.c.id == "seg1")
             ).one()
-            assert row == ("seg1", "none", False, False)
-            indexes = {idx["name"] for idx in sa.inspect(conn).get_indexes("segments")}
-            assert "ix_segments_extended_ass_path" in indexes
+            assert row == ("seg1", None, False, False)
+            cols = {c["name"] for c in sa.inspect(conn).get_columns("segments")}
+            assert "ass_kind" in cols and "extended_ass_path" not in cols
     finally:
         upgraded.dispose()
 
@@ -226,7 +226,7 @@ def test_extended_ass_http_contract_validation_and_conflicts(tmp_path, monkeypat
         video, gen, bid = _seed_segment(engine, recording, srt_text=SAMPLE_SRT)
         client = TestClient(service.app, base_url="http://127.0.0.1:18242")
         headers = {"X-CSRF-Token": service.csrf}
-        url = f"/api/v1/segments/{'b' * 32}/extended-ass"
+        url = f"/api/v1/segments/{'b' * 32}/ass"
 
         # 防御 403
         assert client.post(url, json={"speech_generation": gen, "cue_ids": [1]}).status_code == 403
@@ -234,8 +234,8 @@ def test_extended_ass_http_contract_validation_and_conflicts(tmp_path, monkeypat
         assert client.post(url, json={"speech_generation": gen, "cue_ids": [1]}, headers={**headers, "Sec-Fetch-Site": "cross-site"}).status_code == 403
 
         # 404
-        assert client.post(f"/api/v1/segments/{'z' * 32}/extended-ass", json={"speech_generation": gen, "cue_ids": [1]}, headers=headers).status_code == 404
-        assert client.post("/api/v1/segments/bad!id/extended-ass", json={"speech_generation": gen, "cue_ids": [1]}, headers=headers).status_code == 405
+        assert client.post(f"/api/v1/segments/{'z' * 32}/ass", json={"speech_generation": gen, "cue_ids": [1]}, headers=headers).status_code == 404
+        assert client.post("/api/v1/segments/bad!id/ass", json={"speech_generation": gen, "cue_ids": [1]}, headers=headers).status_code == 405
 
         # 422 バリデーション網羅
         bad_payloads = [
@@ -285,33 +285,33 @@ def test_extended_ass_http_contract_validation_and_conflicts(tmp_path, monkeypat
 
         # 同一セッション内の兄弟区間も 409 で拒否される
         _, gen2, _ = _seed_segment(engine, recording, session_id="a" * 32, segment_id="c" * 32, segment_no=2, srt_text=SAMPLE_SRT, broadcast_id=bid)
-        assert client.post(f"/api/v1/segments/{'c' * 32}/extended-ass", json={"speech_generation": gen2, "cue_ids": [1]}, headers=headers).status_code == 409
+        assert client.post(f"/api/v1/segments/{'c' * 32}/ass", json={"speech_generation": gen2, "cue_ids": [1]}, headers=headers).status_code == 409
 
         # 段階3接続済み：必須モデル未取得時は完了を偽らず blocked へ遷移
         res = service.subtitles._run_extended_ass_for_segment("b" * 32)
-        assert res["extended_ass_state"] == "blocked"
+        assert res["ass_state"] == "blocked"
         with engine.connect() as conn:
             row = conn.execute(segments.select().where(segments.c.id == "b" * 32)).first()
-            assert row.extended_ass_state == "blocked"
-            assert "未取得" in (row.extended_ass_error or "")
-            snap = json.loads(row.extended_ass_attempt_snapshot_json)
+            assert row.ass_state == "blocked" and row.ass_attempt_kind == "extended"
+            assert "未取得" in (row.ass_error or "")
+            snap = json.loads(row.ass_attempt_snapshot_json)
             assert snap["cue_ids"] == [1, 3, 5]
             assert snap["speech_generation"] == gen
 
         # 公開済みパスが JSON API に漏れないこと
         with engine.begin() as conn:
-            conn.execute(segments.update().where(segments.c.id == "b" * 32).values(extended_ass_path=str(video.with_name("b_extended.ass"))))
+            conn.execute(segments.update().where(segments.c.id == "b" * 32).values(ass_kind="extended", ass_path=str(video.with_name("b.ass"))))
         speech_items = client.get("/api/v1/speech").json()["items"]
-        assert all("extended_ass_path" not in item for item in speech_items)
+        assert all("ass_path" not in item for item in speech_items)
         sess_json = client.get(f"/api/v1/sessions/{'a' * 32}").json()
-        assert all("extended_ass_path" not in part for part in sess_json["segments"])
+        assert all("ass_path" not in part for part in sess_json["segments"])
 
         # 未収束・0cue・録画所有不一致はいずれも 409
         _, gen_open, _ = _seed_segment(engine, recording, session_id="d" * 32, segment_id="e" * 32, srt_text=SAMPLE_SRT, ended=False)
-        assert client.post(f"/api/v1/segments/{'e' * 32}/extended-ass", json={"speech_generation": gen_open, "cue_ids": [1]}, headers=headers).status_code == 409
+        assert client.post(f"/api/v1/segments/{'e' * 32}/ass", json={"speech_generation": gen_open, "cue_ids": [1]}, headers=headers).status_code == 409
 
         _, gen_empty, _ = _seed_segment(engine, recording, session_id="f" * 32, segment_id="1" * 32, srt_text="")
-        assert client.post(f"/api/v1/segments/{'1' * 32}/extended-ass", json={"speech_generation": gen_empty, "cue_ids": [1]}, headers=headers).status_code == 409
+        assert client.post(f"/api/v1/segments/{'1' * 32}/ass", json={"speech_generation": gen_empty, "cue_ids": [1]}, headers=headers).status_code == 409
 
         with engine.begin() as conn:
             conn.execute(segments.update().where(segments.c.id == "b" * 32).values(file_id="999999"))
@@ -341,7 +341,7 @@ def test_extended_ass_conflict_matrix_priority_and_recovery(tmp_path, monkeypatc
 
         # 拡張ASSを pending にする（前回正常版がある失敗音声SRTからの受付も仕様上許可）
         accepted = client.post(
-            f"/api/v1/segments/{'b' * 32}/extended-ass",
+            f"/api/v1/segments/{'b' * 32}/ass",
             json={"speech_generation": gen, "cue_ids": [1, 3]},
             headers=headers,
         )
@@ -357,8 +357,8 @@ def test_extended_ass_conflict_matrix_priority_and_recovery(tmp_path, monkeypatc
         retry = client.post("/api/v1/speech/retry-failed", headers=headers)
         assert retry.status_code == 202
         assert retry.json()["queued"] == 1
-        # 4) ass（独立のため許可）
-        assert client.post(f"/api/v1/segments/{'b' * 32}/ass", headers=headers).status_code == 202
+        # 4) ass（単一ASSが待機中のため 409）
+        assert client.post(f"/api/v1/segments/{'b' * 32}/ass", headers=headers).status_code == 409
         # 5) DELETE /api/v1/sessions/{id}（409）
         assert client.delete(f"/api/v1/sessions/{'a' * 32}", headers=headers).status_code == 409
         # 6) StorageMigrator._plan（Skip）
@@ -366,17 +366,17 @@ def test_extended_ass_conflict_matrix_priority_and_recovery(tmp_path, monkeypatc
             _plan(engine, service.target.control, recording, 0, "a" * 32, set())
 
         # 起動時回収（pending / running -> failed、前回正常版は保護）
-        pub_path = str(video.with_name("b_extended.ass"))
+        pub_path = str(video.with_name("b.ass"))
         with engine.begin() as conn:
-            conn.execute(segments.update().where(segments.c.id == "b" * 32).values(extended_ass_path=pub_path))
+            conn.execute(segments.update().where(segments.c.id == "b" * 32).values(ass_kind="extended", ass_path=pub_path))
         recovered = service.subtitles._recover_interrupted_extended_ass("中断テスト")
         assert recovered == 1
         with engine.connect() as conn:
             row = conn.execute(segments.select().where(segments.c.id == "b" * 32)).first()
-            assert row.extended_ass_state == "failed"
-            assert row.extended_ass_path == pub_path
+            assert row.ass_state == "failed"
+            assert row.ass_path == pub_path
 
-        # 入力更新連動：コメントSRT更新成功で extended_ass_needs_regen = True
+        # 入力更新連動：コメント同期更新成功で ass_needs_regen = True（拡張ASSは標準で上書きしない）
         with engine.begin() as conn:
             conn.execute(
                 comments.insert().values(
@@ -392,7 +392,7 @@ def test_extended_ass_conflict_matrix_priority_and_recovery(tmp_path, monkeypatc
             cmt_res = client.post(f"/api/v1/segments/{'b' * 32}/comment-sync", json={"sync_offset_ms": 5}, headers=headers)
         assert cmt_res.status_code == 200
         with engine.connect() as conn:
-            assert conn.scalar(sa.select(segments.c.extended_ass_needs_regen).where(segments.c.id == "b" * 32)) is True
+            assert conn.scalar(sa.select(segments.c.ass_needs_regen).where(segments.c.id == "b" * 32)) is True
 
         # 優先キュー＆processing_active（extended_ass が speech より先に動き、running中は health.processing_active=True）
         order: list[str] = []
@@ -449,17 +449,19 @@ def test_viewer_html_shows_published_vs_attempt_and_partial_overwrite_ui(tmp_pat
             recording,
             srt_text=SAMPLE_SRT,
             extra_seg={
-                "extended_ass_path": str(recording / "b_extended.ass"),
-                "extended_ass_published_kind": "completed",
-                "extended_ass_published_at": datetime(2026, 12, 4, 0, 5, tzinfo=UTC).isoformat(),
-                "extended_ass_published_snapshot_json": json.dumps({"cue_ids": [1, 3], "speech_generation": "1-1"}),
-                "extended_ass_needs_regen": True,
-                "extended_ass_state": "partial",
-                "extended_ass_attempt_id": "1" * 32,
-                "extended_ass_error": "参照サンプル cue#2 に混線疑い",
-                "extended_ass_attempt_snapshot_json": json.dumps({"cue_ids": [2, 4], "speech_generation": "1-1"}),
-                "extended_ass_allow_partial_overwrite": False,
-                "extended_ass_updated_at": datetime(2026, 12, 4, 0, 10, tzinfo=UTC).isoformat(),
+                "ass_kind": "extended",
+                "ass_attempt_kind": "extended",
+                "ass_path": str(recording / "b.ass"),
+                "ass_partial": False,
+                "ass_last_good_at": datetime(2026, 12, 4, 0, 5, tzinfo=UTC).isoformat(),
+                "ass_published_snapshot_json": json.dumps({"cue_ids": [1, 3], "speech_generation": "1-1"}),
+                "ass_needs_regen": True,
+                "ass_state": "partial",
+                "ass_attempt_id": "1" * 32,
+                "ass_error": "参照サンプル cue#2 に混線疑い",
+                "ass_attempt_snapshot_json": json.dumps({"cue_ids": [2, 4], "speech_generation": "1-1"}),
+                "ass_allow_partial_overwrite": False,
+                "ass_updated_at": datetime(2026, 12, 4, 0, 10, tzinfo=UTC).isoformat(),
             },
         )
         assert video.is_file()
@@ -506,7 +508,7 @@ def _restore_html(tmp_path, port, snapshot, state="completed"):
     snapshot = {key: (gen if value == "CURRENT" else value) for key, value in snapshot.items()}
     with engine.begin() as conn:
         conn.execute(segments.update().where(segments.c.id == "b" * 32).values(
-            extended_ass_state=state, extended_ass_attempt_snapshot_json=json.dumps(snapshot),
+            ass_state=state, ass_attempt_kind="extended", ass_attempt_snapshot_json=json.dumps(snapshot),
         ))
     client = TestClient(service.app, base_url=f"http://127.0.0.1:{port}")
     return engine, client.get(f"/recordings/{'a' * 32}/timeline?seg={'b' * 32}").text

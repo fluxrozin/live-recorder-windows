@@ -1,5 +1,5 @@
 {% import "_ui.html" as ui %}
-{# 録画一覧：ホームの「最近の録画」と同じ列。時刻は年月日＋時:分、字幕は4種のマトリクス（区間が複数なら最も悪い状態と完了数）。 #}
+{# 録画一覧：ホームの「最近の録画」と同じ列。時刻は年月日＋時:分、字幕は3種のマトリクス（区間が複数なら最も悪い状態と完了数）。 #}
 {% set params = {"q": q|default(""), "platform": platform, "mode": mode, "account": account|default(""), "state": state|default(""), "need": need|default(""), "date_from": date_from|default(""), "date_to": date_to|default(""), "page_size": size} %}
 <span hidden data-list-counts data-head="{{ need_counts['']|num }}件" data-counts="{{ need_counts|tojson|forceescape }}"{% if running is defined %} data-running="{{ running|length }}"{% endif %}></span>
 <section class="card" aria-labelledby="rec-title">

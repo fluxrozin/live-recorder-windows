@@ -45,16 +45,12 @@ def _setup(tmp_path: Path, *, title: str = "夜の雑談", extended: bool = True
         for no in (1, 2) if second_segment else (1,):
             stem = f"{OLD}_seg{no:03d}"
             files = {"path": folder / f"{stem}.mp4", "srt_path": folder / f"{stem}_comment.srt",
-                     "speech_path": folder / f"{stem}_speech.srt"}
-            if extended and no == 1:
-                files["ass_path"] = folder / f"{stem}_normal.ass"
-                files["extended_ass_path"] = folder / f"{stem}.ass"
-            else:
-                files["ass_path"] = folder / f"{stem}.ass"
+                     "speech_path": folder / f"{stem}_speech.srt", "ass_path": folder / f"{stem}.ass"}
             values = {"id": f"seg{no}", "session_id": SID, "state": "valid", "segment_no": no,
                       "temporary_path": str(folder / f".{stem}.part"),
                       "srt_state": "valid", "speech_state": "completed", "ass_state": "completed",
-                      "extended_ass_state": "completed" if extended and no == 1 else "none"}
+                      "ass_kind": "extended" if extended and no == 1 else "standard",
+                      "ass_attempt_kind": "extended" if extended and no == 1 else "standard"}
             for column, path in files.items():
                 path.write_bytes(column.encode())
                 ids = _ids(path)
@@ -72,13 +68,13 @@ def test_retitle_renames_all_managed_files_and_db_once(tmp_path):
     engine, folder, control = _setup(tmp_path)
     try:
         plan = plan_retitle(engine, SID, active_ids=set())
-        assert plan["new_stem"] == "caster_20261205_100000_tiktok_夜の雑談" and len(plan["files"]) == 9
+        assert plan["new_stem"] == "caster_20261205_100000_tiktok_夜の雑談" and len(plan["files"]) == 8
         result = retitle_session(engine, control, SID, active_ids=set())
-        assert result["renamed_files"] == 9
+        assert result["renamed_files"] == 8
         names = sorted(p.name for p in folder.iterdir())
         assert all("無題" not in name for name in names)
         new = "caster_20261205_100000_tiktok_夜の雑談"
-        assert f"{new}_seg001.ass" in names and f"{new}_seg001_normal.ass" in names  # 拡張ASSの配置は保つ
+        assert f"{new}_seg001.ass" in names and f"{new}_seg002.ass" in names
         with engine.connect() as connection:
             stem = connection.scalar(sa.select(sessions.c.naming_stem).where(sessions.c.id == SID))
             rows = connection.execute(sa.select(segments).order_by(segments.c.segment_no)).mappings().all()

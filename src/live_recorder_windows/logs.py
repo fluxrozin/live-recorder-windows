@@ -504,14 +504,16 @@ def _read_ledger_rows(path: Path) -> list[dict]:
                 moment, unix, day, 200, int(row["id"] or 0),
             ))
         seg_cols = {info[1] for info in connection.execute("PRAGMA table_info(segments)")}
-        has_ext = "extended_ass_error" in seg_cols
+        has_ass = "ass_error" in seg_cols
+        has_ass_attempt_kind = "ass_attempt_kind" in seg_cols
         select_cols = (
             "id, session_id, speech_state, speech_error, speech_updated_at, srt_error, srt_updated_at"
-            + (", extended_ass_state, extended_ass_error, extended_ass_updated_at" if has_ext else "")
+            + (", ass_state, ass_error, ass_updated_at" if has_ass else "")
+            + (", ass_attempt_kind" if has_ass_attempt_kind else "")
         )
         where_clause = (
             "(speech_error IS NOT NULL AND speech_error != '') OR (srt_error IS NOT NULL AND srt_error != '')"
-            + (" OR (extended_ass_error IS NOT NULL AND extended_ass_error != '')" if has_ext else "")
+            + (" OR (ass_error IS NOT NULL AND ass_error != '')" if has_ass else "")
         )
         for row in connection.execute(f"SELECT {select_cols} FROM segments WHERE {where_clause}"):
             if row["speech_error"]:
@@ -527,17 +529,18 @@ def _read_ledger_rows(path: Path) -> list[dict]:
                         raw, level, "speech", message, "音声認識", f"speech-{row['id']}",
                         moment, unix, day, 201, int(row["id"] or 0) if str(row["id"]).isdigit() else 0,
                     ))
-            if has_ext and row["extended_ass_error"]:
-                parsed = _ledger_time(row["extended_ass_updated_at"])
+            if has_ass and row["ass_error"]:
+                parsed = _ledger_time(row["ass_updated_at"])
                 if parsed is not None:
                     moment, unix, day, raw = parsed
-                    state = row["extended_ass_state"] or "failed"
+                    state = row["ass_state"] or "failed"
                     level = "ERROR" if state == "failed" else "WARNING"
+                    kind_label = "拡張ASS" if (has_ass_attempt_kind and row["ass_attempt_kind"] == "extended") else "ASS"
                     message = redact(
-                        f"拡張ASS（{state}）: {row['extended_ass_error']} session={row['session_id']} segment={row['id']}",
+                        f"{kind_label}（{state}）: {row['ass_error']} session={row['session_id']} segment={row['id']}",
                     )
                     rows.append(_ledger_entry(
-                        raw, level, "speech", message, "音声認識", f"extass-{row['id']}",
+                        raw, level, "speech", message, "音声認識", f"ass-{row['id']}",
                         moment, unix, day, 203, int(row["id"] or 0) if str(row["id"]).isdigit() else 0,
                     ))
             if row["srt_error"]:

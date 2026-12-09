@@ -431,7 +431,7 @@ def copy_baseline(segment: dict, name: str, baseline_dir: Path, log_dir: Path) -
     _write_json(baseline_dir / f"{name}_cues.json", {"cues": cues})
     events: list[dict] = []
     state = "none"
-    extended = segment.get("extended_ass_path")
+    extended = segment.get("ass_path") if segment.get("ass_kind") == "extended" else None
     if extended and Path(extended).is_file():
         shutil.copyfile(extended, baseline_dir / f"{name}_extended.ass")
         parsed = parse_extended_ass(Path(extended).read_text(encoding="utf-8-sig"))
