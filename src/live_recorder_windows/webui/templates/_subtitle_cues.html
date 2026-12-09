@@ -38,6 +38,8 @@
   <div class="empty"><h2>このページには字幕がありません</h2><p><a href="{{ tl }}?{{ qs(params, page=pages) }}">最後のページを表示</a></p></div>
   {% elif q or kind != "all" %}
   <div class="empty"><h2>条件に一致する字幕はありません</h2><p><a href="{{ tl }}?seg={{ segment_id }}">条件を解除</a></p></div>
+  {% elif speech_reason == "needs_transcription" %}
+  <div class="empty"><h2>再文字起こしが必要です</h2><p>録画詳細のファイル表から文字起こしを実行してください。</p></div>
   {% elif speech_reason == "not_generated" %}
   <div class="empty"><h2>この区間に表示できるコメントと音声はありません</h2><p>音声SRTはまだ生成されていません。</p></div>
   {% elif speech_reason == "unavailable" %}

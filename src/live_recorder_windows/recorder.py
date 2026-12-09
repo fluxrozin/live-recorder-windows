@@ -944,7 +944,8 @@ class Recorder:
             state_cols = (segments.c.srt_state, segments.c.speech_state, segments.c.ass_state, segments.c.extended_ass_state)
             if need == "attention":
                 hit = sa.or_(
-                    *(col.in_(("failed", "blocked", "held", "partial")) for col in state_cols),
+                    *(col.in_(("failed", "blocked", "held", "partial", "needs_transcription")) for col in state_cols),
+                    segments.c.speech_export_state == "failed",
                     segments.c.ass_needs_regen.is_(True),
                     sa.and_(segments.c.extended_ass_path.is_not(None), segments.c.extended_ass_needs_regen.is_(True)),
                 )
@@ -1013,7 +1014,10 @@ class Recorder:
             ).select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)).where(sessions.c.id == session_id)).first()
             if row is None:
                 return None
-            parts = connection.execute(sa.select(segments).where(segments.c.session_id == session_id).order_by(segments.c.segment_no.asc())).all()
+            parts = connection.execute(
+                sa.select(*(col for col in segments.c if col.name != "transcript_json"))
+                .where(segments.c.session_id == session_id).order_by(segments.c.segment_no.asc())
+            ).all()
             gaps = connection.execute(sa.select(collection_gaps).where(collection_gaps.c.session_id == session_id).order_by(collection_gaps.c.id.asc())).all()
             total = connection.scalar(sa.select(sa.func.count()).select_from(comments).where(comments.c.session_id == session_id))
             comment_rows = connection.execute(

@@ -78,7 +78,6 @@ from live_recorder_windows.subtitles import (
     _environment_block,
     _escape_ass,
     _publish_or_replace,
-    _same_comment_srt,
     adjust_speech_cues,
     parse_srt,
     render_ass,
@@ -527,9 +526,7 @@ def test_subtitle_contracts_drop_invalid_cues_and_keep_the_previous_file(tmp_pat
     with pytest.raises(ValueError, match="所有・世代が一致しない"):
         _publish_or_replace(target, b"next", existing_path=str(target), existing_id=(identity[0], identity[1] + 1))
     assert target.read_bytes() == b"previous"
-    segment = SimpleNamespace(srt_path=str(target), srt_volume_id=str(identity[0]), srt_file_id=str(identity[1] + 1))
-    assert _same_comment_srt(segment, b"previous") is False
-    assert _same_comment_srt(SimpleNamespace(srt_path=None), b"") is True
+
 
 
 def test_replace_refuses_the_same_path(tmp_path):

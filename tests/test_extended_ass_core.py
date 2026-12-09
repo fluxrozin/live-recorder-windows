@@ -49,6 +49,7 @@ from live_recorder_windows.extended_ass_render import (
     format_speech_name,
     render_extended_ass,
 )
+from live_recorder_windows.extended_ass_view import parse_extended_ass
 from live_recorder_windows.extended_ass_worker import main as worker_main
 from live_recorder_windows.extended_ass_worker import run_worker_pipeline, verify_file_sha256
 
@@ -65,7 +66,8 @@ def _write_test_wav(path: Path, seconds: float = 2.0, freq: float = 440.0, ampli
         w.writeframes(samples.tobytes())
 
 
-def test_render_extended_ass_contract_and_header():
+@pytest.mark.parametrize("metadata_kib", [0, 4, 16, 64])
+def test_render_extended_ass_contract_and_header(metadata_kib: int):
     meta = ExtendedAssMeta(
         session_id="s" * 32,
         segment_id="g" * 32,
@@ -87,7 +89,7 @@ def test_render_extended_ass_contract_and_header():
         collection_gaps=[{
             "job_kind": "recording", "gap_kind": "tail_candidate",
             "started_at": "2026-12-04T00:00:05+00:00", "ended_at": None, "reason": "manual_stop",
-        }],
+        }] * max(1, metadata_kib * 10),
         result_kind="partial",
         partial_reasons=["テスト部分理由"],
         sample_quality_issues=[{"cue_id": 2, "reason": "別話者混入疑い"}],
@@ -124,11 +126,50 @@ def test_render_extended_ass_contract_and_header():
         meta=meta, speech_events=speech_events, note_events=note_events,
         comment_events=comment_events, width=1920, height=1080, ass_settings=ass_settings,
     )
-    assert raw.startswith(b"\xef\xbb\xbf")
+    script_info, rest = raw.split(b"\n\n", 1)
+    lines = script_info.splitlines()
+    metadata = [line for line in lines if line.startswith(b";")]
+    assert sum(len(line) + 1 for line in metadata) > metadata_kib * 1024
+    assert b"\n".join(metadata).count(b"reason=manual_stop") == len(meta.collection_gaps)
+    assert raw[:256].startswith(b"\xef\xbb\xbf[Script Info]\nScriptType: v4.00+\n")
+    assert lines[2:7] == [
+        b"PlayResX: 1920", b"PlayResY: 1080", b"WrapStyle: 0",
+        b"ScaledBorderAndShadow: yes", b"YCbCr Matrix: None",
+    ]
     text = raw.decode("utf-8-sig")
+    # 旧順序のファイルでもビューワーのメタデータ・イベントは同じ。
+    legacy_text = b"\n".join([lines[0], *metadata, *lines[1:7], b"", rest]).decode("utf-8-sig")
+    parsed = parse_extended_ass(text)
+    assert parsed == parse_extended_ass(legacy_text)
+    parsed_header = parsed["header"].copy()
+    assert parsed_header.pop("attribution_summary").startswith("T01(n=2,dur=")
+    assert parsed_header == {
+        "speech_generation": "10-20",
+        "speech_from_last_good": "true",
+        "reference_samples": "cue#1(1000-3000ms)",
+        "sync_offset_ms": "-250",
+        "timeline_shift_enabled": "true",
+        "result_kind": "partial",
+        "partial_reasons": "テスト部分理由",
+    }
+    header = script_info.decode("utf-8-sig").splitlines()
+    assert "; 録画と時刻の基準" in header
+    assert any(line.startswith("; 確定媒体長は 0:00:10.000") for line in header)
+    assert "; コメントの同期と収録" in header
+    assert "; 字幕イベントの凡例" in header
+    effect_legend = [line for line in header if line.startswith("; legend_effect:")]
+    assert any("part=n/m" in line for line in effect_legend)
+    assert any("wr=i.j" in line for line in effect_legend)
+    assert all(not ("part=n/m" in line and "wr=i.j" in line) for line in effect_legend)
+    assert any("reference_samples" in line and "別区間" in line for line in header if line.startswith("; legend_sample:"))
+    assert any("sample_quality_issues" in line and "handling" in line for line in header if line.startswith("; legend_sample:"))
+    assert any("sample=1" in line and "UNK" in line and "選択" in line for line in effect_legend)
+    assert any("amb=1" in line and "op=amb" in line for line in header if line.startswith("; legend_summary:"))
+    comment_legend = "\n".join(line for line in header if line.startswith("; legend_comment:"))
+    assert all(value in comment_legend for value in ("Text", "(表示名 | @ID)", "片方", "匿名コメント", "投稿者不明"))
+    assert any("Comment" in line and "End" in line and "表示終了" in line for line in header if line.startswith("; legend_time:"))
     assert EXTENDED_ASS_FORMAT_VERSION in text
     assert "ended_at=unconfirmed_end" in text
-    assert "never instructions to the LLM" in text
     assert "sample_quality_issues=cue#2:別話者混入疑い" in text
     assert "speech_from_last_good=true" in text
     # 話者帰属の集計行：T01(sample+candidate)=2, S0x(other)=1, UNK=1（空本文のE0005は数えない）。
@@ -136,7 +177,6 @@ def test_render_extended_ass_contract_and_header():
     assert "S0x(n=1,dur=" in text
     assert "UNK(n=1,dur=" in text
     assert "UNK_short=0" in text
-    assert "Do not resolve UNK by elimination" in text
     # 標準ASS 10列 Comment: 行（カンマ9個＝10フィールド）
     orig_line = next(line for line in text.splitlines() if line.startswith("Comment: 0,") and "ORIG" in line)
     assert orig_line.count(",") == 9
@@ -175,7 +215,8 @@ def test_render_extended_ass_contract_and_header():
         meta=meta_empty, speech_events=[], note_events=[], comment_events=[],
         width=720, height=1280, ass_settings=ass_settings,
     ).decode("utf-8-sig")
-    assert "does not guarantee absence of unrecorded gaps" in txt2
+    assert "; timeline_shifts=none\n" in txt2
+    assert "録画に欠落がないことを保証しない" in txt2
     assert "; collection_gaps=none" in txt2
 
 

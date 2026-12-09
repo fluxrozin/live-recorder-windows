@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import wave
 from array import array
@@ -16,7 +17,7 @@ from live_recorder_windows.media import MediaTools
 from live_recorder_windows.runtime import Target, prepare_dedicated
 from live_recorder_windows.server import Service
 from live_recorder_windows.speech_quality import SpeechCue, SpeechWord, refine_cue_times
-from live_recorder_windows.subtitles import render_speech_srt
+from live_recorder_windows.subtitles import parse_srt, render_speech_srt
 
 
 def _make_tone_mp4(path: Path) -> None:
@@ -112,6 +113,7 @@ def test_viewer_is_one_column_and_speech_rows_preview(tmp_path, monkeypatch):
                 size_bytes=video.stat().st_size, raw_retained=False, segment_no=1,
                 srt_state="pending", speech_state="completed", ass_state="pending",
                 speech_path=str(speech), speech_volume_id=str(speech_id[0]), speech_file_id=str(speech_id[1]),
+                transcript_json=json.dumps(parse_srt(speech)), transcript_generation=f"{speech_id[0]}-{speech_id[1]}",
             ))
             connection.execute(comments.insert().values(
                 session_id=session_id, event_id="c1", posted_at=(start + timedelta(seconds=1)).isoformat(),

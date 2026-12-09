@@ -38,7 +38,8 @@ def _add_segment(engine, recording: Path, seg_id: str, segment_no: int, *, with_
         srt = folder / f"{seg_id}_speech.srt"
         srt.write_text("1\n00:00:00,100 --> 00:00:01,000\n別区間の発話\n", encoding="utf-8")
         sid = file_identity(srt)
-        values.update(speech_path=str(srt), speech_volume_id=str(sid[0]), speech_file_id=str(sid[1]), speech_cue_count=1)
+        values.update(speech_path=str(srt), speech_volume_id=str(sid[0]), speech_file_id=str(sid[1]), speech_cue_count=1,
+                      transcript_json=json.dumps(subtitles.parse_srt(srt)), transcript_generation=f"{sid[0]}-{sid[1]}")
     with engine.begin() as conn:
         conn.execute(segments.insert().values(**values))
     return video

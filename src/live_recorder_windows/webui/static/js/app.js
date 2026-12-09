@@ -195,7 +195,7 @@
   // 停止ボタンやリンク、表のスクロール枠にフォーカスが残っていても表示は追従する。
   const FOCUS_ATTRS = [
     "data-stop", "data-edit-streamer", "data-del-streamer", "data-check-streamer", "data-handle",
-    "data-regen-comment", "data-regen-speech", "data-regen-ass", "data-open", "data-order-mode",
+    "data-regen-comment", "data-export-srt", "data-regen-speech", "data-regen-ass", "data-open", "data-order-mode",
     "data-model-download", "data-focus-key", "data-copy-target", "data-preserve-scroll", "data-retitle",
   ];
   function focusKey(node) {
@@ -2175,6 +2175,29 @@
       }
       return;
     }
+    const srtExport = event.target.closest("[data-export-srt]");
+    if (srtExport) {
+      const id = srtExport.dataset.segmentId;
+      const kind = srtExport.dataset.exportSrt;
+      srtExport.disabled = true;
+      srtExport.dataset.actionRunning = "";
+      try {
+        const result = await api("POST", `/api/v1/segments/${id}/${kind}-srt`, {});
+        const state = result.json?.export_state ?? result.json?.srt_state;
+        if (!result.ok) toast(errorText(result), true);
+        else if (state === "valid") toast("SRTを録画フォルダに出力しました");
+        else if (state === "none") toast("出力対象の字幕がありません。以前に出力したSRTは保持されます");
+        else toast(result.json?.error || "SRTを出力できませんでした", true);
+      } catch {
+        toast("SRTの出力結果を確認できませんでした", true);
+      } finally {
+        srtExport.disabled = false;
+        delete srtExport.dataset.actionRunning;
+        markRegions(["history", "speech"]);
+        schedule(0);
+      }
+      return;
+    }
     const regenCmt = event.target.closest("[data-regen-comment]");
     if (regenCmt) {
       const id = regenCmt.dataset.regenComment;
@@ -2195,7 +2218,7 @@
         draft.base = saved;
         if (toggle) draft.baseShifts = savedShifts;
         const shiftNote = toggle ? `（区分補正：${savedShifts ? "有効" : "無効"}）` : "";
-        actionNotice(`sync:${id}`, `現在の保存値は ${saved} ms${shiftNote} です。現在の入力で再生成する場合はもう一度押してください。`);
+        actionNotice(`sync:${id}`, `現在の保存値は ${saved} ms${shiftNote} です。現在の入力で保存する場合はもう一度押してください。`);
         return;
       }
       regenCmt.disabled = true;
@@ -2208,8 +2231,8 @@
           payload.use_timeline_shifts = useShifts;
           payload.expected_use_timeline_shifts = draft?.baseShifts ?? savedShifts;
         }
-        const result = await api("POST", `/api/v1/segments/${id}/comment-srt`, payload);
-        if (result.ok && ["valid", "none"].includes(result.json?.srt_state)) {
+        const result = await api("POST", `/api/v1/segments/${id}/comment-sync`, payload);
+        if (result.ok && result.json?.saved === true) {
           if (field) {
             field.dataset.base = String(offset);
             field.defaultValue = String(offset);
@@ -2231,20 +2254,17 @@
           setPreviewOffsetField(id, offset, offset, useShifts, useShifts);
           const savedLabel = document.querySelector("[data-sync-saved-label]");
           if (savedLabel) savedLabel.textContent = offset.toLocaleString("ja-JP");
-        } else actionNotice(`sync:${id}`, result.ok ? "コメントSRTを確定できませんでした。" : errorText(result));
+        } else actionNotice(`sync:${id}`, result.ok ? "時刻補正を保存できませんでした。" : errorText(result));
         const excluded = result.json?.excluded;
         const received = result.json?.received_fallback;
         const extra = typeof excluded === "number" && typeof received === "number" && (excluded || received)
           ? `（範囲外 ${excluded} 件、受信時刻 ${received} 件）` : "";
-        const siblingFailures = Array.isArray(result.json?.sibling_failures) ? result.json.sibling_failures.length : 0;
         if (!result.ok) toast(errorText(result), true);
-        else if (siblingFailures) toast(`この区間は更新しました。ほか ${siblingFailures} 区間のコメントSRTは更新できませんでした`, true);
-        else if (result.json?.srt_state === "valid") toast(`コメントSRTを更新しました${extra}`);
-        else if (result.json?.srt_state === "none") toast(`コメントSRTの対象となるコメントはありませんでした${extra}`);
-        else toast("コメントSRTを確定できませんでした。区間の字幕状態を確認してください", true);
+        else if (result.json?.saved) toast(`時刻補正を保存しました${extra}`);
+        else toast("時刻補正を保存できませんでした", true);
         markRegions(["history", "speech"]);
       } catch {
-        actionNotice(`sync:${id}`, "コメントSRTの結果は未確認です。");
+        actionNotice(`sync:${id}`, "時刻補正の保存結果は未確認です。");
         markRegions(["history", "speech"]);
       } finally {
         regenCmt.disabled = false;

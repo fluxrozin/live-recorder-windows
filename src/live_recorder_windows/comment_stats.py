@@ -1,20 +1,17 @@
 """コメント統計（読取専用の集計）。
 
 録画1件の盛り上がり（1分ごとの発話＋コメント件数）・コメントした人の内訳・コメント速度と、
-配信者単位の配信回ごとの件数・常連を、保存済みのDBと管理済み音声SRTからページ表示時に数える。
+配信者単位の配信回ごとの件数・常連を、保存済みのDBからページ表示時に数える。
 新しい保存項目は持たない。
 """
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import sqlalchemy as sa
 
 from .comment_srt import parse_timeline_shifts, place_comments, segment_clock_from_row
 from .database import broadcasts, comments, segments, sessions
-from .files import checked_local_path, file_identity
-from .subtitles import parse_srt
+from .subtitles import read_transcript
 
 BIN_MS = 60_000
 PEAK_LIMIT = 5
@@ -42,18 +39,10 @@ def per_minute(count: int, duration_ms: int | None) -> float | None:
 
 
 def _speech_starts(seg) -> tuple[list[int], str]:
-    """管理済み音声SRTの各cueの開始位置。ファイルの同一性を確かめてから読む。"""
-    if seg.speech_state == "empty":
-        return [], "ok"
-    if not seg.speech_path or not seg.speech_volume_id or not seg.speech_file_id:
-        return [], "missing"
-    try:
-        path = checked_local_path(Path(seg.speech_path))
-        if file_identity(path) != (int(seg.speech_volume_id), int(seg.speech_file_id)):
-            return [], "missing"
-        return [int(cue["start_ms"]) for cue in parse_srt(path)], "ok"
-    except (OSError, ValueError):
-        return [], "missing"
+    transcript = read_transcript(seg)
+    if transcript is None:
+        return [], "ok" if seg.speech_state == "empty" else "missing"
+    return [cue["start_ms"] for cue in transcript], "ok"
 
 
 def _level(total: int, top: int) -> int:

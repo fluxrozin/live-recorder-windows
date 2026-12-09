@@ -1294,13 +1294,12 @@ def test_comment_srt_regeneration_publishes_an_empty_and_a_real_track(tmp_path):
             ))
         pipe = SubtitlePipeline(engine, _settings(), SimpleNamespace(is_ready=lambda _name: False), Events())
         assert pipe.regenerate_comment_srt(held_id)["srt_state"] == "held"
-        with pytest.raises(ValueError):
-            pipe.regenerate_comment_srt(bad_id)
+        assert pipe.regenerate_comment_srt(bad_id)["srt_state"] == "failed"
         result = pipe.regenerate_comment_srt(good_id)
         assert result["srt_state"] == "valid"
         with engine.connect() as conn:
             ass_state = conn.scalar(sa.select(segments.c.ass_state).where(segments.c.id == good_id))
-        assert ass_state in {"completed", "partial", "failed"}
+        assert ass_state == "none"
     finally:
         engine.dispose()
 
@@ -1420,7 +1419,7 @@ def test_read_apis_cover_sessions_models_and_reconcile(tmp_path):
         assert client.post("/api/v1/streamers/999999/check", headers=headers).status_code == 404
         assert client.post("/api/v1/segments/short/comment-srt", headers=headers).status_code == 405
         assert client.post(
-            "/api/v1/segments/missingsegment/comment-srt", json={"sync_offset_ms": 999999999}, headers=headers,
+            "/api/v1/segments/missingsegment/comment-sync", json={"sync_offset_ms": 999999999}, headers=headers,
         ).status_code == 422
         assert client.post("/api/v1/segments/missingsegment/speech", headers=headers).status_code == 404
         assert client.post("/api/v1/segments/missingsegment/ass", headers=headers).status_code == 404

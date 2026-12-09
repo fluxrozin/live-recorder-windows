@@ -490,26 +490,22 @@ def test_rv2_01_subtitle_delete_failure_and_ass_last_good_protection(tmp_path):
             ))
 
         pipe = SubtitlePipeline(engine, settings, None, Events())
-        # 1) _finish_speech_empty must NOT clear speech_path/identity when remove_owned fails!
+        # 正常な無発話を保存しても旧SRTを保持する。
         seg_row = None
         with engine.connect() as conn:
             seg_row = conn.execute(sa.select(segments).where(segments.c.id == "seg_rv2_01")).first()
         pipe._finish_speech_empty(seg_row, "no_speech", time.monotonic())
         with engine.connect() as conn:
             after = conn.execute(sa.select(segments).where(segments.c.id == "seg_rv2_01")).first()
-        assert after.speech_state == "failed"
+        assert after.speech_state == "empty" and after.transcript_json == "[]"
         assert after.speech_path == str(speech_file)
         assert speech_file.exists()
 
-        # 2) run_ass_for_segment must NOT overwrite complete ass_last_good_path with partial ASS when speech is failed!
-        srt_file = tmp_path / "sample.srt"
-        srt_file.write_text("1\n00:00:00,000 --> 00:00:01,000\nuser: comment line\n", encoding="utf-8")
+        # 直近の認識が失敗したら、前回0件の発話を根拠に正常版ASSを除去しない。
         with engine.begin() as conn:
-            conn.execute(segments.update().where(segments.c.id == "seg_rv2_01").values(
-                srt_state="valid", srt_path=str(srt_file),
-            ))
+            conn.execute(segments.update().where(segments.c.id == "seg_rv2_01").values(speech_state="failed"))
         res = pipe.run_ass_for_segment("seg_rv2_01")
-        assert res["ass_state"] == "failed" and res["preserved_last_good"] is True
+        assert res["ass_state"] == "failed"
         with engine.connect() as conn:
             after_ass = conn.execute(sa.select(segments).where(segments.c.id == "seg_rv2_01")).first()
         assert after_ass.ass_partial is False
@@ -523,10 +519,6 @@ def test_ass_completion_follows_subtitle_inputs_not_comment_collection(tmp_path)
     """収集が一部のみでも、両字幕入力が正常終端なら統合ASSは完了にする。"""
     from live_recorder_windows.configuration import read_toml
     from live_recorder_windows.subtitles import SubtitlePipeline
-
-    def cue(name: str, text: str) -> None:
-        name_path = tmp_path / name
-        name_path.write_text(f"1\n00:00:00,100 --> 00:00:00,800\n{text}\n", encoding="utf-8")
 
     _, settings = read_toml(Path("config.toml"))
     engine = open_database(tmp_path / "ass_collection.sqlite3", 5000)
@@ -548,29 +540,17 @@ def test_ass_completion_follows_subtitle_inputs_not_comment_collection(tmp_path)
             video = tmp_path / f"{stem}.mp4"
             video.write_bytes(source.read_bytes())
             vol, fid = file_identity(video)
-            cue(f"{stem}_speech.srt", "発話")
-            speech = tmp_path / f"{stem}_speech.srt"
-            speech_vol, speech_fid = file_identity(speech)
+            start = (datetime.fromisoformat(now) + timedelta(seconds=2 * int(seg_id[-1]))).isoformat()
             values = {
                 "id": seg_id, "session_id": sid, "state": "valid",
                 "temporary_path": str(tmp_path / f"{stem}.part"),
                 "path": str(video), "volume_id": str(vol), "file_id": str(fid),
-                "duration_ms": 1000, "started_at": now, "size_bytes": video.stat().st_size,
+                "duration_ms": 1000, "started_at": start, "size_bytes": video.stat().st_size,
                 "raw_retained": False, "segment_no": int(seg_id[-1]),
-                "speech_state": "completed", "speech_path": str(speech),
-                "speech_volume_id": str(speech_vol), "speech_file_id": str(speech_fid),
-                "ass_state": "pending",
+                "speech_state": "completed", "srt_state": "unexported",
+                "transcript_json": '[{"index":1,"start_ms":100,"end_ms":800,"text":"発話"}]',
+                "transcript_generation": "1-1", "ass_state": "pending",
             }
-            if comment is None:
-                values.update(srt_state="held", srt_error="コメント収集状態: partial")
-            else:
-                cue(f"{stem}_comment.srt", comment)
-                comment_path = tmp_path / f"{stem}_comment.srt"
-                comment_vol, comment_fid = file_identity(comment_path)
-                values.update(
-                    srt_state="valid", srt_path=str(comment_path),
-                    srt_volume_id=str(comment_vol), srt_file_id=str(comment_fid),
-                )
             if prior_ass is not None:
                 ass = video.with_suffix(".ass")
                 ass.write_text(prior_ass, encoding="utf-8")
@@ -581,6 +561,11 @@ def test_ass_completion_follows_subtitle_inputs_not_comment_collection(tmp_path)
                 )
             with engine.begin() as conn:
                 conn.execute(segments.insert().values(**values))
+                if comment:
+                    conn.execute(comments.insert().values(
+                        session_id=sid, event_id=seg_id, author="viewer", body=comment,
+                        posted_at=start, received_at=start,
+                    ))
             return video
 
         pipe = SubtitlePipeline(engine, settings, None, Events())
@@ -600,7 +585,7 @@ def test_ass_completion_follows_subtitle_inputs_not_comment_collection(tmp_path)
         assert held_result["ass_state"] == "partial"
         with engine.connect() as conn:
             held_row = conn.execute(sa.select(segments).where(segments.c.id == "seg_collect_2")).first()
-        assert held_row.ass_error == "部分結果：コメント(held)なし"
+        assert held_row.ass_error == "部分結果：コメント(active)なし"
         assert "発話" in held.with_suffix(".ass").read_text(encoding="utf-8-sig")
 
         with engine.begin() as conn:
@@ -863,9 +848,9 @@ def test_history_badges_separate_saved_video_from_confirmed_gaps():
         return {c["name"]: c for c in subtitle_matrix({"srt_list": "", "speech_list": "", "ass_list": "", "ext_list": "", **lists})}
 
     done = cells(srt_list="valid", speech_list="completed", ass_list="completed")
-    assert [done[k]["cls"] for k in ("コメントSRT", "音声SRT", "統合ASS")] == ["ok", "ok", "ok"]
+    assert [done[k]["cls"] for k in ("コメントSRT", "文字起こし", "統合ASS")] == ["ok", "ok", "ok"]
     mixed = cells(speech_list="completed,completed,failed", ass_list="completed,completed")
-    assert mixed["音声SRT"]["cls"] == "fail" and mixed["音声SRT"]["text"].endswith("2/3")
+    assert mixed["文字起こし"]["cls"] == "fail" and mixed["文字起こし"]["text"].endswith("2/3")
     assert mixed["統合ASS"]["cls"] == "ok" and mixed["統合ASS"]["text"] == "完了 2/2"
 
     for name in ("fname", "rec", "hms", "size", "srt", "sp", "ass", "dt", "cue"):
@@ -1400,9 +1385,8 @@ def test_rv2_07_rv2_08_rv2_09_monitor_recorder_naming_and_recovery(tmp_path):
 
         pipe = SubtitlePipeline(engine, settings, None, Events())
         recovered = pipe.recover_pending()
-        assert recovered >= 1
-        assert ("comment", "seg_srt_pend") in pipe._queued
-        assert any(item[2:] == ("comment", "seg_srt_pend") for item in pipe._queue.queue)
+        assert recovered == 0
+        assert ("comment", "seg_srt_pend") not in pipe._queued
 
         # 3) MonitorScheduler backoff, platform_ended_at via Active.broadcast_id, and orphan_candidate -> ended_unconfirmed.
         probe_results = [ProbeResult("ERROR", reason="net"), ProbeResult("OFFLINE"), ProbeResult("OFFLINE")]
