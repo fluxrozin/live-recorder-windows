@@ -9,9 +9,9 @@
 
   <form class="toolbar filters viewer-filter" method="get" action="{{ tl }}" aria-label="タイムラインの絞り込み" data-live-filter>
     <input type="hidden" name="seg" value="{{ segment_id }}">
-    {# 表示は統合ASS（DBのコメントと発話を同じ時刻順に出す統合表示）と拡張ASSの2つ。種別・話者・処理は各表示の絞り込みに置く。 #}
+    {# 表示は統合タイムライン（DBのコメントと発話を同じ時刻順に出す統合表示）と拡張ASSの2つ。種別・話者・処理は各表示の絞り込みに置く。 #}
     <nav class="seg" aria-label="表示する字幕">
-      <a href="{{ tl }}?{{ qs(seg_q) }}"{% if not extended %} aria-current="page"{% endif %}>統合ASS</a>
+      <a href="{{ tl }}?{{ qs(seg_q) }}"{% if not extended %} aria-current="page"{% endif %}>統合タイムライン</a>
       {# 両方を置き、拡張ASSの状態欄（部分更新）の data-ext-published に合わせて JS が切り替える（生成・削除後に再読込なしで反映）。 #}
       <a href="{{ tl }}?{{ qs(seg_q, view='extended') }}" data-ext-nav="on"{% if extended %} aria-current="page"{% endif %}{% if not pub.exists %} hidden{% endif %}>拡張ASS</a><span class="seg-off" data-ext-nav="off" aria-disabled="true" title="公開済みの拡張ASSはありません"{% if pub.exists %} hidden{% endif %}>拡張ASS</span>
     </nav>
@@ -59,7 +59,7 @@
       <div class="tool-body card">
         <div data-region="subtitle-sync-basis" data-src="{{ tlp }}/status?seg={{ segment_id }}&part=sync" data-on="speech history comments">{% include "_subtitle_sync_basis.html" %}</div>
         {% if extended %}
-        <p class="sub">拡張ASSは生成時の補正で固定されたファイルを表示しているため、補正のプレビューと保存は <a href="{{ tl }}?{{ qs(seg_q) }}">統合ASSの表示</a> で行います。</p>
+        <p class="sub">拡張ASSは生成時の補正で固定されたファイルを表示しているため、補正のプレビューと保存は <a href="{{ tl }}?{{ qs(seg_q) }}">統合タイムライン</a> で行います。</p>
         {% else %}
         <form class="sync-form" id="sync-form-{{ segment_id }}" aria-label="コメント同期補正">
           <div class="sync-row">
@@ -99,7 +99,7 @@
       <div class="tool-body card">
         <div data-region="subtitle-ext-status" data-src="{{ tlp }}/status?seg={{ segment_id }}&part=ext" data-on="speech history comments">{% include "_subtitle_ext_status.html" %}</div>
         {% if extended %}
-        <p class="sub">サンプルは <a href="{{ tl }}?{{ qs(seg_q) }}">統合ASSの表示</a> の発話行から選びます。選択中のサンプルはここで確認・生成できます。</p>
+        <p class="sub">サンプルは <a href="{{ tl }}?{{ qs(seg_q) }}">統合タイムライン</a> の発話行から選びます。選択中のサンプルはここで確認・生成できます。</p>
         {% else %}
         <p class="sub">下の時系列で ▶ 試聴し、対象人物の声が単独で明瞭に聞こえる発話を「サンプルに追加」で複数選んでください（試聴の前後余白はサンプル範囲に含まれません。30秒超の発話は対象外）。</p>
         {% endif %}

@@ -4,7 +4,7 @@
 {% set seg = segment %}
 <section class="panel panel-flush" aria-labelledby="cues-title">
   <div class="panel-head"><h2 id="cues-title">時系列</h2><span class="muted" data-more-total>全 {{ total|num }} 件{% if previewing %} · 未保存の補正 {{ preview_offset|num }} ms{% if previewing_shifts %}（区分補正 {{ "有効" if preview_use_shifts else "無効" }}）{% endif %}{% endif %}</span></div>
-  {% if previewing %}<p class="sub">この表は保存前の補正です。音声SRTと統合ASSは変わっていません。</p>{% endif %}
+  {% if previewing %}<p class="sub">この表は保存前の補正です。音声SRTとASSは変わっていません。</p>{% endif %}
   {% if rows %}
   <div class="table-wrap" data-preserve-scroll="cues" tabindex="0" role="region" aria-label="表（横にスクロールできます）">
     <table class="table table-cues t dense">

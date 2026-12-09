@@ -125,9 +125,9 @@ def test_viewer_extended_view_reads_owned_file_and_filters(tmp_path):
         # 公開版が無い間は拡張ASSへの切替を無効にし、直接開いても理由を示す
         # （切替は両方を置いて hidden で示し、状態欄の部分更新 data-ext-published に合わせて JS が切り替える）
         html = client.get(f"{TL}?seg={seg}").text
-        # 表示の切替は「統合ASS／拡張ASS」の2つ。種別（コメント・発話）は統合ASSの絞り込みの選択肢に置く
+        # 表示の切替は「統合タイムライン／拡張ASS」の2つ。種別（コメント・発話）は統合タイムラインの絞り込みの選択肢に置く
         assert '<nav class="seg" aria-label="表示する字幕">' in html
-        assert f'<a href="{TL}?seg={seg}" aria-current="page">統合ASS</a>' in html
+        assert f'<a href="{TL}?seg={seg}" aria-current="page">統合タイムライン</a>' in html
         assert '<select class="select select-sm" id="cue-kind" name="kind" aria-label="種別">' in html
         assert ">すべて</a>" not in html and ">発話</a>" not in html and "「すべて」の表示" not in html
         speech_only = client.get(f"{TL}?seg={seg}&kind=speech").text
