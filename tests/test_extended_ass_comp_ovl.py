@@ -68,7 +68,7 @@ def _fake_reasr(_wav, cands, *_a, **_k):
     for cand in cands:
         if cand.get("overlap_cue_id") == 11:
             out.append({"kind": "recovered", "start_ms": 40_500, "end_ms": 41_500,
-                        "text": "相づち", "overlap_cue_id": 11})
+                        "text": "相づち", "overlap_cue_id": 11, "avg_logprob": -0.4})
         if cand.get("overlap_cue_id") == 7:
             out.append({"kind": "recovered", "start_ms": 24_500, "end_ms": 25_500,
                         "text": "同じ声の別読み", "overlap_cue_id": 7})
@@ -94,6 +94,7 @@ def test_pipeline_makes_partial_complement_and_overlap(tmp_path):
     )
     ovl = next(e for e in res["recovered_events"] if e.get("merge_op") == "overlap")
     assert ovl["overlap"] is True and ovl["speaker_id"] == "S01" and res["overlap_count"] == 1
+    assert ovl["avg_logprob"] == -0.4
     assert res["overlap_candidate_count"] >= 2
 
 

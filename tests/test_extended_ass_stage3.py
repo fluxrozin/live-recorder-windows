@@ -240,6 +240,12 @@ def test_extended_ass_publish_protection_guards_and_temp_cleanup(tmp_path, monke
             assert res_disk["extended_ass_state"] == "failed" and "空き容量" in res_disk["error"]
 
         # 正常完了・ファイル公開（モックワーカー結果）
+        with engine.begin() as conn:
+            row = conn.execute(segments.select().where(segments.c.id == "b" * 32)).one()
+            transcript = json.loads(row.transcript_json)
+            transcript[0]["avg_logprob"] = -0.82
+            conn.execute(segments.update().where(segments.c.id == row.id).values(transcript_json=json.dumps(transcript)))
+
         def ok_worker(_video_path, _req):
             return "ok", {
                 "standard_events": [
@@ -247,7 +253,8 @@ def test_extended_ass_publish_protection_guards_and_temp_cleanup(tmp_path, monke
                     {"cue_id": 2, "start_ms": 1300, "end_ms": 1900, "text": "テスト発話2", "speaker_role": "target_candidate", "speaker_id": "T01"},
                 ],
                 "recovered_events": [
-                    {"start_ms": 50, "end_ms": 180, "text": "補完発話", "speaker_role": "other", "speaker_id": "S01"},
+                    {"start_ms": 50, "end_ms": 180, "text": "補完発話", "speaker_role": "other",
+                     "speaker_id": "S01", "avg_logprob": -0.3},
                 ],
                 "sample_quality_issues": [],
                 "reasr_error": None,
@@ -260,6 +267,12 @@ def test_extended_ass_publish_protection_guards_and_temp_cleanup(tmp_path, monke
         ext_file = video.with_name(video.stem + ".ass")  # 拡張ASSは動画と同名
         assert ext_file.is_file()
         content = ext_file.read_text(encoding="utf-8-sig")
+        speech_effects = {cols[-1]: cols[-2] for line in content.splitlines()
+                          if line.startswith("Dialogue: ") and ",Speech," in line
+                          for cols in [line.split(",", 9)]}
+        assert "asr_lp=-0.82" in speech_effects["テスト発話1"]
+        assert "asr_lp=" not in speech_effects["テスト発話2"]
+        assert "asr_lp=-0.30" in speech_effects["補完発話"]
         assert "T01:sample" in content and "T01:cand" in content and "S01:cand" in content
         assert "テストコメント" in content and "collection_gap" in content
         first_id = file_identity(ext_file)

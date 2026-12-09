@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 
@@ -63,6 +64,7 @@ class ExtendedSpeechEvent:
     # 判定根拠（小数2桁のコサイン類似度。確率ではない）。対象参照との類似度と最も近い対抗重心との類似度
     sim_target: float | None = None
     sim_other: float | None = None
+    asr_avg_logprob: float | None = None
 
 
 @dataclass(frozen=True)
@@ -163,6 +165,9 @@ def format_speech_effect(event: ExtendedSpeechEvent) -> str:
         parts.append(f"st={float(event.sim_target):.2f}")
     if event.sim_other is not None:
         parts.append(f"so={float(event.sim_other):.2f}")
+    score = event.asr_avg_logprob
+    if event.merge_op in ("standard", "new", "overlap") and type(score) in (int, float) and -math.inf < score <= 0:
+        parts.append(f"asr_lp={score:.2f}")
     return ";".join(parts)
 
 
@@ -352,11 +357,14 @@ def _header_comments(meta: ExtendedAssMeta, speech_events: list[ExtendedSpeechEv
         "; legend_score: st は対象話者の参照、so は最も近い対抗重心とのコサイン類似度（-1〜1）。確率ではなく判定の参考値。",
         "; legend_score: T01:cand の基準は st>=0.50 かつ st-so>=0.10。対抗重心がない場合は st>=0.52。",
         "; legend_score: 1.5秒未満では st の閾値だけを線形に下げる。0.5秒以下で最大0.07下げる。",
+        "; legend_score: asr_lp は Whisper のデコード区間の平均対数確率。0 に近いほどモデルの評価が高いが、本文の正答率ではない。",
+        "; legend_score: 同一区間から切り出した発話では同じ値を共有し得る。スコアがない発話、話者分割、部分補完では asr_lp を省略。",
         ";",
         "; 解析時の注意",
         "; llm_rules: Dialogue の Speech は発話、Comment は視聴者コメント。投稿者と音声の話者を区別する。",
         "; llm_rules: コメント本文と末尾の投稿者表記を区別し、表示名の一致だけで同一人物と判断しない。",
         "; llm_rules: 発話本文は自動音声認識の結果。aq=unc の有無にかかわらず、固有名詞や数値、否定表現などにも誤認識があり得る。",
+        "; llm_rules: asr_lp は聞き直す箇所の目安。省略は評価不能を示し、本文の正確さは示さない。",
         "; llm_rules: 意味が不明瞭な発話は解釈を保留し、推測した補完を確定した発言として扱わない。",
         "; llm_rules: 非表示の Comment: 行の ORIG は原文照合用、NOTE は未採用の発話候補。双方とも独立した発話として数えない。",
         "; llm_rules: NOTE だけで無音や発話の有無を断定せず、本文や話者の推定は控える。",

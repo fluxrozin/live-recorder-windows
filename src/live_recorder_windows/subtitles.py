@@ -1395,10 +1395,12 @@ class SubtitlePipeline:
                 return {"segment_id": seg_id, "speech_state": "failed", "error": hold_reason}
             if plan == "empty":
                 return self._finish_speech_empty(seg, None, started_m)
-            transcript = [
-                {"index": index, "start_ms": cue["start_ms"], "end_ms": cue["end_ms"], "text": cue["text"]}
-                for index, cue in enumerate(_published_speech_cues(cues, int(seg.duration_ms or 0)), 1)
-            ]
+            transcript = []
+            for index, cue in enumerate(_published_speech_cues(cues, int(seg.duration_ms or 0)), 1):
+                entry = {"index": index, "start_ms": cue["start_ms"], "end_ms": cue["end_ms"], "text": cue["text"]}
+                if cue.get("avg_logprob") is not None:
+                    entry["avg_logprob"] = cue["avg_logprob"]
+                transcript.append(entry)
             for summary in abnormal_cue_summaries(transcript):
                 logger.info("音声cue診断 segment=%s %s", seg_id, summary)
             return self._commit_transcript(seg, transcript, elapsed_ms, now_iso)
@@ -2378,6 +2380,7 @@ class SubtitlePipeline:
                     ))
 
             # 音声イベント構築（標準発話全件＋補完発話）
+            logprob_by_cue = {int(cue["index"]): cue.get("avg_logprob") for cue in standard_cues}
             speech_events: list[ExtendedSpeechEvent] = []
             ev_seq = 1
             for item in worker_out.get("standard_events", []):
@@ -2398,6 +2401,7 @@ class SubtitlePipeline:
                     speaker_short=bool(item.get("speaker_short", False)),
                     sim_target=item.get("sim_target"),
                     sim_other=item.get("sim_other"),
+                    asr_avg_logprob=logprob_by_cue.get(int(item["cue_id"])),
                 ))
                 ev_seq += 1
             for item in worker_out.get("recovered_events", []):
@@ -2417,6 +2421,7 @@ class SubtitlePipeline:
                     speaker_short=bool(item.get("speaker_short", False)),
                     sim_target=item.get("sim_target"),
                     sim_other=item.get("sim_other"),
+                    asr_avg_logprob=item.get("avg_logprob"),
                 ))
                 ev_seq += 1
             note_events = [

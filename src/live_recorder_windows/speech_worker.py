@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 import time
@@ -194,12 +195,14 @@ def main() -> int:
                 clip_dropped += 1
                 continue
             start, end = bounds
+            raw_logprob = getattr(seg, "avg_logprob", None)
+            logprob = float(raw_logprob) if raw_logprob is not None else None
             raw.append(SpeechCue(
                 start=start,
                 end=end,
                 text=text,
                 compression_ratio=float(getattr(seg, "compression_ratio", 0.0) or 0.0),
-                avg_logprob=float(getattr(seg, "avg_logprob", 0.0) or 0.0),
+                avg_logprob=logprob if logprob is not None and math.isfinite(logprob) else None,
                 no_speech_prob=float(getattr(seg, "no_speech_prob", 0.0) or 0.0),
             ))
         lap("transcribe")

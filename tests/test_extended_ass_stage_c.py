@@ -172,10 +172,14 @@ def test_render_scores_version_and_check_validates_split(tmp_path):
     assert format_speech_effect(ev) == "id=E0001;cue=1;st=0.62;so=-0.05"
     speech = [
         ExtendedSpeechEvent("E0001", 1000, 3000, "前半", standard_cue_id=1, merge_op="split",
-                            speaker_role="target_candidate", speaker_id="T01", sim_target=0.7),
+                            speaker_role="target_candidate", speaker_id="T01", sim_target=0.7, asr_avg_logprob=-0.9),
         ExtendedSpeechEvent("E0002", 3000, 5000, "後半", standard_cue_id=1, merge_op="split",
                             speaker_role="unknown", speaker_quality="uncertain", sim_target=0.1),
     ]
+    assert "asr_lp=" not in format_speech_effect(speech[0])
+    assert "asr_lp=" not in format_speech_effect(
+        ExtendedSpeechEvent("E0003", 1000, 5000, "補完後", merge_op="partial_complement", asr_avg_logprob=-0.9)
+    )
     notes = [
         ExtendedNoteEvent("N0001", 1000, 5000, "前半 後半", note_kind="orig", standard_cue_id=1),
         ExtendedNoteEvent("N0002", 6000, 7000, "unadopted_speech_candidate duration_ms=1000 reason=low_logprob", note_kind="amb"),

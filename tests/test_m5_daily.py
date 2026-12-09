@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 from datetime import UTC, datetime, timedelta
@@ -163,9 +164,14 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
         assert ass_res["ass_state"] == "partial"
 
         # 2) Mock successful speech -> completed Speech SRT + completed ASS, then failure preserves last good!
-        service.subtitles.transcribe_fn = lambda *a: ("completed", [{"start_ms": 200, "end_ms": 1800, "text": "おはよう発話"}], "")
+        service.subtitles.transcribe_fn = lambda *a: (
+            "completed", [{"start_ms": 200, "end_ms": 1800, "text": "おはよう発話", "avg_logprob": -0.82}], "",
+        )
         sp_ok = service.subtitles.run_speech_for_segment(sid)
         assert sp_ok["speech_state"] == "completed" and sp_ok["cues"] == 1
+        with engine.connect() as conn:
+            saved = conn.execute(segments.select().where(segments.c.id == sid)).one()
+        assert json.loads(saved.transcript_json)[0]["avg_logprob"] == -0.82
         ass_ok = service.subtitles.run_ass_for_segment(sid)
         assert ass_ok["ass_state"] == "completed"
         speech_srt_path = mp4.with_name(mp4.stem + "_speech.srt")
@@ -439,7 +445,7 @@ def test_speech_stranded_pending_recovery_and_cuda_dll_path(tmp_path):
     decoded = _json.loads(res_proc.stdout.decode("utf-8"))
     assert decoded["cues"] == [{
         "start_ms": 100, "end_ms": 1200, "raw_start_ms": 100, "raw_end_ms": 1200,
-        "text": "日本語の発話テスト", "timing_source": "segment", "avg_logprob": 0.0,
+        "text": "日本語の発話テスト", "timing_source": "segment", "avg_logprob": None,
         "compression_ratio": 0.0, "no_speech_prob": 0.0, "quality_flags": ["no_word_times"],
     }]
 
