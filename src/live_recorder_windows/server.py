@@ -109,6 +109,7 @@ MUTATIONS = [
     ("POST", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,65}/ass")),
     ("POST", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,65}/extended-ass")),
     ("DELETE", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,65}/extended-ass")),
+    ("POST", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,65}/(?:speech|extended-ass)/cancel")),
     ("POST", re.compile(r"/api/v1/speech/retry-failed")),
     ("POST", re.compile(r"/api/v1/models/[a-z0-9-]{2,40}/download")),
     ("PUT", re.compile(r"/api/v1/settings")),

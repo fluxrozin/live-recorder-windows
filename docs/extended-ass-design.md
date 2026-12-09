@@ -24,6 +24,8 @@
 | `GET /api/v1/segments/{segment_id}/extended-ass/events/{event_id}/preview?generation={extended_ass_generation}` | タイムラインの拡張ASS表示から使う（2026-12-04 利用者決定）。公開済み拡張ASSの世代（`{volume}-{file}`）と所有を照合し、そのファイルに実在する発話イベント（`Dialogue`・Style=Speech、`event_id` は `E` に数字）の媒体範囲を、cue試聴と同じ前後余白・上限秒数（余白は他の発話イベントに入らない）で返す。注記・コメント行と任意の時刻は受け付けない。応答ヘッダー、Host・Origin・`Sec-Fetch-Site` 検証、`Accept: application/json` の検証のみ応答、試聴の同時実行枠と削除中の拒否はcue試聴と同じ。世代不一致は409。 |
 | `POST /api/v1/segments/{segment_id}/extended-ass` | JSON `{ "speech_generation": "...", "cue_ids": [1, 5, ...], "allow_partial_overwrite": false }`（`allow_partial_overwrite` は任意真偽値、省略時 `false`）を受け取り、CSRF・Host・Origin・`Sec-Fetch-Site: cross-site` 検証と、所有・収束・世代・選択件数／範囲・重複・最大cue長・競合の検証後に非同期生成を受け付ける。DBの確定発話（最新試行が失敗・保留でも保持中の前回正常版を含む）に1件以上の有効cueがあり、かつ当該区間の音声SRTが `pending` / `running` でないことを条件とする。`cue_ids` は重複なしの正整数（真偽値不可）で **1〜20件**（APIハード制限；推奨3〜5件は品質目安）、各cueは試聴上限長（現行30秒）以内とし、サーバー側で昇順正規化して固定する。受付成功は `202 Accepted` で `{ "segment_id": "...", "attempt_id": "...", "state": "pending" }` を返し、完了を偽らない。必須モデル未取得や実行環境不足の場合も受付自体は拒否せず `202` で受け付けた後、ワーカー開始前検証で理由付き `blocked` へ遷移させる（既存の音声SRT経路と同じ運用）。既存完全版保護により部分結果が未公開となった後の明示上書きは、未公開の一時ファイルをディスクへ保持せず、利用者が理由を確認したうえで `allow_partial_overwrite: true` を指定して再生成を要求する方式とする。最新状態は既存のタイムライン／一覧の部分更新と既存SSE通知名 `speech`（履歴側は `history`）で追従する。 |
 
+取消・中止の `POST /api/v1/segments/{segment_id}/extended-ass/cancel` は [Web仕様のAPI表](web-spec.md#d-17) に従う。取消の意味は [拡張ASS仕様](extended-ass-spec.md#extended-ass-cancel) とし、中止要求は `session_work_lock` 内で受け付けて公開と競合させない。
+
 不存在は404、無効な入力（未知キー、不正型、`cue_ids` の重複・件数1〜20件外・存在しないcue ID・無効な時刻範囲・試聴上限長超えのcue、`allow_partial_overwrite` の非真偽値）は422、防御拒否は403とする。既存のCSPの同一オリジン内で提供し、任意の媒体パスや全編の配信を許可しない。クライアントは実ファイル名や公開済み成果物のダウンロードURLを送信・取得しない。新たなSSE通知名や拡張ASS一覧JSON APIは設けない。
 
 #### 競合・排他マトリクス（MUST）
@@ -155,7 +157,7 @@
   - `/system`：拡張ASSを含む推論依存・モデル・キュー・障害要約。
   - `/settings`：「音声字幕」での音声認識・拡張ASS用モデルの用途別一覧、明示取得、状態表示（将来の gated モデル導入時は同意案内を含む）。
   - `/system/logs`：拡張ASSの実行・失敗ログは既存の「音声認識」ソース分類（および `app.log`・DB台帳読取）へ統合して時系列調査できるようにする。
-- **初期対象外（実装しない基盤）**：cueの部分範囲指定、余白有無の2種試聴、処理途中キャンセル・詳細段階進捗バー、通常音声SRT側への品質フラグ永続化、汎用ジョブ基盤・多世代管理エンジン（公開済み版と最新試行の2組のみ保持）、未公開部分結果の一時ファイル保持による再推論なし公開、製品API全体の独自エラーコード細分化基盤。
+- **初期対象外（実装しない基盤）**：cueの部分範囲指定、余白有無の2種試聴、詳細段階進捗バー、通常音声SRT側への品質フラグ永続化、汎用ジョブ基盤・多世代管理エンジン（公開済み版と最新試行の2組のみ保持）、未公開部分結果の一時ファイル保持による再推論なし公開、製品API全体の独自エラーコード細分化基盤。
 
 <a id="extended-ass-eval"></a>
 

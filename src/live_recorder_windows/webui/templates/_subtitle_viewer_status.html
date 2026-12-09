@@ -11,6 +11,7 @@
   data-speech-cue-total="{{ speech_cue_total }}"
   data-extended-ass-state="{{ att.state }}"
   data-extended-ass-can-generate="{{ '1' if ext.can_generate else '0' }}"
+  data-extended-ass-session-active="{{ '1' if ext.session_active else '0' }}"
   data-extended-ass-cannot-reason="{{ ext.cannot_generate_reason or '' }}"
   data-extended-ass-protected-complete="{{ '1' if ext.protected_existing_complete else '0' }}"
 ></span>
