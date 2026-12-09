@@ -489,3 +489,71 @@ def test_viewer_html_shows_published_vs_attempt_and_partial_overwrite_ui(tmp_pat
         assert "発話が0件のため再生成できません" in empty_html
     finally:
         engine.dispose()
+
+
+def _restore_attrs(html: str) -> tuple[list[dict], str]:
+    import html as html_lib
+    import re
+
+    raw = re.search(r"data-restore-samples='([^']*)'", html).group(1)
+    stale = re.search(r'data-restore-stale="(\d)"', html).group(1)
+    return json.loads(html_lib.unescape(raw)), stale
+
+
+def _restore_html(tmp_path, port, snapshot, state="completed"):
+    service, engine, recording = _make_service(tmp_path, port)
+    _, gen, _ = _seed_segment(engine, recording, srt_text=SAMPLE_SRT)
+    snapshot = {key: (gen if value == "CURRENT" else value) for key, value in snapshot.items()}
+    with engine.begin() as conn:
+        conn.execute(segments.update().where(segments.c.id == "b" * 32).values(
+            extended_ass_state=state, extended_ass_attempt_snapshot_json=json.dumps(snapshot),
+        ))
+    client = TestClient(service.app, base_url=f"http://127.0.0.1:{port}")
+    return engine, client.get(f"/recordings/{'a' * 32}/timeline?seg={'b' * 32}").text
+
+
+def test_viewer_passes_latest_attempt_samples_when_generation_matches(tmp_path):
+    snap = {
+        "speech_generation": "CURRENT", "cue_ids": [2, 1],
+        "samples": [
+            {"cue_id": 2, "start_ms": 0, "end_ms": 1, "duration_ms": 1},
+            {"cue_id": 1, "start_ms": 0, "end_ms": 1, "duration_ms": 1},
+            {"cue_id": 3, "segment_no": 2, "start_ms": 0, "end_ms": 1, "duration_ms": 1},
+        ],
+    }
+    engine, html = _restore_html(tmp_path, 18245, snap)
+    try:
+        items, stale = _restore_attrs(html)
+        # 別区間のサンプル（segment_no あり）は入れず、cue番号順に並ぶ
+        assert [item["cue_id"] for item in items] == [1, 2]
+        assert stale == "0"
+        assert {"start_label", "end_label", "duration_ms", "overlaps", "short", "excerpt"} <= set(items[0])
+    finally:
+        engine.dispose()
+
+
+def test_viewer_does_not_restore_samples_of_other_generation(tmp_path):
+    engine, html = _restore_html(tmp_path, 18246, {"speech_generation": "9-9", "cue_ids": [1, 2]})
+    try:
+        items, stale = _restore_attrs(html)
+        assert items == [] and stale == "1"
+    finally:
+        engine.dispose()
+
+
+def test_viewer_without_attempt_samples_restores_nothing(tmp_path):
+    engine, html = _restore_html(tmp_path, 18247, {"speech_generation": "CURRENT", "cue_ids": []}, state="none")
+    try:
+        assert _restore_attrs(html) == ([], "0")
+    finally:
+        engine.dispose()
+
+
+def test_app_js_prefers_tab_store_and_respects_cleared_mark():
+    from pathlib import Path
+
+    js = (Path(__file__).parents[1] / "src/live_recorder_windows/webui/static/js/app.js").read_text(encoding="utf-8")
+    body = js.split("function currentSamples(meta)", 1)[1].split("function formatSec", 1)[0]
+    # タブの選択（stored）が無いときだけ復元し、空にした印があれば復元しない
+    assert body.index("if (!stored)") < body.index("isSampleCleared") < body.index("meta.restoreItems")
+    assert "return stored.items" in body

@@ -2,7 +2,13 @@
 {% set ext = extended_ass %}
 {% set pub = ext.published %}
 {% set att = ext.attempt %}
+{# 別のタブで選択を復元するための、最新試行のサンプル（世代が一致するものだけ）。 #}
+{% set restore = restore_samples or {"items": [], "stale": false} %}
+{% set restore_items = [] %}
+{% for it in restore["items"] %}{% set _ = restore_items.append({"cue_id": it.cue_id, "start_ms": it.start_ms, "end_ms": it.end_ms, "duration_ms": it.duration_ms, "start_label": it.start_ms|cue, "end_label": it.end_ms|cue, "overlaps": it.overlaps, "short": it.short, "excerpt": it.excerpt}) %}{% endfor %}
 <span hidden
+  data-restore-samples='{{ restore_items|tojson }}'
+  data-restore-stale="{{ '1' if restore["stale"] else '0' }}"
   data-saved-offset="{{ saved_offset }}"
   data-saved-use-shifts="{{ '1' if saved_use_shifts else '0' }}"
   data-segment-id="{{ segment_id }}"

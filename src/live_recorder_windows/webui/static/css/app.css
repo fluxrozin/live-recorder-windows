@@ -824,3 +824,5 @@ details.fold > :not(summary) { margin: 0 18px 14px; }
 .storage-location { margin: 0; }
 .rec-table .who .cell2 { max-width: 360px; }
 .rec-archive-note { max-width: 360px; }
+
+.table-cues .cue-num { white-space: nowrap; margin-top: 2px; overflow-wrap: normal; }

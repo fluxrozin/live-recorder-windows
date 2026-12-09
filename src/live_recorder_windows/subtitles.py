@@ -264,6 +264,45 @@ def _extended_ass_summary(seg: dict, *, speech_cue_total: int, speech_gen: str |
     }
 
 
+def _restorable_samples(seg: dict, speech_cues: list[dict], speech_gen: str | None, overlapping: set[int]) -> dict:
+    """最新の拡張ASS試行に記録された、この区間自身のサンプル。別のタブで選択を復元するために渡す。
+
+    音声字幕の世代が現在と一致するときだけ `items` に入れる。違うときは `stale` で、空のまま通知する。
+    別区間から借りたサンプル（`segment_no` あり）は、この区間の選択へ入れない。
+    """
+    snapshot = _parse_json_dict(seg.get("extended_ass_attempt_snapshot_json")) or {}
+    own_ids: list[int] = []
+    for sample in snapshot.get("samples") or []:
+        if isinstance(sample, dict) and sample.get("segment_no") is None and isinstance(sample.get("cue_id"), int):
+            own_ids.append(sample["cue_id"])
+    if not own_ids:
+        own_ids = [cid for cid in snapshot.get("cue_ids") or [] if isinstance(cid, int)]
+    own_ids = sorted(set(own_ids))
+    if not own_ids:
+        return {"items": [], "stale": False}
+    if not speech_gen or snapshot.get("speech_generation") != speech_gen:
+        return {"items": [], "stale": True}
+    by_index = {int(cue["index"]): cue for cue in speech_cues}
+    items = []
+    for cue_id in own_ids:
+        cue = by_index.get(cue_id)
+        if cue is None:
+            continue
+        duration = int(cue["end_ms"]) - int(cue["start_ms"])
+        if duration <= 0 or duration > EXTENDED_ASS_SAMPLE_MAX_MS:
+            continue
+        items.append({
+            "cue_id": cue_id,
+            "start_ms": int(cue["start_ms"]),
+            "end_ms": int(cue["end_ms"]),
+            "duration_ms": duration,
+            "overlaps": cue_id in overlapping,
+            "short": duration < EXTENDED_ASS_SAMPLE_SHORT_MS,
+            "excerpt": str(cue["text"]).replace("\r", " ").replace("\n", " ")[:48],
+        })
+    return {"items": items, "stale": False}
+
+
 def speech_generation(seg) -> str | None:
     """Return the generation of the committed transcript."""
     row = seg._mapping if hasattr(seg, "_mapping") else seg
@@ -3243,6 +3282,7 @@ class SubtitlePipeline:
             "extended_ass": _extended_ass_summary(
                 seg_dict, speech_cue_total=len(speech_cues), speech_gen=speech_gen, session_active=session_active,
             ),
+            "restore_samples": _restorable_samples(seg_dict, speech_cues, speech_gen, overlapping_cues),
             "siblings": siblings,
         }
 

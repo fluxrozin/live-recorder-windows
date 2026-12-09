@@ -766,7 +766,28 @@
       sessionActive: marker.dataset.extendedAssSessionActive === "1",
       cannotReason: marker.dataset.extendedAssCannotReason || "",
       protectedComplete: marker.dataset.extendedAssProtectedComplete === "1",
+      restoreItems: parseRestoreItems(marker.dataset.restoreSamples),
+      restoreStale: marker.dataset.restoreStale === "1",
     };
+  }
+  function parseRestoreItems(raw) {
+    try {
+      const parsed = JSON.parse(raw || "[]");
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  // 利用者が選択を空にした印。タブごとに持ち、空にしたあとの再読込では最新試行から復元しない。
+  function sampleClearedKey(segmentId) {
+    return `lr:extended-ass-samples-cleared:${segmentId}`;
+  }
+  function isSampleCleared(segmentId) {
+    try {
+      return sessionStorage.getItem(sampleClearedKey(segmentId)) === "1";
+    } catch {
+      return false;
+    }
   }
   function loadSampleStore(segmentId) {
     try {
@@ -783,15 +804,34 @@
     try {
       if (!generation || !items.length) {
         sessionStorage.removeItem(sampleStorageKey(segmentId));
+        // 世代の更新による破棄（generation が空）は印を付けない。利用者が空にしたときだけ印を残す。
+        if (generation) sessionStorage.setItem(sampleClearedKey(segmentId), "1");
       } else {
         sessionStorage.setItem(sampleStorageKey(segmentId), JSON.stringify({ generation, items }));
+        sessionStorage.removeItem(sampleClearedKey(segmentId));
       }
     } catch { /* sessionStorage が使えない環境は無視 */ }
   }
   function currentSamples(meta) {
     if (!meta || !meta.segmentId) return [];
     const stored = loadSampleStore(meta.segmentId);
-    if (!stored) return [];
+    if (!stored) {
+      // このタブに選択が無いときは、最新の拡張ASS試行のサンプルを復元する（世代一致はサーバーで確認済み）。
+      if (isSampleCleared(meta.segmentId)) return [];
+      if (meta.restoreItems.length && meta.generation) {
+        const restored = meta.restoreItems
+          .filter((item) => item && Number.isInteger(item.cue_id) && item.cue_id >= 1)
+          .sort((a, b) => a.cue_id - b.cue_id)
+          .slice(0, SAMPLE_MAX_COUNT);
+        if (restored.length) {
+          saveSampleStore(meta.segmentId, meta.generation, restored);
+          return restored;
+        }
+      } else if (meta.restoreStale) {
+        sampleResetNotice = "音声字幕の世代が更新されたため、前回の試行のサンプルは引き継いでいません。再選択してください。";
+      }
+      return [];
+    }
     if (!meta.generation || stored.generation !== meta.generation) {
       saveSampleStore(meta.segmentId, "", []);
       if (stored.items.length > 0) {
@@ -1033,7 +1073,7 @@
         const meta = viewerMeta();
         if (!meta) return;
         sampleResetNotice = "";
-        saveSampleStore(meta.segmentId, "", []);
+        saveSampleStore(meta.segmentId, meta.generation || "x", []);
         syncExtendedAssSamples();
         return;
       }
