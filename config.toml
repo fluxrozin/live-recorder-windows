@@ -235,7 +235,7 @@ font_name = "EAW CONSOLE"
 # 文字サイズ（1080p基準px、動画の短辺で拡縮）。整数8〜200。再起動。
 speech_font_size = 42
 comment_font_size = 28
-# 縁取り幅・影幅。整数0〜20。再起動。
+# 縁取り幅・影幅（1080p基準の太さ、文字サイズと同じく動画の短辺で拡縮。0超は下限0.5、0は無し）。整数0〜20。再起動。
 outline_width = 2
 shadow_width = 0
 

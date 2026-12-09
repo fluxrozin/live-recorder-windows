@@ -173,6 +173,7 @@ TwitCasting Client ID／Client Secret・Euler Stream API Key・HFトークンは
 | 匿名番号WS再接続基準                                | 整数秒、30（5〜600）                                                    | `comments.twitcasting.anonymous_ws_retry_seconds`、再起動、停止中に運用TOML直接編集                                                                    |
 | 音声子通常実行期限                                  | 整数秒、14400（60〜86400）                                              | `subtitles.speech.advanced.worker_timeout_seconds`、再起動、停止中に運用TOML直接編集                                                                   |
 | ストレージ照合期限／明細上限                        | 整数秒1800（1〜3600）／件数500（1〜10000）                              | `storage.reconciliation.timeout_seconds`／`display_limit`、再起動、停止中に運用TOML直接編集                                                            |
+| 統合ASS・拡張ASSの縁取り幅／影幅                    | 整数2／0（0〜20）、1080p基準の太さ                                      | `subtitles.ass.outline_width`／`shadow_width`、再起動。出力時に文字サイズと同じく動画の短辺÷1080で拡縮（小数2桁まで、0超は下限0.5、0は無し）               |
 | 音声同時推論数                                      | 固定1                                                                   | §7.9、読み取り専用                                                                                                                                     |
 
 <a id="r-11-8-3"></a>

@@ -25,6 +25,7 @@ from .ass_layout import (
     format_ass_cs,
     join_ass_lines,
     line_width_em,
+    scaled_border,
     speech_max_lines,
     speech_stack_height,
     split_speech,
@@ -602,8 +603,8 @@ def render_ass(
     scale = min(width, height) / 1080.0
     speech_fs = max(12, round(int(ass_settings["speech_font_size"]) * scale))
     comment_fs = max(10, round(int(ass_settings["comment_font_size"]) * scale))
-    outline = int(ass_settings["outline_width"])
-    shadow = int(ass_settings["shadow_width"])
+    outline = scaled_border(int(ass_settings["outline_width"]), scale)
+    shadow = scaled_border(int(ass_settings["shadow_width"]), scale)
     font_name = str(ass_settings["font_name"])
     margin_h = max(20, round(width * 0.04))
     margin_v_speech = max(24, round(height * 0.04))
@@ -652,7 +653,9 @@ def render_ass(
         for piece_start, piece_end, piece in _speech_group_pieces(group, speech_lines, speech_em, start_cs, end_cs):
             events.append((piece_start * 10, 0, f"Dialogue: 1,{format_ass_cs(piece_start)},{format_ass_cs(piece_end)},Speech,,0,0,0,,{join_ass_lines(piece)}"))
 
-    # コメントのレーン割当（音声の上側へ折返し行数分の連続レーンを確保、飽和時は決定的に省略数を記録）
+    # コメントのレーン割当（音声の上側へ折返し行数分の連続レーンを確保、飽和時は決定的に省略数を記録）。
+    # 全レーンでも入らない行数のコメントはコメント領域に収まらないので、飽和と同じ扱いにする。
+    # 空きの判定は出力と同じ10ms丸め後の時刻で行う（拡張ASSと同じ基準）。
     lane_step = max(24, round(comment_fs * 1.35))
     lane_cap = 12 if height > width else 8
     max_lanes = max(1, min(lane_cap, (height - top_margin - margin_v_speech - speech_stack) // lane_step))
@@ -665,15 +668,15 @@ def render_ass(
         start = max(0, min(duration_ms - 1, cue["start_ms"]))
         end = max(start + 1, min(duration_ms, cue["end_ms"]))
         lines = wrap_ass_text(text, comment_em)
-        span = max(1, min(max_lanes, len(lines)))
-        lane = _allocate_comment_lane(lane_free_at, start, span)
+        span = max(1, len(lines))
+        start_cs, end_cs = clamp_ass_cs_pair(start, end, duration_ms)
+        lane = None if span > max_lanes else _allocate_comment_lane(lane_free_at, start_cs * 10, span)
         if lane is None:
             omitted += 1
             continue
         for slot in range(lane, lane + span):
-            lane_free_at[slot] = end
+            lane_free_at[slot] = end_cs * 10
         margin_v = margin_v_speech + speech_stack + lane * lane_step
-        start_cs, end_cs = clamp_ass_cs_pair(start, end, duration_ms)
         events.append((start, 1, f"Dialogue: 0,{format_ass_cs(start_cs)},{format_ass_cs(end_cs)},Comment,,0,0,{margin_v},,{join_ass_lines(lines)}"))
 
     if not events:

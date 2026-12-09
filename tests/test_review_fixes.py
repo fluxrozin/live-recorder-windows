@@ -45,11 +45,11 @@ from live_recorder_windows.server import Service, start
 from live_recorder_windows.twitcasting import run_anonymous_ws_helper
 
 
-def _make_sample_mp4(path: Path) -> None:
+def _make_sample_mp4(path: Path, size: str = "160x90") -> None:
     tools = MediaTools.resolve()
     subprocess.run([
         str(tools.ffmpeg), "-hide_banner", "-loglevel", "error", "-y",
-        "-f", "lavfi", "-i", "testsrc=duration=1:size=160x90:rate=15",
+        "-f", "lavfi", "-i", f"testsrc=duration=1:size={size}:rate=15",
         "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(path),
     ], check=True, timeout=30)
@@ -524,7 +524,8 @@ def test_ass_completion_follows_subtitle_inputs_not_comment_collection(tmp_path)
     engine = open_database(tmp_path / "ass_collection.sqlite3", 5000)
     try:
         source = tmp_path / "source.mp4"
-        _make_sample_mp4(source)
+        # 160x90 はコメントレーンが1段だけで、折り返すコメントは省略される。完了判定の確認には使わない。
+        _make_sample_mp4(source, size="320x180")
         now = datetime.now(UTC).isoformat()
         sid = "c" * 32
         with engine.begin() as conn:

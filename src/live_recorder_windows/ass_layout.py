@@ -6,9 +6,17 @@ libass / VSFilter は空白でしか折り返さないため、日本語は生�
 
 from __future__ import annotations
 
+import re
 import unicodedata
+from bisect import bisect_left, bisect_right
+from itertools import accumulate
 
 _LINE_FILL = 0.9
+# 途中で改行しない並び：URL、`@ID`、数字（小数・時刻・桁区切り・百分率）。
+_UNBREAKABLE_RE = re.compile(
+    r"https?://[!-~]+|@[A-Za-z0-9_.:\-]*[A-Za-z0-9_]|[0-9０-９]+(?:[.,:．，：][0-9０-９]+)*[%％]?",
+    re.IGNORECASE,
+)
 # 分割した発話1片の最短表示。全体がこれに満たない場合は均等配分になる。
 _MIN_PIECE_CS = 100
 # この直後は改行位置として優先する（行頭にも置かない）。
@@ -56,23 +64,38 @@ def _clusters(text: str) -> list[str]:
     return out
 
 
-def _cluster_width(cluster: str) -> float:
-    """1クラスタの見かけの幅（全角相当＝1、半角相当＝0.55）。ZWJ連結・結合文字は先頭文字で判定する。"""
+def _cluster_units(cluster: str) -> int:
+    """1クラスタの見かけの幅を1/100文字で返す（全角相当＝100、半角相当＝55）。ZWJ連結・結合文字は先頭文字で判定する。
+
+    整数にするのは、累積幅の引き算で丸め誤差を出さないため。
+    """
     if len(cluster) == 2 and _is_regional_indicator(cluster[0]) and _is_regional_indicator(cluster[1]):
-        return 1.0
+        return 100
     if "\ufe0f" in cluster or "\u20e3" in cluster:
-        return 1.0
-    return 1.0 if unicodedata.east_asian_width(cluster[0]) in {"W", "F", "A"} else 0.55
+        return 100
+    return 100 if unicodedata.east_asian_width(cluster[0]) in {"W", "F", "A"} else 55
+
+
+def _cumulative_units(clusters: list[str]) -> list[int]:
+    """`result[i]` は先頭から i クラスタ分の幅。"""
+    return list(accumulate(map(_cluster_units, clusters), initial=0))
 
 
 def display_width_em(text: str) -> float:
     """見かけの幅の見積もり。ZWJ連結・国旗・絵文字異体字(VS16)・EAW全角/曖昧は1文字幅、結合文字・肌色修飾子は幅0とする。"""
-    return sum(_cluster_width(cluster) for cluster in _clusters(text))
+    return sum(map(_cluster_units, _clusters(text))) / 100
 
 
 def line_width_em(width: int, margin_h: int, font_size: int) -> float:
     """1行に入れる幅。左右余白を除いた幅の約9割。"""
     return max(1.0, (width - margin_h * 2) * _LINE_FILL / max(font_size, 1))
+
+
+def scaled_border(value: int, scale: float) -> str:
+    """1080p基準の縁取り・影の太さを文字サイズと同じ倍率で拡縮する（小数2桁まで、0超は下限0.5）。"""
+    if value <= 0:
+        return "0"
+    return f"{max(0.5, value * scale):.2f}".rstrip("0").rstrip(".")
 
 
 def speech_max_lines(width: int, height: int) -> int:
@@ -88,52 +111,67 @@ def _is_ascii_word(ch: str) -> bool:
     return ch.isascii() and (ch.isalnum() or ch in "'_")
 
 
-def _avoid_opening_bracket_at_end(clusters: list[str], pos: int) -> int:
+def _locked_positions(clusters: list[str], widths: list[int], max_em: float) -> set[int]:
+    """URL・`@ID`・数字の並びの内側にあたる改行位置。1つで1行の幅を超えるものは含めない。"""
+    starts = list(accumulate(map(len, clusters), initial=0))
+    locked: set[int] = set()
+    for match in _UNBREAKABLE_RE.finditer("".join(clusters)):
+        first = bisect_right(starts, match.start()) - 1
+        end = bisect_left(starts, match.end())
+        if widths[end] - widths[first] <= max_em * 100:
+            locked.update(range(first + 1, end))
+    return locked
+
+
+def _avoid_opening_bracket_at_end(clusters: list[str], start: int, pos: int) -> int:
     """開き括弧が行末（pos直前）に残るなら、行頭へ回すため位置を前へ動かす。"""
-    while pos > 1 and clusters[pos - 1] in _OPENING_BRACKETS:
+    while pos > start + 1 and clusters[pos - 1] in _OPENING_BRACKETS:
         pos -= 1
     return pos
 
 
-def _break_position(clusters: list[str], max_em: float) -> int:
-    used = 0.0
-    fit = 0
-    for cluster in clusters:
-        used += _cluster_width(cluster)
-        if used > max_em and not cluster.isspace():
-            break
+def _break_position(
+    clusters: list[str], widths: list[int], locked: set[int], start: int, max_em: float,
+) -> int:
+    """`start` から始まる行を切る位置（次の行の先頭の index）。"""
+    max_units = max_em * 100
+    fit = start
+    while fit < len(clusters) and (widths[fit + 1] - widths[start] <= max_units or clusters[fit].isspace()):
         fit += 1
-    fit = max(1, fit)
+    fit = max(start + 1, fit)
     if fit >= len(clusters):
         return len(clusters)
 
     # 句読点・閉じ括弧・空白の直後。短すぎる行になる位置は使わない。
-    for pos in range(fit, 0, -1):
-        if sum(_cluster_width(c) for c in clusters[:pos]) < max_em * 0.5:
+    for pos in range(fit, start, -1):
+        if widths[pos] - widths[start] < max_units * 0.5:
             break
         prev, nxt = clusters[pos - 1], clusters[pos]
         if (prev in _BREAK_AFTER or prev.isspace()) and not nxt.isspace() and nxt not in _NOT_AT_LINE_START:
-            candidate = _avoid_opening_bracket_at_end(clusters, pos)
-            if candidate > 0:
+            candidate = _avoid_opening_bracket_at_end(clusters, start, pos)
+            if candidate not in locked:
                 return candidate
 
     pos = fit
     if _is_ascii_word(clusters[pos - 1]) and _is_ascii_word(clusters[pos]):
-        start = pos
-        while start > 0 and _is_ascii_word(clusters[start - 1]):
-            start -= 1
-        if start > 0:
-            pos = start
-    while pos > 1 and clusters[pos] in _NOT_AT_LINE_START:
+        word = pos
+        while word > start and _is_ascii_word(clusters[word - 1]):
+            word -= 1
+        if word > start:
+            pos = word
+    while pos > start + 1 and (pos in locked or clusters[pos] in _NOT_AT_LINE_START):
         pos -= 1
-    return max(1, _avoid_opening_bracket_at_end(clusters, pos))
-
-
-def _rstrip_width(clusters: list[str]) -> float:
-    end = len(clusters)
-    while end > 0 and clusters[end - 1].isspace():
-        end -= 1
-    return sum(_cluster_width(c) for c in clusters[:end])
+    pos = _avoid_opening_bracket_at_end(clusters, start, pos)
+    if pos not in locked:
+        return pos
+    # 禁則より、分割しない並びを優先する。手前に切れる位置が無ければ、その並びの後ろで切る。
+    for pos in range(fit, start, -1):
+        if pos not in locked:
+            return pos
+    pos = fit + 1
+    while pos in locked:
+        pos += 1
+    return pos
 
 
 def _rebalance_tail(lines: list[Line], max_em: float) -> list[Line]:
@@ -142,37 +180,42 @@ def _rebalance_tail(lines: list[Line], max_em: float) -> list[Line]:
         return lines
     last_text, _ = lines[-1]
     stripped_last = last_text.rstrip()
-    if not stripped_last or len(stripped_last) > 3:
+    if not stripped_last or len(_clusters(stripped_last)) > 3:
         return lines
     prev_text, _ = lines[-2]
     combined = _clusters(prev_text + last_text)
-    total = sum(_cluster_width(c) for c in combined)
-    target = max(1.0, total / 2)
-    cap = min(max_em, target)
-    pos = _break_position(combined, cap)
-    if pos <= 0 or pos >= len(combined):
+    widths = _cumulative_units(combined)
+    cap = min(max_em, max(1.0, widths[-1] / 200))
+    pos = _break_position(combined, widths, _locked_positions(combined, widths, max_em), 0, cap)
+    if pos >= len(combined):
         return lines
-    if sum(_cluster_width(c) for c in combined[:pos]) > max_em:
-        return lines
-    if _rstrip_width(combined[pos:]) > max_em:
-        return lines
-    new_last = "".join(combined[pos:])
-    if len(new_last.rstrip()) <= 3:
+    if widths[pos] > max_em * 100:
         return lines
     new_first = "".join(combined[:pos])
+    new_last = "".join(combined[pos:])
+    if display_width_em(new_last.rstrip()) > max_em:
+        return lines
+    if len(_clusters(new_last.rstrip())) <= 3:
+        return lines
     return lines[:-2] + [(new_first, True), (new_last, lines[-1][1])]
 
 
 def _wrap_paragraph(paragraph: str, max_em: float, max_lines: int | None) -> list[Line]:
-    rest = _clusters(paragraph)
+    clusters = _clusters(paragraph)
+    widths = _cumulative_units(clusters)
+    locked = _locked_positions(clusters, widths, max_em)
+    end = len(clusters)
+    while end > 0 and clusters[end - 1].isspace():
+        end -= 1
     out: list[Line] = []
-    while _rstrip_width(rest) > max_em:
-        pos = _break_position(rest, max_em)
-        if pos >= len(rest):
+    start = 0
+    while start < end and widths[end] - widths[start] > max_em * 100:
+        pos = _break_position(clusters, widths, locked, start, max_em)
+        if pos >= len(clusters):
             break
-        out.append(("".join(rest[:pos]), True))
-        rest = rest[pos:]
-    out.append(("".join(rest), False))
+        out.append(("".join(clusters[start:pos]), True))
+        start = pos
+    out.append(("".join(clusters[start:]), False))
     if max_lines and 1 < len(out) <= max_lines:
         out = _rebalance_tail(out, max_em)
     return out

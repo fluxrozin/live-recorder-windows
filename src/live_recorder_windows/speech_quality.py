@@ -465,13 +465,18 @@ def abnormal_cue_summaries(cues: list[dict]) -> list[str]:
 
 
 def _flag_overlaps(cues: list[dict]) -> None:
-    ordered = sorted(cues, key=lambda cue: (cue["start_ms"], cue["end_ms"]))
-    for previous, current in zip(ordered, ordered[1:]):
-        if previous["end_ms"] <= current["start_ms"]:
-            continue
-        for cue in (previous, current):
-            if "overlap" not in cue["quality_flags"]:
-                cue["quality_flags"].append("overlap")
+    """時刻が重なるcueすべてに印を付ける（端点接触は含めない）。
+
+    隣どうしではなく、それまでで最も遅い終了のcueと比べる（長いcueに含まれる後続も拾う）。
+    """
+    longest: dict | None = None
+    for current in sorted(cues, key=lambda cue: (cue["start_ms"], cue["end_ms"])):
+        if longest is not None and current["start_ms"] < longest["end_ms"]:
+            for cue in (longest, current):
+                if "overlap" not in cue["quality_flags"]:
+                    cue["quality_flags"].append("overlap")
+        if longest is None or current["end_ms"] > longest["end_ms"]:
+            longest = current
 
 
 def _low_logprob(value: float | None) -> bool:

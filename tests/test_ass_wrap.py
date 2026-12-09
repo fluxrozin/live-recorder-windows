@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from live_recorder_windows.ass_layout import (
     display_width_em,
     join_ass_lines,
@@ -35,6 +37,16 @@ def _dialogues(raw: bytes, style: str) -> list[list[str]]:
     rows = [line[len("Dialogue: "):].split(",", 9) for line in raw.decode("utf-8-sig").splitlines()
             if line.startswith("Dialogue: ")]
     return [row for row in rows if row[3] == style]
+
+
+def _meta() -> ExtendedAssMeta:
+    return ExtendedAssMeta(
+        session_id="s", segment_id="g", segment_no=1, duration_ms=20_000, started_at=None, sync_method=None,
+        speech_generation="1", speech_from_last_good=False, samples=[], srt_state="valid", sync_offset_ms=0,
+        timeline_shift_enabled=False, timeline_shifts=[], media_write_delta_ms=None, received_fallback_count=0,
+        outside_comment_count=0, gap_excluded_comment_count=0, collection_gaps=[], result_kind="completed",
+        partial_reasons=[], sample_quality_issues=[], models_used={}, speech_language="ja", speech_device="cpu",
+    )
 
 
 def _render(text: str, width: int, height: int, end_ms: int = 10_000) -> list[list[str]]:
@@ -107,6 +119,63 @@ def test_comment_wraps_and_reserves_lanes_without_splitting():
     assert int(short_row[7]) - int(long_row[7]) == count * lane_step
     # 縦は発話3行分の上にコメントを置く
     assert int(long_row[7]) == round(1920 * 0.04) + round(42 * 3.8)
+
+
+def _comment_rows(cues: list[tuple[int, int, str]], width: int, height: int) -> tuple[list[list[str]], int]:
+    raw, omitted = render_ass(
+        speech_cues=[], comment_cues=[{"start_ms": s, "end_ms": e, "text": t} for s, e, t in cues],
+        duration_ms=60_000, width=width, height=height, ass_settings=_CFG,
+    )
+    return (_dialogues(raw, "Comment") if raw else []), omitted
+
+
+@pytest.mark.parametrize(("width", "height", "max_lanes"), [(1920, 1080, 8), (1080, 1920, 12)])
+def test_comment_taller_than_all_lanes_is_omitted_not_truncated(width, height, max_lanes):
+    def body(lines: int) -> str:
+        return "\n".join("あ" for _ in range(lines))
+
+    rows, omitted = _comment_rows([(1_000, 6_000, body(max_lanes))], width, height)
+    assert omitted == 0 and len(rows[0][9].split("\\N")) == max_lanes
+    # 1行超えたら、切り詰めも縮小もせず省略数に数える。後続の配置には影響しない
+    rows, omitted = _comment_rows([(1_000, 6_000, body(max_lanes + 1)), (1_000, 6_000, "短い")], width, height)
+    assert omitted == 1 and [row[9] for row in rows] == ["短い"]
+    assert int(rows[0][7]) == max(24, round(height * 0.04)) + round(min(width, height) / 1080 * 42 * (3.8 if height > width else 2.8))
+
+
+@pytest.mark.parametrize(("width", "height"), [(1920, 1080), (1080, 1920)])
+def test_comment_lanes_are_judged_with_the_written_times(width, height):
+    # 1件目は 1.000〜1.012秒。出力は 1.00〜1.01 なので、1.012秒より前の 1.010秒開始でも同じレーンが空く
+    rows, _ = _comment_rows([(1_000, 1_012, "先"), (1_010, 2_000, "後")], width, height)
+    assert [row[1:3] for row in rows] == [["0:00:01.00", "0:00:01.01"], ["0:00:01.01", "0:00:02.00"]]
+    assert rows[0][7] == rows[1][7]
+    # 1件目の終了は丸めて 1.02秒へ延びる。1.015秒開始（出力も 1.02）は空き、1.014秒開始（出力 1.01）は上のレーン
+    rows, _ = _comment_rows([(1_000, 1_016, "先"), (1_014, 2_000, "後")], width, height)
+    assert (rows[0][2], rows[1][1]) == ("0:00:01.02", "0:00:01.01")
+    assert int(rows[1][7]) > int(rows[0][7])
+
+
+@pytest.mark.parametrize(("width", "height", "outline", "shadow", "expected"), [
+    (1920, 1080, 2, 1, ("2", "1")),  # 1080pは従来の出力と同じ
+    (1080, 1920, 2, 0, ("2", "0")),
+    (540, 960, 2, 0, ("1", "0")),
+    (1280, 720, 2, 1, ("1.33", "0.67")),
+    (320, 240, 1, 1, ("0.5", "0.5")),  # 0超は下限0.5
+    (320, 240, 0, 0, ("0", "0")),
+    (3840, 2160, 2, 1, ("4", "2")),
+])
+def test_outline_and_shadow_scale_with_the_video(width, height, outline, shadow, expected):
+    settings = {**_CFG, "outline_width": outline, "shadow_width": shadow}
+    raw, _ = render_ass(
+        speech_cues=[{"start_ms": 0, "end_ms": 1_000, "text": "あ"}], comment_cues=[],
+        duration_ms=1_000, width=width, height=height, ass_settings=settings,
+    )
+    extended = render_extended_ass(
+        meta=_meta(), speech_events=[], note_events=[], comment_events=[],
+        width=width, height=height, ass_settings=settings,
+    )
+    for body in (raw, extended):
+        styles = [line.split(",") for line in body.decode("utf-8-sig").splitlines() if line.startswith("Style: ")]
+        assert [(style[16], style[17]) for style in styles] == [expected, expected]
 
 
 def test_opening_bracket_is_not_left_at_line_end():
@@ -209,15 +278,8 @@ def test_merged_group_split_by_line_cap_starts_each_piece_at_its_own_cue_time():
 def test_extended_ass_split_pieces_are_merged_back_in_viewer():
     speech = "これは長い発話です。" * 12 + "end of a rather long english sentence " * 4 + "終"
     comment = "コメント" * 40
-    meta = ExtendedAssMeta(
-        session_id="s", segment_id="g", segment_no=1, duration_ms=20_000, started_at=None, sync_method=None,
-        speech_generation="1", speech_from_last_good=False, samples=[], srt_state="valid", sync_offset_ms=0,
-        timeline_shift_enabled=False, timeline_shifts=[], media_write_delta_ms=None, received_fallback_count=0,
-        outside_comment_count=0, gap_excluded_comment_count=0, collection_gaps=[], result_kind="completed",
-        partial_reasons=[], sample_quality_issues=[], models_used={}, speech_language="ja", speech_device="cpu",
-    )
     raw = render_extended_ass(
-        meta=meta,
+        meta=_meta(),
         speech_events=[ExtendedSpeechEvent(event_id="E0001", start_ms=1000, end_ms=15_000, text=speech,
                                            standard_cue_id=1)],
         note_events=[],
@@ -243,6 +305,42 @@ def test_rebalance_tail_never_overflows_max_em():
     assert len(lines) == 2
     assert all(display_width_em(line.rstrip()) <= 10.0 for line, _ in lines)
     assert "".join(line for line, _ in lines) == text
+
+
+@pytest.mark.parametrize(("text", "max_em", "expected"), [
+    ("円周率はだいたい3.14です", 9, ["円周率はだいたい", "3.14です"]),
+    ("今日の集合は12:30だよ", 8, ["今日の集合は", "12:30だよ"]),
+    ("再生数が1,000を超えた", 6, ["再生数が", "1,000を超え", "た"]),
+    ("成功率はたぶん50%くらい", 9, ["成功率はたぶん50%", "くらい"]),
+    # 全角の数字・区切り（`．` は本来の優先改行位置）でも並びの中では切らない
+    ("全角の４２．５％も切らない", 7, ["全角の", "４２．５％も切", "らない"]),
+    ("そうだね (配信者 | @user.name_01)", 12, ["そうだね (配信者 | ", "@user.name_01)"]),
+    # `?` はURLの中では改行位置にしない
+    ("詳細はhttps://example.com/a/b?q=1を見て", 18, ["詳細はhttps://example.com/a/b?q=1", "を見て"]),
+    # 並びがちょうど1行を満たすときは、行頭禁則より分割しないことを優先する
+    ("@abcdefghij)", 6.05, ["@abcdefghij", ")"]),
+])
+def test_numbers_ids_and_urls_are_not_broken(text, max_em, expected):
+    assert [line for line, _ in wrap_ass_text(text, max_em)] == expected
+
+
+@pytest.mark.parametrize("text", [
+    "https://example.com/very/long/path/segment?query=abcdef",
+    "@abcdefghijklmnopqrstuvwxyz0123456789",
+    "123,456,789,012,345,678,901",
+])
+def test_unbreakable_run_wider_than_a_line_is_cut_between_characters(text):
+    lines = [line for line, _ in wrap_ass_text(text, 8)]
+    assert len(lines) > 1 and "".join(lines) == text
+    assert all(display_width_em(line) <= 8 for line in lines)
+
+
+def test_balanced_wrap_counts_visible_characters_not_code_points():
+    # 国旗2つはコードポイントでは4だが見た目は2文字なので、短い最終行としてそろえる
+    flags = "\U0001f1ef\U0001f1f5\U0001f1fa\U0001f1f8"
+    assert [line for line, _ in wrap_ass_text("あいうえおかきくけこ" + flags, 10, max_lines=2)] == [
+        "あいうえおか", "きくけこ" + flags,
+    ]
 
 
 def test_speech_group_pieces_never_exceed_end_cs_or_duration():

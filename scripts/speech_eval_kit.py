@@ -2,6 +2,7 @@
 
 録画から約10分の連続音声を切り出し、Silero VAD（CPU・faster-whisper 同梱）の無音で区切った
 評価窓を層別に抽出して、時刻（媒体先頭からのミリ秒）を固定する。cue番号は使わない。
+比較の基準は DB の確定発話（`transcript_json`・`transcript_generation`）から作り、手動出力のSRTは使わない。
 DB は読み取り専用で開き、録画横の公開物は読むだけで変更しない。
 """
 
@@ -22,7 +23,7 @@ import wave
 from pathlib import Path
 
 from live_recorder_windows.extended_ass_view import parse_extended_ass
-from live_recorder_windows.subtitles import parse_srt
+from live_recorder_windows.subtitles import _published_speech_cues, read_transcript, render_speech_srt
 
 RATE = 16_000
 CLIP_MS = 600_000
@@ -67,8 +68,8 @@ def default_data_root() -> Path:
     return Path(os.environ["LOCALAPPDATA"]) / "live-recorder-windows"
 
 
-def read_segment(db: Path, segment_id: str) -> dict:
-    """`segment_id`（前方一致可）の区間を読み取り専用で1件読む。"""
+def read_segment_row(db: Path, segment_id: str) -> dict:
+    """`segment_id`（前方一致可）の区間を読み取り専用で1件読む。本文と世代は同じ行から取る。"""
     connection = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)
     try:
         connection.row_factory = sqlite3.Row
@@ -79,8 +80,13 @@ def read_segment(db: Path, segment_id: str) -> dict:
         connection.close()
     if len(rows) != 1:
         raise SystemExit(f"区間を一意に特定できません（{len(rows)}件）: {segment_id}")
-    segment = dict(rows[0])
-    if segment["speech_state"] != "completed" or not segment["speech_path"]:
+    return dict(rows[0])
+
+
+def read_segment(db: Path, segment_id: str) -> dict:
+    """文字起こしが完了し、確定発話が保存されている区間を読む。"""
+    segment = read_segment_row(db, segment_id)
+    if segment["speech_state"] != "completed" or not (read_transcript(segment) and segment.get("transcript_generation")):
         raise SystemExit(f"音声字幕が完成していません（speech_state={segment['speech_state']}）")
     return segment
 
@@ -109,9 +115,9 @@ def log_cue_diagnostics(log_dir: Path, segment_id: str) -> dict[int, dict]:
 
 
 def baseline_cues(srt_cues: list[dict], diagnostics: dict[int, dict]) -> tuple[list[dict], bool]:
-    """SRT の cue へ診断を添える。診断に無い cue は語時刻と対応できたとみなす。
+    """付帯情報を持たない保存結果の cue へログの診断を添える。診断に無い cue は語時刻と対応できたとみなす。
 
-    診断の番号と時刻が SRT と食い違う場合は別の世代なので使わず、時刻の出所を unknown にする。
+    診断の番号と時刻が cue と食い違う場合は別の世代なので使わず、時刻の出所を unknown にする。
     """
     usable = bool(diagnostics) and all(
         1 <= number <= len(srt_cues)
@@ -401,14 +407,27 @@ def build_regression(sheet: Path, recording: str, cues: list[dict]) -> tuple[lis
 # --- kit ----------------------------------------------------------------------
 
 def _generation(segment: dict) -> str:
-    return f"{segment['speech_volume_id']}-{segment['speech_file_id']}"
+    return str(segment["transcript_generation"])
+
+
+def transcript_baseline(segment: dict, log_dir: Path) -> tuple[list[dict], bytes, bool]:
+    """確定発話から (比較用の cue, 手動出力と同じ内容のSRT, 時刻の出所の有無) を作る。"""
+    duration_ms = int(segment["duration_ms"])
+    published = list(_published_speech_cues(read_transcript(segment), duration_ms))
+    if all("timing_source" in cue for cue in published):
+        cues, diagnosed = [{
+            "start_ms": cue["start_ms"], "end_ms": cue["end_ms"], "text": cue["text"],
+            "timing_source": cue["timing_source"], "quality_flags": list(cue.get("quality_flags") or ()),
+        } for cue in published], True
+    else:
+        cues, diagnosed = baseline_cues(published, log_cue_diagnostics(log_dir, segment["id"]))
+    return cues, render_speech_srt(published, duration_ms), diagnosed
 
 
 def copy_baseline(segment: dict, name: str, baseline_dir: Path, log_dir: Path) -> tuple[list, list, str, bool]:
     """現行の出力を控える（方式A・比較の基準。公開物は読むだけ）。(cue, 拡張ASSの発話, 状態, 診断の有無)。"""
-    srt_path = Path(segment["speech_path"])
-    shutil.copyfile(srt_path, baseline_dir / f"{name}_speech.srt")
-    cues, diagnosed = baseline_cues(parse_srt(srt_path), log_cue_diagnostics(log_dir, segment["id"]))
+    cues, srt, diagnosed = transcript_baseline(segment, log_dir)
+    (baseline_dir / f"{name}_speech.srt").write_bytes(srt)
     _write_json(baseline_dir / f"{name}_cues.json", {"cues": cues})
     events: list[dict] = []
     state = "none"
@@ -529,7 +548,8 @@ def refresh_baseline(out: Path, name: str, *, db: Path, log_dir: Path) -> dict:
             shutil.copyfile(path, sampled / path.name)
     _cues, _events, state, diagnosed = copy_baseline(segment, name, baseline, log_dir)
     recording.update(
-        refreshed=True, speech_generation=_generation(segment), extended_now=state, cue_diagnostics=diagnosed)
+        refreshed=True, speech_source="transcript", speech_generation=_generation(segment), extended_now=state,
+        cue_diagnostics=diagnosed)
     _write_json(out / "windows.json", kit)
     return {"recording": name, "extended": state, "cue_diagnostics": diagnosed}
 
@@ -595,7 +615,8 @@ def run_kit(
     kit["recordings"][name] = {
         "label": label, "segment_id": segment["id"], "source_name": source.stem, "split": split,
         "duration_ms": duration_ms,
-        "width": width, "height": height, "speech_generation": generation, "extended": extended_state,
+        "width": width, "height": height, "speech_source": "transcript", "speech_generation": generation,
+        "extended": extended_state,
         "cue_diagnostics": diagnosed, "seed": seed, "clips": clips,
         "population": population, "allocation": allocation,
         "voiced_ms": voiced_ms, "uncovered_voiced_ms": uncovered,

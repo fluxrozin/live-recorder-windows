@@ -11,6 +11,7 @@ from live_recorder_windows.media import MediaTools, av_skew_ms, finite_seconds, 
 from live_recorder_windows.speech_quality import (
     SpeechCue,
     SpeechWord,
+    _flag_overlaps,
     abnormal_cue_summaries,
     collect_speech_words,
     quality_counts,
@@ -254,6 +255,20 @@ def test_overlap_is_flagged_without_moving_times():
     assert cues[1]["start_ms"] == 2500 and cues[1]["end_ms"] == 4000
     assert "overlap" in cues[0]["quality_flags"]
     assert "overlap" in cues[1]["quality_flags"]
+
+
+@pytest.mark.parametrize(("spans", "flagged"), [
+    # 長いcueに含まれる後続は、隣のcueと離れていても重なり
+    ([(0, 10_000), (1_000, 2_000), (3_000, 4_000)], [True, True, True]),
+    # 端が接するだけなら重なりではない
+    ([(0, 1_000), (1_000, 2_000), (2_000, 3_000)], [False, False, False]),
+    # 同時開始は該当する全件
+    ([(0, 1_000), (0, 2_000), (0, 3_000), (5_000, 6_000)], [True, True, True, False]),
+])
+def test_overlap_flags_compare_with_the_latest_end_so_far(spans, flagged):
+    cues = [{"start_ms": start, "end_ms": end, "quality_flags": []} for start, end in spans]
+    _flag_overlaps(cues)
+    assert [cue["quality_flags"] == ["overlap"] for cue in cues] == flagged
 
 
 def test_long_unaligned_cue_with_idle_words_is_flagged():

@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from live_recorder_windows.extended_ass_render import ExtendedAssMeta, ExtendedSpeechEvent, render_extended_ass
+from live_recorder_windows.subtitles import parse_srt
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -146,13 +147,28 @@ def test_existing_judgements_are_anchored_by_time_and_text(tmp_path):
 
 # --- kit（合成DB・合成音声。FFmpegとVADは差し替え） ------------------------------
 
-def _make_db(path: Path, video: Path, srt: Path, state: str = "completed") -> None:
+CUES = [(1_000, 6_000, "これは合成の発話です"), (10_000, 11_000, "うん"),
+        (20_000, 27_000, "二つめの長い合成発話"), (40_000, 46_000, "最後の合成発話")]
+
+
+def _transcript(cues: list[tuple[int, int, str]], **details) -> str:
+    return json.dumps([
+        {"index": i, "start_ms": s, "end_ms": e, "text": t, **details} for i, (s, e, t) in enumerate(cues, 1)
+    ], ensure_ascii=False)
+
+
+def _make_db(
+    path: Path, video: Path, *, transcript: str | None = None, state: str = "completed", srt: Path | None = None,
+    extended: Path | None = None, generation: str = "11-22",
+) -> None:
     connection = sqlite3.connect(path)
     connection.execute(
         "create table segments (id text, path text, duration_ms int, speech_state text, speech_path text,"
-        " speech_volume_id text, speech_file_id text, extended_ass_path text)")
-    connection.execute("insert into segments values (?,?,?,?,?,?,?,?)",
-                       ("abc_def", str(video), 60_000, state, str(srt), "1", "2", None))
+        " speech_volume_id text, speech_file_id text, extended_ass_path text,"
+        " transcript_json text, transcript_generation text)")
+    connection.execute("insert into segments values (?,?,?,?,?,?,?,?,?,?)", (
+        "abc_def", str(video), 60_000, state, str(srt) if srt else None, "1" if srt else None, "2" if srt else None,
+        str(extended) if extended else None, _transcript(CUES) if transcript is None else transcript, generation))
     connection.commit()
     connection.close()
 
@@ -171,17 +187,18 @@ def built_kit(tmp_path, monkeypatch):
     monkeypatch.setattr(MediaTools, "resolve", classmethod(lambda cls, _dir="": FakeTools()))
     base = [(1_000, 6_000), (10_000, 11_000), (20_000, 27_000), (40_000, 46_000)]
     monkeypatch.setattr(kit_tool, "vad_chunks", lambda _wav: (base, base))
-    srt = tmp_path / "source_speech.srt"
-    _write_srt(srt, [(1_000, 6_000, "これは合成の発話です"), (10_000, 11_000, "うん"),
-                     (20_000, 27_000, "二つめの長い合成発話"), (40_000, 46_000, "最後の合成発話")])
     db = tmp_path / "test.sqlite3"
-    _make_db(db, tmp_path / "video.mp4", srt)
+    _make_db(db, tmp_path / "video.mp4")  # 手動のSRTは出力していない
     out = tmp_path / "kit"
-    report = kit_tool.run_kit(
-        out, "solo", "abc", quota=8, split="dev", boundary=2, db=db, log_dir=tmp_path,
+    report = _build(out, db, tmp_path)
+    return {"out": out, "report": report, "db": db, "tmp": tmp_path}
+
+
+def _build(out: Path, db: Path, log_dir: Path) -> dict:
+    return kit_tool.run_kit(
+        out, "solo", "abc", quota=8, split="dev", boundary=2, db=db, log_dir=log_dir,
         ffmpeg_bin="", judge_sheet=None, seed=1,
     )
-    return {"out": out, "report": report, "db": db, "tmp": tmp_path, "srt": srt}
 
 
 def test_kit_fixes_window_times_without_cue_numbers_and_never_rebuilds(built_kit):
@@ -196,9 +213,83 @@ def test_kit_fixes_window_times_without_cue_numbers_and_never_rebuilds(built_kit
         kit_tool.run_kit(out, "solo", "abc", quota=8, split="dev", boundary=2, db=built_kit["db"], log_dir=tmp_path,
                          ffmpeg_bin="", judge_sheet=None, seed=2)
     running = tmp_path / "running.sqlite3"
-    _make_db(running, tmp_path / "video.mp4", built_kit["srt"], state="running")
+    _make_db(running, tmp_path / "video.mp4", state="running")
     with pytest.raises(SystemExit, match="完成していません"):
         kit_tool.read_segment(running, "abc")
+
+
+def test_kit_builds_from_the_transcript_without_any_exported_srt(built_kit):
+    out = built_kit["out"]
+    assert [(c["start_ms"], c["end_ms"], c["text"]) for c in parse_srt(out / "baseline" / "solo_speech.srt")] == CUES
+    recording = kit_tool.load_kit(out)["recordings"]["solo"]
+    assert (recording["speech_source"], recording["speech_generation"], recording["extended"]) == (
+        "transcript", "11-22", "none")
+
+
+@pytest.mark.parametrize(("ass_generation", "state"), [("11-22", "current"), ("1-2", "stale")])
+def test_kit_uses_the_transcript_when_the_exported_srt_is_older(built_kit, ass_generation, state):
+    tmp_path = built_kit["tmp"]
+    old_srt = tmp_path / "old_speech.srt"
+    _write_srt(old_srt, [(1_000, 6_000, "作り直す前の本文")])
+    extended = tmp_path / "video.ass"
+    _write_ass(extended, [(1_000, 6_000, "unknown")])  # ヘッダーの入力世代は 1-2（SRTのファイルIDと同じ）
+    if ass_generation != "1-2":
+        text = extended.read_text(encoding="utf-8-sig").replace("speech_generation=1-2", f"speech_generation={ass_generation}")
+        extended.write_text(text, encoding="utf-8-sig")
+    db = tmp_path / "newer.sqlite3"
+    _make_db(db, tmp_path / "video.mp4", srt=old_srt, extended=extended,
+             transcript=_transcript(CUES, timing_source="segment", quality_flags=["high_no_speech"], words=[]))
+    out = tmp_path / "kit2"
+    report = _build(out, db, tmp_path)
+    baseline = (out / "baseline" / "solo_speech.srt").read_text(encoding="utf-8")
+    assert "これは合成の発話です" in baseline and "作り直す前" not in baseline
+    # 時刻の出所と品質フラグはDBから取る（ログは無い）
+    cues = json.loads((out / "baseline" / "solo_cues.json").read_text(encoding="utf-8"))["cues"]
+    assert report["cue_diagnostics"] and {c["timing_source"] for c in cues} == {"segment"}
+    assert cues[0]["quality_flags"] == ["high_no_speech"] and "words" not in cues[0]
+    assert report["extended"] == state
+
+
+def test_old_kit_records_are_still_readable_and_refreshable(built_kit):
+    out, tmp_path = built_kit["out"], built_kit["tmp"]
+    # 旧版の評価キット：SRTを控えにし、世代はSRTのボリュームIDとファイルID。speech_source は無い。
+    kit = kit_tool.load_kit(out)
+    del kit["recordings"]["solo"]["speech_source"]
+    kit["recordings"]["solo"]["speech_generation"] = "1-2"
+    (out / "windows.json").write_text(json.dumps(kit, ensure_ascii=False), encoding="utf-8")
+    old = [(s, e, "旧版の控え") for s, e, _ in CUES]
+    _write_srt(out / "baseline" / "solo_speech.srt", old)
+
+    before = score_tool.run_score(out, None, out / "baseline", replicates=50)
+    assert before["automatic"]["A"]["cues"] == len(old)
+    tool.build_label_page(out, out / "labelpage.html")
+    assert "旧版の控え" in (out / "labelpage.html").read_text(encoding="utf-8")
+    existing = len(kit["windows"])
+    # 旧版の控えから固定時の候補窓を再現できる（合成素材は全候補を抽出済みなので追加は0）
+    assert kit_tool.expand_kit(out, "solo", quota=existing + 1)["windows"] == existing
+
+    kit_tool.refresh_baseline(out, "solo", db=built_kit["db"], log_dir=tmp_path)
+    recording = kit_tool.load_kit(out)["recordings"]["solo"]
+    assert (recording["speech_source"], recording["speech_generation"]) == ("transcript", "11-22")
+    assert "旧版の控え" in (out / "baseline-sampled" / "solo_speech.srt").read_text(encoding="utf-8")
+    assert "これは合成の発話です" in (out / "baseline" / "solo_speech.srt").read_text(encoding="utf-8")
+
+
+def test_extended_ass_check_compares_with_the_transcript_and_its_generation(tmp_path, capsys):
+    extended = tmp_path / "video.ass"
+    _write_ass(extended, [(1_000, 6_000, "unknown")])
+    cues = _transcript([(1_000, 6_000, "合成")])
+    current, newer = tmp_path / "current.sqlite3", tmp_path / "newer.sqlite3"
+    # 直近の再認識が失敗しても、確定発話と世代が合えば照合できる
+    _make_db(current, tmp_path / "v.mp4", transcript=cues, generation="1-2", state="failed")
+    _make_db(newer, tmp_path / "v.mp4", transcript=cues, generation="3-4")
+    assert ext_tool.main(["check", str(extended), "--segment", "abc", "--db", str(current)]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["ok"] and result["speech_generation_matches"] and result["standard_cues"] == 1
+    assert ext_tool.main(["check", str(extended), "--segment", "abc", "--db", str(newer)]) == 1
+    assert json.loads(capsys.readouterr().out)["speech_generation_matches"] is False
+    with pytest.raises(SystemExit):
+        ext_tool.main(["check", str(extended)])
 
 
 def test_label_page_embeds_audio_and_hides_sampling_information(built_kit):

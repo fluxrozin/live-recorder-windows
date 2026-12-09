@@ -11,6 +11,7 @@ from .ass_layout import (
     clamp_ass_cs_pair,
     join_ass_lines,
     line_width_em,
+    scaled_border,
     speech_max_lines,
     speech_stack_height,
     split_speech,
@@ -411,8 +412,8 @@ def render_extended_ass(
     scale = min(width, height) / 1080.0
     speech_fs = max(12, round(int(ass_settings["speech_font_size"]) * scale))
     comment_fs = max(10, round(int(ass_settings["comment_font_size"]) * scale))
-    outline = int(ass_settings["outline_width"])
-    shadow = int(ass_settings["shadow_width"])
+    outline = scaled_border(int(ass_settings["outline_width"]), scale)
+    shadow = scaled_border(int(ass_settings["shadow_width"]), scale)
     font_name = str(ass_settings["font_name"])
     margin_h = max(20, round(width * 0.04))
     margin_v_speech = max(24, round(height * 0.04))

@@ -1,10 +1,11 @@
 """拡張ASSの段階B評価用の開発ツール（製品経路外・ローカル処理のみ・読取専用）。
 
-docs/extended-ass-design.md#extended-ass-eval の比較試験に使う。生成済みの拡張ASSと
-通常字幕だけを読み、ファイル・DB・録画を変更しない。外部通信・推論は行わない。
+docs/extended-ass-design.md#extended-ass-eval の比較試験に使う。生成済みの拡張ASSと、
+DBの確定発話（読み取り専用）か保存済みのSRTを読み、ファイル・DB・録画を変更しない。外部通信・推論は行わない。
 
 サブコマンド:
-  check     標準音声cueとコメントの非消失・二重発話カウントの不変条件を検査する
+  check     標準音声cueとコメントの非消失・二重発話カウントの不変条件を検査する。--segment はDBの確定発話と
+            比べ、拡張ASSの入力世代と文字起こしの世代も照合する。--speech-srt は保存済みの記録との比較
   stats     話者帰属・不確実性フラグ・重複発話の件数と時間を集計する（TSE検討の判断材料）
   template  人手の正解付け用CSV（UTF-8 BOM）を出力する
   score     正解付け済みCSVから誤帰属率・回収率・誤追加率を対で算出する。--windows を指定すると、
@@ -23,7 +24,7 @@ from pathlib import Path
 
 from live_recorder_windows.extended_ass_render import escape_ass_text
 from live_recorder_windows.extended_ass_view import parse_extended_ass
-from live_recorder_windows.subtitles import parse_srt
+from live_recorder_windows.subtitles import parse_srt, read_transcript
 
 SHORT_MS = 1_500
 TRUTH_VALUES = {"T", "O", "M", "N", "?"}
@@ -71,22 +72,30 @@ def _ratio(num: int, den: int) -> float | None:
 
 # --- check -----------------------------------------------------------------
 
-def run_check(ass_path: Path, speech_srt: Path, comment_srt: Path | None) -> dict:
-    _header, events, _ = _read_ass(ass_path)
+def run_check(
+    ass_path: Path, speech_srt: Path | None, comment_srt: Path | None, *, segment: dict | None = None,
+) -> dict:
+    """segment（DBの区間の行）を渡すとその確定発話を、無ければ speech_srt を標準cueとする。"""
+    header, events, _ = _read_ass(ass_path)
     speech = _speech(events)
-    srt_cues = parse_srt(speech_srt)
+    if segment is None:
+        standard = parse_srt(speech_srt)
+    else:
+        standard = read_transcript(segment)
+        if standard is None:
+            raise ValueError("DBに確定発話がありません")
     by_cue: dict[int, list[dict]] = {}
     for event in speech:
         if event["cue_id"] is not None:
             by_cue.setdefault(event["cue_id"], []).append(event)
-    missing = sorted(c["index"] for c in srt_cues if c["index"] not in by_cue)
-    unknown = sorted(cid for cid in by_cue if cid not in {c["index"] for c in srt_cues})
+    missing = sorted(c["index"] for c in standard if c["index"] not in by_cue)
+    unknown = sorted(cid for cid in by_cue if cid not in {c["index"] for c in standard})
     double = sorted(
         cid for cid, rows in by_cue.items()
         if len(rows) > 1 and not all(r["op"] in ("split", "partial_complement") for r in rows)
     )
     text_mismatch = []
-    for cue in srt_cues:
+    for cue in standard:
         rows = by_cue.get(cue["index"], [])
         expected = escape_ass_text(cue["text"]).replace("\\N", "\n").strip()
         for event in rows:
@@ -107,7 +116,7 @@ def run_check(ass_path: Path, speech_srt: Path, comment_srt: Path | None) -> dic
             if len(origs) != 1 or origs[0]["body"] != expected or "".join(expected.split()) not in body:
                 text_mismatch.append(cue["index"])
     result = {
-        "speech_srt_cues": len(srt_cues),
+        "standard_cues": len(standard),
         "missing_standard_cues": missing,
         "unknown_cue_ids": unknown,
         "double_counted_cues": double,
@@ -117,7 +126,13 @@ def run_check(ass_path: Path, speech_srt: Path, comment_srt: Path | None) -> dic
     if comment_srt is not None:
         result["comment_srt_cues"] = len(parse_srt(comment_srt))
         result["comment_count_diff"] = result["comment_events"] - result["comment_srt_cues"]
-    result["ok"] = not (missing or unknown or double or text_mismatch or result.get("comment_count_diff"))
+    if segment is not None:
+        # 世代が違えば別の文字起こしから作った拡張ASSなので、cueの対応は成り立たない。
+        result["speech_generation_matches"] = header.get("speech_generation") == segment.get("transcript_generation")
+    result["ok"] = not (
+        missing or unknown or double or text_mismatch or result.get("comment_count_diff")
+        or result.get("speech_generation_matches") is False
+    )
     return result
 
 
@@ -293,7 +308,10 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("check")
     p.add_argument("ass", type=Path)
-    p.add_argument("--speech-srt", type=Path, required=True)
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument("--segment", help="DBの区間ID（前方一致可）。確定発話と世代を照合する")
+    source.add_argument("--speech-srt", type=Path, help="保存済みの記録と比べる場合の音声SRT")
+    p.add_argument("--db", type=Path, help="--segment で読むDB（既定は現在ユーザーのDB。読み取り専用で開く）")
     p.add_argument("--comment-srt", type=Path)
     p = sub.add_parser("stats")
     p.add_argument("ass", type=Path)
@@ -342,7 +360,16 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     if args.command == "check":
-        result = run_check(args.ass, args.speech_srt, args.comment_srt)
+        segment = None
+        if args.segment is not None:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from speech_eval_kit import default_data_root, read_segment_row
+
+            segment = read_segment_row(args.db or default_data_root() / "data" / "live-recorder.sqlite3", args.segment)
+        try:
+            result = run_check(args.ass, args.speech_srt, args.comment_srt, segment=segment)
+        except ValueError as exc:
+            parser.error(str(exc))
     elif args.command == "stats":
         result = run_stats(args.ass)
     else:

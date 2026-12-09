@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import json
 import struct
+import sys
 import wave
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import sqlalchemy as sa
 
-from live_recorder_windows import extended_ass_audio, subtitles
+from live_recorder_windows import extended_ass_audio, extended_ass_worker, subtitles
 from live_recorder_windows.database import segments
 from live_recorder_windows.extended_ass_audio import l2_normalize
 from live_recorder_windows.extended_ass_render import ExtendedAssMeta, render_extended_ass
@@ -217,3 +220,47 @@ def test_worker_uses_external_clips_as_reference(tmp_path):
     assert std[1]["speaker_role"] == "target_candidate"  # 自区間のcueはサンプル扱いにしない
     assert std[3]["speaker_id"] != "T01"
     assert all(e["cue_id"] < extended_ass_audio.EXTERNAL_SAMPLE_KEY_BASE for e in res["standard_events"])
+
+
+def test_external_samples_do_not_reload_models(tmp_path, monkeypatch):
+    """別区間サンプルが複数あってもモデルの読込は各1回で、使い回しの有無で結果は変わらない。"""
+    loads: list[str] = []
+
+    class FakeSession:
+        def __init__(self, path, sess_options=None, providers=None):
+            self.path = str(path)
+            loads.append(Path(self.path).name)
+
+        def get_inputs(self):
+            return [SimpleNamespace(name="input")]
+
+        def run(self, _out, feeds):
+            if "py" in self.path:
+                logits = np.zeros((1, 50, 7), dtype=np.float32)
+                logits[0, :, 1] = 4.0
+                return [logits]
+            return [np.array([[1.0, float(feeds["input"].shape[1] % 7), 0.0, 0.0]], dtype=np.float32)]
+
+    monkeypatch.setitem(sys.modules, "onnxruntime", SimpleNamespace(
+        InferenceSession=FakeSession, SessionOptions=lambda: SimpleNamespace()))
+    wav = tmp_path / "x.wav"
+    _write_wav(wav, 12_000)
+    clips = []
+    for index in range(1, 6):
+        clip = tmp_path / f"sample_{index}.wav"
+        _write_wav(clip, 2000 + index * 500)
+        clips.append({"key": extended_ass_audio.EXTERNAL_SAMPLE_KEY_BASE + index, "wav": str(clip)})
+    request = {
+        "standard_cues": [{"index": 1, "start_ms": 0, "end_ms": 5000, "text": "発話"}], "sample_ids": [],
+        "duration_ms": 12_000, "external_samples": clips,
+        "pyannote_model_file": "py.onnx", "wespeaker_model_file": "ws.onnx", "whisper_model_dir": "w",
+        "language": "ja", "device": "cpu", "compute_type": "int8",
+    }
+
+    shared = run_worker_pipeline(wav, request, reasr_fn=lambda *_a, **_k: [])
+    assert sorted(loads) == ["py.onnx", "ws.onnx"]
+
+    loads.clear()
+    monkeypatch.setattr(extended_ass_worker, "_shared_sessions", nullcontext)
+    assert run_worker_pipeline(wav, request, reasr_fn=lambda *_a, **_k: []) == shared
+    assert loads.count("py.onnx") == 6 and loads.count("ws.onnx") == 6

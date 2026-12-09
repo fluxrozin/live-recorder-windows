@@ -8,6 +8,8 @@ import json
 import os
 import sys
 import wave
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 import numpy as np
@@ -56,11 +58,36 @@ def _cpu_session(ort, model_file: Path):
     return ort.InferenceSession(str(model_file), sess_options=options, providers=["CPUExecutionProvider"])
 
 
+_SHARED_SESSIONS: ContextVar[dict | None] = ContextVar("shared_cpu_sessions", default=None)
+
+
+@contextmanager
+def _shared_sessions():
+    """範囲内では同じモデルのCPUセッションを作り直さず、抜けるときにまとめて解放する。"""
+    cache: dict = {}
+    token = _SHARED_SESSIONS.set(cache)
+    try:
+        yield
+    finally:
+        _SHARED_SESSIONS.reset(token)
+        cache.clear()
+        gc.collect()
+
+
+def _session_for(ort, model_file: Path):
+    cache = _SHARED_SESSIONS.get()
+    if cache is None:
+        return _cpu_session(ort, model_file)
+    if model_file not in cache:
+        cache[model_file] = _cpu_session(ort, model_file)
+    return cache[model_file]
+
+
 def _run_pyannote_timeline(wav_path: Path, model_file: Path, duration_ms: int) -> tuple[np.ndarray, np.ndarray, float]:
     """CPU上の pyannote-seg-3 で全編の (speech_prob, overlap_prob, frame_ms) を算出する。"""
     import onnxruntime as ort
 
-    sess = _cpu_session(ort, model_file)
+    sess = _session_for(ort, model_file)
     try:
         input_name = sess.get_inputs()[0].name
         # 10秒窓・5秒ステップで全編をスライス推論してフレーム単位で平均統合する
@@ -109,7 +136,7 @@ def _extract_embeddings(
     """CPU上の WeSpeaker ResNet34-LM で指定区間群の L2 正規化256次元埋め込みを抽出する。"""
     import onnxruntime as ort
 
-    sess = _cpu_session(ort, model_file)
+    sess = _session_for(ort, model_file)
     try:
         input_name = sess.get_inputs()[0].name
         out: dict[int, np.ndarray] = {}
@@ -251,72 +278,74 @@ def run_worker_pipeline(
     pyannote_file = Path(request["pyannote_model_file"])
     wespeaker_file = Path(request["wespeaker_model_file"])
 
-    # Stage 1: CPU pyannote-seg-3
-    speech_prob, overlap_prob, frame_ms = pyannote_fn(wav_path, pyannote_file, duration_ms)
+    # 第1・2段階（別区間サンプルを含む）はモデルを1回ずつ読み、再ASRの前に解放する
+    with _shared_sessions():
+        # Stage 1: CPU pyannote-seg-3
+        speech_prob, overlap_prob, frame_ms = pyannote_fn(wav_path, pyannote_file, duration_ms)
 
-    overlap_ratios: dict[int, float] = {}
-    n_ov = len(overlap_prob)
-    for cue in cues:
-        cid = int(cue["index"])
-        if n_ov == 0:
-            overlap_ratios[cid] = 0.0
-            continue
-        sf = max(0, min(n_ov - 1, int(cue["start_ms"] / frame_ms)))
-        ef = max(sf + 1, min(n_ov, int(cue["end_ms"] / frame_ms) + 1))
-        overlap_ratios[cid] = float(np.mean(overlap_prob[sf:ef] >= 0.5)) if ef > sf else 0.0
+        overlap_ratios: dict[int, float] = {}
+        n_ov = len(overlap_prob)
+        for cue in cues:
+            cid = int(cue["index"])
+            if n_ov == 0:
+                overlap_ratios[cid] = 0.0
+                continue
+            sf = max(0, min(n_ov - 1, int(cue["start_ms"] / frame_ms)))
+            ef = max(sf + 1, min(n_ov, int(cue["end_ms"] / frame_ms) + 1))
+            overlap_ratios[cid] = float(np.mean(overlap_prob[sf:ef] >= 0.5)) if ef > sf else 0.0
 
-    # Stage 2: CPU WeSpeaker ResNet34-LM（標準cue＋>=4s cueの発話量均等な前後半サブウィンドウ）。
-    # 有効発話長（pyannote 発話フレーム合計）は参照サンプルの極短判定に使う。
-    spans = [(int(c["index"]), int(c["start_ms"]), int(c["end_ms"])) for c in cues]
-    speech_ms_by_cue = {
-        int(c["index"]): effective_speech_ms(int(c["start_ms"]), int(c["end_ms"]), speech_prob, frame_ms)
-        for c in cues
-    }
-    half_spans: list[tuple[int, int, int]] = []
-    half_map: dict[int, tuple[int, int]] = {}
-    next_key = -1
-    for cue in cues:
-        cid = int(cue["index"])
-        halves = speech_balanced_halves(int(cue["start_ms"]), int(cue["end_ms"]), speech_prob, frame_ms)
-        if halves is not None:
-            (s1, e1), (s2, e2) = halves
-            k1, k2 = next_key, next_key - 1
-            next_key -= 2
-            half_spans.append((k1, s1, e1))
-            half_spans.append((k2, s2, e2))
-            half_map[cid] = (k1, k2)
-    all_embs = embed_fn(wav_path, wespeaker_file, spans + half_spans)
-    cue_embs = {k: v for k, v in all_embs.items() if k >= 1}
-    sub_embs = {
-        cid: (all_embs[k1], all_embs[k2])
-        for cid, (k1, k2) in half_map.items()
-        if k1 in all_embs and k2 in all_embs
-    }
+        # Stage 2: CPU WeSpeaker ResNet34-LM（標準cue＋>=4s cueの発話量均等な前後半サブウィンドウ）。
+        # 有効発話長（pyannote 発話フレーム合計）は参照サンプルの極短判定に使う。
+        spans = [(int(c["index"]), int(c["start_ms"]), int(c["end_ms"])) for c in cues]
+        speech_ms_by_cue = {
+            int(c["index"]): effective_speech_ms(int(c["start_ms"]), int(c["end_ms"]), speech_prob, frame_ms)
+            for c in cues
+        }
+        half_spans: list[tuple[int, int, int]] = []
+        half_map: dict[int, tuple[int, int]] = {}
+        next_key = -1
+        for cue in cues:
+            cid = int(cue["index"])
+            halves = speech_balanced_halves(int(cue["start_ms"]), int(cue["end_ms"]), speech_prob, frame_ms)
+            if halves is not None:
+                (s1, e1), (s2, e2) = halves
+                k1, k2 = next_key, next_key - 1
+                next_key -= 2
+                half_spans.append((k1, s1, e1))
+                half_spans.append((k2, s2, e2))
+                half_map[cid] = (k1, k2)
+        all_embs = embed_fn(wav_path, wespeaker_file, spans + half_spans)
+        cue_embs = {k: v for k, v in all_embs.items() if k >= 1}
+        sub_embs = {
+            cid: (all_embs[k1], all_embs[k2])
+            for cid, (k1, k2) in half_map.items()
+            if k1 in all_embs and k2 in all_embs
+        }
 
-    # 同じ録画の別区間から切り出した参照サンプル（1件1WAV、0ms起点）。参照と品質検査にだけ使う
-    external_cues: dict[int, dict] = {}
-    for item in request.get("external_samples") or []:
-        key = int(item["key"])
-        clip = Path(item["wav"])
-        clip_ms = wav_duration_ms(clip)
-        if clip_ms <= 0:
-            continue
-        clip_prob, _clip_overlap, clip_frame = pyannote_fn(clip, pyannote_file, clip_ms)
-        external_cues[key] = {"index": key, "start_ms": 0, "end_ms": clip_ms, "text": ""}
-        speech_ms_by_cue[key] = effective_speech_ms(0, clip_ms, clip_prob, clip_frame)
-        clip_spans = [(key, 0, clip_ms)]
-        halves = speech_balanced_halves(0, clip_ms, clip_prob, clip_frame)
-        if halves is not None:
-            (s1, e1), (s2, e2) = halves
-            k1, k2 = next_key, next_key - 1
-            next_key -= 2
-            clip_spans += [(k1, s1, e1), (k2, s2, e2)]
-        clip_embs = embed_fn(clip, wespeaker_file, clip_spans)
-        if key in clip_embs:
-            cue_embs[key] = clip_embs[key]
-        if halves is not None and k1 in clip_embs and k2 in clip_embs:
-            sub_embs[key] = (clip_embs[k1], clip_embs[k2])
-        sample_ids.append(key)
+        # 同じ録画の別区間から切り出した参照サンプル（1件1WAV、0ms起点）。参照と品質検査にだけ使う
+        external_cues: dict[int, dict] = {}
+        for item in request.get("external_samples") or []:
+            key = int(item["key"])
+            clip = Path(item["wav"])
+            clip_ms = wav_duration_ms(clip)
+            if clip_ms <= 0:
+                continue
+            clip_prob, _clip_overlap, clip_frame = pyannote_fn(clip, pyannote_file, clip_ms)
+            external_cues[key] = {"index": key, "start_ms": 0, "end_ms": clip_ms, "text": ""}
+            speech_ms_by_cue[key] = effective_speech_ms(0, clip_ms, clip_prob, clip_frame)
+            clip_spans = [(key, 0, clip_ms)]
+            halves = speech_balanced_halves(0, clip_ms, clip_prob, clip_frame)
+            if halves is not None:
+                (s1, e1), (s2, e2) = halves
+                k1, k2 = next_key, next_key - 1
+                next_key -= 2
+                clip_spans += [(k1, s1, e1), (k2, s2, e2)]
+            clip_embs = embed_fn(clip, wespeaker_file, clip_spans)
+            if key in clip_embs:
+                cue_embs[key] = clip_embs[key]
+            if halves is not None and k1 in clip_embs and k2 in clip_embs:
+                sub_embs[key] = (clip_embs[k1], clip_embs[k2])
+            sample_ids.append(key)
 
     attr_result = attribute_standard_cues(
         cues=cues,
