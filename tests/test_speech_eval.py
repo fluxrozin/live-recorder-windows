@@ -517,3 +517,25 @@ def test_regression_gate_cli_passes_on_improvement_and_fails_on_regression(tmp_p
     assert rc_ng == 1 and ng_out["regression_gate"]["passed"] is False
     assert "text.cer" in ng_out["regression_gate"]["regressed"]
     assert "boundary.start_median_ms" in ng_out["regression_gate"]["regressed"]
+
+
+def test_speaker_values_penalizes_missed_window_instead_of_dropping_it():
+    method = score_tool.Method()
+    method.events["r"] = []  # イベントが0件（完全欠落）
+    window = {"id": "w1", "recording": "r", "start_ms": 1000, "end_ms": 4000, "weight": 1.0}
+    values = score_tool.speaker_values(window, {"speaker": "T"}, method)
+    assert values["target_recall"] == (0, 3000)
+    assert values["speaker_recall"] == (0, 3000)
+    assert values["speaker_missed_window_rate"] == (1, 1)
+
+
+def test_regression_gate_rejects_empty_and_all_insufficient_results():
+    empty = score_tool.regression_gate({})
+    assert empty["passed"] is False and empty["checked"] == []
+    all_insuff = score_tool.regression_gate({
+        "text": {"cer": {"verdict": "件数不足"}},
+        "boundary": {"start_median_ms": {"verdict": "件数不足"}},
+    })
+    assert all_insuff["passed"] is False
+    assert set(all_insuff["insufficient"]) == {"text.cer", "boundary.start_median_ms"}
+

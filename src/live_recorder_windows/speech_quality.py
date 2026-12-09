@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import unicodedata
 from bisect import bisect_left, bisect_right
@@ -105,12 +106,13 @@ def keep_stable(cues: list[SpeechCue]) -> tuple[list[SpeechCue], dict[str, int]]
 
     for cue in cues:
         text = cue.text.strip()
-        if not text or cue.end <= cue.start:
+        if not text or not math.isfinite(cue.start) or not math.isfinite(cue.end) or cue.end <= cue.start:
             continue
-        if cue.compression_ratio > _MAX_COMPRESSION_RATIO:
+        no_speech_prob = cue.no_speech_prob if math.isfinite(cue.no_speech_prob) else 1.0
+        if not math.isfinite(cue.compression_ratio) or cue.compression_ratio > _MAX_COMPRESSION_RATIO:
             _drop("high_compression")
             continue
-        if _low_logprob(cue.avg_logprob) and cue.no_speech_prob >= _HIGH_NO_SPEECH:
+        if _low_logprob(cue.avg_logprob) and no_speech_prob >= _HIGH_NO_SPEECH:
             _drop("low_logprob_no_speech")
             continue
         if not _has_lexical(text):
@@ -119,13 +121,13 @@ def keep_stable(cues: list[SpeechCue]) -> tuple[list[SpeechCue], dict[str, int]]
         if _normalize(text) in _HALLUCINATIONS:
             _drop("stock_phrase")
             continue
-        if cue.no_speech_prob >= _HIGH_NO_SPEECH and _normalize(text) in _CONDITIONAL_STOCK_PHRASES:
+        if no_speech_prob >= _HIGH_NO_SPEECH and _normalize(text) in _CONDITIONAL_STOCK_PHRASES:
             _drop("stock_phrase_no_speech")
             continue
-        if _clause_repeats(text, cue.no_speech_prob):
+        if _clause_repeats(text, no_speech_prob):
             _drop("repeated_clause")
             continue
-        if _char_loop(text, cue.no_speech_prob):
+        if _char_loop(text, no_speech_prob):
             _drop("char_loop")
             continue
         if previous == text and cue.start - previous_end < _REPEAT_WINDOW:

@@ -165,3 +165,65 @@ def test_align_cue_times_falls_back_to_current_times_on_any_failure(monkeypatch)
     # 区間が取れない・本文が空のときも、子を起動せず今の時刻のまま
     assert pipe._align_cue_times(Path("a.wav"), CUES, None, "seg", threading.Event(), 10.0) == CUES
     assert pipe._align_cue_times(Path("a.wav"), CUES, [], "seg", threading.Event(), 10.0) == CUES
+
+
+def test_align_cue_times_propagates_halt_without_fallback(monkeypatch):
+    import pytest
+
+    from live_recorder_windows.media import MediaInterrupted
+
+    pipe = _pipeline(monkeypatch=monkeypatch)
+    halt = threading.Event()
+    halt.set()
+    with pytest.raises(MediaInterrupted):
+        pipe._align_cue_times(Path("a.wav"), CUES, [[0.5, 3.5], [4.5, 6.5]], "seg", halt, 10.0)
+
+    active = threading.Event()
+
+    def interrupt_child(*_args):
+        active.set()
+        raise MediaInterrupted("停止要求により字幕の時刻合わせを中断しました")
+
+    monkeypatch.setattr(pipe, "_run_align_child", interrupt_child, raising=False)
+    with pytest.raises(MediaInterrupted):
+        pipe._align_cue_times(Path("a.wav"), CUES, [[0.5, 3.5], [4.5, 6.5]], "seg", active, 10.0)
+
+
+def test_align_language_passed_and_blank_language_skipped(monkeypatch):
+    from live_recorder_windows import align_worker
+
+    monkeypatch.setattr(speech_realign, "environment_ready", lambda: True)
+    models = SimpleNamespace(is_ready=lambda name: name == ALIGN_MODEL)
+    assert subtitles._alignment_skip_reason(models, "cuda", "")
+    assert subtitles._alignment_skip_reason(models, "cuda", "auto")
+    assert subtitles._alignment_skip_reason(models, "cuda", "en") is None
+
+    seen: list[tuple[str, str]] = []
+
+    class FakeInputs(dict):
+        def to(self, *_a, **_k):
+            return self
+
+    class FakeProcessor:
+        def apply_transcription_request(self, _audio, *, language):
+            seen.append(("req", language))
+            return FakeInputs(input_features="f", attention_mask="m", audio_chunk_index=[0])
+
+        def align_word_timestamps(self, _texts, _logits, _mask, *, language, audio_chunk_index):
+            seen.append(("align", language))
+            return [{"chunks": [{"text": "hello", "timestamp": [0.1, 0.5]}]}]
+
+    class FakeTorch:
+        def inference_mode(self):
+            from contextlib import nullcontext
+            return nullcontext()
+
+    fake_model = SimpleNamespace(
+        device="cuda", dtype="bf16",
+        model=SimpleNamespace(encoder=lambda *_a, **_k: "enc"),
+        get_alignment_logits=lambda *_a, **_k: "logits",
+    )
+    out = align_worker.align_chunk(FakeTorch(), FakeProcessor(), fake_model, [0.0], "hello", language="en")
+    assert out == [["hello", 0.1, 0.5]]
+    assert seen == [("req", "en"), ("align", "en")]
+

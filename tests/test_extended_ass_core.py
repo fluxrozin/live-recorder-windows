@@ -1054,3 +1054,54 @@ def test_split_boundary_skips_a_small_kana_but_keeps_a_later_word_boundary():
     assert split_boundary_candidates(cue=cue, words=words) == [
         {"boundary_ms": 3000, "left_text": "いいなぁ", "right_text": "次の話です"}
     ]
+
+
+def test_external_sample_overlap_ratio_is_evaluated_in_worker(tmp_path):
+    """別区間参照サンプルでも pyannote の重なり率を破棄せず品質検査へ渡す。"""
+    import wave
+
+    import numpy as np
+
+    from live_recorder_windows.extended_ass_worker import run_worker_pipeline
+
+    def _make_wav(path: Path, seconds: float = 4.0) -> Path:
+        with wave.open(str(path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(b"\x00\x00" * int(16000 * seconds))
+        return path
+
+    main_wav = _make_wav(tmp_path / "main.wav", 6.0)
+    ext_wav = _make_wav(tmp_path / "ext.wav", 4.0)
+
+    def fake_pyannote(path: Path, _model: Path, dur_ms: int):
+        n = max(1, int(dur_ms / 16.0))
+        speech = np.ones(n, dtype=np.float32)
+        overlap = np.ones(n, dtype=np.float32) if path == ext_wav else np.zeros(n, dtype=np.float32)
+        return speech, overlap, 16.0
+
+    def fake_embed(_path: Path, _model: Path, spans):
+        return {key: np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32) for key, _s, _e in spans}
+
+    request = {
+        "pyannote_model_file": str(tmp_path / "p.onnx"),
+        "wespeaker_model_file": str(tmp_path / "w.onnx"),
+        "whisper_model_dir": str(tmp_path / "whisper"),
+        "language": "ja",
+        "device": "cpu",
+        "compute_type": "int8",
+        "standard_cues": [{"index": 1, "start_ms": 0, "end_ms": 3000, "text": "こんにちは"}],
+        "sample_ids": [],
+        "external_samples": [{"key": 100001, "wav": str(ext_wav)}],
+        "duration_ms": 6000,
+    }
+    out = run_worker_pipeline(
+        main_wav,
+        request,
+        pyannote_fn=fake_pyannote,
+        embed_fn=fake_embed,
+        reasr_fn=lambda *_a, **_k: [],
+    )
+    assert any(issue["cue_id"] == 100001 and issue["kind"] == "mixed" for issue in out["sample_quality_issues"])
+

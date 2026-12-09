@@ -838,6 +838,7 @@ def evaluate_sample_quality(
     subwindow_embeddings: dict[int, tuple[np.ndarray, np.ndarray]] | None = None,
     ref_target: np.ndarray | None = None,
     speech_ms: dict[int, int] | None = None,
+    overlap_ratios: dict[int, float] | None = None,
 ) -> list[dict]:
     """参照サンプルの有効長・話者切替・LOO一貫性・対抗クラスタ優位を検査し異常一覧を返す。
 
@@ -857,6 +858,12 @@ def evaluate_sample_quality(
             dur = int(speech_ms[cid])
         if dur < SAMPLE_MIN_SPEECH_MS:
             issues.append({"cue_id": cid, "kind": "too_short", "reason": f"有効発話長が不足しています（{dur}ms）"})
+            continue
+        if overlap_ratios and float(overlap_ratios.get(cid, 0.0)) >= 0.35:
+            issues.append({
+                "cue_id": cid, "kind": "mixed",
+                "reason": f"他話者との重なりが多い区間です（{round(float(overlap_ratios[cid]) * 100)}%）",
+            })
             continue
         if subwindow_embeddings and cid in subwindow_embeddings:
             first_v, second_v = subwindow_embeddings[cid]
@@ -1017,6 +1024,7 @@ def attribute_standard_cues(
             subwindow_embeddings=subwindow_embeddings,
             ref_target=ref_target,
             speech_ms=speech_ms,
+            overlap_ratios=overlap_ratios,
         )
         if not issues:
             break

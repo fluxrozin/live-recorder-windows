@@ -104,7 +104,7 @@ def test_media_refuses_a_missing_ffmpeg_pair_and_keeps_audio_skew_finite(tmp_pat
     with pytest.raises(FileNotFoundError):
         MediaTools.resolve(str(tmp_path))
     assert speech_audio_filter(30).startswith("adelay=30")
-    assert speech_audio_filter(-30).startswith("atrim=start=0.030")
+    assert speech_audio_filter(-30).startswith("asetpts=PTS-STARTPTS,atrim=start=0.030")
     assert speech_audio_filter(0) == "aresample=async=1:osr=16000"
     assert finite_seconds("nan") is None
     assert finite_seconds("not-a-number") is None

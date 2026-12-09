@@ -592,7 +592,7 @@ class MediaTools:
         payload = self._probe_json(source, [
             "-select_streams", selector,
             "-show_entries", "packet=pts_time",
-            "-read_intervals", "0%+#16",
+            "-read_intervals", "%+#16",
         ], timeout)
         packets = payload.get("packets") if isinstance(payload, dict) else None
         if not packets:
@@ -638,7 +638,8 @@ def speech_audio_filter(skew_ms: int) -> str:
     if skew_ms > 20:
         return f"adelay={skew_ms}:all=1,{resample}"
     if skew_ms < -20:
-        return f"atrim=start={(-skew_ms) / 1000:.3f},asetpts=PTS-STARTPTS,{resample}"
+        # 入力音声の初期PTSが0以外でも正しく先頭から切り詰められるよう、atrim の前後で PTS を0基準へ揃える。
+        return f"asetpts=PTS-STARTPTS,atrim=start={(-skew_ms) / 1000:.3f},asetpts=PTS-STARTPTS,{resample}"
     return resample
 
 

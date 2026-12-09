@@ -334,9 +334,12 @@ def run_worker_pipeline(
             clip_ms = wav_duration_ms(clip)
             if clip_ms <= 0:
                 continue
-            clip_prob, _clip_overlap, clip_frame = pyannote_fn(clip, pyannote_file, clip_ms)
+            clip_prob, clip_overlap, clip_frame = pyannote_fn(clip, pyannote_file, clip_ms)
             external_cues[key] = {"index": key, "start_ms": 0, "end_ms": clip_ms, "text": ""}
             speech_ms_by_cue[key] = effective_speech_ms(0, clip_ms, clip_prob, clip_frame)
+            overlap_ratios[key] = (
+                float(np.mean(clip_overlap >= 0.5)) if len(clip_overlap) > 0 else 0.0
+            )
             clip_spans = [(key, 0, clip_ms)]
             halves = speech_balanced_halves(0, clip_ms, clip_prob, clip_frame)
             if halves is not None:

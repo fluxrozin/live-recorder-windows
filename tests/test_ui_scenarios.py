@@ -94,7 +94,7 @@ def test_recordings_list_matrix_need_views_and_search(tmp_path):
         multi = ui_fixture.MULTI_SESSION
         page = client.get("/recordings").text
         assert f'data-session="{multi}"' in page and "3 区間" in page
-        assert "音声SRT：失敗 1/3" in page  # 完了・失敗・処理中の3区間は失敗が優先
+        assert "文字起こし：失敗 1/3" in page  # 完了・失敗・処理中の3区間は失敗が優先
         assert "統合ASS：保留 1/3" in page  # 保留は処理中より優先（利用者の対応が要る）
         counts = re.search(r'need=attention"[^>]*>要対応<span class="n">(\d+)</span>', page)
         assert counts and int(counts.group(1)) >= 1

@@ -191,7 +191,19 @@ def speaker_values(window: dict, label: dict, method: Method) -> dict[str, tuple
             ms[speaker_group(event)] += event["end_ms"] - event["start_ms"]
     total = sum(ms.values())
     if not total:
-        return {}
+        # 発話がある窓でイベントが0件（完全欠落）のとき、空辞書で分母から除外すると
+        # recall が過大評価される。窓長を分母にして recall=0 を計上し、欠落率も記録する。
+        window_ms = max(1, int(window["end_ms"]) - int(window["start_ms"]))
+        values = {
+            "speaker_misattribution": (0, 0),
+            "speaker_recall": (0, window_ms),
+            "unk_abstention": (0, 0),
+            "target_misattribution": (0, 0),
+            "speaker_missed_window_rate": (1, 1),
+        }
+        if truth == "T":
+            values["target_recall"] = (0, window_ms)
+        return values
     wrong = ms["S0x"] if truth == "T" else ms["T01"]
     right = ms["T01"] if truth == "T" else ms["S0x"]
     values = {
@@ -199,6 +211,7 @@ def speaker_values(window: dict, label: dict, method: Method) -> dict[str, tuple
         "speaker_recall": (right, total),
         "unk_abstention": (ms["UNK"], total),
         "target_misattribution": (ms["T01"] if truth == "O" else 0, ms["T01"]),
+        "speaker_missed_window_rate": (0, 1),
     }
     if truth == "T":
         values["target_recall"] = (ms["T01"], total)
@@ -255,7 +268,7 @@ def alignment_values(window: dict, method: Method) -> dict[str, tuple[float, flo
 
 LOWER_IS_BETTER = {
     "cer", "insertion_rate", "deletion_rate", "hallucinated_window_rate", "missed_window_rate",
-    "speaker_misattribution", "target_misattribution",
+    "speaker_misattribution", "target_misattribution", "speaker_missed_window_rate",
     "start_median_ms", "start_p75_ms", "start_p95_ms", "start_max_ms",
     "end_median_ms", "end_p75_ms", "end_p95_ms", "end_max_ms",
     "start_ge_1000ms_count", "end_ge_1000ms_count", "edges_ge_1000ms_count",
@@ -693,6 +706,7 @@ def regression_gate(
     """2方式比較の結果で主要指標に「悪化」判定が無いかを検査する最小回帰ゲート。"""
     checked: list[str] = []
     regressed: list[str] = []
+    insufficient: list[str] = []
     for section, name in metrics:
         entry = (score_result.get(section) or {}).get(name)
         if not isinstance(entry, dict) or "verdict" not in entry:
@@ -701,7 +715,10 @@ def regression_gate(
         checked.append(label)
         if entry["verdict"] == "悪化":
             regressed.append(label)
-    return {"passed": not regressed, "regressed": regressed, "checked": checked}
+        elif entry["verdict"] == "件数不足":
+            insufficient.append(label)
+    passed = bool(checked) and not regressed and len(insufficient) < len(checked)
+    return {"passed": passed, "regressed": regressed, "insufficient": insufficient, "checked": checked}
 
 
 # --- score ----------------------------------------------------------------------

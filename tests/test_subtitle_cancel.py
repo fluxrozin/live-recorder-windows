@@ -308,3 +308,28 @@ def test_pages_swap_the_start_button_for_cancel_while_active(tmp_path):
         assert 'data-extended-ass-session-active="1"' in timeline
     finally:
         engine.dispose()
+
+
+def test_failed_speech_regen_preserves_committed_model_metadata(tmp_path):
+    """再生成が失敗しても、保持された前回正常版の model/language/device を新設定で上書きしない（SYS-01）。"""
+    service, engine, _, _, _, _ = _setup(tmp_path, 18360)
+    try:
+        with engine.begin() as conn:
+            conn.execute(segments.update().where(segments.c.id == SEG1).values(
+                speech_state="pending",
+                speech_model="large-v3",
+                speech_language="ja",
+                speech_device="cuda",
+            ))
+        service.settings["subtitles"]["speech"]["speech_model"] = "large-v3-turbo"
+        service.settings["subtitles"]["speech"]["speech_language"] = "en"
+        service.settings["subtitles"]["speech"]["speech_device"] = "cpu"
+        service.subtitles.transcribe_fn = lambda *_a: ("failed", [], "合成失敗")
+
+        result = service.subtitles.run_speech_for_segment(SEG1)
+        assert result["speech_state"] == "failed"
+        row = _row(engine)
+        assert (row.speech_model, row.speech_language, row.speech_device) == ("large-v3", "ja", "cuda")
+    finally:
+        engine.dispose()
+

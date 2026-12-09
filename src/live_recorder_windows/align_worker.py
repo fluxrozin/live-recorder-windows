@@ -27,9 +27,9 @@ def _load_wav(path: str):
     return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0 if raw else np.zeros(0, dtype=np.float32)
 
 
-def align_chunk(torch, processor, model, audio, text: str) -> list[list]:
+def align_chunk(torch, processor, model, audio, text: str, language: str = "ja") -> list[list]:
     """1区間の語の時刻 [[語, 開始, 終了]]。処理は評価の `asr_bench_pipeline.realign` と同じ。"""
-    inputs = processor.apply_transcription_request(audio, language="ja")
+    inputs = processor.apply_transcription_request(audio, language=language)
     index = inputs.get("audio_chunk_index")
     inputs = inputs.to(model.device, dtype=model.dtype)
     with torch.inference_mode():
@@ -37,7 +37,7 @@ def align_chunk(torch, processor, model, audio, text: str) -> list[list]:
             inputs["input_features"], attention_mask=inputs["attention_mask"], output_hidden_states=True)
         logits = model.get_alignment_logits(encoded, inputs["input_features"], inputs["attention_mask"])
     timed = processor.align_word_timestamps(
-        [text], logits, inputs["attention_mask"], language="ja", audio_chunk_index=index)
+        [text], logits, inputs["attention_mask"], language=language, audio_chunk_index=index)
     return [[w["text"], float(w["timestamp"][0]), float(w["timestamp"][1])] for w in timed[0]["chunks"]]
 
 
@@ -69,6 +69,7 @@ def main() -> int:
     loaded = time.perf_counter()
     try:
         request = json.loads(Path(request_path).read_text(encoding="utf-8"))
+        language = str(request.get("language") or "ja").strip() or "ja"
         audio = _load_wav(wav_path)
         torch.cuda.reset_peak_memory_stats()
         results, failed = [], 0
@@ -77,7 +78,7 @@ def main() -> int:
             piece = audio[round(float(chunk["start"]) * RATE):round(float(chunk["end"]) * RATE)]
             if piece.size and str(chunk["text"]).strip():
                 try:
-                    words = align_chunk(torch, processor, model, piece, str(chunk["text"]))
+                    words = align_chunk(torch, processor, model, piece, str(chunk["text"]), language=language)
                 except Exception as exc:
                     # 本文は出さず、種類だけ残す。この区間だけ語を空にし、残りは続ける。
                     sys.stderr.write(f"alignment failed for one chunk: {type(exc).__name__}\n")

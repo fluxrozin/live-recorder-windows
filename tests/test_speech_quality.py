@@ -558,7 +558,7 @@ def test_all_filtered_hallucinations_resolve_as_empty_not_dropped(tmp_path, monk
     finally:
         engine.dispose()
     assert "ochl" not in speech_audio_filter(47)
-    assert speech_audio_filter(-47) == "atrim=start=0.047,asetpts=PTS-STARTPTS,aresample=async=1:osr=16000"
+    assert speech_audio_filter(-47) == "asetpts=PTS-STARTPTS,atrim=start=0.047,asetpts=PTS-STARTPTS,aresample=async=1:osr=16000"
     assert av_skew_ms(0.0, 0.047) == 47
     assert av_skew_ms(1.0, 0.9) == -100
     assert av_skew_ms(None, 0.047) == 0
@@ -863,3 +863,19 @@ def test_looks_repetitive_shares_the_filter_definition():
     assert looks_repetitive("えっと、そうそう、そうそう、そうそう") is True
     assert looks_repetitive("今日はいい天気です" * 3) is True
     assert looks_repetitive("今日はいい天気ですね") is False
+
+
+def test_keep_stable_rejects_non_finite_metrics():
+    from live_recorder_windows.speech_quality import keep_stable
+
+    cues = [
+        SpeechCue(0.0, 2.0, "正常な発話", compression_ratio=float("nan"), avg_logprob=-0.2, no_speech_prob=0.1),
+        SpeechCue(2.0, 4.0, "ご視聴ありがとうございました", compression_ratio=1.0, avg_logprob=-0.2, no_speech_prob=float("nan")),
+        SpeechCue(float("nan"), 6.0, "不正な開始時刻", compression_ratio=1.0, avg_logprob=-0.2, no_speech_prob=0.1),
+        SpeechCue(6.0, 8.0, "残る発話", compression_ratio=1.0, avg_logprob=-0.2, no_speech_prob=0.1),
+    ]
+    kept, counts = keep_stable(cues)
+    assert [c.text for c in kept] == ["残る発話"]
+    assert counts["high_compression"] == 1
+    assert counts["stock_phrase_no_speech"] == 1
+

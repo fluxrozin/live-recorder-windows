@@ -128,10 +128,12 @@ _CANCEL_COLUMNS = {
 }
 
 
-def _alignment_skip_reason(models, device: str) -> str | None:
+def _alignment_skip_reason(models, device: str, language: str = "ja") -> str | None:
     """時刻合わせを行わない理由。行うときは None。未準備・CPU 選択でも音声字幕の生成は止めない。"""
     if device != "cuda":
         return "CPU選択のため省略"
+    if not language or language == "auto":
+        return "認識言語が未指定のため省略"
     if not speech_realign.environment_ready():
         return "整列用の別実行環境（align-env）が未作成"
     if models is None or not models.is_ready(ALIGN_MODEL):
@@ -1496,11 +1498,14 @@ class SubtitlePipeline:
             device = speech_cfg["speech_device"]
             started_m = time.monotonic()
             now_iso = datetime.now(UTC).isoformat()
+            has_existing_committed = seg.transcript_json is not None or bool(seg.speech_path)
+            start_values: dict[str, object] = {
+                "speech_state": "running", "speech_error": None, "speech_updated_at": now_iso,
+            }
+            if not has_existing_committed:
+                start_values.update(speech_model=model_name, speech_language=language, speech_device=device)
             with self.engine.begin() as connection:
-                connection.execute(segments.update().where(segments.c.id == seg_id).values(
-                    speech_state="running", speech_model=model_name, speech_language=language,
-                    speech_device=device, speech_error=None, speech_updated_at=now_iso,
-                ))
+                connection.execute(segments.update().where(segments.c.id == seg_id).values(**start_values))
             cancel = self._register_cancel("speech", seg_id)
             self.events.notify("speech", "dashboard")
         video_path = Path(seg.path)
@@ -1541,7 +1546,9 @@ class SubtitlePipeline:
             except (OSError, TypeError, ValueError) as exc:
                 status, reason = "failed", str(exc)
             if status == "no_audio":
-                return self._finish_speech_empty(seg, reason, started_m)
+                return self._finish_speech_empty(
+                    seg, reason, started_m, model_name=model_name, language=language, device=device,
+                )
             elapsed_ms = round((time.monotonic() - started_m) * 1000)
             now_iso = datetime.now(UTC).isoformat()
             if status == "interrupted":
@@ -1577,7 +1584,9 @@ class SubtitlePipeline:
                     ))
                 return {"segment_id": seg_id, "speech_state": "failed", "error": hold_reason}
             if plan == "empty":
-                return self._finish_speech_empty(seg, None, started_m)
+                return self._finish_speech_empty(
+                    seg, None, started_m, model_name=model_name, language=language, device=device,
+                )
             published = list(_published_speech_cues(cues, int(seg.duration_ms or 0)))
             transcript = []
             for index, cue in enumerate(published, 1):
@@ -1589,23 +1598,39 @@ class SubtitlePipeline:
             # 診断は元時刻（raw_start_ms 等、保存しない）も出すため、保存前のcueを渡す。
             for summary in abnormal_cue_summaries(published):
                 logger.info("音声cue診断 segment=%s %s", seg_id, summary)
-            return self._commit_transcript(seg, transcript, elapsed_ms, now_iso)
+            return self._commit_transcript(
+                seg, transcript, elapsed_ms, now_iso, model_name=model_name, language=language, device=device,
+            )
 
-    def _commit_transcript(self, seg, cues, elapsed_ms: int, now_iso: str, reason: str | None = None) -> dict:
+    def _commit_transcript(
+        self, seg, cues, elapsed_ms: int, now_iso: str, reason: str | None = None, *,
+        model_name: str | None = None, language: str | None = None, device: str | None = None,
+    ) -> dict:
         state = "completed" if cues else "empty"
+        values: dict[str, object] = {
+            "speech_state": state, "transcript_json": json.dumps(cues, ensure_ascii=False, separators=(",", ":")),
+            "transcript_generation": new_transcript_generation(), "speech_cue_count": len(cues),
+            "speech_duration_ms": elapsed_ms, "speech_error": reason, "speech_updated_at": now_iso,
+            "speech_last_good_at": now_iso, "ass_needs_regen": True, "ass_state": "pending",
+            "extended_ass_needs_regen": bool(seg.extended_ass_path) or bool(seg.extended_ass_needs_regen),
+        }
+        if model_name is not None:
+            values["speech_model"] = model_name
+        if language is not None:
+            values["speech_language"] = language
+        if device is not None:
+            values["speech_device"] = device
         with self.engine.begin() as connection:
-            connection.execute(segments.update().where(segments.c.id == seg.id).values(
-                speech_state=state, transcript_json=json.dumps(cues, ensure_ascii=False, separators=(",", ":")),
-                transcript_generation=new_transcript_generation(), speech_cue_count=len(cues),
-                speech_duration_ms=elapsed_ms, speech_error=reason, speech_updated_at=now_iso,
-                speech_last_good_at=now_iso, ass_needs_regen=True, ass_state="pending",
-                extended_ass_needs_regen=bool(seg.extended_ass_path) or bool(seg.extended_ass_needs_regen),
-            ))
+            connection.execute(segments.update().where(segments.c.id == seg.id).values(**values))
         return {"segment_id": seg.id, "speech_state": state, "cues": len(cues)}
 
-    def _finish_speech_empty(self, seg, reason: str | None, started_m: float) -> dict:
+    def _finish_speech_empty(
+        self, seg, reason: str | None, started_m: float, *,
+        model_name: str | None = None, language: str | None = None, device: str | None = None,
+    ) -> dict:
         return self._commit_transcript(
             seg, [], round((time.monotonic() - started_m) * 1000), datetime.now(UTC).isoformat(), reason,
+            model_name=model_name, language=language, device=device,
         )
 
     def _run_worker_subprocess(
@@ -1626,7 +1651,7 @@ class SubtitlePipeline:
             "vad_parameters": self.settings["subtitles"]["speech"]["vad"],
         }
         # cue の時刻の付け直し（別実行環境とモデルを明示的に準備した場合だけ。CPU 選択時は行わない）
-        align_skip = _alignment_skip_reason(self.models, device)
+        align_skip = _alignment_skip_reason(self.models, device, language)
         if align_skip is None:
             params["align_chunks"] = True
         else:
@@ -1723,12 +1748,27 @@ class SubtitlePipeline:
             log_speech_timings(segment_id, payload, extract_ms=extract_ms, child_ms=child_ms)
             if align_skip is None and cues and not halt.is_set():
                 # 認識の子プロセスは終了済み。GPU は順に使う（音声認識と同時には使わない）。
-                cues = self._align_cue_times(wav, cues, payload.get("align_chunks"), segment_id, halt, timeout)
+                try:
+                    cues = self._align_cue_times(
+                        wav, cues, payload.get("align_chunks"), segment_id, halt, timeout, language=language,
+                    )
+                except MediaInterrupted as exc:
+                    return "interrupted", [], str(exc)
+                if reason == "word_timestamps_skipped" and any(
+                    c.get("timing_aligner") == speech_realign.ALIGNER_LABEL for c in cues
+                ):
+                    reason = ""
+            if halt.is_set():
+                return "interrupted", [], "停止要求により音声認識を中断しました"
             return "completed", cues, reason
 
     # ------------------------------------------------------------ 字幕の時刻合わせ（#subtitle-alignment）
-    def _align_cue_times(self, wav: Path, cues: list[dict], chunks, segment_id: str, halt, timeout: float) -> list[dict]:
+    def _align_cue_times(
+        self, wav: Path, cues: list[dict], chunks, segment_id: str, halt, timeout: float, *, language: str = "ja",
+    ) -> list[dict]:
         """cue の本文と区切りは変えず、開始・終了だけを強制整列の時刻にする。失敗は今の時刻のまま続ける。"""
+        if halt.is_set():
+            raise MediaInterrupted("停止要求により字幕の時刻合わせを中断しました")
         try:
             if not isinstance(chunks, list) or not chunks:
                 raise ValueError("整列の区間を取得できません")
@@ -1736,11 +1776,13 @@ class SubtitlePipeline:
             targets = [row for row in rows if speech_realign.letters(row["text"])]
             if not targets:
                 raise ValueError("整列する本文がありません")
-            result = self._run_align_child(wav, targets, segment_id, halt, timeout)
+            result = self._run_align_child(wav, targets, segment_id, halt, timeout, language)
             for row, aligned in zip(targets, result["chunks"]):
                 row["words"] = aligned.get("words") or []
             retimed, counts = speech_realign.retime(cues, rows)
             retimed = reflag_after_retime(retimed)
+        except MediaInterrupted:
+            raise
         except Exception as exc:
             logger.warning("字幕の時刻合わせに失敗したため、現在の時刻のままにします segment=%s: %s", segment_id, exc)
             return cues
@@ -1751,11 +1793,16 @@ class SubtitlePipeline:
         )
         return retimed
 
-    def _run_align_child(self, wav: Path, targets: list[dict], segment_id: str, halt, timeout: float) -> dict:
-        """別実行環境の `align_worker` を起動して語時刻を得る。失敗・中断・期限超過は例外にする（本文は出さない）。"""
+    def _run_align_child(
+        self, wav: Path, targets: list[dict], segment_id: str, halt, timeout: float, language: str = "ja",
+    ) -> dict:
+        """別実行環境の `align_worker` を起動して語時刻を得る。失敗・期限超過は例外、停止要求は MediaInterrupted にする。"""
         request = wav.with_name("align-request.json")
         request.write_text(json.dumps(
-            {"chunks": [{"start": r["start"], "end": r["end"], "text": r["text"]} for r in targets]},
+            {
+                "language": language,
+                "chunks": [{"start": r["start"], "end": r["end"], "text": r["text"]} for r in targets],
+            },
             ensure_ascii=False,
         ), encoding="utf-8")
         out_file, err_file = wav.with_name("align-stdout.json"), wav.with_name("align-stderr.txt")
@@ -1778,7 +1825,9 @@ class SubtitlePipeline:
                             proc.wait(timeout=5)
                         except subprocess.TimeoutExpired:
                             proc.kill()
-                        raise RuntimeError("停止要求により中断しました" if halt.is_set() else "期限を超過しました")
+                        if halt.is_set():
+                            raise MediaInterrupted("停止要求により字幕の時刻合わせを中断しました")
+                        raise RuntimeError("期限を超過しました")
                     halt.wait(0.1)
         finally:
             if job.handle:

@@ -157,13 +157,15 @@ def _segment_cue(seg, bounds: tuple[float, float], index: int):
 
     raw_logprob = getattr(seg, "avg_logprob", None)
     logprob = float(raw_logprob) if raw_logprob is not None else None
+    raw_compression = float(getattr(seg, "compression_ratio", 0.0) or 0.0)
+    raw_no_speech = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
     return SpeechCue(
         start=bounds[0],
         end=bounds[1],
         text=(seg.text or "").strip(),
-        compression_ratio=float(getattr(seg, "compression_ratio", 0.0) or 0.0),
+        compression_ratio=raw_compression if math.isfinite(raw_compression) else float("inf"),
         avg_logprob=logprob if logprob is not None and math.isfinite(logprob) else None,
-        no_speech_prob=float(getattr(seg, "no_speech_prob", 0.0) or 0.0),
+        no_speech_prob=raw_no_speech if math.isfinite(raw_no_speech) else 1.0,
         segment=index,
     )
 
