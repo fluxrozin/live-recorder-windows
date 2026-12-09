@@ -43,6 +43,7 @@
             {% if row.sample_flagged %}<span class="flag flag-warn">サンプル品質異常</span>{% endif %}
             {% if row.speaker_short %}<span class="flag" title="1.5秒未満の短い発話のため、声で話者を判定できませんでした">短発話で判定保留</span>{% elif row.speaker_uncertain %}<span class="flag">話者不確実</span>{% endif %}
             {% if row.asr_uncertain %}<span class="flag">認識不確実</span>{% endif %}
+            {{ ui.review_flags(row.review, row.asr_logprob) }}
             {% if row.overlap %}<span class="flag">重なり</span>{% endif %}
             {% if row.ambiguous %}<span class="flag flag-warn">競合</span>{% endif %}
             {% if row.sim_target is not none %}<span class="flag num" title="声の埋め込みコサイン類似度（対象参照 st / 対抗話者 so）">st={{ "%.2f"|format(row.sim_target) }}{% if row.sim_other is not none %} / so={{ "%.2f"|format(row.sim_other) }}{% endif %}</span>{% endif %}

@@ -33,6 +33,7 @@
       <option value="all"{{ ' selected' if op == 'all' }}>すべての処理</option>
       <option value="edited"{{ ' selected' if op == 'edited' }}>分割・補完・新規のみ</option>
       <option value="uncertain"{{ ' selected' if op == 'uncertain' }}>不確実・競合あり</option>
+      <option value="review"{{ ' selected' if op == 'review' }}>要確認のみ</option>
     </select>
     {% else %}
     <select class="select select-sm" id="cue-kind" name="kind" aria-label="種別">
@@ -40,6 +41,7 @@
       <option value="comment"{{ ' selected' if kind == 'comment' }}>コメント</option>
       <option value="speech"{{ ' selected' if kind == 'speech' }}>発話</option>
       <option value="sample_recommended"{{ ' selected' if kind == 'sample_recommended' }}>サンプル候補（3〜10秒・非重複）</option>
+      <option value="review"{{ ' selected' if kind == 'review' }}>要確認のみ</option>
     </select>
     {% endif %}
     <div class="search toolbar-search">{{ ui.icon("search") }}<input class="input" id="cue-q" name="q" type="search" value="{{ q }}" placeholder="本文で検索" aria-label="本文で検索"></div>

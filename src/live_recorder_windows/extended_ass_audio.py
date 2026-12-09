@@ -58,7 +58,9 @@ REASR_MIN_AVG_LOGPROB = -0.65
 REASR_MAX_COMPRESSION_RATIO = 1.2
 
 # 段階C（2026-12-04）：アルゴリズム世代。閾値・特徴量の作り方を変えたら更新し、拡張ASSヘッダーへ出力する
-PIPELINE_VERSION = "planA-e4"
+PIPELINE_VERSION = "planA-e5"
+# 標準cueの語がこれ未満の間で続く範囲は、本文がある範囲としてまとめる。
+COVER_JOIN_GAP_MS = 1000
 
 # 部分補完（comp）：標準cue境界へ隣接する同一話者の補完発話を1つの発話へ反映する
 COMP_MAX_GAP_MS = 400
@@ -313,12 +315,12 @@ def normalize_for_reasr(waveform: np.ndarray, *, max_gain: float = REASR_MAX_GAI
     return scaled, round(gain, 2)
 
 
-def is_repetition_loop_text(text: str, duration_ms: int) -> bool:
+def is_repetition_loop_text(text: str, duration_ms: int, no_speech_prob: float | None = None) -> bool:
     """標準SRTに含まれる長尺反復ループ等を speech_quality の規則で検知する。"""
     cleaned = (text or "").strip()
     if not cleaned:
         return False
-    if looks_repetitive(cleaned):
+    if looks_repetitive(cleaned, no_speech_prob):
         return True
     if int(duration_ms) >= 25_000 and len(cleaned) >= 20:
         norm = _normalize(cleaned)
@@ -1034,7 +1036,7 @@ def attribute_standard_cues(
         cid = int(cue["index"])
         dur = int(cue["end_ms"]) - int(cue["start_ms"])
         ov_flag = (overlap_ratios or {}).get(cid, 0.0) >= 0.35
-        loop_flag = is_repetition_loop_text(str(cue.get("text", "")), dur)
+        loop_flag = is_repetition_loop_text(str(cue.get("text", "")), dur, cue.get("no_speech_prob"))
 
         if loop_flag:
             attributed.append({
@@ -1131,6 +1133,29 @@ def attribute_standard_cues(
     }
 
 
+def _covered_spans(cue: dict) -> list[tuple[int, int]]:
+    """標準cueのうち本文がある範囲。語時刻があれば語の並び（間が1秒未満なら連結）、無ければcue全体。"""
+    start, end = int(cue["start_ms"]), int(cue["end_ms"])
+    words = sorted(
+        (max(start, int(word[0])), min(end, int(word[1])))
+        for word in cue.get("words") or ()
+        if min(end, int(word[1])) > max(start, int(word[0]))
+    )
+    if not words:
+        return [(start, end)]
+    runs = [list(words[0])]
+    for word_start, word_end in words[1:]:
+        if word_start - runs[-1][1] < COVER_JOIN_GAP_MS:
+            runs[-1][1] = max(runs[-1][1], word_end)
+        else:
+            runs.append([word_start, word_end])
+    if runs[0][0] - start < COVER_JOIN_GAP_MS:
+        runs[0][0] = start
+    if end - runs[-1][1] < COVER_JOIN_GAP_MS:
+        runs[-1][1] = end
+    return [(low, high) for low, high in runs]
+
+
 def find_unrecognized_candidates(
     *,
     speech_prob: np.ndarray,
@@ -1141,17 +1166,21 @@ def find_unrecognized_candidates(
     min_duration_ms: int = REASR_MIN_DURATION_MS,
     pad_ms: int = REASR_PAD_MS,
 ) -> list[dict]:
-    """pyannote発話区間から標準SRTと非重複の >=600ms 候補を抽出し、隣接標準cue境界へクランプする。"""
+    """pyannote発話区間から、標準発話の本文がある範囲と重ならない >=600ms 候補を抽出し、その範囲の端へクランプする。
+
+    本文がある範囲は `_covered_spans`。標準cueの内側の長い空きから出た候補には `inside_cue` を付ける。
+    """
     n_frames = int(speech_prob.shape[0])
     if n_frames == 0 or duration_ms <= 0:
         return []
     active = speech_prob >= speech_threshold
-    # 標準SRTで既にカバーされているフレームを除外
+    # 標準発話の本文がある範囲のフレームを除外
     covered = np.zeros(n_frames, dtype=bool)
     ordered_cues = sorted(standard_cues, key=lambda c: (int(c["start_ms"]), int(c["end_ms"])))
-    for cue in ordered_cues:
-        s_f = max(0, int(math.floor(int(cue["start_ms"]) / frame_ms)))
-        e_f = min(n_frames, int(math.ceil(int(cue["end_ms"]) / frame_ms)))
+    spans = sorted(span for cue in ordered_cues for span in _covered_spans(cue))
+    for low, high in spans:
+        s_f = max(0, int(math.floor(low / frame_ms)))
+        e_f = min(n_frames, int(math.ceil(high / frame_ms)))
         if e_f > s_f:
             covered[s_f:e_f] = True
     unrecognized = active & (~covered)
@@ -1170,13 +1199,14 @@ def find_unrecognized_candidates(
         end_ms = max(start_ms, min(duration_ms, round(end_f * frame_ms)))
         if end_ms - start_ms < min_duration_ms:
             continue
-        prev_end = max((int(c["end_ms"]) for c in ordered_cues if int(c["end_ms"]) <= start_ms), default=0)
-        next_start = min((int(c["start_ms"]) for c in ordered_cues if int(c["start_ms"]) >= end_ms), default=duration_ms)
-        # 隣接標準cue境界へ厳密クランプ（境界にじみ二重認識の防止）
+        prev_end = max((high for _, high in spans if high <= start_ms), default=0)
+        next_start = min((low for low, _ in spans if low >= end_ms), default=duration_ms)
+        # 隣接する本文の範囲へ厳密クランプ（境界にじみ二重認識の防止）
         pad_start_ms = max(prev_end, start_ms - pad_ms)
         pad_end_ms = min(next_start, end_ms + pad_ms)
         if pad_end_ms <= pad_start_ms:
             continue
+        inside = any(int(c["start_ms"]) < end_ms and int(c["end_ms"]) > start_ms for c in ordered_cues)
         candidates.append({
             "start_ms": start_ms,
             "end_ms": end_ms,
@@ -1184,6 +1214,7 @@ def find_unrecognized_candidates(
             "pad_end_ms": pad_end_ms,
             "duration_ms": end_ms - start_ms,
             "mean_speech_prob": float(np.mean(speech_prob[start_f:end_f], dtype=np.float64)),
+            **({"inside_cue": True} if inside else {}),
         })
     return candidates
 
@@ -1213,7 +1244,7 @@ def find_overlap_candidates(
         c_s, c_e = int(cue["start_ms"]), int(cue["end_ms"])
         if cid in skip or overlap_ratios.get(cid, 0.0) < OVL_MIN_RATIO:
             continue
-        if is_repetition_loop_text(str(cue.get("text", "")), c_e - c_s):
+        if is_repetition_loop_text(str(cue.get("text", "")), c_e - c_s, cue.get("no_speech_prob")):
             continue
         s_f = max(0, int(math.floor(c_s / frame_ms)))
         e_f = min(n_frames, int(math.ceil(c_e / frame_ms)))
@@ -1339,8 +1370,12 @@ def reasr_rejection_reason(
     compression_ratio: float,
     standard_cues: list[dict],
     mean_speech_prob: float | None = None,
+    inside_cue: bool = False,
 ) -> str | None:
-    """厳格フィルタで不採用になる理由コード（採用なら None）。`NOTE` 注釈の理由に使う。"""
+    """厳格フィルタで不採用になる理由コード（採用なら None）。`NOTE` 注釈の理由に使う。
+
+    inside_cue（標準cueの内側の空きから出た候補）は、重なる標準本文に含まれる語を短くても重複とする。
+    """
     cleaned = (text or "").strip()
     if not cleaned or end_ms <= start_ms:
         return "empty"
@@ -1360,7 +1395,7 @@ def reasr_rejection_reason(
     if not _has_lexical(cleaned):
         return "no_lexical"
     norm = _normalize(cleaned)
-    if norm in _REASR_STOCK_PHRASES or looks_repetitive(cleaned):
+    if norm in _REASR_STOCK_PHRASES or looks_repetitive(cleaned, no_speech_prob):
         return "stock_phrase"
     # 隣接500ms以内の標準cueと本文が重複・包含関係なら二重発話として除外
     for cue in standard_cues:
@@ -1368,6 +1403,9 @@ def reasr_rejection_reason(
             continue
         cue_norm = _normalize(str(cue.get("text", "")))
         if cue_norm and (norm == cue_norm or (len(norm) >= 4 and (norm in cue_norm or cue_norm in norm))):
+            return "duplicate_of_standard"
+        overlapping = int(cue["start_ms"]) < end_ms and int(cue["end_ms"]) > start_ms
+        if inside_cue and overlapping and norm in cue_norm:
             return "duplicate_of_standard"
     return None
 

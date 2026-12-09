@@ -39,7 +39,9 @@ def main(argv: list[str]) -> int:
 
     def recording(model, audio, segments, language, clip_timestamps):
         words = align(model, audio, segments, language, clip_timestamps)
-        record.update(clip_timestamps=clip_timestamps, segments=segments, words=words)
+        # 認識し直した範囲の整列は記録せず、本文全体の整列（最初の呼び出し）だけを残す。
+        if not record["segments"]:
+            record.update(clip_timestamps=clip_timestamps, segments=segments, words=words)
         return words
 
     speech_worker._align_words = recording

@@ -109,11 +109,11 @@ def test_flags_keep_the_text():
 
 
 def test_repeated_clause_and_char_loop_are_flags():
-    clause = refine_cue_times([_cue(0.0, 2.0, "うん。うん。うん。")], ())
+    clause = refine_cue_times([_cue(0.0, 2.0, "そうだね。そうだね。そうだね。")], ())
     loop = refine_cue_times([_cue(0.0, 2.0, "あいうえあいうえあいうえ")], ())
     assert "repeated_clause" in clause[0]["quality_flags"]
     assert "char_loop" in loop[0]["quality_flags"]
-    assert clause[0]["text"] == "うん。うん。うん。"
+    assert clause[0]["text"] == "そうだね。そうだね。そうだね。"
     assert loop[0]["text"] == "あいうえあいうえあいうえ"
 
 
@@ -415,6 +415,7 @@ def test_keep_stable_drops_hallucinations_and_preserves_bgm_and_short_interjecti
         "BGMありの実発話",
         "ああああああ",
         "えーーーーー",
+        "うん。うん。うん。",  # 声があるとみられる相づちの繰り返しは残す
         "あらしにほまっと引っ掛けの服ですかね?",
         "ん",
         "ん",
@@ -427,7 +428,6 @@ def test_keep_stable_drops_hallucinations_and_preserves_bgm_and_short_interjecti
         "char_loop": 1,
         "stock_phrase": 1,
         "no_lexical": 1,
-        "repeated_clause": 1,
         "repeat_cue": 3,
     }
 

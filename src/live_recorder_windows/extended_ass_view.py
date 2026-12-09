@@ -11,7 +11,7 @@ _TIME_RE = re.compile(r"^(\d+):(\d{2}):(\d{2})\.(\d{2})$")
 _OTHER_SPEAKER_RE = re.compile(r"^S\d{2}$")
 _SPEECH_OPS = {"split": "split", "comp": "partial_complement", "new": "new", "ovl": "overlap"}
 EVENT_SPEAKERS = ("all", "target", "other", "unknown", "unknown_short", "unknown_other", "comment")
-EVENT_OPS = ("all", "edited", "uncertain")
+EVENT_OPS = ("all", "edited", "uncertain", "review")
 
 
 def is_valid_speaker_filter(value: str) -> bool:
@@ -166,6 +166,7 @@ def parse_extended_ass(content: str) -> dict:
             "ambiguous": effect.get("amb") == "1",
             "sim_target": _float(effect.get("st")),
             "sim_other": _float(effect.get("so")),
+            "asr_logprob": _float(effect.get("asr_lp")),
             "body": text, "notes": [],
         })
         if effect.get("part"):
@@ -220,6 +221,9 @@ def filter_events(events: list[dict], *, speaker: str = "all", op: str = "all", 
             event["speaker_uncertain"] or event["asr_uncertain"] or event["overlap"]
             or event["ambiguous"] or event["sample_flagged"]
         )):
+            continue
+        # 要確認：認識の印（`review`。呼び出し側が付ける）か、ファイルの aq=unc がある発話
+        if op == "review" and not (kind == "speech" and (event.get("review") or event["asr_uncertain"])):
             continue
         if needle and needle not in str(event["body"]).casefold():
             continue

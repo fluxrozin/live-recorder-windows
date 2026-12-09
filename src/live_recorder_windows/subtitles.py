@@ -29,6 +29,7 @@ from .ass_layout import (
     speech_max_lines,
     speech_stack_height,
     split_speech,
+    word_breaks,
     wrap_ass_text,
 )
 from .comment_srt import (
@@ -85,7 +86,14 @@ from .media_ops import (
     standard_ass_target,
 )
 from .models import ALLOWED_MODELS, EXTENDED_ASS_REQUIRED_MODELS
-from .speech_quality import abnormal_cue_summaries, looks_repetitive, quality_counts
+from .speech_quality import (
+    abnormal_cue_summaries,
+    asr_uncertain,
+    looks_repetitive,
+    low_confidence,
+    quality_counts,
+    review_marks,
+)
 
 logger = logging.getLogger("live_recorder_windows")
 
@@ -261,8 +269,30 @@ _CUE_DETAIL_KEYS = ("timing_source", "quality_flags", "no_speech_prob", "compres
 
 
 def _plain_cue(cue: dict) -> dict:
-    """付帯情報を除いた発話。検索結果と拡張ASSの入力には渡さない。"""
+    """付帯情報を除いた発話。検索結果には渡さない。"""
     return {key: value for key, value in cue.items() if key not in _CUE_DETAIL_KEYS}
+
+
+def _extended_cue(cue: dict) -> dict:
+    """拡張ASSの子へ渡す発話。付帯情報は、未認識範囲と反復の判定に使う語時刻と無音確率だけ添える。"""
+    return {**_plain_cue(cue), **{key: cue[key] for key in ("no_speech_prob", "words") if key in cue}}
+
+
+def _mark_extended_events(events: list[dict], header: dict, seg) -> None:
+    """拡張ASSの発話へ要確認の印を添える。
+
+    認識スコアはファイルの `asr_lp` で判定する。語時刻の対応・無音確率・品質フラグはファイルに無いため、
+    ファイルの入力世代が現在の確定発話と同じときだけ、標準cue番号で保存済みの発話から添える。
+    """
+    cues = read_transcript(seg) if header.get("speech_generation") == speech_generation(seg) else None
+    by_index = {int(cue["index"]): cue for cue in cues or ()}
+    for event in events:
+        if event["kind"] != "speech":
+            continue
+        marks = review_marks(by_index.get(event["cue_id"], {}))
+        if low_confidence(event["asr_logprob"]) and "low_confidence" not in marks:
+            marks.insert(0, "low_confidence")
+        event["review"] = marks
 
 
 def new_transcript_generation() -> str:
@@ -402,14 +432,17 @@ def _escape_ass(text: str) -> str:
 
 _UNALIGNED_SECONDS_PER_CHAR = 0.2
 _UNALIGNED_EXTRA_SECONDS = 1.0
+# レーンが満杯のときに終了を早めてよいのは、これ以上表示したコメントだけ（10ms単位）。
+_COMMENT_MIN_SHOWN_CS = 200
 
 
 def adjust_speech_cues(cues: list[dict], duration_ms: int, ass_settings: dict) -> list[dict]:
     """音声cueの表示秒数を要求§7.10の規則で調整する。
 
     開始が同じ・時刻が重なる発話は、ここでは時刻を切り詰めない（`render_ass` が1つの
-    `Dialogue` へまとめる）。「次の発話」は自分より後に始まる最初のcueとし、それが自分の
-    開始以前（＝重なっている）なら表示時間の上限として使わない。
+    表示まとまりにし、各発話を自分の開始時刻から積み上げる）。「次の発話」は自分より後に
+    始まる最初のcueとし、それが自分の開始以前（＝重なっている）なら表示時間の上限として使わない。
+    返す `start_ms`・`end_ms` はまとまり全体、`own_start_ms`・`own_end_ms` は元の発話の時刻。
     """
     gap_ms = round(float(ass_settings["speech_gap_threshold_seconds"]) * 1000)
     sec_per_char = float(ass_settings["speech_seconds_per_character"])
@@ -425,31 +458,36 @@ def adjust_speech_cues(cues: list[dict], duration_ms: int, ass_settings: dict) -
         if end > start:
             indexed.append({
                 "order": order, "start_ms": start, "end_ms": end, "text": cue["text"],
-                "unaligned": cue.get("timing_source") == "segment",
+                "unaligned": cue.get("timing_source") == "segment", "words": cue.get("words"),
             })
     groups = _chain_merge_near_groups(_group_overlapping_speech_cues(indexed), gap_ms, min_ms)
+
+    def limit_ms(members: list[dict]) -> int:
+        """文字数から決める表示の上限。"""
+        chars = sum(len("".join(c["text"].split())) for c in members)
+        seconds = chars * sec_per_char
+        if any(c["unaligned"] for c in members):
+            # 語時刻に合わせられなかった発話は終了が声より後まで残りやすいため、話速に近い上限へ締める。
+            seconds = min(seconds, chars * _UNALIGNED_SECONDS_PER_CHAR + _UNALIGNED_EXTRA_SECONDS)
+        return max(min_ms, min(max_ms, round(seconds * 1000)))
 
     # 2) 各グループを1発話として表示時間を調整する（既存の近接・遠方の規則を適用）。
     adjusted = []
     for group_idx, group in enumerate(groups):
         group_start = min(c["start_ms"] for c in group)
         group_end = max(c["end_ms"] for c in group)
+        newest_start = max(c["start_ms"] for c in group)
         next_start = min(c["start_ms"] for c in groups[group_idx + 1]) if group_idx + 1 < len(groups) else duration_ms
         if next_start - group_end <= gap_ms:
-            # 続く発話（グループ）が近い：next_start を超えない範囲で最短表示時間まで延ばす
-            # （自身の終了より手前へは縮めない）。
-            floor_end = max(group_end, group_start + min_ms)
+            # 続く発話（グループ）が近い：next_start を超えない範囲で、最後に出る発話も
+            # 最短表示時間になるまで延ばす（自身の終了より手前へは縮めない）。
+            floor_end = max(group_end, newest_start + min_ms)
             end = min(duration_ms, next_start, floor_end)
         else:
-            chars = sum(len("".join(c["text"].split())) for c in group)
-            seconds = chars * sec_per_char
-            if any(c["unaligned"] for c in group):
-                # 語時刻に合わせられなかった発話は終了が声より後まで残りやすいため、話速に近い上限へ締める。
-                seconds = min(seconds, chars * _UNALIGNED_SECONDS_PER_CHAR + _UNALIGNED_EXTRA_SECONDS)
-            limit = max(min_ms, min(max_ms, round(seconds * 1000)))
-            # 無音へ伸びた過長グループは文字数基準の上限へ短縮し、極短グループは最短表示秒数だけ保証する。
-            capped = min(group_end, group_start + limit)
-            visible_end = max(capped, group_start + min_ms)
+            # 無音へ伸びた過長グループは文字数基準の上限へ短縮し、最後に出る発話の最短表示秒数は保証する。
+            newest = [c for c in group if c["start_ms"] == newest_start]
+            capped = min(group_end, max(group_start + limit_ms(group), newest_start + limit_ms(newest)))
+            visible_end = max(capped, newest_start + min_ms)
             end = min(duration_ms, next_start, visible_end)
         if end <= group_start:
             continue
@@ -457,6 +495,7 @@ def adjust_speech_cues(cues: list[dict], duration_ms: int, ass_settings: dict) -
             adjusted.append({
                 "start_ms": group_start, "end_ms": end, "text": member["text"],
                 "order": member["order"], "group": group_idx, "own_start_ms": member["start_ms"],
+                "own_end_ms": member["end_ms"], "words": member["words"],
             })
     return adjusted
 
@@ -477,18 +516,19 @@ def _group_overlapping_speech_cues(cues: list[dict]) -> list[list[dict]]:
 
 
 def _chain_merge_near_groups(groups: list[list[dict]], gap_ms: int, min_ms: int) -> list[list[dict]]:
-    """間が `gap_ms` 以下で、まとめないと最短表示時間 `min_ms` を確保できないグループを連鎖的に結合する。"""
+    """間が `gap_ms` 以下で、まとめないと最後の発話が最短表示時間 `min_ms` を確保できないグループを連鎖的に結合する。"""
     merged: list[list[dict]] = []
     idx = 0
     while idx < len(groups):
         current = list(groups[idx])
-        cur_start = min(c["start_ms"] for c in current)
+        newest_start = max(c["start_ms"] for c in current)
         cur_end = max(c["end_ms"] for c in current)
         while idx + 1 < len(groups):
             later = groups[idx + 1]
             later_start = min(c["start_ms"] for c in later)
-            if later_start - cur_end <= gap_ms and cur_end - cur_start < min_ms:
+            if later_start - cur_end <= gap_ms and cur_end - newest_start < min_ms:
                 current += later
+                newest_start = max(c["start_ms"] for c in later)
                 cur_end = max(cur_end, max(c["end_ms"] for c in later))
                 idx += 1
             else:
@@ -505,7 +545,7 @@ def speech_timing_summary(payload: dict, *, extract_ms: int, child_ms: int) -> d
     inside = sum(timings.values())
     startup = sum(timings.get(key, 0) for key in ("worker_setup", "cuda_setup", "import", "model_load"))
     startup += max(0, child_ms - inside)
-    inference = timings.get("vad", 0) + timings.get("transcribe", 0) + timings.get("word_timestamps", 0)
+    inference = timings.get("vad", 0) + timings.get("transcribe", 0) + timings.get("word_timestamps", 0) + timings.get("retry", 0)
     audio_ms = payload.get("audio_ms") if isinstance(payload, dict) else None
     return {
         "extract_ms": extract_ms, "child_ms": child_ms, "startup_ms": startup, "inference_ms": inference,
@@ -529,71 +569,56 @@ def log_speech_timings(segment_id: str, payload: dict, *, extract_ms: int, child
 def _speech_group_pieces(
     group: list[dict], max_lines: int, speech_em: float, start_cs: int, end_cs: int,
 ) -> list[tuple[int, int, list]]:
-    """グループ内のcueをcueの境目で片に分け、各片の開始をその片の最初のcueの元の開始時刻に合わせる。
+    """まとまり内の各発話を自分の開始時刻から出し、前の行を残して積み上げる（要求§7.10）。
 
-    1つのcueの行数だけで上限を超える場合に限り、そのcue内を文字数比例（`split_speech`）で分ける。
+    行数の上限を超えるときは古い行から消す。1つの発話、または同時に始まる発話だけで上限を超える
+    場合は、本文を落とさず時間順に分ける（`split_speech`。語時刻があれば語の境目で切り替える）。
     """
-    blocks: list[tuple[int, list]] = []
-    for cue in group:
+    cues: list[tuple[int, int, int, list, dict | None]] = []  # (開始cs, 順, 元の終了cs, 行, 語の境目)
+    for order, cue in enumerate(group):
         text = _escape_ass(cue["text"])
         if not text:
             continue
-        lines = wrap_ass_text(text, speech_em, max_lines)
+        breaks = word_breaks(text, cue.get("words"))
+        lines = wrap_ass_text(text, speech_em, max_lines, breaks)
         if not lines:
             continue
-        own_cs = max(start_cs, min(end_cs, round(cue["own_start_ms"] / 10)))
-        blocks.append((own_cs, lines))
-    if not blocks:
+        own_cs = max(start_cs, min(end_cs - 1, round(cue["own_start_ms"] / 10)))
+        own_end = round(cue.get("own_end_ms", cue["own_start_ms"]) / 10)
+        cues.append((own_cs, order, own_end, lines, breaks))
+    if not cues:
         return []
-    if sum(len(lines) for _, lines in blocks) <= max_lines:
-        merged = [line for _, lines in blocks for line in lines]
-        return [(start_cs, end_cs, merged)]
+    cues.sort(key=lambda item: item[:2])
+    # 先頭の発話はまとまりの開始から出す。
+    cues = [(start_cs if own == cues[0][0] else own, *rest) for own, *rest in cues]
 
-    packed: list[tuple[int, list]] = []
-    current_start: int | None = None
-    current_lines: list = []
-    for own_cs, lines in blocks:
-        if len(lines) > max_lines:
-            if current_lines:
-                packed.append((current_start, current_lines))
-                current_lines = []
-            packed.append((own_cs, lines))
+    arrivals: dict[int, list[tuple[int, list]]] = {}  # 時刻cs → [(順, その時刻に出す行)]
+    for own_cs, order, own_end, lines, breaks in cues:
+        if len(lines) <= max_lines:
+            arrivals.setdefault(own_cs, []).append((order, lines))
             continue
-        if current_lines and len(current_lines) + len(lines) > max_lines:
-            packed.append((current_start, current_lines))
-            current_lines = []
-        if not current_lines:
-            current_start = own_cs
-        current_lines.extend(lines)
-    if current_lines:
-        packed.append((current_start, current_lines))
-
-    total = max(1, end_cs - start_cs)
-    # センチ秒数より片数が多い極端な場合だけ、終了上限 end_cs を超えず本文も落とさないよう末尾からまとめる。
-    while len(packed) > total:
-        prev_start, prev_lines = packed[-2]
-        _, last_lines = packed.pop()
-        packed[-1] = (prev_start, prev_lines + last_lines)
+        later = min((item[0] for item in cues if item[0] > own_cs), default=end_cs)
+        window_end = end_cs if later == end_cs else min(end_cs, max(own_end, later))
+        for page_start, _, page in split_speech(lines, max_lines, own_cs, window_end, breaks):
+            arrivals.setdefault(page_start, []).append((order, page))
 
     out: list[tuple[int, int, list]] = []
-    prev_end = start_cs
-    for index, (own_cs, lines) in enumerate(packed):
-        remaining = len(packed) - 1 - index
-        latest_start = end_cs - remaining - 1
-        piece_start = min(latest_start, max(start_cs, own_cs, prev_end))
-        if remaining == 0:
-            piece_end = end_cs
-        else:
-            next_start = packed[index + 1][0]
-            latest_end = end_cs - remaining
-            piece_end = min(latest_end, max(piece_start + 1, next_start))
-        if len(lines) > max_lines:
-            out.extend(split_speech(lines, max_lines, piece_start, piece_end))
-        else:
-            out.append((piece_start, piece_end, lines))
-        prev_end = piece_end
+    visible: list[tuple[int, tuple]] = []  # (順, 行)
+    times = sorted(arrivals)
+    for index, time_cs in enumerate(times):
+        until = times[index + 1] if index + 1 < len(times) else end_cs
+        batch = sorted(arrivals[time_cs], key=lambda item: item[0])
+        incoming = [(order, line) for order, lines in batch for line in lines]
+        replaced = {order for order, _ in batch}
+        visible = [item for item in visible if item[0] not in replaced]
+        if len(incoming) > max_lines:
+            lines = [line for _, line in incoming]
+            out.extend(split_speech(lines, max_lines, time_cs, until))
+            visible = incoming[-len(out[-1][2]):]
+            continue
+        visible = (visible + incoming)[-max_lines:]
+        out.append((time_cs, until, [line for _, line in visible]))
     return out
-
 
 def render_ass(
     *, speech_cues: list[dict], comment_cues: list[dict], duration_ms: int,
@@ -653,14 +678,17 @@ def render_ass(
         for piece_start, piece_end, piece in _speech_group_pieces(group, speech_lines, speech_em, start_cs, end_cs):
             events.append((piece_start * 10, 0, f"Dialogue: 1,{format_ass_cs(piece_start)},{format_ass_cs(piece_end)},Speech,,0,0,0,,{join_ass_lines(piece)}"))
 
-    # コメントのレーン割当（音声の上側へ折返し行数分の連続レーンを確保、飽和時は決定的に省略数を記録）。
-    # 全レーンでも入らない行数のコメントはコメント領域に収まらないので、飽和と同じ扱いにする。
+    # コメントのレーン割当（音声の上側へ折返し行数分の連続レーンを確保）。満杯のときは、2秒以上
+    # 表示した最も古いコメントの終了を新しいコメントの開始まで縮めて入れる（開始時刻は変えない）。
+    # それでも入らない場合と、全レーンでも入らない行数の場合は、決定的に省略数を記録する。
     # 空きの判定は出力と同じ10ms丸め後の時刻で行う（拡張ASSと同じ基準）。
     lane_step = max(24, round(comment_fs * 1.35))
     lane_cap = 12 if height > width else 8
     max_lanes = max(1, min(lane_cap, (height - top_margin - margin_v_speech - speech_stack) // lane_step))
     lane_free_at = [0] * max_lanes
-    omitted = 0
+    lane_owner = [0] * max_lanes  # 空きでないレーンだけ意味を持つ（placed の添字）
+    placed: list[dict] = []
+    omitted = shortened = 0
     for cue in sorted(comment_cues, key=lambda c: (c["start_ms"], c["end_ms"])):
         text = _escape_ass(cue["text"])
         if not text:
@@ -671,13 +699,39 @@ def render_ass(
         span = max(1, len(lines))
         start_cs, end_cs = clamp_ass_cs_pair(start, end, duration_ms)
         lane = None if span > max_lanes else _allocate_comment_lane(lane_free_at, start_cs * 10, span)
+        if lane is None and span <= max_lanes:
+            candidates = []
+            for first in range(max_lanes - span + 1):
+                owners = {lane_owner[s] for s in range(first, first + span) if lane_free_at[s] > start_cs * 10}
+                if all(start_cs - placed[o]["start_cs"] >= _COMMENT_MIN_SHOWN_CS for o in owners):
+                    candidates.append((min(placed[o]["start_cs"] for o in owners), len(owners), first, sorted(owners)))
+            if candidates:
+                _, _, lane, owners = min(candidates)
+                for owner in owners:
+                    old = placed[owner]
+                    old["end_cs"] = start_cs
+                    for slot in range(old["lane"], old["lane"] + old["span"]):
+                        if lane_owner[slot] == owner:
+                            lane_free_at[slot] = start_cs * 10
+                shortened += len(owners)
         if lane is None:
             omitted += 1
             continue
         for slot in range(lane, lane + span):
             lane_free_at[slot] = end_cs * 10
-        margin_v = margin_v_speech + speech_stack + lane * lane_step
-        events.append((start, 1, f"Dialogue: 0,{format_ass_cs(start_cs)},{format_ass_cs(end_cs)},Comment,,0,0,{margin_v},,{join_ass_lines(lines)}"))
+            lane_owner[slot] = len(placed)
+        placed.append({
+            "start": start, "start_cs": start_cs, "end_cs": end_cs, "lane": lane, "span": span, "lines": lines,
+        })
+
+    for item in placed:
+        margin_v = margin_v_speech + speech_stack + item["lane"] * lane_step
+        events.append((item["start"], 1, (
+            f"Dialogue: 0,{format_ass_cs(item['start_cs'])},{format_ass_cs(item['end_cs'])},Comment,,0,0,{margin_v},,"
+            f"{join_ass_lines(item['lines'])}"
+        )))
+    if shortened or omitted:
+        logger.info("統合ASSのコメント配置 短縮=%d 省略=%d", shortened, omitted)
 
     if not events:
         return b"", omitted
@@ -1602,10 +1656,11 @@ class SubtitlePipeline:
             # 区間ごとに認識したか・区間の数・区間の外へ出て捨てた本文の数（長尺の処理時間との切り分け用）。
             logger.info(
                 "音声認識 segment=%s cue=%s raw=%s text=%s filtered=%s words=%s vad=%s %s filter=%s"
-                " recognition=%s clips=%s clip_dropped=%s",
+                " recognition=%s clips=%s clip_dropped=%s retry=%s",
                 segment_id, len(cues), raw_count, text_count, filtered_count, word_state,
                 params["vad_parameters"], quality_counts(cues), filter_counts,
                 payload.get("recognition", "—"), payload.get("clip_count"), payload.get("clip_dropped", 0),
+                payload.get("retry") or {},
             )
             log_speech_timings(segment_id, payload, extract_ms=extract_ms, child_ms=child_ms)
             return "completed", cues, reason
@@ -2456,7 +2511,7 @@ class SubtitlePipeline:
         ws_manifest = self.models.read_manifest("wespeaker-resnet34-lm") if self.models is not None else None
         asr_manifest = self.models.read_manifest(model_name) if self.models is not None else None
         worker_request = {
-            "standard_cues": [_plain_cue(cue) for cue in standard_cues],
+            "standard_cues": [_extended_cue(cue) for cue in standard_cues],
             "sample_ids": [int(cid) for cid in snapshot.get("cue_ids", [])],
             "duration_ms": int(seg.duration_ms or 0),
             "pyannote_model_file": str(self.models.model_file_path("pyannote-seg-3")) if self.models is not None else "",
@@ -2573,6 +2628,8 @@ class SubtitlePipeline:
 
             # 音声イベント構築（標準発話全件＋補完発話）
             logprob_by_cue = {int(cue["index"]): cue.get("avg_logprob") for cue in standard_cues}
+            uncertain_cues = {int(cue["index"]) for cue in standard_cues if asr_uncertain(cue)}
+            words_by_cue = {int(cue["index"]): cue.get("words") for cue in standard_cues}
             speech_events: list[ExtendedSpeechEvent] = []
             ev_seq = 1
             for item in worker_out.get("standard_events", []):
@@ -2586,7 +2643,8 @@ class SubtitlePipeline:
                     speaker_role=str(item.get("speaker_role", "unknown")),
                     speaker_id=item.get("speaker_id"),
                     speaker_quality=str(item.get("speaker_quality", "normal")),
-                    asr_quality=str(item.get("asr_quality", "normal")),
+                    asr_quality=("uncertain" if int(item["cue_id"]) in uncertain_cues
+                                 else str(item.get("asr_quality", "normal"))),
                     overlap=bool(item.get("overlap", False)),
                     ambiguous_conflict=bool(item.get("ambiguous_conflict", False)),
                     sample_flagged=bool(item.get("sample_flagged", False)),
@@ -2594,6 +2652,7 @@ class SubtitlePipeline:
                     sim_target=item.get("sim_target"),
                     sim_other=item.get("sim_other"),
                     asr_avg_logprob=logprob_by_cue.get(int(item["cue_id"])),
+                    words=words_by_cue.get(int(item["cue_id"])),
                 ))
                 ev_seq += 1
             for item in worker_out.get("recovered_events", []):
@@ -2607,7 +2666,8 @@ class SubtitlePipeline:
                     speaker_role=str(item.get("speaker_role", "unknown")),
                     speaker_id=item.get("speaker_id"),
                     speaker_quality=str(item.get("speaker_quality", "normal")),
-                    asr_quality=str(item.get("asr_quality", "normal")),
+                    asr_quality=("uncertain" if low_confidence(item.get("avg_logprob"))
+                                 else str(item.get("asr_quality", "normal"))),
                     overlap=bool(item.get("overlap", False)),
                     ambiguous_conflict=bool(item.get("ambiguous_conflict", False)),
                     speaker_short=bool(item.get("speaker_short", False)),
@@ -3032,6 +3092,9 @@ class SubtitlePipeline:
                 "too_long_for_sample": cue_duration > EXTENDED_ASS_SAMPLE_MAX_MS,
                 "short_for_sample": cue_duration < EXTENDED_ASS_SAMPLE_SHORT_MS,
                 "sample_recommended": sample_recommended,
+                "review": review_marks(cue),
+                "avg_logprob": cue.get("avg_logprob"),
+                "no_speech_prob": cue.get("no_speech_prob"),
             })
         needle = query.strip().casefold()
         if needle or kind != "all":
@@ -3042,6 +3105,8 @@ class SubtitlePipeline:
                 if kind == "speech" and item["kind"] != "speech":
                     continue
                 if kind == "sample_recommended" and not (item["kind"] == "speech" and item.get("sample_recommended")):
+                    continue
+                if kind == "review" and not (item["kind"] == "speech" and item.get("review")):
                     continue
                 if needle and needle not in str(item["body"]).casefold():
                     continue
@@ -3136,6 +3201,7 @@ class SubtitlePipeline:
         header = parsed["header"] if parsed else {}
         shifts = parse_timeline_shifts(seg["timeline_shifts_json"])
         active_shifts = shifts if header.get("timeline_shift_enabled") == "true" else ()
+        _mark_extended_events(events, header, seg)
         filtered = filter_events(events, speaker=speaker, op=op, query=query)
         start_idx = (page - 1) * size
         rows = []

@@ -152,7 +152,7 @@ def run(wav: Path, model_dir: Path, out_dir: Path, *, label: str, params: dict, 
         "label": label, "align": align, "params": params, "srt": str(srt), "cues": len(payload["cues"]),
         "raw_cue_count": payload.get("raw_cue_count"), "filter_counts": payload.get("filter_counts"),
         "word_timestamps": payload.get("word_timestamps"), "timings_ms": payload.get("timings_ms"),
-        "audio_ms": payload.get("audio_ms"),
+        "audio_ms": payload.get("audio_ms"), "retry": payload.get("retry"),
     }
     (out_dir / f"{label}_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     return summary

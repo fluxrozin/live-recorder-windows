@@ -20,6 +20,8 @@ _LONG_SPAN = 30.0
 _SPARSE_MIN_SECONDS = 8.0
 _SPARSE_SECONDS_PER_CHAR = 1.5
 _HIGH_NO_SPEECH = 0.6
+# 1〜2文字の繰り返し（相づち・笑い）は、無音らしさが高いか、この文字数以上続くときだけ崩壊とみなす。
+_SHORT_LOOP_COLLAPSE_CHARS = 30
 _APPROX_MIN_CHARS = 8
 _APPROX_MAX_SPAN = 4
 _APPROX_MAX_DISTANCE = 2
@@ -33,6 +35,11 @@ _WIDE_ALIGNMENT_EDGE = 3.0
 _WIDE_ALIGNMENT_MIN_CHARS = 3
 # 端や語の間にこれより長い空きがあるcueは、時刻を動かさずフラグだけ付ける。
 _IDLE_GAP = 3.0
+# 語時刻へ直接合わせるcueの、最後の語の長さの上限、末尾を区切り単位の終了へ戻す上限、
+# 開始を区切り単位の開始より前へ出す上限（秒）。新しい録画で再確認するまでの暫定値。
+_MAX_LAST_WORD = 1.0
+_DIRECT_TAIL = 1.0
+_DIRECT_LEAD = 0.5
 
 # 無音で出やすい定型句。本文全体がこの句だけのとき除外・フラグ対象にする。
 _HALLUCINATIONS = frozenset({
@@ -115,10 +122,10 @@ def keep_stable(cues: list[SpeechCue]) -> tuple[list[SpeechCue], dict[str, int]]
         if cue.no_speech_prob >= _HIGH_NO_SPEECH and _normalize(text) in _CONDITIONAL_STOCK_PHRASES:
             _drop("stock_phrase_no_speech")
             continue
-        if _clause_repeats(text):
+        if _clause_repeats(text, cue.no_speech_prob):
             _drop("repeated_clause")
             continue
-        if _char_loop(text):
+        if _char_loop(text, cue.no_speech_prob):
             _drop("char_loop")
             continue
         if previous == text and cue.start - previous_end < _REPEAT_WINDOW:
@@ -178,6 +185,118 @@ def collect_speech_words(raw_words) -> tuple[SpeechWord, ...]:
     return tuple(collected)
 
 
+# 区切りを変えて認識し直す対象（G6）。値は新しい録画で再確認するまでの暫定値。
+_RETRY_DROPPED_MIN = 4.0  # 反復・崩壊で除外した区切りは、これ以上の長さだけ
+_RETRY_NO_TEXT_MIN = 3.0  # 声の区間で本文が出なかった空きは、これ以上の長さだけ
+_RETRY_PAD = 2.0  # 窓を前後の採用発話の手前まで広げる上限
+_RETRY_WINDOW_MAX = 30.0
+_RETRY_MIN_LENGTH_RATIO = 0.6  # 置き換え後の本文が、元の本文より短くなりすぎないこと
+_RETRY_PRIORITY = ("dropped", "no_text", "low_confidence")
+
+
+@dataclass(frozen=True)
+class RetryRegion:
+    start: float
+    end: float
+    kind: str  # _RETRY_PRIORITY のいずれか
+    segments: tuple[int, ...] = ()  # 置き換える区切りの番号
+
+
+def retry_regions(
+    raw: list[SpeechCue], kept: list[SpeechCue], clips: list[tuple[float, float]] | None,
+) -> list[RetryRegion]:
+    """認識し直す範囲を優先順で返す。対象は次の3つ。
+
+    反復・崩壊で除外した4秒以上の区切り、声の区間で本文が出なかった3秒以上の空き、
+    認識スコアが低く無音らしくない区切り。窓は採用する他の発話に重ねない。
+    """
+    kept_ids = {cue.segment for cue in kept}
+    targets: dict[int, str] = {}
+    for cue in raw:
+        if cue.segment not in kept_ids:
+            broken = (
+                cue.no_speech_prob < _HIGH_NO_SPEECH and _has_lexical(cue.text)
+                and _normalize(cue.text) not in _HALLUCINATIONS
+                and (cue.compression_ratio > _MAX_COMPRESSION_RATIO or looks_repetitive(cue.text, cue.no_speech_prob))
+            )
+            if broken and cue.end - cue.start >= _RETRY_DROPPED_MIN:
+                targets[cue.segment] = "dropped"
+        elif low_confidence(cue.avg_logprob) and cue.no_speech_prob < _HIGH_NO_SPEECH:
+            targets[cue.segment] = "low_confidence"
+    good = [cue for cue in kept if cue.segment not in targets]
+    regions: list[RetryRegion] = []
+    for cue in raw:
+        kind = targets.get(cue.segment)
+        if kind is None:
+            continue
+        low, high = _clip_of(cue.start, clips) if clips else (0.0, float("inf"))
+        low = max([low, *(g.end for g in good if g.end <= cue.start + _SEGMENT_EDGE)])
+        high = min([high, *(g.start for g in good if g.start >= cue.end - _SEGMENT_EDGE)])
+        start = min(cue.start, max(low, cue.start - _RETRY_PAD))
+        end = max(cue.end, min(high, cue.end + _RETRY_PAD))
+        regions.append(RetryRegion(start, min(end, start + _RETRY_WINDOW_MAX), kind, (cue.segment,)))
+    for clip_start, clip_end in clips or ():
+        cursor = clip_start
+        spans = sorted((c.start, c.end) for c in raw if c.end > clip_start and c.start < clip_end)
+        for span_start, span_end in [*spans, (clip_end, clip_end)]:
+            if span_start - cursor >= _RETRY_NO_TEXT_MIN:
+                regions.append(RetryRegion(cursor, min(span_start, cursor + _RETRY_WINDOW_MAX), "no_text"))
+            cursor = max(cursor, span_end)
+    return _merge_regions(regions)
+
+
+def _merge_regions(regions: list[RetryRegion]) -> list[RetryRegion]:
+    """重なる窓を1つにまとめ、優先順（同じ種類は時刻順）で返す。"""
+    merged: list[RetryRegion] = []
+    for region in sorted(regions, key=lambda r: (r.start, r.end)):
+        last = merged[-1] if merged else None
+        if last and region.start < last.end and max(last.end, region.end) - last.start <= _RETRY_WINDOW_MAX:
+            merged[-1] = RetryRegion(
+                last.start, max(last.end, region.end),
+                min(last.kind, region.kind, key=_RETRY_PRIORITY.index), last.segments + region.segments,
+            )
+        elif last and region.start < last.end:
+            if region.end > last.end + _SEGMENT_EDGE:
+                merged.append(replace(region, start=last.end))
+        else:
+            merged.append(region)
+    return sorted(merged, key=lambda r: (_RETRY_PRIORITY.index(r.kind), r.start))
+
+
+def accept_retry(region: RetryRegion, replaced: list[SpeechCue], candidates: list[SpeechCue]) -> list[SpeechCue]:
+    """認識し直した結果が良くなっている場合だけ返す。1つでも崩れていれば、まとめて採らない。
+
+    条件は、圧縮率が正常、反復・定型句でない、無音らしくない、認識スコアが足りること。
+    置き換えでは、認識スコアの平均が元より良く、本文が短くなりすぎないことも求める。
+    """
+    if not candidates:
+        return []
+    for cue in candidates:
+        if (
+            cue.compression_ratio > _MAX_COMPRESSION_RATIO or cue.no_speech_prob >= _HIGH_NO_SPEECH
+            or cue.avg_logprob is None or cue.avg_logprob < _MIN_AVG_LOGPROB
+            or not _has_lexical(cue.text) or looks_repetitive(cue.text, cue.no_speech_prob)
+            or _normalize(cue.text) in _HALLUCINATIONS | _CONDITIONAL_STOCK_PHRASES
+        ):
+            return []
+    mean = _mean_logprob(candidates)
+    if region.kind != "dropped" and replaced:
+        before = _mean_logprob(replaced)
+        old_length = sum(len(_normalize(cue.text)) for cue in replaced)
+        new_length = sum(len(_normalize(cue.text)) for cue in candidates)
+        if before is None or mean <= before or new_length < old_length * _RETRY_MIN_LENGTH_RATIO:
+            return []
+    elif low_confidence(mean):
+        return []
+    return candidates
+
+
+def _mean_logprob(cues: list[SpeechCue]) -> float | None:
+    """文字数で重み付けした認識スコアの平均。"""
+    rows = [(max(1, len(_normalize(c.text))), c.avg_logprob) for c in cues if c.avg_logprob is not None]
+    return sum(n * value for n, value in rows) / sum(n for n, _ in rows) if rows else None
+
+
 def refine_cue_times(
     cues: list[SpeechCue], words: tuple[SpeechWord, ...], clips: list[tuple[float, float]] | None = None,
 ) -> list[dict]:
@@ -228,7 +347,7 @@ def quality_counts(cues: list[dict]) -> dict[str, int]:
     counts: dict[str, int] = {}
     for cue in cues:
         source = cue.get("timing_source")
-        if source in {"word_alignment", "approximate_alignment", "wide_word_alignment"}:
+        if source in {"word_alignment", "approximate_alignment", "wide_word_alignment", "word_direct"}:
             counts[source] = counts.get(source, 0) + 1
         for flag in cue.get("quality_flags") or ():
             if isinstance(flag, str) and flag and flag != source:
@@ -284,7 +403,35 @@ def _resolve_alignments(
             resolved[i] = (cues[i].start, cues[i].end, "segment", "alignment_conflict")
         else:
             resolved[i] = (start, end, "wide_word_alignment", "wide_word_alignment")
+    direct: list[int] = []
+    for i, cue in enumerate(cues):
+        if resolved[i][2] != "segment":
+            continue
+        span = _direct_span(cue, bounds[i])
+        if span is not None:
+            resolved[i] = (*span, "word_direct", "word_direct")
+            direct.append(i)
+    # 開始がそろってから、末尾を次のcueの開始まで戻す（語の末尾は早く切れやすい）。
+    for i in direct:
+        start, end, source, flag = resolved[i]
+        later = resolved[i + 1][0] if i + 1 < len(cues) else bounds[i][1]
+        restored = min(cues[i].end, bounds[i][1], later, end + _DIRECT_TAIL)
+        resolved[i] = (start, max(end, restored), source, flag)
     return resolved
+
+
+def _direct_span(cue: SpeechCue, bound: tuple[float, float]) -> tuple[float, float] | None:
+    """本文の照合に失敗したcueを、同じ区切りへ当てた語（`cue.words`）の先頭と末尾にする。
+
+    末尾は、声の区間の終わりと、最後の語の開始から `_MAX_LAST_WORD` 秒までに締める。
+    開始は、区切り単位の開始より `_DIRECT_LEAD` 秒を超えて前へ出さない（先頭の語は手前へ引かれやすい）。
+    """
+    inside = [word for word in cue.words if word.end > bound[0] and word.start < bound[1]]
+    if not inside:
+        return None
+    start = max(bound[0], inside[0].start, cue.start - _DIRECT_LEAD)
+    end = min(bound[1], inside[-1].end, inside[-1].start + _MAX_LAST_WORD)
+    return (start, end) if end > start else None
 
 
 def _words_in_window(words: tuple[SpeechWord, ...], start: float, end: float) -> list[SpeechWord]:
@@ -447,6 +594,49 @@ def _word_window_flag(start: float, end: float, words: tuple[SpeechWord, ...]) -
     return None
 
 
+# 要確認の印と拡張ASSの `aq=unc` のしきい値。録画A・Bで選んだ暫定値で、新しい録画で確かめるまで固定しない。
+# 録画A・B（dev）では、認識スコア < -0.5 または（無音確率 >= 0.6 かつ認識スコア < -0.3）の発話が全体の13%で、
+# ラベルとの食い違いが、印のない発話の約6倍だった。録画C（final）は向きの確認だけに使った。
+REVIEW_LOW_LOGPROB = -0.5
+REVIEW_HIGH_NO_SPEECH = _HIGH_NO_SPEECH
+REVIEW_QUIET_LOGPROB = -0.3
+# 本文か時刻が疑わしい品質フラグ。語時刻の対応の失敗は `timing_source`、無音確率は値で別に見る。
+_REVIEW_ANOMALY_FLAGS = frozenset({
+    "high_compression", "no_lexical", "stock_phrase", "stock_phrase_no_speech", "repeated_clause",
+    "char_loop", "repeat_cue", "long_span", "sparse_span", "unaligned_long", "no_word_times", "idle_gap",
+})
+
+
+def low_confidence(avg_logprob: float | None) -> bool:
+    return avg_logprob is not None and avg_logprob < REVIEW_LOW_LOGPROB
+
+
+def review_marks(cue: dict) -> list[str]:
+    """保存済みの発話から、聞き直す理由の印を返す（本文は変えない。以前の保存結果は持つ項目だけで判定する）。"""
+    marks = []
+    if low_confidence(cue.get("avg_logprob")):
+        marks.append("low_confidence")
+    if cue.get("timing_source") == "segment":
+        marks.append("unaligned")
+    if (cue.get("no_speech_prob") or 0.0) >= REVIEW_HIGH_NO_SPEECH:
+        marks.append("no_speech")
+    if _REVIEW_ANOMALY_FLAGS.intersection(cue.get("quality_flags") or ()):
+        marks.append("anomaly")
+    return marks
+
+
+def asr_uncertain(cue: dict) -> bool:
+    """拡張ASSの `aq=unc`：低い平均対数確率、高い無音確率と弱めの低確信の組、語時刻に合わせられないまま長い区間のいずれか。"""
+    logprob = cue.get("avg_logprob")
+    return (
+        low_confidence(logprob)
+        or ((cue.get("no_speech_prob") or 0.0) >= REVIEW_HIGH_NO_SPEECH
+            and (logprob is None or logprob < REVIEW_QUIET_LOGPROB))
+        or (cue.get("timing_source") == "segment"
+            and int(cue.get("end_ms", 0)) - int(cue.get("start_ms", 0)) > _SPARSE_MIN_SECONDS * 1000)
+    )
+
+
 _DIAGNOSTIC_FLAGS = frozenset({"unaligned_long", "ambiguous_alignment", "no_word_times", "overlap", "alignment_miss", "alignment_conflict"})
 
 
@@ -497,9 +687,9 @@ def _quality_flags(
         flags.append("stock_phrase")
     elif cue.no_speech_prob >= _HIGH_NO_SPEECH and _normalize(text) in _CONDITIONAL_STOCK_PHRASES:
         flags.append("stock_phrase_no_speech")
-    if _clause_repeats(text):
+    if _clause_repeats(text, cue.no_speech_prob):
         flags.append("repeated_clause")
-    if _char_loop(text):
+    if _char_loop(text, cue.no_speech_prob):
         flags.append("char_loop")
     if (
         previous == text
@@ -530,18 +720,29 @@ def _fold(text: str, *, compat: bool) -> str:
     return _SEPARATORS.sub("", text).casefold()
 
 
-def looks_repetitive(text: str) -> bool:
-    """本文フィルタと同じ定義で、節の反復または文字列の反復ループを含むなら真（サンプル候補の判定などで共有する）。"""
-    return _clause_repeats(text) or _char_loop(text)
+def looks_repetitive(text: str, no_speech_prob: float | None = None) -> bool:
+    """本文フィルタと同じ定義で、節の反復または文字列の反復ループを含むなら真（サンプル候補の判定などで共有する）。
+
+    no_speech_prob を渡すと、1〜2文字の繰り返し（相づち・笑い）は無音らしさが高いときだけ数える。
+    """
+    return _clause_repeats(text, no_speech_prob) or _char_loop(text, no_speech_prob)
 
 
-def _clause_repeats(text: str) -> bool:
+def _loop_counts(unit: str, chars: int, no_speech_prob: float | None) -> bool:
+    """この反復を崩壊として数えるか。声があるとみられる1〜2文字の繰り返しは、長く続くものだけ数える。"""
+    if no_speech_prob is None or no_speech_prob >= _HIGH_NO_SPEECH or chars >= _SHORT_LOOP_COLLAPSE_CHARS:
+        return True
+    # unit が1〜2文字の並びの繰り返し（「うんうん」「はは」など）でなければ数える。
+    return not any((unit[:size] * len(unit))[:len(unit)] == unit for size in (1, 2))
+
+
+def _clause_repeats(text: str, no_speech_prob: float | None = None) -> bool:
     """前後に別の節が付いていても、2文字以上の同じ節が3回以上連続したら真。"""
     parts = [part.strip() for part in _CLAUSE_SPLIT.split(text) if part.strip()]
     run = 1
     for previous, current in zip(parts, parts[1:]):
         run = run + 1 if current == previous else 1
-        if run >= 3 and len(current) >= 2:
+        if run >= 3 and len(current) >= 2 and _loop_counts(current, len(current) * run, no_speech_prob):
             return True
     return False
 
@@ -557,7 +758,7 @@ def _max_consecutive_repeats(compact: str, start: int, size: int) -> int:
     return reps
 
 
-def _char_loop(text: str) -> bool:
+def _char_loop(text: str, no_speech_prob: float | None = None) -> bool:
     """全体が単位の反復、短い単位（1〜6文字）の6回以上連続、または4〜20文字の単位が3回以上連続
     （合計18文字以上）で文中に出れば真（前後に別の文言があっても検出する）。"""
     compact = _SEPARATORS.sub("", text)
@@ -570,7 +771,7 @@ def _char_loop(text: str) -> bool:
         if n % size:
             continue
         unit = compact[:size]
-        if unit * (n // size) == compact:
+        if unit * (n // size) == compact and _loop_counts(unit, n, no_speech_prob):
             return True
     # 短い単位（1〜6文字）が文中で6回以上連続（反復部分の合計12文字以上）。
     for size in range(1, 7):
@@ -578,7 +779,7 @@ def _char_loop(text: str) -> bool:
             break
         for start in range(0, n - size * 6 + 1):
             reps = _max_consecutive_repeats(compact, start, size)
-            if reps >= 6 and size * reps >= 12:
+            if reps >= 6 and size * reps >= 12 and _loop_counts(compact[start:start + size], size * reps, no_speech_prob):
                 return True
     # 4〜20文字の単位が文中で3回以上連続（合計18文字以上）。
     for size in range(_MIN_LOOP_UNIT, _MAX_LOOP_UNIT + 1):
@@ -586,10 +787,12 @@ def _char_loop(text: str) -> bool:
             break
         for start in range(0, n - size * _MIN_LOOP_REPEATS + 1):
             reps = _max_consecutive_repeats(compact, start, size)
-            if reps >= _MIN_LOOP_REPEATS and size * reps >= _MIN_LOOP_TOTAL_CHARS:
+            if (
+                reps >= _MIN_LOOP_REPEATS and size * reps >= _MIN_LOOP_TOTAL_CHARS
+                and _loop_counts(compact[start:start + size], size * reps, no_speech_prob)
+            ):
                 return True
     return False
-
 
 def _ms_pair(start: float, end: float) -> tuple[int, int]:
     start_ms = int(round(start * 1000))

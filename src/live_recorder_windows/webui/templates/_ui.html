@@ -56,6 +56,17 @@
 </select>
 {% endmacro %}
 
+{# 発話の要確認の印（speech_quality.review_marks）。理由の値はツールチップに添える。 #}
+{% macro review_flags(marks, logprob=None, no_speech=None) -%}
+{%- set REVIEW = {
+  "low_confidence": ("低確信", "認識の平均対数確率が低い発話です"),
+  "unaligned": ("時刻未対応", "語の時刻に合わせられず、区切りの時刻のままです"),
+  "no_speech": ("無音の疑い", "無音確率が高い発話です"),
+  "anomaly": ("異常あり", "反復・長すぎる区間など、認識の異常を示すフラグがあります"),
+} -%}
+{%- for mark in marks or [] %}<span class="flag flag-review" title="{{ REVIEW[mark][1] }}{% if mark == 'low_confidence' and logprob is not none %}（{{ '%.2f'|format(logprob) }}）{% elif mark == 'no_speech' and no_speech is not none %}（{{ '%.2f'|format(no_speech) }}）{% endif %}">{{ REVIEW[mark][0] }}</span>{% endfor -%}
+{%- endmacro %}
+
 {% macro author(c) %}
 <div>{% if c.is_anonymous %}匿名コメント{% if c.anonymous_number %}#{{ c.anonymous_number }}{% endif %}{% else %}{{ c.author_name or c.author or "投稿者不明" }}{% endif %}</div>
 {% if c.author_id %}<div class="sub">@{{ c.author_id }}</div>{% endif %}

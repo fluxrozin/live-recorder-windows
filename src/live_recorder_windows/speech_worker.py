@@ -128,6 +128,94 @@ def _align_words(model, audio, segments: list, language: str, clip_timestamps: l
     return words
 
 
+# 区切りを変えた認識し直しの上限（区間1件あたり）。件数、認識し直す音声の合計秒数、経過秒数。
+RETRY_MAX_REGIONS = 40
+RETRY_MAX_AUDIO_SECONDS = 300.0
+RETRY_MAX_SECONDS = 180.0
+
+
+def _segment_cue(seg, bounds: tuple[float, float], index: int):
+    """認識した区切りを SpeechCue にする。"""
+    from live_recorder_windows.speech_quality import SpeechCue
+
+    raw_logprob = getattr(seg, "avg_logprob", None)
+    logprob = float(raw_logprob) if raw_logprob is not None else None
+    return SpeechCue(
+        start=bounds[0],
+        end=bounds[1],
+        text=(seg.text or "").strip(),
+        compression_ratio=float(getattr(seg, "compression_ratio", 0.0) or 0.0),
+        avg_logprob=logprob if logprob is not None and math.isfinite(logprob) else None,
+        no_speech_prob=float(getattr(seg, "no_speech_prob", 0.0) or 0.0),
+        segment=index,
+    )
+
+
+def _shifted_words(group: list[dict], offset: float, clips: list[tuple[float, float]] | None) -> tuple:
+    """整列で得た語を録画の時刻へ直し、声の区間へ収める。"""
+    from live_recorder_windows.speech_quality import SpeechWord, clamp_to_clip, collect_speech_words
+
+    collected = []
+    for word in collect_speech_words(SimpleNamespace(**item) for item in group):
+        bounds = clamp_to_clip(word.start + offset, word.end + offset, clips)
+        if bounds is not None:
+            collected.append(SpeechWord(word.raw, *bounds))
+    return tuple(collected)
+
+
+def _retry_regions(
+    model, audio, language: str, params: dict, clips, raw: list, kept: list, aligned: list[tuple], align: bool,
+) -> tuple[list, dict]:
+    """認識が崩れた・弱い・抜けた範囲だけ、区切りを変えて認識し直し、良くなった場合に置き換える。
+
+    置き換えた本文も、本文を固定した整列で語時刻を当てる。`aligned` は区切り番号ごとの語で、追記・消去する。
+    """
+    from live_recorder_windows.speech_quality import accept_retry, retry_regions
+
+    began = time.perf_counter()
+    regions = retry_regions(raw, kept, clips)
+    stats = {"regions": len(regions), "attempted": 0, "replaced": 0, "added": 0, "audio_ms": 0, "by_kind": {}}
+    options = _transcribe_options(language, {**params, "vad_filter": False})
+    for region in regions:
+        seconds = region.end - region.start
+        if (
+            stats["attempted"] >= RETRY_MAX_REGIONS
+            or stats["audio_ms"] / 1000 + seconds > RETRY_MAX_AUDIO_SECONDS
+            or time.perf_counter() - began > RETRY_MAX_SECONDS
+        ):
+            break
+        stats["attempted"] += 1
+        stats["audio_ms"] += round(seconds * 1000)
+        window = audio[int(region.start * 16000):int(region.end * 16000)]
+        if window.size < 1600:
+            continue
+        _seed_sampling()
+        segments = list(model.transcribe(window, **options)[0])
+        candidates = []
+        for position, seg in enumerate(segments):
+            if not (seg.text or "").strip():
+                continue
+            bounds = (region.start + max(0.0, float(seg.start)), min(region.end, region.start + float(seg.end)))
+            if bounds[1] > bounds[0]:
+                candidates.append(_segment_cue(seg, bounds, position))
+        replaced = [cue for cue in kept if cue.segment in region.segments]
+        accepted = accept_retry(region, replaced, candidates)
+        if not accepted:
+            continue
+        groups = _align_words(model, window, segments, language, None) if align else []
+        base = len(aligned)
+        for position in range(len(segments)):
+            group = groups[position] if position < len(groups) else []
+            aligned.append(_shifted_words(group, region.start, clips))
+        for index in region.segments:
+            aligned[index] = ()
+        kept = [cue for cue in kept if cue.segment not in region.segments]
+        kept += [replace(cue, segment=base + cue.segment) for cue in accepted]
+        stats["replaced" if replaced else "added"] += 1
+        stats["by_kind"][region.kind] = stats["by_kind"].get(region.kind, 0) + 1
+    return sorted(kept, key=lambda cue: (cue.start, cue.end)), stats
+
+
 def _speech_clips(audio, params: dict) -> list[tuple[float, float]] | None:
     """基本VADで声のある区間（秒）を求める。VADを使わない設定、またはVADを読めない・実行に失敗したときは None。
     None のとき呼び出し側は vad_filter=False で全体を認識する（内部VADも同じ原因で失敗しうるため使わない）。"""
@@ -205,14 +293,7 @@ def main() -> int:
             ).encode("utf-8"))
             sys.stdout.buffer.flush()
             return 0
-        from live_recorder_windows.speech_quality import (
-            SpeechCue,
-            SpeechWord,
-            clamp_to_clip,
-            collect_speech_words,
-            keep_stable,
-            refine_cue_times,
-        )
+        from live_recorder_windows.speech_quality import SpeechCue, clamp_to_clip, keep_stable, refine_cue_times
 
         clips = _speech_clips(audio, params)
         if clips is None and bool(params.get("vad_filter", True)):
@@ -242,43 +323,38 @@ def main() -> int:
             if bounds is None:
                 clip_dropped += 1
                 continue
-            start, end = bounds
-            raw_logprob = getattr(seg, "avg_logprob", None)
-            logprob = float(raw_logprob) if raw_logprob is not None else None
-            raw.append(SpeechCue(
-                start=start,
-                end=end,
-                text=text,
-                compression_ratio=float(getattr(seg, "compression_ratio", 0.0) or 0.0),
-                avg_logprob=logprob if logprob is not None and math.isfinite(logprob) else None,
-                no_speech_prob=float(getattr(seg, "no_speech_prob", 0.0) or 0.0),
-                segment=len(recognized) - 1,
-            ))
+            raw.append(_segment_cue(seg, bounds, len(recognized) - 1))
         lap("transcribe")
         kept, filter_counts = keep_stable(raw)
         filtered_count = sum(filter_counts.values())
         words: tuple = ()
         word_timestamps = "ok"
+        aligned: list[tuple] = [()] * len(recognized)
         if kept:
             try:
-                aligned: list[tuple] = []
-                for group in _align_words(model, audio, recognized, language, options.get("clip_timestamps")):
-                    collected = []
-                    for word in collect_speech_words(SimpleNamespace(**item) for item in group):
-                        bounds = clamp_to_clip(word.start, word.end, clips)
-                        if bounds is not None:
-                            collected.append(SpeechWord(word.raw, *bounds))
-                    aligned.append(tuple(collected))
-                words = tuple(word for group in aligned for word in group)
-                if words:
-                    kept = [replace(cue, words=aligned[cue.segment]) for cue in kept]
-                else:
+                groups = _align_words(model, audio, recognized, language, options.get("clip_timestamps"))
+                aligned = [_shifted_words(group, 0.0, clips) for group in groups]
+                if not any(aligned):
                     word_timestamps = "unavailable"
             except Exception as exc:
-                words = ()
                 word_timestamps = "skipped"
                 sys.stderr.write(f"word timestamps skipped: {exc}\n")
         lap("word_timestamps")
+        retry: dict = {}
+        if clips != []:
+            before = list(aligned)
+            try:
+                kept, retry = _retry_regions(
+                    model, audio, language, params, clips, raw, kept, aligned, word_timestamps != "skipped",
+                )
+            except Exception as exc:
+                aligned = before
+                retry = {"error": str(exc)[:200]}
+                sys.stderr.write(f"speech retry skipped: {exc}\n")
+        lap("retry")
+        words = tuple(word for group in aligned for word in group)
+        if words:
+            kept = [replace(cue, words=aligned[cue.segment]) for cue in kept]
         cues = refine_cue_times(kept, words, clips)
         lap("refine")
         payload = {
@@ -290,6 +366,7 @@ def main() -> int:
             # 親（subtitles.py）が診断ログへ出す。
             "recognition": "whole" if clips is None else "clips", "clip_count": None if clips is None else len(clips),
             "clip_dropped": clip_dropped,
+            "retry": retry,
         }
         sys.stdout.buffer.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
         sys.stdout.buffer.flush()

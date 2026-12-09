@@ -15,6 +15,7 @@ from .ass_layout import (
     speech_max_lines,
     speech_stack_height,
     split_speech,
+    word_breaks,
     wrap_ass_text,
 )
 from .ass_layout import (
@@ -66,6 +67,8 @@ class ExtendedSpeechEvent:
     sim_target: float | None = None
     sim_other: float | None = None
     asr_avg_logprob: float | None = None
+    # 標準cueの語時刻 `[開始ms, 終了ms, 語]`。改行位置と分割の切り替えにだけ使い、ファイルには書かない
+    words: list | None = None
 
 
 @dataclass(frozen=True)
@@ -350,7 +353,7 @@ def _header_comments(meta: ExtendedAssMeta, speech_events: list[ExtendedSpeechEv
         "; legend_effect: op は処理の種類。省略は標準、split は分割、comp は部分補完、new は新規補完、ovl は重複発話の補完。",
         "; legend_effect: op=orig は原文注釈、op=amb は採用されなかった発話候補の注釈。",
         "; legend_effect: sample=1 は、混線などで UNK になった行にも参照サンプルに選択されたことを示す。通常の T01:sample では省略。",
-        "; legend_effect: sq=unc は話者判定が不確実、aq=unc は音声認識結果の異常が検出されたことを示す。",
+        "; legend_effect: sq=unc は話者判定が不確実、aq=unc は音声認識結果が弱いか異常が検出されたこと（認識スコアが低い、無音確率が高い、語時刻に合わせられないまま長い、反復の疑い）を示す。",
         "; legend_effect: short=1 は1.5秒未満で話者判定ができなかったUNK、ov=1 は重複発話、amb=1 は話者判定の競合。",
         "; legend_effect: ts=recv は投稿時刻の代わりに受信時刻を使用。",
         "; legend_effect: part=n/m は表示用に分けた同じ id の発話の全m片中n番目。Text を順に連結し、nl=1 の片の後だけ改行する。",
@@ -469,7 +472,10 @@ def render_extended_ass(
         start_cs, end_cs = clamp_ass_cs_pair(ev.start_ms, ev.end_ms, meta.duration_ms)
         name = format_speech_name(ev)
         effect = format_speech_effect(ev)
-        pieces = split_speech(wrap_ass_text(text, speech_em, speech_lines), speech_lines, start_cs, end_cs)
+        breaks = word_breaks(text, ev.words)
+        pieces = split_speech(
+            wrap_ass_text(text, speech_em, speech_lines, breaks), speech_lines, start_cs, end_cs, breaks,
+        )
         for number, (piece_start, piece_end, lines) in enumerate(pieces, start=1):
             piece_effect = effect
             if len(pieces) > 1:

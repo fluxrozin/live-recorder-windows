@@ -256,10 +256,9 @@ def test_overlapping_speech_cues_merge_into_one_stacked_dialogue_without_droppin
     assert rows[0][9] == "A long\\NB"
 
 
-def test_merged_group_split_by_line_cap_starts_each_piece_at_its_own_cue_time():
-    # 再現例：間がほとんどない3発話が1グループにまとまり行数上限(2行)を超えるとき、
-    # 片の境目はcueの境目に合わせ、各片は自分の最初のcueの元の開始時刻から表示する
-    # （文字数比例で後ろへ遅れさせない）。
+def test_merged_group_stacks_each_utterance_at_its_own_start_and_drops_oldest_line():
+    # 間がほとんどない3発話が1つのまとまりになるとき、後の発話は自分の開始時刻に前の行の下へ足し、
+    # 行数上限(2行)を超えたら古い行から消す。最後の発話も最短表示秒数(2.5秒)になるまで残す。
     raw, _ = render_ass(
         speech_cues=[
             {"start_ms": 0, "end_ms": 300, "text": "うん"},
@@ -269,10 +268,11 @@ def test_merged_group_split_by_line_cap_starts_each_piece_at_its_own_cue_time():
         comment_cues=[], duration_ms=60_000, width=1920, height=1080, ass_settings=_CFG,
     )
     rows = _dialogues(raw, "Speech")
-    assert len(rows) == 2
-    assert rows[0][1] == "0:00:00.00" and rows[0][2] == "0:00:01.00" and rows[0][9] == "うん\\Nそう"
-    assert rows[1][1] == "0:00:01.00" and rows[1][2] == "0:00:02.50" and rows[1][9] == "ね"
-    assert "".join(row[9].replace("\\N", "") for row in rows) == "うんそうね"
+    assert [(row[1], row[2], row[9]) for row in rows] == [
+        ("0:00:00.00", "0:00:00.50", "うん"),
+        ("0:00:00.50", "0:00:01.00", "うん\\Nそう"),
+        ("0:00:01.00", "0:00:03.50", "そう\\Nね"),
+    ]
 
 
 def test_extended_ass_split_pieces_are_merged_back_in_viewer():
@@ -353,10 +353,9 @@ def test_speech_group_pieces_never_exceed_end_cs_or_duration():
         {"own_start_ms": 2500, "text": "う"},
     ]
     pieces = _speech_group_pieces(group, max_lines=2, speech_em=20.0, start_cs=0, end_cs=250)
-    assert len(pieces) == 2
-    assert all(0 <= s < e <= 250 for s, e, _ in pieces)
-    assert pieces[0][1] <= pieces[1][0] and pieces[-1][1] == 250
-    assert "".join(text for _, _, lines in pieces for text, _ in lines) == "あいう"
+    assert [(s, e, "".join(text for text, _ in lines)) for s, e, lines in pieces] == [
+        (0, 100, "あ"), (100, 249, "あい"), (249, 250, "いう"),
+    ]
 
     # 再現2：1センチ秒しかない極小グループに上限超えの複数cueが入っても、end_cs/媒体長を超えず本文を落とさない。
     tiny_pieces = _speech_group_pieces(group, max_lines=1, speech_em=20.0, start_cs=999, end_cs=1000)

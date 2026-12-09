@@ -60,7 +60,8 @@ def test_speech_cue_extends_short_and_shortens_long_gaps():
         60_000, ASS,
     )
     assert len({c["group"] for c in close}) == 1
-    assert all(c["start_ms"] == 0 and c["end_ms"] == 2500 for c in close)
+    # 後の発話は自分の開始（1.2秒）から出すため、そこから最短表示時間を確保する。
+    assert all(c["start_ms"] == 0 and c["end_ms"] == 3700 for c in close)
     assert [c["text"] for c in sorted(close, key=lambda c: c["order"])] == ["あ", "い"]
     # 自身の元の終了時刻が最短表示時間を既に満たしているときは延長しない。
     already_long = adjust_speech_cues(

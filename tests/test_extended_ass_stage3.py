@@ -251,7 +251,7 @@ def test_extended_ass_publish_protection_guards_and_temp_cleanup(tmp_path, monke
 
         def ok_worker(_video_path, _req):
             # 発話の付帯情報は拡張ASSの推論子へ渡さない
-            assert all(set(cue) <= {"index", "start_ms", "end_ms", "text", "avg_logprob"} for cue in _req["standard_cues"])
+            assert all(set(cue) <= {"index", "start_ms", "end_ms", "text", "avg_logprob", "no_speech_prob", "words"} for cue in _req["standard_cues"])
             return "ok", {
                 "standard_events": [
                     {"cue_id": 1, "start_ms": 200, "end_ms": 1200, "text": "テスト発話1", "speaker_role": "target_sample", "speaker_id": "T01"},
@@ -451,7 +451,7 @@ def test_extended_ass_review_fixes_security_concurrency_and_header_consistency(t
             conn.execute(segments.update().where(segments.c.id == seg_id).values(started_at=None))
         def ok_worker(_video_path, _req):
             # 発話の付帯情報は拡張ASSの推論子へ渡さない
-            assert all(set(cue) <= {"index", "start_ms", "end_ms", "text", "avg_logprob"} for cue in _req["standard_cues"])
+            assert all(set(cue) <= {"index", "start_ms", "end_ms", "text", "avg_logprob", "no_speech_prob", "words"} for cue in _req["standard_cues"])
             return "ok", {
                 "standard_events": [
                     {"cue_id": 1, "start_ms": 200, "end_ms": 1200, "text": "テスト発話1", "speaker_role": "target_sample", "speaker_id": "T01"},

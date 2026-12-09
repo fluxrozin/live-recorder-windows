@@ -215,6 +215,7 @@ def _run_local_reasr(
                         compression_ratio=9.0 if raw_cr is None else float(raw_cr),
                         standard_cues=standard_cues,
                         mean_speech_prob=cand.get("mean_speech_prob"),
+                        inside_cue=bool(cand.get("inside_cue")),
                     )
                     if reason is None:
                         accepted += 1
@@ -228,8 +229,11 @@ def _run_local_reasr(
                     else:
                         reasons.append(reason)
                 # 標準本文の重複として除いた候補は既に標準cueが表しているため注記しない。
-                # 重複発話の候補は標準cueが既にある時間帯なので、採用できなくても注記しない
-                if not accepted and "duplicate_of_standard" not in reasons and cand.get("overlap_cue_id") is None:
+                # 重複発話と標準cue内の空きの候補は標準cueが既にある時間帯なので、採用できなくても注記しない
+                if (
+                    not accepted and "duplicate_of_standard" not in reasons
+                    and cand.get("overlap_cue_id") is None and not cand.get("inside_cue")
+                ):
                     results.append({
                         "kind": "rejected",
                         "start_ms": int(cand.get("start_ms", pad_s)),
