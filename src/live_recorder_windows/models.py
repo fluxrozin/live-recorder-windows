@@ -19,6 +19,8 @@ from .logs import redact
 
 logger = logging.getLogger("live_recorder_windows")
 
+ALIGN_MODEL = "cohere-transcribe-2"
+
 ALLOWED_MODELS = {
     "large-v3": {
         "repo_id": "Systran/faster-whisper-large-v3",
@@ -56,6 +58,34 @@ ALLOWED_MODELS = {
             "voxceleb_resnet34_LM.onnx": "7bb2f06e9df17cdf1ef14ee8a15ab08ed28e8d0ef5054ee135741560df2ec068",
         },
     },
+    # 音声字幕の cue の時刻だけを強制整列で付け直す任意の部品（別実行環境の PyTorch で動かす。#subtitle-alignment）。
+    # Apache 2.0・gated ではない（2026-12-09 に Hugging Face のモデル情報で確認）。
+    ALIGN_MODEL: {
+        "repo_id": "CohereLabs/cohere-transcribe-2.0",
+        "label": "Cohere Transcribe 2.0（字幕の時刻合わせ）",
+        "purpose": "alignment",
+        "kind": "transformers",
+        "required_files": (
+            "model.safetensors", "config.json", "generation_config.json", "processor_config.json",
+            "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "chat_template.jinja",
+            "alignment_tokenizer/tokenizer.json", "alignment_tokenizer/tokenizer_config.json",
+        ),
+        "pinned_revision": "48365bd792a8542f8a833ee468c261106a9dc80d",
+        "sha256": {
+            "model.safetensors": "fa297096a0ca09110b7d21c89a8987ed5e8bfbd377809221dd45f0da11319e30",
+            "config.json": "ef82fbeab78cb16d616784ca68a0b718c1fefde75bb22de1703fb7a9fa006a68",
+            "generation_config.json": "66f1c7bee7c16a0ec29b660a9c178693aa3aebc527b5b49491eae5485f947bf4",
+            "processor_config.json": "c6b8badb39b4621af0348edf9c2fca088ff178d8b6e664933c5023ced493b773",
+            "tokenizer.json": "e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5",
+            "tokenizer_config.json": "9acb489676f6933e83f121cb0974d1f055b283dca5b7bf7c99cc647c7942abc3",
+            "special_tokens_map.json": "d385b32b139031cd70ae6d5010b6ad47803e4e5e672418a8e2a10353eddb09bf",
+            "chat_template.jinja": "54a355aeca36937a3152140f93316847497717c68bdcbd534ec0db154812746c",
+            "alignment_tokenizer/tokenizer.json": "f8cc0473d6eddf38289a2084c3a12bbf211911ff95819fe5f3ee43c113bb1587",
+            "alignment_tokenizer/tokenizer_config.json": (
+                "0c661b8af99274bf302673793b8e85ae90050d330a8be42cf121f61c64c75f68"
+            ),
+        },
+    },
 }
 REQUIRED_MODEL_FILES = ("model.bin", "config.json")
 EXTENDED_ASS_REQUIRED_MODELS = ("pyannote-seg-3", "wespeaker-resnet34-lm")
@@ -74,7 +104,7 @@ def _default_hf_download(repo_id: str, staging_dir: Path, token: str | None) -> 
     from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 
     meta = next((item for item in ALLOWED_MODELS.values() if item["repo_id"] == repo_id), None)
-    if meta and meta.get("kind") == "onnx":
+    if meta and meta.get("pinned_revision"):
         revision = str(meta["pinned_revision"])
         for rel_file in meta["required_files"]:
             hf_hub_download(
@@ -194,7 +224,14 @@ class ModelManager:
             else:
                 state = "not_installed"
             purpose = meta.get("purpose", "speech")
+            extra = {}
+            if purpose == "alignment":
+                # 整列は別実行環境（align-env）とモデルが両方そろったときだけ働く。環境の有無も画面に出す。
+                from .speech_realign import environment_ready
+
+                extra["environment_ready"] = environment_ready()
             items.append({
+                **extra,
                 "name": name,
                 "label": meta["label"],
                 "purpose": purpose,

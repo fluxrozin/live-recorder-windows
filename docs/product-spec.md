@@ -292,6 +292,7 @@ Windowsブラウザから実際のlocalhost接続を確認し、失敗時はポ�
 | 動画録画           | Streamlink                                                     |
 | メディア処理       | FFmpeg / ffprobe                                               |
 | 音声認識           | faster-whisper（CTranslate2、NVIDIA CUDA優先、明示CPU選択可）  |
+| 字幕の時刻合わせ（任意） | 別実行環境 `align-env`（PyTorch・CUDA 13.0、専用 `uv.lock`。[字幕仕様](subtitle-spec.md#subtitle-alignment)） |
 | 日時               | zoneinfo（IANAタイムゾーン）                                   |
 | テスト             | pytest・pytest-xdist・pytest-cov（開発依存）                   |
 | 実行方式           | Windows 11 x64上でリポジトリから直接起動。仮想化・コンテナ不要 |
@@ -300,7 +301,7 @@ Windowsブラウザから実際のlocalhost接続を確認し、失敗時はポ�
 
 標準の開発・試験・運用環境は Windows x64 / CPython 3.12.16 とし、`.python-version` に完全なパッチ版を固定する。`pyproject.toml` の `requires-python = ">=3.12,<3.13"` は互換範囲を示し、実際に使用する版の指定とは区別する。Windows用の当該版を導入できるuvを使用し、必要に応じ導入元に合った方法でuvを更新する。`uv python install 3.12.16`、ロック未生成時の `uv sync --python 3.12.16`（生成後は `uv sync --locked`）、`uv run --locked python --version` で実行版を確認する。既存の古い3.12系や3.13以降への暗黙的な変更を認めない。将来の3.12系セキュリティ修正版への更新は `.python-version` と関連文書を同期し、ロック整合と最小回帰・実機確認を行う。パッチ更新だけを理由に依存を一斉更新しない。
 
-同梱 `pyproject.toml` は Windows x64 / Python 3.12系の標準依存定義である。スターターには `uv.lock` を同梱しない。初回に `uv sync --python 3.12.16` で依存解決・ロック生成／更新・同期を行う。生成結果と採用版APIを確認し、以後の同期は `uv sync --locked`、実行は `uv run --locked` を使用する。再開時に既存ロックを無断再生成しない。採用版のAPI・互換性に具体的な問題がある場合のみ理由を記録して依存定義・ロックを同期更新する。未採用代替は追加しない。音声3項目（faster-whisper、nvidia-cublas-cu12、nvidia-cudnn-cu12）を含む全標準依存は初回から常時導入する。正式な依存定義・ロックでは一時除外・復帰、専用依存グループ、暫定ロックを設けない。依存解決に具体的な問題があれば原因を調査し、未解決は明示する。GPU・CUDA・モデルの実行時準備は録画コアの起動条件にしない。
+同梱 `pyproject.toml` は Windows x64 / Python 3.12系の標準依存定義である。スターターには `uv.lock` を同梱しない。初回に `uv sync --python 3.12.16` で依存解決・ロック生成／更新・同期を行う。生成結果と採用版APIを確認し、以後の同期は `uv sync --locked`、実行は `uv run --locked` を使用する。再開時に既存ロックを無断再生成しない。採用版のAPI・互換性に具体的な問題がある場合のみ理由を記録して依存定義・ロックを同期更新する。未採用代替は追加しない。音声3項目（faster-whisper、nvidia-cublas-cu12、nvidia-cudnn-cu12）を含む全標準依存は初回から常時導入する。正式な依存定義・ロックでは一時除外・復帰、専用依存グループ、暫定ロックを設けない。依存解決に具体的な問題があれば原因を調査し、未解決は明示する。GPU・CUDA・モデルの実行時準備は録画コアの起動条件にしない。字幕の時刻合わせ用の別実行環境 `align-env`（専用の `pyproject.toml`・`uv.lock`）は、この標準依存と別の任意の部品で、利用者が `uv sync --project align-env --locked` で明示的に作る。製品本体の依存・ロックには入れず、未作成でも録画・字幕は止まらない（[7.9a](subtitle-spec.md#subtitle-alignment)）。
 
 依存解決・インストール失敗は実行時の推論障害とは別であり、標準Python環境が未成立ならコア起動成功としない。実エラーの原因に限定して互換版へ変更し、依存定義と解決済みロックを整合させる。同期未成立中は実行環境に依存しない製品コード作成、静的UI比較、独立Qtコード／ビルド等を可能な範囲で続け、実行・検証保留を明示する。正式依存からの音声3依存の削除・専用グループ・暫定ロック・別環境の製品化は禁止。
 
@@ -1115,7 +1116,7 @@ Windows 11 x64       FastAPI + Uvicorn (single process, 1 worker)
   └─ logs.py / runtime.py / recovery.py ── logs, endpoint.json, restart reconciliation
 ```
 
-**採用技術：** CPython 3.12.16、uv、tzdata、FastAPI/Uvicorn、Jinja2/EventSource（SSE）/軽量JS、SQLite WAL、SQLAlchemy 2.x、Alembic、asyncio、Streamlink（唯一の録画エンジン） / FFmpeg / ffprobe、faster-whisper（CTranslate2）、pytest・pytest-xdist・pytest-cov（開発依存）。独立クライアント：C++20、Qt 6 Widgets/Network、MSVC x64、CMake/Ninja（§15.11）。HTMXは使わない。
+**採用技術：** CPython 3.12.16、uv、tzdata、FastAPI/Uvicorn、Jinja2/EventSource（SSE）/軽量JS、SQLite WAL、SQLAlchemy 2.x、Alembic、asyncio、Streamlink（唯一の録画エンジン） / FFmpeg / ffprobe、faster-whisper（CTranslate2）、pytest・pytest-xdist・pytest-cov（開発依存）。任意の別実行環境：字幕の時刻合わせ用 `align-env`（PyTorch、transformers）。独立クライアント：C++20、Qt 6 Widgets/Network、MSVC x64、CMake/Ninja（§15.11）。HTMXは使わない。
 
 ##### 3. プロセスとライフサイクル
 

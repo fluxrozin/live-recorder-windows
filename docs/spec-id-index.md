@@ -531,6 +531,10 @@ AGENTS.mdは共通行動規範を一元管理し、製品仕様や作業群の�
 - [extended-ass-eval](extended-ass-design.md#extended-ass-eval)
 - [speech-sample-eval](extended-ass-design.md#speech-sample-eval)
 - [speech-next-eval-plan](extended-ass-design.md#speech-next-eval-plan)
+- [speech-next-eval-de](extended-ass-design.md#speech-next-eval-de)
+- [speech-next-eval-de-result](extended-ass-design.md#speech-next-eval-de-result)
+- [speech-e1-onnx-probe](extended-ass-design.md#speech-e1-onnx-probe)
+- [subtitle-alignment](subtitle-spec.md#subtitle-alignment)
 - [extended-ass-poc-decisions](extended-ass-design.md#extended-ass-poc-decisions)
 - [speaker-profile-direction](extended-ass-design.md#speaker-profile-direction)
 

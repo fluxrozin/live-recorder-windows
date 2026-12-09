@@ -56,13 +56,14 @@
       <div class="group-head" id="models"><h3>モデル</h3></div>
       <p class="sub panel-body">自動では取得しません。［モデルを取得］を押すとすぐに始まります（保存は不要です）。</p>
       <div data-region="models" data-src="/api/v1/models" data-on="settings speech system">
-      {% for purpose_key, purpose_label in [("speech", "音声認識"), ("extended_ass", "拡張ASS（話者の推定）")] %}
+      {% for purpose_key, purpose_label in [("speech", "音声認識"), ("extended_ass", "拡張ASS（話者の推定）"), ("alignment", "字幕の時刻合わせ（任意）")] %}
       <div class="group-head group-sub"><h4>{{ purpose_label }}</h4></div>
       {% for m in models if m.purpose == purpose_key %}
       <div class="setting-row" data-model-row="{{ m.name }}">
         <div>
           <div class="setting-name">{{ m.label }}{% if m.purpose == "speech" and m.in_use %} <span class="sub">（使用中）</span>{% endif %}</div>
           <div class="sub" data-model-meta data-model-note="{{ model_notes.get(m.name, '') }}">{{ model_notes.get(m.name, '') }}{% if m.revision %} · rev {{ m.revision }}{% endif %}</div>
+          {% if m.purpose == "alignment" %}<div class="sub" data-model-env>別実行環境（align-env）：{{ "作成済み" if m.environment_ready else "未作成（READMEの手順で作成するまで、時刻は合わせません）" }}</div>{% endif %}
           <div class="field-error" data-model-error{{ ' hidden' if not m.error }}>{{ m.error or '' }}</div>
         </div>
         <div data-model-badge>

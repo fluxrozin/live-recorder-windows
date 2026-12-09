@@ -1,0 +1,26 @@
+[project]
+name = "live-recorder-align-env"
+version = "0.1.0"
+description = "Separate PyTorch environment that re-times speech subtitle cues with Cohere Transcribe 2.0 forced alignment."
+requires-python = ">=3.12,<3.13"
+# 製品本体（CTranslate2 の CUDA 12 系）とは混ぜない。torch は評価で使った 2.14.1 の CUDA 13.0 版。
+dependencies = [
+    "torch==2.14.1",
+    "torchaudio==2.11.0",
+    "transformers==5.27.0",
+    "accelerate>=1.16,<2",
+    "numpy>=2.5,<3",
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu130" }
+torchaudio = { index = "pytorch-cu130" }
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true

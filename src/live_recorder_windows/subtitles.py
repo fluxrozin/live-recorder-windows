@@ -20,6 +20,7 @@ from uuid import uuid4
 
 import sqlalchemy as sa
 
+from . import speech_realign
 from .ass_layout import (
     clamp_ass_cs_pair,
     format_ass_cs,
@@ -85,13 +86,14 @@ from .media_ops import (
     settle_ass_layout,
     standard_ass_target,
 )
-from .models import ALLOWED_MODELS, EXTENDED_ASS_REQUIRED_MODELS
+from .models import ALIGN_MODEL, ALLOWED_MODELS, EXTENDED_ASS_REQUIRED_MODELS
 from .speech_quality import (
     abnormal_cue_summaries,
     asr_uncertain,
     looks_repetitive,
     low_confidence,
     quality_counts,
+    reflag_after_retime,
     review_marks,
 )
 
@@ -124,6 +126,17 @@ _CANCEL_COLUMNS = {
     "speech": ("speech_state", "speech_error", "speech_updated_at"),
     "extended_ass": ("extended_ass_state", "extended_ass_error", "extended_ass_updated_at"),
 }
+
+
+def _alignment_skip_reason(models, device: str) -> str | None:
+    """時刻合わせを行わない理由。行うときは None。未準備・CPU 選択でも音声字幕の生成は止めない。"""
+    if device != "cuda":
+        return "CPU選択のため省略"
+    if not speech_realign.environment_ready():
+        return "整列用の別実行環境（align-env）が未作成"
+    if models is None or not models.is_ready(ALIGN_MODEL):
+        return f"モデル {ALIGN_MODEL} が未取得"
+    return None
 
 
 class _Halt:
@@ -265,7 +278,7 @@ def read_transcript(seg) -> list[dict] | None:
 
 
 # 発話ごとの付帯情報。words は [[開始ms, 終了ms, 語], ...]。以前の行には無い。
-_CUE_DETAIL_KEYS = ("timing_source", "quality_flags", "no_speech_prob", "compression_ratio", "words")
+_CUE_DETAIL_KEYS = ("timing_source", "timing_aligner", "quality_flags", "no_speech_prob", "compression_ratio", "words")
 
 
 def _plain_cue(cue: dict) -> dict:
@@ -1573,6 +1586,12 @@ class SubtitlePipeline:
             "vad_filter": self.settings["subtitles"]["speech"]["vad_filter"],
             "vad_parameters": self.settings["subtitles"]["speech"]["vad"],
         }
+        # cue の時刻の付け直し（別実行環境とモデルを明示的に準備した場合だけ。CPU 選択時は行わない）
+        align_skip = _alignment_skip_reason(self.models, device)
+        if align_skip is None:
+            params["align_chunks"] = True
+        else:
+            logger.info("字幕の時刻合わせを行いません segment=%s 理由=%s", segment_id, align_skip)
         # 停止で止めた子（FFmpeg・推論子）がWindows上でまだファイルを掴んでいると削除に失敗する。
         # 残った .speech-* は次回起動の _cleanup_orphan_temp_dirs が消すので、停止結果を例外で潰さない。
         with tempfile.TemporaryDirectory(dir=self.work_dir, prefix=".speech-", ignore_cleanup_errors=True) as tmpdir:
@@ -1663,7 +1682,75 @@ class SubtitlePipeline:
                 payload.get("retry") or {},
             )
             log_speech_timings(segment_id, payload, extract_ms=extract_ms, child_ms=child_ms)
+            if align_skip is None and cues and not halt.is_set():
+                # 認識の子プロセスは終了済み。GPU は順に使う（音声認識と同時には使わない）。
+                cues = self._align_cue_times(wav, cues, payload.get("align_chunks"), segment_id, halt, timeout)
             return "completed", cues, reason
+
+    # ------------------------------------------------------------ 字幕の時刻合わせ（#subtitle-alignment）
+    def _align_cue_times(self, wav: Path, cues: list[dict], chunks, segment_id: str, halt, timeout: float) -> list[dict]:
+        """cue の本文と区切りは変えず、開始・終了だけを強制整列の時刻にする。失敗は今の時刻のまま続ける。"""
+        try:
+            if not isinstance(chunks, list) or not chunks:
+                raise ValueError("整列の区間を取得できません")
+            rows = speech_realign.chunk_rows(cues, chunks)
+            targets = [row for row in rows if speech_realign.letters(row["text"])]
+            if not targets:
+                raise ValueError("整列する本文がありません")
+            result = self._run_align_child(wav, targets, segment_id, halt, timeout)
+            for row, aligned in zip(targets, result["chunks"]):
+                row["words"] = aligned.get("words") or []
+            retimed, counts = speech_realign.retime(cues, rows)
+            retimed = reflag_after_retime(retimed)
+        except Exception as exc:
+            logger.warning("字幕の時刻合わせに失敗したため、現在の時刻のままにします segment=%s: %s", segment_id, exc)
+            return cues
+        logger.info(
+            "字幕の時刻合わせ segment=%s %s failed_chunks=%s audio=%ss load=%ss process=%ss vram=%sMiB",
+            segment_id, counts, result.get("failed_chunks"), result.get("audio_seconds"),
+            result.get("load_seconds"), result.get("process_seconds"), result.get("peak_vram_mib"),
+        )
+        return retimed
+
+    def _run_align_child(self, wav: Path, targets: list[dict], segment_id: str, halt, timeout: float) -> dict:
+        """別実行環境の `align_worker` を起動して語時刻を得る。失敗・中断・期限超過は例外にする（本文は出さない）。"""
+        request = wav.with_name("align-request.json")
+        request.write_text(json.dumps(
+            {"chunks": [{"start": r["start"], "end": r["end"], "text": r["text"]} for r in targets]},
+            ensure_ascii=False,
+        ), encoding="utf-8")
+        out_file, err_file = wav.with_name("align-stdout.json"), wav.with_name("align-stderr.txt")
+        worker = Path(speech_realign.__file__).with_name("align_worker.py")
+        job = Job()
+        deadline = time.monotonic() + timeout
+        try:
+            with out_file.open("wb") as stdout_fp, err_file.open("wb") as stderr_fp:
+                proc = subprocess.Popen(
+                    [str(speech_realign.align_python()), "-I", "-X", "utf8", str(worker), str(wav),
+                     str(self.models.model_path(ALIGN_MODEL)), str(request)],
+                    stdout=stdout_fp, stderr=stderr_fp, env=child_environment(),
+                    creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS,
+                )
+                job.attach(proc)
+                while proc.poll() is None:
+                    if halt.is_set() or time.monotonic() >= deadline:
+                        job.close()
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                        raise RuntimeError("停止要求により中断しました" if halt.is_set() else "期限を超過しました")
+                    halt.wait(0.1)
+        finally:
+            if job.handle:
+                job.close()
+        if proc.returncode != 0:
+            tail = err_file.read_bytes()[-400:].decode("utf-8", errors="replace").strip() if err_file.is_file() else ""
+            raise RuntimeError(stored_reason(tail or f"終了コード {proc.returncode}"))
+        payload = json.loads(out_file.read_bytes().decode("utf-8"))
+        if not isinstance(payload, dict) or len(payload.get("chunks") or ()) != len(targets):
+            raise RuntimeError("整列の応答が不正です")
+        return payload
 
     # ------------------------------------------------------------ 統合ASS生成
     def run_ass_for_segment(self, seg_id: str) -> dict:

@@ -98,11 +98,20 @@ def _window_size(seek: int, clips: list[tuple[int, int]], content_frames: int, m
     return min(max_frames, content_frames - seek, end - seek)
 
 
+# 整列する窓の最小フレーム数。`find_alignment` は特徴量フレーム数の半分（`num_frames // 2`）を
+# 時間方向の長さとして使うため、1フレーム以下では0になり、整列が IndexError で落ちる。
+# 区間の終わりの1フレーム手前から認識した窓（faster-whisper 1.2.1 の実例：区間 (41816, 47195)、seek 47194）がこれに当たる。
+# 2フレームは落ちない最小値で、それ未満の窓は当てずに語を空にする（時間方向が0〜1の窓に語の位置は決められない）。
+MIN_ALIGN_FRAMES = 2
+
+
 def _align_words(model, audio, segments: list, language: str, clip_timestamps: list[float] | None) -> list[list[dict]]:
     """本文の認識で得たトークンを固定し、認識したときと同じ窓へ当てて、区切りごとの語時刻を返す。
 
     faster-whisper の `add_word_timestamps`（クロスアテンション＋DTW の `find_alignment`）を使う。
-    本文は認識し直さない。音声は無音を除かずに渡して認識していること（区切りの窓位置が一致する）。"""
+    本文は認識し直さない。音声は無音を除かずに渡して認識していること（区切りの窓位置が一致する）。
+    整列できない窓（`MIN_ALIGN_FRAMES` 未満、または窓ごとの失敗）はその窓の区切りだけ語を空にし、他の窓は続ける。
+    戻り値は `segments` と同じ長さ。"""
     from faster_whisper.audio import pad_or_trim
     from faster_whisper.tokenizer import Tokenizer
     from faster_whisper.utils import get_end
@@ -119,8 +128,16 @@ def _align_words(model, audio, segments: list, language: str, clip_timestamps: l
     for seek, group in groupby(segments, key=lambda segment: segment.seek):
         rows = [{"seek": seek, "start": s.start, "end": s.end, "tokens": s.tokens} for s in group]
         size = _window_size(seek, clips, content_frames, model.feature_extractor.nb_max_frames)
-        encoded = model.encode(pad_or_trim(features[:, seek : seek + size]))
-        model.add_word_timestamps([rows], tokenizer, encoded, size, *punctuations, last_speech_timestamp=last_speech)
+        if size < MIN_ALIGN_FRAMES:
+            words.extend([] for _ in rows)
+            continue
+        try:
+            encoded = model.encode(pad_or_trim(features[:, seek : seek + size]))
+            model.add_word_timestamps([rows], tokenizer, encoded, size, *punctuations, last_speech_timestamp=last_speech)
+        except Exception as exc:
+            sys.stderr.write(f"word alignment skipped for window seek={seek} size={size}: {exc}\n")
+            words.extend([] for _ in rows)
+            continue
         end = get_end(rows)
         if end is not None:
             last_speech = end
@@ -228,6 +245,20 @@ def _speech_clips(audio, params: dict) -> list[tuple[float, float]] | None:
         sys.stderr.write(f"speech clips unavailable: {exc}\n")
         return None
     return [(chunk["start"] / 16000, chunk["end"] / 16000) for chunk in chunks]
+
+
+def _align_chunks(audio, params: dict) -> list[list[float]] | None:
+    """時刻合わせ用の区間（秒、最長30秒）。基本VADの設定へ、区間の最長だけを足して求める。失敗したときは None。"""
+    from live_recorder_windows.speech_realign import MAX_CHUNK_SECONDS
+
+    try:
+        from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+        options = VadOptions(**{**(params.get("vad_parameters") or {}), "max_speech_duration_s": MAX_CHUNK_SECONDS})
+        return [[chunk["start"] / 16000, chunk["end"] / 16000] for chunk in get_speech_timestamps(audio, options)]
+    except Exception as exc:
+        sys.stderr.write(f"align chunks unavailable: {exc}\n")
+        return None
 
 
 def _load_wav_float32(path: str | Path):
@@ -368,6 +399,8 @@ def main() -> int:
             "clip_dropped": clip_dropped,
             "retry": retry,
         }
+        if params.get("align_chunks"):
+            payload["align_chunks"] = _align_chunks(audio, params)
         sys.stdout.buffer.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
         sys.stdout.buffer.flush()
         return 0

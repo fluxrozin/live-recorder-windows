@@ -13,6 +13,7 @@ MODEL_NOTES = {
     "large-v3-turbo": "速さを優先します。精度はわずかに下がります",
     "pyannote-seg-3": "話している区間と、話す人の切り替わりを見つけます",
     "wespeaker-resnet34-lm": "声の特徴から、同じ人の発話をまとめます",
+    "cohere-transcribe-2": "音声字幕の開始・終了の時刻を音声に合わせて付け直します（GPUのみ。別実行環境も必要）",
 }
 CHOICE_LABELS = {
     "windows": "Windows標準", "noto-sans-jp": "Noto Sans JP",

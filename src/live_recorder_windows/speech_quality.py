@@ -669,6 +669,48 @@ def _flag_overlaps(cues: list[dict]) -> None:
             longest = current
 
 
+_TIME_FLAGS = frozenset({"long_span", "sparse_span", "repeat_cue", "unaligned_long", "no_word_times", "idle_gap", "overlap"})
+
+
+def reflag_after_retime(cues: list[dict]) -> list[dict]:
+    """時刻を付け直した cue 列の、時刻に依存する品質フラグを新しい時刻で判定し直す（本文・語・他のフラグは変えない）。
+
+    時刻を替えた cue（`timing_aligner` あり）は、長さ（long_span・sparse_span）、直前の同じ本文（repeat_cue）、
+    区切りの時刻のままか（unaligned_long）、語との空き（no_word_times・idle_gap）を判定し直す。
+    すべての cue で、他の cue との重なり（overlap）を判定し直す。cue は新しい dict で返す。"""
+    pool = tuple(sorted(
+        (SpeechWord(str(w[2]), w[0] / 1000, w[1] / 1000) for cue in cues for w in cue.get("words") or ()),
+        key=lambda word: (word.start, word.end),
+    ))
+    result: list[dict] = []
+    previous: str | None = None
+    previous_end = 0.0
+    for cue in cues:
+        start, end = cue["start_ms"] / 1000, cue["end_ms"] / 1000
+        text = str(cue["text"])
+        if not cue.get("timing_aligner"):
+            # 時刻を替えなかった cue は、重なりだけを判定し直す（他のフラグはそのまま）。
+            result.append({**cue, "quality_flags": [f for f in cue.get("quality_flags") or () if f != "overlap"]})
+            previous, previous_end = text, end
+            continue
+        flags = [flag for flag in cue.get("quality_flags") or () if flag not in _TIME_FLAGS]
+        if previous == text and len(text) >= _MIN_REPEAT_CHARS and start - previous_end < _REPEAT_WINDOW:
+            flags.append("repeat_cue")
+        if end - start > _LONG_SPAN:
+            flags.append("long_span")
+        if end - start > _SPARSE_MIN_SECONDS and (end - start) / max(len(text), 1) > _SPARSE_SECONDS_PER_CHAR:
+            flags.append("sparse_span")
+        if cue.get("timing_source") == "segment" and end - start > _SPARSE_MIN_SECONDS:
+            flags.append("unaligned_long")
+        window_flag = _word_window_flag(start, end, pool)
+        if window_flag:
+            flags.append(window_flag)
+        previous, previous_end = text, end
+        result.append({**cue, "quality_flags": flags})
+    _flag_overlaps(result)
+    return result
+
+
 def _low_logprob(value: float | None) -> bool:
     return value is not None and value < _MIN_AVG_LOGPROB
 

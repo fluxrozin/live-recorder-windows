@@ -88,6 +88,45 @@ def test_align_words_keeps_tokens_and_groups_segments_of_the_same_window():
     assert model.model.calls == [(300, [[0, 1, 2]]), (3000, [[3]])]
 
 
+def test_window_size_is_one_frame_when_seek_is_one_frame_before_the_clip_end():
+    # faster-whisper 1.2.1 の実例：区間 (41816, 47195) で seek が 47194 に来る。
+    assert worker._window_size(47194, [(41816, 47195)], 60_000, 3000) == 1
+
+
+def test_align_words_skips_a_window_too_short_to_align_and_keeps_the_others():
+    model = _model()
+    segments = [_segment(100, 1.0, 2.0, [0]), _segment(999, 9.99, 10.0, [1, 2, 3]), _segment(1500, 15.0, 16.0, [4])]
+    clips = [1.0, 4.0, 9.99, 10.0, 15.0, 18.0]
+    assert worker._window_size(999, worker._seek_clips(clips, 100, 5000), 5000, 3000) == 1
+    words = worker._align_words(model, np.zeros(16_000 * 50, dtype=np.float32), segments, "ja", clips)
+    assert len(words) == len(segments)
+    assert [[w["word"] for w in group] for group in words] == [["本"], [], ["明"]]
+    # 1フレームの窓は整列に渡さない（`num_frames // 2 == 0` で落ちるため）。他の窓は修正前と同じ引数で当てる。
+    assert model.model.calls == [(300, [[0]]), (300, [[4]])]
+    assert worker.MIN_ALIGN_FRAMES == 2
+
+
+def test_align_words_blanks_only_the_window_that_fails(capsys):
+    class _FailsOnce(_Ct2Model):
+        def align(self, encoded, sot, text_tokens, num_frames, median_filter_width=7):
+            if any(1 in tokens for tokens in text_tokens):
+                raise IndexError("boolean index did not match indexed array")
+            return super().align(encoded, sot, text_tokens, num_frames, median_filter_width)
+
+    model = _model()
+    model.model = _FailsOnce()
+    segments = [
+        _segment(100, 1.0, 1.5, [0]), _segment(1000, 10.0, 11.0, [1]), _segment(1000, 11.0, 12.0, [1]),
+        _segment(1500, 15.0, 16.0, [2]),
+    ]
+    clips = [1.0, 4.0, 10.0, 13.0, 15.0, 18.0]
+    words = worker._align_words(model, np.zeros(16_000 * 50, dtype=np.float32), segments, "ja", clips)
+    assert len(words) == len(segments)
+    assert [[w["word"] for w in group] for group in words] == [["本"], [], [], ["晴"]]
+    assert words[3][0]["start"] == 15.0
+    assert "word alignment skipped for window seek=1000" in capsys.readouterr().err
+
+
 def _worker_args(tmp_path, monkeypatch) -> tuple[list[str], io.BytesIO]:
     wav = tmp_path / "speech.wav"
     with wave.open(str(wav), "wb") as handle:

@@ -377,7 +377,7 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path,
                 assert page.locator("#savebar").is_visible()
 
                 # モデルの取得は「音声字幕」タブの中に置く（リポジトリ名は出さない）
-                assert page.locator("#cat-1 [data-model-row]").count() == 4
+                assert page.locator("#cat-1 [data-model-row]").count() == 5
                 assert page.locator("#models").is_visible()
                 assert "Systran/" not in page.locator("#cat-1").inner_text()
                 dl_btn = page.locator('[data-model-download="large-v3"]')
