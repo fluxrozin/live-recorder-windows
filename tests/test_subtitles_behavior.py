@@ -112,20 +112,6 @@ def test_owned_subtitle_requires_matching_generation(tmp_path):
     assert subtitles._owned_subtitle(str(f), "not-a-number", "x") is False
 
 
-def test_same_comment_srt_compares_content_and_generation(tmp_path):
-    f = tmp_path / "c.srt"
-    f.write_bytes(b"body")
-    vol, fid = file_identity(f)
-    seg = SimpleNamespace(srt_path=str(f), srt_volume_id=str(vol), srt_file_id=str(fid))
-    assert subtitles._same_comment_srt(seg, b"body") is True
-    assert subtitles._same_comment_srt(seg, b"other") is False
-    assert subtitles._same_comment_srt(SimpleNamespace(srt_path=str(f), srt_volume_id=str(vol), srt_file_id=str(fid + 1)), b"body") is False
-    # 内容が空＝ファイルが無いことが期待状態
-    assert subtitles._same_comment_srt(seg, b"") is False
-    assert subtitles._same_comment_srt(SimpleNamespace(srt_path=None, srt_volume_id=None, srt_file_id=None), b"") is True
-    assert subtitles._same_comment_srt(SimpleNamespace(srt_path=str(tmp_path / "no.srt"), srt_volume_id=None, srt_file_id=None), b"x") is False
-
-
 def test_extended_ass_reader_rejects_foreign_generation_and_caches_by_mtime(tmp_path, monkeypatch):
     subtitles._extended_view_cache.clear()
     ass = tmp_path / "v.ass"
@@ -222,9 +208,9 @@ def test_regeneration_refuses_unknown_unfinished_and_stale_requests(world):
     with world.engine.begin() as conn:
         conn.execute(sessions.update().values(ended_at=(world.base + timedelta(minutes=1)).isoformat()))
     with pytest.raises(RuntimeError, match="同期補正が変更"):
-        pipe.regenerate_comment_srt("seg1", expected_sync_offset_ms=999)
+        pipe.save_comment_sync("seg1", expected_sync_offset_ms=999)
     with pytest.raises(RuntimeError, match="同期補正が変更"):
-        pipe.regenerate_comment_srt("seg1", expected_use_timeline_shifts=False)
+        pipe.save_comment_sync("seg1", expected_use_timeline_shifts=False)
     assert _seg(world).srt_state == "none"  # 拒否では状態を変えない
 
 
@@ -254,7 +240,85 @@ def test_comments_become_a_published_srt_next_to_the_video(world):
     assert [c["text"] for c in cues] == ["最初のコメント (viewer)", "二つ目 (viewer)"] and cues[0]["start_ms"] == 5_000
 
 
-def test_regeneration_replaces_the_previous_srt_and_removes_it_when_comments_vanish(world):
+def test_sync_saves_without_exporting_srt(world):
+    _add_comment(world, "c1", "本文", 5_000)
+    world.pipe.save_comment_sync("seg1", sync_offset_ms=500, expected_sync_offset_ms=0)
+    assert _seg(world).sync_offset_ms == 500
+    assert not world.video.with_name("clip_s001_comment.srt").exists()
+
+
+def test_sync_moves_a_comment_to_its_neighbor_without_exporting(world):
+    _add_comment(world, "c1", "最後のコメント", 59_500)
+    other = world.video.with_name("clip_s002.mp4")
+    other.write_bytes(b"mp4")
+    volume, file_id = file_identity(other)
+    peer = dict(_seg(world)._mapping)
+    peer.update(
+        id="seg2", path=str(other), temporary_path=str(world.tmp / "other.part"), segment_no=2,
+        volume_id=str(volume), file_id=str(file_id), sync_offset_ms=1_000,
+        started_at=(world.base + timedelta(seconds=60)).isoformat(),
+    )
+    with world.engine.begin() as conn:
+        conn.execute(segments.insert().values(**peer))
+        conn.execute(sessions.update().values(comment_state="partial"))
+    assert world.pipe.save_comment_sync("seg1", sync_offset_ms=1_000)["saved"]
+    assert world.pipe._queued == {("ass", "seg1"), ("ass", "seg2")}
+    assert not list(world.tmp.glob("*_comment.srt"))
+
+
+def test_speech_export_reads_the_committed_transcript(world):
+    with world.engine.begin() as conn:
+        conn.execute(segments.update().values(
+            speech_state="completed", transcript_generation="1-1",
+            transcript_json='[{"index":1,"start_ms":100,"end_ms":1100,"text":"発話"}]',
+        ))
+    target = world.video.with_name("clip_s001_speech.srt")
+    assert not target.exists()
+    assert world.pipe.export_speech_srt("seg1")["export_state"] == "valid"
+    assert subtitles.parse_srt(target)[0]["text"] == "発話"
+    assert subtitles.speech_generation(_seg(world)) == "1-1"
+
+
+def test_speech_export_preserves_unowned_sidecar(world):
+    target = world.video.with_name("clip_s001_speech.srt")
+    target.write_bytes(b"foreign")
+    world.pipe._commit_transcript(
+        _seg(world), [{"index": 1, "start_ms": 100, "end_ms": 900, "text": "hello"}], 0,
+        world.base.isoformat(),
+    )
+    generation = subtitles.speech_generation(_seg(world))
+    assert world.pipe.export_speech_srt("seg1")["export_state"] == "failed"
+    assert target.read_bytes() == b"foreign"
+    assert subtitles.speech_generation(_seg(world)) == generation
+
+
+def test_0009_upgrade_preserves_legacy_srt_and_requests_retranscription(world):
+    target = world.video.with_name("clip_s001_speech.srt")
+    target.write_bytes(b"legacy")
+    volume, file_id = file_identity(target)
+    with world.engine.begin() as conn:
+        conn.execute(segments.update().values(
+            speech_state="completed", speech_path=str(target), speech_volume_id=str(volume),
+            speech_file_id=str(file_id), srt_state="pending",
+        ))
+        for column in ("transcript_json", "transcript_generation", "speech_export_state"):
+            conn.exec_driver_sql(f"ALTER TABLE segments DROP COLUMN {column}")
+        conn.exec_driver_sql("UPDATE alembic_version SET version_num = '0009'")
+    world.engine.dispose()
+    upgraded = open_database(world.tmp / "sub.sqlite3", 5000)
+    try:
+        with upgraded.connect() as conn:
+            segment = conn.execute(sa.select(segments)).one()
+        assert segment.speech_state == "needs_transcription"
+        assert segment.srt_state == "unexported"
+        assert segment.speech_path == str(target) and target.read_bytes() == b"legacy"
+        assert subtitles.read_transcript(segment) is None
+        assert world.pipe.recover_pending() == 0
+    finally:
+        upgraded.dispose()
+
+
+def test_manual_export_replaces_owned_srt_and_preserves_it_when_comments_vanish(world):
     _add_comment(world, "c1", "first", 5_000)
     world.pipe.regenerate_comment_srt("seg1")
     target = world.video.with_name("clip_s001_comment.srt")
@@ -265,51 +329,24 @@ def test_regeneration_replaces_the_previous_srt_and_removes_it_when_comments_van
     with world.engine.begin() as conn:
         conn.execute(comments.delete())
     result = world.pipe.regenerate_comment_srt("seg1")
-    assert result["srt_state"] == "none" and not target.exists()
+    assert result["srt_state"] == "none" and target.exists()
     seg = _seg(world)
-    assert seg.srt_path is None and seg.srt_file_id is None
+    assert seg.srt_path == str(target) and seg.srt_file_id == str(file_identity(target)[1])
 
 
-def test_sync_offset_is_persisted_only_when_publication_succeeds(world):
+def test_sync_offset_requires_video_ownership(world):
     _add_comment(world, "c1", "hello", 5_000)
-    result = world.pipe.regenerate_comment_srt("seg1", sync_offset_ms=2_000)
-    assert result["srt_state"] == "valid" and _seg(world).sync_offset_ms == 2_000
+    result = world.pipe.save_comment_sync("seg1", sync_offset_ms=2_000)
+    assert result["saved"] and _seg(world).sync_offset_ms == 2_000
+    world.pipe.regenerate_comment_srt("seg1")
     cues = subtitles.parse_srt(world.video.with_name("clip_s001_comment.srt"))
     assert cues[0]["start_ms"] == 7_000
     # 動画が差し替えられていれば公開せず、保存済みの補正も変えない
     world.video.unlink()
     world.video.write_bytes(b"another file")
-    with pytest.raises(ValueError, match="所有"):
-        world.pipe.regenerate_comment_srt("seg1", sync_offset_ms=-500)
+    with pytest.raises(RuntimeError, match="所有"):
+        world.pipe.save_comment_sync("seg1", sync_offset_ms=-500)
     assert _seg(world).sync_offset_ms == 2_000
-
-
-def test_unplugged_volume_keeps_the_existing_srt_record_when_no_comments_remain(world, monkeypatch):
-    _add_comment(world, "c1", "hello", 5_000)
-    world.pipe.regenerate_comment_srt("seg1")
-    with world.engine.begin() as conn:
-        conn.execute(comments.delete())
-    monkeypatch.setattr(subtitles, "_volume_hidden", lambda _p: True)
-    result = world.pipe.regenerate_comment_srt("seg1")
-    assert result["srt_state"] == "failed"
-    seg = _seg(world)
-    assert "未接続" in seg.srt_error and seg.srt_path  # 記録は残す
-
-
-def test_failure_to_delete_the_old_srt_preserves_its_record(world, monkeypatch):
-    _add_comment(world, "c1", "hello", 5_000)
-    world.pipe.regenerate_comment_srt("seg1")
-    target = world.video.with_name("clip_s001_comment.srt")
-    with world.engine.begin() as conn:
-        conn.execute(comments.delete())
-
-    def refuse(*_a, **_k):
-        raise OSError("in use by player")
-
-    monkeypatch.setattr(subtitles, "remove_owned", refuse)
-    result = world.pipe.regenerate_comment_srt("seg1")
-    assert result["srt_state"] == "failed" and target.exists()
-    assert "in use by player" in _seg(world).srt_error and _seg(world).srt_path == str(target)
 
 
 def test_orphan_temp_dirs_are_cleaned_only_for_known_prefixes(world):

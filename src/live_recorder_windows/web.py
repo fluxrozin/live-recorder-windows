@@ -86,18 +86,18 @@ NAV = [
     ("/", "home", "ホーム"), ("/streamers", "users", "配信者"), ("/recordings", "film", "録画"),
     ("/search", "search", "検索"), ("/system", "pulse", "システム"), ("/settings", "gear", "設定"),
 ]
-SRT_STATES = ("pending", "running", "held", "valid", "none", "failed")
+SRT_STATES = ("unexported", "pending", "running", "held", "valid", "none", "failed")
 ASS_STATES = ("pending", "running", "blocked", "failed", "completed", "partial", "empty")
-SPEECH_STATES = ("pending", "running", "blocked", "failed", "completed", "empty")
+SPEECH_STATES = ("needs_transcription", "pending", "running", "blocked", "failed", "completed", "empty")
 EXTENDED_ASS_STATES = ("none", "pending", "running", "completed", "partial", "failed", "blocked")
 EXT_EVENT_SPEAKERS = EVENT_SPEAKERS
 EXT_EVENT_OPS = EVENT_OPS
 REC_LABEL = {"valid": "保存済み", "held": "保留", "active": "録画中"}
 SRT_LABEL = {
-    "valid": "完了", "none": "対象なし", "held": "保留", "pending": "待機中",
+    "unexported": "未出力", "valid": "完了", "none": "対象なし", "held": "保留", "pending": "待機中",
     "running": "処理中", "failed": "失敗", None: "—",
 }
-SPEECH_LABEL = {"pending": "待機中", "running": "処理中", "completed": "完了", "empty": "発話なし", "failed": "失敗", "blocked": "保留", None: "—"}
+SPEECH_LABEL = {"needs_transcription": "再文字起こしが必要", "pending": "待機中", "running": "処理中", "completed": "完了", "empty": "発話なし", "failed": "失敗", "blocked": "保留", None: "—"}
 ASS_LABEL = {"pending": "待機中", "running": "処理中", "completed": "完了", "partial": "部分結果", "empty": "対象なし", "failed": "失敗", "blocked": "保留", None: "—"}
 EXTENDED_ASS_LABEL = {
     "none": "未生成", "pending": "待機中", "running": "処理中", "completed": "完了",
@@ -316,7 +316,7 @@ def log_when_input(value: str, *, end: bool) -> str:
 # 字幕4種のマトリクス（UI再設計B）。区間が複数なら最も悪い状態（失敗＞保留・部分＞処理中）と「完了 n/m」にまとめる。
 SUBTITLE_KINDS = (
     ("srt_list", "コメントSRT", SRT_LABEL),
-    ("speech_list", "音声SRT", SPEECH_LABEL),
+    ("speech_list", "文字起こし", SPEECH_LABEL),
     ("ass_list", "統合ASS", ASS_LABEL),
     ("ext_list", "拡張ASS", EXTENDED_ASS_LABEL),
 )
@@ -339,7 +339,8 @@ def subtitle_cell(states: list[str | None], labels: dict) -> dict:
     done = sum(state in done_states for state in states)
     worst = None
     for cls, members in (
-        ("fail", {"failed"}), ("part", {"held", "blocked", "partial"}), ("run", {"running", "pending"}),
+        ("fail", {"failed"}), ("part", {"held", "blocked", "partial", "needs_transcription"}),
+        ("run", {"running", "pending"}), ("none", {"unexported"}),
     ):
         hit = next((state for state in states if state in members), None)
         if hit:
@@ -523,6 +524,8 @@ class Web:
         app.add_api_route("/api/v1/streamers/order-mode", self.api_streamers_order_mode, methods=["PUT"])
         app.add_api_route("/api/v1/streamers/{streamer_id}/check", self.api_streamer_check, methods=["POST"])
         app.add_api_route("/api/v1/segments/{segment_id}/comment-srt", self.api_regen_comment_srt, methods=["POST"])
+        app.add_api_route("/api/v1/segments/{segment_id}/comment-sync", self.api_save_comment_sync, methods=["POST"])
+        app.add_api_route("/api/v1/segments/{segment_id}/speech-srt", self.api_export_speech_srt, methods=["POST"])
         app.add_api_route("/api/v1/segments/{segment_id}/speech", self.api_regen_speech, methods=["POST"], status_code=202)
         app.add_api_route("/api/v1/segments/{segment_id}/ass", self.api_regen_ass, methods=["POST"], status_code=202)
         app.add_api_route(
@@ -1749,7 +1752,7 @@ class Web:
         segment_day = self.dt(segment_start, "%Y/%m/%d") if segment_start else ""
         for row in timeline["rows"]:
             row["show_date"] = bool(row["absolute_at"] and self.dt(row["absolute_at"], "%Y/%m/%d") != segment_day)
-        can_save = bool(segment["session_ended_at"]) and segment["srt_state"] not in ("pending", "running")
+        can_save = bool(segment["session_ended_at"])
         previewing_offset = preview is not None and preview != timeline["saved_offset"]
         previewing_shifts = (
             bool(timeline["timeline_shifts"])
@@ -2378,6 +2381,28 @@ class Web:
     async def api_regen_comment_srt(self, segment_id: str, request: Request):
         if not SEGMENT_ID.fullmatch(segment_id):
             raise Rejected(404, "対象の区間が見つかりません")
+        if request.headers.get("content-length", "0") != "0" and await self.read_json(request):
+            raise Rejected(422, "同期補正は comment-sync で保存してください")
+        try:
+            return await asyncio.to_thread(self.service.subtitles.regenerate_comment_srt, segment_id)
+        except ValueError as exc:
+            raise Rejected(404, str(exc)) from None
+        except RuntimeError as exc:
+            raise Rejected(409, str(exc)) from None
+
+    async def api_export_speech_srt(self, segment_id: str, request: Request):
+        if not SEGMENT_ID.fullmatch(segment_id):
+            raise Rejected(404, "対象の区間が見つかりません")
+        try:
+            return await asyncio.to_thread(self.service.subtitles.export_speech_srt, segment_id)
+        except ValueError as exc:
+            raise Rejected(404, str(exc)) from None
+        except RuntimeError as exc:
+            raise Rejected(409, str(exc)) from None
+
+    async def api_save_comment_sync(self, segment_id: str, request: Request):
+        if not SEGMENT_ID.fullmatch(segment_id):
+            raise Rejected(404, "対象の区間が見つかりません")
         body = await self.read_json(request) if request.headers.get("content-length", "0") != "0" else {}
         offset = body.get("sync_offset_ms")
         expected = body.get("expected_sync_offset_ms")
@@ -2390,7 +2415,7 @@ class Web:
             raise Rejected(422, "区分補正の有効指定は真偽値で指定してください")
         try:
             return await asyncio.to_thread(
-                self.service.subtitles.regenerate_comment_srt, segment_id,
+                self.service.subtitles.save_comment_sync, segment_id,
                 sync_offset_ms=offset, expected_sync_offset_ms=expected,
                 use_timeline_shifts=use_shifts, expected_use_timeline_shifts=expected_use_shifts,
             )
@@ -2715,7 +2740,7 @@ class Web:
         detail["archive"] = await asyncio.to_thread(maint_svc.archive_delete_status, self.service.target.control, detail)
         for part in detail["segments"]:
             for k in list(part):
-                if k == "path" or k.endswith("_path"):
+                if k in {"path", "transcript_json"} or k.endswith("_path"):
                     part.pop(k, None)
         return {k: v for k, v in detail.items() if k != "external_id"}
 

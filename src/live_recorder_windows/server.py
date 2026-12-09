@@ -104,7 +104,7 @@ MUTATIONS = [
     ("PUT", re.compile(r"/api/v1/streamers/order")),
     ("PUT", re.compile(r"/api/v1/streamers/order-mode")),
     ("POST", re.compile(r"/api/v1/streamers/[1-9][0-9]{0,9}/check")),
-    ("POST", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,65}/comment-srt")),
+    ("POST", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,65}/(?:comment-srt|comment-sync|speech-srt)")),
     ("POST", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,65}/speech")),
     ("POST", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,65}/ass")),
     ("POST", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,65}/extended-ass")),

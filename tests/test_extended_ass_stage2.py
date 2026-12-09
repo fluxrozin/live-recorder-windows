@@ -26,7 +26,7 @@ from live_recorder_windows.files import file_identity
 from live_recorder_windows.migration import Skip, _plan
 from live_recorder_windows.runtime import Target, prepare_dedicated
 from live_recorder_windows.server import Service
-from live_recorder_windows.subtitles import _parse_json_dict
+from live_recorder_windows.subtitles import _parse_json_dict, parse_srt
 
 
 def _make_service(tmp_path: Path, port: int):
@@ -117,6 +117,8 @@ def _seed_segment(
             "speech_state": speech_state,
             "ass_state": ass_state,
             "speech_path": speech_path,
+            "transcript_json": json.dumps(parse_srt(Path(speech_path))) if speech_path else None,
+            "transcript_generation": f"{speech_id[0]}-{speech_id[1]}" if speech_id else None,
             "speech_volume_id": str(speech_id[0]) if speech_id else None,
             "speech_file_id": str(speech_id[1]) if speech_id else None,
         }
@@ -266,15 +268,12 @@ def test_extended_ass_http_contract_validation_and_conflicts(tmp_path, monkeypat
             mp.setattr(service.subtitles, "_archive_deletion_recorded", lambda _sid: True)
             assert client.post(url, json={"speech_generation": gen, "cue_ids": [1]}, headers=headers).status_code == 409
 
-        # 409 speech_state / srt_state が pending/running
+        # 409 文字起こしが実行中
         with engine.begin() as conn:
             conn.execute(segments.update().where(segments.c.id == "b" * 32).values(speech_state="running"))
         assert client.post(url, json={"speech_generation": gen, "cue_ids": [1]}, headers=headers).status_code == 409
         with engine.begin() as conn:
-            conn.execute(segments.update().where(segments.c.id == "b" * 32).values(speech_state="completed", srt_state="pending"))
-        assert client.post(url, json={"speech_generation": gen, "cue_ids": [1]}, headers=headers).status_code == 409
-        with engine.begin() as conn:
-            conn.execute(segments.update().where(segments.c.id == "b" * 32).values(srt_state="valid"))
+            conn.execute(segments.update().where(segments.c.id == "b" * 32).values(speech_state="completed", srt_state="unexported"))
 
         # 正常 202 Accepted（降順入力が昇順正規化され永続化される）
         ok = client.post(url, json={"speech_generation": gen, "cue_ids": [5, 1, 3]}, headers=headers)
@@ -390,7 +389,7 @@ def test_extended_ass_conflict_matrix_priority_and_recovery(tmp_path, monkeypatc
             )
         with monkeypatch.context() as mp:
             mp.setattr(service.subtitles, "run_ass_for_segment", lambda _seg_id: {"segment_id": _seg_id, "ass_state": "completed"})
-            cmt_res = client.post(f"/api/v1/segments/{'b' * 32}/comment-srt", json={}, headers=headers)
+            cmt_res = client.post(f"/api/v1/segments/{'b' * 32}/comment-sync", json={"sync_offset_ms": 5}, headers=headers)
         assert cmt_res.status_code == 200
         with engine.connect() as conn:
             assert conn.scalar(sa.select(segments.c.extended_ass_needs_regen).where(segments.c.id == "b" * 32)) is True
@@ -484,9 +483,9 @@ def test_viewer_html_shows_published_vs_attempt_and_partial_overwrite_ui(tmp_pat
         # 0cue 時の再生成不可表示（公開済み拡張ASSは保持）
         with engine.begin() as conn:
             conn.execute(segments.update().where(segments.c.id == "b" * 32).values(
-                speech_state="empty", speech_path=None, speech_volume_id=None, speech_file_id=None,
+                speech_state="empty", transcript_json="[]", transcript_generation="1-1", speech_path=None, speech_volume_id=None, speech_file_id=None,
             ))
         empty_html = client.get(f"/recordings/{'a' * 32}/timeline?seg={'b' * 32}").text
-        assert "音声SRTが0cueのため現在は再生成不可" in empty_html
+        assert "発話が0件のため再生成できません" in empty_html
     finally:
         engine.dispose()

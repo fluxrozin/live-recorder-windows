@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 import sqlalchemy as sa
 from sqlalchemy.dialects.sqlite import insert
 
-from .comment_srt import SegmentClock, assign_comments, dump_timeline_shifts, render_assigned, segment_clock_from_row
+from .comment_srt import dump_timeline_shifts
 from .database import app_state, broadcasts, comments, segments, sessions, streamers
 from .files import (
     checked_local_path,
@@ -42,7 +42,6 @@ from .media import (
     publish_media,
     segment_label,
 )
-from .media_ops import publish_initial_subtitle, reconcile_subtitle_replacements
 from .retry_budget import (
     budget_owner_key,
     get_budget,
@@ -930,8 +929,6 @@ def run_capture(
             if last_attempt_detail:
                 raise ValueError(f"書込済み映像データがありません（{last_attempt_detail}）")
             raise ValueError("書込済み映像データがありません")
-        # 収集収束後に確定セグメントのコメントSRTを生成する（要求§7.8）
-        generate_session_comment_srts(engine, settings, identifier, comment_state)
         return identifier, last_result
     finally:
         now_iso = datetime.now(UTC).isoformat()
@@ -1115,7 +1112,7 @@ def _accept_published_segment(engine, seg_id, raw, raw_identity, source):
             raw_retained = True
     with engine.begin() as connection:
         connection.execute(segments.update().where(segments.c.id == seg_id).values(
-            state="valid", srt_state="pending", speech_state="pending", ass_state="pending",
+            state="valid", srt_state="unexported", speech_state="pending", ass_state="pending",
             raw_retained=raw_retained or (source != raw and raw.exists()),
             candidate_path=str(raw.parent / f".{seg_id}.remux.part")
             if source == raw and (raw.parent / f".{seg_id}.remux.part").exists() else None,
@@ -1252,66 +1249,6 @@ def _finalize_verified_raw(engine, settings, tools, row, raw: Path, raw_id: tupl
         expected_raw_id=raw_id,
     )
     return True
-
-
-def generate_session_comment_srts(engine, settings, session_id: str, comment_state: str) -> None:
-    """収束済みセッションの全確定セグメントについてコメントSRTを生成する。"""
-    display_ms = round(settings["subtitles"]["comments"]["comment_srt_duration_seconds"] * 1000)
-    with engine.connect() as connection:
-        segs = connection.execute(
-            sa.select(segments).where(segments.c.session_id == session_id, segments.c.state == "valid")
-            .order_by(segments.c.segment_no.asc())
-        ).all()
-        rows = connection.execute(
-            sa.select(comments).where(comments.c.session_id == session_id).order_by(comments.c.id.asc())
-        ).all()
-    clocks: list[SegmentClock] = []
-    usable = []
-    for seg in segs:
-        now_iso = datetime.now(UTC).isoformat()
-        clock = segment_clock_from_row(seg)
-        if clock is None or not seg.path:
-            with engine.begin() as connection:
-                connection.execute(segments.update().where(segments.c.id == seg.id).values(
-                    srt_state="held", srt_error="同期基準が不足しています", srt_updated_at=now_iso,
-                ))
-            continue
-        clocks.append(clock)
-        usable.append(seg)
-    assignment = assign_comments(rows, clocks)
-    logger.info(
-        "comment srt session=%s excluded=%s gap_excluded=%s received_fallback=%s",
-        session_id, assignment.excluded,
-        {key: value for key, value in assignment.gap_excluded.items() if value},
-        {key: value for key, value in assignment.received_fallback.items() if value},
-    )
-    for seg in usable:
-        now_iso = datetime.now(UTC).isoformat()
-        subtitle = render_assigned(assignment.cues.get(seg.id, []), seg.duration_ms, display_ms)
-        subtitle_result: dict = {
-            "srt_state": "none" if comment_state == "complete" else "held",
-            "srt_error": None if comment_state == "complete" else f"コメント収集状態: {comment_state}",
-            "srt_updated_at": now_iso,
-        }
-        if subtitle:
-            try:
-                destination = Path(seg.path)
-                expected = (int(seg.volume_id), int(seg.file_id))
-                if file_identity(destination) != expected:
-                    raise ValueError("動画の所有を確認できません")
-                subtitle_path = destination.with_name(destination.stem + "_comment.srt")
-                with session_work_lock(session_id):
-                    volume, file_id = publish_initial_subtitle(engine, seg.id, "srt", subtitle_path, subtitle)
-                subtitle_result = {
-                    "srt_state": "valid", "srt_path": str(subtitle_path),
-                    "srt_volume_id": str(volume), "srt_file_id": str(file_id),
-                    "srt_error": None, "srt_updated_at": now_iso,
-                }
-            except (OSError, ValueError) as exc:
-                subtitle_result = {"srt_state": "held", "srt_error": str(exc)[:200], "srt_updated_at": now_iso}
-        with engine.begin() as connection:
-            connection.execute(segments.update().where(segments.c.id == seg.id).values(**subtitle_result))
-        reconcile_subtitle_replacements(engine, session_id)
 
 
 def record(

@@ -218,11 +218,11 @@ def test_instant_recording_vertical_path_through_http(tmp_path, local_file_serve
             assert '<h2 id="sessions-title">録画中</h2><span class="count">1</span>' in client.get("/partials/dashboard/sessions").text
             assert client.get("/api/v1/health").json()["recording_count"] == 1
 
-            # 共通手動停止 → 確定 → コメントSRT → 履歴
+            # 共通手動停止 → 確定 → 必要な区間のSRTを手動出力 → 履歴
             assert client.post(f"/api/v1/sessions/{session}/stop", headers=headers).status_code == 202
             detail = wait_for(
                 # セグメントとSRTの確定は、セッション全体の状態確定より先になり得るため、揃うまで待つ。
-                lambda: (lambda d: d if d["segments"] and d["segments"][0]["state"] == "valid" and d["segments"][0]["srt_state"] == "valid"
+                lambda: (lambda d: d if d["segments"] and d["segments"][0]["state"] == "valid" and d["segments"][0]["srt_state"] == "unexported"
                          and d["recording_state"] == "valid" else None)(
                     client.get(f"/api/v1/sessions/{session}").json()),
                 120, "recording was not finalized",
@@ -230,7 +230,12 @@ def test_instant_recording_vertical_path_through_http(tmp_path, local_file_serve
             assert detail["recording_state"] == "valid" and detail["mode"] == "instant" and detail["comments"] >= 1
             assert "path" not in detail["segments"][0]
             media = next((root / "recordings").rglob("*.mp4"))
-            assert media.with_name(media.stem + "_comment.srt").read_text(encoding="utf-8").count("ローカル試験コメント") >= 1
+            target = media.with_name(media.stem + "_comment.srt")
+            assert not target.exists() and not media.with_name(media.stem + "_speech.srt").exists()
+            segment_id = detail["segments"][0]["id"]
+            export = client.post(f"/api/v1/segments/{segment_id}/comment-srt", headers=headers, json={})
+            assert export.status_code == 200 and export.json()["srt_state"] == "valid"
+            assert target.read_text(encoding="utf-8").count("ローカル試験コメント") >= 1
             assert not list((root / "recordings").rglob("*.part")) or detail["segments"][0]["raw_retained"] is False
             history = client.get("/recordings")
             assert history.status_code == 200 and session in history.text
@@ -682,10 +687,21 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path, browser_port):
                     conn.execute(segments.insert().values(
                         id=part, session_id=sid, state="valid", path=str(video),
                         temporary_path=str(rec / ".fixture.part"), started_at=stamp, duration_ms=1000,
-                        volume_id=str(volume_id), file_id=str(file_id), srt_state="none", speech_state="empty", ass_state="empty",
+                        volume_id=str(volume_id), file_id=str(file_id), srt_state="unexported", speech_state="completed", ass_state="completed",
+                        transcript_generation="1-1",
+                        transcript_json='[{"index":1,"start_ms":100,"end_ms":900,"text":"発話"}]',
                     ))
                 with page.expect_response(f"**/partials/recordings/{sid}/timeline**"):
                     page.goto(f"{base}/recordings/{sid}/timeline?seg={part}")
+                assert not list(rec.glob("fixture_*.srt"))
+                with page.expect_response("**/api/v1/segments/*/speech-srt") as exported:
+                    page.get_by_role("button", name="音声SRTを出力").click()
+                assert exported.value.json()["export_state"] == "valid"
+                assert "発話" in (rec / "fixture_speech.srt").read_text(encoding="utf-8")
+                with page.expect_response("**/api/v1/segments/*/comment-srt") as no_comments:
+                    page.get_by_role("button", name="コメントSRTを出力").click()
+                assert no_comments.value.json()["srt_state"] == "none"
+                assert not (rec / "fixture_comment.srt").exists()
                 page.locator("details[data-tool='sync'] > summary").click()
                 offset = page.locator(f'[data-sync-offset="{part}"]')
                 offset.fill("2500")
@@ -700,8 +716,8 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path, browser_port):
                     payloads.append(route.request.post_data_json)
                     route.fulfill(status=409, json={"error": {"message": "別操作で更新されました"}})
 
-                page.route("**/api/v1/segments/*/comment-srt", regenerate)
-                with page.expect_response("**/api/v1/segments/*/comment-srt"):
+                page.route("**/api/v1/segments/*/comment-sync", regenerate)
+                with page.expect_response("**/api/v1/segments/*/comment-sync"):
                     page.locator(f'[data-regen-comment="{part}"]').click()
                 assert payloads == [{"sync_offset_ms": 2500, "expected_sync_offset_ms": 0}]
                 expect(offset).to_have_value("2500")

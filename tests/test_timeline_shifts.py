@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
 import struct
@@ -40,6 +41,7 @@ from live_recorder_windows.files import file_identity
 from live_recorder_windows.media import FinalizationBudget, MediaTools
 from live_recorder_windows.runtime import Target, prepare_dedicated
 from live_recorder_windows.server import Service
+from live_recorder_windows.subtitles import parse_srt
 
 
 def _row(cid: int, at: datetime, body: str, *, posted: bool = True):
@@ -476,6 +478,7 @@ def test_viewer_api_and_ass_sync_with_timeline_shifts(tmp_path, monkeypatch):
                 size_bytes=video1.stat().st_size, raw_retained=False, segment_no=1,
                 srt_state="pending", speech_state="completed", ass_state="pending",
                 speech_path=str(speech1), speech_volume_id=str(sp1_id[0]), speech_file_id=str(sp1_id[1]),
+                transcript_json=json.dumps(parse_srt(speech1)), transcript_generation=f"{sp1_id[0]}-{sp1_id[1]}",
                 last_write_at=(start + timedelta(seconds=25)).isoformat(),
                 timeline_shifts_json=shifts_json, timeline_shift_enabled=True,
             ))
@@ -502,6 +505,7 @@ def test_viewer_api_and_ass_sync_with_timeline_shifts(tmp_path, monkeypatch):
         assert "00:00:05,000 --> 00:00:10,000\n前半コメント" in srt_text
         assert "00:00:13,000 --> 00:00:18,000\n後半コメント" in srt_text
         assert "欠落穴コメント" not in srt_text
+        assert service.subtitles.run_ass_for_segment(seg_shift_id)["ass_state"] == "completed"
         ass_text = (recording / "s001.ass").read_text(encoding="utf-8-sig")
         assert "0:00:13.00,0:00:18.00,Comment" in ass_text
         assert "欠落穴コメント" not in ass_text
@@ -542,34 +546,27 @@ def test_viewer_api_and_ass_sync_with_timeline_shifts(tmp_path, monkeypatch):
         headers = {"X-CSRF-Token": service.csrf, "Origin": "http://127.0.0.1:18195"}
         # 非真偽値は 422
         assert client.post(
-            f"/api/v1/segments/{seg_shift_id}/comment-srt", headers=headers,
+            f"/api/v1/segments/{seg_shift_id}/comment-sync", headers=headers,
             json={"use_timeline_shifts": 1},
         ).status_code == 422
         # 期待値不一致は 409
         assert client.post(
-            f"/api/v1/segments/{seg_shift_id}/comment-srt", headers=headers,
+            f"/api/v1/segments/{seg_shift_id}/comment-sync", headers=headers,
             json={"use_timeline_shifts": False, "expected_use_timeline_shifts": False},
         ).status_code == 409
 
-        # 公開失敗時は前回設定と最後の正常版を保護
         original_srt = (recording / "s001_comment.srt").read_bytes()
-        monkeypatch.setattr("live_recorder_windows.subtitles._publish_or_replace", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk")))
-        with pytest.raises(OSError):
-            service.subtitles.regenerate_comment_srt(seg_shift_id, use_timeline_shifts=False, expected_use_timeline_shifts=True)
-        with engine.connect() as connection:
-            assert connection.execute(sa.select(segments.c.timeline_shift_enabled).where(segments.c.id == seg_shift_id)).scalar_one() is True
-        assert (recording / "s001_comment.srt").read_bytes() == original_srt
-        monkeypatch.undo()
-        monkeypatch.setattr(MediaTools, "probe_geometry", lambda _self, _path, _timeout: (1280, 720, True))
-
-        # 区分補正 OFF を保存 → コメントSRTと通常統合ASSが一律時刻へ更新
+        # 補正保存とSRT出力は独立する。
         saved_off = client.post(
-            f"/api/v1/segments/{seg_shift_id}/comment-srt", headers=headers,
+            f"/api/v1/segments/{seg_shift_id}/comment-sync", headers=headers,
             json={"sync_offset_ms": 0, "expected_sync_offset_ms": 0, "use_timeline_shifts": False, "expected_use_timeline_shifts": True},
         )
         assert saved_off.status_code == 200
         assert saved_off.json()["timeline_shift_enabled"] is False
         assert saved_off.json()["gap_excluded"] == 0
+        assert (recording / "s001_comment.srt").read_bytes() == original_srt
+        assert service.subtitles.regenerate_comment_srt(seg_shift_id)["srt_state"] == "valid"
+        assert service.subtitles.run_ass_for_segment(seg_shift_id)["ass_state"] == "completed"
         srt_off = (recording / "s001_comment.srt").read_text(encoding="utf-8")
         assert "00:00:12,000 --> 00:00:17,000\n欠落穴コメント" in srt_off
         assert "00:00:18,000 --> 00:00:20,000\n後半コメント" in srt_off

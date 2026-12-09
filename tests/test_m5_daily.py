@@ -156,8 +156,7 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
                 author_id="hanako", body="こんにちはテスト", saved_at=now.isoformat(),
             ))
 
-        # 1) Comment SRT + Speech blocked -> partial ASS generated without breaking core.
-        service.subtitles.regenerate_comment_srt(sid)
+        # DB comments alone can produce a partial ASS while speech is blocked.
         sp_res = service.subtitles.run_speech_for_segment(sid)
         assert sp_res["speech_state"] == "blocked"
         ass_res = service.subtitles.run_ass_for_segment(sid)
@@ -170,6 +169,9 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
         ass_ok = service.subtitles.run_ass_for_segment(sid)
         assert ass_ok["ass_state"] == "completed"
         speech_srt_path = mp4.with_name(mp4.stem + "_speech.srt")
+        assert not speech_srt_path.exists()
+        assert not mp4.with_name(mp4.stem + "_comment.srt").exists()
+        assert service.subtitles.export_speech_srt(sid)["export_state"] == "valid"
         assert speech_srt_path.is_file()
 
         # Subsequent failure preserves existing speech SRT file!
@@ -403,11 +405,11 @@ def test_speech_stranded_pending_recovery_and_cuda_dll_path(tmp_path):
         with pipe._queue.mutex:
             pipe._queue.queue.clear()
         added = pipe.recover_pending(include_running=False)
-        # srt_state が未設定（NULL）の収束済み区間もコメントSRTの再投入対象にする。
-        assert added == 3
+        # 回収対象は文字起こしとASS。SRT出力は投入しない。
+        assert added == 1
         assert ("speech", "seg_stranded_pending") in pipe._queued
-        assert ("comment", "seg_stranded_pending") in pipe._queued
-        assert ("comment", "seg_running") in pipe._queued
+        assert ("comment", "seg_stranded_pending") not in pipe._queued
+        assert ("comment", "seg_running") not in pipe._queued
         assert ("speech", "seg_running") not in pipe._queued
     finally:
         engine.dispose()

@@ -111,7 +111,7 @@ def test_uncommitted_subtitle_replacement_restores_last_good_generation(tmp_path
         engine.dispose()
 
 
-def test_streamlink_loopback_to_mp4_and_comment_srt(tmp_path, local_file_server):
+def test_streamlink_loopback_to_mp4_without_subtitle_export(tmp_path, local_file_server):
     tools = MediaTools.resolve()
     files = tmp_path / "hls"
     files.mkdir()
@@ -146,11 +146,11 @@ def test_streamlink_loopback_to_mp4_and_comment_srt(tmp_path, local_file_server)
         assert destination.name.startswith("loopback_") and destination.name.endswith("_fixture_短時間_seg001.mp4")
         assert destination.suffix == ".mp4"
         assert tools.probe(destination, 5)[2] == 2000
-        assert "ローカルのコメント" in destination.with_name(destination.stem + "_comment.srt").read_text(encoding="utf-8")
+        assert not destination.with_name(destination.stem + "_comment.srt").exists()
         with engine.connect() as connection:
             assert connection.execute(sa.select(sa.func.count()).select_from(comments)).scalar_one() == 1
             segment = connection.execute(sa.select(segments)).one()
-            assert (segment.state, segment.duration_ms, segment.srt_state) == ("valid", 2000, "valid")
+            assert (segment.state, segment.duration_ms, segment.srt_state) == ("valid", 2000, "unexported")
             assert not segment.raw_retained
     finally:
         engine.dispose()

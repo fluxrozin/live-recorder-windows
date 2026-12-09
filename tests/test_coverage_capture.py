@@ -12,7 +12,7 @@ import sqlalchemy as sa
 
 from live_recorder_windows import capture
 from live_recorder_windows.configuration import read_toml
-from live_recorder_windows.database import broadcasts, comments, open_database, segments, sessions
+from live_recorder_windows.database import broadcasts, open_database, segments, sessions
 from live_recorder_windows.files import file_identity
 from live_recorder_windows.media import MediaInterrupted, MediaTools
 
@@ -198,28 +198,6 @@ def test_capture_finalize_fallback_collision_and_recovery(tmp_path, monkeypatch)
             assert conn.scalar(sa.select(segments.c.state).where(segments.c.id == "segr1")) == "held"
         monkeypatch.undo()
 
-        # 7) generate_session_comment_srts: missing clock -> held; mismatched video identity -> held
-        raw_c, now_c = _seed_session(engine, tmp_path, session_id="sc1", seg_id="segc1", state="valid")
-        vid = tmp_path / "v.mp4"
-        vid.write_bytes(b"mp4")
-        with engine.begin() as conn:
-            # segc1 has no started_at/duration_ms -> clock is None -> held
-            conn.execute(segments.insert().values(
-                id="segc2", session_id="sc1", state="valid", segment_no=2,
-                temporary_path=str(tmp_path / "v2.part"), path=str(vid),
-                started_at=now_c, duration_ms=5000, volume_id="1", file_id="999999",
-                raw_retained=False,
-            ))
-            conn.execute(comments.insert().values(
-                session_id="sc1", event_id="c1",
-                author="u", body="hello",
-                posted_at=now_c, received_at=now_c,
-            ))
-        capture.generate_session_comment_srts(engine, settings, "sc1", "complete")
-        with engine.connect() as conn:
-            s1_state = conn.scalar(sa.select(segments.c.srt_state).where(segments.c.id == "segc1"))
-            s2_state = conn.scalar(sa.select(segments.c.srt_state).where(segments.c.id == "segc2"))
-        assert s1_state == "held" and s2_state == "held"
     finally:
         engine.dispose()
 

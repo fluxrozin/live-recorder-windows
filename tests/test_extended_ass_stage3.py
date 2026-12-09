@@ -24,6 +24,7 @@ from live_recorder_windows.migration import StorageMigrator
 from live_recorder_windows.models import ALLOWED_MODELS, EXTENDED_ASS_REQUIRED_MODELS, ModelManager
 from live_recorder_windows.runtime import Target, prepare_dedicated
 from live_recorder_windows.server import Service
+from live_recorder_windows.subtitles import parse_srt
 
 
 def _make_service(tmp_path: Path, port: int):
@@ -126,6 +127,7 @@ def _seed_recording(
                 size_bytes=video.stat().st_size, raw_retained=False, segment_no=1,
                 srt_state=srt_state, speech_state="completed", ass_state="completed",
                 speech_path=str(srt), speech_volume_id=str(srt_id[0]), speech_file_id=str(srt_id[1]),
+                transcript_json=json.dumps(parse_srt(srt)), transcript_generation=f"{srt_id[0]}-{srt_id[1]}",
                 speech_cue_count=2,
             )
         )
@@ -424,7 +426,11 @@ def test_extended_ass_review_fixes_security_concurrency_and_header_consistency(t
         seg_id = "b" * 32
         ext_file = video.with_name(video.stem + ".ass")
 
-        # EA-R7: srt_state="held"（コメント未収録 partial）時はヘッダー comment_counts も 0 に揃う
+        with engine.connect() as conn:
+            saved_start = conn.scalar(sa.select(segments.c.started_at).where(segments.c.id == seg_id))
+        # 同期基準が取得できない場合はコメント未収録の部分結果として扱う。
+        with engine.begin() as conn:
+            conn.execute(segments.update().where(segments.c.id == seg_id).values(started_at=None))
         def ok_worker(_video_path, _req):
             return "ok", {
                 "standard_events": [
@@ -448,7 +454,8 @@ def test_extended_ass_review_fixes_security_concurrency_and_header_consistency(t
         ext_file.unlink()
         with engine.begin() as conn:
             conn.execute(segments.update().where(segments.c.id == seg_id).values(
-                srt_state="valid", extended_ass_path=None, extended_ass_volume_id=None, extended_ass_file_id=None,
+                srt_state="valid", started_at=saved_start,
+                extended_ass_path=None, extended_ass_volume_id=None, extended_ass_file_id=None,
             ))
 
         def stop_midway_worker(_video_path, _req):

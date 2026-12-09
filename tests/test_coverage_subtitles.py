@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -86,9 +87,10 @@ def test_subtitles_read_cues_and_list_segments_filters(tmp_path):
         with engine.begin() as conn:
             conn.execute(segments.update().where(segments.c.id == "seg1").values(
                 speech_state="completed", speech_path=str(speech_srt),
+                transcript_json=json.dumps(subtitles.parse_srt(speech_srt)), transcript_generation="1-1",
                 speech_volume_id=str(sp_id[0]), speech_file_id=str(sp_id[1]),
             ))
-            # Second segment with mismatched file_id to exercise identity skip
+            # Second segment only has a legacy sidecar and is omitted from cue search.
             speech_srt2 = tmp_path / "clip_s002_speech.srt"
             speech_srt2.write_text("1\n00:00:01,000 --> 00:00:02,000\nother\n", encoding="utf-8")
             conn.execute(segments.insert().values(
@@ -152,7 +154,7 @@ def test_subtitles_run_ass_empty_failed_and_identity_branches(tmp_path, monkeypa
         res4 = pipe.run_ass_for_segment("seg1")
         assert res4["ass_state"] == "blocked"
 
-        # 5) Identity rejected on speech SRT -> ass_state=failed
+        # 5) Legacy SRT is not a committed transcript -> ass_state=failed
         sp = tmp_path / "clip_s001_speech.srt"
         sp.write_text("1\n00:00:00,000 --> 00:00:01,000\nhi\n", encoding="utf-8")
         with engine.begin() as conn:
@@ -163,11 +165,12 @@ def test_subtitles_run_ass_empty_failed_and_identity_branches(tmp_path, monkeypa
         res5 = pipe.run_ass_for_segment("seg1")
         assert res5["ass_state"] == "failed"
 
-        # 6) Valid speech SRT, but render_ass returns empty bytes -> preserved_last_good
+        # 6) Valid transcript, but render_ass returns empty bytes -> preserved_last_good
         sp_id = file_identity(sp)
         with engine.begin() as conn:
             conn.execute(segments.update().where(segments.c.id == "seg1").values(
                 speech_volume_id=str(sp_id[0]), speech_file_id=str(sp_id[1]),
+                transcript_json=json.dumps(subtitles.parse_srt(sp)), transcript_generation="1-1",
             ))
         monkeypatch.setattr(MediaTools, "resolve", lambda *_a, **_k: type("T", (), {"probe_geometry": lambda *_a: (1920, 1080, True)})())
         monkeypatch.setattr(subtitles, "render_ass", lambda **_k: (b"", 0))
@@ -207,6 +210,7 @@ def test_subtitles_speech_preview_error_branches(tmp_path, monkeypatch):
         with engine.begin() as conn:
             conn.execute(segments.update().where(segments.c.id == "seg1").values(
                 speech_state="completed", speech_path=str(sp),
+                transcript_json=json.dumps(subtitles.parse_srt(sp)), transcript_generation="1-1",
                 speech_volume_id=str(sp_id[0]), speech_file_id=str(sp_id[1]),
             ))
             seg = conn.execute(segments.select().where(segments.c.id == "seg1")).first()
@@ -222,6 +226,7 @@ def test_subtitles_speech_preview_error_branches(tmp_path, monkeypatch):
         with engine.begin() as conn:
             conn.execute(segments.update().where(segments.c.id == "seg1").values(
                 speech_volume_id=str(sp_id2[0]), speech_file_id=str(sp_id2[1]),
+                transcript_json=json.dumps(subtitles.parse_srt(sp)), transcript_generation="1-2",
             ))
             seg2 = conn.execute(segments.select().where(segments.c.id == "seg1")).first()
         gen2 = speech_generation(seg2)

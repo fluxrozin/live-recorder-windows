@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -14,6 +15,7 @@ from live_recorder_windows.database import broadcasts, comments, open_database, 
 from live_recorder_windows.files import file_identity
 from live_recorder_windows.runtime import Target, prepare_dedicated
 from live_recorder_windows.server import Service
+from live_recorder_windows.subtitles import parse_srt
 
 
 def _row(i, at, body, *, posted=True):
@@ -104,7 +106,7 @@ def test_viewer_offset_moves_a_comment_across_zero_without_clamping_the_file_rul
     assert assigned.excluded == 1 and not assigned.cues["a"]
 
 
-def test_offset_persists_only_after_publish_and_detail_shows_editor(tmp_path, monkeypatch):
+def test_offset_persists_without_export_and_detail_shows_editor(tmp_path, monkeypatch):
     root = tmp_path.resolve() / "inst"
     prepare_dedicated(Path.cwd(), root, 18094)
     target = Target(root=root, config=root / ".local-checks/config.toml", control=root / ".local-checks/control", dedicated=True)
@@ -158,33 +160,17 @@ def test_offset_persists_only_after_publish_and_detail_shows_editor(tmp_path, mo
                 author_id="viewer", body="本編", saved_at=start.isoformat(),
             ))
 
-        result = service.subtitles.regenerate_comment_srt(second_id, sync_offset_ms=0)
+        result = service.subtitles.regenerate_comment_srt(second_id)
         assert result["srt_state"] == "none"
         assert result["excluded"] == 1
-        assert result["received_fallback"] == 0
         first_srt = first.with_name(first.stem + "_comment.srt")
-        assert first_srt.is_file()
-        assert "本編" in first_srt.read_text(encoding="utf-8")
+        assert not first_srt.exists()
         assert not second.with_name(second.stem + "_comment.srt").exists()
 
-        original = first_srt.read_bytes()
-        def _fail_publish(*_args, **_kwargs):
-            raise OSError("publish failed")
-        monkeypatch.setattr("live_recorder_windows.subtitles._publish_or_replace", _fail_publish)
-        try:
-            service.subtitles.regenerate_comment_srt(first_id, sync_offset_ms=5_000)
-        except OSError:
-            pass
-        else:
-            raise AssertionError("公開失敗が伝わっていません")
-        with engine.connect() as connection:
-            offset = connection.execute(sa.select(segments.c.sync_offset_ms).where(segments.c.id == first_id)).scalar_one()
-        assert offset == 0
-        assert first_srt.read_bytes() == original
-
-        monkeypatch.undo()
-        updated = service.subtitles.regenerate_comment_srt(first_id, sync_offset_ms=5_000)
-        assert updated["srt_state"] == "valid"
+        updated = service.subtitles.save_comment_sync(first_id, sync_offset_ms=5_000)
+        assert updated["saved"]
+        assert not first_srt.exists()
+        assert service.subtitles.regenerate_comment_srt(first_id)["srt_state"] == "valid"
         assert b"00:00:06,000" in first_srt.read_bytes()
         with engine.connect() as connection:
             offset = connection.execute(sa.select(segments.c.sync_offset_ms).where(segments.c.id == first_id)).scalar_one()
@@ -233,10 +219,12 @@ def test_offset_persists_only_after_publish_and_detail_shows_editor(tmp_path, mo
             assert client.get(gone).status_code == 404
         headers = {"X-CSRF-Token": service.csrf, "Origin": "http://127.0.0.1:18094"}
         response = client.post(
-            f"/api/v1/segments/{first_id}/comment-srt", headers=headers, json={"sync_offset_ms": 1500},
+            f"/api/v1/segments/{first_id}/comment-sync", headers=headers, json={"sync_offset_ms": 1500},
         )
         assert response.status_code == 200
-        assert response.json()["srt_state"] == "valid"
+        assert response.json()["saved"]
+        assert b"00:00:06,000" in first_srt.read_bytes()
+        assert client.post(f"/api/v1/segments/{first_id}/comment-srt", headers=headers, json={}).json()["srt_state"] == "valid"
         assert b"00:00:02,500" in first_srt.read_bytes()
     finally:
         engine.dispose()
@@ -286,6 +274,7 @@ def test_cross_search_attributes_speech_to_the_registered_streamer(tmp_path):
                 size_bytes=video.stat().st_size, raw_retained=False, segment_no=1,
                 srt_state="pending", speech_state="completed", ass_state="pending",
                 speech_path=str(speech), speech_volume_id=str(speech_id[0]), speech_file_id=str(speech_id[1]),
+                transcript_json=json.dumps(parse_srt(speech)), transcript_generation=f"{speech_id[0]}-{speech_id[1]}",
             ))
             connection.execute(comments.insert().values(
                 session_id=session_id, event_id="c1", posted_at=(start + timedelta(seconds=1)).isoformat(),
@@ -373,7 +362,7 @@ def test_cross_search_attributes_speech_to_the_registered_streamer(tmp_path):
         assert 'value="tiktok/instant-only"' in client.get("/recordings").text
         with engine.begin() as connection:
             connection.execute(segments.update().where(segments.c.id == segment_id).values(speech_file_id="1" if speech_id[1] != 1 else "2"))
-        assert "おはよう発話" not in client.get("/search?q=おはよう").text
+        assert "おはよう発話" in client.get("/search?q=おはよう").text
         assert "こんにちはテスト" in client.get("/search?q=テスト").text
         for path in ("/search", "/recordings"):
             assert "ローカル試験入力" in client.get(path).text

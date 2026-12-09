@@ -9,7 +9,7 @@
 
   <form class="toolbar filters viewer-filter" method="get" action="{{ tl }}" aria-label="タイムラインの絞り込み" data-live-filter>
     <input type="hidden" name="seg" value="{{ segment_id }}">
-    {# 表示は統合ASS（コメントSRT＋音声SRTから作る統合表示）と拡張ASSの2つ。種別・話者・処理は各表示の絞り込みに置く。 #}
+    {# 表示は統合ASS（DBのコメントと発話を同じ時刻順に出す統合表示）と拡張ASSの2つ。種別・話者・処理は各表示の絞り込みに置く。 #}
     <nav class="seg" aria-label="表示する字幕">
       <a href="{{ tl }}?{{ qs(seg_q) }}"{% if not extended %} aria-current="page"{% endif %}>統合ASS</a>
       {# 両方を置き、拡張ASSの状態欄（部分更新）の data-ext-published に合わせて JS が切り替える（生成・削除後に再読込なしで反映）。 #}
@@ -73,7 +73,7 @@
             </div>
             <div class="actions">
               <button type="button" class="btn btn-sm" data-preview-offset="{{ segment_id }}">プレビューに反映</button>
-              <button type="button" class="btn btn-sm btn-primary" data-regen-comment="{{ segment_id }}"{{ ' disabled' if not can_save }}>保存して再生成</button>
+              <button type="button" class="btn btn-sm btn-primary" data-regen-comment="{{ segment_id }}"{{ ' disabled' if not can_save }}>時刻補正を保存</button>
             </div>
           </div>
           {% if timeline_shifts %}

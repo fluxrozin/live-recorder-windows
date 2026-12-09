@@ -240,7 +240,7 @@ def test_viewer_layout_tools_and_sibling_navigation(tmp_path):
         with engine.begin() as conn:
             row = dict(conn.execute(sa.select(segments).where(segments.c.id == "b" * 32)).mappings().one())
             row.update(id="c" * 32, segment_no=2, temporary_path=row["temporary_path"] + "2", path=row["path"] + "2", speech_path=None,
-                       speech_volume_id=None, speech_file_id=None)
+                       speech_volume_id=None, speech_file_id=None, transcript_json=None, transcript_generation=None)
             conn.execute(segments.insert().values(**row))
         client = TestClient(service.app, base_url="http://127.0.0.1:18262")
         html = client.get(TL).text  # 区間を指定しなければ最初の区間

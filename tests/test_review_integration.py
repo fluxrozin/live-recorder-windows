@@ -192,7 +192,6 @@ def test_empty_recording_is_kept_only_when_later_video_never_arrives(tmp_path):
         with (
             patch.object(capture_mod, "capture_stream", side_effect=fake_capture),
             patch.object(capture_mod, "finalize_segment_media", return_value=root / "saved.mp4"),
-            patch.object(capture_mod, "generate_session_comment_srts"),
         ):
             capture_mod.run_capture(
                 engine, settings, root, broadcast, "https://www.tiktok.com/@loop_user/live",

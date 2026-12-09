@@ -129,6 +129,7 @@ def test_archive_delete_reconcile_backup_restore_and_diagnose(tmp_path):
         service.subtitles.transcribe_fn = lambda *a: ("completed", [{"start_ms": 200, "end_ms": 1500, "text": "音声テスト"}], "")
         service.subtitles.regenerate_comment_srt(sid)
         service.subtitles.run_speech_for_segment(sid)
+        service.subtitles.export_speech_srt(sid)
         service.subtitles.run_ass_for_segment(sid)
 
         client = TestClient(service.app, base_url=f"http://127.0.0.1:{settings['server']['web_port']}")
