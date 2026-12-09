@@ -78,7 +78,7 @@
    副一覧では sizes=False とし、主一覧の切替だけを出す。 #}
 {% macro pager(url, params, page, pages, total, page_key="page", label="", sizes=True) %}
 {% set PAGE_SIZES = [50, 100, 200] %}
-{% set size = (params.get("page_size") or 50)|int %}
+{% set size = (params.get("page_size") or 100)|int %}
 {% set first_row = (page - 1) * size + 1 %}
 {% set last_row = [total, page * size]|min %}
 {% set link = url ~ "?" %}
@@ -107,7 +107,7 @@
       <button type="submit" class="btn btn-sm">移動</button>
     </form>
     {% endif %}
-    {% if sizes and (total > PAGE_SIZES[0] or size != PAGE_SIZES[0]) %}
+    {% if sizes and (total > PAGE_SIZES[0] or size != 100) %}
     <form class="pager-form" method="get" action="{{ url }}" aria-label="{{ label ~ '表示件数' }}">
       {% for k, v in params.items() if k != "page_size" and not k.endswith("page") and v not in (None, "") %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
       <label for="ps-{{ page_key }}">表示件数</label>
@@ -118,20 +118,6 @@
       <button type="submit" class="btn btn-sm">変更</button>
     </form>
     {% endif %}
-  </span>
-</nav>
-{% endmacro %}
-
-{# 時系列の読み物（コメント原文・横断検索・字幕ビューワー）の続き読込。
-   JSは末尾到達時またはボタンで次ページの部分HTMLを取得して行を追記する。
-   JSなし・表示上限到達時は同じリンクが通常のページ遷移になる。 #}
-{% macro more(url, partial, params, page, pages, total, size, rows) %}
-{% set shown = [total, (page - 1) * size + rows|length]|min %}
-<nav class="pager more" aria-label="続きの読込" data-more data-total="{{ total }}" data-start="{{ (page - 1) * size + 1 }}"{% if page < pages %} data-more-src="{{ partial }}?{{ qs(params, page=page + 1) }}"{% endif %}>
-  <span class="muted" role="status" data-more-status>全 {{ total|num }} 件{% if page > 1 %} · {{ ((page - 1) * size + 1)|num }}〜{{ shown|num }} 件目{% else %} · {{ shown|num }} 件を表示{% endif %}</span>
-  <span class="actions">
-    {% if page > 1 %}<a class="btn btn-sm" href="{{ url }}?{{ qs(params, page=1) }}" data-more-top>先頭から表示</a>{% endif %}
-    {% if page < pages %}<a class="btn btn-sm" href="{{ url }}?{{ qs(params, page=page + 1) }}" data-more-load>続きを読み込む</a>{% endif %}
   </span>
 </nav>
 {% endmacro %}

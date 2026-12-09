@@ -3,7 +3,7 @@
 {% set params = {"seg": segment_id, "q": q, "kind": kind, "page_size": size, "sync_offset_ms": preview_offset if previewing_offset else "", "use_timeline_shifts": ("1" if preview_use_shifts else "0") if previewing_shifts else ""} %}
 {% set seg = segment %}
 <section class="panel panel-flush" aria-labelledby="cues-title">
-  <div class="panel-head"><h2 id="cues-title">時系列</h2><span class="muted" data-more-total>全 {{ total|num }} 件{% if previewing %} · 未保存の補正 {{ preview_offset|num }} ms{% if previewing_shifts %}（区分補正 {{ "有効" if preview_use_shifts else "無効" }}）{% endif %}{% endif %}</span></div>
+  <div class="panel-head"><h2 id="cues-title">時系列</h2><span class="muted">全 {{ total|num }} 件{% if previewing %} · 未保存の補正 {{ preview_offset|num }} ms{% if previewing_shifts %}（区分補正 {{ "有効" if preview_use_shifts else "無効" }}）{% endif %}{% endif %}</span></div>
   {% if previewing %}<p class="sub">この表は保存前の補正です。音声SRTとASSは変わっていません。</p>{% endif %}
   {% if rows %}
   <div class="table-wrap" data-preserve-scroll="cues" tabindex="0" role="region" aria-label="表（横にスクロールできます）">
@@ -14,7 +14,7 @@
         <th scope="col">種別</th>
         <th scope="col">本文</th>
       </tr></thead>
-      <tbody data-more-rows>
+      <tbody>
         {% for row in rows %}
         {% set row_key %}{% if row.kind == 'speech' %}s{{ row.cue_index }}{% else %}c{{ row.comment_id }}{% endif %}{% endset %}
         <tr data-key="{{ row_key }}"{% if row.anchor %} id="at"{% endif %} class="{% if row.kind == 'speech' %}is-speech{% endif %}{% if row.anchor %} is-anchor{% endif %}">
@@ -29,7 +29,7 @@
       </tbody>
     </table>
   </div>
-  {{ ui.more(tl, tlp, params, page, pages, total, size, rows) }}
+  {{ ui.pager(tl, params, page, pages, total) }}
   {% elif page > pages %}
   <div class="empty"><h2>このページには字幕がありません</h2><p><a href="{{ tl }}?{{ qs(params, page=pages) }}">最後のページを表示</a></p></div>
   {% elif q or kind != "all" %}

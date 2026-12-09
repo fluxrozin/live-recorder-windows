@@ -98,7 +98,7 @@ refresh_slow_ms = 5000
 # default/custom。保存後表示。
 streamer_order_mode = "default"
 # 既定一覧件数、1〜200かつmax_page_size以下。再起動。
-default_page_size = 50
+default_page_size = 100
 # 一覧の設定上限、1〜200。安全上限200は固定。再起動。
 max_page_size = 200
 

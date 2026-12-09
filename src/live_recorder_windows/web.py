@@ -32,7 +32,7 @@ from . import retitle as retitle_svc
 from . import settings_meta as meta
 from . import streamers as streamer_svc
 from .configuration import CHOICES, configured_path, normalize_operating_config, read_toml, validate
-from .database import broadcasts, comments, segments, sessions, streamers
+from .database import app_state, broadcasts, comments, segments, sessions, streamers
 from .extended_ass_view import EVENT_OPS, EVENT_SPEAKERS, is_valid_speaker_filter
 from .files import checked_local_path
 from .folder_dialog import FolderDialogBusy, pick_folder
@@ -550,6 +550,7 @@ class Web:
         app.add_api_route("/api/v1/speech/retry-failed", self.api_retry_failed_speech, methods=["POST"], status_code=202)
         app.add_api_route("/api/v1/models/{model_name}/download", self.api_model_download, methods=["POST"], status_code=202)
         app.add_api_route("/api/v1/settings", self.api_save_settings, methods=["PUT"])
+        app.add_api_route("/api/v1/ui/page-size", self.api_save_page_size, methods=["PUT"])
         app.add_api_route("/api/v1/settings/recording-root/browse", self.api_browse_recording_root, methods=["POST"])
         app.add_api_route("/api/v1/credentials/{ref}", self.api_secret_write, methods=["PUT"])
         app.add_api_route("/api/v1/credentials/{ref}", self.api_secret_delete, methods=["DELETE"])
@@ -1027,17 +1028,49 @@ class Web:
             logger.debug("health snapshot failed", exc_info=True)
             return []
 
+    def _saved_page_size(self) -> int | None:
+        try:
+            with self.service.engine.connect() as connection:
+                raw = connection.scalar(sa.select(app_state.c.value).where(app_state.c.key == "ui_page_size"))
+            if raw is None:
+                return None
+            value = int(raw)
+            limit = self.settings["web"]["max_page_size"]
+            return value if 1 <= value <= limit else None
+        except (OSError, ValueError, sa.exc.SQLAlchemyError):
+            return None
+
     def _page_params(self, request: Request):
         params = request.query_params
         size_limit = self.settings["web"]["max_page_size"]
         try:
             page = int(params.get("page", "1"))
-            size = int(params.get("page_size", params.get("size", str(self.settings["web"]["default_page_size"]))))
+            if "page_size" in params or "size" in params:
+                size = int(params.get("page_size", params.get("size", "")))
+            else:
+                size = self._saved_page_size() or int(self.settings["web"]["default_page_size"])
         except ValueError:
             raise Rejected(422, "ページ指定が不正です") from None
         if page < 1 or not 1 <= size <= size_limit or page > 10**6:
             raise Rejected(422, "ページ指定が範囲外です")
         return page, size
+
+    async def api_save_page_size(self, request: Request):
+        """一覧の共通表示件数を app_state へ保存する（TOML 既定値は変えない）。"""
+        body = await self.read_json(request)
+        if set(body) != {"page_size"} or type(body.get("page_size")) is not int:
+            raise Rejected(422, "page_size は整数で指定してください")
+        size = body["page_size"]
+        size_limit = self.settings["web"]["max_page_size"]
+        if not 1 <= size <= size_limit:
+            raise Rejected(422, f"page_size は 1〜{size_limit} の範囲で指定してください")
+        with self.service.engine.begin() as connection:
+            updated = connection.execute(
+                app_state.update().where(app_state.c.key == "ui_page_size").values(value=str(size))
+            ).rowcount
+            if not updated:
+                connection.execute(app_state.insert().values(key="ui_page_size", value=str(size)))
+        return {"page_size": size}
 
     def _date_param(self, value: str | None) -> str:
         if not value:

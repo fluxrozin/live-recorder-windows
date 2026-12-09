@@ -288,3 +288,28 @@ def test_recordings_need_filter_regen_actions_and_timeline_links(tmp_path):
         assert client.get("/recordings?need=bogus").status_code == 422
     finally:
         engine.dispose()
+
+
+def test_ui_page_size_persists_in_app_state_and_applies_across_lists(tmp_path):
+    service, engine, recording = _make_service(tmp_path, 18264)
+    try:
+        _seed_segment(engine, recording, srt_text=SAMPLE_SRT)
+        client = TestClient(service.app, base_url="http://127.0.0.1:18264")
+        headers = {"X-CSRF-Token": service.csrf}
+
+        # CSRF 必須・バリデーション
+        assert client.put("/api/v1/ui/page-size", json={"page_size": 200}).status_code == 403
+        for bad in ({"page_size": 0}, {"page_size": 201}, {"page_size": "200"}, {"page_size": True}, {"page_size": 50, "x": 1}):
+            assert client.put("/api/v1/ui/page-size", json=bad, headers=headers).status_code == 422
+
+        # 保存後はURL省略時に200件が既定として効き、明示URL指定は優先される
+        res = client.put("/api/v1/ui/page-size", json={"page_size": 200}, headers=headers)
+        assert res.status_code == 200 and res.json() == {"page_size": 200}
+        assert 'value="200" selected' in client.get("/recordings").text
+        assert 'value="200" selected' in client.get(f"{TL}?seg={'b' * 32}").text
+        assert 'value="50" selected' in client.get(f"{TL}?seg={'b' * 32}&page_size=50").text
+        # API 応答も省略時は保存値を使う
+        assert client.get("/api/v1/sessions").json()["page_size"] == 200
+        assert client.get("/api/v1/sessions?page_size=50").json()["page_size"] == 50
+    finally:
+        engine.dispose()

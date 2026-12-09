@@ -2,12 +2,12 @@
 {# 検索結果：タイムラインと同じ列（時刻・種別・投稿者・本文）に「録画」列（配信者と再生位置）を足す。録画名から該当位置のタイムラインを開く。 #}
 {% set params = {"q": q, "author": author, "author_mode": author_mode, "kind": kind, "platform": platform, "account": account, "session_id": session_id, "date_from": date_from, "date_to": date_to, "order": order, "page_size": size} %}
 <section class="section" aria-labelledby="c-title">
-  <div class="section-head"><h2 id="c-title">結果</h2><span class="count" data-more-total>全 {{ total|num }} 件</span></div>
+  <div class="section-head"><h2 id="c-title">結果</h2><span class="count">全 {{ total|num }} 件</span></div>
   {% if rows %}
   <div class="card table-wrap" tabindex="0" role="region" aria-label="表（横にスクロールできます）"><table class="t search-table">
     <caption class="sr-only">コメントと発話の横断検索結果</caption>
     <thead><tr><th scope="col">時刻</th><th scope="col">種別</th><th scope="col">録画</th><th scope="col">投稿者</th><th scope="col">本文</th></tr></thead>
-    <tbody data-more-rows>{% for c in rows %}
+    <tbody>{% for c in rows %}
       {% set row_key %}{% if c.kind == 'speech' %}s{{ c.segment_id }}:{{ c.cue_index }}{% else %}c{{ c.id }}{% endif %}{% endset %}
       {% set placement = placements.get(c.id) %}
       {% set at = c.posted_at if c.kind == "speech" else (c.posted_at or c.received_at) %}
@@ -22,7 +22,7 @@
       <td class="break-anywhere comment-body">{{ c.body }}</td>
     </tr>{% endfor %}</tbody>
   </table></div>
-  {{ ui.more("/search", "/partials/search", params, page, pages, total, size, rows) }}
+  {{ ui.pager("/search", params, page, pages, total) }}
   {% elif page > pages %}
   <div class="card empty-state"><b>このページには結果がありません</b><a href="/search?{{ qs(params, page=pages) }}">最後のページを表示</a></div>
   {% elif q or author or account or platform or session_id or date_from or date_to or kind != "all" %}

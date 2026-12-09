@@ -6,7 +6,7 @@
 {% set ROLE = {"target_sample": "T01 サンプル", "target_candidate": "T01 候補", "unknown": "話者不明"} %}
 {% set OP = {"split": "分割", "partial_complement": "部分補完", "new": "新規補完", "overlap": "重複発話"} %}
 <section class="panel panel-flush" aria-labelledby="cues-title">
-  <div class="panel-head"><h2 id="cues-title">時系列（拡張ASS）</h2><span class="muted" data-more-total>全 {{ ext_total|num }} 件 · 発話 {{ ext_speech_total|num }} · コメント {{ ext_comment_total|num }}</span></div>
+  <div class="panel-head"><h2 id="cues-title">時系列（拡張ASS）</h2><span class="muted">全 {{ ext_total|num }} 件 · 発話 {{ ext_speech_total|num }} · コメント {{ ext_comment_total|num }}</span></div>
   {% if ext_reason == "ok" %}
   <div class="ext-conditions" aria-label="表示中の拡張ASSの条件">
     <span><strong>公開済み {{ "部分版" if head.result_kind == "partial" else "完全版" }}</strong>（{{ pub.published_at|dt }}）</span>
@@ -30,7 +30,7 @@
         <th scope="col">本文</th>
         <th scope="col">処理・確信度</th>
       </tr></thead>
-      <tbody data-more-rows>
+      <tbody>
         {% for row in ext_rows %}
         {% if row.kind == "speech" %}
         <tr data-key="e{{ row.event_id or loop.index }}" class="is-speech">
@@ -68,7 +68,7 @@
       </tbody>
     </table>
   </div>
-  {{ ui.more(tl, tlp, params, page, pages, ext_total, size, ext_rows) }}
+  {{ ui.pager(tl, params, page, pages, ext_total) }}
   {% elif ext_reason == "none" %}
   <div class="empty"><h2>公開済みの拡張ASSはありません</h2><p>「拡張ASS作成」で対象話者のサンプルを選んで生成すると、ここで内容を確認できます。</p></div>
   {% elif ext_reason == "unavailable" %}
