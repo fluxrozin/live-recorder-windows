@@ -1683,7 +1683,7 @@ class Web:
             "bare_pages": max(1, math.ceil(bare_total / size)),
         }
 
-    def _viewer_model(self, segment_id: str, request: Request) -> dict | None:
+    def _viewer_model(self, segment_id: str, request: Request, *, include_rows: bool = True) -> dict | None:
         if not SEGMENT_ID.fullmatch(segment_id):
             raise Rejected(422, "区間IDが不正です")
         page, size = self._page_params(request)
@@ -1730,6 +1730,7 @@ class Web:
             page=1 if extended else page, size=1 if extended else size,
             preview_offset=preview, preview_use_shifts=preview_use_shifts,
             at_ms=None if extended else at_ms,
+            include_rows=(include_rows and not extended),
         )
         if timeline is None:
             return None
@@ -1790,7 +1791,7 @@ class Web:
             ).all()
         return [{"id": row.id, "segment_no": row.segment_no} for row in rows]
 
-    def _timeline_model(self, session_id: str, request: Request) -> dict | None:
+    def _timeline_model(self, session_id: str, request: Request, *, include_rows: bool = True) -> dict | None:
         """録画1件のタイムライン。seg で区間を選ぶ（既定は最初の有効な区間）。
         seg=all と有効な区間の無い録画は、セッション全体のコメントだけを示す。"""
         if not SESSION_ID.fullmatch(session_id):
@@ -1807,7 +1808,7 @@ class Web:
                 return None
             return {**model, "mode": "comments", "parts": parts, "seg": "all" if parts else ""}
         seg = seg or parts[0]["id"]
-        model = self._viewer_model(seg, request)
+        model = self._viewer_model(seg, request, include_rows=include_rows)
         if model is None:
             raise Rejected(404, "対象の録画区間が見つかりません")
         return {**model, "mode": "segment", "parts": parts, "seg": seg}
@@ -1833,15 +1834,15 @@ class Web:
         return self.render("_subtitle_ext_events.html" if model["view"] == "extended" else "_subtitle_cues.html", **model)
 
     async def partial_timeline_status(self, session_id: str, request: Request):
-        model = await asyncio.to_thread(self._timeline_model, session_id, request)
-        if model is None:
-            raise Rejected(404, "対象のセッションが見つかりません")
-        if model["mode"] != "segment":
-            raise Rejected(404, "対象の録画区間が見つかりません")
         part = request.query_params.get("part") or ""
         templates = {"": "_subtitle_viewer_status.html", "sync": "_subtitle_sync_basis.html", "ext": "_subtitle_ext_status.html"}
         if part not in templates:
             raise Rejected(422, "表示の指定が不正です")
+        model = await asyncio.to_thread(self._timeline_model, session_id, request, include_rows=(part == "sync"))
+        if model is None:
+            raise Rejected(404, "対象のセッションが見つかりません")
+        if model["mode"] != "segment":
+            raise Rejected(404, "対象の録画区間が見つかりません")
         return self.render(templates[part], **model)
 
     async def subtitle_search_page(self, request: Request):

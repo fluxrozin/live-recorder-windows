@@ -103,6 +103,9 @@ def parse_extended_ass(content: str) -> dict:
     events: list[dict] = []
     notes: list[dict] = []
     parts: dict[str, dict] = {}
+    part_seen: dict[str, set[int]] = {}
+    part_expected: dict[str, int] = {}
+    part_issues: list[str] = []
     in_events = False
     for raw in lines:
         line = raw.rstrip("\r")
@@ -143,9 +146,20 @@ def parse_extended_ass(content: str) -> dict:
             continue
         if effect.get("nl") == "1":
             text += "\n"
-        # 表示用に分割した片は1発話へ戻す（本文を連結し、終端を延ばす）
+        # 表示用に分割した片は1発話へ戻す（本文を連結し、終端を延ばす）。重複・欠番も検査する（OUT-04）。
         event_id = effect.get("id") or ""
-        if effect.get("part") and event_id in parts:
+        part_raw = effect.get("part") or ""
+        part_no = part_total = None
+        if "/" in part_raw:
+            left_p, right_p = part_raw.split("/", 1)
+            part_no, part_total = _int(left_p), _int(right_p)
+        if part_raw and event_id in parts:
+            if part_no is not None:
+                seen = part_seen.setdefault(event_id, set())
+                if part_no in seen:
+                    part_issues.append(f"{event_id}:duplicate_part={part_no}")
+                    continue
+                seen.add(part_no)
             first = parts[event_id]
             first["body"] += text
             first["end_ms"] = max(first["end_ms"], end_ms)
@@ -169,8 +183,16 @@ def parse_extended_ass(content: str) -> dict:
             "asr_logprob": _float(effect.get("asr_lp")),
             "body": text, "notes": [],
         })
-        if effect.get("part"):
+        if part_raw and event_id:
             parts[event_id] = events[-1]
+            if part_no is not None:
+                part_seen.setdefault(event_id, set()).add(part_no)
+            if part_total is not None and part_total > 0:
+                part_expected[event_id] = part_total
+    for event_id, expected in part_expected.items():
+        seen = part_seen.get(event_id, set())
+        if seen != set(range(1, expected + 1)):
+            part_issues.append(f"{event_id}:parts={sorted(seen)}/{expected}")
     for event in events:
         event["body"] = event["body"].strip()
     by_cue: dict[int, dict] = {}
@@ -188,7 +210,7 @@ def parse_extended_ass(content: str) -> dict:
         merged = events + orphan
         merged.sort(key=lambda item: (item["start_ms"], 0 if item["kind"] == "note" else 1))
         events = merged
-    return {"header": _header(header_lines), "events": events}
+    return {"header": _header(header_lines), "events": events, "part_issues": part_issues}
 
 
 def filter_events(events: list[dict], *, speaker: str = "all", op: str = "all", query: str = "") -> list[dict]:

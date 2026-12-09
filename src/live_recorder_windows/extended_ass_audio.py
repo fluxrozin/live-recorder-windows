@@ -31,6 +31,8 @@ GUARD_ID_PREFIX = "G"
 TARGET_SIM_THRESHOLD = 0.50
 OTHER_SIM_THRESHOLD = 0.50
 CONTRAST_MARGIN_THRESHOLD = 0.10
+# 複数他話者（S01/S02等）間で最上位と次点が近接するときは誤帰属を避けて unknown に倒す（SPK-03）。
+OTHER_INTER_MARGIN_THRESHOLD = 0.05
 SOLO_SIM_THRESHOLD = 0.52
 # 段階D（2026-12-04）：短い発話は埋め込みが不安定で、同一話者でも参照との類似度の分布が下がる
 # （単独配信の対象話者判定の中央値 8秒以上0.70→1.5秒未満0.57）。対象話者の類似度しきい値だけを
@@ -917,16 +919,20 @@ def classify_embedding(
     sim_t = cosine_similarity(vec, ref_target)
     if not other_centroids:
         return ("target_candidate", "T01") if sim_t >= SOLO_SIM_THRESHOLD - relax else ("unknown", None)
-    best_other_id, best_other_sim = max(
+    scored_others = sorted(
         ((sid, cosine_similarity(vec, cvec)) for sid, cvec in other_centroids),
         key=lambda item: item[1],
+        reverse=True,
     )
+    best_other_id, best_other_sim = scored_others[0]
+    second_other_sim = scored_others[1][1] if len(scored_others) >= 2 else -1.0
     margin = sim_t - best_other_sim
     if sim_t >= TARGET_SIM_THRESHOLD - relax and margin >= CONTRAST_MARGIN_THRESHOLD:
         return "target_candidate", "T01"
     if (
         best_other_sim >= OTHER_SIM_THRESHOLD
         and margin <= -CONTRAST_MARGIN_THRESHOLD
+        and (best_other_sim - second_other_sim) >= OTHER_INTER_MARGIN_THRESHOLD
         and not best_other_id.startswith(GUARD_ID_PREFIX)
     ):
         return "other", best_other_id
@@ -1327,6 +1333,17 @@ def merge_partial_complements(
             if not (before or after):
                 continue
             gap = max(0, e_s - u_e) if before else max(0, u_s - e_e)
+            if gap > 0:
+                gap_s, gap_e = (u_e, e_s) if before else (e_e, u_s)
+                # 間に別話者（または不明話者）の発話が割り込んでいる場合は話者交代を跨いで結合しない（EXT-03）。
+                if any(
+                    other is not ev
+                    and other.get("speaker_id") != sid
+                    and int(other["start_ms"]) < gap_e
+                    and int(other["end_ms"]) > gap_s
+                    for other in events
+                ):
+                    continue
             if best is None or gap < best[0]:
                 best = (gap, ev, before)
         if best is None:
@@ -1348,6 +1365,10 @@ def merge_partial_complements(
             ev["end_ms"] = max(int(ev["end_ms"]), u_e)
         ev["merge_op"] = "partial_complement"
         ev["overlap"] = bool(ev.get("overlap")) or bool(utt.get("overlap"))
+        # 補完側の認識信頼が低い場合は結合後イベントの asr_quality へ引き継ぐ（EXT-04）。
+        utt_lp = utt.get("avg_logprob")
+        if utt.get("asr_quality") == "uncertain" or (utt_lp is not None and float(utt_lp) < -0.5):
+            ev["asr_quality"] = "uncertain"
     return events, remaining, list(originals.values())
 
 
@@ -1379,14 +1400,19 @@ def reasr_rejection_reason(
     standard_cues: list[dict],
     mean_speech_prob: float | None = None,
     inside_cue: bool = False,
+    overlap_cue_id: int | None = None,
 ) -> str | None:
     """厳格フィルタで不採用になる理由コード（採用なら None）。`NOTE` 注釈の理由に使う。
 
     inside_cue（標準cueの内側の空きから出た候補）は、重なる標準本文に含まれる語を短くても重複とする。
+    overlap_cue_id 指定時は、親cueと別人が同時に同じ相づちを発話するケースを Stage 4 の話者別判定へ
+    渡すため、親cue自身に対する本文重複除外をここでは行わない（EXT-01）。
     """
     cleaned = (text or "").strip()
     if not cleaned or end_ms <= start_ms:
         return "empty"
+    if not (math.isfinite(no_speech_prob) and math.isfinite(avg_logprob) and math.isfinite(compression_ratio)):
+        return "repetitive"
     no_speech_limit = REASR_MAX_NO_SPEECH_PROB
     if (
         mean_speech_prob is not None
@@ -1407,6 +1433,8 @@ def reasr_rejection_reason(
         return "stock_phrase"
     # 隣接500ms以内の標準cueと本文が重複・包含関係なら二重発話として除外
     for cue in standard_cues:
+        if overlap_cue_id is not None and int(cue.get("index", -1)) == overlap_cue_id:
+            continue
         if int(cue["end_ms"]) + 500 < start_ms or int(cue["start_ms"]) - 500 > end_ms:
             continue
         cue_norm = _normalize(str(cue.get("text", "")))

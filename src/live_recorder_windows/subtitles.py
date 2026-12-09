@@ -628,6 +628,9 @@ def _speech_group_pieces(
     行数の上限を超えるときは古い行から消す。1つの発話、または同時に始まる発話だけで上限を超える
     場合は、本文を落とさず時間順に分ける（`split_speech`。語時刻があれば語の境目で切り替える）。
     """
+    # 末尾に 1cs（10ms）の肉眼不可視点滅片を作らないよう、終端直前に達した cue は最大 0.5 秒手前へ寄せる。
+    min_tail_cs = min(50, max(1, (end_cs - start_cs) // 2))
+    latest_cs = max(start_cs, end_cs - min_tail_cs)
     cues: list[tuple[int, int, int, list, dict | None]] = []  # (開始cs, 順, 元の終了cs, 行, 語の境目)
     for order, cue in enumerate(group):
         text = _escape_ass(cue["text"])
@@ -637,7 +640,7 @@ def _speech_group_pieces(
         lines = wrap_ass_text(text, speech_em, max_lines, breaks)
         if not lines:
             continue
-        own_cs = max(start_cs, min(end_cs - 1, round(cue["own_start_ms"] / 10)))
+        own_cs = max(start_cs, min(latest_cs, round(cue["own_start_ms"] / 10)))
         own_end = round(cue.get("own_end_ms", cue["own_start_ms"]) / 10)
         cues.append((own_cs, order, own_end, lines, breaks))
     if not cues:
@@ -2808,17 +2811,34 @@ class SubtitlePipeline:
             speech_events: list[ExtendedSpeechEvent] = []
             ev_seq = 1
             for item in worker_out.get("standard_events", []):
+                cid = int(item["cue_id"])
+                merge_op = item["merge_op"] if item.get("merge_op") in ("split", "partial_complement") else "standard"
+                ev_start, ev_end = int(item["start_ms"]), int(item["end_ms"])
+                ev_words = words_by_cue.get(cid)
+                if merge_op == "split" and isinstance(ev_words, list):
+                    # 分割後の片へは、その時間範囲に入る語だけを切り出して渡す。
+                    sliced = [
+                        [max(ev_start, int(w[0])), min(ev_end, int(w[1])), w[2]]
+                        for w in ev_words
+                        if isinstance(w, (list, tuple)) and len(w) >= 3
+                        and ev_start <= (int(w[0]) + int(w[1])) / 2 <= ev_end
+                        and min(ev_end, int(w[1])) > max(ev_start, int(w[0]))
+                    ]
+                    ev_words = sliced or None
+                elif merge_op == "partial_complement":
+                    # 本文が補完分だけ伸びているため、元の標準cueの語時刻は折返しに使わない。
+                    ev_words = None
                 speech_events.append(ExtendedSpeechEvent(
                     event_id=f"E{ev_seq:04d}",
-                    start_ms=int(item["start_ms"]),
-                    end_ms=int(item["end_ms"]),
+                    start_ms=ev_start,
+                    end_ms=ev_end,
                     text=str(item["text"]),
-                    standard_cue_id=int(item["cue_id"]),
-                    merge_op=item["merge_op"] if item.get("merge_op") in ("split", "partial_complement") else "standard",
+                    standard_cue_id=cid,
+                    merge_op=merge_op,
                     speaker_role=str(item.get("speaker_role", "unknown")),
                     speaker_id=item.get("speaker_id"),
                     speaker_quality=str(item.get("speaker_quality", "normal")),
-                    asr_quality=("uncertain" if int(item["cue_id"]) in uncertain_cues
+                    asr_quality=("uncertain" if cid in uncertain_cues or item.get("asr_quality") == "uncertain"
                                  else str(item.get("asr_quality", "normal"))),
                     overlap=bool(item.get("overlap", False)),
                     ambiguous_conflict=bool(item.get("ambiguous_conflict", False)),
@@ -2826,8 +2846,8 @@ class SubtitlePipeline:
                     speaker_short=bool(item.get("speaker_short", False)),
                     sim_target=item.get("sim_target"),
                     sim_other=item.get("sim_other"),
-                    asr_avg_logprob=logprob_by_cue.get(int(item["cue_id"])),
-                    words=words_by_cue.get(int(item["cue_id"])),
+                    asr_avg_logprob=logprob_by_cue.get(cid),
+                    words=ev_words,
                 ))
                 ev_seq += 1
             for item in worker_out.get("recovered_events", []):
@@ -3100,10 +3120,14 @@ class SubtitlePipeline:
         with self.engine.connect() as connection:
             rows = connection.execute(stmt).mappings().all()
         needle = query.strip().casefold()
+        prefilter_safe = bool(needle) and not any(ch in needle for ch in ('"', "\\", "\n", "\r", "\t"))
         window_start = _parse_utc(from_utc) if from_utc else None
         window_end = _parse_utc(to_utc) if to_utc else None
         hits = []
         for seg in rows:
+            raw_json = seg["transcript_json"]
+            if prefilter_safe and isinstance(raw_json, str) and needle not in raw_json.casefold():
+                continue
             shifts = parse_timeline_shifts(seg["timeline_shifts_json"])
             active_shifts = shifts if (True if seg["timeline_shift_enabled"] is None else bool(seg["timeline_shift_enabled"])) else ()
             wall_span_ms = (seg["duration_ms"] or 0) + sum(item.wall_gap_ms for item in active_shifts)
@@ -3152,10 +3176,12 @@ class SubtitlePipeline:
     def read_timeline(
         self, segment_id: str, *, query: str = "", kind: str = "all", page: int = 1, size: int = 50,
         preview_offset: int | None = None, preview_use_shifts: bool | None = None, at_ms: int | None = None,
+        include_rows: bool = True,
     ) -> dict | None:
         """コメント原文と管理済み音声SRTを、ファイルを書かずに1本の時刻順へ読む。
 
         at_ms を渡すと、その再生位置以降の最初の行を含むページを返し、その行に anchor を付ける。
+        include_rows=False のときは状態バー・拡張ASS表示向けに行配列とコメント配置を省略する。
         """
         with self.engine.connect() as connection:
             seg = connection.execute(
@@ -3168,12 +3194,16 @@ class SubtitlePipeline:
             ).mappings().first()
             if seg is None or seg["state"] != "valid" or not seg["started_at"] or not seg["duration_ms"]:
                 return None
-            comment_rows = connection.execute(
-                sa.select(comments).where(comments.c.session_id == seg["session_id"]).order_by(comments.c.id.asc())
-            ).all()
-            overrides = {segment_id: preview_offset} if preview_offset is not None else None
-            shift_overrides = {segment_id: bool(preview_use_shifts)} if preview_use_shifts is not None else None
-            clocks = self._clocks_for(connection, [seg["session_id"]], overrides, shift_overrides).get(seg["session_id"], [])
+            if include_rows:
+                comment_rows = connection.execute(
+                    sa.select(comments).where(comments.c.session_id == seg["session_id"]).order_by(comments.c.id.asc())
+                ).all()
+                overrides = {segment_id: preview_offset} if preview_offset is not None else None
+                shift_overrides = {segment_id: bool(preview_use_shifts)} if preview_use_shifts is not None else None
+                clocks = self._clocks_for(connection, [seg["session_id"]], overrides, shift_overrides).get(seg["session_id"], [])
+            else:
+                comment_rows = []
+                clocks = []
             siblings = self._sibling_segments(connection, seg["session_id"])
             session_active = self._session_has_active_extended_ass(connection, seg["session_id"])
         try:
@@ -3185,7 +3215,7 @@ class SubtitlePipeline:
         shifts = parse_timeline_shifts(seg["timeline_shifts_json"])
         active_shifts = shifts if effective_use_shifts else ()
         display_ms = round(self.settings["subtitles"]["comments"]["comment_srt_duration_seconds"] * 1000)
-        placements = [item for item in place_comments(comment_rows, clocks, display_ms) if item.segment_id == segment_id]
+        placements = [item for item in place_comments(comment_rows, clocks, display_ms) if item.segment_id == segment_id] if include_rows else []
         by_id = {row.id: row for row in comment_rows}
         timeline: list[dict] = []
         received_fallback = 0
@@ -3235,7 +3265,7 @@ class SubtitlePipeline:
         else:
             speech_reason = "unavailable" if seg["speech_state"] in ("completed", "blocked", "failed") else "not_generated"
         overlapping_cues = _overlapping_cue_indices(speech_cues)
-        for cue in speech_cues:
+        for cue in (speech_cues if include_rows else ()):
             absolute = started + timedelta(milliseconds=media_to_wall_offset(int(cue["start_ms"]), active_shifts))
             cue_duration = int(cue["end_ms"]) - int(cue["start_ms"])
             overlaps = int(cue["index"]) in overlapping_cues

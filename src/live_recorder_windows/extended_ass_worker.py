@@ -216,6 +216,7 @@ def _run_local_reasr(
                         standard_cues=standard_cues,
                         mean_speech_prob=cand.get("mean_speech_prob"),
                         inside_cue=bool(cand.get("inside_cue")),
+                        overlap_cue_id=cand.get("overlap_cue_id"),
                     )
                     if reason is None:
                         accepted += 1
@@ -393,6 +394,22 @@ def run_worker_pipeline(
             int(ev["cue_id"]) for ev in attr_result["attributed"] if ev.get("ambiguous_conflict")
         },
     )
+    # DB保存済みの語時刻（Cohere整列済み等）を持つ混在cueは再ASRせず既存語時刻を優先利用する。
+    db_words_by_cue: dict[int, list[dict]] = {}
+    split_cues_need_reasr: list[dict] = []
+    for cue in split_cues:
+        cid = int(cue["index"])
+        raw_words = cue.get("words")
+        if isinstance(raw_words, list) and len(raw_words) >= 2:
+            converted = [
+                {"start_ms": int(w[0]), "end_ms": int(w[1]), "word": str(w[2])}
+                for w in raw_words
+                if isinstance(w, (list, tuple)) and len(w) >= 3 and str(w[2]).strip()
+            ]
+            if len(converted) >= 2 and split_boundary_candidates(cue=cue, words=converted):
+                db_words_by_cue[cid] = converted
+                continue
+        split_cues_need_reasr.append(cue)
     speaker_by_cue = {int(ev["cue_id"]): ev.get("speaker_id") for ev in attr_result["attributed"]}
     reasr_error: str | None = None
     reasr_out: list[dict] = []
@@ -405,13 +422,16 @@ def run_worker_pipeline(
             str(request["device"]),
             str(request["compute_type"]),
             cues,
-            split_cues=split_cues,
+            split_cues=split_cues_need_reasr,
         )
     except Exception as exc:
         reasr_error = str(exc)[:200]
     recovered_raw = [u for u in reasr_out if u.get("kind", "recovered") == "recovered"]
     rejected_raw = [u for u in reasr_out if u.get("kind") == "rejected"]
-    words_by_cue = {int(u["cue_id"]): list(u["words"]) for u in reasr_out if u.get("kind") == "words"}
+    words_by_cue = dict(db_words_by_cue)
+    for u in reasr_out:
+        if u.get("kind") == "words":
+            words_by_cue[int(u["cue_id"])] = list(u["words"])
 
     # Stage 4: 再ASR通過発話と分割境界候補の WeSpeaker 話者照合（1回のセッションでまとめて抽出）
     embed_requests: list[tuple[int, int, int]] = []
@@ -431,6 +451,7 @@ def run_worker_pipeline(
     extra_embs = embed_fn(wav_path, wespeaker_file, embed_requests) if embed_requests else {}
 
     recovered_events: list[dict] = []
+    overlap_rejected: dict[str, int] = {}
     for i, utt in enumerate(recovered_raw):
         vec = extra_embs.get(i + 1)
         utt_dur = int(utt["end_ms"]) - int(utt["start_ms"])
@@ -447,14 +468,34 @@ def run_worker_pipeline(
             # 重複発話は、両方の話者が確定し、所属cueの話者と別人のときだけ採用する（同じ発話の別読みを重ねない）。
             # 所属cueの話者が不明なら別人と判断できないので、安全側で追加しない
             host_sid = speaker_by_cue.get(int(overlap_cue))
-            if sid is None or role == "unknown" or host_sid is None or sid == host_sid:
+            if sid is None or role == "unknown" or host_sid is None:
+                overlap_rejected["unknown_speaker"] = overlap_rejected.get("unknown_speaker", 0) + 1
                 continue
+            if sid == host_sid:
+                overlap_rejected["same_speaker"] = overlap_rejected.get("same_speaker", 0) + 1
+                continue
+        s_ms, e_ms = int(utt["start_ms"]), int(utt["end_ms"])
+        txt = str(utt["text"]).strip()
+        # 重なり合う複数親cueから同一の重複発話が二重生成されるのを抑止する（EXT-02）。
+        dup_existing = False
+        for existing in recovered_events:
+            if existing.get("speaker_id") != sid:
+                continue
+            ov_ms = min(e_ms, int(existing["end_ms"])) - max(s_ms, int(existing["start_ms"]))
+            shorter = max(1, min(e_ms - s_ms, int(existing["end_ms"]) - int(existing["start_ms"])))
+            if ov_ms >= shorter * 0.5 and str(existing["text"]).strip() == txt:
+                dup_existing = True
+                break
+        if dup_existing:
+            if overlap_cue is not None:
+                overlap_rejected["duplicate_recovered"] = overlap_rejected.get("duplicate_recovered", 0) + 1
+            continue
         recovered_events.append({
             **({"merge_op": "overlap"} if overlap_cue is not None else {}),
             "speaker_short": is_short_unknown(role, utt_dur) and not suppress_target and ref_target is not None,
-            "start_ms": int(utt["start_ms"]),
-            "end_ms": int(utt["end_ms"]),
-            "text": str(utt["text"]),
+            "start_ms": s_ms,
+            "end_ms": e_ms,
+            "text": txt,
             "speaker_role": role,
             "speaker_id": sid,
             "speaker_quality": "normal" if role != "unknown" else "uncertain",
@@ -529,6 +570,7 @@ def run_worker_pipeline(
         "overlap_candidate_count": len(overlap_candidates),
         "partial_complement_count": len(comp_notes),
         "overlap_count": sum(1 for ev in recovered_events if ev.get("merge_op") == "overlap"),
+        "overlap_rejected_counts": overlap_rejected,
         "split_attempted": len(split_plans),
         "split_count": split_count,
         "reasr_error": reasr_error,

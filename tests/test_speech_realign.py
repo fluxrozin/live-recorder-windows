@@ -227,3 +227,14 @@ def test_align_language_passed_and_blank_language_skipped(monkeypatch):
     assert out == [["hello", 0.1, 0.5]]
     assert seen == [("req", "en"), ("align", "en")]
 
+
+def test_nfkc_word_level_matches_halfwidth_dakuten():
+    # 半角カナ＋濁点（ｶﾞ）でも語単位 NFKC により haystack と needle が一致する。
+    cue = _cue(1000, 3000, "ｶﾞﾁ", [[1000, 2000, "ｶﾞ"], [2000, 3000, "ﾁ"]])
+    rows = speech_realign.chunk_rows([cue], [[0.0, 4.0]])
+    rows[0]["words"] = [["ガチ", 1.2, 2.4]]
+    retimed, counts = speech_realign.retime([cue], rows)
+    assert counts["retimed"] == 1
+    assert (retimed[0]["start_ms"], retimed[0]["end_ms"]) == (1200, 2400)
+
+

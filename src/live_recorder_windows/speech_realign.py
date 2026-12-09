@@ -35,7 +35,8 @@ def letters(text: str) -> str:
 
 
 def folded_length(text: str) -> int:
-    return sum(len(letters(char)) for char in text)
+    # 1文字ずつではなく語単位で NFKC 正規化し、半角カナ＋濁点（ｶﾞ→ガ）の結合ずれを防ぐ。
+    return len(letters(text))
 
 
 def nearest_chunk(middle: float, chunks: list[list[float]]) -> int:
@@ -68,7 +69,7 @@ def chunk_rows(cues: list[dict], chunks: list[list[float]]) -> list[dict]:
 
 def letter_times(text: str, words: list) -> tuple[list[tuple[float, float] | None], int]:
     """本文の文字（正規化後）ごとの時刻と、本文に対応できなかった語の数。語内の文字の時刻は等分する。"""
-    haystack = "".join(letters(char) for char in text)
+    haystack = letters(text)
     times: list[tuple[float, float] | None] = [None] * len(haystack)
     cursor = missed = 0
     for word, start, end in words:
@@ -131,7 +132,7 @@ def _aligned_words(cue: dict, slots: list, start: int, end: int) -> list[list] |
     original = cue.get("words")
     if not original:
         return None
-    haystack = "".join(letters(char) for char in str(cue["text"]))
+    haystack = letters(str(cue["text"]))
     if len(haystack) != len(slots):
         return None
     result, cursor = [], 0

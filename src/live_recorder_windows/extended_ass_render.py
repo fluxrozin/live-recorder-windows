@@ -401,6 +401,27 @@ def place_comment_lane(lane_free_at: list[int], start: int, span: int) -> int:
     return min(range(limit), key=lambda base: (max(lane_free_at[base:base + span]), base))
 
 
+def _validate_render_events(
+    speech_events: list[ExtendedSpeechEvent],
+    note_events: list[ExtendedNoteEvent],
+    comment_events: list[ExtendedCommentEvent],
+) -> None:
+    """公開前の論理不変条件を検証する（OUT-01：ID重複・負時刻・逆転時刻を防止）。"""
+    seen_ids: set[str] = set()
+    for ev in speech_events:
+        if not ev.event_id or ev.event_id in seen_ids:
+            raise ValueError(f"拡張ASS発話イベントIDが不正または重複しています: {ev.event_id!r}")
+        seen_ids.add(ev.event_id)
+        if int(ev.start_ms) < 0 or int(ev.end_ms) < int(ev.start_ms):
+            raise ValueError(f"拡張ASS発話イベント時刻が不正です: {ev.event_id} ({ev.start_ms}..{ev.end_ms})")
+    for note in note_events:
+        if int(note.start_ms) < 0 or int(note.end_ms) < int(note.start_ms):
+            raise ValueError(f"拡張ASS注釈イベント時刻が不正です: {note.event_id} ({note.start_ms}..{note.end_ms})")
+    for cmt in comment_events:
+        if int(cmt.start_ms) < 0 or int(cmt.end_ms) < int(cmt.start_ms):
+            raise ValueError(f"拡張ASSコメントイベント時刻が不正です: {cmt.event_id} ({cmt.start_ms}..{cmt.end_ms})")
+
+
 def render_extended_ass(
     *,
     meta: ExtendedAssMeta,
@@ -412,6 +433,7 @@ def render_extended_ass(
     ass_settings: dict,
 ) -> bytes:
     """拡張ASS（UTF-8 BOM付き・標準ASS互換）をレンダリングする。コメント省略ゼロ・決定ソート。"""
+    _validate_render_events(speech_events, note_events, comment_events)
     scale = min(width, height) / 1080.0
     speech_fs = max(12, round(int(ass_settings["speech_font_size"]) * scale))
     comment_fs = max(10, round(int(ass_settings["comment_font_size"]) * scale))

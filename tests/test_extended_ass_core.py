@@ -1105,3 +1105,94 @@ def test_external_sample_overlap_ratio_is_evaluated_in_worker(tmp_path):
     )
     assert any(issue["cue_id"] == 100001 and issue["kind"] == "mixed" for issue in out["sample_quality_issues"])
 
+
+def test_classify_embedding_requires_margin_between_other_speakers():
+    import numpy as np
+
+    from live_recorder_windows.extended_ass_audio import classify_embedding
+
+    ref_t = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    s01 = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+    s02 = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+    # S01 と S02 にほぼ等距離（差 < 0.05）なら unknown に倒す（SPK-03）。
+    ambiguous = np.array([0.0, 0.72, 0.69], dtype=np.float32)
+    ambiguous /= np.linalg.norm(ambiguous)
+    assert classify_embedding(ambiguous, ref_t, [("S01", s01), ("S02", s02)]) == ("unknown", None)
+    clear_s01 = np.array([0.0, 0.90, 0.43], dtype=np.float32)
+    clear_s01 /= np.linalg.norm(clear_s01)
+    assert classify_embedding(clear_s01, ref_t, [("S01", s01), ("S02", s02)]) == ("other", "S01")
+
+
+def test_reasr_overlap_allows_same_text_for_host_cue_until_speaker_check():
+    from live_recorder_windows.extended_ass_audio import reasr_rejection_reason
+
+    std = [{"index": 1, "start_ms": 1000, "end_ms": 3000, "text": "はい"}]
+    # 通常候補は標準本文と重複除外されるが、overlap_cue_id=1 は Stage 4 の別人確認へ通す（EXT-01）。
+    assert reasr_rejection_reason(
+        text="はい", start_ms=1200, end_ms=2000, no_speech_prob=0.1, avg_logprob=-0.2,
+        compression_ratio=1.0, standard_cues=std,
+    ) == "duplicate_of_standard"
+    assert reasr_rejection_reason(
+        text="はい", start_ms=1200, end_ms=2000, no_speech_prob=0.1, avg_logprob=-0.2,
+        compression_ratio=1.0, standard_cues=std, overlap_cue_id=1,
+    ) is None
+
+
+def test_merge_partial_complements_blocks_across_other_speaker_and_propagates_uncertain():
+    from live_recorder_windows.extended_ass_audio import merge_partial_complements
+
+    std = [
+        {"cue_id": 1, "start_ms": 1000, "end_ms": 2000, "text": "えっと", "speaker_id": "T01",
+         "speaker_role": "target_candidate", "asr_quality": "normal"},
+        {"cue_id": 2, "start_ms": 2050, "end_ms": 2200, "text": "うん", "speaker_id": "S01",
+         "speaker_role": "other", "asr_quality": "normal"},
+    ]
+    rec_blocked = [{"start_ms": 2250, "end_ms": 2600, "text": "それで", "speaker_id": "T01",
+                    "speaker_role": "target_candidate", "avg_logprob": -0.2}]
+    out_std, rem, notes = merge_partial_complements(standard_events=std, recovered_events=rec_blocked)
+    assert len(rem) == 1 and not notes  # S01 を跨ぐため結合しない（EXT-03）
+
+    std_solo = [std[0]]
+    rec_low = [{"start_ms": 2100, "end_ms": 2600, "text": "それで", "speaker_id": "T01",
+                "speaker_role": "target_candidate", "avg_logprob": -0.6}]
+    out_std2, rem2, notes2 = merge_partial_complements(standard_events=std_solo, recovered_events=rec_low)
+    assert not rem2 and len(notes2) == 1
+    assert out_std2[0]["asr_quality"] == "uncertain"  # 補完側の低信頼を引き継ぐ（EXT-04）
+
+
+def test_render_invariant_and_parse_part_validation():
+    import pytest
+
+    from live_recorder_windows.extended_ass_render import ExtendedAssMeta, ExtendedSpeechEvent, render_extended_ass
+    from live_recorder_windows.extended_ass_view import parse_extended_ass
+
+    meta = ExtendedAssMeta(
+        session_id="s", segment_id="g", segment_no=1, duration_ms=10_000, started_at=None, sync_method=None,
+        speech_generation="1-2", speech_from_last_good=False, samples=[], srt_state="valid", sync_offset_ms=0,
+        timeline_shift_enabled=True, timeline_shifts=[], media_write_delta_ms=None, received_fallback_count=0,
+        outside_comment_count=0, gap_excluded_comment_count=0, collection_gaps=[], result_kind="completed",
+        partial_reasons=[], sample_quality_issues=[], models_used={}, speech_language="ja", speech_device="cpu",
+    )
+    ass_settings = {"speech_font_size": 42, "comment_font_size": 28, "outline_width": 2, "shadow_width": 0, "font_name": "X"}
+    with pytest.raises(ValueError, match="重複"):
+        render_extended_ass(
+            meta=meta,
+            speech_events=[
+                ExtendedSpeechEvent("E0001", 0, 1000, "あ", standard_cue_id=1),
+                ExtendedSpeechEvent("E0001", 1000, 2000, "い", standard_cue_id=2),
+            ],
+            note_events=[], comment_events=[], width=1920, height=1080, ass_settings=ass_settings,
+        )
+
+    broken_ass = (
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 1,0:00:00.00,0:00:01.00,Speech,T01:cand,0,0,0,id=E0001;part=1/2,前半\n"
+        "Dialogue: 1,0:00:00.00,0:00:01.00,Speech,T01:cand,0,0,0,id=E0001;part=1/2,前半\n"
+    )
+    parsed = parse_extended_ass(broken_ass)
+    assert parsed["events"][0]["body"] == "前半"
+    assert any("duplicate_part=1" in msg for msg in parsed["part_issues"])
+    assert any("parts=[1]/2" in msg for msg in parsed["part_issues"])
+
+

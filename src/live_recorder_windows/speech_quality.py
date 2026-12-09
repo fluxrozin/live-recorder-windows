@@ -236,7 +236,12 @@ def retry_regions(
         high = min([high, *(g.start for g in good if g.start >= cue.end - _SEGMENT_EDGE)])
         start = min(cue.start, max(low, cue.start - _RETRY_PAD))
         end = max(cue.end, min(high, cue.end + _RETRY_PAD))
-        regions.append(RetryRegion(start, min(end, start + _RETRY_WINDOW_MAX), kind, (cue.segment,)))
+        if end - start > _RETRY_WINDOW_MAX:
+            # パディング込みで上限を超える場合は元の cue 範囲へ戻す。cue 自体が上限超なら末尾欠損を防ぐため対象外。
+            if cue.end - cue.start > _RETRY_WINDOW_MAX:
+                continue
+            start, end = max(low, cue.start), min(high, cue.end)
+        regions.append(RetryRegion(start, end, kind, (cue.segment,)))
     for clip_start, clip_end in clips or ():
         cursor = clip_start
         spans = sorted((c.start, c.end) for c in raw if c.end > clip_start and c.start < clip_end)
@@ -258,7 +263,8 @@ def _merge_regions(regions: list[RetryRegion]) -> list[RetryRegion]:
                 min(last.kind, region.kind, key=_RETRY_PRIORITY.index), last.segments + region.segments,
             )
         elif last and region.start < last.end:
-            if region.end > last.end + _SEGMENT_EDGE:
+            # 既存 segment を置き換える窓を切り詰めると置換対象音声が欠損するため、no_text 空きだけを切り詰める。
+            if not region.segments and region.end > last.end + _SEGMENT_EDGE:
                 merged.append(replace(region, start=last.end))
         else:
             merged.append(region)
@@ -275,8 +281,9 @@ def accept_retry(region: RetryRegion, replaced: list[SpeechCue], candidates: lis
         return []
     for cue in candidates:
         if (
-            cue.compression_ratio > _MAX_COMPRESSION_RATIO or cue.no_speech_prob >= _HIGH_NO_SPEECH
-            or cue.avg_logprob is None or cue.avg_logprob < _MIN_AVG_LOGPROB
+            not math.isfinite(cue.compression_ratio) or cue.compression_ratio > _MAX_COMPRESSION_RATIO
+            or not math.isfinite(cue.no_speech_prob) or cue.no_speech_prob >= _HIGH_NO_SPEECH
+            or cue.avg_logprob is None or not math.isfinite(cue.avg_logprob) or cue.avg_logprob < _MIN_AVG_LOGPROB
             or not _has_lexical(cue.text) or looks_repetitive(cue.text, cue.no_speech_prob)
             or _normalize(cue.text) in _HALLUCINATIONS | _CONDITIONAL_STOCK_PHRASES
         ):

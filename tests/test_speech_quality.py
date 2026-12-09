@@ -879,3 +879,11 @@ def test_keep_stable_rejects_non_finite_metrics():
     assert counts["high_compression"] == 1
     assert counts["stock_phrase_no_speech"] == 1
 
+
+def test_retry_regions_skips_overlong_cue_instead_of_truncating_it():
+    from live_recorder_windows.speech_quality import retry_regions
+
+    long_cue = SpeechCue(0.0, 35.0, "テスト発話", avg_logprob=-0.8, no_speech_prob=0.1, segment=0)
+    assert retry_regions([long_cue], [long_cue], [(0.0, 35.0)]) == []
+
+

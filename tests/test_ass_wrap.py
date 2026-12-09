@@ -346,7 +346,7 @@ def test_balanced_wrap_counts_visible_characters_not_code_points():
 def test_speech_group_pieces_never_exceed_end_cs_or_duration():
     from live_recorder_windows.subtitles import _speech_group_pieces
 
-    # 再現1：後続cueの own_start_ms がグループ末尾 end_cs に達していても、piece_end が end_cs を超えない。
+    # 再現1：後続cueの own_start_ms がグループ末尾 end_cs に達していても、piece_end が end_cs を超えず 1cs 点滅片を作らない。
     group = [
         {"own_start_ms": 0, "text": "あ"},
         {"own_start_ms": 1000, "text": "い"},
@@ -354,7 +354,7 @@ def test_speech_group_pieces_never_exceed_end_cs_or_duration():
     ]
     pieces = _speech_group_pieces(group, max_lines=2, speech_em=20.0, start_cs=0, end_cs=250)
     assert [(s, e, "".join(text for text, _ in lines)) for s, e, lines in pieces] == [
-        (0, 100, "あ"), (100, 249, "あい"), (249, 250, "いう"),
+        (0, 100, "あ"), (100, 200, "あい"), (200, 250, "いう"),
     ]
 
     # 再現2：1センチ秒しかない極小グループに上限超えの複数cueが入っても、end_cs/媒体長を超えず本文を落とさない。
