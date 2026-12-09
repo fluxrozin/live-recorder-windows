@@ -416,7 +416,6 @@ def render_extended_ass(
 
     header_lines = [
         "[Script Info]",
-        *_header_comments(meta, speech_events),
         "ScriptType: v4.00+",
         f"PlayResX: {width}",
         f"PlayResY: {height}",
@@ -424,6 +423,7 @@ def render_extended_ass(
         "ScaledBorderAndShadow: yes",
         # 色を動画の色空間で変換しない（プレイヤーごとの色ずれを避ける）
         "YCbCr Matrix: None",
+        *_header_comments(meta, speech_events),
         "",
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "

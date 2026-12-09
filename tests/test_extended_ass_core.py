@@ -66,7 +66,8 @@ def _write_test_wav(path: Path, seconds: float = 2.0, freq: float = 440.0, ampli
         w.writeframes(samples.tobytes())
 
 
-def test_render_extended_ass_contract_and_header():
+@pytest.mark.parametrize("metadata_kib", [0, 4, 16, 64])
+def test_render_extended_ass_contract_and_header(metadata_kib: int):
     meta = ExtendedAssMeta(
         session_id="s" * 32,
         segment_id="g" * 32,
@@ -88,7 +89,7 @@ def test_render_extended_ass_contract_and_header():
         collection_gaps=[{
             "job_kind": "recording", "gap_kind": "tail_candidate",
             "started_at": "2026-12-04T00:00:05+00:00", "ended_at": None, "reason": "manual_stop",
-        }],
+        }] * max(1, metadata_kib * 10),
         result_kind="partial",
         partial_reasons=["テスト部分理由"],
         sample_quality_issues=[{"cue_id": 2, "reason": "別話者混入疑い"}],
@@ -125,9 +126,21 @@ def test_render_extended_ass_contract_and_header():
         meta=meta, speech_events=speech_events, note_events=note_events,
         comment_events=comment_events, width=1920, height=1080, ass_settings=ass_settings,
     )
-    assert raw.startswith(b"\xef\xbb\xbf")
+    script_info, rest = raw.split(b"\n\n", 1)
+    lines = script_info.splitlines()
+    metadata = [line for line in lines if line.startswith(b";")]
+    assert sum(len(line) + 1 for line in metadata) > metadata_kib * 1024
+    assert b"\n".join(metadata).count(b"reason=manual_stop") == len(meta.collection_gaps)
+    assert raw[:256].startswith(b"\xef\xbb\xbf[Script Info]\nScriptType: v4.00+\n")
+    assert lines[2:7] == [
+        b"PlayResX: 1920", b"PlayResY: 1080", b"WrapStyle: 0",
+        b"ScaledBorderAndShadow: yes", b"YCbCr Matrix: None",
+    ]
     text = raw.decode("utf-8-sig")
+    # 旧順序のファイルでもビューワーのメタデータ・イベントは同じ。
+    legacy_text = b"\n".join([lines[0], *metadata, *lines[1:7], b"", rest]).decode("utf-8-sig")
     parsed = parse_extended_ass(text)
+    assert parsed == parse_extended_ass(legacy_text)
     parsed_header = parsed["header"].copy()
     assert parsed_header.pop("attribution_summary").startswith("T01(n=2,dur=")
     assert parsed_header == {
@@ -139,7 +152,7 @@ def test_render_extended_ass_contract_and_header():
         "result_kind": "partial",
         "partial_reasons": "テスト部分理由",
     }
-    header = text.split("\n\n", 1)[0].splitlines()
+    header = script_info.decode("utf-8-sig").splitlines()
     assert "; 録画と時刻の基準" in header
     assert any(line.startswith("; 確定媒体長は 0:00:10.000") for line in header)
     assert "; コメントの同期と収録" in header
