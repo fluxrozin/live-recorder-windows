@@ -437,10 +437,7 @@ table[data-reordering="true"] tbody tr:not(.reorder-selected):hover { background
 /* 時系列は1行（32px級）：試聴・サンプル追加は種別の横に並べ、補足はツールチップへ。 */
 .table-cues td { vertical-align: middle; }
 .table-cues .sample-row-action { display: inline-flex; margin: 0 0 0 6px; vertical-align: middle; }
-.table-cues .clip-cell { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .note-mark { margin-left: 2px; color: var(--lr-text-muted); }
-.table-cues th:nth-child(4), .table-cues td:nth-child(4) { width: 150px; }
-.table-cues td:nth-child(4) { overflow-wrap: anywhere; }
 .chip > span[aria-hidden="true"] { margin-right: -3px; }
 .kind { display: inline-flex; align-items: center; min-height: 24px; padding: 2px 8px; border-radius: var(--lr-r-sm); font-size: var(--lr-fs-caption); font-weight: 600; white-space: nowrap; }
 .kind-comment { color: var(--lr-cmt); background: color-mix(in srgb, var(--lr-cmt) 9%, #fff); }
