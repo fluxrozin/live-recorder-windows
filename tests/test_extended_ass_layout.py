@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
 import sqlalchemy as sa
@@ -10,7 +11,7 @@ from fastapi.testclient import TestClient
 from live_recorder_windows.capture import _output_occupied
 from live_recorder_windows.database import segments
 from live_recorder_windows.files import file_identity
-from live_recorder_windows.media_ops import ass_target
+from live_recorder_windows.media_ops import ass_target, legacy_ass_files, reconcile_subtitle_replacements
 from test_extended_ass_stage3 import _install_fake_ready_models, _make_service, _seed_recording
 
 SEG = "b" * 32
@@ -160,7 +161,6 @@ def test_legacy_extended_name_migrates_to_single_ass(tmp_path):
 
 def test_0010_upgrade_to_0011_unifies_standard_and_extended_ass(tmp_path):
     """既存0010 DBを0011へ移行したとき、拡張ASS公開済み・標準ASSのみ・拡張試行中が正しく統合される。"""
-    import sqlite3
 
     from alembic import command
     from alembic.config import Config
@@ -233,6 +233,82 @@ def test_0010_upgrade_to_0011_unifies_standard_and_extended_ass(tmp_path):
             assert rows["seg3"].ass_attempt_kind == "extended" and rows["seg3"].ass_state == "failed"
             assert rows["seg3"].ass_error == "モデル未取得"
             keys = set(conn.exec_driver_sql("SELECT key FROM app_state").scalars().all())
-            assert "ass_layout:seg1" not in keys and "subtitle_replace:seg1:ass" in keys
+            # 入れ替えの記録は整え直すまで残し、旧標準ASSの所有情報を引き継ぐ
+            assert "ass_layout:seg1" in keys and "subtitle_replace:seg1:ass" in keys
+            legacy = {seg_id: (path.as_posix(), identity) for seg_id, path, identity in legacy_ass_files(upgraded)}
+            assert legacy == {"seg1": ("C:/rec/v1_normal.ass", (10, 11))}
     finally:
         upgraded.dispose()
+
+
+def _legacy_database(db_path: Path) -> sa.Engine:
+    from alembic import command
+    from alembic.config import Config
+
+    engine = sa.create_engine(sa.URL.create("sqlite", database=str(db_path)))
+    cfg = Config()
+    cfg.set_main_option("script_location", str(Path(__file__).parents[1] / "src/live_recorder_windows/migrations"))
+    with engine.begin() as conn:
+        cfg.attributes["connection"] = conn
+        command.upgrade(cfg, "0010")
+    return engine
+
+
+def test_unify_migration_leftovers_are_settled_only_when_ownership_matches(tmp_path):
+    """移行0011で管理から外れる旧標準ASSと途中の入れ替えを、起動後の照合が所有・世代を確かめて整える。"""
+    from live_recorder_windows.database import open_database
+
+    def make(name: str, body: str) -> tuple[Path, str, str]:
+        path = tmp_path / name
+        path.write_text(body, encoding="utf-8")
+        volume, file_id = file_identity(path)
+        return path, str(volume), str(file_id)
+
+    db_path = tmp_path / "legacy.sqlite3"
+    _legacy_database(db_path).dispose()
+    videos = {key: make(f"{key}.mp4", "video")[0] for key in ("a", "b", "c")}
+    # a: 拡張ASS公開済みで、旧標準ASSが `_normal.ass` に残る
+    a_normal = make("a_normal.ass", "standard")
+    a_main = make("a.ass", "extended")
+    # b: 標準ASSを `_normal.ass` へ移した直後に中断（DBはまだ動画同名を指す）
+    b_normal = make("b_normal.ass", "standard-b")
+    # c: 記録と違う世代のファイルは消さない
+    c_main = make("c.ass", "extended-c")
+    c_other = make("c_normal.ass", "someone else")
+    with sqlite3.connect(db_path) as db:
+        db.execute("INSERT INTO broadcasts(id, platform, external_id, account, title) VALUES (1, 'tiktok', 'e1', 'acc', 't')")
+        db.execute("INSERT INTO sessions(id, broadcast_id, started_at, recording_state, comment_state) VALUES ('s1', 1, '2026-12-09T00:00:00+00:00', 'valid', 'complete')")
+        insert = (
+            "INSERT INTO segments(id, session_id, state, segment_no, temporary_path, path, ass_state, ass_path,"
+            " ass_volume_id, ass_file_id, extended_ass_path, extended_ass_volume_id, extended_ass_file_id,"
+            " extended_ass_published_kind, extended_ass_state) VALUES (?, 's1', 'valid', ?, ?, ?, 'completed', ?, ?, ?, ?, ?, ?, ?, ?)"
+        )
+        db.execute(insert, (
+            "a", 1, "a.part", str(videos["a"]), str(a_normal[0]), a_normal[1], a_normal[2],
+            str(a_main[0]), a_main[1], a_main[2], "completed", "completed",
+        ))
+        db.execute(insert, (
+            "b", 2, "b.part", str(videos["b"]), str(tmp_path / "b.ass"), b_normal[1], b_normal[2],
+            None, None, None, None, "none",
+        ))
+        db.execute(insert, (
+            "c", 3, "c.part", str(videos["c"]), str(c_other[0]), "1", "1",
+            str(c_main[0]), c_main[1], c_main[2], "completed", "completed",
+        ))
+        db.execute("INSERT INTO app_state(key, value) VALUES ('ass_layout:b', '1')")
+
+    engine = open_database(db_path, 1000)
+    try:
+        # 移行はファイルを動かさない
+        assert a_normal[0].is_file() and b_normal[0].is_file()
+        assert {seg_id for seg_id, _, _ in legacy_ass_files(engine)} == {"a", "b", "c"}
+        assert reconcile_subtitle_replacements(engine) is True
+        assert not a_normal[0].exists() and a_main[0].read_text(encoding="utf-8") == "extended"
+        assert not b_normal[0].exists() and (tmp_path / "b.ass").read_text(encoding="utf-8") == "standard-b"
+        assert c_other[0].read_text(encoding="utf-8") == "someone else"
+        assert legacy_ass_files(engine) == []
+        with engine.connect() as conn:
+            assert conn.exec_driver_sql("SELECT COUNT(*) FROM app_state").scalar_one() == 0
+            assert conn.scalar(sa.select(segments.c.ass_path).where(segments.c.id == "b")) == str(tmp_path / "b.ass")
+    finally:
+        engine.dispose()

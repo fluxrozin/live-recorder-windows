@@ -50,7 +50,7 @@ from .files import (
     write_new,
 )
 from .media import MediaTools
-from .media_ops import reconcile_subtitle_replacements
+from .media_ops import legacy_ass_files, reconcile_subtitle_replacements, subtitle_hold_message
 from .retry_budget import budget_owner_key
 from .runtime import MAINT_REQUEST, RESTORE_MARKER, Target, exclusive, json_bytes, read_json, status
 
@@ -169,6 +169,7 @@ def list_deleted_voice(control_dir: Path, kind: str) -> set[str]:
 
 def purge_deleted_voice(connection, control_dir: Path) -> int:
     """復元したDBから、削除済みの配信者プロファイルと声のサンプルを除く。"""
+    connection.exec_driver_sql("PRAGMA secure_delete=ON")
     purged = 0
     samples = list_deleted_voice(control_dir, "sample")
     if samples:
@@ -180,6 +181,10 @@ def purge_deleted_voice(connection, control_dir: Path) -> int:
         connection.execute(
             streamers.update().where(streamers.c.speaker_profile_id.in_(profiles)).values(speaker_profile_id=None)
         )
+        # 削除の記録より後に登録されたサンプルも、配信者の記録で除く
+        purged += connection.execute(
+            speaker_profile_samples.delete().where(speaker_profile_samples.c.profile_id.in_(profiles))
+        ).rowcount
         purged += connection.execute(speaker_profiles.delete().where(speaker_profiles.c.id.in_(profiles))).rowcount
     return purged
 
@@ -534,7 +539,9 @@ def delete_archive(
         raise RuntimeError("稼働中の録画セッションは削除できません")
     with session_work_lock(session_id):
         if not reconcile_subtitle_replacements(engine, session_id):
-            raise RuntimeError("字幕置換の状態を照合できないため削除を保留しています")
+            raise RuntimeError(subtitle_hold_message(
+                engine, session_id, "字幕置換の状態を照合できないため削除を保留しています",
+            ))
         with engine.connect() as conn:
             sess = conn.execute(sa.select(sessions).where(sessions.c.id == session_id)).first()
             if sess is None:
@@ -707,6 +714,13 @@ class StorageReconciler:
                     raw_p = getattr(seg, pcol, None)
                     if raw_p:
                         items.append((seg.id, kind, raw_p, getattr(seg, vcol, None), getattr(seg, fcol, None), getattr(seg, scol, None) if scol else None))
+
+            # 旧2ファイル構成の片付け待ちASSも管理下のファイルとして照合する
+            valid_ids = {seg.id for seg in rows}
+            items += [
+                (seg_id, "ass", str(path), identity[0], identity[1], None)
+                for seg_id, path, identity in legacy_ass_files(self.engine) if seg_id in valid_ids
+            ]
 
             target_count = len(items)
             for idx, (seg_id, kind, raw_p, vol, fid, expected_size) in enumerate(items):

@@ -822,17 +822,20 @@
     }
     return warnings;
   }
-  // 重なりが多く登録できない発話（cue番号→重なり率%）。状況欄の世代が一致するときだけ使う。
-  function voiceBlocked(meta) {
+  // 声の混線の印（cue番号→重なり率%）。状況欄の世代が一致するときだけ使う。
+  // voiceBlocked は登録時の実測で登録できない発話、voiceSuspect は区間全体の音声で測った注意だけの発話。
+  function voiceMarks(meta, name) {
     const box = $("[data-voice-segment]", samplePanel);
     if (!box || !meta.generation || box.dataset.voiceGen !== meta.generation) return new Map();
-    return new Map((box.dataset.voiceBlocked || "").split(",").filter(Boolean).map((pair) => pair.split(":").map(Number)));
+    return new Map((box.dataset[name] || "").split(",").filter(Boolean).map((pair) => pair.split(":").map(Number)));
   }
+  const voiceBlocked = (meta) => voiceMarks(meta, "voiceBlocked");
+  const voiceSuspect = (meta) => voiceMarks(meta, "voiceSuspect");
   function voiceRegistered() {
     const box = $("[data-voice-segment]", samplePanel);
     return new Set((box?.dataset.voiceRegistered || "").split(",").map(Number));
   }
-  // 登録の対象＝登録に使う候補のうち、このタブで試聴し、まだ登録しておらず、重なりが多くない発話。
+  // 登録の対象＝登録に使う候補のうち、このタブで試聴し、まだ登録しておらず、登録時の実測で外れていない発話。
   function voiceRegisterTargets(meta, items) {
     const box = $("[data-voice-segment]", samplePanel);
     if (!box || !meta.generation || box.dataset.voiceGen !== meta.generation) return [];
@@ -895,7 +898,8 @@
     if (item.overlaps) head.append(sampleChip("warn", "他発話と重複"));
     if (item.short) head.append(sampleChip("idle", "極短"));
     if (use === "voice") {
-      if (marks.blocked.has(item.cue_id)) head.append(sampleChip("warn", `声の混線（${marks.blocked.get(item.cue_id)}%）`));
+      if (marks.blocked.has(item.cue_id)) head.append(sampleChip("warn", `登録時の実測：声の混線（${marks.blocked.get(item.cue_id)}%）`));
+      if (marks.suspect.has(item.cue_id)) head.append(sampleChip("warn", `声の混線の疑い（${marks.suspect.get(item.cue_id)}%）`));
       if (marks.registered.has(item.cue_id)) head.append(flagMark("登録済み"));
       // 試聴の有無は登録の条件なので、プロファイル登録タブのカードにだけ示す。
       head.append(flagMark(marks.heard.has(item.cue_id) ? "試聴済み" : "未試聴"));
@@ -978,7 +982,7 @@
       const activeItems = workTab === "ass" ? assItems : voiceItems;
       const totalMs = assItems.reduce((sum, item) => sum + (Number(item.duration_ms) || 0), 0);
       const marks = {
-        blocked: voiceBlocked(meta), registered: voiceRegistered(),
+        blocked: voiceBlocked(meta), suspect: voiceSuspect(meta), registered: voiceRegistered(),
         heard: heardCues(meta.segmentId, meta.generation),
         issues: new Map($$("[data-sample-issue]", samplePanel).map((node) => [Number(node.dataset.sampleIssue), node.dataset.issueLabel])),
       };
@@ -999,7 +1003,7 @@
       const listSig = [
         meta.generation,
         items.map((item) => `${item.cue_id}:${item.ass ? 1 : 0}${item.voice ? 1 : 0}`).join(","),
-        [...marks.blocked].join(","), [...marks.registered].join(","), [...marks.heard].join(","),
+        [...marks.blocked].join(","), [...marks.suspect].join(","), [...marks.registered].join(","), [...marks.heard].join(","),
         [...marks.issues].join(","),
       ].join("|");
       if (listSig !== lastSampleListSig) {

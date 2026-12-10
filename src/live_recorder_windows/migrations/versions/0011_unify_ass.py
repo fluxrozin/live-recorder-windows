@@ -1,5 +1,7 @@
 """Unify standard ASS and extended ASS columns into a single ASS artifact per segment."""
 
+import json
+
 import sqlalchemy as sa
 from alembic import op
 
@@ -45,6 +47,20 @@ def upgrade():
             op.add_column("segments", column)
 
     if "extended_ass_path" in existing:
+        # 列を上書き・削除する前に、旧標準ASS（`_normal.ass` 等）の所有情報を残す。ファイルはここでは動かさず、
+        # 起動後の字幕照合が所有・世代を確かめて片付ける（media_ops.settle_legacy_ass）。
+        leftovers = bind.execute(sa.text("""
+            SELECT id, ass_path, ass_volume_id, ass_file_id FROM segments
+            WHERE ass_path IS NOT NULL AND ass_volume_id IS NOT NULL AND ass_file_id IS NOT NULL
+              AND ((extended_ass_path IS NOT NULL AND extended_ass_path != ass_path)
+                   OR EXISTS (SELECT 1 FROM app_state WHERE key = 'ass_layout:' || segments.id))
+        """)).all()
+        for segment_id, path, volume_id, file_id in leftovers:
+            bind.execute(
+                sa.text("INSERT OR REPLACE INTO app_state(key, value) VALUES (:k, :v)"),
+                {"k": f"ass_legacy:{segment_id}", "v": json.dumps([path, volume_id, file_id])},
+            )
+
         # 公開済み拡張ASSがある区間は、拡張ASSを単一ASS成果物へ昇格する
         bind.execute(sa.text("""
             UPDATE segments SET
@@ -110,8 +126,7 @@ def upgrade():
             if col_name in existing:
                 op.drop_column("segments", col_name)
 
-    # 旧2ファイル構成のレイアウト入替え記録を削除し、extended_ass の置換記録は ass へ寄せる
-    bind.execute(sa.text("DELETE FROM app_state WHERE key LIKE :pat"), {"pat": "ass_layout:%"})
+    # 名前の入れ替え記録（ass_layout:）は、起動後に整え直すまで残す。extended_ass の置換記録は ass へ寄せる
     rows = bind.execute(
         sa.text("SELECT key, value FROM app_state WHERE key LIKE :pat"),
         {"pat": "subtitle_replace:%:extended_ass"},

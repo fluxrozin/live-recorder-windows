@@ -78,10 +78,12 @@ from .logs import stored_reason
 from .maintenance import archive_delete_phase
 from .media import Job, MediaInterrupted, MediaTools, child_environment, format_write_delta, media_write_delta_ms
 from .media_ops import (
+    LEGACY_HOLD_NOTE,
     ass_target,
     publish_initial_subtitle,
     reconcile_subtitle_replacements,
     reserve_subtitle_replacement,
+    subtitle_hold_message,
 )
 from .models import ALIGN_MODEL, ALLOWED_MODELS, EXTENDED_ASS_REQUIRED_MODELS
 from .speech_quality import (
@@ -155,7 +157,7 @@ def _matches_timeline_tag(item: dict, tag: str) -> bool:
         if tag == "other_speaker":
             return bool(item.get("other_speaker"))
         if tag == "voice_blocked":
-            return bool(item.get("voice_blocked_pct"))
+            return bool(item.get("voice_blocked_pct") or item.get("voice_suspect_pct"))
         if tag == "too_long":
             return bool(item.get("too_long_for_sample"))
         if tag == "short":
@@ -372,6 +374,8 @@ def read_transcript(seg) -> list[dict] | None:
 # 発話ごとの付帯情報。words は [[開始ms, 終了ms, 語], ...]。以前の行には無い。
 _CUE_DETAIL_KEYS = (
     "timing_source", "timing_aligner", "quality_flags", "no_speech_prob", "compression_ratio", "words", "overlap_ratio",
+    # 登録時に切り出し音声で測り直した重なり率。区間全体のWAVで測る overlap_ratio（注意表示だけ）と分ける
+    "register_overlap_ratio",
 )
 
 
@@ -392,7 +396,18 @@ def read_transcript_overlaps(seg) -> tuple[dict[int, float], bool]:
     return ratios, all_measured
 
 
-def save_transcript_overlaps(engine, segment_id: str, generation: str, ratios: dict[int, float]) -> bool:
+def read_register_overlaps(seg) -> dict[int, float]:
+    """保存済みの「登録時の実測」の重なり率。"""
+    return {
+        cue["index"]: float(cue["register_overlap_ratio"])
+        for cue in read_transcript(seg) or []
+        if isinstance(cue.get("index"), int) and isinstance(cue.get("register_overlap_ratio"), (int, float))
+    }
+
+
+def save_transcript_overlaps(
+    engine, segment_id: str, generation: str, ratios: dict[int, float], key: str = "overlap_ratio",
+) -> bool:
     """発話ごとの重なり率を、同一世代の transcript_json へ永続化する（世代番号は変えない）。"""
     if not ratios or not generation:
         return False
@@ -408,8 +423,8 @@ def save_transcript_overlaps(engine, segment_id: str, generation: str, ratios: d
             idx = cue.get("index")
             if isinstance(idx, int) and idx in ratios:
                 value = round(float(ratios[idx]), 4)
-                if cue.get("overlap_ratio") != value:
-                    cue["overlap_ratio"] = value
+                if cue.get(key) != value:
+                    cue[key] = value
                     changed = True
         if not changed:
             return True
@@ -1364,7 +1379,9 @@ class SubtitlePipeline:
             if expected_use_timeline_shifts is not None and expected_use_timeline_shifts != saved_use_shifts:
                 raise RuntimeError("別の操作で同期補正が変更されました。現在値を確認してください")
             if not reconcile_subtitle_replacements(self.engine, session_id):
-                raise RuntimeError("字幕の置換状態を照合できません。使用中のファイルを閉じて再試行してください")
+                raise RuntimeError(subtitle_hold_message(
+                    self.engine, session_id, "字幕の置換状態を照合できません。使用中のファイルを閉じて再試行してください",
+                ))
             now_iso = datetime.now(UTC).isoformat()
             if segment_clock_from_row(seg) is None or not seg.path:
                 if not export:
@@ -1496,7 +1513,9 @@ class SubtitlePipeline:
             if transcript is None:
                 raise RuntimeError("音声SRTを出力するには文字起こしが必要です")
             if not reconcile_subtitle_replacements(self.engine, seg.session_id):
-                raise RuntimeError("字幕の置換状態を照合できません")
+                raise RuntimeError(subtitle_hold_message(
+                    self.engine, seg.session_id, "字幕の置換状態を照合できません",
+                ))
             values = {"speech_export_state": "none"}
             error = None
             if transcript:
@@ -1612,6 +1631,23 @@ class SubtitlePipeline:
         if res.get("speech_state") not in ("interrupted", "cancelled"):
             self.run_ass_for_segment(seg_id)
 
+    def _note_legacy_hold(self, session_id: str, seg_id: str, kind: str) -> None:
+        """旧ASSの片付け待ちで生成を始められないとき、理由を区間に残す（状態は変えない）。"""
+        message = subtitle_hold_message(self.engine, session_id, "")
+        if not message:
+            return
+        query = segments.update().where(segments.c.id == seg_id)
+        # ほかの失敗・取消の理由は上書きしない
+        if kind == "speech":
+            query = query.where(sa.or_(segments.c.speech_state.is_(None), segments.c.speech_state == "pending"))
+        else:
+            query = query.where(
+                sa.or_(segments.c.ass_error.is_(None), segments.c.ass_error.startswith(LEGACY_HOLD_NOTE)),
+                sa.or_(segments.c.ass_state.is_(None), segments.c.ass_state.not_in(("failed", "blocked"))),
+            )
+        with self.engine.begin() as connection:
+            connection.execute(query.values(**{kind + "_error": message}))
+
     def run_speech_for_segment(self, seg_id: str) -> dict:
         try:
             return self._speech_attempt(seg_id)
@@ -1631,6 +1667,7 @@ class SubtitlePipeline:
             if self._archive_deletion_recorded(seg.session_id):
                 return {"segment_id": seg_id, "speech_state": "interrupted"}
             if not reconcile_subtitle_replacements(self.engine, seg.session_id):
+                self._note_legacy_hold(seg.session_id, seg_id, "speech")
                 return {"segment_id": seg_id, "speech_state": "held"}
             with self.engine.connect() as connection:
                 seg = connection.execute(sa.select(segments).where(segments.c.id == seg_id)).first()
@@ -1930,7 +1967,7 @@ class SubtitlePipeline:
         targets = [
             {"index": idx, "start_ms": int(cue["start_ms"]), "end_ms": int(cue["end_ms"])}
             for idx, cue in enumerate(cues)
-            if int(cue["end_ms"]) > int(cue["start_ms"])
+            if "start_ms" in cue and "end_ms" in cue and int(cue["end_ms"]) > int(cue["start_ms"])
         ]
         if not targets:
             return cues
@@ -2101,6 +2138,7 @@ class SubtitlePipeline:
             if seg.ass_attempt_kind == "extended" and seg.ass_state in ("pending", "running"):
                 return {"segment_id": seg_id, "ass_state": seg.ass_state}
             if not reconcile_subtitle_replacements(self.engine, seg.session_id):
+                self._note_legacy_hold(seg.session_id, seg_id, "ass")
                 return {"segment_id": seg_id, "ass_state": "held"}
             now_iso = datetime.now(UTC).isoformat()
             with self.engine.connect() as connection:
@@ -2587,7 +2625,9 @@ class SubtitlePipeline:
                     raise RuntimeError("拡張ASSを待機中または生成中のため削除できません")
                 raise RuntimeError("ASSの処理が完了するまでお待ちください")
             if not reconcile_subtitle_replacements(self.engine, seg.session_id):
-                raise RuntimeError("字幕の置換状態を照合できないため削除できません")
+                raise RuntimeError(subtitle_hold_message(
+                    self.engine, seg.session_id, "字幕の置換状態を照合できないため削除できません",
+                ))
             with self.engine.connect() as connection:
                 seg = connection.execute(sa.select(segments).where(segments.c.id == seg_id)).one()
             if seg.ass_kind != "extended" or not seg.ass_path:
@@ -3029,7 +3069,9 @@ class SubtitlePipeline:
                 if len(str(publish_target)) > EXTENDED_ASS_MAX_PATH_LEN:
                     raise ValueError("拡張ASSの保存先パスがWindowsの上限を超えるため公開を中止しました")
                 if not reconcile_subtitle_replacements(self.engine, fresh.session_id):
-                    raise ValueError("字幕の置換状態を照合できません")
+                    raise ValueError(subtitle_hold_message(
+                        self.engine, fresh.session_id, "字幕の置換状態を照合できません",
+                    ))
             except (OSError, TypeError, ValueError) as exc:
                 reason = str(exc)[:200]
                 self._mark_extended_ass(seg_id, expected_state="running", new_state="failed", error=reason, duration_ms=elapsed_ms)
@@ -3434,7 +3476,7 @@ class SubtitlePipeline:
         self, segment_id: str, *, query: str = "", kind: str = "all", tag: str = "all", page: int = 1, size: int = 50,
         preview_offset: int | None = None, preview_use_shifts: bool | None = None, at_ms: int | None = None,
         include_rows: bool = True, include_comment_count: bool = False,
-        voice_blocked: Callable[[str | None], dict[int, int]] | None = None,
+        voice_marks: Callable[[str | None], tuple[dict[int, int], dict[int, int]]] | None = None,
     ) -> dict | None:
         """コメント原文と管理済み音声SRTを、ファイルを書かずに1本の時刻順へ読む。
 
@@ -3535,7 +3577,9 @@ class SubtitlePipeline:
         overlapping_cues = _overlapping_cue_indices(speech_cues)
         speech_gen = speech_generation(seg) if speech_cues else None
         other_speakers = _other_speaker_cues(seg, speech_gen)
-        blocked_map = voice_blocked(speech_gen) if (include_rows and voice_blocked and speech_gen) else {}
+        blocked_map, suspect_map = (
+            voice_marks(speech_gen) if (include_rows and voice_marks and speech_gen) else ({}, {})
+        )
         # 位置移動用のタイムバー。絞り込みとページに依らず区間全体を示す
         timebar = {
             "duration_ms": int(seg["duration_ms"]),
@@ -3555,8 +3599,10 @@ class SubtitlePipeline:
             overlaps = cue_idx in overlapping_cues
             other_speaker = other_speakers.get(cue_idx)
             blocked_pct = blocked_map.get(cue_idx)
-            measured_overlap = cue.get("overlap_ratio")
-            high_overlap = blocked_pct is not None or (
+            suspect_pct = suspect_map.get(cue_idx)
+            # 登録時の実測があればそれを使う（区間全体の値は目安）
+            measured_overlap = cue.get("register_overlap_ratio", cue.get("overlap_ratio"))
+            high_overlap = blocked_pct is not None or suspect_pct is not None or (
                 isinstance(measured_overlap, (int, float)) and float(measured_overlap) >= SAMPLE_OVERLAP_LIMIT
             )
             sample_recommended = (
@@ -3591,6 +3637,7 @@ class SubtitlePipeline:
                 "sample_recommended": sample_recommended,
                 "other_speaker": other_speaker,
                 "voice_blocked_pct": blocked_pct,
+                "voice_suspect_pct": suspect_pct,
                 "review": review_marks(cue),
                 "avg_logprob": cue.get("avg_logprob"),
                 "no_speech_prob": cue.get("no_speech_prob"),

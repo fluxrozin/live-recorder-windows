@@ -1891,10 +1891,10 @@ class Web:
             preview = preview_use_shifts = None
         voice_loaded: dict | None = None
 
-        def load_blocked(generation: str | None) -> dict[int, int]:
+        def load_voice_marks(generation: str | None) -> tuple[dict[int, int], dict[int, int]]:
             nonlocal voice_loaded
             voice_loaded = self._voice_model(segment_id, generation)
-            return voice_loaded["blocked"]
+            return voice_loaded["blocked"], voice_loaded["suspect"]
 
         timeline = self.service.subtitles.read_timeline(
             segment_id, query="" if extended else q, kind="all" if extended else kind,
@@ -1904,7 +1904,7 @@ class Web:
             at_ms=None if extended else at_ms,
             include_rows=(include_rows and not extended),
             include_comment_count=include_comment_count,
-            voice_blocked=None if extended else load_blocked,
+            voice_marks=None if extended else load_voice_marks,
         )
         if timeline is None:
             return None
@@ -1965,13 +1965,19 @@ class Web:
         voices = self.service.voices
         voice = voices.segment_state(segment_id)
         job = voices.candidate_state(segment_id, generation)
-        # 登録の品質検査で「混線」になる発話（重なり率）。未所属の録画と登録済みの発話には出さない
+        # 声の混線（重なり率）。blocked は登録時の実測で登録できない発話、suspect は区間全体のWAVで測った
+        # 注意表示だけの発話（登録の対象から外さない）。未所属の録画と登録済みの発話には出さない
         check = voices.overlap_state(segment_id, generation) if voice["profile_id"] else None
+        measured = (check or {}).get("register", {})
         blocked = {
-            cue_id: round(ratio * 100) for cue_id, ratio in sorted((check or {}).get("ratios", {}).items())
+            cue_id: round(ratio * 100) for cue_id, ratio in sorted(measured.items())
             if ratio >= OVERLAP_LIMIT and cue_id not in voice["registered_cues"]
         }
-        voice.update(job=job, candidates=[], overlap=check, blocked=blocked)
+        suspect = {
+            cue_id: round(ratio * 100) for cue_id, ratio in sorted((check or {}).get("ratios", {}).items())
+            if ratio >= OVERLAP_LIMIT and cue_id not in measured and cue_id not in voice["registered_cues"]
+        }
+        voice.update(job=job, candidates=[], overlap=check, blocked=blocked, suspect=suspect)
         if job and job["state"] == "done":
             with self.service.engine.connect() as connection:
                 seg = connection.execute(sa.select(segments).where(segments.c.id == segment_id)).first()
@@ -1987,6 +1993,7 @@ class Web:
                     "text": str(cue["text"]).replace("\r", " ").replace("\n", " "),
                     "registered": cue_id in voice["registered_cues"],
                     "blocked_pct": blocked.get(cue_id),
+                    "suspect_pct": suspect.get(cue_id),
                 })
         return voice
 

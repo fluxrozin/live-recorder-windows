@@ -24,7 +24,8 @@
       <div class="voice-main">
         <span class="num" id="voice-cand-{{ c.cue_index }}">{{ c.start_ms|cue }}〜{{ c.end_ms|cue }} · cue#{{ c.cue_index }}{% if c.registered %} <span class="flag">登録済み</span>{% endif %}</span>
         <span class="sub break-anywhere">{{ c.text }}</span>
-        {% if c.blocked_pct %}<span class="flag" title="複数人の声などが重なっているため、プロファイル登録の対象外です">声の混線（{{ c.blocked_pct }}%）</span>{% endif %}
+        {% if c.blocked_pct %}<span class="flag" title="登録時の測り直しで声の混線が多かったため、プロファイル登録の対象外です">登録時の実測：声の混線（{{ c.blocked_pct }}%）</span>{% endif %}
+        {% if c.suspect_pct %}<span class="flag" title="区間全体の音声で測った目安です。登録できるかは登録時に測り直して決めます">声の混線の疑い（{{ c.suspect_pct }}%）</span>{% endif %}
         {% if other %}<span class="flag" title="公開済み拡張ASSで別話者と推定された発話です">別の話者（{{ other }}）</span>{% endif %}
       </div>
       <div class="sample-item-actions">

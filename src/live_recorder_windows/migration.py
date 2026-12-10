@@ -35,6 +35,7 @@ from .files import (
     session_work_lock,
     volume_mounted,
 )
+from .media_ops import reconcile_subtitle_replacements, subtitle_hold_message
 from .runtime import RESTORE_MARKER, json_bytes, read_json
 
 logger = logging.getLogger("live_recorder_windows")
@@ -287,9 +288,13 @@ def migrate_session(engine, control: Path, root: Path, session_id: str, *, activ
     with session_work_lock(session_id):
         if _journal_path(control).exists():  # 前回の控えを新しい計画で上書きしない
             raise RollbackIncomplete("前回の移行の後始末が残っています。再起動後に再試行してください")
+        # 字幕の置換と旧ASSの記録は今の保存先を指すので、移す前に片付ける
+        settled = reconcile_subtitle_replacements(engine, session_id)
         plan = _plan(engine, control, root, root.stat().st_dev, session_id, active)
         if plan is None:
             return None
+        if not settled:
+            raise Skip(subtitle_hold_message(engine, session_id, "字幕置換の状態を照合できません"))
         _write_journal(control, plan)
         try:
             _move(plan, control, progress)

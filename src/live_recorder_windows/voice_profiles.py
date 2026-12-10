@@ -36,6 +36,7 @@ from .streamers import MAX_DISPLAY_NAME, StreamerError, validate_display_name
 from .subtitles import (
     _cut_wav,
     _overlapping_cue_indices,
+    read_register_overlaps,
     read_transcript,
     read_transcript_overlaps,
     save_transcript_overlaps,
@@ -113,6 +114,8 @@ class VoiceProfiles:
         self.tools_fn = tools_fn or (lambda: MediaTools.resolve(self.settings["paths"]["ffmpeg_bin"]))
         self._job = threading.Lock()  # 推論は同時に1件
         self._state_lock = threading.Lock()
+        # 削除の記録・物理削除と、登録の書込を直列にする
+        self._store_lock = threading.Lock()
         self._candidates: dict[str, dict] = {}
         self._overlaps: dict[str, dict] = {}  # 区間ごとの重なり率（事前検査と登録時の実測。メモリだけ）
         self._active: dict | None = None
@@ -320,22 +323,24 @@ class VoiceProfiles:
 
     def delete(self, profile_id: str) -> None:
         """削除の最小記録を先に残してから物理削除する（DBを復元しても戻らない）。"""
-        with self.engine.connect() as connection:
-            self._require_profile(connection, profile_id)
-            sample_ids = list(connection.scalars(sa.select(speaker_profile_samples.c.id).where(
-                speaker_profile_samples.c.profile_id == profile_id,
-            )))
-        record_deleted_voice(self.control_dir, "sample", sample_ids)
-        record_deleted_voice(self.control_dir, "profile", [profile_id])
-        with self.engine.begin() as connection:
-            connection.exec_driver_sql("PRAGMA secure_delete=ON")
-            connection.execute(streamers.update().where(streamers.c.speaker_profile_id == profile_id).values(
-                speaker_profile_id=None,
-            ))
-            connection.execute(speaker_profile_samples.delete().where(
-                speaker_profile_samples.c.profile_id == profile_id,
-            ))
-            connection.execute(speaker_profiles.delete().where(speaker_profiles.c.id == profile_id))
+        with self._store_lock:
+            with self.engine.connect() as connection:
+                self._require_profile(connection, profile_id)
+                sample_ids = list(connection.scalars(sa.select(speaker_profile_samples.c.id).where(
+                    speaker_profile_samples.c.profile_id == profile_id,
+                )))
+            record_deleted_voice(self.control_dir, "sample", sample_ids)
+            record_deleted_voice(self.control_dir, "profile", [profile_id])
+            with self.engine.begin() as connection:
+                connection.exec_driver_sql("PRAGMA secure_delete=ON")
+                connection.execute(streamers.update().where(streamers.c.speaker_profile_id == profile_id).values(
+                    speaker_profile_id=None,
+                ))
+                connection.execute(speaker_profile_samples.delete().where(
+                    speaker_profile_samples.c.profile_id == profile_id,
+                ))
+                connection.execute(speaker_profiles.delete().where(speaker_profiles.c.id == profile_id))
+            self._truncate_wal()
         with self._state_lock:
             for key in [k for k, v in self._candidates.items() if v.get("profile_id") == profile_id]:
                 del self._candidates[key]
@@ -349,12 +354,19 @@ class VoiceProfiles:
             ))
         if found is None:
             raise VoiceError(404, "サンプルが見つかりません")
-        record_deleted_voice(self.control_dir, "sample", [sample_id])
-        with self.engine.begin() as connection:
-            connection.exec_driver_sql("PRAGMA secure_delete=ON")
-            connection.execute(speaker_profile_samples.delete().where(speaker_profile_samples.c.id == sample_id))
-            self._bump(connection, profile_id)
+        with self._store_lock:
+            record_deleted_voice(self.control_dir, "sample", [sample_id])
+            with self.engine.begin() as connection:
+                connection.exec_driver_sql("PRAGMA secure_delete=ON")
+                connection.execute(speaker_profile_samples.delete().where(speaker_profile_samples.c.id == sample_id))
+                self._bump(connection, profile_id)
+            self._truncate_wal()
         self.events.notify("streamers", "speech")
+
+    def _truncate_wal(self) -> None:
+        """削除した特徴量の古いページがWALに残らないようにする（読取中なら次の契機に回る）。"""
+        with self.engine.connect() as connection:
+            connection.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)")
 
     @staticmethod
     def _bump(connection, profile_id: str) -> None:
@@ -539,6 +551,15 @@ class VoiceProfiles:
             results[int(entry["key"])] = entry
         return results
 
+    def _extract_segment_wav(self, seg, wav: Path) -> None:
+        """区間全体の音声を取り出す。削除中の録画を開かないよう、切り出し音声と同じくセッションのロック内で行う。"""
+        with session_work_lock(seg.session_id):
+            if self._deletion_recorded(seg.session_id):
+                raise VoiceError(409, "アーカイブの削除処理が開始されたため中止しました")
+            self.tools_fn().extract_wav(
+                self._owned_video(seg), wav, min(self._timeout(), 300.0), self._log_level(), stop=self._stop,
+            )
+
     # ------------------------------------------------------------------ 登録・再抽出
 
     def register(self, segment_id: str, generation: str, cue_ids: list[int]) -> dict:
@@ -596,7 +617,7 @@ class VoiceProfiles:
             return {"accepted": [], "rejected": rejected}
 
         results = self._extract(items)
-        self._remember_overlaps(segment_id, generation, {
+        self._remember_register_overlaps(segment_id, generation, {
             key: float(entry["overlap_ratio"]) for key, entry in results.items()
         })
         quality_cues, embeddings, halves, speech_ms, overlaps = {}, {}, {}, {}, {}
@@ -638,10 +659,12 @@ class VoiceProfiles:
 
         by_key = {item["key"]: item for item in items}
         now = _now()
-        with session_work_lock(seg.session_id):
+        with session_work_lock(seg.session_id), self._store_lock:
             if self._deletion_recorded(seg.session_id):
                 raise VoiceError(409, "アーカイブの削除処理が開始されているため登録できません")
             with self.engine.begin() as connection:
+                # 特徴量を書くページの移し替えでも、古い内容を空き領域に残さない
+                connection.exec_driver_sql("PRAGMA secure_delete=ON")
                 fresh, _account, linked = self._segment_target(connection, segment_id, generation)
                 if linked.id != profile.id:
                     raise VoiceError(409, "配信者の結び付きが変わりました。画面を開き直してください")
@@ -686,6 +709,7 @@ class VoiceProfiles:
             results = self._extract(items) if items else {}
             if results:
                 with self.engine.begin() as connection:
+                    connection.exec_driver_sql("PRAGMA secure_delete=ON")
                     self._require_profile(connection, profile_id)
                     for index, entry in results.items():
                         blob = np.asarray(decode_vector(entry["embedding"]), dtype="<f4").tobytes()
@@ -714,37 +738,48 @@ class VoiceProfiles:
             self._overlaps.pop(segment_id, None)
             while len(self._overlaps) >= MAX_CANDIDATE_RESULTS:
                 del self._overlaps[next(iter(self._overlaps))]
-            entry = {"generation": generation, "state": None, "ratios": {}, "error": None}
+            entry = {"generation": generation, "state": None, "ratios": {}, "register": {}, "error": None}
             self._overlaps[segment_id] = entry
         return entry
 
-    def _remember_overlaps(self, segment_id: str, generation: str, ratios: dict[int, float]) -> None:
+    def _remember_register_overlaps(self, segment_id: str, generation: str, ratios: dict[int, float]) -> None:
         with self._state_lock:
-            self._overlap_entry(segment_id, generation)["ratios"].update(ratios)
-        save_transcript_overlaps(self.engine, segment_id, generation, ratios)
+            self._overlap_entry(segment_id, generation)["register"].update(ratios)
+        save_transcript_overlaps(self.engine, segment_id, generation, ratios, "register_overlap_ratio")
 
     def overlap_state(self, segment_id: str, generation: str | None) -> dict | None:
-        """区間の発話の重なり率。保存済み（文字起こし直後の自動検査・過去の手動検査）とメモリ結果を併せる。"""
+        """区間の発話の重なり率。保存済みとメモリ結果を併せる。
+
+        ratios は区間全体のWAVで測った目安（自動・手動の事前検査）、register は登録時の実測。
+        登録の可否は register だけで決める。
+        """
         if not generation:
             return None
         with self._state_lock:
             entry = self._overlaps.get(segment_id)
-            mem = {**entry, "ratios": dict(entry["ratios"])} if (entry and entry["generation"] == generation) else None
+            mem = (
+                {**entry, "ratios": dict(entry["ratios"]), "register": dict(entry["register"])}
+                if (entry and entry["generation"] == generation) else None
+            )
         with self.engine.connect() as connection:
             seg = connection.execute(
                 sa.select(segments.c.transcript_json, segments.c.transcript_generation).where(segments.c.id == segment_id)
             ).mappings().first()
         if seg and seg["transcript_generation"] == generation:
             stored, all_measured = read_transcript_overlaps(seg)
+            register = read_register_overlaps(seg)
         else:
-            stored, all_measured = {}, False
+            stored, all_measured, register = {}, False, {}
         if mem is None:
-            if not stored:
+            if not stored and not register:
                 return None
-            return {"generation": generation, "state": "done" if all_measured else None, "ratios": stored, "error": None}
+            return {
+                "generation": generation, "state": "done" if all_measured else None,
+                "ratios": stored, "register": register, "error": None,
+            }
         merged = {**stored, **mem["ratios"]}
         state = mem["state"] if mem["state"] is not None else ("done" if all_measured else None)
-        return {**mem, "state": state, "ratios": merged}
+        return {**mem, "state": state, "ratios": merged, "register": {**register, **mem["register"]}}
 
     def start_overlap_check(self, segment_id: str, generation: str) -> dict:
         """区間の発話の重なり率を、登録より前に背景で測る。特徴量は取らず、重なり率だけを保存する。"""
@@ -790,9 +825,7 @@ class VoiceProfiles:
                     needed = int(max(1, seg.duration_ms or 0)) * 64 + 64 * 1024 * 1024
                     if shutil.disk_usage(self.work_dir).free < needed:
                         raise VoiceError(409, "一時作業領域の空き容量が不足しています")
-                self.tools_fn().extract_wav(
-                    self._owned_video(seg), wav, min(self._timeout(), 300.0), self._log_level(), stop=self._stop,
-                )
+                self._extract_segment_wav(seg, wav)
                 clips = []
                 for cue in targets:
                     clip = base / f"clip_{int(cue['index'])}.wav"
@@ -875,9 +908,7 @@ class VoiceProfiles:
                     needed = int(max(1, seg.duration_ms or 0)) * 32 + 64 * 1024 * 1024
                     if shutil.disk_usage(self.work_dir).free < needed:
                         raise VoiceError(409, "一時作業領域の空き容量が不足しています")
-                self.tools_fn().extract_wav(
-                    self._owned_video(seg), wav, min(self._timeout(), 300.0), self._log_level(), stop=self._stop,
-                )
+                self._extract_segment_wav(seg, wav)
                 payload = self._run_worker(
                     {"op": "rank", "wav": str(wav), "cues": targets, "centroid": encode_vector(centroid)}, base,
                 )

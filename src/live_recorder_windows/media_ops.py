@@ -13,6 +13,7 @@ from .database import app_state, segments
 from .files import (
     checked_local_path,
     file_identity,
+    move_owned,
     publish_new,
     remove_owned,
     session_work_lock,
@@ -21,6 +22,12 @@ from .files import (
 
 logger = logging.getLogger("live_recorder_windows")
 PREFIX = "subtitle_replace:"
+# 移行0011が残した旧2ファイル構成の情報。照合が済むまで残す。
+LEGACY_PREFIX = "ass_legacy:"  # 旧標準ASSの [パス, volume_id, file_id]
+LAYOUT_PREFIX = "ass_layout:"  # 名前の入れ替えが途中だった区間
+# 旧ASSの片付けを保留している原因（区間ID → 利用者向けの短い説明）。直近の照合の結果だけを持つ。
+_legacy_holds: dict[str, str] = {}
+LEGACY_HOLD_NOTE = "旧ASSの片付け待ちです"  # 区間のエラー欄に残す文言の先頭。片付いたら消す
 # 動画と同名の `.ass` は単一ASS成果物（標準＝フォールバック／拡張）で共用する。
 # `_extended.ass` は旧名からの移行用としてのみ置換照合で許可する。
 SUFFIXES = {
@@ -94,8 +101,12 @@ def reconcile_subtitle_replacements(engine, session_id=None) -> bool:
             try:
                 with engine.connect() as connection:
                     raw = connection.scalar(sa.select(app_state.c.value).where(app_state.c.key == row.key))
-                    seg = connection.execute(sa.select(segments).where(segments.c.id == row.id)).one()
+                    seg = connection.execute(sa.select(segments).where(segments.c.id == row.id)).first()
                 if raw is None:
+                    continue
+                if seg is None:  # 一覧を読んだ後に区間が削除された
+                    with engine.begin() as connection:
+                        connection.execute(app_state.delete().where(app_state.c.key == row.key))
                     continue
                 kind = row.key.rsplit(":", 1)[-1]
                 op = json.loads(raw)
@@ -139,4 +150,160 @@ def reconcile_subtitle_replacements(engine, session_id=None) -> bool:
             except (OSError, TypeError, ValueError):
                 complete = False
                 logger.warning("subtitle replacement held for segment %s", row.id)
+    return settle_legacy_ass(engine, session_id) and complete
+
+
+def legacy_ass_files(engine) -> list[tuple[str, Path, tuple[int, int]]]:
+    """まだ片付いていない旧標準ASSの (区間ID, 記録したパス, 所有世代)。容量集計と読取照合に含める。"""
+    with engine.connect() as connection:
+        rows = connection.execute(
+            sa.select(app_state.c.key, app_state.c.value).where(app_state.c.key.like(LEGACY_PREFIX + "%"))
+        ).all()
+    files = []
+    for row in rows:
+        path, volume, file_id = json.loads(row.value)
+        files.append((row.key.removeprefix(LEGACY_PREFIX), Path(path), (int(volume), int(file_id))))
+    return files
+
+
+def settle_legacy_ass(engine, session_id=None) -> bool:
+    """旧2ファイル構成の残りを整える。所有世代が一致する物だけを動かし・消し、照合できなければ記録を残す。"""
+    _drop_orphan_legacy_records(engine)
+    query = sa.select(segments.c.id, segments.c.session_id).where(sa.exists().where(
+        app_state.c.key.in_([LEGACY_PREFIX + segments.c.id, LAYOUT_PREFIX + segments.c.id])
+    ))
+    if session_id is not None:
+        query = query.where(segments.c.session_id == session_id)
+    with engine.connect() as connection:
+        rows = connection.execute(query).all()
+    complete = True
+    for row in rows:
+        with session_work_lock(row.session_id):
+            try:
+                with engine.connect() as connection:
+                    # 置換の復旧が残る区間は、そちらを先に解決する
+                    pending = connection.scalar(sa.select(sa.func.count()).where(
+                        app_state.c.key.in_([f"{PREFIX}{row.id}:{kind}" for kind in SUFFIXES])
+                    ))
+                if pending:
+                    _legacy_holds.pop(row.id, None)  # 保留の原因は置換の側にある
+                    complete = False
+                    continue
+                _settle_legacy_segment(engine, row.id)
+                _legacy_holds.pop(row.id, None)
+            except (OSError, TypeError, ValueError) as error:
+                _legacy_holds[row.id] = _hold_cause(error)
+                complete = False
+                logger.warning("legacy ASS held for segment %s", row.id)
+    _clear_resolved_hold_notes(engine, session_id)
     return complete
+
+
+def _clear_resolved_hold_notes(engine, session_id=None) -> None:
+    """旧ASSの記録が残っていないセッションから、片付け待ちの文言を消す（ほかの理由は残す）。"""
+    held_sessions = sa.select(segments.c.session_id).where(sa.exists().where(
+        app_state.c.key.in_([LEGACY_PREFIX + segments.c.id, LAYOUT_PREFIX + segments.c.id])
+    ))
+    for column in (segments.c.ass_error, segments.c.speech_error):
+        stale = sa.and_(column.startswith(LEGACY_HOLD_NOTE), segments.c.session_id.not_in(held_sessions))
+        if session_id is not None:
+            stale = sa.and_(stale, segments.c.session_id == session_id)
+        with engine.connect() as connection:
+            ids = connection.scalars(sa.select(segments.c.id).where(stale)).all()
+        if ids:
+            with engine.begin() as connection:
+                connection.execute(segments.update().where(segments.c.id.in_(ids), stale).values({column: None}))
+
+
+def _drop_orphan_legacy_records(engine) -> None:
+    """区間が無くなった旧ASSの記録を消す（ファイルには触れない）。"""
+    orphaned = sa.or_(*(
+        sa.and_(
+            app_state.c.key.startswith(prefix, autoescape=True),
+            sa.func.substr(app_state.c.key, len(prefix) + 1).not_in(sa.select(segments.c.id)),
+        )
+        for prefix in (LEGACY_PREFIX, LAYOUT_PREFIX)
+    ))
+    with engine.connect() as connection:
+        keys = connection.scalars(sa.select(app_state.c.key).where(orphaned)).all()
+    if keys:
+        with engine.begin() as connection:
+            connection.execute(app_state.delete().where(app_state.c.key.in_(keys)))
+
+
+def _hold_cause(error: Exception) -> str:
+    if isinstance(error, OSError):
+        return "ファイルを操作できません（使用中など）"
+    if isinstance(error, json.JSONDecodeError) or not isinstance(error, ValueError):
+        return "記録の状態を確認できません"
+    return str(error).split(": ")[0]  # 後ろに付くパスは画面に出さない
+
+
+def subtitle_hold_message(engine, session_id: str, default: str) -> str:
+    """照合が保留になったときの理由。旧ASSの片付け待ちなら原因を示し、それ以外は呼び出し側の文言。"""
+    with engine.connect() as connection:
+        ids = connection.scalars(sa.select(segments.c.id).where(segments.c.session_id == session_id)).all()
+    causes = sorted({_legacy_holds[item] for item in ids if item in _legacy_holds})
+    return f"{LEGACY_HOLD_NOTE}（理由: {'、'.join(causes)}）" if causes else default
+
+
+def _settle_legacy_segment(engine, segment_id: str) -> None:
+    with engine.connect() as connection:
+        seg = connection.execute(sa.select(segments).where(segments.c.id == segment_id)).first()
+        raw = connection.scalar(sa.select(app_state.c.value).where(app_state.c.key == LEGACY_PREFIX + segment_id))
+    if seg is None:  # 一覧を読んだ後に区間が削除された
+        with engine.begin() as connection:
+            connection.execute(app_state.delete().where(
+                app_state.c.key.in_([LEGACY_PREFIX + segment_id, LAYOUT_PREFIX + segment_id])
+            ))
+        return
+    video = checked_local_path(Path(seg.path))
+    if not volume_mounted(video):
+        raise ValueError("保存先ボリュームが未接続です")
+    main = ass_target(video)
+    normal = video.with_name(video.stem + "_normal.ass")
+    names = (main, normal, video.with_name(video.stem + "_extended.ass"))
+
+    def current_identity(path: Path) -> tuple[int, int] | None:
+        try:
+            return _identity_or_absent(path)
+        except ValueError:
+            if path.stat().st_nlink > 1:
+                raise ValueError("ファイルのリンク数が2以上です") from None
+            raise
+
+    def find(recorded: str, identity: tuple[int, int]) -> Path | None:
+        for candidate in dict.fromkeys((Path(recorded), *names)):
+            candidate = checked_local_path(candidate)
+            if not volume_mounted(candidate):
+                raise ValueError("保存先ボリュームが未接続です")
+            if current_identity(candidate) == identity:
+                return candidate
+        return None
+
+    published = None
+    if seg.ass_path and seg.ass_volume_id and seg.ass_file_id:
+        published = int(seg.ass_volume_id), int(seg.ass_file_id)
+        found = find(seg.ass_path, published)
+        if found is not None:
+            # 公開中の標準ASSが旧退避名のまま残っていれば、動画と同じ名前へ戻す
+            if seg.ass_kind == "standard" and found == normal and _identity_or_absent(main) is None:
+                move_owned(found, main, published)
+                found = main
+            if str(found) != seg.ass_path:
+                values = {"ass_path": str(found)}
+                if seg.ass_last_good_path == seg.ass_path:
+                    values["ass_last_good_path"] = str(found)
+                with engine.begin() as connection:
+                    connection.execute(segments.update().where(segments.c.id == segment_id).values(**values))
+    if raw is not None:
+        path, volume, file_id = json.loads(raw)
+        identity = int(volume), int(file_id)
+        if identity != published:
+            found = find(path, identity)
+            if found is not None:
+                remove_owned(found, identity)
+    with engine.begin() as connection:
+        connection.execute(app_state.delete().where(
+            app_state.c.key.in_([LEGACY_PREFIX + segment_id, LAYOUT_PREFIX + segment_id])
+        ))

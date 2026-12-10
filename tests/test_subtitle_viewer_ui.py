@@ -495,9 +495,13 @@ def test_work_panel_tabs_choose_cues_independently_and_register_only_heard_ones(
                 page.route(f"**/api/v1/segments/{seg}/ass", capture)
                 page.goto(f"http://127.0.0.1:{browser_port}{TL}?seg={seg}", wait_until="domcontentloaded")
 
-                row = lambda cue: page.locator(f'.table-cues input[data-sample-toggle][data-cue="{cue}"]')
-                use = lambda tab, cue: page.locator(f'[data-sample-list="{tab}"] input[data-use-toggle="{tab}"][data-cue="{cue}"]')
-                count = lambda tab: page.locator(f'[data-tab-count="{tab}"]')
+                def row(cue):
+
+                    return page.locator(f'.table-cues input[data-sample-toggle][data-cue="{cue}"]')
+                def use(tab, cue):
+                    return page.locator(f'[data-sample-list="{tab}"] input[data-use-toggle="{tab}"][data-cue="{cue}"]')
+                def count(tab):
+                    return page.locator(f'[data-tab-count="{tab}"]')
                 register = page.locator("[data-voice-register]")
 
                 expect(row(3)).to_be_hidden()
@@ -639,7 +643,7 @@ def test_timeline_kind_and_tag_filters_are_split_and_combined_with_and(tmp_path,
                 "index": 2, "start_ms": 6_000, "end_ms": 8_000, "text": "聞き直しが必要な発話",
                 "avg_logprob": -1.5, "timing_source": "segment", "no_speech_prob": 0.9, "quality_flags": ["repeat_cue"],
             },
-            # cue#3: 極短 (1.0秒) + 重なり登録不可 (voice_blocked)
+            # cue#3: 極短 (1.0秒) + 声の混線の疑い
             {"index": 3, "start_ms": 9_000, "end_ms": 10_000, "text": "うん"},
             # cue#4: 30秒超 (32秒)
             {"index": 4, "start_ms": 12_000, "end_ms": 44_000, "text": "とても長い発話です"},
@@ -693,7 +697,7 @@ def test_timeline_kind_and_tag_filters_are_split_and_combined_with_and(tmp_path,
             note_events=[], comment_events=[], width=1920, height=1080, ass_settings=ASS_SETTINGS,
         )
         _publish_extended(engine, recording, ext_body)
-        # cue#3 に重なり率による登録不可を設定
+        # cue#3 と cue#8 に区間全体で測った重なり率（注意だけ）を設定
         streamer_id = _add_streamer(engine)
         monkeypatch.setattr(service.models, "is_ready", lambda name: True)
         client = TestClient(service.app, base_url="http://127.0.0.1:18265")
@@ -728,13 +732,13 @@ def test_timeline_kind_and_tag_filters_are_split_and_combined_with_and(tmp_path,
         assert "別話者の単独発話です" not in rec_html
         assert "重なりが多い発話です" not in rec_html
         assert "通常コメント" not in rec_html
-        # cue#8 の本文列に「声の混線（50%）」が付き、種別列には「サンプル向き」も「声の混線」も付かない
+        # cue#8 の本文列に「声の混線の疑い（50%）」が付き、種別列には「サンプル向き」も「声の混線」も付かない
         cue8_row = re.search(r'<tr data-key="s8".*?</tr>', bodies("kind=speech"), re.S)
         assert cue8_row is not None
         cue8_cells = re.findall(r"<td\b.*?</td>", cue8_row.group(0), re.S)
         assert len(cue8_cells) == 4
         assert "声の混線" not in cue8_cells[2] and "サンプル向き" not in cue8_cells[2]
-        assert "声の混線（50%）" in cue8_cells[3]
+        assert "声の混線の疑い（50%）" in cue8_cells[3]
 
         for review_tag in ("review", "low_confidence", "unaligned", "no_speech", "anomaly"):
             html = bodies(f"tag={review_tag}")

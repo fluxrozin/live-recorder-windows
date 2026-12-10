@@ -27,7 +27,7 @@ import sqlalchemy as sa
 from .database import broadcasts, segments, sessions
 from .files import checked_local_path, file_identity, move_owned, session_work_lock, volume_mounted
 from .media import UNTITLED, safe_title_component
-from .media_ops import reconcile_subtitle_replacements
+from .media_ops import reconcile_subtitle_replacements, subtitle_hold_message
 from .runtime import json_bytes, read_json
 
 logger = logging.getLogger("live_recorder_windows")
@@ -209,7 +209,9 @@ def retitle_session(engine, control: Path, session_id: str, *, active_ids: set[s
     """付け直しを実行し、結果（新旧の語幹と改名したファイル数）を返す。"""
     with _RETITLE_LOCK, session_work_lock(session_id):
         if not reconcile_subtitle_replacements(engine, session_id):
-            raise RetitleRefused("字幕の置き換えが途中のまま残っているため、照合が終わってから操作してください")
+            raise RetitleRefused(subtitle_hold_message(
+                engine, session_id, "字幕の置き換えが途中のまま残っているため、照合が終わってから操作してください",
+            ))
         if _journal_path(control).exists():
             raise RetitleRefused("前回の付け直しの途中経過が残っています。再起動して復旧してから操作してください")
         plan = plan_retitle(engine, session_id, active_ids=active_ids, busy=busy)

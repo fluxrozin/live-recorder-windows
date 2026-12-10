@@ -138,7 +138,7 @@
 ## 実行環境・モデル管理・同時実行・保全・画面責務
 
 - **依存・実行環境・モデル管理**：録画・コメント取得のプロセスから推論を隔離する。段階1技術実証により、**案A（既存の単一 `pyproject.toml` / `uv.lock` に新規ML依存を追加せず、既存の `onnxruntime`・`numpy`・`faster-whisper` のみで動作し、PyTorchを非導入とする構成）**を確定採用した。CTranslate2 向け CUDA 12系DLLとの競合や配布サイズ肥大を避けられるため、専用子プロセス環境の分離は行わない。拡張ASS用の採用モデル2種（`pyannote-seg-3`、`wespeaker-resnet34-lm`、合計約31.0 MiB）はいずれも**非gated の Hugging Face ONNX モデル**であり、初期構成では `LIVE_RECORDER_HF_TOKEN` や gated 利用規約同意なしで取得可能である。これらは「設定＞モデル」のモデル管理（明示取得・`data/models` 配置・manifest確定・オフライン読込・任意 `LIVE_RECORDER_HF_TOKEN`）へ統合し、追加モデルの識別子は既存のAPIルート規則（`[a-z0-9-]{2,40}`）に合わせる。`ModelManager` はモデル用途（音声認識／拡張ASS）とモデル種別ごとの必須ファイル検証・固定リビジョン取得・SHA-256 整合検証を manifest へ組み込み（将来 gated モデルを採用する場合の同意案内拡張も阻害しない）、モデル取得完了通知（`on_ready`）は用途別に分離して拡張ASSモデルの取得完了で拡張ASSを自動再投入しない。
-- **設定契約**：全103キーの固定契約（[設定仕様](settings-spec.md#r-11-8-1)）を維持し、試聴余白・クリップ上限・サンプル適格長・件数上限・品質目安・照合閾値などの内部調整値は内部定数とする（利用者による変更が必須と実証された場合のみ正本同期で設定キーを追加する）。
+- **設定契約**：全104キーの固定契約（[設定仕様](settings-spec.md#r-11-8-1)）を維持し、試聴余白・クリップ上限・サンプル適格長・件数上限・品質目安・照合閾値などの内部調整値は内部定数とする（利用者による変更が必須と実証された場合のみ正本同期で設定キーを追加する）。
 - **同時実行・GPU空き待ち・タイムアウト・中断回収**：
   - 推論は既存の音声SRTワーカーと共通排他（同時1件）とする。録画・コメント取得へ影響させないため、隔離子プロセスは `BELOW_NORMAL_PRIORITY_CLASS` で起動し、ONNX Runtime のCPUセッションは `intra_op_num_threads = 論理CPU数 / 2`（最低1）・`inter_op_num_threads = 1` に制限する。`SubtitlePipeline` のキューを優先度付きにし、待機中の自動音声SRTより手動要求の拡張ASSを優先して着手できるが、実行中の試行は中断しない。
   - `speech_device == "cuda"` のときは既存のGPU空き待ち条件（使用率20%未満・使用中メモリ60%未満が3秒継続）と `worker_timeout_seconds`・停止猶予 `speech_shutdown_timeout_seconds` を共用する。稼働中にGPUビジーで待機した拡張ASSは、起動時回収（`recover_pending`）へ載せず、ワーカーのメモリ内スケジュールで有限間隔（ビジーループ禁止）の遅延再確認を行う。この遅延再投入が続く間も、ワーカーは最後の `recover_pending` から5秒を超えた時点で必ず `recover_pending` を実行する（通常の待機上限と同じ間隔。遅延再投入だけで飢餓させない。EA-R10）。拡張ASSが `running` の間は `GET /api/v1/health` の `processing_active` を `true` として報告し、トレイや保守停止の誤判定を防ぐ。
@@ -147,7 +147,7 @@
 - **永続化・ストレージ保全**：
   - `segments`（`0011_unify_ass.py` で単一ASS成果物へ統合し、`KNOWN_PRIOR_REVISIONS` 互換移行を維持）に、単一ASSの**公開済み成果物**（`ass_kind`：`standard`／`extended`、管理パス `ass_path`・`ass_volume_id`・`ass_file_id`、`ass_partial`、`ass_omitted_comments`、`ass_last_good_path`、`ass_last_good_at`、`ass_published_snapshot_json`、`ass_needs_regen`）と、**最新試行**（`ass_attempt_kind`：`standard`／`extended`、`ass_state`、`ass_attempt_id`、`ass_error`、`ass_duration_ms`、`ass_attempt_snapshot_json`、`ass_allow_partial_overwrite`、`ass_updated_at`）を一本化して記録する（生音声や話者特徴量は保存しない。録画実体の `volume_id`/`file_id` は保存先移行時の二重管理不整合を避けるため `segments` 本体列を正とし複製しない。パス列は `*_path` 命名を維持し `GET /api/v1/speech` 等のJSON応答へ絶対パスを出さない）。
   - 既存のセッション排他と所有・世代照合（`media_ops.py` の `SUFFIXES["ass"]` は `.ass` と移行用の旧名 `_extended.ass` を許し、`ass_volume_id` / `ass_file_id` で照合）を使い、公開直前に現在の入力・同期条件・所有を再確認し、一時ファイルから非上書き公開または管理済み正常版の安全置換を行う（`_normal.ass` への退避・入替えは行わない）。
-  - 新規録画のパス長予約（`media.py` の `media_filename`）は最長の `{stem}_extended.ass`（13文字）基準を維持し、既存ファイル衝突検査（`capture.py` の `_output_occupied`）は残存する `_normal.ass` と旧名 `_extended.ass` も含める。拡張ASSの生成前と公開前は `{stem}.ass` の長さで上限を判定し、超える既存録画は改名せず理由付き失敗（`failed`）として保全する。
+  - 新規録画のパス長予約（`media.py` の `media_filename`）は最長の `{stem}_extended.ass`（13文字）基準を維持し、既存ファイル衝突検査（`capture.py` の `_output_occupied`）は残存する `_normal.ass` と旧名 `_extended.ass` も含める。拡張ASSの生成前と公開前は `{stem}.ass` の長さで上限を判定し、超える既存録画は改名せず理由付き失敗（`failed`）として保全する。旧2ファイル構成から移行するDBでは、`0011` が旧標準ASSの所有情報（`app_state` の `ass_legacy:`）と入れ替え記録（`ass_layout:`）を残し、`media_ops.settle_legacy_ass` が字幕照合の中で片付ける（[保存仕様](storage-spec.md)）。
   - アーカイブ削除・容量集計・保存先の移行・読取専用ストレージ照合のすべてに管理済み拡張ASSを含める。 [既存の置換・削除契約](storage-spec.md#d-block-1683)
 - **5画面とログの表示責務**：
   - `/recordings`・`/recordings/{session_id}`：録画一覧の3種字幕の列（コメ・音声・ASS）と「要対応／処理中」の切替（拡張ASSの `failed` / `blocked` / `partial` と再生成必要は要対応）、録画詳細のファイル表での最新試行・公開済み正常版・再生成必要の区別。
@@ -752,3 +752,4 @@ CTC は、区間の端で足した無音の側へ割り当てられて長さ0に
     - 閾値を0.5へ緩めると、本人の8件を救える。ただし、重なり判定で外れていた他者の cue 5件のうち2件も、検査を通るようになる（利用者が誤って確認した場合）。
     - 2件目以降は、候補が重なり率0.35未満に絞ってあるので、この外れは主に最初の10件を手で選ぶときに起きる。ただし、登録では切り出した音声だけで重なりを測り直すので、値がずれる可能性がある（未測定）。
     - 対応（2026-12-10 利用者決定）: 規則は変えず、利用者の操作で登録前に重なり率を測って表示する。区間の16kHz WAVを1回抽出し、発話ごとに切り出した音声を pyannote だけに通す（`profile_worker` の `overlap`。登録と同じ測り方）。拡張ASSには重なりの有無（`ov=1`）しか残らず割合が無いため、保存済みの値は使わない。切り出しの経路が登録時（動画から直接）と違うため、境界の値はずれうる（実音声では未測定）。
+    - 追加と改訂（2026-12-10 利用者決定）: 文字起こし直後の自動計測（`overlap_timeline`、区間全体のWAV）と `transcript_json` への保存を追加した。区間全体のWAVで測った値（自動・手動とも、キー `overlap_ratio`）は注意の表示だけに使い、登録の対象からは外さない。登録時の実測は別キー `register_overlap_ratio` に保存し、これだけを登録不可の確定値として表示する。上の「保存済みの値は使わない」「登録の対象から外す」はこの内容に置き換わる。契約は[配信者プロファイル](extended-ass-spec.md#speaker-profile-candidates)を正とする。

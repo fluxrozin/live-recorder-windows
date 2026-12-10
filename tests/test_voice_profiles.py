@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import time
 import wave
@@ -13,22 +14,31 @@ import pytest
 import sqlalchemy as sa
 from fastapi.testclient import TestClient
 
-from live_recorder_windows import cli
+from live_recorder_windows import cli, voice_profiles
 from live_recorder_windows.database import (
     SCHEMA_REVISION,
     open_database,
+    segments,
     speaker_profile_samples,
     speaker_profiles,
     streamers,
 )
 from live_recorder_windows.extended_ass_audio import evaluate_sample_quality
+from live_recorder_windows.files import session_work_lock
 from live_recorder_windows.maintenance import (
     create_backup,
     list_deleted_voice,
+    purge_deleted_voice,
     record_deleted_voice,
     stage_backup_restore,
 )
-from live_recorder_windows.profile_worker import decode_vector, encode_vector, run_overlap, run_overlap_timeline, run_rank
+from live_recorder_windows.profile_worker import (
+    decode_vector,
+    encode_vector,
+    run_overlap,
+    run_overlap_timeline,
+    run_rank,
+)
 from live_recorder_windows.voice_profiles import MIN_SAMPLES, OVERLAP_LIMIT, VoiceError
 from test_db_backup import _revision, _root
 from test_extended_ass_stage2 import _make_service, _seed_segment
@@ -186,7 +196,7 @@ def test_run_overlap_measures_each_clip(tmp_path):
     assert result == {"items": [{"key": 7, "overlap_ratio": 0.5}]}
 
 
-def test_overlap_check_shows_and_excludes_blocked_cues(env, monkeypatch):
+def test_overlap_check_only_warns_and_registration_decides(env, monkeypatch):
     service, _engine, streamer_id, generation, worker = env
     voices = service.voices
     monkeypatch.setattr(service.recorder, "detail", lambda session_id: None)
@@ -201,11 +211,19 @@ def test_overlap_check_shows_and_excludes_blocked_cues(env, monkeypatch):
     assert state["state"] == "done" and state["ratios"][3] == 0.57 and state["ratios"][1] == 0.0
     assert voices.overlap_state(SEGMENT, "0-0") is None
     assert _sample_count(service.engine) == 0  # 検査は何も登録しない
-    # 登録時は測り直し、その結果が正（事前表示と違えば理由を返し、表示も更新する）
+    # 登録時は測り直し、その結果だけで決める。事前の値は目安のまま残し、登録時の実測は分けて持つ
     worker.overlap = {1}
-    result = voices.register(SEGMENT, generation, [1, 2])
-    assert result["accepted"] == [2] and "重なりが多い区間です（80%）" in result["rejected"][0]["reason"]
-    assert voices.overlap_state(SEGMENT, generation)["ratios"][1] == 0.8
+    result = voices.register(SEGMENT, generation, [1, 2, 3])
+    assert result["accepted"] == [2, 3]  # 事前の値が 0.57 の cue#3 も、実測が低ければ登録できる
+    assert "重なりが多い区間です（80%）" in result["rejected"][0]["reason"]
+    state = voices.overlap_state(SEGMENT, generation)
+    assert state["ratios"][1] == 0.0 and state["ratios"][3] == 0.57
+    assert state["register"] == {1: 0.8, 2: 0.0, 3: 0.0}
+    # もう一度検査しても、登録時の実測は上書きしない（保存からも読み直せる）
+    voices.start_overlap_check(SEGMENT, generation)
+    assert _wait_overlaps(voices, generation)["register"][1] == 0.8
+    voices._overlaps.clear()
+    assert voices.overlap_state(SEGMENT, generation)["register"][1] == 0.8
 
 
 def test_candidates_need_ten_samples_and_skip_registered(env):
@@ -344,7 +362,7 @@ def test_http_routes_pages_and_filter(env):
     assert timeline.status_code == 200 and "data-voice-register" in timeline.text
     voice_part = client.get(f"/partials/recordings/{'a' * 32}/timeline/status?seg={SEGMENT}&part=voice")
     assert voice_part.status_code == 200 and 'data-voice-registered="1"' in voice_part.text
-    assert "登録できない発話を調べる" in voice_part.text and "あと9件" in voice_part.text
+    assert "声の混線の疑いを調べる" in voice_part.text and "あと9件" in voice_part.text
 
     service.voices.worker_fn.overlap = {3}
     checked = client.post(
@@ -353,11 +371,24 @@ def test_http_routes_pages_and_filter(env):
     assert checked.status_code == 202
     assert _wait_overlaps(service.voices, generation)["state"] == "done"
     voice_part = client.get(f"/partials/recordings/{'a' * 32}/timeline/status?seg={SEGMENT}&part=voice")
-    assert 'data-voice-blocked="3:57"' in voice_part.text and "登録できない発話は1件" in voice_part.text
+    # 区間全体のWAVで測った値は注意だけで、登録の対象からは外さない
+    assert 'data-voice-blocked=""' in voice_part.text and 'data-voice-suspect="3:57"' in voice_part.text
+    assert "声の混線の疑いがある発話は1件" in voice_part.text and "登録できない発話は" not in voice_part.text
     cue_part = client.get(f"/partials/recordings/{'a' * 32}/timeline?seg={SEGMENT}")
-    assert cue_part.text.count("声の混線（57%）") == 1
+    assert cue_part.text.count("声の混線の疑い（57%）") == 1 and "登録時の実測" not in cue_part.text
     # 生成のサンプル選択は変えない（重なりが多くても追加できる）
     assert 'data-cue="3"' in cue_part.text
+    # 登録時の実測で外れた発話だけを登録の対象外にし、事前の疑いの表示と区別する
+    rejected = client.post(
+        f"/api/v1/segments/{SEGMENT}/voice-samples",
+        json={"speech_generation": generation, "cue_ids": [3]}, headers=headers,
+    )
+    assert rejected.json()["accepted"] == [] and "重なりが多い" in rejected.json()["rejected"][0]["reason"]
+    voice_part = client.get(f"/partials/recordings/{'a' * 32}/timeline/status?seg={SEGMENT}&part=voice")
+    assert 'data-voice-blocked="3:80"' in voice_part.text and 'data-voice-suspect=""' in voice_part.text
+    assert "登録できない発話は1件" in voice_part.text
+    cue_part = client.get(f"/partials/recordings/{'a' * 32}/timeline?seg={SEGMENT}")
+    assert cue_part.text.count("登録時の実測：声の混線（80%）") == 1 and "声の混線の疑い（57%）" not in cue_part.text
     # 特徴量は画面とAPIに出さない
     for response in (page, account, voice_part):
         assert "embedding" not in response.text
@@ -492,6 +523,7 @@ def test_auto_overlap_check_runs_after_transcription_and_persists_across_restart
     """文字起こし直後の自動検査（ON/OFF・未取得スキップ・失敗耐性）と、再起動をまたぐ永続化。"""
     import json
     import threading
+
     from live_recorder_windows.configuration import normalize_operating_config, read_toml
     from live_recorder_windows.database import segments
     from live_recorder_windows.subtitles import read_transcript_overlaps, save_transcript_overlaps
@@ -581,6 +613,7 @@ def test_auto_overlap_check_runs_after_transcription_and_persists_across_restart
 def test_active_voice_job_surfaces_in_health_sidebar_recordings_and_detail(tmp_path, monkeypatch):
     """重なり検査の実行中は左下バッジ・/api/v1/health・録画一覧の「処理中」・録画詳細に反映される。"""
     import threading
+
     from test_extended_ass_stage2 import SAMPLE_SRT
 
     service, engine, recording = _make_service(tmp_path, 18269)
@@ -639,3 +672,88 @@ def test_active_voice_job_surfaces_in_health_sidebar_recordings_and_detail(tmp_p
     finally:
         service.voices.stop()
         engine.dispose()
+
+
+def test_delete_serializes_with_registration_and_leaves_no_embedding_bytes(env):
+    service, engine, streamer_id, generation, _worker = env
+    voices = service.voices
+    profile_id = voices.create(None, streamer_id)
+    assert voices.register(SEGMENT, generation, [1, 2])["accepted"] == [1, 2]
+    marker = os.urandom(1024)
+    with engine.begin() as connection:
+        connection.execute(speaker_profile_samples.update().values(embedding=marker))
+    database = Path(engine.url.database)
+
+    def remaining() -> list[str]:
+        chunks = [marker[start:start + 24] for start in range(100, 900, 100)]
+        return [
+            path.name for path in (database, database.with_name(database.name + "-wal"))
+            if path.is_file() and any(chunk in path.read_bytes() for chunk in chunks)
+        ]
+
+    assert remaining()
+    held: list[bool] = []
+    original = voice_profiles.record_deleted_voice
+
+    def record(*args):
+        held.append(voices._store_lock.locked())
+        original(*args)
+
+    voice_profiles.record_deleted_voice = record
+    try:
+        voices.delete(profile_id)
+    finally:
+        voice_profiles.record_deleted_voice = original
+    assert held and all(held)  # 削除の記録から物理削除まで、登録の書込と直列
+    assert _sample_count(engine) == 0
+    assert remaining() == []
+
+
+def test_restore_purge_removes_samples_registered_after_the_deletion_record(env):
+    service, engine, streamer_id, generation, _worker = env
+    voices = service.voices
+    profile_id = voices.create(None, streamer_id)
+    voices.register(SEGMENT, generation, [1, 2])
+    # サンプルIDの記録が漏れ、配信者の記録だけがある状態
+    record_deleted_voice(service.target.control, "profile", [profile_id])
+    with engine.connect() as connection:
+        connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+        connection.commit()
+        with connection.begin():
+            purge_deleted_voice(connection, service.target.control)
+        connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+        connection.commit()
+    assert _sample_count(engine) == 0
+
+
+@pytest.mark.parametrize("operation", ["overlap", "rank"])
+def test_whole_segment_audio_is_read_only_inside_the_session_lock(env, monkeypatch, operation):
+    service, engine, streamer_id, generation, _worker = env
+    voices = service.voices
+    voices.create(None, streamer_id)
+    owned: list[bool] = []
+
+    class Tools(_Tools):
+        def extract_wav(self, *args, **kwargs):
+            owned.append(session_work_lock("a" * 32)._is_owned())
+            return super().extract_wav(*args, **kwargs)
+
+    voices.tools_fn = Tools
+    with engine.connect() as connection:
+        seg = connection.execute(sa.select(segments).where(segments.c.id == SEGMENT)).first()
+
+    def run() -> dict:
+        assert voices._job.acquire(blocking=False)
+        if operation == "overlap":
+            voices._check_overlaps(SEGMENT, generation, seg)
+            return voices.overlap_state(SEGMENT, generation) or {}
+        state = {"state": "running"}
+        voices._rank(seg, np.zeros(256, dtype=np.float32), set(), state)
+        return state
+
+    assert run()["state"] == "done" and owned == [True]
+    # 削除の記録があれば、音声を開かない
+    monkeypatch.setattr(voices, "_deletion_recorded", lambda session_id: True)
+    owned.clear()
+    state = run()
+    assert state["state"] == "failed" and "削除処理" in state["error"] and owned == []

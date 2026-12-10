@@ -33,6 +33,7 @@ from .capture import (
 from .comment_srt import SegmentClock, assign_comments, segment_clock_from_row
 from .database import broadcasts, collection_gaps, comments, segments, sessions, streamers
 from .logs import redact_diagnostic
+from .media_ops import legacy_ass_files
 from .retry_budget import is_auto_recording_blocked, record_gap, suppress_broadcast_auto
 from .streamers import StreamerError, canonical_watch_url, ensure_unregistered_streamer, parse_instant_url
 
@@ -1093,13 +1094,25 @@ class Recorder:
                 .where(segments.c.state == "valid", segments.c.ass_attempt_kind == "extended")
                 .group_by(segments.c.ass_state)
             ).all())
+        counted = set()  # 数えた字幕ファイルの所有世代
         for row in sub_paths:
             for path in row:
                 if path:
                     try:
-                        used += Path(path).stat().st_size
+                        info = Path(path).stat()
                     except OSError:
-                        pass
+                        continue
+                    used += info.st_size
+                    counted.add((info.st_dev, info.st_ino))
+        # 旧2ファイル構成の片付け待ちASSも、記録した所有世代がまだ別に残っていれば使用量に数える
+        for _, path, identity in legacy_ass_files(self.engine):
+            try:
+                info = path.stat()
+            except OSError:
+                continue
+            if (info.st_dev, info.st_ino) == identity and identity not in counted:
+                used += info.st_size
+                counted.add(identity)
         free = None
         if self.recording.is_dir():
             try:
