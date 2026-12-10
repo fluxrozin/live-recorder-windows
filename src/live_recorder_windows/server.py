@@ -118,7 +118,7 @@ MUTATIONS = [
     ("POST", re.compile(r"/api/v1/voice-profiles/[0-9a-f]{32}/reextract")),
     ("PUT", re.compile(r"/api/v1/streamers/[1-9][0-9]{0,9}/profile")),
     ("DELETE", re.compile(r"/api/v1/streamers/[1-9][0-9]{0,9}/profile")),
-    ("POST", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,65}/(?:voice-samples|voice-candidates)")),
+    ("POST", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,65}/(?:voice-samples|voice-candidates|voice-overlap)")),
     ("POST", re.compile(r"/api/v1/models/[a-z0-9-]{2,40}/download")),
     ("PUT", re.compile(r"/api/v1/settings")),
     ("PUT", re.compile(r"/api/v1/ui/page-size")),

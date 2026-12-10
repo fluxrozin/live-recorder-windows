@@ -33,7 +33,7 @@ from .media import Job, MediaInterrupted, MediaTools, child_environment
 from .models import ALLOWED_MODELS, EXTENDED_ASS_REQUIRED_MODELS
 from .profile_worker import decode_vector, encode_vector
 from .streamers import MAX_DISPLAY_NAME, StreamerError, validate_display_name
-from .subtitles import _overlapping_cue_indices, read_transcript, speech_generation
+from .subtitles import _cut_wav, _overlapping_cue_indices, read_transcript, speech_generation
 
 logger = logging.getLogger("live_recorder.voice")
 
@@ -47,6 +47,8 @@ MAX_SAMPLES = 100
 MAX_BATCH = 20
 MAX_SOURCE_MS = 30_000
 MAX_CANDIDATE_RESULTS = 20
+# 登録時の品質検査（evaluate_sample_quality）が「混線」とする重なり率。事前の表示にだけ使う
+OVERLAP_LIMIT = 0.35
 WORK_PREFIX = ".voice-profile-"
 
 
@@ -105,6 +107,7 @@ class VoiceProfiles:
         self._job = threading.Lock()  # 推論は同時に1件
         self._state_lock = threading.Lock()
         self._candidates: dict[str, dict] = {}
+        self._overlaps: dict[str, dict] = {}  # 区間ごとの重なり率（事前検査と登録時の実測。メモリだけ）
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._cleanup_residue()
@@ -556,6 +559,9 @@ class VoiceProfiles:
             return {"accepted": [], "rejected": rejected}
 
         results = self._extract(items)
+        self._remember_overlaps(segment_id, generation, {
+            key: float(entry["overlap_ratio"]) for key, entry in results.items()
+        })
         quality_cues, embeddings, halves, speech_ms, overlaps = {}, {}, {}, {}, {}
         for item in items:
             key = item["key"]
@@ -657,6 +663,99 @@ class VoiceProfiles:
             return {"updated": len(results), "unavailable": len(stale) - len(results)}
         finally:
             self._job.release()
+
+    # ------------------------------------------------------------------ 登録前の重なり検査
+
+    def _overlap_entry(self, segment_id: str, generation: str) -> dict:
+        """区間の重なり率の置き場。世代が変わっていれば作り直す。`_state_lock` を持って呼ぶ。"""
+        entry = self._overlaps.get(segment_id)
+        if entry is None or entry["generation"] != generation:
+            self._overlaps.pop(segment_id, None)
+            while len(self._overlaps) >= MAX_CANDIDATE_RESULTS:
+                del self._overlaps[next(iter(self._overlaps))]
+            entry = {"generation": generation, "state": None, "ratios": {}, "error": None}
+            self._overlaps[segment_id] = entry
+        return entry
+
+    def _remember_overlaps(self, segment_id: str, generation: str, ratios: dict[int, float]) -> None:
+        with self._state_lock:
+            self._overlap_entry(segment_id, generation)["ratios"].update(ratios)
+
+    def overlap_state(self, segment_id: str, generation: str | None) -> dict | None:
+        """区間の発話の重なり率。発話データが変わった結果は返さない。"""
+        with self._state_lock:
+            entry = self._overlaps.get(segment_id)
+            if entry is None or entry["generation"] != generation:
+                return None
+            return {**entry, "ratios": dict(entry["ratios"])}
+
+    def start_overlap_check(self, segment_id: str, generation: str) -> dict:
+        """区間の発話の重なり率を、登録より前に背景で測る。特徴量は取らず、何も保存しない。"""
+        self._require_idle_storage()
+        self._require_models()
+        with self.engine.connect() as connection:
+            seg, _account, _profile = self._segment_target(connection, segment_id, generation)
+        self._owned_video(seg)
+        if self._deletion_recorded(seg.session_id):
+            raise VoiceError(409, "アーカイブの削除処理が開始されているため実行できません")
+        if not self._job.acquire(blocking=False):
+            state = self.overlap_state(segment_id, generation)
+            if state and state["state"] == "running":
+                return state
+            raise VoiceError(409, "別の声の処理を実行中です。完了後に試してください")
+        with self._state_lock:
+            self._overlap_entry(segment_id, generation).update(state="running", error=None)
+        try:
+            self._thread = threading.Thread(
+                target=self._check_overlaps, args=(segment_id, generation, seg), name="voice-overlap", daemon=True,
+            )
+            self._thread.start()
+        except RuntimeError:
+            self._job.release()
+            raise
+        self.events.notify("speech")
+        return self.overlap_state(segment_id, generation)
+
+    def _check_overlaps(self, segment_id: str, generation: str, seg) -> None:
+        ratios: dict[int, float] = {}
+        try:
+            targets = [
+                cue for cue in read_transcript(seg) or []
+                if 0 < int(cue["end_ms"]) - int(cue["start_ms"]) <= MAX_SOURCE_MS
+            ]
+            with self._work_area() as tmpdir:
+                base = Path(tmpdir)
+                wav = base / "segment_16k_mono.wav"
+                if self.work_dir.is_dir():
+                    # 区間全体のWAVと、そこから切り出す発話ごとのWAV
+                    needed = int(max(1, seg.duration_ms or 0)) * 64 + 64 * 1024 * 1024
+                    if shutil.disk_usage(self.work_dir).free < needed:
+                        raise VoiceError(409, "一時作業領域の空き容量が不足しています")
+                self.tools_fn().extract_wav(
+                    self._owned_video(seg), wav, min(self._timeout(), 300.0), self._log_level(), stop=self._stop,
+                )
+                clips = []
+                for cue in targets:
+                    clip = base / f"clip_{int(cue['index'])}.wav"
+                    _cut_wav(wav, clip, int(cue["start_ms"]), int(cue["end_ms"]))
+                    clips.append({"key": int(cue["index"]), "wav": str(clip)})
+                payload = self._run_worker({"op": "overlap", "clips": clips}, base) if clips else {}
+            if self._deletion_recorded(seg.session_id):
+                raise VoiceError(409, "アーカイブの削除処理が開始されたため中止しました")
+            ratios = {int(item["key"]): float(item["overlap_ratio"]) for item in payload.get("items", [])}
+            update = {"state": "done", "error": None}
+        except VoiceError as exc:
+            update = {"state": "failed", "error": exc.message}
+        except Exception as exc:  # 背景処理は画面へ理由を返して終わる
+            logger.warning("voice overlap check failed: %s", type(exc).__name__)
+            update = {"state": "failed", "error": "重なりの検査に失敗しました"}
+        finally:
+            self._job.release()
+        with self._state_lock:
+            entry = self._overlap_entry(segment_id, generation)
+            entry["ratios"].update(ratios)
+            entry.update(update)
+        self.events.notify("speech")
 
     # ------------------------------------------------------------------ 候補の提示
 

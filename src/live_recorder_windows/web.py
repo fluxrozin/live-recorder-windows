@@ -46,7 +46,7 @@ from .secrets_env import ALL_LABELS, LABELS, SPEECH_LABELS, SecretEnvironmentLoc
 from .streamers import StreamerError, avatar_mark
 from .subtitles import EXTENDED_ASS_SAMPLE_SHORT_MS, read_transcript
 from .tiktok import USER_NOT_FOUND_REASON
-from .voice_profiles import VoiceError
+from .voice_profiles import OVERLAP_LIMIT, VoiceError
 
 
 def _capacity_shares(sizes: list[int], total: int, units: int = 10000) -> list[int]:
@@ -544,6 +544,7 @@ class Web:
         app.add_api_route("/api/v1/streamers/{streamer_id}/profile", self.api_streamer_link, methods=["PUT"])
         app.add_api_route("/api/v1/streamers/{streamer_id}/profile", self.api_streamer_unlink, methods=["DELETE"])
         app.add_api_route("/api/v1/segments/{segment_id}/voice-samples", self.api_voice_register, methods=["POST"])
+        app.add_api_route("/api/v1/segments/{segment_id}/voice-overlap", self.api_voice_overlap, methods=["POST"], status_code=202)
         app.add_api_route("/api/v1/segments/{segment_id}/voice-candidates", self.api_voice_candidates, methods=["POST"], status_code=202)
         app.add_api_route(
             "/api/v1/voice-samples/{sample_id}/preview", self.api_voice_sample_preview,
@@ -1875,6 +1876,9 @@ class Web:
                             row[key] = getattr(source, key)
                 row.pop("author_row", None)
         voice = self._voice_model(segment_id, timeline.get("speech_generation"))
+        for row in timeline["rows"]:
+            if row["kind"] == "speech":
+                row["voice_blocked_pct"] = voice["blocked"].get(row["cue_index"])
         segment = timeline["segment"]
         try:
             segment_start = datetime.fromisoformat(segment["started_at"])
@@ -1909,7 +1913,13 @@ class Web:
         voices = self.service.voices
         voice = voices.segment_state(segment_id)
         job = voices.candidate_state(segment_id, generation)
-        voice.update(job=job, candidates=[])
+        # 登録の品質検査で「混線」になる発話（重なり率）。未所属の録画と登録済みの発話には出さない
+        check = voices.overlap_state(segment_id, generation) if voice["profile_id"] else None
+        blocked = {
+            cue_id: round(ratio * 100) for cue_id, ratio in sorted((check or {}).get("ratios", {}).items())
+            if ratio >= OVERLAP_LIMIT and cue_id not in voice["registered_cues"]
+        }
+        voice.update(job=job, candidates=[], overlap=check, blocked=blocked)
         if job and job["state"] == "done":
             with self.service.engine.connect() as connection:
                 seg = connection.execute(sa.select(segments).where(segments.c.id == segment_id)).first()
@@ -1924,6 +1934,7 @@ class Web:
                     "short_for_sample": end - start < EXTENDED_ASS_SAMPLE_SHORT_MS,
                     "text": str(cue["text"]).replace("\r", " ").replace("\n", " "),
                     "registered": cue_id in voice["registered_cues"],
+                    "blocked_pct": blocked.get(cue_id),
                 })
         return voice
 
@@ -2778,6 +2789,13 @@ class Web:
         if not SEGMENT_ID.fullmatch(segment_id) or not isinstance(body["speech_generation"], str):
             raise Rejected(422, "区間か発話の指定が不正です")
         return await self._voice(self.service.voices.register, segment_id, body["speech_generation"], body["cue_ids"])
+
+    async def api_voice_overlap(self, segment_id: str, request: Request):
+        body = await self._voice_body(request, {"speech_generation"})
+        if not SEGMENT_ID.fullmatch(segment_id) or not isinstance(body["speech_generation"], str):
+            raise Rejected(422, "入力形式が不正です")
+        state = await self._voice(self.service.voices.start_overlap_check, segment_id, body["speech_generation"])
+        return {"state": state["state"]}
 
     async def api_voice_candidates(self, segment_id: str, request: Request):
         body = await self._voice_body(request, {"speech_generation"})

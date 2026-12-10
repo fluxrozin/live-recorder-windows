@@ -798,13 +798,20 @@
     }
     return warnings;
   }
-  // 登録の対象＝選択中で、このタブで試聴し、まだ登録していない発話。
+  // 重なりが多く登録できない発話（cue番号→重なり率%）。状況欄の世代が一致するときだけ使う。
+  function voiceBlocked(meta) {
+    const box = $("[data-voice-segment]", samplePanel);
+    if (!box || !meta.generation || box.dataset.voiceGen !== meta.generation) return new Map();
+    return new Map((box.dataset.voiceBlocked || "").split(",").filter(Boolean).map((pair) => pair.split(":").map(Number)));
+  }
+  // 登録の対象＝選択中で、このタブで試聴し、まだ登録しておらず、重なりが多くない発話。
   function voiceRegisterTargets(meta, items) {
     const box = $("[data-voice-segment]", samplePanel);
     if (!box || !meta.generation || box.dataset.voiceGen !== meta.generation) return [];
     const heard = heardCues(meta.segmentId, meta.generation);
     const registered = new Set((box.dataset.voiceRegistered || "").split(",").map(Number));
-    return items.map((item) => item.cue_id).filter((id) => heard.has(id) && !registered.has(id));
+    const blocked = voiceBlocked(meta);
+    return items.map((item) => item.cue_id).filter((id) => heard.has(id) && !registered.has(id) && !blocked.has(id));
   }
   let voiceSubmitting = false;
   function syncVoiceRegister(meta, items) {
@@ -837,7 +844,8 @@
       if (emptyEl) emptyEl.hidden = items.length > 0;
       if (listEl) {
         listEl.hidden = items.length === 0;
-        const listSig = `${meta.generation}|${items.map((item) => item.cue_id).join(",")}`;
+        const blocked = voiceBlocked(meta);
+        const listSig = `${meta.generation}|${items.map((item) => `${item.cue_id}:${blocked.get(item.cue_id) || ""}`).join(",")}`;
         if (listSig !== lastSampleListSig) {
           lastSampleListSig = listSig;
           listEl.textContent = "";
@@ -860,6 +868,12 @@
               const tag = document.createElement("span");
               tag.className = "chip chip-warn";
               tag.textContent = "他発話と重複";
+              head.append(tag);
+            }
+            if (blocked.has(item.cue_id)) {
+              const tag = document.createElement("span");
+              tag.className = "chip chip-warn";
+              tag.textContent = `重なりが多く登録できません（${blocked.get(item.cue_id)}%）`;
               head.append(tag);
             }
             if (item.short) {
@@ -1099,10 +1113,17 @@
   }
   const profileName = () => $("#streamer-panel .profile-detail")?.dataset.name || "";
   document.addEventListener("click", async (event) => {
-    const target = event.target.closest("[data-voice-candidates], [data-voice-register], [data-profile-create], [data-profile-rename], [data-profile-delete], [data-profile-unlink], [data-profile-link-selected], [data-profile-link-to], [data-profile-add-account], [data-sample-delete], [data-profile-reextract]");
+    const target = event.target.closest("[data-voice-candidates], [data-voice-overlap], [data-voice-register], [data-profile-create], [data-profile-rename], [data-profile-delete], [data-profile-unlink], [data-profile-link-selected], [data-profile-link-to], [data-profile-add-account], [data-sample-delete], [data-profile-reextract]");
     if (!target || target.disabled) return;
     const data = target.dataset;
-    if (data.voiceCandidates) {
+    if (data.voiceOverlap) {
+      const meta = viewerMeta();
+      if (!meta?.generation) return;
+      target.disabled = true;
+      const result = await voiceRequest("POST", `/api/v1/segments/${encodeURIComponent(data.voiceOverlap)}/voice-overlap`,
+        { speech_generation: meta.generation }, `voice:${data.voiceOverlap}`);
+      if (result) { toast("重なりの検査を始めました"); markRegions(["speech"]); } else target.disabled = false;
+    } else if (data.voiceCandidates) {
       const meta = viewerMeta();
       if (!meta?.generation) return;
       target.disabled = true;

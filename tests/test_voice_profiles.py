@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
+import wave
 from contextlib import closing
 from pathlib import Path
 
@@ -20,14 +21,15 @@ from live_recorder_windows.database import (
     speaker_profiles,
     streamers,
 )
+from live_recorder_windows.extended_ass_audio import evaluate_sample_quality
 from live_recorder_windows.maintenance import (
     create_backup,
     list_deleted_voice,
     record_deleted_voice,
     stage_backup_restore,
 )
-from live_recorder_windows.profile_worker import decode_vector, encode_vector, run_rank
-from live_recorder_windows.voice_profiles import MIN_SAMPLES, VoiceError
+from live_recorder_windows.profile_worker import decode_vector, encode_vector, run_overlap, run_rank
+from live_recorder_windows.voice_profiles import MIN_SAMPLES, OVERLAP_LIMIT, VoiceError
 from test_db_backup import _revision, _root
 from test_extended_ass_stage2 import _make_service, _seed_segment
 
@@ -45,12 +47,20 @@ def _vector(seed: int, *, own: bool = True) -> np.ndarray:
     return vector / np.linalg.norm(vector)
 
 
+def _write_wav(path: Path, duration_ms: int) -> None:
+    with wave.open(str(path), "wb") as writer:
+        writer.setnchannels(1)
+        writer.setsampwidth(2)
+        writer.setframerate(16_000)
+        writer.writeframes(bytes(duration_ms * 32))
+
+
 class _Tools:
     def extract_wav_slice(self, source, destination, start_ms, end_ms, timeout, log_level="warning", *, stop=None):
         Path(destination).write_bytes(b"wav")
 
     def extract_wav(self, source, destination, timeout, log_level="warning", *, stop=None):
-        Path(destination).write_bytes(b"wav")
+        _write_wav(Path(destination), 60_000)
 
 
 class _Worker:
@@ -64,6 +74,11 @@ class _Worker:
         self.requests.append(request)
         if request["op"] == "rank":
             return "ok", {"cue_ids": self.ranking}, ""
+        if request["op"] == "overlap":
+            return "ok", {"items": [
+                {"key": clip["key"], "overlap_ratio": 0.57 if clip["key"] in self.overlap else 0.0}
+                for clip in request["clips"]
+            ]}, ""
         items = []
         for clip in request["clips"]:
             key = int(clip["key"])
@@ -135,6 +150,62 @@ def test_registration_requires_link_and_checks_quality(env):
     with pytest.raises(VoiceError) as stale:
         voices.register(SEGMENT, "0-0", [5])
     assert stale.value.status == 409
+
+
+def _wait_overlaps(voices, generation) -> dict:
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        state = voices.overlap_state(SEGMENT, generation)
+        if state and state["state"] != "running":
+            return state
+        time.sleep(0.02)
+    raise AssertionError("overlap check did not finish")
+
+
+def test_overlap_limit_matches_the_quality_check():
+    def issues(ratio: float) -> list:
+        return evaluate_sample_quality(
+            cues_by_id={1: {"start_ms": 0, "end_ms": 3000}}, sample_ids=[1], embeddings={1: _vector(1)},
+            other_centroids=[], overlap_ratios={1: ratio},
+        )
+
+    assert issues(OVERLAP_LIMIT) and not issues(OVERLAP_LIMIT - 0.001)
+
+
+def test_run_overlap_measures_each_clip(tmp_path):
+    clip = tmp_path / "clip.wav"
+    _write_wav(clip, 1_000)
+
+    def pyannote(path, model, duration):
+        overlap = np.concatenate([np.ones(5), np.zeros(5)]).astype(np.float32)
+        return np.ones(10, dtype=np.float32), overlap, duration / 10
+
+    result = run_overlap(
+        {"pyannote_model_file": "m", "clips": [{"key": 7, "wav": str(clip)}]}, pyannote_fn=pyannote,
+    )
+    assert result == {"items": [{"key": 7, "overlap_ratio": 0.5}]}
+
+
+def test_overlap_check_shows_and_excludes_blocked_cues(env, monkeypatch):
+    service, _engine, streamer_id, generation, worker = env
+    voices = service.voices
+    monkeypatch.setattr(service.recorder, "detail", lambda session_id: None)
+    with pytest.raises(VoiceError) as unlinked:
+        voices.start_overlap_check(SEGMENT, generation)
+    assert unlinked.value.status == 409
+
+    voices.create(None, streamer_id)
+    worker.overlap = {3, 5}
+    voices.start_overlap_check(SEGMENT, generation)
+    state = _wait_overlaps(voices, generation)
+    assert state["state"] == "done" and state["ratios"][3] == 0.57 and state["ratios"][1] == 0.0
+    assert voices.overlap_state(SEGMENT, "0-0") is None
+    assert _sample_count(service.engine) == 0  # 検査は何も登録しない
+    # 登録時は測り直し、その結果が正（事前表示と違えば理由を返し、表示も更新する）
+    worker.overlap = {1}
+    result = voices.register(SEGMENT, generation, [1, 2])
+    assert result["accepted"] == [2] and "重なりが多い区間です（80%）" in result["rejected"][0]["reason"]
+    assert voices.overlap_state(SEGMENT, generation)["ratios"][1] == 0.8
 
 
 def test_candidates_need_ten_samples_and_skip_registered(env):
@@ -273,6 +344,20 @@ def test_http_routes_pages_and_filter(env):
     assert timeline.status_code == 200 and "data-voice-register" in timeline.text
     voice_part = client.get(f"/partials/recordings/{'a' * 32}/timeline/status?seg={SEGMENT}&part=voice")
     assert voice_part.status_code == 200 and 'data-voice-registered="1"' in voice_part.text
+    assert "登録できない発話を調べる" in voice_part.text and "あと9件" in voice_part.text
+
+    service.voices.worker_fn.overlap = {3}
+    checked = client.post(
+        f"/api/v1/segments/{SEGMENT}/voice-overlap", json={"speech_generation": generation}, headers=headers,
+    )
+    assert checked.status_code == 202
+    assert _wait_overlaps(service.voices, generation)["state"] == "done"
+    voice_part = client.get(f"/partials/recordings/{'a' * 32}/timeline/status?seg={SEGMENT}&part=voice")
+    assert 'data-voice-blocked="3:57"' in voice_part.text and "登録できない発話は1件" in voice_part.text
+    cue_part = client.get(f"/partials/recordings/{'a' * 32}/timeline?seg={SEGMENT}")
+    assert cue_part.text.count("重なりが多く登録できません（57%）") == 1
+    # 生成のサンプル選択は変えない（重なりが多くても追加できる）
+    assert 'data-cue="3"' in cue_part.text
     # 特徴量は画面とAPIに出さない
     for response in (page, account, voice_part):
         assert "embedding" not in response.text

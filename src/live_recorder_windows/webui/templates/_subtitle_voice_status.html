@@ -1,19 +1,28 @@
 {% import "_ui.html" as ui %}
 {# 配信者プロファイル（段階1）：候補の提示と、試聴で確認した選択サンプルの登録。候補は自動では選ばない。 #}
-<div class="voice-box" data-voice-segment="{{ segment_id }}" data-voice-gen="{{ speech_generation or '' }}" data-voice-registered="{{ voice.registered_cues|join(',') }}">
+<div class="voice-box" data-voice-segment="{{ segment_id }}" data-voice-gen="{{ speech_generation or '' }}" data-voice-registered="{{ voice.registered_cues|join(',') }}" data-voice-blocked="{% for cue_id, pct in voice.blocked.items() %}{{ cue_id }}:{{ pct }}{{ ',' if not loop.last }}{% endfor %}">
   {% if not voice.streamer_id %}
   <p class="sub muted">この録画のアカウントは配信者一覧に登録されていないため、配信者プロファイルは使えません。</p>
   {% elif not voice.profile_id %}
   <p class="sub">配信者プロファイル：未設定。<a href="/streamers/{{ voice.streamer_id }}">アカウントパネル</a>で配信者に結び付けると、確認した発話を登録できます。</p>
   {% else %}
   {% set running = voice.job and voice.job.state == "running" %}
+  {% set checking = voice.overlap and voice.overlap.state == "running" %}
   <p class="sub">配信者プロファイル：<a href="/streamers/profiles/{{ voice.profile_id }}">{{ voice.profile_name }}</a> {{ ui.voice_status(voice.status) }} <span class="muted">サンプル {{ voice.status.usable }} 件</span></p>
   {% if speech_generation %}
   <div class="actions sample-actions">
+    <button type="button" class="btn btn-sm" data-voice-overlap="{{ segment_id }}" data-focus-key="voice-overlap"{{ ' disabled' if checking or running }}>登録できない発話を調べる</button>
     <button type="button" class="btn btn-sm" data-voice-candidates="{{ segment_id }}" data-focus-key="voice-candidates"{{ ' disabled' if voice.status.state != 'ready' or running }}>配信者プロファイルから候補を提示</button>
     <button type="button" class="btn btn-sm" data-voice-register="{{ segment_id }}" data-focus-key="voice-register" disabled>選択中のサンプルを配信者プロファイルに登録</button>
   </div>
-  <p class="sub muted">登録するのは、選んだサンプルのうち、このタブで試聴した発話だけです。{% if voice.status.state != 'ready' %}候補の提示は、確認済みのサンプルが{{ voice.status.required }}件以上になると使えます。{% endif %}</p>
+  <p class="sub muted">登録するのは、選んだサンプルのうち、このタブで試聴した発話だけです。{% if voice.status.state != 'ready' %}候補の提示まであと{{ voice.status.required - voice.status.usable }}件です。登録時の品質検査で外れることがあるため、多めに確認してください。{% endif %}</p>
+  {% if checking %}
+  <p class="sub" role="status">重なりを調べています…（録画の長さに応じて数分かかります）</p>
+  {% elif voice.overlap and voice.overlap.state == "failed" %}
+  <p class="sub" role="status">重なりを調べられませんでした：{{ voice.overlap.error }}</p>
+  {% elif voice.overlap and voice.overlap.state == "done" %}
+  <p class="sub" role="status">重なりが多く登録できない発話は{{ voice.blocked|length }}件です。登録時にも測り直すため、結果が変わることがあります。</p>
+  {% endif %}
   {% endif %}
   <div class="field-error" data-action-notice="voice:{{ segment_id }}" role="status" hidden></div>
   {% if running %}
@@ -29,6 +38,7 @@
       <div class="voice-main">
         <span class="num">{{ c.start_ms|cue }}〜{{ c.end_ms|cue }} · cue#{{ c.cue_index }}{% if c.registered %} <span class="chip chip-idle">登録済み</span>{% endif %}</span>
         <span class="sub break-anywhere">{{ c.text }}</span>
+        {% if c.blocked_pct %}<span class="flag">重なりが多く登録できません（{{ c.blocked_pct }}%）</span>{% endif %}
       </div>
       <div class="sample-item-actions">
         <button type="button" class="kind kind-speech kind-play" data-speech-preview="{{ segment_id }}" data-cue="{{ c.cue_index }}" data-gen="{{ speech_generation }}" data-focus-key="candidate-play-{{ c.cue_index }}" aria-pressed="false" aria-label="候補を試聴 {{ c.start_ms|cue }}" title="試聴">{{ ui.icon("play") }}</button>

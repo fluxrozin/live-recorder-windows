@@ -1,6 +1,7 @@
 """配信者プロファイルの隔離子プロセス入口（完全オフライン・CPUのみ・終了コード0/1/3）。
 
 - `extract`: 利用者が確認した発話の切り出し音声から、発話長・重なり・声の特徴量を返す（登録と再抽出）。
+- `overlap`: 発話ごとの切り出し音声の重なり率だけを返す（登録前の事前検査。特徴量は取らない）。
 - `rank`: 録画1区間の発話を、プロファイルの重心に近い順へ並べて返す（候補の提示。特徴量は返さない）。
 
 特徴量は子プロセスの結果ファイル（作業用の一時領域）にだけ書き、親が読んだら領域ごと消す。
@@ -76,6 +77,21 @@ def run_extract(request: dict, *, pyannote_fn=_run_pyannote_timeline, embed_fn=_
     return {"items": items}
 
 
+def run_overlap(request: dict, *, pyannote_fn=_run_pyannote_timeline) -> dict:
+    """発話ごとの切り出しWAVの重なり率。登録時（`run_extract`）と同じ測り方にする。"""
+    pyannote_file = Path(request["pyannote_model_file"])
+    items = []
+    with _shared_sessions():
+        for clip in request["clips"]:
+            path = Path(clip["wav"])
+            duration = wav_duration_ms(path)
+            if duration <= 0:
+                continue
+            _speech, overlap, frame_ms = pyannote_fn(path, pyannote_file, duration)
+            items.append({"key": int(clip["key"]), "overlap_ratio": _overlap_ratio(overlap, frame_ms, 0, duration)})
+    return {"items": items}
+
+
 def run_rank(
     wav_path: Path, request: dict, *, pyannote_fn=_run_pyannote_timeline, embed_fn=_extract_embeddings,
 ) -> dict:
@@ -133,6 +149,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if request["op"] == "extract":
             result = run_extract(request)
+        elif request["op"] == "overlap":
+            result = run_overlap(request)
         elif request["op"] == "rank":
             result = run_rank(Path(request["wav"]), request)
         else:
