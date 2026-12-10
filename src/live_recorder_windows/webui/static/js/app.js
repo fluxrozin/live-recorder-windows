@@ -846,6 +846,12 @@
     tag.textContent = text;
     return tag;
   }
+  function flagMark(text) {
+    const tag = document.createElement("span");
+    tag.className = "flag";
+    tag.textContent = text;
+    return tag;
+  }
   function sampleItem(use, item, meta, marks) {
     const li = document.createElement("li");
     li.className = "sample-item";
@@ -875,9 +881,10 @@
     if (item.short) head.append(sampleChip("idle", "極短"));
     if (use === "voice") {
       if (marks.blocked.has(item.cue_id)) head.append(sampleChip("warn", `重なりが多く登録できません（${marks.blocked.get(item.cue_id)}%）`));
-      if (marks.registered.has(item.cue_id)) head.append(sampleChip("idle", "登録済み"));
+      if (marks.registered.has(item.cue_id)) head.append(flagMark("登録済み"));
     }
-    head.append(sampleChip("idle", marks.heard.has(item.cue_id) ? "試聴済み" : "未試聴"));
+    // 試聴の有無は登録の条件なので、表の行と同じ読みやすい印で示す。
+    head.append(flagMark(marks.heard.has(item.cue_id) ? "試聴済み" : "未試聴"));
 
     const body = document.createElement("div");
     body.className = "sample-item-excerpt sub break-anywhere";
@@ -909,6 +916,7 @@
     removeBtn.dataset.sampleRemove = String(item.cue_id);
     removeBtn.dataset.focusKey = `remove-${use}-${item.cue_id}`;
     removeBtn.textContent = "取り消し";
+    removeBtn.setAttribute("aria-label", `候補 cue#${item.cue_id} を取り消し`);
     controls.append(playBtn, removeBtn);
 
     const main = document.createElement("div");
@@ -916,6 +924,13 @@
     main.append(head, body);
     li.append(main, controls);
     return li;
+  }
+  // 押したボタンが使えなくなる操作では、先にタブのボタンへフォーカスを移す（本文の先頭へ失わない）。
+  function parkPanelFocus(button) {
+    const active = document.activeElement;
+    if (samplePanel && (active === button || active === document.body)) {
+      $(`[data-work-tab="${workTab}"]`, samplePanel)?.focus({ preventScroll: true });
+    }
   }
   function showWorkTab() {
     if (!samplePanel) return;
@@ -1107,6 +1122,7 @@
         const meta = viewerMeta();
         if (!meta) return;
         sampleResetNotice = "";
+        parkPanelFocus(clear);
         saveSampleStore(meta.segmentId, meta.generation || "x", []);
         syncExtendedAssSamples();
         return;
@@ -1128,6 +1144,7 @@
           allow_partial_overwrite: Boolean(meta.protectedComplete && overwriteBox?.checked),
         };
         if (allSegments) payload.all_segments = true;
+        parkPanelFocus(generate);
         sampleSubmitting = true;
         syncExtendedAssSamples();
         actionNotice(`extended-ass:${meta.segmentId}`, "");
@@ -1177,7 +1194,25 @@
     } catch { /* 無視 */ }
     if (storedMode === "work") setMode("work");
     setPanel(storedPanel !== "closed");
+    // キーボード向け：表を通らずに作業パネルへ移り、最後にチェックや試聴をした発話行へ戻れるようにする。
+    let listFocusKey = "";
     viewerRoot.addEventListener("click", (event) => {
+      const acted = event.target.closest(".viewer-main [data-focus-key]");
+      if (acted) listFocusKey = acted.dataset.focusKey;
+      if (event.target.closest("[data-work-skip]")) {
+        setPanel(true);
+        store("lr:viewer-panel", "open");
+        $(`[data-work-tab="${workTab}"]`, viewerRoot)?.focus({ preventScroll: true });
+        $(".work-panel", viewerRoot)?.scrollIntoView({ block: "nearest" });
+        return;
+      }
+      if (event.target.closest("[data-work-return]")) {
+        const main = $(".viewer-main", viewerRoot);
+        const back = (listFocusKey && $(`[data-focus-key="${CSS.escape(listFocusKey)}"]`, main))
+          || $("input:not([disabled]), button:not([data-work-skip]), a[href]", main);
+        back?.focus();
+        return;
+      }
       const mode = event.target.closest("[data-viewer-mode]");
       if (mode) {
         setMode(mode.dataset.viewerMode);
@@ -1233,6 +1268,7 @@
     if (data.voiceOverlap) {
       const meta = viewerMeta();
       if (!meta?.generation) return;
+      parkPanelFocus(target);
       target.disabled = true;
       const result = await voiceRequest("POST", `/api/v1/segments/${encodeURIComponent(data.voiceOverlap)}/voice-overlap`,
         { speech_generation: meta.generation }, `voice:${data.voiceOverlap}`);
@@ -1240,6 +1276,7 @@
     } else if (data.voiceCandidates) {
       const meta = viewerMeta();
       if (!meta?.generation) return;
+      parkPanelFocus(target);
       target.disabled = true;
       const result = await voiceRequest("POST", `/api/v1/segments/${encodeURIComponent(data.voiceCandidates)}/voice-candidates`,
         { speech_generation: meta.generation }, `candidates:${data.voiceCandidates}`);
@@ -1255,6 +1292,7 @@
         ok: "確認して登録する",
       });
       if (!ok) return;
+      parkPanelFocus(target);
       voiceSubmitting = true;
       syncExtendedAssSamples();
       const result = await voiceRequest("POST", `/api/v1/segments/${encodeURIComponent(data.voiceRegister)}/voice-samples`,

@@ -102,6 +102,7 @@
 
   <div class="viewer-body">
     <div class="viewer-main">
+  <button type="button" class="skip skip-work work-only" data-work-skip>作業パネルへ移動</button>
   {% if extended %}
   <div data-region="subtitle-cues" data-src="{{ tlp }}?{{ qs(seg_q, view='extended', q=q, speaker=speaker, op=op, page=page, page_size=size) }}" data-on="speech history comments">{% include "_subtitle_ext_events.html" %}</div>
   {% else %}
@@ -111,6 +112,7 @@
 
     {# 候補の発話は2つの用途で共通。どれを使うかは用途（タブ）ごとに選ぶ。 #}
     <aside class="card work-panel work-only" data-sample-panel="{{ segment_id }}" aria-labelledby="work-title">
+      <button type="button" class="skip skip-work" data-work-return>時系列へ戻る</button>
       <div class="work-head">
         <h2 id="work-title">作業パネル</h2>
         <span class="sub" data-pool-count>候補 0 件</span>

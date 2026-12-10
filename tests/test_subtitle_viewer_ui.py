@@ -307,6 +307,7 @@ def test_unified_timeline_offers_no_checkbox_for_cues_attributed_only_to_other_s
         html = client.get(f"{TL}?seg={seg}").text
         assert pickable(html) == ["2", "3", "4", "5", "6"]
         assert "対象外（別話者 S01）" in html and 'class="other"' in html
+        assert "このバーはマウス操作用です" in html
 
         # 別の世代の拡張ASSは cue 番号が対応しないため使わない
         publish("1-1")
@@ -372,6 +373,12 @@ def test_work_panel_tabs_choose_cues_independently_and_register_only_heard_ones(
                 row(3).check()
                 row(4).check()
                 expect(count("ass")).to_have_text("2")
+                # 表を通らずに作業パネルへ移り、最後にチェックした行へ戻れる
+                page.locator("[data-work-skip]").press("Enter")
+                expect(page.locator('[data-work-tab="ass"]')).to_be_focused()
+                page.locator("[data-work-return]").press("Enter")
+                expect(row(4)).to_be_focused()
+                expect(page.locator('[data-sample-list="ass"] [data-sample-remove="4"]')).to_have_attribute("aria-label", "候補 cue#4 を取り消し")
                 expect(count("voice")).to_have_text("0")
 
                 page.locator('[data-work-tab="voice"]').click()
@@ -385,6 +392,8 @@ def test_work_panel_tabs_choose_cues_independently_and_register_only_heard_ones(
                 expect(register).to_have_text("試聴済みの 1 件を配信者プロファイルに登録")
                 register.click()
                 page.get_by_role("button", name="確認して登録する").click()
+                # 登録ボタンが使えなくなってもフォーカスは作業パネルに残る
+                expect(page.locator('[data-work-tab="voice"]')).to_be_focused()
 
                 page.locator('[data-work-tab="ass"]').click()
                 use("ass", 4).uncheck()

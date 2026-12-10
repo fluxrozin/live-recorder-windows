@@ -8,6 +8,7 @@
 <div class="card timebar">
   <div class="timebar-head">
     <span class="sub">区間の全体（{{ 0|cue }}〜{{ dur|cue }}・クリックでその位置へ移動）</span>
+    <span class="sr-only">このバーはマウス操作用です。キーボードと読み上げでは、下の時系列とページ送りを使ってください。</span>
     <span class="timebar-legend sub" aria-hidden="true">
       <span><i class="timebar-key timebar-key-speech"></i>発話</span>
       {% if bar.speech|selectattr("other")|list %}<span><i class="timebar-key timebar-key-other"></i>別話者の発話</span>{% endif %}
