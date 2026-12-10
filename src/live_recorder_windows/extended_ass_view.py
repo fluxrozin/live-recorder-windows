@@ -9,6 +9,9 @@ import re
 
 _TIME_RE = re.compile(r"^(\d+):(\d{2}):(\d{2})\.(\d{2})$")
 _OTHER_SPEAKER_RE = re.compile(r"^S\d{2}$")
+_BUCKET_RE = re.compile(r"(T01|S0x|UNK)\(n=(\d+),dur=([\d.]+%)\)")
+# `cue#N:理由; segM:cue#N:理由` の1件分（理由の中の `;` は次の識別子が続かなければ理由に含める）
+_SAMPLE_ISSUE_RE = re.compile(r"(?:seg(\d+):)?cue#(\d+):(.*?)(?=; (?:seg\d+:)?cue#\d+:|$)")
 _SPEECH_OPS = {"split": "split", "comp": "partial_complement", "new": "new", "ovl": "overlap"}
 EVENT_SPEAKERS = ("all", "target", "other", "unknown", "unknown_short", "unknown_other", "comment")
 EVENT_OPS = ("all", "edited", "uncertain", "review")
@@ -70,6 +73,20 @@ def _speaker(name: str) -> tuple[str, str | None]:
     return "unknown", None
 
 
+def parse_attribution(summary: str) -> dict | None:
+    """ヘッダーの話者集計行を表示用に分ける。形式が違えば None（呼び出し側は原文を示す）。"""
+    buckets = {name: {"n": int(n), "share": share} for name, n, share in _BUCKET_RE.findall(summary)}
+    if set(buckets) != {"T01", "S0x", "UNK"}:
+        return None
+    fields = dict(re.findall(r"(UNK_short|amb|other_ids)=(\S+)", summary))
+    other_ids = fields.get("other_ids", "none")
+    return {
+        "target": buckets["T01"], "other": buckets["S0x"], "unknown": buckets["UNK"],
+        "unknown_short": _int(fields.get("UNK_short")) or 0, "ambiguous": _int(fields.get("amb")) or 0,
+        "other_ids": "" if other_ids == "none" else other_ids.replace(",", "・"),
+    }
+
+
 def _header(lines: list[str]) -> dict:
     header: dict = {}
     for line in lines:
@@ -84,9 +101,16 @@ def _header(lines: list[str]) -> dict:
             header["partial_reasons"] = body.split("partial_reasons=", 1)[1].strip()
         elif body.startswith("reference_samples="):
             header["reference_samples"] = body.split("=", 1)[1].strip()
-        elif body.startswith("sample_quality_issues=") and body.endswith(" handling=excluded_from_reference"):
-            # 品質異常のサンプルを参照から外して判定した完全版（除外したサンプルと理由）
-            header["sample_excluded"] = body[len("sample_quality_issues="):-len(" handling=excluded_from_reference")].strip()
+        elif body.startswith("sample_quality_issues=") and " handling=" in body:
+            description, handling = body[len("sample_quality_issues="):].rsplit(" handling=", 1)
+            excluded = handling.strip() == "excluded_from_reference"
+            if excluded:
+                # 品質異常のサンプルを参照から外して判定した完全版（除外したサンプルと理由）
+                header["sample_excluded"] = description.strip()
+            header["sample_issues"] = [
+                {"segment_no": _int(match[1]), "cue_id": int(match[2]), "reason": match[3].strip(), "excluded": excluded}
+                for match in _SAMPLE_ISSUE_RE.finditer(description.strip())
+            ]
         elif body.startswith("attribution_summary "):
             header["attribution_summary"] = body[len("attribution_summary "):].strip()
     return header

@@ -1,17 +1,31 @@
 {% set ext = extended_ass %}
 {% set pub = ext.published %}
 {% set att = ext.attempt %}
+{# 公開版の条件と生成結果は拡張ASSの時系列に、有無と鮮度は状態チップに示す。ここは操作に必要なものだけを置く。 #}
+{% set head = pub.header %}
 {# 参照サンプル。同じ録画の別区間から使ったサンプルは「区間N cue#M」と区間を添える。 #}
 {% macro sample_refs(snap) %}{% if snap and (snap.samples or snap.cue_ids) %} · サンプル {% for s in (snap.samples or []) %}{% if not loop.first %}, {% endif %}{% if s.segment_no %}区間{{ s.segment_no }} {% endif %}cue#{{ s.cue_id }}{% else %}{% for cid in snap.cue_ids %}{% if not loop.first %}, {% endif %}cue#{{ cid }}{% endfor %}{% endfor %}{% endif %}{% endmacro %}
-<div class="ext-ass-status-box" aria-label="拡張ASSの公開済み版と最新試行" data-ext-published="{{ 'true' if pub.exists else 'false' }}">
-  <p class="sub">
-    <strong>公開済み拡張ASS：</strong>{% if pub.exists %}{% if pub.kind == "partial" %}部分版{% else %}完全版{% endif %}（{{ pub.published_at|dt }}）{% if pub.needs_regen %} · <strong>再生成必要</strong>{% endif %}{{ sample_refs(pub.snapshot) }}{% else %}なし{% endif %}
-    {# 生成できない理由は「拡張ASSを生成」ボタンの横に出すため、ここでは繰り返さない。 #}
-  </p>
-  {% if att.state != "none" or att.error %}
+<div class="ext-ass-status-box" aria-label="拡張ASSの最新試行と削除" data-ext-published="{{ 'true' if pub.exists else 'false' }}">
+  {# 除外・品質異常の理由は該当サンプルのカードに出す（JSが読む）。 #}
+  {% if head and head.sample_issues and head.speech_generation == speech_generation %}
+  <ul hidden>{% for item in head.sample_issues %}{% if item.segment_no is none %}<li data-sample-issue="{{ item.cue_id }}" data-issue-label="公開版で{{ "除外" if item.excluded else "品質異常" }}：{{ item.reason }}"></li>{% endif %}{% endfor %}</ul>
+  {% endif %}
+  {# 完全版を保護して部分結果を公開しなかったときは、公開中の版を試行と並べて示す。 #}
+  {% if ext.protected_existing_complete %}
+  <p class="sub"><strong>公開中の拡張ASS：</strong>完全版（{{ pub.published_at|dt }}）{{ sample_refs(pub.snapshot) }}</p>
+  {% endif %}
+  {# 成功して公開された試行は状態チップと時系列で分かるため、出さない。 #}
+  {% if att.error or att.state not in ("none", "completed") %}
   <p class="sub">
     <strong>最新試行：</strong>{{ att.state|ext_ass }}{% if att.updated_at %}（{{ att.updated_at|dt }}）{% endif %}{{ sample_refs(att.snapshot) }}{% if ext.protected_existing_complete %} · <strong>既存の完全版を保護しているため未公開</strong>{% endif %}{% if att.error %} · 理由：{{ att.error }}{% endif %}
   </p>
+  {# 公開された試行の条件は上の公開版と同じなので、公開に至っていない試行だけに出す。 #}
+  {% if att.snapshot and (att.state not in ("completed", "partial") or ext.protected_existing_complete) %}
+  <dl class="ext-result" data-ext-result="attempt">
+    {% if att.snapshot.speech_from_last_good is defined %}<div><dt>試行の入力 音声SRT</dt><dd>{{ "前回正常版" if att.snapshot.speech_from_last_good else "生成時の最新版" }}</dd></div>{% endif %}
+    {% if att.snapshot.sync_offset_ms is defined %}<div><dt>試行のコメント補正</dt><dd><span class="num">{{ att.snapshot.sync_offset_ms }}</span> ms</dd></div>{% endif %}
+  </dl>
+  {% endif %}
   {% endif %}
   {% if pub.exists %}
   <div class="actions">

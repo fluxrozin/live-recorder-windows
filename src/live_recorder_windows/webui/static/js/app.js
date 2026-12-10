@@ -363,7 +363,7 @@
           syncExtendedAssSamples();
         }
         // 配信者プロファイルの状況・候補と、候補一覧の表示を戻す。
-        if (name === "subtitle-voice" || name === "subtitle-candidates") syncExtendedAssSamples();
+        if (name === "subtitle-ext-status" || name === "subtitle-voice" || name === "subtitle-candidates") syncExtendedAssSamples();
         if (name === "streamer-panel") paintSpeech();
         tick();
       }
@@ -886,6 +886,16 @@
     // 試聴の有無は登録の条件なので、表の行と同じ読みやすい印で示す。
     head.append(flagMark(marks.heard.has(item.cue_id) ? "試聴済み" : "未試聴"));
 
+    // 公開版で除外・品質異常になった理由は、選び直す対象のカードに出す。
+    let issue = null;
+    if (use === "ass" && marks.issues.has(item.cue_id)) {
+      issue = document.createElement("div");
+      issue.className = "flag flag-warn sample-issue";
+      issue.id = `sample-issue-${item.cue_id}`;
+      issue.textContent = marks.issues.get(item.cue_id);
+      box.setAttribute("aria-describedby", issue.id);
+    }
+
     const body = document.createElement("div");
     body.className = "sample-item-excerpt sub break-anywhere";
     body.textContent = item.excerpt || "";
@@ -921,7 +931,7 @@
 
     const main = document.createElement("div");
     main.className = "sample-item-main";
-    main.append(head, body);
+    main.append(head, ...(issue ? [issue] : []), body);
     li.append(main, controls);
     return li;
   }
@@ -952,6 +962,7 @@
       const marks = {
         blocked: voiceBlocked(meta), registered: voiceRegistered(),
         heard: heardCues(meta.segmentId, meta.generation),
+        issues: new Map($$("[data-sample-issue]", samplePanel).map((node) => [Number(node.dataset.sampleIssue), node.dataset.issueLabel])),
       };
 
       setText($("[data-pool-count]", samplePanel), `候補 ${items.length} 件`);
@@ -966,6 +977,7 @@
         meta.generation,
         items.map((item) => `${item.cue_id}:${item.ass ? 1 : 0}${item.voice ? 1 : 0}`).join(","),
         [...marks.blocked].join(","), [...marks.registered].join(","), [...marks.heard].join(","),
+        [...marks.issues].join(","),
       ].join("|");
       if (listSig !== lastSampleListSig) {
         lastSampleListSig = listSig;

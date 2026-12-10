@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import re
 import wave
 from datetime import UTC, datetime
@@ -121,6 +122,57 @@ def _publish_extended(engine, recording, body: bytes, **extra):
     return path
 
 
+def test_extended_view_shows_the_generation_result_and_work_panel_keeps_only_operations(tmp_path):
+    service, engine, recording = _make_service(tmp_path, 18269)
+    try:
+        _seed_segment(engine, recording, srt_text=SAMPLE_SRT)
+        seg = "b" * 32
+        client = TestClient(service.app, base_url="http://127.0.0.1:18269")
+        reason = "コメント未収録（収集状態=失敗）"
+        path = _publish_extended(engine, recording, render_extended_ass(
+            meta=_meta(
+                result_kind="partial", partial_reasons=[reason], sample_issues_excluded=True,
+                sample_quality_issues=[{"cue_id": 3, "reason": "声の一致度が低い"}],
+            ),
+            speech_events=[ExtendedSpeechEvent("E0001", 1000, 2000, "本文", standard_cue_id=1, speaker_role="target_candidate", speaker_id="T01")],
+            note_events=[], comment_events=[], width=1920, height=1080, ass_settings=ASS_SETTINGS,
+        ), ass_partial=True, ass_state="partial", ass_published_snapshot_json=json.dumps({"cue_ids": [3]}))
+
+        viewer = client.get(f"{TL}?seg={seg}&view=extended").text
+        summary = viewer.split('class="kv2 ext-summary"')[1].split("</dl>")[0]
+        for text in ("<strong>部分版</strong>", "cue#3", "cue#3：声の一致度が低い", reason, "生成時の最新版",
+                     '生成時 <span class="num">250</span> ms', "対象話者（T01）", "1 件 · 100.0%", "話者不明"):
+            assert text in summary
+        assert "T01(n=" not in summary  # 集計行は項目に分けて示す
+
+        # 作業パネルは版の条件と生成結果を繰り返さない
+        panel_url = f"{TLP}/status?seg={seg}&part=ext"
+        panel = client.get(panel_url).text
+        for moved in ("公開済み拡張ASS：", "生成時の最新版", "対象話者（T01）", reason, 'data-ext-result="attempt"'):
+            assert moved not in panel
+        assert "最新試行：" in panel and "data-delete-extended-ass" in panel
+        with engine.begin() as conn:
+            conn.execute(segments.update().where(segments.c.id == seg).values(ass_partial=False, ass_state="completed"))
+        assert "最新試行：" not in client.get(panel_url).text
+        # 公開に至っていない試行は、その入力条件を公開版と別に示す
+        with engine.begin() as conn:
+            conn.execute(segments.update().where(segments.c.id == seg).values(
+                ass_state="failed", ass_error="失敗の理由",
+                ass_attempt_snapshot_json=json.dumps({"speech_from_last_good": True, "sync_offset_ms": -40, "cue_ids": [3]}),
+            ))
+        panel = client.get(panel_url).text
+        attempt = panel.split('data-ext-result="attempt"')[1].split("</dl>")[0]
+        assert "前回正常版" in attempt and '<span class="num">-40</span> ms' in attempt
+
+        path.unlink()  # 所有を照合できないときは内容を出さず、その旨を示す
+        viewer = client.get(f"{TL}?seg={seg}&view=extended").text
+        summary = viewer.split('class="kv2 ext-summary"')[1].split("</dl>")[0]
+        assert "cue#3" in summary and "生成時の最新版" not in summary and reason not in summary
+        assert "拡張ASSファイルを確認できません" in viewer
+    finally:
+        engine.dispose()
+
+
 def test_viewer_extended_view_reads_owned_file_and_filters(tmp_path):
     service, engine, recording = _make_service(tmp_path, 18261)
     try:
@@ -156,6 +208,8 @@ def test_viewer_extended_view_reads_owned_file_and_filters(tmp_path):
         assert 'data-ext-published="true"' in client.get(f"{TLP}/status?seg={seg}&part=ext").text
 
         ext = client.get(f"{TL}?seg={seg}&view=extended").text
+        # 補正の操作は統合タイムラインだけ。拡張ASSはファイルの固定値なので出さない
+        assert 'data-tool="sync"' not in ext and 'data-tool="sync"' in client.get(f"{TL}?seg={seg}").text
         assert "時系列（拡張ASS）" in ext
         assert "T01 候補" in ext and "S02 候補" in ext and "T01 サンプル" in ext and "話者不明" in ext
         assert "元の標準cue#1：前半です後半です" in ext
@@ -166,7 +220,8 @@ def test_viewer_extended_view_reads_owned_file_and_filters(tmp_path):
         assert "data-sync-offset" not in ext and 'id="cue-speaker"' in ext
 
         target = client.get(f"{TLP}?seg={seg}&view=extended&speaker=target").text
-        assert "T01 候補" in target and "S02 候補" not in target and "話者不明" not in target
+        rows = target.split("<tbody>")[1]  # 時系列の上の要約は絞り込みに依らない
+        assert "T01 候補" in rows and "S02 候補" not in rows and "話者不明" not in rows
         edited = client.get(f"{TLP}?seg={seg}&view=extended&op=edited").text
         assert "サンプル発話" not in edited and "うん" in edited
 
@@ -314,6 +369,56 @@ def test_unified_timeline_offers_no_checkbox_for_cues_attributed_only_to_other_s
         html = client.get(f"{TL}?seg={seg}").text
         assert pickable(html) == ["1", "2", "3", "4", "5", "6"] and "対象外（別話者" not in html
     finally:
+        engine.dispose()
+
+
+def test_work_panel_puts_each_exclusion_reason_on_its_sample_card(tmp_path, browser_port):
+    from playwright.sync_api import expect, sync_playwright
+
+    service, engine, recording = _make_service(tmp_path, browser_port)
+    _, generation, _ = _seed_segment(engine, recording, srt_text=SAMPLE_SRT)
+    _publish_extended(engine, recording, render_extended_ass(
+        meta=_meta(
+            speech_generation=generation, sample_issues_excluded=True,
+            sample_quality_issues=[
+                {"cue_id": 3, "reason": "声の変化; 混線が疑われます"},
+                {"cue_id": 4, "segment_no": 2, "reason": "別区間の理由"},
+            ],
+        ),
+        speech_events=[ExtendedSpeechEvent("E0001", 1000, 2000, "本文", standard_cue_id=1, speaker_role="target_candidate", speaker_id="T01")],
+        note_events=[], comment_events=[], width=1920, height=1080, ass_settings=ASS_SETTINGS,
+    ), ass_attempt_snapshot_json=json.dumps({"speech_generation": generation, "cue_ids": [3]}))
+    server, thread = _serve(service)
+    try:
+        with sync_playwright() as p:
+            browser = None
+            for launch_kwargs in ({"channel": "chrome", "args": ["--no-sandbox"]}, {"channel": "msedge", "args": ["--no-sandbox"]}, {}):
+                try:
+                    browser = p.chromium.launch(**launch_kwargs)
+                    break
+                except Exception:
+                    continue
+            if browser is None:
+                pytest.skip("No Playwright Chromium/Chrome/Edge browser available")
+            try:
+                page = browser.new_page()
+                errors: list[str] = []
+                page.on("pageerror", lambda exc: errors.append(str(exc)))
+                page.goto(f"http://127.0.0.1:{browser_port}{TL}?seg={'b' * 32}")
+                page.locator('[data-viewer-mode="work"]').click()
+                card = page.locator('[data-sample-list="ass"] [data-sample-cue="3"]')
+                expect(card.locator(".sample-issue")).to_have_text("公開版で除外：声の変化; 混線が疑われます")
+                expect(page.locator('[data-sample-list="voice"] .sample-issue')).to_have_count(0)
+                expect(page.locator("[data-region='subtitle-ext-status']")).not_to_contain_text("別区間の理由")
+                page.goto(f"http://127.0.0.1:{browser_port}{TL}?seg={'b' * 32}&view=extended")
+                expect(page.locator(".ext-summary")).to_contain_text("区間2 cue#4：別区間の理由")
+
+                assert errors == []
+            finally:
+                browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
         engine.dispose()
 
 

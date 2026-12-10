@@ -151,6 +151,7 @@ def test_render_extended_ass_contract_and_header(metadata_kib: int):
         "timeline_shift_enabled": "true",
         "result_kind": "partial",
         "partial_reasons": "テスト部分理由",
+        "sample_issues": [{"segment_no": None, "cue_id": 2, "reason": "別話者混入疑い", "excluded": False}],
     }
     header = script_info.decode("utf-8-sig").splitlines()
     assert "; 録画と時刻の基準" in header

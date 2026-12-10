@@ -7,18 +7,28 @@
 {% set OP = {"split": "分割", "partial_complement": "部分補完", "new": "新規補完", "overlap": "重複発話"} %}
 <section class="panel panel-flush" aria-labelledby="cues-title">
   <div class="panel-head"><h2 id="cues-title">時系列（拡張ASS）</h2><span class="muted">全 {{ ext_total|num }} 件 · 発話 {{ ext_speech_total|num }} · コメント {{ ext_comment_total|num }}</span></div>
-  {% if ext_reason == "ok" %}
-  <div class="ext-conditions" aria-label="表示中の拡張ASSの条件">
-    <span><strong>公開済み {{ "部分版" if head.result_kind == "partial" else "完全版" }}</strong>（{{ pub.published_at|dt }}）</span>
-    {% if pub.snapshot and (pub.snapshot.samples or pub.snapshot.cue_ids) %}<span>参照サンプル {% for s in (pub.snapshot.samples or []) %}{% if not loop.first %}, {% endif %}{% if s.segment_no %}区間{{ s.segment_no }} {% endif %}cue#{{ s.cue_id }}{% else %}{% for cid in pub.snapshot.cue_ids %}{% if not loop.first %}, {% endif %}cue#{{ cid }}{% endfor %}{% endfor %}</span>{% endif %}
-    <span>入力 音声SRT：{{ "前回正常版" if head.speech_from_last_good == "true" else "生成時の最新版" }}</span>
-    {% if head.sync_offset_ms is defined %}<span>コメント補正：生成時 <span class="num">{{ head.sync_offset_ms }}</span> ms（ファイル固定）</span>{% endif %}
-    {% if head.sample_excluded %}<span>参照から除外したサンプル：{{ head.sample_excluded }}</span>{% endif %}
-    {% if head.attribution_summary %}<span>話者集計：<span class="num">{{ head.attribution_summary }}</span></span>{% endif %}
-    {% if head.result_kind == "partial" and head.partial_reasons and head.partial_reasons != "none" %}<span>部分結果の理由：{{ head.partial_reasons }}</span>{% endif %}
-  </div>
+  {% if pub.exists %}
+  {# 公開版の条件と生成結果。作業パネルでは繰り返さない。版と参照サンプルはDBから、ほかは照合できたファイルから出す。 #}
+  <dl class="kv2 ext-summary" aria-label="表示中の拡張ASSの条件">
+    <div><dt>公開版</dt><dd><strong>{{ "部分版" if pub.kind == "partial" else "完全版" }}</strong>（{{ pub.published_at|dt }}）</dd></div>
+    {% if pub.snapshot and (pub.snapshot.samples or pub.snapshot.cue_ids) %}<div><dt>参照サンプル</dt><dd>{% for s in (pub.snapshot.samples or []) %}{% if not loop.first %}, {% endif %}{% if s.segment_no %}区間{{ s.segment_no }} {% endif %}cue#{{ s.cue_id }}{% else %}{% for cid in pub.snapshot.cue_ids %}{% if not loop.first %}, {% endif %}cue#{{ cid }}{% endfor %}{% endfor %}</dd></div>{% endif %}
+    {% if head.sample_issues %}<div><dt>{{ "除外サンプル" if head.sample_issues[0].excluded else "品質異常" }}</dt><dd><ul>
+      {% for item in head.sample_issues %}<li>{% if item.segment_no %}区間{{ item.segment_no }} {% endif %}cue#{{ item.cue_id }}：{{ item.reason }}</li>{% endfor %}
+    </ul></dd></div>{% endif %}
+    {% if head.result_kind == "partial" and head.partial_reasons and head.partial_reasons != "none" %}<div><dt>部分結果の理由</dt><dd>{{ head.partial_reasons }}</dd></div>{% endif %}
+    {% if head %}<div><dt>入力 音声SRT</dt><dd>{{ "前回正常版" if head.speech_from_last_good == "true" else "生成時の最新版" }}</dd></div>{% endif %}
+    {% if head.sync_offset_ms is defined %}<div><dt>コメント補正</dt><dd>生成時 <span class="num">{{ head.sync_offset_ms }}</span> ms（ファイル固定）</dd></div>{% endif %}
+    {% set who = ext_attribution %}
+    {% if who %}<div><dt>話者の内訳</dt><dd><ul>
+      <li>対象話者（T01）：<span class="num">{{ who.target.n|num }} 件 · {{ who.target.share }}</span></li>
+      <li>その他の話者{% if who.other_ids %}（{{ who.other_ids }}）{% endif %}：<span class="num">{{ who.other.n|num }} 件 · {{ who.other.share }}</span></li>
+      <li>話者不明：<span class="num">{{ who.unknown.n|num }} 件 · {{ who.unknown.share }}</span>{% if who.unknown_short %}（うち短発話 <span class="num">{{ who.unknown_short|num }}</span> 件）{% endif %}</li>
+      {% if who.ambiguous %}<li>競合した発話：<span class="num">{{ who.ambiguous|num }}</span> 件</li>{% endif %}
+    </ul><span class="sub">機械推定。割合は発話時間の合計に対する値です。</span></dd></div>
+    {% elif head.attribution_summary %}<div><dt>話者集計</dt><dd class="num">{{ head.attribution_summary }}</dd></div>{% endif %}
+  </dl>
   {% if pub.needs_regen %}<p class="ext-stale" role="note">この拡張ASSは旧版です。音声SRT・コメントSRT・同期補正が更新されたため、現在の字幕とは内容が異なる場合があります（再生成必要）。</p>{% endif %}
-  <p class="sub ext-note">話者「T01 候補」は機械推定で、本人と確認されたものではありません。</p>
+  {% if ext_reason == "ok" %}<p class="sub ext-note">話者「T01 候補」は機械推定で、本人と確認されたものではありません。</p>{% endif %}
   {% endif %}
   {% if ext_rows %}
   <div class="table-wrap" data-preserve-scroll="ext-events" tabindex="0" role="region" aria-label="表（横にスクロールできます）">

@@ -57,14 +57,13 @@
     </div>
   </form>
 
+  {# 拡張ASSは生成時の補正で固定されたファイルなので、補正の操作は統合タイムラインだけに置く。 #}
+  {% if not extended %}
   <div class="viewer-tools work-only">
     <details class="tool" data-tool="sync"{{ ' open' if previewing }}>
       <summary class="btn btn-sm"><span class="tool-name" id="sync-title">コメントの時刻補正</span><span class="tool-val">保存済み <span class="num" data-sync-saved-label>{{ saved_offset|num }}</span> ms</span>{% if previewing %}<span class="pill accent">未保存</span>{% endif %}</summary>
       <div class="tool-body card">
         <div data-region="subtitle-sync-basis" data-src="{{ tlp }}/status?seg={{ segment_id }}&part=sync" data-on="speech history comments">{% include "_subtitle_sync_basis.html" %}</div>
-        {% if extended %}
-        <p class="sub">拡張ASSは生成時の補正で固定されたファイルを表示しているため、補正のプレビューと保存は <a href="{{ tl }}?{{ qs(seg_q) }}">統合タイムライン</a> で行います。</p>
-        {% else %}
         <form class="sync-form" id="sync-form-{{ segment_id }}" aria-label="コメント同期補正">
           <div class="sync-row">
             <div class="field"><label for="sync-{{ segment_id }}">補正（ms）</label>
@@ -94,11 +93,11 @@
           <p class="sub" id="sync-help-{{ segment_id }}">＋で遅らせ、−で早めます。音声の時刻とファイルは変わりません。</p>
           <div class="field-error" data-action-notice="sync:{{ segment_id }}" role="status" hidden></div>
         </form>
-        {% endif %}
       </div>
     </details>
 
   </div>
+  {% endif %}
 
   <div class="viewer-body">
     <div class="viewer-main">

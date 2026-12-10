@@ -54,7 +54,7 @@ from .extended_ass_render import (
     render_extended_ass,
 )
 from .extended_ass_render import allocate_comment_lane as _allocate_comment_lane
-from .extended_ass_view import filter_events, parse_extended_ass
+from .extended_ass_view import filter_events, parse_attribution, parse_extended_ass
 from .files import (
     checked_local_path,
     file_identity,
@@ -3418,6 +3418,13 @@ class SubtitlePipeline:
         delta = media_write_delta_ms(seg["started_at"], seg["last_write_at"], seg["duration_ms"])
         saved_offset = int(seg["sync_offset_ms"] or 0)
         seg_dict = dict(seg)
+        extended_ass = _extended_ass_summary(
+            seg_dict, speech_cue_total=len(speech_cues), speech_gen=speech_gen, session_active=session_active,
+        )
+        if extended_ass["published"]["exists"]:
+            # 作業パネルの生成結果は公開済みファイルのヘッダーが正本。所有を照合できなければ出さない
+            parsed = _read_extended_ass(seg["ass_path"], seg["ass_volume_id"], seg["ass_file_id"])
+            extended_ass["published"]["header"] = parsed["header"] if parsed else None
         return {
             "segment": seg_dict,
             "rows": timeline[start_idx:start_idx + size],
@@ -3442,9 +3449,7 @@ class SubtitlePipeline:
             "speech_cue_total": len(speech_cues),
             "other_speaker_cues": other_speakers,
             "timebar": timebar,
-            "extended_ass": _extended_ass_summary(
-                seg_dict, speech_cue_total=len(speech_cues), speech_gen=speech_gen, session_active=session_active,
-            ),
+            "extended_ass": extended_ass,
             "restore_samples": _restorable_samples(seg_dict, speech_cues, speech_gen, overlapping_cues),
             "siblings": siblings,
         }
@@ -3508,6 +3513,7 @@ class SubtitlePipeline:
             "ext_reason": reason,
             "ext_generation": extended_ass_generation(seg) if parsed else None,
             "ext_header": header,
+            "ext_attribution": parse_attribution(header.get("attribution_summary", "")),
             "ext_rows": rows,
             "ext_total": len(filtered),
             "ext_speech_total": sum(1 for e in events if e["kind"] == "speech"),
