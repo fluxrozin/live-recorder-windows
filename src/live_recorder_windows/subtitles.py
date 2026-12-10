@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import wave
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -106,6 +107,8 @@ EXTENDED_ASS_MIN_SAMPLES = 1
 EXTENDED_ASS_MAX_SAMPLES = 20
 EXTENDED_ASS_SAMPLE_SHORT_MS = 1_500
 EXTENDED_ASS_SAMPLE_MAX_MS = PREVIEW_MAX_MS
+# 品質検査（evaluate_sample_quality）と同じ混線しきい値。分析済みでこれ以上の発話は「サンプル向き」から外す
+SAMPLE_OVERLAP_LIMIT = 0.35
 EXTENDED_ASS_GPU_RETRY_SECONDS = 2.0
 # GPU遅延の再投入が続いても recover_pending を飢餓させない最大間隔（通常のキュー待機上限と同じ）
 _RECOVER_PENDING_MAX_INTERVAL_SECONDS = 5.0
@@ -118,6 +121,57 @@ _QUEUE_PRIORITY = {"__stop__": 0, "extended_ass": 1, "ass": 2, "speech": 3}
 # 利用者の取消（待機中）・中止（処理中）は新しい状態を作らず failed とこの理由で記録する
 USER_CANCELLED_REASON = "利用者が取り消しました"
 USER_ABORTED_REASON = "利用者が中止しました"
+
+TIMELINE_KINDS = ("all", "comment", "speech")
+TIMELINE_TAGS = (
+    "all",
+    "review",
+    "low_confidence",
+    "unaligned",
+    "no_speech",
+    "anomaly",
+    "sample_recommended",
+    "other_speaker",
+    "voice_blocked",
+    "too_long",
+    "short",
+    "overlaps",
+    "in_gap",
+    "used_received",
+    "outside",
+)
+
+
+def _matches_timeline_tag(item: dict, tag: str) -> bool:
+    if tag == "all":
+        return True
+    if item["kind"] == "speech":
+        if tag == "review":
+            return bool(item.get("review"))
+        if tag in {"low_confidence", "unaligned", "no_speech", "anomaly"}:
+            return tag in (item.get("review") or ())
+        if tag == "sample_recommended":
+            return bool(item.get("sample_recommended"))
+        if tag == "other_speaker":
+            return bool(item.get("other_speaker"))
+        if tag == "voice_blocked":
+            return bool(item.get("voice_blocked_pct"))
+        if tag == "too_long":
+            return bool(item.get("too_long_for_sample"))
+        if tag == "short":
+            return bool(item.get("short_for_sample"))
+        if tag == "overlaps":
+            return bool(item.get("overlaps_other_cue"))
+        return False
+    if item["kind"] == "comment":
+        if tag == "in_gap":
+            return bool(item.get("in_gap"))
+        if tag == "used_received":
+            return bool(item.get("used_received"))
+        if tag == "outside":
+            return not item.get("in_file") and not item.get("in_gap")
+        return False
+    return False
 _CANCEL_COLUMNS = {
     "speech": ("speech_state", "speech_error", "speech_updated_at"),
     "extended_ass": ("ass_state", "ass_error", "ass_updated_at"),
@@ -316,7 +370,55 @@ def read_transcript(seg) -> list[dict] | None:
 
 
 # 発話ごとの付帯情報。words は [[開始ms, 終了ms, 語], ...]。以前の行には無い。
-_CUE_DETAIL_KEYS = ("timing_source", "timing_aligner", "quality_flags", "no_speech_prob", "compression_ratio", "words")
+_CUE_DETAIL_KEYS = (
+    "timing_source", "timing_aligner", "quality_flags", "no_speech_prob", "compression_ratio", "words", "overlap_ratio",
+)
+
+
+def read_transcript_overlaps(seg) -> tuple[dict[int, float], bool]:
+    """保存済み transcript_json から各発話の重なり率と、30秒以下の全発話が計測済みかを返す。"""
+    cues = read_transcript(seg) or []
+    ratios: dict[int, float] = {}
+    for cue in cues:
+        idx = cue.get("index")
+        ratio = cue.get("overlap_ratio")
+        if isinstance(idx, int) and isinstance(ratio, (int, float)):
+            ratios[idx] = float(ratio)
+    measurable = [
+        cue for cue in cues
+        if isinstance(cue.get("index"), int) and 0 < int(cue.get("end_ms", 0)) - int(cue.get("start_ms", 0)) <= EXTENDED_ASS_SAMPLE_MAX_MS
+    ]
+    all_measured = bool(measurable) and all(int(cue["index"]) in ratios for cue in measurable)
+    return ratios, all_measured
+
+
+def save_transcript_overlaps(engine, segment_id: str, generation: str, ratios: dict[int, float]) -> bool:
+    """発話ごとの重なり率を、同一世代の transcript_json へ永続化する（世代番号は変えない）。"""
+    if not ratios or not generation:
+        return False
+    with engine.begin() as connection:
+        row = connection.execute(
+            sa.select(segments.c.transcript_json, segments.c.transcript_generation).where(segments.c.id == segment_id)
+        ).mappings().first()
+        if row is None or row["transcript_generation"] != generation or row["transcript_json"] is None:
+            return False
+        cues = json.loads(row["transcript_json"])
+        changed = False
+        for cue in cues:
+            idx = cue.get("index")
+            if isinstance(idx, int) and idx in ratios:
+                value = round(float(ratios[idx]), 4)
+                if cue.get("overlap_ratio") != value:
+                    cue["overlap_ratio"] = value
+                    changed = True
+        if not changed:
+            return True
+        updated = connection.execute(
+            segments.update()
+            .where(segments.c.id == segment_id, segments.c.transcript_generation == generation)
+            .values(transcript_json=json.dumps(cues, ensure_ascii=False, separators=(",", ":")))
+        )
+        return updated.rowcount > 0
 
 
 def _plain_cue(cue: dict) -> dict:
@@ -1807,9 +1909,96 @@ class SubtitlePipeline:
                     c.get("timing_aligner") == speech_realign.ALIGNER_LABEL for c in cues
                 ):
                     reason = ""
+            if self.settings["subtitles"]["speech"].get("auto_overlap_check") and cues and not halt.is_set():
+                try:
+                    cues = self._measure_cue_overlaps(wav, cues, segment_id, halt, timeout)
+                except MediaInterrupted as exc:
+                    return "interrupted", [], str(exc)
             if halt.is_set():
                 return "interrupted", [], "停止要求により音声認識を中断しました"
             return "completed", cues, reason
+
+    def _measure_cue_overlaps(
+        self, wav: Path, cues: list[dict], segment_id: str, halt, timeout: float,
+    ) -> list[dict]:
+        """文字起こし直後の同じWAVへ pyannote-seg-3 を1回通し、各発話の重なり率を付与する。未取得・失敗時はスキップ。"""
+        if halt.is_set():
+            raise MediaInterrupted("停止要求により重なり自動検査を中断しました")
+        if self.models is None or not self.models.is_ready("pyannote-seg-3"):
+            logger.info("重なり自動検査をスキップします segment=%s 理由=pyannote-seg-3未取得", segment_id)
+            return cues
+        targets = [
+            {"index": idx, "start_ms": int(cue["start_ms"]), "end_ms": int(cue["end_ms"])}
+            for idx, cue in enumerate(cues)
+            if int(cue["end_ms"]) > int(cue["start_ms"])
+        ]
+        if not targets:
+            return cues
+        py_meta = ALLOWED_MODELS["pyannote-seg-3"]
+        request_payload = {
+            "op": "overlap_timeline",
+            "wav": str(wav),
+            "cues": targets,
+            "pyannote_model_file": str(self.models.model_file_path("pyannote-seg-3")),
+            "pyannote_sha256": py_meta["sha256"]["onnx/model.onnx"],
+        }
+        started = time.monotonic()
+        try:
+            payload = self._run_overlap_child(wav, request_payload, segment_id, halt, timeout)
+        except MediaInterrupted:
+            raise
+        except Exception as exc:
+            logger.warning("重なり自動検査に失敗したためスキップします segment=%s: %s", segment_id, exc)
+            return cues
+        ratios = {
+            int(item["key"]): round(float(item["overlap_ratio"]), 4)
+            for item in payload.get("items") or ()
+            if isinstance(item, dict) and "key" in item and "overlap_ratio" in item
+        }
+        elapsed_ms = round((time.monotonic() - started) * 1000)
+        logger.info("重なり自動検査 segment=%s cues=%s elapsed_ms=%s", segment_id, len(ratios), elapsed_ms)
+        return [{**cue, "overlap_ratio": ratios[idx]} if idx in ratios else cue for idx, cue in enumerate(cues)]
+
+    def _run_overlap_child(
+        self, wav: Path, request_payload: dict, segment_id: str, halt, timeout: float,
+    ) -> dict:
+        """隔離子プロセス `profile_worker`（CPU・完全オフライン）で区間全体の重なり率を算出する。"""
+        req_file = wav.with_name("overlap-request.json")
+        res_file = wav.with_name("overlap-result.json")
+        err_file = wav.with_name("overlap-stderr.txt")
+        req_file.write_text(json.dumps(request_payload, ensure_ascii=False), encoding="utf-8")
+        job = Job()
+        deadline = time.monotonic() + timeout
+        try:
+            with err_file.open("wb") as stderr_fp:
+                proc = subprocess.Popen(
+                    [sys.executable, "-I", "-X", "utf8", "-m", "live_recorder_windows.profile_worker",
+                     str(req_file), str(res_file)],
+                    stdout=subprocess.DEVNULL, stderr=stderr_fp, env=child_environment(),
+                    creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS,
+                )
+                job.attach(proc)
+                while proc.poll() is None:
+                    if halt.is_set() or time.monotonic() >= deadline:
+                        job.close()
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                        if halt.is_set():
+                            raise MediaInterrupted("停止要求により重なり自動検査を中断しました")
+                        raise RuntimeError("期限を超過しました")
+                    halt.wait(0.1)
+        finally:
+            if job.handle:
+                job.close()
+        if proc.returncode != 0 or not res_file.is_file():
+            tail = err_file.read_bytes()[-400:].decode("utf-8", errors="replace").strip() if err_file.is_file() else ""
+            raise RuntimeError(stored_reason(tail or f"終了コード {proc.returncode}"))
+        payload = json.loads(res_file.read_bytes().decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise RuntimeError("応答形式が不正です")
+        return payload
 
     # ------------------------------------------------------------ 字幕の時刻合わせ（#subtitle-alignment）
     def _align_cue_times(
@@ -3242,15 +3431,18 @@ class SubtitlePipeline:
         return hits
 
     def read_timeline(
-        self, segment_id: str, *, query: str = "", kind: str = "all", page: int = 1, size: int = 50,
+        self, segment_id: str, *, query: str = "", kind: str = "all", tag: str = "all", page: int = 1, size: int = 50,
         preview_offset: int | None = None, preview_use_shifts: bool | None = None, at_ms: int | None = None,
-        include_rows: bool = True,
+        include_rows: bool = True, include_comment_count: bool = False,
+        voice_blocked: Callable[[str | None], dict[int, int]] | None = None,
     ) -> dict | None:
         """コメント原文と管理済み音声SRTを、ファイルを書かずに1本の時刻順へ読む。
 
         at_ms を渡すと、その再生位置以降の最初の行を含むページを返し、その行に anchor を付ける。
-        include_rows=False のときは状態バー・拡張ASS表示向けに行配列とコメント配置を省略する。
+        include_rows=False のときは状態バー・拡張ASS表示向けに行配列とタイムバーを省略する。
+        include_comment_count=True のときは状態チップ用にコメントSRT件数だけを時刻列から算出する。
         """
+        need_placements = include_rows or include_comment_count
         with self.engine.connect() as connection:
             seg = connection.execute(
                 sa.select(
@@ -3266,11 +3458,19 @@ class SubtitlePipeline:
                 comment_rows = connection.execute(
                     sa.select(comments).where(comments.c.session_id == seg["session_id"]).order_by(comments.c.id.asc())
                 ).all()
+            elif include_comment_count:
+                comment_rows = connection.execute(
+                    sa.select(comments.c.id, comments.c.posted_at, comments.c.received_at)
+                    .where(comments.c.session_id == seg["session_id"])
+                    .order_by(comments.c.id.asc())
+                ).all()
+            else:
+                comment_rows = []
+            if need_placements:
                 overrides = {segment_id: preview_offset} if preview_offset is not None else None
                 shift_overrides = {segment_id: bool(preview_use_shifts)} if preview_use_shifts is not None else None
                 clocks = self._clocks_for(connection, [seg["session_id"]], overrides, shift_overrides).get(seg["session_id"], [])
             else:
-                comment_rows = []
                 clocks = []
             siblings = self._sibling_segments(connection, seg["session_id"])
             session_active = self._session_has_active_extended_ass(connection, seg["session_id"])
@@ -3283,13 +3483,13 @@ class SubtitlePipeline:
         shifts = parse_timeline_shifts(seg["timeline_shifts_json"])
         active_shifts = shifts if effective_use_shifts else ()
         display_ms = round(self.settings["subtitles"]["comments"]["comment_srt_duration_seconds"] * 1000)
-        placements = [item for item in place_comments(comment_rows, clocks, display_ms) if item.segment_id == segment_id] if include_rows else []
-        by_id = {row.id: row for row in comment_rows}
+        placements = [item for item in place_comments(comment_rows, clocks, display_ms) if item.segment_id == segment_id] if need_placements else []
+        by_id = {row.id: row for row in comment_rows} if include_rows else {}
         timeline: list[dict] = []
         received_fallback = 0
         outside = 0
         gap_excluded = 0
-        for item in placements:
+        for item in (placements if include_rows else ()):
             row = by_id.get(item.comment_id)
             if row is None:
                 continue
@@ -3335,6 +3535,7 @@ class SubtitlePipeline:
         overlapping_cues = _overlapping_cue_indices(speech_cues)
         speech_gen = speech_generation(seg) if speech_cues else None
         other_speakers = _other_speaker_cues(seg, speech_gen)
+        blocked_map = voice_blocked(speech_gen) if (include_rows and voice_blocked and speech_gen) else {}
         # 位置移動用のタイムバー。絞り込みとページに依らず区間全体を示す
         timebar = {
             "duration_ms": int(seg["duration_ms"]),
@@ -3350,9 +3551,18 @@ class SubtitlePipeline:
         for cue in (speech_cues if include_rows else ()):
             absolute = started + timedelta(milliseconds=media_to_wall_offset(int(cue["start_ms"]), active_shifts))
             cue_duration = int(cue["end_ms"]) - int(cue["start_ms"])
-            overlaps = int(cue["index"]) in overlapping_cues
+            cue_idx = int(cue["index"])
+            overlaps = cue_idx in overlapping_cues
+            other_speaker = other_speakers.get(cue_idx)
+            blocked_pct = blocked_map.get(cue_idx)
+            measured_overlap = cue.get("overlap_ratio")
+            high_overlap = blocked_pct is not None or (
+                isinstance(measured_overlap, (int, float)) and float(measured_overlap) >= SAMPLE_OVERLAP_LIMIT
+            )
             sample_recommended = (
-                3_000 <= cue_duration <= 10_000
+                other_speaker is None
+                and not high_overlap
+                and 3_000 <= cue_duration <= 10_000
                 and not overlaps
                 and not looks_repetitive(str(cue["text"]))
             )
@@ -3379,22 +3589,21 @@ class SubtitlePipeline:
                 "too_long_for_sample": cue_duration > EXTENDED_ASS_SAMPLE_MAX_MS,
                 "short_for_sample": cue_duration < EXTENDED_ASS_SAMPLE_SHORT_MS,
                 "sample_recommended": sample_recommended,
-                "other_speaker": other_speakers.get(int(cue["index"])),
+                "other_speaker": other_speaker,
+                "voice_blocked_pct": blocked_pct,
                 "review": review_marks(cue),
                 "avg_logprob": cue.get("avg_logprob"),
                 "no_speech_prob": cue.get("no_speech_prob"),
             })
         needle = query.strip().casefold()
-        if needle or kind != "all":
+        if needle or kind != "all" or tag != "all":
             filtered = []
             for item in timeline:
                 if kind == "comment" and item["kind"] != "comment":
                     continue
                 if kind == "speech" and item["kind"] != "speech":
                     continue
-                if kind == "sample_recommended" and not (item["kind"] == "speech" and item.get("sample_recommended")):
-                    continue
-                if kind == "review" and not (item["kind"] == "speech" and item.get("review")):
+                if tag != "all" and not _matches_timeline_tag(item, tag):
                     continue
                 if needle and needle not in str(item["body"]).casefold():
                     continue
@@ -3467,7 +3676,7 @@ class SubtitlePipeline:
         ]
 
     def read_extended_timeline(
-        self, segment_id: str, *, query: str = "", speaker: str = "all", op: str = "all",
+        self, segment_id: str, *, query: str = "", kind: str = "all", speaker: str = "all", tag: str = "all",
         page: int = 1, size: int = 50,
     ) -> dict | None:
         """公開済み拡張ASSを所有確認のうえ読み取り専用で解析し、区間ビューワーの時系列にする。"""
@@ -3497,7 +3706,7 @@ class SubtitlePipeline:
         shifts = parse_timeline_shifts(seg["timeline_shifts_json"])
         active_shifts = shifts if header.get("timeline_shift_enabled") == "true" else ()
         _mark_extended_events(events, header, seg)
-        filtered = filter_events(events, speaker=speaker, op=op, query=query)
+        filtered = filter_events(events, kind=kind, speaker=speaker, tag=tag, query=query)
         start_idx = (page - 1) * size
         rows = []
         for event in filtered[start_idx:start_idx + size]:

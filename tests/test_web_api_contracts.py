@@ -103,7 +103,7 @@ def test_speech_listing_rejects_unknown_states(web, query):
 @pytest.mark.parametrize(
     "query",
     ["sync_offset_ms=abc", "sync_offset_ms=600001", "sync_offset_ms=-600001", "use_timeline_shifts=maybe",
-     "view=3d", "speaker=nobody", "op=explode", "kind=video"],
+     "view=3d", "speaker=nobody", "tag=explode", "view=extended&tag=explode", "kind=video"],
 )
 def test_segment_viewer_rejects_bad_display_parameters(web, query):
     _seed_recording(web)

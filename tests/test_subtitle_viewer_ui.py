@@ -83,10 +83,22 @@ def test_parse_extended_ass_round_trips_renderer_output():
     assert [e["start_ms"] for e in events] == sorted(e["start_ms"] for e in events)
 
     assert [e["body"] for e in filter_events(events, speaker="target")] == ["前半です", "サンプル発話"]
+    assert [e["body"] for e in filter_events(events, speaker="target_sample")] == ["サンプル発話"]
+    assert [e["body"] for e in filter_events(events, speaker="target_candidate")] == ["前半です"]
     assert [e["body"] for e in filter_events(events, speaker="unknown")] == ["うん"]
-    assert [e["kind"] for e in filter_events(events, speaker="comment")] == ["comment"]
-    assert [e["body"] for e in filter_events(events, op="edited")] == ["前半です", "後半です", "うん"]
-    assert [e["body"] for e in filter_events(events, op="uncertain")] == ["後半です", "うん"]
+    assert [e["kind"] for e in filter_events(events, kind="comment")] == ["comment"]
+    assert [e["kind"] for e in filter_events(events, kind="speech")] == ["speech", "speech", "speech", "speech"]
+    assert [e["body"] for e in filter_events(events, tag="edited")] == ["前半です", "後半です", "うん"]
+    assert [e["body"] for e in filter_events(events, tag="split")] == ["前半です", "後半です"]
+    assert [e["body"] for e in filter_events(events, tag="new")] == ["うん"]
+    assert [e["body"] for e in filter_events(events, tag="standard")] == ["サンプル発話"]
+    assert [e["body"] for e in filter_events(events, tag="uncertain")] == ["後半です", "うん"]
+    assert [e["body"] for e in filter_events(events, tag="speaker_uncertain")] == ["後半です"]
+    assert [e["body"] for e in filter_events(events, tag="asr_uncertain")] == ["うん"]
+    assert [e["body"] for e in filter_events(events, tag="overlap")] == ["うん"]
+    assert [e["kind"] for e in filter_events(events, tag="received_fallback")] == ["comment"]
+    assert filter_events(events, kind="comment", speaker="target") == []
+    assert filter_events(events, kind="speech", tag="received_fallback") == []
     assert [e["body"] for e in filter_events(events, query="サンプル")] == ["サンプル発話"]
 
 
@@ -216,14 +228,26 @@ def test_viewer_extended_view_reads_owned_file_and_filters(tmp_path):
         assert "新規補完" in ext and "認識不確実" in ext and "受信時刻を代用" in ext
         assert "@hanako" in ext
         assert "生成時 <span class=\"num\">250</span> ms" in ext
-        # 拡張ASS表示中は補正の入力欄を出さない（ファイル固定値のため）
-        assert "data-sync-offset" not in ext and 'id="cue-speaker"' in ext
+        # 拡張ASS表示中は補正の入力欄を出さず、種別・話者・タグの3軸フィルターを並べる
+        assert "data-sync-offset" not in ext and 'id="cue-kind"' in ext and 'id="cue-speaker"' in ext and 'id="cue-tag"' in ext
+        assert 'id="cue-op"' not in ext
 
         target = client.get(f"{TLP}?seg={seg}&view=extended&speaker=target").text
         rows = target.split("<tbody>")[1]  # 時系列の上の要約は絞り込みに依らない
         assert "T01 候補" in rows and "S02 候補" not in rows and "話者不明" not in rows
-        edited = client.get(f"{TLP}?seg={seg}&view=extended&op=edited").text
+        edited = client.get(f"{TLP}?seg={seg}&view=extended&tag=edited").text
         assert "サンプル発話" not in edited and "うん" in edited
+        only_comments = client.get(f"{TLP}?seg={seg}&view=extended&kind=comment&tag=received_fallback").text
+        assert "こんにちは" in only_comments and "前半です" not in only_comments
+        empty_and = client.get(f"{TLP}?seg={seg}&view=extended&kind=comment&speaker=target").text
+        assert "条件に一致するイベントはありません" in empty_and
+
+        # 拡張ASS表示でも「条件を解除」は本文検索の直後（spacerより前）に出る
+        ext_filtered = client.get(f"{TL}?seg={seg}&view=extended&speaker=target_sample").text
+        ext_bar = re.search(r'<form class="toolbar filters viewer-filter".*?</form>', ext_filtered, re.S)
+        assert ext_bar is not None
+        assert ext_bar.group(0).index('id="cue-q"') < ext_bar.group(0).index("条件を解除") < ext_bar.group(0).index('<span class="spacer"></span>')
+        assert "speaker=target_sample" in ext_filtered
 
         # 所有世代が一致しない（置換された）ファイルは解析しない
         (recording / "b_extended.ass").unlink()
@@ -235,6 +259,8 @@ def test_viewer_extended_view_reads_owned_file_and_filters(tmp_path):
         assert client.get(f"{TL}?seg={'z' * 32}").status_code == 404  # 別の録画の区間・存在しない区間
         assert client.get(f"/subtitles/{seg}").status_code == 404  # 旧URLは転送せずに廃止
         assert client.get(f"{TLP}?seg={seg}&view=extended&speaker=x").status_code == 422
+        assert client.get(f"{TLP}?seg={seg}&view=extended&speaker=comment").status_code == 422
+        assert client.get(f"{TLP}?seg={seg}&view=extended&tag=bogus").status_code == 422
     finally:
         engine.dispose()
 
@@ -484,26 +510,56 @@ def test_work_panel_tabs_choose_cues_independently_and_register_only_heard_ones(
                 page.locator("[data-work-return]").press("Enter")
                 expect(row(4)).to_be_focused()
                 expect(page.locator('[data-sample-list="ass"] [data-sample-remove="4"]')).to_have_attribute("aria-label", "候補 cue#4 を取り消し")
+                expect(page.locator('[data-sample-list="ass"] [data-sample-cue="3"]')).not_to_contain_text("未試聴")
+                expect(page.locator('[data-sample-list="ass"] [data-sample-cue="3"]')).not_to_contain_text("試聴済み")
                 expect(count("voice")).to_have_text("0")
+                expect(page.locator('[data-sample-list="voice"] [data-sample-cue]')).to_have_count(0)
 
+                # プロファイル登録タブへ移ると、タイムラインのチェックも独立した選択状態（最初は空）へ切り替わる
                 page.locator('[data-work-tab="voice"]').click()
+                expect(row(3)).not_to_be_checked()
+                expect(row(4)).not_to_be_checked()
                 row(1).check()
-                use("voice", 3).check()
+                row(3).check()
                 expect(count("voice")).to_have_text("2")
                 expect(count("ass")).to_have_text("2")
                 expect(register).to_be_disabled()
+                expect(page.locator('[data-sample-list="voice"] [data-sample-cue="1"]')).to_contain_text("未試聴")
+
+                # プロファイル登録タブで cue#3 のチェックを外しても拡張ASS用タブの cue#3 は消えない
+                row(3).uncheck()
+                expect(count("voice")).to_have_text("1")
+                expect(count("ass")).to_have_text("2")
+                row(3).check()
+                expect(count("voice")).to_have_text("2")
 
                 page.locator('[data-sample-list="voice"] [data-speech-preview][data-cue="1"]').click()
                 expect(register).to_have_text("試聴済みの 1 件を配信者プロファイルに登録")
+                expect(page.locator('[data-sample-list="voice"] [data-sample-cue="1"]')).to_contain_text("試聴済み")
                 register.click()
                 page.get_by_role("button", name="確認して登録する").click()
                 # 登録ボタンが使えなくなってもフォーカスは作業パネルに残る
                 expect(page.locator('[data-work-tab="voice"]')).to_be_focused()
 
+                # 「すべて外す」も開いているタブだけを外し、もう一方のタブには影響しない
+                page.locator("[data-sample-clear]").click()
+                expect(count("voice")).to_have_text("0")
+                expect(count("ass")).to_have_text("2")
+                expect(row(1)).not_to_be_checked()
+                expect(row(3)).not_to_be_checked()
+
+                # 拡張ASS用タブへ戻すと、タイムラインのチェックも拡張ASS用の選択（cue#3・cue#4）へ同期する
                 page.locator('[data-work-tab="ass"]').click()
-                use("ass", 4).uncheck()
+                expect(row(3)).to_be_checked()
+                expect(row(4)).to_be_checked()
+                expect(row(1)).not_to_be_checked()
+                expect(page.locator('[data-sample-list="ass"] [data-sample-cue="1"]')).to_have_count(0)
+                # パネル側でチェックを外すとカードが消え、タイムライン側のチェックも即座に外れる
+                use("ass", 4).click()
+                expect(use("ass", 4)).to_have_count(0)
                 expect(count("ass")).to_have_text("1")
-                expect(count("voice")).to_have_text("2")
+                expect(row(4)).not_to_be_checked()
+                expect(count("voice")).to_have_text("0")
                 page.locator("[data-generate-extended-ass]").first.click()
                 wait_for(lambda: len(posted) == 2, 5, "requests were not sent")
                 assert posted == {"voice-samples": [1], "ass": [3]}
@@ -563,4 +619,167 @@ def test_ui_page_size_persists_in_app_state_and_applies_across_lists(tmp_path):
         assert client.get("/api/v1/sessions").json()["page_size"] == 200
         assert client.get("/api/v1/sessions?page_size=50").json()["page_size"] == 50
     finally:
+        engine.dispose()
+
+
+def test_timeline_kind_and_tag_filters_are_split_and_combined_with_and(tmp_path, monkeypatch):
+    """統合タイムラインの種別（3択）とタグ（全データタグ網羅）の分離およびAND絞り込み。"""
+    service, engine, recording = _make_service(tmp_path, 18265)
+    try:
+        _seed_segment(engine, recording, srt_text=SAMPLE_SRT)
+        seg_id = "b" * 32
+        # 各種タグを持つ発話cue群とコメント群を仕込む
+        cues = [
+            # cue#1: サンプル向き (4秒・非重複・別話者なし)
+            {"index": 1, "start_ms": 1_000, "end_ms": 5_000, "text": "きれいな単独発話です"},
+            # cue#2: 低確信 + 時刻未対応 + 無音の疑い + 異常あり
+            {
+                "index": 2, "start_ms": 6_000, "end_ms": 8_000, "text": "聞き直しが必要な発話",
+                "avg_logprob": -1.5, "timing_source": "segment", "no_speech_prob": 0.9, "quality_flags": ["repeat_cue"],
+            },
+            # cue#3: 極短 (1.0秒) + 重なり登録不可 (voice_blocked)
+            {"index": 3, "start_ms": 9_000, "end_ms": 10_000, "text": "うん"},
+            # cue#4: 30秒超 (32秒)
+            {"index": 4, "start_ms": 12_000, "end_ms": 44_000, "text": "とても長い発話です"},
+            # cue#5 & cue#6: 他発話と重複 (46s-51s と 49s-53s)
+            {"index": 5, "start_ms": 46_000, "end_ms": 51_000, "text": "重なる発話A"},
+            {"index": 6, "start_ms": 49_000, "end_ms": 53_000, "text": "重なる発話B"},
+            # cue#7: 公開済み拡張ASSで別話者(S02)のみ帰属 -> サンプル向きには入らない
+            {"index": 7, "start_ms": 55_000, "end_ms": 60_000, "text": "別話者の単独発話です"},
+            # cue#8: 5秒・時刻非重複だが重なり分析で高重なり(50%) -> サンプル向きから外れる
+            {"index": 8, "start_ms": 62_000, "end_ms": 67_000, "text": "重なりが多い発話です", "overlap_ratio": 0.50},
+        ]
+        # 10s地点に20秒の壁時計ギャップを置いて in_gap コメントも作る
+        shifts_json = json.dumps([{"media_ms": 10_000, "wall_gap_ms": 20_000, "kind": "pts_compressed"}])
+        with engine.begin() as conn:
+            conn.execute(
+                segments.update().where(segments.c.id == seg_id).values(
+                    transcript_json=json.dumps(cues, ensure_ascii=False),
+                    transcript_generation="1-1",
+                    timeline_shifts_json=shifts_json,
+                    timeline_shift_enabled=True,
+                )
+            )
+            conn.execute(comments.insert().values([
+                # 通常のコメント (media 2s)
+                {
+                    "session_id": "a" * 32, "event_id": "ev-normal", "author": "alice", "author_name": "アリス",
+                    "body": "通常コメント", "posted_at": "2026-12-04T00:00:02+00:00", "received_at": "2026-12-04T00:00:02+00:00",
+                },
+                # 受信時刻代用 (posted_at なし, media 4s)
+                {
+                    "session_id": "a" * 32, "event_id": "ev-received", "author": "bob", "author_name": "ボブ",
+                    "body": "受信代用コメント", "posted_at": None, "received_at": "2026-12-04T00:00:04+00:00",
+                },
+                # 欠落区間内 (wall 15s -> gap [10s, 30s))
+                {
+                    "session_id": "a" * 32, "event_id": "ev-gap", "author": "carol", "author_name": "キャロル",
+                    "body": "欠落区間コメント", "posted_at": "2026-12-04T00:00:15+00:00", "received_at": "2026-12-04T00:00:15+00:00",
+                },
+                # 媒体範囲外 (開始より前, -5s)
+                {
+                    "session_id": "a" * 32, "event_id": "ev-outside", "author": "dave", "author_name": "デイブ",
+                    "body": "範囲外コメント", "posted_at": "2026-12-03T23:59:55+00:00", "received_at": "2026-12-03T23:59:55+00:00",
+                },
+            ]))
+        # cue#7 だけ別話者(S02)とする公開済み拡張ASSを配置
+        ext_body = render_extended_ass(
+            meta=_meta(speech_generation="1-1"),
+            speech_events=[
+                ExtendedSpeechEvent("E0001", 55_000, 60_000, "別話者の単独発話です", standard_cue_id=7, speaker_role="other", speaker_id="S02"),
+            ],
+            note_events=[], comment_events=[], width=1920, height=1080, ass_settings=ASS_SETTINGS,
+        )
+        _publish_extended(engine, recording, ext_body)
+        # cue#3 に重なり率による登録不可を設定
+        streamer_id = _add_streamer(engine)
+        monkeypatch.setattr(service.models, "is_ready", lambda name: True)
+        client = TestClient(service.app, base_url="http://127.0.0.1:18265")
+        created = client.post("/api/v1/voice-profiles", json={"streamer_id": streamer_id}, headers={"X-CSRF-Token": service.csrf})
+        assert created.status_code == 201
+        monkeypatch.setattr(
+            service.voices, "overlap_state",
+            lambda segment_id, generation: {"state": "done", "ratios": {3: 0.72, 8: 0.50}},
+        )
+
+        # 種別は3択だけ、旧種別値は422、不正なタグも422
+        assert client.get(f"{TL}?seg={seg_id}&kind=sample_recommended").status_code == 422
+        assert client.get(f"{TL}?seg={seg_id}&kind=review").status_code == 422
+        assert client.get(f"{TL}?seg={seg_id}&tag=bogus").status_code == 422
+
+        page_html = client.get(f"{TL}?seg={seg_id}").text
+        kind_select = re.search(r'<select[^>]*id="cue-kind"[^>]*>(.*?)</select>', page_html, re.S)
+        assert kind_select is not None
+        assert re.findall(r'value="([^"]+)"', kind_select.group(1)) == ["all", "comment", "speech"]
+        tag_select = re.search(r'<select[^>]*id="cue-tag"[^>]*>(.*?)</select>', page_html, re.S)
+        assert tag_select is not None
+        assert "sample_recommended" in tag_select.group(1) and "low_confidence" in tag_select.group(1) and "in_gap" in tag_select.group(1)
+
+        def bodies(params: str) -> str:
+            res = client.get(f"{TLP}?seg={seg_id}&{params}")
+            assert res.status_code == 200
+            return res.text
+
+        # 各発話タグの絞り込み（別話者cue#7・重なり分析で高重なりのcue#8はサンプル向きに含まれない）
+        rec_html = bodies("tag=sample_recommended")
+        assert "きれいな単独発話です" in rec_html
+        assert "別話者の単独発話です" not in rec_html
+        assert "重なりが多い発話です" not in rec_html
+        assert "通常コメント" not in rec_html
+        # cue#8 の本文列に「声の混線（50%）」が付き、種別列には「サンプル向き」も「声の混線」も付かない
+        cue8_row = re.search(r'<tr data-key="s8".*?</tr>', bodies("kind=speech"), re.S)
+        assert cue8_row is not None
+        cue8_cells = re.findall(r"<td\b.*?</td>", cue8_row.group(0), re.S)
+        assert len(cue8_cells) == 4
+        assert "声の混線" not in cue8_cells[2] and "サンプル向き" not in cue8_cells[2]
+        assert "声の混線（50%）" in cue8_cells[3]
+
+        for review_tag in ("review", "low_confidence", "unaligned", "no_speech", "anomaly"):
+            html = bodies(f"tag={review_tag}")
+            assert "聞き直しが必要な発話" in html
+            assert "きれいな単独発話です" not in html
+
+        assert "別話者の単独発話です" in bodies("tag=other_speaker")
+        assert "きれいな単独発話です" not in bodies("tag=other_speaker")
+
+        blocked_html = bodies("tag=voice_blocked")
+        assert "cue#3" in blocked_html and "cue#1" not in blocked_html
+
+        assert "とても長い発話です" in bodies("tag=too_long") and "きれいな単独発話です" not in bodies("tag=too_long")
+        assert "cue#3" in bodies("tag=short") and "cue#1" not in bodies("tag=short")
+        ovl_html = bodies("tag=overlaps")
+        assert "重なる発話A" in ovl_html and "重なる発話B" in ovl_html and "きれいな単独発話です" not in ovl_html
+
+        # 各コメントタグの絞り込み
+        gap_html = bodies("tag=in_gap")
+        assert "欠落区間コメント" in gap_html and "範囲外コメント" not in gap_html and "通常コメント" not in gap_html
+        rcv_html = bodies("tag=used_received")
+        assert "受信代用コメント" in rcv_html and "通常コメント" not in rcv_html
+        out_html = bodies("tag=outside")
+        assert "範囲外コメント" in out_html and "欠落区間コメント" not in out_html and "通常コメント" not in out_html
+
+        # AND 条件：コメント＋発話タグ、発話＋コメントタグは0件。発話＋発話タグは一致。
+        assert "条件に一致する字幕はありません" in bodies("kind=comment&tag=low_confidence")
+        assert "条件に一致する字幕はありません" in bodies("kind=speech&tag=in_gap")
+        assert "聞き直しが必要な発話" in bodies("kind=speech&tag=low_confidence")
+
+        # タグのみ指定時も「条件を解除」が本文検索の直後（spacerより前）に出て、部分更新URL(data-src)に tag が反映される
+        filtered_page = client.get(f"{TL}?seg={seg_id}&tag=low_confidence").text
+        toolbar = re.search(r'<form class="toolbar filters viewer-filter".*?</form>', filtered_page, re.S)
+        assert toolbar is not None
+        bar_html = toolbar.group(0)
+        assert bar_html.index('id="cue-q"') < bar_html.index("条件を解除") < bar_html.index('<span class="spacer"></span>')
+        assert "tag=low_confidence" in filtered_page
+
+        # 状態チップのコメントSRT件数は、統合表示・拡張ASS表示・状態バーのSSE部分更新のすべてで0件にならず一致する
+        for url in (
+            f"{TL}?seg={seg_id}",
+            f"{TL}?seg={seg_id}&view=extended",
+            f"{TLP}/status?seg={seg_id}",
+        ):
+            status_html = client.get(url).text
+            chip = re.search(r'<li class="status-chip"><span class="status-chip-label">コメントSRT</span>.*?</li>', status_html, re.S)
+            assert chip is not None and "2 件" in chip.group(0), f"expected 2 件 in {url}: {chip and chip.group(0)}"
+    finally:
+        service.voices.stop()
         engine.dispose()

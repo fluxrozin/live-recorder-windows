@@ -422,6 +422,20 @@ class Service:
                 return self._secure(JSONResponse(error_body(exc.status, exc.message), status_code=exc.status), request)
         return self._secure(await call_next(request), request)
 
+    def processing_status(self) -> tuple[bool, str | None]:
+        """字幕・拡張ASSまたは声の処理が実行中か、および左下バッジ向けの表示文言を返す。"""
+        try:
+            subtitle_active = self.recorder.processing_active()
+        except Exception:
+            logger.debug("processing state read failed", exc_info=True)
+            subtitle_active = False
+        voice_job = self.voices.active_job() if getattr(self, "voices", None) is not None else None
+        if subtitle_active:
+            return True, "字幕処理中"
+        if voice_job:
+            return True, str(voice_job.get("label") or "声の処理中")
+        return False, None
+
     def health(self):
         count = None
         try:
@@ -441,11 +455,7 @@ class Service:
                 logger.debug("streamlink health read failed", exc_info=True)
         if not ready:
             count = None
-        try:
-            processing_active = self.recorder.processing_active()
-        except Exception:
-            logger.debug("processing state read failed", exc_info=True)
-            processing_active = False
+        processing_active, processing_label = self.processing_status()
         recording_ok = self.recorder.availability()[0]
         maint_req = read_maintenance_request(self.target)
         maint_kind = maint_req.get("kind") if isinstance(maint_req, dict) else None
@@ -465,6 +475,7 @@ class Service:
             "streamlink_warning_services": streamlink_warning_services,
             "refresh_slow_ms": self.settings["web"]["refresh_slow_ms"],
             "processing_active": processing_active,
+            "processing_label": processing_label,
             "maintenance_pending": maint_kind is not None,
             "maintenance_kind": maint_kind,
             "heartbeat_state": hb_state,

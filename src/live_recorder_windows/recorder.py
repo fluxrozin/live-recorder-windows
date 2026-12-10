@@ -847,6 +847,7 @@ class Recorder:
         date_from: str | None = None, date_to: str | None = None,
         date_from_utc: str | None = None, date_to_utc: str | None = None,
         accounts: list[tuple[str, str]] | None = None,
+        extra_active_sessions: set[str] | tuple[str, ...] = (),
     ) -> tuple[list[dict], int]:
         seg_agg = (
             sa.select(
@@ -904,6 +905,7 @@ class Recorder:
         conditions = self._history_conditions(
             platform, mode, account=account, state=state, q=q, need=need, accounts=accounts,
             date_from=date_from, date_to=date_to, date_from_utc=date_from_utc, date_to_utc=date_to_utc,
+            extra_active_sessions=extra_active_sessions,
         )
         for cond in conditions:
             query, count = query.where(cond), count.where(cond)
@@ -925,6 +927,7 @@ class Recorder:
         date_from: str | None = None, date_to: str | None = None,
         date_from_utc: str | None = None, date_to_utc: str | None = None,
         accounts: list[tuple[str, str]] | None = None,
+        extra_active_sessions: set[str] | tuple[str, ...] = (),
     ) -> list:
         conditions = []
         if platform:
@@ -962,7 +965,12 @@ class Recorder:
             if need == "attention":
                 segment_hit = sa.or_(segments.c.state == "held", segment_hit)
             exists = sa.exists().where(segments.c.session_id == sessions.c.id, segment_hit)
-            conditions.append(sa.or_(exists, sessions.c.recording_state == "held") if need == "attention" else exists)
+            if need == "attention":
+                conditions.append(sa.or_(exists, sessions.c.recording_state == "held"))
+            elif extra_active_sessions:
+                conditions.append(sa.or_(exists, sessions.c.id.in_(tuple(extra_active_sessions))))
+            else:
+                conditions.append(exists)
         if date_from_utc:
             conditions.append(sessions.c.started_at >= date_from_utc)
         elif date_from:
@@ -973,12 +981,17 @@ class Recorder:
             conditions.append(sessions.c.started_at <= date_to + "T23:59:59+00:00")
         return conditions
 
-    def history_need_counts(self, platform: str | None, mode: str | None, **filters) -> dict[str, int]:
+    def history_need_counts(
+        self, platform: str | None, mode: str | None, *, extra_active_sessions: set[str] | tuple[str, ...] = (), **filters,
+    ) -> dict[str, int]:
         """録画一覧の表示切替（すべて／要対応／処理中）ごとの件数。ほかの絞り込みはそのまま掛ける。"""
         filters.pop("need", None)
         base = self._history_conditions(platform, mode, **filters)
         # 要対応・処理中の条件は need を付けたときに末尾へ足される1件。3つを1回の集計で数える。
-        extra = {key: self._history_conditions(None, None, need=key)[-1] for key in ("attention", "active")}
+        extra = {
+            "attention": self._history_conditions(None, None, need="attention")[-1],
+            "active": self._history_conditions(None, None, need="active", extra_active_sessions=extra_active_sessions)[-1],
+        }
         query = sa.select(
             sa.func.count(),
             *(sa.func.coalesce(sa.func.sum(sa.case((cond, 1), else_=0)), 0) for cond in extra.values()),

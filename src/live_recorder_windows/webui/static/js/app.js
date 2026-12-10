@@ -68,6 +68,8 @@
   // ---------- 鮮度 ----------
   const fresh = $("#freshness");
   state.stale = fresh?.dataset.stale === "true";
+  state.processingLabel = $("#top-badge")?.dataset.processingLabel || "";
+  state.processing = Boolean(state.processingLabel);
   state.timeLabel = (fresh?.textContent.match(/(\d{2}:\d{2}:\d{2})/) || [])[1] || clock(new Date());
   function showFresh() {
     if (!fresh) return;
@@ -149,14 +151,15 @@
       if (n && shown) replaceText(n, String(shown));
     }
     const top = $("#top-badge");
-    const key = `${shown}:${Boolean(state.stopping)}:${Boolean(state.processing)}:${unconfirmed}`;
+    const label = state.processingLabel || "字幕処理中";
+    const key = `${shown}:${Boolean(state.stopping)}:${Boolean(state.processing)}:${label}:${unconfirmed}`;
     if (top && top.dataset.renderedState !== key) {
       top.dataset.renderedState = key;
       if (unconfirmed) top.replaceChildren(badge("warn", "現在の録画状態は未確認"));
       else if (state.stopping) top.replaceChildren(badge("idle", "停止中"));
       else if (shown === null) top.replaceChildren(badge("error", "状態不明"));
       else if (shown) top.replaceChildren(badge("rec", `録画中 ${shown}件`, true));
-      else if (state.processing) top.replaceChildren(badge("cmt", "字幕処理中", true));
+      else if (state.processing) top.replaceChildren(badge("cmt", label, true));
       else top.replaceChildren(badge("idle", "録画していません"));
     }
   }
@@ -327,6 +330,7 @@
       if (name === "shell") {
         setPeriodicRefresh(content.refresh_slow_ms);
         state.processing = Boolean(content.processing_active);
+        state.processingLabel = content.processing_label || "";
         state.stopping = Boolean(content.stopping);
         showRecording(response.ok ? content.recording_count : 0);
       } else if (name === "models") {
@@ -664,9 +668,8 @@
     }
   }
 
-  // ---------- 字幕ビューワー：作業モードの発話候補（拡張ASS用サンプル／プロファイル登録） ----------
-  // 発話行のチェックは2つの用途で共通の候補になる。どちらで使うかは候補ごとに作業パネルのタブで選び、
-  // チェックした時点では開いているタブだけで使う。
+  // ---------- 字幕ビューワー：作業モードの選択（拡張ASS用サンプル／プロファイル登録） ----------
+  // 2つのタブの選択は互いに独立。統合タイムラインの発話行チェックは現在開いているタブの選択状態と1対1で同期する。
   const SAMPLE_MAX_COUNT = 20;
   const SAMPLE_REC_MIN = 3;
   const SAMPLE_REC_MAX = 5;
@@ -744,13 +747,25 @@
       }
     } catch { /* sessionStorage が使えない環境は無視 */ }
   }
-  // 最新試行から復元した候補は拡張ASS用だけで使う（プロファイル登録には利用者が選んで加える）。
+  function pruneSamples(items) {
+    return items.filter((item) => item && (item.ass || item.voice));
+  }
+  // 最新試行から復元した候補は拡張ASS用だけで使う（プロファイル登録とは独立）。
   function normalizeSamples(items) {
-    return items
+    const normalized = items
       .filter((item) => item && Number.isInteger(item.cue_id) && item.cue_id >= 1)
       .sort((a, b) => a.cue_id - b.cue_id)
-      .slice(0, SAMPLE_MAX_COUNT)
-      .map((item) => ({ ...item, ass: item.ass !== false, voice: item.voice === true }));
+      .map((item) => ({ ...item, ass: item.ass !== false, voice: item.voice === true }))
+      .filter((item) => item.ass || item.voice);
+    let assCount = 0;
+    let voiceCount = 0;
+    return normalized
+      .map((item) => {
+        const ass = item.ass && assCount < SAMPLE_MAX_COUNT ? (assCount += 1, true) : false;
+        const voice = item.voice && voiceCount < SAMPLE_MAX_COUNT ? (voiceCount += 1, true) : false;
+        return { ...item, ass, voice };
+      })
+      .filter((item) => item.ass || item.voice);
   }
   function currentSamples(meta) {
     if (!meta || !meta.segmentId) return [];
@@ -880,11 +895,11 @@
     if (item.overlaps) head.append(sampleChip("warn", "他発話と重複"));
     if (item.short) head.append(sampleChip("idle", "極短"));
     if (use === "voice") {
-      if (marks.blocked.has(item.cue_id)) head.append(sampleChip("warn", `重なりが多く登録できません（${marks.blocked.get(item.cue_id)}%）`));
+      if (marks.blocked.has(item.cue_id)) head.append(sampleChip("warn", `声の混線（${marks.blocked.get(item.cue_id)}%）`));
       if (marks.registered.has(item.cue_id)) head.append(flagMark("登録済み"));
+      // 試聴の有無は登録の条件なので、プロファイル登録タブのカードにだけ示す。
+      head.append(flagMark(marks.heard.has(item.cue_id) ? "試聴済み" : "未試聴"));
     }
-    // 試聴の有無は登録の条件なので、表の行と同じ読みやすい印で示す。
-    head.append(flagMark(marks.heard.has(item.cue_id) ? "試聴済み" : "未試聴"));
 
     // 公開版で除外・品質異常になった理由は、選び直す対象のカードに出す。
     let issue = null;
@@ -924,6 +939,7 @@
     removeBtn.type = "button";
     removeBtn.className = "btn btn-xs";
     removeBtn.dataset.sampleRemove = String(item.cue_id);
+    removeBtn.dataset.sampleUse = use;
     removeBtn.dataset.focusKey = `remove-${use}-${item.cue_id}`;
     removeBtn.textContent = "取り消し";
     removeBtn.setAttribute("aria-label", `候補 cue#${item.cue_id} を取り消し`);
@@ -958,6 +974,8 @@
       const items = currentSamples(meta);
       const byCue = new Map(items.map((item) => [item.cue_id, item]));
       const assItems = items.filter((item) => item.ass);
+      const voiceItems = items.filter((item) => item.voice);
+      const activeItems = workTab === "ass" ? assItems : voiceItems;
       const totalMs = assItems.reduce((sum, item) => sum + (Number(item.duration_ms) || 0), 0);
       const marks = {
         blocked: voiceBlocked(meta), registered: voiceRegistered(),
@@ -965,13 +983,18 @@
         issues: new Map($$("[data-sample-issue]", samplePanel).map((node) => [Number(node.dataset.sampleIssue), node.dataset.issueLabel])),
       };
 
-      setText($("[data-pool-count]", samplePanel), `候補 ${items.length} 件`);
+      setText($("[data-pool-count]", samplePanel), `選択 ${activeItems.length} 件`);
       setText($('[data-tab-count="ass"]', samplePanel), String(assItems.length));
-      setText($('[data-tab-count="voice"]', samplePanel), String(items.filter((item) => item.voice).length));
+      setText($('[data-tab-count="voice"]', samplePanel), String(voiceItems.length));
       setText($("[data-sample-count]", samplePanel), assItems.length
         ? `選択 ${assItems.length} 件（合計 ${formatSec(totalMs)} 秒 · 推奨 3〜5 件 · 10〜30 秒）`
         : "選択 0 件（推奨 3〜5 件 · 合計 10〜30 秒）");
-      for (const empty of $$("[data-sample-empty]", samplePanel)) empty.hidden = items.length > 0;
+      for (const pane of $$("[data-work-pane]", samplePanel)) {
+        const use = pane.dataset.workPane;
+        const paneItems = use === "ass" ? assItems : voiceItems;
+        const empty = $("[data-sample-empty]", pane);
+        if (empty) empty.hidden = paneItems.length > 0;
+      }
 
       const listSig = [
         meta.generation,
@@ -984,8 +1007,9 @@
         const held = samplePanel.contains(document.activeElement) ? document.activeElement.dataset.focusKey : "";
         for (const list of $$("[data-sample-list]", samplePanel)) {
           const use = list.dataset.sampleList;
-          list.hidden = items.length === 0;
-          list.replaceChildren(...items.map((item) => sampleItem(use, item, meta, marks)));
+          const paneItems = use === "ass" ? assItems : voiceItems;
+          list.hidden = paneItems.length === 0;
+          list.replaceChildren(...paneItems.map((item) => sampleItem(use, item, meta, marks)));
         }
         if (held && !samplePanel.contains(document.activeElement)) {
           const next = $(`[data-focus-key="${CSS.escape(held)}"]`, samplePanel) || $(`[data-work-tab="${workTab}"]`, samplePanel);
@@ -1024,7 +1048,7 @@
       const cancelBtn = $("[data-cancel-extended-ass]", samplePanel);
       if (cancelBtn) cancelBtn.hidden = !meta.sessionActive;
       if (clearBtn) {
-        clearBtn.disabled = sampleSubmitting || items.length === 0;
+        clearBtn.disabled = sampleSubmitting || activeItems.length === 0;
       }
       if (reasonEl) {
         reasonEl.textContent = meta.canGenerate ? "" : meta.cannotReason;
@@ -1035,8 +1059,9 @@
         if (control.dataset.tooLong === "1") continue;
         const item = control.dataset.gen === meta.generation ? byCue.get(Number(control.dataset.cue)) : undefined;
         if (control.matches("input")) {
-          control.checked = Boolean(item);
-          control.closest("tr")?.classList.toggle("is-sample", Boolean(item));
+          const on = Boolean(item?.[workTab]);
+          control.checked = on;
+          control.closest("tr")?.classList.toggle("is-sample", on);
         } else {
           const on = Boolean(item?.ass);
           const pressed = on ? "true" : "false";
@@ -1051,23 +1076,25 @@
       syncingSamples = false;
     }
   }
-  // 発話行のチェックと候補の「サンプルに追加」。戻り値は保存する候補（変えないときは null）。
+  // 発話行のチェック（開いているタブと1対1同期）と候補の「サンプルに追加」（拡張ASS用）。戻り値は保存する一覧（変えないときは null）。
   function toggledSamples(control, items) {
     const cid = Number(control.dataset.cue);
     const current = items.find((item) => item.cue_id === cid);
     const row = control.matches("input");
+    const use = row ? workTab : "ass";
     const adding = row ? control.checked : !current?.ass;
     if (!adding) {
-      // 候補のボタンは拡張ASS用だけを外す。登録に使っていれば候補には残す。
-      if (!row && current?.voice) return items.map((item) => item === current ? { ...item, ass: false } : item);
-      return items.filter((item) => item !== current);
+      if (!current || !current[use]) return null;
+      return pruneSamples(items.map((item) => item === current ? { ...item, [use]: false } : item));
     }
-    if (current) return row ? null : items.map((item) => item === current ? { ...item, ass: true } : item);
-    if (items.length >= SAMPLE_MAX_COUNT) {
+    if (current?.[use]) return null;
+    if (items.filter((item) => item[use]).length >= SAMPLE_MAX_COUNT) {
       toast(`サンプルは最大 ${SAMPLE_MAX_COUNT} 件まで選択できます`, true);
       return null;
     }
-    const use = row ? workTab : "ass";
+    if (current) {
+      return items.map((item) => item === current ? { ...item, [use]: true } : item);
+    }
     return [...items, {
       cue_id: cid,
       start_ms: Number(control.dataset.startMs || "0"),
@@ -1105,7 +1132,7 @@
         if (!meta?.generation) return;
         const cid = Number(useToggle.dataset.cue);
         const use = useToggle.dataset.useToggle;
-        const next = currentSamples(meta).map((item) => item.cue_id === cid ? { ...item, [use]: useToggle.checked } : item);
+        const next = pruneSamples(currentSamples(meta).map((item) => item.cue_id === cid ? { ...item, [use]: useToggle.checked } : item));
         saveSampleStore(meta.segmentId, meta.generation, next);
         syncExtendedAssSamples();
         return;
@@ -1124,7 +1151,8 @@
         if (!meta) return;
         sampleResetNotice = "";
         const cid = Number(remove.dataset.sampleRemove);
-        const next = currentSamples(meta).filter((item) => item.cue_id !== cid);
+        const use = remove.dataset.sampleUse || workTab;
+        const next = pruneSamples(currentSamples(meta).map((item) => item.cue_id === cid ? { ...item, [use]: false } : item));
         saveSampleStore(meta.segmentId, meta.generation, next);
         syncExtendedAssSamples();
         return;
@@ -1135,7 +1163,8 @@
         if (!meta) return;
         sampleResetNotice = "";
         parkPanelFocus(clear);
-        saveSampleStore(meta.segmentId, meta.generation || "x", []);
+        const next = pruneSamples(currentSamples(meta).map((item) => ({ ...item, [workTab]: false })));
+        saveSampleStore(meta.segmentId, meta.generation || "x", next);
         syncExtendedAssSamples();
         return;
       }

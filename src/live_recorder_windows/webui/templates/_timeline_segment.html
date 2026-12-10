@@ -15,42 +15,87 @@
       {# 両方を置き、拡張ASSの状態欄（部分更新）の data-ext-published に合わせて JS が切り替える（生成・削除後に再読込なしで反映）。 #}
       <a href="{{ tl }}?{{ qs(seg_q, view='extended') }}" data-ext-nav="on"{% if extended %} aria-current="page"{% endif %}{% if not pub.exists %} hidden{% endif %}>拡張ASS</a><span class="seg-off" data-ext-nav="off" aria-disabled="true" title="公開済みの拡張ASSはありません"{% if pub.exists %} hidden{% endif %}>拡張ASS</span>
     </nav>
+    <select class="select select-sm" id="cue-kind" name="kind" aria-label="種別">
+      <option value="all"{{ ' selected' if kind == 'all' }}>すべての種別</option>
+      <option value="comment"{{ ' selected' if kind == 'comment' }}>コメント</option>
+      <option value="speech"{{ ' selected' if kind == 'speech' }}>発話</option>
+    </select>
     {% if extended %}
     <input type="hidden" name="view" value="extended">
     <select class="select select-sm" id="cue-speaker" name="speaker" aria-label="話者">
       <option value="all"{{ ' selected' if speaker == 'all' }}>すべての話者</option>
       <option value="target"{{ ' selected' if speaker == 'target' }}>対象話者（T01）</option>
+      <option value="target_sample"{{ ' selected' if speaker == 'target_sample' }}>T01 サンプル</option>
+      <option value="target_candidate"{{ ' selected' if speaker == 'target_candidate' }}>T01 候補</option>
       <option value="other"{{ ' selected' if speaker == 'other' }}>その他の話者</option>
       {% for sid in ext_other_speakers or [] %}
       <option value="{{ sid }}"{{ ' selected' if speaker == sid }}>{{ sid }} 候補のみ</option>
       {% endfor %}
-      <option value="unknown"{{ ' selected' if speaker == 'unknown' }}>話者不明（すべて）</option>
-      <option value="unknown_short"{{ ' selected' if speaker == 'unknown_short' }}>話者不明（短発話）</option>
-      <option value="unknown_other"{{ ' selected' if speaker == 'unknown_other' }}>話者不明（声不一致・競合）</option>
-      <option value="comment"{{ ' selected' if speaker == 'comment' }}>コメント</option>
+      <option value="unknown"{{ ' selected' if speaker == 'unknown' }}>話者不明</option>
     </select>
-    <select class="select select-sm" id="cue-op" name="op" aria-label="処理">
-      <option value="all"{{ ' selected' if op == 'all' }}>すべての処理</option>
-      <option value="edited"{{ ' selected' if op == 'edited' }}>分割・補完・新規のみ</option>
-      <option value="uncertain"{{ ' selected' if op == 'uncertain' }}>不確実・競合あり</option>
-      <option value="review"{{ ' selected' if op == 'review' }}>要確認のみ</option>
+    <select class="select select-sm" id="cue-tag" name="tag" aria-label="タグ">
+      <option value="all"{{ ' selected' if tag == 'all' }}>すべてのタグ</option>
+      <optgroup label="処理">
+        <option value="edited"{{ ' selected' if tag == 'edited' }}>標準以外（分割・補完・重複）</option>
+        <option value="standard"{{ ' selected' if tag == 'standard' }}>標準</option>
+        <option value="split"{{ ' selected' if tag == 'split' }}>分割</option>
+        <option value="partial_complement"{{ ' selected' if tag == 'partial_complement' }}>部分補完</option>
+        <option value="new"{{ ' selected' if tag == 'new' }}>新規補完</option>
+        <option value="overlap_op"{{ ' selected' if tag == 'overlap_op' }}>重複発話</option>
+      </optgroup>
+      <optgroup label="話者・品質">
+        <option value="uncertain"{{ ' selected' if tag == 'uncertain' }}>不確実・競合あり（すべて）</option>
+        <option value="target_sample"{{ ' selected' if tag == 'target_sample' }}>参照サンプル</option>
+        <option value="sample_flagged"{{ ' selected' if tag == 'sample_flagged' }}>サンプル品質異常</option>
+        <option value="speaker_short"{{ ' selected' if tag == 'speaker_short' }}>短発話で判定保留</option>
+        <option value="speaker_uncertain"{{ ' selected' if tag == 'speaker_uncertain' }}>話者不確実</option>
+        <option value="overlap"{{ ' selected' if tag == 'overlap' }}>重なり</option>
+        <option value="ambiguous"{{ ' selected' if tag == 'ambiguous' }}>競合</option>
+      </optgroup>
+      <optgroup label="要確認（認識）">
+        <option value="review"{{ ' selected' if tag == 'review' }}>要確認（すべて）</option>
+        <option value="asr_uncertain"{{ ' selected' if tag == 'asr_uncertain' }}>認識不確実</option>
+        <option value="low_confidence"{{ ' selected' if tag == 'low_confidence' }}>低確信</option>
+        <option value="unaligned"{{ ' selected' if tag == 'unaligned' }}>時刻未対応</option>
+        <option value="no_speech"{{ ' selected' if tag == 'no_speech' }}>無音の疑い</option>
+        <option value="anomaly"{{ ' selected' if tag == 'anomaly' }}>異常あり</option>
+      </optgroup>
+      <optgroup label="コメント">
+        <option value="received_fallback"{{ ' selected' if tag == 'received_fallback' }}>受信時刻を代用</option>
+      </optgroup>
     </select>
     {% else %}
-    <select class="select select-sm" id="cue-kind" name="kind" aria-label="種別">
-      <option value="all"{{ ' selected' if kind == 'all' }}>すべての種別</option>
-      <option value="comment"{{ ' selected' if kind == 'comment' }}>コメント</option>
-      <option value="speech"{{ ' selected' if kind == 'speech' }}>発話</option>
-      <option value="sample_recommended"{{ ' selected' if kind == 'sample_recommended' }}>サンプル候補（3〜10秒・非重複）</option>
-      <option value="review"{{ ' selected' if kind == 'review' }}>要確認のみ</option>
+    <select class="select select-sm" id="cue-tag" name="tag" aria-label="タグ">
+      <option value="all"{{ ' selected' if tag == 'all' }}>すべてのタグ</option>
+      <optgroup label="要確認（発話）">
+        <option value="review"{{ ' selected' if tag == 'review' }}>要確認（すべて）</option>
+        <option value="low_confidence"{{ ' selected' if tag == 'low_confidence' }}>低確信</option>
+        <option value="unaligned"{{ ' selected' if tag == 'unaligned' }}>時刻未対応</option>
+        <option value="no_speech"{{ ' selected' if tag == 'no_speech' }}>無音の疑い</option>
+        <option value="anomaly"{{ ' selected' if tag == 'anomaly' }}>異常あり</option>
+      </optgroup>
+      <optgroup label="サンプル・話者（発話）">
+        <option value="sample_recommended"{{ ' selected' if tag == 'sample_recommended' }}>サンプル向き（3〜10秒・非重複）</option>
+        <option value="other_speaker"{{ ' selected' if tag == 'other_speaker' }}>別話者（対象外）</option>
+        <option value="voice_blocked"{{ ' selected' if tag == 'voice_blocked' }}>声の混線</option>
+        <option value="too_long"{{ ' selected' if tag == 'too_long' }}>30秒超（対象外）</option>
+        <option value="short"{{ ' selected' if tag == 'short' }}>極短（1.5秒未満）</option>
+        <option value="overlaps"{{ ' selected' if tag == 'overlaps' }}>他発話と重複</option>
+      </optgroup>
+      <optgroup label="コメント">
+        <option value="in_gap"{{ ' selected' if tag == 'in_gap' }}>欠落区間（ファイル外）</option>
+        <option value="used_received"{{ ' selected' if tag == 'used_received' }}>受信時刻代用</option>
+        <option value="outside"{{ ' selected' if tag == 'outside' }}>媒体範囲外（ファイル外）</option>
+      </optgroup>
     </select>
     {% endif %}
     <div class="search toolbar-search">{{ ui.icon("search") }}<input class="input" id="cue-q" name="q" type="search" value="{{ q }}" placeholder="本文で検索" aria-label="本文で検索"></div>
+    {% if q or kind != 'all' or tag != 'all' or (extended and speaker != 'all') %}<a class="btn btn-sm ghost" href="{{ tl }}?{{ qs(seg_q, view='extended' if extended else '') }}">条件を解除</a>{% endif %}
+    <noscript><button type="submit" class="btn btn-sm">絞り込む</button></noscript>
     <input type="hidden" name="page_size" value="{{ size }}">
     {% if previewing_offset %}<input type="hidden" name="sync_offset_ms" value="{{ preview_offset }}">{% endif %}
     {% if previewing_shifts %}<input type="hidden" name="use_timeline_shifts" value="{{ '1' if preview_use_shifts else '0' }}">{% endif %}
     <span class="spacer"></span>
-    {% if q or (extended and (speaker != 'all' or op != 'all')) or (not extended and kind != 'all') %}<a class="btn btn-sm ghost" href="{{ tl }}?{{ qs(seg_q, view='extended' if extended else '') }}">条件を解除</a>{% endif %}
-    <noscript><button type="submit" class="btn btn-sm">絞り込む</button></noscript>
     <div class="seg" role="group" aria-label="画面モード">
       <button type="button" data-viewer-mode="browse" aria-pressed="{{ 'false' if previewing else 'true' }}">閲覧</button>
       <button type="button" data-viewer-mode="work" aria-pressed="{{ 'true' if previewing else 'false' }}">作業する</button>
@@ -103,20 +148,20 @@
     <div class="viewer-main">
   <button type="button" class="skip skip-work work-only" data-work-skip>作業パネルへ移動</button>
   {% if extended %}
-  <div data-region="subtitle-cues" data-src="{{ tlp }}?{{ qs(seg_q, view='extended', q=q, speaker=speaker, op=op, page=page, page_size=size) }}" data-on="speech history comments">{% include "_subtitle_ext_events.html" %}</div>
+  <div data-region="subtitle-cues" data-src="{{ tlp }}?{{ qs(seg_q, view='extended', q=q, kind=kind, speaker=speaker, tag=tag, page=page, page_size=size) }}" data-on="speech history comments">{% include "_subtitle_ext_events.html" %}</div>
   {% else %}
-  <div data-region="subtitle-cues" data-src="{{ tlp }}?{{ qs(seg_q, q=q, kind=kind, page=page, page_size=size, sync_offset_ms=preview_offset if previewing_offset else '', use_timeline_shifts=('1' if preview_use_shifts else '0') if previewing_shifts else '') }}" data-on="speech history comments">{% include "_subtitle_cues.html" %}</div>
+  <div data-region="subtitle-cues" data-src="{{ tlp }}?{{ qs(seg_q, q=q, kind=kind, tag=tag, page=page, page_size=size, sync_offset_ms=preview_offset if previewing_offset else '', use_timeline_shifts=('1' if preview_use_shifts else '0') if previewing_shifts else '') }}" data-on="speech history comments">{% include "_subtitle_cues.html" %}</div>
   {% endif %}
     </div>
 
-    {# 候補の発話は2つの用途で共通。どれを使うかは用途（タブ）ごとに選ぶ。 #}
+    {# 拡張ASS用サンプルとプロファイル登録の選択は互いに独立。統合タイムラインのチェックは開いているタブと1対1で同期する。 #}
     <aside class="card work-panel work-only" data-sample-panel="{{ segment_id }}" aria-labelledby="work-title">
       <button type="button" class="skip skip-work" data-work-return>時系列へ戻る</button>
       <div class="work-head">
         <h2 id="work-title">作業パネル</h2>
-        <span class="sub" data-pool-count>候補 0 件</span>
+        <span class="sub" data-pool-count>選択 0 件</span>
         <span class="spacer"></span>
-        <button type="button" class="btn btn-xs" data-sample-clear="{{ segment_id }}" disabled>候補をすべて外す</button>
+        <button type="button" class="btn btn-xs" data-sample-clear="{{ segment_id }}" disabled>すべて外す</button>
         <button type="button" class="btn btn-xs" data-work-close aria-label="作業パネルを閉じる">閉じる</button>
       </div>
       <div class="seg work-tabs" role="group" aria-label="作業パネルの用途">
@@ -133,7 +178,7 @@
         <p class="sub">発話行をチェックし、▶ 試聴で対象人物の声が単独で明瞭な発話を使います。推奨 3〜5 件・合計 10〜30 秒（30秒超は対象外）。</p>
         {% endif %}
         <p class="sub num" data-sample-count>選択 0 件（推奨 3〜5 件 · 合計 10〜30 秒）</p>
-        <div class="sample-empty sub" data-sample-empty>まだ候補がありません。</div>
+        <div class="sample-empty sub" data-sample-empty>まだ選択がありません。</div>
         <ul class="sample-list" data-sample-list="ass" hidden aria-label="拡張ASS用サンプルの候補"></ul>
         <div class="sample-overwrite" data-sample-overwrite-wrap{{ '' if extended_ass.protected_existing_complete else ' hidden' }}>
           <label class="toggle">
@@ -154,7 +199,7 @@
 
       <div class="work-pane" data-work-pane="voice" hidden>
         <div data-region="subtitle-voice" data-src="{{ tlp }}/status?seg={{ segment_id }}&part=voice" data-on="speech history comments streamers">{% include "_subtitle_voice_status.html" %}</div>
-        <div class="sample-empty sub" data-sample-empty>まだ候補がありません。</div>
+        <div class="sample-empty sub" data-sample-empty>まだ選択がありません。</div>
         <ul class="sample-list" data-sample-list="voice" hidden aria-label="配信者プロファイル登録の候補"></ul>
         <div class="actions sample-actions">
           <button type="button" class="btn btn-sm btn-primary" data-voice-register="{{ segment_id }}" data-focus-key="voice-register" disabled{{ '' if voice.profile_id and speech_generation else ' hidden' }}>選択中のサンプルを配信者プロファイルに登録</button>

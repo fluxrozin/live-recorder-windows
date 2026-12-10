@@ -24,7 +24,7 @@
       <div class="voice-main">
         <span class="num" id="voice-cand-{{ c.cue_index }}">{{ c.start_ms|cue }}〜{{ c.end_ms|cue }} · cue#{{ c.cue_index }}{% if c.registered %} <span class="flag">登録済み</span>{% endif %}</span>
         <span class="sub break-anywhere">{{ c.text }}</span>
-        {% if c.blocked_pct %}<span class="flag">重なりが多く登録できません（{{ c.blocked_pct }}%）</span>{% endif %}
+        {% if c.blocked_pct %}<span class="flag" title="複数人の声などが重なっているため、プロファイル登録の対象外です">声の混線（{{ c.blocked_pct }}%）</span>{% endif %}
         {% if other %}<span class="flag">対象外（別話者 {{ other }}）</span>{% endif %}
       </div>
       <div class="sample-item-actions">

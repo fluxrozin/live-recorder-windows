@@ -180,8 +180,10 @@ def test_five_ops_are_distinguishable_in_file_view_and_check(tmp_path):
                    "E0005": "new", "E0006": "overlap"}
     comp = next(e for e in events if e.get("event_id") == "E0004")
     assert [n["body"] for n in comp["notes"]] == ["補完済み"]  # 原文は1回だけ併記
-    edited = filter_events(events, op="edited")
+    edited = filter_events(events, tag="edited")
     assert {e["event_id"] for e in edited} == {"E0002", "E0003", "E0004", "E0005", "E0006"}
+    assert {e["event_id"] for e in filter_events(events, tag="partial_complement")} == {"E0004"}
+    assert {e["event_id"] for e in filter_events(events, tag="overlap_op")} == {"E0006"}
 
     spec = importlib.util.spec_from_file_location(
         "extended_ass_eval", Path(__file__).resolve().parents[1] / "scripts" / "extended_ass_eval.py",

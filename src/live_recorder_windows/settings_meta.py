@@ -1,4 +1,4 @@
-"""主要17設定のGUI用メタデータ（薄い明示写像）。型・範囲の検証は configuration.validate が正本。"""
+"""主要18設定のGUI用メタデータ（薄い明示写像）。型・範囲の検証は configuration.validate が正本。"""
 
 from .configuration import CHOICES, RANGES
 
@@ -40,6 +40,7 @@ FIELDS = [
     ("subtitles.speech.speech_model", "音声認識モデル", "取得は下の「モデル」で行います", 1, "select", "", "次回の試行から", True),
     ("subtitles.speech.speech_language", "認識言語", "言語コード（例：ja）", 1, "text", "", "次回の試行から", True),
     ("subtitles.speech.speech_device", "実行デバイス", "使えないときは別のデバイスに切り替えず、失敗として示します", 1, "select", "", "次回の試行から", True),
+    ("subtitles.speech.auto_overlap_check", "文字起こし後に重なりを自動検査", "pyannote-seg-3 が取得済みのとき、文字起こし直後に発話の重なり率を自動で計測します（CPU推論・未取得時はスキップ）", 1, "bool", "", "次回の試行から", True),
     ("web.display_timezone", "表示タイムゾーン", "IANAのタイムゾーン名（例：Asia/Tokyo）", 2, "text", "", "保存後", True),
     ("web.display_font", "表示フォント", "", 2, "select", "", "保存後", True),
     ("notifications.recording_started", "録画開始", "映像の書込が始まったとき", 3, "bool", "", "保存直後", True),

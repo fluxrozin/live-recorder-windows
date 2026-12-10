@@ -71,7 +71,9 @@ def test_extended_ass_score_is_parsed_and_review_filter_selects_it():
     events = parse_extended_ass(raw.decode("utf-8-sig"))["events"]
     assert [e["asr_logprob"] for e in events] == [-1.25, -0.1, None]
     events[0]["review"] = ["low_confidence"]
-    assert [e["body"] for e in filter_events(events, op="review")] == ["あ", "い"]
+    assert [e["body"] for e in filter_events(events, tag="review")] == ["あ", "い"]
+    assert [e["body"] for e in filter_events(events, tag="low_confidence")] == ["あ"]
+    assert [e["body"] for e in filter_events(events, tag="asr_uncertain")] == ["い"]
 
 
 # --- 語時刻の改行・分割 ----------------------------------------------------------

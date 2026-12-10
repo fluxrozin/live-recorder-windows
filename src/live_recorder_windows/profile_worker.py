@@ -2,6 +2,7 @@
 
 - `extract`: 利用者が確認した発話の切り出し音声から、発話長・重なり・声の特徴量を返す（登録と再抽出）。
 - `overlap`: 発話ごとの切り出し音声の重なり率だけを返す（登録前の事前検査。特徴量は取らない）。
+- `overlap_timeline`: 区間全体WAVへ pyannote-seg-3 を1回だけ通し、全発話の重なり率を返す（文字起こし直後の自動検査。特徴量は取らない）。
 - `rank`: 録画1区間の発話を、プロファイルの重心に近い順へ並べて返す（候補の提示。特徴量は返さない）。
 
 特徴量は子プロセスの結果ファイル（作業用の一時領域）にだけ書き、親が読んだら領域ごと消す。
@@ -92,6 +93,27 @@ def run_overlap(request: dict, *, pyannote_fn=_run_pyannote_timeline) -> dict:
     return {"items": items}
 
 
+def run_overlap_timeline(wav_path: Path, request: dict, *, pyannote_fn=_run_pyannote_timeline) -> dict:
+    """区間全体のWAVに pyannote-seg-3 を1回だけ通し、各cueの重なり率をまとめて返す。"""
+    pyannote_file = Path(request["pyannote_model_file"])
+    duration = wav_duration_ms(wav_path)
+    if duration <= 0:
+        return {"items": []}
+    with _shared_sessions():
+        _speech, overlap, frame_ms = pyannote_fn(wav_path, pyannote_file, duration)
+    items = []
+    for cue in request.get("cues") or ():
+        start_ms = int(cue["start_ms"])
+        end_ms = int(cue["end_ms"])
+        if end_ms <= start_ms:
+            continue
+        items.append({
+            "key": int(cue["index"]),
+            "overlap_ratio": round(_overlap_ratio(overlap, frame_ms, start_ms, end_ms), 4),
+        })
+    return {"items": items}
+
+
 def run_rank(
     wav_path: Path, request: dict, *, pyannote_fn=_run_pyannote_timeline, embed_fn=_extract_embeddings,
 ) -> dict:
@@ -138,10 +160,10 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         sys.stderr.write(f"BLOCKED: onnxruntime unavailable: {exc}\n")
         return 3
-    for key, sha_key in (
-        ("pyannote_model_file", "pyannote_sha256"),
-        ("wespeaker_model_file", "wespeaker_sha256"),
-    ):
+    required_models = [("pyannote_model_file", "pyannote_sha256")]
+    if request.get("op") in ("extract", "rank"):
+        required_models.append(("wespeaker_model_file", "wespeaker_sha256"))
+    for key, sha_key in required_models:
         model_file = Path(request[key])
         if not model_file.is_file() or not verify_file_sha256(model_file, str(request[sha_key])):
             sys.stderr.write(f"BLOCKED: model file missing or SHA-256 mismatch: {model_file.name}\n")
@@ -151,6 +173,8 @@ def main(argv: list[str] | None = None) -> int:
             result = run_extract(request)
         elif request["op"] == "overlap":
             result = run_overlap(request)
+        elif request["op"] == "overlap_timeline":
+            result = run_overlap_timeline(Path(request["wav"]), request)
         elif request["op"] == "rank":
             result = run_rank(Path(request["wav"]), request)
         else:

@@ -13,8 +13,31 @@ _BUCKET_RE = re.compile(r"(T01|S0x|UNK)\(n=(\d+),dur=([\d.]+%)\)")
 # `cue#N:理由; segM:cue#N:理由` の1件分（理由の中の `;` は次の識別子が続かなければ理由に含める）
 _SAMPLE_ISSUE_RE = re.compile(r"(?:seg(\d+):)?cue#(\d+):(.*?)(?=; (?:seg\d+:)?cue#\d+:|$)")
 _SPEECH_OPS = {"split": "split", "comp": "partial_complement", "new": "new", "ovl": "overlap"}
-EVENT_SPEAKERS = ("all", "target", "other", "unknown", "unknown_short", "unknown_other", "comment")
-EVENT_OPS = ("all", "edited", "uncertain", "review")
+EVENT_KINDS = ("all", "comment", "speech")
+EVENT_SPEAKERS = ("all", "target", "target_sample", "target_candidate", "other", "unknown")
+EVENT_TAGS = (
+    "all",
+    "edited",
+    "standard",
+    "split",
+    "partial_complement",
+    "new",
+    "overlap_op",
+    "uncertain",
+    "target_sample",
+    "sample_flagged",
+    "speaker_short",
+    "speaker_uncertain",
+    "overlap",
+    "ambiguous",
+    "review",
+    "asr_uncertain",
+    "low_confidence",
+    "unaligned",
+    "no_speech",
+    "anomaly",
+    "received_fallback",
+)
 
 
 def is_valid_speaker_filter(value: str) -> bool:
@@ -237,39 +260,78 @@ def parse_extended_ass(content: str) -> dict:
     return {"header": _header(header_lines), "events": events, "part_issues": part_issues}
 
 
-def filter_events(events: list[dict], *, speaker: str = "all", op: str = "all", query: str = "") -> list[dict]:
-    """話者・処理・本文で表示イベントを絞り込む。"""
+def _matches_event_tag(event: dict, tag: str) -> bool:
+    if tag == "all":
+        return True
+    kind = event["kind"]
+    if kind == "speech":
+        if tag == "edited":
+            return event["op"] != "standard"
+        if tag in ("standard", "split", "partial_complement", "new"):
+            return event["op"] == tag
+        if tag == "overlap_op":
+            return event["op"] == "overlap"
+        if tag == "uncertain":
+            return bool(
+                event["speaker_uncertain"] or event["asr_uncertain"] or event["overlap"]
+                or event["ambiguous"] or event["sample_flagged"]
+            )
+        if tag == "target_sample":
+            return event["role"] == "target_sample"
+        if tag == "sample_flagged":
+            return bool(event["sample_flagged"])
+        if tag == "speaker_short":
+            return bool(event["speaker_short"])
+        if tag == "speaker_uncertain":
+            return bool(event["speaker_uncertain"]) and not event["speaker_short"]
+        if tag == "overlap":
+            return bool(event["overlap"])
+        if tag == "ambiguous":
+            return bool(event["ambiguous"])
+        # 要確認：認識の印（`review`。呼び出し側が付ける）か、ファイルの aq=unc がある発話
+        if tag == "review":
+            return bool(event.get("review") or event["asr_uncertain"])
+        if tag == "asr_uncertain":
+            return bool(event["asr_uncertain"])
+        if tag in ("low_confidence", "unaligned", "no_speech", "anomaly"):
+            return tag in (event.get("review") or ())
+        return False
+    if kind == "comment":
+        if tag == "received_fallback":
+            return bool(event.get("received_fallback"))
+        return False
+    return False
+
+
+def filter_events(
+    events: list[dict], *, kind: str = "all", speaker: str = "all", tag: str = "all", query: str = "",
+) -> list[dict]:
+    """種別・話者・タグ・本文のAND条件で表示イベントを絞り込む。"""
     needle = query.strip().casefold()
     out = []
     for event in events:
-        kind = event["kind"]
-        if speaker == "comment" and kind != "comment":
+        ev_kind = event["kind"]
+        if kind == "comment" and ev_kind != "comment":
             continue
-        if speaker in ("target", "other", "unknown", "unknown_short", "unknown_other") or _OTHER_SPEAKER_RE.fullmatch(speaker):
-            if kind != "speech":
+        if kind == "speech" and ev_kind != "speech":
+            continue
+        if speaker != "all":
+            if ev_kind != "speech":
                 continue
             role = event["role"]
             if speaker == "target" and role not in ("target_sample", "target_candidate"):
+                continue
+            if speaker == "target_sample" and role != "target_sample":
+                continue
+            if speaker == "target_candidate" and role != "target_candidate":
                 continue
             if speaker == "other" and role != "other":
                 continue
             if speaker == "unknown" and role != "unknown":
                 continue
-            if speaker == "unknown_short" and not (role == "unknown" and event["speaker_short"]):
-                continue
-            if speaker == "unknown_other" and not (role == "unknown" and not event["speaker_short"]):
-                continue
             if _OTHER_SPEAKER_RE.fullmatch(speaker) and not (role == "other" and event.get("speaker_id") == speaker):
                 continue
-        if op == "edited" and not (kind == "speech" and event["op"] != "standard"):
-            continue
-        if op == "uncertain" and not (kind == "speech" and (
-            event["speaker_uncertain"] or event["asr_uncertain"] or event["overlap"]
-            or event["ambiguous"] or event["sample_flagged"]
-        )):
-            continue
-        # 要確認：認識の印（`review`。呼び出し側が付ける）か、ファイルの aq=unc がある発話
-        if op == "review" and not (kind == "speech" and (event.get("review") or event["asr_uncertain"])):
+        if tag != "all" and not _matches_event_tag(event, tag):
             continue
         if needle and needle not in str(event["body"]).casefold():
             continue

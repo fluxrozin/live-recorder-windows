@@ -31,6 +31,7 @@
 {% elif row.comments %}<span class="st off" title="確定した動画はなく、コメントだけ残っています{{ '。' ~ uncertain if uncertain }}">コメントのみ</span>
 {% else %}<span class="pill warn" title="確定した動画がありません{{ '。' ~ uncertain if uncertain }}">録画なし</span>{% endif %}
 {% if row.gap_count %}<span class="pill warn" title="取れなかった区間があります（詳細で確認）">欠損 {{ row.gap_count }}</span>{% endif %}
+{% if row.voice_activity %}<span class="st run">{{ row.voice_activity }}</span>{% endif %}
 {% if uncertain %}<span class="sr-only">{{ uncertain }}</span>{% endif %}
 </span>
 {% endmacro %}

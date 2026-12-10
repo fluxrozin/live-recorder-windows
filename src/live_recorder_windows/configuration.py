@@ -226,6 +226,12 @@ def normalize_operating_config(values: MutableMapping, defaults: dict) -> None:
             for key, value in notifications.items():
                 if key not in current:
                     current[key] = value
+    # 2026-12-10 追加の文字起こし直後の重なり自動検査。旧い運用コピーには無いので配布初期値で補う。
+    speech_defaults = defaults.get("subtitles", {}).get("speech", {})
+    subtitles_obj = values.get("subtitles")
+    speech_obj = subtitles_obj.get("speech") if isinstance(subtitles_obj, MutableMapping) else None
+    if isinstance(speech_obj, MutableMapping) and "auto_overlap_check" not in speech_obj and "auto_overlap_check" in speech_defaults:
+        speech_obj["auto_overlap_check"] = speech_defaults["auto_overlap_check"]
 
 
 def load_configuration(distribution: Path, operating: Path) -> tuple[bytes, dict]:

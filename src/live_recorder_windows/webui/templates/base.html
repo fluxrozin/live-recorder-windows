@@ -52,7 +52,7 @@
       </ul>
     </nav>
     <div class="sidebar-foot">
-      <span id="top-badge" data-rec-count="{{ rec_count or 0 }}" data-region="shell" data-src="/api/v1/health" data-on="sessions dashboard speech system" aria-live="polite">{% if rec_count %}{{ ui.badge("rec", "録画中 " ~ rec_count ~ "件", True) }}{% else %}{{ ui.badge("idle", "録画していません") }}{% endif %}</span>
+      <span id="top-badge" data-rec-count="{{ rec_count or 0 }}" data-processing-label="{{ processing_label or '' }}" data-region="shell" data-src="/api/v1/health" data-on="sessions dashboard speech system" aria-live="polite">{% if rec_count %}{{ ui.badge("rec", "録画中 " ~ rec_count ~ "件", True) }}{% elif processing_active %}{{ ui.badge("cmt", processing_label or "字幕処理中", True) }}{% else %}{{ ui.badge("idle", "録画していません") }}{% endif %}</span>
       <span class="fresh num" id="freshness" data-stale="false">表示時点 {{ observed }}</span>
       <div class="side-live" data-region="shell-side" data-src="/partials/shell/side" data-on="streamers sessions history system settings">{% include "_side_meter.html" %}</div>
       <span class="side-ver num">v{{ app_version }} · ポート {{ port }}</span>

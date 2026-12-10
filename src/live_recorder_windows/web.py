@@ -33,7 +33,7 @@ from . import settings_meta as meta
 from . import streamers as streamer_svc
 from .configuration import CHOICES, configured_path, normalize_operating_config, read_toml, validate
 from .database import app_state, broadcasts, comments, segments, sessions, speaker_profiles, streamers
-from .extended_ass_view import EVENT_OPS, EVENT_SPEAKERS, is_valid_speaker_filter
+from .extended_ass_view import EVENT_SPEAKERS, EVENT_TAGS, is_valid_speaker_filter
 from .files import checked_local_path
 from .folder_dialog import FolderDialogBusy, pick_folder
 from .host_resources import sample_resources
@@ -44,7 +44,7 @@ from .recorder import METRICS_INTERVAL_MS, MODE_LABEL, REQUEST_ID, SERVICE_LABEL
 from .runtime import Busy
 from .secrets_env import ALL_LABELS, LABELS, SPEECH_LABELS, SecretEnvironmentLocked, SecretUnavailable
 from .streamers import StreamerError, avatar_mark
-from .subtitles import EXTENDED_ASS_SAMPLE_SHORT_MS, read_transcript
+from .subtitles import EXTENDED_ASS_SAMPLE_SHORT_MS, TIMELINE_KINDS, TIMELINE_TAGS, read_transcript
 from .tiktok import USER_NOT_FOUND_REASON
 from .voice_profiles import OVERLAP_LIMIT, VoiceError
 
@@ -94,7 +94,7 @@ ASS_STATES = ("pending", "running", "blocked", "failed", "completed", "partial",
 SPEECH_STATES = ("needs_transcription", "pending", "running", "blocked", "failed", "completed", "empty")
 EXTENDED_ASS_STATES = ("none", "pending", "running", "completed", "partial", "failed", "blocked")
 EXT_EVENT_SPEAKERS = EVENT_SPEAKERS
-EXT_EVENT_OPS = EVENT_OPS
+EXT_EVENT_TAGS = EVENT_TAGS
 REC_LABEL = {"valid": "保存済み", "held": "保留", "active": "録画中"}
 SRT_LABEL = {
     "unexported": "未出力", "valid": "完了", "none": "対象なし", "held": "保留", "pending": "待機中",
@@ -747,13 +747,16 @@ class Web:
 
     def frame(self, active: str | None, title: str, crumbs=None, page_title: str | None = None, narrow: bool = False, **extra):
         s = self.settings
+        processing_active, processing_label = self.service.processing_status()
         return dict(
             nav=NAV, nav_counts=self.nav_counts(), shell_capacity=self.shell_capacity(),
             active=active, title=title, page_title=page_title, crumbs=crumbs or [], narrow=narrow,
             font=s["web"]["display_font"], csrf=self.service.csrf, v=self.asset_v,
             slow=s["web"]["refresh_slow_ms"], metrics=METRICS_INTERVAL_MS,
             reconnect=s["web"]["sse"]["reconnect_interval_ms"], timeout=s["web"]["sse"]["heartbeat_timeout_seconds"],
-            rec_count=sum(row["recording"] for row in self.recorder.active_rows()), observed=self.dt(datetime.now(UTC), "%H:%M:%S"), port=s["server"]["web_port"],
+            rec_count=sum(row["recording"] for row in self.recorder.active_rows()),
+            processing_active=processing_active, processing_label=processing_label,
+            observed=self.dt(datetime.now(UTC), "%H:%M:%S"), port=s["server"]["web_port"],
             app_version=__version__, timezone=s["web"]["display_timezone"],
             dedicated=self.service.target.dedicated,
             **extra,
@@ -881,8 +884,21 @@ class Web:
         ]
         return {"rows": rows, "kpi": kpi, "suppressed_live": suppressed_live, "subtitle_failed": subtitle_failed}
 
+    def _active_voice_job(self) -> dict | None:
+        voices = getattr(self.service, "voices", None)
+        return voices.active_job() if voices is not None else None
+
+    def _annotate_voice_rows(self, rows: list[dict], voice_job: dict | None = None) -> list[dict]:
+        job = voice_job if voice_job is not None else self._active_voice_job()
+        if job and job.get("session_id"):
+            for row in rows:
+                if row.get("id") == job["session_id"]:
+                    row["voice_activity"] = job["label"]
+        return rows
+
     def dashboard_model(self):
         history, _ = self.recorder.history(1, 5, None, None)
+        self._annotate_voice_rows(history)
         available, reason = self.recorder.availability()
         return {**self.dashboard_activity(), "history": history, "capacity": self.capacity(),
                 "available": available, "reason": reason, "failures": list(self.recorder.failures)[:3],
@@ -1489,14 +1505,19 @@ class Web:
                 for item in self.service.voices.list_profiles() if item["id"] == profile_filter
                 for row in item["accounts"]
             ]
+        voice_job = self._active_voice_job()
+        extra_active = (voice_job["session_id"],) if (voice_job and voice_job.get("session_id")) else ()
         if blocked:
             rows, total, need_counts = [], 0, {"": 0, "attention": 0, "active": 0}
         else:
             rows, total = self.recorder.history(
                 page, size, query_platform or None, filters["mode"] or None,
-                need=filters["need"] or None, **narrowed,
+                need=filters["need"] or None, extra_active_sessions=extra_active, **narrowed,
             )
-            need_counts = self.recorder.history_need_counts(query_platform or None, filters["mode"] or None, **narrowed)
+            self._annotate_voice_rows(rows, voice_job)
+            need_counts = self.recorder.history_need_counts(
+                query_platform or None, filters["mode"] or None, extra_active_sessions=extra_active, **narrowed,
+            )
         return {
             **filters, "size": size, "rows": rows, "total": total,
             "pages": max(1, math.ceil(total / size)), "need_counts": need_counts,
@@ -1552,6 +1573,7 @@ class Web:
         detail["retitle"] = await asyncio.to_thread(self.retitle_status, session_id)
         await asyncio.to_thread(self._recording_folders, detail)
         detail["activity"] = await asyncio.to_thread(self._comment_activity, detail)
+        self._annotate_voice_detail(detail)
         history_filters = self._history_filters(request) if "page" in request.query_params else None
         return self.render(
             "recording_detail.html", **self.frame("film", "録画", crumbs=[("録画", "/recordings")]),
@@ -1574,7 +1596,16 @@ class Web:
             return self.render("_recording_status.html", s=detail)
         await asyncio.to_thread(self._recording_folders, detail)
         detail["activity"] = await asyncio.to_thread(self._comment_activity, detail)
+        self._annotate_voice_detail(detail)
         return self.render("_recording_detail_body.html", s=detail)
+
+    def _annotate_voice_detail(self, detail: dict) -> None:
+        job = self._active_voice_job()
+        if not job or job.get("session_id") != detail.get("id"):
+            return
+        for part in detail.get("segments") or ():
+            if part.get("id") == job.get("segment_id"):
+                part["voice_activity"] = job["label"]
 
     # ------------------------------------------------------------ コメント
     def _listed_page(self, params, name: str) -> int:
@@ -1809,20 +1840,27 @@ class Web:
             "bare_pages": max(1, math.ceil(bare_total / size)),
         }
 
-    def _viewer_model(self, segment_id: str, request: Request, *, include_rows: bool = True) -> dict | None:
+    def _viewer_model(
+        self, segment_id: str, request: Request, *, include_rows: bool = True, include_comment_count: bool = False,
+    ) -> dict | None:
         if not SEGMENT_ID.fullmatch(segment_id):
             raise Rejected(422, "区間IDが不正です")
         page, size = self._page_params(request)
         params = request.query_params
         q = (params.get("q") or "").strip()[:200]
-        kind = params.get("kind") or "all"
-        if kind not in {"all", "comment", "speech", "sample_recommended", "review"}:
-            raise Rejected(422, "種別の指定が不正です")
         view = params.get("view") or "combined"
-        speaker = params.get("speaker") or "all"
-        op = params.get("op") or "all"
-        if view not in {"combined", "extended"} or not is_valid_speaker_filter(speaker) or op not in EXT_EVENT_OPS:
+        if view not in {"combined", "extended"}:
             raise Rejected(422, "表示の指定が不正です")
+        kind = params.get("kind") or "all"
+        if kind not in TIMELINE_KINDS:
+            raise Rejected(422, "種別の指定が不正です")
+        speaker = params.get("speaker") or "all"
+        if not is_valid_speaker_filter(speaker):
+            raise Rejected(422, "話者の指定が不正です")
+        tag = params.get("tag") or "all"
+        allowed_tags = EXT_EVENT_TAGS if view == "extended" else TIMELINE_TAGS
+        if tag not in allowed_tags:
+            raise Rejected(422, "タグの指定が不正です")
         raw_offset = params.get("sync_offset_ms")
         preview = None
         if raw_offset not in (None, ""):
@@ -1851,12 +1889,22 @@ class Web:
         if extended:
             # 拡張ASSはファイルの固定値を表示するため、補正プレビューは適用しない
             preview = preview_use_shifts = None
+        voice_loaded: dict | None = None
+
+        def load_blocked(generation: str | None) -> dict[int, int]:
+            nonlocal voice_loaded
+            voice_loaded = self._voice_model(segment_id, generation)
+            return voice_loaded["blocked"]
+
         timeline = self.service.subtitles.read_timeline(
             segment_id, query="" if extended else q, kind="all" if extended else kind,
+            tag="all" if extended else tag,
             page=1 if extended else page, size=1 if extended else size,
             preview_offset=preview, preview_use_shifts=preview_use_shifts,
             at_ms=None if extended else at_ms,
             include_rows=(include_rows and not extended),
+            include_comment_count=include_comment_count,
+            voice_blocked=None if extended else load_blocked,
         )
         if timeline is None:
             return None
@@ -1865,7 +1913,7 @@ class Web:
         ext_view = {}
         if extended:
             ext_view = self.service.subtitles.read_extended_timeline(
-                segment_id, query=q, speaker=speaker, op=op, page=page, size=size,
+                segment_id, query=q, kind=kind, speaker=speaker, tag=tag, page=page, size=size,
             ) or {"ext_reason": "unavailable", "ext_header": {}, "ext_rows": [], "ext_total": 0,
                   "ext_speech_total": 0, "ext_comment_total": 0, "ext_other_speakers": []}
             for row in ext_view["ext_rows"]:
@@ -1875,10 +1923,7 @@ class Web:
                         if hasattr(source, key):
                             row[key] = getattr(source, key)
                 row.pop("author_row", None)
-        voice = self._voice_model(segment_id, timeline.get("speech_generation"))
-        for row in timeline["rows"]:
-            if row["kind"] == "speech":
-                row["voice_blocked_pct"] = voice["blocked"].get(row["cue_index"])
+        voice = voice_loaded if voice_loaded is not None else self._voice_model(segment_id, timeline.get("speech_generation"))
         segment = timeline["segment"]
         try:
             segment_start = datetime.fromisoformat(segment["started_at"])
@@ -1905,8 +1950,8 @@ class Web:
         position = next((i for i, item in enumerate(siblings) if item["id"] == segment_id), None)
         total = ext_view["ext_total"] if extended else timeline["total"]
         return {
-            **timeline, **ext_view, "segment_id": segment_id, "q": q, "kind": kind, "page": page, "size": size,
-            "view": view, "speaker": speaker, "op": op, "voice": voice,
+            **timeline, **ext_view, "segment_id": segment_id, "q": q, "kind": kind, "tag": tag, "page": page, "size": size,
+            "view": view, "speaker": speaker, "voice": voice,
             "prev_segment": siblings[position - 1] if position else None,
             "next_segment": siblings[position + 1] if position is not None and position + 1 < len(siblings) else None,
             "pages": max(1, math.ceil(total / size)), "can_save": can_save,
@@ -1958,7 +2003,9 @@ class Web:
             ).all()
         return [{"id": row.id, "segment_no": row.segment_no} for row in rows]
 
-    def _timeline_model(self, session_id: str, request: Request, *, include_rows: bool = True) -> dict | None:
+    def _timeline_model(
+        self, session_id: str, request: Request, *, include_rows: bool = True, include_comment_count: bool = False,
+    ) -> dict | None:
         """録画1件のタイムライン。seg で区間を選ぶ（既定は最初の有効な区間）。
         seg=all と有効な区間の無い録画は、セッション全体のコメントだけを示す。"""
         if not SESSION_ID.fullmatch(session_id):
@@ -1975,7 +2022,7 @@ class Web:
                 return None
             return {**model, "mode": "comments", "parts": parts, "seg": "all" if parts else ""}
         seg = seg or parts[0]["id"]
-        model = self._viewer_model(seg, request, include_rows=include_rows)
+        model = self._viewer_model(seg, request, include_rows=include_rows, include_comment_count=include_comment_count)
         if model is None:
             raise Rejected(404, "対象の録画区間が見つかりません")
         return {**model, "mode": "segment", "parts": parts, "seg": seg}
@@ -1984,7 +2031,7 @@ class Web:
         detail = self.recorder.detail(session_id) if SESSION_ID.fullmatch(session_id) else None
         if detail is None:
             return self.error_page(404, "対象のセッションが見つかりません")
-        model = await asyncio.to_thread(self._timeline_model, session_id, request)
+        model = await asyncio.to_thread(self._timeline_model, session_id, request, include_comment_count=True)
         if model is None:
             return self.error_page(404, "対象のセッションが見つかりません")
         return self.render(
@@ -2008,7 +2055,9 @@ class Web:
         }
         if part not in templates:
             raise Rejected(422, "表示の指定が不正です")
-        model = await asyncio.to_thread(self._timeline_model, session_id, request, include_rows=(part == "sync"))
+        model = await asyncio.to_thread(
+            self._timeline_model, session_id, request, include_rows=(part == "sync"), include_comment_count=(part == ""),
+        )
         if model is None:
             raise Rejected(404, "対象のセッションが見つかりません")
         if model["mode"] != "segment":

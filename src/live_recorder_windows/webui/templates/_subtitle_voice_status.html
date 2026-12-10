@@ -19,7 +19,7 @@
   {% elif voice.overlap and voice.overlap.state == "failed" %}
   <p class="sub" role="status">重なりを調べられませんでした：{{ voice.overlap.error }}</p>
   {% elif voice.overlap and voice.overlap.state == "done" %}
-  <p class="sub" role="status">重なりが多く登録できない発話は{{ voice.blocked|length }}件です。登録時にも測り直すため、結果が変わることがあります。</p>
+  <p class="sub" role="status">声の混線が多く登録できない発話は{{ voice.blocked|length }}件です。登録時にも測り直すため、結果が変わることがあります。</p>
   {% endif %}
   {% endif %}
   <div class="field-error" data-action-notice="voice:{{ segment_id }}" role="status" hidden></div>

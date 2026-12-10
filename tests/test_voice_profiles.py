@@ -28,7 +28,7 @@ from live_recorder_windows.maintenance import (
     record_deleted_voice,
     stage_backup_restore,
 )
-from live_recorder_windows.profile_worker import decode_vector, encode_vector, run_overlap, run_rank
+from live_recorder_windows.profile_worker import decode_vector, encode_vector, run_overlap, run_overlap_timeline, run_rank
 from live_recorder_windows.voice_profiles import MIN_SAMPLES, OVERLAP_LIMIT, VoiceError
 from test_db_backup import _revision, _root
 from test_extended_ass_stage2 import _make_service, _seed_segment
@@ -355,7 +355,7 @@ def test_http_routes_pages_and_filter(env):
     voice_part = client.get(f"/partials/recordings/{'a' * 32}/timeline/status?seg={SEGMENT}&part=voice")
     assert 'data-voice-blocked="3:57"' in voice_part.text and "登録できない発話は1件" in voice_part.text
     cue_part = client.get(f"/partials/recordings/{'a' * 32}/timeline?seg={SEGMENT}")
-    assert cue_part.text.count("重なりが多く登録できません（57%）") == 1
+    assert cue_part.text.count("声の混線（57%）") == 1
     # 生成のサンプル選択は変えない（重なりが多くても追加できる）
     assert 'data-cue="3"' in cue_part.text
     # 特徴量は画面とAPIに出さない
@@ -453,3 +453,189 @@ def test_restore_does_not_bring_back_deleted_voice_data(tmp_path):
         assert db.execute("SELECT id FROM speaker_profiles").fetchall() == [("2" * 32,)]
         assert db.execute("SELECT id FROM speaker_profile_samples").fetchall() == [("2" * 31 + "b",)]
         assert db.execute("SELECT speaker_profile_id FROM streamers").fetchone() == (None,)
+
+
+def test_run_overlap_timeline_measures_all_cues_in_one_pass(tmp_path):
+    wav = tmp_path / "segment.wav"
+    _write_wav(wav, 10_000)
+    calls = []
+
+    def fake_pyannote(path, model_file, duration):
+        calls.append(path)
+        # 0..5s は重なりなし、5..10s は重なりあり（frame_ms = 1000）
+        overlap = np.array([0, 0, 0, 0, 0, 1, 1, 1, 1, 1], dtype=np.float32)
+        return np.ones(10, dtype=np.float32), overlap, 1000.0
+
+    result = run_overlap_timeline(
+        wav,
+        {
+            "pyannote_model_file": str(tmp_path / "py.onnx"),
+            "cues": [
+                {"index": 1, "start_ms": 1_000, "end_ms": 4_000},
+                {"index": 2, "start_ms": 6_000, "end_ms": 9_000},
+                {"index": 3, "start_ms": 3_000, "end_ms": 7_000},
+            ],
+        },
+        pyannote_fn=fake_pyannote,
+    )
+    assert len(calls) == 1
+    assert result == {
+        "items": [
+            {"key": 1, "overlap_ratio": 0.0},
+            {"key": 2, "overlap_ratio": 1.0},
+            {"key": 3, "overlap_ratio": 0.6},
+        ],
+    }
+
+
+def test_auto_overlap_check_runs_after_transcription_and_persists_across_restarts(tmp_path, monkeypatch):
+    """文字起こし直後の自動検査（ON/OFF・未取得スキップ・失敗耐性）と、再起動をまたぐ永続化。"""
+    import json
+    import threading
+    from live_recorder_windows.configuration import normalize_operating_config, read_toml
+    from live_recorder_windows.database import segments
+    from live_recorder_windows.subtitles import read_transcript_overlaps, save_transcript_overlaps
+    from live_recorder_windows.voice_profiles import VoiceProfiles
+    from test_extended_ass_stage2 import SAMPLE_SRT
+
+    # 旧運用TOMLに auto_overlap_check が無くても既定値 true で補完される
+    _, defaults = read_toml(Path("config.toml"))
+    legacy = json.loads(json.dumps(defaults))
+    del legacy["subtitles"]["speech"]["auto_overlap_check"]
+    normalize_operating_config(legacy, defaults)
+    assert legacy["subtitles"]["speech"]["auto_overlap_check"] is True
+
+    service, engine, recording = _make_service(tmp_path, 18268)
+    try:
+        _, generation, _ = _seed_segment(engine, recording, srt_text=SAMPLE_SRT)
+        streamer_id = _add_streamer(engine)
+        service.voices.create(None, streamer_id)
+
+        wav = tmp_path / "audio.wav"
+        _write_wav(wav, 10_000)
+        raw_cues = [
+            {"start_ms": 1_000, "end_ms": 4_000, "text": "単独発話"},
+            {"start_ms": 5_000, "end_ms": 9_000, "text": "混線発話"},
+        ]
+        called: list[dict] = []
+        ready = {"pyannote": False}
+        monkeypatch.setattr(service.models, "is_ready", lambda name: ready["pyannote"] if name == "pyannote-seg-3" else True)
+
+        def fake_child(_wav, payload, _seg_id, _halt, _timeout):
+            called.append(payload)
+            return {"items": [{"key": 0, "overlap_ratio": 0.05}, {"key": 1, "overlap_ratio": 0.62}]}
+
+        monkeypatch.setattr(service.subtitles, "_run_overlap_child", fake_child)
+        halt = threading.Event()
+
+        # モデル未取得時はスキップして元の cue をそのまま返す
+        skipped = service.subtitles._measure_cue_overlaps(wav, raw_cues, SEGMENT, halt, 30.0)
+        assert called == [] and "overlap_ratio" not in skipped[0]
+
+        # モデル取得済みなら1回走査して overlap_ratio を付与する
+        ready["pyannote"] = True
+        measured = service.subtitles._measure_cue_overlaps(wav, raw_cues, SEGMENT, halt, 30.0)
+        assert len(called) == 1 and called[0]["op"] == "overlap_timeline"
+        assert "wespeaker_model_file" not in called[0]
+        assert [c["overlap_ratio"] for c in measured] == [0.05, 0.62]
+
+        # 子プロセス失敗時も例外を投げずスキップする
+        monkeypatch.setattr(service.subtitles, "_run_overlap_child", lambda *_a: (_ for _ in ()).throw(RuntimeError("boom")))
+        fallback = service.subtitles._measure_cue_overlaps(wav, raw_cues, SEGMENT, halt, 30.0)
+        assert "overlap_ratio" not in fallback[0]
+
+        # transcript_json へ永続化すると、メモリが空の新しい VoiceProfiles（再起動相当）でも即参照できる
+        assert save_transcript_overlaps(engine, SEGMENT, generation, {1: 0.05, 2: 0.62, 3: 0.1, 4: 0.0, 5: 0.45, 6: 0.0})
+        assert not save_transcript_overlaps(engine, SEGMENT, "stale-gen", {1: 0.99})
+        with engine.connect() as conn:
+            seg_row = conn.execute(sa.select(segments).where(segments.c.id == SEGMENT)).mappings().first()
+            ratios, all_done = read_transcript_overlaps(seg_row)
+            assert seg_row["transcript_generation"] == generation  # 世代は変わらない
+            assert all_done is True and ratios[2] == 0.62 and ratios[5] == 0.45
+
+        fresh_voices = VoiceProfiles(
+            engine, service.settings, service.models, service.events,
+            control_dir=service.target.control, work_dir=tmp_path,
+        )
+        state = fresh_voices.overlap_state(SEGMENT, generation)
+        assert state is not None and state["state"] == "done"
+        assert state["ratios"][2] == 0.62 and state["ratios"][5] == 0.45
+
+        # 設定画面・APIから auto_overlap_check を OFF に保存できる
+        client = TestClient(service.app, base_url="http://127.0.0.1:18268")
+        headers = {"X-CSRF-Token": service.csrf}
+        settings_json = client.get("/api/v1/settings").json()
+        assert settings_json["values"]["subtitles.speech.auto_overlap_check"] is True
+        saved = client.put(
+            "/api/v1/settings",
+            json={"revision": settings_json["revision"], "values": {"subtitles.speech.auto_overlap_check": False}},
+            headers=headers,
+        )
+        assert saved.status_code == 200
+        assert service.settings["subtitles"]["speech"]["auto_overlap_check"] is False
+    finally:
+        service.voices.stop()
+        engine.dispose()
+
+
+def test_active_voice_job_surfaces_in_health_sidebar_recordings_and_detail(tmp_path, monkeypatch):
+    """重なり検査の実行中は左下バッジ・/api/v1/health・録画一覧の「処理中」・録画詳細に反映される。"""
+    import threading
+    from test_extended_ass_stage2 import SAMPLE_SRT
+
+    service, engine, recording = _make_service(tmp_path, 18269)
+    session_id = "a" * 32
+    try:
+        _, generation, _ = _seed_segment(engine, recording, srt_text=SAMPLE_SRT)
+        streamer_id = _add_streamer(engine)
+        service.voices.create(None, streamer_id)
+        monkeypatch.setattr(service.models, "is_ready", lambda name: True)
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def blocking_worker(request: dict):
+            started.set()
+            assert release.wait(timeout=10)
+            return "ok", {"items": [{"key": int(clip["key"]), "overlap_ratio": 0.0} for clip in request.get("clips", [])]}, ""
+
+        service.voices.worker_fn = blocking_worker
+        service.voices.tools_fn = _Tools
+        client = TestClient(service.app, base_url="http://127.0.0.1:18269")
+        headers = {"X-CSRF-Token": service.csrf}
+
+        # 実行前は idle、録画一覧の「処理中」は0件
+        before_health = client.get("/api/v1/health").json()
+        assert before_health["processing_active"] is False and before_health["processing_label"] is None
+        assert f'data-session="{session_id}"' not in client.get("/recordings?need=active").text
+
+        res = client.post(
+            f"/api/v1/segments/{SEGMENT}/voice-overlap",
+            json={"speech_generation": generation}, headers=headers,
+        )
+        assert res.status_code == 202
+        assert started.wait(timeout=5)
+        try:
+            # 実行中：/api/v1/health・左下バッジ・録画一覧「処理中」・録画詳細すべてに「重なり検査中」が出る
+            health = client.get("/api/v1/health").json()
+            assert health["processing_active"] is True and health["processing_label"] == "重なり検査中"
+
+            rec_page = client.get("/recordings").text
+            assert 'data-processing-label="重なり検査中"' in rec_page
+            assert "重なり検査中" in rec_page and "録画していません" not in rec_page
+
+            active_html = client.get("/recordings?need=active").text
+            assert f'data-session="{session_id}"' in active_html and "重なり検査中" in active_html
+
+            detail_html = client.get(f"/recordings/{session_id}").text
+            assert "重なり検査中" in detail_html
+        finally:
+            release.set()
+
+        assert _wait_overlaps(service.voices, generation)["state"] == "done"
+        after_health = client.get("/api/v1/health").json()
+        assert after_health["processing_active"] is False and after_health["processing_label"] is None
+        assert f'data-session="{session_id}"' not in client.get("/recordings?need=active").text
+    finally:
+        service.voices.stop()
+        engine.dispose()

@@ -1,6 +1,6 @@
 {% import "_ui.html" as ui %}
 {% set tl = "/recordings/" ~ segment.session_id ~ "/timeline" %}{% set tlp = "/partials/recordings/" ~ segment.session_id ~ "/timeline" %}
-{% set params = {"seg": segment_id, "view": "extended", "q": q, "speaker": speaker, "op": op, "page_size": size} %}
+{% set params = {"seg": segment_id, "view": "extended", "q": q, "kind": kind, "speaker": speaker, "tag": tag, "page_size": size} %}
 {% set pub = extended_ass.published %}
 {% set head = ext_header or {} %}
 {% set ROLE = {"target_sample": "T01 サンプル", "target_candidate": "T01 候補", "unknown": "話者不明"} %}

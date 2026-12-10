@@ -68,8 +68,10 @@ def test_distribution_config_103_keys_and_safe_defaults():
     _, dist = read_toml(Path("config.toml"))
     validate(dist, dist)
     flat = _flatten(dist)
-    # 2026-12-07 通知の4キー（notifications.*）を追加して102キー、DBのバックアップ先（paths.backup_dir）で103キー
-    assert len(flat) == 103, f"expected 103 keys, got {len(flat)}"
+    # 2026-12-07 通知の4キー（notifications.*）で102、DBのバックアップ先（paths.backup_dir）で103、
+    # 2026-12-10 文字起こし直後の重なり自動検査（subtitles.speech.auto_overlap_check）で104キー
+    assert len(flat) == 104, f"expected 104 keys, got {len(flat)}"
+    assert dist["subtitles"]["speech"]["auto_overlap_check"] is True
     assert "max_recording_gib" not in dist["storage"]
     assert "existing_recording_roots" not in dist["paths"]
     assert "existing_roots_confirmed" not in dist["paths"]
