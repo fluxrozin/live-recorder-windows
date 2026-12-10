@@ -1,5 +1,5 @@
 {% import "_ui.html" as ui %}
-{# 配信者プロファイル（段階1）：候補の提示と、試聴で確認した選択サンプルの登録。候補は自動では選ばない。 #}
+{# 作業パネル「プロファイル登録」：配信者プロファイルの状況と、登録前の重なり検査。登録ボタンはパネル側に置く。 #}
 <div class="voice-box" data-voice-segment="{{ segment_id }}" data-voice-gen="{{ speech_generation or '' }}" data-voice-registered="{{ voice.registered_cues|join(',') }}" data-voice-blocked="{% for cue_id, pct in voice.blocked.items() %}{{ cue_id }}:{{ pct }}{{ ',' if not loop.last }}{% endfor %}">
   {% if not voice.streamer_id %}
   <p class="sub muted">この録画のアカウントは配信者一覧に登録されていないため、配信者プロファイルは使えません。</p>
@@ -8,14 +8,12 @@
   {% else %}
   {% set running = voice.job and voice.job.state == "running" %}
   {% set checking = voice.overlap and voice.overlap.state == "running" %}
-  <p class="sub">配信者プロファイル：<a href="/streamers/profiles/{{ voice.profile_id }}">{{ voice.profile_name }}</a> {{ ui.voice_status(voice.status) }} <span class="muted">サンプル {{ voice.status.usable }} 件</span></p>
+  <p class="sub" data-voice-profile>配信者プロファイル：<a href="/streamers/profiles/{{ voice.profile_id }}">{{ voice.profile_name }}</a> {{ ui.voice_status(voice.status) }} <span class="muted">サンプル {{ voice.status.usable }} 件</span></p>
+  <p class="sub muted">登録できるのは、このブラウザのタブで実際に試聴した発話だけです。{% if voice.status.state != 'ready' %}候補の提示まであと{{ voice.status.required - voice.status.usable }}件です。登録時の品質検査で外れることがあるため、多めに確認してください。{% endif %}</p>
   {% if speech_generation %}
   <div class="actions sample-actions">
     <button type="button" class="btn btn-sm" data-voice-overlap="{{ segment_id }}" data-focus-key="voice-overlap"{{ ' disabled' if checking or running }}>登録できない発話を調べる</button>
-    <button type="button" class="btn btn-sm" data-voice-candidates="{{ segment_id }}" data-focus-key="voice-candidates"{{ ' disabled' if voice.status.state != 'ready' or running }}>配信者プロファイルから候補を提示</button>
-    <button type="button" class="btn btn-sm" data-voice-register="{{ segment_id }}" data-focus-key="voice-register" disabled>選択中のサンプルを配信者プロファイルに登録</button>
   </div>
-  <p class="sub muted">登録するのは、選んだサンプルのうち、このタブで試聴した発話だけです。{% if voice.status.state != 'ready' %}候補の提示まであと{{ voice.status.required - voice.status.usable }}件です。登録時の品質検査で外れることがあるため、多めに確認してください。{% endif %}</p>
   {% if checking %}
   <p class="sub" role="status">重なりを調べています…（録画の長さに応じて数分かかります）</p>
   {% elif voice.overlap and voice.overlap.state == "failed" %}
@@ -25,31 +23,5 @@
   {% endif %}
   {% endif %}
   <div class="field-error" data-action-notice="voice:{{ segment_id }}" role="status" hidden></div>
-  {% if running %}
-  <p class="sub" role="status">候補を抽出しています…（録画の長さに応じて数分かかります）</p>
-  {% elif voice.job and voice.job.state == "failed" %}
-  <p class="sub" role="status">候補を抽出できませんでした：{{ voice.job.error }}</p>
-  {% elif voice.job and voice.job.state == "done" %}
-  {% if voice.candidates %}
-  <p class="sub">声が近い順の候補です。同席者の声が混じることがあります。試聴して、対象人物の声だけを選んでください。</p>
-  <ul class="voice-list voice-candidates" aria-label="配信者プロファイルに近い発話の候補">
-    {% for c in voice.candidates %}
-    <li class="voice-item">
-      <div class="voice-main">
-        <span class="num">{{ c.start_ms|cue }}〜{{ c.end_ms|cue }} · cue#{{ c.cue_index }}{% if c.registered %} <span class="chip chip-idle">登録済み</span>{% endif %}</span>
-        <span class="sub break-anywhere">{{ c.text }}</span>
-        {% if c.blocked_pct %}<span class="flag">重なりが多く登録できません（{{ c.blocked_pct }}%）</span>{% endif %}
-      </div>
-      <div class="sample-item-actions">
-        <button type="button" class="kind kind-speech kind-play" data-speech-preview="{{ segment_id }}" data-cue="{{ c.cue_index }}" data-gen="{{ speech_generation }}" data-focus-key="candidate-play-{{ c.cue_index }}" aria-pressed="false" aria-label="候補を試聴 {{ c.start_ms|cue }}" title="試聴">{{ ui.icon("play") }}</button>
-        <button type="button" class="btn btn-xs sample-toggle" data-sample-toggle="{{ segment_id }}" data-cue="{{ c.cue_index }}" data-gen="{{ speech_generation }}" data-start-ms="{{ c.start_ms }}" data-end-ms="{{ c.end_ms }}" data-duration-ms="{{ c.duration_ms }}" data-start-label="{{ c.start_ms|cue }}" data-end-label="{{ c.end_ms|cue }}" data-overlaps="0" data-too-long="0" data-short="{{ '1' if c.short_for_sample else '0' }}" data-excerpt="{{ c.text[:48] }}" data-focus-key="candidate-{{ c.cue_index }}" aria-pressed="false">サンプルに追加</button>
-      </div>
-    </li>
-    {% endfor %}
-  </ul>
-  {% else %}
-  <p class="sub" role="status">条件に合う候補はありませんでした（1.5〜10秒で、他の発話や声と重ならないもの）。</p>
-  {% endif %}
-  {% endif %}
   {% endif %}
 </div>

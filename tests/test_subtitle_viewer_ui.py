@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import io
 import re
+import wave
 from datetime import UTC, datetime
 
+import pytest
 import sqlalchemy as sa
 from starlette.testclient import TestClient
 
@@ -20,6 +23,9 @@ from live_recorder_windows.extended_ass_view import filter_events, parse_extende
 from live_recorder_windows.files import file_identity
 from live_recorder_windows.media import MediaTools
 from test_extended_ass_stage2 import SAMPLE_SRT, _make_service, _seed_segment
+from test_review_b_fixes import _serve
+from test_voice_profiles import _add_streamer
+from test_web import wait_for
 
 ASS_SETTINGS = {"speech_font_size": 48, "comment_font_size": 36, "outline_width": 2, "shadow_width": 0, "font_name": "Noto Sans JP"}
 
@@ -251,10 +257,19 @@ def test_viewer_layout_tools_and_sibling_navigation(tmp_path):
         assert f'href="{TL}?seg={"c" * 32}">区間2</a>' in html
         assert f'href="{TL}?seg={"b" * 32}" aria-current="page">区間1</a>' in html
         assert f'href="{TL}?seg=all">全体のコメント</a>' in html
-        # 補正と拡張ASS作成は折りたたみ（既定は閉じる）
-        assert '<details class="tool" data-tool="sync">' in html
-        assert 'data-tool="extended-ass" data-sample-panel=' in html
-        for part, marker in (("", "status-chips"), ("sync", "sync-basis"), ("ext", "ext-ass-status-box")):
+        # 既定は閲覧。補正（折りたたみ・既定は閉じる）と作業パネルは作業モードだけに出す
+        assert 'data-viewer-mode="browse" aria-pressed="true"' in html
+        assert '<div class="viewer-tools work-only">' in html and '<details class="tool" data-tool="sync">' in html
+        assert 'class="card work-panel work-only" data-sample-panel=' in html
+        assert 'data-work-tab="ass"' in html and 'data-work-tab="voice"' in html
+        assert 'data-sample-list="ass"' in html and 'data-sample-list="voice"' in html
+        # 発話行のチェックは作業モードの列だけ。コメント行には置かない
+        assert html.count('<input type="checkbox" data-sample-toggle=') == 6
+        # タイムバーは位置の移動だけで、再生はしない
+        assert f'href="{TL}?seg={"b" * 32}&amp;page_size=100&amp;at=1000#at"' in html
+        assert "<video" not in html
+        for part, marker in (("", "status-chips"), ("sync", "sync-basis"), ("ext", "ext-ass-status-box"),
+                             ("voice", "voice-box"), ("candidates", "voice-box")):
             response = client.get(f"{TLP}/status?seg={'b' * 32}&part={part}")
             assert response.status_code == 200 and marker in response.text
         assert client.get(f"{TLP}/status?seg={'b' * 32}&part=x").status_code == 422
@@ -264,6 +279,128 @@ def test_viewer_layout_tools_and_sibling_navigation(tmp_path):
     finally:
         engine.dispose()
 
+
+def test_unified_timeline_offers_no_checkbox_for_cues_attributed_only_to_other_speakers(tmp_path):
+    """別話者（S0x）の推定は拡張ASSにだけあるため、現在の発話と同じ世代の公開版からだけ使う。"""
+    service, engine, recording = _make_service(tmp_path, 18265)
+    try:
+        _, generation, _ = _seed_segment(engine, recording, srt_text=SAMPLE_SRT)
+        seg = "b" * 32
+        client = TestClient(service.app, base_url="http://127.0.0.1:18265")
+        events = [
+            ExtendedSpeechEvent("E0001", 1000, 3000, "重なる発話A", standard_cue_id=1, speaker_role="other", speaker_id="S01"),
+            # 分割の片側が対象話者の cue は候補に残す
+            ExtendedSpeechEvent("E0002", 4000, 5000, "前", standard_cue_id=3, merge_op="split", speaker_role="other", speaker_id="S01"),
+            ExtendedSpeechEvent("E0003", 5000, 6000, "後", standard_cue_id=3, merge_op="split", speaker_role="target_candidate", speaker_id="T01"),
+        ]
+
+        def publish(speech_generation):
+            _publish_extended(engine, recording, render_extended_ass(
+                meta=_meta(speech_generation=speech_generation), speech_events=events, note_events=[], comment_events=[],
+                width=1920, height=1080, ass_settings=ASS_SETTINGS,
+            ))
+
+        def pickable(html):
+            return re.findall(r'<input type="checkbox" data-sample-toggle="b{32}" data-cue="(\d+)"', html)
+
+        publish(generation)
+        html = client.get(f"{TL}?seg={seg}").text
+        assert pickable(html) == ["2", "3", "4", "5", "6"]
+        assert "対象外（別話者 S01）" in html and 'class="other"' in html
+
+        # 別の世代の拡張ASSは cue 番号が対応しないため使わない
+        publish("1-1")
+        html = client.get(f"{TL}?seg={seg}").text
+        assert pickable(html) == ["1", "2", "3", "4", "5", "6"] and "対象外（別話者" not in html
+    finally:
+        engine.dispose()
+
+
+def test_work_panel_tabs_choose_cues_independently_and_register_only_heard_ones(tmp_path, browser_port, monkeypatch):
+    """発話の候補は2つの用途で共通だが、使うかどうかはタブごとに選ぶ。登録は試聴した発話だけ。"""
+    from playwright.sync_api import expect, sync_playwright
+
+    service, engine, recording = _make_service(tmp_path, browser_port)
+    _seed_segment(engine, recording, srt_text=SAMPLE_SRT)
+    streamer_id = _add_streamer(engine)
+    monkeypatch.setattr(service.models, "is_ready", lambda name: True)
+    created = TestClient(service.app, base_url=f"http://127.0.0.1:{browser_port}").post(
+        "/api/v1/voice-profiles", json={"streamer_id": streamer_id}, headers={"X-CSRF-Token": service.csrf},
+    )
+    assert created.status_code == 201
+    sound = io.BytesIO()
+    with wave.open(sound, "wb") as writer:
+        writer.setnchannels(1)
+        writer.setsampwidth(2)
+        writer.setframerate(8_000)
+        writer.writeframes(bytes(8_000 * 4))
+    seg = "b" * 32
+    server, thread = _serve(service)
+    try:
+        with sync_playwright() as p:
+            browser = None
+            for launch_kwargs in ({"channel": "chrome", "args": ["--no-sandbox"]}, {"channel": "msedge", "args": ["--no-sandbox"]}, {}):
+                try:
+                    browser = p.chromium.launch(**launch_kwargs)
+                    break
+                except Exception:
+                    continue
+            if browser is None:
+                pytest.skip("No Playwright Chromium/Chrome/Edge browser available")
+            try:
+                page = browser.new_page()
+                errors: list[str] = []
+                posted: dict[str, list[int]] = {}
+                page.on("pageerror", lambda exc: errors.append(str(exc)))
+                page.route("**/preview?*", lambda route: route.fulfill(body=sound.getvalue(), content_type="audio/wav"))
+
+                def capture(route):
+                    posted[route.request.url.rsplit("/", 1)[-1]] = route.request.post_data_json["cue_ids"]
+                    route.fulfill(json={"accepted": [], "rejected": []})
+
+                page.route(f"**/api/v1/segments/{seg}/voice-samples", capture)
+                page.route(f"**/api/v1/segments/{seg}/ass", capture)
+                page.goto(f"http://127.0.0.1:{browser_port}{TL}?seg={seg}", wait_until="domcontentloaded")
+
+                row = lambda cue: page.locator(f'.table-cues input[data-sample-toggle][data-cue="{cue}"]')
+                use = lambda tab, cue: page.locator(f'[data-sample-list="{tab}"] input[data-use-toggle="{tab}"][data-cue="{cue}"]')
+                count = lambda tab: page.locator(f'[data-tab-count="{tab}"]')
+                register = page.locator("[data-voice-register]")
+
+                expect(row(3)).to_be_hidden()
+                page.get_by_role("button", name="作業する").click()
+                row(3).check()
+                row(4).check()
+                expect(count("ass")).to_have_text("2")
+                expect(count("voice")).to_have_text("0")
+
+                page.locator('[data-work-tab="voice"]').click()
+                row(1).check()
+                use("voice", 3).check()
+                expect(count("voice")).to_have_text("2")
+                expect(count("ass")).to_have_text("2")
+                expect(register).to_be_disabled()
+
+                page.locator('[data-sample-list="voice"] [data-speech-preview][data-cue="1"]').click()
+                expect(register).to_have_text("試聴済みの 1 件を配信者プロファイルに登録")
+                register.click()
+                page.get_by_role("button", name="確認して登録する").click()
+
+                page.locator('[data-work-tab="ass"]').click()
+                use("ass", 4).uncheck()
+                expect(count("ass")).to_have_text("1")
+                expect(count("voice")).to_have_text("2")
+                page.locator("[data-generate-extended-ass]").first.click()
+                wait_for(lambda: len(posted) == 2, 5, "requests were not sent")
+                assert posted == {"voice-samples": [1], "ass": [3]}
+                assert errors == []
+            finally:
+                browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(5)
+        service.voices.stop()
+        engine.dispose()
 
 def test_recordings_need_filter_regen_actions_and_timeline_links(tmp_path):
     """旧字幕一覧の役割：要対応・処理中の絞り込みは録画一覧、区間ごとの再生成は録画詳細のファイル表。"""

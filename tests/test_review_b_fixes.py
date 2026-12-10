@@ -227,6 +227,7 @@ def test_rb1_rb2_archive_delete_returns_to_list_and_preview_offset_survives_filt
 
                 # RB-2：補正のプレビューは、絞り込みフォームの送信（検索の自動送信）でも保たれる。
                 page.goto(f"{base}/recordings/{sid}/timeline?seg={sid}", wait_until="networkidle")
+                page.get_by_role("button", name="作業する").click()
                 page.locator('details[data-tool="sync"] > summary').click()
                 page.locator(f'[data-sync-offset="{sid}"]').fill("1200")
                 with page.expect_response(lambda r: "sync_offset_ms=1200" in r.url):

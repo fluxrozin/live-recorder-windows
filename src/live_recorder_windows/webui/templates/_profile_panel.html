@@ -54,7 +54,7 @@
       <div><span class="k">出典の録画</span><span class="v">{{ p.recording_count|num }}</span></div>
       <div><span class="k">発話の合計</span><span class="v">{{ p.speech_ms|hms(ms=True) }}</span></div>
     </section>
-    <p class="sub muted">保存するのは声の特徴量と出典の時刻だけで、音声は保存しません。候補の提示には、確認済みのサンプルが{{ p.status.required }}件以上必要です。サンプルは録画の「拡張ASS作成」で試聴して確認した発話から登録します。</p>
+    <p class="sub muted">保存するのは声の特徴量と出典の時刻だけで、音声は保存しません。候補の提示には、確認済みのサンプルが{{ p.status.required }}件以上必要です。サンプルは録画のタイムラインの「作業する」で、試聴して確認した発話から登録します。</p>
     {% if p.status.stale %}
     <p class="sub">現在のモデルと合わないサンプルが{{ p.status.stale }}件あり、照合に使いません。<button type="button" class="btn btn-xs" data-profile-reextract="{{ p.id }}">出典の録画から取り直す</button></p>
     {% endif %}

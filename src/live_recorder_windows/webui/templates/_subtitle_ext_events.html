@@ -70,7 +70,7 @@
   </div>
   {{ ui.pager(tl, params, page, pages, ext_total) }}
   {% elif ext_reason == "none" %}
-  <div class="empty"><h2>公開済みの拡張ASSはありません</h2><p>「拡張ASS作成」で対象話者のサンプルを選んで生成すると、ここで内容を確認できます。</p></div>
+  <div class="empty"><h2>公開済みの拡張ASSはありません</h2><p>「作業する」で対象話者のサンプルを選んで生成すると、ここで内容を確認できます。</p></div>
   {% elif ext_reason == "unavailable" %}
   <div class="empty"><h2>拡張ASSファイルを確認できません</h2><p>管理しているファイルが見つからないか、別の内容に置き換わっています。録画詳細で状態を確認してください。</p></div>
   {% elif page > pages %}

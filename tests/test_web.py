@@ -702,6 +702,9 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path, browser_port):
                     page.get_by_role("button", name="コメントSRTを出力").click()
                 assert no_comments.value.json()["srt_state"] == "none"
                 assert not (rec / "fixture_comment.srt").exists()
+                # 補正は作業モードだけに出る
+                expect(page.locator("details[data-tool='sync']")).to_be_hidden()
+                page.get_by_role("button", name="作業する").click()
                 page.locator("details[data-tool='sync'] > summary").click()
                 offset = page.locator(f'[data-sync-offset="{part}"]')
                 offset.fill("2500")

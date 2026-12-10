@@ -329,6 +329,29 @@ def _extended_cue(cue: dict) -> dict:
     return {**_plain_cue(cue), **{key: cue[key] for key in ("no_speech_prob", "words") if key in cue}}
 
 
+def _other_speaker_cues(seg, speech_gen: str | None) -> dict[int, str]:
+    """公開済み拡張ASSが別話者（S0x）だけに帰属した標準cue。番号→話者ラベル。
+
+    話者の推定は拡張ASSにしか無い。所有を照合でき、ファイルの入力世代が現在の確定発話と同じときだけ使う。
+    分割などで同じcueに対象話者や話者不明の発話が混じるものは含めない。
+    """
+    if seg["ass_kind"] != "extended" or not seg["ass_path"] or not speech_gen:
+        return {}
+    parsed = _read_extended_ass(seg["ass_path"], seg["ass_volume_id"], seg["ass_file_id"])
+    if parsed is None or parsed["header"].get("speech_generation") != speech_gen:
+        return {}
+    speakers: dict[int, set[str]] = {}
+    mine: set[int] = set()
+    for event in parsed["events"]:
+        if event["kind"] != "speech" or event["cue_id"] is None or event["op"] == "new":
+            continue
+        if event["role"] == "other":
+            speakers.setdefault(event["cue_id"], set()).add(event["speaker_id"] or "S01")
+        else:
+            mine.add(event["cue_id"])
+    return {cue_id: "・".join(sorted(ids)) for cue_id, ids in speakers.items() if cue_id not in mine}
+
+
 def _mark_extended_events(events: list[dict], header: dict, seg) -> None:
     """拡張ASSの発話へ要確認の印を添える。
 
@@ -3310,6 +3333,20 @@ class SubtitlePipeline:
         else:
             speech_reason = "unavailable" if seg["speech_state"] in ("completed", "blocked", "failed") else "not_generated"
         overlapping_cues = _overlapping_cue_indices(speech_cues)
+        speech_gen = speech_generation(seg) if speech_cues else None
+        other_speakers = _other_speaker_cues(seg, speech_gen)
+        # 位置移動用のタイムバー。絞り込みとページに依らず区間全体を示す
+        timebar = {
+            "duration_ms": int(seg["duration_ms"]),
+            "speech": [
+                {"start_ms": int(cue["start_ms"]), "end_ms": int(cue["end_ms"]), "other": int(cue["index"]) in other_speakers}
+                for cue in speech_cues
+            ],
+            "comment_starts": [
+                item["start_ms"] for item in timeline
+                if item["kind"] == "comment" and item["in_file"] and not item["in_gap"] and item["start_ms"] is not None
+            ],
+        } if include_rows else None
         for cue in (speech_cues if include_rows else ()):
             absolute = started + timedelta(milliseconds=media_to_wall_offset(int(cue["start_ms"]), active_shifts))
             cue_duration = int(cue["end_ms"]) - int(cue["start_ms"])
@@ -3342,6 +3379,7 @@ class SubtitlePipeline:
                 "too_long_for_sample": cue_duration > EXTENDED_ASS_SAMPLE_MAX_MS,
                 "short_for_sample": cue_duration < EXTENDED_ASS_SAMPLE_SHORT_MS,
                 "sample_recommended": sample_recommended,
+                "other_speaker": other_speakers.get(int(cue["index"])),
                 "review": review_marks(cue),
                 "avg_logprob": cue.get("avg_logprob"),
                 "no_speech_prob": cue.get("no_speech_prob"),
@@ -3379,7 +3417,6 @@ class SubtitlePipeline:
         start_idx = (page - 1) * size
         delta = media_write_delta_ms(seg["started_at"], seg["last_write_at"], seg["duration_ms"])
         saved_offset = int(seg["sync_offset_ms"] or 0)
-        speech_gen = speech_generation(seg) if speech_cues else None
         seg_dict = dict(seg)
         return {
             "segment": seg_dict,
@@ -3403,6 +3440,8 @@ class SubtitlePipeline:
             "in_file_comments": sum(1 for item in placements if item.in_file),
             "speech_generation": speech_gen,
             "speech_cue_total": len(speech_cues),
+            "other_speaker_cues": other_speakers,
+            "timebar": timebar,
             "extended_ass": _extended_ass_summary(
                 seg_dict, speech_cue_total=len(speech_cues), speech_gen=speech_gen, session_active=session_active,
             ),

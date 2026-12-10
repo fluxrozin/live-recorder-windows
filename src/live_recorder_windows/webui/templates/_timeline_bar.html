@@ -1,0 +1,30 @@
+{# 位置移動用のタイムバー（再生はしない）。発話区間・1分ごとのコメント件数・区分補正点を区間全体で示し、
+   押すと統合タイムラインのその時刻を開く。CSPでstyle属性を使えないため、位置と幅はSVGの百分率で表す。
+   キーボードと読み上げは下の時系列とページ送りで同じ内容へ届くため、このバーは装飾扱いにする。 #}
+{% macro at(session_id, params, ms) %}/recordings/{{ session_id }}/timeline?{{ qs(params, at=ms) }}#at{% endmacro %}
+{% set bar = timebar %}
+{% set dur = bar.duration_ms %}
+{% set jump = {"seg": segment_id, "page_size": size, "sync_offset_ms": preview_offset if previewing_offset else "", "use_timeline_shifts": ("1" if preview_use_shifts else "0") if previewing_shifts else ""} %}
+<div class="card timebar">
+  <div class="timebar-head">
+    <span class="sub">区間の全体（{{ 0|cue }}〜{{ dur|cue }}・クリックでその位置へ移動）</span>
+    <span class="timebar-legend sub" aria-hidden="true">
+      <span><i class="timebar-key timebar-key-speech"></i>発話</span>
+      {% if bar.speech|selectattr("other")|list %}<span><i class="timebar-key timebar-key-other"></i>別話者の発話</span>{% endif %}
+      <span class="heat-legend">コメント 少 {% for n in range(5) %}<i class="heat-{{ n }}"></i>{% endfor %} 多</span>
+      {% if bar.shifts %}<span><i class="timebar-key timebar-key-shift"></i>補正ポイント</span>{% endif %}
+    </span>
+  </div>
+  <svg class="timebar-speech" width="100%" height="16" aria-hidden="true" focusable="false">
+    {% for cue in bar.speech %}<a href="{{ at(segment.session_id, jump, cue.start_ms) }}" tabindex="-1"><rect{% if cue.other %} class="other"{% endif %} x="{{ '%.3f'|format(cue.start_ms * 100 / dur) }}%" width="{{ '%.3f'|format((cue.end_ms - cue.start_ms) * 100 / dur) }}%" y="0" height="16"><title>{{ cue.start_ms|cue }}〜：{{ "別話者の発話" if cue.other else "発話" }}</title></rect></a>{% endfor %}
+  </svg>
+  <svg class="heat timebar-heat" width="100%" height="28" aria-hidden="true" focusable="false">
+    {% for b in bar.comments %}<a href="{{ at(segment.session_id, jump, b.start_ms) }}" tabindex="-1"><rect class="heat-cell heat-{{ b.level }}" x="{{ '%.3f'|format(b.start_ms * 100 / dur) }}%" width="{{ '%.3f'|format((b.end_ms - b.start_ms) * 100 / dur) }}%" y="0" height="28"><title>{{ b.start_ms|cue }}〜：コメント {{ b.comment|num }}</title></rect></a>{% endfor %}
+  </svg>
+  {% if bar.shifts %}
+  <svg class="timebar-shifts" width="100%" height="12" aria-hidden="true" focusable="false">
+    {% for ms in bar.shifts %}<svg x="{{ '%.3f'|format(ms * 100 / dur) }}%" y="1"><a href="{{ at(segment.session_id, jump, ms) }}" tabindex="-1"><path d="M0 0 L5 5 L0 10 L-5 5 Z"><title>{{ ms|cue }}：補正ポイント</title></path></a></svg>{% endfor %}
+  </svg>
+  {% endif %}
+  <div class="heat-axis" aria-hidden="true">{% for n in range(5) %}<span>{{ (dur * n // 4)|cue }}</span>{% endfor %}</div>
+</div>

@@ -51,6 +51,21 @@ def _level(total: int, top: int) -> int:
     return max(1, min(HEAT_LEVELS, -(-total * HEAT_LEVELS // top)))
 
 
+def comment_density(starts: list[int], duration_ms: int) -> list[dict]:
+    """区間のコメント件数を1分ごとに数え、その区間の最大を基準にした濃さを付ける。"""
+    if duration_ms <= 0:
+        return []
+    counts = [0] * -(-duration_ms // BIN_MS)
+    for start in starts:
+        counts[min(len(counts) - 1, max(0, start // BIN_MS))] += 1
+    top = max(counts)
+    return [
+        {"start_ms": index * BIN_MS, "end_ms": min(duration_ms, (index + 1) * BIN_MS),
+         "comment": count, "level": _level(count, top)}
+        for index, count in enumerate(counts)
+    ]
+
+
 def _people(connection, where) -> dict:
     key = person_key()
     anonymous = connection.scalar(sa.select(sa.func.count()).select_from(comments).where(

@@ -468,8 +468,8 @@ def test_viewer_html_shows_published_vs_attempt_and_partial_overwrite_ui(tmp_pat
         client = TestClient(service.app, base_url="http://127.0.0.1:18244")
         html = client.get(f"/recordings/{'a' * 32}/timeline?seg={'b' * 32}").text
 
-        # 1列順（録画のタブ → ツールバー → 折りたたみツール → 時系列）と新パネルの存在
-        assert html.index('aria-label="録画の表示"') < html.index('id="cue-q"') < html.index('id="sync-title"') < html.index('id="extended-ass-title"') < html.index('data-region="subtitle-cues"')
+        # 順序（録画のタブ → ツールバー → 時刻補正 → 時系列 → 作業パネル）
+        assert html.index('aria-label="録画の表示"') < html.index('id="cue-q"') < html.index('id="sync-title"') < html.index('data-region="subtitle-cues"') < html.index('id="work-title"')
         # 公開済み版（cue#1, cue#3）と最新試行（cue#2, cue#4）の分離表示・完全版保護
         assert "公開済み拡張ASS" in html and "再生成必要" in html
         assert "cue#1, cue#3" in html
@@ -558,4 +558,4 @@ def test_app_js_prefers_tab_store_and_respects_cleared_mark():
     body = js.split("function currentSamples(meta)", 1)[1].split("function formatSec", 1)[0]
     # タブの選択（stored）が無いときだけ復元し、空にした印があれば復元しない
     assert body.index("if (!stored)") < body.index("isSampleCleared") < body.index("meta.restoreItems")
-    assert "return stored.items" in body
+    assert "return normalizeSamples(stored.items)" in body

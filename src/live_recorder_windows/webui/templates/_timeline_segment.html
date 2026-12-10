@@ -1,10 +1,10 @@
 {% import "_ui.html" as ui %}
 {# タイムライン：区間1つの時系列（統合＝コメント＋発話、または拡張ASS）。
-   ツール（コメントの時刻補正・拡張ASSのサンプル選択）はツールバー直下の折りたたみ。 #}
+   閲覧モードは読むだけ。作業モードでコメントの時刻補正と、右の作業パネル（拡張ASS用サンプル／プロファイル登録）を出す。 #}
 {% set seg_q = {"seg": segment_id} %}
 {% set extended = view == "extended" %}
 {% set pub = extended_ass.published %}
-<div class="stack viewer{{ ' is-extended' if extended }}" data-viewer="{{ segment_id }}" data-session="{{ segment.session_id }}">
+<div class="stack viewer{{ ' is-extended' if extended }}{{ ' is-work' if previewing }}" data-viewer="{{ segment_id }}" data-session="{{ segment.session_id }}">
   <div data-region="subtitle-status" data-src="{{ tlp }}/status?seg={{ segment_id }}" data-on="speech history comments">{% include "_subtitle_viewer_status.html" %}</div>
 
   <form class="toolbar filters viewer-filter" method="get" action="{{ tl }}" aria-label="タイムラインの絞り込み" data-live-filter>
@@ -51,9 +51,13 @@
     <span class="spacer"></span>
     {% if q or (extended and (speaker != 'all' or op != 'all')) or (not extended and kind != 'all') %}<a class="btn btn-sm ghost" href="{{ tl }}?{{ qs(seg_q, view='extended' if extended else '') }}">条件を解除</a>{% endif %}
     <noscript><button type="submit" class="btn btn-sm">絞り込む</button></noscript>
+    <div class="seg" role="group" aria-label="画面モード">
+      <button type="button" data-viewer-mode="browse" aria-pressed="{{ 'false' if previewing else 'true' }}">閲覧</button>
+      <button type="button" data-viewer-mode="work" aria-pressed="{{ 'true' if previewing else 'false' }}">作業する</button>
+    </div>
   </form>
 
-  <div class="viewer-tools">
+  <div class="viewer-tools work-only">
     <details class="tool" data-tool="sync"{{ ' open' if previewing }}>
       <summary class="btn btn-sm"><span class="tool-name" id="sync-title">コメントの時刻補正</span><span class="tool-val">保存済み <span class="num" data-sync-saved-label>{{ saved_offset|num }}</span> ms</span>{% if previewing %}<span class="pill accent">未保存</span>{% endif %}</summary>
       <div class="tool-body card">
@@ -94,19 +98,42 @@
       </div>
     </details>
 
-    <details class="tool sample-panel" id="extended-ass-panel" data-tool="extended-ass" data-sample-panel="{{ segment_id }}">
-      <summary class="btn btn-sm"><span class="tool-name" id="extended-ass-title">拡張ASS作成</span><span class="tool-val" data-sample-count>選択 0 件（推奨 3〜5 件 · 合計 10〜30 秒）</span></summary>
-      <div class="tool-body card">
+  </div>
+
+  <div class="viewer-body">
+    <div class="viewer-main">
+  {% if extended %}
+  <div data-region="subtitle-cues" data-src="{{ tlp }}?{{ qs(seg_q, view='extended', q=q, speaker=speaker, op=op, page=page, page_size=size) }}" data-on="speech history comments">{% include "_subtitle_ext_events.html" %}</div>
+  {% else %}
+  <div data-region="subtitle-cues" data-src="{{ tlp }}?{{ qs(seg_q, q=q, kind=kind, page=page, page_size=size, sync_offset_ms=preview_offset if previewing_offset else '', use_timeline_shifts=('1' if preview_use_shifts else '0') if previewing_shifts else '') }}" data-on="speech history comments">{% include "_subtitle_cues.html" %}</div>
+  {% endif %}
+    </div>
+
+    {# 候補の発話は2つの用途で共通。どれを使うかは用途（タブ）ごとに選ぶ。 #}
+    <aside class="card work-panel work-only" data-sample-panel="{{ segment_id }}" aria-labelledby="work-title">
+      <div class="work-head">
+        <h2 id="work-title">作業パネル</h2>
+        <span class="sub" data-pool-count>候補 0 件</span>
+        <span class="spacer"></span>
+        <button type="button" class="btn btn-xs" data-sample-clear="{{ segment_id }}" disabled>候補をすべて外す</button>
+        <button type="button" class="btn btn-xs" data-work-close aria-label="作業パネルを閉じる">閉じる</button>
+      </div>
+      <div class="seg work-tabs" role="group" aria-label="作業パネルの用途">
+        <button type="button" data-work-tab="ass" aria-pressed="true">拡張ASS用サンプル <span class="n" data-tab-count="ass">0</span></button>
+        <button type="button" data-work-tab="voice" aria-pressed="false">プロファイル登録 <span class="n" data-tab-count="voice">0</span></button>
+      </div>
+      <div class="sample-warnings" data-sample-warnings role="status" aria-live="polite" hidden></div>
+
+      <div class="work-pane" data-work-pane="ass">
         <div data-region="subtitle-ext-status" data-src="{{ tlp }}/status?seg={{ segment_id }}&part=ext" data-on="speech history comments">{% include "_subtitle_ext_status.html" %}</div>
         {% if extended %}
-        <p class="sub">サンプルは <a href="{{ tl }}?{{ qs(seg_q) }}">統合タイムライン</a> の発話行から選びます。選択中のサンプルはここで確認・生成できます。</p>
+        <p class="sub">候補は <a href="{{ tl }}?{{ qs(seg_q) }}">統合タイムライン</a> の発話行でチェックします。選んだサンプルはここで確認・生成できます。</p>
         {% else %}
-        <p class="sub">下の時系列で ▶ 試聴し、対象人物の声が単独で明瞭に聞こえる発話を「サンプルに追加」で複数選んでください（試聴の前後余白はサンプル範囲に含まれません。30秒超の発話は対象外）。</p>
+        <p class="sub">発話行をチェックし、▶ 試聴で対象人物の声が単独で明瞭な発話を使います。推奨 3〜5 件・合計 10〜30 秒（30秒超は対象外）。</p>
         {% endif %}
-        <div data-region="subtitle-voice" data-src="{{ tlp }}/status?seg={{ segment_id }}&part=voice" data-on="speech history comments streamers">{% include "_subtitle_voice_status.html" %}</div>
-        <div class="sample-empty sub" data-sample-empty>まだサンプルが選択されていません。</div>
-        <ul class="sample-list" data-sample-list hidden aria-label="現在の編集中サンプル一覧"></ul>
-        <div class="sample-warnings" data-sample-warnings role="status" aria-live="polite" hidden></div>
+        <p class="sub num" data-sample-count>選択 0 件（推奨 3〜5 件 · 合計 10〜30 秒）</p>
+        <div class="sample-empty sub" data-sample-empty>まだ候補がありません。</div>
+        <ul class="sample-list" data-sample-list="ass" hidden aria-label="拡張ASS用サンプルの候補"></ul>
         <div class="sample-overwrite" data-sample-overwrite-wrap{{ '' if extended_ass.protected_existing_complete else ' hidden' }}>
           <label class="toggle">
             <input type="checkbox" id="allow-partial-{{ segment_id }}" data-allow-partial-overwrite="{{ segment_id }}">
@@ -118,14 +145,23 @@
           <button type="button" class="btn btn-sm btn-primary" data-generate-extended-ass="{{ segment_id }}" disabled{{ ' hidden' if extended_ass.session_active }}>拡張ASSを生成</button>
           {% if siblings|length > 1 %}<button type="button" class="btn btn-sm" data-generate-extended-ass="{{ segment_id }}" data-all-segments="1" disabled title="同じ録画のほかの区間は、この区間で選んだサンプルの声を参照して順に作成します"{{ ' hidden' if extended_ass.session_active }}>このサンプルで全{{ siblings|length }}区間を作成</button>{% endif %}
           <button type="button" class="btn btn-sm" data-cancel-extended-ass="{{ segment_id }}" title="この録画で待機中・生成中の拡張ASSをまとめて中止します"{{ ' hidden' if not extended_ass.session_active }}>中止</button>
-          <button type="button" class="btn btn-sm" data-sample-clear="{{ segment_id }}" disabled>選択をすべて解除</button>
           <span class="sub" data-sample-blocked-reason{% if extended_ass.can_generate %} hidden{% endif %}>{{ extended_ass.cannot_generate_reason or '' }}</span>
         </div>
         <div class="field-error" data-action-notice="extended-ass:{{ segment_id }}" role="status" hidden></div>
+        <div data-region="subtitle-candidates" data-src="{{ tlp }}/status?seg={{ segment_id }}&part=candidates" data-on="speech history comments streamers">{% include "_subtitle_voice_candidates.html" %}</div>
       </div>
-    </details>
-  </div>
 
+      <div class="work-pane" data-work-pane="voice" hidden>
+        <div data-region="subtitle-voice" data-src="{{ tlp }}/status?seg={{ segment_id }}&part=voice" data-on="speech history comments streamers">{% include "_subtitle_voice_status.html" %}</div>
+        <div class="sample-empty sub" data-sample-empty>まだ候補がありません。</div>
+        <ul class="sample-list" data-sample-list="voice" hidden aria-label="配信者プロファイル登録の候補"></ul>
+        <div class="actions sample-actions">
+          <button type="button" class="btn btn-sm btn-primary" data-voice-register="{{ segment_id }}" data-focus-key="voice-register" disabled{{ '' if voice.profile_id and speech_generation else ' hidden' }}>選択中のサンプルを配信者プロファイルに登録</button>
+        </div>
+      </div>
+    </aside>
+    <button type="button" class="btn btn-sm work-open work-only" data-work-open>作業パネルを開く</button>
+  </div>
   <dialog id="ext-ass-delete-dialog" aria-labelledby="ext-ass-del-title" data-segment="{{ segment_id }}">
     <form class="dialog-body" id="ext-ass-delete-form" method="dialog">
       <h2 id="ext-ass-del-title">拡張ASSを削除</h2>
@@ -139,11 +175,6 @@
     </form>
   </dialog>
 
-  {% if extended %}
-  <div data-region="subtitle-cues" data-src="{{ tlp }}?{{ qs(seg_q, view='extended', q=q, speaker=speaker, op=op, page=page, page_size=size) }}" data-on="speech history comments">{% include "_subtitle_ext_events.html" %}</div>
-  {% else %}
-  <div data-region="subtitle-cues" data-src="{{ tlp }}?{{ qs(seg_q, q=q, kind=kind, page=page, page_size=size, sync_offset_ms=preview_offset if previewing_offset else '', use_timeline_shifts=('1' if preview_use_shifts else '0') if previewing_shifts else '') }}" data-on="speech history comments">{% include "_subtitle_cues.html" %}</div>
-  {% endif %}
   {% include "_voice_confirm_dialog.html" %}
   <audio data-speech-player preload="none" hidden></audio>
   <div class="sr-only" data-speech-live role="status" aria-live="polite"></div>

@@ -95,7 +95,7 @@ Webのコードを別リポジトリやWindows側へ置かない。画面とJSON
 | `PUT` / `DELETE /api/v1/streamers/{id}/profile` | アカウントの結び付け／解除 |
 | `POST /api/v1/segments/{id}/voice-samples` | 試聴して確認した発話の登録（`speech_generation`・`cue_ids`） |
 | `POST /api/v1/segments/{id}/voice-overlap` | 登録前の重なり検査の受付（`speech_generation`、202。結果はタイムラインの部分HTML） |
-| `POST /api/v1/segments/{id}/voice-candidates` | 候補の抽出の受付（`speech_generation`、202。結果はタイムラインの部分HTML `part=voice`） |
+| `POST /api/v1/segments/{id}/voice-candidates` | 候補の抽出の受付（`speech_generation`、202。結果はタイムラインの部分HTML `part=candidates`） |
 | `DELETE /api/v1/voice-profiles/{id}/samples/{sample_id}` | サンプルの削除 |
 | `POST /api/v1/voice-profiles/{id}/reextract` | 版の違うサンプルの再抽出 |
 | `GET /api/v1/voice-samples/{id}/preview` | 登録サンプルの出典範囲の試聴 |

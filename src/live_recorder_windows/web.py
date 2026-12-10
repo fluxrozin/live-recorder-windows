@@ -1894,6 +1894,13 @@ class Web:
             and preview_use_shifts is not None
             and preview_use_shifts != timeline["saved_use_shifts"]
         )
+        if timeline["timebar"]:
+            bar = timeline["timebar"]
+            bar["comments"] = comment_stats.comment_density(bar.pop("comment_starts"), bar["duration_ms"])
+            bar["shifts"] = [
+                item["media_ms"] for item in timeline["timeline_shifts"]
+                if timeline["preview_use_shifts"] and 0 <= item["media_ms"] <= bar["duration_ms"]
+            ]
         siblings = timeline["siblings"]
         position = next((i for i, item in enumerate(siblings) if item["id"] == segment_id), None)
         total = ext_view["ext_total"] if extended else timeline["total"]
@@ -1997,7 +2004,7 @@ class Web:
         part = request.query_params.get("part") or ""
         templates = {
             "": "_subtitle_viewer_status.html", "sync": "_subtitle_sync_basis.html", "ext": "_subtitle_ext_status.html",
-            "voice": "_subtitle_voice_status.html",
+            "voice": "_subtitle_voice_status.html", "candidates": "_subtitle_voice_candidates.html",
         }
         if part not in templates:
             raise Rejected(422, "表示の指定が不正です")

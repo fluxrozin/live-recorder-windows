@@ -275,7 +275,7 @@
   // 開閉状態（details の open）は保ち、入力欄を含む領域や形が違うときは false を返して全置換に任せる。
   let onCuesPatched = () => {};
   function patchRegion(el, html) {
-    if (el.querySelector("input, select, textarea")) return false;
+    if (el.querySelector("input:not([data-sample-toggle]), select, textarea")) return false;
     const next = document.createElement("template");
     next.innerHTML = html;
     const same = (a, b) => {
@@ -362,8 +362,8 @@
           applyViewerSavedOffset(el);
           syncExtendedAssSamples();
         }
-        // 配信者プロファイルの候補と、サンプル一覧の試聴ボタンの表示を戻す。
-        if (name === "subtitle-voice") syncExtendedAssSamples();
+        // 配信者プロファイルの状況・候補と、候補一覧の表示を戻す。
+        if (name === "subtitle-voice" || name === "subtitle-candidates") syncExtendedAssSamples();
         if (name === "streamer-panel") paintSpeech();
         tick();
       }
@@ -664,13 +664,20 @@
     }
   }
 
-  // ---------- 字幕ビューワー：拡張ASS 対象話者サンプル選択 ----------
+  // ---------- 字幕ビューワー：作業モードの発話候補（拡張ASS用サンプル／プロファイル登録） ----------
+  // 発話行のチェックは2つの用途で共通の候補になる。どちらで使うかは候補ごとに作業パネルのタブで選び、
+  // チェックした時点では開いているタブだけで使う。
   const SAMPLE_MAX_COUNT = 20;
   const SAMPLE_REC_MIN = 3;
   const SAMPLE_REC_MAX = 5;
   const SAMPLE_REC_MIN_MS = 10_000;
   const SAMPLE_REC_MAX_MS = 60_000;
+  const USE_LABEL = { ass: "拡張ASSのサンプルに使う", voice: "配信者プロファイルの登録に使う" };
+  const WORK_TAB_KEY = "lr:viewer-work-tab";
   const samplePanel = $("[data-sample-panel]");
+  const viewerRoot = $("[data-viewer]");
+  let workTab = "ass";
+  try { if (sessionStorage.getItem(WORK_TAB_KEY) === "voice") workTab = "voice"; } catch { /* 無視 */ }
   let sampleResetNotice = "";
   let sampleSubmitting = false;
   let syncingSamples = false;
@@ -737,6 +744,14 @@
       }
     } catch { /* sessionStorage が使えない環境は無視 */ }
   }
+  // 最新試行から復元した候補は拡張ASS用だけで使う（プロファイル登録には利用者が選んで加える）。
+  function normalizeSamples(items) {
+    return items
+      .filter((item) => item && Number.isInteger(item.cue_id) && item.cue_id >= 1)
+      .sort((a, b) => a.cue_id - b.cue_id)
+      .slice(0, SAMPLE_MAX_COUNT)
+      .map((item) => ({ ...item, ass: item.ass !== false, voice: item.voice === true }));
+  }
   function currentSamples(meta) {
     if (!meta || !meta.segmentId) return [];
     const stored = loadSampleStore(meta.segmentId);
@@ -744,10 +759,7 @@
       // このタブに選択が無いときは、最新の拡張ASS試行のサンプルを復元する（世代一致はサーバーで確認済み）。
       if (isSampleCleared(meta.segmentId)) return [];
       if (meta.restoreItems.length && meta.generation) {
-        const restored = meta.restoreItems
-          .filter((item) => item && Number.isInteger(item.cue_id) && item.cue_id >= 1)
-          .sort((a, b) => a.cue_id - b.cue_id)
-          .slice(0, SAMPLE_MAX_COUNT);
+        const restored = normalizeSamples(meta.restoreItems);
         if (restored.length) {
           saveSampleStore(meta.segmentId, meta.generation, restored);
           return restored;
@@ -764,10 +776,7 @@
       }
       return [];
     }
-    return stored.items
-      .filter((item) => item && Number.isInteger(item.cue_id) && item.cue_id >= 1)
-      .sort((a, b) => a.cue_id - b.cue_id)
-      .slice(0, SAMPLE_MAX_COUNT);
+    return normalizeSamples(stored.items);
   }
   function formatSec(ms) {
     const sec = Math.max(0, Number(ms || 0)) / 1000;
@@ -804,23 +813,116 @@
     if (!box || !meta.generation || box.dataset.voiceGen !== meta.generation) return new Map();
     return new Map((box.dataset.voiceBlocked || "").split(",").filter(Boolean).map((pair) => pair.split(":").map(Number)));
   }
-  // 登録の対象＝選択中で、このタブで試聴し、まだ登録しておらず、重なりが多くない発話。
+  function voiceRegistered() {
+    const box = $("[data-voice-segment]", samplePanel);
+    return new Set((box?.dataset.voiceRegistered || "").split(",").map(Number));
+  }
+  // 登録の対象＝登録に使う候補のうち、このタブで試聴し、まだ登録しておらず、重なりが多くない発話。
   function voiceRegisterTargets(meta, items) {
     const box = $("[data-voice-segment]", samplePanel);
     if (!box || !meta.generation || box.dataset.voiceGen !== meta.generation) return [];
     const heard = heardCues(meta.segmentId, meta.generation);
-    const registered = new Set((box.dataset.voiceRegistered || "").split(",").map(Number));
+    const registered = voiceRegistered();
     const blocked = voiceBlocked(meta);
-    return items.map((item) => item.cue_id).filter((id) => heard.has(id) && !registered.has(id) && !blocked.has(id));
+    return items.filter((item) => item.voice).map((item) => item.cue_id)
+      .filter((id) => heard.has(id) && !registered.has(id) && !blocked.has(id));
   }
   let voiceSubmitting = false;
   function syncVoiceRegister(meta, items) {
     const button = $("[data-voice-register]", samplePanel);
     if (!button) return;
+    button.hidden = !meta.generation || !$("[data-voice-profile]", samplePanel);
     const count = voiceRegisterTargets(meta, items).length;
     button.disabled = voiceSubmitting || count === 0;
     const label = count ? `試聴済みの ${count} 件を配信者プロファイルに登録` : "選択中のサンプルを配信者プロファイルに登録";
     if (button.textContent !== label) button.textContent = label;
+  }
+  function setText(node, value) {
+    if (node && node.textContent !== value) node.textContent = value;
+  }
+  function sampleChip(kind, text) {
+    const tag = document.createElement("span");
+    tag.className = `chip chip-${kind}`;
+    tag.textContent = text;
+    return tag;
+  }
+  function sampleItem(use, item, meta, marks) {
+    const li = document.createElement("li");
+    li.className = "sample-item";
+    li.dataset.sampleCue = String(item.cue_id);
+
+    const head = document.createElement("div");
+    head.className = "sample-item-head";
+    const pick = document.createElement("label");
+    pick.className = "pick";
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = item[use];
+    box.dataset.useToggle = use;
+    box.dataset.cue = String(item.cue_id);
+    box.dataset.focusKey = `use-${use}-${item.cue_id}`;
+    box.setAttribute("aria-label", `cue#${item.cue_id} を${USE_LABEL[use]}`);
+    const idSpan = document.createElement("strong");
+    idSpan.className = "num";
+    idSpan.textContent = `cue#${item.cue_id}`;
+    pick.append(box, idSpan);
+    const rangeSpan = document.createElement("span");
+    rangeSpan.className = "sub num";
+    rangeSpan.textContent = `${item.start_label}〜${item.end_label}（${formatSec(item.duration_ms)}秒）`;
+    head.append(pick, rangeSpan);
+
+    if (item.overlaps) head.append(sampleChip("warn", "他発話と重複"));
+    if (item.short) head.append(sampleChip("idle", "極短"));
+    if (use === "voice") {
+      if (marks.blocked.has(item.cue_id)) head.append(sampleChip("warn", `重なりが多く登録できません（${marks.blocked.get(item.cue_id)}%）`));
+      if (marks.registered.has(item.cue_id)) head.append(sampleChip("idle", "登録済み"));
+    }
+    head.append(sampleChip("idle", marks.heard.has(item.cue_id) ? "試聴済み" : "未試聴"));
+
+    const body = document.createElement("div");
+    body.className = "sample-item-excerpt sub break-anywhere";
+    body.textContent = item.excerpt || "";
+
+    const controls = document.createElement("div");
+    controls.className = "sample-item-actions";
+    const playBtn = document.createElement("button");
+    playBtn.type = "button";
+    playBtn.className = "kind kind-speech kind-play";
+    playBtn.dataset.speechPreview = meta.segmentId;
+    playBtn.dataset.cue = String(item.cue_id);
+    playBtn.dataset.gen = meta.generation;
+    playBtn.dataset.focusKey = `play-${use}-${item.cue_id}`;
+    playBtn.setAttribute("aria-pressed", "false");
+    playBtn.setAttribute("aria-label", `候補 cue#${item.cue_id} を再試聴`);
+    playBtn.title = "試聴";
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("class", "ni");
+    svg.setAttribute("aria-hidden", "true");
+    const icon = document.createElementNS("http://www.w3.org/2000/svg", "use");
+    icon.setAttribute("href", "#i-play");
+    svg.append(icon);
+    playBtn.append(svg);
+
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "btn btn-xs";
+    removeBtn.dataset.sampleRemove = String(item.cue_id);
+    removeBtn.dataset.focusKey = `remove-${use}-${item.cue_id}`;
+    removeBtn.textContent = "取り消し";
+    controls.append(playBtn, removeBtn);
+
+    const main = document.createElement("div");
+    main.className = "sample-item-main";
+    main.append(head, body);
+    li.append(main, controls);
+    return li;
+  }
+  function showWorkTab() {
+    if (!samplePanel) return;
+    for (const button of $$("[data-work-tab]", samplePanel)) {
+      button.setAttribute("aria-pressed", button.dataset.workTab === workTab ? "true" : "false");
+    }
+    for (const pane of $$("[data-work-pane]", samplePanel)) pane.hidden = pane.dataset.workPane !== workTab;
   }
   function syncExtendedAssSamples() {
     if (!samplePanel || syncingSamples) return;
@@ -829,100 +931,43 @@
       const meta = viewerMeta();
       if (!meta || meta.segmentId !== samplePanel.dataset.samplePanel) return;
       const items = currentSamples(meta);
-      const selectedIds = new Set(items.map((item) => item.cue_id));
-      const totalMs = items.reduce((sum, item) => sum + (Number(item.duration_ms) || 0), 0);
+      const byCue = new Map(items.map((item) => [item.cue_id, item]));
+      const assItems = items.filter((item) => item.ass);
+      const totalMs = assItems.reduce((sum, item) => sum + (Number(item.duration_ms) || 0), 0);
+      const marks = {
+        blocked: voiceBlocked(meta), registered: voiceRegistered(),
+        heard: heardCues(meta.segmentId, meta.generation),
+      };
 
-      const countEl = $("[data-sample-count]", samplePanel);
-      if (countEl) {
-        const nextCount = items.length
-          ? `選択 ${items.length} 件（合計 ${formatSec(totalMs)} 秒 · 推奨 3〜5 件 · 10〜30 秒）`
-          : "選択 0 件（推奨 3〜5 件 · 合計 10〜30 秒）";
-        if (countEl.textContent !== nextCount) countEl.textContent = nextCount;
-      }
-      const emptyEl = $("[data-sample-empty]", samplePanel);
-      const listEl = $("[data-sample-list]", samplePanel);
-      if (emptyEl) emptyEl.hidden = items.length > 0;
-      if (listEl) {
-        listEl.hidden = items.length === 0;
-        const blocked = voiceBlocked(meta);
-        const listSig = `${meta.generation}|${items.map((item) => `${item.cue_id}:${blocked.get(item.cue_id) || ""}`).join(",")}`;
-        if (listSig !== lastSampleListSig) {
-          lastSampleListSig = listSig;
-          listEl.textContent = "";
-          for (const item of items) {
-            const li = document.createElement("li");
-            li.className = "sample-item";
-            li.dataset.sampleCue = String(item.cue_id);
+      setText($("[data-pool-count]", samplePanel), `候補 ${items.length} 件`);
+      setText($('[data-tab-count="ass"]', samplePanel), String(assItems.length));
+      setText($('[data-tab-count="voice"]', samplePanel), String(items.filter((item) => item.voice).length));
+      setText($("[data-sample-count]", samplePanel), assItems.length
+        ? `選択 ${assItems.length} 件（合計 ${formatSec(totalMs)} 秒 · 推奨 3〜5 件 · 10〜30 秒）`
+        : "選択 0 件（推奨 3〜5 件 · 合計 10〜30 秒）");
+      for (const empty of $$("[data-sample-empty]", samplePanel)) empty.hidden = items.length > 0;
 
-            const head = document.createElement("div");
-            head.className = "sample-item-head";
-            const idSpan = document.createElement("strong");
-            idSpan.className = "num";
-            idSpan.textContent = `cue#${item.cue_id}`;
-            const rangeSpan = document.createElement("span");
-            rangeSpan.className = "sub num";
-            rangeSpan.textContent = `${item.start_label}〜${item.end_label}（${formatSec(item.duration_ms)}秒）`;
-            head.append(idSpan, rangeSpan);
-
-            if (item.overlaps) {
-              const tag = document.createElement("span");
-              tag.className = "chip chip-warn";
-              tag.textContent = "他発話と重複";
-              head.append(tag);
-            }
-            if (blocked.has(item.cue_id)) {
-              const tag = document.createElement("span");
-              tag.className = "chip chip-warn";
-              tag.textContent = `重なりが多く登録できません（${blocked.get(item.cue_id)}%）`;
-              head.append(tag);
-            }
-            if (item.short) {
-              const tag = document.createElement("span");
-              tag.className = "chip chip-idle";
-              tag.textContent = "極短";
-              head.append(tag);
-            }
-
-            const body = document.createElement("div");
-            body.className = "sample-item-excerpt sub break-anywhere";
-            body.textContent = item.excerpt || "";
-
-            const controls = document.createElement("div");
-            controls.className = "sample-item-actions";
-            const playBtn = document.createElement("button");
-            playBtn.type = "button";
-            playBtn.className = "kind kind-speech kind-play";
-            playBtn.dataset.speechPreview = meta.segmentId;
-            playBtn.dataset.cue = String(item.cue_id);
-            playBtn.dataset.gen = meta.generation;
-            playBtn.setAttribute("aria-pressed", "false");
-            playBtn.setAttribute("aria-label", `選択サンプル cue#${item.cue_id} を再試聴`);
-            playBtn.title = "試聴";
-            const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-            svg.setAttribute("class", "ni");
-            svg.setAttribute("aria-hidden", "true");
-            const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
-            use.setAttribute("href", "#i-play");
-            svg.append(use);
-            playBtn.append(svg);
-
-            const removeBtn = document.createElement("button");
-            removeBtn.type = "button";
-            removeBtn.className = "btn btn-xs";
-            removeBtn.dataset.sampleRemove = String(item.cue_id);
-            removeBtn.textContent = "取り消し";
-            controls.append(playBtn, removeBtn);
-
-            const main = document.createElement("div");
-            main.className = "sample-item-main";
-            main.append(head, body);
-            li.append(main, controls);
-            listEl.append(li);
-          }
+      const listSig = [
+        meta.generation,
+        items.map((item) => `${item.cue_id}:${item.ass ? 1 : 0}${item.voice ? 1 : 0}`).join(","),
+        [...marks.blocked].join(","), [...marks.registered].join(","), [...marks.heard].join(","),
+      ].join("|");
+      if (listSig !== lastSampleListSig) {
+        lastSampleListSig = listSig;
+        const held = samplePanel.contains(document.activeElement) ? document.activeElement.dataset.focusKey : "";
+        for (const list of $$("[data-sample-list]", samplePanel)) {
+          const use = list.dataset.sampleList;
+          list.hidden = items.length === 0;
+          list.replaceChildren(...items.map((item) => sampleItem(use, item, meta, marks)));
+        }
+        if (held && !samplePanel.contains(document.activeElement)) {
+          const next = $(`[data-focus-key="${CSS.escape(held)}"]`, samplePanel) || $(`[data-work-tab="${workTab}"]`, samplePanel);
+          next?.focus({ preventScroll: true });
         }
       }
 
-      const warnings = buildSampleWarnings(items);
+      // 推奨件数などの注意は拡張ASS用サンプルのもの。選び直しの通知はどちらのタブにも出す。
+      const warnings = buildSampleWarnings(workTab === "ass" ? assItems : []);
       const warnEl = $("[data-sample-warnings]", samplePanel);
       if (warnEl) {
         warnEl.hidden = warnings.length === 0;
@@ -946,7 +991,7 @@
       const clearBtn = $("[data-sample-clear]", samplePanel);
       const reasonEl = $("[data-sample-blocked-reason]", samplePanel);
       for (const genBtn of samplePanel.querySelectorAll("[data-generate-extended-ass]")) {
-        genBtn.disabled = sampleSubmitting || !meta.canGenerate || !meta.generation || items.length === 0;
+        genBtn.disabled = sampleSubmitting || !meta.canGenerate || !meta.generation || assItems.length === 0;
         genBtn.hidden = meta.sessionActive;
       }
       const cancelBtn = $("[data-cancel-extended-ass]", samplePanel);
@@ -959,21 +1004,56 @@
         reasonEl.hidden = meta.canGenerate || !meta.cannotReason;
       }
 
-      for (const btn of $$("[data-sample-toggle]")) {
-        if (btn.dataset.tooLong === "1") continue;
-        const cid = Number(btn.dataset.cue);
-        const on = selectedIds.has(cid) && btn.dataset.gen === meta.generation;
-        const pressed = on ? "true" : "false";
-        if (btn.getAttribute("aria-pressed") !== pressed) btn.setAttribute("aria-pressed", pressed);
-        const nextLabel = on ? "選択済み" : "サンプルに追加";
-        if (btn.textContent !== nextLabel) btn.textContent = nextLabel;
-        btn.closest("tr")?.classList.toggle("is-sample", on);
+      for (const control of $$("[data-sample-toggle]")) {
+        if (control.dataset.tooLong === "1") continue;
+        const item = control.dataset.gen === meta.generation ? byCue.get(Number(control.dataset.cue)) : undefined;
+        if (control.matches("input")) {
+          control.checked = Boolean(item);
+          control.closest("tr")?.classList.toggle("is-sample", Boolean(item));
+        } else {
+          const on = Boolean(item?.ass);
+          const pressed = on ? "true" : "false";
+          if (control.getAttribute("aria-pressed") !== pressed) control.setAttribute("aria-pressed", pressed);
+          setText(control, on ? "選択済み" : "サンプルに追加");
+        }
       }
+      for (const flag of $$("[data-heard-flag]")) flag.hidden = !marks.heard.has(Number(flag.dataset.heardFlag));
       syncVoiceRegister(meta, items);
       paintSpeech();
     } finally {
       syncingSamples = false;
     }
+  }
+  // 発話行のチェックと候補の「サンプルに追加」。戻り値は保存する候補（変えないときは null）。
+  function toggledSamples(control, items) {
+    const cid = Number(control.dataset.cue);
+    const current = items.find((item) => item.cue_id === cid);
+    const row = control.matches("input");
+    const adding = row ? control.checked : !current?.ass;
+    if (!adding) {
+      // 候補のボタンは拡張ASS用だけを外す。登録に使っていれば候補には残す。
+      if (!row && current?.voice) return items.map((item) => item === current ? { ...item, ass: false } : item);
+      return items.filter((item) => item !== current);
+    }
+    if (current) return row ? null : items.map((item) => item === current ? { ...item, ass: true } : item);
+    if (items.length >= SAMPLE_MAX_COUNT) {
+      toast(`サンプルは最大 ${SAMPLE_MAX_COUNT} 件まで選択できます`, true);
+      return null;
+    }
+    const use = row ? workTab : "ass";
+    return [...items, {
+      cue_id: cid,
+      start_ms: Number(control.dataset.startMs || "0"),
+      end_ms: Number(control.dataset.endMs || "0"),
+      duration_ms: Number(control.dataset.durationMs || "0"),
+      start_label: control.dataset.startLabel || "",
+      end_label: control.dataset.endLabel || "",
+      overlaps: control.dataset.overlaps === "1",
+      short: control.dataset.short === "1",
+      excerpt: control.dataset.excerpt || "",
+      ass: use === "ass",
+      voice: use === "voice",
+    }].sort((a, b) => a.cue_id - b.cue_id);
   }
   if (samplePanel) {
     document.addEventListener("click", async (event) => {
@@ -987,30 +1067,27 @@
           return;
         }
         sampleResetNotice = "";
-        const items = currentSamples(meta);
-        const cid = Number(toggle.dataset.cue);
-        const exists = items.some((item) => item.cue_id === cid);
-        let next;
-        if (exists) {
-          next = items.filter((item) => item.cue_id !== cid);
-        } else {
-          if (items.length >= SAMPLE_MAX_COUNT) {
-            toast(`サンプルは最大 ${SAMPLE_MAX_COUNT} 件まで選択できます`, true);
-            return;
-          }
-          next = [...items, {
-            cue_id: cid,
-            start_ms: Number(toggle.dataset.startMs || "0"),
-            end_ms: Number(toggle.dataset.endMs || "0"),
-            duration_ms: Number(toggle.dataset.durationMs || "0"),
-            start_label: toggle.dataset.startLabel || "",
-            end_label: toggle.dataset.endLabel || "",
-            overlaps: toggle.dataset.overlaps === "1",
-            short: toggle.dataset.short === "1",
-            excerpt: toggle.dataset.excerpt || "",
-          }].sort((a, b) => a.cue_id - b.cue_id);
-        }
+        const next = toggledSamples(toggle, currentSamples(meta));
+        if (next) saveSampleStore(meta.segmentId, meta.generation, next);
+        syncExtendedAssSamples();
+        return;
+      }
+      const useToggle = event.target.closest("[data-use-toggle]");
+      if (useToggle) {
+        const meta = viewerMeta();
+        if (!meta?.generation) return;
+        const cid = Number(useToggle.dataset.cue);
+        const use = useToggle.dataset.useToggle;
+        const next = currentSamples(meta).map((item) => item.cue_id === cid ? { ...item, [use]: useToggle.checked } : item);
         saveSampleStore(meta.segmentId, meta.generation, next);
+        syncExtendedAssSamples();
+        return;
+      }
+      const tab = event.target.closest("[data-work-tab]");
+      if (tab) {
+        workTab = tab.dataset.workTab;
+        try { sessionStorage.setItem(WORK_TAB_KEY, workTab); } catch { /* 無視 */ }
+        showWorkTab();
         syncExtendedAssSamples();
         return;
       }
@@ -1038,7 +1115,7 @@
       if (generate) {
         const meta = viewerMeta();
         if (!meta || !meta.segmentId) return;
-        const items = currentSamples(meta);
+        const items = currentSamples(meta).filter((item) => item.ass);
         if (!items.length || !meta.generation) {
           toast("対象話者のサンプルを1件以上選択してください", true);
           return;
@@ -1077,7 +1154,44 @@
         }
       }
     });
+    showWorkTab();
     syncExtendedAssSamples();
+  }
+
+  // ---------- 字幕ビューワー：閲覧／作業の切替と作業パネルの開閉 ----------
+  // 閲覧は読むだけ。選んだモードはブラウザのタブ内で保持し、保存前の補正を表示する間は作業にする。
+  if (viewerRoot) {
+    const store = (key, value) => { try { sessionStorage.setItem(key, value); } catch { /* 無視 */ } };
+    const setMode = (mode) => {
+      viewerRoot.classList.toggle("is-work", mode === "work");
+      for (const button of $$("[data-viewer-mode]", viewerRoot)) {
+        button.setAttribute("aria-pressed", button.dataset.viewerMode === mode ? "true" : "false");
+      }
+    };
+    const setPanel = (open) => viewerRoot.classList.toggle("is-panel-closed", !open);
+    let storedMode = "";
+    let storedPanel = "";
+    try {
+      storedMode = sessionStorage.getItem("lr:viewer-mode") || "";
+      storedPanel = sessionStorage.getItem("lr:viewer-panel") || "";
+    } catch { /* 無視 */ }
+    if (storedMode === "work") setMode("work");
+    setPanel(storedPanel !== "closed");
+    viewerRoot.addEventListener("click", (event) => {
+      const mode = event.target.closest("[data-viewer-mode]");
+      if (mode) {
+        setMode(mode.dataset.viewerMode);
+        store("lr:viewer-mode", mode.dataset.viewerMode);
+        return;
+      }
+      const toggle = event.target.closest("[data-work-close], [data-work-open]");
+      if (toggle) {
+        const open = toggle.hasAttribute("data-work-open");
+        setPanel(open);
+        store("lr:viewer-panel", open ? "open" : "closed");
+        $(open ? "[data-work-close]" : "[data-work-open]", viewerRoot)?.focus({ preventScroll: true });
+      }
+    });
   }
 
   // ---------- 配信者プロファイル：確認・候補の提示・登録・結び付け ----------
@@ -1128,7 +1242,7 @@
       if (!meta?.generation) return;
       target.disabled = true;
       const result = await voiceRequest("POST", `/api/v1/segments/${encodeURIComponent(data.voiceCandidates)}/voice-candidates`,
-        { speech_generation: meta.generation }, `voice:${data.voiceCandidates}`);
+        { speech_generation: meta.generation }, `candidates:${data.voiceCandidates}`);
       if (result) { toast("候補の抽出を始めました"); markRegions(["speech"]); } else target.disabled = false;
     } else if (data.voiceRegister) {
       const meta = viewerMeta();
@@ -1290,29 +1404,18 @@
     });
   }
 
-  // ---------- タイムライン：折りたたみツール（時刻補正・拡張ASSのサンプル選択） ----------
-  const viewerRoot = $("[data-viewer]");
+  // ---------- タイムライン：折りたたみツール（時刻補正） ----------
   if (viewerRoot) {
     const toolKey = (name) => `lr:viewer-tool:${name}`;
-    const applySampling = () => {
-      const ext = $("details[data-tool='extended-ass']", viewerRoot);
-      viewerRoot.classList.toggle("is-sampling", Boolean(ext?.open) && !viewerRoot.classList.contains("is-extended"));
-    };
     for (const tool of $$("details[data-tool]", viewerRoot)) {
       const name = tool.dataset.tool;
       let remembered = null;
       try { remembered = sessionStorage.getItem(toolKey(name)); } catch { /* 無視 */ }
       if (remembered === "1") tool.open = true;
-      if (name === "extended-ass") {
-        const meta = viewerMeta();
-        if (meta && currentSamples(meta).length) tool.open = true;
-      }
       tool.addEventListener("toggle", () => {
         try { sessionStorage.setItem(toolKey(name), tool.open ? "1" : "0"); } catch { /* 無視 */ }
-        applySampling();
       });
     }
-    applySampling();
   }
 
   // ホームのURL録画：開始できるかは見出し直下の領域（保存先・保守モード）から反映する。
