@@ -669,7 +669,7 @@
   }
 
   // ---------- 字幕ビューワー：作業モードの選択（拡張ASS用サンプル／プロファイル登録） ----------
-  // 2つのタブの選択は互いに独立。統合タイムラインの発話行チェックは現在開いているタブの選択状態と1対1で同期する。
+  // 2つのタブの選択は互いに独立。標準タイムラインの発話行チェックは現在開いているタブの選択状態と1対1で同期する。
   const SAMPLE_MAX_COUNT = 20;
   const SAMPLE_REC_MIN = 3;
   const SAMPLE_REC_MAX = 5;
@@ -1069,7 +1069,6 @@
           setText(control, on ? "選択済み" : "サンプルに追加");
         }
       }
-      for (const flag of $$("[data-heard-flag]")) flag.hidden = !marks.heard.has(Number(flag.dataset.heardFlag));
       syncVoiceRegister(meta, items);
       paintSpeech();
     } finally {

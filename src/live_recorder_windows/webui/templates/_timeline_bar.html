@@ -1,5 +1,5 @@
 {# 位置移動用のタイムバー（再生はしない）。発話区間・1分ごとのコメント件数・区分補正点を区間全体で示し、
-   押すと統合タイムラインのその時刻を開く。CSPでstyle属性を使えないため、位置と幅はSVGの百分率で表す。
+   押すと標準タイムラインのその時刻を開く。CSPでstyle属性を使えないため、位置と幅はSVGの百分率で表す。
    キーボードと読み上げは下の時系列とページ送りで同じ内容へ届くため、このバーは装飾扱いにする。 #}
 {% macro at(session_id, params, ms) %}/recordings/{{ session_id }}/timeline?{{ qs(params, at=ms) }}#at{% endmacro %}
 {% set bar = timebar %}

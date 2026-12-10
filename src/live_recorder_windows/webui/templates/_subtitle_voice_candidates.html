@@ -25,7 +25,7 @@
         <span class="num" id="voice-cand-{{ c.cue_index }}">{{ c.start_ms|cue }}〜{{ c.end_ms|cue }} · cue#{{ c.cue_index }}{% if c.registered %} <span class="flag">登録済み</span>{% endif %}</span>
         <span class="sub break-anywhere">{{ c.text }}</span>
         {% if c.blocked_pct %}<span class="flag" title="複数人の声などが重なっているため、プロファイル登録の対象外です">声の混線（{{ c.blocked_pct }}%）</span>{% endif %}
-        {% if other %}<span class="flag">対象外（別話者 {{ other }}）</span>{% endif %}
+        {% if other %}<span class="flag" title="公開済み拡張ASSで別話者と推定された発話です">別の話者（{{ other }}）</span>{% endif %}
       </div>
       <div class="sample-item-actions">
         <button type="button" class="kind kind-speech kind-play" data-speech-preview="{{ segment_id }}" data-cue="{{ c.cue_index }}" data-gen="{{ speech_generation }}" data-focus-key="candidate-play-{{ c.cue_index }}" aria-describedby="voice-cand-{{ c.cue_index }}" aria-pressed="false" aria-label="候補を試聴 {{ c.start_ms|cue }}" title="試聴">{{ ui.icon("play") }}</button>

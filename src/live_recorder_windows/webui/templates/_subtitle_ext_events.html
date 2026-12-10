@@ -6,7 +6,7 @@
 {% set ROLE = {"target_sample": "T01 サンプル", "target_candidate": "T01 候補", "unknown": "話者不明"} %}
 {% set OP = {"split": "分割", "partial_complement": "部分補完", "new": "新規補完", "overlap": "重複発話"} %}
 <section class="panel panel-flush" aria-labelledby="cues-title">
-  <div class="panel-head"><h2 id="cues-title">時系列（拡張ASS）</h2><span class="muted">全 {{ ext_total|num }} 件 · 発話 {{ ext_speech_total|num }} · コメント {{ ext_comment_total|num }}</span></div>
+  <div class="panel-head"><h2 id="cues-title">拡張タイムライン</h2><span class="muted">全 {{ ext_total|num }} 件 · 発話 {{ ext_speech_total|num }} · コメント {{ ext_comment_total|num }}</span></div>
   {% if pub.exists %}
   {# 公開版の条件と生成結果。作業パネルでは繰り返さない。版と参照サンプルはDBから、ほかは照合できたファイルから出す。 #}
   <dl class="kv2 ext-summary" aria-label="表示中の拡張ASSの条件">

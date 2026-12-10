@@ -1,5 +1,5 @@
 {% import "_ui.html" as ui %}
-{# タイムライン：区間1つの時系列（統合＝コメント＋発話、または拡張ASS）。
+{# タイムライン：区間1つの時系列（標準タイムライン＝コメント＋発話、または拡張タイムライン＝拡張ASS）。
    閲覧モードは読むだけ。作業モードでコメントの時刻補正と、右の作業パネル（拡張ASS用サンプル／プロファイル登録）を出す。 #}
 {% set seg_q = {"seg": segment_id} %}
 {% set extended = view == "extended" %}
@@ -9,11 +9,11 @@
 
   <form class="toolbar filters viewer-filter" method="get" action="{{ tl }}" aria-label="タイムラインの絞り込み" data-live-filter>
     <input type="hidden" name="seg" value="{{ segment_id }}">
-    {# 表示は統合タイムライン（DBのコメントと発話を同じ時刻順に出す統合表示）と拡張ASSの2つ。種別・話者・処理は各表示の絞り込みに置く。 #}
+    {# 表示は標準タイムライン（DBのコメントと発話を同じ時刻順に出す統合表示）と拡張タイムライン（公開済み拡張ASS）の2つ。種別・話者・処理は各表示の絞り込みに置く。 #}
     <nav class="seg" aria-label="表示する字幕">
-      <a href="{{ tl }}?{{ qs(seg_q) }}"{% if not extended %} aria-current="page"{% endif %}>統合タイムライン</a>
+      <a href="{{ tl }}?{{ qs(seg_q) }}"{% if not extended %} aria-current="page"{% endif %}>標準タイムライン</a>
       {# 両方を置き、拡張ASSの状態欄（部分更新）の data-ext-published に合わせて JS が切り替える（生成・削除後に再読込なしで反映）。 #}
-      <a href="{{ tl }}?{{ qs(seg_q, view='extended') }}" data-ext-nav="on"{% if extended %} aria-current="page"{% endif %}{% if not pub.exists %} hidden{% endif %}>拡張ASS</a><span class="seg-off" data-ext-nav="off" aria-disabled="true" title="公開済みの拡張ASSはありません"{% if pub.exists %} hidden{% endif %}>拡張ASS</span>
+      <a href="{{ tl }}?{{ qs(seg_q, view='extended') }}" data-ext-nav="on"{% if extended %} aria-current="page"{% endif %}{% if not pub.exists %} hidden{% endif %}>拡張タイムライン</a><span class="seg-off" data-ext-nav="off" aria-disabled="true" title="公開済みの拡張ASSはありません"{% if pub.exists %} hidden{% endif %}>拡張タイムライン</span>
     </nav>
     <select class="select select-sm" id="cue-kind" name="kind" aria-label="種別">
       <option value="all"{{ ' selected' if kind == 'all' }}>すべての種別</option>
@@ -76,9 +76,9 @@
       </optgroup>
       <optgroup label="サンプル・話者（発話）">
         <option value="sample_recommended"{{ ' selected' if tag == 'sample_recommended' }}>サンプル向き（3〜10秒・非重複）</option>
-        <option value="other_speaker"{{ ' selected' if tag == 'other_speaker' }}>別話者（対象外）</option>
+        <option value="other_speaker"{{ ' selected' if tag == 'other_speaker' }}>別の話者</option>
         <option value="voice_blocked"{{ ' selected' if tag == 'voice_blocked' }}>声の混線</option>
-        <option value="too_long"{{ ' selected' if tag == 'too_long' }}>30秒超（対象外）</option>
+        <option value="too_long"{{ ' selected' if tag == 'too_long' }}>30秒より長い</option>
         <option value="short"{{ ' selected' if tag == 'short' }}>極短（1.5秒未満）</option>
         <option value="overlaps"{{ ' selected' if tag == 'overlaps' }}>他発話と重複</option>
       </optgroup>
@@ -102,7 +102,7 @@
     </div>
   </form>
 
-  {# 拡張ASSは生成時の補正で固定されたファイルなので、補正の操作は統合タイムラインだけに置く。 #}
+  {# 拡張ASSは生成時の補正で固定されたファイルなので、補正の操作は標準タイムラインだけに置く。 #}
   {% if not extended %}
   <div class="viewer-tools work-only">
     <details class="tool" data-tool="sync"{{ ' open' if previewing }}>
@@ -154,7 +154,7 @@
   {% endif %}
     </div>
 
-    {# 拡張ASS用サンプルとプロファイル登録の選択は互いに独立。統合タイムラインのチェックは開いているタブと1対1で同期する。 #}
+    {# 拡張ASS用サンプルとプロファイル登録の選択は互いに独立。標準タイムラインのチェックは開いているタブと1対1で同期する。 #}
     <aside class="card work-panel work-only" data-sample-panel="{{ segment_id }}" aria-labelledby="work-title">
       <button type="button" class="skip skip-work" data-work-return>時系列へ戻る</button>
       <div class="work-head">
@@ -173,7 +173,7 @@
       <div class="work-pane" data-work-pane="ass">
         <div data-region="subtitle-ext-status" data-src="{{ tlp }}/status?seg={{ segment_id }}&part=ext" data-on="speech history comments">{% include "_subtitle_ext_status.html" %}</div>
         {% if extended %}
-        <p class="sub">候補は <a href="{{ tl }}?{{ qs(seg_q) }}">統合タイムライン</a> の発話行でチェックします。選んだサンプルはここで確認・生成できます。</p>
+        <p class="sub">候補は <a href="{{ tl }}?{{ qs(seg_q) }}">標準タイムライン</a> の発話行でチェックします。選んだサンプルはここで確認・生成できます。</p>
         {% else %}
         <p class="sub">発話行をチェックし、▶ 試聴で対象人物の声が単独で明瞭な発話を使います。推奨 3〜5 件・合計 10〜30 秒（30秒超は対象外）。</p>
         {% endif %}

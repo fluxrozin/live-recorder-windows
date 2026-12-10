@@ -195,15 +195,16 @@ def test_viewer_extended_view_reads_owned_file_and_filters(tmp_path):
         # 公開版が無い間は拡張ASSへの切替を無効にし、直接開いても理由を示す
         # （切替は両方を置いて hidden で示し、状態欄の部分更新 data-ext-published に合わせて JS が切り替える）
         html = client.get(f"{TL}?seg={seg}").text
-        # 表示の切替は「統合タイムライン／拡張ASS」の2つ。種別（コメント・発話）は統合タイムラインの絞り込みの選択肢に置く
+        # 表示の切替は「標準タイムライン／拡張タイムライン」の2つ。種別（コメント・発話）は標準タイムラインの絞り込みの選択肢に置く
         assert '<nav class="seg" aria-label="表示する字幕">' in html
-        assert f'<a href="{TL}?seg={seg}" aria-current="page">統合タイムライン</a>' in html
+        assert f'<a href="{TL}?seg={seg}" aria-current="page">標準タイムライン</a>' in html
+        assert '<h2 id="cues-title">標準タイムライン</h2>' in html
         assert '<select class="select select-sm" id="cue-kind" name="kind" aria-label="種別">' in html
         assert ">すべて</a>" not in html and ">発話</a>" not in html and "「すべて」の表示" not in html
         speech_only = client.get(f"{TL}?seg={seg}&kind=speech").text
         assert '<option value="speech" selected>発話</option>' in speech_only and "条件を解除" in speech_only
-        assert '<span class="seg-off" data-ext-nav="off" aria-disabled="true" title="公開済みの拡張ASSはありません">拡張ASS</span>' in html
-        assert re.search(r'<a [^>]*data-ext-nav="on"[^>]* hidden>拡張ASS</a>', html)
+        assert '<span class="seg-off" data-ext-nav="off" aria-disabled="true" title="公開済みの拡張ASSはありません">拡張タイムライン</span>' in html
+        assert re.search(r'<a [^>]*data-ext-nav="on"[^>]* hidden>拡張タイムライン</a>', html)
         assert 'data-ext-published="false"' in client.get(f"{TLP}/status?seg={seg}&part=ext").text
         assert "公開済みの拡張ASSはありません" in client.get(f"{TL}?seg={seg}&view=extended").text
 
@@ -214,15 +215,15 @@ def test_viewer_extended_view_reads_owned_file_and_filters(tmp_path):
             )).inserted_primary_key[0])
         _publish_extended(engine, recording, _render(comment_id))
         html = client.get(f"{TL}?seg={seg}").text
-        assert f'<a href="{TL}?seg={seg}&amp;view=extended" data-ext-nav="on">拡張ASS</a>' in html
+        assert f'<a href="{TL}?seg={seg}&amp;view=extended" data-ext-nav="on">拡張タイムライン</a>' in html
         assert re.search(r'<span class="seg-off" data-ext-nav="off"[^>]* hidden>', html)
         # 生成直後は状態欄の部分更新だけが届く（ページは再読込しない）。ここが公開ありを伝える
         assert 'data-ext-published="true"' in client.get(f"{TLP}/status?seg={seg}&part=ext").text
 
         ext = client.get(f"{TL}?seg={seg}&view=extended").text
-        # 補正の操作は統合タイムラインだけ。拡張ASSはファイルの固定値なので出さない
+        # 補正の操作は標準タイムラインだけ。拡張ASSはファイルの固定値なので出さない
         assert 'data-tool="sync"' not in ext and 'data-tool="sync"' in client.get(f"{TL}?seg={seg}").text
-        assert "時系列（拡張ASS）" in ext
+        assert '<h2 id="cues-title">拡張タイムライン</h2>' in ext
         assert "T01 候補" in ext and "S02 候補" in ext and "T01 サンプル" in ext and "話者不明" in ext
         assert "元の標準cue#1：前半です後半です" in ext
         assert "新規補完" in ext and "認識不確実" in ext and "受信時刻を代用" in ext
@@ -387,13 +388,13 @@ def test_unified_timeline_offers_no_checkbox_for_cues_attributed_only_to_other_s
         publish(generation)
         html = client.get(f"{TL}?seg={seg}").text
         assert pickable(html) == ["2", "3", "4", "5", "6"]
-        assert "対象外（別話者 S01）" in html and 'class="other"' in html
+        assert "別の話者（S01）" in html and 'class="other"' in html
         assert "このバーはマウス操作用です" in html
 
         # 別の世代の拡張ASSは cue 番号が対応しないため使わない
         publish("1-1")
         html = client.get(f"{TL}?seg={seg}").text
-        assert pickable(html) == ["1", "2", "3", "4", "5", "6"] and "対象外（別話者" not in html
+        assert pickable(html) == ["1", "2", "3", "4", "5", "6"] and "別の話者（" not in html
     finally:
         engine.dispose()
 
@@ -536,6 +537,7 @@ def test_work_panel_tabs_choose_cues_independently_and_register_only_heard_ones(
                 page.locator('[data-sample-list="voice"] [data-speech-preview][data-cue="1"]').click()
                 expect(register).to_have_text("試聴済みの 1 件を配信者プロファイルに登録")
                 expect(page.locator('[data-sample-list="voice"] [data-sample-cue="1"]')).to_contain_text("試聴済み")
+                expect(page.locator('.table-cues tr[data-key="s1"]')).not_to_contain_text("試聴済み")
                 register.click()
                 page.get_by_role("button", name="確認して登録する").click()
                 # 登録ボタンが使えなくなってもフォーカスは作業パネルに残る
@@ -623,7 +625,7 @@ def test_ui_page_size_persists_in_app_state_and_applies_across_lists(tmp_path):
 
 
 def test_timeline_kind_and_tag_filters_are_split_and_combined_with_and(tmp_path, monkeypatch):
-    """統合タイムラインの種別（3択）とタグ（全データタグ網羅）の分離およびAND絞り込み。"""
+    """標準タイムラインの種別（3択）とタグ（全データタグ網羅）の分離およびAND絞り込み。"""
     service, engine, recording = _make_service(tmp_path, 18265)
     try:
         _seed_segment(engine, recording, srt_text=SAMPLE_SRT)

@@ -483,7 +483,7 @@ def test_viewer_html_shows_published_vs_attempt_and_partial_overwrite_ui(tmp_pat
         assert "既存の完全版を部分結果で上書きして再生成する" in html
         assert 'data-extended-ass-protected-complete="1"' in html
         # 30秒超 cue#6 はサンプル対象外（disabled）
-        assert 'data-cue="6"' in html and "30秒超のため対象外" in html
+        assert 'data-cue="6"' in html and "30秒より長い" in html
         # サーバー算出の重複フラグ属性
         assert 'data-cue="1"' in html and 'data-overlaps="1"' in html
 
