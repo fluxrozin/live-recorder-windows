@@ -5,7 +5,7 @@
   {{ ui.avatar(s|who, s.platform ~ ":" ~ s.account) }}
   <div class="cell2">
     <h1>{{ s|who(true) }}</h1>
-    <span class="sub muted">{{ s.platform|svc }}{% if s.mode == "instant" %} · インスタント{% endif %} · {{ (s.title or "")|trim or "無題" }} · <span class="num">{{ s.started_at|dt("%Y/%m/%d %H:%M") }}</span></span>
+    <span class="sub muted">{{ s.platform|svc }}{% if s.mode == "instant" %} · 手動{% endif %} · {{ (s.title or "")|trim or "無題" }} · <span class="num">{{ s.started_at|dt("%Y/%m/%d %H:%M") }}</span></span>
   </div>
   <span class="spacer"></span>
   {# 一覧へ戻る：概要は一覧の条件をURLで受け取る。タイムライン・ログのタブは q・page を自分の絞り込みに使うため、

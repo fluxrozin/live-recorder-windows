@@ -78,7 +78,7 @@
     if (root.dataset.stale !== stale) root.dataset.stale = stale;
     if (fresh.dataset.stale !== stale) fresh.dataset.stale = stale;
     const time = state.timeLabel || clock(state.lastOk);
-    const text = state.stale ? `古い情報の可能性（最終取得 ${time}）` : `表示時点 ${time}`;
+    const text = `表示時点 ${time}`;
     if (fresh.textContent !== text) fresh.textContent = text;
   }
   function markOk(name) {

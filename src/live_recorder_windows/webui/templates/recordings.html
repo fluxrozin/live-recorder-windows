@@ -23,7 +23,7 @@
     <summary class="filter-btn{{ ' on' if extra }}">絞り込み{% if extra %} <span class="n">{{ extra }}</span>{% endif %}</summary>
     <div class="pop-body filter-body">
       <div class="field"><label for="f-mode">録画方式</label>
-        <select class="select" id="f-mode" name="mode"><option value="">すべて</option><option value="instant"{{ ' selected' if mode == 'instant' }}>インスタント</option><option value="auto"{{ ' selected' if mode == 'auto' }}>自動</option></select></div>
+        <select class="select" id="f-mode" name="mode"><option value="">すべて</option><option value="auto"{{ ' selected' if mode == 'auto' }}>自動</option><option value="instant"{{ ' selected' if mode == 'instant' }}>手動</option></select></div>
       <div class="field"><label for="f-state">録画の状態</label>
         <select class="select" id="f-state" name="state"><option value="">すべて</option><option value="valid"{{ ' selected' if state == 'valid' }}>{{ "valid"|rec }}</option><option value="held"{{ ' selected' if state == 'held' }}>{{ "held"|rec }}</option></select></div>
       <div class="field"><label for="f-from">開始日（から）</label>

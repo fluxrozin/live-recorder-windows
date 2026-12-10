@@ -215,7 +215,9 @@ def test_instant_recording_vertical_path_through_http(tmp_path, local_file_serve
                 return next((row for row in data["active"] if row["id"] == session and row["size_bytes"] and row["comments"]), None)
 
             wait_for(active, 90, "capture never produced media and comments")
-            assert '<h2 id="sessions-title">録画中</h2><span class="count">1</span>' in client.get("/partials/dashboard/sessions").text
+            sessions_html = client.get("/partials/dashboard/sessions").text
+            assert '<h2 id="sessions-title">録画中</h2><span class="count">1</span>' in sessions_html
+            assert " · 手動" in sessions_html and "インスタント" not in sessions_html
             assert client.get("/api/v1/health").json()["recording_count"] == 1
 
             # 共通手動停止 → 確定 → 必要な区間のSRTを手動出力 → 履歴
@@ -239,6 +241,10 @@ def test_instant_recording_vertical_path_through_http(tmp_path, local_file_serve
             assert not list((root / "recordings").rglob("*.part")) or detail["segments"][0]["raw_retained"] is False
             history = client.get("/recordings")
             assert history.status_code == 200 and session in history.text
+            assert '<option value="auto">自動</option><option value="instant">手動</option>' in history.text
+            assert " · 手動" in history.text and "インスタント" not in history.text
+            detail_html = client.get(f"/recordings/{session}").text
+            assert " · 手動" in detail_html and "インスタント" not in detail_html
             assert "ローカル試験コメント" in client.get(f"/recordings/{session}/timeline?seg=all").text
             assert client.get("/comments").status_code == 404
             assert client.get("/speech").status_code == 404
@@ -978,7 +984,7 @@ def test_sidebar_navigation_keeps_confirmed_shell(tmp_path, browser_port):
                       if (!fresh || !badge) return;
                       const ft = fresh.textContent || "";
                       const bt = badge.textContent || "";
-                      if (ft.includes("古い情報") || bt.includes("現在の録画状態は未確認") || fresh.dataset.stale === "true")
+                      if (bt.includes("現在の録画状態は未確認") || fresh.dataset.stale === "true")
                         window.__staleFlash.push(ft + " / " + bt);
                     };
                     new MutationObserver(note).observe(document.documentElement, {
@@ -1049,7 +1055,10 @@ def test_sidebar_navigation_keeps_confirmed_shell(tmp_path, browser_port):
                 assert "録画していません" in page.locator("#top-badge").inner_text()
                 page.evaluate("() => window.liveEvents.dispatchEvent(new Event('error'))")
                 page.wait_for_function("() => document.querySelector('#freshness').dataset.stale === 'true'")
-                assert "古い情報" in page.locator("#freshness").inner_text()
+                stale_fresh_text = page.locator("#freshness").inner_text()
+                assert stale_fresh_text.startswith("表示時点 ")
+                assert "古い情報" not in stale_fresh_text
+                assert page.locator("#freshness").evaluate("el => getComputedStyle(el).fontWeight") == "400"
                 assert "現在の録画状態は未確認" in page.locator("#top-badge").inner_text()
                 page.evaluate("() => window.liveEvents.dispatchEvent(new Event('ready'))")
                 page.locator('#freshness[data-stale="false"]').wait_for()

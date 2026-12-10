@@ -57,7 +57,7 @@ def _external_matches(platform: str, stored_external: str | None, stored_room: s
 INSTANT_SECONDS = 24 * 3600
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{8,64}", re.ASCII)
 SERVICE_LABEL = {"twitcasting": "ツイキャス", "tiktok": "TikTok", "fixture": "ローカル試験入力"}
-MODE_LABEL = {"instant": "インスタント", "auto": "自動"}
+MODE_LABEL = {"instant": "手動", "auto": "自動"}
 
 
 class Rejected(Exception):

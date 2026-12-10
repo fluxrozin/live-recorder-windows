@@ -42,8 +42,8 @@
       <div class="sub muted">最終受信 {% if live %}<span data-live-last-received="{{ s.id }}">{% endif %}{{ s.comment_last_received_at|dt("%Y/%m/%d %H:%M:%S") if s.comment_last_received_at else "—" }}{% if live %}</span>{% endif %}{% if s.comment_dropped %}<span class="sr-only"> · 破棄は配信の照合が取れない、または保存できなかったコメント</span>{% endif %}</div></dd>
     {% set reasons = {"manual_stop": "利用者が停止", "config_disabled": "監視または自動録画を無効化", "broadcast_ended": "配信終了を確認", "ended_unconfirmed": "配信終了は未確認", "shutdown": "アプリを停止", "interrupted": "前回起動中に中断", "restricted": "サービスの制限", "failed": "録画処理に失敗", "completed": "録画処理を終了", "collection_deadline": "収集期限に到達"} %}
     <dt>終了理由</dt><dd>{{ reasons.get(s.end_reason, "詳細はログを確認" if s.end_reason else "—") }}</dd>
-    {% if s.auto_suppressed_reason == "manual_stop" %}<dt>同一配信の自動録画</dt><dd>手動停止により抑止中。確定後はインスタント録画で新しく開始できます。</dd>
-    {% elif s.auto_suppressed_reason == "ended_unconfirmed" %}<dt>同一配信の自動録画</dt><dd>終了を確認できないため、この配信の自動録画は止めています。続きはインスタント録画で開始できます。</dd>{% endif %}
+    {% if s.auto_suppressed_reason == "manual_stop" %}<dt>同一配信の自動録画</dt><dd>手動停止により抑止中。確定後は手動録画で新しく開始できます。</dd>
+    {% elif s.auto_suppressed_reason == "ended_unconfirmed" %}<dt>同一配信の自動録画</dt><dd>終了を確認できないため、この配信の自動録画は止めています。続きは手動録画で開始できます。</dd>{% endif %}
     <dt>セッションID</dt><dd class="num">{{ s.id }}</dd>
   </dl>
 </section>

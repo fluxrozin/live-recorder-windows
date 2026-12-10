@@ -14,7 +14,7 @@
         <tr class="row-link" data-session="{{ r.id }}">
           <td><div class="who">{{ ui.avatar(r|who, r.platform ~ ":" ~ r.account) }}<div class="cell2">
             <a id="recording-{{ r.id }}" class="name clip" href="/recordings/{{ r.id }}?{{ qs(params, page=page) }}">{{ name }}</a>
-            <span class="sub muted clip">{{ r.platform|svc }}{% if r.mode == "instant" %} · インスタント{% endif %} · {{ (r.title or "")|trim or "無題" }}</span>
+            <span class="sub muted clip">{{ r.platform|svc }}{% if r.mode == "instant" %} · 手動{% endif %} · {{ (r.title or "")|trim or "無題" }}</span>
           </div></div></td>
           <td class="num">{{ r.started_at|dt("%Y/%m/%d %H:%M") }}</td>
           <td class="r">{% if r.duration_ms %}{{ r.duration_ms|hms(ms=True) }}{% else %}<span class="faint">—</span>{% endif %}{% if (r.segment_count or 0) > 1 %}<div class="sub muted">{{ r.segment_count }} 区間</div>{% endif %}</td>
