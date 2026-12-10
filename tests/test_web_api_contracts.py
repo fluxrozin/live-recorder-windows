@@ -94,7 +94,7 @@ def test_search_treats_like_wildcards_as_literal_text(web):
     assert "100%_match" not in miss.text and "100%_match" not in star.text
 
 
-@pytest.mark.parametrize("query", ["state=exploded", "srt=?", "ass=?", "extended_ass=?", "need=maybe", "session_id=zzz", "platform=x"])
+@pytest.mark.parametrize("query", ["state=exploded", "srt=?", "ass=?", "ass_kind=?", "need=maybe", "session_id=zzz", "platform=x"])
 def test_speech_listing_rejects_unknown_states(web, query):
     response = web.client.get("/api/v1/speech?" + query)
     assert response.status_code == 422 and response.json()["error"]["code"] == "VALIDATION_ERROR"

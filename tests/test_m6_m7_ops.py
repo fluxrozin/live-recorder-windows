@@ -292,6 +292,7 @@ def test_stopped_restore_checks_session_media(tmp_path, location, media_change, 
     candidate = tmp_path / "archive.sqlite3"
     sid = _archive_for_restore(candidate, video, subtitle, naming_directory=naming_directory, srt_identity=srt_identity)
     missing_kind = media_change.removeprefix("missing-") if media_change else ""
+    column = "ass" if missing_kind == "extended_ass" else missing_kind  # 拡張ASSは単一のASS列（ass_kind=extended）
     if missing_kind in {"speech", "ass", "extended_ass"}:
         other_sub = directory / ("fixture_" + missing_kind + (".srt" if missing_kind == "speech" else ".ass"))
         other_sub.write_bytes(b"other subtitle")
@@ -299,8 +300,9 @@ def test_stopped_restore_checks_session_media(tmp_path, location, media_change, 
         engine = open_database(candidate, 5000)
         with engine.begin() as conn:
             conn.execute(segments.update().where(segments.c.id == sid).values({
-                f"{missing_kind}_path": str(other_sub), f"{missing_kind}_volume_id": str(vol),
-                f"{missing_kind}_file_id": str(fid), f"{missing_kind}_state": "completed",
+                f"{column}_path": str(other_sub), f"{column}_volume_id": str(vol),
+                f"{column}_file_id": str(fid), f"{column}_state": "completed",
+                **({"ass_kind": "extended"} if missing_kind == "extended_ass" else {}),
             }))
         engine.dispose()
         other_sub.unlink()
@@ -338,7 +340,7 @@ def test_stopped_restore_checks_session_media(tmp_path, location, media_change, 
             assert row["unverified_count"] == int(media_change in {"missing-video", "one-missing-video"})
             assert row["srt_state"] == ("held" if media_change and "subtitle" in media_change else "valid")
             if missing_kind in {"speech", "ass", "extended_ass"}:
-                assert detail["segments"][0][f"{missing_kind}_state"] == "blocked"
+                assert detail["segments"][0][f"{column}_state"] == "blocked"
             assert recorder.history(1, 10, None, None, need="attention")[1] == int(bool(media_change))
             assert recorder.history_need_counts(None, None)["attention"] == int(bool(media_change))
             if media_change in {"missing-video", "one-missing-video", "missing-subtitle"}:

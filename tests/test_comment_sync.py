@@ -207,7 +207,7 @@ def test_offset_persists_without_export_and_detail_shows_editor(tmp_path, monkey
         assert 'data-base="5000"' in viewer.text
         assert "開始前" in viewer.text and "ファイルに含まれません" not in viewer.text
         assert '<span class="kind kind-comment">コメント</span>' in viewer.text and ">発話</option>" in viewer.text
-        assert 'title="@viewer">視聴者</span>' in viewer.text and '<span class="sr-only"> @viewer</span>' in viewer.text
+        assert '<span class="num">comment#' in viewer.text and " · 視聴者 · @viewer</div>" in viewer.text
         assert "<td>音声</td>" not in viewer.text and ">音声</option>" not in viewer.text
         assert "ツイキャスの投稿時刻は秒単位です。" in viewer.text
         before = client.get(f"/partials/recordings/{session_id}/timeline?seg={first_id}&sync_offset_ms=-400")
@@ -274,7 +274,7 @@ def test_cross_search_attributes_speech_to_the_registered_streamer(tmp_path):
                 size_bytes=video.stat().st_size, raw_retained=False, segment_no=1,
                 srt_state="pending", speech_state="completed", ass_state="pending",
                 speech_path=str(speech), speech_volume_id=str(speech_id[0]), speech_file_id=str(speech_id[1]),
-                transcript_json=json.dumps(parse_srt(speech)), transcript_generation=f"{speech_id[0]}-{speech_id[1]}",
+                transcript_json=json.dumps(parse_srt(speech), ensure_ascii=False), transcript_generation=f"{speech_id[0]}-{speech_id[1]}",
             ))
             connection.execute(comments.insert().values(
                 session_id=session_id, event_id="c1", posted_at=(start + timedelta(seconds=1)).isoformat(),

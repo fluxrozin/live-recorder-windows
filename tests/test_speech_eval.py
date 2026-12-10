@@ -164,11 +164,11 @@ def _make_db(
     connection = sqlite3.connect(path)
     connection.execute(
         "create table segments (id text, path text, duration_ms int, speech_state text, speech_path text,"
-        " speech_volume_id text, speech_file_id text, extended_ass_path text,"
+        " speech_volume_id text, speech_file_id text, ass_path text, ass_kind text,"
         " transcript_json text, transcript_generation text)")
-    connection.execute("insert into segments values (?,?,?,?,?,?,?,?,?,?)", (
+    connection.execute("insert into segments values (?,?,?,?,?,?,?,?,?,?,?)", (
         "abc_def", str(video), 60_000, state, str(srt) if srt else None, "1" if srt else None, "2" if srt else None,
-        str(extended) if extended else None, _transcript(CUES) if transcript is None else transcript, generation))
+        str(extended) if extended else None, "extended" if extended else None, _transcript(CUES) if transcript is None else transcript, generation))
     connection.commit()
     connection.close()
 

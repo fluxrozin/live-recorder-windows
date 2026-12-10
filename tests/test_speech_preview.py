@@ -134,13 +134,13 @@ def test_viewer_is_one_column_and_speech_rows_preview(tmp_path, monkeypatch):
         comment_row = text[text.index('data-key="c'):]
         comment_row = comment_row[:comment_row.index("</tr>")]
         assert "data-speech-preview" not in comment_row
-        # 種別欄の画面外の語：発話は音声SRTの1始まり連番、コメントはDB連番（行は1行に収める）
-        assert ">cue#1</div>" in text and ">cue#5</div>" in text
-        assert ">comment#1</div>" in comment_row
+        # 本文の2段目の識別番号：発話は音声SRTの1始まり連番、コメントはDB連番
+        assert ">cue#1</span></div>" in text and ">cue#5</span></div>" in text
+        assert ">comment#1</span> · 花子" in comment_row
         corrected_row = text.split('data-key="s3"', 1)[1].split("</tr>", 1)[0]
         assert 'data-cue="3"' in corrected_row
         assert 'data-start-ms="47000" data-end-ms="48000"' in corrected_row
-        assert ">続く発話</td>" in corrected_row
+        assert '>続く発話<div class="sub">' in corrected_row
 
         url = f"/api/v1/segments/{segment_id}/speech-cues/1/preview?generation={generation}"
         response = client.get(url)
