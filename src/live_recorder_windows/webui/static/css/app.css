@@ -854,6 +854,12 @@ details.fold > :not(summary) { margin: 0 18px 14px; }
 .voice-main { min-width: 0; flex: 1 1 14rem; display: flex; flex-direction: column; gap: 2px; }
 .sidepanel .facts { padding: 12px 16px; gap: 8px 24px; }
 .sidepanel dl.kv2 { padding: 4px 0 0; }
+/* パネル内の折りたたみは facts カードと左右の余白をそろえる */
+.sidepanel details.fold > summary { padding: 10px 16px; }
+.sidepanel details.fold > :not(summary) { margin: 0 16px 12px; }
+.panel-actions .spacer { flex: 1; }
+.panel-actions a.more { font-size: var(--lr-fs-aux); text-decoration: none; }
+.panel-actions a.more:hover { text-decoration: underline; }
 /* パネルを開いているときは一覧の補助列を畳み、名前と状態・切替を残す */
 .split.has-panel .col-wide { display: none; }
 @media (width < 1280px) { .split.has-panel .col-wide { display: table-cell; } }

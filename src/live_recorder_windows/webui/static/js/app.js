@@ -3130,7 +3130,7 @@
       openStreamerPanel(link ? link.dataset.panelOpen : row.dataset.streamerId);
     });
     document.addEventListener("keydown", (event) => {
-      if (event.key === "Escape" && !event.defaultPrevented && !$("dialog[open]") && !event.target.closest?.("details[open]")) closeStreamerPanel();
+      if (event.key === "Escape" && !event.defaultPrevented && !$("dialog[open]") && !event.target.closest?.("details.menu[open], details.pop[open]")) closeStreamerPanel();
     });
     new MutationObserver(markStreamerSelection).observe(regionEl("streamers"), { childList: true });
     // URL を直接開いてパネルが出ている場合も、ドロワーなら背面を止めて最初のフォーカスをパネルへ移す。
