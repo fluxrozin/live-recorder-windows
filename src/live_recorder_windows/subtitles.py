@@ -3568,6 +3568,34 @@ class SubtitlePipeline:
             if acquired:
                 self._preview_slot.release()
 
+    def range_preview(self, segment_id: str, start_ms: int, end_ms: int, *, check_only: bool = False) -> bytes | None:
+        """配信者プロファイルのサンプル出典を試聴する。範囲は登録時に記録した時刻で、前後の余白を付ける。
+
+        録画の所有確認・削除中の拒否は発話試聴と同じ。音声字幕の世代には依存しない。
+        """
+        with self.engine.connect() as connection:
+            seg = connection.execute(sa.select(segments).where(segments.c.id == segment_id)).first()
+        if seg is None or seg.state != "valid" or not seg.path:
+            raise LookupError("出典の録画がありません")
+        acquired = False
+        if not check_only:
+            if not self._preview_slot.acquire(timeout=PREVIEW_WAIT_SECONDS):
+                raise RuntimeError("別の試聴を準備中です。少し待ってから再生してください")
+            acquired = True
+        try:
+            with self._session_lock(seg.session_id):
+                if self._archive_deletion_recorded(seg.session_id):
+                    raise RuntimeError("アーカイブの削除処理が開始されているため試聴できません")
+                with self.engine.connect() as connection:
+                    seg = connection.execute(sa.select(segments).where(segments.c.id == segment_id)).first()
+                if seg is None or seg.state != "valid" or not seg.path:
+                    raise LookupError("出典の録画がありません")
+                clip_start, clip_end = _preview_window(start_ms, end_ms, [], int(seg.duration_ms or 0))
+                return self._cut_preview(seg, clip_start, clip_end, check_only=check_only, log_ref="voice-sample")
+        finally:
+            if acquired:
+                self._preview_slot.release()
+
     def _cut_preview(self, seg, clip_start: int, clip_end: int, *, check_only: bool, log_ref: str) -> bytes | None:
         """所有確認済みの確定録画から試聴範囲をWAVで切り出す（呼び出し側が区間ロックと試聴枠を保持する）。"""
         video = Path(seg.path)

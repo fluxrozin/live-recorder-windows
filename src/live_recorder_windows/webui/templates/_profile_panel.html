@@ -1,0 +1,91 @@
+{% import "_ui.html" as ui %}
+{# 配信者パネル（サービス横断の人物単位）。アカウントパネルと同じ右パネルの別ビュー。 #}
+{% set history_url = "/recordings?account=" ~ (("profile/" ~ p.id)|urlencode) %}
+<div class="profile-detail" data-profile-id="{{ p.id }}" data-name="{{ p.name }}">
+  <div class="sidepanel-head">
+    {{ ui.avatar(p.name, "profile:" ~ p.id) }}
+    <div class="cell2"><h2 id="panel-title" tabindex="-1">{{ p.name }}</h2><span class="sub muted">配信者 · アカウント {{ p.accounts|length|num }}</span></div>
+    <span class="spacer"></span>
+    <a class="btn btn-sm ghost btn-icon" href="/streamers" data-panel-close aria-label="詳細を閉じる">{{ ui.icon("x") }}</a>
+  </div>
+  <div class="panel-actions">
+    <button type="button" class="btn btn-sm" data-profile-rename="{{ p.id }}">名前を変更</button>
+    <button type="button" class="btn btn-sm ghost danger" data-profile-delete="{{ p.id }}">削除…</button>
+  </div>
+  <span class="field-error" data-action-notice="profile:{{ p.id }}" role="status" hidden></span>
+
+  <section class="section" aria-labelledby="pf-accounts-title">
+    <div class="section-head"><h2 id="pf-accounts-title">アカウント</h2><span class="count">{{ p.accounts|length|num }}</span></div>
+    {% if p.accounts %}
+    <ul class="voice-list">
+      {% for a in p.accounts %}
+      <li class="voice-item">
+        <div class="voice-main">
+          {% if a.registered and not a.archived_at %}<a class="name clip" href="/streamers/{{ a.id }}" data-panel-open="{{ a.id }}">{{ a.display_name }}</a>
+          {% else %}<span class="name clip">{{ a.display_name }}</span> <span class="chip chip-idle">一覧から削除済み</span>{% endif %}
+          <span class="sub muted">{{ a.platform|svc }} · @{{ a.normalized_id }} · 録画 {{ a.stats.sessions|num }}</span>
+        </div>
+        <button type="button" class="btn btn-xs" data-profile-unlink="{{ a.id }}" data-account-name="{{ a.display_name }}" aria-label="{{ a.display_name }}（{{ a.platform|svc }}）の結び付けを解除">解除</button>
+      </li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <p class="sub muted">結び付いたアカウントはありません。</p>
+    {% endif %}
+    {% for s in suggestions %}
+    <p class="sub">同じ配信者かもしれません：{{ s.display_name }}（{{ s.platform|svc }} · @{{ s.normalized_id }}）
+      <button type="button" class="btn btn-xs" data-profile-link-to="{{ p.id }}" data-streamer="{{ s.id }}">結び付ける</button></p>
+    {% endfor %}
+    {% if linkable %}
+    <div class="voice-link-row">
+      <select class="select select-sm" id="pf-add-account" aria-label="追加するアカウント">
+        <option value="">アカウントを選ぶ…</option>
+        {% for s in linkable %}<option value="{{ s.id }}">{{ s.display_name }}（{{ s.platform|svc }} · @{{ s.normalized_id }}）</option>{% endfor %}
+      </select>
+      <button type="button" class="btn btn-sm" data-profile-add-account="{{ p.id }}">追加</button>
+    </div>
+    {% endif %}
+  </section>
+
+  <section class="section" aria-labelledby="pf-voice-title">
+    <div class="section-head"><h2 id="pf-voice-title">声のプロファイル</h2>{{ ui.voice_status(p.status) }}</div>
+    <section class="card facts" aria-label="声のサンプル">
+      <div><span class="k">サンプル</span><span class="v">{{ p.status.total|num }}</span></div>
+      <div><span class="k">出典の録画</span><span class="v">{{ p.recording_count|num }}</span></div>
+      <div><span class="k">発話の合計</span><span class="v">{{ p.speech_ms|hms(ms=True) }}</span></div>
+    </section>
+    <p class="sub muted">保存するのは声の特徴量と出典の時刻だけで、音声は保存しません。候補の提示には、確認済みのサンプルが{{ p.status.required }}件以上必要です。サンプルは録画の「拡張ASS作成」で試聴して確認した発話から登録します。</p>
+    {% if p.status.stale %}
+    <p class="sub">現在のモデルと合わないサンプルが{{ p.status.stale }}件あり、照合に使いません。<button type="button" class="btn btn-xs" data-profile-reextract="{{ p.id }}">出典の録画から取り直す</button></p>
+    {% endif %}
+    {% if p.samples %}
+    <ul class="voice-list" aria-label="声のサンプル一覧">
+      {% for s in p.samples %}
+      <li class="voice-item">
+        <div class="voice-main">
+          <span class="num">{% if s.recorded_at %}{{ s.recorded_at|dt("%Y/%m/%d %H:%M") }}{% else %}録画なし{% endif %} · {{ s.start_ms|cue }}（{{ "%.1f"|format((s.end_ms - s.start_ms) / 1000) }}秒）</span>
+          <span class="sub muted">{% if s.platform %}{{ s.platform|svc }} · @{{ s.account }} · {% endif %}区間{{ s.segment_no }} · cue#{{ s.cue }} · 確認 {{ s.verified_at|dt("%Y/%m/%d") }}{% if not s.current %} · モデル不一致{% endif %}</span>
+        </div>
+        <div class="sample-item-actions">
+          {% if s.available %}
+          <button type="button" class="kind kind-speech kind-play" data-speech-preview="" data-voice-sample="{{ s.id }}" data-focus-key="voice-{{ s.id }}" aria-pressed="false" aria-label="サンプルを試聴" title="試聴">{{ ui.icon("play") }}</button>
+          <a class="btn btn-xs ghost" href="/recordings/{{ s.session_id }}/timeline?seg={{ s.segment_id }}">録画</a>
+          {% else %}<span class="chip chip-idle">出典なし</span>{% endif %}
+          <button type="button" class="btn btn-xs" data-sample-delete="{{ s.id }}" data-profile="{{ p.id }}" aria-label="サンプルを削除">削除</button>
+        </div>
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </section>
+
+  <section class="section" aria-labelledby="pf-stats-title">
+    <div class="section-head"><h2 id="pf-stats-title">全アカウントの合計</h2><span class="spacer"></span>{% if p.accounts %}<a class="more" href="{{ history_url }}">録画一覧で見る</a>{% endif %}</div>
+    <section class="card facts" aria-label="統計">
+      <div><span class="k">録画</span><span class="v">{{ total.sessions|num }}</span></div>
+      <div><span class="k">合計の長さ</span><span class="v">{{ total.duration_ms|hms(ms=True) }}</span></div>
+      <div><span class="k">サイズ</span><span class="v">{{ total.size_bytes|size }}</span></div>
+      <div><span class="k">コメント</span><span class="v">{{ total.comments|num }}</span></div>
+    </section>
+  </section>
+</div>

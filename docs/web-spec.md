@@ -69,7 +69,8 @@ Webのコードを別リポジトリやWindows側へ置かない。画面とJSON
 | ------------------------- | -------------------------------- | -------------------------------------------------- | ----------------- |
 | `/`                       | ホーム                           | `web.py` → `webui/templates/dashboard.html`        | HTML              |
 | `/streamers`              | 配信者一覧・追加／編集           | `web.py` → `webui/templates/streamers.html`        | HTML              |
-| `/streamers/{id}`         | 該当行を選んだ配信者一覧（右の詳細パネル付き。パネル部分は `/partials/streamers/{id}/panel`） | `web.py` → `webui/templates/streamers.html`  | HTML              |
+| `/streamers/{id}`         | 該当行を選んだ配信者一覧（右のアカウントパネル付き。パネル部分は `/partials/streamers/{id}/panel`） | `web.py` → `webui/templates/streamers.html`  | HTML              |
+| `/streamers/profiles/{id}` | 配信者パネルを開いた配信者一覧（パネル部分は `/partials/streamers/profiles/{id}/panel`） | `web.py` → `webui/templates/_profile_panel.html` | HTML |
 | `/recordings`             | 録画履歴                         | `web.py` → `webui/templates/recordings.html`       | HTML              |
 | `/recordings/{id}`        | 配信セッション詳細               | `web.py` → `webui/templates/recording_detail.html` | HTML              |
 | `/recordings/{id}/timeline` | 録画詳細のタイムライン（`?seg=` で区間、`seg=all` で全体のコメント、`?view=extended` で拡張ASS表示） | `web.py` → `webui/templates/recording_timeline.html` | HTML              |
@@ -82,6 +83,21 @@ Webのコードを別リポジトリやWindows側へ置かない。画面とJSON
 | `/partials/*`             | 領域単位の部分HTML               | `web.py` → `webui/templates/_*.html`               | HTML断片          |
 | `/api/v1/*`               | Web以外の管理操作にも利用        | `web.py`（healthは `server.py`）                   | JSON              |
 | `/static/*`               | CSS・JS・画像                    | `webui/static/`                                    | 静的ファイル      |
+
+<a id="d-web-speaker-profile"></a>
+
+配信者プロファイル（[段階1](extended-ass-spec.md#speaker-profile-candidates)）の操作は `voice_profiles.py` が持ち、`web.py` は次を受け付ける。変更系は他と同じCSRF・Origin/Host検証を通し、応答に特徴量を含めない。
+
+| API | 操作 |
+| --- | --- |
+| `POST /api/v1/voice-profiles` | アカウント（`streamer_id`）から配信者を作成して結び付ける |
+| `PATCH` / `DELETE /api/v1/voice-profiles/{id}` | 名前の変更／配信者と声のサンプルの削除 |
+| `PUT` / `DELETE /api/v1/streamers/{id}/profile` | アカウントの結び付け／解除 |
+| `POST /api/v1/segments/{id}/voice-samples` | 試聴して確認した発話の登録（`generation`・`cue_ids`） |
+| `POST /api/v1/segments/{id}/voice-candidates` | 候補の抽出の受付（202。結果はタイムラインの部分HTML `part=voice`） |
+| `DELETE /api/v1/voice-profiles/{id}/samples/{sample_id}` | サンプルの削除 |
+| `POST /api/v1/voice-profiles/{id}/reextract` | 版の違うサンプルの再抽出 |
+| `GET /api/v1/voice-samples/{id}/preview` | 登録サンプルの出典範囲の試聴 |
 
 - 初期Web管理画面は **Windows PCブラウザ向け**、ログインなし・`127.0.0.1`バインドのみ。動画再生やライブプレビューは設けない。
 - `base.html` でナビ・共通スタイルを一元管理する。主要ナビはホーム／配信者／録画／検索／システム／設定の6項目（グループ見出しなし）の順。物理配置は採用デザインに従う。

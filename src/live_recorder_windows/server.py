@@ -53,6 +53,7 @@ from .runtime import (
 )
 from .secrets_env import Secrets
 from .subtitles import SubtitlePipeline
+from .voice_profiles import VoiceProfiles
 
 logger = logging.getLogger("live_recorder_windows")
 # Windows closes an app that does not answer shutdown in about 5 seconds.
@@ -110,6 +111,14 @@ MUTATIONS = [
     ("DELETE", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,65}/ass")),
     ("POST", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,65}/(?:speech|ass)/cancel")),
     ("POST", re.compile(r"/api/v1/speech/retry-failed")),
+    ("POST", re.compile(r"/api/v1/voice-profiles")),
+    ("PATCH", re.compile(r"/api/v1/voice-profiles/[0-9a-f]{32}")),
+    ("DELETE", re.compile(r"/api/v1/voice-profiles/[0-9a-f]{32}")),
+    ("DELETE", re.compile(r"/api/v1/voice-profiles/[0-9a-f]{32}/samples/[0-9a-f]{32}")),
+    ("POST", re.compile(r"/api/v1/voice-profiles/[0-9a-f]{32}/reextract")),
+    ("PUT", re.compile(r"/api/v1/streamers/[1-9][0-9]{0,9}/profile")),
+    ("DELETE", re.compile(r"/api/v1/streamers/[1-9][0-9]{0,9}/profile")),
+    ("POST", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,65}/(?:voice-samples|voice-candidates)")),
     ("POST", re.compile(r"/api/v1/models/[a-z0-9-]{2,40}/download")),
     ("PUT", re.compile(r"/api/v1/settings")),
     ("PUT", re.compile(r"/api/v1/ui/page-size")),
@@ -202,6 +211,10 @@ class Service:
             engine, target.control, settings, self.recorder, self.events, lambda: self.recorder.recording,
         )
         self.subtitles.migration_running = lambda: self.migrator.running
+        self.voices = VoiceProfiles(
+            engine, settings, self.models, self.events, control_dir=target.control, work_dir=self.state_dir,
+            migration_running=lambda: self.migrator.running,
+        )
         self.code_revision = compute_code_revision()
         self.started_at_utc = datetime.now(UTC).isoformat()
         self.interrupted = self.recorder.recover_interrupted()
@@ -575,6 +588,7 @@ class Service:
         threads = [
             threading.Thread(target=_join, args=("recorder", _recorder_stop), daemon=True),
             threading.Thread(target=_join, args=("subtitles", _subtitles_stop), daemon=True),
+            threading.Thread(target=_join, args=("voices", self.voices.stop), daemon=True),
         ]
         for thread in threads:
             thread.start()

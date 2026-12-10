@@ -1,0 +1,11 @@
+{# 配信者プロファイルの登録・解除・削除の確認。文言は app.js の confirmVoice が入れる。 #}
+<dialog id="voice-confirm-dialog" aria-labelledby="vc-title" aria-describedby="vc-body">
+  <form class="dialog-body" method="dialog">
+    <h2 id="vc-title"></h2>
+    <p id="vc-body"></p>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-close data-default-focus>キャンセル</button>
+      <button type="submit" class="btn btn-primary" id="vc-ok" value="ok"></button>
+    </div>
+  </form>
+</dialog>

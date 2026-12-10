@@ -6,8 +6,8 @@ from alembic.config import Config
 
 from .files import checked_local_path
 
-SCHEMA_REVISION = "0011"
-KNOWN_PRIOR_REVISIONS = {"0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0010"}
+SCHEMA_REVISION = "0012"
+KNOWN_PRIOR_REVISIONS = {"0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0010", "0011"}
 
 metadata = sa.MetaData()
 
@@ -15,6 +15,39 @@ app_state = sa.Table(
     "app_state", metadata,
     sa.Column("key", sa.String, primary_key=True),
     sa.Column("value", sa.String, nullable=False),
+)
+
+# 配信者（サービス横断の人物単位）と、人が確認した本人の声の特徴量。音声は保存しない（拡張ASS仕様）。
+speaker_profiles = sa.Table(
+    "speaker_profiles", metadata,
+    sa.Column("id", sa.String, primary_key=True),
+    sa.Column("name", sa.String, nullable=False),
+    sa.Column("version", sa.Integer, nullable=False, server_default="1"),
+    sa.Column("created_at", sa.String, nullable=False),
+    sa.Column("updated_at", sa.String, nullable=False),
+)
+
+speaker_profile_samples = sa.Table(
+    "speaker_profile_samples", metadata,
+    sa.Column("id", sa.String, primary_key=True),
+    sa.Column("profile_id", sa.ForeignKey("speaker_profiles.id", ondelete="CASCADE"), nullable=False),
+    sa.Column("embedding", sa.LargeBinary, nullable=False),
+    sa.Column("embedding_sha256", sa.String, nullable=False),
+    sa.Column("model_sha256", sa.String, nullable=False),
+    sa.Column("feature_version", sa.String, nullable=False),
+    # 出典は外部キーなしの参照。録画を削除・移行してもサンプルは残り、出典なしになる。
+    sa.Column("source_streamer_id", sa.Integer),
+    sa.Column("source_session_id", sa.String, nullable=False),
+    sa.Column("source_segment_id", sa.String, nullable=False),
+    sa.Column("source_segment_no", sa.Integer, nullable=False),
+    sa.Column("source_cue", sa.Integer, nullable=False),
+    sa.Column("source_start_ms", sa.Integer, nullable=False),
+    sa.Column("source_end_ms", sa.Integer, nullable=False),
+    sa.Column("source_transcript_generation", sa.String, nullable=False),
+    sa.Column("effective_speech_ms", sa.Integer, nullable=False),
+    sa.Column("overlap_ratio", sa.Float, nullable=False),
+    sa.Column("verified_at", sa.String, nullable=False),
+    sa.Index("ix_speaker_profile_samples_profile", "profile_id"),
 )
 
 streamers = sa.Table(
@@ -29,6 +62,8 @@ streamers = sa.Table(
     sa.Column("registered", sa.Boolean, nullable=False, server_default=sa.true()),
     sa.Column("archived_at", sa.String),
     sa.Column("sort_order", sa.Integer),
+    # 利用者が明示的に結び付けた配信者（サービス横断）。IDや名前の一致では自動で結び付けない。
+    sa.Column("speaker_profile_id", sa.ForeignKey("speaker_profiles.id", ondelete="SET NULL")),
     sa.Column("monitor_state", sa.String, nullable=False, server_default="DISABLED"),
     sa.Column("last_checked_at", sa.String),
     sa.Column("last_live_at", sa.String),

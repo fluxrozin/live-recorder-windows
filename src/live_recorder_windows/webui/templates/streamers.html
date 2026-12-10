@@ -35,12 +35,13 @@
 <div class="notice notice-info" role="status">カスタム順の並べ替えは、絞り込みと表示の切替を解除したときだけ操作できます。</div>
 {% endif %}
 <div id="reorder-live" class="sr-only" aria-live="polite"></div>
-<div class="split{{ ' has-panel' if panel }}" id="streamer-split">
+<div class="split{{ ' has-panel' if panel or profile_panel }}" id="streamer-split">
   <div data-region="streamers" data-src="/partials/streamers?{{ qs(base_q, view=view) }}" data-on="streamers sessions">
     {% include "_streamers_table.html" %}
   </div>
-  <aside class="card sidepanel" id="streamer-panel"{% if panel %} data-region="streamer-panel" data-on="streamers sessions history" data-src="/partials/streamers/{{ panel.r.id }}/panel" aria-label="{{ panel.r.display_name }} の詳細"{% else %} hidden{% endif %}>
-    {% if panel %}{% with r=panel.r, history=panel.history, stats=panel.stats %}{% include "_streamer_panel.html" %}{% endwith %}{% endif %}
+  <aside class="card sidepanel" id="streamer-panel"{% if panel %} data-region="streamer-panel" data-on="streamers sessions history speech" data-src="/partials/streamers/{{ panel.r.id }}/panel" aria-label="{{ panel.r.display_name }} の詳細"{% elif profile_panel %} data-region="streamer-panel" data-on="streamers sessions history speech" data-src="/partials/streamers/profiles/{{ profile_panel.p.id }}/panel" aria-label="{{ profile_panel.p.name }} の詳細"{% else %} hidden{% endif %}>
+    {% if panel %}{% with r=panel.r, history=panel.history, stats=panel.stats, regulars=panel.regulars, profile=panel.profile, profiles=panel.profiles, profile_hints=panel.profile_hints %}{% include "_streamer_panel.html" %}{% endwith %}
+    {% elif profile_panel %}{% with p=profile_panel.p, total=profile_panel.total, suggestions=profile_panel.suggestions, linkable=profile_panel.linkable %}{% include "_profile_panel.html" %}{% endwith %}{% endif %}
   </aside>
   <a class="scrim" href="/streamers?{{ qs(base_q, view=view) }}" data-panel-close aria-label="詳細を閉じる"></a>
 </div>
@@ -72,4 +73,20 @@
   </form>
 </dialog>
 {% include "_streamer_dialogs.html" %}
+<dialog id="profile-name-dialog" aria-labelledby="pn-title">
+  <form class="dialog-body" id="profile-name-form" method="dialog" novalidate>
+    <h2 id="pn-title">配信者を作成</h2>
+    <p class="sub" id="pn-target"></p>
+    <div class="field"><label for="pn-name">配信者名（100文字以内）</label>
+      <input class="input" id="pn-name" name="name" type="text" maxlength="100" autocomplete="off"></div>
+    <div class="field-error" id="pn-err" role="alert"></div>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-close>キャンセル</button>
+      <button type="submit" class="btn btn-primary" id="pn-submit">保存する</button>
+    </div>
+  </form>
+</dialog>
+{% include "_voice_confirm_dialog.html" %}
+<audio data-speech-player preload="none" hidden></audio>
+<div class="sr-only" data-speech-live role="status" aria-live="polite"></div>
 {% endblock %}

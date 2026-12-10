@@ -34,6 +34,27 @@
   {% if r.monitoring_enabled and r.monitor_state in ("ERROR", "UNKNOWN") and r.last_error %}
   <p class="sub monitor-reason">{{ r.last_error|probe_reason }}{% if (r.consecutive_failures or 0) > 1 %}（連続 {{ r.consecutive_failures }} 回）{% endif %}</p>
   {% endif %}
+  {# 配信者（サービス横断の人物単位）との結び付け。利用者が選んだときだけ結び付ける。 #}
+  <div class="panel-profile">
+    <span class="sub muted">配信者</span>
+    {% if profile %}
+    <a href="/streamers/profiles/{{ profile.id }}" data-profile-open="{{ profile.id }}">{{ profile.name }}</a> {{ ui.voice_status(profile.status) }}
+    <button type="button" class="btn btn-xs" data-profile-unlink="{{ r.id }}" data-account-name="{{ r.display_name }}">解除</button>
+    {% else %}
+    <button type="button" class="btn btn-sm" data-profile-create="{{ r.id }}" data-account-name="{{ r.display_name }}">配信者を作成</button>
+    {% if profiles %}
+    <select class="select select-sm" id="sd-profile" aria-label="結び付ける配信者">
+      <option value="">既存の配信者を選ぶ…</option>
+      {% for item in profiles %}<option value="{{ item.id }}">{{ item.name }}</option>{% endfor %}
+    </select>
+    <button type="button" class="btn btn-sm" data-profile-link-selected="{{ r.id }}">結び付ける</button>
+    {% endif %}
+    {% for item in profile_hints %}
+    <p class="sub">同じ配信者かもしれません：{{ item.name }} <button type="button" class="btn btn-xs" data-profile-link-to="{{ item.id }}" data-streamer="{{ r.id }}">結び付ける</button></p>
+    {% endfor %}
+    {% endif %}
+  </div>
+  <span class="field-error" data-action-notice="link:{{ r.id }}" role="status" hidden></span>
   <p class="sub muted">最終確認 {% if r.last_checked_at %}<time datetime="{{ r.last_checked_at }}">{{ r.last_checked_at|dt("%Y/%m/%d %H:%M:%S") }}</time>{% set rel = r.last_checked_at|ago %}{% if rel %}（{{ rel }}）{% endif %}{% else %}未確認{% endif %}</p>
   <section class="card facts" aria-label="統計">
     <div><span class="k">録画</span><span class="v">{{ stats.sessions|num }}</span></div>

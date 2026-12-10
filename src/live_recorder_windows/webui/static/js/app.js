@@ -197,6 +197,7 @@
     "data-stop", "data-edit-streamer", "data-del-streamer", "data-check-streamer", "data-handle",
     "data-regen-comment", "data-export-srt", "data-regen-speech", "data-regen-ass", "data-cancel-speech", "data-cancel-extended-ass", "data-open", "data-order-mode",
     "data-model-download", "data-focus-key", "data-copy-target", "data-preserve-scroll", "data-retitle",
+    "data-profile-create", "data-profile-rename", "data-profile-delete", "data-profile-unlink", "data-sample-delete",
   ];
   function focusKey(node) {
     if (!(node instanceof Element) || node === document.body) return null;
@@ -361,6 +362,9 @@
           applyViewerSavedOffset(el);
           syncExtendedAssSamples();
         }
+        // 配信者プロファイルの候補と、サンプル一覧の試聴ボタンの表示を戻す。
+        if (name === "subtitle-voice") syncExtendedAssSamples();
+        if (name === "streamer-panel") paintSpeech();
         tick();
       }
       state.failures = 0;
@@ -520,7 +524,27 @@
   const speechPlayer = $("[data-speech-player]");
   const speechLive = $("[data-speech-live]");
   let speechPlaying = null;
-  const speechKey = (button) => `${button.dataset.speechPreview}|${button.dataset.extEvent ? `e:${button.dataset.extEvent}` : button.dataset.cue}|${button.dataset.gen}`;
+  const speechKey = (button) => button.dataset.voiceSample
+    ? `voice|${button.dataset.voiceSample}`
+    : `${button.dataset.speechPreview}|${button.dataset.extEvent ? `e:${button.dataset.extEvent}` : button.dataset.cue}|${button.dataset.gen}`;
+  // 配信者プロファイルへ登録できるのは、このタブで実際に再生した発話だけ（区間と字幕世代ごとに覚える）。
+  const heardKey = (segment, generation) => `lr:voice-heard:${segment}:${generation}`;
+  function heardCues(segment, generation) {
+    try {
+      const parsed = JSON.parse(sessionStorage.getItem(heardKey(segment, generation)) || "[]");
+      return new Set(Array.isArray(parsed) ? parsed : []);
+    } catch {
+      return new Set();
+    }
+  }
+  function markHeard(entry) {
+    if (!entry.segment || !entry.cue) return;
+    const heard = heardCues(entry.segment, entry.gen);
+    if (heard.has(entry.cue)) return;
+    heard.add(entry.cue);
+    try { sessionStorage.setItem(heardKey(entry.segment, entry.gen), JSON.stringify([...heard])); } catch { /* 保存できなければ登録対象にしない */ }
+    syncExtendedAssSamples();
+  }
   function announceSpeech(message) {
     if (!speechLive) return;
     speechLive.textContent = "";
@@ -576,9 +600,12 @@
     const path = button.dataset.extEvent
       ? `ass/events/${encodeURIComponent(button.dataset.extEvent)}`
       : `speech-cues/${encodeURIComponent(button.dataset.cue)}`;
+    const sample = button.dataset.voiceSample;
     const entry = {
       key: speechKey(button), gen: button.dataset.gen, segment: button.dataset.speechPreview, loading: true, reported: false,
-      url: `/api/v1/segments/${segment}/${path}/preview?${params}`,
+      cue: sample || button.dataset.extEvent ? 0 : Number(button.dataset.cue),
+      url: sample ? `/api/v1/voice-samples/${encodeURIComponent(sample)}/preview`
+        : `/api/v1/segments/${segment}/${path}/preview?${params}`,
     };
     speechPlaying = entry;
     speechPlayer.src = entry.url;
@@ -598,6 +625,7 @@
     speechPlayer.addEventListener("playing", () => {
       if (speechPlaying) {
         speechPlaying.loading = false;
+        markHeard(speechPlaying);
         paintSpeech();
         announceSpeech("発話の試聴を再生しています");
       }
@@ -770,6 +798,23 @@
     }
     return warnings;
   }
+  // 登録の対象＝選択中で、このタブで試聴し、まだ登録していない発話。
+  function voiceRegisterTargets(meta, items) {
+    const box = $("[data-voice-segment]", samplePanel);
+    if (!box || !meta.generation || box.dataset.voiceGen !== meta.generation) return [];
+    const heard = heardCues(meta.segmentId, meta.generation);
+    const registered = new Set((box.dataset.voiceRegistered || "").split(",").map(Number));
+    return items.map((item) => item.cue_id).filter((id) => heard.has(id) && !registered.has(id));
+  }
+  let voiceSubmitting = false;
+  function syncVoiceRegister(meta, items) {
+    const button = $("[data-voice-register]", samplePanel);
+    if (!button) return;
+    const count = voiceRegisterTargets(meta, items).length;
+    button.disabled = voiceSubmitting || count === 0;
+    const label = count ? `試聴済みの ${count} 件を配信者プロファイルに登録` : "選択中のサンプルを配信者プロファイルに登録";
+    if (button.textContent !== label) button.textContent = label;
+  }
   function syncExtendedAssSamples() {
     if (!samplePanel || syncingSamples) return;
     syncingSamples = true;
@@ -910,6 +955,7 @@
         if (btn.textContent !== nextLabel) btn.textContent = nextLabel;
         btn.closest("tr")?.classList.toggle("is-sample", on);
       }
+      syncVoiceRegister(meta, items);
       paintSpeech();
     } finally {
       syncingSamples = false;
@@ -1019,6 +1065,162 @@
     });
     syncExtendedAssSamples();
   }
+
+  // ---------- 配信者プロファイル：確認・候補の提示・登録・結び付け ----------
+  function confirmVoice({ title, text, ok, danger = false }) {
+    const dialog = $("#voice-confirm-dialog");
+    if (!dialog) return Promise.resolve(false);
+    $("#vc-title").textContent = title;
+    $("#vc-body").textContent = text;
+    const button = $("#vc-ok");
+    button.textContent = ok;
+    button.className = `btn ${danger ? "btn-danger-solid" : "btn-primary"}`;
+    dialog.returnValue = "";
+    dialogOpeners.set(dialog, document.activeElement);
+    return new Promise((resolve) => {
+      dialog.addEventListener("close", () => resolve(dialog.returnValue === "ok"), { once: true });
+      dialog.showModal();
+      $("[data-default-focus]", dialog).focus();
+    });
+  }
+  // 配信者の操作を1つ送り、失敗理由は指定の欄とトーストに出す。
+  async function voiceRequest(method, url, payload, noticeKey, timeout) {
+    if (noticeKey) actionNotice(noticeKey, "");
+    try {
+      const result = await api(method, url, payload, timeout);
+      if (result.ok) return result.json || {};
+      const message = errorText(result);
+      if (noticeKey) actionNotice(noticeKey, message);
+      toast(message, true);
+    } catch {
+      toast("結果を確認できませんでした。画面を更新して状態を確認してください", true);
+    }
+    return null;
+  }
+  const profileName = () => $("#streamer-panel .profile-detail")?.dataset.name || "";
+  document.addEventListener("click", async (event) => {
+    const target = event.target.closest("[data-voice-candidates], [data-voice-register], [data-profile-create], [data-profile-rename], [data-profile-delete], [data-profile-unlink], [data-profile-link-selected], [data-profile-link-to], [data-profile-add-account], [data-sample-delete], [data-profile-reextract]");
+    if (!target || target.disabled) return;
+    const data = target.dataset;
+    if (data.voiceCandidates) {
+      const meta = viewerMeta();
+      if (!meta?.generation) return;
+      target.disabled = true;
+      const result = await voiceRequest("POST", `/api/v1/segments/${encodeURIComponent(data.voiceCandidates)}/voice-candidates`,
+        { speech_generation: meta.generation }, `voice:${data.voiceCandidates}`);
+      if (result) { toast("候補の抽出を始めました"); markRegions(["speech"]); } else target.disabled = false;
+    } else if (data.voiceRegister) {
+      const meta = viewerMeta();
+      if (!meta?.generation) return;
+      const ids = voiceRegisterTargets(meta, currentSamples(meta));
+      if (!ids.length) return;
+      const ok = await confirmVoice({
+        title: "配信者プロファイルに登録しますか？",
+        text: `試聴した発話 ${ids.length} 件の声の特徴量を保存します。対象人物の声だけが単独で聞こえることを確認してください。音声は保存しません。登録は配信者パネルから削除できます。`,
+        ok: "確認して登録する",
+      });
+      if (!ok) return;
+      voiceSubmitting = true;
+      syncExtendedAssSamples();
+      const result = await voiceRequest("POST", `/api/v1/segments/${encodeURIComponent(data.voiceRegister)}/voice-samples`,
+        { speech_generation: meta.generation, cue_ids: ids.slice(0, SAMPLE_MAX_COUNT) }, `voice:${data.voiceRegister}`, 600_000);
+      voiceSubmitting = false;
+      if (result) {
+        const rejected = result.rejected || [];
+        toast(`${result.accepted.length} 件を登録しました${rejected.length ? `（${rejected.length} 件は登録できません）` : ""}`, !result.accepted.length);
+        actionNotice(`voice:${data.voiceRegister}`, rejected.map((item) => `cue#${item.cue_id}は登録していません（${item.reason}）`).join(" / "));
+        markRegions(["speech", "streamers"]);
+      }
+      syncExtendedAssSamples();
+    } else if (data.profileCreate) {
+      openProfileName({ title: "配信者を作成", name: data.accountName, note: `アカウント「${data.accountName}」を結び付けて作成します。`, streamerId: Number(data.profileCreate) }, target);
+    } else if (data.profileRename) {
+      openProfileName({ title: "配信者名を変更", name: profileName(), note: "", profileId: data.profileRename }, target);
+    } else if (data.profileDelete) {
+      const ok = await confirmVoice({
+        title: "配信者を削除しますか？",
+        text: `「${profileName()}」と保存した声の特徴量を削除し、アカウントの結び付けを解除します。アカウントと録画は残ります。バックアップには世代の入れ替わりまで残りますが、復元しても削除済みの内容は戻しません。`,
+        ok: "削除する", danger: true,
+      });
+      if (!ok) return;
+      if (await voiceRequest("DELETE", `/api/v1/voice-profiles/${data.profileDelete}`, undefined, `profile:${data.profileDelete}`)) {
+        toast("配信者を削除しました");
+        closeStreamerPanel();
+        markRegions(["streamers"]);
+      }
+    } else if (data.profileUnlink) {
+      const ok = await confirmVoice({
+        title: "結び付けを解除しますか？",
+        text: `アカウント「${data.accountName}」を配信者から外します。保存したサンプルは配信者に残ります。`,
+        ok: "解除する",
+      });
+      if (ok && await voiceRequest("DELETE", `/api/v1/streamers/${data.profileUnlink}/profile`, undefined, `link:${data.profileUnlink}`)) {
+        toast("結び付けを解除しました");
+        markRegions(["streamers"]);
+      }
+    } else if (data.profileLinkSelected || data.profileLinkTo || data.profileAddAccount) {
+      const streamerId = data.profileAddAccount ? $("#pf-add-account")?.value : (data.profileLinkSelected || data.streamer);
+      const profileId = data.profileLinkSelected ? $("#sd-profile")?.value : (data.profileLinkTo || data.profileAddAccount);
+      if (!streamerId || !profileId) { toast("結び付ける相手を選んでください", true); return; }
+      if (await voiceRequest("PUT", `/api/v1/streamers/${streamerId}/profile`, { profile_id: profileId }, `link:${streamerId}`)) {
+        toast("アカウントを結び付けました");
+        target.blur();
+        markRegions(["streamers"]);
+      }
+    } else if (data.sampleDelete) {
+      const ok = await confirmVoice({
+        title: "サンプルを削除しますか？",
+        text: "この声の特徴量を削除します。出典の録画は変わりません。", ok: "削除する", danger: true,
+      });
+      if (!ok) return;
+      stopSpeech();
+      if (await voiceRequest("DELETE", `/api/v1/voice-profiles/${data.profile}/samples/${data.sampleDelete}`, undefined, `profile:${data.profile}`)) {
+        toast("サンプルを削除しました");
+        markRegions(["streamers"]);
+      }
+    } else if (data.profileReextract) {
+      target.disabled = true;
+      const result = await voiceRequest("POST", `/api/v1/voice-profiles/${data.profileReextract}/reextract`, undefined, `profile:${data.profileReextract}`, 600_000);
+      if (result) {
+        toast(`${result.updated} 件を取り直しました${result.unavailable ? `（${result.unavailable} 件は出典を使えません）` : ""}`);
+        markRegions(["streamers"]);
+      }
+      target.disabled = false;
+    }
+  });
+  let profileNameTarget = null;
+  function openProfileName({ title, name, note, streamerId, profileId }, opener) {
+    const dialog = $("#profile-name-dialog");
+    if (!dialog) return;
+    profileNameTarget = { streamerId, profileId };
+    $("#pn-title").textContent = title;
+    $("#pn-target").textContent = note;
+    $("#pn-name").value = name || "";
+    $("#pn-err").textContent = "";
+    dialogOpeners.set(dialog, opener);
+    dialog.showModal();
+    $("#pn-name").focus();
+  }
+  $("#profile-name-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const submit = $("#pn-submit");
+    submit.disabled = true;
+    const { streamerId, profileId } = profileNameTarget;
+    const name = $("#pn-name").value;
+    try {
+      const result = profileId
+        ? await api("PATCH", `/api/v1/voice-profiles/${profileId}`, { name })
+        : await api("POST", "/api/v1/voice-profiles", { name, streamer_id: streamerId });
+      if (!result.ok) { $("#pn-err").textContent = errorText(result); return; }
+      $("#profile-name-dialog").close();
+      toast(profileId ? "配信者名を変更しました" : "配信者を作成しました");
+      markRegions(["streamers"]);
+    } catch {
+      $("#pn-err").textContent = "結果を確認できませんでした。画面を更新して状態を確認してください";
+    } finally {
+      submit.disabled = false;
+    }
+  });
 
   // ---------- 拡張ASSの削除（標準ASSを動画同名へ戻す） ----------
   const extDeleteDialog = $("#ext-ass-delete-dialog");
@@ -2633,7 +2835,7 @@
     });
   }
 
-  // ---------- 配信者の詳細パネル（全幅一覧の右。1280px未満はドロワー）。選択はURLと同期する ----------
+  // ---------- 右パネル：アカウントパネル／配信者パネル（全幅一覧の右。1280px未満はドロワー）。選択はURLと同期する ----------
   const streamerSplit = $("#streamer-split");
   function streamerListUrl() {
     const src = regionEl("streamers")?.dataset.src || "/partials/streamers";
@@ -2668,7 +2870,10 @@
     panelRequest += 1;
     const panel = $("#streamer-panel");
     if (!panel || panel.hidden) return;
-    const opener = $(`#streamers-tbody [data-panel-open="${CSS.escape($(".streamer-detail", panel)?.dataset.streamerId || "")}"]`);
+    stopSpeech();
+    const profileId = $(".profile-detail", panel)?.dataset.profileId;
+    const opener = $(profileId ? `#streamers-tbody [data-profile-open="${CSS.escape(profileId)}"]`
+      : `#streamers-tbody [data-panel-open="${CSS.escape($(".streamer-detail", panel)?.dataset.streamerId || "")}"]`);
     panel.hidden = true;
     panel.replaceChildren();
     for (const name of ["data-region", "data-on", "data-src", "aria-label"]) panel.removeAttribute(name);
@@ -2679,23 +2884,26 @@
     markStreamerSelection();
     opener?.focus();
   }
-  async function openStreamerPanel(id) {
+  async function openStreamerPanel(id, profile = false) {
     const panel = $("#streamer-panel");
-    const src = `/partials/streamers/${encodeURIComponent(id)}/panel`;
+    const path = profile ? `profiles/${encodeURIComponent(id)}` : encodeURIComponent(id);
+    const src = `/partials/streamers/${path}/panel`;
     // 連続で選んだときは最後の選択だけを反映し、失敗応答はパネルへ差し込まない。
     const ticket = ++panelRequest;
     const response = await fetch(src, { cache: "no-store", signal: AbortSignal.timeout(TIMEOUT) }).catch(() => null);
     const html = response?.ok ? await response.text().catch(() => null) : null;
     if (ticket !== panelRequest) return;
     if (html === null) { toast("詳細を読み込めませんでした", true); return; }
+    stopSpeech();
     panel.innerHTML = html;
-    Object.assign(panel.dataset, { region: "streamer-panel", on: "streamers sessions history", src });
-    const name = $(".streamer-detail", panel)?.dataset.name;
+    Object.assign(panel.dataset, { region: "streamer-panel", on: "streamers sessions history speech", src });
+    const name = $(".streamer-detail, .profile-detail", panel)?.dataset.name;
     if (name) panel.setAttribute("aria-label", `${name} の詳細`);
     panel.hidden = false;
     streamerSplit.classList.add("has-panel");
     const query = streamerListUrl().split("?")[1];
-    history.replaceState(null, "", `/streamers/${id}${query ? `?${query}` : ""}`);
+    history.replaceState(null, "", `/streamers/${path}${query ? `?${query}` : ""}`);
+    panel.scrollTop = 0;
     if (name) document.title = `${name} | 配信者 | LiveRecorder`;
     markStreamerSelection();
     $("#panel-title", panel)?.setAttribute("tabindex", "-1");
@@ -2707,6 +2915,8 @@
       if (event.target.closest("[data-panel-close]")) { event.preventDefault(); closeStreamerPanel(); return; }
       if (reorder.status !== "idle") return;
       if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      const profileLink = event.target.closest("[data-profile-open]");
+      if (profileLink) { event.preventDefault(); openStreamerPanel(profileLink.dataset.profileOpen, true); return; }
       const link = event.target.closest("[data-panel-open]");
       const row = event.target.closest("#streamers-tbody tr[data-streamer-id]");
       if (!link && (!row || event.target.closest("button, input, label, summary, details, a"))) return;

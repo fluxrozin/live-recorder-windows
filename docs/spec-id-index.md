@@ -311,7 +311,8 @@
 | 8.1    | 8.1 一覧の構造                                       | [ui-spec.md](ui-spec.md#u-8-1)                            |
 | 8.1.1  | 8.1.1 一覧の列グループと行操作                       | [ui-spec.md](ui-spec.md#u-8-1-1)                          |
 | 8.1.2  | 8.1.2 カスタム順の操作品質                           | [ui-spec.md](ui-spec.md#u-8-1-2)                          |
-| 8.1.3  | 8.1.3 配信者の詳細パネル                            | [ui-spec.md](ui-spec.md#u-8-1-3)                          |
+| 8.1.3  | 8.1.3 アカウントパネル                              | [ui-spec.md](ui-spec.md#u-8-1-3)                          |
+| 8.1.4  | 8.1.4 配信者パネル                                  | [ui-spec.md](ui-spec.md#u-8-1-4)                          |
 | 8.2    | 8.2 追加・編集                                       | [ui-spec.md](ui-spec.md#u-8-2)                            |
 | 9      | 9. 録画履歴（`/recordings`）・セッション詳細         | [ui-spec.md](ui-spec.md#u-9)                              |
 | 9.1    | 9.1 一覧は録画セッション単位                         | [ui-spec.md](ui-spec.md#u-9-1)                            |
@@ -522,6 +523,7 @@ AGENTS.mdは共通行動規範を一元管理し、製品仕様や作業群の�
 - [extended-ass-artifacts](extended-ass-spec.md#extended-ass-artifacts)
 - [extended-ass-states](extended-ass-spec.md#extended-ass-states)
 - [extended-ass-cancel](extended-ass-spec.md#extended-ass-cancel)
+- [speaker-profile-candidates](extended-ass-spec.md#speaker-profile-candidates)
 - [extended-ass-acceptance](extended-ass-spec.md#extended-ass-acceptance)
 - [extended-ass-preview](extended-ass-design.md#extended-ass-preview)
 - [extended-ass-http](extended-ass-design.md#extended-ass-http)
@@ -537,6 +539,8 @@ AGENTS.mdは共通行動規範を一元管理し、製品仕様や作業群の�
 - [subtitle-alignment](subtitle-spec.md#subtitle-alignment)
 - [extended-ass-poc-decisions](extended-ass-design.md#extended-ass-poc-decisions)
 - [speaker-profile-direction](extended-ass-design.md#speaker-profile-direction)
+- [d-speaker-profiles](storage-spec.md#d-speaker-profiles)
+- [d-web-speaker-profile](web-spec.md#d-web-speaker-profile)
 
 ## 担当正本
 

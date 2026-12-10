@@ -63,6 +63,7 @@
               <div class="cell2">
                 <a class="name clip" href="/streamers/{{ r.id }}" data-panel-open="{{ r.id }}">{{ r.display_name }}</a>
                 <span class="sub muted clip">{{ r.platform|svc }} · @{{ r.normalized_id }}</span>
+                {% if r.profile_name %}<a class="chip profile-chip clip" href="/streamers/profiles/{{ r.speaker_profile_id }}" data-profile-open="{{ r.speaker_profile_id }}" title="配信者：{{ r.profile_name }}"><span class="sr-only">配信者：</span>{{ r.profile_name }}</a>{% endif %}
               </div>
             </div>
           </td>

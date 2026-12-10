@@ -103,6 +103,7 @@
         {% else %}
         <p class="sub">下の時系列で ▶ 試聴し、対象人物の声が単独で明瞭に聞こえる発話を「サンプルに追加」で複数選んでください（試聴の前後余白はサンプル範囲に含まれません。30秒超の発話は対象外）。</p>
         {% endif %}
+        <div data-region="subtitle-voice" data-src="{{ tlp }}/status?seg={{ segment_id }}&part=voice" data-on="speech history comments streamers">{% include "_subtitle_voice_status.html" %}</div>
         <div class="sample-empty sub" data-sample-empty>まだサンプルが選択されていません。</div>
         <ul class="sample-list" data-sample-list hidden aria-label="現在の編集中サンプル一覧"></ul>
         <div class="sample-warnings" data-sample-warnings role="status" aria-live="polite" hidden></div>
@@ -143,6 +144,7 @@
   {% else %}
   <div data-region="subtitle-cues" data-src="{{ tlp }}?{{ qs(seg_q, q=q, kind=kind, page=page, page_size=size, sync_offset_ms=preview_offset if previewing_offset else '', use_timeline_shifts=('1' if preview_use_shifts else '0') if previewing_shifts else '') }}" data-on="speech history comments">{% include "_subtitle_cues.html" %}</div>
   {% endif %}
+  {% include "_voice_confirm_dialog.html" %}
   <audio data-speech-player preload="none" hidden></audio>
   <div class="sr-only" data-speech-live role="status" aria-live="polite"></div>
 </div>

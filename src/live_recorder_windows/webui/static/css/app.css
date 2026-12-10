@@ -787,6 +787,18 @@ details.fold > :not(summary) { margin: 0 18px 14px; }
 .panel-actions { display: flex; align-items: center; gap: 8px; }
 .panel-state { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; }
 .panel-state .toggle-name { display: inline; }
+/* 配信者プロファイル：アカウントパネルの結び付け行と、配信者パネル・候補の一覧 */
+.sidepanel .profile-detail { display: flex; flex-direction: column; gap: 12px; }
+.panel-profile, .voice-link-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.panel-profile > p { flex-basis: 100%; margin: 0; }
+.voice-link-row .select { min-width: 0; max-width: 100%; flex: 1 1 12rem; }
+.profile-chip { align-self: flex-start; justify-self: start; width: fit-content; max-width: 100%; min-height: 20px; text-decoration: none; }
+.voice-box { display: flex; flex-direction: column; gap: 8px; }
+.voice-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.voice-candidates { max-height: 24rem; overflow: auto; }
+.voice-item { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; padding: 8px 10px; border: 1px solid var(--lr-border); border-radius: var(--lr-r-sm); background: var(--lr-bg); }
+.voice-item.is-playing { background: var(--lr-accent-soft); }
+.voice-main { min-width: 0; flex: 1 1 14rem; display: flex; flex-direction: column; gap: 2px; }
 .sidepanel .facts { padding: 12px 16px; gap: 8px 24px; }
 .sidepanel dl.kv2 { padding: 4px 0 0; }
 /* パネルを開いているときは一覧の補助列を畳み、名前と状態・切替を残す */

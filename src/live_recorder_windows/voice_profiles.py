@@ -1,0 +1,749 @@
+"""配信者プロファイル（段階1：候補の提示）。
+
+配信者（サービス横断の人物単位）に、利用者が確認した本人の声の特徴量だけを保存し、
+録画の区間でプロファイルに近い順の試聴候補を出す。音声は保存せず、自動では追加しない。
+候補は参照サンプルではない。利用者が聴いて選んだ発話だけが従来どおり `T01:sample` になる。
+特徴量は DB と作業用の一時領域以外（ログ・API応答・画面）へ出さない。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+
+import numpy as np
+import sqlalchemy as sa
+
+from .database import broadcasts, segments, sessions, speaker_profile_samples, speaker_profiles, streamers
+from .extended_ass_audio import evaluate_sample_quality, l2_normalize
+from .files import checked_local_path, file_identity, session_work_lock
+from .logs import stored_reason
+from .maintenance import archive_delete_phase, list_deleted_voice, record_deleted_voice
+from .media import Job, MediaInterrupted, MediaTools, child_environment
+from .models import ALLOWED_MODELS, EXTENDED_ASS_REQUIRED_MODELS
+from .profile_worker import decode_vector, encode_vector
+from .streamers import MAX_DISPLAY_NAME, StreamerError, validate_display_name
+from .subtitles import _overlapping_cue_indices, read_transcript, speech_generation
+
+logger = logging.getLogger("live_recorder.voice")
+
+WESPEAKER = "wespeaker-resnet34-lm"
+PYANNOTE = "pyannote-seg-3"
+MODEL_SHA256 = ALLOWED_MODELS[WESPEAKER]["sha256"]["voxceleb_resnet34_LM.onnx"]
+FEATURE_VERSION = "kaldi-fbank80-v1"
+# 照合に使えるのは、現在のモデルで検査を通った本人の発話がこの件数以上あるとき（段階0の実測）
+MIN_SAMPLES = 10
+MAX_SAMPLES = 100
+MAX_BATCH = 20
+MAX_SOURCE_MS = 30_000
+MAX_CANDIDATE_RESULTS = 20
+WORK_PREFIX = ".voice-profile-"
+
+
+class VoiceError(ValueError):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _is_current(row) -> bool:
+    return row.model_sha256 == MODEL_SHA256 and row.feature_version == FEATURE_VERSION
+
+
+def _vector(row) -> np.ndarray:
+    return np.frombuffer(row.embedding, dtype="<f4").astype(np.float32)
+
+
+def _centroid(vectors: list[np.ndarray]) -> np.ndarray:
+    return l2_normalize(np.mean(vectors, axis=0))
+
+
+def profile_status(rows: list) -> dict:
+    """サンプル一覧から、画面と照合可否に使う状態を作る。"""
+    usable = sum(1 for row in rows if _is_current(row))
+    total = len(rows)
+    if usable >= MIN_SAMPLES:
+        state = "ready"
+    elif total == 0:
+        state = "none"
+    elif usable < total:
+        state = "mismatch"
+    else:
+        state = "building"
+    return {"state": state, "usable": usable, "total": total, "stale": total - usable, "required": MIN_SAMPLES}
+
+
+class VoiceProfiles:
+    def __init__(
+        self, engine, settings: dict, models, events, *, control_dir: Path, work_dir: Path | None,
+        migration_running=None, worker_fn=None, tools_fn=None,
+    ):
+        self.engine = engine
+        self.settings = settings
+        self.models = models
+        self.events = events
+        self.control_dir = Path(control_dir)
+        self.work_dir = Path(work_dir) if work_dir else Path(tempfile.gettempdir())
+        self.migration_running = migration_running or (lambda: False)
+        self.worker_fn = worker_fn
+        self.tools_fn = tools_fn or (lambda: MediaTools.resolve(self.settings["paths"]["ffmpeg_bin"]))
+        self._job = threading.Lock()  # 推論は同時に1件
+        self._state_lock = threading.Lock()
+        self._candidates: dict[str, dict] = {}
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._cleanup_residue()
+
+    def _cleanup_residue(self) -> None:
+        """前回の異常終了で残った作業フォルダ（特徴量の一時ファイルを含みうる）を消す。"""
+        if not self.work_dir.is_dir():
+            return
+        for entry in self.work_dir.glob(f"{WORK_PREFIX}*"):
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry, ignore_errors=True)
+
+    def stop(self) -> None:
+        self._stop.set()
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=15)
+
+    # ------------------------------------------------------------------ 参照
+
+    def _sample_rows(self, connection, profile_id: str) -> list:
+        deleted = list_deleted_voice(self.control_dir, "sample")
+        rows = connection.execute(
+            sa.select(speaker_profile_samples)
+            .where(speaker_profile_samples.c.profile_id == profile_id)
+            .order_by(
+                speaker_profile_samples.c.verified_at, speaker_profile_samples.c.source_session_id,
+                speaker_profile_samples.c.source_segment_no, speaker_profile_samples.c.source_start_ms,
+                speaker_profile_samples.c.id,
+            )
+        ).all()
+        return [row for row in rows if row.id not in deleted]
+
+    def list_profiles(self) -> list[dict]:
+        with self.engine.connect() as connection:
+            profiles = connection.execute(sa.select(speaker_profiles).order_by(speaker_profiles.c.name)).all()
+            accounts = connection.execute(
+                sa.select(streamers).where(streamers.c.speaker_profile_id.is_not(None)).order_by(streamers.c.id)
+            ).all()
+            result = []
+            for profile in profiles:
+                result.append({
+                    "id": profile.id, "name": profile.name,
+                    "accounts": [dict(row._mapping) for row in accounts if row.speaker_profile_id == profile.id],
+                    "status": profile_status(self._sample_rows(connection, profile.id)),
+                })
+        return result
+
+    def profile(self, profile_id: str) -> dict:
+        """配信者パネル用の内容。特徴量は含めない。"""
+        with self.engine.connect() as connection:
+            profile = self._require_profile(connection, profile_id)
+            accounts = [dict(row._mapping) for row in connection.execute(
+                sa.select(streamers).where(streamers.c.speaker_profile_id == profile_id)
+                .order_by(streamers.c.platform, streamers.c.id)
+            )]
+            rows = self._sample_rows(connection, profile_id)
+            sources = {
+                row.id: row for row in connection.execute(
+                    sa.select(
+                        segments.c.id, segments.c.state, segments.c.path, segments.c.session_id,
+                        sessions.c.started_at, broadcasts.c.platform, broadcasts.c.account,
+                    ).select_from(
+                        segments.join(sessions, segments.c.session_id == sessions.c.id)
+                        .join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
+                    ).where(segments.c.id.in_({row.source_segment_id for row in rows}))
+                )
+            }
+        samples = []
+        for row in rows:
+            source = sources.get(row.source_segment_id)
+            samples.append({
+                "id": row.id, "session_id": row.source_session_id, "segment_id": row.source_segment_id,
+                "segment_no": row.source_segment_no, "cue": row.source_cue,
+                "start_ms": row.source_start_ms, "end_ms": row.source_end_ms,
+                "speech_ms": row.effective_speech_ms, "verified_at": row.verified_at,
+                "current": _is_current(row),
+                "available": bool(source and source.state == "valid" and source.path),
+                "recorded_at": source.started_at if source else None,
+                "platform": source.platform if source else None,
+                "account": source.account if source else None,
+            })
+        return {
+            "id": profile.id, "name": profile.name, "accounts": accounts, "samples": samples,
+            "status": profile_status(rows),
+            "recording_count": len({row.source_session_id for row in rows}),
+            "speech_ms": sum(row.effective_speech_ms for row in rows),
+        }
+
+    def suggestions(self, accounts: list[dict]) -> list[dict]:
+        """未所属で、正規IDか表示名が同じアカウント。候補として示すだけで、結び付けない。"""
+        ids = {str(row["normalized_id"]).casefold() for row in accounts}
+        names = {str(row["display_name"]).casefold() for row in accounts}
+        own = {row["id"] for row in accounts}
+        with self.engine.connect() as connection:
+            rows = connection.execute(sa.select(streamers).where(
+                streamers.c.speaker_profile_id.is_(None), streamers.c.registered.is_(True),
+                streamers.c.archived_at.is_(None),
+            ).order_by(streamers.c.platform, streamers.c.id)).all()
+        return [
+            dict(row._mapping) for row in rows
+            if row.id not in own and (row.normalized_id.casefold() in ids or row.display_name.casefold() in names)
+        ]
+
+    def _require_profile(self, connection, profile_id: str):
+        row = connection.execute(sa.select(speaker_profiles).where(speaker_profiles.c.id == profile_id)).first()
+        if row is None or profile_id in list_deleted_voice(self.control_dir, "profile"):
+            raise VoiceError(404, "配信者が見つかりません")
+        return row
+
+    def _linkable_account(self, connection, streamer_id: int):
+        row = connection.execute(sa.select(streamers).where(streamers.c.id == streamer_id)).first()
+        if row is None or not row.registered or row.archived_at is not None:
+            raise VoiceError(404, "登録中のアカウントが見つかりません")
+        return row
+
+    def _account_of_session(self, connection, session_id: str):
+        """録画のアカウント（登録中・未アーカイブの streamers 行）と録画の行。"""
+        recorded = connection.execute(
+            sa.select(sessions.c.ended_at, sessions.c.recording_state, broadcasts.c.platform, broadcasts.c.account)
+            .select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id))
+            .where(sessions.c.id == session_id)
+        ).first()
+        if recorded is None:
+            raise VoiceError(404, "録画が見つかりません")
+        account = connection.execute(sa.select(streamers).where(
+            streamers.c.platform == recorded.platform, streamers.c.normalized_id == recorded.account,
+            streamers.c.registered.is_(True), streamers.c.archived_at.is_(None),
+        )).first()
+        return recorded, account
+
+    # ------------------------------------------------------------------ 配信者とアカウント
+
+    @staticmethod
+    def _name(raw, fallback: str = "") -> str:
+        if raw is not None and not isinstance(raw, str):
+            raise VoiceError(422, "配信者名が不正です")
+        try:
+            name = validate_display_name(raw, fallback)
+        except StreamerError:
+            raise VoiceError(422, f"配信者名は制御文字を含めず{MAX_DISPLAY_NAME}文字以内で入力してください") from None
+        if not name:
+            raise VoiceError(422, "配信者名を入力してください")
+        return name
+
+    def create(self, name, streamer_id: int) -> str:
+        profile_id = uuid.uuid4().hex
+        with self.engine.begin() as connection:
+            account = self._linkable_account(connection, streamer_id)
+            if account.speaker_profile_id is not None:
+                raise VoiceError(409, "このアカウントは別の配信者に結び付いています")
+            now = _now()
+            connection.execute(speaker_profiles.insert().values(
+                id=profile_id, name=self._name(name, account.display_name), version=1, created_at=now, updated_at=now,
+            ))
+            connection.execute(streamers.update().where(streamers.c.id == streamer_id).values(
+                speaker_profile_id=profile_id,
+            ))
+        self.events.notify("streamers", "speech")
+        return profile_id
+
+    def rename(self, profile_id: str, name) -> None:
+        with self.engine.begin() as connection:
+            self._require_profile(connection, profile_id)
+            connection.execute(speaker_profiles.update().where(speaker_profiles.c.id == profile_id).values(
+                name=self._name(name), updated_at=_now(),
+            ))
+        self.events.notify("streamers", "speech")
+
+    def link(self, streamer_id: int, profile_id: str) -> None:
+        with self.engine.begin() as connection:
+            self._require_profile(connection, profile_id)
+            account = self._linkable_account(connection, streamer_id)
+            if account.speaker_profile_id not in (None, profile_id):
+                raise VoiceError(409, "このアカウントは別の配信者に結び付いています。先に解除してください")
+            connection.execute(streamers.update().where(streamers.c.id == streamer_id).values(
+                speaker_profile_id=profile_id,
+            ))
+        self.events.notify("streamers", "speech")
+
+    def unlink(self, streamer_id: int) -> None:
+        with self.engine.begin() as connection:
+            connection.execute(streamers.update().where(streamers.c.id == streamer_id).values(speaker_profile_id=None))
+        self.events.notify("streamers", "speech")
+
+    # ------------------------------------------------------------------ 削除
+
+    def delete(self, profile_id: str) -> None:
+        """削除の最小記録を先に残してから物理削除する（DBを復元しても戻らない）。"""
+        with self.engine.connect() as connection:
+            self._require_profile(connection, profile_id)
+            sample_ids = list(connection.scalars(sa.select(speaker_profile_samples.c.id).where(
+                speaker_profile_samples.c.profile_id == profile_id,
+            )))
+        record_deleted_voice(self.control_dir, "sample", sample_ids)
+        record_deleted_voice(self.control_dir, "profile", [profile_id])
+        with self.engine.begin() as connection:
+            connection.exec_driver_sql("PRAGMA secure_delete=ON")
+            connection.execute(streamers.update().where(streamers.c.speaker_profile_id == profile_id).values(
+                speaker_profile_id=None,
+            ))
+            connection.execute(speaker_profile_samples.delete().where(
+                speaker_profile_samples.c.profile_id == profile_id,
+            ))
+            connection.execute(speaker_profiles.delete().where(speaker_profiles.c.id == profile_id))
+        with self._state_lock:
+            for key in [k for k, v in self._candidates.items() if v.get("profile_id") == profile_id]:
+                del self._candidates[key]
+        self.events.notify("streamers", "speech")
+
+    def delete_sample(self, profile_id: str, sample_id: str) -> None:
+        with self.engine.connect() as connection:
+            self._require_profile(connection, profile_id)
+            found = connection.scalar(sa.select(speaker_profile_samples.c.id).where(
+                speaker_profile_samples.c.id == sample_id, speaker_profile_samples.c.profile_id == profile_id,
+            ))
+        if found is None:
+            raise VoiceError(404, "サンプルが見つかりません")
+        record_deleted_voice(self.control_dir, "sample", [sample_id])
+        with self.engine.begin() as connection:
+            connection.exec_driver_sql("PRAGMA secure_delete=ON")
+            connection.execute(speaker_profile_samples.delete().where(speaker_profile_samples.c.id == sample_id))
+            self._bump(connection, profile_id)
+        self.events.notify("streamers", "speech")
+
+    @staticmethod
+    def _bump(connection, profile_id: str) -> None:
+        connection.execute(speaker_profiles.update().where(speaker_profiles.c.id == profile_id).values(
+            version=speaker_profiles.c.version + 1, updated_at=_now(),
+        ))
+
+    def sample_source(self, sample_id: str) -> tuple[str, int, int]:
+        """試聴に使う出典の (区間ID, 開始ms, 終了ms)。"""
+        if sample_id in list_deleted_voice(self.control_dir, "sample"):
+            raise VoiceError(404, "サンプルが見つかりません")
+        with self.engine.connect() as connection:
+            row = connection.execute(sa.select(speaker_profile_samples).where(
+                speaker_profile_samples.c.id == sample_id,
+            )).first()
+        if row is None:
+            raise VoiceError(404, "サンプルが見つかりません")
+        return row.source_segment_id, row.source_start_ms, row.source_end_ms
+
+    # ------------------------------------------------------------------ 録画の区間
+
+    def _require_models(self) -> None:
+        missing = [name for name in EXTENDED_ASS_REQUIRED_MODELS if self.models is None or not self.models.is_ready(name)]
+        if missing:
+            raise VoiceError(409, f"声の照合用モデルが未取得です（{', '.join(missing)}：設定＞モデルから取得してください）")
+
+    def _require_idle_storage(self) -> None:
+        if self.migration_running():
+            raise VoiceError(409, "保存先の移行中は実行できません。移行の完了後に試してください")
+
+    def _owned_video(self, seg) -> Path:
+        """所有を確認できる確定済みの録画ファイル。"""
+        try:
+            if seg is None or seg.state != "valid" or not seg.path or not seg.volume_id or not seg.file_id:
+                raise ValueError
+            video = checked_local_path(Path(seg.path))
+            if file_identity(video) != (int(seg.volume_id), int(seg.file_id)):
+                raise ValueError
+        except (OSError, TypeError, ValueError):
+            raise VoiceError(409, "出典の録画を利用できません") from None
+        return video
+
+    def _deletion_recorded(self, session_id: str) -> bool:
+        return bool(archive_delete_phase(self.control_dir, session_id))
+
+    def _segment_target(self, connection, segment_id: str, generation: str):
+        """区間・世代・配信者の結び付きをまとめて確かめる。"""
+        seg = connection.execute(sa.select(segments).where(segments.c.id == segment_id)).first()
+        if seg is None or seg.state != "valid":
+            raise VoiceError(404, "録画の区間が見つかりません")
+        if not generation or speech_generation(seg) != generation:
+            raise VoiceError(409, "音声字幕が更新されています。画面を開き直してください")
+        recorded, account = self._account_of_session(connection, seg.session_id)
+        if recorded.ended_at is None and recorded.recording_state == "active":
+            raise VoiceError(409, "録画中は実行できません")
+        if account is None or account.speaker_profile_id is None:
+            raise VoiceError(409, "この録画のアカウントは配信者に結び付いていません")
+        profile = self._require_profile(connection, account.speaker_profile_id)
+        return seg, account, profile
+
+    def segment_state(self, segment_id: str) -> dict:
+        """タイムラインの表示用。録画のアカウント・配信者・登録数。推論はしない。"""
+        with self.engine.connect() as connection:
+            seg = connection.execute(sa.select(segments).where(segments.c.id == segment_id)).first()
+            if seg is None:
+                raise VoiceError(404, "録画の区間が見つかりません")
+            _recorded, account = self._account_of_session(connection, seg.session_id)
+            profile = None
+            if account is not None and account.speaker_profile_id is not None:
+                profile = connection.execute(sa.select(speaker_profiles).where(
+                    speaker_profiles.c.id == account.speaker_profile_id,
+                )).first()
+            rows = self._sample_rows(connection, profile.id) if profile is not None else []
+        return {
+            "streamer_id": account.id if account is not None else None,
+            "profile_id": profile.id if profile is not None else None,
+            "profile_name": profile.name if profile is not None else None,
+            "status": profile_status(rows),
+            "registered_cues": sorted({
+                row.source_cue for row in rows
+                if row.source_segment_id == segment_id
+                and row.source_transcript_generation == speech_generation(seg)
+            }),
+        }
+
+    # ------------------------------------------------------------------ 推論
+
+    def _worker_request(self, request: dict) -> dict:
+        return {
+            **request,
+            "pyannote_model_file": str(self.models.model_file_path(PYANNOTE)),
+            "pyannote_sha256": ALLOWED_MODELS[PYANNOTE]["sha256"]["onnx/model.onnx"],
+            "wespeaker_model_file": str(self.models.model_file_path(WESPEAKER)),
+            "wespeaker_sha256": MODEL_SHA256,
+        }
+
+    def _timeout(self) -> float:
+        return float(self.settings["subtitles"]["speech"]["advanced"]["worker_timeout_seconds"])
+
+    def _log_level(self) -> str:
+        return self.settings["recording"]["ffmpeg"]["log_level"]
+
+    def _run_worker(self, request: dict, base: Path) -> dict:
+        """隔離子プロセス（完全オフライン・CPU・低優先度）で推論する。"""
+        request = self._worker_request(request)
+        if self.worker_fn is not None:
+            status, payload, reason = self.worker_fn(request)
+        else:
+            status, payload, reason = self._run_subprocess(request, base)
+        if status != "ok" or payload is None:
+            raise VoiceError(409 if status == "blocked" else 500, reason or "声の照合に失敗しました")
+        return payload
+
+    def _run_subprocess(self, request: dict, base: Path) -> tuple[str, dict | None, str]:
+        req_file, out_file, err_file = base / "request.json", base / "result.json", base / "stderr.txt"
+        req_file.write_text(json.dumps(request), encoding="utf-8")
+        timeout = self._timeout()
+        deadline = time.monotonic() + timeout
+        job = Job()
+        try:
+            with err_file.open("wb") as stderr_fp:
+                proc = subprocess.Popen(
+                    [sys.executable, "-I", "-X", "utf8", "-m", "live_recorder_windows.profile_worker",
+                     str(req_file), str(out_file)],
+                    stdout=subprocess.DEVNULL, stderr=stderr_fp, env=child_environment(),
+                    creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS,
+                )
+                job.attach(proc)
+                while proc.poll() is None:
+                    if self._stop.is_set() or time.monotonic() >= deadline:
+                        job.close()
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                        if self._stop.is_set():
+                            return "failed", None, "停止要求により中断しました"
+                        return "failed", None, f"声の照合が期限（{int(timeout)}秒）を超過しました"
+                    self._stop.wait(0.1)
+        finally:
+            if job.handle:
+                job.close()
+        err_text = err_file.read_text(encoding="utf-8", errors="replace").strip() if err_file.is_file() else ""
+        if proc.returncode == 3:
+            return "blocked", None, stored_reason(err_text or "推論環境またはモデルが利用できません")
+        if proc.returncode != 0 or not out_file.is_file():
+            return "failed", None, stored_reason(err_text or f"声の照合エラー（終了コード {proc.returncode}）")
+        return "ok", json.loads(out_file.read_text(encoding="utf-8")), ""
+
+    def _work_area(self):
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        return tempfile.TemporaryDirectory(dir=self.work_dir, prefix=WORK_PREFIX, ignore_cleanup_errors=True)
+
+    def _extract(self, items: list[dict]) -> dict[int, dict]:
+        """`items`（key・seg・start_ms・end_ms）を切り出して特徴量を取る。出典を使えない件は結果に含めない。"""
+        results: dict[int, dict] = {}
+        tools = self.tools_fn()
+        with self._work_area() as tmpdir:
+            base = Path(tmpdir)
+            clips = []
+            for item in items:
+                seg = item["seg"]
+                clip = base / f"clip_{item['key']}.wav"
+                # 削除中の録画を開かないよう、試聴と同じくセッションのロック内で切り出す
+                with session_work_lock(seg.session_id):
+                    if self._deletion_recorded(seg.session_id):
+                        continue
+                    try:
+                        video = self._owned_video(seg)
+                        tools.extract_wav_slice(
+                            video, clip, item["start_ms"], item["end_ms"], 60.0, self._log_level(), stop=self._stop,
+                        )
+                    except MediaInterrupted:
+                        raise VoiceError(409, "停止要求により中断しました") from None
+                    except (VoiceError, OSError, RuntimeError, ValueError):
+                        continue
+                clips.append({"key": item["key"], "wav": str(clip)})
+            if not clips:
+                return results
+            payload = self._run_worker({"op": "extract", "clips": clips}, base)
+        for entry in payload.get("items", []):
+            results[int(entry["key"])] = entry
+        return results
+
+    # ------------------------------------------------------------------ 登録・再抽出
+
+    def register(self, segment_id: str, generation: str, cue_ids: list[int]) -> dict:
+        """利用者が試聴して確認した発話だけを、品質検査を通してプロファイルへ登録する。"""
+        if (not isinstance(cue_ids, list) or not 1 <= len(cue_ids) <= MAX_BATCH
+                or any(type(cid) is not int for cid in cue_ids) or len(set(cue_ids)) != len(cue_ids)):
+            raise VoiceError(422, f"登録する発話は1〜{MAX_BATCH}件を指定してください")
+        self._require_idle_storage()
+        self._require_models()
+        if not self._job.acquire(blocking=False):
+            raise VoiceError(409, "別の声の処理を実行中です。完了後に試してください")
+        try:
+            return self._register(segment_id, generation, cue_ids)
+        finally:
+            self._job.release()
+
+    def _register(self, segment_id: str, generation: str, cue_ids: list[int]) -> dict:
+        with self.engine.connect() as connection:
+            seg, account, profile = self._segment_target(connection, segment_id, generation)
+            existing = self._sample_rows(connection, profile.id)
+        self._owned_video(seg)
+        cues = {int(cue["index"]): cue for cue in read_transcript(seg) or []}
+        known = {(row.source_segment_id, row.source_start_ms, row.source_end_ms) for row in existing}
+        rejected: list[dict] = []
+        items: list[dict] = []
+        for cue_id in cue_ids:
+            cue = cues.get(cue_id)
+            if cue is None:
+                rejected.append({"cue_id": cue_id, "reason": "発話が見つかりません"})
+                continue
+            start, end = int(cue["start_ms"]), int(cue["end_ms"])
+            if (segment_id, start, end) in known:
+                rejected.append({"cue_id": cue_id, "reason": "登録済みです"})
+            elif not 0 < end - start <= MAX_SOURCE_MS:
+                rejected.append({"cue_id": cue_id, "reason": "長すぎる発話は登録できません（30秒まで）"})
+            elif len(existing) + len(items) >= MAX_SAMPLES:
+                rejected.append({"cue_id": cue_id, "reason": f"登録できるサンプルは{MAX_SAMPLES}件までです"})
+            else:
+                items.append({"key": cue_id, "seg": seg, "start_ms": start, "end_ms": end})
+        if not items:
+            return {"accepted": [], "rejected": rejected}
+
+        results = self._extract(items)
+        quality_cues, embeddings, halves, speech_ms, overlaps = {}, {}, {}, {}, {}
+        for item in items:
+            key = item["key"]
+            entry = results.get(key)
+            if entry is None:
+                rejected.append({"cue_id": key, "reason": "音声を取得できませんでした"})
+                continue
+            quality_cues[key] = {"start_ms": item["start_ms"], "end_ms": item["end_ms"]}
+            embeddings[key] = decode_vector(entry["embedding"])
+            speech_ms[key] = int(entry["speech_ms"])
+            overlaps[key] = float(entry["overlap_ratio"])
+            if entry.get("halves"):
+                halves[key] = (decode_vector(entry["halves"][0]), decode_vector(entry["halves"][1]))
+        new_keys = list(embeddings)
+        if not new_keys:
+            return {"accepted": [], "rejected": rejected}
+        # 一貫性は同じ録画の登録済みサンプルと比べる（録画が違うと本人でも類似度が下がるため）
+        current = [row for row in existing if _is_current(row)]
+        peers = [row for row in current if row.source_session_id == seg.session_id]
+        for offset, row in enumerate(peers, start=1):
+            key = -offset
+            quality_cues[key] = {"start_ms": 0, "end_ms": row.effective_speech_ms}
+            embeddings[key] = _vector(row)
+            speech_ms[key] = row.effective_speech_ms
+            overlaps[key] = row.overlap_ratio
+        issues = evaluate_sample_quality(
+            cues_by_id=quality_cues, sample_ids=list(embeddings), embeddings=embeddings, other_centroids=[],
+            subwindow_embeddings=halves,
+            ref_target=_centroid([_vector(row) for row in current]) if current else embeddings[new_keys[0]],
+            speech_ms=speech_ms, overlap_ratios=overlaps,
+        )
+        failed = {issue["cue_id"]: issue["reason"] for issue in issues if issue["cue_id"] in new_keys}
+        rejected += [{"cue_id": key, "reason": reason} for key, reason in failed.items()]
+        accepted = [key for key in new_keys if key not in failed]
+        if not accepted:
+            return {"accepted": [], "rejected": rejected}
+
+        by_key = {item["key"]: item for item in items}
+        now = _now()
+        with session_work_lock(seg.session_id):
+            if self._deletion_recorded(seg.session_id):
+                raise VoiceError(409, "アーカイブの削除処理が開始されているため登録できません")
+            with self.engine.begin() as connection:
+                fresh, _account, linked = self._segment_target(connection, segment_id, generation)
+                if linked.id != profile.id:
+                    raise VoiceError(409, "配信者の結び付きが変わりました。画面を開き直してください")
+                for key in accepted:
+                    blob = np.asarray(embeddings[key], dtype="<f4").tobytes()
+                    connection.execute(speaker_profile_samples.insert().values(
+                        id=uuid.uuid4().hex, profile_id=profile.id, embedding=blob,
+                        embedding_sha256=hashlib.sha256(blob).hexdigest(),
+                        model_sha256=MODEL_SHA256, feature_version=FEATURE_VERSION,
+                        source_streamer_id=account.id, source_session_id=fresh.session_id,
+                        source_segment_id=segment_id, source_segment_no=fresh.segment_no, source_cue=key,
+                        source_start_ms=by_key[key]["start_ms"], source_end_ms=by_key[key]["end_ms"],
+                        source_transcript_generation=generation, effective_speech_ms=speech_ms[key],
+                        overlap_ratio=overlaps[key], verified_at=now,
+                    ))
+                self._bump(connection, profile.id)
+        self.events.notify("streamers", "speech")
+        return {"accepted": accepted, "rejected": rejected}
+
+    def reextract(self, profile_id: str) -> dict:
+        """モデルが変わったサンプルを、出典の録画があるものだけ取り直す。"""
+        self._require_idle_storage()
+        self._require_models()
+        if not self._job.acquire(blocking=False):
+            raise VoiceError(409, "別の声の処理を実行中です。完了後に試してください")
+        try:
+            with self.engine.connect() as connection:
+                self._require_profile(connection, profile_id)
+                stale = [row for row in self._sample_rows(connection, profile_id) if not _is_current(row)]
+                sources = {
+                    row.id: row for row in connection.execute(sa.select(segments).where(
+                        segments.c.id.in_({row.source_segment_id for row in stale}),
+                    ))
+                }
+            items = [
+                {"key": index, "seg": sources[row.source_segment_id],
+                 "start_ms": row.source_start_ms, "end_ms": row.source_end_ms}
+                for index, row in enumerate(stale) if row.source_segment_id in sources
+            ]
+            results = self._extract(items) if items else {}
+            if results:
+                with self.engine.begin() as connection:
+                    self._require_profile(connection, profile_id)
+                    for index, entry in results.items():
+                        blob = np.asarray(decode_vector(entry["embedding"]), dtype="<f4").tobytes()
+                        connection.execute(speaker_profile_samples.update().where(
+                            speaker_profile_samples.c.id == stale[index].id,
+                        ).values(
+                            embedding=blob, embedding_sha256=hashlib.sha256(blob).hexdigest(),
+                            model_sha256=MODEL_SHA256, feature_version=FEATURE_VERSION,
+                            effective_speech_ms=int(entry["speech_ms"]),
+                            overlap_ratio=float(entry["overlap_ratio"]),
+                        ))
+                    self._bump(connection, profile_id)
+                self.events.notify("streamers", "speech")
+            return {"updated": len(results), "unavailable": len(stale) - len(results)}
+        finally:
+            self._job.release()
+
+    # ------------------------------------------------------------------ 候補の提示
+
+    def start_candidates(self, segment_id: str, generation: str) -> dict:
+        """区間の発話をプロファイルに近い順へ並べる処理を、背景で1件だけ始める。"""
+        self._require_idle_storage()
+        self._require_models()
+        with self.engine.connect() as connection:
+            seg, _account, profile = self._segment_target(connection, segment_id, generation)
+            rows = [row for row in self._sample_rows(connection, profile.id) if _is_current(row)]
+        if len(rows) < MIN_SAMPLES:
+            raise VoiceError(409, f"照合には確認済みのサンプルが{MIN_SAMPLES}件以上必要です（現在{len(rows)}件）")
+        self._owned_video(seg)
+        if self._deletion_recorded(seg.session_id):
+            raise VoiceError(409, "アーカイブの削除処理が開始されているため実行できません")
+        if not self._job.acquire(blocking=False):
+            state = self.candidate_state(segment_id, generation)
+            if state and state["state"] == "running":
+                return state
+            raise VoiceError(409, "別の声の処理を実行中です。完了後に試してください")
+        state = {"state": "running", "generation": generation, "profile_id": profile.id, "cue_ids": [], "error": None}
+        with self._state_lock:
+            self._candidates.pop(segment_id, None)
+            while len(self._candidates) >= MAX_CANDIDATE_RESULTS:
+                del self._candidates[next(iter(self._candidates))]
+            self._candidates[segment_id] = state
+        known = {(row.source_start_ms, row.source_end_ms) for row in rows if row.source_segment_id == segment_id}
+        centroid = _centroid([_vector(row) for row in rows])
+        try:
+            self._thread = threading.Thread(
+                target=self._rank, args=(seg, centroid, known, state), name="voice-candidates", daemon=True,
+            )
+            self._thread.start()
+        except RuntimeError:
+            self._job.release()
+            raise
+        self.events.notify("speech")
+        return dict(state)
+
+    def _rank(self, seg, centroid: np.ndarray, known: set[tuple[int, int]], state: dict) -> None:
+        try:
+            cues = read_transcript(seg) or []
+            overlapping = _overlapping_cue_indices(cues)
+            targets = [
+                {"index": int(cue["index"]), "start_ms": int(cue["start_ms"]), "end_ms": int(cue["end_ms"])}
+                for cue in cues
+                if int(cue["index"]) not in overlapping
+                and (int(cue["start_ms"]), int(cue["end_ms"])) not in known
+            ]
+            with self._work_area() as tmpdir:
+                base = Path(tmpdir)
+                wav = base / "segment_16k_mono.wav"
+                if self.work_dir.is_dir():
+                    needed = int(max(1, seg.duration_ms or 0)) * 32 + 64 * 1024 * 1024
+                    if shutil.disk_usage(self.work_dir).free < needed:
+                        raise VoiceError(409, "一時作業領域の空き容量が不足しています")
+                self.tools_fn().extract_wav(
+                    self._owned_video(seg), wav, min(self._timeout(), 300.0), self._log_level(), stop=self._stop,
+                )
+                payload = self._run_worker(
+                    {"op": "rank", "wav": str(wav), "cues": targets, "centroid": encode_vector(centroid)}, base,
+                )
+            if self._deletion_recorded(seg.session_id):
+                raise VoiceError(409, "アーカイブの削除処理が開始されたため中止しました")
+            update = {"state": "done", "cue_ids": [int(cid) for cid in payload.get("cue_ids", [])]}
+        except VoiceError as exc:
+            update = {"state": "failed", "error": exc.message}
+        except Exception as exc:  # 背景処理は画面へ理由を返して終わる
+            logger.warning("voice candidate search failed: %s", type(exc).__name__)
+            update = {"state": "failed", "error": "候補の抽出に失敗しました"}
+        finally:
+            self._job.release()
+        with self._state_lock:
+            state.update(update)
+        self.events.notify("speech")
+
+    def candidate_state(self, segment_id: str, generation: str | None) -> dict | None:
+        """直近の候補の結果。発話データか配信者の結び付きが変わった結果は返さない。"""
+        with self._state_lock:
+            state = self._candidates.get(segment_id)
+            state = dict(state) if state else None
+        if state is None or state["generation"] != generation:
+            return None
+        try:
+            current = self.segment_state(segment_id)
+        except VoiceError:
+            return None
+        if current["profile_id"] != state["profile_id"]:
+            return None
+        return state

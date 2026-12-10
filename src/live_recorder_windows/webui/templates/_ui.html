@@ -121,4 +121,5 @@
   </span>
 </nav>
 {% endmacro %}
-
+{# 声のプロファイルの状態。照合に使えるのは検査を通ったサンプルが必要件数以上のとき。 #}
+{% macro voice_status(status) %}{% if status.state == "ready" %}<span class="pill accent">利用可能</span>{% elif status.state == "mismatch" %}<span class="pill warn">要確認（モデル不一致）</span>{% elif status.state == "building" %}<span class="pill warn">構築中 {{ status.usable }}/{{ status.required }}</span>{% else %}<span class="chip chip-idle">未登録</span>{% endif %}{% endmacro %}

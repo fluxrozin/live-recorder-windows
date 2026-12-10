@@ -32,7 +32,7 @@ from . import retitle as retitle_svc
 from . import settings_meta as meta
 from . import streamers as streamer_svc
 from .configuration import CHOICES, configured_path, normalize_operating_config, read_toml, validate
-from .database import app_state, broadcasts, comments, segments, sessions, streamers
+from .database import app_state, broadcasts, comments, segments, sessions, speaker_profiles, streamers
 from .extended_ass_view import EVENT_OPS, EVENT_SPEAKERS, is_valid_speaker_filter
 from .files import checked_local_path
 from .folder_dialog import FolderDialogBusy, pick_folder
@@ -44,7 +44,9 @@ from .recorder import METRICS_INTERVAL_MS, MODE_LABEL, REQUEST_ID, SERVICE_LABEL
 from .runtime import Busy
 from .secrets_env import ALL_LABELS, LABELS, SPEECH_LABELS, SecretEnvironmentLocked, SecretUnavailable
 from .streamers import StreamerError, avatar_mark
+from .subtitles import EXTENDED_ASS_SAMPLE_SHORT_MS, read_transcript
 from .tiktok import USER_NOT_FOUND_REASON
+from .voice_profiles import VoiceError
 
 
 def _capacity_shares(sizes: list[int], total: int, units: int = 10000) -> list[int]:
@@ -75,6 +77,7 @@ ROOT = Path(__file__).with_name("webui")
 GIB = 1024**3
 MAX_BODY = 1024 * 1024
 SESSION_ID = re.compile(r"[0-9a-f]{32}")
+VOICE_ID = re.compile(r"[0-9a-f]{32}")
 # 実区間IDはセッション32桁 + "_" + 試行32桁で65文字。
 SEGMENT_ID = re.compile(r"[A-Za-z0-9_-]{8,65}")
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -484,6 +487,8 @@ class Web:
         for path, handler in {
             "/": self.dashboard, "/streamers": self.streamers_page, "/recordings": self.recordings,
             "/streamers/{streamer_id}": self.streamer_detail_page,
+            "/streamers/profiles/{profile_id}": self.profile_page,
+            "/partials/streamers/profiles/{profile_id}/panel": self.partial_profile_panel,
             "/partials/streamers/{streamer_id}/panel": self.partial_streamer_panel,
             "/search": self.subtitle_search_page,
             "/recordings/{session_id}/timeline": self.recording_timeline,
@@ -531,6 +536,19 @@ class Web:
         app.add_api_route("/api/v1/streamers/order", self.api_streamers_order, methods=["PUT"])
         app.add_api_route("/api/v1/streamers/order-mode", self.api_streamers_order_mode, methods=["PUT"])
         app.add_api_route("/api/v1/streamers/{streamer_id}/check", self.api_streamer_check, methods=["POST"])
+        app.add_api_route("/api/v1/voice-profiles", self.api_profile_create, methods=["POST"], status_code=201)
+        app.add_api_route("/api/v1/voice-profiles/{profile_id}", self.api_profile_rename, methods=["PATCH"])
+        app.add_api_route("/api/v1/voice-profiles/{profile_id}", self.api_profile_delete, methods=["DELETE"])
+        app.add_api_route("/api/v1/voice-profiles/{profile_id}/samples/{sample_id}", self.api_sample_delete, methods=["DELETE"])
+        app.add_api_route("/api/v1/voice-profiles/{profile_id}/reextract", self.api_profile_reextract, methods=["POST"])
+        app.add_api_route("/api/v1/streamers/{streamer_id}/profile", self.api_streamer_link, methods=["PUT"])
+        app.add_api_route("/api/v1/streamers/{streamer_id}/profile", self.api_streamer_unlink, methods=["DELETE"])
+        app.add_api_route("/api/v1/segments/{segment_id}/voice-samples", self.api_voice_register, methods=["POST"])
+        app.add_api_route("/api/v1/segments/{segment_id}/voice-candidates", self.api_voice_candidates, methods=["POST"], status_code=202)
+        app.add_api_route(
+            "/api/v1/voice-samples/{sample_id}/preview", self.api_voice_sample_preview,
+            methods=["GET"], response_class=Response,
+        )
         app.add_api_route("/api/v1/segments/{segment_id}/comment-srt", self.api_regen_comment_srt, methods=["POST"])
         app.add_api_route("/api/v1/segments/{segment_id}/comment-sync", self.api_save_comment_sync, methods=["POST"])
         app.add_api_route("/api/v1/segments/{segment_id}/speech-srt", self.api_export_speech_srt, methods=["POST"])
@@ -763,6 +781,13 @@ class Web:
             return platform, account, True
         return (chosen_platform or platform), account, False
 
+    def profile_choices(self) -> list[dict]:
+        """録画の絞り込みに足す、アカウントを結び付けた配信者。"""
+        return [
+            {"value": f"profile/{item['id']}", "label": f"{item['name']}（配信者・全アカウント）"}
+            for item in self.service.voices.list_profiles() if item["accounts"]
+        ]
+
     def broadcaster_choices(self, selected: str = "") -> list[dict]:
         """セッションが残る配信者。登録、一覧から外した人、インスタント録画だけの人をサービスとIDで一件にする。"""
         stmt = (
@@ -781,7 +806,7 @@ class Web:
         stmt = stmt.where(broadcasts.c.platform.in_(allowed))
         with self.service.engine.connect() as connection:
             rows = [tuple(row) for row in connection.execute(stmt).all()]
-            if selected and selected not in {f"{p}/{a}" for p, a, _ in rows}:
+            if selected and not selected.startswith("profile/") and selected not in {f"{p}/{a}" for p, a, _ in rows}:
                 # 配信者一覧の「履歴」など、録画の無い配信者が選ばれたときも登録の表示名で一件にする。
                 try:
                     platform, account = self._split_broadcaster(selected)
@@ -1150,10 +1175,13 @@ class Web:
         since, until = self._date_range_utc(today.isoformat(), today.isoformat())
         with self.service.engine.connect() as connection:
             names = {
-                (row.platform, row.normalized_id): row.display_name
+                (row.platform, row.normalized_id): row.profile_name or row.display_name
                 for row in connection.execute(sa.select(
                     streamers.c.platform, streamers.c.normalized_id, streamers.c.display_name,
-                )).all()
+                    speaker_profiles.c.name.label("profile_name"),
+                ).select_from(streamers.outerjoin(
+                    speaker_profiles, streamers.c.speaker_profile_id == speaker_profiles.c.id,
+                ))).all()
             }
             today_records = connection.scalar(sa.select(sa.func.count()).select_from(sessions).where(
                 sessions.c.started_at >= since, sessions.c.started_at < until, sessions.c.recording_state == "valid",
@@ -1304,7 +1332,9 @@ class Web:
                     broadcasts.c.platform, broadcasts.c.account,
                 )).all()
             }
+        profile_names = {item["id"]: item["name"] for item in self.service.voices.list_profiles()}
         for row in rows:
+            row["profile_name"] = profile_names.get(row.get("speaker_profile_id"))
             row["recordings"] = recordings.get((row["platform"], row["normalized_id"]), 0)
             act = active_map.get((row["platform"], row["normalized_id"]))
             row["active_session"] = act
@@ -1336,8 +1366,19 @@ class Web:
         for h in history:
             h["people"] = people.get(h["id"], 0)
             h["speed"] = comment_stats.per_minute(h["comments"] or 0, h["duration_ms"])
+        profiles = self.service.voices.list_profiles()
         return {
             "r": row, "history": history,
+            "profile": next((item for item in profiles if item["id"] == row["speaker_profile_id"]), None),
+            "profiles": profiles,
+            # 正規IDか表示名が同じアカウントを持つ配信者は、候補として示すだけにする
+            "profile_hints": [] if row["speaker_profile_id"] else [
+                item for item in profiles if any(
+                    other["normalized_id"].casefold() == row["normalized_id"].casefold()
+                    or other["display_name"].casefold() == row["display_name"].casefold()
+                    for other in item["accounts"]
+                )
+            ],
             "stats": self.recorder.broadcaster_stats(row["platform"], row["normalized_id"]),
             "regulars": comment_stats.regulars(self.service.engine, row["platform"], row["normalized_id"]),
         }
@@ -1356,6 +1397,43 @@ class Web:
             return HTMLResponse('<div class="empty-state"><b>この配信者は一覧にありません</b>'
                                 '<a href="/streamers">選択を外す</a></div>')
         return self.render("_streamer_panel.html", **model)
+
+    def _profile_model(self, profile_id: str) -> dict | None:
+        if not VOICE_ID.fullmatch(profile_id):
+            return None
+        try:
+            profile = self.service.voices.profile(profile_id)
+        except VoiceError:
+            return None
+        accounts = profile["accounts"]
+        self._decorate_streamers(accounts)
+        total = dict.fromkeys(("sessions", "recorded", "duration_ms", "size_bytes", "comments"), 0)
+        for account in accounts:
+            account["stats"] = self.recorder.broadcaster_stats(account["platform"], account["normalized_id"])
+            for key in total:
+                total[key] += account["stats"][key] or 0
+        listed, _ = streamer_svc.list_streamers(self.service.engine)
+        suggestions = self.service.voices.suggestions(accounts)
+        suggested = {row["id"] for row in suggestions}
+        return {
+            "p": profile, "total": total, "suggestions": suggestions,
+            "linkable": [row for row in listed if row["speaker_profile_id"] is None and row["id"] not in suggested],
+        }
+
+    async def profile_page(self, profile_id: str, request: Request):
+        """配信者の直接URLは、一覧と右の配信者パネルを返す。"""
+        model = await asyncio.to_thread(self._profile_model, profile_id)
+        if model is None:
+            return self.error_page(404, "対象の配信者が見つかりません")
+        return self.render("streamers.html", **self.frame("users", "配信者", page_title=f"{model['p']['name']} | 配信者"),
+                           **self.streamers_model(request), panel=None, profile_panel=model)
+
+    async def partial_profile_panel(self, profile_id: str):
+        model = await asyncio.to_thread(self._profile_model, profile_id)
+        if model is None:
+            return HTMLResponse('<div class="empty-state"><b>この配信者はありません</b>'
+                                '<a href="/streamers">選択を外す</a></div>')
+        return self.render("_profile_panel.html", **model)
 
     async def streamers_page(self, request: Request):
         return self.render("streamers.html", **self.frame("users", "配信者"), **self.streamers_model(request), panel=None)
@@ -1393,11 +1471,23 @@ class Web:
         filters = self._history_filters(request)
         from_utc, to_utc = self._date_range_utc(filters["date_from"], filters["date_to"])
         page, size = filters["page"], filters["page_size"]
-        query_platform, account_id, blocked = self._narrow_broadcaster(filters["platform"], filters["account"])
+        profile_filter = filters["account"].removeprefix("profile/") if filters["account"].startswith("profile/") else ""
+        if profile_filter:
+            if not VOICE_ID.fullmatch(profile_filter):
+                raise Rejected(422, "配信者の指定が不正です")
+            query_platform, account_id, blocked = filters["platform"], "", False
+        else:
+            query_platform, account_id, blocked = self._narrow_broadcaster(filters["platform"], filters["account"])
         narrowed = {
             "account": account_id or None, "state": filters["state"] or None, "q": filters["q"] or None,
             "date_from_utc": from_utc, "date_to_utc": to_utc,
         }
+        if profile_filter:
+            narrowed["accounts"] = [
+                (row["platform"], row["normalized_id"])
+                for item in self.service.voices.list_profiles() if item["id"] == profile_filter
+                for row in item["accounts"]
+            ]
         if blocked:
             rows, total, need_counts = [], 0, {"": 0, "attention": 0, "active": 0}
         else:
@@ -1411,7 +1501,7 @@ class Web:
             "pages": max(1, math.ceil(total / size)), "need_counts": need_counts,
             "filtered": bool(filters["platform"] or filters["mode"] or filters["account"] or filters["state"]
                              or filters["q"] or filters["need"] or filters["date_from"] or filters["date_to"]),
-            "broadcasters": self.broadcaster_choices(filters["account"]),
+            "broadcasters": [*self.profile_choices(), *self.broadcaster_choices(filters["account"])],
         }
 
     async def recordings(self, request: Request):
@@ -1784,6 +1874,7 @@ class Web:
                         if hasattr(source, key):
                             row[key] = getattr(source, key)
                 row.pop("author_row", None)
+        voice = self._voice_model(segment_id, timeline.get("speech_generation"))
         segment = timeline["segment"]
         try:
             segment_start = datetime.fromisoformat(segment["started_at"])
@@ -1804,7 +1895,7 @@ class Web:
         total = ext_view["ext_total"] if extended else timeline["total"]
         return {
             **timeline, **ext_view, "segment_id": segment_id, "q": q, "kind": kind, "page": page, "size": size,
-            "view": view, "speaker": speaker, "op": op,
+            "view": view, "speaker": speaker, "op": op, "voice": voice,
             "prev_segment": siblings[position - 1] if position else None,
             "next_segment": siblings[position + 1] if position is not None and position + 1 < len(siblings) else None,
             "pages": max(1, math.ceil(total / size)), "can_save": can_save,
@@ -1812,6 +1903,29 @@ class Web:
             "previewing_offset": previewing_offset,
             "previewing_shifts": previewing_shifts,
         }
+
+    def _voice_model(self, segment_id: str, generation: str | None) -> dict:
+        """配信者プロファイルの状況と候補。推論はせず、利用者が始めた結果だけを表示する。"""
+        voices = self.service.voices
+        voice = voices.segment_state(segment_id)
+        job = voices.candidate_state(segment_id, generation)
+        voice.update(job=job, candidates=[])
+        if job and job["state"] == "done":
+            with self.service.engine.connect() as connection:
+                seg = connection.execute(sa.select(segments).where(segments.c.id == segment_id)).first()
+            cues = {int(cue["index"]): cue for cue in read_transcript(seg) or []}
+            for cue_id in job["cue_ids"]:
+                cue = cues.get(cue_id)
+                if cue is None:
+                    continue
+                start, end = int(cue["start_ms"]), int(cue["end_ms"])
+                voice["candidates"].append({
+                    "cue_index": cue_id, "start_ms": start, "end_ms": end, "duration_ms": end - start,
+                    "short_for_sample": end - start < EXTENDED_ASS_SAMPLE_SHORT_MS,
+                    "text": str(cue["text"]).replace("\r", " ").replace("\n", " "),
+                    "registered": cue_id in voice["registered_cues"],
+                })
+        return voice
 
     # ------------------------------------------------------------ 録画詳細：タイムライン
     def _timeline_segments(self, session_id: str) -> list[dict] | None:
@@ -1870,7 +1984,10 @@ class Web:
 
     async def partial_timeline_status(self, session_id: str, request: Request):
         part = request.query_params.get("part") or ""
-        templates = {"": "_subtitle_viewer_status.html", "sync": "_subtitle_sync_basis.html", "ext": "_subtitle_ext_status.html"}
+        templates = {
+            "": "_subtitle_viewer_status.html", "sync": "_subtitle_sync_basis.html", "ext": "_subtitle_ext_status.html",
+            "voice": "_subtitle_voice_status.html",
+        }
         if part not in templates:
             raise Rejected(422, "表示の指定が不正です")
         model = await asyncio.to_thread(self._timeline_model, session_id, request, include_rows=(part == "sync"))
@@ -2602,6 +2719,76 @@ class Web:
         if check_only:
             return Response(status_code=204)
         return Response(audio, media_type="audio/wav", headers={"Accept-Ranges": "none"})
+
+    # ------------------------------------------------------------ 配信者プロファイル
+    async def _voice(self, fn, *args):
+        try:
+            return await asyncio.to_thread(fn, *args)
+        except VoiceError as exc:
+            raise Rejected(exc.status, exc.message) from None
+
+    @staticmethod
+    def _voice_id(value: str) -> str:
+        if not VOICE_ID.fullmatch(value):
+            raise Rejected(404, "対象が見つかりません")
+        return value
+
+    async def _voice_body(self, request: Request, required: set[str], optional: set[str] = frozenset()) -> dict:
+        body = await self.read_json(request)
+        if not required <= set(body) or not set(body) <= required | optional:
+            raise Rejected(422, "指定できない項目があるか、必要な項目がありません")
+        return body
+
+    async def api_profile_create(self, request: Request):
+        body = await self._voice_body(request, {"streamer_id"}, {"name"})
+        if type(body["streamer_id"]) is not int:
+            raise Rejected(422, "アカウントの指定が不正です")
+        profile_id = await self._voice(self.service.voices.create, body.get("name"), body["streamer_id"])
+        return {"id": profile_id}
+
+    async def api_profile_rename(self, profile_id: str, request: Request):
+        body = await self._voice_body(request, {"name"})
+        await self._voice(self.service.voices.rename, self._voice_id(profile_id), body["name"])
+        return {"id": profile_id}
+
+    async def api_profile_delete(self, profile_id: str, request: Request):
+        await self._voice(self.service.voices.delete, self._voice_id(profile_id))
+        return {"deleted": True}
+
+    async def api_sample_delete(self, profile_id: str, sample_id: str, request: Request):
+        await self._voice(self.service.voices.delete_sample, self._voice_id(profile_id), self._voice_id(sample_id))
+        return {"deleted": True}
+
+    async def api_profile_reextract(self, profile_id: str, request: Request):
+        return await self._voice(self.service.voices.reextract, self._voice_id(profile_id))
+
+    async def api_streamer_link(self, streamer_id: int, request: Request):
+        body = await self._voice_body(request, {"profile_id"})
+        if not isinstance(body["profile_id"], str):
+            raise Rejected(422, "配信者の指定が不正です")
+        await self._voice(self.service.voices.link, streamer_id, self._voice_id(body["profile_id"]))
+        return {"profile_id": body["profile_id"]}
+
+    async def api_streamer_unlink(self, streamer_id: int, request: Request):
+        await self._voice(self.service.voices.unlink, streamer_id)
+        return {"profile_id": None}
+
+    async def api_voice_register(self, segment_id: str, request: Request):
+        body = await self._voice_body(request, {"speech_generation", "cue_ids"})
+        if not SEGMENT_ID.fullmatch(segment_id) or not isinstance(body["speech_generation"], str):
+            raise Rejected(422, "区間か発話の指定が不正です")
+        return await self._voice(self.service.voices.register, segment_id, body["speech_generation"], body["cue_ids"])
+
+    async def api_voice_candidates(self, segment_id: str, request: Request):
+        body = await self._voice_body(request, {"speech_generation"})
+        if not SEGMENT_ID.fullmatch(segment_id) or not isinstance(body["speech_generation"], str):
+            raise Rejected(422, "区間の指定が不正です")
+        state = await self._voice(self.service.voices.start_candidates, segment_id, body["speech_generation"])
+        return {"state": state["state"]}
+
+    async def api_voice_sample_preview(self, sample_id: str, request: Request):
+        source = await self._voice(self.service.voices.sample_source, self._voice_id(sample_id))
+        return await self._preview_response(request, self.service.subtitles.range_preview, *source)
 
     async def api_retry_failed_speech(self, request: Request):
         return await asyncio.to_thread(self.service.subtitles.retry_failed_speech)

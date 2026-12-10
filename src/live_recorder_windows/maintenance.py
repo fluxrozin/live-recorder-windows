@@ -32,6 +32,9 @@ from .database import (
     retry_budgets,
     segments,
     sessions,
+    speaker_profile_samples,
+    speaker_profiles,
+    streamers,
     verify_existing_schema,
 )
 from .files import (
@@ -129,6 +132,56 @@ def archive_delete_phase(control_dir: Path, session_id: str) -> str | None:
         phase = "phase" if "phase" in columns else "'completed'"
         row = db.execute(f"SELECT {phase} FROM deleted_archives WHERE session_id = ?", (session_id,)).fetchone()
         return row[0] if row else None
+
+
+def _ensure_deleted_voice_table(db) -> None:
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS deleted_voice_data("
+        "kind TEXT NOT NULL, id TEXT NOT NULL, deleted_at TEXT NOT NULL, PRIMARY KEY (kind, id))"
+    )
+
+
+def record_deleted_voice(control_dir: Path, kind: str, ids: list[str]) -> None:
+    """削除した配信者プロファイル・声のサンプルのIDだけを残し、DBの復元で戻らないようにする。"""
+    if kind not in ("profile", "sample"):
+        raise ValueError("unknown voice data kind")
+    path = _preservation_path(control_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    now = datetime.now(UTC).isoformat()
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("PRAGMA synchronous=FULL")
+        _ensure_deleted_voice_table(db)
+        db.executemany(
+            "INSERT OR IGNORE INTO deleted_voice_data(kind, id, deleted_at) VALUES (?, ?, ?)",
+            [(kind, item, now) for item in ids],
+        )
+
+
+def list_deleted_voice(control_dir: Path, kind: str) -> set[str]:
+    path = _preservation_path(control_dir)
+    if not path.is_file():
+        return set()
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'deleted_voice_data'").fetchone():
+            return set()
+        return {row[0] for row in db.execute("SELECT id FROM deleted_voice_data WHERE kind = ?", (kind,))}
+
+
+def purge_deleted_voice(connection, control_dir: Path) -> int:
+    """復元したDBから、削除済みの配信者プロファイルと声のサンプルを除く。"""
+    purged = 0
+    samples = list_deleted_voice(control_dir, "sample")
+    if samples:
+        purged += connection.execute(
+            speaker_profile_samples.delete().where(speaker_profile_samples.c.id.in_(samples))
+        ).rowcount
+    profiles = list_deleted_voice(control_dir, "profile")
+    if profiles:
+        connection.execute(
+            streamers.update().where(streamers.c.speaker_profile_id.in_(profiles)).values(speaker_profile_id=None)
+        )
+        purged += connection.execute(speaker_profiles.delete().where(speaker_profiles.c.id.in_(profiles))).rowcount
+    return purged
 
 
 def is_retention_expansion(
@@ -1159,6 +1212,7 @@ def _execute_stopped_restore_locked(
                         purged = len(existing)
 
                 preserved_suppressions, preserved_budgets = _preserve_capture_guards(conn, live_broadcasts, live_budgets)
+                purge_deleted_voice(conn, target.control)
 
                 # 設定変更前の媒体はセッションに固定されたフォルダに残る。
                 # 固定フォルダを持たない旧レコードは現在の録画ルートの配下だけ確認する。

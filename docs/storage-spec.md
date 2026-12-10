@@ -571,6 +571,17 @@ TikTokの種別付きIDは既存の外部ID列に保持し、実Room IDは別列
 
 構造化ログファイルの行は別に読み、両者を時刻順に並べて表示します。同じ失敗をログ行と失敗記録で二重に数えません。本文から対象配信者・セッションIDを推測して関連付けず、記録済みのID（`session=`・segment id）だけで対応付けます。同一障害の集約（最初／最後の発生・回復時刻・発生数）は現行では持ちません。トレイ通知はDBへ保存せず、メモリ上の直近分を `GET /api/v1/health` の `notices` で渡します（要求§18.3）。
 
+<a id="d-speaker-profiles"></a>
+
+### 配信者プロファイル（`speaker_profiles`・`speaker_profile_samples`、revision 0012）
+
+対象と安全条件は[拡張ASS仕様の配信者プロファイル](extended-ass-spec.md#speaker-profile-candidates)を正とする。
+
+- `speaker_profiles`：サービス横断の配信者（id、名前、版、作成・更新時刻）。`streamers.speaker_profile_id`（NULL可）がアカウントの結び付きで、配信者の削除ではNULLに戻る。
+- `speaker_profile_samples`：特徴量（float32のblobとSHA-256）、モデルのSHA-256、特徴量の版、出典（アカウント・セッション・区間・区間番号・cue・媒体時刻・入力世代）、有効発話長、重なり率、確認日時。出典の録画を削除してもサンプルは残し、試聴・再抽出ができないことを示す。
+- 業務DBに置くためバックアップに含まれる。削除（配信者・サンプル）は、`control/preservation.sqlite3` の `deleted_voice_data`（種別・ID・削除日時だけ）へ先に記録してから物理削除する。停止中の復元は交換前にこの記録を適用し、削除した特徴量を戻さない。
+- 音声は保存しない。推論の一時ファイル（`.voice-profile-*`）は処理後に消し、異常終了で残ったものは次の起動で消す。
+
 <a id="d-9-11"></a>
 
 ### 9.11 deletion_operations

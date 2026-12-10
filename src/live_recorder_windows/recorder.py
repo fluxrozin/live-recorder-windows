@@ -846,6 +846,7 @@ class Recorder:
         *, account: str | None = None, state: str | None = None, q: str | None = None, need: str | None = None,
         date_from: str | None = None, date_to: str | None = None,
         date_from_utc: str | None = None, date_to_utc: str | None = None,
+        accounts: list[tuple[str, str]] | None = None,
     ) -> tuple[list[dict], int]:
         seg_agg = (
             sa.select(
@@ -901,7 +902,7 @@ class Recorder:
         )
         count = self._history_count_query()
         conditions = self._history_conditions(
-            platform, mode, account=account, state=state, q=q, need=need,
+            platform, mode, account=account, state=state, q=q, need=need, accounts=accounts,
             date_from=date_from, date_to=date_to, date_from_utc=date_from_utc, date_to_utc=date_to_utc,
         )
         for cond in conditions:
@@ -923,6 +924,7 @@ class Recorder:
         q: str | None = None, need: str | None = None,
         date_from: str | None = None, date_to: str | None = None,
         date_from_utc: str | None = None, date_to_utc: str | None = None,
+        accounts: list[tuple[str, str]] | None = None,
     ) -> list:
         conditions = []
         if platform:
@@ -931,6 +933,12 @@ class Recorder:
             conditions.append(sessions.c.mode == mode)
         if account:
             conditions.append(broadcasts.c.account == account)
+        if accounts is not None:
+            # 配信者で絞り込む：結び付いたアカウントのいずれかの録画（0件なら何も出さない）
+            conditions.append(sa.or_(sa.false(), *(
+                sa.and_(broadcasts.c.platform == item_platform, broadcasts.c.account == item_account)
+                for item_platform, item_account in accounts
+            )))
         if state:
             conditions.append(sessions.c.recording_state == state)
         if q:
