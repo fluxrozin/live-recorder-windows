@@ -356,7 +356,10 @@ def test_http_routes_pages_and_filter(env):
     assert "配信者B" in account.text and "data-profile-unlink" in account.text
     page = client.get(f"/streamers/profiles/{profile_id}")
     assert page.status_code == 200 and "声のプロファイル" in page.text and "構築中 1/10" in page.text
-    assert client.get(f"/partials/streamers/profiles/{profile_id}/panel").status_code == 200
+    panel = client.get(f"/partials/streamers/profiles/{profile_id}/panel")
+    assert panel.status_code == 200
+    # 録画の時間帯は直接URL（一覧に含める描画）と部分更新の両方に出る
+    assert "録画の時間帯" in page.text and "録画の時間帯" in panel.text
     assert client.get(f"/streamers/profiles/{'0' * 32}").status_code == 404
     timeline = client.get(f"/recordings/{'a' * 32}/timeline")
     assert timeline.status_code == 200 and "data-voice-register" in timeline.text

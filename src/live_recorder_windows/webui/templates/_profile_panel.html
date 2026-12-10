@@ -21,6 +21,31 @@
     <div><span class="k">コメント</span><span class="v">{{ total.comments|num }}</span></div>
   </section>
 
+  {% if heatmap.max %}
+  {% set days = "日月火水木金土" %}
+  <section class="section" aria-labelledby="pf-heat-title">
+    <div class="section-head"><h2 id="pf-heat-title">録画の時間帯</h2></div>
+    <div class="card pf-heat">
+      <table>
+        <caption class="sr-only">曜日と時間帯ごとの録画回数。同じ日・同じ時間帯の重なりは1回。</caption>
+        <thead>
+          <tr><td></td>{% for hour in range(24) %}<th scope="col">{% if hour % 6 == 0 %}<span aria-hidden="true">{{ hour }}</span>{% endif %}<span class="sr-only">{{ hour }}時台</span></th>{% endfor %}</tr>
+        </thead>
+        <tbody>
+          {% for row in heatmap.counts %}
+          {% set day = days[loop.index0] %}
+          <tr><th scope="row"><span aria-hidden="true">{{ day }}</span><span class="sr-only">{{ day }}曜</span></th>{% for n in row %}{% set label = day ~ "曜 " ~ loop.index0 ~ "時台：" ~ (n|num) ~ "回" %}<td class="heat-{{ (n * 4 + heatmap.max - 1) // heatmap.max }}" title="{{ label }}"><span class="sr-only">{{ label }}</span></td>{% endfor %}</tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      <div class="pf-heat-foot sub muted">
+        <span>同じ日・同じ時間帯の重なりは1回</span>
+        <span class="pf-heat-legend">少ない<span aria-hidden="true">{% for level in range(5) %}<i class="heat-{{ level }}"></i>{% endfor %}</span>多い</span>
+      </div>
+    </div>
+  </section>
+  {% endif %}
+
   <section class="section" aria-labelledby="pf-voice-title">
     <div class="section-head"><h2 id="pf-voice-title">声のプロファイル</h2>{{ ui.voice_status(p.status) }}</div>
     <section class="card facts" aria-label="声のサンプル">

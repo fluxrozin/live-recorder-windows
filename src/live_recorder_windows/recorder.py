@@ -10,7 +10,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from uuid import uuid4
 
@@ -59,6 +59,30 @@ INSTANT_SECONDS = 24 * 3600
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{8,64}", re.ASCII)
 SERVICE_LABEL = {"twitcasting": "ツイキャス", "tiktok": "TikTok", "fixture": "ローカル試験入力"}
 MODE_LABEL = {"instant": "手動", "auto": "自動"}
+
+
+def heatmap_counts(spans, zone: tzinfo) -> dict:
+    """録画の(開始, 終了)から、曜日（0=日〜6=土）×時刻（0〜23時台）の回数と最大値を返す。
+
+    1本の録画が1分以上かかった時間帯を数える。同じ日・同じ時間帯に重なる録画（再接続の分割、
+    複数アカウントの同時配信）は1回にまとめる。
+    """
+    slots = set()
+    for started, ended in spans:
+        # 夏時間などでも実時間で進むよう、UTCで区切る
+        cursor, end = started.astimezone(UTC), ended.astimezone(UTC)
+        while cursor < end:
+            local = cursor.astimezone(zone)
+            next_hour = cursor + timedelta(hours=1) - timedelta(
+                minutes=local.minute, seconds=local.second, microseconds=local.microsecond,
+            )
+            if min(next_hour, end) - cursor >= timedelta(minutes=1):
+                slots.add((local.date(), local.hour))
+            cursor = next_hour
+    counts = [[0] * 24 for _ in range(7)]
+    for day, hour in slots:
+        counts[day.isoweekday() % 7][hour] += 1
+    return {"counts": counts, "max": max(map(max, counts))}
 
 
 class Rejected(Exception):
@@ -1024,6 +1048,20 @@ class Recorder:
             "average_ms": duration // recorded if recorded and duration is not None else None,
             "comments": saved, "first_started_at": first, "latest_started_at": latest,
         }
+
+    def activity_heatmap(self, accounts: list[tuple[str, str]], zone: tzinfo) -> dict:
+        """アカウント群（サービス, ID）の終了した録画を、曜日×時刻の回数にまとめる。全期間。"""
+        owned = sa.or_(sa.false(), *(
+            sa.and_(broadcasts.c.platform == platform, broadcasts.c.account == account)
+            for platform, account in accounts
+        ))
+        with self.engine.connect() as connection:
+            rows = connection.execute(sa.select(sessions.c.started_at, sessions.c.ended_at).select_from(
+                sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id),
+            ).where(owned, sessions.c.ended_at.is_not(None))).all()
+        return heatmap_counts(
+            ((datetime.fromisoformat(started), datetime.fromisoformat(ended)) for started, ended in rows), zone,
+        )
 
     def detail(self, session_id: str) -> dict | None:
         with self.engine.connect() as connection:

@@ -41,7 +41,7 @@
   </div>
   <aside class="card sidepanel" id="streamer-panel"{% if panel %} data-region="streamer-panel" data-on="streamers sessions history speech" data-src="/partials/streamers/{{ panel.r.id }}/panel" aria-label="{{ panel.r.display_name }} の詳細"{% elif profile_panel %} data-region="streamer-panel" data-on="streamers sessions history speech" data-src="/partials/streamers/profiles/{{ profile_panel.p.id }}/panel" aria-label="{{ profile_panel.p.name }} の詳細"{% else %} hidden{% endif %}>
     {% if panel %}{% with r=panel.r, history=panel.history, stats=panel.stats, regulars=panel.regulars, profile=panel.profile, profiles=panel.profiles, profile_hints=panel.profile_hints %}{% include "_streamer_panel.html" %}{% endwith %}
-    {% elif profile_panel %}{% with p=profile_panel.p, total=profile_panel.total, suggestions=profile_panel.suggestions, linkable=profile_panel.linkable %}{% include "_profile_panel.html" %}{% endwith %}{% endif %}
+    {% elif profile_panel %}{% with p=profile_panel.p, total=profile_panel.total, suggestions=profile_panel.suggestions, linkable=profile_panel.linkable, heatmap=profile_panel.heatmap %}{% include "_profile_panel.html" %}{% endwith %}{% endif %}
   </aside>
   <a class="scrim" href="/streamers?{{ qs(base_q, view=view) }}" data-panel-close aria-label="詳細を閉じる"></a>
 </div>

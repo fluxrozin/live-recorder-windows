@@ -1434,6 +1434,9 @@ class Web:
         suggested = {row["id"] for row in suggestions}
         return {
             "p": profile, "total": total, "suggestions": suggestions,
+            "heatmap": self.recorder.activity_heatmap(
+                [(account["platform"], account["normalized_id"]) for account in accounts], self.zone(),
+            ),
             "linkable": [row for row in listed if row["speaker_profile_id"] is None and row["id"] not in suggested],
         }
 
