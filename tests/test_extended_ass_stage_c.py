@@ -237,6 +237,53 @@ def test_localize_split_candidates_snaps_to_changepoint_and_rejects_flat_or_far(
     ) == []
 
 
+def test_split_expands_space_inside_word_and_snaps_trailing_chars_to_space():
+    """語内部の空白展開・空白境界の緩和スナップ・直近空白へのテキスト吸着（planA-e8）を検証する。"""
+    # 1) 1語トークン内部に空白がある場合も文字数比で按分展開し、空白位置を natural_break 候補にする
+    cue = {"index": 475, "start_ms": 0, "end_ms": 7000, "text": "今多分誰も見てない タコピースクイーズ"}
+    words = [
+        {"start_ms": 0, "end_ms": 1100, "word": "今多分誰も見て"},
+        {"start_ms": 1100, "end_ms": 3340, "word": "ない タ"},
+        {"start_ms": 3340, "end_ms": 7000, "word": "コピースクイーズ"},
+    ]
+    cands = split_boundary_candidates(cue=cue, words=words, max_boundaries=None)
+    space_cand = next((c for c in cands if c["left_text"] == "今多分誰も見てない"), None)
+    assert space_cand is not None
+    assert space_cand["right_text"] == "タコピースクイーズ"
+    assert space_cand["natural_break"] is True
+    assert 1100 < space_cand["boundary_ms"] < 3340
+
+    # 2) 短いcueでポーズを挟み gain_ratio が 0.30〜0.50 の間でも、natural_break は足切りせず語中より優先する
+    short_spans = split_window_spans(0, 4540)
+    short_centers = [(s + e) // 2 for s, e in short_spans]
+    short_vecs = [O_VEC if c < 2550 else T_VEC for c in short_centers]
+    short_cands = [
+        {"boundary_ms": 2040, "left_text": "実際もそうなっていらっしゃいますね", "right_text": "まあ人間が増えてるかどうか", "gap_ms": 100, "natural_break": True},
+        {"boundary_ms": 2740, "left_text": "実際もそうなっていらっしゃいますね ま", "right_text": "あ人間が増えてるかどうか", "gap_ms": 0, "natural_break": False},
+    ]
+    ranked = localize_split_candidates(
+        candidates=short_cands, cue_start_ms=0, cue_end_ms=4540,
+        window_centers_ms=short_centers, window_embeddings=short_vecs,
+        ref_target=T_VEC, other_centroids=[("S01", O_VEC)],
+    )
+    assert ranked and ranked[0]["boundary_ms"] == 2040 and ranked[0]["natural_break"] is True
+
+    # 3) 非自然区切りが選ばれた場合でも、左末尾1〜3文字の直前の空白へ本文を吸着し文字を欠落させない
+    for left, right, exp_l, exp_r in (
+        ("今多分誰も見てない タ", "コピースクイーズ", "今多分誰も見てない", "タコピースクイーズ"),
+        ("実際もそうなっていらっしゃいますね ま", "あ人間が増えてるかどうか", "実際もそうなっていらっしゃいますね", "まあ人間が増えてるかどうか"),
+        ("やめちゃったこれ こちら", "も神ゆき子は", "やめちゃったこれ", "こちらも神ゆき子は"),
+        ("やめちゃったこれ こちらは別", "の話です", "やめちゃったこれ こちらは別", "の話です"),  # 4文字超は吸着しない
+    ):
+        cand = [{"boundary_ms": 3340, "left_text": left, "right_text": right, "gap_ms": 0, "natural_break": False}]
+        chosen = choose_split(
+            candidates=cand, part_embeddings=[(O_VEC, T_VEC)], ref_target=T_VEC, other_centroids=[("S01", O_VEC)],
+        )
+        assert chosen is not None
+        assert (chosen["left_text"], chosen["right_text"]) == (exp_l, exp_r)
+        assert "".join((chosen["left_text"] + chosen["right_text"]).split()) == "".join((left + right).split())
+
+
 def _pipeline_request() -> dict:
     cues = [{"index": i, "start_ms": (i - 1) * 4000, "end_ms": (i - 1) * 4000 + 3000, "text": f"対象{i}"} for i in range(1, 6)]
     cues += [{"index": i, "start_ms": (i - 1) * 4000, "end_ms": (i - 1) * 4000 + 3000, "text": f"他話者{i}"} for i in range(6, 10)]

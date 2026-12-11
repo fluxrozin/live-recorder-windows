@@ -540,7 +540,7 @@ def test_extended_ass_worker_pipeline_and_cli_exit_codes(tmp_path, monkeypatch):
     comp_row = pipe_res["standard_events"][1]
     assert comp_row["merge_op"] == "partial_complement" and comp_row["text"] == "補完された発話長い発話"
     assert comp_row["speaker_role"] == "target_candidate" and comp_row["start_ms"] == 1520
-    assert pipe_res["pipeline_version"] == "planA-e7"
+    assert pipe_res["pipeline_version"] == "planA-e8"
     assert pipe_res["target_suppressed"] is False and pipe_res["sample_excluded_ids"] == []
     # 原文はORIG注釈で1回だけ残し、品質基準を満たさなかった候補だけを NOTE 注釈（op=amb）に残す（no_speech は残さない）
     assert [n["note_kind"] for n in pipe_res["note_events"]] == ["orig", "amb"]

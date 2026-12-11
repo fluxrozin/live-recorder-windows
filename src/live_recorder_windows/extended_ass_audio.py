@@ -60,7 +60,7 @@ REASR_MIN_AVG_LOGPROB = -0.65
 REASR_MAX_COMPRESSION_RATIO = 1.2
 
 # 段階C（2026-12-04）：アルゴリズム世代。閾値・特徴量の作り方を変えたら更新し、拡張ASSヘッダーへ出力する
-PIPELINE_VERSION = "planA-e7"
+PIPELINE_VERSION = "planA-e8"
 # 標準cueの語がこれ未満の間で続く範囲は、本文がある範囲としてまとめる。
 COVER_JOIN_GAP_MS = 1000
 
@@ -77,18 +77,24 @@ OVL_MAX_CANDIDATES = 100
 EFFECTIVE_SPEECH_THRESHOLD = 0.50
 # 混在cueの単語時刻分割：各部分の最短長（WeSpeaker安定長1.5s・有効発話長にも適用）、一致率下限、候補上限
 SPLIT_MIN_PART_MS = 1_500
+SPLIT_NATURAL_MIN_PART_MS = 1_000
 SPLIT_MIN_TEXT_RATIO = 0.80
 SPLIT_MAX_BOUNDARIES = 12
 SPLIT_MAX_CUES = 200
 SPLIT_PAUSE_GAP_MS = 120
 SPLIT_SWITCH_NEAR_MS = 700
 SPLIT_MARGIN_TIE_EPS = 0.05
-# planA-e7：短窓スライディング WeSpeaker による1点変化点検出（ANOVA群間平方和）と語境界スナップ定数
+# planA-e7/e8：短窓スライディング WeSpeaker による1点変化点検出（ANOVA群間平方和）と語境界スナップ定数
 SPLIT_WINDOW_MS = 800
 SPLIT_HOP_MS = 150
 SPLIT_SNAP_WINDOW_MS = 650
 SPLIT_MAX_SNAP_OFFSET_MS = 850
 SPLIT_SNAP_MIN_GAIN_RATIO = 0.50
+SPLIT_NATURAL_SNAP_WINDOW_MS = 800
+SPLIT_NATURAL_MAX_SNAP_OFFSET_MS = 1_000
+SPLIT_NATURAL_MIN_GAIN_RATIO = 0.30
+SPLIT_TEXT_SNAP_LEFT_MAX_CHARS = 3
+SPLIT_TEXT_SNAP_RIGHT_MAX_CHARS = 2
 SPLIT_MIN_R2 = 0.25
 SPLIT_VERIFY_TOP_K = 8
 _SPLIT_NONSTARTING_KANA = frozenset("ぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶー")
@@ -1482,6 +1488,73 @@ def _strip_spaces(text: str) -> tuple[str, list[int]]:
     return "".join(chars), positions
 
 
+def _expand_words_on_spaces(words: list[dict]) -> list[dict]:
+    """語トークンの内部に空白を含む場合（例：`\"ない タ\"`）、文字数比で時刻を按分して展開する。"""
+    expanded: list[dict] = []
+    for w in words:
+        raw = str(w.get("word", ""))
+        parts = raw.split()
+        if len(parts) <= 1:
+            expanded.append(w)
+            continue
+        s_ms, e_ms = int(w["start_ms"]), int(w["end_ms"])
+        total_chars = sum(len(p) for p in parts)
+        if total_chars <= 0 or e_ms <= s_ms:
+            expanded.append(w)
+            continue
+        acc = 0
+        for part in parts:
+            p_s = s_ms + round((e_ms - s_ms) * acc / total_chars)
+            acc += len(part)
+            p_e = s_ms + round((e_ms - s_ms) * acc / total_chars)
+            expanded.append({"start_ms": p_s, "end_ms": max(p_s, p_e), "word": part})
+    return expanded
+
+
+def _snap_split_text_to_break(left: str, right: str) -> tuple[str, str, bool]:
+    """語中カットの直近（左末尾1〜3文字／右先頭1〜2文字）に空白・句読点があれば本文境界をそこへ吸着する。
+
+    元の標準本文の文字を落とさず、余計な文字も足さない（空白除去連結は不変）。
+    """
+    best: tuple[int, int, str, str] | None = None
+    # 1) 左片の末尾 1〜3 文字の直前に空白または句読点がある場合（例："...見てない タ" | "コピー..."）
+    max_back = min(SPLIT_TEXT_SNAP_LEFT_MAX_CHARS, len(left) - 1)
+    for k in range(1, max_back + 1):
+        split_idx = len(left) - k
+        prev_ch = left[split_idx - 1]
+        if prev_ch.isspace() or prev_ch in _SPLIT_BOUNDARY_PUNCT:
+            new_left = left[:split_idx].strip()
+            tail = left[split_idx:]
+            if new_left and tail and not any(ch.isspace() for ch in tail):
+                new_right = tail + right
+                if prev_ch.isspace() or new_right[0] not in _SPLIT_NONSTARTING_KANA:
+                    best = (k, 0, new_left, new_right)
+                    break
+    # 2) 右片の先頭 1〜2 文字の直後に空白または句読点がある場合（例："...されます" | "ね 見てくれ"）
+    max_fwd = min(SPLIT_TEXT_SNAP_RIGHT_MAX_CHARS, len(right) - 1)
+    for k in range(1, max_fwd + 1):
+        ch = right[k]
+        if ch.isspace():
+            head = right[:k]
+            new_right = right[k:].strip()
+            if head and new_right and not any(c.isspace() for c in head):
+                cand = (k, 1, left + head, new_right)
+                if best is None or (cand[0], cand[1]) < (best[0], best[1]):
+                    best = cand
+                break
+        if right[k - 1] in _SPLIT_BOUNDARY_PUNCT:
+            head = right[:k]
+            new_right = right[k:].strip()
+            if head and new_right and new_right[0] not in _SPLIT_NONSTARTING_KANA:
+                cand = (k, 1, left + head, new_right)
+                if best is None or (cand[0], cand[1]) < (best[0], best[1]):
+                    best = cand
+                break
+    if best is None:
+        return left, right, False
+    return best[2], best[3], True
+
+
 def split_boundary_candidates(
     *,
     cue: dict,
@@ -1494,17 +1567,17 @@ def split_boundary_candidates(
     """混在cueの分割境界候補（単語境界）を、標準本文の分割位置へ対応づけて返す。
 
     再認識本文と標準本文（空白除去）の一致率が `SPLIT_MIN_TEXT_RATIO` 未満なら候補なし。
-    境界の文字位置が一致ブロックの内側にある単語境界だけを採り、標準本文をそこで2分割する。
-    両側が `SPLIT_MIN_PART_MS` 以上（`speech_prob` 指定時は有効発話長も同様）の候補を返す。
-    `max_boundaries=None` で全候補を返し（短窓変化点検出による絞り込み用）、指定時は
-    pyannote 話者切替点・空白／句読点・語間ポーズを優先して上限件数へ絞る。
+    語内部に空白を含むトークンは按分展開し、一致ブロック内の境界を標準本文へ対応づける。
+    語中境界は両側 `SPLIT_MIN_PART_MS`（1.5s）以上、明示的な空白・句読点境界は
+    `SPLIT_NATURAL_MIN_PART_MS`（1.0s）以上（`speech_prob` 指定時は有効発話長も同様）を採る。
     """
     start_ms, end_ms = int(cue["start_ms"]), int(cue["end_ms"])
     std_text = str(cue.get("text", ""))
     std_compact, std_pos = _strip_spaces(std_text)
-    word_texts = [_strip_spaces(str(w.get("word", "")))[0] for w in words]
+    expanded_words = _expand_words_on_spaces(words)
+    word_texts = [_strip_spaces(str(w.get("word", "")))[0] for w in expanded_words]
     asr_compact = "".join(word_texts)
-    if not std_compact or not asr_compact or len(words) < 2:
+    if not std_compact or not asr_compact or len(expanded_words) < 2:
         return []
     matcher = difflib.SequenceMatcher(None, asr_compact, std_compact, autojunk=False)
     if matcher.ratio() < SPLIT_MIN_TEXT_RATIO:
@@ -1514,16 +1587,8 @@ def split_boundary_candidates(
     switches = [int(t) for t in (switch_points_ms or ()) if start_ms <= int(t) <= end_ms]
     candidates: list[dict] = []
     offset = 0
-    for i in range(len(words) - 1):
+    for i in range(len(expanded_words) - 1):
         offset += len(word_texts[i])
-        boundary_ms = int(round((int(words[i]["end_ms"]) + int(words[i + 1]["start_ms"])) / 2))
-        if boundary_ms - start_ms < SPLIT_MIN_PART_MS or end_ms - boundary_ms < SPLIT_MIN_PART_MS:
-            continue
-        if check_eff and (
-            effective_speech_ms(start_ms, boundary_ms, speech_prob, frame_ms) < SPLIT_MIN_PART_MS
-            or effective_speech_ms(boundary_ms, end_ms, speech_prob, frame_ms) < SPLIT_MIN_PART_MS
-        ):
-            continue
         std_index = None
         for a, b, size in blocks:
             if size and a < offset < a + size:
@@ -1540,8 +1605,17 @@ def split_boundary_candidates(
             continue
         if right[0] in _SPLIT_NONSTARTING_KANA and not std_text[cut - 1].isspace():
             continue
-        gap_ms = max(0, int(words[i + 1]["start_ms"]) - int(words[i]["end_ms"]))
         natural_break = bool(left[-1] in _SPLIT_BOUNDARY_PUNCT or std_text[cut - 1].isspace())
+        min_part_ms = SPLIT_NATURAL_MIN_PART_MS if natural_break else SPLIT_MIN_PART_MS
+        boundary_ms = int(round((int(expanded_words[i]["end_ms"]) + int(expanded_words[i + 1]["start_ms"])) / 2))
+        if boundary_ms - start_ms < min_part_ms or end_ms - boundary_ms < min_part_ms:
+            continue
+        if check_eff and (
+            effective_speech_ms(start_ms, boundary_ms, speech_prob, frame_ms) < min_part_ms
+            or effective_speech_ms(boundary_ms, end_ms, speech_prob, frame_ms) < min_part_ms
+        ):
+            continue
+        gap_ms = max(0, int(expanded_words[i + 1]["start_ms"]) - int(expanded_words[i]["end_ms"]))
         switch_dist_ms = min((abs(boundary_ms - sw) for sw in switches), default=None)
         candidates.append({
             "boundary_ms": boundary_ms,
@@ -1658,20 +1732,24 @@ def localize_split_candidates(
     scored: list[tuple[tuple, dict]] = []
     for cand in candidates:
         b_ms = int(cand["boundary_ms"])
+        is_natural = bool(cand.get("natural_break"))
+        max_offset = SPLIT_NATURAL_MAX_SNAP_OFFSET_MS if is_natural else SPLIT_MAX_SNAP_OFFSET_MS
+        snap_window = SPLIT_NATURAL_SNAP_WINDOW_MS if is_natural else SPLIT_SNAP_WINDOW_MS
+        min_gain_ratio = SPLIT_NATURAL_MIN_GAIN_RATIO if is_natural else SPLIT_SNAP_MIN_GAIN_RATIO
         dt = abs(b_ms - best_t)
-        if dt > SPLIT_MAX_SNAP_OFFSET_MS:
+        if dt > max_offset:
             continue
         gain_ratio = _anova_split_gain(centers, margins, b_ms) / max_gain
-        if gain_ratio < SPLIT_SNAP_MIN_GAIN_RATIO:
+        if gain_ratio < min_gain_ratio:
             continue
-        in_snap = dt <= SPLIT_SNAP_WINDOW_MS
+        in_snap = dt <= snap_window
         gap_ms = int(cand.get("gap_ms") or 0)
         # スナップ範囲内では空白・句読点（natural_break）と無音ポーズを優先し、
         # 同じ区分内では音響ゲイン比が高く t* に近い境界を選ぶ
-        acoustic_score = gain_ratio - 0.15 * (dt / max(1, SPLIT_SNAP_WINDOW_MS))
+        acoustic_score = gain_ratio - 0.15 * (dt / max(1, snap_window))
         rank_key = (
             1 if in_snap else 0,
-            1 if (in_snap and cand.get("natural_break")) else 0,
+            1 if (in_snap and is_natural) else 0,
             1 if (in_snap and gap_ms >= SPLIT_PAUSE_GAP_MS) else 0,
             round(acoustic_score, 6),
             gap_ms,
@@ -1729,16 +1807,20 @@ def choose_split(
         return None
     if all("localization_rank" in item for _, item in valid):
         _, chosen = min(valid, key=lambda pair: (int(pair[1]["localization_rank"]), -pair[0]))
-        return chosen
-    best_margin = max(gap for gap, _ in valid)
-    near_best = [(gap, item) for gap, item in valid if gap >= best_margin - SPLIT_MARGIN_TIE_EPS]
-    _, chosen = max(
-        near_best,
-        key=lambda pair: (
-            1 if pair[1].get("natural_break") else 0,
-            1 if int(pair[1].get("gap_ms") or 0) >= SPLIT_PAUSE_GAP_MS else 0,
-            int(pair[1].get("gap_ms") or 0),
-            pair[0],
-        ),
-    )
+    else:
+        best_margin = max(gap for gap, _ in valid)
+        near_best = [(gap, item) for gap, item in valid if gap >= best_margin - SPLIT_MARGIN_TIE_EPS]
+        _, chosen = max(
+            near_best,
+            key=lambda pair: (
+                1 if pair[1].get("natural_break") else 0,
+                1 if int(pair[1].get("gap_ms") or 0) >= SPLIT_PAUSE_GAP_MS else 0,
+                int(pair[1].get("gap_ms") or 0),
+                pair[0],
+            ),
+        )
+    if not chosen.get("natural_break"):
+        snapped_l, snapped_r, snapped = _snap_split_text_to_break(str(chosen["left_text"]), str(chosen["right_text"]))
+        if snapped:
+            chosen = {**chosen, "left_text": snapped_l, "right_text": snapped_r, "natural_break": True}
     return chosen
