@@ -11,10 +11,13 @@ from live_recorder_windows.extended_ass_audio import (
     build_speaker_centroids,
     choose_split,
     cosine_similarity,
+    detect_speaker_switch,
     effective_speech_ms,
     evaluate_sample_quality,
     l2_normalize,
+    localize_split_candidates,
     split_boundary_candidates,
+    split_window_spans,
 )
 from live_recorder_windows.extended_ass_render import (
     ExtendedAssMeta,
@@ -76,40 +79,170 @@ def test_auto_cluster_cannot_outvote_human_reference():
 
 
 def test_split_boundary_maps_word_boundary_onto_standard_text():
-    cue = {"index": 9, "start_ms": 10_000, "end_ms": 16_000, "text": "前半の発話です 後半は別の人"}
+    cue = {"index": 9, "start_ms": 10_000, "end_ms": 17_000, "text": "前半の発話です 後半は別の人"}
     words = [
+        {"start_ms": 10_000, "end_ms": 11_600, "word": " 前半の"},
+        {"start_ms": 11_700, "end_ms": 13_300, "word": "発話です"},
+        {"start_ms": 13_500, "end_ms": 15_100, "word": " 後半は"},
+        {"start_ms": 15_200, "end_ms": 16_900, "word": "別の人"},
+    ]
+    cands = split_boundary_candidates(cue=cue, words=words)
+    assert [(c["boundary_ms"], c["left_text"], c["right_text"]) for c in cands] == [
+        (11_650, "前半の", "発話です 後半は別の人"),
+        (13_400, "前半の発話です", "後半は別の人"),
+        (15_150, "前半の発話です 後半は", "別の人"),
+    ]
+    assert cands[1]["natural_break"] is True and cands[1]["gap_ms"] == 200
+    assert cands[0]["natural_break"] is False
+
+    # 1.5秒未満の端切れ候補は除外される
+    short_cue = {"index": 9, "start_ms": 10_000, "end_ms": 16_000, "text": "前半の発話です 後半は別の人"}
+    short_words = [
         {"start_ms": 10_000, "end_ms": 11_400, "word": " 前半の"},
         {"start_ms": 11_500, "end_ms": 12_900, "word": "発話です"},
         {"start_ms": 13_100, "end_ms": 14_500, "word": " 後半は"},
         {"start_ms": 14_600, "end_ms": 15_800, "word": "別の人"},
     ]
-    cands = split_boundary_candidates(cue=cue, words=words)
-    assert [(c["boundary_ms"], c["left_text"], c["right_text"]) for c in cands] == [
-        (11_450, "前半の", "発話です 後半は別の人"),
-        (13_000, "前半の発話です", "後半は別の人"),
-        (14_550, "前半の発話です 後半は", "別の人"),
-    ]
+    assert [c["boundary_ms"] for c in split_boundary_candidates(cue=short_cue, words=short_words)] == [13_000]
+
     # 再認識本文が標準本文と大きく異なる場合は分割しない
     wrong = [dict(w, word="あいうえお") for w in words]
     assert split_boundary_candidates(cue=cue, words=wrong) == []
 
-    chosen = choose_split(
+    # 対抗話者 S0x が存在しない場合は分割しない（T01+UNK 端切れ防止）
+    assert choose_split(
         candidates=cands,
-        part_embeddings=[(T_VEC, l2_normalize(T_VEC + O_VEC)), (T_VEC, O_VEC), (T_VEC, T_VEC)],
+        part_embeddings=[(T_VEC, O_VEC), (T_VEC, O_VEC), (T_VEC, T_VEC)],
         ref_target=T_VEC,
         other_centroids=[],
+    ) is None
+
+    # 対抗話者 S01 あり：T01 + UNK（第三軸ノイズ）は拒否し、T01 + S01 の境界を採用する
+    u_vec = l2_normalize(np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32))
+    chosen = choose_split(
+        candidates=cands,
+        part_embeddings=[(T_VEC, u_vec), (T_VEC, O_VEC), (T_VEC, T_VEC)],
+        ref_target=T_VEC,
+        other_centroids=[("S01", O_VEC)],
     )
-    # 片側だけが対象で、他側が背景話者水準（sim_T < 0.30）まで離れた境界だけを採る
-    assert chosen is not None and chosen["boundary_ms"] == 13_000
-    assert chosen["left"][0] == "target_candidate" and chosen["right"][0] == "unknown"
-    assert choose_split(candidates=cands[:1], part_embeddings=[(T_VEC, T_VEC)], ref_target=T_VEC, other_centroids=[]) is None
+    assert chosen is not None and chosen["boundary_ms"] == 13_400
+    assert chosen["left"][0] == "target_candidate" and chosen["right"][0] == "other"
+    assert choose_split(
+        candidates=cands[:1], part_embeddings=[(T_VEC, T_VEC)], ref_target=T_VEC, other_centroids=[("S01", O_VEC)],
+    ) is None
+
+
+def test_choose_split_uses_contrast_margin_and_prefers_natural_break_on_tie():
+    """対象類似度差 dSt ではなく対比マージン差で選び、僅差時は自然な区切りを優先する。"""
+    cands = [
+        {"boundary_ms": 11_500, "left_text": "端切れ", "right_text": "残り", "gap_ms": 0, "natural_break": False},
+        {"boundary_ms": 13_500, "left_text": "前半文。", "right_text": "後半文", "gap_ms": 200, "natural_break": True},
+        {"boundary_ms": 14_000, "left_text": "前半文。後半", "right_text": "文", "gap_ms": 0, "natural_break": False},
+    ]
+    # 候補0: 汚染された端切れ（LはS01混入、Rはstが低いがsoも低い）-> dSt は大きいがマージン差は小さい
+    l_polluted = l2_normalize(np.array([0.65, 0.50, 0.57, 0.0], dtype=np.float32))
+    r_weak_o = l2_normalize(np.array([0.15, 0.55, 0.82, 0.0], dtype=np.float32))
+    # 候補1（自然な区切り）と候補2（語の途中）: どちらも高マージン差で僅差（<=0.05）
+    l_clean = l2_normalize(np.array([0.75, 0.20, 0.63, 0.0], dtype=np.float32))
+    r_clean = l2_normalize(np.array([0.25, 0.78, 0.57, 0.0], dtype=np.float32))
+    l_slightly_higher = l2_normalize(np.array([0.76, 0.19, 0.62, 0.0], dtype=np.float32))
+    r_slightly_higher = l2_normalize(np.array([0.24, 0.79, 0.56, 0.0], dtype=np.float32))
+
+    chosen = choose_split(
+        candidates=cands,
+        part_embeddings=[
+            (l_polluted, r_weak_o),
+            (l_clean, r_clean),
+            (l_slightly_higher, r_slightly_higher),
+        ],
+        ref_target=T_VEC,
+        other_centroids=[("S01", O_VEC)],
+    )
+    assert chosen is not None and chosen["boundary_ms"] == 13_500
+
+
+def test_detect_speaker_switch_requires_confident_sides_for_regular_cues():
+    """通常cueでは対抗側が OTHER_SIM_THRESHOLD(0.50) 未満の揺れで誤発火しない。"""
+    weak_o = l2_normalize(np.array([0.15, 0.42, 0.89, 0.0], dtype=np.float32))
+    assert detect_speaker_switch(T_VEC, weak_o, T_VEC, [("S01", O_VEC)], require_confident_sides=False) is True
+    assert detect_speaker_switch(T_VEC, weak_o, T_VEC, [("S01", O_VEC)], require_confident_sides=True) is False
+    assert detect_speaker_switch(T_VEC, O_VEC, T_VEC, [("S01", O_VEC)], require_confident_sides=True) is True
+
+
+def test_split_boundary_checks_effective_speech_and_prioritizes_switch_points():
+    # 有効発話長が左片 800ms しか無い境界は除外する
+    cue = {"index": 1, "start_ms": 0, "end_ms": 6000, "text": "んー これ 次の発話です"}
+    words = [
+        {"start_ms": 0, "end_ms": 1800, "word": "んー これ"},
+        {"start_ms": 1900, "end_ms": 6000, "word": " 次の発話です"},
+    ]
+    sp = np.zeros(300, dtype=np.float32)  # 20ms/frame
+    sp[50:90] = 0.9    # 1000-1800ms (800ms のみ有効発話)
+    sp[95:280] = 0.9   # 1900-5600ms (3700ms 有効発話)
+    assert split_boundary_candidates(cue=cue, words=words, speech_prob=sp, frame_ms=20.0) == []
+
+    # 12件を超える候補では pyannote 切替点近傍・自然区切りが優先保持される
+    long_words = [
+        {"start_ms": i * 500, "end_ms": i * 500 + (300 if i == 10 else 480), "word": f"語{i}。" if i == 10 else f"語{i}"}
+        for i in range(24)
+    ]
+    long_cue = {"index": 2, "start_ms": 0, "end_ms": 12_000, "text": "".join(w["word"] for w in long_words)}
+    cands = split_boundary_candidates(cue=long_cue, words=long_words, switch_points_ms=[5400])
+    assert len(cands) == 12
+    assert any(c["boundary_ms"] == 5400 and c["natural_break"] for c in cands)
+
+
+def test_localize_split_candidates_snaps_to_changepoint_and_rejects_flat_or_far():
+    """短窓ANOVA変化点検出が真の切替点へスナップし、遠すぎる境界や非ステップ混在を弾く。"""
+    spans = split_window_spans(0, 7500)
+    centers = [(s + e) // 2 for s, e in spans]
+    # 0〜3400ms が S01、3400〜7500ms が T01 のステップ音声を模擬
+    vecs = [O_VEC if c < 3400 else T_VEC for c in centers]
+    cands = [
+        {"boundary_ms": 1800, "left_text": "遠い", "right_text": "残", "gap_ms": 200, "natural_break": True},
+        {"boundary_ms": 3160, "left_text": "ですよ", "right_text": "いやー", "gap_ms": 50, "natural_break": True},
+        {"boundary_ms": 3500, "left_text": "ですよ い", "right_text": "やー", "gap_ms": 0, "natural_break": False},
+        {"boundary_ms": 3960, "left_text": "ですよ いやー行", "right_text": "きたい", "gap_ms": 0, "natural_break": False},
+    ]
+    ranked = localize_split_candidates(
+        candidates=cands, cue_start_ms=0, cue_end_ms=7500,
+        window_centers_ms=centers, window_embeddings=vecs,
+        ref_target=T_VEC, other_centroids=[("S01", O_VEC)],
+    )
+    # 1800ms（dt > 850ms）は除外され、スナップ範囲内の自然区切り 3160ms が最優先（rank=0）
+    assert [c["boundary_ms"] for c in ranked] == [3160, 3500, 3960]
+    assert ranked[0]["localization_rank"] == 0
+
+    # choose_split は全体2分割の台地上の僅差ズレより localization_rank を優先し、T01+S01 検証を通す
+    l_slight_pollute = l2_normalize(np.array([0.20, 0.90, 0.38, 0.0], dtype=np.float32))
+    r_clean_t = l2_normalize(np.array([0.92, 0.15, 0.36, 0.0], dtype=np.float32))
+    chosen = choose_split(
+        candidates=ranked,
+        part_embeddings=[
+            (l_slight_pollute, r_clean_t),  # rank 0 (3160ms): T01+S01 合格
+            (O_VEC, T_VEC),                 # rank 1 (3500ms): 全体dMは高いが rank 1
+            (O_VEC, T_VEC),
+        ],
+        ref_target=T_VEC,
+        other_centroids=[("S01", O_VEC)],
+    )
+    assert chosen is not None and chosen["boundary_ms"] == 3160
+
+    # 話者が交互に何度も入れ替わる（ステップ構造がない R^2 < 0.25）場合は分割候補を出さない
+    oscillating = [T_VEC if (i % 2 == 0) else O_VEC for i in range(len(centers))]
+    assert localize_split_candidates(
+        candidates=cands, cue_start_ms=0, cue_end_ms=7500,
+        window_centers_ms=centers, window_embeddings=oscillating,
+        ref_target=T_VEC, other_centroids=[("S01", O_VEC)],
+    ) == []
 
 
 def _pipeline_request() -> dict:
     cues = [{"index": i, "start_ms": (i - 1) * 4000, "end_ms": (i - 1) * 4000 + 3000, "text": f"対象{i}"} for i in range(1, 6)]
-    cues.append({"index": 6, "start_ms": 20_000, "end_ms": 26_000, "text": "前半の発話です後半は別の人"})
+    cues += [{"index": i, "start_ms": (i - 1) * 4000, "end_ms": (i - 1) * 4000 + 3000, "text": f"他話者{i}"} for i in range(6, 10)]
+    cues.append({"index": 10, "start_ms": 40_000, "end_ms": 46_000, "text": "前半の発話です後半は別の人"})
     return {
-        "standard_cues": cues, "sample_ids": [1, 2, 3], "duration_ms": 30_000,
+        "standard_cues": cues, "sample_ids": [1, 2, 3], "duration_ms": 50_000,
         "pyannote_model_file": "py.onnx", "wespeaker_model_file": "ws.onnx", "whisper_model_dir": "w",
         "language": "ja", "device": "cpu", "compute_type": "int8",
     }
@@ -117,40 +250,44 @@ def _pipeline_request() -> dict:
 
 def test_pipeline_splits_switching_cue_and_keeps_original_once(tmp_path):
     def fake_py(_wav, _mf, _dur):
-        return np.full(1500, 0.9, dtype=np.float32), np.zeros(1500, dtype=np.float32), 20.0
+        return np.full(2500, 0.9, dtype=np.float32), np.zeros(2500, dtype=np.float32), 20.0, [43_000]
 
     def fake_emb(_wav, _mf, spans):
         out = {}
-        for key, *_ in spans:
-            if key >= 100_000:
-                out[key] = T_VEC if key % 2 == 0 else O_VEC   # 分割境界：左=対象・右=別人
+        for key, s, e in spans:
+            if key >= 200_000:
+                out[key] = T_VEC if (s + e) / 2 < 43_000 else O_VEC  # 短窓：43sで T01->S01 切替
+            elif key >= 100_000:
+                out[key] = T_VEC if key % 2 == 0 else O_VEC         # 分割境界：左=対象・右=S01
             elif key < 0:
-                out[key] = T_VEC if key % 2 else O_VEC        # 前後半：前半=対象・後半=別人（話者切替）
+                out[key] = T_VEC if key % 2 else O_VEC              # 前後半：前半=対象・後半=S01（話者切替）
+            elif 6 <= key <= 9:
+                out[key] = O_VEC                                    # 対抗話者クラスタ S01 を形成
             else:
                 out[key] = T_VEC
         return out
 
     def fake_reasr(_wav, _cands, *_args, split_cues=None, **_kwargs):
-        assert [c["index"] for c in split_cues] == [6]
-        return [{"kind": "words", "cue_id": 6, "words": [
-            {"start_ms": 20_000, "end_ms": 22_900, "word": "前半の発話です"},
-            {"start_ms": 23_100, "end_ms": 26_000, "word": "後半は別の人"},
+        assert [c["index"] for c in split_cues] == [10]
+        return [{"kind": "words", "cue_id": 10, "words": [
+            {"start_ms": 40_000, "end_ms": 42_900, "word": "前半の発話です"},
+            {"start_ms": 43_100, "end_ms": 46_000, "word": "後半は別の人"},
         ]}]
 
     res = run_worker_pipeline(tmp_path / "x.wav", _pipeline_request(),
                               pyannote_fn=fake_py, embed_fn=fake_emb, reasr_fn=fake_reasr)
-    rows = [e for e in res["standard_events"] if e["cue_id"] == 6]
+    rows = [e for e in res["standard_events"] if e["cue_id"] == 10]
     assert res["split_count"] == 1
     assert [(r["merge_op"], r["start_ms"], r["end_ms"], r["text"], r["speaker_role"]) for r in rows] == [
-        ("split", 20_000, 23_000, "前半の発話です", "target_candidate"),
-        ("split", 23_000, 26_000, "後半は別の人", "unknown"),
+        ("split", 40_000, 43_000, "前半の発話です", "target_candidate"),
+        ("split", 43_000, 46_000, "後半は別の人", "other"),
     ]
     origs = [n for n in res["note_events"] if n["note_kind"] == "orig"]
-    assert origs == [{"note_kind": "orig", "cue_id": 6, "start_ms": 20_000, "end_ms": 26_000, "text": "前半の発話です後半は別の人"}]
+    assert origs == [{"note_kind": "orig", "cue_id": 10, "start_ms": 40_000, "end_ms": 46_000, "text": "前半の発話です後半は別の人"}]
     # 分割できなかった場合は従来どおり amb=1 の標準行を保つ
     res2 = run_worker_pipeline(tmp_path / "x.wav", _pipeline_request(), pyannote_fn=fake_py, embed_fn=fake_emb,
                                reasr_fn=lambda *_a, **_k: [])
-    kept = [e for e in res2["standard_events"] if e["cue_id"] == 6]
+    kept = [e for e in res2["standard_events"] if e["cue_id"] == 10]
     assert len(kept) == 1 and kept[0]["ambiguous_conflict"] and kept[0].get("merge_op", "standard") == "standard"
     assert res2["note_events"] == []
 

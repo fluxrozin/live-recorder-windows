@@ -60,7 +60,7 @@ REASR_MIN_AVG_LOGPROB = -0.65
 REASR_MAX_COMPRESSION_RATIO = 1.2
 
 # 段階C（2026-12-04）：アルゴリズム世代。閾値・特徴量の作り方を変えたら更新し、拡張ASSヘッダーへ出力する
-PIPELINE_VERSION = "planA-e5"
+PIPELINE_VERSION = "planA-e7"
 # 標準cueの語がこれ未満の間で続く範囲は、本文がある範囲としてまとめる。
 COVER_JOIN_GAP_MS = 1000
 
@@ -75,12 +75,24 @@ OVL_MAX_CANDIDATES = 100
 # 埋め込みは区間全体の音声で作る：発話部分だけの埋め込みは2人配信の実録画で相手話者クラスタ（17件）を
 # 消して他話者帰属を0件にしたため採用しない（段階C診断、docs/extended-ass-design.md）
 EFFECTIVE_SPEECH_THRESHOLD = 0.50
-# 混在cueの単語時刻分割：各部分の最短長、標準本文と再認識本文の一致率下限、cueあたりの境界候補上限
-SPLIT_MIN_PART_MS = 1_000
+# 混在cueの単語時刻分割：各部分の最短長（WeSpeaker安定長1.5s・有効発話長にも適用）、一致率下限、候補上限
+SPLIT_MIN_PART_MS = 1_500
 SPLIT_MIN_TEXT_RATIO = 0.80
 SPLIT_MAX_BOUNDARIES = 12
 SPLIT_MAX_CUES = 200
+SPLIT_PAUSE_GAP_MS = 120
+SPLIT_SWITCH_NEAR_MS = 700
+SPLIT_MARGIN_TIE_EPS = 0.05
+# planA-e7：短窓スライディング WeSpeaker による1点変化点検出（ANOVA群間平方和）と語境界スナップ定数
+SPLIT_WINDOW_MS = 800
+SPLIT_HOP_MS = 150
+SPLIT_SNAP_WINDOW_MS = 650
+SPLIT_MAX_SNAP_OFFSET_MS = 850
+SPLIT_SNAP_MIN_GAIN_RATIO = 0.50
+SPLIT_MIN_R2 = 0.25
+SPLIT_VERIFY_TOP_K = 8
 _SPLIT_NONSTARTING_KANA = frozenset("ぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶー")
+_SPLIT_BOUNDARY_PUNCT = frozenset("。、！？!?…」』）)")
 # 未採用候補のうち NOTE 注釈に残す理由。Whisperが発話と認めない候補（no_speech・本文なし）はBGM・物音が大半で
 # LLMには雑音になるため残さず、発話として聞き取ったが品質基準を満たさなかった候補だけを残す
 NOTE_REJECTION_REASONS = frozenset({"low_logprob", "repetitive"})
@@ -965,18 +977,31 @@ def detect_speaker_switch(
     second_vec: np.ndarray,
     ref_target: np.ndarray | None,
     other_centroids: list[tuple[str, np.ndarray]],
+    *,
+    require_confident_sides: bool = False,
 ) -> bool:
-    """4秒以上cueの前半／後半で真の話者切替が起きているか判定する。"""
+    """4秒以上cueの前半／後半で真の話者切替が起きているか判定する。
+
+    `require_confident_sides=True`（通常cueの混在検知）では、対抗クラスタ存在時に
+    マージン反転だけでなく T01 側 >= TARGET_SIM_THRESHOLD・対抗側 >= OTHER_SIM_THRESHOLD を要求し、
+    どちらも確信未満の揺れによる誤発火を抑止する。参照サンプルの混線検査では安全側（False）を使う。
+    """
     if ref_target is None:
         return False
     if other_centroids:
-        def _margin(v: np.ndarray) -> float:
+        def _scores(v: np.ndarray) -> tuple[float, float, float]:
             s_t = cosine_similarity(v, ref_target)
             s_o = max(cosine_similarity(v, cvec) for _, cvec in other_centroids)
-            return s_t - s_o
-        m1, m2 = _margin(first_vec), _margin(second_vec)
-        return (m1 >= CONTRAST_MARGIN_THRESHOLD and m2 <= -CONTRAST_MARGIN_THRESHOLD) or (
-            m1 <= -CONTRAST_MARGIN_THRESHOLD and m2 >= CONTRAST_MARGIN_THRESHOLD
+            return s_t, s_o, s_t - s_o
+        s1_t, s1_o, m1 = _scores(first_vec)
+        s2_t, s2_o, m2 = _scores(second_vec)
+        t_then_o = m1 >= CONTRAST_MARGIN_THRESHOLD and m2 <= -CONTRAST_MARGIN_THRESHOLD
+        o_then_t = m1 <= -CONTRAST_MARGIN_THRESHOLD and m2 >= CONTRAST_MARGIN_THRESHOLD
+        if not require_confident_sides:
+            return t_then_o or o_then_t
+        return (
+            (t_then_o and s1_t >= TARGET_SIM_THRESHOLD and s2_o >= OTHER_SIM_THRESHOLD)
+            or (o_then_t and s2_t >= TARGET_SIM_THRESHOLD and s1_o >= OTHER_SIM_THRESHOLD)
         )
     # 対抗クラスタ不在（単独配信）：短い半区間同士の絶対類似度は同一話者でも0.3前後まで揺れるため、
     # 一方が対象話者に一致し、他方が背景話者水準（段階1実測の最大 sim_T=+0.298）まで離れた場合のみ切替とする。
@@ -1093,7 +1118,7 @@ def attribute_standard_cues(
 
         if dur >= SWITCH_MIN_CUE_MS and subwindow_embeddings and cid in subwindow_embeddings:
             v1, v2 = subwindow_embeddings[cid]
-            if detect_speaker_switch(v1, v2, ref_target, speaker_centroids):
+            if detect_speaker_switch(v1, v2, ref_target, speaker_centroids, require_confident_sides=True):
                 attributed.append({
                     "cue_id": cid,
                     "start_ms": int(cue["start_ms"]),
@@ -1461,12 +1486,18 @@ def split_boundary_candidates(
     *,
     cue: dict,
     words: list[dict],
+    speech_prob: np.ndarray | None = None,
+    frame_ms: float = 0.0,
+    switch_points_ms: list[int] | None = None,
+    max_boundaries: int | None = SPLIT_MAX_BOUNDARIES,
 ) -> list[dict]:
     """混在cueの分割境界候補（単語境界）を、標準本文の分割位置へ対応づけて返す。
 
     再認識本文と標準本文（空白除去）の一致率が `SPLIT_MIN_TEXT_RATIO` 未満なら候補なし。
     境界の文字位置が一致ブロックの内側にある単語境界だけを採り、標準本文をそこで2分割する。
-    両側が `SPLIT_MIN_PART_MS` 以上の候補から、時間的に均等な最大 `SPLIT_MAX_BOUNDARIES` 件を返す。
+    両側が `SPLIT_MIN_PART_MS` 以上（`speech_prob` 指定時は有効発話長も同様）の候補を返す。
+    `max_boundaries=None` で全候補を返し（短窓変化点検出による絞り込み用）、指定時は
+    pyannote 話者切替点・空白／句読点・語間ポーズを優先して上限件数へ絞る。
     """
     start_ms, end_ms = int(cue["start_ms"]), int(cue["end_ms"])
     std_text = str(cue.get("text", ""))
@@ -1479,12 +1510,19 @@ def split_boundary_candidates(
     if matcher.ratio() < SPLIT_MIN_TEXT_RATIO:
         return []
     blocks = matcher.get_matching_blocks()
+    check_eff = speech_prob is not None and len(speech_prob) > 0 and frame_ms > 0
+    switches = [int(t) for t in (switch_points_ms or ()) if start_ms <= int(t) <= end_ms]
     candidates: list[dict] = []
     offset = 0
     for i in range(len(words) - 1):
         offset += len(word_texts[i])
         boundary_ms = int(round((int(words[i]["end_ms"]) + int(words[i + 1]["start_ms"])) / 2))
         if boundary_ms - start_ms < SPLIT_MIN_PART_MS or end_ms - boundary_ms < SPLIT_MIN_PART_MS:
+            continue
+        if check_eff and (
+            effective_speech_ms(start_ms, boundary_ms, speech_prob, frame_ms) < SPLIT_MIN_PART_MS
+            or effective_speech_ms(boundary_ms, end_ms, speech_prob, frame_ms) < SPLIT_MIN_PART_MS
+        ):
             continue
         std_index = None
         for a, b, size in blocks:
@@ -1502,11 +1540,155 @@ def split_boundary_candidates(
             continue
         if right[0] in _SPLIT_NONSTARTING_KANA and not std_text[cut - 1].isspace():
             continue
-        candidates.append({"boundary_ms": boundary_ms, "left_text": left, "right_text": right})
-    if len(candidates) > SPLIT_MAX_BOUNDARIES:
-        picks = np.unique(np.linspace(0, len(candidates) - 1, SPLIT_MAX_BOUNDARIES).round().astype(int))
-        candidates = [candidates[int(i)] for i in picks]
+        gap_ms = max(0, int(words[i + 1]["start_ms"]) - int(words[i]["end_ms"]))
+        natural_break = bool(left[-1] in _SPLIT_BOUNDARY_PUNCT or std_text[cut - 1].isspace())
+        switch_dist_ms = min((abs(boundary_ms - sw) for sw in switches), default=None)
+        candidates.append({
+            "boundary_ms": boundary_ms,
+            "left_text": left,
+            "right_text": right,
+            "gap_ms": gap_ms,
+            "natural_break": natural_break,
+            "switch_dist_ms": switch_dist_ms,
+        })
+    if max_boundaries is not None and len(candidates) > max_boundaries:
+        # 切替点近傍・空白/句読点・語間ポーズを優先して上位枠を確保し、残りを時間均等で補完する
+        def _priority(idx: int) -> tuple:
+            c = candidates[idx]
+            sd = c["switch_dist_ms"]
+            near_sw = sd is not None and sd <= SPLIT_SWITCH_NEAR_MS
+            return (
+                1 if near_sw else 0,
+                1 if c["natural_break"] else 0,
+                1 if c["gap_ms"] >= SPLIT_PAUSE_GAP_MS else 0,
+                c["gap_ms"],
+                -(sd if sd is not None else 10**9),
+            )
+        ranked = sorted(range(len(candidates)), key=_priority, reverse=True)
+        priority_cap = max(1, max_boundaries - 4)
+        selected = set(ranked[:priority_cap])
+        remaining = [i for i in range(len(candidates)) if i not in selected]
+        need = max_boundaries - len(selected)
+        if remaining and need > 0:
+            picks = np.unique(np.linspace(0, len(remaining) - 1, min(need, len(remaining))).round().astype(int))
+            selected.update(remaining[int(p)] for p in picks)
+        candidates = [candidates[i] for i in sorted(selected)]
     return candidates
+
+
+def split_window_spans(
+    start_ms: int,
+    end_ms: int,
+    *,
+    window_ms: int = SPLIT_WINDOW_MS,
+    hop_ms: int = SPLIT_HOP_MS,
+) -> list[tuple[int, int]]:
+    """混在cueの音響変化点検出用に、固定長短窓の (開始ms, 終了ms) 一覧を返す。"""
+    start_ms, end_ms = int(start_ms), int(end_ms)
+    if end_ms - start_ms < window_ms:
+        return []
+    spans: list[tuple[int, int]] = []
+    pos = start_ms
+    while pos + window_ms <= end_ms:
+        spans.append((pos, pos + window_ms))
+        pos += hop_ms
+    if spans and spans[-1][1] < end_ms and end_ms - window_ms > spans[-1][0]:
+        spans.append((end_ms - window_ms, end_ms))
+    return spans
+
+
+def _anova_split_gain(centers: np.ndarray, margins: np.ndarray, boundary_ms: int) -> float:
+    """短窓対比マージン列を `boundary_ms` で2分したときの ANOVA 群間平方和（異符号制約付き）。"""
+    left = margins[centers < boundary_ms]
+    right = margins[centers >= boundary_ms]
+    if left.size == 0 or right.size == 0:
+        return 0.0
+    ml, mr = float(np.mean(left)), float(np.mean(right))
+    if (ml >= 0.0 and mr >= 0.0) or (ml <= 0.0 and mr <= 0.0):
+        return 0.0
+    return float((left.size * right.size / margins.size) * ((ml - mr) ** 2))
+
+
+def localize_split_candidates(
+    *,
+    candidates: list[dict],
+    cue_start_ms: int,
+    cue_end_ms: int,
+    window_centers_ms: list[int],
+    window_embeddings: list[np.ndarray],
+    ref_target: np.ndarray | None,
+    other_centroids: list[tuple[str, np.ndarray]],
+    top_k: int = SPLIT_VERIFY_TOP_K,
+) -> list[dict]:
+    """短窓スライディング WeSpeaker の1点変化点検出（ANOVA）で音響切替点を特定し、近傍の語境界へ絞る。
+
+    全体2分割の対比マージン差は長い側へ引っ張られて真の切替点から大きくずれやすいため、
+    固定長短窓（800ms/150ms）の対比マージン列からシフト不変の最適変化点 `t*` を先に求める。
+    明確な1回切替（説明分散比 `R^2 >= SPLIT_MIN_R2`）が立たない場合や、`t*` から
+    `SPLIT_MAX_SNAP_OFFSET_MS` 以内に妥当な語境界が無い場合は空一覧を返す。
+    """
+    if not candidates or ref_target is None or not labelled_centroids(other_centroids):
+        return []
+    if len(window_centers_ms) < 4 or len(window_centers_ms) != len(window_embeddings):
+        return []
+    centers = np.asarray(window_centers_ms, dtype=np.int64)
+    margins = np.asarray([
+        cosine_similarity(vec, ref_target) - max(cosine_similarity(vec, cvec) for _, cvec in other_centroids)
+        for vec in window_embeddings
+    ], dtype=np.float64)
+    total_sse = float(np.sum((margins - float(np.mean(margins))) ** 2))
+    if total_sse <= 1e-9:
+        return []
+
+    min_t = int(cue_start_ms) + SPLIT_MIN_PART_MS
+    max_t = int(cue_end_ms) - SPLIT_MIN_PART_MS
+    # 許容範囲内の短窓中点グリッドと語境界から最大 ANOVA ゲイン（最適音響切替点 t*）を求める
+    probe_times = [
+        int((centers[i] + centers[i + 1]) // 2)
+        for i in range(len(centers) - 1)
+        if min_t <= int((centers[i] + centers[i + 1]) // 2) <= max_t
+    ]
+    probe_times.extend(int(c["boundary_ms"]) for c in candidates)
+    if not probe_times:
+        return []
+    best_t, max_gain = max(((t, _anova_split_gain(centers, margins, t)) for t in probe_times), key=lambda item: item[1])
+    if max_gain <= 0.0 or (max_gain / total_sse) < SPLIT_MIN_R2:
+        return []
+
+    scored: list[tuple[tuple, dict]] = []
+    for cand in candidates:
+        b_ms = int(cand["boundary_ms"])
+        dt = abs(b_ms - best_t)
+        if dt > SPLIT_MAX_SNAP_OFFSET_MS:
+            continue
+        gain_ratio = _anova_split_gain(centers, margins, b_ms) / max_gain
+        if gain_ratio < SPLIT_SNAP_MIN_GAIN_RATIO:
+            continue
+        in_snap = dt <= SPLIT_SNAP_WINDOW_MS
+        gap_ms = int(cand.get("gap_ms") or 0)
+        # スナップ範囲内では空白・句読点（natural_break）と無音ポーズを優先し、
+        # 同じ区分内では音響ゲイン比が高く t* に近い境界を選ぶ
+        acoustic_score = gain_ratio - 0.15 * (dt / max(1, SPLIT_SNAP_WINDOW_MS))
+        rank_key = (
+            1 if in_snap else 0,
+            1 if (in_snap and cand.get("natural_break")) else 0,
+            1 if (in_snap and gap_ms >= SPLIT_PAUSE_GAP_MS) else 0,
+            round(acoustic_score, 6),
+            gap_ms,
+            -dt,
+        )
+        scored.append((rank_key, {
+            **cand,
+            "changepoint_ms": best_t,
+            "anova_gain_ratio": round(gain_ratio, 4),
+        }))
+    if not scored:
+        return []
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [
+        {**item, "localization_rank": rank}
+        for rank, (_, item) in enumerate(scored[:max(1, int(top_k))])
+    ]
 
 
 def choose_split(
@@ -1516,31 +1698,47 @@ def choose_split(
     ref_target: np.ndarray | None,
     other_centroids: list[tuple[str, np.ndarray]],
 ) -> dict | None:
-    """各境界の左右埋め込みから、片側が対象・他側が明確に対象外となる最良の分割を選ぶ。
+    """各境界の左右埋め込みから、片側が T01・他側が明確な S0x となる最良の分割を選ぶ。
 
-    対象外側は対抗話者 `S0x` と判定されるか、対象参照との類似度が背景話者水準（`SOLO_SWITCH_MAX_SIM`）未満のときだけ認める。
-    どの境界も条件を満たさなければ None（呼び出し側は従来どおり `amb=1` の標準行を保つ）。
+    対抗話者 `S0x` が存在しない録画（単独配信・クラスタ未成立）では分割しない。
+    短窓変化点検出（`localize_split_candidates`）で順位付け済みの候補が渡された場合は、
+    左右全体埋め込みで `T01 + S0x` を最終検証し、通過した中で変化点順位が最良の境界を採用する。
+    未順位付け候補の場合は左右の対比マージン差＋僅差時の自然区切り優先で選ぶ。
     """
-    if ref_target is None:
+    if ref_target is None or not labelled_centroids(other_centroids):
         return None
-    best: dict | None = None
-    best_gap = -1.0
+    valid: list[tuple[float, dict]] = []
     for cand, (left_vec, right_vec) in zip(candidates, part_embeddings, strict=True):
         if left_vec is None or right_vec is None:
             continue
         sides = []
+        margins: list[float] = []
         for vec in (left_vec, right_vec):
             role, sid = classify_embedding(vec, ref_target, other_centroids)
             sim_t, sim_o = embedding_scores(vec, ref_target, other_centroids)
+            raw_t = cosine_similarity(vec, ref_target)
+            raw_o = max(cosine_similarity(vec, cvec) for _, cvec in other_centroids)
             sides.append((role, sid, sim_t, sim_o))
+            margins.append(raw_t - raw_o)
         roles = [s[0] for s in sides]
-        if roles.count("target_candidate") != 1:
+        if roles.count("target_candidate") != 1 or roles.count("other") != 1:
             continue
-        other_side = sides[roles.index("target_candidate") ^ 1]
-        if not (other_side[0] == "other" or (other_side[2] is not None and other_side[2] < SOLO_SWITCH_MAX_SIM)):
-            continue
-        gap = abs((sides[0][2] or 0.0) - (sides[1][2] or 0.0))
-        if gap > best_gap:
-            best_gap = gap
-            best = {**cand, "left": sides[0], "right": sides[1]}
-    return best
+        margin_gap = abs(margins[0] - margins[1])
+        valid.append((margin_gap, {**cand, "left": sides[0], "right": sides[1]}))
+    if not valid:
+        return None
+    if all("localization_rank" in item for _, item in valid):
+        _, chosen = min(valid, key=lambda pair: (int(pair[1]["localization_rank"]), -pair[0]))
+        return chosen
+    best_margin = max(gap for gap, _ in valid)
+    near_best = [(gap, item) for gap, item in valid if gap >= best_margin - SPLIT_MARGIN_TIE_EPS]
+    _, chosen = max(
+        near_best,
+        key=lambda pair: (
+            1 if pair[1].get("natural_break") else 0,
+            1 if int(pair[1].get("gap_ms") or 0) >= SPLIT_PAUSE_GAP_MS else 0,
+            int(pair[1].get("gap_ms") or 0),
+            pair[0],
+        ),
+    )
+    return chosen

@@ -25,19 +25,23 @@ from .extended_ass_audio import (
     choose_split,
     classify_embedding,
     compute_kaldi_fbank,
+    detect_local_speaker_switches,
     effective_speech_ms,
     embedding_scores,
     find_overlap_candidates,
     find_unrecognized_candidates,
     is_short_unknown,
     l2_normalize,
+    labelled_centroids,
+    localize_split_candidates,
     merge_partial_complements,
     normalize_for_reasr,
-    powerset_to_speech_and_overlap,
+    powerset_to_local_speakers,
     read_wav_slice_from_reader,
     reasr_rejection_reason,
     speech_balanced_halves,
     split_boundary_candidates,
+    split_window_spans,
     wav_duration_ms,
 )
 
@@ -83,8 +87,10 @@ def _session_for(ort, model_file: Path):
     return cache[model_file]
 
 
-def _run_pyannote_timeline(wav_path: Path, model_file: Path, duration_ms: int) -> tuple[np.ndarray, np.ndarray, float]:
-    """CPU上の pyannote-seg-3 で全編の (speech_prob, overlap_prob, frame_ms) を算出する。"""
+def _run_pyannote_timeline_with_switches(
+    wav_path: Path, model_file: Path, duration_ms: int,
+) -> tuple[np.ndarray, np.ndarray, float, list[int]]:
+    """CPU上の pyannote-seg-3 で全編の (speech_prob, overlap_prob, frame_ms, switch_points_ms) を算出する。"""
     import onnxruntime as ort
 
     sess = _session_for(ort, model_file)
@@ -98,6 +104,7 @@ def _run_pyannote_timeline(wav_path: Path, model_file: Path, duration_ms: int) -
         sp_sum = np.zeros(total_frames, dtype=np.float64)
         ov_sum = np.zeros(total_frames, dtype=np.float64)
         counts = np.zeros(total_frames, dtype=np.float64)
+        raw_switches: list[int] = []
 
         step_ms = int(round(PYANNOTE_STEP_SAMPLES * 1000 / SAMPLE_RATE))
         win_ms = int(round(PYANNOTE_WINDOW_SAMPLES * 1000 / SAMPLE_RATE))
@@ -108,7 +115,9 @@ def _run_pyannote_timeline(wav_path: Path, model_file: Path, duration_ms: int) -
                 if wav.size < PYANNOTE_WINDOW_SAMPLES:
                     wav = np.pad(wav, (0, PYANNOTE_WINDOW_SAMPLES - wav.size))
                 logits = sess.run(None, {input_name: wav[None, None, :]})[0][0]
-                sp, ov = powerset_to_speech_and_overlap(logits)
+                sp, ov, single = powerset_to_local_speakers(logits)
+                for sw in detect_local_speaker_switches(single, frame_ms, window_start_ms=pos_ms, min_turn_ms=500):
+                    raw_switches.append(int(sw["switch_ms"]))
                 start_f = int(round(pos_ms / frame_ms))
                 end_f = min(total_frames, start_f + frames_per_window)
                 n = end_f - start_f
@@ -124,10 +133,20 @@ def _run_pyannote_timeline(wav_path: Path, model_file: Path, duration_ms: int) -
         overlap_prob = np.zeros(total_frames, dtype=np.float32)
         speech_prob[valid] = (sp_sum[valid] / counts[valid]).astype(np.float32)
         overlap_prob[valid] = (ov_sum[valid] / counts[valid]).astype(np.float32)
-        return speech_prob, overlap_prob, frame_ms
+        switch_points: list[int] = []
+        for t in sorted(raw_switches):
+            if not switch_points or t - switch_points[-1] > 300:
+                switch_points.append(t)
+        return speech_prob, overlap_prob, frame_ms, switch_points
     finally:
         del sess
         gc.collect()
+
+
+def _run_pyannote_timeline(wav_path: Path, model_file: Path, duration_ms: int) -> tuple[np.ndarray, np.ndarray, float]:
+    """CPU上の pyannote-seg-3 で全編の (speech_prob, overlap_prob, frame_ms) を算出する。"""
+    sp, ov, frame_ms, _switches = _run_pyannote_timeline_with_switches(wav_path, model_file, duration_ms)
+    return sp, ov, frame_ms
 
 
 def _extract_embeddings(
@@ -272,7 +291,7 @@ def run_worker_pipeline(
     wav_path: Path,
     request: dict,
     *,
-    pyannote_fn=_run_pyannote_timeline,
+    pyannote_fn=_run_pyannote_timeline_with_switches,
     embed_fn=_extract_embeddings,
     reasr_fn=_run_local_reasr,
 ) -> dict:
@@ -286,7 +305,9 @@ def run_worker_pipeline(
     # 第1・2段階（別区間サンプルを含む）はモデルを1回ずつ読み、再ASRの前に解放する
     with _shared_sessions():
         # Stage 1: CPU pyannote-seg-3
-        speech_prob, overlap_prob, frame_ms = pyannote_fn(wav_path, pyannote_file, duration_ms)
+        py_out = pyannote_fn(wav_path, pyannote_file, duration_ms)
+        speech_prob, overlap_prob, frame_ms = py_out[0], py_out[1], py_out[2]
+        switch_points: list[int] = list(py_out[3]) if len(py_out) >= 4 else []
 
         overlap_ratios: dict[int, float] = {}
         n_ov = len(overlap_prob)
@@ -335,7 +356,7 @@ def run_worker_pipeline(
             clip_ms = wav_duration_ms(clip)
             if clip_ms <= 0:
                 continue
-            clip_prob, clip_overlap, clip_frame = pyannote_fn(clip, pyannote_file, clip_ms)
+            clip_prob, clip_overlap, clip_frame = pyannote_fn(clip, pyannote_file, clip_ms)[:3]
             external_cues[key] = {"index": key, "start_ms": 0, "end_ms": clip_ms, "text": ""}
             speech_ms_by_cue[key] = effective_speech_ms(0, clip_ms, clip_prob, clip_frame)
             overlap_ratios[key] = (
@@ -368,9 +389,11 @@ def run_worker_pipeline(
     other_centroids = attr_result["other_centroids"]
     suppress_target = attr_result["suppress_target"]
 
-    # 混在cue（話者切替を検知した amb=1 の標準cue）は単語時刻で分割を試みる。対象候補を抑制中は分割しない
+    # 混在cue（話者切替を検知した amb=1 の標準cue）は、対抗話者 S0x が存在するときだけ単語時刻で分割を試みる。
+    # 対象候補を抑制中または対抗話者クラスタ不在時は分割しない
     cues_by_id = {int(c["index"]): c for c in cues}
-    split_cues = [] if suppress_target else [
+    can_split = not suppress_target and bool(labelled_centroids(other_centroids))
+    split_cues = [] if not can_split else [
         cues_by_id[int(ev["cue_id"])]
         for ev in attr_result["attributed"]
         if ev.get("ambiguous_conflict") and int(ev["cue_id"]) in cues_by_id
@@ -406,7 +429,9 @@ def run_worker_pipeline(
                 for w in raw_words
                 if isinstance(w, (list, tuple)) and len(w) >= 3 and str(w[2]).strip()
             ]
-            if len(converted) >= 2 and split_boundary_candidates(cue=cue, words=converted):
+            if len(converted) >= 2 and split_boundary_candidates(
+                cue=cue, words=converted, speech_prob=speech_prob, frame_ms=frame_ms, switch_points_ms=switch_points,
+            ):
                 db_words_by_cue[cid] = converted
                 continue
         split_cues_need_reasr.append(cue)
@@ -433,22 +458,73 @@ def run_worker_pipeline(
         if u.get("kind") == "words":
             words_by_cue[int(u["cue_id"])] = list(u["words"])
 
-    # Stage 4: 再ASR通過発話と分割境界候補の WeSpeaker 話者照合（1回のセッションでまとめて抽出）
-    embed_requests: list[tuple[int, int, int]] = []
-    for i, utt in enumerate(recovered_raw):
-        embed_requests.append((i + 1, int(utt["start_ms"]), int(utt["end_ms"])))
+    # Stage 4: 再ASR通過発話と話者切替位置の WeSpeaker 照合（共有CPUセッション1回で2段バッチ抽出）
+    # 4a: 再ASR通過発話＋混在cueの短窓（800ms/150ms）埋め込みを抽出し、ANOVA変化点検出で語境界を精密選抜する
+    # 4b: 選抜した上位候補だけ左右全体埋め込みを抽出し、T01 + S0x の最終検証を行う
+    extra_embs: dict[int, np.ndarray] = {}
     split_plans: dict[int, list[dict]] = {}
-    key = 100_000
-    for cid, words in words_by_cue.items():
-        cands = split_boundary_candidates(cue=cues_by_id[cid], words=words)
-        for cand in cands:
-            cand["left_key"], cand["right_key"] = key, key + 1
-            embed_requests.append((key, int(cues_by_id[cid]["start_ms"]), cand["boundary_ms"]))
-            embed_requests.append((key + 1, cand["boundary_ms"], int(cues_by_id[cid]["end_ms"])))
-            key += 2
-        if cands:
-            split_plans[cid] = cands
-    extra_embs = embed_fn(wav_path, wespeaker_file, embed_requests) if embed_requests else {}
+    with _shared_sessions():
+        stage4a_requests: list[tuple[int, int, int]] = [
+            (i + 1, int(utt["start_ms"]), int(utt["end_ms"]))
+            for i, utt in enumerate(recovered_raw)
+        ]
+        raw_cands_by_cue: dict[int, list[dict]] = {}
+        win_keys_by_cue: dict[int, list[tuple[int, int]]] = {}
+        win_key = 200_000
+        for cid, words in words_by_cue.items():
+            cue = cues_by_id[cid]
+            all_cands = split_boundary_candidates(
+                cue=cue, words=words, speech_prob=speech_prob, frame_ms=frame_ms,
+                switch_points_ms=switch_points, max_boundaries=None,
+            )
+            if not all_cands:
+                continue
+            raw_cands_by_cue[cid] = all_cands
+            entries: list[tuple[int, int]] = []
+            for ws, we in split_window_spans(int(cue["start_ms"]), int(cue["end_ms"])):
+                stage4a_requests.append((win_key, ws, we))
+                entries.append((win_key, (ws + we) // 2))
+                win_key += 1
+            win_keys_by_cue[cid] = entries
+        if stage4a_requests:
+            extra_embs.update(embed_fn(wav_path, wespeaker_file, stage4a_requests))
+
+        stage4b_requests: list[tuple[int, int, int]] = []
+        part_key = 100_000
+        for cid, all_cands in raw_cands_by_cue.items():
+            cue = cues_by_id[cid]
+            cue_s, cue_e = int(cue["start_ms"]), int(cue["end_ms"])
+            win_centers: list[int] = []
+            win_vecs: list[np.ndarray] = []
+            for wk, center_ms in win_keys_by_cue.get(cid, ()):
+                vec = extra_embs.get(wk)
+                if vec is not None:
+                    win_centers.append(center_ms)
+                    win_vecs.append(vec)
+            if len(win_vecs) >= 4:
+                cands = localize_split_candidates(
+                    candidates=all_cands,
+                    cue_start_ms=cue_s,
+                    cue_end_ms=cue_e,
+                    window_centers_ms=win_centers,
+                    window_embeddings=win_vecs,
+                    ref_target=ref_target,
+                    other_centroids=other_centroids,
+                )
+            else:
+                cands = split_boundary_candidates(
+                    cue=cue, words=words_by_cue[cid], speech_prob=speech_prob,
+                    frame_ms=frame_ms, switch_points_ms=switch_points,
+                )
+            for cand in cands:
+                cand["left_key"], cand["right_key"] = part_key, part_key + 1
+                stage4b_requests.append((part_key, cue_s, cand["boundary_ms"]))
+                stage4b_requests.append((part_key + 1, cand["boundary_ms"], cue_e))
+                part_key += 2
+            if cands:
+                split_plans[cid] = cands
+        if stage4b_requests:
+            extra_embs.update(embed_fn(wav_path, wespeaker_file, stage4b_requests))
 
     recovered_events: list[dict] = []
     overlap_rejected: dict[str, int] = {}

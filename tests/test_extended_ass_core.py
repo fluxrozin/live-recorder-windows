@@ -540,7 +540,7 @@ def test_extended_ass_worker_pipeline_and_cli_exit_codes(tmp_path, monkeypatch):
     comp_row = pipe_res["standard_events"][1]
     assert comp_row["merge_op"] == "partial_complement" and comp_row["text"] == "補完された発話長い発話"
     assert comp_row["speaker_role"] == "target_candidate" and comp_row["start_ms"] == 1520
-    assert pipe_res["pipeline_version"] == "planA-e5"
+    assert pipe_res["pipeline_version"] == "planA-e7"
     assert pipe_res["target_suppressed"] is False and pipe_res["sample_excluded_ids"] == []
     # 原文はORIG注釈で1回だけ残し、品質基準を満たさなかった候補だけを NOTE 注釈（op=amb）に残す（no_speech は残さない）
     assert [n["note_kind"] for n in pipe_res["note_events"]] == ["orig", "amb"]
@@ -736,7 +736,7 @@ def test_read_wav_slice_from_reader_matches_path_helper(tmp_path):
     assert np.array_equal(actual, expected)
 
 
-def test_worker_handles_empty_overlap_prob_and_marks_short_split_unknown(tmp_path):
+def test_worker_handles_empty_overlap_prob_and_skips_split_without_other_cluster(tmp_path):
     wav_path = tmp_path / "audio.wav"
     _write_test_wav(wav_path, seconds=5.0)
     t_vec = l2_normalize(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32))
@@ -761,7 +761,7 @@ def test_worker_handles_empty_overlap_prob_and_marks_short_split_unknown(tmp_pat
     )
     assert len(res_empty["standard_events"]) == 3
 
-    # op=split で unknown かつ <1500ms の片へ speaker_short=True が付くこと
+    # 対抗話者クラスタ S0x が存在しない場合は T01+UNK へ無理に分割せず、amb=1 の標準行を保つこと
     def fake_embed(_w, _m, spans):
         out = {}
         for k, s, e in spans:
@@ -775,28 +775,23 @@ def test_worker_handles_empty_overlap_prob_and_marks_short_split_unknown(tmp_pat
                 out[k] = t_vec if e <= 7000 else u_vec
         return out
 
-    def fake_reasr(*_a, split_cues=None, **_k):
-        if not split_cues:
-            return []
-        return [{
-            "kind": "words", "cue_id": 3,
-            "words": [
-                {"start_ms": 4000, "end_ms": 7000, "word": "前半と"},
-                {"start_ms": 7000, "end_ms": 8200, "word": "後半"},
-            ],
-        }]
+    reasr_split_calls: list[int] = []
 
-    res_split = run_worker_pipeline(
+    def fake_reasr(*_a, split_cues=None, **_k):
+        reasr_split_calls.extend(int(c["index"]) for c in (split_cues or []))
+        return []
+
+    res_no_split = run_worker_pipeline(
         wav_path, req,
         pyannote_fn=lambda *_a: (np.full(500, 0.9, dtype=np.float32), np.zeros(500, dtype=np.float32), 20.0),
         embed_fn=fake_embed,
         reasr_fn=fake_reasr,
     )
-    split_parts = [ev for ev in res_split["standard_events"] if ev.get("merge_op") == "split"]
-    assert len(split_parts) == 2
-    right_part = max(split_parts, key=lambda ev: ev["start_ms"])
-    assert right_part["speaker_role"] == "unknown"
-    assert right_part["speaker_short"] is True
+    assert res_no_split["split_count"] == 0
+    assert reasr_split_calls == []
+    cue3 = [ev for ev in res_no_split["standard_events"] if ev["cue_id"] == 3]
+    assert len(cue3) == 1 and cue3[0]["ambiguous_conflict"] is True
+    assert cue3[0].get("merge_op", "standard") == "standard"
 
 
 def test_extended_ass_external_samples_use_slice_extraction_without_full_decode(tmp_path, monkeypatch):
@@ -1053,9 +1048,11 @@ def test_split_boundary_skips_a_small_kana_but_keeps_a_later_word_boundary():
         {"word": "次の話です", "start_ms": 3000, "end_ms": 6000},
     ]
 
-    assert split_boundary_candidates(cue=cue, words=words) == [
-        {"boundary_ms": 3000, "left_text": "いいなぁ", "right_text": "次の話です"}
+    cands = split_boundary_candidates(cue=cue, words=words)
+    assert [(c["boundary_ms"], c["left_text"], c["right_text"]) for c in cands] == [
+        (3000, "いいなぁ", "次の話です")
     ]
+    assert cands[0]["natural_break"] is True
 
 
 def test_external_sample_overlap_ratio_is_evaluated_in_worker(tmp_path):
