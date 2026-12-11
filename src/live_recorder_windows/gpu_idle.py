@@ -18,6 +18,8 @@ GPU_BUSY_UTILIZATION_PERCENT = 20
 MEMORY_IDLE_MAX_PERCENT = 60
 IDLE_SUSTAIN_SECONDS = 3.0
 OBSERVATION_STALE_SECONDS = 8.0
+MIN_ALIGNMENT_DRIVER_MAJOR = 580
+MIN_ALIGNMENT_CUDA_VERSION = 13000
 
 WAIT_UTILIZATION = "GPU使用率が高いため待機しています"
 WAIT_MEMORY = "GPUメモリが使用中のため待機しています"
@@ -86,6 +88,88 @@ def cuda_start_block() -> str | None:
     return None
 
 
+@dataclass(frozen=True)
+class GpuCapabilities:
+    """起動時・準備画面向けの GPU とドライバの能力（オフライン読取のみ）。"""
+
+    has_gpu: bool
+    device_count: int = 0
+    device_name: str | None = None
+    driver_version: str | None = None
+    driver_major: int | None = None
+    cuda_version: str | None = None
+    cuda_driver_version: int | None = None
+
+    @property
+    def supports_alignment(self) -> bool:
+        if not self.has_gpu:
+            return False
+        if self.driver_major is not None and self.driver_major >= MIN_ALIGNMENT_DRIVER_MAJOR:
+            return True
+        return self.cuda_driver_version is not None and self.cuda_driver_version >= MIN_ALIGNMENT_CUDA_VERSION
+
+
+def _parse_driver_major(version: str | None) -> int | None:
+    if not version:
+        return None
+    head = version.strip().split(".", 1)[0]
+    return int(head) if head.isdigit() else None
+
+
+def query_cuda_capabilities() -> GpuCapabilities:
+    """NVIDIA GPU の有無、名称、ドライバ版、CUDA ドライバ版を NVML から読む。"""
+    lib = _library()
+    if lib is None:
+        return GpuCapabilities(False)
+    count = ctypes.c_uint(0)
+    try:
+        status = lib.nvmlDeviceGetCount_v2(ctypes.byref(count))
+    except OSError:
+        return GpuCapabilities(False)
+    if status != NVML_SUCCESS or count.value == 0:
+        return GpuCapabilities(False)
+    driver_version: str | None = None
+    get_driver = getattr(lib, "nvmlSystemGetDriverVersion", None)
+    if get_driver is not None:
+        buf = ctypes.create_string_buffer(80)
+        try:
+            if get_driver(buf, len(buf)) == NVML_SUCCESS:
+                driver_version = buf.value.decode("ascii", errors="ignore").strip() or None
+        except OSError:
+            pass
+    cuda_driver_version: int | None = None
+    cuda_version: str | None = None
+    get_cuda = getattr(lib, "nvmlSystemGetCudaDriverVersion_v2", None)
+    if get_cuda is not None:
+        cuda_raw = ctypes.c_int(0)
+        try:
+            if get_cuda(ctypes.byref(cuda_raw)) == NVML_SUCCESS and cuda_raw.value > 0:
+                cuda_driver_version = int(cuda_raw.value)
+                cuda_version = f"{cuda_driver_version // 1000}.{(cuda_driver_version % 1000) // 10}"
+        except OSError:
+            pass
+    device_name: str | None = None
+    get_name = getattr(lib, "nvmlDeviceGetName", None)
+    if get_name is not None:
+        handle = ctypes.c_void_p()
+        try:
+            if lib.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(handle)) == NVML_SUCCESS:
+                name_buf = ctypes.create_string_buffer(96)
+                if get_name(handle, name_buf, len(name_buf)) == NVML_SUCCESS:
+                    device_name = name_buf.value.decode("utf-8", errors="ignore").strip() or None
+        except OSError:
+            pass
+    return GpuCapabilities(
+        has_gpu=True,
+        device_count=int(count.value),
+        device_name=device_name,
+        driver_version=driver_version,
+        driver_major=_parse_driver_major(driver_version),
+        cuda_version=cuda_version,
+        cuda_driver_version=cuda_driver_version,
+    )
+
+
 def query_cuda_occupancy() -> GpuSample:
     lib = _library()
     if lib is None:
@@ -144,6 +228,15 @@ def _library():
                 fn.restype = ctypes.c_int
             lib.nvmlDeviceGetMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Memory)]
             lib.nvmlDeviceGetMemoryInfo.restype = ctypes.c_int
+            for opt_name, argtypes in (
+                ("nvmlSystemGetDriverVersion", [ctypes.c_char_p, ctypes.c_uint]),
+                ("nvmlSystemGetCudaDriverVersion_v2", [ctypes.POINTER(ctypes.c_int)]),
+                ("nvmlDeviceGetName", [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint]),
+            ):
+                fn = getattr(lib, opt_name, None)
+                if fn is not None:
+                    fn.argtypes = argtypes
+                    fn.restype = ctypes.c_int
         except AttributeError:
             return None
         _nvml = lib

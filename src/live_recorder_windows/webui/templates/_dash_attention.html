@@ -8,7 +8,7 @@
     <li{% if step.done %} class="done"{% endif %}>
       <span class="ic {{ 'ok' if step.done else 'step' }}" aria-hidden="true">{{ "✓" if step.done else loop.index }}</span>
       <div class="cell2"><span class="t1">{{ step.title }}</span><span class="t2">{{ step.detail }}</span></div>
-      <span class="actions"><a class="btn btn-sm{{ ' btn-primary' if step.primary and not step.done }}{{ ' ghost' if step.done }}" href="{{ step.href }}">{{ step.label }}</a></span>
+      <span class="actions">{% if step.prepare_packs %}<button type="button" class="btn btn-sm btn-primary" data-setup-prepare="{{ step.prepare_packs|join(',') }}" data-record-consent="true">まとめて準備</button> {% endif %}<a class="btn btn-sm{{ ' btn-primary' if step.primary and not step.done }}{{ ' ghost' if step.done or step.prepare_packs }}" href="{{ step.href }}">{{ step.label }}</a></span>
     </li>
     {% endfor %}
   </ol>

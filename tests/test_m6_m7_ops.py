@@ -69,8 +69,13 @@ def test_distribution_config_103_keys_and_safe_defaults():
     validate(dist, dist)
     flat = _flatten(dist)
     # 2026-12-07 通知の4キー（notifications.*）で102、DBのバックアップ先（paths.backup_dir）で103、
-    # 2026-12-10 文字起こし直後の重なり自動検査（subtitles.speech.auto_overlap_check）で104キー
-    assert len(flat) == 104, f"expected 104 keys, got {len(flat)}"
+    # 2026-12-10 文字起こし直後の重なり自動検査（subtitles.speech.auto_overlap_check）で104キー、
+    # 2026-12-11 コンポーネント自動準備（setup.* の4キー）で108キー
+    assert len(flat) == 108, f"expected 108 keys, got {len(flat)}"
+    assert dist["setup"]["auto_prepare_policy"] == "on_demand"
+    assert dist["setup"]["pause_during_recording"] is True
+    assert dist["setup"]["consent_completed"] is False
+    assert dist["setup"]["enabled_packs"] == ["speech_core"]
     assert dist["subtitles"]["speech"]["auto_overlap_check"] is True
     assert "max_recording_gib" not in dist["storage"]
     assert "existing_recording_roots" not in dist["paths"]

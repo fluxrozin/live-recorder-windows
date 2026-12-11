@@ -334,7 +334,7 @@
         state.stopping = Boolean(content.stopping);
         showRecording(response.ok ? content.recording_count : 0);
       } else if (name === "models") {
-        showModels(content.models);
+        showModels(content);
       } else if (name === "settings-version") {
         el.textContent = content.revision === settings.dataset.revision ? "" : "別の操作で保存値が更新されました。入力は保持されています";
       } else if (name === "live-metrics") {
@@ -2133,28 +2133,128 @@
     refresh();
   }
 
-  function showModels(models, targetName) {
-      for (const m of models || []) {
+  function formatBytes(value) {
+    if (value == null || !Number.isFinite(value)) return "—";
+    if (value < 1024 * 1024) return `${Math.round(value / 1024)} KiB`;
+    if (value < 1024 ** 3) return `${(value / (1024 * 1024)).toFixed(1)} MiB`;
+    return `${(value / (1024 ** 3)).toFixed(2)} GiB`;
+  }
+
+  function showModels(payload, targetName) {
+      const models = Array.isArray(payload) ? payload : (payload?.models || []);
+      const active = Array.isArray(payload) ? null : payload?.active;
+      const packs = Array.isArray(payload) ? null : payload?.packs;
+      const runtime = Array.isArray(payload) ? null : payload?.runtime;
+      const env = Array.isArray(payload) ? null : payload?.environment;
+
+      const activeBox = $("[data-setup-active]");
+      if (activeBox && !Array.isArray(payload)) {
+        activeBox.hidden = !active;
+        if (active) {
+          const labelEl = $("[data-setup-active-label]", activeBox);
+          if (labelEl) labelEl.textContent = [active.label || "AI機能を準備中", active.step].filter(Boolean).join(" · ");
+          const pctEl = $("[data-setup-active-pct]", activeBox);
+          if (pctEl) pctEl.textContent = `${active.progress || 0}%`;
+          const bar = $("[data-setup-progress]", activeBox);
+          if (bar) bar.value = active.progress || 0;
+          const detail = $("[data-setup-active-detail]", activeBox);
+          if (detail) {
+            detail.textContent = active.paused_reason
+              || (active.total_bytes ? `${formatBytes(active.downloaded_bytes)} / ${formatBytes(active.total_bytes)}` : "");
+          }
+        }
+      }
+
+      if (packs) {
+        for (const p of packs) {
+          const row = $(`[data-setup-pack="${p.id}"]`);
+          if (!row) continue;
+          const sizeEl = $("[data-pack-size]", row);
+          if (sizeEl) sizeEl.textContent = p.state === "ready" ? "（準備済み）" : `（目安 ${formatBytes(p.remaining_bytes)}）`;
+          const badgeBox = $("[data-pack-badge]", row);
+          if (badgeBox) {
+            if (p.state === "ready") badgeBox.replaceChildren(badge("live", "準備済み"));
+            else if (p.state === "downloading") badgeBox.replaceChildren(badge("cmt", "準備中", true));
+            else if (p.state === "waiting") badgeBox.replaceChildren(badge("cmt", "待機中"));
+            else if (p.state === "failed") badgeBox.replaceChildren(badge("error", "失敗"));
+            else if (p.state === "update_available") badgeBox.replaceChildren(badge("warn", "更新あり"));
+            else badgeBox.replaceChildren(badge("idle", "未準備"));
+          }
+        }
+      }
+
+      if (runtime) {
+        const rtRow = $(`[data-runtime-row="${runtime.name}"]`);
+        if (rtRow) {
+          const metaEl = $("[data-runtime-meta]", rtRow);
+          if (metaEl) {
+            const baseText = runtime.source === "managed"
+              ? "アプリ管理環境に構築済み"
+              : (runtime.source === "legacy" ? "開発環境の既存ランタイムを利用中" : "GPU対応機で「まとめて準備」または右のボタンから自動構築します");
+            metaEl.textContent = (runtime.state === "downloading" || runtime.state === "waiting") && runtime.step
+              ? `${baseText} · ${runtime.progress || 0}% · ${runtime.step}`
+              : baseText;
+          }
+          const errEl = $("[data-runtime-error]", rtRow);
+          if (errEl) { errEl.textContent = runtime.error || ""; errEl.hidden = !runtime.error; }
+          const badgeBox = $("[data-runtime-badge]", rtRow);
+          if (badgeBox) {
+            if (runtime.state === "ready") badgeBox.replaceChildren(badge("live", "準備済み"));
+            else if (runtime.state === "downloading") badgeBox.replaceChildren(badge("cmt", "構築中", true));
+            else if (runtime.state === "waiting") badgeBox.replaceChildren(badge("cmt", "待機中"));
+            else if (runtime.state === "update_available") badgeBox.replaceChildren(badge("warn", "更新あり"));
+            else if (runtime.state === "failed") badgeBox.replaceChildren(badge("error", "構築失敗"));
+            else if (runtime.state === "cancelled") badgeBox.replaceChildren(badge("idle", "中止済み"));
+            else badgeBox.replaceChildren(badge("idle", "未構築"));
+          }
+          const btn = $("[data-runtime-build]", rtRow);
+          if (btn) {
+            const eligible = env ? env.alignment_eligible : true;
+            btn.disabled = runtime.state === "ready" || runtime.state === "downloading" || runtime.state === "waiting" || !eligible;
+            btn.textContent = runtime.state === "update_available"
+              ? "更新する"
+              : ((runtime.state === "failed" || runtime.state === "cancelled") ? "再試行" : "ランタイムを構築");
+          }
+        }
+      }
+
+      for (const m of models) {
         if (targetName && m.name !== targetName) continue;
         const row = $(`[data-model-row="${m.name}"]`);
         if (!row) continue;
         const meta = $("[data-model-meta]", row);
         const note = meta?.dataset.modelNote || "";
         if (meta) meta.textContent = m.revision ? [note, `rev ${m.revision}`].filter(Boolean).join(" · ") : note;
+        const prog = $("[data-model-progress]", row);
+        if (prog) {
+          const busy = m.state === "downloading" || m.state === "waiting";
+          prog.hidden = !busy;
+          prog.textContent = busy ? [`${m.progress || 0}%`, m.step].filter(Boolean).join(" · ") : "";
+        }
+        const envNote = $("[data-model-env]", row);
+        if (envNote && typeof m.environment_ready === "boolean") {
+          envNote.textContent = m.environment_ready
+            ? "別実行環境（align-env）：準備済み"
+            : "別実行環境（align-env）：未構築（上の「まとめて準備」または「ランタイムを構築」で自動構築します）";
+        }
         const err = $("[data-model-error]", row);
         if (err) { err.textContent = m.error || ""; err.hidden = !m.error; }
         const badgeBox = $("[data-model-badge]", row);
         if (badgeBox) {
           if (m.state === "ready") badgeBox.replaceChildren(badge("live", "取得済み"));
           else if (m.state === "downloading") badgeBox.replaceChildren(badge("cmt", "取得中", true));
+          else if (m.state === "waiting") badgeBox.replaceChildren(badge("cmt", "待機中"));
           else if (m.state === "failed") badgeBox.replaceChildren(badge("error", "取得失敗"));
+          else if (m.state === "cancelled") badgeBox.replaceChildren(badge("idle", "中止済み"));
           else badgeBox.replaceChildren(badge("idle", "未取得"));
         }
         const btn = $("[data-model-download]", row);
         if (btn) {
-          btn.disabled = m.state === "ready" || m.state === "downloading";
-          btn.textContent = m.state === "failed" ? "再試行" : "モデルを取得";
+          btn.disabled = m.state === "ready" || m.state === "downloading" || m.state === "waiting";
+          btn.textContent = m.state === "cancelled" ? "再開" : (m.state === "failed" ? "再試行" : "モデルを取得");
         }
+        const cancelBtn = $("[data-setup-cancel-item]", row);
+        if (cancelBtn) cancelBtn.hidden = !(m.state === "downloading" || m.state === "waiting");
       }
   }
 
@@ -2751,6 +2851,81 @@
       } finally { migCancel.disabled = false; markRegions(["system"]); }
       return;
     }
+    const setupPrepare = event.target.closest("[data-setup-prepare]");
+    if (setupPrepare) {
+      const packs = (setupPrepare.dataset.setupPrepare || "").split(",").filter(Boolean);
+      const recordConsent = setupPrepare.dataset.recordConsent === "true";
+      setupPrepare.disabled = true;
+      try {
+        const result = await api("POST", "/api/v1/setup/prepare", { packs, record_consent: recordConsent });
+        if (result.ok) toast(result.json.message || "AI機能の準備を開始しました");
+        else toast(errorText(result), true);
+      } catch {
+        toast("準備開始の結果を確認できませんでした", true);
+      } finally {
+        setupPrepare.disabled = false;
+        markRegions(["dashboard", "models", "system"]);
+      }
+      return;
+    }
+    const setupPrepareSelected = event.target.closest("[data-setup-prepare-selected]");
+    if (setupPrepareSelected) {
+      const packs = $$("[data-pack-check]:checked").map((el) => el.dataset.packCheck).filter(Boolean);
+      if (!packs.length) { toast("準備する機能パックを1つ以上選んでください", true); return; }
+      setupPrepareSelected.disabled = true;
+      try {
+        const result = await api("POST", "/api/v1/setup/prepare", { packs, record_consent: true });
+        if (result.ok) toast(result.json.message || "準備を開始しました");
+        else toast(errorText(result), true);
+        const response = await fetch("/api/v1/models", { cache: "no-store" });
+        if (response.ok) showModels(await response.json());
+      } catch {
+        toast("準備開始の結果を確認できませんでした", true);
+      } finally {
+        setupPrepareSelected.disabled = false;
+        state.dirty.add("models");
+        schedule(0);
+      }
+      return;
+    }
+    const runtimeBuild = event.target.closest("[data-runtime-build]");
+    if (runtimeBuild) {
+      const comp = runtimeBuild.dataset.runtimeBuild;
+      runtimeBuild.disabled = true;
+      try {
+        const result = await api("POST", "/api/v1/setup/prepare", { components: [comp] });
+        if (result.ok) toast(result.json.message || "ランタイム構築を開始しました");
+        else toast(errorText(result), true);
+        const response = await fetch("/api/v1/models", { cache: "no-store" });
+        if (response.ok) showModels(await response.json());
+      } catch {
+        runtimeBuild.disabled = false;
+        toast("ランタイム構築の結果を確認できませんでした", true);
+      } finally {
+        state.dirty.add("models");
+        schedule(0);
+      }
+      return;
+    }
+    const setupCancel = event.target.closest("[data-setup-cancel], [data-setup-cancel-item]");
+    if (setupCancel) {
+      const comp = setupCancel.dataset.setupCancelItem || null;
+      setupCancel.disabled = true;
+      try {
+        const result = await api("POST", "/api/v1/setup/cancel", comp ? { component: comp } : {});
+        if (result.ok) toast(result.json.message || "準備を中止しました");
+        else toast(errorText(result), true);
+        const response = await fetch("/api/v1/models", { cache: "no-store" });
+        if (response.ok) showModels(await response.json());
+      } catch {
+        toast("中止結果を確認できませんでした", true);
+      } finally {
+        setupCancel.disabled = false;
+        state.dirty.add("models");
+        schedule(0);
+      }
+      return;
+    }
     const modelDl = event.target.closest("[data-model-download]");
     if (modelDl) {
       const name = modelDl.dataset.modelDownload;
@@ -2764,7 +2939,7 @@
         if (accepted) toast(result.json.message || "モデル取得を受け付けました");
         else toast(errorText(result), true);
         const response = await fetch("/api/v1/models", { cache: "no-store" });
-        if (response.ok) showModels((await response.json()).models, name);
+        if (response.ok) showModels(await response.json(), name);
         else if (!accepted) modelDl.disabled = false;
       } catch {
         if (!accepted) {

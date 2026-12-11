@@ -1,25 +1,43 @@
-"""音声認識モデル管理（要求§7.9：明示取得・manifest確定・自動取得禁止・使用中保護）。"""
+"""モデルと追加実行環境の管理（部品台帳・版/SHA-256固定・レジューム・実進捗・中止・自動準備）。"""
 
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import threading
+import time
+from collections import deque
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
+import httpx
+
+from . import speech_realign
 from .files import checked_local_path
+from .gpu_idle import MIN_ALIGNMENT_DRIVER_MAJOR, GpuCapabilities, query_cuda_capabilities
 from .logs import redact
+from .media import Job
 
 logger = logging.getLogger("live_recorder_windows")
 
 ALIGN_MODEL = "cohere-transcribe-2"
+ALIGN_RUNTIME = "align-env"
+DISK_MARGIN_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
+_CHUNK_BYTES = 256 * 1024
+_PROGRESS_INTERVAL_SECONDS = 0.25
+
+
+class DownloadCancelled(Exception):
+    """利用者の中止操作または終了要求で準備処理を安全中断した。"""
+
 
 ALLOWED_MODELS = {
     "large-v3": {
@@ -27,20 +45,59 @@ ALLOWED_MODELS = {
         "label": "Whisper large-v3",
         "purpose": "speech",
         "kind": "whisper",
+        "pack": "speech_core",
+        "license": "MIT",
+        "approx_bytes": 3_090_835_702,
         "required_files": ("model.bin", "config.json"),
+        "download_files": (
+            "model.bin",
+            "config.json",
+            "preprocessor_config.json",
+            "tokenizer.json",
+            "vocabulary.json",
+        ),
+        "pinned_revision": "edaa852ec7e145841d8ffdb056a99866b5f0a478",
+        "sha256": {
+            "model.bin": "69f74147e3334731bc3a76048724833325d2ec74642fb52620eda87352e3d4f1",
+            "config.json": "a9306624f5ec14270a014b647e5c316b6e03a662c369758d1b90697a7b0655b9",
+            "preprocessor_config.json": "7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711",
+            "tokenizer.json": "6d8cbd7cd0d8d5815e478dac67b85a26bbe77c1f5e0c6d76d1ce2abc0e5f21ca",
+            "vocabulary.json": "c69260f2ab26d659b7c398f9a2b2b48ed0df16c3b47d7326782fd9cba71690c1",
+        },
     },
     "large-v3-turbo": {
         "repo_id": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
         "label": "Whisper large-v3-turbo",
         "purpose": "speech",
         "kind": "whisper",
+        "pack": "speech_core",
+        "license": "MIT",
+        "approx_bytes": 1_621_665_983,
         "required_files": ("model.bin", "config.json"),
+        "download_files": (
+            "model.bin",
+            "config.json",
+            "preprocessor_config.json",
+            "tokenizer.json",
+            "vocabulary.json",
+        ),
+        "pinned_revision": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf",
+        "sha256": {
+            "model.bin": "e76620f83d5f5b69efd3d87e3dc180c1bd21df9fbebacfd4335e5e1efcc018da",
+            "config.json": "b0253ea6c0d3bea6b1e19e91a02acfd3b53f4467362efcb5a3e6b16c9b3a9b7e",
+            "preprocessor_config.json": "7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711",
+            "tokenizer.json": "297b13372ac43916285644fb9687add3cc62ee2a1adb60da3dc25cc94c1871fd",
+            "vocabulary.json": "c69260f2ab26d659b7c398f9a2b2b48ed0df16c3b47d7326782fd9cba71690c1",
+        },
     },
     "pyannote-seg-3": {
         "repo_id": "onnx-community/pyannote-segmentation-3.0",
         "label": "pyannote segmentation 3.0 (ONNX)",
         "purpose": "extended_ass",
         "kind": "onnx",
+        "pack": "speech_core",
+        "license": "MIT",
+        "approx_bytes": 6_000_000,
         "required_files": ("onnx/model.onnx",),
         "pinned_revision": "733a93b6473d019a773298e08cefa686894b1854",
         "sha256": {
@@ -52,6 +109,9 @@ ALLOWED_MODELS = {
         "label": "WeSpeaker ResNet34-LM (ONNX)",
         "purpose": "extended_ass",
         "kind": "onnx",
+        "pack": "speech_core",
+        "license": "Apache-2.0",
+        "approx_bytes": 27_000_000,
         "required_files": ("voxceleb_resnet34_LM.onnx",),
         "pinned_revision": "f0c48c298fd835726c27956a5d617bad7115627e",
         "sha256": {
@@ -65,6 +125,11 @@ ALLOWED_MODELS = {
         "label": "Cohere Transcribe 2.0（字幕の時刻合わせ）",
         "purpose": "alignment",
         "kind": "transformers",
+        "pack": "alignment",
+        "license": "Apache-2.0",
+        "approx_bytes": 4_100_000_000,
+        "requires_gpu": True,
+        "min_driver_major": MIN_ALIGNMENT_DRIVER_MAJOR,
         "required_files": (
             "model.safetensors", "config.json", "generation_config.json", "processor_config.json",
             "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "chat_template.jinja",
@@ -87,6 +152,37 @@ ALLOWED_MODELS = {
         },
     },
 }
+
+ALLOWED_RUNTIMES = {
+    ALIGN_RUNTIME: {
+        "label": "字幕の時刻合わせ用ランタイム（PyTorch CUDA 13.0）",
+        "purpose": "alignment",
+        "kind": "uv_env",
+        "pack": "alignment",
+        "license": "BSD-3-Clause / Apache-2.0",
+        "approx_bytes": 3_600_000_000,
+        "requires_gpu": True,
+        "min_driver_major": MIN_ALIGNMENT_DRIVER_MAJOR,
+    },
+}
+
+SETUP_PACKS = {
+    "speech_core": {
+        "id": "speech_core",
+        "label": "音声字幕・話者識別（基本）",
+        "description": "配信の音声を文字起こしし、声の重なり検査と拡張ASSを使えるようにします",
+        "recommended": True,
+    },
+    "alignment": {
+        "id": "alignment",
+        "label": "字幕の時刻合わせ（高精度・GPU専用）",
+        "description": "NVIDIA GPU（ドライバ 580系以上）で音声字幕の開始・終了時刻を音声に精密に合わせます",
+        "recommended": False,
+        "requires_gpu": True,
+        "min_driver_major": MIN_ALIGNMENT_DRIVER_MAJOR,
+    },
+}
+
 REQUIRED_MODEL_FILES = ("model.bin", "config.json")
 EXTENDED_ASS_REQUIRED_MODELS = ("pyannote-seg-3", "wespeaker-resnet34-lm")
 
@@ -99,22 +195,166 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest().lower()
 
 
-def _default_hf_download(repo_id: str, staging_dir: Path, token: str | None) -> str:
-    """許可済み配布元（Hugging Face）から一時ディレクトリへ取得し確定revisionを返す。"""
-    from huggingface_hub import HfApi, hf_hub_download, snapshot_download
+def _resolve_uv_executable() -> Path | None:
+    """`uv.exe` を解決する（将来の同梱バイナリを優先し、無ければ PATH を参照）。"""
+    app_root = Path(__file__).resolve().parents[2]
+    for candidate in (app_root / "uv.exe", app_root / "bin" / "uv.exe"):
+        if candidate.is_file():
+            return candidate
+    found = shutil.which("uv.exe") or shutil.which("uv")
+    return Path(found) if found else None
 
+
+def _disk_free_bytes(path: Path) -> int | None:
+    probe = path
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    try:
+        return int(shutil.disk_usage(probe).free)
+    except OSError:
+        return None
+
+
+def _is_metered_connection() -> bool | None:
+    """Windows の従量制課金回線かどうかを軽量・非ブロッキングで確認する。取得不能なら None。"""
+    if os.name != "nt":
+        return None
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkList\DefaultMediaCost",
+        ) as key:
+            # 既定のメディアコストが 2（固定上限）なら従量制とみなす。
+            for name in ("WiFi", "Ethernet"):
+                try:
+                    value, _ = winreg.QueryValueEx(key, name)
+                    if value == 2:
+                        return True
+                except OSError:
+                    continue
+        return False
+    except OSError:
+        return None
+
+
+def _write_json_atomic(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}-")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+
+
+def _default_hf_download(
+    repo_id: str,
+    staging_dir: Path,
+    token: str | None,
+    *,
+    progress_cb=None,
+    cancel_event: threading.Event | None = None,
+) -> str:
+    """許可済み配布元（Hugging Face）から一時ディレクトリへ取得し確定 revision を返す。
+
+    版固定されたモデルは HTTP Range によるレジューム、チャンク単位の中止確認、実バイト進捗通知に対応する。
+    """
     meta = next((item for item in ALLOWED_MODELS.values() if item["repo_id"] == repo_id), None)
     if meta and meta.get("pinned_revision"):
         revision = str(meta["pinned_revision"])
-        for rel_file in meta["required_files"]:
-            hf_hub_download(
-                repo_id=repo_id,
-                filename=rel_file,
-                revision=revision,
-                local_dir=str(staging_dir),
-                token=token or False,
-            )
+        files = tuple(meta.get("download_files") or meta["required_files"])
+        expected_hashes: dict[str, str] = meta.get("sha256") or {}
+        approx_total = int(meta.get("approx_bytes") or 0)
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+
+        done_bytes = 0
+        total_bytes = approx_total
+        last_report = 0.0
+
+        def _emit(current_file: str, force: bool = False) -> None:
+            nonlocal last_report
+            if progress_cb is None:
+                return
+            now = time.monotonic()
+            if not force and now - last_report < _PROGRESS_INTERVAL_SECONDS:
+                return
+            last_report = now
+            progress_cb(done_bytes, max(total_bytes, done_bytes, 1), current_file)
+
+        with httpx.Client(
+            follow_redirects=True,
+            trust_env=False,
+            timeout=httpx.Timeout(30.0, read=120.0),
+        ) as client:
+            for rel_file in files:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise DownloadCancelled("利用者の中止要求により取得を中断しました")
+                target = staging_dir / rel_file
+                target.parent.mkdir(parents=True, exist_ok=True)
+                expected = expected_hashes.get(rel_file)
+                if target.is_file():
+                    if expected is None or _file_sha256(target) == expected.lower():
+                        done_bytes += target.stat().st_size
+                        _emit(rel_file, force=True)
+                        continue
+                    target.unlink(missing_ok=True)
+
+                part = target.with_name(target.name + ".part")
+                offset = part.stat().st_size if part.is_file() else 0
+                url = f"https://huggingface.co/{repo_id}/resolve/{revision}/{rel_file}"
+                req_headers = dict(headers)
+                if offset > 0:
+                    req_headers["Range"] = f"bytes={offset}-"
+                with client.stream("GET", url, headers=req_headers) as response:
+                    if response.status_code == 416 and offset > 0:
+                        part.unlink(missing_ok=True)
+                        offset = 0
+                        with client.stream("GET", url, headers=headers) as retry_resp:
+                            retry_resp.raise_for_status()
+                            mode = "wb"
+                            file_total = int(retry_resp.headers.get("content-length") or 0)
+                            if total_bytes < done_bytes + file_total:
+                                total_bytes = done_bytes + file_total
+                            with part.open(mode) as fp:
+                                for chunk in retry_resp.iter_bytes(_CHUNK_BYTES):
+                                    if cancel_event is not None and cancel_event.is_set():
+                                        raise DownloadCancelled("利用者の中止要求により取得を中断しました")
+                                    fp.write(chunk)
+                                    done_bytes += len(chunk)
+                                    _emit(rel_file)
+                    else:
+                        response.raise_for_status()
+                        if response.status_code == 206 and offset > 0:
+                            mode = "ab"
+                            done_bytes += offset
+                            rem = int(response.headers.get("content-length") or 0)
+                            if total_bytes < done_bytes + rem:
+                                total_bytes = done_bytes + rem
+                        else:
+                            mode = "wb"
+                            file_total = int(response.headers.get("content-length") or 0)
+                            if total_bytes < done_bytes + file_total:
+                                total_bytes = done_bytes + file_total
+                        _emit(rel_file, force=True)
+                        with part.open(mode) as fp:
+                            for chunk in response.iter_bytes(_CHUNK_BYTES):
+                                if cancel_event is not None and cancel_event.is_set():
+                                    raise DownloadCancelled("利用者の中止要求により取得を中断しました")
+                                fp.write(chunk)
+                                done_bytes += len(chunk)
+                                _emit(rel_file)
+                os.replace(part, target)
+                _emit(rel_file, force=True)
         return revision
+
+    from huggingface_hub import HfApi, snapshot_download
+
     api = HfApi(token=token or False)
     info = api.model_info(repo_id, token=token or False)
     revision = str(info.sha or "main")
@@ -127,27 +367,184 @@ def _default_hf_download(repo_id: str, staging_dir: Path, token: str | None) -> 
     return revision
 
 
+def _default_build_align_env(
+    data_dir: Path,
+    definition_dir: Path,
+    *,
+    uv_bin: Path | None = None,
+    progress_cb=None,
+    cancel_event: threading.Event | None = None,
+) -> dict:
+    """`data_dir/runtimes/align-env/.venv` に `align-env` を構築し自己検証結果を返す。"""
+    uv_exe = uv_bin or _resolve_uv_executable()
+    if uv_exe is None or not uv_exe.is_file():
+        raise RuntimeError("uv 実行ファイルが見つからないため、時刻合わせ用ランタイムを構築できません")
+    lock_hash = speech_realign.lock_sha256(definition_dir)
+    if not lock_hash:
+        raise RuntimeError("align-env/uv.lock が見つかりません")
+
+    rt_dir = checked_local_path(speech_realign.runtime_dir(data_dir))
+    venv_dir = checked_local_path(rt_dir / ".venv")
+    rt_dir.mkdir(parents=True, exist_ok=True)
+    # 構築中は旧 manifest を無効化し、途中中断が ready 扱いにならないようにする。
+    (rt_dir / "manifest.json").unlink(missing_ok=True)
+
+    if progress_cb:
+        progress_cb(10, "syncing", "PyTorch 実行環境を構築しています")
+
+    env = dict(os.environ)
+    env["UV_PROJECT_ENVIRONMENT"] = str(venv_dir)
+    env["UV_CACHE_DIR"] = str(checked_local_path(data_dir / "runtimes" / ".uv-cache"))
+    env["UV_PYTHON_INSTALL_DIR"] = str(checked_local_path(data_dir / "runtimes" / ".uv-python"))
+    env.pop("VIRTUAL_ENV", None)
+
+    cmd = [str(uv_exe), "sync", "--project", str(definition_dir), "--locked", "--no-editable"]
+    _run_cancellable_subprocess(cmd, env=env, cancel_event=cancel_event, timeout=3600.0)
+
+    if progress_cb:
+        progress_cb(90, "verifying", "実行環境の動作を確認しています")
+
+    py_exe = venv_dir / "Scripts" / "python.exe"
+    if not py_exe.is_file():
+        raise RuntimeError("構築後の Python 実行ファイルが見つかりません")
+    probe = _run_cancellable_subprocess(
+        [
+            str(py_exe), "-I", "-X", "utf8", "-c",
+            "import json, torch, transformers; print(json.dumps({'torch': torch.__version__, 'transformers': transformers.__version__}))",
+        ],
+        env={"SYSTEMROOT": os.environ.get("SYSTEMROOT", r"C:\Windows"), "PATH": os.environ.get("PATH", "")},
+        cancel_event=cancel_event,
+        timeout=120.0,
+    )
+    try:
+        versions = json.loads(probe.strip().splitlines()[-1])
+    except (IndexError, json.JSONDecodeError) as exc:
+        raise RuntimeError("構築後の動作確認に失敗しました") from exc
+    return {
+        "lock_sha256": lock_hash,
+        "torch_version": str(versions.get("torch") or ""),
+        "transformers_version": str(versions.get("transformers") or ""),
+    }
+
+
+def _run_cancellable_subprocess(
+    cmd: list[str], *, env: dict[str, str], cancel_event: threading.Event | None, timeout: float,
+) -> str:
+    job = Job()
+    deadline = time.monotonic() + timeout
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        creationflags=creationflags,
+    )
+    try:
+        job.attach(proc)
+        # stdout/stderr の詰まりを防ぐため別スレッドで回収する。
+        def _drain(stream, bucket: list[bytes]) -> None:
+            if stream is None:
+                return
+            for block in iter(lambda: stream.read(8192), b""):
+                bucket.append(block)
+
+        t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+        t_out.start()
+        t_err.start()
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                job.close()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                raise DownloadCancelled("利用者の中止要求により環境構築を中断しました")
+            if time.monotonic() >= deadline:
+                job.close()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                raise RuntimeError("環境構築が制限時間を超過しました")
+            time.sleep(0.15)
+        t_out.join(timeout=5)
+        t_err.join(timeout=5)
+    finally:
+        if job.handle:
+            job.close()
+    if proc.returncode != 0:
+        err_text = b"".join(err_chunks)[-400:].decode("utf-8", errors="replace").strip()
+        raise RuntimeError(err_text or f"終了コード {proc.returncode}")
+    return b"".join(out_chunks).decode("utf-8", errors="replace")
+
+
+def _supports_progress_kwargs(fn) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    return "progress_cb" in params and "cancel_event" in params
+
+
 class ModelManager:
     def __init__(
-        self, data_dir: Path, settings: dict, secrets, events, *,
-        allow_download: bool = False, download_fn=None, on_ready=None,
+        self,
+        data_dir: Path,
+        settings: dict,
+        secrets,
+        events,
+        *,
+        allow_download: bool = False,
+        download_fn=None,
+        on_ready=None,
+        runtime_builder_fn=None,
+        is_busy_fn=None,
+        persist_setup_fn=None,
+        gpu_caps_fn=None,
+        metered_fn=None,
+        disk_free_fn=None,
+        uv_bin_fn=None,
     ):
-        self.models_dir = checked_local_path(data_dir / "models")
+        self.data_dir = checked_local_path(data_dir)
+        self.models_dir = checked_local_path(self.data_dir / "models")
+        self.runtimes_dir = checked_local_path(self.data_dir / "runtimes")
         self.settings = settings
         self.secrets = secrets
         self.events = events
         self.allow_download = allow_download
         self.download_fn = download_fn or _default_hf_download
         self.on_ready = on_ready
+        self.runtime_builder_fn = runtime_builder_fn or _default_build_align_env
+        self.is_busy_fn = is_busy_fn
+        self.persist_setup_fn = persist_setup_fn
+        self.gpu_caps_fn = gpu_caps_fn or query_cuda_capabilities
+        self.metered_fn = metered_fn or _is_metered_connection
+        self.disk_free_fn = disk_free_fn or _disk_free_bytes
+        self.uv_bin_fn = uv_bin_fn or _resolve_uv_executable
         self.lock = threading.Lock()
         self._jobs: dict[str, dict] = {}
         self._threads: dict[str, threading.Thread] = {}
+        self._cancel_events: dict[str, threading.Event] = {}
+        self._queue: deque[tuple[str, bool]] = deque()
+        self._queue_set: set[str] = set()
+        self._queue_wake = threading.Event()
+        self._shutdown = threading.Event()
+        self._queue_thread: threading.Thread | None = None
+        self._paused_reason: str | None = None
 
+    # ------------------------------------------------------------ 残骸掃除・パス解決
     def cleanup_residue(self) -> int:
-        """起動時に、取得中断で残った `.{モデル名}.downloading-*` と `.{モデル名}.replaced-*` だけを掃除する。
+        """起動時に残骸を掃除する。
 
-        命名が許可モデル名と完全一致するもののみ対象。`.replaced-*` は置換途中で最終ディレクトリが
-        無いときだけ旧版として戻し、それ以外は削除する。取得中のジョブがあれば何もしない。
+        - 旧形式 `.{モデル名}.downloading-<8hex>` と `.{モデル名}.replaced-<8hex>` を安全に掃除（`.replaced-*` は最終先が無いときだけ復旧）。
+        - レジューム用の固定名 `.{モデル名}.downloading` は、`staging-meta.json` の revision が現行の固定版と一致するときだけ保持し、不一致・破損のみ掃除する。
         """
         removed = 0
         with self.lock:
@@ -160,13 +557,21 @@ class ModelManager:
         except OSError:
             return 0
         for entry in entries:
-            for name in ALLOWED_MODELS:
+            if not entry.is_dir() or entry.is_symlink():
+                continue
+            for name, meta in ALLOWED_MODELS.items():
+                if entry.name == f".{name}.downloading":
+                    if not self._staging_matches_current(entry, name, meta):
+                        try:
+                            shutil.rmtree(entry)
+                            removed += 1
+                        except OSError as exc:
+                            logger.warning("model staging cleanup skipped name=%s: %s", entry.name, type(exc).__name__)
+                    continue
                 for kind in ("downloading", "replaced"):
                     if not re.fullmatch(rf"\.{re.escape(name)}\.{kind}-[0-9a-f]{{8}}", entry.name):
                         continue
                     try:
-                        if not entry.is_dir() or entry.is_symlink():
-                            continue
                         final_dir = self.model_path(name)
                         if kind == "replaced" and not final_dir.exists():
                             os.replace(entry, final_dir)
@@ -176,6 +581,20 @@ class ModelManager:
                     except OSError as exc:
                         logger.warning("model residue cleanup skipped name=%s: %s", entry.name, type(exc).__name__)
         return removed
+
+    @staticmethod
+    def _staging_matches_current(staging: Path, name: str, meta: dict) -> bool:
+        expected_rev = meta.get("pinned_revision")
+        if not expected_rev:
+            return False
+        meta_file = staging / "staging-meta.json"
+        if not meta_file.is_file():
+            return False
+        try:
+            data = json.loads(meta_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        return isinstance(data, dict) and data.get("model") == name and data.get("revision") == expected_rev
 
     def model_path(self, name: str) -> Path:
         if name not in ALLOWED_MODELS:
@@ -205,67 +624,303 @@ class ModelManager:
         return data
 
     def is_ready(self, name: str) -> bool:
+        if name == ALIGN_RUNTIME:
+            return self.is_runtime_ready(name)
         return self.read_manifest(name) is not None
 
+    def is_runtime_ready(self, name: str = ALIGN_RUNTIME) -> bool:
+        if name != ALIGN_RUNTIME:
+            raise ValueError("許可されていないランタイム名です")
+        return speech_realign.environment_ready(self.data_dir)
+
+    def align_python_path(self) -> Path:
+        return speech_realign.align_python(self.data_dir)
+
+    def runtime_status(self, name: str = ALIGN_RUNTIME) -> dict:
+        if name != ALIGN_RUNTIME:
+            raise ValueError("許可されていないランタイム名です")
+        meta = ALLOWED_RUNTIMES[name]
+        manifest = speech_realign.read_runtime_manifest(self.data_dir)
+        source = speech_realign.environment_source(self.data_dir)
+        expected_lock = speech_realign.lock_sha256()
+        outdated = bool(manifest and expected_lock and manifest.get("lock_sha256") != expected_lock)
+        with self.lock:
+            job = dict(self._jobs.get(name) or {})
+        if job.get("state") in ("downloading", "waiting"):
+            state = job["state"]
+        elif source != "missing":
+            state = "update_available" if outdated else "ready"
+        elif job.get("state") == "failed":
+            state = "failed"
+        elif job.get("state") == "cancelled":
+            state = "cancelled"
+        else:
+            state = "not_installed"
+        return {
+            "name": name,
+            "label": meta["label"],
+            "purpose": meta["purpose"],
+            "kind": meta["kind"],
+            "pack": meta["pack"],
+            "license": meta["license"],
+            "approx_bytes": meta["approx_bytes"],
+            "state": state,
+            "source": source,
+            "environment_ready": source != "missing",
+            "outdated": outdated,
+            "revision": (manifest.get("lock_sha256") or "")[:12] if manifest else None,
+            "completed_at": manifest.get("completed_at") if manifest else None,
+            "path": str(speech_realign.runtime_dir(self.data_dir)),
+            "progress": job.get("progress", 100 if state == "ready" else 0),
+            "downloaded_bytes": job.get("downloaded_bytes", 0),
+            "total_bytes": job.get("total_bytes", meta["approx_bytes"]),
+            "step": job.get("step"),
+            "error": job.get("error"),
+        }
+
+    # ------------------------------------------------------------ 一覧・状態・診断
     def list_models(self) -> list[dict]:
         configured = self.settings["subtitles"]["speech"]["speech_model"]
         items = []
         with self.lock:
-            jobs = dict(self._jobs)
+            jobs = {k: dict(v) for k, v in self._jobs.items()}
+        env_ready = self.is_runtime_ready(ALIGN_RUNTIME)
+        env_source = speech_realign.environment_source(self.data_dir)
         for name, meta in ALLOWED_MODELS.items():
             manifest = self.read_manifest(name)
             job = jobs.get(name)
-            if job and job.get("state") == "downloading":
-                state = "downloading"
+            if job and job.get("state") in ("downloading", "waiting"):
+                state = job["state"]
             elif manifest is not None:
                 state = "ready"
-            elif job and job.get("state") == "failed":
-                state = "failed"
+            elif job and job.get("state") in ("failed", "cancelled"):
+                state = job["state"]
             else:
                 state = "not_installed"
             purpose = meta.get("purpose", "speech")
-            extra = {}
+            extra: dict = {}
             if purpose == "alignment":
-                # 整列は別実行環境（align-env）とモデルが両方そろったときだけ働く。環境の有無も画面に出す。
-                from .speech_realign import environment_ready
-
-                extra["environment_ready"] = environment_ready()
+                extra["environment_ready"] = env_ready
+                extra["environment_source"] = env_source
             items.append({
                 **extra,
                 "name": name,
                 "label": meta["label"],
                 "purpose": purpose,
+                "kind": meta.get("kind", "model"),
+                "pack": meta.get("pack", "speech_core"),
+                "license": meta.get("license", ""),
+                "approx_bytes": int(meta.get("approx_bytes") or 0),
                 "repo_id": meta["repo_id"],
                 "state": state,
                 "in_use": name == configured if purpose == "speech" else True,
                 "revision": manifest.get("revision") if manifest else None,
                 "completed_at": manifest.get("completed_at") if manifest else None,
                 "path": str(self.model_path(name)),
-                "progress": job.get("progress") if job else (100 if manifest else 0),
+                "progress": job.get("progress", 0) if job and state in ("downloading", "waiting") else (100 if manifest else 0),
+                "downloaded_bytes": job.get("downloaded_bytes", 0) if job else 0,
+                "total_bytes": job.get("total_bytes", int(meta.get("approx_bytes") or 0)) if job else int(meta.get("approx_bytes") or 0),
+                "step": job.get("step") if job else None,
                 "error": job.get("error") if job else None,
             })
         return items
 
-    def _run_download(self, name: str) -> None:
+    def pack_component_ids(self, pack_id: str) -> list[str]:
+        if pack_id == "speech_core":
+            configured = self.settings["subtitles"]["speech"]["speech_model"]
+            speech_name = configured if configured in ("large-v3", "large-v3-turbo") else "large-v3"
+            return ["pyannote-seg-3", "wespeaker-resnet34-lm", speech_name]
+        if pack_id == "alignment":
+            return [ALIGN_RUNTIME, ALIGN_MODEL]
+        raise ValueError(f"未対応の機能パックです: {pack_id}")
+
+    def environment_diagnosis(self) -> dict:
+        gpu: GpuCapabilities = self.gpu_caps_fn()
+        uv_path = self.uv_bin_fn()
+        free_bytes = self.disk_free_fn(self.data_dir)
+        metered = self.metered_fn()
+        busy = bool(self.is_busy_fn()) if self.is_busy_fn is not None else False
+        device = self.settings.get("subtitles", {}).get("speech", {}).get("speech_device", "cuda")
+        alignment_eligible = bool(gpu.supports_alignment and uv_path is not None and device == "cuda")
+        alignment_reason: str | None = None
+        if device != "cuda":
+            alignment_reason = "実行デバイスが CPU のため時刻合わせは使いません"
+        elif not gpu.has_gpu:
+            alignment_reason = "NVIDIA GPU が検出されないため利用できません"
+        elif not gpu.supports_alignment:
+            ver = gpu.driver_version or "不明"
+            alignment_reason = f"NVIDIA ドライバ {MIN_ALIGNMENT_DRIVER_MAJOR} 系以上が必要です（現在: {ver}）"
+        elif uv_path is None:
+            alignment_reason = "ランタイム構築用の uv が見つかりません"
+        return {
+            "has_gpu": gpu.has_gpu,
+            "gpu_name": gpu.device_name,
+            "driver_version": gpu.driver_version,
+            "driver_major": gpu.driver_major,
+            "cuda_version": gpu.cuda_version,
+            "supports_alignment": gpu.supports_alignment,
+            "alignment_eligible": alignment_eligible,
+            "alignment_reason": alignment_reason,
+            "uv_available": uv_path is not None,
+            "data_free_bytes": free_bytes,
+            "metered_connection": metered,
+            "busy_recording": busy,
+        }
+
+    def setup_status(self) -> dict:
+        env = self.environment_diagnosis()
+        models_list = self.list_models()
+        runtime_row = self.runtime_status(ALIGN_RUNTIME)
+        by_id = {m["name"]: m for m in models_list}
+        by_id[ALIGN_RUNTIME] = runtime_row
+
+        setup_cfg = self.settings.get("setup") or {}
+        policy = {
+            "auto_prepare_policy": setup_cfg.get("auto_prepare_policy", "on_demand"),
+            "pause_during_recording": bool(setup_cfg.get("pause_during_recording", True)),
+            "consent_completed": bool(setup_cfg.get("consent_completed", False)),
+            "enabled_packs": list(setup_cfg.get("enabled_packs") or ["speech_core"]),
+        }
+
+        packs = []
+        for pack_id, meta in SETUP_PACKS.items():
+            comp_ids = self.pack_component_ids(pack_id)
+            comps = [by_id[cid] for cid in comp_ids]
+            total_bytes = sum(int(c.get("approx_bytes") or 0) for c in comps)
+            remaining_bytes = sum(
+                int(c.get("approx_bytes") or 0) for c in comps if c["state"] != "ready"
+            )
+            ready_count = sum(1 for c in comps if c["state"] == "ready")
+            if all(c["state"] == "ready" for c in comps):
+                pack_state = "ready"
+            elif any(c["state"] == "downloading" for c in comps):
+                pack_state = "downloading"
+            elif any(c["state"] == "waiting" for c in comps):
+                pack_state = "waiting"
+            elif any(c["state"] == "failed" for c in comps):
+                pack_state = "failed"
+            elif any(c["state"] == "update_available" for c in comps):
+                pack_state = "update_available"
+            else:
+                pack_state = "not_installed"
+            eligible = True if pack_id == "speech_core" else env["alignment_eligible"]
+            reason = None if eligible else env["alignment_reason"]
+            default_checked = (
+                pack_id in policy["enabled_packs"]
+                if policy["consent_completed"]
+                else (pack_id == "speech_core" or eligible)
+            )
+            packs.append({
+                "id": pack_id,
+                "label": meta["label"],
+                "description": meta["description"],
+                "state": pack_state,
+                "ready_count": ready_count,
+                "total_count": len(comps),
+                "total_bytes": total_bytes,
+                "remaining_bytes": remaining_bytes,
+                "eligible": eligible,
+                "reason": reason,
+                "default_checked": bool(default_checked and eligible),
+                "components": comp_ids,
+            })
+
+        with self.lock:
+            paused_reason = self._paused_reason
+            queued_ids = list(self._queue_set)
+        active_items = [c for c in by_id.values() if c["state"] in ("downloading", "waiting")]
+        running = next((c for c in active_items if c["state"] == "downloading"), None)
+        active = None
+        if running or active_items or paused_reason:
+            focus = running or (active_items[0] if active_items else None)
+            active = {
+                "running": running is not None,
+                "waiting": running is None and bool(active_items),
+                "paused_reason": paused_reason,
+                "component": focus["name"] if focus else None,
+                "label": focus["label"] if focus else None,
+                "progress": focus["progress"] if focus else 0,
+                "downloaded_bytes": focus.get("downloaded_bytes", 0) if focus else 0,
+                "total_bytes": focus.get("total_bytes", 0) if focus else 0,
+                "step": focus.get("step") if focus else None,
+                "remaining_count": len(set(queued_ids) | {c["name"] for c in active_items}),
+            }
+        return {
+            "as_of": datetime.now(UTC).isoformat(),
+            "allow_download": self.allow_download,
+            "environment": env,
+            "policy": policy,
+            "packs": packs,
+            "models": models_list,
+            "runtime": runtime_row,
+            "active": active,
+        }
+
+    # ------------------------------------------------------------ ダウンロード・構築実行
+    def _update_job(self, name: str, **fields) -> None:
+        with self.lock:
+            current = dict(self._jobs.get(name) or {})
+            current.update(fields)
+            current["updated_at"] = datetime.now(UTC).isoformat()
+            self._jobs[name] = current
+
+    def _run_download(self, name: str, cancel_event: threading.Event | None = None) -> None:
         meta = ALLOWED_MODELS[name]
         repo_id = meta["repo_id"]
         required = meta["required_files"]
         expected_hashes: dict[str, str] = meta.get("sha256") or {}
+        approx_total = int(meta.get("approx_bytes") or 0)
+        cancel_ev = cancel_event or threading.Event()
         self.models_dir.mkdir(parents=True, exist_ok=True)
-        staging = checked_local_path(self.models_dir / f".{name}.downloading-{uuid4().hex[:8]}")
+        staging = checked_local_path(self.models_dir / f".{name}.downloading")
+        target_rev = meta.get("pinned_revision")
+        if staging.exists() and not self._staging_matches_current(staging, name, meta):
+            shutil.rmtree(staging, ignore_errors=True)
         staging.mkdir(parents=True, exist_ok=True)
+        if target_rev:
+            _write_json_atomic(staging / "staging-meta.json", {"model": name, "revision": target_rev})
         token = self.secrets.get(self.settings["credentials"]["hf_token_env"])
+
+        def _on_progress(done_bytes: int, total_bytes: int, current_file: str) -> None:
+            pct = min(99, max(1, int(done_bytes * 100 // max(total_bytes, 1))))
+            self._update_job(
+                name,
+                state="downloading",
+                progress=pct,
+                downloaded_bytes=done_bytes,
+                total_bytes=total_bytes,
+                step=f"取得中 ({current_file})",
+                error=None,
+            )
+            self.events.notify("settings", "speech", "system")
+
         try:
-            revision = str(self.download_fn(repo_id, staging, token) or "unknown")
+            if _supports_progress_kwargs(self.download_fn):
+                revision = str(
+                    self.download_fn(
+                        repo_id, staging, token, progress_cb=_on_progress, cancel_event=cancel_ev,
+                    )
+                    or "unknown"
+                )
+            else:
+                revision = str(self.download_fn(repo_id, staging, token) or "unknown")
+            if cancel_ev.is_set():
+                raise DownloadCancelled("利用者の中止要求により取得を中断しました")
+
+            self._update_job(name, state="downloading", progress=99, step="整合性を検証中", error=None)
             missing = [req for req in required if not (staging / req).is_file()]
             if missing:
                 raise ValueError(f"取得結果に必要ファイルが不足しています: {', '.join(missing)}")
             recorded_hashes: dict[str, str] = {}
             for rel_file, expected in expected_hashes.items():
-                actual = _file_sha256(staging / rel_file)
+                file_path = staging / rel_file
+                if not file_path.is_file():
+                    raise ValueError(f"取得結果に必要ファイルが不足しています: {rel_file}")
+                actual = _file_sha256(file_path)
                 if actual != expected.lower():
                     raise ValueError(f"取得ファイルのSHA-256整合検証に失敗しました: {rel_file}")
                 recorded_hashes[rel_file] = actual
+            (staging / "staging-meta.json").unlink(missing_ok=True)
             completed_at = datetime.now(UTC).isoformat()
             manifest_payload = {
                 "model": name,
@@ -278,16 +933,7 @@ class ModelManager:
             }
             if recorded_hashes:
                 manifest_payload["sha256"] = recorded_hashes
-            handle, tmp_manifest = tempfile.mkstemp(dir=staging, prefix=".manifest-")
-            try:
-                with os.fdopen(handle, "w", encoding="utf-8") as stream:
-                    json.dump(manifest_payload, stream, ensure_ascii=False, indent=2)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(tmp_manifest, staging / "manifest.json")
-            except BaseException:
-                Path(tmp_manifest).unlink(missing_ok=True)
-                raise
+            _write_json_atomic(staging / "manifest.json", manifest_payload)
 
             final_dir = self.model_path(name)
             if final_dir.exists():
@@ -301,53 +947,375 @@ class ModelManager:
                 shutil.rmtree(backup_dir, ignore_errors=True)
             else:
                 os.replace(staging, final_dir)
-            with self.lock:
-                self._jobs[name] = {
-                    "state": "ready",
-                    "progress": 100,
-                    "error": None,
-                    "revision": revision,
-                    "updated_at": completed_at,
-                }
+            self._update_job(
+                name,
+                state="ready",
+                progress=100,
+                downloaded_bytes=approx_total,
+                total_bytes=approx_total,
+                step="完了",
+                error=None,
+                revision=revision,
+            )
             if self.on_ready is not None:
                 self.on_ready(name)
+        except DownloadCancelled:
+            # 固定ステージングはレジューム用に保持する。
+            self._update_job(name, state="cancelled", step="中止しました", error=None)
         except Exception as exc:
+            # 整合検証失敗や不完全取得はステージングを破棄し、次回クリーンに取り直す。
             shutil.rmtree(staging, ignore_errors=True)
-            with self.lock:
-                self._jobs[name] = {
-                    "state": "failed",
-                    "progress": 0,
-                    "error": redact(str(exc))[:200],
-                    "updated_at": datetime.now(UTC).isoformat(),
-                }
+            self._update_job(
+                name,
+                state="failed",
+                progress=0,
+                step="失敗",
+                error=redact(str(exc))[:200],
+            )
+        finally:
+            self.events.notify("settings", "speech", "system")
+
+    def _run_runtime_build(self, name: str, cancel_event: threading.Event | None = None) -> None:
+        meta = ALLOWED_RUNTIMES[name]
+        cancel_ev = cancel_event or threading.Event()
+
+        def _on_step(pct: int, _code: str, message: str) -> None:
+            self._update_job(name, state="downloading", progress=pct, step=message, error=None)
+            self.events.notify("settings", "speech", "system")
+
+        try:
+            uv_bin = self.uv_bin_fn()
+            result = self.runtime_builder_fn(
+                self.data_dir,
+                speech_realign.definition_dir(),
+                uv_bin=uv_bin,
+                progress_cb=_on_step,
+                cancel_event=cancel_ev,
+            )
+            if cancel_ev.is_set():
+                raise DownloadCancelled("利用者の中止要求により環境構築を中断しました")
+            completed_at = datetime.now(UTC).isoformat()
+            rt_dir = checked_local_path(speech_realign.runtime_dir(self.data_dir))
+            manifest_payload = {
+                "component": name,
+                "complete": True,
+                "lock_sha256": result.get("lock_sha256") or speech_realign.lock_sha256() or "",
+                "torch_version": result.get("torch_version", ""),
+                "transformers_version": result.get("transformers_version", ""),
+                "completed_at": completed_at,
+            }
+            _write_json_atomic(rt_dir / "manifest.json", manifest_payload)
+            self._update_job(
+                name,
+                state="ready",
+                progress=100,
+                downloaded_bytes=meta["approx_bytes"],
+                total_bytes=meta["approx_bytes"],
+                step="完了",
+                error=None,
+            )
+            if self.on_ready is not None:
+                self.on_ready(name)
+        except DownloadCancelled:
+            self._update_job(name, state="cancelled", step="中止しました", error=None)
+        except Exception as exc:
+            self._update_job(
+                name,
+                state="failed",
+                progress=0,
+                step="失敗",
+                error=redact(str(exc))[:200],
+            )
         finally:
             self.events.notify("settings", "speech", "system")
 
     def request_download(self, name: str) -> dict:
-        """許可済みモデルの明示取得を受け付ける（起動・推論・診断から自動取得しない）。"""
-        if name not in ALLOWED_MODELS:
+        """許可済みモデルまたは時刻合わせランタイムの取得・構築を受け付ける。"""
+        is_runtime = name == ALIGN_RUNTIME
+        if not is_runtime and name not in ALLOWED_MODELS:
             raise ValueError("許可されていないモデル名です")
-        if self.is_ready(name):
+        if is_runtime:
+            rt = self.runtime_status(name)
+            if rt["state"] == "ready":
+                return {"model": name, "state": "ready", "message": "このランタイムは準備済みです"}
+        elif self.is_ready(name):
             return {"model": name, "state": "ready", "message": "このモデルは取得済みです"}
         if not self.allow_download:
-            with self.lock:
-                self._jobs[name] = {
-                    "state": "failed",
-                    "progress": 0,
-                    "error": "モデル取得は明示許可・配布元確認が未確定のため保留中です",
-                    "updated_at": datetime.now(UTC).isoformat(),
-                }
+            self._update_job(
+                name,
+                state="failed",
+                progress=0,
+                error="モデル取得は明示許可・配布元確認が未確定のため保留中です",
+            )
             self.events.notify("settings", "speech", "system")
             raise PermissionError("モデル取得の明示許可が未確定のため実行を保留しました")
         with self.lock:
             if self._jobs.get(name, {}).get("state") == "downloading":
                 return {"model": name, "state": "downloading", "message": "取得を実行中です"}
+            cancel_ev = threading.Event()
+            self._cancel_events[name] = cancel_ev
+            total = int((ALLOWED_RUNTIMES[name] if is_runtime else ALLOWED_MODELS[name]).get("approx_bytes") or 0)
             self._jobs[name] = {
-                "state": "downloading", "progress": 10, "error": None,
+                "state": "downloading",
+                "progress": 1,
+                "downloaded_bytes": 0,
+                "total_bytes": total,
+                "step": "準備中",
+                "error": None,
                 "updated_at": datetime.now(UTC).isoformat(),
             }
-            worker = threading.Thread(target=self._run_download, args=(name,), name=f"model-dl-{name}", daemon=True)
+            target = self._run_runtime_build if is_runtime else self._run_download
+            worker = threading.Thread(target=target, args=(name, cancel_ev), name=f"model-dl-{name}", daemon=True)
             self._threads[name] = worker
             worker.start()
         self.events.notify("settings", "speech", "system")
-        return {"model": name, "state": "downloading", "message": "モデル取得を開始しました"}
+        return {"model": name, "state": "downloading", "message": "準備を開始しました" if is_runtime else "モデル取得を開始しました"}
+
+    # ------------------------------------------------------------ 一括・自動準備キュー
+    def queue_prepare(
+        self,
+        *,
+        packs: list[str] | None = None,
+        components: list[str] | None = None,
+        record_consent: bool = False,
+        automatic: bool = False,
+        ignore_metered: bool = False,
+    ) -> dict:
+        """機能パックまたは部品一覧を順序付きで準備キューへ投入する。"""
+        if not self.allow_download:
+            raise PermissionError("モデル取得の明示許可が未確定のため実行を保留しました")
+
+        env = self.environment_diagnosis()
+        selected_packs: list[str] = []
+        ordered_ids: list[str] = []
+        for pack_id in packs or ():
+            if pack_id not in SETUP_PACKS:
+                raise ValueError(f"未対応の機能パックです: {pack_id}")
+            if pack_id == "alignment" and not env["alignment_eligible"]:
+                if automatic:
+                    continue
+                raise ValueError(env["alignment_reason"] or "字幕の時刻合わせはこの環境で利用できません")
+            if pack_id not in selected_packs:
+                selected_packs.append(pack_id)
+            for cid in self.pack_component_ids(pack_id):
+                if cid not in ordered_ids:
+                    ordered_ids.append(cid)
+        for cid in components or ():
+            if cid != ALIGN_RUNTIME and cid not in ALLOWED_MODELS:
+                raise ValueError(f"許可されていない部品です: {cid}")
+            if cid in (ALIGN_RUNTIME, ALIGN_MODEL) and not env["alignment_eligible"]:
+                if automatic:
+                    continue
+                raise ValueError(env["alignment_reason"] or "字幕の時刻合わせはこの環境で利用できません")
+            if cid not in ordered_ids:
+                ordered_ids.append(cid)
+
+        if record_consent:
+            consent_packs = selected_packs or list(self.settings.get("setup", {}).get("enabled_packs") or ["speech_core"])
+            self.settings.setdefault("setup", {})["consent_completed"] = True
+            self.settings["setup"]["enabled_packs"] = list(consent_packs)
+            if self.persist_setup_fn is not None:
+                self.persist_setup_fn({"consent_completed": True, "enabled_packs": list(consent_packs)})
+
+        pending: list[str] = []
+        for cid in ordered_ids:
+            if cid == ALIGN_RUNTIME:
+                if self.runtime_status(cid)["state"] != "ready":
+                    pending.append(cid)
+            elif not self.is_ready(cid):
+                pending.append(cid)
+
+        if not pending:
+            self.events.notify("settings", "speech", "system")
+            return {"state": "ready", "queued": [], "message": "選択された機能はすべて準備済みです"}
+
+        needed_bytes = sum(
+            int((ALLOWED_RUNTIMES[c] if c == ALIGN_RUNTIME else ALLOWED_MODELS[c]).get("approx_bytes") or 0)
+            for c in pending
+        )
+        free_bytes = env["data_free_bytes"]
+        if free_bytes is not None and free_bytes < needed_bytes + DISK_MARGIN_BYTES:
+            need_gib = (needed_bytes + DISK_MARGIN_BYTES) / (1024 ** 3)
+            free_gib = free_bytes / (1024 ** 3)
+            raise ValueError(f"空き容量が不足しています（必要目安 {need_gib:.1f} GiB / 空き {free_gib:.1f} GiB）")
+
+        if automatic and not ignore_metered and env["metered_connection"] is True:
+            with self.lock:
+                self._paused_reason = "従量制課金回線のため自動準備を待機しています"
+            self.events.notify("settings", "speech", "system")
+            return {"state": "paused", "queued": [], "message": self._paused_reason}
+
+        with self.lock:
+            self._paused_reason = None
+            added: list[str] = []
+            for cid in pending:
+                if cid in self._queue_set or self._jobs.get(cid, {}).get("state") == "downloading":
+                    continue
+                self._queue.append((cid, automatic))
+                self._queue_set.add(cid)
+                total = int((ALLOWED_RUNTIMES[cid] if cid == ALIGN_RUNTIME else ALLOWED_MODELS[cid]).get("approx_bytes") or 0)
+                self._jobs[cid] = {
+                    "state": "waiting",
+                    "progress": 0,
+                    "downloaded_bytes": 0,
+                    "total_bytes": total,
+                    "step": "録画・文字起こしの終了を待っています" if automatic and self._should_yield() else "順番待ち",
+                    "error": None,
+                    "updated_at": datetime.now(UTC).isoformat(),
+                }
+                added.append(cid)
+            self._ensure_queue_thread_locked()
+            self._queue_wake.set()
+        self.events.notify("settings", "speech", "system")
+        return {"state": "queued", "queued": added, "message": "準備を開始しました"}
+
+    def _should_yield(self) -> bool:
+        pause_enabled = bool(self.settings.get("setup", {}).get("pause_during_recording", True))
+        return pause_enabled and self.is_busy_fn is not None and bool(self.is_busy_fn())
+
+    def _ensure_queue_thread_locked(self) -> None:
+        if self._queue_thread is not None and self._queue_thread.is_alive():
+            return
+        self._queue_thread = threading.Thread(target=self._queue_loop, name="setup-queue", daemon=True)
+        self._queue_thread.start()
+
+    def _queue_loop(self) -> None:
+        while not self._shutdown.is_set():
+            item: tuple[str, bool] | None = None
+            with self.lock:
+                if not self._queue:
+                    self._queue_wake.clear()
+                    break
+                cid, automatic = self._queue[0]
+                if automatic and self._should_yield():
+                    self._paused_reason = "録画・文字起こしを優先して待機しています"
+                    if self._jobs.get(cid, {}).get("state") == "waiting":
+                        self._jobs[cid]["step"] = self._paused_reason
+                    self.events.notify("settings", "speech", "system")
+                else:
+                    self._paused_reason = None
+                    item = self._queue.popleft()
+                    self._queue_set.discard(item[0])
+            if item is None:
+                self._queue_wake.wait(timeout=1.0)
+                self._queue_wake.clear()
+                continue
+            cid, _automatic = item
+            if cid == ALIGN_RUNTIME:
+                if self.runtime_status(cid)["state"] == "ready":
+                    continue
+            elif self.is_ready(cid):
+                continue
+            cancel_ev = threading.Event()
+            with self.lock:
+                self._cancel_events[cid] = cancel_ev
+                total = int((ALLOWED_RUNTIMES[cid] if cid == ALIGN_RUNTIME else ALLOWED_MODELS[cid]).get("approx_bytes") or 0)
+                self._jobs[cid] = {
+                    "state": "downloading",
+                    "progress": 1,
+                    "downloaded_bytes": 0,
+                    "total_bytes": total,
+                    "step": "準備中",
+                    "error": None,
+                    "updated_at": datetime.now(UTC).isoformat(),
+                }
+            self.events.notify("settings", "speech", "system")
+            if cid == ALIGN_RUNTIME:
+                self._run_runtime_build(cid, cancel_ev)
+            else:
+                self._run_download(cid, cancel_ev)
+
+    def notify_activity_changed(self) -> None:
+        """録画・文字起こしの状態変化時に待機中の自動準備を起こす。"""
+        self._queue_wake.set()
+
+    def trigger_on_demand(self, component_ids: list[str]) -> bool:
+        """同意済みかつ自動準備ポリシーが有効な場合のみ、不足部品をバックグラウンドで自動投入する。"""
+        setup_cfg = self.settings.get("setup") or {}
+        if not self.allow_download or not setup_cfg.get("consent_completed"):
+            return False
+        if setup_cfg.get("auto_prepare_policy", "on_demand") not in ("on_demand", "eager"):
+            return False
+        enabled = set(setup_cfg.get("enabled_packs") or ["speech_core"])
+        filtered = []
+        for cid in component_ids:
+            if cid in (ALIGN_RUNTIME, ALIGN_MODEL) and "alignment" not in enabled:
+                continue
+            if not self.is_ready(cid):
+                filtered.append(cid)
+        if not filtered:
+            return False
+        try:
+            result = self.queue_prepare(components=filtered, automatic=True)
+            return bool(result.get("queued"))
+        except (PermissionError, ValueError) as exc:
+            logger.info("自動準備をスキップしました: %s", redact(str(exc)))
+            return False
+
+    def trigger_eager_on_startup(self) -> bool:
+        """同意済みかつ eager 方針のときだけ、有効パックの不足部品をバックグラウンドで自動投入する。"""
+        setup_cfg = self.settings.get("setup") or {}
+        if not self.allow_download or not setup_cfg.get("consent_completed"):
+            return False
+        if setup_cfg.get("auto_prepare_policy") != "eager":
+            return False
+        packs = list(setup_cfg.get("enabled_packs") or ["speech_core"])
+        try:
+            result = self.queue_prepare(packs=packs, automatic=True)
+            return bool(result.get("queued"))
+        except (PermissionError, ValueError) as exc:
+            logger.info("起動時の自動準備をスキップしました: %s", redact(str(exc)))
+            return False
+
+    def cancel(self, component_id: str | None = None) -> dict:
+        """実行中・待機中の準備ジョブを安全に中止する（取得済み一時ファイルはレジューム用に保持）。"""
+        cancelled: list[str] = []
+        with self.lock:
+            self._paused_reason = None
+            if component_id is None:
+                for cid, ev in self._cancel_events.items():
+                    if self._jobs.get(cid, {}).get("state") == "downloading":
+                        ev.set()
+                        cancelled.append(cid)
+                while self._queue:
+                    cid, _ = self._queue.popleft()
+                    self._queue_set.discard(cid)
+                    self._jobs[cid] = {
+                        **self._jobs.get(cid, {}),
+                        "state": "cancelled",
+                        "step": "中止しました",
+                        "error": None,
+                        "updated_at": datetime.now(UTC).isoformat(),
+                    }
+                    cancelled.append(cid)
+            else:
+                ev = self._cancel_events.get(component_id)
+                if ev is not None and self._jobs.get(component_id, {}).get("state") == "downloading":
+                    ev.set()
+                    cancelled.append(component_id)
+                if component_id in self._queue_set:
+                    self._queue = deque(item for item in self._queue if item[0] != component_id)
+                    self._queue_set.discard(component_id)
+                    self._jobs[component_id] = {
+                        **self._jobs.get(component_id, {}),
+                        "state": "cancelled",
+                        "step": "中止しました",
+                        "error": None,
+                        "updated_at": datetime.now(UTC).isoformat(),
+                    }
+                    cancelled.append(component_id)
+        self._queue_wake.set()
+        self.events.notify("settings", "speech", "system")
+        return {"cancelled": cancelled, "message": "準備を中止しました" if cancelled else "実行中の準備はありません"}
+
+    def shutdown(self) -> None:
+        self._shutdown.set()
+        self.cancel()
+        with self.lock:
+            threads = list(self._threads.values())
+            q_thread = self._queue_thread
+        for thread in threads:
+            if thread.is_alive():
+                thread.join(timeout=5.0)
+        if q_thread is not None and q_thread.is_alive():
+            q_thread.join(timeout=5.0)

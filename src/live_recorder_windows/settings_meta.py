@@ -1,4 +1,4 @@
-"""主要18設定のGUI用メタデータ（薄い明示写像）。型・範囲の検証は configuration.validate が正本。"""
+"""主要20設定のGUI用メタデータ（薄い明示写像）。型・範囲の検証は configuration.validate が正本。"""
 
 from .configuration import CHOICES, RANGES
 
@@ -13,12 +13,13 @@ MODEL_NOTES = {
     "large-v3-turbo": "速さを優先します。精度はわずかに下がります",
     "pyannote-seg-3": "話している区間と、話す人の切り替わりを見つけます",
     "wespeaker-resnet34-lm": "声の特徴から、同じ人の発話をまとめます",
-    "cohere-transcribe-2": "音声字幕の開始・終了の時刻を音声に合わせて付け直します（GPUのみ。別実行環境も必要）",
+    "cohere-transcribe-2": "音声字幕の開始・終了の時刻を音声に合わせて付け直します（GPU専用）",
 }
 CHOICE_LABELS = {
     "windows": "Windows標準", "noto-sans-jp": "Noto Sans JP",
     "best": "最高画質（best）", "high": "高画質（high）", "medium": "中画質（medium）",
     "cuda": "GPU（CUDA）", "cpu": "CPU", "large-v3": "large-v3", "large-v3-turbo": "large-v3-turbo",
+    "on_demand": "必要時に自動", "eager": "起動・更新時に自動", "manual": "手動のみ",
 }
 
 
@@ -41,6 +42,8 @@ FIELDS = [
     ("subtitles.speech.speech_language", "認識言語", "言語コード（例：ja）", 1, "text", "", "次回の試行から", True),
     ("subtitles.speech.speech_device", "実行デバイス", "使えないときは別のデバイスに切り替えず、失敗として示します", 1, "select", "", "次回の試行から", True),
     ("subtitles.speech.auto_overlap_check", "文字起こし後に重なりを自動検査", "pyannote-seg-3 が取得済みのとき、文字起こし直後に発話の重なり率を自動で計測します（CPU推論・未取得時はスキップ）", 1, "bool", "", "次回の試行から", True),
+    ("setup.auto_prepare_policy", "自動準備の方針", "同意済みの機能パックを自動で取得・構築するタイミング", 1, "select", "", "保存直後", True),
+    ("setup.pause_during_recording", "録画中は自動準備を待機", "録画や文字起こしの実行中は、バックグラウンドの取得と環境構築を待機させます", 1, "bool", "", "保存直後", True),
     ("web.display_timezone", "表示タイムゾーン", "IANAのタイムゾーン名（例：Asia/Tokyo）", 2, "text", "", "保存後", True),
     ("web.display_font", "表示フォント", "", 2, "select", "", "保存後", True),
     ("notifications.recording_started", "録画開始", "映像の書込が始まったとき", 3, "bool", "", "保存直後", True),

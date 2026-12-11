@@ -166,7 +166,19 @@ def test_r01_pending_restore_marker_blocks_start_and_allows_rollback(tmp_path):
     assert st_after["state"] == "stopped"
 
 
-def test_r02_r03_budget_short_lock_monitor_probes_model_download_and_anon_ws(tmp_path):
+def test_r02_r03_budget_short_lock_monitor_probes_model_download_and_anon_ws(tmp_path, monkeypatch):
+    import hashlib
+
+    from live_recorder_windows.models import ALLOWED_MODELS
+
+    monkeypatch.setitem(
+        ALLOWED_MODELS["large-v3"],
+        "sha256",
+        {
+            "model.bin": hashlib.sha256(b"bin").hexdigest(),
+            "config.json": hashlib.sha256(b"{}").hexdigest(),
+        },
+    )
     # 1) Budget lock is short-lived and allows concurrent callers.
     lock_file = tmp_path / "external.lock"
     budget_file = tmp_path / "external-budget.sqlite3"

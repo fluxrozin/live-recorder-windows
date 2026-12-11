@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import unicodedata
 from pathlib import Path
 
@@ -16,16 +18,79 @@ MIN_CUE_MS = 100
 MAX_WORD_GAP = 20
 # 整列する区間の最長（秒）。基本VADの区間を、評価と同じくこの長さで切る。
 MAX_CHUNK_SECONDS = 30
+# アプリ同梱の読取専用定義ディレクトリ（pyproject.toml / uv.lock）。
 ENV_ROOT = Path(__file__).resolve().parents[2] / "align-env"
 
 
-def align_python() -> Path:
-    """別実行環境の Python（`uv sync --project align-env` で作る）。"""
+def definition_dir() -> Path:
+    """`align-env` の定義（pyproject.toml / uv.lock）を置く読取専用ディレクトリ。"""
+    return ENV_ROOT
+
+
+def lock_sha256(def_dir: Path | None = None) -> str | None:
+    """`align-env/uv.lock` の SHA-256 を返す。ファイルが無いときは None。"""
+    lock_file = (def_dir or ENV_ROOT) / "uv.lock"
+    if not lock_file.is_file():
+        return None
+    try:
+        return hashlib.sha256(lock_file.read_bytes()).hexdigest().lower()
+    except OSError:
+        return None
+
+
+def runtime_dir(data_dir: Path) -> Path:
+    """書込可能な data_dir 配下の `align-env` 実体ディレクトリ。"""
+    return Path(data_dir) / "runtimes" / "align-env"
+
+
+def legacy_align_python() -> Path:
+    """開発ツリー直下に手動作成した旧 `align-env` の Python（フォールバック用）。"""
     return ENV_ROOT / ".venv" / "Scripts" / "python.exe"
 
 
-def environment_ready() -> bool:
-    return align_python().is_file()
+def read_runtime_manifest(data_dir: Path) -> dict | None:
+    """`data_dir/runtimes/align-env/manifest.json` と実体 Python の存在を照合する。"""
+    base = runtime_dir(data_dir)
+    manifest_file = base / "manifest.json"
+    if not manifest_file.is_file():
+        return None
+    try:
+        data = json.loads(manifest_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or data.get("complete") is not True or data.get("component") != "align-env":
+        return None
+    py = base / ".venv" / "Scripts" / "python.exe"
+    if not py.is_file():
+        return None
+    return data
+
+
+def environment_source(data_dir: Path | None = None) -> str:
+    """`align-env` の解決元を返す（managed / legacy / missing）。"""
+    if data_dir is not None and read_runtime_manifest(data_dir) is not None:
+        return "managed"
+    if legacy_align_python().is_file():
+        return "legacy"
+    return "missing"
+
+
+def align_python(data_dir: Path | None = None) -> Path:
+    """別実行環境の Python を返す（`data_dir` 管理実体を優先し、未作成時のみ開発ツリー側へフォールバック）。"""
+    if data_dir is not None:
+        if read_runtime_manifest(data_dir) is not None:
+            return runtime_dir(data_dir) / ".venv" / "Scripts" / "python.exe"
+        if legacy_align_python().is_file():
+            return legacy_align_python()
+        return runtime_dir(data_dir) / ".venv" / "Scripts" / "python.exe"
+    return legacy_align_python()
+
+
+def environment_ready(data_dir: Path | None = None) -> bool:
+    """整列用の別実行環境が利用可能かを返す。"""
+    if data_dir is not None:
+        return environment_source(data_dir) != "missing"
+    return legacy_align_python().is_file()
 
 
 def letters(text: str) -> str:

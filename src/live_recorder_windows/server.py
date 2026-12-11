@@ -120,6 +120,8 @@ MUTATIONS = [
     ("DELETE", re.compile(r"/api/v1/streamers/[1-9][0-9]{0,9}/profile")),
     ("POST", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,65}/(?:voice-samples|voice-candidates|voice-overlap)")),
     ("POST", re.compile(r"/api/v1/models/[a-z0-9-]{2,40}/download")),
+    ("POST", re.compile(r"/api/v1/setup/prepare")),
+    ("POST", re.compile(r"/api/v1/setup/cancel")),
     ("PUT", re.compile(r"/api/v1/settings")),
     ("PUT", re.compile(r"/api/v1/ui/page-size")),
     ("POST", re.compile(r"/api/v1/settings/recording-root/browse")),
@@ -243,6 +245,8 @@ class Service:
         self.app.add_api_route("/api/v1/health", self.health)
         self.app.add_api_route("/docs", self.swagger_docs, methods=["GET"], include_in_schema=False)
         self.web = web.install(self)
+        self.models.is_busy_fn = lambda: bool(self.recorder.recording) or self.recorder.processing_active()
+        self.models.persist_setup_fn = self.web.persist_setup_fields
         logger.info("service initialized instance_id=%s port=%s media_ready=%s", self.instance_id, port, recording_ready)
 
     def swagger_docs(self):
@@ -517,6 +521,10 @@ class Service:
             self.models.cleanup_residue()
         except Exception:
             logger.warning("model residue cleanup failed", exc_info=True)
+        try:
+            self.models.trigger_eager_on_startup()
+        except Exception:
+            logger.warning("eager setup trigger failed", exc_info=True)
         self.subtitles.start()
         self.monitor.start()
         self._maint_thread = threading.Thread(target=self._maintenance_loop, name="maintenance", daemon=True)
@@ -600,6 +608,7 @@ class Service:
             threading.Thread(target=_join, args=("recorder", _recorder_stop), daemon=True),
             threading.Thread(target=_join, args=("subtitles", _subtitles_stop), daemon=True),
             threading.Thread(target=_join, args=("voices", self.voices.stop), daemon=True),
+            threading.Thread(target=_join, args=("models", self.models.shutdown), daemon=True),
         ]
         for thread in threads:
             thread.start()

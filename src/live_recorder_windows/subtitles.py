@@ -186,7 +186,8 @@ def _alignment_skip_reason(models, device: str, language: str = "ja") -> str | N
         return "CPU選択のため省略"
     if not language or language == "auto":
         return "認識言語が未指定のため省略"
-    if not speech_realign.environment_ready():
+    env_ok = models.is_runtime_ready() if models is not None and hasattr(models, "is_runtime_ready") else speech_realign.environment_ready()
+    if not env_ok:
         return "整列用の別実行環境（align-env）が未作成"
     if models is None or not models.is_ready(ALIGN_MODEL):
         return f"モデル {ALIGN_MODEL} が未取得"
@@ -494,7 +495,7 @@ def new_transcript_generation() -> str:
 def _environment_block(reason: str | None) -> bool:
     text = (reason or "")
     lowered = text.lower()
-    if "未取得" in text or "音声推論環境" in text:
+    if "未取得" in text or "準備中" in text or "音声推論環境" in text:
         return True
     return any(token in lowered for token in ("cuda", "cublas", "cudnn", "gpu"))
 
@@ -1613,9 +1614,17 @@ class SubtitlePipeline:
         model_name = speech_cfg["speech_model"]
         device = speech_cfg["speech_device"]
         if self.models is not None and not self.models.is_ready(model_name):
-            if self._block_unstarted_speech(
-                seg_id, f"モデル {model_name} が未取得です（設定＞モデルから取得してください）",
-            ):
+            auto_started = hasattr(self.models, "trigger_on_demand") and self.models.trigger_on_demand([model_name])
+            model_state = (
+                next((m["state"] for m in self.models.list_models() if m["name"] == model_name), None)
+                if hasattr(self.models, "list_models")
+                else None
+            )
+            if auto_started or model_state in ("downloading", "waiting"):
+                reason = f"モデル {model_name} を準備中です（完了後に自動で文字起こしを再開します）"
+            else:
+                reason = f"モデル {model_name} が未取得です（設定＞モデルから取得してください）"
+            if self._block_unstarted_speech(seg_id, reason):
                 self.run_ass_for_segment(seg_id)
             return
         if device == "cuda" and self._cuda_block is not None and self._cuda_block() == "absent":
@@ -1627,6 +1636,8 @@ class SubtitlePipeline:
             self._note_gpu_wait(seg_id, wait)
             return
         res = self.run_speech_for_segment(seg_id)
+        if self.models is not None and hasattr(self.models, "notify_activity_changed"):
+            self.models.notify_activity_changed()
         # 中止した試行では統合ASSを作り直さない
         if res.get("speech_state") not in ("interrupted", "cancelled"):
             self.run_ass_for_segment(seg_id)
@@ -2084,10 +2095,15 @@ class SubtitlePipeline:
         worker = Path(speech_realign.__file__).with_name("align_worker.py")
         job = Job()
         deadline = time.monotonic() + timeout
+        align_py = (
+            self.models.align_python_path()
+            if self.models is not None and hasattr(self.models, "align_python_path")
+            else speech_realign.align_python()
+        )
         try:
             with out_file.open("wb") as stdout_fp, err_file.open("wb") as stderr_fp:
                 proc = subprocess.Popen(
-                    [str(speech_realign.align_python()), "-I", "-X", "utf8", str(worker), str(wav),
+                    [str(align_py), "-I", "-X", "utf8", str(worker), str(wav),
                      str(self.models.model_path(ALIGN_MODEL)), str(request)],
                     stdout=stdout_fp, stderr=stderr_fp, env=child_environment(),
                     creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS,
@@ -2881,7 +2897,11 @@ class SubtitlePipeline:
         if self.models is not None:
             missing_models = [m for m in required_models if not self.models.is_ready(m)]
             if missing_models:
-                reason = f"拡張ASS用モデルが未取得です（{', '.join(missing_models)}：設定＞モデルから取得してください）"
+                auto_started = hasattr(self.models, "trigger_on_demand") and self.models.trigger_on_demand(missing_models)
+                if auto_started:
+                    reason = f"拡張ASS用モデルを準備中です（{', '.join(missing_models)}：完了後に再試行してください）"
+                else:
+                    reason = f"拡張ASS用モデルが未取得です（{', '.join(missing_models)}：設定＞モデルから取得してください）"
                 self._mark_extended_ass(seg_id, expected_state="pending", new_state="blocked", error=reason)
                 return {"segment_id": seg_id, "ass_state": "blocked", "error": reason}
 
