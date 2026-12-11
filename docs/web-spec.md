@@ -126,7 +126,7 @@ Webのコードを別リポジトリやWindows側へ置かない。画面とJSON
 - `server.py`：FastAPI構築、防御ミドルウェア、`GET /api/v1/health`。
 - `web.py`：ページHTML、`/partials/*`、`/api/v1` のJSON。契約は本書§17〜18に定める。
 - 録画・配信者・字幕・保守の処理は `recorder.py`、`streamers.py`、`subtitles.py`、`maintenance.py` など画面の外に置く。画面がDBを直接変更しない。
-- 部分更新は入力中のフォーム、フォーカス、スクロール、検索条件を不必要に破壊しない。Jinja2の共通ベースと軽量JSを使う。UI状態の更新は変更通知による即時部分更新に従い、旧ポーリングや旧ページサイズ20件を引き継がない（既定50件）。
+- 部分更新は入力中のフォーム、フォーカス、スクロール、検索条件を不必要に破壊しない。Jinja2の共通ベースと軽量JSを使う。UI状態の更新は変更通知による即時部分更新に従い、旧ポーリングや旧ページサイズ20件を引き継がない（既定100件）。
 
 既定IPv4 `127.0.0.1` を利用し、localhostのIPv6接続失敗・IPv4切替遅延を避ける。動的HTML・部分更新・API・SSEはno-store、同一オリジンの非機密静的資産は内容ハッシュ付きでキャッシュする。履歴や設定の取得はN+1問い合わせを避け、一括取得・集計を優先する。固定SQL件数や速度を新たな合格ゲートにしない。
 
@@ -229,7 +229,7 @@ Webの自動部分取得は1タブにつき同時1リクエストまで（常設
 
 ### 15.3 コメントの閲覧・集計・字幕表記
 
-`/recordings/{session_id}/timeline?seg=all`、`/search`、`/partials/recordings/{session_id}/timeline?seg=all`、`/partials/search` の `order`、検索条件、`page` を正規化する。セッション原文は相対時刻を出さず、横断検索はコメント本文と管理済み音声SRTの発話本文を対象にする。有効区間の無いセッション（収集中・動画なし）のタイムラインはセッション原文を示す。セッション原文・横断検索の本文は[続き読込](#u-6-7-more)で表示する。JSONの `GET /api/v1/comments` は置かない。`/comments` と `/partials/comments` は置かない。
+`/recordings/{session_id}/timeline?seg=all`、`/search`、`/partials/recordings/{session_id}/timeline?seg=all`、`/partials/search` の `order`、検索条件、`page` を正規化する。セッション原文は相対時刻を出さず、横断検索はコメント本文とDBに保存した確定発話の本文を対象にする。有効区間の無いセッション（収集中・動画なし）のタイムラインはセッション原文を示す。セッション原文・横断検索の本文は[続き読込](#u-6-7-more)で表示する。JSONの `GET /api/v1/comments` は置かない。`/comments` と `/partials/comments` は置かない。
 
 [コメントの保存・集計](capture-spec.md#d-15-3-collection)・[字幕の投稿者表記](subtitle-spec.md#d-15-3-subtitle)。
 

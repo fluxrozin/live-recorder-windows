@@ -17,10 +17,8 @@ Register the people you follow. When one of them goes live, recording can start 
 Each take leaves a set of files on the drive you choose:
 
 - The video.
-- A comment SRT, with the viewer’s name and the time on the recording.
-- A speech SRT, from the voices in the video.
-- A merged ASS that puts comments and speech in one script.
-- An extended ASS you build later, after you pick a few samples of a voice. A normal player can still open it, and it is also a clean input for reading the stream afterwards.
+- A comment SRT and a speech SRT when you export them for a recording segment.
+- One `.ass` file alongside the video. It starts as standard ASS with comments and speech. When you choose voice samples and generate extended ASS, it replaces the standard version at the same path.
 
 Video and comments are separate jobs. When one side hits a problem, the other continues as far as it still can. A finished file stays where it was written. A later recording does not replace it.
 
@@ -30,9 +28,9 @@ Video and comments are separate jobs. When one side hits a problem, the other co
 
 **Video and chat fail apart.** Streamlink records the video for both services. Comments and live detection use a separate adapter: TikTokLive for TikTok LIVE, and the official TwitCasting API (Client ID and Client Secret) for TwitCasting. Each side has its own run, its own retry, and its own result. A comment outage does not discard the video. A video outage does not discard the chat already collected.
 
-**The words are tied to the recording.** After a capture settles, comment SRT, speech SRT, and the merged ASS are produced for the spans that have something to subtitle. Speech is recognized with faster-whisper on each voiced span, so a cue stays inside that span and does not run on through the silence. The transcript is filed under the streamer’s name. It does not decide which person said each line. An NVIDIA GPU is used when one is available. You can choose the CPU instead. The model is downloaded when you ask for it, from Settings. Startup does not fetch a model on its own.
+**The words are tied to the recording.** After a capture settles, speech transcription and standard ASS generation run automatically. Export comment or speech SRT from the timeline when you need a separate file. Speech is recognized with faster-whisper on each voiced span, so a cue stays inside that span and does not run on through the silence. The transcript is filed under the streamer’s name. It does not decide which person said each line. An NVIDIA GPU is used when one is available. You can choose the CPU instead. Prepare models and the optional alignment runtime from Home or Settings. Once you consent, the app can prepare missing components in the selected packs according to your settings.
 
-**The timeline is for checking, not just for storage.** Open a recording and read comments and speech on the recording clock. Shift a comment’s time, preview the shift, then save it back into the comment SRT. Play a spoken line. Search the same words across every recording you have kept.
+**The timeline is for checking, not just for storage.** Open a recording and read comments and speech on the recording clock. In work mode, preview and save comment timing corrections. Export the comment SRT separately to get a file with the saved timing. Play a spoken line. Search the same words across every recording you have kept.
 
 **The page moves while the live is still going.** The site is server-rendered HTML plus a small script. One Server-Sent Events stream updates only the blocks that changed, so elapsed time, file size, and comment counts move without a reload and without a second web app to deploy.
 
@@ -44,9 +42,11 @@ Stopping a recording finishes the files already on disk and suppresses an automa
 
 ## Screens
 
+These screenshots show `v0.1.0-alpha.4`.
+
 ### Home
 
-Paste a live URL, or see what was just saved. Length, size, comment count, and the four subtitle columns sit on one row.
+Paste a live URL, or see what was just saved. Length, size, comment count, and three subtitle columns sit on one row.
 
 ![Home. A URL field to start a recording, and recent saves with length, size, comments, and subtitle columns.](docs/images/home.png)
 
@@ -58,13 +58,13 @@ Eight people in this sample, seven of them watched. Live, offline, error, and mo
 
 ### Recordings
 
-Every take in one list: who, when, how long, how large, how many comments, and whether each of the four subtitles is done, still running, or needs you. Filters cover the service, the person, and the takes that need attention.
+Every take in one list: who, when, how long, how large, how many comments, and whether each of the three subtitle outputs is done, still running, or needs you. Filters cover the service, the person, and the takes that need attention.
 
-![Recordings. Nine takes with comment counts and four subtitle states.](docs/images/recordings.png)
+![Recordings in alpha.4 with separate standard and extended ASS columns.](docs/images/recordings.png)
 
 ### Timeline
 
-Comments on the recording clock, next to the speech cues. Switch to the extended ASS once it has been published. Correct a comment’s time, or pick voice samples and build the extended ASS, from the same page.
+Comments on the recording clock, next to the speech cues. Open the extended timeline once an extended ASS has been published. Choose work mode to correct comment timing or pick voice samples for extended ASS.
 
 ![Timeline. Comment lines with a recording timestamp, a kind, an author, and the text.](docs/images/timeline.png)
 
@@ -93,7 +93,7 @@ If `LiveRecorder.exe` is not built yet, the steps are in the [build guide](manua
 | 録画 | `/recordings` | Find a take, open its files and its timeline |
 | 検索 | `/search` | Find a comment or a spoken line across recordings |
 | システム | `/system` | See each service’s last success, free space, and the logs |
-| 設定 | `/settings` | Save folder, speech model, typeface, credentials |
+| 設定 | `/settings` | Save folder, AI component preparation, typeface, credentials |
 
 Day-to-day operation, the tray colors, deletion, and recovery are in the [operations manual](manual/README.md).
 
@@ -116,10 +116,8 @@ LiveRecorder for Windows は、TikTok LIVE とツイキャスを見守り、動�
 1回の取得は、指定したドライブに次のファイルを残します。
 
 - 動画。
-- コメント SRT。投稿者の名前と、録画上の時刻が付きます。
-- 音声 SRT。動画の中の声を文字にしたものです。
-- 統合 ASS。コメントと音声を一つの台本にまとめたものです。
-- 拡張 ASS。声のサンプルをいくつか選んだあとで、別に作ります。通常のプレイヤーで開けて、配信をあとから読み返す入力にも使えます。
+- コメント SRT と音声 SRT。必要な区間を選んで出力します。
+- 動画と同名の `.ass` 1本。コメントと発話をまとめた標準 ASS を自動生成し、声のサンプルを選んで拡張 ASS を生成すると同じファイルを置き換えます。
 
 動画の録画とコメントの収集は別々の処理です。片方が不調でも、もう片方は続けられる範囲で続きます。書き終わったファイルは、その場所に残ります。あとの録画が、それを上書きすることはありません。
 
@@ -129,9 +127,9 @@ LiveRecorder for Windows は、TikTok LIVE とツイキャスを見守り、動�
 
 **動画とコメントは、別々に失敗できる。** 動画は、どちらのサービスも Streamlink が録ります。配信の検知とコメントは、サービスごとの別経路です。TikTok LIVE は TikTokLive、ツイキャスは公式 API（Client ID と Client Secret）です。実行も、再試行も、結果も別々に残します。コメントが止まっても、録り終えた動画は捨てません。動画が止まっても、すでに集めたコメントは捨てません。
 
-**言葉を、録画の時刻に結び付ける。** 収集が落ち着いたあと、字幕にする内容がある区間について、コメント SRT と音声 SRT と統合 ASS を作ります。音声は faster-whisper で、声のある区間ごとに認識します。一つの字幕が、無音をまたいで伸びません。本文の名前は配信者の登録名で、複数の話者の誰が話したかまでは分けません。NVIDIA の GPU があればそちらを使い、CPU を明示して選ぶこともできます。モデルや時刻合わせ用ランタイムは、ホームの「まとめて準備」や設定画面から一括で準備でき、一度同意したあとは方針に応じて不足分を自動で補います。録画は準備中でもすぐに使えます。
+**言葉を、録画の時刻に結び付ける。** 収集が落ち着いたあと、文字起こしと標準 ASS の生成を自動で進めます。コメント SRT と音声 SRT は必要な区間をタイムラインから出力します。音声は faster-whisper で、声のある区間ごとに認識します。一つの字幕が、無音をまたいで伸びません。本文の名前は配信者の登録名で、複数の話者の誰が話したかまでは分けません。NVIDIA の GPU があればそちらを使い、CPU を明示して選ぶこともできます。モデルや時刻合わせ用ランタイムは、ホームの「まとめて準備」や設定画面から一括で準備でき、一度同意したあとは方針に応じて、選択したパックの不足分を自動で補います。録画は準備中でもすぐに使えます。
 
-**タイムラインは、保存したあとに確かめる場所。** 録画を開くと、コメントと発話を録画の時刻で読めます。コメントの時刻をずらし、ずれた結果を見てから、コメント SRT へ保存できます。発話は試聴できます。残してある録画を横断して、同じ言葉を探せます。
+**タイムラインは、保存したあとに確かめる場所。** 録画を開くと、コメントと発話を録画の時刻で読めます。「作業する」からコメントの時刻補正をプレビューして保存できます。補正後のコメント SRT が必要なときは、区間を選んで出力します。発話は試聴できます。残してある録画を横断して、同じ言葉を探せます。
 
 **配信の途中でも、画面の数字が進む。** 管理画面は、サーバーが描いた HTML と、小さなスクリプトです。Server-Sent Events が一つだけ繋がり、変わった部分だけを差し替えます。経過時間、ファイルの大きさ、コメント件数は、ページを読み直さずに進みます。別に配布するフロントエンドはありません。
 
@@ -143,9 +141,11 @@ LiveRecorder for Windows は、TikTok LIVE とツイキャスを見守り、動�
 
 ## 画面
 
+スクリーンショットは `v0.1.0-alpha.4` の画面です。
+
 ### ホーム
 
-配信の URL を貼るか、直前に残った録画を見ます。長さ、サイズ、コメント件数、4種の字幕が、一行に並びます。
+配信の URL を貼るか、直前に残った録画を見ます。長さ、サイズ、コメント件数、3種の字幕が、一行に並びます。
 
 ![ホーム。録画を始める URL 欄と、長さ・サイズ・コメント・字幕の列を持つ最近の録画。](docs/images/home.png)
 
@@ -157,13 +157,13 @@ LiveRecorder for Windows は、TikTok LIVE とツイキャスを見守り、動�
 
 ### 録画
 
-残した取得を、一つの一覧にします。誰の、いつの、どのくらいの長さで、どのくらいの大きさで、コメントが何件で、4種の字幕が完了か、処理中か、手を入れる必要があるか。サービス、配信者、要対応で絞り込めます。
+残した取得を、一つの一覧にします。誰の、いつの、どのくらいの長さで、どのくらいの大きさで、コメントが何件で、3種の字幕が完了か、処理中か、手を入れる必要があるか。サービス、配信者、要対応で絞り込めます。
 
-![録画。9件の取得と、コメント件数、4種の字幕の状態。](docs/images/recordings.png)
+![alpha.4 の録画一覧。標準と拡張のASSが別々の列に並ぶ。](docs/images/recordings.png)
 
 ### タイムライン
 
-コメントを、録画の時刻とともに読みます。発話の cue も同じ時刻の上に載ります。拡張 ASS を公開したあとは、そちらへ切り替えられます。コメントの時刻を補正するのも、声のサンプルを選んで拡張 ASS を作るのも、このページからです。
+コメントを、録画の時刻とともに読みます。発話の cue も同じ時刻の上に載ります。拡張 ASS を公開したあとは「拡張タイムライン」に切り替えられます。「作業する」から、コメントの時刻を補正したり、声のサンプルを選んで拡張 ASS を作ったりできます。
 
 ![タイムライン。録画上の時刻、種別、投稿者、本文が並んだコメント。](docs/images/timeline.png)
 
@@ -192,13 +192,13 @@ Windows 11 x64。保存先の初期値は `D:\LiveRecorder` です。このフ�
 | 録画 | `/recordings` | 取得を探し、ファイルとタイムラインを開く |
 | 検索 | `/search` | 残してある録画を横断して、コメントや発話を探す |
 | システム | `/system` | サービスごとの最終成功、空き容量、ログを見る |
-| 設定 | `/settings` | 保存先、音声のモデル、書体、認証情報を扱う |
+| 設定 | `/settings` | 保存先、AI機能の準備、書体、認証情報を扱う |
 
 ### 字幕の時刻を音声に合わせる（任意・NVIDIA GPU のみ）
 
 音声字幕の開始と終了を、Cohere Transcribe 2.0 の強制整列で音声に合わせ直せます。本文と字幕の区切りは変わりません。製品本体とは別の PyTorch 環境（`align-env`、CUDA 13.0・NVIDIA ドライバー 580 系以上）とモデル（Apache 2.0、約4 GB）を使います。
 
-ホームの「まとめて準備」または **設定** ＞ **音声字幕** の「AI機能の準備・モデル」で「字幕の時刻合わせ（高精度・GPU専用）」を選んで準備すると、別実行環境の自動構築とモデル取得をアプリがまとめて行います（GPU・ドライバーが条件を満たさない環境では自動で対象外になり、今までどおりの時刻で字幕を出します）。
+**設定** ＞ **音声字幕** の「AI機能の準備・モデル」で「字幕の時刻合わせ（高精度・GPU専用）」を選び、「まとめて準備を始める」を押します。ホームの「まとめて準備」は、画面が提示したパックを準備します。アプリが別実行環境を構築し、モデルを取得します。CPUを選択している場合や必要なGPU、ドライバー、uvが使えない場合は、文字起こし時の時刻を使います。
 
 どちらもそろうと、これ以後に作る音声字幕から、認識のあとで自動的に時刻を合わせます。作り済みの字幕は、字幕を作り直したときだけ新しい方式になります。
 
