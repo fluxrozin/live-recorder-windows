@@ -24,7 +24,7 @@ from . import speech_realign
 from .files import checked_local_path
 from .gpu_idle import MIN_ALIGNMENT_DRIVER_MAJOR, GpuCapabilities, query_cuda_capabilities
 from .logs import redact
-from .media import Job
+from .media import Job, child_environment
 
 logger = logging.getLogger("live_recorder_windows")
 
@@ -37,6 +37,14 @@ _PROGRESS_INTERVAL_SECONDS = 0.25
 
 class DownloadCancelled(Exception):
     """利用者の中止操作または終了要求で準備処理を安全中断した。"""
+
+
+class UnknownModelError(ValueError):
+    """許可一覧に存在しないモデル名が指定された。"""
+
+
+class TransientDownloadError(RuntimeError):
+    """ダウンロード中の一時的な通信・I/O失敗（ステージングをレジューム用に保持）。"""
 
 
 ALLOWED_MODELS = {
@@ -367,7 +375,8 @@ def _default_build_align_env(
     if progress_cb:
         progress_cb(10, "syncing", "PyTorch 実行環境を構築しています")
 
-    env = dict(os.environ)
+    # 親プロセスの秘密環境変数（LIVE_RECORDER_*）は外部構築子プロセスへ継承しない。
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("LIVE_RECORDER_")}
     env["UV_PROJECT_ENVIRONMENT"] = str(venv_dir)
     env["UV_CACHE_DIR"] = str(checked_local_path(data_dir / "runtimes" / ".uv-cache"))
     env["UV_PYTHON_INSTALL_DIR"] = str(checked_local_path(data_dir / "runtimes" / ".uv-python"))
@@ -387,7 +396,7 @@ def _default_build_align_env(
             str(py_exe), "-I", "-X", "utf8", "-c",
             "import json, torch, transformers; print(json.dumps({'torch': torch.__version__, 'transformers': transformers.__version__}))",
         ],
-        env={"SYSTEMROOT": os.environ.get("SYSTEMROOT", r"C:\Windows"), "PATH": os.environ.get("PATH", "")},
+        env=child_environment(),
         cancel_event=cancel_event,
         timeout=120.0,
     )
@@ -868,15 +877,20 @@ class ModelManager:
             self.events.notify("settings", "speech", "system")
 
         try:
-            if _supports_progress_kwargs(self.download_fn):
-                revision = str(
-                    self.download_fn(
-                        repo_id, staging, token, progress_cb=_on_progress, cancel_event=cancel_ev,
+            try:
+                if _supports_progress_kwargs(self.download_fn):
+                    revision = str(
+                        self.download_fn(
+                            repo_id, staging, token, progress_cb=_on_progress, cancel_event=cancel_ev,
+                        )
+                        or "unknown"
                     )
-                    or "unknown"
-                )
-            else:
-                revision = str(self.download_fn(repo_id, staging, token) or "unknown")
+                else:
+                    revision = str(self.download_fn(repo_id, staging, token) or "unknown")
+            except DownloadCancelled:
+                raise
+            except Exception as exc:
+                raise TransientDownloadError(str(exc)) from exc
             if cancel_ev.is_set():
                 raise DownloadCancelled("利用者の中止要求により取得を中断しました")
 
@@ -935,8 +949,17 @@ class ModelManager:
         except DownloadCancelled:
             # 固定ステージングはレジューム用に保持する。
             self._update_job(name, state="cancelled", step="中止しました", error=None)
+        except TransientDownloadError as exc:
+            # 取得中の一時的な通信エラー等では固定ステージングを保持し、次回再試行でレジューム可能にする。
+            self._update_job(
+                name,
+                state="failed",
+                progress=0,
+                step="失敗",
+                error=redact(str(exc))[:200],
+            )
         except Exception as exc:
-            # 整合検証失敗や不完全取得はステージングを破棄し、次回クリーンに取り直す。
+            # 整合検証失敗や公開時エラーはステージングを破棄し、次回クリーンに取り直す。
             shutil.rmtree(staging, ignore_errors=True)
             self._update_job(
                 name,
@@ -1006,7 +1029,7 @@ class ModelManager:
         """許可済みモデルまたは時刻合わせランタイムの取得・構築を受け付ける。"""
         is_runtime = name == ALIGN_RUNTIME
         if not is_runtime and name not in ALLOWED_MODELS:
-            raise ValueError("許可されていないモデル名です")
+            raise UnknownModelError("許可されていないモデル名です")
         if is_runtime:
             rt = self.runtime_status(name)
             if rt["state"] == "ready":
@@ -1022,12 +1045,23 @@ class ModelManager:
             )
             self.events.notify("settings", "speech", "system")
             raise PermissionError("モデル取得の明示許可が未確定のため実行を保留しました")
+        env = self.environment_diagnosis()
+        if name in (ALIGN_RUNTIME, ALIGN_MODEL) and not env["alignment_eligible"]:
+            raise ValueError(env["alignment_reason"] or "字幕の時刻合わせはこの環境で利用できません")
+        total = int((ALLOWED_RUNTIMES[name] if is_runtime else ALLOWED_MODELS[name]).get("approx_bytes") or 0)
+        free_bytes = env["data_free_bytes"]
+        if free_bytes is not None and free_bytes < total + DISK_MARGIN_BYTES:
+            need_gib = (total + DISK_MARGIN_BYTES) / (1024 ** 3)
+            free_gib = free_bytes / (1024 ** 3)
+            raise ValueError(f"空き容量が不足しています（必要目安 {need_gib:.1f} GiB / 空き {free_gib:.1f} GiB）")
         with self.lock:
             if self._jobs.get(name, {}).get("state") == "downloading":
                 return {"model": name, "state": "downloading", "message": "取得を実行中です"}
+            if name in self._queue_set:
+                self._queue = deque(item for item in self._queue if item[0] != name)
+                self._queue_set.discard(name)
             cancel_ev = threading.Event()
             self._cancel_events[name] = cancel_ev
-            total = int((ALLOWED_RUNTIMES[name] if is_runtime else ALLOWED_MODELS[name]).get("approx_bytes") or 0)
             self._jobs[name] = {
                 "state": "downloading",
                 "progress": 1,
@@ -1083,13 +1117,6 @@ class ModelManager:
             if cid not in ordered_ids:
                 ordered_ids.append(cid)
 
-        if record_consent:
-            consent_packs = selected_packs or list(self.settings.get("setup", {}).get("enabled_packs") or ["speech_core"])
-            self.settings.setdefault("setup", {})["consent_completed"] = True
-            self.settings["setup"]["enabled_packs"] = list(consent_packs)
-            if self.persist_setup_fn is not None:
-                self.persist_setup_fn({"consent_completed": True, "enabled_packs": list(consent_packs)})
-
         pending: list[str] = []
         for cid in ordered_ids:
             if cid == ALIGN_RUNTIME:
@@ -1098,19 +1125,27 @@ class ModelManager:
             elif not self.is_ready(cid):
                 pending.append(cid)
 
+        if pending:
+            needed_bytes = sum(
+                int((ALLOWED_RUNTIMES[c] if c == ALIGN_RUNTIME else ALLOWED_MODELS[c]).get("approx_bytes") or 0)
+                for c in pending
+            )
+            free_bytes = env["data_free_bytes"]
+            if free_bytes is not None and free_bytes < needed_bytes + DISK_MARGIN_BYTES:
+                need_gib = (needed_bytes + DISK_MARGIN_BYTES) / (1024 ** 3)
+                free_gib = free_bytes / (1024 ** 3)
+                raise ValueError(f"空き容量が不足しています（必要目安 {need_gib:.1f} GiB / 空き {free_gib:.1f} GiB）")
+
+        if record_consent:
+            consent_packs = selected_packs or list(self.settings.get("setup", {}).get("enabled_packs") or ["speech_core"])
+            updates = {"consent_completed": True, "enabled_packs": list(consent_packs)}
+            if self.persist_setup_fn is not None:
+                self.persist_setup_fn(updates)
+            self.settings.setdefault("setup", {}).update(updates)
+
         if not pending:
             self.events.notify("settings", "speech", "system")
             return {"state": "ready", "queued": [], "message": "選択された機能はすべて準備済みです"}
-
-        needed_bytes = sum(
-            int((ALLOWED_RUNTIMES[c] if c == ALIGN_RUNTIME else ALLOWED_MODELS[c]).get("approx_bytes") or 0)
-            for c in pending
-        )
-        free_bytes = env["data_free_bytes"]
-        if free_bytes is not None and free_bytes < needed_bytes + DISK_MARGIN_BYTES:
-            need_gib = (needed_bytes + DISK_MARGIN_BYTES) / (1024 ** 3)
-            free_gib = free_bytes / (1024 ** 3)
-            raise ValueError(f"空き容量が不足しています（必要目安 {need_gib:.1f} GiB / 空き {free_gib:.1f} GiB）")
 
         if automatic and not ignore_metered and env["metered_connection"] is True:
             with self.lock:
@@ -1154,44 +1189,68 @@ class ModelManager:
 
     def _queue_loop(self) -> None:
         while not self._shutdown.is_set():
-            item: tuple[str, bool] | None = None
+            cid: str | None = None
+            cancel_ev: threading.Event | None = None
+            notify_paused = False
             with self.lock:
                 if not self._queue:
                     self._queue_wake.clear()
                     break
-                cid, automatic = self._queue[0]
-                if automatic and self._should_yield():
-                    self._paused_reason = "録画・文字起こしを優先して待機しています"
-                    if self._jobs.get(cid, {}).get("state") == "waiting":
-                        self._jobs[cid]["step"] = self._paused_reason
-                    self.events.notify("settings", "speech", "system")
+                busy = self._should_yield()
+                pick_idx = next(
+                    (idx for idx, (_item_cid, auto) in enumerate(self._queue) if not (auto and busy)),
+                    None,
+                )
+                if pick_idx is None:
+                    reason = "録画・文字起こしを優先して待機しています"
+                    if self._paused_reason != reason:
+                        self._paused_reason = reason
+                        notify_paused = True
+                    head_cid = self._queue[0][0]
+                    if self._jobs.get(head_cid, {}).get("state") == "waiting" and self._jobs[head_cid].get("step") != reason:
+                        self._jobs[head_cid]["step"] = reason
+                        notify_paused = True
                 else:
                     self._paused_reason = None
-                    item = self._queue.popleft()
-                    self._queue_set.discard(item[0])
-            if item is None:
+                    if pick_idx == 0:
+                        picked_cid, _ = self._queue.popleft()
+                    else:
+                        items = list(self._queue)
+                        picked_cid, _ = items.pop(pick_idx)
+                        self._queue = deque(items)
+                    self._queue_set.discard(picked_cid)
+                    if self._jobs.get(picked_cid, {}).get("state") != "downloading":
+                        cid = picked_cid
+                        cancel_ev = threading.Event()
+                        self._cancel_events[cid] = cancel_ev
+                        total = int((ALLOWED_RUNTIMES[cid] if cid == ALIGN_RUNTIME else ALLOWED_MODELS[cid]).get("approx_bytes") or 0)
+                        self._jobs[cid] = {
+                            "state": "downloading",
+                            "progress": 1,
+                            "downloaded_bytes": 0,
+                            "total_bytes": total,
+                            "step": "準備中",
+                            "error": None,
+                            "updated_at": datetime.now(UTC).isoformat(),
+                        }
+            if cid is None:
+                if notify_paused:
+                    self.events.notify("settings", "speech", "system")
                 self._queue_wake.wait(timeout=1.0)
                 self._queue_wake.clear()
                 continue
-            cid, _automatic = item
-            if cid == ALIGN_RUNTIME:
-                if self.runtime_status(cid)["state"] == "ready":
-                    continue
-            elif self.is_ready(cid):
-                continue
-            cancel_ev = threading.Event()
-            with self.lock:
-                self._cancel_events[cid] = cancel_ev
+            already_ready = (
+                self.runtime_status(cid)["state"] == "ready"
+                if cid == ALIGN_RUNTIME
+                else self.is_ready(cid)
+            )
+            if already_ready:
                 total = int((ALLOWED_RUNTIMES[cid] if cid == ALIGN_RUNTIME else ALLOWED_MODELS[cid]).get("approx_bytes") or 0)
-                self._jobs[cid] = {
-                    "state": "downloading",
-                    "progress": 1,
-                    "downloaded_bytes": 0,
-                    "total_bytes": total,
-                    "step": "準備中",
-                    "error": None,
-                    "updated_at": datetime.now(UTC).isoformat(),
-                }
+                self._update_job(
+                    cid, state="ready", progress=100, downloaded_bytes=total, total_bytes=total, step="完了", error=None,
+                )
+                self.events.notify("settings", "speech", "system")
+                continue
             self.events.notify("settings", "speech", "system")
             if cid == ALIGN_RUNTIME:
                 self._run_runtime_build(cid, cancel_ev)

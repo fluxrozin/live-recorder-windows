@@ -154,6 +154,7 @@ class Recorder:
         self.target, self.settings, self.engine = target, settings, engine
         self.recording, self.secrets, self.events = recording, secrets, events
         self.on_converged = on_converged
+        self.on_activity_changed = None
         self.allow_external = allow_external
         self.tiktok_http_client = tiktok_http_client
         self.active: dict[str, Active] = {}
@@ -620,6 +621,8 @@ class Recorder:
                 })
             self._record_health(item, error)
             self.events.notify("sessions", "dashboard", "history", "system", "streamers", "speech")
+            if self.on_activity_changed is not None:
+                self.on_activity_changed()
 
     # 録画経路の異常に数えない終了。利用者・設定・停止・配信側の制限や終了は経路の健全性と無関係。
     _HEALTH_NEUTRAL_END = {"manual_stop", "config_disabled", "shutdown", "interrupted", "restricted"}
@@ -1101,6 +1104,11 @@ class Recorder:
             value["stopping"] = bool(active and active.stopping)
         value["live_activity"] = next((row for row in self.active_rows() if row["id"] == session_id), None) if active else None
         return value
+
+    def has_active_recordings(self) -> bool:
+        """現在進行中の録画セッションが1件以上あるかを返す。"""
+        with self.lock:
+            return bool(self.active)
 
     def processing_active(self) -> bool:
         """字幕・拡張ASSの処理中件数だけを見る軽量判定（health用。ファイルstatは行わない）。"""

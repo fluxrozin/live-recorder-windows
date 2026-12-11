@@ -121,6 +121,7 @@
         </div>
         <div class="actions">
           <button type="button" class="btn btn-sm" data-runtime-build="{{ rt.name }}"{{ ' disabled' if rt.state in ('ready', 'downloading', 'waiting') or not env.alignment_eligible }}>{{ "更新する" if rt.state == "update_available" else ("再試行" if rt.state in ("failed", "cancelled") else "ランタイムを構築") }}</button>
+          <button type="button" class="btn btn-sm ghost" data-setup-cancel-item="{{ rt.name }}"{{ ' hidden' if rt.state not in ('downloading', 'waiting') }}>中止</button>
         </div>
       </div>
       {% for purpose_key, purpose_label in [("speech", "音声認識"), ("extended_ass", "拡張ASS（話者の推定）"), ("alignment", "字幕の時刻合わせ（任意）")] %}
@@ -143,7 +144,7 @@
           {% else %}{{ ui.badge("idle", "未取得") }}{% endif %}
         </div>
         <div class="actions">
-          <button type="button" class="btn btn-sm" data-model-download="{{ m.name }}"{{ ' disabled' if m.state in ('ready', 'downloading', 'waiting') }}>{{ "再開" if m.state == "cancelled" else ("再試行" if m.state == "failed" else "モデルを取得") }}</button>
+          <button type="button" class="btn btn-sm" data-model-download="{{ m.name }}"{{ ' disabled' if m.state in ('ready', 'downloading', 'waiting') or (m.purpose == 'alignment' and not env.alignment_eligible) }}>{{ "再開" if m.state == "cancelled" else ("再試行" if m.state == "failed" else "モデルを取得") }}</button>
           <button type="button" class="btn btn-sm ghost" data-setup-cancel-item="{{ m.name }}"{{ ' hidden' if m.state not in ('downloading', 'waiting') }}>中止</button>
         </div>
       </div>

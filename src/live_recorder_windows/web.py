@@ -2438,10 +2438,7 @@ class Web:
         except ValueError as exc:
             raise Rejected(422, "設定値が条件を満たしません", fields=field_errors(str(exc), values)) from exc
 
-        previous_speech = {
-            key: meta.lookup(self.service.settings, key)
-            for key in ("subtitles.speech.speech_model", "subtitles.speech.speech_device")
-        }
+        previous_device = meta.lookup(self.service.settings, "subtitles.speech.speech_device")
         for key, *_, live in (meta.KEYS[key] for key in values):
             if live:
                 meta.assign(self.service.settings, key, meta.lookup(merged, key))
@@ -2453,17 +2450,15 @@ class Web:
             self.recorder.ready_media = self.service.recording_ready
         if "logging.log_level" in values:
             logging.getLogger("live_recorder_windows").setLevel(getattr(logging, self.service.settings["logging"]["log_level"], logging.INFO))
-        speech_changed = any(
-            key in values and previous_speech[key] != meta.lookup(merged, key)
-            for key in previous_speech
+        speech_changed = (
+            "subtitles.speech.speech_device" in values
+            and previous_device != meta.lookup(merged, "subtitles.speech.speech_device")
         )
         logger.info("settings saved keys=%s", sorted(values))
         self._diagnostic_expires = 0.0
         self._dashboard_diagnostics_expires = 0.0
         if speech_changed:
             self.service.subtitles.release_environment_blocked()
-            if "subtitles.speech.speech_model" in values:
-                self.service.models.trigger_on_demand([self.service.settings["subtitles"]["speech"]["speech_model"]])
         if "setup.pause_during_recording" in values or "setup.auto_prepare_policy" in values:
             self.service.models.notify_activity_changed()
             if self.service.settings.get("setup", {}).get("auto_prepare_policy") == "eager":
@@ -2953,13 +2948,14 @@ class Web:
         ):
             raise Rejected(422, "準備するパックまたは部品を指定してください")
         try:
-            return await asyncio.to_thread(
+            result = await asyncio.to_thread(
                 self.service.models.queue_prepare,
                 packs=packs,
                 components=components,
                 record_consent=record_consent,
                 ignore_metered=ignore_metered,
             )
+            return {**result, "config_revision": self.service.config_generation}
         except ValueError as exc:
             raise Rejected(422, str(exc)) from None
         except PermissionError as exc:
@@ -2975,10 +2971,14 @@ class Web:
         return await asyncio.to_thread(self.service.models.cancel, comp)
 
     async def api_model_download(self, model_name: str, request: Request):
+        from .models import UnknownModelError
+
         try:
             return await asyncio.to_thread(self.service.models.request_download, model_name)
-        except ValueError as exc:
+        except UnknownModelError as exc:
             raise Rejected(404, str(exc)) from None
+        except ValueError as exc:
+            raise Rejected(422, str(exc)) from None
         except PermissionError as exc:
             raise Rejected(409, str(exc)) from None
 

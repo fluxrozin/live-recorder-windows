@@ -245,7 +245,8 @@ class Service:
         self.app.add_api_route("/api/v1/health", self.health)
         self.app.add_api_route("/docs", self.swagger_docs, methods=["GET"], include_in_schema=False)
         self.web = web.install(self)
-        self.models.is_busy_fn = lambda: bool(self.recorder.recording) or self.recorder.processing_active()
+        self.models.is_busy_fn = lambda: self.recorder.has_active_recordings() or self.recorder.processing_active()
+        self.recorder.on_activity_changed = self.models.notify_activity_changed
         self.models.persist_setup_fn = self.web.persist_setup_fields
         logger.info("service initialized instance_id=%s port=%s media_ready=%s", self.instance_id, port, recording_ready)
 

@@ -1836,7 +1836,6 @@
     const discardButton = $("#discard");
     const saveBar = $("#savebar");
     const browseButtons = $$("[data-browse-folder]", scope);
-    let revision = scope.dataset.revision;
     let saving = false;
     const read = (field) => field.dataset.kind === "bool" ? field.checked : field.value;
     const initial = (field) => field.dataset.kind === "bool" ? field.dataset.initial === "true" : field.dataset.initial;
@@ -1953,7 +1952,8 @@
       refresh();
       let result;
       try {
-        const payload = confirmExpansion ? { revision, values, confirm_retention_expansion: true } : { revision, values };
+        const currentRevision = scope.dataset.revision;
+        const payload = confirmExpansion ? { revision: currentRevision, values, confirm_retention_expansion: true } : { revision: currentRevision, values };
         result = await api("PUT", "/api/v1/settings", payload);
       } catch {
         result = { ok: false, status: 0 };
@@ -1963,8 +1963,7 @@
         try {
           const current = await api("GET", "/api/v1/settings");
           if (!current.ok) throw new Error("settings unavailable");
-          revision = current.json.revision;
-          scope.dataset.revision = revision;
+          scope.dataset.revision = current.json.revision;
           $("#settings-version").textContent = "";
           for (const field of fields) {
             const wasEdited = field.dataset.key in values || !same(field);
@@ -1988,8 +1987,7 @@
       }
       saving = false;
       if (result.ok) {
-        revision = result.json.revision;
-        scope.dataset.revision = revision;
+        scope.dataset.revision = result.json.revision;
         $("#settings-version").textContent = "";
         for (const field of fields) {
           if (field.dataset.key in values) field.dataset.initial = String(values[field.dataset.key]);
@@ -2215,6 +2213,8 @@
               ? "更新する"
               : ((runtime.state === "failed" || runtime.state === "cancelled") ? "再試行" : "ランタイムを構築");
           }
+          const rtCancelBtn = $("[data-setup-cancel-item]", rtRow);
+          if (rtCancelBtn) rtCancelBtn.hidden = !(runtime.state === "downloading" || runtime.state === "waiting");
         }
       }
 
@@ -2250,7 +2250,8 @@
         }
         const btn = $("[data-model-download]", row);
         if (btn) {
-          btn.disabled = m.state === "ready" || m.state === "downloading" || m.state === "waiting";
+          const alignBlocked = m.purpose === "alignment" && env && !env.alignment_eligible;
+          btn.disabled = m.state === "ready" || m.state === "downloading" || m.state === "waiting" || Boolean(alignBlocked);
           btn.textContent = m.state === "cancelled" ? "再開" : (m.state === "failed" ? "再試行" : "モデルを取得");
         }
         const cancelBtn = $("[data-setup-cancel-item]", row);
@@ -2875,8 +2876,12 @@
       setupPrepareSelected.disabled = true;
       try {
         const result = await api("POST", "/api/v1/setup/prepare", { packs, record_consent: true });
-        if (result.ok) toast(result.json.message || "準備を開始しました");
-        else toast(errorText(result), true);
+        if (result.ok) {
+          if (settings && result.json?.config_revision && !$("#settings-version")?.textContent) {
+            settings.dataset.revision = result.json.config_revision;
+          }
+          toast(result.json.message || "準備を開始しました");
+        } else toast(errorText(result), true);
         const response = await fetch("/api/v1/models", { cache: "no-store" });
         if (response.ok) showModels(await response.json());
       } catch {

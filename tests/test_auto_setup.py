@@ -448,9 +448,18 @@ def test_setup_api_status_prepare_cancel_and_consent_persistence(tmp_path, monke
         )
         assert started.status_code == 202
         assert started.json()["state"] == "queued"
+        new_rev = started.json().get("config_revision")
+        assert isinstance(new_rev, str) and len(new_rev) == 64
         _, persisted = target.load()
         assert persisted["setup"]["consent_completed"] is True
         assert persisted["setup"]["enabled_packs"] == ["speech_core"]
+        # R2: 返却された config_revision で直後に設定保存が 200 で通る
+        saved = client.put(
+            "/api/v1/settings",
+            json={"revision": new_rev, "values": {"setup.pause_during_recording": False}},
+            headers=headers,
+        )
+        assert saved.status_code == 200
 
         # 実行中に中止できる
         _wait_until(lambda: any(m["state"] == "downloading" for m in service.models.list_models()))
@@ -629,4 +638,183 @@ def test_runtime_download_cancel_eager_and_diagnosis_reasons(tmp_path, monkeypat
     cancelled = mgr.cancel("large-v3")
     assert cancelled["cancelled"] == ["large-v3"]
     mgr.shutdown()
+
+
+def test_review_r1_service_busy_fn_and_idle_wait_notifications(tmp_path, monkeypatch):
+    """R1: 実 Service の is_busy_fn がアイドル時 False になり、待機中に SSE 通知を連打しないこと、手動投入が自動待機を追い越せること。"""
+    root = tmp_path.resolve() / "proj_r1"
+    prepare_dedicated(Path.cwd(), root, 18913)
+    target = Target.resolve(root)
+    _, cfg = target.load()
+    data_dir, state_dir, rec_dir = target.directories(cfg)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    rec_dir.mkdir(parents=True, exist_ok=True)
+    engine = open_database(data_dir / "live-recorder.sqlite3", cfg["database"]["busy_timeout_ms"])
+    try:
+        svc = Service(target, cfg, engine, True, rec_dir, data_dir=data_dir, state_dir=state_dir, allow_external=False)
+        assert svc.models.is_busy_fn is not None
+        assert svc.models.is_busy_fn() is False
+        assert svc.recorder.on_activity_changed == svc.models.notify_activity_changed
+        svc.recorder.active["dummy"] = object()
+        assert svc.models.is_busy_fn() is True
+        svc.recorder.active.pop("dummy")
+        assert svc.models.is_busy_fn() is False
+    finally:
+        engine.dispose()
+
+    # 待機ループで SSE 通知が連打されないこと、かつ手動投入が自動待機を追い越して実行されること
+    settings = _settings()
+    events = _Events()
+    payload = b"manual-overtake"
+    sha = hashlib.sha256(payload).hexdigest()
+    for name in ("pyannote-seg-3", "wespeaker-resnet34-lm"):
+        req = ALLOWED_MODELS[name]["required_files"]
+        monkeypatch.setitem(ALLOWED_MODELS[name], "sha256", {f: sha for f in req})
+
+    executed: list[str] = []
+
+    def fake_dl(repo_id, staging, _token, progress_cb=None, cancel_event=None):
+        name = next(k for k, v in ALLOWED_MODELS.items() if v["repo_id"] == repo_id)
+        for rel in ALLOWED_MODELS[name]["required_files"]:
+            target_file = staging / rel
+            target_file.parent.mkdir(parents=True, exist_ok=True)
+            target_file.write_bytes(payload)
+        executed.append(name)
+        return ALLOWED_MODELS[name]["pinned_revision"]
+
+    mgr = ModelManager(
+        tmp_path / "d2", settings, _Secrets(), events,
+        allow_download=True,
+        download_fn=fake_dl,
+        is_busy_fn=lambda: True,
+        disk_free_fn=lambda _p: 50 * 1024**3,
+        metered_fn=lambda: False,
+    )
+    mgr.queue_prepare(components=["pyannote-seg-3"], automatic=True)
+    time.sleep(0.25)
+    before_count = len(events.calls)
+    mgr.notify_activity_changed()
+    time.sleep(0.15)
+    assert len(events.calls) == before_count  # 待機理由が変わらない間は再通知しない
+
+    # 自動待機中でも手動投入（automatic=False）は追い越して完了する
+    mgr.queue_prepare(components=["wespeaker-resnet34-lm"], automatic=False)
+    deadline = time.monotonic() + 5.0
+    while not mgr.is_ready("wespeaker-resnet34-lm") and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert executed == ["wespeaker-resnet34-lm"]
+    assert not mgr.is_ready("pyannote-seg-3")
+    mgr.shutdown()
+
+
+def test_review_r2_r3_consent_order_revision_sync_and_exclusion(tmp_path, monkeypatch):
+    """R2/R3: 容量不足時の同意非保存、setup/prepare の config_revision 返却、待機中部品への個別取得排他、非対応環境拒否。"""
+    settings = _settings()
+    persisted: list[dict] = []
+    mgr = ModelManager(
+        tmp_path / "d", settings, _Secrets(), _Events(),
+        allow_download=True,
+        persist_setup_fn=lambda u: persisted.append(dict(u)),
+        gpu_caps_fn=lambda: gpu_idle.GpuCapabilities(False),
+        disk_free_fn=lambda _p: 100 * 1024 * 1024,  # 100 MiB（不足）
+        metered_fn=lambda: False,
+    )
+    with pytest.raises(ValueError, match="空き容量"):
+        mgr.queue_prepare(packs=["speech_core"], record_consent=True)
+    assert persisted == []
+    assert settings["setup"]["consent_completed"] is False
+
+    # R3: 個別 request_download も非対応 GPU と空き容量不足を拒否する
+    with pytest.raises(ValueError, match="NVIDIA GPU"):
+        mgr.request_download(ALIGN_MODEL)
+    with pytest.raises(ValueError, match="空き容量"):
+        mgr.request_download("large-v3")
+    with pytest.raises(models.UnknownModelError):
+        mgr.request_download("nonexistent-model")
+
+    # R3: キュー待機中のモデルへ request_download しても二重実行されない
+    mgr.disk_free_fn = lambda _p: 50 * 1024**3
+    mgr.is_busy_fn = lambda: True
+    payload = b"single-exec"
+    sha = hashlib.sha256(payload).hexdigest()
+    monkeypatch.setitem(ALLOWED_MODELS["pyannote-seg-3"], "sha256", {"onnx/model.onnx": sha})
+    call_count = {"n": 0}
+
+    def dl_once(repo_id, staging, _token, progress_cb=None, cancel_event=None):
+        call_count["n"] += 1
+        f = staging / "onnx" / "model.onnx"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(payload)
+        return ALLOWED_MODELS["pyannote-seg-3"]["pinned_revision"]
+
+    mgr.download_fn = dl_once
+    mgr.queue_prepare(components=["pyannote-seg-3"], automatic=True)
+    res = mgr.request_download("pyannote-seg-3")
+    assert res["state"] == "downloading"
+    mgr._threads["pyannote-seg-3"].join(5)
+    mgr.is_busy_fn = lambda: False
+    mgr.notify_activity_changed()
+    time.sleep(0.2)
+    assert mgr.is_ready("pyannote-seg-3")
+    assert call_count["n"] == 1
+    mgr.shutdown()
+
+
+def test_review_r5_r6_align_env_secrets_and_transient_error_keeps_staging(tmp_path, monkeypatch):
+    """R5: align-env 構築で LIVE_RECORDER_* 秘密環境変数を継承しない。R6: 通信例外で .part を保持し整合失敗時のみ破棄。"""
+    monkeypatch.setenv("LIVE_RECORDER_TEST_SECRET", "super-secret-value")
+    captured_envs: list[dict[str, str]] = []
+
+    def fake_run(cmd, *, env, cancel_event=None, timeout=0):
+        captured_envs.append(dict(env))
+        if "sync" in cmd:
+            py = Path(env["UV_PROJECT_ENVIRONMENT"]) / "Scripts" / "python.exe"
+            py.parent.mkdir(parents=True, exist_ok=True)
+            py.write_bytes(b"py")
+            return ""
+        return '{"torch": "2.14.1", "transformers": "5.27.0"}'
+
+    monkeypatch.setattr(models, "_run_cancellable_subprocess", fake_run)
+    uv_bin = tmp_path / "uv.exe"
+    uv_bin.write_bytes(b"uv")
+    def_dir = tmp_path / "def"
+    def_dir.mkdir()
+    (def_dir / "uv.lock").write_text("lock", encoding="utf-8")
+    models._default_build_align_env(tmp_path / "data", def_dir, uv_bin=uv_bin)
+    assert len(captured_envs) == 2
+    assert "LIVE_RECORDER_TEST_SECRET" not in captured_envs[0]
+    assert "LIVE_RECORDER_TEST_SECRET" not in captured_envs[1]
+    assert any(k.upper() == "SYSTEMROOT" for k in captured_envs[1])
+
+    # R6: 一時エラー時は固定ステージング（.part）を保持、SHA-256 整合エラー時は破棄
+    settings = _settings()
+    staging = tmp_path / "mdata" / "models" / ".pyannote-seg-3.downloading"
+
+    def dl_transient(repo_id, stg, _token, progress_cb=None, cancel_event=None):
+        part = stg / "onnx" / "model.onnx.part"
+        part.parent.mkdir(parents=True, exist_ok=True)
+        part.write_bytes(b"partial-bytes")
+        raise RuntimeError("network timeout")
+
+    mgr = ModelManager(
+        tmp_path / "mdata", settings, _Secrets(), _Events(),
+        allow_download=True, download_fn=dl_transient, disk_free_fn=lambda _p: 50 * 1024**3,
+    )
+    mgr.request_download("pyannote-seg-3")
+    mgr._threads["pyannote-seg-3"].join(5)
+    assert (staging / "onnx" / "model.onnx.part").is_file()
+
+    def dl_corrupt(repo_id, stg, _token, progress_cb=None, cancel_event=None):
+        f = stg / "onnx" / "model.onnx"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"wrong-content-for-sha256")
+        return ALLOWED_MODELS["pyannote-seg-3"]["pinned_revision"]
+
+    mgr.download_fn = dl_corrupt
+    mgr.request_download("pyannote-seg-3")
+    mgr._threads["pyannote-seg-3"].join(5)
+    assert not staging.exists()
+    mgr.shutdown()
+
 
