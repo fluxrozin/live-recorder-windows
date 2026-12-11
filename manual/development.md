@@ -3,8 +3,8 @@
 ## 1. 開発環境セットアップ（Windows 11 x64）
 
 - Python 3.12.16（`.python-version`）、`uv`、`uv.lock`（音声・CUDA 依存含む）
-- FFmpeg / ffprobe（HTTPS プロトコル対応、PATH または `config.toml` の `paths.ffmpeg_bin`）
-- MSVC x64（Visual Studio Build Tools）、Qt 6（Core / Gui / Widgets / Network）、CMake 3.24+、Ninja
+- FFmpeg / ffprobe（HTTPS プロトコル対応、解決順は `config.toml` の `paths.ffmpeg_bin` → 同梱 `bin/` → PATH）
+- MSVC x64（Visual Studio Build Tools）、Qt 6（Core / Gui / Widgets / Network / Test）、CMake 3.24+、Ninja
 
 ```powershell
 uv sync --locked

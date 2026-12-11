@@ -563,8 +563,9 @@ AGENTS.mdは共通行動規範を一元管理し、製品仕様や作業群の�
 | `../prompts/README.md`      | 利用者向けエージェント操作・全プロンプト        |
 | `../prompts/implement.md`   | 初期実装の実行指示                              |
 | `../prompts/redesign-ui.md` | UI探索・選択・採用後の実行指示                  |
-| `../prompts/review.md`      | 独立レビュー・指摘対応の実行契約                |
-| `spec-index.md`             | 参照ID・正本の索引                              |
+| `../prompts/review.md`           | 独立レビュー・指摘対応の実行契約                |
+| `../prompts/practical-review.md` | 個人利用の実用観点レビュー用プロンプト          |
+| `spec-index.md`                  | 参照ID・正本の索引                              |
 
 ## 横断契約の担当
 

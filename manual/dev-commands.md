@@ -115,7 +115,7 @@ uv run --locked playwright install chromium
 | `-x`                              | 最初の失敗で止める                                                                 |
 | `--lf`                            | 直前の失敗だけを再実行する                                                         |
 | `--tb=long`                       | 失敗のトレースを最後まで出す                                                       |
-| `--cov --cov-report=term-missing` | 端末に未実行行を出す。各ファイル 80% 未満は計測の失敗                              |
+| `--cov --cov-report=term-missing` | 端末に未実行行を出す（各ファイル 80% 下限の判定は `tests.coverage_floor.assert_module_floor()` で実行） |
 
 ### UI のシナリオ確認
 
@@ -157,7 +157,7 @@ uv run --locked python scripts/generate_icons.py --check-only
 
 Qt は `-QtPrefix`、環境変数 `QT_PREFIX`、PATH 上の `qtpaths6`／`qtpaths`、`C:\Qt` と `%LOCALAPPDATA%\Qt` の `msvc2022_64` の順に探します。MSVC x64 キット以外は使いません。
 
-`--check-only` は生成物を書き換えず、共通パレットからの再生成結果と一致するかを確認します。`--self-test` は 6 状態の ICO 読込と CLI の status 応答を確認し、`tray.log` へは書きません。
+`--check-only` は生成物を書き換えず、全 SVG・PNG（12 サイズ）・ICO（11 サイズ）の存在と画像寸法／ICO 内包サイズを検証します。`--self-test` は 6 状態の ICO 読込と CLI の status 応答を確認し、`tray.log` へは書きません。
 
 ## 許可が必要な確認
 

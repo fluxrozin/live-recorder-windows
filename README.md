@@ -95,6 +95,14 @@ If `LiveRecorder.exe` is not built yet, the steps are in the [build guide](manua
 | システム | `/system` | See each service’s last success, free space, and the logs |
 | 設定 | `/settings` | Save folder, AI component preparation, typeface, credentials |
 
+### Align speech subtitle timing to audio (optional, NVIDIA GPU only)
+
+You can re-time speech subtitle cues to the audio with Cohere Transcribe 2.0 forced alignment. The text and cue splits do not change. It uses a separate PyTorch runtime (`align-env`, CUDA 13.0, NVIDIA driver 580 or later) and the model (Apache 2.0, about 4 GB).
+
+In **設定** > **音声字幕** under “AI機能の準備・モデル”, select “字幕の時刻合わせ（高精度・GPU専用）” and click **まとめて準備を始める** (the **まとめて準備** button on Home prepares the packs offered there). The app builds the runtime and downloads the model automatically. When CPU is selected, or when a compatible GPU, driver, or `uv` is unavailable, transcription timing is kept as-is.
+
+Once both are ready, newly generated speech subtitles are automatically aligned after transcription. Existing subtitles switch to the aligned timing only when regenerated.
+
 Day-to-day operation, the tray colors, deletion, and recovery are in the [operations manual](manual/README.md).
 
 ---
