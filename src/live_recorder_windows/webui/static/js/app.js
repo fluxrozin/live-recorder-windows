@@ -2167,6 +2167,14 @@
         for (const p of packs) {
           const row = $(`[data-setup-pack="${p.id}"]`);
           if (!row) continue;
+          row.classList.toggle("is-disabled", !p.eligible);
+          const checkbox = $("[data-pack-check]", row);
+          if (checkbox) checkbox.disabled = !p.eligible;
+          const reason = $("[data-pack-reason]", row);
+          if (reason) {
+            reason.textContent = p.reason || "";
+            reason.hidden = !p.reason;
+          }
           const sizeEl = $("[data-pack-size]", row);
           if (sizeEl) sizeEl.textContent = p.state === "ready" ? "（準備済み）" : `（目安 ${formatBytes(p.remaining_bytes)}）`;
           const badgeBox = $("[data-pack-badge]", row);
@@ -2871,7 +2879,7 @@
     }
     const setupPrepareSelected = event.target.closest("[data-setup-prepare-selected]");
     if (setupPrepareSelected) {
-      const packs = $$("[data-pack-check]:checked").map((el) => el.dataset.packCheck).filter(Boolean);
+      const packs = $$("[data-pack-check]:checked:enabled").map((el) => el.dataset.packCheck).filter(Boolean);
       if (!packs.length) { toast("準備する機能パックを1つ以上選んでください", true); return; }
       setupPrepareSelected.disabled = true;
       try {

@@ -818,3 +818,78 @@ def test_review_r5_r6_align_env_secrets_and_transient_error_keeps_staging(tmp_pa
     mgr.shutdown()
 
 
+@pytest.mark.parametrize(
+    ("packs", "expected"),
+    [
+        ([], []),
+        (["speech_core"], ["large-v3"]),
+        (["alignment"], [ALIGN_RUNTIME, ALIGN_MODEL]),
+        (["speech_core", "alignment"], ["large-v3", ALIGN_RUNTIME, ALIGN_MODEL]),
+    ],
+)
+def test_on_demand_uses_only_consented_packs(tmp_path, monkeypatch, packs, expected):
+    settings = _settings()
+    settings["setup"].update(consent_completed=True, enabled_packs=packs)
+    mgr = ModelManager(tmp_path, settings, _Secrets(), _Events(), allow_download=True)
+    queued = []
+
+    def queue_prepare(*, components, automatic):
+        assert automatic
+        queued.extend(components)
+        return {"queued": components}
+
+    monkeypatch.setattr(mgr, "is_ready", lambda _name: False)
+    monkeypatch.setattr(mgr, "queue_prepare", queue_prepare)
+    result = mgr.trigger_on_demand(["large-v3", ALIGN_RUNTIME, ALIGN_MODEL])
+    assert result is bool(expected)
+    assert queued == expected
+
+
+@pytest.mark.parametrize("failure", ["mkdir", "metadata"])
+def test_download_setup_failure_can_retry_and_does_not_stop_queue(tmp_path, monkeypatch, failure):
+    first, second = "pyannote-seg-3", "wespeaker-resnet34-lm"
+    payload = b"test-model"
+    for name in (first, second):
+        monkeypatch.setitem(ALLOWED_MODELS[name], "sha256", {})
+
+    def download(repo_id, staging, _token):
+        name = next(name for name in (first, second) if ALLOWED_MODELS[name]["repo_id"] == repo_id)
+        for rel in ALLOWED_MODELS[name]["required_files"]:
+            path = staging / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(payload)
+        return ALLOWED_MODELS[name]["pinned_revision"]
+
+    mgr = ModelManager(
+        tmp_path, _settings(), _Secrets(), _Events(), allow_download=True,
+        download_fn=download, disk_free_fn=lambda _p: 50 * 1024**3,
+    )
+    staging = mgr.models_dir / f".{first}.downloading"
+    mkdir = Path.mkdir
+    write_json = models._write_json_atomic
+
+    def fail_mkdir(path, *args, **kwargs):
+        if path == staging:
+            raise PermissionError("staging denied")
+        return mkdir(path, *args, **kwargs)
+
+    def fail_metadata(path, data):
+        if path == staging / "staging-meta.json":
+            raise PermissionError("staging denied")
+        return write_json(path, data)
+
+    try:
+        with monkeypatch.context() as patch:
+            if failure == "mkdir":
+                patch.setattr(Path, "mkdir", fail_mkdir)
+            else:
+                patch.setattr(models, "_write_json_atomic", fail_metadata)
+            mgr.queue_prepare(components=[first, second])
+            _wait_until(lambda: mgr.is_ready(second))
+            job = next(model for model in mgr.list_models() if model["name"] == first)
+            assert job["state"] == "failed"
+            assert "staging denied" in job["error"]
+        assert mgr.queue_prepare(components=[first])["queued"] == [first]
+        _wait_until(lambda: mgr.is_ready(first))
+    finally:
+        mgr.shutdown()

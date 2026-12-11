@@ -81,7 +81,7 @@
             <div class="setup-pack-body">
               <div class="setting-name">{{ pack.label }} <span class="sub num" data-pack-size>（{% if pack.state == "ready" %}準備済み{% else %}目安 {{ pack.remaining_bytes|size }}{% endif %}）</span></div>
               <div class="sub">{{ pack.description }}</div>
-              {% if pack.reason %}<div class="sub sub-warn" data-pack-reason>{{ pack.reason }}</div>{% endif %}
+              <div class="sub sub-warn" data-pack-reason{{ ' hidden' if not pack.reason }}>{{ pack.reason or '' }}</div>
             </div>
             <div data-pack-badge>
               {% if pack.state == "ready" %}{{ ui.badge("live", "準備済み") }}

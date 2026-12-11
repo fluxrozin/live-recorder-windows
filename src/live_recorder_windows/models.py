@@ -761,7 +761,7 @@ class ModelManager:
             "auto_prepare_policy": setup_cfg.get("auto_prepare_policy", "on_demand"),
             "pause_during_recording": bool(setup_cfg.get("pause_during_recording", True)),
             "consent_completed": bool(setup_cfg.get("consent_completed", False)),
-            "enabled_packs": list(setup_cfg.get("enabled_packs") or ["speech_core"]),
+            "enabled_packs": list(setup_cfg.get("enabled_packs", ["speech_core"])),
         }
 
         packs = []
@@ -853,15 +853,7 @@ class ModelManager:
         expected_hashes: dict[str, str] = meta.get("sha256") or {}
         approx_total = int(meta.get("approx_bytes") or 0)
         cancel_ev = cancel_event or threading.Event()
-        self.models_dir.mkdir(parents=True, exist_ok=True)
-        staging = checked_local_path(self.models_dir / f".{name}.downloading")
-        target_rev = meta.get("pinned_revision")
-        if staging.exists() and not self._staging_matches_current(staging, name, meta):
-            shutil.rmtree(staging, ignore_errors=True)
-        staging.mkdir(parents=True, exist_ok=True)
-        if target_rev:
-            _write_json_atomic(staging / "staging-meta.json", {"model": name, "revision": target_rev})
-        token = self.secrets.get(self.settings["credentials"]["hf_token_env"])
+        discard_on_failure: Path | None = None
 
         def _on_progress(done_bytes: int, total_bytes: int, current_file: str) -> None:
             pct = min(99, max(1, int(done_bytes * 100 // max(total_bytes, 1))))
@@ -877,6 +869,17 @@ class ModelManager:
             self.events.notify("settings", "speech", "system")
 
         try:
+            self.models_dir.mkdir(parents=True, exist_ok=True)
+            staging = checked_local_path(self.models_dir / f".{name}.downloading")
+            target_rev = meta.get("pinned_revision")
+            if staging.exists() and not self._staging_matches_current(staging, name, meta):
+                shutil.rmtree(staging)
+            staging.mkdir(parents=True, exist_ok=True)
+            if target_rev:
+                _write_json_atomic(staging / "staging-meta.json", {"model": name, "revision": target_rev})
+            token = self.secrets.get(self.settings["credentials"]["hf_token_env"])
+            if cancel_ev.is_set():
+                raise DownloadCancelled("利用者の中止要求により取得を中断しました")
             try:
                 if _supports_progress_kwargs(self.download_fn):
                     revision = str(
@@ -894,6 +897,7 @@ class ModelManager:
             if cancel_ev.is_set():
                 raise DownloadCancelled("利用者の中止要求により取得を中断しました")
 
+            discard_on_failure = staging
             self._update_job(name, state="downloading", progress=99, step="整合性を検証中", error=None)
             missing = [req for req in required if not (staging / req).is_file()]
             if missing:
@@ -960,7 +964,8 @@ class ModelManager:
             )
         except Exception as exc:
             # 整合検証失敗や公開時エラーはステージングを破棄し、次回クリーンに取り直す。
-            shutil.rmtree(staging, ignore_errors=True)
+            if discard_on_failure is not None:
+                shutil.rmtree(discard_on_failure, ignore_errors=True)
             self._update_job(
                 name,
                 state="failed",
@@ -1137,7 +1142,7 @@ class ModelManager:
                 raise ValueError(f"空き容量が不足しています（必要目安 {need_gib:.1f} GiB / 空き {free_gib:.1f} GiB）")
 
         if record_consent:
-            consent_packs = selected_packs or list(self.settings.get("setup", {}).get("enabled_packs") or ["speech_core"])
+            consent_packs = selected_packs or list(self.settings.get("setup", {}).get("enabled_packs", ["speech_core"]))
             updates = {"consent_completed": True, "enabled_packs": list(consent_packs)}
             if self.persist_setup_fn is not None:
                 self.persist_setup_fn(updates)
@@ -1194,8 +1199,9 @@ class ModelManager:
             notify_paused = False
             with self.lock:
                 if not self._queue:
+                    self._queue_thread = None
                     self._queue_wake.clear()
-                    break
+                    return
                 busy = self._should_yield()
                 pick_idx = next(
                     (idx for idx, (_item_cid, auto) in enumerate(self._queue) if not (auto and busy)),
@@ -1268,13 +1274,12 @@ class ModelManager:
             return False
         if setup_cfg.get("auto_prepare_policy", "on_demand") not in ("on_demand", "eager"):
             return False
-        enabled = set(setup_cfg.get("enabled_packs") or ["speech_core"])
-        filtered = []
-        for cid in component_ids:
-            if cid in (ALIGN_RUNTIME, ALIGN_MODEL) and "alignment" not in enabled:
-                continue
-            if not self.is_ready(cid):
-                filtered.append(cid)
+        enabled = {
+            cid
+            for pack_id in setup_cfg.get("enabled_packs", ["speech_core"])
+            for cid in self.pack_component_ids(pack_id)
+        }
+        filtered = [cid for cid in component_ids if cid in enabled and not self.is_ready(cid)]
         if not filtered:
             return False
         try:
@@ -1291,7 +1296,7 @@ class ModelManager:
             return False
         if setup_cfg.get("auto_prepare_policy") != "eager":
             return False
-        packs = list(setup_cfg.get("enabled_packs") or ["speech_core"])
+        packs = list(setup_cfg.get("enabled_packs", ["speech_core"]))
         try:
             result = self.queue_prepare(packs=packs, automatic=True)
             return bool(result.get("queued"))

@@ -285,6 +285,7 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path,
     from playwright.sync_api import sync_playwright
 
     from live_recorder_windows.database import open_database
+    from live_recorder_windows.gpu_idle import GpuCapabilities
     from live_recorder_windows.models import ALLOWED_MODELS
     from live_recorder_windows.runtime import Target
     from live_recorder_windows.server import Service
@@ -447,10 +448,23 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path,
                 page2.close()
 
                 # ホーム等からの /settings#models で「音声字幕」タブのモデルが初期表示されること
+                service.settings["subtitles"]["speech"]["speech_device"] = "cuda"
+                service.models.gpu_caps_fn = lambda: GpuCapabilities(True, driver_major=999)
+                service.models.uv_bin_fn = lambda: Path("uv.exe")
                 page3 = browser.new_page()
                 page3.goto(f"{base}/settings#models", wait_until="networkidle")
                 assert page3.locator("#tab-1").get_attribute("aria-selected") == "true"
                 assert page3.locator("[data-model-row]").first.is_visible()
+                alignment = page3.locator('[data-pack-check="alignment"]')
+                assert alignment.is_enabled() and alignment.is_checked()
+                service.settings["subtitles"]["speech"]["speech_device"] = "cpu"
+                service.events.notify("settings")
+                page3.locator('[data-pack-check="alignment"]:disabled').wait_for()
+                assert "CPU" in page3.locator('[data-setup-pack="alignment"] [data-pack-reason]').inner_text()
+                page3.route("**/api/v1/setup/prepare", lambda route: route.fulfill(status=202, json={}))
+                with page3.expect_request("**/api/v1/setup/prepare") as prepare:
+                    page3.locator("[data-setup-prepare-selected]").click()
+                assert prepare.value.post_data_json == {"packs": ["speech_core"], "record_consent": True}
                 page3.close()
 
                 logs_page = browser.new_page()

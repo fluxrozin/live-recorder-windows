@@ -38,7 +38,7 @@
 
 配布TOMLを既定値の唯一の入力とし、`configuration.py` の型・範囲・列挙・組合せ検査を実行時検証の正本とする。モデルの既定値を手で二重定義する必要はない。設定スナップショットを共通サービスから取得し、主要19キーは明示フィールド写像で既存フォームと一括保存処理につなぐ。その他89キーは既定の起動時検証・直接編集・専用操作の分類に従う。全108キーのGUI化や汎用フォームエンジン、スキーマ生成システムは不要。配布TOMLの全キー／既定値とモデルの整合は集合比較・少数のパラメータ化試験で確認し、個別の境界・組合せ条件は既存固定契約を維持する。
 
-- **自動準備設定 `[setup]`（2026-12-11 利用者決定）**：`setup.auto_prepare_policy`（`on_demand` / `eager` / `manual`、GUI主要キー、保存直後）、`setup.pause_during_recording`（bool、GUI主要キー、保存直後）、`setup.consent_completed`（bool、初回「まとめて準備」で自動記録）、`setup.enabled_packs`（`speech_core` / `alignment` の重複なし配列、同自動記録）。旧運用コピーには `normalize_operating_config()` で配布初期値を補完する。
+- **自動準備設定 `[setup]`（2026-12-11 利用者決定）**：`setup.auto_prepare_policy`（`on_demand` / `eager` / `manual`、GUI主要キー、保存直後）、`setup.pause_during_recording`（bool、GUI主要キー、保存直後）、`setup.consent_completed`（bool、初回「まとめて準備」で自動記録）、`setup.enabled_packs`（`speech_core` / `alignment` の重複なし配列、同自動記録）。同意後の自動準備は、この配列に含まれるパックの部品に限る。旧運用コピーには `normalize_operating_config()` で配布初期値を補完する。
 
 <a id="settings-stage-connection"></a>
 
