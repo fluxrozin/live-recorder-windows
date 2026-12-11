@@ -178,3 +178,56 @@ def test_logs_read_logs_ledger_and_filters(tmp_path):
     e_bad_ledger, _, _, rep_bad = logs.read_logs(state_dir, data_dir=bad_data)
     assert "セッション記録" in rep_bad["unavailable"]
     assert len(e_bad_ledger) >= 2
+
+
+def test_logs_ledger_pending_gpu_wait_levels(tmp_path):
+    from live_recorder_windows.gpu_idle import WAIT_MEMORY, WAIT_SETTLE, WAIT_UNKNOWN, WAIT_UTILIZATION
+
+    state_dir = tmp_path / "state"
+    (state_dir / "logs").mkdir(parents=True)
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+
+    engine = open_database(data_dir / "live-recorder.sqlite3", 5000)
+    try:
+        with engine.begin() as conn:
+            bid = int(conn.execute(broadcasts.insert().values(
+                platform="fixture", external_id="gpu1", account="demo", title="live",
+            )).inserted_primary_key[0])
+            conn.execute(sessions.insert().values(
+                id="s1", broadcast_id=bid, started_at="2026-06-01T09:00:00+00:00",
+                ended_at="2026-06-01T11:00:00+00:00",
+                recording_state="valid", comment_state="complete", mode="instant",
+            ))
+            cases = [
+                ("seg1", 1, "pending", WAIT_SETTLE, "pending", WAIT_SETTLE),
+                ("seg2", 2, "pending", WAIT_UTILIZATION, "pending", WAIT_MEMORY),
+                ("seg3", 3, "pending", WAIT_UNKNOWN, "pending", WAIT_UNKNOWN),
+                ("seg4", 4, "pending", "停止要求により中断しました", "blocked", "モデル未取得"),
+                ("seg5", 5, "failed", "whisper boom", "failed", "ass boom"),
+            ]
+            for seg_id, seg_no, sp_st, sp_err, ass_st, ass_err in cases:
+                conn.execute(segments.insert().values(
+                    id=seg_id, session_id="s1", state="valid", segment_no=seg_no,
+                    temporary_path=str(tmp_path / f"{seg_id}.part"), path=str(tmp_path / f"{seg_id}.mp4"),
+                    speech_state=sp_st, speech_error=sp_err,
+                    speech_updated_at=f"2026-06-02T12:0{seg_no}:00+00:00",
+                    ass_attempt_kind="extended", ass_state=ass_st, ass_error=ass_err,
+                    ass_updated_at=f"2026-06-02T12:1{seg_no}:00+00:00",
+                    raw_retained=False,
+                ))
+    finally:
+        engine.dispose()
+
+    entries, _, _, _ = logs.read_logs(state_dir, data_dir=data_dir)
+    by_pos = {entry["position"]: entry["level"] for entry in entries}
+    assert by_pos["speech-seg1"] == "INFO"
+    assert by_pos["ass-seg1"] == "INFO"
+    assert by_pos["speech-seg2"] == "INFO"
+    assert by_pos["ass-seg2"] == "INFO"
+    assert by_pos["speech-seg3"] == "WARNING"
+    assert by_pos["ass-seg3"] == "WARNING"
+    assert by_pos["speech-seg4"] == "WARNING"
+    assert by_pos["ass-seg4"] == "WARNING"
+    assert by_pos["speech-seg5"] == "ERROR"
+    assert by_pos["ass-seg5"] == "ERROR"

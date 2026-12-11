@@ -16,6 +16,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from .files import checked_local_path
+from .gpu_idle import WAIT_MEMORY, WAIT_SETTLE, WAIT_UTILIZATION
 
 LOG_LINE_RE = re.compile(
     r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[^\s]*)\s+(DEBUG|INFO|WARNING|ERROR|CRITICAL)\s+\[([^\]]+)\]\s*(.*)$",
@@ -483,6 +484,17 @@ def _ledger_time(value: str | None) -> tuple[datetime, int, int, str] | None:
     return moment, int(moment.timestamp()), moment.year * 10000 + moment.month * 100 + moment.day, value
 
 
+_GPU_IDLE_INFO_REASONS = frozenset({WAIT_SETTLE, WAIT_UTILIZATION, WAIT_MEMORY})
+
+
+def _segment_ledger_level(state: str, reason: str) -> str:
+    if state == "failed":
+        return "ERROR"
+    if state == "pending" and reason in _GPU_IDLE_INFO_REASONS:
+        return "INFO"
+    return "WARNING"
+
+
 def _read_ledger_rows(path: Path) -> list[dict]:
     rows: list[dict] = []
     uri = f"{path.resolve().as_uri()}?mode=ro"
@@ -521,7 +533,7 @@ def _read_ledger_rows(path: Path) -> list[dict]:
                 if parsed is not None:
                     moment, unix, day, raw = parsed
                     state = row["speech_state"] or "failed"
-                    level = "ERROR" if state == "failed" else "WARNING"
+                    level = _segment_ledger_level(state, row["speech_error"])
                     message = redact(
                         f"音声認識（{state}）: {row['speech_error']} session={row['session_id']} segment={row['id']}",
                     )
@@ -534,7 +546,7 @@ def _read_ledger_rows(path: Path) -> list[dict]:
                 if parsed is not None:
                     moment, unix, day, raw = parsed
                     state = row["ass_state"] or "failed"
-                    level = "ERROR" if state == "failed" else "WARNING"
+                    level = _segment_ledger_level(state, row["ass_error"])
                     kind_label = "拡張ASS" if (has_ass_attempt_kind and row["ass_attempt_kind"] == "extended") else "ASS"
                     message = redact(
                         f"{kind_label}（{state}）: {row['ass_error']} session={row['session_id']} segment={row['id']}",
