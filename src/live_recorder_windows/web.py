@@ -512,7 +512,8 @@ class Web:
             "/api/v1/dashboard": self.api_dashboard, "/api/v1/system": self.api_system,
             "/api/v1/sessions": self.api_sessions, "/api/v1/sessions/{session_id}": self.api_session,
             "/api/v1/streamers": self.api_streamers_list, "/api/v1/speech": self.api_speech_list,
-            "/api/v1/models": self.api_models_list, "/api/v1/settings": self.api_settings,
+            "/api/v1/models": self.api_models_list, "/api/v1/setup/status": self.api_setup_status,
+            "/api/v1/settings": self.api_settings,
             "/api/v1/storage/reconcile/latest": self.api_reconcile_latest,
             "/api/v1/storage/migrations/latest": self.api_migration_latest,
             "/api/v1/diagnose": self.api_diagnose,
@@ -568,6 +569,8 @@ class Web:
         )
         app.add_api_route("/api/v1/speech/retry-failed", self.api_retry_failed_speech, methods=["POST"], status_code=202)
         app.add_api_route("/api/v1/models/{model_name}/download", self.api_model_download, methods=["POST"], status_code=202)
+        app.add_api_route("/api/v1/setup/prepare", self.api_setup_prepare, methods=["POST"], status_code=202)
+        app.add_api_route("/api/v1/setup/cancel", self.api_setup_cancel, methods=["POST"])
         app.add_api_route("/api/v1/settings", self.api_save_settings, methods=["PUT"])
         app.add_api_route("/api/v1/ui/page-size", self.api_save_page_size, methods=["PUT"])
         app.add_api_route("/api/v1/settings/recording-root/browse", self.api_browse_recording_root, methods=["POST"])
@@ -930,14 +933,33 @@ class Web:
         first_run = not registered and not has_history
         items = self._attention_items(system, activity, cap, available, reason, ready_models, by_platform, summary)
         if first_run:
+            setup_st = self.service.models.setup_status()
+            core_pack = next((p for p in setup_st["packs"] if p["id"] == "speech_core"), None)
+            align_pack = next((p for p in setup_st["packs"] if p["id"] == "alignment"), None)
+            setup_ready = bool(ready_models) and (core_pack is None or core_pack["state"] == "ready")
+            setup_running = bool(setup_st.get("active") and (setup_st["active"]["running"] or setup_st["active"]["waiting"]))
+            setup_detail_parts = []
+            if setup_st["environment"]["has_gpu"]:
+                gpu_label = setup_st["environment"]["gpu_name"] or "NVIDIA GPU"
+                setup_detail_parts.append(f"{gpu_label} 検出")
+            if core_pack and core_pack["remaining_bytes"] > 0:
+                total_need = core_pack["remaining_bytes"] + (
+                    align_pack["remaining_bytes"] if align_pack and align_pack["default_checked"] else 0
+                )
+                setup_detail_parts.append(f"目安 {self.size(total_need)}")
+            setup_detail = " · ".join(setup_detail_parts) if setup_detail_parts else "話した言葉を字幕にするのに必要です"
+            default_packs = [p["id"] for p in setup_st["packs"] if p["default_checked"]] or ["speech_core"]
             steps = [
                 {"done": bool(system["media_ready"]), "title": "保存先を確認する" if not system["media_ready"] else "保存先を確認しました",
                  "detail": system["root"] + (f" · 空き {self.size(cap['free'])}" if cap and cap["free"] is not None else ""),
                  "href": "/settings#cat-0", "label": "変更" if system["media_ready"] else "設定する"},
                 {"done": False, "title": "監視する配信者を追加する", "detail": "配信が始まると自動で録画します",
                  "href": "/streamers", "label": "配信者を追加", "primary": True},
-                {"done": bool(ready_models), "title": "音声字幕のモデルを取得する" if not ready_models else "音声字幕のモデルを取得しました",
-                 "detail": "話した言葉を字幕にするのに必要です", "href": "/settings#models", "label": "取得" if not ready_models else "確認"},
+                {"done": setup_ready,
+                 "title": "AI機能の準備が完了しました" if setup_ready else ("AI機能を準備しています" if setup_running else "AI機能を準備する（音声字幕など）"),
+                 "detail": setup_detail, "href": "/settings#models",
+                 "label": "確認" if setup_ready else ("進捗を見る" if setup_running else "詳細"),
+                 "prepare_packs": [] if setup_ready or setup_running else default_packs},
                 {"done": bool(system["twitcasting"]), "title": "ツイキャスの認証情報を登録する" if not system["twitcasting"] else "ツイキャスの認証情報を登録しました",
                  "detail": "ツイキャスの配信者を監視するときだけ必要です", "href": "/settings#credentials", "label": "登録する" if not system["twitcasting"] else "確認"},
             ]
@@ -2272,10 +2294,11 @@ class Web:
 
     async def settings_page(self, request: Request):
         model = self.settings_model()
+        setup = self.service.models.setup_status()
         return self.render(
             "settings.html", **self.frame("gear", "設定", narrow=True), categories=meta.CATEGORIES,
             secrets=self.secret_states(LABELS), speech_secrets=self.secret_states(SPEECH_LABELS),
-            models=self.service.models.list_models(), model_notes=meta.MODEL_NOTES, **model,
+            models=setup["models"], setup=setup, model_notes=meta.MODEL_NOTES, **model,
         )
 
     async def api_settings(self, request: Request):
@@ -2439,6 +2462,12 @@ class Web:
         self._dashboard_diagnostics_expires = 0.0
         if speech_changed:
             self.service.subtitles.release_environment_blocked()
+            if "subtitles.speech.speech_model" in values:
+                self.service.models.trigger_on_demand([self.service.settings["subtitles"]["speech"]["speech_model"]])
+        if "setup.pause_during_recording" in values or "setup.auto_prepare_policy" in values:
+            self.service.models.notify_activity_changed()
+            if self.service.settings.get("setup", {}).get("auto_prepare_policy") == "eager":
+                self.service.models.trigger_eager_on_startup()
         self.service.events.notify("settings", "dashboard", "system")
         model = self.settings_model()
         result = {"revision": model["revision"], "pending_restart": [row["key"] for row in model["rows"] if row["pending"]]}
@@ -2877,8 +2906,73 @@ class Web:
     async def api_retry_failed_speech(self, request: Request):
         return await asyncio.to_thread(self.service.subtitles.retry_failed_speech)
 
+    def persist_setup_fields(self, updates: dict) -> None:
+        """同意状態や有効パックを運用 config.toml へ原子的に反映する。"""
+        def _apply(document, _raw: bytes) -> None:
+            setup_tbl = document.get("setup")
+            if setup_tbl is None:
+                setup_tbl = tomlkit.table()
+                document["setup"] = setup_tbl
+            for key, value in updates.items():
+                setup_tbl[key] = value
+
+        merged = self._atomic_update_toml(_apply)
+        self.service.settings["setup"] = dict(merged["setup"])
+        self.service.effective["setup"] = dict(merged["setup"])
+
     async def api_models_list(self, request: Request):
-        return {"as_of": datetime.now(UTC).isoformat(), "models": self.service.models.list_models()}
+        status = self.service.models.setup_status()
+        return {
+            "as_of": status["as_of"],
+            "models": status["models"],
+            "runtime": status["runtime"],
+            "packs": status["packs"],
+            "environment": status["environment"],
+            "policy": status["policy"],
+            "active": status["active"],
+        }
+
+    async def api_setup_status(self, request: Request):
+        return self.service.models.setup_status()
+
+    async def api_setup_prepare(self, request: Request):
+        body = await self.read_json(request)
+        allowed = {"packs", "components", "record_consent", "ignore_metered"}
+        if not set(body).issubset(allowed):
+            raise Rejected(422, "準備要求の項目が不正です")
+        packs = body.get("packs")
+        components = body.get("components")
+        record_consent = body.get("record_consent", False)
+        ignore_metered = body.get("ignore_metered", False)
+        if (
+            (packs is not None and (not isinstance(packs, list) or not all(isinstance(p, str) for p in packs)))
+            or (components is not None and (not isinstance(components, list) or not all(isinstance(c, str) for c in components)))
+            or type(record_consent) is not bool
+            or type(ignore_metered) is not bool
+            or (not packs and not components)
+        ):
+            raise Rejected(422, "準備するパックまたは部品を指定してください")
+        try:
+            return await asyncio.to_thread(
+                self.service.models.queue_prepare,
+                packs=packs,
+                components=components,
+                record_consent=record_consent,
+                ignore_metered=ignore_metered,
+            )
+        except ValueError as exc:
+            raise Rejected(422, str(exc)) from None
+        except PermissionError as exc:
+            raise Rejected(409, str(exc)) from None
+
+    async def api_setup_cancel(self, request: Request):
+        body = await self.read_json(request) if request.headers.get("content-length", "0") != "0" else {}
+        if not set(body).issubset({"component"}):
+            raise Rejected(422, "中止要求の項目が不正です")
+        comp = body.get("component")
+        if comp is not None and not isinstance(comp, str):
+            raise Rejected(422, "部品の指定が不正です")
+        return await asyncio.to_thread(self.service.models.cancel, comp)
 
     async def api_model_download(self, model_name: str, request: Request):
         try:

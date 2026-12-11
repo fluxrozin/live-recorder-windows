@@ -1,0 +1,632 @@
+"""コンポーネント自動準備（部品台帳・align-env データ領域分離・レジューム・進捗・中止・自動補完・API）の回帰テスト。"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import threading
+import time
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from live_recorder_windows import gpu_idle, media, models, speech_realign
+from live_recorder_windows.configuration import normalize_operating_config, read_toml, validate
+from live_recorder_windows.database import open_database
+from live_recorder_windows.models import (
+    ALIGN_MODEL,
+    ALIGN_RUNTIME,
+    ALLOWED_MODELS,
+    DownloadCancelled,
+    ModelManager,
+)
+from live_recorder_windows.runtime import Target, prepare_dedicated
+from live_recorder_windows.server import Service
+
+
+class _Events:
+    def __init__(self):
+        self.calls: list[tuple[str, ...]] = []
+
+    def notify(self, *topics):
+        self.calls.append(topics)
+
+
+class _Secrets:
+    def __init__(self, token: str | None = None):
+        self.token = token
+
+    def get(self, _name: str):
+        return self.token
+
+
+def _settings() -> dict:
+    return copy.deepcopy(read_toml(Path("config.toml"))[1])
+
+
+def _wait_until(pred, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return
+        time.sleep(0.02)
+    assert pred()
+
+
+# ------------------------------------------------------------ 設定・ハードウェア・FFmpeg
+def test_setup_config_validation_and_backfill():
+    defaults = _settings()
+    validate(defaults, defaults)
+
+    # 旧運用コピーに [setup] が無い場合は配布初期値で補完される
+    legacy = copy.deepcopy(defaults)
+    del legacy["setup"]
+    normalize_operating_config(legacy, defaults)
+    assert legacy["setup"] == defaults["setup"]
+    validate(legacy, defaults)
+
+    # 旧運用コピーに large-v3-turbo が残っていても large-v3 へ安全に移行される
+    turbo_legacy = copy.deepcopy(defaults)
+    turbo_legacy["subtitles"]["speech"]["speech_model"] = "large-v3-turbo"
+    normalize_operating_config(turbo_legacy, defaults)
+    assert turbo_legacy["subtitles"]["speech"]["speech_model"] == "large-v3"
+    validate(turbo_legacy, defaults)
+
+    # 不正なパック名や重複は拒否される
+    bad = copy.deepcopy(defaults)
+    bad["setup"]["enabled_packs"] = ["speech_core", "speech_core"]
+    with pytest.raises(ValueError, match="enabled_packs"):
+        validate(bad, defaults)
+
+    bad2 = copy.deepcopy(defaults)
+    bad2["setup"]["enabled_packs"] = ["unknown_pack"]
+    with pytest.raises(ValueError, match="enabled_packs"):
+        validate(bad2, defaults)
+
+    bad3 = copy.deepcopy(defaults)
+    bad3["setup"]["auto_prepare_policy"] = "always"
+    with pytest.raises(ValueError):
+        validate(bad3, defaults)
+
+
+def test_gpu_capabilities_checks_driver_580_and_cuda_13(monkeypatch):
+    # GPU 不在
+    monkeypatch.setattr(gpu_idle, "_library", lambda: None)
+    caps = gpu_idle.query_cuda_capabilities()
+    assert caps.has_gpu is False and caps.supports_alignment is False
+
+    # ドライバ 570（CUDA 12.8）→ 整列非対応
+    class _FakeNvml:
+        def __init__(self, driver: bytes, cuda_ver: int, name: bytes):
+            self.driver = driver
+            self.cuda_ver = cuda_ver
+            self.name = name
+
+        def nvmlDeviceGetCount_v2(self, count_ptr):
+            count_ptr._obj.value = 1
+            return 0
+
+        def nvmlSystemGetDriverVersion(self, buf, _size):
+            buf.value = self.driver
+            return 0
+
+        def nvmlSystemGetCudaDriverVersion_v2(self, ptr):
+            ptr._obj.value = self.cuda_ver
+            return 0
+
+        def nvmlDeviceGetHandleByIndex_v2(self, _idx, handle_ptr):
+            handle_ptr._obj.value = 1
+            return 0
+
+        def nvmlDeviceGetName(self, _handle, buf, _size):
+            buf.value = self.name
+            return 0
+
+    monkeypatch.setattr(gpu_idle, "_library", lambda: _FakeNvml(b"572.16", 12080, b"NVIDIA RTX 4090"))
+    old = gpu_idle.query_cuda_capabilities()
+    assert old.has_gpu is True and old.driver_major == 572 and old.cuda_version == "12.8"
+    assert old.supports_alignment is False and old.device_name == "NVIDIA RTX 4090"
+
+    monkeypatch.setattr(gpu_idle, "_library", lambda: _FakeNvml(b"581.29", 13000, b"NVIDIA RTX 5090"))
+    new = gpu_idle.query_cuda_capabilities()
+    assert new.has_gpu is True and new.driver_major == 581 and new.cuda_version == "13.0"
+    assert new.supports_alignment is True and new.device_name == "NVIDIA RTX 5090"
+
+
+def test_media_tools_resolve_prefers_bundled_bin_over_path(tmp_path, monkeypatch):
+    bundled = tmp_path / "bin"
+    bundled.mkdir()
+    ff = bundled / "ffmpeg.exe"
+    fp = bundled / "ffprobe.exe"
+    ff.write_bytes(b"")
+    fp.write_bytes(b"")
+
+    def fake_output(cmd, **_kw):
+        if "-version" in cmd:
+            return "ffmpeg version 7.1-bundled Copyright"
+        return "Protocols:\n  https\n"
+
+    monkeypatch.setattr(media.subprocess, "check_output", fake_output)
+    monkeypatch.setattr(media.shutil, "which", lambda _n: None)
+    resolved = media.MediaTools.resolve("", bundled_dir=bundled)
+    assert resolved.ffmpeg == ff.resolve() and resolved.ffprobe == fp.resolve()
+    assert resolved.https is True
+
+
+# ------------------------------------------------------------ align-env 分離・フォールバック
+def test_align_env_prefers_managed_manifest_and_falls_back_to_legacy(tmp_path, monkeypatch):
+    legacy_root = tmp_path / "repo" / "align-env"
+    monkeypatch.setattr(speech_realign, "ENV_ROOT", legacy_root)
+    data_dir = tmp_path / "data"
+
+    # どちらも未作成
+    assert speech_realign.environment_source(data_dir) == "missing"
+    assert speech_realign.environment_ready(data_dir) is False
+
+    # 開発ツリー側に旧環境があればフォールバック利用（Choice 2A）
+    legacy_py = legacy_root / ".venv" / "Scripts" / "python.exe"
+    legacy_py.parent.mkdir(parents=True)
+    legacy_py.write_bytes(b"legacy")
+    assert speech_realign.environment_source(data_dir) == "legacy"
+    assert speech_realign.align_python(data_dir) == legacy_py
+    assert speech_realign.environment_ready(data_dir) is True
+
+    # data_dir 側に python.exe だけあっても manifest.json が無ければ managed 扱いしない（途中中断の誤認防止）
+    managed_py = speech_realign.runtime_dir(data_dir) / ".venv" / "Scripts" / "python.exe"
+    managed_py.parent.mkdir(parents=True)
+    managed_py.write_bytes(b"managed")
+    assert speech_realign.read_runtime_manifest(data_dir) is None
+    assert speech_realign.environment_source(data_dir) == "legacy"
+
+    # manifest.json 確定後は data_dir 管理実体を優先
+    (speech_realign.runtime_dir(data_dir) / "manifest.json").write_text(
+        json.dumps({"component": "align-env", "complete": True, "lock_sha256": "abc"}),
+        encoding="utf-8",
+    )
+    assert speech_realign.environment_source(data_dir) == "managed"
+    assert speech_realign.align_python(data_dir) == managed_py
+
+
+# ------------------------------------------------------------ Whisper 版固定・レジューム・中止
+def test_whisper_models_have_pinned_revisions_and_sha256():
+    assert "large-v3-turbo" not in ALLOWED_MODELS
+    meta = ALLOWED_MODELS["large-v3"]
+    assert len(meta["pinned_revision"]) == 40
+    assert set(meta["download_files"]) == set(meta["sha256"])
+    assert all(len(h) == 64 for h in meta["sha256"].values())
+
+
+def test_http_downloader_supports_range_resume_and_cancellation(tmp_path, monkeypatch):
+    payload = b"0123456789abcdefghij"  # 20 bytes
+    meta = ALLOWED_MODELS["pyannote-seg-3"]
+    monkeypatch.setitem(meta, "sha256", {"onnx/model.onnx": hashlib.sha256(payload).hexdigest()})
+    monkeypatch.setitem(meta, "approx_bytes", len(payload))
+
+    requests_seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        rng = request.headers.get("range")
+        requests_seen.append({"url": str(request.url), "range": rng})
+        if rng and rng.startswith("bytes="):
+            start = int(rng.split("=")[1].split("-")[0])
+            body = payload[start:]
+            return httpx.Response(206, content=body, headers={"content-length": str(len(body))})
+        return httpx.Response(200, content=payload, headers={"content-length": str(len(payload))})
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        models.httpx,
+        "Client",
+        lambda **kw: real_client(transport=httpx.MockTransport(handler), **{k: v for k, v in kw.items() if k != "transport"}),
+    )
+
+    staging = tmp_path / "staging"
+    part = staging / "onnx" / "model.onnx.part"
+    part.parent.mkdir(parents=True)
+    part.write_bytes(payload[:8])  # 前回途中まで取得した 8 バイト
+
+    # 既に中止フラグが立っていれば即座に DownloadCancelled（.part を消さない）
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(DownloadCancelled):
+        models._default_hf_download(meta["repo_id"], staging, None, cancel_event=cancel)
+    assert part.read_bytes() == payload[:8]
+
+    # 再開すると Range: bytes=8- で続きだけ取得して完成する
+    cancel.clear()
+    rev = models._default_hf_download(meta["repo_id"], staging, None, cancel_event=cancel)
+    assert rev == meta["pinned_revision"]
+    assert requests_seen[-1]["range"] == "bytes=8-"
+    assert (staging / "onnx" / "model.onnx").read_bytes() == payload
+    assert not part.exists()
+
+
+def test_fixed_staging_is_preserved_on_cancel_and_cleaned_on_revision_mismatch(tmp_path):
+    settings = _settings()
+    mgr = ModelManager(tmp_path, settings, _Secrets(), _Events(), allow_download=True)
+    staging = tmp_path / "models" / ".large-v3.downloading"
+    staging.mkdir(parents=True)
+    (staging / "model.bin.part").write_bytes(b"partial")
+    (staging / "staging-meta.json").write_text(
+        json.dumps({"model": "large-v3", "revision": ALLOWED_MODELS["large-v3"]["pinned_revision"]}),
+        encoding="utf-8",
+    )
+    # 現行 revision と一致するレジューム用一時領域は起動時掃除で消さない
+    assert mgr.cleanup_residue() == 0
+    assert (staging / "model.bin.part").is_file()
+
+    # 別 revision の古い一時領域は掃除する
+    (staging / "staging-meta.json").write_text(
+        json.dumps({"model": "large-v3", "revision": "old-rev"}),
+        encoding="utf-8",
+    )
+    assert mgr.cleanup_residue() == 1
+    assert not staging.exists()
+
+
+# ------------------------------------------------------------ キュー・録画譲歩・同意・自動準備
+def test_queue_prepare_builds_packs_records_consent_and_yields_during_recording(tmp_path, monkeypatch):
+    settings = _settings()
+    saved_consent: list[dict] = []
+    busy_flag = {"busy": True}
+    order: list[str] = []
+
+    # 軽量テスト用に全モデルの期待ハッシュを統一
+    fake_bytes = b"verified-content"
+    fake_sha = hashlib.sha256(fake_bytes).hexdigest()
+    for name in ("large-v3", "pyannote-seg-3", "wespeaker-resnet34-lm", ALIGN_MODEL):
+        req_files = ALLOWED_MODELS[name].get("download_files") or ALLOWED_MODELS[name]["required_files"]
+        monkeypatch.setitem(ALLOWED_MODELS[name], "sha256", {f: fake_sha for f in req_files})
+
+    def fake_download(repo_id, staging, _token, *, progress_cb=None, cancel_event=None):
+        name = next(k for k, v in ALLOWED_MODELS.items() if v["repo_id"] == repo_id)
+        order.append(name)
+        files = ALLOWED_MODELS[name].get("download_files") or ALLOWED_MODELS[name]["required_files"]
+        for rel in files:
+            target = staging / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(fake_bytes)
+        if progress_cb:
+            progress_cb(len(fake_bytes), len(fake_bytes), files[-1])
+        return ALLOWED_MODELS[name]["pinned_revision"]
+
+    def fake_build_runtime(data_dir, _def_dir, *, uv_bin=None, progress_cb=None, cancel_event=None):
+        order.append(ALIGN_RUNTIME)
+        if progress_cb:
+            progress_cb(50, "syncing", "構築中")
+        py = speech_realign.runtime_dir(data_dir) / ".venv" / "Scripts" / "python.exe"
+        py.parent.mkdir(parents=True, exist_ok=True)
+        py.write_bytes(b"py")
+        return {"lock_sha256": "lock123", "torch_version": "2.14.1", "transformers_version": "5.27.0"}
+
+    monkeypatch.setattr(speech_realign, "ENV_ROOT", tmp_path / "no-legacy-align")
+    mgr = ModelManager(
+        tmp_path / "data",
+        settings,
+        _Secrets(),
+        _Events(),
+        allow_download=True,
+        download_fn=fake_download,
+        runtime_builder_fn=fake_build_runtime,
+        is_busy_fn=lambda: busy_flag["busy"],
+        persist_setup_fn=saved_consent.append,
+        gpu_caps_fn=lambda: gpu_idle.GpuCapabilities(True, 1, "RTX 5090", "581.29", 581, "13.0", 13000),
+        metered_fn=lambda: False,
+        disk_free_fn=lambda _p: 100 * 1024**3,
+        uv_bin_fn=lambda: Path("C:/uv.exe"),
+    )
+
+    # 1) 自動準備は録画中（busy=True）なら待機する
+    settings["setup"]["consent_completed"] = True
+    assert mgr.trigger_on_demand(["pyannote-seg-3"]) is True
+    time.sleep(0.15)
+    assert order == []
+    st = mgr.setup_status()
+    assert st["active"] is not None and st["active"]["waiting"] is True
+
+    # 2) 録画終了で自動再開し完了する
+    busy_flag["busy"] = False
+    mgr.notify_activity_changed()
+    _wait_until(lambda: mgr.is_ready("pyannote-seg-3"))
+    assert order == ["pyannote-seg-3"]
+
+    # 3) 「まとめて準備」で残りの基本パック＋時刻合わせパックを順序付きで準備し同意を記録
+    res = mgr.queue_prepare(packs=["speech_core", "alignment"], record_consent=True)
+    assert res["state"] == "queued"
+    assert saved_consent[-1] == {"consent_completed": True, "enabled_packs": ["speech_core", "alignment"]}
+    _wait_until(lambda: mgr.is_ready("large-v3") and mgr.is_runtime_ready() and mgr.is_ready(ALIGN_MODEL))
+    assert order == ["pyannote-seg-3", "wespeaker-resnet34-lm", "large-v3", ALIGN_RUNTIME, ALIGN_MODEL]
+    mgr.shutdown()
+
+
+def test_queue_prepare_checks_disk_space_gpu_and_metered(tmp_path, monkeypatch):
+    settings = _settings()
+    monkeypatch.setattr(speech_realign, "ENV_ROOT", tmp_path / "no-legacy")
+    # 1) 容量不足は拒否
+    mgr_low = ModelManager(
+        tmp_path / "d1", settings, _Secrets(), _Events(),
+        allow_download=True,
+        gpu_caps_fn=lambda: gpu_idle.GpuCapabilities(False),
+        disk_free_fn=lambda _p: 500 * 1024**2,
+        metered_fn=lambda: False,
+        uv_bin_fn=lambda: None,
+    )
+    with pytest.raises(ValueError, match="空き容量が不足"):
+        mgr_low.queue_prepare(packs=["speech_core"])
+
+    # 2) GPU 非対応で alignment を明示要求すると拒否
+    with pytest.raises(ValueError, match="NVIDIA GPU"):
+        mgr_low.queue_prepare(packs=["alignment"])
+
+    # 3) 従量制回線では自動準備は待機扱い（ダウンロードしない）
+    mgr_metered = ModelManager(
+        tmp_path / "d2", settings, _Secrets(), _Events(),
+        allow_download=True,
+        gpu_caps_fn=lambda: gpu_idle.GpuCapabilities(False),
+        disk_free_fn=lambda _p: 50 * 1024**3,
+        metered_fn=lambda: True,
+        uv_bin_fn=lambda: None,
+    )
+    res = mgr_metered.queue_prepare(packs=["speech_core"], automatic=True)
+    assert res["state"] == "paused" and "従量制" in res["message"]
+
+    # 4) allow_download=False では自動も明示も一切実行しない
+    mgr_blocked = ModelManager(tmp_path / "d3", settings, _Secrets(), _Events(), allow_download=False)
+    settings["setup"]["consent_completed"] = True
+    settings["setup"]["auto_prepare_policy"] = "eager"
+    assert mgr_blocked.trigger_eager_on_startup() is False
+    assert mgr_blocked.trigger_on_demand(["large-v3"]) is False
+    with pytest.raises(PermissionError):
+        mgr_blocked.queue_prepare(packs=["speech_core"])
+
+
+# ------------------------------------------------------------ Web API と設定永続化
+def test_setup_api_status_prepare_cancel_and_consent_persistence(tmp_path, monkeypatch):
+    root = tmp_path.resolve() / "setup_api"
+    prepare_dedicated(Path.cwd(), root, 18912)
+    target = Target.resolve(root)
+    _, settings = target.load()
+    data, state, rec = target.directories(settings)
+    data.mkdir(parents=True, exist_ok=True)
+    state.mkdir(parents=True, exist_ok=True)
+    engine = open_database(data / "live-recorder.sqlite3", 5000)
+
+    gate = threading.Event()
+    fake_bytes = b"api-model-bytes"
+    fake_sha = hashlib.sha256(fake_bytes).hexdigest()
+    for name in ("large-v3", "pyannote-seg-3", "wespeaker-resnet34-lm"):
+        req_files = ALLOWED_MODELS[name].get("download_files") or ALLOWED_MODELS[name]["required_files"]
+        monkeypatch.setitem(ALLOWED_MODELS[name], "sha256", {f: fake_sha for f in req_files})
+
+    def slow_download(repo_id, staging, _token, *, progress_cb=None, cancel_event=None):
+        name = next(k for k, v in ALLOWED_MODELS.items() if v["repo_id"] == repo_id)
+        for _ in range(100):
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadCancelled("cancelled")
+            if gate.is_set():
+                break
+            time.sleep(0.02)
+        files = ALLOWED_MODELS[name].get("download_files") or ALLOWED_MODELS[name]["required_files"]
+        for rel in files:
+            target_file = staging / rel
+            target_file.parent.mkdir(parents=True, exist_ok=True)
+            target_file.write_bytes(fake_bytes)
+        return ALLOWED_MODELS[name]["pinned_revision"]
+
+    try:
+        service = Service(target, settings, engine, True, rec, data_dir=data, state_dir=state, allow_external=False)
+        service.models.gpu_caps_fn = lambda: gpu_idle.GpuCapabilities(False)
+        service.models.disk_free_fn = lambda _p: 50 * 1024**3
+        service.models.metered_fn = lambda: False
+        service.models.download_fn = slow_download
+
+        client = TestClient(service.app, base_url="http://127.0.0.1:18912")
+        headers = {"X-CSRF-Token": service.csrf}
+
+        # GET /api/v1/setup/status と設定画面・ホーム画面の表示
+        st = client.get("/api/v1/setup/status")
+        assert st.status_code == 200
+        body = st.json()
+        assert body["policy"]["consent_completed"] is False
+        assert {p["id"] for p in body["packs"]} == {"speech_core", "alignment"}
+        assert "まとめて準備" in client.get("/").text
+        assert "AI機能の準備・モデル" in client.get("/settings").text
+
+        # allow_download=False の間は 409 で拒否
+        denied = client.post("/api/v1/setup/prepare", json={"packs": ["speech_core"]}, headers=headers)
+        assert denied.status_code == 409
+
+        # 許可して同意＋準備開始 → 運用 config.toml へ consent_completed=true が保存される
+        service.models.allow_download = True
+        started = client.post(
+            "/api/v1/setup/prepare",
+            json={"packs": ["speech_core"], "record_consent": True},
+            headers=headers,
+        )
+        assert started.status_code == 202
+        assert started.json()["state"] == "queued"
+        _, persisted = target.load()
+        assert persisted["setup"]["consent_completed"] is True
+        assert persisted["setup"]["enabled_packs"] == ["speech_core"]
+
+        # 実行中に中止できる
+        _wait_until(lambda: any(m["state"] == "downloading" for m in service.models.list_models()))
+        cancelled = client.post("/api/v1/setup/cancel", json={}, headers=headers)
+        assert cancelled.status_code == 200 and cancelled.json()["cancelled"]
+        _wait_until(lambda: all(m["state"] != "downloading" for m in service.models.list_models()))
+
+        # 再開して全件完了させる
+        gate.set()
+        resumed = client.post("/api/v1/setup/prepare", json={"packs": ["speech_core"]}, headers=headers)
+        assert resumed.status_code == 202
+        _wait_until(lambda: all(service.models.is_ready(m) for m in ("pyannote-seg-3", "wespeaker-resnet34-lm", "large-v3")))
+        service.models.shutdown()
+    finally:
+        engine.dispose()
+
+
+# ------------------------------------------------------------ ランタイム構築・416リトライ・個別中止・字幕自動再開
+def test_default_build_align_env_and_cancellable_subprocess(tmp_path, monkeypatch):
+    def_dir = tmp_path / "def"
+    def_dir.mkdir()
+    (def_dir / "uv.lock").write_text("lock-content", encoding="utf-8")
+    uv_exe = tmp_path / "uv.exe"
+    uv_exe.write_bytes(b"uv")
+    data_dir = tmp_path / "data"
+
+    # uv 不在・lock 不在のエラー
+    monkeypatch.setattr(models, "_resolve_uv_executable", lambda: None)
+    with pytest.raises(RuntimeError, match="uv 実行ファイル"):
+        models._default_build_align_env(data_dir, def_dir)
+    with pytest.raises(RuntimeError, match="uv.lock"):
+        models._default_build_align_env(data_dir, tmp_path / "missing", uv_bin=uv_exe)
+
+    # 正常構築（sync → self-check）
+    steps: list[tuple[int, str, str]] = []
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, *, env, cancel_event, timeout):
+        calls.append(cmd)
+        if "sync" in cmd:
+            py = speech_realign.runtime_dir(data_dir) / ".venv" / "Scripts" / "python.exe"
+            py.parent.mkdir(parents=True, exist_ok=True)
+            py.write_bytes(b"py")
+            return ""
+        return '{"torch": "2.14.1", "transformers": "5.27.0"}\n'
+
+    real_run = models._run_cancellable_subprocess
+    monkeypatch.setattr(models, "_run_cancellable_subprocess", fake_run)
+    res = models._default_build_align_env(
+        data_dir, def_dir, uv_bin=uv_exe, progress_cb=lambda p, c, m: steps.append((p, c, m)),
+    )
+    assert res["torch_version"] == "2.14.1" and res["transformers_version"] == "5.27.0"
+    assert len(calls) == 2 and any(c == "verifying" for _, c, _ in steps)
+    monkeypatch.setattr(models, "_run_cancellable_subprocess", real_run)
+
+    # _run_cancellable_subprocess の正常・失敗・中止を実 Python 子プロセスで確認
+    import sys
+
+    out = real_run(
+        [sys.executable, "-c", "print('ok')"], env=dict(models.os.environ), cancel_event=None, timeout=10.0,
+    )
+    assert out.strip() == "ok"
+    with pytest.raises(RuntimeError, match="boom"):
+        real_run(
+            [sys.executable, "-c", "import sys; sys.stderr.write('boom'); sys.exit(2)"],
+            env=dict(models.os.environ), cancel_event=None, timeout=10.0,
+        )
+    cancel_ev = threading.Event()
+    cancel_ev.set()
+    with pytest.raises(DownloadCancelled):
+        real_run(
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            env=dict(models.os.environ), cancel_event=cancel_ev, timeout=10.0,
+        )
+
+
+def test_http_downloader_handles_416_restart_and_skips_verified_files(tmp_path, monkeypatch):
+    payload = b"fresh-payload-bytes"
+    meta = ALLOWED_MODELS["pyannote-seg-3"]
+    monkeypatch.setitem(meta, "sha256", {"onnx/model.onnx": hashlib.sha256(payload).hexdigest()})
+    monkeypatch.setitem(meta, "approx_bytes", len(payload))
+
+    calls: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        rng = request.headers.get("range")
+        calls.append(rng)
+        if rng:
+            return httpx.Response(416)
+        return httpx.Response(200, content=payload, headers={"content-length": str(len(payload))})
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        models.httpx,
+        "Client",
+        lambda **kw: real_client(transport=httpx.MockTransport(handler), **{k: v for k, v in kw.items() if k != "transport"}),
+    )
+
+    staging = tmp_path / "staging"
+    part = staging / "onnx" / "model.onnx.part"
+    part.parent.mkdir(parents=True)
+    part.write_bytes(b"oversized" * 10)  # 416 を誘発
+    models._default_hf_download(meta["repo_id"], staging, None)
+    assert calls == [f"bytes={len(b'oversized' * 10)}-", None]
+    assert (staging / "onnx" / "model.onnx").read_bytes() == payload
+
+    # 既に検証済みファイルが存在する場合は再取得しない
+    calls.clear()
+    models._default_hf_download(meta["repo_id"], staging, None)
+    assert calls == []
+
+
+def test_runtime_download_cancel_eager_and_diagnosis_reasons(tmp_path, monkeypatch):
+    settings = _settings()
+    monkeypatch.setattr(speech_realign, "ENV_ROOT", tmp_path / "no-legacy")
+
+    # CPU / 古いドライバ / uv 不在の診断理由を確認
+    settings["subtitles"]["speech"]["speech_device"] = "cpu"
+    mgr = ModelManager(
+        tmp_path / "d", settings, _Secrets(), _Events(),
+        allow_download=True,
+        gpu_caps_fn=lambda: gpu_idle.GpuCapabilities(True, 1, "RTX", "570.0", 570, "12.8", 12080),
+        uv_bin_fn=lambda: None,
+        disk_free_fn=lambda _p: 50 * 1024**3,
+        metered_fn=lambda: False,
+    )
+    assert "CPU" in mgr.environment_diagnosis()["alignment_reason"]
+    settings["subtitles"]["speech"]["speech_device"] = "cuda"
+    assert "580" in mgr.environment_diagnosis()["alignment_reason"]
+    mgr.gpu_caps_fn = lambda: gpu_idle.GpuCapabilities(True, 1, "RTX", "581.0", 581, "13.0", 13000)
+    assert "uv" in mgr.environment_diagnosis()["alignment_reason"]
+    mgr.uv_bin_fn = lambda: Path("C:/uv.exe")
+    assert mgr.environment_diagnosis()["alignment_eligible"] is True
+
+    # 不正な名前やパックは拒否
+    with pytest.raises(ValueError):
+        mgr.is_runtime_ready("other")
+    with pytest.raises(ValueError):
+        mgr.runtime_status("other")
+    with pytest.raises(ValueError):
+        mgr.pack_component_ids("nope")
+
+    # request_download("align-env") の失敗・成功・ready 応答・単体キャンセル
+    fail_once = {"fail": True}
+
+    def builder(data_dir, _def_dir, *, uv_bin=None, progress_cb=None, cancel_event=None):
+        if fail_once["fail"]:
+            raise RuntimeError("sync failed")
+        py = speech_realign.runtime_dir(data_dir) / ".venv" / "Scripts" / "python.exe"
+        py.parent.mkdir(parents=True, exist_ok=True)
+        py.write_bytes(b"py")
+        return {"lock_sha256": speech_realign.lock_sha256() or "lock", "torch_version": "2.14.1", "transformers_version": "5.27.0"}
+
+    mgr.runtime_builder_fn = builder
+    assert mgr.request_download(ALIGN_RUNTIME)["state"] == "downloading"
+    mgr._threads[ALIGN_RUNTIME].join(5)
+    assert mgr.runtime_status()["state"] == "failed"
+
+    fail_once["fail"] = False
+    assert mgr.request_download(ALIGN_RUNTIME)["state"] == "downloading"
+    mgr._threads[ALIGN_RUNTIME].join(5)
+    assert mgr.runtime_status()["state"] == "ready"
+    assert mgr.request_download(ALIGN_RUNTIME)["state"] == "ready"
+
+    # eager 方針での自動起動と個別キャンセル
+    fake_bytes = b"eager-bytes"
+    fake_sha = hashlib.sha256(fake_bytes).hexdigest()
+    for name in ("pyannote-seg-3", "wespeaker-resnet34-lm", "large-v3"):
+        req_files = ALLOWED_MODELS[name].get("download_files") or ALLOWED_MODELS[name]["required_files"]
+        monkeypatch.setitem(ALLOWED_MODELS[name], "sha256", {f: fake_sha for f in req_files})
+    mgr.is_busy_fn = lambda: True  # キュー内で待機させて個別キャンセルを検証
+    settings["setup"]["consent_completed"] = True
+    settings["setup"]["auto_prepare_policy"] = "eager"
+    settings["setup"]["enabled_packs"] = ["speech_core"]
+    assert mgr.trigger_eager_on_startup() is True
+    cancelled = mgr.cancel("large-v3")
+    assert cancelled["cancelled"] == ["large-v3"]
+    mgr.shutdown()
+

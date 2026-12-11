@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sys
-import types
 from pathlib import Path
 
 import pytest
@@ -56,6 +54,17 @@ def _whisper_payload(repo_id, staging, token):
     return "rev-123"
 
 
+def _patch_whisper_hashes(monkeypatch, name: str = "large-v3"):
+    monkeypatch.setitem(
+        ALLOWED_MODELS[name],
+        "sha256",
+        {
+            "model.bin": hashlib.sha256(b"weights").hexdigest(),
+            "config.json": hashlib.sha256(b"{}").hexdigest(),
+        },
+    )
+
+
 def test_model_names_outside_the_allow_list_are_rejected(tmp_path, settings):
     manager = _manager(tmp_path, settings)
     for call in (manager.model_path, manager.model_file_path, manager.request_download):
@@ -73,7 +82,8 @@ def test_download_is_refused_without_explicit_permission_and_nothing_is_fetched(
     assert listing["large-v3"]["state"] == "failed" and "保留" in listing["large-v3"]["error"]
 
 
-def test_successful_download_publishes_a_manifest_and_marks_ready(tmp_path, settings):
+def test_successful_download_publishes_a_manifest_and_marks_ready(tmp_path, settings, monkeypatch):
+    _patch_whisper_hashes(monkeypatch, "large-v3")
     ready = []
     secrets = _Secrets(token="hf_secret_value")
     seen = {}
@@ -104,11 +114,11 @@ def test_incomplete_download_never_becomes_ready_and_leaves_no_staging(tmp_path,
         return "rev"
 
     manager = _manager(tmp_path, settings, download_fn=partial)
-    manager.request_download("large-v3-turbo")
-    _wait(manager, "large-v3-turbo")
-    row = next(m for m in manager.list_models() if m["name"] == "large-v3-turbo")
+    manager.request_download("large-v3")
+    _wait(manager, "large-v3")
+    row = next(m for m in manager.list_models() if m["name"] == "large-v3")
     assert row["state"] == "failed" and "model.bin" in row["error"]
-    assert not manager.is_ready("large-v3-turbo")
+    assert not manager.is_ready("large-v3")
     assert list((tmp_path / "models").iterdir()) == []
 
 
@@ -156,6 +166,7 @@ def test_matching_hash_is_recorded_in_the_manifest(tmp_path, settings, monkeypat
 
 
 def test_failed_replacement_keeps_the_previously_installed_model(tmp_path, settings, monkeypatch):
+    _patch_whisper_hashes(monkeypatch, "large-v3")
     manager = _manager(tmp_path, settings, download_fn=_whisper_payload)
     manager.request_download("large-v3")
     _wait(manager, "large-v3")
@@ -171,7 +182,7 @@ def test_failed_replacement_keeps_the_previously_installed_model(tmp_path, setti
 
     def flaky(src, dst):
         calls["n"] += 1
-        if Path(dst) == final and ".downloading-" in str(src):
+        if Path(dst) == final and ".downloading" in str(src):
             raise OSError("disk error during publish")
         return real_replace(src, dst)
 
@@ -180,10 +191,11 @@ def test_failed_replacement_keeps_the_previously_installed_model(tmp_path, setti
     _wait(manager, "large-v3")
     assert (final / "model.bin").read_bytes() == b"old weights"
     assert next(m for m in manager.list_models() if m["name"] == "large-v3")["state"] in {"failed", "ready"}
-    assert not [p for p in (tmp_path / "models").iterdir() if ".downloading-" in p.name or ".replaced-" in p.name]
+    assert not [p for p in (tmp_path / "models").iterdir() if ".downloading" in p.name or ".replaced-" in p.name]
 
 
-def test_successful_replacement_swaps_the_model_and_drops_the_backup(tmp_path, settings):
+def test_successful_replacement_swaps_the_model_and_drops_the_backup(tmp_path, settings, monkeypatch):
+    _patch_whisper_hashes(monkeypatch, "large-v3")
     manager = _manager(tmp_path, settings, download_fn=_whisper_payload)
     manager.request_download("large-v3")
     _wait(manager, "large-v3")
@@ -209,13 +221,14 @@ def test_manifest_must_be_complete_and_match_the_model(tmp_path, settings, conte
     assert manager.read_manifest("large-v3") is None and manager.is_ready("large-v3") is False
 
 
-def test_manifest_is_rejected_when_a_required_file_disappears(tmp_path, settings):
+def test_manifest_is_rejected_when_a_required_file_disappears(tmp_path, settings, monkeypatch):
+    _patch_whisper_hashes(monkeypatch, "large-v3")
     manager = _manager(tmp_path, settings, download_fn=_whisper_payload)
     manager.request_download("large-v3")
     _wait(manager, "large-v3")
     (manager.model_path("large-v3") / "model.bin").unlink()
     assert manager.is_ready("large-v3") is False
-    assert manager.read_manifest("large-v3-turbo") is None
+    assert manager.read_manifest("pyannote-seg-3") is None
 
 
 def test_cleanup_residue_removes_only_exact_residue_names(tmp_path, settings):
@@ -229,7 +242,7 @@ def test_cleanup_residue_removes_only_exact_residue_names(tmp_path, settings):
     lookalikes = [base / ".large-v3.downloading-XYZ", base / "large-v3.downloading-0123abcd", base / ".unknown.downloading-0123abcd"]
     for path in lookalikes:
         path.mkdir()
-    (base / ".large-v3-turbo.downloading-0123abcd").write_text("a file, not a directory", encoding="utf-8")
+    (base / ".pyannote-seg-3.downloading-0123abcd").write_text("a file, not a directory", encoding="utf-8")
     assert manager.cleanup_residue() == 1
     assert not stale.exists() and all(p.exists() for p in lookalikes)
 
@@ -260,27 +273,36 @@ def test_cleanup_is_skipped_while_a_download_is_running(tmp_path, settings):
 
 
 def test_default_downloader_pins_onnx_revisions_and_snapshots_whisper(tmp_path, monkeypatch):
-    calls = []
-    fake = types.ModuleType("huggingface_hub")
-    fake.hf_hub_download = lambda **kw: calls.append(("file", kw))
-    fake.snapshot_download = lambda **kw: calls.append(("snap", kw))
+    """全許可モデルの版固定と HTTP ストリーミング取得（レジューム・進捗付き）を確認する。"""
+    import httpx
 
-    class Api:
-        def __init__(self, token=None):
-            calls.append(("api", token))
+    seen_urls: list[tuple[str, dict]] = []
 
-        def model_info(self, repo_id, token=None):
-            return types.SimpleNamespace(sha="resolved-sha")
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append((str(request.url), dict(request.headers)))
+        return httpx.Response(200, content=b"file-bytes", headers={"content-length": "10"})
 
-    fake.HfApi = Api
-    monkeypatch.setitem(sys.modules, "huggingface_hub", fake)
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        models.httpx,
+        "Client",
+        lambda **kw: real_client(transport=httpx.MockTransport(handler), **{k: v for k, v in kw.items() if k != "transport"}),
+    )
     onnx = ALLOWED_MODELS["pyannote-seg-3"]
-    assert models._default_hf_download(onnx["repo_id"], tmp_path, "tok") == onnx["pinned_revision"]
-    kind, kwargs = calls[0]
-    assert kind == "file" and kwargs["revision"] == onnx["pinned_revision"] and kwargs["token"] == "tok"
-    calls.clear()
-    assert models._default_hf_download(ALLOWED_MODELS["large-v3"]["repo_id"], tmp_path, None) == "resolved-sha"
-    assert ("api", False) in calls and calls[-1][1]["token"] is False and calls[-1][1]["revision"] == "resolved-sha"
+    progress = []
+    assert models._default_hf_download(
+        onnx["repo_id"], tmp_path / "onnx", "tok", progress_cb=lambda d, t, f: progress.append((d, t, f)),
+    ) == onnx["pinned_revision"]
+    assert seen_urls[0][0].endswith(f"/{onnx['pinned_revision']}/onnx/model.onnx")
+    assert seen_urls[0][1].get("authorization") == "Bearer tok"
+    assert progress and progress[-1][0] == 10
+
+    seen_urls.clear()
+    whisper = ALLOWED_MODELS["large-v3"]
+    assert models._default_hf_download(whisper["repo_id"], tmp_path / "whisper", None) == whisper["pinned_revision"]
+    assert len(seen_urls) == len(whisper["download_files"])
+    assert all(whisper["pinned_revision"] in url for url, _ in seen_urls)
+    assert all("authorization" not in hdrs for _, hdrs in seen_urls)
 
 
 def test_file_sha256_streams_large_files(tmp_path):

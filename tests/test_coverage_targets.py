@@ -384,10 +384,22 @@ def test_recorder_skips_auto_start_and_recovers_an_open_session(tmp_path):
         engine.dispose()
 
 
-def test_model_download_promotes_files_and_keeps_the_previous_directory(tmp_path):
+def test_model_download_promotes_files_and_keeps_the_previous_directory(tmp_path, monkeypatch):
+    import hashlib
+
+    from live_recorder_windows.models import ALLOWED_MODELS
+
     settings = _settings()
     events = Events()
     manager = ModelManager(tmp_path / "data", settings, Secrets(tmp_path), events, allow_download=False)
+    monkeypatch.setitem(
+        ALLOWED_MODELS["large-v3"],
+        "sha256",
+        {
+            "model.bin": hashlib.sha256(b"model").hexdigest(),
+            "config.json": hashlib.sha256(b"{}").hexdigest(),
+        },
+    )
 
     with pytest.raises(ValueError):
         manager.model_path("nope")

@@ -729,7 +729,7 @@ Windows 11 x64のPowerShell、Windows版Python 3.12.16/uv/FFmpeg/Streamlinkで�
 
 スターターの `.python-version` は3.12.16に固定する。`requires-python` は3.12系の互換範囲、`uv.lock` は依存解決結果であり、実行版とは区別する。スターターにはuv.lockを同梱しない。初期開発は要求§2.3に従い同梱pyproject.tomlの全標準依存を維持して `uv sync --python 3.12.16` でロックを生成して起動を成立させ、以後は `uv sync --locked` で同期し、採用アダプターのコードを段階的に接続する。具体的な依存変更時だけ再ロックする。通常設定の例ファイルは作成しない。実際の `.env` はGUIの書込専用認証設定から必要なキーだけ保存する。テストは一時設定を直接注入する。
 
-実起動環境でWindows版ffmpeg.exe/ffprobe.exeの解決先と `ffmpeg -protocols` のHTTPS対応を確認する。必要なら停止中の運用TOMLの `paths.ffmpeg_bin` で固定する。TikTokはStreamlink単独を初期既定とする。音声ライブラリは初回から標準依存に含め、モデルはWeb音声字幕設定から実効data/modelsへ明示的に取得（任意のLIVE_RECORDER_HF_TOKEN）する。推論はオフラインで、起動・診断による自動取得は行わない。
+実起動環境でWindows版ffmpeg.exe/ffprobe.exeの解決先（`paths.ffmpeg_bin` → 同梱 `bin/` → `PATH`）と `ffmpeg -protocols` のHTTPS対応を確認する。必要なら停止中の運用TOMLの `paths.ffmpeg_bin` で固定する。TikTokはStreamlink単独を初期既定とする。音声ライブラリは初回から標準依存に含め、モデルは実効 `data/models`、時刻合わせランタイムは実効 `data/runtimes/align-env` へ Web「設定＞音声字幕」または初回「まとめて準備」から自動準備（任意の `LIVE_RECORDER_HF_TOKEN`）する。推論はオフラインで、自動試験・診断による自動取得は行わない。
 
 <a id="b-block-132"></a>
 

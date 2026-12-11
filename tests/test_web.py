@@ -276,16 +276,27 @@ def test_instant_recording_vertical_path_through_http(tmp_path, local_file_serve
     assert json.loads(subprocess.run([*command, "status", "--json"], capture_output=True, timeout=20).stdout)["state"] == "stopped"
 
 
-def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path, browser_port):
+def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path, browser_port, monkeypatch):
     """設定の「音声字幕」タブでモデル取得を押しても「録画・保存」タブへ戻らず、その場で状態更新される。"""
     import asyncio
+    import hashlib
 
     import uvicorn
     from playwright.sync_api import sync_playwright
 
     from live_recorder_windows.database import open_database
+    from live_recorder_windows.models import ALLOWED_MODELS
     from live_recorder_windows.runtime import Target
     from live_recorder_windows.server import Service
+
+    monkeypatch.setitem(
+        ALLOWED_MODELS["large-v3"],
+        "sha256",
+        {
+            "model.bin": hashlib.sha256(b"bin").hexdigest(),
+            "config.json": hashlib.sha256(b"{}").hexdigest(),
+        },
+    )
 
     port = browser_port
 
@@ -383,7 +394,7 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path,
                 assert page.locator("#savebar").is_visible()
 
                 # モデルの取得は「音声字幕」タブの中に置く（リポジトリ名は出さない）
-                assert page.locator("#cat-1 [data-model-row]").count() == 5
+                assert page.locator("#cat-1 [data-model-row]").count() == 4
                 assert page.locator("#models").is_visible()
                 assert "Systran/" not in page.locator("#cat-1").inner_text()
                 dl_btn = page.locator('[data-model-download="large-v3"]')
@@ -402,8 +413,10 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path,
                 download_gate.set()
                 wait_for(lambda: any(m["state"] == "ready" for m in service.models.list_models()), 5, "model did not finish")
                 page.locator('[data-model-row="large-v3"] [data-model-badge]').get_by_text("取得済み").wait_for(timeout=5000)
-                assert "rev-ui-test" in page.locator('[data-model-row="large-v3"] [data-model-meta]').text_content()
-                assert "精度を優先" in page.locator('[data-model-row="large-v3"] [data-model-meta]').text_content()
+                meta_text = page.locator('[data-model-row="large-v3"] [data-model-meta]').text_content()
+                assert "rev " not in meta_text and "rev-ui-test" not in meta_text
+                assert "精度を優先" in meta_text
+                assert service.models.read_manifest("large-v3")["revision"] == "rev-ui-test"
                 assert page.locator("#tab-1").get_attribute("aria-selected") == "true"
                 assert lang_input.input_value() == "en"
 

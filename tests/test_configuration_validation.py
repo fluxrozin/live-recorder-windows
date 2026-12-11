@@ -150,8 +150,9 @@ def test_normalize_adds_optional_advanced_keys_and_drops_retired_ones(defaults):
 def test_normalize_ignores_non_mapping_sections_and_never_touches_unknown_keys(defaults):
     values = {"monitoring": "text", "web": None, "paths": [], "storage": 1, "mystery": {"a": 1}}
     normalize_operating_config(values, defaults)
-    # 2026-12-07 追加の通知設定だけは、欠けた節を配布初期値で補う（他は触らない）。
+    # 2026-12-07 追加の通知設定と 2026-12-11 追加の自動準備設定は、欠けた節を配布初期値で補う（他は触らない）。
     assert values.pop("notifications") == defaults["notifications"]
+    assert values.pop("setup") == defaults["setup"]
     assert values == {"monitoring": "text", "web": None, "paths": [], "storage": 1, "mystery": {"a": 1}}
 
 

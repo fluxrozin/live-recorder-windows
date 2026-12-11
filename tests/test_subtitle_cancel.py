@@ -320,7 +320,7 @@ def test_failed_speech_regen_preserves_committed_model_metadata(tmp_path):
                 speech_language="ja",
                 speech_device="cuda",
             ))
-        service.settings["subtitles"]["speech"]["speech_model"] = "large-v3-turbo"
+        service.settings["subtitles"]["speech"]["speech_model"] = "large-v3"
         service.settings["subtitles"]["speech"]["speech_language"] = "en"
         service.settings["subtitles"]["speech"]["speech_device"] = "cpu"
         service.subtitles.transcribe_fn = lambda *_a: ("failed", [], "合成失敗")

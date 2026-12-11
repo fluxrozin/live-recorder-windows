@@ -4,7 +4,7 @@
 
 ## 固定結果（MUST）
 
-全104キーの値・意味・型・範囲・組合せ・反映時期、主要18キーのGUI、秘密分離、非上書き初期化と原子保存を維持する。
+全108キーの値・意味・型・範囲・組合せ・反映時期、主要19キーのGUI、秘密分離、非上書き初期化と原子保存を維持する。
 
 秘密は書込専用・非返却、配信用3参照名とHFトークンは設定の「認証情報」だけに配置する。秘密と非秘密の保存・結果は分離し、版競合・反映時期・ACL・原子更新を守る（[設定・秘密](#r-block-1396)）。
 
@@ -14,9 +14,9 @@
 
 共通モデルのメタデータ表現、フォーム部品・保存処理の内部構成はDESIGN。
 
-検証は `configuration.py` に集約し、GUIは `settings_meta.py` の18キーの薄い明示写像を用いる。詳細表を実装時の規範的入力として使う。Pydanticは使わない。
+検証は `configuration.py` に集約し、GUIは `settings_meta.py` の19キーの薄い明示写像を用いる。詳細表を実装時の規範的入力として使う。Pydanticは使わない。
 
-配布TOML→`configuration.validate`→実効スナップショット→機能、GUIの18キー→共通版照合・原子保存を第一選択とする。秘密は別の書込専用処理。全104キーは正式起動時に検証し、機能利用箇所への接続は段階的に進める。
+配布TOML→`configuration.validate`→実効スナップショット→機能、GUIの19キー→共通版照合・原子保存を第一選択とする。秘密は別の書込専用処理。全108キーは正式起動時に検証し、機能利用箇所への接続は段階的に進める。
 
 **着手時の優先参照（REFERENCE・標準開発手順はAGENTS.md §8）**：[参照実装索引](product-spec.md#reference-assets) の Bの `db/` と `web/templates/`、Aの `web/` の設定画面・保存処理・既知制約を関連範囲で確認する。入力保護・表示・保存の有用な知見を活用し、旧DB設定や設定値は継承せず104キーの現行契約を優先する。 取得不能・不適合時は独立実装を続ける。
 
@@ -32,11 +32,13 @@
 
 ### 固定契約（MUST）
 
-配布初期値と単位・説明はルート `config.toml` の値・コメント、型・範囲・組合せ制約はPythonの共通型付きモデル、主要18キーと反映時期・保存・排他・復旧は本書が管理する。原文の型・範囲・固定値表は維持する。運用調整値は運用TOMLのみ、秘密は専用書込処理。主要18キーは所定の即時／次回処理／再起動の反映を共通処理へ集約し、高度設定は停止中編集・起動時一括検証。全104キーは正式起動時に検証するが、個別GUI・個別メタデータ／試験は要求しない。配布初期値の変更は明示的に関連モデル・文書を同期する。
+配布初期値と単位・説明はルート `config.toml` の値・コメント、型・範囲・組合せ制約はPythonの共通型付きモデル、主要19キーと反映時期・保存・排他・復旧は本書が管理する。原文の型・範囲・固定値表は維持する。運用調整値は運用TOMLのみ、秘密は専用書込処理。主要19キーは所定の即時／次回処理／再起動の反映を共通処理へ集約し、高度設定は停止中編集・起動時一括検証。全108キーは正式起動時に検証するが、個別GUI・個別メタデータ／試験は要求しない。配布初期値の変更は明示的に関連モデル・文書を同期する。
 
 ### 共通設定実装の標準方式（DESIGN）
 
-配布TOMLを既定値の唯一の入力とし、`configuration.py` の型・範囲・列挙・組合せ検査を実行時検証の正本とする。モデルの既定値を手で二重定義する必要はない。設定スナップショットを共通サービスから取得し、主要18キーは明示フィールド写像で既存フォームと一括保存処理につなぐ。その他86キーは既定の起動時検証・直接編集・専用操作の分類に従う。全104キーのGUI化や汎用フォームエンジン、スキーマ生成システムは不要。配布TOMLの全キー／既定値とモデルの整合は集合比較・少数のパラメータ化試験で確認し、個別の境界・組合せ条件は既存固定契約を維持する。
+配布TOMLを既定値の唯一の入力とし、`configuration.py` の型・範囲・列挙・組合せ検査を実行時検証の正本とする。モデルの既定値を手で二重定義する必要はない。設定スナップショットを共通サービスから取得し、主要19キーは明示フィールド写像で既存フォームと一括保存処理につなぐ。その他89キーは既定の起動時検証・直接編集・専用操作の分類に従う。全108キーのGUI化や汎用フォームエンジン、スキーマ生成システムは不要。配布TOMLの全キー／既定値とモデルの整合は集合比較・少数のパラメータ化試験で確認し、個別の境界・組合せ条件は既存固定契約を維持する。
+
+- **自動準備設定 `[setup]`（2026-12-11 利用者決定）**：`setup.auto_prepare_policy`（`on_demand` / `eager` / `manual`、GUI主要キー、保存直後）、`setup.pause_during_recording`（bool、GUI主要キー、保存直後）、`setup.consent_completed`（bool、初回「まとめて準備」で自動記録）、`setup.enabled_packs`（`speech_core` / `alignment` の重複なし配列、同自動記録）。旧運用コピーには `normalize_operating_config()` で配布初期値を補完する。
 
 <a id="settings-stage-connection"></a>
 
@@ -84,7 +86,7 @@
 - **認証情報**：TwitCasting Client ID／Client Secret、Euler Stream API Key、Hugging Faceトークン（任意）の書込専用登録・更新・削除。
 - **詳細設定**：ログレベル、固定Webポート（§2.2の既定値・範囲・次回起動反映、現在値と保存値の区別）。両サービスの監視レート関連6キー、同時録画上限、再接続回数、ツイキャスのコメント取得間隔、コメントSRT表示秒数は高度設定とし、運用TOMLの場所・停止中の編集・再起動は利用者マニュアルに記載する。設定画面には高度設定の案内欄・パス表示・コピー操作を置かない。設定値、実送信数、外部残枠はシステム状態で区別して確認する。コメントSRTの初期値は3秒で、既存字幕は一括更新しない。以上の18キーが設定画面の編集対象の全範囲。配信者の表示順等の業務操作、秘密・モデル管理、Qt限定復旧は別のGUI操作として維持する。
 
-**主要設定の編集許可キー（MUST、18件）**：`recording.recording_quality`、`paths.recording_root`、`storage.min_free_gib`、`storage.archive_retention_days`、`storage.auto_delete_enabled`、`paths.backup_dir`、`subtitles.speech.speech_model`、`subtitles.speech.speech_language`、`subtitles.speech.speech_device`、`subtitles.speech.auto_overlap_check`、`web.display_timezone`、`web.display_font`、`notifications.recording_started`、`notifications.recording_failed`、`notifications.comment_failed`、`notifications.low_disk_space`、`logging.log_level`、`server.web_port`。`web.streamer_order_mode` は配信者一覧の専用操作とし、一般設定PUTの許可リストとは分離する。Qt限定復旧で必要な設定変更は既存の保全条件・共通検証器に従う。その他の利用者調整値は高度設定とし、固定キーは変更不可。
+**主要設定の編集許可キー（MUST、19件）**：`recording.recording_quality`、`paths.recording_root`、`storage.min_free_gib`、`storage.archive_retention_days`、`storage.auto_delete_enabled`、`paths.backup_dir`、`subtitles.speech.speech_language`、`subtitles.speech.speech_device`、`subtitles.speech.auto_overlap_check`、`setup.auto_prepare_policy`、`setup.pause_during_recording`、`web.display_timezone`、`web.display_font`、`notifications.recording_started`、`notifications.recording_failed`、`notifications.comment_failed`、`notifications.low_disk_space`、`logging.log_level`、`server.web_port`。`web.streamer_order_mode` は配信者一覧の専用操作とし、一般設定PUTの許可リストとは分離する。Qt限定復旧で必要な設定変更は既存の保全条件・共通検証器に従う。その他の利用者調整値は高度設定とし、固定キーは変更不可。
 
 M2（採用UI選択前）に、外部通信に必要な書込専用認証設定（ツイキャスのClient ID／Client Secret、使用する場合のEuler Stream無料APIキー）を既存 `/settings` の共通秘密保存処理で早期に接続する。主要設定GUIの完成を待たず、安全な保存・設定済み／未設定表示・既存反映契約を成立させる。製品利用者に.env編集を要求しない。[M2先行Web操作](verification.md#m2-user-web-setup) に従い利用者が専用Webで入力し、設定有無のみ確認する。採用UIへ同じ処理を継承する。選択待ちや外部資格情報不足でも、許可済み範囲の独立実装を妨げない。
 
@@ -132,7 +134,7 @@ TwitCasting Client ID／Client Secret・Euler Stream API Key・HFトークンは
 | 高度設定 `reconnect_max_attempts` → `recording.reconnect_max_attempts`                                | 整数・回         | 5                 | 0〜30                                                                     | 再起動。起動中はスナップショットを使う。初回接続を含まない、0でも初回接続可。同一予算のジョブ再生成では固定済み予算を維持 |
 | 高度設定 `twitcasting_comment_poll_seconds` → `comments.twitcasting.twitcasting_comment_poll_seconds` | 整数・秒         | 10                | 5〜120                                                                    | 再起動。起動中はスナップショットを使う。残枠・バックオフ優先、追加ページは別の有限処理                                    |
 | 高度設定 `comment_srt_duration_seconds` → `subtitles.comments.comment_srt_duration_seconds`           | 有限数・秒       | 5                 | 0.1〜60秒、ミリ秒単位に丸めて1ms以上                                      | 再起動。起動中はスナップショットを使う。既存字幕の一括更新なし                                                            |
-| 音声 `speech_model` → `subtitles.speech.speech_model`                                                 | 列挙             | `large-v3`        | `large-v3`, `large-v3-turbo`                                              | 次回試行、実行中は設定スナップショット                                                                                    |
+| 音声 `speech_model` → `subtitles.speech.speech_model`                                                 | 列挙             | `large-v3`        | `large-v3`                                                                | 次回試行、実行中は設定スナップショット                                                                                    |
 | 音声 `speech_language` → `subtitles.speech.speech_language`                                           | 文字列           | `ja`              | 採用モデル／Whisperが対応する言語コードのみ                               | 次回試行                                                                                                                  |
 | 音声 `speech_device` → `subtitles.speech.speech_device`                                               | 列挙             | `cuda`            | `cuda`, `cpu`                                                             | 次回試行、暗黙フォールバックなし                                                                                          |
 | 音声 `auto_overlap_check` → `subtitles.speech.auto_overlap_check`                                     | 真偽値           | `true`            | `true`, `false`                                                           | 次回試行。`pyannote-seg-3` 取得済みのとき文字起こし直後に区間全体WAVで発話の重なり率を自動計測（未取得・失敗時はスキップ） |

@@ -180,10 +180,22 @@ class MediaTools:
     https: bool
 
     @classmethod
-    def resolve(cls, binary_dir: str = ""):
+    def resolve(cls, binary_dir: str = "", *, bundled_dir: Path | None = None):
+        """FFmpeg/ffprobe の組を解決する（明示設定 → 同梱 bin → PATH）。"""
+        effective_bundled = bundled_dir if bundled_dir is not None else Path(__file__).resolve().parents[2] / "bin"
+        use_bundled = (
+            not binary_dir
+            and (effective_bundled / "ffmpeg.exe").is_file()
+            and (effective_bundled / "ffprobe.exe").is_file()
+        )
         paths = []
         for name in ("ffmpeg", "ffprobe"):
-            requested = configured_path(binary_dir) / (name + ".exe") if binary_dir else shutil.which(name + ".exe")
+            if binary_dir:
+                requested = configured_path(binary_dir) / (name + ".exe")
+            elif use_bundled:
+                requested = effective_bundled / (name + ".exe")
+            else:
+                requested = shutil.which(name + ".exe")
             if not requested:
                 raise ValueError("FFmpeg/ffprobeの実行ファイルの組を解決できません")
             executable = Path(requested)

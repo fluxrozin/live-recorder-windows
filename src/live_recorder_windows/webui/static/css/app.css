@@ -351,6 +351,14 @@ table[data-reordering="true"] tbody tr:not(.reorder-selected):hover { background
 /* 再設計B：モデルは音声字幕の中の小見出しで分ける。保存バーは未保存の変更があるときだけ出す。 */
 .group-head h4 { margin: 0; font-size: inherit; font-weight: inherit; }
 .group-sub { background: none; font-weight: 400; }
+.setup-box { padding: 12px var(--lr-row-pad-x); border-bottom: 1px solid var(--lr-border); display: flex; flex-direction: column; gap: 10px; }
+.setup-active { padding: 10px 12px; border: 1px solid var(--lr-border); border-radius: 6px; background: var(--lr-surface-sub); display: flex; flex-direction: column; gap: 6px; }
+.setup-active-head, .setup-active-foot { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.setup-packs { display: flex; flex-direction: column; gap: 8px; }
+.setup-pack { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 6px 12px; align-items: start; padding: 10px 12px; border: 1px solid var(--lr-border); border-radius: 6px; cursor: pointer; }
+.setup-pack.is-disabled { opacity: .72; cursor: not-allowed; }
+.setup-pack input[type="checkbox"] { margin-top: 3px; }
+.setup-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
 .savebar[data-idle]:has(#settings-version:empty) { display: none; }
 .input-num.input-ident { text-align: left; font-variant-numeric: normal; }
 .setting-row { grid-template-columns: minmax(0, 1fr) minmax(0, 320px) minmax(0, 210px); gap: 8px 18px; align-items: center; }

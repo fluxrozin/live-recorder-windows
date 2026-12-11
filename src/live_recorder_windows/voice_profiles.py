@@ -391,6 +391,8 @@ class VoiceProfiles:
     def _require_models(self) -> None:
         missing = [name for name in EXTENDED_ASS_REQUIRED_MODELS if self.models is None or not self.models.is_ready(name)]
         if missing:
+            if self.models is not None and hasattr(self.models, "trigger_on_demand") and self.models.trigger_on_demand(missing):
+                raise VoiceError(409, f"声の照合用モデルを準備しています（{', '.join(missing)}）。完了後にもう一度実行してください")
             raise VoiceError(409, f"声の照合用モデルが未取得です（{', '.join(missing)}：設定＞モデルから取得してください）")
 
     def _require_idle_storage(self) -> None:

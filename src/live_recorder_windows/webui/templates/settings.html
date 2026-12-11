@@ -53,27 +53,98 @@
       </div>
       {% endfor %}
       {% if name == "音声字幕" %}
-      <div class="group-head" id="models"><h3>モデル</h3></div>
-      <p class="sub panel-body">自動では取得しません。［モデルを取得］を押すとすぐに始まります（保存は不要です）。</p>
+      <div class="group-head" id="models"><h3>AI機能の準備・モデル</h3></div>
       <div data-region="models" data-src="/api/v1/models" data-on="settings speech system">
+      {% set env = setup.environment %}
+      {% set active = setup.active %}
+      <div class="setup-box">
+        <div class="sub setup-env" data-setup-env>
+          {% if env.has_gpu %}GPU：{{ env.gpu_name or "NVIDIA GPU" }}{% if env.driver_version %}（ドライバ {{ env.driver_version }}）{% endif %}{% else %}GPU：未検出（CPU で動作）{% endif %}
+          {% if env.data_free_bytes is not none %} · 保存先空き {{ env.data_free_bytes|size }}{% endif %}
+          {% if env.metered_connection %} · 従量制課金回線（自動準備は待機）{% endif %}
+        </div>
+        <div class="setup-active" data-setup-active{{ ' hidden' if not active }}>
+          <div class="setup-active-head">
+            <span data-setup-active-label>{% if active %}{{ active.label or "AI機能を準備中" }}{% if active.step %} · {{ active.step }}{% endif %}{% endif %}</span>
+            <span class="num" data-setup-active-pct>{% if active %}{{ active.progress }}%{% endif %}</span>
+          </div>
+          <progress max="100" value="{{ active.progress if active else 0 }}" data-setup-progress></progress>
+          <div class="setup-active-foot">
+            <span class="sub" data-setup-active-detail>{% if active and active.paused_reason %}{{ active.paused_reason }}{% elif active and active.total_bytes %}{{ active.downloaded_bytes|size }} / {{ active.total_bytes|size }}{% endif %}</span>
+            <button type="button" class="btn btn-sm ghost" data-setup-cancel>中止</button>
+          </div>
+        </div>
+        <div class="setup-packs" data-setup-packs>
+          {% for pack in setup.packs %}
+          <label class="setup-pack{{ ' is-disabled' if not pack.eligible }}" data-setup-pack="{{ pack.id }}">
+            <input type="checkbox" data-pack-check="{{ pack.id }}"{{ ' checked' if pack.default_checked }}{{ ' disabled' if not pack.eligible }}>
+            <div class="setup-pack-body">
+              <div class="setting-name">{{ pack.label }} <span class="sub num" data-pack-size>（{% if pack.state == "ready" %}準備済み{% else %}目安 {{ pack.remaining_bytes|size }}{% endif %}）</span></div>
+              <div class="sub">{{ pack.description }}</div>
+              {% if pack.reason %}<div class="sub sub-warn" data-pack-reason>{{ pack.reason }}</div>{% endif %}
+            </div>
+            <div data-pack-badge>
+              {% if pack.state == "ready" %}{{ ui.badge("live", "準備済み") }}
+              {% elif pack.state == "downloading" %}{{ ui.badge("cmt", "準備中", True) }}
+              {% elif pack.state == "waiting" %}{{ ui.badge("cmt", "待機中") }}
+              {% elif pack.state == "failed" %}{{ ui.badge("error", "失敗") }}
+              {% elif pack.state == "update_available" %}{{ ui.badge("warn", "更新あり") }}
+              {% else %}{{ ui.badge("idle", "未準備") }}{% endif %}
+            </div>
+          </label>
+          {% endfor %}
+        </div>
+        <div class="setup-actions">
+          <button type="button" class="btn btn-sm btn-primary" data-setup-prepare-selected>まとめて準備を始める</button>
+          <span class="sub">一度準備を始めると、以後は上の「自動準備の方針」に従って不足分を自動で補います。録画は準備中でも使えます。</span>
+        </div>
+      </div>
+      {% set rt = setup.runtime %}
+      <div class="group-head group-sub"><h4>字幕の時刻合わせ用ランタイム（自動構築）</h4></div>
+      <div class="setting-row" data-runtime-row="{{ rt.name }}">
+        <div>
+          <div class="setting-name">{{ rt.label }}</div>
+          <div class="sub" data-runtime-meta>
+            {% if rt.source == "managed" %}アプリ管理環境に構築済み{% elif rt.source == "legacy" %}開発環境の既存ランタイムを利用中{% else %}GPU対応機で「まとめて準備」または右のボタンから自動構築します{% endif %}
+            {% if rt.step and rt.state in ("downloading", "waiting") %} · {{ rt.step }}{% endif %}
+          </div>
+          <div class="field-error" data-runtime-error{{ ' hidden' if not rt.error }}>{{ rt.error or '' }}</div>
+        </div>
+        <div data-runtime-badge>
+          {% if rt.state == "ready" %}{{ ui.badge("live", "準備済み") }}
+          {% elif rt.state == "downloading" %}{{ ui.badge("cmt", "構築中", True) }}
+          {% elif rt.state == "waiting" %}{{ ui.badge("cmt", "待機中") }}
+          {% elif rt.state == "update_available" %}{{ ui.badge("warn", "更新あり") }}
+          {% elif rt.state == "failed" %}{{ ui.badge("error", "構築失敗") }}
+          {% elif rt.state == "cancelled" %}{{ ui.badge("idle", "中止済み") }}
+          {% else %}{{ ui.badge("idle", "未構築") }}{% endif %}
+        </div>
+        <div class="actions">
+          <button type="button" class="btn btn-sm" data-runtime-build="{{ rt.name }}"{{ ' disabled' if rt.state in ('ready', 'downloading', 'waiting') or not env.alignment_eligible }}>{{ "更新する" if rt.state == "update_available" else ("再試行" if rt.state in ("failed", "cancelled") else "ランタイムを構築") }}</button>
+        </div>
+      </div>
       {% for purpose_key, purpose_label in [("speech", "音声認識"), ("extended_ass", "拡張ASS（話者の推定）"), ("alignment", "字幕の時刻合わせ（任意）")] %}
       <div class="group-head group-sub"><h4>{{ purpose_label }}</h4></div>
       {% for m in models if m.purpose == purpose_key %}
       <div class="setting-row" data-model-row="{{ m.name }}">
         <div>
           <div class="setting-name">{{ m.label }}{% if m.purpose == "speech" and m.in_use %} <span class="sub">（使用中）</span>{% endif %}</div>
-          <div class="sub" data-model-meta data-model-note="{{ model_notes.get(m.name, '') }}">{{ model_notes.get(m.name, '') }}{% if m.revision %} · rev {{ m.revision }}{% endif %}</div>
-          {% if m.purpose == "alignment" %}<div class="sub" data-model-env>別実行環境（align-env）：{{ "作成済み" if m.environment_ready else "未作成（READMEの手順で作成するまで、時刻は合わせません）" }}</div>{% endif %}
+          <div class="sub" data-model-meta data-model-note="{{ model_notes.get(m.name, '') }}">{{ model_notes.get(m.name, '') }}</div>
+          <div class="sub" data-model-progress{{ ' hidden' if m.state not in ('downloading', 'waiting') }}>{% if m.state in ('downloading', 'waiting') %}{{ m.progress }}%{% if m.step %} · {{ m.step }}{% endif %}{% endif %}</div>
+          {% if m.purpose == "alignment" %}<div class="sub" data-model-env>別実行環境（align-env）：{{ "準備済み" if m.environment_ready else "未構築（上の「まとめて準備」または「ランタイムを構築」で自動構築します）" }}</div>{% endif %}
           <div class="field-error" data-model-error{{ ' hidden' if not m.error }}>{{ m.error or '' }}</div>
         </div>
         <div data-model-badge>
           {% if m.state == "ready" %}{{ ui.badge("live", "取得済み") }}
           {% elif m.state == "downloading" %}{{ ui.badge("cmt", "取得中", True) }}
+          {% elif m.state == "waiting" %}{{ ui.badge("cmt", "待機中") }}
           {% elif m.state == "failed" %}{{ ui.badge("error", "取得失敗") }}
+          {% elif m.state == "cancelled" %}{{ ui.badge("idle", "中止済み") }}
           {% else %}{{ ui.badge("idle", "未取得") }}{% endif %}
         </div>
         <div class="actions">
-          <button type="button" class="btn btn-sm" data-model-download="{{ m.name }}"{{ ' disabled' if m.state in ('ready', 'downloading') }}>{{ "再試行" if m.state == "failed" else "モデルを取得" }}</button>
+          <button type="button" class="btn btn-sm" data-model-download="{{ m.name }}"{{ ' disabled' if m.state in ('ready', 'downloading', 'waiting') }}>{{ "再開" if m.state == "cancelled" else ("再試行" if m.state == "failed" else "モデルを取得") }}</button>
+          <button type="button" class="btn btn-sm ghost" data-setup-cancel-item="{{ m.name }}"{{ ' hidden' if m.state not in ('downloading', 'waiting') }}>中止</button>
         </div>
       </div>
       {% endfor %}
