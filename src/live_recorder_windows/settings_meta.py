@@ -1,4 +1,4 @@
-"""主要20設定のGUI用メタデータ（薄い明示写像）。型・範囲の検証は configuration.validate が正本。"""
+"""主要19設定のGUI用メタデータ（薄い明示写像）。型・範囲の検証は configuration.validate が正本。"""
 
 from .configuration import CHOICES, RANGES
 
@@ -10,7 +10,6 @@ IDENTIFIER_KEYS = {"server.web_port"}
 # モデルの2段目。リポジトリ名ではなく、何に使うかを一般の言葉で示す。
 MODEL_NOTES = {
     "large-v3": "精度を優先します。GPUでの処理に向いています",
-    "large-v3-turbo": "速さを優先します。精度はわずかに下がります",
     "pyannote-seg-3": "話している区間と、話す人の切り替わりを見つけます",
     "wespeaker-resnet34-lm": "声の特徴から、同じ人の発話をまとめます",
     "cohere-transcribe-2": "音声字幕の開始・終了の時刻を音声に合わせて付け直します（GPU専用）",
@@ -18,7 +17,7 @@ MODEL_NOTES = {
 CHOICE_LABELS = {
     "windows": "Windows標準", "noto-sans-jp": "Noto Sans JP",
     "best": "最高画質（best）", "high": "高画質（high）", "medium": "中画質（medium）",
-    "cuda": "GPU（CUDA）", "cpu": "CPU", "large-v3": "large-v3", "large-v3-turbo": "large-v3-turbo",
+    "cuda": "GPU（CUDA）", "cpu": "CPU",
     "on_demand": "必要時に自動", "eager": "起動・更新時に自動", "manual": "手動のみ",
 }
 
@@ -38,7 +37,6 @@ FIELDS = [
     ("storage.archive_retention_days", "アーカイブ保存期限", "録画の終了からの日数。0は無期限", 0, "int", "日", "次回の保守から", True),
     ("storage.auto_delete_enabled", "自動削除", "保存期限を過ぎた録画、または空き容量が最低を下回ったときの古い録画を、動画・全字幕・コメント・履歴ごと一括で削除します", 0, "bool", "", "次回の保守から", True),
     ("paths.backup_dir", "DBのバックアップ先", "1日1回自動で取り、7世代を残します。コメント本文と投稿者の情報を含むため、共有・同期フォルダは避けてください", 0, "path", "", "次回のバックアップから", True),
-    ("subtitles.speech.speech_model", "音声認識モデル", "取得は下の「モデル」で行います", 1, "select", "", "次回の試行から", True),
     ("subtitles.speech.speech_language", "認識言語", "言語コード（例：ja）", 1, "text", "", "次回の試行から", True),
     ("subtitles.speech.speech_device", "実行デバイス", "使えないときは別のデバイスに切り替えず、失敗として示します", 1, "select", "", "次回の試行から", True),
     ("subtitles.speech.auto_overlap_check", "文字起こし後に重なりを自動検査", "pyannote-seg-3 が取得済みのとき、文字起こし直後に発話の重なり率を自動で計測します（CPU推論・未取得時はスキップ）", 1, "bool", "", "次回の試行から", True),

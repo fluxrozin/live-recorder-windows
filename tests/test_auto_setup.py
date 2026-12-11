@@ -68,6 +68,13 @@ def test_setup_config_validation_and_backfill():
     assert legacy["setup"] == defaults["setup"]
     validate(legacy, defaults)
 
+    # 旧運用コピーに large-v3-turbo が残っていても large-v3 へ安全に移行される
+    turbo_legacy = copy.deepcopy(defaults)
+    turbo_legacy["subtitles"]["speech"]["speech_model"] = "large-v3-turbo"
+    normalize_operating_config(turbo_legacy, defaults)
+    assert turbo_legacy["subtitles"]["speech"]["speech_model"] == "large-v3"
+    validate(turbo_legacy, defaults)
+
     # 不正なパック名や重複は拒否される
     bad = copy.deepcopy(defaults)
     bad["setup"]["enabled_packs"] = ["speech_core", "speech_core"]
@@ -185,11 +192,11 @@ def test_align_env_prefers_managed_manifest_and_falls_back_to_legacy(tmp_path, m
 
 # ------------------------------------------------------------ Whisper 版固定・レジューム・中止
 def test_whisper_models_have_pinned_revisions_and_sha256():
-    for name in ("large-v3", "large-v3-turbo"):
-        meta = ALLOWED_MODELS[name]
-        assert len(meta["pinned_revision"]) == 40
-        assert set(meta["download_files"]) == set(meta["sha256"])
-        assert all(len(h) == 64 for h in meta["sha256"].values())
+    assert "large-v3-turbo" not in ALLOWED_MODELS
+    meta = ALLOWED_MODELS["large-v3"]
+    assert len(meta["pinned_revision"]) == 40
+    assert set(meta["download_files"]) == set(meta["sha256"])
+    assert all(len(h) == 64 for h in meta["sha256"].values())
 
 
 def test_http_downloader_supports_range_resume_and_cancellation(tmp_path, monkeypatch):

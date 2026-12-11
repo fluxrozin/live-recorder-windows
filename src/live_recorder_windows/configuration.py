@@ -65,7 +65,7 @@ RANGES = {
 
 CHOICES = {
     "recording.recording_quality": {"best", "high", "medium"},
-    "subtitles.speech.speech_model": {"large-v3", "large-v3-turbo"},
+    "subtitles.speech.speech_model": {"large-v3"},
     "subtitles.speech.speech_device": {"cuda", "cpu"},
     "subtitles.speech.advanced.cuda_compute_type": {"float16", "int8_float16", "int8", "float32", "bfloat16"},
     "subtitles.speech.advanced.cpu_compute_type": {"int8", "float32", "int8_float32"},
@@ -243,6 +243,9 @@ def normalize_operating_config(values: MutableMapping, defaults: dict) -> None:
     speech_obj = subtitles_obj.get("speech") if isinstance(subtitles_obj, MutableMapping) else None
     if isinstance(speech_obj, MutableMapping) and "auto_overlap_check" not in speech_obj and "auto_overlap_check" in speech_defaults:
         speech_obj["auto_overlap_check"] = speech_defaults["auto_overlap_check"]
+    # 2026-12-11 large-v3-turbo 廃止。旧運用コピーに指定が残っていれば large-v3 へ移行する。
+    if isinstance(speech_obj, MutableMapping) and speech_obj.get("speech_model") == "large-v3-turbo":
+        speech_obj["speech_model"] = "large-v3"
     # 2026-12-11 追加のコンポーネント自動準備設定。旧い運用コピーには無いので配布初期値で補う。
     setup_defaults = defaults.get("setup")
     if isinstance(setup_defaults, dict):

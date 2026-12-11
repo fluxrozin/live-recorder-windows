@@ -129,7 +129,7 @@
       <div class="setting-row" data-model-row="{{ m.name }}">
         <div>
           <div class="setting-name">{{ m.label }}{% if m.purpose == "speech" and m.in_use %} <span class="sub">（使用中）</span>{% endif %}</div>
-          <div class="sub" data-model-meta data-model-note="{{ model_notes.get(m.name, '') }}">{{ model_notes.get(m.name, '') }}{% if m.revision %} · rev {{ m.revision }}{% endif %}</div>
+          <div class="sub" data-model-meta data-model-note="{{ model_notes.get(m.name, '') }}">{{ model_notes.get(m.name, '') }}</div>
           <div class="sub" data-model-progress{{ ' hidden' if m.state not in ('downloading', 'waiting') }}>{% if m.state in ('downloading', 'waiting') %}{{ m.progress }}%{% if m.step %} · {{ m.step }}{% endif %}{% endif %}</div>
           {% if m.purpose == "alignment" %}<div class="sub" data-model-env>別実行環境（align-env）：{{ "準備済み" if m.environment_ready else "未構築（上の「まとめて準備」または「ランタイムを構築」で自動構築します）" }}</div>{% endif %}
           <div class="field-error" data-model-error{{ ' hidden' if not m.error }}>{{ m.error or '' }}</div>

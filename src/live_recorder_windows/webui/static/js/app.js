@@ -2224,7 +2224,7 @@
         if (!row) continue;
         const meta = $("[data-model-meta]", row);
         const note = meta?.dataset.modelNote || "";
-        if (meta) meta.textContent = m.revision ? [note, `rev ${m.revision}`].filter(Boolean).join(" · ") : note;
+        if (meta) meta.textContent = note;
         const prog = $("[data-model-progress]", row);
         if (prog) {
           const busy = m.state === "downloading" || m.state === "waiting";

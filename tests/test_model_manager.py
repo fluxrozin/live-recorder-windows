@@ -114,11 +114,11 @@ def test_incomplete_download_never_becomes_ready_and_leaves_no_staging(tmp_path,
         return "rev"
 
     manager = _manager(tmp_path, settings, download_fn=partial)
-    manager.request_download("large-v3-turbo")
-    _wait(manager, "large-v3-turbo")
-    row = next(m for m in manager.list_models() if m["name"] == "large-v3-turbo")
+    manager.request_download("large-v3")
+    _wait(manager, "large-v3")
+    row = next(m for m in manager.list_models() if m["name"] == "large-v3")
     assert row["state"] == "failed" and "model.bin" in row["error"]
-    assert not manager.is_ready("large-v3-turbo")
+    assert not manager.is_ready("large-v3")
     assert list((tmp_path / "models").iterdir()) == []
 
 
@@ -228,7 +228,7 @@ def test_manifest_is_rejected_when_a_required_file_disappears(tmp_path, settings
     _wait(manager, "large-v3")
     (manager.model_path("large-v3") / "model.bin").unlink()
     assert manager.is_ready("large-v3") is False
-    assert manager.read_manifest("large-v3-turbo") is None
+    assert manager.read_manifest("pyannote-seg-3") is None
 
 
 def test_cleanup_residue_removes_only_exact_residue_names(tmp_path, settings):
@@ -242,7 +242,7 @@ def test_cleanup_residue_removes_only_exact_residue_names(tmp_path, settings):
     lookalikes = [base / ".large-v3.downloading-XYZ", base / "large-v3.downloading-0123abcd", base / ".unknown.downloading-0123abcd"]
     for path in lookalikes:
         path.mkdir()
-    (base / ".large-v3-turbo.downloading-0123abcd").write_text("a file, not a directory", encoding="utf-8")
+    (base / ".pyannote-seg-3.downloading-0123abcd").write_text("a file, not a directory", encoding="utf-8")
     assert manager.cleanup_residue() == 1
     assert not stale.exists() and all(p.exists() for p in lookalikes)
 

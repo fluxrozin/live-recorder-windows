@@ -65,31 +65,6 @@ ALLOWED_MODELS = {
             "vocabulary.json": "c69260f2ab26d659b7c398f9a2b2b48ed0df16c3b47d7326782fd9cba71690c1",
         },
     },
-    "large-v3-turbo": {
-        "repo_id": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
-        "label": "Whisper large-v3-turbo",
-        "purpose": "speech",
-        "kind": "whisper",
-        "pack": "speech_core",
-        "license": "MIT",
-        "approx_bytes": 1_621_665_983,
-        "required_files": ("model.bin", "config.json"),
-        "download_files": (
-            "model.bin",
-            "config.json",
-            "preprocessor_config.json",
-            "tokenizer.json",
-            "vocabulary.json",
-        ),
-        "pinned_revision": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf",
-        "sha256": {
-            "model.bin": "e76620f83d5f5b69efd3d87e3dc180c1bd21df9fbebacfd4335e5e1efcc018da",
-            "config.json": "b0253ea6c0d3bea6b1e19e91a02acfd3b53f4467362efcb5a3e6b16c9b3a9b7e",
-            "preprocessor_config.json": "7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711",
-            "tokenizer.json": "297b13372ac43916285644fb9687add3cc62ee2a1adb60da3dc25cc94c1871fd",
-            "vocabulary.json": "c69260f2ab26d659b7c398f9a2b2b48ed0df16c3b47d7326782fd9cba71690c1",
-        },
-    },
     "pyannote-seg-3": {
         "repo_id": "onnx-community/pyannote-segmentation-3.0",
         "label": "pyannote segmentation 3.0 (ONNX)",
@@ -727,9 +702,7 @@ class ModelManager:
 
     def pack_component_ids(self, pack_id: str) -> list[str]:
         if pack_id == "speech_core":
-            configured = self.settings["subtitles"]["speech"]["speech_model"]
-            speech_name = configured if configured in ("large-v3", "large-v3-turbo") else "large-v3"
-            return ["pyannote-seg-3", "wespeaker-resnet34-lm", speech_name]
+            return ["pyannote-seg-3", "wespeaker-resnet34-lm", "large-v3"]
         if pack_id == "alignment":
             return [ALIGN_RUNTIME, ALIGN_MODEL]
         raise ValueError(f"未対応の機能パックです: {pack_id}")

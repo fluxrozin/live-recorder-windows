@@ -67,7 +67,7 @@ def test_old_operating_config_gets_notification_defaults_without_changing_values
 
 
 def test_settings_meta_lists_seventeen_main_keys_with_a_notification_category():
-    assert len(meta.FIELDS) == 20
+    assert len(meta.FIELDS) == 19
     assert meta.KEYS["subtitles.speech.auto_overlap_check"][4] == "bool"
     assert meta.KEYS["setup.auto_prepare_policy"][4] == "select"
     assert meta.KEYS["setup.pause_during_recording"][4] == "bool"
