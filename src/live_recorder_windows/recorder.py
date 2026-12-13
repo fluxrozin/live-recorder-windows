@@ -34,6 +34,7 @@ from .comment_srt import SegmentClock, assign_comments, segment_clock_from_row, 
 from .database import broadcasts, collection_gaps, comments, segments, sessions, streamers
 from .logs import redact_diagnostic
 from .media_ops import legacy_ass_files
+from .reasons import capture_failure_reason, stored_reason_label
 from .retry_budget import is_auto_recording_blocked, record_gap, suppress_broadcast_auto
 from .streamers import StreamerError, canonical_watch_url, ensure_unregistered_streamer, parse_instant_url
 
@@ -384,10 +385,10 @@ class Recorder:
             return
         label = self._notice_label(item.platform, item.account)
         if recording_failed:
-            detail = redact_diagnostic(reason or "failed")[:120]
+            detail = stored_reason_label(redact_diagnostic(reason or "failed"))[:120]
             self.notices.add("recording_failed", "録画できませんでした", f"{label}　{detail}", key=f"recording_failed:{item.id}")
         if row.comment_state == "failed" or (row.comment_failed and not row.comment_saved):
-            detail = redact_diagnostic(row.comment_end_reason or "comment_failed")[:120]
+            detail = stored_reason_label(redact_diagnostic(row.comment_end_reason or "comment_failed"))[:120]
             self.notices.add("comment_failed", "コメントを取得できませんでした", f"{label}　{detail}", key=f"comment_failed:{item.id}")
 
     def close_admission(self) -> None:
@@ -616,13 +617,14 @@ class Recorder:
             raise Rejected(409, "ツイキャスの認証情報が未設定です（設定の認証情報で登録し、再起動してください）")
 
     def _guard(self, item: Active, runner, url: str) -> None:
-        error = None
+        error, shown = None, None
         item.stop.capture_admission_lock = self.lock
         try:
             if not item.stop.is_set():
                 runner(item, url)
         except Exception as exc:
             error = str(exc) or type(exc).__name__
+            shown = redact_diagnostic(capture_failure_reason(exc))[:200]
         finally:
             pending = None
             try:
@@ -652,9 +654,9 @@ class Recorder:
                     item.platform, item.account, item.mode, redact_diagnostic(error)[:200],
                 )
                 self.failures.appendleft({
-                    "at": datetime.now(UTC), "platform": item.platform, "account": item.account, "reason": redact_diagnostic(error)[:200],
+                    "at": datetime.now(UTC), "platform": item.platform, "account": item.account, "reason": shown,
                 })
-            self._record_health(item, error)
+            self._record_health(item, shown)
             self.events.notify("sessions", "dashboard", "history", "system", "streamers", "speech")
             if self.on_activity_changed is not None:
                 self.on_activity_changed()

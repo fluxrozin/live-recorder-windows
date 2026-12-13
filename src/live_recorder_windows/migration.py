@@ -28,6 +28,7 @@ import sqlalchemy as sa
 from .database import segments, sessions
 from .files import (
     checked_local_path,
+    file_failure_reason,
     file_identity,
     move_owned,
     publish_new,
@@ -36,6 +37,7 @@ from .files import (
     volume_mounted,
 )
 from .media_ops import reconcile_subtitle_replacements, subtitle_hold_message
+from .reasons import LOG_HINT
 from .runtime import RESTORE_MARKER, json_bytes, read_json
 
 logger = logging.getLogger("live_recorder_windows")
@@ -54,6 +56,11 @@ _CHUNK = 4 * 1024 * 1024
 
 class Skip(Exception):
     """この録画は移行せず、理由を結果に残す。"""
+
+
+def _migration_reason(exc: BaseException) -> str:
+    """移行結果に出す理由。例外の詳細は呼び出し側がログに残す。"""
+    return file_failure_reason(exc, action="移動でき", fallback=f"移行を完了できませんでした。{LOG_HINT}")
 
 
 class RollbackIncomplete(RuntimeError):
@@ -488,20 +495,22 @@ class StorageMigrator:
                         self._latest["migrated"] += 1
                 except RollbackIncomplete as exc:
                     logger.warning("storage migration stopped session=%s: %s", session_id, exc)
-                    state, reason = "failed", str(exc)
+                    state, reason = "failed", _migration_reason(exc)
                     break
                 except (Skip, OSError, ValueError, RuntimeError) as exc:
                     logger.warning("storage migration skipped session=%s: %s", session_id, exc)
                     with self._lock:
                         self._latest["skipped"] += 1
                         if len(self._latest["skipped_items"]) < 50:
-                            self._latest["skipped_items"].append({"session_id": session_id, "reason": str(exc)})
+                            self._latest["skipped_items"].append(
+                                {"session_id": session_id, "reason": _migration_reason(exc)},
+                            )
                 self.events.notify("system", "history")
         except Skip as exc:
-            state, reason = "failed", str(exc)
+            state, reason = "failed", _migration_reason(exc)
         except Exception as exc:  # 予期しない失敗も結果に残し、スレッドを落とさない
             logger.exception("storage migration failed")
-            state, reason = "failed", f"移行を完了できませんでした: {exc}"
+            state, reason = "failed", _migration_reason(exc)
         finally:
             with self._lock:
                 if self._latest and self._latest["run_id"] == run_id:

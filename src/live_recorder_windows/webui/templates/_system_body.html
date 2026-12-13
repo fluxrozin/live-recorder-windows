@@ -13,7 +13,7 @@
   {% for h in hv.degraded %}
   <div class="banner warn health-alert" role="status"><span class="ic" aria-hidden="true">!</span>
     <div><div class="t1">{{ h.platform|svc }} · {{ h.kind_label }}が連続 {{ h.streak }} 回失敗</div>
-      <div class="t2 break-anywhere">最終 {{ h.last_failure_at|dt("%Y/%m/%d %H:%M") }}{% if h.last_reason %} · {{ h.last_reason }}{% endif %}{% if h.last_success_at %} · 最終成功 {{ h.last_success_at|dt("%Y/%m/%d %H:%M") }}{% endif %}</div></div>
+      <div class="t2 break-anywhere">最終 {{ h.last_failure_at|dt("%Y/%m/%d %H:%M") }}{% if h.last_reason %} · {{ h.last_reason|reason_label }}{% endif %}{% if h.last_success_at %} · 最終成功 {{ h.last_success_at|dt("%Y/%m/%d %H:%M") }}{% endif %}</div></div>
     <div class="actions"><a class="btn btn-sm ghost" href="/system/logs?level=WARNING">ログ</a></div></div>
   {% endfor %}
   {% if hv.services %}
@@ -26,7 +26,7 @@
       <td>{% if h is none %}<span class="faint" title="このサービスには無い処理です">—</span>
         {% elif h.degraded %}<div class="cell2"><span class="st warn">連続 {{ h.streak }} 回</span><span class="sub muted num">{{ "成功 " ~ (h.last_success_at|dt_recent) if h.last_success_at else "成功の記録なし" }}</span></div>
         {% elif not h.recorded %}<span class="st off" title="まだ記録がありません">未記録</span>
-        {% else %}<div class="cell2"><span class="st {{ 'off' if h.streak else 'ok' }}" title="最終成功 {{ h.last_success_at|dt('%Y/%m/%d %H:%M') }}">{% if h.streak %}失敗 {{ h.streak }} 回{% else %}<span class="num">{{ h.last_success_at|dt_recent }}</span>{% endif %}</span>{% if h.last_failure_at %}<span class="sub muted num"{% if h.last_reason %} title="{{ h.last_reason }}"{% endif %}>{{ ("成功 " ~ (h.last_success_at|dt_recent) if h.last_success_at else "成功の記録なし") if h.streak else "失敗 " ~ (h.last_failure_at|dt_recent) }}</span>{% endif %}</div>{% endif %}</td>
+        {% else %}<div class="cell2"><span class="st {{ 'off' if h.streak else 'ok' }}" title="最終成功 {{ h.last_success_at|dt('%Y/%m/%d %H:%M') }}">{% if h.streak %}失敗 {{ h.streak }} 回{% else %}<span class="num">{{ h.last_success_at|dt_recent }}</span>{% endif %}</span>{% if h.last_failure_at %}<span class="sub muted num"{% if h.last_reason %} title="{{ h.last_reason|reason_label }}"{% endif %}>{{ ("成功 " ~ (h.last_success_at|dt_recent) if h.last_success_at else "成功の記録なし") if h.streak else "失敗 " ~ (h.last_failure_at|dt_recent) }}</span>{% endif %}</div>{% endif %}</td>
       {% endfor %}
       <td class="col-quota">{% if m %}<div class="cell2"><span class="num">送信 {{ m.sent_count }} · 見送り {{ m.skipped_internal }}</span><span class="sub muted" title="持続 {{ '%g'|format(m.configured_rate) }} 回/分 · バースト {{ '%g'|format(m.min_gap_seconds) }} 秒 · 同一配信者 {{ m.per_streamer_interval_seconds }} 秒">持続 {{ "%g"|format(m.configured_rate) }} 回/分 · 巡回 {{ m.last_cycle_at|dt_recent }}</span>{% if m.cycle_error %}<span class="sub sub-warn">巡回に失敗・再試行中</span>{% endif %}</div>{% else %}<span class="faint">—</span>{% endif %}</td>
     </tr>{% endfor %}</tbody></table></div>
@@ -37,7 +37,7 @@
     <summary><h3 class="card-title">処理ごとの最終失敗</h3><span class="count">{{ hv.failures|length }}</span></summary>
     <div class="table-wrap" tabindex="0" role="region" aria-label="表（横にスクロールできます）"><table class="t"><caption class="sr-only">サービスと処理ごとの最終失敗と理由（連続失敗中のものは上の帯に出す）</caption>
       <thead><tr><th scope="col">サービス・処理</th><th scope="col">時刻</th><th scope="col">理由</th></tr></thead>
-      <tbody>{% for h in hv.failures %}<tr><th scope="row">{{ h.platform|svc }} · {{ h.kind_label }}</th><td class="num nowrap">{{ h.last_failure_at|dt("%Y/%m/%d %H:%M") }}</td><td class="break-anywhere">{{ h.last_reason or "—" }}</td></tr>{% endfor %}</tbody></table></div>
+      <tbody>{% for h in hv.failures %}<tr><th scope="row">{{ h.platform|svc }} · {{ h.kind_label }}</th><td class="num nowrap">{{ h.last_failure_at|dt("%Y/%m/%d %H:%M") }}</td><td class="break-anywhere">{{ (h.last_reason|reason_label) or "—" }}</td></tr>{% endfor %}</tbody></table></div>
   </details>
   {% endif %}
   <details class="card fold" data-view-id="system-failures">

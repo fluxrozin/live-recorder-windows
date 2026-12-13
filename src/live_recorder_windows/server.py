@@ -39,6 +39,7 @@ from .migration import StorageMigrator, recover_migration
 from .models import ALLOWED_MODELS, ModelManager
 from .monitor import MonitorScheduler, make_probe_fn
 from .notices import Notices
+from .reasons import media_tools_reason
 from .recorder import Events, Recorder, Rejected
 from .recovery import save_last_good
 from .retitle import recover_retitle
@@ -233,7 +234,8 @@ class Service:
         try:
             self.tools = MediaTools.resolve(settings["paths"]["ffmpeg_bin"])
         except (OSError, ValueError, RuntimeError) as exc:
-            self.tools_error = str(exc)
+            logger.warning("media tools unavailable", exc_info=True)
+            self.tools_error = media_tools_reason(exc)
         port = settings["server"]["web_port"]
         self.origin_for = {f"{host}:{port}": f"http://{host}:{port}" for host in ("127.0.0.1", "localhost")}
         self.app = FastAPI(

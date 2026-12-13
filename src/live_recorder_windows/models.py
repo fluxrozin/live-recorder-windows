@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -21,7 +22,7 @@ from uuid import uuid4
 import httpx
 
 from . import speech_realign
-from .files import checked_local_path
+from .files import checked_local_path, file_failure_reason
 from .gpu_idle import MIN_ALIGNMENT_DRIVER_MAJOR, GpuCapabilities, query_cuda_capabilities
 from .logs import redact
 from .media import Job, child_environment
@@ -45,6 +46,60 @@ class UnknownModelError(ValueError):
 
 class TransientDownloadError(RuntimeError):
     """ダウンロード中の一時的な通信・I/O失敗（ステージングをレジューム用に保持）。"""
+
+
+class _CommandFailed(RuntimeError):
+    """構築コマンドが失敗した。本文は uv などの出力の末尾で、画面へは出さない。"""
+
+
+_NETWORK_REASON = "配布元に接続できません。インターネット接続を確認して再試行してください"
+
+# 構築コマンドの出力に含まれる原因の目印（上から順に照合する）。
+_COMMAND_CAUSES = tuple(
+    (re.compile(pattern, re.IGNORECASE), reason)
+    for pattern, reason in (
+        (r"no space left|not enough space|os error (?:39|112)\b|空き領域", "保存先の空き容量が足りません"),
+        (r"hash mismatch|checksum", "取得ファイルのハッシュが一致しませんでした。もう一度取得してください"),
+        (
+            r"os error (?:5|32)\b|access is denied|permission denied|アクセスが拒否",
+            "ファイルを書き込めません。使用中のアプリを閉じるか、保存先の権限を確認してください",
+        ),
+        (
+            r"error sending request|failed to (?:fetch|download)|dns error|connection (?:refused|reset|closed)"
+            r"|timed out|os error (?:10051|10054|10060|10061|11001)\b",
+            _NETWORK_REASON,
+        ),
+    )
+)
+
+
+def _http_failure_reason(status: int) -> str:
+    if status in (401, 403):
+        return "配布元の認証に失敗しました。Hugging Face のアクセストークンと利用権限を確認してください"
+    if status == 404:
+        return "配布元に取得するファイルがありません。アプリの更新を確認してください"
+    if status == 429:
+        return "配布元の利用回数の上限に達しました。時間をおいて再試行してください"
+    if status >= 500:
+        return "配布元でエラーが起きています。時間をおいて再試行してください"
+    return f"配布元が取得を受け付けませんでした（HTTP {status}）。詳しくはログを確認してください"
+
+
+def _preparation_failure_reason(exc: BaseException, what: str) -> str:
+    """モデル取得・ランタイム構築の失敗を、画面に出す原因の分かる日本語にする。例外の詳細は呼び出し側がログに残す。"""
+    fallback = f"{what}に失敗しました。詳しくはログを確認してください"
+    if isinstance(exc, TransientDownloadError) and exc.__cause__ is not None:
+        exc = exc.__cause__
+    if isinstance(exc, _CommandFailed):
+        return next((reason for pattern, reason in _COMMAND_CAUSES if pattern.search(str(exc))), fallback)
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if isinstance(status, int) and status >= 400:
+        return _http_failure_reason(status)
+    if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+        return "配布元との通信が時間内に終わりませんでした。接続を確認して再試行してください"
+    if isinstance(exc, (httpx.TransportError, ConnectionError, socket.gaierror)):
+        return _NETWORK_REASON
+    return file_failure_reason(exc, fallback=fallback)
 
 
 ALLOWED_MODELS = {
@@ -462,7 +517,7 @@ def _run_cancellable_subprocess(
             job.close()
     if proc.returncode != 0:
         err_text = b"".join(err_chunks)[-400:].decode("utf-8", errors="replace").strip()
-        raise RuntimeError(err_text or f"終了コード {proc.returncode}")
+        raise _CommandFailed(err_text or f"終了コード {proc.returncode}")
     return b"".join(out_chunks).decode("utf-8", errors="replace")
 
 
@@ -512,7 +567,8 @@ class ModelManager:
         self.metered_fn = metered_fn or _is_metered_connection
         self.disk_free_fn = disk_free_fn or _disk_free_bytes
         self.uv_bin_fn = uv_bin_fn or _resolve_uv_executable
-        self.lock = threading.Lock()
+        # 取得の開始は、ロックを持ったまま準備状態（runtime_status もロックを取る）を確かめる。
+        self.lock = threading.RLock()
         self._jobs: dict[str, dict] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._cancel_events: dict[str, threading.Event] = {}
@@ -955,23 +1011,25 @@ class ModelManager:
             self._update_job(name, state="cancelled", step="中止しました", error=None)
         except TransientDownloadError as exc:
             # 取得中の一時的な通信エラー等では固定ステージングを保持し、次回再試行でレジューム可能にする。
+            logger.warning("model download failed model=%s", name, exc_info=True)
             self._update_job(
                 name,
                 state="failed",
                 progress=0,
                 step="失敗",
-                error=redact(str(exc))[:200],
+                error=_preparation_failure_reason(exc, "モデルの取得"),
             )
         except Exception as exc:
             # 整合検証失敗や公開時エラーはステージングを破棄し、次回クリーンに取り直す。
             if discard_on_failure is not None:
                 shutil.rmtree(discard_on_failure, ignore_errors=True)
+            logger.warning("model preparation failed model=%s", name, exc_info=True)
             self._update_job(
                 name,
                 state="failed",
                 progress=0,
                 step="失敗",
-                error=redact(str(exc))[:200],
+                error=_preparation_failure_reason(exc, "モデルの取得"),
             )
         finally:
             self.events.notify("settings", "speech", "system")
@@ -1020,27 +1078,35 @@ class ModelManager:
         except DownloadCancelled:
             self._update_job(name, state="cancelled", step="中止しました", error=None)
         except Exception as exc:
+            logger.warning("runtime build failed component=%s", name, exc_info=True)
             self._update_job(
                 name,
                 state="failed",
                 progress=0,
                 step="失敗",
-                error=redact(str(exc))[:200],
+                error=_preparation_failure_reason(exc, "時刻合わせ用ランタイムの構築"),
             )
         finally:
             self.events.notify("settings", "speech", "system")
+
+    def _ready_response(self, name: str) -> dict | None:
+        """準備済みなら `request_download` の応答を返す。準備が必要なら None。"""
+        if name == ALIGN_RUNTIME:
+            if self.runtime_status(name)["state"] != "ready":
+                return None
+            return {"model": name, "state": "ready", "message": "このランタイムは準備済みです"}
+        if not self.is_ready(name):
+            return None
+        return {"model": name, "state": "ready", "message": "このモデルは取得済みです"}
 
     def request_download(self, name: str) -> dict:
         """許可済みモデルまたは時刻合わせランタイムの取得・構築を受け付ける。"""
         is_runtime = name == ALIGN_RUNTIME
         if not is_runtime and name not in ALLOWED_MODELS:
             raise UnknownModelError("許可されていないモデル名です")
-        if is_runtime:
-            rt = self.runtime_status(name)
-            if rt["state"] == "ready":
-                return {"model": name, "state": "ready", "message": "このランタイムは準備済みです"}
-        elif self.is_ready(name):
-            return {"model": name, "state": "ready", "message": "このモデルは取得済みです"}
+        done = self._ready_response(name)
+        if done is not None:
+            return done
         if not self.allow_download:
             self._update_job(
                 name,
@@ -1062,6 +1128,10 @@ class ModelManager:
         with self.lock:
             if self._jobs.get(name, {}).get("state") == "downloading":
                 return {"model": name, "state": "downloading", "message": "取得を実行中です"}
+            # 上の完了確認の後（環境診断中など）に直前の取得が終わった場合は、取り直さない。
+            done = self._ready_response(name)
+            if done is not None:
+                return done
             if name in self._queue_set:
                 self._queue = deque(item for item in self._queue if item[0] != name)
                 self._queue_set.discard(name)

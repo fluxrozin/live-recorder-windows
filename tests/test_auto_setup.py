@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import errno
 import hashlib
 import json
 import threading
@@ -924,12 +925,12 @@ def test_download_setup_failure_can_retry_and_does_not_stop_queue(tmp_path, monk
 
     def fail_mkdir(path, *args, **kwargs):
         if path == staging:
-            raise PermissionError("staging denied")
+            raise PermissionError(errno.EACCES, "staging denied")
         return mkdir(path, *args, **kwargs)
 
     def fail_metadata(path, data):
         if path == staging / "staging-meta.json":
-            raise PermissionError("staging denied")
+            raise PermissionError(errno.EACCES, "staging denied")
         return write_json(path, data)
 
     try:
@@ -942,7 +943,7 @@ def test_download_setup_failure_can_retry_and_does_not_stop_queue(tmp_path, monk
             _wait_until(lambda: mgr.is_ready(second))
             job = next(model for model in mgr.list_models() if model["name"] == first)
             assert job["state"] == "failed"
-            assert "staging denied" in job["error"]
+            assert "ファイルを書き込めません" in job["error"] and "staging denied" not in job["error"]
         assert mgr.queue_prepare(components=[first])["queued"] == [first]
         _wait_until(lambda: mgr.is_ready(first))
     finally:

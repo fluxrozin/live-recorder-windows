@@ -22,6 +22,7 @@ from .capture import (
 )
 from .database import broadcasts, sessions, streamers
 from .logs import redact_diagnostic
+from .reasons import capture_failure_reason
 from .retry_budget import is_auto_recording_blocked, is_broadcast_auto_suppressed
 
 logger = logging.getLogger("live_recorder_windows")
@@ -351,7 +352,11 @@ class MonitorScheduler:
                 else:
                     self._status[platform].sent_count += 1
         except Exception as exc:
-            probe = ProbeResult("ERROR", reason=redact_diagnostic(str(exc))[:200])
+            logger.warning(
+                "probe failed platform=%s account=%s error=%s",
+                platform, streamer_row["normalized_id"], redact_diagnostic(f"{type(exc).__name__}: {exc}")[:200],
+            )
+            probe = ProbeResult("ERROR", reason=capture_failure_reason(exc))
 
         if probe.budget_wait:
             # 共有枠の一時待機中は配信者の状態・連続失敗・バックオフを汚さずに見送る

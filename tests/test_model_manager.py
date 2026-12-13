@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -87,14 +88,17 @@ def test_successful_download_publishes_a_manifest_and_marks_ready(tmp_path, sett
     ready = []
     secrets = _Secrets(token="hf_secret_value")
     seen = {}
+    release = threading.Event()
 
     def fetch(repo, staging, token):
         seen.update(repo=repo, token=token)
+        assert release.wait(10)
         return _whisper_payload(repo, staging, token)
 
     manager = _manager(tmp_path, settings, download_fn=fetch, on_ready=ready.append, secrets=secrets)
     assert manager.request_download("large-v3")["state"] == "downloading"
     assert manager.request_download("large-v3")["state"] == "downloading"  # 二重起動しない
+    release.set()
     _wait(manager, "large-v3")
     assert seen == {"repo": ALLOWED_MODELS["large-v3"]["repo_id"], "token": "hf_secret_value"}
     assert secrets.asked == [settings["credentials"]["hf_token_env"]]
@@ -106,6 +110,32 @@ def test_successful_download_publishes_a_manifest_and_marks_ready(tmp_path, sett
     assert row["state"] == "ready" and row["in_use"] == (settings["subtitles"]["speech"]["speech_model"] == "large-v3")
     assert row["progress"] == 100 and row["revision"] == "rev-123"
     assert not [p for p in (tmp_path / "models").iterdir() if p.name.startswith(".")]
+
+
+def test_a_download_finishing_during_a_second_request_is_not_started_again(tmp_path, settings, monkeypatch):
+    _patch_whisper_hashes(monkeypatch, "large-v3")
+    release = threading.Event()
+    fetched = []
+
+    def fetch(repo, staging, token):
+        fetched.append(repo)
+        assert release.wait(10)
+        return _whisper_payload(repo, staging, token)
+
+    manager = _manager(tmp_path, settings, download_fn=fetch)
+    manager.request_download("large-v3")
+    first = manager._threads["large-v3"]
+    diagnose = manager.environment_diagnosis
+
+    def diagnose_while_the_first_finishes():
+        release.set()
+        first.join(10)
+        return diagnose()
+
+    # 2回目の要求が完了確認を通ったあと、環境診断の間に1回目が終わる。
+    monkeypatch.setattr(manager, "environment_diagnosis", diagnose_while_the_first_finishes)
+    assert manager.request_download("large-v3")["state"] == "ready"
+    assert manager._threads["large-v3"] is first and len(fetched) == 1
 
 
 def test_incomplete_download_never_becomes_ready_and_leaves_no_staging(tmp_path, settings):

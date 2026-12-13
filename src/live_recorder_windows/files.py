@@ -1,6 +1,8 @@
 import ctypes
+import errno
 import msvcrt
 import os
+import re
 import stat
 import tempfile
 import threading
@@ -52,6 +54,43 @@ def volume_mounted(path: Path) -> bool:
     if not drive or drive.startswith("\\\\"):
         return False
     return Path(drive + "\\").exists()
+
+
+_FULL_PATH_TAIL = re.compile(r"""\s*[:：]?\s*['"（(\[]*(?:(?<![A-Za-z])[A-Za-z]:[\\/]|\\\\).*$""", re.DOTALL)
+_JAPANESE = re.compile(r"[ぁ-んァ-ヶ一-龠]")
+
+
+def file_failure_reason(
+    exc: BaseException, *, video: Path | None = None, action: str = "書き込め", fallback: str | None = None,
+) -> str:
+    """ファイル操作の失敗を利用者向けの文にする。OSのエラー文とフルパスは含めない（詳細は呼び出し側がログへ残す）。
+
+    `video` を渡すと、その録画の動画やドライブが無いことを先に原因とする。`action` は「書き込め」「削除でき」など。
+    原因を特定できないときは `fallback`（省略時はファイル操作の文）を返す。
+    """
+    if video is not None:
+        if not volume_mounted(video):
+            return "保存先ドライブが接続されていません。接続してから再試行してください"
+        if not os.path.isfile(video):
+            return "動画ファイルが見つかりません。移動や削除をしていないか確認してください"
+    unknown = fallback or f"ファイルを{action}ませんでした。詳しくはログを確認してください"
+    # errno も winerror も無い OSError は、自前の文を持って送出したもの。下の文の扱いに回す。
+    if isinstance(exc, OSError) and (exc.errno is not None or getattr(exc, "winerror", None) is not None):
+        if isinstance(exc, FileExistsError):
+            return "同じ名前のファイルがあるため上書きしませんでした"
+        if isinstance(exc, PermissionError):
+            return f"ファイルを{action}ません。使用中のアプリを閉じるか、保存先の権限を確認してください"
+        if isinstance(exc, FileNotFoundError):
+            return "ファイルかフォルダが見つかりません。保存先を確認してください"
+        if exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) in (39, 112):
+            return "保存先の空き容量が足りません"
+        return unknown
+    # 自前の日本語の理由は残し、末尾のフルパスだけ落とす。ライブラリの英語の例外文は出さない。
+    message = str(exc)
+    if "[WinError " in message or "[Errno " in message:  # OSの文は日本語環境では日本語になる
+        return unknown
+    message = _FULL_PATH_TAIL.sub("", message)
+    return message[:200] if _JAPANESE.search(message) else unknown
 
 
 _session_locks: dict[str, threading.RLock] = {}

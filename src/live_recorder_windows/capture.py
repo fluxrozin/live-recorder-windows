@@ -927,7 +927,7 @@ def run_capture(
             pool.shutdown(wait=wait_pool, cancel_futures=not wait_pool)
         if valid_segments == 0:
             if last_attempt_detail:
-                raise ValueError(f"書込済み映像データがありません（{last_attempt_detail}）")
+                logger.warning("no recorded media session_id=%s detail=%s", identifier, last_attempt_detail)
             raise ValueError("書込済み映像データがありません")
         return identifier, last_result
     finally:

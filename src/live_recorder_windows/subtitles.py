@@ -58,6 +58,7 @@ from .extended_ass_render import allocate_comment_lane as _allocate_comment_lane
 from .extended_ass_view import filter_events, parse_attribution, parse_extended_ass
 from .files import (
     checked_local_path,
+    file_failure_reason,
     file_identity,
     remove_owned,
     replace_owned,
@@ -86,6 +87,7 @@ from .media_ops import (
     subtitle_hold_message,
 )
 from .models import ALIGN_MODEL, ALLOWED_MODELS, EXTENDED_ASS_REQUIRED_MODELS
+from .reasons import media_tools_reason
 from .speech_quality import (
     abnormal_cue_summaries,
     asr_uncertain,
@@ -520,6 +522,76 @@ def _environment_block(reason: str | None) -> bool:
     if "未取得" in text or "準備中" in text or "音声推論環境" in text:
         return True
     return any(token in lowered for token in ("cuda", "cublas", "cudnn", "gpu"))
+
+
+def _processing_failure_reason(exc: BaseException, what: str, *, video: Path | None = None, action: str = "読み込め") -> str:
+    """字幕処理の例外を利用者向けの理由にする。詳細は呼び出し側がログへ残す。"""
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return f"{what}が時間内に終わりませんでした。詳しくはログを確認してください"
+    return file_failure_reason(
+        exc, video=video, action=action, fallback=f"{what}に失敗しました。詳しくはログを確認してください",
+    )
+
+
+def _engine_cause(detail: str) -> str | None:
+    """推論子の出力から、利用者が対処できる原因を拾う。分からなければ None。"""
+    lowered = detail.lower()
+    gpu = _environment_block(lowered)
+    if any(token in lowered for token in ("out of memory", "bad allocation", "bad_alloc", "memoryerror", "failed to allocate")):
+        return "GPU のメモリが不足しています" if gpu else "メモリが不足しています"
+    if any(token in lowered for token in ("cuda", "cublas", "cudnn", "gpu")):
+        return "GPU（CUDA）でエラーが発生しました"
+    return None
+
+
+def _worker_detail(stderr: str) -> str:
+    """推論子の標準エラーから、最後の失敗行以降を取り出す（前に出る警告を原因と取り違えない）。"""
+    start = max(stderr.rfind("BLOCKED:"), stderr.rfind("FAILED:"))
+    return stderr[start:] if start >= 0 else stderr
+
+
+def speech_worker_reason(stderr: str, returncode: int) -> str:
+    """音声認識の子プロセスの失敗理由。
+
+    blocked（終了コード3）の文は、環境復旧後の再開判定 `_environment_block` の結果が出力と同じになるようにする。
+    """
+    detail = _worker_detail(stderr.strip())
+    cause = _engine_cause(detail)
+    if returncode != 3:
+        return (
+            f"音声認識に失敗しました：{cause}。GPU を使うほかのアプリやドライバを確認してください" if cause and "GPU" in cause
+            else f"音声認識に失敗しました：{cause}" if cause
+            else f"音声認識が異常終了しました（終了コード {returncode}）。ログを確認してください"
+        )
+    if not detail:
+        return "音声推論環境が利用できません"
+    if _environment_block(detail):
+        if "未取得" in detail or "準備中" in detail:
+            return "音声認識のモデルが未取得か準備中です。設定＞モデルを確認してください"
+        return "GPU（CUDA）で音声認識を開始できません。GPU とドライバの状態を確認してください"
+    if "model load failed" in detail:
+        return "音声認識モデルを読み込めませんでした。設定＞モデルとログを確認してください"
+    if "faster-whisper unavailable" in detail:
+        return "音声認識に必要な部品を読み込めませんでした。ログを確認してください"
+    return "音声認識を開始できませんでした。ログを確認してください"
+
+
+def extended_ass_worker_reason(stderr: str, returncode: int) -> str:
+    """拡張ASSの子プロセスの失敗理由。"""
+    detail = _worker_detail(stderr.strip())
+    if returncode == 3:
+        if "model file missing" in detail:
+            return "拡張ASS用モデルのファイルが見つかりません。設定＞モデルから取得し直してください"
+        if "SHA-256 mismatch" in detail:
+            return "拡張ASS用モデルのファイルが壊れています。設定＞モデルから取得し直してください"
+        if "onnxruntime unavailable" in detail:
+            return "拡張ASSの推論に必要な部品を読み込めませんでした。ログを確認してください"
+        cause = _engine_cause(detail)
+        return f"拡張ASSを開始できません：{cause}" if cause else "拡張ASS推論環境またはモデルが利用できません"
+    cause = _engine_cause(detail)
+    if cause:
+        return f"拡張ASSの生成に失敗しました：{cause}"
+    return f"拡張ASSの推論が異常終了しました（終了コード {returncode}）。ログを確認してください"
 
 
 def _parse_tc(h: str, m: str, s: str, ms: str) -> int:
@@ -1272,10 +1344,11 @@ class SubtitlePipeline:
         if kind not in mapping:
             return
         state_col, error_col, updated_col = mapping[kind]
+        reason = _processing_failure_reason(exc, "字幕の処理", action="処理でき")  # 詳細は呼び出し側がログに残している
         now_iso = datetime.now(UTC).isoformat()
         with self.engine.begin() as connection:
             connection.execute(segments.update().where(segments.c.id == seg_id, state_col == "running").values(**{
-                state_col.key: "failed", error_col: str(exc)[:200], updated_col: now_iso,
+                state_col.key: "failed", error_col: reason, updated_col: now_iso,
             }))
 
     def release_environment_blocked(self) -> int:
@@ -1437,11 +1510,13 @@ class SubtitlePipeline:
                 try:
                     stored = self._commit_comment_srt(seg, target_cues, display_ms, sess.comment_state, now_iso)
                 except (OSError, ValueError) as exc:
+                    logger.warning("コメントSRTの出力に失敗 segment=%s", seg_id, exc_info=True)
+                    reason = file_failure_reason(exc, video=Path(seg.path))
                     with self.engine.begin() as connection:
                         connection.execute(segments.update().where(segments.c.id == seg_id).values(
-                            srt_state="failed", srt_error=str(exc)[:200], srt_updated_at=now_iso,
+                            srt_state="failed", srt_error=reason, srt_updated_at=now_iso,
                         ))
-                    stored = {"segment_id": seg_id, "srt_state": "failed", "error": str(exc)[:200]}
+                    stored = {"segment_id": seg_id, "srt_state": "failed", "error": reason}
             else:
                 if not _owned_subtitle(seg.path, seg.volume_id, seg.file_id):
                     raise RuntimeError("動画の所有を確認できません")
@@ -1562,8 +1637,9 @@ class SubtitlePipeline:
                         "speech_last_good_path": str(target),
                     }
                 except (OSError, ValueError) as exc:
+                    logger.warning("音声SRTの出力に失敗 segment=%s", seg_id, exc_info=True)
                     values = {"speech_export_state": "failed"}
-                    error = str(exc)[:200]
+                    error = file_failure_reason(exc, video=Path(seg.path))
             with self.engine.begin() as connection:
                 connection.execute(segments.update().where(segments.c.id == seg_id).values(**values))
             reconcile_subtitle_replacements(self.engine, seg.session_id)
@@ -1741,7 +1817,8 @@ class SubtitlePipeline:
                     tools, video_path, model_name, language, device, seg_id, cancel=cancel,
                 )
         except Exception as exc:
-            status, cues, reason = "failed", [], stored_reason(str(exc))
+            logger.warning("音声認識に失敗 segment=%s", seg_id, exc_info=True)
+            status, cues, reason = "failed", [], _processing_failure_reason(exc, "音声認識", video=video_path)
 
         with self._session_lock(seg.session_id):
             with self.engine.connect() as connection:
@@ -1762,7 +1839,8 @@ class SubtitlePipeline:
                 if file_identity(video_path) != (int(seg.volume_id), int(seg.file_id)):
                     raise ValueError("動画の所有を確認できません")
             except (OSError, TypeError, ValueError) as exc:
-                status, reason = "failed", str(exc)
+                logger.warning("音声認識の公開前確認に失敗 segment=%s", seg_id, exc_info=True)
+                status, reason = "failed", _processing_failure_reason(exc, "音声認識", video=video_path)
             if status == "no_audio":
                 return self._finish_speech_empty(
                     seg, reason, started_m, model_name=model_name, language=language, device=device,
@@ -1928,12 +2006,14 @@ class SubtitlePipeline:
             extract_ms = round((child_started - extract_started) * 1000)
             out = out_file.read_bytes() if out_file.is_file() else b""
             err = err_file.read_bytes() if err_file.is_file() else b""
-            if proc.returncode == 3:
-                return "blocked", [], stored_reason(err.decode("utf-8", errors="replace").strip() or "音声推論環境が利用できません")
             if proc.returncode != 0:
-                return "failed", [], stored_reason(
-                    err.decode("utf-8", errors="replace").strip() or f"音声認識エラー（終了コード {proc.returncode}）",
+                text = err.decode("utf-8", errors="replace").strip()
+                logger.warning(
+                    "音声認識の子プロセスが失敗 segment=%s code=%s stderr=%s",
+                    segment_id, proc.returncode, stored_reason(text, 2000),
                 )
+                status = "blocked" if proc.returncode == 3 else "failed"
+                return status, [], speech_worker_reason(text, proc.returncode)
             payload = json.loads(out.decode("utf-8"))
             if not isinstance(payload, dict) or not isinstance(payload.get("cues"), list):
                 return "failed", [], "音声認識の応答にcueがありません"
@@ -2219,10 +2299,12 @@ class SubtitlePipeline:
                             remove_owned(Path(seg.ass_path), existing_id)
                         except (OSError, ValueError) as exc:
                             # 要求§7.10・§17: 既存ASS削除不成功時はDB管理情報を消さず保全する
+                            logger.warning("既存ASSの削除に失敗 segment=%s", seg_id, exc_info=True)
+                            reason = file_failure_reason(exc, action="削除でき")
                             with self.engine.begin() as connection:
                                 connection.execute(segments.update().where(segments.c.id == seg_id).values(
                                     ass_state="failed",
-                                    ass_error=f"既存ASSの削除に失敗したため管理情報を保全しました: {exc}"[:200],
+                                    ass_error=f"既存ASSの削除に失敗したため管理情報を保全しました: {reason}"[:200],
                                     ass_updated_at=now_iso,
                                 ))
                             return {"segment_id": seg_id, "ass_state": "failed"}
@@ -2286,9 +2368,11 @@ class SubtitlePipeline:
                     operation=(self.engine, seg_id, "ass"),
                 )
             except (OSError, ValueError) as exc:
+                logger.warning("統合ASSの生成に失敗 segment=%s", seg_id, exc_info=True)
+                reason = file_failure_reason(exc, video=video_path)
                 with self.engine.begin() as connection:
                     connection.execute(segments.update().where(segments.c.id == seg_id).values(
-                        ass_state="failed", ass_attempt_kind="standard", ass_error=str(exc)[:200], ass_updated_at=now_iso, ass_needs_regen=True,
+                        ass_state="failed", ass_attempt_kind="standard", ass_error=reason, ass_updated_at=now_iso, ass_needs_regen=True,
                     ))
                 return {"segment_id": seg_id, "ass_state": "failed"}
 
@@ -2690,7 +2774,8 @@ class SubtitlePipeline:
                         raise ValueError("拡張ASSファイルの所有・世代を確認できないため削除しません")
                     remove_owned(checked, recorded)
             except (OSError, ValueError) as exc:
-                raise RuntimeError(str(exc)[:200]) from None
+                logger.warning("拡張ASSの削除に失敗 segment=%s", seg_id, exc_info=True)
+                raise RuntimeError(file_failure_reason(exc, action="削除でき")) from None
             now_iso = datetime.now(UTC).isoformat()
             with self.engine.begin() as connection:
                 connection.execute(segments.update().where(segments.c.id == seg_id).values(
@@ -2839,10 +2924,12 @@ class SubtitlePipeline:
                 if job.handle:
                     job.close()
             err_text = err_file.read_text(encoding="utf-8", errors="replace").strip() if err_file.is_file() else ""
-            if proc.returncode == 3:
-                return "blocked", None, stored_reason(err_text or "拡張ASS推論環境またはモデルが利用できません")
             if proc.returncode != 0:
-                return "failed", None, stored_reason(err_text or f"拡張ASS生成エラー（終了コード {proc.returncode}）")
+                logger.warning(
+                    "拡張ASSの子プロセスが失敗 code=%s stderr=%s", proc.returncode, stored_reason(err_text, 2000),
+                )
+                status = "blocked" if proc.returncode == 3 else "failed"
+                return status, None, extended_ass_worker_reason(err_text, proc.returncode)
             if not out_file.is_file():
                 return "failed", None, "拡張ASSワーカーの出力が見つかりません"
             payload = json.loads(out_file.read_text(encoding="utf-8"))
@@ -2979,7 +3066,8 @@ class SubtitlePipeline:
             if not standard_cues:
                 raise ValueError("音声字幕に有効な発話がありません")
         except (OSError, TypeError, ValueError) as exc:
-            reason = str(exc)[:200]
+            logger.warning("拡張ASSの開始前確認に失敗 segment=%s", seg_id, exc_info=True)
+            reason = _processing_failure_reason(exc, "拡張ASSの生成", video=video_path)
             self._mark_extended_ass(seg_id, expected_state="pending", new_state="failed", error=reason)
             return {"segment_id": seg_id, "ass_state": "failed", "error": reason}
         # 3b) 別区間のサンプル：同じ録画の元区間の動画が今も所有確認できること
@@ -3053,7 +3141,9 @@ class SubtitlePipeline:
                     tools, video_path, worker_request, timeout, cancel=cancel,
                 )
         except Exception as exc:
-            status, worker_out, worker_reason = "failed", None, str(exc)
+            logger.warning("拡張ASSの推論に失敗 segment=%s", seg_id, exc_info=True)
+            status, worker_out = "failed", None
+            worker_reason = _processing_failure_reason(exc, "拡張ASSの生成", video=video_path)
 
         elapsed_ms = round((time.monotonic() - started_m) * 1000)
         if cancel.is_set():
@@ -3120,7 +3210,8 @@ class SubtitlePipeline:
                         self.engine, fresh.session_id, "字幕の置換状態を照合できません",
                     ))
             except (OSError, TypeError, ValueError) as exc:
-                reason = str(exc)[:200]
+                logger.warning("拡張ASSの公開前確認に失敗 segment=%s", seg_id, exc_info=True)
+                reason = _processing_failure_reason(exc, "拡張ASSの生成", video=Path(fresh.path))
                 self._mark_extended_ass(seg_id, expected_state="running", new_state="failed", error=reason, duration_ms=elapsed_ms)
                 return {"segment_id": seg_id, "ass_state": "failed", "error": reason}
 
@@ -3244,7 +3335,9 @@ class SubtitlePipeline:
             if not include_comments:
                 partial_reasons.append(f"コメント未収録（収集状態={sess.comment_state or '未処理'}）")
             if worker_out.get("reasr_error"):
-                partial_reasons.append(f"局所再ASR補完エラー（{worker_out['reasr_error']}）")
+                logger.warning("局所再ASR補完に失敗 segment=%s: %s", seg_id, stored_reason(worker_out["reasr_error"]))
+                cause = _engine_cause(str(worker_out["reasr_error"])) or "詳しくはログを確認してください"
+                partial_reasons.append(f"局所再ASR補完エラー（{cause}）")
             result_kind = "partial" if partial_reasons else "completed"
 
             # 既存完全版保護（allow_partial_overwrite=False なら劣化上書きしない）
@@ -3323,7 +3416,8 @@ class SubtitlePipeline:
                     operation=(self.engine, seg_id, "ass"),
                 )
             except (OSError, ValueError) as exc:
-                reason = str(exc)[:200]
+                logger.warning("拡張ASSの公開に失敗 segment=%s", seg_id, exc_info=True)
+                reason = file_failure_reason(exc)
                 reconcile_subtitle_replacements(self.engine, fresh.session_id)
                 self._mark_extended_ass(seg_id, expected_state="running", new_state="failed", error=reason, duration_ms=elapsed_ms)
                 return {"segment_id": seg_id, "ass_state": "failed", "error": reason}
@@ -3959,7 +4053,8 @@ class SubtitlePipeline:
         try:
             tools = MediaTools.resolve(self.settings["paths"]["ffmpeg_bin"])
         except (OSError, ValueError) as exc:
-            raise RuntimeError(f"FFmpegを利用できません: {exc}") from None
+            logger.warning("ffmpeg unavailable", exc_info=True)
+            raise RuntimeError(f"FFmpegを利用できません: {media_tools_reason(exc)}") from None
         if check_only:
             return None
         with tempfile.TemporaryDirectory(dir=self.work_dir, prefix=".preview-", ignore_cleanup_errors=True) as tmpdir:

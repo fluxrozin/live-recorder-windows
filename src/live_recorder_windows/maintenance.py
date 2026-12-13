@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -39,6 +40,7 @@ from .database import (
 )
 from .files import (
     checked_local_path,
+    file_failure_reason,
     file_identity,
     open_owned_for_update,
     overlaps,
@@ -51,8 +53,11 @@ from .files import (
 )
 from .media import MediaTools
 from .media_ops import legacy_ass_files, reconcile_subtitle_replacements, subtitle_hold_message
+from .reasons import LOG_HINT, media_tools_reason
 from .retry_budget import budget_owner_key
 from .runtime import MAINT_REQUEST, RESTORE_MARKER, Target, exclusive, json_bytes, read_json, status
+
+logger = logging.getLogger("live_recorder_windows")
 
 PRESERVATION_DB = "preservation.sqlite3"
 
@@ -1742,7 +1747,14 @@ def _read_hkcu_run_entry() -> dict:
     except FileNotFoundError:
         return {"supported": True, "registered": False, "value": None}
     except OSError as exc:
-        return {"supported": True, "registered": None, "error": str(exc)}
+        logger.warning("autostart entry check failed", exc_info=True)
+        return {"supported": True, "registered": None, "error": file_failure_reason(exc)}
+
+
+def _diagnosis_reason(part: str, exc: Exception, fallback: str) -> str:
+    """診断に載せる理由。例外の詳細はログに残す。"""
+    logger.warning("diagnose %s failed", part, exc_info=True)
+    return file_failure_reason(exc, fallback=f"{fallback}。{LOG_HINT}")
 
 
 def diagnose(target: Target) -> tuple[dict, int]:
@@ -1760,7 +1772,7 @@ def diagnose(target: Target) -> tuple[dict, int]:
         if target.control.joinpath("owner.json").exists():
             target.check_owner(allow_pending_restore=True)
     except ValueError as exc:
-        errors.append({"code": "TARGET_MISMATCH", "message": str(exc)})
+        errors.append({"code": "TARGET_MISMATCH", "message": _diagnosis_reason("target", exc, "対象を確認できません")})
         return {
             "schema_version": 1, "instance_id": None, "code_revision": None, "started_at": None,
             "observed_at": observed, "status": "target_mismatch", "components": components,
@@ -1788,8 +1800,9 @@ def diagnose(target: Target) -> tuple[dict, int]:
             _, settings = target.load()
             components["config"] = {"state": "ok", "web_port": settings["server"]["web_port"], "observed_at": observed}
         except (OSError, ValueError) as exc:
-            errors.append({"code": "CONFIG_INVALID", "message": str(exc)})
-            components["config"] = {"state": "error", "reason": str(exc), "observed_at": observed}
+            reason = _diagnosis_reason("config", exc, "運用config.tomlを読み込めません")
+            errors.append({"code": "CONFIG_INVALID", "message": reason})
+            components["config"] = {"state": "error", "reason": reason, "observed_at": observed}
     else:
         warnings.append({"code": "CONFIG_UNINITIALIZED", "message": "運用config.tomlはまだ作成されていません"})
         components["config"] = {"state": "uninitialized", "observed_at": observed}
@@ -1799,8 +1812,9 @@ def diagnose(target: Target) -> tuple[dict, int]:
         try:
             data_dir, state_dir, rec_root = target.directories(settings)
         except (OSError, ValueError) as exc:
-            errors.append({"code": "DIRECTORY_INVALID", "message": str(exc)})
-            components["directories"] = {"state": "error", "reason": str(exc), "observed_at": observed}
+            reason = _diagnosis_reason("directories", exc, "保存先フォルダを確認できません")
+            errors.append({"code": "DIRECTORY_INVALID", "message": reason})
+            components["directories"] = {"state": "error", "reason": reason, "observed_at": observed}
             components["tray"] = {"state": "unknown", "autostart": _read_hkcu_run_entry(), "observed_at": observed}
             data_dir = state_dir = rec_root = None
         if data_dir is not None and state_dir is not None and rec_root is not None:
@@ -1817,8 +1831,9 @@ def diagnose(target: Target) -> tuple[dict, int]:
                         errors.append({"code": "DB_QUICK_CHECK", "message": f"SQLite quick_check が正常ではありません: {detail}"})
                         components["database"] = {"state": "error", "schema_revision": ver[0] if ver else None, "observed_at": observed}
                 except sqlite3.Error as exc:
-                    errors.append({"code": "DB_UNREADABLE", "message": str(exc)})
-                    components["database"] = {"state": "error", "reason": str(exc), "observed_at": observed}
+                    reason = _diagnosis_reason("database", exc, "データベースを読み取れません")
+                    errors.append({"code": "DB_UNREADABLE", "message": reason})
+                    components["database"] = {"state": "error", "reason": reason, "observed_at": observed}
             else:
                 components["database"] = {"state": "uninitialized", "observed_at": observed}
             media_ok = target.media_ready(settings, rec_root)
@@ -1850,8 +1865,10 @@ def diagnose(target: Target) -> tuple[dict, int]:
         tools = MediaTools.resolve(settings["paths"]["ffmpeg_bin"] if settings else "")
         components["media_tools"] = {"state": "ok", "release": tools.release, "https": tools.https, "observed_at": observed}
     except Exception as exc:
-        warnings.append({"code": "MEDIA_TOOLS_UNAVAILABLE", "message": str(exc)})
-        components["media_tools"] = {"state": "unavailable", "reason": str(exc), "observed_at": observed}
+        logger.warning("diagnose media tools unavailable", exc_info=True)
+        reason = media_tools_reason(exc)
+        warnings.append({"code": "MEDIA_TOOLS_UNAVAILABLE", "message": reason})
+        components["media_tools"] = {"state": "unavailable", "reason": reason, "observed_at": observed}
 
     # 5) 復旧・復元マーカー
     pending_restore = target.has_pending_restore()

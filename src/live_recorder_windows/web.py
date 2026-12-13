@@ -34,12 +34,13 @@ from . import streamers as streamer_svc
 from .configuration import CHOICES, configured_path, normalize_operating_config, read_toml, validate
 from .database import app_state, broadcasts, comments, segments, sessions, speaker_profiles, streamers
 from .extended_ass_view import EVENT_SPEAKERS, EVENT_TAGS, is_valid_speaker_filter
-from .files import checked_local_path
+from .files import checked_local_path, file_failure_reason
 from .folder_dialog import FolderDialogBusy, pick_folder
 from .host_resources import sample_resources
 from .logs import LEVELS as LOG_LEVELS
 from .logs import LOG_ORIGINS, read_logs
 from .monitor import max_patrol_interval_seconds
+from .reasons import LOG_HINT, stored_reason_label
 from .recorder import METRICS_INTERVAL_MS, MODE_LABEL, REQUEST_ID, SERVICE_LABEL, Rejected
 from .runtime import Busy
 from .secrets_env import ALL_LABELS, LABELS, SPEECH_LABELS, SecretEnvironmentLocked, SecretUnavailable
@@ -233,6 +234,14 @@ def segment_wall_timing(part: dict) -> dict | None:
         "notice": gap_ms is not None and gap_ms >= WALL_GAP_NOTICE_MS,
         "shifts": len(shifts) if isinstance(shifts, list) else 0,
     }
+
+
+def _user_message(exc: BaseException) -> str:
+    """サービス層の例外を画面に出す文にする。アプリが書いた日本語はそのまま、ほかは定型文にして詳細はログに残す。"""
+    message = file_failure_reason(exc, fallback=f"処理を完了できませんでした。{LOG_HINT}")
+    if message != str(exc):
+        logger.warning("request failed", exc_info=exc)
+    return message
 
 
 def monitor_badge(state: str, reason: str | None = None) -> tuple[str, str]:
@@ -486,7 +495,7 @@ class Web:
         self.pick_folder = pick_folder
         self.env = Environment(loader=FileSystemLoader(ROOT / "templates"), autoescape=select_autoescape(["html"]), trim_blocks=True, lstrip_blocks=True)
         self.env.filters.update(
-            dt=self.dt, dtms=self.dtms, ago=self.ago, probe_reason=self.probe_reason, size=self.size, hms=self.hms, cue=self.cue_clock,
+            dt=self.dt, dtms=self.dtms, ago=self.ago, probe_reason=self.probe_reason, reason_label=stored_reason_label, size=self.size, hms=self.hms, cue=self.cue_clock,
             svc=lambda v: SERVICE_LABEL.get(v, v), mode=lambda v: MODE_LABEL.get(v, v),
             rec=lambda v: REC_LABEL.get(v, v), srt=lambda v: SRT_LABEL.get(v, v),
             sp=lambda v: SPEECH_LABEL.get(v, v), ass=lambda v: ASS_LABEL.get(v, v),
@@ -650,21 +659,12 @@ class Web:
 
     @staticmethod
     def probe_reason(reason):
-        """配信確認の失敗理由（短い内部コードまたは秘匿済みの例外文）を利用者向けにする。"""
+        """配信確認の失敗理由（短い内部コードまたは文）を利用者向けにする。"""
         if not reason:
             return ""
-        labels = {
-            "rate_limited_429": "アクセスが制限されています（429）", "http_403_unconfirmed": "アクセスが拒否されました（403）",
-            "external_probe_not_enabled": "外部への確認が無効です", "identity_unconfirmed": "IDを確認できません",
-            USER_NOT_FOUND_REASON: "ユーザーが見つかりません",
-        }
-        if reason in labels:
-            return labels[reason]
-        if re.fullmatch(r"http_\d{3}", reason):
-            return f"HTTP {reason[5:]} エラー"
-        if re.fullmatch(r"[a-z0-9_:]+", reason):
-            return "応答を確認できませんでした"
-        return reason
+        if reason == USER_NOT_FOUND_REASON:
+            return "ユーザーが見つかりません"
+        return stored_reason_label(reason, "応答を確認できませんでした")
 
     def dtms(self, value, fmt="%H:%M:%S"):
         if not value:
@@ -999,7 +999,7 @@ class Web:
             if row["degraded"]:
                 items.append({
                     "level": "err", "title": f"{SERVICE_LABEL.get(row['platform'], row['platform'])}の{row['kind_label']}が {row['streak']} 回続けて失敗しています",
-                    "detail": (row["last_reason"] or "") + (f" · 最終 {self.dt(row['last_failure_at'], '%H:%M')}" if row["last_failure_at"] else ""),
+                    "detail": stored_reason_label(row["last_reason"]) + (f" · 最終 {self.dt(row['last_failure_at'], '%H:%M')}" if row["last_failure_at"] else ""),
                     "links": [("ログ", f"/system/logs?{urlencode({'level': 'WARNING'})}", "ghost"), ("システム", "/system#acq-health-title", "")],
                 })
         for failure in list(self.recorder.failures)[:3]:
@@ -2199,7 +2199,7 @@ class Web:
         try:
             result = await asyncio.to_thread(self.service.run_backup)
         except RuntimeError as exc:
-            raise Rejected(409, str(exc)) from None
+            raise Rejected(409, _user_message(exc)) from None
         return result
 
     async def api_backup_restore(self, request: Request):
@@ -2222,11 +2222,11 @@ class Web:
                 active_data_dir=self.service.data_dir, selection=selection,
             )
         except FileNotFoundError as exc:
-            raise Rejected(404, str(exc)) from None
+            raise Rejected(404, _user_message(exc)) from None
         except ValueError as exc:
-            raise Rejected(422, str(exc)) from None
+            raise Rejected(422, _user_message(exc)) from None
         except RuntimeError as exc:
-            raise Rejected(409, str(exc)) from None
+            raise Rejected(409, _user_message(exc)) from None
         except OSError as exc:
             raise Rejected(409, "復元候補または復元先の実体を確認できません。状態を確認して再試行してください") from exc
         logger.info("database restore staged backup=%s", name)
@@ -2457,7 +2457,11 @@ class Web:
                         else:
                             checked_local_path(configured_path(meta.lookup(after, path_key)))
                     except (ValueError, OSError) as exc:
-                        raise Rejected(422, "入力を確認してください", fields={path_key: str(exc)}) from exc
+                        logger.warning("settings path rejected key=%s", path_key, exc_info=True)
+                        reason = file_failure_reason(
+                            exc, action="確認でき", fallback="このフォルダは使えません。パスとアクセス権を確認してください",
+                        )
+                        raise Rejected(422, "入力を確認してください", fields={path_key: reason}) from exc
 
         try:
             merged = self._atomic_update_toml_locked(_apply, retention_changed=retention_changed)
@@ -2507,11 +2511,11 @@ class Web:
         try:
             await asyncio.to_thread(self.service.secrets.write, name, value)
         except SecretEnvironmentLocked as exc:
-            raise Rejected(409, str(exc)) from exc
+            raise Rejected(409, _user_message(exc)) from exc
         except Busy as exc:  # 別プロセスが .env を更新中
             raise Rejected(409, "認証情報を別の処理が更新中です。少し待ってから再度保存してください") from exc
         except ValueError as exc:
-            raise Rejected(422, str(exc)) from exc
+            raise Rejected(422, _user_message(exc)) from exc
         except (SecretUnavailable, OSError, subprocess.SubprocessError) as exc:
             logger.warning("secret write unavailable ref=%s error=%s", ref, type(exc).__name__)
             raise Rejected(503, "認証情報の保存先を利用できません。しばらくしてから再度お試しください") from None
@@ -2523,11 +2527,11 @@ class Web:
         try:
             await asyncio.to_thread(self.service.secrets.write, name, None)
         except SecretEnvironmentLocked as exc:
-            raise Rejected(409, str(exc)) from exc
+            raise Rejected(409, _user_message(exc)) from exc
         except Busy as exc:  # 別プロセスが .env を更新中
             raise Rejected(409, "認証情報を別の処理が更新中です。少し待ってから再度削除してください") from exc
         except ValueError as exc:
-            raise Rejected(422, str(exc)) from exc
+            raise Rejected(422, _user_message(exc)) from exc
         except (SecretUnavailable, OSError, subprocess.SubprocessError) as exc:
             logger.warning("secret write unavailable ref=%s error=%s", ref, type(exc).__name__)
             raise Rejected(503, "認証情報の保存先を利用できません。しばらくしてから再度お試しください") from None
@@ -2672,9 +2676,9 @@ class Web:
         try:
             return await asyncio.to_thread(self.service.subtitles.regenerate_comment_srt, segment_id)
         except ValueError as exc:
-            raise Rejected(404, str(exc)) from None
+            raise Rejected(404, _user_message(exc)) from None
         except RuntimeError as exc:
-            raise Rejected(409, str(exc)) from None
+            raise Rejected(409, _user_message(exc)) from None
 
     async def api_export_speech_srt(self, segment_id: str, request: Request):
         if not SEGMENT_ID.fullmatch(segment_id):
@@ -2682,9 +2686,9 @@ class Web:
         try:
             return await asyncio.to_thread(self.service.subtitles.export_speech_srt, segment_id)
         except ValueError as exc:
-            raise Rejected(404, str(exc)) from None
+            raise Rejected(404, _user_message(exc)) from None
         except RuntimeError as exc:
-            raise Rejected(409, str(exc)) from None
+            raise Rejected(409, _user_message(exc)) from None
 
     async def api_save_comment_sync(self, segment_id: str, request: Request):
         if not SEGMENT_ID.fullmatch(segment_id):
@@ -2706,9 +2710,9 @@ class Web:
                 use_timeline_shifts=use_shifts, expected_use_timeline_shifts=expected_use_shifts,
             )
         except ValueError as exc:
-            raise Rejected(404, str(exc)) from None
+            raise Rejected(404, _user_message(exc)) from None
         except RuntimeError as exc:
-            raise Rejected(409, str(exc)) from None
+            raise Rejected(409, _user_message(exc)) from None
 
     async def api_regen_speech(self, segment_id: str, request: Request):
         if not SEGMENT_ID.fullmatch(segment_id):
@@ -2716,9 +2720,9 @@ class Web:
         try:
             return await asyncio.to_thread(self.service.subtitles.request_speech_regen, segment_id)
         except ValueError as exc:
-            raise Rejected(404, str(exc)) from None
+            raise Rejected(404, _user_message(exc)) from None
         except RuntimeError as exc:
-            raise Rejected(409, str(exc)) from None
+            raise Rejected(409, _user_message(exc)) from None
 
     async def api_cancel_speech(self, segment_id: str):
         if not SEGMENT_ID.fullmatch(segment_id):
@@ -2726,9 +2730,9 @@ class Web:
         try:
             return await asyncio.to_thread(self.service.subtitles.cancel_speech, segment_id)
         except ValueError as exc:
-            raise Rejected(404, str(exc)) from None
+            raise Rejected(404, _user_message(exc)) from None
         except RuntimeError as exc:
-            raise Rejected(409, str(exc)) from None
+            raise Rejected(409, _user_message(exc)) from None
 
     async def api_cancel_ass(self, segment_id: str):
         if not SEGMENT_ID.fullmatch(segment_id):
@@ -2736,9 +2740,9 @@ class Web:
         try:
             return await asyncio.to_thread(self.service.subtitles.cancel_extended_ass, segment_id)
         except LookupError as exc:
-            raise Rejected(404, str(exc)) from None
+            raise Rejected(404, _user_message(exc)) from None
         except RuntimeError as exc:
-            raise Rejected(409, str(exc)) from None
+            raise Rejected(409, _user_message(exc)) from None
 
     async def api_ass(self, segment_id: str, request: Request):
         """単一ASS生成要求。空または mode=standard で標準ASS、speech_generation/cue_ids 指定で拡張ASSを生成する。"""
@@ -2757,9 +2761,9 @@ class Web:
             try:
                 return await asyncio.to_thread(self.service.subtitles.request_ass_regen, segment_id)
             except ValueError as exc:
-                raise Rejected(404, str(exc)) from None
+                raise Rejected(404, _user_message(exc)) from None
             except RuntimeError as exc:
-                raise Rejected(409, str(exc)) from None
+                raise Rejected(409, _user_message(exc)) from None
         allowed = {"mode", "speech_generation", "cue_ids", "allow_partial_overwrite", "all_segments"}
         if not set(body).issubset(allowed) or "speech_generation" not in body or "cue_ids" not in body:
             raise Rejected(422, "speech_generation と cue_ids を指定してください")
@@ -2790,11 +2794,11 @@ class Web:
                 all_segments=all_segments,
             )
         except LookupError as exc:
-            raise Rejected(404, str(exc)) from None
+            raise Rejected(404, _user_message(exc)) from None
         except ValueError as exc:
-            raise Rejected(422, str(exc)) from None
+            raise Rejected(422, _user_message(exc)) from None
         except RuntimeError as exc:
-            raise Rejected(409, str(exc)) from None
+            raise Rejected(409, _user_message(exc)) from None
 
     async def api_delete_ass(self, segment_id: str):
         """公開済み拡張ASSを削除し、標準ASS（フォールバック）を再生成して `.ass` へ戻す。"""
@@ -2803,9 +2807,9 @@ class Web:
         try:
             return await asyncio.to_thread(self.service.subtitles.delete_extended_ass, segment_id)
         except LookupError as exc:
-            raise Rejected(404, str(exc)) from None
+            raise Rejected(404, _user_message(exc)) from None
         except RuntimeError as exc:
-            raise Rejected(409, str(exc)) from None
+            raise Rejected(409, _user_message(exc)) from None
 
     async def api_speech_preview(self, segment_id: str, cue_id: str, request: Request):
         """発話試聴（拡張ASS設計のHTTP契約）。字幕世代を照合し、cueの前後を含む短いWAVだけを返す。"""
@@ -2840,11 +2844,11 @@ class Web:
         try:
             audio = await asyncio.to_thread(fn, *args, check_only=check_only)
         except LookupError as exc:
-            raise Rejected(404, str(exc)) from None
+            raise Rejected(404, _user_message(exc)) from None
         except ValueError as exc:
-            raise Rejected(422, str(exc)) from None
+            raise Rejected(422, _user_message(exc)) from None
         except RuntimeError as exc:
-            raise Rejected(409, str(exc)) from None
+            raise Rejected(409, _user_message(exc)) from None
         if check_only:
             return Response(status_code=204)
         return Response(audio, media_type="audio/wav", headers={"Accept-Ranges": "none"})
@@ -2990,9 +2994,9 @@ class Web:
                 "config_revision": self.service.config_generation,
             }
         except ValueError as exc:
-            raise Rejected(422, str(exc)) from None
+            raise Rejected(422, _user_message(exc)) from None
         except PermissionError as exc:
-            raise Rejected(409, str(exc)) from None
+            raise Rejected(409, _user_message(exc)) from None
 
     async def api_setup_cancel(self, request: Request):
         body = await self.read_json(request) if request.headers.get("content-length", "0") != "0" else {}
@@ -3009,11 +3013,11 @@ class Web:
         try:
             return await asyncio.to_thread(self.service.models.request_download, model_name)
         except UnknownModelError as exc:
-            raise Rejected(404, str(exc)) from None
+            raise Rejected(404, _user_message(exc)) from None
         except ValueError as exc:
-            raise Rejected(422, str(exc)) from None
+            raise Rejected(422, _user_message(exc)) from None
         except PermissionError as exc:
-            raise Rejected(409, str(exc)) from None
+            raise Rejected(409, _user_message(exc)) from None
 
     # ------------------------------------------------------------ 既存API
     async def read_json(self, request: Request) -> dict:
@@ -3077,10 +3081,12 @@ class Web:
                 session_id, active_session_ids=set(self.recorder.active),
             )
         except LookupError as exc:
-            raise Rejected(404, str(exc)) from None
+            raise Rejected(404, _user_message(exc)) from None
         except (RuntimeError, ValueError, OSError) as exc:
+            logger.warning("archive delete failed session_id=%s", session_id, exc_info=True)
             self.service.events.notify("history", "speech", "system")
-            raise Rejected(409, str(exc)) from None
+            reason = file_failure_reason(exc, action="削除でき")
+            raise Rejected(409, reason) from None
         logger.info(
             "archive deleted session_id=%s files=%s directories=%s",
             session_id, res["removed_files"], res.get("removed_directories", 0),
@@ -3109,9 +3115,12 @@ class Web:
         except retitle_svc.RetitleRefused as exc:
             if exc.code == "not_applicable":
                 return None
-            return {"allowed": False, "reason": str(exc)}
+            return {"allowed": False, "reason": _user_message(exc)}
         except (OSError, ValueError) as exc:
-            return {"allowed": False, "reason": str(exc)[:200]}
+            logger.warning("retitle check failed session_id=%s", session_id, exc_info=True)
+            return {"allowed": False, "reason": file_failure_reason(
+                exc, action="確認でき", fallback="付け直せるかを確認できません。ログを確認してください",
+            )}
         example = next((item for item in plan["files"] if item["column"] == "path"), plan["files"][0])
         return {"allowed": True, "reason": None, "files": len(plan["files"]),
                 "old_name": Path(example["src"]).name, "new_name": Path(example["dst"]).name}
@@ -3125,9 +3134,9 @@ class Web:
                 active_ids=set(self.recorder.active), busy=self._maintenance_busy(session_id),
             )
         except LookupError as exc:
-            raise Rejected(404, str(exc)) from None
+            raise Rejected(404, _user_message(exc)) from None
         except retitle_svc.RetitleRefused as exc:
-            raise Rejected(409, str(exc)) from None
+            raise Rejected(409, _user_message(exc)) from None
         except (RuntimeError, ValueError, OSError) as exc:
             logger.warning("session retitle failed session_id=%s: %s", session_id, exc)
             if getattr(exc, "retitle_rollback_incomplete", False):

@@ -12,6 +12,7 @@ import sqlalchemy as sa
 from .database import app_state, segments
 from .files import (
     checked_local_path,
+    file_failure_reason,
     file_identity,
     move_owned,
     publish_new,
@@ -236,7 +237,8 @@ def _hold_cause(error: Exception) -> str:
         return "ファイルを操作できません（使用中など）"
     if isinstance(error, json.JSONDecodeError) or not isinstance(error, ValueError):
         return "記録の状態を確認できません"
-    return str(error).split(": ")[0]  # 後ろに付くパスは画面に出さない
+    cause = str(error).split(": ")[0]  # 後ろに付くパスは画面に出さない
+    return file_failure_reason(ValueError(cause), fallback="記録の状態を確認できません")
 
 
 def subtitle_hold_message(engine, session_id: str, default: str) -> str:
