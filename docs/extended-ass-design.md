@@ -149,7 +149,7 @@
   - 新規録画のパス長予約（`media.py` の `media_filename`）は最長の `{stem}_extended.ass`（13文字）基準を維持し、既存ファイル衝突検査（`capture.py` の `_output_occupied`）は残存する `_normal.ass` と旧名 `_extended.ass` も含める。拡張ASSの生成前と公開前は `{stem}.ass` の長さで上限を判定し、超える既存録画は改名せず理由付き失敗（`failed`）として保全する。旧2ファイル構成から移行するDBでは、`0011` が旧標準ASSの所有情報（`app_state` の `ass_legacy:`）と入れ替え記録（`ass_layout:`）を残し、`media_ops.settle_legacy_ass` が字幕照合の中で片付ける（[保存仕様](storage-spec.md)）。
   - アーカイブ削除・容量集計・保存先の移行・読取専用ストレージ照合のすべてに管理済み拡張ASSを含める。 [既存の置換・削除契約](storage-spec.md#d-block-1683)
 - **5画面とログの表示責務**：
-  - `/recordings`・`/recordings/{session_id}`：録画一覧の3種字幕の列（コメ・音声・ASS）と「要対応／処理中」の切替（拡張ASSの `failed` / `blocked` / `partial` と再生成必要は要対応）、録画詳細のファイル表での最新試行・公開済み正常版・再生成必要の区別。
+  - `/recordings`・`/recordings/{session_id}`：録画一覧の3種字幕の列（コメ・音声・ASS。コメはコメントの処理状態）と「要対応／処理中」の切替（拡張ASSの `failed` / `blocked` / `partial` と再生成必要は要対応）、録画詳細のファイル表での最新試行・公開済み正常版・再生成必要の区別。
   - `/recordings/{session_id}/timeline?seg={segment_id}`：発話試聴、サンプル選択・軽量警告（サーバー算出の他cue重複警告を含む）・30秒超対象外表示、拡張ASS生成、複数区間の録画での「このサンプルで全N区間を作成」（`all_segments: true`）、公開済み成果物の鮮度（状態チップ）と作業パネルでの最新試行の状態・条件、拡張ASS表示での公開版の条件と生成結果（参照サンプル・除外サンプル・部分結果の理由・入力・補正・話者の内訳）、既存完全版保護による未公開時の明示上書き再生成（`allow_partial_overwrite: true`）、0cue時の再生成不可表示。
   - `/recordings/{session_id}`：3種字幕（コメントSRT・音声SRT・ASS〔標準／拡張〕）の実ファイル名、状態、失敗・保留・部分結果の理由文。
   - `/system`：拡張ASSを含む推論依存・モデル・キュー・障害要約。

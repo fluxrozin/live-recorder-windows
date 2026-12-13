@@ -30,7 +30,7 @@ from .capture import (
     same_tiktok_live,
     tiktok_identity,
 )
-from .comment_srt import SegmentClock, assign_comments, segment_clock_from_row
+from .comment_srt import SegmentClock, assign_comments, segment_clock_from_row, segments_with_comments
 from .database import broadcasts, collection_gaps, comments, segments, sessions, streamers
 from .logs import redact_diagnostic
 from .media_ops import legacy_ass_files
@@ -54,6 +54,10 @@ def _external_matches(platform: str, stored_external: str | None, stored_room: s
     if observed_stream and known_room == observed_stream and known_stream != observed_stream:
         return same_tiktok_live(known_stream, known_room, None, observed_stream)
     return same_tiktok_live(known_stream, known_room, observed_stream, observed_room)
+
+# 録画一覧の「コメ」の列：収集を終えてコメントが揃った状態と、揃わずに終わった状態（失敗 failed は別扱い）。
+COMMENT_DONE_STATES = ("complete", "empty")
+COMMENT_PARTIAL_STATES = ("partial", "restricted", "changed_broadcast")
 
 INSTANT_SECONDS = 24 * 3600
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{8,64}", re.ASCII)
@@ -894,12 +898,12 @@ class Recorder:
                 sa.func.group_concat(sa.distinct(segments.c.speech_state)).label("speech_states"),
                 sa.func.group_concat(sa.distinct(segments.c.ass_state)).label("ass_states"),
                 # 字幕3種のマトリクス用：有効な区間ごとの状態（重複を残す。最も悪い状態と完了数を出す）
-                # 未生成（NULL）は group_concat で落ちないよう "-" にし、web.subtitle_matrix が None に戻す
-                # （コメントSRTの "none" は「対象なし」で、未生成とは区別する）。
+                # 未生成（NULL）は group_concat で落ちないよう "-" にし、web.subtitle_matrix が None に戻す。
+                # 「コメ」の列（comment_list）は _attach_comment_lists がコメントの処理状態から作る。
                 *(
                     sa.func.group_concat(sa.case((segments.c.state == "valid", sa.func.coalesce(column, "-")))).label(label)
                     for column, label in (
-                        (segments.c.srt_state, "srt_list"), (segments.c.speech_state, "speech_list"),
+                        (segments.c.speech_state, "speech_list"),
                         (segments.c.ass_state, "ass_list"), (segments.c.ass_kind, "ass_kind_list"),
                     )
                 ),
@@ -923,7 +927,7 @@ class Recorder:
                 seg_agg.c.duration_ms, seg_agg.c.size_bytes,
                 seg_agg.c.srt_state, seg_agg.c.speech_state, seg_agg.c.ass_state, seg_agg.c.segment_state,
                 seg_agg.c.srt_states, seg_agg.c.speech_states, seg_agg.c.ass_states,
-                seg_agg.c.srt_list, seg_agg.c.speech_list, seg_agg.c.ass_list, seg_agg.c.ass_kind_list,
+                seg_agg.c.speech_list, seg_agg.c.ass_list, seg_agg.c.ass_kind_list,
                 cmt_count.label("comments"), gap_count.label("gap_count"), uncertain_gaps.label("uncertain_gap_count"),
             )
             .select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id).outerjoin(seg_agg, seg_agg.c.session_id == sessions.c.id))
@@ -940,7 +944,61 @@ class Recorder:
         with self.engine.connect() as connection:
             total = connection.scalar(count) or 0
             rows = connection.execute(query.order_by(sessions.c.started_at.desc(), sessions.c.id.desc()).limit(size).offset((page - 1) * size))
-            return [dict(row._mapping) for row in rows], total
+            items = [dict(row._mapping) for row in rows]
+            self._attach_comment_lists(connection, items)
+            return items, total
+
+    @staticmethod
+    def _attach_comment_lists(connection, items: list[dict]) -> None:
+        """字幕3種のマトリクスの「コメ」用に、有効な区間ごとのコメントの処理状態を comment_list へ入れる。
+
+        コメントSRTを出力したか（srt_state）ではなく、収集状態（sessions.comment_state）と、
+        その区間にコメントが入るか・同期基準があるかで決める（2026-12-13 利用者決定）。
+        """
+        targets = {item["id"]: item for item in items if item.get("file_count")}
+        for item in items:
+            item["comment_list"] = None
+        if not targets:
+            return
+        by_session: dict[str, list] = {session_id: [] for session_id in targets}
+        for seg in connection.execute(
+            sa.select(
+                segments.c.id, segments.c.session_id, segments.c.segment_no, segments.c.started_at,
+                segments.c.duration_ms, segments.c.sync_offset_ms, segments.c.timeline_shifts_json,
+                segments.c.timeline_shift_enabled,
+            ).where(segments.c.session_id.in_(tuple(targets)), segments.c.state == "valid")
+            .order_by(segments.c.segment_no.asc(), segments.c.id.asc())
+        ):
+            by_session[seg.session_id].append(seg)
+        for session_id, segs in by_session.items():
+            item = targets[session_id]
+            state = item.get("comment_state")
+            clocks = {seg.id: segment_clock_from_row(seg) for seg in segs}
+            found: set[str] = set()
+            if state in COMMENT_DONE_STATES and item.get("comments") and any(clocks.values()):
+                # 時刻順に近い id 順で読み、全区間が見つかれば打ち切る
+                found = segments_with_comments(
+                    connection.execute(
+                        sa.select(comments.c.posted_at, comments.c.received_at)
+                        .where(comments.c.session_id == session_id).order_by(comments.c.id.asc())
+                    ),
+                    [clock for clock in clocks.values() if clock is not None],
+                )
+            tokens = []
+            for seg in segs:
+                if state == "active":
+                    tokens.append("active")
+                elif state == "failed":
+                    tokens.append("failed")
+                elif clocks[seg.id] is None and item.get("comments"):
+                    tokens.append("unsynced")
+                elif state in COMMENT_DONE_STATES:
+                    tokens.append("assigned" if seg.id in found else "empty")
+                elif state in COMMENT_PARTIAL_STATES:
+                    tokens.append(state)
+                else:
+                    tokens.append("unknown")
+            item["comment_list"] = ",".join(tokens) if tokens else None
 
     @staticmethod
     def _history_count_query():
@@ -978,17 +1036,30 @@ class Recorder:
                 broadcasts.c.title.ilike(pattern, escape="\\"), broadcasts.c.account.ilike(pattern, escape="\\"),
             ))
         if need:
-            # 要対応：字幕の失敗・保留・部分結果・再生成待ちか、録画の保留。処理中：字幕の待機・処理中。
-            # 字幕一覧（`subtitles.list_segments` の need）と同じ条件を録画単位にまとめる。
-            state_cols = (segments.c.srt_state, segments.c.speech_state, segments.c.ass_state)
+            # 要対応：字幕3種のマトリクスの失敗・保留・部分（文字起こし・ASSの状態、再生成待ち、
+            # コメントの収集失敗・一部のみ・同期不能）か、録画の保留。処理中：文字起こし・ASSの待機・処理中か、コメント収集中。
+            # 「コメ」の列はコメントSRTの出力状態を見ない（手動出力。2026-12-13 利用者決定）。両SRTの出力の失敗・
+            # 保留（復元後の欠落など）は列に出ないが、従来どおり要対応に含める（理由は録画詳細・タイムライン）。
+            state_cols = (segments.c.speech_state, segments.c.ass_state)
             if need == "attention":
+                has_comment = sa.exists().where(comments.c.session_id == sessions.c.id)
+                unsynced = sa.or_(
+                    segments.c.started_at.is_(None), segments.c.started_at == "",
+                    segments.c.duration_ms.is_(None), segments.c.duration_ms <= 0,
+                )
                 hit = sa.or_(
                     *(col.in_(("failed", "blocked", "held", "partial", "needs_transcription")) for col in state_cols),
+                    segments.c.srt_state.in_(("failed", "held")),
                     segments.c.speech_export_state == "failed",
                     segments.c.ass_needs_regen.is_(True),
+                    sessions.c.comment_state.not_in(("active", *COMMENT_DONE_STATES)),
+                    sa.and_(sessions.c.comment_state.in_(COMMENT_DONE_STATES), unsynced, has_comment),
                 )
             else:
-                hit = sa.or_(*(col.in_(("pending", "running")) for col in state_cols))
+                hit = sa.or_(
+                    *(col.in_(("pending", "running")) for col in state_cols),
+                    sessions.c.comment_state == "active",
+                )
             segment_hit = sa.and_(segments.c.state == "valid", hit)
             if need == "attention":
                 segment_hit = sa.or_(segments.c.state == "held", segment_hit)

@@ -858,10 +858,10 @@ def test_history_badges_separate_saved_video_from_confirmed_gaps():
     from live_recorder_windows.web import subtitle_matrix
 
     def cells(**lists):
-        return {c["name"]: c for c in subtitle_matrix({"srt_list": "", "speech_list": "", "ass_list": "", **lists})}
+        return {c["name"]: c for c in subtitle_matrix({"comment_list": "", "speech_list": "", "ass_list": "", **lists})}
 
-    done = cells(srt_list="valid", speech_list="completed", ass_list="completed")
-    assert [done[k]["cls"] for k in ("コメントSRT", "文字起こし", "ASS")] == ["ok", "ok", "ok"]
+    done = cells(comment_list="assigned", speech_list="completed", ass_list="completed")
+    assert [done[k]["cls"] for k in ("コメント", "文字起こし", "ASS")] == ["ok", "ok", "ok"]
     mixed = cells(speech_list="completed,completed,failed", ass_list="completed,completed")
     assert mixed["文字起こし"]["cls"] == "fail" and mixed["文字起こし"]["text"].endswith("2/3")
     assert mixed["ASS"]["cls"] == "ok" and mixed["ASS"]["text"] == "完了 2/2"

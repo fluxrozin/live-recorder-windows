@@ -108,6 +108,12 @@ EXTENDED_ASS_LABEL = {
 }
 COMMENT_LABEL = {"complete": "収集完了", "partial": "一部のみ", "failed": "収集失敗", "active": "収集中", "restricted": "アクセス制限",
                  "changed_broadcast": "配信変更"}
+# 録画一覧の「コメ」の列（区間ごとのコメントの処理状態。recorder.history の comment_list）。
+COMMENT_SEGMENT_LABEL = {
+    "active": "収集中", "assigned": "完了", "empty": "対象なし", "failed": "収集失敗", "partial": "一部のみ",
+    "restricted": "アクセス制限", "changed_broadcast": "配信変更", "unsynced": "同期不能", "unknown": "状態不明",
+    None: "—",
+}
 MONITOR_LABEL = {"LIVE": "配信中", "OFFLINE": "オフライン", "UNKNOWN": "状態不明", "ERROR": "エラー", "DISABLED": "監視OFF"}
 MONITOR_KIND = {"LIVE": "live", "OFFLINE": "idle", "DISABLED": "idle", "ERROR": "error"}
 AUTO_HOLD_LABEL = {
@@ -317,12 +323,15 @@ def log_when_input(value: str, *, end: bool) -> str:
 
 
 # 字幕3種のマトリクス（UI再設計B＋ASS一本化）。区間が複数なら最も悪い状態（失敗＞保留・部分＞処理中）と「完了 n/m」にまとめる。
+# 「コメ」はコメントSRTを出力したかではなく、区間ごとのコメントの処理状態（2026-12-13 利用者決定）。
+# コメントSRTの状態は録画詳細のファイル表とタイムラインの状態チップに出す（subtitle_kind_cell の "srt_list"）。
 SUBTITLE_KINDS = (
-    ("srt_list", "コメントSRT", SRT_LABEL),
+    ("comment_list", "コメント", COMMENT_SEGMENT_LABEL),
     ("speech_list", "文字起こし", SPEECH_LABEL),
     ("ass_list", "ASS", ASS_LABEL),
 )
-_SUB_DONE = {"valid", "completed", "empty"}
+_KIND_LABELS = {"srt_list": SRT_LABEL, **{column: labels for column, _, labels in SUBTITLE_KINDS}}
+_SUB_DONE = {"valid", "completed", "empty", "assigned"}
 _SUB_NONE = {"none", None}
 
 
@@ -331,18 +340,21 @@ def subtitle_cell(states: list[str | None], labels: dict) -> dict:
     total = len(states)
     if not total:
         return {"cls": "none", "text": "対象の動画なし"}
-    if labels is SRT_LABEL and all(state == "none" for state in states):
-        return {"cls": "none", "text": labels["none"]}
+    # 「対象なし」（コメントSRTの none、コメントの empty）はコメントが無い区間で、生成待ちではない。
+    # 全区間がそれなら「対象なし」、完了と混ざれば完了と同じに数える。
+    nothing = "none" if labels is SRT_LABEL else "empty" if labels is COMMENT_SEGMENT_LABEL else None
+    if nothing and all(state == nothing for state in states):
+        return {"cls": "none", "text": labels[nothing]}
     # コメントSRTで「対象なし」と未生成（None）が混ざるときは、下の集計で「一部未生成」にする。
     if all(state in _SUB_NONE for state in states) and not (labels is SRT_LABEL and "none" in states):
         return {"cls": "none", "text": "未生成"}
-    # コメントSRTの none は「対象なし」（コメントが無い区間）で、生成待ちではないため完了と同じに数える。
     done_states = _SUB_DONE | {"none"} if labels is SRT_LABEL else _SUB_DONE
     done = sum(state in done_states for state in states)
     worst = None
     for cls, members in (
-        ("fail", {"failed"}), ("part", {"held", "blocked", "partial", "needs_transcription"}),
-        ("run", {"running", "pending"}), ("none", {"unexported"}),
+        ("fail", {"failed"}),
+        ("part", {"held", "blocked", "partial", "needs_transcription", "restricted", "changed_broadcast", "unsynced", "unknown"}),
+        ("run", {"running", "pending", "active"}), ("none", {"unexported"}),
     ):
         hit = next((state for state in states if state in members), None)
         if hit:
@@ -357,13 +369,12 @@ def subtitle_cell(states: list[str | None], labels: dict) -> dict:
 
 
 def subtitle_kind_cell(state: str | None, key: str) -> dict:
-    """区間1つ・字幕1種の状態（録画詳細の「ファイル」表）。key は SUBTITLE_KINDS の列名。"""
-    labels = next(labels for column, _, labels in SUBTITLE_KINDS if column == key)
-    return subtitle_cell([state], labels)
+    """区間1つ・字幕1種の状態（録画詳細の「ファイル」表）。key は "srt_list" か SUBTITLE_KINDS の列名。"""
+    return subtitle_cell([state], _KIND_LABELS[key])
 
 
 def subtitle_matrix(row) -> list[dict]:
-    """録画1件の字幕3種（コメントSRT・文字起こし・ASS）のセル。"""
+    """録画1件の字幕3種（コメント・文字起こし・ASS）のセル。"""
     cells = []
     raw_kinds = row.get("ass_kind_list") if isinstance(row, dict) else getattr(row, "ass_kind_list", None)
     ass_kinds = [None if part in {"", "-"} else part for part in raw_kinds.split(",")] if raw_kinds else []

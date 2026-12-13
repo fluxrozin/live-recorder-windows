@@ -316,6 +316,28 @@ def _matching_segment(instant: datetime, clocks: list[SegmentClock]) -> tuple[Se
     return clock, start
 
 
+def segments_with_comments(rows, clocks: list[SegmentClock]) -> set[str]:
+    """コメントが1件以上ファイル内に入る区間ID（区間の選び方は assign_comments と同じ）。
+
+    録画一覧の「コメ」の列用。全区間が見つかった時点で読むのをやめる。
+    """
+    usable = [clock for clock in clocks if clock.duration_ms > 0]
+    wanted = {clock.segment_id for clock in usable}
+    found: set[str] = set()
+    if not wanted:
+        return found
+    for row in rows:
+        parsed = _comment_instant(row)
+        if parsed is None:
+            continue
+        matched = _matching_segment(parsed[0], usable)
+        if matched is not None:
+            found.add(matched[0].segment_id)
+            if found == wanted:
+                break
+    return found
+
+
 def place_comments(rows, clocks: list[SegmentClock], display_ms: int) -> list[CommentPlacement]:
     """ビューワー用に、セッションの全コメントをどれか1区間へ置く。
 

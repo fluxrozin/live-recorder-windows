@@ -101,7 +101,13 @@ def test_recordings_list_matrix_need_views_and_search(tmp_path):
         attention = client.get("/recordings?need=attention").text
         active = client.get("/recordings?need=active").text
         assert f'data-session="{multi}"' in attention and f'data-session="{multi}"' in active
-        assert f'data-session="{ui_fixture.STRESS_SESSION}"' not in attention
+        # 「コメ」はコメントの処理状態：収集が一部のみの録画は「部分」で要対応、処理中には入らない。
+        assert f'data-session="{ui_fixture.STRESS_SESSION}"' in attention
+        assert f'data-session="{ui_fixture.STRESS_SESSION}"' not in active
+        assert "コメント：一部のみ" in page
+        # 3区間の録画は収集完了・コメント0件：全区間「対象なし」で、コメントSRT（valid）の出力状態は見ない。
+        multi_row = page[page.index(f'data-session="{multi}"'):]
+        assert "コメント：対象なし" in multi_row[:multi_row.index("</tr>")]
         assert 'aria-current="page">要対応' in attention
         searched = client.get("/recordings?q=mizuki").text
         assert f'data-session="{multi}"' in searched and f'data-session="{ui_fixture.STRESS_SESSION}"' not in searched

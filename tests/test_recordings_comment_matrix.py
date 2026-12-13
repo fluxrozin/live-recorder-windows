@@ -1,0 +1,123 @@
+"""録画一覧の字幕3種のマトリクス：「コメ」は区間ごとのコメントの処理状態（2026-12-13 利用者決定）。
+
+コメントSRTを出力したか（srt_state）は見ない。収集状態（sessions.comment_state）、その区間にコメントが
+入るか、同期基準があるかで決め、「すべて／要対応／処理中」の切替も同じ意味にそろえる。
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from live_recorder_windows.database import broadcasts, comments, open_database, segments, sessions
+from live_recorder_windows.recorder import Recorder
+from live_recorder_windows.web import COMMENT_SEGMENT_LABEL, subtitle_cell, subtitle_matrix
+
+BASE = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+
+
+def _iso(moment: datetime) -> str:
+    return moment.isoformat()
+
+
+def test_comment_cell_states_follow_matrix_rules():
+    cell = lambda *states: subtitle_cell(list(states), COMMENT_SEGMENT_LABEL)  # noqa: E731
+    assert cell("active") == {"cls": "run", "text": "収集中"}
+    assert cell("assigned") == {"cls": "ok", "text": "完了"}
+    # コメント0件の区間は「対象なし」。完了と混ざれば完了に数える。
+    assert cell("empty") == {"cls": "none", "text": "対象なし"}
+    assert cell("empty", "empty") == {"cls": "none", "text": "対象なし"}
+    assert cell("assigned", "empty") == {"cls": "ok", "text": "完了 2/2"}
+    assert cell("failed") == {"cls": "fail", "text": "収集失敗"}
+    assert cell("failed", "failed") == {"cls": "fail", "text": "収集失敗 0/2"}
+    assert cell("partial") == {"cls": "part", "text": "一部のみ"}
+    assert cell("restricted")["cls"] == "part"
+    assert cell("assigned", "unsynced") == {"cls": "part", "text": "同期不能 1/2"}
+    # 区間が複数なら最も悪い状態：失敗＞保留・部分＞処理中
+    assert cell("active", "unsynced")["cls"] == "part"
+    matrix = subtitle_matrix({"comment_list": "assigned,empty", "speech_list": "completed,completed", "ass_list": "-,-"})
+    assert [(item["name"], item["cls"]) for item in matrix] == [("コメント", "ok"), ("文字起こし", "ok"), ("ASS", "none")]
+
+
+@pytest.fixture
+def recorder(tmp_path):
+    engine = open_database(tmp_path / "matrix.sqlite3", 5000)
+    item = Recorder.__new__(Recorder)
+    item.engine = engine  # history・history_need_counts はDBだけを使う
+    yield item
+    engine.dispose()
+
+
+def _session(conn, sid: str, *, comment_state: str, parts: list[dict], posted: list[datetime] = (), ended: bool = True):
+    bid = conn.execute(broadcasts.insert().values(
+        platform="fixture", external_id=f"x-{sid}", account=f"acct_{sid[:4]}", title=sid,
+    )).inserted_primary_key[0]
+    conn.execute(sessions.insert().values(
+        id=sid, broadcast_id=bid, started_at=_iso(BASE), ended_at=_iso(BASE + timedelta(hours=2)) if ended else None,
+        recording_state="valid", comment_state=comment_state, mode="instant",
+    ))
+    for no, part in enumerate(parts, start=1):
+        conn.execute(segments.insert().values(
+            id=f"{sid}_{no}", session_id=sid, segment_no=no, state="valid", temporary_path=f"{sid}_{no}.part",
+            srt_state="unexported", speech_state="completed", ass_state="completed", **part,
+        ))
+    for index, moment in enumerate(posted):
+        conn.execute(comments.insert().values(
+            session_id=sid, event_id=f"e{index}", posted_at=_iso(moment), received_at=_iso(moment),
+            author="viewer", body="hello",
+        ))
+
+
+def _part(start_minutes: int, minutes: int = 30) -> dict:
+    return {"started_at": _iso(BASE + timedelta(minutes=start_minutes)), "duration_ms": minutes * 60_000}
+
+
+def test_history_comment_list_and_need_views(recorder):
+    sids = {name: (name * 32)[:32] for name in ("a", "b", "c", "d", "e", "f")}
+    with recorder.engine.begin() as conn:
+        # 完了・2区間：1区間目だけにコメント（2区間目は対象なし）。録画前のコメントはどの区間にも入らない。
+        _session(conn, sids["a"], comment_state="complete", parts=[_part(0), _part(40)],
+                 posted=[BASE - timedelta(minutes=5), BASE + timedelta(minutes=3), BASE + timedelta(minutes=10)])
+        # 収集中（録画は確定済み）
+        _session(conn, sids["b"], comment_state="active", parts=[_part(0)], posted=[BASE + timedelta(minutes=1)])
+        # 収集失敗
+        _session(conn, sids["c"], comment_state="failed", parts=[_part(0)])
+        # 収集完了・0件
+        _session(conn, sids["d"], comment_state="complete", parts=[_part(0)])
+        # 同期基準なし（長さ不明）でコメントあり
+        _session(conn, sids["e"], comment_state="complete", parts=[_part(0), {"started_at": None, "duration_ms": None}],
+                 posted=[BASE + timedelta(minutes=2)])
+        # 一部のみ（収集の欠損あり）でコメントあり
+        _session(conn, sids["f"], comment_state="partial", parts=[_part(0)], posted=[BASE + timedelta(minutes=2)])
+
+    rows, total = recorder.history(1, 50, None, None)
+    assert total == 6
+    lists = {row["id"]: row["comment_list"] for row in rows}
+    assert lists[sids["a"]] == "assigned,empty"
+    assert lists[sids["b"]] == "active"
+    assert lists[sids["c"]] == "failed"
+    assert lists[sids["d"]] == "empty"
+    assert lists[sids["e"]] == "assigned,unsynced"
+    assert lists[sids["f"]] == "partial"
+    assert all("srt_list" not in row for row in rows)  # コメントSRTの出力状態は一覧に出さない
+    cells = {row["id"]: subtitle_matrix(row)[0] for row in rows}
+    assert cells[sids["a"]] == {"cls": "ok", "text": "完了 2/2", "name": "コメント"}
+    assert cells[sids["b"]]["cls"] == "run"
+    assert cells[sids["c"]]["cls"] == "fail"
+    assert cells[sids["d"]]["text"] == "対象なし"
+    assert cells[sids["e"]]["text"] == "同期不能 1/2"
+
+    attention = {row["id"] for row in recorder.history(1, 50, None, None, need="attention")[0]}
+    active = {row["id"] for row in recorder.history(1, 50, None, None, need="active")[0]}
+    assert attention == {sids["c"], sids["e"], sids["f"]}
+    assert active == {sids["b"]}
+    counts = recorder.history_need_counts(None, None)
+    assert counts == {"": 6, "attention": 3, "active": 1}
+
+    # コメントSRTの未出力は要対応・処理中にしない。出力の失敗・保留は従来どおり要対応（列には出ない）。
+    with recorder.engine.begin() as conn:
+        conn.execute(segments.update().where(segments.c.session_id == sids["d"]).values(srt_state="held"))
+    attention = {row["id"] for row in recorder.history(1, 50, None, None, need="attention")[0]}
+    assert sids["d"] in attention
+    assert subtitle_matrix(next(row for row in recorder.history(1, 50, None, None)[0] if row["id"] == sids["d"]))[0]["text"] == "対象なし"
