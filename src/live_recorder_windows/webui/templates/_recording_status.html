@@ -9,6 +9,8 @@
   {% elif s.segments|selectattr("state", "equalto", "held")|list %}{% if valid_parts %}<span class="st ok">保存済み</span><span class="pill warn">一部のみ</span>{% else %}<span class="st warn">保留</span>{% endif %}
   {% else %}<span class="st {{ 'ok' if s.recording_state == 'valid' else 'warn' }}">{{ s.recording_state|rec }}</span>{% endif %}
   {% if s.active and not s.stopping %}<button type="button" class="btn btn-sm btn-danger" data-stop="{{ s.id }}" data-name="{{ s|who(true) }}">停止</button>{% endif %}
+  {% set watch = s.platform|watch_url(s.account) if (s.active or s.live_activity) else "" %}
+  {% if watch %}<a class="btn btn-sm" href="{{ watch }}" target="_blank" rel="noopener noreferrer" aria-label="{{ s|who(true) }}の配信を{{ s.platform|svc }}で開く（新しいタブ）">配信を開く</a>{% endif %}
   <span class="spacer"></span>
   {% if s.retitle and s.retitle.allowed %}<button type="button" class="btn btn-sm" data-retitle="{{ s.id }}" data-files="{{ s.retitle.files }}" data-old="{{ s.retitle.old_name }}" data-new="{{ s.retitle.new_name }}">ファイル名をタイトルに合わせる</button>{% endif %}
   {# アーカイブ削除はメニューに隠さず状態の行に直接置く（2026-12-06 利用者判断）。押せない理由はボタンの横に出す。

@@ -1,5 +1,6 @@
 {% import "_ui.html" as ui %}
 {# 配信者の詳細パネル。切替・確認・編集・削除は一覧の行と同じ data 属性で同じ処理につなぐ。 #}
+{% macro watch_link(r) %}{% set watch = r.platform|watch_url(r.normalized_id) %}{% if watch %} <a href="{{ watch }}" target="_blank" rel="noopener noreferrer" aria-label="{{ r.display_name }}の配信を{{ r.platform|svc }}で開く（新しいタブ）">配信を開く</a>{% endif %}{% endmacro %}
 {% set history_url = "/recordings?platform=" ~ r.platform ~ "&account=" ~ ((r.platform ~ "/" ~ r.normalized_id)|urlencode) %}
 <div class="streamer-detail" data-streamer-id="{{ r.id }}" data-name="{{ r.display_name }}" data-platform="{{ r.platform }}" data-nid="{{ r.normalized_id }}" data-mon="{{ 'true' if r.monitoring_enabled else 'false' }}" data-rec="{{ 'true' if r.recording_enabled else 'false' }}" data-auto-live="{{ 'true' if r.auto_open else 'false' }}">
   <div class="sidepanel-head">
@@ -24,8 +25,8 @@
   <div class="panel-state">
     {% set act = r.active_session %}
     {% if act and act.stopping %}<span class="st warn">停止を受付中</span>
-    {% elif act and act.recording %}<span class="st rec pulse">録画中</span>{% if act.registered %} <a href="/recordings/{{ act.id }}">録画を開く</a>{% endif %}
-    {% elif act %}<span class="st cmt pulse">コメント収集中</span>
+    {% elif act and act.recording %}<span class="st rec pulse">録画中</span>{% if act.registered %} <a href="/recordings/{{ act.id }}">録画を開く</a>{% endif %}{{ watch_link(r) }}
+    {% elif act %}<span class="st cmt pulse">コメント収集中</span>{{ watch_link(r) }}
     {% elif r.auto_hold %}<span class="st warn">{{ r.auto_hold }}</span>
     {% else %}{% set kind, label = monitor_badge(r.monitor_state, r.last_error) %}<span class="st {{ {'live': 'live', 'error': 'err', 'warn': 'warn'}.get(kind, 'off') }}">{{ label }}</span>{% endif %}
     {{ ui.row_toggle("data-toggle-mon", r.id, r.monitoring_enabled, "監視", r.display_name ~ " の監視") }}

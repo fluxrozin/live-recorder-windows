@@ -448,6 +448,14 @@ def monitor_resolved(state: str, reason: str | None = None) -> bool:
     return state in {"LIVE", "OFFLINE"} or (state == "UNKNOWN" and reason == USER_NOT_FOUND_REASON)
 
 
+def watch_url(platform: str, normalized_id: str) -> str:
+    """配信サービスの視聴ページ。未対応のサービスでは空文字（リンクを出さない）。"""
+    try:
+        return streamer_svc.canonical_watch_url(platform, normalized_id)
+    except ValueError:
+        return ""
+
+
 def asset_version() -> str:
     digest = hashlib.sha256()
     for path in sorted((ROOT / "static").rglob("*")):
@@ -484,6 +492,7 @@ class Web:
         )
         self.env.filters["who"] = self.who
         self.env.filters["elapsed"] = elapsed_label
+        self.env.filters["watch_url"] = watch_url
         self.env.globals["author_modes"] = AUTHOR_MODES
         self.env.globals["wall_timing"] = segment_wall_timing
         self.env.globals["qs"] = lambda params, **extra: urlencode({k: v for k, v in {**params, **extra}.items() if v is not None and v != ""})

@@ -56,6 +56,66 @@ def test_system_diagnosis_runs_off_event_loop_and_reuses_snapshot(monkeypatch):
     asyncio.run(check())
 
 
+def test_live_rows_link_to_service_watch_page_only_for_supported_platforms():
+    """録画中の行・録画詳細の状態行・配信者パネルから視聴ページを新しいタブで開ける（未対応サービスでは出さない）。"""
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+
+    from live_recorder_windows import web
+
+    env = web.Web(SimpleNamespace(app=FastAPI(), settings={"web": {"display_timezone": "Asia/Tokyo"}})).env
+    assert web.watch_url("tiktok", "user_a") == "https://www.tiktok.com/@user_a/live"
+    assert web.watch_url("twitcasting", "user_b") == "https://twitcasting.tv/user_b"
+    assert web.watch_url("fixture", "user_c") == ""
+    now = datetime.now(UTC)
+
+    def live_row(platform, account):
+        return SimpleNamespace(
+            id="a" * 32, registered=True, platform=platform, account=account, mode="auto", title="", broadcast_ended=False,
+            stopping=False, recording=True, comment_state="active", started=now, elapsed=65, size_bytes=0, comments=0,
+        )
+
+    rows = [live_row("tiktok", "user_a"), live_row("twitcasting", "user_b"), live_row("fixture", "user_c")]
+    home = env.get_template("_dash_sessions.html").render(rows=rows, kpi={"recording": 3})
+    assert 'href="https://www.tiktok.com/@user_a/live" target="_blank" rel="noopener noreferrer"' in home
+    assert 'href="https://twitcasting.tv/user_b" target="_blank" rel="noopener noreferrer"' in home
+    assert home.count(">配信を開く</a>") == 2 and "user_c/live" not in home
+    assert 'aria-label="user_aの配信をTikTokで開く（新しいタブ）"' in home
+
+    def detail(platform, account, active):
+        return {
+            "id": "a" * 32, "platform": platform, "account": account, "mode": "auto", "active": active, "stopping": False,
+            "live_activity": None, "segments": [], "archive": {"state": "present", "allowed": False, "reason": None},
+            "recording_state": "valid", "started_at": now, "ended_at": None if active else now, "comments": 0,
+            "recording_reconnects": 0, "comment_reconnects": 0,
+        }
+
+    status = env.get_template("_recording_status.html")
+    assert 'href="https://twitcasting.tv/user_b"' in status.render(s=detail("twitcasting", "user_b", True))
+    assert "配信を開く" not in status.render(s=detail("twitcasting", "user_b", False))
+    assert "配信を開く" not in status.render(s=detail("fixture", "user_c", True))
+
+    def panel(platform, nid, active):
+        streamer = SimpleNamespace(
+            id=1, display_name="配信者A", platform=platform, normalized_id=nid, monitoring_enabled=True, recording_enabled=True,
+            auto_open=False, auto_hold=None, monitor_state="LIVE", last_error=None, consecutive_failures=0,
+            active_session=SimpleNamespace(id="a" * 32, stopping=False, recording=True, registered=True) if active else None,
+            last_checked_at=None, last_live_at=None, last_recorded_at=None, created_at=now,
+        )
+        return env.get_template("_streamer_panel.html").render(
+            r=streamer, profile=None, profiles=[], profile_hints=[], history=[], regulars=[],
+            stats={"sessions": 0, "duration_ms": 0, "size_bytes": 0, "comments": 0},
+        )
+
+    recording_panel = panel("tiktok", "user_a", True)
+    assert 'href="https://www.tiktok.com/@user_a/live" target="_blank" rel="noopener noreferrer"' in recording_panel
+    assert "録画を開く" in recording_panel
+    assert "配信を開く" not in panel("tiktok", "user_a", False)
+    assert "配信を開く" not in panel("fixture", "user_c", True)
+
+
 def test_existing_revision_0001_database_is_upgraded_once(tmp_path):
     import sqlalchemy as sa
 
@@ -218,6 +278,7 @@ def test_instant_recording_vertical_path_through_http(tmp_path, local_file_serve
             sessions_html = client.get("/partials/dashboard/sessions").text
             assert '<h2 id="sessions-title">録画中</h2><span class="count">1</span>' in sessions_html
             assert " · 手動" in sessions_html and "インスタント" not in sessions_html
+            assert "配信を開く" not in sessions_html  # 視聴ページの無い取得元にはリンクを出さない
             assert client.get("/api/v1/health").json()["recording_count"] == 1
 
             # 共通手動停止 → 確定 → 必要な区間のSRTを手動出力 → 履歴

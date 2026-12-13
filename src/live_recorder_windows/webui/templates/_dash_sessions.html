@@ -19,7 +19,8 @@
           <td class="r">{% if r.recording %}<span data-elapsed-from="{{ r.started|iso }}">{{ r.elapsed|hms }}</span>{% else %}<span class="faint">—</span>{% endif %}</td>
           <td class="r"><span data-live-size="{{ r.id }}">{{ r.size_bytes|size }}</span></td>
           <td class="r"><span data-live-comments="{{ r.id }}">{{ r.comments|num }}</span></td>
-          <td class="w-act">{% if r.stopping %}<span class="muted">停止処理中</span>{% else %}<button type="button" class="btn btn-sm" data-stop="{{ r.id }}" data-name="{{ name }}" aria-label="{{ name }}の録画を停止">停止…</button>{% endif %}<span class="field-error" data-action-notice="stop:{{ r.id }}" role="status" hidden></span></td>
+          {% set watch = r.platform|watch_url(r.account) %}
+          <td class="w-act">{% if watch %}<a class="btn btn-sm" href="{{ watch }}" target="_blank" rel="noopener noreferrer" aria-label="{{ name }}の配信を{{ r.platform|svc }}で開く（新しいタブ）">配信を開く</a>{% endif %}{% if r.stopping %}<span class="muted">停止処理中</span>{% else %}<button type="button" class="btn btn-sm" data-stop="{{ r.id }}" data-name="{{ name }}" aria-label="{{ name }}の録画を停止">停止…</button>{% endif %}<span class="field-error" data-action-notice="stop:{{ r.id }}" role="status" hidden></span></td>
         </tr>
         {% endfor %}
       </tbody>
