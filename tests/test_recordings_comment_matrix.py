@@ -9,9 +9,11 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 
+from live_recorder_windows import recorder as recorder_module
 from live_recorder_windows.database import broadcasts, comments, open_database, segments, sessions
-from live_recorder_windows.recorder import Recorder
+from live_recorder_windows.recorder import CommentSegmentCache, Recorder
 from live_recorder_windows.web import COMMENT_SEGMENT_LABEL, subtitle_cell, subtitle_matrix
 
 BASE = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
@@ -44,7 +46,8 @@ def test_comment_cell_states_follow_matrix_rules():
 def recorder(tmp_path):
     engine = open_database(tmp_path / "matrix.sqlite3", 5000)
     item = Recorder.__new__(Recorder)
-    item.engine = engine  # history・history_need_counts はDBだけを使う
+    item.engine = engine  # history・history_need_counts はDBと区間判定のキャッシュだけを使う
+    item._comment_segments = CommentSegmentCache()
     yield item
     engine.dispose()
 
@@ -121,3 +124,85 @@ def test_history_comment_list_and_need_views(recorder):
     attention = {row["id"] for row in recorder.history(1, 50, None, None, need="attention")[0]}
     assert sids["d"] in attention
     assert subtitle_matrix(next(row for row in recorder.history(1, 50, None, None)[0] if row["id"] == sids["d"]))[0]["text"] == "対象なし"
+
+
+def test_comment_segment_lookup_is_cached_until_inputs_change(recorder, monkeypatch):
+    calls: list[int] = []
+    original = recorder_module.segments_with_comments
+
+    def counting(rows, clocks):
+        calls.append(len(clocks))
+        return original(rows, clocks)
+
+    monkeypatch.setattr(recorder_module, "segments_with_comments", counting)
+    sid = "a" * 32
+    with recorder.engine.begin() as conn:
+        # 2区間目にコメントが無いので、覚えていなければ毎回全件を読む
+        _session(conn, sid, comment_state="complete", parts=[_part(0), _part(40)], posted=[BASE + timedelta(minutes=3)])
+        # 収集中は覚える対象にも読む対象にもしない
+        _session(conn, "b" * 32, comment_state="active", parts=[_part(0)], posted=[BASE + timedelta(minutes=1)])
+
+    def listed() -> str:
+        return next(row for row in recorder.history(1, 5, None, None)[0] if row["id"] == sid)["comment_list"]
+
+    assert listed() == "assigned,empty"
+    assert listed() == "assigned,empty"
+    assert len(calls) == 1
+
+    # 同期補正の変更（1区間目のコメントが2区間目へ移る）
+    with recorder.engine.begin() as conn:
+        conn.execute(segments.update().where(segments.c.id == f"{sid}_2").values(sync_offset_ms=40 * 60_000))
+        conn.execute(segments.update().where(segments.c.id == f"{sid}_1").values(sync_offset_ms=-10 * 60_000))
+    assert listed() == "empty,assigned"
+    assert listed() == "empty,assigned"
+    assert len(calls) == 2
+
+    # ずれ補正の有効・無効
+    with recorder.engine.begin() as conn:
+        conn.execute(segments.update().where(segments.c.id == f"{sid}_1").values(timeline_shift_enabled=False))
+    listed()
+    assert len(calls) == 3
+
+    # 区間の追加
+    with recorder.engine.begin() as conn:
+        conn.execute(segments.insert().values(
+            id=f"{sid}_3", session_id=sid, segment_no=3, state="valid", temporary_path=f"{sid}_3.part",
+            **_part(80),
+        ))
+    assert listed() == "empty,assigned,empty"
+    assert len(calls) == 4
+
+    # コメントの追加（件数と最大id）
+    with recorder.engine.begin() as conn:
+        conn.execute(comments.insert().values(
+            session_id=sid, event_id="late", posted_at=_iso(BASE + timedelta(minutes=85)),
+            received_at=_iso(BASE + timedelta(minutes=85)), author="viewer", body="late",
+        ))
+    assert listed() == "empty,assigned,assigned"
+    assert listed() == "empty,assigned,assigned"
+    assert len(calls) == 5
+
+
+def test_comment_segment_cache_is_bounded_lru():
+    cache = CommentSegmentCache(size=2)
+    cache.put(("a",), frozenset())
+    cache.put(("b",), frozenset({"b1"}))
+    assert cache.get(("a",)) == frozenset()  # 空の結果も「覚えている」
+    cache.put(("c",), frozenset({"c1"}))
+    assert cache.get(("b",)) is None
+    assert cache.get(("a",)) == frozenset()
+    assert cache.get(("c",)) == frozenset({"c1"})
+
+
+def test_unexpected_comment_state_is_shown_and_counted_alike(recorder):
+    sid = "u" * 32
+    with recorder.engine.begin() as conn:
+        _session(conn, sid, comment_state="no_such_state", parts=[_part(0)])
+    row = recorder.history(1, 50, None, None)[0][0]
+    assert row["comment_list"] == "unknown"
+    assert subtitle_matrix(row)[0] == {"cls": "part", "text": "状態不明", "name": "コメント"}
+    assert [item["id"] for item in recorder.history(1, 50, None, None, need="attention")[0]] == [sid]
+    assert recorder.history_need_counts(None, None)["attention"] == 1
+    # NULL は列の制約で保存できないため、要対応のSQLは NULL を扱わない
+    with pytest.raises(IntegrityError), recorder.engine.begin() as conn:
+        conn.execute(sessions.update().where(sessions.c.id == sid).values(comment_state=None))

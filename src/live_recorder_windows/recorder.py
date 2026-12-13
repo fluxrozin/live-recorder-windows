@@ -8,7 +8,7 @@ import re
 import shutil
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
@@ -58,6 +58,36 @@ def _external_matches(platform: str, stored_external: str | None, stored_room: s
 # 録画一覧の「コメ」の列：収集を終えてコメントが揃った状態と、揃わずに終わった状態（失敗 failed は別扱い）。
 COMMENT_DONE_STATES = ("complete", "empty")
 COMMENT_PARTIAL_STATES = ("partial", "restricted", "changed_broadcast")
+# 覚えておくセッション数。録画一覧の1ページ（最大200件）とホームの直近分が押し出し合わない数。
+COMMENT_SEGMENT_CACHE_SIZE = 512
+
+
+class CommentSegmentCache:
+    """収集完了のセッションの「コメントが入る区間ID」をプロセス内で覚える（上限付きLRU・スレッド安全）。
+
+    キーは判定の入力すべて（収集状態、コメントの件数と最大id、有効な区間）。コメントは追加とセッションごとの
+    削除だけで時刻を書き換えないため、コメント側の変化は件数と最大idに表れる。
+    """
+
+    def __init__(self, size: int = COMMENT_SEGMENT_CACHE_SIZE):
+        self._size = size
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[tuple, frozenset[str]] = OrderedDict()
+
+    def get(self, key: tuple) -> frozenset[str] | None:
+        with self._lock:
+            found = self._entries.get(key)
+            if found is not None:
+                self._entries.move_to_end(key)
+            return found
+
+    def put(self, key: tuple, found: frozenset[str]) -> None:
+        with self._lock:
+            self._entries[key] = found
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._size:
+                self._entries.popitem(last=False)
+
 
 INSTANT_SECONDS = 24 * 3600
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{8,64}", re.ASCII)
@@ -172,6 +202,7 @@ class Recorder:
         self.admission_closed = False
         self.notices = None  # トレイ通知（server が Notices を渡す）
         self._started_noticed: set[str] = set()
+        self._comment_segments = CommentSegmentCache()
         self._reset_live_changes()
 
     # ------------------------------------------------------------ 起動・終了
@@ -948,12 +979,13 @@ class Recorder:
             self._attach_comment_lists(connection, items)
             return items, total
 
-    @staticmethod
-    def _attach_comment_lists(connection, items: list[dict]) -> None:
+    def _attach_comment_lists(self, connection, items: list[dict]) -> None:
         """字幕3種のマトリクスの「コメ」用に、有効な区間ごとのコメントの処理状態を comment_list へ入れる。
 
         コメントSRTを出力したか（srt_state）ではなく、収集状態（sessions.comment_state）と、
         その区間にコメントが入るか・同期基準があるかで決める（2026-12-13 利用者決定）。
+        区間の判定はコメントを全件読むことがあるため、収集完了のセッションは結果を覚えておく
+        （ホームの直近の録画は変更通知のたびに描き直す）。
         """
         targets = {item["id"]: item for item in items if item.get("file_count")}
         for item in items:
@@ -970,20 +1002,40 @@ class Recorder:
             .order_by(segments.c.segment_no.asc(), segments.c.id.asc())
         ):
             by_session[seg.session_id].append(seg)
+        done = [
+            session_id for session_id, item in targets.items()
+            if item.get("comment_state") in COMMENT_DONE_STATES and item.get("comments")
+        ]
+        last_ids = dict(connection.execute(
+            sa.select(comments.c.session_id, sa.func.max(comments.c.id))
+            .where(comments.c.session_id.in_(done)).group_by(comments.c.session_id)
+        ).all()) if done else {}
         for session_id, segs in by_session.items():
             item = targets[session_id]
             state = item.get("comment_state")
             clocks = {seg.id: segment_clock_from_row(seg) for seg in segs}
-            found: set[str] = set()
-            if state in COMMENT_DONE_STATES and item.get("comments") and any(clocks.values()):
-                # 時刻順に近い id 順で読み、全区間が見つかれば打ち切る
-                found = segments_with_comments(
-                    connection.execute(
-                        sa.select(comments.c.posted_at, comments.c.received_at)
-                        .where(comments.c.session_id == session_id).order_by(comments.c.id.asc())
+            found: frozenset[str] = frozenset()
+            if session_id in last_ids and any(clocks.values()):
+                key = (
+                    session_id, state, item["comments"], last_ids[session_id],
+                    tuple(
+                        (seg.id, seg.segment_no, seg.started_at, seg.duration_ms, seg.sync_offset_ms,
+                         seg.timeline_shifts_json, seg.timeline_shift_enabled)
+                        for seg in segs
                     ),
-                    [clock for clock in clocks.values() if clock is not None],
                 )
+                cached = self._comment_segments.get(key)
+                if cached is None:
+                    # 時刻順に近い id 順で読み、全区間が見つかれば打ち切る
+                    cached = frozenset(segments_with_comments(
+                        connection.execute(
+                            sa.select(comments.c.posted_at, comments.c.received_at)
+                            .where(comments.c.session_id == session_id).order_by(comments.c.id.asc())
+                        ),
+                        [clock for clock in clocks.values() if clock is not None],
+                    ))
+                    self._comment_segments.put(key, cached)
+                found = cached
             tokens = []
             for seg in segs:
                 if state == "active":
@@ -997,6 +1049,8 @@ class Recorder:
                 elif state in COMMENT_PARTIAL_STATES:
                     tokens.append(state)
                 else:
+                    # 想定外の文字列だけがここへ来る（comment_state は NOT NULL で、NULL は保存できない）。
+                    # 要対応のSQL（_history_conditions の not_in）も同じ値を数え、件数と表示がそろう。
                     tokens.append("unknown")
             item["comment_list"] = ",".join(tokens) if tokens else None
 
@@ -1052,6 +1106,7 @@ class Recorder:
                     segments.c.srt_state.in_(("failed", "held")),
                     segments.c.speech_export_state == "failed",
                     segments.c.ass_needs_regen.is_(True),
+                    # 想定外の値も含む（列の「状態不明」と同じ）。列は NOT NULL のため NULL の条件は要らない。
                     sessions.c.comment_state.not_in(("active", *COMMENT_DONE_STATES)),
                     sa.and_(sessions.c.comment_state.in_(COMMENT_DONE_STATES), unsynced, has_comment),
                 )
