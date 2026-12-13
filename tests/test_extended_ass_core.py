@@ -154,6 +154,17 @@ def test_render_extended_ass_contract_and_header(metadata_kib: int):
         "sample_issues": [{"segment_no": None, "cue_id": 2, "reason": "別話者混入疑い", "excluded": False}],
     }
     header = script_info.decode("utf-8-sig").splitlines()
+    # 解析方針（内容・文脈が主、話者推定は補助）を最初のメタデータとして置き、集計・類似度は補助情報の節へまとめる。
+    policy_at = header.index("; 解析方針（最初に適用する）")
+    assert policy_at < header.index("; 録画と時刻の基準")
+    policy = header[policy_at + 1:header.index("; 録画と時刻の基準")]
+    assert any("主根拠" in line and "補助情報" in line for line in policy)
+    assert any("内容・文脈を優先" in line for line in policy)
+    assert any("UNK" in line and "消去法" in line for line in policy)
+    aux_at = next(i for i, line in enumerate(header) if line.startswith("; 補助情報："))
+    summary_at = next(i for i, line in enumerate(header) if line.startswith("; attribution_summary "))
+    st_at = next(i for i, line in enumerate(header) if line.startswith("; legend_score: st "))
+    assert aux_at < summary_at < st_at < header.index("; 字幕イベントの凡例")
     assert "; 録画と時刻の基準" in header
     assert any(line.startswith("; 確定媒体長は 0:00:10.000") for line in header)
     assert "; コメントの同期と収録" in header
