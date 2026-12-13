@@ -441,6 +441,7 @@ def test_setup_api_status_prepare_cancel_and_consent_persistence(tmp_path, monke
 
         # 許可して同意＋準備開始 → 運用 config.toml へ consent_completed=true が保存される
         service.models.allow_download = True
+        before_rev = client.get("/api/v1/settings").json()["revision"]
         started = client.post(
             "/api/v1/setup/prepare",
             json={"packs": ["speech_core"], "record_consent": True},
@@ -450,6 +451,9 @@ def test_setup_api_status_prepare_cancel_and_consent_persistence(tmp_path, monke
         assert started.json()["state"] == "queued"
         new_rev = started.json().get("config_revision")
         assert isinstance(new_rev, str) and len(new_rev) == 64
+        # N2: 投入前の版も返し、画面はこれと保持版の一致で追従可否を判断する
+        assert started.json()["previous_config_revision"] == before_rev
+        assert new_rev != before_rev
         _, persisted = target.load()
         assert persisted["setup"]["consent_completed"] is True
         assert persisted["setup"]["enabled_packs"] == ["speech_core"]
@@ -471,6 +475,8 @@ def test_setup_api_status_prepare_cancel_and_consent_persistence(tmp_path, monke
         gate.set()
         resumed = client.post("/api/v1/setup/prepare", json={"packs": ["speech_core"]}, headers=headers)
         assert resumed.status_code == 202
+        # 同意を保存しない投入では前後の版が同じ
+        assert resumed.json()["previous_config_revision"] == resumed.json()["config_revision"]
         _wait_until(lambda: all(service.models.is_ready(m) for m in ("pyannote-seg-3", "wespeaker-resnet34-lm", "large-v3")))
         service.models.shutdown()
     finally:
@@ -706,6 +712,54 @@ def test_review_r1_service_busy_fn_and_idle_wait_notifications(tmp_path, monkeyp
     assert executed == ["wespeaker-resnet34-lm"]
     assert not mgr.is_ready("pyannote-seg-3")
     mgr.shutdown()
+
+
+def test_n1_manual_prepare_promotes_waiting_automatic_item(tmp_path, monkeypatch):
+    """N1: 録画中に自動待機している部品を手動で投入すると手動へ格上げされ、録画中でも実行される。"""
+    settings = _settings()
+    events = _Events()
+    payload = b"manual-promote"
+    sha = hashlib.sha256(payload).hexdigest()
+    name = "pyannote-seg-3"
+    monkeypatch.setitem(ALLOWED_MODELS[name], "sha256", {f: sha for f in ALLOWED_MODELS[name]["required_files"]})
+    executed: list[str] = []
+
+    def fake_dl(repo_id, staging, _token, progress_cb=None, cancel_event=None):
+        for rel in ALLOWED_MODELS[name]["required_files"]:
+            target_file = staging / rel
+            target_file.parent.mkdir(parents=True, exist_ok=True)
+            target_file.write_bytes(payload)
+        executed.append(name)
+        return ALLOWED_MODELS[name]["pinned_revision"]
+
+    mgr = ModelManager(
+        tmp_path / "d", settings, _Secrets(), events,
+        allow_download=True,
+        download_fn=fake_dl,
+        is_busy_fn=lambda: True,  # 録画中のまま
+        disk_free_fn=lambda _p: 50 * 1024**3,
+        metered_fn=lambda: False,
+    )
+    try:
+        first = mgr.queue_prepare(components=[name], automatic=True)
+        assert first["queued"] == [name]
+        _wait_until(lambda: mgr._jobs[name]["step"] == "録画・文字起こしを優先して待機しています")
+        assert executed == []
+
+        # 自動からの再投入は格上げしない（新規受付0件の文言）
+        again = mgr.queue_prepare(components=[name], automatic=True)
+        assert again["queued"] == [] and again["message"] != "準備を開始しました"
+
+        manual = mgr.queue_prepare(components=[name], automatic=False)
+        assert manual["queued"] == [name]
+        assert manual["message"] == "準備を開始しました"
+        _wait_until(lambda: mgr.is_ready(name))
+        assert executed == [name]
+
+        # 準備済みの再投入は ready
+        assert mgr.queue_prepare(components=[name])["state"] == "ready"
+    finally:
+        mgr.shutdown()
 
 
 def test_review_r2_r3_consent_order_revision_sync_and_exclusion(tmp_path, monkeypatch):

@@ -461,10 +461,29 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path,
                 service.events.notify("settings")
                 page3.locator('[data-pack-check="alignment"]:disabled').wait_for()
                 assert "CPU" in page3.locator('[data-setup-pack="alignment"] [data-pack-reason]').inner_text()
-                page3.route("**/api/v1/setup/prepare", lambda route: route.fulfill(status=202, json={}))
-                with page3.expect_request("**/api/v1/setup/prepare") as prepare:
+                # N2: SSE の版確認が応答より先に警告を出していても、保持版＝投入前の版なら新しい版へ追従して警告を消す
+                # （投入後の版には実際の保存値の版を使い、後続の版確認でも警告が出ない状態にする）
+                server_rev = page3.locator("#settings-root").get_attribute("data-revision")
+                prepare_reply = {"previous_config_revision": "before-consent", "config_revision": server_rev}
+                page3.route("**/api/v1/setup/prepare", lambda route: route.fulfill(status=202, json=prepare_reply))
+                page3.evaluate("""() => {
+                    document.querySelector('#settings-root').dataset.revision = 'before-consent';
+                    document.querySelector('#settings-version').textContent = '別の操作で保存値が更新されました。入力は保持されています';
+                }""")
+                with page3.expect_response("**/api/v1/setup/prepare") as prepare:
                     page3.locator("[data-setup-prepare-selected]").click()
-                assert prepare.value.post_data_json == {"packs": ["speech_core"], "record_consent": True}
+                assert prepare.value.request.post_data_json == {"packs": ["speech_core"], "record_consent": True}
+                page3.wait_for_function(f"document.querySelector('#settings-root').dataset.revision === '{server_rev}'")
+                assert page3.locator("#settings-version").text_content() == ""
+                # 投入前に別タブで保存されていた（保持版≠投入前の版）なら採用せず、警告も残す
+                page3.locator("[data-setup-prepare-selected]:enabled").wait_for()
+                prepare_reply.update(previous_config_revision="other-tab", config_revision="after-other")
+                page3.evaluate("document.querySelector('#settings-version').textContent = 'stale'")
+                with page3.expect_response("**/api/v1/setup/prepare"):
+                    page3.locator("[data-setup-prepare-selected]").click()
+                page3.locator("[data-setup-prepare-selected]:enabled").wait_for()
+                assert page3.locator("#settings-root").get_attribute("data-revision") == server_rev
+                assert page3.locator("#settings-version").text_content() == "stale"
                 page3.close()
 
                 logs_page = browser.new_page()

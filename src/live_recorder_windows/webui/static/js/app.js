@@ -2885,8 +2885,12 @@
       try {
         const result = await api("POST", "/api/v1/setup/prepare", { packs, record_consent: true });
         if (result.ok) {
-          if (settings && result.json?.config_revision && !$("#settings-version")?.textContent) {
-            settings.dataset.revision = result.json.config_revision;
+          const { previous_config_revision: before, config_revision: after } = result.json || {};
+          // 同意保存の直前の版を画面が持っているときだけ追従する。別タブの保存を含む版は採用しない。
+          if (settings && before && after && settings.dataset.revision === before) {
+            settings.dataset.revision = after;
+            const versionNotice = $("#settings-version");
+            if (versionNotice) versionNotice.textContent = "";
           }
           toast(result.json.message || "準備を開始しました");
         } else toast(errorText(result), true);

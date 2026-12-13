@@ -1162,7 +1162,19 @@ class ModelManager:
             self._paused_reason = None
             added: list[str] = []
             for cid in pending:
-                if cid in self._queue_set or self._jobs.get(cid, {}).get("state") == "downloading":
+                if self._jobs.get(cid, {}).get("state") == "downloading":
+                    continue
+                if cid in self._queue_set:
+                    # 手動投入は、録画終了を待つ同じ部品の自動項目を手動へ格上げし、待機を追い越させる。
+                    idx = next((i for i, (item_cid, _auto) in enumerate(self._queue) if item_cid == cid), None)
+                    if automatic or idx is None or not self._queue[idx][1]:
+                        continue
+                    self._queue[idx] = (cid, False)
+                    job = self._jobs.get(cid)
+                    if job is not None and job.get("state") == "waiting":
+                        job["step"] = "順番待ち"
+                        job["updated_at"] = datetime.now(UTC).isoformat()
+                    added.append(cid)
                     continue
                 self._queue.append((cid, automatic))
                 self._queue_set.add(cid)
@@ -1180,6 +1192,8 @@ class ModelManager:
             self._ensure_queue_thread_locked()
             self._queue_wake.set()
         self.events.notify("settings", "speech", "system")
+        if not added:
+            return {"state": "queued", "queued": [], "message": "選択された部品はすでに準備中または順番待ちです"}
         return {"state": "queued", "queued": added, "message": "準備を開始しました"}
 
     def _should_yield(self) -> bool:

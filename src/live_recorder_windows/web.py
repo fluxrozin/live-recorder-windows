@@ -2947,6 +2947,7 @@ class Web:
             or (not packs and not components)
         ):
             raise Rejected(422, "準備するパックまたは部品を指定してください")
+        previous_revision = self.service.config_generation
         try:
             result = await asyncio.to_thread(
                 self.service.models.queue_prepare,
@@ -2955,7 +2956,11 @@ class Web:
                 record_consent=record_consent,
                 ignore_metered=ignore_metered,
             )
-            return {**result, "config_revision": self.service.config_generation}
+            return {
+                **result,
+                "previous_config_revision": previous_revision,
+                "config_revision": self.service.config_generation,
+            }
         except ValueError as exc:
             raise Rejected(422, str(exc)) from None
         except PermissionError as exc:
