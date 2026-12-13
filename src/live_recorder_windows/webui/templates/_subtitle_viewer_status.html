@@ -32,7 +32,9 @@
 <p class="notice notice-info" role="status">この録画には拡張ASSのない区間があります（{% for p in ext_coverage.missing %}区間{{ p.segment_no }}{{ "、" if not loop.last }}{% endfor %}）。「作業する」の「このサンプルで全{{ siblings|length }}区間を作成」でまとめて作成できます。</p>
 {% endif %}
 
-    {% if segment.session_ended_at %}
-      <button type="button" class="btn btn-sm" data-export-srt="comment" data-segment-id="{{ segment_id }}">コメントSRTを出力</button>
-      <button type="button" class="btn btn-sm" data-export-srt="speech" data-segment-id="{{ segment_id }}"{{ ' disabled' if not segment.transcript_generation }}>音声SRTを出力</button>
-    {% endif %}
+{% if segment.session_ended_at %}
+<div class="actions">
+  <button type="button" class="btn btn-sm" data-export-srt="comment" data-segment-id="{{ segment_id }}">コメントSRTを出力</button>
+  <button type="button" class="btn btn-sm" data-export-srt="speech" data-segment-id="{{ segment_id }}"{{ ' disabled' if not segment.transcript_generation }}>音声SRTを出力</button>
+</div>
+{% endif %}
