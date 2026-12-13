@@ -145,10 +145,19 @@ def _align_words(model, audio, segments: list, language: str, clip_timestamps: l
     return words
 
 
-# 区切りを変えた認識し直しの上限（区間1件あたり）。件数、認識し直す音声の合計秒数、経過秒数。
-RETRY_MAX_REGIONS = 40
-RETRY_MAX_AUDIO_SECONDS = 300.0
+# 区切りを変えた認識し直しの上限（区間1件あたり）。範囲の件数、認識し直す音声の合計秒数、経過秒数。
+# 値は新しい録画で再確認するまでの暫定値。
+RETRY_MAX_REGIONS = 80
+RETRY_MAX_AUDIO_SECONDS = 600.0
 RETRY_MAX_SECONDS = 180.0
+
+# 認識し直す条件。同じ窓を同じ設定で認識すると同じ反復が再現するため、窓の先頭へ無音を足して区切り位置をずらし、
+# 反復を抑える。反復・崩壊で除外した範囲で何も採れなければ、温度を上げてもう1回だけ試す。暫定値。
+# (先頭へ足す無音の秒数, 設定に上書きする認識条件)
+RETRY_ATTEMPTS: tuple[tuple[float, dict], ...] = (
+    (0.5, {"repetition_penalty": 1.1}),
+    (0.0, {"repetition_penalty": 1.1, "temperature": (0.4, 0.6, 0.8)}),
+)
 
 
 def _segment_cue(seg, bounds: tuple[float, float], index: int):
@@ -167,6 +176,7 @@ def _segment_cue(seg, bounds: tuple[float, float], index: int):
         avg_logprob=logprob if logprob is not None and math.isfinite(logprob) else None,
         no_speech_prob=raw_no_speech if math.isfinite(raw_no_speech) else 1.0,
         segment=index,
+        window=int(getattr(seg, "seek", -1)),
     )
 
 
@@ -185,54 +195,83 @@ def _shifted_words(group: list[dict], offset: float, clips: list[tuple[float, fl
 def _retry_regions(
     model, audio, language: str, params: dict, clips, raw: list, kept: list, aligned: list[tuple], align: bool,
 ) -> tuple[list, dict]:
-    """認識が崩れた・弱い・抜けた範囲だけ、区切りを変えて認識し直し、良くなった場合に置き換える。
+    """認識が崩れた・弱い・抜けた範囲だけ、条件を変えて認識し直し、良くなった場合に置き換える。
 
-    置き換えた本文も、本文を固定した整列で語時刻を当てる。`aligned` は区切り番号ごとの語で、追記・消去する。
+    採否は片ごと（`accept_retry`）。反復の手前だけを残すには語時刻が要るため、判定の前に整列する。
+    置き換えた本文も、本文を固定した整列の語時刻を持つ。`aligned` は区切り番号ごとの語で、追記・消去する。
     """
     from live_recorder_windows.speech_quality import accept_retry, retry_regions
 
     began = time.perf_counter()
     regions = retry_regions(raw, kept, clips)
-    stats = {"regions": len(regions), "attempted": 0, "replaced": 0, "added": 0, "audio_ms": 0, "by_kind": {}}
-    options = _transcribe_options(language, {**params, "vad_filter": False})
-    for region in regions:
-        seconds = region.end - region.start
-        if (
-            stats["attempted"] >= RETRY_MAX_REGIONS
-            or stats["audio_ms"] / 1000 + seconds > RETRY_MAX_AUDIO_SECONDS
-            or time.perf_counter() - began > RETRY_MAX_SECONDS
-        ):
+    stats = {
+        "regions": len(regions), "attempted": 0, "attempts": 0, "replaced": 0, "added": 0,
+        "salvaged": 0, "rejected": 0, "audio_ms": 0, "by_kind": {},
+    }
+    base_options = _transcribe_options(language, {**params, "vad_filter": False})
+    for region in regions:  # 反復・崩壊で除外した範囲が先
+        if stats["attempted"] >= RETRY_MAX_REGIONS or time.perf_counter() - began > RETRY_MAX_SECONDS:
             break
-        stats["attempted"] += 1
-        stats["audio_ms"] += round(seconds * 1000)
-        window = audio[int(region.start * 16000):int(region.end * 16000)]
-        if window.size < 1600:
-            continue
-        _seed_sampling()
-        segments = list(model.transcribe(window, **options)[0])
-        candidates = []
-        for position, seg in enumerate(segments):
-            if not (seg.text or "").strip():
+        seconds = region.end - region.start
+        clip_audio = audio[int(region.start * 16000):int(region.end * 16000)]
+        attempts = RETRY_ATTEMPTS if region.kind == "dropped" else RETRY_ATTEMPTS[:1]
+        started = False
+        for lead, overrides in attempts:
+            if stats["audio_ms"] / 1000 + seconds > RETRY_MAX_AUDIO_SECONDS:
+                break  # 残りに収まる短い範囲は、後の順番で認識する
+            if started and time.perf_counter() - began > RETRY_MAX_SECONDS:
+                break
+            if not started:
+                started = True
+                stats["attempted"] += 1
+            stats["attempts"] += 1
+            stats["audio_ms"] += round(seconds * 1000)
+            if clip_audio.size < 1600:
+                break
+            window = _with_lead(clip_audio, lead)
+            _seed_sampling()
+            segments = list(model.transcribe(window, **{**base_options, **overrides})[0])
+            groups = _align_words(model, window, segments, language, None) if align and segments else []
+            candidates = []
+            for position, seg in enumerate(segments):
+                if not (seg.text or "").strip():
+                    continue
+                bounds = (
+                    region.start + max(0.0, float(seg.start) - lead),
+                    min(region.end, region.start + float(seg.end) - lead),
+                )
+                if bounds[1] > bounds[0]:
+                    group = groups[position] if position < len(groups) else []
+                    words = _shifted_words(group, region.start - lead, [(region.start, region.end)])
+                    candidates.append(replace(_segment_cue(seg, bounds, position), words=words))
+            replaced = [cue for cue in kept if cue.segment in region.segments]
+            accepted, removed = accept_retry(region, replaced, candidates)
+            texts = {cue.segment: cue.text for cue in candidates}
+            stats["rejected"] += len(candidates) - len(accepted)
+            if not accepted:
                 continue
-            bounds = (region.start + max(0.0, float(seg.start)), min(region.end, region.start + float(seg.end)))
-            if bounds[1] > bounds[0]:
-                candidates.append(_segment_cue(seg, bounds, position))
-        replaced = [cue for cue in kept if cue.segment in region.segments]
-        accepted = accept_retry(region, replaced, candidates)
-        if not accepted:
-            continue
-        groups = _align_words(model, window, segments, language, None) if align else []
-        base = len(aligned)
-        for position in range(len(segments)):
-            group = groups[position] if position < len(groups) else []
-            aligned.append(_shifted_words(group, region.start, clips))
-        for index in region.segments:
-            aligned[index] = ()
-        kept = [cue for cue in kept if cue.segment not in region.segments]
-        kept += [replace(cue, segment=base + cue.segment) for cue in accepted]
-        stats["replaced" if replaced else "added"] += 1
-        stats["by_kind"][region.kind] = stats["by_kind"].get(region.kind, 0) + 1
+            stats["salvaged"] += sum(cue.text != texts[cue.segment] for cue in accepted)
+            preserved = {cue.segment for cue in replaced} - {cue.segment for cue in removed}
+            dropped_ids = set(region.segments) - preserved
+            for index in dropped_ids:
+                aligned[index] = ()
+            kept = [cue for cue in kept if cue.segment not in dropped_ids]
+            for cue in accepted:
+                kept.append(replace(cue, segment=len(aligned)))
+                aligned.append(cue.words)
+            stats["replaced" if removed else "added"] += 1
+            stats["by_kind"][region.kind] = stats["by_kind"].get(region.kind, 0) + 1
+            break
     return sorted(kept, key=lambda cue: (cue.start, cue.end)), stats
+
+
+def _with_lead(clip_audio, lead: float):
+    """窓の先頭へ無音を足す（区切り位置をずらして、同じ認識の繰り返しを避ける）。"""
+    if lead <= 0:
+        return clip_audio
+    import numpy as np
+
+    return np.concatenate([np.zeros(int(lead * 16000), dtype=clip_audio.dtype), clip_audio])
 
 
 def _speech_clips(audio, params: dict) -> list[tuple[float, float]] | None:

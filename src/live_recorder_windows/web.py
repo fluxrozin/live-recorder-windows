@@ -44,7 +44,13 @@ from .recorder import METRICS_INTERVAL_MS, MODE_LABEL, REQUEST_ID, SERVICE_LABEL
 from .runtime import Busy
 from .secrets_env import ALL_LABELS, LABELS, SPEECH_LABELS, SecretEnvironmentLocked, SecretUnavailable
 from .streamers import StreamerError, avatar_mark
-from .subtitles import EXTENDED_ASS_SAMPLE_SHORT_MS, TIMELINE_KINDS, TIMELINE_TAGS, read_transcript
+from .subtitles import (
+    EXTENDED_ASS_SAMPLE_SHORT_MS,
+    TIMELINE_KINDS,
+    TIMELINE_TAGS,
+    extended_ass_coverage,
+    read_transcript,
+)
 from .tiktok import USER_NOT_FOUND_REASON
 from .voice_profiles import OVERLAP_LIMIT, VoiceError
 
@@ -1619,6 +1625,7 @@ class Web:
         await asyncio.to_thread(self._recording_folders, detail)
         detail["activity"] = await asyncio.to_thread(self._comment_activity, detail)
         self._annotate_voice_detail(detail)
+        detail["ext_coverage"] = extended_ass_coverage(detail["segments"])
         history_filters = self._history_filters(request) if "page" in request.query_params else None
         return self.render(
             "recording_detail.html", **self.frame("film", "録画", crumbs=[("録画", "/recordings")]),
@@ -1642,6 +1649,7 @@ class Web:
         await asyncio.to_thread(self._recording_folders, detail)
         detail["activity"] = await asyncio.to_thread(self._comment_activity, detail)
         self._annotate_voice_detail(detail)
+        detail["ext_coverage"] = extended_ass_coverage(detail["segments"])
         return self.render("_recording_detail_body.html", s=detail)
 
     def _annotate_voice_detail(self, detail: dict) -> None:

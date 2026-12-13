@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .speech_quality import _HALLUCINATIONS, _has_lexical, _normalize, looks_repetitive
+from .speech_quality import _HALLUCINATIONS, _has_lexical, _normalize, is_video_thanks, looks_repetitive
 
 SAMPLE_RATE = 16_000
 PYANNOTE_WINDOW_SAMPLES = 160_000  # 10.0秒
@@ -1460,7 +1460,7 @@ def reasr_rejection_reason(
     if not _has_lexical(cleaned):
         return "no_lexical"
     norm = _normalize(cleaned)
-    if norm in _REASR_STOCK_PHRASES or looks_repetitive(cleaned, no_speech_prob):
+    if norm in _REASR_STOCK_PHRASES or is_video_thanks(cleaned) or looks_repetitive(cleaned, no_speech_prob):
         return "stock_phrase"
     # 隣接500ms以内の標準cueと本文が重複・包含関係なら二重発話として除外
     for cue in standard_cues:

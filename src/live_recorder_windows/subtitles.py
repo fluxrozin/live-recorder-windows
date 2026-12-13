@@ -94,6 +94,7 @@ from .speech_quality import (
     quality_counts,
     reflag_after_retime,
     review_marks,
+    tighten_idle_gaps,
 )
 
 logger = logging.getLogger("live_recorder_windows")
@@ -318,6 +319,27 @@ def _extended_ass_summary(seg: dict, *, speech_cue_total: int, speech_gen: str |
         # 同じ録画に待機中・生成中があるあいだは、生成の代わりに中止（録画単位）を出す
         "session_active": session_active,
     }
+
+
+def extended_ass_coverage(rows) -> dict:
+    """同じ録画の区間ごとの拡張ASSの有無（区間ビューワーと録画詳細の案内用）。
+
+    `generated` は拡張ASSを公開している有効区間、`missing` はまだ無い有効区間のうち作成できるもの
+    （確定した発話があり、音声字幕の処理中・無発話でない）。待機中・生成中の拡張ASSがある間は `missing` を出さない。
+    """
+    generated: list[dict] = []
+    missing: list[dict] = []
+    active = False
+    for row in rows:
+        active = active or (row["ass_attempt_kind"] == "extended" and row["ass_state"] in ("pending", "running"))
+        if row["state"] != "valid":
+            continue
+        item = {"id": row["id"], "segment_no": row["segment_no"]}
+        if row["ass_path"] and row["ass_kind"] == "extended":
+            generated.append(item)
+        elif row["transcript_generation"] and row["speech_state"] not in ("empty", "pending", "running"):
+            missing.append(item)
+    return {"generated": generated, "missing": [] if active else missing}
 
 
 def _restorable_samples(seg: dict, speech_cues: list[dict], speech_gen: str | None, overlapping: set[int]) -> dict:
@@ -1957,6 +1979,11 @@ class SubtitlePipeline:
                     c.get("timing_aligner") == speech_realign.ALIGNER_LABEL for c in cues
                 ):
                     reason = ""
+            # 時刻が決まった後で、長い語の空きをまたぐ cue を分ける（SRT・ASS・拡張ASSはこの確定発話を読む）。
+            if cues:
+                cues, tightened = tighten_idle_gaps(cues)
+                if tightened:
+                    logger.info("語の空きで字幕を分割・短縮 segment=%s cues=%s", segment_id, tightened)
             if self.settings["subtitles"]["speech"].get("auto_overlap_check") and cues and not halt.is_set():
                 try:
                     cues = self._measure_cue_overlaps(wav, cues, segment_id, halt, timeout)
@@ -3534,7 +3561,7 @@ class SubtitlePipeline:
                 clocks = self._clocks_for(connection, [seg["session_id"]], overrides, shift_overrides).get(seg["session_id"], [])
             else:
                 clocks = []
-            siblings = self._sibling_segments(connection, seg["session_id"])
+            siblings, coverage = self._sibling_segments(connection, seg["session_id"])
             session_active = self._session_has_active_extended_ass(connection, seg["session_id"])
         try:
             started = datetime.fromisoformat(seg["started_at"])
@@ -3728,19 +3755,23 @@ class SubtitlePipeline:
             "extended_ass": extended_ass,
             "restore_samples": _restorable_samples(seg_dict, speech_cues, speech_gen, overlapping_cues),
             "siblings": siblings,
+            "ext_coverage": coverage,
         }
 
     @staticmethod
-    def _sibling_segments(connection, session_id: str) -> list[dict]:
-        """同じセッションの有効区間（区間ビューワーの前後移動用）。"""
-        return [
-            {"id": row.id, "segment_no": row.segment_no}
-            for row in connection.execute(
-                sa.select(segments.c.id, segments.c.segment_no)
-                .where(segments.c.session_id == session_id, segments.c.state == "valid")
-                .order_by(segments.c.segment_no.asc())
-            ).all()
-        ]
+    def _sibling_segments(connection, session_id: str) -> tuple[list[dict], dict]:
+        """同じセッションの有効区間（区間ビューワーの前後移動用）と、拡張ASSの有無。"""
+        rows = connection.execute(
+            sa.select(
+                segments.c.id, segments.c.segment_no, segments.c.state, segments.c.ass_path, segments.c.ass_kind,
+                segments.c.ass_state, segments.c.ass_attempt_kind, segments.c.speech_state,
+                segments.c.transcript_generation,
+            )
+            .where(segments.c.session_id == session_id)
+            .order_by(segments.c.segment_no.asc())
+        ).mappings().all()
+        siblings = [{"id": row["id"], "segment_no": row["segment_no"]} for row in rows if row["state"] == "valid"]
+        return siblings, extended_ass_coverage(rows)
 
     def read_extended_timeline(
         self, segment_id: str, *, query: str = "", kind: str = "all", speaker: str = "all", tag: str = "all",

@@ -5,8 +5,9 @@
 {% set head = pub.header %}
 {# 参照サンプル。同じ録画の別区間から使ったサンプルは「区間N cue#M」と区間を添える。 #}
 {% macro sample_refs(snap) %}{% if snap and (snap.samples or snap.cue_ids) %} · サンプル {% for s in (snap.samples or []) %}{% if not loop.first %}, {% endif %}{% if s.segment_no %}区間{{ s.segment_no }} {% endif %}cue#{{ s.cue_id }}{% else %}{% for cid in snap.cue_ids %}{% if not loop.first %}, {% endif %}cue#{{ cid }}{% endfor %}{% endfor %}{% endif %}{% endmacro %}
-<div class="ext-ass-status-box" aria-label="拡張ASSの最新試行と削除" data-ext-published="{{ 'true' if pub.exists else 'false' }}">
-  {# 除外・品質異常の理由は該当サンプルのカードに出す（JSが読む）。 #}
+{# 同じ録画のほかの区間に拡張ASSが無いときは、全区間の作成を勧める（生成ボタン横の文と強調は、JSが data-recommend-all で切り替える）。 #}
+{% set recommend_all = siblings|length > 1 and ext_coverage.missing|rejectattr("id", "equalto", segment_id)|list|length > 0 %}
+<div class="ext-ass-status-box" aria-label="拡張ASSの最新試行と削除" data-ext-published="{{ 'true' if pub.exists else 'false' }}" data-recommend-all="{{ 'true' if recommend_all else 'false' }}">  {# 除外・品質異常の理由は該当サンプルのカードに出す（JSが読む）。 #}
   {% if head and head.sample_issues and head.speech_generation == speech_generation %}
   <ul hidden>{% for item in head.sample_issues %}{% if item.segment_no is none %}<li data-sample-issue="{{ item.cue_id }}" data-issue-label="公開版で{{ "除外" if item.excluded else "品質異常" }}：{{ item.reason }}"></li>{% endif %}{% endfor %}</ul>
   {% endif %}

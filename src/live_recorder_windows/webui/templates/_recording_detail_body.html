@@ -13,6 +13,10 @@
   {% endfor %}
   {# 取得中は区間が確定しておらず、コメントの割当ては確定後に決まる（範囲外と数えない）。 #}
   {% if s.comment_excluded and not s.active %}<p class="sub muted">コメントのうち、セッション全体の範囲外 {{ s.comment_excluded|num }} 件はどの字幕にも入れていません。</p>{% endif %}
+  {% set cov = s.ext_coverage if s.ext_coverage is defined else none %}
+  {% if cov and cov.generated and cov.missing and not archive_pending %}
+  <p class="notice notice-info">拡張ASSのない区間があります（{% for p in cov.missing %}区間{{ p.segment_no }}{{ "、" if not loop.last }}{% endfor %}）。<a href="/recordings/{{ s.id }}/timeline?seg={{ cov.generated[0].id }}">区間{{ cov.generated[0].segment_no }}のタイムライン</a>の「作業する」で「このサンプルで全{{ s.segments|selectattr("state", "equalto", "valid")|list|length }}区間を作成」を使うと、まとめて作成できます。</p>
+  {% endif %}
   {% if s.segments %}
   <div class="card table-wrap" data-preserve-scroll="segments">
     <table class="t files-table">

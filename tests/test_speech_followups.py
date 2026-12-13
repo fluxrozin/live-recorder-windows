@@ -224,14 +224,16 @@ def test_retry_is_accepted_only_when_better():
     replaced = [_cue(0.0, 4.0, "あいうえおかきくけこ", avg_logprob=-1.2)]
     region = RetryRegion(0.0, 4.0, "low_confidence", (0,))
     better = [_cue(0.0, 4.0, "あいうえおかきくけこさ", avg_logprob=-0.4)]
-    assert accept_retry(region, replaced, better) == better
-    assert accept_retry(region, replaced, [_cue(0.0, 4.0, "あい", avg_logprob=-0.2)]) == []  # 短すぎる
-    assert accept_retry(region, replaced, [_cue(0.0, 4.0, "あいうえおかきくけこ", avg_logprob=-1.3)]) == []
+    assert accept_retry(region, replaced, better) == (better, replaced)
+    nothing = ([], [])
+    assert accept_retry(region, replaced, [_cue(0.0, 4.0, "あい", avg_logprob=-0.2)]) == nothing  # 短すぎる
+    assert accept_retry(region, replaced, [_cue(0.0, 4.0, "あいうえおかきくけこ", avg_logprob=-1.3)]) == nothing
     silent = RetryRegion(0.0, 4.0, "no_text")
-    assert accept_retry(silent, [], [_cue(0.0, 4.0, "ご視聴ありがとうございました")]) == []
-    assert accept_retry(silent, [], [_cue(0.0, 4.0, "聞こえた言葉", avg_logprob=-0.9)]) == []
-    assert accept_retry(silent, [], [_cue(0.0, 4.0, "聞こえた言葉", compression_ratio=3.0)]) == []
-    assert accept_retry(silent, [], []) == []
+    assert accept_retry(silent, [], [_cue(0.0, 4.0, "ご視聴ありがとうございました")]) == nothing
+    assert accept_retry(silent, [], [_cue(0.0, 4.0, "聞こえた言葉", avg_logprob=-0.9)]) == nothing
+    looping = _cue(0.0, 4.0, "聞こえた言葉" * 4, compression_ratio=3.0)
+    assert accept_retry(silent, [], [looping]) == nothing  # 語時刻が無ければ反復の手前も残せない
+    assert accept_retry(silent, [], []) == nothing
 
 
 def test_worker_retry_replaces_text_and_aligns_it_in_recording_time(monkeypatch):
@@ -254,7 +256,8 @@ def test_worker_retry_replaces_text_and_aligns_it_in_recording_time(monkeypatch)
     )
     assert [c.text for c in kept] == ["聞き直した本文"]
     assert calls[0][1] is False and stats["replaced"] == 1
-    assert aligned[0] == () and aligned[kept[0].segment][0].start == kept[0].start + 0.1
+    # 窓の先頭に足した無音の分は、区切りと語の時刻から引く。
+    assert aligned[0] == () and abs(aligned[kept[0].segment][0].start - kept[0].start - 0.1) < 1e-9
     monkeypatch.setattr(worker, "RETRY_MAX_REGIONS", 0)
     kept, stats = worker._retry_regions(
         _Model(), np.zeros(16_000 * 20, dtype=np.float32), "ja", {}, [(0.0, 10.0)], raw, list(raw), [()], True,

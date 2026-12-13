@@ -1548,6 +1548,12 @@
     if (!box) return;
     const published = box.dataset.extPublished === "true";
     for (const item of $$("[data-ext-nav]")) item.hidden = (item.dataset.extNav === "on") !== published;
+    // 生成ボタンも部分更新の外にある。ほかの区間に拡張ASSが無い間は「全区間を作成」を主操作にする。
+    const recommendAll = box.dataset.recommendAll === "true";
+    for (const hint of $$("[data-recommend-all-hint]")) hint.hidden = !recommendAll;
+    for (const button of $$("[data-generate-extended-ass]")) {
+      button.classList.toggle("btn-primary", (button.dataset.allSegments === "1") === recommendAll);
+    }
   }
   function restoreNotices(scope) {
     for (const item of $$("[data-action-notice]", scope)) {

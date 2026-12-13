@@ -107,7 +107,7 @@
 - **共通**：`event_id`（ファイル内一意ID、例 `E0001`）、`start_ms` / `end_ms`（媒体相対時刻）、`event_type`（`speech` / `comment` / `note`）
 - **標準cue対応・統合分類（音声）**：`standard_cue_id`（DBの確定発話の1始まり連番；新規発話はなし）、`merge_op`（`standard` / `split` / `partial_complement` / `new` / `overlap`）、`ambiguous_conflict`（真偽：判定不能・競合候補の存在）
 - **話者帰属（音声）**：`speaker_role`（`target_sample` / `target_candidate` / `other` / `unknown`）、`speaker_id`（区間内話者ID：対象話者は `T01`、他話者は `S01`・`S02`…、不明はなし）、`speaker_evidence`（`user_sample` / `inferred` / `unknown`）、`speaker_quality`（`normal` / `uncertain`）、`speaker_short`（埋め込み判定で `unknown` となった1.5秒未満の発話。声の不一致ではなく短さで判定できなかった可能性が高いことを示す）
-- **認識品質（音声）**：`asr_quality`（`normal` / `uncertain`）、`overlap`（真偽）。`uncertain`（`aq=unc`）にするのは、標準cueでは反復ループ、保存済みの認識スコアが `speech_quality.REVIEW_LOW_LOGPROB`（-0.5）未満、無音確率が0.6以上かつ認識スコアが欠損または-0.3未満、語時刻に合わせられないまま8秒を超える長い区間（`timing_source=segment` かつ `> 8s`）のいずれかのとき。`op=new`／`op=ovl` でも同じスコア・無音条件を適用し、`op=comp` では元cueの `aq=unc` を引き継ぐ（2026-12-09 利用者指示 G2。理由別の値はファイルに残さず、しきい値は録画A・Bで決めた暫定値で新しい録画で再確認するまで固定しない）
+- **認識品質（音声）**：`asr_quality`（`normal` / `uncertain`）、`overlap`（真偽）。`uncertain`（`aq=unc`）にするのは、標準cueでは反復ループ、保存済みの認識スコアが `speech_quality.REVIEW_LOW_LOGPROB`（-0.5）未満、無音確率が0.6以上かつ認識スコアが欠損または-0.3未満、語時刻に合わせられないまま8秒を超える長い区間（`timing_source=segment` かつ `> 8s`）、長い無音を含んだまま8秒を超える長い区間（品質フラグ `idle_gap` かつ `> 8s`。2026-12-13 利用者指示、暫定。[語の空きでの分割・短縮](subtitle-spec.md#r-7-9-idle-gap) の後の判定）のいずれかのとき。`op=new`／`op=ovl` でも同じスコア・無音条件を適用し、`op=comp` では元cueの `aq=unc` を引き継ぐ（2026-12-09 利用者指示 G2。理由別の値はファイルに残さず、しきい値は録画A・Bで決めた暫定値で新しい録画で再確認するまで固定しない）
 - **コメント根拠（コメント）**：`comment_id`（DB連番）、`time_basis`（`posted` / `received_fallback`）
 - **本文**：`text`（発話またはコメント本文）
 
