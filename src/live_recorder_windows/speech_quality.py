@@ -266,6 +266,7 @@ _RETRY_NO_TEXT_MIN = 3.0  # 声の区間で本文が出なかった空きは、�
 _RETRY_PAD = 2.0  # 窓を前後の採用発話の手前まで広げる上限
 _RETRY_WINDOW_MAX = 30.0
 _RETRY_MIN_LENGTH_RATIO = 0.6  # 置き換え後の本文が、元の本文より短くなりすぎないこと
+_RETRY_OVERLAP = 0.020  # 残す発話との境界で許容する重なり（秒）
 _RETRY_MIN_GAIN = 0.1  # 置き換えに求める平均対数確率の改善の下限（僅差では崩れた本文へ置き換わる。暫定値）
 _SALVAGE_MIN_CHARS = 4  # 反復の手前だけを残すときの、本文の最短文字数（区切り記号を除く。暫定値）
 _RETRY_PRIORITY = ("dropped", "no_text", "low_confidence")
@@ -382,6 +383,12 @@ def accept_retry(
         removed = [old for old in replaced if old not in preserved]
     if not accepted or (replaced and not removed and region.kind == "low_confidence"):
         return [], []
+    return _retry_quality(region, removed, accepted)
+
+
+def _retry_quality(
+    region: RetryRegion, removed: list[SpeechCue], accepted: list[SpeechCue],
+) -> tuple[list[SpeechCue], list[SpeechCue]]:
     mean = _mean_logprob(accepted)
     if removed:
         before = _mean_logprob(removed)
@@ -459,9 +466,44 @@ def _loop_start(compact: str, no_speech_prob: float | None) -> int | None:
     return None
 
 
+def protect_retry(
+    region: RetryRegion, kept: list[SpeechCue], accepted: list[SpeechCue], removed: list[SpeechCue],
+) -> tuple[list[SpeechCue], list[SpeechCue]]:
+    """採用予定の片から、隣の発話や先に採用した別の窓の発話と重なるものを外す。"""
+    removed_ids = {cue.segment for cue in removed}
+    retained = [
+        cue for cue in kept
+        if cue.segment not in removed_ids and cue.start < region.end and cue.end > region.start
+    ]
+    pieces = accepted
+    while retained:
+        safe = [
+            new for new in pieces
+            if not any(min(new.end, old.end) - max(new.start, old.start) > _RETRY_OVERLAP + 1e-9 for old in retained)
+        ]
+        if not safe:
+            return [], []
+        if len(safe) == len(pieces):
+            break
+        pieces = safe
+        # 片を外すと別の元発話も残す必要が生じる。その発話に対してだけ次の周で再検査する。
+        retained = [old for old in removed if not _covered(old, pieces)]
+        removed = [old for old in removed if old not in retained]
+        if removed_ids and not removed:
+            return [], []
+    if pieces is accepted:
+        return accepted, removed
+    return _retry_quality(region, removed, pieces)
+
+
 def _covered(old: SpeechCue, accepted: list[SpeechCue]) -> bool:
-    overlap = sum(max(0.0, min(new.end, old.end) - max(new.start, old.start)) for new in accepted)
-    return overlap >= (old.end - old.start) * 0.5
+    """元発話の半分以上を覆うか。片どうしが重なる時間は一度だけ数える。"""
+    end = old.start
+    overlap = 0.0
+    for new in sorted(accepted, key=lambda cue: cue.start):
+        overlap += max(0.0, min(new.end, old.end) - max(new.start, end))
+        end = max(end, new.end)
+    return overlap + 1e-9 >= (old.end - old.start) * 0.5
 
 
 def _mostly_inside(new: SpeechCue, old: SpeechCue) -> bool:

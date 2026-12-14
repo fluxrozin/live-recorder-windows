@@ -19,6 +19,7 @@ from live_recorder_windows.speech_quality import (
     asr_uncertain,
     is_video_thanks,
     keep_stable,
+    protect_retry,
     refine_cue_times,
     review_marks,
     tighten_idle_gaps,
@@ -176,6 +177,63 @@ def test_retry_keeps_originals_that_the_accepted_pieces_do_not_cover():
     # 後半の片が落ちたので、後半の元の発話は残す。
     assert accept_retry(region, [first, second], [better, broken]) == ([better], [first])
     assert accept_retry(region, [first, second], [broken]) == ([], [])
+
+
+def test_retry_overlap_tolerance_in_a_gap():
+    region = RetryRegion(0, 4, "no_text")
+    neighbor = _cue(2, 4, "先に採用した発話", segment=7)
+    edge = _cue(1, 2.020, "境界の言葉")
+    conflict = _cue(1, 2.021, "重なる言葉")
+    assert protect_retry(region, [neighbor], [edge], []) == ([edge], [])
+    assert protect_retry(region, [neighbor], [conflict], []) == ([], [])
+
+
+def test_retry_rechecks_coverage_and_quality_after_removing_conflicts():
+    region = RetryRegion(0, 3, "low_confidence", (0, 1))
+    originals = [_cue(i, i + 1, "元の発話です", segment=i, avg_logprob=-0.8) for i in range(2)]
+    kept = [*originals, _cue(2, 3, "隣の発話", segment=2)]
+    tail = _cue(1, 2.3, "隣まで入った末尾")
+    for pieces in (
+        [_cue(0, 1.2, "残す末尾と衝突")],
+        [_cue(0, 0.3, "重なる"), _cue(0.1, 0.4, "二つの片")],
+        [_cue(0, 1, "改善幅が小さい", avg_logprob=-0.75)],
+        [_cue(0, 1, "短い")],
+    ):
+        assert protect_retry(region, kept, [*pieces, tail], originals) == ([], [])
+
+
+@pytest.mark.parametrize("partial", [True, False])
+def test_worker_retry_protects_neighbor_and_aligned_words(monkeypatch, partial):
+    # 元の末尾が隣の発話に食い込むため、再認識窓も隣の開始を越える。
+    raw = [
+        _cue(0, 1, "最初の発話", segment=0, avg_logprob=-0.8),
+        _cue(1, 2.2, "元の末尾", segment=1, avg_logprob=-0.8),
+        _cue(2, 3, "隣の発話", segment=2),
+    ]
+    aligned = [_words((cue.text, cue.start, min(cue.end, cue.segment + 1))) for cue in raw]
+    before = aligned.copy()
+
+    class Model:
+        def transcribe(self, window, **options):
+            parts = [(0, 1, "改善した発話"), (1, 2.2, "隣と重なる末尾")] if partial else [(0, 2.7, "全体が隣と重なる発話")]
+            return [SimpleNamespace(
+                start=a, end=b, text=text, avg_logprob=-0.2, no_speech_prob=0.1, compression_ratio=1.0, seek=0,
+            ) for a, b, text in parts], None
+
+    def align(model, window, segments, language, clips):
+        return [[dict(word=s.text, start=s.start, end=s.end)] for s in segments]
+
+    monkeypatch.setattr(worker, "_seed_sampling", lambda: None)
+    monkeypatch.setattr(worker, "_align_words", align)
+    kept, stats = worker._retry_regions(
+        Model(), np.zeros(16000 * 3, dtype=np.float32), "ja", {}, [(0, 3)], raw, raw.copy(), aligned, True,
+    )
+    assert (stats["attempts"], stats["rejected"], stats["replaced"]) == ((1, 1, 1) if partial else (2, 2, 0))
+    assert aligned[1:3] == before[1:3]
+    assert aligned[0] == (() if partial else before[0])
+    cues = refine_cue_times(kept, tuple(word for group in aligned for word in group), [(0, 3)])
+    assert [c["text"] for c in cues] == ["改善した発話" if partial else "最初の発話", "元の末尾", "隣の発話"]
+    assert [(c["start_ms"], c["end_ms"]) for c in cues] == [(0, 1000), (1000, 2000), (2000, 3000)]
 
 
 def test_worker_retry_shifts_the_window_and_salvages_before_the_loop(monkeypatch):

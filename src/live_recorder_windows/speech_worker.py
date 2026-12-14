@@ -202,7 +202,7 @@ def _retry_regions(
     採否は片ごと（`accept_retry`）。反復の手前だけを残すには語時刻が要るため、判定の前に整列する。
     置き換えた本文も、本文を固定した整列の語時刻を持つ。`aligned` は区切り番号ごとの語で、追記・消去する。
     """
-    from live_recorder_windows.speech_quality import accept_retry, retry_regions
+    from live_recorder_windows.speech_quality import accept_retry, protect_retry, retry_regions
 
     began = time.perf_counter()
     regions = retry_regions(raw, kept, clips)
@@ -248,6 +248,8 @@ def _retry_regions(
                     candidates.append(replace(_segment_cue(seg, bounds, position), words=words))
             replaced = [cue for cue in kept if cue.segment in region.segments]
             accepted, removed = accept_retry(region, replaced, candidates)
+            if accepted:
+                accepted, removed = protect_retry(region, kept, accepted, removed)
             texts = {cue.segment: cue.text for cue in candidates}
             stats["rejected"] += len(candidates) - len(accepted)
             if not accepted:
