@@ -6,6 +6,7 @@ from urllib.parse import urlsplit
 
 from requests.adapters import HTTPAdapter
 from streamlink import Streamlink
+from streamlink import logger as sl_logger
 from streamlink.stream.hls import HLSStream
 
 
@@ -22,7 +23,17 @@ class LoopbackAdapter(HTTPAdapter):
         return super().send(request, **kwargs)
 
 
+def _configure_logging(level: str) -> None:
+    """stderr の各行へ発生時刻を付ける。親は警告・エラー行を録画の区間と結び付けてログへ残す。"""
+    sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
+    sl_logger.basicConfig(
+        stream=sys.stderr, level=level, format="{asctime} [{name}][{levelname}] {message}",
+        datefmt="%Y-%m-%dT%H:%M:%S%z", style="{",
+    )
+
+
 def copy_local_fixture(url: str, timeout: int) -> None:
+    _configure_logging("warning")
     parts = urlsplit(url)
     if parts.scheme != "http" or parts.hostname != "127.0.0.1" or not parts.port:
         raise ValueError("Unsupported local fixture source")
@@ -35,6 +46,7 @@ def copy_local_fixture(url: str, timeout: int) -> None:
 
 
 def copy_twitcasting(url: str, movie_id: str, quality: str, timeout: int) -> None:
+    _configure_logging("warning")
     parts = urlsplit(url)
     if parts.scheme != "https" or parts.netloc != "twitcasting.tv":
         raise ValueError("Unsupported source")
@@ -59,14 +71,12 @@ def copy_twitcasting(url: str, movie_id: str, quality: str, timeout: int) -> Non
 
 
 def copy_tiktok(url: str, quality: str, timeout: int, stream_id: str = "", room_id: str = "") -> None:
-    from streamlink import logger as sl_logger
-
     from .capture import same_tiktok_live
 
     parts = urlsplit(url)
     if parts.scheme != "https" or parts.netloc != "www.tiktok.com" or not parts.path.startswith("/@") or not parts.path.endswith("/live"):
         raise ValueError("Unsupported TikTok source")
-    sl_logger.basicConfig(stream=sys.stderr, level="info")
+    _configure_logging("info")
     session = Streamlink({
         "stream-timeout": timeout, "stream-segment-attempts": 1, "http-timeout": timeout,
     })

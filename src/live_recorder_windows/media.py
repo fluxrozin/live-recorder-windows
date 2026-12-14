@@ -5,12 +5,14 @@ import math
 import os
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unicodedata
+from collections import deque
 from contextlib import suppress
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -18,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .comment_srt import TimelineShift
+from .comment_srt import MediaGap, TimelineShift
 from .configuration import configured_path
 from .files import checked_local_path, file_identity, publish_new
 
@@ -299,11 +301,13 @@ class MediaTools:
         checkpoints: list[tuple[int, int]] | None = None,
         first_wall_ms: int | None = None,
         last_write_ms: int | None = None,
+        gaps_out: list[MediaGap] | None = None,
     ) -> tuple[list[TimelineShift], int]:
         """区分補正点と、録画先頭のまとめ取得量（head lead、ミリ秒）を同じパケット列から求める。
 
         head lead は書込チェックポイントとrawパケットのPTSで実測できたときだけ正の値になる。
         区分補正の書込差判定は、head lead を差し引いた開始時刻で計算し直してから行う。
+        `gaps_out` には、確定MP4が時刻を保ったまま媒体を欠いている区間（前方のPTS飛び）を足す。
         """
         if duration_ms <= 0:
             return [], 0
@@ -311,6 +315,8 @@ class MediaTools:
         if packets is None:
             return [], 0
         raw_packets, mp4_packets = packets
+        if gaps_out is not None:
+            gaps_out.extend(_detect_media_gaps(mp4_packets, duration_ms=duration_ms))
         head_lead = 0
         if first_wall_ms is not None and checkpoints:
             head_lead = _head_lead_from_packets(_trim_raw_packets(raw_packets, trim_seconds), checkpoints, first_wall_ms)
@@ -676,6 +682,8 @@ _CHECKPOINT_INTERVAL_SECONDS = 1.0
 _CHECKPOINT_MAX_ITEMS = 20_000
 _PTS_DISCONT_THRESHOLD_SECONDS = 0.5
 _MIN_TIMELINE_SHIFT_MS = 1_000
+# 通常のパケット間隔に上乗せして、これ以上空いた箇所を欠落として記録する（暫定値）。
+_MIN_MEDIA_GAP_SECONDS = 1.0
 _MIN_HEAD_LEAD_MS = 1_000
 _MAX_HEAD_LEAD_MS = 120_000
 # 上限より長く見ることで、上限を超える一括書込を上限値として誤採用しない。
@@ -852,6 +860,29 @@ def _detect_shifts_from_packets(
     return merged
 
 
+def _detect_media_gaps(packets: list[tuple[float, int | None]], *, duration_ms: int) -> list[MediaGap]:
+    """確定MP4のパケット時刻列から、前方へ飛んで媒体が欠けている区間を返す。
+
+    PTS順に並べ、隣り合う間隔が通常の間隔（中央値）より `_MIN_MEDIA_GAP_SECONDS` 以上長い箇所を採る。
+    開始は直前のパケットに通常の間隔を足した位置、終了は次のパケットの位置。
+    位置は確定MP4のPTS（再生位置）そのもので、0秒より前の捨てパケットは範囲外とする。
+    """
+    stamps = sorted(stamp for stamp, _ in packets)
+    steps = [after - before for before, after in zip(stamps, stamps[1:]) if after > before]
+    if not steps:
+        return []
+    spacing = statistics.median(steps)
+    gaps = []
+    for before, after in zip(stamps, stamps[1:]):
+        if after - before - spacing < _MIN_MEDIA_GAP_SECONDS:
+            continue
+        start_ms = max(0, round((before + spacing) * 1000))
+        end_ms = min(duration_ms, round(after * 1000))
+        if start_ms < end_ms:
+            gaps.append(MediaGap(start_ms, end_ms))
+    return gaps
+
+
 def child_environment() -> dict[str, str]:
     allowed = {"SYSTEMROOT", "WINDIR", "PATH", "TEMP", "TMP", "SYSTEMDRIVE", "COMSPEC", "USERPROFILE", "APPDATA", "LOCALAPPDATA"}
     return {key: value for key, value in os.environ.items() if key.upper() in allowed}
@@ -867,6 +898,50 @@ _STDERR_MARKERS = (
 _SECRET_WORD_RE = re.compile(
     r"(?i)[\w.+/=-]{0,80}(?:secret|token|password|cookie|authorization|api[_-]?key)[\w.+/=-]*",
 )
+# urllib3 の失敗文はスキームの無いパス（`url: /...?sign=...`）を出すため、URL置換とは別に伏せる。
+_RELATIVE_URL_RE = re.compile(r"(?i)(url:\s*)/\S+")
+_QUERY_STRING_RE = re.compile(r"\?[^\s\"'<>()]*=[^\s\"'<>()]*")
+# streamlink子（streamlink_child._configure_logging）が付ける行頭の時刻と出力元。
+_CHILD_TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{4} ", re.MULTILINE)
+_CHILD_WARNING_RE = re.compile(
+    r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{4}) \[([\w.]+)\]\[(?:warning|error|critical)\] (.*)",
+)
+# 1回の取得で残す行数の上限。最初の症状と終了直前の症状を両方残す。
+_CHILD_WARNING_HEAD = 20
+_CHILD_WARNING_TAIL = 20
+_CHILD_WARNING_CHARS = 300
+
+
+def _mask_diagnostic(text: str) -> str:
+    from .logs import redact_diagnostic
+
+    masked = _RELATIVE_URL_RE.sub(r"\1[REDACTED URL]", redact_diagnostic(text))
+    return _SECRET_WORD_RE.sub("[REDACTED]", _QUERY_STRING_RE.sub("?[REDACTED]", masked))
+
+
+def _child_warnings(handle) -> tuple[list[dict], int]:
+    """子の stderr にある streamlink の警告・エラー行を、秘匿して件数を限って返す。
+
+    戻り値は（発生時刻・出力元・本文の一覧、上限で省いた行数）。
+    """
+    handle.seek(0)
+    head: list[tuple[str, ...]] = []
+    tail: deque[tuple[str, ...]] = deque(maxlen=_CHILD_WARNING_TAIL)
+    total = 0
+    while line := handle.readline(8192):
+        match = _CHILD_WARNING_RE.match(line.decode("utf-8", errors="replace").rstrip())
+        if match is None:
+            continue
+        total += 1
+        if len(head) < _CHILD_WARNING_HEAD:
+            head.append(match.groups())
+        else:
+            tail.append(match.groups())
+    kept = [
+        {"at": at, "source": source, "message": _mask_diagnostic(message)[:_CHILD_WARNING_CHARS]}
+        for at, source, message in (*head, *tail)
+    ]
+    return kept, total - len(kept)
 
 
 def _stderr_tail(handle, limit: int = 16384) -> bytes:
@@ -879,9 +954,7 @@ def _stderr_tail(handle, limit: int = 16384) -> bytes:
 
 def _summarize_stderr(raw: bytes) -> str:
     # 生のURLと認証情報は残さない。判別できる失敗文は、伏せたうえで残す。
-    from .logs import redact_diagnostic
-
-    text = raw.decode("utf-8", errors="replace")
+    text = _CHILD_TIMESTAMP_RE.sub("", raw.decode("utf-8", errors="replace"))
     lowered = text.lower()
     prefix = ""
     statuses = re.findall(r"\b([45]\d\d)\s+((?:Client|Server) Error)\b", text, flags=re.IGNORECASE)
@@ -893,7 +966,7 @@ def _summarize_stderr(raw: bytes) -> str:
             if marker in lowered:
                 prefix = summary
                 break
-    masked = _SECRET_WORD_RE.sub("[REDACTED]", redact_diagnostic(text))
+    masked = _mask_diagnostic(text)
     lines = [line.strip() for line in masked.splitlines() if line.strip()]
     detail = lines[-1][:240] if lines else ""
     if not prefix:
@@ -1015,7 +1088,10 @@ def capture_stream(
                     return_code = process.poll()
                 stderr_summary = _summarize_stderr(_stderr_tail(diagnostics))
                 if diagnostics_out is not None:
+                    warnings, omitted = _child_warnings(diagnostics)
                     diagnostics_out.update({
+                        "warnings": warnings,
+                        "warnings_omitted": omitted,
                         "return_code": return_code,
                         "bytes_written": previous_size,
                         "timed_out": timed_out,

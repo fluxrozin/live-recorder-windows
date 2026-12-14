@@ -142,12 +142,20 @@ def record_gap(
     started_at: str | None = None, ended_at: str | None = None,
 ) -> None:
     """欠損・中断区間を追記する（後続成功で既存欠損を消さない）。"""
-    now = datetime.now(UTC).isoformat()
     with engine.begin() as connection:
-        connection.execute(collection_gaps.insert().values(
-            session_id=session_id, job_kind=job_kind, gap_kind=gap_kind,
-            started_at=started_at, ended_at=ended_at, reason=stored_reason(reason), created_at=now,
-        ))
+        insert_gap(connection, session_id=session_id, job_kind=job_kind, gap_kind=gap_kind, reason=reason,
+                   started_at=started_at, ended_at=ended_at)
+
+
+def insert_gap(
+    connection, *, session_id: str, job_kind: str, gap_kind: str, reason: str,
+    started_at: str | None = None, ended_at: str | None = None,
+) -> None:
+    """`record_gap` と同じ追記を、呼び出し側の取引の中で行う。"""
+    connection.execute(collection_gaps.insert().values(
+        session_id=session_id, job_kind=job_kind, gap_kind=gap_kind, started_at=started_at, ended_at=ended_at,
+        reason=stored_reason(reason), created_at=datetime.now(UTC).isoformat(),
+    ))
 
 
 def list_gaps(engine, session_id: str) -> list[dict]:

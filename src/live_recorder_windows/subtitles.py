@@ -40,6 +40,7 @@ from .comment_srt import (
     _timecode,
     assign_comments,
     media_to_wall_offset,
+    parse_media_gap_reason,
     parse_timeline_shifts,
     place_comments,
     render_assigned,
@@ -3770,6 +3771,15 @@ class SubtitlePipeline:
             siblings, coverage = self._sibling_segments(connection, seg["session_id"])
             session_active = self._session_has_active_extended_ass(connection, seg["session_id"])
             restore_samples = _restorable_samples(connection, seg["session_id"])
+            media_gaps = [
+                {"start_ms": gap.start_ms, "end_ms": gap.end_ms}
+                for segment_no, gap in filter(None, map(parse_media_gap_reason, connection.execute(
+                    sa.select(collection_gaps.c.reason).where(
+                        collection_gaps.c.session_id == seg["session_id"], collection_gaps.c.job_kind == "recording",
+                    ).order_by(collection_gaps.c.id.asc())
+                ).scalars()))
+                if segment_no == seg["segment_no"]
+            ]
         try:
             started = datetime.fromisoformat(seg["started_at"])
         except ValueError:
@@ -3947,6 +3957,7 @@ class SubtitlePipeline:
             "received_fallback": received_fallback,
             "outside": outside,
             "gap_excluded": gap_excluded,
+            "media_gaps": media_gaps,
             "saved_offset": saved_offset,
             "preview_offset": saved_offset if preview_offset is None else preview_offset,
             "timeline_shifts": [

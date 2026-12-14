@@ -30,7 +30,13 @@ from .capture import (
     same_tiktok_live,
     tiktok_identity,
 )
-from .comment_srt import SegmentClock, assign_comments, segment_clock_from_row, segments_with_comments
+from .comment_srt import (
+    SegmentClock,
+    assign_comments,
+    parse_media_gap_reason,
+    segment_clock_from_row,
+    segments_with_comments,
+)
 from .database import broadcasts, collection_gaps, comments, segments, sessions, streamers
 from .logs import redact_diagnostic
 from .media_ops import legacy_ass_files
@@ -1225,6 +1231,11 @@ class Recorder:
         assignment = assign_comments(comment_rows, clocks)
         value["comment_excluded"] = assignment.excluded
         value["gaps"] = [dict(g._mapping) for g in gaps]
+        for gap in value["gaps"]:
+            parsed = parse_media_gap_reason(gap["reason"])
+            gap["media"] = None if parsed is None else {
+                "segment_no": parsed[0], "start_ms": parsed[1].start_ms, "end_ms": parsed[1].end_ms,
+            }
         value["comments"] = total
         with self.lock:
             active = self.active.get(session_id)

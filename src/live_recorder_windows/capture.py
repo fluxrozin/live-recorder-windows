@@ -10,7 +10,7 @@ import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 import sqlalchemy as sa
 from sqlalchemy.dialects.sqlite import insert
 
-from .comment_srt import dump_timeline_shifts
+from .comment_srt import MediaGap, dump_timeline_shifts, media_gap_reason, media_to_wall_offset
 from .database import app_state, broadcasts, comments, segments, sessions, streamers
 from .files import (
     checked_local_path,
@@ -45,6 +45,7 @@ from .media import (
 from .retry_budget import (
     budget_owner_key,
     get_budget,
+    insert_gap,
     is_auto_recording_blocked,
     record_backoff,
     record_gap,
@@ -748,6 +749,8 @@ def run_capture(
                     if _wait_for_live(recheck_live, stop, deadline, delay, settings) is True:
                         continue
                 break
+            finally:
+                _log_stream_warnings(diag, identifier, seg_id)
             wall_end = datetime.now(UTC).isoformat()
             if first is not None and raw.is_file() and raw.stat().st_size > 0:
                 try:
@@ -965,6 +968,20 @@ def run_capture(
             on_converged(identifier)
 
 
+def _log_stream_warnings(diag: dict, session_id: str, seg_id: str) -> None:
+    """録画が正常に終わっても、途中の streamlink の警告・エラーを区間と結び付けて残す。"""
+    for item in diag.get("warnings") or ():
+        logger.warning(
+            "streamlink warning session=%s segment=%s at=%s source=%s detail=%s",
+            session_id, seg_id, item["at"], item["source"], item["message"],
+        )
+    if diag.get("warnings_omitted"):
+        logger.warning(
+            "streamlink warnings omitted session=%s segment=%s count=%d",
+            session_id, seg_id, diag["warnings_omitted"],
+        )
+
+
 def _output_occupied(folder: Path, filename: str) -> bool:
     """動画名に加え、同じ語幹の字幕（拡張ASS時の `_normal.ass`・旧名の `_extended.ass` を含む）があるときも衝突とみなす。"""
     stem = filename.rsplit(".", 1)[0]
@@ -987,6 +1004,7 @@ def finalize_segment_media(
         raise ValueError("録画一時ファイルの所有世代が変わりました")
     budget = FinalizationBudget(time.monotonic() + float(policy["finalize_timeout_seconds"]), capture_stop)
     timeline_shifts = []
+    media_gaps: list[MediaGap] = []
     head_lead_ms = 0
     with pin_media_input(raw, raw_identity):
         trim = 0.0
@@ -1017,6 +1035,7 @@ def finalize_segment_media(
                     duration_ms=duration_ms, trim_seconds=trim, checkpoints=write_checkpoints,
                     first_wall_ms=int(round((first + trim) * 1000)),
                     last_write_ms=int(round(last_write * 1000)) if last_write else None,
+                    gaps_out=media_gaps,
                 )
             elif hasattr(tools, "detect_timeline_shifts"):
                 timeline_shifts = tools.detect_timeline_shifts(
@@ -1048,6 +1067,7 @@ def finalize_segment_media(
             if not codec or not duration_ms or file_identity(raw) != raw_identity:
                 raise
             publish_from, identity = raw, raw_identity
+            media_gaps.clear()  # 調べたのは公開しない変換候補なので、欠落の記録には使わない。
             kind = {part.strip().lower() for part in (file_format or "").split(",")}
             ext = ".flv" if "flv" in kind else ".ts"
             filename = filename[:-4] + ext if filename.endswith(".mp4") else filename + ext
@@ -1061,9 +1081,11 @@ def finalize_segment_media(
     if head_lead_ms:
         sync_method += "_head_burst_measured"
     logger.info(
-        "segment timeline seg_id=%s duration_ms=%s head_lead_ms=%d write_delta_ms=%s shifts=%d shift_total_ms=%d detail=%s",
+        "segment timeline seg_id=%s duration_ms=%s head_lead_ms=%d write_delta_ms=%s shifts=%d shift_total_ms=%d "
+        "media_gaps=%d media_gap_total_ms=%d detail=%s",
         seg_id, duration_ms, head_lead_ms, delta_ms if delta_ms is not None else "unknown",
         len(timeline_shifts), sum(item.wall_gap_ms for item in timeline_shifts),
+        len(media_gaps), sum(item.end_ms - item.start_ms for item in media_gaps),
         format_write_delta(delta_ms) or "unknown",
     )
     with engine.connect() as connection:
@@ -1096,6 +1118,18 @@ def finalize_segment_media(
                 sync_method=sync_method, head_lead_ms=head_lead_ms or None,
                 size_bytes=publish_from.stat().st_size, wall_ended_at=wall_end,
             ))
+            # 公開状態への移行と同じ取引で残す。公開だけ後で回復した場合も欠落が失われない。
+            if media_gaps:
+                segment_no = connection.scalar(sa.select(segments.c.segment_no).where(segments.c.id == seg_id))
+                for gap in media_gaps:
+                    started_at, ended_at = (
+                        (first_media + timedelta(milliseconds=media_to_wall_offset(value, timeline_shifts))).isoformat()
+                        for value in (gap.start_ms, gap.end_ms)
+                    )
+                    insert_gap(
+                        connection, session_id=session_id, job_kind="recording", gap_kind="confirmed",
+                        reason=media_gap_reason(int(segment_no or 1), gap), started_at=started_at, ended_at=ended_at,
+                    )
         publish_media(publish_from, destination, identity)
         _accept_published_segment(engine, seg_id, raw, raw_identity, publish_from)
     return destination

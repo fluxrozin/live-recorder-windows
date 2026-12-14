@@ -21,6 +21,7 @@ from .ass_layout import (
 from .ass_layout import (
     format_ass_cs as _format_ass_cs,
 )
+from .comment_srt import MEDIA_GAP_REASON
 
 EXTENDED_ASS_FORMAT_VERSION = "extended-ass-v1"
 _ASS_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -300,10 +301,15 @@ def _header_comments(meta: ExtendedAssMeta, speech_events: list[ExtendedSpeechEv
             f"outside={int(meta.outside_comment_count)} gap_excluded={int(meta.gap_excluded_comment_count)}"
         ),
         "; received_fallback は区間内で受信時刻を代用した件数。",
-        "; outside は範囲外の件数。そのうち gap_excluded は欠落区間で除外した件数。",
+        "; outside は範囲外の件数。そのうち gap_excluded は timeline_shifts の欠落区間で除外した件数。",
         ";",
         "; 録画・コメント収集の欠落記録",
     ])
+    if any(str(gap.get("reason", "")).startswith(MEDIA_GAP_REASON + ":") for gap in meta.collection_gaps):
+        lines.append(
+            "; media_gap は録画ファイル内で映像・音声が欠けた区間（segment_no の区間の媒体時刻ミリ秒）。"
+            "時刻は保たれているためコメントは除外しない。この間の発話は記録されていない。"
+        )
     if meta.collection_gaps:
         for gap in meta.collection_gaps:
             ended = gap.get("ended_at") or "unconfirmed_end"

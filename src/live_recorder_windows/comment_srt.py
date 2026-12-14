@@ -22,6 +22,30 @@ class TimelineShift:
     kind: str
 
 
+MEDIA_GAP_REASON = "media_gap"
+_MEDIA_GAP_REASON_RE = re.compile(MEDIA_GAP_REASON + r":segment_no=(\d+):media_ms=(\d+)-(\d+)")
+
+
+@dataclass(frozen=True)
+class MediaGap:
+    """確定媒体が時刻を保ったまま映像・音声を欠いている区間（媒体時刻、ミリ秒）。"""
+
+    start_ms: int
+    end_ms: int
+
+
+def media_gap_reason(segment_no: int, gap: MediaGap) -> str:
+    """`collection_gaps.reason` に残す形。台帳に区間の列が無いため、区間番号と媒体時刻を理由へ含める。"""
+    return f"{MEDIA_GAP_REASON}:segment_no={segment_no}:media_ms={gap.start_ms}-{gap.end_ms}"
+
+
+def parse_media_gap_reason(reason: str | None) -> tuple[int, MediaGap] | None:
+    match = _MEDIA_GAP_REASON_RE.fullmatch(reason or "")
+    if match is None:
+        return None
+    return int(match[1]), MediaGap(int(match[2]), int(match[3]))
+
+
 def parse_timeline_shifts(raw: str | None) -> tuple[TimelineShift, ...]:
     """DB保存JSONから妥当な区分補正点一覧を媒体時刻昇順で復元する。"""
     if not raw:
