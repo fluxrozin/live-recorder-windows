@@ -503,7 +503,7 @@ def _restore_attrs(html: str) -> tuple[list[dict], str]:
     import re
 
     raw = re.search(r"data-restore-samples='([^']*)'", html).group(1)
-    stale = re.search(r'data-restore-stale="(\d)"', html).group(1)
+    stale = re.search(r'data-restore-stale="([\d,]*)"', html).group(1)
     return json.loads(html_lib.unescape(raw)), stale
 
 
@@ -533,7 +533,7 @@ def test_viewer_passes_latest_attempt_samples_when_generation_matches(tmp_path):
         items, stale = _restore_attrs(html)
         # 別区間のサンプル（segment_no あり）は入れず、cue番号順に並ぶ
         assert [item["cue_id"] for item in items] == [1, 2]
-        assert stale == "0"
+        assert stale == ""
         assert {"start_label", "end_label", "duration_ms", "overlaps", "short", "excerpt"} <= set(items[0])
     finally:
         engine.dispose()
@@ -543,7 +543,7 @@ def test_viewer_does_not_restore_samples_of_other_generation(tmp_path):
     engine, html = _restore_html(tmp_path, 18246, {"speech_generation": "9-9", "cue_ids": [1, 2]})
     try:
         items, stale = _restore_attrs(html)
-        assert items == [] and stale == "1"
+        assert items == [] and stale == "1"  # 区間1の世代が違う
     finally:
         engine.dispose()
 
@@ -551,7 +551,7 @@ def test_viewer_does_not_restore_samples_of_other_generation(tmp_path):
 def test_viewer_without_attempt_samples_restores_nothing(tmp_path):
     engine, html = _restore_html(tmp_path, 18247, {"speech_generation": "CURRENT", "cue_ids": []}, state="none")
     try:
-        assert _restore_attrs(html) == ([], "0")
+        assert _restore_attrs(html) == ([], "")
     finally:
         engine.dispose()
 
@@ -560,7 +560,7 @@ def test_app_js_prefers_tab_store_and_respects_cleared_mark():
     from pathlib import Path
 
     js = (Path(__file__).parents[1] / "src/live_recorder_windows/webui/static/js/app.js").read_text(encoding="utf-8")
-    body = js.split("function currentSamples(meta)", 1)[1].split("function formatSec", 1)[0]
+    body = js.split("function assSamples(meta)", 1)[1].split("function voiceSamples", 1)[0]
     # タブの選択（stored）が無いときだけ復元し、空にした印があれば復元しない
-    assert body.index("if (!stored)") < body.index("isSampleCleared") < body.index("meta.restoreItems")
-    assert "return normalizeSamples(stored.items)" in body
+    assert body.index("if (!stored)") < body.index("isSampleCleared()") < body.index("meta.restoreItems")
+    assert "const kept = stored.items.filter(isCurrent)" in body

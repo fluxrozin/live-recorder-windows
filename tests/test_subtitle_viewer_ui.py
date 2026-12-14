@@ -454,7 +454,7 @@ def test_work_panel_tabs_choose_cues_independently_and_register_only_heard_ones(
     from playwright.sync_api import expect, sync_playwright
 
     service, engine, recording = _make_service(tmp_path, browser_port)
-    _seed_segment(engine, recording, srt_text=SAMPLE_SRT)
+    _, generation, _ = _seed_segment(engine, recording, srt_text=SAMPLE_SRT)
     streamer_id = _add_streamer(engine)
     monkeypatch.setattr(service.models, "is_ready", lambda name: True)
     created = TestClient(service.app, base_url=f"http://127.0.0.1:{browser_port}").post(
@@ -483,12 +483,13 @@ def test_work_panel_tabs_choose_cues_independently_and_register_only_heard_ones(
             try:
                 page = browser.new_page()
                 errors: list[str] = []
-                posted: dict[str, list[int]] = {}
+                posted: dict[str, list] = {}
                 page.on("pageerror", lambda exc: errors.append(str(exc)))
                 page.route("**/preview?*", lambda route: route.fulfill(body=sound.getvalue(), content_type="audio/wav"))
 
                 def capture(route):
-                    posted[route.request.url.rsplit("/", 1)[-1]] = route.request.post_data_json["cue_ids"]
+                    name = route.request.url.rsplit("/", 1)[-1]
+                    posted[name] = route.request.post_data_json["samples" if name == "ass" else "cue_ids"]
                     route.fulfill(json={"accepted": [], "rejected": []})
 
                 page.route(f"**/api/v1/segments/{seg}/voice-samples", capture)
@@ -514,7 +515,7 @@ def test_work_panel_tabs_choose_cues_independently_and_register_only_heard_ones(
                 expect(page.locator('[data-work-tab="ass"]')).to_be_focused()
                 page.locator("[data-work-return]").press("Enter")
                 expect(row(4)).to_be_focused()
-                expect(page.locator('[data-sample-list="ass"] [data-sample-remove="4"]')).to_have_attribute("aria-label", "候補 cue#4 を取り消し")
+                expect(page.locator('[data-sample-list="ass"] [data-sample-remove="4"]')).to_have_attribute("aria-label", "候補 区間1 cue#4 を取り消し")
                 expect(page.locator('[data-sample-list="ass"] [data-sample-cue="3"]')).not_to_contain_text("未試聴")
                 expect(page.locator('[data-sample-list="ass"] [data-sample-cue="3"]')).not_to_contain_text("試聴済み")
                 expect(count("voice")).to_have_text("0")
@@ -568,7 +569,7 @@ def test_work_panel_tabs_choose_cues_independently_and_register_only_heard_ones(
                 expect(count("voice")).to_have_text("0")
                 page.locator("[data-generate-extended-ass]").first.click()
                 wait_for(lambda: len(posted) == 2, 5, "requests were not sent")
-                assert posted == {"voice-samples": [1], "ass": [3]}
+                assert posted == {"voice-samples": [1], "ass": [{"segment_id": seg, "cue_id": 3, "speech_generation": generation}]}
                 assert errors == []
             finally:
                 browser.close()

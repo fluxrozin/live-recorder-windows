@@ -12,7 +12,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import sqlalchemy as sa
+from starlette.testclient import TestClient
 
 from live_recorder_windows import extended_ass_audio, extended_ass_worker, subtitles
 from live_recorder_windows.database import segments
@@ -22,6 +24,8 @@ from live_recorder_windows.extended_ass_worker import run_worker_pipeline
 from live_recorder_windows.files import file_identity
 from live_recorder_windows.subtitles import _cut_wav, sample_label
 from test_extended_ass_stage3 import _install_fake_ready_models, _make_service, _seed_recording
+from test_review_b_fixes import _serve
+from test_web import wait_for
 
 SID, SEG1, SEG2, SEG3 = "a" * 32, "b" * 32, "c" * 32, "d" * 32
 
@@ -264,3 +268,255 @@ def test_external_samples_do_not_reload_models(tmp_path, monkeypatch):
     monkeypatch.setattr(extended_ass_worker, "_shared_sessions", nullcontext)
     assert run_worker_pipeline(wav, request, reasr_fn=lambda *_a, **_k: []) == shared
     assert loads.count("py.onnx") == 6 and loads.count("ws.onnx") == 6
+
+
+OTHER_SID, OTHER_SEG = "e" * 32, "f" * 32
+
+
+def _generation(engine, seg_id: str) -> str:
+    with engine.connect() as conn:
+        return conn.scalar(sa.select(segments.c.transcript_generation).where(segments.c.id == seg_id))
+
+
+def _sample(engine, seg_id: str, cue_id: int, generation: str | None = None) -> dict:
+    return {"segment_id": seg_id, "cue_id": cue_id, "speech_generation": generation or _generation(engine, seg_id)}
+
+
+def _cross_service(tmp_path, port):
+    """区間1（2発話）・区間2・区間3（各1発話）の録画。"""
+    service, engine, recording = _make_service(tmp_path, port)
+    _, gen = _seed_recording(engine, recording, session_id=SID, segment_id=SEG1)
+    _add_segment(engine, recording, SEG2, 2)
+    _add_segment(engine, recording, SEG3, 3)
+    _install_fake_ready_models(service.models)
+    service.settings["subtitles"]["speech"]["speech_device"] = "cpu"
+    return service, engine, recording, gen
+
+
+def _brief(items: list[dict]) -> list[tuple[int, int]]:
+    return [(item["segment_no"], item["cue_id"]) for item in items]
+
+
+def test_cross_segment_samples_are_split_into_own_and_external_per_target(tmp_path):
+    service, engine, _, gen = _cross_service(tmp_path, 18331)
+    try:
+        chosen = [_sample(engine, SEG2, 1), _sample(engine, SEG1, 2)]
+        service.subtitles.request_extended_ass(SEG1, speech_generation_id=gen, samples=chosen, all_segments=True)
+        snaps = {seg: _snapshot(engine, seg)[1] for seg in (SEG1, SEG2, SEG3)}
+        assert [snaps[seg]["cue_ids"] for seg in (SEG1, SEG2, SEG3)] == [[2], [1], []]
+        assert [_brief(snaps[seg]["external_samples"]) for seg in (SEG1, SEG2, SEG3)] == [
+            [(2, 1)], [(1, 2)], [(1, 2), (2, 1)],
+        ]
+        borrowed = snaps[SEG1]["external_samples"][0]
+        assert borrowed["segment_id"] == SEG2 and borrowed["speech_generation"] == _generation(engine, SEG2)
+        assert borrowed["overlaps_other_cue"] is False
+        # 自区間は区間番号なし、別区間は区間番号つきで参照サンプルに並ぶ
+        assert [(s.get("segment_no"), s["cue_id"]) for s in snaps[SEG1]["samples"]] == [(None, 2), (2, 1)]
+        keys = [item["key"] for seg in (SEG1, SEG2) for item in snaps[seg]["external_samples"]]
+        assert min(keys) > subtitles.EXTERNAL_SAMPLE_KEY_BASE
+    finally:
+        engine.dispose()
+
+
+def test_single_generation_can_use_only_other_segment_samples(tmp_path):
+    service, engine, _, _gen = _cross_service(tmp_path, 18332)
+    try:
+        with engine.connect() as conn:
+            video1 = conn.scalar(sa.select(segments.c.path).where(segments.c.id == SEG1))
+        service.subtitles.request_extended_ass(
+            SEG2, speech_generation_id=_generation(engine, SEG2), samples=[_sample(engine, SEG1, 1)],
+        )
+        assert _snapshot(engine, SEG1)[0] != "pending" and _snapshot(engine, SEG3)[0] != "pending"
+        seen: list[dict] = []
+        service.subtitles.extended_ass_worker_fn = lambda _video, req: seen.append(req) or ("failed", None, "x")
+        service.subtitles._run_extended_ass_for_segment(SEG2)
+        assert seen[0]["sample_ids"] == []
+        assert [(e["video"], e["start_ms"], e["end_ms"]) for e in seen[0]["external_samples"]] == [(video1, 200, 1200)]
+    finally:
+        engine.dispose()
+
+
+def test_target_without_own_samples_is_still_checked_on_accept(tmp_path):
+    service, engine, _, _gen = _cross_service(tmp_path, 18336)
+    try:
+        with engine.connect() as conn:
+            video2 = Path(conn.scalar(sa.select(segments.c.path).where(segments.c.id == SEG2)))
+        video2.unlink()
+        with pytest.raises(RuntimeError, match="元の録画を利用できません"):
+            service.subtitles.request_extended_ass(
+                SEG2, speech_generation_id=_generation(engine, SEG2), samples=[_sample(engine, SEG1, 1)],
+            )
+        assert all(_snapshot(engine, seg)[0] != "pending" for seg in (SEG1, SEG2, SEG3))
+    finally:
+        engine.dispose()
+
+
+def test_cross_segment_sample_rejects_stale_busy_and_foreign_segments(tmp_path):
+    service, engine, recording, gen = _cross_service(tmp_path, 18333)
+    try:
+        _seed_recording(engine, recording / "other", session_id=OTHER_SID, segment_id=OTHER_SEG)
+
+        def request(*chosen):
+            service.subtitles.request_extended_ass(SEG1, speech_generation_id=gen, samples=list(chosen))
+
+        with pytest.raises(RuntimeError, match="区間2 音声字幕が更新されました"):
+            request(_sample(engine, SEG1, 1), _sample(engine, SEG2, 1, "9-9"))
+        with pytest.raises(ValueError, match="この録画の保存済み区間の発話ではありません"):
+            request(_sample(engine, OTHER_SEG, 1))
+        with pytest.raises(ValueError, match="この録画の保存済み区間の発話ではありません"):
+            request({"segment_id": "9" * 32, "cue_id": 1, "speech_generation": "1-1"})
+        with pytest.raises(ValueError, match="区間2 cue#7 が見つかりません"):
+            request(_sample(engine, SEG2, 7))
+        chosen = _sample(engine, SEG2, 1)
+        with engine.begin() as conn:
+            conn.execute(segments.update().where(segments.c.id == SEG2).values(speech_state="running"))
+        with pytest.raises(RuntimeError, match="区間2の音声またはコメント字幕の処理"):
+            request(chosen)
+        assert all(_snapshot(engine, seg)[0] != "pending" for seg in (SEG1, SEG2, SEG3))
+    finally:
+        engine.dispose()
+
+
+def test_api_accepts_samples_and_validates_their_shape(tmp_path):
+    service, engine, recording, gen = _cross_service(tmp_path, 18334)
+    try:
+        _seed_recording(engine, recording / "other", session_id=OTHER_SID, segment_id=OTHER_SEG)
+        client = TestClient(service.app, base_url="http://127.0.0.1:18334")
+        url = f"/api/v1/segments/{SEG1}/ass"
+        headers = {"X-CSRF-Token": service.csrf}
+        good = _sample(engine, SEG2, 1)
+        for body in (
+            {"speech_generation": gen},
+            {"speech_generation": gen, "samples": [good], "cue_ids": [1]},
+            {"speech_generation": gen, "samples": []},
+            {"speech_generation": gen, "samples": [good, good]},
+            {"speech_generation": gen, "samples": [{**good, "cue_id": True}]},
+            {"speech_generation": gen, "samples": [{**good, "extra": 1}]},
+            {"speech_generation": gen, "samples": [{**good, "segment_id": "../x"}]},
+            {"speech_generation": gen, "samples": [{**good, "speech_generation": "bad"}]},
+            {"speech_generation": gen, "samples": [_sample(engine, OTHER_SEG, 1)]},
+        ):
+            assert client.post(url, json=body, headers=headers).status_code == 422, body
+        stale = {"speech_generation": gen, "samples": [{**good, "speech_generation": "9-9"}]}
+        assert client.post(url, json=stale, headers=headers).status_code == 409
+        accepted = client.post(url, json={"speech_generation": gen, "samples": [good]}, headers=headers)
+        assert accepted.status_code == 202, accepted.text
+        assert _brief(_snapshot(engine, SEG1)[1]["external_samples"]) == [(2, 1)]
+    finally:
+        engine.dispose()
+
+
+def _restored(engine) -> tuple[list[tuple[int, int]], list[int]]:
+    with engine.connect() as conn:
+        result = subtitles._restorable_samples(conn, SID)
+    return _brief(result["items"]), result["stale"]
+
+
+def test_latest_attempt_restores_cross_segment_samples_of_current_generation(tmp_path):
+    service, engine, _, gen = _cross_service(tmp_path, 18335)
+    try:
+        assert _restored(engine) == ([], [])
+        service.subtitles.request_extended_ass(
+            SEG1, speech_generation_id=gen, samples=[_sample(engine, SEG1, 1), _sample(engine, SEG2, 1)],
+        )
+        assert _restored(engine) == ([(1, 1), (2, 1)], [])
+        with engine.begin() as conn:
+            conn.execute(segments.update().where(segments.c.id == SEG2).values(transcript_generation="9-9"))
+        assert _restored(engine) == ([(1, 1)], [2])
+        # 世代を持たない以前の全区間の記録は、元区間の試行から世代を引く
+        with engine.begin() as conn:
+            conn.execute(segments.update().where(segments.c.id == SEG3).values(
+                ass_attempt_kind="extended", ass_updated_at="2099-01-01T00:00:00+00:00",
+                ass_attempt_snapshot_json=json.dumps({"speech_generation": _generation(engine, SEG3), "cue_ids": [], "samples": [
+                    {"segment_id": SEG1, "segment_no": 1, "cue_id": 1},
+                ]}),
+            ))
+            row = conn.execute(sa.select(segments.c.ass_attempt_snapshot_json).where(segments.c.id == SEG1)).scalar_one()
+            old = json.loads(row)
+            old.pop("requested_at")
+            conn.execute(segments.update().where(segments.c.id == SEG1).values(ass_attempt_snapshot_json=json.dumps(old)))
+        assert _restored(engine) == ([(1, 1)], [])
+    finally:
+        engine.dispose()
+
+
+def test_sample_issue_marks_follow_the_generation_of_each_source_segment():
+    header = {"speech_generation": "1-1", "sample_issues": [
+        {"segment_no": None, "cue_id": 3, "reason": "a", "excluded": True},
+        {"segment_no": 2, "cue_id": 4, "reason": "b", "excluded": True},
+    ]}
+    published = {"external_samples": [{"segment_id": SEG2, "segment_no": 2, "cue_id": 4, "speech_generation": "2-2"}]}
+    siblings = [{"id": SEG1, "generation": "1-1"}, {"id": SEG2, "generation": "2-2"}]
+
+    def marked(generation, items):
+        return [(m["segment_id"], m["cue_id"]) for m in subtitles._sample_issue_marks(header, published, SEG1, generation, items)]
+
+    assert marked("1-1", siblings) == [(SEG1, 3), (SEG2, 4)]
+    assert marked("5-5", siblings) == [(SEG2, 4)]
+    assert marked("1-1", [siblings[0], {"id": SEG2, "generation": "9-9"}]) == [(SEG1, 3)]
+
+
+def test_browser_keeps_one_sample_list_across_segment_tabs(tmp_path, browser_port):
+    from playwright.sync_api import expect, sync_playwright
+
+    service, engine, _, _gen = _cross_service(tmp_path, browser_port)
+    server, thread = _serve(service)
+    try:
+        with sync_playwright() as p:
+            browser = None
+            for launch_kwargs in ({"channel": "chrome", "args": ["--no-sandbox"]}, {"channel": "msedge", "args": ["--no-sandbox"]}, {}):
+                try:
+                    browser = p.chromium.launch(**launch_kwargs)
+                    break
+                except Exception:
+                    continue
+            if browser is None:
+                pytest.skip("No Playwright Chromium/Chrome/Edge browser available")
+            try:
+                page = browser.new_page()
+                errors: list[str] = []
+                posted: list[tuple[str, dict]] = []
+                page.on("pageerror", lambda exc: errors.append(str(exc)))
+
+                def capture(route):
+                    posted.append((route.request.url.split("/")[-2], route.request.post_data_json))
+                    route.fulfill(json={"queued": [], "skipped": []})
+
+                page.route("**/api/v1/segments/*/ass", capture)
+                base = f"http://127.0.0.1:{browser_port}/recordings/{SID}/timeline?seg="
+
+                def row(cue):
+                    return page.locator(f'.table-cues input[data-sample-toggle][data-cue="{cue}"]')
+
+                cards = page.locator('[data-sample-list="ass"] [data-sample-cue] strong')
+                page.goto(base + SEG1, wait_until="domcontentloaded")
+                page.get_by_role("button", name="作業する").click()
+                row(2).check()
+                page.goto(base + SEG2, wait_until="domcontentloaded")
+                # 別区間のタブでも同じ一覧が出る。開いている区間の発話行は、この区間の項目だけがチェックになる
+                expect(cards).to_have_text(["区間1 cue#2"])
+                expect(row(1)).not_to_be_checked()
+                row(1).check()
+                expect(cards).to_have_text(["区間1 cue#2", "区間2 cue#1"])
+                expect(page.locator('[data-tab-count="ass"]')).to_have_text("2")
+                expect(page.locator('[data-sample-list="ass"] [data-speech-preview]').first).to_have_attribute("data-speech-preview", SEG1)
+                page.locator("[data-generate-extended-ass][data-all-segments]").click()
+                wait_for(lambda: len(posted) == 1, 5, "request was not sent")
+                assert posted[0][0] == SEG2
+                assert posted[0][1]["samples"] == [_sample(engine, SEG1, 2), _sample(engine, SEG2, 1)]
+                assert posted[0][1]["all_segments"] is True
+
+                # 世代が変わった区間の項目だけを外して知らせる
+                with engine.begin() as conn:
+                    conn.execute(segments.update().where(segments.c.id == SEG1).values(transcript_generation="9-9"))
+                page.goto(base + SEG2, wait_until="domcontentloaded")
+                expect(cards).to_have_text(["区間2 cue#1"])
+                expect(page.locator("[data-sample-warnings]")).to_contain_text("区間1の選択していたサンプルを外しました")
+                expect(row(1)).to_be_checked()
+                assert errors == []
+            finally:
+                browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        engine.dispose()

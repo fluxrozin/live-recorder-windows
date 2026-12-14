@@ -8,8 +8,8 @@
 {# 同じ録画のほかの区間に拡張ASSが無いときは、全区間の作成を勧める（生成ボタン横の文と強調は、JSが data-recommend-all で切り替える）。 #}
 {% set recommend_all = siblings|length > 1 and ext_coverage.missing|rejectattr("id", "equalto", segment_id)|list|length > 0 %}
 <div class="ext-ass-status-box" aria-label="拡張ASSの最新試行と削除" data-ext-published="{{ 'true' if pub.exists else 'false' }}" data-recommend-all="{{ 'true' if recommend_all else 'false' }}">  {# 除外・品質異常の理由は該当サンプルのカードに出す（JSが読む）。 #}
-  {% if head and head.sample_issues and head.speech_generation == speech_generation %}
-  <ul hidden>{% for item in head.sample_issues %}{% if item.segment_no is none %}<li data-sample-issue="{{ item.cue_id }}" data-issue-label="公開版で{{ "除外" if item.excluded else "品質異常" }}：{{ item.reason }}"></li>{% endif %}{% endfor %}</ul>
+  {% if ext.sample_marks %}
+  <ul hidden>{% for item in ext.sample_marks %}<li data-sample-issue="{{ item.segment_id }}:{{ item.cue_id }}" data-issue-label="公開版で{{ "除外" if item.excluded else "品質異常" }}：{{ item.reason }}"></li>{% endfor %}</ul>
   {% endif %}
   {# 完全版を保護して部分結果を公開しなかったときは、公開中の版を試行と並べて示す。 #}
   {% if ext.protected_existing_complete %}

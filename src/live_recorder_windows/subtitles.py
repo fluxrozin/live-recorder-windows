@@ -344,27 +344,69 @@ def extended_ass_coverage(rows) -> dict:
     return {"generated": generated, "missing": [] if active else missing}
 
 
-def _restorable_samples(seg: dict, speech_cues: list[dict], speech_gen: str | None, overlapping: set[int]) -> dict:
-    """最新の拡張ASS試行に記録された、この区間自身のサンプル。別のタブで選択を復元するために渡す。
+def _own_sample_ids(snapshot: dict) -> list[int]:
+    """試行の記録のうち、その区間自身の発話のサンプル（`segment_no` の無いもの。無ければ `cue_ids`）。"""
+    ids = [
+        sample["cue_id"] for sample in snapshot.get("samples") or []
+        if isinstance(sample, dict) and sample.get("segment_no") is None and isinstance(sample.get("cue_id"), int)
+    ]
+    if not ids:
+        ids = [cid for cid in snapshot.get("cue_ids") or [] if isinstance(cid, int)]
+    return sorted(set(ids))
 
-    音声字幕の世代が現在と一致するときだけ `items` に入れる。違うときは `stale` で、空のまま通知する。
-    別区間から借りたサンプル（`segment_no` あり）は、この区間の選択へ入れない。
+
+def _restorable_samples(connection, session_id: str) -> dict:
+    """録画で最新の拡張ASS試行に記録されたサンプル（区間横断）。選択の無いタブで復元するために渡す。
+
+    所属区間の音声字幕の世代が記録と一致する分だけを `items` に入れ、違う区間の番号を `stale` に入れる。
     """
-    snapshot = _parse_json_dict(seg.get("ass_attempt_snapshot_json")) or {}
-    own_ids: list[int] = []
+    rows = {
+        row["id"]: row for row in connection.execute(
+            sa.select(
+                segments.c.id, segments.c.segment_no, segments.c.state, segments.c.transcript_generation,
+                segments.c.ass_attempt_kind, segments.c.ass_attempt_snapshot_json, segments.c.ass_updated_at,
+            ).where(segments.c.session_id == session_id)
+        ).mappings().all()
+    }
+    attempts = {
+        row_id: _parse_json_dict(row["ass_attempt_snapshot_json"]) or {}
+        for row_id, row in rows.items() if row["ass_attempt_kind"] == "extended"
+    }
+    if not attempts:
+        return {"items": [], "stale": []}
+    latest = max(attempts, key=lambda row_id: str(attempts[row_id].get("requested_at") or rows[row_id]["ass_updated_at"] or ""))
+    snapshot = attempts[latest]
+    refs: dict[tuple[str, int], str | None] = {
+        (latest, cue_id): snapshot.get("speech_generation") for cue_id in _own_sample_ids(snapshot)
+    }
     for sample in snapshot.get("samples") or []:
-        if isinstance(sample, dict) and sample.get("segment_no") is None and isinstance(sample.get("cue_id"), int):
-            own_ids.append(sample["cue_id"])
-    if not own_ids:
-        own_ids = [cid for cid in snapshot.get("cue_ids") or [] if isinstance(cid, int)]
-    own_ids = sorted(set(own_ids))
-    if not own_ids:
-        return {"items": [], "stale": False}
-    if not speech_gen or snapshot.get("speech_generation") != speech_gen:
-        return {"items": [], "stale": True}
-    by_index = {int(cue["index"]): cue for cue in speech_cues}
-    items = []
-    for cue_id in own_ids:
+        if not isinstance(sample, dict) or sample.get("segment_no") is None:
+            continue
+        source_id, cue_id = sample.get("segment_id"), sample.get("cue_id")
+        if not isinstance(source_id, str) or not isinstance(cue_id, int):
+            continue
+        generation = sample.get("speech_generation")
+        if generation is None:
+            # 世代を持たない以前の記録は、元区間の試行が同じ発話を選んでいるときだけその世代を使う
+            source = attempts.get(source_id) or {}
+            generation = source.get("speech_generation") if cue_id in _own_sample_ids(source) else None
+        refs[(source_id, cue_id)] = generation
+    items: list[dict] = []
+    stale: set[int] = set()
+    transcripts: dict[str, tuple[dict[int, dict], set[int]]] = {}
+    for (source_id, cue_id), generation in refs.items():
+        row = rows.get(source_id)
+        if row is None or row["state"] != "valid":
+            continue
+        number = int(row["segment_no"] or 1)
+        if not generation or row["transcript_generation"] != generation:
+            stale.add(number)
+            continue
+        if source_id not in transcripts:
+            payload = connection.scalar(sa.select(segments.c.transcript_json).where(segments.c.id == source_id))
+            cues = json.loads(payload) if payload is not None else []
+            transcripts[source_id] = ({int(cue["index"]): cue for cue in cues}, _overlapping_cue_indices(cues))
+        by_index, overlapping = transcripts[source_id]
         cue = by_index.get(cue_id)
         if cue is None:
             continue
@@ -372,6 +414,9 @@ def _restorable_samples(seg: dict, speech_cues: list[dict], speech_gen: str | No
         if duration <= 0 or duration > EXTENDED_ASS_SAMPLE_MAX_MS:
             continue
         items.append({
+            "segment_id": source_id,
+            "segment_no": number,
+            "generation": generation,
             "cue_id": cue_id,
             "start_ms": int(cue["start_ms"]),
             "end_ms": int(cue["end_ms"]),
@@ -380,7 +425,36 @@ def _restorable_samples(seg: dict, speech_cues: list[dict], speech_gen: str | No
             "short": duration < EXTENDED_ASS_SAMPLE_SHORT_MS,
             "excerpt": str(cue["text"]).replace("\r", " ").replace("\n", " ")[:48],
         })
-    return {"items": items, "stale": False}
+    items.sort(key=lambda item: (item["segment_no"], item["cue_id"]))
+    return {"items": items, "stale": sorted(stale)}
+
+
+def _sample_issue_marks(
+    header: dict | None, published_snapshot: dict | None, segment_id: str, generation: str | None, siblings: list[dict],
+) -> list[dict]:
+    """公開版で除外・品質異常になったサンプルを、選択一覧のカードへ結び付ける。世代が変わった区間の分は出さない。"""
+    if not header or not header.get("sample_issues"):
+        return []
+    current = {item["id"]: item["generation"] for item in siblings}
+    external = {
+        (item.get("segment_no"), item.get("cue_id")): item
+        for item in (published_snapshot or {}).get("external_samples") or [] if isinstance(item, dict)
+    }
+    marks = []
+    for issue in header["sample_issues"]:
+        if issue.get("segment_no") is None:
+            if header.get("speech_generation") != generation:
+                continue
+            source_id = segment_id
+        else:
+            source = external.get((issue["segment_no"], issue["cue_id"])) or {}
+            source_id = source.get("segment_id")
+            if not source.get("speech_generation") or current.get(source_id) != source["speech_generation"]:
+                continue
+        marks.append({
+            "segment_id": source_id, "cue_id": issue["cue_id"], "excluded": issue["excluded"], "reason": issue["reason"],
+        })
+    return marks
 
 
 def speech_generation(seg) -> str | None:
@@ -2581,15 +2655,20 @@ class SubtitlePipeline:
         return {"segment_id": seg_id, "state": "accepted"}
 
     def request_extended_ass(
-        self, seg_id: str, *, speech_generation_id: str, cue_ids: list[int], allow_partial_overwrite: bool = False,
-        all_segments: bool = False,
+        self, seg_id: str, *, speech_generation_id: str, cue_ids: list[int] | None = None,
+        samples: list[dict] | None = None, allow_partial_overwrite: bool = False, all_segments: bool = False,
     ) -> dict:
         """拡張ASS生成の受付検証・スナップショット固定・優先キュー投入（拡張ASS HTTP契約 MUST）。
 
-        all_segments=True は、この区間で選んだサンプルで同じ録画の全有効区間を待機にし、順に生成する。
-        生成できない区間は待機にせず理由を返す。
+        samples は録画全体で選んだサンプル（segment_id・cue_id・speech_generation）。cue_ids はこの区間だけの短縮形。
+        生成する区間ごとに、自区間のサンプルと別区間のサンプル（元区間の録画から切り出す）へ振り分ける。
+        all_segments=True は同じ録画の全有効区間を待機にし、順に生成する。生成できない区間は待機にせず理由を返す。
         """
-        normalized_ids = sorted(cue_ids)
+        if samples is None:
+            samples = [
+                {"segment_id": seg_id, "cue_id": cue_id, "speech_generation": speech_generation_id}
+                for cue_id in cue_ids or []
+            ]
         with self.engine.connect() as connection:
             seg = connection.execute(sa.select(segments).where(segments.c.id == seg_id)).first()
             sess = (
@@ -2616,38 +2695,11 @@ class SubtitlePipeline:
             current_gen = speech_generation(seg)
             if not current_gen or speech_generation_id != current_gen:
                 raise RuntimeError("音声字幕が更新されました。表示を更新してからサンプルを再選択してください")
-            cues = self._extended_ass_inputs(seg)
-            by_index = {int(item["index"]): item for item in cues}
-            overlaps = _overlapping_cue_indices(cues)
-            duration = int(seg.duration_ms or 0)
-            selected_samples: list[dict] = []
-            for cue_id in normalized_ids:
-                cue = by_index.get(cue_id)
-                if cue is None:
-                    raise ValueError(f"指定した発話 cue#{cue_id} が見つかりません")
-                start_ms, end_ms = int(cue["start_ms"]), int(cue["end_ms"])
-                cue_dur = end_ms - start_ms
-                if cue_dur <= 0 or start_ms < 0 or (duration and start_ms >= duration):
-                    raise ValueError(f"発話 cue#{cue_id} の時刻範囲が無効です")
-                if cue_dur > EXTENDED_ASS_SAMPLE_MAX_MS:
-                    raise ValueError(f"発話 cue#{cue_id} は試聴上限（30秒）を超えるためサンプルに指定できません")
-                selected_samples.append({
-                    "cue_id": cue_id,
-                    "start_ms": start_ms,
-                    "end_ms": end_ms,
-                    "duration_ms": cue_dur,
-                    "overlaps_other_cue": cue_id in overlaps,
-                })
-            # 全区間：同じ録画のほかの有効区間は、この区間の動画から切り出したサンプルだけを参照して生成する
-            external = [
-                {
-                    "key": EXTERNAL_SAMPLE_KEY_BASE + index, "segment_id": seg.id, "segment_no": int(seg.segment_no or 1),
-                    "cue_id": item["cue_id"], "start_ms": item["start_ms"], "end_ms": item["end_ms"],
-                    "duration_ms": item["duration_ms"],
-                }
-                for index, item in enumerate(selected_samples, start=1)
-            ]
-            plans: list[tuple] = [(seg, current_gen, normalized_ids, selected_samples, [])]
+            selected = self._extended_ass_samples(seg, samples)
+            if not any(item["segment_id"] == seg.id for item in selected):
+                # 自区間のサンプルが無くても、対象区間の確定発話と録画の所有は受付時に確かめる
+                self._extended_ass_inputs(seg)
+            targets: list[tuple] = [(seg, current_gen)]
             skipped: list[dict] = []
             if all_segments:
                 with self.engine.connect() as connection:
@@ -2661,16 +2713,29 @@ class SubtitlePipeline:
                     if reason:
                         skipped.append({"segment_id": peer.id, "segment_no": int(peer.segment_no or 1), "reason": reason})
                         continue
-                    plans.append((peer, speech_generation(peer), [], external, external))
+                    targets.append((peer, speech_generation(peer)))
             attempt_id = ""
+            requested_at = datetime.now(UTC).isoformat()
             with self.engine.begin() as connection:
-                for target, generation, own_ids, samples_for_header, external_for_target in plans:
+                for target, generation in targets:
                     attempt = uuid4().hex
                     if target.id == seg_id:
                         attempt_id = attempt
-                    snapshot = self._extended_ass_snapshot(target, generation, own_ids, samples_for_header)
-                    if external_for_target:
-                        snapshot["external_samples"] = external_for_target
+                    # 自区間のサンプルは自区間の発話として、別区間のサンプルは元区間の録画からの切り出しとして使う
+                    own = [
+                        {key: item[key] for key in ("cue_id", "start_ms", "end_ms", "duration_ms", "overlaps_other_cue")}
+                        for item in selected if item["segment_id"] == target.id
+                    ]
+                    external = [
+                        {"key": EXTERNAL_SAMPLE_KEY_BASE + index, **item}
+                        for index, item in enumerate(selected, start=1) if item["segment_id"] != target.id
+                    ]
+                    snapshot = self._extended_ass_snapshot(
+                        target, generation, [item["cue_id"] for item in own], own + external,
+                    )
+                    snapshot["requested_at"] = requested_at
+                    if external:
+                        snapshot["external_samples"] = external
                     connection.execute(segments.update().where(segments.c.id == target.id).values(
                         ass_state="pending",
                         ass_attempt_kind="extended",
@@ -2681,14 +2746,61 @@ class SubtitlePipeline:
                         ass_allow_partial_overwrite=bool(allow_partial_overwrite),
                         ass_updated_at=datetime.now(UTC).isoformat(),
                     ))
-            for target, *_rest in plans:
+            for target, _generation in targets:
                 self._enqueue("extended_ass", target.id)
         self.events.notify("speech", "history", "dashboard", "system")
         result = {"segment_id": seg_id, "attempt_id": attempt_id, "state": "pending"}
         if all_segments:
-            result["queued"] = [{"segment_id": p[0].id, "segment_no": int(p[0].segment_no or 1)} for p in plans]
+            result["queued"] = [{"segment_id": t.id, "segment_no": int(t.segment_no or 1)} for t, _ in targets]
             result["skipped"] = skipped
         return result
+
+    def _extended_ass_samples(self, seg, samples: list[dict]) -> list[dict]:
+        """選んだサンプルを、所属区間の発話・世代・長さ・同じ録画であることに照らして確かめ、区間と発話の順に返す。"""
+        wanted: dict[str, list[dict]] = {}
+        for item in samples:
+            wanted.setdefault(item["segment_id"], []).append(item)
+        with self.engine.connect() as connection:
+            sources = {
+                row.id: row for row in connection.execute(sa.select(segments).where(
+                    segments.c.id.in_(list(wanted)), segments.c.session_id == seg.session_id,
+                    segments.c.state == "valid",
+                )).all()
+            }
+        if any(segment_id not in sources or not sources[segment_id].path for segment_id in wanted):
+            raise ValueError("指定したサンプルは、この録画の保存済み区間の発話ではありません")
+        selected: list[dict] = []
+        for source in sorted(sources.values(), key=lambda row: int(row.segment_no or 1)):
+            number = int(source.segment_no or 1)
+            where = "" if source.id == seg.id else f"区間{number} "
+            if source.speech_state in ("pending", "running"):
+                raise RuntimeError(f"区間{number}の音声またはコメント字幕の処理が完了するまでお待ちください")
+            generation = speech_generation(source)
+            if not generation or any(item["speech_generation"] != generation for item in wanted[source.id]):
+                raise RuntimeError(f"{where}音声字幕が更新されました。表示を更新してからサンプルを再選択してください")
+            try:
+                cues = self._extended_ass_inputs(source)
+            except RuntimeError as exc:
+                raise RuntimeError(f"区間{number}：{exc}" if where else str(exc)) from None
+            by_index = {int(item["index"]): item for item in cues}
+            overlaps = _overlapping_cue_indices(cues)
+            duration = int(source.duration_ms or 0)
+            for cue_id in sorted(item["cue_id"] for item in wanted[source.id]):
+                cue = by_index.get(cue_id)
+                if cue is None:
+                    raise ValueError(f"指定した発話 {where}cue#{cue_id} が見つかりません")
+                start_ms, end_ms = int(cue["start_ms"]), int(cue["end_ms"])
+                cue_dur = end_ms - start_ms
+                if cue_dur <= 0 or start_ms < 0 or (duration and start_ms >= duration):
+                    raise ValueError(f"発話 {where}cue#{cue_id} の時刻範囲が無効です")
+                if cue_dur > EXTENDED_ASS_SAMPLE_MAX_MS:
+                    raise ValueError(f"発話 {where}cue#{cue_id} は試聴上限（30秒）を超えるためサンプルに指定できません")
+                selected.append({
+                    "segment_id": source.id, "segment_no": number, "cue_id": cue_id,
+                    "start_ms": start_ms, "end_ms": end_ms, "duration_ms": cue_dur,
+                    "overlaps_other_cue": cue_id in overlaps, "speech_generation": generation,
+                })
+        return selected
 
     def _extended_ass_inputs(self, seg) -> list[dict]:
         """録画の所有を確認し、保存済みの発話を取得する。"""
@@ -3657,6 +3769,7 @@ class SubtitlePipeline:
                 clocks = []
             siblings, coverage = self._sibling_segments(connection, seg["session_id"])
             session_active = self._session_has_active_extended_ass(connection, seg["session_id"])
+            restore_samples = _restorable_samples(connection, seg["session_id"])
         try:
             started = datetime.fromisoformat(seg["started_at"])
         except ValueError:
@@ -3822,6 +3935,9 @@ class SubtitlePipeline:
             # 作業パネルの生成結果は公開済みファイルのヘッダーが正本。所有を照合できなければ出さない
             parsed = _read_extended_ass(seg["ass_path"], seg["ass_volume_id"], seg["ass_file_id"])
             extended_ass["published"]["header"] = parsed["header"] if parsed else None
+        extended_ass["sample_marks"] = _sample_issue_marks(
+            extended_ass["published"].get("header"), extended_ass["published"]["snapshot"], segment_id, speech_gen, siblings,
+        )
         return {
             "segment": seg_dict,
             "rows": timeline[start_idx:start_idx + size],
@@ -3847,7 +3963,7 @@ class SubtitlePipeline:
             "other_speaker_cues": other_speakers,
             "timebar": timebar,
             "extended_ass": extended_ass,
-            "restore_samples": _restorable_samples(seg_dict, speech_cues, speech_gen, overlapping_cues),
+            "restore_samples": restore_samples,
             "siblings": siblings,
             "ext_coverage": coverage,
         }
@@ -3864,7 +3980,10 @@ class SubtitlePipeline:
             .where(segments.c.session_id == session_id)
             .order_by(segments.c.segment_no.asc())
         ).mappings().all()
-        siblings = [{"id": row["id"], "segment_no": row["segment_no"]} for row in rows if row["state"] == "valid"]
+        siblings = [
+            {"id": row["id"], "segment_no": row["segment_no"], "generation": row["transcript_generation"] or ""}
+            for row in rows if row["state"] == "valid"
+        ]
         return siblings, extended_ass_coverage(rows)
 
     def read_extended_timeline(

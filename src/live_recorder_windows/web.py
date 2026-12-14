@@ -2745,7 +2745,7 @@ class Web:
             raise Rejected(409, _user_message(exc)) from None
 
     async def api_ass(self, segment_id: str, request: Request):
-        """単一ASS生成要求。空または mode=standard で標準ASS、speech_generation/cue_ids 指定で拡張ASSを生成する。"""
+        """単一ASS生成要求。空または mode=standard で標準ASS、speech_generation と samples/cue_ids 指定で拡張ASSを生成する。"""
         if not SEGMENT_ID.fullmatch(segment_id):
             raise Rejected(404, "対象の録画区間が見つかりません")
         raw = await request.body()
@@ -2764,11 +2764,16 @@ class Web:
                 raise Rejected(404, _user_message(exc)) from None
             except RuntimeError as exc:
                 raise Rejected(409, _user_message(exc)) from None
-        allowed = {"mode", "speech_generation", "cue_ids", "allow_partial_overwrite", "all_segments"}
-        if not set(body).issubset(allowed) or "speech_generation" not in body or "cue_ids" not in body:
-            raise Rejected(422, "speech_generation と cue_ids を指定してください")
+        allowed = {"mode", "speech_generation", "cue_ids", "samples", "allow_partial_overwrite", "all_segments"}
+        # サンプルは samples（録画全体）か cue_ids（この区間だけの短縮形）のどちらか一方
+        if not set(body).issubset(allowed) or "speech_generation" not in body or ("cue_ids" in body) == ("samples" in body):
+            raise Rejected(422, "speech_generation と、samples か cue_ids のどちらかを指定してください")
         generation = body["speech_generation"]
-        if type(generation) is not str or not re.fullmatch(r"[0-9]{1,40}-[0-9]{1,40}", generation):
+
+        def valid_generation(value) -> bool:
+            return type(value) is str and re.fullmatch(r"[0-9]{1,40}-[0-9]{1,40}", value) is not None
+
+        if not valid_generation(generation):
             raise Rejected(422, "音声字幕の世代が不正です")
         allow_partial = body.get("allow_partial_overwrite", False)
         if type(allow_partial) is not bool:
@@ -2776,20 +2781,36 @@ class Web:
         all_segments = body.get("all_segments", False)
         if type(all_segments) is not bool:
             raise Rejected(422, "all_segments は真偽値で指定してください")
-        cue_ids = body["cue_ids"]
-        if (
+        cue_ids = body.get("cue_ids")
+        samples = body.get("samples")
+        if "cue_ids" in body and (
             not isinstance(cue_ids, list)
             or not (1 <= len(cue_ids) <= 20)
             or any(type(cid) is not int or cid < 1 for cid in cue_ids)
             or len(set(cue_ids)) != len(cue_ids)
         ):
             raise Rejected(422, "cue_ids は重複のない 1〜20 件の正整数で指定してください")
+        if "samples" in body and (
+            not isinstance(samples, list)
+            or not (1 <= len(samples) <= 20)
+            or any(
+                not isinstance(item, dict)
+                or set(item) != {"segment_id", "cue_id", "speech_generation"}
+                or type(item["segment_id"]) is not str or not SEGMENT_ID.fullmatch(item["segment_id"])
+                or type(item["cue_id"]) is not int or item["cue_id"] < 1
+                or not valid_generation(item["speech_generation"])
+                for item in samples
+            )
+            or len({(item["segment_id"], item["cue_id"]) for item in samples}) != len(samples)
+        ):
+            raise Rejected(422, "samples は segment_id・cue_id・speech_generation を持つ、重複のない 1〜20 件で指定してください")
         try:
             return await asyncio.to_thread(
                 self.service.subtitles.request_extended_ass,
                 segment_id,
                 speech_generation_id=generation,
                 cue_ids=cue_ids,
+                samples=samples,
                 allow_partial_overwrite=allow_partial,
                 all_segments=all_segments,
             )
