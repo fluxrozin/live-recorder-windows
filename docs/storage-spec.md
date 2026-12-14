@@ -366,6 +366,7 @@ SQLiteで以下のテーブルを基本として設計してください。WAL�
 - last_live_at
 - sort_order（有効一覧内の正整数順位、論理削除中は順位対象外）
 - archived_at（履歴あり配信者の論理削除）
+- speaker_profile_id（利用者が明示的に結び付けた[配信者プロファイル](#d-speaker-profiles)。NULL可、論理削除では保持）
 - created_at
 - updated_at
 
@@ -579,10 +580,11 @@ TikTokの種別付きIDは既存の外部ID列に保持し、実Room IDは別列
 
 対象と安全条件は[拡張ASS仕様の配信者プロファイル](extended-ass-spec.md#speaker-profile-candidates)を正とする。
 
-- `speaker_profiles`：サービス横断の配信者（id、名前、版、作成・更新時刻）。`streamers.speaker_profile_id`（NULL可）がアカウントの結び付きで、配信者の削除ではNULLに戻る。
+- `speaker_profiles`：サービス横断の配信者（id、名前、版、作成・更新時刻）。`streamers.speaker_profile_id`（NULL可）がアカウントの結び付きで、配信者の削除と解除ではNULLに戻り、アカウントの論理削除では残る。版はサンプルの登録・削除・再抽出で1つ進む。
 - `speaker_profile_samples`：特徴量（float32のblobとSHA-256）、モデルのSHA-256、特徴量の版、出典（アカウント・セッション・区間・区間番号・cue・媒体時刻・入力世代）、有効発話長、重なり率、確認日時。出典の録画を削除してもサンプルは残し、試聴・再抽出ができないことを示す。
 - 業務DBに置くためバックアップに含まれる。削除（配信者・サンプル）は、`control/preservation.sqlite3` の `deleted_voice_data`（種別・ID・削除日時だけ）へ先に記録してから物理削除する。停止中の復元は交換前にこの記録を適用し、削除した特徴量を戻さない。
 - 音声は保存しない。推論の一時ファイル（`.voice-profile-*`）は処理後に消し、異常終了で残ったものは次の起動で消す。
+- 発話ごとの重なり率は `segments.transcript_json` の各 cue に、事前の値（`overlap_ratio`、文字起こし直後の自動計測と手動の検査）と登録時の実測（`register_overlap_ratio`）を分けて保存する。特徴量はここに書かない。
 
 <a id="d-9-11"></a>
 

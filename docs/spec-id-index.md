@@ -539,6 +539,9 @@ AGENTS.mdは共通行動規範を一元管理し、製品仕様や作業群の�
 - [subtitle-alignment](subtitle-spec.md#subtitle-alignment)
 - [extended-ass-poc-decisions](extended-ass-design.md#extended-ass-poc-decisions)
 - [speaker-profile-direction](extended-ass-design.md#speaker-profile-direction)
+- [speaker-profile-stage0](extended-ass-design.md#speaker-profile-stage0)
+- [speaker-profile-stage2-eval](extended-ass-design.md#speaker-profile-stage2-eval)
+- [r-7-9-auto-overlap](subtitle-spec.md#r-7-9-auto-overlap)
 - [d-speaker-profiles](storage-spec.md#d-speaker-profiles)
 - [d-web-speaker-profile](web-spec.md#d-web-speaker-profile)
 
