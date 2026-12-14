@@ -31,6 +31,7 @@ from . import maintenance as maint_svc
 from . import retitle as retitle_svc
 from . import settings_meta as meta
 from . import streamers as streamer_svc
+from .comment_srt import parse_timeline_shifts
 from .configuration import CHOICES, configured_path, normalize_operating_config, read_toml, validate
 from .database import app_state, broadcasts, comments, segments, sessions, speaker_profiles, streamers
 from .extended_ass_view import EVENT_SPEAKERS, EVENT_TAGS, is_valid_speaker_filter
@@ -197,7 +198,7 @@ def comment_author_condition(author: str, mode: str):
     )
 
 
-# 区間の壁時計（取得プロセスの稼働範囲）と再生時間の差がこれ以上なら、停滞・欠落の手がかりとして注記する。
+# 取得時間と再生時間の差がこれ以上なら、時間の飛びの検出とは別に注記する。
 WALL_GAP_NOTICE_MS = 10_000
 
 
@@ -214,7 +215,7 @@ def elapsed_label(ms) -> str:
 
 
 def segment_wall_timing(part: dict) -> dict | None:
-    """保存済みの壁時計範囲と再生時間から、表示用の範囲と差（壁時計−再生時間）を返す。"""
+    """取得開始・終了時刻と、取得時間から録画ファイルの再生時間を引いた差を返す。"""
     started, ended, duration = part.get("wall_started_at"), part.get("wall_ended_at"), part.get("duration_ms")
     if not started or not ended:
         return None
@@ -225,14 +226,9 @@ def segment_wall_timing(part: dict) -> dict | None:
     if wall_ms < 0:
         return None
     gap_ms = wall_ms - int(duration) if isinstance(duration, int) else None
-    try:
-        shifts = json.loads(part.get("timeline_shifts_json") or "[]")
-    except (TypeError, ValueError):
-        shifts = []
     return {
         "started_at": started, "ended_at": ended, "wall_ms": wall_ms, "gap_ms": gap_ms,
         "notice": gap_ms is not None and gap_ms >= WALL_GAP_NOTICE_MS,
-        "shifts": len(shifts) if isinstance(shifts, list) else 0,
     }
 
 
@@ -337,7 +333,7 @@ def log_when_input(value: str, *, end: bool) -> str:
     return wall.strftime("%Y/%m/%d ") + ("23:59:59" if end else "00:00:00")
 
 
-# 字幕3種のマトリクス（UI再設計B＋ASS一本化）。区間が複数なら最も悪い状態（失敗＞保留・部分＞処理中）と「完了 n/m」にまとめる。
+# 字幕3種のマトリクス。元データの収録とASSの出力を区別し、失敗＞保留・部分＞処理中の順に優先する。
 # 「コメ」はコメントSRTを出力したかではなく、区間ごとのコメントの処理状態（2026-12-13 利用者決定）。
 # コメントSRTの状態は録画詳細のファイル表とタイムラインの状態チップに出す（subtitle_kind_cell の "srt_list"）。
 SUBTITLE_KINDS = (
@@ -355,11 +351,19 @@ def subtitle_cell(states: list[str | None], labels: dict) -> dict:
     total = len(states)
     if not total:
         return {"cls": "none", "text": "対象の動画なし"}
-    # 「対象なし」（コメントSRTの none、コメントの empty）はコメントが無い区間で、生成待ちではない。
-    # 全区間がそれなら「対象なし」、完了と混ざれば完了と同じに数える。
-    nothing = "none" if labels is SRT_LABEL else "empty" if labels is COMMENT_SEGMENT_LABEL else None
-    if nothing and all(state == nothing for state in states):
-        return {"cls": "none", "text": labels[nothing]}
+    # 対象なし・発話なしは処理済みだが、元データを収録した区間数には含めない。
+    if labels is COMMENT_SEGMENT_LABEL or labels is SPEECH_LABEL:
+        recorded = states.count("assigned" if labels is COMMENT_SEGMENT_LABEL else "completed")
+        empty = states.count("empty")
+        if empty == total:
+            return {"cls": "none", "text": labels["empty"]}
+        if recorded + empty == total:
+            text = f"収録済み {recorded}/{total}" if total > 1 else "収録済み"
+            if empty:
+                text += f"（{labels['empty']} {empty}）"
+            return {"cls": "ok", "text": text}
+    if labels is SRT_LABEL and all(state == "none" for state in states):
+        return {"cls": "none", "text": labels["none"]}
     # コメントSRTで「対象なし」と未生成（None）が混ざるときは、下の集計で「一部未生成」にする。
     if all(state in _SUB_NONE for state in states) and not (labels is SRT_LABEL and "none" in states):
         return {"cls": "none", "text": "未生成"}
@@ -395,9 +399,7 @@ def srt_sources(segment, comment_state: str | None) -> tuple[dict, dict]:
         speech_state = "needs_transcription"
 
     def source(state, key, ready):
-        if state == ready:
-            return {"cls": "ok", "text": "収録済み", "recorded": True}
-        return {**subtitle_kind_cell(state, key), "recorded": False}
+        return {**subtitle_kind_cell(state, key), "recorded": state == ready}
 
     return source(comment_state, "comment_list", "assigned"), source(speech_state, "speech_list", "completed")
 
@@ -1606,6 +1608,7 @@ class Web:
         """ファイル表の実体を個別に照合する。旧版で保存日時が不明なら更新日時だけを示す。"""
         for part in detail["segments"]:
             if part["state"] == "valid":
+                part["timeline_shifts"] = parse_timeline_shifts(part.get("timeline_shifts_json"))
                 part["file_mtimes"] = {}
                 # SRTの出力後に再文字起こしが成功した場合も、ディスク上のSRTは前回の版。
                 speech_saved = part["speech_srt_saved_at"]

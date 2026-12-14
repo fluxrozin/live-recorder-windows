@@ -83,7 +83,7 @@
         <option value="overlaps"{{ ' selected' if tag == 'overlaps' }}>他発話と重複</option>
       </optgroup>
       <optgroup label="コメント">
-        <option value="in_gap"{{ ' selected' if tag == 'in_gap' }}>欠落区間（ファイル外）</option>
+        <option value="in_gap"{{ ' selected' if tag == 'in_gap' }}>時間が飛んだ区間（ファイル外）</option>
         <option value="used_received"{{ ' selected' if tag == 'used_received' }}>受信時刻代用</option>
         <option value="outside"{{ ' selected' if tag == 'outside' }}>媒体範囲外（ファイル外）</option>
       </optgroup>
@@ -131,7 +131,7 @@
             <label class="toggle">
               <input type="checkbox" id="sync-shifts-{{ segment_id }}" data-use-timeline-shifts="{{ segment_id }}" data-base-shifts="{{ '1' if saved_use_shifts else '0' }}"{{ ' checked' if preview_use_shifts }}>
               <span class="track" aria-hidden="true"></span>
-              <span>途中欠落の区分補正を適用する（{{ timeline_shifts|length }} 件のPTS不連続）</span>
+              <span>時間の飛びに合わせてコメントの時刻を補正する</span>
             </label>
           </div>
           {% endif %}

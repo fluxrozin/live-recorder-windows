@@ -13,7 +13,7 @@
       <span><i class="timebar-key timebar-key-speech"></i>発話</span>
       {% if bar.speech|selectattr("other")|list %}<span><i class="timebar-key timebar-key-other"></i>別話者の発話</span>{% endif %}
       <span class="heat-legend">コメント 少 {% for n in range(5) %}<i class="heat-{{ n }}"></i>{% endfor %} 多</span>
-      {% if bar.shifts %}<span><i class="timebar-key timebar-key-shift"></i>補正ポイント</span>{% endif %}
+      {% if bar.shifts %}<span><i class="timebar-key timebar-key-shift"></i>時間の飛び（補正位置）</span>{% endif %}
     </span>
   </div>
   <svg class="timebar-speech" width="100%" height="16" aria-hidden="true" focusable="false">
@@ -24,7 +24,7 @@
   </svg>
   {% if bar.shifts %}
   <svg class="timebar-shifts" width="100%" height="12" aria-hidden="true" focusable="false">
-    {% for ms in bar.shifts %}<svg x="{{ '%.3f'|format(ms * 100 / dur) }}%" y="1"><a href="{{ at(segment.session_id, jump, ms) }}" tabindex="-1"><path d="M0 0 L5 5 L0 10 L-5 5 Z"><title>{{ ms|cue }}：補正ポイント</title></path></a></svg>{% endfor %}
+    {% for ms in bar.shifts %}<svg x="{{ '%.3f'|format(ms * 100 / dur) }}%" y="1"><a href="{{ at(segment.session_id, jump, ms) }}" tabindex="-1"><path d="M0 0 L5 5 L0 10 L-5 5 Z"><title>{{ ms|cue }}：時間の飛び（補正位置）</title></path></a></svg>{% endfor %}
   </svg>
   {% endif %}
   <div class="heat-axis" aria-hidden="true">{% for n in range(5) %}<span>{{ (dur * n // 4)|cue }}</span>{% endfor %}</div>

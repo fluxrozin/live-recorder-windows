@@ -1616,7 +1616,7 @@
       const base = offsetBase(field);
       const baseShifts = toggle ? shiftBase(toggle) : null;
       if (base !== draft.base || (toggle && baseShifts !== draft.baseShifts)) {
-        const shiftNote = toggle ? `（区分補正：${baseShifts ? "有効" : "無効"}）` : "";
+        const shiftNote = toggle ? `（時間の飛びの補正：${baseShifts ? "有効" : "無効"}）` : "";
         actionNotices.set(`sync:${id}`, `保存値が ${base} ms${shiftNote} に更新されました。`);
       }
     }
@@ -1667,7 +1667,7 @@
         toggle.defaultChecked = savedShifts;
       }
     } else if (draft && (draft.base !== saved || (toggle && draft.baseShifts !== savedShifts))) {
-      const shiftNote = toggle ? `（区分補正：${savedShifts ? "有効" : "無効"}）` : "";
+      const shiftNote = toggle ? `（時間の飛びの補正：${savedShifts ? "有効" : "無効"}）` : "";
       actionNotice(`sync:${id}`, `保存値が ${saved} ms${shiftNote} に更新されました。`);
     }
   }
@@ -2687,7 +2687,7 @@
       if (offsetConflict || shiftConflict) {
         draft.base = saved;
         if (toggle) draft.baseShifts = savedShifts;
-        const shiftNote = toggle ? `（区分補正：${savedShifts ? "有効" : "無効"}）` : "";
+        const shiftNote = toggle ? `（時間の飛びの補正：${savedShifts ? "有効" : "無効"}）` : "";
         actionNotice(`sync:${id}`, `現在の保存値は ${saved} ms${shiftNote} です。現在の入力で保存する場合はもう一度押してください。`);
         return;
       }

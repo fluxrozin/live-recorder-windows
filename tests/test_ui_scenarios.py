@@ -146,14 +146,41 @@ def test_stress_detail_shows_comment_breakdown_wall_gap_and_processing_times(tmp
         assert "コメントの内訳" in page
         assert "受信 640 · 重複除外 28 · 保存 600 · 破棄 12" in page and "収集エラーあり" in page
         assert "最終受信" in page
-        assert "再生時間が壁時計より5分00秒短い" in page  # 壁時計50分・再生45分
-        assert "途中欠落 1 か所" in page
+        assert "録画ファイルの再生時間が取得時間より5分00秒短い" in page
+        assert "録画の途中に時間の飛び 1か所（計300秒）" in page
+        assert "橙の線は録画の途中で時間が飛んだ位置です。" in page
+        assert "壁時計" not in page and "途中欠落" not in page
         assert "文字起こし 2分31秒" in page and "large-v3 / GPU" in page
         assert "話者推定 2分52秒" in page  # 拡張ASS
         assert "最終LIVE確認 2026/12/02 12:21:08" in page and "猶予後に確定した時刻" in page
         assert "ファイル名はタイトルが分かる前に決まったため「無題」のままです" in page
         status = client.get(f"/partials/recordings/{ui_fixture.STRESS_SESSION}?part=status").text
         assert "コメントの内訳" in status
+    finally:
+        engine.dispose()
+
+
+def test_recording_time_jumps_are_independent_of_acquisition_time_and_sync(tmp_path):
+    service, engine = _service(tmp_path, "stress")
+    try:
+        client = TestClient(service.app, base_url=HOST)
+        sid = ui_fixture.STRESS_SESSION
+        part = segments.update().where(segments.c.session_id == sid)
+        with engine.begin() as conn:
+            conn.execute(part.values(
+                duration_ms=3_000_000 - 23_000, timeline_shift_enabled=False,
+                timeline_shifts_json='[{"media_ms":10000,"wall_gap_ms":7500,"kind":"pts_compressed"},'
+                                     '{"media_ms":40000,"wall_gap_ms":7750,"kind":"pts_reset_wall"},'
+                                     '{"media_ms":0,"wall_gap_ms":9000,"kind":"pts_compressed"}]',
+            ))
+        url = f"/partials/recordings/{sid}"
+        page = client.get(url).text
+        assert "録画ファイルの再生時間が取得時間より23秒短い" in page
+        assert "録画の途中に時間の飛び 2か所（計15.25秒）" in page
+        with engine.begin() as conn:
+            conn.execute(part.values(duration_ms=3_000_000 - 9_999, timeline_shifts_json="invalid"))
+        page = client.get(url).text
+        assert "時間の飛び" not in page and "取得時間より" not in page
     finally:
         engine.dispose()
 

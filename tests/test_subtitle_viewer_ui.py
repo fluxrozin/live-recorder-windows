@@ -817,6 +817,25 @@ def test_timeline_kind_and_tag_filters_are_split_and_combined_with_and(tmp_path,
         engine.dispose()
 
 
+def test_recordings_and_home_label_sources_independently_of_srt_output(tmp_path):
+    service, engine, recording = _make_service(tmp_path, 18265)
+    try:
+        sid = "a" * 32
+        _seed_segment(engine, recording, srt_state="unexported", srt_text=SAMPLE_SRT)
+        with engine.begin() as conn:
+            conn.execute(comments.insert().values(
+                session_id=sid, event_id="c1", author="viewer", body="test", received_at="2026-12-04T00:00:01+00:00",
+            ))
+        client = TestClient(service.app, base_url="http://127.0.0.1:18265")
+        for url in ("/recordings", "/partials/recordings", "/", "/partials/dashboard/history"):
+            page = client.get(url).text
+            row = page.split(f'data-session="{sid}"', 1)[1].split("</tr>", 1)[0]
+            for label in ("コメント：収録済み", "文字起こし：収録済み", "ASS：完了"):
+                assert f'class="g ok" title="{label}"><span class="sr-only">{label}</span>' in row, url
+    finally:
+        engine.dispose()
+
+
 def test_file_table_shows_only_owned_saves_and_keeps_previous_times(tmp_path, monkeypatch):
     service, engine, recording = _make_service(tmp_path, 18265)
     try:

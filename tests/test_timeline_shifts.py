@@ -523,22 +523,24 @@ def test_viewer_api_and_ass_sync_with_timeline_shifts(tmp_path, monkeypatch):
         # 区分点あり区間ではチェックボックス・区分点一覧・欠落区間コメントが表示される
         viewer = client.get(f"/recordings/{session_id}/timeline?seg={seg_shift_id}")
         assert viewer.status_code == 200
-        assert "途中欠落の区分補正を適用する" in viewer.text
+        assert "時間の飛びに合わせてコメントの時刻を補正する" in viewer.text
+        assert "録画の途中に時間の飛び 1か所（計5秒）" in viewer.text
+        assert "録画の途中に時間の飛び 1か所（計5秒）" in client.get(f"/recordings/{session_id}").text
         assert "PTSリセット＋書込時刻" in viewer.text
-        assert "欠落区間（ファイル外）" in viewer.text
-        assert "うち欠落区間 1 件" in viewer.text
+        assert "時間が飛んだ区間（ファイル外）" in viewer.text
+        assert "うち時間が飛んだ区間 1 件" in viewer.text
 
         # 区分点なし区間ではチェックボックスを出さない
         plain_viewer = client.get(f"/recordings/{session_id}/timeline?seg={seg_plain_id}")
         assert plain_viewer.status_code == 200
-        assert "途中欠落の区分補正を適用する" not in plain_viewer.text
+        assert "時間の飛び" not in plain_viewer.text
 
         # プレビュー OFF（DB・ファイル不変）と 422 検証
         assert client.get(f"/partials/recordings/{session_id}/timeline?seg={seg_shift_id}&use_timeline_shifts=invalid").status_code == 422
         preview_off = client.get(f"/partials/recordings/{session_id}/timeline?seg={seg_shift_id}&use_timeline_shifts=0")
         assert preview_off.status_code == 200
-        assert "区分補正 無効" in preview_off.text
-        assert "欠落区間（ファイル外）" not in preview_off.text
+        assert "時間の飛びの補正 無効" in preview_off.text
+        assert "時間が飛んだ区間（ファイル外）" not in preview_off.text
         assert "00:00:18.000" in preview_off.text
         with engine.connect() as connection:
             assert connection.execute(sa.select(segments.c.timeline_shift_enabled).where(segments.c.id == seg_shift_id)).scalar_one() is True

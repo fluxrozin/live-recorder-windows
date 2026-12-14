@@ -26,11 +26,11 @@ def _iso(moment: datetime) -> str:
 def test_comment_cell_states_follow_matrix_rules():
     cell = lambda *states: subtitle_cell(list(states), COMMENT_SEGMENT_LABEL)  # noqa: E731
     assert cell("active") == {"cls": "run", "text": "収集中"}
-    assert cell("assigned") == {"cls": "ok", "text": "完了"}
-    # コメント0件の区間は「対象なし」。完了と混ざれば完了に数える。
+    assert cell("assigned") == {"cls": "ok", "text": "収録済み"}
+    # コメント0件の区間は処理済みだが、収録した区間数には含めない。
     assert cell("empty") == {"cls": "none", "text": "対象なし"}
     assert cell("empty", "empty") == {"cls": "none", "text": "対象なし"}
-    assert cell("assigned", "empty") == {"cls": "ok", "text": "完了 2/2"}
+    assert cell("assigned", "empty") == {"cls": "ok", "text": "収録済み 1/2（対象なし 1）"}
     assert cell("failed") == {"cls": "fail", "text": "収集失敗"}
     assert cell("failed", "failed") == {"cls": "fail", "text": "収集失敗 0/2"}
     assert cell("partial") == {"cls": "part", "text": "一部のみ"}
@@ -40,6 +40,21 @@ def test_comment_cell_states_follow_matrix_rules():
     assert cell("active", "unsynced")["cls"] == "part"
     matrix = subtitle_matrix({"comment_list": "assigned,empty", "speech_list": "completed,completed", "ass_list": "-,-"})
     assert [(item["name"], item["cls"]) for item in matrix] == [("コメント", "ok"), ("文字起こし", "ok"), ("ASS", "none")]
+
+
+def test_recorded_sources_are_distinct_from_ass_output_and_silence():
+    for n in (1, 2):
+        cols = subtitle_matrix({
+            "comment_list": ",".join(["assigned"] * n),
+            "speech_list": ",".join(["completed"] * n),
+            "ass_list": ",".join(["completed"] * n),
+        })
+        suffix = "" if n == 1 else " 2/2"
+        assert [cell["text"] for cell in cols] == ["収録済み" + suffix, "収録済み" + suffix, "完了" + suffix]
+    assert subtitle_matrix({"speech_list": "empty,empty"})[1]["text"] == "発話なし"
+    assert subtitle_matrix({"speech_list": "empty,completed"})[1]["text"] == "収録済み 1/2（発話なし 1）"
+    assert subtitle_matrix({"speech_list": "completed,failed"})[1]["text"] == "失敗 1/2"
+    assert subtitle_matrix({"speech_list": "completed,running"})[1]["text"] == "処理中 1/2"
 
 
 @pytest.fixture
@@ -105,7 +120,7 @@ def test_history_comment_list_and_need_views(recorder):
     assert lists[sids["f"]] == "partial"
     assert all("srt_list" not in row for row in rows)  # コメントSRTの出力状態は一覧に出さない
     cells = {row["id"]: subtitle_matrix(row)[0] for row in rows}
-    assert cells[sids["a"]] == {"cls": "ok", "text": "完了 2/2", "name": "コメント"}
+    assert cells[sids["a"]] == {"cls": "ok", "text": "収録済み 1/2（対象なし 1）", "name": "コメント"}
     assert cells[sids["b"]]["cls"] == "run"
     assert cells[sids["c"]]["cls"] == "fail"
     assert cells[sids["d"]]["text"] == "対象なし"

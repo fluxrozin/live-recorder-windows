@@ -59,11 +59,11 @@
             {% elif archive_pending %}<span class="st warn">削除状態の確認待ち</span>
             {% elif p.state == "valid" %}<span class="st ok">{{ p.state|rec }}</span>{% elif p.state == "pending" %}<span class="st run">取得中</span>{% else %}<span class="st warn">{{ p.state|rec }}</span>{% endif %}
             {% if p.raw_retained and p.state == "valid" %}<span class="pill warn">仮ファイル残存</span>{% endif %}</td>
-          <td>{% if wt %}<div class="num nowrap" title="取得プロセスが動いていた時刻の範囲（壁時計）">取得 {{ wt.started_at|dt("%H:%M:%S") }}–{{ wt.ended_at|dt("%H:%M:%S") }}</div>{% endif %}
+          <td>{% if wt %}<div class="num nowrap" title="動画の取得を開始した時刻と終了した時刻">取得 {{ wt.started_at|dt("%H:%M:%S") }}–{{ wt.ended_at|dt("%H:%M:%S") }}</div>{% endif %}
             {{ saved(p, "", p.video_saved_at) }}
-            {% if wt %}
-            {% if wt.notice %}<div class="sub sub-warn">再生時間が壁時計より{{ wt.gap_ms|elapsed }}短い</div>{% endif %}
-            {% if wt.shifts %}<div class="sub muted">途中欠落 {{ wt.shifts }} か所</div>{% endif %}{% elif archive_pending or p.state != "valid" or not p.path %}<span class="faint">—</span>{% endif %}</td>
+            {% if wt and wt.notice %}<div class="sub sub-warn">録画ファイルの再生時間が取得時間より{{ wt.gap_ms|elapsed }}短い</div>{% endif %}
+            {% if p.timeline_shifts %}<div class="sub muted">{{ ui.shift_summary(p.timeline_shifts) }}</div>
+            {% elif not wt and (archive_pending or p.state != "valid" or not p.path) %}<span class="faint">—</span>{% endif %}</td>
           <td class="w-act">{% if p.state == "valid" %}<a class="btn btn-sm ghost" href="/recordings/{{ s.id }}/timeline?seg={{ p.id }}">タイムライン</a>{% endif %}</td>
         </tr>
         {% set valid = p.state == "valid" and not archive_pending %}
@@ -148,12 +148,12 @@
       {# CSPでstyle属性を使えないため、幅は再生位置（ms）を座標にしたSVGで表す。 #}
       <svg class="heat" viewBox="0 0 {{ part.duration_ms }} 28" preserveAspectRatio="none" aria-hidden="true" focusable="false">
         {% for b in part.bins %}<a href="/recordings/{{ s.id }}/timeline?seg={{ part.segment_id }}&amp;at={{ b.start_ms }}#at" tabindex="-1"><rect class="heat-cell heat-{{ b.level }}" x="{{ b.start_ms }}" y="0" width="{{ b.end_ms - b.start_ms }}" height="28"><title>{{ b.start_ms|cue }}〜：発話 {{ b.speech|num }}／コメント {{ b.comment|num }}（計 {{ b.total|num }}）</title></rect></a>{% endfor %}
-        {% for x in part.shifts %}<line class="heat-shift" x1="{{ x }}" x2="{{ x }}" y1="0" y2="28"><title>途中欠落</title></line>{% endfor %}
+        {% for x in part.shifts %}<line class="heat-shift" x1="{{ x }}" x2="{{ x }}" y1="0" y2="28"><title>{{ x|cue }}：録画の途中で時間が飛んだ位置</title></line>{% endfor %}
       </svg>
       <div class="heat-axis" aria-hidden="true"><span>{{ 0|cue }}</span><span>{{ part.duration_ms|cue }}</span></div>
     </div>
     {% endfor %}
-    <p class="sub muted">1分ごとの発話とコメントの件数を、録画の再生位置で並べています。色を押すとタイムラインのその時刻を開きます。{% if a.parts|map(attribute="shifts")|select|list %}橙の線は途中欠落の位置です。{% endif %}{% if a.speech_missing %}文字起こしの結果を確認できない区間は、発話を数えていません。{% endif %}</p>
+    <p class="sub muted">1分ごとの発話とコメントの件数を、録画の再生位置で並べています。色を押すとタイムラインのその時刻を開きます。{% if a.parts|map(attribute="shifts")|select|list %}橙の線は録画の途中で時間が飛んだ位置です。{% endif %}{% if a.speech_missing %}文字起こしの結果を確認できない区間は、発話を数えていません。{% endif %}</p>
     <div class="activity-tables">
       <div class="table-wrap">
         <table class="t dense">

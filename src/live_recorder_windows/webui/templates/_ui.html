@@ -36,6 +36,9 @@
 </span>
 {% endmacro %}
 
+{% macro shift_seconds(ms) %}{{ ("%.3f"|format(ms / 1000)).rstrip("0").rstrip(".") }}秒{% endmacro %}
+{% macro shift_summary(shifts) %}録画の途中に時間の飛び {{ shifts|length }}か所（計{{ shift_seconds(shifts|sum(attribute="wall_gap_ms")) }}）{% endmacro %}
+
 {# 字幕3種のマトリクス。列見出しは sub_matrix_head。セルの意味はツールチップと画面外の語で伝える。 #}
 {% macro sub_matrix_head() %}<span class="subm-head" title="コメント・文字起こし・ASS"><span aria-hidden="true">コメ</span><span aria-hidden="true">音声</span><span aria-hidden="true">ASS</span><span class="sr-only">字幕（コメント・文字起こし・ASS）</span></span>{% endmacro %}
 {% macro sub_matrix_cells(row) %}<span class="subm">{% for cell in sub_matrix(row) %}<i class="g {{ cell.cls }}" title="{{ cell.name }}：{{ cell.text }}"><span class="sr-only">{{ cell.name }}：{{ cell.text }}</span></i>{% endfor %}</span>{% endmacro %}
