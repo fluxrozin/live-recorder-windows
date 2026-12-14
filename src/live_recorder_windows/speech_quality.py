@@ -38,6 +38,9 @@ _WIDE_ALIGNMENT_EDGE = 3.0
 _WIDE_ALIGNMENT_MIN_CHARS = 3
 # 端や語の間にこれより長い空きがあるcueは、時刻を動かさずフラグだけ付ける。
 _IDLE_GAP = 3.0
+# 語の空きで cue を中で分けてよい、文・句の切れ目（直前の本文の最後の文字、または分ける位置の空白）。
+_IDLE_CUT_ENDS = frozenset("。、！？!?…」』")
+_IDLE_CUT_SPACES = (" ", "　")
 # 語時刻へ直接合わせるcueの、最後の語の長さの上限、末尾を区切り単位の終了へ戻す上限、
 # 開始を区切り単位の開始より前へ出す上限（秒）。新しい録画で再確認するまでの暫定値。
 _MAX_LAST_WORD = 1.0
@@ -853,8 +856,11 @@ def reflag_after_retime(cues: list[dict]) -> list[dict]:
 
 
 def tighten_idle_gaps(cues: list[dict]) -> tuple[list[dict], int]:
-    """語時刻がある cue の、3秒以上の語の空きで本文を分け、空きの端は語の範囲へ縮める（本文は変えない）。
+    """語時刻がある cue の、3秒以上の語の空きのうち文・句の切れ目で本文を分け、空きの端は語の範囲へ縮める
+    （本文は変えない）。
 
+    中で分けるのは、直前の本文が `_IDLE_CUT_ENDS` で終わるか、分ける位置に空白がある空きだけ。
+    言葉の途中の空きは、時刻合わせが語を無音の上へ引き伸ばしたものが多いので分けない（`idle_gap` は残る）。
     分ける位置は空きの後の語の始まり。本文に対応する語が見つからない位置では分けず、cue の先頭・末尾の文字に
     当たる語が無い側は縮めない。変えた cue は時刻に依存する品質フラグを判定し直す。戻り値は (cue 列, 変えた cue 数)。"""
     result: list[dict] = []
@@ -870,6 +876,15 @@ def tighten_idle_gaps(cues: list[dict]) -> tuple[list[dict], int]:
         result.extend(pieces)
         changed.extend([True] * len(pieces))
     return (_reflag(result, changed), count) if count else (cues, 0)
+
+
+def _is_phrase_break(text: str, position: int) -> bool:
+    """本文の `position` の手前が、文・句の切れ目か。
+
+    `position` は前後の空白を除いた語の始まりなので、分ける位置の空白は必ず手前にある。"""
+    head = text[:position]
+    stripped = head.rstrip()
+    return head.endswith(_IDLE_CUT_SPACES) or (bool(stripped) and stripped[-1] in _IDLE_CUT_ENDS)
 
 
 def _idle_pieces(cue: dict) -> list[dict] | None:
@@ -893,6 +908,7 @@ def _idle_pieces(cue: dict) -> list[dict] | None:
         previous_cut = cuts[-1][1] if cuts else 0
         if (
             int(words[number][0]) - latest >= gap_ms and at is not None
+            and _is_phrase_break(text, at[0])
             and _has_lexical(text[previous_cut:at[0]]) and _has_lexical(text[at[0]:])
         ):
             cuts.append((number, at[0]))

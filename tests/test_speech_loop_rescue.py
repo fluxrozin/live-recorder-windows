@@ -5,6 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 
 from live_recorder_windows import speech_worker as worker
@@ -224,6 +225,39 @@ def test_idle_gap_leaves_close_words_and_unmatched_text_alone():
     # 8秒を超えたまま残る、空きのあるcueは aq=unc の対象。
     assert asr_uncertain(unmatched) and not asr_uncertain(close)
     assert not asr_uncertain({**unmatched, "quality_flags": []})
+
+
+def test_idle_gap_does_not_split_in_the_middle_of_a_phrase():
+    cue = _stored(0, 17_000, "楽しみです", [[0, 1_000, "楽し"], [6_000, 7_000, "み"], [12_000, 17_000, "です"]])
+    cues, changed = tighten_idle_gaps([cue])
+    assert changed == 0 and cues == [cue]
+    assert "idle_gap" in cues[0]["quality_flags"] and asr_uncertain(cues[0])
+
+
+@pytest.mark.parametrize("text", [
+    *(f"やっほー{mark}久しぶり" for mark in "。、！？!?…」』"), "やっほー 久しぶり", "やっほー　久しぶり",
+])
+def test_idle_gap_splits_after_a_phrase_break(text):
+    head = text.removesuffix("久しぶり").strip()
+    cue = _stored(0, 10_000, text, [[0, 1_000, head], [8_000, 10_000, "久しぶり"]])
+    cues, changed = tighten_idle_gaps([cue])
+    assert changed == 1
+    assert [c["text"] for c in cues] == [head, "久しぶり"]
+
+
+def test_idle_gap_splits_when_the_space_belongs_to_the_next_word():
+    # 認識結果のように語の文字列が空白から始まる場合も、その空白で分ける。
+    cue = _stored(0, 10_000, "やっほー 久しぶり", [[0, 1_000, "やっほー"], [8_000, 10_000, " 久しぶり"]])
+    cues, changed = tighten_idle_gaps([cue])
+    assert changed == 1 and [c["text"] for c in cues] == ["やっほー", "久しぶり"]
+
+
+def test_idle_gap_trims_silent_edges_even_without_a_split():
+    cue = _stored(0, 20_000, "楽しみです", [[5_000, 6_000, "楽し"], [11_000, 12_000, "みです"]])
+    cues, changed = tighten_idle_gaps([cue])
+    assert changed == 1
+    assert [(c["text"], c["start_ms"], c["end_ms"]) for c in cues] == [("楽しみです", 5_000, 12_000)]
+    assert cues[0]["words"] == cue["words"] and "idle_gap" in cues[0]["quality_flags"]
 
 
 # --- 拡張ASSの全区間への案内 --------------------------------------------------
