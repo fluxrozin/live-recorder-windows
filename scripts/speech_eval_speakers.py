@@ -209,8 +209,8 @@ def replay(recording: Recording, variant: Variant, models: tuple[Path, Path] | N
                     role, sid = captured["classify"](vec, ref, others, duration_ms=duration_ms)
                     if captured["suppress_target"] and role == "target_candidate":
                         role, sid = "unknown", None
-                    # 製品（planA-e9）と同じく、分割の他の人側は話者不明で出す
-                    if op == "split" and role == "other":
+                    # 製品（planA-e10）と同じく、分割の他の人側と新規補完の他の人は話者不明で出す
+                    if op in ("split", "new") and role == "other":
                         role, sid = "unknown", None
             vec = recording.vectors.get(span)
             sim_t, sim_o = (None, None) if vec is None else audio.embedding_scores(vec, ref, others)

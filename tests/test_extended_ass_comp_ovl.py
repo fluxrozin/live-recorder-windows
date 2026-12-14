@@ -98,6 +98,25 @@ def test_pipeline_makes_partial_complement_and_overlap(tmp_path):
     assert res["overlap_candidate_count"] >= 2
 
 
+def test_new_complement_outputs_other_speaker_as_unknown(tmp_path):
+    """新規補完の他の人は話者不明で出し、根拠スコアは残す。重複発話は話者IDを保つ（2026-12-14 利用者決定）。"""
+
+    def reasr_with_other_voice(wav, cands, *args, **kwargs):
+        # 24.5秒は他の人の声（O_VEC）。重複発話ではない新規補完にする
+        return [*_fake_reasr(wav, cands, *args, **kwargs),
+                {"kind": "recovered", "start_ms": 24_500, "end_ms": 26_500, "text": "他の人の新規"}]
+
+    res = run_worker_pipeline(tmp_path / "x.wav", _request(), pyannote_fn=_fake_py,
+                              embed_fn=_fake_emb, reasr_fn=reasr_with_other_voice)
+    rows = {e["text"]: e for e in res["recovered_events"]}
+    new = rows["他の人の新規"]
+    assert "merge_op" not in new
+    assert (new["speaker_role"], new["speaker_id"], new["speaker_quality"]) == ("unknown", None, "uncertain")
+    assert new["speaker_short"] is False  # 2秒の発話なので「短くて判定できない」扱いにしない
+    assert new["sim_target"] is not None and new["sim_other"] is not None
+    assert (rows["相づち"]["speaker_role"], rows["相づち"]["speaker_id"]) == ("other", "S01")
+
+
 def test_overlap_is_not_added_when_host_cue_speaker_is_unknown(tmp_path):
     """所属cueの話者が不明なら別人と判断できないので、重複発話を足さない（R-3、安全側）。"""
 

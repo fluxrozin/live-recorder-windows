@@ -631,6 +631,12 @@ def run_worker_pipeline(
     )
     note_events.extend(comp_notes)
 
+    # 分割と同じ理由で、新規補完の他の人も話者不明で出す（2026-12-14 利用者決定）。重複発話の採否と部分補完の併合は
+    # 話者IDで決まるので、併合の後で伏せる。根拠スコアと「短くて判定できなかった」は元の判定のまま残す
+    for ev in recovered_events:
+        if ev.get("merge_op") is None and ev["speaker_role"] == "other":
+            ev.update(speaker_role="unknown", speaker_id=None, speaker_quality="uncertain")
+
     for rej in rejected_raw:
         if rej.get("reason") not in NOTE_REJECTION_REASONS:
             continue
