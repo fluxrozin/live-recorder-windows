@@ -17,6 +17,7 @@ from live_recorder_windows.speech_quality import (
     SpeechWord,
     accept_retry,
     asr_uncertain,
+    is_video_thanks,
     keep_stable,
     refine_cue_times,
     review_marks,
@@ -108,6 +109,28 @@ def test_video_thanks_needs_silence_or_low_score():
     ) == "stock_phrase"
 
 
+@pytest.mark.parametrize("text", [
+    "この動画を見てくれてありがとう!",
+    "動画を見てくれてありがとうございました",
+    "最後まで動画を見ていただいてありがとうございます",
+    "私たちのビデオをご覧いただきありがとうございます。",
+    "今日の動画を最後まで見て頂きまして本当にありがとうございました",
+])
+def test_video_thanks_matches_video_closings(text):
+    assert is_video_thanks(text)
+
+
+@pytest.mark.parametrize("text", [
+    "見てくれてありがとう",
+    "見てくれた皆さんもありがとうございました",
+    "来てくれてありがとう",
+    "動画を見てくれてありがとう今日は海に来ました",
+    "動画を見てくれてうれしい",
+])
+def test_video_thanks_keeps_what_the_streamer_says(text):
+    assert not is_video_thanks(text)
+
+
 # --- 認識し直し -------------------------------------------------------------
 
 def test_retry_drops_only_the_broken_pieces():
@@ -161,7 +184,7 @@ def test_worker_retry_shifts_the_window_and_salvages_before_the_loop(monkeypatch
     class _Model:
         def transcribe(self, window, **options):
             calls.append((window.size, options.get("temperature"), options.get("repetition_penalty")))
-            if len(calls) == 1:  # 1回目は何も採れない
+            if len(calls) < 3:  # 無音なし・無音付きのどちらも何も採れない
                 return [SimpleNamespace(
                     start=0.5, end=3.0, text="無音の片", avg_logprob=-0.2, no_speech_prob=0.9, compression_ratio=1.0,
                     seek=0,
@@ -184,13 +207,44 @@ def test_worker_retry_shifts_the_window_and_salvages_before_the_loop(monkeypatch
     kept, stats = worker._retry_regions(
         _Model(), np.zeros(16_000 * 20, dtype=np.float32), "ja", {}, [(1.0, 12.0)], raw, [], aligned, True,
     )
-    # 窓は1〜12秒（11秒）。1回目は先頭へ無音0.5秒を足し、2回目は温度を上げる。
-    assert [(size, penalty) for size, _t, penalty in calls] == [(16_000 * 11 + 8_000, 1.1), (16_000 * 11, 1.1)]
-    assert calls[1][1] == (0.4, 0.6, 0.8)
+    # 窓は1〜12秒（11秒）。無音なし、先頭へ無音0.5秒、無音なしで温度を上げる、の順に試す。
+    assert [(size, penalty) for size, _t, penalty in calls] == [
+        (16_000 * 11, 1.1), (16_000 * 11 + 8_000, 1.1), (16_000 * 11, 1.1),
+    ]
+    assert calls[2][1] == (0.4, 0.6, 0.8) and calls[0][1] == calls[1][1] != calls[2][1]
     [cue] = kept
     assert cue.text == "今日はいい天気ですね" and (cue.start, cue.end) == (1.0, 3.0)
     assert aligned[0] == () and aligned[cue.segment] == cue.words and cue.words[0].start == 1.5
-    assert (stats["attempted"], stats["attempts"], stats["added"], stats["salvaged"]) == (1, 2, 1, 1)
+    assert (stats["attempted"], stats["attempts"], stats["added"], stats["salvaged"]) == (1, 3, 1, 1)
+    assert stats["audio_ms"] == 33_000
+
+
+@pytest.mark.parametrize("succeeds_on", [2, None])
+def test_worker_retry_adds_lead_only_after_the_plain_window_fails(monkeypatch, succeeds_on):
+    calls = []
+
+    class _Model:
+        def transcribe(self, window, **options):
+            calls.append((window.size, options.get("temperature")))
+            silent = 0.1 if len(calls) == succeeds_on else 0.9
+            return [SimpleNamespace(
+                start=1.0, end=3.0, text="聞き直した本文", avg_logprob=-0.2, no_speech_prob=silent,
+                compression_ratio=1.0, seek=0,
+            )], None
+
+    monkeypatch.setattr(worker, "_seed_sampling", lambda: None)
+    good = _cue(0.0, 2.0, "よい発話", segment=0)
+    last = _cue(8.0, 9.0, "よい二", segment=1)
+    kept, stats = worker._retry_regions(
+        _Model(), np.zeros(16_000 * 20, dtype=np.float32), "ja", {}, [(0.0, 9.0)], [good, last], [good, last],
+        [(), ()], False,
+    )
+    # 本文の無い空き（2〜8秒）は、何も採れなくても温度の試行をしない。
+    assert [size for size, _t in calls] == [16_000 * 6, 16_000 * 6 + 8_000]
+    assert calls[0][1] == calls[1][1] and stats["attempts"] == 2
+    # 先頭に足した無音0.5秒の分は、区切りの時刻から引く。
+    added = [(cue.start, cue.end) for cue in kept if cue.text == "聞き直した本文"]
+    assert added == ([(2.5, 4.5)] if succeeds_on else [])
 
 
 # --- 長い空きをまたぐcue ------------------------------------------------------

@@ -69,12 +69,15 @@ _CONDITIONAL_STOCK_PHRASES = frozenset({
     "笑",
 })
 
-# 「ビデオをご覧いただきありがとうございます」系（配信者が実際に言う締めではないが、無音・雑音で出る）。
-# 本文全体がこの句のとき、無音らしさが高いか認識スコアが低ければ除外する。新しい録画で再確認するまでの暫定値。
+# 「ビデオをご覧いただきありがとうございます」「動画を見てくれてありがとう」系（配信者が実際に言う締めではないが、
+# 無音・雑音で出る）。「動画」か「ビデオ」を含まない「見てくれてありがとう」等は実際の発話なので当てない。
+# 本文全体がこの句のとき、本文の認識では無音らしさが高いか認識スコアが低ければ除外し、認識し直しの片と
+# 拡張ASSの局所再認識では無条件に除外する。新しい録画で再確認するまでの暫定値。
 _VIDEO_THANKS = re.compile(
-    r"(?:私たちの|この|本日の|今日の)?(?:最後まで)?ビデオを(?:最後まで)?ご覧"
-    r"(?:いただき|いただいて|頂き|頂いて|くださり|くださって|下さり|下さって)"
-    r"(?:まして)?(?:誠に|本当に)?ありがとうございま(?:す|した)"
+    r"(?:私たちの|この|本日の|今日の)?(?:最後まで)?(?:ビデオ|動画)を(?:最後まで)?"
+    r"(?:ご覧(?:いただき|いただいて|頂き|頂いて|くださり|くださって|下さり|下さって)"
+    r"|見て(?:くれて|いただいて|頂いて|いただき|頂き|くださって|下さって))"
+    r"(?:まして)?(?:誠に|本当に)?ありがとう(?:ございま(?:す|した))?"
 )
 _VIDEO_THANKS_LOW_LOGPROB = -0.8
 
@@ -188,7 +191,7 @@ def keep_stable(cues: list[SpeechCue]) -> tuple[list[SpeechCue], dict[str, int]]
 
 
 def is_video_thanks(text: str) -> bool:
-    """本文全体が「ビデオをご覧いただきありがとうございます」系の定型句か。"""
+    """本文全体が「ビデオをご覧いただきありがとうございます」「動画を見てくれてありがとう」系の定型句か。"""
     return _VIDEO_THANKS.fullmatch(_normalize(text)) is not None
 
 
@@ -263,6 +266,7 @@ _RETRY_NO_TEXT_MIN = 3.0  # 声の区間で本文が出なかった空きは、�
 _RETRY_PAD = 2.0  # 窓を前後の採用発話の手前まで広げる上限
 _RETRY_WINDOW_MAX = 30.0
 _RETRY_MIN_LENGTH_RATIO = 0.6  # 置き換え後の本文が、元の本文より短くなりすぎないこと
+_RETRY_MIN_GAIN = 0.1  # 置き換えに求める平均対数確率の改善の下限（僅差では崩れた本文へ置き換わる。暫定値）
 _SALVAGE_MIN_CHARS = 4  # 反復の手前だけを残すときの、本文の最短文字数（区切り記号を除く。暫定値）
 _RETRY_PRIORITY = ("dropped", "no_text", "low_confidence")
 
@@ -350,7 +354,8 @@ def accept_retry(
     片の条件は、圧縮率が正常、反復・定型句でない、無音らしくない、認識スコアが足りること。
     圧縮率と認識スコアは窓ごとの値なので、窓の圧縮率が高いときは片の本文だけの圧縮率で見直す。
     反復を含む片は、反復の手前の本文が条件を満たすなら、語の境目で切ってそこまでを残す。
-    置き換える元の発話があるときは、認識スコアの平均が元より良く、本文が短くなりすぎないことも求める。
+    置き換える元の発話があるときは、認識スコアの平均が元より `_RETRY_MIN_GAIN` 以上良く、
+    本文が短くなりすぎないことも求める。
     落とした片があるときは、採る片で半分以上覆えない元の発話は残し、それに重なる片は使わない。
     """
     counts = _window_counts(candidates)
@@ -382,7 +387,7 @@ def accept_retry(
         before = _mean_logprob(removed)
         old_length = sum(len(_normalize(cue.text)) for cue in removed)
         new_length = sum(len(_normalize(cue.text)) for cue in accepted)
-        if before is None or mean <= before or new_length < old_length * _RETRY_MIN_LENGTH_RATIO:
+        if before is None or mean < before + _RETRY_MIN_GAIN or new_length < old_length * _RETRY_MIN_LENGTH_RATIO:
             return [], []
     if (region.kind == "dropped" or not removed) and low_confidence(mean):
         return [], []

@@ -151,10 +151,12 @@ RETRY_MAX_REGIONS = 80
 RETRY_MAX_AUDIO_SECONDS = 600.0
 RETRY_MAX_SECONDS = 180.0
 
-# 認識し直す条件。同じ窓を同じ設定で認識すると同じ反復が再現するため、窓の先頭へ無音を足して区切り位置をずらし、
-# 反復を抑える。反復・崩壊で除外した範囲で何も採れなければ、温度を上げてもう1回だけ試す。暫定値。
+# 認識し直す条件（試す順）。同じ設定の繰り返しは同じ反復を再現するため、反復の抑制を加える。
+# 何も採れなければ窓の先頭へ無音を足して区切り位置をずらす（無音を足すと拾えない発話があるので先には足さない）。
+# 温度を上げる最後の条件は、反復・崩壊で除外した範囲だけで使う。暫定値。
 # (先頭へ足す無音の秒数, 設定に上書きする認識条件)
 RETRY_ATTEMPTS: tuple[tuple[float, dict], ...] = (
+    (0.0, {"repetition_penalty": 1.1}),
     (0.5, {"repetition_penalty": 1.1}),
     (0.0, {"repetition_penalty": 1.1, "temperature": (0.4, 0.6, 0.8)}),
 )
@@ -214,7 +216,7 @@ def _retry_regions(
             break
         seconds = region.end - region.start
         clip_audio = audio[int(region.start * 16000):int(region.end * 16000)]
-        attempts = RETRY_ATTEMPTS if region.kind == "dropped" else RETRY_ATTEMPTS[:1]
+        attempts = RETRY_ATTEMPTS if region.kind == "dropped" else RETRY_ATTEMPTS[:2]
         started = False
         for lead, overrides in attempts:
             if stats["audio_ms"] / 1000 + seconds > RETRY_MAX_AUDIO_SECONDS:

@@ -228,6 +228,11 @@ def test_retry_is_accepted_only_when_better():
     nothing = ([], [])
     assert accept_retry(region, replaced, [_cue(0.0, 4.0, "あい", avg_logprob=-0.2)]) == nothing  # 短すぎる
     assert accept_retry(region, replaced, [_cue(0.0, 4.0, "あいうえおかきくけこ", avg_logprob=-1.3)]) == nothing
+    # 改善が0.1未満なら置き換えず、0.1以上なら置き換える。
+    weak = [_cue(0.0, 4.0, "あいうえおかきくけこ", avg_logprob=-0.9)]
+    assert accept_retry(region, weak, [_cue(0.0, 4.0, "あいうえおかきくけこさ", avg_logprob=-0.81)]) == nothing
+    enough = [_cue(0.0, 4.0, "あいうえおかきくけこさ", avg_logprob=-0.79)]
+    assert accept_retry(region, weak, enough) == (enough, weak)
     silent = RetryRegion(0.0, 4.0, "no_text")
     assert accept_retry(silent, [], [_cue(0.0, 4.0, "ご視聴ありがとうございました")]) == nothing
     assert accept_retry(silent, [], [_cue(0.0, 4.0, "聞こえた言葉", avg_logprob=-0.9)]) == nothing
@@ -255,9 +260,11 @@ def test_worker_retry_replaces_text_and_aligns_it_in_recording_time(monkeypatch)
         _Model(), np.zeros(16_000 * 20, dtype=np.float32), "ja", {}, [(0.0, 10.0)], raw, list(raw), aligned, True,
     )
     assert [c.text for c in kept] == ["聞き直した本文"]
-    assert calls[0][1] is False and stats["replaced"] == 1
-    # 窓の先頭に足した無音の分は、区切りと語の時刻から引く。
-    assert aligned[0] == () and abs(aligned[kept[0].segment][0].start - kept[0].start - 0.1) < 1e-9
+    # 1回目（手前の空きとまとめた0〜10秒の窓、無音を足さない）で採れたら、2回目はしない。
+    assert calls == [(16_000 * 10, False)] and (stats["attempts"], stats["replaced"]) == (1, 1)
+    # 無音を足さないので、区切りと語の時刻は窓の開始を足すだけ。
+    assert kept[0].start == 0.5
+    assert aligned[0] == () and abs(aligned[kept[0].segment][0].start - 0.6) < 1e-9
     monkeypatch.setattr(worker, "RETRY_MAX_REGIONS", 0)
     kept, stats = worker._retry_regions(
         _Model(), np.zeros(16_000 * 20, dtype=np.float32), "ja", {}, [(0.0, 10.0)], raw, list(raw), [()], True,
