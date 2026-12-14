@@ -31,10 +31,12 @@ from .capture import (
     tiktok_identity,
 )
 from .comment_srt import (
+    COMMENT_DONE_STATES,
     SegmentClock,
     assign_comments,
     parse_media_gap_reason,
     segment_clock_from_row,
+    segment_comment_state,
     segments_with_comments,
 )
 from .database import broadcasts, collection_gaps, comments, segments, sessions, streamers
@@ -62,9 +64,6 @@ def _external_matches(platform: str, stored_external: str | None, stored_room: s
         return same_tiktok_live(known_stream, known_room, None, observed_stream)
     return same_tiktok_live(known_stream, known_room, observed_stream, observed_room)
 
-# 録画一覧の「コメ」の列：収集を終えてコメントが揃った状態と、揃わずに終わった状態（失敗 failed は別扱い）。
-COMMENT_DONE_STATES = ("complete", "empty")
-COMMENT_PARTIAL_STATES = ("partial", "restricted", "changed_broadcast")
 # 覚えておくセッション数。録画一覧の1ページ（最大200件）とホームの直近分が押し出し合わない数。
 COMMENT_SEGMENT_CACHE_SIZE = 512
 
@@ -1044,22 +1043,10 @@ class Recorder:
                     ))
                     self._comment_segments.put(key, cached)
                 found = cached
-            tokens = []
-            for seg in segs:
-                if state == "active":
-                    tokens.append("active")
-                elif state == "failed":
-                    tokens.append("failed")
-                elif clocks[seg.id] is None and item.get("comments"):
-                    tokens.append("unsynced")
-                elif state in COMMENT_DONE_STATES:
-                    tokens.append("assigned" if seg.id in found else "empty")
-                elif state in COMMENT_PARTIAL_STATES:
-                    tokens.append(state)
-                else:
-                    # 想定外の文字列だけがここへ来る（comment_state は NOT NULL で、NULL は保存できない）。
-                    # 要対応のSQL（_history_conditions の not_in）も同じ値を数え、件数と表示がそろう。
-                    tokens.append("unknown")
+            tokens = [
+                segment_comment_state(state, in_file=seg.id in found, unsynced=clocks[seg.id] is None and bool(item.get("comments")))
+                for seg in segs
+            ]
             item["comment_list"] = ",".join(tokens) if tokens else None
 
     @staticmethod
@@ -1229,6 +1216,12 @@ class Recorder:
             if clock is not None:
                 clocks.append(clock)
         assignment = assign_comments(comment_rows, clocks)
+        for part in value["segments"]:
+            if part["state"] == "valid":
+                cues = assignment.cues.get(part["id"])
+                part["segment_comment_state"] = segment_comment_state(
+                    row.comment_state, in_file=bool(cues), unsynced=cues is None and bool(comment_rows),
+                )
         value["comment_excluded"] = assignment.excluded
         value["gaps"] = [dict(g._mapping) for g in gaps]
         for gap in value["gaps"]:

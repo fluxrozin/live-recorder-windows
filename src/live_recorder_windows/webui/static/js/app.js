@@ -2747,10 +2747,10 @@
       regenSp.disabled = true;
       try {
         const result = await api("POST", `/api/v1/segments/${regenSp.dataset.regenSpeech}/speech`);
-        if (result.ok) { toast("音声SRTの再生成を受け付けました"); markRegions(["history", "speech", "dashboard"]); }
+        if (result.ok) { toast("文字起こしの再実行を受け付けました"); markRegions(["history", "speech", "dashboard"]); }
         else toast(errorText(result), true);
       } catch {
-        toast("音声SRTの受付を確認できませんでした。区間の字幕状態を読み直します", true);
+        toast("文字起こしの受付を確認できませんでした。区間の字幕状態を読み直します", true);
         markRegions(["history", "speech"]);
       } finally { regenSp.disabled = false; }
       return;

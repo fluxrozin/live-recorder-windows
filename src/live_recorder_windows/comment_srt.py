@@ -340,6 +340,22 @@ def _matching_segment(instant: datetime, clocks: list[SegmentClock]) -> tuple[Se
     return clock, start
 
 
+COMMENT_DONE_STATES = ("complete", "empty")
+
+
+def segment_comment_state(state: str | None, *, in_file: bool, unsynced: bool = False) -> str:
+    """録画一覧・詳細・タイムラインで共通の区間状態。SRT出力とは独立。"""
+    if state in ("active", "failed"):
+        return state
+    if unsynced:
+        return "unsynced"
+    if state in COMMENT_DONE_STATES:
+        return "assigned" if in_file else "empty"
+    if state in ("partial", "restricted", "changed_broadcast"):
+        return state
+    return "unknown"
+
+
 def segments_with_comments(rows, clocks: list[SegmentClock]) -> set[str]:
     """コメントが1件以上ファイル内に入る区間ID（区間の選び方は assign_comments と同じ）。
 

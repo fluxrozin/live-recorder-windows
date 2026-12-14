@@ -378,6 +378,9 @@ table[data-reordering="true"] tbody tr:not(.reorder-selected):hover { background
 .menu > summary::after { content: "▾"; margin-left: 4px; font-size: .85em; }
 .menu-body { position: absolute; right: 0; top: calc(100% + 4px); z-index: 5; display: flex; flex-direction: column; gap: 6px; padding: 8px; background: var(--lr-surface); border: 1px solid var(--lr-border-strong); border-radius: var(--lr-r-md); box-shadow: 0 6px 20px rgba(18, 25, 38, .12); min-width: 150px; }
 /* 区間ビューワー：見出し → 状態チップ → 表示切替・絞り込み・画面モード → 時刻補正（作業） → タイムバーと時系列、右に作業パネル */
+.status-group { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px 12px; }
+.stack > [data-region="subtitle-status"]:not([hidden]) { gap: 8px; }
+.status-title { min-width: 6em; font-size: var(--lr-fs-aux); font-weight: 600; color: var(--lr-text-sub); }
 .status-chips { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; }
 .status-chip { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 4px 6px; padding: 5px 12px; background: var(--lr-surface); border: 1px solid var(--lr-border); border-radius: var(--lr-r-md); font-size: var(--lr-fs-aux); }
 .status-chip-label { color: var(--lr-text-sub); }
@@ -912,6 +915,7 @@ details.fold > :not(summary) { margin: 0 18px 14px; }
 .rec-state-row .spacer { flex: 1; }
 .card-title { font-size: var(--lr-fs-body); font-weight: 600; margin: 0; padding: 12px 18px 0; }
 /* 名前（2行）・状態の印・量・処理・操作ボタンの1行目を同じ基線に揃える（上揃えだと部品ごとの行箱の差で縦がずれる） */
+.t.files-table { min-width: 560px; }
 .t.files-table td, .t.files-table tbody th[scope="row"] { vertical-align: baseline; padding-top: 10px; padding-bottom: 10px; }
 .storage-location { margin: 0; }
 .rec-table .who .cell2 { max-width: 360px; }

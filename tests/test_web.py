@@ -801,20 +801,27 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path, browser_port):
                         id=part, session_id=sid, state="valid", path=str(video),
                         temporary_path=str(rec / ".fixture.part"), started_at=stamp, duration_ms=1000,
                         volume_id=str(volume_id), file_id=str(file_id), srt_state="unexported", speech_state="completed", ass_state="completed",
-                        transcript_generation="1-1",
+                        transcript_generation="1-1", speech_cue_count=1,
                         transcript_json='[{"index":1,"start_ms":100,"end_ms":900,"text":"発話"}]',
                     ))
                 with page.expect_response(f"**/partials/recordings/{sid}/timeline**"):
                     page.goto(f"{base}/recordings/{sid}/timeline?seg={part}")
                 assert not list(rec.glob("fixture_*.srt"))
+                source = page.get_by_role("list", name="元データ").get_by_role("listitem")
+                output = page.get_by_role("list", name="字幕ファイル").get_by_role("listitem")
+                expect(source).to_have_text(["コメント 対象なし 0 件", "文字起こし 完了 1 cue"])
+                expect(output).to_have_text(["コメントSRT 未出力", "音声SRT 未出力", "ASS 完了"])
                 with page.expect_response("**/api/v1/segments/*/speech-srt") as exported:
                     page.get_by_role("button", name="音声SRTを出力").click()
                 assert exported.value.json()["export_state"] == "valid"
                 assert "発話" in (rec / "fixture_speech.srt").read_text(encoding="utf-8")
+                expect(output.nth(1)).to_have_text("音声SRT 完了")
                 with page.expect_response("**/api/v1/segments/*/comment-srt") as no_comments:
                     page.get_by_role("button", name="コメントSRTを出力").click()
                 assert no_comments.value.json()["srt_state"] == "none"
                 assert not (rec / "fixture_comment.srt").exists()
+                expect(output.first).to_have_text("コメントSRT 対象なし")
+                expect(source).to_have_text(["コメント 対象なし 0 件", "文字起こし 完了 1 cue"])
                 # 補正は作業モードだけに出る
                 expect(page.locator("details[data-tool='sync']")).to_be_hidden()
                 page.get_by_role("button", name="作業する").click()

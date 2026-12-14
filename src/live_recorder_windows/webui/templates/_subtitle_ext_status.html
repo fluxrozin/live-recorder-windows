@@ -23,7 +23,7 @@
   {# 公開された試行の条件は上の公開版と同じなので、公開に至っていない試行だけに出す。 #}
   {% if att.snapshot and (att.state not in ("completed", "partial") or ext.protected_existing_complete) %}
   <dl class="ext-result" data-ext-result="attempt">
-    {% if att.snapshot.speech_from_last_good is defined %}<div><dt>試行の入力 音声SRT</dt><dd>{{ "前回正常版" if att.snapshot.speech_from_last_good else "生成時の最新版" }}</dd></div>{% endif %}
+    {% if att.snapshot.speech_from_last_good is defined %}<div><dt>試行に使った文字起こし</dt><dd>{{ "前回正常版" if att.snapshot.speech_from_last_good else "生成時の最新版" }}</dd></div>{% endif %}
     {% if att.snapshot.sync_offset_ms is defined %}<div><dt>試行のコメント補正</dt><dd><span class="num">{{ att.snapshot.sync_offset_ms }}</span> ms</dd></div>{% endif %}
   </dl>
   {% endif %}

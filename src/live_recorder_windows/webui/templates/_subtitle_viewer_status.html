@@ -22,12 +22,27 @@
   data-extended-ass-cannot-reason="{{ ext.cannot_generate_reason or '' }}"
   data-extended-ass-protected-complete="{{ '1' if ext.protected_existing_complete else '0' }}"
 ></span>
-<ul class="status-chips" role="list" aria-label="この区間の字幕">
-  <li class="status-chip"><span class="status-chip-label">コメントSRT</span> <b>{{ seg.srt_state|srt }}</b> <span class="num">{{ in_file_comments|num }} 件</span></li>
-  <li class="status-chip"><span class="status-chip-label">文字起こし</span> <b>{{ seg.speech_state|sp }}</b>{% if seg.speech_cue_count is not none %} <span class="num">{{ seg.speech_cue_count|num }} cue</span>{% endif %}{% if seg.speech_state == "running" and seg.speech_updated_at %} <span class="sub">経過 <span data-elapsed-from="{{ seg.speech_updated_at }}">—</span></span>{% endif %}{% if seg.speech_state in ("running", "blocked", "failed") %} <span class="sub">{{ seg.speech_model or "—" }} / {{ seg.speech_device|show or "—" }}{% if seg.speech_language %} · {{ seg.speech_language }}{% endif %}</span>{% endif %}</li>
-  <li class="status-chip"><span class="status-chip-label">音声SRT</span> <b>{{ (seg.speech_export_state or ('valid' if seg.speech_path else 'unexported'))|srt }}</b></li>
-  <li class="status-chip"><span class="status-chip-label">ASS</span> <b>{% if pub.exists %}拡張（{% if pub.needs_regen %}旧版・再生成必要{% elif pub.kind == "partial" %}最新部分版{% else %}最新完全版{% endif %}）{% elif seg.ass_path and seg.ass_kind == "standard" %}標準（{{ seg.ass_state|ass }}）{% else %}{{ seg.ass_state|ass }}{% endif %}</b>{% if pub.exists %} <span class="num">{{ pub.published_at|dt }}</span>{% elif seg.ass_kind != "extended" and seg.ass_omitted_comments %} <span class="num">省略 {{ seg.ass_omitted_comments|num }} 件</span>{% endif %}{% if att.state in ("pending", "running", "failed", "blocked") or (att.state == "partial" and ext.protected_existing_complete) %} <span class="sub">試行 {{ att.state|ext_ass }}</span>{% endif %}{% if att.state == "running" and att.updated_at %} <span class="sub">経過 <span data-elapsed-from="{{ att.updated_at }}">—</span></span>{% endif %}</li>
-</ul>
+<div class="status-group">
+  <span class="status-title" id="source-status">元データ</span>
+  <ul class="status-chips" role="list" aria-labelledby="source-status">
+    <li class="status-chip"><span class="status-chip-label">コメント</span> <b>{{ sub_cell(segment_comment_state, "comment_list").text }}</b> <span class="num">{{ in_file_comments|num }} 件</span></li>
+    <li class="status-chip"><span class="status-chip-label">文字起こし</span> <b>{{ seg.speech_state|sp }}</b>{% if seg.speech_cue_count is not none %} <span class="num">{{ seg.speech_cue_count|num }} cue</span>{% endif %}{% if seg.speech_state == "running" and seg.speech_updated_at %} <span class="sub">経過 <span data-elapsed-from="{{ seg.speech_updated_at }}">—</span></span>{% endif %}{% if seg.speech_state in ("running", "blocked", "failed") %} <span class="sub">{{ seg.speech_model or "—" }} / {{ seg.speech_device|show or "—" }}{% if seg.speech_language %} · {{ seg.speech_language }}{% endif %}</span>{% endif %}</li>
+  </ul>
+</div>
+<div class="status-group">
+  <span class="status-title" id="output-status">字幕ファイル</span>
+  <ul class="status-chips" role="list" aria-labelledby="output-status">
+    <li class="status-chip"><span class="status-chip-label">コメントSRT</span> <b>{{ seg.srt_state|srt }}</b></li>
+    <li class="status-chip"><span class="status-chip-label">音声SRT</span> <b>{{ (seg.speech_export_state or ('valid' if seg.speech_path else 'unexported'))|srt }}</b></li>
+    <li class="status-chip"><span class="status-chip-label">ASS</span> <b>{% if pub.exists %}拡張（{% if pub.needs_regen %}旧版・再生成必要{% elif pub.kind == "partial" %}最新部分版{% else %}最新完全版{% endif %}）{% elif seg.ass_path and seg.ass_kind == "standard" %}標準（{{ seg.ass_state|ass }}）{% else %}{{ seg.ass_state|ass }}{% endif %}</b>{% if pub.exists %} <span class="num">{{ pub.published_at|dt }}</span>{% elif seg.ass_kind != "extended" and seg.ass_omitted_comments %} <span class="num">省略 {{ seg.ass_omitted_comments|num }} 件</span>{% endif %}{% if att.state in ("pending", "running", "failed", "blocked") or (att.state == "partial" and ext.protected_existing_complete) %} <span class="sub">試行 {{ att.state|ext_ass }}</span>{% endif %}{% if att.state == "running" and att.updated_at %} <span class="sub">経過 <span data-elapsed-from="{{ att.updated_at }}">—</span></span>{% endif %}</li>
+  </ul>
+  {% if segment.session_ended_at %}
+  <div class="actions">
+    <button type="button" class="btn btn-sm" data-export-srt="comment" data-segment-id="{{ segment_id }}">コメントSRTを出力</button>
+    <button type="button" class="btn btn-sm" data-export-srt="speech" data-segment-id="{{ segment_id }}"{{ ' disabled' if not segment.transcript_generation }}>音声SRTを出力</button>
+  </div>
+  {% endif %}
+</div>
 
 {% if media_gaps %}
 <p class="notice" role="status">このファイルには映像・音声が欠けた区間があります：{% for item in media_gaps %}<span class="num">{{ item.start_ms|cue }}〜{{ item.end_ms|cue }}</span>{{ "、" if not loop.last }}{% endfor %}。</p>
@@ -35,11 +50,4 @@
 
 {% if ext_coverage.generated and ext_coverage.missing %}
 <p class="notice notice-info" role="status">この録画には拡張ASSのない区間があります（{% for p in ext_coverage.missing %}区間{{ p.segment_no }}{{ "、" if not loop.last }}{% endfor %}）。「作業する」の「このサンプルで全{{ siblings|length }}区間を作成」でまとめて作成できます。</p>
-{% endif %}
-
-{% if segment.session_ended_at %}
-<div class="actions">
-  <button type="button" class="btn btn-sm" data-export-srt="comment" data-segment-id="{{ segment_id }}">コメントSRTを出力</button>
-  <button type="button" class="btn btn-sm" data-export-srt="speech" data-segment-id="{{ segment_id }}"{{ ' disabled' if not segment.transcript_generation }}>音声SRTを出力</button>
-</div>
 {% endif %}

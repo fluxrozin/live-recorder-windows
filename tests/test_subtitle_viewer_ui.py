@@ -12,7 +12,7 @@ import pytest
 import sqlalchemy as sa
 from starlette.testclient import TestClient
 
-from live_recorder_windows.database import comments, segments
+from live_recorder_windows.database import comments, segments, sessions
 from live_recorder_windows.extended_ass_render import (
     ExtendedAssMeta,
     ExtendedCommentEvent,
@@ -663,6 +663,7 @@ def test_timeline_kind_and_tag_filters_are_split_and_combined_with_and(tmp_path,
                 segments.update().where(segments.c.id == seg_id).values(
                     transcript_json=json.dumps(cues, ensure_ascii=False),
                     transcript_generation="1-1",
+                    speech_cue_count=len(cues), srt_state="unexported", speech_export_state="unexported",
                     timeline_shifts_json=shifts_json,
                     timeline_shift_enabled=True,
                 )
@@ -778,15 +779,44 @@ def test_timeline_kind_and_tag_filters_are_split_and_combined_with_and(tmp_path,
         assert bar_html.index('id="cue-q"') < bar_html.index("条件を解除") < bar_html.index('<span class="spacer"></span>')
         assert "tag=low_confidence" in filtered_page
 
-        # 状態チップのコメントSRT件数は、統合表示・拡張ASS表示・状態バーのSSE部分更新のすべてで0件にならず一致する
+        # 件数は絞り込み前の区間内コメントと確定発話に付き、未出力の両SRTには付かない。
         for url in (
             f"{TL}?seg={seg_id}",
+            f"{TL}?seg={seg_id}&kind=speech",
             f"{TL}?seg={seg_id}&view=extended",
             f"{TLP}/status?seg={seg_id}",
         ):
             status_html = client.get(url).text
-            chip = re.search(r'<li class="status-chip"><span class="status-chip-label">コメントSRT</span>.*?</li>', status_html, re.S)
-            assert chip is not None and "2 件" in chip.group(0), f"expected 2 件 in {url}: {chip and chip.group(0)}"
+            groups = re.findall(r'<ul class="status-chips".*?</ul>', status_html, re.S)
+            assert len(groups) == 2
+            source, output = [" ".join(re.sub(r"<[^>]+>", " ", group).split()) for group in groups]
+            assert source == "コメント 完了 2 件 文字起こし 完了 8 cue", url
+            assert output.startswith("コメントSRT 未出力 音声SRT 未出力 ASS 拡張"), url
+
+    finally:
+        service.voices.stop()
+        engine.dispose()
+
+
+def test_recording_and_timeline_separate_processing_from_srt_exports(tmp_path):
+    service, engine, recording = _make_service(tmp_path, 18265)
+    try:
+        sid, seg_id = "a" * 32, "b" * 32
+        _seed_segment(engine, recording, srt_text=SAMPLE_SRT, extra_seg={"speech_export_state": "failed"})
+        with engine.begin() as conn:
+            conn.execute(sessions.update().where(sessions.c.id == sid).values(comment_state="partial"))
+        client = TestClient(service.app, base_url="http://127.0.0.1:18265")
+        assert "segment_comment_state" not in client.get(f"/api/v1/sessions/{sid}").json()["segments"][0]
+        status = client.get(f"{TLP}/status?seg={seg_id}").text
+        assert "コメント</span> <b>一部のみ</b>" in status
+        assert "コメントSRT</span> <b>完了</b>" in status
+        assert "音声SRT</span> <b>失敗</b>" in status
+        for prefix in ("", "/partials"):
+            detail = client.get(f"{prefix}/recordings/{sid}").text
+            rows = re.findall(r'<tr>\s*<th scope="row">.*?</tr>', detail, re.S)
+            comment, speech = [" ".join(re.sub(r"<[^>]+>", " ", row).split()) for row in rows if "SRT</span>" in row]
+            assert "完了" in comment and "コメント 一部のみ" in comment
+            assert "失敗" in speech and "文字起こし 完了" in speech and "文字起こしを再実行" in speech
     finally:
         service.voices.stop()
         engine.dispose()

@@ -45,6 +45,7 @@ from .comment_srt import (
     place_comments,
     render_assigned,
     segment_clock_from_row,
+    segment_comment_state,
 )
 from .database import broadcasts, collection_gaps, comments, segments, sessions, streamers
 from .extended_ass_render import (
@@ -738,18 +739,18 @@ def speech_publish_plan(
     cues: list[dict], duration_ms: int, *, word_timestamps_skipped: bool, has_existing: bool,
     raw_cues_dropped: bool = False, empty_audio: bool = False,
 ) -> tuple[str, str]:
-    """publish / empty / keep。正常な無発話だけ既存SRTを外し、異常や語時刻の欠落では前回を残す。"""
+    """publish / empty / keep。正常な無発話は空の文字起こしを保存し、異常時は前回を残す。"""
     if empty_audio:
-        return "keep", "抽出した音声が空のため音声SRTを更新しません"
+        return "keep", "抽出した音声が空のため文字起こしを更新できませんでした"
     if raw_cues_dropped:
-        return "keep", "認識cueを字幕にできなかったため既存の音声SRTを保持しました"
+        return "keep", "認識結果を字幕にできなかったため文字起こしを更新できませんでした"
     if word_timestamps_skipped and has_existing:
-        return "keep", "語時刻を取得できなかったため前回の音声SRTを保持しました"
+        return "keep", "語時刻を取得できなかったため前回の結果を保持しました"
     if duration_ms <= 0:
-        return "keep", "媒体長が不明なため音声SRTを更新しません"
+        return "keep", "媒体長が不明なため文字起こしを更新できませんでした"
     rendered = render_speech_srt(cues, duration_ms)
     if cues and not rendered:
-        return "keep", "有効な発話時刻が無かったため既存の音声SRTを保持しました"
+        return "keep", "有効な発話時刻が無かったため文字起こしを更新できませんでした"
     if not rendered:
         return "empty", ""
     return "publish", ""
@@ -1721,7 +1722,7 @@ class SubtitlePipeline:
             self.events.notify("speech", "history")
             return {"segment_id": seg_id, "export_state": values["speech_export_state"], "error": error}
 
-    # ------------------------------------------------------------ 音声SRT生成
+    # ------------------------------------------------------------ 文字起こし
     def _cuda_wait_reason(self) -> str | None:
         """cuda の新規開始を保留する理由。開始してよいときは None。"""
         if self.settings["subtitles"]["speech"]["speech_device"] != "cuda":
@@ -2111,7 +2112,7 @@ class SubtitlePipeline:
             else:
                 reason = ""
             if reason == "word_timestamps_skipped":
-                logger.warning("語時刻を取得できなかったため、既存の音声SRTがある再生成は前回を保持します")
+                logger.warning("語時刻を取得できなかったため、文字起こしの前回の結果があれば保持します")
             # 区間ごとに認識したか・区間の数・区間の外へ出て捨てた本文の数（長尺の処理時間との切り分け用）。
             logger.info(
                 "音声認識 segment=%s cue=%s raw=%s text=%s filtered=%s words=%s vad=%s %s filter=%s"
@@ -2498,7 +2499,7 @@ class SubtitlePipeline:
                 if current is None:
                     raise ValueError("保存済みの録画区間が見つかりません")
                 if current.ass_attempt_kind == "extended" and current.ass_state in ("pending", "running"):
-                    raise RuntimeError("この区間は拡張ASSを生成中のため音声SRTを再生成できません")
+                    raise RuntimeError("この区間は拡張ASSを生成中のため文字起こしを再実行できません")
                 if current.speech_state == "running":
                     raise RuntimeError("この区間はすでに処理中です")
                 if current.speech_state == "pending":
@@ -2550,7 +2551,7 @@ class SubtitlePipeline:
         return True
 
     def cancel_speech(self, seg_id: str) -> dict:
-        """待機中の音声SRT生成を取り消し、処理中なら中止する。最後の正常版は変更しない。"""
+        """待機中の文字起こしを取り消し、処理中なら中止する。最後の正常版は変更しない。"""
         with self.engine.connect() as connection:
             seg = connection.execute(
                 sa.select(segments.c.session_id, segments.c.state, sessions.c.ended_at)
@@ -3732,11 +3733,11 @@ class SubtitlePipeline:
         include_rows: bool = True, include_comment_count: bool = False,
         voice_marks: Callable[[str | None], tuple[dict[int, int], dict[int, int]]] | None = None,
     ) -> dict | None:
-        """コメント原文と管理済み音声SRTを、ファイルを書かずに1本の時刻順へ読む。
+        """コメント原文と確定した文字起こしを、ファイルを書かずに1本の時刻順へ読む。
 
         at_ms を渡すと、その再生位置以降の最初の行を含むページを返し、その行に anchor を付ける。
         include_rows=False のときは状態バー・拡張ASS表示向けに行配列とタイムバーを省略する。
-        include_comment_count=True のときは状態チップ用にコメントSRT件数だけを時刻列から算出する。
+        include_comment_count=True のときは状態チップ用に区間内のコメント件数を時刻列から算出する。
         """
         need_placements = include_rows or include_comment_count
         with self.engine.connect() as connection:
@@ -3937,6 +3938,7 @@ class SubtitlePipeline:
         start_idx = (page - 1) * size
         delta = media_write_delta_ms(seg["started_at"], seg["last_write_at"], seg["duration_ms"])
         saved_offset = int(seg["sync_offset_ms"] or 0)
+        in_file_comments = sum(1 for item in placements if item.in_file) if need_placements else None
         seg_dict = dict(seg)
         extended_ass = _extended_ass_summary(
             seg_dict, speech_cue_total=len(speech_cues), speech_gen=speech_gen, session_active=session_active,
@@ -3968,7 +3970,8 @@ class SubtitlePipeline:
             "preview_use_shifts": effective_use_shifts,
             "write_delta_label": format_write_delta(delta),
             "display_ms": display_ms,
-            "in_file_comments": sum(1 for item in placements if item.in_file),
+            "in_file_comments": in_file_comments,
+            "segment_comment_state": segment_comment_state(seg["comment_state"], in_file=bool(in_file_comments)) if need_placements else None,
             "speech_generation": speech_gen,
             "speech_cue_total": len(speech_cues),
             "other_speaker_cues": other_speakers,

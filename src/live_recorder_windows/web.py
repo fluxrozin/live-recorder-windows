@@ -115,7 +115,7 @@ EXTENDED_ASS_LABEL = {
 }
 COMMENT_LABEL = {"complete": "収集完了", "partial": "一部のみ", "failed": "収集失敗", "active": "収集中", "restricted": "アクセス制限",
                  "changed_broadcast": "配信変更"}
-# 録画一覧の「コメ」の列（区間ごとのコメントの処理状態。recorder.history の comment_list）。
+# 録画一覧・詳細・タイムラインで共通の、区間ごとのコメントの処理状態。
 COMMENT_SEGMENT_LABEL = {
     "active": "収集中", "assigned": "完了", "empty": "対象なし", "failed": "収集失敗", "partial": "一部のみ",
     "restricted": "アクセス制限", "changed_broadcast": "配信変更", "unsynced": "同期不能", "unknown": "状態不明",
@@ -3233,7 +3233,7 @@ class Web:
         detail["archive"] = await asyncio.to_thread(maint_svc.archive_delete_status, self.service.target.control, detail)
         for part in detail["segments"]:
             for k in list(part):
-                if k in {"path", "transcript_json"} or k.endswith("_path"):
+                if k in {"path", "transcript_json", "segment_comment_state"} or k.endswith("_path"):
                     part.pop(k, None)
         return {k: v for k, v in detail.items() if k != "external_id"}
 
