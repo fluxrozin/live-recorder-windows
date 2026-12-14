@@ -367,6 +367,14 @@ def test_dashboard_groups_the_same_display_name(tmp_path: Path):
         running = client.get("/partials/system/storage").text  # 照合は保存先の部分更新
         assert 'id="reconcile-cancel"' in running and 'data-run-id="running-view"' in running
         assert 'id="reconcile-start"' not in running
+        service.reconciler._latest.update(
+            state="completed", checked=2, target_count=2, anomaly_total=1, unconfirmed=1,
+            unconfirmed_counts={"changed": 1}, issue_counts={"content_mismatch": 1},
+            anomalies=[{"issue": "content_mismatch", "file": "demo_speech.srt", "segment_id": "seg1"}],
+        )
+        for html in (client.get("/partials/system/storage").text, client.get("/system").text):
+            assert "処理中・照合中に変更 1 件" in html
+            assert "SRTの内容がDBと不一致" in html and "demo_speech.srt" in html
         assert "<dt>確定した録画</dt>" not in system.text
         assert "storage.max_recording_gib" not in settings_page.text
         assert "保存容量上限" not in settings_page.text

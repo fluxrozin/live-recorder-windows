@@ -30,12 +30,16 @@
       {% if reconcile %}
       <div><dt>開始／終了</dt><dd class="num">{{ reconcile.started_at|dt }} ／ {{ reconcile.finished_at|dt }}</dd></div>
       <div><dt>管理ファイル</dt><dd class="num">確認 {{ reconcile.checked }}{% if reconcile.target_count is not none %} / {{ reconcile.target_count }}{% endif %} · 正常 {{ reconcile.ok }} · 確認不能 {{ reconcile.unconfirmed }}{% if reconcile.target_count is not none and reconcile.target_count > reconcile.checked %} · 未調査 {{ reconcile.target_count - reconcile.checked }}{% endif %}</dd></div>
+      {% if reconcile.unconfirmed_counts %}
+      {% set reasons = {"changed": "処理中・照合中に変更", "offline": "ドライブ未接続", "source_unknown": "字幕の元データを確認できません", "unknown": "読取・所有情報を確認できません"} %}
+      <div><dt>確認不能の内訳</dt><dd>{% for reason, count in reconcile.unconfirmed_counts.items() %}{{ reasons.get(reason, "その他") }} {{ count }} 件{% if not loop.last %} · {% endif %}{% endfor %}</dd></div>
+      {% endif %}
       <div><dt>異常・所見</dt><dd class="num">{{ reconcile.anomaly_total }} 件{% if reconcile.truncated %}（うち {{ reconcile.anomalies|length }} 件を表示）{% endif %}</dd></div>
       <div><dt>実行ID</dt><dd class="num break-anywhere">{{ reconcile.run_id }}</dd></div>
       {% endif %}
     </dl>
     {% if reconcile and reconcile.issue_counts %}
-    {% set issues = {"outside_root": "管理範囲外", "missing": "不在", "identity_mismatch": "実体が不一致", "size_mismatch": "サイズが不一致", "orphan_temp": "残存する一時ファイル", "unregistered": "未登録ファイル"} %}
+      {% set issues = {"outside_root": "管理範囲外", "missing": "不在", "identity_mismatch": "実体が不一致", "size_mismatch": "サイズが不一致", "content_mismatch": "SRTの内容がDBと不一致", "orphan_temp": "残存する一時ファイル", "unregistered": "未登録ファイル"} %}
     <details data-view-id="reconcile-{{ reconcile.run_id }}">
       <summary>異常・所見の内訳</summary>
       <ul>

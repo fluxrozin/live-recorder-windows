@@ -30,7 +30,7 @@ Video and comments are separate jobs. When one side hits a problem, the other co
 
 **The words are tied to the recording.** After a capture settles, speech transcription and standard ASS generation run automatically. Export comment or speech SRT from the timeline when you need a separate file. Speech is recognized with faster-whisper on each voiced span, so a cue stays inside that span and does not run on through the silence. The transcript is filed under the streamer’s name. It does not decide which person said each line. An NVIDIA GPU is used when one is available. You can choose the CPU instead. Prepare models and the optional alignment runtime from Home or Settings. Once you consent, the app can prepare missing components in the selected packs according to your settings.
 
-**The timeline is for checking, not just for storage.** Open a recording and read comments and speech on the recording clock. In work mode, preview and save comment timing corrections. Export the comment SRT separately to get a file with the saved timing. Play a spoken line. Search the same words across every recording you have kept.
+**The timeline is for checking, not just for storage.** Open a recording and read comments and speech on the recording clock. In work mode, preview and save comment timing corrections. After the first export, saving a timing correction updates the affected comment SRT files. Successful retranscription updates the speech SRT. If there are no cues, LiveRecorder keeps the previous file and marks it as such. Play a spoken line. Search the same words across every recording you have kept.
 
 **A streamer’s voice carries over.** Link an account to a streamer, then register lines where only that person speaks. The app keeps voice features, never the audio, and later ranks lines in a new recording by how close they sound. You still listen and choose the samples yourself.
 
@@ -130,7 +130,7 @@ TikTok LIVE とツイキャスの配信を、動画・コメント・字幕ま�
 1回の録画で、保存先のフォルダに次のファイルができます。
 
 - **動画**
-- **コメント SRT・音声 SRT**：必要な区間を選んで、タイムラインから書き出します。
+- **コメント SRT・音声 SRT**：初回は区間を選んでタイムラインから書き出します。以降は時刻補正の保存で該当するコメント SRT が、文字起こしの再実行成功で音声 SRT が更新されます。対象が0件なら前回のファイルを残します。「再出力が必要」と表示されたら、保存先を確認してタイムラインから再度書き出してください。
 - **ASS 字幕**（動画と同じ名前の `.ass`）：コメントと発話をまとめた標準の ASS を自動で作ります。声のサンプルを選んで拡張 ASS を作ると、同じファイルが拡張版に置き換わります。拡張 ASS には行ごとに推定した話者が付きますが、これは機械による推定で、本人と確定したものではありません。
 
 動画の録画とコメントの取得は別々の処理なので、どちらかに問題が起きても、もう一方はできるところまで続けます。保存を終えたファイルは、後から別の録画で上書きされることはありません。
@@ -143,7 +143,7 @@ NVIDIA の GPU があれば GPU で処理し、CPU を選ぶこともできま�
 
 ### タイムラインで確かめ、録画をまたいで探す
 
-録画を開くと、コメントと発話を録画の時刻に沿って読めます。発話はその場で再生して聞き直せます。コメントの時刻がずれているときは、「作業する」から補正をプレビューして保存でき、補正後のコメント SRT は区間を選んで書き出します。検索画面では、保存したすべての録画からコメントや発話を探せます。
+録画を開くと、コメントと発話を録画の時刻に沿って読めます。発話はその場で再生して聞き直せます。コメントの時刻がずれているときは、「作業する」から補正をプレビューして保存できます。検索画面では、保存したすべての録画からコメントや発話を探せます。
 
 ### 配信者の声を次の録画に生かす
 

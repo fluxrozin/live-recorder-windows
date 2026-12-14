@@ -15,6 +15,7 @@ import threading
 import time
 import tomllib
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
@@ -23,9 +24,11 @@ from uuid import uuid4
 import sqlalchemy as sa
 
 from .capture import ensure_broadcast, stored_broadcast
+from .comment_srt import assign_comments, render_assigned, segment_clock_from_row
 from .database import (
     KNOWN_PRIOR_REVISIONS,
     SCHEMA_REVISION,
+    app_state,
     broadcasts,
     collection_gaps,
     comments,
@@ -39,6 +42,7 @@ from .database import (
     verify_existing_schema,
 )
 from .files import (
+    busy_media_sessions,
     checked_local_path,
     file_failure_reason,
     file_identity,
@@ -46,12 +50,14 @@ from .files import (
     overlaps,
     pin_media_input,
     publish_new,
+    read_owned_for_check,
     remove_owned,
     session_work_lock,
     volume_mounted,
     write_new,
 )
 from .media import MediaTools
+from .media_ops import PREFIX as REPLACEMENT_PREFIX
 from .media_ops import legacy_ass_files, reconcile_subtitle_replacements, subtitle_hold_message
 from .reasons import LOG_HINT, media_tools_reason
 from .retry_budget import budget_owner_key
@@ -632,6 +638,122 @@ def delete_archive(
 
 
 # ------------------------------------------------------------ 非同期読取専用ストレージ照合（設計§15.6）
+@dataclass(frozen=True)
+class _StorageFile:
+    session_id: str
+    path: Path
+    volume: str | None
+    file_id: str | None
+    size: int | None = None
+    duration_ms: int | None = None
+    export_state: str | None = None
+    source: tuple = ()
+
+
+def _storage_snapshot(engine):
+    """ファイル単位の世代と予約を取得。発話本文やASSのスナップショットは全件ロードしない。"""
+    c = segments.c
+    with engine.connect() as conn:
+        conn.exec_driver_sql("BEGIN")
+        rows = conn.execute(sa.select(
+            c.id, c.session_id, c.state, c.temporary_path, c.candidate_path,
+            c.path, c.volume_id, c.file_id, c.size_bytes, c.duration_ms,
+            c.srt_path, c.srt_volume_id, c.srt_file_id, c.srt_state, c.sync_offset_ms, c.timeline_shift_enabled,
+            c.speech_path, c.speech_volume_id, c.speech_file_id, c.speech_export_state, c.transcript_generation,
+            c.ass_path, c.ass_volume_id, c.ass_file_id,
+        ).order_by(c.session_id, c.segment_no)).all()
+        operations = conn.execute(sa.select(app_state).where(
+            app_state.c.key.startswith(REPLACEMENT_PREFIX, autoescape=True),
+        )).all()
+    items = {}
+    reserved = set()
+    changing = set()
+    owners = {}
+    for row in rows:
+        reserved.update(Path(p) for p in (row.temporary_path, row.candidate_path) if p)
+        if row.state == "pending":
+            items[row.id, "video"] = _StorageFile(row.session_id, Path(row.temporary_path), None, None)
+            changing.add((row.id, "video"))
+        if row.state not in ("valid", "publishing"):
+            continue
+        owners[row.id] = row.session_id
+        if row.path:
+            items[row.id, "video"] = _StorageFile(
+                row.session_id, Path(row.path), row.volume_id, row.file_id, row.size_bytes,
+            )
+            if row.state == "publishing":
+                changing.add((row.id, "video"))
+        if row.srt_path:
+            items[row.id, "comment_srt"] = _StorageFile(
+                row.session_id, Path(row.srt_path), row.srt_volume_id, row.srt_file_id,
+                duration_ms=row.duration_ms, export_state=row.srt_state,
+                source=(row.sync_offset_ms, row.timeline_shift_enabled),
+            )
+        if row.speech_path:
+            items[row.id, "speech_srt"] = _StorageFile(
+                row.session_id, Path(row.speech_path), row.speech_volume_id, row.speech_file_id,
+                duration_ms=row.duration_ms, export_state=row.speech_export_state, source=(row.transcript_generation,),
+            )
+        if row.ass_path:
+            items[row.id, "ass"] = _StorageFile(row.session_id, Path(row.ass_path), row.ass_volume_id, row.ass_file_id)
+    for seg_id, path, identity in legacy_ass_files(engine):
+        if seg_id in owners:
+            items[seg_id, "legacy_ass"] = _StorageFile(owners[seg_id], path, str(identity[0]), str(identity[1]))
+    for op in operations:
+        seg_id, kind = op.key.removeprefix(REPLACEMENT_PREFIX).rsplit(":", 1)
+        if seg_id not in owners:
+            continue
+        entry = json.loads(op.value)
+        key = seg_id, {"srt": "comment_srt", "speech": "speech_srt", "ass": "ass"}[kind]
+        changing.add(key)
+        reserved.update(Path(entry[name]) for name in ("temporary", "parked", "target"))
+        items.setdefault(key, _StorageFile(owners[seg_id], Path(entry["target"]), None, None))
+    busy = busy_media_sessions()
+    changing.update(key for key, item in items.items() if item.session_id in busy)
+    return items, reserved, changing
+
+
+def _storage_comments(engine, session_id):
+    c = segments.c
+    with engine.connect() as conn:
+        peers = conn.execute(sa.select(
+            c.id, c.segment_no, c.duration_ms, c.started_at, c.sync_offset_ms, c.timeline_shifts_json, c.timeline_shift_enabled,
+        ).where(c.session_id == session_id, c.state == "valid", c.path.is_not(None))).all()
+        rows = conn.execute(sa.select(comments).where(comments.c.session_id == session_id).order_by(comments.c.id)).all()
+    clocks = [clock for peer in peers if (clock := segment_clock_from_row(peer)) is not None]
+    return assign_comments(rows, clocks).cues
+
+
+def _check_srt_contents(engine, key, item, identity, session_comments, display_ms):
+    # subtitles は削除台帳を参照するため、公開時と同じ描画関数を実行時に取り込む。
+    from .subtitles import SRT_TIME_RE, _parse_tc, render_speech_srt
+
+    seg_id, kind = key
+    if kind == "speech_srt":
+        with engine.connect() as conn:
+            payload = conn.scalar(sa.select(segments.c.transcript_json).where(segments.c.id == seg_id))
+        if not payload:
+            return "source_unknown"
+        expected = render_speech_srt(json.loads(payload), item.duration_ms)
+    else:
+        cues = session_comments(item.session_id).get(seg_id)
+        if cues is None:
+            return "source_unknown"
+        expected = render_assigned(cues, item.duration_ms, display_ms)
+    # BOM と CRLF を許容し、想定サイズを大幅に超える外部編集ファイルを読み込まない。
+    data = read_owned_for_check(item.path, identity, len(expected) + expected.count(b"\n") + 4)
+    actual = data.removeprefix(b"\xef\xbb\xbf").replace(b"\r\n", b"\n")
+    if kind == "comment_srt" and actual != expected and expected:
+        # 出力後に表示秒数が変わっても、先頭cueの長さで全件を再現できれば正常。
+        head = actual.split(b"\n", 2)
+        match = SRT_TIME_RE.fullmatch(head[1].decode("ascii", "replace")) if len(head) > 1 else None
+        if match:
+            duration = _parse_tc(*match.groups()[4:]) - _parse_tc(*match.groups()[:4])
+            if 0 < duration <= 60_000:
+                expected = render_assigned(cues, item.duration_ms, max(100, duration))
+    return None if expected and actual == expected else "content_mismatch"
+
+
 class StorageReconciler:
     def __init__(self, engine, settings: dict, recording_root: Path, instance_id: str, recorder, events):
         self.engine = engine
@@ -675,6 +797,7 @@ class StorageReconciler:
                 "ok": 0,
                 "anomaly_total": 0,
                 "unconfirmed": 0,
+                "unconfirmed_counts": {},
                 "anomalies": [],
                 "issue_counts": {},
                 "truncated": False,
@@ -693,7 +816,7 @@ class StorageReconciler:
         checked = ok = anomaly_total = unconfirmed = 0
         anomalies: list[dict] = []
         issue_counts: dict[str, int] = {}
-        known: set[str] = set()
+        unconfirmed_counts: dict[str, int] = {}
         final_state = "completed"
         target_count = None
 
@@ -705,90 +828,144 @@ class StorageReconciler:
                 filename = str(path.relative_to(recording_root)) if path.is_relative_to(recording_root) else path.name
                 anomalies.append({"segment_id": segment_id, "kind": kind, "file": filename, "issue": issue})
 
-        try:
-            with self.engine.connect() as conn:
-                rows = conn.execute(sa.select(segments).where(segments.c.state == "valid")).all()
-            items: list[tuple[str, str, str, str | None, str | None, int | None]] = []
-            for seg in rows:
-                for kind, pcol, vcol, fcol, scol in (
-                    ("video", "path", "volume_id", "file_id", "size_bytes"),
-                    ("comment_srt", "srt_path", "srt_volume_id", "srt_file_id", None),
-                    ("speech_srt", "speech_path", "speech_volume_id", "speech_file_id", None),
-                    ("ass", "ass_path", "ass_volume_id", "ass_file_id", None),
-                ):
-                    raw_p = getattr(seg, pcol, None)
-                    if raw_p:
-                        items.append((seg.id, kind, raw_p, getattr(seg, vcol, None), getattr(seg, fcol, None), getattr(seg, scol, None) if scol else None))
+        def stop():
+            nonlocal final_state
+            if self._cancel.is_set():
+                final_state = "cancelled"
+            elif time.monotonic() >= deadline:
+                final_state = "partial"
+            return final_state != "completed"
 
-            # 旧2ファイル構成の片付け待ちASSも管理下のファイルとして照合する
-            valid_ids = {seg.id for seg in rows}
-            items += [
-                (seg_id, "ass", str(path), identity[0], identity[1], None)
-                for seg_id, path, identity in legacy_ass_files(self.engine) if seg_id in valid_ids
-            ]
+        @lru_cache(maxsize=1)
+        def session_comments(session_id):
+            return _storage_comments(self.engine, session_id)
 
-            target_count = len(items)
-            for idx, (seg_id, kind, raw_p, vol, fid, expected_size) in enumerate(items):
-                if self._cancel.is_set():
-                    final_state = "cancelled"
-                    break
-                if time.monotonic() >= deadline:
-                    final_state = "partial"
-                    break
-                checked += 1
+        def inspect(key, item):
+            try:
+                p = checked_local_path(item.path)
+                if not p.is_relative_to(recording_root):
+                    return "outside_root"
+                if not volume_mounted(p):
+                    return "offline"
                 try:
-                    p = checked_local_path(Path(raw_p))
-                    known.add(str(p.resolve()))
-                    if not p.is_relative_to(recording_root):
-                        add_anomaly("outside_root", kind, p, seg_id)
-                    elif not volume_mounted(p):
-                        unconfirmed += 1
-                    elif not p.is_file():
-                        add_anomaly("missing", kind, p, seg_id)
-                    elif vol and fid and file_identity(p) != (int(vol), int(fid)):
-                        add_anomaly("identity_mismatch", kind, p, seg_id)
-                    elif expected_size is not None and p.stat().st_size != expected_size:
-                        add_anomaly("size_mismatch", kind, p, seg_id)
-                    else:
-                        ok += 1
-                except (OSError, ValueError):
-                    unconfirmed += 1
-                if (idx + 1) % batch_size == 0:
+                    before = p.stat()
+                except FileNotFoundError:
+                    return "missing" if volume_mounted(p) else "offline"
+                if not item.volume or not item.file_id:
+                    return "unknown"
+                identity = int(item.volume), int(item.file_id)
+                observed = file_identity(p)
+                if observed != (before.st_dev, before.st_ino):
+                    return "changed"
+                if observed != identity:
+                    return "identity_mismatch"
+                if item.size is not None and before.st_size != item.size:
+                    return "size_mismatch"
+                issue = None
+                if key[1] in ("speech_srt", "comment_srt") and item.export_state == "valid":
+                    if not item.duration_ms:
+                        return "source_unknown"
+                    display_ms = round(self.settings["subtitles"]["comments"]["comment_srt_duration_seconds"] * 1000)
+                    issue = _check_srt_contents(self.engine, key, item, identity, session_comments, display_ms)
+                after = p.stat()
+                if (before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_ino, after.st_size, after.st_mtime_ns):
+                    return "changed"
+                return issue
+            except (OSError, ValueError, KeyError, TypeError):
+                return "unknown"
+
+        try:
+            initial, reserved, changing = _storage_snapshot(self.engine)
+            target_count = len(initial)
+            known = {item.path for item in initial.values()}
+            results = {}
+            for key, item in initial.items():
+                if stop():
+                    break
+                results[key] = "changed" if key in changing else inspect(key, item)
+                checked += 1
+                if checked % batch_size == 0:
                     with self._lock:
                         if self._latest and self._latest["run_id"] == run_id:
-                            self._latest.update(checked=checked, target_count=target_count, ok=ok,
-                                                anomaly_total=anomaly_total, unconfirmed=unconfirmed)
+                            self._latest.update(checked=checked, target_count=target_count)
                     self.events.notify("system")
                     time.sleep(0.05 if self.recorder.active else 0.005)
+
+            # 未登録候補の確定は走査後。字幕の置換台帳や録画の公開予約も突き合わせる。
+            candidates = {}
             scanned = 0
-            scan_cap = 2000
-            if final_state == "completed" and recording_root.is_dir() and volume_mounted(recording_root):
-                active_temps = set()
-                with self.engine.connect() as conn:
-                    for row in conn.execute(sa.select(segments.c.temporary_path, segments.c.candidate_path)).all():
-                        for raw in row:
-                            if raw:
-                                active_temps.add(str(Path(raw).resolve()))
-                for path in recording_root.rglob("*"):
-                    if self._cancel.is_set():
-                        final_state = "cancelled"
+            def scan_error(_err):
+                nonlocal final_state
+                final_state = "partial"
+
+            if not stop() and volume_mounted(recording_root) and checked_local_path(recording_root).is_dir():
+                for folder, dirs, names in os.walk(recording_root, onerror=scan_error):
+                    if stop():
                         break
-                    if time.monotonic() >= deadline:
+                    parent = Path(folder)
+                    dirs[:] = [d for d in dirs if not (parent / d).is_junction() and not (parent / d).is_symlink()]
+                    scanned += len(dirs)
+                    for name in names:
+                        if stop():
+                            break
+                        scanned += 1
+                        if scanned > 2000:
+                            final_state = "partial"
+                            break
+                        path = parent / name
+                        if path in known or path in reserved or path.is_symlink():
+                            continue
+                        if ".part" in name:
+                            candidates[path] = "orphan_temp"
+                        elif path.suffix.lower() in {".mp4", ".ts", ".flv", ".srt", ".ass"}:
+                            candidates[path] = "unregistered"
+                    if scanned > 2000:
                         final_state = "partial"
                         break
-                    scanned += 1
-                    if scanned > scan_cap:
-                        final_state = "partial"
-                        break
-                    if not path.is_file():
-                        continue
-                    resolved = str(path.resolve())
-                    if resolved in known or resolved in active_temps:
-                        continue
-                    issue = "orphan_temp" if ".part" in path.name else "unregistered"
-                    if issue == "unregistered" and path.suffix.lower() not in {".mp4", ".ts", ".flv", ".srt", ".ass"}:
-                        continue
-                    add_anomaly(issue, "disk", path)
+
+            # 消えた一時ファイルや参照できないパスを未登録と断定しない。
+            stable = {}
+            for path, issue in candidates.items():
+                if self._cancel.is_set() or time.monotonic() >= deadline:
+                    stop()
+                    break
+                try:
+                    if volume_mounted(path) and checked_local_path(path).is_file():
+                        stable[path] = issue
+                except (OSError, ValueError):
+                    final_state = "partial"
+
+            # 全件のI/O後に世代を再読込。途中で正常に完了した公開も、次回の照合まで未確認。
+            latest, active_temps, in_progress = _storage_snapshot(self.engine)
+            mounted = volume_mounted(recording_root)
+            known.update(item.path for item in latest.values())
+            writing = {latest[key].path.parent for key in in_progress}
+            target_count = len(initial.keys() | latest.keys())
+            if final_state == "completed":
+                for key in latest.keys() - initial.keys():
+                    results[key] = "changed"
+            checked = len(results)
+            for key, issue in results.items():
+                item = initial.get(key) or latest[key]
+                if key in in_progress or initial.get(key) != latest.get(key):
+                    issue = "changed"
+                elif not mounted and item.path.is_relative_to(recording_root):
+                    issue = "offline"
+                if issue is None:
+                    ok += 1
+                elif issue in ("changed", "offline", "unknown", "source_unknown"):
+                    unconfirmed += 1
+                    unconfirmed_counts[issue] = unconfirmed_counts.get(issue, 0) + 1
+                else:
+                    kind = "ass" if key[1] == "legacy_ass" else key[1]
+                    add_anomaly(issue, kind, item.path, key[0])
+            for path, issue in stable.items():
+                if not mounted or path in known or path in active_temps:
+                    continue
+                # 一時ファイル作成から置換台帳登録までの間も、書込み中の字幕を残骸扱いしない。
+                if issue == "orphan_temp" and path.parent in writing and path.name.startswith("."):
+                    continue
+                add_anomaly(issue, "disk", path)
         except Exception:
             final_state = "failed"
         finally:
@@ -803,6 +980,7 @@ class StorageReconciler:
                         "ok": ok,
                         "anomaly_total": anomaly_total,
                         "unconfirmed": unconfirmed,
+                        "unconfirmed_counts": unconfirmed_counts,
                         "anomalies": anomalies,
                         "issue_counts": issue_counts,
                         "truncated": anomaly_total > display_limit,

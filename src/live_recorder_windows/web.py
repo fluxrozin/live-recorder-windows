@@ -392,6 +392,26 @@ def subtitle_kind_cell(state: str | None, key: str) -> dict:
     return subtitle_cell([state], _KIND_LABELS[key])
 
 
+def srt_output_cell(segment, kind: str) -> dict:
+    """ファイルの出力状態と、再出力や前回版の確認が必要な場合の案内。"""
+    speech = kind == "speech"
+    path = segment[kind + "_path"]
+    state = segment["speech_export_state"] if speech else segment["srt_state"]
+    state = state or ("valid" if path else "unexported")
+    cell = subtitle_kind_cell(state, "srt_list")
+    note = ""
+    if path and state in ("failed", "held"):
+        note = "再出力が必要"
+    elif path and state == "none":
+        note = "前回版を保持"
+    elif speech and path and state == "valid":
+        # 自動更新導入前に、出力後の再文字起こしが成功していた録画。
+        saved, latest = segment["speech_srt_saved_at"], segment["speech_last_good_at"]
+        if saved and latest and latest > saved:
+            cell = {"cls": "part", "text": "再出力が必要"}
+    return {**cell, "note": note}
+
+
 def srt_sources(segment, comment_state: str | None) -> tuple[dict, dict]:
     """概要とタイムラインで、区間内の元データの収録とファイル出力を区別する。"""
     speech_state = segment["speech_state"]
@@ -532,6 +552,7 @@ class Web:
         self.env.globals["sub_matrix"] = subtitle_matrix
         self.env.globals["sub_cell"] = subtitle_kind_cell
         self.env.globals["srt_sources"] = srt_sources
+        self.env.globals["srt_output_cell"] = srt_output_cell
         self.env.globals["health_services"] = health_services
         self.env.filters["dt_recent"] = self.dt_recent
         app = service.app
@@ -1610,7 +1631,7 @@ class Web:
             if part["state"] == "valid":
                 part["timeline_shifts"] = parse_timeline_shifts(part.get("timeline_shifts_json"))
                 part["file_mtimes"] = {}
-                # SRTの出力後に再文字起こしが成功した場合も、ディスク上のSRTは前回の版。
+                # 自動更新導入前の出力も保存時刻から判別する。
                 speech_saved = part["speech_srt_saved_at"]
                 transcript = part["speech_last_good_at"]
                 part["previous_speech_srt"] = (

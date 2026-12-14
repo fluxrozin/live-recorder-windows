@@ -107,6 +107,19 @@ def session_work_lock(session_id: str) -> threading.RLock:
         return lock
 
 
+def busy_media_sessions() -> set[str]:
+    """照合は処理中の録画を待たず、ファイル操作の予約前後も区別する。"""
+    with _session_guard:
+        locks = list(_session_locks.items())
+    busy = set()
+    for session_id, lock in locks:
+        if lock.acquire(blocking=False):
+            lock.release()
+        else:
+            busy.add(session_id)
+    return busy
+
+
 def file_identity(path: Path) -> tuple[int, int]:
     return _identity(checked_local_path(path).stat(), path)
 
@@ -141,7 +154,7 @@ def _identity(info, path: Path) -> tuple[int, int]:
 
 
 @contextmanager
-def _owned_handle(path: Path, *, directory=False, pinned_input=False, pinned_output=False):
+def _owned_descriptor(path: Path, *, directory=False, pinned_input=False, pinned_output=False, shared_read=False):
     api = ctypes.WinDLL("kernel32", use_last_error=True)
     api.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
                                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
@@ -149,9 +162,10 @@ def _owned_handle(path: Path, *, directory=False, pinned_input=False, pinned_out
     api.SetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
     api.CloseHandle.argtypes = [wintypes.HANDLE]
     # データアクセスを要求しない属性専用ハンドルでは、Windowsが共有モードを強制しない。
-    access = 0xA0 if directory else (0x80000000 if pinned_input else 0x80 if pinned_output else 0x10080)
+    access = 0xA0 if directory else (0x80000000 if pinned_input or shared_read else 0x80 if pinned_output else 0x10080)
     flags = 0x02200000 if directory else 0x00200000  # BACKUP_SEMANTICS / OPEN_REPARSE_POINT
-    handle = api.CreateFileW(str(path), access, 3 if directory or pinned_output else 1, None, 3, flags, None)
+    share = 7 if shared_read else 3 if directory or pinned_output else 1
+    handle = api.CreateFileW(str(path), access, share, None, 3, flags, None)
     if handle == ctypes.c_void_p(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
@@ -163,9 +177,27 @@ def _owned_handle(path: Path, *, directory=False, pinned_input=False, pinned_out
         details = os.fstat(descriptor)
         if details.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             raise ValueError("確認後に管理パスの実体が変わりました")
-        yield api, handle, details
+        yield api, descriptor, details
     finally:
         os.close(descriptor)
+
+
+@contextmanager
+def _owned_handle(path: Path, *, directory=False, pinned_input=False, pinned_output=False):
+    with _owned_descriptor(
+        path, directory=directory, pinned_input=pinned_input, pinned_output=pinned_output,
+    ) as (api, descriptor, info):
+        yield api, msvcrt.get_osfhandle(descriptor), info
+
+
+def read_owned_for_check(path: Path, expected_id: tuple[int, int], limit: int) -> bytes:
+    """照合専用。書込み・削除も共有して公開を妨げず、開いた世代の内容だけを読む。"""
+    path = checked_local_path(path)
+    with _owned_descriptor(path, shared_read=True) as (_, descriptor, info):
+        if _identity(info, path) != expected_id:
+            raise ValueError("照合中にファイルの実体が変わりました")
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            return stream.read(limit)
 
 
 @contextmanager

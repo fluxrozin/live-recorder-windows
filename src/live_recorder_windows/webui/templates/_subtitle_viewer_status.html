@@ -34,8 +34,10 @@
 <div class="status-group">
   <span class="status-title" id="output-status">字幕ファイル</span>
   <ul class="status-chips" role="list" aria-labelledby="output-status">
-    <li class="status-chip"><span class="status-chip-label">コメントSRT</span> <b>{{ seg.srt_state|srt }}</b></li>
-    <li class="status-chip"><span class="status-chip-label">音声SRT</span> <b>{{ (seg.speech_export_state or ('valid' if seg.speech_path else 'unexported'))|srt }}</b></li>
+    {% for kind, label in [("srt", "コメントSRT"), ("speech", "音声SRT")] %}
+    {% set output = srt_output_cell(seg, kind) %}
+    <li class="status-chip"><span class="status-chip-label">{{ label }}</span> <b>{{ output.text }}</b>{% if output.note %} <span class="sub sub-warn">{{ output.note }}</span>{% endif %}</li>
+    {% endfor %}
     <li class="status-chip"><span class="status-chip-label">ASS</span> <b>{% if pub.exists %}拡張（{% if pub.needs_regen %}旧版・再生成必要{% elif pub.kind == "partial" %}最新部分版{% else %}最新完全版{% endif %}）{% elif seg.ass_path and seg.ass_kind == "standard" %}標準（{{ seg.ass_state|ass }}）{% else %}{{ seg.ass_state|ass }}{% endif %}</b>{% if pub.exists %} <span class="num">{{ pub.published_at|dt }}</span>{% elif seg.ass_kind != "extended" and seg.ass_omitted_comments %} <span class="num">省略 {{ seg.ass_omitted_comments|num }} 件</span>{% endif %}{% if att.state in ("pending", "running", "failed", "blocked") or (att.state == "partial" and ext.protected_existing_complete) %} <span class="sub">試行 {{ att.state|ext_ass }}</span>{% endif %}{% if att.state == "running" and att.updated_at %} <span class="sub">経過 <span data-elapsed-from="{{ att.updated_at }}">—</span></span>{% endif %}</li>
   </ul>
   {% if segment.session_ended_at %}

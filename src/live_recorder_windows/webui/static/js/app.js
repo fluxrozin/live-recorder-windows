@@ -2729,7 +2729,10 @@
         const extra = typeof excluded === "number" && typeof received === "number" && (excluded || received)
           ? `（範囲外 ${excluded} 件、受信時刻 ${received} 件）` : "";
         if (!result.ok) toast(errorText(result), true);
-        else if (result.json?.saved) toast(`時刻補正を保存しました${extra}`);
+        else if (result.json?.saved && (["failed", "held"].includes(result.json.srt_state) || result.json.sibling_failures?.length)) {
+          const where = result.json.sibling_failures?.length ? "録画の概要で該当区間を確認してください。" : (result.json.error || "");
+          toast(`時刻補正を保存しました${extra}。コメントSRTの再出力が必要です。${where}`, true);
+        } else if (result.json?.saved) toast(`時刻補正を保存しました${extra}`);
         else toast("時刻補正を保存できませんでした", true);
         markRegions(["history", "speech"]);
       } catch {

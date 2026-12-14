@@ -1181,7 +1181,7 @@ def _owned_subtitle(path: str | None, volume_id, file_id) -> bool:
 
 def _publish_or_replace(
     target: Path, content: bytes, *, existing_path: str | None, existing_id: tuple[int, int] | None,
-    operation=None,
+    operation=None, replace_only: bool = False,
 ) -> tuple[int, int]:
     """初回は排他的非上書き、再生成時は所有・世代照合のうえ同一ボリューム一時ファイルから原子置換する。"""
     target = checked_local_path(target)
@@ -1213,6 +1213,8 @@ def _publish_or_replace(
                 except (OSError, ValueError):
                     pass
             raise
+    if replace_only:
+        raise ValueError("出力済み字幕のパスまたは所有情報を確認できません")
     if operation:
         engine, seg_id, kind = operation
         return publish_initial_subtitle(engine, seg_id, kind, target, content)
@@ -1581,95 +1583,104 @@ class SubtitlePipeline:
                 usable.append(item)
             assignment = assign_comments(rows, clocks)
             display_ms = round(self.settings["subtitles"]["comments"]["comment_srt_duration_seconds"] * 1000)
-            target_cues = assignment.cues.get(seg_id, [])
+            stored = {"segment_id": seg_id, "sibling_failures": []}
+            changes = {}
+            enqueue_standard = []
             if export:
-                try:
-                    stored = self._commit_comment_srt(seg, target_cues, display_ms, sess.comment_state, now_iso)
-                except (OSError, ValueError) as exc:
-                    logger.warning("コメントSRTの出力に失敗 segment=%s", seg_id, exc_info=True)
-                    reason = file_failure_reason(exc, video=Path(seg.path))
-                    with self.engine.begin() as connection:
-                        connection.execute(segments.update().where(segments.c.id == seg_id).values(
-                            srt_state="failed", srt_error=reason, srt_updated_at=now_iso,
-                        ))
-                    stored = {"segment_id": seg_id, "srt_state": "failed", "error": reason}
+                targets = [seg]
             else:
                 if not _owned_subtitle(seg.path, seg.volume_id, seg.file_id):
                     raise RuntimeError("動画の所有を確認できません")
                 before = assign_comments(rows, [segment_clock_from_row(item) for item in usable])
-                affected = [
-                    item.id for item in usable
-                    if before.cues.get(item.id, []) != assignment.cues.get(item.id, [])
-                ]
-                by_id = {item.id: item for item in usable}
                 changed_sync = offset != seg.sync_offset_ms or effective_use_shifts != saved_use_shifts
-                enqueue_standard: list[str] = []
+                changes[seg_id] = {
+                    "sync_offset_ms": offset, "timeline_shift_enabled": effective_use_shifts,
+                    "ass_needs_regen": bool(seg.ass_needs_regen) or (
+                        bool(seg.ass_path and seg.ass_kind == "extended") and changed_sync
+                    ),
+                }
+                targets = []
+                for item in usable:
+                    if before.cues[item.id] == assignment.cues[item.id]:
+                        continue
+                    values = changes.setdefault(item.id, {})
+                    values["ass_needs_regen"] = True
+                    if not (item.ass_path and item.ass_kind == "extended"):
+                        values.update(ass_state="pending", ass_attempt_kind="standard")
+                        enqueue_standard.append(item.id)
+                    if item.srt_path:
+                        targets.append(item)
+                stored.update(saved=True, sync_offset_ms=offset)
+
+            # 区間をまたぐ移動も、補正値と各ファイルの所有世代を同じトランザクションで確定する。
+            try:
+                for item in targets:
+                    content = render_assigned(assignment.cues[item.id], item.duration_ms, display_ms)
+                    values, error = self._stage_srt(
+                        item, "srt", content, replace_only=not export, comment_state=sess.comment_state,
+                    )
+                    changes.setdefault(item.id, {}).update(values)
+                    if item.id == seg_id:
+                        stored["srt_state"] = values["srt_state"]
+                        if error:
+                            stored["error"] = error
+                    elif values["srt_state"] in ("failed", "held"):
+                        stored["sibling_failures"].append(item.id)
                 with self.engine.begin() as connection:
-                    connection.execute(segments.update().where(segments.c.id == seg_id).values(
-                        sync_offset_ms=offset,
-                        timeline_shift_enabled=effective_use_shifts,
-                        ass_needs_regen=bool(seg.ass_needs_regen) or (
-                            bool(seg.ass_path and seg.ass_kind == "extended") and changed_sync
-                        ),
-                    ))
-                    for affected_id in affected:
-                        target_item = by_id.get(affected_id)
-                        if target_item is not None and target_item.ass_path and target_item.ass_kind == "extended":
-                            # 拡張ASS公開中は自動で標準ASSへ上書きせず、再生成必要だけを示す
-                            connection.execute(segments.update().where(segments.c.id == affected_id).values(
-                                ass_needs_regen=True,
-                            ))
-                        else:
-                            connection.execute(segments.update().where(segments.c.id == affected_id).values(
-                                ass_needs_regen=True, ass_state="pending", ass_attempt_kind="standard",
-                            ))
-                            enqueue_standard.append(affected_id)
-                for affected_id in enqueue_standard:
-                    self._enqueue("ass", affected_id)
-                stored = {"segment_id": seg_id, "saved": True, "sync_offset_ms": offset}
+                    for item_id, values in changes.items():
+                        connection.execute(segments.update().where(segments.c.id == item_id).values(**values))
+            finally:
+                if targets:
+                    reconcile_subtitle_replacements(self.engine, session_id)
+            for affected_id in enqueue_standard:
+                self._enqueue("ass", affected_id)
             stored.update(
                 excluded=assignment.excluded, gap_excluded=assignment.gap_excluded.get(seg_id, 0),
                 received_fallback=assignment.received_fallback.get(seg_id, 0),
-                timeline_shift_enabled=effective_use_shifts, sibling_failures=[],
+                timeline_shift_enabled=effective_use_shifts,
             )
             self.events.notify("speech", "history", "comments")
             return stored
 
-    def _commit_comment_srt(
-        self, seg, cues, display_ms: int, comment_state: str, now_iso: str,
-    ) -> dict:
-        """指定区間のコメントSRTを公開する。"""
-        subtitle = render_assigned(cues, seg.duration_ms, display_ms)
-        video_path = Path(seg.path)
-        if file_identity(video_path) != (int(seg.volume_id), int(seg.file_id)):
-            raise ValueError("動画の所有を確認できません")
-        srt_target = video_path.with_name(video_path.stem + "_comment.srt")
-        existing_id = (int(seg.srt_volume_id), int(seg.srt_file_id)) if seg.srt_volume_id and seg.srt_file_id else None
-        if not subtitle:
-            if comment_state == "complete":
-                with self.engine.begin() as connection:
-                    connection.execute(segments.update().where(segments.c.id == seg.id).values(
-                        srt_state="none", srt_error=None, srt_updated_at=now_iso,
-                    ))
-                return {"segment_id": seg.id, "srt_state": "none"}
-            with self.engine.begin() as connection:
-                connection.execute(segments.update().where(segments.c.id == seg.id).values(
-                    srt_state="held", srt_error="コメント収集が未完了のため更新できません", srt_updated_at=now_iso,
-                ))
-            return {"segment_id": seg.id, "srt_state": "held"}
-        vol, fid = _publish_or_replace(
-            srt_target, subtitle, existing_path=seg.srt_path, existing_id=existing_id,
-            operation=(self.engine, seg.id, "srt"),
-        )
-        saved_at = datetime.now(UTC).isoformat()
-        values = {
-            "srt_state": "valid", "srt_path": str(srt_target), "srt_volume_id": str(vol), "srt_file_id": str(fid),
-            "srt_error": None, "srt_updated_at": saved_at, "srt_saved_at": saved_at,
-        }
-        with self.engine.begin() as connection:
-            connection.execute(segments.update().where(segments.c.id == seg.id).values(**values))
-        reconcile_subtitle_replacements(self.engine, seg.session_id)
-        return {"segment_id": seg.id, "srt_state": "valid"}
+    def _stage_srt(
+        self, seg, kind: str, content: bytes, *, replace_only: bool, comment_state: str | None = None,
+    ) -> tuple[dict, str | None]:
+        """置換台帳を残して公開し、呼出元が入力と一緒に確定するDB列を返す。"""
+        speech = kind == "speech"
+        state_key = "speech_export_state" if speech else "srt_state"
+        values = {state_key: "none"}
+        error = None
+        video = Path(seg.path)
+        try:
+            if not seg.volume_id or not seg.file_id or file_identity(video) != (int(seg.volume_id), int(seg.file_id)):
+                raise ValueError("動画の所有を確認できません")
+            if content:
+                target = video.with_name(video.stem + ("_speech.srt" if speech else "_comment.srt"))
+                volume, file_id = getattr(seg, kind + "_volume_id"), getattr(seg, kind + "_file_id")
+                identity = (int(volume), int(file_id)) if volume and file_id else None
+                vol, fid = _publish_or_replace(
+                    target, content, existing_path=getattr(seg, kind + "_path"), existing_id=identity,
+                    operation=(self.engine, seg.id, kind), replace_only=replace_only,
+                )
+                values.update({
+                    state_key: "valid", kind + "_path": str(target),
+                    kind + "_volume_id": str(vol), kind + "_file_id": str(fid),
+                })
+                if speech:
+                    values["speech_last_good_path"] = str(target)
+            elif not speech and comment_state != "complete":
+                values[state_key] = "held"
+                error = "コメント収集が未完了のため更新できません"
+        except (OSError, ValueError) as exc:
+            logger.warning("%sSRTの出力に失敗 segment=%s", "音声" if speech else "コメント", seg.id, exc_info=True)
+            values[state_key] = "failed"
+            error = file_failure_reason(exc, video=video)
+        now = datetime.now(UTC).isoformat()
+        if values[state_key] == "valid":
+            values["speech_srt_saved_at" if speech else "srt_saved_at"] = now
+        if not speech:
+            values.update(srt_error=error, srt_updated_at=now)
+        return values, error
 
     def export_speech_srt(self, seg_id: str) -> dict:
         with self.engine.connect() as connection:
@@ -1691,36 +1702,14 @@ class SubtitlePipeline:
                 raise RuntimeError(subtitle_hold_message(
                     self.engine, seg.session_id, "字幕の置換状態を照合できません",
                 ))
-            values = {"speech_export_state": "none"}
-            error = None
-            if transcript:
-                try:
-                    if not _owned_subtitle(seg.path, seg.volume_id, seg.file_id):
-                        raise ValueError("動画の所有を確認できません")
-                    video = Path(seg.path)
-                    target = video.with_name(video.stem + "_speech.srt")
-                    identity = (
-                        (int(seg.speech_volume_id), int(seg.speech_file_id))
-                        if seg.speech_volume_id and seg.speech_file_id else None
-                    )
-                    volume, file_id = _publish_or_replace(
-                        target, render_speech_srt(transcript, seg.duration_ms),
-                        existing_path=seg.speech_path, existing_id=identity,
-                        operation=(self.engine, seg.id, "speech"),
-                    )
-                    values = {
-                        "speech_export_state": "valid", "speech_path": str(target),
-                        "speech_srt_saved_at": datetime.now(UTC).isoformat(),
-                        "speech_volume_id": str(volume), "speech_file_id": str(file_id),
-                        "speech_last_good_path": str(target),
-                    }
-                except (OSError, ValueError) as exc:
-                    logger.warning("音声SRTの出力に失敗 segment=%s", seg_id, exc_info=True)
-                    values = {"speech_export_state": "failed"}
-                    error = file_failure_reason(exc, video=Path(seg.path))
-            with self.engine.begin() as connection:
-                connection.execute(segments.update().where(segments.c.id == seg_id).values(**values))
-            reconcile_subtitle_replacements(self.engine, seg.session_id)
+            try:
+                values, error = self._stage_srt(
+                    seg, "speech", render_speech_srt(transcript, seg.duration_ms or 0), replace_only=False,
+                )
+                with self.engine.begin() as connection:
+                    connection.execute(segments.update().where(segments.c.id == seg_id).values(**values))
+            finally:
+                reconcile_subtitle_replacements(self.engine, seg.session_id)
             self.events.notify("speech", "history")
             return {"segment_id": seg_id, "export_state": values["speech_export_state"], "error": error}
 
@@ -1919,6 +1908,8 @@ class SubtitlePipeline:
             except (OSError, TypeError, ValueError) as exc:
                 logger.warning("音声認識の公開前確認に失敗 segment=%s", seg_id, exc_info=True)
                 status, reason = "failed", _processing_failure_reason(exc, "音声認識", video=video_path)
+            # 推論中に手動出力されたSRTも、ロック再取得後の所有世代で更新する。
+            seg = current
             if status == "no_audio":
                 return self._finish_speech_empty(
                     seg, reason, started_m, model_name=model_name, language=language, device=device,
@@ -1997,9 +1988,23 @@ class SubtitlePipeline:
             values["speech_language"] = language
         if device is not None:
             values["speech_device"] = device
-        with self.engine.begin() as connection:
-            connection.execute(segments.update().where(segments.c.id == seg.id).values(**values))
-        return {"segment_id": seg.id, "speech_state": state, "cues": len(cues)}
+        result = {"segment_id": seg.id, "speech_state": state, "cues": len(cues)}
+        try:
+            if seg.speech_path:
+                if reconcile_subtitle_replacements(self.engine, seg.session_id):
+                    output, _ = self._stage_srt(
+                        seg, "speech", render_speech_srt(cues, seg.duration_ms or 0), replace_only=True,
+                    )
+                    values.update(output)
+                else:
+                    values["speech_export_state"] = "failed"
+                result["export_state"] = values["speech_export_state"]
+            with self.engine.begin() as connection:
+                connection.execute(segments.update().where(segments.c.id == seg.id).values(**values))
+        finally:
+            if seg.speech_path:
+                reconcile_subtitle_replacements(self.engine, seg.session_id)
+        return result
 
     def _finish_speech_empty(
         self, seg, reason: str | None, started_m: float, *,

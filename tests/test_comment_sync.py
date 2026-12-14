@@ -106,7 +106,7 @@ def test_viewer_offset_moves_a_comment_across_zero_without_clamping_the_file_rul
     assert assigned.excluded == 1 and not assigned.cues["a"]
 
 
-def test_offset_persists_without_export_and_detail_shows_editor(tmp_path, monkeypatch):
+def test_offset_only_refreshes_an_existing_export_and_detail_shows_editor(tmp_path, monkeypatch):
     root = tmp_path.resolve() / "inst"
     prepare_dedicated(Path.cwd(), root, 18094)
     target = Target(root=root, config=root / ".local-checks/config.toml", control=root / ".local-checks/control", dedicated=True)
@@ -215,6 +215,7 @@ def test_offset_persists_without_export_and_detail_shows_editor(tmp_path, monkey
         with engine.connect() as connection:
             preview_offset = connection.execute(sa.select(segments.c.sync_offset_ms).where(segments.c.id == first_id)).scalar_one()
         assert preview_offset == 5_000
+        assert b"00:00:06,000" in first_srt.read_bytes()
         for gone in ("/comments", "/speech", "/speech/cues", "/partials/comments", "/partials/speech", "/partials/speech/cues"):
             assert client.get(gone).status_code == 404
         headers = {"X-CSRF-Token": service.csrf, "Origin": "http://127.0.0.1:18094"}
@@ -222,8 +223,13 @@ def test_offset_persists_without_export_and_detail_shows_editor(tmp_path, monkey
             f"/api/v1/segments/{first_id}/comment-sync", headers=headers, json={"sync_offset_ms": 1500},
         )
         assert response.status_code == 200
-        assert response.json()["saved"]
-        assert b"00:00:06,000" in first_srt.read_bytes()
+        assert response.json()["saved"] and response.json()["srt_state"] == "valid"
+        assert b"00:00:02,500" in first_srt.read_bytes()
+        conflict = client.post(
+            f"/api/v1/segments/{first_id}/comment-sync", headers=headers,
+            json={"sync_offset_ms": 0, "expected_sync_offset_ms": 5000},
+        )
+        assert conflict.status_code == 409 and b"00:00:02,500" in first_srt.read_bytes()
         assert client.post(f"/api/v1/segments/{first_id}/comment-srt", headers=headers, json={}).json()["srt_state"] == "valid"
         assert b"00:00:02,500" in first_srt.read_bytes()
     finally:

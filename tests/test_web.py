@@ -785,7 +785,7 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path, browser_port):
 
                 from datetime import UTC, datetime
 
-                from live_recorder_windows.database import broadcasts, segments, sessions
+                from live_recorder_windows.database import broadcasts, comments, segments, sessions
                 from live_recorder_windows.files import file_identity
 
                 sid, part = "a" * 32, "b" * 32
@@ -849,6 +849,25 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path, browser_port):
                     page.locator(f'[data-regen-comment="{part}"]').click()
                 assert payloads == [{"sync_offset_ms": 2500, "expected_sync_offset_ms": 0}]
                 expect(offset).to_have_value("2500")
+
+                # 出力済みファイルが無い場合、補正の成功と再出力の必要を別々に示す。
+                page.unroute("**/api/v1/segments/*/comment-sync", regenerate)
+                with engine.begin() as conn:
+                    conn.execute(comments.insert().values(
+                        session_id=sid, event_id="first", author="viewer", body="本文", posted_at=stamp, received_at=stamp,
+                    ))
+                assert service.subtitles.regenerate_comment_srt(part)["srt_state"] == "valid"
+                comment_file = rec / "fixture_comment.srt"
+                comment_file.unlink()
+                offset.fill("250")
+                with page.expect_response("**/api/v1/segments/*/comment-sync") as saved:
+                    page.locator(f'[data-regen-comment="{part}"]').click()
+                assert saved.value.json()["saved"] and not comment_file.exists()
+                expect(page.locator("#toasts")).to_contain_text("コメントSRTの再出力が必要です")
+                expect(output.first).to_contain_text("再出力が必要")
+                page.get_by_role("button", name="コメントSRTを出力").click()
+                expect(output.first).to_have_text("コメントSRT 完了")
+                assert b"00:00:00,250" in comment_file.read_bytes()
 
                 with page.expect_response("**/api/v1/settings"):
                     page.goto(f"{base}/settings")

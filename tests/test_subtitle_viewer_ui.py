@@ -916,10 +916,18 @@ def test_file_table_shows_only_owned_saves_and_keeps_previous_times(tmp_path, mo
             ))
         retry = client.get("/partials" + url).text
         assert "コメント 3 件を省略" not in retry
+        assert retry.count("再出力が必要") == 2
+        assert client.get(f"{TLP}/status?seg={seg_id}").text.count("再出力が必要") == 2
         for stamp in ("20:57:02", "20:59:09", "21:01:55"):
             assert f"2026/12/14 {stamp} 前回保存" in retry
         assert "話者推定 2分46秒" in retry
         assert "21:30:00 保存" not in retry and "21:31:00 保存" not in retry
+        with engine.begin() as conn:
+            conn.execute(segments.update().values(
+                srt_state="none", speech_export_state="valid", speech_last_good_at="2026-12-14T12:32:00+00:00",
+            ))
+        for page in (client.get(url).text, client.get(f"{TLP}/status?seg={seg_id}").text):
+            assert "前回版を保持" in page and "再出力が必要" in page
         video.rename(video.with_suffix(".old"))
         video.write_bytes(b"foreign")
         replaced = client.get(url).text

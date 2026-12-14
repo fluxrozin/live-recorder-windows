@@ -47,7 +47,7 @@ def test_speech_publish_plan_prefers_keeping_previous_subtitles_when_unsure():
     assert plan(ok, 0, word_timestamps_skipped=False, has_existing=True)[0] == "keep"
     # 認識結果があるのに全て公開不能（媒体長の外）なら前回を保持する
     assert plan([_cue(9000, 9500)], 5000, word_timestamps_skipped=False, has_existing=True)[0] == "keep"
-    # 正常な無発話だけが既存SRTの撤去につながる
+    # 正常な無発話では空の発話結果を保存し、前回のSRTは保持する
     assert plan([], 5000, word_timestamps_skipped=False, has_existing=True) == ("empty", "")
     assert plan(ok, 5000, word_timestamps_skipped=False, has_existing=False) == ("publish", "")
     # 語時刻が無くても既存が無ければ公開してよい
@@ -248,8 +248,11 @@ def test_sync_saves_without_exporting_srt(world):
     assert not world.video.with_name("clip_s001_comment.srt").exists()
 
 
-def test_sync_moves_a_comment_to_its_neighbor_without_exporting(world):
+@pytest.mark.parametrize("exported", [False, True])
+def test_sync_moves_a_comment_and_refreshes_only_exported_files(world, exported):
     _add_comment(world, "c1", "最後のコメント", 59_500)
+    _add_comment(world, "c2", "前半", 2_000)
+    _add_comment(world, "c3", "後半", 62_000)
     other = world.video.with_name("clip_s002.mp4")
     other.write_bytes(b"mp4")
     volume, file_id = file_identity(other)
@@ -262,9 +265,118 @@ def test_sync_moves_a_comment_to_its_neighbor_without_exporting(world):
     with world.engine.begin() as conn:
         conn.execute(segments.insert().values(**peer))
         conn.execute(sessions.update().values(comment_state="partial"))
-    assert world.pipe.save_comment_sync("seg1", sync_offset_ms=1_000)["saved"]
+    if exported:
+        for sid in ("seg1", "seg2"):
+            assert world.pipe.regenerate_comment_srt(sid)["srt_state"] == "valid"
+    result = world.pipe.save_comment_sync("seg1", sync_offset_ms=1_000)
+    assert result["saved"] and not result["sibling_failures"]
     assert world.pipe._queued == {("ass", "seg1"), ("ass", "seg2")}
-    assert not list(world.tmp.glob("*_comment.srt"))
+    if not exported:
+        assert not list(world.tmp.glob("*_comment.srt"))
+        return
+    with world.engine.connect() as conn:
+        parts = conn.execute(sa.select(segments).order_by(segments.c.segment_no)).all()
+    for part, starts in zip(parts, [[3000], [500, 3000]], strict=True):
+        assert part.srt_state == "valid"
+        assert file_identity(Path(part.srt_path)) == (int(part.srt_volume_id), int(part.srt_file_id))
+        assert [c["start_ms"] for c in subtitles.parse_srt(Path(part.srt_path))] == starts
+    # 別区間が管理外ファイルに差し替わっていても、補正と更新できた区間は確定する。
+    sibling = Path(parts[1].srt_path)
+    sibling.rename(sibling.with_suffix(".old"))
+    sibling.write_bytes(b"foreign")
+    result = world.pipe.save_comment_sync("seg1", sync_offset_ms=0)
+    assert result["saved"] and result["srt_state"] == "valid" and result["sibling_failures"] == ["seg2"]
+    assert [c["start_ms"] for c in subtitles.parse_srt(Path(parts[0].srt_path))] == [2000, 59500]
+    assert sibling.read_bytes() == b"foreign"
+    with world.engine.connect() as conn:
+        assert conn.scalar(sa.select(segments.c.srt_state).where(segments.c.id == "seg2")) == "failed"
+
+
+def test_sync_db_rollback_restores_previous_file_and_identity(world):
+    _add_comment(world, "c1", "本文", 500)
+    world.pipe.regenerate_comment_srt("seg1")
+    seg = _seg(world)
+    target = Path(seg.srt_path)
+    old = target.read_bytes()
+    with world.engine.begin() as conn:
+        conn.exec_driver_sql(
+            "CREATE TRIGGER fail_sync BEFORE UPDATE OF sync_offset_ms ON segments "
+            "BEGIN SELECT RAISE(ABORT, 'sync failed'); END"
+        )
+    with pytest.raises(sa.exc.IntegrityError, match="sync failed"):
+        world.pipe.save_comment_sync("seg1", sync_offset_ms=500)
+    assert _seg(world).sync_offset_ms == 0 and target.read_bytes() == old
+    assert file_identity(target) == (int(seg.srt_volume_id), int(seg.srt_file_id))
+    assert not list(world.tmp.glob("*.part")) and not list(world.tmp.glob("*.replaced"))
+
+
+def test_sync_keeps_previous_file_on_empty_and_reports_missing_file(world):
+    _add_comment(world, "c1", "本文", 500)
+    world.pipe.regenerate_comment_srt("seg1")
+    target = Path(_seg(world).srt_path)
+    old = target.read_bytes()
+    world.pipe.save_comment_sync("seg1", sync_offset_ms=-1000)
+    assert _seg(world).srt_state == "none" and target.read_bytes() == old
+    target.unlink()
+    result = world.pipe.save_comment_sync("seg1", sync_offset_ms=500)
+    assert result["saved"] and result["srt_state"] == "failed"
+    assert not target.exists() and _seg(world).sync_offset_ms == 500
+    assert world.pipe.regenerate_comment_srt("seg1")["srt_state"] == "valid"
+    assert subtitles.parse_srt(target)[0]["start_ms"] == 1000
+
+
+def test_retranscription_refreshes_export_even_if_first_export_was_during_recognition(world, monkeypatch):
+    monkeypatch.setattr(subtitles.MediaTools, "resolve", lambda _: SimpleNamespace(probe_geometry=lambda *_: (640, 360, True)))
+    pipe = world.pipe
+    pipe.transcribe_fn = lambda *_: ("completed", [_cue(100, 900, "旧")], "")
+    assert pipe.run_speech_for_segment("seg1")["speech_state"] == "completed"
+    target = world.video.with_name("clip_s001_speech.srt")
+    assert not target.exists()
+
+    def recognize(*_):
+        assert pipe.export_speech_srt("seg1")["export_state"] == "valid"
+        assert subtitles.parse_srt(target)[0]["text"] == "旧"
+        return "completed", [_cue(300, 1100, "新")], ""
+
+    pipe.transcribe_fn = recognize
+    assert pipe.run_speech_for_segment("seg1")["speech_state"] == "completed"
+    seg = _seg(world)
+    assert seg.speech_export_state == "valid" and seg.speech_srt_saved_at >= seg.speech_last_good_at
+    assert subtitles.parse_srt(target) == subtitles.read_transcript(seg)
+    assert file_identity(target) == (int(seg.speech_volume_id), int(seg.speech_file_id))
+    old = target.read_bytes()
+    pipe.transcribe_fn = lambda *_: ("failed", [], "失敗")
+    assert pipe.run_speech_for_segment("seg1")["speech_state"] == "failed"
+    assert _seg(world).transcript_generation == seg.transcript_generation and target.read_bytes() == old
+    pipe.transcribe_fn = lambda *_: ("completed", [], "")
+    assert pipe.run_speech_for_segment("seg1")["speech_state"] == "empty"
+    assert _seg(world).speech_export_state == "none" and target.read_bytes() == old
+
+
+@pytest.mark.parametrize("fault", ["missing", "foreign", "locked"])
+def test_retranscription_saves_db_but_never_creates_or_overwrites_unverified_srt(world, monkeypatch, fault):
+    pipe = world.pipe
+    pipe._commit_transcript(_seg(world), [_cue(100, 900, "旧")], 0, world.base.isoformat())
+    pipe.export_speech_srt("seg1")
+    seg = _seg(world)
+    target = Path(seg.speech_path)
+    old = target.read_bytes()
+    if fault == "locked":
+        monkeypatch.setattr(subtitles, "replace_owned", _fail_publish)
+    else:
+        target.rename(target.with_suffix(".old"))
+        if fault == "foreign":
+            target.write_bytes(b"foreign")
+    pipe._commit_transcript(seg, [_cue(200, 900, "新")], 0, world.base.isoformat())
+    latest = _seg(world)
+    assert latest.speech_state == "completed" and subtitles.read_transcript(latest)[0]["text"] == "新"
+    assert latest.speech_export_state == "failed" and latest.speech_srt_saved_at == seg.speech_srt_saved_at
+    assert latest.speech_file_id == seg.speech_file_id
+    if fault == "missing":
+        assert not target.exists()
+    else:
+        assert target.read_bytes() == (b"foreign" if fault == "foreign" else old)
+    assert not list(world.tmp.glob("*.part")) and not list(world.tmp.glob("*.replaced"))
 
 
 def _fail_publish(*args, **kwargs):

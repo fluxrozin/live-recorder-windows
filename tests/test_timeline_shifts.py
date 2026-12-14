@@ -557,8 +557,7 @@ def test_viewer_api_and_ass_sync_with_timeline_shifts(tmp_path, monkeypatch):
             json={"use_timeline_shifts": False, "expected_use_timeline_shifts": False},
         ).status_code == 409
 
-        original_srt = (recording / "s001_comment.srt").read_bytes()
-        # 補正保存とSRT出力は独立する。
+        # 区分補正の切替でも出力済みのコメントSRTは自動更新する。
         saved_off = client.post(
             f"/api/v1/segments/{seg_shift_id}/comment-sync", headers=headers,
             json={"sync_offset_ms": 0, "expected_sync_offset_ms": 0, "use_timeline_shifts": False, "expected_use_timeline_shifts": True},
@@ -566,8 +565,7 @@ def test_viewer_api_and_ass_sync_with_timeline_shifts(tmp_path, monkeypatch):
         assert saved_off.status_code == 200
         assert saved_off.json()["timeline_shift_enabled"] is False
         assert saved_off.json()["gap_excluded"] == 0
-        assert (recording / "s001_comment.srt").read_bytes() == original_srt
-        assert service.subtitles.regenerate_comment_srt(seg_shift_id)["srt_state"] == "valid"
+        assert saved_off.json()["srt_state"] == "valid"
         assert service.subtitles.run_ass_for_segment(seg_shift_id)["ass_state"] == "completed"
         srt_off = (recording / "s001_comment.srt").read_text(encoding="utf-8")
         assert "00:00:12,000 --> 00:00:17,000\n欠落穴コメント" in srt_off

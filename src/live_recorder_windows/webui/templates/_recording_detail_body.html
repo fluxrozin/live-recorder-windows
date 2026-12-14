@@ -2,6 +2,9 @@
 {# 録画詳細・概要の下半分。ファイル表は複数区間のときだけ区間の見出しを出す。 #}
 {% set archive_pending = s.archive.state in ("running", "incomplete", "unknown", "deleted") %}
 {% macro state(cell) %}<span class="st {{ {'ok': 'ok', 'run': 'run', 'fail': 'err', 'part': 'warn'}.get(cell.cls, 'off') }}">{{ cell.text }}</span>{% endmacro %}
+{% macro output(cell) %}
+  {{ state(cell) }}{% if cell.note %}<div class="sub sub-warn">{{ cell.note }}</div>{% endif %}
+{% endmacro %}
 {% macro srt_heading(label, path, valid) %}
   <th scope="row"><div class="cell2"><span>{{ label }}</span>{% if path %}<span class="sub muted break-anywhere">{{ path|fname }}</span>{% elif valid %}<span class="sub muted">未出力</span>{% endif %}</div></th>
 {% endmacro %}
@@ -71,7 +74,7 @@
         {% set show_comment = valid and not p.srt_path and p.srt_state == "unexported" %}
         <tr>
           {{ srt_heading("コメントSRT", p.srt_path, valid) }}
-          <td>{% if archive_pending %}<span class="st warn">確認保留</span>{% else %}{{ state(comment if show_comment else sub_cell(p.srt_state, "srt_list")) }}{% endif %}</td>
+          <td>{% if archive_pending %}<span class="st warn">確認保留</span>{% elif show_comment %}{{ state(comment) }}{% else %}{{ output(srt_output_cell(p, "srt")) }}{% endif %}</td>
           <td>
             {% if valid and not show_comment and not comment.recorded and (p.srt_state, p.segment_comment_state) != ("none", "empty") %}
               コメント {{ state(comment) }}
@@ -86,7 +89,7 @@
         {% set show_speech = valid and not p.speech_path and speech_export == "unexported" %}
         <tr>
           {{ srt_heading("音声SRT", p.speech_path, valid) }}
-          <td>{% if archive_pending %}<span class="st warn">確認保留</span>{% else %}{{ state(speech if show_speech else sub_cell(speech_export, "srt_list")) }}{% endif %}</td>
+          <td>{% if archive_pending %}<span class="st warn">確認保留</span>{% elif show_speech %}{{ state(speech) }}{% else %}{{ output(srt_output_cell(p, "speech")) }}{% endif %}</td>
           <td>{% if not archive_pending %}
             {% set timed = p.speech_duration_ms is not none and p.speech_state in ("completed", "empty", "failed") %}
             {% if speech.recorded or show_speech %}
