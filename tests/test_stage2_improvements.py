@@ -123,6 +123,47 @@ def test_empty_title_is_backfilled_once_and_last_live_is_recorded(tmp_path):
         engine.dispose()
 
 
+@pytest.mark.parametrize(("platform", "initial", "expected"), [
+    ("twitcasting", "Radio #101", "朝/雑談"),
+    ("twitcasting", "Live #101", "朝/雑談"),
+    ("twitcasting", "Radio #1010", "Radio #1010"),
+    ("twitcasting", "Live #101 特別編", "Live #101 特別編"),
+    ("tiktok", "Radio #101", "Radio #101"),
+])
+def test_capture_replaces_only_own_twitcasting_placeholder(tmp_path, platform, initial, expected):
+    engine = _engine(tmp_path)
+    try:
+        with engine.begin() as connection:
+            bid = ensure_broadcast(connection, Broadcast(platform, "caster", "101", initial)).id
+            ensure_broadcast(connection, Broadcast(platform, "caster", "101", "朝/雑談"))
+            note_live_observation(connection, bid, "途中で変更", None)
+            assert connection.scalar(sa.select(broadcasts.c.title).where(broadcasts.c.id == bid)) == expected
+    finally:
+        engine.dispose()
+
+
+def test_monitor_keeps_first_real_title_even_before_next_live_timestamp(tmp_path):
+    engine = _engine(tmp_path)
+    try:
+        radio = Broadcast("twitcasting", "caster", "101", "Radio #101")
+        with engine.begin() as connection:
+            bid = ensure_broadcast(connection, radio).id
+            note_live_observation(connection, bid, "Live #101", None)
+            assert connection.scalar(sa.select(broadcasts.c.title)) == radio.title
+        scheduler = SimpleNamespace(engine=engine, _live_noted={}, LIVE_NOTE_INTERVAL=MonitorScheduler.LIVE_NOTE_INTERVAL)
+        MonitorScheduler._note_live(scheduler, bid, radio, 100.0)
+        with engine.begin() as connection:
+            connection.execute(broadcasts.update().values(last_seen_live_at="marker"))
+        for when, title in [(105, ""), (110, "朝/雑談"), (115, "変更"), (120, "Radio #101")]:
+            MonitorScheduler._note_live(scheduler, bid, Broadcast("twitcasting", "caster", "101", title), when)
+        with engine.connect() as connection:
+            assert connection.execute(sa.select(broadcasts.c.title, broadcasts.c.last_seen_live_at)).one() == (
+                "朝/雑談", "marker",
+            )
+    finally:
+        engine.dispose()
+
+
 def test_monitor_notes_live_at_most_once_per_interval(tmp_path):
     engine = _engine(tmp_path)
     try:

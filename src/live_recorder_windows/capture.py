@@ -211,25 +211,37 @@ def mark_platform_ended(connection, broadcast_id: int | None, ended_at: str) -> 
     )
 
 
-def note_live_observation(connection, broadcast_id: int | None, title: str | None, seen_at: str | None) -> None:
-    """同一と確認できたLIVE応答を配信へ反映する。最終LIVE確認を進め、空のタイトルだけを後着値で埋める。
+def is_twitcasting_placeholder(platform: str, external_id: str, title: str) -> bool:
+    return platform == "twitcasting" and title.strip() in (f"Radio #{external_id}", f"Live #{external_id}")
 
-    命名に使ったタイトル・日時は固定のまま（storage-spec 命名規則）。原文タイトルの既存値は上書きしない。
-    """
+
+def _fill_title(connection, row, title: str) -> None:
+    if row.title.strip():
+        if not is_twitcasting_placeholder(row.platform, row.external_id, row.title):
+            return
+        if is_twitcasting_placeholder(row.platform, row.external_id, title):
+            return
+    connection.execute(
+        broadcasts.update()
+        .where(broadcasts.c.id == row.id, broadcasts.c.title == row.title)
+        .values(title=title)
+    )
+
+
+def note_live_observation(connection, broadcast_id: int | None, title: str | None, seen_at: str | None) -> None:
+    """同一配信の空欄・ツイキャスの暫定タイトルを補完する。固定済みのファイル名は変えない。"""
     if not broadcast_id:
         return
-    values: dict = {}
-    if seen_at:
-        values["last_seen_live_at"] = seen_at
     cleaned = (title or "").strip()
     if cleaned:
-        connection.execute(
-            broadcasts.update()
-            .where(broadcasts.c.id == int(broadcast_id), sa.func.trim(sa.func.coalesce(broadcasts.c.title, "")) == "")
-            .values(title=cleaned)
-        )
-    if values:
-        connection.execute(broadcasts.update().where(broadcasts.c.id == int(broadcast_id)).values(**values))
+        row = connection.execute(
+            sa.select(broadcasts.c.id, broadcasts.c.platform, broadcasts.c.external_id, broadcasts.c.title)
+            .where(broadcasts.c.id == int(broadcast_id))
+        ).first()
+        if row is not None:
+            _fill_title(connection, row, cleaned)
+    if seen_at:
+        connection.execute(broadcasts.update().where(broadcasts.c.id == int(broadcast_id)).values(last_seen_live_at=seen_at))
 
 
 def compare_tiktok_live(stream_id, room_id, observed_stream_id, observed_room_id) -> bool | None:
@@ -321,8 +333,8 @@ def ensure_broadcast(connection, broadcast: Broadcast):
                 updates["room_id"] = broadcast.room_id
         if updates:
             connection.execute(broadcasts.update().where(broadcasts.c.id == existing.id).values(**updates))
-        if (broadcast.title or "").strip() and not (existing.title or "").strip():
-            note_live_observation(connection, existing.id, broadcast.title, None)
+        if cleaned := (broadcast.title or "").strip():
+            _fill_title(connection, existing, cleaned)
         return existing
 
     statement = insert(broadcasts).values(

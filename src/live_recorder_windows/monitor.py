@@ -15,6 +15,7 @@ from .capture import (
     Broadcast,
     BroadcastIdentityConflict,
     ensure_broadcast,
+    is_twitcasting_placeholder,
     mark_platform_ended,
     note_live_observation,
     same_known_live,
@@ -101,7 +102,7 @@ class MonitorScheduler:
         self._backoff_until: dict[int, float] = {}  # streamer_id -> monotonic
         self._backoff_delay: dict[int, float] = {}  # streamer_id -> seconds
         self._last_checked_monotonic: dict[int, float] = {}  # streamer_id -> monotonic
-        self._live_noted: dict[int, float] = {}  # broadcast_id -> monotonic（最終LIVE確認の書込間引き）
+        self._live_noted: dict[int, tuple[float, bool]] = {}  # 最終LIVE記録時刻とツイキャスの正式タイトル待ち
         self._twitcasting_yield_toggle = False
         self._active_streak: dict[str, int] = {"tiktok": 0, "twitcasting": 0}
         self._status: dict[str, ServiceMonitorStatus] = {
@@ -417,16 +418,21 @@ class MonitorScheduler:
     LIVE_NOTE_INTERVAL = 60.0  # 秒。最終LIVE確認は分単位で足りるため、毎回の確認では書き込まない
 
     def _note_live(self, broadcast_id: int | None, broadcast, now_m: float) -> None:
-        """同一配信と確認したLIVE応答を、最終LIVE確認と空タイトルの補完へ反映する（失敗は監視を止めない）。"""
+        """最終LIVE確認の書き込みを間引いても、ツイキャスの正式タイトルは届いた時点で反映する。"""
         if not broadcast_id:
             return
-        last = self._live_noted.get(int(broadcast_id))
-        if last is not None and now_m - last < self.LIVE_NOTE_INTERVAL:
+        title = (getattr(broadcast, "title", None) or "").strip()
+        waiting = getattr(broadcast, "platform", None) == "twitcasting" and (
+            not title or is_twitcasting_placeholder(broadcast.platform, broadcast.external_id, title)
+        )
+        last, was_waiting = self._live_noted.get(int(broadcast_id), (None, False))
+        due = last is None or now_m - last >= self.LIVE_NOTE_INTERVAL
+        if not due and not (was_waiting and title and not waiting):
             return
         try:
             with self.engine.begin() as connection:
-                note_live_observation(connection, broadcast_id, getattr(broadcast, "title", None), datetime.now(UTC).isoformat())
-            self._live_noted[int(broadcast_id)] = now_m
+                note_live_observation(connection, broadcast_id, title, datetime.now(UTC).isoformat() if due else None)
+            self._live_noted[int(broadcast_id)] = (now_m if due else last, waiting)
         except Exception:
             logger.debug("live observation note failed", exc_info=True)
 

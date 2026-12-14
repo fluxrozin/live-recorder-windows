@@ -12,6 +12,7 @@ from live_recorder_windows import twitcasting_preroll
 from live_recorder_windows.capture import (
     Broadcast,
     Comment,
+    ensure_broadcast,
     recover_publishing_segments,
     recover_recording_parts,
     run_capture,
@@ -190,7 +191,8 @@ def test_stop_saves_video(tmp_path, monkeypatch, platform, mode, reason, shutdow
         return started, started
 
     monkeypatch.setattr("live_recorder_windows.capture.capture_stream", capture)
-    broadcast = Broadcast(platform, "loop_user", "777", "録画")
+    tc_auto = platform == "twitcasting" and mode == "auto"
+    broadcast = Broadcast(platform, "loop_user", "777", "朝/雑談" if tc_auto else "録画")
     url = ("https://www.tiktok.com/@loop_user/live" if platform == "tiktok"
            else "https://twitcasting.tv/loop_user/movie/777")
 
@@ -201,6 +203,10 @@ def test_stop_saves_video(tmp_path, monkeypatch, platform, mode, reason, shutdow
         )
 
     try:
+        if tc_auto:
+            # 監視で定型タイトルを登録した直後、録画側の再取得で正式タイトルが届く。
+            with engine.begin() as connection:
+                ensure_broadcast(connection, Broadcast(platform, "loop_user", "777", "Radio #777"))
         if shutdown_seconds == 0:
             with pytest.raises(ValueError, match="書込済み映像データがありません"):
                 record()
@@ -216,6 +222,9 @@ def test_stop_saves_video(tmp_path, monkeypatch, platform, mode, reason, shutdow
         with engine.connect() as connection:
             part = connection.execute(segments.select()).one()
             session = connection.execute(sessions.select()).one()
+            if tc_auto:
+                assert connection.scalar(sa.select(broadcasts.c.title)) == "朝/雑談"
+                assert Path(part.path).name.endswith("_朝_雑談_seg001.mp4")
         assert (part.state, session.recording_state, session.end_reason) == ("valid", "valid", reason)
         if shutdown_seconds == 0:
             assert (part.started_at, part.last_write_at) == (pending.started_at, pending.last_write_at)
