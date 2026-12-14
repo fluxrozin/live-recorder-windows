@@ -9,6 +9,7 @@ import os
 import sys
 import time
 import wave
+from collections import deque
 from dataclasses import replace
 from itertools import groupby
 from pathlib import Path
@@ -211,14 +212,19 @@ def _retry_regions(
         "salvaged": 0, "rejected": 0, "audio_ms": 0, "by_kind": {},
     }
     base_options = _transcribe_options(language, {**params, "vad_filter": False})
-    for region in regions:  # 反復・崩壊で除外した範囲が先
-        if stats["attempted"] >= RETRY_MAX_REGIONS or time.perf_counter() - began > RETRY_MAX_SECONDS:
+    pending = deque((region, 0) for region in regions)
+    while pending:
+        region, resume = pending.popleft()
+        if time.perf_counter() - began > RETRY_MAX_SECONDS:
             break
+        if not resume and stats["attempted"] >= RETRY_MAX_REGIONS:
+            continue  # すでに数えた範囲の続きは残り予算で試せる。
         seconds = region.end - region.start
         clip_audio = audio[int(region.start * 16000):int(region.end * 16000)]
         attempts = RETRY_ATTEMPTS if region.kind == "dropped" else RETRY_ATTEMPTS[:2]
-        started = False
-        for lead, overrides in attempts:
+        started = resume > 0
+        for attempt_index in range(resume, len(attempts)):
+            lead, overrides = attempts[attempt_index]
             if stats["audio_ms"] / 1000 + seconds > RETRY_MAX_AUDIO_SECONDS:
                 break  # 残りに収まる短い範囲は、後の順番で認識する
             if started and time.perf_counter() - began > RETRY_MAX_SECONDS:
@@ -248,11 +254,16 @@ def _retry_regions(
                     candidates.append(replace(_segment_cue(seg, bounds, position), words=words))
             replaced = [cue for cue in kept if cue.segment in region.segments]
             accepted, removed = accept_retry(region, replaced, candidates)
+            passed_quality = bool(accepted)
             if accepted:
                 accepted, removed = protect_retry(region, kept, accepted, removed)
             texts = {cue.segment: cue.text for cue in candidates}
             stats["rejected"] += len(candidates) - len(accepted)
             if not accepted:
+                # 境界保護で全片を外した場合だけ、残りの試行を他の範囲の後へ回す。
+                if passed_quality and not resume and attempt_index + 1 < len(attempts):
+                    pending.append((region, attempt_index + 1))
+                    break
                 continue
             stats["salvaged"] += sum(cue.text != texts[cue.segment] for cue in accepted)
             preserved = {cue.segment for cue in replaced} - {cue.segment for cue in removed}

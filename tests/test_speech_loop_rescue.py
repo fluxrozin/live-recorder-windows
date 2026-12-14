@@ -236,6 +236,44 @@ def test_worker_retry_protects_neighbor_and_aligned_words(monkeypatch, partial):
     assert [(c["start_ms"], c["end_ms"]) for c in cues] == [(0, 1000), (1000, 2000), (2000, 3000)]
 
 
+@pytest.mark.parametrize("budget, expired, resumed", [(4, False, False), (6, True, False), (6, False, True)])
+def test_boundary_rejection_defers_only_remaining_attempts(monkeypatch, budget, expired, resumed):
+    from live_recorder_windows import speech_quality
+
+    regions = [RetryRegion(0, 2, "low_confidence", (0,)), RetryRegion(3, 5, "no_text"), RetryRegion(6, 8, "no_text")]
+    monkeypatch.setattr(speech_quality, "retry_regions", lambda *args: regions)
+    monkeypatch.setattr(worker, "RETRY_MAX_AUDIO_SECONDS", budget)
+    monkeypatch.setattr(worker, "RETRY_MAX_REGIONS", 2)
+    monkeypatch.setattr(worker, "_seed_sampling", lambda: None)
+    first = _cue(0, 1, "元の発話", avg_logprob=-0.8, segment=0)
+    neighbor = _cue(1, 2, "残す隣の発話", segment=1)
+    calls = []
+
+    def clock():
+        return worker.RETRY_MAX_SECONDS + 1 if expired and len(calls) >= 2 else 0
+
+    monkeypatch.setattr(worker, "time", SimpleNamespace(perf_counter=clock))
+
+    class Model:
+        def transcribe(self, window, **options):
+            calls.append((int(window[-1]), window.size))
+            lead = 0.5 if window.size > 32000 else 0
+            return [SimpleNamespace(
+                start=lead, end=1.5, text="修正した発話" if lead else "認識した発話",
+                avg_logprob=-0.2, no_speech_prob=0.1, compression_ratio=1.0, seek=0,
+            )], None
+
+    audio = np.repeat(np.arange(8, dtype=np.float32), 16000)
+    kept, stats = worker._retry_regions(
+        Model(), audio, "ja", {}, None, [first, neighbor], [first, neighbor], [(), ()], False,
+    )
+    assert calls == [(1, 32000), (4, 32000)] + ([(1, 40000)] if resumed else [])
+    assert stats["attempted"] == 2 and stats["attempts"] == len(calls)
+    assert stats["audio_ms"] == len(calls) * 2000 and stats["rejected"] == 1
+    assert stats["added"] == 1 and stats["replaced"] == int(resumed)
+    assert [v.text for v in kept] == ["修正した発話" if resumed else "元の発話", neighbor.text, "認識した発話"]
+
+
 def test_worker_retry_shifts_the_window_and_salvages_before_the_loop(monkeypatch):
     calls = []
 
