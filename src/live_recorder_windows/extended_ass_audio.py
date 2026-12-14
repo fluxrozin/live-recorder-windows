@@ -60,7 +60,7 @@ REASR_MIN_AVG_LOGPROB = -0.65
 REASR_MAX_COMPRESSION_RATIO = 1.2
 
 # 段階C（2026-12-04）：アルゴリズム世代。閾値・特徴量の作り方を変えたら更新し、拡張ASSヘッダーへ出力する
-PIPELINE_VERSION = "planA-e8"
+PIPELINE_VERSION = "planA-e9"
 # 標準cueの語がこれ未満の間で続く範囲は、本文がある範囲としてまとめる。
 COVER_JOIN_GAP_MS = 1000
 

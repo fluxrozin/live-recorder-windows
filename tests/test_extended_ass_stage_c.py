@@ -327,7 +327,7 @@ def test_pipeline_splits_switching_cue_and_keeps_original_once(tmp_path):
     assert res["split_count"] == 1
     assert [(r["merge_op"], r["start_ms"], r["end_ms"], r["text"], r["speaker_role"]) for r in rows] == [
         ("split", 40_000, 43_000, "前半の発話です", "target_candidate"),
-        ("split", 43_000, 46_000, "後半は別の人", "other"),
+        ("split", 43_000, 46_000, "後半は別の人", "unknown"),
     ]
     origs = [n for n in res["note_events"] if n["note_kind"] == "orig"]
     assert origs == [{"note_kind": "orig", "cue_id": 10, "start_ms": 40_000, "end_ms": 46_000, "text": "前半の発話です後半は別の人"}]
@@ -337,6 +337,39 @@ def test_pipeline_splits_switching_cue_and_keeps_original_once(tmp_path):
     kept = [e for e in res2["standard_events"] if e["cue_id"] == 10]
     assert len(kept) == 1 and kept[0]["ambiguous_conflict"] and kept[0].get("merge_op", "standard") == "standard"
     assert res2["note_events"] == []
+
+
+def test_pipeline_split_outputs_other_side_as_unknown(tmp_path):
+    """分割の他の人側は話者不明で出し、根拠スコアと対象話者側は残す（2026-12-14 利用者決定）。"""
+    def fake_py(_wav, _mf, _dur):
+        return np.full(2500, 0.9, dtype=np.float32), np.zeros(2500, dtype=np.float32), 20.0, [43_000]
+
+    def fake_emb(_wav, _mf, spans):
+        out = {}
+        for key, s, e in spans:
+            if key >= 200_000:
+                out[key] = T_VEC if (s + e) / 2 < 43_000 else O_VEC
+            elif key >= 100_000:
+                out[key] = T_VEC if key % 2 == 0 else O_VEC
+            elif key < 0:
+                out[key] = T_VEC if key % 2 else O_VEC
+            else:
+                out[key] = O_VEC if 6 <= key <= 9 else T_VEC
+        return out
+
+    def fake_reasr(*_args, **_kwargs):
+        return [{"kind": "words", "cue_id": 10, "words": [
+            {"start_ms": 40_000, "end_ms": 42_900, "word": "前半の発話です"},
+            {"start_ms": 43_100, "end_ms": 46_000, "word": "後半は別の人"},
+        ]}]
+
+    res = run_worker_pipeline(tmp_path / "x.wav", _pipeline_request(),
+                              pyannote_fn=fake_py, embed_fn=fake_emb, reasr_fn=fake_reasr)
+    target, other = [e for e in res["standard_events"] if e["cue_id"] == 10]
+    assert (target["speaker_role"], target["speaker_id"], target["speaker_quality"]) == ("target_candidate", "T01", "normal")
+    assert (other["speaker_role"], other["speaker_id"], other["speaker_quality"]) == ("unknown", None, "uncertain")
+    assert other["speaker_short"] is False  # 3秒の片なので「短くて判定できない」扱いにしない
+    assert other["sim_target"] is not None and other["sim_other"] is not None
 
 
 def _meta() -> ExtendedAssMeta:

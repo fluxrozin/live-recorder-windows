@@ -610,10 +610,16 @@ def run_worker_pipeline(
             ((int(cue["start_ms"]), plan["boundary_ms"]), plan["left_text"], plan["left"]),
             ((plan["boundary_ms"], int(cue["end_ms"])), plan["right_text"], plan["right"]),
         ):
+            # 本人の声の片を背景の声へ寄せる誤りがあるため、他の人側は話者不明で出す（2026-12-14 利用者決定）。
+            # 分割の採否は choose_split の判定のまま、根拠スコアは残す。伏せた片は声で判定できているので、
+            # 「短くて判定できなかった」（short）は元の判定で決める
+            judged_role = role
+            if role == "other":
+                role, sid = "unknown", None
             standard_events.append({
                 "cue_id": cid, "start_ms": s, "end_ms": e, "text": text, "merge_op": "split",
                 "speaker_role": role, "speaker_id": sid,
-                "speaker_short": is_short_unknown(role, e - s) and not suppress_target and ref_target is not None,
+                "speaker_short": is_short_unknown(judged_role, e - s) and not suppress_target and ref_target is not None,
                 "speaker_quality": "normal" if role != "unknown" else "uncertain",
                 "asr_quality": "normal", "overlap": bool(ev.get("overlap")), "ambiguous_conflict": False,
                 "sample_flagged": False, "sim_target": sim_t, "sim_other": sim_o,
