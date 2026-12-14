@@ -340,7 +340,7 @@ def test_extended_ass_publish_protection_guards_and_temp_cleanup(tmp_path, monke
 def test_preservation_migration_reconciler_logs_and_5_ui_screens(tmp_path):
     service, engine, recording = _make_service(tmp_path, 18312)
     try:
-        video, gen = _seed_recording(engine, recording, srt_state="valid")
+        video, gen = _seed_recording(engine, recording, srt_state="unexported")
         _install_fake_ready_models(service.models)
         ext_file = video.with_name(video.stem + ".ass")
         ext_file.write_text("\ufeff[Script Info]\n; stub\n", encoding="utf-8")
@@ -400,11 +400,11 @@ def test_preservation_migration_reconciler_logs_and_5_ui_screens(tmp_path):
         rec_page = client.get(f"/recordings/{'a' * 32}")
         assert rec_page.status_code == 200
         assert 'id="files-title"' in rec_page.text and "ASS" in rec_page.text and "拡張" in rec_page.text and ext_file.name in rec_page.text and "テスト拡張ASS失敗ログ" in rec_page.text and "再生成必要" in rec_page.text
-        # ファイル表は字幕の各行にも2段目に実際のファイル名を出す（未作成の行は名前だけ）
+        # SRTの2段目には実際のファイル名か「未出力」を出す。
         with engine.connect() as conn:
             speech_path = conn.execute(sa.select(segments.c.speech_path).where(segments.c.id == "b" * 32)).scalar_one()
         assert f'<span>音声SRT</span><span class="sub muted break-anywhere">{Path(speech_path).name}</span>' in rec_page.text
-        assert "<div class=\"cell2\"><span>コメントSRT</span></div>" in rec_page.text
+        assert '<span>コメントSRT</span><span class="sub muted">未出力</span>' in rec_page.text
 
         set_page = client.get("/settings")
         assert set_page.status_code == 200

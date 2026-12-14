@@ -808,11 +808,135 @@ def test_timeline_kind_and_tag_filters_are_split_and_combined_with_and(tmp_path,
             groups = re.findall(r'<ul class="status-chips".*?</ul>', status_html, re.S)
             assert len(groups) == 2
             source, output = [" ".join(re.sub(r"<[^>]+>", " ", group).split()) for group in groups]
-            assert source == "コメント 完了 2 件 文字起こし 完了 8 cue", url
+            assert source == "コメント 収録済み 2 件 文字起こし 収録済み 8 cue", url
+            assert groups[0].count('class="st ok">収録済み') == 2
             assert output.startswith("コメントSRT 未出力 音声SRT 未出力 ASS 拡張"), url
 
     finally:
         service.voices.stop()
+        engine.dispose()
+
+
+def test_file_table_shows_only_owned_saves_and_keeps_previous_times(tmp_path, monkeypatch):
+    service, engine, recording = _make_service(tmp_path, 18265)
+    try:
+        sid, seg_id = "a" * 32, "b" * 32
+        video, _, _ = _seed_segment(engine, recording, srt_state="unexported", extra_seg={
+            "wall_started_at": "2026-12-14T11:32:21+00:00", "wall_ended_at": "2026-12-14T11:56:56+00:00",
+            "duration_ms": 1_475_000, "size_bytes": 1_288_490_189,
+            "speech_duration_ms": 132_000, "speech_last_good_at": "2026-12-14T11:59:08+00:00",
+            "transcript_json": '[{"index":1,"start_ms":100,"end_ms":900,"text":"発話"}]',
+            "transcript_generation": "1-1",
+        })
+        client = TestClient(service.app, base_url="http://127.0.0.1:18265")
+        url = f"/recordings/{sid}"
+        legacy = client.get(url).text
+        assert "最終更新</div>" in legacy and "20:56:56 保存" not in legacy
+        assert "20:59:08 保存" not in legacy and "20:59:08 更新" in legacy
+        assert "対象なし" in legacy and legacy.count(">収録済み</span>") == 1
+
+        with engine.begin() as conn:
+            conn.execute(comments.insert().values(
+                session_id=sid, event_id="c1", author="viewer", body="test", received_at="2026-12-04T00:00:01+00:00",
+                saved_at="2026-12-14T11:55:32+00:00",
+            ))
+        for prefix in ("", "/partials"):
+            rows = re.findall(r'<tr>\s*<th scope="row">.*?</tr>', client.get(prefix + url).text, re.S)
+            for row, expected in zip(rows[1:3], [
+                "2026/12/14 20:55:32 更新", "文字起こし 2分12秒 2026/12/14 20:59:08 更新",
+            ], strict=True):
+                assert ">未出力</span>" in row.split("</th>")[0]
+                status, processing, _ = re.findall(r"<td\b[^>]*>(.*?)</td>", row, re.S)
+                assert 'class="st ok">収録済み</span>' in status
+                assert " ".join(re.sub(r"<[^>]+>", " ", processing).split()) == expected
+        assert "segment_comment_saved_at" not in client.get(f"/api/v1/sessions/{sid}").json()["segments"][0]
+        assert service.subtitles.regenerate_comment_srt(seg_id)["srt_state"] == "valid"
+        assert service.subtitles.export_speech_srt(seg_id)["export_state"] == "valid"
+        monkeypatch.setattr(MediaTools, "probe_geometry", lambda *_: (1920, 1080, 0))
+        assert service.subtitles.run_ass_for_segment(seg_id)["ass_state"] == "completed"
+        with engine.begin() as conn:
+            row = conn.execute(sa.select(segments)).one()
+            assert row.srt_saved_at and row.speech_srt_saved_at and row.ass_last_good_at
+            conn.execute(segments.update().values(
+                video_saved_at="2026-12-14T11:56:57+00:00", srt_saved_at="2026-12-14T11:57:02+00:00",
+                speech_srt_saved_at="2026-12-14T11:59:09+00:00", ass_last_good_at="2026-12-14T12:01:55+00:00",
+            ))
+        for prefix in ("", "/partials"):
+            page = client.get(prefix + url).text
+            table = re.search(r'<table class="t files-table">(.*?)</table>', page, re.S).group(1)
+            headers = re.search(r"<thead>(.*?)</thead>", table, re.S).group(1)
+            assert re.sub(r"<[^>]+>", " ", headers).split() == ["ファイル", "状態", "処理", "操作"]
+            rows = re.findall(r'<tr>\s*<th scope="row">.*?</tr>', table, re.S)
+            video_header = rows[0].split("</th>")[0]
+            assert "00:24:35・1.20 GiB" in video_header and video.name in video_header
+            cells = [re.findall(r"<td\b[^>]*>(.*?)</td>", row, re.S) for row in rows]
+            assert all(len(row) == 3 for row in cells)
+            processing = [row[1] for row in cells]
+            assert [" ".join(re.sub(r"<[^>]+>", " ", cell).split()) for cell in processing] == [
+                "取得 20:32:21–20:56:56 2026/12/14 20:56:57 保存",
+                "2026/12/14 20:57:02 保存",
+                "文字起こし 2分12秒 2026/12/14 20:59:09 保存",
+                "2026/12/14 21:01:55 保存",
+            ]
+            assert table.count(">完了</span>") == 3 and table.count(">保存済み</span>") == 1
+            assert "収録済み" not in table and "未出力" not in table
+
+        with engine.begin() as conn:
+            conn.execute(segments.update().values(ass_omitted_comments=3, size_bytes=None))
+        standard = client.get("/partials" + url).text
+        assert ">00:24:35</span>" in standard
+        ass_row = re.findall(r'<tr>\s*<th scope="row">.*?</tr>', standard, re.S)[3]
+        processing_cell = re.findall(r"<td\b[^>]*>(.*?)</td>", ass_row, re.S)[1]
+        assert "コメント 3 件を省略" in processing_cell and "21:01:55 保存" in processing_cell
+
+        with engine.begin() as conn:
+            conn.execute(segments.update().values(
+                srt_state="failed", srt_updated_at="2026-12-14T12:30:00+00:00", speech_export_state="failed",
+                ass_kind="extended", ass_attempt_kind="extended", ass_duration_ms=166_000,
+                ass_state="partial", ass_partial=False, ass_updated_at="2026-12-14T12:31:00+00:00",
+            ))
+        retry = client.get("/partials" + url).text
+        assert "コメント 3 件を省略" not in retry
+        for stamp in ("20:57:02", "20:59:09", "21:01:55"):
+            assert f"2026/12/14 {stamp} 前回保存" in retry
+        assert "話者推定 2分46秒" in retry
+        assert "21:30:00 保存" not in retry and "21:31:00 保存" not in retry
+        video.rename(video.with_suffix(".old"))
+        video.write_bytes(b"foreign")
+        replaced = client.get(url).text
+        assert "ファイル未確認" in replaced and "20:56:57 保存" not in replaced
+    finally:
+        engine.dispose()
+
+
+def test_unexported_srt_updates_are_scoped_to_the_segment_and_successful_source(tmp_path):
+    service, engine, recording = _make_service(tmp_path, 18265)
+    try:
+        sid = "a" * 32
+        _, _, bid = _seed_segment(engine, recording, srt_state="unexported", speech_state="failed", extra_seg={
+            "duration_ms": 10_000, "speech_last_good_at": "2026-12-04T00:00:50+00:00",
+        })
+        _seed_segment(engine, recording, broadcast_id=bid, segment_id="c" * 32, segment_no=2,
+                      srt_state="unexported", speech_state="pending", extra_seg={
+                          "started_at": "2026-12-04T00:00:10+00:00", "duration_ms": 10_000,
+                      })
+        with engine.begin() as conn:
+            for second, saved in [(1, 25), (2, 24), (11, 30), (23, 45)]:
+                conn.execute(comments.insert().values(
+                    session_id=sid, event_id=str(second), author="viewer", body="test",
+                    received_at=f"2026-12-04T00:00:{second:02}+00:00", saved_at=f"2026-12-04T00:00:{saved}+00:00",
+                ))
+        client = TestClient(service.app, base_url="http://127.0.0.1:18265")
+        url = f"/partials/recordings/{sid}"
+        page = client.get(url).text
+        assert re.findall(r"09:00:(\d+) 更新", page) == ["25", "30"]
+        assert page.count(">収録済み</span>") == 2
+        assert "失敗" in page and "待機中" in page
+        with engine.begin() as conn:
+            conn.execute(sessions.update().where(sessions.c.id == sid).values(comment_state="partial"))
+        partial = client.get(url).text
+        assert "一部のみ" in partial and "収録済み" not in partial and "09:00:25 更新" not in partial
+    finally:
         engine.dispose()
 
 
@@ -834,7 +958,7 @@ def test_recording_and_timeline_separate_processing_from_srt_exports(tmp_path):
             rows = re.findall(r'<tr>\s*<th scope="row">.*?</tr>', detail, re.S)
             comment, speech = [" ".join(re.sub(r"<[^>]+>", " ", row).split()) for row in rows if "SRT</span>" in row]
             assert "完了" in comment and "コメント 一部のみ" in comment
-            assert "失敗" in speech and "文字起こし 完了" in speech and "文字起こしを再実行" in speech
+            assert "失敗" in speech and "文字起こし 完了" not in speech and "文字起こしを再実行" in speech
     finally:
         service.voices.stop()
         engine.dispose()

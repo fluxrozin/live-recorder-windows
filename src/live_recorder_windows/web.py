@@ -34,7 +34,7 @@ from . import streamers as streamer_svc
 from .configuration import CHOICES, configured_path, normalize_operating_config, read_toml, validate
 from .database import app_state, broadcasts, comments, segments, sessions, speaker_profiles, streamers
 from .extended_ass_view import EVENT_SPEAKERS, EVENT_TAGS, is_valid_speaker_filter
-from .files import checked_local_path, file_failure_reason
+from .files import checked_local_path, file_failure_reason, owned_file_mtime
 from .folder_dialog import FolderDialogBusy, pick_folder
 from .host_resources import sample_resources
 from .logs import LEVELS as LOG_LEVELS
@@ -388,6 +388,20 @@ def subtitle_kind_cell(state: str | None, key: str) -> dict:
     return subtitle_cell([state], _KIND_LABELS[key])
 
 
+def srt_sources(segment, comment_state: str | None) -> tuple[dict, dict]:
+    """概要とタイムラインで、区間内の元データの収録とファイル出力を区別する。"""
+    speech_state = segment["speech_state"]
+    if speech_state == "completed" and not segment["transcript_generation"]:
+        speech_state = "needs_transcription"
+
+    def source(state, key, ready):
+        if state == ready:
+            return {"cls": "ok", "text": "収録済み", "recorded": True}
+        return {**subtitle_kind_cell(state, key), "recorded": False}
+
+    return source(comment_state, "comment_list", "assigned"), source(speech_state, "speech_list", "completed")
+
+
 def subtitle_matrix(row) -> list[dict]:
     """録画1件の字幕3種（コメント・文字起こし・ASS）のセル。"""
     cells = []
@@ -515,6 +529,7 @@ class Web:
         self.env.globals["monitor_badge"] = monitor_badge
         self.env.globals["sub_matrix"] = subtitle_matrix
         self.env.globals["sub_cell"] = subtitle_kind_cell
+        self.env.globals["srt_sources"] = srt_sources
         self.env.globals["health_services"] = health_services
         self.env.filters["dt_recent"] = self.dt_recent
         app = service.app
@@ -1587,16 +1602,39 @@ class Web:
         return self.render("_rec_table.html", running=self.recorder.active_rows(), **self._recordings_model(request))
 
     @staticmethod
-    def _recording_folders(detail: dict) -> None:
-        from .files import file_identity
-
+    def _recording_files(detail: dict) -> None:
+        """ファイル表の実体を個別に照合する。旧版で保存日時が不明なら更新日時だけを示す。"""
         for part in detail["segments"]:
+            if part["state"] == "valid":
+                part["file_mtimes"] = {}
+                # SRTの出力後に再文字起こしが成功した場合も、ディスク上のSRTは前回の版。
+                speech_saved = part["speech_srt_saved_at"]
+                transcript = part["speech_last_good_at"]
+                part["previous_speech_srt"] = (
+                    part["speech_export_state"] != "valid" or part["speech_state"] in ("failed", "blocked")
+                    or bool(speech_saved and transcript and transcript > speech_saved)
+                )
+                # 部分結果が未公開のときは、保存済みの完全版と最新試行を区別する。
+                part["previous_ass"] = (
+                    part["ass_needs_regen"] or part["ass_state"] not in ("completed", "partial")
+                    or (part["ass_state"] == "partial" and not part["ass_partial"])
+                )
+                for prefix in ("", "srt_", "speech_", "ass_"):
+                    raw = part.get(prefix + "path")
+                    if not raw:
+                        continue
+                    try:
+                        path = Path(raw)
+                        identity = int(part[prefix + "volume_id"]), int(part[prefix + "file_id"])
+                        modified = owned_file_mtime(path, identity)
+                        if modified is not None:
+                            part["file_mtimes"][prefix] = datetime.fromtimestamp(modified, UTC)
+                            if not prefix:
+                                part["folder_for_display"] = str(path.parent)
+                    except (OSError, TypeError, ValueError, OverflowError):
+                        continue
+                continue
             try:
-                if part["state"] == "valid" and part.get("path"):
-                    path = checked_local_path(Path(part["path"]))
-                    if file_identity(path) == (int(part["volume_id"]), int(part["file_id"])):
-                        part["folder_for_display"] = str(path.parent)
-                    continue
                 if part["state"] != "held":
                     continue
                 raw = part.get("temporary_path") or part.get("path")
@@ -1622,7 +1660,7 @@ class Web:
             return self.error_page(404, "対象のセッションが見つかりません")
         detail["archive"] = await asyncio.to_thread(maint_svc.archive_delete_status, self.service.target.control, detail)
         detail["retitle"] = await asyncio.to_thread(self.retitle_status, session_id)
-        await asyncio.to_thread(self._recording_folders, detail)
+        await asyncio.to_thread(self._recording_files, detail)
         detail["activity"] = await asyncio.to_thread(self._comment_activity, detail)
         self._annotate_voice_detail(detail)
         detail["ext_coverage"] = extended_ass_coverage(detail["segments"])
@@ -1646,7 +1684,7 @@ class Web:
         if request.query_params.get("part") == "status":
             detail["retitle"] = await asyncio.to_thread(self.retitle_status, session_id)
             return self.render("_recording_status.html", s=detail)
-        await asyncio.to_thread(self._recording_folders, detail)
+        await asyncio.to_thread(self._recording_files, detail)
         detail["activity"] = await asyncio.to_thread(self._comment_activity, detail)
         self._annotate_voice_detail(detail)
         detail["ext_coverage"] = extended_ass_coverage(detail["segments"])
@@ -3233,7 +3271,10 @@ class Web:
         detail["archive"] = await asyncio.to_thread(maint_svc.archive_delete_status, self.service.target.control, detail)
         for part in detail["segments"]:
             for k in list(part):
-                if k in {"path", "transcript_json", "segment_comment_state"} or k.endswith("_path"):
+                if k.endswith("_path") or k in {
+                    "path", "transcript_json", "segment_comment_state", "segment_comment_saved_at",
+                    "video_saved_at", "srt_saved_at", "speech_srt_saved_at",
+                }:
                     part.pop(k, None)
         return {k: v for k, v in detail.items() if k != "external_id"}
 

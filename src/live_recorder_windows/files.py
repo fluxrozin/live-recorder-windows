@@ -126,6 +126,12 @@ def owned_file_size(path: Path, expected_id: tuple[int, int]) -> int:
     return info.st_size if _identity(info, path) == expected_id else 0
 
 
+def owned_file_mtime(path: Path, expected_id: tuple[int, int]) -> float | None:
+    """照合と同じstatから最終更新時刻を返す。別の実体の日時は使わない。"""
+    info = checked_local_path(path).stat()
+    return info.st_mtime if _identity(info, path) == expected_id else None
+
+
 def _identity(info, path: Path) -> tuple[int, int]:
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_ino:
         raise ValueError(f"一意に所有を照合できるファイルではありません: {path}")

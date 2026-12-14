@@ -1143,11 +1143,11 @@ def finalize_segment_media(
                         reason=media_gap_reason(int(segment_no or 1), gap), started_at=started_at, ended_at=ended_at,
                     )
         publish_media(publish_from, destination, identity)
-        _accept_published_segment(engine, seg_id, raw, raw_identity, publish_from)
+        _accept_published_segment(engine, seg_id, raw, raw_identity, publish_from, saved_at=datetime.now(UTC).isoformat())
     return destination
 
 
-def _accept_published_segment(engine, seg_id, raw, raw_identity, source):
+def _accept_published_segment(engine, seg_id, raw, raw_identity, source, *, saved_at=None):
     raw_retained = False
     if source != raw and raw_identity:
         try:
@@ -1159,6 +1159,7 @@ def _accept_published_segment(engine, seg_id, raw, raw_identity, source):
     with engine.begin() as connection:
         connection.execute(segments.update().where(segments.c.id == seg_id).values(
             state="valid", srt_state="unexported", speech_state="pending", ass_state="pending",
+            video_saved_at=saved_at,
             raw_retained=raw_retained or (source != raw and raw.exists()),
             candidate_path=str(raw.parent / f".{seg_id}.remux.part")
             if source == raw and (raw.parent / f".{seg_id}.remux.part").exists() else None,
@@ -1194,6 +1195,8 @@ def recover_publishing_segments(engine, settings: dict) -> None:
                 if raw.name != f".{row.id}.recording.part" or source.name not in {raw.name, f".{row.id}.remux.part"}:
                     continue
                 identity = int(row.volume_id), int(row.file_id)
+                # 中断前に公開済みなら、復旧時刻を保存時刻にしない。
+                saved_at = None
                 try:
                     confirmed = file_identity(dest) == identity
                 except FileNotFoundError:
@@ -1201,10 +1204,11 @@ def recover_publishing_segments(engine, settings: dict) -> None:
                     if not duration:
                         continue
                     publish_media(source, dest, identity)
+                    saved_at = datetime.now(UTC).isoformat()
                     confirmed = file_identity(dest) == identity
                 if confirmed and tools.probe(dest, 10)[2]:
                     raw_id = (int(row.raw_volume_id), int(row.raw_file_id)) if row.raw_volume_id and row.raw_file_id else None
-                    _accept_published_segment(engine, row.id, raw, raw_id, source)
+                    _accept_published_segment(engine, row.id, raw, raw_id, source, saved_at=saved_at)
             except (OSError, ValueError, subprocess.SubprocessError, KeyError):
                 logger.warning("media publication held for segment %s", row.id)
 

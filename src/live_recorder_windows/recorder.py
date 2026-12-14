@@ -1216,9 +1216,14 @@ class Recorder:
             if clock is not None:
                 clocks.append(clock)
         assignment = assign_comments(comment_rows, clocks)
+        saved_by_id = {row.id: row.saved_at for row in comment_rows if row.saved_at}
         for part in value["segments"]:
             if part["state"] == "valid":
                 cues = assignment.cues.get(part["id"])
+                part["segment_comment_saved_at"] = max(
+                    (saved_by_id[cue.comment_id] for cue in cues or () if cue.comment_id in saved_by_id),
+                    default=None,
+                )
                 part["segment_comment_state"] = segment_comment_state(
                     row.comment_state, in_file=bool(cues), unsynced=cues is None and bool(comment_rows),
                 )

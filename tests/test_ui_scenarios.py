@@ -148,8 +148,8 @@ def test_stress_detail_shows_comment_breakdown_wall_gap_and_processing_times(tmp
         assert "最終受信" in page
         assert "再生時間が壁時計より5分00秒短い" in page  # 壁時計50分・再生45分
         assert "途中欠落 1 か所" in page
-        assert "処理 2分31秒</div>" in page and "large-v3 / GPU" in page
-        assert "処理 2分52秒" in page  # 拡張ASS
+        assert "文字起こし 2分31秒" in page and "large-v3 / GPU" in page
+        assert "話者推定 2分52秒" in page  # 拡張ASS
         assert "最終LIVE確認 2026/12/02 12:21:08" in page and "猶予後に確定した時刻" in page
         assert "ファイル名はタイトルが分かる前に決まったため「無題」のままです" in page
         status = client.get(f"/partials/recordings/{ui_fixture.STRESS_SESSION}?part=status").text
@@ -169,8 +169,15 @@ def test_running_subtitle_shows_elapsed_time(tmp_path, kind):
         with engine.begin() as connection:
             connection.execute(segments.update().where(segments.c.session_id == ui_fixture.STRESS_SESSION).values(vals))
         client = TestClient(service.app, base_url=HOST)
-        for url in (f"/recordings/{ui_fixture.STRESS_SESSION}/timeline", f"/recordings/{ui_fixture.STRESS_SESSION}"):
-            assert f'data-elapsed-from="{started}"' in client.get(url).text
+        detail_url = f"/recordings/{ui_fixture.STRESS_SESSION}"
+        detail = client.get(detail_url).text
+        elapsed = f'data-elapsed-from="{started}"'
+        assert elapsed in detail and elapsed in client.get(detail_url + "/timeline").text
+        text = " ".join(re.sub(r"<[^>]+>", " ", detail).split())
+        if kind == "speech":
+            assert "音声SRT 未出力 処理中 （経過" in text
+        else:
+            assert "出力 処理中" not in text
     finally:
         engine.dispose()
 

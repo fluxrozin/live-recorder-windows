@@ -74,6 +74,7 @@ def test_recover_video_publication_checks_generation(tmp_path, phase):
         recover_publishing_segments(engine, settings)
         with engine.connect() as conn:
             part = conn.execute(segments.select()).one()
+        assert bool(part.video_saved_at) == (phase == "candidate")
         if phase == "foreign_destination":
             assert part.state == "publishing" and candidate.is_file()
             assert destination.read_bytes() == b"unmanaged" and raw.exists()
@@ -152,6 +153,7 @@ def test_streamlink_loopback_to_mp4_without_subtitle_export(tmp_path, local_file
             assert connection.execute(sa.select(sa.func.count()).select_from(comments)).scalar_one() == 1
             segment = connection.execute(sa.select(segments)).one()
             assert (segment.state, segment.duration_ms, segment.srt_state) == ("valid", 2000, "unexported")
+            assert segment.video_saved_at and segment.srt_saved_at is None and segment.speech_srt_saved_at is None
             assert not segment.raw_retained
     finally:
         engine.dispose()

@@ -1661,9 +1661,10 @@ class SubtitlePipeline:
             srt_target, subtitle, existing_path=seg.srt_path, existing_id=existing_id,
             operation=(self.engine, seg.id, "srt"),
         )
+        saved_at = datetime.now(UTC).isoformat()
         values = {
             "srt_state": "valid", "srt_path": str(srt_target), "srt_volume_id": str(vol), "srt_file_id": str(fid),
-            "srt_error": None, "srt_updated_at": now_iso,
+            "srt_error": None, "srt_updated_at": saved_at, "srt_saved_at": saved_at,
         }
         with self.engine.begin() as connection:
             connection.execute(segments.update().where(segments.c.id == seg.id).values(**values))
@@ -1709,6 +1710,7 @@ class SubtitlePipeline:
                     )
                     values = {
                         "speech_export_state": "valid", "speech_path": str(target),
+                        "speech_srt_saved_at": datetime.now(UTC).isoformat(),
                         "speech_volume_id": str(volume), "speech_file_id": str(file_id),
                         "speech_last_good_path": str(target),
                     }
@@ -2387,6 +2389,7 @@ class SubtitlePipeline:
                     with self.engine.begin() as connection:
                         connection.execute(segments.update().where(segments.c.id == seg_id).values(
                             ass_state="empty", ass_kind=None, ass_path=None, ass_volume_id=None, ass_file_id=None,
+                            ass_last_good_at=None, ass_last_good_path=None,
                             ass_partial=False, ass_omitted_comments=0, ass_error=None,
                             ass_updated_at=now_iso, ass_needs_regen=False, ass_attempt_kind="standard",
                         ))
@@ -2452,6 +2455,7 @@ class SubtitlePipeline:
                     ))
                 return {"segment_id": seg_id, "ass_state": "failed"}
 
+            saved_at = datetime.now(UTC).isoformat()
             partial_reason = None
             if partial:
                 missing = []
@@ -2467,7 +2471,7 @@ class SubtitlePipeline:
                     ass_kind="standard", ass_attempt_kind="standard",
                     ass_path=str(target), ass_volume_id=str(vol), ass_file_id=str(fid),
                     ass_partial=partial, ass_omitted_comments=omitted, ass_error=partial_reason,
-                    ass_updated_at=now_iso, ass_last_good_path=str(target), ass_last_good_at=now_iso,
+                    ass_updated_at=saved_at, ass_last_good_path=str(target), ass_last_good_at=saved_at,
                     ass_needs_regen=False,
                 ))
             reconcile_subtitle_replacements(self.engine, seg.session_id)

@@ -1,4 +1,6 @@
 {% set seg = segment %}
+{% set comment, speech = srt_sources(seg, segment_comment_state) %}
+{% macro source(cell) %}<b{% if cell.recorded %} class="st ok"{% endif %}>{{ cell.text }}</b>{% endmacro %}
 {% set ext = extended_ass %}
 {% set pub = ext.published %}
 {% set att = ext.attempt %}
@@ -25,8 +27,8 @@
 <div class="status-group">
   <span class="status-title" id="source-status">元データ</span>
   <ul class="status-chips" role="list" aria-labelledby="source-status">
-    <li class="status-chip"><span class="status-chip-label">コメント</span> <b>{{ sub_cell(segment_comment_state, "comment_list").text }}</b> <span class="num">{{ in_file_comments|num }} 件</span></li>
-    <li class="status-chip"><span class="status-chip-label">文字起こし</span> <b>{{ seg.speech_state|sp }}</b>{% if seg.speech_cue_count is not none %} <span class="num">{{ seg.speech_cue_count|num }} cue</span>{% endif %}{% if seg.speech_state == "running" and seg.speech_updated_at %} <span class="sub">経過 <span data-elapsed-from="{{ seg.speech_updated_at }}">—</span></span>{% endif %}{% if seg.speech_state in ("running", "blocked", "failed") %} <span class="sub">{{ seg.speech_model or "—" }} / {{ seg.speech_device|show or "—" }}{% if seg.speech_language %} · {{ seg.speech_language }}{% endif %}</span>{% endif %}</li>
+    <li class="status-chip"><span class="status-chip-label">コメント</span> {{ source(comment) }} <span class="num">{{ in_file_comments|num }} 件</span></li>
+    <li class="status-chip"><span class="status-chip-label">文字起こし</span> {{ source(speech) }}{% if seg.speech_cue_count is not none %} <span class="num">{{ seg.speech_cue_count|num }} cue</span>{% endif %}{% if seg.speech_state == "running" and seg.speech_updated_at %} <span class="sub">経過 <span data-elapsed-from="{{ seg.speech_updated_at }}">—</span></span>{% endif %}{% if seg.speech_state in ("running", "blocked", "failed") %} <span class="sub">{{ seg.speech_model or "—" }} / {{ seg.speech_device|show or "—" }}{% if seg.speech_language %} · {{ seg.speech_language }}{% endif %}</span>{% endif %}</li>
   </ul>
 </div>
 <div class="status-group">

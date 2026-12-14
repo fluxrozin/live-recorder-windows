@@ -183,8 +183,8 @@ def test_offset_persists_without_export_and_detail_shows_editor(tmp_path, monkey
         assert f'href="/recordings/{session_id}/timeline?seg={first_id}"' in page.text
         assert "s001.mp4" in page.text
         assert "範囲外 1 件" in page.text
-        assert 'colspan="5">区間1</th>' in page.text
-        assert 'colspan="5">区間2</th>' in page.text
+        assert 'colspan="4">区間1</th>' in page.text
+        assert 'colspan="4">区間2</th>' in page.text
         assert ">s1<" not in page.text
         assert "書込み開始基準" not in page.text
         assert "受信時刻" not in page.text

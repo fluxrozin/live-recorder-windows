@@ -170,7 +170,7 @@ def test_0004_upgrade_preserves_duplicate_rows_and_holds_migration(tmp_path):
             db.execute("UPDATE segments SET segment_no = 1 WHERE id = 'b'")
 
 
-@pytest.mark.parametrize("revision", ["0002", "0003", "0007"])
+@pytest.mark.parametrize("revision", ["0002", "0003", "0007", "0012"])
 def test_upgrade_recreates_missing_schema_and_preserves_recording_rows(tmp_path, revision):
     from contextlib import closing
 
@@ -183,7 +183,11 @@ def test_upgrade_recreates_missing_schema_and_preserves_recording_rows(tmp_path,
         db.execute("""INSERT INTO sessions(id, broadcast_id, started_at, recording_state, comment_state)
                       VALUES ('session', 1, '2026-11-01T00:00:00+00:00', 'held', 'failed')""")
         db.execute("INSERT INTO segments(id, session_id, state, temporary_path) VALUES ('part', 'session', 'held', 'keep.part')")
-        if revision == "0007":
+        if revision == "0012":
+            db.execute("ALTER TABLE segments DROP COLUMN video_saved_at")
+            db.execute("ALTER TABLE segments DROP COLUMN srt_saved_at")
+            db.execute("ALTER TABLE segments DROP COLUMN speech_srt_saved_at")
+        elif revision == "0007":
             db.execute("ALTER TABLE segments DROP COLUMN head_lead_ms")
         else:
             db.execute("DROP TABLE collection_gaps")
@@ -198,6 +202,7 @@ def test_upgrade_recreates_missing_schema_and_preserves_recording_rows(tmp_path,
         assert db.execute("SELECT temporary_path, last_write_at, head_lead_ms FROM segments").fetchall() == [
             ("keep.part", None, None),
         ]
+        assert db.execute("SELECT video_saved_at, srt_saved_at, speech_srt_saved_at FROM segments").fetchone() == (None, None, None)
         assert db.execute("SELECT count(*) FROM collection_gaps").fetchone() == (0,)
         assert "ix_comments_session_time" in {row[1] for row in db.execute("PRAGMA index_list(comments)")}
 
@@ -809,7 +814,7 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path, browser_port):
                 assert not list(rec.glob("fixture_*.srt"))
                 source = page.get_by_role("list", name="元データ").get_by_role("listitem")
                 output = page.get_by_role("list", name="字幕ファイル").get_by_role("listitem")
-                expect(source).to_have_text(["コメント 対象なし 0 件", "文字起こし 完了 1 cue"])
+                expect(source).to_have_text(["コメント 対象なし 0 件", "文字起こし 収録済み 1 cue"])
                 expect(output).to_have_text(["コメントSRT 未出力", "音声SRT 未出力", "ASS 完了"])
                 with page.expect_response("**/api/v1/segments/*/speech-srt") as exported:
                     page.get_by_role("button", name="音声SRTを出力").click()
@@ -821,7 +826,7 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path, browser_port):
                 assert no_comments.value.json()["srt_state"] == "none"
                 assert not (rec / "fixture_comment.srt").exists()
                 expect(output.first).to_have_text("コメントSRT 対象なし")
-                expect(source).to_have_text(["コメント 対象なし 0 件", "文字起こし 完了 1 cue"])
+                expect(source).to_have_text(["コメント 対象なし 0 件", "文字起こし 収録済み 1 cue"])
                 # 補正は作業モードだけに出る
                 expect(page.locator("details[data-tool='sync']")).to_be_hidden()
                 page.get_by_role("button", name="作業する").click()

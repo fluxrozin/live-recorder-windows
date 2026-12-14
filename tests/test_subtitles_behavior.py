@@ -267,10 +267,14 @@ def test_sync_moves_a_comment_to_its_neighbor_without_exporting(world):
     assert not list(world.tmp.glob("*_comment.srt"))
 
 
-def test_speech_export_reads_the_committed_transcript(world):
+def _fail_publish(*args, **kwargs):
+    raise PermissionError("locked")
+
+
+def test_speech_export_reads_the_committed_transcript(world, monkeypatch):
     with world.engine.begin() as conn:
         conn.execute(segments.update().values(
-            speech_state="completed", transcript_generation="1-1",
+            speech_state="completed", transcript_generation="1-1", speech_last_good_at=world.base.isoformat(),
             transcript_json='[{"index":1,"start_ms":100,"end_ms":1100,"text":"発話"}]',
         ))
     target = world.video.with_name("clip_s001_speech.srt")
@@ -278,6 +282,13 @@ def test_speech_export_reads_the_committed_transcript(world):
     assert world.pipe.export_speech_srt("seg1")["export_state"] == "valid"
     assert subtitles.parse_srt(target)[0]["text"] == "発話"
     assert subtitles.speech_generation(_seg(world)) == "1-1"
+    saved = _seg(world).speech_srt_saved_at
+    assert saved and saved != world.base.isoformat()
+    assert _seg(world).speech_last_good_at == world.base.isoformat()
+
+    monkeypatch.setattr(subtitles, "_publish_or_replace", _fail_publish)
+    assert world.pipe.export_speech_srt("seg1")["export_state"] == "failed"
+    assert _seg(world).speech_srt_saved_at == saved
 
 
 def test_speech_attempt_saves_cue_details_without_changing_outputs(world, monkeypatch, caplog):
@@ -349,19 +360,26 @@ def test_0009_upgrade_preserves_legacy_srt_and_requests_retranscription(world):
         upgraded.dispose()
 
 
-def test_manual_export_replaces_owned_srt_and_preserves_it_when_comments_vanish(world):
+def test_manual_export_replaces_owned_srt_and_preserves_it_when_comments_vanish(world, monkeypatch):
     _add_comment(world, "c1", "first", 5_000)
     world.pipe.regenerate_comment_srt("seg1")
     target = world.video.with_name("clip_s001_comment.srt")
     _add_comment(world, "c2", "second", 9_000)
     world.pipe.regenerate_comment_srt("seg1")
     assert [c["text"] for c in subtitles.parse_srt(target)] == ["first (viewer)", "second (viewer)"]
+    saved = _seg(world).srt_saved_at
+    assert saved
     assert not list(world.tmp.glob(".subtitle-*")) and not list(world.tmp.glob("*.replaced"))
+    with monkeypatch.context() as mp:
+        mp.setattr(subtitles, "_publish_or_replace", _fail_publish)
+        assert world.pipe.regenerate_comment_srt("seg1")["srt_state"] == "failed"
+        assert _seg(world).srt_saved_at == saved
     with world.engine.begin() as conn:
         conn.execute(comments.delete())
     result = world.pipe.regenerate_comment_srt("seg1")
     assert result["srt_state"] == "none" and target.exists()
     seg = _seg(world)
+    assert seg.srt_saved_at == saved
     assert seg.srt_path == str(target) and seg.srt_file_id == str(file_identity(target)[1])
 
 

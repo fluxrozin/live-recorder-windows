@@ -914,8 +914,12 @@ details.fold > :not(summary) { margin: 0 18px 14px; }
 .rec-state-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .rec-state-row .spacer { flex: 1; }
 .card-title { font-size: var(--lr-fs-body); font-weight: 600; margin: 0; padding: 12px 18px 0; }
-/* 名前（2行）・状態の印・量・処理・操作ボタンの1行目を同じ基線に揃える（上揃えだと部品ごとの行箱の差で縦がずれる） */
+/* 名前（2行）・状態の印・処理・操作ボタンの1行目を同じ基線に揃える（上揃えだと部品ごとの行箱の差で縦がずれる） */
 .t.files-table { min-width: 560px; }
+.files-table th[scope="row"] { min-width: 10rem; }
+.files-table .video-info { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 10px; }
+.files-table .st.off { color: var(--lr-text-muted); }
+.file-save-details { display: flex; flex-wrap: wrap; column-gap: 12px; }
 .t.files-table td, .t.files-table tbody th[scope="row"] { vertical-align: baseline; padding-top: 10px; padding-bottom: 10px; }
 .storage-location { margin: 0; }
 .rec-table .who .cell2 { max-width: 360px; }

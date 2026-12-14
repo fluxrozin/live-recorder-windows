@@ -6,8 +6,8 @@ from alembic.config import Config
 
 from .files import checked_local_path
 
-SCHEMA_REVISION = "0012"
-KNOWN_PRIOR_REVISIONS = {"0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0010", "0011"}
+SCHEMA_REVISION = "0013"
+KNOWN_PRIOR_REVISIONS = {"0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0010", "0011", "0012"}
 
 metadata = sa.MetaData()
 
@@ -154,15 +154,18 @@ segments = sa.Table(
     sa.Column("wall_started_at", sa.String),
     sa.Column("wall_ended_at", sa.String),
     sa.Column("last_write_at", sa.String),
+    sa.Column("video_saved_at", sa.String),
     sa.Column("sync_offset_ms", sa.Integer, nullable=False, server_default="0"),
     sa.Column("timeline_shifts_json", sa.Text),
     sa.Column("timeline_shift_enabled", sa.Boolean, nullable=False, server_default=sa.true()),
     sa.Column("srt_error", sa.String),
     sa.Column("srt_updated_at", sa.String),
+    sa.Column("srt_saved_at", sa.String),
     sa.Column("speech_state", sa.String),
     sa.Column("transcript_json", sa.Text),
     sa.Column("transcript_generation", sa.String),
     sa.Column("speech_export_state", sa.String),
+    sa.Column("speech_srt_saved_at", sa.String),
     sa.Column("speech_path", sa.String, unique=True),
     sa.Column("speech_volume_id", sa.String),
     sa.Column("speech_file_id", sa.String),
