@@ -39,7 +39,7 @@ uv run --locked python scripts/generate_icons.py --check-only
 
 ## 5. 実配信・実音声・GPU・モデル取得・実サインイン試験
 
-開発時の実接続・実素材・OS 実登録試験は `docs/verification.md` の条件付き事前試験許可に従い、専用試験ルート（`scripts/prepare_dedicated.py`）で通常データ・秘密・外部予算を分離したうえで実施します。秘密（`.env`）・実 DB・実媒体・生ログ・`windows/client/build/`・`.local-checks/` は Git へ含めません。
+開発時の実接続・実素材・OS 実登録試験は `docs/verification.md` の条件付き事前試験許可に従い、専用試験ルート（`scripts/prepare_dedicated.py`）で通常データ・秘密・外部予算を分離したうえで実施します。秘密（`.env`）・実 DB・実媒体・生ログ・`windows/client/build/`・`.local-checks/`・`local-artifacts/` は Git へ含めません。音声字幕・拡張ASSの評価ツール（`scripts/speech_eval.py` など）の使い方は [開発コマンドリファレンス](dev-commands.md#speech-eval-tools) です。
 
 ## 6. 正本
 

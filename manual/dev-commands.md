@@ -168,7 +168,39 @@ uv run --locked python scripts/prepare_dedicated.py <専用ルートの絶対パ
 uv run --locked python scripts/probe_live.py --project-root <専用ルートの絶対パス> --account <account> --expires <タイムゾーン付きISO8601> --duration <秒> --api-requests <回数> --confirmed-shared-budget
 ```
 
-音声字幕の認識条件の比較（実音声・GPU 推論の許可が必要。モデルは取得済みのローカルディレクトリを指定し、取得はしません）：
+`prepare_dedicated.py` は、未作成の指定ルートへ専用の設定、データ先、状態先、録画先を作ります。`probe_live.py` は、許可済みのツイキャス 1 件を確認するスクリプトです。`--expires` にはタイムゾーンが必要です。`--confirmed-shared-budget` を付けた実行だけが、共有の外部予算を使う確認として進みます。
+
+<a id="speech-eval-tools"></a>
+
+## 音声字幕・拡張ASSの評価ツール
+
+製品経路の外で、音声SRT・標準ASS・拡張ASSの改善を同じ素材と指標で比べる開発用の道具です。製品のコードと画面は変えません。録画の音声、DB の確定発話、文字起こしの本文を扱うため、実音声・GPU 推論・モデル取得は [検証・許可](../docs/verification.md#r-17) の許可の範囲でだけ実行します。DB は読み取り専用で開き、録画横の公開物は読むだけです。モデルは取得済みのローカルディレクトリを指定し、取得はしません。
+
+出力の既定は Git 除外の `local-artifacts/speech-eval/`（認識モデルの比較は `local-artifacts/asr-bench/`）です。本文を含む中間物やページはここだけに置き、`score` などの集計結果には本文を含めません。評価の方法と結果の記録は [拡張ASS設計の抽出評価](../docs/extended-ass-design.md#speech-sample-eval) にあります。
+
+### 抽出評価（`speech_eval.py`）
+
+全文には正解を付けず、時刻で固定した評価窓だけに人手ラベルを付けて比べます。
+
+```powershell
+uv run --locked python scripts/speech_eval.py kit <短い名前> <区間ID> --quota <窓数> [--split dev|final]
+uv run --locked python scripts/speech_eval.py expand <短い名前> --quota <増やした後の窓数>
+uv run --locked python scripts/speech_eval.py refresh <短い名前>
+uv run --locked python scripts/speech_eval.py labelpage
+uv run --locked python scripts/speech_eval.py score --labels <ラベルJSON> --b <方式Bの出力フォルダ> [--split dev|final|all] [--gate]
+```
+
+| サブコマンド | 用途 |
+| --- | --- |
+| `kit` | 録画1本から約10分の切り出し音声と評価窓（Silero VAD の無音で区切り、層別に抽出）を作り、時刻を固定する。FFmpeg と CPU だけを使う。`final` の窓は閾値の調整に使わない |
+| `expand` | 固定済みの窓とラベルを残して、評価窓を増やす |
+| `refresh` | 作り直した字幕を比較の基準（`baseline/`）へ控え直す。窓と重みは変えない |
+| `labelpage` | 試聴とラベル入力を行う単一のローカル HTML（既定 `<kit>/labelpage.html`）を作る |
+| `score` | 方式 A（既定 `<kit>/baseline`）と B を同じ評価窓で採点し、重み付き推定と95%区間、ラベル不要の自動指標を出す。`--gate` は主要指標の悪化で終了コード 1 |
+| `run` | 16kHz モノラル WAV を製品と同じ推論子で認識し、音声SRTと処理内訳（起動・モデル読込・推論の時間）を書く。既存ファイルは上書きしない |
+| `compare` | 正解SRTと候補SRTを比べ、窓CER・cue数・開始／終了の誤差（中央値・95パーセンタイル）・正解に無い発話を出す。読むだけ |
+
+`run` と `compare` で認識条件を比べる例です（実音声・GPU 推論の許可が必要）。
 
 ```powershell
 uv run --locked python scripts/speech_eval.py run <16kHzモノラルWAV> <モデルディレクトリ> <出力先> --label t0 --temperature 0.0
@@ -176,6 +208,33 @@ uv run --locked python scripts/speech_eval.py run <16kHzモノラルWAV> <モデ
 uv run --locked python scripts/speech_eval.py compare <正解SRT> <出力先>\t0_speech.srt <出力先>\tlist_speech.srt
 ```
 
-`run` は製品と同じ推論子で認識し、音声SRTと処理内訳（起動・モデル読込・推論の時間）を書きます。既存のファイルは上書きしません。`compare` は読むだけで、窓CER・cue数・開始／終了の誤差（中央値・95パーセンタイル）・正解に無い発話を出します。運用中の処理内訳は、ログの「音声認識 内訳」でも確かめられます。
+運用中の処理内訳は、ログの「音声認識 内訳」でも確かめられます。
 
-`prepare_dedicated.py` は、未作成の指定ルートへ専用の設定、データ先、状態先、録画先を作ります。`probe_live.py` は、許可済みのツイキャス 1 件を確認するスクリプトです。`--expires` にはタイムゾーンが必要です。`--confirmed-shared-budget` を付けた実行だけが、共有の外部予算を使う確認として進みます。
+### 拡張ASSの検査と話者帰属（`extended_ass_eval.py`・`speech_eval_speakers.py`）
+
+```powershell
+uv run --locked python scripts/extended_ass_eval.py check <拡張ASS> --segment <区間ID>
+uv run --locked python scripts/extended_ass_eval.py stats <拡張ASS>
+uv run --locked python scripts/extended_ass_eval.py score --windows local-artifacts/speech-eval --labels <ラベルJSON> [--b <方式Bのフォルダ>]
+uv run --locked python scripts/speech_eval_speakers.py prepare --kit <評価キット>
+uv run --locked python scripts/speech_eval_speakers.py compare --kit <評価キット> [--variants <案> ...]
+```
+
+`extended_ass_eval.py` はファイル・DB・録画を変えず、推論も外部通信もしません。`check` は標準の音声cueとコメントが消えていないこと、二重に数えていないこと、入力と文字起こしの世代を確かめます。`stats` は話者帰属・不確実性の印・重複発話の件数と時間を集計します。`template` は人手の正解付け用 CSV、`score` は誤帰属率・回収率・誤追加率、`compact` は LLM 比較用の簡潔な形式を出します。
+
+`speech_eval_speakers.py` は再認識をせず CPU だけで、拡張ASSの話者帰属を比べます。`prepare` は録画（読み取りだけ）から 16kHz WAV、発話確率、埋め込みをキャッシュします。`sources` は誤帰属と本人を `UNK` にした時間の出所を分類し、`sweep` は対象話者のしきい値とマージンを掃引し、`compare` は基準と案を同じ作り方で出力して評価窓で採点します。帰属は製品の処理をそのまま呼びます。新しい録画では `--kit` に別のフォルダを指定します。
+
+### 個別の試作・調査
+
+過去の判断に使った試作です。結果は [拡張ASS設計](../docs/extended-ass-design.md) に記録しています。製品の `.venv` で動かないものは、各ファイル冒頭の説明にある別の仮想環境を使います。
+
+| スクリプト | 用途 |
+| --- | --- |
+| `asr_bench.py`・`asr_bench_pipeline.py`・`asr_bench_listen.py`・`asr_bench_ensemble.py` | 認識モデル単体の比較、録画の流れ全体での比較、方式名を伏せた聞き比べページ、組み合わせの試算 |
+| `speech_eval_align.py` | 本文固定の語時刻合わせ（強制整列）の区切りと語を書き出す（`speech_eval.py run --align fixed-text` から使う） |
+| `speech_eval_aligners.py`・`speech_eval_realign.py`・`speech_eval_onnx_align.py` | 時刻合わせ（E1）の整列方式の比較、Cohere での時刻の付け直し、ONNX 化の試作 |
+| `speech_eval_causes.py`・`speech_eval_offline.py`・`speech_eval_mbr.py` | 抜けと切り替えの原因のタグ付けページ、保存済み出力での原因の試算、正解を見ずに選ぶ方式の試算 |
+| `speech_eval_split.py` | 話者の切り替わりで cue を分ける案の比較 |
+| `speech_eval_profile.py` | 配信者プロファイルの録画をまたぐ本人／別人の分離の測定 |
+
+`speech_eval_kit.py`・`speech_eval_score.py`・`speech_eval_labelpage.html` は `speech_eval.py` の `kit`・`score`・`labelpage` の実体で、直接は実行しません。
