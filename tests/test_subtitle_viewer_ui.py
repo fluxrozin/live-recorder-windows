@@ -134,6 +134,42 @@ def _publish_extended(engine, recording, body: bytes, **extra):
     return path
 
 
+def test_srt_delete_requires_csrf_and_current_generation_for_the_selected_kind(tmp_path):
+    service, engine, recording = _make_service(tmp_path, 18265)
+    try:
+        _seed_segment(engine, recording, srt_text=SAMPLE_SRT, srt_state="unexported",
+                      extra_seg={"speech_export_state": "failed"})
+        seg = "b" * 32
+        path = recording / f"{seg}_speech.srt"
+        url = f"/api/v1/segments/{seg}/speech-srt"
+        origin = "http://127.0.0.1:18265"
+        client = TestClient(service.app, base_url=origin)
+        headers = {"X-CSRF-Token": service.csrf, "Origin": origin}
+
+        def generation():
+            html = client.get(f"{TLP}/status?seg={seg}").text
+            assert 'data-delete-srt="comment"' not in html
+            return re.search(r'data-delete-srt="speech"[^>]*data-generation="([0-9a-f]{64})"', html)[1]
+
+        body = {"generation": generation()}
+        assert client.request("DELETE", url, json=body, headers={"Origin": origin}).status_code == 403
+        for bad in ({}, {"generation": 1}, {**body, "path": "other.srt"}):
+            assert client.request("DELETE", url, json=bad, headers=headers).status_code == 422
+        assert client.request("DELETE", url.replace("speech", "comment"), json=body, headers=headers).status_code == 409
+        assert path.exists()
+        assert client.post(url, json={}, headers=headers).json()["export_state"] == "valid"
+        assert client.request("DELETE", url, json=body, headers=headers).status_code == 409
+        assert path.exists()
+        fresh = {"generation": generation()}
+        result = client.request("DELETE", url, json=fresh, headers=headers)
+        assert result.json() == {"segment_id": seg, "export_state": "unexported", "removed": True}
+        assert not path.exists()
+        assert client.request("DELETE", url, json=fresh, headers=headers).status_code == 409
+    finally:
+        service.voices.stop()
+        engine.dispose()
+
+
 def test_extended_view_shows_the_generation_result_and_work_panel_keeps_only_operations(tmp_path):
     service, engine, recording = _make_service(tmp_path, 18269)
     try:

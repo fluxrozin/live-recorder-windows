@@ -30,7 +30,7 @@ Video and comments are separate jobs. When one side hits a problem, the other co
 
 **The words are tied to the recording.** After a capture settles, speech transcription and standard ASS generation run automatically. Export comment or speech SRT from the timeline when you need a separate file. Speech is recognized with faster-whisper on each voiced span, so a cue stays inside that span and does not run on through the silence. The transcript is filed under the streamer’s name. It does not decide which person said each line. An NVIDIA GPU is used when one is available. You can choose the CPU instead. Prepare models and the optional alignment runtime from Home or Settings. Once you consent, the app can prepare missing components in the selected packs according to your settings.
 
-**The timeline is for checking, not just for storage.** Open a recording and read comments and speech on the recording clock. In work mode, preview and save comment timing corrections. After the first export, saving a timing correction updates the affected comment SRT files. Successful retranscription updates the speech SRT. If there are no cues, LiveRecorder keeps the previous file and marks it as such. Play a spoken line. Search the same words across every recording you have kept.
+**The timeline is for checking, not just for storage.** Open a recording and read comments and speech on the recording clock. In work mode, preview and save comment timing corrections. After the first export, saving a timing correction updates the affected comment SRT files. Successful retranscription updates the speech SRT. If there are no cues, LiveRecorder keeps the previous file and marks it as such. You can delete either SRT from the timeline. Your comments and transcript stay available, and updates for that file resume when you export it again. Play a spoken line. Search the same words across every recording you have kept.
 
 **A streamer’s voice carries over.** Link an account to a streamer, then register lines where only that person speaks. The app keeps voice features, never the audio, and later ranks lines in a new recording by how close they sound. You still listen and choose the samples yourself.
 
@@ -209,7 +209,7 @@ TikTok LIVE とツイキャスは、サービスごとに決めた間隔と共�
 
 ### タイムライン
 
-コメントと発話を、録画の時刻に沿って表示します。上部の帯で、区間のどのあたりに発話やコメントがあるかがひと目で分かります。コメント SRT と音声 SRT はここから書き出します。拡張 ASS を作った後は「拡張タイムライン」に切り替えられます。「作業する」からは、コメントの時刻の補正、拡張 ASS 用の声のサンプル選び、配信者のプロファイルへの声の登録ができます。
+コメントと発話を、録画の時刻に沿って表示します。上部の帯で、区間のどのあたりに発話やコメントがあるかがひと目で分かります。コメント SRT と音声 SRT はここから個別に書き出したり、削除したりできます。削除しても動画、コメント、文字起こし、他の字幕は残ります。削除した SRT は次に手動で書き出すまで作成されません。拡張 ASS を作った後は「拡張タイムライン」に切り替えられます。「作業する」からは、コメントの時刻の補正、拡張 ASS 用の声のサンプル選び、配信者のプロファイルへの声の登録ができます。
 
 ![タイムライン画面。字幕の状態、SRT の書き出しボタン、区間全体の帯、時刻・種別・本文が並ぶコメント。](docs/images/timeline.png)
 

@@ -40,6 +40,7 @@ from .folder_dialog import FolderDialogBusy, pick_folder
 from .host_resources import sample_resources
 from .logs import LEVELS as LOG_LEVELS
 from .logs import LOG_ORIGINS, read_logs
+from .media_ops import srt_generation
 from .monitor import max_patrol_interval_seconds
 from .reasons import LOG_HINT, stored_reason_label
 from .recorder import METRICS_INTERVAL_MS, MODE_LABEL, REQUEST_ID, SERVICE_LABEL, Rejected
@@ -553,6 +554,7 @@ class Web:
         self.env.globals["sub_cell"] = subtitle_kind_cell
         self.env.globals["srt_sources"] = srt_sources
         self.env.globals["srt_output_cell"] = srt_output_cell
+        self.env.globals["srt_generation"] = srt_generation
         self.env.globals["health_services"] = health_services
         self.env.filters["dt_recent"] = self.dt_recent
         app = service.app
@@ -627,6 +629,8 @@ class Web:
         app.add_api_route("/api/v1/segments/{segment_id}/comment-srt", self.api_regen_comment_srt, methods=["POST"])
         app.add_api_route("/api/v1/segments/{segment_id}/comment-sync", self.api_save_comment_sync, methods=["POST"])
         app.add_api_route("/api/v1/segments/{segment_id}/speech-srt", self.api_export_speech_srt, methods=["POST"])
+        app.add_api_route("/api/v1/segments/{segment_id}/comment-srt", self.api_delete_srt, methods=["DELETE"])
+        app.add_api_route("/api/v1/segments/{segment_id}/speech-srt", self.api_delete_srt, methods=["DELETE"])
         app.add_api_route("/api/v1/segments/{segment_id}/speech", self.api_regen_speech, methods=["POST"], status_code=202)
         app.add_api_route("/api/v1/segments/{segment_id}/ass", self.api_ass, methods=["POST"], status_code=202)
         app.add_api_route("/api/v1/segments/{segment_id}/ass", self.api_delete_ass, methods=["DELETE"])
@@ -2880,6 +2884,23 @@ class Web:
             raise Rejected(404, _user_message(exc)) from None
         except ValueError as exc:
             raise Rejected(422, _user_message(exc)) from None
+        except RuntimeError as exc:
+            raise Rejected(409, _user_message(exc)) from None
+
+    async def api_delete_srt(self, segment_id: str, request: Request):
+        if not SEGMENT_ID.fullmatch(segment_id):
+            raise Rejected(404, "対象の録画区間が見つかりません")
+        body = await self.read_json(request)
+        generation = body.get("generation")
+        if set(body) != {"generation"} or not isinstance(generation, str) or not re.fullmatch("[0-9a-f]{64}", generation):
+            raise Rejected(422, "削除対象のSRTの世代を指定してください")
+        if self.service.target.has_pending_restore():
+            raise Rejected(409, "復元処理中は削除できません")
+        kind = "speech" if request.url.path.endswith("/speech-srt") else "srt"
+        try:
+            return await asyncio.to_thread(self.service.subtitles.delete_srt, segment_id, kind, generation)
+        except LookupError as exc:
+            raise Rejected(404, _user_message(exc)) from None
         except RuntimeError as exc:
             raise Rejected(409, _user_message(exc)) from None
 

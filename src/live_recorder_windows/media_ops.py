@@ -1,5 +1,6 @@
 """Durable subtitle replacement records in the existing SQLite operation state."""
 
+import hashlib
 import json
 import logging
 import os
@@ -87,6 +88,71 @@ def _identity_or_absent(path):
         return None
 
 
+def srt_generation(segment, kind: str) -> str | None:
+    """確認した区間・種別・保存先・ファイル世代を照合する。パスは画面に渡さない。"""
+    if kind not in ("srt", "speech"):
+        raise ValueError("SRTの種別が不正です")
+    row = getattr(segment, "_mapping", segment)
+    identity = [row[kind + suffix] for suffix in ("_path", "_volume_id", "_file_id")]
+    if not all(identity):
+        return None
+    saved = row["srt_saved_at" if kind == "srt" else "speech_srt_saved_at"]
+    return hashlib.sha256(json.dumps([row["id"], kind, *identity, saved]).encode()).hexdigest()
+
+
+def _finish_srt_delete(engine, seg, kind, generation):
+    """中断後は削除を再実行せず、同じ世代の不在が確定したときだけ出力情報を消す。"""
+    if not generation or generation != srt_generation(seg, kind):
+        raise ValueError("削除対象の字幕が変更されました")
+    path = checked_local_path(Path(getattr(seg, kind + "_path")))
+    if not volume_mounted(path) or file_identity(Path(seg.path)) != (int(seg.volume_id), int(seg.file_id)):
+        raise ValueError("元の動画と保存先を確認できません")
+    absent = _identity_or_absent(path) is None
+    with engine.begin() as conn:
+        if absent:
+            if kind == "srt":
+                values = dict(srt_path=None, srt_volume_id=None, srt_file_id=None, srt_saved_at=None,
+                              srt_state="unexported", srt_updated_at=None, srt_error=None)
+            else:
+                values = dict(speech_path=None, speech_volume_id=None, speech_file_id=None, speech_srt_saved_at=None,
+                              speech_export_state="unexported", speech_last_good_path=None)
+            conn.execute(segments.update().where(segments.c.id == seg.id).values(**values))
+        conn.execute(app_state.delete().where(app_state.c.key == f"{PREFIX}{seg.id}:{kind}"))
+    return absent
+
+
+def delete_owned_srt(engine, seg, kind: str, generation: str, root: Path) -> bool:
+    """セッション排他内で呼ぶ。戻り値はファイルを今回削除したかどうか。"""
+    if not generation or generation != srt_generation(seg, kind):
+        raise ValueError("SRTの出力状態が変わりました。最新の表示で確認してください")
+    video = checked_local_path(Path(seg.path))
+    target = checked_local_path(Path(getattr(seg, kind + "_path")))
+    if not video.is_relative_to(checked_local_path(root)) or target != video.with_name(video.stem + SUFFIXES[kind][0]):
+        raise ValueError("録画に対応するSRTの保存先を確認できません")
+    if not volume_mounted(video) or file_identity(video) != (int(seg.volume_id), int(seg.file_id)):
+        raise ValueError("元の動画と保存先を確認できません")
+    expected = (int(getattr(seg, kind + "_volume_id")), int(getattr(seg, kind + "_file_id")))
+    current = _identity_or_absent(target)
+    if current is not None and current != expected:
+        raise ValueError("別のファイルに差し替わっているため削除できません")
+    with engine.begin() as conn:
+        conn.execute(app_state.insert().values(
+            key=f"{PREFIX}{seg.id}:{kind}",
+            value=json.dumps({"delete": generation, "target": str(target)}),
+        ))
+    if current is not None:
+        try:
+            remove_owned(target, expected)
+        except (OSError, ValueError):
+            # 使用中などの通常の失敗では、残存を確認して操作記録だけ解除する。
+            if not _finish_srt_delete(engine, seg, kind, generation):
+                raise
+            return False
+    if not _finish_srt_delete(engine, seg, kind, generation):
+        raise ValueError("SRTの削除を確認できません。最新の表示で確認してください")
+    return current is not None
+
+
 def reconcile_subtitle_replacements(engine, session_id=None) -> bool:
     """Keep the DB-committed generation, or restore the old one without replacing an unknown file."""
     query = sa.select(app_state, segments).join(
@@ -111,6 +177,9 @@ def reconcile_subtitle_replacements(engine, session_id=None) -> bool:
                     continue
                 kind = row.key.rsplit(":", 1)[-1]
                 op = json.loads(raw)
+                if "delete" in op:
+                    _finish_srt_delete(engine, seg, kind, op["delete"])
+                    continue
                 target, temporary, parked = (checked_local_path(Path(op[key])) for key in ("target", "temporary", "parked"))
                 video = checked_local_path(Path(seg.path))
                 expected_names = {video.stem + suffix for suffix in SUFFIXES[kind]}

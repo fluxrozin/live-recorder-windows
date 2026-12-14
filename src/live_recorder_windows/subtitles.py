@@ -47,6 +47,7 @@ from .comment_srt import (
     segment_clock_from_row,
     segment_comment_state,
 )
+from .configuration import configured_path
 from .database import broadcasts, collection_gaps, comments, segments, sessions, streamers
 from .extended_ass_render import (
     EXTENDED_ASS_FORMAT_VERSION,
@@ -83,6 +84,7 @@ from .media import Job, MediaInterrupted, MediaTools, child_environment, format_
 from .media_ops import (
     LEGACY_HOLD_NOTE,
     ass_target,
+    delete_owned_srt,
     publish_initial_subtitle,
     reconcile_subtitle_replacements,
     reserve_subtitle_replacement,
@@ -1530,6 +1532,10 @@ class SubtitlePipeline:
         with self._session_lock(session_id):
             if self._archive_deletion_recorded(session_id):
                 raise RuntimeError("アーカイブの削除処理が開始されているため字幕を更新できません")
+            if not reconcile_subtitle_replacements(self.engine, session_id):
+                raise RuntimeError(subtitle_hold_message(
+                    self.engine, session_id, "字幕の置換状態を照合できません。使用中のファイルを閉じて再試行してください",
+                ))
             with self.engine.connect() as connection:
                 seg = connection.execute(sa.select(segments).where(segments.c.id == seg_id)).first()
                 sess = connection.execute(sa.select(sessions).where(sessions.c.id == session_id)).first()
@@ -1552,10 +1558,6 @@ class SubtitlePipeline:
                 raise RuntimeError("別の操作で同期補正が変更されました。現在値を確認してください")
             if expected_use_timeline_shifts is not None and expected_use_timeline_shifts != saved_use_shifts:
                 raise RuntimeError("別の操作で同期補正が変更されました。現在値を確認してください")
-            if not reconcile_subtitle_replacements(self.engine, session_id):
-                raise RuntimeError(subtitle_hold_message(
-                    self.engine, session_id, "字幕の置換状態を照合できません。使用中のファイルを閉じて再試行してください",
-                ))
             now_iso = datetime.now(UTC).isoformat()
             if segment_clock_from_row(seg) is None or not seg.path:
                 if not export:
@@ -1682,6 +1684,37 @@ class SubtitlePipeline:
             values.update(srt_error=error, srt_updated_at=now)
         return values, error
 
+    def delete_srt(self, seg_id: str, kind: str, generation: str) -> dict:
+        """指定区間の出力だけを解除する。コメント・確定発話・ASSには触れない。"""
+        with self.engine.connect() as connection:
+            session_id = connection.scalar(sa.select(segments.c.session_id).where(segments.c.id == seg_id))
+        if not session_id:
+            raise LookupError("対象の録画区間が見つかりません")
+        with self._session_lock(session_id):
+            if self._archive_deletion_recorded(session_id):
+                raise RuntimeError("アーカイブの削除処理が開始されています")
+            if self.migration_running and self.migration_running():
+                raise RuntimeError("保存先の移行中は削除できません")
+            if not reconcile_subtitle_replacements(self.engine, session_id):
+                raise RuntimeError(subtitle_hold_message(self.engine, session_id, "字幕の状態を照合できません"))
+            with self.engine.connect() as connection:
+                seg = connection.execute(sa.select(segments).where(
+                    segments.c.id == seg_id, segments.c.session_id == session_id,
+                )).first()
+                ended = connection.scalar(sa.select(sessions.c.ended_at).where(sessions.c.id == session_id))
+            if seg is None or seg.state != "valid" or not seg.path or not ended:
+                raise RuntimeError("確定済みの録画を確認できません")
+            if not seg.volume_id or not seg.file_id:
+                raise RuntimeError("元の動画の所有を確認できません")
+            try:
+                root = configured_path(self.settings["paths"]["recording_root"])
+                removed = delete_owned_srt(self.engine, seg, kind, generation, root)
+            except (OSError, ValueError) as exc:
+                logger.warning("SRTの削除に失敗 segment=%s kind=%s", seg_id, kind, exc_info=True)
+                raise RuntimeError(file_failure_reason(exc, action="削除でき", video=Path(seg.path))) from None
+        self.events.notify("speech", "history", "dashboard", "system")
+        return {"segment_id": seg_id, "export_state": "unexported", "removed": removed}
+
     def export_speech_srt(self, seg_id: str) -> dict:
         with self.engine.connect() as connection:
             seg = connection.execute(sa.select(segments).where(segments.c.id == seg_id)).first()
@@ -1690,6 +1723,10 @@ class SubtitlePipeline:
         with self._session_lock(seg.session_id):
             if self._archive_deletion_recorded(seg.session_id):
                 raise RuntimeError("アーカイブの削除処理が開始されているため字幕を出力できません")
+            if not reconcile_subtitle_replacements(self.engine, seg.session_id):
+                raise RuntimeError(subtitle_hold_message(
+                    self.engine, seg.session_id, "字幕の置換状態を照合できません",
+                ))
             with self.engine.connect() as connection:
                 seg = connection.execute(sa.select(segments).where(segments.c.id == seg_id)).first()
                 ended_at = connection.scalar(sa.select(sessions.c.ended_at).where(sessions.c.id == seg.session_id)) if seg else None
@@ -1698,10 +1735,6 @@ class SubtitlePipeline:
             transcript = read_transcript(seg)
             if transcript is None:
                 raise RuntimeError("音声SRTを出力するには文字起こしが必要です")
-            if not reconcile_subtitle_replacements(self.engine, seg.session_id):
-                raise RuntimeError(subtitle_hold_message(
-                    self.engine, seg.session_id, "字幕の置換状態を照合できません",
-                ))
             try:
                 values, error = self._stage_srt(
                     seg, "speech", render_speech_srt(transcript, seg.duration_ms or 0), replace_only=False,
@@ -1971,6 +2004,12 @@ class SubtitlePipeline:
         self, seg, cues, elapsed_ms: int, now_iso: str, reason: str | None = None, *,
         model_name: str | None = None, language: str | None = None, device: str | None = None,
     ) -> dict:
+        # 削除の中断回収で未出力に戻った場合は、以前の出力先を更新対象に含めない。
+        ready = True
+        if seg.speech_path:
+            ready = reconcile_subtitle_replacements(self.engine, seg.session_id)
+            with self.engine.connect() as connection:
+                seg = connection.execute(sa.select(segments).where(segments.c.id == seg.id)).one()
         state = "completed" if cues else "empty"
         has_extended = bool(seg.ass_path and seg.ass_kind == "extended")
         values: dict[str, object] = {
@@ -1991,7 +2030,7 @@ class SubtitlePipeline:
         result = {"segment_id": seg.id, "speech_state": state, "cues": len(cues)}
         try:
             if seg.speech_path:
-                if reconcile_subtitle_replacements(self.engine, seg.session_id):
+                if ready:
                     output, _ = self._stage_srt(
                         seg, "speech", render_speech_srt(cues, seg.duration_ms or 0), replace_only=True,
                     )

@@ -706,7 +706,7 @@ def _storage_snapshot(engine):
         entry = json.loads(op.value)
         key = seg_id, {"srt": "comment_srt", "speech": "speech_srt", "ass": "ass"}[kind]
         changing.add(key)
-        reserved.update(Path(entry[name]) for name in ("temporary", "parked", "target"))
+        reserved.update(Path(entry[name]) for name in ("temporary", "parked", "target") if name in entry)
         items.setdefault(key, _StorageFile(owners[seg_id], Path(entry["target"]), None, None))
     busy = busy_media_sessions()
     changing.update(key for key, item in items.items() if item.session_id in busy)

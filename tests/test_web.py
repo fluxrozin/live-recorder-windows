@@ -865,9 +865,35 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path, browser_port):
                 assert saved.value.json()["saved"] and not comment_file.exists()
                 expect(page.locator("#toasts")).to_contain_text("コメントSRTの再出力が必要です")
                 expect(output.first).to_contain_text("再出力が必要")
-                page.get_by_role("button", name="コメントSRTを出力").click()
+                page.get_by_role("button", name="コメントSRTを再出力").click()
                 expect(output.first).to_have_text("コメントSRT 完了")
                 assert b"00:00:00,250" in comment_file.read_bytes()
+
+                # 削除の既定はキャンセル。元データを残して種別ごとに未出力へ戻す。
+                dialog = page.get_by_role("dialog")
+                original_size = page.viewport_size
+                page.set_viewport_size({"width": 390, "height": 844})
+                for button in page.locator("[data-srt-actions] button").all():
+                    box = button.bounding_box()
+                    assert box and box["x"] >= 0 and box["x"] + box["width"] <= 390
+                for index, label, file in [(0, "コメントSRT", comment_file), (1, "音声SRT", rec / "fixture_speech.srt")]:
+                    delete = page.get_by_role("button", name=f"{label}を削除")
+                    delete.click()
+                    expect(dialog).to_contain_text(file.name)
+                    expect(dialog.get_by_role("button", name="キャンセル")).to_be_focused()
+                    page.keyboard.press("Escape")
+                    expect(dialog).to_be_hidden()
+                    assert file.exists()
+                    delete.click()
+                    with page.expect_response("**/api/v1/segments/*/*-srt") as deleted:
+                        dialog.get_by_role("button", name="削除する").click()
+                    assert deleted.value.status == 200 and deleted.value.json()["removed"]
+                    expect(output.nth(index)).to_have_text(f"{label} 未出力")
+                    expect(delete).to_have_count(0)
+                    expect(page.get_by_role("button", name=f"{label}を出力")).to_be_enabled()
+                    assert not file.exists()
+                expect(source.nth(1)).to_contain_text("収録済み")
+                page.set_viewport_size(original_size)
 
                 with page.expect_response("**/api/v1/settings"):
                     page.goto(f"{base}/settings")

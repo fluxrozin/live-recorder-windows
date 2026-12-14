@@ -43,6 +43,120 @@ def _both(env):
     env.pipe.export_speech_srt("seg1")
 
 
+@pytest.mark.parametrize("kind", ["srt", "speech"])
+def test_delete_one_srt_keeps_sources_and_stops_refresh_until_export(world, scan, kind):  # noqa: F811
+    world.pipe.settings["paths"]["recording_root"] = str(world.tmp)
+    _both(world)
+    ass = world.video.with_suffix(".ass")
+    ass.write_bytes(b"keep")
+    vol, fid = file_identity(ass)
+    with world.engine.begin() as conn:
+        conn.execute(segments.update().values(
+            ass_kind="extended", ass_path=str(ass), ass_volume_id=str(vol), ass_file_id=str(fid),
+        ))
+    seg = _seg(world)
+    target = Path(getattr(seg, kind + "_path"))
+    other = Path(seg.speech_path if kind == "srt" else seg.srt_path)
+    other_bytes = other.read_bytes()
+    generation = media_ops.srt_generation(seg, kind)
+    assert world.pipe.delete_srt(seg.id, kind, generation)["removed"]
+    after = _seg(world)
+    assert not target.exists() and other.read_bytes() == other_bytes
+    assert ass.read_bytes() == b"keep" and after.ass_path == seg.ass_path and world.video.exists()
+    assert (after.transcript_generation, after.transcript_json) == (seg.transcript_generation, seg.transcript_json)
+    assert after.speech_last_good_at == seg.speech_last_good_at
+    for suffix in ("_path", "_volume_id", "_file_id"):
+        assert getattr(after, kind + suffix) is None
+    if kind == "srt":
+        assert after.srt_state == "unexported" and not after.srt_saved_at
+    else:
+        assert after.speech_export_state == "unexported" and not after.speech_srt_saved_at and not after.speech_last_good_path
+    assert scan()["ok"] == 3
+    world.pipe.save_comment_sync(seg.id, sync_offset_ms=200)
+    _speech(world, "新")
+    assert not target.exists()
+    if kind == "srt":
+        world.pipe.regenerate_comment_srt(seg.id)
+        assert "00:00:01,200" in target.read_text(encoding="utf-8")
+    else:
+        world.pipe.export_speech_srt(seg.id)
+        assert "新" in target.read_text(encoding="utf-8")
+    with pytest.raises(RuntimeError, match="変わりました"):
+        world.pipe.delete_srt(seg.id, kind, generation)
+    assert scan()["ok"] == 4
+
+
+def test_delete_srt_refuses_foreign_offline_locked_or_migrating_and_can_clear_absent(world, scan, monkeypatch):  # noqa: F811
+    world.pipe.settings["paths"]["recording_root"] = str(world.tmp)
+    _both(world)
+    seg = _seg(world)
+    path = Path(seg.speech_path)
+    generation = media_ops.srt_generation(seg, "speech")
+
+    def delete():
+        return world.pipe.delete_srt(seg.id, "speech", generation)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(world.pipe, "migration_running", lambda: True)
+        with pytest.raises(RuntimeError, match="移行"):
+            delete()
+    with monkeypatch.context() as mp:
+        mp.setattr(world.pipe, "_archive_deletion_recorded", lambda _: True)
+        with pytest.raises(RuntimeError, match="アーカイブ"):
+            delete()
+    with path.open("rb"), pytest.raises(RuntimeError):
+        delete()
+    assert path.exists() and _seg(world).speech_path == str(path)
+    assert scan()["ok"] == 3
+    with monkeypatch.context() as mp:
+        mp.setitem(world.pipe.settings["paths"], "recording_root", str(world.tmp / "elsewhere"))
+        with pytest.raises(RuntimeError):
+            delete()
+    assert path.exists()
+    path.rename(path.with_suffix(".old"))
+    path.write_bytes(b"foreign")
+    with pytest.raises(RuntimeError, match="差し替わ"):
+        delete()
+    assert path.read_bytes() == b"foreign"
+    path.unlink()
+    with monkeypatch.context() as mp:
+        mp.setattr(media_ops, "volume_mounted", lambda _: False)
+        with pytest.raises(RuntimeError):
+            delete()
+    assert _seg(world).speech_path == str(path)
+    assert delete()["removed"] is False and _seg(world).speech_path is None
+
+
+@pytest.mark.parametrize("kind", ["srt", "speech"])
+@pytest.mark.parametrize("removed", [False, True])
+def test_interrupted_srt_delete_only_clears_confirmed_absent_file(world, scan, monkeypatch, removed, kind):  # noqa: F811
+    world.pipe.settings["paths"]["recording_root"] = str(world.tmp)
+    _both(world)
+    seg = _seg(world)
+    target = Path(getattr(seg, kind + "_path"))
+
+    def interrupted(*args):
+        if removed:
+            files.remove_owned(*args)
+        raise SystemExit("中断")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(media_ops, "remove_owned", interrupted)
+        with pytest.raises(SystemExit):
+            world.pipe.delete_srt(seg.id, kind, media_ops.srt_generation(seg, kind))
+    assert scan()["unconfirmed_counts"] == {"changed": 1}
+    if kind == "srt":
+        world.pipe.save_comment_sync(seg.id, sync_offset_ms=200)
+        state = _seg(world).srt_state
+    else:
+        _speech(world, "新")
+        state = _seg(world).speech_export_state
+    assert state == ("unexported" if removed else "valid")
+    assert target.exists() is not removed
+    assert getattr(_seg(world), kind + "_path") == (None if removed else str(target))
+    assert scan()["ok"] == (2 if removed else 3)
+
+
 def test_exports_and_refreshes_match_but_in_place_edits_are_detected(world, scan):  # noqa: F811
     _both(world)
     assert scan()["ok"] == 3

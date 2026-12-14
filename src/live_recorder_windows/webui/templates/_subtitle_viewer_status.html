@@ -41,10 +41,18 @@
     <li class="status-chip"><span class="status-chip-label">ASS</span> <b>{% if pub.exists %}拡張（{% if pub.needs_regen %}旧版・再生成必要{% elif pub.kind == "partial" %}最新部分版{% else %}最新完全版{% endif %}）{% elif seg.ass_path and seg.ass_kind == "standard" %}標準（{{ seg.ass_state|ass }}）{% else %}{{ seg.ass_state|ass }}{% endif %}</b>{% if pub.exists %} <span class="num">{{ pub.published_at|dt }}</span>{% elif seg.ass_kind != "extended" and seg.ass_omitted_comments %} <span class="num">省略 {{ seg.ass_omitted_comments|num }} 件</span>{% endif %}{% if att.state in ("pending", "running", "failed", "blocked") or (att.state == "partial" and ext.protected_existing_complete) %} <span class="sub">試行 {{ att.state|ext_ass }}</span>{% endif %}{% if att.state == "running" and att.updated_at %} <span class="sub">経過 <span data-elapsed-from="{{ att.updated_at }}">—</span></span>{% endif %}</li>
   </ul>
   {% if segment.session_ended_at %}
-  <div class="actions">
-    <button type="button" class="btn btn-sm" data-export-srt="comment" data-segment-id="{{ segment_id }}">コメントSRTを出力</button>
-    <button type="button" class="btn btn-sm" data-export-srt="speech" data-segment-id="{{ segment_id }}"{{ ' disabled' if not segment.transcript_generation }}>音声SRTを出力</button>
+  {% for kind, name, label in [("srt", "comment", "コメントSRT"), ("speech", "speech", "音声SRT")] %}
+  {% set path = seg[kind ~ "_path"] %}
+  <div class="actions" data-srt-actions>
+    <button type="button" class="btn btn-sm" data-export-srt="{{ name }}" data-segment-id="{{ segment_id }}"{{ ' disabled' if kind == 'speech' and not segment.transcript_generation }}>{{ label }}を{{ "再出力" if path else "出力" }}</button>
+    {% if path %}
+    {% set generation = srt_generation(seg, kind) %}
+    <button type="button" class="btn btn-sm btn-danger" data-delete-srt="{{ name }}" data-segment-id="{{ segment_id }}"
+            data-generation="{{ generation or '' }}" data-file="{{ path|fname }}" data-segment-no="{{ seg.segment_no }}"
+            {% if not generation %}disabled title="ファイルの所有情報を確認できません"{% endif %}>{{ label }}を削除</button>
+    {% endif %}
   </div>
+  {% endfor %}
   {% endif %}
 </div>
 

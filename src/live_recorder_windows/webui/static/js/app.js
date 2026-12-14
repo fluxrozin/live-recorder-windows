@@ -198,7 +198,7 @@
   // 停止ボタンやリンク、表のスクロール枠にフォーカスが残っていても表示は追従する。
   const FOCUS_ATTRS = [
     "data-stop", "data-edit-streamer", "data-del-streamer", "data-check-streamer", "data-handle",
-    "data-regen-comment", "data-export-srt", "data-regen-speech", "data-regen-ass", "data-cancel-speech", "data-cancel-extended-ass", "data-open", "data-order-mode",
+    "data-regen-comment", "data-export-srt", "data-delete-srt", "data-regen-speech", "data-regen-ass", "data-cancel-speech", "data-cancel-extended-ass", "data-open", "data-order-mode",
     "data-model-download", "data-focus-key", "data-copy-target", "data-preserve-scroll", "data-retitle",
     "data-profile-create", "data-profile-rename", "data-profile-delete", "data-profile-unlink", "data-sample-delete",
   ];
@@ -1281,8 +1281,8 @@
     });
   }
 
-  // ---------- 配信者プロファイル：確認・候補の提示・登録・結び付け ----------
-  function confirmVoice({ title, text, ok, danger = false }) {
+  // 配信者プロファイルとSRTの操作で使う確認ダイアログ。
+  function confirmAction({ title, text, ok, danger = false }) {
     const dialog = $("#voice-confirm-dialog");
     if (!dialog) return Promise.resolve(false);
     $("#vc-title").textContent = title;
@@ -1298,6 +1298,7 @@
       $("[data-default-focus]", dialog).focus();
     });
   }
+  // ---------- 配信者プロファイル：候補の提示・登録・結び付け ----------
   // 配信者の操作を1つ送り、失敗理由は指定の欄とトーストに出す。
   async function voiceRequest(method, url, payload, noticeKey, timeout) {
     if (noticeKey) actionNotice(noticeKey, "");
@@ -1338,7 +1339,7 @@
       if (!meta?.generation) return;
       const ids = voiceRegisterTargets(meta, currentSamples(meta).voice);
       if (!ids.length) return;
-      const ok = await confirmVoice({
+      const ok = await confirmAction({
         title: "配信者プロファイルに登録しますか？",
         text: `試聴した発話 ${ids.length} 件の声の特徴量を保存します。対象人物の声だけが単独で聞こえることを確認してください。音声は保存しません。登録は配信者パネルから削除できます。`,
         ok: "確認して登録する",
@@ -1362,7 +1363,7 @@
     } else if (data.profileRename) {
       openProfileName({ title: "配信者名を変更", name: profileName(), note: "", profileId: data.profileRename }, target);
     } else if (data.profileDelete) {
-      const ok = await confirmVoice({
+      const ok = await confirmAction({
         title: "配信者を削除しますか？",
         text: `「${profileName()}」と保存した声の特徴量を削除し、アカウントの結び付けを解除します。アカウントと録画は残ります。バックアップには世代の入れ替わりまで残りますが、復元しても削除済みの内容は戻しません。`,
         ok: "削除する", danger: true,
@@ -1374,7 +1375,7 @@
         markRegions(["streamers"]);
       }
     } else if (data.profileUnlink) {
-      const ok = await confirmVoice({
+      const ok = await confirmAction({
         title: "結び付けを解除しますか？",
         text: `アカウント「${data.accountName}」を配信者から外します。保存したサンプルは配信者に残ります。`,
         ok: "解除する",
@@ -1393,7 +1394,7 @@
         markRegions(["streamers"]);
       }
     } else if (data.sampleDelete) {
-      const ok = await confirmVoice({
+      const ok = await confirmAction({
         title: "サンプルを削除しますか？",
         text: "この声の特徴量を削除します。出典の録画は変わりません。", ok: "削除する", danger: true,
       });
@@ -2645,24 +2646,45 @@
       }
       return;
     }
-    const srtExport = event.target.closest("[data-export-srt]");
-    if (srtExport) {
-      const id = srtExport.dataset.segmentId;
-      const kind = srtExport.dataset.exportSrt;
-      srtExport.disabled = true;
-      srtExport.dataset.actionRunning = "";
+    const srtAction = event.target.closest("[data-export-srt], [data-delete-srt]");
+    if (srtAction) {
+      const group = srtAction.closest("[data-srt-actions]");
+      if (srtAction.disabled || group.hasAttribute("data-action-running")) return;
+      const { segmentId: id, deleteSrt, exportSrt, generation, file, segmentNo } = srtAction.dataset;
+      const kind = deleteSrt || exportSrt;
+      const label = kind === "comment" ? "コメントSRT" : "音声SRT";
+      const url = `/api/v1/segments/${encodeURIComponent(id)}/${kind}-srt`;
+      const output = $("[data-export-srt]", group);
+      const note = kind === "speech" && output.disabled
+        ? "保存済みの文字起こしがないため、再出力には再文字起こしが必要です。"
+        : "次に手動で出力するまで自動更新しません。";
+      if (deleteSrt && !await confirmAction({
+        title: `区間${segmentNo}の${label}を削除`,
+        text: `「${file}」だけを削除します。元に戻せません。動画、コメント、保存済みの発話、他の字幕は残ります。ファイルが既にない場合は出力記録だけを解除します。${note}`,
+        ok: "削除する", danger: true,
+      })) return;
+      const buttons = $$("button:not(:disabled)", group);
+      buttons.forEach(button => { button.disabled = true; });
+      group.dataset.actionRunning = "";
       try {
-        const result = await api("POST", `/api/v1/segments/${id}/${kind}-srt`, {});
+        const result = deleteSrt ? await api("DELETE", url, { generation }) : await api("POST", url, {});
         const state = result.json?.export_state ?? result.json?.srt_state;
         if (!result.ok) toast(errorText(result), true);
+        else if (deleteSrt && state === "unexported") {
+          toast(result.json.removed ? `${label}を削除しました` : `${label}の出力記録を解除しました`);
+          if (buttons.includes(output)) {
+            output.disabled = false;
+            output.focus({ preventScroll: true });
+          }
+        } else if (deleteSrt) toast("SRTの削除結果を確認できませんでした", true);
         else if (state === "valid") toast("SRTを録画フォルダに出力しました");
         else if (state === "none") toast("出力対象の字幕がありません。以前に出力したSRTは保持されます");
         else toast(result.json?.error || "SRTを出力できませんでした", true);
       } catch {
-        toast("SRTの出力結果を確認できませんでした", true);
+        toast(deleteSrt ? "SRTの削除結果を確認できませんでした" : "SRTの出力結果を確認できませんでした", true);
       } finally {
-        srtExport.disabled = false;
-        delete srtExport.dataset.actionRunning;
+        buttons.forEach(button => { button.disabled = false; });
+        delete group.dataset.actionRunning;
         markRegions(["history", "speech"]);
         schedule(0);
       }
