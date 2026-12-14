@@ -323,6 +323,24 @@ def test_extended_event_preview_plays_only_published_event_ranges(tmp_path, monk
         engine.dispose()
 
 
+def test_single_segment_can_switch_to_all_comments_and_back(tmp_path):
+    service, engine, recording = _make_service(tmp_path, 18262)
+    try:
+        _seed_segment(engine, recording, srt_text=SAMPLE_SRT)
+        client = TestClient(service.app, base_url="http://127.0.0.1:18262")
+        segment = f"{TL}?seg={'b' * 32}"
+        for url in (TL, segment):
+            html = client.get(url).text
+            assert f'href="{TL}?seg=all">全体のコメント</a>' in html
+            assert f'href="{segment}" aria-current="page">区間1</a>' in html
+        original = client.get(f"{TL}?seg=all").text
+        assert f'href="{TL}?seg=all" aria-current="page">全体のコメント</a>' in original
+        assert f'href="{segment}">区間1</a>' in original
+        assert 'aria-label="コメントの絞り込み"' in original
+    finally:
+        engine.dispose()
+
+
 def test_viewer_layout_tools_and_sibling_navigation(tmp_path):
     service, engine, recording = _make_service(tmp_path, 18262)
     try:

@@ -190,6 +190,7 @@ def test_logs_page_filters_by_local_time(tmp_path):
         original = client.get(f"/recordings/{sid}/timeline", params={"seg": "all", "date_from": "2026/11/02"})
         assert original.status_code == 200
         assert 'aria-label="コメントの絞り込み"' in original.text  # 区間の無い録画は全体のコメントだけを示す
+        assert 'class="seg seg-parts"' not in original.text
         assert original.text.count('data-dt-field="date"') == 2
         assert 'value="2026/11/02"' in original.text
         assert 'type="date"' not in original.text
