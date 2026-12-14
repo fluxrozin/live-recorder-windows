@@ -631,8 +631,12 @@ def start(target: Target, *, auto_restart: bool = False):
     with exclusive(target.run_lock, create=True):
         if target.has_pending_restore() or target.recovery_marker.exists():
             raise ValueError("未完了の復旧または復元記録があるため起動できません")
-        if auto_restart and read_maintenance_request(target) is not None:
+        req = read_maintenance_request(target)
+        if auto_restart and req is not None:
             raise ValueError("保守要求が保留中のため自動再起動を抑止しました")
+        if req and req.get("kind") == "restart":
+            # 再起動要求はこの明示起動で受領する。残すと安全停止後の実行情報の整理が保守中として保留され、起動できない
+            target.maint_request_file.unlink(missing_ok=True)
         released = _release_dead_runtime_locked(target)
         if released["reason"] == "stop_intent_only":
             if auto_restart:
@@ -663,9 +667,6 @@ def start(target: Target, *, auto_restart: bool = False):
             try:
                 save_last_good(target, raw)
                 target.stop_intent_file.unlink(missing_ok=True)
-                req = read_maintenance_request(target)
-                if req and req.get("kind") == "restart":
-                    target.maint_request_file.unlink(missing_ok=True)
                 service = Service(
                     target, settings, engine, target.media_ready(settings, recording), recording,
                     data_dir=data, state_dir=state,

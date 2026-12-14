@@ -583,6 +583,56 @@ def test_explicit_start_continues_after_completed_manual_stop(tmp_path, monkeypa
     assert not target.stop_intent_file.exists()
 
 
+def test_staged_restart_request_starts_after_safe_stop(tmp_path, monkeypatch):
+    """トレイが再起動要求で安全停止した後の明示起動は、要求を受領して起動する（停止記録で保留しない）。"""
+    if sys.platform != "win32":
+        pytest.skip("Windows CLI and owned filesystem paths")
+    from live_recorder_windows.files import write_new
+    from live_recorder_windows.runtime import Target, json_bytes
+    from live_recorder_windows.server import start
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    root = tmp_path.resolve() / "staged_restart"
+    prepare_dedicated(Path.cwd(), root, port)
+    target = Target.resolve(root)
+    write_new(target.stop_intent_file, json_bytes({"instance_id": "done-1", "intent": "manual_stop"}))
+    write_new(target.maint_request_file, json_bytes({"kind": "restart", "project_root": str(target.root)}))
+    # 自動再起動は保守要求があれば従来どおり抑止し、要求を残す
+    with pytest.raises(ValueError, match="保守要求"):
+        start(target, auto_restart=True)
+    assert target.maint_request_file.is_file()
+
+    async def started_past_gate(self, sock):
+        raise RuntimeError("started-past-gate")
+
+    monkeypatch.setattr("live_recorder_windows.server.Service.serve", started_past_gate)
+    with pytest.raises(RuntimeError, match="started-past-gate"):
+        start(target)
+    assert not target.maint_request_file.exists() and not target.stop_intent_file.exists()
+
+
+def test_restore_request_still_holds_explicit_start_after_stop(tmp_path):
+    if sys.platform != "win32":
+        pytest.skip("Windows CLI and owned filesystem paths")
+    from live_recorder_windows.files import write_new
+    from live_recorder_windows.runtime import Target, json_bytes
+    from live_recorder_windows.server import start
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    root = tmp_path.resolve() / "staged_restore"
+    prepare_dedicated(Path.cwd(), root, port)
+    target = Target.resolve(root)
+    write_new(target.stop_intent_file, json_bytes({"instance_id": "done-1", "intent": "manual_stop"}))
+    write_new(target.maint_request_file, json_bytes({"kind": "restore", "project_root": str(target.root)}))
+    with pytest.raises(ValueError, match="前回の停止"):
+        start(target)
+    assert target.maint_request_file.is_file() and target.stop_intent_file.is_file()
+
+
 def test_stop_waits_until_owned_process_actually_exits(tmp_path):
     if sys.platform != "win32":
         pytest.skip("Windows CLI and owned filesystem paths")
