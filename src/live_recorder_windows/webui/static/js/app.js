@@ -700,9 +700,12 @@
   function viewerMeta() {
     const marker = $("[data-region='subtitle-status'] [data-saved-offset]") || $("[data-saved-offset]");
     if (!marker) return null;
+    const profile = $("[data-voice-profile]", samplePanel);
     return {
       segmentId: marker.dataset.segmentId || "",
       generation: marker.dataset.speechGeneration || "",
+      profileId: profile?.dataset.voiceProfile || "",
+      profileName: profile?.querySelector("a")?.textContent || "",
       cueTotal: Number(marker.dataset.speechCueTotal || "0"),
       extState: marker.dataset.extendedAssState || "none",
       canGenerate: marker.dataset.extendedAssCanGenerate === "1",
@@ -744,7 +747,8 @@
   // 利用者の操作で選択を保存する（use は ass か voice）。
   function saveSamples(meta, use, items) {
     if (use === "voice") {
-      writeSelection(voiceSelectionKey(meta.segmentId), items.length ? { generation: meta.generation, items } : null);
+      writeSelection(voiceSelectionKey(meta.segmentId), items.length
+        ? { generation: meta.generation, profileId: meta.profileId, items } : null);
       return;
     }
     writeSelection(sessionSampleKey(), items.length ? { items } : null);
@@ -789,6 +793,11 @@
     if (!meta.generation || stored.generation !== meta.generation) {
       writeSelection(voiceSelectionKey(meta.segmentId), null);
       sampleResetNotice = "音声字幕の世代が更新されたため、登録に使う選択をリセットしました。再選択してください。";
+      return [];
+    }
+    if (stored.profileId !== meta.profileId) {
+      writeSelection(voiceSelectionKey(meta.segmentId), null);
+      sampleResetNotice = "登録先の配信者が変わったため、登録用の選択を解除しました。再選択してください。";
       return [];
     }
     return capSamples(stored.items);
@@ -1338,12 +1347,12 @@
       if (result) { toast("候補の抽出を始めました"); markRegions(["speech"]); } else target.disabled = false;
     } else if (data.voiceRegister) {
       const meta = viewerMeta();
-      if (!meta?.generation) return;
+      if (!meta?.generation || !meta.profileId) return;
       const ids = voiceRegisterTargets(meta, currentSamples(meta).voice);
       if (!ids.length) return;
       const ok = await confirmAction({
         title: "配信者プロファイルに登録しますか？",
-        text: `試聴した発話 ${ids.length} 件の声の特徴量を保存します。対象人物の声だけが単独で聞こえることを確認してください。音声は保存しません。登録は配信者パネルから削除できます。`,
+        text: `「${meta.profileName}」に試聴した発話 ${ids.length} 件の声の特徴量を保存します。本人の声だけが単独で聞こえることを確認してください。音声は保存しません。登録は配信者パネルから削除できます。`,
         ok: "確認して登録する",
       });
       if (!ok) return;
@@ -1351,7 +1360,8 @@
       voiceSubmitting = true;
       syncExtendedAssSamples();
       const result = await voiceRequest("POST", `/api/v1/segments/${encodeURIComponent(data.voiceRegister)}/voice-samples`,
-        { speech_generation: meta.generation, cue_ids: ids.slice(0, SAMPLE_MAX_COUNT) }, `voice:${data.voiceRegister}`, 600_000);
+        { profile_id: meta.profileId, speech_generation: meta.generation, cue_ids: ids.slice(0, SAMPLE_MAX_COUNT) },
+        `voice:${data.voiceRegister}`, 600_000);
       voiceSubmitting = false;
       if (result) {
         const rejected = result.rejected || [];

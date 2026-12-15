@@ -432,6 +432,7 @@ class VoiceProfiles:
     def segment_state(self, segment_id: str) -> dict:
         """タイムラインの表示用。録画のアカウント・配信者・登録数。推論はしない。"""
         with self.engine.connect() as connection:
+            connection.exec_driver_sql("BEGIN")
             seg = connection.execute(sa.select(segments).where(segments.c.id == segment_id)).first()
             if seg is None:
                 raise VoiceError(404, "録画の区間が見つかりません")
@@ -445,6 +446,8 @@ class VoiceProfiles:
         return {
             "streamer_id": account.id if account is not None else None,
             "profile_id": profile.id if profile is not None else None,
+            "profile_version": profile.version if profile is not None else None,
+            "generation": speech_generation(seg),
             "profile_name": profile.name if profile is not None else None,
             "status": profile_status(rows),
             "registered_cues": sorted({
@@ -564,7 +567,7 @@ class VoiceProfiles:
 
     # ------------------------------------------------------------------ 登録・再抽出
 
-    def register(self, segment_id: str, generation: str, cue_ids: list[int]) -> dict:
+    def register(self, segment_id: str, generation: str, cue_ids: list[int], profile_id: str) -> dict:
         """利用者が試聴して確認した発話だけを、品質検査を通してプロファイルへ登録する。"""
         if (not isinstance(cue_ids, list) or not 1 <= len(cue_ids) <= MAX_BATCH
                 or any(type(cid) is not int for cid in cue_ids) or len(set(cue_ids)) != len(cue_ids)):
@@ -585,16 +588,18 @@ class VoiceProfiles:
             )
             self.events.notify("speech")
             notified = True
-            return self._register(segment_id, generation, cue_ids)
+            return self._register(segment_id, generation, cue_ids, profile_id)
         finally:
             self._clear_active()
             self._job.release()
             if notified:
                 self.events.notify("speech")
 
-    def _register(self, segment_id: str, generation: str, cue_ids: list[int]) -> dict:
+    def _register(self, segment_id: str, generation: str, cue_ids: list[int], profile_id: str) -> dict:
         with self.engine.connect() as connection:
             seg, account, profile = self._segment_target(connection, segment_id, generation)
+            if profile.id != profile_id:
+                raise VoiceError(409, "配信者の結び付きが変わりました。画面を開き直してください")
             existing = self._sample_rows(connection, profile.id)
         self._owned_video(seg)
         cues = {int(cue["index"]): cue for cue in read_transcript(seg) or []}
@@ -665,10 +670,12 @@ class VoiceProfiles:
             if self._deletion_recorded(seg.session_id):
                 raise VoiceError(409, "アーカイブの削除処理が開始されているため登録できません")
             with self.engine.begin() as connection:
+                # 最終照合から保存までの間に別の操作で登録先が変わらないようにする。
+                connection.exec_driver_sql("BEGIN IMMEDIATE")
                 # 特徴量を書くページの移し替えでも、古い内容を空き領域に残さない
                 connection.exec_driver_sql("PRAGMA secure_delete=ON")
                 fresh, _account, linked = self._segment_target(connection, segment_id, generation)
-                if linked.id != profile.id:
+                if linked.id != profile_id:
                     raise VoiceError(409, "配信者の結び付きが変わりました。画面を開き直してください")
                 for key in accepted:
                     blob = np.asarray(embeddings[key], dtype="<f4").tobytes()
@@ -860,6 +867,8 @@ class VoiceProfiles:
         self._require_idle_storage()
         self._require_models()
         with self.engine.connect() as connection:
+            # 参照する版とサンプルを同じ時点で読む。
+            connection.exec_driver_sql("BEGIN")
             seg, _account, profile = self._segment_target(connection, segment_id, generation)
             rows = [row for row in self._sample_rows(connection, profile.id) if _is_current(row)]
         if len(rows) < MIN_SAMPLES:
@@ -872,7 +881,10 @@ class VoiceProfiles:
             if state and state["state"] == "running":
                 return state
             raise VoiceError(409, "別の声の処理を実行中です。完了後に試してください")
-        state = {"state": "running", "generation": generation, "profile_id": profile.id, "cue_ids": [], "error": None}
+        state = {
+            "state": "running", "generation": generation, "profile_id": profile.id,
+            "profile_version": profile.version, "cue_ids": [], "error": None,
+        }
         with self._state_lock:
             self._candidates.pop(segment_id, None)
             while len(self._candidates) >= MAX_CANDIDATE_RESULTS:
@@ -930,7 +942,7 @@ class VoiceProfiles:
         self.events.notify("speech")
 
     def candidate_state(self, segment_id: str, generation: str | None) -> dict | None:
-        """直近の候補の結果。発話データか配信者の結び付きが変わった結果は返さない。"""
+        """抽出中も含め、字幕世代・配信者・サンプルの版が現在と一致する候補だけを返す。"""
         with self._state_lock:
             state = self._candidates.get(segment_id)
             state = dict(state) if state else None
@@ -940,6 +952,7 @@ class VoiceProfiles:
             current = self.segment_state(segment_id)
         except VoiceError:
             return None
-        if current["profile_id"] != state["profile_id"]:
+        if (current["generation"] != generation or current["profile_id"] != state["profile_id"]
+                or current["profile_version"] != state["profile_version"] or current["status"]["state"] != "ready"):
             return None
         return state

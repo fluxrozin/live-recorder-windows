@@ -8,7 +8,7 @@
   {% else %}
   {% set running = voice.job and voice.job.state == "running" %}
   {% set checking = voice.overlap and voice.overlap.state == "running" %}
-  <p class="sub" data-voice-profile>配信者プロファイル：<a href="/streamers/profiles/{{ voice.profile_id }}">{{ voice.profile_name }}</a> {{ ui.voice_status(voice.status) }} <span class="muted">サンプル {{ voice.status.usable }} 件</span></p>
+  <p class="sub" data-voice-profile="{{ voice.profile_id }}">配信者プロファイル：<a href="/streamers/profiles/{{ voice.profile_id }}">{{ voice.profile_name }}</a> {{ ui.voice_status(voice.status) }} <span class="muted">サンプル {{ voice.status.usable }} 件</span></p>
   <p class="sub muted">登録できるのは、このブラウザのタブで実際に試聴した発話だけです。{% if voice.status.state != 'ready' %}候補の提示まであと{{ voice.status.required - voice.status.usable }}件です。登録時の品質検査で外れることがあるため、多めに確認してください。{% endif %}</p>
   {% if speech_generation %}
   <div class="actions sample-actions">

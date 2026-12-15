@@ -3170,10 +3170,14 @@ class Web:
         return {"profile_id": None}
 
     async def api_voice_register(self, segment_id: str, request: Request):
-        body = await self._voice_body(request, {"speech_generation", "cue_ids"})
+        body = await self._voice_body(request, {"speech_generation", "cue_ids", "profile_id"})
         if not SEGMENT_ID.fullmatch(segment_id) or not isinstance(body["speech_generation"], str):
             raise Rejected(422, "区間か発話の指定が不正です")
-        return await self._voice(self.service.voices.register, segment_id, body["speech_generation"], body["cue_ids"])
+        if not isinstance(body["profile_id"], str) or not VOICE_ID.fullmatch(body["profile_id"]):
+            raise Rejected(422, "登録先の配信者の指定が不正です")
+        return await self._voice(
+            self.service.voices.register, segment_id, body["speech_generation"], body["cue_ids"], body["profile_id"],
+        )
 
     async def api_voice_overlap(self, segment_id: str, request: Request):
         body = await self._voice_body(request, {"speech_generation"})

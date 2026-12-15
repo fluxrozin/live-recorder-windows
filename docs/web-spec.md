@@ -93,7 +93,7 @@ Webのコードを別リポジトリやWindows側へ置かない。画面とJSON
 | `POST /api/v1/voice-profiles` | アカウント（`streamer_id`）から配信者を作成して結び付ける |
 | `PATCH` / `DELETE /api/v1/voice-profiles/{id}` | 名前の変更／配信者と声のサンプルの削除 |
 | `PUT` / `DELETE /api/v1/streamers/{id}/profile` | アカウントの結び付け／解除 |
-| `POST /api/v1/segments/{id}/voice-samples` | 試聴して確認した発話の登録（`speech_generation`・`cue_ids`） |
+| `POST /api/v1/segments/{id}/voice-samples` | 試聴して確認した発話の登録。`speech_generation`・`cue_ids`・確認した登録先の `profile_id` が必須。`profile_id` の欠落・形式不正は422、抽出前または保存直前に結び付けが一致しなければ409で登録しない |
 | `POST /api/v1/segments/{id}/voice-overlap` | 声の混線の疑い（注意表示用の重なり率）の検査の受付（`speech_generation`、202。結果はタイムラインの部分HTML） |
 | `POST /api/v1/segments/{id}/voice-candidates` | 候補の抽出の受付（`speech_generation`、202。結果はタイムラインの部分HTML `part=candidates`） |
 | `DELETE /api/v1/voice-profiles/{id}/samples/{sample_id}` | サンプルの削除 |

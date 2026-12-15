@@ -653,13 +653,13 @@ def test_work_panel_tabs_choose_cues_independently_and_register_only_heard_ones(
             try:
                 page = browser.new_page()
                 errors: list[str] = []
-                posted: dict[str, list] = {}
+                posted = {}
                 page.on("pageerror", lambda exc: errors.append(str(exc)))
                 page.route("**/preview?*", lambda route: route.fulfill(body=sound.getvalue(), content_type="audio/wav"))
 
                 def capture(route):
                     name = route.request.url.rsplit("/", 1)[-1]
-                    posted[name] = route.request.post_data_json["samples" if name == "ass" else "cue_ids"]
+                    posted[name] = route.request.post_data_json
                     route.fulfill(json={"accepted": [], "rejected": []})
 
                 page.route(f"**/api/v1/segments/{seg}/voice-samples", capture)
@@ -714,6 +714,7 @@ def test_work_panel_tabs_choose_cues_independently_and_register_only_heard_ones(
                 expect(page.locator('[data-sample-list="voice"] [data-sample-cue="1"]')).to_contain_text("試聴済み")
                 expect(page.locator('.table-cues tr[data-key="s1"]')).not_to_contain_text("試聴済み")
                 register.click()
+                expect(page.locator("#vc-body")).to_contain_text("配信者A")
                 page.get_by_role("button", name="確認して登録する").click()
                 # 登録ボタンが使えなくなってもフォーカスは作業パネルに残る
                 expect(page.locator('[data-work-tab="voice"]')).to_be_focused()
@@ -739,7 +740,24 @@ def test_work_panel_tabs_choose_cues_independently_and_register_only_heard_ones(
                 expect(count("voice")).to_have_text("0")
                 page.locator("[data-generate-extended-ass]").first.click()
                 wait_for(lambda: len(posted) == 2, 5, "requests were not sent")
-                assert posted == {"voice-samples": [1], "ass": [{"segment_id": seg, "cue_id": 3, "speech_generation": generation}]}
+                assert posted["voice-samples"] == {
+                    "profile_id": created.json()["id"], "speech_generation": generation, "cue_ids": [1],
+                }
+                assert posted["ass"]["samples"] == [{"segment_id": seg, "cue_id": 3, "speech_generation": generation}]
+
+                # 登録先を別の配信者に変更したら、登録用の選択だけを外す。
+                page.locator('[data-work-tab="voice"]').click()
+                row(1).check()
+                expect(count("voice")).to_have_text("1")
+                page.reload()
+                expect(count("voice")).to_have_text("1")
+                service.voices.unlink(streamer_id)
+                service.voices.create("配信者B", streamer_id)
+                expect(page.locator("[data-voice-profile]")).to_contain_text("配信者B", timeout=10_000)
+                expect(count("voice")).to_have_text("0")
+                expect(count("ass")).to_have_text("1")
+                expect(register).to_be_disabled()
+                expect(page.locator("[data-sample-warnings]")).to_contain_text("登録先")
                 assert errors == []
             finally:
                 browser.close()

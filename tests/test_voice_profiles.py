@@ -143,22 +143,22 @@ def test_registration_requires_link_and_checks_quality(env):
     service, engine, streamer_id, generation, worker = env
     voices = service.voices
     with pytest.raises(VoiceError) as unlinked:
-        voices.register(SEGMENT, generation, [1])
+        voices.register(SEGMENT, generation, [1], "0" * 32)
     assert unlinked.value.status == 409
 
     profile_id = voices.create(None, streamer_id)
     assert voices.profile(profile_id)["name"] == "配信者A"
     worker.overlap = {3}
     worker.other = {4}
-    result = voices.register(SEGMENT, generation, [1, 2, 3, 4, 99])
+    result = voices.register(SEGMENT, generation, [1, 2, 3, 4, 99], profile_id)
     assert sorted(result["accepted"]) == [1, 2]
     assert {item["cue_id"] for item in result["rejected"]} == {3, 4, 99}
-    again = voices.register(SEGMENT, generation, [1])
+    again = voices.register(SEGMENT, generation, [1], profile_id)
     assert again["accepted"] == [] and again["rejected"][0]["reason"] == "登録済みです"
     state = voices.segment_state(SEGMENT)
     assert state["registered_cues"] == [1, 2] and state["status"]["state"] == "building"
     with pytest.raises(VoiceError) as stale:
-        voices.register(SEGMENT, "0-0", [5])
+        voices.register(SEGMENT, "0-0", [5], profile_id)
     assert stale.value.status == 409
 
 
@@ -204,7 +204,7 @@ def test_overlap_check_only_warns_and_registration_decides(env, monkeypatch):
         voices.start_overlap_check(SEGMENT, generation)
     assert unlinked.value.status == 409
 
-    voices.create(None, streamer_id)
+    profile_id = voices.create(None, streamer_id)
     worker.overlap = {3, 5}
     voices.start_overlap_check(SEGMENT, generation)
     state = _wait_overlaps(voices, generation)
@@ -213,7 +213,7 @@ def test_overlap_check_only_warns_and_registration_decides(env, monkeypatch):
     assert _sample_count(service.engine) == 0  # 検査は何も登録しない
     # 登録時は測り直し、その結果だけで決める。事前の値は目安のまま残し、登録時の実測は分けて持つ
     worker.overlap = {1}
-    result = voices.register(SEGMENT, generation, [1, 2, 3])
+    result = voices.register(SEGMENT, generation, [1, 2, 3], profile_id)
     assert result["accepted"] == [2, 3]  # 事前の値が 0.57 の cue#3 も、実測が低ければ登録できる
     assert "重なりが多い区間です（80%）" in result["rejected"][0]["reason"]
     state = voices.overlap_state(SEGMENT, generation)
@@ -229,12 +229,12 @@ def test_overlap_check_only_warns_and_registration_decides(env, monkeypatch):
 def test_candidates_need_ten_samples_and_skip_registered(env):
     service, engine, streamer_id, generation, worker = env
     voices = service.voices
-    voices.create("配信者A", streamer_id)
-    voices.register(SEGMENT, generation, list(range(1, MIN_SAMPLES)))
+    profile_id = voices.create("配信者A", streamer_id)
+    voices.register(SEGMENT, generation, list(range(1, MIN_SAMPLES)), profile_id)
     with pytest.raises(VoiceError) as short:
         voices.start_candidates(SEGMENT, generation)
     assert short.value.status == 409
-    voices.register(SEGMENT, generation, [MIN_SAMPLES])
+    voices.register(SEGMENT, generation, [MIN_SAMPLES], profile_id)
     assert voices.segment_state(SEGMENT)["status"]["state"] == "ready"
 
     worker.ranking = [12, 11, 13]
@@ -248,6 +248,68 @@ def test_candidates_need_ten_samples_and_skip_registered(env):
     # 候補は自動では登録しない
     assert _sample_count(engine) == before
     assert voices.candidate_state(SEGMENT, "0-0") is None
+
+
+@pytest.mark.parametrize("change", ["register", "delete", "reextract", "delete_during_rank"])
+def test_candidates_expire_when_profile_samples_change(env, change):
+    service, engine, streamer_id, generation, worker = env
+    voices = service.voices
+    profile_id = voices.create(None, streamer_id)
+    voices.register(SEGMENT, generation, list(range(1, 11)), profile_id)
+    sample_id = voices.profile(profile_id)["samples"][0]["id"]
+    if change == "reextract":
+        voices.register(SEGMENT, generation, [11], profile_id)
+        with engine.begin() as connection:
+            connection.execute(speaker_profile_samples.update().where(
+                speaker_profile_samples.c.id == sample_id,
+            ).values(model_sha256="old"))
+    worker.ranking = [12]
+    if change == "delete_during_rank":
+        def delete_during_rank(request):
+            voices.delete_sample(profile_id, sample_id)
+            return worker(request)
+
+        voices.worker_fn = delete_during_rank
+    voices.start_candidates(SEGMENT, generation)
+    if change == "delete_during_rank":
+        voices._thread.join(5)
+        assert not voices._thread.is_alive() and _sample_count(engine) == 9
+    else:
+        assert _wait_candidates(voices, generation)["cue_ids"] == [12]
+        if change == "delete":
+            voices.delete_sample(profile_id, sample_id)
+        elif change == "register":
+            assert voices.register(SEGMENT, generation, [11], profile_id)["accepted"] == [11]
+        else:
+            assert voices.reextract(profile_id)["updated"] == 1
+    assert voices.candidate_state(SEGMENT, generation) is None
+
+
+def test_registration_requires_the_profile_confirmed_before_relink(env):
+    service, engine, streamer_id, generation, worker = env
+    client = TestClient(service.app, base_url="http://127.0.0.1:18261")
+    headers = {"X-CSRF-Token": service.csrf}
+    path = f"/api/v1/segments/{SEGMENT}/voice-samples"
+    body = {"speech_generation": generation, "cue_ids": [1]}
+    voices = service.voices
+    original = voices.create("配信者A", streamer_id)
+    voices.unlink(streamer_id)
+    current = voices.create("配信者B", streamer_id)
+    assert client.post(path, headers=headers, json={**body, "profile_id": original}).status_code == 409
+    assert client.post(path, headers=headers, json=body).status_code == 422
+    for invalid in (None, "bad"):
+        assert client.post(path, headers=headers, json={**body, "profile_id": invalid}).status_code == 422
+    assert _sample_count(engine) == 0 and not worker.requests
+
+    def relink_during_extraction(request):
+        voices.unlink(streamer_id)
+        voices.link(streamer_id, original)
+        return worker(request)
+
+    voices.worker_fn = relink_during_extraction
+    assert client.post(path, headers=headers, json={**body, "profile_id": current}).status_code == 409
+    assert voices.segment_state(SEGMENT)["profile_id"] == original
+    assert _sample_count(engine) == 0
 
 
 def test_rank_orders_by_similarity_without_absolute_threshold(tmp_path):
@@ -286,7 +348,7 @@ def test_delete_leaves_tombstone_and_removes_features(env):
     service, engine, streamer_id, generation, _worker = env
     voices = service.voices
     profile_id = voices.create("配信者A", streamer_id)
-    voices.register(SEGMENT, generation, [1, 2])
+    voices.register(SEGMENT, generation, [1, 2], profile_id)
     sample_ids = [sample["id"] for sample in voices.profile(profile_id)["samples"]]
     voices.delete_sample(profile_id, sample_ids[0])
     assert _sample_count(engine) == 1
@@ -304,7 +366,7 @@ def test_stale_model_samples_are_reextracted_from_the_source(env):
     service, engine, streamer_id, generation, _worker = env
     voices = service.voices
     profile_id = voices.create("配信者A", streamer_id)
-    voices.register(SEGMENT, generation, [1, 2])
+    voices.register(SEGMENT, generation, [1, 2], profile_id)
     with engine.begin() as connection:
         connection.execute(speaker_profile_samples.update().values(model_sha256="old"))
     status = voices.profile(profile_id)["status"]
@@ -346,7 +408,7 @@ def test_http_routes_pages_and_filter(env):
     ).status_code == 200
     registered = client.post(
         f"/api/v1/segments/{SEGMENT}/voice-samples",
-        json={"speech_generation": generation, "cue_ids": [1]}, headers=headers,
+        json={"profile_id": profile_id, "speech_generation": generation, "cue_ids": [1]}, headers=headers,
     )
     assert registered.status_code == 200 and registered.json()["accepted"] == [1]
 
@@ -384,7 +446,7 @@ def test_http_routes_pages_and_filter(env):
     # 登録時の実測で外れた発話だけを登録の対象外にし、事前の疑いの表示と区別する
     rejected = client.post(
         f"/api/v1/segments/{SEGMENT}/voice-samples",
-        json={"speech_generation": generation, "cue_ids": [3]}, headers=headers,
+        json={"profile_id": profile_id, "speech_generation": generation, "cue_ids": [3]}, headers=headers,
     )
     assert rejected.json()["accepted"] == [] and "重なりが多い" in rejected.json()["rejected"][0]["reason"]
     voice_part = client.get(f"/partials/recordings/{'a' * 32}/timeline/status?seg={SEGMENT}&part=voice")
@@ -681,7 +743,7 @@ def test_delete_serializes_with_registration_and_leaves_no_embedding_bytes(env):
     service, engine, streamer_id, generation, _worker = env
     voices = service.voices
     profile_id = voices.create(None, streamer_id)
-    assert voices.register(SEGMENT, generation, [1, 2])["accepted"] == [1, 2]
+    assert voices.register(SEGMENT, generation, [1, 2], profile_id)["accepted"] == [1, 2]
     marker = os.urandom(1024)
     with engine.begin() as connection:
         connection.execute(speaker_profile_samples.update().values(embedding=marker))
@@ -716,7 +778,7 @@ def test_restore_purge_removes_samples_registered_after_the_deletion_record(env)
     service, engine, streamer_id, generation, _worker = env
     voices = service.voices
     profile_id = voices.create(None, streamer_id)
-    voices.register(SEGMENT, generation, [1, 2])
+    voices.register(SEGMENT, generation, [1, 2], profile_id)
     # サンプルIDの記録が漏れ、配信者の記録だけがある状態
     record_deleted_voice(service.target.control, "profile", [profile_id])
     with engine.connect() as connection:
