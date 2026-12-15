@@ -1,5 +1,5 @@
 {% import "_ui.html" as ui %}
-{# 作業パネル「拡張ASS用サンプル」：配信者プロファイルに近い順の候補。候補は自動では選ばない。 #}
+{# 作業パネル「拡張ASS用サンプル」：配信者プロファイルに近い候補。候補は自動では選ばない。 #}
 <div class="voice-box">
   {% if voice.streamer_id and voice.profile_id and speech_generation %}
   {% set running = voice.job and voice.job.state == "running" %}
@@ -16,16 +16,18 @@
   <p class="sub" role="status">候補を抽出できませんでした：{{ voice.job.error }}</p>
   {% elif voice.job and voice.job.state == "done" %}
   {% if voice.candidates %}
-  <p class="sub">声が近い順の候補です。同席者の声が混じることがあります。試聴して、対象人物の声だけを選んでください。</p>
+  <p class="sub">声が近い上位の発話を、混在の兆候なし、話者の切り替わり、部分的な重なりの順に表示します。各グループ内は声が近い順です。印がなくても同席者の声が混じることがあります。試聴して、対象人物の声だけを選んでください。</p>
   <ul class="voice-list voice-candidates" aria-label="配信者プロファイルに近い発話の候補">
     {% for c in voice.candidates %}
     {% set other = other_speaker_cues.get(c.cue_index) %}
     <li class="voice-item">
-      <div class="voice-main">
-        <span class="num" id="voice-cand-{{ c.cue_index }}">{{ c.start_ms|cue }}〜{{ c.end_ms|cue }} · cue#{{ c.cue_index }}{% if c.registered %} <span class="flag">登録済み</span>{% endif %}</span>
+      <div class="voice-main" id="voice-cand-{{ c.cue_index }}">
+        <span class="num">{{ c.start_ms|cue }}〜{{ c.end_ms|cue }} · cue#{{ c.cue_index }}{% if c.registered %} <span class="flag">登録済み</span>{% endif %}</span>
         <span class="sub break-anywhere">{{ c.text }}</span>
+        {% if c.peak %}<span class="flag flag-review">一部で声が重なった可能性（1秒間の35%以上）</span>{% endif %}
+        {% if c.switched %}<span class="flag flag-review">話者が切り替わった可能性</span>{% endif %}
         {% if c.blocked_pct %}<span class="flag" title="登録時の測り直しで声の混線が多かったため、プロファイル登録の対象外です">登録時の実測：声の混線（{{ c.blocked_pct }}%）</span>{% endif %}
-        {% if c.suspect_pct %}<span class="flag" title="区間全体の音声で測った目安です。登録できるかは登録時に測り直して決めます">声の混線の疑い（{{ c.suspect_pct }}%）</span>{% endif %}
+        {% if c.cue_index in voice.suspect_labels %}<span class="flag" title="登録できるかは登録時に測り直して決めます">{{ voice.suspect_labels[c.cue_index] }}</span>{% endif %}
         {% if other %}<span class="flag" title="公開済み拡張ASSで別話者と推定された発話です">別の話者（{{ other }}）</span>{% endif %}
       </div>
       <div class="sample-item-actions">

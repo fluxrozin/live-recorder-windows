@@ -3,7 +3,7 @@
 - `extract`: 利用者が確認した発話の切り出し音声から、発話長・重なり・声の特徴量を返す（登録と再抽出）。
 - `overlap`: 発話ごとの切り出し音声の重なり率だけを返す（登録前の事前検査。特徴量は取らない）。
 - `overlap_timeline`: 区間全体WAVへ pyannote-seg-3 を1回だけ通し、全発話の重なり率を返す（文字起こし直後の自動検査。特徴量は取らない）。
-- `rank`: 録画1区間の発話を、プロファイルの重心に近い順へ並べて返す（候補の提示。特徴量は返さない）。
+- `rank`: 重心に近い上位候補を混在の兆候で並べ替えて返す（特徴量は返さない）。
 
 特徴量は子プロセスの結果ファイル（作業用の一時領域）にだけ書き、親が読んだら領域ごと消す。
 """
@@ -24,7 +24,13 @@ from .extended_ass_audio import (
     speech_balanced_halves,
     wav_duration_ms,
 )
-from .extended_ass_worker import _extract_embeddings, _run_pyannote_timeline, _shared_sessions, verify_file_sha256
+from .extended_ass_worker import (
+    _extract_embeddings,
+    _run_pyannote_timeline,
+    _run_pyannote_timeline_with_switches,
+    _shared_sessions,
+    verify_file_sha256,
+)
 
 CANDIDATE_MIN_MS = 1_500
 CANDIDATE_MAX_MS = 10_000
@@ -79,7 +85,7 @@ def run_extract(request: dict, *, pyannote_fn=_run_pyannote_timeline, embed_fn=_
 
 
 def run_overlap(request: dict, *, pyannote_fn=_run_pyannote_timeline) -> dict:
-    """発話ごとの切り出しWAVの重なり率。登録時（`run_extract`）と同じ測り方にする。"""
+    """区間WAVから切り出した発話の事前検査。登録時は元媒体から直接切り出す。"""
     pyannote_file = Path(request["pyannote_model_file"])
     items = []
     with _shared_sessions():
@@ -114,16 +120,38 @@ def run_overlap_timeline(wav_path: Path, request: dict, *, pyannote_fn=_run_pyan
     return {"items": items}
 
 
+def _peak_overlap(overlap: np.ndarray, frame_ms: float, start: int, end: int) -> float:
+    """候補（1.5秒以上）を半秒刻みの1秒窓で調べ、末尾の端数も最後の窓に含める。"""
+    tail = end - 1000
+    starts = [*range(start, tail, 500), tail]
+    return max(_overlap_ratio(overlap, frame_ms, pos, pos + 1000) for pos in starts)
+
+
+def _order_candidates(checks: list[tuple[int, float, bool]]) -> dict:
+    """類似度順の上位候補だけを3群に分ける。重なりと切替が両方ある場合も両方表示する。"""
+    groups = ([], [], [])
+    peaks, switches = [], []
+    for cue_id, peak, switched in checks:
+        if switched:
+            switches.append(cue_id)
+        if peak >= CANDIDATE_MAX_OVERLAP:
+            peaks.append(cue_id)
+            groups[2].append(cue_id)
+        else:
+            groups[1 if switched else 0].append(cue_id)
+    return {"cue_ids": groups[0] + groups[1] + groups[2], "peak_ids": peaks, "switch_ids": switches}
+
+
 def run_rank(
-    wav_path: Path, request: dict, *, pyannote_fn=_run_pyannote_timeline, embed_fn=_extract_embeddings,
+    wav_path: Path, request: dict, *, pyannote_fn=_run_pyannote_timeline_with_switches, embed_fn=_extract_embeddings,
 ) -> dict:
-    """重心との類似度の順位で候補を返す。絶対値の閾値は使わず、上位だけを並べる。"""
+    """重心との類似度で候補を選び、同じ全体解析の重なりと切替点で表示順だけを調整する。"""
     pyannote_file = Path(request["pyannote_model_file"])
     wespeaker_file = Path(request["wespeaker_model_file"])
     centroid = decode_vector(request["centroid"])
     duration = wav_duration_ms(wav_path)
     with _shared_sessions():
-        _speech, overlap, frame_ms = pyannote_fn(wav_path, pyannote_file, duration)
+        _speech, overlap, frame_ms, switches = pyannote_fn(wav_path, pyannote_file, duration)
         spans = [
             (int(cue["index"]), int(cue["start_ms"]), int(cue["end_ms"]))
             for cue in request["cues"]
@@ -138,7 +166,12 @@ def run_rank(
         ((float(np.dot(vector, centroid)), cue_id) for cue_id, vector in vectors.items()),
         key=lambda item: (-item[0], item[1]),
     )
-    return {"cue_ids": [cue_id for _score, cue_id in ranked[:CANDIDATE_LIMIT]], "compared": len(vectors)}
+    bounds = {cue_id: (start, end) for cue_id, start, end in spans}
+    checks = []
+    for _, cue_id in ranked[:CANDIDATE_LIMIT]:
+        start, end = bounds[cue_id]
+        checks.append((cue_id, _peak_overlap(overlap, frame_ms, start, end), any(start < t < end for t in switches)))
+    return {**_order_candidates(checks), "compared": len(vectors)}
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -1,7 +1,7 @@
 """配信者プロファイル（段階1：候補の提示）。
 
 配信者（サービス横断の人物単位）に、利用者が確認した本人の声の特徴量だけを保存し、
-録画の区間でプロファイルに近い順の試聴候補を出す。音声は保存せず、自動では追加しない。
+録画の区間でプロファイルに近い試聴候補を混在の兆候に応じて並べる。音声は保存せず、自動では追加しない。
 候補は参照サンプルではない。利用者が聴いて選んだ発話だけが従来どおり `T01:sample` になる。
 特徴量は DB と作業用の一時領域以外（ログ・API応答・画面）へ出さない。
 """
@@ -759,7 +759,7 @@ class VoiceProfiles:
     def overlap_state(self, segment_id: str, generation: str | None) -> dict | None:
         """区間の発話の重なり率。保存済みとメモリ結果を併せる。
 
-        ratios は区間全体のWAVで測った目安（自動・手動の事前検査）、register は登録時の実測。
+        ratios と sources は事前検査の目安と測定経路、register は登録時の実測。
         登録の可否は register だけで決める。
         """
         if not generation:
@@ -775,20 +775,21 @@ class VoiceProfiles:
                 sa.select(segments.c.transcript_json, segments.c.transcript_generation).where(segments.c.id == segment_id)
             ).mappings().first()
         if seg and seg["transcript_generation"] == generation:
-            stored, all_measured = read_transcript_overlaps(seg)
+            stored, sources, all_measured = read_transcript_overlaps(seg)
             register = read_register_overlaps(seg)
         else:
-            stored, all_measured, register = {}, False, {}
+            stored, sources, all_measured, register = {}, {}, False, {}
         if mem is None:
             if not stored and not register:
                 return None
             return {
                 "generation": generation, "state": "done" if all_measured else None,
-                "ratios": stored, "register": register, "error": None,
+                "ratios": stored, "sources": sources, "register": register, "error": None,
             }
         merged = {**stored, **mem["ratios"]}
+        sources.update(dict.fromkeys(mem["ratios"], "clip"))
         state = mem["state"] if mem["state"] is not None else ("done" if all_measured else None)
-        return {**mem, "state": state, "ratios": merged, "register": {**register, **mem["register"]}}
+        return {**mem, "state": state, "ratios": merged, "sources": sources, "register": {**register, **mem["register"]}}
 
     def start_overlap_check(self, segment_id: str, generation: str) -> dict:
         """区間の発話の重なり率を、登録より前に背景で測る。特徴量は取らず、重なり率だけを保存する。"""
@@ -844,7 +845,7 @@ class VoiceProfiles:
             if self._deletion_recorded(seg.session_id):
                 raise VoiceError(409, "アーカイブの削除処理が開始されたため中止しました")
             ratios = {int(item["key"]): float(item["overlap_ratio"]) for item in payload.get("items", [])}
-            save_transcript_overlaps(self.engine, segment_id, generation, ratios)
+            save_transcript_overlaps(self.engine, segment_id, generation, ratios, "clip_overlap_ratio")
             update = {"state": "done", "error": None}
         except VoiceError as exc:
             update = {"state": "failed", "error": exc.message}
@@ -863,7 +864,7 @@ class VoiceProfiles:
     # ------------------------------------------------------------------ 候補の提示
 
     def start_candidates(self, segment_id: str, generation: str) -> dict:
-        """区間の発話をプロファイルに近い順へ並べる処理を、背景で1件だけ始める。"""
+        """プロファイルに近い候補の抽出と並べ替えを背景で1件だけ始める。"""
         self._require_idle_storage()
         self._require_models()
         with self.engine.connect() as connection:
@@ -928,7 +929,9 @@ class VoiceProfiles:
                 )
             if self._deletion_recorded(seg.session_id):
                 raise VoiceError(409, "アーカイブの削除処理が開始されたため中止しました")
-            update = {"state": "done", "cue_ids": [int(cid) for cid in payload.get("cue_ids", [])]}
+            update = {"state": "done"}
+            for key in ("cue_ids", "peak_ids", "switch_ids"):
+                update[key] = [int(cid) for cid in payload.get(key, [])]
         except VoiceError as exc:
             update = {"state": "failed", "error": exc.message}
         except Exception as exc:  # 背景処理は画面へ理由を返して終わる

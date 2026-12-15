@@ -477,26 +477,37 @@ def read_transcript(seg) -> list[dict] | None:
 # 発話ごとの付帯情報。words は [[開始ms, 終了ms, 語], ...]。以前の行には無い。
 _CUE_DETAIL_KEYS = (
     "timing_source", "timing_aligner", "quality_flags", "no_speech_prob", "compression_ratio", "words", "overlap_ratio",
-    # 登録時に切り出し音声で測り直した重なり率。区間全体のWAVで測る overlap_ratio（注意表示だけ）と分ける
-    "register_overlap_ratio",
+    # 旧 overlap_ratio は自動・手動を区別できない。新しい計測は経路ごとに保存する。
+    "timeline_overlap_ratio", "clip_overlap_ratio", "register_overlap_ratio",
 )
 
 
-def read_transcript_overlaps(seg) -> tuple[dict[int, float], bool]:
-    """保存済み transcript_json から各発話の重なり率と、30秒以下の全発話が計測済みかを返す。"""
+def _precheck_overlap(cue: dict) -> tuple[str, float | None]:
+    """手動で確認した発話はその値を優先する。旧値の測定経路は推定しない。"""
+    for source, key in (("clip", "clip_overlap_ratio"), ("timeline", "timeline_overlap_ratio"), ("legacy", "overlap_ratio")):
+        ratio = cue.get(key)
+        if isinstance(ratio, (int, float)):
+            return source, float(ratio)
+    return "", None
+
+
+def read_transcript_overlaps(seg) -> tuple[dict[int, float], dict[int, str], bool]:
+    """事前検査の重なり率、測定経路、30秒以下の全発話が計測済みかを返す。"""
     cues = read_transcript(seg) or []
     ratios: dict[int, float] = {}
+    sources: dict[int, str] = {}
     for cue in cues:
         idx = cue.get("index")
-        ratio = cue.get("overlap_ratio")
-        if isinstance(idx, int) and isinstance(ratio, (int, float)):
-            ratios[idx] = float(ratio)
+        source, ratio = _precheck_overlap(cue)
+        if isinstance(idx, int) and ratio is not None:
+            ratios[idx] = ratio
+            sources[idx] = source
     measurable = [
         cue for cue in cues
         if isinstance(cue.get("index"), int) and 0 < int(cue.get("end_ms", 0)) - int(cue.get("start_ms", 0)) <= EXTENDED_ASS_SAMPLE_MAX_MS
     ]
     all_measured = bool(measurable) and all(int(cue["index"]) in ratios for cue in measurable)
-    return ratios, all_measured
+    return ratios, sources, all_measured
 
 
 def read_register_overlaps(seg) -> dict[int, float]:
@@ -509,7 +520,7 @@ def read_register_overlaps(seg) -> dict[int, float]:
 
 
 def save_transcript_overlaps(
-    engine, segment_id: str, generation: str, ratios: dict[int, float], key: str = "overlap_ratio",
+    engine, segment_id: str, generation: str, ratios: dict[int, float], key: str,
 ) -> bool:
     """発話ごとの重なり率を、同一世代の transcript_json へ永続化する（世代番号は変えない）。"""
     if not ratios or not generation:
@@ -2234,7 +2245,7 @@ class SubtitlePipeline:
         }
         elapsed_ms = round((time.monotonic() - started) * 1000)
         logger.info("重なり自動検査 segment=%s cues=%s elapsed_ms=%s", segment_id, len(ratios), elapsed_ms)
-        return [{**cue, "overlap_ratio": ratios[idx]} if idx in ratios else cue for idx, cue in enumerate(cues)]
+        return [{**cue, "timeline_overlap_ratio": ratios[idx]} if idx in ratios else cue for idx, cue in enumerate(cues)]
 
     def _run_overlap_child(
         self, wav: Path, request_payload: dict, segment_id: str, halt, timeout: float,
@@ -3917,8 +3928,8 @@ class SubtitlePipeline:
             other_speaker = other_speakers.get(cue_idx)
             blocked_pct = blocked_map.get(cue_idx)
             suspect_pct = suspect_map.get(cue_idx)
-            # 登録時の実測があればそれを使う（区間全体の値は目安）
-            measured_overlap = cue.get("register_overlap_ratio", cue.get("overlap_ratio"))
+            # 登録時の実測があればそれを使う。なければ注意表示と同じ経路を参照する。
+            measured_overlap = cue.get("register_overlap_ratio", _precheck_overlap(cue)[1])
             high_overlap = blocked_pct is not None or suspect_pct is not None or (
                 isinstance(measured_overlap, (int, float)) and float(measured_overlap) >= SAMPLE_OVERLAP_LIMIT
             )

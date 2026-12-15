@@ -2243,8 +2243,7 @@ class Web:
         voices = self.service.voices
         voice = voices.segment_state(segment_id)
         job = voices.candidate_state(segment_id, generation)
-        # 声の混線（重なり率）。blocked は登録時の実測で登録できない発話、suspect は区間全体のWAVで測った
-        # 注意表示だけの発話（登録の対象から外さない）。未所属の録画と登録済みの発話には出さない
+        # blocked は登録時の実測、suspect は事前の注意だけ。候補順位用の1秒窓とは区別する。
         check = voices.overlap_state(segment_id, generation) if voice["profile_id"] else None
         measured = (check or {}).get("register", {})
         blocked = {
@@ -2255,7 +2254,13 @@ class Web:
             cue_id: round(ratio * 100) for cue_id, ratio in sorted((check or {}).get("ratios", {}).items())
             if ratio >= OVERLAP_LIMIT and cue_id not in measured and cue_id not in voice["registered_cues"]
         }
-        voice.update(job=job, candidates=[], overlap=check, blocked=blocked, suspect=suspect)
+        sources = (check or {}).get("sources", {})
+        names = {"clip": "手動・発話別", "timeline": "自動・区間全体"}
+        suspect_labels = {
+            cid: f"{names.get(sources.get(cid), '経路不明')}：声の混線の疑い（{pct}%）"
+            for cid, pct in suspect.items()
+        }
+        voice.update(job=job, candidates=[], overlap=check, blocked=blocked, suspect=suspect, suspect_labels=suspect_labels)
         if job and job["state"] == "done":
             with self.service.engine.connect() as connection:
                 seg = connection.execute(sa.select(segments).where(segments.c.id == segment_id)).first()
@@ -2271,7 +2276,8 @@ class Web:
                     "text": str(cue["text"]).replace("\r", " ").replace("\n", " "),
                     "registered": cue_id in voice["registered_cues"],
                     "blocked_pct": blocked.get(cue_id),
-                    "suspect_pct": suspect.get(cue_id),
+                    "peak": cue_id in job["peak_ids"],
+                    "switched": cue_id in job["switch_ids"],
                 })
         return voice
 

@@ -836,11 +836,13 @@
     }
     return warnings;
   }
-  // 声の混線の印（cue番号→重なり率%）。状況欄の世代が一致するときだけ使う。
-  // voiceBlocked は登録時の実測で登録できない発話、voiceSuspect は区間全体の音声で測った注意だけの発話。
+  // 登録時の実測は重なり率%、事前検査は測定経路を含む注意文。状況欄の世代が一致するときだけ使う。
   function voiceMarks(meta, name) {
     const box = $("[data-voice-segment]", samplePanel);
     if (!box || !meta.generation || box.dataset.voiceGen !== meta.generation) return new Map();
+    if (name === "voiceSuspect") {
+      return new Map(Object.entries(JSON.parse(box.dataset.voiceSuspect || "{}")).map(([id, label]) => [Number(id), label]));
+    }
     return new Map((box.dataset[name] || "").split(",").filter(Boolean).map((pair) => pair.split(":").map(Number)));
   }
   const voiceBlocked = (meta) => voiceMarks(meta, "voiceBlocked");
@@ -918,7 +920,7 @@
     if (item.short) head.append(sampleChip("idle", "極短"));
     if (use === "voice") {
       if (marks.blocked.has(item.cue_id)) head.append(sampleChip("warn", `登録時の実測：声の混線（${marks.blocked.get(item.cue_id)}%）`));
-      if (marks.suspect.has(item.cue_id)) head.append(sampleChip("warn", `声の混線の疑い（${marks.suspect.get(item.cue_id)}%）`));
+      if (marks.suspect.has(item.cue_id)) head.append(sampleChip("warn", marks.suspect.get(item.cue_id)));
       if (marks.registered.has(item.cue_id)) head.append(flagMark("登録済み"));
       // 試聴の有無は登録の条件なので、プロファイル登録タブのカードにだけ示す。
       head.append(flagMark(marks.heard.has(item.cue_id) ? "試聴済み" : "未試聴"));

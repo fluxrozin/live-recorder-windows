@@ -1,6 +1,6 @@
 {% import "_ui.html" as ui %}
 {# 作業パネル「プロファイル登録」：配信者プロファイルの状況と、登録前の重なり検査。登録ボタンはパネル側に置く。 #}
-<div class="voice-box" data-voice-segment="{{ segment_id }}" data-voice-gen="{{ speech_generation or '' }}" data-voice-registered="{{ voice.registered_cues|join(',') }}" data-voice-blocked="{% for cue_id, pct in voice.blocked.items() %}{{ cue_id }}:{{ pct }}{{ ',' if not loop.last }}{% endfor %}" data-voice-suspect="{% for cue_id, pct in voice.suspect.items() %}{{ cue_id }}:{{ pct }}{{ ',' if not loop.last }}{% endfor %}">
+<div class="voice-box" data-voice-segment="{{ segment_id }}" data-voice-gen="{{ speech_generation or '' }}" data-voice-registered="{{ voice.registered_cues|join(',') }}" data-voice-blocked="{% for cue_id, pct in voice.blocked.items() %}{{ cue_id }}:{{ pct }}{{ ',' if not loop.last }}{% endfor %}" data-voice-suspect="{{ voice.suspect_labels|tojson|forceescape }}">
   {% if not voice.streamer_id %}
   <p class="sub muted">この録画のアカウントは配信者一覧に登録されていないため、配信者プロファイルは使えません。</p>
   {% elif not voice.profile_id %}

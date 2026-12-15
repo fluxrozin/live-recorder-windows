@@ -23,6 +23,7 @@ from live_recorder_windows.extended_ass_render import (
 from live_recorder_windows.extended_ass_view import filter_events, parse_extended_ass
 from live_recorder_windows.files import file_identity
 from live_recorder_windows.media import MediaTools
+from live_recorder_windows.subtitles import save_transcript_overlaps
 from test_extended_ass_stage2 import SAMPLE_SRT, _make_service, _seed_segment
 from test_review_b_fixes import _serve
 from test_voice_profiles import _add_streamer
@@ -638,6 +639,8 @@ def test_work_panel_tabs_choose_cues_independently_and_register_only_heard_ones(
         writer.setframerate(8_000)
         writer.writeframes(bytes(8_000 * 4))
     seg = "b" * 32
+    assert save_transcript_overlaps(engine, seg, generation, {1: 0.51, 3: 0.45}, "timeline_overlap_ratio")
+    assert save_transcript_overlaps(engine, seg, generation, {3: 0.72}, "clip_overlap_ratio")
     server, thread = _serve(service)
     try:
         with sync_playwright() as p:
@@ -701,6 +704,8 @@ def test_work_panel_tabs_choose_cues_independently_and_register_only_heard_ones(
                 expect(count("ass")).to_have_text("2")
                 expect(register).to_be_disabled()
                 expect(page.locator('[data-sample-list="voice"] [data-sample-cue="1"]')).to_contain_text("未試聴")
+                expect(page.locator('[data-sample-list="voice"] [data-sample-cue="1"]')).to_contain_text("自動・区間全体：声の混線の疑い（51%）")
+                expect(page.locator('[data-sample-list="voice"] [data-sample-cue="3"]')).to_contain_text("手動・発話別：声の混線の疑い（72%）")
 
                 # プロファイル登録タブで cue#3 のチェックを外しても拡張ASS用タブの cue#3 は消えない
                 row(3).uncheck()
@@ -887,7 +892,7 @@ def test_timeline_kind_and_tag_filters_are_split_and_combined_with_and(tmp_path,
             note_events=[], comment_events=[], width=1920, height=1080, ass_settings=ASS_SETTINGS,
         )
         _publish_extended(engine, recording, ext_body)
-        # cue#3 と cue#8 に区間全体で測った重なり率（注意だけ）を設定
+        # 経路の記録がない値にも注意を表示し、経路は推定しない
         streamer_id = _add_streamer(engine)
         monkeypatch.setattr(service.models, "is_ready", lambda name: True)
         client = TestClient(service.app, base_url="http://127.0.0.1:18265")
@@ -928,7 +933,7 @@ def test_timeline_kind_and_tag_filters_are_split_and_combined_with_and(tmp_path,
         cue8_cells = re.findall(r"<td\b.*?</td>", cue8_row.group(0), re.S)
         assert len(cue8_cells) == 4
         assert "声の混線" not in cue8_cells[2] and "サンプル向き" not in cue8_cells[2]
-        assert "声の混線の疑い（50%）" in cue8_cells[3]
+        assert "経路不明：声の混線の疑い（50%）" in cue8_cells[3]
 
         for review_tag in ("review", "low_confidence", "unaligned", "no_speech", "anomaly"):
             html = bodies(f"tag={review_tag}")

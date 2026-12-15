@@ -893,6 +893,7 @@ details.fold > :not(summary) { margin: 0 18px 14px; }
 .voice-item { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; padding: 8px 10px; border: 1px solid var(--lr-border); border-radius: var(--lr-r-sm); background: var(--lr-bg); }
 .voice-item.is-playing { background: var(--lr-accent-soft); }
 .voice-main { min-width: 0; flex: 1 1 14rem; display: flex; flex-direction: column; gap: 2px; }
+.voice-main > .flag, .review-flags .voice-overlap, .sample-item-head .chip { white-space: normal; }
 .sidepanel .facts { padding: 12px 16px; gap: 8px 24px; }
 .sidepanel dl.kv2 { padding: 4px 0 0; }
 /* パネル内の折りたたみは facts カードと左右の余白をそろえる */

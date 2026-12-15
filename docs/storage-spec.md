@@ -594,7 +594,7 @@ TikTokの種別付きIDは既存の外部ID列に保持し、実Room IDは別列
 - `speaker_profile_samples`：特徴量（float32のblobとSHA-256）、モデルのSHA-256、特徴量の版、出典（アカウント・セッション・区間・区間番号・cue・媒体時刻・入力世代）、有効発話長、重なり率、確認日時。出典の録画を削除してもサンプルは残し、試聴・再抽出ができないことを示す。
 - 業務DBに置くためバックアップに含まれる。削除（配信者・サンプル）は、`control/preservation.sqlite3` の `deleted_voice_data`（種別・ID・削除日時だけ）へ先に記録してから物理削除する。停止中の復元は交換前にこの記録を適用し、削除した特徴量を戻さない。
 - 音声は保存しない。推論の一時ファイル（`.voice-profile-*`）は処理後に消し、異常終了で残ったものは次の起動で消す。
-- 発話ごとの重なり率は `segments.transcript_json` の各 cue に、事前の値（`overlap_ratio`、文字起こし直後の自動計測と手動の検査）と登録時の実測（`register_overlap_ratio`）を分けて保存する。特徴量はここに書かない。
+- 発話ごとの重なり率は `segments.transcript_json` の各 cue に、自動（区間全体の `timeline_overlap_ratio`）、手動（区間WAVから発話を切り出した `clip_overlap_ratio`）、登録時（元媒体から直接切り出した `register_overlap_ratio`）を分けて保存する。旧 `overlap_ratio` は経路不明として残し、自動・手動のどちらもない場合だけ事前値として読む。手動と登録時の追記は同じ字幕世代に限り、世代番号を変えない。候補の並べ替えに使う1秒窓の最大値や切替点、特徴量はここに書かない。
 
 <a id="d-9-11"></a>
 

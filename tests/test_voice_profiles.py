@@ -33,6 +33,7 @@ from live_recorder_windows.maintenance import (
     stage_backup_restore,
 )
 from live_recorder_windows.profile_worker import (
+    _order_candidates,
     decode_vector,
     encode_vector,
     run_overlap,
@@ -79,11 +80,12 @@ class _Worker:
         self.other: set[int] = set()
         self.overlap: set[int] = set()
         self.ranking: list[int] = []
+        self.warnings: dict = {}
 
     def __call__(self, request: dict):
         self.requests.append(request)
         if request["op"] == "rank":
-            return "ok", {"cue_ids": self.ranking}, ""
+            return "ok", {"cue_ids": self.ranking, **self.warnings}, ""
         if request["op"] == "overlap":
             return "ok", {"items": [
                 {"key": clip["key"], "overlap_ratio": 0.57 if clip["key"] in self.overlap else 0.0}
@@ -238,6 +240,7 @@ def test_candidates_need_ten_samples_and_skip_registered(env):
     assert voices.segment_state(SEGMENT)["status"]["state"] == "ready"
 
     worker.ranking = [12, 11, 13]
+    worker.warnings = {"switch_ids": [11, 13], "peak_ids": [13]}
     before = _sample_count(engine)
     voices.start_candidates(SEGMENT, generation)
     state = _wait_candidates(voices, generation)
@@ -245,6 +248,13 @@ def test_candidates_need_ten_samples_and_skip_registered(env):
     request = worker.requests[-1]
     assert [cue["index"] for cue in request["cues"]] == [11, 12, 13, 14]
     assert decode_vector(request["centroid"])[0] > 0.9
+    client = TestClient(service.app, base_url="http://127.0.0.1:18261")
+    part = client.get(f"/partials/recordings/{'a' * 32}/timeline/status?seg={SEGMENT}&part=candidates")
+    assert part.status_code == 200
+    assert part.text.index("voice-cand-12") < part.text.index("voice-cand-11") < part.text.index("voice-cand-13")
+    assert part.text.count("話者が切り替わった可能性") == 2
+    assert part.text.count("一部で声が重なった可能性") == 1
+    assert part.text.count("data-sample-toggle=") == 3 and 'aria-pressed="true"' not in part.text
     # 候補は自動では登録しない
     assert _sample_count(engine) == before
     assert voices.candidate_state(SEGMENT, "0-0") is None
@@ -332,7 +342,7 @@ def test_rank_orders_by_similarity_without_absolute_threshold(tmp_path):
                 ],
             },
             pyannote_fn=lambda path, model, duration: (
-                np.ones(600), np.concatenate([np.zeros(100), np.ones(40), np.zeros(460)]), 100.0,
+                np.ones(600), np.concatenate([np.zeros(100), np.ones(40), np.zeros(460)]), 100.0, [],
             ),
             embed_fn=lambda path, model, spans: {
                 cue_id: _vector(cue_id, own=cue_id == 2) for cue_id, _start, _end in spans
@@ -341,7 +351,36 @@ def test_rank_orders_by_similarity_without_absolute_threshold(tmp_path):
     finally:
         worker_module.wav_duration_ms = original
     # 類似度が低くても順位で返す
-    assert result == {"cue_ids": [2, 1], "compared": 2}
+    assert result == {"cue_ids": [2, 1], "compared": 2, "peak_ids": [], "switch_ids": []}
+
+
+def test_rank_uses_unrounded_peak_and_includes_threshold():
+    result = _order_candidates([(1, 0.35, False), (2, 0.34999, True), (3, 0.34999, False)])
+    assert result == {"cue_ids": [3, 2, 1], "peak_ids": [1], "switch_ids": [2]}
+
+
+def test_rank_groups_only_top_thirty_and_checks_tail_and_strict_switches(tmp_path):
+    wav = tmp_path / "rank.wav"
+    _write_wav(wav, 93_000)
+    cues = [{"index": i, "start_ms": i * 3000, "end_ms": i * 3000 + 1850} for i in range(31)]
+    calls = []
+
+    def timeline(path, model, duration):
+        calls.append(duration)
+        overlap = np.zeros(1860)
+        # 最後の窓 [850,1850] だけがしきい値以上。2件目は切替もある。
+        overlap[30:38] = 0.5
+        overlap[60:68] = 1
+        return np.ones_like(overlap), overlap, 50.0, [3100, 6100, 9000, 10850, 15100]
+
+    result = run_rank(
+        wav, {"centroid": encode_vector(_vector(1)), "pyannote_model_file": "p", "wespeaker_model_file": "w",
+              "cues": cues}, pyannote_fn=timeline,
+        embed_fn=lambda path, model, spans: {i: _vector(1) for i, _, _ in reversed(spans)},
+    )
+    assert calls == [93_000] and result["compared"] == 31
+    assert result["cue_ids"] == [3, 4, *range(6, 30), 2, 5, 0, 1]
+    assert result["peak_ids"] == [0, 1] and result["switch_ids"] == [1, 2, 5]
 
 
 def test_delete_leaves_tombstone_and_removes_features(env):
@@ -436,11 +475,12 @@ def test_http_routes_pages_and_filter(env):
     assert checked.status_code == 202
     assert _wait_overlaps(service.voices, generation)["state"] == "done"
     voice_part = client.get(f"/partials/recordings/{'a' * 32}/timeline/status?seg={SEGMENT}&part=voice")
-    # 区間全体のWAVで測った値は注意だけで、登録の対象からは外さない
-    assert 'data-voice-blocked=""' in voice_part.text and 'data-voice-suspect="3:57"' in voice_part.text
+    # 手動で発話ごとに測った値は注意だけで、登録の対象からは外さない
+    assert 'data-voice-blocked=""' in voice_part.text and 'data-voice-suspect="{&#34;3&#34;' in voice_part.text
     assert "声の混線の疑いがある発話は1件" in voice_part.text and "登録できない発話は" not in voice_part.text
     cue_part = client.get(f"/partials/recordings/{'a' * 32}/timeline?seg={SEGMENT}")
     assert cue_part.text.count("声の混線の疑い（57%）") == 1 and "登録時の実測" not in cue_part.text
+    assert "手動・発話別" in cue_part.text
     # 生成のサンプル選択は変えない（重なりが多くても追加できる）
     assert 'data-cue="3"' in cue_part.text
     # 登録時の実測で外れた発話だけを登録の対象外にし、事前の疑いの表示と区別する
@@ -450,7 +490,7 @@ def test_http_routes_pages_and_filter(env):
     )
     assert rejected.json()["accepted"] == [] and "重なりが多い" in rejected.json()["rejected"][0]["reason"]
     voice_part = client.get(f"/partials/recordings/{'a' * 32}/timeline/status?seg={SEGMENT}&part=voice")
-    assert 'data-voice-blocked="3:80"' in voice_part.text and 'data-voice-suspect=""' in voice_part.text
+    assert 'data-voice-blocked="3:80"' in voice_part.text and 'data-voice-suspect="{}"' in voice_part.text
     assert "登録できない発話は1件" in voice_part.text
     cue_part = client.get(f"/partials/recordings/{'a' * 32}/timeline?seg={SEGMENT}")
     assert cue_part.text.count("登録時の実測：声の混線（80%）") == 1 and "声の混線の疑い（57%）" not in cue_part.text
@@ -627,26 +667,28 @@ def test_auto_overlap_check_runs_after_transcription_and_persists_across_restart
 
         # モデル未取得時はスキップして元の cue をそのまま返す
         skipped = service.subtitles._measure_cue_overlaps(wav, raw_cues, SEGMENT, halt, 30.0)
-        assert called == [] and "overlap_ratio" not in skipped[0]
+        assert called == [] and "timeline_overlap_ratio" not in skipped[0]
 
-        # モデル取得済みなら1回走査して overlap_ratio を付与する
+        # モデル取得済みなら1回走査して timeline_overlap_ratio を付与する
         ready["pyannote"] = True
         measured = service.subtitles._measure_cue_overlaps(wav, raw_cues, SEGMENT, halt, 30.0)
         assert len(called) == 1 and called[0]["op"] == "overlap_timeline"
         assert "wespeaker_model_file" not in called[0]
-        assert [c["overlap_ratio"] for c in measured] == [0.05, 0.62]
+        assert [c["timeline_overlap_ratio"] for c in measured] == [0.05, 0.62]
 
         # 子プロセス失敗時も例外を投げずスキップする
         monkeypatch.setattr(service.subtitles, "_run_overlap_child", lambda *_a: (_ for _ in ()).throw(RuntimeError("boom")))
         fallback = service.subtitles._measure_cue_overlaps(wav, raw_cues, SEGMENT, halt, 30.0)
-        assert "overlap_ratio" not in fallback[0]
+        assert "timeline_overlap_ratio" not in fallback[0]
 
         # transcript_json へ永続化すると、メモリが空の新しい VoiceProfiles（再起動相当）でも即参照できる
-        assert save_transcript_overlaps(engine, SEGMENT, generation, {1: 0.05, 2: 0.62, 3: 0.1, 4: 0.0, 5: 0.45, 6: 0.0})
-        assert not save_transcript_overlaps(engine, SEGMENT, "stale-gen", {1: 0.99})
+        old = {1: 0.05, 2: 0.62, 3: 0.1, 4: 0.0, 5: 0.45, 6: 0.0}
+        assert save_transcript_overlaps(engine, SEGMENT, generation, old, "overlap_ratio")
+        assert not save_transcript_overlaps(engine, SEGMENT, "stale-gen", {1: 0.99}, "clip_overlap_ratio")
         with engine.connect() as conn:
             seg_row = conn.execute(sa.select(segments).where(segments.c.id == SEGMENT)).mappings().first()
-            ratios, all_done = read_transcript_overlaps(seg_row)
+            ratios, sources, all_done = read_transcript_overlaps(seg_row)
+            assert sources[2] == "legacy"
             assert seg_row["transcript_generation"] == generation  # 世代は変わらない
             assert all_done is True and ratios[2] == 0.62 and ratios[5] == 0.45
 
@@ -657,6 +699,20 @@ def test_auto_overlap_check_runs_after_transcription_and_persists_across_restart
         state = fresh_voices.overlap_state(SEGMENT, generation)
         assert state is not None and state["state"] == "done"
         assert state["ratios"][2] == 0.62 and state["ratios"][5] == 0.45
+        assert save_transcript_overlaps(engine, SEGMENT, generation, {2: 0.7, 3: 0.5}, "timeline_overlap_ratio")
+        assert save_transcript_overlaps(engine, SEGMENT, generation, {2: 0.0}, "clip_overlap_ratio")
+        state = fresh_voices.overlap_state(SEGMENT, generation)
+        assert state["ratios"][2] == 0 and state["sources"][2] == "clip"
+        assert state["ratios"][3] == 0.5 and state["sources"][3] == "timeline"
+        assert state["sources"][5] == "legacy"
+        from live_recorder_windows.subtitles import _extended_cue, _plain_cue, read_transcript
+
+        with engine.connect() as conn:
+            row = conn.execute(sa.select(segments).where(segments.c.id == SEGMENT)).first()
+        cue = next(c for c in read_transcript(row) if c["index"] == 2)
+        assert cue["timeline_overlap_ratio"] == 0.7 and cue["overlap_ratio"] == 0.62
+        for clean in (_plain_cue(cue), _extended_cue(cue)):
+            assert not any("overlap_ratio" in key for key in clean)
 
         # 設定画面・APIから auto_overlap_check を OFF に保存できる
         client = TestClient(service.app, base_url="http://127.0.0.1:18268")
