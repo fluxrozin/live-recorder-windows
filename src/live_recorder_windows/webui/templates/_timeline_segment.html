@@ -172,7 +172,11 @@
       <div class="sample-warnings" data-sample-warnings role="status" aria-live="polite" hidden></div>
 
       <div class="work-pane" data-work-pane="ass">
-        <div data-region="subtitle-ext-status" data-src="{{ tlp }}/status?seg={{ segment_id }}&part=ext" data-on="speech history comments">{% include "_subtitle_ext_status.html" %}</div>
+        <div data-region="subtitle-ext-status" data-src="{{ tlp }}/status?seg={{ segment_id }}&part=ext" data-on="speech history comments streamers">{% include "_subtitle_ext_status.html" %}</div>
+        <div data-auto-draft hidden>
+          <p class="sub">編集中の選択は公開版と異なります。信頼度は公開版の値です。</p>
+          <button type="button" class="btn btn-xs" data-reset-auto>公開版の自動選択に戻す</button>
+        </div>
         {% if extended %}
         <p class="sub">候補は <a href="{{ tl }}?{{ qs(seg_q) }}">標準タイムライン</a> の発話行でチェックします。選んだサンプルはここで確認・生成できます。</p>
         {% else %}
@@ -192,7 +196,7 @@
         {% set recommend_all = siblings|length > 1 and ext_coverage.missing|rejectattr("id", "equalto", segment_id)|list|length > 0 %}
         {% if siblings|length > 1 %}<p class="sub" data-recommend-all-hint{{ ' hidden' if not recommend_all }}>拡張ASSのない区間がほかにもあります。「このサンプルで全{{ siblings|length }}区間を作成」をおすすめします。</p>{% endif %}
         <div class="actions sample-actions">
-          <button type="button" class="btn btn-sm{{ '' if recommend_all else ' btn-primary' }}" data-generate-extended-ass="{{ segment_id }}" disabled{{ ' hidden' if extended_ass.session_active }}>拡張ASSを生成</button>
+          <button type="button" class="btn btn-sm{{ '' if recommend_all else ' btn-primary' }}" data-generate-extended-ass="{{ segment_id }}" disabled{{ ' hidden' if extended_ass.session_active }}>選択したサンプルで{{ "再生成" if pub.exists else "生成" }}</button>
           {% if siblings|length > 1 %}<button type="button" class="btn btn-sm{{ ' btn-primary' if recommend_all }}" data-generate-extended-ass="{{ segment_id }}" data-all-segments="1" disabled title="録画全体で選んだサンプルの声を参照して、全区間を順に作成します"{{ ' hidden' if extended_ass.session_active }}>このサンプルで全{{ siblings|length }}区間を作成</button>{% endif %}
           <button type="button" class="btn btn-sm" data-cancel-extended-ass="{{ segment_id }}" title="この録画で待機中・生成中の拡張ASSをまとめて中止します"{{ ' hidden' if not extended_ass.session_active }}>中止</button>
           <span class="sub" data-sample-blocked-reason{% if extended_ass.can_generate %} hidden{% endif %}>{{ extended_ass.cannot_generate_reason or '' }}</span>

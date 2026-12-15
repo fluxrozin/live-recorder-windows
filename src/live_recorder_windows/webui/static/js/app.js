@@ -198,7 +198,7 @@
   // 延期するのは入力・テキスト選択・開いているダイアログ・並べ替えと処理中の明示操作だけ。
   // 停止ボタンやリンク、表のスクロール枠にフォーカスが残っていても表示は追従する。
   const FOCUS_ATTRS = [
-    "data-request-auto-ass",
+    "data-request-auto-ass", "data-edit-ass",
     "data-stop", "data-edit-streamer", "data-del-streamer", "data-check-streamer", "data-handle",
     "data-regen-comment", "data-export-srt", "data-delete-srt", "data-regen-speech", "data-regen-ass", "data-cancel-speech", "data-cancel-extended-ass", "data-open", "data-order-mode",
     "data-model-download", "data-focus-key", "data-copy-target", "data-preserve-scroll", "data-retitle",
@@ -716,6 +716,7 @@
       segments: new Map(parseList(marker.dataset.sampleSegments)
         .map((item) => [item.id, { no: item.segment_no, generation: item.generation }])),
       restoreItems: parseList(marker.dataset.restoreSamples),
+      restoreAuto: marker.dataset.restoreAuto === "1",
       restoreStale: (marker.dataset.restoreStale || "").split(",").filter(Boolean).map((no) => ({ segment_no: Number(no) })),
     };
   }
@@ -771,14 +772,12 @@
     const isCurrent = (item) => Boolean(item?.generation) && meta.segments.get(item.segment_id)?.generation === item.generation;
     const stored = readSelection(sessionSampleKey());
     if (!stored) {
-      // このタブに選択が無いときは、録画で最新の拡張ASS試行のサンプルを復元する（世代一致はサーバーで確認済み）。
+      // 未編集の間は公開版の更新・区間移動に追従させ、手動の下書きとして保存しない。
       if (isSampleCleared()) return [];
       if (meta.restoreStale.length) {
-        sampleResetNotice = `音声字幕の世代が更新されたため、前回の試行のうち${segmentNames(meta.restoreStale)}のサンプルは引き継いでいません。再選択してください。`;
+        sampleResetNotice = `音声字幕の世代が更新されたため、${segmentNames(meta.restoreStale)}のサンプルは引き継いでいません。再選択してください。`;
       }
-      const restored = capSamples(meta.restoreItems.filter(isCurrent));
-      if (restored.length) saveSamples(meta, "ass", restored);
-      return restored;
+      return capSamples(meta.restoreItems.filter(isCurrent));
     }
     const kept = stored.items.filter(isCurrent);
     if (kept.length !== stored.items.length) {
@@ -915,8 +914,11 @@
     const rangeSpan = document.createElement("span");
     rangeSpan.className = "sub num";
     rangeSpan.textContent = `${item.start_label}〜${item.end_label}（${formatSec(item.duration_ms)}秒）`;
-    head.append(pick, rangeSpan);
-
+    head.append(pick);
+    if (use === "ass" && item.segment_id === meta.segmentId && marks.auto.has(item.cue_id)) {
+      head.append(flagMark("自動選択"));
+    }
+    head.append(rangeSpan);
     if (item.overlaps) head.append(sampleChip("warn", "他発話と重複"));
     if (item.short) head.append(sampleChip("idle", "極短"));
     if (use === "voice") {
@@ -1006,11 +1008,14 @@
       const assCues = cuesHere(assItems);
       const totalMs = assItems.reduce((sum, item) => sum + (Number(item.duration_ms) || 0), 0);
       const marks = {
+        auto: cuesHere(meta.restoreAuto ? meta.restoreItems.filter((item) => item.generation === meta.generation) : []),
         blocked: voiceBlocked(meta), suspect: voiceSuspect(meta), registered: voiceRegistered(),
         heard: heardCues(meta.segmentId, meta.generation),
         issues: new Map($$("[data-sample-issue]", samplePanel).map((node) => [node.dataset.sampleIssue, node.dataset.issueLabel])),
       };
 
+      const draft = $("[data-auto-draft]", samplePanel);
+      if (draft) draft.hidden = !marks.auto.size || (marks.auto.size === assItems.length && [...marks.auto].every((id) => assCues.has(id)));
       setText($("[data-pool-count]", samplePanel), `選択 ${activeItems.length} 件`);
       setText($('[data-tab-count="ass"]', samplePanel), String(assItems.length));
       setText($('[data-tab-count="voice"]', samplePanel), String(voiceItems.length));
@@ -1030,7 +1035,7 @@
         assItems.map((item) => `${item.segment_no}:${item.segment_id}:${item.cue_id}:${item.generation}`).join(","),
         voiceItems.map((item) => item.cue_id).join(","),
         [...marks.blocked].join(","), [...marks.suspect].join(","), [...marks.registered].join(","), [...marks.heard].join(","),
-        [...marks.issues].join(","),
+        [...marks.issues].join(","), [...marks.auto].join(","),
       ].join("|");
       if (listSig !== lastSampleListSig) {
         lastSampleListSig = listSig;
@@ -1185,6 +1190,22 @@
         syncExtendedAssSamples();
         return;
       }
+      const reset = event.target.closest("[data-reset-auto]");
+      if (reset) {
+        const meta = viewerMeta();
+        if (!meta?.restoreAuto || !meta.restoreItems.length) return;
+        if (assSamples(meta).length && !await confirmAction({
+          title: "公開版の自動選択に戻しますか？",
+          text: "この録画で編集中の選択をすべて外し、開いている区間の自動選択に戻します。公開中の拡張ASSは変わりません。",
+          ok: "自動選択に戻す",
+        })) return;
+        parkPanelFocus(reset);
+        sampleResetNotice = "";
+        writeSelection(sessionSampleKey(), null);
+        try { sessionStorage.removeItem(sessionClearedKey()); } catch { /* 無視 */ }
+        syncExtendedAssSamples();
+        return;
+      }
       const clear = event.target.closest("[data-sample-clear]");
       if (clear) {
         const meta = viewerMeta();
@@ -1267,9 +1288,11 @@
       setPanel(true);
       store("lr:viewer-mode", "work");
       store("lr:viewer-panel", "open");
-      $('[data-work-tab="ass"]', samplePanel)?.click();
-      const first = $(".table-cues input[data-sample-toggle]:not(:disabled)", viewerRoot);
-      (first || $('[data-work-tab="ass"]', samplePanel))?.focus();
+      const tab = $('[data-work-tab="ass"]', samplePanel);
+      tab.click();
+      samplePanel.scrollTop = 0;
+      tab.focus();
+      samplePanel.scrollIntoView({ block: "nearest" });
     };
     if (location.hash === "#manual-samples" && samplePanel) {
       redoSamples();
@@ -1278,10 +1301,7 @@
     // キーボード向け：表を通らずに作業パネルへ移り、最後にチェックや試聴をした発話行へ戻れるようにする。
     let listFocusKey = "";
     viewerRoot.addEventListener("click", (event) => {
-      const redoLink = event.target.closest("[data-manual-redo]");
-      if (redoLink && samplePanel && redoLink.search === location.search && !viewerRoot.classList.contains("is-extended")
-          && !event.ctrlKey && !event.shiftKey && !event.metaKey && !event.altKey) {
-        event.preventDefault();
+      if (event.target.closest("[data-edit-ass]") && samplePanel) {
         redoSamples();
         return;
       }
@@ -1598,6 +1618,7 @@
     const recommendAll = box.dataset.recommendAll === "true";
     for (const hint of $$("[data-recommend-all-hint]")) hint.hidden = !recommendAll;
     for (const button of $$("[data-generate-extended-ass]")) {
+      if (!button.dataset.allSegments) setText(button, published ? "選択したサンプルで再生成" : "選択したサンプルで生成");
       button.classList.toggle("btn-primary", (button.dataset.allSegments === "1") === recommendAll);
     }
   }

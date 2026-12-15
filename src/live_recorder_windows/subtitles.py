@@ -367,8 +367,8 @@ def _own_sample_ids(snapshot: dict) -> list[int]:
     return sorted(set(ids))
 
 
-def _restorable_samples(connection, session_id: str) -> dict:
-    """録画で最新の拡張ASS試行に記録されたサンプル（区間横断）。選択の無いタブで復元するために渡す。
+def _restorable_samples(connection, session_id: str, *, published_auto: tuple[str, dict] | None = None) -> dict:
+    """開いた区間の自動公開版、または録画で最新の手動試行のサンプルを未編集のタブに渡す。
 
     所属区間の音声字幕の世代が記録と一致する分だけを `items` に入れ、違う区間の番号を `stale` に入れる。
     """
@@ -384,17 +384,20 @@ def _restorable_samples(connection, session_id: str) -> dict:
         row_id: _parse_json_dict(row["ass_attempt_snapshot_json"]) or {}
         for row_id, row in rows.items() if row["ass_attempt_kind"] == "extended"
     }
-    if not attempts:
-        return {"items": [], "stale": []}
-    latest = max(attempts, key=lambda row_id: str(attempts[row_id].get("requested_at") or rows[row_id]["ass_updated_at"] or ""))
-    snapshot = attempts[latest]
-    if snapshot.get("selection_mode") == "auto":
-        # 自動参照を手動で選んだサンプルとして復元しない。
-        return {"items": [], "stale": []}
+    if published_auto:
+        # 再生成の失敗・見送り時も、チェックは公開中の版に合わせる。
+        latest, snapshot = published_auto
+    else:
+        if not attempts:
+            return {"items": [], "stale": []}
+        latest = max(attempts, key=lambda row_id: str(attempts[row_id].get("requested_at") or rows[row_id]["ass_updated_at"] or ""))
+        snapshot = attempts[latest]
+        if snapshot.get("selection_mode") == "auto":
+            return {"items": [], "stale": []}
     refs: dict[tuple[str, int], str | None] = {
         (latest, cue_id): snapshot.get("speech_generation") for cue_id in _own_sample_ids(snapshot)
     }
-    for sample in snapshot.get("samples") or []:
+    for sample in (() if published_auto else snapshot.get("samples") or []):
         if not isinstance(sample, dict) or sample.get("segment_no") is None:
             continue
         source_id, cue_id = sample.get("segment_id"), sample.get("cue_id")
@@ -3975,7 +3978,11 @@ class SubtitlePipeline:
                 clocks = []
             siblings, coverage = self._sibling_segments(connection, seg["session_id"])
             session_active = self._session_has_active_extended_ass(connection, seg["session_id"])
-            restore_samples = _restorable_samples(connection, seg["session_id"])
+            published = _parse_json_dict(seg["ass_published_snapshot_json"]) or {}
+            automatic = bool(seg["ass_path"] and seg["ass_kind"] == "extended" and published.get("selection_mode") == "auto")
+            restore_samples = _restorable_samples(
+                connection, seg["session_id"], published_auto=(segment_id, published) if automatic else None,
+            )
             gap_rows = connection.execute(
                 sa.select(collection_gaps).where(
                     collection_gaps.c.session_id == seg["session_id"], collection_gaps.c.gap_kind == "confirmed",
@@ -4048,7 +4055,6 @@ class SubtitlePipeline:
         overlapping_cues = _overlapping_cue_indices(speech_cues)
         speech_gen = speech_generation(seg) if speech_cues else None
         other_speakers = _other_speaker_cues(seg, speech_gen)
-        automatic = (_parse_json_dict(seg.get("ass_published_snapshot_json")) or {}).get("selection_mode") == "auto"
         blocked_map, suspect_map = (
             voice_marks(speech_gen) if (include_rows and voice_marks and speech_gen) else ({}, {})
         )

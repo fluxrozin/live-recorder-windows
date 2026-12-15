@@ -1,16 +1,16 @@
-{% import "_ui.html" as ui %}
 {% set seg = segment %}
 {% set comment, speech = srt_sources(seg, segment_comment_state) %}
 {% macro source(cell) %}<b{% if cell.recorded %} class="st ok"{% endif %}>{{ cell.text }}</b>{% endmacro %}
 {% set ext = extended_ass %}
 {% set pub = ext.published %}
 {% set att = ext.attempt %}
-{# 別のタブで選択を復元するための、録画で最新の試行のサンプル（所属区間の世代が一致するものだけ）。 #}
+{# 未編集時のサンプル。自動生成は開いている区間の公開版、手動は録画全体の最新試行。 #}
 {% set restore = restore_samples or {"items": [], "stale": []} %}
 {% set restore_items = [] %}
 {% for it in restore["items"] %}{% set _ = restore_items.append({"segment_id": it.segment_id, "segment_no": it.segment_no, "generation": it.generation, "cue_id": it.cue_id, "start_ms": it.start_ms, "end_ms": it.end_ms, "duration_ms": it.duration_ms, "start_label": it.start_ms|cue, "end_label": it.end_ms|cue, "overlaps": it.overlaps, "short": it.short, "excerpt": it.excerpt}) %}{% endfor %}
 <span hidden
   data-restore-samples='{{ restore_items|tojson }}'
+  data-restore-auto="{{ '1' if pub.exists and pub.snapshot and pub.snapshot.selection_mode == 'auto' else '0' }}"
   data-restore-stale="{{ restore["stale"]|join(",") }}"
   data-sample-segments='{{ siblings|tojson }}'
   data-saved-offset="{{ saved_offset }}"
@@ -57,33 +57,19 @@
   {% endif %}
 </div>
 
-{% if pub.exists and pub.snapshot and pub.snapshot.auto_selection %}
-{% set info = pub.snapshot.auto_selection %}
-<div class="notice notice-info" data-auto-ass>
-  <div class="actions">
+{% set auto_attempt = att.snapshot and att.snapshot.selection_mode == "auto" %}
+{% if pub.exists or auto_attempt %}
+<div class="actions ass-overview">
+  {% if pub.exists and pub.snapshot and pub.snapshot.auto_selection %}
     <strong>自動生成の拡張ASS</strong>
-    <span class="num">自動選択の信頼度 {{ "%.1f"|format(info.score) }} / 100</span>
-  </div>
-  <div class="sub">登録音声との一致度 {{ info.profile }} 点・発話同士の一致度 {{ info.pair }} 点。最も低い類似度を100点換算した目安で、本人である確率ではありません。</div>
-</div>
-{% elif pub.exists and pub.snapshot and pub.snapshot.selection_mode == "manual" %}
-<p class="sub">公開中の拡張ASSは手動で選んだ音声を使用しています。</p>
-{% endif %}
-{% if att.snapshot and att.snapshot.selection_mode == "auto" and att.state in ("pending", "running", "blocked", "failed") %}
-<p class="sub" role="status">本人音声の自動選択・拡張ASSの自動生成：{{ att.state|ext_ass }}{% if att.error %}（{{ att.error }}）{% endif %}</p>
-{% endif %}
-{% if ext.can_generate and not ext.session_active and seg.ass_state not in ("pending", "running") %}
-<div class="actions">
-  {% if voice.status.state == "ready" %}
-    {{ ui.auto_ass(seg, voice) }}
-  {% elif voice.profile_id %}
-    <span class="sub">自動選択には、利用可能な本人音声があと{{ voice.status.required - voice.status.usable }}件必要です。</span>
-  {% elif voice.streamer_id %}
-    <span class="sub">自動選択には<a href="/streamers/{{ voice.streamer_id }}">配信者プロファイルの設定</a>が必要です。</span>
+    <span class="num">自動選択の信頼度 {{ "%.1f"|format(pub.snapshot.auto_selection.score) }} / 100</span>
+  {% elif pub.exists and pub.snapshot and pub.snapshot.selection_mode == "manual" %}
+    <span class="sub">手動で選んだ音声による拡張ASS</span>
   {% endif %}
-  {% if pub.exists or (att.snapshot and att.snapshot.selection_mode == "auto") %}
-    <a class="btn btn-sm" data-manual-redo href="/recordings/{{ segment.session_id }}/timeline?seg={{ segment_id }}#manual-samples">手動で選び直す</a>
+  {% if auto_attempt and att.state in ("pending", "running", "blocked", "failed") %}
+    <span class="sub" role="status">自動生成の最新試行：{{ att.state|ext_ass }}</span>
   {% endif %}
+  <button type="button" class="btn btn-sm" data-edit-ass>確認・編集</button>
 </div>
 {% endif %}
 {% if ext_coverage.generated and ext_coverage.missing %}

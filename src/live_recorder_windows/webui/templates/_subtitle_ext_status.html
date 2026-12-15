@@ -1,3 +1,4 @@
+{% import "_ui.html" as ui %}
 {% set ext = extended_ass %}
 {% set pub = ext.published %}
 {% set att = ext.attempt %}
@@ -11,6 +12,29 @@
   {% if ext.sample_marks %}
   <ul hidden>{% for item in ext.sample_marks %}<li data-sample-issue="{{ item.segment_id }}:{{ item.cue_id }}" data-issue-label="公開版で{{ "除外" if item.excluded else "品質異常" }}：{{ item.reason }}"></li>{% endfor %}</ul>
   {% endif %}
+  {% if pub.exists and pub.snapshot and pub.snapshot.auto_selection %}
+  {% set info = pub.snapshot.auto_selection %}
+  <div data-auto-ass>
+    <strong>自動生成の拡張ASS</strong>
+    <dl class="ext-result">
+      <div><dt>自動選択の信頼度</dt><dd class="num"><strong>{{ "%.1f"|format(info.score) }} / 100</strong></dd></div>
+      <div><dt>登録音声との一致度</dt><dd class="num">{{ "%.1f"|format(info.profile) }} 点</dd></div>
+      <div><dt>発話同士の一致度</dt><dd class="num">{{ "%.1f"|format(info.pair) }} 点</dd></div>
+    </dl>
+    <p class="sub">公開版の発話で最も低い類似度を100点換算した目安です。本人である確率ではありません。</p>
+  </div>
+  {% elif pub.exists and pub.snapshot and pub.snapshot.selection_mode == "manual" %}
+  <p class="sub">公開中の拡張ASSは手動で選んだ音声を使用しています。</p>
+  {% endif %}
+  {% if ext.can_generate and not ext.session_active and segment.ass_state not in ("pending", "running") %}
+    {% if voice.status.state == "ready" %}
+    <div class="actions">{{ ui.auto_ass(segment, voice) }}</div>
+    {% elif voice.profile_id %}
+    <p class="sub">自動選択には、利用可能な本人音声があと{{ voice.status.required - voice.status.usable }}件必要です。</p>
+    {% elif voice.streamer_id %}
+    <p class="sub">自動選択には<a href="/streamers/{{ voice.streamer_id }}">配信者プロファイルの設定</a>が必要です。</p>
+    {% endif %}
+  {% endif %}
   {# 完全版を保護して部分結果を公開しなかったときは、公開中の版を試行と並べて示す。 #}
   {% if ext.protected_existing_complete %}
   <p class="sub"><strong>公開中の拡張ASS：</strong>完全版（{{ pub.published_at|dt }}）{{ sample_refs(pub.snapshot) }}</p>
@@ -18,7 +42,7 @@
   {# 成功して公開された試行は状態チップと時系列で分かるため、出さない。 #}
   {% if att.error or att.state not in ("none", "completed") %}
   <p class="sub">
-    <strong>最新試行：</strong>{{ att.state|ext_ass }}{% if att.updated_at %}（{{ att.updated_at|dt }}）{% endif %}{{ sample_refs(att.snapshot) }}{% if ext.protected_existing_complete %} · <strong>既存の完全版を保護しているため未公開</strong>{% endif %}{% if att.error %} · 理由：{{ att.error }}{% endif %}
+    <strong>{% if att.snapshot and att.snapshot.selection_mode == "auto" %}自動生成の{% endif %}最新試行：</strong>{{ att.state|ext_ass }}{% if att.updated_at %}（{{ att.updated_at|dt }}）{% endif %}{{ sample_refs(att.snapshot) }}{% if ext.protected_existing_complete %} · <strong>既存の完全版を保護しているため未公開</strong>{% endif %}{% if att.error %} · 理由：{{ att.error }}{% endif %}
   </p>
   {# 公開された試行の条件は上の公開版と同じなので、公開に至っていない試行だけに出す。 #}
   {% if att.snapshot and (att.state not in ("completed", "partial") or ext.protected_existing_complete) %}

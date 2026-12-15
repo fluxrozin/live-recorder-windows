@@ -48,7 +48,8 @@ from live_recorder_windows.profile_worker import (
 from live_recorder_windows.subtitles import extended_ass_generation
 from live_recorder_windows.voice_profiles import MIN_SAMPLES, OVERLAP_LIMIT, VoiceError
 from test_db_backup import _revision, _root
-from test_extended_ass_stage2 import _make_service, _seed_segment
+from test_extended_ass_stage2 import _make_service, _restore_attrs, _seed_segment
+from test_review_b_fixes import _serve
 from test_subtitle_cancel import _fake_media
 
 SEGMENT = "b" * 32
@@ -119,7 +120,16 @@ def _add_streamer(engine, *, platform="twitcasting", account="streamer-s2", name
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    service, engine, recording = _make_service(tmp_path, 18261)
+    yield from _voice_env(tmp_path, monkeypatch, 18261)
+
+
+@pytest.fixture
+def browser_env(tmp_path, monkeypatch, browser_port):
+    yield from _voice_env(tmp_path, monkeypatch, browser_port)
+
+
+def _voice_env(tmp_path, monkeypatch, port):
+    service, engine, recording = _make_service(tmp_path, port)
     _video, generation, _ = _seed_segment(engine, recording, srt_text=SRT)
     streamer_id = _add_streamer(engine)
     worker = _Worker()
@@ -185,7 +195,14 @@ def test_default_automatic_publish_and_manual_redo(env, monkeypatch):
     detail = client.get(f"/recordings/{'a' * 32}").text
     assert "拡張・自動生成" in detail and f"{info['score']:.1f} / 100" in detail
     html = client.get(url).text
-    assert "自動生成の拡張ASS" in html and "手動で選び直す" in html and f"{info['score']:.1f} / 100" in html
+    assert "自動生成の拡張ASS" in html and "確認・編集" in html and f"{info['score']:.1f} / 100" in html
+    status = f"/partials/recordings/{'a' * 32}/timeline/status?seg={SEGMENT}"
+    overview = client.get(status).text
+    assert "data-request-auto-ass" not in overview and "発話同士の一致度" not in overview
+    assert 'data-restore-auto="1"' in overview
+    assert [item["cue_id"] for item in _restore_attrs(overview)[0]] == [1, 2, 3, 4, 5]
+    panel = client.get(status + "&part=ext").text
+    assert "data-request-auto-ass" in panel and "発話同士の一致度" in panel and "本人である確率ではありません" in panel
     pipe.request_extended_ass(SEGMENT, speech_generation_id=published["speech_generation"], cue_ids=[2, 3, 4])
     assert pipe._run_extended_ass_for_segment(SEGMENT)["ass_state"] == "completed"
     row = _segment_row(engine)
@@ -193,8 +210,97 @@ def test_default_automatic_publish_and_manual_redo(env, monkeypatch):
     assert manual["selection_mode"] == "manual" and "auto_selection" not in manual
     assert "selection_mode=manual" in Path(row.ass_path).read_text(encoding="utf-8-sig")
     assert "data-auto-ass" not in client.get(url).text
+    assert 'data-restore-auto="0"' in client.get(status).text
     pipe._queue_auto_extended_ass(SEGMENT, published["speech_generation"])
     assert _segment_row(engine).ass_state == "completed" and _sample_count(engine) == 10
+
+
+def test_auto_samples_follow_publication_and_transcript_generation(env, monkeypatch):
+    service, engine, *_ = env
+    _start_automatic(env, monkeypatch)
+    pipe = service.subtitles
+    assert pipe._run_extended_ass_for_segment(SEGMENT)["ass_state"] == "completed"
+    published = json.loads(_segment_row(engine).ass_published_snapshot_json)
+    # 未公開の試行の選択は引き継がない。
+    failed = {**published, "samples": [], "cue_ids": [1]}
+    with engine.begin() as conn:
+        conn.execute(segments.update().where(segments.c.id == SEGMENT).values(
+            ass_state="failed", ass_attempt_snapshot_json=json.dumps(failed),
+        ))
+    client = TestClient(service.app, base_url="http://127.0.0.1:18261")
+    status = f"/partials/recordings/{'a' * 32}/timeline/status?seg={SEGMENT}"
+    assert [row["cue_id"] for row in _restore_attrs(client.get(status).text)[0]] == [1, 2, 3, 4, 5]
+    with engine.begin() as conn:
+        conn.execute(segments.update().where(segments.c.id == SEGMENT).values(transcript_generation="9-9"))
+    assert _restore_attrs(client.get(status).text) == ([], "1")
+
+
+def test_auto_sample_panel_editing(browser_env, browser_port, monkeypatch):
+    from playwright.sync_api import Error, expect, sync_playwright
+
+    service, *_ = browser_env
+    _start_automatic(browser_env, monkeypatch)
+    assert service.subtitles._run_extended_ass_for_segment(SEGMENT)["ass_state"] == "completed"
+    server, thread = _serve(service)
+    try:
+        with sync_playwright() as p:
+            for channel in ("chrome", "msedge", None):
+                try:
+                    browser = p.chromium.launch(channel=channel)
+                    break
+                except Error:
+                    continue
+            else:
+                pytest.skip("No Playwright Chromium/Chrome/Edge browser available")
+            page = browser.new_page()
+            errors = []
+            page.on("pageerror", lambda exc: errors.append(str(exc)))
+            url = f"http://127.0.0.1:{browser_port}/recordings/{'a' * 32}/timeline?seg={SEGMENT}"
+            page.goto(url + "&view=extended")
+            panel = page.locator('[data-work-pane="ass"]')
+            edit = page.locator("[data-edit-ass]")
+            expect(panel).to_be_hidden()
+            edit.press("Enter")
+            expect(page.locator('[data-work-tab="ass"]')).to_be_focused()
+            expect(edit).to_be_hidden()
+            expect(panel.locator("[data-request-auto-ass]")).to_be_visible()
+            expect(panel.locator(".sample-item .flag", has_text="自動選択")).to_have_count(5)
+            panel.locator("[data-request-auto-ass]").click()
+            expect(page.locator("#voice-confirm-dialog [data-default-focus]")).to_be_focused()
+            page.keyboard.press("Escape")
+            page.goto(url)
+            rows = page.locator(".table-cues input[data-sample-toggle]:checked")
+            expect(rows).to_have_count(5)
+            page.locator('[data-work-tab="voice"]').click()
+            expect(rows).to_have_count(0)
+            page.locator('[data-work-tab="ass"]').click()
+            rows.first.uncheck()
+            page.reload()
+            expect(rows).to_have_count(4)
+            panel.locator("[data-reset-auto]").click()
+            page.keyboard.press("Escape")
+            expect(rows).to_have_count(4)
+            page.locator("[data-sample-clear]").click()
+            page.reload()
+            expect(rows).to_have_count(0)
+            panel.locator("[data-reset-auto]").click()
+            expect(rows).to_have_count(5)
+            panel.locator('[data-use-toggle="ass"][data-cue="1"]').click()
+            with page.expect_response(f"**/api/v1/segments/{SEGMENT}/ass") as response:
+                panel.get_by_role("button", name="選択したサンプルで再生成").click()
+            assert response.value.status == 202
+            assert [item["cue_id"] for item in response.value.request.post_data_json["samples"]] == [2, 3, 4, 5]
+            assert service.subtitles._run_extended_ass_for_segment(SEGMENT)["ass_state"] == "completed"
+            # 直接実行では常駐ワーカーの finally を通らないため、同じ完了通知を送る。
+            service.events.notify("speech", "history", "dashboard", "system")
+            expect(panel.locator("[data-auto-ass]")).to_have_count(0)
+            expect(panel.locator(".sample-item .flag", has_text="自動選択")).to_have_count(0)
+            expect(rows).to_have_count(4)
+            assert not errors
+            browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
 
 
 def _auto_request(service, row):
@@ -390,7 +496,8 @@ def test_automatic_keeps_standard(env, monkeypatch, case):
     assert _segment_row(engine).ass_kind == "standard" and Path(row.ass_path).read_bytes() == before
     client = TestClient(service.app, base_url="http://127.0.0.1:18261")
     html = client.get(f"/recordings/{'a' * 32}/timeline?seg={SEGMENT}").text
-    assert "手動で選び直す" in html and "data-auto-ass" not in html
+    assert "確認・編集" in html and "data-auto-ass" not in html
+    assert _restore_attrs(html) == ([], "")
 
 
 def _wait_candidates(voices, generation) -> dict:
