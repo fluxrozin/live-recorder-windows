@@ -10,6 +10,9 @@
   {% if pub.exists %}
   {# 公開版の条件と生成結果。作業パネルでは繰り返さない。版と参照サンプルはDBから、ほかは照合できたファイルから出す。 #}
   <dl class="kv2 ext-summary" aria-label="表示中の拡張ASSの条件">
+    {% if pub.snapshot and pub.snapshot.auto_selection %}
+    <div><dt>生成方法</dt><dd>自動生成（本人音声の自動選択・信頼度 {{ pub.snapshot.auto_selection.score }} / 100）</dd></div>
+    {% endif %}
     <div><dt>公開版</dt><dd><strong>{{ "部分版" if pub.kind == "partial" else "完全版" }}</strong>（{{ pub.published_at|dt }}）</dd></div>
     {% if pub.snapshot and (pub.snapshot.samples or pub.snapshot.cue_ids) %}<div><dt>参照サンプル</dt><dd>{% for s in (pub.snapshot.samples or []) %}{% if not loop.first %}, {% endif %}{% if s.segment_no %}区間{{ s.segment_no }} {% endif %}cue#{{ s.cue_id }}{% else %}{% for cid in pub.snapshot.cue_ids %}{% if not loop.first %}, {% endif %}cue#{{ cid }}{% endfor %}{% endfor %}</dd></div>{% endif %}
     {% if head.sample_issues %}<div><dt>{{ "除外サンプル" if head.sample_issues[0].excluded else "品質異常" }}</dt><dd><ul>

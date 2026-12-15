@@ -124,6 +124,7 @@ class ExtendedAssMeta:
     wall_ended_at: str | None = None
     # True：品質異常のサンプルを参照から外し、残りのサンプルで判定した（対象候補は抑制していない）
     sample_issues_excluded: bool = False
+    auto_selection: dict | None = None
     adopted_stages: list[str] = field(default_factory=lambda: [
         "vad_osd(pyannote-seg-3)",
         "speaker_embedding(wespeaker-resnet34-lm)",
@@ -263,7 +264,9 @@ def _header_comments(meta: ExtendedAssMeta, speech_events: list[ExtendedSpeechEv
         "; 解析方針（最初に適用する）",
         "; llm_rules: 分析の主根拠は発話とコメントの内容、会話の流れ。Name 列の話者ラベル、st・so、話者推定の集計は機械推定の補助情報として扱う。",
         "; llm_rules: 発話者は、呼びかけや名前、一人称や口調、話題の継続、コメントへの返答、前後の受け答えなど、内容と文脈から判断する。ラベルは手がかりや裏付けにとどめる。",
-        "; llm_rules: ラベルと内容・文脈が食い違うときは内容・文脈を優先する。T01:sample（利用者が選んだ参照）以外のラベルだけを根拠に、人物や発話の帰属を断定しない。",
+        ("; llm_rules: T01:sample も自動選択した未確認の参照。ラベルだけを根拠に、人物や発話の帰属を断定しない。"
+         if meta.auto_selection else
+         "; llm_rules: ラベルと内容・文脈が食い違うときは内容・文脈を優先する。T01:sample（利用者が選んだ参照）以外のラベルだけを根拠に、人物や発話の帰属を断定しない。"),
         "; llm_rules: UNK は機械推定で話者が決まらなかった発話で、別人の証拠ではない（short=1 も同じ）。UNK の話者は内容・文脈で判断し、消去法や集計の件数では決めない。",
         "; llm_rules: 他話者と推定された発話が少なくても、UNK には対象話者本人の発話が多く含まれ得る。",
         "; llm_rules: 文脈から判断した帰属は推定として根拠を添える。内容・文脈でも決められない発話は話者未確定のまま扱う。",
@@ -279,8 +282,19 @@ def _header_comments(meta: ExtendedAssMeta, speech_events: list[ExtendedSpeechEv
         "; speech_from_last_good は前回正常版の音声SRTを使ったかを示す。",
         f"; speech_generation={_escape_header_value(meta.speech_generation)} speech_from_last_good={'true' if meta.speech_from_last_good else 'false'}",
         f"; reference_samples={_escape_header_value(sample_desc)}",
-        "; legend_sample: reference_samples は利用者が選択した一覧。別区間から選んだサンプルや参照から除外されたサンプルも含む。",
     ]
+    if meta.auto_selection:
+        info = meta.auto_selection
+        lines.extend([
+            "; selection_mode=auto 自動生成の拡張ASS（本人音声を自動選択）",
+            f"; selection_confidence={info['score']:.1f} profile_min={info['profile']:.1f} pair_min={info['pair']:.1f}",
+            "; legend_sample: reference_samples は自動選択。信頼度は登録音声との類似度と発話間の類似度の最低値を100点換算した目安。本人である確率ではない。",
+        ])
+    else:
+        lines.extend([
+            "; selection_mode=manual",
+            "; legend_sample: reference_samples は利用者が選択した一覧。別区間から選んだサンプルや参照から除外されたサンプルも含む。",
+        ])
     if any(s.get("segment_no") is not None for s in meta.samples):
         lines.append("; reference_samples_source=segN:cue#M は同じ録画の別区間Nのサンプル。時刻は参照元区間の媒体時刻。")
     lines.extend([

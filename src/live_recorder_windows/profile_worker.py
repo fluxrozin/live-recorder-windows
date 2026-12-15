@@ -142,6 +142,70 @@ def _order_candidates(checks: list[tuple[int, float, bool]]) -> dict:
     return {"cue_ids": groups[0] + groups[1] + groups[2], "peak_ids": peaks, "switch_ids": switches}
 
 
+def _candidate_spans(cues, overlap, frame_ms):
+    spans = [
+        (int(cue["index"]), int(cue["start_ms"]), int(cue["end_ms"]))
+        for cue in cues
+        if CANDIDATE_MIN_MS <= int(cue["end_ms"]) - int(cue["start_ms"]) <= CANDIDATE_MAX_MS
+        and _overlap_ratio(overlap, frame_ms, int(cue["start_ms"]), int(cue["end_ms"])) < CANDIDATE_MAX_OVERLAP
+    ]
+    if len(spans) > CLUSTER_MAX_CUES:
+        picks = np.unique(np.linspace(0, len(spans) - 1, CLUSTER_MAX_CUES).round().astype(int))
+        spans = [spans[int(i)] for i in picks]
+    return spans
+
+
+def _top_candidates(vectors, centroid):
+    return sorted(
+        ((float(np.dot(vector, centroid)), cue_id) for cue_id, vector in vectors.items()),
+        key=lambda item: (-item[0], item[1]),
+    )[:CANDIDATE_LIMIT]
+
+
+def select_references(cues, profile, vectors, speech_ms, overlap, frame_ms, switches):
+    """拡張ASSの全体解析を再利用する。最大件数を優先し、同数なら類似度順で最初に成立する組を返す。"""
+    excluded = set(profile["excluded"])
+    spans = _candidate_spans((c for c in cues if c["index"] not in excluded), overlap, frame_ms)
+    bounds = {i: (b, e) for i, b, e in spans if i in vectors}
+    ranked = _top_candidates({i: vectors[i] for i in bounds}, decode_vector(profile["centroid"]))
+    scores = {}
+    for score, i in ranked:
+        b, e = bounds[i]
+        if (score >= 0.50 and speech_ms[i] >= 500 and not any(b < t < e for t in switches)
+                and _peak_overlap(overlap, frame_ms, b, e) < CANDIDATE_MAX_OVERLAP):
+            scores[i] = score
+    pairs = {
+        (i, j): float(np.dot(vectors[i], vectors[j]))
+        for i in scores for j in scores if i != j and abs(bounds[i][0] - bounds[j][0]) >= 60_000
+    }
+
+    def find(options, left, total):
+        if not left:
+            return [] if total >= 10_000 else None
+        if len(options) < left:
+            return None
+        for pos, i in enumerate(options):
+            b, e = bounds[i]
+            if total + e - b <= 30_000:
+                rest = [j for j in options[pos + 1:] if pairs.get((i, j), -1) >= 0.35]
+                tail = find(rest, left - 1, total + e - b)
+                if tail is not None:
+                    return [i, *tail]
+        return None
+
+    for size in (5, 4, 3):
+        ids = find(list(scores), size, 0)
+        if ids:
+            # 一致度の下限を100点換算。正解確率ではない。
+            profile_min = min(scores[i] for i in ids)
+            pair_min = min(pairs[i, j] for i in ids for j in ids if i != j)
+            return ids, {
+                "profile": round(100 * min(1.0, profile_min), 1),
+                "pair": round(100 * min(1.0, pair_min), 1),
+            }
+    return [], None
+
+
 def run_rank(
     wav_path: Path, request: dict, *, pyannote_fn=_run_pyannote_timeline_with_switches, embed_fn=_extract_embeddings,
 ) -> dict:
@@ -152,23 +216,12 @@ def run_rank(
     duration = wav_duration_ms(wav_path)
     with _shared_sessions():
         _speech, overlap, frame_ms, switches = pyannote_fn(wav_path, pyannote_file, duration)
-        spans = [
-            (int(cue["index"]), int(cue["start_ms"]), int(cue["end_ms"]))
-            for cue in request["cues"]
-            if CANDIDATE_MIN_MS <= int(cue["end_ms"]) - int(cue["start_ms"]) <= CANDIDATE_MAX_MS
-            and _overlap_ratio(overlap, frame_ms, int(cue["start_ms"]), int(cue["end_ms"])) < CANDIDATE_MAX_OVERLAP
-        ]
-        if len(spans) > CLUSTER_MAX_CUES:
-            picks = np.unique(np.linspace(0, len(spans) - 1, CLUSTER_MAX_CUES).round().astype(int))
-            spans = [spans[int(i)] for i in picks]
+        spans = _candidate_spans(request["cues"], overlap, frame_ms)
         vectors = embed_fn(wav_path, wespeaker_file, spans) if spans else {}
-    ranked = sorted(
-        ((float(np.dot(vector, centroid)), cue_id) for cue_id, vector in vectors.items()),
-        key=lambda item: (-item[0], item[1]),
-    )
+    ranked = _top_candidates(vectors, centroid)
     bounds = {cue_id: (start, end) for cue_id, start, end in spans}
     checks = []
-    for _, cue_id in ranked[:CANDIDATE_LIMIT]:
+    for _, cue_id in ranked:
         start, end = bounds[cue_id]
         checks.append((cue_id, _peak_overlap(overlap, frame_ms, start, end), any(start < t < end for t in switches)))
     return {**_order_candidates(checks), "compared": len(vectors)}

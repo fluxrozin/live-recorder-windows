@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -315,7 +316,7 @@ class VoiceProfiles:
         self.events.notify("streamers", "speech")
 
     def unlink(self, streamer_id: int) -> None:
-        with self.engine.begin() as connection:
+        with self._store_lock, self.engine.begin() as connection:
             connection.execute(streamers.update().where(streamers.c.id == streamer_id).values(speaker_profile_id=None))
         self.events.notify("streamers", "speech")
 
@@ -862,6 +863,38 @@ class VoiceProfiles:
         self.events.notify("speech")
 
     # ------------------------------------------------------------------ 候補の提示
+
+    @contextmanager
+    def automatic_reference(self, seg, snapshot, halt):
+        """字幕ワーカーが声の処理枠を取得してから、固定した登録先・版の重心だけを渡す。"""
+        while not self._job.acquire(timeout=0.25):
+            if halt.is_set() or self._stop.is_set():
+                raise VoiceError(409, "本人音声の自動選択を中止しました")
+        try:
+            self._require_idle_storage()
+            with self.engine.connect() as connection:
+                connection.exec_driver_sql("BEGIN")
+                fresh, _, profile = self._segment_target(connection, seg.id, snapshot["speech_generation"])
+                if (profile.id != snapshot["profile_id"] or profile.version != snapshot["profile_version"]
+                        or (fresh.volume_id, fresh.file_id) != (seg.volume_id, seg.file_id)):
+                    raise VoiceError(409, "録画または配信者プロファイルが変更されました")
+                rows = [r for r in self._sample_rows(connection, profile.id) if _is_current(r)]
+            if len(rows) < MIN_SAMPLES or self._deletion_recorded(seg.session_id) or halt.is_set() or self._stop.is_set():
+                raise VoiceError(409, "本人音声の自動選択を開始できません")
+            cues = read_transcript(fresh)
+            known = {(r.source_start_ms, r.source_end_ms) for r in rows if r.source_segment_id == seg.id}
+            excluded = _overlapping_cue_indices(cues) | {
+                c["index"] for c in cues if (c["start_ms"], c["end_ms"]) in known
+            }
+            yield {"centroid": encode_vector(_centroid([_vector(r) for r in rows])), "excluded": sorted(excluded)}
+        finally:
+            self._job.release()
+
+    def auto_binding_current(self, segment_id, snapshot):
+        state = self.segment_state(segment_id)
+        return (state["status"]["state"] == "ready" and all(
+            state[key] == snapshot[key] for key in ("profile_id", "profile_version")
+        ) and state["generation"] == snapshot["speech_generation"])
 
     def start_candidates(self, segment_id: str, generation: str) -> dict:
         """プロファイルに近い候補の抽出と並べ替えを背景で1件だけ始める。"""

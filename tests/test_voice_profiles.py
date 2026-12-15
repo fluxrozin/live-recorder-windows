@@ -1,9 +1,12 @@
-"""配信者プロファイル（段階1：候補の提示）の検証。推論と音声切り出しは差し替え、実音声・実モデルは使わない。"""
+"""配信者プロファイルの候補提示と自動選択。推論と音声切り出しは差し替え、実音声・実モデルは使わない。"""
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
+import subprocess
+import sys
 import time
 import wave
 from contextlib import closing
@@ -24,6 +27,7 @@ from live_recorder_windows.database import (
     streamers,
 )
 from live_recorder_windows.extended_ass_audio import evaluate_sample_quality
+from live_recorder_windows.extended_ass_worker import run_worker_pipeline
 from live_recorder_windows.files import session_work_lock
 from live_recorder_windows.maintenance import (
     create_backup,
@@ -39,10 +43,12 @@ from live_recorder_windows.profile_worker import (
     run_overlap,
     run_overlap_timeline,
     run_rank,
+    select_references,
 )
 from live_recorder_windows.voice_profiles import MIN_SAMPLES, OVERLAP_LIMIT, VoiceError
 from test_db_backup import _revision, _root
 from test_extended_ass_stage2 import _make_service, _seed_segment
+from test_subtitle_cancel import _fake_media
 
 SEGMENT = "b" * 32
 SRT = "".join(
@@ -124,6 +130,160 @@ def env(tmp_path, monkeypatch):
     finally:
         service.voices.stop()
         engine.dispose()
+
+
+def _segment_row(engine):
+    with engine.connect() as connection:
+        return connection.execute(sa.select(segments).where(segments.c.id == SEGMENT)).one()
+
+
+def _start_automatic(env, monkeypatch, *, count=10, gap=65_000):
+    service, engine, streamer, generation, _ = env
+    profile = service.voices.create(None, streamer)
+    service.voices.register(SEGMENT, generation, list(range(1, count + 1)), profile)
+    service.settings["subtitles"]["speech"]["speech_device"] = "cpu"
+    _fake_media(monkeypatch)
+    with engine.begin() as connection:
+        connection.execute(segments.update().where(segments.c.id == SEGMENT).values(
+            speech_state="pending", duration_ms=340_000,
+        ))
+    cues = [{"start_ms": i * gap + 1000, "end_ms": i * gap + 5000, "text": f"発話{i}"} for i in range(5)]
+    pipe = service.subtitles
+    pipe.transcribe_fn = lambda *_: ("completed", cues, "")
+
+    def worker(video, request):
+        output = run_worker_pipeline(
+            video, request,
+            pyannote_fn=lambda *_: (np.ones(3400), np.zeros(3400), 100, []),
+            embed_fn=lambda _wav, _model, spans: {i: _vector(1) for i, *_ in spans},
+            reasr_fn=lambda *a, **kw: [],
+        )
+        return "ok", output, ""
+
+    pipe.extended_ass_worker_fn = worker
+    pipe._start_speech_or_wait(SEGMENT)
+    return _segment_row(engine)
+
+
+def test_default_automatic_publish_and_manual_redo(env, monkeypatch):
+    service, engine, *_ = env
+    row = _start_automatic(env, monkeypatch)
+    assert (row.ass_kind, row.ass_state) == ("standard", "pending"), (row.speech_error, row.ass_error)
+    pipe = service.subtitles
+    assert pipe._run_extended_ass_for_segment(SEGMENT)["ass_state"] == "completed"
+    row = _segment_row(engine)
+    published = json.loads(row.ass_published_snapshot_json)
+    assert published["selection_mode"] == "auto" and sorted(published["cue_ids"]) == [1, 2, 3, 4, 5]
+    info = published["auto_selection"]
+    assert 50 <= info["score"] == info["profile"] < info["pair"] == 100
+    assert "centroid" not in row.ass_published_snapshot_json + row.ass_attempt_snapshot_json
+    ass = Path(row.ass_path).read_text(encoding="utf-8-sig")
+    assert "自動生成の拡張ASS" in ass and f"selection_confidence={info['score']:.1f}" in ass
+    client = TestClient(service.app, base_url="http://127.0.0.1:18261")
+    url = f"/recordings/{'a' * 32}/timeline?seg={SEGMENT}"
+    detail = client.get(f"/recordings/{'a' * 32}").text
+    assert "拡張・自動生成" in detail and f"{info['score']:.1f} / 100" in detail
+    html = client.get(url).text
+    assert "自動生成の拡張ASS" in html and "手動で選び直す" in html and f"{info['score']:.1f} / 100" in html
+    pipe.request_extended_ass(SEGMENT, speech_generation_id=published["speech_generation"], cue_ids=[2, 3, 4])
+    assert pipe._run_extended_ass_for_segment(SEGMENT)["ass_state"] == "completed"
+    row = _segment_row(engine)
+    manual = json.loads(row.ass_published_snapshot_json)
+    assert manual["selection_mode"] == "manual" and "auto_selection" not in manual
+    assert "selection_mode=manual" in Path(row.ass_path).read_text(encoding="utf-8-sig")
+    assert "data-auto-ass" not in client.get(url).text
+    pipe._queue_auto_extended_ass(SEGMENT, published["speech_generation"])
+    assert _segment_row(engine).ass_state == "completed" and _sample_count(engine) == 10
+
+
+def test_automatic_selection_backtracks_and_filters():
+    # 先頭の発話は2・3と両立しない。最大件数が取れる2〜6を優先する。
+    starts = [30_000, 0, 60_000, 120_000, 180_000, 240_000]
+    cues = [{"index": i, "start_ms": t, "end_ms": t + 4000} for i, t in enumerate(starts, 1)]
+    profile = {"centroid": encode_vector(_vector(1)), "excluded": []}
+    vectors = {i: _vector(1) for i in range(1, 7)}
+    overlap = np.zeros(2500)
+    speech = dict.fromkeys(vectors, 500)
+
+    def choose(*switches):
+        return select_references(cues, profile, vectors, speech, overlap, 100, switches)
+
+    assert choose()[0] == [2, 3, 4, 5, 6]
+    profile["excluded"] = [1]
+    overlap[600:604] = 1  # 発話全体は10%だが先頭1秒の重なりが40%
+    assert choose(1000)[0] == [4, 5, 6]
+    speech[4] = 499
+    assert choose(1000) == ([], None)
+    speech[4] = 500
+    vectors[4] = _vector(1, own=False)
+    assert choose(1000) == ([], None)
+
+
+def test_automatic_pair_agreement_limits_confidence():
+    cues = [{"index": i, "start_ms": i * 60000, "end_ms": i * 60000 + 4000} for i in range(3)]
+    a, b = np.eye(2, 256, dtype=np.float32)
+    profile = {"centroid": encode_vector(a), "excluded": []}
+
+    def choose(cos):
+        delta = np.sqrt(1 - cos**2) * b
+        vectors = {0: a, 1: cos * a + delta, 2: cos * a - delta}
+        return select_references(cues, profile, vectors, dict.fromkeys(vectors, 4000), np.zeros(1300), 100, [])
+
+    assert choose(0.8) == ([], None)
+    assert choose(0.9) == ([0, 1, 2], {"profile": 90, "pair": 62})
+
+
+def test_automatic_centroid_uses_child_stdin_only(env, monkeypatch):
+    service, engine, *_ = env
+    row = _segment_row(engine)
+    real_popen = subprocess.Popen
+    centroid = encode_vector(_vector(1))
+
+    def child(cmd, **kwargs):
+        assert "centroid" not in Path(cmd[-2]).read_text(encoding="utf-8")
+        script = (
+            "import sys,json,pathlib;"
+            "data={'standard_events': [], 'length':len(sys.stdin.buffer.read(2048))};"
+            "pathlib.Path(sys.argv[1]).write_text(json.dumps(data))"
+        )
+        return real_popen([sys.executable, "-I", "-c", script, cmd[-1]], **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", child)
+    status, result, _ = service.subtitles._run_extended_ass_subprocess(
+        _Tools(), Path(row.path), {"auto_profile": {"centroid": centroid, "excluded": []}}, 10, auto_segment=row,
+    )
+    assert status == "ok" and result["length"] == len(centroid)
+
+
+@pytest.mark.parametrize("case", ["insufficient", "close", "unlinked", "version"])
+def test_automatic_keeps_standard(env, monkeypatch, case):
+    service, engine, streamer, *_ = env
+    row = _start_automatic(env, monkeypatch, count=9 if case == "insufficient" else 10,
+                           gap=10_000 if case == "close" else 65_000)
+    assert row.ass_kind == "standard"
+    if case == "insufficient":
+        assert row.ass_state == "completed"
+        return
+    before = Path(row.ass_path).read_bytes()
+    pipe = service.subtitles
+    if case == "version":
+        with engine.begin() as connection:
+            connection.execute(speaker_profiles.update().values(version=speaker_profiles.c.version + 1))
+        pipe.extended_ass_worker_fn = lambda *_: pytest.fail("登録版の変更後に推論を開始した")
+    if case == "unlinked":
+        worker = pipe.extended_ass_worker_fn
+
+        def unlink(*args):
+            result = worker(*args)
+            service.voices.unlink(streamer)
+            return result
+
+        pipe.extended_ass_worker_fn = unlink
+    assert pipe._run_extended_ass_for_segment(SEGMENT)["ass_state"] == "blocked"
+    assert _segment_row(engine).ass_kind == "standard" and Path(row.ass_path).read_bytes() == before
+    client = TestClient(service.app, base_url="http://127.0.0.1:18261")
+    html = client.get(f"/recordings/{'a' * 32}/timeline?seg={SEGMENT}").text
+    assert "手動で選び直す" in html and "data-auto-ass" not in html
 
 
 def _wait_candidates(voices, generation) -> dict:

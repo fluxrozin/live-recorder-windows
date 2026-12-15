@@ -52,6 +52,7 @@ from .subtitles import (
     EXTENDED_ASS_SAMPLE_SHORT_MS,
     TIMELINE_KINDS,
     TIMELINE_TAGS,
+    _parse_json_dict,
     extended_ass_coverage,
     read_transcript,
 )
@@ -1874,10 +1875,11 @@ class Web:
 
     def _annotate_voice_detail(self, detail: dict) -> None:
         job = self._active_voice_job()
-        if not job or job.get("session_id") != detail.get("id"):
-            return
         for part in detail.get("segments") or ():
-            if part.get("id") == job.get("segment_id"):
+            if part.get("ass_kind") == "extended":
+                snapshot = _parse_json_dict(part.get("ass_published_snapshot_json")) or {}
+                part["auto_selection"] = snapshot.get("auto_selection")
+            if job and job.get("session_id") == detail.get("id") and part.get("id") == job.get("segment_id"):
                 part["voice_activity"] = job["label"]
 
     # ------------------------------------------------------------ コメント

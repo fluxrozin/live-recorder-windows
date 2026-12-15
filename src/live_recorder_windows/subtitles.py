@@ -15,6 +15,7 @@ import threading
 import time
 import wave
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -348,6 +349,13 @@ def extended_ass_coverage(rows) -> dict:
     return {"generated": generated, "missing": [] if active else missing}
 
 
+def _own_samples(selected, segment_id):
+    return [
+        {key: item[key] for key in ("cue_id", "start_ms", "end_ms", "duration_ms", "overlaps_other_cue")}
+        for item in selected if item["segment_id"] == segment_id
+    ]
+
+
 def _own_sample_ids(snapshot: dict) -> list[int]:
     """試行の記録のうち、その区間自身の発話のサンプル（`segment_no` の無いもの。無ければ `cue_ids`）。"""
     ids = [
@@ -380,6 +388,9 @@ def _restorable_samples(connection, session_id: str) -> dict:
         return {"items": [], "stale": []}
     latest = max(attempts, key=lambda row_id: str(attempts[row_id].get("requested_at") or rows[row_id]["ass_updated_at"] or ""))
     snapshot = attempts[latest]
+    if snapshot.get("selection_mode") == "auto":
+        # 自動参照を手動で選んだサンプルとして復元しない。
+        return {"items": [], "stale": []}
     refs: dict[tuple[str, int], str | None] = {
         (latest, cue_id): snapshot.get("speech_generation") for cue_id in _own_sample_ids(snapshot)
     }
@@ -1250,6 +1261,7 @@ class SubtitlePipeline:
         self.transcribe_fn = transcribe_fn
         self.extended_ass_fn = extended_ass_fn
         self.extended_ass_worker_fn = extended_ass_worker_fn
+        self.voices = None
         self.migration_running = migration_running
         self.archive_control = archive_control
         self.work_dir = work_dir
@@ -1849,7 +1861,41 @@ class SubtitlePipeline:
             self.models.notify_activity_changed()
         # 中止した試行では統合ASSを作り直さない
         if res.get("speech_state") not in ("interrupted", "cancelled"):
-            self.run_ass_for_segment(seg_id)
+            standard = self.run_ass_for_segment(seg_id)
+            if (res.get("speech_state") == "completed" and standard.get("ass_state") in ("completed", "partial")
+                    and not standard.get("preserved_extended") and self.voices is not None):
+                self._queue_auto_extended_ass(seg_id, res.get("generation"))
+
+    def _queue_auto_extended_ass(self, seg_id, generation):
+        """文字起こし直後の標準版を残し、照合可能な区間だけを既存の拡張ASSキューへ送る。"""
+        if not generation or self._stop.is_set() or (self.migration_running and self.migration_running()):
+            return
+        voice = self.voices.segment_state(seg_id)
+        if voice["status"]["state"] != "ready" or generation != voice["generation"]:
+            return
+        with self.engine.connect() as connection:
+            session_id = connection.scalar(sa.select(segments.c.session_id).where(segments.c.id == seg_id))
+        if not session_id:
+            return
+        with self._session_lock(session_id):
+            if self._archive_deletion_recorded(session_id):
+                return
+            with self.engine.begin() as connection:
+                seg = connection.execute(sa.select(segments).where(segments.c.id == seg_id)).first()
+                if (not seg or seg.state != "valid" or seg.speech_state != "completed" or not seg.speech_cue_count
+                        or speech_generation(seg) != generation or seg.ass_attempt_kind != "standard"
+                        or seg.ass_kind != "standard" or not seg.ass_path or seg.ass_state not in ("completed", "partial")):
+                    return
+                snapshot = self._extended_ass_snapshot(seg, generation, [], [])
+                now = datetime.now(UTC).isoformat()
+                snapshot.update(selection_mode="auto", requested_at=now, profile_id=voice["profile_id"],
+                                profile_version=voice["profile_version"])
+                connection.execute(segments.update().where(segments.c.id == seg_id).values(
+                    ass_state="pending", ass_attempt_kind="extended", ass_attempt_id=uuid4().hex,
+                    ass_attempt_snapshot_json=json.dumps(snapshot), ass_updated_at=now,
+                    ass_allow_partial_overwrite=False, ass_duration_ms=None, ass_error=None,
+                ))
+            self._enqueue("extended_ass", seg_id)
 
     def _note_legacy_hold(self, session_id: str, seg_id: str, kind: str) -> None:
         """旧ASSの片付け待ちで生成を始められないとき、理由を区間に残す（状態は変えない）。"""
@@ -2038,7 +2084,7 @@ class SubtitlePipeline:
             values["speech_language"] = language
         if device is not None:
             values["speech_device"] = device
-        result = {"segment_id": seg.id, "speech_state": state, "cues": len(cues)}
+        result = {"segment_id": seg.id, "speech_state": state, "cues": len(cues), "generation": values["transcript_generation"]}
         try:
             if seg.speech_path:
                 if ready:
@@ -2783,10 +2829,7 @@ class SubtitlePipeline:
                     if target.id == seg_id:
                         attempt_id = attempt
                     # 自区間のサンプルは自区間の発話として、別区間のサンプルは元区間の録画からの切り出しとして使う
-                    own = [
-                        {key: item[key] for key in ("cue_id", "start_ms", "end_ms", "duration_ms", "overlaps_other_cue")}
-                        for item in selected if item["segment_id"] == target.id
-                    ]
+                    own = _own_samples(selected, target.id)
                     external = [
                         {"key": EXTERNAL_SAMPLE_KEY_BASE + index, **item}
                         for index, item in enumerate(selected, start=1) if item["segment_id"] != target.id
@@ -2893,6 +2936,7 @@ class SubtitlePipeline:
     def _extended_ass_snapshot(self, seg, generation: str, cue_ids: list[int], samples: list[dict]) -> dict:
         speech_cfg = self.settings["subtitles"]["speech"]
         return {
+            "selection_mode": "manual",
             "speech_generation": generation,
             "speech_from_last_good": seg.speech_state in ("failed", "blocked"),
             "cue_ids": cue_ids,
@@ -3011,7 +3055,7 @@ class SubtitlePipeline:
 
     def _run_extended_ass_subprocess(
         self, tools: MediaTools, video_path: Path, request_payload: dict, timeout: float,
-        *, cancel: threading.Event | None = None,
+        *, cancel: threading.Event | None = None, auto_segment=None,
     ) -> tuple[str, dict | None, str]:
         """全編16kHzモノラル中間WAVを1回抽出し、隔離子プロセスで案Aパイプラインを実行する。"""
         halt = _Halt(self._stop, cancel or threading.Event())
@@ -3022,10 +3066,16 @@ class SubtitlePipeline:
             out_file = base / "result.json"
             err_file = base / "stderr.txt"
             try:
-                tools.extract_wav(
-                    video_path, wav, min(timeout, 300.0), self.settings["recording"]["ffmpeg"]["log_level"],
-                    stop=halt,
-                )
+                with self._session_lock(auto_segment.session_id) if auto_segment is not None else nullcontext():
+                    if auto_segment is not None and (
+                        self._archive_deletion_recorded(auto_segment.session_id)
+                        or file_identity(video_path) != (int(auto_segment.volume_id), int(auto_segment.file_id))
+                    ):
+                        return "blocked", None, "録画の削除または変更により自動生成を中止しました"
+                    tools.extract_wav(
+                        video_path, wav, min(timeout, 300.0), self.settings["recording"]["ffmpeg"]["log_level"],
+                        stop=halt,
+                    )
             except MediaInterrupted:
                 return "interrupted", None, "停止要求により拡張ASS処理を中断しました"
             if halt.is_set():
@@ -3064,6 +3114,12 @@ class SubtitlePipeline:
                             clips.append({"key": int(item["key"]), "wav": str(clip)})
                         source_wav.unlink(missing_ok=True)
                 request_payload = {**request_payload, "external_samples": clips}
+            # 重心は固定長の標準入力だけで渡し、異常終了時にも一時JSONへ残さない。
+            centroid = None
+            if "auto_profile" in request_payload:
+                profile = dict(request_payload["auto_profile"])
+                centroid = profile.pop("centroid").encode("ascii")
+                request_payload = {**request_payload, "auto_profile": profile}
             req_file.write_text(json.dumps(request_payload, ensure_ascii=False), encoding="utf-8")
             job = Job()
             deadline = time.monotonic() + timeout
@@ -3072,11 +3128,15 @@ class SubtitlePipeline:
                     proc = subprocess.Popen(
                         [sys.executable, "-I", "-X", "utf8", "-m", "live_recorder_windows.extended_ass_worker",
                          str(wav), str(req_file), str(out_file)],
+                        stdin=subprocess.PIPE if centroid is not None else subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL, stderr=stderr_fp, env=child_environment(),
                         # 録画・コメント取得を優先させるため推論子は通常より低い優先度で動かす
                         creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS,
                     )
                     job.attach(proc)
+                    if centroid is not None:
+                        with proc.stdin:
+                            proc.stdin.write(centroid)
                     while proc.poll() is None:
                         if halt.is_set():
                             job.close()
@@ -3143,6 +3203,31 @@ class SubtitlePipeline:
         )
         return {"segment_id": seg_id, "ass_state": "failed", "error": USER_ABORTED_REASON}
 
+    def _apply_auto_selection(self, seg, snapshot, output, excluded):
+        """子から戻った参照を確定字幕と突き合わせ、公開用には番号・時刻と一致度だけを残す。"""
+        ids = output.get("auto_ids") or []
+        scores = output.get("auto_selection")
+        references = {event["cue_id"] for event in output.get("standard_events", []) if event.get("speaker_role") == "target_sample"}
+        if (not scores or references != set(ids) or output.get("sample_quality_issues") or output.get("sample_excluded_ids")
+                or output.get("target_suppressed") or not 3 <= len(ids) <= 5 or len(set(ids)) != len(ids)
+                or set(ids).intersection(excluded)):
+            return False
+        if not all(isinstance(scores.get(k), (int, float)) and low <= scores[k] <= 100
+                   for k, low in (("profile", 50), ("pair", 35))):
+            return False
+        samples = self._extended_ass_samples(seg, [
+            {"segment_id": seg.id, "cue_id": i, "speech_generation": snapshot["speech_generation"]} for i in ids
+        ])
+        starts = sorted(s["start_ms"] for s in samples)
+        if (any(s["overlaps_other_cue"] or not 1500 <= s["duration_ms"] <= 10000 for s in samples)
+                or not 10000 <= sum(s["duration_ms"] for s in samples) <= 30000
+                or any(b - a < 60000 for a, b in zip(starts, starts[1:]))):
+            return False
+        snapshot.update(cue_ids=ids, samples=_own_samples(samples, seg.id), auto_selection={
+            "score": min(scores["profile"], scores["pair"]), "profile": scores["profile"], "pair": scores["pair"],
+        })
+        return True
+
     def _extended_ass_attempt(self, seg_id: str) -> dict:
         """拡張ASSの本実行（開始前検証・GPU空き待ち・隔離子プロセス・公開直前再検証・安全公開）。"""
         with self.engine.connect() as connection:
@@ -3171,6 +3256,11 @@ class SubtitlePipeline:
             return {"segment_id": seg_id, "ass_state": final_state}
 
         snapshot = _parse_json_dict(seg.ass_attempt_snapshot_json) or {}
+        automatic = snapshot.get("selection_mode") == "auto"
+        if automatic and (self.voices is None or not self.voices.auto_binding_current(seg_id, snapshot)):
+            reason = "配信者プロファイルまたは音声字幕が変更されたため自動生成を見送りました"
+            self._mark_extended_ass(seg_id, expected_state="pending", new_state="blocked", error=reason)
+            return {"segment_id": seg_id, "ass_state": "blocked", "error": reason}
         speech_cfg = self.settings["subtitles"]["speech"]
         model_name = str(snapshot.get("speech_model") or speech_cfg["speech_model"])
         language = str(snapshot.get("speech_language") or speech_cfg["speech_language"])
@@ -3307,12 +3397,21 @@ class SubtitlePipeline:
         if external_request:
             worker_request["external_samples"] = external_request
         try:
-            if self.extended_ass_worker_fn is not None:
-                status, worker_out, worker_reason = self.extended_ass_worker_fn(video_path, worker_request)
-            else:
-                status, worker_out, worker_reason = self._run_extended_ass_subprocess(
-                    tools, video_path, worker_request, timeout, cancel=cancel,
-                )
+            scope = self.voices.automatic_reference(seg, snapshot, _Halt(self._stop, cancel)) if automatic else nullcontext()
+            with scope as profile:
+                if automatic:
+                    worker_request["auto_profile"] = profile
+                if self.extended_ass_worker_fn is not None:
+                    status, worker_out, worker_reason = self.extended_ass_worker_fn(video_path, worker_request)
+                else:
+                    status, worker_out, worker_reason = self._run_extended_ass_subprocess(
+                        tools, video_path, worker_request, timeout, cancel=cancel, auto_segment=seg if automatic else None,
+                    )
+                if automatic and status == "ok" and not self._apply_auto_selection(
+                    seg, snapshot, worker_out, profile["excluded"],
+                ):
+                    status = "blocked"
+                    worker_reason = "本人音声の自動選択を見送りました。標準ASSを保持しています"
         except Exception as exc:
             logger.warning("拡張ASSの推論に失敗 segment=%s", seg_id, exc_info=True)
             status, worker_out = "failed", None
@@ -3560,6 +3659,7 @@ class SubtitlePipeline:
                 speech_language=language,
                 speech_device=device,
                 pipeline_version=str(worker_out.get("pipeline_version") or "unknown"),
+                auto_selection=snapshot.get("auto_selection"),
             )
             try:
                 width, height, _ = tools.probe_geometry(fresh_video, 15.0)
@@ -3586,10 +3686,15 @@ class SubtitlePipeline:
                     legacy_to_remove = (Path(existing_path), existing_id)
                     existing_path = None
                     existing_id = None
-                vol, fid = _publish_or_replace(
-                    publish_target, ass_bytes, existing_path=existing_path, existing_id=existing_id,
-                    operation=(self.engine, seg_id, "ass"),
-                )
+                with self.voices._store_lock if automatic else nullcontext():
+                    if automatic and (fresh.ass_kind != "standard" or not self.voices.auto_binding_current(seg_id, snapshot)):
+                        reason = "配信者プロファイルまたは公開版の変更により自動生成を見送りました。手動で選び直せます"
+                        self._mark_extended_ass(seg_id, expected_state="running", new_state="blocked", error=reason, duration_ms=elapsed_ms)
+                        return {"segment_id": seg_id, "ass_state": "blocked", "error": reason}
+                    vol, fid = _publish_or_replace(
+                        publish_target, ass_bytes, existing_path=existing_path, existing_id=existing_id,
+                        operation=(self.engine, seg_id, "ass"),
+                    )
             except (OSError, ValueError) as exc:
                 logger.warning("拡張ASSの公開に失敗 segment=%s", seg_id, exc_info=True)
                 reason = file_failure_reason(exc)
@@ -3625,6 +3730,7 @@ class SubtitlePipeline:
                         ass_last_good_path=str(publish_target),
                         ass_last_good_at=done_iso,
                         ass_published_snapshot_json=json.dumps(pub_snapshot, ensure_ascii=False),
+                        ass_attempt_snapshot_json=json.dumps(snapshot, ensure_ascii=False),
                         ass_needs_regen=False,
                         ass_state=result_kind,
                         ass_attempt_kind="extended",
@@ -3905,6 +4011,7 @@ class SubtitlePipeline:
         overlapping_cues = _overlapping_cue_indices(speech_cues)
         speech_gen = speech_generation(seg) if speech_cues else None
         other_speakers = _other_speaker_cues(seg, speech_gen)
+        automatic = (_parse_json_dict(seg.get("ass_published_snapshot_json")) or {}).get("selection_mode") == "auto"
         blocked_map, suspect_map = (
             voice_marks(speech_gen) if (include_rows and voice_marks and speech_gen) else ({}, {})
         )
@@ -3964,6 +4071,7 @@ class SubtitlePipeline:
                 "short_for_sample": cue_duration < EXTENDED_ASS_SAMPLE_SHORT_MS,
                 "sample_recommended": sample_recommended,
                 "other_speaker": other_speaker,
+                "auto_other": bool(other_speaker and automatic),
                 "voice_blocked_pct": blocked_pct,
                 "voice_suspect_pct": suspect_pct,
                 "review": review_marks(cue),

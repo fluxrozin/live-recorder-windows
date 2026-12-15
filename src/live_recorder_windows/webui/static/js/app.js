@@ -1084,6 +1084,8 @@
         reasonEl.hidden = meta.canGenerate || !meta.cannotReason;
       }
 
+      // 自動生成の誤判定を手動の参照で訂正できるようにする。登録用には広げない。
+      for (const label of $$("[data-override-other]")) label.hidden = workTab !== "ass";
       for (const control of $$("[data-sample-toggle]")) {
         if (control.dataset.tooLong === "1") continue;
         const current = control.dataset.gen === meta.generation;
@@ -1259,9 +1261,29 @@
     } catch { /* 無視 */ }
     if (storedMode === "work") setMode("work");
     setPanel(storedPanel !== "closed");
+    const redoSamples = () => {
+      setMode("work");
+      setPanel(true);
+      store("lr:viewer-mode", "work");
+      store("lr:viewer-panel", "open");
+      $('[data-work-tab="ass"]', samplePanel)?.click();
+      const first = $(".table-cues input[data-sample-toggle]:not(:disabled)", viewerRoot);
+      (first || $('[data-work-tab="ass"]', samplePanel))?.focus();
+    };
+    if (location.hash === "#manual-samples" && samplePanel) {
+      redoSamples();
+      window.history.replaceState(window.history.state, "", location.pathname + location.search);
+    }
     // キーボード向け：表を通らずに作業パネルへ移り、最後にチェックや試聴をした発話行へ戻れるようにする。
     let listFocusKey = "";
     viewerRoot.addEventListener("click", (event) => {
+      const redoLink = event.target.closest("[data-manual-redo]");
+      if (redoLink && samplePanel && redoLink.search === location.search && !viewerRoot.classList.contains("is-extended")
+          && !event.ctrlKey && !event.shiftKey && !event.metaKey && !event.altKey) {
+        event.preventDefault();
+        redoSamples();
+        return;
+      }
       const acted = event.target.closest(".viewer-main [data-focus-key]");
       if (acted) listFocusKey = acted.dataset.focusKey;
       if (event.target.closest("[data-work-skip]")) {

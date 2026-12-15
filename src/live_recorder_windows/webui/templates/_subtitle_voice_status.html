@@ -10,6 +10,9 @@
   {% set checking = voice.overlap and voice.overlap.state == "running" %}
   <p class="sub" data-voice-profile="{{ voice.profile_id }}">配信者プロファイル：<a href="/streamers/profiles/{{ voice.profile_id }}">{{ voice.profile_name }}</a> {{ ui.voice_status(voice.status) }} <span class="muted">サンプル {{ voice.status.usable }} 件</span></p>
   <p class="sub muted">登録できるのは、このブラウザのタブで実際に試聴した発話だけです。{% if voice.status.state != 'ready' %}候補の提示まであと{{ voice.status.required - voice.status.usable }}件です。登録時の品質検査で外れることがあるため、多めに確認してください。{% endif %}</p>
+  {% if voice.status.state == 'ready' %}
+  <p class="sub">次の文字起こしから、本人音声を選べた区間では拡張ASSを自動生成します。公開済みの拡張ASSは保持します。</p>
+  {% endif %}
   {% if speech_generation %}
   <div class="actions sample-actions">
     <button type="button" class="btn btn-sm" data-voice-overlap="{{ segment_id }}" data-focus-key="voice-overlap"{{ ' disabled' if checking or running }}>声の混線の疑いを調べる</button>

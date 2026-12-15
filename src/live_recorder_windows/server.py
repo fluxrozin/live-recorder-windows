@@ -219,6 +219,7 @@ class Service:
             engine, settings, self.models, self.events, control_dir=target.control, work_dir=self.state_dir,
             migration_running=lambda: self.migrator.running,
         )
+        self.subtitles.voices = self.voices
         self.code_revision = compute_code_revision()
         self.started_at_utc = datetime.now(UTC).isoformat()
         self.interrupted = self.recorder.recover_interrupted()

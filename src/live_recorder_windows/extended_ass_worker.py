@@ -376,6 +376,18 @@ def run_worker_pipeline(
                 sub_embs[key] = (clip_embs[k1], clip_embs[k2])
             sample_ids.append(key)
 
+    selection = None
+    if "auto_profile" in request:
+        from .profile_worker import select_references
+
+        if sample_ids or external_cues:
+            raise ValueError("自動選択に手動参照を混ぜることはできません")
+        sample_ids, selection = select_references(
+            cues, request["auto_profile"], cue_embs, speech_ms_by_cue, overlap_prob, frame_ms, switch_points,
+        )
+        if not sample_ids:
+            return {"auto_selection": None, "standard_events": []}
+
     attr_result = attribute_standard_cues(
         cues=cues,
         sample_ids=sample_ids,
@@ -385,6 +397,8 @@ def run_worker_pipeline(
         speech_ms=speech_ms_by_cue,
         external_cues=external_cues,
     )
+    if selection and (attr_result["sample_issues"] or attr_result["suppress_target"]):
+        return {"auto_selection": None, "standard_events": []}
     ref_target = attr_result["ref_target"]
     other_centroids = attr_result["other_centroids"]
     suppress_target = attr_result["suppress_target"]
@@ -648,6 +662,7 @@ def run_worker_pipeline(
 
     return {
         "pipeline_version": PIPELINE_VERSION,
+        **({"auto_selection": selection, "auto_ids": sample_ids} if selection else {}),
         "standard_events": standard_events,
         "recovered_events": recovered_events,
         "note_events": note_events,
@@ -674,6 +689,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     wav_path, req_path, out_path = Path(args[0]), Path(args[1]), Path(args[2])
     request = json.loads(req_path.read_text(encoding="utf-8"))
+    if "auto_profile" in request:
+        request["auto_profile"]["centroid"] = sys.stdin.buffer.read(2048).decode("ascii")
 
     # 完全オフライン・トークン非継承（要求§7.9・拡張ASS安全契約）
     os.environ["HF_HUB_OFFLINE"] = "1"
