@@ -302,6 +302,9 @@ def test_media_gap_is_shown_on_recording_pages_and_failure_list(tmp_path):
         )
         client = TestClient(service.app, base_url="http://127.0.0.1:18931")
         detail = client.get(f"/recordings/{SESSION_ID}").text
+        assert 'href="#gaps-title"' in detail
+        for body in (detail, client.get(f"/partials/recordings/{SESSION_ID}").text):
+            assert body.index('id="files-title"') < body.index('id="gaps-title"') < body.index('id="activity-title"')
         assert "録画ファイル内の欠落" in detail and "区間1の" in detail and "18:19" in detail
         assert "ファイル内の欠落 1件（8.6秒）" in detail
         assert 'class="heat-gap"' in detail

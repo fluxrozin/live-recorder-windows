@@ -678,7 +678,13 @@ html:is([data-stale="true"], [data-hidden="true"]) .st.pulse::before { animation
 .facts dt, .facts .k { font-size: var(--lr-fs-caption); color: var(--lr-text-muted); white-space: nowrap; }
 .facts dd, .facts .v { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .facts .note { font-size: var(--lr-fs-caption); color: var(--lr-warn); font-weight: 400; }
-/* コメントの盛り上がり：1分ごとの発話＋コメント件数を濃淡で示す1次元ヒートマップ。件数は下の表と行のツールチップで読む。 */
+/* 録画概要の棒と凡例は同じ5段階。透明な前面で帯の高さ全体をクリックできる。 */
+.activity-section .section-head { flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; }
+.activity-section .heat-legend { gap: 5px; }
+.activity .heat { background: var(--lr-surface-sub); }
+.activity .heat-cell { fill: transparent; }
+/* 長い録画で1分の幅が1pxを下回っても、境界線で棒を塗りつぶさない。 */
+.activity .heat-cell:not(:hover) { stroke-opacity: 0.25; }
 .activity { display: grid; gap: 12px; padding: 14px 18px; }
 .activity .facts { padding: 0; }
 .heat-part { display: grid; gap: 4px; }

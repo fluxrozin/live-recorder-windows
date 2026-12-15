@@ -34,7 +34,7 @@
   --lr-share-3: #8E6BC7;
   --lr-share-4: #5B8FC9;
   --lr-share-other: #C9CED6;
-  /* コメントの盛り上がり（1分ごとの発話＋コメント件数）の濃淡。0は件数なし、4が録画内の最大付近。 */
+  /* タイムラインのコメント件数と配信者の録画時間帯。 */
   --lr-heat-0: #F2F4F7;
   --lr-heat-1: #D5DCF8;
   --lr-heat-2: #A3B2EE;
@@ -103,6 +103,15 @@
   --lr-row-pad-x: 16px;
   --lr-trio-w: 300px;
   --lr-chips-w: 284px;
+}
+
+/* 録画概要の盛り上がりは、タイムラインのコメント単独の帯と区別する。 */
+.activity-section {
+  --lr-heat-0: #DCE5E6;
+  --lr-heat-1: #A2E1D6;
+  --lr-heat-2: #51C1B2;
+  --lr-heat-3: #15998F;
+  --lr-heat-4: #006C68;
 }
 
 html { font-size: 16px; }

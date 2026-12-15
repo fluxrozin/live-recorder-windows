@@ -57,6 +57,9 @@ def test_session_activity_without_speech_counts_comments_only(tmp_path):
         a = session_activity(engine, service.settings, SID)
         assert a["speech_missing"] is True
         assert [b["total"] for b in a["parts"][0]["bins"]] == [1, 4]
+        client = TestClient(service.app, base_url="http://127.0.0.1:18272")
+        html = client.get(f"/recordings/{SID}").text
+        assert "<span>コメント</span>" in html and "発話＋コメント" not in html
         assert per_minute(3, None) is None and per_minute(0, 60_000) == 0
     finally:
         engine.dispose()
@@ -69,12 +72,17 @@ def test_recording_detail_shows_activity_and_timeline_jumps_to_position(tmp_path
         _seed_comments(engine)
         client = TestClient(service.app, base_url="http://127.0.0.1:18273")
         html = client.get(f"/recordings/{SID}").text
-        assert "コメントの盛り上がり" in html and "2.5 件/分" in html
+        for body in (html, client.get(f"/partials/recordings/{SID}").text):
+            assert "gaps-title" not in body
+            assert "コメントの盛り上がり" in body and "2.5 件/分" in body
+            assert "<span>発話＋コメント</span>" in body
+            assert 'class="heat-4" x="0" y="0" width="60000" height="28"' in body
+            assert 'class="heat-3" x="60000" y="6" width="60000" height="22"' in body
         assert f"/recordings/{SID}/timeline?seg={SEG}&amp;at=60000#at" in html
         assert "author=hanako&amp;author_mode=id_exact" in html and "匿名 2 件は含めない" in html
-        assert "コメントの盛り上がり" in client.get(f"/partials/recordings/{SID}").text
 
         page = client.get(f"/recordings/{SID}/timeline?seg={SEG}&at=60000&page_size=4").text
+        assert 'class="heat-cell heat-1"' in page and 'class="heat-cell heat-4"' in page
         # 発話6件とコメント1件が0〜59秒にあり、60秒以降の最初の行（65秒のコメント）は2ページ目
         assert 'id="at"' in page and "本文1" in page and "本文0" not in page
         assert "5〜8 件目" in page
