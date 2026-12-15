@@ -618,6 +618,7 @@ html:is([data-stale="true"], [data-hidden="true"]) .st.pulse::before { animation
 .pill.warn { background: var(--lr-warn-bg); color: var(--lr-warn); }
 .pill.err { background: var(--lr-err-bg); color: var(--lr-err); }
 .pill.accent { background: var(--lr-accent-soft); color: var(--lr-accent); }
+.pill.neutral { background: var(--lr-hover); color: var(--lr-text-sub); }
 
 /* 字幕4種のマトリクス（列見出しで意味を与え、セルは記号。意味はツールチップと画面外の語） */
 /* 見出し（コメ・音声・統合・拡張）が隣と接して見えないよう、各列に字間を残す */
@@ -891,7 +892,7 @@ details.fold > :not(summary) { margin: 0 18px 14px; }
 .pf-heat-legend { display: inline-flex; align-items: center; gap: 4px; }
 .pf-heat-legend > span { display: inline-flex; gap: 2px; }
 .pf-heat-legend i { width: 10px; height: 10px; border-radius: 2px; }
-/* 声のサンプル分布図：散布図（SVG）・出典録画の帯グラフ・凡例。色は出典録画の識別色で、要確認は形（◇）と赤い輪でも区別する */
+/* 声のサンプル分布図：散布図（SVG）・出典録画の帯グラフ・凡例。色は出典録画の識別色で、珍しい声は中立色の破線の輪で色以外でも区別する */
 .voice-map { padding: 12px 16px; display: flex; flex-direction: column; gap: 10px; }
 .voice-map .card-title { padding: 0; }
 .vm-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; }
@@ -904,8 +905,7 @@ details.fold > :not(summary) { margin: 0 18px 14px; }
 .cat-3 { --vm-c: var(--lr-cat-3); } .cat-4 { --vm-c: var(--lr-cat-4); } .cat-5 { --vm-c: var(--lr-cat-5); }
 .cat-6 { --vm-c: var(--lr-cat-6); } .cat-7 { --vm-c: var(--lr-cat-7); } .cat-other { --vm-c: var(--lr-cat-other); }
 .vm-pt circle, .vm-pt rect { fill: var(--vm-c); fill-opacity: 0.85; stroke: var(--lr-surface); stroke-width: 1; }
-.vm-pt .vm-ring, .vm-key .vm-ring { fill: none; fill-opacity: 1; stroke: var(--lr-rec); stroke-width: 2; }
-.vm-pt .vm-dia { stroke: var(--lr-rec); stroke-width: 1.5; fill-opacity: 1; }
+.vm-pt .vm-ring, .vm-key .vm-ring { fill: none; fill-opacity: 1; stroke: var(--lr-text-sub); stroke-width: 1.5; stroke-dasharray: 3 2.5; }
 .vm-center path { fill: none; stroke: var(--lr-text); stroke-width: 2; stroke-linecap: round; }
 .vm-key { display: flex; flex-wrap: wrap; gap: 4px 14px; }
 .vm-key > span { display: inline-flex; align-items: center; gap: 4px; }
@@ -921,7 +921,7 @@ details.fold > :not(summary) { margin: 0 18px 14px; }
 .vm-src { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .vm-n { flex: none; color: var(--lr-text-muted); font-variant-numeric: tabular-nums; }
 .vm-warn { padding: 8px 10px; border-radius: var(--lr-r-sm); border: 1px solid color-mix(in srgb, var(--lr-warn) 35%, var(--lr-border)); background: var(--lr-warn-bg); color: var(--lr-warn); font-size: var(--lr-fs-caption); }
-.vm-warn.vm-review { border-color: var(--lr-err-line); background: var(--lr-err-bg); color: var(--lr-err); }
+.vm-rare-note { padding: 8px 10px; border-radius: var(--lr-r-sm); border: 1px solid var(--lr-border); background: var(--lr-surface-sub); color: var(--lr-text-sub); font-size: var(--lr-fs-caption); }
 .voice-box { display: flex; flex-direction: column; gap: 8px; }
 .voice-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .voice-candidates { max-height: 24rem; overflow: auto; }

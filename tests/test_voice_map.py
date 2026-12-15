@@ -16,8 +16,8 @@ from live_recorder_windows.voice_profiles import (
     BIAS_SHARE,
     MAP_MIN,
     MAP_SOURCES,
-    REVIEW_K,
-    REVIEW_MIN,
+    RARE_K,
+    RARE_MIN,
     sample_distribution,
 )
 from test_voice_profiles import _voice_env
@@ -70,7 +70,7 @@ def test_layout_is_deterministic_and_independent_of_sample_order():
     for sample_id, point in _by_id(first).items():
         moved = _by_id(other)[sample_id]
         assert (moved["x"], moved["y"]) == pytest.approx((point["x"], point["y"]), abs=0.2)
-        assert moved["review"] == point["review"] and moved["color"] == point["color"]
+        assert moved["rare"] == point["rare"] and moved["color"] == point["color"]
     # すべて viewBox の内側に収まり、中心は図の中央
     for point in first["points"]:
         assert 0 < point["x"] < first["width"] and 0 < point["y"] < first["height"]
@@ -87,26 +87,26 @@ def test_layout_sign_is_fixed_by_the_largest_component():
         )
 
 
-def test_review_flags_only_the_dissimilar_sample_by_a_relative_rule():
+def test_rare_flags_only_the_dissimilar_sample_by_a_relative_rule():
     samples, vectors = _make(16, seed=2, outliers=(7,))
     result = sample_distribution(samples, vectors)
-    flagged = [point["id"] for point in result["points"] if point["review"]]
-    assert flagged == ["s007"] and result["review"] == 1 and result["review_judged"]
+    flagged = [point["id"] for point in result["points"] if point["rare"]]
+    assert flagged == ["s007"] and result["rare"] == 1 and result["rare_judged"]
     points = _by_id(result)
     assert points["s007"]["loo_sim"] < min(p["loo_sim"] for sid, p in points.items() if sid != "s007")
-    # 絶対の下限ではなく相対規則：全体の類似が低くても、ばらつきの範囲なら要確認にしない
+    # 絶対の下限ではなく相対規則：全体の類似が低くても、ばらつきの範囲なら「珍しい声」にしない
     wide, wide_vectors = _make(16, seed=4)
     wide_vectors = {key: _own(random.Random(i), spread=0.8) for i, key in enumerate(wide_vectors)}
     wide_result = sample_distribution(wide, wide_vectors)
     assert max(p["loo_sim"] for p in wide_result["points"]) < 0.9 and min(p["loo_sim"] for p in points.values()) < 0.2
-    assert wide_result["review"] == 0
-    assert REVIEW_K > 0
+    assert wide_result["rare"] == 0
+    assert RARE_K > 0
 
 
-def test_review_needs_enough_samples_and_ignores_two_dimensional_distance():
-    samples, vectors = _make(REVIEW_MIN - 1, seed=2, outliers=(1,))
+def test_rare_needs_enough_samples_and_ignores_two_dimensional_distance():
+    samples, vectors = _make(RARE_MIN - 1, seed=2, outliers=(1,))
     result = sample_distribution(samples, vectors)
-    assert result["state"] == "ok" and not result["review_judged"] and result["review"] == 0
+    assert result["state"] == "ok" and not result["rare_judged"] and result["rare"] == 0
     # leave-one-out は全体の重心から本人を除いて測る（自分を含めた重心より低く出る）
     full, full_vectors = _make(12, seed=8, outliers=(3,))
     out = _by_id(sample_distribution(full, full_vectors))
@@ -171,7 +171,7 @@ def test_identical_vectors_do_not_break_the_layout():
     samples, _ = _make(6, seed=1)
     same = np.ones(DIM, dtype=np.float32)
     result = sample_distribution(samples, {sample["id"]: same for sample in samples})
-    assert result["state"] == "ok" and result["review"] == 0
+    assert result["state"] == "ok" and result["rare"] == 0
     assert {(p["x"], p["y"]) for p in result["points"]} == {(result["width"] / 2, result["height"] / 2)}
 
 
@@ -210,12 +210,16 @@ def test_panel_draws_map_badges_band_and_notes_without_features(env):
     for url in (f"/streamers/profiles/{profile_id}", f"/partials/streamers/profiles/{profile_id}/panel"):
         text = client.get(url).text
         assert "声のサンプルの分布" in text and "照合に使える 12 / 10件" in text
-        assert "旧モデル 1件" in text and "偏り：1本の録画が58%" in text and "要確認 1件" in text
-        assert text.count('class="vm-pt ') == 12 and text.count("is-review") == 1
-        assert 'class="vm-ring"' in text and "他のサンプルと似ていない" in text
+        assert "旧モデル 1件" in text and "偏り：1本の録画が58%" in text and "珍しい声 1件" in text
+        assert text.count('class="vm-pt ') == 12 and text.count("is-rare") == 1
+        assert 'class="vm-ring"' in text and "登録済みのサンプルの中では珍しい声です" in text
         assert "混ざっていないことは保証しません" in text and "位置は声の似かたを平面に近づけた近似" in text
-        assert 'role="img" aria-label="' in text and "中心との類似" in text and "要確認：他のサンプルと似ていません" in text
-        assert "他人の声" not in text.replace("他人の声とは限りません", "")
+        assert 'role="img" aria-label="' in text and "中心との類似" in text and "珍しい声（ほかのサンプルの重心との類似" in text
+        assert "他人の声" not in text.replace("取り違えや他人の声の判定ではありません", "")
+        # 取り違えの警告に見せない：図のカードに赤系のクラスや「要確認」を出さない
+        card = text.split('class="card voice-map"')[1].split("</section>")[0]
+        assert "要確認" not in card and "pill err" not in card and "vm-review" not in card and "vm-dia" not in card
+        assert "pill neutral" in card and "vm-rare-note" in card
         assert "embedding" not in text
 
 
@@ -234,4 +238,17 @@ def test_panel_for_few_or_stale_samples_and_without_samples(env):
     with engine.begin() as connection:
         connection.execute(sa.update(speaker_profile_samples).values(model_sha256="old"))
     stale = client.get(one).text
+    assert "珍しい声" not in stale  # 印が0件のときはバッジも説明も出さない
     assert "旧モデル 2件" in stale and "照合に使える 0 / 10件" in stale
+
+
+def test_panel_hides_the_rare_mark_when_there_is_none(env):
+    service, engine, streamer_id, _generation, _worker = env
+    profile_id = service.voices.create("配信者A", streamer_id)
+    rng = random.Random(5)
+    _insert(engine, profile_id, [(_own(rng), "a" * 32 if index % 2 else "c" * 32) for index in range(10)])
+    client = TestClient(service.app, base_url="http://127.0.0.1:18263")
+    text = client.get(f"/partials/streamers/profiles/{profile_id}/panel").text
+    card = text.split('class="card voice-map"')[1].split("</section>")[0]
+    assert 'class="vm-pt ' in card and "珍しい声" not in card and "要確認" not in card and "is-rare" not in card
+    assert "pill neutral" not in card and "vm-ring" not in card

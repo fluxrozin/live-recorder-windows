@@ -63,9 +63,9 @@ WORK_PREFIX = ".voice-profile-"
 
 # 声のサンプル分布図（配信者パネル・DESIGN。契約は docs/extended-ass-design.md#speaker-profile-map）
 MAP_MIN = 3  # 図を描くのに要る現行モデルのサンプル件数
-REVIEW_MIN = 5  # 「他のサンプルと似ていない」の判定に要る現行モデルのサンプル件数
-REVIEW_K = 4.0  # leave-one-out 類似が 中央値 − K×MAD 未満を要確認とする（絶対の下限は使わない）
-REVIEW_MAD_FLOOR = 0.01  # MAD がほぼ0のとき、わずかな差を外れ値にしないための下限
+RARE_MIN = 5  # 「珍しい声」の印の判定に要る現行モデルのサンプル件数
+RARE_K = 4.0  # leave-one-out 類似が 中央値 − K×MAD 未満を「珍しい声」の印とする（絶対の下限は使わない。取り違えの判定ではない）
+RARE_MAD_FLOOR = 0.01  # MAD がほぼ0のとき、わずかな差を外れ値にしないための下限
 BIAS_SHARE = 0.5  # 1本の録画の占める割合がこれを超えたら偏りの警告（占有率の計算は件数）
 MAP_SOURCES = 8  # 色を割り当てる出典録画の数。残りは「その他」にまとめる
 MAP_W, MAP_H, MAP_PAD = 360, 220, 24  # SVG の viewBox と余白
@@ -105,13 +105,13 @@ def _leave_one_out(unit: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return center, loo
 
 
-def _review_flags(loo: np.ndarray) -> tuple[np.ndarray, float | None]:
-    """中央値 − K×MAD 未満を要確認とする。元の次元の類似度で判定し、2次元配置の距離は使わない。"""
-    if len(loo) < REVIEW_MIN:
+def _rare_flags(loo: np.ndarray) -> tuple[np.ndarray, float | None]:
+    """中央値 − K×MAD 未満を「珍しい声」とする（網羅の目安）。元の次元の類似度で判定し、2次元配置の距離は使わない。"""
+    if len(loo) < RARE_MIN:
         return np.zeros(len(loo), dtype=bool), None
     median = float(np.median(loo))
     mad = float(np.median(np.abs(loo - median)))
-    threshold = median - REVIEW_K * max(mad, REVIEW_MAD_FLOOR)
+    threshold = median - RARE_K * max(mad, RARE_MAD_FLOOR)
     return loo < threshold, threshold
 
 
@@ -124,15 +124,15 @@ def sample_distribution(samples: list[dict], vectors: dict[str, np.ndarray]) -> 
     result = {
         "state": "none" if not current else "few" if len(current) < MAP_MIN else "ok",
         "current": len(current), "stale": len(samples) - len(current), "required": MIN_SAMPLES,
-        "map_min": MAP_MIN, "review_min": REVIEW_MIN, "width": MAP_W, "height": MAP_H, "points": [], "sources": [], "other": None, "center": None,
-        "bias": None, "top_pct": None, "review": 0, "review_judged": False, "fit": None,
+        "map_min": MAP_MIN, "rare_min": RARE_MIN, "width": MAP_W, "height": MAP_H, "points": [], "sources": [], "other": None, "center": None,
+        "bias": None, "top_pct": None, "rare": 0, "rare_judged": False, "fit": None,
     }
     if len(current) < MAP_MIN:
         return result
     unit = np.stack([l2_normalize(vectors[s["id"]]).astype(np.float64) for s in current])
     coords, fit = _mds_layout(unit)
     center_sim, loo = _leave_one_out(unit)
-    review, _threshold = _review_flags(loo)
+    rare, _threshold = _rare_flags(loo)
     extent = np.abs(coords).max(axis=0)
     scale = min(
         ((MAP_W / 2 - MAP_PAD) / extent[0]) if extent[0] > 1e-9 else float("inf"),
@@ -168,12 +168,12 @@ def sample_distribution(samples: list[dict], vectors: dict[str, np.ndarray]) -> 
             "r": round(3.5 + 4.5 * min(sample["speech_ms"], 8000) / 8000, 1),
             "color": color_of.get(sample["session_id"]),
             "center_sim": round(float(center_sim[index]), 2), "loo_sim": round(float(loo[index]), 2),
-            "review": bool(review[index]),
+            "rare": bool(rare[index]),
             "recorded_at": sample["recorded_at"], "platform": sample["platform"],
         })
     result["center"] = {"x": MAP_W / 2, "y": MAP_H / 2}
-    result["review"] = int(review.sum())
-    result["review_judged"] = total >= REVIEW_MIN
+    result["rare"] = int(rare.sum())
+    result["rare_judged"] = total >= RARE_MIN
     result["fit"] = None if fit is None else round(100 * fit)
     top = ordered[0][1]
     result["top_pct"] = round(100 * len(top) / total)

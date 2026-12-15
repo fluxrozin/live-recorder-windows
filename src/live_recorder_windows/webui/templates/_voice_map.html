@@ -10,13 +10,13 @@
       {% if p.status.stale %}<span class="pill warn">旧モデル {{ p.status.stale|num }}件</span>{% endif %}
       {% if d.bias == "single" %}<span class="pill warn">偏り：1本の録画だけ</span>
       {% elif d.bias == "dominant" %}<span class="pill warn">偏り：1本の録画が{{ d.top_pct }}%</span>{% endif %}
-      {% if d.review %}<span class="pill err">要確認 {{ d.review|num }}件</span>{% endif %}
+      {% if d.rare %}<span class="pill neutral">珍しい声 {{ d.rare|num }}件</span>{% endif %}
     </div>
   </div>
   {% if d.state != "ok" %}
   <p class="sub muted">現在のモデルのサンプルが{{ d.map_min }}件以上になると分布図を表示します（いま{{ d.current|num }}件）。旧モデルのサンプルは同じ空間で比べられないため、図には置きません。</p>
   {% else %}
-  {% set summary = "現在のモデルのサンプル" ~ d.current ~ "件を、声の似かたに応じて平面に並べた図です。出典の録画は" ~ (d.sources|length + (d.other.recordings if d.other else 0)) ~ "本。" ~ ("他のサンプルと似ていない要確認は" ~ d.review ~ "件。" if d.review else "") ~ ("1本の録画に偏っています。" if d.bias else "") %}
+  {% set summary = "現在のモデルのサンプル" ~ d.current ~ "件を、声の似かたに応じて平面に並べた図です。出典の録画は" ~ (d.sources|length + (d.other.recordings if d.other else 0)) ~ "本。" ~ ("珍しい声は" ~ d.rare ~ "件。" if d.rare else "") ~ ("1本の録画に偏っています。" if d.bias else "") %}
   <figure class="vm-figure">
     <svg class="vm-svg" viewBox="0 0 {{ d.width }} {{ d.height }}" role="group" aria-labelledby="{{ vm }}-svg-title" aria-describedby="{{ vm }}-svg-desc">
       <title id="{{ vm }}-svg-title">声のサンプルの分布図</title>
@@ -25,15 +25,11 @@
       <line class="vm-axis" x1="{{ d.center.x }}" y1="0" x2="{{ d.center.x }}" y2="{{ d.height }}"/>
       {% for pt in d.points %}
       {% set when = (pt.recorded_at|dt("%Y/%m/%d %H:%M")) if pt.recorded_at else "録画なし" %}
-      {% set label = when ~ " cue#" ~ pt.cue ~ "、中心との類似 " ~ ("%.2f"|format(pt.center_sim)) ~ ("、要確認：他のサンプルと似ていません（他のサンプルの重心との類似 " ~ ("%.2f"|format(pt.loo_sim)) ~ "）" if pt.review else "") %}
-      <g class="vm-pt cat-{{ pt.color if pt.color is not none else 'other' }}{{ ' is-review' if pt.review }}" role="img" aria-label="{{ label }}">
+      {% set label = when ~ " cue#" ~ pt.cue ~ "、中心との類似 " ~ ("%.2f"|format(pt.center_sim)) ~ ("、珍しい声（ほかのサンプルの重心との類似 " ~ ("%.2f"|format(pt.loo_sim)) ~ "）" if pt.rare else "") %}
+      <g class="vm-pt cat-{{ pt.color if pt.color is not none else 'other' }}{{ ' is-rare' if pt.rare }}" role="img" aria-label="{{ label }}">
         <title>{{ label }}</title>
-        {% if pt.review %}
-        <circle class="vm-ring" cx="{{ pt.x }}" cy="{{ pt.y }}" r="{{ pt.r + 4 }}"/>
-        <rect class="vm-dia" x="{{ pt.x - pt.r * 0.85 }}" y="{{ pt.y - pt.r * 0.85 }}" width="{{ pt.r * 1.7 }}" height="{{ pt.r * 1.7 }}" transform="rotate(45 {{ pt.x }} {{ pt.y }})"/>
-        {% else %}
+        {% if pt.rare %}<circle class="vm-ring" cx="{{ pt.x }}" cy="{{ pt.y }}" r="{{ pt.r + 4 }}"/>{% endif %}
         <circle cx="{{ pt.x }}" cy="{{ pt.y }}" r="{{ pt.r }}"/>
-        {% endif %}
       </g>
       {% endfor %}
       <g class="vm-center" role="img" aria-label="プロファイルの中心（サンプルの重心）">
@@ -43,7 +39,7 @@
     </svg>
     <figcaption class="sub muted vm-key">
       <span><svg viewBox="0 0 14 14" aria-hidden="true" class="vm-key-ic"><circle cx="7" cy="7" r="4.5" class="vm-key-dot"/></svg>サンプル（大きさは発話の長さ）</span>
-      <span><svg viewBox="0 0 14 14" aria-hidden="true" class="vm-key-ic"><circle cx="7" cy="7" r="6" class="vm-ring"/><rect x="3.8" y="3.8" width="6.4" height="6.4" transform="rotate(45 7 7)" class="vm-key-dot"/></svg>他のサンプルと似ていない（要確認）</span>
+      {% if d.rare %}<span><svg viewBox="0 0 14 14" aria-hidden="true" class="vm-key-ic"><circle cx="7" cy="7" r="6" class="vm-ring"/><circle cx="7" cy="7" r="3.2" class="vm-key-dot"/></svg>珍しい声</span>{% endif %}
       <span><svg viewBox="0 0 14 14" aria-hidden="true" class="vm-key-ic vm-center"><path d="M1 7H13M7 1V13"/></svg>中心</span>
     </figcaption>
   </figure>
@@ -65,10 +61,10 @@
   {% if d.bias %}
   <p class="vm-warn">{% if d.bias == "single" %}出典の録画が1本だけです。{% else %}1本の録画が{{ d.top_pct }}%を占めています。{% endif %}同じ録画の中では声が似やすく、録画をまたぐと似かたが下がるため、録画条件に強く引っ張られます。ほかの録画の発話も登録すると、声のパターンを広く覆えます。</p>
   {% endif %}
-  {% if d.review %}
-  <p class="vm-warn vm-review">赤い輪のサンプルは、ほかのサンプルに比べて、そのサンプルを除いた重心との類似が低いものです（他人の声とは限りません）。サンプル一覧で試聴して確認してください。</p>
-  {% elif not d.review_judged %}
-  <p class="sub muted">「他のサンプルと似ていない」の判定には、現在のモデルのサンプルが{{ d.review_min }}件以上必要です。</p>
+  {% if d.rare %}
+  <p class="vm-rare-note">破線の輪の点は、登録済みのサンプルの中では珍しい声です。似た発話を登録すると印は消えます。取り違えや他人の声の判定ではありません。</p>
+  {% elif not d.rare_judged %}
+  <p class="sub muted">「珍しい声」の印には、現在のモデルのサンプルが{{ d.rare_min }}件以上必要です。</p>
   {% endif %}
   <p class="sub muted vm-note">位置は声の似かたを平面に近づけた近似です{% if d.fit is not none %}（{{ d.fit }}%を2次元で表しています）{% endif %}。点が近くても、別の人の声が混ざっていないことは保証しません。旧モデルのサンプルは図に含めません。</p>
   {% endif %}
