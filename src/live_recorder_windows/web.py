@@ -1591,8 +1591,14 @@ class Web:
                 )).all()
             }
         profile_names = {item["id"]: item["name"] for item in self.service.voices.list_profiles()}
+        warn_failures = self.settings["monitoring"]["warning_consecutive_failures"]
         for row in rows:
             row["profile_name"] = profile_names.get(row.get("speaker_profile_id"))
+            # 確認の失敗・状態不明が警告の回数まで続いた行だけ、最終確認を警告色にする（古い確認）
+            row["check_stale"] = bool(
+                row.get("monitoring_enabled") and row.get("monitor_state") in ("ERROR", "UNKNOWN")
+                and (row.get("consecutive_failures") or 0) >= warn_failures
+            )
             row["recordings"] = recordings.get((row["platform"], row["normalized_id"]), 0)
             act = active_map.get((row["platform"], row["normalized_id"]))
             row["active_session"] = act
@@ -1620,10 +1626,6 @@ class Web:
         row = dict(found._mapping)
         self._decorate_streamers([row])
         history, _ = self._history_for_table(1, 5, row["platform"], None, account=row["normalized_id"])
-        people = comment_stats.session_people_counts(self.service.engine, [h["id"] for h in history])
-        for h in history:
-            h["people"] = people.get(h["id"], 0)
-            h["speed"] = comment_stats.per_minute(h["comments"] or 0, h["duration_ms"])
         profiles = self.service.voices.list_profiles()
         return {
             "r": row, "history": history,

@@ -472,10 +472,13 @@ def test_quality_filters_distinguish_failure_from_held_and_comment_only_gap(tmp_
         assert sid in shift and ">保存済み<" in shift and ">時間の飛び<" in shift
         record_gap(engine, session_id=sid, job_kind="recording", gap_kind="confirmed",
                    reason=media_gap_reason(1, MediaGap(1000, 171000, "both")), started_at=start)
-        for url in ("/", "/partials/dashboard/history", "/partials/recordings",
-                    f"/streamers/{streamer_id}", f"/partials/streamers/{streamer_id}/panel"):
+        for url in ("/", "/partials/dashboard/history", "/partials/recordings"):
             row = client.get(url).text.split(f'data-session="{sid}"')[1].split("</tr>")[0]
             assert ">保存済み<" in row and "注意 欠落 2分50秒" in row and ">時間の飛び<" in row, url
+        # アカウントパネルの最近の録画は保存結果の1語だけを出す（録画品質は一覧と録画詳細。2026-12-15）
+        for url in (f"/streamers/{streamer_id}", f"/partials/streamers/{streamer_id}/panel"):
+            row = client.get(url).text.split(f'data-session="{sid}"')[1].split("</li>")[0]
+            assert ">保存済み<" in row and "注意 欠落" not in row, url
         assert sid in client.get("/recordings?quality=subtitle").text
         assert "時間の飛び 2.3秒（字幕補正無効）" in client.get(f"/partials/recordings/{sid}?part=status").text
     finally:

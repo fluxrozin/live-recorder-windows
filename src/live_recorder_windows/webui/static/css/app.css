@@ -862,18 +862,86 @@ details.fold > :not(summary) { margin: 0 18px 14px; }
 .streamer-table .who .cell2 { max-width: 320px; }
 .streamer-table .monitor-reason { max-width: 260px; }
 .streamer-table td.w-act .row-menu { display: inline-block; vertical-align: middle; }
-/* 詳細パネルを開いている間は、パネル見出しの「今すぐ確認」を使う */
-.split.has-panel .streamer-table .row-check { display: none; }
+.streamer-table td.w-act { width: 1%; }
+/* 最終確認：時刻（1日未満は相対）と「確認」ボタンを1つのセルに並べる。押した行だけ「確認中」にする */
+.streamer-table .col-check { width: 150px; }
+.check-cell { display: flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; }
+.check-cell .spacer { flex: 1; }
+.check-cell [data-last-checked] { font-size: var(--lr-fs-aux); color: var(--lr-text-muted); }
+.check-cell .is-stale { color: var(--lr-warn); font-weight: 600; }
+.check-running { display: none; font-size: var(--lr-fs-aux); color: var(--lr-comment-fg); }
+.check-running::before { content: ""; display: inline-block; width: 10px; height: 10px; margin-right: 5px; vertical-align: -1px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: lr-spin .8s linear infinite; }
+tr.is-checking .check-cell [data-last-checked] { display: none; }
+tr.is-checking .check-running { display: inline; }
+@keyframes lr-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .check-running::before { animation: none; } }
+.check-btn-wrap { display: inline-flex; }
+.streamer-table .group th { font-size: var(--lr-fs-caption); }
+/* アカウントパネル・配信者パネル（2026-12-15）：見出しと操作の行は固定し、下の区画だけをスクロールする */
+@media (width >= 1280px) { #streamer-split.has-panel { grid-template-columns: minmax(0, 1fr) var(--lr-streamer-panel-w, 400px); } }
+.sidepanel:has(> .streamer-detail, > .profile-detail) { display: flex; flex-direction: column; padding: 0; overflow: hidden; }
+.sidepanel .streamer-detail, .sidepanel .profile-detail { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .sidepanel .avatar { width: 32px; height: 32px; flex: none; }
-.sidepanel .cell2 h2 { font-size: 1.125rem; font-weight: 600; margin: 0; overflow-wrap: anywhere; }
-.sidepanel .streamer-detail { display: flex; flex-direction: column; gap: 12px; }
-.panel-actions { display: flex; align-items: center; gap: 8px; }
-.panel-state { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; }
+.sidepanel .cell2 h2 { font-size: 1.0625rem; font-weight: 600; margin: 0; overflow-wrap: anywhere; }
+.sidepanel :is(.streamer-detail, .profile-detail) > .sidepanel-head { gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--lr-border); }
+.panel-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 10px 14px; border-bottom: 1px solid var(--lr-border); }
+.panel-row .spacer, .hint-row .spacer, .pfold > summary .spacer { flex: 1; }
+.panel-state { gap: 6px 14px; }
 .panel-state .toggle-name { display: inline; }
-/* 配信者プロファイル：アカウントパネルの結び付け行と、配信者パネル・候補の一覧 */
-.sidepanel .profile-detail { display: flex; flex-direction: column; gap: 12px; }
-.panel-profile, .voice-link-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.panel-profile > p { flex-basis: 100%; margin: 0; }
+.panel-state .monitor-reason { flex-basis: 100%; margin: 0; max-width: none; }
+.panel-actions .btn:not(.btn-xs) { min-height: 30px; }
+.panel-actions .btn-icon { width: 30px; min-width: 30px; }
+.panel-actions > .field-error:empty { display: none; }
+.panel-body { flex: 1; min-height: 0; overflow: auto; }
+.panel-sec { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--lr-border); }
+.panel-sec:last-child { border-bottom: 0; }
+.panel-sec h3 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: var(--lr-fs-aux); font-weight: 600; color: var(--lr-text-sub); }
+.panel-sec .h-note { font-weight: 400; color: var(--lr-text-muted); }
+.panel-sec > .field-error:empty { display: none; }
+.panel-foot { flex-direction: row; flex-wrap: wrap; gap: 4px 14px; }
+.nums { display: grid; gap: 8px; }
+.nums-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.nums-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.nums .k { display: block; font-size: var(--lr-fs-caption); color: var(--lr-text-muted); white-space: nowrap; }
+.nums .v { display: block; font-size: 1rem; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* 1行の補足（配信者の行・同じ配信者の候補・旧モデル・登録の案内）。説明の文は置かず、語とボタンだけ */
+.hint-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 7px 10px; border: 1px solid var(--lr-border); border-radius: var(--lr-r-md); background: var(--lr-surface-sub); font-size: var(--lr-fs-aux); }
+.hint-row.hint-plain { padding: 0; border: 0; background: transparent; }
+.hint-row.hint-suggest { background: color-mix(in srgb, var(--lr-speech) 7%, #fff); border-color: color-mix(in srgb, var(--lr-speech) 25%, #fff); }
+.hint-row .hint-text { min-width: 0; overflow-wrap: anywhere; }
+.hint-row .avatar { width: 24px; height: 24px; font-size: 0.6875rem; }
+.hint-row .select { flex: 1 1 10rem; min-width: 0; }
+.select-xs { min-height: 24px; padding: 0 6px; font-size: var(--lr-fs-caption); }
+/* パネルの一覧（最近の録画・常連・声のサンプル・結び付いたアカウント） */
+.plist { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
+.plist > li { border-top: 1px solid var(--lr-border); }
+.plist > li:first-child { border-top: 0; }
+.plist-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 7px 4px; margin: 0 -4px; border-radius: var(--lr-r-sm); color: inherit; text-decoration: none; font-size: var(--lr-fs-aux); }
+.plist-row:hover { background: var(--lr-hover); }
+.plist-item { display: flex; align-items: center; gap: 8px; padding: 7px 0; font-size: var(--lr-fs-aux); }
+.plist-main { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1; }
+.plist-side { display: flex; flex-direction: column; align-items: flex-end; gap: 1px; }
+.plist-acts { display: inline-flex; gap: 4px; flex: none; }
+.plist .m { font-size: var(--lr-fs-caption); color: var(--lr-text-muted); }
+.plist .t .pill, .plist .t .chip { vertical-align: 1px; }
+.plist-item .kind-play { min-width: 24px; height: 24px; border-radius: var(--lr-r-sm); }
+.kind-play-empty { width: 24px; flex: none; }
+/* 折りたたみ（声のサンプル・結び付いたアカウント）：見出しに件数と「開く／閉じる」ボタン。summary 自体が操作 */
+.pfold > summary { display: flex; align-items: center; gap: 8px; list-style: none; cursor: pointer; }
+.pfold > summary::-webkit-details-marker { display: none; }
+.pfold > summary h3::before { content: "▸"; color: var(--lr-text-muted); font-size: var(--lr-fs-caption); }
+.pfold[open] > summary h3::before { content: "▾"; }
+.pfold[open] > summary { margin-bottom: 6px; }
+.pfold > :not(summary) + :not(summary) { margin-top: 8px; }
+.when-open { display: none; }
+details[open] > summary .when-open { display: inline; }
+details[open] > summary .when-closed { display: none; }
+.more-fold > summary { list-style: none; width: fit-content; margin-top: 4px; }
+.more-fold > summary::-webkit-details-marker { display: none; }
+.more-fold[open] { display: flex; flex-direction: column; }
+.more-fold[open] > summary { order: 2; margin-top: 6px; }
+.confirm-facts { padding: 0; margin: 0 0 10px; }
+.voice-link-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .voice-link-row .select { min-width: 0; max-width: 100%; flex: 1 1 12rem; }
 .profile-chip { align-self: flex-start; justify-self: start; width: fit-content; max-width: 100%; min-height: 20px; text-decoration: none; }
 /* 配信者パネルの録画の時間帯：曜日7行×時刻24列。色はコメントの盛り上がりと同じ5段階 */
@@ -927,29 +995,20 @@ details.fold > :not(summary) { margin: 0 18px 14px; }
 .voice-item.is-playing { background: var(--lr-accent-soft); }
 .voice-main { min-width: 0; flex: 1 1 14rem; display: flex; flex-direction: column; gap: 2px; }
 .voice-main > .flag, .review-flags .voice-overlap, .sample-item-head .chip { white-space: normal; }
-.sidepanel .facts { padding: 12px 16px; gap: 8px 24px; }
-.sidepanel dl.kv2 { padding: 4px 0 0; }
-/* パネル内の折りたたみは facts カードと左右の余白をそろえる */
-.sidepanel details.fold > summary { padding: 10px 16px; }
-.sidepanel details.fold > :not(summary) { margin: 0 16px 12px; }
-.panel-actions .spacer { flex: 1; }
-.panel-actions a.more { font-size: var(--lr-fs-aux); text-decoration: none; }
-.panel-actions a.more:hover { text-decoration: underline; }
-/* パネルを開いているときは一覧の補助列を畳み、名前と状態・切替を残す */
-.split.has-panel .col-wide { display: none; }
-@media (width < 1280px) { .split.has-panel .col-wide { display: table-cell; } }
-/* 1280px未満は最終配信を畳み（詳細パネルで確認できる）、今すぐ確認と名前の幅を残す */
-@media (width < 1280px) { .streamer-table .col-last-live, .split.has-panel .streamer-table .col-last-live { display: none; } }
-/* 1280px未満：録画数の列も畳む（行末のメニューの「録画を見る」で確認できる） */
-@media (width < 1280px) { .streamer-table .col-rec, .split.has-panel .streamer-table .col-rec { display: none; } }
-/* 1440px未満：状態の理由の幅を絞り、1024〜1439px で表が横にあふれないようにする（1280px以上は録画列も残る） */
-@media (width < 1440px) { .streamer-table .monitor-reason { max-width: 130px; } }
-/* 詳細パネルを横に並べている間（1280px以上）も、状態の理由の幅を絞って一覧の横あふれを避ける */
+/* 1280px未満とパネルを開いている間は、最終配信と録画の2列を畳む（最終確認は畳まない。録画は行末のメニューの「録画を見る」で開ける） */
+.split.has-panel .streamer-table .col-wide { display: none; }
+@media (width < 1280px) { .streamer-table .col-wide { display: none; } }
+/* 状態の理由は1行に収め、1440px未満とパネル表示中は末尾を省略して一覧を横にあふれさせない（全文はツールチップとパネル） */
+@media (width < 1440px) { .streamer-table .monitor-reason { max-width: 150px; } }
 .split.has-panel .streamer-table .monitor-reason { max-width: 130px; }
-/* 1280〜1439px で詳細パネルを開くと一覧が約93px横にあふれるため、名前と状態の理由の幅だけを絞る（全文はパネルで読める） */
+/* パネル表示中は列の余白を詰め、最終確認の列を畳まずに一覧を横にあふれさせない */
+.split.has-panel .t.streamer-table :is(th, td) { padding-left: 8px; padding-right: 8px; }
+.split.has-panel .t.streamer-table :is(th, td):first-child { padding-left: 12px; }
 @media (1280px <= width < 1440px) {
-  .split.has-panel .t.streamer-table .who .cell2 { min-width: 5rem; max-width: 8rem; }
-  .split.has-panel .streamer-table .monitor-reason { max-width: 80px; }
+  .split.has-panel .t.streamer-table .who .cell2 { min-width: 5rem; max-width: 9rem; }
+  .split.has-panel .streamer-table .monitor-reason { max-width: 100px; }
+  /* 1日以上前の日時（年月日＋時:分）は日付と時刻の2段にして、最終確認の列を畳まずに収める */
+  .split.has-panel .check-cell time { white-space: normal; max-width: 6em; line-height: 1.25; }
 }
 /* 1280px未満：録画一覧のサイズ列を畳む（録画の詳細で確認できる） */
 @media (width < 1280px) { .col-size { display: none; } }

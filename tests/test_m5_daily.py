@@ -318,7 +318,7 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
         assert detail.status_code == 200
         assert 'class="split has-panel"' in detail.text and f'data-src="/partials/streamers/{s1_id}/panel"' in detail.text
         assert f'class="row-link sel" data-streamer-id="{s1_id}"' in detail.text
-        for text in ("合計の長さ", "サイズ", "コメント", "最終配信", "最終録画", "録画一覧で見る"):
+        for text in ("合計", "サイズ", "コメント", "最終配信", "最終録画", "録画を見る", "今すぐ確認", "最近の録画"):
             assert text in detail.text
         assert "account=tiktok/alpha_1" in detail.text
         assert client.get(f"/partials/streamers/{s1_id}/panel").status_code == 200

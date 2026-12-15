@@ -213,7 +213,8 @@ def test_panel_draws_map_badges_band_and_notes_without_features(env):
         assert "旧モデル 1件" in text and "偏り：1本の録画が58%" in text and "珍しい声 1件" in text
         assert text.count('class="vm-pt ') == 12 and text.count("is-rare") == 1
         assert 'class="vm-ring"' in text
-        assert "旧モデルの1件は図にありません" in text
+        # 旧モデルは状態の下の1行（印・「図と照合には使いません」・取り直す）で示し、図の注記の行は置かない（2026-12-15）
+        assert "図と照合には使いません" in text and ">取り直す<" in text and "旧モデルの1件は図にありません" not in text
         # 画面からは限界の説明を外した（設計文書に残す）：説明文の枠と注記の段落は出さない
         assert "混ざっていないことは保証しません" not in text and "位置は声の似かたを平面に近づけた近似" not in text
         assert "取り違えや他人の声の判定ではありません" not in text and "旧モデルのサンプルは図に含めません" not in text
@@ -238,7 +239,7 @@ def test_panel_for_few_or_stale_samples_and_without_samples(env):
     rng = random.Random(3)
     _insert(engine, profile_id, [(_own(rng), "a" * 32), (_own(rng), "a" * 32)])
     few = client.get(f"/partials/streamers/profiles/{profile_id}/panel").text
-    assert "分布図を表示します（いま2件）" in few and "<svg class=\"vm-svg\"" not in few
+    assert "（いま2件）" in few and "<svg class=\"vm-svg\"" not in few
     one = f"/partials/streamers/profiles/{profile_id}/panel"
     _insert(engine, profile_id, [(_own(rng), "a" * 32) for _ in range(6)][:0])
     with engine.begin() as connection:
@@ -279,11 +280,11 @@ def test_usable_badge_depends_on_count_and_stale_samples(env):
     _insert(engine, profile_id, [(_own(rng), sessions[0])], first=9)
     card = _card(client, profile_id)
     assert "照合に使える" not in card and "旧モデルの" not in card
-    # 10件以上で旧モデルあり：「n件」（/ 10なし）と、旧モデルの件数の1行
+    # 10件以上で旧モデルあり：「n件」（/ 10なし）と旧モデルの件数のバッジ。図の注記の行は置かない
     _insert(engine, profile_id, [(_own(rng), sessions[1]) for _ in range(2)], model="old-model", first=100)
     card = _card(client, profile_id)
     assert "照合に使える 10件" in card and "/ 10件" not in card
-    assert "旧モデル 2件" in card and "旧モデルの2件は図にありません" in card
+    assert "旧モデル 2件" in card and "旧モデルの2件は図にありません" not in card
     # 偏りが出ると、短い1行だけを控えめな体裁で出す（旧い長文と警告色の枠は出さない）
     _insert(engine, profile_id, [(_own(rng), sessions[0]) for _ in range(6)], first=200)
     card = _card(client, profile_id)

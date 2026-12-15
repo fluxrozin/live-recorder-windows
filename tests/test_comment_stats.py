@@ -109,7 +109,8 @@ def test_streamer_panel_shows_per_broadcast_counts_and_regulars(tmp_path):
         ]
         client = TestClient(service.app, base_url="http://127.0.0.1:18274")
         html = client.get(f"/partials/streamers/{streamer_id}/panel").text
-        assert "常連" in html and ">人数<" in html and "2.5" in html
+        # 常連は名前と配信回数。最近の録画にはコメントした人数と速度を出さない（2026-12-15）
+        assert "常連" in html and "2回" in html and ">人数<" not in html and "件/分" not in html
         assert "account=twitcasting/streamer-s2&amp;author=hanako&amp;author_mode=id_exact" in html
         found = client.get("/search?kind=comment&account=twitcasting/streamer-s2&author=hanako&author_mode=id_exact")
         assert found.status_code == 200 and "本文1" in found.text

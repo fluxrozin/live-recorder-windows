@@ -14,6 +14,11 @@
 </div>
 {# 絞り込みは変えた時点で反映（検索は入力の区切りで送る）。表示の切替は件数付きのセグメント。 #}
 <form class="toolbar filters" method="get" action="/streamers" aria-label="配信者の絞り込み" data-live-filter>
+  <nav class="seg" aria-label="表示">
+    {% for key, label in [("", "すべて"), ("live", "配信中"), ("error", "エラー"), ("off", "監視OFF")] %}
+    <a data-count-key="{{ key }}" href="/streamers?{{ qs(base_q, view=key) }}"{% if view == key %} aria-current="page"{% endif %}>{{ label }}<span class="n">{{ view_counts[key]|num }}</span></a>
+    {% endfor %}
+  </nav>
   <div class="search toolbar-search">{{ ui.icon("search") }}<input class="input" id="sf-q" name="q" type="search" value="{{ q }}" placeholder="名前・IDで検索" aria-label="名前・IDで検索"></div>
   <select class="select select-sm" id="sf-platform" name="platform" aria-label="サービス">
     <option value="">すべてのサービス</option>
@@ -22,12 +27,6 @@
   </select>
   {% if monitoring %}<input type="hidden" name="monitoring" value="{{ monitoring }}">{% endif %}
   {% if view %}<input type="hidden" name="view" value="{{ view }}">{% endif %}
-  <span class="spacer"></span>
-  <nav class="seg" aria-label="表示">
-    {% for key, label in [("", "すべて"), ("live", "配信中"), ("error", "エラー"), ("off", "監視OFF")] %}
-    <a data-count-key="{{ key }}" href="/streamers?{{ qs(base_q, view=key) }}"{% if view == key %} aria-current="page"{% endif %}>{{ label }}<span class="n">{{ view_counts[key]|num }}</span></a>
-    {% endfor %}
-  </nav>
   {% if q or platform or monitoring %}<a class="btn btn-sm ghost" href="/streamers{% if view %}?view={{ view }}{% endif %}">条件を解除</a>{% endif %}
   <noscript><button type="submit" class="btn btn-sm">絞り込む</button></noscript>
 </form>

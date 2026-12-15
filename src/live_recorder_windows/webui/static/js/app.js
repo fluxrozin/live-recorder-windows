@@ -1338,11 +1338,23 @@
   }
 
   // 配信者プロファイルとSRTの操作で使う確認ダイアログ。
-  function confirmAction({ title, text, ok, danger = false }) {
+  function confirmAction({ title, text, ok, danger = false, facts = [] }) {
     const dialog = $("#voice-confirm-dialog");
     if (!dialog) return Promise.resolve(false);
     $("#vc-title").textContent = title;
     $("#vc-body").textContent = text;
+    // 消えるもの・残るもののような対の項目は、本文の上に見出しと値の組で示す
+    const list = $("#vc-facts");
+    if (list) {
+      list.replaceChildren(...facts.flatMap(([term, value]) => {
+        const dt = document.createElement("dt");
+        const dd = document.createElement("dd");
+        dt.textContent = term;
+        dd.textContent = value;
+        return [dt, dd];
+      }));
+      list.hidden = !facts.length;
+    }
     const button = $("#vc-ok");
     button.textContent = ok;
     button.className = `btn ${danger ? "btn-danger-solid" : "btn-primary"}`;
@@ -1421,8 +1433,12 @@
       openProfileName({ title: "配信者名を変更", name: profileName(), note: "", profileId: data.profileRename }, target);
     } else if (data.profileDelete) {
       const ok = await confirmAction({
-        title: "配信者を削除しますか？",
-        text: `「${profileName()}」と保存した声の特徴量を削除し、アカウントの結び付けを解除します。アカウントと録画は残ります。バックアップには世代の入れ替わりまで残りますが、復元しても削除済みの内容は戻しません。`,
+        title: `配信者「${profileName()}」を削除しますか？`,
+        facts: [
+          ["消えるもの", `声のサンプル ${Number(data.samples || 0).toLocaleString()}件`],
+          ["残るもの", `アカウント ${Number(data.accounts || 0).toLocaleString()}件と録画 ${Number(data.recordings || 0).toLocaleString()}件`],
+        ],
+        text: "元に戻せません。アカウントの結び付けは解除します。バックアップには世代の入れ替わりまで残りますが、復元しても削除済みの内容は戻しません。",
         ok: "削除する", danger: true,
       });
       if (!ok) return;
@@ -2643,20 +2659,27 @@
     const checkBtn = event.target.closest("[data-check-streamer]");
     if (checkBtn) {
       const id = checkBtn.dataset.checkStreamer;
-      checkBtn.disabled = true;
-      checkBtn.dataset.actionRunning = "";
+      // 押した配信者の一覧の行だけ「確認中」にしてボタンを押せなくし、終わったら時刻を「0秒前」にする（続く部分更新で正確な値に置き換わる）
+      const rows = $$(`#streamers-tbody tr[data-streamer-id="${CSS.escape(id)}"]`);
+      const buttons = [checkBtn, ...rows.map((row) => $("[data-check-streamer]", row))].filter(Boolean);
+      for (const button of buttons) { button.disabled = true; button.dataset.actionRunning = ""; }
+      rows.forEach((row) => row.classList.add("is-checking"));
       try {
         const result = await api("POST", `/api/v1/streamers/${id}/check`);
         if (result.ok) {
           actionNotice(`check:${id}`, "");
           toast(`状態確認：${result.json.state}${result.json.reason ? "（" + result.json.reason + "）" : ""}`);
+          for (const row of rows) {
+            const time = $("[data-last-checked]", row);
+            if (time) { time.textContent = "0秒前"; time.classList.remove("faint", "is-stale"); }
+          }
           markRegions(["streamers"]);
         } else actionNotice(`check:${id}`, errorText(result));
       } catch {
         actionNotice(`check:${id}`, "手動確認の結果を取得できませんでした。");
       } finally {
-        delete checkBtn.dataset.actionRunning;
-        checkBtn.disabled = false;
+        rows.forEach((row) => row.classList.remove("is-checking"));
+        for (const button of buttons) { delete button.dataset.actionRunning; button.disabled = false; }
         schedule(0);
       }
       return;

@@ -321,7 +321,7 @@ def test_breakpoints_use_range_syntax_and_have_no_gap():
 def test_narrow_widths_fold_columns_and_drawer_contract():
     css = (WEBUI / "static" / "css" / "app.css").read_text(encoding="utf-8")
     js = (WEBUI / "static" / "js" / "app.js").read_text(encoding="utf-8")
-    for selector in (".col-rec", ".col-size", ".search-table .rec-cell"):
+    for selector in (".streamer-table .col-wide", ".col-size", ".search-table .rec-cell"):
         assert selector in css, selector
     assert 'tabindex="-1"' in (WEBUI / "templates" / "_streamer_panel.html").read_text(encoding="utf-8")
     assert "el.inert = on" in js  # ドロワーの間は背面を止める
@@ -339,4 +339,4 @@ def test_drawer_inert_covers_sidebar():
 
 def test_streamer_reason_is_narrowed_below_1440_without_panel():
     css = (WEBUI / "static" / "css" / "app.css").read_text(encoding="utf-8")
-    assert "@media (width < 1440px) { .streamer-table .monitor-reason { max-width: 130px; } }" in css
+    assert "@media (width < 1440px) { .streamer-table .monitor-reason { max-width: 150px; } }" in css

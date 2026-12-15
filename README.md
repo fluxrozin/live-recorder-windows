@@ -54,7 +54,7 @@ Paste a live URL, see what needs attention, or open what was just saved. Each it
 
 ### Streamers
 
-Eight people in this sample, seven of them watched. Live, offline, error, and monitoring off are separate states. The panel on the right is the person you selected: check now, edit, link the account to a streamer profile, recent takes with comment counts, and the regular commenters. Monitoring and automatic recording are two switches. Automatic recording collects video and comments together. Turning monitoring off keeps the recording switch’s saved value and disables the control until you watch them again.
+Eight people in this sample, seven of them watched. Live, offline, error, and monitoring off are separate states. Each row shows when it was last checked, with a Check button right next to it. The panel on the right is the person you selected: view their recordings, check now, edit, link the account to a streamer profile, recent takes with comment counts, and the regular commenters. Monitoring and automatic recording are two switches. Automatic recording collects video and comments together. Turning monitoring off keeps the recording switch’s saved value and disables the control until you watch them again.
 
 ![Streamers. A list with live status and two switches, and a detail panel for the selected person.](docs/images/streamers.png)
 
@@ -195,7 +195,7 @@ TikTok LIVE とツイキャスは、サービスごとに決めた間隔と共�
 
 ### 配信者
 
-見本では8名を登録し、うち7名を監視しています。状態は配信中・オフライン・エラー・監視OFF に分かれます。一覧で選んだ配信者の詳細は右側のパネルに表示され、今すぐ確認、編集、配信者への結び付けができるほか、最近の録画とコメント数、よくコメントする人が見られます。
+見本では8名を登録し、うち7名を監視しています。状態は配信中・オフライン・エラー・監視OFF に分かれます。各行の最終確認の横に「確認」ボタンがあります。一覧で選んだ配信者の詳細は右側のパネルに表示され、録画を見る、今すぐ確認、編集、配信者への結び付けができるほか、最近の録画とコメント数、よくコメントする人が見られます。
 
 監視と自動録画はそれぞれスイッチで切り替えます。自動録画をオンにすると、動画とコメントの両方を取得します。監視をオフにしても自動録画の設定は保持され、監視をオンに戻すまで切り替えられなくなります。
 

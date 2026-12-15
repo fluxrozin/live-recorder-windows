@@ -16,7 +16,7 @@
     </div>
   </div>
   {% if d.state != "ok" %}
-  <p class="sub muted">現在のモデルのサンプルが{{ d.map_min }}件以上になると分布図を表示します（いま{{ d.current|num }}件）。旧モデルのサンプルは同じ空間で比べられないため、図には置きません。</p>
+  <p class="sub muted">分布図は現在のモデルのサンプル{{ d.map_min }}件から（いま{{ d.current|num }}件）</p>
   {% else %}
   {% set summary = "現在のモデルのサンプル" ~ d.current ~ "件を、声の似かたに応じて平面に並べた図です。出典の録画は" ~ (d.sources|length + (d.other.recordings if d.other else 0)) ~ "本。" ~ ("珍しい声は" ~ d.rare ~ "件。" if d.rare else "") ~ ("1本の録画に偏っています。" if d.bias else "") %}
   <figure class="vm-figure">
@@ -65,9 +65,6 @@
   {% endif %}
   {% if not d.rare_judged %}
   <p class="sub muted">「珍しい声」の印には、現在のモデルのサンプルが{{ d.rare_min }}件以上必要です。</p>
-  {% endif %}
-  {% if p.status.stale %}
-  <p class="sub muted">旧モデルの{{ p.status.stale|num }}件は図にありません</p>
   {% endif %}
   {% endif %}
 </section>
