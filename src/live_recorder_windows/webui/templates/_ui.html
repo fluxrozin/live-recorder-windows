@@ -167,3 +167,13 @@
 {% endmacro %}
 {# 声のプロファイルの状態。照合に使えるのは検査を通ったサンプルが必要件数以上のとき。 #}
 {% macro voice_status(status) %}{% if status.state == "ready" %}<span class="pill accent">利用可能</span>{% elif status.state == "mismatch" %}<span class="pill warn">要確認（モデル不一致）</span>{% elif status.state == "building" %}<span class="pill warn">構築中 {{ status.usable }}/{{ status.required }}</span>{% else %}<span class="chip chip-idle">未登録</span>{% endif %}{% endmacro %}
+{% macro auto_ass(seg, voice) %}
+  {% set published = seg.ass_kind == "extended" and seg.ass_path %}
+  {% set version = extended_ass_generation(seg) %}
+  {% set label = "自動選択で拡張ASSを再生成" if published else "自動選択で拡張ASSを生成" %}
+  <button type="button" class="btn btn-sm" data-request-auto-ass="{{ seg.id }}"
+          data-generation="{{ seg.transcript_generation }}" data-segment-no="{{ seg.segment_no }}"
+          data-profile="{{ voice.profile_id }}" data-profile-version="{{ voice.profile_version }}"
+          data-overwrite-generation="{{ version or '' }}" aria-label="{{ label }}（区間{{ seg.segment_no }}）"
+          {% if published and not version %}disabled title="公開版の所有情報を確認できません"{% endif %}>{{ label }}</button>
+{% endmacro %}

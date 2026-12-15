@@ -54,6 +54,7 @@ from .subtitles import (
     TIMELINE_TAGS,
     _parse_json_dict,
     extended_ass_coverage,
+    extended_ass_generation,
     read_transcript,
 )
 from .tiktok import USER_NOT_FOUND_REASON
@@ -687,6 +688,7 @@ class Web:
         self.env.globals["srt_sources"] = srt_sources
         self.env.globals["srt_output_cell"] = srt_output_cell
         self.env.globals["srt_generation"] = srt_generation
+        self.env.globals["extended_ass_generation"] = extended_ass_generation
         self.env.globals["health_services"] = health_services
         self.env.filters["dt_recent"] = self.dt_recent
         app = service.app
@@ -1875,7 +1877,19 @@ class Web:
 
     def _annotate_voice_detail(self, detail: dict) -> None:
         job = self._active_voice_job()
-        for part in detail.get("segments") or ():
+        parts = detail.get("segments") or ()
+        # 登録先は録画全体で共通。自動選択ボタン用の版と利用可否は1回だけ取得する。
+        detail["auto_voice"] = None
+        if detail.get("ended_at") and not any(
+            p.get("ass_attempt_kind") == "extended" and p.get("ass_state") in ("pending", "running") for p in parts
+        ):
+            first = next((p for p in parts if p.get("state") == "valid" and p.get("transcript_generation")), None)
+            if first:
+                try:
+                    detail["auto_voice"] = self.service.voices.segment_state(first["id"])
+                except VoiceError:
+                    pass  # 部分更新中に録画が削除された場合は操作を出さない
+        for part in parts:
             if part.get("ass_kind") == "extended":
                 snapshot = _parse_json_dict(part.get("ass_published_snapshot_json")) or {}
                 part["auto_selection"] = snapshot.get("auto_selection")
@@ -2978,7 +2992,7 @@ class Web:
             raise Rejected(409, _user_message(exc)) from None
 
     async def api_ass(self, segment_id: str, request: Request):
-        """単一ASS生成要求。空または mode=standard で標準ASS、speech_generation と samples/cue_ids 指定で拡張ASSを生成する。"""
+        """単一ASS生成要求。拡張ASSは手動サンプルか、この区間での自動選択を指定する。"""
         if not SEGMENT_ID.fullmatch(segment_id):
             raise Rejected(404, "対象の録画区間が見つかりません")
         raw = await request.body()
@@ -2998,16 +3012,24 @@ class Web:
             except RuntimeError as exc:
                 raise Rejected(409, _user_message(exc)) from None
         allowed = {"mode", "speech_generation", "cue_ids", "samples", "allow_partial_overwrite", "all_segments"}
-        # サンプルは samples（録画全体）か cue_ids（この区間だけの短縮形）のどちらか一方
-        if not set(body).issubset(allowed) or "speech_generation" not in body or ("cue_ids" in body) == ("samples" in body):
-            raise Rejected(422, "speech_generation と、samples か cue_ids のどちらかを指定してください")
-        generation = body["speech_generation"]
+        generation = body.get("speech_generation")
 
         def valid_generation(value) -> bool:
             return type(value) is str and re.fullmatch(r"[0-9]{1,40}-[0-9]{1,40}", value) is not None
 
         if not valid_generation(generation):
             raise Rejected(422, "音声字幕の世代が不正です")
+        auto_select = body.get("auto_select")
+        if "auto_select" in body:
+            if (mode != "extended" or set(body) != {"mode", "speech_generation", "auto_select"}
+                    or not isinstance(auto_select, dict)
+                    or set(auto_select) != {"profile_id", "profile_version", "overwrite_generation"}
+                    or not isinstance(auto_select["profile_id"], str) or not VOICE_ID.fullmatch(auto_select["profile_id"])
+                    or type(auto_select["profile_version"]) is not int or auto_select["profile_version"] < 1
+                    or (auto_select["overwrite_generation"] is not None and not valid_generation(auto_select["overwrite_generation"]))):
+                raise Rejected(422, "自動選択には配信者の登録先・版と上書き対象の世代だけを指定してください")
+        elif not set(body).issubset(allowed) or ("cue_ids" in body) == ("samples" in body):
+            raise Rejected(422, "speech_generation と、samples か cue_ids のどちらかを指定してください")
         allow_partial = body.get("allow_partial_overwrite", False)
         if type(allow_partial) is not bool:
             raise Rejected(422, "allow_partial_overwrite は真偽値で指定してください")
@@ -3046,6 +3068,7 @@ class Web:
                 samples=samples,
                 allow_partial_overwrite=allow_partial,
                 all_segments=all_segments,
+                auto_select=auto_select,
             )
         except LookupError as exc:
             raise Rejected(404, _user_message(exc)) from None

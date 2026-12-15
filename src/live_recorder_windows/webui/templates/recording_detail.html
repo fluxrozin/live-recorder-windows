@@ -8,6 +8,7 @@
 <div class="stack" data-region="recording_detail" data-src="/partials/recordings/{{ s.id }}" data-on="sessions history speech *">{% include "_recording_detail_body.html" %}</div>
 {% endblock %}
 {% block dialogs %}
+{% include "_voice_confirm_dialog.html" %}
 <dialog id="retitle-dialog" aria-labelledby="rt-title">
   <form class="dialog-body" id="retitle-form" method="dialog">
     <h2 id="rt-title">ファイル名を配信タイトルに合わせますか？</h2>

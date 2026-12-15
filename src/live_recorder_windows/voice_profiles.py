@@ -431,10 +431,12 @@ class VoiceProfiles:
         return seg, account, profile
 
     def segment_state(self, segment_id: str) -> dict:
-        """タイムラインの表示用。録画のアカウント・配信者・登録数。推論はしない。"""
+        """録画詳細・タイムラインと自動選択の照合用。字幕本文の読込や推論はしない。"""
         with self.engine.connect() as connection:
             connection.exec_driver_sql("BEGIN")
-            seg = connection.execute(sa.select(segments).where(segments.c.id == segment_id)).first()
+            seg = connection.execute(sa.select(
+                segments.c.session_id, segments.c.transcript_generation,
+            ).where(segments.c.id == segment_id)).first()
             if seg is None:
                 raise VoiceError(404, "録画の区間が見つかりません")
             _recorded, account = self._account_of_session(connection, seg.session_id)

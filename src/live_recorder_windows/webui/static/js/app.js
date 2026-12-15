@@ -198,6 +198,7 @@
   // 延期するのは入力・テキスト選択・開いているダイアログ・並べ替えと処理中の明示操作だけ。
   // 停止ボタンやリンク、表のスクロール枠にフォーカスが残っていても表示は追従する。
   const FOCUS_ATTRS = [
+    "data-request-auto-ass",
     "data-stop", "data-edit-streamer", "data-del-streamer", "data-check-streamer", "data-handle",
     "data-regen-comment", "data-export-srt", "data-delete-srt", "data-regen-speech", "data-regen-ass", "data-cancel-speech", "data-cancel-extended-ass", "data-open", "data-order-mode",
     "data-model-download", "data-focus-key", "data-copy-target", "data-preserve-scroll", "data-retitle",
@@ -2827,6 +2828,35 @@
         toast("文字起こしの受付を確認できませんでした。区間の字幕状態を読み直します", true);
         markRegions(["history", "speech"]);
       } finally { regenSp.disabled = false; }
+      return;
+    }
+    const autoAss = event.target.closest("[data-request-auto-ass]");
+    if (autoAss) {
+      if (autoAss.disabled) return;
+      const { requestAutoAss: id, generation, profile, profileVersion, overwriteGeneration, segmentNo } = autoAss.dataset;
+      if (overwriteGeneration && !await confirmAction({
+        title: `区間${segmentNo}の拡張ASSを上書きしますか？`,
+        text: "この区間から本人音声を自動で選び直します。生成に成功すると、手動で作成した版も含め、現在の拡張ASSは置き換わります。元に戻せません。",
+        ok: "上書きして再生成", danger: true,
+      })) return;
+      autoAss.disabled = true;
+      try {
+        const result = await api("POST", `/api/v1/segments/${encodeURIComponent(id)}/ass`, {
+          mode: "extended", speech_generation: generation,
+          auto_select: {
+            profile_id: profile, profile_version: Number(profileVersion),
+            overwrite_generation: overwriteGeneration || null,
+          },
+        });
+        if (result.ok) toast("本人音声の自動選択と拡張ASSの生成を受け付けました");
+        else toast(errorText(result), true);
+      } catch {
+        toast("自動生成の受付を確認できませんでした。区間の字幕状態を読み直します", true);
+      } finally {
+        autoAss.disabled = false;
+        markRegions(["history", "speech", "dashboard"]);
+        schedule(0);
+      }
       return;
     }
     const regenAss = event.target.closest("[data-regen-ass]");

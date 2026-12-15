@@ -1,3 +1,4 @@
+{% import "_ui.html" as ui %}
 {% set seg = segment %}
 {% set comment, speech = srt_sources(seg, segment_comment_state) %}
 {% macro source(cell) %}<b{% if cell.recorded %} class="st ok"{% endif %}>{{ cell.text }}</b>{% endmacro %}
@@ -56,18 +57,12 @@
   {% endif %}
 </div>
 
-{% macro manual_redo() %}
-  {% if ext.can_generate and not ext.session_active %}
-  <a class="btn btn-sm" data-manual-redo href="/recordings/{{ segment.session_id }}/timeline?seg={{ segment_id }}#manual-samples">手動で選び直す</a>
-  {% endif %}
-{% endmacro %}
 {% if pub.exists and pub.snapshot and pub.snapshot.auto_selection %}
 {% set info = pub.snapshot.auto_selection %}
 <div class="notice notice-info" data-auto-ass>
   <div class="actions">
     <strong>自動生成の拡張ASS</strong>
     <span class="num">自動選択の信頼度 {{ "%.1f"|format(info.score) }} / 100</span>
-    {{ manual_redo() }}
   </div>
   <div class="sub">登録音声との一致度 {{ info.profile }} 点・発話同士の一致度 {{ info.pair }} 点。最も低い類似度を100点換算した目安で、本人である確率ではありません。</div>
 </div>
@@ -75,7 +70,21 @@
 <p class="sub">公開中の拡張ASSは手動で選んだ音声を使用しています。</p>
 {% endif %}
 {% if att.snapshot and att.snapshot.selection_mode == "auto" and att.state in ("pending", "running", "blocked", "failed") %}
-<p class="sub" role="status">本人音声の自動選択・拡張ASSの自動生成：{{ att.state|ext_ass }}{% if att.error %}（{{ att.error }}）{% endif %}{{ manual_redo() }}</p>
+<p class="sub" role="status">本人音声の自動選択・拡張ASSの自動生成：{{ att.state|ext_ass }}{% if att.error %}（{{ att.error }}）{% endif %}</p>
+{% endif %}
+{% if ext.can_generate and not ext.session_active and seg.ass_state not in ("pending", "running") %}
+<div class="actions">
+  {% if voice.status.state == "ready" %}
+    {{ ui.auto_ass(seg, voice) }}
+  {% elif voice.profile_id %}
+    <span class="sub">自動選択には、利用可能な本人音声があと{{ voice.status.required - voice.status.usable }}件必要です。</span>
+  {% elif voice.streamer_id %}
+    <span class="sub">自動選択には<a href="/streamers/{{ voice.streamer_id }}">配信者プロファイルの設定</a>が必要です。</span>
+  {% endif %}
+  {% if pub.exists or (att.snapshot and att.snapshot.selection_mode == "auto") %}
+    <a class="btn btn-sm" data-manual-redo href="/recordings/{{ segment.session_id }}/timeline?seg={{ segment_id }}#manual-samples">手動で選び直す</a>
+  {% endif %}
+</div>
 {% endif %}
 {% if ext_coverage.generated and ext_coverage.missing %}
 <p class="notice notice-info" role="status">この録画には拡張ASSのない区間があります（{% for p in ext_coverage.missing %}区間{{ p.segment_no }}{{ "、" if not loop.last }}{% endfor %}）。「作業する」の「このサンプルで全{{ siblings|length }}区間を作成」でまとめて作成できます。</p>

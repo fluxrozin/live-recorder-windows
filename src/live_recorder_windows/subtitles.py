@@ -1164,6 +1164,20 @@ def extended_ass_generation(seg) -> str | None:
     return f"{int(vol)}-{int(fid)}"
 
 
+def _auto_ass_target_current(seg, snapshot: dict) -> bool:
+    """録画後の自動実行は標準版のみ。ボタンからの再生成は確認した公開世代に限る。"""
+    if "overwrite_generation" not in snapshot:
+        return seg.ass_kind == "standard" and bool(seg.ass_path)
+    expected = snapshot["overwrite_generation"]
+    if seg.ass_kind == "extended":
+        try:
+            return (bool(expected) and extended_ass_generation(seg) == expected
+                    and file_identity(checked_local_path(Path(seg.ass_path))) == (int(seg.ass_volume_id), int(seg.ass_file_id)))
+        except (OSError, TypeError, ValueError):
+            return False
+    return expected is None
+
+
 _EXTENDED_VIEW_MAX_BYTES = 64 * 1024 * 1024
 _extended_view_cache: dict[str, tuple[tuple, dict]] = {}
 
@@ -2764,13 +2778,17 @@ class SubtitlePipeline:
     def request_extended_ass(
         self, seg_id: str, *, speech_generation_id: str, cue_ids: list[int] | None = None,
         samples: list[dict] | None = None, allow_partial_overwrite: bool = False, all_segments: bool = False,
+        auto_select: dict | None = None,
     ) -> dict:
         """拡張ASS生成の受付検証・スナップショット固定・優先キュー投入（拡張ASS HTTP契約 MUST）。
 
         samples は録画全体で選んだサンプル（segment_id・cue_id・speech_generation）。cue_ids はこの区間だけの短縮形。
         生成する区間ごとに、自区間のサンプルと別区間のサンプル（元区間の録画から切り出す）へ振り分ける。
         all_segments=True は同じ録画の全有効区間を待機にし、順に生成する。生成できない区間は待機にせず理由を返す。
+        auto_select は画面で示した登録先・登録版と上書き確認した拡張ASS世代（初回は None）を持つ。
         """
+        if auto_select is not None and (samples is not None or cue_ids is not None or all_segments or allow_partial_overwrite):
+            raise ValueError("自動選択はこの区間だけに実行し、手動サンプルや部分版の上書きは指定できません")
         if samples is None:
             samples = [
                 {"segment_id": seg_id, "cue_id": cue_id, "speech_generation": speech_generation_id}
@@ -2802,7 +2820,18 @@ class SubtitlePipeline:
             current_gen = speech_generation(seg)
             if not current_gen or speech_generation_id != current_gen:
                 raise RuntimeError("音声字幕が更新されました。表示を更新してからサンプルを再選択してください")
-            selected = self._extended_ass_samples(seg, samples)
+            if auto_select is not None:
+                if seg.ass_state in ("pending", "running"):
+                    raise RuntimeError("ASSの処理が完了するまでお待ちください")
+                if not _auto_ass_target_current(seg, auto_select):
+                    raise RuntimeError("公開中の拡張ASSが変わりました。画面を更新して上書き対象を確認してください")
+                if self.voices is None or not self.voices.auto_binding_current(seg_id, {
+                    **auto_select, "speech_generation": current_gen,
+                }):
+                    raise RuntimeError("配信者の登録先・版と利用可能な音声を確認し、画面を更新してください")
+                selected = []
+            else:
+                selected = self._extended_ass_samples(seg, samples)
             if not any(item["segment_id"] == seg.id for item in selected):
                 # 自区間のサンプルが無くても、対象区間の確定発話と録画の所有は受付時に確かめる
                 self._extended_ass_inputs(seg)
@@ -2838,6 +2867,12 @@ class SubtitlePipeline:
                         target, generation, [item["cue_id"] for item in own], own + external,
                     )
                     snapshot["requested_at"] = requested_at
+                    if auto_select is not None:
+                        snapshot.update(
+                            selection_mode="auto", profile_id=auto_select["profile_id"],
+                            profile_version=auto_select["profile_version"],
+                            overwrite_generation=auto_select["overwrite_generation"],
+                        )
                     if external:
                         snapshot["external_samples"] = external
                     connection.execute(segments.update().where(segments.c.id == target.id).values(
@@ -3257,8 +3292,9 @@ class SubtitlePipeline:
 
         snapshot = _parse_json_dict(seg.ass_attempt_snapshot_json) or {}
         automatic = snapshot.get("selection_mode") == "auto"
-        if automatic and (self.voices is None or not self.voices.auto_binding_current(seg_id, snapshot)):
-            reason = "配信者プロファイルまたは音声字幕が変更されたため自動生成を見送りました"
+        if automatic and (self.voices is None or not _auto_ass_target_current(seg, snapshot)
+                          or not self.voices.auto_binding_current(seg_id, snapshot)):
+            reason = "配信者プロファイル、音声字幕または公開版が変更されたため自動生成を見送りました"
             self._mark_extended_ass(seg_id, expected_state="pending", new_state="blocked", error=reason)
             return {"segment_id": seg_id, "ass_state": "blocked", "error": reason}
         speech_cfg = self.settings["subtitles"]["speech"]
@@ -3411,7 +3447,7 @@ class SubtitlePipeline:
                     seg, snapshot, worker_out, profile["excluded"],
                 ):
                     status = "blocked"
-                    worker_reason = "本人音声の自動選択を見送りました。標準ASSを保持しています"
+                    worker_reason = "条件を満たす本人音声を選べませんでした。既存のASSは変更していません"
         except Exception as exc:
             logger.warning("拡張ASSの推論に失敗 segment=%s", seg_id, exc_info=True)
             status, worker_out = "failed", None
@@ -3687,7 +3723,8 @@ class SubtitlePipeline:
                     existing_path = None
                     existing_id = None
                 with self.voices._store_lock if automatic else nullcontext():
-                    if automatic and (fresh.ass_kind != "standard" or not self.voices.auto_binding_current(seg_id, snapshot)):
+                    if automatic and (not _auto_ass_target_current(fresh, snapshot)
+                                      or not self.voices.auto_binding_current(seg_id, snapshot)):
                         reason = "配信者プロファイルまたは公開版の変更により自動生成を見送りました。手動で選び直せます"
                         self._mark_extended_ass(seg_id, expected_state="running", new_state="blocked", error=reason, duration_ms=elapsed_ms)
                         return {"segment_id": seg_id, "ass_state": "blocked", "error": reason}

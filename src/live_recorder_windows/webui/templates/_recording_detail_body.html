@@ -123,7 +123,19 @@
             {{ saved(p, "ass_", p.ass_last_good_at, p.previous_ass) }}
             {% elif not p.ass_error and not omitted %}<span class="faint">—</span>{% endif %}
             {% if p.ass_error %}<div class="sub">{{ p.ass_error }}</div>{% endif %}</td>
-          <td class="w-act">{% if p.state == "valid" and not archive_pending %}{% if p.ass_attempt_kind == "extended" and p.ass_state in ('pending', 'running') %}<button type="button" class="btn btn-sm ghost" data-cancel-extended-ass="{{ p.id }}" aria-label="拡張ASSの生成を中止（区間{{ p.segment_no }}）" title="この録画で待機中・生成中の拡張ASSをまとめて中止します">中止</button>{% elif p.ass_kind != "extended" %}<button type="button" class="btn btn-sm ghost" data-regen-ass="{{ p.id }}" aria-label="ASS再生成（区間{{ p.segment_no }}）"{{ ' disabled' if not s.ended_at or p.ass_state in ('pending', 'running') or p.speech_state in ('pending', 'running') }}>再生成</button>{% endif %}{% endif %}{% if p.state == "valid" and p.ass_path and p.ass_kind == "extended" %}<a class="btn btn-sm ghost" href="/recordings/{{ s.id }}/timeline?seg={{ p.id }}&amp;view=extended">開く</a>{% endif %}</td>
+          <td class="w-act">
+            {% if valid and s.auto_voice and s.auto_voice.status.state == "ready" and p.transcript_generation and p.speech_cue_count != 0 and p.speech_state not in ("empty", "pending", "running") and p.ass_state not in ("pending", "running") %}
+            <div>{{ ui.auto_ass(p, s.auto_voice) }}</div>
+            {% endif %}
+            {% if valid and p.ass_attempt_kind == "extended" and p.ass_state in ('pending', 'running') %}
+            <button type="button" class="btn btn-sm ghost" data-cancel-extended-ass="{{ p.id }}" aria-label="拡張ASSの生成を中止（区間{{ p.segment_no }}）" title="この録画で待機中・生成中の拡張ASSをまとめて中止します">中止</button>
+            {% elif valid and p.ass_kind != "extended" %}
+            <button type="button" class="btn btn-sm ghost" data-regen-ass="{{ p.id }}" aria-label="標準ASSを再生成（区間{{ p.segment_no }}）"{{ ' disabled' if not s.ended_at or p.ass_state in ('pending', 'running') or p.speech_state in ('pending', 'running') }}>標準ASSを再生成</button>
+            {% endif %}
+            {% if p.state == "valid" and p.ass_path and p.ass_kind == "extended" %}
+            <a class="btn btn-sm ghost" href="/recordings/{{ s.id }}/timeline?seg={{ p.id }}&amp;view=extended">開く</a>
+            {% endif %}
+          </td>
         </tr>
       </tbody>
       {% endfor %}

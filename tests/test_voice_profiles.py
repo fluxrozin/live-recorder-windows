@@ -45,6 +45,7 @@ from live_recorder_windows.profile_worker import (
     run_rank,
     select_references,
 )
+from live_recorder_windows.subtitles import extended_ass_generation
 from live_recorder_windows.voice_profiles import MIN_SAMPLES, OVERLAP_LIMIT, VoiceError
 from test_db_backup import _revision, _root
 from test_extended_ass_stage2 import _make_service, _seed_segment
@@ -194,6 +195,112 @@ def test_default_automatic_publish_and_manual_redo(env, monkeypatch):
     assert "data-auto-ass" not in client.get(url).text
     pipe._queue_auto_extended_ass(SEGMENT, published["speech_generation"])
     assert _segment_row(engine).ass_state == "completed" and _sample_count(engine) == 10
+
+
+def _auto_request(service, row):
+    voice = service.voices.segment_state(SEGMENT)
+    return {
+        "mode": "extended", "speech_generation": row.transcript_generation,
+        "auto_select": {
+            "profile_id": voice["profile_id"], "profile_version": voice["profile_version"],
+            "overwrite_generation": extended_ass_generation(row),
+        },
+    }
+
+
+def test_request_automatic_for_existing_recording(env, monkeypatch):
+    service, engine, *_ = env
+    row = _start_automatic(env, monkeypatch, count=9)
+    pipe = service.subtitles
+    client = TestClient(service.app, base_url="http://127.0.0.1:18261")
+    url = f"/api/v1/segments/{SEGMENT}/ass"
+    detail = f"/recordings/{'a' * 32}"
+    timeline = f"{detail}/timeline?seg={SEGMENT}"
+    headers = {"X-CSRF-Token": service.csrf}
+
+    def post(body):
+        return client.post(url, headers=headers, json=body).status_code
+
+    old = _auto_request(service, row)
+    assert post(old) == 409
+    assert "data-request-auto-ass" not in client.get(timeline).text
+    service.voices.register(SEGMENT, row.transcript_generation, [1], old["auto_select"]["profile_id"])
+    assert post(old) == 409
+    body = _auto_request(service, row)
+    auto = body["auto_select"]
+    assert auto["overwrite_generation"] is None
+    for page in (detail, timeline):
+        assert 'data-request-auto-ass="' + SEGMENT + '"' in client.get(page).text
+    assert client.post(url, json=body).status_code == 403
+    for extra in ({"cue_ids": [2]}, {"samples": []}, {"allow_partial_overwrite": True}, {"all_segments": True},
+                  {"mode": "standard"}, {"auto_select": None}, {"auto_select": {**auto, "profile_version": True}},
+                  {"auto_select": {**auto, "overwrite_generation": True}}, {"auto_select": {**auto, "extra": 1}}):
+        assert post(body | extra) == 422
+    assert post(body | {"speech_generation": "1-2"}) == 409
+    assert post(body | {"auto_select": {**auto, "profile_id": "0" * 32}}) == 409
+    assert post(body) == 202
+    assert post(body) == 409
+    assert "data-request-auto-ass" not in client.get(timeline).text
+    assert pipe._run_extended_ass_for_segment(SEGMENT)["ass_state"] == "completed"
+    published = _segment_row(engine)
+    snapshot = json.loads(published.ass_published_snapshot_json)
+    assert published.transcript_generation == row.transcript_generation
+    assert snapshot["selection_mode"] == "auto" and snapshot["auto_selection"]["score"] > 0
+    assert 1 not in snapshot["cue_ids"]
+    assert post(body) == 409  # 初回用の古い画面から拡張ASSを上書きしない
+    confirmed = _auto_request(service, published)
+    version = confirmed["auto_select"]["overwrite_generation"]
+    for page in (detail, timeline, timeline + "&view=extended"):
+        assert f'data-overwrite-generation="{version}"' in client.get(page).text
+    assert post(confirmed) == 202
+    assert pipe._run_extended_ass_for_segment(SEGMENT)["ass_state"] == "completed"
+    assert extended_ass_generation(_segment_row(engine)) != version
+    assert post(confirmed) == 409 and _sample_count(engine) == 10
+
+
+@pytest.mark.parametrize("case", ["abstain", "failed", "partial", "changed", "cancel", "success"])
+def test_request_automatic_over_manual(env, monkeypatch, case):
+    service, engine, *_ = env
+    row = _start_automatic(env, monkeypatch)
+    pipe = service.subtitles
+    pipe.cancel_extended_ass(SEGMENT)
+    pipe.request_extended_ass(SEGMENT, speech_generation_id=row.transcript_generation, cue_ids=[1, 2, 3])
+    assert pipe._run_extended_ass_for_segment(SEGMENT)["ass_state"] == "completed"
+    before = _segment_row(engine)
+    raw = Path(before.ass_path).read_bytes()
+    body = _auto_request(service, before)
+    client = TestClient(service.app, base_url="http://127.0.0.1:18261")
+    response = client.post(f"/api/v1/segments/{SEGMENT}/ass", headers={"X-CSRF-Token": service.csrf}, json=body)
+    assert response.status_code == 202
+    worker = pipe.extended_ass_worker_fn
+
+    def run(video, request):
+        assert not request["sample_ids"]
+        if case == "abstain":
+            return "ok", {"auto_selection": None, "standard_events": []}, ""
+        if case == "failed":
+            return "failed", None, "合成失敗"
+        status, result, reason = worker(video, request)
+        if case == "partial":
+            result["reasr_error"] = "合成失敗"
+        if case == "changed":
+            with engine.begin() as connection:
+                connection.execute(segments.update().where(segments.c.id == SEGMENT).values(ass_file_id="1"))
+        return status, result, reason
+
+    pipe.extended_ass_worker_fn = run
+    if case == "cancel":
+        pipe.cancel_extended_ass(SEGMENT)
+    else:
+        result = pipe._run_extended_ass_for_segment(SEGMENT)
+        if case == "success":
+            assert result["ass_state"] == "completed"
+            assert "selection_mode=auto" in Path(before.ass_path).read_text(encoding="utf-8-sig")
+            return
+        assert result["ass_state"] == {"failed": "failed", "partial": "partial"}.get(case, "blocked")
+    after = _segment_row(engine)
+    assert after.ass_published_snapshot_json == before.ass_published_snapshot_json
+    assert Path(after.ass_path).read_bytes() == raw
 
 
 def test_automatic_selection_backtracks_and_filters():
