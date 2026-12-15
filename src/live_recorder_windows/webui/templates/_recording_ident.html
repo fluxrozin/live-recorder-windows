@@ -1,0 +1,51 @@
+{% import "_ui.html" as ui %}
+{# 録画の識別ヘッダー（2026-12-15 利用者判断）とタブ。tab は表示中のタブ。操作は概要のときだけ右に置く。
+   1段目：頭文字アバター・配信者名・@ID・保存結果。2段目：サービス・録画方式・タイトル・取得の開始〜終了・長さ・区間数。 #}
+{% set tab = tab|default("overview") %}
+{% set archive_pending = s.archive is defined and s.archive.state in ("running", "incomplete", "unknown", "deleted") %}
+{% set valid_parts = s.segments|selectattr("state", "equalto", "valid")|list %}
+{% set live = s.live_activity %}
+{% set total = namespace(ms=0) %}{% for p in valid_parts %}{% set total.ms = total.ms + (p.duration_ms or 0) %}{% endfor %}
+<div class="head rec-head">
+  {{ ui.avatar(s|who, s.platform ~ ":" ~ s.account) }}
+  <div class="cell2 rec-ident">
+    <div class="rec-name-line">
+      <h1>{{ s|who }}</h1>{% if (s|who) != s.account %}<span class="muted handle">@{{ s.account }}</span>{% endif %}
+      {% if live %}
+        {% if live.stopping %}<span class="pill warn">停止処理中</span>
+        {% elif live.receiving|default(live.recording) %}<span class="pill rec">録画中 · 経過 <span class="num" data-elapsed-from="{{ live.started|iso }}">—</span></span>
+        {% else %}<span class="pill warn">{{ live.recording_label }}</span>{{ ui.last_write(live) }}{% endif %}
+      {% elif s.active %}<span class="pill warn">取得状態を確認中</span>
+      {% elif archive_pending %}<span class="pill warn">アーカイブの状態を確認</span>
+      {% elif not s.ended_at %}<span class="pill warn">中断</span>
+      {% elif s.recording_failed %}<span class="pill err">録画失敗</span>
+      {% elif not s.segments %}<span class="pill neutral">{{ "コメントのみ" if s.comments else "録画なし" }}</span>
+      {% elif s.segments|selectattr("state", "equalto", "held")|list %}{% if valid_parts %}<span class="pill ok">保存済み</span><span class="pill warn">一部のみ</span>{% else %}<span class="pill warn">保留</span>{% endif %}
+      {% else %}<span class="pill {{ 'ok' if s.recording_state == 'valid' else 'warn' }}">{{ s.recording_state|rec }}</span>{% endif %}
+    </div>
+    <span class="sub muted rec-meta">{{ s.platform|svc }} · {{ "手動録画" if s.mode == "instant" else "自動録画" }} · {{ (s.title or "")|trim or "無題" }} ·
+      <span class="num">{{ s.started_at|dt("%Y/%m/%d %H:%M") }} — {% if s.ended_at %}{{ s.ended_at|dt("%H:%M" if s.ended_at|dt("%Y%m%d") == s.started_at|dt("%Y%m%d") else "%m/%d %H:%M") }}{% elif live or s.active %}（取得中）{% else %}終了未確認{% endif %}</span>{% if valid_parts %} · <span class="num">{{ total.ms|hms(ms=True) }}</span>{% endif %}{% if s.segments|length %} · {{ s.segments|length }}区間{% endif %}</span>
+  </div>
+  {% if tab == "overview" %}
+  <div class="rec-actions">
+    {% if s.active or live %}
+      {% set watch = s.platform|watch_url(s.account) %}
+      {% if watch %}<a class="btn btn-sm" href="{{ watch }}" target="_blank" rel="noopener noreferrer" aria-label="{{ s|who(true) }}の配信を{{ s.platform|svc }}で開く（新しいタブ）">配信を開く</a>{% endif %}
+      <a class="btn btn-sm" href="/recordings/{{ s.id }}/timeline">タイムラインを開く</a>
+      {% if not s.stopping %}<button type="button" class="btn btn-sm btn-danger-solid" data-stop="{{ s.id }}" data-name="{{ s|who(true) }}">録画を停止…</button>{% endif %}
+    {% else %}
+      <a class="btn btn-sm btn-primary" href="/recordings/{{ s.id }}/timeline{% if not valid_parts and s.comments %}?seg=all{% endif %}">タイムラインを開く</a>
+      {% if s.retitle and s.retitle.allowed %}<button type="button" class="btn btn-sm" data-retitle="{{ s.id }}" data-files="{{ s.retitle.files }}" data-old="{{ s.retitle.old_name }}" data-new="{{ s.retitle.new_name }}">ファイル名をタイトルに合わせる</button>{% endif %}
+      {# アーカイブ削除はメニューに隠さず見出しの右に直接置く。押せないときは薄くして理由を直下に1行で出す（2026-12-06・12-15 利用者判断）。 #}
+      {% set archive_note = s.archive.reason if s.archive is defined and s.archive.reason else "" %}
+      {% if s.archive is defined %}<button type="button" class="btn btn-sm btn-danger" data-open="archive-del-dialog"{{ ' disabled' if not s.archive.allowed }}{{ ' aria-describedby="archive-del-note"'|safe if archive_note }}>{{ "削除を再試行…" if s.archive.state == "incomplete" else "アーカイブを削除…" }}</button>{% endif %}
+      {% if archive_note %}<span class="sub muted rec-archive-note" id="archive-del-note" role="status">{{ archive_note }}</span>{% endif %}
+    {% endif %}
+  </div>
+  {% endif %}
+</div>
+<nav class="tabs" aria-label="録画の表示">
+  <a href="/recordings/{{ s.id }}"{% if tab == "overview" %} aria-current="page"{% endif %}>概要</a>
+  <a href="/recordings/{{ s.id }}/timeline"{% if tab == "timeline" %} aria-current="page"{% endif %}>タイムライン</a>
+  <a href="/recordings/{{ s.id }}/logs"{% if tab == "logs" %} aria-current="page"{% endif %}>ログ</a>
+</nav>

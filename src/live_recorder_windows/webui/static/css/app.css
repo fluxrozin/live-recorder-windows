@@ -1015,31 +1015,134 @@ details[open] > summary .when-closed { display: none; }
 /* 1280px未満：検索結果の「録画」列は長い配信者名を省略して、表の横あふれを避ける */
 @media (width < 1280px) { .search-table .rec-cell .name, .search-table .rec-cell .sub { display: block; max-width: 200px; overflow: hidden; text-overflow: ellipsis; } }
 
-/* 録画詳細（見出し・状態の行・ファイル表） */
-.rec-head { flex-wrap: nowrap; }
-.rec-head .cell2 { gap: 2px; }
-.rec-state-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
-.rec-state-row .spacer { flex: 1; }
-.rec-quality { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 16px; }
+/* 録画詳細（2026-12-15）：識別ヘッダー・帯・「区間と成果物」の表・右の列 */
+.rec-back { display: flex; justify-content: flex-end; }
+.rec-back:not(:has(> a:not([hidden]))) { display: none; }
+.rec-head { flex-wrap: nowrap; align-items: flex-start; }
+.rec-head > .avatar { width: 36px; height: 36px; font-size: 0.9375rem; flex: none; margin-top: 2px; }
+.rec-head .cell2 { gap: 3px; flex: 1 1 auto; }
+.rec-name-line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.rec-name-line h1 { margin: 0; }
+.rec-meta { overflow-wrap: anywhere; }
+.rec-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 6px 8px; flex: 0 1 auto; max-width: 52%; }
+.rec-actions .rec-archive-note { flex-basis: 100%; text-align: right; }
+.rec-archive-note { max-width: 360px; margin-left: auto; }
+.pill.ok { background: var(--lr-live-bg); color: var(--lr-live); }
+.pill.run { background: var(--lr-comment-bg); color: var(--lr-comment-fg); }
+.pill.rec { background: var(--lr-err-bg); color: var(--lr-rec); }
+.callout { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; padding: 9px 14px; border-radius: var(--lr-r-lg); border: 1px solid var(--lr-border); background: var(--lr-surface-sub); font-size: var(--lr-fs-aux); }
+.callout > strong { flex: none; }
+.callout-text { flex: 1 1 20rem; min-width: 0; }
+.callout-acts { display: inline-flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+.callout-warn { border-color: color-mix(in srgb, var(--lr-warn-dot) 40%, #fff); background: var(--lr-warn-bg); }
+.callout-warn > strong { color: var(--lr-warn); }
+.callout-err { border-color: var(--lr-err-line); background: var(--lr-err-bg); }
+.callout-err > strong { color: var(--lr-err); }
+.callout-ext { border-color: var(--lr-accent-line); background: var(--lr-accent-soft); }
+.callout-ext > strong { color: var(--lr-accent); }
 .rec-quality ul { display: flex; flex: 1 1 18rem; flex-wrap: wrap; gap: 4px 18px; margin: 0; padding: 0; list-style: none; }
 .rec-quality li { font-variant-numeric: tabular-nums; }
-[data-preserve-scroll="gaps"] td:last-child { min-width: min(22rem, 100vw - 90px); }
-[data-preserve-scroll="gaps"] td:nth-child(-n+2), [data-preserve-scroll="gaps"] td a { white-space: nowrap; }
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)); }
+.kpi { display: grid; gap: 2px; align-content: start; padding: 10px 16px; min-width: 0; }
+.kpi + .kpi { border-left: 1px solid var(--lr-border); }
+.kpi .k { font-size: var(--lr-fs-caption); color: var(--lr-text-muted); white-space: nowrap; }
+.kpi .v { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; font-size: var(--lr-fs-kpi); font-weight: 600; white-space: nowrap; }
+.kpi .v small { font-size: var(--lr-fs-caption); font-weight: 400; color: var(--lr-text-muted); }
 .card-title { font-size: var(--lr-fs-body); font-weight: 600; margin: 0; padding: 12px 18px 0; }
-/* 名前（2行）・状態の印・処理・操作ボタンの1行目を同じ基線に揃える（上揃えだと部品ごとの行箱の差で縦がずれる） */
-.t.files-table { min-width: 560px; }
-.files-table th[scope="row"] { min-width: 10rem; }
-.files-table .video-info { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 10px; }
-.files-table .st.off { color: var(--lr-text-muted); }
-.file-save-details { display: flex; flex-wrap: wrap; column-gap: 12px; }
-.t.files-table td, .t.files-table tbody th[scope="row"] { vertical-align: baseline; padding-top: 10px; padding-bottom: 10px; }
-.storage-location { margin: 0; }
-.rec-table .who .cell2 { max-width: 360px; }
+.card-h { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 10px 14px; border-bottom: 1px solid var(--lr-border); }
+.card-h :is(h2, h3) { margin: 0; font-size: var(--lr-fs-section); font-weight: 600; }
+.card-h h3 { font-size: var(--lr-fs-body); }
+.rec-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; align-items: start; }
+.rec-side { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: start; }
+@media (width >= 1280px) {
+  .rec-grid { grid-template-columns: minmax(0, 1fr) 340px; }
+  .rec-side { grid-template-columns: minmax(0, 1fr); }
+}
+.storage-location { margin: 0; padding: 8px 14px 0; }
+.matrix-card .table-wrap { overflow-x: auto; }
+.t.matrix { width: 100%; }
+.t.matrix thead th { vertical-align: bottom; min-width: 12.5rem; text-align: left; white-space: normal; }
+.t.matrix thead th .sub { display: block; white-space: normal; }
+.t.matrix .matrix-seg { display: block; font-weight: 600; }
+.t.matrix .matrix-corner { width: 6.5rem; }
+.t.matrix tbody th[scope="row"] { width: 6.5rem; vertical-align: top; font-weight: 600; white-space: nowrap; padding-top: 12px; }
+.t.matrix tbody td { vertical-align: top; padding-top: 10px; padding-bottom: 10px; }
+.t.matrix tbody tr:hover { background: none; }
+.mcell-state { display: flex; flex-wrap: wrap; gap: 4px; }
+.mcell-proc { display: grid; gap: 1px; margin-top: 4px; font-size: var(--lr-fs-caption); color: var(--lr-text-sub); overflow-wrap: anywhere; }
+.mcell-proc .sub-warn { color: var(--lr-warn); font-weight: 600; }
+.mcell-file { margin-top: 3px; font-family: var(--lr-font-mono); font-size: 0.6875rem; color: var(--lr-text-muted); }
+.mcell-file.is-none { font-family: inherit; }
+.mcell-acts { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.mcell-acts:empty { display: none; }
+.matrix-note { margin: 0; padding: 8px 14px 10px; }
+.side-kv { padding: 10px 14px; gap: 6px 12px; }
+.side-body { padding: 10px 14px; font-size: var(--lr-fs-aux); display: grid; gap: 4px; margin: 0; }
+.gap-list { list-style: none; margin: 0; padding: 4px 14px 10px; display: grid; gap: 10px; font-size: var(--lr-fs-aux); }
+.gap-list > li { display: grid; gap: 2px; padding-top: 8px; }
+.gap-list > li + li { border-top: 1px solid var(--lr-border); }
+.gap-acts { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+@media (width < 1280px) {
+  .rec-actions { max-width: 60%; }
+  .kpis { grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); }
+  .kpi { padding: 9px 11px; }
+  .kpi .v { font-size: var(--lr-fs-body); }
+}
+.rec-table .who .cell2 { max-width: 300px; }
+/* 録画一覧（2026-12-15）：日の見出し・長さの帯・処理の流れ・要対応 */
+.rec-table .who { align-items: flex-start; }
+.rec-table .who .avatar { margin-top: 1px; }
+.rec-table .name-line { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.rec-table .name-line .name { flex: 0 1 auto; font-weight: 600; }
+.rec-table .handle { flex: 0 1 auto; font-size: var(--lr-fs-caption); }
+.rec-table tr.day-row > th { background: var(--lr-surface-sub); padding-top: 6px; padding-bottom: 6px; font-weight: 400; text-align: left; }
+.rec-table .day-label { font-weight: 600; margin-right: 10px; }
+.rec-table th.col-flow .flow-legend { display: none; }
+.rec-table td.col-dur { min-width: 128px; }
+.dur { display: grid; gap: 3px; }
+.dur-line { display: flex; align-items: baseline; gap: 6px; white-space: nowrap; }
+.dur-q { display: inline-grid; place-items: center; width: 14px; height: 14px; border-radius: 50%; background: var(--lr-hover); color: var(--lr-text-sub); font-size: 10px; font-weight: 600; cursor: help; align-self: center; }
+.dur-q.warn { background: var(--lr-warn-bg); color: var(--lr-warn); }
+.live-mark { color: var(--lr-rec); font-size: var(--lr-fs-caption); font-weight: 600; }
+.live-mark::before { content: "● "; }
+.durbar { display: block; width: 100%; max-width: 150px; height: 6px; border-radius: 3px; overflow: hidden; }
+.durbar-bg { fill: var(--lr-accent-line); }
+.durbar.is-live .durbar-bg { fill: var(--lr-err-line); }
+.durbar-cut { stroke: var(--lr-surface); stroke-width: 2px; vector-effect: non-scaling-stroke; }
+.durbar-shift { stroke: var(--lr-warn-dot); stroke-width: 2px; vector-effect: non-scaling-stroke; }
+.durbar-gap { fill: var(--lr-rec); }
+.durbar-gap-mark { stroke: var(--lr-rec); stroke-width: 2px; vector-effect: non-scaling-stroke; }
+.flow { display: flex; flex-wrap: wrap; gap: 4px; max-width: 330px; }
+.fst { display: inline-flex; align-items: center; gap: 3px; height: 22px; padding: 0 7px; border: 1px solid var(--lr-border); border-radius: var(--lr-r-sm); background: var(--lr-surface); font-size: var(--lr-fs-caption); white-space: nowrap; color: var(--lr-text-sub); }
+.fst i { font-style: normal; font-weight: 600; }
+.fst b { font-weight: 600; }
+.fst-ok { border-color: color-mix(in srgb, var(--lr-live) 30%, #fff); }
+.fst-ok i { color: var(--lr-live); }
+.fst-ext { border-color: var(--lr-accent-line); color: var(--lr-accent); }
+.fst-part { border-color: color-mix(in srgb, var(--lr-warn-dot) 45%, #fff); background: var(--lr-warn-bg); color: var(--lr-warn); }
+.fst-fail { border-color: var(--lr-err-line); background: var(--lr-err-bg); color: var(--lr-err); }
+.fst-run { border-color: var(--lr-accent-line); background: var(--lr-comment-bg); color: var(--lr-comment-fg); }
+.fst-rec { border-color: var(--lr-err-line); background: var(--lr-err-bg); color: var(--lr-rec); }
+.fst-none { color: var(--lr-text-disabled); }
+.why { font-size: var(--lr-fs-aux); line-height: 1.35; }
+.why-err { color: var(--lr-err); }
+.why-warn { color: var(--lr-warn); }
+.why-ext { color: var(--lr-accent); }
+.why-run { color: var(--lr-comment-fg); }
+.rec-table .why-inline { display: none; font-size: var(--lr-fs-caption); }
+.rec-table td.col-why { min-width: 9rem; max-width: 16rem; }
+.sub.sub-run { color: var(--lr-comment-fg); }
+.filter-chip { gap: 4px; }
+@media (width < 1280px) {
+  .rec-table .col-why { display: none; }
+  .rec-table .why-inline { display: block; }
+  .sort-note { display: none; }
+  .flow { max-width: 230px; }
+}
 [data-preserve-scroll="streamer-history"] .cell2 { min-width: 8rem; max-width: 10rem; }
 [data-preserve-scroll="streamer-history"] .t :is(th, td) { padding-inline: 8px; }
 @media (width < 1280px) {
   .rec-table .who .cell2, [data-preserve-scroll="home-history"] .who .cell2 { min-width: 7rem; }
 }
-.rec-archive-note { max-width: 360px; }
 
 .table-cues .cue-num { white-space: nowrap; margin-top: 2px; overflow-wrap: normal; }

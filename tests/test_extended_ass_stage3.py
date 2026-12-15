@@ -403,8 +403,11 @@ def test_preservation_migration_reconciler_logs_and_5_ui_screens(tmp_path):
         # SRTの2段目には実際のファイル名か「未出力」を出す。
         with engine.connect() as conn:
             speech_path = conn.execute(sa.select(segments.c.speech_path).where(segments.c.id == "b" * 32)).scalar_one()
-        assert f'<span>音声SRT</span><span class="sub muted break-anywhere">{Path(speech_path).name}</span>' in rec_page.text
-        assert '<span>コメントSRT</span><span class="sub muted">未出力</span>' in rec_page.text
+        # 「区間と成果物」の表：行が成果物、セルの下段がファイル名（2026-12-15 AB 共通）
+        def matrix_row(label):
+            return rec_page.text.split(f'<th scope="row">{label}</th>')[1].split("</tr>")[0]
+        assert f'<div class="mcell-file break-anywhere" title="{Path(speech_path).name}">' in matrix_row("音声SRT")
+        assert '<div class="mcell-file is-none">未出力</div>' in matrix_row("コメントSRT")
 
         set_page = client.get("/settings")
         assert set_page.status_code == 200

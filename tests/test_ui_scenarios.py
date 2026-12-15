@@ -93,8 +93,8 @@ def test_recordings_list_matrix_need_views_and_search(tmp_path):
         client = TestClient(service.app, base_url=HOST)
         multi = ui_fixture.MULTI_SESSION
         page = client.get("/recordings").text
-        assert f'data-session="{multi}"' in page and "3 区間" in page
-        assert "文字起こし：失敗 1/3" in page  # 完了・失敗・処理中の3区間は失敗が優先
+        assert f'data-session="{multi}"' in page and "3区間" in page
+        assert "音声：失敗 1/3" in page  # 完了・失敗・処理中の3区間は失敗が優先
         assert "ASS：保留 1/3" in page  # 保留は処理中より優先（利用者の対応が要る）
         counts = re.search(r'need=attention"[^>]*>要対応<span class="n">(\d+)</span>', page)
         assert counts and int(counts.group(1)) >= 1
@@ -118,10 +118,10 @@ def test_recordings_list_matrix_need_views_and_search(tmp_path):
         assert f'data-session="{multi}"' in partial and "<html" not in partial
         detail = client.get(f"/recordings/{multi}").text
         assert "<title>mizuki_lab | 録画 | LiveRecorder</title>" in detail
-        assert detail.count('scope="rowgroup"') == 3 and "CUDAのメモリが不足しました（架空）" in detail
+        assert detail.count('class="matrix-seg"') == 3 and "CUDAのメモリが不足しました（架空）" in detail
         assert 'aria-current="page">概要' in detail and multi in detail
-        # アーカイブ削除は状態の行に直接置き、「…」メニューとセッションIDのコピーは置かない（2026-12-06 利用者判断）。
-        status = detail[detail.index('class="rec-state-row"'):detail.index('aria-label="録画の記録"')]
+        # アーカイブ削除は見出しの操作に直接置き、「…」メニューとセッションIDのコピーは置かない（2026-12-06 利用者判断）。
+        status = detail[detail.index('class="rec-actions"'):detail.index('aria-label="録画の記録"')]
         assert 'class="btn btn-sm btn-danger" data-open="archive-del-dialog"' in status
         assert 'data-view-id="recording-menu"' not in detail and "セッションIDをコピー" not in detail
     finally:
@@ -144,7 +144,9 @@ def test_stress_detail_shows_comment_breakdown_wall_gap_and_processing_times(tmp
         client = TestClient(service.app, base_url=HOST)
         page = client.get(f"/recordings/{ui_fixture.STRESS_SESSION}").text
         assert "コメントの内訳" in page
-        assert "受信 640 · 重複除外 28 · 保存 600 · 破棄 12" in page and "収集エラーあり" in page
+        text = " ".join(re.sub(r"<[^>]+>", " ", page).split())
+        # 右の列の「コメントの内訳」は受信から保存までの流れで示す（2026-12-15 AB 共通）
+        assert "受信 640 → 重複除外 28 → 破棄 12 → 保存 600" in text and "収集エラーあり" in page
         assert "最終受信" in page
         assert "録画ファイルの再生時間が取得時間より5分00秒短い" in page
         assert "録画の途中に時間の飛び 1か所（計300秒）" in page
@@ -154,8 +156,11 @@ def test_stress_detail_shows_comment_breakdown_wall_gap_and_processing_times(tmp
         assert "話者推定 2分52秒" in page  # 拡張ASS
         assert "最終LIVE確認 2026/12/02 12:21:08" in page and "猶予後に確定した時刻" in page
         assert "ファイル名はタイトルが分かる前に決まったため「無題」のままです" in page
+        # 「コメントの内訳」は右の列（本文の部分更新）、見出し側の部分更新は数値の帯のコメント件数
+        body = client.get(f"/partials/recordings/{ui_fixture.STRESS_SESSION}").text
         status = client.get(f"/partials/recordings/{ui_fixture.STRESS_SESSION}?part=status").text
-        assert "コメントの内訳" in status
+        assert "コメントの内訳" in body and "コメントの内訳" not in status
+        assert '<span class="k">コメント</span>' in status
     finally:
         engine.dispose()
 
@@ -202,7 +207,8 @@ def test_running_subtitle_shows_elapsed_time(tmp_path, kind):
         assert elapsed in detail and elapsed in client.get(detail_url + "/timeline").text
         text = " ".join(re.sub(r"<[^>]+>", " ", detail).split())
         if kind == "speech":
-            assert "音声SRT 未出力 処理中 （経過" in text
+            # 「区間と成果物」のセルは状態 → 処理 → ファイルの順（2026-12-15 AB 共通）
+            assert "音声SRT 処理中 経過 — 未出力 中止" in text
         else:
             assert "出力 処理中" not in text
     finally:

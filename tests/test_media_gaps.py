@@ -331,8 +331,9 @@ def test_media_gap_is_shown_on_recording_pages_and_failure_list(tmp_path):
         listing = client.get("/recordings?quality=video").text
         assert "quality=video" in listing
         for body in (listing, client.get("/partials/recordings").text, client.get("/partials/dashboard/history").text):
-            assert ">保存結果<" in body and ">録画品質<" in body
-            assert ">保存済み<" in body and ">欠落 8.6秒<" in body and ">欠損あり<" not in body
+            # 保存結果は処理の流れの動画の段、録画品質は長さの帯の印とその読み上げ（2026-12-15 AB 共通）
+            assert ">処理の流れ<" in body and ">長さ・区間・欠落<" in body
+            assert 'title="動画：保存済み"' in body and "録画品質：欠落 8.6秒" in body and "録画品質：欠損あり" not in body
             assert "sub-warn" not in body.split(f'data-session="{SESSION_ID}"')[1].split("</tr>")[0]
         assert SESSION_ID not in client.get("/recordings?quality=comment").text
         assert client.get("/recordings?quality=bogus").status_code == 422
@@ -404,7 +405,7 @@ def test_media_gap_is_shown_on_recording_pages_and_failure_list(tmp_path):
         assert "再接続時の中断 2件（91.7秒）" in detail
         listing = client.get("/recordings?quality=video").text
         assert "h265_hd" not in listing
-        assert ">欠落 18.1秒<" in listing and "注意 再接続 1分32秒" in listing
+        assert "録画品質：欠落 18.1秒・" in listing and "再接続 1分32秒（注意）" in listing
         record_gap(
             engine, session_id=SESSION_ID, job_kind="recording", gap_kind="confirmed",
             reason="recording_reconnect:mp4:av:1280x720:640x360",
@@ -450,9 +451,12 @@ def test_quality_filters_distinguish_failure_from_held_and_comment_only_gap(tmp_
         client = TestClient(service.app, base_url="http://127.0.0.1:18931")
         failed_page = client.get("/recordings?quality=failed&need=attention").text
         badge = '<span class="pill err">録画失敗</span>'
-        assert failed in failed_page and held not in failed_page and badge in failed_page
-        for url in ("/", "/partials/dashboard/history", "/partials/recordings",
-                    f"/streamers/{streamer_id}", f"/partials/streamers/{streamer_id}/panel"):
+        # 録画一覧の行は「処理の流れ」の動画の段で失敗を示す（2026-12-15 AB 共通）。
+        stage = '<span class="fst fst-fail" title="動画：録画失敗">'
+        assert failed in failed_page and held not in failed_page and stage in failed_page
+        for url in ("/", "/partials/dashboard/history", "/partials/recordings"):
+            assert client.get(url).text.count(stage) == 1, url
+        for url in (f"/streamers/{streamer_id}", f"/partials/streamers/{streamer_id}/panel"):
             assert client.get(url).text.count(badge) == 1, url
         for url in (f"/recordings/{failed}", f"/partials/recordings/{failed}?part=status"):
             text = client.get(url).text
@@ -461,7 +465,7 @@ def test_quality_filters_distinguish_failure_from_held_and_comment_only_gap(tmp_
         assert ">保留<" in client.get(f"/recordings/{held}").text
         assert sid not in client.get("/recordings?quality=video").text
         comments = client.get("/partials/recordings?quality=comment").text
-        assert sid in comments and ">保存済み<" in comments and ">一部のみ<" in comments
+        assert sid in comments and 'title="動画：保存済み"' in comments and ">一部のみ<" in comments
         assert "コメント中断 1件（3.4秒）" in client.get(f"/recordings/{sid}").text
         with engine.begin() as conn:
             conn.execute(segments.update().where(segments.c.session_id == sid).values(
@@ -469,12 +473,13 @@ def test_quality_filters_distinguish_failure_from_held_and_comment_only_gap(tmp_
                 timeline_shift_enabled=False, ass_state="failed", duration_ms=3_600_000,
             ))
         shift = client.get("/recordings?quality=shift").text
-        assert sid in shift and ">保存済み<" in shift and ">時間の飛び<" in shift
+        assert sid in shift and 'title="動画：保存済み"' in shift and "時間の飛び" in shift
         record_gap(engine, session_id=sid, job_kind="recording", gap_kind="confirmed",
                    reason=media_gap_reason(1, MediaGap(1000, 171000, "both")), started_at=start)
         for url in ("/", "/partials/dashboard/history", "/partials/recordings"):
             row = client.get(url).text.split(f'data-session="{sid}"')[1].split("</tr>")[0]
-            assert ">保存済み<" in row and "注意 欠落 2分50秒" in row and ">時間の飛び<" in row, url
+            # 保存結果は処理の流れの動画の段、録画品質は長さの帯の印（2026-12-15 AB 共通）
+            assert 'title="動画：保存済み"' in row and "録画品質：欠落 2分50秒（注意）・時間の飛び" in row, url
         # アカウントパネルの最近の録画は保存結果の1語だけを出す（録画品質は一覧と録画詳細。2026-12-15）
         for url in (f"/streamers/{streamer_id}", f"/partials/streamers/{streamer_id}/panel"):
             row = client.get(url).text.split(f'data-session="{sid}"')[1].split("</li>")[0]
@@ -511,7 +516,8 @@ def test_live_phase_follows_progress_even_with_nonempty_temporary_file(tmp_path)
         row = client.get("/api/v1/sessions").json()["active"][0]
         assert row["recording_phase"] == "waiting_data" and row["stalled_since"] and not row["receiving"]
         detail = client.get(f"/partials/recordings/{item.id}?part=status").text
-        assert "データ受信待ち" in detail and "最終書込から" in detail and "コメント収集中" in detail
+        # 見出しは録画の状態、コメントの収集は数値の帯（LIVE）で示す（2026-12-15 AB 共通）
+        assert "データ受信待ち" in detail and "最終書込から" in detail and "<small>受信中</small>" in detail
         stop.media_progress = (time.monotonic(), time.time())
         assert service.recorder.active_rows()[0]["receiving"]
         for phase, label, since in [("waiting_video", "映像受信待ち", "最終映像から"),

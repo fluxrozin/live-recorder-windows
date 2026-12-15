@@ -1,5 +1,6 @@
 {% import "_ui.html" as ui %}
-{# 録画一覧：ホームの「最近の録画」と同じ列。時刻は年月日＋時:分、字幕はコメント・音声の収録状態とASSの出力状態。 #}
+{% import "_rec_row.html" as rr with context %}
+{# 録画一覧：取得開始の日ごとに見出し行を置き、行の時刻は時:分（ホームの「最近の録画」は年月日＋時:分、見出しなし）。 #}
 {% set params = {"q": q|default(""), "platform": platform, "mode": mode, "account": account|default(""), "state": state|default(""), "quality": quality|default(""), "need": need|default(""), "date_from": date_from|default(""), "date_to": date_to|default(""), "page_size": size} %}
 <span hidden data-list-counts data-head="{{ need_counts['']|num }}件" data-counts="{{ need_counts|tojson|forceescape }}"{% if running is defined %} data-running="{{ running|length }}"{% endif %}></span>
 <section class="card" aria-labelledby="rec-title">
@@ -7,32 +8,21 @@
   {% if rows %}
   <div class="table-wrap" data-preserve-scroll="recordings">
     <table class="t list rec-table" aria-labelledby="rec-title">
-      <thead><tr><th scope="col">配信</th><th scope="col">開始</th><th scope="col" class="r">長さ</th><th scope="col" class="r col-size">サイズ</th><th scope="col" class="r">コメント</th><th scope="col">保存結果</th><th scope="col">録画品質</th><th scope="col">{{ ui.sub_matrix_head() }}</th></tr></thead>
+      {{ rr.head() }}
+      {% for day in days %}
       <tbody>
-        {% for r in rows %}
-        {% set name = r|who(true) %}
-        <tr class="row-link" data-session="{{ r.id }}">
-          <td><div class="who">{{ ui.avatar(r|who, r.platform ~ ":" ~ r.account) }}<div class="cell2">
-            <a id="recording-{{ r.id }}" class="name clip" href="/recordings/{{ r.id }}?{{ qs(params, page=page) }}">{{ name }}</a>
-            <span class="sub muted clip">{{ r.platform|svc }}{% if r.mode == "instant" %} · 手動{% endif %} · {{ (r.title or "")|trim or "無題" }}</span>
-          </div></div></td>
-          <td class="num">{{ r.started_at|dt("%Y/%m/%d %H:%M") }}</td>
-          <td class="r">{% if r.duration_ms %}{{ r.duration_ms|hms(ms=True) }}{% else %}<span class="faint">—</span>{% endif %}{% if (r.segment_count or 0) > 1 %}<div class="sub muted">{{ r.segment_count }} 区間</div>{% endif %}</td>
-          <td class="r col-size">{% if r.size_bytes %}{{ r.size_bytes|size }}{% else %}<span class="faint">—</span>{% endif %}</td>
-          <td class="r">{{ ui.rec_comments(r) }}</td>
-          <td>{{ ui.rec_result(r) }}</td>
-          <td class="num">{{ ui.rec_quality(r) }}</td>
-          <td>{{ ui.sub_matrix_cells(r) }}</td>
-        </tr>
-        {% endfor %}
+        <tr class="day-row"><th scope="colgroup" colspan="7"><span class="day-label">{{ day.label }}</span>
+          <span class="sub muted num">{{ day.rows|length }}件{% if day.duration_ms %} · 計 {{ day.duration_ms|hms(ms=True) }}{% endif %}{% if day.size_bytes %} · {{ day.size_bytes|size }}{% endif %}{% if day.live %} · 録画中{% endif %}</span></th></tr>
+        {% for r in day.rows %}{{ rr.row(r, "/recordings/" ~ r.id ~ "?" ~ qs(params, page=page), "recording-" ~ r.id) }}{% endfor %}
       </tbody>
+      {% endfor %}
     </table>
   </div>
   {{ ui.pager("/recordings", params, page, pages, total) }}
   {% elif page > 1 %}
-  <div class="empty-state"><b>このページには録画がありません</b><a href="/recordings?{{ qs(params) }}">最初のページへ戻る</a></div>
+  <div class="empty-state"><b>このページには録画がありません</b><a class="btn btn-sm" href="/recordings?{{ qs(params) }}">最初のページへ戻る</a></div>
   {% elif filtered %}
-  <div class="empty-state"><b>条件に合う録画はありません</b><span>検索語や絞り込み、表示の切替を変えてください</span><a href="/recordings">条件を解除</a></div>
+  <div class="empty-state"><b>条件に合う録画はありません</b><span>検索語や絞り込み、表示の切替を変えてください</span><a class="btn btn-sm" href="/recordings">条件を解除</a></div>
   {% else %}
   <div class="empty-state tall"><b>まだ録画はありません</b><span>配信者を追加するか、ホームの欄に配信URLを貼り付けると録画が始まります</span></div>
   {% endif %}

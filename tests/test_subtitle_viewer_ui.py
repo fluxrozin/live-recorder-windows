@@ -781,7 +781,7 @@ def test_recordings_need_filter_regen_actions_and_timeline_links(tmp_path):
         row = f'data-session="{"a" * 32}"'
         detail = client.get(f"/recordings/{'a' * 32}").text
         assert f'data-regen-speech="{"b" * 32}"' in detail and f'data-regen-ass="{"b" * 32}"' in detail
-        assert f'href="{TL}?seg={"b" * 32}">タイムライン</a>' in detail
+        assert f'href="{TL}?seg={"b" * 32}" aria-label="区間1のタイムラインを開く">タイムライン</a>' in detail
         assert client.get("/subtitles").status_code == 404
 
         assert row not in client.get("/recordings?need=attention").text
@@ -1005,10 +1005,29 @@ def test_recordings_and_home_label_sources_independently_of_srt_output(tmp_path)
         for url in ("/recordings", "/partials/recordings", "/", "/partials/dashboard/history"):
             page = client.get(url).text
             row = page.split(f'data-session="{sid}"', 1)[1].split("</tr>", 1)[0]
-            for label in ("コメント：収録済み", "文字起こし：収録済み", "ASS：完了"):
-                assert f'class="g ok" title="{label}"><span class="sr-only">{label}</span>' in row, url
+            # 処理の流れ（2026-12-15 AB 共通）：正常な段は記号と名前だけ、状態は title と読み上げで示す
+            for label in ("コメント：収録済み", "音声：収録済み", "ASS：完了"):
+                assert f'class="fst fst-ok" title="{label}">' in row and f'<span class="sr-only">{label}</span>' in row, url
     finally:
         engine.dispose()
+
+
+def _matrix(html):
+    """録画概要の「区間と成果物」の表：行ラベル（動画・コメントSRT・音声SRT・ASS）→ 区間ごとのセル。"""
+    table = re.search(r'<table class="t matrix">(.*?)</table>', html, re.S).group(1)
+    rows = {}
+    for row in re.findall(r'<tr><th scope="row">.*?</tr>', table, re.S):
+        label = re.search(r'<th scope="row">(.*?)</th>', row).group(1)
+        rows[label] = re.findall(r"<td\b[^>]*>(.*?)</td>", row, re.S)
+    return table, rows
+
+
+def _cell_part(cell, part):
+    """セルの段（state・proc・file・acts）の表示文字列。無ければ空文字。"""
+    for chunk in cell.split('<div class="mcell-')[1:]:
+        if chunk.startswith(part):
+            return " ".join(re.sub(r"<[^>]+>", " ", chunk.split(">", 1)[1]).split())
+    return ""
 
 
 def test_file_table_shows_only_owned_saves_and_keeps_previous_times(tmp_path, monkeypatch):
@@ -1035,14 +1054,14 @@ def test_file_table_shows_only_owned_saves_and_keeps_previous_times(tmp_path, mo
                 saved_at="2026-12-14T11:55:32+00:00",
             ))
         for prefix in ("", "/partials"):
-            rows = re.findall(r'<tr>\s*<th scope="row">.*?</tr>', client.get(prefix + url).text, re.S)
-            for row, expected in zip(rows[1:3], [
-                "2026/12/14 20:55:32 更新", "文字起こし 2分12秒 2026/12/14 20:59:08 更新",
-            ], strict=True):
-                assert ">未出力</span>" in row.split("</th>")[0]
-                status, processing, _ = re.findall(r"<td\b[^>]*>(.*?)</td>", row, re.S)
-                assert 'class="st ok">収録済み</span>' in status
-                assert " ".join(re.sub(r"<[^>]+>", " ", processing).split()) == expected
+            _, rows = _matrix(client.get(prefix + url).text)
+            for label, expected in (
+                ("コメントSRT", "2026/12/14 20:55:32 更新"), ("音声SRT", "文字起こし 2分12秒 2026/12/14 20:59:08 更新"),
+            ):
+                [cell] = rows[label]
+                assert _cell_part(cell, "file") == "未出力"
+                assert '<span class="pill ok">収録済み</span>' in cell
+                assert _cell_part(cell, "proc") == expected
         assert "segment_comment_saved_at" not in client.get(f"/api/v1/sessions/{sid}").json()["segments"][0]
         assert service.subtitles.regenerate_comment_srt(seg_id)["srt_state"] == "valid"
         assert service.subtitles.export_speech_srt(seg_id)["export_state"] == "valid"
@@ -1057,16 +1076,13 @@ def test_file_table_shows_only_owned_saves_and_keeps_previous_times(tmp_path, mo
             ))
         for prefix in ("", "/partials"):
             page = client.get(prefix + url).text
-            table = re.search(r'<table class="t files-table">(.*?)</table>', page, re.S).group(1)
+            # 列が区間、行が成果物。区間の見出しに取得時間帯・長さ・サイズ、セルの下段にファイル名（2026-12-15 AB 共通）
+            table, rows = _matrix(page)
             headers = re.search(r"<thead>(.*?)</thead>", table, re.S).group(1)
-            assert re.sub(r"<[^>]+>", " ", headers).split() == ["ファイル", "状態", "処理", "操作"]
-            rows = re.findall(r'<tr>\s*<th scope="row">.*?</tr>', table, re.S)
-            video_header = rows[0].split("</th>")[0]
-            assert "00:24:35・1.20 GiB" in video_header and video.name in video_header
-            cells = [re.findall(r"<td\b[^>]*>(.*?)</td>", row, re.S) for row in rows]
-            assert all(len(row) == 3 for row in cells)
-            processing = [row[1] for row in cells]
-            assert [" ".join(re.sub(r"<[^>]+>", " ", cell).split()) for cell in processing] == [
+            assert " ".join(re.sub(r"<[^>]+>", " ", headers).split()) == "区間1 20:32:21 – 20:56:56 · 00:24:35 · 1.20 GiB"
+            assert list(rows) == ["動画", "コメントSRT", "音声SRT", "ASS"] and all(len(r) == 1 for r in rows.values())
+            assert _cell_part(rows["動画"][0], "file") == video.name
+            assert [_cell_part(r[0], "proc") for r in rows.values()] == [
                 "取得 20:32:21–20:56:56 2026/12/14 20:56:57 保存",
                 "2026/12/14 20:57:02 保存",
                 "文字起こし 2分12秒 2026/12/14 20:59:09 保存",
@@ -1078,9 +1094,8 @@ def test_file_table_shows_only_owned_saves_and_keeps_previous_times(tmp_path, mo
         with engine.begin() as conn:
             conn.execute(segments.update().values(ass_omitted_comments=3, size_bytes=None))
         standard = client.get("/partials" + url).text
-        assert ">00:24:35</span>" in standard
-        ass_row = re.findall(r'<tr>\s*<th scope="row">.*?</tr>', standard, re.S)[3]
-        processing_cell = re.findall(r"<td\b[^>]*>(.*?)</td>", ass_row, re.S)[1]
+        assert "· 00:24:35</span>" in standard
+        processing_cell = _cell_part(_matrix(standard)[1]["ASS"][0], "proc")
         assert "コメント 3 件を省略" in processing_cell and "21:01:55 保存" in processing_cell
 
         with engine.begin() as conn:
@@ -1157,9 +1172,9 @@ def test_recording_and_timeline_separate_processing_from_srt_exports(tmp_path):
         assert "音声SRT</span> <b>失敗</b>" in status
         for prefix in ("", "/partials"):
             detail = client.get(f"{prefix}/recordings/{sid}").text
-            rows = re.findall(r'<tr>\s*<th scope="row">.*?</tr>', detail, re.S)
-            comment, speech = [" ".join(re.sub(r"<[^>]+>", " ", row).split()) for row in rows if "SRT</span>" in row]
-            assert "完了" in comment and "コメント 一部のみ" in comment
+            _, rows = _matrix(detail)
+            comment, speech = [" ".join(re.sub(r"<[^>]+>", " ", rows[label][0]).split()) for label in ("コメントSRT", "音声SRT")]
+            assert "完了" in comment and "元データ：コメント 一部のみ" in comment
             assert "失敗" in speech and "文字起こし 完了" not in speech and "文字起こしを再実行" in speech
     finally:
         service.voices.stop()

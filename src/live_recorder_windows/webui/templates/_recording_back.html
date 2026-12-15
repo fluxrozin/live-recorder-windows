@@ -1,0 +1,3 @@
+{# 一覧へ戻る：概要は一覧の条件をURLで受け取る。タイムライン・ログのタブは q・page を自分の絞り込みに使うため、
+   最後に開いた録画一覧の条件（app.js がセッションに保存）があるときだけ JS が出す。 #}
+<div class="rec-back"><a class="btn btn-sm ghost" data-recordings-back="{{ s.id }}" href="{% if history_filters %}/recordings?{{ qs(history_filters) }}{% else %}/recordings{% endif %}#recording-{{ s.id }}"{% if not history_filters %} hidden{% endif %}>← 一覧へ戻る</a></div>

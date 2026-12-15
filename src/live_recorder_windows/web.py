@@ -366,6 +366,41 @@ def _recording_quality(detail: dict) -> None:
     detail["quality_summary"] = summary
 
 
+def recording_next_action(detail: dict) -> dict | None:
+    """概要の「次の操作」の1件（2026-12-15 利用者判断）。文字起こしの失敗＞標準ASSの失敗＞拡張ASSのない区間。"""
+    if detail.get("active") or not detail.get("ended_at"):
+        return None
+    if detail.get("archive", {}).get("state") in ("running", "incomplete", "unknown", "deleted"):
+        return None
+    valid = [p for p in detail["segments"] if p["state"] == "valid"]
+    redo = [
+        p for p in valid
+        if p["speech_state"] in ("failed", "needs_transcription") or (p["speech_state"] == "completed" and not p["transcript_generation"])
+    ]
+    # 失敗を先に示す（やり直しが必要なだけの区間より優先）。
+    if redo:
+        part = min(redo, key=lambda p: p["speech_state"] != "failed")
+        failed = part["speech_state"] == "failed"
+        label = f"区間{part['segment_no']}の" if len(valid) > 1 else ""
+        text = f"{label}文字起こしが失敗しました" if failed else f"{label}文字起こしのやり直しが必要です"
+        if failed and part.get("speech_error"):
+            text += f"（{part['speech_error']}）"
+        return {"kind": "speech", "cls": "err" if failed else "warn", "text": text + "。", "part": part}
+    for part in valid:
+        if part["ass_state"] == "failed" and part["ass_kind"] != "extended" and part["ass_attempt_kind"] != "extended":
+            label = f"区間{part['segment_no']}の" if len(valid) > 1 else ""
+            return {"kind": "ass", "cls": "err", "text": f"{label}標準ASSの作成が失敗しました。", "part": part}
+    coverage = detail.get("ext_coverage") or {}
+    if coverage.get("generated") and coverage.get("missing"):
+        missing = "・".join(f"区間{p['segment_no']}" for p in coverage["missing"])
+        source = coverage["generated"][0]
+        return {
+            "kind": "ext", "cls": "ext", "part": source,
+            "text": f"{missing}に拡張ASSがありません。区間{source['segment_no']}のサンプルで全{len(valid)}区間を作成できます。",
+        }
+    return None
+
+
 def _user_message(exc: BaseException) -> str:
     """サービス層の例外を画面に出す文にする。アプリが書いた日本語はそのまま、ほかは定型文にして詳細はログに残す。"""
     message = file_failure_reason(exc, fallback=f"処理を完了できませんでした。{LOG_HINT}")
@@ -579,6 +614,121 @@ def subtitle_matrix(row) -> list[dict]:
                 cell["text"] = f"{cell['text']}（標準）"
         cells.append({**cell, "name": name})
     return cells
+
+
+# 録画一覧の「処理の流れ」（2026-12-15 利用者判断）。段の名前・記号・優先順。
+FLOW_STAGES = (("video", "動画", "動画"), ("comment", "コメ", "コメント"), ("speech", "音声", "音声"), ("ass", "ASS", "ASS"))
+FLOW_MARK = {"ok": "✓", "ext": "◆", "part": "!", "fail": "×", "run": "↻", "rec": "●", "none": "–"}
+_WEEKDAYS = "月火水木金土日"
+
+
+def video_stage(row: dict, active: dict | None) -> dict:
+    """録画一覧の動画の段（保存結果）。録画中・取得中の行は進行中として示す。"""
+    if active and not row.get("ended_at"):
+        if active.get("stopping"):
+            return {"cls": "run", "text": "停止処理中"}
+        if active.get("receiving", active.get("recording")):
+            return {"cls": "rec", "text": "取得中"}
+        return {"cls": "run", "text": active.get("recording_label") or "取得中"}
+    if not row.get("ended_at"):
+        return {"cls": "part", "text": "中断"}
+    if row.get("recording_failed"):
+        return {"cls": "fail", "text": "録画失敗"}
+    if row.get("held_count") and not row.get("file_count"):
+        return {"cls": "part", "text": "保留"}
+    if row.get("unverified_count") and row.get("file_count"):
+        return {"cls": "part", "text": "一部のみ"}
+    if row.get("file_count"):
+        return {"cls": "ok", "text": "保存済み"}
+    if row.get("comments"):
+        return {"cls": "none", "text": "コメントのみ"}
+    return {"cls": "part", "text": "録画なし"}
+
+
+def _segment_breakdown(numbers: list[int], states: list[str | None], key: str, kinds: list[str | None] | None = None) -> str:
+    """複数区間のときのツールチップの内訳（保存された区間番号）。"""
+    parts = []
+    for index, (number, state) in enumerate(zip(numbers, states)):
+        text = subtitle_kind_cell(state, key)["text"]
+        if key == "ass_list" and kinds and kinds[index] == "extended":
+            text += "（拡張）"
+        parts.append(f"区間{number} {text}")
+    return "・".join(parts)
+
+
+def history_flow(row: dict, active: dict | None, segs: list | None = None) -> list[dict]:
+    """「処理の流れ」の4段。各段は状態の分類・表示語・ツールチップ（読み上げと同じ文言）を持つ。"""
+    cells = subtitle_matrix(row)
+    stages = [video_stage(row, active), *cells]
+    flow = []
+    breakdowns = {}
+    if segs and len(segs) > 1:
+        numbers = [seg.segment_no for seg in segs]
+        raw = row.get("comment_list")
+        comment_states = [None if part in {"", "-"} else part for part in raw.split(",")] if raw else []
+        if len(comment_states) == len(segs):
+            breakdowns["comment"] = _segment_breakdown(numbers, comment_states, "comment_list")
+        breakdowns["speech"] = _segment_breakdown(numbers, [seg.speech_state for seg in segs], "speech_list")
+        breakdowns["ass"] = _segment_breakdown(numbers, [seg.ass_state for seg in segs], "ass_list", [seg.ass_kind for seg in segs])
+    for (key, short, full), cell in zip(FLOW_STAGES, stages):
+        cls = cell["cls"]
+        if key == "ass" and cls == "ok" and "拡張" in cell["text"]:
+            cls = "ext"
+        tip = f"{full}：{cell['text']}"
+        if key in breakdowns:
+            tip += f"（{breakdowns[key]}）"
+        flow.append({
+            "key": key, "short": short, "cls": cls, "mark": FLOW_MARK[cls], "text": cell["text"],
+            # 動画のない行の字幕3段は「–」と段の名前だけにする（理由は動画の段で分かる）。
+            "word": "" if cls in ("ok", "ext") or cell["text"] == "対象の動画なし" else cell["text"], "tip": tip,
+        })
+    return flow
+
+
+def history_attention(row: dict, flow: list[dict], ext_missing: list[int], live: bool) -> dict | None:
+    """「要対応」の列の理由1件。失敗＞保留・部分＞録画品質の注意＞拡張ASSのない区間＞処理中。"""
+    def stage_text(stage):
+        return stage["text"] if stage["key"] == "video" else f"{stage['short']} {stage['text']}"
+
+    for cls, out in (("fail", "err"), ("part", "warn")):
+        for stage in flow:
+            if stage["cls"] == cls:
+                return {"cls": out, "text": stage_text(stage)}
+    for text, warn in row.get("quality_notes") or ():
+        if warn:
+            return {"cls": "warn", "text": f"{text}（注意）"}
+    if ext_missing:
+        return {"cls": "ext", "text": "・".join(f"区間{no}" for no in ext_missing) + "は拡張ASSなし"}
+    if live:
+        return {"cls": "run", "text": "録画中"}
+    for stage in flow:
+        if stage["cls"] in ("run", "rec"):
+            return {"cls": "run", "text": stage_text(stage)}
+    return None
+
+
+def duration_bar(segs: list, gaps: list) -> dict | None:
+    """長さの列の細い帯：区間の境界・ファイル内の欠落・時間の飛びの位置（0〜1000）。"""
+    total = sum(max(seg.duration_ms or 0, 0) for seg in segs)
+    if total <= 0:
+        return None
+    offsets: dict[int, int] = {}
+    cuts, shifts = [], []
+    position = 0
+    for index, seg in enumerate(segs):
+        if index:
+            cuts.append(round(position * 1000 / total, 1))
+        offsets[seg.segment_no] = position
+        for shift in parse_timeline_shifts(seg.timeline_shifts_json):
+            shifts.append(round((position + shift.media_ms) * 1000 / total, 1))
+        position += max(seg.duration_ms or 0, 0)
+    marks = []
+    for gap in gaps:
+        media = parse_media_gap_reason(gap.reason)
+        if media and media[0] in offsets and media[1].end_ms > media[1].start_ms:
+            start = offsets[media[0]] + media[1].start_ms
+            marks.append((round(start * 1000 / total, 1), round((media[1].end_ms - media[1].start_ms) * 1000 / total, 1)))
+    return {"cuts": cuts, "gaps": marks, "shifts": shifts}
 
 
 # 配信者一覧の表示切替（UI再設計B）。空は「すべて」。
@@ -1486,17 +1636,64 @@ class Web:
         rows, total = self.recorder.history(*args, **kwargs)
         # 表示中の保存動画だけを一括取得する。APIには表示文言・欠損理由を追加しない。
         gaps = {r["id"]: [] for r in rows if r["file_count"] and r["recording_gap"]}
-        if gaps:
-            c = collection_gaps.c
+        parts = {r["id"]: [] for r in rows if r["file_count"]}
+        if parts:
+            c, s = collection_gaps.c, segments.c
             with self.service.engine.connect() as connection:
-                for gap in connection.execute(sa.select(c.session_id, c.reason, c.started_at, c.ended_at).where(
-                    c.session_id.in_(tuple(gaps)), c.job_kind == "recording", c.gap_kind == "confirmed",
-                )):
-                    gaps[gap.session_id].append(gap)
+                if gaps:
+                    for gap in connection.execute(sa.select(c.session_id, c.reason, c.started_at, c.ended_at).where(
+                        c.session_id.in_(tuple(gaps)), c.job_kind == "recording", c.gap_kind == "confirmed",
+                    )):
+                        gaps[gap.session_id].append(gap)
+                for seg in connection.execute(sa.select(
+                    s.session_id, s.segment_no, s.duration_ms, s.timeline_shifts_json,
+                    s.speech_state, s.ass_state, s.ass_kind, s.ass_path,
+                ).where(s.session_id.in_(tuple(parts)), s.state == "valid").order_by(s.segment_no.asc(), s.id.asc())):
+                    parts[seg.session_id].append(seg)
             for row in rows:
                 if row["id"] in gaps:
                     row["quality_notes"] = _history_quality(gaps[row["id"]], row["duration_ms"])
+        active = {row["id"]: row for row in self.recorder.active_rows()}
+        for row in rows:
+            segs = parts.get(row["id"], [])
+            act = active.get(row["id"])
+            row["live"] = bool(act and not row["ended_at"] and act.get("receiving", act.get("recording")))
+            row["bar"] = duration_bar(segs, gaps.get(row["id"], []))
+            extended = any(seg.ass_path and seg.ass_kind == "extended" for seg in segs)
+            ext_missing = [
+                seg.segment_no for seg in segs
+                if extended and not (seg.ass_path and seg.ass_kind == "extended")
+                and seg.speech_state not in ("empty", "pending", "running")
+            ]
+            row["flow"] = history_flow(row, act, segs)
+            row["attention_reason"] = history_attention(row, row["flow"], ext_missing, row["live"])
         return rows, total
+
+    def history_days(self, rows: list[dict]) -> list[dict]:
+        """録画一覧の日ごとの見出し（取得開始の日。年が今年と異なる場合は年も）。表示中のページの行だけを数える。"""
+        zone = self.zone()
+        this_year = datetime.now(zone).year
+        days: list[dict] = []
+        for row in rows:
+            try:
+                local = datetime.fromisoformat(row["started_at"]).astimezone(zone)
+            except (TypeError, ValueError):
+                local = None
+            key = local.date() if local else None
+            if not days or days[-1]["key"] != key:
+                if local is None:
+                    label = "開始日時不明"
+                else:
+                    label = f"{local.month}月{local.day}日（{_WEEKDAYS[local.weekday()]}）"
+                    if local.year != this_year:
+                        label = f"{local.year}年" + label
+                days.append({"key": key, "label": label, "rows": [], "duration_ms": 0, "size_bytes": 0, "live": False})
+            day = days[-1]
+            day["rows"].append(row)
+            day["duration_ms"] += row.get("duration_ms") or 0
+            day["size_bytes"] += row.get("size_bytes") or 0
+            day["live"] = day["live"] or row.get("live", False)
+        return days
 
     async def dashboard(self, request: Request):
         summary = await self.dashboard_diagnostics()
@@ -1769,7 +1966,8 @@ class Web:
                 query_platform or None, filters["mode"] or None, extra_active_sessions=extra_active, **narrowed,
             )
         return {
-            **filters, "size": size, "rows": rows, "total": total, "quality_filters": QUALITY_FILTERS,
+            **filters, "size": size, "rows": rows, "days": self.history_days(rows), "total": total,
+            "quality_filters": QUALITY_FILTERS,
             "pages": max(1, math.ceil(total / size)), "need_counts": need_counts,
             "filtered": bool(filters["platform"] or filters["mode"] or filters["account"] or filters["state"] or filters["quality"]
                              or filters["q"] or filters["need"] or filters["date_from"] or filters["date_to"]),
@@ -1849,7 +2047,7 @@ class Web:
         await asyncio.to_thread(self._recording_files, detail)
         detail["activity"] = await asyncio.to_thread(self._comment_activity, detail)
         self._annotate_voice_detail(detail)
-        detail["ext_coverage"] = extended_ass_coverage(detail["segments"])
+        await self._recording_overview_extras(detail)
         history_filters = self._history_filters(request) if "page" in request.query_params else None
         return self.render(
             "recording_detail.html", **self.frame("film", "録画", crumbs=[("録画", "/recordings")]),
@@ -1870,12 +2068,36 @@ class Web:
         _recording_quality(detail)
         if request.query_params.get("part") == "status":
             detail["retitle"] = await asyncio.to_thread(self.retitle_status, session_id)
-            return self.render("_recording_status.html", s=detail)
+            await self._recording_overview_extras(detail)
+            return self.render("_recording_status.html", s=detail, tab="overview")
         await asyncio.to_thread(self._recording_files, detail)
         detail["activity"] = await asyncio.to_thread(self._comment_activity, detail)
         self._annotate_voice_detail(detail)
-        detail["ext_coverage"] = extended_ass_coverage(detail["segments"])
+        await self._recording_overview_extras(detail)
         return self.render("_recording_detail_body.html", s=detail)
+
+    async def _recording_overview_extras(self, detail: dict) -> None:
+        """概要の「次の操作」と「関連ログ N件」。ログの件数は読み直しを抑えるため短い間だけ覚える。"""
+        detail["ext_coverage"] = extended_ass_coverage(detail["segments"])
+        detail["next_action"] = recording_next_action(detail)
+        detail["log_count"] = None
+        if detail.get("quality_summary") and not detail.get("active"):
+            cache = self.__dict__.setdefault("_log_count_cache", {})
+            hit = cache.get(detail["id"])
+            if hit and time.monotonic() - hit[0] < 60:
+                detail["log_count"] = hit[1]
+            else:
+                try:
+                    _entries, total, _files, _report = await asyncio.to_thread(
+                        read_logs, self.service.state_dir, query=detail["id"], page=1, size=1, data_dir=self.service.data_dir,
+                    )
+                except Exception:
+                    logger.debug("session log count failed session=%s", detail["id"], exc_info=True)
+                    total = None
+                if len(cache) > 64:
+                    cache.clear()
+                cache[detail["id"]] = (time.monotonic(), total)
+                detail["log_count"] = total
 
     def _annotate_voice_detail(self, detail: dict) -> None:
         job = self._active_voice_job()

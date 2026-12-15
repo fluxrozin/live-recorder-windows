@@ -1,10 +1,10 @@
 {% extends "base.html" %}
 {% import "_ui.html" as ui %}
-{% block page_title %}{{ s|who(true) }} | 録画{% endblock %}
+{% block page_title %}{{ s|who }} | 録画{% endblock %}
 {% block content %}
-{% include "_recording_head.html" %}
+{% include "_recording_back.html" %}
 <div data-region="live-metrics" data-src="/partials/live-metrics" data-on="metrics" hidden></div>
-<div class="stack" data-region="recording_status" data-src="/partials/recordings/{{ s.id }}?part=status" data-on="sessions history speech *">{% include "_recording_status.html" %}</div>
+<div class="stack rec-overview-head" data-region="recording_status" data-src="/partials/recordings/{{ s.id }}?part=status" data-on="sessions history speech *">{% include "_recording_status.html" %}</div>
 <div class="stack" data-region="recording_detail" data-src="/partials/recordings/{{ s.id }}" data-on="sessions history speech *">{% include "_recording_detail_body.html" %}</div>
 {% endblock %}
 {% block dialogs %}

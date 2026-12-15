@@ -1,0 +1,63 @@
+{% import "_ui.html" as ui %}
+{# 録画一覧とホームの「最近の録画」で共通の行（2026-12-15 利用者判断）。
+   列：配信｜開始｜長さ・区間・欠落｜サイズ｜コメント｜処理の流れ｜要対応。who フィルターの名前の表を使うため with context で読み込む。 #}
+
+{% macro head(label) %}
+<thead><tr><th scope="col">配信</th><th scope="col">開始</th><th scope="col">長さ・区間・欠落</th><th scope="col" class="r col-size">サイズ</th><th scope="col" class="r">コメント</th><th scope="col" class="col-flow">処理の流れ<span class="sub muted flow-legend" aria-hidden="true">動画 → コメ → 音声 → ASS</span></th><th scope="col" class="col-why">要対応</th></tr></thead>
+{% endmacro %}
+
+{# 録画品質の内訳（帯のツールチップと読み上げ）。表示項目がなければ空。 #}
+{% macro quality_text(r) -%}
+{%- set items = [] -%}
+{%- for text, warn in r.quality_notes or [] %}{% set _ = items.append(text ~ ("（注意）" if warn else "")) %}{% endfor -%}
+{%- if r.has_shift %}{% set _ = items.append("時間の飛び") %}{% endif -%}
+{%- if items %}録画品質：{{ items|join("・") }}{% endif -%}
+{%- endmacro %}
+
+{% macro duration(r) %}
+{% set quality = quality_text(r) %}
+{% if r.duration_ms or r.live %}
+<div class="dur">
+  <div class="dur-line"><span class="num strong">{% if r.duration_ms %}{{ r.duration_ms|hms(ms=True) }}{% else %}—{% endif %}</span>{% if (r.segment_count or 0) > 1 %}<span class="sub muted">{{ r.segment_count }}区間</span>{% endif %}{% if r.live %}<span class="live-mark">LIVE</span>{% endif %}{% if quality %}<span class="dur-q{{ ' warn' if (r.quality_notes or [])|selectattr(1)|list }}" aria-hidden="true" title="{{ quality }}">!</span>{% endif %}</div>
+  {# CSPでstyle属性を使えないため、位置は0〜1000の座標にしたSVGで表す。 #}
+  <svg class="durbar{{ ' is-live' if r.live }}" viewBox="0 0 1000 6" preserveAspectRatio="none" aria-hidden="true" focusable="false">{% if quality %}<title>{{ quality }}</title>{% endif %}
+    <rect class="durbar-bg" x="0" y="0" width="1000" height="6"/>
+    {% if r.bar %}
+    {% for x in r.bar.cuts %}<line class="durbar-cut" x1="{{ x }}" x2="{{ x }}" y1="0" y2="6"/>{% endfor %}
+    {% for x in r.bar.shifts %}<line class="durbar-shift" x1="{{ x }}" x2="{{ x }}" y1="0" y2="6"/>{% endfor %}
+    {% for x, w in r.bar.gaps %}<rect class="durbar-gap" x="{{ x }}" y="0" width="{{ w }}" height="6"/><line class="durbar-gap-mark" x1="{{ x }}" x2="{{ x }}" y1="0" y2="6"/>{% endfor %}
+    {% endif %}
+  </svg>
+  {% if quality %}<span class="sr-only">{{ quality }}</span>{% endif %}
+</div>
+{% elif r.flow and r.flow[0].text == "録画失敗" %}<span class="sub muted">録画なし</span>
+{% else %}<span class="faint">—</span>{% endif %}
+{% endmacro %}
+
+{% macro comments(r) %}
+<span class="num">{{ (r.comments or 0)|num }}</span>
+{% if r.comment_state == "active" %}<div class="sub sub-run">収集中</div>
+{% elif r.comment_state == "partial" or (r.comment_gap and r.comment_state != "failed") %}<div class="sub sub-warn">一部のみ</div>{% endif %}
+{% endmacro %}
+
+{% macro flow(r) %}
+<span class="flow">{% for st in r.flow %}<span class="fst fst-{{ st.cls }}" title="{{ st.tip }}"><span aria-hidden="true"><i>{{ st.mark }}</i> {{ st.short }}{% if st.word %} <b>{{ st.word }}</b>{% endif %}</span><span class="sr-only">{{ st.tip }}</span></span>{% endfor %}{% if r.voice_activity %}<span class="fst fst-run">{{ r.voice_activity }}</span>{% endif %}</span>
+{% endmacro %}
+
+{% macro why(r, cls="") %}{% if r.attention_reason %}<span class="why why-{{ r.attention_reason.cls }} {{ cls }}">{{ r.attention_reason.text }}</span>{% endif %}{% endmacro %}
+
+{% macro row(r, href, link_id=None, date_format="%H:%M") %}
+<tr class="row-link{{ ' is-live' if r.live }}" data-session="{{ r.id }}">
+  <td><div class="who">{{ ui.avatar(r|who, r.platform ~ ":" ~ r.account) }}<div class="cell2">
+    <span class="name-line"><a{% if link_id %} id="{{ link_id }}"{% endif %} class="name clip" href="{{ href }}">{{ r|who }}</a>{% if (r|who) != r.account %}<span class="muted handle clip">@{{ r.account }}</span>{% endif %}</span>
+    <span class="sub muted clip">{{ r.platform|svc }} · {{ "手動" if r.mode == "instant" else "自動" }} · {{ (r.title or "")|trim or "無題" }}</span>
+    {{ why(r, "why-inline") }}
+  </div></div></td>
+  <td class="num nowrap" title="{{ r.started_at|dt('%Y/%m/%d %H:%M') }}">{{ r.started_at|dt(date_format) }}</td>
+  <td class="col-dur">{{ duration(r) }}</td>
+  <td class="r col-size num">{% if r.size_bytes %}{{ r.size_bytes|size }}{% else %}<span class="faint">—</span>{% endif %}</td>
+  <td class="r">{{ comments(r) }}</td>
+  <td class="col-flow">{{ flow(r) }}</td>
+  <td class="col-why">{{ why(r) }}</td>
+</tr>
+{% endmacro %}

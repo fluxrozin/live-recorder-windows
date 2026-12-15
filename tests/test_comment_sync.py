@@ -182,9 +182,11 @@ def test_offset_only_refreshes_an_existing_export_and_detail_shows_editor(tmp_pa
         assert "data-sync-offset=" not in page.text
         assert f'href="/recordings/{session_id}/timeline?seg={first_id}"' in page.text
         assert "s001.mp4" in page.text
-        assert "範囲外 1 件" in page.text
-        assert 'colspan="4">区間1</th>' in page.text
-        assert 'colspan="4">区間2</th>' in page.text
+        # 範囲外の件数は数値の帯のコメント欄（見出し側の部分更新）に出す（2026-12-15 AB 共通）
+        status = client.get(f"/partials/recordings/{session_id}?part=status").text
+        assert 'title="セッション全体の範囲外で、どの字幕にも入れていないコメント">範囲外 1</small>' in status
+        assert '<span class="matrix-seg">区間1</span>' in page.text
+        assert '<span class="matrix-seg">区間2</span>' in page.text
         assert ">s1<" not in page.text
         assert "書込み開始基準" not in page.text
         assert "受信時刻" not in page.text

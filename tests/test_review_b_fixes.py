@@ -118,10 +118,10 @@ def test_recording_detail_shows_live_progress_while_capturing(tmp_path):
 
         page = client.get(f"/recordings/{sid}").text
         assert f'data-live-size="{sid}">4 KiB<' in page or f'data-live-size="{sid}">4.0 KiB<' in page
-        assert "data-elapsed-from=" in page and '<span class="k">経過</span>' in page
+        assert "data-elapsed-from=" in page and '<span class="k">経過 <span class="live-mark">LIVE</span></span>' in page
         for key, value in (("received", "7"), ("duplicates", "1"), ("saved", "6")):
             assert f'data-live-{key}="{sid}">{value}<' in page
-        assert page.count(f'data-live-comments="{sid}"') == 2
+        assert page.count(f'data-live-comments="{sid}"') == 1  # 数値の帯のコメント（右の列は受信・重複除外・保存）
         assert "範囲外" not in page
         metrics = client.get("/partials/live-metrics").json()["sessions"]
         row = next(r for r in metrics if r["id"] == sid)
@@ -131,13 +131,14 @@ def test_recording_detail_shows_live_progress_while_capturing(tmp_path):
         # 停止の受付中は、「詳細」のコメント収集も帯と同じく終了中と出す。
         recorder.active[sid].stopping = True
         page = client.get(f"/recordings/{sid}").text
-        assert "<dt>コメント収集</dt><dd>終了中" in page
+        assert "<small>終了中</small>" in page  # 数値の帯のコメント（2026-12-15 AB 共通）
         recorder.active[sid].stopping = False
 
         # 確定後（稼働中でなくなったら）は、従来どおり確定区間の長さと割当ての結果を出す。
         recorder.active.pop(sid)
         page = client.get(f"/recordings/{sid}").text
-        assert '<span class="k">長さ</span>' in page and "受信 7 · 重複除外 1 · 保存 6" in page
+        text = " ".join(re.sub(r"<[^>]+>", " ", page).split())
+        assert '<span class="k">長さ</span>' in page and "受信 7 → 重複除外 1" in text and "保存 6" in text
         assert "範囲外" in page
     finally:
         service.recorder.active.pop(sid, None)

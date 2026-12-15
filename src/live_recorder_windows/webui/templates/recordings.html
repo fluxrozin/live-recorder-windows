@@ -7,6 +7,13 @@
 <div class="head">
   <h1>録画</h1>
   <span class="muted head-meta" data-list-head>{{ need_counts[""]|num }}件</span>
+  <span class="spacer"></span>
+  {# 表示の切替は見出しの右（2026-12-15 利用者判断）。他の絞り込みと併用する。 #}
+  <nav class="seg" aria-label="表示">
+    {% for key, label in [("", "すべて"), ("attention", "要対応"), ("active", "処理中")] %}
+    <a data-count-key="{{ key }}" href="/recordings?{{ qs(base_q, need=key) }}"{% if need == key %} aria-current="page"{% endif %}>{{ label }}<span class="n">{{ need_counts[key]|num }}</span></a>
+    {% endfor %}
+  </nav>
 </div>
 {# 録画中の案内は領域の外にあるため、常に置いて件数 0 のあいだだけ隠す（app.js の syncListCounts が合わせる）。 #}
 <div class="banner info" role="status" data-running-banner{% if not running %} hidden{% endif %}><span class="ic" aria-hidden="true">i</span><span>録画中が <span data-running-n>{{ running|length }}</span> 件あります。終了するとこの一覧に載ります。</span><a href="/">ホームで確認</a></div>
@@ -45,13 +52,18 @@
     </div>
   </details>
   {% if need %}<input type="hidden" name="need" value="{{ need }}">{% endif %}
-  <span class="spacer"></span>
-  <nav class="seg" aria-label="表示">
-    {% for key, label in [("", "すべて"), ("attention", "要対応"), ("active", "処理中")] %}
-    <a data-count-key="{{ key }}" href="/recordings?{{ qs(base_q, need=key) }}"{% if need == key %} aria-current="page"{% endif %}>{{ label }}<span class="n">{{ need_counts[key]|num }}</span></a>
-    {% endfor %}
-  </nav>
+  {# 適用中の詳細条件は閉じた状態でも見せ、✕で1つずつ外す。 #}
+  {% set applied = [] %}
+  {% if mode %}{% set _ = applied.append(("録画方式", "自動" if mode == "auto" else "手動", {"mode": ""})) %}{% endif %}
+  {% if state %}{% set _ = applied.append(("録画の状態", state|rec if state == "valid" else "保留・録画なし", {"state": ""})) %}{% endif %}
+  {% if quality and quality_filters %}{% set _ = applied.append(("録画品質", quality_filters.get(quality, quality), {"quality": ""})) %}{% endif %}
+  {% if date_from or date_to %}{% set _ = applied.append(("開始日", (date_from.replace('-', '/') or "") ~ "〜" ~ (date_to.replace('-', '/') or ""), {"date_from": "", "date_to": ""})) %}{% endif %}
+  {% for name, value, drop in applied %}
+  <a class="btn btn-xs filter-chip" href="/recordings?{{ qs(base_q, need=need, **drop) }}" aria-label="{{ name }}：{{ value }} の条件を外す">{{ name }}：{{ value }} <span aria-hidden="true">✕</span></a>
+  {% endfor %}
   {% if q or platform or mode or account or state or quality or date_from or date_to %}<a class="btn btn-sm ghost" href="/recordings{% if need %}?need={{ need }}{% endif %}">条件を解除</a>{% endif %}
+  <span class="spacer"></span>
+  <span class="sub muted sort-note">取得開始が新しい順</span>
   <noscript><button type="submit" class="btn btn-sm">絞り込む</button></noscript>
 </form>
 <div data-region="recordings" data-src="/partials/recordings?{{ qs(base_q, need=need, page=page, page_size=size) }}" data-on="history sessions speech *">{% include "_rec_table.html" %}</div>

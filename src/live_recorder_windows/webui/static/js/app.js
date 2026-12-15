@@ -3132,6 +3132,15 @@
       }
       return;
     }
+    // 概要の「次の操作」から、タイムラインを作業モード（拡張ASSのタブ）で開く。遷移はリンクのまま。
+    if (event.target.closest("a[data-open-work]")) {
+      try {
+        sessionStorage.setItem("lr:viewer-mode", "work");
+        sessionStorage.setItem("lr:viewer-panel", "open");
+        sessionStorage.setItem(WORK_TAB_KEY, "ass");
+      } catch { /* 保存できなくても閲覧で開く */ }
+      return;
+    }
     const copyBtn = event.target.closest("[data-copy-target]");
     if (copyBtn) {
       const target = document.getElementById(copyBtn.dataset.copyTarget);
@@ -3524,9 +3533,8 @@
     function deletedArchive() {
       dialog.close();
       // 一覧から開いたときは見出しの「一覧へ戻る」（絞り込み付き）へ、無ければ録画一覧へ戻る。
-      const head = $(".rec-head");
-      const back = head ? $('a[href^="/recordings"]', head) : null;
-      window.location.assign(back?.href || "/recordings");
+      const back = $("a[data-recordings-back]");
+      window.location.assign(back && !back.hidden ? back.href : "/recordings");
     }
 
     async function checkDeletionStatus() {

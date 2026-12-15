@@ -450,7 +450,9 @@ def test_recording_pages_point_out_segments_without_extended_ass(tmp_path):
                 ass_kind="extended", ass_path=str(video.with_suffix(".ass")),
             ))
         detail = client.get(f"/recordings/{SID}").text
-        assert "拡張ASSのない区間があります（区間2）" in detail and "全2区間を作成" in detail
+        # 概要は「次の操作」で残りの区間を示し、作業パネル（拡張ASSのタブ）へ案内する（2026-12-15 AB 共通）
+        assert "区間2に拡張ASSがありません。区間1のサンプルで全2区間を作成できます。" in detail
+        assert f'data-open-work href="/recordings/{SID}/timeline?seg={SEG1}"' in detail
         assert "拡張ASSのない区間があります（区間2）" in client.get(status).text
         assert 'data-recommend-all="true"' in client.get(status + "&part=ext").text
         # 残りが自区間だけのときは、全区間はすすめない。
