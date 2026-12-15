@@ -34,6 +34,16 @@
   --lr-share-3: #8E6BC7;
   --lr-share-4: #5B8FC9;
   --lr-share-other: #C9CED6;
+  /* 声のサンプル分布図の出典録画の識別色（件数の多い順に割り当てる。意味色ではない）。 */
+  --lr-cat-0: #3550D4;
+  --lr-cat-1: #D08A2E;
+  --lr-cat-2: #2E9C8F;
+  --lr-cat-3: #8E6BC7;
+  --lr-cat-4: #C94F7C;
+  --lr-cat-5: #6F8F2A;
+  --lr-cat-6: #5B8FC9;
+  --lr-cat-7: #8A6D3B;
+  --lr-cat-other: #C9CED6;
   /* タイムラインのコメント件数と配信者の録画時間帯。 */
   --lr-heat-0: #F2F4F7;
   --lr-heat-1: #D5DCF8;

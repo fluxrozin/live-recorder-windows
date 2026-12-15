@@ -61,6 +61,129 @@ OVERLAP_LIMIT = 0.35
 WORK_PREFIX = ".voice-profile-"
 
 
+# 声のサンプル分布図（配信者パネル・DESIGN。契約は docs/extended-ass-design.md#speaker-profile-map）
+MAP_MIN = 3  # 図を描くのに要る現行モデルのサンプル件数
+REVIEW_MIN = 5  # 「他のサンプルと似ていない」の判定に要る現行モデルのサンプル件数
+REVIEW_K = 4.0  # leave-one-out 類似が 中央値 − K×MAD 未満を要確認とする（絶対の下限は使わない）
+REVIEW_MAD_FLOOR = 0.01  # MAD がほぼ0のとき、わずかな差を外れ値にしないための下限
+BIAS_SHARE = 0.5  # 1本の録画の占める割合がこれを超えたら偏りの警告（占有率の計算は件数）
+MAP_SOURCES = 8  # 色を割り当てる出典録画の数。残りは「その他」にまとめる
+MAP_W, MAP_H, MAP_PAD = 360, 220, 24  # SVG の viewBox と余白
+
+
+def _mds_layout(unit: np.ndarray) -> tuple[np.ndarray, float | None]:
+    """L2正規化済みの行から、コサイン距離の古典的MDSで2次元の座標と寄与率を作る。
+
+    コサイン距離 `1 - cos` は単位ベクトルの距離の二乗の半分なので、B = -J·D·J がそのまま
+    二重中心化のグラム行列になる。符号は各軸の絶対値が最大の成分を正にして固定する。
+    原点は全サンプルの平均（重心と同じ向き）になる。"""
+    n = len(unit)
+    dist = np.clip(1.0 - unit @ unit.T, 0.0, None)
+    centering = np.eye(n) - np.ones((n, n)) / n
+    gram = -centering @ dist @ centering
+    values, vectors = np.linalg.eigh((gram + gram.T) / 2)
+    coords = np.zeros((n, 2))
+    for slot, index in enumerate(np.argsort(values)[::-1][:2]):
+        if values[index] <= 1e-9:
+            continue
+        axis = vectors[:, index] * np.sqrt(values[index])
+        if axis[int(np.argmax(np.abs(axis)))] < 0:
+            axis = -axis
+        coords[:, slot] = axis
+    positive = float(values[values > 1e-9].sum())
+    fit = float(np.sort(values)[::-1][:2].clip(min=0).sum()) / positive if positive > 0 else None
+    return coords, fit
+
+
+def _leave_one_out(unit: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """各サンプルと、(a) 全体の重心 (b) そのサンプルを除いた重心 とのコサイン類似。"""
+    total = unit.sum(axis=0)
+    rest = total - unit
+    norm = np.linalg.norm(rest, axis=1)
+    loo = np.einsum("ij,ij->i", unit, rest) / np.where(norm > 1e-12, norm, 1.0)
+    center = unit @ l2_normalize(total).astype(np.float64)
+    return center, loo
+
+
+def _review_flags(loo: np.ndarray) -> tuple[np.ndarray, float | None]:
+    """中央値 − K×MAD 未満を要確認とする。元の次元の類似度で判定し、2次元配置の距離は使わない。"""
+    if len(loo) < REVIEW_MIN:
+        return np.zeros(len(loo), dtype=bool), None
+    median = float(np.median(loo))
+    mad = float(np.median(np.abs(loo - median)))
+    threshold = median - REVIEW_K * max(mad, REVIEW_MAD_FLOOR)
+    return loo < threshold, threshold
+
+
+def sample_distribution(samples: list[dict], vectors: dict[str, np.ndarray]) -> dict:
+    """声のサンプル分布図の内容。特徴量は返さず、座標・類似度・件数だけにする。
+
+    samples は `VoiceProfiles.profile` のサンプル一覧、vectors はサンプルIDごとの特徴量。
+    現行モデルのサンプルだけを使う（旧モデルは同じ空間で比べられない）。"""
+    current = [s for s in samples if s["current"]]
+    result = {
+        "state": "none" if not current else "few" if len(current) < MAP_MIN else "ok",
+        "current": len(current), "stale": len(samples) - len(current), "required": MIN_SAMPLES,
+        "map_min": MAP_MIN, "review_min": REVIEW_MIN, "width": MAP_W, "height": MAP_H, "points": [], "sources": [], "other": None, "center": None,
+        "bias": None, "top_pct": None, "review": 0, "review_judged": False, "fit": None,
+    }
+    if len(current) < MAP_MIN:
+        return result
+    unit = np.stack([l2_normalize(vectors[s["id"]]).astype(np.float64) for s in current])
+    coords, fit = _mds_layout(unit)
+    center_sim, loo = _leave_one_out(unit)
+    review, _threshold = _review_flags(loo)
+    extent = np.abs(coords).max(axis=0)
+    scale = min(
+        ((MAP_W / 2 - MAP_PAD) / extent[0]) if extent[0] > 1e-9 else float("inf"),
+        ((MAP_H / 2 - MAP_PAD) / extent[1]) if extent[1] > 1e-9 else float("inf"),
+    )
+    scale = 0.0 if scale == float("inf") else scale
+
+    groups: dict[str, list[int]] = {}
+    for index, sample in enumerate(current):
+        groups.setdefault(sample["session_id"], []).append(index)
+    ordered = sorted(groups.items(), key=lambda item: (
+        -len(item[1]), current[item[1][0]]["recorded_at"] is None, current[item[1][0]]["recorded_at"] or "", item[0],
+    ))
+    color_of = {key: slot for slot, (key, _) in enumerate(ordered[:MAP_SOURCES])}
+    total = len(current)
+    for key, members in ordered[:MAP_SOURCES]:
+        head = current[members[0]]
+        result["sources"].append({
+            "session_id": key, "color": color_of[key], "count": len(members), "share": len(members) / total,
+            "pct": round(100 * len(members) / total), "recorded_at": head["recorded_at"],
+            "platform": head["platform"], "account": head["account"],
+        })
+    rest = ordered[MAP_SOURCES:]
+    if rest:
+        count = sum(len(members) for _, members in rest)
+        result["other"] = {"recordings": len(rest), "count": count, "share": count / total, "pct": round(100 * count / total)}
+
+    for index, sample in enumerate(current):
+        result["points"].append({
+            "id": sample["id"], "cue": sample["cue"], "session_id": sample["session_id"],
+            "x": round(MAP_W / 2 + scale * float(coords[index, 0]), 1),
+            "y": round(MAP_H / 2 - scale * float(coords[index, 1]), 1),
+            "r": round(3.5 + 4.5 * min(sample["speech_ms"], 8000) / 8000, 1),
+            "color": color_of.get(sample["session_id"]),
+            "center_sim": round(float(center_sim[index]), 2), "loo_sim": round(float(loo[index]), 2),
+            "review": bool(review[index]),
+            "recorded_at": sample["recorded_at"], "platform": sample["platform"],
+        })
+    result["center"] = {"x": MAP_W / 2, "y": MAP_H / 2}
+    result["review"] = int(review.sum())
+    result["review_judged"] = total >= REVIEW_MIN
+    result["fit"] = None if fit is None else round(100 * fit)
+    top = ordered[0][1]
+    result["top_pct"] = round(100 * len(top) / total)
+    if len(ordered) == 1:
+        result["bias"] = "single"
+    elif len(top) / total > BIAS_SHARE:
+        result["bias"] = "dominant"
+    return result
+
+
 class VoiceError(ValueError):
     def __init__(self, status: int, message: str):
         super().__init__(message)
@@ -220,6 +343,7 @@ class VoiceProfiles:
         return {
             "id": profile.id, "name": profile.name, "accounts": accounts, "samples": samples,
             "status": profile_status(rows),
+            "distribution": sample_distribution(samples, {row.id: _vector(row) for row in rows if _is_current(row)}),
             "recording_count": len({row.source_session_id for row in rows}),
             "speech_ms": sum(row.effective_speech_ms for row in rows),
         }

@@ -56,7 +56,8 @@
     {% if p.status.stale %}
     <p class="sub">現在のモデルと合わないサンプルが{{ p.status.stale }}件あり、照合に使いません。<button type="button" class="btn btn-xs" data-profile-reextract="{{ p.id }}">出典の録画から取り直す</button></p>
     {% endif %}
-    {% set voice_note = "保存するのは声の特徴量と出典の時刻だけで、音声は保存しません。候補の提示には、確認済みのサンプルが" ~ p.status.required ~ "件以上必要です。サンプルは録画のタイムラインの「作業する」で、試聴して確認した発話から登録します。" %}
+    {% if p.status.total %}{% include "_voice_map.html" %}{% endif %}
+    {% set voice_note ="保存するのは声の特徴量と出典の時刻だけで、音声は保存しません。候補の提示には、確認済みのサンプルが" ~ p.status.required ~ "件以上必要です。サンプルは録画のタイムラインの「作業する」で、試聴して確認した発話から登録します。" %}
     {% if p.samples %}
     <details class="card fold" data-view-id="profile-samples-{{ p.id }}">
       <summary><h3 class="card-title">声のサンプル</h3><span class="count">{{ p.samples|length|num }}</span></summary>
