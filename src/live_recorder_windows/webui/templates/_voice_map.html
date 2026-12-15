@@ -6,7 +6,9 @@
   <div class="vm-head">
     <h3 class="card-title" id="{{ vm }}-title">声のサンプルの分布</h3>
     <div class="vm-badges">
-      <span class="pill {{ 'accent' if p.status.usable >= p.status.required else 'warn' }}">照合に使える {{ p.status.usable|num }} / {{ p.status.required|num }}件</span>
+      {# 照合に使える件数：10件未満は不足を示す n / 10件。10件以上なら統計の「声のサンプル」と同じ数の繰り返しになるので、旧モデルが混ざるときだけ出す #}
+      {% if p.status.usable < p.status.required %}<span class="pill warn">照合に使える {{ p.status.usable|num }} / {{ p.status.required|num }}件</span>
+      {% elif p.status.stale %}<span class="pill accent">照合に使える {{ p.status.usable|num }}件</span>{% endif %}
       {% if p.status.stale %}<span class="pill warn">旧モデル {{ p.status.stale|num }}件</span>{% endif %}
       {% if d.bias == "single" %}<span class="pill warn">偏り：1本の録画だけ</span>
       {% elif d.bias == "dominant" %}<span class="pill warn">偏り：1本の録画が{{ d.top_pct }}%</span>{% endif %}
@@ -39,7 +41,7 @@
     </svg>
     <figcaption class="sub muted vm-key">
       <span><svg viewBox="0 0 14 14" aria-hidden="true" class="vm-key-ic"><circle cx="7" cy="7" r="4.5" class="vm-key-dot"/></svg>サンプル（大きさは発話の長さ）</span>
-      {% if d.rare %}<span><svg viewBox="0 0 14 14" aria-hidden="true" class="vm-key-ic"><circle cx="7" cy="7" r="6" class="vm-ring"/><circle cx="7" cy="7" r="3.2" class="vm-key-dot"/></svg>珍しい声</span>{% endif %}
+      {% if d.rare %}<span title="似た発話を登録すると印は消えます。"><svg viewBox="0 0 14 14" aria-hidden="true" class="vm-key-ic"><circle cx="7" cy="7" r="6" class="vm-ring"/><circle cx="7" cy="7" r="3.2" class="vm-key-dot"/></svg>珍しい声<span class="sr-only">。似た発話を登録すると印は消えます。</span></span>{% endif %}
       <span><svg viewBox="0 0 14 14" aria-hidden="true" class="vm-key-ic vm-center"><path d="M1 7H13M7 1V13"/></svg>中心</span>
     </figcaption>
   </figure>
@@ -59,13 +61,13 @@
   </div>
 
   {% if d.bias %}
-  <p class="vm-warn">{% if d.bias == "single" %}出典の録画が1本だけです。{% else %}1本の録画が{{ d.top_pct }}%を占めています。{% endif %}同じ録画の中では声が似やすく、録画をまたぐと似かたが下がるため、録画条件に強く引っ張られます。ほかの録画の発話も登録すると、声のパターンを広く覆えます。</p>
+  <p class="sub muted">ほかの録画の発話も登録すると偏りが減ります</p>
   {% endif %}
-  {% if d.rare %}
-  <p class="vm-rare-note">破線の輪の点は、登録済みのサンプルの中では珍しい声です。似た発話を登録すると印は消えます。取り違えや他人の声の判定ではありません。</p>
-  {% elif not d.rare_judged %}
+  {% if not d.rare_judged %}
   <p class="sub muted">「珍しい声」の印には、現在のモデルのサンプルが{{ d.rare_min }}件以上必要です。</p>
   {% endif %}
-  <p class="sub muted vm-note">位置は声の似かたを平面に近づけた近似です{% if d.fit is not none %}（{{ d.fit }}%を2次元で表しています）{% endif %}。点が近くても、別の人の声が混ざっていないことは保証しません。旧モデルのサンプルは図に含めません。</p>
+  {% if p.status.stale %}
+  <p class="sub muted">旧モデルの{{ p.status.stale|num }}件は図にありません</p>
+  {% endif %}
   {% endif %}
 </section>

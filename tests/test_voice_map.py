@@ -209,17 +209,23 @@ def test_panel_draws_map_badges_band_and_notes_without_features(env):
     client = TestClient(service.app, base_url="http://127.0.0.1:18263")
     for url in (f"/streamers/profiles/{profile_id}", f"/partials/streamers/profiles/{profile_id}/panel"):
         text = client.get(url).text
-        assert "声のサンプルの分布" in text and "照合に使える 12 / 10件" in text
+        assert "声のサンプルの分布" in text and "照合に使える 12件" in text and "12 / 10件" not in text
         assert "旧モデル 1件" in text and "偏り：1本の録画が58%" in text and "珍しい声 1件" in text
         assert text.count('class="vm-pt ') == 12 and text.count("is-rare") == 1
-        assert 'class="vm-ring"' in text and "登録済みのサンプルの中では珍しい声です" in text
-        assert "混ざっていないことは保証しません" in text and "位置は声の似かたを平面に近づけた近似" in text
+        assert 'class="vm-ring"' in text
+        assert "旧モデルの1件は図にありません" in text
+        # 画面からは限界の説明を外した（設計文書に残す）：説明文の枠と注記の段落は出さない
+        assert "混ざっていないことは保証しません" not in text and "位置は声の似かたを平面に近づけた近似" not in text
+        assert "取り違えや他人の声の判定ではありません" not in text and "旧モデルのサンプルは図に含めません" not in text
         assert 'role="img" aria-label="' in text and "中心との類似" in text and "珍しい声（ほかのサンプルの重心との類似" in text
         assert "他人の声" not in text.replace("取り違えや他人の声の判定ではありません", "")
         # 取り違えの警告に見せない：図のカードに赤系のクラスや「要確認」を出さない
         card = text.split('class="card voice-map"')[1].split("</section>")[0]
         assert "要確認" not in card and "pill err" not in card and "vm-review" not in card and "vm-dia" not in card
-        assert "pill neutral" in card and "vm-rare-note" in card
+        assert "pill neutral" in card and "vm-rare-note" not in card
+        # 凡例の「珍しい声」に、印が消える条件をツールチップとアクセス可能な説明の両方で付ける
+        assert text.count("似た発話を登録すると印は消えます。") == 2
+        assert 'title="似た発話を登録すると印は消えます。"' in card and 'class="sr-only">。似た発話を登録すると印は消えます。' in card
         assert "embedding" not in text
 
 
@@ -252,3 +258,38 @@ def test_panel_hides_the_rare_mark_when_there_is_none(env):
     card = text.split('class="card voice-map"')[1].split("</section>")[0]
     assert 'class="vm-pt ' in card and "珍しい声" not in card and "要確認" not in card and "is-rare" not in card
     assert "pill neutral" not in card and "vm-ring" not in card
+    assert "偏り" not in card and "ほかの録画の発話も登録すると偏りが減ります" not in card  # 5件ずつで偏りなし
+
+def _card(client, profile_id) -> str:
+    text = client.get(f"/partials/streamers/profiles/{profile_id}/panel").text
+    return text.split('class="card voice-map"')[1].split("</section>")[0]
+
+
+def test_usable_badge_depends_on_count_and_stale_samples(env):
+    service, engine, streamer_id, _generation, _worker = env
+    profile_id = service.voices.create("配信者A", streamer_id)
+    rng = random.Random(7)
+    client = TestClient(service.app, base_url="http://127.0.0.1:18263")
+    sessions = ["a" * 32, "c" * 32]
+    # 10件未満：不足を示す「n / 10件」
+    _insert(engine, profile_id, [(_own(rng), sessions[i % 2]) for i in range(9)])
+    card = _card(client, profile_id)
+    assert "照合に使える 9 / 10件" in card and "旧モデル" not in card
+    # 10件以上で旧モデルなし：統計の件数と重なるのでバッジを出さない
+    _insert(engine, profile_id, [(_own(rng), sessions[0])], first=9)
+    card = _card(client, profile_id)
+    assert "照合に使える" not in card and "旧モデルの" not in card
+    # 10件以上で旧モデルあり：「n件」（/ 10なし）と、旧モデルの件数の1行
+    _insert(engine, profile_id, [(_own(rng), sessions[1]) for _ in range(2)], model="old-model", first=100)
+    card = _card(client, profile_id)
+    assert "照合に使える 10件" in card and "/ 10件" not in card
+    assert "旧モデル 2件" in card and "旧モデルの2件は図にありません" in card
+    # 偏りが出ると、短い1行だけを控えめな体裁で出す（旧い長文と警告色の枠は出さない）
+    _insert(engine, profile_id, [(_own(rng), sessions[0]) for _ in range(6)], first=200)
+    card = _card(client, profile_id)
+    assert "偏り：1本の録画が" in card and '<p class="sub muted">ほかの録画の発話も登録すると偏りが減ります</p>' in card
+    for gone in ("vm-warn", "録画条件に強く引っ張られます", "声のパターンを広く覆えます", "同じ録画の中では声が似やすく"):
+        assert gone not in card
+    # 削除した説明・注記は出さない
+    for gone in ("位置は声の似かたを平面に近づけた近似", "保証しません", "旧モデルのサンプルは図に含めません", "vm-note", "vm-rare-note"):
+        assert gone not in card
