@@ -390,9 +390,11 @@ def test_media_gap_is_shown_on_recording_pages_and_failure_list(tmp_path):
 
 def test_quality_filters_distinguish_failure_from_held_and_comment_only_gap(tmp_path):
     from test_extended_ass_stage2 import _make_service, _seed_segment
+    from test_voice_profiles import _add_streamer
 
     service, engine, recording = _make_service(tmp_path, 18931)
     try:
+        streamer_id = _add_streamer(engine)
         _seed_segment(engine, recording)
         sid, failed, held = "a" * 32, "c" * 32, "d" * 32
         start = "2026-12-04T00:00:00+00:00"
@@ -413,9 +415,14 @@ def test_quality_filters_distinguish_failure_from_held_and_comment_only_gap(tmp_
                    started_at=start, ended_at="2026-12-04T00:00:03.360+00:00")
         client = TestClient(service.app, base_url="http://127.0.0.1:18931")
         failed_page = client.get("/recordings?quality=failed&need=attention").text
-        assert failed in failed_page and held not in failed_page and ">録画失敗<" in failed_page
+        badge = '<span class="pill err">録画失敗</span>'
+        assert failed in failed_page and held not in failed_page and badge in failed_page
+        for url in ("/", "/partials/dashboard/history", "/partials/recordings",
+                    f"/streamers/{streamer_id}", f"/partials/streamers/{streamer_id}/panel"):
+            assert client.get(url).text.count(badge) == 1, url
         for url in (f"/recordings/{failed}", f"/partials/recordings/{failed}?part=status"):
             text = client.get(url).text
+            assert text.count(badge) == 1
             assert "HTTP 403" in text and "private-detail" not in text and "まだありません" not in text
         assert ">保留<" in client.get(f"/recordings/{held}").text
         assert sid not in client.get("/recordings?quality=video").text

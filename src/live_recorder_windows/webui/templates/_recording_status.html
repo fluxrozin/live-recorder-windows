@@ -7,7 +7,7 @@
   {% elif s.active %}<span class="st warn">取得状態を確認中</span>
   {% elif archive_pending %}<span class="st warn">アーカイブの状態を確認</span>
   {% elif not s.ended_at %}<span class="st warn">中断</span>
-  {% elif s.recording_failed %}<span class="st err">録画失敗</span>
+  {% elif s.recording_failed %}{{ ui.recording_failure_badge() }}
   {% elif not s.segments %}<span class="st off">{{ "コメントのみ" if s.comments else "録画なし" }}</span>
   {% elif s.segments|selectattr("state", "equalto", "held")|list %}{% if valid_parts %}<span class="st ok">保存済み</span><span class="pill warn">一部のみ</span>{% else %}<span class="st warn">保留</span>{% endif %}
   {% else %}<span class="st {{ 'ok' if s.recording_state == 'valid' else 'warn' }}">{{ s.recording_state|rec }}</span>{% endif %}

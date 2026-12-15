@@ -38,11 +38,13 @@
 {% endmacro %}
 
 {# 結果は一語。コメントの中断はコメント列、秒数・位置・原因は概要に置く。 #}
+{% macro recording_failure_badge() %}<span class="pill err">録画失敗</span>{% endmacro %}
+
 {% macro rec_result(row) %}
 {% set uncertain = "末尾など未確認の区間があります（詳細で確認）" if row.uncertain_gap_count else "" %}
 <span class="multi"{% if uncertain %} title="{{ uncertain }}"{% endif %}>
 {% if not row.ended_at %}<span class="pill warn" title="アプリの停止などで終了処理が済んでいません{{ '。' ~ uncertain if uncertain }}">中断</span>
-{% elif row.recording_failed %}<span class="st err">録画失敗</span>
+{% elif row.recording_failed %}{{ recording_failure_badge() }}
 {% elif row.held_count and not row.file_count %}<span class="st warn" title="動画ファイルの確認が必要です">保留</span>
 {% elif row.unverified_count and row.file_count %}<span class="pill warn" title="保存した動画のほかに、無効または未確定のファイルがあります">一部のみ</span>
 {% elif row.file_count and row.recording_gap %}<span class="pill warn" title="動画は保存済みです。欠損の内訳は詳細で確認できます">欠損あり</span>

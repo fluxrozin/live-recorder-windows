@@ -355,11 +355,13 @@ def test_stopped_restore_checks_session_media(tmp_path, location, media_change, 
                 detail["archive"] = archive_delete_status(target.control, detail)
                 badge = env.get_template("_ui.html").module.rec_result(row)
                 status = env.get_template("_recording_status.html").render(s=detail)
+                # 一覧の結果は1つ。確定と未確定が混在したときの「保存済み」は詳細だけに出す。
+                assert (">保存済み<" in badge) == (media_change == "missing-subtitle")
+                assert (">保存済み<" in status) == (expected_state == "valid")
                 for view in (badge, status):
-                    assert ("保存済み" in view) == (expected_state == "valid")
-                    assert ("一部のみ" in view) == (media_change == "one-missing-video")
+                    assert (">一部のみ<" in view) == (media_change == "one-missing-video")
                     if expected_state == "held":
-                        assert "保留" in view
+                        assert ">保留<" in view
                 files = env.get_template("_recording_detail_body.html").render(s=detail)
                 if media_change == "missing-subtitle":
                     assert "復元時に字幕ファイルの実体を確認できませんでした" in files
