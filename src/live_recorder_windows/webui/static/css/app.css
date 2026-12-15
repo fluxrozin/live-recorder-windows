@@ -99,6 +99,7 @@ html:is([data-stale="true"], [data-hidden="true"]) .badge.pulse i { animation: n
 .badge-warn { color: var(--lr-warn); background: color-mix(in srgb, var(--lr-warn) 9%, #fff); border-color: color-mix(in srgb, var(--lr-warn) 32%, #fff); }
 .badge-idle { color: var(--lr-idle); background: color-mix(in srgb, var(--lr-idle) 9%, #fff); border-color: color-mix(in srgb, var(--lr-idle) 28%, #fff); }
 .badge-error { color: var(--lr-error-text); background: color-mix(in srgb, var(--lr-rec) 10%, #fff); border-color: color-mix(in srgb, var(--lr-rec) 40%, #fff); }
+.badge-waiting { color: var(--lr-text-sub); background: var(--lr-bg); border-color: var(--lr-border); }
 .badges { display: inline-flex; flex-wrap: wrap; gap: 5px; }
 /* 入れ子の並びは展開する（内側の折返しに合わせて隣のバッジが縦に伸びないように） */
 .badges > .badges { display: contents; }
@@ -455,6 +456,8 @@ dl.kv2.ext-summary { gap: 4px 14px; padding: 10px var(--lr-row-pad-x); backgroun
 .work-open { position: sticky; top: 22px; writing-mode: vertical-rl; height: auto; padding: 12px 6px; }
 /* 位置移動用のタイムバー */
 .timebar { display: flex; flex-direction: column; gap: 4px; padding: 12px 16px; }
+.media-gap-links { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 20px; }
+.media-gap-links a { display: inline-flex; flex-wrap: wrap; column-gap: 6px; }
 .timebar-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 16px; }
 .timebar-legend { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; }
 .timebar-key { display: inline-block; width: 10px; height: 10px; margin-right: 5px; border-radius: 2px; }
@@ -688,10 +691,12 @@ html:is([data-stale="true"], [data-hidden="true"]) .st.pulse::before { animation
 .heat-3 { fill: var(--lr-heat-3); background: var(--lr-heat-3); }
 .heat-4 { fill: var(--lr-heat-4); background: var(--lr-heat-4); }
 .heat .heat-shift { stroke: var(--lr-warn-dot); stroke-width: 2px; vector-effect: non-scaling-stroke; pointer-events: none; }
+.heat .heat-gap { fill: var(--lr-err); stroke: var(--lr-err); stroke-width: 3px; vector-effect: non-scaling-stroke; }
+.timebar-key-gap { background: var(--lr-err); }
 .heat-axis { display: flex; justify-content: space-between; gap: 8px; font-size: var(--lr-fs-caption); color: var(--lr-text-muted); font-variant-numeric: tabular-nums; }
 .heat-legend { display: inline-flex; align-items: center; gap: 2px; }
 .heat-legend i { display: inline-block; width: 12px; height: 10px; border-radius: 2px; }
-.activity-tables { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; }
+.activity-tables { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 12px; }
 .table-cues tr.is-anchor > td { box-shadow: inset 0 2px 0 var(--lr-accent); }
 .table-cues tr.is-anchor { scroll-margin-top: 96px; }
 .t caption.cap { caption-side: top; text-align: left; padding: 0 0 6px; font-size: var(--lr-fs-aux); font-weight: 600; color: var(--lr-text-sub); }
@@ -913,6 +918,11 @@ details.fold > :not(summary) { margin: 0 18px 14px; }
 .rec-head .cell2 { gap: 2px; }
 .rec-state-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .rec-state-row .spacer { flex: 1; }
+.rec-quality { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 16px; }
+.rec-quality ul { display: flex; flex: 1 1 18rem; flex-wrap: wrap; gap: 4px 18px; margin: 0; padding: 0; list-style: none; }
+.rec-quality li { font-variant-numeric: tabular-nums; }
+[data-preserve-scroll="gaps"] td:last-child { min-width: min(22rem, 100vw - 90px); }
+[data-preserve-scroll="gaps"] td:nth-child(-n+2), [data-preserve-scroll="gaps"] td a { white-space: nowrap; }
 .card-title { font-size: var(--lr-fs-body); font-weight: 600; margin: 0; padding: 12px 18px 0; }
 /* 名前（2行）・状態の印・処理・操作ボタンの1行目を同じ基線に揃える（上揃えだと部品ごとの行箱の差で縦がずれる） */
 .t.files-table { min-width: 560px; }

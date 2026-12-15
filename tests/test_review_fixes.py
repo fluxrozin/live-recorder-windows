@@ -625,10 +625,10 @@ def test_rv2_02_tiktok_quality_and_comment_client_contract(tmp_path):
     from live_recorder_windows.tiktok import TIKTOK_QUALITY, collect_tiktok_comments
 
     # 1) TIKTOK_QUALITY must use real Streamlink TikTok stream names, never "worst" or "ao".
-    for val in TIKTOK_QUALITY.values():
+    for setting, val in TIKTOK_QUALITY.items():
         parts = [p.strip() for p in val.split(",")]
         assert "worst" not in parts and "ao" not in parts
-        assert "best" in parts
+        assert ("best" in parts) == (setting == "best")
 
     # 2) collect_tiktok_comments passes web_kwargs.signer_kwargs.sign_api_key, awaits background ws_task, parses CommentEvent.
     _, settings = read_toml(Path("config.toml"))
@@ -834,18 +834,19 @@ def test_history_badges_separate_saved_video_from_confirmed_gaps():
     def render(**fields):
         base = {
             "ended_at": "2026-01-01T00:00:00+00:00", "recording_state": "valid",
-            "gap_count": 0, "unverified_count": 0, "comments": 0, "uncertain_gap_count": 0,
+            "file_count": 1, "recording_gap": False, "unverified_count": 0, "comments": 0, "uncertain_gap_count": 0,
         }
         base.update(fields)
         return badges(SimpleNamespace(**base))
 
-    saved_with_gap = render(gap_count=1, comments=2)
-    assert "保存済み" in saved_with_gap and "欠損 1" in saved_with_gap
+    saved_with_gap = render(recording_gap=True, comments=2)
+    assert "保存済み" in saved_with_gap and ">欠損あり<" in saved_with_gap
+    assert "欠損あり" not in render(comment_gap=True)
     assert "一部のみ" not in saved_with_gap
     unverified = render(unverified_count=1)
     assert "一部のみ" in unverified and "欠損" not in unverified
-    both = render(gap_count=1, unverified_count=1)
-    assert "一部のみ" in both and "欠損 1" in both
+    both = render(recording_gap=True, unverified_count=1)
+    assert "一部のみ" in both and both.count('class="pill ') == 1
     tail = render(uncertain_gap_count=1)
     # 未確認区間はピルにせず、主状態の説明と画面外の文言に添える（正常は点＋語、例外だけピル）。
     assert "保存済み" in tail and "末尾など未確認の区間があります" in tail and "一部のみ" not in tail

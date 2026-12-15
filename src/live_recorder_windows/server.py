@@ -40,7 +40,7 @@ from .models import ALLOWED_MODELS, ModelManager
 from .monitor import MonitorScheduler, make_probe_fn
 from .notices import Notices
 from .reasons import media_tools_reason
-from .recorder import Events, Recorder, Rejected
+from .recorder import Events, Recorder, Rejected, recording_activity_label
 from .recovery import save_last_good
 from .retitle import recover_retitle
 from .runtime import (
@@ -446,10 +446,15 @@ class Service:
 
     def health(self):
         count = None
+        receiving_count = None
+        activity_label = None
         try:
             with self.engine.connect() as connection:
                 connection.exec_driver_sql("SELECT 1")
-            count = sum(row["recording"] for row in self.recorder.active_rows())
+            rows = self.recorder.active_rows()
+            count = sum(row["recording"] for row in rows)
+            receiving_count = sum(row["receiving"] for row in rows)
+            activity_label = recording_activity_label(rows)
         except Exception:
             pass
         ready = count is not None and not self.stopping
@@ -480,6 +485,8 @@ class Service:
             "checked_at": datetime.now(UTC).isoformat(), "alive": True, "ready": ready,
             "stopping": self.stopping, "recording_active": None if count is None else count > 0,
             "recording_count": count,
+            "receiving_count": receiving_count if ready else None,
+            "recording_activity_label": activity_label if ready else None,
             "streamlink_warning_services": streamlink_warning_services,
             "refresh_slow_ms": self.settings["web"]["refresh_slow_ms"],
             "processing_active": processing_active,

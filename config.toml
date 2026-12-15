@@ -191,7 +191,7 @@ retry_max_delay_seconds = 60
 [recording.streamlink]
 # Streamlink起動から最初の媒体書込までの期限。整数5〜600秒。超過で同一配信の有限再試行へ。再起動。
 startup_timeout_seconds = 60
-# 書込開始後に媒体が増えない状態の許容時間。整数5〜600秒。超過で区間を確定し再試行。再起動。
+# 書込開始後に媒体が増えない状態の許容時間。整数5〜600秒。超過で区間を確定し再試行。FLVの片側停滞では最低20秒待ち、同一配信・再試行枠を確認。再起動。
 stall_timeout_seconds = 60
 # 同一配信の録画再試行の待機の初期値と上限（倍々）。整数1〜3600秒、初期値<=上限。再起動。
 retry_initial_delay_seconds = 5

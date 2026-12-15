@@ -18,7 +18,15 @@ from live_recorder_windows.capture import (
     run_capture,
 )
 from live_recorder_windows.configuration import read_toml
-from live_recorder_windows.database import broadcasts, comments, open_database, segments, sessions
+from live_recorder_windows.database import (
+    broadcasts,
+    collection_gaps,
+    comments,
+    open_database,
+    retry_budgets,
+    segments,
+    sessions,
+)
 from live_recorder_windows.files import file_identity, publish_new, replace_owned
 from live_recorder_windows.media import FinalizationBudget, MediaInterrupted, MediaTools
 from live_recorder_windows.media_ops import reconcile_subtitle_replacements, reserve_subtitle_replacement
@@ -113,7 +121,9 @@ def test_uncommitted_subtitle_replacement_restores_last_good_generation(tmp_path
         engine.dispose()
 
 
-def test_streamlink_loopback_to_mp4_without_subtitle_export(tmp_path, local_file_server):
+@pytest.mark.parametrize("reconnect", [False, True])
+def test_streamlink_loopback_to_mp4_without_subtitle_export(tmp_path, local_file_server, caplog, reconnect):
+    caplog.set_level("INFO", logger="live_recorder_windows")
     tools = MediaTools.resolve()
     files = tmp_path / "hls"
     files.mkdir()
@@ -128,6 +138,16 @@ def test_streamlink_loopback_to_mp4_without_subtitle_export(tmp_path, local_file
     _, settings = read_toml(Path("config.toml"))
     engine = open_database(tmp_path / "test.sqlite3", settings["database"]["busy_timeout_ms"])
 
+    stop_event = threading.Event()
+    probes = []
+    settings["recording"]["streamlink"]["retry_initial_delay_seconds"] = 0.01
+
+    def recheck():
+        with engine.connect() as connection:
+            valid = connection.scalars(sa.select(segments.c.segment_no).where(segments.c.state == "valid")).all()
+        probes.append((stop_event.recording_phase, sorted(valid)))
+        return len(probes) == 1
+
     def collect(save, deadline, stop):
         while time.monotonic() < deadline and not stop.is_set():
             if any(path.stat().st_size for path in recordings.rglob("*.recording.part")):
@@ -139,19 +159,31 @@ def test_streamlink_loopback_to_mp4_without_subtitle_export(tmp_path, local_file
         return "failed"
 
     try:
-        _, destination = run_capture(
+        session_id, destination = run_capture(
             engine, settings, recordings, Broadcast("fixture", "loopback", "1", "短時間"),
-            f"hls://http://127.0.0.1:{server.port}/index.m3u8", "best", 8, collect,
-            threading.Event(),
+            f"hls://http://127.0.0.1:{server.port}/index.m3u8", "best", 20, collect,
+            stop_event, recheck_live=recheck if reconnect else None,
         )
         assert destination is not None
-        assert destination.name.startswith("loopback_") and destination.name.endswith("_fixture_短時間_seg001.mp4")
+        messages = [r.getMessage() for r in caplog.records if f"session={session_id}" in r.getMessage()]
+        assert any("first_write=" in m and "last_write=" in m and "attempt=" in m for m in messages)
+        assert any("finalize_ms=" in m for m in messages)
+        assert any("codec=h264 size=160x90" in m for m in messages)
+        suffix = "002" if reconnect else "001"
+        assert destination.name.startswith("loopback_") and destination.name.endswith(f"_fixture_短時間_seg{suffix}.mp4")
         assert destination.suffix == ".mp4"
         assert tools.probe(destination, 5)[2] == 2000
         assert not destination.with_name(destination.stem + "_comment.srt").exists()
         with engine.connect() as connection:
             assert connection.execute(sa.select(sa.func.count()).select_from(comments)).scalar_one() == 1
-            segment = connection.execute(sa.select(segments)).one()
+            if reconnect:
+                assert probes == [("checking", [1]), ("checking", [1, 2])]
+                assert sum("overlap_ms=10" in m for m in messages) == 2
+                assert connection.scalar(sa.select(retry_budgets.c.consumed)) == 1
+                assert connection.scalar(sa.select(sa.func.count()).select_from(collection_gaps).where(
+                    collection_gaps.c.reason == "recording_reconnect",
+                )) == 1
+            segment = connection.execute(sa.select(segments).where(segments.c.segment_no == int(suffix))).one()
             assert (segment.state, segment.duration_ms, segment.srt_state) == ("valid", 2000, "unexported")
             assert segment.video_saved_at and segment.srt_saved_at is None and segment.speech_srt_saved_at is None
             assert not segment.raw_retained

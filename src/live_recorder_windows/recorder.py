@@ -52,6 +52,58 @@ logger = logging.getLogger("live_recorder_windows")
 METRICS_INTERVAL_MS = 250
 
 
+# 短いバッファリングは表示を切り替えない。取得を打ち切る期限とは独立。
+MEDIA_WAIT_DISPLAY_SECONDS = 10
+RECORDING_LABELS = {
+    "preparing": "開始準備中", "starting": "録画開始待ち", "receiving": "録画中", "waiting_data": "データ受信待ち",
+    "waiting_video": "映像受信待ち", "waiting_audio": "音声受信待ち",
+    "saving": "動画を保存中", "reconnecting": "再接続待ち", "checking": "配信状態を再確認中",
+    "budget_wait": "通信枠の回復待ち", "capacity_wait": "空き容量待ち", "finished": "録画終了", "stopping": "停止処理中",
+}
+
+
+def recording_activity_label(rows: list[dict]) -> str | None:
+    """実録画が0件のとき、進行中の処理をサイドバーに示す。"""
+    if not rows or any(row["receiving"] for row in rows):
+        return None
+    labels = {
+        "コメント収集中" if row.get("recording_phase") == "finished" and row.get("comment_state") == "active"
+        else row.get("recording_label", "取得状態を確認中")
+        for row in rows
+    }
+    return labels.pop() if len(labels) == 1 else "録画・収集の処理中"
+
+
+def _confirmed_gap(job: str):
+    return sa.and_(
+        collection_gaps.c.session_id == sessions.c.id,
+        collection_gaps.c.job_kind == job, collection_gaps.c.gap_kind == "confirmed",
+    )
+
+
+def _recording_failed():
+    # 取得失敗の根拠がある終了だけ。現物の確認が必要な区間は「保留」を優先する。
+    attempt = sa.exists().where(
+        _confirmed_gap("recording"),
+        sa.or_(*(collection_gaps.c.reason.startswith(code, autoescape=True) for code in (
+            "empty_recording_attempt", "recording_attempt_failed", "finalize_failed", "capacity_exceeded",
+        ))),
+    )
+    return sa.and_(
+        sessions.c.ended_at.is_not(None),
+        ~sa.exists().where(segments.c.session_id == sessions.c.id),
+        sa.or_(sa.func.coalesce(sessions.c.end_reason, "") == "failed", attempt),
+    )
+
+
+def _has_shift():
+    # dump_timeline_shifts は補正点がなければ NULL を保存する。補正を無効にしても検出履歴は残る。
+    return sa.exists().where(
+        segments.c.session_id == sessions.c.id, segments.c.state == "valid",
+        segments.c.timeline_shifts_json.not_in(("", "[]")),
+    )
+
+
 def _external_matches(platform: str, stored_external: str | None, stored_room: str | None, observed: str) -> bool:
     if platform != "tiktok":
         return stored_external == observed
@@ -313,7 +365,8 @@ class Recorder:
         コメントの内訳（受信・重複除外・最終受信）は、重複だけを受けると保存件数が増えずに変わるため、
         数値更新（metrics）の対象に含める。コメントの一覧（comments）は保存件数が変わったときだけ読み直す。"""
         badges = {
-            (row["id"], row["registered"], row["recording"], row["comment_state"], row["stopping"])
+            (row["id"], row["registered"], row["recording"], row["comment_state"], row["stopping"],
+             row.get("recording_phase"), row.get("stalled_since"))
             for row in rows
         }
         labels = {(row["id"], row["broadcast_id"], row["broadcast_ended"], row["title"]) for row in rows}
@@ -640,7 +693,7 @@ class Recorder:
                     )
                     pending = {
                         "item_id": item.id, "manual_stop": item.manual_stop, "end_reason": reason,
-                        "ended_unconfirmed": item.ended_unconfirmed, "error": error,
+                        "ended_unconfirmed": reason == "ended_unconfirmed", "error": error,
                     }
                     self._write_end_locked(**pending)
                     self.active.pop(item.id, None)
@@ -655,8 +708,8 @@ class Recorder:
                         self._uncertain[(item.platform, item.account)] = pending
             if error:
                 logger.warning(
-                    "capture failed platform=%s account=%s mode=%s reason=%s",
-                    item.platform, item.account, item.mode, redact_diagnostic(error)[:200],
+                    "capture failed platform=%s session=%s mode=%s reason=%s",
+                    item.platform, item.id, item.mode, redact_diagnostic(error)[:200],
                 )
                 self.failures.appendleft({
                     "at": datetime.now(UTC), "platform": item.platform, "account": item.account, "reason": shown,
@@ -893,7 +946,24 @@ class Recorder:
                     sessions.c.comment_last_received_at,
                 ).join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id).where(sessions.c.id == item.id)).first()
                 count = connection.scalar(sa.select(sa.func.count()).select_from(comments).where(comments.c.session_id == item.id))
-                recording = bool(size and not getattr(item.stop, "recording_complete", False) and not item.stopping)
+                phase = getattr(item.stop, "recording_phase", None)
+                stalled_since = None
+                if item.stopping:
+                    phase = "stopping"
+                elif getattr(item.stop, "recording_complete", False):
+                    phase = "finished"
+                elif phase == "receiving":
+                    last_tick, last_write = item.stop.media_progress
+                    if time.monotonic() - last_tick >= MEDIA_WAIT_DISPLAY_SECONDS:
+                        phase = "waiting_data"
+                        stalled_since = datetime.fromtimestamp(last_write, UTC)
+                    elif wait := getattr(item.stop, "track_wait", None):
+                        phase, last_frame = wait
+                        stalled_since = datetime.fromtimestamp(last_frame, UTC)
+                elif phase is None:
+                    phase = "receiving" if size else ("starting" if saved else "preparing")
+                # トレイの停止確認用の録画稼働判定は、受信待ち・確定処理の表示から独立させる。
+                recording = bool(size and phase not in {"finished", "stopping"})
                 comment_state = getattr(item.stop, "comment_progress", None)
                 if comment_state is None and saved is not None and saved.comment_state != "active":
                     comment_state = saved.comment_state
@@ -902,6 +972,8 @@ class Recorder:
                     "started": datetime.fromisoformat(saved.started_at) if saved else item.started,
                     "stopping": item.stopping, "size_bytes": size, "comments": count,
                     "registered": saved is not None, "recording": recording, "comment_state": comment_state,
+                    "receiving": phase == "receiving", "recording_phase": phase,
+                    "recording_label": RECORDING_LABELS[phase], "stalled_since": stalled_since,
                     "title": saved.title if saved else "", "broadcast_id": item.broadcast_id,
                     "broadcast_ended": bool(saved and saved.platform_ended_at),
                     "comment_received": saved.comment_received if saved else 0,
@@ -914,6 +986,7 @@ class Recorder:
     def history(
         self, page: int, size: int, platform: str | None, mode: str | None,
         *, account: str | None = None, state: str | None = None, q: str | None = None, need: str | None = None,
+        quality: str | None = None,
         date_from: str | None = None, date_to: str | None = None,
         date_from_utc: str | None = None, date_to_utc: str | None = None,
         accounts: list[tuple[str, str]] | None = None,
@@ -967,13 +1040,16 @@ class Recorder:
                 seg_agg.c.srt_states, seg_agg.c.speech_states, seg_agg.c.ass_states,
                 seg_agg.c.speech_list, seg_agg.c.ass_list, seg_agg.c.ass_kind_list,
                 cmt_count.label("comments"), gap_count.label("gap_count"), uncertain_gaps.label("uncertain_gap_count"),
+                sa.exists().where(_confirmed_gap("recording")).label("recording_gap"),
+                sa.exists().where(_confirmed_gap("comment")).label("comment_gap"),
+                _recording_failed().label("recording_failed"), _has_shift().label("has_shift"),
             )
             .select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id).outerjoin(seg_agg, seg_agg.c.session_id == sessions.c.id))
             .where(sa.or_(sessions.c.ended_at.is_not(None), sessions.c.recording_state != "active"))
         )
         count = self._history_count_query()
         conditions = self._history_conditions(
-            platform, mode, account=account, state=state, q=q, need=need, accounts=accounts,
+            platform, mode, account=account, state=state, q=q, need=need, accounts=accounts, quality=quality,
             date_from=date_from, date_to=date_to, date_from_utc=date_from_utc, date_to_utc=date_to_utc,
             extra_active_sessions=extra_active_sessions,
         )
@@ -1058,7 +1134,7 @@ class Recorder:
     @staticmethod
     def _history_conditions(
         platform: str | None, mode: str | None, *, account: str | None = None, state: str | None = None,
-        q: str | None = None, need: str | None = None,
+        q: str | None = None, need: str | None = None, quality: str | None = None,
         date_from: str | None = None, date_to: str | None = None,
         date_from_utc: str | None = None, date_to_utc: str | None = None,
         accounts: list[tuple[str, str]] | None = None,
@@ -1079,6 +1155,28 @@ class Recorder:
             )))
         if state:
             conditions.append(sessions.c.recording_state == state)
+        if quality == "failed":
+            conditions.append(_recording_failed())
+        elif quality == "video":
+            conditions.append(sa.and_(
+                sa.exists().where(segments.c.session_id == sessions.c.id, segments.c.state == "valid"),
+                sa.exists().where(_confirmed_gap("recording")),
+            ))
+        elif quality == "comment":
+            conditions.append(sa.exists().where(_confirmed_gap("comment")))
+        elif quality == "shift":
+            conditions.append(_has_shift())
+        if quality == "subtitle" or need == "attention":
+            subtitle_issue = sa.or_(
+                *(col.in_(("failed", "blocked", "held", "partial", "needs_transcription"))
+                  for col in (segments.c.speech_state, segments.c.ass_state)),
+                segments.c.srt_state.in_(("failed", "held")),
+                segments.c.speech_export_state == "failed", segments.c.ass_needs_regen.is_(True),
+            )
+            if quality == "subtitle":
+                conditions.append(sa.exists().where(
+                    segments.c.session_id == sessions.c.id, segments.c.state == "valid", subtitle_issue,
+                ))
         if q:
             pattern = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
             conditions.append(sa.or_(
@@ -1097,10 +1195,7 @@ class Recorder:
                     segments.c.duration_ms.is_(None), segments.c.duration_ms <= 0,
                 )
                 hit = sa.or_(
-                    *(col.in_(("failed", "blocked", "held", "partial", "needs_transcription")) for col in state_cols),
-                    segments.c.srt_state.in_(("failed", "held")),
-                    segments.c.speech_export_state == "failed",
-                    segments.c.ass_needs_regen.is_(True),
+                    subtitle_issue,
                     # 想定外の値も含む（列の「状態不明」と同じ）。列は NOT NULL のため NULL の条件は要らない。
                     sessions.c.comment_state.not_in(("active", *COMMENT_DONE_STATES)),
                     sa.and_(sessions.c.comment_state.in_(COMMENT_DONE_STATES), unsynced, has_comment),
@@ -1190,7 +1285,8 @@ class Recorder:
     def detail(self, session_id: str) -> dict | None:
         with self.engine.connect() as connection:
             row = connection.execute(sa.select(
-                sessions, broadcasts.c.platform, broadcasts.c.account, broadcasts.c.external_id,
+                sessions, _recording_failed().label("recording_failed"),
+                broadcasts.c.platform, broadcasts.c.account, broadcasts.c.external_id,
                 broadcasts.c.room_id, broadcasts.c.title, broadcasts.c.auto_suppressed_at,
                 broadcasts.c.auto_suppressed_reason,
                 broadcasts.c.platform_started_at, broadcasts.c.platform_ended_at, broadcasts.c.last_seen_live_at,
@@ -1232,7 +1328,7 @@ class Recorder:
         for gap in value["gaps"]:
             parsed = parse_media_gap_reason(gap["reason"])
             gap["media"] = None if parsed is None else {
-                "segment_no": parsed[0], "start_ms": parsed[1].start_ms, "end_ms": parsed[1].end_ms,
+                "segment_no": parsed[0], **parsed[1].as_dict(),
             }
         value["comments"] = total
         with self.lock:

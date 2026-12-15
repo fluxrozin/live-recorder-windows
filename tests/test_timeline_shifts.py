@@ -282,6 +282,10 @@ def test_ffmpeg_simulation_ts_jump_15s_compressed(sim_media, tmp_path):
     assert abs(shifts[0].media_ms - 10_000) < 250
     assert abs(shifts[0].wall_gap_ms - 15_000) < 250
 
+    gaps = []
+    combined, _ = tools.analyse_timeline(raw, mp4, budget, duration_ms=duration_ms, gaps_out=gaps)
+    assert combined == shifts and not gaps
+
     tools.extract_wav(mp4, wav, 30)
     beeps = _find_wav_beeps(wav)
     assert len(beeps) == 2

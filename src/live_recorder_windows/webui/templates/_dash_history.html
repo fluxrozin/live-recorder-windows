@@ -17,7 +17,7 @@
           <td class="num">{{ h.started_at|dt("%Y/%m/%d %H:%M") }}</td>
           <td class="r">{% if h.duration_ms %}{{ h.duration_ms|hms(ms=True) }}{% else %}<span class="faint">—</span>{% endif %}</td>
           <td class="r col-size">{% if h.size_bytes %}{{ h.size_bytes|size }}{% else %}<span class="faint">—</span>{% endif %}</td>
-          <td class="r">{{ h.comments|num }}</td>
+          <td class="r">{{ ui.rec_comments(h) }}</td>
           <td>{{ ui.rec_result(h) }}</td>
           <td>{{ ui.sub_matrix_cells(h) }}</td>
         </tr>

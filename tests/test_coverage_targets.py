@@ -555,10 +555,13 @@ def test_live_metrics_keep_activity_badges_in_place():
     assert events.sent[-1] == ("metrics",)
     recorder._notify_live_changes([row(size_bytes=120, comments=4, title="next", stopping=True, **dup)])
     assert len(events.sent) == 6
+    recorder._notify_live_changes([row(recording=False, recording_phase="saving")])
+    recorder._notify_live_changes([row(recording=False, recording_phase="reconnecting")])
+    assert events.sent[6:] == [("sessions", "streamers")] * 2
 
     root = Path(__file__).parents[1] / "src" / "live_recorder_windows" / "webui" / "templates"
     sessions = (root / "_dash_sessions.html").read_text(encoding="utf-8")
-    assert 'class="st rec pulse"' in sessions and 'class="st cmt pulse"' in sessions  # 録画とコメントは独立の列
+    assert "ui.recording_status(r)" in sessions and 'class="st cmt pulse"' in sessions  # 録画とコメントは独立の列
     assert 'data-live-size="{{ r.id }}"' in sessions
     assert 'data-live-comments="{{ r.id }}"' in sessions
     dashboard = (root / "dashboard.html").read_text(encoding="utf-8")

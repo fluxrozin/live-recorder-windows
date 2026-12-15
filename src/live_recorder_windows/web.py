@@ -31,7 +31,7 @@ from . import maintenance as maint_svc
 from . import retitle as retitle_svc
 from . import settings_meta as meta
 from . import streamers as streamer_svc
-from .comment_srt import parse_timeline_shifts
+from .comment_srt import group_media_gaps, parse_timeline_shifts
 from .configuration import CHOICES, configured_path, normalize_operating_config, read_toml, validate
 from .database import app_state, broadcasts, comments, segments, sessions, speaker_profiles, streamers
 from .extended_ass_view import EVENT_SPEAKERS, EVENT_TAGS, is_valid_speaker_filter
@@ -43,9 +43,10 @@ from .logs import LOG_ORIGINS, read_logs
 from .media_ops import srt_generation
 from .monitor import max_patrol_interval_seconds
 from .reasons import LOG_HINT, stored_reason_label
-from .recorder import METRICS_INTERVAL_MS, MODE_LABEL, REQUEST_ID, SERVICE_LABEL, Rejected
+from .recorder import METRICS_INTERVAL_MS, MODE_LABEL, REQUEST_ID, SERVICE_LABEL, Rejected, recording_activity_label
 from .runtime import Busy
 from .secrets_env import ALL_LABELS, LABELS, SPEECH_LABELS, SecretEnvironmentLocked, SecretUnavailable
+from .stream_quality import reconnect_label
 from .streamers import StreamerError, avatar_mark
 from .subtitles import (
     EXTENDED_ASS_SAMPLE_SHORT_MS,
@@ -105,6 +106,10 @@ EXTENDED_ASS_STATES = ("none", "pending", "running", "completed", "partial", "fa
 EXT_EVENT_SPEAKERS = EVENT_SPEAKERS
 EXT_EVENT_TAGS = EVENT_TAGS
 REC_LABEL = {"valid": "保存済み", "held": "保留", "active": "録画中"}
+QUALITY_FILTERS = {
+    "failed": "録画失敗", "video": "動画の欠損あり", "comment": "コメントの欠損あり",
+    "shift": "時間の飛びあり", "subtitle": "字幕の問題あり",
+}
 SRT_LABEL = {
     "unexported": "未出力", "valid": "完了", "none": "対象なし", "held": "保留", "pending": "待機中",
     "running": "処理中", "failed": "失敗", None: "—",
@@ -231,6 +236,87 @@ def segment_wall_timing(part: dict) -> dict | None:
         "started_at": started, "ended_at": ended, "wall_ms": wall_ms, "gap_ms": gap_ms,
         "notice": gap_ms is not None and gap_ms >= WALL_GAP_NOTICE_MS,
     }
+
+
+def _recording_quality(detail: dict) -> None:
+    """概要と部分更新で共通の表示。媒体時刻・再接続・コメントの秒数は混ぜない。"""
+    valid = {p["segment_no"]: p for p in detail["segments"] if p["state"] == "valid"}
+    groups: dict[str, list[int | None]] = {}
+    media_gaps = []
+    failure = ""
+    for gap in detail["gaps"]:
+        reason = gap["reason"]
+        code = reason.split(":", 1)[0]
+        gap["label"] = {
+            "manual_stop": "利用者による停止", "worker_restart": "アプリの再起動",
+            "preroll_only": "配信前映像のみ",
+            "written_media_start_unconfirmed": "録画の開始位置を確認できません",
+            "media_gap": "録画ファイル内の欠落", "capacity_exceeded": "録画先の空き容量不足",
+            "tiktok_comment": "コメント接続の中断" if reason == "tiktok_comment:disconnect" else "コメントの境界未確認",
+        }.get(code) or stored_reason_label(code, "詳細はログを確認")
+        if code == "recording_reconnect":
+            gap["label"] = reconnect_label(reason)
+        if code == "empty_recording_attempt":
+            # 子プロセスの本文やURLは表示せず、判別できる理由だけを示す。
+            if match := re.search(r"\b([45]\d{2}) (?:Client|Server) Error\b", reason):
+                status = match[1]
+                gap["label"] = "アクセスが拒否されました（HTTP 403）" if status == "403" else f"動画の取得失敗（HTTP {status}）"
+            elif ":startup_timeout" in reason:
+                gap["label"] = "時間内に動画の受信を開始できませんでした"
+        gap["duration_ms"] = None
+        media = gap["media"]
+        if media and media["end_ms"] > media["start_ms"]:
+            gap["label"] = media["label"]
+            gap["duration_ms"] = media["end_ms"] - media["start_ms"]
+            if part := valid.get(media["segment_no"]):
+                gap["segment_id"] = part["id"]
+                gap["at"] = max(0, media["start_ms"] - 5000)
+        elif gap["started_at"] and gap["ended_at"]:
+            try:
+                span = datetime.fromisoformat(gap["ended_at"]) - datetime.fromisoformat(gap["started_at"])
+                if span.total_seconds() > 0:
+                    gap["duration_ms"] = round(span.total_seconds() * 1000)
+            except (TypeError, ValueError):
+                pass
+        if gap["gap_kind"] != "confirmed":
+            continue
+        if gap["job_kind"] == "comment":
+            label = "コメント中断" if code == "tiktok_comment" else "コメント欠損"
+        elif detail["recording_failed"]:
+            failure = gap["label"]
+            continue
+        elif media:
+            media_gaps.append(media)
+            continue
+        elif code == "recording_reconnect":
+            label = "再接続時の中断"
+        else:
+            label = "その他の録画欠損"
+        groups.setdefault(label, []).append(gap["duration_ms"])
+    summary = []
+    if detail["recording_failed"]:
+        summary.append(failure or "動画を保存できませんでした")
+    for item in group_media_gaps(media_gaps):
+        label = item["label"] if item["track"] else "ファイル内の欠落"
+        if item["count"] == 1:
+            groups.setdefault(label, []).append(item["duration_ms"])
+        else:
+            span = _span_seconds((item["end_ms"] - item["start_ms"]) / 1000)
+            total = _span_seconds(item["duration_ms"] / 1000)
+            prefix = f"区間{item['segment_no']}の" if len(valid) > 1 else ""
+            summary.append(f"{prefix}断続的な{label}（{span}間に{item['count']}回、計{total}）")
+    detail["audio_suspect_count"] = sum(bool(item.get("audio_suspect")) for item in media_gaps)
+    for label, durations in groups.items():
+        total = f"（{_span_seconds(sum(durations) / 1000)}）" if None not in durations else ""
+        summary.append(f"{label} {len(durations)}件{total}")
+    for part in valid.values():
+        shifts = parse_timeline_shifts(part.get("timeline_shifts_json"))
+        if shifts:
+            prefix = f"区間{part['segment_no']}の" if len(valid) > 1 else ""
+            duration = _span_seconds(sum(x.wall_gap_ms for x in shifts) / 1000)
+            state = "適用中" if part["timeline_shift_enabled"] else "無効"
+            summary.append(f"{prefix}時間の飛び {duration}（字幕補正{state}）")
+    detail["quality_summary"] = summary
 
 
 def _user_message(exc: BaseException) -> str:
@@ -819,13 +905,14 @@ class Web:
     def frame(self, active: str | None, title: str, crumbs=None, page_title: str | None = None, narrow: bool = False, **extra):
         s = self.settings
         processing_active, processing_label = self.service.processing_status()
+        active_rows = self.recorder.active_rows()
         return dict(
             nav=NAV, nav_counts=self.nav_counts(), shell_capacity=self.shell_capacity(),
             active=active, title=title, page_title=page_title, crumbs=crumbs or [], narrow=narrow,
             font=s["web"]["display_font"], csrf=self.service.csrf, v=self.asset_v,
             slow=s["web"]["refresh_slow_ms"], metrics=METRICS_INTERVAL_MS,
             reconnect=s["web"]["sse"]["reconnect_interval_ms"], timeout=s["web"]["sse"]["heartbeat_timeout_seconds"],
-            rec_count=sum(row["recording"] for row in self.recorder.active_rows()),
+            rec_count=sum(row["receiving"] for row in active_rows), recording_activity_label=recording_activity_label(active_rows),
             processing_active=processing_active, processing_label=processing_label,
             observed=self.dt(datetime.now(UTC), "%H:%M:%S"), port=s["server"]["web_port"],
             app_version=__version__, timezone=s["web"]["display_timezone"],
@@ -918,7 +1005,7 @@ class Web:
         for row in rows:
             row["elapsed"] = (now - row["started"]).total_seconds()
         sizes = [row["size_bytes"] for row in rows if row["size_bytes"] is not None]
-        recording = [row for row in rows if row["recording"]]
+        recording = [row for row in rows if row["receiving"]]
         with self.service.engine.connect() as connection:
             registered = connection.execute(sa.select(
                 streamers.c.platform, streamers.c.normalized_id, streamers.c.monitor_state, streamers.c.last_error,
@@ -1445,7 +1532,7 @@ class Web:
             row["recordings"] = recordings.get((row["platform"], row["normalized_id"]), 0)
             act = active_map.get((row["platform"], row["normalized_id"]))
             row["active_session"] = act
-            row["recording_active"] = bool(act and act["recording"])
+            row["recording_active"] = bool(act and act["receiving"])
             row["recording_stopping"] = bool(act and act["stopping"])
             row["active_session_id"] = act["id"] if act else None
             row["auto_open"] = (row["platform"], row["normalized_id"]) in open_auto
@@ -1563,6 +1650,9 @@ class Web:
     def _history_filters(self, request: Request) -> dict:
         page, size, platform, mode = self.list_query(request)
         params = request.query_params
+        quality = params.get("quality") or ""
+        if quality and quality not in QUALITY_FILTERS:
+            raise Rejected(422, "録画品質の絞り込みが不正です")
         state = params.get("state") or ""
         if state not in ("", "valid", "held"):
             raise Rejected(422, "状態の絞り込みが不正です")
@@ -1571,7 +1661,7 @@ class Web:
             raise Rejected(422, "表示の切替が不正です")
         return {
             "page": page, "page_size": size, "platform": platform or "", "mode": mode or "",
-            "account": (params.get("account") or "").strip()[:100], "state": state, "need": need,
+            "account": (params.get("account") or "").strip()[:100], "state": state, "need": need, "quality": quality,
             "q": (params.get("q") or "").strip()[:100],
             "date_from": self._date_param(params.get("date_from")),
             "date_to": self._date_param(params.get("date_to")),
@@ -1590,6 +1680,7 @@ class Web:
             query_platform, account_id, blocked = self._narrow_broadcaster(filters["platform"], filters["account"])
         narrowed = {
             "account": account_id or None, "state": filters["state"] or None, "q": filters["q"] or None,
+            "quality": filters["quality"],
             "date_from_utc": from_utc, "date_to_utc": to_utc,
         }
         if profile_filter:
@@ -1612,9 +1703,9 @@ class Web:
                 query_platform or None, filters["mode"] or None, extra_active_sessions=extra_active, **narrowed,
             )
         return {
-            **filters, "size": size, "rows": rows, "total": total,
+            **filters, "size": size, "rows": rows, "total": total, "quality_filters": QUALITY_FILTERS,
             "pages": max(1, math.ceil(total / size)), "need_counts": need_counts,
-            "filtered": bool(filters["platform"] or filters["mode"] or filters["account"] or filters["state"]
+            "filtered": bool(filters["platform"] or filters["mode"] or filters["account"] or filters["state"] or filters["quality"]
                              or filters["q"] or filters["need"] or filters["date_from"] or filters["date_to"]),
             "broadcasters": [*self.profile_choices(), *self.broadcaster_choices(filters["account"])],
         }
@@ -1687,6 +1778,7 @@ class Web:
         if detail is None:
             return self.error_page(404, "対象のセッションが見つかりません")
         detail["archive"] = await asyncio.to_thread(maint_svc.archive_delete_status, self.service.target.control, detail)
+        _recording_quality(detail)
         detail["retitle"] = await asyncio.to_thread(self.retitle_status, session_id)
         await asyncio.to_thread(self._recording_files, detail)
         detail["activity"] = await asyncio.to_thread(self._comment_activity, detail)
@@ -1709,6 +1801,7 @@ class Web:
                     return self.render("_recording_removed.html", completed=phase == "completed")
             raise Rejected(404, "対象のセッションが見つかりません")
         detail["archive"] = await asyncio.to_thread(maint_svc.archive_delete_status, self.service.target.control, detail)
+        _recording_quality(detail)
         if request.query_params.get("part") == "status":
             detail["retitle"] = await asyncio.to_thread(self.retitle_status, session_id)
             return self.render("_recording_status.html", s=detail)
@@ -2077,6 +2170,11 @@ class Web:
             "previewing": previewing_offset or previewing_shifts,
             "previewing_offset": previewing_offset,
             "previewing_shifts": previewing_shifts,
+            "jump": {
+                "seg": segment_id, "page_size": size,
+                "sync_offset_ms": preview if previewing_offset else "",
+                "use_timeline_shifts": ("1" if preview_use_shifts else "0") if previewing_shifts else "",
+            },
         }
 
     def _voice_model(self, segment_id: str, generation: str | None) -> dict:

@@ -5,7 +5,7 @@
 {% set extended = view == "extended" %}
 {% set pub = extended_ass.published %}
 <div class="stack viewer{{ ' is-extended' if extended }}{{ ' is-work' if previewing }}" data-viewer="{{ segment_id }}" data-session="{{ segment.session_id }}">
-  <div data-region="subtitle-status" data-src="{{ tlp }}/status?seg={{ segment_id }}" data-on="speech history comments">{% include "_subtitle_viewer_status.html" %}</div>
+  <div data-region="subtitle-status" data-src="{{ tlp }}/status?{{ qs(jump) }}" data-on="speech history comments">{% include "_subtitle_viewer_status.html" %}</div>
 
   <form class="toolbar filters viewer-filter" method="get" action="{{ tl }}" aria-label="タイムラインの絞り込み" data-live-filter>
     <input type="hidden" name="seg" value="{{ segment_id }}">

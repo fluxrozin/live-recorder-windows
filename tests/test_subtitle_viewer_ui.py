@@ -453,6 +453,58 @@ def test_unified_timeline_offers_no_checkbox_for_cues_attributed_only_to_other_s
         engine.dispose()
 
 
+def test_gap_jump_keeps_unsaved_preview_after_interactive_change(tmp_path, browser_port):
+    from urllib.parse import parse_qs, urlsplit
+
+    from playwright.sync_api import expect, sync_playwright
+
+    from live_recorder_windows.retry_budget import record_gap
+
+    service, engine, recording = _make_service(tmp_path, browser_port)
+    _seed_segment(engine, recording, srt_text=SAMPLE_SRT, extra_seg={
+        "timeline_shifts_json": '[{"media_ms":5000,"wall_gap_ms":2300,"kind":"pts_compressed"}]',
+        "timeline_shift_enabled": True,
+    })
+    record_gap(engine, session_id="a" * 32, job_kind="recording", gap_kind="confirmed",
+               reason="media_gap:segment_no=1:media_ms=18000-23000:track=video",
+               started_at="2026-12-04T00:00:18+00:00", ended_at="2026-12-04T00:00:23+00:00")
+    server, thread = _serve(service)
+    try:
+        with sync_playwright() as p:
+            for options in ({"channel": "chrome"}, {"channel": "msedge"}, {}):
+                try:
+                    browser = p.chromium.launch(**options)
+                    break
+                except Exception:
+                    continue
+            else:
+                pytest.skip("No Playwright Chromium/Chrome/Edge browser available")
+            try:
+                page = browser.new_page()
+                page.set_default_timeout(6000)
+                page.goto(f"http://127.0.0.1:{browser_port}{TL}?seg={'b' * 32}&page_size=50")
+                page.locator('[data-viewer-mode="work"]').click()
+                page.locator('[data-tool="sync"] summary').click()
+                page.locator("[data-sync-offset]").fill("-1200")
+                page.locator("[data-use-timeline-shifts] + .track").click()
+                page.locator("[data-preview-offset]").click()
+                status = page.locator('[data-region="subtitle-status"]')
+                expect(status).to_have_attribute("data-src", re.compile("use_timeline_shifts=0"))
+                page.locator(".media-gap-links a").click()
+                page.wait_for_url("**#at")
+                params = parse_qs(urlsplit(page.url).query)
+                assert params == {"seg": ["b" * 32], "page_size": ["50"], "at": ["13000"],
+                                  "sync_offset_ms": ["-1200"], "use_timeline_shifts": ["0"]}
+                expect(page.locator("[data-sync-offset]")).to_have_value("-1200")
+                expect(page.locator("[data-use-timeline-shifts]")).not_to_be_checked()
+            finally:
+                browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        engine.dispose()
+
+
 def test_work_panel_puts_each_exclusion_reason_on_its_sample_card(tmp_path, browser_port):
     from playwright.sync_api import expect, sync_playwright
 

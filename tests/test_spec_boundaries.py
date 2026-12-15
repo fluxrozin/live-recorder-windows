@@ -695,6 +695,8 @@ def test_tiktok_stream_id_and_probe_stop_before_http(tmp_path):
     http = httpx.Client(transport=httpx.MockTransport(handler))
     with pytest.raises(ExternalHeld, match="停止要求により中止"):
         tiktok.probe_room(http, budget, "alice", settings, expires=time.time() + 60, stop=stop)
+    with pytest.raises(ExternalHeld, match="停止要求により中止"):
+        tiktok.probe_room(http, budget, "alice", settings, expires=time.time() + 60, cancel=stop)
 
     def forbidden(_request):
         return httpx.Response(403, headers={"Content-Type": "application/json"})
@@ -709,6 +711,29 @@ def test_tiktok_stream_id_and_probe_stop_before_http(tmp_path):
         tiktok.record_tiktok_live(
             SimpleNamespace(control=tmp_path), settings, None, tmp_path, "alice", threading.Event(),
             "i" * 32, "instant", None, 5, initial_broadcast=initial,
+        )
+
+
+def test_tiktok_late_stall_response_cannot_change_another_attempt(tmp_path):
+    settings = _settings()
+    settings["monitoring"]["tiktok_min_gap_seconds"] = 0
+    stop, cancel = threading.Event(), threading.Event()
+    initial = Broadcast("tiktok", "alice", "s1", "title", room_id="r1", id_kind="stream")
+
+    def delayed(_http, *_args, **kwargs):
+        assert kwargs["cancel"] is cancel
+        cancel.set()
+        return tiktok.TikTokProbe("RESTRICTED", reason="age_restricted")
+
+    def run(*_args, **kwargs):
+        assert kwargs["recheck_progress"](cancel) is None
+        assert cancel.is_set() and not stop.is_set()
+        return "session", None
+
+    with patch.object(tiktok, "probe_room", side_effect=delayed), patch("live_recorder_windows.capture.run_capture", side_effect=run):
+        tiktok.record_tiktok_live(
+            SimpleNamespace(control=tmp_path), settings, None, tmp_path, "alice", stop,
+            "i" * 32, "instant", None, 30, initial_broadcast=initial,
         )
 
 
@@ -753,6 +778,7 @@ def test_confirmed_broadcast_end_is_info_and_anomaly_stays_warning(tmp_path, cap
     assert "status_4_ended" in stopped[0].message and "no_active_room" in stopped[1].message
     assert "age_restricted" in stopped[2].message and "mismatch" in stopped[3].message
     assert len(failed) == 1 and failed[0].levelno == logging.WARNING
+    assert all("session=" + "i" * 32 in r.message for r in stopped + failed)
 
     class UserOfflineError(Exception):
         pass

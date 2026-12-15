@@ -19,9 +19,10 @@
           <td class="nowrap log-source">{{ e.source }}</td>
           <td>
             <details class="log-entry" data-log-entry="{{ e.position }}">
-              <summary>{{ e.summary }}</summary>
+              <summary>{% if e.gap_start %}発生 {{ e.gap_start|dt("%m/%d %H:%M:%S") }} · {% endif %}{{ e.summary }}</summary>
               <div class="log-detail">
-                <div class="sub muted num">{{ e.timestamp|dt("%Y/%m/%d %H:%M:%S") }} · {{ e.level }} · {{ e.source }} · {{ e.file }}</div>
+                {% if e.gap_start is defined %}<div class="num">発生 {{ e.gap_start|dt("%Y/%m/%d %H:%M:%S") if e.gap_start else "開始不明" }} 〜 {{ e.gap_end|dt("%Y/%m/%d %H:%M:%S") if e.gap_end else "終了未確認" }}</div>{% endif %}
+                <div class="sub muted num">{% if e.gap_start is defined %}記録 {% endif %}{{ e.timestamp|dt("%Y/%m/%d %H:%M:%S") }} · {{ e.level }} · {{ e.source }} · {{ e.file }}</div>
                 <div class="log-msg">{{ e.message }}</div>
               </div>
             </details>

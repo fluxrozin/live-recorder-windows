@@ -23,7 +23,10 @@ class TimelineShift:
 
 
 MEDIA_GAP_REASON = "media_gap"
-_MEDIA_GAP_REASON_RE = re.compile(MEDIA_GAP_REASON + r":segment_no=(\d+):media_ms=(\d+)-(\d+)")
+_MEDIA_GAP_REASON_RE = re.compile(
+    MEDIA_GAP_REASON + r":segment_no=(\d+):media_ms=(\d+)-(\d+)"
+    r"(?::track=(video|audio|both)(?::edge=(head|tail))?(:audio=small)?)?"
+)
 
 
 @dataclass(frozen=True)
@@ -32,18 +35,57 @@ class MediaGap:
 
     start_ms: int
     end_ms: int
+    track: str | None = None  # 旧記録では欠落したストリームを特定できない。
+    edge: str | None = None
+    audio_suspect: bool = False
+
+    @property
+    def label(self) -> str:
+        prefix = {"head": "冒頭の", "tail": "末尾の"}.get(self.edge, "")
+        return prefix + {"video": "映像の欠落", "audio": "音声の欠落", "both": "映像・音声の欠落"}.get(
+            self.track, "録画ファイル内の欠落（種別不明）",
+        )
+
+    def as_dict(self) -> dict:
+        return {
+            "start_ms": self.start_ms, "end_ms": self.end_ms, "track": self.track, "label": self.label,
+            "edge": self.edge, "audio_suspect": self.audio_suspect,
+        }
 
 
 def media_gap_reason(segment_no: int, gap: MediaGap) -> str:
     """`collection_gaps.reason` に残す形。台帳に区間の列が無いため、区間番号と媒体時刻を理由へ含める。"""
-    return f"{MEDIA_GAP_REASON}:segment_no={segment_no}:media_ms={gap.start_ms}-{gap.end_ms}"
+    track = f":track={gap.track}" if gap.track else ""
+    edge = f":edge={gap.edge}" if gap.edge else ""
+    audio = ":audio=small" if gap.audio_suspect else ""
+    return f"{MEDIA_GAP_REASON}:segment_no={segment_no}:media_ms={gap.start_ms}-{gap.end_ms}{track}{edge}{audio}"
 
 
 def parse_media_gap_reason(reason: str | None) -> tuple[int, MediaGap] | None:
     match = _MEDIA_GAP_REASON_RE.fullmatch(reason or "")
-    if match is None:
+    if match is None or (match[6] and match[4] != "video"):
         return None
-    return int(match[1]), MediaGap(int(match[2]), int(match[3]))
+    return int(match[1]), MediaGap(int(match[2]), int(match[3]), match[4], match[5], bool(match[6]))
+
+
+def group_media_gaps(gaps: list[dict]) -> list[dict]:
+    """表示だけをまとめる。再開中の時間は欠落の合計に含めない。"""
+    groups: list[dict] = []
+    for gap in sorted(gaps, key=lambda g: (g.get("segment_no", 0), g["start_ms"])):
+        previous = groups[-1] if groups else None
+        duration = gap["end_ms"] - gap["start_ms"]
+        if (
+            previous and gap["track"] and not gap.get("edge") and not previous.get("edge")
+            and previous.get("segment_no") == gap.get("segment_no") and previous["track"] == gap["track"]
+            and previous.get("audio_suspect") == gap.get("audio_suspect")
+            and 0 <= gap["start_ms"] - previous["end_ms"] <= 3000
+        ):
+            previous["end_ms"] = gap["end_ms"]
+            previous["duration_ms"] += duration
+            previous["count"] += 1
+        else:
+            groups.append(dict(gap, count=1, duration_ms=duration))
+    return groups
 
 
 def parse_timeline_shifts(raw: str | None) -> tuple[TimelineShift, ...]:

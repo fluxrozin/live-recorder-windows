@@ -129,7 +129,9 @@
       {% endfor %}
     </table>
   </div>
-  {% else %}<div class="card empty-state"><b>確定した区間はまだありません</b></div>{% endif %}
+  {% else %}<div class="card empty-state"><b>{{ "確定した区間はまだありません" if s.active else "保存された動画はありません" }}</b>
+    {% if s.comments %}<a href="/recordings/{{ s.id }}/timeline?seg=all">コメントを見る</a>{% endif %}
+  </div>{% endif %}
 </section>
 {% set a = s.activity %}
 {% if a %}
@@ -152,11 +154,16 @@
       <svg class="heat" viewBox="0 0 {{ part.duration_ms }} 28" preserveAspectRatio="none" aria-hidden="true" focusable="false">
         {% for b in part.bins %}<a href="/recordings/{{ s.id }}/timeline?seg={{ part.segment_id }}&amp;at={{ b.start_ms }}#at" tabindex="-1"><rect class="heat-cell heat-{{ b.level }}" x="{{ b.start_ms }}" y="0" width="{{ b.end_ms - b.start_ms }}" height="28"><title>{{ b.start_ms|cue }}〜：発話 {{ b.speech|num }}／コメント {{ b.comment|num }}（計 {{ b.total|num }}）</title></rect></a>{% endfor %}
         {% for x in part.shifts %}<line class="heat-shift" x1="{{ x }}" x2="{{ x }}" y1="0" y2="28"><title>{{ x|cue }}：録画の途中で時間が飛んだ位置</title></line>{% endfor %}
+        {% for g in s.gaps if g.media and g.segment_id == part.segment_id %}
+        <a href="/recordings/{{ s.id }}/timeline?seg={{ part.segment_id }}&amp;at={{ g.at }}#at" tabindex="-1">
+          <rect class="heat-gap" x="{{ g.media.start_ms }}" y="15" width="{{ g.duration_ms }}" height="12"><title>{{ g.media.start_ms|cue }}〜{{ g.media.end_ms|cue }}：{{ g.media.label }}</title></rect>
+        </a>
+        {% endfor %}
       </svg>
       <div class="heat-axis" aria-hidden="true"><span>{{ 0|cue }}</span><span>{{ part.duration_ms|cue }}</span></div>
     </div>
     {% endfor %}
-    <p class="sub muted">1分ごとの発話とコメントの件数を、録画の再生位置で並べています。色を押すとタイムラインのその時刻を開きます。{% if a.parts|map(attribute="shifts")|select|list %}橙の線は録画の途中で時間が飛んだ位置です。{% endif %}{% if a.speech_missing %}文字起こしの結果を確認できない区間は、発話を数えていません。{% endif %}</p>
+    <p class="sub muted">1分ごとの発話とコメントの件数を、録画の再生位置で並べています。色を押すとタイムラインのその時刻を開きます。{% if a.parts|map(attribute="shifts")|select|list %}橙の線は録画の途中で時間が飛んだ位置です。{% endif %}{% if s.gaps|selectattr("segment_id", "defined")|list %}下半分の赤い印はファイル内の欠落です。{% endif %}{% if a.speech_missing %}文字起こしの結果を確認できない区間は、発話を数えていません。{% endif %}</p>
     <div class="activity-tables">
       <div class="table-wrap">
         <table class="t dense">
@@ -192,7 +199,7 @@
 {% endif %}
 {% if s.gaps %}
 <section class="section" aria-labelledby="gaps-title">
-  <div class="section-head"><h2 id="gaps-title">欠損・中断記録</h2><span class="count">{{ s.gaps|length }}</span></div>
+  <div class="section-head"><h2 id="gaps-title" tabindex="-1">欠損・中断記録</h2><span class="count">{{ s.gaps|length }}</span></div>
   <div class="card table-wrap" data-preserve-scroll="gaps">
     <table class="t">
       <caption class="sr-only">録画およびコメント収集の欠損・中断記録</caption>
@@ -203,7 +210,11 @@
           <td>{{ "録画" if g.job_kind == "recording" else "コメント" }}</td>
           <td>{{ {"confirmed": "確定欠損", "tail_candidate": "終了間際の未確認区間", "manual_stop": "手動停止", "worker_restart": "ワーカー再起動", "boundary_unknown": "境界未照合"}.get(g.gap_kind, "未確認区間") }}</td>
           <td class="num nowrap">{% if g.started_at %}{{ g.started_at|dt("%Y/%m/%d %H:%M:%S") }}{% elif g.gap_kind == "manual_stop" or g.reason == "manual_stop" %}手動停止のため不明{% else %}開始不明{% endif %} — {% if g.ended_at %}{{ g.ended_at|dt("%Y/%m/%d %H:%M:%S") }}{% elif g.gap_kind == "manual_stop" or g.reason == "manual_stop" %}手動停止のため不明{% else %}終了未確認{% endif %}</td>
-          <td>{% set gap_labels = {"manual_stop": "利用者による停止", "worker_restart": "アプリの再起動", "preroll_only": "配信前映像のみ", "recording_reconnect": "録画の再接続", "empty_recording_attempt": "録画データなし", "written_media_start_unconfirmed": "録画の開始位置を確認できません", "media_gap": "録画ファイル内の欠落"} %}{{ gap_labels.get(g.reason) or gap_labels.get(g.reason.split(":")[0], "ログに原因を残しています") }}{% if g.media %}<div class="sub num">区間{{ g.media.segment_no }}の {{ g.media.start_ms|cue }}〜{{ g.media.end_ms|cue }}</div>{% endif %} <a href="/recordings/{{ s.id }}/logs">ログで確認</a></td>
+          <td>{{ g.label|default("詳細はログを確認") }}{% if g.duration_ms %} · {{ ui.shift_seconds(g.duration_ms) }}{% endif %}
+            {% if g.media %}<div class="sub num">区間{{ g.media.segment_no }}の {{ g.media.start_ms|cue }}〜{{ g.media.end_ms|cue }}</div>{% endif %}
+            {% if g.media and g.media.audio_suspect %}<div class="sub">音声異常の疑い（未確定）</div>{% endif %}
+            {% if g.segment_id and not archive_pending %}<a href="/recordings/{{ s.id }}/timeline?seg={{ g.segment_id }}&amp;at={{ g.at }}#at">欠落前後を見る</a> · {% endif %}
+            <a href="/recordings/{{ s.id }}/logs">ログで確認</a></td>
         </tr>
         {% endfor %}
       </tbody>

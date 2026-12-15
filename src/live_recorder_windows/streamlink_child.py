@@ -9,6 +9,8 @@ from streamlink import Streamlink
 from streamlink import logger as sl_logger
 from streamlink.stream.hls import HLSStream
 
+from .stream_quality import QUALITY_MARKER, select_stream
+
 
 class LoopbackAdapter(HTTPAdapter):
     def __init__(self, port: int):
@@ -45,6 +47,17 @@ def copy_local_fixture(url: str, timeout: int) -> None:
         shutil.copyfileobj(content, sys.stdout.buffer, length=65536)
 
 
+def _copy_selected(available: dict, quality: str) -> None:
+    stream, selected = select_stream(available, quality)
+    if stream is None:
+        raise ValueError("No allowed Streamlink quality")
+    # stdout は媒体専用。親に渡すのは既知の品質名だけで、強制終了前にも読み取れるようにする。
+    if selected:
+        print(QUALITY_MARKER + selected, file=sys.stderr, flush=True)
+    with stream.open() as content:
+        shutil.copyfileobj(content, sys.stdout.buffer, length=65536)
+
+
 def copy_twitcasting(url: str, movie_id: str, quality: str, timeout: int) -> None:
     _configure_logging("warning")
     parts = urlsplit(url)
@@ -61,13 +74,7 @@ def copy_twitcasting(url: str, movie_id: str, quality: str, timeout: int) -> Non
     available = plugin.streams()
     if str(plugin.id) != movie_id:
         raise ValueError("Streamlink Movie ID mismatch")
-    for candidate in quality.split(","):
-        stream = available.get(candidate)
-        if stream is not None:
-            with stream.open() as content:
-                shutil.copyfileobj(content, sys.stdout.buffer, length=65536)
-            return
-    raise ValueError("No allowed Streamlink quality")
+    _copy_selected(available, quality)
 
 
 def copy_tiktok(url: str, quality: str, timeout: int, stream_id: str = "", room_id: str = "") -> None:
@@ -113,10 +120,4 @@ def copy_tiktok(url: str, quality: str, timeout: int, stream_id: str = "", room_
         raise ValueError("TikTok Streamlink identity mismatch")
     if not same_tiktok_live(stream_id or None, room_id or None, plugin_id, observed_room):
         raise ValueError("TikTok Streamlink identity unavailable or mismatched")
-    for candidate in quality.split(","):
-        stream = available.get(candidate)
-        if stream is not None:
-            with stream.open() as content:
-                shutil.copyfileobj(content, sys.stdout.buffer, length=65536)
-            return
-    raise ValueError(f"No allowed Streamlink quality (available={list(available)}, requested={quality})")
+    _copy_selected(available, quality)

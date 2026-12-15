@@ -307,8 +307,10 @@ def _header_comments(meta: ExtendedAssMeta, speech_events: list[ExtendedSpeechEv
     ])
     if any(str(gap.get("reason", "")).startswith(MEDIA_GAP_REASON + ":") for gap in meta.collection_gaps):
         lines.append(
-            "; media_gap は録画ファイル内で映像・音声が欠けた区間（segment_no の区間の媒体時刻ミリ秒）。"
-            "時刻は保たれているためコメントは除外しない。この間の発話は記録されていない。"
+            "; media_gap は録画ファイル内で映像または音声が欠けた区間（segment_no の区間の媒体時刻ミリ秒）。"
+            "track は video=映像、audio=音声、both=両方、省略時は種別不明。"
+            "edge は head=冒頭、tail=末尾。audio=small は極小パケットによる音声異常の疑い（未確定）。"
+            "時刻が保たれるためコメントは除外しない。映像の欠落だけで発話の有無は判断できない。"
         )
     if meta.collection_gaps:
         for gap in meta.collection_gaps:

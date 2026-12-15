@@ -39,6 +39,7 @@ from .comment_srt import (
     SegmentClock,
     _timecode,
     assign_comments,
+    group_media_gaps,
     media_to_wall_offset,
     parse_media_gap_reason,
     parse_timeline_shifts,
@@ -3821,7 +3822,7 @@ class SubtitlePipeline:
             session_active = self._session_has_active_extended_ass(connection, seg["session_id"])
             restore_samples = _restorable_samples(connection, seg["session_id"])
             media_gaps = [
-                {"start_ms": gap.start_ms, "end_ms": gap.end_ms}
+                gap.as_dict()
                 for segment_no, gap in filter(None, map(parse_media_gap_reason, connection.execute(
                     sa.select(collection_gaps.c.reason).where(
                         collection_gaps.c.session_id == seg["session_id"], collection_gaps.c.job_kind == "recording",
@@ -4008,6 +4009,7 @@ class SubtitlePipeline:
             "outside": outside,
             "gap_excluded": gap_excluded,
             "media_gaps": media_gaps,
+            "media_gap_groups": group_media_gaps(media_gaps),
             "saved_offset": saved_offset,
             "preview_offset": saved_offset if preview_offset is None else preview_offset,
             "timeline_shifts": [

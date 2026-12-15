@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -221,6 +222,13 @@ def _stub(adapter, outcome):
     return adapter
 
 
+def test_cancelled_progress_probe_does_not_send_after_rate_wait(tmp_path, settings, monkeypatch):
+    cancel = threading.Event()
+    adapter = _adapter(tmp_path, settings, lambda r: pytest.fail("取り消した照合で通信"))
+    monkeypatch.setattr(twitcasting, "wait_twitcasting_api_gap", lambda gap: cancel.set())
+    assert adapter.same_live(_movie_b(), time.monotonic() + 5, cancel=cancel) is None
+
+
 def test_same_live_is_conservative_about_declaring_an_end(tmp_path, settings):
     adapter = _adapter(tmp_path, settings, lambda r: _ok(_movie()))
     deadline = time.monotonic() + 30
@@ -228,6 +236,10 @@ def test_same_live_is_conservative_about_declaring_an_end(tmp_path, settings):
     assert _stub(adapter, _movie_b("2")).same_live(_movie_b("1"), deadline) is False  # 別配信
     assert _stub(adapter, ExternalHeld("対象が配信中であることを確認できません")).same_live(_movie_b(), deadline) is False
     assert _stub(adapter, ExternalHeld("timeout")).same_live(_movie_b(), deadline) is None
+    for held in (ExternalHeld("busy", transient=True), ApiResponse(429, None)):
+        with pytest.raises(ExternalHeld) as exc:
+            _stub(adapter, held).same_live(_movie_b(), deadline)
+        assert exc.value.transient
     assert _stub(adapter, ApiResponse(500, None)).same_live(_movie_b(), deadline) is None
     assert _stub(adapter, ApiResponse(404, None)).same_live(_movie_b(), deadline) is None  # 404だけでは断定しない
     official = {"error": {"code": 404, "message": "Not Found"}}

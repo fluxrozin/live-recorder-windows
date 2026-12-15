@@ -7,12 +7,23 @@
 
 {% macro avatar(label, identity) %}{% set mark = avatar_mark(label, identity) %}<span class="avatar avatar-c{{ mark.color_index }}" aria-hidden="true">{{ mark.mark }}</span>{% endmacro %}
 
+{% macro last_write(row) -%}
+{% if row.stalled_since %}<span class="sub muted nowrap">{{ {"waiting_video": "最終映像から", "waiting_audio": "最終音声から"}.get(row.recording_phase, "最終書込から") }} <span data-elapsed-from="{{ row.stalled_since|iso }}">—</span></span>{% endif %}
+{%- endmacro %}
+
+{% macro recording_status(row, compact=False) %}
+{% if row.stopping %}<span class="st warn">停止を受付中</span>
+{% elif row.receiving|default(row.recording) %}<span class="st rec pulse">録画中</span>
+{% elif compact and row.recording_phase == "finished" and row.comment_state == "active" %}<span class="st cmt pulse">コメント収集中</span>
+{% else %}<span class="st">{{ row.recording_label }}</span>{% if not compact and row.stalled_since %}<div>{{ last_write(row) }}</div>{% endif %}{% endif %}
+{% endmacro %}
+
 {# 録画とコメント収集は独立した状態として表示する #}
 {% macro session_badges(row) %}
 <span class="badges">
 {% if row.stopping %}{{ badge("warn", "停止処理中") }}
-{% elif row.recording %}{{ badge("rec", "録画中", True) }}
-{% else %}{{ badge("idle", "録画進行を未確認" if row.registered else "開始準備中") }}{% endif %}
+{% elif row.receiving|default(row.recording) %}{{ badge("rec", "録画中", True) }}
+{% else %}{{ badge("waiting", row.recording_label) }}{{ last_write(row) }}{% endif %}
 {% if row.stopping %}{{ badge("idle", "コメント収集を終了中") }}
 {% elif row.comment_state == "active" %}{{ badge("cmt", "コメント収集中", True) }}
 {% elif row.comment_state %}{{ badge("warn" if row.comment_state == "failed" else "idle", row.comment_state|cmt) }}
@@ -20,17 +31,26 @@
 </span>
 {% endmacro %}
 
-{# 録画の結果（UI再設計B）：正常は点＋語、例外（中断・一部のみ・録画なし・欠損）だけピル。 #}
+{% macro rec_comments(row) %}
+{{ (row.comments or 0)|num }}
+{% if row.comment_gap %}<div class="sub sub-warn" title="コメントの取得に欠損があります">{{ "収集失敗" if row.comment_state == "failed" else "一部のみ" }}</div>
+{% elif row.comment_state and row.comment_state not in ("complete", "active", "empty") %}<div class="sub muted">{{ row.comment_state|cmt }}</div>{% endif %}
+{% endmacro %}
+
+{# 結果は一語。コメントの中断はコメント列、秒数・位置・原因は概要に置く。 #}
 {% macro rec_result(row) %}
 {% set uncertain = "末尾など未確認の区間があります（詳細で確認）" if row.uncertain_gap_count else "" %}
-<span class="multi">
+<span class="multi"{% if uncertain %} title="{{ uncertain }}"{% endif %}>
 {% if not row.ended_at %}<span class="pill warn" title="アプリの停止などで終了処理が済んでいません{{ '。' ~ uncertain if uncertain }}">中断</span>
+{% elif row.recording_failed %}<span class="st err">録画失敗</span>
 {% elif row.held_count and not row.file_count %}<span class="st warn" title="動画ファイルの確認が必要です">保留</span>
-{% elif row.recording_state == "valid" and row.unverified_count %}<span class="st ok">保存済み</span><span class="pill warn" title="保存した動画のほかに、無効または未確定のファイルがあります{{ '。' ~ uncertain if uncertain }}">一部のみ</span>
+{% elif row.unverified_count and row.file_count %}<span class="pill warn" title="保存した動画のほかに、無効または未確定のファイルがあります">一部のみ</span>
+{% elif row.file_count and row.recording_gap %}<span class="pill warn" title="動画は保存済みです。欠損の内訳は詳細で確認できます">欠損あり</span>
+{% elif row.has_shift %}<span class="pill warn" title="保存した動画の途中で時間が飛んでいます">時間の飛び</span>
 {% elif row.recording_state == "valid" %}<span class="st ok"{% if uncertain %} title="{{ uncertain }}"{% endif %}>保存済み</span>
 {% elif row.comments %}<span class="st off" title="確定した動画はなく、コメントだけ残っています{{ '。' ~ uncertain if uncertain }}">コメントのみ</span>
 {% else %}<span class="pill warn" title="確定した動画がありません{{ '。' ~ uncertain if uncertain }}">録画なし</span>{% endif %}
-{% if row.gap_count %}<span class="pill warn" title="取れなかった区間があります（詳細で確認）">欠損 {{ row.gap_count }}</span>{% endif %}
+{% if row.file_count and row.recording_gap %}<span class="sr-only">保存済み・動画に欠損あり</span>{% endif %}
 {% if row.voice_activity %}<span class="st run">{{ row.voice_activity }}</span>{% endif %}
 {% if uncertain %}<span class="sr-only">{{ uncertain }}</span>{% endif %}
 </span>

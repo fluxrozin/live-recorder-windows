@@ -6,6 +6,9 @@
   {% if s.live_activity %}{{ ui.session_badges(s.live_activity) }}
   {% elif s.active %}<span class="st warn">取得状態を確認中</span>
   {% elif archive_pending %}<span class="st warn">アーカイブの状態を確認</span>
+  {% elif not s.ended_at %}<span class="st warn">中断</span>
+  {% elif s.recording_failed %}<span class="st err">録画失敗</span>
+  {% elif not s.segments %}<span class="st off">{{ "コメントのみ" if s.comments else "録画なし" }}</span>
   {% elif s.segments|selectattr("state", "equalto", "held")|list %}{% if valid_parts %}<span class="st ok">保存済み</span><span class="pill warn">一部のみ</span>{% else %}<span class="st warn">保留</span>{% endif %}
   {% else %}<span class="st {{ 'ok' if s.recording_state == 'valid' else 'warn' }}">{{ s.recording_state|rec }}</span>{% endif %}
   {% if s.active and not s.stopping %}<button type="button" class="btn btn-sm btn-danger" data-stop="{{ s.id }}" data-name="{{ s|who(true) }}">停止</button>{% endif %}
@@ -19,6 +22,17 @@
   {% if archive_note %}<span class="sub muted rec-archive-note" id="archive-del-note" role="status">{{ archive_note }}</span>{% endif %}
   <button type="button" class="btn btn-sm btn-danger" data-open="archive-del-dialog"{{ ' disabled' if not s.archive.allowed }}{{ ' aria-describedby="archive-del-note"'|safe if archive_note }}>{{ "削除を再試行…" if s.archive.state == "incomplete" else "アーカイブを削除…" }}</button>
 </div>
+{% if s.quality_summary and not archive_pending and not s.active %}
+<section class="notice rec-quality" aria-label="録画品質">
+  <strong>録画品質</strong>
+  <ul>
+    {% for line in s.quality_summary %}<li>{{ line }}</li>{% endfor %}
+    {% if s.audio_suspect_count %}<li>映像の欠落のうち{{ s.audio_suspect_count }}件で音声異常の疑い。小さな音声パケットが続きました。無音や音声の欠落は確認できていません。</li>{% endif %}
+  </ul>
+  {% if s.gaps %}<a href="#gaps-title">欠損の内訳</a>{% endif %}
+  <a href="/recordings/{{ s.id }}/logs">関連ログ</a>
+</section>
+{% endif %}
 <section class="card facts" aria-label="録画の記録">
   <div><span class="k">開始</span><span class="v">{{ s.started_at|dt("%Y/%m/%d %H:%M:%S") }}</span></div>
   <div><span class="k">終了</span><span class="v">{{ s.ended_at|dt("%Y/%m/%d %H:%M:%S") if s.ended_at else "取得中" }}</span></div>
@@ -29,7 +43,7 @@
   <div><span class="k">サイズ</span><span class="v">{% if live %}<span data-live-size="{{ s.id }}">{{ live.size_bytes|size }}</span>{% else %}{{ total.size|size if valid_parts else "—" }}{% endif %}</span></div>
   <div><span class="k">コメント</span><span class="v"><span data-live-comments="{{ s.id }}">{{ s.comments|num }}</span></span></div>
   {% if s.segments|length > 1 %}<div><span class="k">区間</span><span class="v">{{ s.segments|length }}</span></div>{% endif %}
-  <div><span class="k">再接続</span><span class="v">録画 {{ s.recording_reconnects|num }} · コメント {{ s.comment_reconnects|num }}</span></div>
+  <div><span class="k">再接続の試行</span><span class="v">録画 {{ s.recording_reconnects|num }} · コメント {{ s.comment_reconnects|num }}</span></div>
 </section>
 <section class="card" aria-labelledby="summary-title">
   <h2 id="summary-title" class="card-title">詳細</h2>

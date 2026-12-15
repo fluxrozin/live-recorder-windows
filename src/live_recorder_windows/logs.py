@@ -501,7 +501,7 @@ def _read_ledger_rows(path: Path) -> list[dict]:
     with sqlite3.connect(uri, uri=True, timeout=1) as connection:
         connection.row_factory = sqlite3.Row
         for row in connection.execute(
-            "SELECT id, session_id, job_kind, gap_kind, reason, created_at FROM collection_gaps",
+            "SELECT id, session_id, job_kind, gap_kind, reason, created_at, started_at, ended_at FROM collection_gaps",
         ):
             parsed = _ledger_time(row["created_at"])
             if parsed is None:
@@ -510,11 +510,14 @@ def _read_ledger_rows(path: Path) -> list[dict]:
             kind = {"recording": "録画", "comment": "コメント"}.get(row["job_kind"], row["job_kind"])
             reason = row["reason"] or ""
             level = "WARNING" if row["gap_kind"] == "confirmed" else "INFO"
+            start, end = _ledger_time(row["started_at"]), _ledger_time(row["ended_at"])
             message = redact(f"{kind}の欠損（{row['gap_kind']}）: {reason} session={row['session_id']}")
-            rows.append(_ledger_entry(
+            entry = _ledger_entry(
                 raw, level, "session", message, "セッション", f"gap-{row['id']}",
                 moment, unix, day, 200, int(row["id"] or 0),
-            ))
+            )
+            entry.update(gap_start=start[3] if start else None, gap_end=end[3] if end else None)
+            rows.append(entry)
         seg_cols = {info[1] for info in connection.execute("PRAGMA table_info(segments)")}
         has_ass = "ass_error" in seg_cols
         has_ass_attempt_kind = "ass_attempt_kind" in seg_cols

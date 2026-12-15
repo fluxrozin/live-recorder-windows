@@ -1,8 +1,9 @@
 {% extends "base.html" %}
 {% import "_ui.html" as ui %}
 {% block content %}
-{% set base_q = {'q': q, 'platform': platform, 'mode': mode, 'account': account, 'state': state, 'date_from': date_from, 'date_to': date_to} %}
-{% set extra = (1 if mode else 0) + (1 if state else 0) + (1 if date_from or date_to else 0) %}
+{% set quality = quality|default("") %}
+{% set base_q = {'q': q, 'platform': platform, 'mode': mode, 'account': account, 'state': state, 'quality': quality, 'date_from': date_from, 'date_to': date_to} %}
+{% set extra = (1 if mode else 0) + (1 if state else 0) + (1 if quality else 0) + (1 if date_from or date_to else 0) %}
 <div class="head">
   <h1>録画</h1>
   <span class="muted head-meta" data-list-head>{{ need_counts[""]|num }}件</span>
@@ -25,7 +26,9 @@
       <div class="field"><label for="f-mode">録画方式</label>
         <select class="select" id="f-mode" name="mode"><option value="">すべて</option><option value="auto"{{ ' selected' if mode == 'auto' }}>自動</option><option value="instant"{{ ' selected' if mode == 'instant' }}>手動</option></select></div>
       <div class="field"><label for="f-state">録画の状態</label>
-        <select class="select" id="f-state" name="state"><option value="">すべて</option><option value="valid"{{ ' selected' if state == 'valid' }}>{{ "valid"|rec }}</option><option value="held"{{ ' selected' if state == 'held' }}>{{ "held"|rec }}</option></select></div>
+        <select class="select" id="f-state" name="state"><option value="">すべて</option><option value="valid"{{ ' selected' if state == 'valid' }}>{{ "valid"|rec }}</option><option value="held"{{ ' selected' if state == 'held' }}>保留・録画なし</option></select></div>
+      {% if quality_filters %}<div class="field"><label for="f-quality">録画品質</label>
+        <select class="select" id="f-quality" name="quality"><option value="">すべて</option>{% for value, label in quality_filters.items() %}<option value="{{ value }}"{{ ' selected' if quality == value }}>{{ label }}</option>{% endfor %}</select></div>{% endif %}
       <div class="field"><label for="f-from">開始日（から）</label>
         <div class="dt-field" data-dt-field="date">
           <input class="input" id="f-from" name="date_from" type="text" autocomplete="off" spellcheck="false" placeholder="YYYY/MM/DD" value="{{ date_from.replace('-', '/') }}">
@@ -48,7 +51,7 @@
     <a data-count-key="{{ key }}" href="/recordings?{{ qs(base_q, need=key) }}"{% if need == key %} aria-current="page"{% endif %}>{{ label }}<span class="n">{{ need_counts[key]|num }}</span></a>
     {% endfor %}
   </nav>
-  {% if q or platform or mode or account or state or date_from or date_to %}<a class="btn btn-sm ghost" href="/recordings{% if need %}?need={{ need }}{% endif %}">条件を解除</a>{% endif %}
+  {% if q or platform or mode or account or state or quality or date_from or date_to %}<a class="btn btn-sm ghost" href="/recordings{% if need %}?need={{ need }}{% endif %}">条件を解除</a>{% endif %}
   <noscript><button type="submit" class="btn btn-sm">絞り込む</button></noscript>
 </form>
 <div data-region="recordings" data-src="/partials/recordings?{{ qs(base_q, need=need, page=page, page_size=size) }}" data-on="history sessions speech *">{% include "_rec_table.html" %}</div>

@@ -152,13 +152,14 @@
     }
     const top = $("#top-badge");
     const label = state.processingLabel || "字幕処理中";
-    const key = `${shown}:${Boolean(state.stopping)}:${Boolean(state.processing)}:${label}:${unconfirmed}`;
+    const key = `${shown}:${Boolean(state.stopping)}:${Boolean(state.processing)}:${label}:${state.activityLabel}:${unconfirmed}`;
     if (top && top.dataset.renderedState !== key) {
       top.dataset.renderedState = key;
       if (unconfirmed) top.replaceChildren(badge("warn", "現在の録画状態は未確認"));
       else if (state.stopping) top.replaceChildren(badge("idle", "停止中"));
       else if (shown === null) top.replaceChildren(badge("error", "状態不明"));
       else if (shown) top.replaceChildren(badge("rec", `録画中 ${shown}件`, true));
+      else if (state.activityLabel) top.replaceChildren(badge("waiting", state.activityLabel));
       else if (state.processing) top.replaceChildren(badge("cmt", label, true));
       else top.replaceChildren(badge("idle", "録画していません"));
     }
@@ -331,8 +332,9 @@
         setPeriodicRefresh(content.refresh_slow_ms);
         state.processing = Boolean(content.processing_active);
         state.processingLabel = content.processing_label || "";
+        state.activityLabel = content.recording_activity_label || "";
         state.stopping = Boolean(content.stopping);
-        showRecording(response.ok ? content.recording_count : 0);
+        showRecording(response.ok ? (content.receiving_count ?? content.recording_count) : 0);
       } else if (name === "models") {
         showModels(content);
       } else if (name === "settings-version") {
@@ -1699,6 +1701,20 @@
       }
       shiftHidden.value = useShifts ? "1" : "0";
     }
+    // プレビューは時系列だけを差し替える。別領域の欠落リンクと次の自動更新にも同じ値を渡す。
+    const status = regionEl("subtitle-status");
+    if (!status) return;
+    const params = new FormData(form);
+    function withPreview(path) {
+      const url = new URL(path, location.origin);
+      for (const name of ["sync_offset_ms", "use_timeline_shifts"]) {
+        if (params.has(name)) url.searchParams.set(name, params.get(name));
+        else url.searchParams.delete(name);
+      }
+      return url.pathname + url.search + url.hash;
+    }
+    status.dataset.src = withPreview(status.dataset.src);
+    for (const link of $$(".media-gap-links a", status)) link.href = withPreview(link.href);
   }
 
   // ---------- ダイアログ ----------
@@ -3918,6 +3934,7 @@
 
   // ---------- 起動 ----------
   state.recording = Number($("[data-rec-count]")?.dataset.recCount ?? NaN);
+  state.activityLabel = $("#top-badge")?.dataset.activityLabel || "";
   if (Number.isNaN(state.recording)) state.recording = undefined;
   showFresh();
   tick();

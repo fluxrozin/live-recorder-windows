@@ -1,7 +1,7 @@
 {% import "_ui.html" as ui %}
 {# 録画中：録画とコメントは独立した状態として列を分けて並べる（U-K2）。0件のときは区画ごと出さない。 #}
 <section class="section" aria-labelledby="sessions-title" data-rec-count="{{ kpi.recording }}"{% if not rows %} hidden{% endif %}>
-  <div class="section-head"><h2 id="sessions-title">録画中</h2><span class="count">{{ rows|length }}</span></div>
+  <div class="section-head"><h2 id="sessions-title">{{ "録画中" if kpi.recording == rows|length else "録画・コメント収集" }}</h2><span class="count">{{ rows|length }}</span></div>
   {% if rows %}
   <div class="card table-wrap" data-preserve-scroll="home-sessions">
     <table class="t" aria-labelledby="sessions-title">
@@ -14,7 +14,7 @@
             {% if r.registered %}<a class="name clip" href="/recordings/{{ r.id }}">{{ name }}</a>{% else %}<strong class="name clip">{{ name }}</strong>{% endif %}
             <span class="sub muted clip">{{ r.platform|svc }} · {{ r.mode|mode }}{% if r.title %} · {{ r.title }}{% endif %}{% if r.broadcast_ended %} · 配信終了{% endif %}</span>
           </div></div></td>
-          <td>{% if r.stopping %}<span class="st warn">停止を受付中</span>{% elif r.recording %}<span class="st rec pulse">録画中</span>{% else %}<span class="st off">{{ "録画進行を未確認" if r.registered else "開始準備中" }}</span>{% endif %}</td>
+          <td>{{ ui.recording_status(r) }}</td>
           <td>{% if r.stopping %}<span class="st off">終了中</span>{% elif r.comment_state == "active" %}<span class="st cmt pulse">収集中</span>{% elif r.comment_state == "failed" %}<span class="st warn">{{ r.comment_state|cmt }}</span>{% elif r.comment_state %}<span class="st off">{{ r.comment_state|cmt }}</span>{% else %}<span class="st off">未確認</span>{% endif %}</td>
           <td class="r">{% if r.recording %}<span data-elapsed-from="{{ r.started|iso }}">{{ r.elapsed|hms }}</span>{% else %}<span class="faint">—</span>{% endif %}</td>
           <td class="r"><span data-live-size="{{ r.id }}">{{ r.size_bytes|size }}</span></td>

@@ -51,8 +51,8 @@ _LAST_ROOM_REQUEST_AT = 0.0
 # Streamlink 8.6.3 TikTok プラグインの実ストリーム名（ao 音声のみへ落下させない）
 TIKTOK_QUALITY = {
     "best": "best",
-    "high": "h264_hd,h265_hd,h264_sd,h265_sd,best",
-    "medium": "h264_sd,h265_sd,h264_ld,h265_ld,best",
+    "high": "h264_hd,h265_hd,h264_sd,h265_sd,h264_ld,h265_ld",
+    "medium": "h264_sd,h265_sd,h264_ld,h265_ld",
 }
 
 
@@ -199,21 +199,24 @@ def _wait_room_gap(min_gap_seconds: float, stop: threading.Event | None = None) 
 
 def probe_room(
     http: httpx.Client, budget: Budget, account: str, settings: dict, *, expires: float,
-    stop: threading.Event | None = None,
+    stop: threading.Event | None = None, cancel: threading.Event | None = None,
 ) -> TikTokProbe:
     # 定期監視レートは MonitorScheduler._loop 側で tiktok_monitor_rate（既定8回/分）に従い、
     # 共有枠はサービス上限（MONITOR_MAX_PER_MIN=10回/分）で管理して手動確認・インスタント録画の余裕を確保する。
     budget.reserve(MONITOR_SCOPE, maximum=MONITOR_MAX_PER_MIN, seconds=60.0, expires=expires)
     min_gap = float(settings.get("monitoring", {}).get("tiktok_min_gap_seconds", 3.0))
-    _wait_room_gap(min_gap, stop=stop)
-    if stop is not None and stop.is_set():
+    _wait_room_gap(min_gap, stop=cancel if cancel is not None else stop)
+    if (stop is not None and stop.is_set()) or (cancel is not None and cancel.is_set()):
         raise ExternalHeld("TikTok配信確認は停止要求により中止されました")
     policy = settings["monitoring"]["http"]
+    read, connect = policy["read_timeout_seconds"], policy["connect_timeout_seconds"]
+    if cancel is not None:
+        read, connect = min(read, 5), min(connect, 5)
     response = http.get(
         ROOM_API_URL,
         params={"aid": 1988, "sourceType": 54, "staleTime": 600000, "uniqueId": account.lower()},
         headers={"User-Agent": ROOM_UA, "Accept": "*/*", "Referer": f"https://www.tiktok.com/@{account.lower()}/live"},
-        timeout=httpx.Timeout(policy["read_timeout_seconds"], connect=policy["connect_timeout_seconds"]),
+        timeout=httpx.Timeout(read, connect=connect),
     )
     if response.status_code == 429:
         retry_after = response.headers.get("Retry-After", "")
@@ -612,9 +615,9 @@ def collect_tiktok_comments(
                     stats["reason"] = "connected"
                 if hasattr(stop, "note_comment_progress"):
                     stop.note_comment_progress("active")
-                logger.info("tiktok comment connected account=%s", broadcast.account)
+                logger.info("tiktok comment connected session=%s", session_id)
             else:
-                logger.warning("tiktok comment identity mismatch account=%s", broadcast.account)
+                logger.warning("tiktok comment identity mismatch session=%s", session_id)
                 await _reject_connection()
             connected.set()
 
@@ -666,7 +669,7 @@ def collect_tiktok_comments(
                     break
                 if not connected.is_set() and (time.monotonic() - connect_started) > connect_timeout:
                     stats["reason"] = "connect_timeout"
-                    logger.warning("tiktok comment connect timeout account=%s", broadcast.account)
+                    logger.warning("tiktok comment connect timeout session=%s", session_id)
                     break
                 _flush()
                 await asyncio.sleep(0.2)
@@ -741,7 +744,9 @@ def collect_tiktok_comments(
             remaining = min(deadline - time.monotonic(), expires - time.time())
             if remaining <= 0:
                 break
+            before_wait = time.monotonic()
             stop.wait(min(max(0.1, delay), remaining))
+            logger.info("コメント署名枠の待機 session=%s wait_ms=%d", session_id, round((time.monotonic() - before_wait) * 1000))
             delay = min(max_delay, max(0.1, delay * 2))
             continue
         if owner_key:
@@ -768,7 +773,7 @@ def collect_tiktok_comments(
             terminal = _terminal_reason(exc)
             # 終了通知は配信の完了。接続失敗・制限は警告のまま残す。
             log = logger.info if terminal == "broadcast_ended" else logger.warning
-            log("tiktok comment attempt failed account=%s error=%s", broadcast.account, type(exc).__name__)
+            log("tiktok comment attempt failed session=%s error=%s", session_id, type(exc).__name__)
             if terminal == "broadcast_ended":
                 # 終了通知は、同じ配信へ戻れたときだけ欠損にする。
                 stats["end_notice"] = True
@@ -894,10 +899,19 @@ def record_tiktok_live(
             if on_broadcast_ready is not None:
                 on_broadcast_ready(broadcast_id)
 
-        def _recheck_same_stream() -> bool | None:
+        def _recheck_same_stream(cancel: threading.Event | None = None) -> bool | None:
             nonlocal verified
             try:
-                again = probe_room(http, budget, account, settings, expires=expires, stop=stop)
+                if cancel is not None and owned_client:
+                    # 受信中の照合は、録画終了時に閉じる通常のクライアントを借りない。
+                    with httpx.Client(trust_env=False, follow_redirects=False) as client:
+                        again = probe_room(client, budget, account, settings, expires=expires, stop=stop, cancel=cancel)
+                else:
+                    again = probe_room(http, budget, account, settings, expires=expires, stop=stop, cancel=cancel)
+                if cancel is not None and (cancel.is_set() or stop.is_set()):
+                    return None
+                if again.reason == "rate_limited_429":
+                    raise ExternalHeld(again.reason, transient=True)
                 same = compare_tiktok_live(
                     verified.stream_id, verified.room_id, again.stream_id, again.room_id,
                 )
@@ -906,17 +920,23 @@ def record_tiktok_live(
                         stop.end_reason = "restricted"
                     stop.set()
                 if again.state == "LIVE" and same is None:
+                    logger.info("tiktok recheck_live session=%s reason=identity_unconfirmed", active_id[0])
                     return None
                 decision = live_recheck_decision(again.state, same)
                 if decision is False:
                     logger.log(
                         recheck_stop_log_level(again.state),
-                        "tiktok recheck_live stopped account=%s state=%s reason=%s",
-                        account, again.state, redact_diagnostic(again.reason or "mismatch")[:160],
+                        "tiktok recheck_live stopped session=%s state=%s reason=%s",
+                        active_id[0], again.state, redact_diagnostic(again.reason or "mismatch")[:160],
                     )
                     return False
                 if decision is None:
+                    logger.info("tiktok recheck_live session=%s state=%s reason=%s",
+                                active_id[0], again.state, redact_diagnostic(again.reason or "unknown")[:160])
                     return None
+                # 配信IDの補完・永続化は確定後の同期照合で行う。
+                if cancel is not None:
+                    return True
                 if (verified.stream_id is None and again.stream_id) or (verified.room_id is None and again.room_id):
                     enriched = replace(
                         verified, external_id=again.stream_id or verified.external_id,
@@ -929,9 +949,11 @@ def record_tiktok_live(
                     verified = enriched
                 return True
             except Exception as exc:
+                if isinstance(exc, ExternalHeld) and exc.transient:
+                    raise
                 logger.warning(
-                    "tiktok recheck_live failed account=%s reason=%s",
-                    account, redact_diagnostic(str(exc) or type(exc).__name__)[:160],
+                    "tiktok recheck_live failed session=%s reason=%s",
+                    active_id[0], redact_diagnostic(str(exc) or type(exc).__name__)[:160],
                 )
                 return None
 
@@ -952,7 +974,7 @@ def record_tiktok_live(
         return run_capture(
             engine, settings, recording, broadcast, f"https://www.tiktok.com/@{account}/live",
             quality, duration, _collect, stop, identifier=identifier, mode=mode,
-            recheck_live=_recheck_same_stream, on_converged=on_converged,
+            recheck_live=_recheck_same_stream, recheck_progress=_recheck_same_stream, on_converged=on_converged,
             on_broadcast_ready=_bind_broadcast, on_session_id=on_session_id,
             session_id_box=active_id,
         )

@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import sqlalchemy as sa
@@ -16,10 +17,12 @@ from live_recorder_windows.database import (
     broadcasts,
     collection_gaps,
     open_database,
+    retry_budgets,
     segments,
     sessions,
     streamers,
 )
+from live_recorder_windows.recorder import Active, Events, Recorder
 from live_recorder_windows.retry_budget import suppress_broadcast_auto
 from live_recorder_windows.streamers import create_streamer
 
@@ -146,6 +149,80 @@ def test_instant_recording_ignores_auto_suppression(env, monkeypatch):
     # 停止済みなので録画はしないが、抑止による拒否ではなく停止による拒否になる
     with pytest.raises(ValueError, match="停止"):
         _run(env, stop=stop)
+
+
+@pytest.mark.parametrize("expired", ["collection", "orphan", "during_probe", "capacity", "comments"])
+def test_auto_recheck_deadline_only_suppresses_on_orphan_timeout(env, monkeypatch, expired):
+    engine, settings, root = env
+    row = create_streamer(engine, platform="twitcasting", identifier="loop_user")
+    broadcast = Broadcast("twitcasting", "loop_user", "777", "t", streamer_id=row["id"])
+    settings["monitoring"]["orphan_recheck_seconds"] = 1 if expired in {"orphan", "comments"} else 120
+    now = 0.0
+    stop = threading.Event()
+    calls = []
+
+    def wait(seconds):
+        nonlocal now
+        now += seconds
+        return False
+
+    def probe():
+        calls.append(now)
+        wait(10)
+        return True
+
+    def capacity(*args):
+        if expired == "capacity" and getattr(stop, "recording_phase", None) == "starting":
+            raise OSError
+
+    def collect(save, deadline, comment_stop):
+        if expired == "comments":
+            comment_stop.wait()
+        return "complete"
+
+    monkeypatch.setattr(capture, "time", SimpleNamespace(monotonic=lambda: now, sleep=wait))
+    monkeypatch.setattr(stop, "wait", wait)
+    monkeypatch.setattr(capture, "capture_stream", lambda *a, **kw: (None, None))
+    if expired == "capacity":
+        monkeypatch.setattr(capture, "check_capacity", capacity)
+    recorder = Recorder(None, settings, engine, root, {}, Events())
+    item = Active("a" * 32, broadcast.platform, broadcast.account, "auto", datetime.now(UTC), stop)
+    recorder.active[item.id] = item
+    recorder._guard(item, lambda active, url: run_capture(
+        engine, settings, root, broadcast, url, "best", 1 if expired == "collection" else 6,
+        collect, active.stop, identifier=active.id, mode="auto", recheck_live=probe,
+    ), URL)
+    assert not recorder._uncertain
+    if expired == "comments":
+        assert now >= 6
+    assert len(calls) == int(expired == "during_probe")
+    with engine.connect() as conn:
+        reason, unconfirmed = conn.execute(sa.select(sessions.c.end_reason, sessions.c.ended_unconfirmed)).one()
+        suppression = conn.scalar(sa.select(broadcasts.c.auto_suppressed_reason))
+    assert reason == ("ended_unconfirmed" if expired == "orphan" else "collection_deadline")
+    assert unconfirmed == (expired == "orphan")
+    assert suppression == ("ended_unconfirmed" if expired == "orphan" else None)
+
+
+@pytest.mark.parametrize("limit", [0, 1])
+def test_track_recheck_respects_remaining_attempts_and_manual_stop(env, monkeypatch, limit):
+    engine, settings, _ = env
+    settings["recording"]["reconnect_max_attempts"] = limit
+    stop = threading.Event()
+    decisions, probes = [], []
+
+    def capture_local(*args, recheck_stall, **kwargs):
+        decisions.append(recheck_stall(threading.Event()))
+        stop.set()
+        decisions.append(recheck_stall(threading.Event()))
+        return None, None
+
+    monkeypatch.setattr(capture, "capture_stream", capture_local)
+    with pytest.raises(ValueError, match="書込済み映像データがありません"):
+        _run(env, stop=stop, recheck_live=lambda: probes.append(1) or True)
+    assert decisions == [bool(limit), False] and len(probes) == limit
+    with engine.connect() as conn:
+        assert conn.scalar(sa.select(retry_budgets.c.consumed)) == 0
 
 
 def test_other_open_sessions_of_the_same_streamer_are_closed_as_unconfirmed(env, monkeypatch):

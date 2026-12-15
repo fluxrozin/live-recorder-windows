@@ -2,9 +2,7 @@
 {% macro last_checked(r) %}{% set rel = r.last_checked_at|ago %}{% if not r.last_checked_at %}<span class="faint">未確認</span>{% else %}<time datetime="{{ r.last_checked_at }}" title="{{ r.last_checked_at|dt('%Y/%m/%d %H:%M:%S') }}">{{ rel or r.last_checked_at|dt("%Y/%m/%d %H:%M") }}</time>{% endif %}{% endmacro %}
 {# 配信者の状態：点＋語。録画中・停止中・自動録画の保留は配信状態より優先して1つだけ示す。 #}
 {% macro streamer_state(r) %}
-{% if r.active_session and r.active_session.stopping %}<span class="st warn">停止を受付中</span>
-{% elif r.active_session and r.active_session.recording %}<span class="st rec pulse">録画中</span>
-{% elif r.active_session %}<span class="st cmt pulse">コメント収集中</span>
+{% if r.active_session %}{{ ui.recording_status(r.active_session, compact=True) }}
 {% elif r.auto_hold %}<span class="st warn">{{ r.auto_hold }}</span>
 {% else %}{% set kind, label = monitor_badge(r.monitor_state, r.last_error) %}<span class="st {{ {'live': 'live', 'error': 'err', 'warn': 'warn'}.get(kind, 'off') }}{{ ' pulse' if r.monitor_state == 'LIVE' }}">{{ label }}</span>{% endif %}
 {% endmacro %}

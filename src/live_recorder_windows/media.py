@@ -1,4 +1,5 @@
 import ctypes
+import io
 import json
 import logging
 import math
@@ -12,17 +13,21 @@ import tempfile
 import threading
 import time
 import unicodedata
+from bisect import bisect_left
 from collections import deque
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from ctypes import wintypes
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from itertools import pairwise
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from .comment_srt import MediaGap, TimelineShift
 from .configuration import configured_path
 from .files import checked_local_path, file_identity, publish_new
+from .flv_progress import FlvMonitor
+from .stream_quality import QUALITY_MARKER, QUALITY_NAMES
 
 logger = logging.getLogger("live_recorder_windows")
 
@@ -130,6 +135,7 @@ class FinalizationBudget:
 
     deadline: float
     capture_stop: threading.Event | None = None
+    segment_id: str | None = None
 
     def remaining(self, command: list[str]) -> float:
         now = time.monotonic()
@@ -225,7 +231,7 @@ class MediaTools:
     def probe(self, path: Path, timeout: float | FinalizationBudget) -> tuple[str, str, int | None]:
         command = [
             str(self.ffprobe), "-v", "error", "-protocol_whitelist", "file,pipe",
-            "-show_entries", "format=format_name,duration:stream=codec_name,codec_type",
+            "-show_entries", "format=format_name,duration:stream=codec_name,codec_type,width,height,bit_rate",
             "-of", "json", str(path),
         ]
         if isinstance(timeout, FinalizationBudget):
@@ -248,6 +254,15 @@ class MediaTools:
         if not codec:
             raise ValueError("映像ストリームのコーデックを確認できません")
         file_format = details["format"]["format_name"]
+        if isinstance(timeout, FinalizationBudget) and timeout.segment_id and "mp4" in file_format.split(","):
+            video = next(s for s in details["streams"] if s.get("codec_type") == "video")
+            values = [str(video.get(k, "")) for k in ("width", "height", "bit_rate")]
+            logger.info(
+                "録画MP4の映像情報 session=%s segment=%s codec=%s size=%sx%s bit_rate=%s",
+                timeout.segment_id.partition("_")[0], timeout.segment_id,
+                codec if re.fullmatch("[a-z0-9_]{1,24}", codec) else "-",
+                *(v if v.isdecimal() else "-" for v in values),
+            )
         seconds = float(details["format"].get("duration", "nan"))
         return codec, file_format, round(seconds * 1000) if math.isfinite(seconds) and seconds > 0 else None
 
@@ -307,16 +322,14 @@ class MediaTools:
 
         head lead は書込チェックポイントとrawパケットのPTSで実測できたときだけ正の値になる。
         区分補正の書込差判定は、head lead を差し引いた開始時刻で計算し直してから行う。
-        `gaps_out` には、確定MP4が時刻を保ったまま媒体を欠いている区間（前方のPTS飛び）を足す。
+        `gaps_out` には、確定MP4内の前方のPTS飛びと映像・音声の両端の差による欠落を足す。
         """
         if duration_ms <= 0:
             return [], 0
-        packets = self._probe_timeline_packets(raw_path, mp4_path, budget)
+        packets = self._probe_timeline_packets(raw_path, mp4_path, budget, duration_ms=duration_ms, gaps_out=gaps_out)
         if packets is None:
             return [], 0
         raw_packets, mp4_packets = packets
-        if gaps_out is not None:
-            gaps_out.extend(_detect_media_gaps(mp4_packets, duration_ms=duration_ms))
         head_lead = 0
         if first_wall_ms is not None and checkpoints:
             head_lead = _head_lead_from_packets(_trim_raw_packets(raw_packets, trim_seconds), checkpoints, first_wall_ms)
@@ -331,13 +344,24 @@ class MediaTools:
 
     def _probe_timeline_packets(
         self, raw_path: Path, mp4_path: Path, budget: FinalizationBudget,
+        *, duration_ms: int = 0, gaps_out: list[MediaGap] | None = None,
     ) -> tuple[list[tuple[float, int | None]], list[tuple[float, int | None]]] | None:
         """rawと確定MP4の同じストリームのパケット列。解析不能ならNone（MediaInterruptedは伝播）。"""
         try:
             _, _, has_audio = self.probe_geometry(mp4_path, max(1.0, min(budget.remaining([str(self.ffprobe)]), 10.0)))
             selector = "a:0" if has_audio else "v:0"
             raw_packets = self._probe_packet_timeline(raw_path, selector, budget)
-            mp4_packets = self._probe_packet_timeline(mp4_path, selector, budget)
+            # MP4にはremuxで選んだ映像・音声が各1本まで。字幕補正用の列には別のストリームを混ぜない。
+            video_stamps = [] if has_audio and gaps_out is not None else None
+            audio_sizes = bytearray()
+            mp4_packets = self._probe_packet_timeline(
+                mp4_path, selector, budget, video_stamps=video_stamps, audio_sizes=audio_sizes,
+            )
+            if gaps_out is not None:
+                if video_stamps is None:
+                    gaps_out.extend(_detect_media_gaps(mp4_packets, duration_ms=duration_ms, track="video"))
+                else:
+                    gaps_out.extend(_av_media_gaps(video_stamps, mp4_packets, audio_sizes, duration_ms))
         except MediaInterrupted:
             raise
         except Exception as exc:
@@ -347,31 +371,39 @@ class MediaTools:
 
     def _probe_packet_timeline(
         self, path: Path, selector: str, budget: FinalizationBudget,
+        *, video_stamps: list[float] | None = None, audio_sizes: bytearray | None = None,
     ) -> list[tuple[float, int | None]]:
         """指定ストリームの各パケットの (時刻秒, rawバイト位置) を compact 形式で高速取得する。"""
         command = [
             str(self.ffprobe), "-v", "error", "-protocol_whitelist", "file,pipe",
-            "-select_streams", selector,
-            "-show_entries", "packet=pts_time,dts_time,pos",
+            *([] if video_stamps is not None else ["-select_streams", selector]),
+            "-show_entries", "packet=codec_type,pts_time,dts_time,size" if video_stamps is not None else "packet=pts_time,dts_time,pos",
             "-of", "compact=p=0:nk=0", str(checked_local_path(path)),
         ]
         result = budget.run(command)
         if result.returncode != 0:
             raise RuntimeError(f"ffprobe packet scan failed (exit {result.returncode})")
         packets: list[tuple[float, int | None]] = []
-        for line in result.stdout.decode("utf-8", errors="replace").splitlines():
-            if not line:
-                continue
+        for index, raw_line in enumerate(io.BytesIO(result.stdout)):
+            if index and index % 65536 == 0:
+                budget.remaining(command)
+            line = raw_line.decode("utf-8", errors="replace").rstrip()
+            codec_type = None
             pts = dts = None
             pos: int | None = None
+            size = 0
             for token in line.split("|"):
                 if "=" not in token:
                     continue
                 key, value = token.split("=", 1)
-                if key == "pts_time":
+                if key == "codec_type":
+                    codec_type = value
+                elif key == "pts_time":
                     pts = finite_seconds(value)
                 elif key == "dts_time":
                     dts = finite_seconds(value)
+                elif key == "size" and value.isdecimal() and len(value) <= 10:
+                    size = min(255, int(value))  # 判定に必要な範囲だけ1バイトで保持。0は不明。
                 elif key == "pos":
                     try:
                         parsed_pos = int(value)
@@ -380,8 +412,14 @@ class MediaTools:
                     except ValueError:
                         pass
             stamp = pts if pts is not None else dts
-            if stamp is not None:
+            if stamp is None:
+                continue
+            if video_stamps is not None and codec_type == "video":
+                video_stamps.append(stamp)
+            elif video_stamps is None or codec_type == "audio":
                 packets.append((stamp, pos))
+                if video_stamps is not None and audio_sizes is not None:
+                    audio_sizes.append(size)
         return packets
 
 
@@ -684,6 +722,8 @@ _PTS_DISCONT_THRESHOLD_SECONDS = 0.5
 _MIN_TIMELINE_SHIFT_MS = 1_000
 # 通常のパケット間隔に上乗せして、これ以上空いた箇所を欠落として記録する（暫定値）。
 _MIN_MEDIA_GAP_SECONDS = 1.0
+# 同じHLS断片が抜けても、音声と映像のパケット境界は数フレームずれる。
+_AV_GAP_EDGE_TOLERANCE_MS = 100
 _MIN_HEAD_LEAD_MS = 1_000
 _MAX_HEAD_LEAD_MS = 120_000
 # 上限より長く見ることで、上限を超える一括書込を上限値として誤採用しない。
@@ -860,27 +900,95 @@ def _detect_shifts_from_packets(
     return merged
 
 
-def _detect_media_gaps(packets: list[tuple[float, int | None]], *, duration_ms: int) -> list[MediaGap]:
+def _detect_media_gaps(
+    packets: list[tuple[float, int | None]], *, duration_ms: int, track: str | None = None,
+) -> list[MediaGap]:
+    # 補正用のパケット列はデコード順のまま保持する。
+    gaps, _ = _track_gaps([stamp for stamp, _ in packets], duration_ms, track)
+    return gaps
+
+
+def _track_gaps(
+    stamps: list[float], duration_ms: int, track: str | None,
+) -> tuple[list[MediaGap], tuple[int, int] | None]:
     """確定MP4のパケット時刻列から、前方へ飛んで媒体が欠けている区間を返す。
 
     PTS順に並べ、隣り合う間隔が通常の間隔（中央値）より `_MIN_MEDIA_GAP_SECONDS` 以上長い箇所を採る。
     開始は直前のパケットに通常の間隔を足した位置、終了は次のパケットの位置。
     位置は確定MP4のPTS（再生位置）そのもので、0秒より前の捨てパケットは範囲外とする。
     """
-    stamps = sorted(stamp for stamp, _ in packets)
-    steps = [after - before for before, after in zip(stamps, stamps[1:]) if after > before]
-    if not steps:
-        return []
-    spacing = statistics.median(steps)
+    stamps.sort()
+    try:
+        spacing = statistics.median(after - before for before, after in pairwise(stamps) if after > before)
+    except statistics.StatisticsError:
+        return [], None
     gaps = []
-    for before, after in zip(stamps, stamps[1:]):
-        if after - before - spacing < _MIN_MEDIA_GAP_SECONDS:
+    for before, after in pairwise(stamps):
+        if after - before - spacing < _MIN_MEDIA_GAP_SECONDS - 1e-9:
             continue
         start_ms = max(0, round((before + spacing) * 1000))
         end_ms = min(duration_ms, round(after * 1000))
-        if start_ms < end_ms:
-            gaps.append(MediaGap(start_ms, end_ms))
-    return gaps
+        if end_ms - start_ms >= _MIN_MEDIA_GAP_SECONDS * 1000:
+            gaps.append(MediaGap(start_ms, end_ms, track))
+    # コンテナの長さに引き延ばされた最終パケットの継続時間は使わない。
+    start = max(0, round(stamps[0] * 1000))
+    end = min(duration_ms, round((stamps[-1] + spacing) * 1000))
+    return gaps, (start, end) if end > start else None
+
+
+def _av_media_gaps(
+    video_stamps: list[float], audio_packets: list[tuple[float, int | None]], sizes: bytearray, duration_ms: int,
+) -> list[MediaGap]:
+    video, v_bounds = _track_gaps(video_stamps, duration_ms, "video")
+    audio_stamps = [stamp for stamp, _ in audio_packets]
+    audio, a_bounds = _track_gaps(audio_stamps, duration_ms, "audio")
+    if v_bounds and a_bounds:
+        # 両方ともデータがない余白は対象外。片方の実在する範囲に限る。
+        for gaps, track, own, other in ((video, "video", v_bounds, a_bounds), (audio, "audio", a_bounds, v_bounds)):
+            head_end = min(own[0], other[1])
+            tail_start = max(own[1], other[0])
+            if head_end - other[0] >= _MIN_MEDIA_GAP_SECONDS * 1000:
+                gaps.append(MediaGap(other[0], head_end, track, "head"))
+            if other[1] - tail_start >= _MIN_MEDIA_GAP_SECONDS * 1000:
+                gaps.append(MediaGap(tail_start, other[1], track, "tail"))
+
+    merged = _merge_media_gaps(video, audio)
+    # 無音の配信や低ビットレートの音声を一律に異常としない。通常サイズの音声がある場合だけ比較する。
+    if not video or sum(size >= 64 for size in sizes) < 10:
+        return merged
+    tiny = sorted(stamp for (stamp, _), size in zip(audio_packets, sizes, strict=True) if 0 < size <= 32)
+    for index, gap in enumerate(merged):
+        if gap.track != "video" or gap.end_ms - gap.start_ms < 1000:
+            continue
+        start, end = gap.start_ms / 1000, gap.end_ms / 1000
+        count = bisect_left(audio_stamps, end) - bisect_left(audio_stamps, start)
+        first, last = bisect_left(tiny, start), bisect_left(tiny, end)
+        if last - first >= max(10, 0.8 * count) and tiny[last - 1] - tiny[first] >= 0.8 * (end - start):
+            merged[index] = replace(gap, audio_suspect=True)
+    return merged
+
+
+def _merge_media_gaps(video: list[MediaGap], audio: list[MediaGap]) -> list[MediaGap]:
+    """重なる部分だけを両方の欠落とし、フレーム境界の微差で細かく分割しない。"""
+    result: list[MediaGap] = []
+    for gap in sorted(video + audio, key=lambda g: g.start_ms):
+        if not result or result[-1].end_ms <= gap.start_ms:
+            result.append(gap)
+            continue
+        previous = result.pop()
+        # 各ストリーム内の欠落は互いに重ならないので、重なるのは直前の異種の区間だけ。
+        start = previous.start_ms
+        if gap.start_ms - start > _AV_GAP_EDGE_TOLERANCE_MS:
+            result.append(replace(previous, end_ms=gap.start_ms))
+            start = gap.start_ms
+        shorter, longer = sorted((previous, gap), key=lambda g: g.end_ms)
+        edge = previous.edge or gap.edge
+        if longer.end_ms - shorter.end_ms > _AV_GAP_EDGE_TOLERANCE_MS:
+            result.append(MediaGap(start, shorter.end_ms, "both", edge))
+            result.append(replace(longer, start_ms=shorter.end_ms))
+        else:
+            result.append(MediaGap(start, longer.end_ms, "both", edge))
+    return result
 
 
 def child_environment() -> dict[str, str]:
@@ -919,7 +1027,7 @@ def _mask_diagnostic(text: str) -> str:
     return _SECRET_WORD_RE.sub("[REDACTED]", _QUERY_STRING_RE.sub("?[REDACTED]", masked))
 
 
-def _child_warnings(handle) -> tuple[list[dict], int]:
+def _child_warnings(handle, diagnostics: dict | None = None) -> tuple[list[dict], int]:
     """子の stderr にある streamlink の警告・エラー行を、秘匿して件数を限って返す。
 
     戻り値は（発生時刻・出力元・本文の一覧、上限で省いた行数）。
@@ -929,7 +1037,13 @@ def _child_warnings(handle) -> tuple[list[dict], int]:
     tail: deque[tuple[str, ...]] = deque(maxlen=_CHILD_WARNING_TAIL)
     total = 0
     while line := handle.readline(8192):
-        match = _CHILD_WARNING_RE.match(line.decode("utf-8", errors="replace").rstrip())
+        text = line.decode("utf-8", errors="replace").rstrip()
+        if diagnostics is not None and text.startswith(QUALITY_MARKER):
+            selected = text.removeprefix(QUALITY_MARKER)
+            if selected in QUALITY_NAMES:
+                diagnostics["selected_quality"] = selected
+            continue
+        match = _CHILD_WARNING_RE.match(text)
         if match is None:
             continue
         total += 1
@@ -955,6 +1069,7 @@ def _stderr_tail(handle, limit: int = 16384) -> bytes:
 def _summarize_stderr(raw: bytes) -> str:
     # 生のURLと認証情報は残さない。判別できる失敗文は、伏せたうえで残す。
     text = _CHILD_TIMESTAMP_RE.sub("", raw.decode("utf-8", errors="replace"))
+    text = "\n".join(line for line in text.splitlines() if not line.startswith(QUALITY_MARKER))
     lowered = text.lower()
     prefix = ""
     statuses = re.findall(r"\b([45]\d\d)\s+((?:Client|Server) Error)\b", text, flags=re.IGNORECASE)
@@ -985,7 +1100,8 @@ def capture_stream(
     url: str, quality: str, target: Path, settings: dict, end: float, stop,
     movie_id: str | None, check_capacity, *, platform: str | None = None,
     diagnostics_out: dict | None = None, tiktok_identity: tuple[str | None, str | None] | None = None, on_raw_ready=None,
-) -> float | None:
+    recheck_stall=None,
+) -> tuple[float | None, float | None]:
     startup = settings["startup_timeout_seconds"]
     stall = settings["stall_timeout_seconds"]
     trampoline = "import sys; sys.stdin.buffer.read(1) == b'1' or sys.exit(1); "
@@ -1011,13 +1127,28 @@ def capture_stream(
         args = [url.removeprefix("hls://"), str(stall)]
     job = Job()
     try:
-        with target.open("xb", buffering=0) as output, tempfile.TemporaryFile(dir=target.parent) as diagnostics:
+        with (
+            target.open("xb", buffering=0) as output,
+            tempfile.TemporaryFile(dir=target.parent) as diagnostics,
+            ExitStack() as readers,
+        ):
             info = os.fstat(output.fileno())
             raw_identity = (info.st_dev, info.st_ino)
             if diagnostics_out is not None:
                 diagnostics_out["raw_identity"] = raw_identity
             if on_raw_ready is not None:
                 on_raw_ready(raw_identity)
+            stop.track_wait = None
+            monitor = None
+            if is_external:
+                try:
+                    source = readers.enter_context(target.open("rb"))
+                    stat = os.fstat(source.fileno())
+                    if (stat.st_dev, stat.st_ino) == raw_identity:
+                        diag = diagnostics_out or {}
+                        monitor = FlvMonitor(source, diag.get("session", "-"), diag.get("attempt", "-"), stall, recheck_stall)
+                except OSError:
+                    logger.info("個別監視を開始できないため書込量の監視を継続")
             process = subprocess.Popen(
                 [sys.executable, "-I", "-c", trampoline, *args], stdin=subprocess.PIPE,
                 stdout=output, stderr=diagnostics,
@@ -1055,6 +1186,9 @@ def capture_stream(
                         first = first or written_at
                         last_write = written_at
                         previous_size, last_progress = size, now
+                        # 表示も子プロセスの出力増加を根拠にする。時計変更で停滞と誤認しない。
+                        stop.media_progress = (now, written_at)
+                        stop.recording_phase = "receiving"
                         check_capacity(size)
                     return_code = process.poll()
                     if return_code and first is None and not is_external:
@@ -1071,24 +1205,36 @@ def capture_stream(
                         if last_write is not None and previous_size > 0:
                             _append_checkpoint(checkpoints, previous_size, int(round(last_write * 1000)))
                         return first, last_write
+                    if monitor is not None and last_write is not None:
+                        timed_out = monitor.poll(size, now, last_write, stop)
                     if now - last_progress >= (startup if first is None else stall):
                         timed_out = "startup_timeout" if first is None else "stall_timeout"
+                    if timed_out:
                         if last_write is not None and previous_size > 0:
                             _append_checkpoint(checkpoints, previous_size, int(round(last_write * 1000)))
                         return first, last_write
                     stop.wait(min(0.10, max(0, end - now)))
             finally:
+                if monitor is not None:
+                    monitor.cancel_probe()
+                stop.track_wait = None
                 try:
                     job.close()
                 finally:
                     if process.poll() is None:
                         process.kill()
                     process.wait(timeout=5)
+                if diagnostics_out is not None:
+                    diagnostics_out["child_ended_at"] = datetime.now(UTC).isoformat()
                 if return_code is None:
                     return_code = process.poll()
                 stderr_summary = _summarize_stderr(_stderr_tail(diagnostics))
                 if diagnostics_out is not None:
-                    warnings, omitted = _child_warnings(diagnostics)
+                    warnings, omitted = _child_warnings(diagnostics, diagnostics_out)
+                    if monitor is not None and monitor.enabled:
+                        diagnostics_out["av_progress"] = monitor.av_progress and monitor.missing is None
+                        if timed_out in ("video_stall_timeout", "audio_stall_timeout"):
+                            diagnostics_out["stall_ms"] = round((now - monitor.started) * 1000)
                     diagnostics_out.update({
                         "warnings": warnings,
                         "warnings_omitted": omitted,
@@ -1100,8 +1246,9 @@ def capture_stream(
                     })
                 if is_external and (return_code not in (None, 0) or previous_size == 0 or timed_out):
                     logger.warning(
-                        "streamlink attempt ended platform=%s return_code=%s bytes=%d timed_out=%s detail=%s",
-                        platform or "twitcasting", return_code, previous_size, timed_out or "none",
+                        "streamlink attempt ended platform=%s session=%s attempt=%s return_code=%s bytes=%d timed_out=%s detail=%s",
+                        platform or "twitcasting", (diagnostics_out or {}).get("session", "-"),
+                        (diagnostics_out or {}).get("attempt", "-"), return_code, previous_size, timed_out or "none",
                         stderr_summary or "none",
                     )
     finally:

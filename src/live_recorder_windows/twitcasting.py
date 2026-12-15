@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import math
 import os
 import re
@@ -22,6 +23,8 @@ from .media import TWITCASTING_QUALITY
 from .retry_budget import budget_owner_key, get_budget, record_backoff, record_gap, reserve_attempt
 from .runtime import Target, exclusive, integrate_shared_control, read_json
 from .streamers import StreamerError, validate_account
+
+logger = logging.getLogger("live_recorder_windows")
 
 API_LIMIT = 60
 API_WINDOW_SECONDS = 60
@@ -69,7 +72,7 @@ class TwitCasting:
         self.settings = settings
         self.requests = 0
 
-    def _get(self, path: str, *, deadline: float, params: dict | None = None):
+    def _get(self, path: str, *, deadline: float, params: dict | None = None, cancel: threading.Event | None = None):
         if self.requests >= self.grant.api_requests or deadline <= time.monotonic():
             raise ExternalHeld("許可された試行上限または期限に達しました")
         self.budget.reserve(API_SCOPE, maximum=API_LIMIT, seconds=API_WINDOW_SECONDS, expires=self.grant.expires)
@@ -78,7 +81,7 @@ class TwitCasting:
         self.requests += 1
         policy = self.settings["monitoring"]["http"]
         remaining = min(deadline - time.monotonic(), self.grant.expires - time.time())
-        if remaining <= 0:
+        if remaining <= 0 or (cancel is not None and cancel.is_set()):
             raise ExternalHeld("許可期限に達しました")
         response = self.http.get(
             path, params=params,
@@ -114,9 +117,9 @@ class TwitCasting:
             raise ExternalHeld("公式APIの応答形式を確認できません")
         return response.json()
 
-    def current(self, deadline: float) -> Broadcast:
+    def current(self, deadline: float, *, cancel: threading.Event | None = None) -> Broadcast:
         account = quote(self.grant.account, safe="")
-        payload = self._get(f"/users/{account}/current_live", deadline=deadline)
+        payload = self._get(f"/users/{account}/current_live", deadline=deadline, cancel=cancel)
         return parse_current_live(self.grant.account, payload)
 
     def collect(
@@ -280,10 +283,13 @@ class TwitCasting:
                     need_reserve = False
                     delay = max(0.0, min(backoff, deadline - time.monotonic()))
                     note_retry(delay)
+                    before_wait = time.monotonic()
                     stop.wait(delay)
+                    logger.info("コメント取得枠の待機 session=%s wait_ms=%d", session_id, round((time.monotonic() - before_wait) * 1000))
                     backoff = min(120.0, backoff * 2.0)
                     continue
                 consecutive_errors += 1
+                logger.warning("twitcasting comment attempt failed session=%s error=%s", session_id, type(exc).__name__)
                 need_reserve = True
                 if interruption_at is None:
                     interruption_at = datetime.now(UTC).isoformat()
@@ -333,18 +339,22 @@ class TwitCasting:
             commit_pending_page()
         return closed_state()
 
-    def same_live(self, movie: Broadcast, deadline: float) -> bool | None:
+    def same_live(self, movie: Broadcast, deadline: float, *, cancel: threading.Event | None = None) -> bool | None:
         """True は同じ配信の継続。False は終了または別配信。None は終了と断定できない。"""
         try:
-            live = self.current(deadline)
+            live = self.current(deadline) if cancel is None else self.current(deadline, cancel=cancel)
         except Restricted:
             raise
         except ApiResponse as exc:
+            if exc.status == 429:
+                raise ExternalHeld("rate_limited_429", transient=True) from exc
             if exc.status != 404:
                 return None
             kind, _, _ = probe_current_live_response(self.grant.account, exc.status, exc.payload)
             return False if kind == "OFFLINE" else None
         except ExternalHeld as exc:
+            if exc.transient:
+                raise
             if "配信中であることを確認できません" in str(exc):
                 return False
             return None
@@ -776,10 +786,14 @@ def record_live(
         )
         started = comment_collection_floor(mode, acquired_at, movie.platform_started_at)
 
-        def _recheck_same_movie() -> bool | None:
+        def _recheck_same_movie(cancel: threading.Event | None = None) -> bool | None:
             try:
+                if cancel is not None:
+                    return adapter.same_live(movie, min(expiry, time.monotonic() + 5), cancel=cancel)
                 return adapter.same_live(movie, expiry)
             except Restricted:
+                if cancel is not None and (cancel.is_set() or stop.is_set()):
+                    return None
                 if hasattr(stop, "stop_session"):
                     stop.stop_session("restricted")
                 else:
@@ -787,7 +801,10 @@ def record_live(
                         stop.end_reason = "restricted"
                     stop.set()
                 return False
-            except Exception:
+            except Exception as exc:
+                if isinstance(exc, ExternalHeld) and exc.transient:
+                    raise
+                logger.warning("twitcasting recheck_live failed session=%s error=%s", active_id[0], type(exc).__name__)
                 return None
 
         def _collect_with_anon(save, deadline, comment_stop) -> str:
@@ -836,7 +853,7 @@ def record_live(
             engine, settings, recording, movie, f"https://twitcasting.tv/{account}",
             TWITCASTING_QUALITY[settings["recording"]["recording_quality"]], max(0.0, expiry - time.monotonic()),
             _collect_with_anon, stop, identifier=identifier, mode=mode,
-            recheck_live=_recheck_same_movie, on_converged=on_converged,
+            recheck_live=_recheck_same_movie, recheck_progress=_recheck_same_movie, on_converged=on_converged,
             on_broadcast_ready=on_broadcast_ready, on_session_id=on_session_id,
             session_id_box=active_id,
         )
