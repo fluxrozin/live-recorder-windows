@@ -65,17 +65,22 @@
   <section class="section" aria-labelledby="sd-history-title">
     <div class="section-head"><h2 id="sd-history-title">録画</h2><span class="count">{{ stats.sessions|num }}</span><span class="spacer"></span><a class="more" href="{{ history_url }}">録画一覧で見る</a></div>
     {% if history %}
-    <div class="card"><table class="t">
-      <thead><tr><th>配信・開始</th><th class="r">長さ</th><th class="r">コメント</th><th class="r">人数</th><th class="r" title="コメント数÷動画の長さ">速度</th><th>結果</th></tr></thead>
+    <div class="card table-wrap" data-preserve-scroll="streamer-history"><table class="t">
+      <thead><tr><th>配信・開始・長さ</th><th>保存結果</th><th>録画品質</th><th class="r">コメント</th></tr></thead>
       <tbody>
         {% for h in history %}
         <tr class="row-link" data-session="{{ h.id }}">
-          <td><div class="cell2"><a class="name clip" href="/recordings/{{ h.id }}">{{ (h.title or "")|trim or "無題" }}</a><span class="sub muted num">{{ h.started_at|dt("%Y/%m/%d %H:%M") }}</span></div></td>
-          <td class="r">{% if h.duration_ms %}{{ h.duration_ms|hms(ms=True) }}{% else %}<span class="faint">—</span>{% endif %}</td>
-          <td class="r num">{{ ui.rec_comments(h) }}</td>
-          <td class="r num">{{ h.people|num }}</td>
-          <td class="r num nowrap">{% if h.speed is not none %}{{ "%.1f"|format(h.speed) }}<span class="sub muted"> 件/分</span>{% else %}<span class="faint">—</span>{% endif %}</td>
+          <td><div class="cell2">
+            <a class="name clip" href="/recordings/{{ h.id }}">{{ (h.title or "")|trim or "無題" }}</a>
+            <span class="sub muted num">{{ h.started_at|dt("%Y/%m/%d %H:%M") }}</span>
+            <span class="sub muted num">{{ h.duration_ms|hms(ms=True) if h.duration_ms else "—" }}</span>
+          </div></td>
           <td>{{ ui.rec_result(h) }}</td>
+          <td class="num">{{ ui.rec_quality(h) }}</td>
+          <td class="r num">{{ ui.rec_comments(h) }}
+            <div class="sub" title="コメントした人数（匿名を除く）"><span class="sr-only">人数</span>{{ h.people|num }}人</div>
+            <div class="sub" title="コメント数÷動画の長さ"><span class="sr-only">速度</span>{% if h.speed is not none %}{{ "%.1f"|format(h.speed) }} 件/分{% else %}—{% endif %}</div>
+          </td>
         </tr>
         {% endfor %}
       </tbody>

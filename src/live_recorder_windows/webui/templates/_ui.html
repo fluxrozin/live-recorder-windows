@@ -50,7 +50,7 @@
 {% elif row.comment_state and row.comment_state not in ("complete", "active", "empty") %}<div class="sub muted">{{ row.comment_state|cmt }}</div>{% endif %}
 {% endmacro %}
 
-{# 結果は一語。コメントの中断はコメント列、秒数・位置・原因は概要に置く。 #}
+{# 保存結果と録画品質は別の列。コメントの中断はコメント列に置く。 #}
 {% macro recording_failure_badge() %}<span class="pill err">録画失敗</span>{% endmacro %}
 
 {% macro rec_result(row) %}
@@ -60,15 +60,20 @@
 {% elif row.recording_failed %}{{ recording_failure_badge() }}
 {% elif row.held_count and not row.file_count %}<span class="st warn" title="動画ファイルの確認が必要です">保留</span>
 {% elif row.unverified_count and row.file_count %}<span class="pill warn" title="保存した動画のほかに、無効または未確定のファイルがあります">一部のみ</span>
-{% elif row.file_count and row.recording_gap %}<span class="pill warn" title="動画は保存済みです。欠損の内訳は詳細で確認できます">欠損あり</span>
-{% elif row.has_shift %}<span class="pill warn" title="保存した動画の途中で時間が飛んでいます">時間の飛び</span>
-{% elif row.recording_state == "valid" %}<span class="st ok"{% if uncertain %} title="{{ uncertain }}"{% endif %}>保存済み</span>
+{% elif row.file_count %}<span class="st ok"{% if uncertain %} title="{{ uncertain }}"{% endif %}>保存済み</span>
 {% elif row.comments %}<span class="st off" title="確定した動画はなく、コメントだけ残っています{{ '。' ~ uncertain if uncertain }}">コメントのみ</span>
 {% else %}<span class="pill warn" title="確定した動画がありません{{ '。' ~ uncertain if uncertain }}">録画なし</span>{% endif %}
-{% if row.file_count and row.recording_gap %}<span class="sr-only">保存済み・動画に欠損あり</span>{% endif %}
 {% if row.voice_activity %}<span class="st run">{{ row.voice_activity }}</span>{% endif %}
 {% if uncertain %}<span class="sr-only">{{ uncertain }}</span>{% endif %}
 </span>
+{% endmacro %}
+
+{% macro rec_quality(row) %}
+{% for text, warn in row.quality_notes %}
+<div class="sub{{ ' sub-warn' if warn }}" title="{% if warn %}欠落は合計1分以上または録画時間の2%以上、再接続による中断は合計1分以上で注意を表示します。{% endif %}内訳は録画詳細で確認できます">{{ '注意 ' if warn }}{{ text }}</div>
+{% endfor %}
+{% if row.has_shift %}<div class="sub" title="保存した動画の途中で再生時間が詰まっています">時間の飛び</div>
+{% elif not row.quality_notes %}<span class="faint">—</span>{% endif %}
 {% endmacro %}
 
 {% macro shift_seconds(ms) %}{{ ("%.3f"|format(ms / 1000)).rstrip("0").rstrip(".") }}秒{% endmacro %}

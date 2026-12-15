@@ -7,7 +7,7 @@
   {% if rows %}
   <div class="table-wrap" data-preserve-scroll="recordings">
     <table class="t list rec-table" aria-labelledby="rec-title">
-      <thead><tr><th scope="col">配信</th><th scope="col">開始</th><th scope="col" class="r">長さ</th><th scope="col" class="r col-size">サイズ</th><th scope="col" class="r">コメント</th><th scope="col">結果</th><th scope="col">{{ ui.sub_matrix_head() }}</th></tr></thead>
+      <thead><tr><th scope="col">配信</th><th scope="col">開始</th><th scope="col" class="r">長さ</th><th scope="col" class="r col-size">サイズ</th><th scope="col" class="r">コメント</th><th scope="col">保存結果</th><th scope="col">録画品質</th><th scope="col">{{ ui.sub_matrix_head() }}</th></tr></thead>
       <tbody>
         {% for r in rows %}
         {% set name = r|who(true) %}
@@ -21,6 +21,7 @@
           <td class="r col-size">{% if r.size_bytes %}{{ r.size_bytes|size }}{% else %}<span class="faint">—</span>{% endif %}</td>
           <td class="r">{{ ui.rec_comments(r) }}</td>
           <td>{{ ui.rec_result(r) }}</td>
+          <td class="num">{{ ui.rec_quality(r) }}</td>
           <td>{{ ui.sub_matrix_cells(r) }}</td>
         </tr>
         {% endfor %}

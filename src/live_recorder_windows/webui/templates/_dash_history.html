@@ -5,7 +5,7 @@
   {% if history %}
   <div class="card table-wrap" data-preserve-scroll="home-history">
     <table class="t" aria-labelledby="history-title">
-      <thead><tr><th>配信</th><th>開始</th><th class="r">長さ</th><th class="r col-size">サイズ</th><th class="r">コメント</th><th>結果</th><th>{{ ui.sub_matrix_head() }}</th></tr></thead>
+      <thead><tr><th>配信</th><th>開始</th><th class="r">長さ</th><th class="r col-size">サイズ</th><th class="r">コメント</th><th>保存結果</th><th>録画品質</th><th>{{ ui.sub_matrix_head() }}</th></tr></thead>
       <tbody>
         {% for h in history %}
         {% set name = h|who(true) %}
@@ -19,6 +19,7 @@
           <td class="r col-size">{% if h.size_bytes %}{{ h.size_bytes|size }}{% else %}<span class="faint">—</span>{% endif %}</td>
           <td class="r">{{ ui.rec_comments(h) }}</td>
           <td>{{ ui.rec_result(h) }}</td>
+          <td class="num">{{ ui.rec_quality(h) }}</td>
           <td>{{ ui.sub_matrix_cells(h) }}</td>
         </tr>
         {% endfor %}

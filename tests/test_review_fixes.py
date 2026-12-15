@@ -818,7 +818,7 @@ def test_tiktok_instant_comment_collection_uses_session_broadcast(tmp_path):
 
 
 def test_history_badges_separate_saved_video_from_confirmed_gaps():
-    """確定欠損は「欠損」だけにし、無効・未確定ファイルだけを「一部のみ」にする（再設計Bの rec_result）。"""
+    """保存結果は欠損・時間の飛びの有無に左右されない。"""
     from types import SimpleNamespace
 
     from jinja2 import Environment, FileSystemLoader, select_autoescape
@@ -840,7 +840,8 @@ def test_history_badges_separate_saved_video_from_confirmed_gaps():
         return badges(SimpleNamespace(**base))
 
     saved_with_gap = render(recording_gap=True, comments=2)
-    assert "保存済み" in saved_with_gap and ">欠損あり<" in saved_with_gap
+    assert ">保存済み<" in saved_with_gap and "欠損" not in saved_with_gap
+    assert render(has_shift=True) == saved_with_gap
     assert "欠損あり" not in render(comment_gap=True)
     assert "一部のみ" not in saved_with_gap
     unverified = render(unverified_count=1)
@@ -852,8 +853,8 @@ def test_history_badges_separate_saved_video_from_confirmed_gaps():
     assert "保存済み" in tail and "末尾など未確認の区間があります" in tail and "一部のみ" not in tail
     assert tail.count('class="pill ') == 0
     assert "中断" in render(ended_at=None)
-    assert "コメントのみ" in render(recording_state="invalid", comments=3)
-    assert "録画なし" in render(recording_state="invalid")
+    assert "コメントのみ" in render(file_count=0, recording_state="invalid", comments=3)
+    assert "録画なし" in render(file_count=0, recording_state="invalid")
 
     # 字幕4種のマトリクス：区間ごとの状態は最も悪い状態と完了数で集約する。
     from live_recorder_windows.web import subtitle_matrix

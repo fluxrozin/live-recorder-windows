@@ -942,6 +942,11 @@ details.fold > :not(summary) { margin: 0 18px 14px; }
 .t.files-table td, .t.files-table tbody th[scope="row"] { vertical-align: baseline; padding-top: 10px; padding-bottom: 10px; }
 .storage-location { margin: 0; }
 .rec-table .who .cell2 { max-width: 360px; }
+[data-preserve-scroll="streamer-history"] .cell2 { min-width: 8rem; max-width: 10rem; }
+[data-preserve-scroll="streamer-history"] .t :is(th, td) { padding-inline: 8px; }
+@media (width < 1280px) {
+  .rec-table .who .cell2, [data-preserve-scroll="home-history"] .who .cell2 { min-width: 7rem; }
+}
 .rec-archive-note { max-width: 360px; }
 
 .table-cues .cue-num { white-space: nowrap; margin-top: 2px; overflow-wrap: normal; }

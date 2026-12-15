@@ -275,6 +275,25 @@ def test_finalize_records_media_gap_with_wall_clock_after_timeline_shifts(tmp_pa
         engine.dispose()
 
 
+def test_history_quality_thresholds_and_unknown_duration():
+    from types import SimpleNamespace
+
+    from live_recorder_windows.web import _history_quality
+
+    def media(ms):
+        return SimpleNamespace(reason=media_gap_reason(1, MediaGap(1000, 1000 + ms, "video")))
+
+    assert _history_quality([media(40_000)], 3_600_000) == [("欠落 40秒", False)]
+    assert _history_quality([media(40_000)], 2_000_000) == [("欠落 40秒", True)]
+    assert _history_quality([media(40_000)], None) == [("欠落 40秒", False)]
+    assert _history_quality([media(60_000)], 7_200_000) == [("欠落 1分00秒", True)]
+    reconnect = SimpleNamespace(reason="recording_reconnect", started_at=None, ended_at=None)
+    other = SimpleNamespace(reason="empty_recording_attempt:private-detail")
+    assert _history_quality([media(9000), reconnect, other], 3_600_000) == [
+        ("欠落 9秒", False), ("再接続 1回", False), ("その他の欠損", False),
+    ]
+
+
 def test_media_gap_is_shown_on_recording_pages_and_failure_list(tmp_path):
     root = tmp_path.resolve() / "inst"
     prepare_dedicated(Path.cwd(), root, 18931)
@@ -310,7 +329,11 @@ def test_media_gap_is_shown_on_recording_pages_and_failure_list(tmp_path):
         assert 'class="heat-gap"' in detail
         assert f"timeline?seg={SEGMENT_ID}&amp;at=1094300#at" in detail
         listing = client.get("/recordings?quality=video").text
-        assert ">欠損あり<" in listing and "quality=video" in listing
+        assert "quality=video" in listing
+        for body in (listing, client.get("/partials/recordings").text, client.get("/partials/dashboard/history").text):
+            assert ">保存結果<" in body and ">録画品質<" in body
+            assert ">保存済み<" in body and ">欠落 8.6秒<" in body and ">欠損あり<" not in body
+            assert "sub-warn" not in body.split(f'data-session="{SESSION_ID}"')[1].split("</tr>")[0]
         assert SESSION_ID not in client.get("/recordings?quality=comment").text
         assert client.get("/recordings?quality=bogus").status_code == 422
         viewer = client.get(f"/recordings/{SESSION_ID}/timeline?seg={SEGMENT_ID}").text
@@ -379,7 +402,9 @@ def test_media_gap_is_shown_on_recording_pages_and_failure_list(tmp_path):
         detail = client.get(f"/recordings/{SESSION_ID}").text
         assert "映像停止後の再接続（映像・音声の受信再開を確認） h265_hd → h264_hd" in detail
         assert "再接続時の中断 2件（91.7秒）" in detail
-        assert "h265_hd" not in client.get("/recordings?quality=video").text
+        listing = client.get("/recordings?quality=video").text
+        assert "h265_hd" not in listing
+        assert ">欠落 18.1秒<" in listing and "注意 再接続 1分32秒" in listing
         record_gap(
             engine, session_id=SESSION_ID, job_kind="recording", gap_kind="confirmed",
             reason="recording_reconnect:mp4:av:1280x720:640x360",
@@ -441,9 +466,16 @@ def test_quality_filters_distinguish_failure_from_held_and_comment_only_gap(tmp_
         with engine.begin() as conn:
             conn.execute(segments.update().where(segments.c.session_id == sid).values(
                 timeline_shifts_json='[{"media_ms":5000,"wall_gap_ms":2300,"kind":"pts_compressed"}]',
-                timeline_shift_enabled=False, ass_state="failed",
+                timeline_shift_enabled=False, ass_state="failed", duration_ms=3_600_000,
             ))
-        assert sid in client.get("/recordings?quality=shift").text
+        shift = client.get("/recordings?quality=shift").text
+        assert sid in shift and ">保存済み<" in shift and ">時間の飛び<" in shift
+        record_gap(engine, session_id=sid, job_kind="recording", gap_kind="confirmed",
+                   reason=media_gap_reason(1, MediaGap(1000, 171000, "both")), started_at=start)
+        for url in ("/", "/partials/dashboard/history", "/partials/recordings",
+                    f"/streamers/{streamer_id}", f"/partials/streamers/{streamer_id}/panel"):
+            row = client.get(url).text.split(f'data-session="{sid}"')[1].split("</tr>")[0]
+            assert ">保存済み<" in row and "注意 欠落 2分50秒" in row and ">時間の飛び<" in row, url
         assert sid in client.get("/recordings?quality=subtitle").text
         assert "時間の飛び 2.3秒（字幕補正無効）" in client.get(f"/partials/recordings/{sid}?part=status").text
     finally:

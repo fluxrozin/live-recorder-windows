@@ -31,9 +31,9 @@ from . import maintenance as maint_svc
 from . import retitle as retitle_svc
 from . import settings_meta as meta
 from . import streamers as streamer_svc
-from .comment_srt import group_media_gaps, parse_timeline_shifts
+from .comment_srt import group_media_gaps, parse_media_gap_reason, parse_timeline_shifts
 from .configuration import CHOICES, configured_path, normalize_operating_config, read_toml, validate
-from .database import app_state, broadcasts, comments, segments, sessions, speaker_profiles, streamers
+from .database import app_state, broadcasts, collection_gaps, comments, segments, sessions, speaker_profiles, streamers
 from .extended_ass_view import EVENT_SPEAKERS, EVENT_TAGS, is_valid_speaker_filter
 from .files import checked_local_path, file_failure_reason, owned_file_mtime
 from .folder_dialog import FolderDialogBusy, pick_folder
@@ -238,6 +238,56 @@ def segment_wall_timing(part: dict) -> dict | None:
     }
 
 
+def _gap_elapsed_ms(start: str | None, end: str | None) -> int | None:
+    if start and end:
+        try:
+            elapsed = datetime.fromisoformat(end) - datetime.fromisoformat(start)
+            if elapsed.total_seconds() > 0:
+                return round(elapsed.total_seconds() * 1000)
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def _history_quality(gaps, duration_ms: int | None) -> list[tuple[str, bool]]:
+    """表示用の文言と注意の有無。再接続の試行間隔はファイル内の欠落率に含めない。"""
+    media_ms = 0
+    reconnects = []
+    other = False
+    for gap in gaps:
+        media = parse_media_gap_reason(gap.reason)
+        if media:
+            _, interval = media
+            if interval.end_ms > interval.start_ms:
+                media_ms += interval.end_ms - interval.start_ms
+            else:
+                other = True
+        elif gap.reason.partition(":")[0] == "recording_reconnect":
+            reconnects.append(_gap_elapsed_ms(gap.started_at, gap.ended_at))
+        else:
+            other = True
+
+    def length(ms: int) -> str:
+        if ms >= 60_000:
+            return elapsed_label(ms)
+        # 丸めで 0秒・60秒になり、注意の有無と食い違う場合だけ精度を残す。
+        seconds = ms / 1000
+        return _span_seconds(seconds) if 0 < round(seconds, 1) < 60 else f"{seconds:g}秒"
+
+    notes = []
+    if media_ms:
+        ratio = media_ms / duration_ms if duration_ms and duration_ms > 0 else 0
+        warn = media_ms >= 60_000 or ratio >= 0.02
+        notes.append((f"欠落 {length(media_ms)}", warn))
+    if reconnects:
+        known_ms = sum(ms or 0 for ms in reconnects)
+        label = f"{len(reconnects)}回" if None in reconnects else length(known_ms)
+        notes.append((f"再接続 {label}", known_ms >= 60_000))
+    if other or not notes:
+        notes.append(("その他の欠損" if notes else "欠損あり", False))
+    return notes
+
+
 def _recording_quality(detail: dict) -> None:
     """概要と部分更新で共通の表示。媒体時刻・再接続・コメントの秒数は混ぜない。"""
     valid = {p["segment_no"]: p for p in detail["segments"] if p["state"] == "valid"}
@@ -271,13 +321,8 @@ def _recording_quality(detail: dict) -> None:
             if part := valid.get(media["segment_no"]):
                 gap["segment_id"] = part["id"]
                 gap["at"] = max(0, media["start_ms"] - 5000)
-        elif gap["started_at"] and gap["ended_at"]:
-            try:
-                span = datetime.fromisoformat(gap["ended_at"]) - datetime.fromisoformat(gap["started_at"])
-                if span.total_seconds() > 0:
-                    gap["duration_ms"] = round(span.total_seconds() * 1000)
-            except (TypeError, ValueError):
-                pass
+        else:
+            gap["duration_ms"] = _gap_elapsed_ms(gap["started_at"], gap["ended_at"])
         if gap["gap_kind"] != "confirmed":
             continue
         if gap["job_kind"] == "comment":
@@ -1434,9 +1479,25 @@ class Web:
     def _resource_sample(self):
         return sample_resources(include_gpu=self.settings["subtitles"]["speech"]["speech_device"] == "cuda")
 
+    def _history_for_table(self, *args, **kwargs):
+        rows, total = self.recorder.history(*args, **kwargs)
+        # 表示中の保存動画だけを一括取得する。APIには表示文言・欠損理由を追加しない。
+        gaps = {r["id"]: [] for r in rows if r["file_count"] and r["recording_gap"]}
+        if gaps:
+            c = collection_gaps.c
+            with self.service.engine.connect() as connection:
+                for gap in connection.execute(sa.select(c.session_id, c.reason, c.started_at, c.ended_at).where(
+                    c.session_id.in_(tuple(gaps)), c.job_kind == "recording", c.gap_kind == "confirmed",
+                )):
+                    gaps[gap.session_id].append(gap)
+            for row in rows:
+                if row["id"] in gaps:
+                    row["quality_notes"] = _history_quality(gaps[row["id"]], row["duration_ms"])
+        return rows, total
+
     async def dashboard(self, request: Request):
         summary = await self.dashboard_diagnostics()
-        history, _ = self.recorder.history(1, 5, None, None)
+        history, _ = self._history_for_table(1, 5, None, None)
         # 稼働中の行と保存容量は、シェル・見出し・要対応で同じ値を使う。
         activity = self.dashboard_activity()
         frame = self.frame("home", "ホーム")
@@ -1451,7 +1512,7 @@ class Web:
         if region == "attention":
             return self.render("_dash_attention.html", attention=self.home_attention(await self.dashboard_diagnostics()))
         if region == "history":
-            history, _ = self.recorder.history(1, 5, None, None)
+            history, _ = self._history_for_table(1, 5, None, None)
             return self.render("_dash_history.html", history=history)
         return self.render("_dash_sessions.html", **self.dashboard_activity())
 
@@ -1555,7 +1616,7 @@ class Web:
             return None
         row = dict(found._mapping)
         self._decorate_streamers([row])
-        history, _ = self.recorder.history(1, 5, row["platform"], None, account=row["normalized_id"])
+        history, _ = self._history_for_table(1, 5, row["platform"], None, account=row["normalized_id"])
         people = comment_stats.session_people_counts(self.service.engine, [h["id"] for h in history])
         for h in history:
             h["people"] = people.get(h["id"], 0)
@@ -1694,7 +1755,7 @@ class Web:
         if blocked:
             rows, total, need_counts = [], 0, {"": 0, "attention": 0, "active": 0}
         else:
-            rows, total = self.recorder.history(
+            rows, total = self._history_for_table(
                 page, size, query_platform or None, filters["mode"] or None,
                 need=filters["need"] or None, extra_active_sessions=extra_active, **narrowed,
             )
