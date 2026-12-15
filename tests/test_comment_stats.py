@@ -78,7 +78,7 @@ def test_recording_detail_shows_activity_and_timeline_jumps_to_position(tmp_path
             assert "<span>発話＋コメント</span>" in body
             assert 'class="heat-4" x="0" y="0" width="60000" height="28"' in body
             assert 'class="heat-3" x="60000" y="6" width="60000" height="22"' in body
-        assert f"/recordings/{SID}/timeline?seg={SEG}&amp;at=60000#at" in html
+            assert f'/recordings/{SID}/timeline?seg={SEG}&amp;at=60000#at">00:01:00〜</a>' in body
         assert "author=hanako&amp;author_mode=id_exact" in html and "匿名 2 件は含めない" in html
 
         page = client.get(f"/recordings/{SID}/timeline?seg={SEG}&at=60000&page_size=4").text
