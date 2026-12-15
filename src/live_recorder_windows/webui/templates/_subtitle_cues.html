@@ -11,7 +11,7 @@
   {% if rows %}
   <div class="table-wrap" data-preserve-scroll="cues" tabindex="0" role="region" aria-label="表（横にスクロールできます）">
     <table class="table table-cues t dense">
-      <caption class="sr-only">コメントと音声字幕の時系列</caption>
+      <caption class="sr-only">コメント・音声字幕・欠損の時系列</caption>
       <thead><tr>
         <th scope="col">相対時刻</th>
         <th scope="col" class="work-only col-use">選択</th>
@@ -20,6 +20,9 @@
       </tr></thead>
       <tbody>
         {% for row in rows %}
+        {% if row.kind == 'gap' %}
+        {{ ui.gap_row(row, tl ~ "?" ~ qs(jump, at=[0, row.start_ms - 5000]|max) ~ "#at") }}
+        {% else %}
         {% set row_key %}{% if row.kind == 'speech' %}s{{ row.cue_index }}{% else %}c{{ row.comment_id }}{% endif %}{% endset %}
         <tr data-key="{{ row_key }}"{% if row.anchor %} id="at"{% endif %} class="{% if row.kind == 'speech' %}is-speech{% endif %}{% if row.anchor %} is-anchor{% endif %}">
           {# 絶対時刻・日付・投稿時刻・受信時刻はツールチップと画面外の語で添える。投稿時刻は置いた時刻（補正後）と違うときだけ添える。 #}
@@ -31,6 +34,7 @@
           <td>{% if row.kind == "speech" %}<span class="kind-cell"><span class="kind kind-speech">発話</span>{% if speech_generation %}<button type="button" class="kind kind-speech kind-play" data-speech-preview="{{ segment_id }}" data-cue="{{ row.cue_index }}" data-gen="{{ speech_generation }}" data-focus-key="speech-{{ row.cue_index }}" aria-pressed="false" aria-label="発話を試聴 {{ row.start_ms|cue }}" title="試聴">{{ ui.icon("play") }}</button>{% endif %}</span>{% if speech_generation %}<span class="work-only row-flags">{% if row.other_speaker %}<span class="flag" title="公開済み拡張ASSで別話者と推定されたため、サンプルの対象外です">別の話者（{{ row.other_speaker }}）</span>{% else %}{% if row.sample_recommended %}<span class="flag" title="3〜10秒・他発話と非重複のため参照サンプル向き">サンプル向き</span>{% endif %}{% if row.too_long_for_sample %}<span class="flag" title="30秒を超える発話はサンプルの対象外です">30秒より長い</span>{% endif %}{% endif %}</span>{% endif %}{% else %}<span class="kind kind-comment">コメント</span>{% endif %}</td>
           <td class="break-anywhere comment-body">{{ row.body }}{% if row.review or row.voice_blocked_pct or row.voice_suspect_pct %}<span class="review-flags">{{ ui.review_flags(row.review, row.avg_logprob, row.no_speech_prob) }}{% if row.voice_blocked_pct %}<span class="flag flag-review" title="登録時の測り直しで声の混線が多かったため、プロファイル登録の対象外です">登録時の実測：声の混線（{{ row.voice_blocked_pct }}%）</span>{% endif %}{% if row.voice_suspect_pct %}<span class="flag flag-review" title="区間全体の音声で測った目安です。登録できるかは登録時に測り直して決めます">声の混線の疑い（{{ row.voice_suspect_pct }}%）</span>{% endif %}</span>{% endif %}<div class="sub">{% if row.kind == "speech" %}<span class="num">cue#{{ row.cue_index }}</span>{% else %}<span class="num">comment#{{ row.comment_id }}</span> · {% if row.is_anonymous %}匿名コメント{% if row.anonymous_number %}#{{ row.anonymous_number }}{% endif %}{% else %}{{ row.author_name or row.author or "投稿者不明" }}{% endif %}{% if row.author_id %} · @{{ row.author_id }}{% endif %}{% endif %}</div></td>
         </tr>
+        {% endif %}
         {% endfor %}
       </tbody>
     </table>

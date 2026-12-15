@@ -6,7 +6,7 @@
 {% set ROLE = {"target_sample": "T01 サンプル", "target_candidate": "T01 候補", "unknown": "話者不明"} %}
 {% set OP = {"split": "分割", "partial_complement": "部分補完", "new": "新規補完", "overlap": "重複発話"} %}
 <section class="panel panel-flush" aria-labelledby="cues-title">
-  <div class="panel-head"><h2 id="cues-title">拡張タイムライン</h2><span class="muted">全 {{ ext_total|num }} 件 · 発話 {{ ext_speech_total|num }} · コメント {{ ext_comment_total|num }}</span></div>
+  <div class="panel-head"><h2 id="cues-title">拡張タイムライン</h2><span class="muted">全 {{ ext_total|num }} 件 · 発話 {{ ext_speech_total|num }} · コメント {{ ext_comment_total|num }}{% if ext_gap_total %} · 欠損 {{ ext_gap_total|num }}{% endif %}</span></div>
   {% if pub.exists %}
   {# 公開版の条件と生成結果。作業パネルでは繰り返さない。版と参照サンプルはDBから、ほかは照合できたファイルから出す。 #}
   <dl class="kv2 ext-summary" aria-label="表示中の拡張ASSの条件">
@@ -33,7 +33,7 @@
   {% if ext_rows %}
   <div class="table-wrap" data-preserve-scroll="ext-events" tabindex="0" role="region" aria-label="表（横にスクロールできます）">
     <table class="table table-cues table-ext">
-      <caption class="sr-only">拡張ASSの発話・コメントの時系列</caption>
+      <caption class="sr-only">拡張ASSの発話・コメント・欠損の時系列</caption>
       <thead><tr>
         <th scope="col">相対時刻</th>
         <th scope="col">話者・種別</th>
@@ -42,7 +42,9 @@
       </tr></thead>
       <tbody>
         {% for row in ext_rows %}
-        {% if row.kind == "speech" %}
+        {% if row.kind == "gap" %}
+        {{ ui.gap_row(row) }}
+        {% elif row.kind == "speech" %}
         <tr data-key="e{{ row.event_id or loop.index }}" class="is-speech">
           <td class="num nowrap"{% if row.absolute_at %} title="{{ row.absolute_at|dtms }}"{% endif %}><span>{{ row.start_ms|cue }}</span><div class="sub">{{ row.end_ms|cue }}</div></td>
           <td><span class="kind-cell"><span class="speaker speaker-{{ row.role }}">{{ ROLE.get(row.role) or ((row.speaker_id or "S") ~ " 候補") }}</span>{% if ext_generation and row.event_id %}<button type="button" class="kind kind-speech kind-play" data-speech-preview="{{ segment_id }}" data-ext-event="{{ row.event_id }}" data-gen="{{ ext_generation }}" data-focus-key="ext-{{ row.event_id }}" aria-pressed="false" aria-label="発話を試聴 {{ row.start_ms|cue }}" title="試聴">{{ ui.icon("play") }}</button>{% endif %}</span></td>

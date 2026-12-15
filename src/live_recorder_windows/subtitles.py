@@ -39,14 +39,13 @@ from .comment_srt import (
     SegmentClock,
     _timecode,
     assign_comments,
-    group_media_gaps,
     media_to_wall_offset,
-    parse_media_gap_reason,
     parse_timeline_shifts,
     place_comments,
     render_assigned,
     segment_clock_from_row,
     segment_comment_state,
+    timeline_gaps,
 )
 from .configuration import configured_path
 from .database import broadcasts, collection_gaps, comments, segments, sessions, streamers
@@ -59,7 +58,7 @@ from .extended_ass_render import (
     render_extended_ass,
 )
 from .extended_ass_render import allocate_comment_lane as _allocate_comment_lane
-from .extended_ass_view import filter_events, parse_attribution, parse_extended_ass
+from .extended_ass_view import EVENT_KINDS, filter_events, parse_attribution, parse_extended_ass
 from .files import (
     checked_local_path,
     file_failure_reason,
@@ -132,7 +131,7 @@ _QUEUE_PRIORITY = {"__stop__": 0, "extended_ass": 1, "ass": 2, "speech": 3}
 USER_CANCELLED_REASON = "利用者が取り消しました"
 USER_ABORTED_REASON = "利用者が中止しました"
 
-TIMELINE_KINDS = ("all", "comment", "speech")
+TIMELINE_KINDS = EVENT_KINDS
 TIMELINE_TAGS = (
     "all",
     "review",
@@ -3540,6 +3539,8 @@ class SubtitlePipeline:
                 outside_comment_count=outside_comment_count,
                 gap_excluded_comment_count=gap_excluded_comment_count,
                 collection_gaps=[dict(g) for g in gap_rows],
+                wall_started_at=fresh.wall_started_at,
+                wall_ended_at=fresh.wall_ended_at,
                 result_kind=result_kind,
                 partial_reasons=partial_reasons,
                 sample_quality_issues=sample_issues,
@@ -3821,15 +3822,11 @@ class SubtitlePipeline:
             siblings, coverage = self._sibling_segments(connection, seg["session_id"])
             session_active = self._session_has_active_extended_ass(connection, seg["session_id"])
             restore_samples = _restorable_samples(connection, seg["session_id"])
-            media_gaps = [
-                gap.as_dict()
-                for segment_no, gap in filter(None, map(parse_media_gap_reason, connection.execute(
-                    sa.select(collection_gaps.c.reason).where(
-                        collection_gaps.c.session_id == seg["session_id"], collection_gaps.c.job_kind == "recording",
-                    ).order_by(collection_gaps.c.id.asc())
-                ).scalars()))
-                if segment_no == seg["segment_no"]
-            ]
+            gap_rows = connection.execute(
+                sa.select(collection_gaps).where(
+                    collection_gaps.c.session_id == seg["session_id"], collection_gaps.c.gap_kind == "confirmed",
+                ).order_by(collection_gaps.c.id.asc())
+            ).mappings().all() if include_rows else []
         try:
             started = datetime.fromisoformat(seg["started_at"])
         except ValueError:
@@ -3841,7 +3838,13 @@ class SubtitlePipeline:
         display_ms = round(self.settings["subtitles"]["comments"]["comment_srt_duration_seconds"] * 1000)
         placements = [item for item in place_comments(comment_rows, clocks, display_ms) if item.segment_id == segment_id] if need_placements else []
         by_id = {row.id: row for row in comment_rows} if include_rows else {}
-        timeline: list[dict] = []
+        saved_offset = int(seg["sync_offset_ms"] or 0)
+        timeline = timeline_gaps(
+            gap_rows, segment_no=seg["segment_no"], duration_ms=seg["duration_ms"], started_at=seg["started_at"],
+            shifts=shifts, use_shifts=effective_use_shifts, sync_offset_ms=saved_offset if preview_offset is None else preview_offset,
+            wall_started_at=seg["wall_started_at"], wall_ended_at=seg["wall_ended_at"],
+        ) if include_rows else []
+        media_gaps = [row for row in timeline if row["gap_type"] == "media"]
         received_fallback = 0
         outside = 0
         gap_excluded = 0
@@ -3960,9 +3963,7 @@ class SubtitlePipeline:
         if needle or kind != "all" or tag != "all":
             filtered = []
             for item in timeline:
-                if kind == "comment" and item["kind"] != "comment":
-                    continue
-                if kind == "speech" and item["kind"] != "speech":
+                if kind != "all" and item["kind"] != kind:
                     continue
                 if tag != "all" and not _matches_timeline_tag(item, tag):
                     continue
@@ -3972,6 +3973,8 @@ class SubtitlePipeline:
             timeline = filtered
 
         def sort_key(item: dict):
+            if item["kind"] == "gap":
+                return (False, item["start_ms"], -1, item["end_ms"])
             missing = item["start_ms"] is None
             ident = item["comment_id"] if item["kind"] == "comment" else item["cue_index"] or 0
             return (missing, item["start_ms"] or 0, 0 if item["kind"] == "comment" else 1, ident)
@@ -3980,13 +3983,12 @@ class SubtitlePipeline:
         total = len(timeline)
         if at_ms is not None:
             anchor = next((i for i, item in enumerate(timeline)
-                           if item["start_ms"] is not None and item["start_ms"] >= at_ms and not item["in_gap"]), None)
+                           if item["start_ms"] is not None and item["start_ms"] >= at_ms and not item.get("in_gap")), None)
             if anchor is not None:
                 timeline[anchor] = {**timeline[anchor], "anchor": True}
                 page = anchor // size + 1
         start_idx = (page - 1) * size
         delta = media_write_delta_ms(seg["started_at"], seg["last_write_at"], seg["duration_ms"])
-        saved_offset = int(seg["sync_offset_ms"] or 0)
         in_file_comments = sum(1 for item in placements if item.in_file) if need_placements else None
         seg_dict = dict(seg)
         extended_ass = _extended_ass_summary(
@@ -4009,7 +4011,6 @@ class SubtitlePipeline:
             "outside": outside,
             "gap_excluded": gap_excluded,
             "media_gaps": media_gaps,
-            "media_gap_groups": group_media_gaps(media_gaps),
             "saved_offset": saved_offset,
             "preview_offset": saved_offset if preview_offset is None else preview_offset,
             "timeline_shifts": [
@@ -4102,6 +4103,7 @@ class SubtitlePipeline:
             "ext_total": len(filtered),
             "ext_speech_total": sum(1 for e in events if e["kind"] == "speech"),
             "ext_comment_total": sum(1 for e in events if e["kind"] == "comment"),
+            "ext_gap_total": sum(1 for e in events if e["kind"] == "gap"),
             "ext_other_speakers": sorted({
                 str(e["speaker_id"]) for e in events
                 if e["kind"] == "speech" and e["role"] == "other" and e.get("speaker_id")

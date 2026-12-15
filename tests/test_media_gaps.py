@@ -326,7 +326,9 @@ def test_media_gap_is_shown_on_recording_pages_and_failure_list(tmp_path):
         preview = client.get(f"{url}?{query}").text
         status_url = f"/partials{url}/status?{query}"
         assert status_url.replace("&", "&amp;") in preview
-        for html in (preview, client.get(status_url).text):
+        assert "欠落前後を見る" not in client.get(status_url).text
+        for html in (preview, client.get(f"/partials{url}?{query}").text):
+            assert "時間の飛び（2.3秒）" in html
             assert f'{url}?{query.replace("&", "&amp;")}&amp;at=1094300#at' in html
         with engine.begin() as connection:
             connection.execute(segments.update().where(segments.c.id == SEGMENT_ID).values(timeline_shifts_json=None))
@@ -353,8 +355,15 @@ def test_media_gap_is_shown_on_recording_pages_and_failure_list(tmp_path):
         assert "音声の欠落 1件（2秒）" in detail
         assert "音声異常の疑い" not in client.get("/recordings?quality=video").text
         viewer = client.get(f"/recordings/{SESSION_ID}/timeline?seg={SEGMENT_ID}").text
-        assert "断続的な映像の欠落" in viewer and "音声異常の疑い（未確定）" in viewer
+        assert "音声異常の疑い（未確定）" in viewer
+        assert viewer.count('class="is-gap"') == 6
+        assert "映像の欠落（1.5秒）" in viewer and "欠落箇所" not in viewer
         assert viewer.count('class="heat-gap"') == 6
+        page = service.subtitles.read_timeline(SEGMENT_ID, kind="gap", at_ms=14000, size=1)
+        assert page["total"] == 6 and page["page"] == 2
+        assert page["rows"][0]["anchor"] and page["rows"][0]["start_ms"] == 14000
+        assert service.subtitles.read_timeline(SEGMENT_ID, kind="gap", tag="outside")["total"] == 0
+        assert service.subtitles.read_timeline(SEGMENT_ID, kind="gap", query="末尾")["total"] == 1
         assert "at=9000#at" in detail
         record_gap(
             engine, session_id=SESSION_ID, job_kind="recording", gap_kind="confirmed", reason="recording_reconnect",

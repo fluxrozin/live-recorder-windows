@@ -56,20 +56,6 @@
   {% endif %}
 </div>
 
-{% if media_gaps %}
-<p class="notice media-gap-links" role="status">
-  <strong>欠落前後を見る</strong>
-  {% for item in media_gap_groups %}
-  <a class="num" href="/recordings/{{ seg.session_id }}/timeline?{{ qs(jump, at=[0, item.start_ms - 5000]|max) }}#at">
-    <span>{% if item.count > 1 %}断続的な{% endif %}{{ item.label }}</span>
-    {% if item.count > 1 %}<span>{{ item.count }}回・計{{ (item.duration_ms / 1000)|round(1) }}秒</span>{% endif %}
-    <span>{{ item.start_ms|cue }}〜<wbr>{{ item.end_ms|cue }}</span>
-    {% if item.audio_suspect %}<span>音声異常の疑い（未確定）</span>{% endif %}
-  </a>
-  {% endfor %}
-</p>
-{% endif %}
-
 {% if ext_coverage.generated and ext_coverage.missing %}
 <p class="notice notice-info" role="status">この録画には拡張ASSのない区間があります（{% for p in ext_coverage.missing %}区間{{ p.segment_no }}{{ "、" if not loop.last }}{% endfor %}）。「作業する」の「このサンプルで全{{ siblings|length }}区間を作成」でまとめて作成できます。</p>
 {% endif %}

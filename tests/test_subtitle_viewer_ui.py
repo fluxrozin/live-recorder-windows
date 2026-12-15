@@ -49,9 +49,9 @@ def _meta(**overrides) -> ExtendedAssMeta:
     return ExtendedAssMeta(**values)
 
 
-def _render(comment_id: int = 1) -> bytes:
+def _render(comment_id: int = 1, **overrides) -> bytes:
     return render_extended_ass(
-        meta=_meta(),
+        meta=_meta(**overrides),
         speech_events=[
             ExtendedSpeechEvent("E0001", 1000, 2000, "前半です", standard_cue_id=1, merge_op="split", speaker_role="target_candidate", speaker_id="T01"),
             ExtendedSpeechEvent("E0002", 2000, 3000, "後半です", standard_cue_id=1, merge_op="split", speaker_role="other", speaker_id="S02", speaker_quality="uncertain"),
@@ -100,6 +100,50 @@ def test_parse_extended_ass_round_trips_renderer_output():
     assert filter_events(events, kind="comment", speaker="target") == []
     assert filter_events(events, kind="speech", tag="received_fallback") == []
     assert [e["body"] for e in filter_events(events, query="サンプル")] == ["サンプル発話"]
+
+
+def test_gap_annotations_are_local_nonplaying_and_keep_milliseconds():
+    def gap(job, reason, start=None, end=None):
+        return dict(job_kind=job, gap_kind="confirmed", reason=reason, started_at=start, ended_at=end)
+
+    begin, end = "2026-12-04T00:00:00+00:00", "2026-12-04T00:02:00+00:00"
+    raw = _render(
+        wall_started_at=begin, wall_ended_at=end,
+        timeline_shifts=[dict(media_ms=5003, wall_gap_ms=2000, kind="pts_compressed")],
+        collection_gaps=[
+            gap("recording", "media_gap:segment_no=1:media_ms=1503-2778:track=video:audio=small"),
+            gap("recording", "media_gap:segment_no=2:media_ms=500-1200:track=both"),
+            gap("recording", "media_gap:segment_no=1:media_ms=119000-121000:track=audio"),
+            gap("recording", "recording_reconnect", "2026-12-03T23:59:57+00:00", begin),
+            gap("recording", "recording_reconnect:video", end, "2026-12-04T00:02:12+00:00"),
+            gap("recording", "recording_reconnect", begin, end),
+            gap("comment", "disconnect", "2026-12-04T00:00:08+00:00", "2026-12-04T00:00:11+00:00"),
+            gap("comment", "disconnect", "2026-12-04T00:00:05+00:00", "2026-12-04T00:00:06+00:00"),
+            gap("comment", "disconnect", begin, None),
+            dict(gap("comment", "disconnect", begin, end), gap_kind="boundary_unknown"),
+        ],
+    ).decode("utf-8-sig")
+    assert raw.count(",Speech,GAP,") == 5
+    assert all(line.startswith("Comment:") for line in raw.splitlines() if ",Speech,GAP," in line)
+    assert len(set(re.findall(r",Speech,GAP,0,0,0,id=(G\d+);", raw))) == 5
+    assert [s for s in raw.splitlines() if s.startswith("Dialogue:")] == [
+        s for s in _render().decode("utf-8-sig").splitlines() if s.startswith("Dialogue:")
+    ]
+    events = parse_extended_ass(raw)["events"]
+    assert [e["start_ms"] for e in events] == sorted(e["start_ms"] for e in events)
+    gaps = filter_events(events, kind="gap")
+    assert [(e["gap_type"], e["start_ms"], e["end_ms"], e["duration_ms"]) for e in gaps] == [
+        ("before", 0, 0, 3000), ("media", 1503, 2778, 1275), ("shift", 5003, 5003, 2000),
+        ("comment", 6250, 9250, 3000), ("after", 120000, 120000, 12000),
+    ]
+    assert "音声異常の疑い（未確定）" in gaps[1]["body"]
+    damaged = parse_extended_ass(raw.replace("end_ms=2778", "end_ms=1700"))["events"]
+    assert len(filter_events(damaged, kind="gap")) == 4 and not any(e["kind"] == "note" for e in damaged)
+    assert filter_events(events, kind="gap", speaker="target") == []
+    assert len(filter_events(events, kind="comment")) == 1
+    legacy = "\n".join(s for s in raw.splitlines() if ",Speech,GAP," not in s and not s.startswith("; gap_events="))
+    old = filter_events(parse_extended_ass(legacy)["events"], kind="gap")
+    assert [(e["gap_type"], e["start_ms"]) for e in old] == [("media", 1503), ("shift", 5003), ("comment", 6250)]
 
 
 def test_parse_extended_ass_keeps_orphan_notes_and_skips_malformed_lines():
@@ -231,7 +275,7 @@ def test_viewer_extended_view_reads_owned_file_and_filters(tmp_path):
         # 公開版が無い間は拡張ASSへの切替を無効にし、直接開いても理由を示す
         # （切替は両方を置いて hidden で示し、状態欄の部分更新 data-ext-published に合わせて JS が切り替える）
         html = client.get(f"{TL}?seg={seg}").text
-        # 表示の切替は「標準タイムライン／拡張タイムライン」の2つ。種別（コメント・発話）は標準タイムラインの絞り込みの選択肢に置く
+        # 表示の切替は「標準タイムライン／拡張タイムライン」の2つ。種別は各時系列で絞り込む。
         assert '<nav class="seg" aria-label="表示する字幕">' in html
         assert f'<a href="{TL}?seg={seg}" aria-current="page">標準タイムライン</a>' in html
         assert '<h2 id="cues-title">標準タイムライン</h2>' in html
@@ -249,7 +293,13 @@ def test_viewer_extended_view_reads_owned_file_and_filters(tmp_path):
                 session_id="a" * 32, event_id="ev-1", body="こんにちは", author="花子", author_id="hanako",
                 received_at=datetime(2026, 12, 4, 0, 0, 5, tzinfo=UTC).isoformat(),
             )).inserted_primary_key[0])
-        _publish_extended(engine, recording, _render(comment_id))
+        _publish_extended(engine, recording, _render(comment_id, collection_gaps=[{
+            "job_kind": "recording", "gap_kind": "confirmed", "reason": "media_gap:segment_no=1:media_ms=3200-4567:track=both",
+        }]))
+        gaps = client.get(f"{TLP}?seg={seg}&view=extended&kind=gap").text
+        assert "映像・音声の欠落（1.367秒）" in gaps and "00:00:04.567" in gaps
+        assert "data-speech-preview" not in gaps and "こんにちは" not in gaps
+        assert "前半です" not in gaps and "発話 4 · コメント 1 · 欠損 1" in gaps
         html = client.get(f"{TL}?seg={seg}").text
         assert f'<a href="{TL}?seg={seg}&amp;view=extended" data-ext-nav="on">拡張タイムライン</a>' in html
         assert re.search(r'<span class="seg-off" data-ext-nav="off"[^>]* hidden>', html)
@@ -388,6 +438,7 @@ def test_viewer_layout_tools_and_sibling_navigation(tmp_path):
             conn.execute(segments.insert().values(**row))
         client = TestClient(service.app, base_url="http://127.0.0.1:18262")
         html = client.get(TL).text  # 区間を指定しなければ最初の区間
+        assert 'class="is-gap"' not in html
         # 録画詳細のタブの中で、同じ録画の区間を切り替える（全体のコメントも選べる）
         assert 'aria-current="page">タイムライン' in html
         assert f'href="{TL}?seg={"c" * 32}">区間2</a>' in html
@@ -490,9 +541,22 @@ def test_gap_jump_keeps_unsaved_preview_after_interactive_change(tmp_path, brows
                 page.locator("[data-preview-offset]").click()
                 status = page.locator('[data-region="subtitle-status"]')
                 expect(status).to_have_attribute("data-src", re.compile("use_timeline_shifts=0"))
-                page.locator(".media-gap-links a").click()
+                gaps = page.locator("tr.is-gap")
+                expect(gaps).to_have_count(2)
+                link = gaps.filter(has_text="映像の欠落").locator("a")
+                expect(link).to_have_attribute("href", re.compile("use_timeline_shifts=0"))
+                preview_params = parse_qs(urlsplit(link.get_attribute("href")).query)
+                link.focus()
+                record_gap(engine, session_id="a" * 32, job_kind="recording", gap_kind="confirmed",
+                           reason="media_gap:segment_no=1:media_ms=38000-40000:track=audio",
+                           started_at="2026-12-04T00:00:38+00:00", ended_at="2026-12-04T00:00:40+00:00")
+                service.events.notify("history")
+                expect(gaps).to_have_count(3)
+                expect(link).to_be_focused()
+                page.keyboard.press("Enter")
                 page.wait_for_url("**#at")
                 params = parse_qs(urlsplit(page.url).query)
+                assert params == preview_params
                 assert params == {"seg": ["b" * 32], "page_size": ["50"], "at": ["13000"],
                                   "sync_offset_ms": ["-1200"], "use_timeline_shifts": ["0"]}
                 expect(page.locator("[data-sync-offset]")).to_have_value("-1200")
@@ -824,7 +888,7 @@ def test_timeline_kind_and_tag_filters_are_split_and_combined_with_and(tmp_path,
         page_html = client.get(f"{TL}?seg={seg_id}").text
         kind_select = re.search(r'<select[^>]*id="cue-kind"[^>]*>(.*?)</select>', page_html, re.S)
         assert kind_select is not None
-        assert re.findall(r'value="([^"]+)"', kind_select.group(1)) == ["all", "comment", "speech"]
+        assert re.findall(r'value="([^"]+)"', kind_select.group(1)) == ["all", "comment", "speech", "gap"]
         tag_select = re.search(r'<select[^>]*id="cue-tag"[^>]*>(.*?)</select>', page_html, re.S)
         assert tag_select is not None
         assert "sample_recommended" in tag_select.group(1) and "low_confidence" in tag_select.group(1) and "in_gap" in tag_select.group(1)

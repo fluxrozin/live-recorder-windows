@@ -6,7 +6,7 @@ import json
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 
 CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 TIMECODE_LINE_RE = re.compile(r"^\s*\d{1,2}:\d{2}:\d{2}[,\.]\d{3}\s*-->")
@@ -161,6 +161,69 @@ def media_to_wall_offset(media_ms: int, shifts: Sequence[TimelineShift]) -> int:
         else:
             break
     return media_ms + cumulative
+
+
+def timeline_gaps(
+    records: Sequence[dict], *, segment_no: int, duration_ms: int, started_at: str | None,
+    shifts: Sequence[TimelineShift], use_shifts: bool, sync_offset_ms: int,
+    wall_started_at: str | None = None, wall_ended_at: str | None = None,
+) -> list[dict]:
+    """統合表示と拡張ASSに共通の欠損位置。ファイル内の範囲と、時間を占めない点を区別する。"""
+    rows = []
+
+    def add(code: str, start: int, end: int, label: str, length: int, record_id: int | None = None):
+        seconds = f"{length / 1000:.3f}".rstrip("0").rstrip(".")
+        offset = media_to_wall_offset(start, active)
+        rows.append({
+            "kind": "gap", "gap_type": code, "start_ms": start, "end_ms": end, "duration_ms": length,
+            "gap_key": f"{code}-{record_id if record_id is not None else start}",
+            "body": f"{label}（{seconds}秒）",
+            "absolute_at": (zero + timedelta(milliseconds=offset)).isoformat() if zero else None,
+        })
+
+    active = shifts if use_shifts else ()
+    try:
+        zero = datetime.fromisoformat(started_at) if started_at else None
+    except ValueError:
+        zero = None
+    for shift in shifts:
+        if 0 <= shift.media_ms <= duration_ms and shift.wall_gap_ms > 0:
+            add("shift", shift.media_ms, shift.media_ms, "時間の飛び", shift.wall_gap_ms)
+    for record in records:
+        if record.get("gap_kind") != "confirmed":
+            continue
+        job = record.get("job_kind")
+        reason = record.get("reason") or ""
+        media = parse_media_gap_reason(reason) if job == "recording" else None
+        if media:
+            number, gap = media
+            if number == segment_no and 0 <= gap.start_ms < gap.end_ms <= duration_ms:
+                add("media", gap.start_ms, gap.end_ms, gap.label, gap.end_ms - gap.start_ms, record.get("id"))
+                if gap.audio_suspect:
+                    rows[-1]["body"] += " ・ 音声異常の疑い（未確定）"
+            continue
+        try:
+            begin = datetime.fromisoformat(record["started_at"])
+            finish = datetime.fromisoformat(record["ended_at"])
+            length = round((finish - begin).total_seconds() * 1000)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if length <= 0:
+            continue
+        if job == "recording" and reason.partition(":")[0] == "recording_reconnect":
+            # 再接続は媒体外。録画試行の壁時計境界が一致した側だけに付ける。
+            if record["started_at"] == wall_ended_at:
+                add("after", duration_ms, duration_ms, "区間終了後の録画中断", length, record.get("id"))
+            if record["ended_at"] == wall_started_at:
+                add("before", 0, 0, "区間開始前の録画中断", length, record.get("id"))
+        elif job == "comment" and zero and zero.tzinfo and begin.tzinfo and finish.tzinfo:
+            # コメントと同じ補正で媒体が存在する部分だけを残す。飛びの穴だけなら行を作らない。
+            raw = round((begin - zero).total_seconds() * 1000) + sync_offset_ms
+            start = max(0, map_wall_offset_to_media(raw, active)[0])
+            end = min(duration_ms, map_wall_offset_to_media(raw + length, active)[0])
+            if start < end:
+                add("comment", start, end, "コメント収集の中断", end - start, record.get("id"))
+    return rows
 
 
 def _timecode(milliseconds: int) -> str:

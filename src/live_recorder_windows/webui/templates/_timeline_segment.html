@@ -1,5 +1,5 @@
 {% import "_ui.html" as ui %}
-{# タイムライン：区間1つの時系列（標準タイムライン＝コメント＋発話、または拡張タイムライン＝拡張ASS）。
+{# タイムライン：区間1つの時系列（標準タイムライン＝コメント＋発話＋欠損、または拡張タイムライン＝拡張ASS）。
    閲覧モードは読むだけ。作業モードでコメントの時刻補正と、右の作業パネル（拡張ASS用サンプル／プロファイル登録）を出す。 #}
 {% set seg_q = {"seg": segment_id} %}
 {% set extended = view == "extended" %}
@@ -9,7 +9,7 @@
 
   <form class="toolbar filters viewer-filter" method="get" action="{{ tl }}" aria-label="タイムラインの絞り込み" data-live-filter>
     <input type="hidden" name="seg" value="{{ segment_id }}">
-    {# 表示は標準タイムライン（DBのコメントと発話を同じ時刻順に出す統合表示）と拡張タイムライン（公開済み拡張ASS）の2つ。種別・話者・処理は各表示の絞り込みに置く。 #}
+    {# 表示は標準タイムライン（DBの統合表示）と拡張タイムライン（公開済み拡張ASS）の2つ。種別・話者・処理は各表示の絞り込みに置く。 #}
     <nav class="seg" aria-label="表示する字幕">
       <a href="{{ tl }}?{{ qs(seg_q) }}"{% if not extended %} aria-current="page"{% endif %}>標準タイムライン</a>
       {# 両方を置き、拡張ASSの状態欄（部分更新）の data-ext-published に合わせて JS が切り替える（生成・削除後に再読込なしで反映）。 #}
@@ -19,6 +19,7 @@
       <option value="all"{{ ' selected' if kind == 'all' }}>すべての種別</option>
       <option value="comment"{{ ' selected' if kind == 'comment' }}>コメント</option>
       <option value="speech"{{ ' selected' if kind == 'speech' }}>発話</option>
+      <option value="gap"{{ ' selected' if kind == 'gap' }}>欠損</option>
     </select>
     {% if extended %}
     <input type="hidden" name="view" value="extended">

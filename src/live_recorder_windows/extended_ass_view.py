@@ -7,13 +7,15 @@ from __future__ import annotations
 
 import re
 
+from .comment_srt import TimelineShift, timeline_gaps
+
 _TIME_RE = re.compile(r"^(\d+):(\d{2}):(\d{2})\.(\d{2})$")
 _OTHER_SPEAKER_RE = re.compile(r"^S\d{2}$")
 _BUCKET_RE = re.compile(r"(T01|S0x|UNK)\(n=(\d+),dur=([\d.]+%)\)")
 # `cue#N:理由; segM:cue#N:理由` の1件分（理由の中の `;` は次の識別子が続かなければ理由に含める）
 _SAMPLE_ISSUE_RE = re.compile(r"(?:seg(\d+):)?cue#(\d+):(.*?)(?=; (?:seg\d+:)?cue#\d+:|$)")
 _SPEECH_OPS = {"split": "split", "comp": "partial_complement", "new": "new", "ovl": "overlap"}
-EVENT_KINDS = ("all", "comment", "speech")
+EVENT_KINDS = ("all", "comment", "speech", "gap")
 EVENT_SPEAKERS = ("all", "target", "target_sample", "target_candidate", "other", "unknown")
 EVENT_TAGS = (
     "all",
@@ -139,6 +141,33 @@ def _header(lines: list[str]) -> dict:
     return header
 
 
+def _legacy_gaps(lines: list[str], header: dict) -> list[dict]:
+    """旧版はファイル自身に残る時刻だけを使う。再接続の録画試行境界は復元しない。"""
+    records = []
+    shifts = []
+    number = duration = zero = None
+    for line in lines:
+        if line.startswith("; session_id="):
+            number = _int(line.partition(" segment_no=")[2])
+        elif line.startswith("; duration_ms="):
+            duration = _int(line.removeprefix("; duration_ms=").partition(" ")[0])
+            zero = line.partition(" media_zero_utc=")[2].partition(" ")[0]
+        elif line.startswith("; timeline_shifts="):
+            for ms, length, source in re.findall(r"(\d{1,10})ms:\+(\d{1,10})ms\((pts_compressed|pts_reset_wall)\)", line):
+                shifts.append(TimelineShift(int(ms), int(length), source))
+        elif line.startswith("; collection_gap "):
+            match = re.fullmatch(r"; collection_gap job=(recording|comment) kind=confirmed started_at=(\S+) ended_at=(\S+) reason=(.*)", line)
+            if match:
+                records.append({"job_kind": match[1], "gap_kind": "confirmed", "started_at": match[2],
+                                "ended_at": match[3], "reason": match[4]})
+    if not number or not duration or not (records or shifts):
+        return []
+    return timeline_gaps(
+        records, segment_no=number, duration_ms=duration, started_at=zero, shifts=shifts,
+        use_shifts=header.get("timeline_shift_enabled") == "true", sync_offset_ms=_int(header.get("sync_offset_ms")) or 0,
+    )
+
+
 def parse_extended_ass(content: str) -> dict:
     """拡張ASSの本文を、表示用の発話・コメント・注記イベントへ分解する。
 
@@ -174,6 +203,19 @@ def parse_extended_ass(content: str) -> dict:
             continue
         effect = _effect(effect_raw)
         text = _text(text_raw, effect.get("wr", ""))
+        if kind == "Comment" and name == "GAP":
+            # ASS時刻は10ms単位。元の範囲と媒体外の点はEffectで復元する。
+            code = effect.get("gap")
+            left, right, length = (_int(effect.get(key)) for key in ("start_ms", "end_ms", "duration_ms"))
+            gap_id = effect.get("id", "")
+            if (not re.fullmatch(r"G[0-9]+", gap_id) or left is None or right is None or not length or length < 0 or not 0 <= left <= right
+                    or abs(left - start_ms) > 20 or abs(right - end_ms) > 20):
+                continue
+            if ((code in ("media", "comment") and right - left == length)
+                    or (code in ("shift", "before", "after") and left == right)):
+                events.append({"kind": "gap", "gap_type": code, "start_ms": left, "end_ms": right,
+                               "gap_key": gap_id, "duration_ms": length, "body": text.strip()})
+            continue
         if kind == "Comment":
             notes.append({
                 "kind": "note",
@@ -253,11 +295,13 @@ def parse_extended_ass(content: str) -> dict:
             owner["notes"].append(note)
         else:
             orphan.append(note)
-    if orphan:
-        merged = events + orphan
-        merged.sort(key=lambda item: (item["start_ms"], 0 if item["kind"] == "note" else 1))
-        events = merged
-    return {"header": _header(header_lines), "events": events, "part_issues": part_issues}
+    header = _header(header_lines)
+    if not any(line.startswith("; gap_events=") for line in header_lines) and not any(e["kind"] == "gap" for e in events):
+        events.extend(_legacy_gaps(header_lines, header))
+    if orphan or any(e["kind"] == "gap" for e in events):
+        events.extend(orphan)
+        events.sort(key=lambda item: (item["start_ms"], {"gap": -1, "note": 0}.get(item["kind"], 1)))
+    return {"header": header, "events": events, "part_issues": part_issues}
 
 
 def _matches_event_tag(event: dict, tag: str) -> bool:
@@ -311,9 +355,7 @@ def filter_events(
     out = []
     for event in events:
         ev_kind = event["kind"]
-        if kind == "comment" and ev_kind != "comment":
-            continue
-        if kind == "speech" and ev_kind != "speech":
+        if kind != "all" and ev_kind != kind:
             continue
         if speaker != "all":
             if ev_kind != "speech":

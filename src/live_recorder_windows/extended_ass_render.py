@@ -21,7 +21,7 @@ from .ass_layout import (
 from .ass_layout import (
     format_ass_cs as _format_ass_cs,
 )
-from .comment_srt import MEDIA_GAP_REASON
+from .comment_srt import MEDIA_GAP_REASON, TimelineShift, timeline_gaps
 
 EXTENDED_ASS_FORMAT_VERSION = "extended-ass-v1"
 _ASS_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -120,6 +120,8 @@ class ExtendedAssMeta:
     speech_device: str
     head_lead_ms: int | None = None
     pipeline_version: str = "unknown"
+    wall_started_at: str | None = None
+    wall_ended_at: str | None = None
     # True：品質異常のサンプルを参照から外し、残りのサンプルで判定した（対象候補は抑制していない）
     sample_issues_excluded: bool = False
     adopted_stages: list[str] = field(default_factory=lambda: [
@@ -365,6 +367,10 @@ def _header_comments(meta: ExtendedAssMeta, speech_events: list[ExtendedSpeechEv
         "; legend_name: T01:sample は当該区間の参照サンプル発話のラベル、T01:cand は機械推定の対象話者候補。",
         "; legend_name: S01:cand などは機械推定のその他の話者候補、UNK は機械推定で話者が決まらなかった発話。視聴者コメントの Name は空欄。",
         "; legend_name: ORIG は標準字幕の原文注釈、NOTE は信頼できる本文が得られず採用されなかった発話候補の注釈。",
+        "; gap_events=v1",
+        "; legend_name: GAP は非表示の欠損記録（id=G0001 など）。発話・投稿に数えず、話者や発話内容を推測しない。",
+        "; gap=media はファイル内の欠落、comment はコメント収集の中断。start_ms/end_ms はこの区間の媒体時刻。",
+        "; gap=shift は時間の飛び、before/after は区間前後の録画中断。点の位置は start_ms=end_ms、duration_ms は媒体外の長さ。",
         "; legend_comment: 視聴者コメントの Text の基本形は「本文 (表示名 | @ID)」。本文が空なら括弧書きだけ。",
         "; legend_comment: 表示名とIDの片方だけが取得できた場合はその片方、両方不明なら (投稿者不明) を表示。",
         "; legend_comment: 匿名コメントは (匿名コメント) を基本とし、取得済みの番号や共有IDがあれば添える。",
@@ -491,6 +497,19 @@ def render_extended_ass(
     max_lanes = max(1, min(lane_cap, (height - top_margin - margin_v_speech - speech_stack) // lane_step))
 
     rows: list[tuple[int, int, int, str, str]] = []
+    gaps = timeline_gaps(
+        meta.collection_gaps, segment_no=meta.segment_no, duration_ms=meta.duration_ms, started_at=meta.started_at,
+        shifts=[TimelineShift(**item) for item in meta.timeline_shifts], use_shifts=meta.timeline_shift_enabled,
+        sync_offset_ms=meta.sync_offset_ms, wall_started_at=meta.wall_started_at, wall_ended_at=meta.wall_ended_at,
+    )
+    for index, gap in enumerate(gaps, 1):
+        start, end = gap["start_ms"], gap["end_ms"]
+        start_cs, end_cs = clamp_ass_cs_pair(start, end, meta.duration_ms)
+        gap_id = f"G{index:04d}"
+        effect = f"id={gap_id};gap={gap['gap_type']};start_ms={start};end_ms={end};duration_ms={gap['duration_ms']}"
+        line = (f"Comment: 0,{_format_ass_cs(start_cs)},{_format_ass_cs(end_cs)},Speech,GAP,0,0,0,"
+                f"{effect},{escape_ass_text(gap['body'])}")
+        rows.append((start, -1, end, gap_id, line))
     for note in note_events:
         text = escape_ass_text(note.text)
         if not text:

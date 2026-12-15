@@ -456,8 +456,6 @@ dl.kv2.ext-summary { gap: 4px 14px; padding: 10px var(--lr-row-pad-x); backgroun
 .work-open { position: sticky; top: 22px; writing-mode: vertical-rl; height: auto; padding: 12px 6px; }
 /* 位置移動用のタイムバー */
 .timebar { display: flex; flex-direction: column; gap: 4px; padding: 12px 16px; }
-.media-gap-links { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 20px; }
-.media-gap-links a { display: inline-flex; flex-wrap: wrap; column-gap: 6px; }
 .timebar-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 16px; }
 .timebar-legend { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; }
 .timebar-key { display: inline-block; width: 10px; height: 10px; margin-right: 5px; border-radius: 2px; }
@@ -497,12 +495,17 @@ dl.kv2.ext-summary { gap: 4px 14px; padding: 10px var(--lr-row-pad-x); backgroun
 .pick input { width: 16px; height: 16px; margin: 0; accent-color: var(--lr-speech); cursor: pointer; }
 .pick input:disabled { cursor: not-allowed; }
 /* 狭い幅の作業モードは選択欄と状態の印で本文がつぶれるため、表を横にスクロールさせる */
-@media (max-width: 640px) { .viewer.is-work .table-cues { min-width: 520px; } }
+@media (max-width: 640px) {
+  .viewer.is-work .table-cues { min-width: 520px; }
+  .table-cues .comment-body, .table-cues .is-gap td:last-child { min-width: 11em; }
+}
 .note-mark { margin-left: 2px; color: var(--lr-text-muted); }
 .chip > span[aria-hidden="true"] { margin-right: -3px; }
 .kind { display: inline-flex; align-items: center; min-height: 24px; padding: 2px 8px; border-radius: var(--lr-r-sm); font-size: var(--lr-fs-caption); font-weight: 600; white-space: nowrap; }
 .kind-comment { color: var(--lr-cmt); background: color-mix(in srgb, var(--lr-cmt) 9%, #fff); }
 .kind-speech { color: var(--lr-speech); background: color-mix(in srgb, var(--lr-speech) 10%, #fff); }
+.kind-gap { color: var(--lr-error-text); background: color-mix(in srgb, var(--lr-rec) 10%, #fff); }
+.table-cues tr.is-gap td { background: color-mix(in srgb, var(--lr-rec) 4%, #fff); }
 .table-cues tr.is-speech td { background: color-mix(in srgb, var(--lr-speech) 3%, #fff); }
 
 /* ---------- 狭幅：A-2 固有の列定義は、ここで同じ詳細度以上で明示して組み替える ---------- */
