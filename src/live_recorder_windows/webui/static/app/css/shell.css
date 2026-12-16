@@ -1,0 +1,54 @@
+/* AppShell：サイドバー（ブランド・ナビ・ステータスドック）と内容の面。スクロールバーはページの1本だけ。 */
+.app { display: grid; grid-template-columns: var(--side-w) minmax(0, 1fr); min-height: 100vh; }
+.side { position: sticky; top: 0; height: 100vh; display: flex; flex-direction: column; gap: 6px; padding: 14px 10px 14px 12px; }
+.brand { display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 10px; color: var(--ink); font-size: 13px; }
+.brand:hover { text-decoration: none; }
+.nav { margin-top: 10px; }
+.nav ul { display: grid; gap: 2px; }
+.nav-a { position: relative; display: flex; align-items: center; gap: 12px; height: 38px; padding: 0 10px; border-radius: var(--r); color: var(--ink); }
+.nav-a:hover { background: var(--hover); text-decoration: none; }
+.nav-a[aria-current="page"] { background: var(--nav-on); font-weight: 600; }
+.nav-a[aria-current="page"]::before { content: ""; position: absolute; left: 0; top: 11px; bottom: 11px; width: 3px; border-radius: 2px; background: var(--acc); }
+.nav-a .ic { width: 18px; height: 18px; stroke-width: 1.6; }
+.nav-l { flex: 1; }
+.nav-c { min-width: 24px; padding: 0 7px; border-radius: 10px; background: var(--pill); color: var(--sub); font-size: 12px; line-height: 20px; text-align: center; font-weight: 400; }
+
+.dock { margin-top: auto; display: grid; gap: 6px; padding: 10px 12px; border: 1px solid var(--stroke); border-radius: var(--r-c); background: rgba(255, 255, 255, .7); }
+.dock-in { display: grid; gap: 2px; }
+.dk { display: flex; align-items: center; gap: 10px; height: 28px; padding: 0 4px; margin: 0 -4px; border-radius: var(--r-s); color: var(--sub); font-size: 13px; }
+.dk:hover { background: var(--hover); text-decoration: none; }
+.dk b { margin-left: auto; color: var(--sub); font-weight: 600; }
+.dk.on { color: var(--ink); }
+.dk.on b { color: var(--ink); }
+.dk-i { position: relative; display: grid; place-items: center; width: 16px; height: 16px; border-radius: 50%; font-size: 10px; font-weight: 700; line-height: 1; color: #fff; background: var(--mute); }
+.dk-i.rec { background: transparent; border: 2px solid var(--mute); }
+.dk-i.rec::after { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--mute); }
+.dk.on .dk-i.rec { border-color: var(--rec); }
+.dk.on .dk-i.rec::after { background: var(--rec); animation: rec-ring 1.6s ease-in-out infinite; }
+.dk.on .dk-i.proc { background: var(--cmt); }
+.dk.on .dk-i.attn { background: var(--warn); }
+.dk-cap { display: flex; align-items: center; gap: 8px; padding-top: 4px; color: var(--sub); font-size: 12px; }
+.dk-cap meter { flex: 1; height: 4px; min-width: 40px; }
+.dk-cap.low { color: var(--warn); }
+.dock-f { display: flex; justify-content: space-between; color: var(--sub); font-size: 12px; }
+html[data-stale="true"] #freshness { color: var(--warn); font-weight: 600; }
+html[data-stale="true"] #freshness::after { content: "・未確認"; }
+.dock-v { color: var(--mute); font-size: 11.5px; }
+@keyframes rec-ring { 0%, 100% { transform: scale(1); opacity: 1; } 50% { transform: scale(.6); opacity: .55; } }
+
+.content { min-width: 0; margin-top: 48px; background: var(--layer); border: 1px solid var(--stroke); border-right: 0; border-bottom: 0; border-radius: var(--r-c) 0 0 0; display: flex; flex-direction: column; min-height: calc(100vh - 48px); }
+.content:focus { outline: none; }
+.head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; flex-wrap: wrap; padding: 28px var(--pad-x) 16px; }
+.head-t { min-width: 0; display: grid; gap: 4px; }
+.head h1 { font: 600 28px/1.25 var(--font-d); }
+.head .sub { display: flex; flex-wrap: wrap; gap: 4px 16px; color: var(--sub); font-size: 13px; }
+.head .act { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.body { display: flex; flex-direction: column; gap: var(--gap); padding: 0 var(--pad-x) 28px; flex: 1; }
+
+.toasts { position: fixed; right: 24px; bottom: 24px; z-index: 40; display: grid; gap: 8px; justify-items: end; }
+.toast { max-width: 420px; padding: 10px 14px; border-radius: var(--r-c); background: #2B2B2B; color: #fff; font-size: 13.5px; box-shadow: var(--shadow-dlg); cursor: pointer; }
+.toast.err { background: var(--err); }
+
+@media (max-width: 1100px) {
+  :root { --side-w: 220px; --pad-x: 28px; }
+}

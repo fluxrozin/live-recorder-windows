@@ -1,0 +1,93 @@
+{% extends "app/layout/app.html" %}
+{% import "app/components/ui.html" as ui %}
+{% block page %}streamers{% endblock %}
+{% block styles %}<link rel="stylesheet" href="/static/v-{{ shell.asset_v }}/app/css/pages/streamers.css">{% endblock %}
+{% block main %}
+{% set L = list %}
+<header class="head">
+  <div class="head-t">
+    <h1>配信者</h1>
+    <nav class="sub views" aria-label="表示の切替">
+      {% for v in L.views %}
+      {% if loop.index == 2 %}<span>監視中 <span class="num" data-count="monitored">{{ L.counts.monitored|num }}</span></span>{% endif %}
+      <a href="{{ v.href }}" data-view="{{ v.key }}"{% if L.view == v.key %} aria-current="true"{% endif %}>{{ "登録" if v.key == "" else v.label }} <span class="num" data-view-count="{{ v.key }}">{{ v.count|num }}</span></a>
+      {% endfor %}
+    </nav>
+  </div>
+  <form class="act filters" id="streamer-filter" method="get" action="/streamers" role="search" aria-label="配信者の絞り込み">
+    <span class="search">{{ ui.icon("search") }}<input class="inp" id="sf-q" name="q" type="search" value="{{ L.q }}" placeholder="名前・IDで絞り込む" aria-label="名前・IDで絞り込む" autocomplete="off"></span>
+    <select class="sel" id="sf-platform" name="platform" aria-label="サービス">
+      <option value="">すべてのサービス</option>
+      <option value="tiktok"{{ ' selected' if L.platform == 'tiktok' }}>TikTok</option>
+      <option value="twitcasting"{{ ' selected' if L.platform == 'twitcasting' }}>ツイキャス</option>
+    </select>
+    <input type="hidden" name="view" value="{{ L.view }}">
+    <span class="tgl" role="group" aria-label="並び順" data-config-rev="{{ L.config_revision }}">
+      <button type="button" data-order-mode="default" aria-pressed="{{ 'true' if L.order_mode == 'default' else 'false' }}">既定順</button>
+      <button type="button" data-order-mode="custom" aria-pressed="{{ 'true' if L.order_mode == 'custom' else 'false' }}">カスタム順</button>
+    </span>
+    <button type="button" class="btn pri" data-open-dialog="add-dialog">配信者を追加</button>
+    <noscript><button type="submit" class="btn">絞り込む</button></noscript>
+  </form>
+</header>
+<div class="body wbody">
+  <div class="selhide" id="sel-hidden" role="status" hidden><span><b id="sel-hidden-name"></b> は今の絞り込みでは表示されていません</span><a class="btn sm" href="/streamers" id="sel-hidden-clear">絞り込みを解除</a></div>
+  <div class="sr-only" id="reorder-live" aria-live="polite"></div>
+  <div class="wv{{ ' open' if panel }}" id="wv">
+    <div class="lv stk" data-region="streamers" data-src="/partials/streamers{{ '?' ~ L.query if L.query }}" data-on="streamers sessions">{% include "app/partials/streamer_list.html" %}</div>
+    <aside class="pane stk" id="pane" aria-labelledby="panel-title"{% if not panel %} hidden{% endif %}>
+      <a class="btn sm back" href="/streamers{{ '?' ~ L.query if L.query }}" data-panel-close>{{ ui.icon("back") }}配信者一覧</a>
+      <div id="panel-region"{% if panel %} data-region="panel" data-src="{{ panel.src }}" data-on="streamers sessions history speech"{% endif %}>{% if panel %}{% include "app/partials/streamer_panel.html" %}{% endif %}</div>
+    </aside>
+  </div>
+</div>
+{% endblock %}
+{% block dialogs %}
+<dialog class="dlg" id="add-dialog" aria-labelledby="sa-title">
+  <form method="dialog" id="add-form" novalidate>
+    <div class="dc">
+      <h2 id="sa-title">配信者を追加</h2>
+      <div class="fld"><label for="sa-platform">サービス</label>
+        <select class="sel" id="sa-platform" name="platform"><option value="tiktok">TikTok</option><option value="twitcasting">ツイキャス</option></select></div>
+      <div class="fld"><label for="sa-id">ユーザーID または プロフィールURL</label>
+        <input class="inp" id="sa-id" name="identifier" type="text" autocomplete="off" spellcheck="false" aria-describedby="sa-hint sa-detected sa-err">
+        <p class="hp" id="sa-hint">TikTok：ID・@ID・https://www.tiktok.com/@ID　ツイキャス：ID・https://twitcasting.tv/ID。URLならサービスを合わせます。</p>
+        <p class="hp" id="sa-detected" aria-live="polite"></p></div>
+      <div class="fld"><label for="sa-name">表示名（任意・100文字以内）</label>
+        <input class="inp" id="sa-name" name="display_name" type="text" maxlength="100" autocomplete="off"></div>
+      <label class="ts"><input type="checkbox" role="switch" id="sa-mon" checked><span class="tr" aria-hidden="true"></span><span class="tl">監視する</span></label>
+      <label class="ts"><input type="checkbox" role="switch" id="sa-rec" checked><span class="tr" aria-hidden="true"></span><span class="tl">自動録画（コメント収集も同時に有効）</span></label>
+      <div class="ferr" id="sa-err" role="alert"></div>
+    </div>
+    <div class="df"><button type="submit" class="btn pri" id="sa-submit">追加する</button><button type="button" class="btn" data-close>キャンセル</button></div>
+  </form>
+</dialog>
+<dialog class="dlg" id="edit-dialog" aria-labelledby="se-title">
+  <form method="dialog" id="edit-form" novalidate>
+    <div class="dc">
+      <h2 id="se-title">アカウントを編集</h2>
+      <p class="hp" id="se-target"></p>
+      <div class="fld"><label for="se-name">表示名（100文字以内）</label>
+        <input class="inp" id="se-name" name="display_name" type="text" maxlength="100" autocomplete="off"></div>
+      <label class="ts"><input type="checkbox" role="switch" id="se-mon"><span class="tr" aria-hidden="true"></span><span class="tl">監視する</span></label>
+      <label class="ts"><input type="checkbox" role="switch" id="se-rec"><span class="tr" aria-hidden="true"></span><span class="tl">自動録画（コメント収集も同時に有効）</span></label>
+      <p class="hp">監視がOFFの間は自動録画を変えられません（設定値は残ります）。</p>
+      <div class="ferr" id="se-err" role="alert"></div>
+    </div>
+    <div class="df"><button type="submit" class="btn pri" id="se-submit">保存する</button><button type="button" class="btn" data-close>キャンセル</button></div>
+  </form>
+</dialog>
+<dialog class="dlg" id="profile-dialog" aria-labelledby="pn-title">
+  <form method="dialog" id="profile-form" novalidate>
+    <div class="dc">
+      <h2 id="pn-title">配信者を作成</h2>
+      <p class="hp" id="pn-target"></p>
+      <div class="fld"><label for="pn-name">配信者名（100文字以内）</label>
+        <input class="inp" id="pn-name" name="name" type="text" maxlength="100" autocomplete="off"></div>
+      <div class="ferr" id="pn-err" role="alert"></div>
+    </div>
+    <div class="df"><button type="submit" class="btn pri" id="pn-submit">保存する</button><button type="button" class="btn" data-close>キャンセル</button></div>
+  </form>
+</dialog>
+<audio id="sample-player" preload="none" hidden></audio>
+{% endblock %}

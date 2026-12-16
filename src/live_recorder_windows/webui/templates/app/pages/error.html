@@ -1,0 +1,8 @@
+{% extends "app/layout/app.html" %}
+{% block page %}error{% endblock %}
+{% block main %}
+<header class="head"><div><h1>{{ shell.title }}</h1><p class="sub num">{{ code }}</p></div></header>
+<div class="body">
+  <div class="empty"><b>{{ message }}</b><a class="btn" href="/">ホームへ</a></div>
+</div>
+{% endblock %}

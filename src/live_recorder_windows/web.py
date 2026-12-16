@@ -920,23 +920,21 @@ class Web:
         self.env.globals["health_services"] = health_services
         self.env.filters["dt_recent"] = self.dt_recent
         app = service.app
+        # 新しい画面（webui/pages.py）の ES モジュールは相対 import で読み合うため、版ごとの URL から配る。
+        app.mount(f"/static/v-{self.asset_v}", StaticFiles(directory=ROOT / "static"), name="static-versioned")
         app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
+        # ホーム・配信者・設定と、S6 で作り直す録画・検索・システムの入口は webui/pages.py（ゼロベース再設計 R1）。
+        from .webui.pages import Pages
+        self.pages = Pages(self)
         for path, handler in {
-            "/": self.dashboard, "/streamers": self.streamers_page, "/recordings": self.recordings,
-            "/streamers/{streamer_id}": self.streamer_detail_page,
-            "/streamers/profiles/{profile_id}": self.profile_page,
-            "/partials/streamers/profiles/{profile_id}/panel": self.partial_profile_panel,
-            "/partials/streamers/{streamer_id}/panel": self.partial_streamer_panel,
-            "/search": self.subtitle_search_page,
             "/recordings/{session_id}/timeline": self.recording_timeline,
             "/recordings/{session_id}/logs": self.recording_logs,
-            "/system": self.system, "/system/logs": self.logs_page, "/settings": self.settings_page,
+            "/system/logs": self.logs_page,
             "/recordings/{session_id}": self.recording_detail,
-            "/partials/dashboard/{region}": self.partial, "/partials/live-metrics": self.partial_live_metrics,
+            "/partials/live-metrics": self.partial_live_metrics,
             "/partials/shell/side": self.partial_shell_side,
             "/partials/recordings": self.partial_recordings,
             "/partials/recordings/{session_id}": self.partial_recording_detail,
-            "/partials/streamers": self.partial_streamers,
             "/partials/search": self.partial_subtitle_search,
             "/partials/recordings/{session_id}/timeline": self.partial_timeline,
             "/partials/recordings/{session_id}/timeline/status": self.partial_timeline_status,

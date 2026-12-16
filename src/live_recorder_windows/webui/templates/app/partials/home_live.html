@@ -1,0 +1,26 @@
+{% import "app/components/ui.html" as ui %}
+{# 録画中：録画とコメントは独立した状態として列を分ける（U-K2）。0件のときは見出しだけ残さず区画を隠す。 #}
+<div class="sect" data-count="{{ live|length }}"{% if not live %} hidden{% endif %}>
+  <h2 id="live-title">録画中<span class="n num">{{ live|length }}</span></h2>
+  <div class="colh g-live" aria-hidden="true"><span>配信者</span><span>録画</span><span>コメント</span><span class="r">経過</span><span class="r">サイズ</span><span class="r">コメント数</span><span></span></div>
+  <ul class="stack" aria-labelledby="live-title">
+    {% for l in live %}
+    {% set name = l.who.full %}
+    <li class="sc g-live" data-session="{{ l.id }}">
+      <div class="who">{{ ui.avatar(l.who.avatar) }}<div class="who-t">
+        {% if l.registered %}<a class="nm" href="/recordings/{{ l.id }}">{{ name }}</a>{% else %}<b class="nm">{{ name }}</b>{% endif %}
+        <small>{{ l.service }}・{{ l.mode }}{% if l.title %}　{{ l.title }}{% endif %}{% if l.broadcast_ended %}・配信終了{% endif %}</small>
+      </div></div>
+      <span>{{ ui.badge({"recording": "rec", "stopping": "warn"}.get(l.recording.code, "idle"), l.recording.label, l.recording.code == "recording") }}</span>
+      <span>{{ ui.badge({"collecting": "cmt", "failed": "warn"}.get(l.comment.code, "idle"), l.comment.label, l.comment.code == "collecting") }}</span>
+      <span class="num r strong">{% if l.receiving %}<span data-elapsed-from="{{ l.started }}">{{ l.elapsed|hms }}</span>{% else %}—{% endif %}</span>
+      <span class="num r" data-live-size="{{ l.id }}">{{ l.size_bytes|size }}</span>
+      <span class="num r" data-live-comments="{{ l.id }}">{{ l.comments|num }}</span>
+      <span class="acts">
+        {% if l.watch %}<a class="btn sm" href="{{ l.watch }}" target="_blank" rel="noopener noreferrer" aria-label="{{ name }}の配信ページを{{ l.service }}で開く（新しいタブ）">配信ページ <span aria-hidden="true">↗</span></a>{% endif %}
+        {% if l.stopping %}<span class="hp">停止処理中</span>{% else %}<button type="button" class="btn sm dng" data-stop="{{ l.id }}" data-name="{{ name }}" aria-label="{{ name }}の録画を停止">停止…</button>{% endif %}
+      </span>
+    </li>
+    {% endfor %}
+  </ul>
+</div>

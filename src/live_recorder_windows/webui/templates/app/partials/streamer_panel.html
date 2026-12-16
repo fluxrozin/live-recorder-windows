@@ -1,0 +1,161 @@
+{% import "app/components/ui.html" as ui %}
+{# 統合詳細パネル（UI §8.1.3・§8.1.4）：見出し→操作→目次→統計→アカウント→録画→常連→時間帯→声のプロファイル→声のサンプル。
+   説明の文は置かず、操作はボタン・選択欄だけ。 #}
+{% if not panel %}
+<div class="empty" data-panel-gone><b>{{ gone }}</b><button type="button" class="btn sm" data-panel-close>選択を外す</button></div>
+{% else %}
+{% set P = panel %}
+<div class="pn" data-panel-key="{{ P.key }}" data-url="{{ P.url }}" data-name="{{ P.name }}" data-selected="{{ P.selected or '' }}" data-kind="{{ P.kind }}"{% if P.profile %} data-profile="{{ P.profile.id }}"{% endif %}>
+  <div class="pn-h">
+    {{ ui.avatar(P.avatar, "lg") }}
+    <div class="pn-ht"><h2 id="panel-title" tabindex="-1">{{ P.name }}</h2>
+      <div class="sub">アカウント {{ P.account_count }}{% if P.live %}　{{ ui.badge("live", "配信中", True) }}{% endif %}{% if P.recording %}　{{ ui.badge("rec", "録画中", True) }}{% endif %}</div></div>
+    <button type="button" class="btn sm ic" data-panel-close aria-label="詳細を閉じる">{{ ui.icon("x") }}</button>
+  </div>
+  <div class="pn-a">
+    <a class="btn pri sm" href="{{ P.history_url }}">録画一覧で見る</a>
+    {% if P.profile %}<button type="button" class="btn sm" data-profile-rename="{{ P.profile.id }}">名前を変更…</button>{% endif %}
+    <span class="sp"></span>
+    {% if P.profile %}
+    {% call ui.menu(P.name ~ " のその他の操作", "pm-" ~ P.key) %}<button type="button" class="danger" data-profile-delete="{{ P.profile.id }}" data-samples="{{ P.delete.samples }}" data-accounts="{{ P.delete.accounts }}" data-recordings="{{ P.delete.recordings }}">配信者を削除…</button>{% endcall %}
+    {% else %}
+    {% set a = P.accounts[0] %}
+    {% call ui.menu(P.name ~ " のその他の操作", "pm-" ~ P.key) %}<button type="button" data-edit="{{ a.id }}">アカウントを編集</button><hr><button type="button" class="danger" data-delete="{{ a.id }}">アカウントを削除…</button>{% endcall %}
+    {% endif %}
+  </div>
+  <span class="ferr" data-notice="panel" role="status"></span>
+  <nav class="secnav stk-in" aria-label="このパネルの目次">{% for t in P.toc %}<a href="#pn-{{ t.id }}" data-toc="{{ t.id }}">{{ t.label }}</a>{% endfor %}</nav>
+
+  <div class="pstats" id="pn-ov" role="group" aria-label="概要">
+    {% for s in P.stats %}<div><small>{{ s.label }}</small><b class="num">{{ s.value }}</b></div>{% endfor %}
+  </div>
+
+  <section class="cardx" id="pn-acc" aria-labelledby="pn-acc-t">
+    <h3 id="pn-acc-t">アカウント<span class="n num">{{ P.accounts|length }}</span>
+      {% if P.linkable %}<span class="h-r"><select class="sel sm" id="pn-add-account" aria-label="追加するアカウント"><option value="">アカウントを追加…</option>{% for s in P.linkable %}<option value="{{ s.id }}">{{ s.label }}</option>{% endfor %}</select><button type="button" class="btn sm" data-profile-add="{{ P.profile.id }}">追加</button></span>{% endif %}
+    </h3>
+    {% for a in P.accounts %}
+    <div class="acc2{{ ' sel' if a.id == P.selected }}" data-sid="{{ a.id }}" data-name="{{ a.name }}" data-mon="{{ 'true' if a.monitoring else 'false' }}" data-rec="{{ 'true' if a.recording else 'false' }}" data-auto="{{ 'true' if a.auto_open else 'false' }}">
+      <span class="svc {{ a.platform }}" aria-hidden="true">{{ {"tiktok": "TT", "twitcasting": "TC"}.get(a.platform, a.platform[:2]|upper) }}</span>
+      <div class="acc-t"><b>{{ a.service }}・{{ a.name }} <span class="mute">@{{ a.nid }}</span>{% if not a.listed %} {{ ui.tag("一覧から削除済み") }}{% endif %}</b>
+        <small class="num">確認 {% if a.checked.iso %}<time datetime="{{ a.checked.iso }}" title="{{ a.checked.title }}" class="{{ 'stale' if a.checked.stale }}" data-checked>{{ a.checked.text }}</time>{% else %}<span data-checked>未確認</span>{% endif %}・録画 {{ a.sessions|num }}件{% if a.reason %}・<span class="why">{{ a.reason }}</span>{% endif %}</small></div>
+      {{ ui.state_badge(a.state) }}
+      <div class="row2">
+        {% if a.listed %}
+        {{ ui.toggle("mon", a.id, a.monitoring, "監視", a.name ~ "（" ~ a.service ~ "）の監視") }}
+        {{ ui.toggle("rec", a.id, a.recording, "自動録画", a.name ~ "（" ~ a.service ~ "）の自動録画（コメント収集含む）", not a.monitoring, "監視OFFの間は変えられません") }}
+        <span class="sp"></span>
+        <span{% if not a.monitoring %} title="監視OFFのため確認できません"{% endif %}><button type="button" class="btn sm" data-check="{{ a.id }}"{{ ' disabled' if not a.monitoring }} aria-label="{{ a.name }}（{{ a.service }}）を今すぐ確認">今すぐ確認</button></span>
+        {% if a.watch %}<a class="btn sm" href="{{ a.watch }}" target="_blank" rel="noopener noreferrer" aria-label="{{ a.name }}の配信ページを{{ a.service }}で開く（新しいタブ）">配信ページ <span aria-hidden="true">↗</span></a>{% endif %}
+        {% call ui.menu(a.name ~ "（" ~ a.service ~ "）のその他の操作", "am-" ~ a.id) %}<button type="button" data-edit="{{ a.id }}">編集</button>{% if P.profile %}<button type="button" data-profile-unlink="{{ a.id }}" data-account-name="{{ a.name }}">結び付けを解除…</button>{% endif %}<hr><button type="button" class="danger" data-delete="{{ a.id }}">削除…</button>{% endcall %}
+        {% else %}
+        <span class="sp"></span>
+        {% if P.profile %}<button type="button" class="btn sm" data-profile-unlink="{{ a.id }}" data-account-name="{{ a.name }}">結び付けを解除…</button>{% endif %}
+        {% endif %}
+      </div>
+    </div>
+    {% endfor %}
+    {% for s in P.suggestions %}
+    <div class="sugg">{{ ui.tag("同じ配信者かも", "a") }}<span>{{ s.name }}（{{ s.service }}・@{{ s.nid }}）</span><button type="button" class="btn sm" data-profile-link="{{ P.profile.id }}" data-streamer="{{ s.id }}" aria-label="{{ s.name }}（{{ s.service }}）を結び付ける">結び付ける</button></div>
+    {% endfor %}
+    {% if not P.profile %}
+    {% set a = P.accounts[0] %}
+    <div class="sugg plain">
+      <span>配信者：未所属</span><span class="sp"></span>
+      <button type="button" class="btn sm" data-profile-create="{{ a.id }}" data-account-name="{{ a.name }}">配信者を作成…</button>
+    </div>
+    {% if P.profiles %}
+    <div class="sugg plain"><select class="sel sm" id="pn-link-profile" aria-label="結び付ける配信者"><option value="">既存の配信者に追加…</option>{% for item in P.profiles %}<option value="{{ item.id }}">{{ item.name }}</option>{% endfor %}</select><button type="button" class="btn sm" data-profile-link-selected="{{ a.id }}">結び付ける</button></div>
+    {% endif %}
+    {% for item in P.hints %}
+    <div class="sugg">{{ ui.tag("同じ配信者かも", "a") }}<span>{{ item.name }}</span><button type="button" class="btn sm" data-profile-link="{{ item.id }}" data-streamer="{{ a.id }}" aria-label="配信者「{{ item.name }}」に結び付ける">結び付ける</button></div>
+    {% endfor %}
+    {% endif %}
+  </section>
+
+  <section class="cardx" id="pn-rec" aria-labelledby="pn-rec-t">
+    <h3 id="pn-rec-t">録画<span class="n num">{{ P.recent|length }}</span></h3>
+    {% if P.recent %}
+    <div class="prow h" aria-hidden="true"><span>タイトル</span><span>開始</span><span class="r">長さ</span><span class="r">サイズ</span><span>工程</span></div>
+    <ul class="plist" aria-labelledby="pn-rec-t">{% for r in P.recent %}<li><a class="prow" href="/recordings/{{ r.id }}"><b class="clip">{{ r.title }}{% if r.live %} {{ ui.badge("rec", "録画中", True, "inl") }}{% endif %}</b><span class="num mute">{{ r.started }}</span><span class="num r">{{ r.duration }}</span><span class="num r">{{ r.size }}</span>{{ ui.pipeline(r.pipeline) }}</a></li>{% endfor %}</ul>
+    {% else %}<p class="none">録画はまだありません</p>{% endif %}
+  </section>
+
+  {% if P.regulars %}
+  <section class="cardx" id="pn-reg" aria-labelledby="pn-reg-t">
+    <h3 id="pn-reg-t">常連<span class="h-r hp">コメントした配信回数{% if P.regulars_of %}・{{ P.regulars_of }}{% endif %}</span></h3>
+    <ul class="plist regs">{% for p in P.regulars[:5] %}<li><a class="reg" href="{{ p.href }}" title="{% if p.author_id %}@{{ p.author_id }}・{% endif %}コメント {{ p.count|num }}件"><span class="clip">{{ p.name }}</span><span class="num mute">{{ p.sessions|num }}回</span></a></li>{% endfor %}</ul>
+    {% if P.regulars|length > 5 %}
+    <details class="more" data-view-id="regs-{{ P.key }}"><summary class="btn sm sub"><span class="w-c">上位{{ P.regulars|length }}人を見る</span><span class="w-o">上位5人に戻す</span></summary>
+      <ul class="plist regs">{% for p in P.regulars[5:] %}<li><a class="reg" href="{{ p.href }}" title="コメント {{ p.count|num }}件"><span class="clip">{{ p.name }}</span><span class="num mute">{{ p.sessions|num }}回</span></a></li>{% endfor %}</ul></details>
+    {% endif %}
+  </section>
+  {% endif %}
+
+  {% if P.heat %}
+  <section class="cardx" id="pn-heat" aria-labelledby="pn-heat-t">
+    <h3 id="pn-heat-t" title="終了した録画を1時間ごとに数えます。同じ日・同じ時間帯の重なりは1回">録画の時間帯<span class="h-r hp">{{ P.heat.peak }}</span></h3>
+    <table class="heat">
+      <caption class="sr-only">曜日と時間帯ごとの録画回数。同じ日・同じ時間帯の重なりは1回。</caption>
+      <thead><tr><td></td>{% for h in range(24) %}<th scope="col"><span aria-hidden="true">{{ h if h % 6 == 0 else "" }}</span><span class="sr-only">{{ h }}時台</span></th>{% endfor %}</tr></thead>
+      <tbody>{% for row in P.heat.rows %}<tr><th scope="row"><span aria-hidden="true">{{ row.day }}</span><span class="sr-only">{{ row.day }}曜</span></th>{% for c in row.cells %}<td class="l{{ c.level }}" title="{{ c.label }}"><span class="sr-only">{{ c.label }}</span></td>{% endfor %}</tr>{% endfor %}</tbody>
+    </table>
+    <div class="hfoot hp"><span class="lg">少ない<span aria-hidden="true">{% for l in range(5) %}<i class="l{{ l }}"></i>{% endfor %}</span>多い</span></div>
+  </section>
+  {% endif %}
+
+  {% if P.voice %}
+  {% set V = P.voice %}
+  <section class="cardx" id="pn-voice" aria-labelledby="pn-voice-t">
+    <h3 id="pn-voice-t">声のプロファイル {{ ui.badge(V.status.tone, V.status.label) }}</h3>
+    <div class="vnums"><span>サンプル <b class="num">{{ V.total|num }}</b></span><span>出典の録画 <b class="num">{{ V.recordings|num }}</b></span><span>発話の合計 <b class="num">{{ V.speech }}</b></span></div>
+    {% if V.stale %}<div class="sugg plain">{{ ui.tag("旧モデル " ~ (V.stale|num) ~ "件", "w") }}<span class="hp">図と照合には使いません</span><span class="sp"></span><button type="button" class="btn sm" data-profile-reextract="{{ P.profile.id }}" aria-label="出典の録画から取り直す">取り直す</button></div>{% endif %}
+    {% if V.needs_samples %}<div class="sugg plain"><span class="hp">サンプルは録画の作業パネルから登録します</span><span class="sp"></span><a class="btn sm" href="{{ P.history_url }}">録画を開く</a></div>{% endif %}
+    {% if V.map %}{% set M = V.map %}
+    <div class="vm" aria-labelledby="vm-t-{{ P.key }}">
+      <div class="vm-h"><b id="vm-t-{{ P.key }}">声のサンプルの分布</b>{% for b in M.badges %}{{ ui.tag(b.text, b.tone) }}{% endfor %}</div>
+      {% if not M.ok %}
+      <p class="hp">分布図は現在のモデルのサンプル{{ M.map_min }}件から（いま{{ M.current|num }}件）</p>
+      {% else %}
+      <figure>
+        <svg class="vm-svg" viewBox="0 0 {{ M.width }} {{ M.height }}" role="group" aria-labelledby="vm-st-{{ P.key }}" aria-describedby="vm-sd-{{ P.key }}">
+          <title id="vm-st-{{ P.key }}">声のサンプルの分布図</title><desc id="vm-sd-{{ P.key }}">{{ M.summary }}</desc>
+          <line class="vm-ax" x1="0" y1="{{ M.center.y }}" x2="{{ M.width }}" y2="{{ M.center.y }}"/><line class="vm-ax" x1="{{ M.center.x }}" y1="0" x2="{{ M.center.x }}" y2="{{ M.height }}"/>
+          {% for pt in M.points %}<g class="vm-pt k{{ pt.cat }}" role="img" aria-label="{{ pt.label }}"><title>{{ pt.label }}</title>{% if pt.rare %}<circle class="vm-ring" cx="{{ pt.x }}" cy="{{ pt.y }}" r="{{ pt.ring }}"/>{% endif %}<circle cx="{{ pt.x }}" cy="{{ pt.y }}" r="{{ pt.r }}"/></g>{% endfor %}
+          <g class="vm-c" role="img" aria-label="プロファイルの中心（サンプルの重心）"><title>プロファイルの中心（サンプルの重心）</title><path d="{{ M.cross }}"/></g>
+        </svg>
+        <figcaption class="vm-key hp"><span><i class="vm-dot" aria-hidden="true"></i>サンプル（大きさは発話の長さ）</span>{% if M.rare %}<span title="似た発話を登録すると印は消えます。"><i class="vm-rdot" aria-hidden="true"></i>珍しい声<span class="sr-only">。似た発話を登録すると印は消えます。</span></span>{% endif %}<span><i class="vm-cdot" aria-hidden="true">＋</i>中心</span></figcaption>
+      </figure>
+      <svg class="vm-band" viewBox="0 0 100 10" preserveAspectRatio="none" role="img" aria-label="出典の録画ごとの件数の割合">{% for b in M.band %}<rect class="k{{ b.cat }}" x="{{ b.x }}" width="{{ b.w }}" height="10"/>{% endfor %}</svg>
+      <ul class="vm-lg" aria-label="出典の録画ごとの件数">{% for s in M.legend %}<li><i class="k{{ s.cat }}" aria-hidden="true"></i><span>{{ s.source }}</span><span class="num mute">{{ s.count }}</span></li>{% endfor %}</ul>
+      {% if M.bias %}<p class="hp">ほかの録画の発話も登録すると偏りが減ります</p>{% endif %}
+      {% if not M.rare_judged %}<p class="hp">「珍しい声」の印には、現在のモデルのサンプルが{{ M.rare_min }}件以上必要です。</p>{% endif %}
+      {% endif %}
+    </div>
+    {% endif %}
+  </section>
+
+  {% if P.samples %}
+  {% macro sample(s, pid) %}<li class="smpl"{% if s.verified %} title="確認 {{ s.verified }}"{% endif %}>
+    {% if s.available %}<button type="button" class="btn sm ic pl" data-sample-play="{{ s.id }}" aria-pressed="false" aria-label="サンプルを試聴">{{ ui.icon("play") }}</button>{% else %}<span class="pl-e" aria-hidden="true"></span>{% endif %}
+    <div><span class="num">{{ s.when }}</span>{% if s.service %}・{{ s.service }}{% endif %}{% if not s.current %} {{ ui.tag("旧モデル", "w") }}{% endif %}{% if not s.available %} {{ ui.tag("出典なし") }}{% endif %}<small class="num">{{ s.where }}</small></div>
+    {% if s.href %}<a class="btn sm" href="{{ s.href }}" aria-label="出典の録画のタイムラインを開く">開く</a>{% else %}<span></span>{% endif %}
+    <button type="button" class="btn sm ic" data-sample-delete="{{ s.id }}" data-profile="{{ pid }}" aria-label="サンプルを削除">{{ ui.icon("x") }}</button>
+  </li>{% endmacro %}
+  <section class="cardx" id="pn-smp" aria-labelledby="pn-smp-t">
+    <h3 id="pn-smp-t">声のサンプル<span class="n num">{{ P.samples|length }}</span>{% if V.stale %}<span class="h-r">{{ ui.tag("旧モデル " ~ (V.stale|num) ~ "件", "w") }}<button type="button" class="btn sm" data-profile-reextract="{{ P.profile.id }}" aria-label="旧モデルのサンプルを出典の録画から取り直す">取り直す</button></span>{% endif %}</h3>
+    <ul class="plist">{% for s in P.samples[:P.sample_head] %}{{ sample(s, P.profile.id) }}{% endfor %}</ul>
+    {% if P.samples|length > P.sample_head %}
+    <details class="more" data-view-id="smp-{{ P.key }}"><summary class="btn sm sub"><span class="w-c">残り{{ (P.samples|length - P.sample_head)|num }}件を表示</span><span class="w-o">残りを隠す</span></summary>
+      <ul class="plist">{% for s in P.samples[P.sample_head:] %}{{ sample(s, P.profile.id) }}{% endfor %}</ul></details>
+    {% endif %}
+  </section>
+  {% endif %}
+  {% else %}
+  <section class="cardx" id="pn-voice" aria-labelledby="pn-voice-t">
+    <h3 id="pn-voice-t">声のプロファイル</h3>
+    <div class="sugg plain"><span class="hp">声のプロファイルは配信者を作成すると使えます</span><span class="sp"></span><button type="button" class="btn sm" data-profile-create="{{ P.accounts[0].id }}" data-account-name="{{ P.accounts[0].name }}">配信者を作成…</button></div>
+  </section>
+  {% endif %}
+</div>
+{% endif %}

@@ -1,0 +1,28 @@
+{% import "app/components/ui.html" as ui %}
+{# 要対応：深刻度順の InfoBar。初回（登録も録画もない）は同じ位置に「はじめに」の手順を出す。 #}
+{% set open_steps = (attention.setup or [])|rejectattr("done")|list %}
+<div class="sect">
+  {% if attention.setup %}
+  <h2 id="attention-title">はじめに<span class="n num">{{ open_steps|length }}</span></h2>
+  <ol class="steps">
+    {% for s in attention.setup %}
+    <li class="step{{ ' done' if s.done }}">
+      <span class="step-i" aria-hidden="true">{{ "✓" if s.done else loop.index }}</span>
+      <div><b>{{ s.title }}</b>{% if s.detail %}<small>{{ s.detail }}</small>{% endif %}</div>
+      <span class="step-a">
+        {% if s.prepare_packs %}<button type="button" class="btn sm pri" data-setup-prepare="{{ s.prepare_packs|join(',') }}">準備を始める</button>{% endif %}
+        <a class="btn sm{{ ' pri' if s.primary and not s.done }}" href="{{ s.href }}">{{ s.label }}</a>
+      </span>
+    </li>
+    {% endfor %}
+  </ol>
+  {% if attention.entries %}<div class="stack">{% for a in attention.entries %}{{ ui.infobar(a.level, a.title, a.detail, a.links) }}{% endfor %}</div>{% endif %}
+  {% else %}
+  <h2 id="attention-title">要対応<span class="n num">{{ attention.entries|length }}</span></h2>
+  {% if attention.entries %}
+  <div class="stack">{% for a in attention.entries %}{{ ui.infobar(a.level, a.title, a.detail, a.links) }}{% endfor %}</div>
+  {% else %}
+  <p class="none">対応が必要なことはありません</p>
+  {% endif %}
+  {% endif %}
+</div>

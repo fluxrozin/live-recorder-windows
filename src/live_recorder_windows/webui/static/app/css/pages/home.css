@@ -1,0 +1,23 @@
+/* ホーム：録画中・要対応・最近の録画の3段。 */
+.instant { align-self: flex-end; }
+.instant .inp { width: 300px; }
+.instant .ferr { flex-basis: 100%; text-align: right; }
+.g-live { grid-template-columns: minmax(0, 1fr) 150px 130px 76px 80px 76px 190px; }
+.g-rec { grid-template-columns: minmax(0, 1.4fr) 130px 80px 86px 76px 130px; }
+.g-rec > .num, .g-live > .num { font-size: 13px; }
+.steps { display: grid; gap: 4px; }
+.step { display: grid; grid-template-columns: 24px minmax(0, 1fr) auto; align-items: center; gap: 12px; min-height: 60px; padding: 10px 16px; border: 1px solid var(--stroke); border-radius: var(--r-c); background: var(--card); }
+.step small { display: block; color: var(--sub); font-size: 12.5px; }
+.step-i { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; border: 1.5px solid var(--acc); color: var(--acc); font-size: 12px; font-weight: 700; }
+.step.done .step-i { background: var(--ok); border-color: var(--ok); color: #fff; }
+.step.done b { color: var(--sub); font-weight: 400; }
+.step-a { display: flex; gap: 6px; }
+@media (max-width: 1360px) {
+  .g-live { grid-template-columns: minmax(0, 1fr) 120px 120px 70px 76px 70px 170px; }
+  .g-rec { grid-template-columns: minmax(0, 1.4fr) 100px 70px 80px 64px 120px; }
+}
+@media (max-width: 1180px) {
+  .g-live { grid-template-columns: minmax(0, 1fr) 110px 110px 64px 0 0 160px; }
+  .g-live > :nth-child(5), .g-live > :nth-child(6) { visibility: hidden; overflow: hidden; }
+  .instant .inp { width: 220px; }
+}

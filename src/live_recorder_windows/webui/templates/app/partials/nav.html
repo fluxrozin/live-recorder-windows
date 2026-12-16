@@ -1,0 +1,6 @@
+{% import "app/components/ui.html" as ui %}
+<ul>
+  {% for n in shell.nav %}
+  <li><a class="nav-a" href="{{ n.href }}"{% if n.current %} aria-current="page"{% endif %}>{{ ui.icon(n.key) }}<span class="nav-l">{{ n.label }}</span>{% if n.count is not none %}<span class="nav-c num" aria-label="{{ n.count|num }}件">{{ n.count|num }}</span>{% endif %}</a></li>
+  {% endfor %}
+</ul>

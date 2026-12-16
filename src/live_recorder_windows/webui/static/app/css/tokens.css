@@ -1,0 +1,54 @@
+/* Z3 静穏 Fluent 第2版のトークン（design-system §2・ゼロベース再設計 R1）。色・寸法はここだけで決める。 */
+:root {
+  --mica: #EEF1F4;      /* 窓の地（サイドバーの背後） */
+  --layer: #FBFBFB;     /* 内容の面 */
+  --card: #FFFFFF;
+  --stroke: #E3E5E8;
+  --stroke-2: #EDEEF0;
+  --ink: #1A1A1A;
+  --sub: #5F6368;
+  --mute: #8C9096;
+  --acc: #005FB8;
+  --acc-h: #0A6CC6;
+  --acc-bg: #E6F0FA;
+  --live: #0F7B3F;
+  --rec: #C42B1C;
+  --cmt: #0063B1;
+  --ok: #0F7B0F;
+  --warn: #9D5D00;
+  --warn-bg: #FFF4CE;
+  --err: #C42B1C;
+  --err-bg: #FDE7E9;
+  --info-bg: #EEF4FB;
+  --nav-on: #E3E6EA;
+  --pill: #E5E8EC;
+  --hover: rgba(0, 0, 0, .035);
+  --press: rgba(0, 0, 0, .06);
+  --line-in: #8A8F96;   /* 入力欄の下線 */
+  --focus: #1A1A1A;
+
+  --r-s: 4px;
+  --r: 5px;
+  --r-c: 8px;
+  --side-w: 260px;
+  --pane-w: 628px;
+  --gap: 20px;
+  --pad-x: 40px;
+
+  --font-win: "Segoe UI Variable Text", "Segoe UI", "Yu Gothic UI", "Meiryo UI", sans-serif;
+  --font-noto: "Noto Sans JP", "Yu Gothic UI", sans-serif;
+  --font-d: "Segoe UI Variable Display", "Segoe UI", "Yu Gothic UI", sans-serif;
+  --shadow-pane: 0 2px 6px rgba(0, 0, 0, .06), 0 8px 24px rgba(0, 0, 0, .05);
+  --shadow-dlg: 0 8px 16px rgba(0, 0, 0, .14), 0 32px 64px rgba(0, 0, 0, .18);
+  --t-fast: 120ms;
+  --t-move: 160ms;
+
+  /* 頭文字アバター8色（白文字で 4.5:1 以上、旧 UI と同じ値） */
+  --av-0: #1F4B99; --av-1: #0F6B4C; --av-2: #7A3E12; --av-3: #6B1D4A;
+  --av-4: #1D4E5F; --av-5: #3F3A8C; --av-6: #5C3B16; --av-7: #14362B;
+  /* 声の分布図の出典の色（8本＋その他） */
+  --k-0: #0063B1; --k-1: #8764B8; --k-2: #00838F; --k-3: #B4009E;
+  --k-4: #CA5010; --k-5: #498205; --k-6: #5C2E91; --k-7: #8E562E; --k-other: #A9ADB3;
+  /* 時間帯の濃淡（空＋4段） */
+  --h-0: #E8EAED; --h-1: #CFE2F3; --h-2: #8DBBE3; --h-3: #3A86C8; --h-4: #005FB8;
+}

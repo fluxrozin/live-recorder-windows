@@ -1,0 +1,22 @@
+{% import "app/components/ui.html" as ui %}
+{# 最近の録画：新しい順に5件。工程の丸で手を入れる録画が分かる（「次の操作」の列は置かない）。行全体が録画詳細へ。 #}
+<div class="sect">
+  <h2 id="recent-title">最近の録画<span class="h-r"><a class="btn sm sub" href="/recordings">すべての録画を表示</a></span></h2>
+  {% if recent %}
+  <div class="colh g-rec" aria-hidden="true"><span>タイトル・配信者</span><span>開始</span><span class="r">長さ</span><span class="r">サイズ</span><span class="r">コメント</span><span title="録画・コメント・文字起こし・ASS・SRT">工程</span></div>
+  <ul class="stack" aria-labelledby="recent-title">
+    {% for r in recent %}
+    <li><a class="sc g-rec" href="/recordings/{{ r.id }}">
+      <div class="who">{{ ui.avatar(r.who.avatar) }}<div class="who-t"><b class="nm">{{ r.title }}{% if r.live %} {{ ui.badge("rec", "録画中", True, "inl") }}{% endif %}</b><small>{{ r.who.name }}・{{ r.service }}{% if r.voice_activity %}・{{ r.voice_activity }}{% endif %}</small></div></div>
+      <span class="num">{{ r.started }}</span>
+      <span class="num r">{{ r.duration }}</span>
+      <span class="num r">{{ r.size }}</span>
+      <span class="num r">{{ r.comments }}</span>
+      {{ ui.pipeline(r.pipeline) }}
+    </a></li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="none">録画はまだありません</p>
+  {% endif %}
+</div>

@@ -1,0 +1,34 @@
+{% import "app/components/ui.html" as ui %}
+{% set M = models %}
+<div class="models">
+  <p class="hp">{{ M.env }}</p>
+  {% if M.progress %}
+  <div class="scard prog">
+    <div class="s-t"><div class="nm">{{ M.progress.label }}</div><progress max="100" value="{{ M.progress.pct }}" aria-label="準備の進み具合"></progress><p class="hp num">{{ M.progress.pct }}%{% if M.progress.detail %}・{{ M.progress.detail }}{% endif %}</p></div>
+    <div class="ctl"><button type="button" class="btn sm" data-setup-cancel>中止</button></div>
+  </div>
+  {% endif %}
+  {% for p in M.packs %}
+  <label class="pack{{ ' dis' if not p.eligible }}">
+    <input type="checkbox" data-pack="{{ p.id }}"{{ ' checked' if p.checked }}{{ ' disabled' if not p.eligible }}>
+    <div><div class="nm">{{ p.label }} <span class="hp num">（{{ p.size }}）</span></div><p class="hp">{{ p.description }}</p>{% if p.reason %}<p class="hp warn-t">{{ p.reason }}</p>{% endif %}</div>
+    {{ ui.badge(p.tone, p.badge, p.tone == "run") }}
+  </label>
+  {% endfor %}
+  <div class="pack-a"><button type="button" class="btn sm pri" data-setup-prepare-selected>まとめて準備を始める</button><span class="hp">録画は準備中でも使えます</span></div>
+  <h4 class="sub-h">字幕の時刻合わせ用ランタイム（自動構築）</h4>
+  {% set rt = M.runtime %}
+  <div class="scard">
+    <div class="s-t"><div class="nm">{{ rt.label }}</div><p class="hp">{{ rt.meta }}</p>{% if rt.error %}<p class="ferr">{{ rt.error }}</p>{% endif %}</div>
+    <div class="ctl">{{ ui.badge(rt.tone, rt.badge, rt.tone == "run") }}<button type="button" class="btn sm" data-setup-component="{{ rt.name }}"{{ ' disabled' if not rt.can_build }}>{{ rt.action }}</button>{% if rt.busy %}<button type="button" class="btn sm" data-setup-cancel="{{ rt.name }}">中止</button>{% endif %}</div>
+  </div>
+  {% for g in M.groups %}
+  <h4 class="sub-h">{{ g.title }}</h4>
+  {% for m in g.rows %}
+  <div class="scard" data-model="{{ m.name }}">
+    <div class="s-t"><div class="nm">{{ m.label }}{% if m.in_use %} <span class="hp">（使用中）</span>{% endif %}</div>{% if m.note %}<p class="hp">{{ m.note }}</p>{% endif %}{% if m.progress %}<p class="hp num">{{ m.progress }}</p>{% endif %}{% if m.env %}<p class="hp">{{ m.env }}</p>{% endif %}{% if m.error %}<p class="ferr">{{ m.error }}</p>{% endif %}</div>
+    <div class="ctl">{{ ui.badge(m.tone, m.badge, m.tone == "run") }}<button type="button" class="btn sm" data-model-download="{{ m.name }}"{{ ' disabled' if not m.can_get }}>{{ m.action }}</button>{% if m.busy %}<button type="button" class="btn sm" data-setup-cancel="{{ m.name }}">中止</button>{% endif %}</div>
+  </div>
+  {% endfor %}
+  {% endfor %}
+</div>

@@ -1,0 +1,86 @@
+{% import "app/components/ui.html" as ui %}
+{% set v = "/static/v-" ~ shell.asset_v %}
+<!doctype html>
+<html lang="ja" data-font="{{ shell.font }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{{ shell.csrf }}">
+  <title>{{ shell.page_title }} | LiveRecorder</title>
+  <link id="favicon" rel="icon" type="image/svg+xml" href="{{ v }}/icons/favicon-{{ 'recording' if shell.receiving else 'monitoring' }}.svg">
+  <link rel="stylesheet" href="{{ v }}/app/css/tokens.css">
+  <link rel="stylesheet" href="{{ v }}/app/css/base.css">
+  <link rel="stylesheet" href="{{ v }}/app/css/shell.css">
+  <link rel="stylesheet" href="{{ v }}/app/css/components.css">
+  {% block styles %}{% endblock %}
+  <script type="module" src="{{ v }}/app/js/main.js"></script>
+</head>
+<body data-page="{% block page %}{% endblock %}" data-tz="{{ shell.config.tz }}" data-slow="{{ shell.config.slow }}" data-reconnect="{{ shell.config.reconnect }}" data-timeout="{{ shell.config.timeout }}" data-static="{{ v }}">
+<svg class="sprite" width="0" height="0" aria-hidden="true"><defs>
+<!-- Lucide Icons (ISC). Copyright (c) 2026 Lucide Icons and Contributors. Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted, provided that the above copyright notice and this permission notice appear in all copies. -->
+<symbol id="i-home" viewBox="0 0 24 24"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+<symbol id="i-search" viewBox="0 0 24 24"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></symbol>
+<symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
+<symbol id="i-more" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></symbol>
+<symbol id="i-users" viewBox="0 0 24 24"><path d="M18 21a8 8 0 0 0-16 0"/><circle cx="10" cy="8" r="5"/><path d="M22 20c0-3.37-2-6.5-4-8a5 5 0 0 0-.45-8.3"/></symbol>
+<symbol id="i-film" viewBox="0 0 24 24"><path d="m12.296 3.464 3.02 3.956"/><path d="M20.2 6 3 11l-.9-2.4c-.3-1.1.3-2.2 1.3-2.5l13.5-4c1.1-.3 2.2.3 2.5 1.3z"/><path d="M3 11h18v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="m6.18 5.276 3.1 3.899"/></symbol>
+<symbol id="i-pulse" viewBox="0 0 24 24"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></symbol>
+<symbol id="i-gear" viewBox="0 0 24 24"><path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915"/><circle cx="12" cy="12" r="3"/></symbol>
+<symbol id="i-play" viewBox="0 0 24 24"><path d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z"/></symbol>
+<symbol id="i-grip" viewBox="0 0 16 16"><path d="M3 5.5h10M3 8h10M3 10.5h10"/></symbol>
+<symbol id="i-folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></symbol>
+<symbol id="i-back" viewBox="0 0 24 24"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></symbol>
+</defs></svg>
+<a class="skip" href="#main">メインコンテンツへ移動</a>
+<div class="app">
+  <aside class="side" aria-label="アプリのメニュー">
+    <a class="brand" href="/" aria-label="LiveRecorder ホームへ"><img id="brand-logo" src="{{ v }}/icons/{{ 'brand-recording-pulse' if shell.receiving else 'brand-default' }}.svg" alt="" width="20" height="20"><span>LiveRecorder</span></a>
+    <nav class="nav" aria-label="主要ナビゲーション" data-region="shell-nav" data-src="/partials/shell/nav?active={{ (shell.nav|selectattr('current')|map(attribute='key')|first) or '' }}" data-on="streamers sessions history">{% include "app/partials/nav.html" %}</nav>
+    <div class="dock">
+      <div data-region="shell-dock" data-src="/partials/shell/dock" data-on="sessions dashboard speech system streamers history settings">{% with dock = shell.dock %}{% include "app/partials/dock.html" %}{% endwith %}</div>
+      <button type="button" class="btn sm wide" data-open-dialog="url-dialog">URLから録画</button>
+      <div class="dock-f"><span id="freshness" class="num" data-stale="false" aria-live="off">表示時点 {{ shell.observed }}</span></div>
+      <div class="dock-v num">v{{ shell.version }} · ポート {{ shell.port }}</div>
+    </div>
+  </aside>
+  <main class="content" id="main" tabindex="-1">
+    {% block main %}{% endblock %}
+  </main>
+</div>
+<div class="toasts" id="toasts" aria-live="polite"></div>
+
+<dialog class="dlg" id="url-dialog" aria-labelledby="url-title">
+  <form method="dialog" id="url-form" novalidate>
+    <div class="dc">
+      <h2 id="url-title">URLから録画</h2>
+      <div class="fld"><label for="url-input">配信のURL</label>
+        <input class="inp" id="url-input" name="url" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://www.tiktok.com/@…/live" aria-describedby="url-err url-note"></div>
+      <p class="hp" id="url-note">録画品質は設定に従います。コメントも同時に収集します。</p>
+      <div class="ferr" id="url-err" role="alert"></div>
+      <a class="btn sm" id="url-existing" href="/" hidden>進行中の録画を開く</a>
+    </div>
+    <div class="df"><button type="submit" class="btn pri" id="url-submit">録画を開始</button><button type="button" class="btn" data-close>キャンセル</button></div>
+  </form>
+</dialog>
+<dialog class="dlg" id="stop-dialog" role="alertdialog" aria-labelledby="stop-title" aria-describedby="stop-desc">
+  <form method="dialog" id="stop-form">
+    <div class="dc">
+      <h2 id="stop-title">録画を停止しますか？</h2>
+      <p id="stop-desc"><b id="stop-name"></b> の録画とコメント収集を停止し、ここまでの動画を確定します。</p>
+      <div class="ferr" id="stop-err" role="alert"></div>
+    </div>
+    <div class="df"><button type="submit" class="btn dngf" id="stop-submit">停止する</button><button type="button" class="btn" data-close data-initial-focus>キャンセル</button></div>
+  </form>
+</dialog>
+<dialog class="dlg" id="confirm-dialog" role="alertdialog" aria-labelledby="cf-title" aria-describedby="cf-body">
+  <form method="dialog">
+    <div class="dc">
+      <h2 id="cf-title"></h2>
+      <div id="cf-body"></div>
+    </div>
+    <div class="df"><button type="submit" class="btn" id="cf-ok" value="ok"></button><button type="button" class="btn" data-close data-initial-focus>キャンセル</button></div>
+  </form>
+</dialog>
+{% block dialogs %}{% endblock %}
+</body>
+</html>

@@ -1,0 +1,25 @@
+{% extends "app/layout/app.html" %}
+{% import "app/components/ui.html" as ui %}
+{% block page %}home{% endblock %}
+{% block styles %}<link rel="stylesheet" href="/static/v-{{ shell.asset_v }}/app/css/pages/home.css">{% endblock %}
+{% block main %}
+<header class="head">
+  <div class="head-t">
+    <h1>ホーム</h1>
+    <div data-region="head" data-src="/partials/dashboard/head" data-on="settings dashboard system streamers sessions speech">{% include "app/partials/home_head.html" %}</div>
+  </div>
+  <form class="act instant" id="instant-form" novalidate aria-label="URLから録画">
+    <label class="sr-only" for="instant-url">配信のURL</label>
+    <input class="inp" id="instant-url" name="url" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="配信のURLを貼り付け" aria-describedby="instant-err">
+    <button type="submit" class="btn pri" id="instant-submit"{{ ' disabled' if not head.available }}>録画を開始</button>
+    <span class="ferr" id="instant-err" role="alert"></span>
+    <a class="btn sm" id="instant-existing" href="/" hidden>進行中の録画を開く</a>
+  </form>
+</header>
+<div class="body">
+  <div data-region="live-metrics" data-src="/partials/live-metrics" data-on="metrics" data-json hidden></div>
+  <section id="live" aria-labelledby="live-title" data-region="live" data-src="/partials/dashboard/live" data-on="sessions dashboard">{% include "app/partials/home_live.html" %}</section>
+  <section id="attention" aria-labelledby="attention-title" data-region="attention" data-src="/partials/dashboard/attention" data-on="system dashboard speech settings streamers history sessions">{% include "app/partials/home_attention.html" %}</section>
+  <section id="recent" aria-labelledby="recent-title" data-region="recent" data-src="/partials/dashboard/recent" data-on="history sessions dashboard speech">{% include "app/partials/home_recent.html" %}</section>
+</div>
+{% endblock %}

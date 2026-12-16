@@ -1,0 +1,24 @@
+{# 共通部品（Z3）。CSS クラスの対応はここだけに置き、presenters は状態のコードと表示名だけを返す。 #}
+{% macro icon(name, cls="") %}<svg class="ic{{ ' ' ~ cls if cls }}" aria-hidden="true" focusable="false"><use href="#i-{{ name }}"/></svg>{% endmacro %}
+
+{% macro avatar(av, size="") %}<span class="av c{{ av.color }}{{ ' ' ~ size if size }}" aria-hidden="true">{{ av.mark }}</span>{% endmacro %}
+
+{# 点＋1語のバッジ。tone：live・rec・cmt・ok・warn・err・idle・acc。pulse は録画中・配信中・収集中だけ。 #}
+{% macro badge(tone, label, pulse=False, cls="") %}<span class="bdg {{ tone }}{{ ' pulse' if pulse }}{{ ' ' ~ cls if cls }}"><i aria-hidden="true"></i>{{ label }}</span>{% endmacro %}
+
+{# 状態の語（presenters の state：code・tone・label）をバッジにする。 #}
+{% macro state_badge(st) %}{{ badge(st.tone, st.label, st.code in ("recording", "live", "collecting")) }}{% endmacro %}
+
+{% macro tag(text, tone="") %}<span class="tag{{ ' ' ~ tone if tone }}">{{ text }}</span>{% endmacro %}
+
+{# 処理の流れ（録画・コメント・文字起こし・ASS・SRT の5つの丸）。code→見た目：完了✓・処理中・待ち（中抜き）・要確認！・失敗×・対象なし。 #}
+{% macro pipeline(stages) %}{% set FLOW = {"ok": "done", "ext": "done", "run": "run", "rec": "run", "part": "attn", "fail": "fail", "none": "na"} %}{% set FLOW_MARK = {"done": "✓", "attn": "!", "fail": "×"} %}<span class="fs" role="img" aria-label="{% for s in stages %}{{ s.name }}：{{ s.label }}{{ '、' if not loop.last }}{% endfor %}">{% for s in stages %}{% set look = "wait" if s.waiting else FLOW.get(s.code, "na") %}<span class="g {{ look }}{{ ' ext' if s.code == 'ext' }}" title="{{ s.tip }}">{{ FLOW_MARK.get(look, "") }}</span>{% endfor %}</span>{% endmacro %}
+
+{# 切替スイッチ。label は見える語、name は読み上げ名（対象名を含む）。 #}
+{% macro toggle(kind, id, on, label, name, disabled=False, reason="") %}<label class="ts"{% if disabled and reason %} title="{{ reason }}"{% endif %}><input type="checkbox" role="switch" data-toggle="{{ kind }}" data-id="{{ id }}"{{ ' checked' if on }}{{ ' disabled' if disabled }} aria-label="{{ name }}"><span class="tr" aria-hidden="true"></span>{% if label %}<span class="tl">{{ label }}</span>{% endif %}</label>{% endmacro %}
+
+{# InfoBar（深刻度 err・warn・info）。 #}
+{% macro infobar(level, title, detail="", links=()) %}{% set IB_MARK = {"err": "×", "warn": "!", "info": "i"} %}<div class="ib {{ level }}" role="{{ 'alert' if level == 'err' else 'status' }}"><span class="ib-i" aria-hidden="true">{{ IB_MARK.get(level, "!") }}</span><b>{{ title }}</b>{% if detail %}<span class="ib-d">{{ detail }}</span>{% endif %}{% if links %}<span class="ib-a">{% for l in links %}<a class="btn sm" href="{{ l.href }}">{{ l.label }}</a>{% endfor %}</span>{% endif %}</div>{% endmacro %}
+
+{# 行末の「…」メニュー（details の開閉はブラウザに任せ、外側のクリック・Escape・選択で閉じる）。 #}
+{% macro menu(label, view_id) %}<details class="menu" data-view-id="{{ view_id }}"><summary class="btn sm ic" aria-label="{{ label }}">{{ icon("more") }}</summary><div class="menu-b" role="group" aria-label="{{ label }}">{{ caller() }}</div></details>{% endmacro %}

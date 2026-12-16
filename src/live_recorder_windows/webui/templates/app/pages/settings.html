@@ -1,0 +1,106 @@
+{% extends "app/layout/app.html" %}
+{% import "app/components/ui.html" as ui %}
+{% block page %}settings{% endblock %}
+{% block styles %}<link rel="stylesheet" href="/static/v-{{ shell.asset_v }}/app/css/pages/settings.css">{% endblock %}
+{% block main %}
+<header class="head">
+  <div class="head-t"><h1>設定</h1><p class="sub">主要{{ field_count }}項目。ここにない項目は config.toml で変えられます</p></div>
+</header>
+<div class="body">
+  <div class="setw" id="settings-root" data-revision="{{ revision }}">
+    <nav class="cats stk" aria-label="設定のカテゴリ">
+      {% for c in categories %}<a href="#{{ c.id }}" data-cat="{{ c.index }}">{{ c.name }}<span class="cat-n num" data-cat-count="{{ c.index }}" hidden></span></a>{% endfor %}
+    </nav>
+    <div class="sgrps">
+      <div class="ib info" id="settings-version" data-region="settings-version" data-src="/api/v1/settings" data-on="settings" data-json role="status" hidden><span class="ib-i" aria-hidden="true">i</span><b>別の操作で保存値が更新されました。入力は保持されています</b></div>
+      {% for c in categories %}
+      <section class="sgrp" id="{{ c.id }}" aria-labelledby="{{ c.id }}-t">
+        <h2 id="{{ c.id }}-t">{{ c.name }}</h2>
+        {% for r in c.rows %}
+        <div class="scard" data-row="{{ r.key }}">
+          <div class="s-t">
+            <div class="nm"><label for="f-{{ r.id }}">{{ r.label }}</label><span class="dirty" data-dirty hidden><span class="sr-only">（変更あり）</span></span></div>
+            {% if r.help %}<p class="hp" id="h-{{ r.id }}">{{ r.help }}</p>{% endif %}
+            {% if r.when or r.pending or r.default %}<p class="wh">{% if r.when %}<span>反映：{{ r.when }}</span>{% endif %}{% if r.pending %}<span>{{ ui.tag("再起動待ち", "w") }} 稼働中の値 <span class="num">{{ r.pending }}</span></span>{% endif %}{% if r.default %}<span>初期値 <span class="num">{{ r.default }}</span></span>{% endif %}</p>{% endif %}
+            <div class="ferr" id="e-{{ r.id }}" data-error-for="{{ r.key }}" role="alert"></div>
+          </div>
+          <div class="ctl">
+            {% set described = ('h-' ~ r.id ~ ' ' if r.help else '') ~ 'e-' ~ r.id %}
+            {% if r.kind == "bool" %}
+            <label class="ts rt"><span class="tl" data-bool-label>{{ "オン" if r.value else "オフ" }}</span><input type="checkbox" role="switch" id="f-{{ r.id }}" data-key="{{ r.key }}" data-kind="bool" data-initial="{{ r.initial }}"{{ ' checked' if r.value }} aria-describedby="{{ described }}"><span class="tr" aria-hidden="true"></span></label>
+            {% elif r.kind == "select" %}
+            <select class="sel" id="f-{{ r.id }}" data-key="{{ r.key }}" data-kind="select" data-initial="{{ r.initial }}" aria-describedby="{{ described }}">{% for o in r.choices %}<option value="{{ o.value }}"{{ ' selected' if o.value == r.value }}>{{ o.label }}</option>{% endfor %}</select>
+            {% elif r.kind in ("number", "int") %}
+            <input class="inp num-in{{ ' ident' if r.ident }}" id="f-{{ r.id }}" type="number" inputmode="decimal" step="{{ '1' if r.kind == 'int' else 'any' }}"{% if r.range %} min="{{ r.range[0] }}" max="{{ r.range[1] }}"{% endif %} value="{{ r.value }}" data-key="{{ r.key }}" data-kind="{{ r.kind }}" data-initial="{{ r.initial }}" aria-describedby="{{ described }}">
+            {% elif r.kind == "path" %}
+            <input class="inp path" id="f-{{ r.id }}" type="text" value="{{ r.value }}" readonly data-key="{{ r.key }}" data-kind="path" data-initial="{{ r.initial }}" autocomplete="off" spellcheck="false" aria-describedby="{{ described }}">
+            <button type="button" class="btn sm" data-browse aria-controls="f-{{ r.id }}">参照…</button>
+            {% else %}
+            <input class="inp" id="f-{{ r.id }}" type="text" value="{{ r.value }}" data-key="{{ r.key }}" data-kind="{{ r.kind }}" data-initial="{{ r.initial }}" autocomplete="off" spellcheck="false" aria-describedby="{{ described }}">
+            {% endif %}
+            {% if r.unit %}<span class="hp">{{ r.unit }}</span>{% endif %}
+          </div>
+        </div>
+        {% endfor %}
+        {% if c.name == "音声字幕" %}
+        <h3 class="sub-h" id="models">AI機能の準備・モデル</h3>
+        <div data-region="models" data-src="/partials/settings/models" data-on="settings speech system">{% include "app/partials/settings_models.html" %}</div>
+        {% endif %}
+        {% if c.name == "表示" %}
+        <div class="scard font-pv" aria-label="フォントの見え方">
+          <p class="pv-win"><small class="hp">Windows標準</small>録画中 2件・コメント収集中 1,284件・00:50:27・2.4 GiB・ABC abc 0123</p>
+          <p class="pv-noto"><small class="hp">Noto Sans JP</small>録画中 2件・コメント収集中 1,284件・00:50:27・2.4 GiB・ABC abc 0123</p>
+        </div>
+        {% endif %}
+        {% if c.name == "認証情報" %}
+        <p class="hp" id="credentials">保存した値は表示しません。反映は再起動後です。</p>
+        {% for s in secrets %}
+        <div class="scard" data-secret="{{ s.ref }}" data-label="{{ s.label }}">
+          <div class="s-t"><div class="nm">{{ s.label }}</div><div class="ferr" data-secret-err role="alert"></div></div>
+          <div class="ctl">
+            {{ ui.badge("ok" if s.state == "stored" else ("warn" if s.state == "unreadable" else ("acc" if s.locked else "idle")), s.text) }}
+            {% if not s.locked %}
+            <button type="button" class="btn sm{{ ' pri' if not s.stored }}" data-secret-set="{{ s.ref }}">{{ "置き換える…" if s.stored else "登録…" }}</button>
+            {% if s.stored %}<button type="button" class="btn sm dng" data-secret-delete="{{ s.ref }}">削除…</button>{% endif %}
+            {% endif %}
+          </div>
+        </div>
+        {% endfor %}
+        {% endif %}
+      </section>
+      {% endfor %}
+    </div>
+  </div>
+</div>
+<div class="savebar" id="savebar" data-idle>
+  <div class="ib info"><span class="ib-i" aria-hidden="true">i</span><span id="save-text" role="status">変更なし</span></div>
+  <span class="hp" id="save-when"></span>
+  <span class="sp"></span>
+  <button type="button" class="btn" id="discard" disabled>元に戻す</button>
+  <button type="button" class="btn pri" id="save" disabled>保存</button>
+</div>
+{% endblock %}
+{% block dialogs %}
+<dialog class="dlg" id="retention-dialog" role="alertdialog" aria-labelledby="rc-title" aria-describedby="rc-desc">
+  <form method="dialog" id="retention-form">
+    <div class="dc">
+      <h2 id="rc-title">自動削除の範囲が広がります</h2>
+      <p id="rc-desc">保存期限・最低空き容量の変更で、アーカイブ（確定動画・全字幕・コメント・履歴）の自動削除の対象が広がります。このまま保存しますか？</p>
+      <ul id="rc-changes"></ul>
+    </div>
+    <div class="df"><button type="submit" class="btn dngf" value="ok">理解して保存する</button><button type="button" class="btn" data-close data-initial-focus>キャンセル</button></div>
+  </form>
+</dialog>
+<dialog class="dlg" id="secret-dialog" aria-labelledby="sc-title">
+  <form method="dialog" id="secret-form" novalidate>
+    <div class="dc">
+      <h2 id="sc-title">認証情報を登録</h2>
+      <div class="fld"><label for="sc-value" id="sc-label"></label>
+        <input class="inp" id="sc-value" type="password" autocomplete="new-password" spellcheck="false" aria-describedby="sc-note sc-err"></div>
+      <p class="hp" id="sc-note">保存した値は表示しません。反映は再起動後です。</p>
+      <div class="ferr" id="sc-err" role="alert"></div>
+    </div>
+    <div class="df"><button type="submit" class="btn pri" id="sc-submit">保存する</button><button type="button" class="btn" data-close>キャンセル</button></div>
+  </form>
+</dialog>
+{% endblock %}
