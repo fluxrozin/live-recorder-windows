@@ -90,7 +90,9 @@ def test_web_failures_do_not_interrupt_running_capture(tmp_path, local_file_serv
     hls.mkdir()
     producer = subprocess.Popen([
         str(tools.ffmpeg), "-v", "error", "-re", "-f", "lavfi", "-i", "color=black:s=160x90:r=25", "-t", "300",
-        "-c:v", "libx264", "-f", "hls", "-hls_time", "1", "-hls_list_size", "6", "-hls_flags", "delete_segments",
+        # 25fpsで毎秒キーフレームを打ち、実時間で1秒ずつ配信する。
+        "-c:v", "libx264", "-tune", "zerolatency", "-g", "25", "-sc_threshold", "0", "-flags", "+cgop",
+        "-f", "hls", "-hls_time", "1", "-hls_list_size", "6", "-hls_flags", "delete_segments",
         str(hls / "index.m3u8"),
     ])
     hls_server = local_file_server(hls)

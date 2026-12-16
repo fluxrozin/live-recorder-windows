@@ -398,6 +398,7 @@ def test_tiktok_status_1_no_backoff_stream_id_fallback_and_no_double_probe(tmp_p
     #    so lowering tiktok_monitor_rate leaves headroom for manual checks.
     _, settings = read_toml(Path("config.toml"))
     settings["monitoring"]["tiktok_monitor_rate"] = 6
+    settings["monitoring"]["tiktok_min_gap_seconds"] = 0.0  # 模擬通信では共有枠を検証し、実時間の待機を省く。
     seen_urls: list[str] = []
 
     def _transport(req: httpx.Request) -> httpx.Response:
