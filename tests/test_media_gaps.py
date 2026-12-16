@@ -418,7 +418,8 @@ def test_media_gap_is_shown_on_recording_pages_and_failure_list(tmp_path):
         rows = _read_ledger_rows(data / "live-recorder.sqlite3")
         assert any("media_gap:segment_no=1" in row["message"] for row in rows)
         assert any(row["gap_start"] == "2026-12-14T02:35:24+00:00" for row in rows)
-        assert "発生 2026/12/14 11:35:24" in client.get(f"/recordings/{SESSION_ID}/logs").text
+        # 録画のログタブは行を展開せず、右列に写す詳細に発生の範囲を持つ（2026-12-15）
+        assert '<dt>発生</dt><dd class="num">2026/12/14 11:35:24' in client.get(f"/recordings/{SESSION_ID}/logs").text
     finally:
         engine.dispose()
 

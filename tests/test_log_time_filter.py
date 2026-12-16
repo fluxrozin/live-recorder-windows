@@ -2,19 +2,46 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi.testclient import TestClient
 
-from live_recorder_windows.database import broadcasts, open_database, sessions
+from live_recorder_windows.database import broadcasts, open_database, segments, sessions
 from live_recorder_windows.logs import read_logs
 from live_recorder_windows.recorder import Rejected
 from live_recorder_windows.runtime import Target, prepare_dedicated
 from live_recorder_windows.server import Service
-from live_recorder_windows.web import Web, _checked_log_when, log_when_input
+from live_recorder_windows.web import Web, _checked_log_when, log_positions, log_when_input
+
+
+def test_log_positions_subtract_segment_start_and_follow_compressed_gaps():
+    """位置はログの時刻から区間の開始時刻を引く。詰められた時間の飛びは戻し、区間の外は付けない。"""
+    start = datetime(2026, 11, 2, 1, 0, tzinfo=UTC)
+    parts = [
+        {"id": "s1", "segment_no": 1, "started_at": start.isoformat(), "duration_ms": 600_000,
+         "timeline_shifts_json": '[{"media_ms": 60000, "wall_gap_ms": 30000, "kind": "pts_compressed"}]',
+         "timeline_shift_enabled": 1},
+        {"id": "s2", "segment_no": 2, "started_at": "2026-11-02T02:00:00+00:00", "duration_ms": 3_700_000,
+         "timeline_shifts_json": None, "timeline_shift_enabled": None},
+    ]
+
+    def at(**delta):
+        return {"sort_time": start + timedelta(**delta)}
+
+    entries = [at(seconds=30), at(seconds=75), at(seconds=100), at(minutes=59), at(hours=2, seconds=5), at(seconds=-1)]
+    log_positions(entries, parts)
+    assert [e["pos"] and (e["pos"]["segment_id"], e["pos"]["at"]) for e in entries] == [
+        ("s1", 30_000), ("s1", 60_000), ("s1", 70_000), None, ("s2", 3_605_000), None,
+    ]
+    assert entries[4]["pos"]["label"] == "区間2 1:00:05"
+    # 補正を無効にした区間は壁時計の差のまま
+    parts[0]["timeline_shift_enabled"] = 0
+    disabled = [at(seconds=100)]
+    log_positions(disabled, parts)
+    assert disabled[0]["pos"]["at"] == 100_000
 
 
 class _Zone:
@@ -173,6 +200,26 @@ def test_logs_page_filters_by_local_time(tmp_path):
         assert "own-session" not in client.get(f"/recordings/{sid}/logs", params={"level": "ERROR"}).text
         partial = client.get("/partials/logs", params={"session": sid}).text
         assert "own-session" in partial and "other-session" not in partial
+        # 位置の列（2026-12-15）：区間が無ければ「—」。区間の開始時刻を引いて区間N H:MM:SS とし、押すとその位置のタイムラインを開く。
+        assert "<th scope=\"col\">位置</th>" in own.text and 'aria-label="区間の外">—</span>' in own.text
+        part = "d" * 32
+        with engine.begin() as conn:
+            conn.execute(segments.insert().values(
+                id=part, session_id=sid, segment_no=1, state="valid", path=str(rec / "fixture.mp4"),
+                temporary_path=str(rec / ".fixture.part"), started_at="2026-11-02T00:59:00+00:00", duration_ms=120_000,
+            ))
+        own = client.get(f"/recordings/{sid}/logs").text
+        timeline = f"/recordings/{sid}/timeline?seg={part}&amp;at=107000#at"
+        assert f'<a class="btn btn-xs num" href="{timeline}" aria-label="区間1 0:01:47 のタイムラインを開く">区間1 0:01:47</a>' in own
+        # 行は展開せず、右列に写す詳細（日時・位置・原文と「この位置を開く」「前後のログ」）を行内に隠して持つ
+        assert "data-log-view" in own and "data-row-detail" in own and '<details class="log-entry"' not in own
+        assert ">この位置を開く</a>" in own and 'href="/system/logs?date_from=2026%2F11%2F02+09%3A58%3A47&amp;date_to=2026%2F11%2F02+10%3A02%3A47"' in own
+        assert "<dt>位置</dt><dd class=\"num\">区間1 0:01:47</dd>" in own
+        # システムのログタブは従来どおり4列で行内に展開する
+        system = client.get("/system/logs").text
+        assert "<th scope=\"col\">位置</th>" not in system and '<details class="log-entry"' in system
+        with engine.begin() as conn:
+            conn.execute(segments.delete().where(segments.c.id == part))
         assert client.get("/partials/logs", params={"session": "not-a-session"}).status_code == 422
         assert client.get(f"/recordings/{'c' * 32}/logs").status_code == 404
         assert "other-session" in client.get("/system/logs").text  # システムのログは全件

@@ -1273,6 +1273,66 @@
     syncExtendedAssSamples();
   }
 
+  // ---------- 録画のログタブ：選んだ行の詳細を右列に写す（1280px未満は引き出し、✕・Escapeで閉じて行へ戻る） ----------
+  const logView = $("[data-log-view]");
+  if (logView) {
+    const region = $("[data-region='logs']", logView);
+    const box = $("[data-row-detail]", logView);
+    const narrowLog = window.matchMedia("(max-width: 1279.98px)");
+    let logKey = "";
+    const setLogDrawer = (open) => logView.classList.toggle("is-insp-open", open);
+    narrowLog.addEventListener("change", () => { if (!narrowLog.matches) setLogDrawer(false); });
+    const showLog = () => {
+      for (const row of $$("tr.is-selected", region)) if (row.dataset.key !== logKey) row.classList.remove("is-selected");
+      const row = logKey ? $(`tr[data-key="${CSS.escape(logKey)}"]`, region) : null;
+      const source = row && $(".row-detail", row);
+      if (!source) {
+        if (!$("[data-row-empty]", box)) {
+          const empty = document.createElement("p");
+          empty.className = "insp-empty sub muted";
+          empty.dataset.rowEmpty = "";
+          empty.textContent = "行を選ぶと詳細を表示します";
+          box.replaceChildren(empty);
+          delete box.dataset.sig;
+        }
+        return;
+      }
+      row.classList.add("is-selected");
+      const sig = `${logKey}|${source.innerHTML}`;
+      if (box.dataset.sig === sig) return;
+      box.dataset.sig = sig;
+      box.replaceChildren(...[...source.cloneNode(true).childNodes]);
+    };
+    new MutationObserver(showLog).observe(region, { childList: true, subtree: true });
+    const closeLogDrawer = () => {
+      setLogDrawer(false);
+      const back = logKey && $(`[data-focus-key="log-${CSS.escape(logKey)}"]`, region);
+      back?.focus({ preventScroll: true });
+    };
+    logView.addEventListener("click", (event) => {
+      if (event.target.closest("[data-insp-close]")) {
+        closeLogDrawer();
+        return;
+      }
+      const row = event.target.closest("[data-region='logs'] tr[data-key]");
+      if (!row) return;
+      if (!event.target.closest("[data-row-pick]") && event.target.closest("a, button, input, label, select, summary, details")) return;
+      if (getSelection()?.toString()) return;
+      logKey = row.dataset.key;
+      showLog();
+      if (narrowLog.matches) {
+        setLogDrawer(true);
+        $("[data-insp-close]", logView)?.focus({ preventScroll: true });
+      }
+    });
+    logView.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && logView.classList.contains("is-insp-open") && !event.target.closest("details[open], dialog")) {
+        event.preventDefault();
+        closeLogDrawer();
+      }
+    });
+  }
+
   // ---------- 字幕ビューワー：閲覧／作業の切替と作業パネルの開閉 ----------
   // 閲覧は読むだけ。選んだモードはブラウザのタブ内で保持し、保存前の補正を表示する間は作業にする。
   if (viewerRoot) {

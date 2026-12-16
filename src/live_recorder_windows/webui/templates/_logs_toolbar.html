@@ -40,4 +40,22 @@
   {% if origin or level or q or source or date_from or date_to %}<a class="btn btn-sm ghost" href="{{ logs_url }}">条件を解除</a>{% endif %}
   <noscript><button type="submit" class="btn btn-sm">絞り込む</button></noscript>
 </form>
-<div data-region="logs" data-src="/partials/logs?{{ qs(base_q, session=session, level=level, page=page, page_size=size) }}" data-on="sessions history system streamers speech dashboard *" data-periodic="true">{% include "_logs_table.html" %}</div>
+{% set logs_region %}<div data-region="logs" data-src="/partials/logs?{{ qs(base_q, session=session, level=level, page=page, page_size=size) }}" data-on="sessions history system streamers speech dashboard *" data-periodic="true">{% include "_logs_table.html" %}</div>{% endset %}
+{% if session %}
+{# 録画のログタブ：選んだ行の詳細を右列（約344px）に出す。1280px未満は行を選ぶと引き出しで開く。 #}
+<div class="log-view" data-log-view>
+  <div class="viewer-body">
+    <div class="viewer-main">{{ logs_region }}</div>
+    <div class="insp-col" id="log-insp">
+      <aside class="card insp insp-browse" aria-label="選んだログの詳細">
+        <button type="button" class="btn btn-sm btn-icon insp-close" data-insp-close aria-label="詳細を閉じる">{{ ui.icon("x") }}</button>
+        <div class="insp-scroll">
+          <div class="insp-detail" data-row-detail>
+            <p class="insp-empty sub muted" data-row-empty>行を選ぶと詳細を表示します</p>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+</div>
+{% else %}{{ logs_region }}{% endif %}

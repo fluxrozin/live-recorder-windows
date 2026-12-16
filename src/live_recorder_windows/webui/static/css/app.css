@@ -1213,12 +1213,22 @@ details[open] > summary .when-closed { display: none; }
 .voice-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .voice-flags { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .voice-name { font-size: var(--lr-fs-aux); }
+/* 録画のログタブ（2026-12-15 AB-1 lite）：位置の列と右列の詳細。内容は1行で省略し、全文は右列の原文に出す。 */
+.log-view { margin-top: 10px; }
+.log-table-rec td:last-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.log-table-rec td .btn-xs { margin: -3px 0; }
+.log-table-rec tr[data-key] { cursor: default; }
+.log-table-rec tr.is-selected td { background: var(--lr-accent-soft); }
+.log-table-rec tr.is-selected td:first-child { box-shadow: inset 3px 0 0 var(--lr-accent); }
+.log-view .insp-head h2 { font-family: ui-monospace, Consolas, monospace; font-size: var(--lr-fs-aux); font-weight: 400; color: var(--lr-text-sub); }
+.log-view .insp-h3 { margin: 4px 14px 6px; }
+.log-raw { margin-bottom: 10px; padding: 8px; border: 1px solid var(--lr-border); border-radius: 6px; background: var(--lr-hover); white-space: pre-wrap; user-select: text; }
 /* 1280px未満は右列を引き出しにして、時系列の上に重ねる（ツールバーのボタンで開閉）。 */
 @media (max-width: 1279.98px) {
   .viewer-body { grid-template-columns: minmax(0, 1fr); }
   .insp-toggle { display: inline-flex; }
   .insp-col { position: fixed; top: 0; right: 0; bottom: 0; z-index: 40; width: min(360px, calc(100vw - 24px)); padding: 8px; display: none; }
-  .viewer.is-insp-open .insp-col { display: block; }
+  .viewer.is-insp-open .insp-col, .log-view.is-insp-open .insp-col { display: block; }
   .insp { height: 100%; max-height: none; box-shadow: var(--lr-shadow-float); }
   .insp-browse { position: relative; }
   .insp-close { display: inline-flex; }

@@ -241,6 +241,53 @@ def segment_wall_timing(part: dict) -> dict | None:
     }
 
 
+def _wall_to_media_ms(wall_ms: int, shifts) -> int:
+    """区間開始からの経過（壁時計）を録画ファイル内の位置へ戻す。詰められた時間の飛びの中は飛びの位置にする。"""
+    cumulative = 0
+    for shift in shifts:
+        at = shift.media_ms + cumulative
+        if wall_ms < at:
+            break
+        if wall_ms < at + shift.wall_gap_ms:
+            return shift.media_ms
+        cumulative += shift.wall_gap_ms
+    return wall_ms - cumulative
+
+
+def log_positions(entries: list[dict], parts: list[dict]) -> None:
+    """録画のログタブの「位置」。ログの時刻から区間の開始時刻を引き、区間の外は付けない（2026-12-15 利用者判断）。"""
+    spans = []
+    for part in parts:
+        try:
+            started = datetime.fromisoformat(part["started_at"])
+        except (TypeError, ValueError):
+            continue
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=UTC)
+        enabled = True if part.get("timeline_shift_enabled") is None else bool(part["timeline_shift_enabled"])
+        shifts = parse_timeline_shifts(part.get("timeline_shifts_json")) if enabled else ()
+        spans.append((started, int(part["duration_ms"]), shifts, part))
+    for entry in entries:
+        moment = entry.get("sort_time")
+        entry["pos"] = None
+        if moment is None:
+            continue
+        for started, duration, shifts, part in spans:
+            wall_ms = int((moment - started).total_seconds() * 1000)
+            if wall_ms < 0:
+                continue
+            media_ms = _wall_to_media_ms(wall_ms, shifts)
+            if media_ms > duration:
+                continue
+            hours, rest = divmod(media_ms // 1000, 3600)
+            minutes, seconds = divmod(rest, 60)
+            entry["pos"] = {
+                "segment_id": part["id"], "segment_no": part["segment_no"], "at": media_ms,
+                "label": f"区間{part['segment_no']} {hours}:{minutes:02}:{seconds:02}",
+            }
+            break
+
+
 def _gap_elapsed_ms(start: str | None, end: str | None) -> int | None:
     if start and end:
         try:
@@ -2745,6 +2792,26 @@ class Web:
             date_from=date_from, date_to=date_to, date_from_utc=from_utc, date_to_utc=to_utc,
             page=page, size=size, data_dir=self.service.data_dir,
         )
+        if session:
+            # 録画のログタブだけ、位置（区間N H:MM:SS）と「前後のログ」（システムのログでその時刻の前後2分）を付ける。
+            with self.service.engine.connect() as connection:
+                parts = [dict(row._mapping) for row in connection.execute(sa.select(
+                    segments.c.id, segments.c.segment_no, segments.c.started_at, segments.c.duration_ms,
+                    segments.c.timeline_shifts_json, segments.c.timeline_shift_enabled,
+                ).where(
+                    segments.c.session_id == session, segments.c.state == "valid",
+                    segments.c.started_at.is_not(None), segments.c.duration_ms.is_not(None),
+                ).order_by(segments.c.segment_no.asc()))]
+            log_positions(entries, parts)
+            zone = self.zone()
+            for entry in entries:
+                moment = entry.get("sort_time")
+                if moment is not None:
+                    local = moment.astimezone(zone)
+                    entry["around"] = urlencode({
+                        "date_from": (local - timedelta(minutes=2)).strftime("%Y/%m/%d %H:%M:%S"),
+                        "date_to": (local + timedelta(minutes=2)).strftime("%Y/%m/%d %H:%M:%S"),
+                    })
         return {
             "entries": entries, "total": total, "files": files, "report": report,
             "session": session, "logs_url": f"/recordings/{session}/logs" if session else "/system/logs",
