@@ -1,0 +1,12 @@
+{# 時系列の行の部品。アプリ専用のフィルタ（cue・dtms）を使うため、素の環境でも読み込む _ui.html から分けて置く。 #}
+{% macro gap_row(row, href=None) %}
+<tr data-key="g-{{ row.gap_key }}" class="is-gap{% if row.anchor %} is-anchor{% endif %}"{% if row.anchor %} id="at"{% endif %}>
+  <td class="num nowrap"{% if row.absolute_at %} title="{{ row.absolute_at|dtms }}{% if row.end_ms > row.start_ms %}（〜 {{ row.end_ms|cue }}）{% endif %}"{% endif %}>
+    {{ row.start_ms|cue }}
+    {% if row.absolute_at %}<span class="sr-only">（{{ row.absolute_at|dtms }}）</span>{% endif %}
+  </td>
+  {% if href %}<td class="work-only col-use"></td>{% endif %}
+  <td><span class="kind kind-gap">欠損</span></td>
+  <td class="break-anywhere"{% if not href %} colspan="2"{% endif %}><span class="gap-body">{{ row.body }}{% if href %}<a class="btn btn-xs" href="{{ href }}" data-focus-key="gap-{{ row.gap_key }}" aria-label="{{ row.start_ms|cue }} の欠損前後を見る">−5秒</a>{% endif %}</span></td>
+</tr>
+{% endmacro %}

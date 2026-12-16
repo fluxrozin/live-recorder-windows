@@ -117,7 +117,8 @@ def test_viewer_shows_delete_button_and_rejects_while_busy_or_foreign(tmp_path):
         headers = {"X-CSRF-Token": service.csrf}
         busy = client.delete(f"/api/v1/segments/{SEG}/ass", headers=headers)
         assert busy.status_code == 409 and main.is_file()
-        status = client.get(f"/partials/recordings/{SESSION}/timeline/status?seg={SEG}&part=ext").text
+        # 削除は右列の「区間Nのファイル」の「…」に置く（2026-12-15 AB-1 lite）
+        status = client.get(f"/partials/recordings/{SESSION}/timeline/status?seg={SEG}&part=files").text
         assert "data-delete-extended-ass" in status and "disabled" in status
 
         # 外部で差し替わった拡張ASSは削除せず、管理情報を保持する

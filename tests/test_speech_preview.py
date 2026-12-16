@@ -126,21 +126,21 @@ def test_viewer_is_one_column_and_speech_rows_preview(tmp_path, monkeypatch):
         assert page.status_code == 200
         text = page.text
         assert "viewer-side" not in text and "viewer-layout" not in text
-        # 1列：録画のタブ → 絞り込みのツールバー → 折りたたみのツール（同期補正） → 時系列
-        assert text.index('aria-label="録画の表示"') < text.index('id="cue-q"') < text.index('id="sync-title"') < text.index('data-region="subtitle-cues"')
+        # 録画のタブ → 絞り込みのツールバー → 時刻補正のバー（作業） → 時系列（右列は時系列の後）
+        assert text.index('aria-label="録画の表示"') < text.index('id="cue-q"') < text.index('id="sync-form-') < text.index('data-region="subtitle-cues"') < text.index('data-row-detail')
         assert text.count("data-speech-preview=") == 5
         assert f'data-gen="{generation}"' in text
         assert "<audio data-speech-player" in text
         comment_row = text[text.index('data-key="c'):]
         comment_row = comment_row[:comment_row.index("</tr>")]
         assert "data-speech-preview" not in comment_row
-        # 本文の2段目の識別番号：発話は音声SRTの1始まり連番、コメントはDB連番
-        assert ">cue#1</span></div>" in text and ">cue#5</span></div>" in text
-        assert ">comment#1</span> · 花子" in comment_row
+        # 識別番号は選んだ行の右列（行内の隠れた詳細）の見出し：発話は音声SRTの1始まり連番、コメントはDB連番
+        assert '<h2 class="num">cue#1</h2>' in text and '<h2 class="num">cue#5</h2>' in text
+        assert '<h2 class="num">comment#1</h2>' in comment_row and '<div class="sub">花子</div>' in comment_row
         corrected_row = text.split('data-key="s3"', 1)[1].split("</tr>", 1)[0]
         assert 'data-cue="3"' in corrected_row
         assert 'data-start-ms="47000" data-end-ms="48000"' in corrected_row
-        assert '>続く発話<div class="sub">' in corrected_row
+        assert 'comment-body">続く発話' in corrected_row
 
         url = f"/api/v1/segments/{segment_id}/speech-cues/1/preview?generation={generation}"
         response = client.get(url)

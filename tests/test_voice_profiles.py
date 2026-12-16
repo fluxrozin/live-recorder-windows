@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -195,14 +196,15 @@ def test_default_automatic_publish_and_manual_redo(env, monkeypatch):
     detail = client.get(f"/recordings/{'a' * 32}").text
     assert "拡張・自動生成" in detail and f"{info['score']:.1f} / 100" in detail
     html = client.get(url).text
-    assert "自動生成の拡張ASS" in html and "確認・編集" in html and f"{info['score']:.1f} / 100" in html
+    # 作業パネルの先頭に公開版の生成方法と信頼度、右列に「編集」（アクセス可能名は確認・編集）（2026-12-15 AB-1 lite）
+    assert "公開版 · 自動 · 完全版" in html and "確認・編集" in html and f"{info['score']:.1f}<span class=\"sr-only\"> / 100" in html
     status = f"/partials/recordings/{'a' * 32}/timeline/status?seg={SEGMENT}"
     overview = client.get(status).text
     assert "data-request-auto-ass" not in overview and "発話同士の一致度" not in overview
     assert 'data-restore-auto="1"' in overview
     assert [item["cue_id"] for item in _restore_attrs(overview)[0]] == [1, 2, 3, 4, 5]
     panel = client.get(status + "&part=ext").text
-    assert "data-request-auto-ass" in panel and "発話同士の一致度" in panel and "本人である確率ではありません" in panel
+    assert "data-request-auto-ass" in panel and "発話同士の一致 " in panel and "本人である確率ではありません" in panel
     pipe.request_extended_ass(SEGMENT, speech_generation_id=published["speech_generation"], cue_ids=[2, 3, 4])
     assert pipe._run_extended_ass_for_segment(SEGMENT)["ass_state"] == "completed"
     row = _segment_row(engine)
@@ -264,7 +266,8 @@ def test_auto_sample_panel_editing(browser_env, browser_port, monkeypatch):
             expect(page.locator('[data-work-tab="ass"]')).to_be_focused()
             expect(edit).to_be_hidden()
             expect(panel.locator("[data-request-auto-ass]")).to_be_visible()
-            expect(panel.locator(".sample-item .flag", has_text="自動選択")).to_have_count(5)
+            # 自動選択した発話には「自動」、手で選んだ発話には「手動」の印
+            expect(panel.locator(".sample-item .flag", has_text=re.compile("^自動$"))).to_have_count(5)
             panel.locator("[data-request-auto-ass]").click()
             expect(page.locator("#voice-confirm-dialog [data-default-focus]")).to_be_focused()
             page.keyboard.press("Escape")
@@ -280,7 +283,7 @@ def test_auto_sample_panel_editing(browser_env, browser_port, monkeypatch):
             panel.locator("[data-reset-auto]").click()
             page.keyboard.press("Escape")
             expect(rows).to_have_count(4)
-            page.locator("[data-sample-clear]").click()
+            panel.locator("[data-sample-clear]").click()
             page.reload()
             expect(rows).to_have_count(0)
             panel.locator("[data-reset-auto]").click()
@@ -294,7 +297,7 @@ def test_auto_sample_panel_editing(browser_env, browser_port, monkeypatch):
             # 直接実行では常駐ワーカーの finally を通らないため、同じ完了通知を送る。
             service.events.notify("speech", "history", "dashboard", "system")
             expect(panel.locator("[data-auto-ass]")).to_have_count(0)
-            expect(panel.locator(".sample-item .flag", has_text="自動選択")).to_have_count(0)
+            expect(panel.locator(".sample-item .flag", has_text=re.compile("^自動$"))).to_have_count(0)
             expect(rows).to_have_count(4)
             assert not errors
             browser.close()
@@ -840,7 +843,7 @@ def test_http_routes_pages_and_filter(env):
     assert timeline.status_code == 200 and "data-voice-register" in timeline.text
     voice_part = client.get(f"/partials/recordings/{'a' * 32}/timeline/status?seg={SEGMENT}&part=voice")
     assert voice_part.status_code == 200 and 'data-voice-registered="1"' in voice_part.text
-    assert "声の混線の疑いを調べる" in voice_part.text and "あと9件" in voice_part.text
+    assert 'aria-label="声の混線の疑いを調べる"' in voice_part.text and 'あと <span class="num">9</span> 件' in voice_part.text
 
     service.voices.worker_fn.overlap = {3}
     checked = client.post(
@@ -851,9 +854,10 @@ def test_http_routes_pages_and_filter(env):
     voice_part = client.get(f"/partials/recordings/{'a' * 32}/timeline/status?seg={SEGMENT}&part=voice")
     # 手動で発話ごとに測った値は注意だけで、登録の対象からは外さない
     assert 'data-voice-blocked=""' in voice_part.text and 'data-voice-suspect="{&#34;3&#34;' in voice_part.text
-    assert "声の混線の疑いがある発話は1件" in voice_part.text and "登録できない発話は" not in voice_part.text
+    assert "疑い 1件" in voice_part.text and "登録不可" not in voice_part.text
     cue_part = client.get(f"/partials/recordings/{'a' * 32}/timeline?seg={SEGMENT}")
-    assert cue_part.text.count("声の混線の疑い（57%）") == 1 and "登録時の実測" not in cue_part.text
+    # 行の本文と、右列に写す行内の隠れた詳細に1回ずつ
+    assert cue_part.text.count("声の混線の疑い（57%）") == 2 and "登録時の実測" not in cue_part.text
     assert "手動・発話別" in cue_part.text
     # 生成のサンプル選択は変えない（重なりが多くても追加できる）
     assert 'data-cue="3"' in cue_part.text
@@ -865,9 +869,10 @@ def test_http_routes_pages_and_filter(env):
     assert rejected.json()["accepted"] == [] and "重なりが多い" in rejected.json()["rejected"][0]["reason"]
     voice_part = client.get(f"/partials/recordings/{'a' * 32}/timeline/status?seg={SEGMENT}&part=voice")
     assert 'data-voice-blocked="3:80"' in voice_part.text and 'data-voice-suspect="{}"' in voice_part.text
-    assert "登録できない発話は1件" in voice_part.text
+    assert '登録不可 <span class="num">1</span> 件' in voice_part.text
     cue_part = client.get(f"/partials/recordings/{'a' * 32}/timeline?seg={SEGMENT}")
-    assert cue_part.text.count("登録時の実測：声の混線（80%）") == 1 and "声の混線の疑い（57%）" not in cue_part.text
+    # 行の本文と、右列に写す行内の隠れた詳細に1回ずつ
+    assert cue_part.text.count("登録時の実測：声の混線（80%）") == 2 and "声の混線の疑い（57%）" not in cue_part.text
     # 特徴量は画面とAPIに出さない
     for response in (page, account, voice_part):
         assert "embedding" not in response.text

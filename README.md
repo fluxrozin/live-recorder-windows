@@ -66,7 +66,7 @@ Every take in one list, grouped by the day it started: who, when, how long, how 
 
 ### Timeline
 
-Comments on the recording clock, next to the speech cues. The bar at the top shows where speech and comments fall in the segment. Export the comment SRT or speech SRT from here. Switch to the extended timeline once an extended ASS has been published. Choose **作業する** to correct comment timing, pick voice samples for extended ASS, or register samples to a streamer profile.
+Comments on the recording clock, next to the speech cues. The bar at the top shows where speech and comments fall in the segment. Pick a row's time to see its details in the right column, where the segment's comment SRT and speech SRT are also exported. Switch to the extended timeline once an extended ASS has been published. Choose **作業** to correct comment timing in the bar above the timeline, and to pick voice samples for extended ASS or register samples to a streamer profile in the work panel on the right.
 
 ![Timeline. Subtitle status chips, SRT export buttons, an overview bar, and comment lines with a recording timestamp, a kind, an author, and the text.](docs/images/timeline.png)
 
@@ -143,7 +143,7 @@ NVIDIA の GPU があれば GPU で処理し、CPU を選ぶこともできま�
 
 ### タイムラインで確かめ、録画をまたいで探す
 
-録画を開くと、コメントと発話を録画の時刻に沿って読めます。発話はその場で再生して聞き直せます。コメントの時刻がずれているときは、「作業する」から補正をプレビューして保存できます。検索画面では、保存したすべての録画からコメントや発話を探せます。
+録画を開くと、コメントと発話を録画の時刻に沿って読めます。発話はその場で再生して聞き直せます。コメントの時刻がずれているときは、「作業」に切り替えて、時刻補正のバーで補正をプレビューして保存できます。検索画面では、保存したすべての録画からコメントや発話を探せます。
 
 ### 配信者の声を次の録画に生かす
 
@@ -209,7 +209,7 @@ TikTok LIVE とツイキャスは、サービスごとに決めた間隔と共�
 
 ### タイムライン
 
-コメントと発話を、録画の時刻に沿って表示します。上部の帯で、区間のどのあたりに発話やコメントがあるかがひと目で分かります。コメント SRT と音声 SRT はここから個別に書き出したり、削除したりできます。削除しても動画、コメント、文字起こし、他の字幕は残ります。削除した SRT は次に手動で書き出すまで作成されません。拡張 ASS を作った後は「拡張タイムライン」に切り替えられます。過去の録画でも、録画詳細の ASS 欄かタイムラインの「作業する」→「拡張ASS用サンプル」で「自動選択で拡張ASSを生成」を押すと、文字起こしをやり直さずに作成できます。すでに拡張 ASS があるときは「自動選択で拡張ASSを再生成」で上書きを確認します。自動生成した拡張 ASS には、自動選択の信頼度が100点満点で表示されます。登録した声との一致度と、選んだ発話同士の一致度のうち最も低い値を使った目安で、本人である確率ではありません。「確認・編集」で作業パネルを開くと、自動選択した発話にチェックと「自動選択」の印が付きます。試聴してチェックを変更し、「選択したサンプルで再生成」で作り直せます。編集中の選択は保持され、「公開版の自動選択に戻す」で元の発話を選び直せます。「作業する」からは、コメントの時刻の補正、拡張 ASS 用の声のサンプル選び、配信者のプロファイルへの声の登録ができます。
+コメントと発話を、録画の時刻に沿って表示します。上部の帯で、区間のどのあたりに発話やコメントがあるかがひと目で分かります。時刻を押すと、その行の詳細が右の列に出ます。右の列の「区間Nのファイル」から、コメント SRT と音声 SRT を個別に書き出したり、「…」から削除したりできます。削除しても動画、コメント、文字起こし、他の字幕は残ります。削除した SRT は次に手動で書き出すまで作成されません。拡張 ASS を作った後は「拡張タイムライン」に切り替えられます。過去の録画でも、録画詳細の ASS 欄かタイムラインの「作業」→作業パネルの「拡張ASS」タブで「自動選択で拡張ASSを生成」を押すと、文字起こしをやり直さずに作成できます。すでに拡張 ASS があるときは「自動選択で拡張ASSを再生成」で上書きを確認します。自動生成した拡張 ASS には、自動選択の信頼度が100点満点で表示されます。登録した声との一致度と、選んだ発話同士の一致度のうち最も低い値を使った目安で、本人である確率ではありません。右の列の「編集」で作業パネルを開くと、自動選択した発話にチェックと「自動」の印が付きます。試聴してチェックを変更し、「再生成」で作り直せます。編集中の選択は保持され、「自動に戻す」で元の発話を選び直せます。選んだ件数と合計秒数は目盛りに出て、推奨範囲（3〜5件・10〜30秒）を外れると色が変わります。「作業」では、時系列の上の時刻補正のバーでコメントの時刻を補正し、右の作業パネルで拡張 ASS 用の声のサンプル選びと、配信者のプロファイルへの声の登録ができます。1280px 未満の幅では、右の列はツールバーの「詳細」「作業パネル」ボタンで開く引き出しになります。
 
 ![タイムライン画面。字幕の状態、SRT の書き出しボタン、区間全体の帯、時刻・種別・本文が並ぶコメント。](docs/images/timeline.png)
 

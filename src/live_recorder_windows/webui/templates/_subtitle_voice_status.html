@@ -1,32 +1,31 @@
 {% import "_ui.html" as ui %}
-{# 作業パネル「プロファイル登録」：配信者プロファイルの状況と、登録前の重なり検査。登録ボタンはパネル側に置く。 #}
+{# 作業パネル「声の登録」：配信者名・声のプロファイルの状態・サンプル数と配信者パネルへのボタン、混線の検査。
+   登録の条件は文で書かず、一覧の「試聴済み／未試聴」の印と登録ボタンの件数で示す。登録ボタンはパネル下端に置く。 #}
 <div class="voice-box" data-voice-segment="{{ segment_id }}" data-voice-gen="{{ speech_generation or '' }}" data-voice-registered="{{ voice.registered_cues|join(',') }}" data-voice-blocked="{% for cue_id, pct in voice.blocked.items() %}{{ cue_id }}:{{ pct }}{{ ',' if not loop.last }}{% endfor %}" data-voice-suspect="{{ voice.suspect_labels|tojson|forceescape }}">
   {% if not voice.streamer_id %}
-  <p class="sub muted">この録画のアカウントは配信者一覧に登録されていないため、配信者プロファイルは使えません。</p>
+  <div class="insp-line"><span class="pill neutral">配信者一覧に未登録のアカウント</span></div>
   {% elif not voice.profile_id %}
-  <p class="sub">配信者プロファイル：未設定。<a href="/streamers/{{ voice.streamer_id }}">アカウントパネル</a>で配信者に結び付けると、確認した発話を登録できます。</p>
+  <div class="insp-line"><span class="pill neutral">配信者プロファイル未設定</span><span class="spacer"></span><a class="btn btn-sm" href="/streamers/{{ voice.streamer_id }}" aria-label="アカウントパネルで配信者に結び付ける">アカウント</a></div>
   {% else %}
   {% set running = voice.job and voice.job.state == "running" %}
   {% set checking = voice.overlap and voice.overlap.state == "running" %}
-  <p class="sub" data-voice-profile="{{ voice.profile_id }}">配信者プロファイル：<a href="/streamers/profiles/{{ voice.profile_id }}">{{ voice.profile_name }}</a> {{ ui.voice_status(voice.status) }} <span class="muted">サンプル {{ voice.status.usable }} 件</span></p>
-  <p class="sub muted">登録できるのは、このブラウザのタブで実際に試聴した発話だけです。{% if voice.status.state != 'ready' %}候補の提示まであと{{ voice.status.required - voice.status.usable }}件です。登録時の品質検査で外れることがあるため、多めに確認してください。{% endif %}</p>
-  {% if voice.status.state == 'ready' %}
-  <p class="sub">次の文字起こしから、本人音声を選べた区間では拡張ASSを自動生成します。公開済みの拡張ASSは保持します。</p>
-  {% endif %}
-  {% if speech_generation %}
-  <div class="actions sample-actions">
-    <button type="button" class="btn btn-sm" data-voice-overlap="{{ segment_id }}" data-focus-key="voice-overlap"{{ ' disabled' if checking or running }}>声の混線の疑いを調べる</button>
+  <div class="insp-line" data-voice-profile="{{ voice.profile_id }}" data-voice-name="{{ voice.profile_name }}">
+    <strong class="voice-name">{{ voice.profile_name }}</strong>{{ ui.voice_status(voice.status) }}<span class="sub num" title="利用できるサンプル数">{{ voice.status.usable }}件</span>{% if voice.status.state != 'ready' %}<span class="pill warn" title="候補の提示に必要な残りの登録件数">あと <span class="num">{{ voice.status.required - voice.status.usable }}</span> 件</span>{% endif %}
+    <span class="spacer"></span>
+    <a class="btn btn-sm" href="/streamers/profiles/{{ voice.profile_id }}" aria-label="配信者パネルを開く（{{ voice.profile_name }}）">配信者</a>
   </div>
-  {% if checking %}
-  <p class="sub" role="status">重なりを調べています…（録画の長さに応じて数分かかります）</p>
-  {% elif voice.overlap and voice.overlap.state == "failed" %}
-  <p class="sub" role="status">重なりを調べられませんでした：{{ voice.overlap.error }}</p>
-  {% elif voice.overlap and voice.overlap.state == "done" %}
-  <p class="sub" role="status">声の混線の疑いがある発話は{{ voice.suspect|length }}件です。目安のため登録の対象から外さず、登録できるかは登録時に測り直して決めます。</p>
-  {% endif %}
-  {% endif %}
-  {% if voice.blocked %}
-  <p class="sub" role="status">登録時の実測で声の混線が多く、登録できない発話は{{ voice.blocked|length }}件です。</p>
+  {% if speech_generation %}
+  <div class="insp-line">
+    <button type="button" class="btn btn-sm" data-voice-overlap="{{ segment_id }}" data-focus-key="voice-overlap" aria-label="声の混線の疑いを調べる"{{ ' disabled' if checking or running }}>混線を調べる</button>
+    {% if checking %}
+    <span class="pill run" role="status">調べています</span>
+    {% elif voice.overlap and voice.overlap.state == "failed" %}
+    <span class="sub" role="status">調べられませんでした：{{ voice.overlap.error }}</span>
+    {% elif voice.overlap and voice.overlap.state == "done" %}
+    <span class="sub num" role="status" title="声の混線の疑いがある発話（登録できるかは登録時に測り直して決めます）">疑い {{ voice.suspect|length }}件</span>
+    {% endif %}
+    {% if voice.blocked %}<span class="pill warn" role="status" title="登録時の実測で声の混線が多く、登録できない発話">登録不可 <span class="num">{{ voice.blocked|length }}</span> 件</span>{% endif %}
+  </div>
   {% endif %}
   <div class="field-error" data-action-notice="voice:{{ segment_id }}" role="status" hidden></div>
   {% endif %}

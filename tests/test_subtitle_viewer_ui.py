@@ -192,7 +192,8 @@ def test_srt_delete_requires_csrf_and_current_generation_for_the_selected_kind(t
         headers = {"X-CSRF-Token": service.csrf, "Origin": origin}
 
         def generation():
-            html = client.get(f"{TLP}/status?seg={seg}").text
+            # SRT の出力・削除は右列の「区間Nのファイル」に置く（2026-12-15 AB-1 lite）
+            html = client.get(f"{TLP}/status?seg={seg}&part=files").text
             assert 'data-delete-srt="comment"' not in html
             return re.search(r'data-delete-srt="speech"[^>]*data-generation="([0-9a-f]{64})"', html)[1]
 
@@ -243,7 +244,9 @@ def test_extended_view_shows_the_generation_result_and_work_panel_keeps_only_ope
         panel = client.get(panel_url).text
         for moved in ("公開済み拡張ASS：", "生成時の最新版", "対象話者（T01）", reason, 'data-ext-result="attempt"'):
             assert moved not in panel
-        assert "最新試行：" in panel and "data-delete-extended-ass" in panel
+        # 削除は作業パネルではなく右列の「…」に置く
+        assert "最新試行：" in panel and "data-delete-extended-ass" not in panel
+        assert "data-delete-extended-ass" in client.get(f"{TLP}/status?seg={seg}&part=files").text
         with engine.begin() as conn:
             conn.execute(segments.update().where(segments.c.id == seg).values(ass_partial=False, ass_state="completed"))
         assert "最新試行：" not in client.get(panel_url).text
@@ -276,16 +279,19 @@ def test_viewer_extended_view_reads_owned_file_and_filters(tmp_path):
         # 公開版が無い間は拡張ASSへの切替を無効にし、直接開いても理由を示す
         # （切替は両方を置いて hidden で示し、状態欄の部分更新 data-ext-published に合わせて JS が切り替える）
         html = client.get(f"{TL}?seg={seg}").text
-        # 表示の切替は「標準タイムライン／拡張タイムライン」の2つ。種別は各時系列で絞り込む。
-        assert '<nav class="seg" aria-label="表示する字幕">' in html
-        assert f'<a href="{TL}?seg={seg}" aria-current="page">標準タイムライン</a>' in html
-        assert '<h2 id="cues-title">標準タイムライン</h2>' in html
-        assert '<select class="select select-sm" id="cue-kind" name="kind" aria-label="種別">' in html
-        assert ">すべて</a>" not in html and ">発話</a>" not in html and "「すべて」の表示" not in html
+        # 表示の切替は「標準／拡張」の2つ（アクセス可能名は標準タイムライン／拡張タイムライン）。
+        # よく使う条件は件数付きのセグメント、残りの種別・タグは「…」から選ぶ（2026-12-15 AB-1 lite）。
+        assert '<nav class="seg seg-view" aria-label="表示する字幕">' in html
+        assert f'<a href="{TL}?seg={seg}" aria-current="page" aria-label="標準タイムライン">標準</a>' in html
+        assert '<h2 id="cues-title">標準</h2>' in html
+        assert '<nav class="seg seg-quick" aria-label="よく使う条件">' in html
+        assert re.search(r'aria-current="true">すべて <span class="n num">\d+</span></a>', html)
+        assert '<label for="cue-kind">種別</label>' in html and '<select class="select select-sm" id="cue-kind" name="kind">' in html
         speech_only = client.get(f"{TL}?seg={seg}&kind=speech").text
         assert '<option value="speech" selected>発話</option>' in speech_only and "条件を解除" in speech_only
-        assert '<span class="seg-off" data-ext-nav="off" aria-disabled="true" title="公開済みの拡張ASSはありません">拡張タイムライン</span>' in html
-        assert re.search(r'<a [^>]*data-ext-nav="on"[^>]* hidden>拡張タイムライン</a>', html)
+        assert re.search(r'aria-current="true">発話 <span class="n num">\d+</span></a>', speech_only)
+        assert '<span class="seg-off" data-ext-nav="off" aria-disabled="true" aria-label="拡張タイムライン" title="公開済みの拡張ASSはありません">拡張</span>' in html
+        assert re.search(r'<a [^>]*data-ext-nav="on"[^>]* hidden>拡張</a>', html)
         assert 'data-ext-published="false"' in client.get(f"{TLP}/status?seg={seg}&part=ext").text
         assert "公開済みの拡張ASSはありません" in client.get(f"{TL}?seg={seg}&view=extended").text
 
@@ -302,15 +308,15 @@ def test_viewer_extended_view_reads_owned_file_and_filters(tmp_path):
         assert "data-speech-preview" not in gaps and "こんにちは" not in gaps
         assert "前半です" not in gaps and "発話 4 · コメント 1 · 欠損 1" in gaps
         html = client.get(f"{TL}?seg={seg}").text
-        assert f'<a href="{TL}?seg={seg}&amp;view=extended" data-ext-nav="on">拡張タイムライン</a>' in html
+        assert f'<a href="{TL}?seg={seg}&amp;view=extended" data-ext-nav="on" aria-label="拡張タイムライン">拡張</a>' in html
         assert re.search(r'<span class="seg-off" data-ext-nav="off"[^>]* hidden>', html)
         # 生成直後は状態欄の部分更新だけが届く（ページは再読込しない）。ここが公開ありを伝える
         assert 'data-ext-published="true"' in client.get(f"{TLP}/status?seg={seg}&part=ext").text
 
         ext = client.get(f"{TL}?seg={seg}&view=extended").text
         # 補正の操作は標準タイムラインだけ。拡張ASSはファイルの固定値なので出さない
-        assert 'data-tool="sync"' not in ext and 'data-tool="sync"' in client.get(f"{TL}?seg={seg}").text
-        assert '<h2 id="cues-title">拡張タイムライン</h2>' in ext
+        assert 'class="sync-bar' not in ext and 'class="sync-bar work-only"' in client.get(f"{TL}?seg={seg}").text
+        assert '<h2 id="cues-title">拡張</h2>' in ext
         assert "T01 候補" in ext and "S02 候補" in ext and "T01 サンプル" in ext and "話者不明" in ext
         assert "元の標準cue#1：前半です後半です" in ext
         assert "新規補完" in ext and "認識不確実" in ext and "受信時刻を代用" in ext
@@ -445,10 +451,13 @@ def test_viewer_layout_tools_and_sibling_navigation(tmp_path):
         assert f'href="{TL}?seg={"c" * 32}">区間2</a>' in html
         assert f'href="{TL}?seg={"b" * 32}" aria-current="page">区間1</a>' in html
         assert f'href="{TL}?seg=all">全体のコメント</a>' in html
-        # 既定は閲覧。補正（折りたたみ・既定は閉じる）と作業パネルは作業モードだけに出す
+        # 既定は閲覧。時刻補正のバー（1行・折りたたまない）と作業パネルは作業モードだけに出す。
+        # 右列は閲覧では選んだ行の詳細と区間のファイル（2026-12-15 AB-1 lite）
         assert 'data-viewer-mode="browse" aria-pressed="true"' in html
-        assert '<div class="viewer-tools work-only">' in html and '<details class="tool" data-tool="sync">' in html
-        assert 'class="card work-panel work-only" data-sample-panel=' in html
+        assert '<form class="sync-bar work-only" id="sync-form-' in html and 'data-tool="sync"' not in html
+        assert 'class="card insp work-panel work-only" data-sample-panel=' in html
+        assert 'class="card insp insp-browse"' in html and "data-row-detail" in html and 'data-region="subtitle-files"' in html
+        assert 'data-insp-toggle aria-expanded="false" aria-controls="insp-' in html
         assert 'data-work-tab="ass"' in html and 'data-work-tab="voice"' in html
         assert 'data-sample-list="ass"' in html and 'data-sample-list="voice"' in html
         # 発話行のチェックは作業モードの列だけ。コメント行には置かない
@@ -457,7 +466,7 @@ def test_viewer_layout_tools_and_sibling_navigation(tmp_path):
         assert f'href="{TL}?seg={"b" * 32}&amp;page_size=100&amp;at=1000#at"' in html
         assert "<video" not in html
         for part, marker in (("", "status-chips"), ("sync", "sync-basis"), ("ext", "ext-ass-status-box"),
-                             ("voice", "voice-box"), ("candidates", "voice-box")):
+                             ("voice", "voice-box"), ("candidates", "voice-box"), ("files", "filegrid")):
             response = client.get(f"{TLP}/status?seg={'b' * 32}&part={part}")
             assert response.status_code == 200 and marker in response.text
         assert client.get(f"{TLP}/status?seg={'b' * 32}&part=x").status_code == 422
@@ -536,8 +545,9 @@ def test_gap_jump_keeps_unsaved_preview_after_interactive_change(tmp_path, brows
                 page.set_default_timeout(6000)
                 page.goto(f"http://127.0.0.1:{browser_port}{TL}?seg={'b' * 32}&page_size=50")
                 page.locator('[data-viewer-mode="work"]').click()
-                page.locator('[data-tool="sync"] summary').click()
+                # 時刻補正は作業モードの1行のバー。時間の飛びの補正は「…」の中（2026-12-15 AB-1 lite）
                 page.locator("[data-sync-offset]").fill("-1200")
+                page.locator(".sync-more > summary").click()
                 page.locator("[data-use-timeline-shifts] + .track").click()
                 page.locator("[data-preview-offset]").click()
                 status = page.locator('[data-region="subtitle-status"]')
@@ -679,7 +689,7 @@ def test_work_panel_tabs_choose_cues_independently_and_register_only_heard_ones(
                 register = page.locator("[data-voice-register]")
 
                 expect(row(3)).to_be_hidden()
-                page.get_by_role("button", name="作業する").click()
+                page.get_by_role("button", name="作業", exact=True).click()
                 row(3).check()
                 row(4).check()
                 expect(count("ass")).to_have_text("2")
@@ -715,7 +725,9 @@ def test_work_panel_tabs_choose_cues_independently_and_register_only_heard_ones(
                 expect(count("voice")).to_have_text("2")
 
                 page.locator('[data-sample-list="voice"] [data-speech-preview][data-cue="1"]').click()
-                expect(register).to_have_text("試聴済みの 1 件を配信者プロファイルに登録")
+                # 登録の条件（試聴済みだけ）はボタンの件数で示す。アクセス可能名は節の名前のまま
+                expect(register).to_have_text("1件を配信者Aに登録")
+                expect(register).to_have_attribute("aria-label", "選択中のサンプルを配信者プロファイルに登録")
                 expect(page.locator('[data-sample-list="voice"] [data-sample-cue="1"]')).to_contain_text("試聴済み")
                 expect(page.locator('.table-cues tr[data-key="s1"]')).not_to_contain_text("試聴済み")
                 register.click()
@@ -725,7 +737,7 @@ def test_work_panel_tabs_choose_cues_independently_and_register_only_heard_ones(
                 expect(page.locator('[data-work-tab="voice"]')).to_be_focused()
 
                 # 「すべて外す」も開いているタブだけを外し、もう一方のタブには影響しない
-                page.locator("[data-sample-clear]").click()
+                page.locator('[data-work-pane="voice"] [data-sample-clear]').click()
                 expect(count("voice")).to_have_text("0")
                 expect(count("ass")).to_have_text("2")
                 expect(row(1)).not_to_be_checked()
@@ -980,12 +992,14 @@ def test_timeline_kind_and_tag_filters_are_split_and_combined_with_and(tmp_path,
             f"{TLP}/status?seg={seg_id}",
         ):
             status_html = client.get(url).text
+            # 状態の印は1列（区間の切替と同じ行の右）。収録済みは色だけで示し、それ以外は語を添える（2026-12-15 AB-1 lite）
             groups = re.findall(r'<ul class="status-chips".*?</ul>', status_html, re.S)
-            assert len(groups) == 2
-            source, output = [" ".join(re.sub(r"<[^>]+>", " ", group).split()) for group in groups]
-            assert source == "コメント 収録済み 2 件 文字起こし 収録済み 8 cue", url
-            assert groups[0].count('class="st ok">収録済み') == 2
-            assert output.startswith("コメントSRT 未出力 音声SRT 未出力 ASS 拡張"), url
+            assert len(groups) == 1
+            chips = " ".join(re.sub(r"<[^>]+>", " ", groups[0]).split())
+            assert chips.startswith(
+                "コメント 2 （収録済み） 発話 8 （文字起こし：収録済み） コメントSRT 未出力 （未出力） 音声SRT 未出力 （未出力） 拡張ASS"
+            ), url
+            assert groups[0].count('<li class="pill ok"') == 2
 
     finally:
         service.voices.stop()
@@ -1107,7 +1121,9 @@ def test_file_table_shows_only_owned_saves_and_keeps_previous_times(tmp_path, mo
         retry = client.get("/partials" + url).text
         assert "コメント 3 件を省略" not in retry
         assert retry.count("再出力が必要") == 2
-        assert client.get(f"{TLP}/status?seg={seg_id}").text.count("再出力が必要") == 2
+        chips = client.get(f"{TLP}/status?seg={seg_id}").text
+        for label in ("コメントSRT", "音声SRT"):
+            assert re.search(label + r'<span class="pill-word">再出力が必要</span>', chips), label
         for stamp in ("20:57:02", "20:59:09", "21:01:55"):
             assert f"2026/12/14 {stamp} 前回保存" in retry
         assert "話者推定 2分46秒" in retry
@@ -1167,9 +1183,10 @@ def test_recording_and_timeline_separate_processing_from_srt_exports(tmp_path):
         client = TestClient(service.app, base_url="http://127.0.0.1:18265")
         assert "segment_comment_state" not in client.get(f"/api/v1/sessions/{sid}").json()["segments"][0]
         status = client.get(f"{TLP}/status?seg={seg_id}").text
-        assert "コメント</span> <b>一部のみ</b>" in status
-        assert "コメントSRT</span> <b>完了</b>" in status
-        assert "音声SRT</span> <b>失敗</b>" in status
+        # 状態の印：完了は色だけ、それ以外は語を添える（2026-12-15 AB-1 lite）
+        assert 'title="コメント：一部のみ">コメント <span class="num">' in status and '<span class="pill-word">一部のみ</span>' in status
+        assert '<li class="pill ok" title="コメントSRT：完了">コメントSRT<span class="sr-only">（完了）</span></li>' in status
+        assert re.search(r'<li class="pill err" title="音声SRT：失敗[^"]*">音声SRT<span class="pill-word">', status)
         for prefix in ("", "/partials"):
             detail = client.get(f"{prefix}/recordings/{sid}").text
             _, rows = _matrix(detail)

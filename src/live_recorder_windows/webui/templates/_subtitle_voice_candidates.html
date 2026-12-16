@@ -1,45 +1,46 @@
 {% import "_ui.html" as ui %}
-{# 作業パネル「拡張ASS用サンプル」：配信者プロファイルに近い候補。候補は自動では選ばない。 #}
+{# 作業パネル「拡張ASS」の候補：配信者プロファイルに近い発話。候補は自動では選ばない。
+   並び（混在の兆候なし → 話者の切り替わり → 部分的な重なり、各群は声が近い順）と注意は見出しのツールチップに置く。 #}
 <div class="voice-box">
+  <h3 class="insp-h3"><span title="声が近い上位の発話を、混在の兆候なし・話者の切り替わり・部分的な重なりの順に並べます。印がなくても同席者の声が混じることがあります">候補</span><span class="spacer"></span>{% if voice.streamer_id and voice.profile_id and speech_generation %}{% set running = voice.job and voice.job.state == "running" %}<button type="button" class="btn btn-sm" data-voice-candidates="{{ segment_id }}" data-focus-key="voice-candidates" aria-label="配信者プロファイルから候補を提示"{{ ' disabled' if voice.status.state != 'ready' or running }}>候補を出す</button>{% endif %}</h3>
   {% if voice.streamer_id and voice.profile_id and speech_generation %}
   {% set running = voice.job and voice.job.state == "running" %}
-  <div class="actions sample-actions">
-    <button type="button" class="btn btn-sm" data-voice-candidates="{{ segment_id }}" data-focus-key="voice-candidates"{{ ' disabled' if voice.status.state != 'ready' or running }}>配信者プロファイルから候補を提示</button>
-  </div>
   {% if voice.status.state != 'ready' %}
-  <p class="sub muted">候補の提示には、配信者プロファイルのサンプルがあと{{ voice.status.required - voice.status.usable }}件必要です。</p>
+  <p class="sub"><span class="pill warn" title="登録時の品質検査で外れることがあるため、多めに確認してください">登録 あと <span class="num">{{ voice.status.required - voice.status.usable }}</span> 件</span></p>
   {% endif %}
   <div class="field-error" data-action-notice="candidates:{{ segment_id }}" role="status" hidden></div>
   {% if running %}
-  <p class="sub" role="status">候補を抽出しています…（録画の長さに応じて数分かかります）</p>
+  <p class="sub" role="status"><span class="pill run">抽出中</span></p>
   {% elif voice.job and voice.job.state == "failed" %}
   <p class="sub" role="status">候補を抽出できませんでした：{{ voice.job.error }}</p>
   {% elif voice.job and voice.job.state == "done" %}
   {% if voice.candidates %}
-  <p class="sub">声が近い上位の発話を、混在の兆候なし、話者の切り替わり、部分的な重なりの順に表示します。各グループ内は声が近い順です。印がなくても同席者の声が混じることがあります。試聴して、対象人物の声だけを選んでください。</p>
   <ul class="voice-list voice-candidates" aria-label="配信者プロファイルに近い発話の候補">
     {% for c in voice.candidates %}
     {% set other = other_speaker_cues.get(c.cue_index) %}
     <li class="voice-item">
+      <button type="button" class="kind kind-speech kind-play" data-speech-preview="{{ segment_id }}" data-cue="{{ c.cue_index }}" data-gen="{{ speech_generation }}" data-focus-key="candidate-play-{{ c.cue_index }}" aria-describedby="voice-cand-{{ c.cue_index }}" aria-pressed="false" aria-label="候補を試聴 {{ c.start_ms|cue }}" title="試聴">{{ ui.icon("play") }}</button>
       <div class="voice-main" id="voice-cand-{{ c.cue_index }}">
-        <span class="num">{{ c.start_ms|cue }}〜{{ c.end_ms|cue }} · cue#{{ c.cue_index }}{% if c.registered %} <span class="flag">登録済み</span>{% endif %}</span>
-        <span class="sub break-anywhere">{{ c.text }}</span>
-        {% if c.peak %}<span class="flag flag-review">一部で声が重なった可能性（1秒間の35%以上）</span>{% endif %}
-        {% if c.switched %}<span class="flag flag-review">話者が切り替わった可能性</span>{% endif %}
-        {% if c.blocked_pct %}<span class="flag" title="登録時の測り直しで声の混線が多かったため、プロファイル登録の対象外です">登録時の実測：声の混線（{{ c.blocked_pct }}%）</span>{% endif %}
-        {% if c.cue_index in voice.suspect_labels %}<span class="flag" title="登録できるかは登録時に測り直して決めます">{{ voice.suspect_labels[c.cue_index] }}</span>{% endif %}
-        {% if other %}<span class="flag" title="公開済み拡張ASSで別話者と推定された発話です">別の話者（{{ other }}）</span>{% endif %}
+        <span class="voice-text break-anywhere"><span class="num">cue#{{ c.cue_index }}</span> {{ c.text }}</span>
+        <span class="voice-flags">
+          <span class="sub num" title="{{ c.start_ms|cue }}〜{{ c.end_ms|cue }}">{{ "%.1f"|format(c.duration_ms / 1000) }}秒</span>
+          {% if c.registered %}<span class="flag">登録済み</span>{% endif %}
+          {% if c.peak %}<span class="flag flag-review" title="一部で声が重なった可能性（1秒間の35%以上）">重なり</span>{% endif %}
+          {% if c.switched %}<span class="flag flag-review" title="話者が切り替わった可能性">切り替わり</span>{% endif %}
+          {% if c.blocked_pct %}<span class="flag" title="登録時の測り直しで声の混線が多かったため、プロファイル登録の対象外です">登録時の実測：声の混線（{{ c.blocked_pct }}%）</span>{% endif %}
+          {% if c.cue_index in voice.suspect_labels %}<span class="flag" title="登録できるかは登録時に測り直して決めます">{{ voice.suspect_labels[c.cue_index] }}</span>{% endif %}
+          {% if other %}<span class="flag" title="公開済み拡張ASSで別話者と推定された発話です">別の話者（{{ other }}）</span>{% endif %}
+        </span>
       </div>
-      <div class="sample-item-actions">
-        <button type="button" class="kind kind-speech kind-play" data-speech-preview="{{ segment_id }}" data-cue="{{ c.cue_index }}" data-gen="{{ speech_generation }}" data-focus-key="candidate-play-{{ c.cue_index }}" aria-describedby="voice-cand-{{ c.cue_index }}" aria-pressed="false" aria-label="候補を試聴 {{ c.start_ms|cue }}" title="試聴">{{ ui.icon("play") }}</button>
-        {% if not other %}<button type="button" class="btn btn-xs sample-toggle" data-sample-toggle="{{ segment_id }}" data-cue="{{ c.cue_index }}" data-gen="{{ speech_generation }}" data-start-ms="{{ c.start_ms }}" data-end-ms="{{ c.end_ms }}" data-duration-ms="{{ c.duration_ms }}" data-start-label="{{ c.start_ms|cue }}" data-end-label="{{ c.end_ms|cue }}" data-overlaps="0" data-too-long="0" data-short="{{ '1' if c.short_for_sample else '0' }}" data-excerpt="{{ c.text[:48] }}" data-focus-key="candidate-{{ c.cue_index }}" aria-describedby="voice-cand-{{ c.cue_index }}" aria-pressed="false">サンプルに追加</button>{% endif %}
-      </div>
+      {% if not other %}<button type="button" class="btn btn-sm sample-toggle" data-sample-toggle="{{ segment_id }}" data-cue="{{ c.cue_index }}" data-gen="{{ speech_generation }}" data-start-ms="{{ c.start_ms }}" data-end-ms="{{ c.end_ms }}" data-duration-ms="{{ c.duration_ms }}" data-start-label="{{ c.start_ms|cue }}" data-end-label="{{ c.end_ms|cue }}" data-overlaps="0" data-too-long="0" data-short="{{ '1' if c.short_for_sample else '0' }}" data-excerpt="{{ c.text[:48] }}" data-focus-key="candidate-{{ c.cue_index }}" aria-describedby="voice-cand-{{ c.cue_index }}" aria-label="サンプルに追加" aria-pressed="false">追加</button>{% endif %}
     </li>
     {% endfor %}
   </ul>
   {% else %}
-  <p class="sub" role="status">条件に合う候補はありませんでした（1.5〜10秒で、他の発話や声と重ならないもの）。</p>
+  <p class="sub" role="status">条件に合う候補はありません（1.5〜10秒・他の発話や声と重ならないもの）</p>
   {% endif %}
   {% endif %}
+  {% elif voice.streamer_id and not voice.profile_id %}
+  <p class="sub muted">配信者プロファイル未設定</p>
   {% endif %}
 </div>

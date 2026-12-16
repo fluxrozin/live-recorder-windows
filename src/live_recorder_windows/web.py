@@ -46,6 +46,7 @@ from .reasons import LOG_HINT, stored_reason_label
 from .recorder import METRICS_INTERVAL_MS, MODE_LABEL, REQUEST_ID, SERVICE_LABEL, Rejected, recording_activity_label
 from .runtime import Busy
 from .secrets_env import ALL_LABELS, LABELS, SPEECH_LABELS, SecretEnvironmentLocked, SecretUnavailable
+from .speech_quality import REVIEW_LOW_LOGPROB
 from .stream_quality import reconnect_label
 from .streamers import StreamerError, avatar_mark
 from .subtitles import (
@@ -839,6 +840,7 @@ class Web:
         self.env.globals["srt_output_cell"] = srt_output_cell
         self.env.globals["srt_generation"] = srt_generation
         self.env.globals["extended_ass_generation"] = extended_ass_generation
+        self.env.globals["review_low_logprob"] = REVIEW_LOW_LOGPROB
         self.env.globals["health_services"] = health_services
         self.env.filters["dt_recent"] = self.dt_recent
         app = service.app
@@ -2428,7 +2430,8 @@ class Web:
             ext_view = self.service.subtitles.read_extended_timeline(
                 segment_id, query=q, kind=kind, speaker=speaker, tag=tag, page=page, size=size,
             ) or {"ext_reason": "unavailable", "ext_header": {}, "ext_rows": [], "ext_total": 0,
-                  "ext_speech_total": 0, "ext_comment_total": 0, "ext_other_speakers": []}
+                  "ext_speech_total": 0, "ext_comment_total": 0, "ext_other_speakers": [],
+                  "ext_filter_counts": {}, "ext_op_counts": {}}
             for row in ext_view["ext_rows"]:
                 if row["kind"] == "comment" and row.get("author_row") is not None:
                     source = row["author_row"]
@@ -2583,6 +2586,7 @@ class Web:
         templates = {
             "": "_subtitle_viewer_status.html", "sync": "_subtitle_sync_basis.html", "ext": "_subtitle_ext_status.html",
             "voice": "_subtitle_voice_status.html", "candidates": "_subtitle_voice_candidates.html",
+            "files": "_subtitle_files.html",
         }
         if part not in templates:
             raise Rejected(422, "表示の指定が不正です")

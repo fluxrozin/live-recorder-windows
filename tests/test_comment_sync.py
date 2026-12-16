@@ -209,7 +209,9 @@ def test_offset_only_refreshes_an_existing_export_and_detail_shows_editor(tmp_pa
         assert 'data-base="5000"' in viewer.text
         assert "開始前" in viewer.text and "ファイルに含まれません" not in viewer.text
         assert '<span class="kind kind-comment">コメント</span>' in viewer.text and ">発話</option>" in viewer.text
-        assert '<span class="num">comment#' in viewer.text and " · 視聴者 · @viewer</div>" in viewer.text
+        # 行には投稿者名だけ、識別番号と @ID は選んだ行の右列（行内の隠れた詳細）に置く（2026-12-15 AB-1 lite）
+        assert '<div class="sub">視聴者</div>' in viewer.text
+        assert '<h2 class="num">comment#' in viewer.text and '<dd>視聴者 <span class="sub">@viewer</span></dd>' in viewer.text
         assert "<td>音声</td>" not in viewer.text and ">音声</option>" not in viewer.text
         assert "ツイキャスの投稿時刻は秒単位です。" in viewer.text
         before = client.get(f"/partials/recordings/{session_id}/timeline?seg={first_id}&sync_offset_ms=-400")

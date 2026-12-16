@@ -443,7 +443,10 @@ def test_recording_pages_point_out_segments_without_extended_ass(tmp_path):
         assert 'data-recommend-all="true"' in client.get(status + "&part=ext").text
         page = client.get(f"/recordings/{SID}/timeline?seg={SEG1}").text
         assert 'btn btn-sm btn-primary" data-generate-extended-ass="' + SEG1 + '" data-all-segments="1"' in page
-        assert '<p class="sub" data-recommend-all-hint>' in page
+        # 説明の文は置かず、主ボタンの強調と「区間Nだけ」の短い名前で示す（2026-12-15 AB-1 lite）
+        assert 'data-recommend-all-hint' not in page
+        assert '<button type="button" class="btn btn-sm" data-generate-extended-ass="' + SEG1 + '" data-segment-no="1" data-only-segment' in page
+        assert '>区間1だけ</button>' in page and '>全2区間を作成</button>' in page
 
         with engine.begin() as connection:
             connection.execute(segments.update().where(segments.c.id == SEG1).values(
@@ -453,7 +456,8 @@ def test_recording_pages_point_out_segments_without_extended_ass(tmp_path):
         # 概要は「次の操作」で残りの区間を示し、作業パネル（拡張ASSのタブ）へ案内する（2026-12-15 AB 共通）
         assert "区間2に拡張ASSがありません。区間1のサンプルで全2区間を作成できます。" in detail
         assert f'data-open-work href="/recordings/{SID}/timeline?seg={SEG1}"' in detail
-        assert "拡張ASSのない区間があります（区間2）" in client.get(status).text
+        # 右列の「区間Nのファイル」で残りの区間を示す
+        assert "拡張ASSなし：区間2" in client.get(status + "&part=files").text
         assert 'data-recommend-all="true"' in client.get(status + "&part=ext").text
         # 残りが自区間だけのときは、全区間はすすめない。
         other = f"/partials/recordings/{SID}/timeline/status?seg={SEG2}&part=ext"

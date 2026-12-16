@@ -812,25 +812,28 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path, browser_port):
                 with page.expect_response(f"**/partials/recordings/{sid}/timeline**"):
                     page.goto(f"{base}/recordings/{sid}/timeline?seg={part}")
                 assert not list(rec.glob("fixture_*.srt"))
-                source = page.get_by_role("list", name="元データ").get_by_role("listitem")
-                output = page.get_by_role("list", name="字幕ファイル").get_by_role("listitem")
-                expect(source).to_have_text(["コメント 対象なし 0 件", "文字起こし 収録済み 1 cue"])
-                expect(output).to_have_text(["コメントSRT 未出力", "音声SRT 未出力", "ASS 完了"])
+                # 状態の印は区間の切替と同じ行の右、SRTの出力・削除は右列の「区間Nのファイル」（2026-12-15 AB-1 lite）
+                source = page.get_by_role("list", name="区間1の状態").get_by_role("listitem")
+                output = page.locator(".filegrid .pill")
+                expect(source.nth(0)).to_contain_text("コメント 0")
+                expect(source.nth(0)).to_contain_text("対象なし")
+                expect(source.nth(1)).to_contain_text("発話 1")
+                expect(output).to_have_text(["未出力", "未出力", "完了"])
                 with page.expect_response("**/api/v1/segments/*/speech-srt") as exported:
                     page.get_by_role("button", name="音声SRTを出力").click()
                 assert exported.value.json()["export_state"] == "valid"
                 assert "発話" in (rec / "fixture_speech.srt").read_text(encoding="utf-8")
-                expect(output.nth(1)).to_have_text("音声SRT 完了")
+                expect(output.nth(1)).to_have_text("完了")
                 with page.expect_response("**/api/v1/segments/*/comment-srt") as no_comments:
                     page.get_by_role("button", name="コメントSRTを出力").click()
                 assert no_comments.value.json()["srt_state"] == "none"
                 assert not (rec / "fixture_comment.srt").exists()
-                expect(output.first).to_have_text("コメントSRT 対象なし")
-                expect(source).to_have_text(["コメント 対象なし 0 件", "文字起こし 収録済み 1 cue"])
-                # 補正は作業モードだけに出る
-                expect(page.locator("details[data-tool='sync']")).to_be_hidden()
-                page.get_by_role("button", name="作業する").click()
-                page.locator("details[data-tool='sync'] > summary").click()
+                expect(output.first).to_have_text("対象なし")
+                expect(source.nth(0)).to_contain_text("対象なし")
+                expect(source.nth(1)).to_contain_text("発話 1")
+                # 補正は作業モードだけに出る（1行のバー）
+                expect(page.locator(".sync-bar")).to_be_hidden()
+                page.get_by_role("button", name="作業", exact=True).click()
                 offset = page.locator(f'[data-sync-offset="{part}"]')
                 offset.fill("2500")
                 offset.blur()
@@ -865,34 +868,43 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path, browser_port):
                 assert saved.value.json()["saved"] and not comment_file.exists()
                 expect(page.locator("#toasts")).to_contain_text("コメントSRTの再出力が必要です")
                 expect(output.first).to_contain_text("再出力が必要")
+                # 区間のファイルは閲覧の右列にある
+                page.get_by_role("button", name="閲覧", exact=True).click()
                 page.get_by_role("button", name="コメントSRTを再出力").click()
-                expect(output.first).to_have_text("コメントSRT 完了")
+                expect(output.first).to_have_text("完了")
                 assert b"00:00:00,250" in comment_file.read_bytes()
 
                 # 削除の既定はキャンセル。元データを残して種別ごとに未出力へ戻す。
                 dialog = page.get_by_role("dialog")
                 original_size = page.viewport_size
                 page.set_viewport_size({"width": 390, "height": 844})
-                for button in page.locator("[data-srt-actions] button").all():
+                # 1280px未満の右列は引き出し。ツールバーの「詳細」で開く
+                page.locator("[data-insp-toggle]").click()
+                for button in page.locator("[data-srt-actions] > button, [data-srt-actions] summary").all():
                     box = button.bounding_box()
                     assert box and box["x"] >= 0 and box["x"] + box["width"] <= 390
                 for index, label, file in [(0, "コメントSRT", comment_file), (1, "音声SRT", rec / "fixture_speech.srt")]:
+                    # 削除は各ファイルの「…」の中
+                    more = page.locator(f'summary[aria-label="{label}のその他の操作"]')
                     delete = page.get_by_role("button", name=f"{label}を削除")
+                    more.click()
                     delete.click()
                     expect(dialog).to_contain_text(file.name)
                     expect(dialog.get_by_role("button", name="キャンセル")).to_be_focused()
                     page.keyboard.press("Escape")
                     expect(dialog).to_be_hidden()
                     assert file.exists()
+                    more.click()
                     delete.click()
                     with page.expect_response("**/api/v1/segments/*/*-srt") as deleted:
                         dialog.get_by_role("button", name="削除する").click()
                     assert deleted.value.status == 200 and deleted.value.json()["removed"]
-                    expect(output.nth(index)).to_have_text(f"{label} 未出力")
+                    expect(output.nth(index)).to_have_text("未出力")
                     expect(delete).to_have_count(0)
                     expect(page.get_by_role("button", name=f"{label}を出力")).to_be_enabled()
                     assert not file.exists()
                 expect(source.nth(1)).to_contain_text("収録済み")
+                expect(source.nth(1)).to_have_class("pill ok")
                 page.set_viewport_size(original_size)
 
                 with page.expect_response("**/api/v1/settings"):

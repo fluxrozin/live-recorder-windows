@@ -7,13 +7,8 @@
 {% set tlp = "/partials/recordings/" ~ s.id ~ "/timeline" %}
 {% block content %}
 {% include "_recording_head.html" %}
-{% if parts %}
-<nav class="seg seg-parts" aria-label="区間">
-  <a href="{{ tl }}?seg=all"{% if mode == "comments" %} aria-current="page"{% endif %}>全体のコメント</a>
-  {% for part in parts %}<a href="{{ tl }}?seg={{ part.id }}"{% if mode == "segment" and seg == part.id %} aria-current="page"{% endif %}>区間{{ part.segment_no }}</a>{% endfor %}
-</nav>
-{% endif %}
 {% if mode == "comments" %}
+{% include "_timeline_parts.html" %}
 <form class="toolbar filters" method="get" action="{{ tl }}" aria-label="コメントの絞り込み" data-live-filter>
   {% if seg %}<input type="hidden" name="seg" value="{{ seg }}">{% endif %}
   <div class="search toolbar-search">{{ ui.icon("search") }}<input class="input" id="cs-q" name="q" type="search" value="{{ q }}" placeholder="本文で検索" aria-label="本文で検索"></div>

@@ -490,7 +490,7 @@ def test_browser_keeps_one_sample_list_across_segment_tabs(tmp_path, browser_por
 
                 cards = page.locator('[data-sample-list="ass"] [data-sample-cue] strong')
                 page.goto(base + SEG1, wait_until="domcontentloaded")
-                page.get_by_role("button", name="作業する").click()
+                page.get_by_role("button", name="作業", exact=True).click()
                 row(2).check()
                 page.goto(base + SEG2, wait_until="domcontentloaded")
                 # 別区間のタブでも同じ一覧が出る。開いている区間の発話行は、この区間の項目だけがチェックになる

@@ -279,6 +279,8 @@
   // 新しい部分HTMLが今の表示と同じ形（要素名・子の数）なら、差のある文字と属性だけを直す。
   // 開閉状態（details の open）は保ち、入力欄を含む領域や形が違うときは false を返して全置換に任せる。
   let onCuesPatched = () => {};
+  // 時系列の行が差し替わったとき、右列の「選んだ行」を写し直す（字幕ビューワーで設定）。
+  let onRowsPatched = () => {};
   function patchRegion(el, html) {
     if (el.querySelector("input:not([data-sample-toggle]), select, textarea")) return false;
     const next = document.createElement("template");
@@ -660,6 +662,7 @@
     const cues = $("[data-region='subtitle-cues']");
     if (cues) {
       onCuesPatched = () => {
+        onRowsPatched();
         syncExtendedAssSamples();
         if (!speechPlaying || paintSpeech()) return;
         const playing = speechPlaying;
@@ -706,7 +709,7 @@
       segmentId: marker.dataset.segmentId || "",
       generation: marker.dataset.speechGeneration || "",
       profileId: profile?.dataset.voiceProfile || "",
-      profileName: profile?.querySelector("a")?.textContent || "",
+      profileName: profile?.dataset.voiceName || profile?.querySelector("a")?.textContent || "",
       cueTotal: Number(marker.dataset.speechCueTotal || "0"),
       extState: marker.dataset.extendedAssState || "none",
       canGenerate: marker.dataset.extendedAssCanGenerate === "1",
@@ -811,30 +814,27 @@
     const sec = Math.max(0, Number(ms || 0)) / 1000;
     return sec >= 10 ? sec.toFixed(1) : sec.toFixed(2);
   }
-  function buildSampleWarnings(items) {
-    const warnings = [];
-    if (sampleResetNotice) warnings.push(sampleResetNotice);
-    if (!items.length) return warnings;
-    if (items.length < SAMPLE_REC_MIN) {
-      warnings.push(`推奨件数は ${SAMPLE_REC_MIN}〜${SAMPLE_REC_MAX} 件です（現在 ${items.length} 件）。少ないと推定が不安定になることがあります。`);
-    } else if (items.length > SAMPLE_REC_MAX) {
-      warnings.push(`推奨件数は ${SAMPLE_REC_MIN}〜${SAMPLE_REC_MAX} 件です（現在 ${items.length} 件）。多すぎると他話者が混入しやすくなります。`);
-    }
-    const totalMs = items.reduce((sum, item) => sum + (Number(item.duration_ms) || 0), 0);
-    if (totalMs < SAMPLE_REC_MIN_MS) {
-      warnings.push(`合計発話時間が短めです（現在 ${formatSec(totalMs)} 秒 · 目安 10〜30 秒）。`);
-    } else if (totalMs > SAMPLE_REC_MAX_MS) {
-      warnings.push(`合計発話時間が長めです（現在 ${formatSec(totalMs)} 秒 · 目安 10〜30 秒）。`);
-    }
-    const shorts = items.filter((item) => item.short).map((item) => `区間${item.segment_no} cue#${item.cue_id}`);
-    if (shorts.length) {
-      warnings.push(`極端に短い発話（1.5秒未満）が含まれています：${shorts.join(", ")}`);
-    }
-    const overlaps = items.filter((item) => item.overlaps).map((item) => `区間${item.segment_no} cue#${item.cue_id}`);
-    if (overlaps.length) {
-      warnings.push(`SRT時刻上で他発話と重なる候補が含まれています：${overlaps.join(", ")}（単独発話への変更を推奨）`);
-    }
-    return warnings;
+  // 選択の注意は世代・登録先の変更による解除の通知だけを文で出す。件数と合計秒数は目盛り、極短・重複は各項目の印で示す。
+  function buildSampleWarnings() {
+    return sampleResetNotice ? [sampleResetNotice] : [];
+  }
+  // 件数と合計秒数の目盛り。推奨範囲（3〜5件・10〜30秒）を外れたら注意の色にする。
+  function paintSampleMeter(count, totalMs) {
+    const meter = samplePanel && $("[data-sample-meter]", samplePanel);
+    if (!meter) return;
+    const seconds = Math.max(0, totalMs) / 1000;
+    const countEl = $("[data-meter-count]", meter);
+    const secEl = $("[data-meter-seconds]", meter);
+    setText(countEl, String(count));
+    setText(secEl, count ? formatSec(totalMs) : "0");
+    const countOff = count > 0 && (count < SAMPLE_REC_MIN || count > SAMPLE_REC_MAX);
+    const secOff = count > 0 && (totalMs < SAMPLE_REC_MIN_MS || totalMs > SAMPLE_REC_MAX_MS);
+    countEl?.classList.toggle("is-off", countOff);
+    secEl?.classList.toggle("is-off", secOff);
+    meter.classList.toggle("is-off", secOff);
+    const fill = $("[data-meter-fill]", meter);
+    const width = String(Math.min(40, seconds).toFixed(2));
+    if (fill && fill.getAttribute("width") !== width) fill.setAttribute("width", width);
   }
   // 登録時の実測は重なり率%、事前検査は測定経路を含む注意文。状況欄の世代が一致するときだけ使う。
   function voiceMarks(meta, name) {
@@ -868,7 +868,9 @@
     button.hidden = !meta.generation || !$("[data-voice-profile]", samplePanel);
     const count = voiceRegisterTargets(meta, items).length;
     button.disabled = voiceSubmitting || count === 0;
-    const label = count ? `試聴済みの ${count} 件を配信者プロファイルに登録` : "選択中のサンプルを配信者プロファイルに登録";
+    // 登録の条件（試聴済みだけ）はボタンの件数で示す。アクセス可能名は節の名前のまま。
+    const name = meta.profileName || "配信者";
+    const label = count ? `${count}件を${name}に登録` : `${name}に登録`;
     if (button.textContent !== label) button.textContent = label;
   }
   function setText(node, value) {
@@ -912,11 +914,12 @@
     idSpan.textContent = name;
     pick.append(box, idSpan);
     const rangeSpan = document.createElement("span");
-    rangeSpan.className = "sub num";
-    rangeSpan.textContent = `${item.start_label}〜${item.end_label}（${formatSec(item.duration_ms)}秒）`;
+    rangeSpan.className = "sub num sample-len";
+    rangeSpan.title = `${item.start_label}〜${item.end_label}`;
+    rangeSpan.textContent = `${formatSec(item.duration_ms)}秒`;
     head.append(pick);
-    if (use === "ass" && item.segment_id === meta.segmentId && marks.auto.has(item.cue_id)) {
-      head.append(flagMark("自動選択"));
+    if (use === "ass") {
+      head.append(flagMark(item.segment_id === meta.segmentId && marks.auto.has(item.cue_id) ? "自動" : "手動"));
     }
     head.append(rangeSpan);
     if (item.overlaps) head.append(sampleChip("warn", "他発話と重複"));
@@ -965,13 +968,20 @@
 
     const removeBtn = document.createElement("button");
     removeBtn.type = "button";
-    removeBtn.className = "btn btn-xs";
+    removeBtn.className = "btn btn-xs btn-icon";
     removeBtn.dataset.sampleRemove = String(item.cue_id);
     removeBtn.dataset.sampleUse = use;
     removeBtn.dataset.seg = item.segment_id;
     removeBtn.dataset.focusKey = `remove-${use}-${id}`;
-    removeBtn.textContent = "取り消し";
+    removeBtn.title = "取り消し";
     removeBtn.setAttribute("aria-label", `候補 ${name} を取り消し`);
+    const xSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    xSvg.setAttribute("class", "ni");
+    xSvg.setAttribute("aria-hidden", "true");
+    const xUse = document.createElementNS("http://www.w3.org/2000/svg", "use");
+    xUse.setAttribute("href", "#i-x");
+    xSvg.append(xUse);
+    removeBtn.append(xSvg);
     controls.append(playBtn, removeBtn);
 
     const main = document.createElement("div");
@@ -1016,12 +1026,11 @@
 
       const draft = $("[data-auto-draft]", samplePanel);
       if (draft) draft.hidden = !marks.auto.size || (marks.auto.size === assItems.length && [...marks.auto].every((id) => assCues.has(id)));
-      setText($("[data-pool-count]", samplePanel), `選択 ${activeItems.length} 件`);
       setText($('[data-tab-count="ass"]', samplePanel), String(assItems.length));
       setText($('[data-tab-count="voice"]', samplePanel), String(voiceItems.length));
-      setText($("[data-sample-count]", samplePanel), assItems.length
-        ? `選択 ${assItems.length} 件（合計 ${formatSec(totalMs)} 秒 · 推奨 3〜5 件 · 10〜30 秒）`
-        : "選択 0 件（推奨 3〜5 件 · 合計 10〜30 秒）");
+      // 上限は「3 / 20」の件数で、推奨範囲は目盛りの帯で示す（説明の文は置かない）。
+      setText($("[data-sample-count]", samplePanel), `${assItems.length} / ${SAMPLE_MAX_COUNT}`);
+      paintSampleMeter(assItems.length, totalMs);
       for (const pane of $$("[data-work-pane]", samplePanel)) {
         const use = pane.dataset.workPane;
         const paneItems = use === "ass" ? assItems : voiceItems;
@@ -1053,7 +1062,7 @@
       }
 
       // 推奨件数などの注意は拡張ASS用サンプルのもの。選び直しの通知はどちらのタブにも出す。
-      const warnings = buildSampleWarnings(workTab === "ass" ? assItems : []);
+      const warnings = buildSampleWarnings();
       const warnEl = $("[data-sample-warnings]", samplePanel);
       if (warnEl) {
         warnEl.hidden = warnings.length === 0;
@@ -1074,7 +1083,6 @@
       if (overwriteWrap) overwriteWrap.hidden = !meta.protectedComplete;
       if (overwriteBox && !meta.protectedComplete) overwriteBox.checked = false;
 
-      const clearBtn = $("[data-sample-clear]", samplePanel);
       const reasonEl = $("[data-sample-blocked-reason]", samplePanel);
       for (const genBtn of samplePanel.querySelectorAll("[data-generate-extended-ass]")) {
         genBtn.disabled = sampleSubmitting || !meta.canGenerate || !meta.generation || assItems.length === 0;
@@ -1082,7 +1090,8 @@
       }
       const cancelBtn = $("[data-cancel-extended-ass]", samplePanel);
       if (cancelBtn) cancelBtn.hidden = !meta.sessionActive;
-      if (clearBtn) {
+      // 「すべて外す」は各タブの下端にあり、開いているタブの選択にだけ効く。
+      for (const clearBtn of $$("[data-sample-clear]", samplePanel)) {
         clearBtn.disabled = sampleSubmitting || activeItems.length === 0;
       }
       if (reasonEl) {
@@ -1103,7 +1112,7 @@
           const on = current && assCues.has(Number(control.dataset.cue));
           const pressed = on ? "true" : "false";
           if (control.getAttribute("aria-pressed") !== pressed) control.setAttribute("aria-pressed", pressed);
-          setText(control, on ? "選択済み" : "サンプルに追加");
+          setText(control, on ? "追加済み" : "追加");
         }
       }
       syncVoiceRegister(meta, voiceItems);
@@ -1283,9 +1292,18 @@
     } catch { /* 無視 */ }
     if (storedMode === "work") setMode("work");
     setPanel(storedPanel !== "closed");
+    // 1280px未満の右列は引き出し。ツールバーのボタンで開閉し、Escape・✕で閉じる。
+    const narrow = window.matchMedia("(max-width: 1279.98px)");
+    const insToggle = $("[data-insp-toggle]", viewerRoot);
+    const setDrawer = (open) => {
+      viewerRoot.classList.toggle("is-insp-open", open);
+      insToggle?.setAttribute("aria-expanded", open ? "true" : "false");
+    };
+    narrow.addEventListener("change", () => { if (!narrow.matches) setDrawer(false); });
     const redoSamples = () => {
       setMode("work");
       setPanel(true);
+      if (narrow.matches) setDrawer(true);
       store("lr:viewer-mode", "work");
       store("lr:viewer-panel", "open");
       const tab = $('[data-work-tab="ass"]', samplePanel);
@@ -1300,9 +1318,84 @@
     }
     // キーボード向け：表を通らずに作業パネルへ移り、最後にチェックや試聴をした発話行へ戻れるようにする。
     let listFocusKey = "";
+    // 閲覧の右列：選んだ行の詳細。行の中の隠れた .row-detail を写し、試聴ボタンは行のものを複製する。
+    let selectedKey = "";
+    const detailBox = $("[data-row-detail]", viewerRoot);
+    const showRowDetail = () => {
+      if (!detailBox) return;
+      const cues = $("[data-region='subtitle-cues']", viewerRoot);
+      for (const row of $$("tr.is-selected", cues)) if (row.dataset.key !== selectedKey) row.classList.remove("is-selected");
+      const row = selectedKey ? $(`tr[data-key="${CSS.escape(selectedKey)}"]`, cues) : null;
+      const source = row && $(".row-detail", row);
+      if (!source) {
+        if (!$("[data-row-empty]", detailBox)) {
+          const empty = document.createElement("p");
+          empty.className = "insp-empty sub muted";
+          empty.dataset.rowEmpty = "";
+          empty.textContent = "行を選ぶと詳細を表示します";
+          detailBox.replaceChildren(empty);
+        }
+        return;
+      }
+      row.classList.add("is-selected");
+      const sig = source.innerHTML;
+      if (detailBox.dataset.sig === `${selectedKey}|${sig}`) return;
+      const more = $("[data-insp-more]", detailBox)?.getAttribute("aria-expanded") === "true";
+      detailBox.dataset.sig = `${selectedKey}|${sig}`;
+      detailBox.replaceChildren(...[...source.cloneNode(true).childNodes]);
+      const slot = $("[data-detail-play]", detailBox);
+      const play = $("[data-speech-preview]", row);
+      if (slot && play) {
+        const copy = play.cloneNode(true);
+        copy.dataset.focusKey = `detail-${play.dataset.focusKey || ""}`;
+        copy.removeAttribute("aria-describedby");
+        slot.replaceWith(copy);
+      } else slot?.remove();
+      const toggle = $("[data-insp-more]", detailBox);
+      if (toggle && more) {
+        toggle.setAttribute("aria-expanded", "true");
+        const body = $("[data-insp-more-body]", detailBox);
+        if (body) body.hidden = false;
+      }
+      paintSpeech();
+    };
+    const selectRow = (row) => {
+      if (!row?.dataset.key || !$(".row-detail", row)) return;
+      selectedKey = row.dataset.key;
+      showRowDetail();
+    };
+    onRowsPatched = showRowDetail;
+    selectRow($("[data-region='subtitle-cues'] tr#at", viewerRoot));
+    viewerRoot.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && viewerRoot.classList.contains("is-insp-open") && !event.target.closest("details[open], dialog")) {
+        setDrawer(false);
+        insToggle?.focus({ preventScroll: true });
+      }
+    });
     viewerRoot.addEventListener("click", (event) => {
       if (event.target.closest("[data-edit-ass]") && samplePanel) {
         redoSamples();
+        return;
+      }
+      const pickedRow = event.target.closest("[data-region='subtitle-cues'] tr[data-key]");
+      if (pickedRow && (event.target.closest("[data-row-pick], [data-speech-preview]") || !event.target.closest("a, button, input, label, select, summary, details"))) {
+        if (!getSelection()?.toString()) selectRow(pickedRow);
+      }
+      const moreToggle = event.target.closest("[data-insp-more]");
+      if (moreToggle) {
+        const open = moreToggle.getAttribute("aria-expanded") !== "true";
+        moreToggle.setAttribute("aria-expanded", open ? "true" : "false");
+        const body = $("[data-insp-more-body]", moreToggle.parentElement);
+        if (body) body.hidden = !open;
+        return;
+      }
+      if (event.target.closest("[data-insp-toggle]")) {
+        setDrawer(!viewerRoot.classList.contains("is-insp-open"));
+        return;
+      }
+      if (event.target.closest("[data-insp-close]")) {
+        setDrawer(false);
+        insToggle?.focus({ preventScroll: true });
         return;
       }
       const acted = event.target.closest(".viewer-main [data-focus-key]");
@@ -1310,6 +1403,7 @@
       if (event.target.closest("[data-work-skip]")) {
         setPanel(true);
         store("lr:viewer-panel", "open");
+        if (narrow.matches) setDrawer(true);
         $(`[data-work-tab="${workTab}"]`, viewerRoot)?.focus({ preventScroll: true });
         $(".work-panel", viewerRoot)?.scrollIntoView({ block: "nearest" });
         return;
@@ -1330,6 +1424,12 @@
       const toggle = event.target.closest("[data-work-close], [data-work-open]");
       if (toggle) {
         const open = toggle.hasAttribute("data-work-open");
+        // 引き出しの✕は引き出しを閉じる（パネルの開閉は変えない）。
+        if (!open && narrow.matches) {
+          setDrawer(false);
+          insToggle?.focus({ preventScroll: true });
+          return;
+        }
         setPanel(open);
         store("lr:viewer-panel", open ? "open" : "closed");
         $(open ? "[data-work-close]" : "[data-work-open]", viewerRoot)?.focus({ preventScroll: true });
@@ -1568,20 +1668,6 @@
     });
   }
 
-  // ---------- タイムライン：折りたたみツール（時刻補正） ----------
-  if (viewerRoot) {
-    const toolKey = (name) => `lr:viewer-tool:${name}`;
-    for (const tool of $$("details[data-tool]", viewerRoot)) {
-      const name = tool.dataset.tool;
-      let remembered = null;
-      try { remembered = sessionStorage.getItem(toolKey(name)); } catch { /* 無視 */ }
-      if (remembered === "1") tool.open = true;
-      tool.addEventListener("toggle", () => {
-        try { sessionStorage.setItem(toolKey(name), tool.open ? "1" : "0"); } catch { /* 無視 */ }
-      });
-    }
-  }
-
   // ホームのURL録画：開始できるかは見出し直下の領域（保存先・保守モード）から反映する。
   function instantAvailable() {
     return $("[data-instant-available]")?.dataset.instantAvailable !== "0";
@@ -1634,7 +1720,12 @@
     const recommendAll = box.dataset.recommendAll === "true";
     for (const hint of $$("[data-recommend-all-hint]")) hint.hidden = !recommendAll;
     for (const button of $$("[data-generate-extended-ass]")) {
-      if (!button.dataset.allSegments) setText(button, published ? "選択したサンプルで再生成" : "選択したサンプルで生成");
+      if (!button.dataset.allSegments) {
+        // 表示は短い名前（複数区間なら「区間Nだけ」）、アクセス可能名は節の名前。
+        const name = published ? "選択したサンプルで再生成" : "選択したサンプルで生成";
+        if (button.getAttribute("aria-label") !== name) button.setAttribute("aria-label", name);
+        if (!button.hasAttribute("data-only-segment")) setText(button, published ? "再生成" : "生成");
+      }
       button.classList.toggle("btn-primary", (button.dataset.allSegments === "1") === recommendAll);
     }
   }
@@ -1676,6 +1767,14 @@
       useShifts: toggle ? toggle.checked : null,
       baseShifts: prev?.baseShifts ?? baseShifts,
     });
+    paintSyncDirty(id);
+  }
+  // 時刻補正のバーの「未保存」の印：保存値と違う入力か、保存前の補正を表示している間に出す。
+  function paintSyncDirty(id) {
+    const mark = document.querySelector(`#sync-form-${CSS.escape(id)} [data-sync-dirty]`);
+    if (!mark) return;
+    const previewing = Boolean(document.querySelector("form.viewer-filter input[name='sync_offset_ms'], form.viewer-filter input[name='use_timeline_shifts']"));
+    mark.hidden = !syncDrafts.has(id) && !previewing;
   }
   function restoreSyncDrafts(scope) {
     const fields = $$("[data-sync-offset]", scope);
@@ -1773,6 +1872,7 @@
       }
       shiftHidden.value = useShifts ? "1" : "0";
     }
+    paintSyncDirty(id);
     // プレビューは時系列だけを差し替える。状態欄の次の自動更新にも同じ値を渡す。
     const status = regionEl("subtitle-status");
     if (!status) return;
@@ -2837,8 +2937,7 @@
             region.dataset.src = `${url.pathname}${url.search}`;
           }
           setPreviewOffsetField(id, offset, offset, useShifts, useShifts);
-          const savedLabel = document.querySelector("[data-sync-saved-label]");
-          if (savedLabel) savedLabel.textContent = offset.toLocaleString("ja-JP");
+          if (field) field.title = `保存済み ${offset.toLocaleString("ja-JP")} ms。＋で遅らせ、−で早めます`;
         } else actionNotice(`sync:${id}`, result.ok ? "時刻補正を保存できませんでした。" : errorText(result));
         const excluded = result.json?.excluded;
         const received = result.json?.received_fallback;

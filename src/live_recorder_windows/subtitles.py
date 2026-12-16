@@ -4120,7 +4120,17 @@ class SubtitlePipeline:
                 "review": review_marks(cue),
                 "avg_logprob": cue.get("avg_logprob"),
                 "no_speech_prob": cue.get("no_speech_prob"),
+                "timing_source": cue.get("timing_source"),
             })
+        # ツールバーのよく使う条件の件数。絞り込み・検索の前の区間全体で数える。
+        filter_counts = {
+            "all": len(timeline),
+            "comment": sum(1 for item in timeline if item["kind"] == "comment"),
+            "speech": sum(1 for item in timeline if item["kind"] == "speech"),
+            "gap": sum(1 for item in timeline if item["kind"] == "gap"),
+            "review": sum(1 for item in timeline if _matches_timeline_tag(item, "review")),
+            "sample_recommended": sum(1 for item in timeline if _matches_timeline_tag(item, "sample_recommended")),
+        } if include_rows else None
         needle = query.strip().casefold()
         if needle or kind != "all" or tag != "all":
             filtered = []
@@ -4167,6 +4177,7 @@ class SubtitlePipeline:
             "segment": seg_dict,
             "rows": timeline[start_idx:start_idx + size],
             "total": total,
+            "filter_counts": filter_counts,
             "page": page,
             "speech_reason": speech_reason,
             "received_fallback": received_fallback,
@@ -4202,13 +4213,18 @@ class SubtitlePipeline:
             sa.select(
                 segments.c.id, segments.c.segment_no, segments.c.state, segments.c.ass_path, segments.c.ass_kind,
                 segments.c.ass_state, segments.c.ass_attempt_kind, segments.c.speech_state,
-                segments.c.transcript_generation,
+                segments.c.transcript_generation, segments.c.ass_updated_at,
             )
             .where(segments.c.session_id == session_id)
             .order_by(segments.c.segment_no.asc())
         ).mappings().all()
+        # extended は拡張ASSの試行の状態（作業パネルの下端の進み具合用）。拡張の試行でなければ None。
         siblings = [
-            {"id": row["id"], "segment_no": row["segment_no"], "generation": row["transcript_generation"] or ""}
+            {
+                "id": row["id"], "segment_no": row["segment_no"], "generation": row["transcript_generation"] or "",
+                "extended": row["ass_state"] if row["ass_attempt_kind"] == "extended" else None,
+                "extended_at": row["ass_updated_at"] if row["ass_attempt_kind"] == "extended" else None,
+            }
             for row in rows if row["state"] == "valid"
         ]
         return siblings, extended_ass_coverage(rows)
@@ -4266,6 +4282,21 @@ class SubtitlePipeline:
             "ext_speech_total": sum(1 for e in events if e["kind"] == "speech"),
             "ext_comment_total": sum(1 for e in events if e["kind"] == "comment"),
             "ext_gap_total": sum(1 for e in events if e["kind"] == "gap"),
+            # ツールバーのよく使う条件の件数（区間全体）と、公開版の要約に出す処理の件数。
+            "ext_filter_counts": {
+                "all": len(events),
+                "comment": len(filter_events(events, kind="comment")),
+                "speech": len(filter_events(events, kind="speech")),
+                "target": len(filter_events(events, speaker="target")),
+                "other": len(filter_events(events, speaker="other")),
+                "unknown": len(filter_events(events, speaker="unknown")),
+                "review": len(filter_events(events, tag="review")),
+            },
+            "ext_op_counts": {
+                "split": sum(1 for e in events if e["kind"] == "speech" and e.get("op") == "split"),
+                "complement": sum(1 for e in events if e["kind"] == "speech" and e.get("op") in ("partial_complement", "new")),
+                "overlap": sum(1 for e in events if e["kind"] == "speech" and e.get("op") == "overlap"),
+            },
             "ext_other_speakers": sorted({
                 str(e["speaker_id"]) for e in events
                 if e["kind"] == "speech" and e["role"] == "other" and e.get("speaker_id")
