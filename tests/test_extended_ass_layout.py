@@ -185,6 +185,32 @@ def test_browser_delete_keeps_generation_when_another_tab_regenerates(tmp_path, 
         engine.dispose()
 
 
+@pytest.mark.parametrize("substitute", ["empty", "other-video"])
+def test_ass_delete_keeps_publication_until_original_folder_returns(tmp_path, substitute):
+    service, engine, video, gen, main, _, _ = _setup(tmp_path, 18324)
+    try:
+        assert _generate(service, gen)["ass_state"] == "completed"
+        before = _row(engine)
+        body = {"generation": extended_ass_generation(before)}
+        headers = {"X-CSRF-Token": service.csrf}
+        client = TestClient(service.app, base_url="http://127.0.0.1:18324")
+        url = f"/api/v1/segments/{SEG}/ass"
+        original = video.parent.rename(tmp_path / "offline")
+        video.parent.mkdir()
+        if substitute == "other-video":
+            video.write_bytes(b"foreign")
+        response = client.request("DELETE", url, headers=headers, json=body)
+        assert response.status_code == 409 and _row(engine) == before
+        assert not main.exists() and (original / main.name).is_file()
+        video.parent.rename(tmp_path / "substitute")
+        original.rename(video.parent)
+        response = client.request("DELETE", url, headers=headers, json=body)
+        assert response.status_code == 200 and response.json()["standard_restored"]
+        assert _row(engine).ass_kind == "standard"
+    finally:
+        engine.dispose()
+
+
 def test_viewer_shows_delete_button_and_rejects_while_busy_or_foreign(tmp_path):
     service, engine, video, gen, main, normal, legacy = _setup(tmp_path, 18322)
     try:

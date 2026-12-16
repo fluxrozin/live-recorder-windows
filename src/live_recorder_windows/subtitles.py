@@ -85,6 +85,7 @@ from .media import Job, MediaInterrupted, MediaTools, child_environment, format_
 from .media_ops import (
     LEGACY_HOLD_NOTE,
     ass_target,
+    delete_owned_ass,
     delete_owned_srt,
     publish_initial_subtitle,
     reconcile_subtitle_replacements,
@@ -2481,7 +2482,6 @@ class SubtitlePipeline:
 
             if not comment_cues and not speech_cues:
                 if cmt_normal_empty and sp_normal_empty:
-                    existing_id = (int(seg.ass_volume_id), int(seg.ass_file_id)) if seg.ass_volume_id and seg.ass_file_id else None
                     if seg.ass_path and _volume_hidden(seg.ass_path):
                         with self.engine.begin() as connection:
                             connection.execute(segments.update().where(segments.c.id == seg_id).values(
@@ -2490,9 +2490,9 @@ class SubtitlePipeline:
                                 ass_updated_at=now_iso,
                             ))
                         return {"segment_id": seg_id, "ass_state": "failed"}
-                    if seg.ass_path and existing_id and Path(seg.ass_path).is_file():
+                    if seg.ass_path:
                         try:
-                            remove_owned(Path(seg.ass_path), existing_id)
+                            delete_owned_ass(seg)
                         except (OSError, ValueError) as exc:
                             # 要求§7.10・§17: 既存ASS削除不成功時はDB管理情報を消さず保全する
                             logger.warning("既存ASSの削除に失敗 segment=%s", seg_id, exc_info=True)
@@ -3019,17 +3019,8 @@ class SubtitlePipeline:
             target = Path(seg.ass_path)
             if not volume_mounted(target):
                 raise RuntimeError("保存先ドライブが接続されていないため削除できません")
-            recorded = (
-                (int(seg.ass_volume_id), int(seg.ass_file_id))
-                if seg.ass_volume_id and seg.ass_file_id else None
-            )
             try:
-                checked = checked_local_path(target)
-                current = file_identity(checked) if checked.exists() else None
-                if current is not None:
-                    if current != recorded:
-                        raise ValueError("拡張ASSファイルの所有・世代を確認できないため削除しません")
-                    remove_owned(checked, recorded)
+                delete_owned_ass(seg)
             except (OSError, ValueError) as exc:
                 logger.warning("拡張ASSの削除に失敗 segment=%s", seg_id, exc_info=True)
                 raise RuntimeError(file_failure_reason(exc, action="削除でき")) from None

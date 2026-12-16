@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from live_recorder_windows import files, maintenance, media_ops
-from live_recorder_windows.database import segments
+from live_recorder_windows.database import app_state, segments
 from live_recorder_windows.files import file_identity
 from test_subtitles_behavior import _add_comment, _cue, _seg, world  # noqa: F401
 
@@ -197,6 +197,65 @@ def test_missing_srt_reexport_recovers_before_db_commit(world, monkeypatch, kind
         export = world.pipe.regenerate_comment_srt if kind == "srt" else world.pipe.export_speech_srt
         export(seg.id)
         assert target.is_file() and media_ops.srt_generation(_seg(world), kind) != generation
+
+
+@pytest.mark.parametrize("kind", ["srt", "speech"])
+@pytest.mark.parametrize("substitute", ["empty", "other-video"])
+def test_srt_recovery_waits_for_original_folder(world, kind, substitute):  # noqa: F811
+    folder = world.tmp / "recordings"
+    folder.mkdir()
+    world.video = world.video.rename(folder / world.video.name)
+    with world.engine.begin() as conn:
+        conn.execute(segments.update().where(segments.c.id == "seg1").values(path=str(world.video)))
+    _both(world)
+    seg = _seg(world)
+    target = Path(getattr(seg, kind + "_path"))
+    target.unlink()
+    # 再出力の公開後、DB確定前に中断。次回起動時には同じパスが別の保存先を指す。
+    _, error = world.pipe._stage_srt(seg, kind, b"uncommitted", replace_only=False)
+    assert not error and target.read_bytes() == b"uncommitted"
+    key = f"{media_ops.PREFIX}{seg.id}:{kind}"
+
+    def reservation():
+        with world.engine.connect() as conn:
+            return conn.scalar(app_state.select().with_only_columns(app_state.c.value).where(app_state.c.key == key))
+
+    saved = reservation()
+    assert saved
+    original = folder.rename(world.tmp / "offline")
+    folder.mkdir()
+    if substitute == "other-video":
+        world.video.write_bytes(b"foreign")
+    assert not media_ops.reconcile_subtitle_replacements(world.engine)
+    assert reservation() == saved and _seg(world) == seg
+    assert (original / target.name).read_bytes() == b"uncommitted"
+    folder.rename(world.tmp / "substitute")
+    original.rename(folder)
+    assert media_ops.reconcile_subtitle_replacements(world.engine)
+    assert reservation() is None and not target.exists()
+    export = world.pipe.regenerate_comment_srt if kind == "srt" else world.pipe.export_speech_srt
+    export(seg.id)
+    after = _seg(world)
+    assert file_identity(target) == (int(getattr(after, kind + "_volume_id")), int(getattr(after, kind + "_file_id")))
+
+
+def test_empty_standard_ass_keeps_management_when_video_is_replaced(world):  # noqa: F811
+    ass = world.video.with_suffix(".ass")
+    ass.write_bytes(b"last good")
+    volume, fid = file_identity(ass)
+    with world.engine.begin() as conn:
+        conn.execute(segments.update().where(segments.c.id == "seg1").values(
+            speech_state="empty", transcript_json="[]", ass_kind="standard", ass_state="completed",
+            ass_path=str(ass), ass_volume_id=str(volume), ass_file_id=str(fid),
+        ))
+    original = world.video.rename(world.tmp / "original.mp4")
+    world.video.write_bytes(b"foreign")
+    assert world.pipe.run_ass_for_segment("seg1")["ass_state"] == "failed"
+    assert _seg(world).ass_path == str(ass) and file_identity(ass) == (volume, fid)
+    world.video.unlink()
+    original.rename(world.video)
+    assert world.pipe.run_ass_for_segment("seg1")["ass_state"] == "empty"
+    assert not ass.exists() and _seg(world).ass_path is None
 
 
 def test_exports_and_refreshes_match_but_in_place_edits_are_detected(world, scan):  # noqa: F811

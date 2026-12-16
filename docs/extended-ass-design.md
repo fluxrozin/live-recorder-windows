@@ -37,7 +37,7 @@
 | 対象操作 | 競合条件 | 振る舞い |
 | --- | --- | --- |
 | `POST /api/v1/segments/{segment_id}/ass` | 未収束、DBの発話なし／0cue／世代不一致（拡張ASS。サンプルの所属区間の分を含む）、対象区間またはサンプルの所属区間の `speech_state` が `pending` / `running`、同一セッションに拡張ASS `pending` / `running` がある（標準・拡張とも競合）、アーカイブ削除中、保存先移行中、自動選択時の照合不可・登録先／版／上書き対象の不一致・当該区間のASS処理中、または拡張ASS公開中の標準ASS上書き要求 | **409 Conflict** で拒否 |
-| `DELETE /api/v1/segments/{segment_id}/ass` | 確認画面を開いた時点の公開世代をJSON `{"generation":"123-456"}`（ボリュームIDとファイルIDの例）で送る。復元中、確認した世代と現行世代の不一致、当該区間のASSが `pending` / `running`、公開済み拡張ASSなし、ASSファイルの所有・世代不一致、字幕置換の照合未完了、保存先未接続、アーカイブ削除中、保存先移行中（2026-12-09 単一ASSへ統合。CSRF必須の変更操作） | **409 Conflict** で拒否（区間なしは404、Content-TypeがJSON以外は415、JSONの項目・世代形式の不備は422）。成功時は200で `deleted`・`standard_restored`・`standard_exists`・`ass_state` を返し、拡張ASSを削除したうえで標準ASS（フォールバック）を再生成して動画同名 `.ass` へ戻す |
+| `DELETE /api/v1/segments/{segment_id}/ass` | 確認画面を開いた時点の公開世代をJSON `{"generation":"123-456"}`（ボリュームIDとファイルIDの例）で送る。復元中、確認した世代と現行世代の不一致、当該区間のASSが `pending` / `running`、公開済み拡張ASSなし、ASSファイルの所有・世代不一致、元動画の世代や保存先を確認できない場合、字幕置換の照合未完了、保存先未接続、アーカイブ削除中、保存先移行中（2026-12-09 単一ASSへ統合。CSRF必須の変更操作） | **409 Conflict** で拒否（区間なしは404、Content-TypeがJSON以外は415、JSONの項目・世代形式の不備は422）。成功時は200で `deleted`・`standard_restored`・`standard_exists`・`ass_state` を返し、拡張ASSを削除したうえで標準ASS（フォールバック）を再生成して動画同名 `.ass` へ戻す |
 | `POST /api/v1/segments/{segment_id}/comment-sync` | 同一セッションのいずれかの区間に拡張ASS `pending` / `running` がある（兄弟区間のコメント再割当を含むためセッション単位で保護） | **409 Conflict** で拒否 |
 | `POST /api/v1/segments/{segment_id}/speech` | 当該区間の拡張ASSが `pending` / `running` である | **409 Conflict** で拒否 |
 | `POST /api/v1/speech/retry-failed` | 拡張ASSが `pending` / `running` の区間 | 当該区間を競合として拒否（他区間は継続） |

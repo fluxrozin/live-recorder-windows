@@ -89,6 +89,32 @@ def _identity_or_absent(path):
         return None
 
 
+def _verify_subtitle_source(seg, target: Path) -> None:
+    """同じドライブ文字やフォルダー名だけでは字幕の不在を確定できない。"""
+    if not seg.path or not seg.volume_id or not seg.file_id:
+        raise ValueError("元の動画の所有情報を確認できません")
+    video = checked_local_path(Path(seg.path))
+    if (target.parent != video.parent or not volume_mounted(video)
+            or file_identity(video) != (int(seg.volume_id), int(seg.file_id))):
+        raise ValueError("元の動画と保存先を確認できません")
+
+
+def delete_owned_ass(seg) -> None:
+    """セッション排他内で標準・拡張ASSを削除する。既に不在でも元動画の照合を要する。"""
+    if not seg.ass_volume_id or not seg.ass_file_id or not seg.path:
+        raise ValueError("ASSの所有情報を確認できません")
+    target = checked_local_path(Path(seg.ass_path))
+    if target.name not in {Path(seg.path).stem + suffix for suffix in SUFFIXES["ass"]}:
+        raise ValueError("録画に対応するASSの保存先を確認できません")
+    current = _identity_or_absent(target)
+    _verify_subtitle_source(seg, target)
+    if current is not None:
+        expected = (int(seg.ass_volume_id), int(seg.ass_file_id))
+        if current != expected:
+            raise ValueError("ASSファイルの所有・世代を確認できないため削除しません")
+        remove_owned(target, expected)
+
+
 def srt_generation(segment, kind: str) -> str | None:
     """確認した区間・種別・保存先・ファイル世代を照合する。パスは画面に渡さない。"""
     if kind not in ("srt", "speech"):
@@ -106,9 +132,8 @@ def _finish_srt_delete(engine, seg, kind, generation):
     if not generation or generation != srt_generation(seg, kind):
         raise ValueError("削除対象の字幕が変更されました")
     path = checked_local_path(Path(getattr(seg, kind + "_path")))
-    if not volume_mounted(path) or file_identity(Path(seg.path)) != (int(seg.volume_id), int(seg.file_id)):
-        raise ValueError("元の動画と保存先を確認できません")
     absent = _identity_or_absent(path) is None
+    _verify_subtitle_source(seg, path)
     with engine.begin() as conn:
         if absent:
             if kind == "srt":
@@ -130,8 +155,7 @@ def delete_owned_srt(engine, seg, kind: str, generation: str, root: Path) -> boo
     target = checked_local_path(Path(getattr(seg, kind + "_path")))
     if not video.is_relative_to(checked_local_path(root)) or target != video.with_name(video.stem + SUFFIXES[kind][0]):
         raise ValueError("録画に対応するSRTの保存先を確認できません")
-    if not volume_mounted(video) or file_identity(video) != (int(seg.volume_id), int(seg.file_id)):
-        raise ValueError("元の動画と保存先を確認できません")
+    _verify_subtitle_source(seg, target)
     expected = (int(getattr(seg, kind + "_volume_id")), int(getattr(seg, kind + "_file_id")))
     current = _identity_or_absent(target)
     if current is not None and current != expected:
@@ -207,6 +231,9 @@ def reconcile_subtitle_replacements(engine, session_id=None) -> bool:
                         raise ValueError("再出力前の字幕の保存先を確認できません")
                     if current == new:
                         remove_owned(target, new)
+                    else:
+                        # 公開先に今回の世代が見えない。別媒体なら操作記録を残す。
+                        _verify_subtitle_source(seg, target)
                 elif old is not None and recorded == old:
                     if current != old and previous == old and current in (None, new):
                         if current == new:
@@ -357,10 +384,12 @@ def _settle_legacy_segment(engine, segment_id: str) -> None:
         return None
 
     published = None
+    matched = False
     if seg.ass_path and seg.ass_volume_id and seg.ass_file_id:
         published = int(seg.ass_volume_id), int(seg.ass_file_id)
         found = find(seg.ass_path, published)
         if found is not None:
+            matched = found.parent == video.parent
             # 公開中の標準ASSが旧退避名のまま残っていれば、動画と同じ名前へ戻す
             if seg.ass_kind == "standard" and found == normal and _identity_or_absent(main) is None:
                 move_owned(found, main, published)
@@ -378,6 +407,10 @@ def _settle_legacy_segment(engine, segment_id: str) -> None:
             found = find(path, identity)
             if found is not None:
                 remove_owned(found, identity)
+                matched = matched or found.parent == video.parent
+    # 移行前の記録で動画IDが欠けていても、同じフォルダーで管理世代を確認できればよい。
+    if not matched:
+        _verify_subtitle_source(seg, main)
     with engine.begin() as connection:
         connection.execute(app_state.delete().where(
             app_state.c.key.in_([LEGACY_PREFIX + segment_id, LAYOUT_PREFIX + segment_id])

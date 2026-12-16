@@ -88,6 +88,30 @@ def test_hardlinked_legacy_ass_holds_operations_with_the_cause(env, tmp_path):
     assert subtitle_hold_message(engine, SID, "default") == "default"
 
 
+@pytest.mark.parametrize("published", [False, True])
+def test_legacy_ass_record_is_kept_until_original_folder_returns(env, published):
+    engine, old_root, _, _ = env
+    video = _seed(engine, old_root)
+    legacy = video.with_name("clip_seg001_normal.ass")
+    legacy.write_bytes(b"standard")
+    _legacy(engine, SID, legacy)
+    if published:
+        volume, fid = file_identity(legacy)
+        with engine.begin() as conn:
+            conn.execute(segments.update().where(segments.c.id == SID).values(
+                ass_path=str(legacy), ass_kind="standard", ass_volume_id=str(volume), ass_file_id=str(fid),
+            ))
+    original = video.parent.rename(old_root / "offline")
+    video.parent.mkdir()
+    assert not reconcile_subtitle_replacements(engine)
+    assert _has_state(engine, f"ass_legacy:{SID}")
+    video.parent.rmdir()
+    original.rename(video.parent)
+    assert reconcile_subtitle_replacements(engine)
+    assert not legacy.exists() and not _has_state(engine, f"ass_legacy:{SID}")
+    assert video.with_suffix(".ass").exists() == published
+
+
 def test_unmounted_volume_is_named_as_the_cause(env, monkeypatch):
     engine, old_root, _new_root, _control = env
     video = _seed(engine, old_root)
