@@ -92,7 +92,7 @@ def _identity_or_absent(path):
         return None
 
 
-def _pin_subtitle_source(seg, target: Path, *, allow_legacy=False):
+def pin_subtitle_source(seg, target: Path, *, allow_legacy=False):
     """動画IDのない旧記録に限り、保存先を固定して字幕の実体で照合する。"""
     if not seg.path:
         raise ValueError("元の動画の所有情報を確認できません")
@@ -110,7 +110,7 @@ def _pin_subtitle_source(seg, target: Path, *, allow_legacy=False):
 def _stable_subtitles(seg, *paths: Path, allow_legacy=False):
     """退避中の不在と復帰後の動画を組み合わせない。確定まで同じ保存先を保持する。"""
     before = tuple(map(_identity_or_absent, paths))
-    with _pin_subtitle_source(seg, paths[0], allow_legacy=allow_legacy):
+    with pin_subtitle_source(seg, paths[0], allow_legacy=allow_legacy):
         if tuple(map(_identity_or_absent, paths)) != before:
             raise ValueError("照合中に字幕の保存先または実体が変わりました")
         yield before
@@ -385,7 +385,7 @@ def _settle_legacy_segment(engine, segment_id: str) -> None:
     if not volume_mounted(video):
         raise ValueError("保存先ボリュームが未接続です")
     main = ass_target(video)
-    with _pin_subtitle_source(seg, main, allow_legacy=True):
+    with pin_subtitle_source(seg, main, allow_legacy=True):
         _settle_pinned_ass(engine, seg, raw, video, main)
 
 

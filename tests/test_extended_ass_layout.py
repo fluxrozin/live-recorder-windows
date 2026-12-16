@@ -9,8 +9,9 @@ import pytest
 import sqlalchemy as sa
 from fastapi.testclient import TestClient
 
+from live_recorder_windows import subtitles
 from live_recorder_windows.capture import _output_occupied
-from live_recorder_windows.database import segments
+from live_recorder_windows.database import app_state, segments
 from live_recorder_windows.files import file_identity
 from live_recorder_windows.media_ops import ass_target, legacy_ass_files, reconcile_subtitle_replacements
 from live_recorder_windows.subtitles import extended_ass_generation
@@ -53,6 +54,75 @@ def _setup(tmp_path, port):
 def _generate(service, gen):
     service.subtitles.request_extended_ass(SEG, speech_generation_id=gen, cue_ids=[1])
     return service.subtitles._run_extended_ass_for_segment(SEG)
+
+
+@pytest.mark.parametrize("kind", ["srt", "speech", "standard", "extended"])
+def test_subtitle_publication_holds_original_folder_through_commit(tmp_path, monkeypatch, kind):
+    service, engine, video, gen, _, _, _ = _setup(tmp_path, 18325)
+    pipe = service.subtitles
+    column = "ass" if kind in ("standard", "extended") else kind
+    success = "completed" if column == "ass" else "valid"
+
+    def export():
+        if kind == "srt":
+            return pipe.regenerate_comment_srt(SEG)["srt_state"]
+        if kind == "speech":
+            return pipe.export_speech_srt(SEG)["export_state"]
+        if kind == "standard":
+            return pipe.run_ass_for_segment(SEG)["ass_state"]
+        return _generate(service, gen)["ass_state"]
+
+    def publication(row):
+        return tuple(getattr(row, column + suffix) for suffix in ("_path", "_volume_id", "_file_id"))
+
+    try:
+        assert export() == success
+        before = publication(_row(engine))
+        target = Path(before[0])
+        content = target.read_bytes()
+        folder = video.parent
+        offline = tmp_path / "offline"
+        publish = subtitles._publish_or_replace
+
+        def swap_then_publish(*args, **kwargs):
+            folder.rename(offline)
+            folder.mkdir()
+            return publish(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(subtitles, "_publish_or_replace", swap_then_publish)
+            assert export() == "failed"
+        assert not list(folder.iterdir()) and (offline / target.name).read_bytes() == content
+        assert publication(_row(engine)) == before
+        with engine.connect() as conn:
+            key = f"subtitle_replace:{SEG}:{column}"
+            assert conn.scalar(sa.select(app_state.c.key).where(app_state.c.key == key)) is None
+        folder.rmdir()
+        offline.rename(folder)
+        checked = False
+
+        def try_rename(connection):
+            nonlocal checked
+            row = connection.execute(sa.select(segments).where(segments.c.id == SEG)).one()
+            if checked or publication(row) == before:
+                return
+            with pytest.raises(PermissionError):
+                video.rename(tmp_path / "moved.mp4")
+            with pytest.raises(PermissionError):
+                folder.rename(offline)
+            checked = True
+
+        sa.event.listen(engine, "commit", try_rename)
+        try:
+            assert export() == success
+        finally:
+            sa.event.remove(engine, "commit", try_rename)
+        assert checked
+        after = publication(_row(engine))
+        assert after != before and file_identity(target) == (int(after[1]), int(after[2]))
+        folder.rename(offline)
+    finally:
+        engine.dispose()
 
 
 def test_unified_ass_upgrade_preserve_and_delete_regenerates_standard(tmp_path):

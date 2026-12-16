@@ -1,6 +1,7 @@
 """保存済み世代と走査中に動いた世代、実際の異常を区別する。"""
 
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -172,9 +173,9 @@ def test_missing_srt_reexport_recovers_before_db_commit(world, monkeypatch, kind
             publish(source, destination, **kwargs)
         raise InterruptedError("interrupted before commit")
 
-    with monkeypatch.context() as patch:
+    with monkeypatch.context() as patch, ExitStack() as pins:
         patch.setattr(media_ops, "publish_new", interrupt)
-        values, error = world.pipe._stage_srt(seg, kind, b"new", replace_only=False)
+        values, error = world.pipe._stage_srt(seg, kind, b"new", pins=pins, replace_only=False)
         assert error and "failed" in values.values()
     assert target.exists() == (interruption != "reserved")
     if interruption == "foreign":
@@ -217,7 +218,8 @@ def test_srt_recovery_waits_for_original_folder(world, kind, substitute, restore
     target = Path(getattr(seg, kind + "_path"))
     target.unlink()
     # 再出力の公開後、DB確定前に中断。次回起動時には同じパスが別の保存先を指す。
-    _, error = world.pipe._stage_srt(seg, kind, b"uncommitted", replace_only=False)
+    with ExitStack() as pins:
+        _, error = world.pipe._stage_srt(seg, kind, b"uncommitted", pins=pins, replace_only=False)
     assert not error and target.read_bytes() == b"uncommitted"
     key = f"{media_ops.PREFIX}{seg.id}:{kind}"
 

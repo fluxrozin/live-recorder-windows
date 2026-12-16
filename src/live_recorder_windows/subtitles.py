@@ -15,7 +15,7 @@ import threading
 import time
 import wave
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -87,6 +87,7 @@ from .media_ops import (
     ass_target,
     delete_owned_srt,
     deleting_owned_ass,
+    pin_subtitle_source,
     publish_initial_subtitle,
     reconcile_subtitle_replacements,
     reserve_subtitle_replacement,
@@ -1226,6 +1227,10 @@ def _publish_or_replace(
     operation=None, replace_only: bool = False,
 ) -> tuple[int, int]:
     """初回は排他的非上書き、再生成時は所有・世代照合のうえ同一ボリューム一時ファイルから原子置換する。"""
+    if operation:
+        engine, seg, kind, pins = operation
+        # 同名フォルダーへの誤公開を防ぐ。呼出側のDB確定と置換の回収まで保持する。
+        pins.enter_context(pin_subtitle_source(seg, target))
     target = checked_local_path(target)
     if existing_path and existing_id and Path(existing_path) == target and target.is_file():
         if file_identity(target) != existing_id:
@@ -1242,8 +1247,7 @@ def _publish_or_replace(
                 stream.flush()
                 os.fsync(stream.fileno())
             if operation:
-                engine, seg_id, kind = operation
-                parked = reserve_subtitle_replacement(engine, seg_id, kind, target, temporary, existing_id, identity)
+                parked = reserve_subtitle_replacement(engine, seg.id, kind, target, temporary, existing_id, identity)
                 replace_owned(temporary, target, existing_id, parked_path=parked, source_id=identity)
             else:
                 replace_owned(temporary, target, existing_id, source_id=identity)
@@ -1258,8 +1262,7 @@ def _publish_or_replace(
     if replace_only:
         raise ValueError("出力済み字幕のパスまたは所有情報を確認できません")
     if operation:
-        engine, seg_id, kind = operation
-        return publish_initial_subtitle(engine, seg_id, kind, target, content, missing_id=existing_id)
+        return publish_initial_subtitle(engine, seg.id, kind, target, content, missing_id=existing_id)
     write_new(target, content)
     return file_identity(target)
 
@@ -1656,11 +1659,11 @@ class SubtitlePipeline:
                 stored.update(saved=True, sync_offset_ms=offset)
 
             # 区間をまたぐ移動も、補正値と各ファイルの所有世代を同じトランザクションで確定する。
-            try:
+            with self._srt_publication(session_id if targets else None) as pins:
                 for item in targets:
                     content = render_assigned(assignment.cues[item.id], item.duration_ms, display_ms)
                     values, error = self._stage_srt(
-                        item, "srt", content, replace_only=not export, comment_state=sess.comment_state,
+                        item, "srt", content, pins=pins, replace_only=not export, comment_state=sess.comment_state,
                     )
                     changes.setdefault(item.id, {}).update(values)
                     if item.id == seg_id:
@@ -1672,9 +1675,6 @@ class SubtitlePipeline:
                 with self.engine.begin() as connection:
                     for item_id, values in changes.items():
                         connection.execute(segments.update().where(segments.c.id == item_id).values(**values))
-            finally:
-                if targets:
-                    reconcile_subtitle_replacements(self.engine, session_id)
             for affected_id in enqueue_standard:
                 self._enqueue("ass", affected_id)
             stored.update(
@@ -1685,8 +1685,18 @@ class SubtitlePipeline:
             self.events.notify("speech", "history", "comments")
             return stored
 
+    @contextmanager
+    def _srt_publication(self, session_id: str | None):
+        """複数区間の出力でも、すべての元動画をDB確定・中断回収まで保持する。"""
+        with ExitStack() as pins:
+            try:
+                yield pins
+            finally:
+                if session_id is not None:
+                    reconcile_subtitle_replacements(self.engine, session_id)
+
     def _stage_srt(
-        self, seg, kind: str, content: bytes, *, replace_only: bool, comment_state: str | None = None,
+        self, seg, kind: str, content: bytes, *, pins: ExitStack, replace_only: bool, comment_state: str | None = None,
     ) -> tuple[dict, str | None]:
         """置換台帳を残して公開し、呼出元が入力と一緒に確定するDB列を返す。"""
         speech = kind == "speech"
@@ -1703,7 +1713,7 @@ class SubtitlePipeline:
                 identity = (int(volume), int(file_id)) if volume and file_id else None
                 vol, fid = _publish_or_replace(
                     target, content, existing_path=getattr(seg, kind + "_path"), existing_id=identity,
-                    operation=(self.engine, seg.id, kind), replace_only=replace_only,
+                    operation=(self.engine, seg, kind, pins), replace_only=replace_only,
                 )
                 values.update({
                     state_key: "valid", kind + "_path": str(target),
@@ -1776,14 +1786,12 @@ class SubtitlePipeline:
             transcript = read_transcript(seg)
             if transcript is None:
                 raise RuntimeError("音声SRTを出力するには文字起こしが必要です")
-            try:
+            with self._srt_publication(seg.session_id) as pins:
                 values, error = self._stage_srt(
-                    seg, "speech", render_speech_srt(transcript, seg.duration_ms or 0), replace_only=False,
+                    seg, "speech", render_speech_srt(transcript, seg.duration_ms or 0), pins=pins, replace_only=False,
                 )
                 with self.engine.begin() as connection:
                     connection.execute(segments.update().where(segments.c.id == seg_id).values(**values))
-            finally:
-                reconcile_subtitle_replacements(self.engine, seg.session_id)
             self.events.notify("speech", "history")
             return {"segment_id": seg_id, "export_state": values["speech_export_state"], "error": error}
 
@@ -2103,11 +2111,11 @@ class SubtitlePipeline:
         if device is not None:
             values["speech_device"] = device
         result = {"segment_id": seg.id, "speech_state": state, "cues": len(cues), "generation": values["transcript_generation"]}
-        try:
+        with self._srt_publication(seg.session_id if seg.speech_path else None) as pins:
             if seg.speech_path:
                 if ready:
                     output, _ = self._stage_srt(
-                        seg, "speech", render_speech_srt(cues, seg.duration_ms or 0), replace_only=True,
+                        seg, "speech", render_speech_srt(cues, seg.duration_ms or 0), pins=pins, replace_only=True,
                     )
                     values.update(output)
                 else:
@@ -2115,9 +2123,6 @@ class SubtitlePipeline:
                 result["export_state"] = values["speech_export_state"]
             with self.engine.begin() as connection:
                 connection.execute(segments.update().where(segments.c.id == seg.id).values(**values))
-        finally:
-            if seg.speech_path:
-                reconcile_subtitle_replacements(self.engine, seg.session_id)
         return result
 
     def _finish_speech_empty(
@@ -2444,7 +2449,7 @@ class SubtitlePipeline:
             sess = connection.execute(sa.select(sessions).where(sessions.c.id == seg.session_id)).first()
             if sess is None or sess.ended_at is None:
                 return {"segment_id": seg_id, "ass_state": "pending"}
-        with self._session_lock(seg.session_id):
+        with self._session_lock(seg.session_id), ExitStack() as pins:
             if self._archive_deletion_recorded(seg.session_id):
                 return {"segment_id": seg_id, "ass_state": "blocked"}
             # 再読込して最新状態を取得
@@ -2560,7 +2565,7 @@ class SubtitlePipeline:
                 existing_id = (int(seg.ass_volume_id), int(seg.ass_file_id)) if seg.ass_volume_id and seg.ass_file_id else None
                 vol, fid = _publish_or_replace(
                     target, ass_bytes, existing_path=seg.ass_path, existing_id=existing_id,
-                    operation=(self.engine, seg_id, "ass"),
+                    operation=(self.engine, seg, "ass", pins),
                 )
             except (OSError, ValueError) as exc:
                 logger.warning("統合ASSの生成に失敗 segment=%s", seg_id, exc_info=True)
@@ -3458,7 +3463,7 @@ class SubtitlePipeline:
             return {"segment_id": seg_id, "ass_state": final_state, "error": worker_reason}
 
         # 5) 公開直前の再検証・コメント正本構築・ASS生成・既存完全版保護・安全公開
-        with self._session_lock(seg.session_id):
+        with self._session_lock(seg.session_id), ExitStack() as pins:
             # 中止要求は同じセッションロック内で立つため、ここで見れば公開と競合しない
             if cancel.is_set():
                 return self._abort_extended_ass(seg_id, elapsed_ms)
@@ -3723,7 +3728,7 @@ class SubtitlePipeline:
                         return {"segment_id": seg_id, "ass_state": "blocked", "error": reason}
                     vol, fid = _publish_or_replace(
                         publish_target, ass_bytes, existing_path=existing_path, existing_id=existing_id,
-                        operation=(self.engine, seg_id, "ass"),
+                        operation=(self.engine, fresh, "ass", pins),
                     )
             except (OSError, ValueError) as exc:
                 logger.warning("拡張ASSの公開に失敗 segment=%s", seg_id, exc_info=True)
