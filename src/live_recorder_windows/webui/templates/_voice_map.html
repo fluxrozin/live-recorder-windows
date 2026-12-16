@@ -6,10 +6,10 @@
   <div class="vm-head">
     <h3 class="card-title" id="{{ vm }}-title">声のサンプルの分布</h3>
     <div class="vm-badges">
-      {# 照合に使える件数：10件未満は不足を示す n / 10件。10件以上なら統計の「声のサンプル」と同じ数の繰り返しになるので、旧モデルが混ざるときだけ出す #}
+      {# 照合に使える件数：10件未満は不足を示す n / 10件。10件以上なら統計の「声のサンプル」と同じ数の繰り返しになるので、旧モデルが混ざるときだけ出す。
+         旧モデルの件数は声のプロファイルの「旧モデル n件」の行（取り直す付き）が示すので、ここには重ねない。 #}
       {% if p.status.usable < p.status.required %}<span class="pill warn">照合に使える {{ p.status.usable|num }} / {{ p.status.required|num }}件</span>
       {% elif p.status.stale %}<span class="pill accent">照合に使える {{ p.status.usable|num }}件</span>{% endif %}
-      {% if p.status.stale %}<span class="pill warn">旧モデル {{ p.status.stale|num }}件</span>{% endif %}
       {% if d.bias == "single" %}<span class="pill warn">偏り：1本の録画だけ</span>
       {% elif d.bias == "dominant" %}<span class="pill warn">偏り：1本の録画が{{ d.top_pct }}%</span>{% endif %}
       {% if d.rare %}<span class="pill neutral">珍しい声 {{ d.rare|num }}件</span>{% endif %}

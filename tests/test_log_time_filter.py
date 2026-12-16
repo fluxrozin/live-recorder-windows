@@ -220,6 +220,12 @@ def test_logs_page_filters_by_local_time(tmp_path):
         assert "<th scope=\"col\">位置</th>" not in system and '<details class="log-entry"' in system
         with engine.begin() as conn:
             conn.execute(segments.delete().where(segments.c.id == part))
+        # 0件の案内の操作はボタン（文字リンクにしない。2026-12-15 操作の規則）
+        empty = client.get(f"/recordings/{sid}/logs", params={"level": "ERROR"}).text
+        assert "この録画に関するログは見つかりません" in empty
+        assert f'<a class="btn btn-sm" href="/recordings/{sid}/logs">条件を解除</a>' in empty
+        beyond = client.get("/system/logs", params={"page": 99}).text
+        assert '<a class="btn btn-sm" href="/system/logs?' in beyond and ">最後のページを表示</a>" in beyond
         assert client.get("/partials/logs", params={"session": "not-a-session"}).status_code == 422
         assert client.get(f"/recordings/{'c' * 32}/logs").status_code == 404
         assert "other-session" in client.get("/system/logs").text  # システムのログは全件

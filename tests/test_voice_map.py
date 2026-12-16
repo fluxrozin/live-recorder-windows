@@ -210,7 +210,8 @@ def test_panel_draws_map_badges_band_and_notes_without_features(env):
     for url in (f"/streamers/profiles/{profile_id}", f"/partials/streamers/profiles/{profile_id}/panel"):
         text = client.get(url).text
         assert "声のサンプルの分布" in text and "照合に使える 12件" in text and "12 / 10件" not in text
-        assert "旧モデル 1件" in text and "偏り：1本の録画が58%" in text and "珍しい声 1件" in text
+        # 旧モデルの件数は声のプロファイルの行だけに出し、分布図のバッジには重ねない（2026-12-16）
+        assert text.count("旧モデル 1件") == 1 and "偏り：1本の録画が58%" in text and "珍しい声 1件" in text
         assert text.count('class="vm-pt ') == 12 and text.count("is-rare") == 1
         assert 'class="vm-ring"' in text
         # 旧モデルは状態の下の1行（印・「図と照合には使いません」・取り直す）で示し、図の注記の行は置かない（2026-12-15）
@@ -246,7 +247,7 @@ def test_panel_for_few_or_stale_samples_and_without_samples(env):
         connection.execute(sa.update(speaker_profile_samples).values(model_sha256="old"))
     stale = client.get(one).text
     assert "珍しい声" not in stale  # 印が0件のときはバッジも説明も出さない
-    assert "旧モデル 2件" in stale and "照合に使える 0 / 10件" in stale
+    assert stale.count("旧モデル 2件") == 1 and "照合に使える 0 / 10件" in stale
 
 
 def test_panel_hides_the_rare_mark_when_there_is_none(env):
@@ -280,11 +281,13 @@ def test_usable_badge_depends_on_count_and_stale_samples(env):
     _insert(engine, profile_id, [(_own(rng), sessions[0])], first=9)
     card = _card(client, profile_id)
     assert "照合に使える" not in card and "旧モデルの" not in card
-    # 10件以上で旧モデルあり：「n件」（/ 10なし）と旧モデルの件数のバッジ。図の注記の行は置かない
+    # 10件以上で旧モデルあり：「n件」（/ 10なし）のバッジ。旧モデルの件数は声のプロファイルの行が示すので、
+    # 分布図にはバッジも注記の行も置かない（2026-12-16）
     _insert(engine, profile_id, [(_own(rng), sessions[1]) for _ in range(2)], model="old-model", first=100)
     card = _card(client, profile_id)
     assert "照合に使える 10件" in card and "/ 10件" not in card
-    assert "旧モデル 2件" in card and "旧モデルの2件は図にありません" not in card
+    assert "旧モデル" not in card and "旧モデルの2件は図にありません" not in card
+    assert client.get(f"/partials/streamers/profiles/{profile_id}/panel").text.count("旧モデル 2件") == 1
     # 偏りが出ると、短い1行だけを控えめな体裁で出す（旧い長文と警告色の枠は出さない）
     _insert(engine, profile_id, [(_own(rng), sessions[0]) for _ in range(6)], first=200)
     card = _card(client, profile_id)

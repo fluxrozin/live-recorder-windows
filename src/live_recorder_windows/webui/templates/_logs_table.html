@@ -72,12 +72,12 @@
   </div>
   {{ ui.pager(logs_url, params, page, pages, total) }}
   {% elif page > pages %}
-  <div class="card empty-state"><b>このページにはログがありません</b><a href="{{ logs_url }}?{{ qs(params, page=pages) }}">最後のページを表示</a></div>
+  <div class="card empty-state"><b>このページにはログがありません</b><a class="btn btn-sm" href="{{ logs_url }}?{{ qs(params, page=pages) }}">最後のページを表示</a></div>
   {% elif report.unavailable and not report.oldest %}
-  <div class="card empty-state"><b>ログを取得できませんでした</b><a href="{{ logs_url }}?{{ qs(params, page=page) }}">この条件で読み直す</a></div>
+  <div class="card empty-state"><b>ログを取得できませんでした</b><a class="btn btn-sm" href="{{ logs_url }}?{{ qs(params, page=page) }}">この条件で読み直す</a></div>
   {% elif not report.oldest and not report.limited %}
   <div class="card empty-state"><b>表示できるログがありません</b></div>
   {% else %}
-  <div class="card empty-state"><b>{{ "この録画に関するログは見つかりません" if session else "確認できた範囲に条件と一致するログはありません" }}</b>{% if origin or level or q or source or date_from or date_to %}<a href="{{ logs_url }}">条件を解除</a>{% endif %}</div>
+  <div class="card empty-state"><b>{{ "この録画に関するログは見つかりません" if session else "確認できた範囲に条件と一致するログはありません" }}</b>{% if origin or level or q or source or date_from or date_to %}<a class="btn btn-sm" href="{{ logs_url }}">条件を解除</a>{% endif %}</div>
   {% endif %}
 </section>

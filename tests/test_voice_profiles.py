@@ -205,6 +205,12 @@ def test_default_automatic_publish_and_manual_redo(env, monkeypatch):
     assert [item["cue_id"] for item in _restore_attrs(overview)[0]] == [1, 2, 3, 4, 5]
     panel = client.get(status + "&part=ext").text
     assert "data-request-auto-ass" in panel and "発話同士の一致 " in panel and "本人である確率ではありません" in panel
+    # 内訳2つと「本人である確率ではない」旨は、ポインターを合わせなくても「詳細」で読める（読み上げの文にも含める）
+    more = panel.split('<details class="ext-score-more"')[1].split("</details>")[0]
+    assert '<summary class="btn btn-sm" aria-label="自動選択の信頼度の内訳">詳細</summary>' in more
+    assert f"<dt>登録音声との一致</dt><dd class=\"num\">{info['profile']:.1f}</dd>" in more
+    assert f"<dt>発話同士の一致</dt><dd class=\"num\">{info['pair']:.1f}</dd>" in more and "本人である確率ではありません。</p>" in more
+    assert "発話同士の一致 " + f"{info['pair']:.1f}。本人である確率ではありません）</span>" in panel
     pipe.request_extended_ass(SEGMENT, speech_generation_id=published["speech_generation"], cue_ids=[2, 3, 4])
     assert pipe._run_extended_ass_for_segment(SEGMENT)["ass_state"] == "completed"
     row = _segment_row(engine)

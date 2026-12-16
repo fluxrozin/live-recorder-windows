@@ -13,14 +13,27 @@
   <ul hidden>{% for item in ext.sample_marks %}<li data-sample-issue="{{ item.segment_id }}:{{ item.cue_id }}" data-issue-label="公開版で{{ "除外" if item.excluded else "品質異常" }}：{{ item.reason }}"></li>{% endfor %}</ul>
   {% endif %}
   {% set auto = pub.exists and pub.snapshot and pub.snapshot.auto_selection %}
+  {# 自動選択の信頼度は、内訳2つと「本人である確率ではない」旨を「詳細」で開く（ポインターのない操作でも読める）。 #}
+  <div class="ext-score-row">
   <div class="insp-line">
     {% if pub.exists %}
     <span class="pill {{ 'warn' if pub.needs_regen else 'ext' }}">公開版 · {{ "自動" if auto else ("手動" if pub.snapshot and pub.snapshot.selection_mode == "manual" else "拡張") }} · {{ "部分版" if pub.kind == "partial" else "完全版" }}{% if pub.needs_regen %} · 旧版{% endif %}</span>
     <span class="spacer"></span>
-    {% if auto %}<strong class="num ext-score" data-auto-ass title="登録音声との一致 {{ '%.1f'|format(auto.profile) }} · 発話同士の一致 {{ '%.1f'|format(auto.pair) }} · 本人である確率ではありません">{{ "%.1f"|format(auto.score) }}<span class="sr-only"> / 100（自動選択の信頼度。登録音声との一致 {{ "%.1f"|format(auto.profile) }}、発話同士の一致 {{ "%.1f"|format(auto.pair) }}）</span></strong>{% endif %}
+    {% if auto %}<strong class="num ext-score" data-auto-ass title="登録音声との一致 {{ '%.1f'|format(auto.profile) }} · 発話同士の一致 {{ '%.1f'|format(auto.pair) }} · 本人である確率ではありません">{{ "%.1f"|format(auto.score) }}<span class="sr-only"> / 100（自動選択の信頼度。登録音声との一致 {{ "%.1f"|format(auto.profile) }}、発話同士の一致 {{ "%.1f"|format(auto.pair) }}。本人である確率ではありません）</span></strong>{% endif %}
     {% else %}
     <span class="pill neutral">公開版なし</span>
     {% endif %}
+  </div>
+  {% if auto %}
+  <details class="ext-score-more" data-view-id="ext-score-{{ segment_id }}">
+    <summary class="btn btn-sm" aria-label="自動選択の信頼度の内訳">詳細</summary>
+    <dl class="insp-kv">
+      <dt>登録音声との一致</dt><dd class="num">{{ "%.1f"|format(auto.profile) }}</dd>
+      <dt>発話同士の一致</dt><dd class="num">{{ "%.1f"|format(auto.pair) }}</dd>
+    </dl>
+    <p class="sub">低いほうの値を信頼度とします。本人である確率ではありません。</p>
+  </details>
+  {% endif %}
   </div>
   {% if ext.can_generate and not ext.session_active and segment.ass_state not in ("pending", "running") %}
     {% if voice.status.state == "ready" %}

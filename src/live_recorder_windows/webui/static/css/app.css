@@ -1194,6 +1194,14 @@ details[open] > summary .when-closed { display: none; }
 .work-pane[hidden] { display: none; }
 .sample-warnings { margin: 0 14px 10px; }
 .ext-score { font-size: var(--lr-fs-section); font-variant-numeric: tabular-nums; cursor: help; }
+/* 信頼度の「詳細」は点数の右に置き、開くと公開版の行の下に内訳と注意を出す。 */
+.ext-score-row { position: relative; }
+.ext-score-row:has(> .ext-score-more) > .insp-line { padding-right: 56px; min-height: 30px; }
+.ext-score-more > summary { position: absolute; top: 0; right: 0; list-style: none; }
+.ext-score-more > summary::-webkit-details-marker { display: none; }
+.ext-score-more[open] > summary { background: var(--lr-hover); }
+.ext-score-more > .insp-kv { margin: 8px 0 4px; }
+.ext-score-more > p { margin: 0; font-size: var(--lr-fs-aux); }
 .ext-progress { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: var(--lr-fs-aux); }
 .ext-progress li { display: flex; align-items: center; gap: 6px; }
 .ext-progress-mark { width: 8px; height: 8px; border-radius: 50%; background: var(--lr-text-disabled); }
