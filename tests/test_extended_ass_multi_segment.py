@@ -293,6 +293,47 @@ def _cross_service(tmp_path, port):
     return service, engine, recording, gen
 
 
+def test_partial_overwrite_permission_applies_only_to_confirmed_segment(tmp_path):
+    service, engine, _, gen = _cross_service(tmp_path, 18331)
+    try:
+        pipe = service.subtitles
+        with engine.begin() as conn:
+            for seg in conn.execute(sa.select(segments)).all():
+                target = Path(seg.path).with_suffix(".ass")
+                target.write_bytes(b"complete")
+                vol, fid = file_identity(target)
+                conn.execute(segments.update().where(segments.c.id == seg.id).values(
+                    ass_kind="extended", ass_state="completed", ass_partial=False,
+                    ass_path=str(target), ass_volume_id=str(vol), ass_file_id=str(fid),
+                ))
+
+        def partial_worker(_video, _req):
+            return "ok", {
+                "standard_events": [{"cue_id": 1, "start_ms": 200, "end_ms": 1000, "text": "発話", "speaker_role": "unknown"}],
+                "recovered_events": [], "reasr_error": "failed",
+            }, ""
+
+        pipe.extended_ass_worker_fn = partial_worker
+        pipe.request_extended_ass(
+            SEG1, speech_generation_id=gen, cue_ids=[1], all_segments=True, allow_partial_overwrite=True,
+        )
+        with engine.connect() as conn:
+            targets = conn.execute(sa.select(segments)).all()
+        assert len(targets) == 3
+        for seg in targets:
+            target = Path(seg.ass_path)
+            before = file_identity(target)
+            result = pipe._run_extended_ass_for_segment(seg.id)
+            assert result["ass_state"] == "partial", result
+            if seg.id == SEG1:
+                assert file_identity(target) != before
+            else:
+                assert result["preserved_complete"] and file_identity(target) == before
+                assert target.read_bytes() == b"complete"
+    finally:
+        engine.dispose()
+
+
 def _brief(items: list[dict]) -> list[tuple[int, int]]:
     return [(item["segment_no"], item["cue_id"]) for item in items]
 

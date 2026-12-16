@@ -43,20 +43,20 @@ def ass_target(video: Path) -> Path:
     return video.with_name(video.stem + ".ass")
 
 
-def reserve_subtitle_replacement(engine, segment_id, kind, target, temporary, old_id, new_id) -> Path:
+def reserve_subtitle_replacement(engine, segment_id, kind, target, temporary, old_id, new_id, *, missing_id=None) -> Path:
     parked = target.with_name(f".{uuid4().hex}.replaced")
     with engine.begin() as connection:
         connection.execute(app_state.insert().values(
             key=f"{PREFIX}{segment_id}:{kind}",
             value=json.dumps({
                 "target": str(target), "temporary": str(temporary), "parked": str(parked),
-                "old": old_id, "new": new_id,
+                "old": old_id, "new": new_id, "missing": missing_id,
             }),
         ))
     return parked
 
 
-def publish_initial_subtitle(engine, segment_id, kind, target: Path, content: bytes) -> tuple[int, int]:
+def publish_initial_subtitle(engine, segment_id, kind, target: Path, content: bytes, *, missing_id=None) -> tuple[int, int]:
     target = checked_local_path(target)
     handle, name = tempfile.mkstemp(dir=target.parent, prefix=".subtitle-", suffix=".part")
     temporary = Path(name)
@@ -69,7 +69,8 @@ def publish_initial_subtitle(engine, segment_id, kind, target: Path, content: by
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
-        reserve_subtitle_replacement(engine, segment_id, kind, target, temporary, None, identity)
+        # 再出力で元ファイルが消えていた場合は、退避する実体とDBに残る世代を区別する。
+        reserve_subtitle_replacement(engine, segment_id, kind, target, temporary, None, identity, missing_id=missing_id)
         reserved = True
         publish_new(temporary, target, expected_id=identity)
         return identity
@@ -190,6 +191,7 @@ def reconcile_subtitle_replacements(engine, session_id=None) -> bool:
                         or len({target, temporary, parked}) != 3 or not volume_mounted(target)):
                     raise ValueError("字幕置換の保存先を確認できません")
                 old, new = tuple(op["old"]) if op["old"] else None, tuple(op["new"])
+                missing = tuple(op["missing"]) if op.get("missing") else None
                 volume, file_id = getattr(seg, kind + "_volume_id"), getattr(seg, kind + "_file_id")
                 recorded = (int(volume), int(file_id)) if volume and file_id else None
                 current = _identity_or_absent(target)
@@ -200,10 +202,12 @@ def reconcile_subtitle_replacements(engine, session_id=None) -> bool:
                         if old is None:
                             raise ValueError("字幕の退避先に管理外ファイルがあります")
                         remove_owned(parked, old)
-                elif old is None and recorded is None and previous is None:
+                elif old is None and recorded == missing and previous is None:
+                    if missing and Path(getattr(seg, kind + "_path")) != target:
+                        raise ValueError("再出力前の字幕の保存先を確認できません")
                     if current == new:
                         remove_owned(target, new)
-                elif recorded == old:
+                elif old is not None and recorded == old:
                     if current != old and previous == old and current in (None, new):
                         if current == new:
                             publish_new(target, temporary, expected_id=new)

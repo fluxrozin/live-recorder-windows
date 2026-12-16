@@ -157,6 +157,48 @@ def test_interrupted_srt_delete_only_clears_confirmed_absent_file(world, scan, m
     assert scan()["ok"] == (2 if removed else 3)
 
 
+@pytest.mark.parametrize("kind", ["srt", "speech"])
+@pytest.mark.parametrize("interruption", ["reserved", "published", "foreign", "db-changed", "db-cleared"])
+def test_missing_srt_reexport_recovers_before_db_commit(world, monkeypatch, kind, interruption):  # noqa: F811
+    _both(world)
+    seg = _seg(world)
+    target = Path(getattr(seg, kind + "_path"))
+    generation = media_ops.srt_generation(seg, kind)
+    target.unlink()
+    publish = media_ops.publish_new
+
+    def interrupt(source, destination, **kwargs):
+        if interruption != "reserved":
+            publish(source, destination, **kwargs)
+        raise InterruptedError("interrupted before commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(media_ops, "publish_new", interrupt)
+        values, error = world.pipe._stage_srt(seg, kind, b"new", replace_only=False)
+        assert error and "failed" in values.values()
+    assert target.exists() == (interruption != "reserved")
+    if interruption == "foreign":
+        target.rename(target.with_suffix(".moved"))
+        target.write_bytes(b"foreign")
+    if interruption in ("db-changed", "db-cleared"):
+        changed_id = "123" if interruption == "db-changed" else None
+        with world.engine.begin() as conn:
+            conn.execute(segments.update().where(segments.c.id == seg.id).values({kind + "_file_id": changed_id}))
+        assert not media_ops.reconcile_subtitle_replacements(world.engine, seg.session_id)
+        assert target.read_bytes() == b"new"
+        return
+    assert media_ops.reconcile_subtitle_replacements(world.engine, seg.session_id)
+    assert media_ops.srt_generation(_seg(world), kind) == generation
+    assert not list(target.parent.glob(".subtitle-*.part"))
+    if interruption == "foreign":
+        assert target.read_bytes() == b"foreign"
+    else:
+        assert not target.exists()
+        export = world.pipe.regenerate_comment_srt if kind == "srt" else world.pipe.export_speech_srt
+        export(seg.id)
+        assert target.is_file() and media_ops.srt_generation(_seg(world), kind) != generation
+
+
 def test_exports_and_refreshes_match_but_in_place_edits_are_detected(world, scan):  # noqa: F811
     _both(world)
     assert scan()["ok"] == 3

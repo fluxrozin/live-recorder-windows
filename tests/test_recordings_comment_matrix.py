@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy.exc import IntegrityError
@@ -14,7 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from live_recorder_windows import recorder as recorder_module
 from live_recorder_windows.database import broadcasts, comments, open_database, segments, sessions
 from live_recorder_windows.recorder import CommentSegmentCache, Recorder
-from live_recorder_windows.web import COMMENT_SEGMENT_LABEL, subtitle_cell, subtitle_matrix
+from live_recorder_windows.web import COMMENT_SEGMENT_LABEL, Web, subtitle_cell, subtitle_matrix
 
 BASE = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 
@@ -89,6 +90,31 @@ def _session(conn, sid: str, *, comment_state: str, parts: list[dict], posted: l
 
 def _part(start_minutes: int, minutes: int = 30) -> dict:
     return {"started_at": _iso(BASE + timedelta(minutes=start_minutes)), "duration_ms": minutes * 60_000}
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_history_shows_why_completed_extended_ass_needs_regeneration(recorder, count):
+    parts = [dict(_part(30 * i), ass_kind="extended", ass_path=f"{i}.ass", ass_needs_regen=i == count - 1)
+             for i in range(count)]
+    with recorder.engine.begin() as conn:
+        _session(conn, "a" * 32, comment_state="complete", parts=parts)
+    recorder.active_rows = lambda: []
+    web = Web.__new__(Web)
+    web.service = SimpleNamespace(recorder=recorder, engine=recorder.engine)
+    assert recorder.history_need_counts(None, None)["attention"] == 1
+    for filters in ({}, {"need": "attention"}, {"quality": "subtitle"}):
+        rows, total = web._history_for_table(1, 5, None, None, **filters)
+        assert total == 1
+        cell = rows[0]["flow"][-1]
+        assert cell["cls"] == "part" and "再生成必要" in cell["word"]
+        assert "ASS 再生成必要" in rows[0]["attention_reason"]["text"]
+        if count == 2:
+            assert "区間1 完了" in cell["tip"] and "区間2 再生成必要" in cell["tip"]
+    with recorder.engine.begin() as conn:
+        conn.execute(segments.update().values(ass_needs_regen=False))
+    assert recorder.history_need_counts(None, None)["attention"] == 0
+    row = web._history_for_table(1, 5, None, None)[0][0]
+    assert row["flow"][-1]["cls"] == "ext" and row["attention_reason"] is None
 
 
 def test_history_comment_list_and_need_views(recorder):

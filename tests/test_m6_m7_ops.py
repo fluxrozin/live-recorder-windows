@@ -346,7 +346,10 @@ def test_stopped_restore_checks_session_media(tmp_path, location, media_change, 
             assert row["file_count"] == int(expected_state == "valid")
             assert row["unverified_count"] == int(media_change in {"missing-video", "one-missing-video"})
             assert row["srt_state"] == ("held" if media_change and "subtitle" in media_change else "valid")
-            if missing_kind in {"speech", "ass", "extended_ass"}:
+            if missing_kind == "speech":
+                assert detail["segments"][0]["speech_state"] == "completed"
+                assert detail["segments"][0]["speech_export_state"] == "failed"
+            if missing_kind in {"ass", "extended_ass"}:
                 assert detail["segments"][0][f"{column}_state"] == "blocked"
             assert recorder.history(1, 10, None, None, need="attention")[1] == int(bool(media_change))
             assert recorder.history_need_counts(None, None)["attention"] == int(bool(media_change))
@@ -372,6 +375,50 @@ def test_stopped_restore_checks_session_media(tmp_path, location, media_change, 
         assert video.read_bytes() == b"fixture video"
     if media_change != "missing-subtitle":
         assert subtitle.read_bytes() == b"fixture subtitle"
+
+
+@pytest.mark.parametrize("export", [None, "unexported", "none", "valid", "missing", "mismatch", "no-path"])
+def test_restore_checks_optional_speech_export_separately_from_transcript(tmp_path, export):
+    root = tmp_path.resolve() / "inst"
+    prepare_dedicated(Path.cwd(), root, 18092)
+    target = Target.resolve(root)
+    _, settings = target.load()
+    data, _, recording = target.directories(settings)
+    data.mkdir()
+    db_path = data / "live-recorder.sqlite3"
+    open_database(db_path, 5000).dispose()
+    folder = recording / "fixture"
+    folder.mkdir(parents=True)
+    video, comment, speech = (folder / name for name in ("clip.mp4", "clip_comment.srt", "clip_speech.srt"))
+    video.write_bytes(b"video")
+    comment.write_bytes(b"comment")
+    candidate = tmp_path / "archive.sqlite3"
+    _archive_for_restore(candidate, video, comment, naming_directory=folder)
+    broken = export in ("missing", "mismatch", "no-path")
+    values = dict(speech_state="completed", transcript_json="[]", transcript_generation="1-2",
+                  speech_export_state="valid" if broken else export)
+    if export in ("valid", "missing", "mismatch"):
+        speech.write_bytes(b"speech")
+        volume, fid = file_identity(video if export == "mismatch" else speech)
+        values.update(speech_path=str(speech), speech_volume_id=str(volume), speech_file_id=str(fid))
+        if export == "missing":
+            speech.unlink()
+    engine = open_database(candidate, 5000)
+    with engine.begin() as conn:
+        conn.execute(segments.update().values(**values))
+    engine.dispose()
+    result = execute_stopped_restore(target, candidate)
+    assert result["state"] == "restored" and result["media_held"] == int(broken)
+    engine = open_database(db_path, 5000)
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(segments.select()).one()
+        assert row.speech_state == "completed" and row.speech_error is None
+        assert row.transcript_generation == "1-2" and row.transcript_json == "[]"
+        assert row.speech_export_state == ("failed" if broken else export)
+        assert row.speech_path == values.get("speech_path")
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.parametrize("older_candidate", [False, True])

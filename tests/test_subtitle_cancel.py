@@ -183,7 +183,8 @@ def test_pending_extended_ass_of_every_segment_is_cancelled_and_published_versio
         published, content = _publish_once(service, engine, generation)
         service.subtitles.request_extended_ass(SEG1, speech_generation_id=generation, cue_ids=[1], all_segments=True)
         service.subtitles._deferred_extended_ass[SEG2] = 0.0
-        assert client.delete(url, headers=headers).status_code == 409
+        body = {"generation": subtitles.extended_ass_generation(_row(engine))}
+        assert client.request("DELETE", url, headers=headers, json=body).status_code == 409
         assert client.post(f"/api/v1/segments/{SEG1}/speech", headers=headers).status_code == 409
         assert client.post(f"{url}/cancel").status_code == 403
 

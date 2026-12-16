@@ -1428,7 +1428,10 @@ def _execute_stopped_restore_locked(
                         raw_p = getattr(seg, pcol, None)
                         kind = pcol.removesuffix("_path")
                         if not raw_p:
-                            if pcol == "path" or getattr(seg, f"{kind}_state") not in {"valid", "completed", "partial"}:
+                            if pcol == "path":
+                                continue
+                            state = seg.speech_export_state if kind == "speech" else getattr(seg, f"{kind}_state")
+                            if state not in {"valid", "completed", "partial"}:
                                 continue
                         else:
                             managed_path = checked_local_path(Path(raw_p))
@@ -1444,6 +1447,9 @@ def _execute_stopped_restore_locked(
                                 pass
                         if pcol == "path":
                             changes["state"] = "held"
+                        elif kind == "speech":
+                            # 文字起こしとそのエラーはDBに残る。照合できないのは出力ファイルだけ。
+                            changes["speech_export_state"] = "failed"
                         else:
                             changes[f"{kind}_state"] = "held" if kind == "srt" else "blocked"
                             changes[f"{kind}_error"] = "復元時に字幕ファイルの実体を確認できませんでした"

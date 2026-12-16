@@ -118,7 +118,8 @@ SRT_LABEL = {
     "running": "処理中", "failed": "失敗", None: "—",
 }
 SPEECH_LABEL = {"needs_transcription": "再文字起こしが必要", "pending": "待機中", "running": "処理中", "completed": "完了", "empty": "発話なし", "failed": "失敗", "blocked": "保留", None: "—"}
-ASS_LABEL = {"pending": "待機中", "running": "処理中", "completed": "完了", "partial": "部分結果", "empty": "対象なし", "failed": "失敗", "blocked": "保留", None: "—"}
+ASS_LABEL = {"pending": "待機中", "running": "処理中", "completed": "完了", "partial": "部分結果", "empty": "対象なし",
+             "failed": "失敗", "blocked": "保留", "needs_regen": "再生成必要", None: "—"}
 EXTENDED_ASS_LABEL = {
     "none": "未生成", "pending": "待機中", "running": "処理中", "completed": "完了",
     "partial": "部分結果", "failed": "失敗", "blocked": "保留", None: "未生成",
@@ -589,7 +590,7 @@ def subtitle_cell(states: list[str | None], labels: dict) -> dict:
     worst = None
     for cls, members in (
         ("fail", {"failed"}),
-        ("part", {"held", "blocked", "partial", "needs_transcription", "restricted", "changed_broadcast", "unsynced", "unknown"}),
+        ("part", {"held", "blocked", "partial", "needs_transcription", "needs_regen", "restricted", "changed_broadcast", "unsynced", "unknown"}),
         ("run", {"running", "pending", "active"}), ("none", {"unexported"}),
     ):
         hit = next((state for state in states if state in members), None)
@@ -706,6 +707,12 @@ def _segment_breakdown(numbers: list[int], states: list[str | None], key: str, k
 
 def history_flow(row: dict, active: dict | None, segs: list | None = None) -> list[dict]:
     """「処理の流れ」の4段。各段は状態の分類・表示語・ツールチップ（読み上げと同じ文言）を持つ。"""
+    ass_states = [
+        "needs_regen" if seg.ass_needs_regen and seg.ass_state == "completed" else seg.ass_state
+        for seg in segs or ()
+    ]
+    if "needs_regen" in ass_states:
+        row = {**row, "ass_list": ",".join(state or "-" for state in ass_states)}
     cells = subtitle_matrix(row)
     stages = [video_stage(row, active), *cells]
     flow = []
@@ -717,7 +724,7 @@ def history_flow(row: dict, active: dict | None, segs: list | None = None) -> li
         if len(comment_states) == len(segs):
             breakdowns["comment"] = _segment_breakdown(numbers, comment_states, "comment_list")
         breakdowns["speech"] = _segment_breakdown(numbers, [seg.speech_state for seg in segs], "speech_list")
-        breakdowns["ass"] = _segment_breakdown(numbers, [seg.ass_state for seg in segs], "ass_list", [seg.ass_kind for seg in segs])
+        breakdowns["ass"] = _segment_breakdown(numbers, ass_states, "ass_list", [seg.ass_kind for seg in segs])
     for (key, short, full), cell in zip(FLOW_STAGES, stages):
         cls = cell["cls"]
         if key == "ass" and cls == "ok" and "拡張" in cell["text"]:
@@ -1696,7 +1703,7 @@ class Web:
                         gaps[gap.session_id].append(gap)
                 for seg in connection.execute(sa.select(
                     s.session_id, s.segment_no, s.duration_ms, s.timeline_shifts_json,
-                    s.speech_state, s.ass_state, s.ass_kind, s.ass_path,
+                    s.speech_state, s.ass_state, s.ass_kind, s.ass_path, s.ass_needs_regen,
                 ).where(s.session_id.in_(tuple(parts)), s.state == "valid").order_by(s.segment_no.asc(), s.id.asc())):
                     parts[seg.session_id].append(seg)
             for row in rows:
@@ -3389,12 +3396,19 @@ class Web:
         except RuntimeError as exc:
             raise Rejected(409, _user_message(exc)) from None
 
-    async def api_delete_ass(self, segment_id: str):
+    async def api_delete_ass(self, segment_id: str, request: Request):
         """公開済み拡張ASSを削除し、標準ASS（フォールバック）を再生成して `.ass` へ戻す。"""
         if not SEGMENT_ID.fullmatch(segment_id):
             raise Rejected(404, "対象の録画区間が見つかりません")
+        body = await self.read_json(request)
+        generation = body.get("generation")
+        if (set(body) != {"generation"} or not isinstance(generation, str)
+                or not re.fullmatch(r"[0-9]{1,40}-[0-9]{1,40}", generation)):
+            raise Rejected(422, "削除対象の拡張ASSの世代を指定してください")
+        if self.service.target.has_pending_restore():
+            raise Rejected(409, "復元処理中は削除できません")
         try:
-            return await asyncio.to_thread(self.service.subtitles.delete_extended_ass, segment_id)
+            return await asyncio.to_thread(self.service.subtitles.delete_extended_ass, segment_id, generation)
         except LookupError as exc:
             raise Rejected(404, _user_message(exc)) from None
         except RuntimeError as exc:

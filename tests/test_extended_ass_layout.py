@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
+import pytest
 import sqlalchemy as sa
 from fastapi.testclient import TestClient
 
@@ -12,7 +13,9 @@ from live_recorder_windows.capture import _output_occupied
 from live_recorder_windows.database import segments
 from live_recorder_windows.files import file_identity
 from live_recorder_windows.media_ops import ass_target, legacy_ass_files, reconcile_subtitle_replacements
+from live_recorder_windows.subtitles import extended_ass_generation
 from test_extended_ass_stage3 import _install_fake_ready_models, _make_service, _seed_recording
+from test_review_b_fixes import _serve
 
 SEG = "b" * 32
 SESSION = "a" * 32
@@ -84,7 +87,8 @@ def test_unified_ass_upgrade_preserve_and_delete_regenerates_standard(tmp_path):
         client = TestClient(service.app, base_url="http://127.0.0.1:18321")
         headers = {"X-CSRF-Token": service.csrf}
         assert client.delete(f"/api/v1/segments/{SEG}/ass").status_code == 403  # CSRF必須
-        res = client.delete(f"/api/v1/segments/{SEG}/ass", headers=headers)
+        body = {"generation": extended_ass_generation(_row(engine))}
+        res = client.request("DELETE", f"/api/v1/segments/{SEG}/ass", headers=headers, json=body)
         assert res.status_code == 200, res.text
         assert res.json()["standard_restored"] is True
         assert main.is_file() and not normal.exists()
@@ -95,9 +99,89 @@ def test_unified_ass_upgrade_preserve_and_delete_regenerates_standard(tmp_path):
         assert row.ass_published_snapshot_json is None and row.ass_attempt_snapshot_json is None
 
         # 標準ASSしかない状態での削除は 409、ビューワーに削除ボタンは出ない
-        assert client.delete(f"/api/v1/segments/{SEG}/ass", headers=headers).status_code == 409
+        assert client.request("DELETE", f"/api/v1/segments/{SEG}/ass", headers=headers, json=body).status_code == 409
         assert "data-delete-extended-ass" not in client.get(f"/recordings/{SESSION}/timeline?seg={SEG}").text
     finally:
+        engine.dispose()
+
+
+def test_delete_rejects_invalid_or_stale_confirmation_after_regeneration(tmp_path):
+    service, engine, _, gen, main, _, _ = _setup(tmp_path, 18323)
+    try:
+        client = TestClient(service.app, base_url="http://127.0.0.1:18323")
+        headers = {"X-CSRF-Token": service.csrf}
+        url = f"/api/v1/segments/{SEG}/ass"
+        assert _generate(service, gen)["ass_state"] == "completed"
+        old = extended_ass_generation(_row(engine))
+        page = client.get(f"/recordings/{SESSION}/timeline?seg={SEG}").text
+        assert f'data-delete-extended-ass="{SEG}" data-generation="{old}"' in page
+        assert _generate(service, gen)["ass_state"] == "completed"
+        current = _row(engine)
+        assert old != extended_ass_generation(current)
+        identity = file_identity(main)
+        assert client.delete(url, headers=headers).status_code == 415
+        for invalid in ({}, {"generation": None}, {"generation": "bad"}, {"generation": old, "force": True}):
+            assert client.request("DELETE", url, headers=headers, json=invalid).status_code == 422
+        stale = client.request("DELETE", url, headers=headers, json={"generation": old})
+        assert stale.status_code == 409 and "更新" in stale.json()["error"]["message"]
+        assert file_identity(main) == identity and _row(engine) == current
+    finally:
+        engine.dispose()
+
+
+def test_browser_delete_keeps_generation_when_another_tab_regenerates(tmp_path, browser_port):
+    from playwright.sync_api import Error, expect, sync_playwright
+
+    service, engine, _, gen, main, _, _ = _setup(tmp_path, browser_port)
+    server, thread = _serve(service)
+    try:
+        assert _generate(service, gen)["ass_state"] == "completed"
+        old = extended_ass_generation(_row(engine))
+        with sync_playwright() as p:
+            for channel in ("chrome", "msedge", None):
+                try:
+                    browser = p.chromium.launch(channel=channel)
+                    break
+                except Error:
+                    continue
+            else:
+                pytest.skip("No Playwright Chromium/Chrome/Edge browser available")
+            try:
+                context = browser.new_context(viewport={"width": 1440, "height": 900})
+                page = context.new_page()
+                url = f"http://127.0.0.1:{browser_port}/recordings/{SESSION}/timeline?seg={SEG}"
+                page.goto(url)
+                page.get_by_label("拡張ASSのその他の操作").click()
+                page.locator("[data-delete-extended-ass]").click()
+                dialog = page.locator("#ext-ass-delete-dialog")
+                expect(dialog.locator("[data-default-focus]")).to_be_focused()
+                other = context.new_page()
+                other.goto(url)
+                api = f"http://127.0.0.1:{browser_port}/api/v1/segments/{SEG}/ass"
+                response = other.request.post(api, headers={"X-CSRF-Token": service.csrf},
+                                              data={"speech_generation": gen, "cue_ids": [1]})
+                assert response.status == 202
+                assert service.subtitles._run_extended_ass_for_segment(SEG)["ass_state"] == "completed"
+                current = file_identity(main)
+                page.bring_to_front()
+                with page.expect_response(api) as deleted:
+                    dialog.get_by_role("button", name="削除する").click()
+                assert deleted.value.request.post_data_json == {"generation": old}
+                assert deleted.value.status == 409 and file_identity(main) == current
+                expect(dialog).to_contain_text("画面を更新")
+                with engine.begin() as conn:
+                    conn.execute(segments.update().where(segments.c.id == SEG).values(ass_needs_regen=True))
+                for path, width in (("/recordings?need=attention", 1440), ("/", 1024)):
+                    page.set_viewport_size({"width": width, "height": 900})
+                    page.goto(f"http://127.0.0.1:{browser_port}{path}")
+                    row = page.locator(f'tr[data-session="{SESSION}"]')
+                    expect(row.locator(".fst-part")).to_contain_text("再生成必要")
+                    expect(row.locator(".why:visible")).to_contain_text("ASS 再生成必要")
+            finally:
+                browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
         engine.dispose()
 
 
@@ -115,7 +199,8 @@ def test_viewer_shows_delete_button_and_rejects_while_busy_or_foreign(tmp_path):
         with engine.begin() as conn:
             conn.execute(segments.update().where(segments.c.id == SEG).values(ass_state="pending", ass_attempt_kind="extended"))
         headers = {"X-CSRF-Token": service.csrf}
-        busy = client.delete(f"/api/v1/segments/{SEG}/ass", headers=headers)
+        body = {"generation": extended_ass_generation(_row(engine))}
+        busy = client.request("DELETE", f"/api/v1/segments/{SEG}/ass", headers=headers, json=body)
         assert busy.status_code == 409 and main.is_file()
         # 削除は右列の「区間Nのファイル」の「…」に置く（2026-12-15 AB-1 lite）
         status = client.get(f"/partials/recordings/{SESSION}/timeline/status?seg={SEG}&part=files").text
@@ -126,7 +211,7 @@ def test_viewer_shows_delete_button_and_rejects_while_busy_or_foreign(tmp_path):
             conn.execute(segments.update().where(segments.c.id == SEG).values(ass_state="completed", ass_attempt_kind="extended"))
         main.unlink()
         main.write_text("外部ファイル", encoding="utf-8")
-        foreign = client.delete(f"/api/v1/segments/{SEG}/ass", headers=headers)
+        foreign = client.request("DELETE", f"/api/v1/segments/{SEG}/ass", headers=headers, json=body)
         assert foreign.status_code == 409 and "所有" in foreign.json()["error"]["message"]
         assert main.read_text(encoding="utf-8") == "外部ファイル"
         assert _row(engine).ass_kind == "extended" and _row(engine).ass_path is not None

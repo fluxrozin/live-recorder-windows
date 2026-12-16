@@ -8,10 +8,12 @@
 {% set PILL = {"ok": "ok", "part": "warn", "warn": "warn", "fail": "err", "err": "err", "run": "run", "rec": "rec", "ext": "ext"} %}
 {% macro ext_menu() %}
 {% if pub.exists %}
+{% set generation = extended_ass_generation(seg) %}
 <details class="menu row-menu pop" data-view-id="ext-ass-menu-{{ segment_id }}">
   <summary class="btn btn-sm btn-icon" aria-label="拡張ASSのその他の操作">{{ ui.icon("more") }}</summary>
   <div class="menu-body pop-body right">
-    <button type="button" class="danger" data-delete-extended-ass="{{ segment_id }}"{% if att.state in ("pending", "running") %} disabled title="拡張ASSを待機中または生成中のため削除できません"{% endif %}>拡張ASSを削除…</button>
+    <button type="button" class="danger" data-delete-extended-ass="{{ segment_id }}" data-generation="{{ generation or '' }}"
+            {% if not generation %}disabled title="ファイルの所有情報を確認できません"{% elif att.state in ("pending", "running") %}disabled title="拡張ASSを待機中または生成中のため削除できません"{% endif %}>拡張ASSを削除…</button>
   </div>
 </details>
 {% endif %}

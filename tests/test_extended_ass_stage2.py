@@ -480,7 +480,7 @@ def test_viewer_html_shows_published_vs_attempt_and_partial_overwrite_ui(tmp_pat
         viewer = client.get(f"/recordings/{'a' * 32}/timeline?seg={'b' * 32}&view=extended").text
         summary = viewer.split('class="kv2 ext-summary"')[1].split("</dl>")[0]
         assert "<strong>完全版</strong>" in summary and "cue#1, cue#3" in summary and "入力した文字起こし" not in summary
-        assert "既存の完全版を部分結果で上書きして再生成する" in html
+        assert "区間1の完全版を部分結果で上書き" in html
         assert 'data-extended-ass-protected-complete="1"' in html
         # 30秒超 cue#6 はサンプル対象外（disabled）
         assert 'data-cue="6"' in html and "30秒より長い" in html

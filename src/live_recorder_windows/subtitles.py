@@ -1258,7 +1258,7 @@ def _publish_or_replace(
         raise ValueError("出力済み字幕のパスまたは所有情報を確認できません")
     if operation:
         engine, seg_id, kind = operation
-        return publish_initial_subtitle(engine, seg_id, kind, target, content)
+        return publish_initial_subtitle(engine, seg_id, kind, target, content, missing_id=existing_id)
     write_new(target, content)
     return file_identity(target)
 
@@ -2885,7 +2885,7 @@ class SubtitlePipeline:
                         ass_error=None,
                         ass_duration_ms=None,
                         ass_attempt_snapshot_json=json.dumps(snapshot, ensure_ascii=False),
-                        ass_allow_partial_overwrite=bool(allow_partial_overwrite),
+                        ass_allow_partial_overwrite=target.id == seg_id and bool(allow_partial_overwrite),
                         ass_updated_at=datetime.now(UTC).isoformat(),
                     ))
             for target, _generation in targets:
@@ -2987,7 +2987,7 @@ class SubtitlePipeline:
             "speech_device": speech_cfg["speech_device"],
         }
 
-    def delete_extended_ass(self, seg_id: str) -> dict:
+    def delete_extended_ass(self, seg_id: str, generation: str) -> dict:
         """公開済み拡張ASSを削除し、標準ASS（フォールバック）を再生成して動画同名の `.ass` へ戻す。"""
         with self.engine.connect() as connection:
             seg = connection.execute(sa.select(segments.c.session_id, segments.c.state).where(segments.c.id == seg_id)).first()
@@ -3014,6 +3014,8 @@ class SubtitlePipeline:
                 seg = connection.execute(sa.select(segments).where(segments.c.id == seg_id)).one()
             if seg.ass_kind != "extended" or not seg.ass_path:
                 raise RuntimeError("削除できる拡張ASSはありません")
+            if not generation or generation != extended_ass_generation(seg):
+                raise RuntimeError("公開中の拡張ASSが変わりました。画面を更新して削除対象を確認してください")
             target = Path(seg.ass_path)
             if not volume_mounted(target):
                 raise RuntimeError("保存先ドライブが接続されていないため削除できません")

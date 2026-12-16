@@ -1688,6 +1688,8 @@
     document.addEventListener("click", (event) => {
       const button = event.target.closest("[data-delete-extended-ass]");
       if (!button || button.disabled) return;
+      extDeleteDialog.dataset.segment = button.dataset.deleteExtendedAss;
+      extDeleteDialog.dataset.generation = button.dataset.generation;
       if (extDeleteMessage) extDeleteMessage.textContent = "";
       dialogOpeners.set(extDeleteDialog, button);
       extDeleteDialog.showModal();
@@ -1702,7 +1704,9 @@
       const submit = $("button[type=submit]", extDeleteDialog);
       if (submit) submit.disabled = true;
       try {
-        const result = await api("DELETE", `/api/v1/segments/${encodeURIComponent(segmentId)}/ass`);
+        const result = await api("DELETE", `/api/v1/segments/${encodeURIComponent(segmentId)}/ass`, {
+          generation: extDeleteDialog.dataset.generation,
+        });
         if (result.ok) {
           extDeleteDialog.close();
           const body = result.json || {};
