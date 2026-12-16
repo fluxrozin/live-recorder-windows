@@ -63,14 +63,14 @@ SSEは共通EventSourceと単一更新コントローラーを標準とし、変
 
 アイコンの生成はUI§17.2を正とする。`assets/icons/` の原本・パレットと `scripts/generate_icons.py` からWeb静的資産とQt資産を同時に生成し、通常実行に生成環境を要求しない。生成手段・ライブラリは実装時に選定し、追加依存は開発専用として正式ロックと同期する。Web側は同一オリジンのSVG／ICO、外部CSS／JSの固定DOMクラス・属性切替を使い、CSP例外・専用API・動的画像生成は不要。既存SSEで即時通知を受け、初回／再接続の最新状態同期と鮮度失効に対応し、変化時のみロゴ・faviconを更新する。
 
-Webのコードを別リポジトリやWindows側へ置かない。画面とJSONは `src/live_recorder_windows/web.py`、FastAPIの組立と `GET /api/v1/health` と防御は `server.py`、テンプレートと静的資産は `src/live_recorder_windows/webui/` に置く。
+Webのコードを別リポジトリやWindows側へ置かない。JSONは `src/live_recorder_windows/web.py`、画面HTMLと `/partials/*` は `webui/pages.py`（表示用データは `webui/presenters/`、状態の判定は `webui/status.py`。2026-12-17 ゼロベース再設計、未移行の画面は `web.py`）、FastAPIの組立と `GET /api/v1/health` と防御は `server.py`、テンプレートと静的資産は `src/live_recorder_windows/webui/` に置く。
 
 | URL例                     | 処理対象                         | 実装箇所                                           | 返すもの          |
 | ------------------------- | -------------------------------- | -------------------------------------------------- | ----------------- |
-| `/`                       | ホーム                           | `web.py` → `webui/templates/dashboard.html`        | HTML              |
-| `/streamers`              | 配信者一覧・追加／編集           | `web.py` → `webui/templates/streamers.html`        | HTML              |
-| `/streamers/{id}`         | 該当行を選んだ配信者一覧（右のアカウントパネル付き。パネル部分は `/partials/streamers/{id}/panel`） | `web.py` → `webui/templates/streamers.html`  | HTML              |
-| `/streamers/profiles/{id}` | 配信者パネルを開いた配信者一覧（パネル部分は `/partials/streamers/profiles/{id}/panel`） | `web.py` → `webui/templates/streamers.html` | HTML |
+| `/`                       | ホーム                           | `webui/pages.py` → `webui/templates/pages/home.html` | HTML              |
+| `/streamers`              | 配信者一覧・追加／編集           | `webui/pages.py` → `webui/templates/pages/streamers.html` | HTML              |
+| `/streamers/{id}`         | 該当行を選んだ配信者一覧（右の統合詳細パネル付き。パネル部分は `/partials/streamers/{id}/panel`） | `webui/pages.py` → `webui/templates/pages/streamers.html`  | HTML              |
+| `/streamers/profiles/{id}` | 配信者を選んだ配信者一覧（同じ統合詳細パネル。パネル部分は `/partials/streamers/profiles/{id}/panel`） | `webui/pages.py` → `webui/templates/pages/streamers.html` | HTML |
 | `/recordings`             | 録画履歴。録画品質の `quality` は空／`failed`／`video`／`comment`／`shift`／`subtitle`（UI §9.1の順、不正値422）。部分更新・件数・一覧復帰も共通                         | `web.py` → `webui/templates/recordings.html`       | HTML              |
 | `/recordings/{id}`        | 配信セッション詳細               | `web.py` → `webui/templates/recording_detail.html` | HTML              |
 | `/recordings/{id}/timeline` | 録画詳細のタイムライン（`?seg=` で区間、`seg=all` で全体のコメント、`?view=extended` で拡張ASS表示） | `web.py` → `webui/templates/recording_timeline.html` | HTML              |
@@ -78,7 +78,7 @@ Webのコードを別リポジトリやWindows側へ置かない。画面とJSON
 | `/search`                 | コメントと音声の横断検索         | `web.py` → `webui/templates/subtitle_search.html`  | HTML              |
 | `/system`                 | システム健康状態・障害の診断要約 | `web.py` → `webui/templates/system.html`           | HTML              |
 | `/system/logs`            | システムのログタブ（検索・閲覧） | `web.py` → `webui/templates/logs.html`             | HTML              |
-| `/settings`               | 設定画面                         | `web.py` → `webui/templates/settings.html`         | HTML              |
+| `/settings`               | 設定画面                         | `webui/pages.py` → `webui/templates/pages/settings.html` | HTML              |
 | `/api/v1/events`          | SSE変更通知（GET、初期必須）     | `web.py`                                           | text/event-stream |
 | `/partials/*`             | 領域単位の部分HTML（`/partials/live-metrics` のみ稼働中数値メトリクスの JSON） | `web.py` → `webui/templates/_*.html`               | HTML断片（`live-metrics` は JSON） |
 | `/api/v1/*`               | Web以外の管理操作にも利用        | `web.py`（healthは `server.py`）                   | JSON              |
@@ -124,7 +124,7 @@ Webのコードを別リポジトリやWindows側へ置かない。画面とJSON
 初期のWebフロントエンドは**FastAPI + Jinja2 + EventSource（SSE） + 軽量JavaScript**。React/Next.js/Vueの独立SPA、HTMX、Nodeビルドは使わない。テンプレート・CSS・JSは `src/live_recorder_windows/webui/` に集約する。
 
 - `server.py`：FastAPI構築、防御ミドルウェア、`GET /api/v1/health`。
-- `web.py`：ページHTML、`/partials/*`、`/api/v1` のJSON。契約は本書§17〜18に定める。
+- `web.py`：`/api/v1` のJSONと読取モデル。`webui/pages.py`：ページHTMLと `/partials/*`（presenters は素のデータ、`status.py` は状態のコードと表示名を返し、CSSクラスを返さない）。契約は本書§17〜18に定める。
 - 録画・配信者・字幕・保守の処理は `recorder.py`、`streamers.py`、`subtitles.py`、`maintenance.py` など画面の外に置く。画面がDBを直接変更しない。
 - 部分更新は入力中のフォーム、フォーカス、スクロール、検索条件を不必要に破壊しない。Jinja2の共通ベースと軽量JSを使う。UI状態の更新は変更通知による即時部分更新に従い、旧ポーリングや旧ページサイズ20件を引き継がない（既定100件）。
 
