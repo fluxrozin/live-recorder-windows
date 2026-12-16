@@ -1,6 +1,7 @@
 {% import "_ui.html" as ui %}
 {# 録画詳細・概要の下半分（2026-12-15 利用者判断）：「区間と成果物」の表（列が区間、行が動画・コメントSRT・音声SRT・ASS）と
-   右の列（配信と取得・コメントの内訳・欠損・中断。1280px未満は表の下に2列）→「コメントの盛り上がり」。
+   右の列（配信と取得・コメントの内訳・欠損・中断。1280px未満は表の下に2列）→「コメントの盛り上がり」
+   （1280px以上は表の下・右の列の横。2026-12-16 利用者判断）。
    各セルは状態・処理・ファイル名・操作を縦に置く。 #}
 {% set archive_pending = s.archive.state in ("running", "incomplete", "unknown", "deleted") %}
 {% set live = s.live_activity %}
@@ -222,23 +223,19 @@
     {% else %}<p class="side-body sub muted">{{ "取得中に検出したものはありません。" if s.active or live else "記録はありません。" }}</p>{% endif %}
   </section>
 </div>
-</div>
+{# 「コメントの盛り上がり」は表と同じ左の列で表の下に置く（2026-12-16 利用者判断）。1280px以上は右の列が2行にまたがり、
+   未満は1列で表→右の列→盛り上がりの順。マークアップは1つだけで、並びはグリッドの配置で決める。 #}
 {% set a = s.activity %}
 {% if a %}
-{% macro activity_bar(level, x, width) %}
-  {% set height = 4 + 6 * level %}
-  <rect class="heat-{{ level }}" x="{{ x }}" y="{{ 28 - height }}" width="{{ width }}" height="{{ height }}"/>
-{% endmacro %}
-<section class="section activity-section" aria-labelledby="activity-title">
-  <div class="section-head"><h2 id="activity-title">コメントの盛り上がり</h2>
-    <span class="sub muted heat-legend" aria-hidden="true">
+<section class="card activity-section" aria-labelledby="activity-title">
+  <div class="card-h"><h2 id="activity-title">コメントの盛り上がり</h2>
+    <span class="spacer"></span>
+    <span class="sub muted activity-legend" aria-hidden="true">
       <span>{{ "発話＋コメント" if "ok" in a.parts|map(attribute="speech_reason") else "コメント" }}</span>
-      少<svg width="68" height="14" viewBox="0 0 136 28" focusable="false">
-        {% for n in range(5) %}{{ activity_bar(n, n * 28, 24) }}{% endfor %}
-      </svg>多
+      <span class="heat-legend">少 {% for n in range(5) %}<i class="heat-{{ n }}"></i>{% endfor %} 多</span>
     </span>
   </div>
-  <div class="card activity">
+  <div class="activity">
     <div class="facts" aria-label="コメント統計">
       <div><span class="k">コメント</span><span class="v">{{ a.comments|num }}</span></div>
       <div><span class="k">コメントした人</span><span class="v">{{ a.people|num }}</span></div>
@@ -253,8 +250,7 @@
       <svg class="heat" viewBox="0 0 {{ part.duration_ms }} 28" preserveAspectRatio="none" aria-hidden="true" focusable="false">
         {% for b in part.bins %}
         <a href="/recordings/{{ s.id }}/timeline?seg={{ part.segment_id }}&amp;at={{ b.start_ms }}#at" tabindex="-1">
-          {{ activity_bar(b.level, b.start_ms, b.end_ms - b.start_ms) }}
-          <rect class="heat-cell" x="{{ b.start_ms }}" y="0" width="{{ b.end_ms - b.start_ms }}" height="28"><title>{{ b.start_ms|cue }}〜：発話 {{ b.speech|num }}／コメント {{ b.comment|num }}（計 {{ b.total|num }}）</title></rect>
+          <rect class="heat-cell heat-{{ b.level }}" x="{{ b.start_ms }}" y="0" width="{{ b.end_ms - b.start_ms }}" height="28"><title>{{ b.start_ms|cue }}〜：発話 {{ b.speech|num }}／コメント {{ b.comment|num }}（計 {{ b.total|num }}）</title></rect>
         </a>
         {% endfor %}
         {% for x in part.shifts %}<line class="heat-shift" x1="{{ x }}" x2="{{ x }}" y1="0" y2="28"><title>{{ x|cue }}：録画の途中で時間が飛んだ位置</title></line>{% endfor %}
@@ -301,3 +297,4 @@
   </div>
 </section>
 {% endif %}
+</div>

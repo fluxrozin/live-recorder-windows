@@ -637,12 +637,10 @@ html:is([data-stale="true"], [data-hidden="true"]) .st.pulse::before { animation
 .facts dt, .facts .k { font-size: var(--lr-fs-caption); color: var(--lr-text-muted); white-space: nowrap; }
 .facts dd, .facts .v { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .facts .note { font-size: var(--lr-fs-caption); color: var(--lr-warn); font-weight: 400; }
-/* 録画概要の棒と凡例は同じ5段階。透明な前面で帯の高さ全体をクリックできる。 */
-.activity-section .section-head { flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; }
-.activity-section .heat-legend { gap: 5px; }
+/* 録画概要の帯は各分を高さ一様のセルにし、青緑の5段階の色だけで件数を示す（凡例も同じ5色の四角。2026-12-16）。 */
+.activity-legend { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
 .activity .heat { background: var(--lr-surface-sub); }
-.activity .heat-cell { fill: transparent; }
-/* 長い録画で1分の幅が1pxを下回っても、境界線で棒を塗りつぶさない。 */
+/* 長い録画で1分の幅が1pxを下回っても、境界線で帯を塗りつぶさない。 */
 .activity .heat-cell:not(:hover) { stroke-opacity: 0.25; }
 .activity { display: grid; gap: 12px; padding: 14px 18px; }
 .activity .facts { padding: 0; }
@@ -1005,9 +1003,11 @@ details[open] > summary .when-closed { display: none; }
 .card-h h3 { font-size: var(--lr-fs-body); }
 .rec-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; align-items: start; }
 .rec-side { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: start; }
+/* 1280px以上は右の列を2行にまたがらせ、「コメントの盛り上がり」を表の下（左の列）に置く。未満は記述順。 */
 @media (width >= 1280px) {
-  .rec-grid { grid-template-columns: minmax(0, 1fr) 340px; }
-  .rec-side { grid-template-columns: minmax(0, 1fr); }
+  .rec-grid { grid-template-columns: minmax(0, 1fr) 340px; grid-template-rows: auto 1fr; }
+  .rec-side { grid-template-columns: minmax(0, 1fr); grid-column: 2; grid-row: 1 / span 2; }
+  .rec-grid > .activity-section { grid-column: 1; grid-row: 2; }
 }
 .storage-location { margin: 0; padding: 8px 14px 0; }
 .matrix-card .table-wrap { overflow-x: auto; }

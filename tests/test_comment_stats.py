@@ -76,8 +76,13 @@ def test_recording_detail_shows_activity_and_timeline_jumps_to_position(tmp_path
             assert "gaps-title" not in body
             assert "コメントの盛り上がり" in body and "2.5 件/分" in body
             assert "<span>発話＋コメント</span>" in body
-            assert 'class="heat-4" x="0" y="0" width="60000" height="28"' in body
-            assert 'class="heat-3" x="60000" y="6" width="60000" height="22"' in body
+            # 2026-12-16：各分は高さ一様のセルで、段階は色だけ。凡例も5つの同じ四角。
+            assert 'class="heat-cell heat-4" x="0" y="0" width="60000" height="28"' in body
+            assert 'class="heat-cell heat-3" x="60000" y="0" width="60000" height="28"' in body
+            assert '少 <i class="heat-0"></i><i class="heat-1"></i><i class="heat-2"></i><i class="heat-3"></i><i class="heat-4"></i> 多' in body
+            # 表と同じグリッドの中で、表→右の列→盛り上がりの順（1280px以上の配置はCSSのグリッドで決める）
+            grid = body[body.index('<div class="rec-grid">'):]
+            assert grid.index('id="files-title"') < grid.index('class="rec-side"') < grid.index('<section class="card activity-section"')
             assert f'/recordings/{SID}/timeline?seg={SEG}&amp;at=60000#at">00:01:00〜</a>' in body
         assert "author=hanako&amp;author_mode=id_exact" in html and "匿名 2 件は含めない" in html
 
