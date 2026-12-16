@@ -125,6 +125,72 @@ def test_subtitle_publication_holds_original_folder_through_commit(tmp_path, mon
         engine.dispose()
 
 
+@pytest.mark.parametrize("restore", ["folder", "file", "absent"])
+def test_partial_standard_ass_never_replaces_returning_complete_version(tmp_path, monkeypatch, restore):
+    service, engine, video, _, main, _, _ = _setup(tmp_path, 18326)
+    generate = service.subtitles.run_ass_for_segment
+    try:
+        assert generate(SEG)["ass_state"] == "completed"
+        before = _row(engine)
+        content = main.read_bytes()
+        identity = file_identity(main)
+        with engine.begin() as conn:
+            conn.execute(segments.update().where(segments.c.id == SEG).values(speech_state="failed"))
+
+        if restore == "folder":
+            # 旧実装では完全版の不在判定直後に元フォルダーが復帰すると、部分版で置換していた。
+            offline = video.parent.rename(tmp_path / "offline")
+            video.parent.mkdir()
+            is_file = Path.is_file
+
+            def restore_after_check(path):
+                exists = is_file(path)
+                if path == main and not exists and offline.exists():
+                    video.parent.rmdir()
+                    offline.rename(video.parent)
+                return exists
+
+            monkeypatch.setattr(Path, "is_file", restore_after_check)
+        else:
+            saved = main.rename(tmp_path / "complete.ass")
+            render = subtitles.render_ass
+
+            def restore_after_render(**kwargs):
+                result = render(**kwargs)
+                with pytest.raises(PermissionError):
+                    video.parent.rename(tmp_path / "moved")
+                if restore == "file":
+                    saved.rename(main)
+                return result
+
+            monkeypatch.setattr(subtitles, "render_ass", restore_after_render)
+
+        result = generate(SEG)
+        after = _row(engine)
+        if restore == "absent":
+            assert result["ass_state"] == "partial" and after.ass_partial
+            assert file_identity(main) == (int(after.ass_volume_id), int(after.ass_file_id)) != identity
+            assert saved.read_bytes() == content
+            return
+        assert result["ass_state"] == "failed" and after.ass_needs_regen
+        if restore == "folder" and offline.exists():
+            # 保存先を固定できず、不在判定より前に停止した場合。
+            video.parent.rmdir()
+            offline.rename(video.parent)
+        assert main.read_bytes() == content and file_identity(main) == identity
+        assert not list(main.parent.glob(".subtitle-*.part"))
+        with engine.connect() as conn:
+            key = f"subtitle_replace:{SEG}:ass"
+            assert conn.scalar(sa.select(app_state.c.key).where(app_state.c.key == key)) is None
+        for field in ("ass_kind", "ass_path", "ass_volume_id", "ass_file_id", "ass_last_good_path",
+                      "ass_last_good_at", "ass_partial"):
+            assert getattr(after, field) == getattr(before, field)
+        assert generate(SEG)["preserved_last_good"]
+        assert main.read_bytes() == content and file_identity(main) == identity
+    finally:
+        engine.dispose()
+
+
 def test_unified_ass_upgrade_preserve_and_delete_regenerates_standard(tmp_path):
     service, engine, video, gen, main, normal, legacy = _setup(tmp_path, 18321)
     try:

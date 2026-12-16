@@ -2525,26 +2525,31 @@ class SubtitlePipeline:
                 return {"segment_id": seg_id, "ass_state": state}
 
             partial = not (cmt_ok or cmt_normal_empty) or not (sp_ok or sp_normal_empty)
-            # 要求§7.10: 既に完全な正常ASSがある場合に、片側再生成失敗・blockedで部分ASSへ劣化上書きしない
-            if (
-                partial
-                and seg.ass_last_good_path
-                and seg.ass_path
-                and Path(seg.ass_path).is_file()
-                and not seg.ass_partial
-            ):
-                retained_state = "failed" if seg.speech_state == "failed" else "blocked"
-                with self.engine.begin() as connection:
-                    connection.execute(segments.update().where(segments.c.id == seg_id).values(
-                        ass_state=retained_state,
-                        ass_needs_regen=True,
-                        ass_error=f"片側入力が不完全（音声:{seg.speech_state or '未処理'} / コメント:{sess.comment_state or '未処理'}）のため前回の正常ASSを保持しています",
-                        ass_updated_at=now_iso,
-                    ))
-                return {"segment_id": seg_id, "ass_state": retained_state, "preserved_last_good": True}
-
             video_path = Path(seg.path)
             try:
+                existing_path = seg.ass_path
+                existing_id = (int(seg.ass_volume_id), int(seg.ass_file_id)) if seg.ass_volume_id and seg.ass_file_id else None
+                if partial and existing_path and not seg.ass_partial:
+                    # §7.10: 完全版の有無は元動画と親フォルダーを固定してから判定する。
+                    previous = Path(existing_path)
+                    pins.enter_context(pin_subtitle_source(seg, previous))
+                    try:
+                        current = file_identity(previous)
+                    except FileNotFoundError:
+                        # 生成中に完全版が戻っても置換しない。中断回収用の旧世代は残す。
+                        existing_path = None
+                    else:
+                        if current != existing_id:
+                            raise ValueError("既存ASSの所有・世代を確認できません")
+                        retained_state = "failed" if seg.speech_state == "failed" else "blocked"
+                        with self.engine.begin() as connection:
+                            connection.execute(segments.update().where(segments.c.id == seg_id).values(
+                                ass_state=retained_state,
+                                ass_needs_regen=True,
+                                ass_error=f"片側入力が不完全（音声:{seg.speech_state or '未処理'} / コメント:{sess.comment_state or '未処理'}）のため前回の正常ASSを保持しています",
+                                ass_updated_at=now_iso,
+                            ))
+                        return {"segment_id": seg_id, "ass_state": retained_state, "preserved_last_good": True}
                 if file_identity(video_path) != (int(seg.volume_id), int(seg.file_id)):
                     raise ValueError("動画の所有を確認できません")
                 tools = MediaTools.resolve(self.settings["paths"]["ffmpeg_bin"])
@@ -2562,14 +2567,15 @@ class SubtitlePipeline:
                         ))
                     return {"segment_id": seg_id, "ass_state": "failed", "preserved_last_good": True}
                 target = ass_target(video_path)
-                existing_id = (int(seg.ass_volume_id), int(seg.ass_file_id)) if seg.ass_volume_id and seg.ass_file_id else None
                 vol, fid = _publish_or_replace(
-                    target, ass_bytes, existing_path=seg.ass_path, existing_id=existing_id,
+                    target, ass_bytes, existing_path=existing_path, existing_id=existing_id,
                     operation=(self.engine, seg, "ass", pins),
                 )
             except (OSError, ValueError) as exc:
                 logger.warning("統合ASSの生成に失敗 segment=%s", seg_id, exc_info=True)
                 reason = file_failure_reason(exc, video=video_path)
+                # 非上書き公開と完全版の復帰が競合した場合も、所有を照合して一時ファイルを回収する。
+                reconcile_subtitle_replacements(self.engine, seg.session_id)
                 with self.engine.begin() as connection:
                     connection.execute(segments.update().where(segments.c.id == seg_id).values(
                         ass_state="failed", ass_attempt_kind="standard", ass_error=reason, ass_updated_at=now_iso, ass_needs_regen=True,
