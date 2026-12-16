@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import tempfile
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from uuid import uuid4
 
@@ -16,6 +17,8 @@ from .files import (
     file_failure_reason,
     file_identity,
     move_owned,
+    pin_media_directory,
+    pin_media_input,
     publish_new,
     remove_owned,
     session_work_lock,
@@ -89,30 +92,48 @@ def _identity_or_absent(path):
         return None
 
 
-def _verify_subtitle_source(seg, target: Path) -> None:
-    """同じドライブ文字やフォルダー名だけでは字幕の不在を確定できない。"""
-    if not seg.path or not seg.volume_id or not seg.file_id:
+def _pin_subtitle_source(seg, target: Path, *, allow_legacy=False):
+    """動画IDのない旧記録に限り、保存先を固定して字幕の実体で照合する。"""
+    if not seg.path:
         raise ValueError("元の動画の所有情報を確認できません")
     video = checked_local_path(Path(seg.path))
-    if (target.parent != video.parent or not volume_mounted(video)
-            or file_identity(video) != (int(seg.volume_id), int(seg.file_id))):
+    if target.parent != video.parent or not volume_mounted(video):
         raise ValueError("元の動画と保存先を確認できません")
+    if seg.volume_id and seg.file_id:
+        return pin_media_input(video, (int(seg.volume_id), int(seg.file_id)))
+    if allow_legacy and not seg.volume_id and not seg.file_id:
+        return pin_media_directory(video.parent)
+    raise ValueError("元の動画の所有情報を確認できません")
 
 
-def delete_owned_ass(seg) -> None:
+@contextmanager
+def _stable_subtitles(seg, *paths: Path, allow_legacy=False):
+    """退避中の不在と復帰後の動画を組み合わせない。確定まで同じ保存先を保持する。"""
+    before = tuple(map(_identity_or_absent, paths))
+    with _pin_subtitle_source(seg, paths[0], allow_legacy=allow_legacy):
+        if tuple(map(_identity_or_absent, paths)) != before:
+            raise ValueError("照合中に字幕の保存先または実体が変わりました")
+        yield before
+
+
+@contextmanager
+def deleting_owned_ass(seg):
     """セッション排他内で標準・拡張ASSを削除する。既に不在でも元動画の照合を要する。"""
+    if not seg.ass_path:
+        yield
+        return
     if not seg.ass_volume_id or not seg.ass_file_id or not seg.path:
         raise ValueError("ASSの所有情報を確認できません")
     target = checked_local_path(Path(seg.ass_path))
     if target.name not in {Path(seg.path).stem + suffix for suffix in SUFFIXES["ass"]}:
         raise ValueError("録画に対応するASSの保存先を確認できません")
-    current = _identity_or_absent(target)
-    _verify_subtitle_source(seg, target)
-    if current is not None:
-        expected = (int(seg.ass_volume_id), int(seg.ass_file_id))
-        if current != expected:
-            raise ValueError("ASSファイルの所有・世代を確認できないため削除しません")
-        remove_owned(target, expected)
+    with _stable_subtitles(seg, target) as (current,):
+        if current is not None:
+            expected = (int(seg.ass_volume_id), int(seg.ass_file_id))
+            if current != expected:
+                raise ValueError("ASSファイルの所有・世代を確認できないため削除しません")
+            remove_owned(target, expected)
+        yield
 
 
 def srt_generation(segment, kind: str) -> str | None:
@@ -132,9 +153,8 @@ def _finish_srt_delete(engine, seg, kind, generation):
     if not generation or generation != srt_generation(seg, kind):
         raise ValueError("削除対象の字幕が変更されました")
     path = checked_local_path(Path(getattr(seg, kind + "_path")))
-    absent = _identity_or_absent(path) is None
-    _verify_subtitle_source(seg, path)
-    with engine.begin() as conn:
+    with _stable_subtitles(seg, path) as (current,), engine.begin() as conn:
+        absent = current is None
         if absent:
             if kind == "srt":
                 values = dict(srt_path=None, srt_volume_id=None, srt_file_id=None, srt_saved_at=None,
@@ -155,9 +175,12 @@ def delete_owned_srt(engine, seg, kind: str, generation: str, root: Path) -> boo
     target = checked_local_path(Path(getattr(seg, kind + "_path")))
     if not video.is_relative_to(checked_local_path(root)) or target != video.with_name(video.stem + SUFFIXES[kind][0]):
         raise ValueError("録画に対応するSRTの保存先を確認できません")
-    _verify_subtitle_source(seg, target)
+    with _stable_subtitles(seg, target) as (current,):
+        return _delete_srt(engine, seg, kind, generation, target, current)
+
+
+def _delete_srt(engine, seg, kind, generation, target, current):
     expected = (int(getattr(seg, kind + "_volume_id")), int(getattr(seg, kind + "_file_id")))
-    current = _identity_or_absent(target)
     if current is not None and current != expected:
         raise ValueError("別のファイルに差し替わっているため削除できません")
     with engine.begin() as conn:
@@ -189,7 +212,7 @@ def reconcile_subtitle_replacements(engine, session_id=None) -> bool:
         rows = connection.execute(query).all()
     complete = True
     for row in rows:
-        with session_work_lock(row.session_id):
+        with session_work_lock(row.session_id), ExitStack() as pins:
             try:
                 with engine.connect() as connection:
                     raw = connection.scalar(sa.select(app_state.c.value).where(app_state.c.key == row.key))
@@ -218,9 +241,9 @@ def reconcile_subtitle_replacements(engine, session_id=None) -> bool:
                 missing = tuple(op["missing"]) if op.get("missing") else None
                 volume, file_id = getattr(seg, kind + "_volume_id"), getattr(seg, kind + "_file_id")
                 recorded = (int(volume), int(file_id)) if volume and file_id else None
-                current = _identity_or_absent(target)
-                previous = _identity_or_absent(parked)
-                candidate = _identity_or_absent(temporary)
+                current, previous, candidate = pins.enter_context(
+                    _stable_subtitles(seg, target, parked, temporary, allow_legacy=True)
+                )
                 if recorded == new and current == new:
                     if previous is not None:
                         if old is None:
@@ -231,9 +254,8 @@ def reconcile_subtitle_replacements(engine, session_id=None) -> bool:
                         raise ValueError("再出力前の字幕の保存先を確認できません")
                     if current == new:
                         remove_owned(target, new)
-                    else:
-                        # 公開先に今回の世代が見えない。別媒体なら操作記録を残す。
-                        _verify_subtitle_source(seg, target)
+                    elif not seg.volume_id or not seg.file_id:
+                        raise ValueError("元の動画の所有情報を確認できません")
                 elif old is not None and recorded == old:
                     if current != old and previous == old and current in (None, new):
                         if current == new:
@@ -363,6 +385,12 @@ def _settle_legacy_segment(engine, segment_id: str) -> None:
     if not volume_mounted(video):
         raise ValueError("保存先ボリュームが未接続です")
     main = ass_target(video)
+    with _pin_subtitle_source(seg, main, allow_legacy=True):
+        _settle_pinned_ass(engine, seg, raw, video, main)
+
+
+def _settle_pinned_ass(engine, seg, raw, video, main):
+    segment_id = seg.id
     normal = video.with_name(video.stem + "_normal.ass")
     names = (main, normal, video.with_name(video.stem + "_extended.ass"))
 
@@ -409,8 +437,8 @@ def _settle_legacy_segment(engine, segment_id: str) -> None:
                 remove_owned(found, identity)
                 matched = matched or found.parent == video.parent
     # 移行前の記録で動画IDが欠けていても、同じフォルダーで管理世代を確認できればよい。
-    if not matched:
-        _verify_subtitle_source(seg, main)
+    if not matched and (not seg.volume_id or not seg.file_id):
+        raise ValueError("元の動画の所有情報を確認できません")
     with engine.begin() as connection:
         connection.execute(app_state.delete().where(
             app_state.c.key.in_([LEGACY_PREFIX + segment_id, LAYOUT_PREFIX + segment_id])

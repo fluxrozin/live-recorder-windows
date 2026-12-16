@@ -185,8 +185,8 @@ def test_browser_delete_keeps_generation_when_another_tab_regenerates(tmp_path, 
         engine.dispose()
 
 
-@pytest.mark.parametrize("substitute", ["empty", "other-video"])
-def test_ass_delete_keeps_publication_until_original_folder_returns(tmp_path, substitute):
+@pytest.mark.parametrize("substitute", ["empty", "other-video", "return-during-check"])
+def test_ass_delete_keeps_publication_until_original_folder_returns(tmp_path, substitute, restore_after_absence):
     service, engine, video, gen, main, _, _ = _setup(tmp_path, 18324)
     try:
         assert _generate(service, gen)["ass_state"] == "completed"
@@ -199,11 +199,15 @@ def test_ass_delete_keeps_publication_until_original_folder_returns(tmp_path, su
         video.parent.mkdir()
         if substitute == "other-video":
             video.write_bytes(b"foreign")
+        if substitute == "return-during-check":
+            restore_after_absence(main, original)
         response = client.request("DELETE", url, headers=headers, json=body)
         assert response.status_code == 409 and _row(engine) == before
-        assert not main.exists() and (original / main.name).is_file()
-        video.parent.rename(tmp_path / "substitute")
-        original.rename(video.parent)
+        if substitute != "return-during-check":
+            assert not main.exists() and (original / main.name).is_file()
+            video.parent.rename(tmp_path / "substitute")
+            original.rename(video.parent)
+        assert main.is_file()
         response = client.request("DELETE", url, headers=headers, json=body)
         assert response.status_code == 200 and response.json()["standard_restored"]
         assert _row(engine).ass_kind == "standard"

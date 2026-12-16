@@ -216,11 +216,18 @@ def reserve_media_output(path: Path):
 
 
 @contextmanager
+def pin_media_directory(path: Path):
+    """照合から管理情報の確定まで保存先の改名・削除を防ぐ。"""
+    with _owned_handle(checked_local_path(path), directory=True) as (_, _, directory):
+        yield directory
+
+
+@contextmanager
 def pin_media_input(path: Path, expected_id: tuple[int, int]):
     """Keep the checked input generation at its path while the media tool opens it."""
     path = checked_local_path(path)
     with (
-        _owned_handle(path.parent, directory=True) as (_, _, directory),
+        pin_media_directory(path.parent) as directory,
         _owned_handle(path, pinned_input=True) as (_, _, info),
     ):
         if _identity(info, path) != expected_id or directory.st_dev != expected_id[0]:

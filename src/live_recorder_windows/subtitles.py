@@ -85,8 +85,8 @@ from .media import Job, MediaInterrupted, MediaTools, child_environment, format_
 from .media_ops import (
     LEGACY_HOLD_NOTE,
     ass_target,
-    delete_owned_ass,
     delete_owned_srt,
+    deleting_owned_ass,
     publish_initial_subtitle,
     reconcile_subtitle_replacements,
     reserve_subtitle_replacement,
@@ -2490,27 +2490,25 @@ class SubtitlePipeline:
                                 ass_updated_at=now_iso,
                             ))
                         return {"segment_id": seg_id, "ass_state": "failed"}
-                    if seg.ass_path:
-                        try:
-                            delete_owned_ass(seg)
-                        except (OSError, ValueError) as exc:
-                            # 要求§7.10・§17: 既存ASS削除不成功時はDB管理情報を消さず保全する
-                            logger.warning("既存ASSの削除に失敗 segment=%s", seg_id, exc_info=True)
-                            reason = file_failure_reason(exc, action="削除でき")
-                            with self.engine.begin() as connection:
-                                connection.execute(segments.update().where(segments.c.id == seg_id).values(
-                                    ass_state="failed",
-                                    ass_error=f"既存ASSの削除に失敗したため管理情報を保全しました: {reason}"[:200],
-                                    ass_updated_at=now_iso,
-                                ))
-                            return {"segment_id": seg_id, "ass_state": "failed"}
-                    with self.engine.begin() as connection:
-                        connection.execute(segments.update().where(segments.c.id == seg_id).values(
-                            ass_state="empty", ass_kind=None, ass_path=None, ass_volume_id=None, ass_file_id=None,
-                            ass_last_good_at=None, ass_last_good_path=None,
-                            ass_partial=False, ass_omitted_comments=0, ass_error=None,
-                            ass_updated_at=now_iso, ass_needs_regen=False, ass_attempt_kind="standard",
-                        ))
+                    try:
+                        with deleting_owned_ass(seg), self.engine.begin() as connection:
+                            connection.execute(segments.update().where(segments.c.id == seg_id).values(
+                                ass_state="empty", ass_kind=None, ass_path=None, ass_volume_id=None, ass_file_id=None,
+                                ass_last_good_at=None, ass_last_good_path=None,
+                                ass_partial=False, ass_omitted_comments=0, ass_error=None,
+                                ass_updated_at=now_iso, ass_needs_regen=False, ass_attempt_kind="standard",
+                            ))
+                    except (OSError, ValueError) as exc:
+                        # 要求§7.10・§17: 既存ASS削除不成功時はDB管理情報を消さず保全する
+                        logger.warning("既存ASSの削除に失敗 segment=%s", seg_id, exc_info=True)
+                        reason = file_failure_reason(exc, action="削除でき")
+                        with self.engine.begin() as connection:
+                            connection.execute(segments.update().where(segments.c.id == seg_id).values(
+                                ass_state="failed",
+                                ass_error=f"既存ASSの削除に失敗したため管理情報を保全しました: {reason}"[:200],
+                                ass_updated_at=now_iso,
+                            ))
+                        return {"segment_id": seg_id, "ass_state": "failed"}
                     return {"segment_id": seg_id, "ass_state": "empty"}
                 # 入力不明・失敗・blocked時は既存ASSを保持（対象なしを偽らない）
                 reason = f"入力不足（コメント:{sess.comment_state or '未処理'} / 音声:{seg.speech_state or '未処理'}）"
@@ -3019,33 +3017,32 @@ class SubtitlePipeline:
             target = Path(seg.ass_path)
             if not volume_mounted(target):
                 raise RuntimeError("保存先ドライブが接続されていないため削除できません")
+            now_iso = datetime.now(UTC).isoformat()
             try:
-                delete_owned_ass(seg)
+                with deleting_owned_ass(seg), self.engine.begin() as connection:
+                    connection.execute(segments.update().where(segments.c.id == seg_id).values(
+                        ass_kind=None,
+                        ass_path=None,
+                        ass_volume_id=None,
+                        ass_file_id=None,
+                        ass_partial=False,
+                        ass_omitted_comments=0,
+                        ass_last_good_path=None,
+                        ass_last_good_at=None,
+                        ass_published_snapshot_json=None,
+                        ass_needs_regen=False,
+                        ass_state="pending",
+                        ass_attempt_kind="standard",
+                        ass_attempt_id=None,
+                        ass_error=None,
+                        ass_duration_ms=None,
+                        ass_attempt_snapshot_json=None,
+                        ass_allow_partial_overwrite=False,
+                        ass_updated_at=now_iso,
+                    ))
             except (OSError, ValueError) as exc:
                 logger.warning("拡張ASSの削除に失敗 segment=%s", seg_id, exc_info=True)
                 raise RuntimeError(file_failure_reason(exc, action="削除でき")) from None
-            now_iso = datetime.now(UTC).isoformat()
-            with self.engine.begin() as connection:
-                connection.execute(segments.update().where(segments.c.id == seg_id).values(
-                    ass_kind=None,
-                    ass_path=None,
-                    ass_volume_id=None,
-                    ass_file_id=None,
-                    ass_partial=False,
-                    ass_omitted_comments=0,
-                    ass_last_good_path=None,
-                    ass_last_good_at=None,
-                    ass_published_snapshot_json=None,
-                    ass_needs_regen=False,
-                    ass_state="pending",
-                    ass_attempt_kind="standard",
-                    ass_attempt_id=None,
-                    ass_error=None,
-                    ass_duration_ms=None,
-                    ass_attempt_snapshot_json=None,
-                    ass_allow_partial_overwrite=False,
-                    ass_updated_at=now_iso,
-                ))
             regen_res = self.run_ass_for_segment(seg_id)
             with self.engine.connect() as connection:
                 ass_path = connection.scalar(sa.select(segments.c.ass_path).where(segments.c.id == seg_id))

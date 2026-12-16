@@ -112,6 +112,35 @@ def test_legacy_ass_record_is_kept_until_original_folder_returns(env, published)
     assert video.with_suffix(".ass").exists() == published
 
 
+def test_legacy_absence_pins_video_and_folder_through_commit(env):
+    engine, root, _, _ = env
+    video = _seed(engine, root)
+    legacy = video.with_suffix(".ass")
+    legacy.write_bytes(b"old")
+    _legacy(engine, SID, legacy)
+    legacy.unlink()
+    checked = False
+
+    def try_rename(connection):
+        nonlocal checked
+        if connection.scalar(sa.select(app_state.c.key).where(app_state.c.key == f"ass_legacy:{SID}")):
+            return
+        with pytest.raises(PermissionError):
+            video.rename(root / "moved.mp4")
+        with pytest.raises(PermissionError):
+            video.parent.rename(root / "offline")
+        checked = True
+
+    sa.event.listen(engine, "commit", try_rename)
+    try:
+        assert reconcile_subtitle_replacements(engine)
+    finally:
+        sa.event.remove(engine, "commit", try_rename)
+    assert checked and not _has_state(engine, f"ass_legacy:{SID}")
+    video.rename(root / "moved.mp4")
+    video.parent.rename(root / "offline")
+
+
 def test_unmounted_volume_is_named_as_the_cause(env, monkeypatch):
     engine, old_root, _new_root, _control = env
     video = _seed(engine, old_root)

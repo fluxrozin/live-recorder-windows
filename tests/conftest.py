@@ -113,6 +113,27 @@ _BROWSER_BLOCKED_PORTS = frozenset(
 
 
 @pytest.fixture
+def restore_after_absence(monkeypatch):
+    """字幕の不在を読み取った直後に、退避中の元フォルダーを一度だけ戻す。"""
+    from live_recorder_windows import media_ops
+
+    def install(target: Path, original: Path):
+        observe = media_ops._identity_or_absent
+
+        def observe_then_restore(path):
+            result = observe(path)
+            if path == target and original.exists():
+                assert result is None
+                target.parent.rmdir()
+                original.rename(target.parent)
+            return result
+
+        monkeypatch.setattr(media_ops, "_identity_or_absent", observe_then_restore)
+
+    return install
+
+
+@pytest.fixture
 def browser_port() -> int:
     """実ブラウザで開ける空きポート。"""
     while True:

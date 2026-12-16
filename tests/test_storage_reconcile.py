@@ -199,14 +199,19 @@ def test_missing_srt_reexport_recovers_before_db_commit(world, monkeypatch, kind
         assert target.is_file() and media_ops.srt_generation(_seg(world), kind) != generation
 
 
-@pytest.mark.parametrize("kind", ["srt", "speech"])
-@pytest.mark.parametrize("substitute", ["empty", "other-video"])
-def test_srt_recovery_waits_for_original_folder(world, kind, substitute):  # noqa: F811
-    folder = world.tmp / "recordings"
+def _move_video_to_folder(env):
+    folder = env.tmp / "recordings"
     folder.mkdir()
-    world.video = world.video.rename(folder / world.video.name)
-    with world.engine.begin() as conn:
-        conn.execute(segments.update().where(segments.c.id == "seg1").values(path=str(world.video)))
+    env.video = env.video.rename(folder / env.video.name)
+    with env.engine.begin() as conn:
+        conn.execute(segments.update().where(segments.c.id == "seg1").values(path=str(env.video)))
+    return folder
+
+
+@pytest.mark.parametrize("kind", ["srt", "speech"])
+@pytest.mark.parametrize("substitute", ["empty", "other-video", "return-during-check"])
+def test_srt_recovery_waits_for_original_folder(world, kind, substitute, restore_after_absence):  # noqa: F811
+    folder = _move_video_to_folder(world)
     _both(world)
     seg = _seg(world)
     target = Path(getattr(seg, kind + "_path"))
@@ -226,11 +231,14 @@ def test_srt_recovery_waits_for_original_folder(world, kind, substitute):  # noq
     folder.mkdir()
     if substitute == "other-video":
         world.video.write_bytes(b"foreign")
+    if substitute == "return-during-check":
+        restore_after_absence(target, original)
     assert not media_ops.reconcile_subtitle_replacements(world.engine)
     assert reservation() == saved and _seg(world) == seg
-    assert (original / target.name).read_bytes() == b"uncommitted"
-    folder.rename(world.tmp / "substitute")
-    original.rename(folder)
+    if substitute != "return-during-check":
+        folder.rename(world.tmp / "substitute")
+        original.rename(folder)
+    assert target.read_bytes() == b"uncommitted"
     assert media_ops.reconcile_subtitle_replacements(world.engine)
     assert reservation() is None and not target.exists()
     export = world.pipe.regenerate_comment_srt if kind == "srt" else world.pipe.export_speech_srt
@@ -239,7 +247,36 @@ def test_srt_recovery_waits_for_original_folder(world, kind, substitute):  # noq
     assert file_identity(target) == (int(getattr(after, kind + "_volume_id")), int(getattr(after, kind + "_file_id")))
 
 
-def test_empty_standard_ass_keeps_management_when_video_is_replaced(world):  # noqa: F811
+def test_interrupted_srt_delete_holds_record_if_folder_returns(world, monkeypatch, restore_after_absence):  # noqa: F811
+    folder = _move_video_to_folder(world)
+    _both(world)
+    seg = _seg(world)
+    target = Path(seg.srt_path)
+    key = f"{media_ops.PREFIX}{seg.id}:srt"
+
+    def interrupt(*args):
+        raise SystemExit
+
+    with monkeypatch.context() as patch:
+        patch.setattr(media_ops, "remove_owned", interrupt)
+        with pytest.raises(SystemExit):
+            media_ops.delete_owned_srt(world.engine, seg, "srt", media_ops.srt_generation(seg, "srt"), world.tmp)
+    original = folder.rename(world.tmp / "offline")
+    folder.mkdir()
+    restore_after_absence(target, original)
+    assert not media_ops.reconcile_subtitle_replacements(world.engine)
+    with world.engine.connect() as conn:
+        assert conn.scalar(app_state.select().where(app_state.c.key == key))
+    assert _seg(world) == seg and target.is_file()
+    assert media_ops.reconcile_subtitle_replacements(world.engine)
+    with world.engine.connect() as conn:
+        assert not conn.scalar(app_state.select().where(app_state.c.key == key))
+    assert _seg(world) == seg and target.is_file()
+
+
+@pytest.mark.parametrize("race", [False, True])
+def test_empty_standard_ass_keeps_management_when_video_is_replaced(world, race, restore_after_absence):  # noqa: F811
+    folder = _move_video_to_folder(world)
     ass = world.video.with_suffix(".ass")
     ass.write_bytes(b"last good")
     volume, fid = file_identity(ass)
@@ -248,12 +285,18 @@ def test_empty_standard_ass_keeps_management_when_video_is_replaced(world):  # n
             speech_state="empty", transcript_json="[]", ass_kind="standard", ass_state="completed",
             ass_path=str(ass), ass_volume_id=str(volume), ass_file_id=str(fid),
         ))
-    original = world.video.rename(world.tmp / "original.mp4")
-    world.video.write_bytes(b"foreign")
+    if race:
+        original = folder.rename(world.tmp / "offline")
+        folder.mkdir()
+        restore_after_absence(ass, original)
+    else:
+        original = world.video.rename(world.tmp / "original.mp4")
+        world.video.write_bytes(b"foreign")
     assert world.pipe.run_ass_for_segment("seg1")["ass_state"] == "failed"
     assert _seg(world).ass_path == str(ass) and file_identity(ass) == (volume, fid)
-    world.video.unlink()
-    original.rename(world.video)
+    if not race:
+        world.video.unlink()
+        original.rename(world.video)
     assert world.pipe.run_ass_for_segment("seg1")["ass_state"] == "empty"
     assert not ass.exists() and _seg(world).ass_path is None
 
