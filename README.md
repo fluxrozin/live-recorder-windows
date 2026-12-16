@@ -1,6 +1,6 @@
 # LiveRecorder for Windows
 
-[English](#english) · [日本語](#japanese)
+[English](#english) · [日本語](#japanese) · [更新履歴](docs/changelog.md)
 
 <a id="english"></a>
 
