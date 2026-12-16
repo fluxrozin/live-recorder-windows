@@ -480,7 +480,10 @@ def test_quality_filters_distinguish_failure_from_held_and_comment_only_gap(tmp_
         for url in ("/", "/partials/dashboard/history", "/partials/recordings"):
             row = client.get(url).text.split(f'data-session="{sid}"')[1].split("</tr>")[0]
             # 保存結果は処理の流れの動画の段、録画品質は長さの帯の印（2026-12-15 AB 共通）
-            assert 'title="動画：保存済み"' in row and "録画品質：欠落 2分50秒（注意）・時間の飛び" in row, url
+            quality = "録画品質：欠落 2分50秒（注意）・時間の飛び"
+            assert 'title="動画：保存済み"' in row and f'title="{quality}"' in row, url
+            assert 'class="dur-q warn"' in row and f'<span class="sr-only">{quality}</span>' in row
+            assert ">欠落 2分50秒（注意）<" not in row
         # アカウントパネルの最近の録画は保存結果の1語だけを出す（録画品質は一覧と録画詳細。2026-12-15）
         for url in (f"/streamers/{streamer_id}", f"/partials/streamers/{streamer_id}/panel"):
             row = client.get(url).text.split(f'data-session="{sid}"')[1].split("</li>")[0]

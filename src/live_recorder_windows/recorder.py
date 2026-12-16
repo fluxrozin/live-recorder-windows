@@ -1185,8 +1185,7 @@ class Recorder:
         if need:
             # 要対応：字幕3種のマトリクスの失敗・保留・部分（文字起こし・ASSの状態、再生成待ち、
             # コメントの収集失敗・一部のみ・同期不能）か、録画の保留。処理中：文字起こし・ASSの待機・処理中か、コメント収集中。
-            # 「コメ」の列はコメントSRTの出力状態を見ない（手動出力。2026-12-13 利用者決定）。両SRTの出力の失敗・
-            # 保留（復元後の欠落など）は列に出ないが、従来どおり要対応に含める（理由は録画詳細・タイムライン）。
+            # SRT出力の問題は元データの状態とは独立に要対応に含め、一覧では対応する段に補足する。
             state_cols = (segments.c.speech_state, segments.c.ass_state)
             if need == "attention":
                 has_comment = sa.exists().where(comments.c.session_id == sessions.c.id)

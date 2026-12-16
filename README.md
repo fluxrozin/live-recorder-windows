@@ -44,13 +44,13 @@ Stopping a recording finishes the files already on disk and suppresses an automa
 
 ## Screens
 
-These screenshots show `v0.1.0-beta.2`. The sample server shows the pages without running the recorder, so the three takes that were live in the sample appear as 中断 (interrupted).
+The Home and Recordings screenshots show the six-column layout in the development build based on `v0.1.0-beta.3`. The other screenshots show `v0.1.0-beta.2`. The sample server shows the pages without running the recorder, so the three takes that were live in the sample appear as 中断 (interrupted).
 
 ### Home
 
 Paste a live URL, see what needs attention, or open what was just saved. Each item under 要対応 names the cause and the next step. Recent takes use the same row as the recordings list: length, size, comment count, and the processing steps (video, comments, speech, ASS). While a live is being recorded, its row also has **配信を開く**, which opens the service’s watch page in a new tab.
 
-![Home. A URL field to start a recording, items that need attention, and recent saves with length, size, comments, and subtitle columns.](docs/images/home.png)
+![Home. A URL field to start a recording, items that need attention, and recent saves with length, size, comment counts and processing status.](docs/images/home.png)
 
 ### Streamers
 
@@ -60,9 +60,9 @@ Eight people in this sample, seven of them watched. Live, offline, error, and mo
 
 ### Recordings
 
-Every take in one list, grouped by the day it started: who, when, how long, how large, and how many comments. A thin bar under the length marks segment boundaries and gaps in the file. The processing column reads video → comments → speech → ASS, and the last column names the one thing that needs you. Filters cover the person, the service, and the takes that need attention or are still being processed. Open a take for its overview: the next action, the key numbers, and a segments-by-outputs table with the video, comment SRT, speech SRT, and ASS of each segment side by side.
+Every take in one list, grouped by the day it started: who, when, how long, how large, and how many comments. A thin bar under the length marks segment boundaries and gaps in the file. The processing column shows the status of video, comments, speech and ASS, including any SRT export issues. Filters cover the person, the service, and the takes that need attention or are still being processed. Open a take for its overview: the next action, the key numbers, and a segments-by-outputs table with the video, comment SRT, speech SRT, and ASS of each segment side by side.
 
-![Recordings. One list with length, size, comments, result, and the comment, speech, and ASS columns.](docs/images/recordings.png)
+![Recordings. One list with length, size, comment counts and the four processing steps.](docs/images/recordings.png)
 
 ### Timeline
 
@@ -185,7 +185,7 @@ TikTok LIVE とツイキャスは、サービスごとに決めた間隔と共�
 
 ## 画面
 
-`v0.1.0-beta.2` の画面です。見本用のサーバーは録画処理を動かさずに画面だけを表示しているため、見本の中で配信中だった3件は「中断」と表示されています。
+ホームと録画は `v0.1.0-beta.3` を基にした開発版の6列表示、ほかは `v0.1.0-beta.2` の画面です。見本用のサーバーは録画処理を動かさずに画面だけを表示しているため、見本の中で配信中だった3件は「中断」と表示されています。
 
 ### ホーム
 
@@ -203,9 +203,9 @@ TikTok LIVE とツイキャスは、サービスごとに決めた間隔と共�
 
 ### 録画
 
-これまでの録画を、取得を始めた日ごとにまとめて一覧で表示します。配信者・開始時刻・長さ・サイズ・コメント数に加え、長さの下の細い帯で区間の境目とファイル内の欠落の位置が分かります。「処理の流れ」には動画 → コメ → 音声 → ASS の状態が並び、「要対応」の列にはいちばん優先する理由が1つ出ます。配信者やサービスで絞り込んだり、要対応・処理中の録画だけを表示したりできます。録画を開くと、概要に次の操作、主な数値、区間ごとに動画・コメントSRT・音声SRT・ASSを並べた「区間と成果物」の表がまとまっています。
+これまでの録画を、取得を始めた日ごとにまとめて一覧で表示します。配信者・開始時刻・長さ・サイズ・コメント数に加え、長さの下の細い帯で区間の境目とファイル内の欠落の位置が分かります。「処理の流れ」には動画 → コメ → 音声 → ASS の状態が並びます。コメントの収集状態やSRT出力の問題もここで確認できます。配信者やサービスで絞り込んだり、要対応・処理中の録画だけを表示したりできます。録画を開くと、概要に次の操作、主な数値、区間ごとに動画・コメントSRT・音声SRT・ASSを並べた「区間と成果物」の表がまとまっています。
 
-![録画画面。長さ・サイズ・コメント数・結果と、コメント・音声・ASS の状態が並ぶ一覧。](docs/images/recordings.png)
+![録画画面。長さ・サイズ・コメント数と、動画・コメ・音声・ASSの処理の流れが並ぶ一覧。](docs/images/recordings.png)
 
 ### タイムライン
 

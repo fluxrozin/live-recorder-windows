@@ -31,7 +31,7 @@ from . import maintenance as maint_svc
 from . import retitle as retitle_svc
 from . import settings_meta as meta
 from . import streamers as streamer_svc
-from .comment_srt import group_media_gaps, parse_media_gap_reason, parse_timeline_shifts
+from .comment_srt import COMMENT_DONE_STATES, group_media_gaps, parse_media_gap_reason, parse_timeline_shifts
 from .configuration import CHOICES, configured_path, normalize_operating_config, read_toml, validate
 from .database import app_state, broadcasts, collection_gaps, comments, segments, sessions, speaker_profiles, streamers
 from .extended_ass_view import EVENT_SPEAKERS, EVENT_TAGS, is_valid_speaker_filter
@@ -705,22 +705,51 @@ def _segment_breakdown(numbers: list[int], states: list[str | None], key: str, k
     return "・".join(parts)
 
 
+def _history_comment(row: dict, cell: dict, states: list[str]) -> dict:
+    """確定動画がない間も、セッションの収集状態と確定欠損を表示する。"""
+    state = row.get("comment_state")
+    if not states and state:
+        if state in COMMENT_DONE_STATES:
+            cell = {"cls": "ok", "text": "収集完了"} if row.get("comments") else {"cls": "none", "text": "対象なし"}
+        else:
+            cell = subtitle_cell([state if state in COMMENT_SEGMENT_LABEL else "unknown"], COMMENT_SEGMENT_LABEL)
+    if row.get("comment_gap") or state == "partial":
+        if cell["cls"] in ("ok", "none"):
+            return {"cls": "part", "text": COMMENT_LABEL["partial"]}
+        # 同じ優先度の区間は先頭の状態が代表になる。欠損と同期不能が混在したら両方を残す。
+        if cell["cls"] == "part":
+            primary = states[0] if states else state
+            if primary != "partial":
+                cell["note"] = COMMENT_LABEL["partial"]
+            elif "unsynced" in states:
+                cell["note"] = COMMENT_SEGMENT_LABEL["unsynced"]
+    return cell
+
+
 def history_flow(row: dict, active: dict | None, segs: list | None = None) -> list[dict]:
     """「処理の流れ」の4段。各段は状態の分類・表示語・ツールチップ（読み上げと同じ文言）を持つ。"""
+    segs = segs or []
     ass_states = [
         "needs_regen" if seg.ass_needs_regen and seg.ass_state == "completed" else seg.ass_state
-        for seg in segs or ()
+        for seg in segs
     ]
     if "needs_regen" in ass_states:
         row = {**row, "ass_list": ",".join(state or "-" for state in ass_states)}
     cells = subtitle_matrix(row)
+    comment_states = row["comment_list"].split(",") if row.get("comment_list") else []
+    cells[0] = _history_comment(row, cells[0], comment_states)
     stages = [video_stage(row, active), *cells]
     flow = []
     breakdowns = {}
-    if segs and len(segs) > 1:
+    missing = []
+    if len(segs) > 1:
         numbers = [seg.segment_no for seg in segs]
-        raw = row.get("comment_list")
-        comment_states = [None if part in {"", "-"} else part for part in raw.split(",")] if raw else []
+        if any(seg.ass_path and seg.ass_kind == "extended" for seg in segs):
+            missing = [
+                seg.segment_no for seg in segs
+                if not (seg.ass_path and seg.ass_kind == "extended")
+                and seg.speech_state not in ("empty", "pending", "running")
+            ]
         if len(comment_states) == len(segs):
             breakdowns["comment"] = _segment_breakdown(numbers, comment_states, "comment_list")
         breakdowns["speech"] = _segment_breakdown(numbers, [seg.speech_state for seg in segs], "speech_list")
@@ -732,34 +761,27 @@ def history_flow(row: dict, active: dict | None, segs: list | None = None) -> li
         tip = f"{full}：{cell['text']}"
         if key in breakdowns:
             tip += f"（{breakdowns[key]}）"
+        # 元データの状態はそのままに、出力の問題だけを同じ段に添える。
+        notes = []
+        if cell.get("note"):
+            notes.append(("warn", cell["note"]))
+        if key in ("comment", "speech"):
+            states = {seg.srt_state if key == "comment" else seg.speech_export_state for seg in segs}
+            for state, tone in (("failed", "err"), ("held", "warn")):
+                if state in states:
+                    notes.append((tone, f"SRT出力{SRT_LABEL[state]}"))
+        if notes:
+            tip += "・" + "・".join(text for _, text in notes)
+        if key == "ass" and missing:
+            detail = "・".join(f"区間{no}" for no in missing) + "は拡張ASSなし"
+            tip += f"・{detail}"
+            notes.append(("muted", detail if len(missing) <= 2 else f"拡張ASSなし {len(missing)}区間"))
         flow.append({
-            "key": key, "short": short, "cls": cls, "mark": FLOW_MARK[cls], "text": cell["text"],
-            # 動画のない行の字幕3段は「–」と段の名前だけにする（理由は動画の段で分かる）。
+            "key": key, "short": short, "cls": cls, "mark": FLOW_MARK[cls], "text": cell["text"], "notes": notes,
+            # 対象の動画がない段は記号と段名だけにし、コメント収集状態は残す。
             "word": "" if cls in ("ok", "ext") or cell["text"] == "対象の動画なし" else cell["text"], "tip": tip,
         })
     return flow
-
-
-def history_attention(row: dict, flow: list[dict], ext_missing: list[int], live: bool) -> dict | None:
-    """「要対応」の列の理由1件。失敗＞保留・部分＞録画品質の注意＞拡張ASSのない区間＞処理中。"""
-    def stage_text(stage):
-        return stage["text"] if stage["key"] == "video" else f"{stage['short']} {stage['text']}"
-
-    for cls, out in (("fail", "err"), ("part", "warn")):
-        for stage in flow:
-            if stage["cls"] == cls:
-                return {"cls": out, "text": stage_text(stage)}
-    for text, warn in row.get("quality_notes") or ():
-        if warn:
-            return {"cls": "warn", "text": f"{text}（注意）"}
-    if ext_missing:
-        return {"cls": "ext", "text": "・".join(f"区間{no}" for no in ext_missing) + "は拡張ASSなし"}
-    if live:
-        return {"cls": "run", "text": "録画中"}
-    for stage in flow:
-        if stage["cls"] in ("run", "rec"):
-            return {"cls": "run", "text": stage_text(stage)}
-    return None
 
 
 def duration_bar(segs: list, gaps: list) -> dict | None:
@@ -1703,7 +1725,7 @@ class Web:
                         gaps[gap.session_id].append(gap)
                 for seg in connection.execute(sa.select(
                     s.session_id, s.segment_no, s.duration_ms, s.timeline_shifts_json,
-                    s.speech_state, s.ass_state, s.ass_kind, s.ass_path, s.ass_needs_regen,
+                    s.srt_state, s.speech_export_state, s.speech_state, s.ass_state, s.ass_kind, s.ass_path, s.ass_needs_regen,
                 ).where(s.session_id.in_(tuple(parts)), s.state == "valid").order_by(s.segment_no.asc(), s.id.asc())):
                     parts[seg.session_id].append(seg)
             for row in rows:
@@ -1715,14 +1737,7 @@ class Web:
             act = active.get(row["id"])
             row["live"] = bool(act and not row["ended_at"] and act.get("receiving", act.get("recording")))
             row["bar"] = duration_bar(segs, gaps.get(row["id"], []))
-            extended = any(seg.ass_path and seg.ass_kind == "extended" for seg in segs)
-            ext_missing = [
-                seg.segment_no for seg in segs
-                if extended and not (seg.ass_path and seg.ass_kind == "extended")
-                and seg.speech_state not in ("empty", "pending", "running")
-            ]
             row["flow"] = history_flow(row, act, segs)
-            row["attention_reason"] = history_attention(row, row["flow"], ext_missing, row["live"])
         return rows, total
 
     def history_days(self, rows: list[dict]) -> list[dict]:

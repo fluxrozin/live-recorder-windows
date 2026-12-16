@@ -11,7 +11,7 @@
       {{ rr.head() }}
       {% for day in days %}
       <tbody>
-        <tr class="day-row"><th scope="colgroup" colspan="7"><span class="day-label">{{ day.label }}</span>
+        <tr class="day-row"><th scope="colgroup" colspan="6"><span class="day-label">{{ day.label }}</span>
           <span class="sub muted num">{{ day.rows|length }}件{% if day.duration_ms %} · 計 {{ day.duration_ms|hms(ms=True) }}{% endif %}{% if day.size_bytes %} · {{ day.size_bytes|size }}{% endif %}{% if day.live %} · 録画中{% endif %}</span></th></tr>
         {% for r in day.rows %}{{ rr.row(r, "/recordings/" ~ r.id ~ "?" ~ qs(params, page=page), "recording-" ~ r.id) }}{% endfor %}
       </tbody>

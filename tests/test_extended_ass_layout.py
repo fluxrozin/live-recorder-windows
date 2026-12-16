@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from pathlib import Path
 
@@ -311,8 +312,11 @@ def test_browser_delete_keeps_generation_when_another_tab_regenerates(tmp_path, 
                     page.set_viewport_size({"width": width, "height": 900})
                     page.goto(f"http://127.0.0.1:{browser_port}{path}")
                     row = page.locator(f'tr[data-session="{SESSION}"]')
-                    expect(row.locator(".fst-part")).to_contain_text("再生成必要")
-                    expect(row.locator(".why:visible")).to_contain_text("ASS 再生成必要")
+                    expect(row.locator('.fst-part[title^="コメント："] b')).to_have_text("一部のみ")
+                    expect(row.locator('.fst-part[title^="ASS："] b')).to_contain_text("再生成必要")
+                    expect(row.locator("td")).to_have_count(6)
+                    expect(row.locator("td:nth-child(5)")).to_have_text(re.compile(r"^[\d,]+$"))
+                    expect(row.locator(".why")).to_have_count(0)
             finally:
                 browser.close()
     finally:

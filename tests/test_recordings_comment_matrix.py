@@ -15,7 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from live_recorder_windows import recorder as recorder_module
 from live_recorder_windows.database import broadcasts, comments, open_database, segments, sessions
 from live_recorder_windows.recorder import CommentSegmentCache, Recorder
-from live_recorder_windows.web import COMMENT_SEGMENT_LABEL, Web, subtitle_cell, subtitle_matrix
+from live_recorder_windows.web import COMMENT_SEGMENT_LABEL, Web, history_flow, subtitle_cell, subtitle_matrix
 
 BASE = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 
@@ -107,14 +107,48 @@ def test_history_shows_why_completed_extended_ass_needs_regeneration(recorder, c
         assert total == 1
         cell = rows[0]["flow"][-1]
         assert cell["cls"] == "part" and "再生成必要" in cell["word"]
-        assert "ASS 再生成必要" in rows[0]["attention_reason"]["text"]
+        assert "ASS：再生成必要" in cell["tip"]
         if count == 2:
             assert "区間1 完了" in cell["tip"] and "区間2 再生成必要" in cell["tip"]
     with recorder.engine.begin() as conn:
         conn.execute(segments.update().values(ass_needs_regen=False))
     assert recorder.history_need_counts(None, None)["attention"] == 0
     row = web._history_for_table(1, 5, None, None)[0][0]
-    assert row["flow"][-1]["cls"] == "ext" and row["attention_reason"] is None
+    assert row["flow"][-1]["cls"] == "ext" and not row["flow"][-1]["notes"]
+
+
+@pytest.mark.parametrize("state, word", [("active", "収集中"), ("partial", "一部のみ"), ("failed", "収集失敗")])
+def test_comment_collection_without_valid_video(state, word):
+    flow = history_flow({"comment_state": state, "comments": 1}, None)
+    assert flow[1]["word"] == word
+    assert flow[2]["word"] == flow[3]["word"] == ""
+
+
+@pytest.mark.parametrize("states", ["partial,unsynced", "unsynced,partial"])
+def test_comment_gap_and_unsynced_are_both_visible_once(states):
+    comment = history_flow({"comment_state": "partial", "comment_list": states, "comment_gap": True}, None)[1]
+    assert comment["tip"].count("一部のみ") == comment["tip"].count("同期不能") == 1
+    assert len(comment["notes"]) == 1
+
+
+def test_history_keeps_output_issues_separate_from_sources(recorder):
+    with recorder.engine.begin() as conn:
+        _session(conn, "a" * 32, comment_state="complete", posted=[BASE], parts=[
+            dict(_part(0), ass_kind="extended", ass_path="1.ass"),
+            dict(_part(30), ass_kind="standard", ass_path="2.ass"),
+        ])
+        conn.execute(segments.update().where(segments.c.segment_no == 2).values(
+            srt_state="held", speech_export_state="failed",
+        ))
+    recorder.active_rows = lambda: []
+    web = Web.__new__(Web)
+    web.service = SimpleNamespace(recorder=recorder, engine=recorder.engine)
+    rows, total = web._history_for_table(1, 5, None, None, need="attention")
+    assert total == 1
+    _, comment, speech, ass = rows[0]["flow"]
+    assert comment["cls"] == speech["cls"] == "ok"
+    assert "SRT出力保留" in comment["tip"] and "SRT出力失敗" in speech["tip"]
+    assert "区間2は拡張ASSなし" in ass["tip"]
 
 
 def test_history_comment_list_and_need_views(recorder):
@@ -159,7 +193,7 @@ def test_history_comment_list_and_need_views(recorder):
     counts = recorder.history_need_counts(None, None)
     assert counts == {"": 6, "attention": 3, "active": 1}
 
-    # コメントSRTの未出力は要対応・処理中にしない。出力の失敗・保留は従来どおり要対応（列には出ない）。
+    # コメントSRTの未出力は要対応・処理中にしない。出力の失敗・保留は元データの状態を変えず要対応にする。
     with recorder.engine.begin() as conn:
         conn.execute(segments.update().where(segments.c.session_id == sids["d"]).values(srt_state="held"))
     attention = {row["id"] for row in recorder.history(1, 50, None, None, need="attention")[0]}

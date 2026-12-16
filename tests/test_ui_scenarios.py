@@ -86,6 +86,29 @@ def test_templates_have_no_inline_script_style_or_handlers():
     assert offenders == []
 
 
+def test_history_six_columns_and_single_comment_status(tmp_path):
+    service, engine = _service(tmp_path, "stress")
+    try:
+        client = TestClient(service.app, base_url=HOST)
+        with engine.begin() as conn:
+            conn.execute(segments.update().where(segments.c.session_id == ui_fixture.STRESS_SESSION)
+                         .values(srt_state="held", speech_export_state="failed"))
+        for path in ("/partials/recordings", "/partials/dashboard/history"):
+            page = client.get(path).text
+            assert page.count('<th scope="col"') == 6 and "col-why" not in page
+            if path == "/partials/recordings":
+                assert 'colspan="6"' in page
+            row = page.split(f'data-session="{ui_fixture.STRESS_SESSION}"', 1)[1].split("</tr>", 1)[0]
+            cells = re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)
+            assert len(cells) == 6
+            assert re.fullmatch(r'<span class="num">[\d,]+</span>', cells[4].strip())
+            assert "一部のみ" not in "".join(cells[:5])
+            assert cells[5].count(">一部のみ<") == 1
+            assert ">SRT出力保留<" in cells[5] and ">SRT出力失敗<" in cells[5]
+    finally:
+        engine.dispose()
+
+
 def test_recordings_list_matrix_need_views_and_search(tmp_path):
     """録画一覧：3区間の録画は最も悪い状態と完了数で示し、要対応・処理中・検索・空状態を分ける。"""
     service, engine = _service(tmp_path, "stress")
