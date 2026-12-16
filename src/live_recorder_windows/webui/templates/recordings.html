@@ -10,7 +10,7 @@
   <span class="spacer"></span>
   {# 表示の切替は見出しの右（2026-12-15 利用者判断）。他の絞り込みと併用する。 #}
   <nav class="seg" aria-label="表示">
-    {% for key, label in [("", "すべて"), ("attention", "要対応"), ("active", "処理中")] %}
+    {% for key, label in [("", "すべて"), ("attention", "問題あり"), ("active", "処理中")] %}
     <a data-count-key="{{ key }}" href="/recordings?{{ qs(base_q, need=key) }}"{% if need == key %} aria-current="page"{% endif %}>{{ label }}<span class="n">{{ need_counts[key]|num }}</span></a>
     {% endfor %}
   </nav>

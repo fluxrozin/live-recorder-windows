@@ -1183,9 +1183,9 @@ class Recorder:
                 broadcasts.c.title.ilike(pattern, escape="\\"), broadcasts.c.account.ilike(pattern, escape="\\"),
             ))
         if need:
-            # 要対応：字幕3種のマトリクスの失敗・保留・部分（文字起こし・ASSの状態、再生成待ち、
+            # 問題あり：字幕3種のマトリクスの失敗・保留・部分（文字起こし・ASSの状態、再生成待ち、
             # コメントの収集失敗・一部のみ・同期不能）か、録画の保留。処理中：文字起こし・ASSの待機・処理中か、コメント収集中。
-            # SRT出力の問題は元データの状態とは独立に要対応に含め、一覧では対応する段に補足する。
+            # SRT出力の問題は元データの状態とは独立に「問題あり」に含め、一覧では対応する段に補足する。
             state_cols = (segments.c.speech_state, segments.c.ass_state)
             if need == "attention":
                 has_comment = sa.exists().where(comments.c.session_id == sessions.c.id)
@@ -1227,10 +1227,10 @@ class Recorder:
     def history_need_counts(
         self, platform: str | None, mode: str | None, *, extra_active_sessions: set[str] | tuple[str, ...] = (), **filters,
     ) -> dict[str, int]:
-        """録画一覧の表示切替（すべて／要対応／処理中）ごとの件数。ほかの絞り込みはそのまま掛ける。"""
+        """録画一覧の表示切替（すべて／問題あり／処理中）ごとの件数。ほかの絞り込みはそのまま掛ける。"""
         filters.pop("need", None)
         base = self._history_conditions(platform, mode, **filters)
-        # 要対応・処理中の条件は need を付けたときに末尾へ足される1件。3つを1回の集計で数える。
+        # 問題あり・処理中の条件は need を付けたときに末尾へ足される1件。3つを1回の集計で数える。
         extra = {
             "attention": self._history_conditions(None, None, need="attention")[-1],
             "active": self._history_conditions(None, None, need="active", extra_active_sessions=extra_active_sessions)[-1],

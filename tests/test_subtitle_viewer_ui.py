@@ -785,7 +785,7 @@ def test_work_panel_tabs_choose_cues_independently_and_register_only_heard_ones(
         engine.dispose()
 
 def test_recordings_need_filter_regen_actions_and_timeline_links(tmp_path):
-    """旧字幕一覧の役割：要対応・処理中の絞り込みは録画一覧、区間ごとの再生成は録画詳細のファイル表。"""
+    """旧字幕一覧の役割：問題あり・処理中の絞り込みは録画一覧、区間ごとの再生成は録画詳細のファイル表。"""
     service, engine, recording = _make_service(tmp_path, 18263)
     try:
         _seed_segment(engine, recording, srt_text=SAMPLE_SRT)

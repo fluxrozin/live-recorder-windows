@@ -60,7 +60,7 @@ Eight people in this sample, seven of them watched. Live, offline, error, and mo
 
 ### Recordings
 
-Every take in one list, grouped by the day it started: who, when, how long, how large, and how many comments. A thin bar under the length marks segment boundaries and gaps in the file. The processing column shows the status of video, comments, speech and ASS, including any SRT export issues. Filters cover the person, the service, and the takes that need attention or are still being processed. Open a take for its overview: the next action, the key numbers, and a segments-by-outputs table with the video, comment SRT, speech SRT, and ASS of each segment side by side.
+Every take in one list, grouped by the day it started: who, when, how long, how large, and how many comments. A thin bar under the length marks segment boundaries and gaps in the file. The processing column shows the status of video, comments, speech and ASS, including any SRT export issues. Filters cover the person, the service, and recordings with issues (問題あり) or processing still in progress (処理中). Open a take for its overview: the next action, the key numbers, and a segments-by-outputs table with the video, comment SRT, speech SRT, and ASS of each segment side by side.
 
 ![Recordings. One list with length, size, comment counts and the four processing steps.](docs/images/recordings.png)
 
@@ -203,7 +203,7 @@ TikTok LIVE とツイキャスは、サービスごとに決めた間隔と共�
 
 ### 録画
 
-これまでの録画を、取得を始めた日ごとにまとめて一覧で表示します。配信者・開始時刻・長さ・サイズ・コメント数に加え、長さの下の細い帯で区間の境目とファイル内の欠落の位置が分かります。「処理の流れ」には動画 → コメ → 音声 → ASS の状態が並びます。コメントの収集状態やSRT出力の問題もここで確認できます。配信者やサービスで絞り込んだり、要対応・処理中の録画だけを表示したりできます。録画を開くと、概要に次の操作、主な数値、区間ごとに動画・コメントSRT・音声SRT・ASSを並べた「区間と成果物」の表がまとまっています。
+これまでの録画を、取得を始めた日ごとにまとめて一覧で表示します。配信者・開始時刻・長さ・サイズ・コメント数に加え、長さの下の細い帯で区間の境目とファイル内の欠落の位置が分かります。「処理の流れ」には動画 → コメ → 音声 → ASS の状態が並びます。コメントの収集状態やSRT出力の問題もここで確認できます。配信者やサービスで絞り込んだり、「問題あり」「処理中」を選んで該当する録画だけを表示したりできます。録画を開くと、概要に次の操作、主な数値、区間ごとに動画・コメントSRT・音声SRT・ASSを並べた「区間と成果物」の表がまとまっています。
 
 ![録画画面。長さ・サイズ・コメント数と、動画・コメ・音声・ASSの処理の流れが並ぶ一覧。](docs/images/recordings.png)
 

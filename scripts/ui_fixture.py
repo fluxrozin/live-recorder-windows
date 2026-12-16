@@ -113,7 +113,7 @@ def _stress_extras(engine, rec: Path) -> None:
                 body=("長文コメント" * 12) if i % 37 == 0 else f"コメント{i}\nタブ\tを含む本文",
                 recording_offset_ms=(5 + i * 5) * 1000, saved_at=_iso(posted),
             ))
-        # 3区間の録画（完了／失敗／処理中）：字幕マトリクスの集約と、一覧の要対応・処理中を確かめる。
+        # 3区間の録画（完了／失敗／処理中）：字幕マトリクスの集約と、一覧の「問題あり」「処理中」を確かめる。
         start = BASE - timedelta(hours=6)
         bid = int(conn.execute(broadcasts.insert().values(
             platform="twitcasting", external_id="fx-multi", account="mizuki_lab", title="3区間に分かれた架空配信",

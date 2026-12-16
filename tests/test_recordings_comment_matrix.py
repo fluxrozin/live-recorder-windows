@@ -1,7 +1,7 @@
 """録画一覧の字幕3種のマトリクス：「コメ」は区間ごとのコメントの処理状態（2026-12-13 利用者決定）。
 
 コメントSRTを出力したか（srt_state）は見ない。収集状態（sessions.comment_state）、その区間にコメントが
-入るか、同期基準があるかで決め、「すべて／要対応／処理中」の切替も同じ意味にそろえる。
+入るか、同期基準があるかで決め、「すべて／問題あり／処理中」の切替も同じ意味にそろえる。
 """
 
 from __future__ import annotations
@@ -193,7 +193,7 @@ def test_history_comment_list_and_need_views(recorder):
     counts = recorder.history_need_counts(None, None)
     assert counts == {"": 6, "attention": 3, "active": 1}
 
-    # コメントSRTの未出力は要対応・処理中にしない。出力の失敗・保留は元データの状態を変えず要対応にする。
+    # コメントSRTの未出力は「問題あり」「処理中」に含めない。失敗・保留は元データの状態を変えず「問題あり」に含める。
     with recorder.engine.begin() as conn:
         conn.execute(segments.update().where(segments.c.session_id == sids["d"]).values(srt_state="held"))
     attention = {row["id"] for row in recorder.history(1, 50, None, None, need="attention")[0]}
@@ -278,6 +278,6 @@ def test_unexpected_comment_state_is_shown_and_counted_alike(recorder):
     assert subtitle_matrix(row)[0] == {"cls": "part", "text": "状態不明", "name": "コメント"}
     assert [item["id"] for item in recorder.history(1, 50, None, None, need="attention")[0]] == [sid]
     assert recorder.history_need_counts(None, None)["attention"] == 1
-    # NULL は列の制約で保存できないため、要対応のSQLは NULL を扱わない
+    # NULL は列の制約で保存できないため、「問題あり」のSQLは NULL を扱わない
     with pytest.raises(IntegrityError), recorder.engine.begin() as conn:
         conn.execute(sessions.update().where(sessions.c.id == sid).values(comment_state=None))

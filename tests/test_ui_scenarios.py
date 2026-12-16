@@ -110,7 +110,7 @@ def test_history_six_columns_and_single_comment_status(tmp_path):
 
 
 def test_recordings_list_matrix_need_views_and_search(tmp_path):
-    """録画一覧：3区間の録画は最も悪い状態と完了数で示し、要対応・処理中・検索・空状態を分ける。"""
+    """録画一覧：3区間の録画は最も悪い状態と完了数で示し、問題あり・処理中・検索・空状態を分ける。"""
     service, engine = _service(tmp_path, "stress")
     try:
         client = TestClient(service.app, base_url=HOST)
@@ -119,19 +119,22 @@ def test_recordings_list_matrix_need_views_and_search(tmp_path):
         assert f'data-session="{multi}"' in page and "3区間" in page
         assert "音声：失敗 1/3" in page  # 完了・失敗・処理中の3区間は失敗が優先
         assert "ASS：保留 1/3" in page  # 保留は処理中より優先（利用者の対応が要る）
-        counts = re.search(r'need=attention"[^>]*>要対応<span class="n">(\d+)</span>', page)
+        counts = re.search(r'need=attention"[^>]*>問題あり<span class="n">(\d+)</span>', page)
         assert counts and int(counts.group(1)) >= 1
         attention = client.get("/recordings?need=attention").text
         active = client.get("/recordings?need=active").text
         assert f'data-session="{multi}"' in attention and f'data-session="{multi}"' in active
-        # 「コメ」はコメントの処理状態：収集が一部のみの録画は「部分」で要対応、処理中には入らない。
+        assert int(counts.group(1)) == attention.count('data-session="')
+        # コメント収集が一部のみの録画は「問題あり」に含み、「処理中」には含めない。
         assert f'data-session="{ui_fixture.STRESS_SESSION}"' in attention
         assert f'data-session="{ui_fixture.STRESS_SESSION}"' not in active
         assert "コメント：一部のみ" in page
         # 3区間の録画は収集完了・コメント0件：全区間「対象なし」で、コメントSRT（valid）の出力状態は見ない。
         multi_row = page[page.index(f'data-session="{multi}"'):]
         assert "コメント：対象なし" in multi_row[:multi_row.index("</tr>")]
-        assert 'aria-current="page">要対応' in attention
+        assert 'aria-current="page">問題あり' in attention
+        home = client.get("/").text
+        assert '>要対応</h2>' in home and 'href="/recordings?need=attention"' in home
         searched = client.get("/recordings?q=mizuki").text
         assert f'data-session="{multi}"' in searched and f'data-session="{ui_fixture.STRESS_SESSION}"' not in searched
         assert f'data-session="{multi}"' in client.get("/recordings?q=3区間").text

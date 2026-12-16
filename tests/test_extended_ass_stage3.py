@@ -388,7 +388,7 @@ def test_preservation_migration_reconciler_logs_and_5_ui_screens(tmp_path):
             time.sleep(0.05)
         assert rec_res["state"] == "completed" and rec_res["anomaly_total"] == 0
 
-        # 5) 画面のHTML確認（録画一覧の要対応・/recordings/{id}・/settings・/system）
+        # 5) 画面のHTML確認（録画一覧の「問題あり」・/recordings/{id}・/settings・/system）
         client = TestClient(service.app, base_url="http://127.0.0.1:18312")
         need_page = client.get("/recordings?need=attention")
         assert need_page.status_code == 200
