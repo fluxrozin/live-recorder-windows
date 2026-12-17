@@ -1,0 +1,110 @@
+{% import "app/components/ui.html" as ui %}
+{# 録画の概要（I-2）：工程のステッパー＋次の操作1件、区間と成果物（列が区間・行が成果物）、右に取得の記録とコメント。 #}
+{% set pending = h.archive_pending %}{% set live = s.live_activity %}
+{% set TONE = {"ok": "ok", "run": "acc", "fail": "err", "part": "warn", "wait": "idle"} %}
+{% macro cell_badge(c) %}{{ ui.badge(TONE.get(c.cls, "idle"), c.text) }}{% if c.note %}<small class="w">{{ c.note }}</small>{% endif %}{% endmacro %}
+{% set FLOW = {"ok": "done", "ext": "done", "run": "run", "rec": "run", "part": "attn", "fail": "fail", "none": "na"} %}{% set MARK = {"done": "✓", "attn": "!", "fail": "×"} %}
+<section class="card flow" aria-label="工程と次の操作">
+  {% if flow %}<ol class="fsb" aria-label="工程">{% for st in flow %}{% set look = "wait" if st.waiting else FLOW.get(st.code, "na") %}
+    <li class="{{ 'w' if look in ('attn', 'fail') }}" title="{{ st.tip }}"><span class="g {{ look }}{{ ' ext' if st.code == 'ext' }}" aria-hidden="true">{{ MARK.get(look, "") }}</span><b>{{ st.name }}</b><small>{{ st.label }}</small></li>{% endfor %}</ol>{% endif %}
+  {% set n = s.next_action %}
+  {% if n %}
+  <div class="ib {{ 'err' if n.cls == 'err' else ('info' if n.cls == 'ext' else 'warn') }} nxt" role="status"><span class="ib-i" aria-hidden="true">{{ "×" if n.cls == "err" else ("i" if n.cls == "ext" else "!") }}</span><span>{{ n.text }}</span>
+    <span class="ib-a">{% if n.kind == "speech" %}<button type="button" class="btn sm pri" data-regen-speech="{{ n.part.id }}" aria-label="文字起こしを再実行（区間{{ n.part.segment_no }}）"{{ ' disabled' if n.part.speech_state in ('pending', 'running') }}>再実行</button>
+      {% elif n.kind == "ass" %}<button type="button" class="btn sm pri" data-regen-ass="{{ n.part.id }}" aria-label="標準ASSを再生成（区間{{ n.part.segment_no }}）">標準ASSを再生成</button>
+      {% elif n.kind == "ext" %}<a class="btn sm pri" href="/recordings/{{ s.id }}/timeline?seg={{ n.part.id }}&amp;mode=finish&amp;step=ext">字幕で確認</a>{% endif %}</span></div>
+  {% elif s.quality_summary and not pending and not s.active %}
+  <div class="ib warn nxt" role="status"><span class="ib-i" aria-hidden="true">!</span><span>{{ s.quality_summary|join("。") }}{% if s.audio_suspect_count %}。映像の欠落のうち{{ s.audio_suspect_count }}件で音声異常の疑い{% endif %}</span><span class="ib-a">{% if s.gaps %}<a class="btn sm" href="#gaps">欠損の内訳</a>{% endif %}<a class="btn sm" href="/recordings/{{ s.id }}/logs">関連ログ</a></span></div>
+  {% elif live %}
+  <div class="ib info nxt" role="status"><span class="ib-i" aria-hidden="true">i</span><span>取得中です。終わると字幕を作成します。</span><span class="ib-a"><span class="num">サイズ <span data-live-size="{{ s.id }}">{{ live.size_bytes|size }}</span>・コメント <span data-live-comments="{{ s.id }}">{{ s.comments|num }}</span></span></span></div>
+  {% endif %}
+</section>
+
+<div class="gridd">
+  <section class="card" aria-labelledby="files-title">
+    <h2 id="files-title">区間と成果物{% for folder in s.segments|selectattr("folder_for_display", "defined")|map(attribute="folder_for_display")|unique %}<span class="h-r"><span class="sr-only" id="media-folder-{{ loop.index }}">{{ folder }}</span><button type="button" class="btn sub sm" data-copy-target="media-folder-{{ loop.index }}" title="{{ folder }}">保存先のパスをコピー</button></span>{% endfor %}</h2>
+    {% if s.segments %}
+    <div class="tb-w" data-preserve-scroll="segments"><table class="tb mtx">
+      <caption class="sr-only">区間ごとの成果物（列が区間、行が成果物）</caption>
+      <thead><tr><td></td>{% for p in s.segments %}<th scope="col">区間{{ p.segment_no }}<small class="num">{% if p.duration_ms is not none %}{{ p.duration_ms|hms(ms=True) }}{% elif p.state == "pending" %}取得中{% endif %}{% if p.size_bytes is not none %}　{{ p.size_bytes|size }}{% endif %}</small></th>{% endfor %}</tr></thead>
+      <tbody>
+        <tr><th scope="row">録画</th>{% for p in s.segments %}{% set wt = wall_timing(p) %}<td>
+          {% if p.deletion_media == "absent" %}{{ ui.badge("warn", "削除試行後に媒体不在") }}{% elif pending %}{{ ui.badge("warn", "削除状態の確認待ち") }}
+          {% elif p.state == "valid" %}{{ ui.badge("ok", p.state|rec) }}{% elif p.state == "pending" %}{{ ui.badge("rec", "取得中", True) }}{% elif p.state == "active" and not s.active %}{{ ui.badge("warn", "中断") }}{% else %}{{ ui.badge("warn", p.state|rec) }}{% endif %}
+          {% if wt %}<small class="num">取得 {{ wt.started_at|dt("%H:%M:%S") }}–{{ wt.ended_at|dt("%H:%M:%S") }}</small>{% if wt.notice %}<small class="w">取得時間より {{ wt.gap_ms|elapsed }} 短い</small>{% endif %}{% endif %}
+          {% if p.timeline_shifts %}<small>時間の飛び {{ p.timeline_shifts|length }}か所</small>{% endif %}
+          {% if p.raw_retained and p.state == "valid" %}<small class="w">仮ファイル残存</small>{% endif %}
+          {% if p.path %}<small class="fn" title="{{ p.path|fname }}">{{ p.path|fname }}</small>{% endif %}</td>{% endfor %}</tr>
+        <tr><th scope="row">コメント</th>{% for p in s.segments %}{% set comment, speech = srt_sources(p, p.segment_comment_state|default(none)) %}<td>
+          {% if p.state != "valid" and not pending %}<small>{{ "取得の終了後に作成します" if p.state == "pending" or s.active else "—" }}</small>{% elif pending %}{{ ui.badge("warn", "確認保留") }}{% else %}{{ cell_badge(comment) }}{% endif %}</td>{% endfor %}</tr>
+        <tr><th scope="row">文字起こし</th>{% for p in s.segments %}{% set comment, speech = srt_sources(p, p.segment_comment_state|default(none)) %}<td>
+          {% if p.state != "valid" and not pending %}<small>{{ "取得の終了後に文字起こしします" if p.state == "pending" or s.active else "—" }}</small>{% elif pending %}{{ ui.badge("warn", "確認保留") }}{% else %}{{ cell_badge(speech) }}
+            <small class="num">{% if p.speech_cue_count %}{{ p.speech_cue_count|num }} cue{% endif %}{% if p.speech_model and p.speech_state in ("completed", "empty", "failed") %}・{{ p.speech_model }}{% if p.speech_device %}・{{ "GPU" if p.speech_device == "cuda" else "CPU" }}{% endif %}{% endif %}{% if p.speech_duration_ms is not none and p.speech_state in ("completed", "empty", "failed") %}・{{ p.speech_duration_ms|elapsed }}{% endif %}</small>
+            {% if p.voice_activity %}<small>{{ p.voice_activity }}</small>{% endif %}{% if p.speech_error %}<small class="w">{{ p.speech_error }}</small>{% endif %}
+            <span class="cacts">{% if s.ended_at and p.speech_state in ('pending', 'running') %}<button type="button" class="btn sub sm" data-cancel-speech="{{ p.id }}" aria-label="文字起こしを中止（区間{{ p.segment_no }}）">中止</button>{% else %}<button type="button" class="btn sub sm" data-regen-speech="{{ p.id }}" aria-label="文字起こしを再実行（区間{{ p.segment_no }}）"{{ ' disabled' if not s.ended_at }}>再実行</button>{% endif %}</span>{% endif %}</td>{% endfor %}</tr>
+        <tr><th scope="row">ASS</th>{% for p in s.segments %}<td>
+          {% if p.state != "valid" and not pending %}<small>{{ "文字起こしの後に作成します" if p.state == "pending" or s.active else "—" }}</small>{% elif pending %}{{ ui.badge("warn", "確認保留") }}{% else %}
+            {% if p.ass_path and p.ass_kind == "extended" %}{{ ui.badge("acc", "拡張" ~ ("・自動生成 " ~ ("%.0f"|format(p.auto_selection.score)) ~ "点" if p.auto_selection else "")) }}{% elif p.ass_path %}{{ cell_badge(sub_cell(p.ass_state, "ass_list")) }}<small>標準のみ</small>{% else %}{{ cell_badge(sub_cell(p.ass_state, "ass_list")) }}{% endif %}
+            {% if p.ass_path and p.ass_needs_regen %}<small class="w">再生成が必要</small>{% endif %}{% if p.ass_kind != "extended" and p.ass_omitted_comments > 0 %}<small class="num">コメント {{ p.ass_omitted_comments|num }} 件を省略</small>{% endif %}{% if p.ass_error %}<small class="w">{{ p.ass_error }}</small>{% endif %}
+            <span class="cacts">{% if p.ass_attempt_kind == "extended" and p.ass_state in ('pending', 'running') %}<button type="button" class="btn sub sm" data-cancel-extended-ass="{{ p.id }}" aria-label="拡張ASSの生成を中止（区間{{ p.segment_no }}）">中止</button>
+              {% elif p.ass_kind != "extended" %}<button type="button" class="btn sub sm" data-regen-ass="{{ p.id }}" aria-label="標準ASSを再生成（区間{{ p.segment_no }}）"{{ ' disabled' if not s.ended_at or p.ass_state in ('pending', 'running') or p.speech_state in ('pending', 'running') }}>標準を再生成</button>{% endif %}
+              <a class="btn sub sm" href="/recordings/{{ s.id }}/timeline?seg={{ p.id }}&amp;mode=finish&amp;step=ext">{{ "字幕で確認" if p.ass_kind == "extended" else "拡張を作成" }}</a></span>{% endif %}</td>{% endfor %}</tr>
+        <tr><th scope="row">SRT</th>{% for p in s.segments %}<td>
+          {% if p.state != "valid" or pending %}<small>—</small>{% else %}{% set cs = srt_output_cell(p, "srt") %}{% set ss = srt_output_cell(p, "speech") %}
+            <small>コメント</small>{{ cell_badge(cs) }}<small>発話</small>{{ cell_badge(ss) }}{% if p.srt_error %}<small class="w">{{ p.srt_error }}</small>{% endif %}{% endif %}</td>{% endfor %}</tr>
+      </tbody></table></div>
+    {% if s.platform == "twitcasting" %}<p class="note">ツイキャスの投稿時刻は秒単位です。</p>{% endif %}
+    {% else %}<div class="empty"><b>{{ "確定した区間はまだありません" if s.active else "保存された動画はありません" }}</b>{% if s.comments %}<a class="btn sm" href="/recordings/{{ s.id }}/timeline?seg=all">コメントを見る</a>{% endif %}</div>{% endif %}
+  </section>
+
+  <div class="col">
+    <section class="card" aria-labelledby="facts-title">
+      <h2 id="facts-title">取得の記録</h2>
+      <dl class="kvl">
+        <dt>取得</dt><dd class="num">{{ s.started_at|dt("%H:%M:%S") }} – {% if s.ended_at %}{{ s.ended_at|dt("%H:%M:%S") }}{% else %}{{ "取得中" if s.active else "—" }}{% endif %}{% if h.duration %}（{{ h.duration }}）{% endif %}</dd>
+        <dt>配信</dt><dd class="num">{{ s.platform_started_at|dt("%m/%d %H:%M:%S") if s.platform_started_at else "開始未確認" }} – {% if s.platform_ended_at %}{{ s.platform_ended_at|dt("%H:%M:%S") }}{% elif s.manual_stop %}手動停止のため不明{% elif s.active or live %}配信中{% else %}終了未確認{% endif %}</dd>
+        {% if not (s.active or live) %}<dt>終了理由</dt><dd>{{ end_reasons.get(s.end_reason, "詳細はログを確認" if s.end_reason else "—") }}{% if s.manual_stop %}（手動停止）{% endif %}{% if s.ended_unconfirmed %}（終了未確認収束）{% endif %}</dd>{% endif %}
+        {% if s.auto_suppressed_reason == "manual_stop" %}<dt>同じ配信の自動録画</dt><dd>手動停止により止めています。手動録画で新しく開始できます。</dd>
+        {% elif s.auto_suppressed_reason == "ended_unconfirmed" %}<dt>同じ配信の自動録画</dt><dd>終了を確認できないため止めています。続きは手動録画で開始できます。</dd>{% endif %}
+        <dt>再接続</dt><dd class="num">録画 {{ s.recording_reconnects|num }}・コメント {{ s.comment_reconnects|num }}</dd>
+        <dt>欠損・中断</dt><dd>{{ "%d件"|format(s.gaps|length) if s.gaps else "なし" }}</dd>
+        {% if s.retitle %}<dt>ファイル名</dt><dd>タイトルが分かる前に決まったため「無題」のままです{% if not s.retitle.allowed %}。付け直しはできません：{{ s.retitle.reason }}{% endif %}</dd>{% endif %}
+        <dt>セッションID</dt><dd class="num">{{ s.id }}</dd>
+      </dl>
+      {% if s.gaps %}
+      <details class="fold" id="gaps" data-view-id="rec-gaps"><summary>欠損の内訳<span class="n">{{ s.gaps|length }}件</span></summary>
+        <ul class="gaps">{% for g in s.gaps %}<li>
+          <b>{{ g.label|default("詳細はログを確認") }}</b>{% if g.duration_ms %} <span class="num">{{ (g.duration_ms / 1000)|round(1) }}秒</span>{% endif %}
+          <small class="num">{{ g.started_at|dt("%m/%d %H:%M:%S") if g.started_at else "開始不明" }} – {{ g.ended_at|dt("%H:%M:%S") if g.ended_at else "終了未確認" }}・{{ "録画" if g.job_kind == "recording" else "コメント" }}・{{ gap_kinds.get(g.gap_kind, "未確認区間") }}{% if g.media %}・区間{{ g.media.segment_no }}の {{ g.media.start_ms|cue }}〜{{ g.media.end_ms|cue }}{% endif %}{% if g.media and g.media.audio_suspect %}・音声異常の疑い（未確定）{% endif %}</small>
+          {% if g.segment_id and not pending %}<a class="btn sub sm" href="/recordings/{{ s.id }}/timeline?seg={{ g.segment_id }}&amp;at={{ g.at }}#at">欠落の5秒前を見る</a>{% endif %}</li>{% endfor %}</ul>
+      </details>
+      {% endif %}
+    </section>
+
+    {% set cstate = (live.comment_state if live else s.comment_state) %}
+    <section class="card" aria-labelledby="cmt-title">
+      <h2 id="cmt-title">コメント<span class="h-r">{% if live and live.stopping %}{{ ui.badge("idle", "終了中") }}{% elif cstate %}{{ ui.badge({"complete": "ok", "active": "cmt", "failed": "err"}.get(cstate, "warn"), cstate|cmt, cstate == "active") }}{% else %}{{ ui.badge("idle", "未確認") }}{% endif %}<a class="btn sub sm" href="/recordings/{{ s.id }}/timeline?seg=all&amp;kind=comment">コメントを見る</a></span></h2>
+      {% set a = s.activity %}
+      {% if a %}{% for part in a.parts %}
+      {% if a.multi %}<small class="note">区間{{ part.segment_no }}</small>{% endif %}
+      {% set peak = namespace(v=1) %}{% for b in part.bins %}{% if b.total > peak.v %}{% set peak.v = b.total %}{% endif %}{% endfor %}
+      <svg class="dens" viewBox="0 0 {{ part.bins|length }} 36" preserveAspectRatio="none" aria-hidden="true" focusable="false">{% for b in part.bins %}<a href="/recordings/{{ s.id }}/timeline?seg={{ part.segment_id }}&amp;at={{ b.start_ms }}#at" tabindex="-1"><rect x="{{ loop.index0 + 0.08 }}" width="0.84" y="{{ 36 - (b.total / peak.v * 36)|round(2) }}" height="{{ (b.total / peak.v * 36)|round(2) }}"><title>{{ b.start_ms|cue }}〜：発話 {{ b.speech|num }}／コメント {{ b.comment|num }}</title></rect></a>{% endfor %}</svg>
+      {% endfor %}{% endif %}
+      <dl class="kvl">
+        {% if live or s.comment_received or s.comment_dropped %}
+        <dt>受信 → 重複を除外 → 保存</dt><dd class="num">{{ s.comment_received|num }} → {{ s.comment_duplicates|num }}{% if s.comment_dropped %} → 破棄 {{ s.comment_dropped|num }}{% endif %} → <b>{{ s.comment_saved|num }}</b></dd>
+        {% else %}<dt>保存</dt><dd class="num"><span data-live-comments="{{ s.id }}">{{ s.comments|num }}</span>（受信の記録なし）</dd>{% endif %}
+        {% if a %}<dt>平均・最大</dt><dd class="num">{% if a.speed_avg is not none %}{{ "%.1f"|format(a.speed_avg) }}件/分{% else %}—{% endif %}・{% if a.speed_max is not none %}{{ a.speed_max|num }}件/分{% else %}—{% endif %}</dd>
+        <dt>コメントした人</dt><dd class="num">{{ a.people|num }}人（匿名 {{ a.anonymous|num }}件）</dd>{% endif %}
+        {% if s.comment_excluded and not s.active %}<dt>範囲外</dt><dd class="num">{{ s.comment_excluded|num }}件（どの字幕にも入れていません）</dd>{% endif %}
+        <dt>最終受信</dt><dd class="num">{{ s.comment_last_received_at|dt("%m/%d %H:%M:%S") if s.comment_last_received_at else "—" }}・{{ "収集エラーあり" if s.comment_failed else "収集エラーなし" }}</dd>
+      </dl>
+      {% if a and (a.peaks or a.top) %}
+      <details class="fold" data-view-id="rec-peaks"><summary>盛り上がりとよく書き込む人</summary>
+        <table class="tb"><caption class="sr-only">盛り上がりの上位</caption><tbody>{% for p in a.peaks %}<tr><td class="num"><a href="/recordings/{{ s.id }}/timeline?seg={{ p.segment_id }}&amp;at={{ p.start_ms }}#at">{% if a.multi %}区間{{ p.segment_no }} {% endif %}{{ p.start_ms|hms(ms=True) }}〜</a></td><td class="rt num">計 {{ p.total|num }}</td><td class="rt num">発話 {{ p.speech|num }}</td><td class="rt num">コメント {{ p.comment|num }}</td></tr>{% endfor %}</tbody></table>
+        <table class="tb"><caption class="sr-only">コメントの多い人</caption><tbody>{% for p in a.top %}<tr><td><a href="/search?kind=comment&amp;session_id={{ s.id }}&amp;{% if p.author_id %}author={{ p.author_id|urlencode }}&amp;author_mode=id_exact{% else %}author={{ p.name|urlencode }}&amp;author_mode=name{% endif %}">{{ p.name }}</a>{% if p.author_id %}<span class="au"><span class="id">@{{ p.author_id }}</span></span>{% endif %}</td><td class="rt num">{{ p.count|num }}件</td></tr>{% endfor %}</tbody></table>
+      </details>
+      {% endif %}
+    </section>
+  </div>
+</div>

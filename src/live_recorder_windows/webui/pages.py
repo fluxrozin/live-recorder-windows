@@ -11,13 +11,10 @@ import asyncio
 from fastapi import Request
 from fastapi.responses import HTMLResponse
 
-from .presenters import home, recordings, settings, shell, streamers
+from .presenters import detail, home, logs, recordings, search, settings, shell, streamers, system
 
-PLACEHOLDERS = {
-    "/recordings": ("film", "録画", "録画の一覧と詳細"),
-    "/search": ("search", "検索", "字幕・コメントの検索"),
-    "/system": ("pulse", "システム", "稼働状況・保存先・バックアップ"),
-}
+PLACEHOLDERS: dict = {}
+
 
 
 class Pages:
@@ -29,6 +26,20 @@ class Pages:
             "/streamers/profiles/{profile_id}": self.profile_page,
             "/streamers/{streamer_id}": self.streamer_page,
             "/settings": self.settings_page,
+            "/recordings": self.recordings_page,
+            "/search": self.search_page,
+            "/partials/recordings": self.partial_recordings,
+            "/partials/search": self.partial_search,
+            "/system": self.system_page,
+            "/system/logs": self.system_logs_page,
+            "/partials/system": self.partial_system,
+            "/partials/system/meters": self.partial_system_meters,
+            "/partials/system/maintenance": self.partial_system_maint,
+            "/partials/logs": self.partial_logs,
+            "/recordings/{session_id}": self.recording_page,
+            "/recordings/{session_id}/logs": self.recording_logs_page,
+            "/partials/recordings/{session_id}": self.partial_recording,
+            "/partials/recordings/{session_id}/head": self.partial_recording_head,
             "/partials/shell/nav": self.partial_nav,
             "/partials/shell/dock": self.partial_dock,
             "/partials/dashboard/{region}": self.partial_home,
@@ -129,6 +140,83 @@ class Pages:
     async def partial_profile_panel(self, profile_id: str, request: Request):
         panel = await asyncio.to_thread(streamers.profile_panel, self.web, profile_id)
         return self.part("streamer_panel", panel=panel, gone="この配信者はありません")
+
+    # ------------------------------------------------------------ 録画一覧・検索
+    async def recordings_page(self, request: Request):
+        model = await asyncio.to_thread(recordings.list_model, self.web, request)
+        return self.page("recordings", "film", "録画", list=model)
+
+    async def partial_recordings(self, request: Request):
+        model = await asyncio.to_thread(recordings.list_model, self.web, request)
+        return self.part("recordings_list", list=model)
+
+    async def search_page(self, request: Request):
+        model = await asyncio.to_thread(search.model, self.web, request)
+        return self.page("search", "search", "検索", found=model)
+
+    async def partial_search(self, request: Request):
+        model = await asyncio.to_thread(search.model, self.web, request)
+        return self.part("search_results", found=model)
+
+    # ------------------------------------------------------------ システム・ログ
+    async def system_page(self):
+        model = await system.overview(self.web)
+        return self.page("system", "pulse", "システム", **model)
+
+    async def partial_system(self):
+        return self.part("system_body", **(await system.overview(self.web)))
+
+    async def partial_system_meters(self):
+        return self.part("system_meters", meters=await system.meters_only(self.web))
+
+    async def partial_system_maint(self):
+        return self.part("system_maint", **(await system.overview(self.web)))
+
+    async def system_logs_page(self, request: Request):
+        model = await logs.model(self.web, request, session="")
+        return self.page("system_logs", "pulse", "ログ", page_title="ログ | システム", logs=model)
+
+    async def partial_logs(self, request: Request):
+        return self.part("logs_list", logs=await logs.model(self.web, request))
+
+    # ------------------------------------------------------------ 録画の詳細（概要・ログ）
+    def _gone(self):
+        return self.not_found("film", "対象のセッションが見つかりません")
+
+    async def recording_page(self, session_id: str):
+        model = await detail.overview(self.web, session_id)
+        if model is None:
+            return self._gone()
+        return self.page("recording", "film", "録画", page_title=f"{model['h']['title']} | 録画", tab="overview", **model)
+
+    async def recording_logs_page(self, session_id: str, request: Request):
+        s = await detail.load(self.web, session_id, files=False)
+        if s is None:
+            return self._gone()
+        h = detail.head(self.web, s)
+        found = await logs.model(self.web, request, session=session_id)
+        return self.page("recording", "film", "録画", page_title=f"ログ | {h['title']} | 録画", tab="logs", s=s, h=h, logs=found)
+
+    async def _removed(self, session_id: str):
+        from .. import maintenance as maint_svc
+        phase = await asyncio.to_thread(maint_svc.archive_delete_phase, self.web.service.target.control, session_id) \
+            if detail.SESSION_ID.fullmatch(session_id) else None
+        if phase in {"started", "completed"}:
+            return self.part("recording_removed", completed=phase == "completed")
+        return HTMLResponse("", status_code=404)
+
+    async def partial_recording(self, session_id: str):
+        model = await detail.overview(self.web, session_id)
+        if model is None:
+            return await self._removed(session_id)
+        return self.part("recording_overview", **model)
+
+    async def partial_recording_head(self, session_id: str, request: Request):
+        s = await detail.load(self.web, session_id, files=False)
+        if s is None:
+            return await self._removed(session_id)
+        tab = request.query_params.get("tab") or "overview"
+        return self.part("recording_head", h=detail.head(self.web, s), tab=tab if tab in ("overview", "timeline", "logs") else "overview")
 
     # ------------------------------------------------------------ 設定
     async def settings_page(self):

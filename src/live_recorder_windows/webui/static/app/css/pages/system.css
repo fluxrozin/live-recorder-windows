@@ -1,0 +1,36 @@
+/* システム（概要・ログ）と録画のログ：4つの使用量、ログの一覧と右の詳細（I-4）。 */
+.pivot + .body { padding-top: 20px; }
+.meters { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.meter { display: grid; gap: 6px; padding: 14px 16px; border: 1px solid var(--stroke); border-radius: var(--r-c); background: var(--card); min-width: 0; }
+.meter small { color: var(--sub); font-size: 12.5px; }
+.meter b { font: 600 22px/1.1 var(--font-d); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.meter b em { margin-left: 4px; color: var(--sub); font: 400 13px var(--font-win); font-style: normal; }
+.meter meter { width: 100%; height: 4px; }
+.meter meter::-webkit-meter-bar { height: 4px; border: 0; border-radius: 2px; background: #E4E6E9; }
+.meter meter::-webkit-meter-optimum-value { border-radius: 2px; background: var(--acc); }
+.meter.over b { color: var(--warn); }
+.meter.over meter::-webkit-meter-optimum-value { background: var(--warn); }
+.sys .acts { display: flex; flex-wrap: wrap; gap: 8px; }
+.issues { display: grid; gap: 4px; padding-left: 1.2em; list-style: disc; font-size: 13px; }
+
+/* ログ：左に一覧、右に選んだ行の詳細 */
+.lgv { display: grid; grid-template-columns: minmax(0, 1fr) 400px; gap: 16px; align-items: start; }
+.lgl { display: grid; }
+.lgr { display: grid; grid-template-columns: 116px 64px 140px minmax(0, 1fr); gap: 12px; align-items: center; width: 100%; min-height: 36px; padding: 0 10px; border: 0; border-bottom: 1px solid var(--stroke-2); background: none; color: var(--ink); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
+.lgr.pos { grid-template-columns: 116px 64px 120px 100px minmax(0, 1fr); }
+.lgr:hover { background: var(--hover); }
+.lgr[aria-pressed="true"] { background: #E9ECEF; border-radius: var(--r); }
+.lgr.h { min-height: 32px; color: var(--sub); font-size: 12px; font-weight: 600; cursor: default; }
+.lgr.h:hover { background: none; }
+.lgr .msg, .lgr .src { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.lgr .src { color: var(--sub); }
+.lv { font-weight: 600; color: var(--sub); }
+.lv.err { color: var(--err); }
+.lv.warn { color: var(--warn); }
+.lgd { position: sticky; top: 16px; max-height: calc(100vh - 32px); overflow-y: auto; }
+.lgd h2 { display: flex; align-items: center; gap: 10px; font: 600 15px/1.4 var(--font-d); }
+.lgd h2 .src { overflow-wrap: anywhere; }
+.lgd h3 { font: 600 13.5px var(--font-d); }
+.lgd .acts { display: flex; flex-wrap: wrap; gap: 6px; }
+@media (max-width: 1360px) { .lgv { grid-template-columns: minmax(0, 1fr) 340px; } .lgr { grid-template-columns: 108px 56px 110px minmax(0, 1fr); } .lgr.pos { grid-template-columns: 108px 56px 96px 92px minmax(0, 1fr); } }
+@media (max-width: 1180px) { .meters { grid-template-columns: repeat(2, minmax(0, 1fr)); } .lgv { grid-template-columns: minmax(0, 1fr); } .lgd { position: static; max-height: none; } }

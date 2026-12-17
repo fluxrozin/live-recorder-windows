@@ -1,0 +1,46 @@
+{% import "app/components/ui.html" as ui %}
+{# 取得の健全性（サービス1行・処理の列）と直近の取得失敗、右に字幕の処理と処理ごとの最終失敗。 #}
+{% set hv = health %}
+<div class="two">
+  <section class="card" aria-labelledby="acq-title">
+    <h2 id="acq-title">取得の健全性<span class="h-r">{% if hv.degraded %}{{ ui.badge("err", hv.degraded|length ~ "件 連続失敗") }}{% elif sys.health %}{{ ui.badge("ok", "正常") }}{% endif %}</span></h2>
+    {% if sys.missing_secrets %}{{ ui.infobar("warn", "認証情報を確認してください", (sys.missing_secrets|map(attribute="label")|join("、")) ~ "：" ~ ("復号できません（再入力が必要）" if sys.missing_secrets|selectattr("state", "equalto", "unreadable")|list else "未登録"), [{"href": "/settings#credentials", "label": "設定で入力"}]) }}{% endif %}
+    {% for h in hv.degraded %}{{ ui.infobar("err", (h.platform|svc) ~ "・" ~ h.kind_label ~ "が連続 " ~ h.streak ~ " 回失敗", "最終 " ~ (h.last_failure_at|dt("%m/%d %H:%M")) ~ (("・" ~ (h.last_reason|reason_label)) if h.last_reason else "") ~ (("・最終成功 " ~ (h.last_success_at|dt("%m/%d %H:%M"))) if h.last_success_at else ""), [{"href": "/system/logs?level=WARNING", "label": "ログ"}]) }}{% endfor %}
+    {% if hv.services %}
+    <div class="tb-w" data-preserve-scroll="health"><table class="tb">
+      <caption class="sr-only">サービスごとの処理の最終成功・連続失敗（再起動後も保持）と監視の送信枠</caption>
+      <thead><tr><th scope="col">サービス</th>{% for kind, label in hv.kinds %}<th scope="col">{{ label }}</th>{% endfor %}<th scope="col">監視の送信枠</th></tr></thead>
+      <tbody>{% for s in hv.services %}{% set m = s.monitor %}<tr>
+        <th scope="row">{{ s.platform|svc }}{% if m %}<small>外部接続 {{ "有効" if m.external_enabled else "保留中" }}</small>{% endif %}</th>
+        {% for h in s.cells %}<td class="nw">{% if h is none %}<span class="mute" title="このサービスには無い処理です">—</span>
+          {% elif h.degraded %}{{ ui.badge("err", "連続 " ~ h.streak ~ " 回") }}<small>{{ "成功 " ~ (h.last_success_at|dt_recent) if h.last_success_at else "成功の記録なし" }}</small>
+          {% elif not h.recorded %}{{ ui.badge("idle", "未記録") }}
+          {% elif h.streak %}{{ ui.badge("warn", "失敗 " ~ h.streak ~ " 回") }}<small>{{ "成功 " ~ (h.last_success_at|dt_recent) if h.last_success_at else "成功の記録なし" }}</small>
+          {% else %}{{ ui.badge("ok", h.last_success_at|dt_recent) }}{% if h.last_failure_at %}<small title="{{ h.last_reason|reason_label if h.last_reason }}">失敗 {{ h.last_failure_at|dt_recent }}</small>{% endif %}{% endif %}</td>{% endfor %}
+        <td class="nw num">{% if m %}送信 {{ m.sent_count }}・見送り {{ m.skipped_internal }}<small title="持続 {{ '%g'|format(m.configured_rate) }} 回/分・バースト {{ '%g'|format(m.min_gap_seconds) }} 秒・同一配信者 {{ m.per_streamer_interval_seconds }} 秒">持続 {{ "%g"|format(m.configured_rate) }} 回/分・巡回 {{ m.last_cycle_at|dt_recent }}{% if m.cycle_error %}・巡回に失敗・再試行中{% endif %}</small>{% else %}<span class="mute">—</span>{% endif %}</td>
+      </tr>{% endfor %}</tbody></table></div>
+    <p class="note">各処理の時刻は最終成功です（今日は時刻だけ）。</p>
+    {% endif %}
+    <h3 id="fail-title">直近の取得失敗<span class="h-r num">{{ failures|length }}件</span></h3>
+    {% if failures %}
+    <div class="tb-w"><table class="tb" aria-labelledby="fail-title"><tbody>{% for f in failures %}<tr><td class="num nw mute">{{ f.at|dt("%m/%d %H:%M:%S") }}</td><td class="nw">{{ f.platform|svc }}・{{ f.account }}</td><td class="brk">{{ f.reason }}</td></tr>{% endfor %}</tbody></table></div>
+    {% else %}<p class="note">記録された取得失敗はありません（この実行中のみ保持）。</p>{% endif %}
+  </section>
+  <div class="col">
+    <section class="card" aria-labelledby="speech-title">
+      <h2 id="speech-title">字幕の処理{% if sys.speech_retryable %}<span class="h-r"><button type="button" class="btn sm" id="retry-failed-speech" data-open-dialog="speech-retry-dialog">失敗した {{ sys.speech_retryable|num }} 件を一括再試行…</button></span>{% endif %}</h2>
+      <table class="tb"><tbody>
+        <tr><th scope="row">音声字幕<small>{{ sys.speech_model }}（{{ "GPU" if sys.speech_device == "cuda" else ("CPU" if sys.speech_device == "cpu" else sys.speech_device|show) }}）</small></th>
+          <td class="num">{{ ui.badge("acc", "処理中 " ~ cap.totals.speech_running) }}</td><td class="num">{{ ui.badge("idle", "待ち " ~ cap.totals.speech_pending) }}</td><td class="num">{{ ui.badge("err" if cap.totals.speech_failed else "idle", "失敗・保留 " ~ cap.totals.speech_failed) }}</td></tr>
+        <tr><th scope="row">拡張ASS<small>話者モデル {{ ext_ready }} / {{ ext_total }} 取得済み</small></th>
+          <td class="num">{{ ui.badge("acc", "処理中 " ~ cap.totals.extended_ass_running) }}</td><td class="num">{{ ui.badge("idle", "待ち " ~ cap.totals.extended_ass_pending) }}</td><td class="num">{{ ui.badge("err" if cap.totals.extended_ass_failed else "idle", "失敗・保留 " ~ cap.totals.extended_ass_failed) }}</td></tr>
+      </tbody></table>
+    </section>
+    <section class="card" aria-labelledby="lastfail-title">
+      <h2 id="lastfail-title">処理ごとの最終失敗<span class="h-r num">{{ hv.failures|length }}件</span></h2>
+      {% if hv.failures %}
+      <table class="tb"><caption class="sr-only">サービスと処理ごとの最終失敗と理由（連続失敗中のものは左の帯に出す）</caption><tbody>{% for h in hv.failures %}<tr><th scope="row" class="nw">{{ h.platform|svc }}・{{ h.kind_label }}</th><td class="num nw mute">{{ h.last_failure_at|dt("%m/%d %H:%M") }}</td><td class="brk">{{ (h.last_reason|reason_label) or "—" }}</td></tr>{% endfor %}</tbody></table>
+      {% else %}<p class="note">連続失敗のほかに記録された失敗はありません。</p>{% endif %}
+    </section>
+  </div>
+</div>

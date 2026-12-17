@@ -1,0 +1,105 @@
+{% import "app/components/ui.html" as ui %}
+{# 保守：左に保存先・ストレージ照合・保存先の移行、右に DB のバックアップと構成。 #}
+{% set L = labels %}{% set bk = backup %}{% set rc = reconcile %}{% set mg = migration %}
+<div class="two">
+  <div class="col">
+    <section class="card" aria-labelledby="storage-title">
+      <h2 id="storage-title">保存先<span class="h-r">{{ ui.badge("ok", "使用可") if sys.media_ready else ui.badge("err", "使用できません") }}</span></h2>
+      <dl class="kvl">
+        <dt>場所</dt><dd class="num">{{ sys.root }}</dd>
+        <dt>保存容量</dt><dd class="num">{{ cap.managed|size }}{% if cap.percent is not none %}（空きとの合計の {{ cap.percent }}%）{% endif %}</dd>
+        <dt>空き・最低空き容量</dt><dd class="num">{% if cap.free is not none %}{{ cap.free|size }}{% else %}未確認{% endif %}・{{ cap.min_free }} GiB</dd>
+        <dt>新規録画の開始</dt><dd>{% if sys.scheduler_disabled %}{{ ui.badge("warn", "保守モードで止めています") }}{% elif not sys.media_ready %}{{ ui.badge("warn", "保存先が使えないため保留") }}{% else %}許可{% endif %}</dd>
+        {% if sys.retention and sys.retention.state == "held" %}<dt>自動削除</dt><dd>{{ L.retention.get(sys.retention.reason, sys.retention.reason) }}</dd>{% endif %}
+      </dl>
+      {% if cap.free is not none and cap.free < cap.min_free * 1073741824 %}{{ ui.infobar("warn", "最低空き容量を下回っています", "", [{"href": "/settings#cat-0", "label": "保存条件"}]) }}{% endif %}
+      {% if summary.top %}
+      <details class="fold" data-view-id="sys-cap-by">
+        <summary>配信者別の保存容量<span class="n">上位 {{ summary.top|length }}</span></summary>
+        <table class="tb"><tbody>{% for g in summary.top %}<tr><td>{{ g.name }}</td><td class="rt num">{{ g.size|size }}</td></tr>{% endfor %}{% if summary.other %}<tr><td>その他</td><td class="rt num">{{ summary.other|size }}</td></tr>{% endif %}</tbody></table>
+      </details>
+      {% endif %}
+
+      <h3 id="reconcile-title">ストレージ照合<span class="h-r">保存先のファイルと記録が一致しているかを確かめます</span></h3>
+      <dl class="kvl">
+        <dt>最新の照合</dt><dd id="reconcile-status">{% if rc %}{{ L.reconcile.get(rc.state, "状態不明") }}{% if rc.finished_at %}・<span class="num">{{ rc.finished_at|dt }}</span>{% elif rc.started_at %}・<span class="num">{{ rc.started_at|dt }} 開始</span>{% endif %}{% else %}未実施{% endif %}</dd>
+        {% if rc %}
+        <dt>管理ファイル</dt><dd class="num">確認 {{ rc.checked }}{% if rc.target_count is not none %} / {{ rc.target_count }}{% endif %}・正常 {{ rc.ok }}・確認不能 {{ rc.unconfirmed }}{% if rc.target_count is not none and rc.target_count > rc.checked %}・未調査 {{ rc.target_count - rc.checked }}{% endif %}</dd>
+        {% if rc.unconfirmed_counts %}<dt>確認不能の内訳</dt><dd>{% for reason, count in rc.unconfirmed_counts.items() %}{{ L.unconfirmed.get(reason, "その他") }} {{ count }} 件{{ "・" if not loop.last }}{% endfor %}</dd>{% endif %}
+        <dt>異常・所見</dt><dd class="num">{{ rc.anomaly_total }} 件{% if rc.truncated %}（うち {{ rc.anomalies|length }} 件を表示）{% endif %}</dd>
+        {% endif %}
+      </dl>
+      {% if rc and rc.issue_counts %}
+      <details class="fold" data-view-id="reconcile-{{ rc.run_id }}">
+        <summary>異常・所見の内訳</summary>
+        <ul class="issues">{% for kind, count in rc.issue_counts|dictsort %}{% set items = rc.anomalies|selectattr("issue", "equalto", kind)|list %}
+          <li>{{ L.issues.get(kind, "分類不明") }} {{ count }} 件{% if count != items|length %}（表示 {{ items|length }} 件）{% endif %}
+            <ul>{% for item in items %}<li class="num brk">{{ item.file }}{% if item.segment_id %}・区間 {{ item.segment_id }}{% endif %}</li>{% endfor %}</ul></li>{% endfor %}</ul>
+      </details>
+      {% endif %}
+      <div class="acts">
+        {% if rc and rc.state == "running" %}<button type="button" class="btn sm" id="reconcile-cancel" data-run-id="{{ rc.run_id }}">ストレージ照合を取消</button>
+        {% else %}<button type="button" class="btn sm" id="reconcile-start">ストレージ照合を実行</button>{% endif %}
+        {% if mg and mg.state == "running" %}<button type="button" class="btn sm" id="migration-cancel" data-run-id="{{ mg.run_id }}">移行を中止</button>
+        {% elif migration_pending %}<button type="button" class="btn sm" id="migration-start">現在の保存先へ移行…</button>{% endif %}
+      </div>
+      {% if migration_pending or mg %}
+      <h3 id="migration-title">保存先の移行</h3>
+      <p class="note">以前の保存先にある確定済みの録画（動画・字幕）を現在の保存先へ移し、記録を付け替えます。録画中・処理中の録画は飛ばします。</p>
+      <dl class="kvl">
+        <dt>以前の保存先にある録画</dt><dd class="num" id="migration-pending">{{ migration_pending }} 件</dd>
+        {% if mg %}
+        <dt>最新の移行</dt><dd>{{ L.migration.get(mg.state, "状態不明") }}{% if mg.reason %}・{{ mg.reason }}{% endif %}</dd>
+        <dt>開始／終了</dt><dd class="num">{{ mg.started_at|dt }} ／ {{ mg.finished_at|dt }}</dd>
+        <dt>録画</dt><dd class="num">移行 {{ mg.migrated }}{% if mg.target_count is not none %} / {{ mg.target_count }}{% endif %}・飛ばした {{ mg.skipped }}</dd>
+        {% if mg.bytes_total %}<dt>容量</dt><dd class="num">{{ mg.bytes_done|size }} / {{ mg.bytes_total|size }}</dd>{% endif %}
+        {% endif %}
+      </dl>
+      {% if mg and mg.skipped_items %}
+      <details class="fold" data-view-id="migration-{{ mg.run_id }}"><summary>飛ばした録画<span class="n">{{ mg.skipped_items|length }}</span></summary>
+        <ul class="issues">{% for item in mg.skipped_items %}<li><a href="/recordings/{{ item.session_id }}">{{ item.session_id }}</a>・{{ item.reason }}</li>{% endfor %}</ul></details>
+      {% endif %}
+      {% endif %}
+    </section>
+  </div>
+  <div class="col">
+    <section class="card" aria-labelledby="backup-title">
+      <h2 id="backup-title">DBのバックアップ<span class="h-r"><button type="button" class="btn sm" id="backup-now"{{ ' disabled' if bk.staged or bk.restore_pending }}>今すぐバックアップ</button></span></h2>
+      <p class="note">1日1回自動で取り、所有を確認できた新しい{{ bk.keep }}世代を残します。</p>
+      <dl class="kvl">
+        <dt>保存先</dt><dd class="num">{{ bk.dir }} <a href="/settings#cat-0">変更</a></dd>
+        <dt>直近の作成</dt><dd>{% if bk.last and bk.last.state == "failed" %}{{ ui.badge("err", "失敗") }}（<span class="num">{{ bk.last.at|dt }}</span>）・{{ bk.last.reason }}{% elif bk.entries %}<span class="num">{{ bk.entries[0].created_at|dt }}</span>{% else %}まだありません{% endif %}</dd>
+      </dl>
+      {% if bk.error %}<p class="ferr">{{ bk.error }}</p>{% endif %}
+      {% if bk.recovery_failures %}<p class="ferr">{{ bk.recovery_failures }}件の中断したバックアップの整理を再試行します（1時間後）。</p>{% endif %}
+      {% if bk.restore_pending %}{{ ui.infobar("err", "前回の復元が完了していません", "トレイを右クリックし「復旧・保守...」の「未完了復元を差戻し」で元に戻してください") }}
+      {% elif bk.staged %}
+      <div class="ib info" role="status"><span class="ib-i" aria-hidden="true">i</span><b>復元を待っています</b><span class="ib-d">{{ bk.staged_label }}。トレイがバックエンドを停止して復元し、再起動します（トレイが起動していないときは、トレイを起動してください）。</span><span class="ib-a"><button type="button" class="btn sm" id="backup-restore-cancel">復元を取り消す</button></span></div>
+      {% endif %}
+      {% if bk.entries %}
+      <div class="tb-w"><table class="tb" aria-labelledby="backup-title">
+        <thead><tr><th scope="col">作成日時</th><th scope="col" class="rt">サイズ</th><th scope="col" class="rt">録画</th><th scope="col" class="rt">配信者</th><th scope="col"><span class="sr-only">操作</span></th></tr></thead>
+        <tbody>{% for item in bk.entries %}<tr>
+          <td class="num nw">{{ item.created_at|dt("%m/%d %H:%M") }}</td>
+          <td class="rt num">{{ item.size_bytes|size }}</td>
+          <td class="rt num">{{ item.sessions|num if item.sessions is not none else "—" }}</td>
+          <td class="rt num">{{ item.streamers|num if item.streamers is not none else "—" }}</td>
+          <td class="rt">{% if item.restorable %}<button type="button" class="btn sub sm" data-backup-restore="{{ item.name }}" data-selection="{{ item.selection }}" data-label="{{ item.created_at|dt }}"{{ ' disabled' if bk.staged or bk.restore_pending }}>このバックアップに戻す…</button>{% else %}<small>{{ item.reason }}</small>{% endif %}</td>
+        </tr>{% endfor %}</tbody></table></div>
+      {% endif %}
+
+      <h3 id="config-title">構成</h3>
+      <dl class="kvl">
+        <dt>Webポート</dt><dd class="num">127.0.0.1:{{ port }}</dd>
+        <dt>FFmpeg / ffprobe</dt><dd class="num">{% if sys.tools %}{{ sys.tools.release }}（HTTPS {{ "対応" if sys.tools.https else "非対応" }}）{% else %}{{ ui.badge("err", "確認できません") }} {{ sys.tools_error }}{% endif %}</dd>
+        <dt>Streamlink</dt><dd class="num">{{ sys.streamlink }}</dd>
+        <dt>診断の結果</dt><dd>{{ L.diag.get(diag.status, "未確認") }} <span class="num mute">{{ diag.observed_at|dt }}</span></dd>
+        <dt>コード版</dt><dd class="num">{{ diag.code_revision or "—" }}</dd>
+        <dt>前回中断した取得</dt><dd class="num">{{ sys.interrupted }} 件（起動時に照合）</dd>
+        <dt>トレイ・自動起動</dt><dd>{% if diag.components.tray and diag.components.tray.autostart and diag.components.tray.autostart.registered %}{% if diag.components.tray.target_match %}登録済み{% else %}登録済み（このアプリとは別の起動先）{% endif %}{% else %}未登録（このアプリ単独でも動きます）{% endif %}</dd>
+        <dt>実行対象</dt><dd>{{ "専用の試験環境" if sys.dedicated else "通常運用" }}</dd>
+        <dt>インスタンスID</dt><dd class="num">{{ sys.instance_id }}</dd>
+      </dl>
+    </section>
+  </div>
+</div>

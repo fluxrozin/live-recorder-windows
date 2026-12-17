@@ -2862,7 +2862,7 @@ class Web:
         return self.render("_logs_table.html", **(await self._logs_model(request)))
 
     def error_page(self, status: int, message: str):
-        return self.render("error.html", status=status, **self.frame(None, "エラー"), message=message, code=status)
+        return self.pages.page("error", None, "エラー", status=status, code=status, message=message)
 
     # ------------------------------------------------------------ 設定・秘密・モデル管理
     def secret_states(self, mapping=LABELS):

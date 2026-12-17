@@ -1,0 +1,4 @@
+<nav class="pivot" aria-label="システムの表示">
+  <a href="/system"{% if pivot != "logs" %} aria-current="page"{% endif %}>概要</a>
+  <a href="/system/logs"{% if pivot == "logs" %} aria-current="page"{% endif %}>ログ</a>
+</nav>

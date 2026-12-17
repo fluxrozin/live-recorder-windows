@@ -1,0 +1,10 @@
+{# 使用量4つ（CPU・GPU・メモリ・保存先の空き）。GPU は音声字幕の開始目安以上で警告色。 #}
+<div class="meters">
+  {% for m in meters %}
+  <div class="meter{{ ' over' if m.over }}">
+    <small>{{ m.label }}</small>
+    <b class="num">{% if m.value is none %}未確認{% else %}{{ m.value }}<em>{{ m.unit }}{% if m.note %}　{{ m.note }}{% endif %}</em>{% endif %}</b>
+    {% if m.bar is not none %}<meter min="0" max="100" value="{{ m.bar }}" aria-label="{{ m.label }}{{ 'の使用率' if m.key != 'disk' else 'の割合' }}{% if m.mark is not none %}。音声字幕の開始目安は{{ m.mark }}%{% endif %}{{ '。目安以上' if m.over }}"></meter>{% endif %}
+  </div>
+  {% endfor %}
+</div>

@@ -1,0 +1,31 @@
+{% extends "app/layout/app.html" %}
+{% import "app/components/ui.html" as ui %}
+{% block page %}search{% endblock %}
+{% block styles %}<link rel="stylesheet" href="/static/v-{{ shell.asset_v }}/app/css/pages/recordings.css">{% endblock %}
+{% set p = found.params %}
+{% block main %}
+<header class="head"><div class="head-t"><h1>検索</h1><p class="sub">すべての録画のコメントと発話から探します</p></div></header>
+<div class="body">
+  <form class="fbar filters" method="get" action="/search" aria-label="横断検索" data-live-filter>
+    <span class="search big">{{ ui.icon("search") }}<input class="inp" id="sq" name="q" type="search" value="{{ p.q }}" placeholder="コメントと発話の本文を検索" aria-label="本文で検索"></span>
+    <nav class="tgl" aria-label="種別">{% for v, l in found.kinds %}<a href="/search?{{ qs(p, kind='' if v == 'all' else v) }}"{% if found.kind == v %} aria-current="page"{% endif %}>{{ l }}</a>{% endfor %}</nav>
+    <span class="search">{{ ui.icon("users") }}<input class="inp" name="author" type="search" value="{{ p.author }}" placeholder="投稿者" aria-label="投稿者" title="発話は配信者の表示名・IDで絞ります"></span>
+    <select class="sel" name="account" aria-label="配信者"><option value="">すべての配信者</option>{% for b in found.broadcasters %}<option value="{{ b.value }}"{{ ' selected' if b.value == p.account }}>{{ b.label }}</option>{% endfor %}</select>
+    <select class="sel" name="platform" aria-label="サービス"><option value="">すべてのサービス</option>{% for v, l in found.platforms %}<option value="{{ v }}"{{ ' selected' if v == p.platform }}>{{ l }}</option>{% endfor %}</select>
+    <details class="pop" data-view-id="search-more">
+      <summary class="btn">絞り込み</summary>
+      <div class="pop-b">
+        <label class="fld">投稿者の照合<select class="sel" name="author_mode">{% for v, l in found.author_modes %}<option value="{{ v }}"{{ ' selected' if v == p.author_mode }}>{{ l }}</option>{% endfor %}</select></label>
+        <label class="fld">開始日<input class="inp" type="date" name="date_from" value="{{ p.date_from }}"></label>
+        <label class="fld">終了日<input class="inp" type="date" name="date_to" value="{{ p.date_to }}"></label>
+        <label class="fld">セッションID<input class="inp" type="search" name="session_id" value="{{ p.session_id }}"></label>
+      </div>
+    </details>
+    {% if p.kind %}<input type="hidden" name="kind" value="{{ p.kind }}">{% endif %}
+    {% if found.filtered %}<a class="btn sub sm" href="/search">条件を解除</a>{% endif %}
+    <select class="sel sort" name="order" aria-label="並び順">{% for v, l in found.orders %}<option value="{{ v }}"{{ ' selected' if v == p.order }}>{{ l }}</option>{% endfor %}</select>
+    <noscript><button type="submit" class="btn sm">検索</button></noscript>
+  </form>
+  <div data-region="search" data-src="/partials/search?{{ qs(p, page=found.page, page_size=found.size) }}" data-on="comments sessions history">{% include "app/partials/search_results.html" %}</div>
+</div>
+{% endblock %}

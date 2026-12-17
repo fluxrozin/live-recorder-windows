@@ -1,0 +1,31 @@
+{% import "app/components/ui.html" as ui %}
+{# 検索結果：ページ内で続く同じ録画を1つにまとめる。時刻（再生位置）と「この位置へ」で字幕の「読む」の該当行を開く。コメントは名前と ID。 #}
+{% set p = found.params %}
+{% if found.groups %}
+<p class="note num">{{ found.total|num }}件{% if found.pages > 1 %}（このページは {{ found.sessions|num }}本の録画）{% else %}・{{ found.sessions|num }}本の録画{% endif %}</p>
+<div class="stack groups">
+  {% for g in found.groups %}
+  <section class="rgrp" aria-labelledby="g-{{ loop.index }}">
+    <div class="rh">{{ ui.avatar(g.who.avatar) }}<div class="who-t"><b class="nm" id="g-{{ loop.index }}">{{ g.title }}</b><small>{{ g.who.name }}・{{ g.service }}{% if g.started %}・{{ g.started }}{% endif %}</small></div>
+      <span class="h-r"><span class="n num">{{ g.hits|length }}件</span><a class="btn sm" href="/recordings/{{ g.session_id }}">録画を開く</a></span></div>
+    <ul>
+      {% for h in g.hits %}
+      <li class="hit" data-key="{{ h.key }}">
+        <a class="t num" href="{{ h.href }}" title="{{ h.when }}">{{ h.pos or h.where }}</a>
+        {{ ui.tag("▶ 発話", "a") if h.kind == "speech" else ui.tag("コメント") }}
+        <span class="bd">{{ h.body }}{% if h.kind == "comment" %}{{ ui.author(h.author) }}{% endif %}</span>
+        <a class="btn sub sm" href="{{ h.href }}" aria-label="{{ h.pos or h.where }} の位置を開く">この位置へ</a>
+      </li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% endfor %}
+</div>
+{{ ui.pager("/search", p, found.page, found.pages, found.total, found.size) }}
+{% elif found.page > found.pages %}
+<div class="empty"><b>このページには結果がありません</b><a class="btn sm" href="/search?{{ qs(p, page=found.pages) }}">最後のページを表示</a></div>
+{% elif found.filtered %}
+<div class="empty"><b>条件に一致するコメント・発話はありません</b><a class="btn sm" href="/search">条件を解除</a></div>
+{% else %}
+<div class="empty"><b>保存されたコメント・発話はまだありません</b></div>
+{% endif %}

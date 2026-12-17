@@ -1,0 +1,43 @@
+{% extends "app/layout/app.html" %}
+{% import "app/components/ui.html" as ui %}
+{% block page %}system{% endblock %}
+{% block styles %}<link rel="stylesheet" href="/static/v-{{ shell.asset_v }}/app/css/pages/system.css">{% endblock %}
+{% block main %}
+<header class="head">
+  <div class="head-t"><h1>システム</h1><p class="sub num"><span>起動から {{ sys.uptime|hms }}</span><span>バージョン {{ shell.version }}</span></p></div>
+</header>
+{% include "app/partials/system_pivot.html" %}
+<div class="body sys">
+  <div data-region="system-meters" data-src="/partials/system/meters" data-on="settings metrics" data-periodic>{% include "app/partials/system_meters.html" %}</div>
+  <div data-region="system" data-src="/partials/system" data-on="system sessions dashboard speech streamers history">{% include "app/partials/system_body.html" %}</div>
+  <h2 class="sect-h">保守</h2>
+  <div data-region="system-maint" data-src="/partials/system/maintenance" data-on="system settings">{% include "app/partials/system_maint.html" %}</div>
+</div>
+{% endblock %}
+{% block dialogs %}
+<dialog class="dlg" id="backup-restore-dialog" role="alertdialog" aria-labelledby="br-title" aria-describedby="br-desc">
+  <form method="dialog" id="backup-restore-form">
+    <div class="dc">
+      <h2 id="br-title">このバックアップに戻しますか？</h2>
+      <p id="br-desc"><b id="br-name"></b> の状態に戻します。トレイがバックエンドを停止して復元し、再起動します。録画中の録画は止まります。</p>
+      <ul>
+        <li>このバックアップより後の録画・コメントの記録は消えます。動画・字幕ファイルは消えませんが、アプリの管理から外れます。</li>
+        <li>その後に削除したアーカイブは復活しません。手動停止による自動録画の抑止と、外部APIの利用回数は今の値を引き継ぎます。</li>
+        <li>復元の直前に今のDBを退避します。復元に失敗したときは自動で元に戻します。</li>
+      </ul>
+      <p class="ferr" id="br-err" role="alert"></p>
+    </div>
+    <div class="df"><button type="submit" class="btn dngf" id="br-submit">復元する</button><button type="button" class="btn" data-close data-initial-focus>キャンセル</button></div>
+  </form>
+</dialog>
+<dialog class="dlg" id="speech-retry-dialog" aria-labelledby="sr-title">
+  <form method="dialog" id="speech-retry-form">
+    <div class="dc">
+      <h2 id="sr-title">失敗した音声字幕を再試行しますか？</h2>
+      <p>対象は全セッションの失敗した音声字幕です。環境回復待ちで保留中の区間は対象外です。</p>
+      <p class="ferr" id="sr-err" role="alert"></p>
+    </div>
+    <div class="df"><button type="submit" class="btn pri" id="sr-submit">再試行を受け付ける</button><button type="button" class="btn" data-close data-initial-focus>キャンセル</button></div>
+  </form>
+</dialog>
+{% endblock %}

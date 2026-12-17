@@ -1,0 +1,8 @@
+{% extends "app/layout/app.html" %}
+{% block page %}logs{% endblock %}
+{% block styles %}<link rel="stylesheet" href="/static/v-{{ shell.asset_v }}/app/css/pages/system.css">{% endblock %}
+{% block main %}
+<header class="head"><div class="head-t"><h1>システム</h1><p class="sub num">全 {{ logs.total|num }} 件</p></div></header>
+{% with pivot="logs" %}{% include "app/partials/system_pivot.html" %}{% endwith %}
+<div class="body">{% include "app/partials/logs_view.html" %}</div>
+{% endblock %}

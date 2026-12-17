@@ -1,13 +1,6 @@
 /* 配信者（pWide）：全幅の一覧＋広い統合詳細パネル（628px）。スクロールバーはページの1本だけ。
    パネルを開いている間は一覧の監視・自動録画（.col-t）と最終配信・録画（.col-w）を隠す。
    約1320px未満ではパネルを全幅にし、一覧は「配信者一覧」へ戻るまで隠す。 */
-.filters .search { position: relative; display: inline-flex; align-items: center; }
-.filters .search .ic { position: absolute; left: 10px; color: var(--sub); pointer-events: none; }
-.filters .search .inp { width: 240px; padding-left: 32px; }
-.tgl { display: inline-flex; padding: 2px; border: 1px solid var(--stroke); border-radius: var(--r); background: var(--card); }
-.tgl button { height: 26px; padding: 0 10px; border: 0; border-radius: var(--r-s); background: none; color: var(--sub); font-size: 13px; cursor: pointer; }
-.tgl button[aria-pressed="true"] { background: var(--nav-on); color: var(--ink); font-weight: 600; }
-.tgl button:disabled { cursor: default; opacity: .6; }
 .views a { color: var(--sub); }
 .views a[aria-current="true"] { color: var(--ink); font-weight: 600; text-decoration: underline; text-underline-offset: 4px; text-decoration-color: var(--acc); }
 

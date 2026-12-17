@@ -1,0 +1,30 @@
+{% import "app/components/ui.html" as ui %}
+{# 録画一覧：取得開始の日ごとに見出し（件数・合計時間・サイズ）を置き、行は時:分。工程の丸で手を入れる録画が分かる（「次の操作」の列は置かない）。 #}
+{% set p = list.params %}
+<span hidden data-list-counts data-head="{{ list.counts['']|num }}件" data-counts="{{ list.counts|tojson|forceescape }}"></span>
+{% if list.running %}<p class="note" id="running-note">録画中が {{ list.running|num }} 件あります。終了するとこの一覧に載ります。<a href="/">ホームで確認</a></p>{% endif %}
+{% if list.days %}
+<div class="colh g-rec" aria-hidden="true"><span>タイトル・配信者</span><span>開始</span><span class="r">長さ</span><span class="r">サイズ</span><span class="r">コメント</span><span title="録画・コメント・文字起こし・ASS・SRT">工程</span></div>
+{% for day in list.days %}
+<h2 class="dayh" id="day-{{ loop.index }}">{{ day.label }}<small class="num">{{ day.count|num }}件{% if day.duration %}・{{ day.duration }}{% endif %}{% if day.size %}・{{ day.size }}{% endif %}{% if day.live %}・録画中{% endif %}</small></h2>
+<ul class="stack" aria-labelledby="day-{{ loop.index }}">
+  {% for r in day.rows %}
+  <li><a class="sc g-rec" id="recording-{{ r.id }}" href="/recordings/{{ r.id }}">
+    <div class="who">{{ ui.avatar(r.who.avatar) }}<div class="who-t"><b class="nm">{{ r.title }}{% if r.live %} {{ ui.badge("rec", "録画中", True, "inl") }}{% endif %}</b><small>{{ r.who.name }}・{{ r.service }}{% if r.mode %}・{{ r.mode }}{% endif %}{% if r.voice_activity %}・{{ r.voice_activity }}{% endif %}</small></div></div>
+    <span class="num">{{ r.started }}</span>
+    <span class="num r">{{ r.duration }}</span>
+    <span class="num r">{{ r.size }}</span>
+    <span class="num r">{{ r.comments }}</span>
+    {{ ui.pipeline(r.pipeline) }}
+  </a></li>
+  {% endfor %}
+</ul>
+{% endfor %}
+{{ ui.pager("/recordings", p, list.page, list.pages, list.total, list.size, list.page_sizes) }}
+{% elif list.page > 1 %}
+<div class="empty"><b>このページには録画がありません</b><a class="btn sm" href="/recordings?{{ qs(p) }}">最初のページへ戻る</a></div>
+{% elif list.filtered %}
+<div class="empty"><b>条件に合う録画はありません</b><span>検索語や絞り込み、表示の切替を変えてください</span><a class="btn sm" href="/recordings">条件を解除</a></div>
+{% else %}
+<div class="empty"><b>まだ録画はありません</b><span>配信者を追加するか、ホームの欄に配信URLを貼り付けると録画が始まります</span></div>
+{% endif %}

@@ -1,0 +1,14 @@
+/* 録画一覧・検索：日ごとの見出しと行（.g-rec は components.css）、検索結果の録画ごとのまとまり。 */
+.sort-note { margin-left: auto; color: var(--sub); font-size: 12.5px; }
+.fbar .sort { margin-left: auto; }
+.filters .search.big .inp { width: 420px; height: 36px; font-size: 15px; }
+.colh.g-rec { margin-top: 4px; }
+.colh .r, .sc .r { text-align: right; }
+.rgrp { border: 1px solid var(--stroke); border-radius: var(--r-c); background: var(--card); }
+.rgrp .rh { display: flex; align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--stroke-2); }
+.rgrp ul { display: grid; }
+.hit { display: grid; grid-template-columns: 76px 74px minmax(0, 1fr) auto; align-items: center; gap: 12px; min-height: 40px; padding: 4px 16px; font-size: 13.5px; }
+.hit + .hit { border-top: 1px solid var(--stroke-2); }
+.hit .t { font-size: 13px; }
+.hit .bd { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 1180px) { .filters .search.big .inp { width: 300px; } }

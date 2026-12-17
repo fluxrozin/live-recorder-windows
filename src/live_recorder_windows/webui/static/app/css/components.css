@@ -133,3 +133,80 @@ a.sc:hover { background: #FCFCFD; border-color: #D6D9DD; text-decoration: none; 
 .more .w-o, .more[open] .w-c { display: none; }
 .more[open] .w-o { display: inline; }
 progress { width: 100%; height: 4px; accent-color: var(--acc); }
+
+/* 録画の行（ホーム・録画一覧・統合詳細パネル共通） */
+.g-rec { grid-template-columns: minmax(0, 1.4fr) 130px 80px 86px 76px 130px; }
+.g-rec > .num { font-size: 13px; }
+@media (max-width: 1360px) { .g-rec { grid-template-columns: minmax(0, 1.4fr) 100px 70px 80px 64px 120px; } }
+
+/* 絞り込みの行：検索欄・切替（ボタンは aria-pressed、リンクは aria-current） */
+.fbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.filters .search { position: relative; display: inline-flex; align-items: center; }
+.filters .search .ic { position: absolute; left: 10px; color: var(--sub); pointer-events: none; }
+.filters .search .inp { width: 240px; padding-left: 32px; }
+.tgl { display: inline-flex; padding: 2px; border: 1px solid var(--stroke); border-radius: var(--r); background: var(--card); }
+.tgl button { height: 26px; padding: 0 10px; border: 0; border-radius: var(--r-s); background: none; color: var(--sub); font-size: 13px; cursor: pointer; }
+.tgl button[aria-pressed="true"] { background: var(--nav-on); color: var(--ink); font-weight: 600; }
+.tgl button:disabled { cursor: default; opacity: .6; }
+.tgl a { display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 10px; border-radius: var(--r-s); color: var(--sub); font-size: 13px; text-decoration: none; }
+.tgl a:hover { background: var(--hover); text-decoration: none; }
+.tgl a[aria-current="page"] { background: var(--nav-on); color: var(--ink); font-weight: 600; }
+.tgl em { font-style: normal; color: var(--sub); font-weight: 400; font-size: 12px; }
+
+/* ページ送り・投稿者・空の表示 */
+.pager { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding-top: 8px; font-size: 13px; color: var(--sub); }
+.pg-n { display: flex; gap: 4px; align-items: center; }
+.pg-n .cur { background: var(--nav-on); color: var(--ink); font-weight: 600; border-color: var(--stroke); }
+.pg-s { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; }
+.au { color: var(--sub); font-size: 12.5px; margin-left: 8px; white-space: nowrap; }
+.au .id { margin-left: 6px; color: var(--mute); }
+.dayh { display: flex; align-items: baseline; gap: 10px; margin: 16px 0 6px; font: 600 15px/1.4 var(--font-d); }
+.dayh small { color: var(--sub); font: 400 12.5px var(--font-win); }
+
+/* ポップオーバー（details）：「絞り込み」など */
+.pop { position: relative; }
+.pop > summary { list-style: none; }
+.pop > summary::-webkit-details-marker { display: none; }
+.pop > summary.on { border-color: var(--acc); color: var(--acc); }
+.pop-b { position: absolute; left: 0; top: calc(100% + 4px); z-index: 20; display: grid; gap: 12px; width: 260px; padding: 14px; border: 1px solid var(--stroke); border-radius: var(--r-c); background: var(--card); box-shadow: var(--shadow-pane); }
+.pop-b .fld { font-size: 13px; font-weight: 600; }
+.pop-b .fld .sel, .pop-b .fld .inp { font-weight: 400; }
+.note { color: var(--sub); font-size: 13px; }
+.note a { margin-left: 8px; }
+
+/* カード・表・ピボット・定義リスト（システム・ログ・録画の詳細で共通） */
+.card { display: grid; gap: 10px; align-content: start; min-width: 0; padding: 18px 20px; border: 1px solid var(--stroke); border-radius: var(--r-c); background: var(--card); }
+.card > h2, .card > h3 { display: flex; align-items: center; gap: 8px; font: 600 16px/1.4 var(--font-d); }
+.card > h2 .h-r, .card > h3 .h-r { margin-left: auto; display: flex; gap: 6px; align-items: center; font: 400 12.5px var(--font-win); color: var(--sub); }
+.card > h3 { font-size: 14.5px; margin-top: 6px; }
+.two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+.two > .col { display: grid; gap: 16px; min-width: 0; }
+.sect-h { font: 600 18px/1.4 var(--font-d); margin: 8px 0 -4px; }
+.tb-w { overflow-x: auto; }
+.tb { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+.tb th { text-align: left; font-weight: 600; color: var(--sub); font-size: 12.5px; padding: 6px 10px; border-bottom: 1px solid var(--stroke); white-space: nowrap; }
+.tb tbody th { color: var(--ink); font-size: 13.5px; font-weight: 600; }
+.tb td, .tb tbody th { padding: 9px 10px; border-bottom: 1px solid var(--stroke-2); vertical-align: middle; }
+.tb tr:last-child td, .tb tr:last-child th { border-bottom: 0; }
+.tb small { display: block; color: var(--sub); font-size: 12px; font-weight: 400; }
+.tb .rt { text-align: right; }
+.tb .nw { white-space: nowrap; }
+.tb .brk { overflow-wrap: anywhere; }
+.kvl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px 16px; font-size: 13.5px; }
+.kvl dt { color: var(--sub); }
+.kvl dd { margin: 0; overflow-wrap: anywhere; }
+.kvl.cols { grid-template-columns: max-content minmax(0, 1fr) max-content minmax(0, 1fr); }
+.pivot { display: flex; gap: 24px; padding: 0 var(--pad-x); }
+.pivot a { position: relative; padding-bottom: 8px; color: var(--sub); font-size: 15px; }
+.pivot a:hover { color: var(--ink); text-decoration: none; }
+.pivot a[aria-current="page"] { color: var(--ink); font-weight: 600; }
+.pivot a[aria-current="page"]::after { content: ""; position: absolute; left: 30%; right: 30%; bottom: 0; height: 3px; border-radius: 2px; background: var(--acc); }
+.pivot a .n { margin-left: 4px; color: var(--mute); font-size: 12.5px; font-weight: 400; }
+details.fold > summary { display: flex; align-items: center; gap: 8px; cursor: pointer; font: 600 14.5px/1.4 var(--font-d); list-style: none; }
+details.fold > summary::-webkit-details-marker { display: none; }
+details.fold > summary::before { content: "›"; color: var(--sub); transition: transform var(--t-fast); }
+details.fold[open] > summary::before { transform: rotate(90deg); }
+details.fold > summary .n { color: var(--sub); font: 400 12.5px var(--font-win); }
+details.fold > :not(summary) { margin-top: 8px; }
+pre.trace { margin: 0; padding: 10px 12px; border: 1px solid var(--stroke); border-radius: var(--r-s); background: #F6F7F8; color: #333; font: 12px/1.55 Consolas, "Cascadia Mono", monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 1180px) { .two { grid-template-columns: minmax(0, 1fr); } .kvl.cols { grid-template-columns: max-content minmax(0, 1fr); } }

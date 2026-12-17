@@ -22,3 +22,18 @@
 
 {# 行末の「…」メニュー（details の開閉はブラウザに任せ、外側のクリック・Escape・選択で閉じる）。 #}
 {% macro menu(label, view_id) %}<details class="menu" data-view-id="{{ view_id }}"><summary class="btn sm ic" aria-label="{{ label }}">{{ icon("more") }}</summary><div class="menu-b" role="group" aria-label="{{ label }}">{{ caller() }}</div></details>{% endmacro %}
+
+{# ページ送り。リンクだけで動き、状態は URL に残す。表示件数の変更は JS（/api/v1/ui/page-size）。 #}
+{% macro pager(url, params, page, pages, total, size, sizes=(50, 100, 200), key="page") %}{% set link = url ~ "?" %}{% set window = ([1, pages] + range(page - 2, page + 3)|list)|unique|select("ge", 1)|select("le", pages)|sort %}
+<nav class="pager" aria-label="ページ送り">
+  <span class="pg-r">{{ total|num }}件{% if pages > 1 %}・{{ page|num }} / {{ pages|num }}ページ{% endif %}</span>
+  {% if pages > 1 %}<span class="pg-n">
+    {% if page > 1 %}<a class="btn sm" href="{{ link }}{{ qs(params, **{key: page - 1, 'page_size': size}) }}" rel="prev">前へ</a>{% endif %}
+    {% set ns = namespace(prev=0) %}{% for n in window %}{% if n - ns.prev > 1 %}<span class="pg-gap" aria-hidden="true">…</span>{% endif %}{% if n == page %}<span class="btn sm cur" aria-current="page">{{ n|num }}</span>{% else %}<a class="btn sm" href="{{ link }}{{ qs(params, **{key: n, 'page_size': size}) }}" aria-label="{{ n|num }}ページ">{{ n|num }}</a>{% endif %}{% set ns.prev = n %}{% endfor %}
+    {% if page < pages %}<a class="btn sm" href="{{ link }}{{ qs(params, **{key: page + 1, 'page_size': size}) }}" rel="next">次へ</a>{% endif %}
+  </span>{% endif %}
+  {% if sizes %}<label class="pg-s">表示件数 <select class="sel sm" data-page-size aria-label="1ページの表示件数">{% for s in sizes %}<option value="{{ s }}"{{ ' selected' if s == size }}>{{ s }}件</option>{% endfor %}</select></label>{% endif %}
+</nav>{% endmacro %}
+
+{# 投稿者：名前と ID（読む・検索では ID を付け、仕上げるでは名前だけ）。 #}
+{% macro author(a, with_id=True) %}<span class="au">{{ a.name }}{% if with_id and a.id %}<span class="id">@{{ a.id }}</span>{% endif %}</span>{% endmacro %}

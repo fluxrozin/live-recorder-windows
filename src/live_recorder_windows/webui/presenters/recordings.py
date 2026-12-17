@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlalchemy as sa
 
 from ...database import segments, streamers
-from ...recorder import SERVICE_LABEL
+from ...recorder import MODE_LABEL, SERVICE_LABEL
 from ...streamers import avatar_mark
 from .. import status
 
@@ -26,7 +26,7 @@ def who(names: dict, platform: str, account: str) -> dict:
             "avatar": {"mark": mark["mark"], "color": mark["color_index"]}}
 
 
-def _rows(web, rows: list[dict]) -> list[dict]:
+def _rows(web, rows: list[dict], started_fmt: str = "%m/%d %H:%M") -> list[dict]:
     names = display_names(web)
     ids = tuple(row["id"] for row in rows if row["file_count"])
     parts: dict[str, list] = {row["id"]: [] for row in rows}
@@ -48,7 +48,8 @@ def _rows(web, rows: list[dict]) -> list[dict]:
             "id": row["id"], "title": (row.get("title") or "").strip() or "無題", "platform": row["platform"],
             "account": row["account"], "service": SERVICE_LABEL.get(row["platform"], row["platform"]),
             "who": who(names, row["platform"], row["account"]),
-            "started": web.dt(row.get("started_at"), "%m/%d %H:%M") if row.get("started_at") else "—",
+            "started": web.dt(row.get("started_at"), started_fmt) if row.get("started_at") else "—",
+            "mode": MODE_LABEL.get(row.get("mode"), row.get("mode") or ""),
             "duration": web.hms(row["duration_ms"], ms=True) if row.get("duration_ms") else "—",
             "size": web.size(row.get("size_bytes")), "comments": f"{row.get('comments') or 0:,}", "live": live,
             "voice_activity": voice["label"] if voice and voice.get("session_id") == row["id"] else "",
@@ -62,6 +63,34 @@ def recent(web, limit: int = 5, platform: str | None = None, account: str | None
     kwargs = {"account": account} if account else {}
     rows, _ = web.recorder.history(1, limit, platform, None, **kwargs)
     return _rows(web, rows)
+
+
+VIEWS = (("", "すべて"), ("attention", "問題あり"), ("active", "処理中"))
+MODES = (("", "すべて"), ("auto", "自動"), ("instant", "手動"))
+STATES = (("", "すべての状態"), ("valid", "保存済み"), ("held", "保留・録画なし"))
+PAGE_SIZES = (50, 100, 200)
+
+
+def list_model(web, request) -> dict:
+    """録画一覧（UI§11.4）。絞り込みの検証（不正なら 422）と件数は web._recordings_model のまま使う。"""
+    m = web._recordings_model(request)
+    rows = {row["id"]: row for row in _rows(web, m["rows"], "%H:%M")}
+    days = [{
+        "label": day["label"], "count": len(day["rows"]), "live": day["live"],
+        "duration": web.hms(day["duration_ms"], ms=True) if day["duration_ms"] else "",
+        "size": web.size(day["size_bytes"]) if day["size_bytes"] else "",
+        "rows": [rows[r["id"]] for r in day["rows"]],
+    } for day in m["days"]]
+    params = {key: m[key] for key in ("q", "platform", "mode", "account", "state", "quality", "need", "date_from", "date_to")}
+    extra = sum(1 for key in ("state", "quality", "date_from", "date_to") if m[key]) - (1 if m["date_from"] and m["date_to"] else 0)
+    return {
+        "days": days, "total": m["total"], "counts": m["need_counts"], "params": params, "page": m["page"],
+        "pages": m["pages"], "size": m["size"], "filtered": m["filtered"], "extra": extra,
+        "broadcasters": m["broadcasters"], "quality_filters": m["quality_filters"],
+        "platforms": [(p, SERVICE_LABEL.get(p, p)) for p in web._filter_platforms()],
+        "views": VIEWS, "modes": MODES, "states": STATES, "page_sizes": PAGE_SIZES,
+        "running": len(web.recorder.active_rows()),
+    }
 
 
 def recent_for_accounts(web, accounts: list[tuple[str, str]], limit: int = 5) -> list[dict]:

@@ -1,0 +1,25 @@
+{% import "app/components/ui.html" as ui %}
+{# 録画の見出し（概要・字幕・ログで共通）：パンくずと題名、メタ行と操作、ピボット。操作は概要のときだけ。 #}
+<header class="crumb">
+  <p><a href="/recordings">録画</a><span aria-hidden="true">　›　</span>{{ h.who.name }}</p>
+  <h1>{{ h.title }} {{ ui.badge(h.state.tone, h.state.label, h.state.tone == "rec", "inl") }}</h1>
+</header>
+<div class="rmeta">
+  <span class="num">{{ h.service }}・@{{ h.account }}{% if h.mode %}・{{ h.mode }}{% endif %}　{{ h.span }}{% if h.duration %}（{{ h.duration }}）{% endif %}{% if h.parts %}　{{ h.parts }}区間{% endif %}</span>
+  {% if tab == "overview" %}<span class="acts">
+    {% if h.watch %}<a class="btn sm" href="{{ h.watch }}" target="_blank" rel="noopener noreferrer" aria-label="{{ h.who.name }}の配信ページを{{ h.service }}で開く（新しいタブ）">配信ページ <span aria-hidden="true">↗</span></a>{% endif %}
+    {% if h.active %}
+      {% if not h.stopping %}<button type="button" class="btn sm dngf" data-stop="{{ h.id }}" data-name="{{ h.who.full }}">録画を停止…</button>{% endif %}
+    {% else %}
+      {% if h.retitle and h.retitle.allowed %}<button type="button" class="btn sm" data-retitle="{{ h.id }}" data-files="{{ h.retitle.files }}" data-old="{{ h.retitle.old_name }}" data-new="{{ h.retitle.new_name }}">ファイル名をタイトルに合わせる</button>{% endif %}
+      {% set note = h.archive.reason or "" %}
+      <button type="button" class="btn sm dng" data-open-dialog="archive-del-dialog"{{ ' disabled' if not h.archive.allowed }}{% if note %} aria-describedby="archive-del-note" title="{{ note }}"{% endif %}>{{ "削除を再試行…" if h.archive.state == "incomplete" else "アーカイブを削除…" }}</button>
+      {% if note %}<span class="sr-only" id="archive-del-note">{{ note }}</span>{% endif %}
+    {% endif %}
+  </span>{% endif %}
+</div>
+<nav class="pivot" aria-label="録画の表示">
+  <a href="/recordings/{{ h.id }}"{% if tab == "overview" %} aria-current="page"{% endif %}>概要</a>
+  <a href="/recordings/{{ h.id }}/timeline{% if not h.has_valid and h.comments %}?seg=all{% endif %}"{% if tab == "timeline" %} aria-current="page"{% endif %}>字幕</a>
+  <a href="/recordings/{{ h.id }}/logs"{% if tab == "logs" %} aria-current="page"{% endif %}>ログ{% if h.log_count %}<span class="n num">{{ h.log_count|num }}</span>{% endif %}</a>
+</nav>

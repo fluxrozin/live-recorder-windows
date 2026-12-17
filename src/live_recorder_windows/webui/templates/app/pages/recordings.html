@@ -1,0 +1,35 @@
+{% extends "app/layout/app.html" %}
+{% import "app/components/ui.html" as ui %}
+{% block page %}recordings{% endblock %}
+{% block styles %}<link rel="stylesheet" href="/static/v-{{ shell.asset_v }}/app/css/pages/recordings.css">{% endblock %}
+{% set p = list.params %}
+{% block main %}
+<header class="head">
+  <div class="head-t"><h1>録画</h1><p class="sub num" id="rec-head">{{ list.counts[""]|num }}件</p></div>
+</header>
+<div class="body">
+  {# 絞り込みは変えた時点で反映する（検索語は入力の区切りで送る）。状態・品質・期間は「絞り込み」にまとめる。 #}
+  <form class="fbar filters" method="get" action="/recordings" aria-label="録画の絞り込み" data-live-filter>
+    <span class="search">{{ ui.icon("search") }}<input class="inp" id="rf-q" name="q" type="search" value="{{ p.q }}" placeholder="配信者ID・タイトルで検索" aria-label="配信者ID・タイトルで検索"></span>
+    <select class="sel" name="account" aria-label="配信者"><option value="">すべての配信者</option>{% for b in list.broadcasters %}<option value="{{ b.value }}"{{ ' selected' if b.value == p.account }}>{{ b.label }}</option>{% endfor %}</select>
+    <select class="sel" name="platform" aria-label="サービス"><option value="">すべてのサービス</option>{% for v, l in list.platforms %}<option value="{{ v }}"{{ ' selected' if v == p.platform }}>{{ l }}</option>{% endfor %}</select>
+    <nav class="tgl" aria-label="録画方式">{% for v, l in list.modes %}<a href="/recordings?{{ qs(p, mode=v) }}"{% if p.mode == v %} aria-current="page"{% endif %}>{{ l }}</a>{% endfor %}</nav>
+    <nav class="tgl" aria-label="表示">{% for v, l in list.views %}<a href="/recordings?{{ qs(p, need=v) }}" data-count-key="{{ v }}"{% if p.need == v %} aria-current="page"{% endif %}>{{ l }}<em class="num">{{ list.counts[v]|num }}</em></a>{% endfor %}</nav>
+    <details class="pop" data-view-id="rec-more">
+      <summary class="btn{{ ' on' if list.extra }}">絞り込み{% if list.extra %} <span class="n">{{ list.extra }}</span>{% endif %}</summary>
+      <div class="pop-b">
+        <label class="fld">録画の状態<select class="sel" name="state">{% for v, l in list.states %}<option value="{{ v }}"{{ ' selected' if v == p.state }}>{{ l }}</option>{% endfor %}</select></label>
+        {% if list.quality_filters %}<label class="fld">録画品質<select class="sel" name="quality"><option value="">すべて</option>{% for v, l in list.quality_filters.items() %}<option value="{{ v }}"{{ ' selected' if v == p.quality }}>{{ l }}</option>{% endfor %}</select></label>{% endif %}
+        <label class="fld">開始日（から）<input class="inp" type="date" name="date_from" value="{{ p.date_from }}"></label>
+        <label class="fld">開始日（まで）<input class="inp" type="date" name="date_to" value="{{ p.date_to }}"></label>
+      </div>
+    </details>
+    {% if p.mode %}<input type="hidden" name="mode" value="{{ p.mode }}">{% endif %}
+    {% if p.need %}<input type="hidden" name="need" value="{{ p.need }}">{% endif %}
+    {% if list.filtered %}<a class="btn sub sm" href="/recordings">条件を解除</a>{% endif %}
+    <span class="sort-note">取得開始が新しい順</span>
+    <noscript><button type="submit" class="btn sm">絞り込む</button></noscript>
+  </form>
+  <div data-region="recordings" data-src="/partials/recordings?{{ qs(p, page=list.page, page_size=list.size) }}" data-on="history sessions speech">{% include "app/partials/recordings_list.html" %}</div>
+</div>
+{% endblock %}

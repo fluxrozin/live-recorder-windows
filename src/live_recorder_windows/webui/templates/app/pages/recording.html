@@ -1,0 +1,49 @@
+{% extends "app/layout/app.html" %}
+{% import "app/components/ui.html" as ui %}
+{% block page %}recording{% endblock %}
+{% block styles %}<link rel="stylesheet" href="/static/v-{{ shell.asset_v }}/app/css/pages/recording.css">{% if tab == "logs" %}<link rel="stylesheet" href="/static/v-{{ shell.asset_v }}/app/css/pages/system.css">{% endif %}{% endblock %}
+{% block main %}
+<div data-region="live-metrics" data-src="/partials/live-metrics" data-on="metrics" data-json hidden></div>
+<div data-region="recording-head" data-src="/partials/recordings/{{ h.id }}/head?tab={{ tab }}" data-on="sessions history speech system">{% include "app/partials/recording_head.html" %}</div>
+<div class="body rec" data-session="{{ h.id }}">
+  {% if tab == "overview" %}
+  <div data-region="recording" data-src="/partials/recordings/{{ h.id }}" data-on="sessions history speech comments">{% include "app/partials/recording_overview.html" %}</div>
+  {% elif tab == "logs" %}
+  {% include "app/partials/logs_view.html" %}
+  {% endif %}
+</div>
+{% endblock %}
+{% block dialogs %}
+{% if tab == "overview" %}
+<dialog class="dlg" id="archive-del-dialog" role="alertdialog" aria-labelledby="ad-title" aria-describedby="ad-what" data-session-id="{{ h.id }}">
+  <form method="dialog" id="archive-del-form">
+    <div class="dc">
+      <h2 id="ad-title">このアーカイブを削除しますか？</h2>
+      <p>{{ h.title }}（{{ h.who.name }}・{{ s.started_at|dt("%Y/%m/%d %H:%M") }}）</p>
+      <ul id="ad-what">
+        {% set valid = s.segments|selectattr("state", "equalto", "valid")|list %}
+        <li>動画 {{ valid|length }}ファイル{% set sz = namespace(b=0) %}{% for p in valid %}{% set sz.b = sz.b + (p.size_bytes or 0) %}{% endfor %}{% if sz.b %}・{{ sz.b|size }}{% endif %}</li>
+        <li>字幕：拡張ASS・標準ASS・SRT（ある分すべて）</li>
+        <li>コメント {{ s.comments|num }}件と取得の履歴</li>
+        <li>空になった日付フォルダと配信者フォルダ（録画先のルートは残します）</li>
+      </ul>
+      <div class="ib err" role="note"><span class="ib-i" aria-hidden="true">×</span><span>削除すると元に戻せません。</span></div>
+      <p class="ferr" id="ad-err" role="alert"></p>
+    </div>
+    <div class="df"><button type="submit" class="btn dngf" id="ad-submit">削除</button><button type="button" class="btn" data-close data-initial-focus>キャンセル</button><button type="button" class="btn" id="ad-check" hidden>現在の削除状態を確認</button></div>
+  </form>
+</dialog>
+<dialog class="dlg" id="retitle-dialog" aria-labelledby="rt-title">
+  <form method="dialog" id="retitle-form">
+    <div class="dc">
+      <h2 id="rt-title">ファイル名を配信タイトルに合わせますか？</h2>
+      <p>このセッションの動画と字幕 <span id="rt-files"></span> 件の名前の「無題」を、配信タイトルに置き換えます。同じフォルダの中で名前だけを変え、中身・日時・区間番号は変えません。</p>
+      <dl class="facts"><dt>変更前（例）</dt><dd id="rt-old"></dd><dt>変更後（例）</dt><dd id="rt-new"></dd></dl>
+      <p>動画プレイヤーなどでファイルを開いているときは閉じてください。付け直しは1回だけで、元の名前には戻せません。</p>
+      <p class="ferr" id="rt-err" role="alert"></p>
+    </div>
+    <div class="df"><button type="submit" class="btn pri" id="rt-submit">名前を付け直す</button><button type="button" class="btn" data-close data-initial-focus>キャンセル</button></div>
+  </form>
+</dialog>
+{% endif %}
+{% endblock %}

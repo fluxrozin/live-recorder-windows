@@ -1,0 +1,45 @@
+{% import "app/components/ui.html" as ui %}
+{# ログの行：時刻・レベル・出力元・（録画のログは位置）・内容。行を押すと右の詳細へ写す（詳細の中身は行ごとに隠して持つ）。 #}
+{% set lg = logs %}{% set p = lg.params %}
+{% if lg.report.limited %}<p class="note">読取中にログが切り替わりました。この結果には含まれない行があります。</p>{% endif %}
+{% if lg.report.unavailable %}<p class="note">一部のログを取得できませんでした（{{ lg.report.unavailable|join("、") }}）。</p>{% endif %}
+{% if lg.report.unparsed %}<p class="note">日時と出力元を判定できない行があります。</p>{% endif %}
+{% if lg.entries %}
+<div class="lgr h{{ ' pos' if lg.session }}" aria-hidden="true"><span>時刻</span><span>レベル</span><span>出力元</span>{% if lg.session %}<span>位置</span>{% endif %}<span>内容</span></div>
+<ul class="lgl" aria-label="ログ（全 {{ lg.total|num }} 件）">
+  {% for e in lg.entries %}{% set when = e.timestamp|dt("%m/%d %H:%M:%S") %}
+  <li data-key="{{ e.position }}">
+    <button type="button" class="lgr{{ ' pos' if lg.session }}" data-log-pick="{{ e.position }}" aria-label="{{ when }} {{ e.level_label }} {{ e.source }} の詳細を表示">
+      <span class="num">{{ when }}</span><span class="lv {{ e.tone }}">{{ e.level_label }}</span><span class="src">{{ e.source }}</span>{% if lg.session %}<span class="num">{{ e.pos.label if e.pos else "—" }}</span>{% endif %}<span class="msg">{% if e.gap_start %}発生 {{ e.gap_start|dt("%m/%d %H:%M:%S") }}・{% endif %}{{ e.summary }}</span>
+    </button>
+    <div class="ldet" hidden>
+      <h2>{{ ui.badge(e.tone, e.level_label) }}<span class="src">{{ e.source }}</span></h2>
+      <p class="brk">{{ e.summary }}</p>
+      <dl class="kvl">
+        <dt>日時</dt><dd class="num">{{ e.timestamp|dt("%Y/%m/%d %H:%M:%S") }}</dd>
+        {% if e.gap_start is defined %}<dt>発生</dt><dd class="num">{{ e.gap_start|dt("%Y/%m/%d %H:%M:%S") if e.gap_start else "開始不明" }} 〜 {{ e.gap_end|dt("%Y/%m/%d %H:%M:%S") if e.gap_end else "終了未確認" }}</dd>{% endif %}
+        {% if lg.session %}<dt>位置</dt><dd class="num">{{ e.pos.label if e.pos else "—" }}</dd>{% endif %}
+        <dt>記録</dt><dd class="num">{{ e.file }}</dd>
+      </dl>
+      <h3>原文</h3>
+      <pre class="trace" data-log-raw>{{ e.message }}</pre>
+      <div class="acts">
+        {% if lg.session and e.pos %}<a class="btn sm" href="/recordings/{{ lg.session }}/timeline?seg={{ e.pos.segment_id }}&amp;at={{ e.pos.at }}#at">この位置を開く</a>{% endif %}
+        {% if e.sid %}<a class="btn sm" href="/recordings/{{ e.sid }}">録画を開く</a>{% endif %}
+        {% if e.around %}<a class="btn sm" href="/system/logs?{{ e.around }}" aria-label="システムのログでこの時刻の前後2分を開く">前後のログ</a>{% endif %}
+        <button type="button" class="btn sm" data-log-copy>コピー</button>
+      </div>
+    </div>
+  </li>
+  {% endfor %}
+</ul>
+{{ ui.pager(lg.logs_url, p, lg.page, lg.pages, lg.total, lg.size) }}
+{% elif lg.page > lg.pages %}
+<div class="empty"><b>このページにはログがありません</b><a class="btn sm" href="{{ lg.logs_url }}?{{ qs(p, page=lg.pages) }}">最後のページを表示</a></div>
+{% elif lg.report.unavailable and not lg.report.oldest %}
+<div class="empty"><b>ログを取得できませんでした</b><a class="btn sm" href="{{ lg.logs_url }}?{{ qs(p, page=lg.page) }}">この条件で読み直す</a></div>
+{% elif not lg.report.oldest and not lg.report.limited %}
+<div class="empty"><b>表示できるログがありません</b></div>
+{% else %}
+<div class="empty"><b>{{ "この録画に関するログは見つかりません" if lg.session else "確認できた範囲に条件と一致するログはありません" }}</b>{% if lg.filtered %}<a class="btn sm" href="{{ lg.logs_url }}">条件を解除</a>{% endif %}</div>
+{% endif %}

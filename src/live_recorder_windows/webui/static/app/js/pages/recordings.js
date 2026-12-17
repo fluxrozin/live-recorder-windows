@@ -1,0 +1,22 @@
+// 録画一覧・検索：絞り込みの即時反映と、部分更新で変わった件数（見出し・切替）の反映。
+import * as filters from "../components/filters.js";
+import * as regions from "../core/regions.js";
+
+function syncCounts() {
+  const holder = document.querySelector("[data-list-counts]");
+  if (!holder) return;
+  const head = document.getElementById("rec-head");
+  if (head && holder.dataset.head) head.textContent = holder.dataset.head;
+  let counts = {};
+  try { counts = JSON.parse(holder.dataset.counts || "{}"); } catch { return; }
+  for (const link of document.querySelectorAll("[data-count-key]")) {
+    const n = counts[link.dataset.countKey];
+    const em = link.querySelector("em");
+    if (em && typeof n === "number") em.textContent = n.toLocaleString("ja-JP");
+  }
+}
+
+export function start() {
+  filters.start();
+  regions.onPatched((name) => { if (name === "recordings") syncCounts(); });
+}
