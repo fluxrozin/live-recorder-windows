@@ -132,8 +132,9 @@ def test_recording_detail_shows_live_progress_while_capturing(tmp_path):
         assert (row["received"], row["duplicates"], row["saved"]) == ("7", "1", "6")
         assert row["last_received"].endswith(":11:27") and f'data-live-last-received="{sid}"' in page
         # ページ側の JSON の当てはめ：キーと data-live-* の対応
-        sse = (REPO / "src/live_recorder_windows/webui/static/app/js/core/sse.js").read_text(encoding="utf-8")
-        assert 'regions.onJson("live-metrics", applyLiveMetrics)' in sse
+        # （onJson は名前ごとに1つ。登録は main.js の1か所だけ）
+        sse = (REPO / "src/live_recorder_windows/webui/static/app/js/main.js").read_text(encoding="utf-8")
+        assert 'regions.onJson("live-metrics",' in sse and "onJson" not in (REPO / "src/live_recorder_windows/webui/static/app/js/core/sse.js").read_text(encoding="utf-8")
         for attr, key in (("size", "size"), ("comments", "comments"), ("received", "received"), ("duplicates", "duplicates"),
                           ("saved", "saved"), ("last-received", "last_received")):
             assert f'["{attr}", "{key}"]' in sse

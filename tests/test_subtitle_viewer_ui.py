@@ -687,6 +687,7 @@ def test_work_panel_tabs_choose_cues_independently_and_register_only_heard_ones(
 
                 expect(row(3)).to_have_count(0)  # 読むには選択欄を置かない
                 page.goto(ext_url, wait_until="domcontentloaded")
+                expect(page.locator("body[data-ready]")).to_have_count(1)  # 画面の処理（timeline.js）が動いてから操作する
                 row(3).check()
                 row(4).check()
                 expect(ass_count).to_have_text("2 / 20")
@@ -703,6 +704,7 @@ def test_work_panel_tabs_choose_cues_independently_and_register_only_heard_ones(
 
                 # 声の登録の手順へ移ると、時系列のチェックも独立した選択状態（最初は空）へ切り替わる
                 page.goto(voice_url, wait_until="domcontentloaded")
+                expect(page.locator("body[data-ready]")).to_have_count(1)  # 画面の処理（timeline.js）が動いてから操作する
                 expect(voice_count).to_have_text("0件")
                 expect(row(3)).not_to_be_checked()
                 expect(row(4)).not_to_be_checked()
@@ -750,6 +752,7 @@ def test_work_panel_tabs_choose_cues_independently_and_register_only_heard_ones(
 
                 # 拡張ASSの手順へ戻すと、時系列のチェックも拡張ASSの選択（cue#3・cue#4）へ同期する
                 page.goto(ext_url, wait_until="domcontentloaded")
+                expect(page.locator("body[data-ready]")).to_have_count(1)  # 画面の処理（timeline.js）が動いてから操作する
                 expect(row(3)).to_be_checked()
                 expect(row(4)).to_be_checked()
                 expect(row(1)).not_to_be_checked()
@@ -772,6 +775,7 @@ def test_work_panel_tabs_choose_cues_independently_and_register_only_heard_ones(
 
                 # 登録先を別の配信者に変更したら、登録用の選択だけを外す。
                 page.goto(voice_url, wait_until="domcontentloaded")
+                expect(page.locator("body[data-ready]")).to_have_count(1)  # 画面の処理（timeline.js）が動いてから操作する
                 row(1).check()
                 expect(voice_count).to_have_text("1件")
                 page.reload()
@@ -783,6 +787,7 @@ def test_work_panel_tabs_choose_cues_independently_and_register_only_heard_ones(
                 expect(register).to_be_disabled()
                 expect(page.locator("#work [data-sample-warn]")).to_contain_text("登録先")
                 page.goto(ext_url, wait_until="domcontentloaded")
+                expect(page.locator("body[data-ready]")).to_have_count(1)  # 画面の処理（timeline.js）が動いてから操作する
                 expect(ass_count).to_have_text("1 / 20")
                 assert errors == []
             finally:
