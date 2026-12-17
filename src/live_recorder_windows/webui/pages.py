@@ -14,9 +14,6 @@ from ..recorder import SERVICE_LABEL
 from ..streamers import StreamerError, parse_instant_url
 from .presenters import detail, home, logs, recordings, search, settings, shell, streamers, system, timeline
 
-PLACEHOLDERS: dict = {}
-
-
 
 class Pages:
     def __init__(self, web):
@@ -52,8 +49,6 @@ class Pages:
             "/partials/streamers/{streamer_id}/panel": self.partial_streamer_panel,
             "/partials/settings/models": self.partial_models,
         }
-        for path in PLACEHOLDERS:
-            routes[path] = self._placeholder(path)
         for path, handler in routes.items():
             web.service.app.add_api_route(path, handler, methods=["GET"], response_class=HTMLResponse)
 
@@ -88,12 +83,6 @@ class Pages:
     def not_found(self, active: str | None, message: str):
         return self.page("error", active, "見つかりません", status=404, code=404, message=message)
 
-    def _placeholder(self, path: str):
-        key, title, what = PLACEHOLDERS[path]
-
-        async def handler():
-            return self.page("placeholder", key, title, what=what)
-        return handler
 
     async def partial_nav(self, request: Request):
         active = request.query_params.get("active") or ""

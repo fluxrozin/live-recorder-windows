@@ -63,24 +63,24 @@ SSEは共通EventSourceと単一更新コントローラーを標準とし、変
 
 アイコンの生成はUI§17.2を正とする。`assets/icons/` の原本・パレットと `scripts/generate_icons.py` からWeb静的資産とQt資産を同時に生成し、通常実行に生成環境を要求しない。生成手段・ライブラリは実装時に選定し、追加依存は開発専用として正式ロックと同期する。Web側は同一オリジンのSVG／ICO、外部CSS／JSの固定DOMクラス・属性切替を使い、CSP例外・専用API・動的画像生成は不要。既存SSEで即時通知を受け、初回／再接続の最新状態同期と鮮度失効に対応し、変化時のみロゴ・faviconを更新する。
 
-Webのコードを別リポジトリやWindows側へ置かない。JSONは `src/live_recorder_windows/web.py`、画面HTMLと `/partials/*` は `webui/pages.py`（表示用データは `webui/presenters/`、状態の判定は `webui/status.py`。2026-12-17 ゼロベース再設計、未移行の画面は `web.py`）、FastAPIの組立と `GET /api/v1/health` と防御は `server.py`、テンプレートと静的資産は `src/live_recorder_windows/webui/` に置く。
+Webのコードを別リポジトリやWindows側へ置かない。JSONは `src/live_recorder_windows/web.py`、画面HTMLと `/partials/*` は `webui/pages.py`（表示用データは `webui/presenters/`、状態の判定は `webui/status.py`。2026-12-17 ゼロベース再設計で旧画面は削除）、FastAPIの組立と `GET /api/v1/health` と防御は `server.py`、テンプレートと静的資産は `src/live_recorder_windows/webui/` に置く。
 
 | URL例                     | 処理対象                         | 実装箇所                                           | 返すもの          |
 | ------------------------- | -------------------------------- | -------------------------------------------------- | ----------------- |
-| `/`                       | ホーム                           | `webui/pages.py` → `webui/templates/pages/home.html` | HTML              |
-| `/streamers`              | 配信者一覧・追加／編集           | `webui/pages.py` → `webui/templates/pages/streamers.html` | HTML              |
-| `/streamers/{id}`         | 該当行を選んだ配信者一覧（右の統合詳細パネル付き。パネル部分は `/partials/streamers/{id}/panel`） | `webui/pages.py` → `webui/templates/pages/streamers.html`  | HTML              |
-| `/streamers/profiles/{id}` | 配信者を選んだ配信者一覧（同じ統合詳細パネル。パネル部分は `/partials/streamers/profiles/{id}/panel`） | `webui/pages.py` → `webui/templates/pages/streamers.html` | HTML |
-| `/recordings`             | 録画履歴。録画品質の `quality` は空／`failed`／`video`／`comment`／`shift`／`subtitle`（UI §9.1の順、不正値422）。部分更新・件数・一覧復帰も共通                         | `web.py` → `webui/templates/recordings.html`       | HTML              |
-| `/recordings/{id}`        | 配信セッション詳細               | `web.py` → `webui/templates/recording_detail.html` | HTML              |
-| `/recordings/{id}/timeline` | 録画詳細のタイムライン（`?seg=` で区間、`seg=all` で全体のコメント、`?view=extended` で拡張ASS表示） | `web.py` → `webui/templates/recording_timeline.html` | HTML              |
-| `/recordings/{id}/logs`   | 録画詳細のログタブ（その録画のセッションIDを含む行。部分更新は `/partials/logs?session={id}`） | `web.py` → `webui/templates/recording_logs.html` | HTML              |
-| `/search`                 | コメントと音声の横断検索         | `web.py` → `webui/templates/subtitle_search.html`  | HTML              |
-| `/system`                 | システム健康状態・障害の診断要約 | `web.py` → `webui/templates/system.html`           | HTML              |
-| `/system/logs`            | システムのログタブ（検索・閲覧） | `web.py` → `webui/templates/logs.html`             | HTML              |
-| `/settings`               | 設定画面                         | `webui/pages.py` → `webui/templates/pages/settings.html` | HTML              |
+| `/`                       | ホーム                           | `webui/pages.py` → `webui/templates/app/pages/home.html` | HTML              |
+| `/streamers`              | 配信者一覧・追加／編集           | `webui/pages.py` → `webui/templates/app/pages/streamers.html` | HTML              |
+| `/streamers/{id}`         | 該当行を選んだ配信者一覧（右の統合詳細パネル付き。パネル部分は `/partials/streamers/{id}/panel`） | `webui/pages.py` → `webui/templates/app/pages/streamers.html`  | HTML              |
+| `/streamers/profiles/{id}` | 配信者を選んだ配信者一覧（同じ統合詳細パネル。パネル部分は `/partials/streamers/profiles/{id}/panel`） | `webui/pages.py` → `webui/templates/app/pages/streamers.html` | HTML |
+| `/recordings`             | 録画履歴。録画品質の `quality` は空／`failed`／`video`／`comment`／`shift`／`subtitle`（UI §9.1の順、不正値422）。部分更新・件数・一覧復帰も共通                         | `webui/pages.py` → `webui/templates/app/pages/recordings.html`       | HTML              |
+| `/recordings/{id}`        | 配信セッション詳細               | `webui/pages.py` → `webui/templates/app/pages/recording.html` | HTML              |
+| `/recordings/{id}/timeline` | 録画詳細の字幕（読む／仕上げる。`?seg=` で区間、`seg=all` で全体のコメント、`?view=extended` で拡張ASS表示、`?mode=finish&step=` で仕上げの手順。部分更新は `/partials/timeline/{id}?part=`） | `webui/pages.py` → `webui/templates/app/pages/timeline.html` | HTML              |
+| `/recordings/{id}/logs`   | 録画詳細のログタブ（その録画のセッションIDを含む行。部分更新は `/partials/logs?session={id}`） | `webui/pages.py` → `webui/templates/app/pages/recording.html`（ログのタブ） | HTML              |
+| `/search`                 | コメントと音声の横断検索         | `webui/pages.py` → `webui/templates/app/pages/search.html`  | HTML              |
+| `/system`                 | システム健康状態・障害の診断要約 | `webui/pages.py` → `webui/templates/app/pages/system.html`           | HTML              |
+| `/system/logs`            | システムのログタブ（検索・閲覧） | `webui/pages.py` → `webui/templates/app/pages/system_logs.html`             | HTML              |
+| `/settings`               | 設定画面                         | `webui/pages.py` → `webui/templates/app/pages/settings.html` | HTML              |
 | `/api/v1/events`          | SSE変更通知（GET、初期必須）     | `web.py`                                           | text/event-stream |
-| `/partials/*`             | 領域単位の部分HTML（`/partials/live-metrics` のみ稼働中数値メトリクスの JSON） | `web.py` → `webui/templates/_*.html`               | HTML断片（`live-metrics` は JSON） |
+| `/partials/*`             | 領域単位の部分HTML（`/partials/live-metrics` のみ稼働中数値メトリクスの JSON） | `webui/pages.py` → `webui/templates/app/partials/*.html`（`live-metrics` は `web.py`）               | HTML断片（`live-metrics` は JSON） |
 | `/api/v1/*`               | Web以外の管理操作にも利用        | `web.py`（healthは `server.py`）                   | JSON              |
 | `/static/*`               | CSS・JS・画像                    | `webui/static/`                                    | 静的ファイル      |
 

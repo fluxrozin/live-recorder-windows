@@ -30,7 +30,7 @@
 {% endif %}
 {% if ext.protected_existing_complete %}<p class="note"><b>公開中：</b>完全版（{{ pub.published_at|dt }}）参照 {{ refs(pub.snapshot) }}</p>{% endif %}
 {% if att.error or att.state not in ("none", "completed") %}
-<p class="note"><b>{% if att.snapshot and att.snapshot.selection_mode == "auto" %}自動生成の{% endif %}最新の試行：</b>{{ att.state|ext_ass }}{% if att.updated_at %}（{{ att.updated_at|dt }}）{% endif %}　参照 {{ refs(att.snapshot) }}{% if ext.protected_existing_complete %}・<b>既存の完全版を保護しているため未公開</b>{% endif %}{% if att.error %}・理由：{{ att.error }}{% endif %}</p>
+<p class="note" data-ext-result="attempt"><b>{% if att.snapshot and att.snapshot.selection_mode == "auto" %}自動生成の{% endif %}最新の試行：</b>{{ att.state|ext_ass }}{% if att.updated_at %}（{{ att.updated_at|dt }}）{% endif %}　参照 {{ refs(att.snapshot) }}{% if att.snapshot and att.snapshot.speech_from_last_good is defined %}・文字起こし {{ "前回正常版" if att.snapshot.speech_from_last_good else "最新版" }}{% endif %}{% if att.snapshot and att.snapshot.sync_offset_ms is defined %}・コメント補正 <span class="num">{{ att.snapshot.sync_offset_ms }}</span> ms{% endif %}{% if ext.protected_existing_complete %}・<b>既存の完全版を保護しているため未公開</b>{% endif %}{% if att.error %}・理由：{{ att.error }}{% endif %}</p>
 {% endif %}
 {% if ext.session_active %}
 <ul class="extp" aria-label="区間ごとの拡張ASSの生成">{% for part in siblings if part.extended %}

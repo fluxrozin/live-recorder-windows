@@ -52,7 +52,7 @@
 {% if ext_rows %}
 <ol class="rows" aria-label="拡張ASSの時系列">{% for row in ext_rows %}
   {% if row.kind == "gap" %}
-  <li class="lr rd gap" data-key="g-{{ row.gap_key }}"><span class="t num">{{ row.start_ms|cue }}</span><span class="tx">{{ row.body }}</span></li>
+  <li class="lr rd gap" data-key="g-{{ row.gap_key }}"><span class="t num">{{ row.start_ms|cue }}</span><span class="tx">{{ row.body }} <span class="num muted">〜{{ row.end_ms|cue }}</span></span></li>
   {% elif row.kind == "speech" %}
   {% set who_ = ROLE.get(row.role) or ((row.speaker_id or "S") ~ " 候補") %}
   <li class="lr rd" data-key="e{{ row.event_id or loop.index }}"><span class="t num" title="{{ row.start_ms|cue }}–{{ row.end_ms|cue }}{% if row.absolute_at %}　{{ row.absolute_at|dtms }}{% endif %}{% if row.cue_id is not none %}　分割元 cue#{{ row.cue_id }}{% endif %}{% if row.sim_target is not none %}　st {{ '%.2f'|format(row.sim_target) }}{% if row.sim_other is not none %} · so {{ '%.2f'|format(row.sim_other) }}{% endif %}{% endif %}">{{ row.start_ms|cue }}</span><span class="tx">{% if ext_generation and row.event_id %}{{ play(segment_id, ext_generation, row.start_ms|cue, event=row.event_id) }}{% else %}<span class="k sp">発話</span>{% endif %}<span class="spk{{ ' t' if row.role in ('target_sample', 'target_candidate') }}">{{ who_ }}</span>{{ row.body }}
@@ -76,7 +76,7 @@
 {% if rows %}
 <ol class="rows{{ ' pick' if pick }}" aria-label="コメントと発話の時系列">{% for row in rows %}
   {% if row.kind == "gap" %}
-  <li class="lr{{ '' if pick else ' rd' }} gap{{ ' now' if row.anchor }}" data-key="g-{{ row.gap_key }}"{% if row.anchor %} id="at"{% endif %}>{% if pick %}<span></span>{% endif %}<span class="t num"{% if row.absolute_at %} title="{{ row.absolute_at|dtms }}"{% endif %}>{{ row.start_ms|cue }}</span><span class="tx">{{ row.body }} <a class="btn sm sub" href="{{ tl }}?{{ qs(lmq, at=[0, row.start_ms - 5000]|max) }}#at" aria-label="{{ row.start_ms|cue }} の欠損の5秒前を見る">5秒前から</a></span></li>
+  <li class="lr{{ '' if pick else ' rd' }} gap{{ ' now' if row.anchor }}" data-key="g-{{ row.gap_key }}"{% if row.anchor %} id="at"{% endif %}>{% if pick %}<span></span>{% endif %}<span class="t num"{% if row.absolute_at %} title="{{ row.absolute_at|dtms }}"{% endif %}>{{ row.start_ms|cue }}</span><span class="tx">{{ row.body }} <span class="num muted">〜{{ row.end_ms|cue }}</span> <a class="btn sm sub" href="{{ tl }}?{{ qs(lmq, at=[0, row.start_ms - 5000]|max) }}#at" aria-label="{{ row.start_ms|cue }} の欠損の5秒前を見る">5秒前から</a></span></li>
   {% else %}
   {% set key %}{% if row.kind == "speech" %}s{{ row.cue_index }}{% else %}c{{ row.comment_id }}{% endif %}{% endset %}
   {% set tip %}{% if row.absolute_at %}{{ row.absolute_at|dtms }}{% endif %}{% if row.kind == "comment" and row.posted_at and row.absolute_at and row.posted_at|dtms != row.absolute_at|dtms %}　投稿 {{ row.posted_at|dtms }}{% elif row.kind == "comment" and not row.posted_at and row.received_at %}　受信時刻（投稿時刻不明） {{ row.received_at|dtms }}{% endif %}{% if row.kind == "speech" %}　{{ row.start_ms|cue }}–{{ row.end_ms|cue }}（{{ "%.1f"|format(row.duration_ms / 1000) }}秒）{% if row.avg_logprob is not none %}　スコア {{ "%.2f"|format(row.avg_logprob) }}{% endif %}{% endif %}{% endset %}

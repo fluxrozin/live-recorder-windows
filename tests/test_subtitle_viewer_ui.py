@@ -192,8 +192,8 @@ def test_srt_delete_requires_csrf_and_current_generation_for_the_selected_kind(t
         headers = {"X-CSRF-Token": service.csrf, "Origin": origin}
 
         def generation():
-            # SRT の出力・削除は右列の「区間Nのファイル」に置く（2026-12-15 AB-1 lite）
-            html = client.get(f"{TLP}/status?seg={seg}&part=files").text
+            # SRT の出力・削除は「仕上げる」の「出力」の手順に置く（Z3、2026-12-17）
+            html = client.get(f"/partials/timeline/{"a" * 32}?seg={seg}&part=out").text
             assert 'data-delete-srt="comment"' not in html
             return re.search(r'data-delete-srt="speech"[^>]*data-generation="([0-9a-f]{64})"', html)[1]
 
@@ -232,24 +232,24 @@ def test_extended_view_shows_the_generation_result_and_work_panel_keeps_only_ope
             note_events=[], comment_events=[], width=1920, height=1080, ass_settings=ASS_SETTINGS,
         ), ass_partial=True, ass_state="partial", ass_published_snapshot_json=json.dumps({"cue_ids": [3]}))
 
-        viewer = client.get(f"{TL}?seg={seg}&view=extended").text
-        summary = viewer.split('class="kv2 ext-summary"')[1].split("</dl>")[0]
-        for text in ("<strong>部分版</strong>", "cue#3", "cue#3：声の一致度が低い", reason, "生成時の最新版",
-                     '生成時 <span class="num">250</span> ms', "対象話者（T01）", "1 件 · 100.0%", "話者不明"):
+        # 拡張の表示は、先頭の版の要約に生成結果と条件をまとめる（Z3、2026-12-17）
+        view = f"{TL}?seg={seg}&view=extended&mode=finish&step=ext"
+        viewer = client.get(view).text
+        summary = viewer.split('class="extsum"')[1].split("</section>")[0]
+        for text in ("部分版", "cue#3", "cue#3：声の一致度が低い", reason, "生成時の最新版",
+                     '生成時 <span class="num">250</span> ms', "T01 1", "読み取り専用"):
             assert text in summary
         assert "T01(n=" not in summary  # 集計行は項目に分けて示す
 
-        # 作業パネルは版の条件と生成結果を繰り返さない
-        panel_url = f"{TLP}/status?seg={seg}&part=ext"
+        # 拡張ASSの手順は版の条件と生成結果を繰り返さず、操作（自動で作る・削除）と試行だけを置く
+        panel_url = f"/partials/timeline/{'a' * 32}?seg={seg}&mode=finish&step=ext&part=ext"
         panel = client.get(panel_url).text
-        for moved in ("公開済み拡張ASS：", "生成時の最新版", "対象話者（T01）", reason, 'data-ext-result="attempt"'):
+        for moved in ("生成時の最新版", reason, "cue#3：声の一致度が低い"):
             assert moved not in panel
-        # 削除は作業パネルではなく右列の「…」に置く
-        assert "最新試行：" in panel and "data-delete-extended-ass" not in panel
-        assert "data-delete-extended-ass" in client.get(f"{TLP}/status?seg={seg}&part=files").text
+        assert "最新の試行：" in panel and "data-delete-extended-ass" in panel
         with engine.begin() as conn:
             conn.execute(segments.update().where(segments.c.id == seg).values(ass_partial=False, ass_state="completed"))
-        assert "最新試行：" not in client.get(panel_url).text
+        assert "最新の試行：" not in client.get(panel_url).text
         # 公開に至っていない試行は、その入力条件を公開版と別に示す
         with engine.begin() as conn:
             conn.execute(segments.update().where(segments.c.id == seg).values(
@@ -257,12 +257,12 @@ def test_extended_view_shows_the_generation_result_and_work_panel_keeps_only_ope
                 ass_attempt_snapshot_json=json.dumps({"speech_from_last_good": True, "sync_offset_ms": -40, "cue_ids": [3]}),
             ))
         panel = client.get(panel_url).text
-        attempt = panel.split('data-ext-result="attempt"')[1].split("</dl>")[0]
-        assert "前回正常版" in attempt and '<span class="num">-40</span> ms' in attempt
+        attempt = panel.split('data-ext-result="attempt"')[1].split("</p>")[0]
+        assert "前回正常版" in attempt and '<span class="num">-40</span> ms' in attempt and "失敗の理由" in attempt
 
         path.unlink()  # 所有を照合できないときは内容を出さず、その旨を示す
-        viewer = client.get(f"{TL}?seg={seg}&view=extended").text
-        summary = viewer.split('class="kv2 ext-summary"')[1].split("</dl>")[0]
+        viewer = client.get(view).text
+        summary = viewer.split('class="extsum"')[1].split("</section>")[0]
         assert "cue#3" in summary and "生成時の最新版" not in summary and reason not in summary
         assert "拡張ASSファイルを確認できません" in viewer
     finally:
@@ -275,24 +275,22 @@ def test_viewer_extended_view_reads_owned_file_and_filters(tmp_path):
         _seed_segment(engine, recording, srt_text=SAMPLE_SRT)
         client = TestClient(service.app, base_url="http://127.0.0.1:18261")
         seg = "b" * 32
+        tlp = f"/partials/timeline/{'a' * 32}"
+        fin = f"{TL}?seg={seg}&mode=finish&step=ext"
 
-        # 公開版が無い間は拡張ASSへの切替を無効にし、直接開いても理由を示す
-        # （切替は両方を置いて hidden で示し、状態欄の部分更新 data-ext-published に合わせて JS が切り替える）
-        html = client.get(f"{TL}?seg={seg}").text
-        # 表示の切替は「標準／拡張」の2つ（アクセス可能名は標準タイムライン／拡張タイムライン）。
-        # よく使う条件は件数付きのセグメント、残りの種別・タグは「…」から選ぶ（2026-12-15 AB-1 lite）。
-        assert '<nav class="seg seg-view" aria-label="表示する字幕">' in html
-        assert f'<a href="{TL}?seg={seg}" aria-current="page" aria-label="標準タイムライン">標準</a>' in html
-        assert '<h2 id="cues-title">標準</h2>' in html
-        assert '<nav class="seg seg-quick" aria-label="よく使う条件">' in html
-        assert re.search(r'aria-current="true">すべて <span class="n num">\d+</span></a>', html)
-        assert '<label for="cue-kind">種別</label>' in html and '<select class="select select-sm" id="cue-kind" name="kind">' in html
-        speech_only = client.get(f"{TL}?seg={seg}&kind=speech").text
-        assert '<option value="speech" selected>発話</option>' in speech_only and "条件を解除" in speech_only
-        assert re.search(r'aria-current="true">発話 <span class="n num">\d+</span></a>', speech_only)
-        assert '<span class="seg-off" data-ext-nav="off" aria-disabled="true" aria-label="拡張タイムライン" title="公開済みの拡張ASSはありません">拡張</span>' in html
-        assert re.search(r'<a [^>]*data-ext-nav="on"[^>]* hidden>拡張</a>', html)
-        assert 'data-ext-published="false"' in client.get(f"{TLP}/status?seg={seg}&part=ext").text
+        # 公開版が無い間は拡張への切替を無効にし、直接開いても理由を示す。
+        # 表示の切替「標準／拡張」は仕上げるのツールバー、よく使う条件は件数付きの切替、
+        # 残りの種別・タグは「ほかの条件」から選ぶ（Z3、2026-12-17）。
+        html = client.get(fin).text
+        assert '<nav class="tgl" aria-label="表示する字幕">' in html
+        assert re.search(r'aria-current="page">標準</a>', html)
+        assert '<span class="off" aria-disabled="true" title="公開済みの拡張ASSはありません">拡張</span>' in html
+        assert '<nav class="tgl" aria-label="種別">' in html
+        assert re.search(r'aria-current="page">すべて<em class="num">\d+</em></a>', html)
+        assert '<label for="tl-kind">種別</label>' in html and 'id="tl-kind" name="kind"' in html
+        speech_only = client.get(f"{fin}&kind=speech").text
+        assert re.search(r'<option value="speech" selected>発話', speech_only) and "条件を解除" in speech_only
+        assert re.search(r'aria-current="page">発話<em class="num">\d+</em></a>', speech_only)
         assert "公開済みの拡張ASSはありません" in client.get(f"{TL}?seg={seg}&view=extended").text
 
         with engine.begin() as conn:
@@ -303,58 +301,54 @@ def test_viewer_extended_view_reads_owned_file_and_filters(tmp_path):
         _publish_extended(engine, recording, _render(comment_id, collection_gaps=[{
             "job_kind": "recording", "gap_kind": "confirmed", "reason": "media_gap:segment_no=1:media_ms=3200-4567:track=both",
         }]))
-        gaps = client.get(f"{TLP}?seg={seg}&view=extended&kind=gap").text
+        gaps = client.get(f"{tlp}?seg={seg}&view=extended&kind=gap&part=rows").text
         assert "映像・音声の欠落（1.367秒）" in gaps and "00:00:04.567" in gaps
-        assert "data-speech-preview" not in gaps and "こんにちは" not in gaps
-        assert "前半です" not in gaps and "発話 4 · コメント 1 · 欠損 1" in gaps
-        html = client.get(f"{TL}?seg={seg}").text
-        assert f'<a href="{TL}?seg={seg}&amp;view=extended" data-ext-nav="on" aria-label="拡張タイムライン">拡張</a>' in html
-        assert re.search(r'<span class="seg-off" data-ext-nav="off"[^>]* hidden>', html)
-        # 生成直後は状態欄の部分更新だけが届く（ページは再読込しない）。ここが公開ありを伝える
-        assert 'data-ext-published="true"' in client.get(f"{TLP}/status?seg={seg}&part=ext").text
+        assert "data-speech-preview" not in gaps and "data-ext-event" not in gaps and "こんにちは" not in gaps
+        assert "前半です" not in gaps
+        html = client.get(fin).text
+        assert re.search(r'<a href="[^"]*view=extended[^"]*">拡張</a>', html) and 'title="公開済みの拡張ASSはありません"' not in html
+        # 生成の直後は手順と拡張ASSの欄の部分更新が届く（ページは再読込しない）。ここが公開ありを伝える
+        assert "data-delete-extended-ass" in client.get(f"{tlp}?seg={seg}&mode=finish&step=ext&part=ext").text
 
-        ext = client.get(f"{TL}?seg={seg}&view=extended").text
-        # 補正の操作は標準タイムラインだけ。拡張ASSはファイルの固定値なので出さない
-        assert 'class="sync-bar' not in ext and 'class="sync-bar work-only"' in client.get(f"{TL}?seg={seg}").text
-        assert '<h2 id="cues-title">拡張</h2>' in ext
+        ext = client.get(f"{fin}&view=extended").text
+        # 補正の操作は標準の時刻補正の手順だけ。拡張ASSはファイルの固定値なので出さない
+        assert "data-sync-offset" not in ext and 'class="extsum"' in ext
         assert "T01 候補" in ext and "S02 候補" in ext and "T01 サンプル" in ext and "話者不明" in ext
         assert "元の標準cue#1：前半です後半です" in ext
         assert "新規補完" in ext and "認識不確実" in ext and "受信時刻を代用" in ext
-        assert "@hanako" in ext
+        assert "花子" in ext and "@hanako" in client.get(f"{TL}?seg={seg}").text  # @ID は読むで投稿者名の後ろに示す（UI§11.5）
         assert "生成時 <span class=\"num\">250</span> ms" in ext
-        # 拡張ASS表示中は補正の入力欄を出さず、種別・話者・タグの3軸フィルターを並べる
-        assert "data-sync-offset" not in ext and 'id="cue-kind"' in ext and 'id="cue-speaker"' in ext and 'id="cue-tag"' in ext
-        assert 'id="cue-op"' not in ext
+        # 拡張ASS表示中は種別・話者・タグの3軸で絞る
+        assert 'id="tl-kind"' in ext and 'id="tl-speaker"' in ext and 'id="tl-tag"' in ext
 
-        target = client.get(f"{TLP}?seg={seg}&view=extended&speaker=target").text
-        rows = target.split("<tbody>")[1]  # 時系列の上の要約は絞り込みに依らない
-        assert "T01 候補" in rows and "S02 候補" not in rows and "話者不明" not in rows
-        edited = client.get(f"{TLP}?seg={seg}&view=extended&tag=edited").text
+        rows = f"{tlp}?seg={seg}&view=extended&mode=finish&step=ext&part=rows"
+        target = client.get(f"{rows}&speaker=target").text.split('class="extsum"')[1].split("</section>", 1)[1]
+        assert "T01 候補" in target and "S02 候補" not in target and "話者不明" not in target
+        edited = client.get(f"{rows}&tag=edited").text
         assert "サンプル発話" not in edited and "うん" in edited
-        only_comments = client.get(f"{TLP}?seg={seg}&view=extended&kind=comment&tag=received_fallback").text
+        only_comments = client.get(f"{rows}&kind=comment&tag=received_fallback").text
         assert "こんにちは" in only_comments and "前半です" not in only_comments
-        empty_and = client.get(f"{TLP}?seg={seg}&view=extended&kind=comment&speaker=target").text
-        assert "条件に一致するイベントはありません" in empty_and
+        empty_and = client.get(f"{rows}&kind=comment&speaker=target").text
+        assert "条件に一致する字幕はありません" in empty_and and "条件を解除" in empty_and
 
-        # 拡張ASS表示でも「条件を解除」は本文検索の直後（spacerより前）に出る
-        ext_filtered = client.get(f"{TL}?seg={seg}&view=extended&speaker=target_sample").text
-        ext_bar = re.search(r'<form class="toolbar filters viewer-filter".*?</form>', ext_filtered, re.S)
-        assert ext_bar is not None
-        assert ext_bar.group(0).index('id="cue-q"') < ext_bar.group(0).index("条件を解除") < ext_bar.group(0).index('<span class="spacer"></span>')
-        assert "speaker=target_sample" in ext_filtered
+        # 拡張ASS表示でも「条件を解除」は本文検索の直後に出て、拡張の表示を保つ
+        ext_filtered = client.get(f"{fin}&view=extended&speaker=target_sample").text
+        bar = re.search(r'<form class="cmd filters".*?</form>', ext_filtered, re.S).group(0)
+        assert bar.index('aria-label="本文で検索"') < bar.index("条件を解除")
+        assert re.search(r'href="[^"]*view=extended[^"]*">条件を解除</a>', bar)
 
         # 所有世代が一致しない（置換された）ファイルは解析しない
         (recording / "b_extended.ass").unlink()
         (recording / "b_extended.ass").write_bytes(_render(comment_id))
-        stale = client.get(f"{TL}?seg={seg}&view=extended").text
+        stale = client.get(f"{fin}&view=extended").text
         assert "拡張ASSファイルを確認できません" in stale and "前半です" not in stale
 
         assert client.get(f"{TL}?seg={seg}&view=bogus").status_code == 422
         assert client.get(f"{TL}?seg={'z' * 32}").status_code == 404  # 別の録画の区間・存在しない区間
         assert client.get(f"/subtitles/{seg}").status_code == 404  # 旧URLは転送せずに廃止
-        assert client.get(f"{TLP}?seg={seg}&view=extended&speaker=x").status_code == 422
-        assert client.get(f"{TLP}?seg={seg}&view=extended&speaker=comment").status_code == 422
-        assert client.get(f"{TLP}?seg={seg}&view=extended&tag=bogus").status_code == 422
+        assert client.get(f"{rows}&speaker=x").status_code == 422
+        assert client.get(f"{rows}&speaker=comment").status_code == 422
+        assert client.get(f"{rows}&tag=bogus").status_code == 422
     finally:
         engine.dispose()
 
@@ -422,14 +416,16 @@ def test_single_segment_can_switch_to_all_comments_and_back(tmp_path):
         _seed_segment(engine, recording, srt_text=SAMPLE_SRT)
         client = TestClient(service.app, base_url="http://127.0.0.1:18262")
         segment = f"{TL}?seg={'b' * 32}"
+        # 区間の切替（全体＝録画全体のコメント）は字幕の上のツールバーにある
         for url in (TL, segment):
             html = client.get(url).text
-            assert f'href="{TL}?seg=all">全体のコメント</a>' in html
+            assert f'href="{TL}?seg=all">全体</a>' in html
             assert f'href="{segment}" aria-current="page">区間1</a>' in html
         original = client.get(f"{TL}?seg=all").text
-        assert f'href="{TL}?seg=all" aria-current="page">全体のコメント</a>' in original
+        assert f'href="{TL}?seg=all" aria-current="page">全体</a>' in original
         assert f'href="{segment}">区間1</a>' in original
-        assert 'aria-label="コメントの絞り込み"' in original
+        # 全体のコメントでは投稿者と照合方法で絞れる
+        assert 'aria-label="投稿者"' in original and 'name="author_mode"' in original
     finally:
         engine.dispose()
 
@@ -445,32 +441,31 @@ def test_viewer_layout_tools_and_sibling_navigation(tmp_path):
             conn.execute(segments.insert().values(**row))
         client = TestClient(service.app, base_url="http://127.0.0.1:18262")
         html = client.get(TL).text  # 区間を指定しなければ最初の区間
-        assert 'class="is-gap"' not in html
         # 録画詳細のタブの中で、同じ録画の区間を切り替える（全体のコメントも選べる）
-        assert 'aria-current="page">タイムライン' in html
         assert f'href="{TL}?seg={"c" * 32}">区間2</a>' in html
         assert f'href="{TL}?seg={"b" * 32}" aria-current="page">区間1</a>' in html
-        assert f'href="{TL}?seg=all">全体のコメント</a>' in html
-        # 既定は閲覧。時刻補正のバー（1行・折りたたまない）と作業パネルは作業モードだけに出す。
-        # 右列は閲覧では選んだ行の詳細と区間のファイル（2026-12-15 AB-1 lite）
-        assert 'data-viewer-mode="browse" aria-pressed="true"' in html
-        assert '<form class="sync-bar work-only" id="sync-form-' in html and 'data-tool="sync"' not in html
-        assert 'class="card insp work-panel work-only" data-sample-panel=' in html
-        assert 'class="card insp insp-browse"' in html and "data-row-detail" in html and 'data-region="subtitle-files"' in html
-        assert 'data-insp-toggle aria-expanded="false" aria-controls="insp-' in html
-        assert 'data-work-tab="ass"' in html and 'data-work-tab="voice"' in html
-        assert 'data-sample-list="ass"' in html and 'data-sample-list="voice"' in html
-        # 発話行のチェックは作業モードの列だけ。コメント行には置かない
-        assert html.count('<input type="checkbox" data-sample-toggle=') == 6
-        # タイムバーは位置の移動だけで、再生はしない
-        assert f'href="{TL}?seg={"b" * 32}&amp;page_size=100&amp;at=1000#at"' in html
+        assert f'href="{TL}?seg=all">全体</a>' in html
+        # 既定は「読む」。右の列はコメントの密度・よく書き込む人・区間のファイル。
+        # 時刻補正・サンプル選択などの操作は「仕上げる」の手順だけに出す（Z3、2026-12-17）。
+        assert '>読む</a>' in html and f'aria-current="page">読む</a>' in html
+        assert 'data-region="tl-read"' in html and "区間1のファイル" in html
+        assert 'id="sync-form"' not in html and "data-sample-list" not in html and "data-sample-toggle" not in html
+        # 密度は位置の移動だけで、再生はしない（プレーヤーを置かない）
         assert "<video" not in html
-        for part, marker in (("", "status-chips"), ("sync", "sync-basis"), ("ext", "ext-ass-status-box"),
-                             ("voice", "voice-box"), ("candidates", "voice-box"), ("files", "filegrid")):
-            response = client.get(f"{TLP}/status?seg={'b' * 32}&part={part}")
-            assert response.status_code == 200 and marker in response.text
-        assert client.get(f"{TLP}/status?seg={'b' * 32}&part=x").status_code == 422
-        assert client.get(f"{TLP}/status?seg=all").status_code == 404
+        # 仕上げる：手順の一覧と、いまの手順の操作。発話行のチェックは拡張ASSと声の登録の手順だけ
+        ext = client.get(f"{TL}?seg={'b' * 32}&mode=finish&step=ext").text
+        assert 'class="nvv"' in ext and 'data-sample-list="ass"' in ext and 'data-skip-work' in ext
+        assert ext.count('data-sample-toggle') == 6
+        voice = client.get(f"{TL}?seg={'b' * 32}&mode=finish&step=voice").text
+        assert 'data-sample-list="voice"' in voice and 'data-sample-list="ass"' not in voice
+        sync = client.get(f"{TL}?seg={'b' * 32}&mode=finish&step=sync").text
+        assert 'id="sync-form"' in sync and "data-sample-toggle" not in sync
+        # 部分更新は区間の各領域を返し、知らない部分は 422
+        tlp = "/partials/timeline/" + "a" * 32
+        for part in ("rows", "status", "steps", "read", "sync", "ext", "cands", "voice", "out"):
+            assert client.get(f"{tlp}?seg={'b' * 32}&part={part}").status_code == 200
+        assert client.get(f"{tlp}?seg={'b' * 32}&part=x").status_code == 422
+        assert client.get(f"{tlp}?seg=all&part=status").text == ""
         second = client.get(f"{TL}?seg={'c' * 32}").text
         assert f'href="{TL}?seg={"c" * 32}" aria-current="page">区間2</a>' in second
     finally:
