@@ -175,9 +175,9 @@ def test_logs_page_filters_by_local_time(tmp_path):
         # 重要度の切替：DEBUG は「デバッグ」と書く（「詳細」は行の展開や詳細設定と紛れるため使わない）
         assert ">デバッグ</a>" in page.text and ">詳細</a>" not in page.text
         assert 'type="datetime-local"' not in page.text
-        assert page.text.count('data-dt-field') == 2
-        assert page.text.count('href="#i-calendar"') == 2
-        assert ">カレンダー</button>" not in page.text
+        # 開始・終了は西暦の YYYY/MM/DD HH:MM:SS の文字欄（ブラウザ標準の日時選択は和暦を出すため使わない）
+        assert page.text.count('placeholder="YYYY/MM/DD HH:MM:SS"') == 2
+        assert 'id="lg-from" name="date_from" type="text"' in page.text and 'id="lg-to" name="date_to" type="text"' in page.text
         assert 'value="2026/11/02 10:00:45"' in page.text
         assert "at-second" in page.text
         assert "before-second" not in page.text
@@ -200,8 +200,9 @@ def test_logs_page_filters_by_local_time(tmp_path):
         assert "own-session" not in client.get(f"/recordings/{sid}/logs", params={"level": "ERROR"}).text
         partial = client.get("/partials/logs", params={"session": sid}).text
         assert "own-session" in partial and "other-session" not in partial
-        # 位置の列（2026-12-15）：区間が無ければ「—」。区間の開始時刻を引いて区間N H:MM:SS とし、押すとその位置のタイムラインを開く。
-        assert "<th scope=\"col\">位置</th>" in own.text and 'aria-label="区間の外">—</span>' in own.text
+        # 位置の列（2026-12-15）：区間が無ければ「—」。区間の開始時刻を引いて区間N H:MM:SS とし、詳細からその位置の字幕を開く。
+        assert '<div class="lgr h pos" aria-hidden="true"><span>時刻</span><span>レベル</span><span>出力元</span><span>位置</span><span>内容</span></div>' in own.text
+        assert '<span class="src">fixture</span><span class="num">—</span>' in own.text
         part = "d" * 32
         with engine.begin() as conn:
             conn.execute(segments.insert().values(
@@ -210,41 +211,42 @@ def test_logs_page_filters_by_local_time(tmp_path):
             ))
         own = client.get(f"/recordings/{sid}/logs").text
         timeline = f"/recordings/{sid}/timeline?seg={part}&amp;at=107000#at"
-        assert f'<a class="btn btn-xs num" href="{timeline}" aria-label="区間1 0:01:47 のタイムラインを開く">区間1 0:01:47</a>' in own
-        # 行は展開せず、右列に写す詳細（日時・位置・原文と「この位置を開く」「前後のログ」）を行内に隠して持つ
-        assert "data-log-view" in own and "data-row-detail" in own and '<details class="log-entry"' not in own
-        assert ">この位置を開く</a>" in own and 'href="/system/logs?date_from=2026%2F11%2F02+09%3A58%3A47&amp;date_to=2026%2F11%2F02+10%3A02%3A47"' in own
+        assert '<span class="src">fixture</span><span class="num">区間1 0:01:47</span>' in own
+        # 行は展開せず、右の詳細に写す中身（日時・位置・原文と「この位置を開く」「前後のログ」）を行ごとに隠して持つ
+        assert "data-log-view" in own and 'data-log-pick="' in own and '<div class="ldet" hidden>' in own
+        assert f'<a class="btn sm" href="{timeline}">この位置を開く</a>' in own
+        assert 'href="/system/logs?date_from=2026%2F11%2F02+09%3A58%3A47&amp;date_to=2026%2F11%2F02+10%3A02%3A47"' in own and ">前後のログ</a>" in own
         assert "<dt>位置</dt><dd class=\"num\">区間1 0:01:47</dd>" in own
-        # システムのログタブは従来どおり4列で行内に展開する
+        # システムのログは位置の列を持たず、同じ右の詳細を使う（Z3）
         system = client.get("/system/logs").text
-        assert "<th scope=\"col\">位置</th>" not in system and '<details class="log-entry"' in system
+        assert '<div class="lgr h" aria-hidden="true">' in system and "<dt>位置</dt>" not in system and "この位置を開く" not in system
         with engine.begin() as conn:
             conn.execute(segments.delete().where(segments.c.id == part))
         # 0件の案内の操作はボタン（文字リンクにしない。2026-12-15 操作の規則）
         empty = client.get(f"/recordings/{sid}/logs", params={"level": "ERROR"}).text
         assert "この録画に関するログは見つかりません" in empty
-        assert f'<a class="btn btn-sm" href="/recordings/{sid}/logs">条件を解除</a>' in empty
+        assert f'<a class="btn sm" href="/recordings/{sid}/logs">条件を解除</a>' in empty
         beyond = client.get("/system/logs", params={"page": 99}).text
-        assert '<a class="btn btn-sm" href="/system/logs?' in beyond and ">最後のページを表示</a>" in beyond
+        assert '<a class="btn sm" href="/system/logs?' in beyond and ">最後のページを表示</a>" in beyond
         assert client.get("/partials/logs", params={"session": "not-a-session"}).status_code == 422
         assert client.get(f"/recordings/{'c' * 32}/logs").status_code == 404
         assert "other-session" in client.get("/system/logs").text  # システムのログは全件
         recordings = client.get("/recordings", params={"date_from": "2026/11/02", "date_to": "2026-11-02"})
         assert recordings.status_code == 200
-        assert recordings.text.count('data-dt-field="date"') == 2
+        assert recordings.text.count('placeholder="YYYY/MM/DD"') == 2
         assert recordings.text.count('value="2026/11/02"') == 2
         assert 'type="date"' not in recordings.text
         assert client.get("/recordings", params={"date_from": "2026-11-02T10:00:45"}).status_code == 422
         search = client.get("/search", params={"date_from": "2026/11/02", "date_to": "2026-11-02"})
         assert search.status_code == 200
-        assert search.text.count('data-dt-field="date"') == 2
+        assert search.text.count('placeholder="YYYY/MM/DD"') == 2
         assert search.text.count('value="2026/11/02"') == 2
         assert 'type="date"' not in search.text
         original = client.get(f"/recordings/{sid}/timeline", params={"seg": "all", "date_from": "2026/11/02"})
         assert original.status_code == 200
-        assert 'aria-label="コメントの絞り込み"' in original.text  # 区間の無い録画は全体のコメントだけを示す
-        assert 'class="seg seg-parts"' not in original.text
-        assert original.text.count('data-dt-field="date"') == 2
+        # 区間の無い録画は全体のコメントだけを示し、受信日で絞れる
+        assert 'name="author_mode"' in original.text and 'aria-label="区間"' not in original.text
+        assert original.text.count('placeholder="YYYY/MM/DD"') == 2
         assert 'value="2026/11/02"' in original.text
         assert 'type="date"' not in original.text
     finally:

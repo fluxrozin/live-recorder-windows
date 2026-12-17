@@ -177,10 +177,10 @@ def test_recording_root_is_chosen_with_a_folder_dialog(tmp_path, monkeypatch):
         headers = {"X-CSRF-Token": service.csrf, "Origin": "http://127.0.0.1:18277"}
         page = client.get("/settings")
         assert page.status_code == 200
-        assert 'data-browse-folder' in page.text
+        # 保存先は読み取り専用の欄と「参照…」（フォルダ選択ダイアログ）だけで変える
+        assert '<button type="button" class="btn sm" data-browse aria-controls="f-paths-recording_root">参照…</button>' in page.text
         assert 'data-kind="path"' in page.text
         assert "readonly" in page.text
-        assert "フォルダを選択" in page.text
 
         missing = client.post("/api/v1/settings/recording-root/browse", headers=headers, json={"initial": r"..\secret"})
         assert missing.status_code == 200
@@ -263,20 +263,20 @@ def test_settings_page_applies_the_selected_folder(tmp_path):
                 page.goto(f"{base}/settings", wait_until="domcontentloaded")
                 field = page.locator('[data-key="paths.recording_root"]')
                 expect(field).to_have_attribute("readonly", "")
-                browse = page.locator("[data-browse-folder][aria-controls='f-paths-recording_root']")
-                expect(browse).to_have_attribute("aria-label", "フォルダを選択")
-                expect(browse).to_have_text("")
-                inside = page.evaluate("""() => {
+                browse = page.locator("[data-browse][aria-controls='f-paths-recording_root']")
+                expect(browse).to_have_text("参照…")
+                # ボタンは欄の右に並ぶ（同じ行）
+                beside = page.evaluate("""() => {
                   const field = document.querySelector('[data-key="paths.recording_root"]');
-                  const button = document.querySelector("[data-browse-folder][aria-controls='f-paths-recording_root']");
+                  const button = document.querySelector("[data-browse][aria-controls='f-paths-recording_root']");
                   const a = field.getBoundingClientRect();
                   const b = button.getBoundingClientRect();
-                  return b.left >= a.left && b.right <= a.right + 1 && b.top >= a.top && b.bottom <= a.bottom + 1;
+                  return b.left >= a.right - 1 && b.top < a.bottom && b.bottom > a.top;
                 }""")
-                assert inside
+                assert beside
                 browse.click()
                 expect(field).to_have_value(str(chosen))
-                expect(page.locator("#save-text")).to_have_text("未保存 1件")
+                expect(page.locator("#save-text")).to_have_text("未保存の変更 1件")
                 expect(page.locator("#save")).to_be_enabled()
                 page.set_viewport_size({"width": 390, "height": 800})
                 assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")

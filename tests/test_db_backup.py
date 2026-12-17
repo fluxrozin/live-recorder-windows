@@ -144,7 +144,10 @@ def test_web_backup_now_stage_and_cancel_restore(tmp_path):
         assert staged.status_code == 202
         health = client.get("/api/v1/health").json()
         assert health["maintenance_pending"] is True and health["maintenance_kind"] == "restore"
-        assert "復元を待っています" in client.get("/partials/system/storage").text
+        # 保守の部分更新：復元の待ちを示し、取り消せる。待ちの間は戻すボタンを押せない
+        maint = client.get("/partials/system/maintenance").text
+        assert "復元を待っています" in maint and 'id="backup-restore-cancel"' in maint
+        assert re.search(rf'data-backup-restore="{re.escape(name)}" data-selection="[0-9a-f]{{64}}" data-label="[^"]*" disabled>', maint)
         # 復元の実行待ちの間は新しいバックアップを取らない（自動も手動も）
         assert service.run_backup(automatic=True) is None
         assert client.post("/api/v1/backups", headers=headers).status_code == 409
@@ -505,7 +508,8 @@ def test_same_file_attributes_cannot_reuse_a_restore_selection(tmp_path):
         def select(streamer_count):
             page = client.get("/system").text
             button = rf'data-backup-restore="{re.escape(name)}" data-selection="([0-9a-f]{{64}})"'
-            match = re.search(rf'<td class="num">{streamer_count}</td>\s*<td><button [^>]*?{button}', page)
+            # 表の列：作成日時・サイズ・録画・配信者・操作。配信者の件数で候補を見分ける
+            match = re.search(rf'<td class="rt num">{streamer_count}</td>\s*<td class="rt"><button [^>]*?{button}', page)
             assert match is not None
             return {"name": name, "selection": match[1]}
 

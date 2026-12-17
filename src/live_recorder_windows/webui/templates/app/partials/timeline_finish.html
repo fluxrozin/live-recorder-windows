@@ -40,8 +40,10 @@
   <p class="note" data-cannot-reason hidden></p>
 </div>
 <div class="wf">
-  {% if multi %}<button type="button" class="btn" data-generate-extended-ass data-segment-no="{{ seg.segment_no }}" disabled>区間{{ seg.segment_no }}だけ</button>
-  <button type="button" class="btn pri" data-generate-extended-ass data-all-segments disabled>全{{ siblings|length }}区間を作成</button>
+  {# 同じ録画のほかの区間に拡張ASSが無いときだけ、全区間の作成を主ボタンにする（timeline.js も状態の data-ext-recommend-all で切り替える） #}
+  {% set recommend_all = multi and ext_coverage.missing|rejectattr("id", "equalto", segment_id)|list|length > 0 %}
+  {% if multi %}<button type="button" class="btn{{ '' if recommend_all else ' pri' }}" data-generate-extended-ass data-segment-no="{{ seg.segment_no }}" disabled>区間{{ seg.segment_no }}だけ</button>
+  <button type="button" class="btn{{ ' pri' if recommend_all }}" data-generate-extended-ass data-all-segments disabled>全{{ siblings|length }}区間を作成</button>
   {% else %}<button type="button" class="btn pri" data-generate-extended-ass disabled>{{ "選んだサンプルで作り直す" if pub.exists else "選んだサンプルで作成" }}</button>{% endif %}
   <button type="button" class="btn" data-cancel-extended-ass="{{ segment_id }}" hidden>生成を中止</button>
   <button type="button" class="btn sub" data-sample-clear disabled>すべて外す</button>

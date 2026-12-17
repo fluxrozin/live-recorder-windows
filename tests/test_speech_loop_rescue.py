@@ -436,31 +436,37 @@ def test_recording_pages_point_out_segments_without_extended_ass(tmp_path):
         video, _generation = _seed_recording(engine, recording, session_id=SID, segment_id=SEG1)
         _add_segment(engine, recording, SEG2, 2)
         client = TestClient(service.app, base_url="http://127.0.0.1:18341")
-        status = f"/partials/recordings/{SID}/timeline/status?seg={SEG1}"
+        ext = f"/recordings/{SID}/timeline?mode=finish&step=ext&seg="
+        status = f"/partials/timeline/{SID}?part=status&mode=finish&step=ext&seg="
+        def only(no, tone=""):
+            return f'<button type="button" class="btn{tone}" data-generate-extended-ass data-segment-no="{no}" disabled>区間{no}だけ</button>'
 
-        # どの区間にも無い間は、残っている案内は出さず、作成欄で全区間をすすめる。
+        def every(tone=""):
+            return f'<button type="button" class="btn{tone}" data-generate-extended-ass data-all-segments disabled>全2区間を作成</button>'
+
+        # どの区間にも無い間は、残っている案内は出さず、作成の主ボタンを全区間にする（説明の文は置かない）。
         assert "拡張ASSのない区間" not in client.get(f"/recordings/{SID}").text
-        assert 'data-recommend-all="true"' in client.get(status + "&part=ext").text
-        page = client.get(f"/recordings/{SID}/timeline?seg={SEG1}").text
-        assert 'btn btn-sm btn-primary" data-generate-extended-ass="' + SEG1 + '" data-all-segments="1"' in page
-        # 説明の文は置かず、主ボタンの強調と「区間Nだけ」の短い名前で示す（2026-12-15 AB-1 lite）
-        assert 'data-recommend-all-hint' not in page
-        assert '<button type="button" class="btn btn-sm" data-generate-extended-ass="' + SEG1 + '" data-segment-no="1" data-only-segment' in page
-        assert '>区間1だけ</button>' in page and '>全2区間を作成</button>' in page
+        assert 'data-ext-recommend-all="1"' in client.get(status + SEG1).text
+        page = client.get(ext + SEG1).text
+        assert only(1) in page and every(" pri") in page
+        assert "拡張ASSなし：" not in page
 
         with engine.begin() as connection:
             connection.execute(segments.update().where(segments.c.id == SEG1).values(
                 ass_kind="extended", ass_path=str(video.with_suffix(".ass")),
             ))
         detail = client.get(f"/recordings/{SID}").text
-        # 概要は「次の操作」で残りの区間を示し、作業パネル（拡張ASSのタブ）へ案内する（2026-12-15 AB 共通）
+        # 概要は「次の操作」で残りの区間を示し、仕上げるの拡張ASSの手順へ案内する（Z3）
         assert "区間2に拡張ASSがありません。区間1のサンプルで全2区間を作成できます。" in detail
-        assert f'data-open-work href="/recordings/{SID}/timeline?seg={SEG1}"' in detail
-        # 右列の「区間Nのファイル」で残りの区間を示す
-        assert "拡張ASSなし：区間2" in client.get(status + "&part=files").text
-        assert 'data-recommend-all="true"' in client.get(status + "&part=ext").text
-        # 残りが自区間だけのときは、全区間はすすめない。
-        other = f"/partials/recordings/{SID}/timeline/status?seg={SEG2}&part=ext"
-        assert 'data-recommend-all="false"' in client.get(other).text
+        assert f'href="/recordings/{SID}/timeline?seg={SEG1}&amp;mode=finish&amp;step=ext">字幕で確認</a>' in detail
+        assert f'href="/recordings/{SID}/timeline?seg={SEG2}&amp;mode=finish&amp;step=ext">拡張を作成</a>' in detail
+        # 拡張ASSの手順で残りの区間を示す
+        page = client.get(ext + SEG1).text
+        assert "拡張ASSなし：区間2" in page and every(" pri") in page
+        assert 'data-ext-recommend-all="1"' in client.get(status + SEG1).text
+        # 残りが自区間だけのときは、全区間はすすめない（主ボタンは「区間2だけ」）。
+        page = client.get(ext + SEG2).text
+        assert only(2, " pri") in page and every() in page
+        assert 'data-ext-recommend-all="0"' in client.get(status + SEG2).text
     finally:
         engine.dispose()
