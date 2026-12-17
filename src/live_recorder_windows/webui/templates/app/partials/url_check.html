@@ -1,0 +1,11 @@
+{% import "app/components/ui.html" as ui %}
+{# URLから録画：貼ったURLの判定。解析だけで、配信の有無は確かめない。録画中なら開始ボタンを止める（data-block）。 #}
+{% if check %}
+{% if check.error %}
+<div class="ib warn" data-url-check><span class="ib-i" aria-hidden="true">!</span><span class="ib-d">{{ check.error }}</span></div>
+{% elif check.live %}
+<div class="ib info" data-url-check data-block><span class="ib-i" aria-hidden="true">i</span><span class="ib-d">{{ check.service }}・@{{ check.account }}{% if check.registered %}（登録済み{% if check.name %}：{{ check.name }}{% endif %}）{% endif %}は<b>{{ "停止の途中" if check.stopping else "いま録画中" }}</b>です。同じ配信は二重に録画しません。<a href="/recordings/{{ check.live }}">録画を開く</a></span></div>
+{% else %}
+<div class="ib info" data-url-check><span class="ib-i" aria-hidden="true">i</span><span class="ib-d">{{ check.service }}・@{{ check.account }}{% if check.registered %}（登録済み{% if check.name %}：{{ check.name }}{% endif %}）{% else %}（未登録・この録画だけ取得します）{% endif %}</span></div>
+{% endif %}
+{% endif %}

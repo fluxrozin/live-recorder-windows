@@ -1,7 +1,7 @@
 """画面サーバー層（ゼロベース再設計 R1）：HTMLのページと部分更新（/partials/*）。
 
 JSON・SSE・業務の API は web.py のまま。ここは presenters が返す素のデータをテンプレートへ渡すだけにする。
-録画の詳細・タイムライン・ログは S6 まで旧ページ（web.py）を使う。
+字幕（タイムライン）は S6 の後半まで旧ページ（web.py）を使う。
 """
 
 from __future__ import annotations
@@ -11,6 +11,8 @@ import asyncio
 from fastapi import Request
 from fastapi.responses import HTMLResponse
 
+from ..recorder import SERVICE_LABEL
+from ..streamers import StreamerError, parse_instant_url
 from .presenters import detail, home, logs, recordings, search, settings, shell, streamers, system
 
 PLACEHOLDERS: dict = {}
@@ -40,6 +42,7 @@ class Pages:
             "/recordings/{session_id}/logs": self.recording_logs_page,
             "/partials/recordings/{session_id}": self.partial_recording,
             "/partials/recordings/{session_id}/head": self.partial_recording_head,
+            "/partials/url-check": self.partial_url_check,
             "/partials/shell/nav": self.partial_nav,
             "/partials/shell/dock": self.partial_dock,
             "/partials/dashboard/{region}": self.partial_home,
@@ -52,6 +55,25 @@ class Pages:
             routes[path] = self._placeholder(path)
         for path, handler in routes.items():
             web.service.app.add_api_route(path, handler, methods=["GET"], response_class=HTMLResponse)
+
+    async def partial_url_check(self, request: Request):
+        """URLから録画：貼ったURLのサービス・配信者・登録の有無・録画中かを示す（解析だけで通信しない）。"""
+        url = (request.query_params.get("url") or "").strip()
+        check = None
+        if url:
+            rec = self.web.recorder
+            try:
+                platform, account, _ = parse_instant_url(url, dedicated=rec.target.dedicated)
+            except StreamerError as exc:
+                check = {"error": exc.message}
+            else:
+                names = await asyncio.to_thread(recordings.display_names, self.web)
+                with rec.lock:
+                    live = next((s for s in rec.active.values() if s.platform == platform and s.account == account), None)
+                check = {"service": SERVICE_LABEL.get(platform, platform), "account": account,
+                         "registered": (platform, account) in names, "name": names.get((platform, account)) or "",
+                         "live": live.id if live else "", "stopping": bool(live and live.stopping)}
+        return self.web.render("app/partials/url_check.html", check=check)
 
     # ------------------------------------------------------------ 共通
     def page(self, name: str, active: str | None, title: str, *, page_title: str | None = None, status: int = 200,

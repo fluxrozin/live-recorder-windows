@@ -433,7 +433,9 @@ def test_setup_api_status_prepare_cancel_and_consent_persistence(tmp_path, monke
         body = st.json()
         assert body["policy"]["consent_completed"] is False
         assert {p["id"] for p in body["packs"]} == {"speech_core", "alignment"}
-        assert "まとめて準備" in client.get("/").text
+        # Z3 のホーム：「はじめに」の手順に「準備を始める」（基本パックをまとめて準備）と設定のモデルの節への導線を置く
+        home_html = client.get("/").text
+        assert "準備を始める" in home_html and "data-setup-prepare=" in home_html
         assert "AI機能の準備・モデル" in client.get("/settings").text
 
         # allow_download=False の間は 409 で拒否

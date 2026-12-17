@@ -111,8 +111,24 @@ export async function startInstant(url, { err, existing, submit }) {
 function instantRecording() {
   const dialog = document.getElementById("url-dialog");
   const form = document.getElementById("url-form");
+  const input = document.getElementById("url-input");
+  const box = document.getElementById("url-check");
+  const submit = document.getElementById("url-submit");
+  let timer = 0, seq = 0;
+  // 入力の区切りで URL を判定し、サービス・配信者・登録の有無・録画中かを示す（解析だけで通信しない）。
+  async function checkUrl() {
+    const n = ++seq, url = input.value.trim();
+    let html = "";
+    if (url) { try { const r = await fetch(`/partials/url-check?url=${encodeURIComponent(url)}`); if (r.ok) html = await r.text(); } catch { /* 判定なしで続ける */ } }
+    if (n !== seq || !box) return;
+    box.innerHTML = html;
+    submit.disabled = !!box.querySelector("[data-block]");
+  }
+  input?.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(checkUrl, 300); });
+  form?.addEventListener("reset", () => { if (box) box.innerHTML = ""; submit.disabled = false; });
   form?.addEventListener("submit", async (event) => {
     event.preventDefault();
+    if (submit.disabled) return;
     const ok = await startInstant($("#url-input").value.trim(), { err: $("#url-err"), existing: $("#url-existing"), submit: $("#url-submit") });
     if (ok) { form.reset(); dialog.close(""); }
   });
