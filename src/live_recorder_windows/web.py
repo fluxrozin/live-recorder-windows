@@ -26,7 +26,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, FileSystemLoader, pass_context, select_autoescape
 
-from . import __version__, comment_stats, health
+from . import comment_stats, health
 from . import maintenance as maint_svc
 from . import retitle as retitle_svc
 from . import settings_meta as meta
@@ -43,12 +43,11 @@ from .logs import LOG_ORIGINS, read_logs
 from .media_ops import srt_generation
 from .monitor import max_patrol_interval_seconds
 from .reasons import LOG_HINT, stored_reason_label
-from .recorder import METRICS_INTERVAL_MS, MODE_LABEL, REQUEST_ID, SERVICE_LABEL, Rejected, recording_activity_label
+from .recorder import MODE_LABEL, REQUEST_ID, SERVICE_LABEL, Rejected
 from .runtime import Busy
-from .secrets_env import ALL_LABELS, LABELS, SPEECH_LABELS, SecretEnvironmentLocked, SecretUnavailable
-from .speech_quality import REVIEW_LOW_LOGPROB
+from .secrets_env import ALL_LABELS, LABELS, SecretEnvironmentLocked, SecretUnavailable
 from .stream_quality import reconnect_label
-from .streamers import StreamerError, avatar_mark
+from .streamers import StreamerError
 from .subtitles import (
     EXTENDED_ASS_SAMPLE_SHORT_MS,
     TIMELINE_KINDS,
@@ -97,11 +96,6 @@ DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 LOG_WHEN_RE = re.compile(
     r"(?P<y>\d{4})[-/](?P<m>\d{2})[-/](?P<d>\d{2})(?:[T ](?P<h>\d{2}):(?P<min>\d{2})(?::(?P<s>\d{2}))?)?"
 )
-# 主要ナビ6項目（UI§3.1）。キーは現在地の判定とアイコン（#i-{key}）を兼ねる。
-NAV = [
-    ("/", "home", "ホーム"), ("/streamers", "users", "配信者"), ("/recordings", "film", "録画"),
-    ("/search", "search", "検索"), ("/system", "pulse", "システム"), ("/settings", "gear", "設定"),
-]
 SRT_STATES = ("unexported", "pending", "running", "held", "valid", "none", "failed")
 ASS_STATES = ("pending", "running", "blocked", "failed", "completed", "partial", "empty")
 SPEECH_STATES = ("needs_transcription", "pending", "running", "blocked", "failed", "completed", "empty")
@@ -904,45 +898,24 @@ class Web:
         )
         self.env.filters["who"] = self.who
         self.env.filters["elapsed"] = elapsed_label
-        self.env.filters["watch_url"] = watch_url
         self.env.globals["author_modes"] = AUTHOR_MODES
         self.env.globals["wall_timing"] = segment_wall_timing
         self.env.globals["qs"] = lambda params, **extra: urlencode({k: v for k, v in {**params, **extra}.items() if v is not None and v != ""})
-        self.env.globals["avatar_mark"] = avatar_mark
-        self.env.globals["monitor_badge"] = monitor_badge
-        self.env.globals["sub_matrix"] = subtitle_matrix
         self.env.globals["sub_cell"] = subtitle_kind_cell
         self.env.globals["srt_sources"] = srt_sources
         self.env.globals["srt_output_cell"] = srt_output_cell
         self.env.globals["srt_generation"] = srt_generation
         self.env.globals["extended_ass_generation"] = extended_ass_generation
-        self.env.globals["review_low_logprob"] = REVIEW_LOW_LOGPROB
-        self.env.globals["health_services"] = health_services
         self.env.filters["dt_recent"] = self.dt_recent
         app = service.app
         # 新しい画面（webui/pages.py）の ES モジュールは相対 import で読み合うため、版ごとの URL から配る。
         app.mount(f"/static/v-{self.asset_v}", StaticFiles(directory=ROOT / "static"), name="static-versioned")
         app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
-        # ホーム・配信者・設定と、S6 で作り直す録画・検索・システムの入口は webui/pages.py（ゼロベース再設計 R1）。
+        # 画面と部分更新はすべて webui/pages.py（ゼロベース再設計 R1）。ここは SSE・ライブ計測・API の経路だけを登録する。
         from .webui.pages import Pages
         self.pages = Pages(self)
         for path, handler in {
-            "/recordings/{session_id}/timeline": self.recording_timeline,
-            "/recordings/{session_id}/logs": self.recording_logs,
-            "/system/logs": self.logs_page,
-            "/recordings/{session_id}": self.recording_detail,
             "/partials/live-metrics": self.partial_live_metrics,
-            "/partials/shell/side": self.partial_shell_side,
-            "/partials/recordings": self.partial_recordings,
-            "/partials/recordings/{session_id}": self.partial_recording_detail,
-            "/partials/search": self.partial_subtitle_search,
-            "/partials/recordings/{session_id}/timeline": self.partial_timeline,
-            "/partials/recordings/{session_id}/timeline/status": self.partial_timeline_status,
-            "/partials/system": self.partial_system,
-            "/partials/system/resources": self.partial_system_resources,
-            "/partials/system/storage": self.partial_system_storage,
-            "/partials/system/config": self.partial_system_config,
-            "/partials/logs": self.partial_logs,
             "/api/v1/events": self.events_stream,
             "/api/v1/dashboard": self.api_dashboard, "/api/v1/system": self.api_system,
             "/api/v1/sessions": self.api_sessions, "/api/v1/sessions/{session_id}": self.api_session,
@@ -1171,28 +1144,6 @@ class Web:
         self._shell_capacity_cache = (key, cap)
         self._shell_capacity_expires = now + self.settings["maintenance"]["disk_check_interval_seconds"]
         return cap
-
-    async def partial_shell_side(self):
-        """サイドバーの保存先メーターとナビの件数。録画・配信者・保存先の変化で読み直す。"""
-        return self.render("_side_meter.html", nav_counts=self.nav_counts(), shell_capacity=self.shell_capacity())
-
-    def frame(self, active: str | None, title: str, crumbs=None, page_title: str | None = None, narrow: bool = False, **extra):
-        s = self.settings
-        processing_active, processing_label = self.service.processing_status()
-        active_rows = self.recorder.active_rows()
-        return dict(
-            nav=NAV, nav_counts=self.nav_counts(), shell_capacity=self.shell_capacity(),
-            active=active, title=title, page_title=page_title, crumbs=crumbs or [], narrow=narrow,
-            font=s["web"]["display_font"], csrf=self.service.csrf, v=self.asset_v,
-            slow=s["web"]["refresh_slow_ms"], metrics=METRICS_INTERVAL_MS,
-            reconnect=s["web"]["sse"]["reconnect_interval_ms"], timeout=s["web"]["sse"]["heartbeat_timeout_seconds"],
-            rec_count=sum(row["receiving"] for row in active_rows), recording_activity_label=recording_activity_label(active_rows),
-            processing_active=processing_active, processing_label=processing_label,
-            observed=self.dt(datetime.now(UTC), "%H:%M:%S"), port=s["server"]["web_port"],
-            app_version=__version__, timezone=s["web"]["display_timezone"],
-            dedicated=self.service.target.dedicated,
-            **extra,
-        )
 
     def _filter_platforms(self) -> tuple[str, ...]:
         """通常運用のサービス絞り込みは TikTok とツイキャス。ローカル試験入力は専用試験対象だけ。"""
@@ -1764,27 +1715,6 @@ class Web:
             day["live"] = day["live"] or row.get("live", False)
         return days
 
-    async def dashboard(self, request: Request):
-        summary = await self.dashboard_diagnostics()
-        history, _ = self._history_for_table(1, 5, None, None)
-        # 稼働中の行と保存容量は、シェル・見出し・要対応で同じ値を使う。
-        activity = self.dashboard_activity()
-        frame = self.frame("home", "ホーム")
-        return self.render("dashboard.html", **frame, **activity, head=self.home_head(activity),
-                           attention=self.home_attention(summary, activity, frame["shell_capacity"]), history=history)
-
-    async def partial(self, region: str, request: Request):
-        if region not in {"head", "sessions", "attention", "history"}:
-            return self.error_page(404, "領域が見つかりません")
-        if region == "head":
-            return self.render("_dash_head.html", head=self.home_head())
-        if region == "attention":
-            return self.render("_dash_attention.html", attention=self.home_attention(await self.dashboard_diagnostics()))
-        if region == "history":
-            history, _ = self._history_for_table(1, 5, None, None)
-            return self.render("_dash_history.html", history=history)
-        return self.render("_dash_sessions.html", **self.dashboard_activity())
-
     def partial_live_metrics(self):
         """稼働中のサイズとコメント件数だけ。バッジDOMは置き換えない。"""
         rows = self.recorder.active_rows()
@@ -1909,21 +1839,6 @@ class Web:
             "regulars": comment_stats.regulars(self.service.engine, row["platform"], row["normalized_id"]),
         }
 
-    async def streamer_detail_page(self, streamer_id: str, request: Request):
-        """配信者の直接URLは、その行を選んだ一覧（右の詳細パネル）を返す。"""
-        model = self._streamer_detail_model(streamer_id)
-        if model is None:
-            return self.error_page(404, "対象の配信者が見つかりません")
-        return self.render("streamers.html", **self.frame("users", "配信者", page_title=f"{model['r']['display_name']} | 配信者"),
-                           **self.streamers_model(request), panel=model)
-
-    async def partial_streamer_panel(self, streamer_id: str):
-        model = self._streamer_detail_model(streamer_id)
-        if model is None:
-            return HTMLResponse('<div class="empty-state"><b>この配信者は一覧にありません</b>'
-                                '<a href="/streamers">選択を外す</a></div>')
-        return self.render("_streamer_panel.html", **model)
-
     def _profile_model(self, profile_id: str) -> dict | None:
         if not VOICE_ID.fullmatch(profile_id):
             return None
@@ -1948,27 +1863,6 @@ class Web:
             ),
             "linkable": [row for row in listed if row["speaker_profile_id"] is None and row["id"] not in suggested],
         }
-
-    async def profile_page(self, profile_id: str, request: Request):
-        """配信者の直接URLは、一覧と右の配信者パネルを返す。"""
-        model = await asyncio.to_thread(self._profile_model, profile_id)
-        if model is None:
-            return self.error_page(404, "対象の配信者が見つかりません")
-        return self.render("streamers.html", **self.frame("users", "配信者", page_title=f"{model['p']['name']} | 配信者"),
-                           **self.streamers_model(request), panel=None, profile_panel=model)
-
-    async def partial_profile_panel(self, profile_id: str):
-        model = await asyncio.to_thread(self._profile_model, profile_id)
-        if model is None:
-            return HTMLResponse('<div class="empty-state"><b>この配信者はありません</b>'
-                                '<a href="/streamers">選択を外す</a></div>')
-        return self.render("_profile_panel.html", **model)
-
-    async def streamers_page(self, request: Request):
-        return self.render("streamers.html", **self.frame("users", "配信者"), **self.streamers_model(request), panel=None)
-
-    async def partial_streamers(self, request: Request):
-        return self.render("_streamers_table.html", **self.streamers_model(request))
 
     # ------------------------------------------------------------ 録画履歴
     def list_query(self, request: Request):
@@ -2043,15 +1937,6 @@ class Web:
             "broadcasters": [*self.profile_choices(), *self.broadcaster_choices(filters["account"])],
         }
 
-    async def recordings(self, request: Request):
-        return self.render(
-            "recordings.html", **self.frame("film", "録画"),
-            running=self.recorder.active_rows(), **self._recordings_model(request),
-        )
-
-    async def partial_recordings(self, request: Request):
-        return self.render("_rec_table.html", running=self.recorder.active_rows(), **self._recordings_model(request))
-
     @staticmethod
     def _recording_files(detail: dict) -> None:
         """ファイル表の実体を個別に照合する。旧版で保存日時が不明なら更新日時だけを示す。"""
@@ -2105,45 +1990,6 @@ class Web:
         if not any(part["state"] == "valid" for part in detail["segments"]):
             return None
         return comment_stats.session_activity(self.service.engine, self.service.subtitles.settings, detail["id"])
-
-    async def recording_detail(self, session_id: str, request: Request):
-        detail = self.recorder.detail(session_id) if SESSION_ID.fullmatch(session_id) else None
-        if detail is None:
-            return self.error_page(404, "対象のセッションが見つかりません")
-        detail["archive"] = await asyncio.to_thread(maint_svc.archive_delete_status, self.service.target.control, detail)
-        _recording_quality(detail)
-        detail["retitle"] = await asyncio.to_thread(self.retitle_status, session_id)
-        await asyncio.to_thread(self._recording_files, detail)
-        detail["activity"] = await asyncio.to_thread(self._comment_activity, detail)
-        self._annotate_voice_detail(detail)
-        await self._recording_overview_extras(detail)
-        history_filters = self._history_filters(request) if "page" in request.query_params else None
-        return self.render(
-            "recording_detail.html", **self.frame("film", "録画", crumbs=[("録画", "/recordings")]),
-            s=detail, history_filters=history_filters, tab="overview",
-        )
-
-    async def partial_recording_detail(self, session_id: str, request: Request):
-        detail = self.recorder.detail(session_id) if SESSION_ID.fullmatch(session_id) else None
-        if detail is None:
-            if SESSION_ID.fullmatch(session_id):
-                phase = await asyncio.to_thread(maint_svc.archive_delete_phase, self.service.target.control, session_id)
-                if phase in {"started", "completed"}:
-                    if request.query_params.get("part") == "status":
-                        return HTMLResponse("")
-                    return self.render("_recording_removed.html", completed=phase == "completed")
-            raise Rejected(404, "対象のセッションが見つかりません")
-        detail["archive"] = await asyncio.to_thread(maint_svc.archive_delete_status, self.service.target.control, detail)
-        _recording_quality(detail)
-        if request.query_params.get("part") == "status":
-            detail["retitle"] = await asyncio.to_thread(self.retitle_status, session_id)
-            await self._recording_overview_extras(detail)
-            return self.render("_recording_status.html", s=detail, tab="overview")
-        await asyncio.to_thread(self._recording_files, detail)
-        detail["activity"] = await asyncio.to_thread(self._comment_activity, detail)
-        self._annotate_voice_detail(detail)
-        await self._recording_overview_extras(detail)
-        return self.render("_recording_detail_body.html", s=detail)
 
     async def _recording_overview_extras(self, detail: dict) -> None:
         """概要の「次の操作」と「関連ログ N件」。ログの件数は読み直しを抑えるため短い間だけ覚える。"""
@@ -2628,52 +2474,6 @@ class Web:
             raise Rejected(404, "対象の録画区間が見つかりません")
         return {**model, "mode": "segment", "parts": parts, "seg": seg}
 
-    async def recording_timeline(self, session_id: str, request: Request):
-        detail = self.recorder.detail(session_id) if SESSION_ID.fullmatch(session_id) else None
-        if detail is None:
-            return self.error_page(404, "対象のセッションが見つかりません")
-        model = await asyncio.to_thread(self._timeline_model, session_id, request, include_comment_count=True)
-        if model is None:
-            return self.error_page(404, "対象のセッションが見つかりません")
-        return self.render(
-            "recording_timeline.html", **self.frame("film", "録画", crumbs=[("録画", "/recordings")]),
-            **model, s=detail, tab="timeline", history_filters=None,
-        )
-
-    async def partial_timeline(self, session_id: str, request: Request):
-        model = await asyncio.to_thread(self._timeline_model, session_id, request)
-        if model is None:
-            raise Rejected(404, "対象のセッションが見つかりません")
-        if model["mode"] == "comments":
-            return self.render("_subtitle_session.html", **model)
-        return self.render("_subtitle_ext_events.html" if model["view"] == "extended" else "_subtitle_cues.html", **model)
-
-    async def partial_timeline_status(self, session_id: str, request: Request):
-        part = request.query_params.get("part") or ""
-        templates = {
-            "": "_subtitle_viewer_status.html", "sync": "_subtitle_sync_basis.html", "ext": "_subtitle_ext_status.html",
-            "voice": "_subtitle_voice_status.html", "candidates": "_subtitle_voice_candidates.html",
-            "files": "_subtitle_files.html",
-        }
-        if part not in templates:
-            raise Rejected(422, "表示の指定が不正です")
-        model = await asyncio.to_thread(
-            self._timeline_model, session_id, request, include_rows=(part == "sync"), include_comment_count=(part == ""),
-        )
-        if model is None:
-            raise Rejected(404, "対象のセッションが見つかりません")
-        if model["mode"] != "segment":
-            raise Rejected(404, "対象の録画区間が見つかりません")
-        return self.render(templates[part], **model)
-
-    async def subtitle_search_page(self, request: Request):
-        model = await asyncio.to_thread(self._search_comments, request)
-        return self.render("subtitle_search.html", **self.frame("search", "検索"), **model)
-
-    async def partial_subtitle_search(self, request: Request):
-        model = await asyncio.to_thread(self._search_comments, request)
-        return self.render("_subtitle_search.html", **model)
-
     # ------------------------------------------------------------ システム状態・ログ
     async def diagnostic_snapshot(self):
         async with self._diagnostic_lock:
@@ -2681,38 +2481,6 @@ class Web:
                 self._diagnostic_snapshot, _ = await asyncio.to_thread(maint_svc.diagnose, self.service.target)
                 self._diagnostic_expires = time.monotonic() + self.settings["maintenance"]["disk_check_interval_seconds"]
             return self._diagnostic_snapshot
-
-    async def system(self, request: Request):
-        diag_payload, resources, summary = await asyncio.gather(
-            self.diagnostic_snapshot(), asyncio.to_thread(self._resource_sample), self.dashboard_diagnostics(),
-        )
-        capacity = self.capacity()
-        return self.render(
-            "system.html", **self.frame("pulse", "システム"), sys=self.system_model(),
-            cap=capacity, capacity=capacity, summary=summary, failures=list(self.recorder.failures),
-            reconcile=self.service.reconciler.latest(),
-            migration=self.service.migrator.latest(), migration_pending=await asyncio.to_thread(self.service.migrator.pending),
-            diag=diag_payload, resources=resources, backup=await asyncio.to_thread(self.backup_model),
-        )
-
-    async def partial_system_resources(self, request: Request):
-        return self.render("_system_resources.html", resources=await asyncio.to_thread(self._resource_sample))
-
-    async def partial_system(self, request: Request):
-        diag_payload = await self.diagnostic_snapshot()
-        return self.render(
-            "_system_body.html", sys=self.system_model(), cap=self.capacity(),
-            failures=list(self.recorder.failures), diag=diag_payload,
-        )
-
-    async def partial_system_storage(self, request: Request):
-        capacity = self.capacity()
-        return self.render(
-            "_system_storage.html", sys=self.system_model(with_retry=False), capacity=capacity, summary=await self.dashboard_diagnostics(),
-            reconcile=self.service.reconciler.latest(),
-            migration=self.service.migrator.latest(), migration_pending=await asyncio.to_thread(self.service.migrator.pending),
-            backup=await asyncio.to_thread(self.backup_model),
-        )
 
     def backup_model(self) -> dict:
         """システム画面のDBバックアップ欄：保存先・世代一覧（要約付き）・直近の結果・復元の待ち状態。"""
@@ -2785,9 +2553,6 @@ class Web:
             self.service.events.notify("system")
         return {"cancelled": cancelled}
 
-    async def partial_system_config(self, request: Request):
-        return self.render("_system_config.html", sys=self.system_model(with_retry=False), diag=await self.diagnostic_snapshot())
-
     async def _logs_model(self, request: Request, session: str | None = None) -> dict:
         page, size = self._page_params(request)
         params = request.query_params
@@ -2843,24 +2608,6 @@ class Web:
             "page": page, "size": size, "pages": max(1, math.ceil(total / size)),
         }
 
-    async def logs_page(self, request: Request):
-        return self.render(
-            "logs.html", **self.frame("pulse", "ログ", crumbs=[("システム", "/system")]),
-            **(await self._logs_model(request, session="")),
-        )
-
-    async def recording_logs(self, session_id: str, request: Request):
-        detail = self.recorder.detail(session_id) if SESSION_ID.fullmatch(session_id) else None
-        if detail is None:
-            return self.error_page(404, "対象のセッションが見つかりません")
-        return self.render(
-            "recording_logs.html", **self.frame("film", "録画", crumbs=[("録画", "/recordings")]),
-            **(await self._logs_model(request, session=session_id)), s=detail, tab="logs", history_filters=None,
-        )
-
-    async def partial_logs(self, request: Request):
-        return self.render("_logs_table.html", **(await self._logs_model(request)))
-
     def error_page(self, status: int, message: str):
         return self.pages.page("error", None, "エラー", status=status, code=status, message=message)
 
@@ -2881,15 +2628,6 @@ class Web:
                          "choices": [(c, meta.CHOICE_LABELS.get(c, c)) for c in sorted(CHOICES.get(key, ()))],
                          "range": meta.range_of(key), "id": key.replace(".", "-"), "ident": key in meta.IDENTIFIER_KEYS})
         return {"revision": hashlib.sha256(raw).hexdigest(), "rows": rows}
-
-    async def settings_page(self, request: Request):
-        model = self.settings_model()
-        setup = self.service.models.setup_status()
-        return self.render(
-            "settings.html", **self.frame("gear", "設定", narrow=True), categories=meta.CATEGORIES,
-            secrets=self.secret_states(LABELS), speech_secrets=self.secret_states(SPEECH_LABELS),
-            models=setup["models"], setup=setup, model_notes=meta.MODEL_NOTES, **model,
-        )
 
     async def api_settings(self, request: Request):
         model = self.settings_model()

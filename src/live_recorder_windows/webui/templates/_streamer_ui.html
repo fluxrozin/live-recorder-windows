@@ -1,2 +1,0 @@
-{# 配信者の確認の失敗・配信不可・状態不明の短い理由（例「タイムアウト · 3回連続」）。一覧とアカウントパネルで同じ形。 #}
-{% macro check_reason(r) %}{{ r.last_error|probe_reason }}{% if (r.consecutive_failures or 0) > 1 %} · {{ r.consecutive_failures }}回連続{% endif %}{% endmacro %}
