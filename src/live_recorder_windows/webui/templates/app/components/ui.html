@@ -1,6 +1,9 @@
 {# 共通部品（Z3）。CSS クラスの対応はここだけに置き、presenters は状態のコードと表示名だけを返す。 #}
 {% macro icon(name, cls="") %}<svg class="ic{{ ' ' ~ cls if cls }}" aria-hidden="true" focusable="false"><use href="#i-{{ name }}"/></svg>{% endmacro %}
 
+{# 日付・日時の欄：西暦の文字欄と、横のカレンダー（components/datepick.js）。ブラウザ標準の日付選択は和暦を出しうるため使わない。 #}
+{% macro datefield(name, value, label, mode="date", id="", default="", cls="") %}<span class="dtf" data-dtpick="{{ mode }}"{% if default %} data-dt-default="{{ default }}"{% endif %}><input class="inp num{{ ' ' ~ cls if cls }}"{% if id %} id="{{ id }}"{% endif %} name="{{ name }}" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="{{ 'YYYY/MM/DD HH:MM:SS' if mode == 'datetime' else 'YYYY/MM/DD' }}" value="{{ value }}" aria-label="{{ label }}"><button type="button" class="btn sm ic dtf-b" aria-haspopup="dialog" aria-expanded="false" aria-label="{{ label }}のカレンダー" hidden>{{ icon("calendar") }}</button></span>{% endmacro %}
+
 {% macro avatar(av, size="") %}<span class="av c{{ av.color }}{{ ' ' ~ size if size }}" aria-hidden="true">{{ av.mark }}</span>{% endmacro %}
 
 {# 点＋1語のバッジ。tone：live・rec・cmt・ok・warn・err・idle・acc。pulse は録画中・配信中・収集中だけ。 #}

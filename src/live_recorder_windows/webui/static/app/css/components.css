@@ -234,3 +234,26 @@ pre.trace { margin: 0; padding: 10px 12px; border: 1px solid var(--stroke); bord
   .sc.g-rec, .sc.g-live { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
   .sc.g-rec > :first-child, .sc.g-live > :first-child { flex: 1 0 100%; min-width: 0; }
 }
+
+/* 日付・日時の欄とカレンダー（components/datepick.js）。年は西暦だけを出す */
+.dtf { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
+.dtf > .inp { flex: 1 1 auto; min-width: 0; }
+.pop-b .dtf { display: flex; margin-top: 4px; }
+.dtp { position: fixed; z-index: 40; width: min(296px, calc(100vw - 16px)); padding: 12px; border: 1px solid var(--stroke); border-radius: var(--r-c); background: var(--card); color: var(--ink); box-shadow: var(--shadow-pane); font-weight: 400; }
+.dtp[hidden] { display: none; }
+.dtp-h { display: flex; align-items: center; gap: 2px; margin-bottom: 8px; }
+.dtp-t { flex: 1; text-align: center; font-size: 14px; }
+.dtp-g { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.dtp-g th { padding: 2px 0 6px; color: var(--sub); font-size: 12px; font-weight: 600; }
+.dtp-g td { padding: 1px; text-align: center; }
+.dtp-d { width: 100%; height: 32px; border: 0; border-radius: var(--r-s); background: none; color: var(--ink); font: inherit; font-size: 13px; font-variant-numeric: tabular-nums; cursor: pointer; }
+.dtp-d:hover { background: var(--hover); }
+.dtp-d.out { color: var(--sub); }
+.dtp-d[aria-current="date"] { box-shadow: inset 0 0 0 1px var(--acc); }
+.dtp-d.on { background: var(--acc); color: #fff; }
+.dtp-d:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.dtp-tm { display: flex; align-items: center; gap: 4px; margin-top: 10px; }
+.dtp-tm .inp { width: 44px; text-align: center; }
+.dtp-f { display: flex; align-items: center; gap: 6px; margin-top: 10px; }
+.dtp-f .sp { flex: 1; }
+.dtp .ferr:empty { display: none; }

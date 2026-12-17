@@ -69,8 +69,8 @@
     <span class="search">{{ ui.icon("search") }}<input class="inp" name="q" type="search" value="{{ q }}" placeholder="本文で検索" aria-label="本文で検索"></span>
     <span class="search">{{ ui.icon("users") }}<input class="inp" name="author" type="search" value="{{ author }}" placeholder="名前・ID" aria-label="投稿者"></span>
     <select class="sel sm" name="author_mode" aria-label="投稿者の照合">{% for value, label in author_modes.items() %}<option value="{{ value }}"{{ ' selected' if author_mode == value }}>{{ label }}</option>{% endfor %}</select>
-    <input class="inp num sm" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="YYYY/MM/DD" name="date_from" value="{{ (date_from or '').replace('-', '/') }}" aria-label="受信日（から）">
-    <input class="inp num sm" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="YYYY/MM/DD" name="date_to" value="{{ (date_to or '').replace('-', '/') }}" aria-label="受信日（まで）">
+    {{ ui.datefield("date_from", (date_from or '').replace('-', '/'), "受信日（から）", cls="sm") }}
+    {{ ui.datefield("date_to", (date_to or '').replace('-', '/'), "受信日（まで）", cls="sm") }}
     <select class="sel sm" name="order" aria-label="時刻順"><option value="asc"{{ ' selected' if order == 'asc' }}>古い順</option><option value="desc"{{ ' selected' if order == 'desc' }}>新しい順</option></select>
     {% if q or author or date_from or date_to or order != "asc" %}<a class="btn sm sub" href="{{ tl }}{% if seg %}?seg={{ seg }}{% endif %}">条件を解除</a>{% endif %}
     {% endif %}

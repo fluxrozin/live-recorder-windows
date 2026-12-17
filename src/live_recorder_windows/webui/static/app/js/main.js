@@ -1,4 +1,5 @@
 // 入口：共通の仕組みを起動し、body[data-page] の画面モジュールを読み込む（ビルドなし ES modules）。
+import * as datepick from "./components/datepick.js";
 import * as interaction from "./core/interaction.js";
 import * as regions from "./core/regions.js";
 import * as sse from "./core/sse.js";
@@ -27,6 +28,7 @@ regions.onJson("live-metrics", (content) => {
 
 interaction.start();
 sse.start();
+datepick.start();
 
 const page = document.body.dataset.page;
 const PAGES = { home: "./pages/home.js", streamers: "./pages/streamers.js", settings: "./pages/settings.js", recordings: "./pages/recordings.js", search: "./pages/recordings.js", system: "./pages/system.js", logs: "./pages/system.js", recording: "./pages/recording.js", timeline: "./pages/timeline.js" };

@@ -16,8 +16,8 @@
       <summary class="btn">絞り込み</summary>
       <div class="pop-b">
         <label class="fld">投稿者の照合<select class="sel" name="author_mode">{% for v, l in found.author_modes %}<option value="{{ v }}"{{ ' selected' if v == p.author_mode }}>{{ l }}</option>{% endfor %}</select></label>
-        <label class="fld">開始日<input class="inp num" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="YYYY/MM/DD" name="date_from" value="{{ (p.date_from or '').replace('-', '/') }}"></label>
-        <label class="fld">終了日<input class="inp num" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="YYYY/MM/DD" name="date_to" value="{{ (p.date_to or '').replace('-', '/') }}"></label>
+        <div class="fld">開始日{{ ui.datefield("date_from", (p.date_from or '').replace('-', '/'), "開始日") }}</div>
+        <div class="fld">終了日{{ ui.datefield("date_to", (p.date_to or '').replace('-', '/'), "終了日") }}</div>
         <label class="fld">セッションID<input class="inp" type="search" name="session_id" value="{{ p.session_id }}"></label>
       </div>
     </details>

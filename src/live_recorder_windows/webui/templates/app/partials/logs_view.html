@@ -10,8 +10,8 @@
     <summary class="btn{{ ' on' if lg.extra }}">期間・出力元{% if lg.extra %} <span class="n">{{ lg.extra }}</span>{% endif %}</summary>
     <div class="pop-b">
       <label class="fld">出力元<input class="inp" id="lg-source" name="source" type="search" value="{{ lg.source }}" placeholder="ロガー名"></label>
-      <label class="fld">開始<input class="inp num" id="lg-from" name="date_from" type="text" autocomplete="off" spellcheck="false" placeholder="YYYY/MM/DD HH:MM:SS" value="{{ lg.date_from_input }}"></label>
-      <label class="fld">終了<input class="inp num" id="lg-to" name="date_to" type="text" autocomplete="off" spellcheck="false" placeholder="YYYY/MM/DD HH:MM:SS" value="{{ lg.date_to_input }}"></label>
+      <div class="fld">開始{{ ui.datefield("date_from", lg.date_from_input, "開始", "datetime", "lg-from") }}</div>
+      <div class="fld">終了{{ ui.datefield("date_to", lg.date_to_input, "終了", "datetime", "lg-to", "end") }}</div>
       <button type="submit" class="btn sm pri">適用</button>
     </div>
   </details>
