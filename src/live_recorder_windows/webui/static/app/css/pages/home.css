@@ -28,3 +28,11 @@
 }
 /* 受信待ちの経過（UI§5.5）：録画の状態の下に「最終書込から」など */
 .g-live .since { display: block; margin-top: 2px; color: var(--sub); font-size: 12px; }
+
+/* 見出し直下の最大監視間隔：既定は要約1行、開くとサービス別を同じ行に続ける */
+.mspan { display: inline; }
+.mspan summary { display: inline; cursor: pointer; color: var(--sub); }
+.mspan summary::-webkit-details-marker { display: none; }
+.mspan[open] summary { color: var(--text); }
+.mspan-b { margin-left: 8px; }
+.mspan-b > span + span::before { content: "・"; }

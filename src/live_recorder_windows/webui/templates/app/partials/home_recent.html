@@ -1,7 +1,7 @@
 {% import "app/components/ui.html" as ui %}
 {# 最近の録画：新しい順に5件。工程の丸で手を入れる録画が分かる（「次の操作」の列は置かない）。行全体が録画詳細へ。 #}
 <div class="sect">
-  <h2 id="recent-title">最近の録画<span class="h-r"><a class="btn sm sub" href="/recordings">すべての録画を表示</a></span></h2>
+  <h2 id="recent-title">最近の録画{% if recent %}<span class="h-r"><a class="btn sm sub" href="/recordings">すべての録画を表示</a></span>{% endif %}</h2>
   {% if recent %}
   <div class="colh g-rec" aria-hidden="true"><span>タイトル・配信者</span><span>開始</span><span class="r">長さ</span><span class="r">サイズ</span><span class="r">コメント</span><span title="録画・コメント・文字起こし・ASS・SRT">工程</span></div>
   <ul class="stack" aria-labelledby="recent-title">

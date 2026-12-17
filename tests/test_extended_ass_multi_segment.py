@@ -524,22 +524,26 @@ def test_browser_keeps_one_sample_list_across_segment_tabs(tmp_path, browser_por
                     route.fulfill(json={"queued": [], "skipped": []})
 
                 page.route("**/api/v1/segments/*/ass", capture)
-                base = f"http://127.0.0.1:{browser_port}/recordings/{SID}/timeline?seg="
+                # 拡張ASSのサンプルは「仕上げる」の拡張ASSの手順で選ぶ（Z3）
+                base = f"http://127.0.0.1:{browser_port}/recordings/{SID}/timeline?mode=finish&step=ext&seg="
 
                 def row(cue):
-                    return page.locator(f'.table-cues input[data-sample-toggle][data-cue="{cue}"]')
+                    return page.locator(f'ol.rows input[data-sample-toggle][data-cue="{cue}"]')
 
-                cards = page.locator('[data-sample-list="ass"] [data-sample-cue] strong')
-                page.goto(base + SEG1, wait_until="domcontentloaded")
-                page.get_by_role("button", name="作業", exact=True).click()
+                def open_segment(seg):
+                    page.goto(base + seg, wait_until="domcontentloaded")
+                    expect(page.locator("body[data-ready]")).to_have_count(1)
+
+                cards = page.locator('[data-sample-list="ass"] li.sm2 code')
+                open_segment(SEG1)
                 row(2).check()
-                page.goto(base + SEG2, wait_until="domcontentloaded")
+                open_segment(SEG2)
                 # 別区間のタブでも同じ一覧が出る。開いている区間の発話行は、この区間の項目だけがチェックになる
                 expect(cards).to_have_text(["区間1 cue#2"])
                 expect(row(1)).not_to_be_checked()
                 row(1).check()
                 expect(cards).to_have_text(["区間1 cue#2", "区間2 cue#1"])
-                expect(page.locator('[data-tab-count="ass"]')).to_have_text("2")
+                expect(page.locator("[data-sample-count]")).to_have_text("2 / 20")
                 expect(page.locator('[data-sample-list="ass"] [data-speech-preview]').first).to_have_attribute("data-speech-preview", SEG1)
                 page.locator("[data-generate-extended-ass][data-all-segments]").click()
                 wait_for(lambda: len(posted) == 1, 5, "request was not sent")
@@ -550,9 +554,9 @@ def test_browser_keeps_one_sample_list_across_segment_tabs(tmp_path, browser_por
                 # 世代が変わった区間の項目だけを外して知らせる
                 with engine.begin() as conn:
                     conn.execute(segments.update().where(segments.c.id == SEG1).values(transcript_generation="9-9"))
-                page.goto(base + SEG2, wait_until="domcontentloaded")
+                open_segment(SEG2)
                 expect(cards).to_have_text(["区間2 cue#1"])
-                expect(page.locator("[data-sample-warnings]")).to_contain_text("区間1の選択していたサンプルを外しました")
+                expect(page.locator("[data-sample-warn]")).to_contain_text("区間1の選択を外しました")
                 expect(row(1)).to_be_checked()
                 assert errors == []
             finally:

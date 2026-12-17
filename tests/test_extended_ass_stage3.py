@@ -392,31 +392,33 @@ def test_preservation_migration_reconciler_logs_and_5_ui_screens(tmp_path):
         client = TestClient(service.app, base_url="http://127.0.0.1:18312")
         need_page = client.get("/recordings?need=attention")
         assert need_page.status_code == 200
-        assert f'data-session="{"a" * 32}"' in need_page.text and "ASS" in need_page.text
-        assert f'data-session="{"a" * 32}"' not in client.get("/recordings?need=active").text
+        assert f'id="recording-{"a" * 32}"' in need_page.text and "ASS：" in need_page.text
+        assert f'id="recording-{"a" * 32}"' not in client.get("/recordings?need=active").text
         assert client.get("/recordings?need=bogus").status_code == 422
         assert client.get("/subtitles?extended_ass=failed").status_code == 404
 
         rec_page = client.get(f"/recordings/{'a' * 32}")
         assert rec_page.status_code == 200
-        assert 'id="files-title"' in rec_page.text and "ASS" in rec_page.text and "拡張" in rec_page.text and ext_file.name in rec_page.text and "テスト拡張ASS失敗ログ" in rec_page.text and "再生成必要" in rec_page.text
+        assert 'id="files-title"' in rec_page.text and "ASS" in rec_page.text and "拡張" in rec_page.text and ext_file.name in rec_page.text and "テスト拡張ASS失敗ログ" in rec_page.text and "再生成が必要" in rec_page.text
         # SRTの2段目には実際のファイル名か「未出力」を出す。
         with engine.connect() as conn:
             speech_path = conn.execute(sa.select(segments.c.speech_path).where(segments.c.id == "b" * 32)).scalar_one()
         # 「区間と成果物」の表：行が成果物、セルの下段がファイル名（2026-12-15 AB 共通）
         def matrix_row(label):
             return rec_page.text.split(f'<th scope="row">{label}</th>')[1].split("</tr>")[0]
-        assert f'<div class="mcell-file break-anywhere" title="{Path(speech_path).name}">' in matrix_row("音声SRT")
-        assert '<div class="mcell-file is-none">未出力</div>' in matrix_row("コメントSRT")
+        srt = matrix_row("SRT")  # 1行にコメントと発話の状態、出力済みならファイル名を添える
+        name = Path(speech_path).name
+        assert srt.index("<small>コメント</small>") < srt.index("未出力") < srt.index("<small>発話</small>") < srt.index(f'<small class="fn" title="{name}">{name}</small>')
+        assert matrix_row("ASS").count('class="fn"') == 1
 
         set_page = client.get("/settings")
         assert set_page.status_code == 200
         assert "pyannote-seg-3" in set_page.text and "wespeaker-resnet34-lm" in set_page.text
-        assert "<h4>拡張ASS（話者の推定）</h4>" in set_page.text  # 音声字幕の「モデル」の中
+        assert '<h4 class="sub-h">拡張ASS（話者の推定）</h4>' in set_page.text and 'data-model="pyannote-seg-3"' in set_page.text  # 音声字幕の「モデル」の中
 
         sys_page = client.get("/system")
         assert sys_page.status_code == 200
-        assert ">拡張ASS</dt>" in sys_page.text and "話者モデル 2 / 2 取得済み" in sys_page.text
+        assert '<th scope="row">拡張ASS<small>話者モデル 2 / 2 取得済み</small></th>' in sys_page.text
 
         # 6) 保存先移行（StorageMigrator）が _extended.ass も一緒に移行する
         new_root = tmp_path / "new_recordings"

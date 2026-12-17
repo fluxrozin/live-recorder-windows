@@ -250,8 +250,8 @@ def test_delete_rejects_invalid_or_stale_confirmation_after_regeneration(tmp_pat
         url = f"/api/v1/segments/{SEG}/ass"
         assert _generate(service, gen)["ass_state"] == "completed"
         old = extended_ass_generation(_row(engine))
-        page = client.get(f"/recordings/{SESSION}/timeline?seg={SEG}").text
-        assert f'data-delete-extended-ass="{SEG}" data-generation="{old}"' in page
+        page = client.get(f"/recordings/{SESSION}/timeline?seg={SEG}&mode=finish&step=ext").text
+        assert f'data-delete-extended-ass="{SEG}" data-generation="{old}">拡張ASSを削除…</button>' in page
         assert _generate(service, gen)["ass_state"] == "completed"
         current = _row(engine)
         assert old != extended_ass_generation(current)
@@ -286,12 +286,14 @@ def test_browser_delete_keeps_generation_when_another_tab_regenerates(tmp_path, 
             try:
                 context = browser.new_context(viewport={"width": 1440, "height": 900})
                 page = context.new_page()
-                url = f"http://127.0.0.1:{browser_port}/recordings/{SESSION}/timeline?seg={SEG}"
+                url = f"http://127.0.0.1:{browser_port}/recordings/{SESSION}/timeline?seg={SEG}&mode=finish&step=ext"
                 page.goto(url)
-                page.get_by_label("拡張ASSのその他の操作").click()
+                expect(page.locator("body[data-ready]")).to_have_count(1)
+                page.locator("summary[aria-label='拡張ASSのその他の操作']").click()
                 page.locator("[data-delete-extended-ass]").click()
-                dialog = page.locator("#ext-ass-delete-dialog")
-                expect(dialog.locator("[data-default-focus]")).to_be_focused()
+                dialog = page.locator("#ext-del-dialog")
+                expect(dialog).to_be_visible()
+                expect(dialog.locator("[data-initial-focus]")).to_be_focused()  # 既定はキャンセル
                 other = context.new_page()
                 other.goto(url)
                 api = f"http://127.0.0.1:{browser_port}/api/v1/segments/{SEG}/ass"
@@ -302,21 +304,20 @@ def test_browser_delete_keeps_generation_when_another_tab_regenerates(tmp_path, 
                 current = file_identity(main)
                 page.bring_to_front()
                 with page.expect_response(api) as deleted:
-                    dialog.get_by_role("button", name="削除する").click()
+                    dialog.locator("#xd-submit").click()
                 assert deleted.value.request.post_data_json == {"generation": old}
                 assert deleted.value.status == 409 and file_identity(main) == current
-                expect(dialog).to_contain_text("画面を更新")
+                expect(dialog.locator("#xd-err")).to_contain_text("更新")
+                expect(dialog).to_be_visible()  # 失敗したら閉じない
                 with engine.begin() as conn:
                     conn.execute(segments.update().where(segments.c.id == SEG).values(ass_needs_regen=True))
                 for path, width in (("/recordings?need=attention", 1440), ("/", 1024)):
                     page.set_viewport_size({"width": width, "height": 900})
                     page.goto(f"http://127.0.0.1:{browser_port}{path}")
-                    row = page.locator(f'tr[data-session="{SESSION}"]')
-                    expect(row.locator('.fst-part[title^="コメント："] b')).to_have_text("一部のみ")
-                    expect(row.locator('.fst-part[title^="ASS："] b')).to_contain_text("再生成必要")
-                    expect(row.locator("td")).to_have_count(6)
-                    expect(row.locator("td:nth-child(5)")).to_have_text(re.compile(r"^[\d,]+$"))
-                    expect(row.locator(".why")).to_have_count(0)
+                    # 録画一覧と最近の録画の行：段の title に状態を書く（コメント一部のみ・ASS 再生成必要）
+                    row = page.locator(f'a.sc[href="/recordings/{SESSION}"]').first
+                    expect(row.locator('.fs .g[title^="コメント："]')).to_have_attribute("title", re.compile("一部のみ"))
+                    expect(row.locator('.fs .g[title^="ASS："]')).to_have_attribute("title", re.compile("再生成必要"))
             finally:
                 browser.close()
     finally:
@@ -362,8 +363,9 @@ def test_viewer_shows_delete_button_and_rejects_while_busy_or_foreign(tmp_path):
         assert main.is_file() and not normal.exists()
 
         client = TestClient(service.app, base_url="http://127.0.0.1:18322")
-        page = client.get(f"/recordings/{SESSION}/timeline?seg={SEG}").text
-        assert "data-delete-extended-ass" in page and "ext-ass-delete-dialog" in page
+        page = client.get(f"/recordings/{SESSION}/timeline?seg={SEG}&mode=finish&step=ext").text
+        assert "data-delete-extended-ass" in page and 'id="ext-del-dialog" role="alertdialog"' in page
+        assert "削除すると元に戻せません。" in page
 
         # 待機中・生成中は削除しない
         with engine.begin() as conn:
@@ -372,9 +374,9 @@ def test_viewer_shows_delete_button_and_rejects_while_busy_or_foreign(tmp_path):
         body = {"generation": extended_ass_generation(_row(engine))}
         busy = client.request("DELETE", f"/api/v1/segments/{SEG}/ass", headers=headers, json=body)
         assert busy.status_code == 409 and main.is_file()
-        # 削除は右列の「区間Nのファイル」の「…」に置く（2026-12-15 AB-1 lite）
-        status = client.get(f"/partials/recordings/{SESSION}/timeline/status?seg={SEG}&part=files").text
-        assert "data-delete-extended-ass" in status and "disabled" in status
+        # 削除は拡張ASSの手順の「その他の操作」に置き、待機中・生成中は押せない（Z3）
+        part = client.get(f"/partials/timeline/{SESSION}?seg={SEG}&mode=finish&step=ext&part=ext").text
+        assert 'disabled title="待機中または生成中のため削除できません">拡張ASSを削除…</button>' in part
 
         # 外部で差し替わった拡張ASSは削除せず、管理情報を保持する
         with engine.begin() as conn:

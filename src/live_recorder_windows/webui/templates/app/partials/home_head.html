@@ -1,9 +1,10 @@
 {% import "app/components/ui.html" as ui %}
 {# 見出し下の1行：監視・配信・字幕の件数。URL録画の可否は data-instant-available で入力欄へ伝える。 #}
 <p class="sub" data-instant-available="{{ 1 if head.available else 0 }}" data-instant-reason="{{ head.reason }}">
-  {% if head.monitored is none %}<span>監視停止中（登録 <span class="num">{{ head.registered|num }}</span>）</span>{% else %}<span title="最大監視間隔 {{ head.monitor_span.closed }}（{% for s in head.monitor_span.services %}{{ s.label }} {{ s.text }}{{ '・' if not loop.last }}{% endfor %}）">監視中 <span class="num">{{ head.monitored|num }} / {{ head.registered|num }}</span></span>{% endif %}
+  {% if head.monitored is none %}<span>監視停止中（登録 <span class="num">{{ head.registered|num }}</span>）</span>{% else %}<span>監視中 <span class="num">{{ head.monitored|num }} / {{ head.registered|num }}</span></span>{% endif %}
   <span>配信中 {% if head.live is none %}未確認{% else %}<span class="num">{{ head.live|num }}</span>{% endif %}</span>
   <span>字幕 待機<span class="num">{{ head.speech_pending|num }}</span>・処理中<span class="num">{{ head.speech_running|num }}</span></span>
+  {% if head.monitor_span %}<details class="mspan" data-view-id="monitor-span"><summary>最大監視間隔 {{ head.monitor_span.closed }}</summary><span class="mspan-b">{% for s in head.monitor_span.services %}<span><span>{{ s.label }}</span> <span>{{ s.text }}</span></span>{% endfor %}</span></details>{% endif %}
 </p>
 {% if not head.media_ready %}
 {{ ui.infobar("err", "録画の保存先が使えません", head.recording_root ~ " に書き込めないため、新しい録画を開始できません", [{"label": "保存先を変更", "href": "/settings#cat-0"}]) }}
