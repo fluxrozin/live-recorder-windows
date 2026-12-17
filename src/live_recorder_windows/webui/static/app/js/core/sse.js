@@ -12,7 +12,8 @@ const reduce = matchMedia("(prefers-reduced-motion: reduce)");
 const fresh = document.getElementById("freshness");
 const brand = document.getElementById("brand-logo");
 const favicon = document.getElementById("favicon");
-const s = { es: null, beat: Date.now(), stale: false, backgrounded: false };
+const METRICS = 250;
+const s = { es: null, beat: Date.now(), stale: false, backgrounded: false, slow: SLOW, slowTimer: null };
 
 const clock = (date) => date.toLocaleTimeString("ja-JP", {
   timeZone: body.dataset.tz || "UTC", hourCycle: "h23", hour: "2-digit", minute: "2-digit", second: "2-digit",
@@ -65,6 +66,29 @@ export function tick() {
   }
 }
 
+// ログとシステム状態は通知外の変化も定期追従する（data-periodic="slow"：実効 refresh_slow_ms）。
+// システムのリソースは固定250ms（data-periodic="metrics"）。非表示中は取得しない。取得の重なりは regions が1件ずつに絞る。
+function poll(kind) {
+  if (document.hidden) return;
+  const names = [...document.querySelectorAll(`[data-region][data-periodic="${kind}"]`)].map((el) => el.dataset.region);
+  if (names.length) regions.refresh(...names);
+}
+function slowTimer(ms) {
+  if (!(ms >= 100)) return;
+  if (s.slowTimer && ms === s.slow) return;
+  s.slow = ms;
+  clearInterval(s.slowTimer);
+  s.slowTimer = setInterval(() => poll("slow"), s.slow);
+}
+// 再接続後の最新状態同期で、起動中の実効間隔を受け取り直す（変わっていればタイマーを掛け直す）。
+async function syncInterval() {
+  if (!document.querySelector('[data-region][data-periodic="slow"]')) return;
+  try {
+    const r = await fetch("/api/v1/health", { cache: "no-store", signal: AbortSignal.timeout(TIMEOUT) });
+    if (r.ok) slowTimer(Number((await r.json()).refresh_slow_ms));
+  } catch { /* 取得できないときは今の間隔を保つ */ }
+}
+
 function connect() {
   if (!document.querySelector("[data-region]")) return;
   s.es?.close();
@@ -72,7 +96,7 @@ function connect() {
   const es = new EventSource("/api/v1/events");
   s.es = es;
   const beat = () => { s.beat = Date.now(); };
-  es.addEventListener("ready", () => { regions.bump(); regions.state.connected = true; beat(); regions.markAll(); });
+  es.addEventListener("ready", () => { regions.bump(); regions.state.connected = true; beat(); regions.markAll(); syncInterval(); });
   es.addEventListener("heartbeat", beat);
   es.addEventListener("change", (event) => {
     beat();
@@ -109,6 +133,8 @@ export function start() {
   setInterval(() => {
     if (!document.hidden && document.querySelector("[data-live-size]") && regions.regionEl("live-metrics")) regions.refresh("live-metrics");
   }, Math.max(1000, Math.min(SLOW, 5000)));
+  if (document.querySelector('[data-region][data-periodic="slow"]')) slowTimer(SLOW);
+  if (document.querySelector('[data-region][data-periodic="metrics"]')) setInterval(() => poll("metrics"), METRICS);
   setInterval(tick, 1000);
   paintBrand();
   tick();

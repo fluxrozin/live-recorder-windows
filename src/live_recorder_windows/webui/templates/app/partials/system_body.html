@@ -29,17 +29,17 @@
   <div class="col">
     <section class="card" aria-labelledby="speech-title">
       <h2 id="speech-title">字幕の処理{% if sys.speech_retryable %}<span class="h-r"><button type="button" class="btn sm" id="retry-failed-speech" data-open-dialog="speech-retry-dialog">失敗した {{ sys.speech_retryable|num }} 件を一括再試行…</button></span>{% endif %}</h2>
-      <table class="tb"><tbody>
+      <div class="tb-w"><table class="tb"><tbody>
         <tr><th scope="row">音声字幕<small>{{ sys.speech_model }}（{{ "GPU" if sys.speech_device == "cuda" else ("CPU" if sys.speech_device == "cpu" else sys.speech_device|show) }}）</small></th>
           <td class="num">{{ ui.badge("acc", "処理中 " ~ cap.totals.speech_running) }}</td><td class="num">{{ ui.badge("idle", "待ち " ~ cap.totals.speech_pending) }}</td><td class="num">{{ ui.badge("err" if cap.totals.speech_failed else "idle", "失敗・保留 " ~ cap.totals.speech_failed) }}</td></tr>
         <tr><th scope="row">拡張ASS<small>話者モデル {{ ext_ready }} / {{ ext_total }} 取得済み</small></th>
           <td class="num">{{ ui.badge("acc", "処理中 " ~ cap.totals.extended_ass_running) }}</td><td class="num">{{ ui.badge("idle", "待ち " ~ cap.totals.extended_ass_pending) }}</td><td class="num">{{ ui.badge("err" if cap.totals.extended_ass_failed else "idle", "失敗・保留 " ~ cap.totals.extended_ass_failed) }}</td></tr>
-      </tbody></table>
+      </tbody></table></div>
     </section>
     <section class="card" aria-labelledby="lastfail-title">
       <h2 id="lastfail-title">処理ごとの最終失敗<span class="h-r num">{{ hv.failures|length }}件</span></h2>
       {% if hv.failures %}
-      <table class="tb"><caption class="sr-only">サービスと処理ごとの最終失敗と理由（連続失敗中のものは左の帯に出す）</caption><tbody>{% for h in hv.failures %}<tr><th scope="row" class="nw">{{ h.platform|svc }}・{{ h.kind_label }}</th><td class="num nw mute">{{ h.last_failure_at|dt("%m/%d %H:%M") }}</td><td class="brk">{{ (h.last_reason|reason_label) or "—" }}</td></tr>{% endfor %}</tbody></table>
+      <div class="tb-w"><table class="tb"><caption class="sr-only">サービスと処理ごとの最終失敗と理由（連続失敗中のものは左の帯に出す）</caption><tbody>{% for h in hv.failures %}<tr><th scope="row" class="nw">{{ h.platform|svc }}・{{ h.kind_label }}</th><td class="num nw mute">{{ h.last_failure_at|dt("%m/%d %H:%M") }}</td><td class="brk">{{ (h.last_reason|reason_label) or "—" }}</td></tr>{% endfor %}</tbody></table></div>
       {% else %}<p class="note">連続失敗のほかに記録された失敗はありません。</p>{% endif %}
     </section>
   </div>

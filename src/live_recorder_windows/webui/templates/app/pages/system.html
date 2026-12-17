@@ -8,8 +8,8 @@
 </header>
 {% include "app/partials/system_pivot.html" %}
 <div class="body sys">
-  <div data-region="system-meters" data-src="/partials/system/meters" data-on="settings metrics" data-periodic>{% include "app/partials/system_meters.html" %}</div>
-  <div data-region="system" data-src="/partials/system" data-on="system sessions dashboard speech streamers history">{% include "app/partials/system_body.html" %}</div>
+  <div data-region="system-meters" data-src="/partials/system/meters" data-on="settings metrics" data-periodic="metrics">{% include "app/partials/system_meters.html" %}</div>
+  <div data-region="system" data-src="/partials/system" data-on="system sessions dashboard speech streamers history" data-periodic="slow">{% include "app/partials/system_body.html" %}</div>
   <h2 class="sect-h">保守</h2>
   <div data-region="system-maint" data-src="/partials/system/maintenance" data-on="system settings">{% include "app/partials/system_maint.html" %}</div>
 </div>

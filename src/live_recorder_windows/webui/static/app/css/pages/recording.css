@@ -45,3 +45,10 @@
 .mtx tbody th, .mtx thead td { width: 92px; white-space: nowrap; }
 
 .dens rect.gapm { fill: var(--err); }
+.dens line.shiftm { stroke: var(--warn); stroke-width: 2px; vector-effect: non-scaling-stroke; }
+/* 1024px未満：処理の流れは折り返し、段の間の線は隠す（順序は番号付きの一覧のまま）。 */
+@media (max-width: 1023px) {
+  .fsb { flex-wrap: wrap; row-gap: 14px; }
+  .fsb li { width: 96px; }
+  .fsb li::after { display: none; }
+}

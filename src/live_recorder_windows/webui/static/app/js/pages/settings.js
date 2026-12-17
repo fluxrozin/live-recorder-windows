@@ -55,7 +55,7 @@ function paint() {
     el.hidden = !n;
     el.textContent = String(n);
   }
-  text.textContent = saving ? "保存中…" : errors ? `入力エラー ${errors}件（未保存 ${total}件）` : total ? `未保存の変更 ${total}件` : result || "変更なし";
+  text.textContent = saving ? "保存中…" : errors ? `入力エラー ${errors}件（未保存 ${total}件）` : total ? (result ? `${result}（未保存 ${total}件）` : `未保存の変更 ${total}件`) : result || "変更なし";
   save.disabled = saving || !total;
   discard.disabled = saving || !total;
   bar.toggleAttribute("data-idle", !total && !errors && !saving && !result);

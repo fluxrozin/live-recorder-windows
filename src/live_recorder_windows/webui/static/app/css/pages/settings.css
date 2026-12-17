@@ -43,3 +43,10 @@
   .ctl { justify-content: flex-start; }
   .ctl .path { width: 100%; max-width: 420px; }
 }
+@media (max-width: 1023px) {
+  .setw { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .cats { position: static; display: flex; flex-wrap: wrap; gap: 4px; }
+  .cats a { gap: 8px; }
+  .sgrp, .scard { grid-template-columns: minmax(0, 1fr); }
+  .ctl .inp, .ctl .sel, .ctl .path { min-width: 0; max-width: 100%; }
+}

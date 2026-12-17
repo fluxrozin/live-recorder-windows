@@ -19,3 +19,10 @@
   .g-live > :nth-child(5), .g-live > :nth-child(6) { visibility: hidden; overflow: hidden; }
   .instant .inp { width: 220px; }
 }
+@media (max-width: 1023px) {
+  .g-live > :nth-child(5), .g-live > :nth-child(6) { visibility: visible; overflow: visible; }
+  .instant .inp { width: 100%; min-width: 0; }
+  .step { grid-template-columns: 24px minmax(0, 1fr); }
+  .step-a { grid-column: 2; }
+  .step small { overflow-wrap: anywhere; }
+}

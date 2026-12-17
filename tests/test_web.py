@@ -57,13 +57,14 @@ def test_system_diagnosis_runs_off_event_loop_and_reuses_snapshot(monkeypatch):
 
 
 def test_live_rows_link_to_service_watch_page_only_for_supported_platforms():
-    """録画中の行・録画詳細の状態行・配信者パネルから視聴ページを新しいタブで開ける（未対応サービスでは出さない）。"""
+    """録画中の行から視聴ページを新しいタブで開ける（未対応サービスでは出さない）。録画詳細・配信者パネルは test_ui_scenarios で確かめる。"""
     from datetime import UTC, datetime
     from types import SimpleNamespace
 
     from fastapi import FastAPI
 
     from live_recorder_windows import web
+    from live_recorder_windows.webui.presenters import home
 
     env = web.Web(SimpleNamespace(app=FastAPI(), settings={"web": {"display_timezone": "Asia/Tokyo"}})).env
     assert web.watch_url("tiktok", "user_a") == "https://www.tiktok.com/@user_a/live"
@@ -71,49 +72,27 @@ def test_live_rows_link_to_service_watch_page_only_for_supported_platforms():
     assert web.watch_url("fixture", "user_c") == ""
     now = datetime.now(UTC)
 
-    def live_row(platform, account):
-        return SimpleNamespace(
-            id="a" * 32, registered=True, platform=platform, account=account, mode="auto", title="", broadcast_ended=False,
-            stopping=False, recording=True, comment_state="active", started=now, elapsed=65, size_bytes=0, comments=0,
-        )
-
-    rows = [live_row("tiktok", "user_a"), live_row("twitcasting", "user_b"), live_row("fixture", "user_c")]
-    home = env.get_template("_dash_sessions.html").render(rows=rows, kpi={"recording": 3})
-    assert 'href="https://www.tiktok.com/@user_a/live" target="_blank" rel="noopener noreferrer"' in home
-    assert 'href="https://twitcasting.tv/user_b" target="_blank" rel="noopener noreferrer"' in home
-    assert home.count(">配信を開く</a>") == 2 and "user_c/live" not in home
-    assert 'aria-label="user_aの配信をTikTokで開く（新しいタブ）"' in home
-
-    def detail(platform, account, active):
+    def live_row(platform, account, stopping=False):
         return {
-            "id": "a" * 32, "platform": platform, "account": account, "mode": "auto", "active": active, "stopping": False,
-            "live_activity": None, "segments": [], "archive": {"state": "present", "allowed": False, "reason": None},
-            "recording_state": "valid", "started_at": now, "ended_at": None if active else now, "comments": 0,
-            "recording_reconnects": 0, "comment_reconnects": 0,
+            "id": "a" * 32, "registered": True, "platform": platform, "account": account, "mode": "auto", "title": "",
+            "broadcast_ended": False, "stopping": stopping, "recording": True, "comment_state": "active", "started": now,
+            "elapsed": 65, "size_bytes": 0, "comments": 0,
         }
 
-    status = env.get_template("_recording_status.html")
-    assert 'href="https://twitcasting.tv/user_b"' in status.render(s=detail("twitcasting", "user_b", True))
-    assert "配信を開く" not in status.render(s=detail("twitcasting", "user_b", False))
-    assert "配信を開く" not in status.render(s=detail("fixture", "user_c", True))
-
-    def panel(platform, nid, active):
-        streamer = SimpleNamespace(
-            id=1, display_name="配信者A", platform=platform, normalized_id=nid, monitoring_enabled=True, recording_enabled=True,
-            auto_open=False, auto_hold=None, monitor_state="LIVE", last_error=None, consecutive_failures=0,
-            active_session=SimpleNamespace(id="a" * 32, stopping=False, recording=True, registered=True) if active else None,
-            last_checked_at=None, last_live_at=None, last_recorded_at=None, created_at=now,
-        )
-        return env.get_template("_streamer_panel.html").render(
-            r=streamer, profile=None, profiles=[], profile_hints=[], history=[], regulars=[],
-            stats={"sessions": 0, "duration_ms": 0, "size_bytes": 0, "comments": 0},
-        )
-
-    recording_panel = panel("tiktok", "user_a", True)
-    assert 'href="https://www.tiktok.com/@user_a/live" target="_blank" rel="noopener noreferrer"' in recording_panel
-    assert "録画を開く" in recording_panel
-    assert "配信を開く" not in panel("tiktok", "user_a", False)
-    assert "配信を開く" not in panel("fixture", "user_c", True)
+    names = {("tiktok", "user_a"): "配信者A"}
+    rows = [home.live_session(live_row(p, a), names) for p, a in (("tiktok", "user_a"), ("twitcasting", "user_b"), ("fixture", "user_c"))]
+    html = env.get_template("app/partials/home_live.html").render(live=rows)
+    assert 'href="https://www.tiktok.com/@user_a/live" target="_blank" rel="noopener noreferrer"' in html
+    assert 'href="https://twitcasting.tv/user_b" target="_blank" rel="noopener noreferrer"' in html
+    assert html.count(">配信ページ <span aria-hidden=\"true\">↗</span></a>") == 2 and "user_c/live" not in html
+    assert 'aria-label="配信者A @user_aの配信ページをTikTokで開く（新しいタブ）"' in html
+    # 行から該当録画の詳細へ直接移動でき、停止は確認ダイアログを開くボタン（停止処理中は出さない）
+    assert html.count('href="/recordings/' + "a" * 32 + '"') == 3
+    assert html.count('data-stop="' + "a" * 32 + '"') == 3 and 'aria-label="配信者A @user_aの録画を停止"' in html
+    stopping = env.get_template("app/partials/home_live.html").render(live=[home.live_session(live_row("tiktok", "user_a", True), names)])
+    assert "data-stop=" not in stopping and "停止処理中" in stopping and "停止を受付中" in stopping
+    # 0件なら区画ごと隠す
+    assert 'data-count="0" hidden' in env.get_template("app/partials/home_live.html").render(live=[])
 
 
 def test_existing_revision_0001_database_is_upgraded_once(tmp_path):
@@ -255,7 +234,8 @@ def test_instant_recording_vertical_path_through_http(tmp_path, local_file_serve
             assert page.status_code == 200 and "<h1>ホーム</h1>" in page.text
             assert "default-src 'self'" in page.headers["content-security-policy"] and page.headers["cache-control"] == "no-store"
             token = re.search(r'name="csrf-token" content="([^"]+)"', page.text).group(1)
-            assert client.get("/static/css/app.css").headers["cache-control"].startswith("public")
+            stylesheet = re.search(r'<link rel="stylesheet" href="(/static/v-[^"]+\.css)"', page.text).group(1)
+            assert client.get(stylesheet).headers["cache-control"].startswith("public")
             for path in ("/streamers", "/recordings", "/search", "/system", "/system/logs", "/settings"):
                 assert client.get(path).status_code == 200, path
             assert client.post("/api/v1/health").status_code == 405
@@ -282,9 +262,9 @@ def test_instant_recording_vertical_path_through_http(tmp_path, local_file_serve
                 return next((row for row in data["active"] if row["id"] == session and row["size_bytes"] and row["comments"]), None)
 
             wait_for(active, 90, "capture never produced media and comments")
-            sessions_html = client.get("/partials/dashboard/sessions").text
-            assert '<h2 id="sessions-title">録画中</h2><span class="count">1</span>' in sessions_html
-            assert " · 手動" in sessions_html and "インスタント" not in sessions_html
+            sessions_html = client.get("/partials/dashboard/live").text
+            assert '<h2 id="live-title">録画中<span class="n num">1</span></h2>' in sessions_html
+            assert "・手動" in sessions_html and "インスタント" not in sessions_html
             assert "配信を開く" not in sessions_html  # 視聴ページの無い取得元にはリンクを出さない
             assert client.get("/api/v1/health").json()["recording_count"] == 1
 
@@ -309,10 +289,11 @@ def test_instant_recording_vertical_path_through_http(tmp_path, local_file_serve
             assert not list((root / "recordings").rglob("*.part")) or detail["segments"][0]["raw_retained"] is False
             history = client.get("/recordings")
             assert history.status_code == 200 and session in history.text
-            assert '<option value="auto">自動</option><option value="instant">手動</option>' in history.text
-            assert " · 手動" in history.text and "インスタント" not in history.text
+            assert '<a href="/recordings?mode=auto">自動</a><a href="/recordings?mode=instant">手動</a>' in history.text
+            assert session in client.get("/recordings?mode=instant").text and session not in client.get("/recordings?mode=auto").text
+            assert "・手動</small>" in history.text and "インスタント" not in history.text
             detail_html = client.get(f"/recordings/{session}").text
-            assert " · 手動" in detail_html and "インスタント" not in detail_html
+            assert "・手動" in detail_html and "インスタント" not in detail_html
             assert "ローカル試験コメント" in client.get(f"/recordings/{session}/timeline?seg=all").text
             assert client.get("/comments").status_code == 404
             assert client.get("/speech").status_code == 404
@@ -345,7 +326,7 @@ def test_instant_recording_vertical_path_through_http(tmp_path, local_file_serve
 
 
 def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path, browser_port, monkeypatch):
-    """設定の「音声字幕」タブでモデル取得を押しても「録画・保存」タブへ戻らず、その場で状態更新される。"""
+    """設定の「音声字幕」の節でモデル取得を押しても再読込せず、その場で状態更新される（入力中の値も残る）。"""
     import asyncio
     import hashlib
 
@@ -424,9 +405,10 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path,
             try:
                 page = browser.new_page()
                 page.goto(f"{base}/settings", wait_until="networkidle")
-                # 初期表示は「録画・保存」タブ（tab-0）。監視タブは置かない
-                tabs = page.locator("[role=tab]")
-                assert [tabs.nth(i).inner_text().strip() for i in range(tabs.count())] == ["録画・保存", "音声字幕", "表示", "通知", "認証情報", "詳細設定"]
+                # カテゴリは1ページに縦に並べ、目次から各節へ移る。監視のカテゴリは置かない
+                cats = page.locator(".cats a[data-cat]")
+                assert [cats.nth(i).inner_text().strip() for i in range(cats.count())] == ["録画・保存", "音声字幕", "表示", "通知", "認証情報", "詳細設定"]
+                assert [cats.nth(i).get_attribute("href") for i in range(cats.count())] == [f"#cat-{i}" for i in range(6)]
                 for hidden in (
                     "recording.max_concurrent_recordings",
                     "recording.reconnect_max_attempts",
@@ -434,64 +416,61 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path,
                     "subtitles.comments.comment_srt_duration_seconds",
                 ):
                     assert page.locator(f'[data-key="{hidden}"]').count() == 0
-                assert page.locator("#tab-0").get_attribute("aria-selected") == "true"
                 assert page.locator("#pause-toggle").count() == 0
-                # 保存バーは未保存の変更があるときだけ出す
-                assert page.locator("#savebar").is_hidden()
-                page.locator("#tab-4").click()
-                assert page.locator("#credentials").is_visible()
-                assert page.locator("#cat-4 [data-secret='twitcasting_client_id_env']").is_visible()
-                assert page.locator("#cat-4 [data-secret='hf_token_env']").is_visible()
+                # 保存バーは未保存の変更がないとき休止の表示（保存・元に戻すは押せない）
+                assert page.locator("#savebar").get_attribute("data-idle") is not None
+                assert page.locator("#save").is_disabled() and page.locator("#discard").is_disabled()
+                assert page.locator("#credentials").count() == 1
+                assert page.locator("#cat-4 [data-secret='twitcasting_client_id_env']").count() == 1
+                assert page.locator("#cat-4 [data-secret='hf_token_env']").count() == 1
                 assert page.locator("#cat-1 [data-secret]").count() == 0
                 assert page.locator("#cat-5 [data-secret]").count() == 0
                 assert page.locator("#toml-path").count() == 0
                 assert "高度設定（運用TOMLの直接編集）" not in page.locator("#cat-5").inner_text()
-                # 「通知」タブ（tab-3）に4種類のON/OFFがある
+                # 「通知」（cat-3）に4種類のON/OFFがある
                 assert page.locator("#cat-3 [data-kind='bool']").count() == 4
 
-                # 「音声字幕」タブ（tab-1）へ切替
-                page.locator("#tab-1").click()
-                assert page.locator("#tab-1").get_attribute("aria-selected") == "true"
-                assert page.locator("#cat-1").is_visible()
-                assert page.locator("#cat-0").is_hidden()
-                assert page.url.endswith("#cat-1")
+                # 目次の「音声字幕」へ移っても再読込しない（同じページ内の移動）
+                page.evaluate("window.notReloaded = true")
+                page.locator('.cats a[href="#cat-1"]').click()
+                assert page.url.endswith("#cat-1") and page.evaluate("window.notReloaded") is True
 
                 # 未保存入力を作ってリロードが起きないことも検証
                 lang_input = page.locator('[data-key="subtitles.speech.speech_language"]')
                 lang_input.fill("en")
                 assert page.locator("#save").is_enabled()
-                assert page.locator("#savebar").is_visible()
+                assert page.locator("#savebar").get_attribute("data-idle") is None
+                assert page.locator("#save-text").text_content() == "未保存の変更 1件"
+                assert page.locator('[data-cat-count="1"]').text_content() == "1"
 
-                # モデルの取得は「音声字幕」タブの中に置く（リポジトリ名は出さない）
-                assert page.locator("#cat-1 [data-model-row]").count() == 4
-                assert page.locator("#models").is_visible()
+                # モデルの取得は「音声字幕」の節の中に置く（リポジトリ名は出さない）
+                assert page.locator("#cat-1 [data-model]").count() == 4
+                assert page.locator("#cat-1 #models").count() == 1
                 assert "Systran/" not in page.locator("#cat-1").inner_text()
                 dl_btn = page.locator('[data-model-download="large-v3"]')
                 dl_btn.click()
 
-                # タブが「音声字幕」のまま維持され、「録画・保存」へ飛ばされないこと
-                page.locator('[data-model-row="large-v3"] [data-model-badge]').get_by_text("取得中").wait_for(timeout=5000)
-                assert page.locator("#tab-1").get_attribute("aria-selected") == "true"
-                assert page.locator("#cat-1").is_visible()
-                assert page.locator("#cat-0").is_hidden()
+                # その場で「取得中」に変わり、入力中の値もそのまま
+                page.locator('[data-model="large-v3"] .bdg').get_by_text("取得中").wait_for(timeout=5000)
+                assert page.evaluate("window.notReloaded") is True
                 assert dl_btn.is_disabled()
                 assert lang_input.input_value() == "en"
                 assert page.locator("#toasts .toast").count() >= 1
 
-                # ダウンロード完了後、完了状態が「音声字幕」タブのまま反映されること
+                # ダウンロード完了後、完了状態がその場で反映されること
                 download_gate.set()
                 wait_for(lambda: any(m["state"] == "ready" for m in service.models.list_models()), 5, "model did not finish")
-                page.locator('[data-model-row="large-v3"] [data-model-badge]').get_by_text("取得済み").wait_for(timeout=5000)
-                meta_text = page.locator('[data-model-row="large-v3"] [data-model-meta]').text_content()
+                page.locator('[data-model="large-v3"] .bdg').get_by_text("取得済み").wait_for(timeout=5000)
+                meta_text = page.locator('[data-model="large-v3"] .s-t').text_content()
                 assert "rev " not in meta_text and "rev-ui-test" not in meta_text
                 assert "精度を優先" in meta_text
                 assert service.models.read_manifest("large-v3")["revision"] == "rev-ui-test"
-                assert page.locator("#tab-1").get_attribute("aria-selected") == "true"
+                assert page.evaluate("window.notReloaded") is True
                 assert lang_input.input_value() == "en"
 
                 # 非表示タブでは自動取得を延期し、復帰時に同期する
                 auto_requests = []
-                page.on("request", lambda req: auto_requests.append(req.url) if req.url.endswith(("/api/v1/models", "/api/v1/health")) else None)
+                page.on("request", lambda req: auto_requests.append(req.url) if "/partials/settings/models" in req.url or req.url.endswith("/api/v1/health") else None)
                 page.evaluate("""() => {
                     window.testTabHidden = true;
                     Object.defineProperty(document, "hidden", {get: () => window.testTabHidden});
@@ -501,57 +480,53 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path,
                 service.events.notify("speech", "system")
                 page.wait_for_timeout(250)
                 assert not auto_requests
-                with page.expect_response("**/api/v1/health"):
+                with page.expect_response("**/partials/settings/models"):  # 復帰時に領域を同期し直す
                     page.evaluate("""() => {
                         window.testTabHidden = false;
                         document.dispatchEvent(new Event("visibilitychange"));
                     }""")
                 assert lang_input.input_value() == "en"
 
-                # /settings#cat-1 への直接遷移でも「音声字幕」タブが初期選択されること
-                page2 = browser.new_page()
-                page2.goto(f"{base}/settings#cat-1", wait_until="networkidle")
-                assert page2.locator("#tab-1").get_attribute("aria-selected") == "true"
-                assert page2.locator("#cat-1").is_visible()
-                page2.close()
-
-                # ホーム等からの /settings#models で「音声字幕」タブのモデルが初期表示されること
+                # ホーム等からの /settings#models でモデル欄を開き、GPU 用の機能パックは CPU 設定で選べなくなる
                 service.settings["subtitles"]["speech"]["speech_device"] = "cuda"
                 service.models.gpu_caps_fn = lambda: GpuCapabilities(True, driver_major=999)
                 service.models.uv_bin_fn = lambda: Path("uv.exe")
                 page3 = browser.new_page()
                 page3.goto(f"{base}/settings#models", wait_until="networkidle")
-                assert page3.locator("#tab-1").get_attribute("aria-selected") == "true"
-                assert page3.locator("[data-model-row]").first.is_visible()
-                alignment = page3.locator('[data-pack-check="alignment"]')
+                assert page3.url.endswith("#models") and page3.locator("#models").is_visible()
+                assert page3.locator("[data-model]").first.is_visible()
+                alignment = page3.locator('[data-pack="alignment"]')
                 assert alignment.is_enabled() and alignment.is_checked()
                 service.settings["subtitles"]["speech"]["speech_device"] = "cpu"
                 service.events.notify("settings")
-                page3.locator('[data-pack-check="alignment"]:disabled').wait_for()
-                assert "CPU" in page3.locator('[data-setup-pack="alignment"] [data-pack-reason]').inner_text()
+                page3.locator('[data-pack="alignment"]:disabled').wait_for()
+                assert "CPU" in page3.locator('label.pack:has([data-pack="alignment"])').inner_text()
                 # N2: SSE の版確認が応答より先に警告を出していても、保持版＝投入前の版なら新しい版へ追従して警告を消す
-                # （投入後の版には実際の保存値の版を使い、後続の版確認でも警告が出ない状態にする）
                 server_rev = page3.locator("#settings-root").get_attribute("data-revision")
                 prepare_reply = {"previous_config_revision": "before-consent", "config_revision": server_rev}
                 page3.route("**/api/v1/setup/prepare", lambda route: route.fulfill(status=202, json=prepare_reply))
                 page3.evaluate("""() => {
                     document.querySelector('#settings-root').dataset.revision = 'before-consent';
-                    document.querySelector('#settings-version').textContent = '別の操作で保存値が更新されました。入力は保持されています';
+                    document.querySelector('#settings-version').hidden = false;
                 }""")
                 with page3.expect_response("**/api/v1/setup/prepare") as prepare:
                     page3.locator("[data-setup-prepare-selected]").click()
                 assert prepare.value.request.post_data_json == {"packs": ["speech_core"], "record_consent": True}
-                page3.wait_for_function(f"document.querySelector('#settings-root').dataset.revision === '{server_rev}'")
-                assert page3.locator("#settings-version").text_content() == ""
+                for _ in range(50):
+                    if page3.locator("#settings-root").get_attribute("data-revision") == server_rev:
+                        break
+                    page3.wait_for_timeout(100)
+                assert page3.locator("#settings-root").get_attribute("data-revision") == server_rev
+                assert page3.locator("#settings-version").is_hidden()
                 # 投入前に別タブで保存されていた（保持版≠投入前の版）なら採用せず、警告も残す
                 page3.locator("[data-setup-prepare-selected]:enabled").wait_for()
                 prepare_reply.update(previous_config_revision="other-tab", config_revision="after-other")
-                page3.evaluate("document.querySelector('#settings-version').textContent = 'stale'")
+                page3.evaluate("document.querySelector('#settings-version').hidden = false")
                 with page3.expect_response("**/api/v1/setup/prepare"):
                     page3.locator("[data-setup-prepare-selected]").click()
                 page3.locator("[data-setup-prepare-selected]:enabled").wait_for()
                 assert page3.locator("#settings-root").get_attribute("data-revision") == server_rev
-                assert page3.locator("#settings-version").text_content() == "stale"
+                assert page3.locator("#settings-version").is_visible()
                 page3.close()
 
                 logs_page = browser.new_page()
@@ -560,7 +535,7 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path,
                 }""")
                 logs_page.goto(f"{base}/system/logs", wait_until="networkidle")
                 service.settings["web"]["refresh_slow_ms"] = 100
-                with logs_page.expect_response("**/api/v1/health"):
+                with logs_page.expect_response("**/partials/logs?*"):  # 接続直後に全領域を同期する
                     logs_page.evaluate("window.liveEvents.dispatchEvent(new Event('ready'))")
                 # 2件目は初回同期の残りと区別し、通知なしでも新周期で取得することを確認する。
                 log_refreshes = []
@@ -570,9 +545,9 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path,
                 with logs_page.expect_response("**/partials/logs?*"):
                     logs_page.evaluate("window.liveEvents.dispatchEvent(new Event('error'))")
                 logs_page.wait_for_timeout(150)
-                assert logs_page.locator("#freshness").get_attribute("data-stale") == "true"
+                assert logs_page.locator("html").get_attribute("data-stale") == "true"  # 鮮度は「未確認」
                 logs_page.evaluate("window.liveEvents.dispatchEvent(new Event('ready'))")
-                logs_page.locator('#freshness[data-stale="false"]').wait_for()
+                logs_page.locator('html[data-stale="false"]').wait_for(state="attached")
                 logs_page.close()
             finally:
                 browser.close()
@@ -641,42 +616,45 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path, browser_port):
                 page.add_init_script("""window.EventSource = class extends EventSource {
                     constructor(url) { super(url); window.liveEvents = this; }
                 }""")
-                with page.expect_response("**/partials/dashboard/sessions"):
+                with page.expect_response("**/partials/dashboard/live"):
                     page.goto(f"{base}/", wait_until="domcontentloaded")
-                title = page.locator("#sessions-title")
+                live_hits = []
+                page.on("request", lambda req: live_hits.append(req.url) if "/partials/dashboard/live" in req.url else None)
                 # 初回は「はじめに」の配信者追加リンク。録画の変更でも要対応の領域は追従し、フォーカスを保つ。
                 guide = page.locator("#attention-title")
-                link = page.locator("[data-region=attention] a[href='/streamers']")
-                page.evaluate("() => { document.querySelector('#attention-title').textContent = 'STALE'; }")
+                link = page.locator("[data-region=attention] a[href='/streamers']").first
+                page.evaluate("() => { document.querySelector('#attention-title').firstChild.textContent = 'STALE'; }")
                 link.focus()
                 with page.expect_response("**/partials/dashboard/attention"):
                     page.evaluate(change)
-                assert guide.text_content() == "はじめに"
+                expect(guide).to_contain_text("はじめに")
                 expect(link).to_be_focused()
 
+                # 入力中の領域は延期し、同じ通知の独立した領域（要対応）は更新する。離れたら追い付く。
                 page.evaluate("""() => {
                     const input = document.createElement('input');
                     input.id = 'region-hold';
-                    document.querySelector('[data-region=sessions]').append(input);
+                    document.querySelector('[data-region=live]').append(input);
                     input.focus();
-                    document.querySelector('#sessions-title').textContent = 'STALE';
+                    document.querySelector('[data-region=live]').dataset.stale = '1';
                 }""")
-                with page.expect_response("**/api/v1/health"):
+                live_hits.clear()
+                with page.expect_response("**/partials/dashboard/attention"):
                     page.evaluate(change)
-                assert title.text_content() == "STALE"
-                with page.expect_response("**/partials/dashboard/sessions"):
+                page.wait_for_timeout(200)
+                assert live_hits == [] and page.locator("#region-hold").count() == 1
+                with page.expect_response("**/partials/dashboard/live"):
                     page.locator("#region-hold").blur()
-                assert title.text_content() == "録画中"
+                expect(page.locator("#region-hold")).to_have_count(0)
 
+                # 領域の外で開いたダイアログは更新を止めない
                 page.evaluate("""() => {
                     document.querySelector('#stop-dialog').showModal();
-                    document.querySelector('#sessions-title').textContent = 'STALE';
+                    document.querySelector('#live-title').firstChild.textContent = 'STALE';
                 }""")
-                sessions_hits = []
-                page.on("request", lambda req: sessions_hits.append(req.url) if "/partials/dashboard/sessions" in req.url else None)
-                with page.expect_response("**/partials/dashboard/sessions"):
+                with page.expect_response("**/partials/dashboard/live"):
                     page.evaluate(change)
-                expect(title).to_contain_text("録画中")
+                expect(page.locator("#live-title")).to_contain_text("録画中")
                 page.locator("#stop-dialog [data-close]").click()
 
                 page.evaluate("""() => {
@@ -685,30 +663,31 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path, browser_port):
                     button.dataset.stop = 'a'.repeat(32);
                     button.id = 'temp-stop';
                     button.textContent = '停止';
-                    document.querySelector('[data-region=sessions]').append(button);
+                    document.querySelector('[data-region=live]').append(button);
                     button.focus();
                 }""")
-                with page.expect_response("**/partials/dashboard/sessions"):
+                with page.expect_response("**/partials/dashboard/live"):
                     page.evaluate(change)
                 expect(page.locator("#temp-stop")).to_have_count(0)
                 # 0件の録画中は区画ごと隠れるため、消えたボタンにフォーカスを残さない。
                 assert page.evaluate("() => document.activeElement?.id") != "temp-stop"
+                assert page.locator("[data-region=live] .sect").is_hidden()
 
                 session_row = """() => {
                   const started = new Date(Date.now() - 65000).toISOString();
-                  document.querySelector('[data-region=sessions]').innerHTML = `
-                    <section class="section" aria-labelledby="sessions-title" data-rec-count="1">
-                      <div class="section-head"><h2 id="sessions-title">録画中</h2><span class="count">1</span></div>
-                      <div class="card table-wrap"><table class="t"><tbody>
-                        <tr data-session="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">
-                          <td><div class="who"><div class="cell2"><a class="name clip" href="/recordings/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">配信者A</a><span class="sub muted clip">配信タイトル</span></div></div></td>
-                          <td><span class="st rec pulse">録画中</span></td><td><span class="st cmt pulse">収集中</span></td>
-                          <td class="r"><span data-elapsed-from="${started}">00:01:05</span></td>
-                          <td class="r"><span>0 B</span></td><td class="r"><span>0</span></td>
-                          <td class="w-act"><button type="button" class="btn btn-sm" data-stop="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" data-name="配信者A" aria-label="配信者Aの録画を停止">停止…</button></td>
-                        </tr>
-                      </tbody></table></div>
-                    </section>`;
+                  document.querySelector('[data-region=live]').innerHTML = `
+                    <div class="sect" data-count="1">
+                      <h2 id="live-title">録画中<span class="n num">1</span></h2>
+                      <ul class="stack" aria-labelledby="live-title">
+                        <li class="sc g-live" data-session="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">
+                          <div class="who"><div class="who-t"><a class="nm" href="/recordings/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">配信者A</a><small>ローカル試験入力・自動</small></div></div>
+                          <span>録画中</span><span>コメント収集中</span>
+                          <span class="num r strong"><span data-elapsed-from="${started}">00:01:05</span></span>
+                          <span class="num r">0 B</span><span class="num r">0</span>
+                          <span class="acts"><button type="button" class="btn sm dng" data-stop="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" data-name="配信者A" aria-label="配信者Aの録画を停止">停止…</button></span>
+                        </li>
+                      </ul>
+                    </div>`;
                 }"""
                 wide = """() => window.liveEvents.dispatchEvent(new MessageEvent('change', {data: JSON.stringify({regions: ['sessions','dashboard','history']})}))"""
                 stop_hits = []
@@ -719,31 +698,34 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path, browser_port):
                         route.fulfill(status=202, content_type="application/json", body='{"state":"stopping"}'),
                     ),
                 )
+                # 押下中の領域は更新しない。離すと停止の確認ダイアログを開き、開いている間も延期する。
                 page.evaluate(session_row)
-                button = page.locator("[data-region=sessions] [data-stop]")
+                button = page.locator("[data-region=live] [data-stop]")
                 button.scroll_into_view_if_needed()
                 box = button.bounding_box()
                 page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
                 page.mouse.down()
-                sessions_hits.clear()
+                live_hits.clear()
                 page.evaluate(change)
-                assert page.locator("[data-state-pending]").count() == 0
-                assert sessions_hits == []
+                page.wait_for_timeout(200)
+                assert live_hits == []
                 page.mouse.up()
                 expect(page.locator("#stop-dialog")).to_be_visible()
-                sessions_hits.clear()
+                expect(page.locator("#stop-dialog")).to_contain_text("配信者A")
+                live_hits.clear()
                 page.evaluate(wide)
                 page.wait_for_timeout(400)
-                assert sessions_hits == []
+                assert live_hits == []
                 assert page.locator("[data-elapsed-from]").count() == 1
-                with page.expect_response("**/partials/dashboard/sessions"):
+                with page.expect_response("**/partials/dashboard/live"):
                     page.locator("#stop-submit").click()
                 expect(page.locator("[data-elapsed-from]")).to_have_count(0)
                 assert len(stop_hits) == 1
 
+                # ボタンの中だけの選択は本文の選択として扱わない（更新する）
                 page.evaluate(session_row)
                 page.evaluate("""() => {
-                  const button = document.querySelector('[data-region=sessions] [data-stop]');
+                  const button = document.querySelector('[data-region=live] [data-stop]');
                   const range = document.createRange();
                   range.setStart(button, 0);
                   range.setEnd(button, button.childNodes.length);
@@ -753,13 +735,13 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path, browser_port):
                   button.focus();
                 }""")
                 assert page.evaluate("() => getSelection().toString().includes('停止') && !getSelection().isCollapsed")
-                with page.expect_response("**/partials/dashboard/sessions"):
+                with page.expect_response("**/partials/dashboard/live"):
                     page.evaluate(change)
                 expect(page.locator("[data-elapsed-from]")).to_have_count(0)
                 page.evaluate((Path(__file__).parent / "assets/axe-core/axe.min.js").read_text(encoding="utf-8"))
                 for width in (320, 390, 853, 1440):
                     page.set_viewport_size({"width": width, "height": 900})
-                    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+                    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), width
                 violations = page.evaluate("""async () => (await axe.run({
                   runOnly: {type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa']}
                 })).violations.map(({id}) => id)""")
@@ -767,21 +749,22 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path, browser_port):
                 if violations:
                     print("axe-core（参考）:", violations)
 
+                # 本文の選択中は延期し、選択を外すと更新する
                 page.evaluate(session_row)
                 page.evaluate("""() => {
-                  const link = document.querySelector('[data-region=sessions] a');
+                  const link = document.querySelector('[data-region=live] a');
                   const range = document.createRange();
                   range.selectNodeContents(link);
                   const selection = getSelection();
                   selection.removeAllRanges();
                   selection.addRange(range);
                 }""")
-                sessions_hits.clear()
+                live_hits.clear()
                 page.evaluate(change)
                 page.wait_for_timeout(500)
-                assert sessions_hits == []
+                assert live_hits == []
                 assert page.locator("[data-elapsed-from]").count() == 1
-                with page.expect_response("**/partials/dashboard/sessions"):
+                with page.expect_response("**/partials/dashboard/live"):
                     page.evaluate("() => getSelection().removeAllRanges()")
                 expect(page.locator("[data-elapsed-from]")).to_have_count(0)
 
@@ -811,16 +794,15 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path, browser_port):
                         transcript_generation="1-1", speech_cue_count=1,
                         transcript_json='[{"index":1,"start_ms":100,"end_ms":900,"text":"発話"}]',
                     ))
-                with page.expect_response(f"**/partials/recordings/{sid}/timeline**"):
-                    page.goto(f"{base}/recordings/{sid}/timeline?seg={part}")
+                tl = f"{base}/recordings/{sid}/timeline?seg={part}&mode=finish"
+                page.goto(f"{tl}&step=out", wait_until="networkidle")
                 assert not list(rec.glob("fixture_*.srt"))
-                # 状態の印は区間の切替と同じ行の右、SRTの出力・削除は右列の「区間Nのファイル」（2026-12-15 AB-1 lite）
-                source = page.get_by_role("list", name="区間1の状態").get_by_role("listitem")
-                output = page.locator(".filegrid .pill")
-                expect(source.nth(0)).to_contain_text("コメント 0")
-                expect(source.nth(0)).to_contain_text("対象なし")
-                expect(source.nth(1)).to_contain_text("発話 1")
-                expect(output).to_have_text(["未出力", "未出力", "完了"])
+                # 状態の印は区間の切替と同じ行の右。SRTの出力・削除は仕上げるの「出力」の手順
+                chips = page.locator("ul.chipl")
+                output = page.locator("[data-srt-actions] .bdg")
+                expect(chips).to_contain_text("コメント0")
+                expect(chips).to_contain_text("発話1")
+                expect(output).to_have_text(["未出力", "未出力"])
                 with page.expect_response("**/api/v1/segments/*/speech-srt") as exported:
                     page.get_by_role("button", name="音声SRTを出力").click()
                 assert exported.value.json()["export_state"] == "valid"
@@ -831,15 +813,15 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path, browser_port):
                 assert no_comments.value.json()["srt_state"] == "none"
                 assert not (rec / "fixture_comment.srt").exists()
                 expect(output.first).to_have_text("対象なし")
-                expect(source.nth(0)).to_contain_text("対象なし")
-                expect(source.nth(1)).to_contain_text("発話 1")
-                # 補正は作業モードだけに出る（1行のバー）
-                expect(page.locator(".sync-bar")).to_be_hidden()
-                page.get_by_role("button", name="作業", exact=True).click()
-                offset = page.locator(f'[data-sync-offset="{part}"]')
+                expect(chips).to_contain_text("発話1")
+                # 補正は「同期」の手順だけに出る
+                expect(page.locator("#sync-offset")).to_have_count(0)
+                page.goto(f"{tl}&step=sync", wait_until="networkidle")
+                offset = page.locator("#sync-offset")
                 offset.fill("2500")
                 offset.blur()
-                with page.expect_response(f"**/partials/recordings/{sid}/timeline**"):
+                expect(page.locator("[data-sync-dirty]")).to_be_visible()
+                with page.expect_response("**/partials/timeline/**"):
                     page.evaluate("""window.liveEvents.dispatchEvent(new MessageEvent("change",
                         {data: JSON.stringify({regions: ["history"]})}))""")
                 expect(offset).to_have_value("2500")
@@ -851,9 +833,10 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path, browser_port):
 
                 page.route("**/api/v1/segments/*/comment-sync", regenerate)
                 with page.expect_response("**/api/v1/segments/*/comment-sync"):
-                    page.locator(f'[data-regen-comment="{part}"]').click()
+                    page.locator("[data-save-offset]").click()
                 assert payloads == [{"sync_offset_ms": 2500, "expected_sync_offset_ms": 0}]
                 expect(offset).to_have_value("2500")
+                expect(page.locator('[data-notice="sync"]')).to_contain_text("別操作で更新されました")
 
                 # 出力済みファイルが無い場合、補正の成功と再出力の必要を別々に示す。
                 page.unroute("**/api/v1/segments/*/comment-sync", regenerate)
@@ -866,29 +849,27 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path, browser_port):
                 comment_file.unlink()
                 offset.fill("250")
                 with page.expect_response("**/api/v1/segments/*/comment-sync") as saved:
-                    page.locator(f'[data-regen-comment="{part}"]').click()
+                    page.locator("[data-save-offset]").click()
                 assert saved.value.json()["saved"] and not comment_file.exists()
                 expect(page.locator("#toasts")).to_contain_text("コメントSRTの再出力が必要です")
+                page.goto(f"{tl}&step=out", wait_until="networkidle")
                 expect(output.first).to_contain_text("再出力が必要")
-                # 区間のファイルは閲覧の右列にある
-                page.get_by_role("button", name="閲覧", exact=True).click()
                 page.get_by_role("button", name="コメントSRTを再出力").click()
                 expect(output.first).to_have_text("完了")
                 assert b"00:00:00,250" in comment_file.read_bytes()
 
                 # 削除の既定はキャンセル。元データを残して種別ごとに未出力へ戻す。
-                dialog = page.get_by_role("dialog")
+                dialog = page.locator("#confirm-dialog")
                 original_size = page.viewport_size
                 page.set_viewport_size({"width": 390, "height": 844})
-                # 1280px未満の右列は引き出し。ツールバーの「詳細」で開く
-                page.locator("[data-insp-toggle]").click()
-                for button in page.locator("[data-srt-actions] > button, [data-srt-actions] summary").all():
-                    box = button.bounding_box()
+                for item in page.locator("[data-srt-actions] button:visible, [data-srt-actions] summary").all():
+                    item.scroll_into_view_if_needed()
+                    box = item.bounding_box()
                     assert box and box["x"] >= 0 and box["x"] + box["width"] <= 390
                 for index, label, file in [(0, "コメントSRT", comment_file), (1, "音声SRT", rec / "fixture_speech.srt")]:
                     # 削除は各ファイルの「…」の中
                     more = page.locator(f'summary[aria-label="{label}のその他の操作"]')
-                    delete = page.get_by_role("button", name=f"{label}を削除")
+                    delete = page.locator(f'[data-srt-actions]:has(summary[aria-label="{label}のその他の操作"]) [data-delete-srt]')
                     more.click()
                     delete.click()
                     expect(dialog).to_contain_text(file.name)
@@ -902,14 +883,13 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path, browser_port):
                         dialog.get_by_role("button", name="削除する").click()
                     assert deleted.value.status == 200 and deleted.value.json()["removed"]
                     expect(output.nth(index)).to_have_text("未出力")
-                    expect(delete).to_have_count(0)
+                    expect(more).to_have_count(0)
                     expect(page.get_by_role("button", name=f"{label}を出力")).to_be_enabled()
                     assert not file.exists()
-                expect(source.nth(1)).to_contain_text("収録済み")
-                expect(source.nth(1)).to_have_class("pill ok")
+                expect(chips).to_contain_text("発話1")
                 page.set_viewport_size(original_size)
 
-                with page.expect_response("**/api/v1/settings"):
+                with page.expect_response("**/partials/settings/models"):
                     page.goto(f"{base}/settings")
                 page.route("**/api/v1/settings", lambda route: route.fulfill(status=503, json={}))
                 capacity = page.locator('[data-key="storage.min_free_gib"]')
@@ -1067,8 +1047,8 @@ def test_streamers_click_then_multiple_arrow_keys_reorder(tmp_path, browser_port
                 page.keyboard.press("ArrowDown")
                 page.keyboard.press("Enter")
                 page.locator("#toasts .toast").get_by_text("配信者の並び順を保存しました").wait_for(timeout=5000)
-                ids = page.locator("#streamers-tbody tr[data-streamer-id]").evaluate_all(
-                    "els => els.map(e => Number(e.dataset.streamerId))"
+                ids = page.locator("ul.lrows li.li[data-sid]").evaluate_all(
+                    "els => els.map(e => Number(e.dataset.sid))"
                 )
                 assert ids == [s2["id"], s3["id"], s1["id"]]
             finally:
@@ -1150,6 +1130,7 @@ def test_sidebar_navigation_keeps_confirmed_shell(tmp_path, browser_port):
 
             try:
                 page = browser.new_page()
+                # 鮮度は html[data-stale]、録画状態はステータスドック（.dock-in[data-rec]）と favicon が示す。
                 page.add_init_script("""
                     window.__staleFlash = [];
                     const NativeEventSource = window.EventSource;
@@ -1158,40 +1139,39 @@ def test_sidebar_navigation_keeps_confirmed_shell(tmp_path, browser_port):
                     };
                     const note = () => {
                       const fresh = document.querySelector("#freshness");
-                      const badge = document.querySelector("#top-badge");
-                      if (!fresh || !badge) return;
-                      const ft = fresh.textContent || "";
-                      const bt = badge.textContent || "";
-                      if (bt.includes("現在の録画状態は未確認") || fresh.dataset.stale === "true")
-                        window.__staleFlash.push(ft + " / " + bt);
+                      const icon = document.querySelector("#favicon");
+                      if (!fresh || !icon) return;
+                      if (document.documentElement.dataset.stale === "true" || icon.href.includes("favicon-error"))
+                        window.__staleFlash.push((fresh.textContent || "") + " / " + icon.href);
                     };
                     new MutationObserver(note).observe(document.documentElement, {
                       subtree: true, childList: true, characterData: true, attributes: true
                     });
                 """)
+                stale = "() => document.documentElement.dataset.stale === 'true'"
+                not_recording = "() => document.querySelector('.dock-in').dataset.rec === '0' && document.querySelector('#favicon').href.includes('favicon-monitoring')"
                 page.route("**/partials/**", hold)
                 page.route("**/api/v1/models", hold)
                 page.route("**/api/v1/settings", hold)
                 hrefs = ["/", "/streamers", "/recordings", "/search", "/system", "/settings"]
                 for href in hrefs:
                     paused[0] = True
-                    with page.expect_response("**/api/v1/health") as caught:
+                    # SSE の ready で全領域を取り直す（取得は1件ずつで、その取得は保留中）
+                    with page.expect_request(lambda req: "/partials/" in req.url):
                         if href == "/":
                             page.goto(base + href, wait_until="domcontentloaded")
                         else:
-                            page.locator(f'a.nav-link[href="{href}"]').click()
-                    assert caught.value.ok, href
+                            page.locator(f'a.nav-a[href="{href}"]').click()
                     page.wait_for_timeout(250)
                     flash = page.evaluate("() => window.__staleFlash.slice()")
                     assert flash == [], (href, flash)
-                    assert page.locator("#freshness").get_attribute("data-stale") == "false"
+                    assert not page.evaluate(stale), href
                     assert "表示時点" in page.locator("#freshness").inner_text()
-                    assert "録画していません" in page.locator("#top-badge").inner_text()
+                    assert page.evaluate(not_recording), href
                     release()
                 page.wait_for_timeout(400)
                 assert page.evaluate("() => window.__staleFlash.slice()") == []
-                # 監視などの変更通知で shell を再取得している間も、確認済みバッジを未確認に落とさない。
-                page.route("**/api/v1/health", hold)
+                # 監視などの変更通知で領域を再取得している間も、確認済みの状態を未確認に落とさない。
                 paused[0] = True
                 page.evaluate("""() => {
                     window.__staleFlash = [];
@@ -1200,15 +1180,14 @@ def test_sidebar_navigation_keeps_confirmed_shell(tmp_path, browser_port):
                     }));
                 }""")
                 page.wait_for_timeout(400)
+                assert held, "変更通知で領域を取り直していない"
                 assert page.evaluate("() => window.__staleFlash.slice()") == []
-                assert page.locator("#freshness").get_attribute("data-stale") == "false"
+                assert not page.evaluate(stale)
                 assert "表示時点" in page.locator("#freshness").inner_text()
-                assert "録画していません" in page.locator("#top-badge").inner_text()
-                held_icon = page.locator("#favicon").get_attribute("href")
-                assert held_icon and "favicon-error" not in held_icon
+                assert page.evaluate(not_recording)
                 release()
-                page.locator('#freshness[data-stale="false"]').wait_for()
-                assert "未確認" not in page.locator("#top-badge").inner_text()
+                page.wait_for_timeout(300)
+                assert not page.evaluate(stale)
                 assert page.evaluate("() => window.__staleFlash.slice()") == []
                 # 非表示タブでは、SSEの切断と未反映を不明faviconにしない。
                 page.evaluate("""() => {
@@ -1220,27 +1199,30 @@ def test_sidebar_navigation_keeps_confirmed_shell(tmp_path, browser_port):
                         data: JSON.stringify({ regions: ["system", "dashboard"] })
                     }));
                 }""")
-                href = page.locator("#favicon").get_attribute("href")
-                assert href and "favicon-error" not in href and "favicon-monitoring" in href
-                assert page.locator("#freshness").get_attribute("data-stale") == "false"
-                assert "未確認" not in page.locator("#top-badge").inner_text()
+                assert page.evaluate(not_recording)
+                assert not page.evaluate(stale)
                 assert page.evaluate("() => window.__staleFlash.slice()") == []
-                page.evaluate("""() => {
-                    window.testTabHidden = false;
-                    document.dispatchEvent(new Event("visibilitychange"));
-                }""")
-                page.locator('#freshness[data-stale="false"]').wait_for()
-                assert "録画していません" in page.locator("#top-badge").inner_text()
+                with page.expect_response("**/partials/shell/dock"):
+                    page.evaluate("""() => {
+                        window.testTabHidden = false;
+                        document.dispatchEvent(new Event("visibilitychange"));
+                    }""")
+                page.wait_for_timeout(200)
+                assert not page.evaluate(stale)
+                assert page.evaluate(not_recording)
+                # 表示中の切断は未確認にする。表示時点の時刻は残し、印は「・未確認」を足すだけ。
                 page.evaluate("() => window.liveEvents.dispatchEvent(new Event('error'))")
-                page.wait_for_function("() => document.querySelector('#freshness').dataset.stale === 'true'")
+                assert page.evaluate(stale)
                 stale_fresh_text = page.locator("#freshness").inner_text()
                 assert stale_fresh_text.startswith("表示時点 ")
                 assert "古い情報" not in stale_fresh_text
-                assert page.locator("#freshness").evaluate("el => getComputedStyle(el).fontWeight") == "400"
-                assert "現在の録画状態は未確認" in page.locator("#top-badge").inner_text()
-                page.evaluate("() => window.liveEvents.dispatchEvent(new Event('ready'))")
-                page.locator('#freshness[data-stale="false"]').wait_for()
-                assert "未確認" not in page.locator("#top-badge").inner_text()
+                assert page.locator("#freshness").evaluate("el => getComputedStyle(el, '::after').content") == '"・未確認"'
+                assert "favicon-error" in page.locator("#favicon").get_attribute("href")
+                with page.expect_response("**/partials/shell/dock"):
+                    page.evaluate("() => window.liveEvents.dispatchEvent(new Event('ready'))")
+                page.wait_for_timeout(200)
+                assert not page.evaluate(stale)
+                assert page.evaluate(not_recording)
             finally:
                 release()
                 browser.close()

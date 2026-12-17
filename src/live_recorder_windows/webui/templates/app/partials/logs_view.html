@@ -19,6 +19,6 @@
   <noscript><button type="submit" class="btn sm">絞り込む</button></noscript>
 </form>
 <div class="lgv" data-log-view>
-  <div data-region="logs" data-src="/partials/logs?{{ qs(p, session=lg.session, page=lg.page, page_size=lg.size) }}" data-on="sessions history system streamers speech dashboard">{% include "app/partials/logs_list.html" %}</div>
+  <div data-region="logs" data-src="/partials/logs?{{ qs(p, session=lg.session, page=lg.page, page_size=lg.size) }}" data-on="sessions history system streamers speech dashboard" data-periodic="slow">{% include "app/partials/logs_list.html" %}</div>
   <aside class="card lgd" id="log-detail" aria-label="選んだログの詳細" aria-live="polite"><p class="note" data-log-empty>行を選ぶと詳細を表示します</p></aside>
 </div>

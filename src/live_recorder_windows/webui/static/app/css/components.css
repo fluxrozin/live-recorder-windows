@@ -210,3 +210,16 @@ details.fold > summary .n { color: var(--sub); font: 400 12.5px var(--font-win);
 details.fold > :not(summary) { margin-top: 8px; }
 pre.trace { margin: 0; padding: 10px 12px; border: 1px solid var(--stroke); border-radius: var(--r-s); background: #F6F7F8; color: #333; font: 12px/1.55 Consolas, "Cascadia Mono", monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (max-width: 1180px) { .two { grid-template-columns: minmax(0, 1fr); } .kvl.cols { grid-template-columns: max-content minmax(0, 1fr); } }
+/* 1024px未満の簡易リフロー：2列を1列に、検索欄とポップオーバーは本文の幅に収める。 */
+@media (max-width: 1023px) {
+  .two { grid-template-columns: minmax(0, 1fr); }
+  .filters .search { max-width: 100%; }
+  .filters .search .inp, .filters .search.big .inp { min-width: 0; max-width: 100%; }
+  .pop-b { width: min(260px, calc(100vw - var(--side-w) - 2 * var(--pad-x))); }
+  /* 一覧の行：先頭（名前・タイトル）を1行目に、残りの値を折り返して並べる。列見出しは飾り（aria-hidden）なので隠す。 */
+  .colh { display: none; }
+  .bdg { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+  .au { white-space: normal; overflow-wrap: anywhere; }
+  .sc.g-rec, .sc.g-live { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
+  .sc.g-rec > :first-child, .sc.g-live > :first-child { flex: 1 0 100%; min-width: 0; }
+}

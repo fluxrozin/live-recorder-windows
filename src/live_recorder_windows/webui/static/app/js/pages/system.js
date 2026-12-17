@@ -69,8 +69,5 @@ function maintenance() {
 export function start() {
   filters.start();
   logs.start();
-  if (regions.regionEl("system-meters")) {
-    setInterval(() => { if (!document.hidden) regions.refresh("system-meters"); }, 10000);
-    maintenance();
-  }
+  if (regions.regionEl("system-meters")) maintenance();
 }

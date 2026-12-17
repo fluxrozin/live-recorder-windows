@@ -73,7 +73,9 @@ def test_every_page_renders_in_each_scenario(tmp_path, scenario):
 def test_templates_have_no_inline_script_style_or_handlers():
     """CSP（インライン禁止）を守るための回帰。テンプレートに直書きのスクリプト・スタイル・イベント属性を置かない。"""
     offenders = []
-    for path in TEMPLATES.glob("*.html"):
+    paths = sorted(TEMPLATES.rglob("*.html"))
+    assert len(paths) >= 20  # 表示層（app/ 以下）を実際に検査している
+    for path in paths:
         text = path.read_text(encoding="utf-8")
         for pattern, label in (
             (r"<script(?![^>]*\bsrc=)[^>]*>", "inline script"),
@@ -87,24 +89,25 @@ def test_templates_have_no_inline_script_style_or_handlers():
 
 
 def test_history_six_columns_and_single_comment_status(tmp_path):
+    """録画の一覧（録画一覧・ホームの最近の録画）は6列。コメントは件数だけの列、状態は工程の印の列に1回だけ出す。"""
     service, engine = _service(tmp_path, "stress")
     try:
         client = TestClient(service.app, base_url=HOST)
         with engine.begin() as conn:
             conn.execute(segments.update().where(segments.c.session_id == ui_fixture.STRESS_SESSION)
                          .values(srt_state="held", speech_export_state="failed"))
-        for path in ("/partials/recordings", "/partials/dashboard/history"):
+        for path in ("/partials/recordings", "/partials/dashboard/recent"):
             page = client.get(path).text
-            assert page.count('<th scope="col"') == 6 and "col-why" not in page
-            if path == "/partials/recordings":
-                assert 'colspan="6"' in page
-            row = page.split(f'data-session="{ui_fixture.STRESS_SESSION}"', 1)[1].split("</tr>", 1)[0]
-            cells = re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)
-            assert len(cells) == 6
-            assert re.fullmatch(r'<span class="num">[\d,]+</span>', cells[4].strip())
-            assert "一部のみ" not in "".join(cells[:5])
-            assert cells[5].count(">一部のみ<") == 1
-            assert ">SRT出力保留<" in cells[5] and ">SRT出力失敗<" in cells[5]
+            head = re.search(r'<div class="colh g-rec" aria-hidden="true">(.*?)</div>', page, re.S)
+            assert head and re.findall(r"<span[^>]*>(.*?)</span>", head.group(1)) == [
+                "タイトル・配信者", "開始", "長さ", "サイズ", "コメント", "工程"]
+            row = _list_row(page, ui_fixture.STRESS_SESSION)
+            cells = re.findall(r'<span class="num( r)?">(.*?)</span>', row)
+            assert len(cells) == 4 and re.fullmatch(r"[\d,]+", cells[3][1])  # 開始・長さ・サイズ・コメント件数
+            flow = re.search(r'<span class="fs" role="img" aria-label="([^"]+)">', row).group(1)
+            assert flow.count("一部のみ") == 1 and "コメント：一部のみ" in flow
+            assert "一部のみ" not in row.split('<span class="fs"', 1)[0]
+            assert "SRT：" in flow and ("保留" in flow.split("SRT：", 1)[1] or "失敗" in flow.split("SRT：", 1)[1])
     finally:
         engine.dispose()
 
@@ -115,40 +118,44 @@ def test_recordings_list_matrix_need_views_and_search(tmp_path):
     try:
         client = TestClient(service.app, base_url=HOST)
         multi = ui_fixture.MULTI_SESSION
+        mark = f'id="recording-{multi}"'
+        stress_mark = f'id="recording-{ui_fixture.STRESS_SESSION}"'
         page = client.get("/recordings").text
-        assert f'data-session="{multi}"' in page and "3区間" in page
-        assert "音声：失敗 1/3" in page  # 完了・失敗・処理中の3区間は失敗が優先
-        assert "ASS：保留 1/3" in page  # 保留は処理中より優先（利用者の対応が要る）
-        counts = re.search(r'need=attention"[^>]*>問題あり<span class="n">(\d+)</span>', page)
+        multi_row = _list_row(page, multi)
+        assert "文字起こし：失敗 1/3" in multi_row  # 完了・失敗・処理中の3区間は失敗が優先
+        assert "ASS：保留 1/3" in multi_row  # 保留は処理中より優先（利用者の対応が要る）
+        assert "音声：失敗 1/3（区間1 収録済み・区間2 失敗・区間3 処理中）" in multi_row  # 区間ごとの内訳は印の title
+        counts = re.search(r'data-count-key="attention">問題あり<em class="num">(\d+)</em>', page)
         assert counts and int(counts.group(1)) >= 1
         attention = client.get("/recordings?need=attention").text
         active = client.get("/recordings?need=active").text
-        assert f'data-session="{multi}"' in attention and f'data-session="{multi}"' in active
-        assert int(counts.group(1)) == attention.count('data-session="')
+        assert mark in attention and mark in active
+        assert int(counts.group(1)) == attention.count('id="recording-')
         # コメント収集が一部のみの録画は「問題あり」に含み、「処理中」には含めない。
-        assert f'data-session="{ui_fixture.STRESS_SESSION}"' in attention
-        assert f'data-session="{ui_fixture.STRESS_SESSION}"' not in active
+        assert stress_mark in attention and stress_mark not in active
         assert "コメント：一部のみ" in page
         # 3区間の録画は収集完了・コメント0件：全区間「対象なし」で、コメントSRT（valid）の出力状態は見ない。
-        multi_row = page[page.index(f'data-session="{multi}"'):]
-        assert "コメント：対象なし" in multi_row[:multi_row.index("</tr>")]
-        assert 'aria-current="page">問題あり' in attention
+        assert "コメント：対象なし" in multi_row
+        assert 'data-count-key="attention" aria-current="page">問題あり' in attention
         home = client.get("/").text
-        assert '>要対応</h2>' in home and 'href="/recordings?need=attention"' in home
+        assert '<h2 id="attention-title">要対応' in home and 'href="/recordings?need=attention"' in home
         searched = client.get("/recordings?q=mizuki").text
-        assert f'data-session="{multi}"' in searched and f'data-session="{ui_fixture.STRESS_SESSION}"' not in searched
-        assert f'data-session="{multi}"' in client.get("/recordings?q=3区間").text
+        assert mark in searched and stress_mark not in searched
+        assert mark in client.get("/recordings?q=3区間").text
         assert "条件に合う録画はありません" in client.get("/recordings?q=zzz").text
         assert client.get("/recordings?need=bogus").status_code == 422
         partial = client.get("/partials/recordings?need=active").text
-        assert f'data-session="{multi}"' in partial and "<html" not in partial
+        assert mark in partial and "<html" not in partial
         detail = client.get(f"/recordings/{multi}").text
-        assert "<title>mizuki_lab | 録画 | LiveRecorder</title>" in detail
-        assert detail.count('class="matrix-seg"') == 3 and "CUDAのメモリが不足しました（架空）" in detail
+        assert "<title>3区間に分かれた架空配信 | 録画 | LiveRecorder</title>" in detail
+        text = " ".join(re.sub(r"<[^>]+>", " ", detail).split())
+        assert "区間1 00:30:00" in text and "区間2 00:30:00" in text and "区間3 00:30:00" in text and "区間4" not in text
+        assert "CUDAのメモリが不足しました（架空）" in detail
         assert 'aria-current="page">概要' in detail and multi in detail
         # アーカイブ削除は見出しの操作に直接置き、「…」メニューとセッションIDのコピーは置かない（2026-12-06 利用者判断）。
-        status = detail[detail.index('class="rec-actions"'):detail.index('aria-label="録画の記録"')]
-        assert 'class="btn btn-sm btn-danger" data-open="archive-del-dialog"' in status
+        # 字幕の処理中は押せず、理由を添える。
+        delete = re.search(r'<button[^>]*data-open-dialog="archive-del-dialog"[^>]*>アーカイブを削除…</button>', detail)
+        assert delete and " disabled" in delete.group(0) and 'title="字幕生成または確定処理が進行中のため削除できません"' in delete.group(0)
         assert 'data-view-id="recording-menu"' not in detail and "セッションIDをコピー" not in detail
     finally:
         engine.dispose()
@@ -169,24 +176,24 @@ def test_stress_detail_shows_comment_breakdown_wall_gap_and_processing_times(tmp
     try:
         client = TestClient(service.app, base_url=HOST)
         page = client.get(f"/recordings/{ui_fixture.STRESS_SESSION}").text
-        assert "コメントの内訳" in page
         text = " ".join(re.sub(r"<[^>]+>", " ", page).split())
-        # 右の列の「コメントの内訳」は受信から保存までの流れで示す（2026-12-15 AB 共通）
-        assert "受信 640 → 重複除外 28 → 破棄 12 → 保存 600" in text and "収集エラーあり" in page
-        assert "最終受信" in page
-        assert "録画ファイルの再生時間が取得時間より5分00秒短い" in page
-        assert "録画の途中に時間の飛び 1か所（計300秒）" in page
-        assert "橙の線は録画の途中で時間が飛んだ位置です。" in page
+        # 右の列のコメントの札に、受信から保存までの流れ・収集エラーの有無・最終受信を出す
+        assert '<h2 id="cmt-title">コメント' in page
+        assert "受信 → 重複を除外 → 保存 640 → 28 → 破棄 12 → 600" in text and "収集エラーあり" in page
+        assert "最終受信 12/02 12:22:03" in text
+        assert "取得時間より 5分00秒 短い" in text
+        assert "録画の途中に時間の飛び 1か所（計5分00秒）" in text
+        assert "橙の線は録画の途中で時間が飛んだ位置です。" in page and 'class="shiftm"' in page
         assert "壁時計" not in page and "途中欠落" not in page
-        assert "文字起こし 2分31秒" in page and "large-v3 / GPU" in page
+        assert "812 cue・large-v3・GPU・2分31秒" in text
         assert "話者推定 2分52秒" in page  # 拡張ASS
-        assert "最終LIVE確認 2026/12/02 12:21:08" in page and "猶予後に確定した時刻" in page
-        assert "ファイル名はタイトルが分かる前に決まったため「無題」のままです" in page
-        # 「コメントの内訳」は右の列（本文の部分更新）、見出し側の部分更新は数値の帯のコメント件数
+        assert "最終LIVE確認 2026/12/02 12:21:08・終了は猶予後に確定した時刻" in page
+        assert "タイトルが分かる前に決まったため「無題」のままです" in page
+        # コメントの札は本文の部分更新、見出し側の部分更新（工程の帯）には含めない
         body = client.get(f"/partials/recordings/{ui_fixture.STRESS_SESSION}").text
-        status = client.get(f"/partials/recordings/{ui_fixture.STRESS_SESSION}?part=status").text
-        assert "コメントの内訳" in body and "コメントの内訳" not in status
-        assert '<span class="k">コメント</span>' in status
+        head = client.get(f"/partials/recordings/{ui_fixture.STRESS_SESSION}/head").text
+        assert "受信 → 重複を除外 → 保存" in body and "受信 → 重複を除外 → 保存" not in head
+        assert "<html" not in body and "<html" not in head
     finally:
         engine.dispose()
 
@@ -205,9 +212,9 @@ def test_recording_time_jumps_are_independent_of_acquisition_time_and_sync(tmp_p
                                      '{"media_ms":0,"wall_gap_ms":9000,"kind":"pts_compressed"}]',
             ))
         url = f"/partials/recordings/{sid}"
-        page = client.get(url).text
-        assert "録画ファイルの再生時間が取得時間より23秒短い" in page
-        assert "録画の途中に時間の飛び 2か所（計15.25秒）" in page
+        text = " ".join(re.sub(r"<[^>]+>", " ", client.get(url).text).split())
+        assert "取得時間より 23秒 短い" in text
+        assert "録画の途中に時間の飛び 2か所（計15秒）" in text  # 位置0の飛びは数えない（7.5秒＋7.75秒）
         with engine.begin() as conn:
             conn.execute(part.values(duration_ms=3_000_000 - 9_999, timeline_shifts_json="invalid"))
         page = client.get(url).text
@@ -231,12 +238,13 @@ def test_running_subtitle_shows_elapsed_time(tmp_path, kind):
         detail = client.get(detail_url).text
         elapsed = f'data-elapsed-from="{started}"'
         assert elapsed in detail and elapsed in client.get(detail_url + "/timeline").text
-        text = " ".join(re.sub(r"<[^>]+>", " ", detail).split())
+        table = detail[detail.index('<th scope="row">文字起こし'):detail.index('<th scope="row">SRT')]
+        text = " ".join(re.sub(r"<[^>]+>", " ", table).split())
         if kind == "speech":
-            # 「区間と成果物」のセルは状態 → 処理 → ファイルの順（2026-12-15 AB 共通）
-            assert "音声SRT 処理中 経過 — 未出力 中止" in text
+            # 「区間と成果物」の文字起こしのセルは状態 → 経過 → 中止の順
+            assert re.search(r"文字起こし 処理中 .*経過 — 中止 ASS", text), text
         else:
-            assert "出力 処理中" not in text
+            assert re.search(r"ASS .*経過 — 中止", text), text
     finally:
         engine.dispose()
 
@@ -262,24 +270,26 @@ def test_acquisition_health_is_shown_on_system_and_dashboard(tmp_path):
         health.record(engine, "tiktok", "signing", False, "signing_rate_limited")
         client = TestClient(service.app, base_url=HOST)
         system = client.get("/system").text
-        assert "取得の健全性" in system and "1 件 連続失敗" in system
+        assert '<h2 id="acq-title">取得の健全性' in system and ">1件 連続失敗<" in system
         # サービス1行・処理の列：行はサービスの数だけ、列は監視・録画・コメント・署名と送信枠
-        table = system[system.index('class="t health-table"'):]
+        table = system[system.index("<caption class=\"sr-only\">サービスごとの処理"):]
         table = table[:table.index("</table>")]
         assert table.count("<tr>") == 3  # 見出し＋2サービス
-        assert all(f'<th scope="col">{label}</th>' in table for label in ("監視", "録画", "コメント", "署名"))
+        assert all(f'<th scope="col">{label}</th>' in table for label in ("監視", "録画", "コメント", "署名", "監視の送信枠"))
         # 連続失敗は表の上の帯に理由とログへの導線、表のセルは回数だけ。Streamlink の更新手順は画面に置かない
-        alert = system[system.index("health-alert"):system.index('class="t health-table"')]
-        assert "TikTok · 録画が連続 4 回失敗" in alert and "No playable streams found（架空 3）" in alert
+        alert = system[system.index('<h2 id="acq-title">'):system.index("<caption class=\"sr-only\">サービスごとの処理")]
+        assert "TikTok・録画が連続 4 回失敗" in alert and "No playable streams found（架空 3）" in alert
         assert 'href="/system/logs?level=WARNING"' in alert and "連続 4 回" in table
         assert "streamlink-howto" not in system and "更新手順" not in system
         assert table.index("TikTok") < table.index("ツイキャス")  # 異常のあるサービスが先頭
-        # 連続失敗に達しない最終失敗の理由は折りたたみの一覧に出す
-        folded = system[system.index("処理ごとの最終失敗"):]
-        assert "TikTok · 署名" in folded[:folded.index("</details>")] and "signing_rate_limited" in folded[:folded.index("</details>")]
+        # 連続失敗に達しない最終失敗の理由は「処理ごとの最終失敗」に出す
+        folded = system[system.index('<h2 id="lastfail-title">'):]
+        folded = folded[:folded.index("</section>")]
+        assert "TikTok" in folded and "署名" in folded and "signing_rate_limited" in folded
         assert client.get("/api/v1/health").json()["streamlink_warning_services"] == ["tiktok"]
         attention = client.get("/partials/dashboard/attention").text
-        assert "TikTokの録画が 4 回続けて失敗しています" in attention and 'href="/system#acq-health-title"' in attention
+        assert "TikTokの録画が 4 回続けて失敗しています" in attention and 'href="/system#acq-title"' in attention
+        assert 'id="acq-title"' in system  # 要対応のリンク先の見出しがある
     finally:
         engine.dispose()
 
@@ -337,20 +347,21 @@ def test_author_modes_separate_same_display_name_and_keep_filters(tmp_path):
     try:
         client = TestClient(service.app, base_url=HOST)
         sid = ui_fixture.STRESS_SESSION
-        loose = client.get(f"/partials/recordings/{sid}/timeline?seg=all&author=%E5%90%8C%E3%81%98%E8%A1%A8%E7%A4%BA%E5%90%8D&page_size=200")
-        exact = client.get(f"/partials/recordings/{sid}/timeline?seg=all&author=%40SAME_NAME_1&author_mode=id_exact&page_size=200")
-        partial_id = client.get(f"/partials/recordings/{sid}/timeline?seg=all&author=same_name&author_mode=id&page_size=200")
-        by_name = client.get(f"/partials/recordings/{sid}/timeline?seg=all&author=viewer1&author_mode=name&page_size=200")
-        assert "全 300 件" in loose.text  # 同じ表示名は2人（same_name_1 / same_name_3）で300件
-        assert "全 150 件" in exact.text  # IDの完全一致（@・大文字小文字は無視）で1人だけ
-        assert "全 300 件" in partial_id.text
-        assert "全 0 件" in by_name.text and "条件に一致するコメントはありません" in by_name.text  # 表示名だけではIDに当たらない
+        base = f"/partials/timeline/{sid}?seg=all&page_size=200&part=rows"
+        loose = client.get(f"{base}&author=%E5%90%8C%E3%81%98%E8%A1%A8%E7%A4%BA%E5%90%8D")
+        exact = client.get(f"{base}&author=%40SAME_NAME_1&author_mode=id_exact")
+        partial_id = client.get(f"{base}&author=same_name&author_mode=id")
+        by_name = client.get(f"{base}&author=viewer1&author_mode=name")
+        assert '<span class="pg-r">300件・1 / 2ページ</span>' in loose.text  # 同じ表示名は2人（same_name_1 / same_name_3）で300件
+        assert re.search(r'<span class="pg-r">150件(・1 / 1ページ)?</span>', exact.text)  # IDの完全一致（@・大文字小文字は無視）で1人だけ
+        assert '<span class="pg-r">300件・1 / 2ページ</span>' in partial_id.text
+        assert "@viewer1<" not in by_name.text and 'data-key="c' not in by_name.text  # 表示名だけではIDに当たらない
         paged = client.get(f"/recordings/{sid}/timeline?seg=all&author=same_name_1&author_mode=id_exact&page_size=50").text
         assert paged.count("author_mode=id_exact") >= 2  # 自動更新の取得先とページ送りに条件が残る
         assert '<option value="id_exact" selected>' in paged
         assert client.get(f"/recordings/{sid}/timeline?seg=all&author_mode=bogus").status_code == 422
         search = client.get("/partials/search?author=same_name_3&author_mode=id_exact&kind=comment&page_size=200")
-        assert "全 150 件" in search.text
+        assert '<p class="note num">150件・1本の録画</p>' in search.text
     finally:
         engine.dispose()
 
@@ -369,5 +380,34 @@ def test_tables_have_no_row_copy(tmp_path):
             assert "data-key=" in page  # 行は描画されている
             for gone in ("data-copy-rows", "data-copy-line", "data-copy-pick", "data-copy-scope", "行をコピー", "col-pick"):
                 assert gone not in page
+    finally:
+        engine.dispose()
+
+
+
+def _list_row(page: str, sid: str) -> str:
+    """録画の一覧（録画一覧は id、ホームの最近の録画は href）から1行を取り出す。"""
+    marker = f'id="recording-{sid}"' if f'id="recording-{sid}"' in page else f'href="/recordings/{sid}"'
+    return page.split(marker, 1)[1].split("</li>", 1)[0]
+
+
+def test_watch_links_on_recording_head_and_streamer_panel(tmp_path):
+    """録画詳細の見出しと配信者パネルから、対応サービスの視聴ページを新しいタブで開ける。未対応サービスでは出さない。"""
+    from live_recorder_windows.database import broadcasts
+    from live_recorder_windows.database import sessions as sessions_table
+
+    service, engine = _service(tmp_path, "stress")
+    try:
+        client = TestClient(service.app, base_url=HOST)
+        sid = ui_fixture.STRESS_SESSION
+        head = client.get(f"/partials/recordings/{sid}/head").text
+        assert 'href="https://www.tiktok.com/@sora_hinata/live" target="_blank" rel="noopener noreferrer"' in head
+        assert "の配信ページをTikTokで開く（新しいタブ）" in head
+        with engine.begin() as conn:
+            cast = conn.execute(sessions_table.select().where(sessions_table.c.id == sid)).mappings().one()["broadcast_id"]
+            conn.execute(broadcasts.update().where(broadcasts.c.id == cast).values(platform="fixture"))
+        assert "配信ページ" not in client.get(f"/partials/recordings/{sid}/head").text
+        panel = client.get("/partials/streamers/1/panel").text
+        assert 'target="_blank" rel="noopener noreferrer"' in panel and "の配信ページを" in panel
     finally:
         engine.dispose()

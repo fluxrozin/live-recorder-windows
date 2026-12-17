@@ -1354,7 +1354,7 @@ class Web:
                 items.append({
                     "level": "err", "title": f"{SERVICE_LABEL.get(row['platform'], row['platform'])}の{row['kind_label']}が {row['streak']} 回続けて失敗しています",
                     "detail": stored_reason_label(row["last_reason"]) + (f" · 最終 {self.dt(row['last_failure_at'], '%H:%M')}" if row["last_failure_at"] else ""),
-                    "links": [("ログ", f"/system/logs?{urlencode({'level': 'WARNING'})}", "ghost"), ("システム", "/system#acq-health-title", "")],
+                    "links": [("ログ", f"/system/logs?{urlencode({'level': 'WARNING'})}", "ghost"), ("システム", "/system#acq-title", "")],
                 })
         for failure in list(self.recorder.failures)[:3]:
             items.append({

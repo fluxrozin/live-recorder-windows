@@ -141,3 +141,14 @@ a.prow:hover { background: var(--hover); text-decoration: none; }
   .li .col-w { display: none !important; }
   .filters .search .inp { width: 180px; }
 }
+/* 1024px未満：行は名前の下に状態・切替・確認を折り返す。列見出しは飾り（aria-hidden）なので隠す。 */
+@media (max-width: 1023px) {
+  .li.h { display: none; }
+  .lrows .li { display: flex; flex-wrap: wrap; gap: 6px 12px; }
+  .lrows .li > .who { flex: 1 1 calc(100% - 40px); min-width: 0; }
+  .pn { padding: 14px; grid-template-columns: minmax(0, 1fr); }
+  .pn > * { min-width: 0; }
+  .prow.h { display: none; }
+  a.prow { display: flex; flex-wrap: wrap; gap: 4px 12px; padding: 6px 8px; }
+  a.prow > :first-child { flex: 1 0 100%; min-width: 0; }
+}
