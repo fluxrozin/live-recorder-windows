@@ -169,7 +169,7 @@ def _regular(row: dict, platform: str, account: str) -> dict:
     else:
         query.update(author=row["name"], author_mode="name")
     return {"name": row["name"], "sessions": row["sessions"], "count": row["count"],
-            "author_id": row.get("author_id") or "", "href": "/search?" + urlencode(query)}
+            "author_id": row.get("author_id") or "", "href": "/search?" + urlencode(query, safe="/")}
 
 
 VOICE_STATE_LABEL = {"none": "未登録", "building": "構築中", "ready": "利用可能", "mismatch": "要確認（モデル不一致）"}

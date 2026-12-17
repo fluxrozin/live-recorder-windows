@@ -1,0 +1,283 @@
+// 設定：変更の追跡（カテゴリの変更数・保存バー）、保存と照合（版の衝突・結果不明は読み直す）、
+// 自動削除の範囲が広がるときの確認、未保存のまま離れるときの確認（beforeunload とアプリ内リンク）、
+// 保存先の参照、認証情報、AI 機能の準備。
+import { api, errorText, getJson, running, toast } from "../core/actions.js";
+import { confirmAction, openDialog } from "../core/interaction.js";
+import * as regions from "../core/regions.js";
+import * as setup from "../components/setup.js";
+
+const $ = (sel, scope = document) => scope.querySelector(sel);
+const $$ = (sel, scope = document) => [...scope.querySelectorAll(sel)];
+const root = $("#settings-root");
+const fields = () => $$("[data-key]", root);
+const save = $("#save");
+const discard = $("#discard");
+const bar = $("#savebar");
+const text = $("#save-text");
+let saving = false;
+let result = "";
+
+const read = (f) => (f.dataset.kind === "bool" ? f.checked : f.value);
+const initial = (f) => (f.dataset.kind === "bool" ? f.dataset.initial === "true" : f.dataset.initial);
+const same = (f) => {
+  const now = read(f);
+  if (f.dataset.kind === "number" || f.dataset.kind === "int") return now !== "" && Number(now) === Number(f.dataset.initial);
+  return now === initial(f);
+};
+const catOf = (f) => Number(f.closest(".sgrp")?.id.replace("cat-", "") ?? -1);
+
+function changed() {
+  const values = {};
+  for (const f of fields()) {
+    if (same(f)) continue;
+    const raw = read(f);
+    values[f.dataset.key] = ["number", "int"].includes(f.dataset.kind) ? (raw === "" ? raw : Number(raw)) : raw;
+  }
+  return values;
+}
+
+function paint() {
+  const counts = new Map();
+  let errors = 0;
+  for (const f of fields()) {
+    const dirty = !same(f);
+    const card = f.closest(".scard");
+    card?.classList.toggle("changed", dirty);
+    const mark = $("[data-dirty]", card);
+    if (mark) mark.hidden = !dirty;
+    if (dirty) counts.set(catOf(f), (counts.get(catOf(f)) || 0) + 1);
+    if (f.getAttribute("aria-invalid") === "true") errors += 1;
+    if (f.dataset.kind === "bool") { const l = $("[data-bool-label]", f.closest("label")); if (l) l.textContent = f.checked ? "オン" : "オフ"; }
+  }
+  const total = [...counts.values()].reduce((a, b) => a + b, 0);
+  for (const el of $$("[data-cat-count]")) {
+    const n = counts.get(Number(el.dataset.catCount)) || 0;
+    el.hidden = !n;
+    el.textContent = String(n);
+  }
+  text.textContent = saving ? "保存中…" : errors ? `入力エラー ${errors}件（未保存 ${total}件）` : total ? `未保存の変更 ${total}件` : result || "変更なし";
+  save.disabled = saving || !total;
+  discard.disabled = saving || !total;
+  bar.toggleAttribute("data-idle", !total && !errors && !saving && !result);
+  bar.classList.toggle("err", errors > 0);
+  $$("[data-browse]").forEach((b) => { b.disabled = saving || b.dataset.busy === "1"; });
+  window.onbeforeunload = total ? (e) => { e.preventDefault(); } : null;
+  return total;
+}
+
+function clearError(f) {
+  f.removeAttribute("aria-invalid");
+  const e = $(`[data-error-for="${CSS.escape(f.dataset.key)}"]`, root);
+  if (e) e.textContent = "";
+}
+
+async function reconcile(values) {
+  try {
+    const current = await getJson("/api/v1/settings");
+    root.dataset.revision = current.revision;
+    $("#settings-version").hidden = true;
+    for (const f of fields()) {
+      const edited = f.dataset.key in values || !same(f);
+      f.dataset.initial = String(current.values[f.dataset.key]);
+      if (!edited) { if (f.dataset.kind === "bool") f.checked = initial(f); else f.value = f.dataset.initial; }
+    }
+    result = "最新の保存値と照合しました。残った未保存の変更を確認してください";
+  } catch {
+    result = "保存結果は未確認です。入力は保持されています";
+  }
+}
+
+async function performSave(values, confirmExpansion = false) {
+  if (saving) return;
+  saving = true;
+  result = "";
+  paint();
+  let r;
+  try {
+    const payload = { revision: root.dataset.revision, values };
+    if (confirmExpansion) payload.confirm_retention_expansion = true;
+    r = await api("PUT", "/api/v1/settings", payload);
+  } catch { r = { ok: false, status: 0, json: null }; }
+  const errs = r.json?.error?.fields || {};
+  if ((r.ok && !r.json?.revision) || (!r.ok && (r.status === 0 || r.status >= 500 || (r.status === 409 && !errs.confirm_retention_expansion)))) {
+    await reconcile(values);
+    saving = false;
+    paint();
+    return;
+  }
+  saving = false;
+  if (r.ok) {
+    root.dataset.revision = r.json.revision;
+    $("#settings-version").hidden = true;
+    for (const f of fields()) { if (f.dataset.key in values) f.dataset.initial = String(values[f.dataset.key]); clearError(f); }
+    const pending = (r.json.pending_restart || []).length;
+    result = pending ? `保存しました（再起動後に反映される設定 ${pending}件）` : "保存しました";
+    if (values["web.display_font"]) document.documentElement.dataset.font = values["web.display_font"];
+    paint();
+    const migration = r.json.migration_pending;
+    const saved = pending ? `設定を保存しました。再起動後に反映される設定が ${pending}件あります` : "設定を保存しました";
+    toast(migration ? `${saved}。旧保存先に録画が ${migration}件あります。システムの「保存先の移行」から移せます` : saved);
+    regions.mark(["settings"]);
+    return;
+  }
+  if (errs.confirm_retention_expansion) {
+    paint();
+    if (JSON.stringify(changed()) !== JSON.stringify(values)) { text.textContent = "保存待ちの間に入力が変わりました。現在の条件で保存し直してください"; return; }
+    confirmRetention(values);
+    return;
+  }
+  for (const f of fields()) {
+    if (errs[f.dataset.key]) {
+      f.setAttribute("aria-invalid", "true");
+      $(`[data-error-for="${CSS.escape(f.dataset.key)}"]`, root).textContent = errs[f.dataset.key];
+    }
+  }
+  paint();
+  text.textContent = `${errorText(r)}（入力は保持しています）`;
+  const first = fields().find((f) => f.getAttribute("aria-invalid") === "true");
+  if (first) { first.scrollIntoView({ block: "center" }); first.focus({ preventScroll: true }); }
+}
+
+const RETENTION = {
+  "storage.auto_delete_enabled": "自動削除",
+  "storage.archive_retention_days": "保存期間（日）",
+  "storage.max_recording_gib": "保存上限（GiB）",
+  "storage.min_free_gib": "最低空き容量（GiB）",
+};
+let pendingValues = null;
+function confirmRetention(values) {
+  const list = $("#rc-changes");
+  list.replaceChildren();
+  const fmt = (v) => (typeof v === "boolean" ? (v ? "オン" : "オフ") : String(v));
+  for (const [key, name] of Object.entries(RETENTION)) {
+    if (!(key in values)) continue;
+    const f = $(`[data-key="${CSS.escape(key)}"]`, root);
+    const li = document.createElement("li");
+    li.textContent = `${name} ${fmt(initial(f))} → ${fmt(values[key])}`;
+    list.append(li);
+  }
+  pendingValues = values;
+  openDialog($("#retention-dialog"), save);
+}
+
+// ---------- カテゴリの目次：押した節へ移り、見えている節に印 ----------
+function watchCats() {
+  const links = new Map($$(".cats a[data-cat]").map((a) => [`cat-${a.dataset.cat}`, a]));
+  const seen = new Map();
+  const obs = new IntersectionObserver((entries) => {
+    for (const e of entries) seen.set(e.target.id, e.isIntersecting);
+    const first = [...links.keys()].find((id) => seen.get(id));
+    links.forEach((a, id) => { if (id === first) a.setAttribute("aria-current", "true"); else a.removeAttribute("aria-current"); });
+  }, { rootMargin: "0px 0px -60% 0px" });
+  for (const id of links.keys()) { const s = document.getElementById(id); if (s) obs.observe(s); }
+}
+
+// ---------- 認証情報 ----------
+let secretRef = null;
+function setBadge(card, label) {
+  const badge = $(".bdg", card);
+  if (!badge) return;
+  badge.className = "bdg ok";
+  badge.lastChild.textContent = label;
+}
+
+export function start() {
+  if (!root) return;
+  setup.start((before, after) => {
+    // 同意保存の直前の版を画面が持っているときだけ追従する（別タブの保存を含む版は採用しない）
+    if (before && after && root.dataset.revision === before) { root.dataset.revision = after; $("#settings-version").hidden = true; }
+  });
+  regions.onJson("settings-version", (content, el) => { el.hidden = !content?.revision || content.revision === root.dataset.revision; });
+  root.addEventListener("input", (e) => { if (e.target.matches("[data-key]")) { clearError(e.target); result = ""; paint(); } });
+  root.addEventListener("change", (e) => { if (e.target.matches("[data-key]")) { result = ""; paint(); } });
+  discard.addEventListener("click", () => {
+    if (saving) return;
+    for (const f of fields()) { if (f.dataset.kind === "bool") f.checked = initial(f); else f.value = f.dataset.initial; clearError(f); }
+    result = "";
+    paint();
+  });
+  save.addEventListener("click", () => { if (!saving) performSave(changed()); });
+  $("#retention-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("#retention-dialog").close("");
+    if (pendingValues) { const v = pendingValues; pendingValues = null; await performSave(v, true); }
+  });
+  // 保存先の参照（Windows のフォルダー選択）
+  root.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-browse]");
+    if (!b || saving || b.dataset.busy === "1") return;
+    const f = document.getElementById(b.getAttribute("aria-controls"));
+    b.dataset.busy = "1";
+    clearError(f);
+    paint();
+    let r;
+    try { r = await api("POST", "/api/v1/settings/recording-root/browse", { initial: f.value }, 600000); } catch { r = { ok: false, status: 0 }; }
+    b.dataset.busy = "0";
+    if (r.ok && r.json?.cancelled) { paint(); return; }
+    if (r.ok && typeof r.json?.path === "string" && r.json.path) { f.value = r.json.path; result = ""; paint(); return; }
+    f.setAttribute("aria-invalid", "true");
+    $(`[data-error-for="${CSS.escape(f.dataset.key)}"]`, root).textContent = r.ok ? "フォルダを選択できませんでした" : errorText(r);
+    paint();
+    f.focus();
+  });
+  // 認証情報：登録・置換はダイアログ、削除は確認ダイアログ
+  root.addEventListener("click", async (e) => {
+    const set = e.target.closest("[data-secret-set]");
+    if (set) {
+      secretRef = set.dataset.secretSet;
+      const card = set.closest("[data-secret]");
+      $("#sc-label").textContent = card.dataset.label;
+      $("#sc-title").textContent = `${card.dataset.label}を${set.textContent.includes("置き換") ? "置き換え" : "登録"}`;
+      $("#sc-value").value = "";
+      $("#sc-err").textContent = "";
+      openDialog($("#secret-dialog"), set);
+      return;
+    }
+    const del = e.target.closest("[data-secret-delete]");
+    if (del) {
+      const card = del.closest("[data-secret]");
+      const ok = await confirmAction({ title: `${card.dataset.label}を削除しますか？`, text: "保存した値を削除します。再起動後に未設定になります。", ok: "削除する", danger: true });
+      if (!ok) return;
+      await running(del, async () => {
+        try {
+          const r = await api("DELETE", `/api/v1/credentials/${encodeURIComponent(del.dataset.secretDelete)}`);
+          if (r.ok) { setBadge(card, "未設定（再起動後に反映）"); del.hidden = true; toast("認証情報を削除しました。再起動後に未設定になります"); }
+          else $("[data-secret-err]", card).textContent = errorText(r);
+        } catch { $("[data-secret-err]", card).textContent = "削除できたか確認できませんでした"; }
+      });
+    }
+  });
+  $("#secret-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const input = $("#sc-value");
+    const err = $("#sc-err");
+    err.textContent = "";
+    if (!input.value) { err.textContent = "値を入力してください（空欄では変更しません）"; return; }
+    await running($("#sc-submit"), async () => {
+      try {
+        const r = await api("PUT", `/api/v1/credentials/${encodeURIComponent(secretRef)}`, { value: input.value });
+        input.value = "";
+        if (r.ok) {
+          const card = $(`[data-secret="${CSS.escape(secretRef)}"]`, root);
+          setBadge(card, "設定済み（再起動後に反映）");
+          $("#secret-dialog").close("");
+          toast("認証情報を保存しました。再起動後に反映されます");
+        } else err.textContent = errorText(r);
+      } catch { input.value = ""; err.textContent = "保存できたか確認できませんでした"; }
+    });
+  });
+  // 未保存のままアプリ内のリンクで離れるときは確認する
+  document.addEventListener("click", async (e) => {
+    const a = e.target.closest("a[href]");
+    if (!a || e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || a.target === "_blank") return;
+    const url = new URL(a.href, location.href);
+    if (url.origin !== location.origin || (url.pathname === location.pathname && url.hash)) return;
+    if (!Object.keys(changed()).length && !saving) return;
+    e.preventDefault();
+    const ok = await confirmAction({ title: "保存していない変更があります", text: "このまま移動すると、保存していない変更は失われます。", ok: "保存せずに移動", danger: true });
+    if (ok) { window.onbeforeunload = null; location.assign(url.href); }
+  });
+  watchCats();
+  if (location.hash) document.getElementById(location.hash.slice(1))?.scrollIntoView();
+  paint();
+}

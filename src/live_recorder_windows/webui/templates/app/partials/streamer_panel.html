@@ -35,7 +35,7 @@
       {% if P.linkable %}<span class="h-r"><select class="sel sm" id="pn-add-account" aria-label="追加するアカウント"><option value="">アカウントを追加…</option>{% for s in P.linkable %}<option value="{{ s.id }}">{{ s.label }}</option>{% endfor %}</select><button type="button" class="btn sm" data-profile-add="{{ P.profile.id }}">追加</button></span>{% endif %}
     </h3>
     {% for a in P.accounts %}
-    <div class="acc2{{ ' sel' if a.id == P.selected }}" data-sid="{{ a.id }}" data-name="{{ a.name }}" data-mon="{{ 'true' if a.monitoring else 'false' }}" data-rec="{{ 'true' if a.recording else 'false' }}" data-auto="{{ 'true' if a.auto_open else 'false' }}">
+    <div class="acc2{{ ' cur' if a.id == P.selected }}" data-sid="{{ a.id }}" data-name="{{ a.name }}" data-mon="{{ 'true' if a.monitoring else 'false' }}" data-rec="{{ 'true' if a.recording else 'false' }}" data-auto="{{ 'true' if a.auto_open else 'false' }}">
       <span class="svc {{ a.platform }}" aria-hidden="true">{{ {"tiktok": "TT", "twitcasting": "TC"}.get(a.platform, a.platform[:2]|upper) }}</span>
       <div class="acc-t"><b>{{ a.service }}・{{ a.name }} <span class="mute">@{{ a.nid }}</span>{% if not a.listed %} {{ ui.tag("一覧から削除済み") }}{% endif %}</b>
         <small class="num">確認 {% if a.checked.iso %}<time datetime="{{ a.checked.iso }}" title="{{ a.checked.title }}" class="{{ 'stale' if a.checked.stale }}" data-checked>{{ a.checked.text }}</time>{% else %}<span data-checked>未確認</span>{% endif %}・録画 {{ a.sessions|num }}件{% if a.reason %}・<span class="why">{{ a.reason }}</span>{% endif %}</small></div>

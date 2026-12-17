@@ -159,7 +159,8 @@ def test_monitor_status_matches_monitor_badge():
         for reason in (None, "timeout", USER_NOT_FOUND_REASON):
             kind, label = old.monitor_badge(state, reason)
             got = status.monitor_status(state, reason)
-            assert (got["tone"], got["label"]) == (kind, label)
+            # 新しい色の語彙では旧 "error" を "err" と呼ぶ（工程の印と同じ）。
+            assert (got["tone"], got["label"]) == ({"error": "err"}.get(kind, kind), label)
             assert status.monitor_resolved(state, reason) == old.monitor_resolved(state, reason)
 
 

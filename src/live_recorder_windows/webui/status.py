@@ -35,7 +35,7 @@ COMMENT_SEGMENT_LABEL = {
 }
 MONITOR_LABEL = {"LIVE": "配信中", "OFFLINE": "オフライン", "UNKNOWN": "状態不明", "ERROR": "エラー", "DISABLED": "監視OFF"}
 # 配信状態の色調（live／idle／error／warn）。表示の分類で、CSSクラスではない。
-MONITOR_TONE = {"LIVE": "live", "OFFLINE": "idle", "DISABLED": "idle", "ERROR": "error"}
+MONITOR_TONE = {"LIVE": "live", "OFFLINE": "idle", "DISABLED": "idle", "ERROR": "err"}
 AUTO_HOLD_LABEL = {
     "end_state_unpersisted": "終了未保存",
     "max_concurrent_recordings": "録画枠待ち",
