@@ -126,21 +126,24 @@ def test_viewer_is_one_column_and_speech_rows_preview(tmp_path, monkeypatch):
         assert page.status_code == 200
         text = page.text
         assert "viewer-side" not in text and "viewer-layout" not in text
-        # 録画のタブ → 絞り込みのツールバー → 時刻補正のバー（作業） → 時系列（右列は時系列の後）
-        assert text.index('aria-label="録画の表示"') < text.index('id="cue-q"') < text.index('id="sync-form-') < text.index('data-region="subtitle-cues"') < text.index('data-row-detail')
+        # 録画のタブ → 絞り込み（検索）→ 時系列 → 右列（読むの右列は時系列の後。動画プレーヤーは置かない）
+        assert text.index('aria-label="録画の表示"') < text.index('name="q"') < text.index('data-region="tl-rows"') < text.index('data-region="tl-read"')
+        assert "<video" not in text
         assert text.count("data-speech-preview=") == 5
         assert f'data-gen="{generation}"' in text
         assert "<audio data-speech-player" in text
-        comment_row = text[text.index('data-key="c'):]
-        comment_row = comment_row[:comment_row.index("</tr>")]
-        assert "data-speech-preview" not in comment_row
-        # 識別番号は選んだ行の右列（行内の隠れた詳細）の見出し：発話は音声SRTの1始まり連番、コメントはDB連番
-        assert '<h2 class="num">cue#1</h2>' in text and '<h2 class="num">cue#5</h2>' in text
-        assert '<h2 class="num">comment#1</h2>' in comment_row and '<div class="sub">花子</div>' in comment_row
-        corrected_row = text.split('data-key="s3"', 1)[1].split("</tr>", 1)[0]
+        comment_row = text[text.index('data-key="c1"'):]
+        comment_row = comment_row[:comment_row.index("</li>")]
+        # 試聴は発話の行だけ。コメントの行は投稿者名と @ID（識別番号は行に出さない）
+        assert "data-speech-preview" not in comment_row and "comment#" not in comment_row
+        assert '<span class="au">花子<span class="id">@hanako</span></span>' in comment_row
+        # 発話の試聴ボタンは音声SRTの1始まり連番（data-cue）で cue を指す
+        assert 'data-cue="1"' in text and 'data-cue="5"' in text and "cue#" not in text
+        corrected_row = text.split('data-key="s3"', 1)[1].split("</li>", 1)[0]
         assert 'data-cue="3"' in corrected_row
-        assert 'data-start-ms="47000" data-end-ms="48000"' in corrected_row
-        assert 'comment-body">続く発話' in corrected_row
+        # 語時刻で補正した開始・終了（47.0〜48.0秒）を時刻とツールチップに出す
+        assert '00:00:47.000–00:00:48.000（1.0秒）">00:00:47.000</span>' in corrected_row
+        assert "</button>続く発話</span>" in corrected_row
 
         url = f"/api/v1/segments/{segment_id}/speech-cues/1/preview?generation={generation}"
         response = client.get(url)

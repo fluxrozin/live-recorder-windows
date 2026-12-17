@@ -524,26 +524,29 @@ def test_viewer_api_and_ass_sync_with_timeline_shifts(tmp_path, monkeypatch):
         assert hits[0]["sort_at"] == (start + timedelta(seconds=18)).isoformat()
 
         client = TestClient(service.app, base_url="http://127.0.0.1:18195")
-        # 区分点あり区間ではチェックボックス・区分点一覧・欠落区間コメントが表示される
-        viewer = client.get(f"/recordings/{session_id}/timeline?seg={seg_shift_id}")
+        # 区分点あり区間：仕上げるの時刻補正の手順にチェックボックスと補正の根拠（区分点・ファイル外の件数）
+        viewer = client.get(f"/recordings/{session_id}/timeline?seg={seg_shift_id}&mode=finish&step=sync")
         assert viewer.status_code == 200
         assert "時間の飛びに合わせてコメントの時刻を補正する" in viewer.text
-        assert "録画の途中に時間の飛び 1か所（計5秒）" in viewer.text
+        assert "data-use-timeline-shifts" in viewer.text and 'data-base-shifts="1"' in viewer.text
+        assert "1か所（計5秒）・補正は適用中" in viewer.text
         assert "録画の途中に時間の飛び 1か所（計5秒）" in client.get(f"/recordings/{session_id}").text
         assert "PTSリセット＋書込時刻" in viewer.text
         assert "時間が飛んだ区間（ファイル外）" in viewer.text
         assert "うち時間が飛んだ区間 1 件" in viewer.text
+        read = client.get(f"/recordings/{session_id}/timeline?seg={seg_shift_id}").text
+        assert "時間が飛んだ区間（ファイル外）" in read
 
-        # 区分点なし区間ではチェックボックスを出さない
-        plain_viewer = client.get(f"/recordings/{session_id}/timeline?seg={seg_plain_id}")
+        # 区分点なし区間ではチェックボックスも時間の飛びも出さない
+        plain_viewer = client.get(f"/recordings/{session_id}/timeline?seg={seg_plain_id}&mode=finish&step=sync")
         assert plain_viewer.status_code == 200
         assert "時間の飛び" not in plain_viewer.text
 
         # プレビュー OFF（DB・ファイル不変）と 422 検証
-        assert client.get(f"/partials/recordings/{session_id}/timeline?seg={seg_shift_id}&use_timeline_shifts=invalid").status_code == 422
-        preview_off = client.get(f"/partials/recordings/{session_id}/timeline?seg={seg_shift_id}&use_timeline_shifts=0")
+        rows = f"/partials/timeline/{session_id}?seg={seg_shift_id}&part=rows"
+        assert client.get(f"{rows}&use_timeline_shifts=invalid").status_code == 422
+        preview_off = client.get(f"{rows}&use_timeline_shifts=0")
         assert preview_off.status_code == 200
-        assert "時間の飛びの補正 無効" in preview_off.text
         assert "時間が飛んだ区間（ファイル外）" not in preview_off.text
         assert "00:00:18.000" in preview_off.text
         with engine.connect() as connection:

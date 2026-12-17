@@ -282,6 +282,9 @@ def pipeline(row: dict, active: dict | None, segs: list | None = None) -> list[d
                     notes.append((tone, f"SRT出力{SRT_LABEL[state]}"))
         if notes:
             tip += "・" + "・".join(text for _, text in notes)
+        if key == "video" and row.get("uncertain_gap_count"):
+            # 境界未照合などの未確認区間は保存結果を変えず、説明だけに添える（詳細の欠損の内訳で確認）
+            tip += "・末尾など未確認の区間があります（詳細で確認）"
         if key == "ass" and missing:
             detail = "・".join(f"区間{no}" for no in missing) + "は拡張ASSなし"
             tip += f"・{detail}"

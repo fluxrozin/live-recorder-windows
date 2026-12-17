@@ -27,7 +27,6 @@ from live_recorder_windows.subtitles import save_transcript_overlaps
 from test_extended_ass_stage2 import SAMPLE_SRT, _make_service, _seed_segment
 from test_review_b_fixes import _serve
 from test_voice_profiles import _add_streamer
-from test_web import wait_for
 
 ASS_SETTINGS = {"speech_font_size": 48, "comment_font_size": 36, "outline_width": 2, "shadow_width": 0, "font_name": "Noto Sans JP"}
 
@@ -447,7 +446,7 @@ def test_viewer_layout_tools_and_sibling_navigation(tmp_path):
         assert f'href="{TL}?seg=all">全体</a>' in html
         # 既定は「読む」。右の列はコメントの密度・よく書き込む人・区間のファイル。
         # 時刻補正・サンプル選択などの操作は「仕上げる」の手順だけに出す（Z3、2026-12-17）。
-        assert '>読む</a>' in html and f'aria-current="page">読む</a>' in html
+        assert '>読む</a>' in html and 'aria-current="page">読む</a>' in html
         assert 'data-region="tl-read"' in html and "区間1のファイル" in html
         assert 'id="sync-form"' not in html and "data-sample-list" not in html and "data-sample-toggle" not in html
         # 密度は位置の移動だけで、再生はしない（プレーヤーを置かない）

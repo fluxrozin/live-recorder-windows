@@ -819,42 +819,34 @@ def test_tiktok_instant_comment_collection_uses_session_broadcast(tmp_path):
 
 def test_history_badges_separate_saved_video_from_confirmed_gaps():
     """保存結果は欠損・時間の飛びの有無に左右されない。"""
-    from types import SimpleNamespace
-
-    from jinja2 import Environment, FileSystemLoader, select_autoescape
-
-    env = Environment(
-        loader=FileSystemLoader(Path("src/live_recorder_windows/webui/templates")),
-        autoescape=select_autoescape(["html"]),
-    )
-    env.filters["num"] = lambda value: "" if value is None else str(value)
-    env.filters["cmt"] = lambda value: str(value)
-    badges = env.get_template("_ui.html").module.rec_result
+    from live_recorder_windows.webui import status
 
     def render(**fields):
+        """一覧・ホーム・パネルの行の「録画」の段（記号の title と読み上げ）。"""
         base = {
             "ended_at": "2026-01-01T00:00:00+00:00", "recording_state": "valid",
             "file_count": 1, "recording_gap": False, "unverified_count": 0, "comments": 0, "uncertain_gap_count": 0,
         }
         base.update(fields)
-        return badges(SimpleNamespace(**base))
+        video = status.pipeline(base, None)[0]
+        assert video["key"] == "video"
+        return video
 
     saved_with_gap = render(recording_gap=True, comments=2)
-    assert ">保存済み<" in saved_with_gap and "欠損" not in saved_with_gap
+    assert saved_with_gap["label"] == "保存済み" and saved_with_gap["code"] == "ok" and "欠損" not in saved_with_gap["tip"]
     assert render(has_shift=True) == saved_with_gap
-    assert "欠損あり" not in render(comment_gap=True)
-    assert "一部のみ" not in saved_with_gap
+    assert "欠損あり" not in render(comment_gap=True)["tip"]
     unverified = render(unverified_count=1)
-    assert "一部のみ" in unverified and "欠損" not in unverified
+    assert unverified["label"] == "一部のみ" and unverified["code"] == "part" and "欠損" not in unverified["tip"]
     both = render(recording_gap=True, unverified_count=1)
-    assert "一部のみ" in both and both.count('class="pill ') == 1
+    assert both["label"] == "一部のみ" and both["notes"] == []
     tail = render(uncertain_gap_count=1)
-    # 未確認区間はピルにせず、主状態の説明と画面外の文言に添える（正常は点＋語、例外だけピル）。
-    assert "保存済み" in tail and "末尾など未確認の区間があります" in tail and "一部のみ" not in tail
-    assert tail.count('class="pill ') == 0
-    assert "中断" in render(ended_at=None)
-    assert "コメントのみ" in render(file_count=0, recording_state="invalid", comments=3)
-    assert "録画なし" in render(file_count=0, recording_state="invalid")
+    # 未確認区間は保存結果を変えず、説明（title と読み上げ）に添える
+    assert tail["label"] == "保存済み" and tail["code"] == "ok"
+    assert tail["tip"] == "動画：保存済み・末尾など未確認の区間があります（詳細で確認）"
+    assert render(ended_at=None)["label"] == "中断"
+    assert render(file_count=0, recording_state="invalid", comments=3)["label"] == "コメントのみ"
+    assert render(file_count=0, recording_state="invalid")["label"] == "録画なし"
 
     # 字幕4種のマトリクス：区間ごとの状態は最も悪い状態と完了数で集約する。
     from live_recorder_windows.web import subtitle_matrix
@@ -868,18 +860,12 @@ def test_history_badges_separate_saved_video_from_confirmed_gaps():
     assert mixed["文字起こし"]["cls"] == "fail" and mixed["文字起こし"]["text"].endswith("2/3")
     assert mixed["ASS"]["cls"] == "ok" and mixed["ASS"]["text"] == "完了 2/2"
 
-    for name in ("fname", "rec", "hms", "size", "srt", "sp", "ass", "dt", "cue"):
-        env.filters[name] = lambda value, *args, **_kwargs: "" if value is None else str(value)
-    detail = env.get_template("_recording_detail_body.html").render(s=SimpleNamespace(
-        segments=[], platform="tiktok", active=False, comment_excluded=0,
-        archive=SimpleNamespace(reason=None, allowed=False, state="present"),
-        gaps=[SimpleNamespace(
-            job_kind="comment", gap_kind="boundary_unknown",
-            started_at="2026-11-29T14:32:48+00:00", ended_at="2026-11-29T14:32:56+00:00",
-            reason="tiktok_comment:boundary_unknown",
-        )],
-    ))
-    assert "境界未照合" in detail and "確定欠損" not in detail
+    # 欠損の内訳の種別：境界未照合は確定欠損と分けて示す
+    from live_recorder_windows.webui.presenters.detail import GAP_KIND
+
+    assert GAP_KIND["boundary_unknown"] == "境界未照合" and GAP_KIND["confirmed"] == "確定欠損"
+    overview = Path("src/live_recorder_windows/webui/templates/app/partials/recording_overview.html").read_text(encoding="utf-8")
+    assert "gap_kinds.get(g.gap_kind, " in overview
 
 
 def test_tiktok_shutdown_disconnect_is_not_a_confirmed_gap(tmp_path):

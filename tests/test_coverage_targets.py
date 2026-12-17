@@ -559,25 +559,27 @@ def test_live_metrics_keep_activity_badges_in_place():
     recorder._notify_live_changes([row(recording=False, recording_phase="reconnecting")])
     assert events.sent[6:] == [("sessions", "streamers")] * 2
 
-    root = Path(__file__).parents[1] / "src" / "live_recorder_windows" / "webui" / "templates"
-    sessions = (root / "_dash_sessions.html").read_text(encoding="utf-8")
-    assert "ui.recording_status(r)" in sessions and 'class="st cmt pulse"' in sessions  # 録画とコメントは独立の列
-    assert 'data-live-size="{{ r.id }}"' in sessions
-    assert 'data-live-comments="{{ r.id }}"' in sessions
-    dashboard = (root / "dashboard.html").read_text(encoding="utf-8")
-    assert 'data-region="live-metrics"' in dashboard
-    assert 'data-on="sessions dashboard"' in dashboard
-    assert 'data-region="kpi"' not in dashboard and 'data-region="side"' not in dashboard
-    assert 'data-on="system dashboard speech settings streamers history sessions"' in dashboard
-    assert "metrics" not in dashboard.split('data-region="sessions"', 1)[1].split(">", 1)[0]
-    detail = (root / "recording_detail.html").read_text(encoding="utf-8")
-    assert 'data-on="sessions history speech *"' in detail
-    assert 'data-on="sessions history speech metrics *"' not in detail
-    assert "session_badges" not in (root / "_recording_detail_body.html").read_text(encoding="utf-8")
-    assert 'data-live-comments="{{ s.id }}"' in (root / "_recording_status.html").read_text(encoding="utf-8")
-    comments = (root / "recording_timeline.html").read_text(encoding="utf-8")
-    assert 'data-on="comments sessions history *"' in comments
-
+    root = Path(__file__).parents[1] / "src" / "live_recorder_windows" / "webui" / "templates" / "app"
+    live = (root / "partials" / "home_live.html").read_text(encoding="utf-8")
+    # 録画とコメントは独立の列。サイズ・件数は数値の更新（metrics）で入れ替え、行は作り直さない
+    assert "l.recording.label" in live and "l.comment.label" in live
+    assert 'data-live-size="{{ l.id }}"' in live and 'data-live-comments="{{ l.id }}"' in live
+    home = (root / "pages" / "home.html").read_text(encoding="utf-8")
+    assert 'data-region="live-metrics" data-src="/partials/live-metrics" data-on="metrics" data-json' in home
+    assert 'data-region="live" data-src="/partials/dashboard/live" data-on="sessions dashboard"' in home
+    # ホームの数値更新（metrics）は録画中の行を作り直さない。注意の区画は録画中の変化でも読み直す
+    assert 'data-region="kpi"' not in home and 'data-region="side"' not in home
+    assert 'data-on="system dashboard speech settings streamers history sessions"' in home
+    assert "metrics" not in home.split('data-region="live"', 1)[1].split(">", 1)[0]
+    # 録画詳細・字幕も数値更新では区画を読み直さず、サイズ・件数の文字だけを書き換える
+    detail = (root / "pages" / "recording.html").read_text(encoding="utf-8")
+    assert 'data-region="recording" data-src=' in detail and "data-live-comments" not in detail
+    assert all("metrics" not in part.split(">", 1)[0] for part in detail.split('data-region="')[2:])
+    overview = (root / "partials" / "recording_overview.html").read_text(encoding="utf-8")
+    assert 'data-live-comments="{{ s.id }}"' in overview and "session_badges" not in overview
+    timeline = (root / "pages" / "timeline.html").read_text(encoding="utf-8")
+    assert "data-on=\"speech history comments{{ ' sessions' if not seg_mode }}\"" in timeline
+    assert "metrics" not in timeline
 
 def test_recovery_preserves_monitored_instant_mode_and_closes_unmonitored(tmp_path, monkeypatch):
     target, settings, recording = _dedicated(tmp_path, 18186)

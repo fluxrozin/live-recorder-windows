@@ -326,55 +326,40 @@ def test_dashboard_groups_the_same_display_name(tmp_path: Path):
         system = client.get("/system")
         settings_page = client.get("/settings")
         assert raw.status_code == 200 and system.status_code == 200
-        assert 'aria-labelledby="history-title"' in raw.text
-        # 再設計B：容量の内訳はシステムだけに置く。ホームは保存容量パネルを持たない。
-        assert 'class="cap-stack"' not in raw.text and 'id="capacity-title"' not in raw.text
-        page = system
-        assert page.text.count(">同じ人<") == 1
-        assert page.text.count('class="cap-stack"') == 1
-        assert 'aria-label="同じ人の保存容量"' not in page.text
-        assert 'class="cap-seg cap-seg-0"' in page.text and 'class="cap-seg cap-seg-1"' in page.text
-        assert page.text.count(">その他<") == 1 and "その他／総計" not in page.text and "六人" not in page.text
-        same = page.text.split('class="cap-seg cap-seg-0"', 1)[0].rsplit('width="', 1)[-1].split('"', 1)[0]
-        other_person = page.text.split('class="cap-seg cap-seg-1"', 1)[0].rsplit('width="', 1)[-1].split('"', 1)[0]
-        stack = page.text.split('class="cap-stack"', 1)[1].split("</svg>", 1)[0]
-        widths = [int(item) for item in re.findall(r'width="(\d+)"', stack)]
-        assert int(same) > int(other_person)
-        assert sum(widths) == 10000
-        assert '<h3 class="cap-breakdown">配信者別の保存容量</h3>' in page.text
-        assert 'href="/system#reconcile-title"' not in page.text
-        assert '<h2 id="cap-title">保存容量</h2>' in page.text
-        assert 'data-view-id="capacity-breakdown"' not in page.text
-        assert "3.0 MiB" in page.text
-        assert "alice ·" not in page.text and "bob ·" not in page.text
-        assert ">対象 <" not in page.text and "未確認 0 件" not in page.text
-        assert "別人" in page.text
-        assert "管理容量" not in page.text and "上限なし" not in page.text
-        assert "保存容量" in page.text and 'aria-label="保存容量と空きの割合"' in page.text
-        assert "保存容量" in system.text and 'aria-label="保存容量と空きの割合"' in system.text
-        assert '<h2 id="cap-title">保存容量</h2>' in system.text
-        assert '<h3 class="cap-breakdown">配信者別の保存容量</h3>' in system.text
-        assert system.text.count('class="cap-stack"') == 1
-        assert system.text.count(">同じ人<") == 1 and "六人" not in system.text
-        assert system.text.find('id="fail-title"') < system.text.find('id="resources-title"') < system.text.find('id="cap-title"') < system.text.find('id="reconcile-title"')
-        assert 'id="reconcile-start"' in system.text and 'id="reconcile-cancel"' not in system.text
-        assert "保存容量・ストレージ照合" not in system.text
+        assert 'aria-labelledby="recent-title"' in raw.text
+        # 容量の内訳はシステムだけに置く。ホームは保存容量の区画を持たない
+        assert "配信者別の保存容量" not in raw.text and 'id="storage-title"' not in raw.text
+        page = system.text
+        assert '<h2 id="storage-title">保存先' in page and '<dt>保存容量</dt><dd class="num">4.0 MiB' in page and 'data-view-id="sys-cap-by"' in page
+        breakdown = page.split('<summary>配信者別の保存容量<span class="n">上位 5</span></summary>', 1)[1].split("</details>", 1)[0]
+        rows = re.findall(r"<tr><td>([^<]+)</td><td class=\"rt num\">([^<]+)</td></tr>", breakdown)
+        # 同じ表示名の配信者（サービス違い）は1行にまとめ、上位5人のあとを「その他」に寄せる
+        assert rows == [("同じ人", "3.0 MiB"), ("別人", "512 KiB"), ("三人", "256 KiB"), ("四人", "128 KiB"),
+                        ("五人", "64 KiB"), ("その他", "32 KiB")]
+        assert "六人" not in breakdown and "その他／総計" not in page
+        assert 'href="/system#reconcile-title"' not in page and 'id="reconcile-title"' in page
+        assert "alice ·" not in page and "bob ·" not in page and "管理容量" not in page and "上限なし" not in page
+        # 並び：取得の健全性 → 字幕の処理 → 最終失敗、右の列に保存先（容量・照合）→ バックアップ
+        order = [page.find(f'id="{key}-title"') for key in ("acq", "speech", "lastfail", "storage", "reconcile", "backup")]
+        assert all(i > 0 for i in order) and order == sorted(order)
+        assert 'id="reconcile-start"' in page and 'id="reconcile-cancel"' not in page
+        assert "保存容量・ストレージ照合" not in page
         service.reconciler._latest = {
             "run_id": "running-view", "state": "running", "started_at": now, "finished_at": None,
             "checked": 0, "target_count": None, "ok": 0, "anomaly_total": 0, "unconfirmed": 0,
             "anomalies": [], "issue_counts": {}, "truncated": False,
         }
-        running = client.get("/partials/system/storage").text  # 照合は保存先の部分更新
-        assert 'id="reconcile-cancel"' in running and 'data-run-id="running-view"' in running
+        running = client.get("/partials/system/maintenance").text  # 照合は保守の部分更新
+        assert 'id="reconcile-cancel" data-run-id="running-view"' in running
         assert 'id="reconcile-start"' not in running
         service.reconciler._latest.update(
             state="completed", checked=2, target_count=2, anomaly_total=1, unconfirmed=1,
             unconfirmed_counts={"changed": 1}, issue_counts={"content_mismatch": 1},
             anomalies=[{"issue": "content_mismatch", "file": "demo_speech.srt", "segment_id": "seg1"}],
         )
-        for html in (client.get("/partials/system/storage").text, client.get("/system").text):
-            assert "処理中・照合中に変更 1 件" in html
-            assert "SRTの内容がDBと不一致" in html and "demo_speech.srt" in html
+        for html in (client.get("/partials/system/maintenance").text, client.get("/system").text):
+            assert "<dt>確認不能の内訳</dt><dd>処理中・照合中に変更 1 件</dd>" in html
+            assert "SRTの内容がDBと不一致 1 件" in html and "demo_speech.srt" in html
         assert "<dt>確定した録画</dt>" not in system.text
         assert "storage.max_recording_gib" not in settings_page.text
         assert "保存容量上限" not in settings_page.text

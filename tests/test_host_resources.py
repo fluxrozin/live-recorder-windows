@@ -38,16 +38,17 @@ def test_gpu_meters_are_over_the_mark_at_the_threshold():
 def test_resource_refresh_uses_the_metrics_interval():
     assert METRICS_INTERVAL_MS == 250
     assert CACHE_SECONDS * 1000 < METRICS_INTERVAL_MS
-    root = Path(__file__).parents[1] / "src" / "live_recorder_windows" / "webui" / "templates"
-    dashboard = (root / "dashboard.html").read_text(encoding="utf-8")
-    assert 'data-region="resources"' not in dashboard
-    assert 'id="resources-title"' not in dashboard
-    system = (root / "system.html").read_text(encoding="utf-8")
-    assert 'data-periodic="metrics"' in system
-    assert 'data-src="/partials/system/resources"' in system
-    partial = (root / "_system_resources.html").read_text(encoding="utf-8")
+    webui = Path(__file__).parents[1] / "src" / "live_recorder_windows" / "webui"
+    root = webui / "templates" / "app"
+    # リソースはホームに置かず、システムの計器だけを計測間隔（250ms）で読み直す（Z3）
+    home = (root / "pages" / "home.html").read_text(encoding="utf-8")
+    assert "system/meters" not in home and "meters" not in home
+    system = (root / "pages" / "system.html").read_text(encoding="utf-8")
+    assert 'data-src="/partials/system/meters" data-on="settings metrics" data-periodic="metrics"' in system
+    partial = (root / "partials" / "system_meters.html").read_text(encoding="utf-8")
     assert "sampled_at" not in partial
-    assert 'id="resources-title">リソース</h2></div>' in partial
+    sse = (webui / "static" / "app" / "js" / "core" / "sse.js").read_text(encoding="utf-8")
+    assert '"metrics"' in sse and "250" in sse and "document.hidden" in sse
 
 
 def test_cpu_percent_comes_from_the_interval(monkeypatch):

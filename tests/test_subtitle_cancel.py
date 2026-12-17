@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import sqlalchemy as sa
@@ -276,12 +277,12 @@ def test_pages_swap_the_start_button_for_cancel_while_active(tmp_path):
     service, engine, recording, _, client, _ = _setup(tmp_path, 18359)
 
     def button(html: str, attribute: str) -> list[str]:
-        return re.findall(rf"<button\b[^>]*\b{attribute}=[^>]*>", html)
+        return re.findall(rf"<button\b[^>]*\b{attribute}\b[^>]*>", html)
 
     def pages():
         return (
             client.get(f"/recordings/{SID}").text,
-            client.get(f"/recordings/{SID}/timeline?seg={SEG1}").text,
+            client.get(f"/recordings/{SID}/timeline?seg={SEG1}&mode=finish&step=ext").text,
         )
 
     try:
@@ -289,23 +290,26 @@ def test_pages_swap_the_start_button_for_cancel_while_active(tmp_path):
         detail, timeline = pages()
         assert len(button(detail, "data-regen-speech")) == 2
         assert not button(detail, "data-cancel-speech") and not button(detail, "data-cancel-extended-ass")
-        assert all(" hidden" not in item for item in button(timeline, "data-generate-extended-ass"))
+        # 拡張ASSの手順：生成と中止は同じ位置。中止は初めは隠し、録画内の生成中の印（状態の部分更新）で入れ替える
+        assert len(button(timeline, "data-generate-extended-ass")) == 2
         assert " hidden" in button(timeline, "data-cancel-extended-ass")[0]
-        assert 'data-extended-ass-session-active="0"' in timeline
+        assert 'data-ext-session-active="0"' in timeline
 
         with engine.begin() as conn:
             conn.execute(segments.update().where(segments.c.id == SEG1).values(speech_state="pending"))
             conn.execute(segments.update().where(segments.c.id == SEG2).values(ass_state="running", ass_attempt_kind="extended"))
         detail, timeline = pages()
-        # 行ごとに再生成か中止のどちらか一方
+        # 区間と成果物の表：区間ごとに再生成か中止のどちらか一方
         assert [SEG2 in item for item in button(detail, "data-regen-speech")] == [True]
         assert [SEG1 in item for item in button(detail, "data-cancel-speech")] == [True]
         assert [SEG2 in item for item in button(detail, "data-cancel-extended-ass")] == [True]
-        # 別の区間が生成中でも、生成の位置は中止になる
-        generate = button(timeline, "data-generate-extended-ass")
-        assert len(generate) == 2 and all(" hidden" in item for item in generate)
-        assert " hidden" not in button(timeline, "data-cancel-extended-ass")[0]
-        assert 'data-extended-ass-session-active="1"' in timeline
+        # 別の区間が生成中でも、生成の位置は中止になる（印は録画全体で1つ）
+        assert 'data-ext-session-active="1"' in timeline
+        status = client.get(f"/partials/timeline/{SID}?seg={SEG1}&mode=finish&step=ext&part=status").text
+        assert 'data-ext-session-active="1"' in status
+        js = (Path(__file__).parents[1] / "src/live_recorder_windows/webui/static/app/js/pages/timeline.js").read_text(encoding="utf-8")
+        assert 'sessionActive: d.extSessionActive === "1"' in js
+        assert "b.hidden = m.sessionActive;" in js and "cancel.hidden = !m.sessionActive;" in js
     finally:
         engine.dispose()
 
