@@ -102,7 +102,7 @@ def test_history_six_columns_and_single_comment_status(tmp_path):
             assert head and re.findall(r"<span[^>]*>(.*?)</span>", head.group(1)) == [
                 "タイトル・配信者", "開始", "長さ", "サイズ", "コメント", "工程"]
             row = _list_row(page, ui_fixture.STRESS_SESSION)
-            cells = re.findall(r'<span class="num( r)?">(.*?)</span>', row)
+            cells = re.findall(r'<span class="num( r)?(?: dur)?">(.*?)</span>', row)  # 長さは品質の印・帯を添えた dur
             assert len(cells) == 4 and re.fullmatch(r"[\d,]+", cells[3][1])  # 開始・長さ・サイズ・コメント件数
             flow = re.search(r'<span class="fs" role="img" aria-label="([^"]+)">', row).group(1)
             assert flow.count("一部のみ") == 1 and "コメント：一部のみ" in flow
