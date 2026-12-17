@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -466,34 +467,37 @@ def test_viewer_html_shows_published_vs_attempt_and_partial_overwrite_ui(tmp_pat
         )
         assert video.is_file()
         client = TestClient(service.app, base_url="http://127.0.0.1:18244")
-        html = client.get(f"/recordings/{'a' * 32}/timeline?seg={'b' * 32}").text
+        # 拡張ASSの作業は「仕上げる」の拡張ASSの手順（Z3、2026-12-17）
+        url = f"/recordings/{'a' * 32}/timeline?seg={'b' * 32}&mode=finish&step=ext"
+        html = client.get(url).text
+        text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html))
 
-        # 順序（録画のタブ → ツールバー → 時刻補正 → 時系列 → 作業パネル）
-        assert html.index('aria-label="録画の表示"') < html.index('id="cue-q"') < html.index('id="sync-form-') < html.index('data-region="subtitle-cues"') < html.index('id="work-title"')
+        # 順序（録画のタブ → ツールバー → 時系列 → 作業パネル（手順の一覧に時刻補正を含む））
+        assert html.index('aria-label="録画の表示"') < html.index('class="cmd filters"') < html.index('id="tl-list"') < html.index('id="work"') < html.index('aria-label="仕上げの手順"')
         # 公開済み版（cue#1, cue#3）と最新試行（cue#2, cue#4）の分離表示・完全版保護
         # 完全版を保護して未公開のときは、作業パネルに公開中の版と試行を並べる
-        assert "<strong>公開中：</strong>完全版" in html and "公開版 · 拡張 · 完全版 · 旧版" in html
-        assert "cue#1, cue#3" in html
-        assert "cue#2, cue#4" in html
-        assert "既存の完全版を保護しているため未公開" in html
+        assert "拡張ASS 公開・完全版・旧版" in text
+        assert "公開中： 完全版（12/04 09:05:00）参照 cue#1・cue#3" in text
+        assert "最新の試行： 部分結果（12/04 09:10:00） 参照 cue#2・cue#4" in text
+        assert "既存の完全版を保護しているため未公開" in text
         # ファイルを照合できなくても、拡張ASS表示は公開版の区分と参照サンプルを示す
-        viewer = client.get(f"/recordings/{'a' * 32}/timeline?seg={'b' * 32}&view=extended").text
-        summary = viewer.split('class="kv2 ext-summary"')[1].split("</dl>")[0]
-        assert "<strong>完全版</strong>" in summary and "cue#1, cue#3" in summary and "入力した文字起こし" not in summary
+        viewer = client.get(url + "&view=extended").text
+        summary = viewer.split('class="extsum"')[1].split("</section>")[0]
+        assert "完全版" in summary and "cue#1・cue#3" in summary and "入力した文字起こし" not in summary
         assert "区間1の完全版を部分結果で上書き" in html
-        assert 'data-extended-ass-protected-complete="1"' in html
-        # 30秒超 cue#6 はサンプル対象外（disabled）
-        assert 'data-cue="6"' in html and "30秒より長い" in html
+        assert 'data-ext-protected-complete="1"' in html
+        # 30秒超 cue#6 はサンプル対象外（選択欄を無効にし、理由を印で示す）
+        assert re.search(r'<input type="checkbox"[^>]*data-cue="6"[^>]*disabled', html) and "30秒より長い" in html
         # サーバー算出の重複フラグ属性
-        assert 'data-cue="1"' in html and 'data-overlaps="1"' in html
+        assert re.search(r'data-cue="1"[^>]*data-overlaps="1"', html)
 
         # 0cue 時の再生成不可表示（公開済み拡張ASSは保持）
         with engine.begin() as conn:
             conn.execute(segments.update().where(segments.c.id == "b" * 32).values(
                 speech_state="empty", transcript_json="[]", transcript_generation="1-1", speech_path=None, speech_volume_id=None, speech_file_id=None,
             ))
-        empty_html = client.get(f"/recordings/{'a' * 32}/timeline?seg={'b' * 32}").text
-        assert "発話が0件のため再生成できません" in empty_html
+        empty_html = client.get(url).text
+        assert 'data-ext-cannot-reason="発話が0件のため再生成できません"' in empty_html
     finally:
         engine.dispose()
 
@@ -559,8 +563,8 @@ def test_viewer_without_attempt_samples_restores_nothing(tmp_path):
 def test_app_js_prefers_tab_store_and_respects_cleared_mark():
     from pathlib import Path
 
-    js = (Path(__file__).parents[1] / "src/live_recorder_windows/webui/static/js/app.js").read_text(encoding="utf-8")
-    body = js.split("function assSamples(meta)", 1)[1].split("function voiceSamples", 1)[0]
-    # タブの選択（stored）が無いときだけ復元し、空にした印があれば復元しない
-    assert body.index("if (!stored)") < body.index("isSampleCleared()") < body.index("meta.restoreItems")
-    assert "const kept = stored.items.filter(isCurrent)" in body
+    js = (Path(__file__).parents[1] / "src/live_recorder_windows/webui/static/app/js/pages/timeline.js").read_text(encoding="utf-8")
+    body = js.split("function assSamples(m)", 1)[1].split("function voiceSamples", 1)[0]
+    # 保存した選択（stored）が無いときだけ公開版から復元し、空にした印があれば復元しない
+    assert body.index("if (!stored") < body.index('store.get(clearedKey(m)) === "1"') < body.index("m.restoreItems")
+    assert "const kept = stored.items.filter(current)" in body
