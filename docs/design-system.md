@@ -509,7 +509,7 @@ App Shell、Primary Navigation（サイドバー等）、Page Header、Breadcrum
 
 ##### 6.1.1 共通部品の視覚文法（重点）
 
-旧 `components/ui.html` と `app.css` の部品構成を参考に、必要な部品からJinja2マクロ・include・共通テンプレート・CSSで実装する。共通部品の引数、状態変換、CSSクラス命名を一貫させる。`templates/base.html`、`components/shell.html`、`components/ui.html`、`partials/`、`static/css/tokens.css`・`app.css`、小規模な `static/js/app.js` とローカルアイコンを標準候補とする（配置の詳細は統合設計§10.1.1、ファイル分割や名称は固定しない）。独立したコンポーネントライブラリ、全部品のギャラリー、独自JSフレームワークは不要。以下を標準とし、既存の意味・操作・安全条件を守る。
+旧 `components/ui.html` と `app.css` の部品構成を参考に、必要な部品からJinja2マクロ・include・共通テンプレート・CSSで実装する。共通部品の引数、状態変換、CSSクラス命名を一貫させる。現在の構成は `templates/app/layout/app.html`（シェル）、`app/components/ui.html`（共通部品）、`app/pages/`・`app/partials/`、`static/app/css/tokens.css` ほかの分割CSS、小規模な ES モジュール（`static/app/js/`）とローカルアイコン（配置の詳細は統合設計§10.1.1、ファイル分割や名称は固定しない。2026-12-17 R1 で旧 `base.html`・`app.css`・`app.js` から置き換え）。独立したコンポーネントライブラリ、全部品のギャラリー、独自JSフレームワークは不要。以下を標準とし、既存の意味・操作・安全条件を守る。
 
 | 部品                      | 標準の外観・配置                                                                                                                                                      |
 | ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
