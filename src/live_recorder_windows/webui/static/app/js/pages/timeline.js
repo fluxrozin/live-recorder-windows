@@ -350,7 +350,7 @@ async function generate(button, m) {
   };
   if (all) payload.all_segments = true;
   submitting = true;
-    parkFocus();
+  parkFocus();
   syncSamples();
   notice("ext", "");
   try {

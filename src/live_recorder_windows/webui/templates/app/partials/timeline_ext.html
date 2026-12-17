@@ -13,6 +13,7 @@
   {% else %}{{ ui.badge("idle", "公開版なし") }}{% endif %}
 </div>
 {% if pub.exists %}
+{% if auto %}<details class="fold" data-view-id="ext-score"><summary aria-label="自動選択の信頼度の内訳">信頼度の内訳</summary><dl class="kvl"><dt>登録音声との一致</dt><dd class="num">{{ '%.1f'|format(auto.profile) }}</dd><dt>発話同士の一致</dt><dd class="num">{{ '%.1f'|format(auto.pair) }}</dd></dl><p class="note">低いほうを信頼度とします。本人である確率ではありません。</p></details>{% endif %}
 <dl class="kvl">
   <dt>公開</dt><dd class="num">{{ pub.published_at|dt }}</dd>
   <dt>参照</dt><dd class="num">{{ refs(pub.snapshot) }}</dd>

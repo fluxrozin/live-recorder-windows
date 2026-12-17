@@ -1,7 +1,7 @@
 {# ステータスドック：録画中・字幕を処理中・要対応の件数と保存先の空き。data-* はロゴ・favicon の切替に使う。 #}
 <div class="dock-in" data-rec="{{ dock.recording }}" data-proc="{{ 1 if dock.processing_active else 0 }}" data-stopping="{{ 1 if dock.stopping else 0 }}">
   <a class="dk{{ ' on' if dock.recording }}" href="/#live"><span class="dk-i rec" aria-hidden="true"></span><span class="dk-l">録画中</span><b class="num">{{ dock.recording }}</b></a>
-  <a class="dk{{ ' on' if dock.processing }}" href="/#recent"><span class="dk-i proc" aria-hidden="true">⋯</span><span class="dk-l">字幕を処理中</span><b class="num">{{ dock.processing }}</b></a>
+  <a class="dk{{ ' on' if dock.processing or dock.processing_active }}" href="/#recent"{% if dock.processing_label %} title="{{ dock.processing_label }}" data-processing-label="{{ dock.processing_label }}"{% endif %}><span class="dk-i proc" aria-hidden="true">⋯</span><span class="dk-l">字幕を処理中</span><b class="num">{{ dock.processing }}</b></a>
   <a class="dk{{ ' on' if dock.attention }}" href="/#attention"><span class="dk-i attn" aria-hidden="true">!</span><span class="dk-l">要対応</span><b class="num">{{ dock.attention }}</b></a>
   {% if dock.free is not none %}
   <div class="dk-cap{{ ' low' if dock.low }}" title="保存先の空き{{ '（最低空き容量を下回っています）' if dock.low }}">
