@@ -605,14 +605,15 @@ def test_work_panel_puts_each_exclusion_reason_on_its_sample_card(tmp_path, brow
                 page = browser.new_page()
                 errors: list[str] = []
                 page.on("pageerror", lambda exc: errors.append(str(exc)))
-                page.goto(f"http://127.0.0.1:{browser_port}{TL}?seg={'b' * 32}")
-                page.locator('[data-viewer-mode="work"]').click()
-                card = page.locator('[data-sample-list="ass"] [data-sample-cue="3"]')
-                expect(card.locator(".sample-issue")).to_have_text("公開版で除外：声の変化; 混線が疑われます")
-                expect(page.locator('[data-sample-list="voice"] .sample-issue')).to_have_count(0)
-                expect(page.locator("[data-region='subtitle-ext-status']")).not_to_contain_text("別区間の理由")
-                page.goto(f"http://127.0.0.1:{browser_port}{TL}?seg={'b' * 32}&view=extended")
-                expect(page.locator(".ext-summary")).to_contain_text("区間2 cue#4：別区間の理由")
+                # サンプルの一覧は「仕上げる」の拡張ASSの手順。公開版の除外理由はその項目に付ける（Z3、2026-12-17）
+                page.goto(f"http://127.0.0.1:{browser_port}{TL}?seg={'b' * 32}&mode=finish&step=ext")
+                card = page.locator('[data-sample-list="ass"] li.sm2', has_text="cue#3")
+                expect(card).to_contain_text("公開版で除外：声の変化; 混線が疑われます")
+                expect(page.locator("[data-region='tl-ext']")).not_to_contain_text("別区間の理由")
+                page.goto(f"http://127.0.0.1:{browser_port}{TL}?seg={'b' * 32}&mode=finish&step=voice")
+                expect(page.locator('[data-sample-list="voice"]')).not_to_contain_text("公開版で")
+                page.goto(f"http://127.0.0.1:{browser_port}{TL}?seg={'b' * 32}&mode=finish&step=ext&view=extended")
+                expect(page.locator(".extsum")).to_contain_text("区間2 cue#4：別区間の理由")
 
                 assert errors == []
             finally:
@@ -670,104 +671,120 @@ def test_work_panel_tabs_choose_cues_independently_and_register_only_heard_ones(
 
                 page.route(f"**/api/v1/segments/{seg}/voice-samples", capture)
                 page.route(f"**/api/v1/segments/{seg}/ass", capture)
+                # 拡張ASSのサンプルと声の登録は「仕上げる」の別の手順で、選択も別々に持つ（Z3、2026-12-17）
+                ext_url = f"http://127.0.0.1:{browser_port}{TL}?seg={seg}&mode=finish&step=ext"
+                voice_url = f"http://127.0.0.1:{browser_port}{TL}?seg={seg}&mode=finish&step=voice"
                 page.goto(f"http://127.0.0.1:{browser_port}{TL}?seg={seg}", wait_until="domcontentloaded")
 
                 def row(cue):
+                    return page.locator(f'ol.rows input[data-sample-toggle][data-cue="{cue}"]')
 
-                    return page.locator(f'.table-cues input[data-sample-toggle][data-cue="{cue}"]')
-                def use(tab, cue):
-                    return page.locator(f'[data-sample-list="{tab}"] input[data-use-toggle="{tab}"][data-cue="{cue}"]')
-                def count(tab):
-                    return page.locator(f'[data-tab-count="{tab}"]')
+                def item(tab, cue):
+                    return page.locator(f'[data-sample-list="{tab}"] li.sm2', has_text=f"cue#{cue} ")
+
+                ass_count = page.locator("[data-sample-count]")
+                voice_count = page.locator("[data-voice-count]")
                 register = page.locator("[data-voice-register]")
 
-                expect(row(3)).to_be_hidden()
-                page.get_by_role("button", name="作業", exact=True).click()
+                expect(row(3)).to_have_count(0)  # 読むには選択欄を置かない
+                page.goto(ext_url, wait_until="domcontentloaded")
                 row(3).check()
                 row(4).check()
-                expect(count("ass")).to_have_text("2")
-                # 表を通らずに作業パネルへ移り、最後にチェックした行へ戻れる
-                page.locator("[data-work-skip]").press("Enter")
-                expect(page.locator('[data-work-tab="ass"]')).to_be_focused()
-                page.locator("[data-work-return]").press("Enter")
+                expect(ass_count).to_have_text("2 / 20")
+                # 時系列を通らずに作業パネルへ移り、最後にチェックした行へ戻れる
+                page.locator("[data-skip-work]").focus()
+                page.keyboard.press("Enter")
+                expect(page.locator("#work")).to_be_focused()
+                page.locator("[data-skip-back]").focus()
+                page.keyboard.press("Enter")
                 expect(row(4)).to_be_focused()
-                expect(page.locator('[data-sample-list="ass"] [data-sample-remove="4"]')).to_have_attribute("aria-label", "候補 区間1 cue#4 を取り消し")
-                expect(page.locator('[data-sample-list="ass"] [data-sample-cue="3"]')).not_to_contain_text("未試聴")
-                expect(page.locator('[data-sample-list="ass"] [data-sample-cue="3"]')).not_to_contain_text("試聴済み")
-                expect(count("voice")).to_have_text("0")
-                expect(page.locator('[data-sample-list="voice"] [data-sample-cue]')).to_have_count(0)
+                expect(page.locator('[data-sample-list="ass"] [data-sample-remove="4"]')).to_have_attribute("aria-label", "区間1 cue#4 を外す")
+                expect(item("ass", 3)).not_to_contain_text("未試聴")
+                expect(item("ass", 3)).not_to_contain_text("試聴済み")
 
-                # プロファイル登録タブへ移ると、タイムラインのチェックも独立した選択状態（最初は空）へ切り替わる
-                page.locator('[data-work-tab="voice"]').click()
+                # 声の登録の手順へ移ると、時系列のチェックも独立した選択状態（最初は空）へ切り替わる
+                page.goto(voice_url, wait_until="domcontentloaded")
+                expect(voice_count).to_have_text("0件")
                 expect(row(3)).not_to_be_checked()
                 expect(row(4)).not_to_be_checked()
                 row(1).check()
                 row(3).check()
-                expect(count("voice")).to_have_text("2")
-                expect(count("ass")).to_have_text("2")
+                expect(voice_count).to_have_text("2件")
                 expect(register).to_be_disabled()
-                expect(page.locator('[data-sample-list="voice"] [data-sample-cue="1"]')).to_contain_text("未試聴")
-                expect(page.locator('[data-sample-list="voice"] [data-sample-cue="1"]')).to_contain_text("自動・区間全体：声の混線の疑い（51%）")
-                expect(page.locator('[data-sample-list="voice"] [data-sample-cue="3"]')).to_contain_text("手動・発話別：声の混線の疑い（72%）")
+                expect(item("voice", 1)).to_contain_text("未試聴")
+                expect(item("voice", 1)).to_contain_text("自動・区間全体：声の混線の疑い（51%）")
+                expect(item("voice", 3)).to_contain_text("手動・発話別：声の混線の疑い（72%）")
 
-                # プロファイル登録タブで cue#3 のチェックを外しても拡張ASS用タブの cue#3 は消えない
+                # 声の登録で cue#3 のチェックを外しても拡張ASSの選択の cue#3 は消えない
                 row(3).uncheck()
-                expect(count("voice")).to_have_text("1")
-                expect(count("ass")).to_have_text("2")
+                expect(voice_count).to_have_text("1件")
                 row(3).check()
-                expect(count("voice")).to_have_text("2")
+                expect(voice_count).to_have_text("2件")
 
                 page.locator('[data-sample-list="voice"] [data-speech-preview][data-cue="1"]').click()
-                # 登録の条件（試聴済みだけ）はボタンの件数で示す。アクセス可能名は節の名前のまま
+                # 登録の条件（試聴済みだけ）はボタンの件数で示す
                 expect(register).to_have_text("1件を配信者Aに登録")
-                expect(register).to_have_attribute("aria-label", "選択中のサンプルを配信者プロファイルに登録")
-                expect(page.locator('[data-sample-list="voice"] [data-sample-cue="1"]')).to_contain_text("試聴済み")
-                expect(page.locator('.table-cues tr[data-key="s1"]')).not_to_contain_text("試聴済み")
+                expect(item("voice", 1)).to_contain_text("試聴済み")
+                expect(page.locator('ol.rows li[data-key="s1"]')).not_to_contain_text("試聴済み")
                 register.click()
-                expect(page.locator("#vc-body")).to_contain_text("配信者A")
-                page.get_by_role("button", name="確認して登録する").click()
-                # 登録ボタンが使えなくなってもフォーカスは作業パネルに残る
-                expect(page.locator('[data-work-tab="voice"]')).to_be_focused()
+                dialog = page.locator("#confirm-dialog")  # 共通の確認ダイアログ（role=alertdialog）
+                expect(dialog).to_contain_text("配信者A")
+                page.get_by_role("button", name="確かめて登録する").click()
+                # route の処理は Playwright の呼び出し中にだけ進むため、ページ側で待つ
+                for _ in range(50):
+                    if "voice-samples" in posted:
+                        break
+                    page.wait_for_timeout(100)
+                assert "voice-samples" in posted, "register request was not sent"
+                # 登録ボタンが使えなくなってもフォーカスは作業パネル（手順の一覧を含む）に残る
+                for _ in range(30):  # CSP のため wait_for_function は使えない
+                    if page.evaluate("Boolean(document.activeElement.closest('#work'))"):
+                        break
+                    page.wait_for_timeout(100)
+                assert page.evaluate("Boolean(document.activeElement.closest('#work'))"), "focus left the work panel"
 
-                # 「すべて外す」も開いているタブだけを外し、もう一方のタブには影響しない
-                page.locator('[data-work-pane="voice"] [data-sample-clear]').click()
-                expect(count("voice")).to_have_text("0")
-                expect(count("ass")).to_have_text("2")
+                # 「すべて外す」も声の登録の選択だけを外し、拡張ASSの選択には影響しない
+                page.locator("#work [data-sample-clear]").click()
+                expect(voice_count).to_have_text("0件")
                 expect(row(1)).not_to_be_checked()
                 expect(row(3)).not_to_be_checked()
 
-                # 拡張ASS用タブへ戻すと、タイムラインのチェックも拡張ASS用の選択（cue#3・cue#4）へ同期する
-                page.locator('[data-work-tab="ass"]').click()
+                # 拡張ASSの手順へ戻すと、時系列のチェックも拡張ASSの選択（cue#3・cue#4）へ同期する
+                page.goto(ext_url, wait_until="domcontentloaded")
                 expect(row(3)).to_be_checked()
                 expect(row(4)).to_be_checked()
                 expect(row(1)).not_to_be_checked()
-                expect(page.locator('[data-sample-list="ass"] [data-sample-cue="1"]')).to_have_count(0)
-                # パネル側でチェックを外すとカードが消え、タイムライン側のチェックも即座に外れる
-                use("ass", 4).click()
-                expect(use("ass", 4)).to_have_count(0)
-                expect(count("ass")).to_have_text("1")
+                expect(item("ass", 1)).to_have_count(0)
+                # パネル側で外すと項目が消え、時系列側のチェックも即座に外れる
+                page.locator('[data-sample-list="ass"] [data-sample-remove="4"]').click()
+                expect(item("ass", 4)).to_have_count(0)
+                expect(ass_count).to_have_text("1 / 20")
                 expect(row(4)).not_to_be_checked()
-                expect(count("voice")).to_have_text("0")
                 page.locator("[data-generate-extended-ass]").first.click()
-                wait_for(lambda: len(posted) == 2, 5, "requests were not sent")
+                for _ in range(50):
+                    if len(posted) == 2:
+                        break
+                    page.wait_for_timeout(100)
+                assert len(posted) == 2, "requests were not sent"
                 assert posted["voice-samples"] == {
                     "profile_id": created.json()["id"], "speech_generation": generation, "cue_ids": [1],
                 }
                 assert posted["ass"]["samples"] == [{"segment_id": seg, "cue_id": 3, "speech_generation": generation}]
 
                 # 登録先を別の配信者に変更したら、登録用の選択だけを外す。
-                page.locator('[data-work-tab="voice"]').click()
+                page.goto(voice_url, wait_until="domcontentloaded")
                 row(1).check()
-                expect(count("voice")).to_have_text("1")
+                expect(voice_count).to_have_text("1件")
                 page.reload()
-                expect(count("voice")).to_have_text("1")
+                expect(voice_count).to_have_text("1件")
                 service.voices.unlink(streamer_id)
                 service.voices.create("配信者B", streamer_id)
-                expect(page.locator("[data-voice-profile]")).to_contain_text("配信者B", timeout=10_000)
-                expect(count("voice")).to_have_text("0")
-                expect(count("ass")).to_have_text("1")
+                page.reload()
+                expect(voice_count).to_have_text("0件")
                 expect(register).to_be_disabled()
-                expect(page.locator("[data-sample-warnings]")).to_contain_text("登録先")
+                expect(page.locator("#work [data-sample-warn]")).to_contain_text("登録先")
+                page.goto(ext_url, wait_until="domcontentloaded")
+                expect(ass_count).to_have_text("1 / 20")
                 assert errors == []
             finally:
                 browser.close()

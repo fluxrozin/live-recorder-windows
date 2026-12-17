@@ -350,6 +350,7 @@ async function generate(button, m) {
   };
   if (all) payload.all_segments = true;
   submitting = true;
+    parkFocus();
   syncSamples();
   notice("ext", "");
   try {
@@ -525,6 +526,7 @@ function voice() {
       ok: "確かめて登録する",
     })) return;
     submitting = true;
+    parkFocus();
     syncSamples();
     const r = await voiceRequest(`/api/v1/segments/${encodeURIComponent(m.segmentId)}/voice-samples`, { profile_id: m.profileId, speech_generation: m.generation, cue_ids: ids.slice(0, MAX) }, "voice", 600_000);
     submitting = false;
@@ -604,6 +606,11 @@ function files() {
 
 // ---------- キーボード用の移動：作業パネルへ／時系列へ戻る（最後にチェックや試聴をした行へ） ----------
 let lastRow = "";
+// 送信中はパネルのボタンが使えなくなる。Chrome は無効になったボタンから focusout を出さないため、先にフォーカスをパネル自体へ移す。
+function parkFocus() {
+  const a = document.activeElement;
+  if (a === document.body || (a instanceof HTMLButtonElement && a.closest("#work"))) $("#work")?.focus();
+}
 function skips() {
   document.addEventListener("click", (e) => {
     const row = e.target.closest(".lr[data-key]");
@@ -616,12 +623,6 @@ function skips() {
     const row2 = lastRow && $(`.lr[data-key="${CSS.escape(lastRow)}"]`);
     const target = row2 && $("[data-sample-toggle], [data-speech-preview]", row2);
     if (target) { target.focus(); target.scrollIntoView({ block: "center" }); } else $("#tl-list")?.focus();
-  });
-  // パネルの操作でボタンが使えなくなったら、フォーカスを手順の一覧の今の手順へ移す。
-  document.addEventListener("focusout", (e) => {
-    const b = e.target;
-    if (!(b instanceof HTMLButtonElement) || !b.closest("#work")) return;
-    requestAnimationFrame(() => { if (b.disabled && document.activeElement === document.body) $(".nvv a[aria-current]")?.focus(); });
   });
 }
 
