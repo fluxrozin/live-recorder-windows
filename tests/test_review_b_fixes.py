@@ -66,13 +66,13 @@ def test_rb3_rb4_shell_capacity_is_reused_and_nav_count_matches_list(tmp_path, m
         calls = []
         original = web.capacity
         monkeypatch.setattr(web, "capacity", lambda: calls.append(1) or original())
-        # RB-3：サイドバーのメーターは画面の描画・部分更新ごとに容量を集計し直さない。
-        for path in ("/", "/streamers", "/partials/shell/side", "/partials/shell/side", "/recordings"):
+        # RB-3：ステータスドックの空き容量は画面の描画・部分更新ごとに集計し直さない。
+        for path in ("/", "/streamers", "/partials/shell/dock", "/partials/shell/dock", "/recordings"):
             assert client.get(path).status_code == 200
         assert len(calls) == 1
         # 保存先の条件（最低空き容量）が変われば読み直す。
         service.settings["storage"]["min_free_gib"] += 1
-        assert client.get("/partials/shell/side").status_code == 200
+        assert client.get("/partials/shell/dock").status_code == 200
         assert len(calls) == 2
 
         # RB-4：録画中のセッションは録画一覧に載らないため、ナビの件数にも数えない。
@@ -80,9 +80,10 @@ def test_rb3_rb4_shell_capacity_is_reused_and_nav_count_matches_list(tmp_path, m
             connection.execute(sessions.update().where(sessions.c.id == ui_fixture.STRESS_SESSION).values(
                 ended_at=None, recording_state="active",
             ))
-        listed = int(re.search(r'<span class="muted head-meta"[^>]*>([\d,]+)件</span>', client.get("/recordings").text).group(1).replace(",", ""))
-        side = client.get("/partials/shell/side").text
-        assert int(re.search(r'data-nav-film="(\d+)"', side).group(1)) == listed
+        listed = int(re.search(r'<p class="sub num" id="rec-head">([\d,]+)件</p>', client.get("/recordings").text).group(1).replace(",", ""))
+        nav = client.get("/partials/shell/nav?active=recordings").text
+        film = re.search(r'<a class="nav-a" href="/recordings"[^>]*>.*?<span class="nav-c num" aria-label="([\d,]+)件">', nav).group(1)
+        assert int(film.replace(",", "")) == listed
         with engine.connect() as connection:
             assert connection.scalar(sa.select(sa.func.count()).select_from(sessions)) == listed + 1
     finally:
@@ -118,27 +119,39 @@ def test_recording_detail_shows_live_progress_while_capturing(tmp_path):
 
         page = client.get(f"/recordings/{sid}").text
         assert f'data-live-size="{sid}">4 KiB<' in page or f'data-live-size="{sid}">4.0 KiB<' in page
-        assert "data-elapsed-from=" in page and '<span class="k">経過 <span class="live-mark">LIVE</span></span>' in page
-        for key, value in (("received", "7"), ("duplicates", "1"), ("saved", "6")):
+        # 見出しの経過は開始時刻から毎秒進める（data-elapsed-from）。ライブの値は live-metrics の JSON で書き換える。
+        assert re.search(r'経過 <span data-elapsed-from="[^"]+">', page)
+        assert 'data-region="live-metrics" data-src="/partials/live-metrics" data-on="metrics" data-json' in page
+        for key, value in (("received", "7"), ("duplicates", "1")):
             assert f'data-live-{key}="{sid}">{value}<' in page
-        assert page.count(f'data-live-comments="{sid}"') == 1  # 数値の帯のコメント（右の列は受信・重複除外・保存）
+        assert f'data-live-saved="{sid}">6<' in page
+        assert page.count(f'data-live-comments="{sid}"') == 1  # 取得中の帯のコメント件数
         assert "範囲外" not in page
         metrics = client.get("/partials/live-metrics").json()["sessions"]
         row = next(r for r in metrics if r["id"] == sid)
         assert (row["received"], row["duplicates"], row["saved"]) == ("7", "1", "6")
         assert row["last_received"].endswith(":11:27") and f'data-live-last-received="{sid}"' in page
+        # ページ側の JSON の当てはめ：キーと data-live-* の対応
+        sse = (REPO / "src/live_recorder_windows/webui/static/app/js/core/sse.js").read_text(encoding="utf-8")
+        assert 'regions.onJson("live-metrics", applyLiveMetrics)' in sse
+        for attr, key in (("size", "size"), ("comments", "comments"), ("received", "received"), ("duplicates", "duplicates"),
+                          ("saved", "saved"), ("last-received", "last_received")):
+            assert f'["{attr}", "{key}"]' in sse
 
-        # 停止の受付中は、「詳細」のコメント収集も帯と同じく終了中と出す。
+        # 停止の受付中は、見出しの停止ボタンを外す（二重に停止を送らない）。
+        assert f'data-stop="{sid}"' in page
         recorder.active[sid].stopping = True
-        page = client.get(f"/recordings/{sid}").text
-        assert "<small>終了中</small>" in page  # 数値の帯のコメント（2026-12-15 AB 共通）
+        head = client.get(f"/partials/recordings/{sid}/head").text
+        assert f'data-stop="{sid}"' not in head
         recorder.active[sid].stopping = False
 
         # 確定後（稼働中でなくなったら）は、従来どおり確定区間の長さと割当ての結果を出す。
         recorder.active.pop(sid)
         page = client.get(f"/recordings/{sid}").text
         text = " ".join(re.sub(r"<[^>]+>", " ", page).split())
-        assert '<span class="k">長さ</span>' in page and "受信 7 → 重複除外 1" in text and "保存 6" in text
+        assert "data-live-received" not in page, "live"
+        assert "受信 → 重複を除外 → 保存" in text, "dt"
+        assert "保存 7 → 1 → 破棄 12 → 6" in text  # 架空データの破棄12件も同じ行に出す
         assert "範囲外" in page
     finally:
         service.recorder.active.pop(sid, None)
@@ -195,7 +208,7 @@ def _serve(service):
 
 
 def test_rb1_rb2_archive_delete_returns_to_list_and_preview_offset_survives_filters(tmp_path, browser_port):
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import expect, sync_playwright
 
     port = browser_port
     service, engine = _service(tmp_path, port)
@@ -218,45 +231,46 @@ def test_rb1_rb2_archive_delete_returns_to_list_and_preview_offset_survives_filt
                 errors: list[str] = []
                 page.on("pageerror", lambda exc: errors.append(str(exc)))
 
-                # RB-1：削除の成功応答のあと、一覧（開いたときの絞り込み付き）へ戻る。媒体は消さないよう応答だけ差し替える。
+                # RB-1：削除の成功応答のあと、このタブで最後に開いた録画一覧（絞り込み付き）へ戻る。媒体は消さないよう応答だけ差し替える。
                 page.route(f"**/api/v1/sessions/{sid}", lambda route: route.fulfill(json={"deleted": True})
                            if route.request.method == "DELETE" else route.continue_())
-                page.goto(f"{base}/recordings/{sid}?page=1&q=mizuki", wait_until="networkidle")
+                page.goto(f"{base}/recordings?q=mizuki", wait_until="networkidle")
+                page.goto(f"{base}/recordings/{sid}", wait_until="networkidle")
                 page.evaluate("() => document.querySelector('#archive-del-dialog').showModal()")
                 page.locator("#ad-submit").click()
                 page.wait_for_url(re.compile(r"/recordings\?.*q=mizuki"), timeout=5000)
                 assert errors == []
 
                 # RB-2：補正のプレビューは、絞り込みフォームの送信（検索の自動送信）でも保たれる。
-                page.goto(f"{base}/recordings/{sid}/timeline?seg={sid}", wait_until="networkidle")
-                # 時刻補正は作業モードの1行のバー（折りたたまない、2026-12-15 AB-1 lite）
-                page.get_by_role("button", name="作業", exact=True).click()
-                page.locator(f'[data-sync-offset="{sid}"]').fill("1200")
+                page.goto(f"{base}/recordings/{sid}/timeline?seg={sid}&mode=finish&step=sync", wait_until="networkidle")
+                page.locator("#sync-offset").fill("1200")
                 with page.expect_response(lambda r: "sync_offset_ms=1200" in r.url):
-                    page.locator(f'[data-preview-offset="{sid}"]').click()
-                assert page.locator("form.viewer-filter input[name='sync_offset_ms']").input_value() == "1200"
-                page.locator("#cue-q").fill("x")
-                page.wait_for_url(re.compile(r"sync_offset_ms=1200"), timeout=5000)
-                assert "未保存の補正" in page.locator("[data-region='subtitle-cues']").inner_text()
+                    page.locator("[data-preview-offset]").click()
+                assert page.locator("form.cmd input[name='sync_offset_ms']").input_value() == "1200"
+                page.locator("form.cmd input[name='q']").fill("x")
+                page.wait_for_url(re.compile(r"[?&]q=x"), timeout=5000)
+                assert "sync_offset_ms=1200" in page.url
+                expect(page.locator("#sync-offset")).to_have_value("1200")
+                expect(page.locator("[data-sync-dirty]")).to_be_visible()  # 「未保存」の印
                 assert errors == []
 
-                # 任意改善：タイムライン・ログのタブでも、最後に開いた録画一覧（条件付き）へ戻れる。
+                # 任意改善：概要・字幕・ログのどのタブからも、最後に開いた録画一覧（条件付き）へ戻れる。
                 page.goto(f"{base}/recordings?q=mizuki", wait_until="networkidle")
-                for tab in ("timeline", "logs"):
-                    page.goto(f"{base}/recordings/{sid}/{tab}", wait_until="networkidle")
+                for tab in ("", "/timeline", "/logs"):
+                    page.goto(f"{base}/recordings/{sid}{tab}", wait_until="networkidle")
                     back = page.locator(f'[data-recordings-back="{sid}"]')
-                    assert back.is_visible() and back.get_attribute("href") == f"/recordings?q=mizuki#recording-{sid}"
-                # 一覧を経ずに開いた新しいタブ（セッションが空）では出さない。
+                    expect(back).to_have_attribute("href", f"/recordings?q=mizuki#recording-{sid}")
+                # 一覧を経ずに開いた新しいタブ（セッションが空）では、条件なしの録画一覧へ戻る。
                 fresh = browser.new_page()
                 fresh.goto(f"{base}/recordings/{sid}/timeline", wait_until="networkidle")
-                assert fresh.locator(f'[data-recordings-back="{sid}"]').is_hidden()
+                assert fresh.locator(f'[data-recordings-back="{sid}"]').get_attribute("href") == "/recordings"
                 fresh.close()
 
                 # 任意改善：配信者パネルの読込中に Esc で閉じたら、読込が終わっても開き直さない。
                 held = []
                 page.goto(f"{base}/streamers", wait_until="networkidle")
                 page.route("**/partials/streamers/*/panel", lambda route: held.append(route))  # 応答を保留する
-                page.locator("#streamers-tbody [data-panel-open]").first.click()
+                page.locator(".lrows a[data-open-panel]").first.click()
                 for _ in range(100):
                     if held:
                         break
@@ -266,7 +280,7 @@ def test_rb1_rb2_archive_delete_returns_to_list_and_preview_offset_survives_filt
                 with page.expect_response("**/partials/streamers/*/panel"):
                     held[0].continue_()
                 page.wait_for_timeout(300)
-                assert page.locator("#streamer-panel").is_hidden() and "/streamers/" not in page.url
+                assert page.locator("#wv.open").count() == 0 and "/streamers/" not in page.url
                 assert errors == []
             finally:
                 browser.close()

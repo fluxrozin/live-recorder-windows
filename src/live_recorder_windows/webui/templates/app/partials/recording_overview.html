@@ -94,12 +94,12 @@
       {% endfor %}{% set has_shift = a.parts|map(attribute="shifts")|select|list %}{% set has_gap = s.gaps|selectattr("media")|list %}{% if has_shift or has_gap %}<p class="note">{% if has_shift %}橙の線は録画の途中で時間が飛んだ位置です。{% endif %}{% if has_gap %}下端の赤い印はファイル内の欠落です。{% endif %}</p>{% endif %}{% endif %}
       <dl class="kvl">
         {% if live or s.comment_received or s.comment_dropped %}
-        <dt>受信 → 重複を除外 → 保存</dt><dd class="num">{{ s.comment_received|num }} → {{ s.comment_duplicates|num }}{% if s.comment_dropped %} → 破棄 {{ s.comment_dropped|num }}{% endif %} → <b>{{ s.comment_saved|num }}</b></dd>
+        <dt>受信 → 重複を除外 → 保存</dt><dd class="num">{% if live %}<span data-live-received="{{ s.id }}">{{ s.comment_received|num }}</span> → <span data-live-duplicates="{{ s.id }}">{{ s.comment_duplicates|num }}</span>{% else %}{{ s.comment_received|num }} → {{ s.comment_duplicates|num }}{% endif %}{% if s.comment_dropped %} → 破棄 {{ s.comment_dropped|num }}{% endif %} → <b{% if live %} data-live-saved="{{ s.id }}"{% endif %}>{{ s.comment_saved|num }}</b></dd>
         {% else %}<dt>保存</dt><dd class="num"><span data-live-comments="{{ s.id }}">{{ s.comments|num }}</span>（受信の記録なし）</dd>{% endif %}
         {% if a %}<dt>平均・最大</dt><dd class="num">{% if a.speed_avg is not none %}{{ "%.1f"|format(a.speed_avg) }}件/分{% else %}—{% endif %}・{% if a.speed_max is not none %}{{ a.speed_max|num }}件/分{% else %}—{% endif %}</dd>
         <dt>コメントした人</dt><dd class="num">{{ a.people|num }}人（匿名 {{ a.anonymous|num }}件）</dd>{% endif %}
         {% if s.comment_excluded and not s.active %}<dt>範囲外</dt><dd class="num">{{ s.comment_excluded|num }}件（どの字幕にも入れていません）</dd>{% endif %}
-        <dt>最終受信</dt><dd class="num">{{ s.comment_last_received_at|dt("%m/%d %H:%M:%S") if s.comment_last_received_at else "—" }}・{{ "収集エラーあり" if s.comment_failed else "収集エラーなし" }}</dd>
+        <dt>最終受信</dt><dd class="num">{% if live %}<span data-live-last-received="{{ s.id }}">{{ s.comment_last_received_at|dt("%Y/%m/%d %H:%M:%S") if s.comment_last_received_at else "—" }}</span>{% else %}{{ s.comment_last_received_at|dt("%m/%d %H:%M:%S") if s.comment_last_received_at else "—" }}{% endif %}・{{ "収集エラーあり" if s.comment_failed else "収集エラーなし" }}</dd>
       </dl>
       {% if a and (a.peaks or a.top) %}
       <details class="fold" data-view-id="rec-peaks"><summary>盛り上がりとよく書き込む人</summary>

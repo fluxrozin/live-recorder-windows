@@ -309,34 +309,47 @@ def test_health_features_do_not_report_a_constant_external_flag(tmp_path):
 
 # ------------------------------------------------------------ P-1〜P-5 画面（実ブラウザの確認は別途。ここは回帰の目印）
 WEBUI = REPO / "src" / "live_recorder_windows" / "webui"
+APP = WEBUI / "static" / "app"
 
 
 def test_breakpoints_use_range_syntax_and_have_no_gap():
-    css = (WEBUI / "static" / "css" / "app.css").read_text(encoding="utf-8")
-    js = (WEBUI / "static" / "js" / "app.js").read_text(encoding="utf-8")
-    assert "max-width: 1279px" not in css and "min-width: 1280px" not in css and "1279px" not in js
-    assert "(width < 1280px)" in css and "(width >= 1280px)" in css and 'matchMedia("(width < 1280px)")' in js
+    """配信者の詳細パネルは約1320px未満で一覧に代わる。CSS と JS が同じ境界を使い、間に幅の隙間を作らない。"""
+    css = (APP / "css" / "pages" / "streamers.css").read_text(encoding="utf-8")
+    js = (APP / "js" / "pages" / "streamers.js").read_text(encoding="utf-8")
+    assert "@media (max-width: 1319px)" in css and "min-width: 1320px" not in css
+    assert js.count('matchMedia("(max-width: 1319px)")') >= 1 and "1320px" not in js
+    # 幅1319〜1320px の間で両方の配置が外れる指定（min-width 側の別の境界）を置かない
+    assert ".wv.open { grid-template-columns: minmax(0, 1fr) var(--pane-w); }" in css
 
 
 def test_narrow_widths_fold_columns_and_drawer_contract():
-    css = (WEBUI / "static" / "css" / "app.css").read_text(encoding="utf-8")
-    js = (WEBUI / "static" / "js" / "app.js").read_text(encoding="utf-8")
-    for selector in (".streamer-table .col-wide", ".col-size", ".search-table .rec-cell"):
+    """狭い幅では列を畳み、パネルはドロワーにせず一覧に代わる。メニューやダイアログの Esc はパネルを閉じない。"""
+    css = (APP / "css" / "pages" / "streamers.css").read_text(encoding="utf-8")
+    js = (APP / "js" / "pages" / "streamers.js").read_text(encoding="utf-8")
+    for selector in (".li .col-n { display: none !important; }", ".li .col-w { display: none !important; }",
+                     ".wv.open .col-t, .wv.open .col-w { display: none !important; }"):
         assert selector in css, selector
-    assert 'tabindex="-1"' in (WEBUI / "templates" / "_streamer_panel.html").read_text(encoding="utf-8")
-    assert "el.inert = on" in js  # ドロワーの間は背面を止める
-    menu = js.split("details.menu[open]\");\n    if (menu)")[1].split("\n")[0]
-    assert "event.preventDefault()" in menu  # メニューの Esc はパネルへ渡さない
-    assert "!event.defaultPrevented && !$(\"dialog[open]\")" in js
+    panel = (WEBUI / "templates" / "app" / "partials" / "streamer_panel.html").read_text(encoding="utf-8")
+    assert 'tabindex="-1"' in panel  # 開いたときに見出しへフォーカスを移す
+    guard = js.split('if (event.key !== "Escape"')[1].split("\n")[0]
+    assert "event.defaultPrevented" in guard and '$("dialog[open]")' in guard and '$("details.menu[open]")' in guard
+    interaction = (APP / "js" / "core" / "interaction.js").read_text(encoding="utf-8")
+    assert 'if (event.key !== "Escape") return;' in interaction
 
 
 # ------------------------------------------------------------ R-4・R-5（実ブラウザの確認は別途。ここは回帰の目印）
 def test_drawer_inert_covers_sidebar():
-    js = (WEBUI / "static" / "js" / "app.js").read_text(encoding="utf-8")
-    body = js.split("function syncDrawerInert() {")[1].split("\n  }\n")[0]
-    assert '$(".sidebar")' in body and '$(".skip")' in body  # スクリムの下のサイドバーへ Tab が出ない
+    """ドロワーとスクリムは置かない（Z3）。パネルが一覧に代わる幅では一覧を表示から外し、Tab が背面へ出ない。"""
+    css = (APP / "css" / "pages" / "streamers.css").read_text(encoding="utf-8")
+    narrow = css.split("@media (max-width: 1319px) {")[1].split("}\n}")[0]
+    assert ".wv.open > .lv { display: none; }" in narrow and ".wv.open .pane .back { display: inline-flex;" in narrow
+    assert "inert" not in (APP / "js" / "pages" / "streamers.js").read_text(encoding="utf-8")
+    assert "scrim" not in css
 
 
 def test_streamer_reason_is_narrowed_below_1440_without_panel():
-    css = (WEBUI / "static" / "css" / "app.css").read_text(encoding="utf-8")
-    assert "@media (width < 1440px) { .streamer-table .monitor-reason { max-width: 150px; } }" in css
+    """状態の理由は1行で省略し、全文はツールチップで読める。"""
+    css = (APP / "css" / "pages" / "streamers.css").read_text(encoding="utf-8")
+    assert ".stc .why { color: var(--sub); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }" in css
+    rows = (WEBUI / "templates" / "app" / "partials" / "streamer_list.html").read_text(encoding="utf-8")
+    assert '<small class="why" title="{{ r.reason }}">{{ r.reason }}</small>' in rows

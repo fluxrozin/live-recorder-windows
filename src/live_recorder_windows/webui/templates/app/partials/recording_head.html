@@ -1,7 +1,7 @@
 {% import "app/components/ui.html" as ui %}
 {# 録画の見出し（概要・字幕・ログで共通）：パンくずと題名、メタ行と操作、ピボット。操作は概要のときだけ。 #}
 <header class="crumb">
-  <p><a href="/recordings">録画</a><span aria-hidden="true">　›　</span>{{ h.who.name }}</p>
+  <p><a href="/recordings" data-recordings-back="{{ h.id }}">録画</a><span aria-hidden="true">　›　</span>{{ h.who.name }}</p>
   <h1>{{ h.title }} {{ ui.badge(h.state.tone, h.state.label, h.state.tone == "rec", "inl") }}</h1>
 </header>
 <div class="rmeta">

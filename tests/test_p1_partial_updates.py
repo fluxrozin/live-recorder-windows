@@ -92,15 +92,17 @@ def test_comment_mode_partial_url_pins_seg_all_even_without_a_valid_segment(tmp_
         client = TestClient(service.app, base_url="http://127.0.0.1:18291")
         tl = "/recordings/" + "a" * 32 + "/timeline"
         html = client.get(tl).text
-        assert 'data-region="subtitle-session"' in html
-        data_src = html.split('data-region="subtitle-session" data-src="', 1)[1].split('"', 1)[0]
+        assert 'data-region="tl-rows"' in html
+        data_src = html.split('data-region="tl-rows" data-src="', 1)[1].split('"', 1)[0]
         assert "seg=all" in data_src
         # 区間が確定しても、同じ URL の部分取得はコメント原文のまま（区間の cue 表を返さない）
         with engine.begin() as conn:
             conn.execute(segments.update().where(segments.c.id == "b" * 32).values(state="valid"))
         partial = client.get(data_src.replace("&amp;", "&"))
         assert partial.status_code == 200
-        assert 'data-speech-preview' not in partial.text and 'data-cue-id' not in partial.text
+        assert "data-speech-preview" not in partial.text and "data-cue=" not in partial.text and "data-sample-toggle" not in partial.text
+        # 確定後に開き直した画面は区間の時系列になる（固定は部分更新の URL だけ）
+        assert "seg=all" not in client.get(tl).text.split('data-region="tl-rows" data-src="', 1)[1].split('"', 1)[0]
     finally:
         engine.dispose()
 
@@ -109,15 +111,18 @@ def test_list_partials_carry_counts_and_pages_expose_their_targets(tmp_path):
     service, engine, recording = _make_service(tmp_path, 18292)
     try:
         client = TestClient(service.app, base_url="http://127.0.0.1:18292")
+        # 配信者：見出しの「監視中」と切替の件数は、一覧の部分HTMLの data-* から合わせる
         streamers_page = client.get("/streamers").text
-        assert "data-list-head" in streamers_page and 'data-count-key="live"' in streamers_page
+        assert 'data-count="monitored"' in streamers_page and 'data-view-count="live"' in streamers_page
         part = client.get("/partials/streamers").text
-        assert "data-list-counts" in part and "data-head=" in part and "data-counts=" in part
+        assert 'class="lst"' in part and "data-counts=" in part and "data-view-counts=" in part
+        # 録画：見出しの件数と切替（すべて・問題あり・処理中）の件数は、一覧の部分HTMLの data-* から合わせる
         recordings_page = client.get("/recordings").text
-        assert "data-list-head" in recordings_page and "data-running-banner" in recordings_page
-        assert 'data-count-key="attention"' in recordings_page
+        assert 'id="rec-head"' in recordings_page
+        for key in ("", "attention", "active"):
+            assert f'data-count-key="{key}"' in recordings_page
         rec_part = client.get("/partials/recordings").text
-        assert "data-list-counts" in rec_part and "data-running=" in rec_part
+        assert "data-list-counts" in rec_part and "data-head=" in rec_part and "data-counts=" in rec_part
     finally:
         engine.dispose()
 
@@ -172,23 +177,25 @@ def test_streamer_partial_refresh_keeps_selection_and_updates_header_counts(tmp_
                 pytest.skip("No Playwright Chromium/Chrome/Edge browser available")
             try:
                 page = browser.new_page()
+                page.set_viewport_size({"width": 1440, "height": 900})  # 一覧とパネルを並べる幅
                 page.goto(f"http://127.0.0.1:{port}/streamers/{s1['id']}", wait_until="networkidle")
-                row = page.locator(f'#streamers-tbody tr[data-streamer-id="{s1["id"]}"]')
-                assert row.get_attribute("aria-current") == "true"
-                assert "監視中 2" in page.locator("[data-list-head]").inner_text()
-                # 通知後の再取得で一覧が書き換わっても、選択行の表示は残る（配信者一覧は入力欄を含むため全置換）。
+                row = page.locator(f'.lrows .li[data-sid="{s1["id"]}"]')
+                expect(row).to_have_attribute("aria-current", "true")
+                monitored = page.locator('[data-count="monitored"]')
+                assert monitored.inner_text() == "2"
+                # 通知後の再取得で一覧が書き換わっても、選択行の表示は残る。
                 update_streamer(engine, s1["id"], display_name="One renamed")
                 service.events.notify("streamers")
                 expect(row).to_contain_text("One renamed", timeout=8000)
                 assert row.get_attribute("aria-current") == "true"
-                assert "sel" in (row.get_attribute("class") or "").split()                # 監視 OFF：見出し・切替の件数も合わせる
+                assert "cur" in (row.get_attribute("class") or "").split()
+                # 監視 OFF：見出し・切替の件数も合わせる
                 update_streamer(engine, s2["id"], display_name="Two renamed", monitoring_enabled=False)
                 service.events.notify("streamers")
-                expect(page.locator("[data-list-head]")).to_contain_text("監視中 1", timeout=8000)
+                expect(monitored).to_have_text("1", timeout=8000)
                 assert row.get_attribute("aria-current") == "true"
-                assert "sel" in (row.get_attribute("class") or "").split()
-                off = page.locator('a[data-count-key="off"] .n').inner_text()
-                assert off == "1"
+                assert "cur" in (row.get_attribute("class") or "").split()
+                expect(page.locator('[data-view-count="off"]')).to_have_text("1")
             finally:
                 browser.close()
     finally:

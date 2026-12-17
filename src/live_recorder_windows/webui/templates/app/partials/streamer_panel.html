@@ -143,7 +143,8 @@
     <button type="button" class="btn sm ic" data-sample-delete="{{ s.id }}" data-profile="{{ pid }}" aria-label="サンプルを削除">{{ ui.icon("x") }}</button>
   </li>{% endmacro %}
   <section class="cardx" id="pn-smp" aria-labelledby="pn-smp-t">
-    <h3 id="pn-smp-t">声のサンプル<span class="n num">{{ P.samples|length }}</span>{% if V.stale %}<span class="h-r">{{ ui.tag("旧モデル " ~ (V.stale|num) ~ "件", "w") }}<button type="button" class="btn sm" data-profile-reextract="{{ P.profile.id }}" aria-label="旧モデルのサンプルを出典の録画から取り直す">取り直す</button></span>{% endif %}</h3>
+    {# 旧モデルの件数と「取り直す」は声のプロファイルの行だけに出す（2026-12-16）。一覧では各サンプルの印で示す。 #}
+    <h3 id="pn-smp-t">声のサンプル<span class="n num">{{ P.samples|length }}</span></h3>
     <ul class="plist">{% for s in P.samples[:P.sample_head] %}{{ sample(s, P.profile.id) }}{% endfor %}</ul>
     {% if P.samples|length > P.sample_head %}
     <details class="more" data-view-id="smp-{{ P.key }}"><summary class="btn sm sub"><span class="w-c">残り{{ (P.samples|length - P.sample_head)|num }}件を表示</span><span class="w-o">残りを隠す</span></summary>

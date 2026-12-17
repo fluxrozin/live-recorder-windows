@@ -1,4 +1,5 @@
 // 録画の詳細（概要・ログ）：アーカイブ削除、ファイル名の付け直し、文字起こし・ASS の再実行と中止、保存先のコピー。
+import * as back from "../components/back.js";
 import * as filters from "../components/filters.js";
 import * as logs from "../components/logs.js";
 import { api, errorText, getJson, toast } from "../core/actions.js";
@@ -62,7 +63,7 @@ function archiveDelete() {
   const err = $("#ad-err"), submit = $("#ad-submit"), check = $("#ad-check");
   const endpoint = `/api/v1/sessions/${dialog.dataset.sessionId}`;
   let unresolved = false;
-  const gone = () => { dialog.close(""); location.assign("/recordings"); };
+  const gone = () => { dialog.close(""); location.assign(back.listUrl()); };
   async function confirmState() {
     check.disabled = true;
     try {
@@ -128,6 +129,7 @@ function retitle() {
 }
 
 export function start() {
+  back.start();
   jobs();
   archiveDelete();
   retitle();

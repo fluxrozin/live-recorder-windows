@@ -513,7 +513,9 @@ export function start() {
   });
   document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape" || event.defaultPrevented || $("dialog[open]") || $("details.menu[open]")) return;
-    if (reorder.r.status !== "idle" || pane.hidden) return;
+    if (reorder.r.status !== "idle") return;
+    // 読込中の Esc は開く操作の取消：応答が届いても開かない（closePanel と同じく ticket を進める）
+    if (pane.hidden) { ticket += 1; return; }
     closePanel();
   });
   window.addEventListener("pagehide", stopSample);

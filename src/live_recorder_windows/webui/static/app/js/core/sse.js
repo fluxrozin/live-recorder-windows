@@ -107,7 +107,20 @@ function connect() {
   es.onerror = () => { regions.state.connected = false; regions.bump(); markStale(); };
 }
 
+// 録画中のサイズ・コメント件数（/partials/live-metrics の JSON）を、その録画を示す要素の文字だけ書き換える。
+const LIVE_KEYS = [["size", "size"], ["comments", "comments"], ["received", "received"], ["duplicates", "duplicates"], ["saved", "saved"], ["last-received", "last_received"]];
+function applyLiveMetrics(content) {
+  for (const row of content?.sessions || []) {
+    for (const [attr, key] of LIVE_KEYS) {
+      const value = row[key];
+      if (value === undefined || value === null || value === "") continue;
+      for (const el of document.querySelectorAll(`[data-live-${attr}="${CSS.escape(row.id)}"]`)) if (el.textContent !== value) el.textContent = value;
+    }
+  }
+}
+
 export function start() {
+  regions.onJson("live-metrics", applyLiveMetrics);
   regions.onSettled(() => {
     s.stale = false;
     showFresh(clock(new Date()));

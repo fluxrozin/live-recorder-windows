@@ -1,6 +1,7 @@
 // 録画の字幕（読む／仕上げる）：発話の試聴、参照サンプルと声の登録の選択、コメントの時刻補正、
 // 拡張ASS の作成・削除、声の候補・混線・登録、SRT の出力・削除。動画の再生は置かない（2026-12-17 利用者判断）。
 // 意味は旧 app.js の字幕ビューワーを移したもの。API は変えない。
+import * as back from "../components/back.js";
 import * as filters from "../components/filters.js";
 import { api, errorText, toast } from "../core/actions.js";
 import { confirmAction, openDialog } from "../core/interaction.js";
@@ -627,6 +628,7 @@ function skips() {
 }
 
 export function start() {
+  back.start();
   if (!root) return;
   skips();
   filters.start();

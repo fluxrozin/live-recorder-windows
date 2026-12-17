@@ -50,7 +50,8 @@ def links(session_id: str, m: dict, scr: dict) -> dict:
               "sync_offset_ms": m["preview_offset"] if m["previewing_offset"] else "",
               "use_timeline_shifts": ("1" if m["preview_use_shifts"] else "0") if m["previewing_shifts"] else ""}
     else:
-        lq = {"seg": m["seg"], "q": m["q"], "author": m["author"], "author_mode": m["author_mode"],
+        # 部分更新の URL は seg=all に固定する：あとで区間が確定しても、同じ画面に区間の cue 表を返さない
+        lq = {"seg": m["seg"] or "all", "q": m["q"], "author": m["author"], "author_mode": m["author_mode"],
               "date_from": m["date_from"], "date_to": m["date_to"], "order": "" if m["order"] == "asc" else m["order"],
               "page_size": m["size"]}
     mq = {"mode": "finish", "step": scr["step"]} if scr["mode"] == "finish" else {}
