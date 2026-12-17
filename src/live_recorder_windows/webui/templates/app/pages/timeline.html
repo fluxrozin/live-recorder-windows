@@ -80,10 +80,11 @@
   {% elif not parts %}<p class="note pad">この録画には動画が無いため、コメントだけを示します。</p>{% endif %}
 
   <div class="ws{{ '' if seg_mode else ' one' }}">
-    <div class="lst" data-region="tl-rows" data-src="{{ tlp }}?{{ qs(lmq, page=page, part='rows') }}" data-on="speech history comments{{ ' sessions' if not seg_mode }}">{% include "app/partials/timeline_rows.html" %}</div>
+    {% if seg_mode and finishing %}<a class="skip" href="#work" data-skip-work>作業パネルへ移動</a>{% endif %}
+    <div class="lst" id="tl-list" tabindex="-1" data-region="tl-rows" data-src="{{ tlp }}?{{ qs(lmq, page=page, part='rows') }}" data-on="speech history comments{{ ' sessions' if not seg_mode }}">{% include "app/partials/timeline_rows.html" %}</div>
     {% if seg_mode %}
-    <aside class="wp" aria-label="{{ '仕上げる' if finishing else '区間の情報' }}">
-      {% if finishing %}
+    <aside class="wp" id="work" tabindex="-1" aria-label="{{ '仕上げる' if finishing else '区間の情報' }}">
+      {% if finishing %}<a class="skip" href="#tl-list" data-skip-back>時系列へ戻る</a>
       <nav class="nvv" aria-label="仕上げの手順" data-region="tl-steps" data-src="{{ tlp }}?{{ qs(lmq, part='steps') }}" data-on="speech history comments streamers">{% include "app/partials/timeline_steps.html" %}</nav>
       {% include "app/partials/timeline_finish.html" %}
       {% else %}

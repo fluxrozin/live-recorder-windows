@@ -43,3 +43,5 @@
 @media (max-width: 1180px) { .gridd > .col { grid-template-columns: minmax(0, 1fr); } .flow .nxt { margin-left: 0; max-width: none; } }
 .mtx { table-layout: auto; }
 .mtx tbody th, .mtx thead td { width: 92px; white-space: nowrap; }
+
+.dens rect.gapm { fill: var(--err); }

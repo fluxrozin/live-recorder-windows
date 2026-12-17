@@ -602,8 +602,32 @@ function files() {
   });
 }
 
+// ---------- キーボード用の移動：作業パネルへ／時系列へ戻る（最後にチェックや試聴をした行へ） ----------
+let lastRow = "";
+function skips() {
+  document.addEventListener("click", (e) => {
+    const row = e.target.closest(".lr[data-key]");
+    if (row && e.target.closest("[data-sample-toggle], [data-speech-preview]")) lastRow = row.dataset.key;
+    const work = e.target.closest("[data-skip-work]");
+    const back = e.target.closest("[data-skip-back]");
+    if (!work && !back) return;
+    e.preventDefault();
+    if (work) { $("#work")?.focus(); return; }
+    const row2 = lastRow && $(`.lr[data-key="${CSS.escape(lastRow)}"]`);
+    const target = row2 && $("[data-sample-toggle], [data-speech-preview]", row2);
+    if (target) { target.focus(); target.scrollIntoView({ block: "center" }); } else $("#tl-list")?.focus();
+  });
+  // パネルの操作でボタンが使えなくなったら、フォーカスを手順の一覧の今の手順へ移す。
+  document.addEventListener("focusout", (e) => {
+    const b = e.target;
+    if (!(b instanceof HTMLButtonElement) || !b.closest("#work")) return;
+    requestAnimationFrame(() => { if (b.disabled && document.activeElement === document.body) $(".nvv a[aria-current]")?.focus(); });
+  });
+}
+
 export function start() {
   if (!root) return;
+  skips();
   filters.start();
   jobs();
   speech();
