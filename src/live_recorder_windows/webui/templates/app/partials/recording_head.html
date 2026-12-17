@@ -5,7 +5,7 @@
   <h1>{{ h.title }} {{ ui.badge(h.state.tone, h.state.label, h.state.tone == "rec", "inl") }}</h1>
 </header>
 <div class="rmeta">
-  <span class="num">{{ h.service }}・@{{ h.account }}{% if h.mode %}・{{ h.mode }}{% endif %}　{{ h.span }}{% if h.duration %}（{{ h.duration }}）{% endif %}{% if h.parts %}　{{ h.parts }}区間{% endif %}</span>
+  <span class="num">{{ h.service }}・@{{ h.account }}{% if h.mode %}・{{ h.mode }}{% endif %}　{{ h.span }}{% if h.duration %}（{{ h.duration }}）{% endif %}{% if h.parts %}　{{ h.parts }}区間{% endif %}{% if h.live and h.started %}　経過 <span data-elapsed-from="{{ h.started }}">—</span>{% endif %}</span>
   {% if tab == "overview" %}<span class="acts">
     {% if h.watch %}<a class="btn sm" href="{{ h.watch }}" target="_blank" rel="noopener noreferrer" aria-label="{{ h.who.name }}の配信ページを{{ h.service }}で開く（新しいタブ）">配信ページ <span aria-hidden="true">↗</span></a>{% endif %}
     {% if h.active %}

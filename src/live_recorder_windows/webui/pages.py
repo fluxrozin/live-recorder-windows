@@ -219,24 +219,25 @@ class Pages:
         found = await logs.model(self.web, request, session=session_id)
         return self.page("recording", "film", "録画", page_title=f"ログ | {h['title']} | 録画", tab="logs", s=s, h=h, logs=found)
 
-    async def _removed(self, session_id: str):
+    async def _removed(self, session_id: str, quiet: bool = False):
+        """削除済みの録画：本体の領域だけが「削除しました」を出し、見出しなど副の領域は空で返す（二重に出さない）。"""
         from .. import maintenance as maint_svc
         phase = await asyncio.to_thread(maint_svc.archive_delete_phase, self.web.service.target.control, session_id) \
             if detail.SESSION_ID.fullmatch(session_id) else None
         if phase in {"started", "completed"}:
-            return self.part("recording_removed", completed=phase == "completed")
+            return HTMLResponse("") if quiet else self.part("recording_removed", completed=phase == "completed")
         return HTMLResponse("", status_code=404)
 
-    async def partial_recording(self, session_id: str):
+    async def partial_recording(self, session_id: str, request: Request):
         model = await detail.overview(self.web, session_id)
         if model is None:
-            return await self._removed(session_id)
+            return await self._removed(session_id, quiet=request.query_params.get("part") == "status")
         return self.part("recording_overview", **model)
 
     async def partial_recording_head(self, session_id: str, request: Request):
         s = await detail.load(self.web, session_id, files=False)
         if s is None:
-            return await self._removed(session_id)
+            return await self._removed(session_id, quiet=True)
         tab = request.query_params.get("tab") or "overview"
         return self.part("recording_head", h=detail.head(self.web, s), tab=tab if tab in ("overview", "timeline", "logs") else "overview")
 

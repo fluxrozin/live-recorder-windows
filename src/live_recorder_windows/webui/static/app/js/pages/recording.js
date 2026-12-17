@@ -2,7 +2,7 @@
 import * as filters from "../components/filters.js";
 import * as logs from "../components/logs.js";
 import { api, errorText, getJson, toast } from "../core/actions.js";
-import { openDialog } from "../core/interaction.js";
+import { confirmAction, openDialog } from "../core/interaction.js";
 import * as regions from "../core/regions.js";
 
 const $ = (sel) => document.querySelector(sel);
@@ -26,7 +26,26 @@ function jobs() {
     if (!b || b.disabled) return;
     if (b.dataset.regenSpeech) post(b, `/api/v1/segments/${encodeURIComponent(b.dataset.regenSpeech)}/speech`, "文字起こしの再実行を受け付けました", "文字起こしの受付を確認できませんでした");
     else if (b.dataset.regenAss) post(b, `/api/v1/segments/${encodeURIComponent(b.dataset.regenAss)}/ass`, "ASSの再生成を受け付けました", "ASSの受付を確認できませんでした");
-    else if (b.dataset.cancelSpeech || b.dataset.cancelExtendedAss) {
+    else if (b.dataset.requestAutoAss) {
+      const { requestAutoAss: id, generation, profile, profileVersion, overwriteGeneration, segmentNo } = b.dataset;
+      if (overwriteGeneration && !await confirmAction({
+        title: `区間${segmentNo}の拡張ASSを上書きしますか？`,
+        text: "この区間から本人音声を自動で選び直します。生成に成功すると、手動で作成した版も含め、現在の拡張ASSは置き換わります。元に戻せません。",
+        ok: "上書きして再生成", danger: true,
+      })) return;
+      b.disabled = true;
+      let result = null;
+      try {
+        result = await api("POST", `/api/v1/segments/${encodeURIComponent(id)}/ass`, {
+          mode: "extended", speech_generation: generation,
+          auto_select: { profile_id: profile, profile_version: Number(profileVersion), overwrite_generation: overwriteGeneration || null },
+        });
+      } catch { /* 下で扱う */ }
+      b.disabled = false;
+      if (result?.ok) toast("本人音声の自動選択と拡張ASSの生成を受け付けました");
+      else toast(result && result.status < 500 ? errorText(result) : "自動生成の受付を確認できませんでした。区間の字幕状態を読み直します", true);
+      reread(["history", "speech", "dashboard"]);
+    } else if (b.dataset.cancelSpeech || b.dataset.cancelExtendedAss) {
       const url = b.dataset.cancelSpeech ? `/api/v1/segments/${encodeURIComponent(b.dataset.cancelSpeech)}/speech/cancel` : `/api/v1/segments/${encodeURIComponent(b.dataset.cancelExtendedAss)}/ass/cancel`;
       post(b, url, (r) => (r.json?.cancelling ? "中止を受け付けました" : "中止する処理はありません（すでに終了しています）"), "中止の受付は未確認です");
     } else if (b.dataset.copyTarget) {

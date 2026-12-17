@@ -76,7 +76,7 @@ def head(web, s: dict) -> dict:
         "account": s["account"], "service": SERVICE_LABEL.get(s["platform"], s["platform"]),
         "mode": MODE_LABEL.get(s.get("mode"), s.get("mode") or ""), "span": span,
         "duration": web.hms(total_ms, ms=True) if valid else "", "parts": len(s["segments"]),
-        "state": {"tone": st[0], "label": st[1]}, "live": bool(live), "active": bool(s.get("active") or live),
+        "state": {"tone": st[0], "label": st[1]}, "live": bool(live), "started": (live or {}).get("started") or "", "active": bool(s.get("active") or live),
         "stopping": bool(s.get("stopping") or (live and live.get("stopping"))),
         "watch": watch_url(s["platform"], s["account"]), "retitle": s.get("retitle"),
         "archive": s["archive"], "archive_pending": pending, "log_count": s.get("log_count"),
