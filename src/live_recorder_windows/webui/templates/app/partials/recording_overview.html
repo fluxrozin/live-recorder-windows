@@ -8,15 +8,17 @@
   {% if flow %}<ol class="fsb" aria-label="工程">{% for st in flow %}{% set look = "wait" if st.waiting else FLOW.get(st.code, "na") %}
     <li class="{{ 'w' if look in ('attn', 'fail') }}" title="{{ st.tip }}"><span class="g {{ look }}{{ ' ext' if st.code == 'ext' }}" aria-hidden="true">{{ MARK.get(look, "") }}</span><b>{{ st.name }}</b><small>{{ st.label }}</small></li>{% endfor %}</ol>{% endif %}
   {% set n = s.next_action %}
+  {# 録画品質の帯（録画失敗・確定欠損・時間の飛びがある場合のみ）→ 次の操作の帯（UI§9.2 標準配置）。両方を出せる。 #}
+  {% if s.quality_summary and not pending and not s.active %}
+  <div class="ib warn nxt" role="status"><span class="ib-i" aria-hidden="true">!</span><span>{{ s.quality_summary|join("。") }}{% if s.audio_suspect_count %}。映像の欠落のうち{{ s.audio_suspect_count }}件で音声異常の疑い{% endif %}</span><span class="ib-a">{% if s.gaps %}<a class="btn sm" href="#gaps">欠損の内訳</a>{% endif %}<a class="btn sm" href="/recordings/{{ s.id }}/logs">関連ログ</a></span></div>
+  {% endif %}
   {% if n %}
   <div class="ib {{ 'err' if n.cls == 'err' else ('info' if n.cls == 'ext' else 'warn') }} nxt" role="status"><span class="ib-i" aria-hidden="true">{{ "×" if n.cls == "err" else ("i" if n.cls == "ext" else "!") }}</span><span>{{ n.text }}</span>
     <span class="ib-a">{% if n.kind == "speech" %}<button type="button" class="btn sm pri" data-regen-speech="{{ n.part.id }}" aria-label="文字起こしを再実行（区間{{ n.part.segment_no }}）"{{ ' disabled' if n.part.speech_state in ('pending', 'running') }}>再実行</button>
       {% elif n.kind == "ass" %}<button type="button" class="btn sm pri" data-regen-ass="{{ n.part.id }}" aria-label="標準ASSを再生成（区間{{ n.part.segment_no }}）">標準ASSを再生成</button>
       {% elif n.kind == "ext" %}<a class="btn sm pri" href="/recordings/{{ s.id }}/timeline?seg={{ n.part.id }}&amp;mode=finish&amp;step=ext">字幕で確認</a>{% endif %}</span></div>
-  {% elif s.quality_summary and not pending and not s.active %}
-  <div class="ib warn nxt" role="status"><span class="ib-i" aria-hidden="true">!</span><span>{{ s.quality_summary|join("。") }}{% if s.audio_suspect_count %}。映像の欠落のうち{{ s.audio_suspect_count }}件で音声異常の疑い{% endif %}</span><span class="ib-a">{% if s.gaps %}<a class="btn sm" href="#gaps">欠損の内訳</a>{% endif %}<a class="btn sm" href="/recordings/{{ s.id }}/logs">関連ログ</a></span></div>
   {% elif live %}
-  <div class="ib info nxt" role="status"><span class="ib-i" aria-hidden="true">i</span><span>取得中です。終わると字幕を作成します。</span><span class="ib-a"><span class="num">サイズ <span data-live-size="{{ s.id }}">{{ live.size_bytes|size }}</span>・コメント <span data-live-comments="{{ s.id }}">{{ s.comments|num }}</span></span></span></div>
+  <div class="ib info nxt" role="status"><span class="ib-i" aria-hidden="true">i</span><span>取得中です。{% if h.stall %}{{ h.state.label }}（{{ h.stall.label }} <span class="num" data-elapsed-from="{{ h.stall.since }}">—</span>）。{% endif %}終わると字幕を作成します。</span><span class="ib-a"><span class="num">サイズ <span data-live-size="{{ s.id }}">{{ live.size_bytes|size }}</span>・コメント <span data-live-comments="{{ s.id }}">{{ s.comments|num }}</span></span></span></div>
   {% endif %}
 </section>
 

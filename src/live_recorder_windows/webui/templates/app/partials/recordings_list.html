@@ -12,7 +12,7 @@
   <li><a class="sc g-rec" id="recording-{{ r.id }}" href="/recordings/{{ r.id }}">
     <div class="who">{{ ui.avatar(r.who.avatar) }}<div class="who-t"><b class="nm">{{ r.title }}{% if r.live %} {{ ui.badge("rec", "録画中", True, "inl") }}{% endif %}</b><small>{{ r.who.name }}・{{ r.service }}{% if r.mode %}・{{ r.mode }}{% endif %}{% if r.voice_activity %}・{{ r.voice_activity }}{% endif %}</small></div></div>
     <span class="num">{{ r.started }}</span>
-    <span class="num r">{{ r.duration }}</span>
+    {{ ui.duration(r) }}
     <span class="num r">{{ r.size }}</span>
     <span class="num r">{{ r.comments }}</span>
     {{ ui.pipeline(r.pipeline) }}

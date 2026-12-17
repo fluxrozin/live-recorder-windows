@@ -26,6 +26,17 @@ def who(names: dict, platform: str, account: str) -> dict:
             "avatar": {"mark": mark["mark"], "color": mark["color_index"]}}
 
 
+def quality(row: dict) -> dict:
+    """録画品質（UI§9.1.1）：長さの印のツールチップと読み上げ。ファイル内の欠落・再接続・その他の欠損・時間の飛び。
+    web._history_for_table が付けた quality_notes・has_shift・bar を使う。表示項目がなければ text は空。"""
+    notes = row.get("quality_notes") or []
+    items = [text + ("（注意）" if warn else "") for text, warn in notes]
+    if row.get("has_shift"):
+        items.append("時間の飛び")
+    return {"text": "録画品質：" + "・".join(items) if items else "", "warn": any(warn for _, warn in notes),
+            "bar": row.get("bar"), "parts": row.get("segment_count") or 0}
+
+
 def _rows(web, rows: list[dict], started_fmt: str = "%m/%d %H:%M") -> list[dict]:
     names = display_names(web)
     ids = tuple(row["id"] for row in rows if row["file_count"])
@@ -53,7 +64,7 @@ def _rows(web, rows: list[dict], started_fmt: str = "%m/%d %H:%M") -> list[dict]
             "duration": web.hms(row["duration_ms"], ms=True) if row.get("duration_ms") else "—",
             "size": web.size(row.get("size_bytes")), "comments": f"{row.get('comments') or 0:,}", "live": live,
             "voice_activity": voice["label"] if voice and voice.get("session_id") == row["id"] else "",
-            "pipeline": status.pipeline(row, act, parts.get(row["id"], [])),
+            "pipeline": status.pipeline(row, act, parts.get(row["id"], [])), "quality": quality(row),
         })
     return out
 
@@ -61,7 +72,7 @@ def _rows(web, rows: list[dict], started_fmt: str = "%m/%d %H:%M") -> list[dict]
 def recent(web, limit: int = 5, platform: str | None = None, account: str | None = None) -> list[dict]:
     """新しい順の録画（録画一覧と同じ recorder.history）。"""
     kwargs = {"account": account} if account else {}
-    rows, _ = web.recorder.history(1, limit, platform, None, **kwargs)
+    rows, _ = web._history_for_table(1, limit, platform, None, **kwargs)
     return _rows(web, rows)
 
 

@@ -138,6 +138,17 @@ progress { width: 100%; height: 4px; accent-color: var(--acc); }
 .g-rec { grid-template-columns: minmax(0, 1.4fr) 130px 80px 86px 76px 130px; }
 .g-rec > .num { font-size: 13px; }
 @media (max-width: 1360px) { .g-rec { grid-template-columns: minmax(0, 1.4fr) 100px 70px 80px 64px 120px; } }
+/* 長さ・区間・欠落（UI§9.1.1）：録画品質の印と録画全体の細い帯。内訳は title と読み上げ */
+.dur { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: baseline; column-gap: 4px; }
+.dur small { color: var(--sub); font-size: 11px; }
+.dur-q { display: inline-grid; place-items: center; width: 14px; height: 14px; border-radius: 50%; background: var(--stroke); color: var(--sub); font-size: 10px; font-weight: 700; line-height: 1; }
+.dur-q.warn { background: var(--warn-bg); color: var(--warn); }
+.durbar { display: block; flex: 1 0 100%; width: 100%; height: 4px; margin-top: 3px; }
+.durbar .db-bg { fill: var(--stroke); }
+.durbar.live .db-bg { fill: var(--err-bg); }
+.durbar .db-cut { fill: var(--sub); }
+.durbar .db-shift { fill: var(--warn); }
+.durbar .db-gap { fill: var(--err); }
 
 /* 絞り込みの行：検索欄・切替（ボタンは aria-pressed、リンクは aria-current） */
 .fbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }

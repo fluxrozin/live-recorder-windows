@@ -11,7 +11,7 @@
         {% if l.registered %}<a class="nm" href="/recordings/{{ l.id }}">{{ name }}</a>{% else %}<b class="nm">{{ name }}</b>{% endif %}
         <small>{{ l.service }}・{{ l.mode }}{% if l.title %}　{{ l.title }}{% endif %}{% if l.broadcast_ended %}・配信終了{% endif %}</small>
       </div></div>
-      <span>{{ ui.badge({"recording": "rec", "stopping": "warn"}.get(l.recording.code, "idle"), l.recording.label, l.recording.code == "recording") }}</span>
+      <span>{{ ui.badge({"recording": "rec", "stopping": "warn"}.get(l.recording.code, "idle"), l.recording.label, l.recording.code == "recording") }}{% if l.stall %}<small class="since num">{{ l.stall.label }} <span data-elapsed-from="{{ l.stall.since }}">—</span></small>{% endif %}</span>
       <span>{{ ui.badge({"collecting": "cmt", "failed": "warn"}.get(l.comment.code, "idle"), l.comment.label, l.comment.code == "collecting") }}</span>
       <span class="num r strong">{% if l.receiving %}<span data-elapsed-from="{{ l.started }}">{{ l.elapsed|hms }}</span>{% else %}—{% endif %}</span>
       <span class="num r" data-live-size="{{ l.id }}">{{ l.size_bytes|size }}</span>

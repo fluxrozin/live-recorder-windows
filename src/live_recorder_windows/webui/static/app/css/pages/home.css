@@ -26,3 +26,5 @@
   .step-a { grid-column: 2; }
   .step small { overflow-wrap: anywhere; }
 }
+/* 受信待ちの経過（UI§5.5）：録画の状態の下に「最終書込から」など */
+.g-live .since { display: block; margin-top: 2px; color: var(--sub); font-size: 12px; }

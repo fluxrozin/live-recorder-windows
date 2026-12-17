@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import subprocess
 import tempfile
 import threading
@@ -321,20 +322,22 @@ def test_media_gap_is_shown_on_recording_pages_and_failure_list(tmp_path):
         )
         client = TestClient(service.app, base_url="http://127.0.0.1:18931")
         detail = client.get(f"/recordings/{SESSION_ID}").text
-        assert 'href="#gaps-title"' in detail
+        # 録画品質の帯（Z3）：要約と「欠損の内訳」へのボタン。内訳は「取得の記録」の折りたたみ（区間と成果物の後、コメントの前）
+        assert 'href="#gaps"' in detail
         for body in (detail, client.get(f"/partials/recordings/{SESSION_ID}").text):
-            assert body.index('id="files-title"') < body.index('id="gaps-title"') < body.index('id="activity-title"')
+            assert body.index('id="files-title"') < body.index('id="gaps"') < body.index('id="cmt-title"')
         assert "録画ファイル内の欠落" in detail and "区間1の" in detail and "18:19" in detail
         assert "ファイル内の欠落 1件（8.6秒）" in detail
-        assert 'class="heat-gap"' in detail
+        assert detail.count('class="gapm"') == 1
         assert f"timeline?seg={SEGMENT_ID}&amp;at=1094300#at" in detail
         listing = client.get("/recordings?quality=video").text
         assert "quality=video" in listing
-        for body in (listing, client.get("/partials/recordings").text, client.get("/partials/dashboard/history").text):
-            # 保存結果は処理の流れの動画の段、録画品質は長さの帯の印とその読み上げ（2026-12-15 AB 共通）
-            assert ">処理の流れ<" in body and ">長さ・区間・欠落<" in body
-            assert 'title="動画：保存済み"' in body and "録画品質：欠落 8.6秒" in body and "録画品質：欠損あり" not in body
-            assert "sub-warn" not in body.split(f'data-session="{SESSION_ID}"')[1].split("</tr>")[0]
+        for body in (listing, client.get("/partials/recordings?quality=video").text, client.get("/partials/dashboard/recent").text):
+            # 保存結果は工程の録画の段、録画品質は長さの印「!」と帯のツールチップ・読み上げ（UI§9.1.1）
+            row = _row(body, SESSION_ID)
+            assert 'title="動画：保存済み"' in row and "録画品質：欠落 8.6秒" in row and "録画品質：欠損あり" not in row
+            assert '<span class="dur-q" title="録画品質：欠落 8.6秒" aria-hidden="true">!</span>' in row
+            assert '<span class="sr-only">録画品質：欠落 8.6秒</span>' in row and 'class="db-gap"' in row
         assert SESSION_ID not in client.get("/recordings?quality=comment").text
         assert client.get("/recordings?quality=bogus").status_code == 422
         viewer = client.get(f"/recordings/{SESSION_ID}/timeline?seg={SEGMENT_ID}").text
@@ -348,12 +351,14 @@ def test_media_gap_is_shown_on_recording_pages_and_failure_list(tmp_path):
         query = f"seg={SEGMENT_ID}&page_size=50&sync_offset_ms=-1200&use_timeline_shifts=0"
         url = f"/recordings/{SESSION_ID}/timeline"
         preview = client.get(f"{url}?{query}").text
-        status_url = f"/partials{url}/status?{query}"
-        assert status_url.replace("&", "&amp;") in preview
-        assert "欠落前後を見る" not in client.get(status_url).text
-        for html in (preview, client.get(f"/partials{url}?{query}").text):
+        # 状態と行の部分更新は、プレビュー中の補正（offset・区分補正の切替）を保ったまま読み直す
+        status_url = f"/partials/timeline/{SESSION_ID}?{query}"
+        assert status_url.replace("&", "&amp;") in preview and "part=status" in preview
+        assert "欠落前後を見る" not in client.get(f"{status_url}&part=status").text
+        for html in (preview, client.get(f"{status_url}&part=rows").text):
             assert "時間の飛び（2.3秒）" in html
-            assert f'{url}?{query.replace("&", "&amp;")}&amp;at=1094300#at' in html
+            # プレビュー中は時刻補正の手順で開く（補正の条件を保ったまま欠落の5秒前へ）
+            assert f'{url}?{query.replace("&", "&amp;")}&amp;mode=finish&amp;step=sync&amp;at=1094300#at' in html
         with engine.begin() as connection:
             connection.execute(segments.update().where(segments.c.id == SEGMENT_ID).values(timeline_shifts_json=None))
         for index, track in enumerate(("video", "audio", "both"), 1):
@@ -380,9 +385,10 @@ def test_media_gap_is_shown_on_recording_pages_and_failure_list(tmp_path):
         assert "音声異常の疑い" not in client.get("/recordings?quality=video").text
         viewer = client.get(f"/recordings/{SESSION_ID}/timeline?seg={SEGMENT_ID}").text
         assert "音声異常の疑い（未確定）" in viewer
-        assert viewer.count('class="is-gap"') == 6
+        # 時系列の欠損の行（class に gap）と、概要の盛り上がり下端の赤い印は、どちらもファイル内の欠落6件
+        assert len(re.findall(r'<li class="lr[^"]*\bgap\b', viewer)) == 6
         assert "映像の欠落（1.5秒）" in viewer and "欠落箇所" not in viewer
-        assert viewer.count('class="heat-gap"') == 6
+        assert detail.count('class="gapm"') == 6
         page = service.subtitles.read_timeline(SEGMENT_ID, kind="gap", at_ms=14000, size=1)
         assert page["total"] == 6 and page["page"] == 2
         assert page["rows"][0]["anchor"] and page["rows"][0]["start_ms"] == 14000
@@ -393,7 +399,7 @@ def test_media_gap_is_shown_on_recording_pages_and_failure_list(tmp_path):
             engine, session_id=SESSION_ID, job_kind="recording", gap_kind="confirmed", reason="recording_reconnect",
             started_at="2026-12-14T02:36:00+00:00", ended_at="2026-12-14T02:37:26.715+00:00",
         )
-        summary = client.get(f"/partials/recordings/{SESSION_ID}?part=status").text
+        summary = client.get(f"/partials/recordings/{SESSION_ID}").text
         assert "再接続時の中断 1件（86.7秒）" in summary and "ファイル内の欠落 1件（8.6秒）" in summary
         record_gap(
             engine, session_id=SESSION_ID, job_kind="recording", gap_kind="confirmed",
@@ -405,7 +411,8 @@ def test_media_gap_is_shown_on_recording_pages_and_failure_list(tmp_path):
         assert "再接続時の中断 2件（91.7秒）" in detail
         listing = client.get("/recordings?quality=video").text
         assert "h265_hd" not in listing
-        assert "録画品質：欠落 18.1秒・" in listing and "再接続 1分32秒（注意）" in listing
+        row = _row(listing, SESSION_ID)
+        assert "録画品質：欠落 18.1秒・" in row and "再接続 1分32秒（注意）" in row and 'class="dur-q warn"' in row
         record_gap(
             engine, session_id=SESSION_ID, job_kind="recording", gap_kind="confirmed",
             reason="recording_reconnect:mp4:av:1280x720:640x360",
@@ -451,22 +458,24 @@ def test_quality_filters_distinguish_failure_from_held_and_comment_only_gap(tmp_
                    started_at=start, ended_at="2026-12-04T00:00:03.360+00:00")
         client = TestClient(service.app, base_url="http://127.0.0.1:18931")
         failed_page = client.get("/recordings?quality=failed&need=attention").text
-        badge = '<span class="pill err">録画失敗</span>'
-        # 録画一覧の行は「処理の流れ」の動画の段で失敗を示す（2026-12-15 AB 共通）。
-        stage = '<span class="fst fst-fail" title="動画：録画失敗">'
+        # 一覧・ホーム・配信者パネルの行は工程の録画の段で失敗を示す（×）。録画詳細の見出しは状態の印。
+        stage = '<span class="g fail" title="動画：録画失敗">'
         assert failed in failed_page and held not in failed_page and stage in failed_page
-        for url in ("/", "/partials/dashboard/history", "/partials/recordings"):
+        for url in ("/", "/partials/dashboard/recent", "/partials/recordings",
+                    f"/streamers/{streamer_id}", f"/partials/streamers/{streamer_id}/panel"):
             assert client.get(url).text.count(stage) == 1, url
-        for url in (f"/streamers/{streamer_id}", f"/partials/streamers/{streamer_id}/panel"):
-            assert client.get(url).text.count(badge) == 1, url
-        for url in (f"/recordings/{failed}", f"/partials/recordings/{failed}?part=status"):
+        badge = '<span class="bdg err inl"><i aria-hidden="true"></i>録画失敗</span>'
+        head = client.get(f"/partials/recordings/{failed}/head").text
+        assert head.count(badge) == 1 and client.get(f"/recordings/{failed}").text.count(badge) == 1
+        for url in (f"/recordings/{failed}", f"/partials/recordings/{failed}"):
             text = client.get(url).text
-            assert text.count(badge) == 1
             assert "HTTP 403" in text and "private-detail" not in text and "まだありません" not in text
-        assert ">保留<" in client.get(f"/recordings/{held}").text
+        assert "</i>保留</span>" in client.get(f"/recordings/{held}").text
         assert sid not in client.get("/recordings?quality=video").text
         comments = client.get("/partials/recordings?quality=comment").text
-        assert sid in comments and 'title="動画：保存済み"' in comments and ">一部のみ<" in comments
+        # コメントの中断はコメントの段（一部のみ）で示し、録画の段は保存済みのまま
+        row = comments.split(f'href="/recordings/{sid}"')[1].split("</li>")[0]
+        assert 'title="動画：保存済み"' in row and "コメント：一部のみ" in row
         assert "コメント中断 1件（3.4秒）" in client.get(f"/recordings/{sid}").text
         with engine.begin() as conn:
             conn.execute(segments.update().where(segments.c.session_id == sid).values(
@@ -477,19 +486,18 @@ def test_quality_filters_distinguish_failure_from_held_and_comment_only_gap(tmp_
         assert sid in shift and 'title="動画：保存済み"' in shift and "時間の飛び" in shift
         record_gap(engine, session_id=sid, job_kind="recording", gap_kind="confirmed",
                    reason=media_gap_reason(1, MediaGap(1000, 171000, "both")), started_at=start)
-        for url in ("/", "/partials/dashboard/history", "/partials/recordings"):
-            row = client.get(url).text.split(f'data-session="{sid}"')[1].split("</tr>")[0]
-            # 保存結果は処理の流れの動画の段、録画品質は長さの帯の印（2026-12-15 AB 共通）
+        for url in ("/", "/partials/dashboard/recent", "/partials/recordings"):
+            row = client.get(url).text.split(f'href="/recordings/{sid}"')[1].split("</li>")[0]
             quality = "録画品質：欠落 2分50秒（注意）・時間の飛び"
             assert 'title="動画：保存済み"' in row and f'title="{quality}"' in row, url
             assert 'class="dur-q warn"' in row and f'<span class="sr-only">{quality}</span>' in row
             assert ">欠落 2分50秒（注意）<" not in row
-        # アカウントパネルの最近の録画は保存結果の1語だけを出す（録画品質は一覧と録画詳細。2026-12-15）
+        # 配信者パネルの最近の録画は工程だけを出す（録画品質は一覧と録画詳細。2026-12-15）
         for url in (f"/streamers/{streamer_id}", f"/partials/streamers/{streamer_id}/panel"):
-            row = client.get(url).text.split(f'data-session="{sid}"')[1].split("</li>")[0]
-            assert ">保存済み<" in row and "注意 欠落" not in row, url
+            row = client.get(url).text.split(f'href="/recordings/{sid}"')[1].split("</li>")[0]
+            assert 'title="動画：保存済み"' in row and "録画品質" not in row and "dur-q" not in row, url
         assert sid in client.get("/recordings?quality=subtitle").text
-        assert "時間の飛び 2.3秒（字幕補正無効）" in client.get(f"/partials/recordings/{sid}?part=status").text
+        assert "時間の飛び 2.3秒（字幕補正無効）" in client.get(f"/partials/recordings/{sid}").text
     finally:
         engine.dispose()
 
@@ -511,17 +519,26 @@ def test_live_phase_follows_progress_even_with_nonempty_temporary_file(tmp_path)
         stop.recording_phase = "receiving"
         stop.media_progress = (time.monotonic() - 4, time.time() - 4)
         assert service.recorder.active_rows()[0]["recording"]
-        home = client.get("/partials/dashboard/sessions").text
-        assert 'class="st rec pulse"' in home and 'class="st cmt pulse"' in home
+        home = client.get("/partials/dashboard/live").text
+        # 録画とコメントは独立した状態（U-K2）。受信中はどちらも脈打つ印
+        assert 'class="bdg rec pulse"' in home and 'class="bdg cmt pulse"' in home
+        assert "最終書込から" not in home
         stop.media_progress = (time.monotonic() - 11, time.time() - 11)
         health = client.get("/api/v1/health").json()
         assert health["recording_count"] == 1 and health["recording_active"] is True
         assert health["receiving_count"] == 0 and health["recording_activity_label"] == "データ受信待ち"
         row = client.get("/api/v1/sessions").json()["active"][0]
         assert row["recording_phase"] == "waiting_data" and row["stalled_since"] and not row["receiving"]
-        detail = client.get(f"/partials/recordings/{item.id}?part=status").text
-        # 見出しは録画の状態、コメントの収集は数値の帯（LIVE）で示す（2026-12-15 AB 共通）
-        assert "データ受信待ち" in detail and "最終書込から" in detail and "<small>受信中</small>" in detail
+
+        def views():
+            return (client.get("/partials/dashboard/live").text, client.get(f"/partials/recordings/{item.id}/head").text,
+                    client.get(f"/partials/recordings/{item.id}").text)
+
+        home, head, detail = views()
+        # 見出しは録画の状態、概要の取得中の帯に経過、コメントの欄は収集中（UI§5.5）
+        assert "データ受信待ち" in home and "最終書込から" in home and "data-elapsed-from" in home
+        assert "データ受信待ち" in head and "最終書込から" in detail
+        assert '<span class="bdg cmt pulse"><i aria-hidden="true"></i>収集中</span>' in detail
         stop.media_progress = (time.monotonic(), time.time())
         assert service.recorder.active_rows()[0]["receiving"]
         for phase, label, since in [("waiting_video", "映像受信待ち", "最終映像から"),
@@ -531,16 +548,16 @@ def test_live_phase_follows_progress_even_with_nonempty_temporary_file(tmp_path)
             assert row["recording_phase"] == phase and row["recording"] and not row["receiving"]
             assert row["stalled_since"]
             assert client.get("/api/v1/health").json()["recording_activity_label"] == label
-            home = client.get("/partials/dashboard/sessions").text
-            detail = client.get(f"/partials/recordings/{item.id}?part=status").text
-            assert label in home and since in home and label in detail and since in detail
+            home, head, detail = views()
+            assert label in home and since in home and label in head and since in detail
         stop.track_wait = None
         assert service.recorder.active_rows()[0]["receiving"]
         for phase, label in [("starting", "録画開始待ち"), ("saving", "動画を保存中"), ("reconnecting", "再接続待ち"),
                              ("checking", "配信状態を再確認中"), ("budget_wait", "通信枠の回復待ち")]:
             stop.recording_phase = phase
             assert not service.recorder.active_rows()[0]["receiving"]
-            assert label in client.get(f"/partials/recordings/{item.id}?part=status").text
+            home, head, _ = views()
+            assert label in home and label in head
         stop.recording_complete = True
         assert service.recorder.active_rows()[0]["recording_phase"] == "finished"
         item.stopping = True
@@ -702,3 +719,9 @@ def test_missing_hls_segment_is_logged_and_recorded_as_media_gap(tmp_path, local
     assert gaps[0].track == "both"
     assert abs((gaps[0].end_ms - gaps[0].start_ms) - 2_000) <= 100
     assert abs(gaps[0].start_ms - 4_000) <= 200
+
+
+
+def _row(body, sid):
+    """録画一覧・ホームの最近の録画の1行（a.sc の中）。"""
+    return body.split(f'href="/recordings/{sid}"')[1].split("</li>")[0]

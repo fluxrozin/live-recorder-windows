@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from ...recorder import MODE_LABEL, SERVICE_LABEL
 from ...web import watch_url
+from .. import status
 from ..status import COMMENT_LABEL
 from . import recordings
 
@@ -48,7 +49,7 @@ def live_session(row: dict, names: dict) -> dict:
         "who": recordings.who(names, row["platform"], row["account"]),
         "service": SERVICE_LABEL.get(row["platform"], row["platform"]), "mode": MODE_LABEL.get(row.get("mode"), row.get("mode") or ""),
         "title": row.get("title") or "", "broadcast_ended": bool(row.get("broadcast_ended")),
-        "recording": rec, "comment": cmt, "receiving": bool(row.get("recording")),
+        "recording": rec, "stall": status.stall(row), "comment": cmt, "receiving": bool(row.get("recording")),
         "started": row["started"].isoformat(), "elapsed": row.get("elapsed") or 0,
         "size_bytes": row.get("size_bytes"), "comments": row.get("comments"),
         "watch": watch_url(row["platform"], row["account"]), "stopping": bool(row["stopping"]),

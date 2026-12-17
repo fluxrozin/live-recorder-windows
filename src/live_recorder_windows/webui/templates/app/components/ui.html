@@ -12,6 +12,10 @@
 {% macro tag(text, tone="") %}<span class="tag{{ ' ' ~ tone if tone }}">{{ text }}</span>{% endmacro %}
 
 {# 処理の流れ（録画・コメント・文字起こし・ASS・SRT の5つの丸）。code→見た目：完了✓・処理中・待ち（中抜き）・要確認！・失敗×・対象なし。 #}
+{# 録画の長さ（UI§9.1.1「長さ・区間・欠落」）：長さ、複数区間なら区間数、録画品質の印「!」（注意は色を変える）。
+   下に録画全体の細い帯（区間の境界・ファイル内の欠落・時間の飛び）。内訳は印と帯のツールチップと読み上げにまとめる。 #}
+{% macro duration(r) %}{% set q = r.quality %}<span class="num r dur">{{ r.duration }}{% if q.parts > 1 %}<small>{{ q.parts }}区間</small>{% endif %}{% if q.text %}<span class="dur-q{{ ' warn' if q.warn }}" title="{{ q.text }}" aria-hidden="true">!</span><span class="sr-only">{{ q.text }}</span>{% endif %}
+{%- if q.bar %}<svg class="durbar{{ ' live' if r.live }}" viewBox="0 0 1000 4" preserveAspectRatio="none" aria-hidden="true" focusable="false">{% if q.text %}<title>{{ q.text }}</title>{% endif %}<rect class="db-bg" width="1000" height="4"/>{% for x in q.bar.cuts %}<rect class="db-cut" x="{{ x }}" width="3" height="4"/>{% endfor %}{% for x in q.bar.shifts %}<rect class="db-shift" x="{{ x }}" width="3" height="4"/>{% endfor %}{% for x, w in q.bar.gaps %}<rect class="db-gap" x="{{ x }}" width="{{ [w, 4]|max }}" height="4"/>{% endfor %}</svg>{% endif %}</span>{% endmacro %}
 {% macro pipeline(stages) %}{% set FLOW = {"ok": "done", "ext": "done", "run": "run", "rec": "run", "part": "attn", "fail": "fail", "none": "na"} %}{% set FLOW_MARK = {"done": "✓", "attn": "!", "fail": "×"} %}<span class="fs" role="img" aria-label="{% for s in stages %}{{ s.name }}：{{ s.label }}{{ '、' if not loop.last }}{% endfor %}">{% for s in stages %}{% set look = "wait" if s.waiting else FLOW.get(s.code, "na") %}<span class="g {{ look }}{{ ' ext' if s.code == 'ext' }}" title="{{ s.tip }}">{{ FLOW_MARK.get(look, "") }}</span>{% endfor %}</span>{% endmacro %}
 
 {# 切替スイッチ。label は見える語、name は読み上げ名（対象名を含む）。 #}

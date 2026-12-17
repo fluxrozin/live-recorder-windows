@@ -13,10 +13,8 @@ import time
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from live_recorder_windows.capture import Broadcast, ensure_broadcast
@@ -40,7 +38,6 @@ from live_recorder_windows.recorder import Recorder
 from live_recorder_windows.retry_budget import get_budget, reserve_attempt, suppress_broadcast_auto
 from live_recorder_windows.runtime import Target, json_bytes, prepare_dedicated, write_new
 from live_recorder_windows.server import Service
-from live_recorder_windows.web import Web
 
 
 def _flatten(d: dict, prefix: str = "") -> dict:
@@ -354,20 +351,25 @@ def test_stopped_restore_checks_session_media(tmp_path, location, media_change, 
             assert recorder.history(1, 10, None, None, need="attention")[1] == int(bool(media_change))
             assert recorder.history_need_counts(None, None)["attention"] == int(bool(media_change))
             if media_change in {"missing-video", "one-missing-video", "missing-subtitle"}:
-                env = Web(SimpleNamespace(app=FastAPI(), settings=settings)).env
-                detail["archive"] = archive_delete_status(target.control, detail)
-                badge = env.get_template("_ui.html").module.rec_result(row)
-                status = env.get_template("_recording_status.html").render(s=detail)
-                # 一覧の結果は1つ。確定と未確定が混在したときの「保存済み」は詳細だけに出す。
-                assert (">保存済み<" in badge) == (media_change == "missing-subtitle")
-                assert (">保存済み<" in status) == (expected_state == "valid")
-                for view in (badge, status):
-                    assert (">一部のみ<" in view) == (media_change == "one-missing-video")
-                    if expected_state == "held":
-                        assert ">保留<" in view
-                files = env.get_template("_recording_detail_body.html").render(s=detail)
+                from fastapi.testclient import TestClient
+
+                from live_recorder_windows.server import Service
+                from live_recorder_windows.webui import status
+
+                # 一覧の録画の段と、録画詳細の見出しの状態（Z3）。どちらも同じ判定：混在は「一部のみ」、未確定だけは「保留」。
+                expected = {"missing-video": "保留", "one-missing-video": "一部のみ", "missing-subtitle": "保存済み"}[media_change]
+                assert status.video_state(row, None)["label"] == expected
+                data_dir, state_dir, _ = target.directories(settings)
+                state_dir.mkdir(parents=True, exist_ok=True)
+                service = Service(target, settings, engine, True, recording, data_dir=data_dir, state_dir=state_dir, allow_external=False)
+                client = TestClient(service.app, base_url=f"http://127.0.0.1:{settings['server']['web_port']}")
+                listed = client.get("/recordings").text
+                assert f'aria-label="録画：{expected}、' in listed.split(f'id="recording-{sid}"')[1].split("</li>")[0]
+                page = client.get(f"/recordings/{sid}").text
+                head = page.split('<header class="crumb">')[1].split("</header>")[0]
+                assert f"</i>{expected}</span>" in head
                 if media_change == "missing-subtitle":
-                    assert "復元時に字幕ファイルの実体を確認できませんでした" in files
+                    assert "復元時に字幕ファイルの実体を確認できませんでした" in page
         assert states.get(sid) == ("held" if media_change == "one-missing-video" else segment_state)
     finally:
         engine.dispose()

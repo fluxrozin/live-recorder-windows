@@ -144,6 +144,18 @@ PIPELINE_STAGES = (
 )
 
 
+STALL_SINCE = {"waiting_video": "最終映像から", "waiting_audio": "最終音声から"}
+
+
+def stall(active: dict | None) -> dict | None:
+    """受信待ちの経過（UI§5.5）：全体の書込停止は「最終書込から」、片側の停滞は該当側の最終受信から。無ければ None。"""
+    since = (active or {}).get("stalled_since")
+    if not since or (active or {}).get("stopping"):
+        return None
+    return {"label": STALL_SINCE.get(active.get("recording_phase"), "最終書込から"),
+            "since": since.isoformat() if hasattr(since, "isoformat") else str(since)}
+
+
 def video_state(row: dict, active: dict | None) -> dict:
     """動画の段（保存結果）。録画中・取得中の行は進行中。code の rec は取得中。"""
     if active and not row.get("ended_at"):
