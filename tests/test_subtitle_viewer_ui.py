@@ -363,11 +363,11 @@ def test_extended_event_preview_plays_only_published_event_ranges(tmp_path, monk
         gen = f"{vol}-{fid}"
         client = TestClient(service.app, base_url="http://127.0.0.1:18264")
 
-        html = client.get(f"{TL}?seg={seg}&view=extended").text
+        html = client.get(f"{TL}?seg={seg}&view=extended&mode=finish&step=ext").text
         # 発話行（新規補完を含む）だけに試聴ボタン。コメント行には置かない
         assert html.count("data-ext-event=") == 4
-        assert f'data-ext-event="E0004" data-gen="{gen}"' in html
-        comment_row = html.split('data-key="c1"', 1)[1].split("</tr>", 1)[0]
+        assert re.search(rf'data-ext-event="E0004"[^>]*data-gen="{gen}"', html)
+        comment_row = html.split('data-key="c1"', 1)[1].split("</li>", 1)[0]
         assert "data-speech-preview" not in comment_row
 
         seen = {"calls": 0}
@@ -493,17 +493,17 @@ def test_unified_timeline_offers_no_checkbox_for_cues_attributed_only_to_other_s
             ))
 
         def pickable(html):
-            return re.findall(r'<input type="checkbox" data-sample-toggle="b{32}" data-cue="(\d+)"', html)
+            return re.findall(r'<input type="checkbox" class="ck" data-sample-toggle="b{32}" data-cue="(\d+)"', html)
 
         publish(generation)
-        html = client.get(f"{TL}?seg={seg}").text
+        # サンプルの選択は「仕上げる」の拡張ASSの手順だけ（Z3、2026-12-17）
+        html = client.get(f"{TL}?seg={seg}&mode=finish&step=ext").text
         assert pickable(html) == ["2", "3", "4", "5", "6"]
-        assert "別の話者（S01）" in html and 'class="other"' in html
-        assert "このバーはマウス操作用です" in html
+        assert "別の話者（S01）" in html
 
         # 別の世代の拡張ASSは cue 番号が対応しないため使わない
         publish("1-1")
-        html = client.get(f"{TL}?seg={seg}").text
+        html = client.get(f"{TL}?seg={seg}&mode=finish&step=ext").text
         assert pickable(html) == ["1", "2", "3", "4", "5", "6"] and "別の話者（" not in html
     finally:
         engine.dispose()
@@ -538,16 +538,14 @@ def test_gap_jump_keeps_unsaved_preview_after_interactive_change(tmp_path, brows
             try:
                 page = browser.new_page()
                 page.set_default_timeout(6000)
-                page.goto(f"http://127.0.0.1:{browser_port}{TL}?seg={'b' * 32}&page_size=50")
-                page.locator('[data-viewer-mode="work"]').click()
-                # 時刻補正は作業モードの1行のバー。時間の飛びの補正は「…」の中（2026-12-15 AB-1 lite）
+                # 時刻補正は「仕上げる」の最初の手順（Z3、2026-12-17）
+                page.goto(f"http://127.0.0.1:{browser_port}{TL}?seg={'b' * 32}&page_size=50&mode=finish&step=sync")
                 page.locator("[data-sync-offset]").fill("-1200")
-                page.locator(".sync-more > summary").click()
-                page.locator("[data-use-timeline-shifts] + .track").click()
+                page.locator("label.ts:has([data-use-timeline-shifts])").click()
                 page.locator("[data-preview-offset]").click()
-                status = page.locator('[data-region="subtitle-status"]')
+                status = page.locator('[data-region="tl-status"]')
                 expect(status).to_have_attribute("data-src", re.compile("use_timeline_shifts=0"))
-                gaps = page.locator("tr.is-gap")
+                gaps = page.locator("li.lr.gap")
                 expect(gaps).to_have_count(2)
                 link = gaps.filter(has_text="映像の欠落").locator("a")
                 expect(link).to_have_attribute("href", re.compile("use_timeline_shifts=0"))
@@ -563,7 +561,7 @@ def test_gap_jump_keeps_unsaved_preview_after_interactive_change(tmp_path, brows
                 page.wait_for_url("**#at")
                 params = parse_qs(urlsplit(page.url).query)
                 assert params == preview_params
-                assert params == {"seg": ["b" * 32], "page_size": ["50"], "at": ["13000"],
+                assert params == {"seg": ["b" * 32], "page_size": ["50"], "at": ["13000"], "mode": ["finish"], "step": ["sync"],
                                   "sync_offset_ms": ["-1200"], "use_timeline_shifts": ["0"]}
                 expect(page.locator("[data-sync-offset]")).to_have_value("-1200")
                 expect(page.locator("[data-use-timeline-shifts]")).not_to_be_checked()
@@ -785,10 +783,10 @@ def test_recordings_need_filter_regen_actions_and_timeline_links(tmp_path):
     try:
         _seed_segment(engine, recording, srt_text=SAMPLE_SRT)
         client = TestClient(service.app, base_url="http://127.0.0.1:18263")
-        row = f'data-session="{"a" * 32}"'
+        row = f'id="recording-{"a" * 32}"'
         detail = client.get(f"/recordings/{'a' * 32}").text
         assert f'data-regen-speech="{"b" * 32}"' in detail and f'data-regen-ass="{"b" * 32}"' in detail
-        assert f'href="{TL}?seg={"b" * 32}" aria-label="区間1のタイムラインを開く">タイムライン</a>' in detail
+        assert f'href="{TL}?seg={"b" * 32}' in detail  # 区間の字幕画面へ進める
         assert client.get("/subtitles").status_code == 404
 
         assert row not in client.get("/recordings?need=attention").text
@@ -915,16 +913,18 @@ def test_timeline_kind_and_tag_filters_are_split_and_combined_with_and(tmp_path,
         assert client.get(f"{TL}?seg={seg_id}&kind=review").status_code == 422
         assert client.get(f"{TL}?seg={seg_id}&tag=bogus").status_code == 422
 
-        page_html = client.get(f"{TL}?seg={seg_id}").text
-        kind_select = re.search(r'<select[^>]*id="cue-kind"[^>]*>(.*?)</select>', page_html, re.S)
+        # 種別とタグの選択は「仕上げる」の「ほかの条件」（Z3、2026-12-17）
+        fin = f"{TL}?seg={seg_id}&mode=finish&step=ext"
+        page_html = client.get(fin).text
+        kind_select = re.search(r'<select[^>]*id="tl-kind"[^>]*>(.*?)</select>', page_html, re.S)
         assert kind_select is not None
         assert re.findall(r'value="([^"]+)"', kind_select.group(1)) == ["all", "comment", "speech", "gap"]
-        tag_select = re.search(r'<select[^>]*id="cue-tag"[^>]*>(.*?)</select>', page_html, re.S)
+        tag_select = re.search(r'<select[^>]*id="tl-tag"[^>]*>(.*?)</select>', page_html, re.S)
         assert tag_select is not None
         assert "sample_recommended" in tag_select.group(1) and "low_confidence" in tag_select.group(1) and "in_gap" in tag_select.group(1)
 
         def bodies(params: str) -> str:
-            res = client.get(f"{TLP}?seg={seg_id}&{params}")
+            res = client.get(f"/partials/timeline/{'a' * 32}?seg={seg_id}&mode=finish&step=ext&part=rows&{params}")
             assert res.status_code == 200
             return res.text
 
@@ -934,13 +934,11 @@ def test_timeline_kind_and_tag_filters_are_split_and_combined_with_and(tmp_path,
         assert "別話者の単独発話です" not in rec_html
         assert "重なりが多い発話です" not in rec_html
         assert "通常コメント" not in rec_html
-        # cue#8 の本文列に「声の混線の疑い（50%）」が付き、種別列には「サンプル向き」も「声の混線」も付かない
-        cue8_row = re.search(r'<tr data-key="s8".*?</tr>', bodies("kind=speech"), re.S)
+        # cue#8 には「声の混線の疑い（50%）」の印が付き、「サンプル向き」は付かない
+        cue8_row = re.search(r'<li class="lr[^"]*" data-key="s8".*?</li>', bodies("kind=speech"), re.S)
         assert cue8_row is not None
-        cue8_cells = re.findall(r"<td\b.*?</td>", cue8_row.group(0), re.S)
-        assert len(cue8_cells) == 4
-        assert "声の混線" not in cue8_cells[2] and "サンプル向き" not in cue8_cells[2]
-        assert "経路不明：声の混線の疑い（50%）" in cue8_cells[3]
+        assert "サンプル向き" not in cue8_row.group(0) and "登録時の実測" not in cue8_row.group(0)
+        assert "経路不明：声の混線の疑い（50%）" in cue8_row.group(0)
 
         for review_tag in ("review", "low_confidence", "unaligned", "no_speech", "anomaly"):
             html = bodies(f"tag={review_tag}")
@@ -951,10 +949,10 @@ def test_timeline_kind_and_tag_filters_are_split_and_combined_with_and(tmp_path,
         assert "きれいな単独発話です" not in bodies("tag=other_speaker")
 
         blocked_html = bodies("tag=voice_blocked")
-        assert "cue#3" in blocked_html and "cue#1" not in blocked_html
+        assert 'data-key="s3"' in blocked_html and 'data-key="s1"' not in blocked_html
 
         assert "とても長い発話です" in bodies("tag=too_long") and "きれいな単独発話です" not in bodies("tag=too_long")
-        assert "cue#3" in bodies("tag=short") and "cue#1" not in bodies("tag=short")
+        assert 'data-key="s3"' in bodies("tag=short") and 'data-key="s1"' not in bodies("tag=short")
         ovl_html = bodies("tag=overlaps")
         assert "重なる発話A" in ovl_html and "重なる発話B" in ovl_html and "きれいな単独発話です" not in ovl_html
 
@@ -971,30 +969,28 @@ def test_timeline_kind_and_tag_filters_are_split_and_combined_with_and(tmp_path,
         assert "条件に一致する字幕はありません" in bodies("kind=speech&tag=in_gap")
         assert "聞き直しが必要な発話" in bodies("kind=speech&tag=low_confidence")
 
-        # タグのみ指定時も「条件を解除」が本文検索の直後（spacerより前）に出て、部分更新URL(data-src)に tag が反映される
-        filtered_page = client.get(f"{TL}?seg={seg_id}&tag=low_confidence").text
-        toolbar = re.search(r'<form class="toolbar filters viewer-filter".*?</form>', filtered_page, re.S)
+        # タグのみ指定時も「条件を解除」が本文検索の直後に出て、部分更新URL(data-src)に tag が反映される
+        filtered_page = client.get(f"{fin}&tag=low_confidence").text
+        toolbar = re.search(r'<form class="cmd filters".*?</form>', filtered_page, re.S)
         assert toolbar is not None
         bar_html = toolbar.group(0)
-        assert bar_html.index('id="cue-q"') < bar_html.index("条件を解除") < bar_html.index('<span class="spacer"></span>')
-        assert "tag=low_confidence" in filtered_page
+        assert bar_html.index('aria-label="本文で検索"') < bar_html.index("条件を解除")
+        assert re.search(r'data-src="[^"]*tag=low_confidence', filtered_page)
 
         # 件数は絞り込み前の区間内コメントと確定発話に付き、未出力の両SRTには付かない。
         for url in (
             f"{TL}?seg={seg_id}",
             f"{TL}?seg={seg_id}&kind=speech",
             f"{TL}?seg={seg_id}&view=extended",
-            f"{TLP}/status?seg={seg_id}",
+            f"/partials/timeline/{'a' * 32}?seg={seg_id}&part=status",
         ):
             status_html = client.get(url).text
-            # 状態の印は1列（区間の切替と同じ行の右）。収録済みは色だけで示し、それ以外は語を添える（2026-12-15 AB-1 lite）
-            groups = re.findall(r'<ul class="status-chips".*?</ul>', status_html, re.S)
+            # 状態の印は1列（ツールバーの下）。収録済みは色だけで示し、それ以外は語を添える（Z3、2026-12-17）
+            groups = re.findall(r'<ul class="chipl".*?</ul>', status_html, re.S)
             assert len(groups) == 1
             chips = " ".join(re.sub(r"<[^>]+>", " ", groups[0]).split())
-            assert chips.startswith(
-                "コメント 2 （収録済み） 発話 8 （文字起こし：収録済み） コメントSRT 未出力 （未出力） 音声SRT 未出力 （未出力） 拡張ASS"
-            ), url
-            assert groups[0].count('<li class="pill ok"') == 2
+            assert chips.startswith("コメント 2 発話 8 コメントSRT 未出力 音声SRT 未出力"), (url, chips)
+            assert groups[0].count('class="bdg ok"') == 2
 
     finally:
         service.voices.stop()
@@ -1011,12 +1007,15 @@ def test_recordings_and_home_label_sources_independently_of_srt_output(tmp_path)
                 session_id=sid, event_id="c1", author="viewer", body="test", received_at="2026-12-04T00:00:01+00:00",
             ))
         client = TestClient(service.app, base_url="http://127.0.0.1:18265")
-        for url in ("/recordings", "/partials/recordings", "/", "/partials/dashboard/history"):
+        for url in ("/recordings", "/partials/recordings", "/"):
             page = client.get(url).text
-            row = page.split(f'data-session="{sid}"', 1)[1].split("</tr>", 1)[0]
-            # 処理の流れ（2026-12-15 AB 共通）：正常な段は記号と名前だけ、状態は title と読み上げで示す
-            for label in ("コメント：収録済み", "音声：収録済み", "ASS：完了"):
-                assert f'class="fst fst-ok" title="{label}">' in row and f'<span class="sr-only">{label}</span>' in row, url
+            row = page.split(f'href="/recordings/{sid}"', 1)[1].split("</a>", 1)[0]
+            # 処理の流れ：正常な段は記号だけ、状態は各段の title と、まとめた読み上げ名で示す。
+            # SRT を出力していなくても、コメント・音声・ASS の段はそれぞれの元の状態で決まる
+            flow = re.search(r'<span class="fs" role="img" aria-label="([^"]*)">', row)
+            assert flow is not None, url
+            for label in ("コメント：収録済み", "文字起こし：収録済み", "ASS：完了", "SRT：未出力"):
+                assert label in flow.group(1), (url, flow.group(1))
     finally:
         engine.dispose()
 
@@ -1052,60 +1051,60 @@ def test_file_table_shows_only_owned_saves_and_keeps_previous_times(tmp_path, mo
         })
         client = TestClient(service.app, base_url="http://127.0.0.1:18265")
         url = f"/recordings/{sid}"
-        legacy = client.get(url).text
-        assert "最終更新</div>" in legacy and "20:56:56 保存" not in legacy
-        assert "20:59:08 保存" not in legacy and "20:59:08 更新" in legacy
-        assert "対象なし" in legacy and legacy.count(">収録済み</span>") == 1
+        # 区間のファイルの時刻は、字幕の「読む」の右の列「区間Nのファイル」に出す（Z3、2026-12-17）
+        tlp = f"/partials/timeline/{sid}?seg={seg_id}"
+
+        def files(html):
+            part = html.split("区間1のファイル", 1)[1]
+            return " ".join(re.sub(r"<[^>]+>", " ", part).split())
+
+        def row(text, label, nxt):
+            return text.split(label + " ", 1)[1].split(" " + nxt, 1)[0]
+
+        legacy = files(client.get(f"{TL}?seg={seg_id}").text)
+        # 保存の記録が無い動画は保存と言わず、ファイルの最終更新を示す。SRT は元の更新時刻だけ
+        assert "最終更新" in row(legacy, "動画", "コメントSRT") and "20:56:56 保存" not in legacy
+        assert row(legacy, "音声SRT", "ASS") == "2026/12/14 20:59:08 更新 未出力" and "20:59:08 保存" not in legacy
+        assert row(legacy, "コメントSRT", "音声SRT") == "未出力"
 
         with engine.begin() as conn:
             conn.execute(comments.insert().values(
                 session_id=sid, event_id="c1", author="viewer", body="test", received_at="2026-12-04T00:00:01+00:00",
                 saved_at="2026-12-14T11:55:32+00:00",
             ))
-        for prefix in ("", "/partials"):
-            _, rows = _matrix(client.get(prefix + url).text)
-            for label, expected in (
-                ("コメントSRT", "2026/12/14 20:55:32 更新"), ("音声SRT", "文字起こし 2分12秒 2026/12/14 20:59:08 更新"),
-            ):
-                [cell] = rows[label]
-                assert _cell_part(cell, "file") == "未出力"
-                assert '<span class="pill ok">収録済み</span>' in cell
-                assert _cell_part(cell, "proc") == expected
+        for page in (client.get(f"{TL}?seg={seg_id}").text, client.get(f"{tlp}&part=read").text):
+            text = files(page)
+            assert row(text, "コメントSRT", "音声SRT") == "2026/12/14 20:55:32 更新 未出力"
+            assert row(text, "音声SRT", "ASS") == "2026/12/14 20:59:08 更新 未出力"
         assert "segment_comment_saved_at" not in client.get(f"/api/v1/sessions/{sid}").json()["segments"][0]
         assert service.subtitles.regenerate_comment_srt(seg_id)["srt_state"] == "valid"
         assert service.subtitles.export_speech_srt(seg_id)["export_state"] == "valid"
         monkeypatch.setattr(MediaTools, "probe_geometry", lambda *_: (1920, 1080, 0))
         assert service.subtitles.run_ass_for_segment(seg_id)["ass_state"] == "completed"
         with engine.begin() as conn:
-            row = conn.execute(sa.select(segments)).one()
-            assert row.srt_saved_at and row.speech_srt_saved_at and row.ass_last_good_at
+            row_ = conn.execute(sa.select(segments)).one()
+            assert row_.srt_saved_at and row_.speech_srt_saved_at and row_.ass_last_good_at
             conn.execute(segments.update().values(
                 video_saved_at="2026-12-14T11:56:57+00:00", srt_saved_at="2026-12-14T11:57:02+00:00",
                 speech_srt_saved_at="2026-12-14T11:59:09+00:00", ass_last_good_at="2026-12-14T12:01:55+00:00",
             ))
+        text = files(client.get(f"{tlp}&part=read").text)
+        assert row(text, "動画", "コメントSRT") == f"{video.name} 2026/12/14 20:56:57 保存 保存済み"
+        assert row(text, "コメントSRT", "音声SRT") == f"{seg_id}_comment.srt 2026/12/14 20:57:02 保存 完了"
+        assert row(text, "音声SRT", "ASS") == f"{seg_id}_speech.srt 2026/12/14 20:59:09 保存 完了"
+        assert text.startswith(f"動画 {video.name}") and f"{seg_id}.ass 2026/12/14 21:01:55 保存" in text
+        assert "未出力" not in text
+        # 概要の「区間と成果物」：区間の見出しに長さ・サイズ、録画の段に取得の時間帯、文字起こしの段に処理時間
         for prefix in ("", "/partials"):
             page = client.get(prefix + url).text
-            # 列が区間、行が成果物。区間の見出しに取得時間帯・長さ・サイズ、セルの下段にファイル名（2026-12-15 AB 共通）
-            table, rows = _matrix(page)
-            headers = re.search(r"<thead>(.*?)</thead>", table, re.S).group(1)
-            assert " ".join(re.sub(r"<[^>]+>", " ", headers).split()) == "区間1 20:32:21 – 20:56:56 · 00:24:35 · 1.20 GiB"
-            assert list(rows) == ["動画", "コメントSRT", "音声SRT", "ASS"] and all(len(r) == 1 for r in rows.values())
-            assert _cell_part(rows["動画"][0], "file") == video.name
-            assert [_cell_part(r[0], "proc") for r in rows.values()] == [
-                "取得 20:32:21–20:56:56 2026/12/14 20:56:57 保存",
-                "2026/12/14 20:57:02 保存",
-                "文字起こし 2分12秒 2026/12/14 20:59:09 保存",
-                "2026/12/14 21:01:55 保存",
-            ]
-            assert table.count(">完了</span>") == 3 and table.count(">保存済み</span>") == 1
-            assert "収録済み" not in table and "未出力" not in table
+            head = " ".join(re.sub(r"<[^>]+>", " ", page.split("<thead>", 1)[1].split("</thead>", 1)[0]).split())
+            assert head == "区間1 00:24:35 1.20 GiB"
+            assert "取得 20:32:21–20:56:56" in page and "2分12秒" in page
 
         with engine.begin() as conn:
             conn.execute(segments.update().values(ass_omitted_comments=3, size_bytes=None))
         standard = client.get("/partials" + url).text
-        assert "· 00:24:35</span>" in standard
-        processing_cell = _cell_part(_matrix(standard)[1]["ASS"][0], "proc")
-        assert "コメント 3 件を省略" in processing_cell and "21:01:55 保存" in processing_cell
+        assert "コメント 3 件を省略" in standard
 
         with engine.begin() as conn:
             conn.execute(segments.update().values(
@@ -1113,26 +1112,26 @@ def test_file_table_shows_only_owned_saves_and_keeps_previous_times(tmp_path, mo
                 ass_kind="extended", ass_attempt_kind="extended", ass_duration_ms=166_000,
                 ass_state="partial", ass_partial=False, ass_updated_at="2026-12-14T12:31:00+00:00",
             ))
-        retry = client.get("/partials" + url).text
-        assert "コメント 3 件を省略" not in retry
+        overview = client.get("/partials" + url).text
+        assert "コメント 3 件を省略" not in overview and "話者推定 2分46秒" in overview
+        retry = files(client.get(f"{tlp}&part=read").text)
         assert retry.count("再出力が必要") == 2
-        chips = client.get(f"{TLP}/status?seg={seg_id}").text
+        chips = " ".join(re.sub(r"<[^>]+>", " ", client.get(f"{tlp}&part=status").text).split())
         for label in ("コメントSRT", "音声SRT"):
-            assert re.search(label + r'<span class="pill-word">再出力が必要</span>', chips), label
+            assert f"{label} 再出力が必要" in chips, label
         for stamp in ("20:57:02", "20:59:09", "21:01:55"):
             assert f"2026/12/14 {stamp} 前回保存" in retry
-        assert "話者推定 2分46秒" in retry
         assert "21:30:00 保存" not in retry and "21:31:00 保存" not in retry
         with engine.begin() as conn:
             conn.execute(segments.update().values(
                 srt_state="none", speech_export_state="valid", speech_last_good_at="2026-12-14T12:32:00+00:00",
             ))
-        for page in (client.get(url).text, client.get(f"{TLP}/status?seg={seg_id}").text):
-            assert "前回版を保持" in page and "再出力が必要" in page
+        kept = files(client.get(f"{tlp}&part=read").text)
+        assert "前回版を保持" in kept and "再出力が必要" in kept
         video.rename(video.with_suffix(".old"))
         video.write_bytes(b"foreign")
-        replaced = client.get(url).text
-        assert "ファイル未確認" in replaced and "20:56:57 保存" not in replaced
+        replaced = files(client.get(f"{tlp}&part=read").text)
+        assert row(replaced, "動画", "コメントSRT") == f"{video.name} ファイル未確認 保存済み" and "20:56:57 保存" not in replaced
     finally:
         engine.dispose()
 
@@ -1155,15 +1154,26 @@ def test_unexported_srt_updates_are_scoped_to_the_segment_and_successful_source(
                     received_at=f"2026-12-04T00:00:{second:02}+00:00", saved_at=f"2026-12-04T00:00:{saved}+00:00",
                 ))
         client = TestClient(service.app, base_url="http://127.0.0.1:18265")
-        url = f"/partials/recordings/{sid}"
-        page = client.get(url).text
-        assert re.findall(r"09:00:(\d+) 更新", page) == ["25", "30"]
-        assert page.count(">収録済み</span>") == 2
-        assert "失敗" in page and "待機中" in page
+
+        def comment_srt(seg):
+            # 区間Nのファイルの「コメントSRT」の行（その区間に入るコメントの最後の保存時刻）
+            html = client.get(f"/partials/timeline/{sid}?seg={seg}&part=read").text
+            text = " ".join(re.sub(r"<[^>]+>", " ", html.split("のファイル", 1)[1]).split())
+            return text.split("コメントSRT ", 1)[1].split(" 音声SRT", 1)[0]
+
+        assert comment_srt("b" * 32) == "2026/12/04 09:00:25 更新 未出力"
+        assert comment_srt("c" * 32) == "2026/12/04 09:00:30 更新 未出力"
+        def rows(label):
+            html = client.get(f"/partials/recordings/{sid}").text
+            return " ".join(re.sub(r"<[^>]+>", " ", html.split(f'<th scope="row">{label}</th>', 1)[1].split("</tr>", 1)[0]).split())
+
+        assert rows("コメント") == "収録済み 収録済み"  # コメントの段は区間ごとに、元データの状態で示す
+        speech = rows("文字起こし")
+        assert "失敗" in speech and "待機中" in speech
         with engine.begin() as conn:
             conn.execute(sessions.update().where(sessions.c.id == sid).values(comment_state="partial"))
-        partial = client.get(url).text
-        assert "一部のみ" in partial and "収録済み" not in partial and "09:00:25 更新" not in partial
+        assert rows("コメント") == "一部のみ 一部のみ"
+        assert "09:00:25 更新" not in comment_srt("b" * 32)
     finally:
         engine.dispose()
 
@@ -1177,17 +1187,18 @@ def test_recording_and_timeline_separate_processing_from_srt_exports(tmp_path):
             conn.execute(sessions.update().where(sessions.c.id == sid).values(comment_state="partial"))
         client = TestClient(service.app, base_url="http://127.0.0.1:18265")
         assert "segment_comment_state" not in client.get(f"/api/v1/sessions/{sid}").json()["segments"][0]
-        status = client.get(f"{TLP}/status?seg={seg_id}").text
-        # 状態の印：完了は色だけ、それ以外は語を添える（2026-12-15 AB-1 lite）
-        assert 'title="コメント：一部のみ">コメント <span class="num">' in status and '<span class="pill-word">一部のみ</span>' in status
-        assert '<li class="pill ok" title="コメントSRT：完了">コメントSRT<span class="sr-only">（完了）</span></li>' in status
-        assert re.search(r'<li class="pill err" title="音声SRT：失敗[^"]*">音声SRT<span class="pill-word">', status)
+        status = client.get(f"/partials/timeline/{sid}?seg={seg_id}&part=status").text
+        # 状態の印：完了は色だけ、それ以外は語を添える（Z3、2026-12-17）
+        assert re.search(r'<li title="コメント：一部のみ"><span class="bdg warn"[^>]*>.*?コメント</span><span class="num">\d+</span><small>一部のみ</small>', status)
+        assert re.search(r'<li title="コメントSRT：完了"><span class="bdg ok"', status)
+        assert re.search(r'<li title="音声SRT：失敗[^"]*"><span class="bdg err"', status)
         for prefix in ("", "/partials"):
             detail = client.get(f"{prefix}/recordings/{sid}").text
-            _, rows = _matrix(detail)
-            comment, speech = [" ".join(re.sub(r"<[^>]+>", " ", rows[label][0]).split()) for label in ("コメントSRT", "音声SRT")]
-            assert "完了" in comment and "元データ：コメント 一部のみ" in comment
-            assert "失敗" in speech and "文字起こし 完了" not in speech and "文字起こしを再実行" in speech
+            srt = " ".join(re.sub(r"<[^>]+>", " ", detail.split('<th scope="row">SRT</th>', 1)[1].split("</tr>", 1)[0]).split())
+            comment, speech = srt.split(" 発話 ", 1)
+            source = " ".join(re.sub(r"<[^>]+>", " ", detail.split('<th scope="row">コメント</th>', 1)[1].split("</tr>", 1)[0]).split())
+            assert "完了" in comment and source == "一部のみ"  # 出力の状態と元データの状態を別の段に示す
+            assert "失敗" in speech and "文字起こしを再実行" in detail
     finally:
         service.voices.stop()
         engine.dispose()
