@@ -1,0 +1,34 @@
+{% import "app/components/ui.html" as ui %}
+{# 読むの右の列：コメントの密度（1分ごと・押すとその時刻の行へ）、この区間のよく書き込む人、区間のファイルと保存日時。 #}
+{% set bar = timebar %}
+<section aria-labelledby="rd-dens">
+  <h3 class="wh" id="rd-dens">コメントの密度（区間{{ segment.segment_no }}）{% if bar %}<span class="num">{{ 0|cue }}〜{{ bar.duration_ms|cue }}</span>{% endif %}</h3>
+  {% if bar and bar.comments %}
+  {% set peak = namespace(v=1) %}{% for b in bar.comments %}{% if b.comment > peak.v %}{% set peak.v = b.comment %}{% endif %}{% endfor %}
+  <svg class="dens" viewBox="0 0 {{ bar.comments|length }} 36" preserveAspectRatio="none" aria-hidden="true" focusable="false">{% for b in bar.comments %}<a href="{{ tl }}?{{ qs(lq, at=b.start_ms) }}#at" tabindex="-1"><rect x="{{ loop.index0 + 0.08 }}" width="0.84" y="{{ 36 - (b.comment / peak.v * 36)|round(2) }}" height="{{ (b.comment / peak.v * 36)|round(2) }}"><title>{{ b.start_ms|cue }}〜：コメント {{ b.comment|num }}</title></rect></a>{% endfor %}</svg>
+  <p class="note">押すとその時刻の行を開きます。キーボードでは左の時系列とページ送りを使ってください。</p>
+  {% else %}<p class="note">この区間に置けるコメントはありません。</p>{% endif %}
+</section>
+
+<section class="exp" aria-labelledby="rd-people">
+  <h3 class="eh" id="rd-people">この区間のよく書き込む人<span>上位{{ side.people|length if side else 0 }}</span></h3>
+  {% for p in (side.people if side else []) %}
+  <div class="el"><a href="/search?kind=comment&amp;session_id={{ segment.session_id }}&amp;{% if p.id %}author={{ p.id|urlencode }}&amp;author_mode=id_exact{% else %}author={{ p.name|urlencode }}&amp;author_mode=name{% endif %}">{{ p.name }}{% if p.id %} <span class="muted">@{{ p.id }}</span>{% endif %}</a><span class="num">{{ p.count|num }}件</span></div>
+  {% else %}<div class="el"><span class="muted">名前の分かるコメントはありません</span></div>{% endfor %}
+</section>
+
+{% set p = side.part if side else none %}
+<section class="exp" aria-labelledby="rd-files">
+  <h3 class="eh" id="rd-files">区間{{ segment.segment_no }}のファイル</h3>
+  {% if p %}
+  {% macro stamp(p, prefix, saved_at, previous=false) %}{% if p[prefix ~ "path"] %}{% if prefix not in p.file_mtimes %}<small class="w">ファイル未確認</small>{% elif saved_at %}<small class="num">{{ saved_at|dt("%Y/%m/%d %H:%M:%S") }} {{ "前回保存" if previous else "保存" }}</small>{% else %}<small class="num" title="保存日時の記録がないため、ファイルの最終更新日時を表示しています">{{ p.file_mtimes[prefix]|dt("%Y/%m/%d %H:%M:%S") }} 最終更新</small>{% endif %}{% endif %}{% endmacro %}
+  {% set comment, speech = srt_sources(p, segment_comment_state) %}
+  {% set cs = srt_output_cell(p, "srt") %}{% set ss = srt_output_cell(p, "speech") %}
+  {% set TONE = {"ok": "ok", "part": "warn", "warn": "warn", "fail": "err", "err": "err", "run": "acc", "ext": "acc"} %}
+  <div class="el fl"><span><b>動画</b>{% if p.path %}<small class="fn" title="{{ p.path|fname }}">{{ p.path|fname }}</small>{% endif %}{{ stamp(p, "", p.video_saved_at) }}</span>{{ ui.badge("ok" if p.state == "valid" else "warn", p.state|rec) }}</div>
+  <div class="el fl"><span><b>コメントSRT</b>{% if p.srt_path %}<small class="fn" title="{{ p.srt_path|fname }}">{{ p.srt_path|fname }}</small>{% endif %}{% if not p.srt_path and comment.recorded and p.segment_comment_saved_at %}<small class="num">{{ p.segment_comment_saved_at|dt("%Y/%m/%d %H:%M:%S") }} 更新</small>{% endif %}{{ stamp(p, "srt_", p.srt_saved_at, p.srt_state != "valid") }}</span>{{ ui.badge(TONE.get(cs.cls, "idle"), cs.note or cs.text) }}</div>
+  <div class="el fl"><span><b>音声SRT</b>{% if p.speech_path %}<small class="fn" title="{{ p.speech_path|fname }}">{{ p.speech_path|fname }}</small>{% endif %}{% if not p.speech_path and speech.recorded and p.speech_last_good_at %}<small class="num">{{ p.speech_last_good_at|dt("%Y/%m/%d %H:%M:%S") }} 更新</small>{% else %}{{ stamp(p, "speech_", p.speech_srt_saved_at, p.previous_speech_srt) }}{% endif %}</span>{{ ui.badge(TONE.get(ss.cls, "idle"), ss.note or ss.text) }}</div>
+  <div class="el fl"><span><b>ASS</b>{% if p.ass_path %}<small class="fn" title="{{ p.ass_path|fname }}">{{ p.ass_path|fname }}</small>{% endif %}{{ stamp(p, "ass_", p.ass_last_good_at, p.previous_ass) }}</span>{% if p.ass_path and p.ass_kind == "extended" %}{{ ui.badge("acc", "拡張・自動生成" if p.auto_selection else "拡張") }}{% elif p.ass_path %}{{ ui.badge("ok", "標準") }}{% else %}{{ ui.badge("idle", p.ass_state|ass) }}{% endif %}</div>
+  <div class="el"><a class="btn sm" href="{{ tl }}?{{ qs(lq, mode='finish', step='out') }}">出力の手順を開く</a></div>
+  {% else %}<div class="el"><span class="muted">ファイルの状態を確認できません</span></div>{% endif %}
+</section>

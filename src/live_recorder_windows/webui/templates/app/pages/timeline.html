@@ -1,0 +1,113 @@
+{% extends "app/layout/app.html" %}
+{% import "app/components/ui.html" as ui %}
+{# 録画の字幕（I-3）：読む／仕上げる。上は区間・表示・絞り込み・検索と「読む／仕上げる」の切替、
+   左は時系列（コメント・発話・欠損）、右は読むなら コメントの密度・よく書き込む人・区間のファイル、
+   仕上げるなら4つの手順（時刻補正・拡張ASS・声の登録・出力）といまの手順の操作。動画の再生は置かない。 #}
+{% block page %}timeline{% endblock %}
+{% block styles %}<link rel="stylesheet" href="/static/v-{{ shell.asset_v }}/app/css/pages/recording.css"><link rel="stylesheet" href="/static/v-{{ shell.asset_v }}/app/css/pages/timeline.css">{% endblock %}
+{% set seg_mode = mode == "segment" %}
+{% set finishing = scr.mode == "finish" %}
+{% set extended = seg_mode and view == "extended" %}
+{% block main %}
+<div data-region="recording-head" data-src="/partials/recordings/{{ h.id }}/head?tab=timeline" data-on="sessions history speech system">{% include "app/partials/recording_head.html" %}</div>
+<div class="tlw{{ ' fin' if finishing }}" data-tl="{{ h.id }}" data-seg="{{ segment_id if seg_mode else '' }}" data-mode="{{ scr.mode }}" data-step="{{ scr.step }}">
+  <form class="cmd filters" method="get" action="{{ tl }}" aria-label="字幕の表示と絞り込み" data-live-filter>
+    {% if parts %}<nav class="tgl" aria-label="区間">
+      <a href="{{ tl }}?seg=all"{% if not seg_mode %} aria-current="page"{% endif %}>全体</a>
+      {% for p in parts %}<a href="{{ tl }}?{{ qs(mq, seg=p.id) }}"{% if seg_mode and segment_id == p.id %} aria-current="page"{% endif %}>区間{{ p.segment_no }}</a>{% endfor %}
+    </nav><span class="sep" aria-hidden="true"></span>{% endif %}
+    {% if seg_mode %}
+    <input type="hidden" name="seg" value="{{ segment_id }}">
+    {% if finishing %}<input type="hidden" name="mode" value="finish"><input type="hidden" name="step" value="{{ scr.step }}">{% endif %}
+    {% if extended %}<input type="hidden" name="view" value="extended">{% endif %}
+    {% if previewing_offset %}<input type="hidden" name="sync_offset_ms" value="{{ preview_offset }}">{% endif %}
+    {% if previewing_shifts %}<input type="hidden" name="use_timeline_shifts" value="{{ '1' if preview_use_shifts else '0' }}">{% endif %}
+    {% set pub = extended_ass.published %}
+    {% if finishing %}<nav class="tgl" aria-label="表示する字幕">
+      <a href="{{ tl }}?{{ qs(mq, seg=segment_id) }}"{% if not extended %} aria-current="page"{% endif %}>標準</a>
+      {% if pub.exists %}<a href="{{ tl }}?{{ qs(mq, seg=segment_id, view='extended') }}"{% if extended %} aria-current="page"{% endif %}>拡張</a>{% else %}<span class="off" aria-disabled="true" title="公開済みの拡張ASSはありません">拡張</span>{% endif %}
+    </nav><span class="sep" aria-hidden="true"></span>{% endif %}
+    {% set counts = (ext_filter_counts if extended else filter_counts) or {} %}
+    {% set QUICK = [("すべて", "", "", "", "all"), ("コメント", "comment", "", "", "comment"), ("発話", "speech", "", "", "speech")] %}
+    <nav class="tgl" aria-label="種別">{% for label, k, sp, t, key in QUICK %}{% set on = (k or "all") == kind and speaker == "all" and tag == "all" %}
+      <a href="{{ tl }}?{{ qs(lmq, kind=k, speaker=sp, tag=t) }}"{% if on %} aria-current="page"{% endif %}>{{ label }}{% if key in counts %}<em class="num">{{ counts[key]|num }}</em>{% endif %}</a>{% endfor %}
+    </nav>
+    {% if finishing %}
+    {% set more = (1 if kind == "gap" else 0) + (1 if tag != "all" else 0) + (1 if speaker != "all" else 0) %}
+    <details class="pop" data-view-id="tl-more">
+      <summary class="btn sm{{ ' on' if more }}">ほかの条件{% if more %} <span class="n">{{ more }}</span>{% endif %}</summary>
+      <div class="pop-b">
+        <div class="fld"><label for="tl-kind">種別</label><select class="sel" id="tl-kind" name="kind">
+          {% for v, l in [("all", "すべての種別"), ("comment", "コメント"), ("speech", "発話"), ("gap", "欠損")] %}<option value="{{ v }}"{{ ' selected' if kind == v }}>{{ l }}{% if v in counts %}（{{ counts[v]|num }}）{% endif %}</option>{% endfor %}
+        </select></div>
+        {% if extended %}
+        <div class="fld"><label for="tl-speaker">話者</label><select class="sel" id="tl-speaker" name="speaker">
+          {% for v, l in [("all", "すべての話者"), ("target", "対象話者（T01）"), ("target_sample", "T01 サンプル"), ("target_candidate", "T01 候補"), ("other", "その他の話者")] %}<option value="{{ v }}"{{ ' selected' if speaker == v }}>{{ l }}</option>{% endfor %}
+          {% for sid in ext_other_speakers or [] %}<option value="{{ sid }}"{{ ' selected' if speaker == sid }}>{{ sid }} 候補のみ</option>{% endfor %}
+          <option value="unknown"{{ ' selected' if speaker == 'unknown' }}>話者不明</option>
+        </select></div>
+        <div class="fld"><label for="tl-tag">タグ</label><select class="sel" id="tl-tag" name="tag">
+          {% for v, l in [("all", "すべてのタグ"), ("edited", "標準以外（分割・補完・重複）"), ("standard", "標準"), ("split", "分割"), ("partial_complement", "部分補完"), ("new", "新規補完"), ("overlap_op", "重複発話"), ("uncertain", "不確実・競合あり（すべて）"), ("target_sample", "参照サンプル"), ("sample_flagged", "サンプル品質異常"), ("speaker_short", "短発話で判定保留"), ("speaker_uncertain", "話者不確実"), ("overlap", "重なり"), ("ambiguous", "競合"), ("review", "要確認（すべて）"), ("asr_uncertain", "認識不確実"), ("low_confidence", "低確信"), ("unaligned", "時刻未対応"), ("no_speech", "無音の疑い"), ("anomaly", "異常あり"), ("received_fallback", "受信時刻を代用")] %}<option value="{{ v }}"{{ ' selected' if tag == v }}>{{ l }}</option>{% endfor %}
+        </select></div>
+        {% else %}
+        <div class="fld"><label for="tl-tag">タグ</label><select class="sel" id="tl-tag" name="tag">
+          {% for v, l in [("all", "すべてのタグ"), ("review", "要確認（すべて）"), ("low_confidence", "低確信"), ("unaligned", "時刻未対応"), ("no_speech", "無音の疑い"), ("anomaly", "異常あり"), ("sample_recommended", "サンプル向き（3〜10秒・非重複）"), ("other_speaker", "別の話者"), ("voice_blocked", "声の混線・疑い"), ("too_long", "30秒より長い"), ("short", "極短（1.5秒未満）"), ("overlaps", "他発話と重複"), ("in_gap", "時間が飛んだ区間（ファイル外）"), ("used_received", "受信時刻代用"), ("outside", "媒体範囲外（ファイル外）")] %}<option value="{{ v }}"{{ ' selected' if tag == v }}>{{ l }}{% if v in counts %}（{{ counts[v]|num }}）{% endif %}</option>{% endfor %}
+        </select></div>
+        {% endif %}
+      </div>
+    </details>
+    {% endif %}
+    <span class="search">{{ ui.icon("search") }}<input class="inp" name="q" type="search" value="{{ q }}" placeholder="{{ '本文・名前・IDを検索' if not finishing else '本文を検索' }}" aria-label="本文で検索"></span>
+    {% if q or kind != "all" or tag != "all" or speaker != "all" %}<a class="btn sm sub" href="{{ tl }}?{{ qs(mq, seg=segment_id, view='extended' if extended else '') }}">条件を解除</a>{% endif %}
+    <span class="tgl mode" role="group" aria-label="画面">
+      <a href="{{ tl }}?{{ qs(lq, sync_offset_ms='', use_timeline_shifts='') }}"{% if not finishing %} aria-current="page"{% endif %}>読む</a>
+      <a href="{{ tl }}?{{ qs(lq, mode='finish', step=scr.step or 'ext') }}"{% if finishing %} aria-current="page"{% endif %}>仕上げる</a>
+    </span>
+    {% else %}
+    {# 録画全体のコメント（区間の無い録画・seg=all）。 #}
+    {% if seg %}<input type="hidden" name="seg" value="{{ seg }}">{% endif %}
+    <span class="search">{{ ui.icon("search") }}<input class="inp" name="q" type="search" value="{{ q }}" placeholder="本文で検索" aria-label="本文で検索"></span>
+    <span class="search">{{ ui.icon("users") }}<input class="inp" name="author" type="search" value="{{ author }}" placeholder="名前・ID" aria-label="投稿者"></span>
+    <select class="sel sm" name="author_mode" aria-label="投稿者の照合">{% for value, label in author_modes.items() %}<option value="{{ value }}"{{ ' selected' if author_mode == value }}>{{ label }}</option>{% endfor %}</select>
+    <select class="sel sm" name="order" aria-label="時刻順"><option value="asc"{{ ' selected' if order == 'asc' }}>古い順</option><option value="desc"{{ ' selected' if order == 'desc' }}>新しい順</option></select>
+    {% if q or author or date_from or date_to or order != "asc" %}<a class="btn sm sub" href="{{ tl }}{% if seg %}?seg={{ seg }}{% endif %}">条件を解除</a>{% endif %}
+    {% endif %}
+    <noscript><button type="submit" class="btn sm">絞り込む</button></noscript>
+  </form>
+
+  {% if seg_mode %}
+  <div class="chips" data-region="tl-status" data-src="{{ tlp }}?{{ qs(lq, part='status') }}" data-on="speech history comments">{% include "app/partials/timeline_status.html" %}</div>
+  {% elif not parts %}<p class="note pad">この録画には動画が無いため、コメントだけを示します。</p>{% endif %}
+
+  <div class="ws{{ '' if seg_mode else ' one' }}">
+    <div class="lst" data-region="tl-rows" data-src="{{ tlp }}?{{ qs(lmq, page=page, part='rows') }}" data-on="speech history comments{{ ' sessions' if not seg_mode }}">{% include "app/partials/timeline_rows.html" %}</div>
+    {% if seg_mode %}
+    <aside class="wp" aria-label="{{ '仕上げる' if finishing else '区間の情報' }}">
+      {% if finishing %}
+      <nav class="nvv" aria-label="仕上げの手順" data-region="tl-steps" data-src="{{ tlp }}?{{ qs(lmq, part='steps') }}" data-on="speech history comments streamers">{% include "app/partials/timeline_steps.html" %}</nav>
+      {% include "app/partials/timeline_finish.html" %}
+      {% else %}
+      <div class="wb" data-region="tl-read" data-src="{{ tlp }}?{{ qs(lq, part='read') }}" data-on="speech history comments">{% include "app/partials/timeline_read.html" %}</div>
+      {% endif %}
+    </aside>
+    {% endif %}
+  </div>
+  <audio data-speech-player preload="none" hidden></audio>
+  <div class="sr-only" data-speech-live role="status" aria-live="polite"></div>
+</div>
+{% endblock %}
+{% block dialogs %}
+{% if seg_mode and finishing %}
+<dialog class="dlg" id="ext-del-dialog" role="alertdialog" aria-labelledby="xd-title" aria-describedby="xd-what">
+  <form method="dialog" id="ext-del-form">
+    <div class="dc">
+      <h2 id="xd-title">区間{{ segment.segment_no }}の拡張ASSを削除しますか？</h2>
+      <p id="xd-what">公開済みの拡張ASSファイルを削除し、標準ASSを再生成して動画と同じ名前の <code>.ass</code> に戻します。録画・音声SRT・コメントSRTは変更しません。</p>
+      <div class="ib err" role="note"><span class="ib-i" aria-hidden="true">×</span><span>削除すると元に戻せません。</span></div>
+      <p class="ferr" id="xd-err" role="alert"></p>
+    </div>
+    <div class="df"><button type="submit" class="btn dngf" id="xd-submit">削除</button><button type="button" class="btn" data-close data-initial-focus>キャンセル</button></div>
+  </form>
+</dialog>
+{% endif %}
+{% endblock %}

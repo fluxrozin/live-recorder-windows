@@ -1,0 +1,22 @@
+{% import "app/components/ui.html" as ui %}
+{# 拡張ASSの候補：配信者プロファイルに近い発話。自動では選ばない（「追加」で参照サンプルに入れる）。 #}
+{% set ready = voice.streamer_id and voice.profile_id and speech_generation %}
+{% set running = voice.job and voice.job.state == "running" %}
+<h3 class="wh" title="声が近い上位の発話を、混在の兆候なし・話者の切り替わり・部分的な重なりの順に並べます。印がなくても同席者の声が混じることがあります">候補{% if ready %}<button type="button" class="btn sm sub" data-voice-candidates="{{ segment_id }}"{{ ' disabled' if voice.status.state != 'ready' or running }}>プロファイルから候補を出す</button>{% endif %}</h3>
+{% if ready %}
+  {% if voice.status.state != "ready" %}<p class="note">候補を出すには声の登録があと <span class="num">{{ voice.status.required - voice.status.usable }}</span> 件必要です。</p>{% endif %}
+  {% if running %}<p class="note" role="status">{{ ui.badge("acc", "抽出中", True) }}</p>
+  {% elif voice.job and voice.job.state == "failed" %}<p class="note" role="status">候補を抽出できませんでした：{{ voice.job.error }}</p>
+  {% elif voice.job and voice.job.state == "done" %}
+    {% if voice.candidates %}
+    <ul class="smpl" aria-label="配信者プロファイルに近い発話の候補">{% for c in voice.candidates %}{% set other = other_speaker_cues.get(c.cue_index) %}
+      <li class="sm2"><button type="button" class="btn sm ic" data-speech-preview="{{ segment_id }}" data-cue="{{ c.cue_index }}" data-gen="{{ speech_generation }}" aria-pressed="false" aria-label="候補を試聴 {{ c.start_ms|cue }}" title="試聴">{{ ui.icon("play") }}</button>
+        <span class="tx"><code>cue#{{ c.cue_index }}</code> {{ c.text }}
+          {% if c.registered %}{{ ui.tag("登録済み") }}{% endif %}{% if c.peak %}{{ ui.tag("重なり", "w") }}{% endif %}{% if c.switched %}{{ ui.tag("切り替わり", "w") }}{% endif %}{% if c.blocked_pct %}{{ ui.tag("登録時の実測：声の混線（" ~ c.blocked_pct ~ "%）", "w") }}{% endif %}{% if c.cue_index in voice.suspect_labels %}{{ ui.tag(voice.suspect_labels[c.cue_index], "w") }}{% endif %}{% if other %}{{ ui.tag("別の話者（" ~ other ~ "）", "w") }}{% endif %}</span>
+        <span class="num muted" title="{{ c.start_ms|cue }}〜{{ c.end_ms|cue }}">{{ "%.1f"|format(c.duration_ms / 1000) }}秒</span>
+        {% if not other %}<button type="button" class="btn sm" data-sample-toggle="{{ segment_id }}" data-cue="{{ c.cue_index }}" data-gen="{{ speech_generation }}" data-start-ms="{{ c.start_ms }}" data-end-ms="{{ c.end_ms }}" data-duration-ms="{{ c.duration_ms }}" data-start-label="{{ c.start_ms|cue }}" data-end-label="{{ c.end_ms|cue }}" data-overlaps="0" data-too-long="0" data-short="{{ '1' if c.short_for_sample else '0' }}" data-excerpt="{{ c.text[:48] }}" aria-pressed="false" aria-label="サンプルに追加 cue#{{ c.cue_index }}">追加</button>{% else %}<span></span>{% endif %}</li>{% endfor %}
+    </ul>
+    {% else %}<p class="note" role="status">条件に合う候補はありません（1.5〜10秒・ほかの発話や声と重ならないもの）。</p>{% endif %}
+  {% endif %}
+{% elif voice.streamer_id and not voice.profile_id %}<p class="note">配信者プロファイルが未設定のため、候補は出せません。</p>
+{% elif not voice.streamer_id %}<p class="note">配信者一覧に無いアカウントのため、候補は出せません。</p>{% endif %}

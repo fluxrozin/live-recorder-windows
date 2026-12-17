@@ -1,0 +1,36 @@
+{% import "app/components/ui.html" as ui %}
+{# 区間の状態（コメント・発話・コメントSRT・音声SRT・ASS）と、JS が読む区間の値（保存済みの補正・字幕の世代・拡張ASSの可否・復元するサンプル）。 #}
+{% set seg = segment %}
+{% set comment, speech = srt_sources(seg, segment_comment_state) %}
+{% set ext = extended_ass %}{% set pub = ext.published %}{% set att = ext.attempt %}
+{% set restore = restore_samples or {"items": [], "stale": []} %}
+{% set restore_items = [] %}
+{% for it in restore["items"] %}{% set _ = restore_items.append({"segment_id": it.segment_id, "segment_no": it.segment_no, "generation": it.generation, "cue_id": it.cue_id, "start_ms": it.start_ms, "end_ms": it.end_ms, "duration_ms": it.duration_ms, "start_label": it.start_ms|cue, "end_label": it.end_ms|cue, "overlaps": it.overlaps, "short": it.short, "excerpt": it.excerpt}) %}{% endfor %}
+<span hidden data-tl-meta
+  data-restore-samples='{{ restore_items|tojson }}'
+  data-restore-auto="{{ '1' if pub.exists and pub.snapshot and pub.snapshot.selection_mode == 'auto' else '0' }}"
+  data-restore-stale="{{ restore['stale']|join(',') }}"
+  data-sample-segments='{{ siblings|tojson }}'
+  data-saved-offset="{{ saved_offset }}"
+  data-saved-use-shifts="{{ '1' if saved_use_shifts else '0' }}"
+  data-segment-id="{{ segment_id }}"
+  data-session-id="{{ seg.session_id }}"
+  data-can-save="{{ '1' if seg.session_ended_at else '0' }}"
+  data-speech-generation="{{ speech_generation or '' }}"
+  data-ext-published="{{ '1' if pub.exists else '0' }}"
+  data-ext-can-generate="{{ '1' if ext.can_generate else '0' }}"
+  data-ext-session-active="{{ '1' if ext.session_active else '0' }}"
+  data-ext-cannot-reason="{{ ext.cannot_generate_reason or '' }}"
+  data-ext-protected-complete="{{ '1' if ext.protected_existing_complete else '0' }}"
+  data-ext-recommend-all="{{ '1' if siblings|length > 1 and ext_coverage.missing|rejectattr('id', 'equalto', segment_id)|list|length > 0 else '0' }}"
+></span>
+{% set TONE = {"ok": "ok", "part": "warn", "warn": "warn", "fail": "err", "err": "err", "run": "acc", "rec": "rec", "ext": "acc"} %}
+<ul class="chipl" aria-label="区間{{ seg.segment_no }}の状態">
+  <li title="コメント：{{ comment.text }}">{{ ui.badge(TONE.get(comment.cls, "idle"), "コメント") }}<span class="num">{{ in_file_comments|num }}</span>{% if comment.cls != "ok" %}<small>{{ comment.text }}</small>{% endif %}</li>
+  <li title="文字起こし：{{ speech.text }}">{{ ui.badge(TONE.get(speech.cls, "idle"), "発話") }}{% if seg.speech_cue_count is not none %}<span class="num">{{ seg.speech_cue_count|num }}</span>{% endif %}{% if speech.cls != "ok" %}<small>{{ speech.text }}</small>{% endif %}{% if seg.speech_state == "running" and seg.speech_updated_at %}<small class="num">経過 <span data-elapsed-from="{{ seg.speech_updated_at }}">—</span></small>{% endif %}</li>
+  {% for kind, label in [("srt", "コメントSRT"), ("speech", "音声SRT")] %}{% set out = srt_output_cell(seg, kind) %}
+  <li title="{{ label }}：{{ out.text }}{% if out.note %}（{{ out.note }}）{% endif %}">{{ ui.badge(TONE.get(out.cls, "idle"), label) }}{% if out.cls != "ok" or out.note %}<small>{{ out.note or out.text }}</small>{% endif %}</li>{% endfor %}
+  {% set auto = pub.exists and pub.snapshot and pub.snapshot.auto_selection %}
+  <li>{% if pub.exists %}{{ ui.badge("warn" if pub.needs_regen else "acc", "拡張ASS") }}{% if auto %}<span class="num" title="自動選択の信頼度 / 100">{{ "%.1f"|format(auto.score) }}</span>{% endif %}{% if pub.needs_regen %}<small>旧版</small>{% elif pub.kind == "partial" %}<small>部分版</small>{% endif %}{% else %}{{ ui.badge("ok" if seg.ass_path else "idle", "ASS") }}<small>{{ "標準" if seg.ass_path and seg.ass_kind == "standard" else seg.ass_state|ass }}</small>{% endif %}{% if att.state in ("pending", "running", "failed", "blocked") %}<small>試行 {{ att.state|ext_ass }}</small>{% endif %}{% if att.state == "running" and att.updated_at %}<small class="num" data-elapsed-from="{{ att.updated_at }}">—</small>{% endif %}</li>
+  {% if previewing %}<li>{{ ui.tag("補正プレビュー（未保存 " ~ preview_offset ~ " ms）", "w") }}</li>{% endif %}
+</ul>

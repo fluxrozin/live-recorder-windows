@@ -1,0 +1,99 @@
+{% import "app/components/ui.html" as ui %}
+{# 時系列の行。読むはコメントに名前と ID、発話に試聴。仕上げるは発話の行にサンプルの選択と注意の印（名前だけ）。
+   行の詳細（時刻の出所・スコア・日時）は行の title に置く。 #}
+{% set finishing = scr.mode == "finish" %}{% set pick = finishing and scr.step in ("ext", "voice") %}
+{% macro au(row, with_id) %}{% if row.is_anonymous %}<span class="au">匿名{% if row.anonymous_number %}#{{ row.anonymous_number }}{% endif %}</span>{% else %}<span class="au">{{ row.author_name or row.author or "投稿者不明" }}{% if with_id and row.author_id %}<span class="id">@{{ row.author_id }}</span>{% endif %}</span>{% endif %}{% endmacro %}
+{% macro play(seg, gen, label, cue=none, event=none) %}<button type="button" class="k sp play" data-speech-preview="{{ seg }}"{% if event %} data-ext-event="{{ event }}"{% else %} data-cue="{{ cue }}"{% endif %} data-gen="{{ gen }}" aria-pressed="false" aria-label="発話を試聴 {{ label }}" title="試聴">{{ ui.icon("play") }}<span aria-hidden="true">発話</span></button>{% endmacro %}
+{% set REVIEW = {"low_confidence": "低確信", "unaligned": "時刻未対応", "no_speech": "無音の疑い", "anomaly": "異常あり"} %}
+{% if mode != "segment" %}
+{# 録画全体のコメント #}
+<h2 class="sr-only">{{ info|who(true) }}（{{ info.platform|svc }}）のコメント</h2>
+{% if rows %}
+<ol class="rows" aria-label="コメント">{% for c in rows %}
+  <li class="lr rd" data-key="c{{ c.id }}"><span class="t num" title="{{ (c.posted_at or c.received_at)|dtms }}{% if not c.posted_at %}（受信時刻・投稿時刻不明）{% endif %}">{{ (c.posted_at or c.received_at)|dt("%H:%M:%S") }}</span><span class="tx"><span class="k">コメント</span>{{ c.body }}{{ au(c, true) }}</span></li>{% endfor %}
+</ol>
+{{ ui.pager(tl, lmq, page, pages, total, size) }}
+{% elif page > pages %}<div class="empty"><b>このページにはコメントがありません</b><a class="btn sm" href="{{ tl }}?{{ qs(lmq, page=pages) }}">最後のページを表示</a></div>
+{% elif info.comment_state == "active" and not (q or author) %}<div class="empty"><b>コメント収集中です</b></div>
+{% elif info.comment_state == "failed" and not (q or author) %}<div class="empty"><b>コメントを取得できませんでした</b><a class="btn sm" href="/recordings/{{ session_id }}">概要で収集状態を確認</a></div>
+{% elif q or author or date_from or date_to %}<div class="empty"><b>条件に一致するコメントはありません</b><a class="btn sm" href="{{ tl }}{% if seg %}?seg={{ seg }}{% endif %}">条件を解除</a></div>
+{% else %}<div class="empty"><b>保存されたコメントはありません</b></div>{% endif %}
+
+{% elif view == "extended" %}
+{# 拡張ASS（公開版・読み取り専用） #}
+{% set ROLE = {"target_sample": "T01 サンプル", "target_candidate": "T01 候補", "unknown": "話者不明"} %}
+{% set OP = {"split": "分割", "partial_complement": "部分補完", "new": "新規補完", "overlap": "重複発話"} %}
+{% set pub = extended_ass.published %}
+{% if pub.exists %}
+{# 公開版の要約：状態と公開日時、参照・話者・処理の3行。残りの条件は「条件」で開く（UI§11.5）。 #}
+{% set head = ext_header or {} %}{% set auto = pub.snapshot and pub.snapshot.auto_selection %}
+{% set who = ext_attribution %}{% set ops = ext_op_counts or {} %}
+{% macro refs(snap, sep) %}{% if snap and (snap.samples or snap.cue_ids) %}{% for s in (snap.samples or []) %}{% if not loop.first %}{{ sep }}{% endif %}{% if s.segment_no %}区間{{ s.segment_no }} {% endif %}cue#{{ s.cue_id }}{% else %}{% for cid in snap.cue_ids %}{% if not loop.first %}{{ sep }}{% endif %}cue#{{ cid }}{% endfor %}{% endfor %}{% else %}—{% endif %}{% endmacro %}
+<section class="extsum" aria-label="表示中の拡張ASSの条件">
+  <div class="exth">{{ ui.badge("warn" if pub.needs_regen else "acc", "公開版・" ~ ("自動" if auto else ("手動" if pub.snapshot and pub.snapshot.selection_mode == "manual" else "拡張")) ~ "・" ~ ("部分版" if pub.kind == "partial" else "完全版")) }}<span class="num muted">{{ pub.published_at|dt }}</span>{% if pub.needs_regen %}{{ ui.tag("旧版（再生成必要）", "w") }}{% endif %}{{ ui.tag("読み取り専用") }}</div>
+  <dl class="kvl">
+    <dt>参照</dt><dd class="num">{{ refs(pub.snapshot, "・") }}</dd>
+    <dt>話者</dt><dd class="num"{% if who %} title="機械推定。割合は発話時間の合計に対する値です（T01 {{ who.target.share }}・その他 {{ who.other.share }}・不明 {{ who.unknown.share }}）"{% endif %}>{% if who %}T01 {{ who.target.n|num }}・その他{% if who.other_ids %}（{{ who.other_ids }}）{% endif %} {{ who.other.n|num }}・不明 {{ who.unknown.n|num }}{% if who.ambiguous %}・競合 {{ who.ambiguous|num }}{% endif %}{% elif head.attribution_summary %}{{ head.attribution_summary }}{% else %}—{% endif %}</dd>
+    <dt>処理</dt><dd class="num">分割 {{ (ops.split or 0)|num }}・補完 {{ (ops.complement or 0)|num }}・重複 {{ (ops.overlap or 0)|num }}</dd>
+  </dl>
+  <details class="fold" data-view-id="ext-cond-{{ segment_id }}"><summary>条件</summary>
+    <dl class="kvl">
+      {% if auto %}<dt>生成方法</dt><dd>自動生成（本人音声の自動選択・信頼度 {{ auto.score }} / 100）</dd>{% endif %}
+      {% if head.sample_issues %}<dt>{{ "除外サンプル" if head.sample_issues[0].excluded else "品質異常" }}</dt><dd>{% for item in head.sample_issues %}{% if item.segment_no %}区間{{ item.segment_no }} {% endif %}cue#{{ item.cue_id }}：{{ item.reason }}{{ "／" if not loop.last }}{% endfor %}</dd>{% endif %}
+      {% if head.result_kind == "partial" and head.partial_reasons and head.partial_reasons != "none" %}<dt>部分結果の理由</dt><dd>{{ head.partial_reasons }}</dd>{% endif %}
+      {% if head %}<dt>文字起こし</dt><dd>{{ "前回正常版" if head.speech_from_last_good == "true" else "生成時の最新版" }}</dd>{% endif %}
+      {% if head.sync_offset_ms is defined %}<dt>コメント補正</dt><dd>生成時 <span class="num">{{ head.sync_offset_ms }}</span> ms（ファイル固定）</dd>{% endif %}
+      {% if who and who.unknown_short %}<dt>話者不明</dt><dd class="num">うち短発話 {{ who.unknown_short|num }} 件</dd>{% endif %}
+    </dl>
+  </details>
+</section>
+{% endif %}
+<h2 class="sr-only">拡張ASS（全 {{ ext_total|num }} 件・発話 {{ ext_speech_total|num }}・コメント {{ ext_comment_total|num }}）</h2>
+{% if ext_rows %}
+<ol class="rows" aria-label="拡張ASSの時系列">{% for row in ext_rows %}
+  {% if row.kind == "gap" %}
+  <li class="lr rd gap" data-key="g-{{ row.gap_key }}"><span class="t num">{{ row.start_ms|cue }}</span><span class="tx">{{ row.body }}</span></li>
+  {% elif row.kind == "speech" %}
+  {% set who_ = ROLE.get(row.role) or ((row.speaker_id or "S") ~ " 候補") %}
+  <li class="lr rd" data-key="e{{ row.event_id or loop.index }}"><span class="t num" title="{{ row.start_ms|cue }}–{{ row.end_ms|cue }}{% if row.absolute_at %}　{{ row.absolute_at|dtms }}{% endif %}{% if row.cue_id is not none %}　分割元 cue#{{ row.cue_id }}{% endif %}{% if row.sim_target is not none %}　st {{ '%.2f'|format(row.sim_target) }}{% if row.sim_other is not none %} · so {{ '%.2f'|format(row.sim_other) }}{% endif %}{% endif %}">{{ row.start_ms|cue }}</span><span class="tx">{% if ext_generation and row.event_id %}{{ play(segment_id, ext_generation, row.start_ms|cue, event=row.event_id) }}{% else %}<span class="k sp">発話</span>{% endif %}<span class="spk{{ ' t' if row.role in ('target_sample', 'target_candidate') }}">{{ who_ }}</span>{{ row.body }}
+    {% if row.role == "target_sample" %}{{ ui.tag("参照", "a") }}{% endif %}{% if row.op and row.op != "standard" %}{{ ui.tag(OP.get(row.op, row.op)) }}{% endif %}{% if row.sample_flagged %}{{ ui.tag("サンプル品質異常", "w") }}{% endif %}{% if row.speaker_short %}{{ ui.tag("短発話で判定保留") }}{% elif row.speaker_uncertain %}{{ ui.tag("話者不確実") }}{% endif %}{% if row.asr_uncertain %}{{ ui.tag("認識不確実", "w") }}{% endif %}{% for m in row.review or [] %}{{ ui.tag(REVIEW.get(m, m), "w") }}{% endfor %}{% if row.overlap %}{{ ui.tag("重なり") }}{% endif %}{% if row.ambiguous %}{{ ui.tag("競合", "w") }}{% endif %}
+    {% for note in row.notes %}<small class="orig">{% if note.note_kind == "orig" %}元の標準cue#{{ note.cue_id }}：{% else %}判定メモ：{% endif %}{{ note.body }}</small>{% endfor %}</span></li>
+  {% elif row.kind == "comment" %}
+  <li class="lr rd" data-key="c{{ row.comment_id }}"><span class="t num"{% if row.absolute_at %} title="{{ row.absolute_at|dtms }}"{% endif %}>{{ row.start_ms|cue }}</span><span class="tx"><span class="k">コメント</span>{{ row.body }}{% if row.author is defined %}{{ au(row, false) }}{% endif %}{% if row.received_fallback %} {{ ui.tag("受信時刻を代用") }}{% endif %}</span></li>
+  {% else %}
+  <li class="lr rd" data-key="n{{ row.start_ms }}-{{ loop.index }}"><span class="t num">{{ row.start_ms|cue }}</span><span class="tx">{{ ui.tag("注記") }} {{ row.body }}{% if row.cue_id is not none %} <small class="num">cue#{{ row.cue_id }}</small>{% endif %}</span></li>
+  {% endif %}
+{% endfor %}</ol>
+{{ ui.pager(tl, lmq, page, pages, ext_total, size) }}
+{% elif ext_reason == "none" %}<div class="empty"><b>公開済みの拡張ASSはありません</b><span>「拡張ASS」の手順で対象話者のサンプルを選んで作成すると、ここで内容を確かめられます。</span></div>
+{% elif ext_reason == "unavailable" %}<div class="empty"><b>拡張ASSファイルを確認できません</b><span>管理しているファイルが見つからないか、別の内容に置き換わっています。概要で状態を確かめてください。</span></div>
+{% elif page > pages %}<div class="empty"><b>このページには字幕がありません</b><a class="btn sm" href="{{ tl }}?{{ qs(lmq, page=pages) }}">最後のページを表示</a></div>
+{% else %}<div class="empty"><b>条件に一致する字幕はありません</b><a class="btn sm" href="{{ tl }}?{{ qs(mq, seg=segment_id, view='extended') }}">条件を解除</a></div>{% endif %}
+
+{% else %}
+{# 標準（コメント＋発話＋欠損） #}
+<h2 class="sr-only">標準の字幕（{{ total|num }}件）{% if previewing %}・補正プレビュー（未保存 {{ preview_offset }} ms）{% endif %}</h2>
+{% if rows %}
+<ol class="rows{{ ' pick' if pick }}" aria-label="コメントと発話の時系列">{% for row in rows %}
+  {% if row.kind == "gap" %}
+  <li class="lr{{ '' if pick else ' rd' }} gap{{ ' now' if row.anchor }}" data-key="g-{{ row.gap_key }}"{% if row.anchor %} id="at"{% endif %}>{% if pick %}<span></span>{% endif %}<span class="t num"{% if row.absolute_at %} title="{{ row.absolute_at|dtms }}"{% endif %}>{{ row.start_ms|cue }}</span><span class="tx">{{ row.body }} <a class="btn sm sub" href="{{ tl }}?{{ qs(lmq, at=[0, row.start_ms - 5000]|max) }}#at" aria-label="{{ row.start_ms|cue }} の欠損の5秒前を見る">5秒前から</a></span></li>
+  {% else %}
+  {% set key %}{% if row.kind == "speech" %}s{{ row.cue_index }}{% else %}c{{ row.comment_id }}{% endif %}{% endset %}
+  {% set tip %}{% if row.absolute_at %}{{ row.absolute_at|dtms }}{% endif %}{% if row.kind == "comment" and row.posted_at and row.absolute_at and row.posted_at|dtms != row.absolute_at|dtms %}　投稿 {{ row.posted_at|dtms }}{% elif row.kind == "comment" and not row.posted_at and row.received_at %}　受信時刻（投稿時刻不明） {{ row.received_at|dtms }}{% endif %}{% if row.kind == "speech" %}　{{ row.start_ms|cue }}–{{ row.end_ms|cue }}（{{ "%.1f"|format(row.duration_ms / 1000) }}秒）{% if row.avg_logprob is not none %}　スコア {{ "%.2f"|format(row.avg_logprob) }}{% endif %}{% endif %}{% endset %}
+  <li class="lr{{ '' if pick else ' rd' }}{{ ' now' if row.anchor }}" data-key="{{ key }}"{% if row.anchor %} id="at"{% endif %}>
+    {% if pick %}<span>{% if row.kind == "speech" and speech_generation and (not row.other_speaker or row.auto_other) %}{% set excerpt = row.body|replace('\r', ' ')|replace('\n', ' ') %}<input type="checkbox" class="ck" data-sample-toggle="{{ segment_id }}" data-cue="{{ row.cue_index }}" data-gen="{{ speech_generation }}" data-start-ms="{{ row.start_ms }}" data-end-ms="{{ row.end_ms }}" data-duration-ms="{{ row.duration_ms }}" data-start-label="{{ row.start_ms|cue }}" data-end-label="{{ row.end_ms|cue }}" data-overlaps="{{ '1' if row.overlaps_other_cue else '0' }}" data-too-long="{{ '1' if row.too_long_for_sample else '0' }}" data-short="{{ '1' if row.short_for_sample else '0' }}" data-excerpt="{{ excerpt[:48] }}"{% if row.auto_other %} data-override-other{% endif %} aria-label="発話をサンプルの候補にする {{ row.start_ms|cue }}"{% if row.too_long_for_sample %} disabled title="30秒を超える発話はサンプルの対象外です"{% endif %}>{% endif %}</span>{% endif %}
+    <span class="t num"{% if tip|trim %} title="{{ tip|trim }}"{% endif %}>{{ row.start_ms|cue }}</span>
+    <span class="tx">{% if row.kind == "speech" %}{% if speech_generation %}{{ play(segment_id, speech_generation, row.start_ms|cue, cue=row.cue_index) }}{% else %}<span class="k sp">発話</span>{% endif %}{% else %}<span class="k">コメント</span>{% endif %}{{ row.body }}{% if row.kind == "comment" %}{{ au(row, not finishing) }}{% endif %}
+      {% if row.in_gap %}{{ ui.tag("時間が飛んだ区間（ファイル外）", "w") }}{% elif row.kind == "comment" and not row.in_file %}{{ ui.tag("ファイル外", "w") }}{% endif %}
+      {% if finishing and row.kind == "speech" %}{% for m in row.review or [] %}{{ ui.tag(REVIEW.get(m, m), "w") }}{% endfor %}{% if row.other_speaker %}{{ ui.tag("別の話者（" ~ row.other_speaker ~ "）", "w") }}{% else %}{% if row.too_long_for_sample %}{{ ui.tag("30秒より長い") }}{% endif %}{% if row.sample_recommended %}{{ ui.tag("サンプル向き", "a") }}{% endif %}{% endif %}{% if row.voice_blocked_pct %}{{ ui.tag("登録時の実測：声の混線（" ~ row.voice_blocked_pct ~ "%）", "w") }}{% endif %}{% if row.voice_suspect_pct %}{{ ui.tag(voice.suspect_labels[row.cue_index], "w") }}{% endif %}{% endif %}</span>
+  </li>
+  {% endif %}
+{% endfor %}</ol>
+{{ ui.pager(tl, lmq, page, pages, total, size) }}
+{% elif page > pages %}<div class="empty"><b>このページには字幕がありません</b><a class="btn sm" href="{{ tl }}?{{ qs(lmq, page=pages) }}">最後のページを表示</a></div>
+{% elif q or kind != "all" or tag != "all" %}<div class="empty"><b>条件に一致する字幕はありません</b><a class="btn sm" href="{{ tl }}?{{ qs(mq, seg=segment_id) }}">条件を解除</a></div>
+{% elif speech_reason == "needs_transcription" %}<div class="empty"><b>再文字起こしが必要です</b><span>概要の「区間と成果物」から文字起こしを再実行してください。</span></div>
+{% elif speech_reason == "not_generated" %}<div class="empty"><b>この区間に表示できるコメントはありません</b><span>文字起こしの結果はまだありません。</span></div>
+{% elif speech_reason == "unavailable" %}<div class="empty"><b>この区間に表示できるコメントはありません</b><span>文字起こしの結果を確認できませんでした。</span></div>
+{% else %}<div class="empty"><b>この区間に表示できる字幕はありません</b></div>{% endif %}
+{% endif %}

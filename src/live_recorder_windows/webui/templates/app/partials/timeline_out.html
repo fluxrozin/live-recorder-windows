@@ -1,0 +1,28 @@
+{% import "app/components/ui.html" as ui %}
+{# 出力：コメントSRT・音声SRTの出力と削除、ASS の状態。ファイルは録画フォルダに動画と同じ名前で置く。 #}
+{% set seg = segment %}
+{% set ext = extended_ass %}{% set pub = ext.published %}
+{% set TONE = {"ok": "ok", "part": "warn", "warn": "warn", "fail": "err", "err": "err", "run": "acc", "ext": "acc"} %}
+<h3 class="wh">区間{{ seg.segment_no }}の出力</h3>
+<ul class="outl">
+  {% for kind, name, label in [("srt", "comment", "コメントSRT"), ("speech", "speech", "音声SRT")] %}
+  {% set out = srt_output_cell(seg, kind) %}{% set path = seg[kind ~ "_path"] %}
+  <li data-srt-actions>
+    <span><b>{{ label }}</b>{% if path %}<small class="fn" title="{{ path|fname }}">{{ path|fname }}</small>{% endif %}</span>
+    {{ ui.badge(TONE.get(out.cls, "idle"), out.note or out.text) }}
+    <span class="acts">{% if seg.session_ended_at %}
+      <button type="button" class="btn sm" data-export-srt="{{ name }}" data-segment-id="{{ segment_id }}" aria-label="{{ label }}を{{ '再出力' if path else '出力' }}"{{ ' disabled' if kind == 'speech' and not seg.transcript_generation }}>{{ "再出力" if path else "出力" }}</button>
+      {% if path %}{% set generation = srt_generation(seg, kind) %}
+      {% call ui.menu(label ~ "のその他の操作", "srt-menu-" ~ name) %}<button type="button" class="danger" data-delete-srt="{{ name }}" data-segment-id="{{ segment_id }}" data-generation="{{ generation or '' }}" data-file="{{ path|fname }}" data-segment-no="{{ seg.segment_no }}"{% if not generation %} disabled title="ファイルの所有情報を確認できません"{% endif %}>削除…</button>{% endcall %}{% endif %}
+    {% else %}<small>録画の終了後に出力できます</small>{% endif %}</span>
+  </li>
+  {% endfor %}
+  {% set auto = pub.exists and pub.snapshot and pub.snapshot.auto_selection %}
+  <li>
+    <span><b>ASS</b>{% if seg.ass_path %}<small class="fn" title="{{ seg.ass_path|fname }}">{{ seg.ass_path|fname }}</small>{% endif %}</span>
+    {% if pub.exists %}{{ ui.badge("warn" if pub.needs_regen else "acc", "拡張" ~ ("・旧版" if pub.needs_regen else ("・部分版" if pub.kind == "partial" else ""))) }}{% elif seg.ass_path and seg.ass_kind == "standard" %}{{ ui.badge("ok", "標準") }}{% else %}{{ ui.badge("idle", seg.ass_state|ass) }}{% endif %}
+    <span class="acts"><a class="btn sm" href="{{ tl }}?{{ qs(lq, mode='finish', step='ext') }}">拡張ASSの手順</a></span>
+  </li>
+</ul>
+<p class="note">SRT は手動で出力したあとは、次に出力するまで自動では書き換えません。ASS は文字起こしとコメントの補正に合わせて作り直します。</p>
+<p class="ferr" data-notice="out" role="status"></p>

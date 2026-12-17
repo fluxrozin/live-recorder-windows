@@ -1,7 +1,6 @@
 """画面サーバー層（ゼロベース再設計 R1）：HTMLのページと部分更新（/partials/*）。
 
 JSON・SSE・業務の API は web.py のまま。ここは presenters が返す素のデータをテンプレートへ渡すだけにする。
-字幕（タイムライン）は S6 の後半まで旧ページ（web.py）を使う。
 """
 
 from __future__ import annotations
@@ -13,7 +12,7 @@ from fastapi.responses import HTMLResponse
 
 from ..recorder import SERVICE_LABEL
 from ..streamers import StreamerError, parse_instant_url
-from .presenters import detail, home, logs, recordings, search, settings, shell, streamers, system
+from .presenters import detail, home, logs, recordings, search, settings, shell, streamers, system, timeline
 
 PLACEHOLDERS: dict = {}
 
@@ -40,6 +39,8 @@ class Pages:
             "/partials/logs": self.partial_logs,
             "/recordings/{session_id}": self.recording_page,
             "/recordings/{session_id}/logs": self.recording_logs_page,
+            "/recordings/{session_id}/timeline": self.timeline_page,
+            "/partials/timeline/{session_id}": self.partial_timeline,
             "/partials/recordings/{session_id}": self.partial_recording,
             "/partials/recordings/{session_id}/head": self.partial_recording_head,
             "/partials/url-check": self.partial_url_check,
@@ -240,6 +241,40 @@ class Pages:
             return await self._removed(session_id, quiet=True)
         tab = request.query_params.get("tab") or "overview"
         return self.part("recording_head", h=detail.head(self.web, s), tab=tab if tab in ("overview", "timeline", "logs") else "overview")
+
+    # ------------------------------------------------------------ 録画の字幕（読む／仕上げる）
+    TL_PARTS = ("rows", "status", "steps", "read", "sync", "ext", "cands", "voice", "out")
+
+    async def timeline_page(self, session_id: str, request: Request):
+        s = await detail.load(self.web, session_id, files=False)
+        if s is None:
+            return self._gone()
+        model = await asyncio.to_thread(timeline.load, self.web, session_id, request, counts=True)
+        if model is None:
+            return self._gone()
+        side = None
+        if model["mode"] == "segment" and model["scr"]["mode"] == "read":
+            side = await asyncio.to_thread(timeline.read_side, self.web, session_id, model["segment_id"])
+        h = detail.head(self.web, s)
+        return self.page("timeline", "film", "録画", page_title=f"字幕 | {h['title']} | 録画", tab="timeline",
+                         s=s, h=h, side=side, steps=timeline.STEP_LABEL, **model)
+
+    async def partial_timeline(self, session_id: str, request: Request):
+        part = request.query_params.get("part") or "rows"
+        if part not in self.TL_PARTS:
+            return HTMLResponse("", status_code=422)
+        model = await asyncio.to_thread(timeline.load, self.web, session_id, request,
+                                        rows=part in ("rows", "sync", "read"), counts=part == "status")
+        if model is None:
+            return await self._removed(session_id, quiet=part != "rows")
+        if part == "rows":
+            return self.part("timeline_rows", **model)
+        if model["mode"] != "segment":
+            return HTMLResponse("")
+        side = None
+        if part == "read":
+            side = await asyncio.to_thread(timeline.read_side, self.web, session_id, model["segment_id"])
+        return self.part(f"timeline_{part}", side=side, steps=timeline.STEP_LABEL, **model)
 
     # ------------------------------------------------------------ 設定
     async def settings_page(self):

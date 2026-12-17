@@ -20,7 +20,7 @@ async function post(button, url, done, fail) {
   reread(["history", "speech", "dashboard"]);
 }
 
-function jobs() {
+export function jobs() {
   document.addEventListener("click", async (event) => {
     const b = event.target.closest("button");
     if (!b || b.disabled) return;

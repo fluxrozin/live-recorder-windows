@@ -1,0 +1,68 @@
+{% import "app/components/ui.html" as ui %}
+{# 仕上げるの右の列（いまの手順だけ）。入力や JS が組み立てる一覧は部分更新の外に置き、状態だけを部分更新する。 #}
+{% set step = scr.step %}
+{% set seg = segment %}
+{% set ext = extended_ass %}{% set pub = ext.published %}
+{% set multi = siblings|length > 1 %}
+{% if step == "sync" %}
+<form class="wb" id="sync-form" data-sync="{{ segment_id }}" aria-label="コメントの時刻補正">
+  <h3 class="wh">コメントの時刻補正<span data-sync-dirty{{ '' if previewing else ' hidden' }}>{{ ui.tag("未保存", "w") }}</span></h3>
+  <div class="fld"><label for="sync-offset">補正（ミリ秒）</label>
+    <div class="row"><input class="inp num" id="sync-offset" type="number" inputmode="numeric" step="1" min="-600000" max="600000" value="{{ preview_offset }}" data-base="{{ saved_offset }}" data-sync-offset aria-describedby="sync-help"><span class="muted">ms</span></div>
+  </div>
+  <div class="row">{% for d in (-100, -10, 10, 100) %}<button type="button" class="btn sm" data-offset-step="{{ d }}">{{ "%+d"|format(d) }}</button>{% endfor %}<button type="button" class="btn sm" data-offset-reset>0に戻す</button></div>
+  <p class="note" id="sync-help">＋で遅らせ、−で早めます。保存済みは {{ saved_offset|num }} ms。音声の時刻とファイルは変わりません。</p>
+  {% if timeline_shifts %}
+  <label class="ts"><input type="checkbox" data-use-timeline-shifts data-base-shifts="{{ '1' if saved_use_shifts else '0' }}"{{ ' checked' if preview_use_shifts }}><span class="tr" aria-hidden="true"></span><span class="tl">時間の飛びに合わせてコメントの時刻を補正する</span></label>
+  {% endif %}
+  <details class="fold" data-view-id="sync-basis"><summary>補正の根拠</summary>
+    <div data-region="tl-sync" data-src="{{ tlp }}?{{ qs(lq, part='sync') }}" data-on="speech history comments">{% include "app/partials/timeline_sync.html" %}</div>
+  </details>
+  <p class="ferr" data-notice="sync" role="status"></p>
+  <div class="wf"><button type="button" class="btn" data-preview-offset>プレビュー</button><button type="button" class="btn pri" data-save-offset{{ ' disabled' if not seg.session_ended_at }}>保存</button></div>
+</form>
+
+{% elif step == "ext" %}
+<div class="wb" data-sample-panel="{{ segment_id }}">
+  <div data-region="tl-ext" data-src="{{ tlp }}?{{ qs(lq, part='ext') }}" data-on="speech history comments streamers">{% include "app/partials/timeline_ext.html" %}</div>
+  <section aria-labelledby="smp-h">
+    <h3 class="wh" id="smp-h">参照サンプル<span class="num"><span data-sample-count>0 / 20</span>　<span data-sample-seconds>0</span>秒</span></h3>
+    <div class="pr" aria-hidden="true"><span class="bd"></span><i data-meter-fill></i></div>
+    <div class="note prl" aria-hidden="true"><span>0秒</span><span>推奨 10〜60秒・3〜5件</span><span>80秒</span></div>
+    <p class="note" data-sample-warn role="status" hidden></p>
+    <div class="row" data-auto-draft hidden>{{ ui.tag("編集中", "w") }}<button type="button" class="btn sm sub" data-reset-auto>公開版の自動選択に戻す</button></div>
+    <p class="note" data-sample-empty>左の発話にチェックを付けるか、候補から追加してください。</p>
+    <ul class="smpl" data-sample-list="ass" aria-label="拡張ASSの参照サンプル"></ul>
+    <label class="ts" data-overwrite-wrap{{ '' if ext.protected_existing_complete else ' hidden' }}><input type="checkbox" data-allow-partial-overwrite><span class="tr" aria-hidden="true"></span><span class="tl">区間{{ seg.segment_no }}の完全版を部分結果で上書き</span></label>
+  </section>
+  <section data-region="tl-cands" data-src="{{ tlp }}?{{ qs(lq, part='cands') }}" data-on="speech history comments streamers">{% include "app/partials/timeline_cands.html" %}</section>
+  <p class="ferr" data-notice="ext" role="status"></p>
+  <p class="note" data-cannot-reason hidden></p>
+</div>
+<div class="wf">
+  {% if multi %}<button type="button" class="btn" data-generate-extended-ass data-segment-no="{{ seg.segment_no }}" disabled>区間{{ seg.segment_no }}だけ</button>
+  <button type="button" class="btn pri" data-generate-extended-ass data-all-segments disabled>全{{ siblings|length }}区間を作成</button>
+  {% else %}<button type="button" class="btn pri" data-generate-extended-ass disabled>{{ "選んだサンプルで作り直す" if pub.exists else "選んだサンプルで作成" }}</button>{% endif %}
+  <button type="button" class="btn" data-cancel-extended-ass="{{ segment_id }}" hidden>生成を中止</button>
+  <button type="button" class="btn sub" data-sample-clear disabled>すべて外す</button>
+</div>
+
+{% elif step == "voice" %}
+<div class="wb" data-sample-panel="{{ segment_id }}">
+  <div data-region="tl-voice" data-src="{{ tlp }}?{{ qs(lq, part='voice') }}" data-on="speech history comments streamers">{% include "app/partials/timeline_voice.html" %}</div>
+  <section aria-labelledby="reg-h">
+    <h3 class="wh" id="reg-h">登録する発話<span class="num" data-voice-count>0件</span></h3>
+    <p class="note" data-sample-warn role="status" hidden></p>
+    <p class="note" data-sample-empty>左の発話にチェックを付けてください。登録できるのは、ここで試聴した発話だけです。</p>
+    <ul class="smpl" data-sample-list="voice" aria-label="配信者プロファイルに登録する発話"></ul>
+  </section>
+  <p class="ferr" data-notice="voice" role="status"></p>
+</div>
+<div class="wf">
+  <button type="button" class="btn pri" data-voice-register="{{ segment_id }}" disabled{{ '' if voice.profile_id and speech_generation else ' hidden' }}>登録</button>
+  <button type="button" class="btn sub" data-sample-clear disabled>すべて外す</button>
+</div>
+
+{% else %}
+<div class="wb" data-region="tl-out" data-src="{{ tlp }}?{{ qs(lq, part='out') }}" data-on="speech history comments">{% include "app/partials/timeline_out.html" %}</div>
+{% endif %}

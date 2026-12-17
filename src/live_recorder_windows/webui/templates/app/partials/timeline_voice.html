@@ -1,0 +1,19 @@
+{% import "app/components/ui.html" as ui %}
+{# 声の登録の先頭：配信者と声のプロファイルの状態、混線の検査。登録の条件（試聴済みだけ）は一覧の印とボタンの件数で示す。 #}
+<div class="vbox" data-voice-segment="{{ segment_id }}" data-voice-gen="{{ speech_generation or '' }}" data-voice-registered="{{ voice.registered_cues|join(',') }}" data-voice-blocked="{% for cue_id, pct in voice.blocked.items() %}{{ cue_id }}:{{ pct }}{{ ',' if not loop.last }}{% endfor %}" data-voice-suspect="{{ voice.suspect_labels|tojson|forceescape }}"{% if voice.profile_id %} data-voice-profile="{{ voice.profile_id }}" data-voice-name="{{ voice.profile_name }}"{% endif %}>
+  {% if not voice.streamer_id %}<p class="note">配信者一覧に無いアカウントのため、声を登録できません。</p>
+  {% elif not voice.profile_id %}<p class="note">配信者プロファイルが未設定です。<a class="btn sm" href="/streamers/{{ voice.streamer_id }}">配信者で設定</a></p>
+  {% else %}
+  {% set running = voice.job and voice.job.state == "running" %}
+  {% set checking = voice.overlap and voice.overlap.state == "running" %}
+  {% set ST = {"ready": ("acc", "利用可能"), "mismatch": ("warn", "要確認（モデル不一致）"), "building": ("warn", "構築中")} %}
+  <div class="exth"><b>{{ voice.profile_name }}</b>{{ ui.badge(*ST.get(voice.status.state, ("idle", "未登録"))) }}<span class="num muted">{{ voice.status.usable }}件</span>{% if voice.status.state != "ready" %}{{ ui.tag("あと " ~ (voice.status.required - voice.status.usable) ~ " 件", "w") }}{% endif %}<a class="btn sm sub push" href="/streamers/profiles/{{ voice.profile_id }}">配信者を開く</a></div>
+  {% if speech_generation %}
+  <div class="row"><button type="button" class="btn sm" data-voice-overlap="{{ segment_id }}"{{ ' disabled' if checking or running }}>声の混線を調べる</button>
+    {% if checking %}{{ ui.badge("acc", "調べています", True) }}
+    {% elif voice.overlap and voice.overlap.state == "failed" %}<span class="note">調べられませんでした：{{ voice.overlap.error }}</span>
+    {% elif voice.overlap and voice.overlap.state == "done" %}<span class="note num">疑い {{ voice.suspect|length }}件</span>{% endif %}
+    {% if voice.blocked %}{{ ui.tag("登録不可 " ~ voice.blocked|length ~ " 件", "w") }}{% endif %}</div>
+  {% endif %}
+  {% endif %}
+</div>

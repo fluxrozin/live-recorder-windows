@@ -1,0 +1,40 @@
+{% import "app/components/ui.html" as ui %}
+{# 拡張ASSの手順の先頭：公開版（作り方・信頼度・条件）、自動で作る、最新の試行と区間ごとの進み具合、削除。 #}
+{% set seg = segment %}
+{% set ext = extended_ass %}{% set pub = ext.published %}{% set att = ext.attempt %}
+{% set auto = pub.exists and pub.snapshot and pub.snapshot.auto_selection %}
+{% macro refs(snap) %}{% if snap and (snap.samples or snap.cue_ids) %}{% for s in (snap.samples or []) %}{% if not loop.first %}・{% endif %}{% if s.segment_no %}区間{{ s.segment_no }} {% endif %}cue#{{ s.cue_id }}{% else %}{% for cid in snap.cue_ids %}{% if not loop.first %}・{% endif %}cue#{{ cid }}{% endfor %}{% endfor %}{% else %}—{% endif %}{% endmacro %}
+<div class="exth">
+  <b>拡張ASS</b>
+  {% if pub.exists %}{{ ui.badge("warn" if pub.needs_regen else "acc", ("自動" if auto else ("手動" if pub.snapshot and pub.snapshot.selection_mode == "manual" else "公開")) ~ "・" ~ ("部分版" if pub.kind == "partial" else "完全版") ~ ("・旧版" if pub.needs_regen else "")) }}
+  {% if auto %}<span class="num score" title="登録音声との一致 {{ '%.1f'|format(auto.profile) }}・発話同士の一致 {{ '%.1f'|format(auto.pair) }}。低いほうを信頼度とします。本人である確率ではありません">{{ "%.1f"|format(auto.score) }} / 100</span>{% endif %}
+  {% set generation = extended_ass_generation(seg) %}
+  {% call ui.menu("拡張ASSのその他の操作", "ext-menu-" ~ segment_id) %}<button type="button" class="danger" data-delete-extended-ass="{{ segment_id }}" data-generation="{{ generation or '' }}"{% if not generation %} disabled title="ファイルの所有情報を確認できません"{% elif att.state in ("pending", "running") %} disabled title="待機中または生成中のため削除できません"{% endif %}>拡張ASSを削除…</button>{% endcall %}
+  {% else %}{{ ui.badge("idle", "公開版なし") }}{% endif %}
+</div>
+{% if pub.exists %}
+<dl class="kvl">
+  <dt>公開</dt><dd class="num">{{ pub.published_at|dt }}</dd>
+  <dt>参照</dt><dd class="num">{{ refs(pub.snapshot) }}</dd>
+  {% if pub.needs_regen %}<dt>注意</dt><dd>文字起こしやコメントの時刻補正が変わったため、いまの字幕と内容が違うことがあります。作り直してください。</dd>{% endif %}
+</dl>
+{% if multi_missing %}{% endif %}
+{% endif %}
+{% if ext_coverage.generated and ext_coverage.missing %}<p class="note">拡張ASSなし：{% for p in ext_coverage.missing %}区間{{ p.segment_no }}{{ "、" if not loop.last }}{% endfor %}</p>{% endif %}
+{% if ext.can_generate and not ext.session_active and seg.ass_state not in ("pending", "running") %}
+  {% if voice.status and voice.status.state == "ready" %}
+  {% set published = seg.ass_kind == "extended" and seg.ass_path %}{% set version = extended_ass_generation(seg) %}
+  <div class="row"><button type="button" class="btn sm" data-request-auto-ass="{{ seg.id }}" data-generation="{{ seg.transcript_generation }}" data-segment-no="{{ seg.segment_no }}" data-profile="{{ voice.profile_id }}" data-profile-version="{{ voice.profile_version }}" data-overwrite-generation="{{ version or '' }}"{% if published and not version %} disabled title="公開版の所有情報を確認できません"{% endif %}>{{ "自動で作り直す" if published else "自動で作成" }}</button><span class="note">登録した声から本人の発話を選びます</span></div>
+  {% elif voice.profile_id %}<p class="note">自動で作るには、声の登録があと <span class="num">{{ voice.status.required - voice.status.usable }}</span> 件必要です。</p>
+  {% elif voice.streamer_id %}<p class="note">配信者プロファイルが未設定です。<a href="/streamers/{{ voice.streamer_id }}">配信者で設定</a></p>{% endif %}
+{% endif %}
+{% if ext.protected_existing_complete %}<p class="note"><b>公開中：</b>完全版（{{ pub.published_at|dt }}）参照 {{ refs(pub.snapshot) }}</p>{% endif %}
+{% if att.error or att.state not in ("none", "completed") %}
+<p class="note"><b>{% if att.snapshot and att.snapshot.selection_mode == "auto" %}自動生成の{% endif %}最新の試行：</b>{{ att.state|ext_ass }}{% if att.updated_at %}（{{ att.updated_at|dt }}）{% endif %}　参照 {{ refs(att.snapshot) }}{% if ext.protected_existing_complete %}・<b>既存の完全版を保護しているため未公開</b>{% endif %}{% if att.error %}・理由：{{ att.error }}{% endif %}</p>
+{% endif %}
+{% if ext.session_active %}
+<ul class="extp" aria-label="区間ごとの拡張ASSの生成">{% for part in siblings if part.extended %}
+  <li><span>区間{{ part.segment_no }}</span>{{ ui.badge("acc" if part.extended == "running" else ("ok" if part.extended in ("completed", "partial") else ("err" if part.extended in ("failed", "blocked") else "idle")), part.extended|ext_ass, part.extended == "running") }}{% if part.extended == "running" and part.extended_at %}<small class="num" data-elapsed-from="{{ part.extended_at }}">—</small>{% endif %}</li>{% endfor %}
+</ul>
+{% endif %}
+{% if ext.sample_marks %}<ul hidden>{% for item in ext.sample_marks %}<li data-sample-issue="{{ item.segment_id }}:{{ item.cue_id }}" data-issue-label="公開版で{{ '除外' if item.excluded else '品質異常' }}：{{ item.reason }}"></li>{% endfor %}</ul>{% endif %}
