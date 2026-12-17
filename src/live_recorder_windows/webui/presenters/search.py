@@ -61,6 +61,10 @@ def model(web, request) -> dict:
     names = display_names(web)
     groups: list[dict] = []
     for h in hits:
+        if h["kind"] == "speech":
+            # 発話の投稿者欄はその配信の登録表示名と account（UI§11.5。話者の同定ではない）
+            name = who(names, h["platform"], h["account"])["name"]
+            h["author"] = {"name": name, "id": h["account"] if name != h["account"] else ""}
         if not groups or groups[-1]["session_id"] != h["session_id"]:
             row = info.get(h["session_id"])
             groups.append({

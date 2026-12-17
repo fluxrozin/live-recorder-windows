@@ -59,7 +59,9 @@ def test_session_activity_without_speech_counts_comments_only(tmp_path):
         assert [b["total"] for b in a["parts"][0]["bins"]] == [1, 4]
         client = TestClient(service.app, base_url="http://127.0.0.1:18272")
         html = client.get(f"/recordings/{SID}").text
-        assert "<span>コメント</span>" in html and "発話＋コメント" not in html
+        # 全区間で文字起こしを確認できないときは凡例を「コメント」にし、コメントだけで数えたことを注記する（UI§9.2）
+        assert '<span class="lg">コメント 少 ' in html and "発話＋コメント" not in html
+        assert "文字起こしの結果を確認できないため、コメントだけで数えています。" in html
         assert per_minute(3, None) is None and per_minute(0, 60_000) == 0
     finally:
         engine.dispose()
@@ -73,24 +75,27 @@ def test_recording_detail_shows_activity_and_timeline_jumps_to_position(tmp_path
         client = TestClient(service.app, base_url="http://127.0.0.1:18273")
         html = client.get(f"/recordings/{SID}").text
         for body in (html, client.get(f"/partials/recordings/{SID}").text):
-            assert "gaps-title" not in body
-            assert "コメントの盛り上がり" in body and "2.5 件/分" in body
-            assert "<span>発話＋コメント</span>" in body
+            assert 'id="gaps"' not in body
+            assert "コメントの盛り上がり" in body and "2.5件/分・4件/分" in body
             # 2026-12-16：各分は高さ一様のセルで、段階は色だけ。凡例も5つの同じ四角。
-            assert 'class="heat-cell heat-4" x="0" y="0" width="60000" height="28"' in body
-            assert 'class="heat-cell heat-3" x="60000" y="0" width="60000" height="28"' in body
-            assert '少 <i class="heat-0"></i><i class="heat-1"></i><i class="heat-2"></i><i class="heat-3"></i><i class="heat-4"></i> 多' in body
-            # 表と同じグリッドの中で、表→右の列→盛り上がりの順（1280px以上の配置はCSSのグリッドで決める）
-            grid = body[body.index('<div class="rec-grid">'):]
-            assert grid.index('id="files-title"') < grid.index('class="rec-side"') < grid.index('<section class="card activity-section"')
+            assert '<span class="lg">発話＋コメント 少 <i class="heat-0"></i><i class="heat-1"></i><i class="heat-2"></i><i class="heat-3"></i><i class="heat-4"></i> 多</span>' in body
+            assert '<rect class="heat-4" x="0.04" width="0.92" y="0" height="30"><title>00:00:00.000〜：発話 6／コメント 1／合計 7</title>' in body
+            assert '<rect class="heat-3" x="1.04" width="0.92" y="0" height="30">' in body
+            assert "コメントだけで数えています" not in body
+            # 区間と成果物の後に、取得の記録とコメント（盛り上がり）の右の列
+            assert body.index('id="files-title"') < body.index('id="facts-title"') < body.index('id="cmt-title"') < body.index('id="heat-title"')
+            # 帯は支援技術から隠し、同じ情報への経路として上位の表（タイムラインへのリンク）を置く
             assert f'/recordings/{SID}/timeline?seg={SEG}&amp;at=60000#at">00:01:00〜</a>' in body
-        assert "author=hanako&amp;author_mode=id_exact" in html and "匿名 2 件は含めない" in html
+            assert '<caption class="sr-only">盛り上がりの上位</caption>' in body
+        assert "author=hanako&amp;author_mode=id_exact" in html and "2人（匿名 2件）" in html
 
         page = client.get(f"/recordings/{SID}/timeline?seg={SEG}&at=60000&page_size=4").text
-        assert 'class="heat-cell heat-1"' in page and 'class="heat-cell heat-4"' in page
+        # 読むの右列の「コメントの密度」（青）：各分のコメント件数、押すとその位置
+        assert "コメントの密度（区間1）" in page and "：コメント 4</title>" in page
+        assert f"timeline?seg={SEG}&amp;page_size=4&amp;at=60000#at" in page
         # 発話6件とコメント1件が0〜59秒にあり、60秒以降の最初の行（65秒のコメント）は2ページ目
         assert 'id="at"' in page and "本文1" in page and "本文0" not in page
-        assert "5〜8 件目" in page
+        assert "11件・2 / 3ページ" in page
         assert client.get(f"/recordings/{SID}/timeline?seg={SEG}&at=-1").status_code == 422
     finally:
         engine.dispose()

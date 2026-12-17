@@ -13,7 +13,7 @@
       <li class="hit" data-key="{{ h.key }}">
         <a class="t num" href="{{ h.href }}" title="{{ h.when }}">{{ h.pos or h.where }}</a>
         {{ ui.tag("▶ 発話", "a") if h.kind == "speech" else ui.tag("コメント") }}
-        <span class="bd">{{ h.body }}{% if h.kind == "comment" %}{{ ui.author(h.author) }}{% endif %}</span>
+        <span class="bd">{{ h.body }}{% if h.author.name %}{{ ui.author(h.author) }}{% endif %}</span>
         <a class="btn sub sm" href="{{ h.href }}" aria-label="{{ h.pos or h.where }} の位置を開く">この位置へ</a>
       </li>
       {% endfor %}

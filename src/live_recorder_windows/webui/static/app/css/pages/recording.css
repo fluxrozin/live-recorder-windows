@@ -52,3 +52,12 @@
   .fsb li { width: 96px; }
   .fsb li::after { display: none; }
 }
+/* コメントの盛り上がり：同じ高さのセルの5段階（色だけ）。凡例は同じ配色の四角 */
+.dens.heat a:hover rect { opacity: .75; }
+.dens rect.heat-0, .dens a:hover rect.heat-0 { fill: var(--heat-0); } .hh i.heat-0 { background: var(--heat-0); }
+.dens rect.heat-1, .dens a:hover rect.heat-1 { fill: var(--heat-1); } .hh i.heat-1 { background: var(--heat-1); }
+.dens rect.heat-2, .dens a:hover rect.heat-2 { fill: var(--heat-2); } .hh i.heat-2 { background: var(--heat-2); }
+.dens rect.heat-3, .dens a:hover rect.heat-3 { fill: var(--heat-3); } .hh i.heat-3 { background: var(--heat-3); }
+.dens rect.heat-4, .dens a:hover rect.heat-4 { fill: var(--heat-4); } .hh i.heat-4 { background: var(--heat-4); }
+.hh { display: flex; align-items: center; gap: 8px; margin: 4px 0 6px; font-size: 13px; } .hh .lg { margin-left: auto; color: var(--sub); font-size: 12px; font-weight: 400; display: inline-flex; align-items: center; gap: 3px; }
+.hh .lg i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }

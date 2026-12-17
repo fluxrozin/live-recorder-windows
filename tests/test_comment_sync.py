@@ -179,43 +179,36 @@ def test_offset_only_refreshes_an_existing_export_and_detail_shows_editor(tmp_pa
         client = TestClient(service.app, base_url="http://127.0.0.1:18094")
         page = client.get(f"/partials/recordings/{session_id}")
         assert page.status_code == 200
-        assert "data-sync-offset=" not in page.text
-        assert f'href="/recordings/{session_id}/timeline?seg={first_id}"' in page.text
+        # 録画詳細の概要は補正の編集を持たない（字幕の仕上げるの時刻補正の手順に置く）。区間ごとに字幕を開く導線
+        assert "data-sync-offset" not in page.text
+        assert f'href="/recordings/{session_id}/timeline?seg={first_id}&amp;' in page.text
         assert "s001.mp4" in page.text
-        # 範囲外の件数は数値の帯のコメント欄（見出し側の部分更新）に出す（2026-12-15 AB 共通）
-        status = client.get(f"/partials/recordings/{session_id}?part=status").text
-        assert 'title="セッション全体の範囲外で、どの字幕にも入れていないコメント">範囲外 1</small>' in status
-        assert '<span class="matrix-seg">区間1</span>' in page.text
-        assert '<span class="matrix-seg">区間2</span>' in page.text
-        assert ">s1<" not in page.text
-        assert "書込み開始基準" not in page.text
-        assert "受信時刻" not in page.text
-        assert "媒体は書込期間より" not in page.text
-        # 旧字幕一覧は転送せずに廃止。録画の行は録画一覧、失敗の再試行はシステムに置く。
+        # 範囲外の件数はコメントの欄に出す
+        assert "<dt>範囲外</dt><dd class=\"num\">1件（どの字幕にも入れていません）</dd>" in page.text
+        assert ">区間1<" in page.text and ">区間2<" in page.text
+        assert "書込み開始基準" not in page.text and "受信時刻" not in page.text and "媒体は書込期間より" not in page.text
         for gone in ("/subtitles", "/partials/subtitles", f"/subtitles/{first_id}", f"/subtitles/session/{session_id}"):
-            assert client.get(gone).status_code == 404
+            assert client.get(gone).status_code == 404, gone
         listing = client.get("/recordings")
         assert listing.status_code == 200 and "demo" in listing.text and " cue" not in listing.text
-        assert 'id="retry-failed-speech"' not in client.get("/system").text  # 失敗0件では出さない
-        assert client.get("/search?q=本編").status_code == 200
+        assert 'data-retry-failed="speech"' not in client.get("/system").text and "retry-failed-speech" not in client.get("/system").text
         assert "本編" in client.get("/search?q=本編").text
-        viewer = client.get(f"/recordings/{session_id}/timeline?seg={first_id}")
+        viewer = client.get(f"/recordings/{session_id}/timeline?seg={first_id}&mode=finish&step=sync")
         assert viewer.status_code == 200
-        assert f'?seg={first_id}" aria-current="page">区間1</a>' in viewer.text
-        assert "書込み開始基準" in viewer.text
-        assert "受信時刻 1 件" in viewer.text
-        assert "媒体は書込期間より10.0秒短い" in viewer.text
-        assert 'data-sync-offset="' + first_id + '"' in viewer.text
-        assert 'data-base="5000"' in viewer.text
-        assert "開始前" in viewer.text and "ファイルに含まれません" not in viewer.text
-        assert '<span class="kind kind-comment">コメント</span>' in viewer.text and ">発話</option>" in viewer.text
-        # 行には投稿者名だけ、識別番号と @ID は選んだ行の右列（行内の隠れた詳細）に置く（2026-12-15 AB-1 lite）
-        assert '<div class="sub">視聴者</div>' in viewer.text
-        assert '<h2 class="num">comment#' in viewer.text and '<dd>視聴者 <span class="sub">@viewer</span></dd>' in viewer.text
-        assert "<td>音声</td>" not in viewer.text and ">音声</option>" not in viewer.text
-        assert "ツイキャスの投稿時刻は秒単位です。" in viewer.text
-        before = client.get(f"/partials/recordings/{session_id}/timeline?seg={first_id}&sync_offset_ms=-400")
-        assert before.status_code == 200 and "未保存の補正" in before.text
+        v = viewer.text
+        assert f'timeline?mode=finish&amp;step=sync&amp;seg={first_id}" aria-current="page">区間1' in v
+        assert "書込み開始基準" in v
+        assert "<dt>受信時刻</dt><dd class=\"num\">1 件（区間内）</dd>" in v
+        assert "媒体は書込期間より10.0秒短い" in v
+        assert f'data-sync="{first_id}"' in v and 'data-base="5000"' in v and 'id="sync-offset"' in v
+        assert "開始前" in v and "ファイルに含まれません" not in v
+        assert "ツイキャスの投稿時刻は秒単位です。" in v
+        read = client.get(f"/recordings/{session_id}/timeline?seg={first_id}").text
+        # 種別は「すべて／コメント／発話」のタブ（音声という種別は置かない）
+        assert "<td>音声</td>" not in read
+        assert "視聴者" in read and "comment#" not in read
+        before = client.get(f"/partials/timeline/{session_id}?seg={first_id}&sync_offset_ms=-400&part=rows")
+        assert before.status_code == 200 and "補正プレビュー（未保存 -400 ms）" in before.text
         with engine.connect() as connection:
             preview_offset = connection.execute(sa.select(segments.c.sync_offset_ms).where(segments.c.id == first_id)).scalar_one()
         assert preview_offset == 5_000
@@ -324,8 +317,9 @@ def test_cross_search_attributes_speech_to_the_registered_streamer(tmp_path):
         speech_hit = client.get("/search?q=おはよう")
         assert speech_hit.status_code == 200
         assert "おはよう発話" in speech_hit.text and "配信者A" in speech_hit.text and "@streamer-a" in speech_hit.text
-        assert f'href="/recordings/{session_id}/timeline?seg={segment_id}&amp;kind=speech' in speech_hit.text
-        assert '<span class="kind kind-speech">発話</span>' in speech_hit.text
+        # 発話は区間のタイムラインのその位置へ進む
+        assert f'href="/recordings/{session_id}/timeline?seg={segment_id}&amp;at=1000#at"' in speech_hit.text
+        assert '<span class="tag a">▶ 発話</span>' in speech_hit.text
         assert "こんにちはテスト" not in speech_hit.text
         partial = client.get("/partials/search?q=おはよう")
         assert partial.status_code == 200 and "おはよう発話" in partial.text and "配信者A" in partial.text
@@ -336,7 +330,7 @@ def test_cross_search_attributes_speech_to_the_registered_streamer(tmp_path):
         by_commenter = client.get("/search?author=花子").text
         assert "こんにちはテスト" in by_commenter
         assert "おはよう発話" not in by_commenter
-        assert '<span class="kind kind-speech">発話</span>' not in by_commenter
+        assert '<span class="tag a">▶ 発話</span>' not in by_commenter
         assert "こんにちはテスト" in client.get("/search?q=テスト").text
         assert "おはよう発話" not in client.get("/search?q=テスト").text
         mixed = client.get("/search").text
@@ -345,10 +339,11 @@ def test_cross_search_attributes_speech_to_the_registered_streamer(tmp_path):
         assert "おはよう発話" in client.get("/search?q=おはよう&date_from=2026-11-29&date_to=2026-11-29").text
         viewer = client.get(f"/recordings/{session_id}/timeline?seg={segment_id}")
         assert viewer.status_code == 200 and "おはよう発話" in viewer.text
-        # UI§8.1.1：見出しは「表示名 @ID」
-        assert '<h1>配信者A' in viewer.text and '@streamer-a' in viewer.text
+        # 見出し（Z3）：パンくずに登録の表示名、メタ行に @ID、題名は配信タイトル
+        head = viewer.text.split('<header class="crumb">')[1].split('</div>')[0]
+        assert '</span>配信者A</p>' in head and '<h1>live ' in head and '・@streamer-a' in head
         comments_only = client.get("/search?kind=comment").text
-        assert "こんにちはテスト" in comments_only and "おはよう発話" not in comments_only and '<span class="kind kind-speech">発話</span>' not in comments_only
+        assert "こんにちはテスト" in comments_only and "おはよう発話" not in comments_only and '<span class="tag a">▶ 発話</span>' not in comments_only
         speech_only = client.get("/search?kind=speech").text
         assert "おはよう発話" in speech_only and "ゲストの声" in speech_only and "こんにちはテスト" not in speech_only
         assert 'aria-current="page">発話</a>' in speech_only and "kind=speech" in speech_only
