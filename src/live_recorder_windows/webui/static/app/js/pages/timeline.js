@@ -633,16 +633,40 @@ function skips() {
 
 // ---------- 1100px以下の仕上げる：手順と作業パネルを時系列の上に置く ----------
 // CSS の order だけで入れ替えると Tab の順が見た目とずれるため、パネル（#work）の要素そのものを行の前へ移す。
-// 要素を作り直さないので、部分更新の領域・選択中の文字・入力中の値はそのまま残る。読むと2列表示は行が先。
+// 要素を作り直さないので、部分更新の領域・入力中の値は残る。移すとブラウザーがフォーカスと範囲選択を外すため、
+// 移す前に覚えて移した後に戻す（パネルの中のフォーカスと入力欄のカーソル位置、時系列やパネルで選んだ文字）。
+// moveBefore が使えるブラウザーはそれで移す（それでも範囲選択は外れるので同じく戻す）。読むと2列表示は行が先。
 const STACK = window.matchMedia("(max-width: 1100px)");
+function moveKeepingFocus(node, parent, ref) {
+  const a = document.activeElement;
+  const inside = a && a !== document.body && node.contains(a);
+  let caret = null;
+  try { if (inside && typeof a.selectionStart === "number") caret = [a.selectionStart, a.selectionEnd, a.selectionDirection || "none"]; } catch { /* 選択を持たない欄 */ }
+  const sel = getSelection();
+  const text = sel && sel.rangeCount && !sel.isCollapsed && sel.anchorNode && !sel.anchorNode.closest?.("input, textarea")
+    ? [sel.anchorNode, sel.anchorOffset, sel.focusNode, sel.focusOffset] : null;
+  let moved = false;
+  if (typeof parent.moveBefore === "function") {
+    try { parent.moveBefore(node, ref); moved = true; } catch { /* 挿し直しへ */ }
+  }
+  if (!moved) parent.insertBefore(node, ref);
+  if (inside && document.activeElement !== a) {
+    a.focus({ preventScroll: true });
+    if (caret) { try { a.setSelectionRange(...caret); } catch { /* 戻せない欄は位置を戻さない */ } }
+  }
+  if (text && text[0].isConnected && text[2].isConnected && sel.isCollapsed) {
+    try { sel.setBaseAndExtent(...text); } catch { /* 戻せなければそのまま */ }
+  }
+}
 function stackFinish() {
   const ws = $(".ws[data-finish]");
   const work = ws && $("#work", ws), list = ws && $("#tl-list", ws);
   if (!work || !list) return;
   const place = () => {
     const top = STACK.matches;
-    if (top && work.nextElementSibling !== list) list.before(work);
-    if (!top && list.nextElementSibling !== work) list.after(work);
+    // 位置が変わらないときは何もしない
+    if (top && work.nextElementSibling !== list) moveKeepingFocus(work, list.parentNode, list);
+    if (!top && list.nextElementSibling !== work) moveKeepingFocus(work, list.parentNode, list.nextSibling);
     ws.classList.toggle("top", top);
   };
   STACK.addEventListener("change", place);

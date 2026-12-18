@@ -642,6 +642,63 @@ def test_finish_panel_goes_above_rows_below_1100px_with_matching_tab_order(tmp_p
         engine.dispose()
 
 
+@pytest.mark.parametrize("native_move", [True, False], ids=["moveBefore", "reinsert"])
+def test_finish_panel_keeps_focus_when_the_width_crosses_1100px(tmp_path, browser_port, native_move):
+    """幅が1100pxの境目をまたいでパネルが移っても、パネルの中のフォーカスと入力中の値は同じ要素に残り、選んだ文字も外れない。
+    moveBefore のないブラウザー（挿し直し）でも、移した後にフォーカスを戻す。"""
+    from playwright.sync_api import expect, sync_playwright
+
+    service, engine, recording = _make_service(tmp_path, browser_port)
+    _seed_segment(engine, recording, srt_text=SAMPLE_SRT)
+    server, thread = _serve(service)
+    first = "(() => (document.getElementById('work').compareDocumentPosition(document.getElementById('tl-list')) & Node.DOCUMENT_POSITION_FOLLOWING) ? 'work' : 'rows')()"
+    try:
+        with sync_playwright() as p:
+            for options in ({"channel": "chrome"}, {"channel": "msedge"}, {}):
+                try:
+                    browser = p.chromium.launch(**options)
+                    break
+                except Exception:
+                    continue
+            else:
+                pytest.skip("No Playwright Chromium/Chrome/Edge browser available")
+            try:
+                page = browser.new_page(viewport={"width": 1024, "height": 860})
+                page.set_default_timeout(6000)
+                if not native_move:
+                    page.add_init_script("delete Element.prototype.moveBefore; delete Document.prototype.moveBefore;")
+                errors: list[str] = []
+                page.on("pageerror", lambda exc: errors.append(str(exc)))
+                page.goto(f"http://127.0.0.1:{browser_port}{TL}?seg={'b' * 32}&mode=finish&step=sync")
+                expect(page.locator("body[data-ready]")).to_have_count(1)
+                if native_move:
+                    assert page.evaluate("typeof Element.prototype.moveBefore") in ("function", "undefined")
+                else:
+                    assert page.evaluate("typeof Element.prototype.moveBefore") == "undefined"
+                offset = page.locator("[data-sync-offset]")
+                offset.fill("250")
+                offset.focus()
+                for width, want in ((1280, "rows"), (1024, "work"), (1101, "rows"), (1100, "work")):
+                    page.set_viewport_size({"width": width, "height": 860})
+                    page.wait_for_function(f"() => {first} === '{want}'")
+                    expect(offset).to_be_focused()
+                    expect(offset).to_have_value("250")
+                # 時系列で範囲選択した文字も、パネルが移ったあとに選んだまま残る
+                page.evaluate("() => { const r = document.createRange(); r.selectNodeContents(document.querySelector('#tl-list .lr')); const s = getSelection(); s.removeAllRanges(); s.addRange(r); }")
+                chosen = page.evaluate("() => getSelection().toString()")
+                assert chosen
+                page.set_viewport_size({"width": 1280, "height": 860})
+                page.wait_for_function(f"() => {first} === 'rows'")
+                assert page.evaluate("() => getSelection().toString()") == chosen
+                assert errors == []
+            finally:
+                browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        engine.dispose()
+
+
 def test_work_panel_puts_each_exclusion_reason_on_its_sample_card(tmp_path, browser_port):
     from playwright.sync_api import expect, sync_playwright
 
