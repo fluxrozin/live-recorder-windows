@@ -881,6 +881,7 @@ class Web:
         self.service = service
         self._config_lock = threading.Lock()
         self._credential_locks = {ref: asyncio.Lock() for ref in ALL_LABELS}
+        self._sync_saves: dict[str, asyncio.Event] = {}
         self._diagnostic_lock = asyncio.Lock()
         self._diagnostic_snapshot = None
         self._diagnostic_expires = 0.0
@@ -2823,7 +2824,11 @@ class Web:
         """応答喪失時の照合用。同じ参照名の保存中は完了を待ち、値は返さない。"""
         name = self.secret_name(ref)
         async with self._credential_locks[ref]:
-            return {"ref": ref, "state": self.service.secrets.state(name)}
+            try:
+                state = await asyncio.to_thread(self.service.secrets.checked_state, name)
+            except (OSError, UnicodeError, SecretUnavailable) as exc:
+                raise Rejected(503, "設定状態を確認できません。しばらくしてから再確認してください") from exc
+            return {"ref": ref, "state": state}
 
     async def api_secret_write(self, ref: str, request: Request):
         name = self.secret_name(ref)
@@ -3015,6 +3020,11 @@ class Web:
         except RuntimeError as exc:
             raise Rejected(409, _user_message(exc)) from None
 
+    async def wait_comment_sync(self, segment_id: str) -> None:
+        # ブラウザーの切断後も保存処理が続く。同じ区間の状態照合と次の保存は完了を待つ。
+        while pending := self._sync_saves.get(segment_id):
+            await pending.wait()
+
     async def api_save_comment_sync(self, segment_id: str, request: Request):
         if not SEGMENT_ID.fullmatch(segment_id):
             raise Rejected(404, "対象の区間が見つかりません")
@@ -3028,6 +3038,8 @@ class Web:
             raise Rejected(422, "時刻補正は -600000〜600000 ms の整数で指定してください")
         if any(value is not None and type(value) is not bool for value in (use_shifts, expected_use_shifts)):
             raise Rejected(422, "区分補正の有効指定は真偽値で指定してください")
+        await self.wait_comment_sync(segment_id)
+        self._sync_saves[segment_id] = asyncio.Event()
         try:
             return await asyncio.to_thread(
                 self.service.subtitles.save_comment_sync, segment_id,
@@ -3038,6 +3050,8 @@ class Web:
             raise Rejected(404, _user_message(exc)) from None
         except RuntimeError as exc:
             raise Rejected(409, _user_message(exc)) from None
+        finally:
+            self._sync_saves.pop(segment_id).set()
 
     async def api_regen_speech(self, segment_id: str, request: Request):
         if not SEGMENT_ID.fullmatch(segment_id):

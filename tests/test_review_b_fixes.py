@@ -571,6 +571,109 @@ def test_sync_ignores_status_requested_before_save(review_page):
     expect(page.locator("#sync-help")).to_contain_text("1,200 ms")
 
 
+@pytest.mark.parametrize("failure", ["lost", "truncated", "unavailable", "conflict"])
+def test_sync_reconciles_before_another_save(review_page, failure):
+    from playwright.sync_api import expect
+
+    page = review_page
+    sid = ui_fixture.STRESS_SESSION
+    page.goto(f"/recordings/{sid}/timeline?seg={sid}&mode=finish&step=sync", wait_until="networkidle")
+    status = re.compile(r"/partials/timeline/.*[?&]part=status(&|$)")
+    writes = []
+
+    def intercept_save(route):
+        writes.append(route.request.post_data_json)
+        if len(writes) > 1:
+            route.continue_()
+        elif failure == "unavailable":
+            route.fulfill(status=503, json={})
+        elif failure == "conflict":
+            route.fulfill(status=409, json={"error": {"message": "別の操作で変更されました"}})
+        else:
+            assert route.fetch().json()["saved"]
+            if failure == "lost":
+                route.abort()
+            else:
+                route.fulfill(status=200, content_type="application/json", body='{"saved":')
+
+    page.route("**/comment-sync", intercept_save)
+    page.route(status, lambda route: route.fulfill(status=503))
+    offset = page.locator("#sync-offset")
+    save = page.locator("[data-save-offset]")
+    note = page.locator('[data-notice="sync"]')
+    shifts = page.locator("[data-use-timeline-shifts]")
+    offset.fill("1200")
+    shifts.press("Space")
+    selected = shifts.is_checked()
+    with page.expect_response(lambda r: r.status == 503 and status.search(r.url)):
+        save.click()
+    if failure == "conflict":
+        expect(note).to_contain_text("別の操作")
+    else:
+        expect(note).to_contain_text("未確認")
+    expect(save).to_be_disabled()
+    save.evaluate("button => button.click()")
+    assert len(writes) == 1
+    if failure == "lost":
+        offset.fill("2400")  # 再照合を待つ間の編集は残す
+    page.unroute(status)
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    expect(save).to_be_enabled()
+    saved = failure in ("lost", "truncated")
+    expect(offset).to_have_attribute("data-base", "1200" if saved else "0")
+    expect(offset).to_have_value("2400" if failure == "lost" else "1200")
+    expect(shifts).to_have_attribute("data-base-shifts", str(int(selected if saved else not selected)))
+    assert shifts.is_checked() == selected
+    expect(page.locator("#sync-help")).to_contain_text("1,200 ms" if saved else "0 ms")
+    assert len(writes) == 1
+    offset.fill("2600")
+    with page.expect_response("**/comment-sync") as result:
+        save.click()
+    assert result.value.ok and writes[-1]["expected_sync_offset_ms"] == (1200 if saved else 0)
+    expect(offset).to_have_attribute("data-base", "2600")
+
+
+def test_sync_status_waits_for_save_after_browser_disconnect(review_page, monkeypatch):
+    from playwright.sync_api import expect
+
+    from live_recorder_windows.subtitles import SubtitlePipeline
+
+    started, release = threading.Event(), threading.Event()
+    original = SubtitlePipeline.save_comment_sync
+
+    def delayed_save(self, *args, **kwargs):
+        started.set()
+        assert release.wait(10)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(SubtitlePipeline, "save_comment_sync", delayed_save)
+    page = review_page
+    sid = ui_fixture.STRESS_SESSION
+    page.goto(f"/recordings/{sid}/timeline?seg={sid}&mode=finish&step=sync", wait_until="networkidle")
+    page.evaluate("""() => {
+        const send = window.fetch.bind(window);
+        window.syncAbort = new AbortController();
+        window.fetch = (url, options) => send(url, String(url).endsWith('/comment-sync')
+            ? {...options, signal: window.syncAbort.signal} : options);
+    }""")
+    status = re.compile(r"/partials/timeline/.*[?&]part=status(&|$)")
+    timer = threading.Timer(1.0, release.set)
+    try:
+        page.locator("#sync-offset").fill("1200")
+        page.locator("[data-save-offset]").click()
+        assert started.wait(3)
+        with page.expect_response(status) as check:
+            with page.expect_request(status):
+                page.evaluate("window.syncAbort.abort()")
+            timer.start()
+        assert 'data-saved-offset="1200"' in check.value.text()
+        expect(page.locator("#sync-offset")).to_have_attribute("data-base", "1200")
+        expect(page.locator("[data-save-offset]")).to_be_enabled()
+    finally:
+        release.set()
+        timer.cancel()
+
+
 def test_sync_help_tracks_save_and_other_tab(review_page):
     from playwright.sync_api import expect
 

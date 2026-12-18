@@ -6,6 +6,7 @@ from ... import settings_meta as meta
 from ...secrets_env import LABELS, SPEECH_LABELS
 
 SECRET_TEXT = {
+    "unverified": "変更結果は未確認です。設定状態を再確認してください",
     "unset": "未登録", "stored": "登録済み（値は表示しません）",
     "environment": "環境変数で設定済み（画面からは変えられません）",
     "unreadable": "復号できません（別のWindowsユーザー・PCで保存された値です。再入力してください）",

@@ -53,11 +53,12 @@
         <div class="scard" data-secret="{{ s.ref }}" data-label="{{ s.label }}">
           <div class="s-t"><div class="nm">{{ s.label }}</div><div class="ferr" data-secret-err role="alert"></div></div>
           <div class="ctl">
-            {{ ui.badge("ok" if s.state == "stored" else ("warn" if s.state == "unreadable" else ("acc" if s.locked else "idle")), s.text) }}
+            {% set pending = s.state == "unverified" %}
+            {{ ui.badge("ok" if s.state == "stored" else ("warn" if pending or s.state == "unreadable" else ("acc" if s.locked else "idle")), s.text) }}
             {% if not s.locked %}
-            <button type="button" class="btn sm{{ ' pri' if not s.stored }}" data-secret-set="{{ s.ref }}">{{ "置き換える…" if s.stored else "登録…" }}</button>
-            <button type="button" class="btn sm dng" data-secret-delete="{{ s.ref }}"{{ ' hidden' if not s.stored }}>削除…</button>
-            <button type="button" class="btn sm" data-secret-check hidden>設定状態を再確認</button>
+            <button type="button" class="btn sm{{ ' pri' if not s.stored }}" data-secret-set="{{ s.ref }}"{{ ' disabled' if pending }}>{{ "置き換える…" if s.stored else "登録…" }}</button>
+            <button type="button" class="btn sm dng" data-secret-delete="{{ s.ref }}"{{ ' disabled' if pending }}{{ ' hidden' if not s.stored }}>削除…</button>
+            <button type="button" class="btn sm" data-secret-check{{ ' hidden' if not pending }}>設定状態を再確認</button>
             {% endif %}
           </div>
         </div>

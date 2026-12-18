@@ -3,7 +3,7 @@
 // 意味は旧 app.js の字幕ビューワーを移したもの。API は変えない。
 import * as back from "../components/back.js";
 import * as filters from "../components/filters.js";
-import { api, errorText, toast } from "../core/actions.js";
+import { api, errorText, toast, unclear } from "../core/actions.js";
 import { confirmAction, openDialog } from "../core/interaction.js";
 import * as regions from "../core/regions.js";
 import { jobs } from "./recording.js";
@@ -370,6 +370,7 @@ async function generate(button, m) {
 // ---------- コメントの時刻補正（プレビューは時系列だけを差し替え、保存は期待値つき） ----------
 const SYNC_RE = /^-?\d+$/;
 let syncDraft = null; // { base, baseShifts }：編集を始めた時点の保存値
+let syncCheck = null; // 結果未確認または競合。保存後に同じ区間の状態を取得するまで再送しない。
 function offsetField() { return $("[data-sync-offset]"); }
 function shiftsBox() { return $("[data-use-timeline-shifts]"); }
 function readOffset() {
@@ -421,7 +422,7 @@ async function previewOffset(button) {
 async function saveOffset(button) {
   const m = meta(), f = offsetField(), box = shiftsBox();
   const offset = readOffset();
-  if (!m || !f) return;
+  if (!m || !f || syncCheck || button.disabled || m.segmentId !== $("#sync-form").dataset.sync) return;
   if (offset === null) { toast("時刻補正は -600000〜600000 の整数ミリ秒で指定してください", true); return; }
   const saved = m.savedOffset, savedShifts = box ? m.savedShifts : null;
   if (syncDraft && (syncDraft.base !== saved || (box && syncDraft.baseShifts !== savedShifts))) {
@@ -439,9 +440,18 @@ async function saveOffset(button) {
   let r = null;
   try { r = await api("POST", `/api/v1/segments/${encodeURIComponent(m.segmentId)}/comment-sync`, payload); } catch { /* 下で扱う */ }
   delete button.dataset.actionRunning;
+  const confirmed = r?.ok && r.json?.saved === true && r.json.segment_id === m.segmentId &&
+    r.json.sync_offset_ms === offset && (!box || r.json.timeline_shift_enabled === payload.use_timeline_shifts);
+  if (unclear(r) || (r.ok && !confirmed) || r.status === 409) {
+    const conflict = r?.status === 409 ? errorText(r) : "";
+    syncCheck = { payload, conflict };
+    const message = conflict || "時刻補正の保存結果は未確認です。";
+    notice("sync", message + " 現在の保存値を確認しています。");
+    reread();
+    return;
+  }
   button.disabled = !m.canSave;
-  if (!r) { notice("sync", "時刻補正の保存結果は未確認です。"); reread(["speech", "history"]); return; }
-  if (r.ok && r.json?.saved === true) {
+  if (confirmed) {
     const savedMeta = $("[data-tl-meta]").dataset;
     savedMeta.savedOffset = f.dataset.base = String(offset);
     $("[data-saved-ms]").textContent = offset.toLocaleString("ja-JP");
@@ -455,8 +465,8 @@ async function saveOffset(button) {
       toast(`時刻補正を保存しました${extra}。コメントSRTの再出力が必要です。${r.json.sibling_failures?.length ? "概要で該当区間を確かめてください。" : (r.json.error || "")}`, true);
     } else toast(`時刻補正を保存しました${extra}`);
   } else {
-    notice("sync", r.ok ? "時刻補正を保存できませんでした。" : errorText(r));
-    toast(r.ok ? "時刻補正を保存できませんでした" : errorText(r), true);
+    notice("sync", errorText(r));
+    toast(errorText(r), true);
   }
   paintDirty();
   reread(["speech", "history"]);
@@ -485,11 +495,24 @@ function sync() {
   regions.onPatched((name) => {
     if (name !== "tl-status") return;
     const m = meta(), f = offsetField(), box = shiftsBox();
-    if (!m || !f) return;
+    if (!m || !f || m.segmentId !== form.dataset.sync || !Number.isSafeInteger(m.savedOffset)) return;
     const save = $("[data-save-offset]");
-    if (save && !save.hasAttribute("data-action-running")) save.disabled = !m.canSave;
-    if (String(m.savedOffset) === f.dataset.base && (!box || m.savedShifts === (box.dataset.baseShifts === "1"))) return;
-    if (!syncDraft) {
+    if (!save || save.hasAttribute("data-action-running")) return;
+    save.disabled = !m.canSave;
+    const unchanged = String(m.savedOffset) === f.dataset.base && (!box || m.savedShifts === (box.dataset.baseShifts === "1"));
+    if (syncCheck) {
+      const { payload, conflict } = syncCheck;
+      syncCheck = null;
+      const matches = payload.sync_offset_ms === m.savedOffset && (!box || payload.use_timeline_shifts === m.savedShifts);
+      if (!conflict && matches) {
+        // 応答を待つ間の再編集を残し、次回の期待値だけ最新にする。
+        syncDraft = null;
+        if (readOffset() === m.savedOffset && (!box || box.checked === m.savedShifts)) applyPreview(null, null);
+      }
+      const current = `現在の保存値は ${m.savedOffset} ms${box ? `（時間の飛びの補正：${m.savedShifts ? "有効" : "無効"}）` : ""} です。`;
+      notice("sync", `${conflict || "直前の保存結果は未確認です。"} ${current}`);
+    } else if (unchanged) return;
+    else if (!syncDraft) {
       f.value = String(m.savedOffset);
       if (box) box.checked = m.savedShifts;
     } else notice("sync", `保存値が ${m.savedOffset} ms${box ? `（時間の飛びの補正：${m.savedShifts ? "有効" : "無効"}）` : ""} に変わりました。`);

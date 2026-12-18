@@ -95,6 +95,7 @@ function restoreFocus(el, key) {
   const matches = focusMatches(el, key);
   let target = matches.length === 1 ? matches[0] : null;
   if (!target && !matches.length && key.kind !== "href") target = el.querySelector("h1[id], h2[id], h3[id]");
+  if (!target && !matches.length && key.name === "data-handle") target = document.querySelector("#main h1");
   if (!target) return;
   if (!matches.includes(target)) target.tabIndex = -1;
   target.focus({ preventScroll: true });

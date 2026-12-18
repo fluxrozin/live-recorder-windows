@@ -992,7 +992,8 @@ def test_custom_order_mode_succeeds_on_legacy_config_toml(tmp_path):
         engine.dispose()
 
 
-def test_streamers_click_then_multiple_arrow_keys_reorder(tmp_path, browser_port):
+@pytest.mark.parametrize("explicit_save", [False, True], ids=["handle", "save-button"])
+def test_streamers_click_then_multiple_arrow_keys_reorder(tmp_path, browser_port, explicit_save):
     """ハンドルをクリック選択した後も矢印キーを複数回連続入力して Enter で確定できる。"""
     import asyncio
 
@@ -1083,7 +1084,9 @@ def test_streamers_click_then_multiple_arrow_keys_reorder(tmp_path, browser_port
                 page.route("**/partials/streamers*", lambda route: route.fulfill(status=503))
                 first_handle.press("Space")
                 first_handle.press("ArrowUp")
-                first_handle.press("Enter")
+                if explicit_save:
+                    page.locator("#reorder-save").focus()
+                page.keyboard.press("Enter")
                 expect(page.locator("#reorder-hint")).to_contain_text("未確認")
                 expect(page.locator("html")).to_have_attribute("data-stale", "true")
                 expect(first_handle).to_be_focused()
@@ -1103,22 +1106,40 @@ def test_streamers_click_then_multiple_arrow_keys_reorder(tmp_path, browser_port
                 expect(page.locator("#reorder-save")).to_be_enabled()
                 first_handle.press("Escape")
 
-                # 版競合への応答を待つ間に検索へ移ったら、一覧の復帰でフォーカスを奪わない。
+                # 版競合でも明示保存からハンドルへ戻す。待機中に検索へ移ったら奪わない。
                 search = page.locator("#sf-q")
 
                 def conflict(route):
-                    search.focus()
+                    if not explicit_save:
+                        search.focus()
                     route.fulfill(status=409, json={"error": {"message": "別の画面で順序が変更されました"}})
 
                 page.unroute("**/api/v1/streamers/order")
                 page.route("**/api/v1/streamers/order", conflict)
                 first_handle.press("Space")
                 page.keyboard.press("ArrowUp")
+                if explicit_save:
+                    page.locator("#reorder-save").focus()
                 with page.expect_response("**/api/v1/streamers/order") as rejected:
                     page.keyboard.press("Enter")
                 assert rejected.value.status == 409
                 expect(page.locator("#reorder-save")).to_be_hidden()
-                expect(search).to_be_focused()
+                expect(first_handle if explicit_save else search).to_be_focused()
+
+                if explicit_save:
+                    # 照合前に対象が消えた場合、別の配信者の操作へは移さない。
+                    from live_recorder_windows.streamers import archive_streamer
+
+                    def removed(route):
+                        archive_streamer(engine, s1["id"])
+                        route.fulfill(status=409, json={"error": {"message": "一覧が変更されました"}})
+
+                    page.route("**/api/v1/streamers/order", removed, times=1)
+                    first_handle.press("Space")
+                    page.keyboard.press("ArrowUp")
+                    page.locator("#reorder-save").press("Enter")
+                    expect(first_handle).to_have_count(0)
+                    expect(page.locator("#main h1")).to_be_focused()
             finally:
                 browser.close()
     finally:

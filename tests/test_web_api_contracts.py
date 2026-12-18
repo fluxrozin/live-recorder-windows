@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import socket
 from datetime import UTC, datetime
 from pathlib import Path
@@ -360,3 +361,41 @@ def test_unknown_credential_reference_is_not_found(web):
     assert web.client.get("/api/v1/credentials/not_a_real_ref/state").status_code == 404
     assert web.client.put("/api/v1/credentials/not_a_real_ref", json={"value": "x"}, headers=web.h).status_code == 404
     assert web.client.delete("/api/v1/credentials/not_a_real_ref", headers=web.h).status_code == 404
+
+
+def test_credential_readback_failure_after_replace(web, monkeypatch):
+    ref = "twitcasting_client_id_env"
+    name = web.settings["credentials"][ref]
+    monkeypatch.delenv(name, raising=False)
+    endpoint = f"/api/v1/credentials/{ref}"
+    path = web.secrets.path
+    replace = os.replace
+    read = Path.read_text
+    blocked = False
+
+    def after_replace(src, dst, **kwargs):
+        nonlocal blocked
+        replace(src, dst, **kwargs)
+        if Path(dst) == path:
+            blocked = True
+
+    def fail_read(file, *args, **kwargs):
+        if file == path and blocked:
+            raise PermissionError("synthetic readback failure")
+        return read(file, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", after_replace)
+    monkeypatch.setattr(Path, "read_text", fail_read)
+    for method, state in (("PUT", "stored"), ("DELETE", "unset")):
+        body = {"json": {"value": "fake-readback"}} if method == "PUT" else {}
+        response = web.client.request(method, endpoint, headers=web.h, **body)
+        assert blocked and response.status_code == 503
+        assert web.client.get(endpoint + "/state").status_code == 503
+        assert web.client.get("/api/v1/credentials/hf_token_env/state").status_code == 200
+        html = web.client.get("/settings").text
+        assert "fake-readback" not in html
+        assert f'data-secret-set="{ref}" disabled' in html
+        assert web.client.delete(endpoint, headers=web.h).status_code == 503
+        blocked = False
+        assert web.client.get(endpoint + "/state").json() == {"ref": ref, "state": state}
+        assert web.secrets.get(name) is None  # 稼働中の実効値は変わらない

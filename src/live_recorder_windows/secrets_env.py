@@ -129,6 +129,7 @@ class Secrets:
     def __init__(self, root: Path):
         self.path = checked_local_path(root / ".env")
         self._write_lock = threading.Lock()  # 同じプロセス内の保存・削除は順に処理する（ファイルロックは待たない）
+        self._pending_read: set[str] = set()
         self.reload()
         self._encrypt_plaintext()
         self.stored = self._saved.copy()
@@ -137,17 +138,37 @@ class Secrets:
         return os.environ.get(name) or self.stored.get(name) or None
 
     def state(self, name: str) -> str:
-        """unset / stored / environment / unreadable のいずれか（値は返さない）。"""
+        """値は返さず、置換後の読み戻しが未完なら以前の状態も返さない。"""
         if os.environ.get(name):
             return "environment"
+        if name in self._pending_read:
+            return "unverified"
         if name in self._unreadable:
             return "unreadable"
         return "stored" if self._saved.get(name) else "unset"
 
     def reload(self) -> None:
-        raw = _parse(self.path.read_text(encoding="utf-8")) if self.path.is_file() else {}
+        with self._write_lock:
+            self._read_saved()
+
+    def _read_saved(self) -> None:
+        try:
+            raw = _parse(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            if self._pending_read:
+                raise
+            raw = {}
+        saved, unreadable = self._decrypt(raw)
         self._raw = raw
-        self._saved, self._unreadable = self._decrypt(raw)
+        self._saved, self._unreadable = saved, unreadable
+        self._pending_read.clear()
+
+    def checked_state(self, name: str) -> str:
+        """書込側の状態だけを再照合する。起動時の実効値は維持する。"""
+        with self._write_lock:
+            if name in self._pending_read:
+                self._read_saved()
+            return self.state(name)
 
     @staticmethod
     def _decrypt(raw: dict[str, str]) -> tuple[dict[str, str], set[str]]:
@@ -187,14 +208,16 @@ class Secrets:
         def transform(key: str, stored: str) -> str | None:
             return sealed if key == name else stored
 
-        self._rewrite(transform, ensure=name if sealed is not None else None)
+        self._rewrite(transform, changed=name, ensure=name if sealed is not None else None)
 
-    def _rewrite(self, transform, ensure: str | None = None) -> None:
+    def _rewrite(self, transform, *, changed: str | None = None, ensure: str | None = None) -> None:
         """各秘密行を transform(name, stored) で置き換える（None なら行を消す）。未知行と順序は保つ。"""
         lock = self.path.with_name(".env.lock")
         lock.touch(exist_ok=True)
         with self._write_lock, exclusive(lock):
-            lines = self.path.read_text(encoding="utf-8").splitlines() if self.path.is_file() else []
+            if changed in self._pending_read:
+                raise SecretUnavailable("変更後の設定状態を再確認してください")
+            lines = self.path.read_text(encoding="utf-8").splitlines() if self._pending_read or self.path.is_file() else []
             kept: list[str] = []
             seen = False
             for line in lines:
@@ -226,8 +249,12 @@ class Secrets:
             except BaseException:
                 temporary.unlink(missing_ok=True)
                 raise
-            self._raw = _parse(self.path.read_text(encoding="utf-8"))
-            self._saved, self._unreadable = self._decrypt(self._raw)
+            if changed is not None:
+                self._pending_read.add(changed)
+            try:
+                self._read_saved()
+            except (OSError, UnicodeError) as exc:
+                raise SecretUnavailable("変更後の設定状態を確認できません") from exc
 
 
 def _owner_only(path: Path) -> None:

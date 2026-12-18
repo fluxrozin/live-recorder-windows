@@ -110,6 +110,8 @@ export async function commit() {
   if (r.status !== "editing") return;
   if (!r.draft.some((id, i) => id !== r.committed[i])) { cancel(); return; }
   const focusId = r.activeId;
+  // 明示保存ボタンを無効化する前に、移動した行へ操作位置を戻す。
+  if (document.activeElement === $("#reorder-save")) $(`[data-handle="${focusId}"]`)?.focus();
   r.status = "saving";
   sync();
   let result;

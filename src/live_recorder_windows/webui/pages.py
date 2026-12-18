@@ -258,6 +258,8 @@ class Pages:
         part = request.query_params.get("part") or "rows"
         if part not in self.TL_PARTS:
             return HTMLResponse("", status_code=422)
+        if part == "status":
+            await self.web.wait_comment_sync(request.query_params.get("seg", ""))
         model = await asyncio.to_thread(timeline.load, self.web, session_id, request,
                                         rows=part in ("rows", "sync", "read"), counts=part == "status")
         if model is None:
