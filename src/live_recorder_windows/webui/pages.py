@@ -59,9 +59,7 @@ class Pages:
         url = body["url"].strip()
         check = None
         available, reason = self.web.recorder.availability()
-        if url and not available:
-            check = {"unavailable": reason or "いまは録画を開始できません"}
-        elif url:
+        if url:
             rec = self.web.recorder
             try:
                 platform, account, _ = parse_instant_url(url, dedicated=rec.target.dedicated)
@@ -71,9 +69,11 @@ class Pages:
                 names = await asyncio.to_thread(recordings.display_names, self.web)
                 with rec.lock:
                     live = next((s for s in rec.active.values() if s.platform == platform and s.account == account), None)
-                check = {"service": SERVICE_LABEL.get(platform, platform), "account": account,
+                check = {"target": f"{platform}:{account}", "service": SERVICE_LABEL.get(platform, platform), "account": account,
                          "registered": (platform, account) in names, "name": names.get((platform, account)) or "",
                          "live": live.id if live else "", "stopping": bool(live and live.stopping)}
+                if not available and not live:
+                    check["unavailable"] = reason or "いまは録画を開始できません"
         return self.web.render("app/partials/url_check.html", check=check)
 
     # ------------------------------------------------------------ 共通

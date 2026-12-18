@@ -57,6 +57,7 @@
             {% if not s.locked %}
             <button type="button" class="btn sm{{ ' pri' if not s.stored }}" data-secret-set="{{ s.ref }}">{{ "置き換える…" if s.stored else "登録…" }}</button>
             <button type="button" class="btn sm dng" data-secret-delete="{{ s.ref }}"{{ ' hidden' if not s.stored }}>削除…</button>
+            <button type="button" class="btn sm" data-secret-check hidden>設定状態を再確認</button>
             {% endif %}
           </div>
         </div>

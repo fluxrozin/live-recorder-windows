@@ -79,25 +79,34 @@ export function start() {
 }
 
 // ---------- URL から録画（サイドバーのダイアログとホームの入力欄が同じ処理を使う） ----------
-// 開始結果が不明なときは同じ要求を照会する。ホームとダイアログの双方で新規送信を止める。
+// 同じ対象の未確認要求はホームとダイアログで共有する。URLの原文は保持しない。
 function instantRecording() {
   const dialog = $("#url-dialog");
   const box = $("#url-check");
   const forms = [$("#url-form"), $("#instant-form")].filter(Boolean);
-  let pending = null;
+  const pending = new Map(); // サーバーが正規化したサービス・配信者 → 要求ID
+  const targets = new Map();
   let busy = false;
   let timer, seq = 0;
+
+  async function inspect(url) {
+    const r = await request("POST", "/partials/url-check", { url });
+    if (!r.ok) return null;
+    const template = document.createElement("template");
+    template.innerHTML = await r.text();
+    return template.content.querySelector("[data-instant-key]");
+  }
 
   function sync() {
     const head = $("[data-instant-available]");
     for (const form of forms) {
       const button = $("button[type=submit]", form);
-      const owner = pending?.form === form;
+      const checking = pending.has(targets.get(form));
       const unavailable = form.id === "url-form" ? !!box.querySelector("[data-block]") : head?.dataset.instantAvailable === "0";
-      button.disabled = busy || (pending ? !owner : unavailable);
-      button.textContent = owner ? (busy ? "確認中…" : "受付を確認する") : "録画を開始";
-      button.title = pending && !owner ? "先にもう一方の録画開始欄で受付を確認してください" : unavailable && !owner ? head?.dataset.instantReason || "" : "";
-      $("input[type=url]", form).readOnly = owner;
+      button.disabled = busy || (unavailable && !checking);
+      button.textContent = checking ? (busy ? "確認中…" : "受付を確認する") : "録画を開始";
+      button.title = unavailable && !checking ? head?.dataset.instantReason || "" : "";
+      $("input[type=url]", form).readOnly = busy;
     }
   }
   regions.onPatched((name) => { if (name === "head") sync(); });
@@ -106,26 +115,26 @@ function instantRecording() {
     const field = $("input[type=url]", form);
     const err = $(".ferr", form);
     const existing = $("a", form);
+    function linkSession(sid) {
+      if (!sid || !/^[0-9a-f]{32}$/.test(sid)) return;
+      existing.href = `/recordings/${sid}`;
+      existing.hidden = false;
+    }
     field.addEventListener("input", () => {
       err.textContent = "";
       existing.hidden = true;
-      if (!modal) return;
-      clearTimeout(timer);
-      const ticket = ++seq;
-      box.replaceChildren();
+      targets.delete(form);
+      if (modal) { clearTimeout(timer); seq += 1; box.replaceChildren(); }
       sync();
       const url = field.value.trim();
-      if (!url) return;
+      if (!modal || !url) return;
+      const ticket = seq;
       timer = setTimeout(async () => {
-        // 入力全文を URL に含めず、同一オリジンで解析だけを行う。
-        try {
-          const r = await request("POST", "/partials/url-check", { url });
-          if (!r.ok) return;
-          const html = await r.text();
-          if (ticket !== seq) return;
-          box.innerHTML = html;
-          sync();
-        } catch { /* 開始要求でもサーバーが検証する */ }
+        const info = await inspect(url).catch(() => null);
+        if (!info || ticket !== seq) return;
+        targets.set(form, info.dataset.instantKey);
+        box.replaceChildren(info);
+        sync();
       }, 300);
     });
     form.addEventListener("submit", async (event) => {
@@ -133,38 +142,58 @@ function instantRecording() {
       if (busy || $("button[type=submit]", form).disabled) return;
       const url = field.value.trim();
       if (!url) { err.textContent = "配信のURLを入力してください"; return; }
+      if (modal) { clearTimeout(timer); seq += 1; }
       existing.hidden = true;
       err.textContent = "";
-      const checking = !!pending;
-      pending ??= { form, id: crypto.randomUUID() };
       busy = true;
       sync();
       try {
+        let key = targets.get(form);
         let result;
-        if (!checking) {
-          result = await api("POST", "/api/v1/sessions/instant", { url, request_id: pending.id }).catch(() => null);
+        if (!pending.has(key)) {
+          const info = await inspect(url).catch(() => null);
+          if (!info) { err.textContent = "配信先を確認できません。もう一度お試しください"; return; }
+          key = info.dataset.instantKey;
+          targets.set(form, key);
+          if (modal) box.replaceChildren(info);
+          if (!key || (!pending.has(key) && info.querySelector("[data-block]"))) {
+            if (!modal) { err.textContent = info.textContent.trim(); linkSession(info.dataset.activeSession); }
+            return;
+          }
+        }
+        if (!pending.has(key)) {
+          const id = crypto.randomUUID();
+          pending.set(key, id);
+          result = await api("POST", "/api/v1/sessions/instant", { url, request_id: id }).catch(() => null);
           if (result && !result.ok && !unclear(result)) {
-            pending = null;
+            pending.delete(key);
             err.textContent = errorText(result, "録画を開始できませんでした");
-            const sid = result.json?.error?.session_id;
-            if (sid && /^[0-9a-f]{32}$/.test(sid)) { existing.href = `/recordings/${sid}`; existing.hidden = false; }
+            linkSession(result.json?.error?.session_id);
             return;
           }
         }
         const receipt = result?.ok && result.json?.session_id ? result.json :
-          await getJson(`/api/v1/sessions/instant/${pending.id}`).catch(() => null);
+          await getJson(`/api/v1/sessions/instant/${pending.get(key)}`).catch(() => null);
         if (!receipt?.session_id) {
-          err.textContent = "開始結果は未確認です。もう一度押すと同じ要求の受付を確認します";
+          // 受付なしでも、自動録画などで同じ配信が稼働中の場合がある。受付成功とは断定しない。
+          const current = await inspect(url).catch(() => null);
+          if (current?.dataset.instantKey === key) {
+            if (modal) box.replaceChildren(current);
+            else linkSession(current.dataset.activeSession);
+          }
+          err.textContent = "開始結果は未確認です。同じ配信は受付を再確認します。別の配信URLも入力できます。";
           return;
         }
-        pending = null;
-        field.value = "";
-        if (modal) {
-          clearTimeout(timer);
-          seq += 1;
-          box.replaceChildren();
-          dialog.close("");
+        pending.delete(key);
+        for (const other of forms) {
+          if (targets.get(other) !== key) continue;
+          targets.delete(other);
+          $("input[type=url]", other).value = "";
+          $(".ferr", other).textContent = "";
+          $("a", other).hidden = true;
+          if (other.id === "url-form") box.replaceChildren();
         }
+        if (modal) dialog.close("");
         toast("録画の開始を受け付けました");
         regions.mark(["sessions", "dashboard", "history"]);
       } finally {

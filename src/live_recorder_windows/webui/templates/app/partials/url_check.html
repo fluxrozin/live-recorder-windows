@@ -1,6 +1,7 @@
 {% import "app/components/ui.html" as ui %}
 {# URLから録画：貼ったURLの判定。解析だけで、配信の有無は確かめない。録画を始められないときと録画中なら開始ボタンを止める（data-block）。 #}
 {% if check %}
+<div data-instant-key="{{ check.target or '' }}" data-active-session="{{ check.live or '' }}">
 {% if check.unavailable %}
 <div class="ib warn" data-url-check data-block><span class="ib-i" aria-hidden="true">!</span><span class="ib-d">URL録画を開始できません：{{ check.unavailable }}</span></div>
 {% elif check.error %}
@@ -10,4 +11,5 @@
 {% else %}
 <div class="ib info" data-url-check><span class="ib-i" aria-hidden="true">i</span><span class="ib-d">{{ check.service }}・@{{ check.account }}{% if check.registered %}（登録済み{% if check.name %}：{{ check.name }}{% endif %}）{% else %}（未登録・この録画だけ取得します）{% endif %}</span></div>
 {% endif %}
+</div>
 {% endif %}

@@ -320,12 +320,16 @@ def test_instant_check_keeps_url_private_and_reuses_unknown_request(review_page,
     starts, checks = [], []
 
     def start(route):
-        starts.append(route.request.post_data_json["request_id"])
-        route.abort()
+        body = route.request.post_data_json
+        starts.append(body["request_id"])
+        if "@other/" in body["url"]:
+            route.fulfill(status=202, json={"state": "accepted", "session_id": "b" * 32})
+        else:
+            route.abort()
 
     def check(route):
         checks.append(route.request.url.split("/")[-1])
-        if len(checks) == 1:
+        if len(checks) <= 2:
             route.fulfill(status=404, json={})
         else:
             route.fulfill(json={"state": "accepted", "session_id": "a" * 32})
@@ -335,12 +339,62 @@ def test_instant_check_keeps_url_private_and_reuses_unknown_request(review_page,
     submit = page.locator("#url-submit")
     submit.click()
     expect(submit).to_have_text("受付を確認する")
-    expect(page.locator("#instant-submit")).to_be_disabled()
-    expect(page.locator("#url-input")).not_to_be_editable()
+    expect(page.locator("#url-input")).to_be_editable()
+    page.keyboard.press("Escape")
+    # 別の欄、大小文字・クエリの違いがあっても、同じ対象には新しい要求を送らない。
+    home = page.locator("#instant-url")
+    home.fill("https://www.tiktok.com/@DEMO/live")
+    page.locator("#instant-submit").click()
+    expect(page.locator("#instant-err")).to_contain_text("未確認")
+    assert len(starts) == 1 and checks == starts * 2
+    home.fill("https://www.tiktok.com/@other/live")
+    page.locator("#instant-submit").click()
+    expect(home).to_have_value("")
+    assert len(starts) == 2 and starts[0] != starts[1]
+    page.locator('[data-open-dialog="url-dialog"]').click()
+    expect(submit).to_have_text("受付を確認する")
     submit.click()
+    expect(page.locator("#url-dialog")).not_to_be_visible()
     expect(page.locator("#toasts")).to_contain_text("録画の開始を受け付けました")
     expect(page.locator("#instant-submit")).to_be_enabled()
-    assert len(starts) == 1 and checks == starts * 2
+    assert len(starts) == 2 and checks == [starts[0]] * 3
+
+
+def test_instant_lost_rejection_finds_active_recording_without_claiming_acceptance(review_page, monkeypatch):
+    from playwright.sync_api import expect
+
+    from live_recorder_windows.recorder import Active, Recorder, Rejected
+
+    sid = "a" * 32
+    calls = []
+
+    def conflict(self, url, request_id):
+        # 事前判定と開始の間に同じ対象の自動録画が予約された場合。
+        calls.append(request_id)
+        with self.lock:
+            active = Active(sid, "tiktok", "demo", "auto", datetime.now(UTC), threading.Event())
+            monkeypatch.setitem(self.active, sid, active)
+        raise Rejected(409, "すでに録画中です", session_id=sid)
+
+    def lose_rejection(route):
+        assert route.fetch().status == 409
+        route.abort()
+
+    monkeypatch.setattr(Recorder, "availability", lambda self: (True, ""))
+    monkeypatch.setattr(Recorder, "start_instant", conflict)
+    page = review_page
+    page.route("**/api/v1/sessions/instant", lose_rejection)
+    page.goto("/", wait_until="networkidle")
+    page.locator("#instant-url").fill("https://www.tiktok.com/@demo/live")
+    for _ in range(2):
+        with page.expect_response("**/api/v1/sessions/instant/*") as receipt:
+            page.locator("#instant-submit").click()
+        assert receipt.value.status == 404
+        expect(page.locator("#instant-existing")).to_be_visible()
+        expect(page.locator("#instant-existing")).to_have_attribute("href", f"/recordings/{sid}")
+        expect(page.locator("#instant-err")).to_contain_text("未確認")
+        expect(page.locator("#toasts")).not_to_contain_text("受け付けました")
+    assert len(calls) == 1
 
 
 def test_secret_response_belongs_to_original_card(review_page):
@@ -365,12 +419,65 @@ def test_secret_response_belongs_to_original_card(review_page):
     expect(second.locator("[data-secret-set]")).to_have_text("登録…")
     page.keyboard.press("Escape")
     delete = first.locator("[data-secret-delete]")
+    page.route("**/api/v1/credentials/*", lambda route: route.fulfill(json={"state": "unset"}), times=1)
     delete.click()
     with page.expect_request("**/api/v1/credentials/*"):
         page.locator("#cf-ok").click()
-    pending.pop().fulfill(json={"state": "unset"})
     expect(delete).to_be_hidden()
     expect(first.locator("[data-secret-set]")).to_have_text("登録…")
+
+
+def test_secret_lost_responses_reconcile_only_the_affected_card(review_page):
+    from playwright.sync_api import expect
+
+    page = review_page
+    page.goto("/settings", wait_until="networkidle")
+    cards = page.locator("[data-secret]:has([data-secret-set])")
+    card, other = cards.nth(0), cards.nth(1)
+    ref = card.get_attribute("data-secret")
+    endpoint = f"/api/v1/credentials/{ref}"
+    set_button = card.locator("[data-secret-set]")
+    delete = card.locator("[data-secret-delete]")
+    retry = card.locator("[data-secret-check]")
+    message = card.locator("[data-secret-err]")
+    writes = []
+
+    def lose_response(route):
+        assert route.fetch().ok  # 専用環境で実際に保存・削除を済ませ、応答だけを失う
+        writes.append(route.request.method)
+        route.abort()
+
+    page.route("**" + endpoint, lose_response)
+    for operation, state in (("register", "stored"), ("replace", "stored"), ("delete", "unset")):
+        page.route("**" + endpoint + "/state", lambda route: route.fulfill(status=503), times=1)
+        if operation == "delete":
+            delete.click()
+            page.locator("#cf-ok").click()
+        else:
+            set_button.click()
+            page.locator("#sc-value").fill(f"dummy-{operation}")
+            page.locator("#sc-submit").click()
+        expect(retry).to_be_visible()
+        expect(page.locator("#secret-dialog")).not_to_be_visible()
+        expect(message).to_contain_text("未確認")
+        expect(set_button).to_be_disabled()
+        expect(delete).to_be_disabled()
+        other.locator("[data-secret-set]").click()
+        expect(page.locator("#sc-value")).to_have_value("")
+        page.keyboard.press("Escape")
+        with page.expect_response("**" + endpoint + "/state") as check:
+            retry.click()
+        assert check.value.json() == {"ref": ref, "state": state}
+        expect(retry).to_be_hidden()
+        expect(set_button).to_be_enabled()
+        expect(set_button).to_have_text("登録…" if state == "unset" else "置き換える…")
+        expect(message).to_contain_text("未確認")  # 設定の有無だけでは直前の置換の成否は分からない
+        if state == "stored":
+            expect(delete).to_be_visible()
+            expect(delete).to_be_enabled()
+        else:
+            expect(delete).to_be_hidden()
+    assert writes == ["PUT", "PUT", "DELETE"]
 
 
 def test_closed_panel_does_not_block_freshness(review_page):
@@ -429,6 +536,39 @@ def test_streamer_add_distinguishes_reactivation(review_page):
             headers = {"Origin": page.evaluate("location.origin"),
                        "X-CSRF-Token": page.locator('meta[name="csrf-token"]').get_attribute("content")}
             assert page.request.delete(f"/api/v1/streamers/{sid}", headers=headers).ok
+
+
+def test_sync_ignores_status_requested_before_save(review_page):
+    from playwright.sync_api import expect
+
+    page = review_page
+    sid = ui_fixture.STRESS_SESSION
+    page.goto(f"/recordings/{sid}/timeline?seg={sid}&mode=finish&step=sync", wait_until="networkidle")
+    status = re.compile(r"/partials/timeline/.*[?&]part=status(&|$)")
+    pending = []
+
+    def delay_status(route):
+        if pending:
+            route.fulfill(status=503)
+        else:
+            pending.append(route)
+            page.evaluate("document.body.dataset.statusHeld = '1'")
+
+    page.route(status, delay_status)
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    expect(page.locator("body")).to_have_attribute("data-status-held", "1")
+    old = pending[0].fetch()
+    assert old.ok and 'data-saved-offset="0"' in old.text()
+    offset = page.locator("#sync-offset")
+    offset.fill("1200")
+    page.locator("[data-save-offset]").click()
+    expect(page.locator("#sync-help")).to_contain_text("1,200 ms")
+    with page.expect_response(lambda response: response.status == 503 and status.search(response.url)):
+        pending[0].fulfill(response=old)
+    expect(page.locator("html")).to_have_attribute("data-stale", "true")
+    expect(offset).to_have_value("1200")
+    expect(offset).to_have_attribute("data-base", "1200")
+    expect(page.locator("#sync-help")).to_contain_text("1,200 ms")
 
 
 def test_sync_help_tracks_save_and_other_tab(review_page):

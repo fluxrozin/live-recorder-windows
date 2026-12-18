@@ -66,7 +66,10 @@ function place(order) {
   const all = rows();
   const before = new Map(all.map((row) => [row, row.getBoundingClientRect().top]));
   const byId = new Map(all.map((row) => [idOf(row), row]));
+  // appendChild で外れるフォーカスだけを戻す。応答待ちに一覧外へ移った場合は追わない。
+  const held = list.contains(document.activeElement) ? document.activeElement : null;
   for (const id of order) { const row = byId.get(id); if (row) list.appendChild(row); }
+  if (held && document.activeElement === document.body) held.focus({ preventScroll: true });
   if (reduce.matches) return;
   for (const row of all) {
     const delta = before.get(row) - (row.getBoundingClientRect().top - shift(row));
@@ -116,7 +119,7 @@ export async function commit() {
     if (box) box.dataset.orderRev = String(result.json.order_revision);
     r.committed = [...r.draft];
     reset();
-    if (focusId) $(`[data-handle="${focusId}"]`)?.focus();
+    if (focusId && document.activeElement === document.body) $(`[data-handle="${focusId}"]`)?.focus();
     announce("並び順を保存しました");
     toast("配信者の並び順を保存しました");
     regions.mark(["streamers"]);

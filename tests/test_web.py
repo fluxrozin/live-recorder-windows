@@ -1086,9 +1086,10 @@ def test_streamers_click_then_multiple_arrow_keys_reorder(tmp_path, browser_port
                 first_handle.press("Enter")
                 expect(page.locator("#reorder-hint")).to_contain_text("未確認")
                 expect(page.locator("html")).to_have_attribute("data-stale", "true")
-                first_handle.press("Space")
-                first_handle.press("ArrowUp")
-                first_handle.press("Enter")
+                expect(first_handle).to_be_focused()
+                page.keyboard.press("Space")
+                page.keyboard.press("ArrowUp")
+                page.keyboard.press("Enter")
                 assert len(writes) == 1
                 expect(page.locator("#reorder-save")).to_be_disabled()
                 page.unroute("**/partials/streamers*")
@@ -1097,9 +1098,27 @@ def test_streamers_click_then_multiple_arrow_keys_reorder(tmp_path, browser_port
                 assert page.locator("ul.lrows li.li[data-sid]").evaluate_all(
                     "els => els.map(e => Number(e.dataset.sid))"
                 ) == writes[0]["ordered_ids"]
-                first_handle.press("Space")
+                expect(first_handle).to_be_focused()
+                page.keyboard.press("Space")
                 expect(page.locator("#reorder-save")).to_be_enabled()
                 first_handle.press("Escape")
+
+                # 版競合への応答を待つ間に検索へ移ったら、一覧の復帰でフォーカスを奪わない。
+                search = page.locator("#sf-q")
+
+                def conflict(route):
+                    search.focus()
+                    route.fulfill(status=409, json={"error": {"message": "別の画面で順序が変更されました"}})
+
+                page.unroute("**/api/v1/streamers/order")
+                page.route("**/api/v1/streamers/order", conflict)
+                first_handle.press("Space")
+                page.keyboard.press("ArrowUp")
+                with page.expect_response("**/api/v1/streamers/order") as rejected:
+                    page.keyboard.press("Enter")
+                assert rejected.value.status == 409
+                expect(page.locator("#reorder-save")).to_be_hidden()
+                expect(search).to_be_focused()
             finally:
                 browser.close()
     finally:

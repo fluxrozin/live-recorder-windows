@@ -434,15 +434,18 @@ async function saveOffset(button) {
   if (box) { payload.use_timeline_shifts = box.checked; payload.expected_use_timeline_shifts = syncDraft?.baseShifts ?? savedShifts; }
   button.disabled = true;
   button.dataset.actionRunning = "";
+  // 保存開始前の応答は、保存後も同じURLで返ることがある。
+  if (regions.state.inflight?.dataset.region.startsWith("tl-")) regions.bump();
   let r = null;
   try { r = await api("POST", `/api/v1/segments/${encodeURIComponent(m.segmentId)}/comment-sync`, payload); } catch { /* 下で扱う */ }
   delete button.dataset.actionRunning;
   button.disabled = !m.canSave;
   if (!r) { notice("sync", "時刻補正の保存結果は未確認です。"); reread(["speech", "history"]); return; }
   if (r.ok && r.json?.saved === true) {
-    f.dataset.base = String(offset);
+    const savedMeta = $("[data-tl-meta]").dataset;
+    savedMeta.savedOffset = f.dataset.base = String(offset);
     $("[data-saved-ms]").textContent = offset.toLocaleString("ja-JP");
-    if (box) box.dataset.baseShifts = payload.use_timeline_shifts ? "1" : "0";
+    if (box) savedMeta.savedUseShifts = box.dataset.baseShifts = payload.use_timeline_shifts ? "1" : "0";
     syncDraft = null;
     notice("sync", "");
     applyPreview(null, null);
@@ -461,6 +464,7 @@ async function saveOffset(button) {
 function sync() {
   const form = $("#sync-form");
   if (!form) return;
+  regions.onBusy((el) => el.dataset.region.startsWith("tl-") && !!$("[data-save-offset][data-action-running]"));
   form.addEventListener("submit", (e) => e.preventDefault());
   form.addEventListener("input", paintDirty);
   form.addEventListener("change", paintDirty);

@@ -880,6 +880,7 @@ class Web:
     def __init__(self, service):
         self.service = service
         self._config_lock = threading.Lock()
+        self._credential_locks = {ref: asyncio.Lock() for ref in ALL_LABELS}
         self._diagnostic_lock = asyncio.Lock()
         self._diagnostic_snapshot = None
         self._diagnostic_expires = 0.0
@@ -928,6 +929,7 @@ class Web:
             "/api/v1/streamers": self.api_streamers_list, "/api/v1/speech": self.api_speech_list,
             "/api/v1/models": self.api_models_list, "/api/v1/setup/status": self.api_setup_status,
             "/api/v1/settings": self.api_settings,
+            "/api/v1/credentials/{ref}/state": self.api_secret_state,
             "/api/v1/storage/reconcile/latest": self.api_reconcile_latest,
             "/api/v1/storage/migrations/latest": self.api_migration_latest,
             "/api/v1/diagnose": self.api_diagnose,
@@ -2817,6 +2819,12 @@ class Web:
             result["migration_pending"] = self.service.migrator.pending()
         return result
 
+    async def api_secret_state(self, ref: str):
+        """応答喪失時の照合用。同じ参照名の保存中は完了を待ち、値は返さない。"""
+        name = self.secret_name(ref)
+        async with self._credential_locks[ref]:
+            return {"ref": ref, "state": self.service.secrets.state(name)}
+
     async def api_secret_write(self, ref: str, request: Request):
         name = self.secret_name(ref)
         body = await self.read_json(request)
@@ -2824,7 +2832,8 @@ class Web:
         if set(body) != {"value"} or not isinstance(value, str) or not value:
             raise Rejected(422, "値が空です。変更しない場合は送信しないでください")
         try:
-            await asyncio.to_thread(self.service.secrets.write, name, value)
+            async with self._credential_locks[ref]:
+                await asyncio.to_thread(self.service.secrets.write, name, value)
         except SecretEnvironmentLocked as exc:
             raise Rejected(409, _user_message(exc)) from exc
         except Busy as exc:  # 別プロセスが .env を更新中
@@ -2840,7 +2849,8 @@ class Web:
     async def api_secret_delete(self, ref: str, request: Request):
         name = self.secret_name(ref)
         try:
-            await asyncio.to_thread(self.service.secrets.write, name, None)
+            async with self._credential_locks[ref]:
+                await asyncio.to_thread(self.service.secrets.write, name, None)
         except SecretEnvironmentLocked as exc:
             raise Rejected(409, _user_message(exc)) from exc
         except Busy as exc:  # 別プロセスが .env を更新中

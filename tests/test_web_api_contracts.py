@@ -357,5 +357,6 @@ def test_credential_writes_require_a_non_empty_string_value(web, body):
 
 
 def test_unknown_credential_reference_is_not_found(web):
+    assert web.client.get("/api/v1/credentials/not_a_real_ref/state").status_code == 404
     assert web.client.put("/api/v1/credentials/not_a_real_ref", json={"value": "x"}, headers=web.h).status_code == 404
     assert web.client.delete("/api/v1/credentials/not_a_real_ref", headers=web.h).status_code == 404
