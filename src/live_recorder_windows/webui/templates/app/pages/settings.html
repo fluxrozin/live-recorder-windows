@@ -96,8 +96,8 @@
     <div class="dc">
       <h2 id="sc-title">認証情報を登録</h2>
       <div class="fld"><label for="sc-value" id="sc-label"></label>
-        <input class="inp" id="sc-value" type="password" autocomplete="new-password" spellcheck="false" aria-describedby="sc-note sc-err"></div>
-      <p class="hp" id="sc-note">保存した値は表示しません。反映は再起動後です。</p>
+        <div class="pwd"><input class="inp" id="sc-value" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="off" aria-describedby="sc-note sc-err"><button type="button" class="btn sm ic" id="sc-reveal" data-reveal="sc-value" aria-controls="sc-value" aria-pressed="false" aria-label="入力した値を表示">{{ ui.icon("eye", "on") }}{{ ui.icon("eye-off", "off") }}</button></div></div>
+      <p class="hp" id="sc-note">保存した値は表示しません。目のボタンで、いま入力している値だけを確かめられます。反映は再起動後です。</p>
       <div class="ferr" id="sc-err" role="alert"></div>
     </div>
     <div class="df"><button type="submit" class="btn pri" id="sc-submit">保存する</button><button type="button" class="btn" data-close>キャンセル</button></div>

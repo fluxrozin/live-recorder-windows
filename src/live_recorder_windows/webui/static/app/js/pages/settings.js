@@ -220,6 +220,30 @@ export function start() {
     paint();
     f.focus();
   });
+  // 認証情報：入力中の値だけを一時的に表示できる。保存済みの値はサーバーから受け取らないので表示しない。
+  // 既定はマスク。閉じる（取消・Esc・保存）とページを離れるときは、マスクに戻して欄を空にする。
+  const secretInput = $("#sc-value"), reveal = $("#sc-reveal");
+  const mask = () => {
+    if (!secretInput || !reveal) return;
+    secretInput.type = "password";
+    reveal.setAttribute("aria-pressed", "false");
+    reveal.setAttribute("aria-label", "入力した値を表示");
+  };
+  const clearSecret = () => { if (secretInput) secretInput.value = ""; mask(); };
+  reveal?.addEventListener("click", (e) => {
+    const show = secretInput.type === "password";
+    const caret = [secretInput.selectionStart, secretInput.selectionEnd];
+    secretInput.type = show ? "text" : "password";
+    reveal.setAttribute("aria-pressed", String(show));
+    reveal.setAttribute("aria-label", show ? "入力した値を隠す" : "入力した値を表示");
+    // ポインターで押したときは入力欄へ戻す（キーボードでは続けて切り替えられるようボタンに残す）
+    if (e.detail > 0) {
+      secretInput.focus({ preventScroll: true });
+      try { secretInput.setSelectionRange(caret[0] ?? secretInput.value.length, caret[1] ?? secretInput.value.length); } catch { /* 位置を戻せない */ }
+    }
+  });
+  $("#secret-dialog")?.addEventListener("close", () => { clearSecret(); $("#sc-err").textContent = ""; });
+  window.addEventListener("pagehide", clearSecret);
   // 認証情報：登録・置換はダイアログ、削除は確認ダイアログ
   root.addEventListener("click", async (e) => {
     const set = e.target.closest("[data-secret-set]");
@@ -228,7 +252,7 @@ export function start() {
       const card = set.closest("[data-secret]");
       $("#sc-label").textContent = card.dataset.label;
       $("#sc-title").textContent = `${card.dataset.label}を${set.textContent.includes("置き換") ? "置き換え" : "登録"}`;
-      $("#sc-value").value = "";
+      clearSecret();
       $("#sc-err").textContent = "";
       openDialog($("#secret-dialog"), set);
       return;
@@ -256,14 +280,14 @@ export function start() {
     await running($("#sc-submit"), async () => {
       try {
         const r = await api("PUT", `/api/v1/credentials/${encodeURIComponent(secretRef)}`, { value: input.value });
-        input.value = "";
+        clearSecret();
         if (r.ok) {
           const card = $(`[data-secret="${CSS.escape(secretRef)}"]`, root);
           setBadge(card, "設定済み（再起動後に反映）");
           $("#secret-dialog").close("");
           toast("認証情報を保存しました。再起動後に反映されます");
         } else err.textContent = errorText(r);
-      } catch { input.value = ""; err.textContent = "保存できたか確認できませんでした"; }
+      } catch { clearSecret(); err.textContent = "保存できたか確認できませんでした"; }
     });
   });
   // 未保存のままアプリ内のリンクで離れるときは確認する

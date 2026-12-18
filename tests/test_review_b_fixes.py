@@ -337,3 +337,92 @@ def test_long_streamer_name_stays_inside_the_panel(tmp_path, browser_port):
         server.should_exit = True
         thread.join(timeout=10)
         engine.dispose()
+
+def test_secret_dialog_reveals_only_the_typed_value_and_masks_again_on_close(tmp_path, browser_port, caplog):
+    """認証情報の入力欄は既定でマスク。目のボタンで入力中の値だけを表示でき、取消・Esc・保存で閉じると
+    マスクに戻って空になる。架空の値は応答・ログ・URL・Storage に出ない（2026-12-18 利用者判断）。"""
+    import logging
+
+    from playwright.sync_api import expect, sync_playwright
+
+    caplog.set_level(logging.DEBUG)
+    fake = "fake-secret-for-test-7f3a"
+    port = browser_port
+    service, engine = _service(tmp_path, port)
+    server, thread = _serve(service)
+    base = f"http://127.0.0.1:{port}"
+    try:
+        with sync_playwright() as p:
+            browser = None
+            for launch_kwargs in ({"channel": "chrome", "args": ["--no-sandbox"]}, {"channel": "msedge", "args": ["--no-sandbox"]}, {}):
+                try:
+                    browser = p.chromium.launch(**launch_kwargs)
+                    break
+                except Exception:
+                    continue
+            if browser is None:
+                pytest.skip("No Playwright Chromium/Chrome/Edge browser available")
+            try:
+                page = browser.new_page()
+                errors: list[str] = []
+                bodies: list[str] = []
+                page.on("pageerror", lambda exc: errors.append(str(exc)))
+                page.on("response", lambda r: bodies.append(r.url) if r.ok and "json" in (r.headers.get("content-type") or "") and fake in r.text() else None)
+                page.goto(f"{base}/settings")
+                expect(page.locator("body[data-ready]")).to_have_count(1)
+                opener, dialog = page.locator("[data-secret-set]").first, page.locator("#secret-dialog")
+                value, reveal = page.locator("#sc-value"), page.locator("#sc-reveal")
+
+                def masked_and_empty():
+                    expect(value).to_have_attribute("type", "password")
+                    expect(value).to_have_value("")
+                    expect(reveal).to_have_attribute("aria-pressed", "false")
+                    expect(reveal).to_have_attribute("aria-label", "入力した値を表示")  # 閉じたダイアログの中は名前の計算から外れる
+
+                opener.click()
+                masked_and_empty()
+                expect(reveal).to_have_accessible_name("入力した値を表示")
+                value.fill(fake)
+                reveal.click()
+                expect(value).to_have_attribute("type", "text")
+                expect(reveal).to_have_attribute("aria-pressed", "true")
+                expect(reveal).to_have_accessible_name("入力した値を隠す")
+                expect(value).to_be_focused()  # ポインターで押したら入力欄へ戻る
+                # キーボード：Tab でボタンへ、Space で隠し、Enter で再表示（フォーカスはボタンに残る）
+                page.keyboard.press("Tab")
+                expect(reveal).to_be_focused()
+                page.keyboard.press("Space")
+                expect(value).to_have_attribute("type", "password")
+                page.keyboard.press("Enter")
+                expect(value).to_have_attribute("type", "text")
+                # 取消で閉じると、マスクに戻って空になる
+                dialog.locator("[data-close]").click()
+                expect(dialog).not_to_be_visible()
+                masked_and_empty()
+                opener.click()
+                masked_and_empty()
+                # Esc で閉じても同じ
+                value.fill(fake)
+                reveal.click()
+                page.keyboard.press("Escape")
+                expect(dialog).not_to_be_visible()
+                masked_and_empty()
+                # 表示したまま保存しても、閉じたらマスクに戻って空になる
+                opener.click()
+                value.fill(fake)
+                reveal.click()
+                with page.expect_response("**/api/v1/credentials/**") as saved:
+                    page.locator("#sc-submit").click()
+                assert saved.value.ok and fake not in saved.value.text()
+                expect(dialog).not_to_be_visible()
+                masked_and_empty()
+                assert fake not in page.evaluate("() => location.href + JSON.stringify(localStorage) + JSON.stringify(sessionStorage)")
+                assert fake not in page.goto(f"{base}/settings").text()
+                assert bodies == [] and errors == []
+            finally:
+                browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        engine.dispose()
+    assert fake not in caplog.text

@@ -22,6 +22,14 @@
 .inp[aria-invalid="true"] { border-bottom: 2px solid var(--err); }
 .sel.sm { height: 28px; font-size: 13px; padding: 0 6px; }
 .fld { display: grid; gap: 4px; }
+/* 秘密の入力欄：右に表示／非表示のボタン。Edge・WebView2 の標準の表示ボタンは出さない（2つ並べない） */
+.pwd { position: relative; display: flex; min-width: 0; }
+.pwd .inp { flex: 1 1 auto; min-width: 0; padding-right: 38px; }
+.pwd .inp::-ms-reveal, .pwd .inp::-ms-clear { display: none; }
+.pwd [data-reveal] { position: absolute; top: 2px; right: 2px; border-color: transparent; background: transparent; color: var(--sub); }
+.pwd [data-reveal]:hover { background: var(--hover); color: var(--ink); }
+.pwd [data-reveal] .off, .pwd [data-reveal][aria-pressed="true"] .on { display: none; }
+.pwd [data-reveal][aria-pressed="true"] .off { display: block; }
 .fld label { font-size: 13px; font-weight: 600; }
 .ferr { color: var(--err); font-size: 12.5px; }
 .ferr:empty { display: none; }
