@@ -6,7 +6,7 @@
   {% if bar and bar.comments %}
   {% set peak = namespace(v=1) %}{% for b in bar.comments %}{% if b.comment > peak.v %}{% set peak.v = b.comment %}{% endif %}{% endfor %}
   <svg class="dens" viewBox="0 0 {{ bar.comments|length }} 36" preserveAspectRatio="none" aria-hidden="true" focusable="false">{% for b in bar.comments %}<a href="{{ tl }}?{{ qs(lq, at=b.start_ms) }}#at" tabindex="-1"><rect x="{{ loop.index0 + 0.08 }}" width="0.84" y="{{ 36 - (b.comment / peak.v * 36)|round(2) }}" height="{{ (b.comment / peak.v * 36)|round(2) }}"><title>{{ b.start_ms|cue }}〜：コメント {{ b.comment|num }}</title></rect></a>{% endfor %}</svg>
-  <p class="note">押すとその時刻の行を開きます。キーボードでは左の時系列とページ送りを使ってください。</p>
+  <p class="note">押すとその時刻の行を開きます。キーボードでは時系列とページ送りを使ってください。</p>
   {% else %}<p class="note">この区間に置けるコメントはありません。</p>{% endif %}
 </section>
 

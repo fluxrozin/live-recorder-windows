@@ -623,13 +623,36 @@ function skips() {
     if (work) { $("#work")?.focus(); return; }
     const row2 = lastRow && $(`.lr[data-key="${CSS.escape(lastRow)}"]`);
     const target = row2 && $("[data-sample-toggle], [data-speech-preview]", row2);
-    if (target) { target.focus(); target.scrollIntoView({ block: "center" }); } else $("#tl-list")?.focus();
+    if (target) { target.focus(); target.scrollIntoView({ block: "center" }); return; }
+    // 戻り先の行がなければ時系列の先頭へ（長い一覧で途中に着かないよう、先頭をそろえてから移す）
+    const list = $("#tl-list");
+    list?.focus({ preventScroll: true });
+    list?.scrollIntoView({ block: "start" });
   });
+}
+
+// ---------- 1100px以下の仕上げる：手順と作業パネルを時系列の上に置く ----------
+// CSS の order だけで入れ替えると Tab の順が見た目とずれるため、パネル（#work）の要素そのものを行の前へ移す。
+// 要素を作り直さないので、部分更新の領域・選択中の文字・入力中の値はそのまま残る。読むと2列表示は行が先。
+const STACK = window.matchMedia("(max-width: 1100px)");
+function stackFinish() {
+  const ws = $(".ws[data-finish]");
+  const work = ws && $("#work", ws), list = ws && $("#tl-list", ws);
+  if (!work || !list) return;
+  const place = () => {
+    const top = STACK.matches;
+    if (top && work.nextElementSibling !== list) list.before(work);
+    if (!top && list.nextElementSibling !== work) list.after(work);
+    ws.classList.toggle("top", top);
+  };
+  STACK.addEventListener("change", place);
+  place();
 }
 
 export function start() {
   back.start();
   if (!root) return;
+  stackFinish();
   skips();
   filters.start();
   jobs();

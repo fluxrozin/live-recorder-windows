@@ -572,6 +572,76 @@ def test_gap_jump_keeps_unsaved_preview_after_interactive_change(tmp_path, brows
         engine.dispose()
 
 
+def test_finish_panel_goes_above_rows_below_1100px_with_matching_tab_order(tmp_path, browser_port):
+    """1100px以下の仕上げるは手順と作業パネルを時系列の上に置く（2026-12-18 利用者判断・案A）。読むと2列表示は行が先。
+    CSS の order ではなく要素を移すので、Tab の順も見た目と同じ。「時系列へ戻る」は見えるリンクで時系列へ移る。"""
+    from playwright.sync_api import expect, sync_playwright
+
+    service, engine, recording = _make_service(tmp_path, browser_port)
+    _seed_segment(engine, recording, srt_text=SAMPLE_SRT)
+    server, thread = _serve(service)
+    order = """() => {
+      const w = document.getElementById('work'), l = document.getElementById('tl-list');
+      const first = (w.compareDocumentPosition(l) & Node.DOCUMENT_POSITION_FOLLOWING) ? 'work' : 'rows';
+      const above = w.getBoundingClientRect().bottom <= l.getBoundingClientRect().top + 1;
+      return first + (above ? ':above' : ':beside-or-below'); }"""
+    try:
+        with sync_playwright() as p:
+            for options in ({"channel": "chrome"}, {"channel": "msedge"}, {}):
+                try:
+                    browser = p.chromium.launch(**options)
+                    break
+                except Exception:
+                    continue
+            else:
+                pytest.skip("No Playwright Chromium/Chrome/Edge browser available")
+            try:
+                page = browser.new_page(viewport={"width": 1024, "height": 860})
+                page.set_default_timeout(6000)
+                errors: list[str] = []
+                page.on("pageerror", lambda exc: errors.append(str(exc)))
+                base = f"http://127.0.0.1:{browser_port}{TL}?seg={'b' * 32}"
+                page.goto(f"{base}&mode=finish&step=sync")
+                expect(page.locator("body[data-ready]")).to_have_count(1)
+                assert page.evaluate(order) == "work:above"
+                back = page.locator("#work > [data-skip-back]")
+                expect(back).to_be_visible()
+                expect(page.locator("[data-skip-work]")).to_be_hidden()
+                # Tab：作業パネルの中を通ってから時系列へ（見た目の順と同じ）
+                seen: list[str] = []
+                for _ in range(80):
+                    page.keyboard.press("Tab")
+                    where = page.evaluate("document.activeElement.closest('#work') ? 'work' : document.activeElement.closest('#tl-list') ? 'rows' : ''")
+                    if where and (not seen or seen[-1] != where):
+                        seen.append(where)
+                    if "rows" in seen:
+                        break
+                assert seen[:2] == ["work", "rows"]
+                # 時刻補正のプレビューは、すぐ下の時系列の行に出る
+                page.locator("[data-sync-offset]").fill("1500")
+                page.locator("[data-preview-offset]").click()
+                expect(page.locator('[data-region="tl-status"]')).to_have_attribute("data-src", re.compile("sync_offset_ms=1500"))
+                back.click()
+                expect(page.locator("#tl-list")).to_be_focused()
+                assert page.evaluate("(() => { const t = document.getElementById('tl-list').getBoundingClientRect().top; return t >= 0 && t < innerHeight; })()")
+                # 幅を広げると2列に戻り（要素は同じで入力中の値も残る）、読むは狭い幅でも行が先
+                page.set_viewport_size({"width": 1280, "height": 860})
+                page.wait_for_function(f"({order})() === 'rows:beside-or-below'")
+                expect(page.locator("[data-sync-offset]")).to_have_value("1500")
+                expect(page.locator("[data-skip-back]")).not_to_be_in_viewport()
+                page.set_viewport_size({"width": 1024, "height": 860})
+                page.goto(base)
+                expect(page.locator("body[data-ready]")).to_have_count(1)
+                assert page.evaluate(order) == "rows:beside-or-below"
+                assert errors == []
+            finally:
+                browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        engine.dispose()
+
+
 def test_work_panel_puts_each_exclusion_reason_on_its_sample_card(tmp_path, browser_port):
     from playwright.sync_api import expect, sync_playwright
 

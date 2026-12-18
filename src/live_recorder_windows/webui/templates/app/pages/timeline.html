@@ -81,7 +81,8 @@
   <div class="chips" data-region="tl-status" data-src="{{ tlp }}?{{ qs(lq, part='status') }}" data-on="speech history comments">{% include "app/partials/timeline_status.html" %}</div>
   {% elif not parts %}<p class="note pad">この録画には動画が無いため、コメントだけを示します。</p>{% endif %}
 
-  <div class="ws{{ '' if seg_mode else ' one' }}">
+  {# 仕上げる（data-finish）は 1100px以下で作業パネルを時系列の上へ移す（timeline.js の stackFinish） #}
+  <div class="ws{{ '' if seg_mode else ' one' }}"{% if seg_mode and finishing %} data-finish{% endif %}>
     {% if seg_mode and finishing %}<a class="skip" href="#work" data-skip-work>作業パネルへ移動</a>{% endif %}
     <div class="lst" id="tl-list" tabindex="-1" data-region="tl-rows" data-src="{{ tlp }}?{{ qs(lmq, page=page, part='rows') }}" data-on="speech history comments{{ ' sessions' if not seg_mode }}">{% include "app/partials/timeline_rows.html" %}</div>
     {% if seg_mode %}

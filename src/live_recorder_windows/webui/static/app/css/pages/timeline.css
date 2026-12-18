@@ -16,6 +16,9 @@
 .skip { position: fixed; top: 8px; right: 16px; z-index: 30; padding: 6px 12px; border-radius: var(--r-s); background: var(--acc); color: #fff; font-size: 13px; text-decoration: none; transform: translateY(-200%); }
 .skip:focus { transform: none; }
 .lst:focus, .wp:focus { outline: none; }
+/* 1100px以下の仕上げる（.ws.top）：パネルが先頭なので「作業パネルへ移動」は不要。「時系列へ戻る」は常に見えるリンクにする */
+.ws.top [data-skip-work] { display: none; }
+.ws.top .wp > [data-skip-back] { position: static; transform: none; align-self: flex-start; margin: 10px 16px 0; padding: 0; background: none; color: var(--acc); font-size: 13px; text-decoration: underline; }
 .ws { display: grid; grid-template-columns: minmax(0, 1fr) 400px; align-items: start; }
 .ws.one { grid-template-columns: minmax(0, 1fr); }
 .lst { min-width: 0; padding: 6px 20px 24px var(--pad-x); }
@@ -112,5 +115,6 @@ small.w { color: var(--warn); font-size: 12px; }
 @media (max-width: 1100px) {
   .ws { grid-template-columns: minmax(0, 1fr); }
   .wp { position: static; max-height: none; min-height: 0; border-left: 0; border-top: 1px solid var(--stroke); }
+  .ws.top .wp { border-top: 0; border-bottom: 1px solid var(--stroke); }
   .tlw .cmd .mode { margin-left: 0; }
 }

@@ -31,7 +31,7 @@
     <div class="note prl" aria-hidden="true"><span>0秒</span><span>推奨 10〜60秒・3〜5件</span><span>80秒</span></div>
     <p class="note" data-sample-warn role="status" hidden></p>
     <div class="row" data-auto-draft hidden>{{ ui.tag("編集中", "w") }}<button type="button" class="btn sm sub" data-reset-auto>公開版の自動選択に戻す</button></div>
-    <p class="note" data-sample-empty>左の発話にチェックを付けるか、候補から追加してください。</p>
+    <p class="note" data-sample-empty>時系列の発話にチェックを付けるか、候補から追加してください。</p>
     <ul class="smpl" data-sample-list="ass" aria-label="拡張ASSの参照サンプル"></ul>
     <label class="ts" data-overwrite-wrap{{ '' if ext.protected_existing_complete else ' hidden' }}><input type="checkbox" data-allow-partial-overwrite><span class="tr" aria-hidden="true"></span><span class="tl">区間{{ seg.segment_no }}の完全版を部分結果で上書き</span></label>
   </section>
@@ -55,7 +55,7 @@
   <section aria-labelledby="reg-h">
     <h3 class="wh" id="reg-h">登録する発話<span class="num" data-voice-count>0件</span></h3>
     <p class="note" data-sample-warn role="status" hidden></p>
-    <p class="note" data-sample-empty>左の発話にチェックを付けてください。登録できるのは、ここで試聴した発話だけです。</p>
+    <p class="note" data-sample-empty>時系列の発話にチェックを付けてください。登録できるのは、ここで試聴した発話だけです。</p>
     <ul class="smpl" data-sample-list="voice" aria-label="配信者プロファイルに登録する発話"></ul>
   </section>
   <p class="ferr" data-notice="voice" role="status"></p>
