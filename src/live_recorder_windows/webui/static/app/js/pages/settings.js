@@ -26,6 +26,38 @@ const same = (f) => {
 };
 const catOf = (f) => Number(f.closest(".sgrp")?.id.replace("cat-", "") ?? -1);
 
+// ---------- 表示フォント：選んだ書体をこの画面にすぐ当てる（保存するまでは試し表示） ----------
+// Noto Sans JP は配布しないので、この PC に入っているかをブラウザ内の描画幅だけで判定する（外部へ取得しない）。
+let notoFound;
+function hasNoto() {
+  if (notoFound === undefined) {
+    const ctx = document.createElement("canvas").getContext("2d");
+    const sample = "録画中のコメント ABC abc 0123";
+    notoFound = ["monospace", "serif"].some((base) => {
+      ctx.font = `20px ${base}`;
+      const w = ctx.measureText(sample).width;
+      ctx.font = `20px "Noto Sans JP", ${base}`;
+      return ctx.measureText(sample).width !== w;
+    });
+  }
+  return notoFound;
+}
+function applyFont() {
+  const f = $('[data-key="web.display_font"]', root);
+  const note = $("#font-avail", root);
+  if (!f) return;
+  document.documentElement.dataset.font = f.value;
+  if (!note) return;
+  const noto = f.value === "noto-sans-jp";
+  const missing = noto && !hasNoto();
+  const msg = !noto ? "" : missing
+    ? "この PC に Noto Sans JP が見つかりません。Yu Gothic UI などの代わりの書体で表示されます。使う場合は公式配布元（Google Fonts）から入手し、Windows にインストールしてください"
+    : "この PC の Noto Sans JP で表示しています";
+  note.hidden = !noto;
+  note.classList.toggle("warn-t", missing);
+  if (note.textContent !== msg) note.textContent = msg;
+}
+
 function changed() {
   const values = {};
   for (const f of fields()) {
@@ -62,6 +94,7 @@ function paint() {
   bar.classList.toggle("err", errors > 0);
   $$("[data-browse]").forEach((b) => { b.disabled = saving || b.dataset.busy === "1"; });
   window.onbeforeunload = total ? (e) => { e.preventDefault(); } : null;
+  applyFont();
   return total;
 }
 
@@ -112,7 +145,6 @@ async function performSave(values, confirmExpansion = false) {
     for (const f of fields()) { if (f.dataset.key in values) f.dataset.initial = String(values[f.dataset.key]); clearError(f); }
     const pending = (r.json.pending_restart || []).length;
     result = pending ? `保存しました（再起動後に反映される設定 ${pending}件）` : "保存しました";
-    if (values["web.display_font"]) document.documentElement.dataset.font = values["web.display_font"];
     paint();
     const migration = r.json.migration_pending;
     const saved = pending ? `設定を保存しました。再起動後に反映される設定が ${pending}件あります` : "設定を保存しました";

@@ -43,7 +43,7 @@ FIELDS = [
     ("setup.auto_prepare_policy", "自動準備の方針", "同意済みの機能パックを自動で取得・構築するタイミング", 1, "select", "", "保存直後", True),
     ("setup.pause_during_recording", "録画中は自動準備を待機", "録画や文字起こしの実行中は、バックグラウンドの取得と環境構築を待機させます", 1, "bool", "", "保存直後", True),
     ("web.display_timezone", "表示タイムゾーン", "IANAのタイムゾーン名（例：Asia/Tokyo）", 2, "text", "", "保存後", True),
-    ("web.display_font", "表示フォント", "", 2, "select", "", "保存後", True),
+    ("web.display_font", "表示フォント", "選ぶとこの画面ですぐ試せます。保存するとすべての画面に反映されます", 2, "select", "", "保存後", True),
     ("notifications.recording_started", "録画開始", "映像の書込が始まったとき", 3, "bool", "", "保存直後", True),
     ("notifications.recording_failed", "録画失敗", "映像を取得できずに終わったとき（手動停止などは除く）", 3, "bool", "", "保存直後", True),
     ("notifications.comment_failed", "コメント収集失敗", "コメントを取得できずに終わったとき", 3, "bool", "", "保存直後", True),

@@ -430,6 +430,19 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path,
                 # 「通知」（cat-3）に4種類のON/OFFがある
                 assert page.locator("#cat-3 [data-kind='bool']").count() == 4
 
+                # 表示フォントは選んだ時点で画面全体に当たり、2書体の見本は置かない。元に戻すで保存済みの書体へ戻る
+                html = page.locator("html")
+                font_sel = page.locator('[data-key="web.display_font"]')
+                assert page.locator(".font-pv").count() == 0
+                assert html.get_attribute("data-font") == "windows" and page.locator("#font-avail").is_hidden()
+                font_sel.select_option("noto-sans-jp")
+                assert html.get_attribute("data-font") == "noto-sans-jp"
+                assert page.locator("#font-avail").is_visible() and "Noto Sans JP" in page.locator("#font-avail").text_content()
+                assert page.locator("#save-text").text_content() == "未保存の変更 1件"
+                page.locator("#discard").click()
+                assert font_sel.input_value() == "windows" and html.get_attribute("data-font") == "windows"
+                assert page.locator("#font-avail").is_hidden()
+
                 # 目次の「音声字幕」へ移っても再読込しない（同じページ内の移動）
                 page.evaluate("window.notReloaded = true")
                 page.locator('.cats a[href="#cat-1"]').click()
