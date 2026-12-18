@@ -1587,7 +1587,8 @@ def _require_standalone_backup(path: Path) -> None:
             Path(str(path) + suffix).lstat()
         except FileNotFoundError:
             continue
-        raise _BackupSidecarError("WALまたはジャーナルが付属する候補です。単独で完結したバックアップを選んでください")
+        # 横に -wal / -shm / -journal があるファイルは、書き込み途中で中身がそろっていないおそれがある
+        raise _BackupSidecarError("書き込み途中の可能性があるため、戻せません")
 
 
 def _backup_selection(path: Path, identity: tuple[int, int], revision: str) -> str:

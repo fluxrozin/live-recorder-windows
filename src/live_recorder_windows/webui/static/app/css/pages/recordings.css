@@ -10,6 +10,8 @@
 .hit { display: grid; grid-template-columns: 76px 74px minmax(0, 1fr) auto; align-items: center; gap: 12px; min-height: 40px; padding: 4px 16px; font-size: 13.5px; }
 .hit + .hit { border-top: 1px solid var(--stroke-2); }
 .hit .t { font-size: 13px; }
+/* 種類のラベルは列幅いっぱいに伸ばさず、文字の幅にする（本文の開始位置は列幅で揃える） */
+.hit > .tag { justify-self: start; }
 /* 本文だけを省略し、投稿者（名前・@ID）は本文が長くても右に残す */
 .hit .bd { display: flex; align-items: baseline; min-width: 0; }
 .hit .bd .bt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

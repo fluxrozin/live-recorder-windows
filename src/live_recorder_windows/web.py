@@ -2513,7 +2513,8 @@ class Web:
             created = next((item["created_at"] for item in items if item["name"] == staged.get("backup_name")), None)
             staged_label = f"{self.dt(created)} のバックアップ" if created else "選んだバックアップ"
         return {
-            "dir": settings["paths"]["backup_dir"], "entries": items, "keep": maint_svc.BACKUP_KEEP,
+            # 表示は %LOCALAPPDATA% などを展開した実際の場所にする（設定値そのものは変えない）
+            "dir": os.path.expandvars(settings["paths"]["backup_dir"]), "entries": items, "keep": maint_svc.BACKUP_KEEP,
             "recovery_failures": self.service.backup_recovery_failures,
             "last": self.service.last_backup, "error": error, "staged": staged, "staged_label": staged_label,
             "restore_pending": target.has_pending_restore(),

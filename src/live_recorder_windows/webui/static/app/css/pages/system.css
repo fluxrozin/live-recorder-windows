@@ -10,10 +10,23 @@
 .meter meter::-webkit-meter-optimum-value { border-radius: 2px; background: var(--acc); }
 .meter.over b { color: var(--warn); }
 .meter.over meter::-webkit-meter-optimum-value { background: var(--warn); }
-/* 状態：取得の健全性はサービス×処理の表（6列）が欠けない幅を取る。狭い幅では全幅にし、右の2枚を下に並べる */
-.sysst { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
-@media (max-width: 1500px) { .sysst { grid-template-columns: minmax(0, 1fr); } .sysst > .col { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; } }
-@media (max-width: 1023px) { .sysst > .col { grid-template-columns: minmax(0, 1fr); } }
+/* 概要：左の列に取得の健全性 → バックアップ、右の列に字幕の処理 → 最終失敗 → 保存先 → 構成。列ごとに上から詰め、段の間に空白を作らない。
+   取得の健全性はサービス×処理の表（6列）が欠けない 3:2 の幅を取る。間隔は列の間隔（16px）に揃える */
+.body.sys { gap: 16px; }
+.sysg { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 16px; align-items: start; }
+.sysg > .col { display: grid; gap: 16px; min-width: 0; }
+/* 1500px以下：列の枠を外して1つのグリッドにし、取得の健全性を全幅、残りを 1:1 で並べる（字幕の処理・最終失敗 → 保存先・バックアップ → 構成） */
+@media (max-width: 1500px) {
+  .sysg { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .sysg > .col { display: contents; }
+  .sysg [aria-labelledby="acq-title"] { grid-column: 1 / -1; }
+  .sysg [aria-labelledby="speech-title"] { order: 1; }
+  .sysg [aria-labelledby="lastfail-title"] { order: 2; }
+  .sysg [aria-labelledby="storage-title"] { order: 3; }
+  .sysg [aria-labelledby="backup-title"] { order: 4; }
+  .sysg [aria-labelledby="config-title"] { order: 5; }
+}
+@media (max-width: 1023px) { .sysg { grid-template-columns: minmax(0, 1fr); } }
 .sys .acts { display: flex; flex-wrap: wrap; gap: 8px; }
 .issues { display: grid; gap: 4px; padding-left: 1.2em; list-style: disc; font-size: 13px; }
 

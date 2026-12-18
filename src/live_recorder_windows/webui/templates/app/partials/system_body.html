@@ -1,7 +1,7 @@
 {% import "app/components/ui.html" as ui %}
-{# 取得の健全性（サービス1行・処理の列）と直近の取得失敗、右に字幕の処理と処理ごとの最終失敗。 #}
+{# 状態：左の列（col="main"）に取得の健全性（サービス1行・処理の列）と直近の取得失敗、右の列（col="side"）に字幕の処理と処理ごとの最終失敗。 #}
 {% set hv = health %}
-<div class="two sysst">
+{% if col == "main" %}
   <section class="card" aria-labelledby="acq-title">
     <h2 id="acq-title">取得の健全性<span class="h-r">{% if hv.degraded %}{{ ui.badge("err", hv.degraded|length ~ "件 連続失敗") }}{% elif sys.health %}{{ ui.badge("ok", "正常") }}{% endif %}</span></h2>
     {% if sys.missing_secrets %}{{ ui.infobar("warn", "認証情報を確認してください", (sys.missing_secrets|map(attribute="label")|join("、")) ~ "：" ~ ("復号できません（再入力が必要）" if sys.missing_secrets|selectattr("state", "equalto", "unreadable")|list else "未登録"), [{"href": "/settings#credentials", "label": "設定で入力"}]) }}{% endif %}
@@ -26,7 +26,7 @@
     <div class="tb-w"><table class="tb" aria-labelledby="fail-title"><tbody>{% for f in failures %}<tr><td class="num nw mute">{{ f.at|dt("%m/%d %H:%M:%S") }}</td><td class="nw">{{ f.platform|svc }}・{{ f.account }}</td><td class="brk">{{ f.reason }}</td></tr>{% endfor %}</tbody></table></div>
     {% else %}<p class="note">記録された取得失敗はありません（この実行中のみ保持）。</p>{% endif %}
   </section>
-  <div class="col">
+{% else %}
     <section class="card" aria-labelledby="speech-title">
       <h2 id="speech-title">字幕の処理{% if sys.speech_retryable %}<span class="h-r"><button type="button" class="btn sm" id="retry-failed-speech" data-open-dialog="speech-retry-dialog">失敗した {{ sys.speech_retryable|num }} 件を一括再試行…</button></span>{% endif %}</h2>
       <div class="tb-w"><table class="tb"><tbody>
@@ -42,5 +42,4 @@
       <div class="tb-w"><table class="tb"><caption class="sr-only">サービスと処理ごとの最終失敗と理由（連続失敗中のものは左の帯に出す）</caption><tbody>{% for h in hv.failures %}<tr><th scope="row" class="nw">{{ h.platform|svc }}・{{ h.kind_label }}</th><td class="num nw mute">{{ h.last_failure_at|dt("%m/%d %H:%M") }}</td><td class="brk">{{ (h.last_reason|reason_label) or "—" }}</td></tr>{% endfor %}</tbody></table></div>
       {% else %}<p class="note">連続失敗のほかに記録された失敗はありません。</p>{% endif %}
     </section>
-  </div>
-</div>
+{% endif %}

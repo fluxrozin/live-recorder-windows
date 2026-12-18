@@ -120,6 +120,20 @@ def test_unknown_schema_backup_is_listed_but_not_restorable(tmp_path):
     assert item["restorable"] is False and "新しい" in item["reason"]
 
 
+def test_system_page_shows_backup_directory_with_variables_expanded(tmp_path, monkeypatch):
+    target, settings, data, state, recording = _root(tmp_path, 18332)
+    monkeypatch.setenv("LR_BACKUP_TEST_ROOT", str(data))
+    settings["paths"]["backup_dir"] = "%LR_BACKUP_TEST_ROOT%\\backups"
+    engine = open_database(data / "live-recorder.sqlite3", 5000)
+    try:
+        service = Service(target, settings, engine, True, recording, data_dir=data, state_dir=state)
+        port = settings["server"]["web_port"]
+        page = TestClient(service.app, base_url=f"http://127.0.0.1:{port}").get("/system").text
+        assert f"<dt>保存先</dt><dd class=\"num\">{data}\\backups " in page and "%LR_BACKUP_TEST_ROOT%" not in page
+    finally:
+        engine.dispose()
+
+
 def test_web_backup_now_stage_and_cancel_restore(tmp_path):
     target, settings, data, state, recording = _root(tmp_path, 18331)
     engine = open_database(data / "live-recorder.sqlite3", 5000)
@@ -144,8 +158,8 @@ def test_web_backup_now_stage_and_cancel_restore(tmp_path):
         assert staged.status_code == 202
         health = client.get("/api/v1/health").json()
         assert health["maintenance_pending"] is True and health["maintenance_kind"] == "restore"
-        # 保守の部分更新：復元の待ちを示し、取り消せる。待ちの間は戻すボタンを押せない
-        maint = client.get("/partials/system/maintenance").text
+        # 左の列の部分更新：復元の待ちを示し、取り消せる。待ちの間は戻すボタンを押せない
+        maint = client.get("/partials/system?col=main").text
         assert "復元を待っています" in maint and 'id="backup-restore-cancel"' in maint
         assert re.search(rf'data-backup-restore="{re.escape(name)}" data-selection="[0-9a-f]{{64}}" data-label="[^"]*" disabled>', maint)
         # 復元の実行待ちの間は新しいバックアップを取らない（自動も手動も）
@@ -239,8 +253,8 @@ def test_wal_only_change_rejected_at_selection_and_execution(tmp_path, monkeypat
     with closing(sqlite3.connect(f"{candidate.as_uri()}?mode=ro", uri=True)) as db:
         assert db.execute("SELECT external_id FROM broadcasts").fetchall() == [("wal-only",)]
     assert candidate.read_bytes() == before
-    assert "WAL" in list_backups(directory, summarize=True)[0]["reason"]
-    with pytest.raises(ValueError, match="WAL"):
+    assert list_backups(directory, summarize=True)[0]["reason"] == "書き込み途中の可能性があるため、戻せません"
+    with pytest.raises(ValueError, match="書き込み途中"):
         stage_backup_restore(target, settings, selection=selection, **args)
     assert not target.maint_request_file.exists()
     wal.unlink()
@@ -255,7 +269,7 @@ def test_wal_only_change_rejected_at_selection_and_execution(tmp_path, monkeypat
         stage_backup_restore(target, settings, selection=legacy_selection, **args)
     stage_backup_restore(target, settings, selection=selection, **args)
     wal.write_bytes(wal_bytes)
-    with pytest.raises(ValueError, match="WAL"):
+    with pytest.raises(ValueError, match="書き込み途中"):
         execute_staged_restore(target)
     assert candidate.read_bytes() == before and wal.read_bytes() == wal_bytes
     assert not target.maint_request_file.exists() and not target.has_pending_restore()
@@ -269,7 +283,7 @@ def test_wal_only_change_rejected_at_selection_and_execution(tmp_path, monkeypat
         return backup_database(source, dest, **kwargs)
 
     monkeypatch.setattr(maintenance, "backup_database", attach_wal_then_copy)
-    with pytest.raises(ValueError, match="WAL"):
+    with pytest.raises(ValueError, match="書き込み途中"):
         execute_staged_restore(target)
     assert _broadcast_ids(live) == ["current"] and not list(target.control.glob("restore-candidate-*"))
 

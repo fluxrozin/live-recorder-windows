@@ -23,7 +23,7 @@ async function run(button, method, url, done, fail, data) {
 function maintenance() {
   document.addEventListener("click", async (event) => {
     const b = event.target.closest("button");
-    if (!b || !b.closest("[data-region='system-maint']")) return;
+    if (!b || !b.closest(".sysg")) return;
     if (b.id === "reconcile-start") run(b, "POST", "/api/v1/storage/reconcile", "ストレージ照合を開始しました", "ストレージ照合を開始できませんでした");
     else if (b.id === "reconcile-cancel") run(b, "POST", `/api/v1/storage/reconcile/cancel?run_id=${encodeURIComponent(b.dataset.runId)}`, "ストレージ照合の取消を受け付けました", "取り消せませんでした");
     else if (b.id === "backup-now") run(b, "POST", "/api/v1/backups", "バックアップを作成しました", "バックアップを作成できませんでした");

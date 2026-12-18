@@ -1,8 +1,7 @@
 {% import "app/components/ui.html" as ui %}
-{# 保守：左に保存先・ストレージ照合・保存先の移行、右に DB のバックアップと構成。 #}
+{# 保守：左の列（col="main"）に DB のバックアップ、右の列（col="side"）に保存先（容量・ストレージ照合・保存先の移行）と構成。 #}
 {% set L = labels %}{% set bk = backup %}{% set rc = reconcile %}{% set mg = migration %}
-<div class="two">
-  <div class="col">
+{% if col == "side" %}
     <section class="card" aria-labelledby="storage-title">
       <h2 id="storage-title">保存先<span class="h-r">{{ ui.badge("ok", "使用可") if sys.media_ready else ui.badge("err", "使用できません") }}</span></h2>
       <dl class="kvl">
@@ -61,8 +60,7 @@
       {% endif %}
       {% endif %}
     </section>
-  </div>
-  <div class="col">
+{% else %}
     <section class="card" aria-labelledby="backup-title">
       <h2 id="backup-title">DBのバックアップ<span class="h-r"><button type="button" class="btn sm" id="backup-now"{{ ' disabled' if bk.staged or bk.restore_pending }}>今すぐバックアップ</button></span></h2>
       <p class="note">1日1回自動で取り、所有を確認できた新しい{{ bk.keep }}世代を残します。</p>
@@ -87,8 +85,11 @@
           <td class="rt">{% if item.restorable %}<button type="button" class="btn sub sm" data-backup-restore="{{ item.name }}" data-selection="{{ item.selection }}" data-label="{{ item.created_at|dt }}"{{ ' disabled' if bk.staged or bk.restore_pending }}>このバックアップに戻す…</button>{% else %}<small>{{ item.reason }}</small>{% endif %}</td>
         </tr>{% endfor %}</tbody></table></div>
       {% endif %}
-
-      <h3 id="config-title">構成</h3>
+    </section>
+{% endif %}
+{% if col == "side" %}
+    <section class="card" aria-labelledby="config-title">
+      <h2 id="config-title">構成</h2>
       <dl class="kvl">
         <dt>Webポート</dt><dd class="num">127.0.0.1:{{ port }}</dd>
         <dt>FFmpeg / ffprobe</dt><dd class="num">{% if sys.tools %}{{ sys.tools.release }}（HTTPS {{ "対応" if sys.tools.https else "非対応" }}）{% else %}{{ ui.badge("err", "確認できません") }} {{ sys.tools_error }}{% endif %}</dd>
@@ -101,5 +102,4 @@
         <dt>インスタンスID</dt><dd class="num">{{ sys.instance_id }}</dd>
       </dl>
     </section>
-  </div>
-</div>
+{% endif %}

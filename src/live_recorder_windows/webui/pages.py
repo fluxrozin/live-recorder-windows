@@ -32,7 +32,6 @@ class Pages:
             "/system/logs": self.system_logs_page,
             "/partials/system": self.partial_system,
             "/partials/system/meters": self.partial_system_meters,
-            "/partials/system/maintenance": self.partial_system_maint,
             "/partials/logs": self.partial_logs,
             "/recordings/{session_id}": self.recording_page,
             "/recordings/{session_id}/logs": self.recording_logs_page,
@@ -178,14 +177,15 @@ class Pages:
         model = await system.overview(self.web)
         return self.page("system", "pulse", "システム", **model)
 
-    async def partial_system(self):
-        return self.part("system_body", **(await system.overview(self.web)))
+    async def partial_system(self, request: Request):
+        # 概要は左右の列ごとに部分更新する（状態のカードの下に保守のカードを続け、列ごとに上から詰める）
+        col = request.query_params.get("col") or "main"
+        if col not in ("main", "side"):
+            return HTMLResponse("", status_code=422)
+        return self.part("system_col", col=col, **(await system.overview(self.web)))
 
     async def partial_system_meters(self):
         return self.part("system_meters", meters=await system.meters_only(self.web))
-
-    async def partial_system_maint(self):
-        return self.part("system_maint", **(await system.overview(self.web)))
 
     async def system_logs_page(self, request: Request):
         model = await logs.model(self.web, request, session="")

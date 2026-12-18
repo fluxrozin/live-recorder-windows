@@ -339,8 +339,8 @@ def test_dashboard_groups_the_same_display_name(tmp_path: Path):
         assert "六人" not in breakdown and "その他／総計" not in page
         assert 'href="/system#reconcile-title"' not in page and 'id="reconcile-title"' in page
         assert "alice ·" not in page and "bob ·" not in page and "管理容量" not in page and "上限なし" not in page
-        # 並び：取得の健全性 → 字幕の処理 → 最終失敗、右の列に保存先（容量・照合）→ バックアップ
-        order = [page.find(f'id="{key}-title"') for key in ("acq", "speech", "lastfail", "storage", "reconcile", "backup")]
+        # 並び：左の列に取得の健全性 → バックアップ、右の列に字幕の処理 → 最終失敗 → 保存先（容量・照合）→ 構成
+        order = [page.find(f'id="{key}-title"') for key in ("acq", "backup", "speech", "lastfail", "storage", "reconcile", "config")]
         assert all(i > 0 for i in order) and order == sorted(order)
         assert 'id="reconcile-start"' in page and 'id="reconcile-cancel"' not in page
         assert "保存容量・ストレージ照合" not in page
@@ -349,7 +349,7 @@ def test_dashboard_groups_the_same_display_name(tmp_path: Path):
             "checked": 0, "target_count": None, "ok": 0, "anomaly_total": 0, "unconfirmed": 0,
             "anomalies": [], "issue_counts": {}, "truncated": False,
         }
-        running = client.get("/partials/system/maintenance").text  # 照合は保守の部分更新
+        running = client.get("/partials/system?col=side").text  # 照合は右の列の部分更新
         assert 'id="reconcile-cancel" data-run-id="running-view"' in running
         assert 'id="reconcile-start"' not in running
         service.reconciler._latest.update(
@@ -357,7 +357,7 @@ def test_dashboard_groups_the_same_display_name(tmp_path: Path):
             unconfirmed_counts={"changed": 1}, issue_counts={"content_mismatch": 1},
             anomalies=[{"issue": "content_mismatch", "file": "demo_speech.srt", "segment_id": "seg1"}],
         )
-        for html in (client.get("/partials/system/maintenance").text, client.get("/system").text):
+        for html in (client.get("/partials/system?col=side").text, client.get("/system").text):
             assert "<dt>確認不能の内訳</dt><dd>処理中・照合中に変更 1 件</dd>" in html
             assert "SRTの内容がDBと不一致 1 件" in html and "demo_speech.srt" in html
         assert "<dt>確定した録画</dt>" not in system.text

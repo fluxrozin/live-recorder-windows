@@ -319,7 +319,7 @@ def test_cross_search_attributes_speech_to_the_registered_streamer(tmp_path):
         assert "おはよう発話" in speech_hit.text and "配信者A" in speech_hit.text and "@streamer-a" in speech_hit.text
         # 発話は区間のタイムラインのその位置へ進む
         assert f'href="/recordings/{session_id}/timeline?seg={segment_id}&amp;at=1000#at"' in speech_hit.text
-        assert '<span class="tag a">▶ 発話</span>' in speech_hit.text
+        assert '<span class="tag a">発話</span>' in speech_hit.text
         assert "こんにちはテスト" not in speech_hit.text
         partial = client.get("/partials/search?q=おはよう")
         assert partial.status_code == 200 and "おはよう発話" in partial.text and "配信者A" in partial.text
@@ -330,7 +330,7 @@ def test_cross_search_attributes_speech_to_the_registered_streamer(tmp_path):
         by_commenter = client.get("/search?author=花子").text
         assert "こんにちはテスト" in by_commenter
         assert "おはよう発話" not in by_commenter
-        assert '<span class="tag a">▶ 発話</span>' not in by_commenter
+        assert '<span class="tag a">発話</span>' not in by_commenter
         assert "こんにちはテスト" in client.get("/search?q=テスト").text
         assert "おはよう発話" not in client.get("/search?q=テスト").text
         mixed = client.get("/search").text
@@ -343,7 +343,7 @@ def test_cross_search_attributes_speech_to_the_registered_streamer(tmp_path):
         head = viewer.text.split('<header class="crumb">')[1].split('</div>')[0]
         assert '</span>配信者A</p>' in head and '<h1>live ' in head and '・@streamer-a' in head
         comments_only = client.get("/search?kind=comment").text
-        assert "こんにちはテスト" in comments_only and "おはよう発話" not in comments_only and '<span class="tag a">▶ 発話</span>' not in comments_only
+        assert "こんにちはテスト" in comments_only and "おはよう発話" not in comments_only and '<span class="tag a">発話</span>' not in comments_only
         speech_only = client.get("/search?kind=speech").text
         assert "おはよう発話" in speech_only and "ゲストの声" in speech_only and "こんにちはテスト" not in speech_only
         assert 'aria-current="page">発話</a>' in speech_only and "kind=speech" in speech_only

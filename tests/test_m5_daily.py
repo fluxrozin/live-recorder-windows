@@ -216,10 +216,10 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
                 assert 'data-region="system-meters"' not in resp.text and 'id="storage-title"' not in resp.text
                 assert "最大監視間隔" in resp.text
             if path == "/system":
-                # 状態：取得の健全性 → 失敗 → 字幕の処理 → 最終失敗、保守：保存先（容量・照合・移行） → バックアップ → 構成
-                order = [resp.text.find(f'id="{key}-title"') for key in ("acq", "fail", "speech", "lastfail")]
+                # 左の列：取得の健全性 → 失敗 → バックアップ、右の列：字幕の処理 → 最終失敗 → 保存先（容量・照合・移行） → 構成
+                order = [resp.text.find(f'id="{key}-title"') for key in ("acq", "fail", "backup")]
                 assert all(i > 0 for i in order) and order == sorted(order)
-                order = [resp.text.find(f'id="{key}-title"') for key in ("storage", "reconcile", "backup", "config")]
+                order = [resp.text.find(f'id="{key}-title"') for key in ("speech", "lastfail", "storage", "reconcile", "config")]
                 assert all(i > 0 for i in order) and order == sorted(order)
                 assert 'id="auth-title"' not in resp.text  # 認証情報パネルは置かず、未登録は健全性で示す
                 assert 'data-region="system-meters" data-src="/partials/system/meters"' in resp.text
@@ -240,14 +240,21 @@ def test_m5_all_8_screens_subtitles_secrets_and_m6_boundary(tmp_path):
             "/partials/streamers", "/partials/recordings", f"/partials/recordings/{sid}", f"/partials/recordings/{sid}/head",
             f"/partials/timeline/{sid}?seg=all&part=rows", "/partials/search?q=テスト",
             f"/partials/timeline/{sid}?seg={sid}&q=おはよう&part=rows", f"/partials/timeline/{sid}?seg={sid}&part=status",
-            "/partials/system", "/partials/system/maintenance", "/partials/settings/models", "/partials/logs", f"/partials/logs?session={sid}",
+            "/partials/system", "/partials/system?col=side", "/partials/settings/models", "/partials/logs", f"/partials/logs?session={sid}",
         ]:
             presp = client.get(ppath)
             assert presp.status_code == 200, f"{ppath} failed: {presp.status_code}"
+            # 概要は列ごとの部分更新：左は取得の健全性 → バックアップ、右は字幕の処理 → 最終失敗 → 保存先 → 構成
             if ppath == "/partials/system":
-                assert 'id="fail-title"' in presp.text and 'id="reconcile-title"' not in presp.text
-            if ppath == "/partials/system/maintenance":
-                assert 'id="storage-title"' in presp.text and 'id="reconcile-title"' in presp.text and 'id="fail-title"' not in presp.text
+                order = [presp.text.find(f'id="{key}-title"') for key in ("acq", "fail", "backup")]
+                assert all(i >= 0 for i in order) and order == sorted(order)
+                assert 'id="speech-title"' not in presp.text and 'id="storage-title"' not in presp.text and 'id="config-title"' not in presp.text
+            if ppath == "/partials/system?col=side":
+                order = [presp.text.find(f'id="{key}-title"') for key in ("speech", "lastfail", "storage", "reconcile", "config")]
+                assert all(i >= 0 for i in order) and order == sorted(order)
+                assert 'id="acq-title"' not in presp.text and 'id="backup-title"' not in presp.text
+        assert client.get("/partials/system?col=other").status_code == 422
+        assert client.get("/partials/system/maintenance").status_code == 404
 
         # Extended ASS jobs count toward the dashboard's subtitle KPI and get their own queue row.
         with engine.begin() as conn:
