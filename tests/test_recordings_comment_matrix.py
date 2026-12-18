@@ -16,6 +16,7 @@ from live_recorder_windows import recorder as recorder_module
 from live_recorder_windows.database import broadcasts, comments, open_database, segments, sessions
 from live_recorder_windows.recorder import CommentSegmentCache, Recorder
 from live_recorder_windows.web import COMMENT_SEGMENT_LABEL, Web, history_flow, subtitle_cell, subtitle_matrix
+from live_recorder_windows.webui import status
 
 BASE = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 
@@ -88,6 +89,12 @@ def _session(conn, sid: str, *, comment_state: str, parts: list[dict], posted: l
         ))
 
 
+def _flow(row: dict) -> dict:
+    """録画一覧・ホームの行の処理の流れ（新しい画面の status.pipeline・5段）を段の key で引く。
+    区間は _history_for_table が読んだもの（_segments）をそのまま使う。"""
+    return {stage["key"]: stage for stage in status.pipeline(row, None, row["_segments"])}
+
+
 def _part(start_minutes: int, minutes: int = 30) -> dict:
     return {"started_at": _iso(BASE + timedelta(minutes=start_minutes)), "duration_ms": minutes * 60_000}
 
@@ -105,16 +112,25 @@ def test_history_shows_why_completed_extended_ass_needs_regeneration(recorder, c
     for filters in ({}, {"need": "attention"}, {"quality": "subtitle"}):
         rows, total = web._history_for_table(1, 5, None, None, **filters)
         assert total == 1
-        cell = rows[0]["flow"][-1]
-        assert cell["cls"] == "part" and "再生成必要" in cell["word"]
+        flow = _flow(rows[0])
+        assert list(flow) == ["video", "comment", "speech", "ass", "srt"]
+        cell = flow["ass"]
+        assert cell["code"] == "part" and "再生成必要" in cell["word"]
         assert "ASS：再生成必要" in cell["tip"]
         if count == 2:
             assert "区間1 完了" in cell["tip"] and "区間2 再生成必要" in cell["tip"]
+        # 5段目の SRT：どの区間もコメントSRT・音声SRTを出していない
+        assert flow["srt"]["label"] == flow["srt"]["word"] == "未出力" and flow["srt"]["tip"] == "SRT：未出力"
     with recorder.engine.begin() as conn:
         conn.execute(segments.update().values(ass_needs_regen=False))
     assert recorder.history_need_counts(None, None)["attention"] == 0
     row = web._history_for_table(1, 5, None, None)[0][0]
-    assert row["flow"][-1]["cls"] == "ext" and not row["flow"][-1]["notes"]
+    assert _flow(row)["ass"]["code"] == "ext" and not _flow(row)["ass"]["notes"]
+    # 両SRTを出力し終えると SRT は完了（記号だけで語を出さない）
+    with recorder.engine.begin() as conn:
+        conn.execute(segments.update().values(srt_state="valid", speech_export_state="valid"))
+    srt = _flow(web._history_for_table(1, 5, None, None)[0][0])["srt"]
+    assert srt["code"] == "ok" and srt["label"] == "完了" and srt["word"] == ""
 
 
 @pytest.mark.parametrize("state, word", [("active", "収集中"), ("partial", "一部のみ"), ("failed", "収集失敗")])
@@ -145,10 +161,13 @@ def test_history_keeps_output_issues_separate_from_sources(recorder):
     web.service = SimpleNamespace(recorder=recorder, engine=recorder.engine)
     rows, total = web._history_for_table(1, 5, None, None, need="attention")
     assert total == 1
-    _, comment, speech, ass = rows[0]["flow"]
-    assert comment["cls"] == speech["cls"] == "ok"
+    flow = _flow(rows[0])
+    comment, speech, ass, srt = flow["comment"], flow["speech"], flow["ass"], flow["srt"]
+    assert comment["code"] == speech["code"] == "ok"
     assert "SRT出力保留" in comment["tip"] and "SRT出力失敗" in speech["tip"]
     assert "区間2は拡張ASSなし" in ass["tip"]
+    # 5段目の SRT は区間2の音声SRTの失敗を代表に出す（失敗＞保留＞未出力）
+    assert srt["code"] == "fail" and srt["tip"] == f"SRT：{srt['label']}" and srt["word"] == srt["label"]
 
 
 def test_history_comment_list_and_need_views(recorder):

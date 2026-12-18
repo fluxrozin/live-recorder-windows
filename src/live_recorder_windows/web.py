@@ -453,7 +453,10 @@ def _user_message(exc: BaseException) -> str:
 
 
 def monitor_badge(state: str, reason: str | None = None) -> tuple[str, str]:
-    """配信バッジの種類と文言。LIVE資格のない応答だけ「配信不可」にする。"""
+    """配信バッジの種類と文言。LIVE資格のない応答だけ「配信不可」にする。
+
+    旧画面の判定。新しい画面は webui.status.monitor_status を使い、これは試験の比較元としてだけ残す
+    （tests/test_webui_status.py・test_coverage_targets.py）。"""
     if state == "UNKNOWN" and reason == USER_NOT_FOUND_REASON:
         return "idle", "配信不可"
     return MONITOR_KIND.get(state, "warn"), MONITOR_LABEL.get(state, "状態不明")
@@ -721,7 +724,10 @@ def _history_comment(row: dict, cell: dict, states: list[str]) -> dict:
 
 
 def history_flow(row: dict, active: dict | None, segs: list | None = None) -> list[dict]:
-    """「処理の流れ」の4段。各段は状態の分類・表示語・ツールチップ（読み上げと同じ文言）を持つ。"""
+    """「処理の流れ」の4段。各段は状態の分類・表示語・ツールチップ（読み上げと同じ文言）を持つ。
+
+    旧画面の判定。新しい画面は webui.status.pipeline（5段）を使い、これは試験の比較元としてだけ残す
+    （tests/test_webui_status.py・test_recordings_comment_matrix.py）。"""
     segs = segs or []
     ass_states = [
         "needs_regen" if seg.ass_needs_regen and seg.ass_state == "completed" else seg.ass_state
@@ -886,9 +892,9 @@ class Web:
         self.pick_folder = pick_folder
         self.env = Environment(loader=FileSystemLoader(ROOT / "templates"), autoescape=select_autoescape(["html"]), trim_blocks=True, lstrip_blocks=True)
         self.env.filters.update(
-            dt=self.dt, dtms=self.dtms, ago=self.ago, probe_reason=self.probe_reason, reason_label=stored_reason_label, size=self.size, hms=self.hms, cue=self.cue_clock,
-            svc=lambda v: SERVICE_LABEL.get(v, v), mode=lambda v: MODE_LABEL.get(v, v),
-            rec=lambda v: REC_LABEL.get(v, v), srt=lambda v: SRT_LABEL.get(v, v),
+            dt=self.dt, dtms=self.dtms, ago=self.ago, reason_label=stored_reason_label, size=self.size, hms=self.hms, cue=self.cue_clock,
+            svc=lambda v: SERVICE_LABEL.get(v, v),
+            rec=lambda v: REC_LABEL.get(v, v),
             sp=lambda v: SPEECH_LABEL.get(v, v), ass=lambda v: ASS_LABEL.get(v, v),
             ext_ass=lambda v: EXTENDED_ASS_LABEL.get(v, v),
             cmt=lambda v: COMMENT_LABEL.get(v, v), mon=lambda v: MONITOR_LABEL.get(v, v),
@@ -1659,24 +1665,32 @@ class Web:
     def _resource_sample(self):
         return sample_resources(include_gpu=self.settings["subtitles"]["speech"]["speech_device"] == "cuda")
 
-    def _history_for_table(self, *args, **kwargs):
-        rows, total = self.recorder.history(*args, **kwargs)
-        # 表示中の保存動画だけを一括取得する。APIには表示文言・欠損理由を追加しない。
-        gaps = {r["id"]: [] for r in rows if r["file_count"] and r["recording_gap"]}
-        parts = {r["id"]: [] for r in rows if r["file_count"]}
+    def history_segments(self, rows: list[dict]) -> dict[str, list]:
+        """録画の行の有効区間（保存動画のある行だけ・区間番号順）。長さの帯と処理の流れ（status.pipeline）の両方が使う。"""
+        parts: dict[str, list] = {r["id"]: [] for r in rows if r["file_count"]}
         if parts:
-            c, s = collection_gaps.c, segments.c
+            s = segments.c
             with self.service.engine.connect() as connection:
-                if gaps:
-                    for gap in connection.execute(sa.select(c.session_id, c.reason, c.started_at, c.ended_at).where(
-                        c.session_id.in_(tuple(gaps)), c.job_kind == "recording", c.gap_kind == "confirmed",
-                    )):
-                        gaps[gap.session_id].append(gap)
                 for seg in connection.execute(sa.select(
                     s.session_id, s.segment_no, s.duration_ms, s.timeline_shifts_json,
                     s.srt_state, s.speech_export_state, s.speech_state, s.ass_state, s.ass_kind, s.ass_path, s.ass_needs_regen,
+                    s.srt_path, s.speech_path,
                 ).where(s.session_id.in_(tuple(parts)), s.state == "valid").order_by(s.segment_no.asc(), s.id.asc())):
                     parts[seg.session_id].append(seg)
+        return parts
+
+    def _history_for_table(self, *args, **kwargs):
+        rows, total = self.recorder.history(*args, **kwargs)
+        # 表示中の保存動画だけを一括取得する。APIには表示文言・欠損理由を追加しない（/api/v1 は recorder.history を直接返す）。
+        gaps = {r["id"]: [] for r in rows if r["file_count"] and r["recording_gap"]}
+        parts = self.history_segments(rows)
+        if gaps:
+            c = collection_gaps.c
+            with self.service.engine.connect() as connection:
+                for gap in connection.execute(sa.select(c.session_id, c.reason, c.started_at, c.ended_at).where(
+                    c.session_id.in_(tuple(gaps)), c.job_kind == "recording", c.gap_kind == "confirmed",
+                )):
+                    gaps[gap.session_id].append(gap)
             for row in rows:
                 if row["id"] in gaps:
                     row["quality_notes"] = _history_quality(gaps[row["id"]], row["duration_ms"])
@@ -1686,7 +1700,7 @@ class Web:
             act = active.get(row["id"])
             row["live"] = bool(act and not row["ended_at"] and act.get("receiving", act.get("recording")))
             row["bar"] = duration_bar(segs, gaps.get(row["id"], []))
-            row["flow"] = history_flow(row, act, segs)
+            row["_segments"] = segs  # 画面サーバー層の presenters.recordings._rows が読み直さずに使う
         return rows, total
 
     def history_days(self, rows: list[dict]) -> list[dict]:

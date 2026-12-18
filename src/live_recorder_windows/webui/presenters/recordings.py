@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlalchemy as sa
 
-from ...database import segments, streamers
+from ...database import streamers
 from ...recorder import MODE_LABEL, SERVICE_LABEL
 from ...streamers import avatar_mark
 from .. import status
@@ -39,16 +39,9 @@ def quality(row: dict) -> dict:
 
 def _rows(web, rows: list[dict], started_fmt: str = "%m/%d %H:%M") -> list[dict]:
     names = display_names(web)
-    ids = tuple(row["id"] for row in rows if row["file_count"])
-    parts: dict[str, list] = {row["id"]: [] for row in rows}
-    if ids:
-        s = segments.c
-        with web.service.engine.connect() as connection:
-            for seg in connection.execute(sa.select(
-                s.session_id, s.segment_no, s.speech_state, s.ass_state, s.ass_kind, s.ass_path, s.ass_needs_regen,
-                s.srt_state, s.speech_export_state, s.srt_path, s.speech_path,
-            ).where(s.session_id.in_(ids), s.state == "valid").order_by(s.segment_no.asc(), s.id.asc())):
-                parts[seg.session_id].append(seg)
+    # 区間は web.history_segments の1か所で読む。_history_for_table を通った行はその結果（_segments）を使う。
+    missing = [row for row in rows if "_segments" not in row]
+    parts = web.history_segments(missing) if missing else {}
     active = {row["id"]: row for row in web.recorder.active_rows()}
     voice = web._active_voice_job()
     out = []
@@ -64,7 +57,8 @@ def _rows(web, rows: list[dict], started_fmt: str = "%m/%d %H:%M") -> list[dict]
             "duration": web.hms(row["duration_ms"], ms=True) if row.get("duration_ms") else "—",
             "size": web.size(row.get("size_bytes")), "comments": f"{row.get('comments') or 0:,}", "live": live,
             "voice_activity": voice["label"] if voice and voice.get("session_id") == row["id"] else "",
-            "pipeline": status.pipeline(row, act, parts.get(row["id"], [])), "quality": quality(row),
+            "pipeline": status.pipeline(row, act, row["_segments"] if "_segments" in row else parts.get(row["id"], [])),
+            "quality": quality(row),
         })
     return out
 
