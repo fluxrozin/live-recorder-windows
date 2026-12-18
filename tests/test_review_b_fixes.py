@@ -633,6 +633,57 @@ def test_sync_reconciles_before_another_save(review_page, failure):
     expect(offset).to_have_attribute("data-base", "2600")
 
 
+def test_sync_reconciled_notice_tracks_other_tab(review_page):
+    from playwright.sync_api import expect
+
+    page = review_page
+    sid = ui_fixture.STRESS_SESSION
+    path = f"/recordings/{sid}/timeline?seg={sid}&mode=finish&step=sync"
+    page.goto(path, wait_until="networkidle")
+    offset = page.locator("#sync-offset")
+    shifts = page.locator("[data-use-timeline-shifts]")
+    note = page.locator('[data-notice="sync"]')
+
+    def lose_response(route):
+        assert route.fetch().json()["saved"]
+        route.abort()
+
+    page.route("**/comment-sync", lose_response, times=1)
+    offset.fill("1200")
+    page.locator("[data-save-offset]").click()
+    expect(note).to_contain_text("1200 ms")
+    expect(note).to_contain_text("未確認")
+    expect(page.locator("[data-sync-dirty]")).to_be_hidden()
+
+    second = page.context.new_page()
+    second.goto(path, wait_until="networkidle")
+    second.locator("#sync-offset").fill("2400")
+    second.locator("[data-save-offset]").click()
+    expect(offset).to_have_value("2400")
+    expect(page.locator("#sync-help")).to_contain_text("2,400 ms")
+    expect(note).to_contain_text("2400 ms")
+    expect(note).not_to_contain_text("1200 ms")
+
+    # 数値が変わらず、時間の飛びの補正だけが変わる場合も追従する。
+    second_shifts = second.locator("[data-use-timeline-shifts]")
+    second_shifts.press("Space")
+    selected = second_shifts.is_checked()
+    second.locator("[data-save-offset]").click()
+    expect(shifts).to_be_checked(checked=selected)
+    expect(note).to_contain_text("有効" if selected else "無効")
+    expect(note).to_contain_text("未確認")
+    expect(page.locator("[data-sync-dirty]")).to_be_hidden()
+
+    offset.fill("2600")
+    with page.expect_response("**/comment-sync") as result:
+        page.locator("[data-save-offset]").click()
+    assert result.value.ok and result.value.json()["saved"]
+    payload = result.value.request.post_data_json
+    assert payload["expected_sync_offset_ms"] == 2400
+    assert payload["expected_use_timeline_shifts"] is selected
+    expect(note).to_be_empty()
+
+
 def test_sync_status_waits_for_save_after_browser_disconnect(review_page, monkeypatch):
     from playwright.sync_api import expect
 

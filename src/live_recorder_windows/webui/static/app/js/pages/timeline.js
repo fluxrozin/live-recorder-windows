@@ -371,6 +371,7 @@ async function generate(button, m) {
 const SYNC_RE = /^-?\d+$/;
 let syncDraft = null; // { base, baseShifts }：編集を始めた時点の保存値
 let syncCheck = null; // 結果未確認または競合。保存後に同じ区間の状態を取得するまで再送しない。
+let syncResultNotice = ""; // 照合後も直前の操作結果と、別タブでも変わる現在値を区別する。
 function offsetField() { return $("[data-sync-offset]"); }
 function shiftsBox() { return $("[data-use-timeline-shifts]"); }
 function readOffset() {
@@ -425,6 +426,7 @@ async function saveOffset(button) {
   if (!m || !f || syncCheck || button.disabled || m.segmentId !== $("#sync-form").dataset.sync) return;
   if (offset === null) { toast("時刻補正は -600000〜600000 の整数ミリ秒で指定してください", true); return; }
   const saved = m.savedOffset, savedShifts = box ? m.savedShifts : null;
+  syncResultNotice = "";
   if (syncDraft && (syncDraft.base !== saved || (box && syncDraft.baseShifts !== savedShifts))) {
     syncDraft.base = saved;
     if (box) syncDraft.baseShifts = savedShifts;
@@ -509,13 +511,15 @@ function sync() {
         syncDraft = null;
         if (readOffset() === m.savedOffset && (!box || box.checked === m.savedShifts)) applyPreview(null, null);
       }
-      const current = `現在の保存値は ${m.savedOffset} ms${box ? `（時間の飛びの補正：${m.savedShifts ? "有効" : "無効"}）` : ""} です。`;
-      notice("sync", `${conflict || "直前の保存結果は未確認です。"} ${current}`);
+      syncResultNotice = conflict || "直前の保存結果は未確認です。";
     } else if (unchanged) return;
     else if (!syncDraft) {
       f.value = String(m.savedOffset);
       if (box) box.checked = m.savedShifts;
-    } else notice("sync", `保存値が ${m.savedOffset} ms${box ? `（時間の飛びの補正：${m.savedShifts ? "有効" : "無効"}）` : ""} に変わりました。`);
+    }
+    const current = `${m.savedOffset} ms${box ? `（時間の飛びの補正：${m.savedShifts ? "有効" : "無効"}）` : ""}`;
+    if (syncResultNotice) notice("sync", `${syncResultNotice} 現在の保存値は ${current} です。`);
+    else if (syncDraft) notice("sync", `保存値が ${current} に変わりました。`);
     f.dataset.base = String(m.savedOffset);
     $("[data-saved-ms]").textContent = m.savedOffset.toLocaleString("ja-JP");
     if (box) box.dataset.baseShifts = m.savedShifts ? "1" : "0";
