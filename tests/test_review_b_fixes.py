@@ -289,3 +289,51 @@ def test_rb1_rb2_archive_delete_returns_to_list_and_preview_offset_survives_filt
         server.should_exit = True
         thread.join(timeout=10)
         engine.dispose()
+
+def test_long_streamer_name_stays_inside_the_panel(tmp_path, browser_port):
+    """長い表示名の配信者でもパネルの中身がパネルの幅を押し広げず、ページが横にスクロールしない。
+    見出しは2行まで折り返し、アカウント行の名前は1行で省略して、状態の印とボタンはパネルの中に残る。"""
+    from playwright.sync_api import expect, sync_playwright
+
+    port = browser_port
+    service, engine = _service(tmp_path, port)
+    server, thread = _serve(service)
+    base = f"http://127.0.0.1:{port}"
+    probe = """() => { const pane = document.querySelector('main aside.pane'); const r = pane.getBoundingClientRect();
+      const inside = [...pane.querySelectorAll('.acc2 .bdg, .acc2 button, .pn-h button')]
+        .every(el => { const b = el.getBoundingClientRect(); return b.width === 0 || (b.left >= r.left - 1 && b.right <= r.right + 1); });
+      const h = pane.querySelector('#panel-title');
+      return {page: document.documentElement.scrollWidth - innerWidth, pane: pane.scrollWidth - pane.clientWidth, inside,
+              lines: Math.round(h.getBoundingClientRect().height / parseFloat(getComputedStyle(h).lineHeight)), title: h.title}; }"""
+    try:
+        with sync_playwright() as p:
+            browser = None
+            for launch_kwargs in ({"channel": "chrome", "args": ["--no-sandbox"]}, {"channel": "msedge", "args": ["--no-sandbox"]}, {}):
+                try:
+                    browser = p.chromium.launch(**launch_kwargs)
+                    break
+                except Exception:
+                    continue
+            if browser is None:
+                pytest.skip("No Playwright Chromium/Chrome/Edge browser available")
+            try:
+                page = browser.new_page()
+                errors: list[str] = []
+                page.on("pageerror", lambda exc: errors.append(str(exc)))
+                for width in (1440, 1280, 1110):
+                    page.set_viewport_size({"width": width, "height": 900})
+                    page.goto(f"{base}/streamers/14")
+                    expect(page.locator("body[data-ready]")).to_have_count(1)
+                    expect(page.locator("#panel-title")).to_contain_text("とても長い表示名")
+                    got = page.evaluate(probe)
+                    assert got["page"] <= 0 and got["pane"] <= 0, (width, got)
+                    assert got["inside"], (width, got)
+                    assert 1 <= got["lines"] <= 2 and "とても長い表示名" in got["title"], (width, got)
+                    assert "とても長い表示名" in (page.locator(".acc2 .acc-t b").first.get_attribute("title") or "")
+                assert errors == []
+            finally:
+                browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        engine.dispose()

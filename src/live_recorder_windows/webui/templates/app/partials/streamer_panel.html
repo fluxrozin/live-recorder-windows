@@ -8,7 +8,7 @@
 <div class="pn" data-panel-key="{{ P.key }}" data-url="{{ P.url }}" data-name="{{ P.name }}" data-selected="{{ P.selected or '' }}" data-kind="{{ P.kind }}"{% if P.profile %} data-profile="{{ P.profile.id }}"{% endif %}>
   <div class="pn-h">
     {{ ui.avatar(P.avatar, "lg") }}
-    <div class="pn-ht"><h2 id="panel-title" tabindex="-1">{{ P.name }}</h2>
+    <div class="pn-ht"><h2 id="panel-title" tabindex="-1" title="{{ P.name }}">{{ P.name }}</h2>
       <div class="sub">アカウント {{ P.account_count }}{% if P.live %}　{{ ui.badge("live", "配信中", True) }}{% endif %}{% if P.recording %}　{{ ui.badge("rec", "録画中", True) }}{% endif %}</div></div>
     <button type="button" class="btn sm ic" data-panel-close aria-label="詳細を閉じる">{{ ui.icon("x") }}</button>
   </div>
@@ -37,7 +37,7 @@
     {% for a in P.accounts %}
     <div class="acc2{{ ' cur' if a.id == P.selected }}" data-sid="{{ a.id }}" data-name="{{ a.name }}" data-mon="{{ 'true' if a.monitoring else 'false' }}" data-rec="{{ 'true' if a.recording else 'false' }}" data-auto="{{ 'true' if a.auto_open else 'false' }}">
       <span class="svc {{ a.platform }}" aria-hidden="true">{{ {"tiktok": "TT", "twitcasting": "TC"}.get(a.platform, a.platform[:2]|upper) }}</span>
-      <div class="acc-t"><b>{{ a.service }}・{{ a.name }} <span class="mute">@{{ a.nid }}</span>{% if not a.listed %} {{ ui.tag("一覧から削除済み") }}{% endif %}</b>
+      <div class="acc-t"><b title="{{ a.service }}・{{ a.name }} @{{ a.nid }}">{{ a.service }}・{{ a.name }} <span class="mute">@{{ a.nid }}</span>{% if not a.listed %} {{ ui.tag("一覧から削除済み") }}{% endif %}</b>
         <small class="num">確認 {% if a.checked.iso %}<time datetime="{{ a.checked.iso }}" title="{{ a.checked.title }}" class="{{ 'stale' if a.checked.stale }}" data-checked>{{ a.checked.text }}</time>{% else %}<span data-checked>未確認</span>{% endif %}・録画 {{ a.sessions|num }}件{% if a.reason %}・<span class="why">{{ a.reason }}</span>{% endif %}</small></div>
       {{ ui.state_badge(a.state) }}
       <div class="row2">

@@ -43,4 +43,4 @@
 </nav>{% endmacro %}
 
 {# 投稿者：名前と ID（読む・検索では ID を付け、仕上げるでは名前だけ）。 #}
-{% macro author(a, with_id=True) %}<span class="au">{{ a.name }}{% if with_id and a.id %}<span class="id">@{{ a.id }}</span>{% endif %}</span>{% endmacro %}
+{% macro author(a, with_id=True) %}<span class="au" title="{{ a.name }}{% if with_id and a.id %} @{{ a.id }}{% endif %}">{{ a.name }}{% if with_id and a.id %}<span class="id">@{{ a.id }}</span>{% endif %}</span>{% endmacro %}

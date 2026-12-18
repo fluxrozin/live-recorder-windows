@@ -10,5 +10,8 @@
 .hit { display: grid; grid-template-columns: 76px 74px minmax(0, 1fr) auto; align-items: center; gap: 12px; min-height: 40px; padding: 4px 16px; font-size: 13.5px; }
 .hit + .hit { border-top: 1px solid var(--stroke-2); }
 .hit .t { font-size: 13px; }
-.hit .bd { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 本文だけを省略し、投稿者（名前・@ID）は本文が長くても右に残す */
+.hit .bd { display: flex; align-items: baseline; min-width: 0; }
+.hit .bd .bt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hit .bd .au { flex: 0 1 auto; max-width: 45%; overflow: hidden; text-overflow: ellipsis; }
 @media (max-width: 1180px) { .filters .search.big .inp { width: 300px; } }
