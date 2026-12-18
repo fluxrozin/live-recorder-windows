@@ -205,12 +205,16 @@ function watchCats() {
 }
 
 // ---------- 認証情報 ----------
-let secretRef = null;
-function setBadge(card, label) {
+let secretTarget = null;
+function setSecretState(card, stored) {
   const badge = $(".bdg", card);
-  if (!badge) return;
-  badge.className = "bdg ok";
-  badge.lastChild.textContent = label;
+  badge.className = stored ? "bdg ok" : "bdg idle";
+  badge.lastChild.textContent = (stored ? "設定済み" : "未設定") + "（再起動後に反映）";
+  const set = $("[data-secret-set]", card);
+  set.textContent = stored ? "置き換える…" : "登録…";
+  set.classList.toggle("pri", !stored);
+  $("[data-secret-delete]", card).hidden = !stored;
+  $("[data-secret-err]", card).textContent = "";
 }
 
 export function start() {
@@ -274,14 +278,22 @@ export function start() {
       try { secretInput.setSelectionRange(caret[0] ?? secretInput.value.length, caret[1] ?? secretInput.value.length); } catch { /* 位置を戻せない */ }
     }
   });
-  $("#secret-dialog")?.addEventListener("close", () => { clearSecret(); $("#sc-err").textContent = ""; });
+  $("#secret-dialog")?.addEventListener("close", () => {
+    if ($("#secret-dialog").open) return;
+    secretTarget = null;
+    clearSecret();
+    $("#sc-err").textContent = "";
+  });
   window.addEventListener("pagehide", clearSecret);
   // 認証情報：登録・置換はダイアログ、削除は確認ダイアログ
   root.addEventListener("click", async (e) => {
     const set = e.target.closest("[data-secret-set]");
     if (set) {
-      secretRef = set.dataset.secretSet;
       const card = set.closest("[data-secret]");
+      if (card.querySelector("[data-action-running]")) return;
+      secretTarget = { card, set, ref: set.dataset.secretSet };
+      $("#sc-submit").disabled = false;
+      secretInput.readOnly = false;
       $("#sc-label").textContent = card.dataset.label;
       $("#sc-title").textContent = `${card.dataset.label}を${set.textContent.includes("置き換") ? "置き換え" : "登録"}`;
       clearSecret();
@@ -292,12 +304,13 @@ export function start() {
     const del = e.target.closest("[data-secret-delete]");
     if (del) {
       const card = del.closest("[data-secret]");
+      if (card.querySelector("[data-action-running]")) return;
       const ok = await confirmAction({ title: `${card.dataset.label}を削除しますか？`, text: "保存した値を削除します。再起動後に未設定になります。", ok: "削除する", danger: true });
       if (!ok) return;
       await running(del, async () => {
         try {
           const r = await api("DELETE", `/api/v1/credentials/${encodeURIComponent(del.dataset.secretDelete)}`);
-          if (r.ok) { setBadge(card, "未設定（再起動後に反映）"); del.hidden = true; toast("認証情報を削除しました。再起動後に未設定になります"); }
+          if (r.ok) { setSecretState(card, false); toast("認証情報を削除しました。再起動後に未設定になります"); }
           else $("[data-secret-err]", card).textContent = errorText(r);
         } catch { $("[data-secret-err]", card).textContent = "削除できたか確認できませんでした"; }
       });
@@ -309,17 +322,27 @@ export function start() {
     const err = $("#sc-err");
     err.textContent = "";
     if (!input.value) { err.textContent = "値を入力してください（空欄では変更しません）"; return; }
-    await running($("#sc-submit"), async () => {
-      try {
-        const r = await api("PUT", `/api/v1/credentials/${encodeURIComponent(secretRef)}`, { value: input.value });
+    const target = secretTarget;
+    const dialog = $("#secret-dialog");
+    if (!target || $("#sc-submit").disabled) return;
+    $("#sc-submit").disabled = true;
+    input.readOnly = true;
+    await running(target.set, async () => {
+      const r = await api("PUT", `/api/v1/credentials/${encodeURIComponent(target.ref)}`, { value: input.value }).catch(() => null);
+      // 別の入力を開いていても、応答は要求元のカードだけに反映する。
+      const current = dialog.open && secretTarget === target;
+      if (current) {
         clearSecret();
-        if (r.ok) {
-          const card = $(`[data-secret="${CSS.escape(secretRef)}"]`, root);
-          setBadge(card, "設定済み（再起動後に反映）");
-          $("#secret-dialog").close("");
-          toast("認証情報を保存しました。再起動後に反映されます");
-        } else err.textContent = errorText(r);
-      } catch { clearSecret(); err.textContent = "保存できたか確認できませんでした"; }
+        input.readOnly = false;
+        $("#sc-submit").disabled = false;
+      }
+      if (r?.ok) {
+        setSecretState(target.card, true);
+        if (current) dialog.close("");
+        toast(`${target.card.dataset.label}を保存しました。再起動後に反映されます`);
+      } else {
+        (current ? err : $("[data-secret-err]", target.card)).textContent = errorText(r, "保存できたか確認できませんでした");
+      }
     });
   });
   // 未保存のままアプリ内のリンクで離れるときは確認する

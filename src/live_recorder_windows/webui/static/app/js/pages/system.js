@@ -14,10 +14,20 @@ async function run(button, method, url, done, fail, data) {
   let result;
   try { result = await api(method, url, data); } catch { result = null; }
   finally { delete button.dataset.actionRunning; button.disabled = false; }
-  if (result?.ok) toast(done);
+  if (result?.ok) toast(typeof done === "function" ? done(result.json) : done);
   else toast(result && !unclear(result) ? errorText(result, fail) : `${fail}。最新の状態を確認してください`, true);
   reload();
   return result;
+}
+
+function cancelRun(button, path, label, action) {
+  const id = button.dataset.runId;
+  run(button, "POST", `/api/v1/storage/${path}/cancel?run_id=${encodeURIComponent(id)}`, (reply) => {
+    if (reply?.cancelling === true) return `${label}の${action}を受け付けました`;
+    if (reply?.cancelling !== false) return `${label}の${action}結果は未確認です`;
+    if (reply.result?.run_id !== id && reply.result?.state === "running") return `別の${label}が実行中です。現在の処理は継続します`;
+    return `対象の${label}はすでに終了しています`;
+  }, `${label}を${action}できませんでした`);
 }
 
 function maintenance() {
@@ -25,10 +35,10 @@ function maintenance() {
     const b = event.target.closest("button");
     if (!b || !b.closest(".sysg")) return;
     if (b.id === "reconcile-start") run(b, "POST", "/api/v1/storage/reconcile", "ストレージ照合を開始しました", "ストレージ照合を開始できませんでした");
-    else if (b.id === "reconcile-cancel") run(b, "POST", `/api/v1/storage/reconcile/cancel?run_id=${encodeURIComponent(b.dataset.runId)}`, "ストレージ照合の取消を受け付けました", "取り消せませんでした");
+    else if (b.id === "reconcile-cancel") cancelRun(b, "reconcile", "ストレージ照合", "取消");
     else if (b.id === "backup-now") run(b, "POST", "/api/v1/backups", "バックアップを作成しました", "バックアップを作成できませんでした");
     else if (b.id === "backup-restore-cancel") run(b, "DELETE", "/api/v1/backups/restore", "復元を取り消しました", "復元を取り消せませんでした");
-    else if (b.id === "migration-cancel") run(b, "POST", `/api/v1/storage/migrations/cancel?run_id=${encodeURIComponent(b.dataset.runId)}`, "移行の中止を受け付けました", "中止できませんでした");
+    else if (b.id === "migration-cancel") cancelRun(b, "migrations", "移行", "中止");
     else if (b.id === "migration-start") {
       const ok = await confirmAction({ title: "現在の保存先へ移行しますか？", text: "以前の保存先にある確定済みの録画を現在の保存先へ移します。録画中・処理中の録画は飛ばします。", ok: "移行を開始" });
       if (ok) run(b, "POST", "/api/v1/storage/migrations", "移行を開始しました", "移行を開始できませんでした");

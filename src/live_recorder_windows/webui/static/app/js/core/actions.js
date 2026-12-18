@@ -2,12 +2,16 @@
 const csrf = document.querySelector('meta[name="csrf-token"]')?.content || "";
 const TIMEOUT = (Number(document.body.dataset.timeout) || 45) * 1000;
 
-export async function api(method, url, data, timeout = TIMEOUT) {
-  const response = await fetch(url, {
+export function request(method, url, data, timeout = TIMEOUT) {
+  return fetch(url, {
     method, cache: "no-store", signal: AbortSignal.timeout(timeout),
     headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
     body: data === undefined ? undefined : JSON.stringify(data),
   });
+}
+
+export async function api(method, url, data, timeout = TIMEOUT) {
+  const response = await request(method, url, data, timeout);
   let json = null;
   try { json = await response.json(); } catch { /* JSON でない応答 */ }
   return { ok: response.ok, status: response.status, json };

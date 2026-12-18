@@ -10,7 +10,7 @@
   </div>
   <form class="act instant" id="instant-form" novalidate aria-label="URLから録画">
     <label class="sr-only" for="instant-url">配信のURL</label>
-    <input class="inp" id="instant-url" name="url" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="配信のURLを貼り付け" aria-describedby="instant-err">
+    <input class="inp" id="instant-url" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="配信のURLを貼り付け" aria-describedby="instant-err">
     <button type="submit" class="btn pri" id="instant-submit"{{ ' disabled' if not head.available }}>録画を開始</button>
     <span class="ferr" id="instant-err" role="alert"></span>
     <a class="btn sm" id="instant-existing" href="/" hidden>進行中の録画を開く</a>

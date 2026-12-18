@@ -13,7 +13,18 @@ const rows = () => $$("[data-region='streamers'] .lrows > .li[data-sid]");
 const announce = (text) => { const el = $("#reorder-live"); if (el) el.textContent = text; };
 const idOf = (el) => Number(el.dataset.sid ?? el.dataset.handle);
 
-regions.onBusy((el) => el.dataset.region === "streamers" && r.status !== "idle");
+regions.onBusy((el) => el.dataset.region === "streamers" && ["editing", "saving"].includes(r.status));
+// 順序と版を同じ一覧から受け取る。取得に失敗したら共通の再試行が成功するまで編集を再開しない。
+regions.onPatched((name) => {
+  if (name !== "streamers" || r.status !== "reconciling") return;
+  const box = lst();
+  if (!box?.dataset.orderRev) return;
+  r.committed = rows().map(idOf);
+  r.revision = Number(box.dataset.orderRev);
+  reset();
+  announce("最新の並び順を照合しました");
+  toast("最新の並び順を照合しました");
+});
 
 function sync() {
   const editing = r.status === "editing";
@@ -33,12 +44,13 @@ function sync() {
     row.classList.toggle("moved", (editing || saving) && r.committed.indexOf(id) !== r.draft.indexOf(id));
     $("[data-handle]", row)?.setAttribute("aria-pressed", String(lifted));
   }
-  window.onbeforeunload = (editing || saving) ? (e) => { e.preventDefault(); } : null;
+  window.onbeforeunload = (editing || r.status === "saving") ? (e) => { e.preventDefault(); } : null;
 }
 
 function begin(id, mode) {
   const box = lst();
   if (!box || box.dataset.canReorder !== "true" || r.status !== "idle") return false;
+  regions.bump();
   r.committed = rows().map(idOf);
   r.draft = [...r.committed];
   r.revision = Number(box.dataset.orderRev || 0);
@@ -99,7 +111,7 @@ export async function commit() {
   sync();
   let result;
   try { result = await api("PUT", "/api/v1/streamers/order", { ordered_ids: r.draft, revision: r.revision }); } catch { result = null; }
-  if (result?.ok) {
+  if (result?.ok && Number.isInteger(result.json?.order_revision)) {
     const box = lst();
     if (box) box.dataset.orderRev = String(result.json.order_revision);
     r.committed = [...r.draft];
@@ -112,19 +124,15 @@ export async function commit() {
   }
   // 失敗・不明：サーバーの並びを読み直して合わせる
   r.status = "reconciling";
+  place(r.committed);
   sync();
-  const current = await api("GET", "/api/v1/streamers").catch(() => null);
-  if (current?.ok) {
-    const latest = current.json.items.map((item) => item.id);
-    const same = latest.length === r.committed.length && latest.every((id) => r.committed.includes(id));
-    place(same ? latest : r.committed);
-    toast(unclear(result) ? "最新の並び順を照合しました" : errorText(result), !unclear(result));
-  } else {
-    place(r.committed);
-    toast("並び順の結果は未確認です。ページを開き直して確認してください", true);
-  }
-  reset();
-  regions.mark(["streamers"]);
+  const reason = unclear(result) || result.ok ? "並び順の保存結果は未確認です" : errorText(result);
+  const message = `${reason}。最新の並び順を確認するまで並べ替えはできません`;
+  $("#reorder-hint").textContent = message;
+  announce(message);
+  toast(message, true);
+  regions.bump();
+  regions.refresh("streamers");
 }
 
 export function start() {

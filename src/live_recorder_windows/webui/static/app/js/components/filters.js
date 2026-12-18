@@ -11,22 +11,27 @@ function go(form) {
   if (url !== location.pathname + location.search) location.assign(url);
 }
 
+export function watchSearch(scope, submit) {
+  let timer;
+  function schedule(event) {
+    if (!event.target.matches('input[type="search"]')) return;
+    clearTimeout(timer);
+    if (event.type === "compositionstart" || event.isComposing) return;
+    timer = setTimeout(() => submit(event.target), 500);
+  }
+  for (const type of ["compositionstart", "compositionend", "input"]) scope.addEventListener(type, schedule);
+}
+
 export function start() {
   for (const form of document.querySelectorAll("form[data-live-filter]")) {
-    let timer = 0;
     form.addEventListener("submit", (event) => { event.preventDefault(); go(form); });
     form.addEventListener("change", (event) => {
       if (event.target.matches('input[type="search"]')) return;
       go(form);
     });
-    form.addEventListener("input", (event) => {
-      const el = event.target;
-      if (!el.matches('input[type="search"]')) return;
-      clearTimeout(timer);
-      timer = setTimeout(() => {
-        try { sessionStorage.setItem(FOCUS, el.name); } catch { /* 保存できなくても続ける */ }
-        go(form);
-      }, 500);
+    watchSearch(form, (el) => {
+      try { sessionStorage.setItem(FOCUS, el.name); } catch { /* 保存できなくても続ける */ }
+      go(form);
     });
   }
   let name = "";

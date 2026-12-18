@@ -10,7 +10,7 @@ import asyncio
 from fastapi import Request
 from fastapi.responses import HTMLResponse
 
-from ..recorder import SERVICE_LABEL
+from ..recorder import SERVICE_LABEL, Rejected
 from ..streamers import StreamerError, parse_instant_url
 from .presenters import detail, home, logs, recordings, search, settings, shell, streamers, system, timeline
 
@@ -39,7 +39,6 @@ class Pages:
             "/partials/timeline/{session_id}": self.partial_timeline,
             "/partials/recordings/{session_id}": self.partial_recording,
             "/partials/recordings/{session_id}/head": self.partial_recording_head,
-            "/partials/url-check": self.partial_url_check,
             "/partials/shell/nav": self.partial_nav,
             "/partials/shell/dock": self.partial_dock,
             "/partials/dashboard/{region}": self.partial_home,
@@ -50,10 +49,14 @@ class Pages:
         }
         for path, handler in routes.items():
             web.service.app.add_api_route(path, handler, methods=["GET"], response_class=HTMLResponse)
+        web.service.app.add_api_route("/partials/url-check", self.partial_url_check, methods=["POST"], response_class=HTMLResponse)
 
     async def partial_url_check(self, request: Request):
         """URLから録画：貼ったURLのサービス・配信者・登録の有無・録画中かを示す（解析だけで通信しない）。"""
-        url = (request.query_params.get("url") or "").strip()
+        body = await self.web.read_json(request)
+        if set(body) != {"url"} or not isinstance(body["url"], str):
+            raise Rejected(422, "配信のURLだけを文字列で指定してください")
+        url = body["url"].strip()
         check = None
         available, reason = self.web.recorder.availability()
         if url and not available:

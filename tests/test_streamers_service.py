@@ -170,6 +170,7 @@ def test_create_enforces_flags_and_uniqueness_and_restores_archived(engine):
     created = svc.create_streamer(engine, platform="tiktok", identifier="@Alice", display_name="  ありす ")
     assert (created["normalized_id"], created["display_name"], created["sort_order"]) == ("alice", "ありす", 1)
     assert created["monitor_state"] == "OFFLINE" and created["order_revision"] == 1
+    assert not created["reactivated"]
     with pytest.raises(StreamerError) as dup:
         svc.create_streamer(engine, platform="tiktok", identifier="alice")
     assert dup.value.status == 409
@@ -179,6 +180,7 @@ def test_create_enforces_flags_and_uniqueness_and_restores_archived(engine):
     svc.archive_streamer(engine, created["id"])
     again = svc.create_streamer(engine, platform="tiktok", identifier="alice", display_name="new")
     assert again["id"] == created["id"] and again["archived_at"] is None
+    assert again["reactivated"]
     assert again["display_name"] == "new" and again["sort_order"] == 3
 
 

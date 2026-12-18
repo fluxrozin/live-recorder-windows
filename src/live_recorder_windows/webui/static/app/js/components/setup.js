@@ -17,6 +17,20 @@ async function call(button, url, payload, okText, failText) {
 }
 
 export function start(onConfigRevision) {
+  // 進捗・設定の通知でパック一覧が置き換わっても、未送信の同意範囲は変えない。
+  const checkedPacks = () => [...document.querySelectorAll("[data-pack]:checked:enabled")].map((el) => el.dataset.pack);
+  let choices = null;
+  document.addEventListener("change", ({ target }) => {
+    if (target.matches("[data-pack]")) choices = new Set(checkedPacks());
+  });
+  regions.onPatched((name, el) => {
+    if (name !== "models" || !choices) return;
+    for (const box of el.querySelectorAll("[data-pack]")) {
+      const id = box.dataset.pack;
+      if (box.disabled) choices.delete(id);
+      box.checked = choices.has(id);
+    }
+  });
   document.addEventListener("click", async (event) => {
     const t = event.target;
     const prepare = t.closest("[data-setup-prepare]");
@@ -27,10 +41,14 @@ export function start(onConfigRevision) {
     }
     const selected = t.closest("[data-setup-prepare-selected]");
     if (selected) {
-      const packs = [...document.querySelectorAll("[data-pack]:checked:enabled")].map((el) => el.dataset.pack);
+      const submitted = choices;
+      const packs = checkedPacks();
       if (!packs.length) { toast("準備する機能パックを1つ以上選んでください", true); return; }
       const r = await call(selected, "/api/v1/setup/prepare", { packs, record_consent: true }, "準備を開始しました", "準備開始の結果を確認できませんでした");
-      if (r?.ok) onConfigRevision?.(r.json?.previous_config_revision, r.json?.config_revision);
+      if (r?.ok) {
+        if (choices === submitted) choices = null;  // 送信中の再編集は残す
+        onConfigRevision?.(r.json?.previous_config_revision, r.json?.config_revision);
+      }
       return;
     }
     const component = t.closest("[data-setup-component]");

@@ -441,7 +441,8 @@ async function saveOffset(button) {
   if (!r) { notice("sync", "時刻補正の保存結果は未確認です。"); reread(["speech", "history"]); return; }
   if (r.ok && r.json?.saved === true) {
     f.dataset.base = String(offset);
-    if (box) box.dataset.baseShifts = box.checked ? "1" : "0";
+    $("[data-saved-ms]").textContent = offset.toLocaleString("ja-JP");
+    if (box) box.dataset.baseShifts = payload.use_timeline_shifts ? "1" : "0";
     syncDraft = null;
     notice("sync", "");
     applyPreview(null, null);
@@ -489,6 +490,7 @@ function sync() {
       if (box) box.checked = m.savedShifts;
     } else notice("sync", `保存値が ${m.savedOffset} ms${box ? `（時間の飛びの補正：${m.savedShifts ? "有効" : "無効"}）` : ""} に変わりました。`);
     f.dataset.base = String(m.savedOffset);
+    $("[data-saved-ms]").textContent = m.savedOffset.toLocaleString("ja-JP");
     if (box) box.dataset.baseShifts = m.savedShifts ? "1" : "0";
     paintDirty();
   });

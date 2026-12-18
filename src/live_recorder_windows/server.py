@@ -89,6 +89,7 @@ def install_session_stop_handler(flag: threading.Event):
 
 MAX_BODY = 1024 * 1024
 MUTATIONS = [
+    ("POST", re.compile(r"/partials/url-check")),
     ("POST", re.compile(r"/api/v1/sessions/instant")),
     ("POST", re.compile(r"/api/v1/sessions/[0-9a-f]{32}/stop")),
     ("POST", re.compile(r"/api/v1/sessions/[0-9a-f]{32}/retitle")),

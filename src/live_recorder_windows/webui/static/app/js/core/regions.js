@@ -23,6 +23,22 @@ export const onPatched = (fn) => patchedHandlers.push(fn);
 export const onSettled = (ok, fail) => { if (ok) okHandlers.push(ok); if (fail) failHandlers.push(fail); };
 export const bump = () => { state.generation += 1; };
 
+function settle() {
+  if (state.connected && !state.failed.size && !state.syncing.size && !state.pending.size) okHandlers.forEach((fn) => fn());
+}
+
+export function unregister(el) {
+  const name = el.dataset.region;
+  const blocked = state.failed.has(name) || state.syncing.has(name) || state.pending.has(name);
+  if (state.inflight === el) bump();
+  for (const set of [state.dirty, state.failed, state.syncing, state.pending]) set.delete(name);
+  for (const key of ["region", "src", "on"]) delete el.dataset[key];
+  if (!state.failed.size) state.failures = 0;
+  // 閉じるだけで最終更新時刻を進めず、残った領域の取得成功時に鮮度を判定する。
+  if (blocked) refresh("shell-dock");
+  else schedule(0);
+}
+
 export function markAll() {
   state.syncing = new Set($$("[data-region]").map((el) => el.dataset.region));
   state.syncing.forEach((name) => state.dirty.add(name));
@@ -160,16 +176,16 @@ async function flush() {
     const json = el.hasAttribute("data-json");
     const content = await (json ? response.json() : response.text());
     if (!response.ok) throw new Error(String(response.status));
-    if (!canApply()) { state.dirty.add(name); return; }
+    if (!canApply()) { if (regionEl(name)) state.dirty.add(name); return; }
     if (json) jsonHandlers.get(name)?.(content, el);
     else render(el, content);
     state.failures = 0;
     state.failed.delete(name);
     state.syncing.delete(name);
     if (!state.dirty.has(name)) state.pending.delete(name);
-    if (state.connected && !state.failed.size && !state.syncing.size && !state.pending.size) okHandlers.forEach((fn) => fn());
+    settle();
   } catch {
-    state.dirty.add(name);
+    if (regionEl(name)) state.dirty.add(name);
     if (canApply()) {
       state.failed.add(name);
       state.failures += 1;

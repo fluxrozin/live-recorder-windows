@@ -11,7 +11,7 @@
     <div class="row"><input class="inp num" id="sync-offset" type="number" inputmode="numeric" step="1" min="-600000" max="600000" value="{{ preview_offset }}" data-base="{{ saved_offset }}" data-sync-offset aria-describedby="sync-help"><span class="muted">ms</span></div>
   </div>
   <div class="row">{% for d in (-100, -10, 10, 100) %}<button type="button" class="btn sm" data-offset-step="{{ d }}">{{ "%+d"|format(d) }}</button>{% endfor %}<button type="button" class="btn sm" data-offset-reset>0に戻す</button></div>
-  <p class="note" id="sync-help">＋で遅らせ、−で早めます。保存済みは {{ saved_offset|num }} ms。音声の時刻とファイルは変わりません。</p>
+  <p class="note" id="sync-help">＋で遅らせ、−で早めます。保存済みは <span data-saved-ms>{{ saved_offset|num }}</span> ms。音声の時刻とファイルは変わりません。</p>
   {% if timeline_shifts %}
   <label class="ts"><input type="checkbox" data-use-timeline-shifts data-base-shifts="{{ '1' if saved_use_shifts else '0' }}"{{ ' checked' if preview_use_shifts }}><span class="tr" aria-hidden="true"></span><span class="tl">時間の飛びに合わせてコメントの時刻を補正する</span></label>
   {% endif %}

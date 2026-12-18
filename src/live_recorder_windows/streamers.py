@@ -312,6 +312,7 @@ def create_streamer(
         row = connection.execute(sa.select(streamers).where(streamers.c.id == sid)).first()
     data = dict(row._mapping)
     data["order_revision"] = revision
+    data["reactivated"] = existing is not None and existing.archived_at is not None
     return data
 
 

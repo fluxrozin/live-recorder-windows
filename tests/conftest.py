@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import socket
 import tempfile
@@ -22,7 +23,18 @@ def pytest_configure(config: pytest.Config) -> None:
         return
     cache.mkdir(exist_ok=True)
     work = tempfile.TemporaryDirectory(prefix="pt-", dir=cache)
-    config.add_cleanup(work.cleanup)
+
+    def cleanup() -> None:
+        # Windows では専用 Service の共有ログを開いたまま一時領域を削除できない。
+        loggers = [logging.getLogger(name) for name in ("live_recorder_windows", "uvicorn.error", "asyncio")]
+        for handler in list(loggers[0].handlers):
+            if isinstance(handler, logging.FileHandler) and Path(handler.baseFilename).is_relative_to(work.name):
+                for logger in loggers:
+                    logger.removeHandler(handler)
+                handler.close()
+        work.cleanup()
+
+    config.add_cleanup(cleanup)
     config.option.basetemp = str(Path(work.name) / "t")
 
 

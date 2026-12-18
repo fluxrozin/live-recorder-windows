@@ -1064,6 +1064,42 @@ def test_streamers_click_then_multiple_arrow_keys_reorder(tmp_path, browser_port
                     "els => els.map(e => Number(e.dataset.sid))"
                 )
                 assert ids == [s2["id"], s3["id"], s1["id"]]
+
+                # サーバーは保存したが応答を失い、一覧の再照会にも失敗する。
+                # 確認できるまで次の編集を拒否し、復帰時に最新順と版を同時に取得する。
+                from playwright.sync_api import expect
+
+                page.wait_for_load_state("networkidle")
+                table = page.locator(".lst[data-order-rev]")
+                rev = int(table.get_attribute("data-order-rev"))
+                writes = []
+
+                def lose_response(route):
+                    writes.append(route.request.post_data_json)
+                    assert route.fetch().ok
+                    route.abort()
+
+                page.route("**/api/v1/streamers/order", lose_response)
+                page.route("**/partials/streamers*", lambda route: route.fulfill(status=503))
+                first_handle.press("Space")
+                first_handle.press("ArrowUp")
+                first_handle.press("Enter")
+                expect(page.locator("#reorder-hint")).to_contain_text("未確認")
+                expect(page.locator("html")).to_have_attribute("data-stale", "true")
+                first_handle.press("Space")
+                first_handle.press("ArrowUp")
+                first_handle.press("Enter")
+                assert len(writes) == 1
+                expect(page.locator("#reorder-save")).to_be_disabled()
+                page.unroute("**/partials/streamers*")
+                page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+                expect(table).to_have_attribute("data-order-rev", str(rev + 1))
+                assert page.locator("ul.lrows li.li[data-sid]").evaluate_all(
+                    "els => els.map(e => Number(e.dataset.sid))"
+                ) == writes[0]["ordered_ids"]
+                first_handle.press("Space")
+                expect(page.locator("#reorder-save")).to_be_enabled()
+                first_handle.press("Escape")
             finally:
                 browser.close()
     finally:

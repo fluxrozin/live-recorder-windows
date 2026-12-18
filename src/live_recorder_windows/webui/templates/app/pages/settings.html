@@ -56,7 +56,7 @@
             {{ ui.badge("ok" if s.state == "stored" else ("warn" if s.state == "unreadable" else ("acc" if s.locked else "idle")), s.text) }}
             {% if not s.locked %}
             <button type="button" class="btn sm{{ ' pri' if not s.stored }}" data-secret-set="{{ s.ref }}">{{ "置き換える…" if s.stored else "登録…" }}</button>
-            {% if s.stored %}<button type="button" class="btn sm dng" data-secret-delete="{{ s.ref }}">削除…</button>{% endif %}
+            <button type="button" class="btn sm dng" data-secret-delete="{{ s.ref }}"{{ ' hidden' if not s.stored }}>削除…</button>
             {% endif %}
           </div>
         </div>

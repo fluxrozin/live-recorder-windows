@@ -2,6 +2,8 @@
 
 ## 状態
 
+- **beta.4 収束レビューの修正（2026-12-18、`8de8c0c` 基準）**　部分更新の前後で機能パックの選択、変換中の検索語、ログ詳細の選択とフォーカスを保つ。配信者の並べ替えは結果不明時に一覧と版を再取得してから編集を再開し、詳細を閉じたらその領域を鮮度判定から外す。認証情報の応答は操作した項目にだけ反映する。時刻補正は別タブの保存も案内に反映する。旧画面の受付照会と日本語入力の扱いを再確認した。URLの事前判定と配信者の再有効化の応答は[Web仕様](../docs/web-spec.md)に同期した。
+
 - **ゼロベース再設計 R1（2026-12-17 利用者判断、ブランチ `claude/ui-zero-redesign-bab4a6`、pushなし）**。有効な製品デザインを Z3「静穏 Fluent」第2版へ切り替える。
   - 採用：Z3 第2版のモックを全画面に採用し、[2段階比較](../docs/design-system.md#x-3-3)は利用者の判断で省いた。I-1〜I-8 はすべて採用。配信者画面は pWide（全幅の一覧＋幅628pxの統合詳細パネル、[UI§8.1.3](../docs/ui-spec.md#u-8-1-3)）。一覧に「次の操作」列は置かない。設計書とモックはローカルのみ（Git対象外、`local-artifacts/ui-zero-redesign-2026-12-17/`）。
   - 範囲：表示層と画面サーバー層（`webui/pages.py`・`presenters/`・`status.py`・`formatting.py`、`templates/app/{layout,components,pages,partials}`、`static/app/{css,js}` の新しい構成）を新しく書く。実装参照先：シェルは `webui/templates/app/layout/app.html`、共通部品は `app/components/ui.html`、トークン正本は `webui/static/app/css/tokens.css`（値は本書へ転記しない）、部品・シェル・画面別CSSは同じ `css/` 配下、更新・操作は `static/app/js/core/`（`regions.js`・`sse.js`・`actions.js`・`interaction.js`）と `components/`・`pages/`、入口は `main.js`。状態の判定は意味を移植し、API・SSE・DB・業務は変えない。QML への配慮は、presenters が素のデータを返すことと、状態のコードと表示名を分けることに限る。

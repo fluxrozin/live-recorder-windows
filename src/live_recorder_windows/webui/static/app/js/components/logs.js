@@ -11,11 +11,15 @@ function show(key, focus = false) {
   if (!box || !region) return;
   const li = key ? region.querySelector(`li[data-key="${CSS.escape(key)}"]`) : null;
   for (const b of region.querySelectorAll("[data-log-pick]")) b.setAttribute("aria-pressed", String(li !== null && b.dataset.logPick === key));
-  if (!li) { selected = ""; box.replaceChildren(Object.assign(document.createElement("p"), { className: "note", textContent: "行を選ぶと詳細を表示します" })); return; }
+  // 表示中の原文は、一覧が流れても次の行を選ぶまで残す。
+  if (!li) return;
+  if (key === selected && !focus && (box.contains(document.activeElement) || getSelection()?.containsNode(box, true))) return;
   selected = key;
-  const detail = li.querySelector(".ldet").cloneNode(true);
-  detail.hidden = false;
-  box.replaceChildren(...detail.childNodes);
+  const detail = li.querySelector(".ldet");
+  if (box.childNodes.length !== detail.childNodes.length ||
+      [...detail.childNodes].some((node, i) => !node.isEqualNode(box.childNodes[i]))) {
+    box.replaceChildren(...detail.cloneNode(true).childNodes);
+  }
   if (focus && matchMedia("(max-width: 1180px)").matches) box.scrollIntoView({ block: "nearest" });
 }
 

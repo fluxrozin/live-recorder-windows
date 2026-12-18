@@ -4,6 +4,7 @@ import { api, errorText, getJson, running, toast, unclear } from "../core/action
 import { confirmAction, openDialog } from "../core/interaction.js";
 import * as regions from "../core/regions.js";
 import * as reorder from "../components/reorder.js";
+import { watchSearch } from "../components/filters.js";
 
 const $ = (sel, scope = document) => scope.querySelector(sel);
 const $$ = (sel, scope = document) => [...scope.querySelectorAll(sel)];
@@ -122,7 +123,7 @@ function closePanel(push = true) {
   pane.hidden = true;
   wv.classList.remove("open");
   panelRegion.replaceChildren();
-  for (const k of ["region", "src", "on"]) delete panelRegion.dataset[k];
+  regions.unregister(panelRegion);
   document.title = "配信者 | LiveRecorder";
   if (push) history.pushState({}, "", withQuery("/streamers"));
   markSelection();
@@ -249,8 +250,9 @@ function setupAdd() {
         if (result.ok) {
           $("#add-dialog").close("");
           form.reset();
+          $("#sa-rec").disabled = !$("#sa-mon").checked;
           $("#sa-detected").textContent = "";
-          toast("配信者を追加しました");
+          toast(result.json?.reactivated ? "配信者を再有効化しました。以前の録画履歴は保持されています" : "配信者を追加しました");
           regions.mark(["streamers"]);
         } else err.textContent = errorText(result);
       } catch { err.textContent = "追加できたか確認できませんでした。一覧を確認してください"; }
@@ -454,14 +456,9 @@ export function start() {
     if (t.matches("[data-toggle]")) { toggle(t); return; }
     if (t.id === "sf-platform") navigateFilter(new FormData($("#streamer-filter")));
   });
-  let typing = 0;
-  $("#sf-q")?.addEventListener("input", (event) => {
-    if (event.isComposing) return;
-    clearTimeout(typing);
-    typing = setTimeout(() => {
-      try { sessionStorage.setItem("lr:streamer-q-focus", "1"); } catch { /* 保存できなくても続ける */ }
-      navigateFilter(new FormData($("#streamer-filter")));
-    }, 500);
+  watchSearch($("#streamer-filter"), () => {
+    try { sessionStorage.setItem("lr:streamer-q-focus", "1"); } catch { /* 保存できなくても続ける */ }
+    navigateFilter(new FormData($("#streamer-filter")));
   });
   $("#streamer-filter")?.addEventListener("submit", (event) => { event.preventDefault(); navigateFilter(new FormData(event.target)); });
   try {

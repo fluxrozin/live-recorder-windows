@@ -1,4 +1,4 @@
-"""再設計Bの独立横断レビュー（対象 75b223b）の指摘 RB-1〜RB-5 の回帰。"""
+"""画面再設計の独立横断レビュー（再設計B・beta.4）の回帰。"""
 
 from __future__ import annotations
 
@@ -206,6 +206,248 @@ def _serve(service):
             raise AssertionError("uvicorn server did not start")
         time.sleep(0.05)
     return server, thread
+
+
+@pytest.fixture
+def review_page(tmp_path, browser_port):
+    from playwright.sync_api import Error, sync_playwright
+
+    service, engine = _service(tmp_path, browser_port)
+    server, thread = _serve(service)
+    try:
+        with sync_playwright() as pw:
+            for channel in ("chrome", "msedge", None):
+                try:
+                    browser = pw.chromium.launch(channel=channel)
+                    break
+                except Error:
+                    continue
+            else:
+                pytest.skip("No Playwright Chromium/Chrome/Edge browser available")
+            try:
+                context = browser.new_context(base_url=f"http://127.0.0.1:{browser_port}")
+                page = context.new_page()
+                page.set_default_timeout(6000)
+                yield page
+            finally:
+                browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        engine.dispose()
+
+
+def test_pack_choice_survives_settings_refresh(review_page, monkeypatch):
+    from playwright.sync_api import expect
+
+    from live_recorder_windows.webui.presenters import settings
+
+    # 更新時に別のパックが選択可能・既定ONになっても、未送信の選択に加えない。
+    original = settings.models
+    eligible = False
+
+    def models(web):
+        view = original(web)
+        alignment = next(p for p in view["packs"] if p["id"] == "alignment")
+        alignment.update(eligible=eligible, checked=eligible)
+        return view
+
+    monkeypatch.setattr(settings, "models", models)
+    page = review_page
+    page.goto("/settings", wait_until="networkidle")
+    pack = page.locator('[data-pack="speech_core"]')
+    alignment = page.locator('[data-pack="alignment"]')
+    expect(alignment).to_be_disabled()
+    pack.uncheck()
+    eligible = True
+    font = page.locator('[data-key="web.display_font"]')
+    font.select_option("noto-sans-jp" if font.input_value() == "windows" else "windows")
+    with page.expect_response("**/partials/settings/models"):
+        page.locator("#save").click()
+    expect(alignment).to_be_enabled()
+    expect(alignment).not_to_be_checked()
+    expect(pack).not_to_be_checked()
+
+
+def test_search_waits_for_ime_commit(review_page):
+    page = review_page
+    page.goto("/recordings", wait_until="networkidle")
+    field = page.locator("#rf-q")
+    field.focus()
+    cdp = page.context.new_cdp_session(page)
+    cdp.send("Input.imeSetComposition", {"text": "てすと", "selectionStart": 3, "selectionEnd": 3})
+    page.wait_for_timeout(750)  # 自動送信の待ち時間を超えても変換中なら移動しない
+    assert page.url.endswith("/recordings")
+    cdp.send("Input.insertText", {"text": "テスト"})
+    page.wait_for_url("**/recordings?q=*")
+    assert field.input_value() == "テスト"
+
+
+def test_log_detail_survives_refresh(review_page):
+    from playwright.sync_api import expect
+
+    page = review_page
+    page.goto("/system/logs", wait_until="networkidle")
+    copy = page.locator("#log-detail [data-log-copy]")
+    copy.focus()
+    row = page.locator("[data-log-pick]").first
+    row.evaluate("el => el.dataset.beforeRefresh = '1'")
+    with page.expect_response("**/partials/logs?*"):
+        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    expect(row).not_to_have_attribute("data-before-refresh", "1")
+    expect(copy).to_be_focused()
+
+
+def test_instant_check_keeps_url_private_and_reuses_unknown_request(review_page, monkeypatch):
+    from playwright.sync_api import expect
+
+    from live_recorder_windows.recorder import Recorder
+
+    # 専用環境では監視を停止したまま、開始可否の表示だけを切り替える。録画要求はブラウザー内で遮断する。
+    monkeypatch.setattr(Recorder, "availability", lambda self: (True, ""))
+    page = review_page
+    page.goto("/", wait_until="networkidle")
+    page.locator('[data-open-dialog="url-dialog"]').click()
+    url = "https://www.tiktok.com/@demo/live?token=synthetic-test"
+    with page.expect_response("**/partials/url-check*") as preview:
+        page.locator("#url-input").fill(url)
+    response = preview.value
+    assert response.ok and response.request.method == "POST"
+    assert response.url.endswith("/partials/url-check") and "synthetic-test" not in response.text()
+    assert page.request.get("/partials/url-check").status == 405
+    assert page.request.post("/partials/url-check", data={"url": url}).status == 403
+
+    starts, checks = [], []
+
+    def start(route):
+        starts.append(route.request.post_data_json["request_id"])
+        route.abort()
+
+    def check(route):
+        checks.append(route.request.url.split("/")[-1])
+        if len(checks) == 1:
+            route.fulfill(status=404, json={})
+        else:
+            route.fulfill(json={"state": "accepted", "session_id": "a" * 32})
+
+    page.route("**/api/v1/sessions/instant", start)
+    page.route("**/api/v1/sessions/instant/*", check)
+    submit = page.locator("#url-submit")
+    submit.click()
+    expect(submit).to_have_text("受付を確認する")
+    expect(page.locator("#instant-submit")).to_be_disabled()
+    expect(page.locator("#url-input")).not_to_be_editable()
+    submit.click()
+    expect(page.locator("#toasts")).to_contain_text("録画の開始を受け付けました")
+    expect(page.locator("#instant-submit")).to_be_enabled()
+    assert len(starts) == 1 and checks == starts * 2
+
+
+def test_secret_response_belongs_to_original_card(review_page):
+    from playwright.sync_api import expect
+
+    page = review_page
+    page.goto("/settings", wait_until="networkidle")
+    cards = page.locator("[data-secret]:has([data-secret-set])")
+    first, second = cards.nth(0), cards.nth(1)
+    pending = []
+    page.route("**/api/v1/credentials/*", lambda route: pending.append(route))
+    first.locator("[data-secret-set]").click()
+    page.locator("#sc-value").fill("dummy-first")
+    with page.expect_request("**/api/v1/credentials/*"):
+        page.locator("#sc-submit").click()
+    page.keyboard.press("Escape")
+    second.locator("[data-secret-set]").click()
+    page.locator("#sc-value").fill("dummy-second")
+    pending.pop().fulfill(json={"state": "stored"})
+    expect(first.locator("[data-secret-set]")).to_have_text("置き換える…")
+    expect(page.locator("#sc-value")).to_have_value("dummy-second")
+    expect(second.locator("[data-secret-set]")).to_have_text("登録…")
+    page.keyboard.press("Escape")
+    delete = first.locator("[data-secret-delete]")
+    delete.click()
+    with page.expect_request("**/api/v1/credentials/*"):
+        page.locator("#cf-ok").click()
+    pending.pop().fulfill(json={"state": "unset"})
+    expect(delete).to_be_hidden()
+    expect(first.locator("[data-secret-set]")).to_have_text("登録…")
+
+
+def test_closed_panel_does_not_block_freshness(review_page):
+    from playwright.sync_api import expect
+
+    page = review_page
+    page.goto("/streamers/1", wait_until="networkidle")
+    page.route("**/partials/streamers/1/panel", lambda route: route.fulfill(status=503))
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    expect(page.locator("html")).to_have_attribute("data-stale", "true")
+    page.keyboard.press("Escape")
+    expect(page.locator("#pane")).to_be_hidden()
+    expect(page.locator("html")).to_have_attribute("data-stale", "false")
+
+
+def test_cancel_distinguishes_finished_and_different_run(review_page, monkeypatch):
+    from playwright.sync_api import expect
+
+    from live_recorder_windows.maintenance import StorageReconciler
+    from live_recorder_windows.migration import StorageMigrator
+
+    active = {"state": "running", "run_id": "a" * 32, "target_count": None, "started_at": None, "finished_at": None}
+    monkeypatch.setattr(StorageReconciler, "latest", lambda self: active)
+    monkeypatch.setattr(StorageMigrator, "latest", lambda self: active)
+    page = review_page
+    page.goto("/system")
+    page.locator("body[data-ready]").wait_for()
+    page.route("**/storage/reconcile/cancel?*", lambda route: route.fulfill(json={"cancelling": False, "result": None}))
+    page.route("**/storage/migrations/cancel?*", lambda route: route.fulfill(json={
+        "cancelling": False, "result": {"run_id": "b" * 32, "state": "running"},
+    }))
+    page.locator("#reconcile-cancel").click()
+    expect(page.locator("#toasts")).to_contain_text("対象のストレージ照合はすでに終了")
+    page.locator("#migration-cancel").click()
+    expect(page.locator("#toasts")).to_contain_text("別の移行が実行中")
+    expect(page.locator("#toasts")).not_to_contain_text("受け付けました")
+
+
+def test_streamer_add_distinguishes_reactivation(review_page):
+    from playwright.sync_api import expect
+
+    page = review_page
+    page.goto("/streamers", wait_until="networkidle")
+    for restored, message in ((False, "配信者を追加しました"), (True, "配信者を再有効化しました")):
+        page.locator('[data-open-dialog="add-dialog"]').first.click()
+        page.locator("#sa-id").fill("demo_restore")
+        expect(page.locator("#sa-rec")).to_be_enabled()
+        page.locator("label").filter(has=page.locator("#sa-mon")).click()
+        expect(page.locator("#sa-mon")).not_to_be_checked()
+        with page.expect_response(lambda r: r.url.endswith("/api/v1/streamers") and r.request.method == "POST") as added:
+            page.locator("#sa-submit").click()
+        assert added.value.ok and added.value.json()["reactivated"] is restored
+        expect(page.locator("#toasts")).to_contain_text(message)
+        if not restored:
+            sid = added.value.json()["id"]
+            headers = {"Origin": page.evaluate("location.origin"),
+                       "X-CSRF-Token": page.locator('meta[name="csrf-token"]').get_attribute("content")}
+            assert page.request.delete(f"/api/v1/streamers/{sid}", headers=headers).ok
+
+
+def test_sync_help_tracks_save_and_other_tab(review_page):
+    from playwright.sync_api import expect
+
+    page = review_page
+    sid = ui_fixture.STRESS_SESSION  # 専用媒体の所有IDを登録した区間で、実際に補正値を保存する
+    path = f"/recordings/{sid}/timeline?seg={sid}&mode=finish&step=sync"
+    page.goto(path, wait_until="networkidle")
+    second = page.context.new_page()
+    second.goto(path, wait_until="networkidle")
+    for tab, value in ((page, "1200"), (second, "2400")):
+        tab.locator("#sync-offset").fill(value)
+        with tab.expect_response("**/comment-sync") as save:
+            tab.locator("[data-save-offset]").click()
+        assert save.value.ok and save.value.json()["saved"], save.value.text()
+        expect(tab.locator("#sync-help")).to_contain_text(f"{int(value):,} ms")
+        other = second if tab == page else page
+        expect(other.locator("#sync-help")).to_contain_text(f"{int(value):,} ms")
 
 
 def test_rb1_rb2_archive_delete_returns_to_list_and_preview_offset_survives_filters(tmp_path, browser_port):
