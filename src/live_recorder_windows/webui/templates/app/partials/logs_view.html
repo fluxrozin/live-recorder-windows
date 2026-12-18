@@ -6,7 +6,7 @@
   {% if lg.level %}<input type="hidden" name="level" value="{{ lg.level }}">{% endif %}
   <select class="sel" id="lg-origin" name="origin" aria-label="ソース"><option value="">すべてのソース</option>{% for key, label in lg.origins %}<option value="{{ key }}"{{ ' selected' if lg.origin == key }}>{{ label }}</option>{% endfor %}</select>
   {% if not lg.session %}<span class="search">{{ ui.icon("search") }}<input class="inp" id="lg-q" name="q" type="search" value="{{ lg.q }}" placeholder="語句・セッションIDで検索" aria-label="語句・セッションIDで検索"></span>{% endif %}
-  <details class="pop" data-view-id="logs-more">
+  <details class="pop end" data-view-id="logs-more">
     <summary class="btn{{ ' on' if lg.extra }}">期間・出力元{% if lg.extra %} <span class="n">{{ lg.extra }}</span>{% endif %}</summary>
     <div class="pop-b">
       <label class="fld">出力元<input class="inp" id="lg-source" name="source" type="search" value="{{ lg.source }}" placeholder="ロガー名"></label>

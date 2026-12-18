@@ -56,7 +56,10 @@ class Pages:
         """URLから録画：貼ったURLのサービス・配信者・登録の有無・録画中かを示す（解析だけで通信しない）。"""
         url = (request.query_params.get("url") or "").strip()
         check = None
-        if url:
+        available, reason = self.web.recorder.availability()
+        if url and not available:
+            check = {"unavailable": reason or "いまは録画を開始できません"}
+        elif url:
             rec = self.web.recorder
             try:
                 platform, account, _ = parse_instant_url(url, dedicated=rec.target.dedicated)

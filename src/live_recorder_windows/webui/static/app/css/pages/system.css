@@ -10,6 +10,10 @@
 .meter meter::-webkit-meter-optimum-value { border-radius: 2px; background: var(--acc); }
 .meter.over b { color: var(--warn); }
 .meter.over meter::-webkit-meter-optimum-value { background: var(--warn); }
+/* 状態：取得の健全性はサービス×処理の表（6列）が欠けない幅を取る。狭い幅では全幅にし、右の2枚を下に並べる */
+.sysst { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
+@media (max-width: 1500px) { .sysst { grid-template-columns: minmax(0, 1fr); } .sysst > .col { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; } }
+@media (max-width: 1023px) { .sysst > .col { grid-template-columns: minmax(0, 1fr); } }
 .sys .acts { display: flex; flex-wrap: wrap; gap: 8px; }
 .issues { display: grid; gap: 4px; padding-left: 1.2em; list-style: disc; font-size: 13px; }
 

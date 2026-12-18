@@ -1,7 +1,7 @@
 {% import "app/components/ui.html" as ui %}
 {# 取得の健全性（サービス1行・処理の列）と直近の取得失敗、右に字幕の処理と処理ごとの最終失敗。 #}
 {% set hv = health %}
-<div class="two">
+<div class="two sysst">
   <section class="card" aria-labelledby="acq-title">
     <h2 id="acq-title">取得の健全性<span class="h-r">{% if hv.degraded %}{{ ui.badge("err", hv.degraded|length ~ "件 連続失敗") }}{% elif sys.health %}{{ ui.badge("ok", "正常") }}{% endif %}</span></h2>
     {% if sys.missing_secrets %}{{ ui.infobar("warn", "認証情報を確認してください", (sys.missing_secrets|map(attribute="label")|join("、")) ~ "：" ~ ("復号できません（再入力が必要）" if sys.missing_secrets|selectattr("state", "equalto", "unreadable")|list else "未登録"), [{"href": "/settings#credentials", "label": "設定で入力"}]) }}{% endif %}

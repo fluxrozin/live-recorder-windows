@@ -50,6 +50,9 @@
 .wh { display: flex; align-items: center; gap: 8px; font: 600 15px/1.4 var(--font-d); }
 .wh > span, .wh > .btn { margin-left: auto; color: var(--sub); font: 400 12.5px var(--font-win); }
 .wh > .btn { color: var(--acc); }
+/* 密度の範囲は右の列で見出しを押しつぶさないよう、見出しの下の行に置く */
+#rd-dens { flex-wrap: wrap; row-gap: 2px; }
+#rd-dens > span { flex-basis: 100%; margin-left: 0; }
 .wf { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; padding: 14px 20px; border-top: 1px solid var(--stroke); }
 .wb .row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .wb .row .inp { width: 140px; }

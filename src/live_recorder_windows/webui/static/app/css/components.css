@@ -82,6 +82,8 @@
 .ib.err .ib-i { background: var(--err); }
 .ib.info .ib-i { background: var(--acc); }
 .ib-d { color: var(--sub); }
+/* 長い説明は折り返しても印の右に置く（印だけが1行目に残らない） */
+.ib-i + .ib-d { flex: 1 1 0; min-width: 12em; }
 .ib-a { margin-left: auto; display: flex; gap: 6px; }
 
 /* 「…」メニュー */
@@ -180,6 +182,8 @@ progress { width: 100%; height: 4px; accent-color: var(--acc); }
 .pop > summary::-webkit-details-marker { display: none; }
 .pop > summary.on { border-color: var(--acc); color: var(--acc); }
 .pop-b { position: absolute; left: 0; top: calc(100% + 4px); z-index: 20; display: grid; gap: 12px; width: 260px; padding: 14px; border: 1px solid var(--stroke); border-radius: var(--r-c); background: var(--card); box-shadow: var(--shadow-pane); }
+/* 操作列の右端にある詳細条件は、右端にそろえて開く（狭い幅で画面の外へ出さない） */
+.pop.end .pop-b { left: auto; right: 0; }
 .pop-b .fld { font-size: 13px; font-weight: 600; }
 .pop-b .fld .sel, .pop-b .fld .inp { font-weight: 400; }
 .note { color: var(--sub); font-size: 13px; }
@@ -239,6 +243,9 @@ pre.trace { margin: 0; padding: 10px 12px; border: 1px solid var(--stroke); bord
 .dtf { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
 .dtf > .inp { flex: 1 1 auto; min-width: 0; }
 .pop-b .dtf { display: flex; margin-top: 4px; }
+/* 期間の2欄は見出し・〜で1組に見せる */
+.dtr { display: inline-flex; align-items: center; gap: 6px; }
+.dtr > .hp { margin: 0; white-space: nowrap; }
 .dtp { position: fixed; z-index: 40; width: min(296px, calc(100vw - 16px)); padding: 12px; border: 1px solid var(--stroke); border-radius: var(--r-c); background: var(--card); color: var(--ink); box-shadow: var(--shadow-pane); font-weight: 400; }
 .dtp[hidden] { display: none; }
 .dtp-h { display: flex; align-items: center; gap: 2px; margin-bottom: 8px; }
