@@ -18,8 +18,22 @@
 <dialog class="dlg" id="archive-del-dialog" role="alertdialog" aria-labelledby="ad-title" aria-describedby="ad-what" data-session-id="{{ h.id }}">
   <form method="dialog" id="archive-del-form">
     <div class="dc">
-      <h2 id="ad-title">このアーカイブを削除しますか？</h2>
+      <h2 id="ad-title">{% if h.external %}{{ "この動画の登録を解除しますか？" if h.reference else "管理コピーを含めて削除しますか？" }}{% else %}このアーカイブを削除しますか？{% endif %}</h2>
       <p>{{ h.title }}（{{ h.who.name }}・{{ s.started_at|dt("%Y/%m/%d %H:%M") }}）</p>
+      {% if h.external %}
+      <ul id="ad-what">
+        {% if h.reference %}
+        <li>原本の動画（{{ h.source_path }}）は削除しません。変更もしません</li>
+        <li>LiveRecorderが作った字幕（動画と同じ場所の「動画名.ass」など）は削除します</li>
+        <li>入力に使ったコメントファイルと既存の字幕は削除しません</li>
+        {% else %}
+        <li>管理コピーの動画（{{ s.segments|length }}ファイル）と、LiveRecorderが作った字幕を削除します</li>
+        <li>取り込み元の原本・コメントファイル・既存の字幕には触れません</li>
+        {% endif %}
+        <li>文字起こし・コメント {{ s.comments|num }}件と処理の履歴を、この一覧から外します</li>
+      </ul>
+      <div class="ib" role="note"><span class="ib-i" aria-hidden="true">!</span><span>{{ "登録を解除しても原本は残ります。" if h.reference else "削除すると元に戻せません（原本は残ります）。" }}</span></div>
+      {% else %}
       <ul id="ad-what">
         {% set valid = s.segments|selectattr("state", "equalto", "valid")|list %}
         <li>動画 {{ valid|length }}ファイル{% set sz = namespace(b=0) %}{% for p in valid %}{% set sz.b = sz.b + (p.size_bytes or 0) %}{% endfor %}{% if sz.b %}・{{ sz.b|size }}{% endif %}</li>
@@ -28,9 +42,10 @@
         <li>空になった日付フォルダと配信者フォルダ（録画先のルートは残します）</li>
       </ul>
       <div class="ib err" role="note"><span class="ib-i" aria-hidden="true">×</span><span>削除すると元に戻せません。</span></div>
+      {% endif %}
       <p class="ferr" id="ad-err" role="alert"></p>
     </div>
-    <div class="df"><button type="submit" class="btn dngf" id="ad-submit">削除</button><button type="button" class="btn" data-close data-initial-focus>キャンセル</button><button type="button" class="btn" id="ad-check" hidden>現在の削除状態を確認</button></div>
+    <div class="df"><button type="submit" class="btn dngf" id="ad-submit">{{ ("登録を解除" if h.reference else "削除") if h.external else "削除" }}</button><button type="button" class="btn" data-close data-initial-focus>キャンセル</button><button type="button" class="btn" id="ad-check" hidden>現在の削除状態を確認</button></div>
   </form>
 </dialog>
 <dialog class="dlg" id="retitle-dialog" aria-labelledby="rt-title">

@@ -518,3 +518,100 @@ def test_speaker_profile_delete_clears_external_assignment(env):
 def test_service_wires_the_external_videos_service(env):
     service = env[0]
     assert isinstance(service.external, ExternalVideos)
+
+
+# ------------------------------------------------------------------ 画面・API
+def _client(service):
+    from fastapi.testclient import TestClient
+
+    return TestClient(service.app, base_url="http://127.0.0.1:18431"), {"X-CSRF-Token": service.csrf}
+
+
+def test_import_page_scan_and_import_api(env):
+    service, engine, _recording, profile, _thin, hdd = env
+    client, headers = _client(service)
+    page = client.get("/recordings/import")
+    assert page.status_code == 200 and "外部動画を取り込む" in page.text and "原本を参照" in page.text
+    _video(hdd, "2026-12-20_配信A.mp4")
+    sub = hdd / "sub"
+    sub.mkdir()
+    _video(sub, "配信日不明.mp4", b"x")
+    (hdd / "2026-12-20_配信A_comment.srt").write_text(COMMENT_SRT, encoding="utf-8")
+    shallow = client.post("/api/v1/external-videos/scan", headers=headers, json={
+        "folder": str(hdd), "recursive": False, "storage_mode": "reference",
+    })
+    assert shallow.status_code == 200 and [i["name"] for i in shallow.json()["items"]] == ["2026-12-20_配信A.mp4"]
+    scanned = client.post("/api/v1/external-videos/scan", headers=headers, json={
+        "folder": str(hdd), "recursive": True, "storage_mode": "reference",
+    }).json()
+    names = {i["name"]: i for i in scanned["items"]}
+    assert set(names) == {"2026-12-20_配信A.mp4", "配信日不明.mp4"}
+    assert names["配信日不明.mp4"]["air_date"] is None and names["2026-12-20_配信A.mp4"]["comment_source"]["count"] == 2
+    # 画面の値は信用せず、既定の外の項目・不正な型は拒否する
+    bad = client.post("/api/v1/external-videos/import", headers=headers, json={
+        "storage_mode": "reference", "items": [{"path": str(hdd / "x.mp4"), "unexpected": 1}],
+    })
+    assert bad.status_code == 422
+    started = client.post("/api/v1/external-videos/import", headers=headers, json={
+        "storage_mode": "reference",
+        "items": [{"path": names["2026-12-20_配信A.mp4"]["path"], "profile_id": profile}],
+    })
+    assert started.status_code == 202
+    service.external.wait_idle()
+    status = client.get("/api/v1/external-videos/import").json()
+    assert status["state"] == "completed" and status["results"][0]["state"] == "done"
+    # CSRFなしの変更は拒否される
+    assert client.post("/api/v1/external-videos/scan", json={"folder": str(hdd), "recursive": True, "storage_mode": "reference"}).status_code in (401, 403)
+
+
+def test_recordings_list_filters_and_unknown_date(env):
+    service, engine, _recording, profile, _thin, hdd = env
+    client, _headers = _client(service)
+    dated = _import(service, _video(hdd), "reference", profile_id=profile)["session_id"]
+    undated = _import(service, _video(hdd, "日付なし.mp4", b"z"), "managed")["session_id"]
+    everything = client.get("/recordings").text
+    assert dated in everything and undated in everything and "日付不明" in everything and "外部動画" in everything
+    external_only = client.get("/recordings?origin=external").text
+    assert dated in external_only and NORMAL_SESSION not in external_only
+    assert undated not in client.get("/recordings?origin=external&storage_mode=reference").text
+    assert dated not in client.get("/recordings?origin=recording").text
+    assert client.get("/recordings?origin=bogus").status_code == 422
+    # 配信者（プロファイル）の絞り込みには、アカウントを持たない外部動画も含める
+    assert dated in client.get(f"/recordings?account=profile/{profile}").text
+    # ホームの最近の録画は通常録画だけ
+    assert dated not in client.get("/").text
+    detail = client.get(f"/recordings/{dated}")
+    assert detail.status_code == 200 and "登録を解除" in detail.text and "配信者A" in detail.text
+    assert "管理コピーを含めて削除" in client.get(f"/recordings/{undated}").text
+    for tab in ("timeline", "logs"):
+        assert client.get(f"/recordings/{dated}/{tab}").status_code == 200
+    assert client.get("/search?q=2026-12-20").status_code == 200
+
+
+def test_session_delete_api_routes_external_videos(env):
+    service, engine, _recording, profile, _thin, hdd = env
+    client, headers = _client(service)
+    video = _video(hdd)
+    ref = _import(service, video, "reference", profile_id=profile)["session_id"]
+    response = client.delete(f"/api/v1/sessions/{ref}", headers=headers)
+    assert response.status_code == 200 and response.json()["mode"] == "unregister"
+    assert video.read_bytes() == b"video-bytes"  # 原本は削除しない
+    copy = _import(service, _video(hdd, "2026-12-19_配信A.mp4", b"other"), "managed")["session_id"]
+    path = Path(_session(engine, copy)[1].path)
+    assert client.delete(f"/api/v1/sessions/{copy}", headers=headers).json()["mode"] == "delete_copy"
+    assert not path.exists()
+
+
+def test_regeneration_api_validates_and_reports_plan(env):
+    service, _engine, _recording, profile, _thin, _hdd = env
+    client, headers = _client(service)
+    plan = client.post("/api/v1/external-videos/regeneration/plan", headers=headers, json={
+        "profile_id": profile, "condition": "standard_only",
+    })
+    assert plan.status_code == 200 and plan.json()["profile_id"] == profile
+    assert client.post("/api/v1/external-videos/regeneration/plan", headers=headers, json={
+        "profile_id": profile, "condition": "unknown",
+    }).status_code == 422
+    assert client.post("/api/v1/external-videos/regeneration", headers=headers, json={
+        "profile_id": profile, "condition": "standard_only", "include_manual": True,
+    }).status_code == 422  # 手動版の上書きを確認していない

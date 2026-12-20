@@ -40,8 +40,21 @@ from . import settings_meta as meta
 from . import streamers as streamer_svc
 from .comment_srt import COMMENT_DONE_STATES, group_media_gaps, parse_media_gap_reason, parse_timeline_shifts
 from .configuration import CHOICES, configured_path, normalize_operating_config, read_toml, validate
-from .database import app_state, broadcasts, collection_gaps, comments, segments, sessions, speaker_profiles, streamers
+from .database import (
+    EXTERNAL_ORIGIN,
+    STORAGE_MANAGED,
+    STORAGE_REFERENCE,
+    app_state,
+    broadcasts,
+    collection_gaps,
+    comments,
+    segments,
+    sessions,
+    speaker_profiles,
+    streamers,
+)
 from .extended_ass_view import EVENT_SPEAKERS, EVENT_TAGS, is_valid_speaker_filter
+from .external_videos import ExternalVideoError
 from .files import checked_local_path, file_failure_reason, owned_file_mtime
 from .folder_dialog import FolderDialogBusy, pick_folder
 from .host_resources import sample_resources
@@ -1077,6 +1090,13 @@ class Web:
         app.add_api_route("/api/v1/settings", self.api_save_settings, methods=["PUT"])
         app.add_api_route("/api/v1/ui/page-size", self.api_save_page_size, methods=["PUT"])
         app.add_api_route("/api/v1/settings/recording-root/browse", self.api_browse_recording_root, methods=["POST"])
+        app.add_api_route("/api/v1/external-videos/browse", self.api_browse_recording_root, methods=["POST"])
+        app.add_api_route("/api/v1/external-videos/scan", self.api_external_scan, methods=["POST"])
+        app.add_api_route("/api/v1/external-videos/import", self.api_external_import, methods=["POST"], status_code=202)
+        app.add_api_route("/api/v1/external-videos/import", self.api_external_import_status, methods=["GET"])
+        app.add_api_route("/api/v1/external-videos/import/cancel", self.api_external_import_cancel, methods=["POST"])
+        app.add_api_route("/api/v1/external-videos/regeneration/plan", self.api_external_regen_plan, methods=["POST"])
+        app.add_api_route("/api/v1/external-videos/regeneration", self.api_external_regen, methods=["POST"], status_code=202)
         if self.preparation:
             app.add_api_route("/api/v1/instagram/trial", self.api_instagram_status, methods=["GET"])
             app.add_api_route("/api/v1/instagram/trial", self.api_instagram_trial, methods=["POST"])
@@ -1379,7 +1399,8 @@ class Web:
         return rows
 
     def dashboard_model(self):
-        history, _ = self.recorder.history(1, 5, None, None)
+        # ホームの直近の録画は通常録画だけ。外部動画（取り込んだ過去の動画）は録画一覧で扱う。
+        history, _ = self.recorder.history(1, 5, None, None, origin="recording")
         self._annotate_voice_rows(history)
         available, reason = self.recorder.availability()
         return {**self.dashboard_activity(), "history": history, "capacity": self.capacity(),
@@ -1809,10 +1830,12 @@ class Web:
                 local = datetime.fromisoformat(row["started_at"]).astimezone(zone)
             except (TypeError, ValueError):
                 local = None
+            if row.get("started_at_known") is False:
+                local = None  # 外部動画の配信日が不明なとき、取り込んだ日を配信日として扱わない
             key = local.date() if local else None
             if not days or days[-1]["key"] != key:
                 if local is None:
-                    label = "開始日時不明"
+                    label = "日付不明" if row.get("started_at_known") is False else "開始日時不明"
                 else:
                     label = f"{local.month}月{local.day}日（{_WEEKDAYS[local.weekday()]}）"
                     if local.year != this_year:
@@ -1995,7 +2018,14 @@ class Web:
         need = params.get("need") or ""
         if need not in ("", "attention", "active"):
             raise Rejected(422, "表示の切替が不正です")
+        origin = params.get("origin") or ""
+        if origin not in ("", "recording", "external"):
+            raise Rejected(422, "由来の絞り込みが不正です")
+        storage_mode = params.get("storage_mode") or ""
+        if storage_mode not in ("", "managed", "reference"):
+            raise Rejected(422, "保存方式の絞り込みが不正です")
         return {
+            "origin": origin, "storage_mode": storage_mode,
             "page": page, "page_size": size, "platform": platform or "", "mode": mode or "",
             "account": (params.get("account") or "").strip()[:100], "state": state, "need": need, "quality": quality,
             "q": (params.get("q") or "").strip()[:100],
@@ -2016,10 +2046,12 @@ class Web:
             query_platform, account_id, blocked = self._narrow_broadcaster(filters["platform"], filters["account"])
         narrowed = {
             "account": account_id or None, "state": filters["state"] or None, "q": filters["q"] or None,
-            "quality": filters["quality"],
+            "quality": filters["quality"], "origin": filters["origin"] or None,
+            "storage_mode": filters["storage_mode"] or None,
             "date_from_utc": from_utc, "date_to_utc": to_utc,
         }
         if profile_filter:
+            narrowed["profile_id"] = profile_filter
             narrowed["accounts"] = [
                 (row["platform"], row["normalized_id"])
                 for item in self.service.voices.list_profiles() if item["id"] == profile_filter
@@ -2043,7 +2075,8 @@ class Web:
             "quality_filters": QUALITY_FILTERS,
             "pages": max(1, math.ceil(total / size)), "need_counts": need_counts,
             "filtered": bool(filters["platform"] or filters["mode"] or filters["account"] or filters["state"] or filters["quality"]
-                             or filters["q"] or filters["need"] or filters["date_from"] or filters["date_to"]),
+                             or filters["q"] or filters["need"] or filters["date_from"] or filters["date_to"]
+                             or filters["origin"] or filters["storage_mode"]),
             "broadcasters": [*self.profile_choices(), *self.broadcaster_choices(filters["account"])],
         }
 
@@ -3644,9 +3677,97 @@ class Web:
         logger.info("manual stop accepted session_id=%s", session_id)
         return res
 
+    # ------------------------------------------------------------ 外部動画
+    async def _external_run(self, fn, *args, **kwargs):
+        try:
+            return await asyncio.to_thread(fn, *args, **kwargs)
+        except ExternalVideoError as exc:
+            raise Rejected(exc.status, exc.message) from None
+
+    async def _external_guard(self) -> None:
+        if await asyncio.to_thread(self.service.target.has_pending_restore):
+            raise Rejected(409, "復元処理中は外部動画を操作できません")
+
+    async def api_external_scan(self, request: Request):
+        body = await self.read_json(request)
+        folder, recursive, mode = body.get("folder"), body.get("recursive", True), body.get("storage_mode")
+        if (set(body) - {"folder", "recursive", "storage_mode"} or type(folder) is not str or not folder
+                or len(folder) > 32767 or type(recursive) is not bool or type(mode) is not str):
+            raise Rejected(422, "取り込む動画のフォルダと保存方式を指定してください")
+        return await self._external_run(self.service.external.scan, folder, recursive=recursive, storage_mode=mode)
+
+    _EXTERNAL_ITEM_KEYS = {
+        "path", "profile_id", "air_date", "title", "comment_basis", "sync_offset_ms", "import_comments", "accept_collision",
+    }
+
+    async def api_external_import(self, request: Request):
+        body = await self.read_json(request)
+        items, mode = body.get("items"), body.get("storage_mode")
+        if set(body) != {"items", "storage_mode"} or not isinstance(items, list) or type(mode) is not str:
+            raise Rejected(422, "取り込む動画と保存方式を指定してください")
+        for item in items:
+            if not isinstance(item, dict) or set(item) - self._EXTERNAL_ITEM_KEYS or type(item.get("path")) is not str:
+                raise Rejected(422, "取り込む動画の指定が不正です")
+            profile = item.get("profile_id")
+            if profile is not None and (type(profile) is not str or not VOICE_ID.fullmatch(profile)):
+                raise Rejected(422, "配信者の指定が不正です")
+            if item.get("sync_offset_ms") is not None and type(item["sync_offset_ms"]) is not int:
+                raise Rejected(422, "コメントの補正値は整数のミリ秒で指定してください")
+            for key in ("import_comments", "accept_collision"):
+                if key in item and type(item[key]) is not bool:
+                    raise Rejected(422, "取り込む動画の指定が不正です")
+        await self._external_guard()
+        return await self._external_run(self.service.external.start_import, items, storage_mode=mode)
+
+    async def api_external_import_status(self):
+        return await asyncio.to_thread(self.service.external.job_status)
+
+    async def api_external_import_cancel(self):
+        return await asyncio.to_thread(self.service.external.cancel_import)
+
+    def _regeneration_body(self, body: dict, allowed: set[str]) -> tuple[str, str, bool]:
+        profile, condition, include_manual = body.get("profile_id"), body.get("condition"), body.get("include_manual", False)
+        if (set(body) - allowed or type(profile) is not str or not VOICE_ID.fullmatch(profile)
+                or type(condition) is not str or type(include_manual) is not bool):
+            raise Rejected(422, "配信者と条件を指定してください")
+        return profile, condition, include_manual
+
+    async def api_external_regen_plan(self, request: Request):
+        body = await self.read_json(request)
+        profile, condition, include_manual = self._regeneration_body(body, {"profile_id", "condition", "include_manual"})
+        return await self._external_run(
+            self.service.external.regeneration_plan, profile, condition, include_manual=include_manual,
+        )
+
+    async def api_external_regen(self, request: Request):
+        body = await self.read_json(request)
+        profile, condition, include_manual = self._regeneration_body(
+            body, {"profile_id", "condition", "include_manual", "confirm_overwrite_manual"},
+        )
+        confirm = body.get("confirm_overwrite_manual", False)
+        if type(confirm) is not bool:
+            raise Rejected(422, "手動版の上書き確認は真偽値で指定してください")
+        await self._external_guard()
+        result = await self._external_run(
+            self.service.external.start_regeneration, profile, condition,
+            include_manual=include_manual, confirm_overwrite_manual=confirm,
+        )
+        self.service.events.notify("history", "speech", "dashboard")
+        return result
     async def api_session_delete(self, session_id: str, request: Request):
         if not SESSION_ID.fullmatch(session_id):
             raise Rejected(404, "対象のセッションが見つかりません")
+        external = await asyncio.to_thread(self._external_storage_mode, session_id)
+        if external is not None:
+            # 外部動画：参照は登録解除（原本は消さない）、管理コピーはコピーごと削除する。
+            await self._external_guard()
+            keep = request.query_params.get("keep_subtitles") == "1"
+            result = await self._external_run(
+                self.service.external.remove, session_id,
+                mode="unregister" if external == STORAGE_REFERENCE else "delete_copy", keep_subtitles=keep,
+            )
+            self.service.events.notify("history", "dashboard", "speech", "system")
+            return result
         try:
             res = await asyncio.to_thread(
                 maint_svc.delete_archive, self.service.engine, self.service.target.control,
@@ -3666,6 +3787,11 @@ class Web:
         self.service.events.notify("history", "dashboard", "speech", "system")
         self._dashboard_diagnostics_expires = 0.0
         return res
+
+    def _external_storage_mode(self, session_id: str) -> str | None:
+        with self.service.engine.connect() as connection:
+            row = connection.execute(sa.select(sessions.c.origin, sessions.c.storage_mode).where(sessions.c.id == session_id)).first()
+        return (row.storage_mode or STORAGE_MANAGED) if row is not None and row.origin == EXTERNAL_ORIGIN else None
 
     def _maintenance_busy(self, session_id: str) -> bool:
         """保存先の移行・ストレージ照合・アーカイブ削除のいずれかが動いている（付け直しを待たせる）。"""

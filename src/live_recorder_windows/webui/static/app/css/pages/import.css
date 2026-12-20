@@ -1,0 +1,21 @@
+/* 外部動画の取り込み画面。既存の fbar / btn / sel / stack を使い、行の中身だけを足す。 */
+.imp { display: grid; gap: 24px; }
+.imp-step { display: grid; gap: 12px; }
+.imp-step h2 { margin: 0; font-size: 1rem; }
+.imp-folder { flex: 1 1 24rem; min-width: 12rem; }
+.imp-mode { display: grid; gap: 8px; border: 1px solid var(--line, #d0d4da); border-radius: 8px; padding: 12px 16px; margin: 0; }
+.imp-mode legend { padding: 0 6px; font-weight: 600; }
+.imp-mode label { display: block; line-height: 1.6; }
+.chk { display: inline-flex; align-items: center; gap: 6px; }
+.imp-rows > li, .imp-results > li { border: 1px solid var(--line, #d0d4da); border-radius: 8px; padding: 10px 14px; display: grid; gap: 6px; }
+.imp-row { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; align-items: start; }
+.imp-row .imp-name { font-weight: 600; overflow-wrap: anywhere; }
+.imp-row .imp-meta { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; grid-column: 2; }
+.imp-row .imp-meta label { display: inline-flex; gap: 6px; align-items: center; }
+.imp-row .inp.date { width: 11rem; }
+.imp-row .inp.offset { width: 6rem; }
+.imp-notes { grid-column: 2; margin: 0; padding-left: 1.2em; font-size: 0.875rem; }
+.imp-notes .warn { color: var(--warn, #8a5a00); }
+.imp-notes .err { color: var(--err, #b3261e); }
+.imp-result-ok { color: var(--ok, #1b6e3c); }
+.imp-result-ng { color: var(--err, #b3261e); }

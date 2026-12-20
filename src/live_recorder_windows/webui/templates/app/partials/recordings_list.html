@@ -10,7 +10,7 @@
 <ul class="stack" aria-labelledby="day-{{ loop.index }}">
   {% for r in day.rows %}
   <li><a class="sc g-rec" id="recording-{{ r.id }}" href="/recordings/{{ r.id }}">
-    <div class="who">{{ ui.avatar(r.who.avatar) }}<div class="who-t"><b class="nm">{{ r.title }}{% if r.live %} {{ ui.badge("rec", "録画中", True, "inl") }}{% endif %}</b><small>{{ r.who.name }}・{{ r.service }}{% if r.mode %}・{{ r.mode }}{% endif %}{% if r.voice_activity %}・{{ r.voice_activity }}{% endif %}</small></div></div>
+    <div class="who">{{ ui.avatar(r.who.avatar) }}<div class="who-t"><b class="nm">{{ r.title }}{% if r.live %} {{ ui.badge("rec", "録画中", True, "inl") }}{% endif %}</b><small>{{ r.who.name }}・{{ r.service }}{% if r.storage %}・{{ r.storage }}{% endif %}{% if r.mode and not r.external %}・{{ r.mode }}{% endif %}{% if r.voice_activity %}・{{ r.voice_activity }}{% endif %}</small></div></div>
     <span class="num">{{ r.started }}</span>
     {{ ui.duration(r) }}
     <span class="num r">{{ r.size }}</span>

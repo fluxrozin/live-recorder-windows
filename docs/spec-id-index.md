@@ -82,6 +82,7 @@
 | 10.5           | 10.5 データ整合性                                                       | [storage-spec.md](storage-spec.md#r-10-5)                 |
 | 10.5.1         | 10.5.1 手動ストレージ照合                                               | [storage-spec.md](storage-spec.md#r-10-5-1)               |
 | 10.5.2         | 10.5.2 保存先の移行                                                     | [storage-spec.md](storage-spec.md#r-10-5-2)               |
+| 10.6           | 10.6 外部動画の保存                                                     | [storage-spec.md](storage-spec.md#r-10-6)                 |
 | 11             | 11. Web管理画面                                                         | [ui-spec.md](ui-spec.md#r-11)                             |
 | 11.1           | 11.1 基本方針・主要6画面                                                | [ui-spec.md](ui-spec.md#r-11-1)                           |
 | 11.1.1         | 11.1.1 自動更新の競合と操作状態の保全                                   | [web-spec.md](web-spec.md#r-11-1-1)                       |
@@ -324,6 +325,7 @@
 | 9.2.1  | 9.2.1 概要の並列比較と次の操作                       | [ui-spec.md](ui-spec.md#u-9-2-1)                          |
 | 9.3    | 9.3 セグメント・SRT・欠損の見せ方                    | [ui-spec.md](ui-spec.md#u-9-3)                            |
 | 9.3.1  | 9.3.1 セグメントを親とする成果物のまとまり           | [ui-spec.md](ui-spec.md#u-9-3-1)                          |
+| 9.4    | 9.4 外部動画の取り込みと表示                         | [ui-spec.md](ui-spec.md#u-9-4)                            |
 | 10     | 10. コメント原文と横断検索（タイムライン・`/search`） | [ui-spec.md](ui-spec.md#u-10)                             |
 | 10.1   | 10.1 画面の役割                                      | [ui-spec.md](ui-spec.md#u-10-1)                           |
 | 10.2   | 10.2 検索・結果                                      | [ui-spec.md](ui-spec.md#u-10-2)                           |
@@ -554,6 +556,9 @@ AGENTS.mdは共通行動規範を一元管理し、製品仕様や作業群の�
 - [r-7-9-auto-overlap](subtitle-spec.md#r-7-9-auto-overlap)
 - [d-speaker-profiles](storage-spec.md#d-speaker-profiles)
 - [d-web-speaker-profile](web-spec.md#d-web-speaker-profile)
+- [d-web-external-video](web-spec.md#d-web-external-video)
+- [r-external-video](product-spec.md#r-external-video)
+- [external-video-acceptance](verification-catalog.md#external-video-acceptance)
 
 ## 担当正本
 

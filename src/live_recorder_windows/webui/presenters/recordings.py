@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import shutil
+
 import sqlalchemy as sa
 
-from ...database import streamers
+from ...database import EXTERNAL_ORIGIN, speaker_profiles, streamers
 from ...recorder import MODE_LABEL, SERVICE_LABEL
 from ...streamers import avatar_mark
 from .. import status
@@ -15,6 +17,19 @@ def display_names(web) -> dict[tuple[str, str], str]:
     with web.service.engine.connect() as connection:
         return {(row.platform, row.normalized_id): (row.display_name or "").strip() for row in connection.execute(
             sa.select(streamers.c.platform, streamers.c.normalized_id, streamers.c.display_name))}
+
+
+def profile_names(web) -> dict[str, str]:
+    """配信者プロファイルID → 名前。外部動画は配信者プロファイルを直接指定する。"""
+    with web.service.engine.connect() as connection:
+        return {row.id: row.name for row in connection.execute(sa.select(speaker_profiles.c.id, speaker_profiles.c.name))}
+
+
+def external_who(name: str | None) -> dict:
+    """外部動画の配信者の表示。アカウントを持たないため、指定したプロファイルの名前（無ければ未指定）。"""
+    shown = name or "配信者未指定"
+    mark = avatar_mark(shown, f"profile:{shown}")
+    return {"name": shown, "full": shown, "avatar": {"mark": mark["mark"], "color": mark["color_index"]}}
 
 
 def who(names: dict, platform: str, account: str) -> dict:
@@ -39,6 +54,7 @@ def quality(row: dict) -> dict:
 
 def _rows(web, rows: list[dict], started_fmt: str = "%m/%d %H:%M") -> list[dict]:
     names = display_names(web)
+    profiles = profile_names(web)
     # 区間は web.history_segments の1か所で読む。_history_for_table を通った行はその結果（_segments）を使う。
     missing = [row for row in rows if "_segments" not in row]
     parts = web.history_segments(missing) if missing else {}
@@ -48,11 +64,20 @@ def _rows(web, rows: list[dict], started_fmt: str = "%m/%d %H:%M") -> list[dict]
     for row in rows:
         act = active.get(row["id"])
         live = bool(act and not row["ended_at"] and act.get("receiving", act.get("recording")))
+        external = row.get("origin") == EXTERNAL_ORIGIN
+        if external:
+            started = "日付不明" if row.get("started_at_known") is False else (
+                web.dt(row.get("started_at"), started_fmt) if row.get("started_at") else "—"
+            )
+        else:
+            started = web.dt(row.get("started_at"), started_fmt) if row.get("started_at") else "—"
         out.append({
             "id": row["id"], "title": (row.get("title") or "").strip() or "無題", "platform": row["platform"],
-            "account": row["account"], "service": SERVICE_LABEL.get(row["platform"], row["platform"]),
-            "who": who(names, row["platform"], row["account"]),
-            "started": web.dt(row.get("started_at"), started_fmt) if row.get("started_at") else "—",
+            "account": row["account"], "external": external, "storage_mode": row.get("storage_mode"),
+            "storage": STORAGE_LABEL.get(row.get("storage_mode") or "", ""),
+            "service": "外部動画" if external else SERVICE_LABEL.get(row["platform"], row["platform"]),
+            "who": external_who(profiles.get(row.get("speaker_profile_id"))) if external else who(names, row["platform"], row["account"]),
+            "started": started,
             "mode": MODE_LABEL.get(row.get("mode"), row.get("mode") or ""),
             "duration": web.hms(row["duration_ms"], ms=True) if row.get("duration_ms") else "—",
             "size": web.size(row.get("size_bytes")), "comments": f"{row.get('comments') or 0:,}", "live": live,
@@ -65,13 +90,16 @@ def _rows(web, rows: list[dict], started_fmt: str = "%m/%d %H:%M") -> list[dict]
 
 def recent(web, limit: int = 5, platform: str | None = None, account: str | None = None) -> list[dict]:
     """新しい順の録画（録画一覧と同じ recorder.history）。"""
-    kwargs = {"account": account} if account else {}
+    kwargs = {"account": account, "origin": "recording"} if account else {"origin": "recording"}
     rows, _ = web._history_for_table(1, limit, platform, None, **kwargs)
     return _rows(web, rows)
 
 
 VIEWS = (("", "すべて"), ("attention", "問題あり"), ("active", "処理中"))
 MODES = (("", "すべて"), ("auto", "自動"), ("instant", "手動"))
+ORIGINS = (("", "すべて"), ("recording", "通常録画"), ("external", "外部動画"))
+STORAGE_MODES = (("", "すべて"), ("managed", "管理コピー"), ("reference", "原本を参照"))
+STORAGE_LABEL = {"managed": "管理コピー", "reference": "原本を参照"}
 STATES = (("", "すべての状態"), ("valid", "保存済み"), ("held", "保留・録画なし"))
 PAGE_SIZES = (50, 100, 200)
 
@@ -86,15 +114,39 @@ def list_model(web, request) -> dict:
         "size": web.size(day["size_bytes"]) if day["size_bytes"] else "",
         "rows": [rows[r["id"]] for r in day["rows"]],
     } for day in m["days"]]
-    params = {key: m[key] for key in ("q", "platform", "mode", "account", "state", "quality", "need", "date_from", "date_to")}
-    extra = sum(1 for key in ("state", "quality", "date_from", "date_to") if m[key]) - (1 if m["date_from"] and m["date_to"] else 0)
+    params = {
+        key: m[key] for key in (
+            "q", "platform", "mode", "account", "state", "quality", "need", "origin", "storage_mode", "date_from", "date_to",
+        )
+    }
+    extra = sum(
+        1 for key in ("state", "quality", "origin", "storage_mode", "date_from", "date_to") if m[key]
+    ) - (1 if m["date_from"] and m["date_to"] else 0)
     return {
         "days": days, "total": m["total"], "counts": m["need_counts"], "params": params, "page": m["page"],
         "pages": m["pages"], "size": m["size"], "filtered": m["filtered"], "extra": extra,
         "broadcasters": m["broadcasters"], "quality_filters": m["quality_filters"],
         "platforms": [(p, SERVICE_LABEL.get(p, p)) for p in web._filter_platforms()],
         "views": VIEWS, "modes": MODES, "states": STATES, "page_sizes": PAGE_SIZES,
+        "origins": ORIGINS, "storage_modes": STORAGE_MODES,
         "running": len(web.recorder.active_rows()),
+    }
+
+
+def import_model(web) -> dict:
+    """外部動画の取り込み画面：配信者の候補、録画先、空き容量（確認用）。"""
+    external = web.service.external
+    with web.service.engine.connect() as connection:
+        profiles = [{"id": row.id, "name": row.name} for row in connection.execute(
+            sa.select(speaker_profiles.c.id, speaker_profiles.c.name).order_by(speaker_profiles.c.name)
+        )]
+    try:
+        free = shutil.disk_usage(web.service.external.recording_root).free
+    except OSError:
+        free = None
+    return {
+        "profiles": profiles, "recording_root": str(external.recording_root), "free_bytes": free,
+        "reserve_bytes": int(float(web.settings["storage"]["min_free_gib"]) * 1024**3),
     }
 
 

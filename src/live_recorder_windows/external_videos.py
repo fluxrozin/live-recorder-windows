@@ -210,7 +210,7 @@ class ExternalVideos:
 
     def _notify(self) -> None:
         try:
-            self.events.notify("speech", "dashboard", "recordings")
+            self.events.notify("history", "dashboard", "speech", "system")
         except Exception:
             logger.debug("external video notify failed", exc_info=True)
 
@@ -512,7 +512,7 @@ class ExternalVideos:
         try:
             media_id = file_identity(media_path)
             duration = self._probe_duration(media_path)
-            session_id, segment_id = str(uuid4()), str(uuid4())
+            session_id, segment_id = uuid4().hex, uuid4().hex
             now = datetime.now(UTC)
             now_iso = now.isoformat()
             anchor_iso = anchor.isoformat()
@@ -554,7 +554,7 @@ class ExternalVideos:
         require_ntfs(root)
         reserve = int(float(self.settings["storage"]["min_free_gib"]) * 1024**3)
         if shutil.disk_usage(root).free < before.st_size + reserve:
-            raise ExternalVideoError(507, "録画先の空き容量が足りません")
+            raise ExternalVideoError(409, "録画先の空き容量が足りません")
         owner = UNASSIGNED_DIRECTORY
         if profile_id:
             owner = _safe_name(self._profile_names().get(profile_id, UNASSIGNED_DIRECTORY))
@@ -659,7 +659,7 @@ class ExternalVideos:
                     _rmdir_if_empty(target.parent)
                     _rmdir_if_empty(target.parent.parent)
         self._notify()
-        return {"session_id": session_id, "removed_files": removed, "mode": mode}
+        return {"session_id": session_id, "removed_files": removed, "mode": mode, "deleted": True}
 
     # -------------------------------------------------------------- 一括再生成（配信者単位）
     CONDITIONS = ("standard_only", "skipped", "stale_profile")

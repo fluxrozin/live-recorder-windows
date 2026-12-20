@@ -6,10 +6,11 @@ from __future__ import annotations
 import asyncio
 
 from ... import maintenance as maint_svc
+from ...database import EXTERNAL_ORIGIN
 from ...recorder import MODE_LABEL, SERVICE_LABEL
 from ...web import SESSION_ID, _recording_quality, watch_url
 from .. import status
-from .recordings import display_names, who
+from .recordings import STORAGE_LABEL, display_names, external_who, profile_names, who
 
 END_REASON = {"manual_stop": "利用者が停止", "config_disabled": "監視または自動録画を無効化", "broadcast_ended": "配信終了を確認",
               "ended_unconfirmed": "配信終了は未確認", "shutdown": "アプリを停止", "interrupted": "前回起動中に中断",
@@ -24,7 +25,11 @@ async def load(web, session_id: str, *, files: bool = True) -> dict | None:
     detail = await asyncio.to_thread(web.recorder.detail, session_id) if SESSION_ID.fullmatch(session_id) else None
     if detail is None:
         return None
-    detail["archive"] = await asyncio.to_thread(maint_svc.archive_delete_status, web.service.target.control, detail)
+    if detail.get("origin") == EXTERNAL_ORIGIN:
+        # 外部動画の削除は登録解除／管理コピーの削除（アーカイブ削除の台帳は使わない）
+        detail["archive"] = {"state": "available", "allowed": True, "reason": None}
+    else:
+        detail["archive"] = await asyncio.to_thread(maint_svc.archive_delete_status, web.service.target.control, detail)
     _recording_quality(detail)
     detail["retitle"] = await asyncio.to_thread(web.retitle_status, session_id)
     if files:
@@ -71,8 +76,15 @@ def head(web, s: dict) -> dict:
     same_day = ended and web.dt(ended, "%Y%m%d") == web.dt(started, "%Y%m%d")
     span = f"{web.dt(started, '%Y/%m/%d %H:%M')}–" + (web.dt(ended, "%H:%M" if same_day else "%m/%d %H:%M") if ended else ("取得中" if live or s.get("active") else "終了未確認"))
     total_ms = sum(p.get("duration_ms") or 0 for p in valid)
+    external = s.get("origin") == EXTERNAL_ORIGIN
+    if external:
+        shown = external_who(profile_names(web).get(s.get("speaker_profile_id") or ""))
+        if s.get("started_at_known") is False:
+            span = "日付不明"
     return {
-        "id": s["id"], "title": (s.get("title") or "").strip() or "無題", "who": who(names, s["platform"], s["account"]),
+        "id": s["id"], "title": (s.get("title") or "").strip() or "無題", "who": shown if external else who(names, s["platform"], s["account"]),
+        "external": external, "storage": STORAGE_LABEL.get(s.get("storage_mode") or "managed", ""), "reference": s.get("storage_mode") == "reference",
+        "source_path": s.get("source_path") or "",
         "account": s["account"], "service": SERVICE_LABEL.get(s["platform"], s["platform"]),
         "mode": MODE_LABEL.get(s.get("mode"), s.get("mode") or ""), "span": span,
         "duration": web.hms(total_ms, ms=True) if valid else "", "parts": len(s["segments"]),

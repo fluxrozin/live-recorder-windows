@@ -373,6 +373,32 @@ async function voice(method, url, payload, timeout) {
   return null;
 }
 const profileName = () => $(".pn", panelRegion)?.dataset.name || "";
+// 配信者単位の字幕の一括再生成（利用者の明示操作）。対象と除外の理由を示してから開始する。通常録画と外部動画の両方が対象。
+async function regenerate(button, profileId) {
+  const body = { profile_id: profileId, condition: $("#pn-regen-cond", panelRegion).value, include_manual: $("#pn-regen-manual", panelRegion).checked };
+  const plan = await running(button, () => voice("POST", "/api/v1/external-videos/regeneration/plan", body));
+  if (!plan) return;
+  if (!plan.targets.length) {
+    const first = plan.excluded[0]?.reason;
+    toast("作り直せる区間がありません" + (first ? `（除外の例：${first}）` : ""));
+    return;
+  }
+  const reasons = new Map();
+  for (const item of plan.excluded) reasons.set(item.reason, (reasons.get(item.reason) || 0) + 1);
+  const facts = [["作り直す区間", `${plan.targets.length.toLocaleString()}区間（外部動画 ${plan.targets.filter((x) => x.origin === "external").length.toLocaleString()}）`]];
+  if (plan.excluded.length) facts.push(["対象外", [...reasons].map(([reason, n]) => `${reason} ${n}区間`).join("、")]);
+  const manual = body.include_manual;
+  const ok = await confirmAction({
+    title: `配信者「${plan.profile_name}」の字幕を作り直しますか？`,
+    text: manual
+      ? "手動で選んだ版も、自動の選択で置き換えます。置き換えた手動版は元に戻せません。"
+      : "手動で選んだ版には触れません。作り直した字幕は、新しい世代として公開し直します。",
+    facts, ok: "作り直す", danger: manual,
+  });
+  if (!ok) return;
+  const started = await voice("POST", "/api/v1/external-videos/regeneration", { ...body, confirm_overwrite_manual: manual });
+  if (started) { toast(`${started.accepted.length.toLocaleString()}区間の作り直しを受け付けました${started.skipped.length ? `（${started.skipped.length}区間は受け付けられませんでした）` : ""}`); regions.mark(["streamers", "history"]); }
+}
 async function profileAction(t) {
   const d = t.dataset;
   if (d.profileCreate) {
@@ -404,6 +430,8 @@ async function profileAction(t) {
     if (!ok) return;
     stopSample();
     if (await voice("DELETE", `/api/v1/voice-profiles/${d.profile}/samples/${d.sampleDelete}`)) { toast("サンプルを削除しました"); regions.mark(["streamers"]); }
+  } else if (d.profileRegen) {
+    await regenerate(t, d.profileRegen);
   } else if (d.profileReextract) {
     await running(t, async () => {
       const result = await voice("POST", `/api/v1/voice-profiles/${d.profileReextract}/reextract`, undefined, 600_000);

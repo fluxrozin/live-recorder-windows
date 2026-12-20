@@ -25,6 +25,7 @@ class Pages:
             "/streamers/{streamer_id}": self.streamer_page,
             "/settings": self.settings_page,
             "/recordings": self.recordings_page,
+            "/recordings/import": self.recording_import_page,
             "/search": self.search_page,
             "/partials/recordings": self.partial_recordings,
             "/partials/search": self.partial_search,
@@ -175,6 +176,10 @@ class Pages:
     async def recordings_page(self, request: Request):
         model = await asyncio.to_thread(recordings.list_model, self.web, request)
         return await asyncio.to_thread(self.page, "recordings", "film", "録画", list=model)
+
+    async def recording_import_page(self):
+        model = await asyncio.to_thread(recordings.import_model, self.web)
+        return await asyncio.to_thread(self.page, "recording_import", "film", "外部動画を取り込む", imp=model)
 
     async def partial_recordings(self, request: Request):
         model = await asyncio.to_thread(recordings.list_model, self.web, request)

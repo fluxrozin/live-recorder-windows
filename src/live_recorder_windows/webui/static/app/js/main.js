@@ -31,7 +31,7 @@ sse.start();
 datepick.start();
 
 const page = document.body.dataset.page;
-const PAGES = { home: "./pages/home.js", streamers: "./pages/streamers.js", settings: "./pages/settings.js", recordings: "./pages/recordings.js", search: "./pages/recordings.js", system: "./pages/system.js", logs: "./pages/system.js", recording: "./pages/recording.js", timeline: "./pages/timeline.js" };
+const PAGES = { home: "./pages/home.js", streamers: "./pages/streamers.js", settings: "./pages/settings.js", recordings: "./pages/recordings.js", search: "./pages/recordings.js", system: "./pages/system.js", logs: "./pages/system.js", recording: "./pages/recording.js", "recording-import": "./pages/import.js", timeline: "./pages/timeline.js" };
 if (PAGES[page]) {
   import(PAGES[page]).then((mod) => { mod.start?.(); document.body.dataset.ready = "1"; })
     .catch(() => toast("画面の処理を読み込めませんでした。再読み込みしてください", true));

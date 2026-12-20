@@ -84,6 +84,19 @@ Webのコードを別リポジトリやWindows側へ置かない。JSONは `src/
 | `/api/v1/*`               | Web以外の管理操作にも利用        | `web.py`（healthは `server.py`）                   | JSON              |
 | `/static/*`               | CSS・JS・画像                    | `webui/static/`                                    | 静的ファイル      |
 
+<a id="d-web-external-video"></a>
+
+[外部動画の取り込み](product-spec.md#r-external-video)は `external_videos.py` が担い、`web.py` は次を受け付ける。変更系は他と同じCSRF・Origin/Host検証を通し、画面から受け取った値は信用せず動画ごとにサーバーで確認し直す（許可する項目だけ受け付け、型の不一致は422、復元処理中は409、対象が無いときは404）。
+
+| API | 操作 |
+| --- | --- |
+| `POST /api/v1/external-videos/browse` | フォルダ選択ダイアログ（保存先の選択と同じ処理） |
+| `POST /api/v1/external-videos/scan` | `folder`・`recursive`・`storage_mode` から動画を走査し、動画ごとの確認事項（コメント・既存字幕・重複・出力衝突・取り込めない理由）と録画先の空きを返す。取り込まない |
+| `POST` / `GET /api/v1/external-videos/import` | 選んだ動画（`path`・`profile_id`・`air_date`・`comment_basis`・`sync_offset_ms`・`import_comments`・`accept_collision`）の取り込みの開始（202。同時1件）／進捗と動画ごとの結果 |
+| `POST /api/v1/external-videos/import/cancel` | 取り込みの中止（処理済みの動画は残す） |
+| `POST /api/v1/external-videos/regeneration/plan` | 配信者単位の一括再生成の対象と除外理由（`profile_id`・`condition`・`include_manual`）。開始しない |
+| `POST /api/v1/external-videos/regeneration` | 上記を開始（202）。`include_manual` のときは `confirm_overwrite_manual` が必須（なければ422） |
+| `DELETE /api/v1/sessions/{id}` | 外部動画では、参照は登録解除、管理コピーは管理コピーを含めた削除になる（`keep_subtitles=1` で参照の生成字幕を残す）。録画のアーカイブ削除台帳は使わない |
 <a id="d-web-speaker-profile"></a>
 
 [配信者プロファイル](extended-ass-spec.md#speaker-profile-candidates)の管理・照合は `voice_profiles.py` が担い、`web.py` は次を受け付ける。区間ごとの自動選択と拡張ASS生成は[共通のASS生成API](extended-ass-design.md#extended-ass-http)を使う。変更系は他と同じCSRF・Origin/Host検証を通し、応答に特徴量を含めない。GETでは推論しない。字幕の世代・配信者の結び付きの不一致、対象の録画の録画中、保存先の移行中、別の声の処理の実行中、モデル未取得は409、不正な入力は422、対象が無いときは404とする。録画一覧の配信者の絞り込みは `GET /recordings?account=profile/{id}`（結び付いた全アカウントの録画）で受け付ける。

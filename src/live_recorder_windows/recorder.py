@@ -41,7 +41,19 @@ from .comment_srt import (
     segment_comment_state,
     segments_with_comments,
 )
-from .database import broadcasts, collection_gaps, comments, segments, sessions, streamers
+from .database import (
+    EXTERNAL_ORIGIN,
+    SESSION_ACCOUNT,
+    SESSION_PLATFORM,
+    SESSION_TITLE,
+    STORAGE_REFERENCE,
+    broadcasts,
+    collection_gaps,
+    comments,
+    segments,
+    sessions,
+    streamers,
+)
 from .logs import redact_diagnostic
 from .media_ops import legacy_ass_files
 from .reasons import capture_failure_reason, stored_reason_label
@@ -152,7 +164,7 @@ class CommentSegmentCache:
 INSTANT_SECONDS = 24 * 3600
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{8,64}", re.ASCII)
 SERVICE_LABEL = {"instagram": "Instagram Live", "twitcasting": "ツイキャス", "tiktok": "TikTok", "fixture": "ローカル試験入力"}
-MODE_LABEL = {"instant": "手動", "auto": "自動"}
+MODE_LABEL = {"instant": "手動", "auto": "自動", "external": "外部動画"}
 
 
 def heatmap_counts(spans, zone: tzinfo) -> dict:
@@ -1234,7 +1246,8 @@ class Recorder:
     def history(
         self, page: int, size: int, platform: str | None, mode: str | None,
         *, account: str | None = None, state: str | None = None, q: str | None = None, need: str | None = None,
-        quality: str | None = None,
+        quality: str | None = None, origin: str | None = None, storage_mode: str | None = None,
+        profile_id: str | None = None,
         date_from: str | None = None, date_to: str | None = None,
         date_from_utc: str | None = None, date_to_utc: str | None = None,
         accounts: list[tuple[str, str]] | None = None,
@@ -1280,7 +1293,8 @@ class Recorder:
             sa.select(
                 sessions.c.id, sessions.c.started_at, sessions.c.ended_at, sessions.c.recording_state,
                 sessions.c.comment_state, sessions.c.mode, sessions.c.end_reason, sessions.c.ended_unconfirmed,
-                broadcasts.c.platform, broadcasts.c.account, broadcasts.c.title,
+                sessions.c.origin, sessions.c.storage_mode, sessions.c.started_at_known, sessions.c.speaker_profile_id,
+                SESSION_PLATFORM, SESSION_ACCOUNT, SESSION_TITLE,
                 broadcasts.c.platform_started_at, broadcasts.c.platform_ended_at,
                 seg_agg.c.segment_count, seg_agg.c.file_count, seg_agg.c.unverified_count, seg_agg.c.held_count,
                 seg_agg.c.duration_ms, seg_agg.c.size_bytes,
@@ -1292,20 +1306,20 @@ class Recorder:
                 sa.exists().where(_confirmed_gap("comment")).label("comment_gap"),
                 _recording_failed().label("recording_failed"), _has_shift().label("has_shift"),
             )
-            .select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id).outerjoin(seg_agg, seg_agg.c.session_id == sessions.c.id))
+            .select_from(sessions.outerjoin(broadcasts, sessions.c.broadcast_id == broadcasts.c.id).outerjoin(seg_agg, seg_agg.c.session_id == sessions.c.id))
             .where(sa.or_(sessions.c.ended_at.is_not(None), sessions.c.recording_state != "active"))
         )
         count = self._history_count_query()
         conditions = self._history_conditions(
             platform, mode, account=account, state=state, q=q, need=need, accounts=accounts, quality=quality,
-            date_from=date_from, date_to=date_to, date_from_utc=date_from_utc, date_to_utc=date_to_utc,
+            origin=origin, storage_mode=storage_mode, profile_id=profile_id, date_from=date_from, date_to=date_to, date_from_utc=date_from_utc, date_to_utc=date_to_utc,
             extra_active_sessions=extra_active_sessions,
         )
         for cond in conditions:
             query, count = query.where(cond), count.where(cond)
         with self.engine.connect() as connection:
             total = connection.scalar(count) or 0
-            rows = connection.execute(query.order_by(sessions.c.started_at.desc(), sessions.c.id.desc()).limit(size).offset((page - 1) * size))
+            rows = connection.execute(query.order_by(sessions.c.started_at_known.desc(), sessions.c.started_at.desc(), sessions.c.id.desc()).limit(size).offset((page - 1) * size))
             items = [dict(row._mapping) for row in rows]
             self._attach_comment_lists(connection, items)
             return items, total
@@ -1376,19 +1390,24 @@ class Recorder:
     @staticmethod
     def _history_count_query():
         return sa.select(sa.func.count()).select_from(
-            sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
+            sessions.outerjoin(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
         ).where(sa.or_(sessions.c.ended_at.is_not(None), sessions.c.recording_state != "active"))
 
     @staticmethod
     def _history_conditions(
         platform: str | None, mode: str | None, *, account: str | None = None, state: str | None = None,
         q: str | None = None, need: str | None = None, quality: str | None = None,
+        origin: str | None = None, storage_mode: str | None = None, profile_id: str | None = None,
         date_from: str | None = None, date_to: str | None = None,
         date_from_utc: str | None = None, date_to_utc: str | None = None,
         accounts: list[tuple[str, str]] | None = None,
         extra_active_sessions: set[str] | tuple[str, ...] = (),
     ) -> list:
         conditions = []
+        if origin:
+            conditions.append(sessions.c.origin == origin)
+        if storage_mode:
+            conditions.append(sessions.c.storage_mode == storage_mode)
         if platform:
             conditions.append(broadcasts.c.platform == platform)
         if mode:
@@ -1400,6 +1419,9 @@ class Recorder:
             conditions.append(sa.or_(sa.false(), *(
                 sa.and_(broadcasts.c.platform == item_platform, broadcasts.c.account == item_account)
                 for item_platform, item_account in accounts
+            ), *(
+                # 外部動画は配信者プロファイルを直接指定する（アカウントを持たない）。
+                (sessions.c.speaker_profile_id == profile_id,) if profile_id else ()
             )))
         if state:
             conditions.append(sessions.c.recording_state == state)
@@ -1429,6 +1451,7 @@ class Recorder:
             pattern = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
             conditions.append(sa.or_(
                 broadcasts.c.title.ilike(pattern, escape="\\"), broadcasts.c.account.ilike(pattern, escape="\\"),
+                sessions.c.external_title.ilike(pattern, escape="\\"),
             ))
         if need:
             # 問題あり：字幕3種のマトリクスの失敗・保留・部分（文字起こし・ASSの状態、再生成待ち、
@@ -1486,7 +1509,7 @@ class Recorder:
         query = sa.select(
             sa.func.count(),
             *(sa.func.coalesce(sa.func.sum(sa.case((cond, 1), else_=0)), 0) for cond in extra.values()),
-        ).select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)).where(
+        ).select_from(sessions.outerjoin(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)).where(
             sa.or_(sessions.c.ended_at.is_not(None), sessions.c.recording_state != "active"), *base,
         )
         with self.engine.connect() as connection:
@@ -1533,11 +1556,11 @@ class Recorder:
         with self.engine.connect() as connection:
             row = connection.execute(sa.select(
                 sessions, _recording_failed().label("recording_failed"),
-                broadcasts.c.platform, broadcasts.c.account, broadcasts.c.external_id,
-                broadcasts.c.room_id, broadcasts.c.title, broadcasts.c.auto_suppressed_at,
+                SESSION_PLATFORM, SESSION_ACCOUNT, broadcasts.c.external_id,
+                broadcasts.c.room_id, SESSION_TITLE, broadcasts.c.auto_suppressed_at,
                 broadcasts.c.auto_suppressed_reason,
                 broadcasts.c.platform_started_at, broadcasts.c.platform_ended_at, broadcasts.c.last_seen_live_at,
-            ).select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)).where(sessions.c.id == session_id)).first()
+            ).select_from(sessions.outerjoin(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)).where(sessions.c.id == session_id)).first()
             if row is None:
                 return None
             parts = connection.execute(
@@ -1602,15 +1625,20 @@ class Recorder:
 
     def totals(self) -> dict:
         with self.engine.connect() as connection:
+            # 原本を参照する外部動画は録画先の外にあるため、管理領域の使用量に数えない。外部動画は録画の件数にも入れない。
+            managed = sa.or_(sessions.c.storage_mode.is_(None), sessions.c.storage_mode != STORAGE_REFERENCE)
+            joined = segments.join(sessions, segments.c.session_id == sessions.c.id)
             used, srt = connection.execute(sa.select(
                 sa.func.coalesce(sa.func.sum(segments.c.size_bytes), 0), sa.func.count(segments.c.srt_path),
-            ).where(segments.c.state == "valid")).one()
+            ).select_from(joined).where(segments.c.state == "valid", managed)).one()
             sub_paths = connection.execute(
                 sa.select(
                     segments.c.srt_path, segments.c.speech_path, segments.c.ass_path,
-                ).where(segments.c.state == "valid")
+                ).select_from(joined).where(segments.c.state == "valid", managed)
             ).all()
-            finished = connection.scalar(sa.select(sa.func.count()).select_from(sessions).where(sessions.c.ended_at.is_not(None)))
+            finished = connection.scalar(sa.select(sa.func.count()).select_from(sessions).where(
+                sessions.c.ended_at.is_not(None), sessions.c.origin != EXTERNAL_ORIGIN,
+            ))
             pending_srt = connection.scalar(sa.select(sa.func.count()).select_from(segments).where(segments.c.srt_state == "held"))
             speech_counts = dict(connection.execute(
                 sa.select(segments.c.speech_state, sa.func.count()).where(segments.c.state == "valid").group_by(segments.c.speech_state)
