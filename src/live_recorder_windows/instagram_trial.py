@@ -25,6 +25,7 @@ from .runtime import Busy, Target, exclusive, process_creation_time, read_json
 TRIAL_SECONDS = 600
 AUTH_PER_MINUTE = 20
 SAMPLE_SCOPE = "instagram-sample-30s"
+DIAGNOSTIC_SCOPE = "instagram-auth-diagnostic"
 # 専用環境での実証と独立レビューの両方が完了するまで通常送信を閉じる。
 LOGIN_ENABLED = False
 RECORD_SECONDS = 300
@@ -79,9 +80,12 @@ class AuthGrant:
     signing_confirmed: bool
     reviewed: bool
     record_once: bool = False
+    diagnose: bool = False
 
     @property
     def scope(self):
+        if self.diagnose:
+            return DIAGNOSTIC_SCOPE
         return SAMPLE_SCOPE if self.record_once else "instagram-auth-only"
 
     def check(self, target):
@@ -91,6 +95,7 @@ class AuthGrant:
         if (not target.dedicated or target.root != root or target != Target.resolve(root)
                 or not math.isfinite(self.expires) or time.time() >= self.expires
                 or self.signing_confirmed is not True or self.reviewed is not True or type(self.record_once) is not bool
+                or type(self.diagnose) is not bool or (self.diagnose and self.record_once)
                 or type(self.shared_per_minute) is not int or self.shared_per_minute != AUTH_PER_MINUTE
                 or validate_account("instagram", self.account) != self.account):
             raise ExternalHeld("認証試験の専用環境・対象・期限・署名・共有枠・レビューを確認できません")
@@ -553,7 +558,7 @@ class Trial:
         # 今回の許可は1回。期限をまたいだ再起動でも使用済みの事実だけを共通台帳に残す。
         with self._db() as db:
             row = self._active(db, time.time())
-            permit = SAMPLE_SCOPE if row["scope"] == SAMPLE_SCOPE else "initial-auth"
+            permit = row["scope"] if row["scope"] in (SAMPLE_SCOPE, DIAGNOSTIC_SCOPE) else "initial-auth"
             db.execute("CREATE TABLE IF NOT EXISTS instagram_auth_usage(permit TEXT PRIMARY KEY)")
             if not db.execute("INSERT OR IGNORE INTO instagram_auth_usage VALUES(?)", (permit,)).rowcount:
                 raise ExternalHeld("認証試験の許可は使用済みです")
@@ -922,5 +927,5 @@ class Trial:
         Target(root, self.path.parent.parent / "config.toml", self.path.parent, False).check_owner()
         with exclusive(self.path.parent / "runtime.lock"), exclusive(self.path.parent / "external.lock"):
             with self._db(receiving=True) as db:
-                db.execute("UPDATE instagram_trial SET generation=NULL WHERE generation=? AND scope IN (?,?)",
-                           (self.generation, "instagram-auth-only", SAMPLE_SCOPE))
+                db.execute("UPDATE instagram_trial SET generation=NULL WHERE generation=? AND scope IN (?,?,?)",
+                           (self.generation, "instagram-auth-only", SAMPLE_SCOPE, DIAGNOSTIC_SCOPE))

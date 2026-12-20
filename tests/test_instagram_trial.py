@@ -146,14 +146,15 @@ def test_sample_ledger(tmp_path):
         trial.release()
 
 
-def test_auth_usage_and_rolling_window(tmp_path, monkeypatch):
+@pytest.mark.parametrize("scope", ["instagram-auth-only", "instagram-auth-diagnostic"])
+def test_auth_usage_and_rolling_window(tmp_path, monkeypatch, scope):
     from live_recorder_windows import instagram_trial as ig
 
     now = time.time()
     tick = time.monotonic()
     monkeypatch.setattr(ig, "monotonic", lambda: tick)
     monkeypatch.setattr(ig.time, "time", lambda: now)
-    trial = Trial.acquire(tmp_path, now + 600, scope="instagram-auth-only")
+    trial = Trial.acquire(tmp_path, now + 600, scope=scope)
     try:
         trial.consume_auth_attempt()
         for _ in range(20):
@@ -163,7 +164,7 @@ def test_auth_usage_and_rolling_window(tmp_path, monkeypatch):
         trial.release()
     now += 59
     tick += 59
-    trial = Trial.acquire(tmp_path, now + 600, scope="instagram-auth-only")
+    trial = Trial.acquire(tmp_path, now + 600, scope=scope)
     try:
         with pytest.raises(ExternalHeld, match="使用済み"):
             trial.consume_auth_attempt()

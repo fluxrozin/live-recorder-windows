@@ -67,7 +67,10 @@ def restore_session(secrets):
     raw = secrets.instagram_session()
     if raw is None:
         return None
-    session = json.loads(raw)
+    return validate_session(json.loads(raw))
+
+
+def validate_session(session):
     cookies = session["cookies"]
     if (set(session) - {"cookies", "authorization_data", "uuids", "mid", "device_settings", "user_agent", "usdid"}
             or not session["uuids"] or not session["device_settings"]

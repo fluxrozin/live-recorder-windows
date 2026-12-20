@@ -52,7 +52,7 @@ def test_bad_url(value):
 @pytest.fixture
 def local(tmp_path, browser_port, request, monkeypatch):
     root = tmp_path / "ig"
-    if getattr(request, "param", None) in {"auth", "sample"}:
+    if getattr(request, "param", None) in {"auth", "sample", "diagnose"}:
         root = tmp_path / "build" / "ig-live"
         root.parent.mkdir()
     prepare_dedicated(Path.cwd(), root, browser_port)
@@ -67,7 +67,7 @@ def local(tmp_path, browser_port, request, monkeypatch):
     viewer = LocalViewer(hosts={"host.a_b": "100", "guest": "200"}, expires=time.time() + 120, maximum=300,
                          lookup=lambda name: None, read_page=lambda bid, cursor: Page(bid, ()), poll_seconds=0.5)
     viewer.read_profile = lambda name: {"username": name, "id": viewer.hosts[name], "followed_by_viewer": True}
-    if getattr(request, "param", None) in {"auth", "sample"}:
+    if getattr(request, "param", None) in {"auth", "sample", "diagnose"}:
         from live_recorder_windows import instagram_connection, instagram_trial
 
         monkeypatch.setattr(instagram_trial, "__file__", str(tmp_path / "src" / "package" / "instagram_trial.py"))
@@ -76,7 +76,8 @@ def local(tmp_path, browser_port, request, monkeypatch):
         shared.mkdir(parents=True)
         (shared / "owner.json").write_text(json.dumps({"project_root": str(tmp_path)}), encoding="utf-8")
         settings["runtime"]["disable_scheduler"] = True
-        grant = instagram_trial.AuthGrant("host.a_b", time.time() + 600, 20, True, True, request.param == "sample")
+        grant = instagram_trial.AuthGrant("host.a_b", time.time() + 600, 20, True, True,
+                                          record_once=request.param == "sample", diagnose=request.param == "diagnose")
         viewer = instagram_connection.InstagramViewer(hosts={"host.a_b": None}, expires=grant.expires, grant=grant)
     elif getattr(request, "param", None) == "login":
         import os
@@ -905,6 +906,7 @@ def test_auth_only(local, auth_transport, case, caplog):
     if case == "429":
         responses["/graphql_www"] = httpx.Response(429, json={"status": "fail"})
     result = prep.act(start)
+    assert "diagnostic" not in result and service.secrets.instagram_session(trial=True) is None
     assert result["state"] == {"ok": "authenticated", "cookie_match": "authenticated", "missing": "cookies_missing",
                                "nested": "cookies_missing", "authorization": "cookies_missing"}.get(case, "stopped"), calls
     assert viewer.viewer_id is None and "viewer_id" not in result
@@ -916,6 +918,71 @@ def test_auth_only(local, auth_transport, case, caplog):
             prep.act({"action": action, "revision": prep.revision})
     with pytest.raises(ExternalHeld):
         viewer.activate_login("host.a_b")
+
+
+@pytest.mark.parametrize("local", ["diagnose"], indirect=True)
+@pytest.mark.parametrize("case", ["ok", "missing", "matching", "approval", "code", "malformed", "existing"])
+def test_auth_diagnostic(local, auth_transport, case, caplog, monkeypatch):
+    import httpx
+
+    from live_recorder_windows.external import ExternalHeld
+    from live_recorder_windows.instagram_login import validate_session
+    from live_recorder_windows.secrets_env import TRIAL_SESSION
+
+    service, viewer = local
+    calls, responses = auth_transport
+    prep = service.web.preparation
+    create_streamer(service.engine, platform="instagram", identifier=URL)
+    with pytest.raises(ExternalHeld):
+        replace(viewer.grant, record_once=True).check(service.target)
+    monkeypatch.setenv(TRIAL_SESSION, "ignored")
+    if case == "existing":
+        service.secrets.save_instagram_session("previous", trial=True)
+    issue = dict(action="issue", revision=prep.revision, confirmed=True, account="host.a_b",
+                 username="fixture.viewer", password="fixture-password")
+    with pytest.raises(Rejected):
+        prep.act(issue)
+    status = prep.act(dict(**issue, diagnose=True))
+    assert not calls and status["auth_only"] and not status["record_once"]
+    login = "bloks/async_action/com.bloks.www.bloks.caa.login.async.send_login_request/"
+    if case == "ok":
+        responses[login].update(approval_pending=False, two_factor_required=False, number_matching_code=None)
+    if case == "matching":
+        action = json.dumps(json.dumps({"number_to_match": "864", "title": "ログインを承認してください"}))
+        responses[login] = httpx.Response(403, json={"message": "challenge_required",
+                                                    "layout": {"bloks_payload": {"action": action}}})
+    if case == "approval":
+        responses[login] = {"message": "challenge_required", "title": "Check your notifications",
+                            "user_id": 54, "verification_code": 123456}
+    if case == "missing":
+        del responses[login]["cookies"]["csrftoken"]
+    if case == "code":
+        auth_code_response(responses)
+    if case == "malformed":
+        responses[login] = httpx.Response(403, text="unparsed")
+    result = prep.act(dict(action="start", revision=status["revision"]))
+    signals = result["diagnostic"]
+    assert signals == dict(stage="code" if case == "code" else "login", parsed=case != "malformed",
+                           number=case == "matching", matching=case == "matching", approval=case in {"matching", "approval"},
+                           two_step=case == "code", code=case == "code")
+    assert result["session_saved"] == (case == "ok")
+    assert calls.count(login) == 1 and not any("live/" in path for path in calls)
+    assert "864" not in result["message"] and "number_to_match" not in caplog.text
+    assert "fixture-session" not in str(result) + caplog.text
+    assert b"fixture-session" not in service.secrets.path.read_bytes()
+    fresh = Secrets(service.target.root)
+    assert fresh.get(TRIAL_SESSION) is None and fresh.instagram_session() is None
+    stored = fresh.instagram_session(trial=True)
+    if case == "ok":
+        assert validate_session(json.loads(stored))["cookies"]["ds_user_id"] == "123"
+        assert "fixture-password" not in stored
+    elif case == "existing":
+        assert stored == "previous"
+    else:
+        assert stored is None
+    if case == "code":
+        prep.cancel()
+    assert viewer._client is None and viewer.trial is None and not prep.status()["can_issue"]
 
 
 def auth_code_response(responses):
@@ -1153,8 +1220,7 @@ def test_login_pair_requires_valid_grant_and_atomic_save(local, monkeypatch):
 
 
 @pytest.mark.serial
-@pytest.mark.parametrize("local", ["auth"], indirect=True)
-@pytest.mark.parametrize("cancel_busy", [False, True])
+@pytest.mark.parametrize("local,cancel_busy", [("auth", False), ("auth", True), ("diagnose", False)], indirect=["local"])
 def test_web_auth_only(local, auth_transport, ui, tmp_path, cancel_busy):
     import sqlite3
     from contextlib import closing
@@ -1223,6 +1289,8 @@ def test_web_auth_only(local, auth_transport, ui, tmp_path, cancel_busy):
     ui.fill("#ig-code", "123456")
     ui.locator("[data-ig=verify]").press("Enter")
     expect(ui.locator("#ig-status")).to_contain_text("視聴者IDを自動取得しました")
+    if viewer.diagnostic is not None:
+        expect(ui.locator("#ig-status")).to_contain_text("専用セッションを暗号化して保存しました")
     assert calls.count(login) == calls.count(submit) == 1 and viewer.trial is None
     expect(ui.locator("[data-ig=start]")).not_to_be_visible()
 

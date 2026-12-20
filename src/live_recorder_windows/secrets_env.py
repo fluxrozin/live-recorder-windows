@@ -34,6 +34,8 @@ SPEECH_LABELS = {
 ALL_LABELS = {**LABELS, **SPEECH_LABELS}
 PREFIX = "dpapi:v1:"
 INSTAGRAM_SESSION = "LIVE_RECORDER_INSTAGRAM_SESSION"
+TRIAL_SESSION = "LIVE_RECORDER_INSTAGRAM_TRIAL_SESSION"
+SESSION_KEYS = (INSTAGRAM_SESSION, TRIAL_SESSION)
 _ENTROPY = "live-recorder-windows/secret/v1/"
 
 
@@ -134,27 +136,38 @@ class Secrets:
         self.reload()
         self._encrypt_plaintext()
         self.stored = self._saved.copy()
-        self.stored.pop(INSTAGRAM_SESSION, None)
+        for key in SESSION_KEYS:
+            self.stored.pop(key, None)
 
-    def instagram_session(self):
-        """通常セッションはこのルートのDPAPI値だけを使用する。環境からは取り込まない。"""
+    def instagram_session(self, *, trial=False):
+        """このルートの指定されたDPAPI値だけを使用する。環境からは取り込まない。"""
+        key = TRIAL_SESSION if trial else INSTAGRAM_SESSION
         with self._write_lock:
-            if INSTAGRAM_SESSION in self._pending_read:
+            if key in self._pending_read:
                 self._read_saved()
-            if self.state(INSTAGRAM_SESSION) == "unset":
+            if self.state(key) == "unset":
                 return None
-            if self.state(INSTAGRAM_SESSION) != "stored":
+            if self.state(key) != "stored":
                 raise SecretUnavailable("Instagramセッションを利用できません")
-            return self._saved[INSTAGRAM_SESSION]
+            return self._saved[key]
 
-    def save_instagram_session(self, value: str | None):
+    def save_instagram_session(self, value: str | None, *, trial=False):
         if sys.platform != "win32":
             raise SecretUnavailable("Instagramセッションを変更できません")
         if value is not None and not 0 < len(value) <= 65536:
             raise SecretUnavailable("Instagramセッションのサイズが不正です")
-        sealed = protect(INSTAGRAM_SESSION, value) if value is not None else None
-        self._rewrite({INSTAGRAM_SESSION: sealed}.get, changed=(INSTAGRAM_SESSION,))
-        if self.instagram_session() != value:
+        key = TRIAL_SESSION if trial else INSTAGRAM_SESSION
+        sealed = protect(key, value) if value is not None else None
+
+        def replace(name, stored):
+            if name != key:
+                return stored
+            if trial and stored and value is not None:
+                raise SecretUnavailable("既存の試験セッションは上書きできません")
+            return sealed
+
+        self._rewrite(replace, changed=(key,))
+        if self.instagram_session(trial=trial) != value:
             raise SecretUnavailable("Instagramセッションの保存を確認できません")
 
     def activate_instagram_test(self, *, auth_only=False) -> bool:
@@ -175,13 +188,13 @@ class Secrets:
             return True
 
     def get(self, name: str) -> str | None:
-        if name == INSTAGRAM_SESSION:
+        if name in SESSION_KEYS:
             return None  # 通常セッションの読取は instagram_session() に限定する。
         return os.environ.get(name) or self.stored.get(name) or None
 
     def state(self, name: str) -> str:
         """値は返さず、置換後の読み戻しが未完なら以前の状態も返さない。"""
-        if name != INSTAGRAM_SESSION and os.environ.get(name):
+        if name not in SESSION_KEYS and os.environ.get(name):
             return "environment"
         if name in self._pending_read:
             return "unverified"
@@ -219,7 +232,7 @@ class Secrets:
         for name, stored in raw.items():
             if not stored:
                 continue
-            if name == INSTAGRAM_SESSION and not stored.startswith(PREFIX):
+            if name in SESSION_KEYS and not stored.startswith(PREFIX):
                 unreadable.add(name)
                 continue
             try:
@@ -233,11 +246,11 @@ class Secrets:
         if sys.platform != "win32":
             return
         plain = [name for name, stored in self._raw.items()
-                 if name != INSTAGRAM_SESSION and stored and not stored.startswith(PREFIX)]
+                 if name not in SESSION_KEYS and stored and not stored.startswith(PREFIX)]
         if not plain:
             return
         try:
-            self._rewrite(lambda name, stored: protect(name, stored) if name != INSTAGRAM_SESSION
+            self._rewrite(lambda name, stored: protect(name, stored) if name not in SESSION_KEYS
                           and stored and not stored.startswith(PREFIX) else stored)
             # 名前・値は出さず、件数と例外の種類だけを残す。
             logger.info(".env converted to DPAPI entries=%d", len(plain))

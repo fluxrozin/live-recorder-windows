@@ -624,6 +624,7 @@ function setupTrial() {
       if (!login.open || opener.disabled || opener.hidden) return;
       const fields = { account: $("#ig-account").value, confirmed: $("#ig-confirm").checked };
       if ($("#ig-confirm").hasAttribute("data-record-once")) fields.record_once = true;
+      if ($("#ig-confirm").hasAttribute("data-diagnose")) fields.diagnose = true;
       if (!saved.checked) {
         fields.username = $("#ig-user").value;
         fields.password = $("#ig-password").value;

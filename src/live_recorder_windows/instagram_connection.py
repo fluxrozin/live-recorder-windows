@@ -5,6 +5,7 @@ APIの要求生成・応答処理も、すべて送信直前に許可と予算�
 """
 
 import asyncio
+import json
 import logging
 import math
 import queue
@@ -71,6 +72,45 @@ LOGIN_ACTIONS = {
     "two_step_verification.entrypoint", "two_step_verification.method_picker",
     "two_step_verification.method_picker.navigation.async", "two_step_verification.verify_code.async",
 }
+
+
+def _auth_signals(path, data, previous):
+    """専用の単発診断。応答にある既知の兆候だけを累積し、値や本文は返さない。"""
+    if "two_step_verification" in path:
+        stage = "code" if "code" in path else "two_step"
+    elif "send_login_request" in path:
+        stage = "login"
+    else:
+        stage = "setup"
+    result = {**previous, "stage": stage, "parsed": isinstance(data, dict)}
+    if stage == "setup" or not result["parsed"]:
+        return result
+    # Bloks の action には多重にエスケープされた JSON や表示文が含まれる。
+    # 数字だけ、汎用の challenge、コード入力画面だけでは番号照合と判定しない。
+    try:
+        text = json.dumps(data, ensure_ascii=False)[:1_000_000].lower()
+        text = re.sub(r"\\u([0-9a-f]{4})", lambda m: chr(int(m[1], 16)), text).replace("\\", "")
+        result["number"] |= bool(re.search(
+            r'"(?:number_matching_code|matching_number|number_to_match|approval_number|number_match_code)"'
+            r'\s*:\s*"?[0-9]{1,4}"?(?=[,}\s])|'
+            r'(?:tap|select|choose|match) (?:the )?(?:following )?number\s*[:：]?\s*[0-9]{1,4}\b|'
+            r'(?:照合番号|次の番号)\s*[:：]?\s*[0-9]{1,4}\b', text))
+        result["matching"] |= result["number"] or bool(re.search(
+            r'"number_match(?:ing)?"\s*:\s*true\b|\.number_matching\b', text)) or any(s in text for s in (
+            "tap the number", "select the number", "match the number",
+            "番号をタップ", "番号を選択", "番号を照合", "照合番号"))
+        result["approval"] |= bool(re.search(
+            r'"(?:pending_approval|approval_pending|awaiting_approval|waiting_for_approval)"\s*:\s*true\b|'
+            r'"(?:status|state)"\s*:\s*"(?:pending_approval|approval_pending|awaiting_approval|waiting_for_approval)"',
+            text)) or any(s in text for s in (
+            "trusted_notification_poll", "poll_trusted_notification",
+            "check your notifications", "we sent a notification", "approve this login", "approve your login",
+            "承認待ち", "ログインを承認", "通知を確認", "承認を待"))
+        result["two_step"] |= "two_step_verification" in text or bool(re.search(r'"two_factor_required"\s*:\s*true\b', text))
+        result["code"] |= AP_2SV_CODE_ENTRY in text or "two_step_verification.verify_code" in text
+    except (ValueError, RecursionError):
+        result["parsed"] = False
+    return result
 
 
 def _id(value):
@@ -356,6 +396,10 @@ class InstagramViewer(LocalViewer):
         self.grant = grant
         self.normal_login = type(grant) is LoginGrant
         self.record_once = type(grant) is AuthGrant and grant.record_once
+        self.diagnostic = None
+        if type(grant) is AuthGrant and grant.diagnose:
+            self.diagnostic = dict(stage="none", parsed=False, number=False, matching=False,
+                                   approval=False, two_step=False, code=False)
         self._sample_request = None
         self._sample_sent = False
         self.auth_only = self.normal_login or type(grant) is AuthGrant
@@ -720,6 +764,8 @@ class InstagramViewer(LocalViewer):
             except httpx.HTTPError:
                 raise ViewerError("instagram_unknown") from None
             denial = received(response.status_code, response.headers.get("retry-after", ""))
+            if self.diagnostic is not None:
+                self.diagnostic = _auth_signals(path, None, self.diagnostic)
             if response.status_code == 429:
                 await response.aclose()
                 raise ViewerError(denial.reason, denial.delay)
@@ -730,6 +776,8 @@ class InstagramViewer(LocalViewer):
                 try:
                     await response.aread()
                     data = response.json()
+                    if self.diagnostic is not None:
+                        self.diagnostic = _auth_signals(path, data, self.diagnostic)
                     denial.reason = denial_reason(data) or denial.reason
                     if denial.reason == "rate_limited_429":
                         denial.delay = retry_delay(response.headers.get("retry-after", ""))
@@ -760,6 +808,8 @@ class InstagramViewer(LocalViewer):
             data = response.json()
         except ValueError:
             data = None
+        if self.diagnostic is not None:
+            self.diagnostic = _auth_signals(path, data, self.diagnostic)
         if isinstance(data, dict):
             try:
                 _check_denial(data)
@@ -876,7 +926,7 @@ class InstagramViewer(LocalViewer):
                     and expected == cookies.get("ds_user_id"))
 
     def login_settings(self):
-        if not self.normal_login or not self._authenticated or not self.web_cookies_ready():
+        if (not self.normal_login and self.diagnostic is None) or not self._authenticated or not self.web_cookies_ready():
             raise ExternalHeld("保存可能なセッションがありません")
         self._require_running()
         self.trial.check()

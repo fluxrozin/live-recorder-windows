@@ -142,9 +142,11 @@
       {% if instagram_login %}
       <p class="hp">ログインに成功すると、このPCのセッションと端末情報を暗号化して保存し、以前の内容を置き換えます。ユーザー名、パスワード、確認コードは保存しません。監視・録画は開始しません。</p>
       {% else %}
-      <p class="hp">入力した場合は2項目を専用環境に暗号化して保存し、既存の値を置き換えます。Instagram への送信は最長10分、認証先2つで合計毎分20回・通算200回まで。確認コードとセッションは保存しません。</p>
+      <p class="hp">入力した場合は2項目を専用環境に暗号化して保存し、既存の値を置き換えます。Instagram への送信は最長10分、認証先2つで合計毎分20回・通算200回まで。{% if trial.diagnostic is defined %}確認コード・照合番号・応答本文は保存しません。{% else %}確認コードとセッションは保存しません。{% endif %}</p>
       {% if trial.record_once %}
       <label><input type="checkbox" id="ig-confirm" data-record-once required> 実認証・端末登録・署名、対象の公開配信の照会と最長30秒の録画を1回許可する</label>
+      {% elif trial.diagnostic is defined %}
+      <label><input type="checkbox" id="ig-confirm" data-diagnose required> 実認証・端末登録・署名と応答の診断を1回許可し、成功時はセッションと端末情報を専用環境に暗号化して保存する</label>
       {% else %}
       <label><input type="checkbox" id="ig-confirm" required> この対象で実認証・端末登録・署名通信を1回許可する</label>
       {% endif %}

@@ -1,5 +1,6 @@
 """専用Webの試験許可。実認証は起動時に注入された単発許可に限定する。"""
 
+import json
 import re
 import subprocess
 import threading
@@ -73,6 +74,8 @@ class Preparation:
         self.host_id = None
         self.auth_only = getattr(viewer, "auth_only", False)
         self.record_once = getattr(viewer, "record_once", False)
+        self.diagnose = getattr(viewer, "diagnostic", None) is not None
+        self.session_saved = False
         if self.record_once:
             viewer.save_sample = self._save_sample
         self._finished = False
@@ -239,7 +242,23 @@ class Preparation:
             message = AUTH_TEXT.get(state, TEXT.get(state)) if self.auth_only else TEXT[state]
             if self.record_once and state == "authenticating":
                 message = "認証・配信照会・最長30秒の録画を処理中です。許可を取り消せます。"
-            return {"revision": revision, "state": state, "message": message,
+            extra = {}
+            if self.diagnose:
+                signals = self.viewer.diagnostic.copy()
+                extra = {"diagnostic": signals, "session_saved": self.session_saved}
+                if state == "authenticated":
+                    message += (" 専用セッションを暗号化して保存しました。" if self.session_saved
+                                else " 専用セッションの保存を確認できません。")
+                if signals["stage"] != "none" and state != "authenticating":
+                    stage = {"setup": "端末準備", "login": "ログイン", "two_step": "二段階認証",
+                             "code": "コード入力"}[signals["stage"]]
+                    labels = (("number", "照合番号候補"), ("matching", "番号照合の案内"), ("approval", "承認待ち"),
+                              ("two_step", "二段階認証"), ("code", "コード入力"))
+                    found = "・".join(label for key, label in labels if signals[key]) or "既知の兆候を検出できません"
+                    message += f" 最後の応答は{stage}です。認証応答の診断結果は「{found}」。"
+                    if not signals["parsed"]:
+                        message += " 最後の本文は未解析です。"
+            return {**extra, "revision": revision, "state": state, "message": message,
                     "record_once": self.record_once,
                     "account": self.account, "deadline": self.deadline,
                     "can_issue": can_issue,
@@ -259,6 +278,10 @@ class Preparation:
                 return self.status()
             state = self.status()["state"]
             issue_keys = {"account", "confirmed"}
+            if self.diagnose:
+                issue_keys.add("diagnose")
+                if action == "issue" and body.get("diagnose") is not True:
+                    raise Rejected(422, "認証診断と専用セッション保存の確認が必要です")
             if self.record_once:
                 issue_keys.add("record_once")
                 if action == "issue" and body.get("record_once") is not True:
@@ -327,7 +350,10 @@ class Preparation:
                     allowed = {"authenticated", "cookies_missing", "challenge"}
                     if self.record_once:
                         allowed.update({"sample_offline", "sample_failed", "sample_saved"})
-                    self._finish_auth(result if result in allowed else "stopped")
+                    if self.diagnose and result == "authenticated":
+                        self._finish_diagnostic()
+                    else:
+                        self._finish_auth(result if result in allowed else "stopped")
                 return self.status()
             if self.revision != revision or self.status()["state"] != "authenticating":
                 self.viewer.discard_login()
@@ -343,6 +369,30 @@ class Preparation:
                     result = "stopped"
             self._set(result)
             return self.status()
+
+    def _finish_diagnostic(self):
+        from .instagram_login import validate_session
+
+        try:
+            session = validate_session(self.viewer.login_settings())
+        except Exception:
+            session = None
+        self._finish_auth("authenticated")
+        if session is None or self.state != "authenticated":
+            return
+        try:
+            target = self.service.target
+            self.viewer.grant.check(target)
+            # 正常な close でも viewer.shutting_down は真。サービス自体の停止を照合する。
+            if (self.viewer.stopping() or time.monotonic() >= self.mono
+                    or time.time() >= self.deadline or self.account not in self.targets()
+                    or self.service.secrets.path != target.root / ".env"):
+                return
+            self.service.secrets.save_instagram_session(json.dumps(session), trial=True)
+            self.session_saved = True
+        except Exception:
+            # 認証の成否と保存結果を分け、SDKやファイルの例外内容を外へ出さない。
+            self.session_saved = False
 
     def issue(self, body):
         account = body["account"]
