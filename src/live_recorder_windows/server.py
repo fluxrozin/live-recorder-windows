@@ -93,6 +93,7 @@ MUTATIONS = [
     ("POST", re.compile(r"/partials/url-check")),
     ("POST", re.compile(r"/api/v1/sessions/instant")),
     ("POST", re.compile(r"/api/v1/instagram/trial")),
+    ("POST", re.compile(r"/api/v1/instagram/login")),
     ("POST", re.compile(r"/api/v1/sessions/[0-9a-f]{32}/stop")),
     ("POST", re.compile(r"/api/v1/sessions/[0-9a-f]{32}/retitle")),
     ("DELETE", re.compile(r"/api/v1/sessions/[0-9a-f]{32}")),
@@ -782,6 +783,10 @@ class Service:
             remaining = min(deadline, self._worker_deadline) - time.monotonic()
             unreclaimed["recorder"] = int(self.recorder.shutdown(max(0, remaining)) or 0)
 
+        def _login_stop() -> None:
+            if not self.web.instagram_login.shutdown(min(deadline, self._worker_deadline)):
+                raise TimeoutError("Instagramログインを停止できません")
+
         def _subtitles_stop() -> None:
             remaining = min(deadline, self._worker_deadline) - time.monotonic()
             unreclaimed["subtitles"] = int(self.subtitles.stop(max(0, remaining)) or 0)
@@ -798,6 +803,8 @@ class Service:
             "voices": self.voices.stop, "models": self.models.shutdown,
             "reconcile": lambda: stop_storage(self.reconciler), "migration": lambda: stop_storage(self.migrator),
         }
+        if self.web.instagram_login:
+            actions["instagram-login"] = _login_stop
         threads = poll_in_loop if poll_in_loop is not None else []
         failed = {}
         for name, action in actions.items():

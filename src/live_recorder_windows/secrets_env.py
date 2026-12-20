@@ -33,6 +33,7 @@ SPEECH_LABELS = {
 }
 ALL_LABELS = {**LABELS, **SPEECH_LABELS}
 PREFIX = "dpapi:v1:"
+INSTAGRAM_SESSION = "LIVE_RECORDER_INSTAGRAM_SESSION"
 _ENTROPY = "live-recorder-windows/secret/v1/"
 
 
@@ -133,10 +134,32 @@ class Secrets:
         self.reload()
         self._encrypt_plaintext()
         self.stored = self._saved.copy()
+        self.stored.pop(INSTAGRAM_SESSION, None)
+
+    def instagram_session(self):
+        """通常セッションはこのルートのDPAPI値だけを使用する。環境からは取り込まない。"""
+        with self._write_lock:
+            if INSTAGRAM_SESSION in self._pending_read:
+                self._read_saved()
+            if self.state(INSTAGRAM_SESSION) == "unset":
+                return None
+            if self.state(INSTAGRAM_SESSION) != "stored":
+                raise SecretUnavailable("Instagramセッションを利用できません")
+            return self._saved[INSTAGRAM_SESSION]
+
+    def save_instagram_session(self, value: str | None):
+        if sys.platform != "win32":
+            raise SecretUnavailable("Instagramセッションを変更できません")
+        if value is not None and not 0 < len(value) <= 65536:
+            raise SecretUnavailable("Instagramセッションのサイズが不正です")
+        sealed = protect(INSTAGRAM_SESSION, value) if value is not None else None
+        self._rewrite({INSTAGRAM_SESSION: sealed}.get, changed=(INSTAGRAM_SESSION,))
+        if self.instagram_session() != value:
+            raise SecretUnavailable("Instagramセッションの保存を確認できません")
 
     def activate_instagram_test(self, *, auth_only=False) -> bool:
         """専用の試験発行時のみ、同じ保存世代の値を反映する。"""
-        from .instagram_preparation import AUTH_CREDENTIALS, CREDENTIALS
+        from .instagram_preparation import AUTH_CREDENTIALS, CREDENTIALS, login_name
 
         with self._write_lock:
             names = [key for key, _ in (AUTH_CREDENTIALS if auth_only else CREDENTIALS).values()]
@@ -144,15 +167,21 @@ class Secrets:
                 return False
             if auth_only and any(not self._raw.get(name, "").startswith(PREFIX) for name in names):
                 return False
-            self.stored.update({name: self._saved[name] for name in names})
+            values = {name: self._saved[name] for name in names}
+            if auth_only:
+                user = AUTH_CREDENTIALS["instagram_user"][0]
+                values[user] = login_name(values[user])
+            self.stored.update(values)
             return True
 
     def get(self, name: str) -> str | None:
+        if name == INSTAGRAM_SESSION:
+            return None  # 通常セッションの読取は instagram_session() に限定する。
         return os.environ.get(name) or self.stored.get(name) or None
 
     def state(self, name: str) -> str:
         """値は返さず、置換後の読み戻しが未完なら以前の状態も返さない。"""
-        if os.environ.get(name):
+        if name != INSTAGRAM_SESSION and os.environ.get(name):
             return "environment"
         if name in self._pending_read:
             return "unverified"
@@ -190,6 +219,9 @@ class Secrets:
         for name, stored in raw.items():
             if not stored:
                 continue
+            if name == INSTAGRAM_SESSION and not stored.startswith(PREFIX):
+                unreadable.add(name)
+                continue
             try:
                 saved[name] = unprotect(name, stored)
             except SecretUnavailable:
@@ -200,11 +232,13 @@ class Secrets:
         """旧版の平文の値を暗号化して書き直す。書き直せなくても読み込んだ値はそのまま使う。"""
         if sys.platform != "win32":
             return
-        plain = [name for name, stored in self._raw.items() if stored and not stored.startswith(PREFIX)]
+        plain = [name for name, stored in self._raw.items()
+                 if name != INSTAGRAM_SESSION and stored and not stored.startswith(PREFIX)]
         if not plain:
             return
         try:
-            self._rewrite(lambda name, stored: protect(name, stored) if stored and not stored.startswith(PREFIX) else stored)
+            self._rewrite(lambda name, stored: protect(name, stored) if name != INSTAGRAM_SESSION
+                          and stored and not stored.startswith(PREFIX) else stored)
             # 名前・値は出さず、件数と例外の種類だけを残す。
             logger.info(".env converted to DPAPI entries=%d", len(plain))
         except (OSError, SecretUnavailable, subprocess.SubprocessError, ValueError) as exc:
@@ -212,41 +246,47 @@ class Secrets:
 
     def write(self, name: str, value: str | None) -> None:
         """value=None で削除。ルート .env を共通ロック下で原子的に更新し、未知行を保持する。"""
-        if os.environ.get(name):
-            raise SecretEnvironmentLocked("プロセス環境変数が優先されているため変更できません")
-        if not NAME.fullmatch(name) or (value is not None and (not value or len(value) > 512 or any(c in value for c in "\r\n\x00\"'"))):
-            raise ValueError("秘密の名前または値が不正です")
-        sealed = protect(name, value) if value is not None else None
+        self.write_many({name: value})
 
-        def transform(key: str, stored: str) -> str | None:
-            return sealed if key == name else stored
+    def write_many(self, values: dict[str, str | None]) -> None:
+        """すべての値を検証・暗号化してから一度の置換で保存する。"""
+        sealed = {}
+        for name, value in values.items():
+            if os.environ.get(name):
+                raise SecretEnvironmentLocked("プロセス環境変数が優先されているため変更できません")
+            if not NAME.fullmatch(name) or (value is not None and (
+                    not value or len(value) > 512 or any(c in value for c in "\r\n\x00\"'"))):
+                raise ValueError("秘密の名前または値が不正です")
+            sealed[name] = protect(name, value) if value is not None else None
 
-        self._rewrite(transform, changed=name, ensure=name if sealed is not None else None)
+        self._rewrite(sealed.get, changed=tuple(sealed))
 
-    def _rewrite(self, transform, *, changed: str | None = None, ensure: str | None = None) -> None:
+    def _rewrite(self, transform, *, changed: tuple[str, ...] = ()) -> None:
         """各秘密行を transform(name, stored) で置き換える（None なら行を消す）。未知行と順序は保つ。"""
         lock = self.path.with_name(".env.lock")
         lock.touch(exist_ok=True)
         with self._write_lock, exclusive(lock):
-            if changed in self._pending_read:
+            if self._pending_read.intersection(changed):
                 raise SecretUnavailable("変更後の設定状態を再確認してください")
             lines = self.path.read_text(encoding="utf-8").splitlines() if self._pending_read or self.path.is_file() else []
             kept: list[str] = []
-            seen = False
+            seen = set()
             for line in lines:
                 key, separator, value = line.partition("=")
                 key = key.strip()
                 if not (separator and NAME.fullmatch(key)):
                     kept.append(line)
                     continue
-                if key == ensure:
-                    if seen:
+                if key in changed:
+                    if key in seen:
                         continue  # 重複行は1行にまとめる
-                    seen = True
+                    seen.add(key)
                 replaced = transform(key, value.strip().strip('"'))
                 if replaced is not None:
                     kept.append(f'{key}="{replaced}"')
-            if ensure is not None and not seen:
+            for ensure in changed:
+                if ensure in seen:
+                    continue
                 replaced = transform(ensure, "")
                 if replaced is not None:
                     kept.append(f'{ensure}="{replaced}"')
@@ -262,8 +302,7 @@ class Secrets:
             except BaseException:
                 temporary.unlink(missing_ok=True)
                 raise
-            if changed is not None:
-                self._pending_read.add(changed)
+            self._pending_read.update(changed)
             try:
                 self._read_saved()
             except (OSError, UnicodeError) as exc:

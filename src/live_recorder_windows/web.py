@@ -943,6 +943,14 @@ class Web:
         viewer = self.recorder.instagram if self.instagram_enabled else None
         self.instagram_credentials = viewer.credentials if viewer else {}
         self.preparation = None
+        self.instagram_login = None
+        if not viewer and getattr(service, "allow_external", False) and not service.target.dedicated:
+            from .instagram_trial import LOGIN_ENABLED
+
+            if LOGIN_ENABLED:
+                from .instagram_login import InstagramLogin
+
+                self.instagram_login = InstagramLogin(service)
         if (getattr(getattr(service, "target", None), "dedicated", False)
                 and not getattr(service, "allow_external", True)
                 and (getattr(viewer, "web_required", False)
@@ -1072,6 +1080,9 @@ class Web:
         if self.preparation:
             app.add_api_route("/api/v1/instagram/trial", self.api_instagram_status, methods=["GET"])
             app.add_api_route("/api/v1/instagram/trial", self.api_instagram_trial, methods=["POST"])
+        if self.instagram_login:
+            app.add_api_route("/api/v1/instagram/login", self.instagram_login.status, methods=["GET"])
+            app.add_api_route("/api/v1/instagram/login", self.api_instagram_login, methods=["POST"])
         app.add_api_route("/api/v1/credentials/{ref}", self.api_secret_write, methods=["PUT"])
         app.add_api_route("/api/v1/credentials/{ref}", self.api_secret_delete, methods=["DELETE"])
 
@@ -2915,6 +2926,9 @@ class Web:
 
     async def api_instagram_trial(self, request: Request):
         return await asyncio.to_thread(self.preparation.act, await self.read_json(request))
+
+    async def api_instagram_login(self, request: Request):
+        return await asyncio.to_thread(self.instagram_login.act, await self.read_json(request))
 
     def _write_secret(self, ref, name, value):
         if self.preparation and ref in self.instagram_credentials:

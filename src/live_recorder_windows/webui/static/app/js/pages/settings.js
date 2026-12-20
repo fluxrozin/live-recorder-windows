@@ -250,6 +250,7 @@ async function reconcileSecret(card) {
 }
 
 export function start() {
+  setupLogin();
   const refreshTrial = setupTrial();
   if (!root) return;
   setup.start((before, after) => {
@@ -291,26 +292,8 @@ export function start() {
   });
   // 認証情報：入力中の値だけを一時的に表示できる。保存済みの値はサーバーから受け取らないので表示しない。
   // 既定はマスク。閉じる（取消・Esc・保存）とページを離れるときは、マスクに戻して欄を空にする。
-  const secretInput = $("#sc-value"), reveal = $("#sc-reveal");
-  const mask = () => {
-    if (!secretInput || !reveal) return;
-    secretInput.type = "password";
-    reveal.setAttribute("aria-pressed", "false");
-    reveal.setAttribute("aria-label", "入力した値を表示");
-  };
-  const clearSecret = () => { if (secretInput) secretInput.value = ""; mask(); };
-  reveal?.addEventListener("click", (e) => {
-    const show = secretInput.type === "password";
-    const caret = [secretInput.selectionStart, secretInput.selectionEnd];
-    secretInput.type = show ? "text" : "password";
-    reveal.setAttribute("aria-pressed", String(show));
-    reveal.setAttribute("aria-label", show ? "入力した値を隠す" : "入力した値を表示");
-    // ポインターで押したときは入力欄へ戻す（キーボードでは続けて切り替えられるようボタンに残す）
-    if (e.detail > 0) {
-      secretInput.focus({ preventScroll: true });
-      try { secretInput.setSelectionRange(caret[0] ?? secretInput.value.length, caret[1] ?? secretInput.value.length); } catch { /* 位置を戻せない */ }
-    }
-  });
+  const secretInput = $("#sc-value");
+  const clearSecret = setupMaskedInput($("#sc-reveal"), "入力した値");
   $("#secret-dialog")?.addEventListener("close", () => {
     if ($("#secret-dialog").open) return;
     secretTarget = null;
@@ -402,11 +385,158 @@ export function start() {
   paint();
 }
 
+function setupMaskedInput(reveal, label) {
+  const secretInput = document.getElementById(reveal.dataset.reveal);
+  const mask = () => {
+    if (!secretInput || !reveal) return;
+    secretInput.type = "password";
+    reveal.setAttribute("aria-pressed", "false");
+    reveal.setAttribute("aria-label", label + "を表示");
+  };
+  const clearSecret = () => { if (secretInput) secretInput.value = ""; mask(); };
+  reveal?.addEventListener("click", (e) => {
+    const show = secretInput.type === "password";
+    const caret = [secretInput.selectionStart, secretInput.selectionEnd];
+    secretInput.type = show ? "text" : "password";
+    reveal.setAttribute("aria-pressed", String(show));
+    reveal.setAttribute("aria-label", show ? label + "を隠す" : label + "を表示");
+    // ポインターで押したときは入力欄へ戻す（キーボードでは続けて切り替えられるようボタンに残す）
+    if (e.detail > 0) {
+      secretInput.focus({ preventScroll: true });
+      try { secretInput.setSelectionRange(caret[0] ?? secretInput.value.length, caret[1] ?? secretInput.value.length); } catch { /* 位置を戻せない */ }
+    }
+  });
+  return clearSecret;
+}
+
+function validInstagramState(data, trial = false) {
+  if (typeof data?.revision !== "string" || !/^[0-9a-f]{32}$/.test(data.revision) ||
+      typeof data.message !== "string" || !data.message || !Number.isFinite(data.deadline) ||
+      (data.state === "two_factor" && data.deadline <= 0)) return false;
+  if (trial) return typeof data.can_issue === "boolean" && typeof data.auth_only === "boolean" &&
+    typeof data.replay === "boolean" && typeof data.account === "string" &&
+    ["unset", "issued", "authenticating", "active", "two_factor", "challenge", "reauth", "revoked", "revoke_failed",
+      "expired", "unavailable", "stopped", "reclaiming", "authenticated", "cookies_missing"].includes(data.state);
+  return typeof data.saved === "boolean" && typeof data.can_logout === "boolean" &&
+    ["empty", "saved", "authenticated", "unreadable", "authenticating", "two_factor", "challenge", "cookies_missing",
+      "expired", "cancelled", "failed", "unavailable", "storage_error", "revoke_failed"].includes(data.state);
+}
+
+function setupLogin() {
+  const card = $("[data-login]");
+  if (!card) return;
+  const url = "/api/v1/instagram/login";
+  const dialog = $("#ig-login"), code = $("#ig-code"), error = $("#ig-error");
+  const clearUser = setupMaskedInput($('[data-reveal="ig-user"]'), "ユーザー名");
+  const clearPassword = setupMaskedInput($('[data-reveal="ig-password"]'), "パスワード");
+  let revision, timer, expiry, sequence = 0, operation = 0, busy = false, operationError = "";
+  function clearLogin() { clearUser(); clearPassword(); }
+  function render(data) {
+    clearTimeout(timer);
+    clearTimeout(expiry);
+    const pending = data.state === "authenticating";
+    const retry = data.state === "revoke_failed";
+    const verify = data.state === "two_factor" && Date.now() < data.deadline * 1000;
+    if (revision !== data.revision) operationError = "";
+    error.textContent = operationError;
+    if (!verify || revision !== data.revision) code.value = "";
+    if (dialog.open && revision !== data.revision) dialog.close();
+    revision = data.revision;
+    $("#ig-status").textContent = data.message;
+    $("#ig-previous").hidden = !data.saved || ["saved", "authenticated"].includes(data.state);
+    $("#ig-open").hidden = pending || verify || retry || data.state === "storage_error";
+    $("#ig-open").textContent = data.saved ? "再ログイン" : "ログイン";
+    $("#ig-logout").hidden = pending || verify || retry || !data.can_logout;
+    $("#ig-verify").hidden = !verify;
+    $("#ig-cancel").hidden = !pending && !verify && !retry;
+    $("#ig-cancel").textContent = retry ? "取消を再試行" : "キャンセル";
+    if (verify) expiry = setTimeout(() => {
+      code.value = "";
+      $("#ig-verify").hidden = true;
+      refresh();
+    }, data.deadline * 1000 - Date.now());
+    if (data.state === "two_factor" || pending) timer = setTimeout(refresh, 5000);
+  }
+  async function refresh() {
+    const request = ++sequence;
+    const state = await getJson(url).catch(() => null);
+    if (request !== sequence) return;
+    if (validInstagramState(state)) {
+      if (busy && state.revision === revision && state.state !== "authenticating") return;
+      render(state);
+    } else {
+      code.value = "";
+      $("#ig-verify").hidden = true;
+      error.textContent = [operationError, "ログイン状態を確認できません。状態を再確認してください。"].filter(Boolean).join(" ");
+      clearTimeout(timer);
+      timer = setTimeout(refresh, 5000);
+    }
+  }
+  async function act(action, fields = {}) {
+    const request = ++operation, current = revision;
+    ++sequence;
+    busy = true;
+    clearTimeout(timer);
+    clearTimeout(expiry);
+    error.textContent = operationError = "";
+    code.value = "";
+    $("#ig-verify").hidden = $("#ig-open").hidden = $("#ig-logout").hidden = true;
+    $("#ig-cancel").hidden = !["start", "verify"].includes(action);
+    $("#ig-status").textContent = $("#ig-cancel").hidden ? "処理しています…" : "ログインしています…";
+    const response = await api("POST", url, { action, revision, ...fields }).catch(() => null);
+    if (request !== operation) return;
+    busy = false;
+    ++sequence;
+    if (revision !== current) return refresh();
+    if (!response?.ok || !validInstagramState(response.json) || response.json.revision === current) {
+      operationError = errorText(response, "結果を確認できません。状態を確認してください。");
+      error.textContent = operationError;
+      return refresh();
+    }
+    render(response.json);
+    if ($("#ig-verify").hidden) $("#ig-status").focus();
+    else code.focus();
+  }
+  dialog.addEventListener("close", clearLogin);
+  $("form", dialog).addEventListener("submit", event => {
+    event.preventDefault();
+    if (!dialog.open || $("#ig-open").hidden) return;
+    const fields = { username: $("#ig-user").value, password: $("#ig-password").value };
+    clearLogin();
+    dialog.close();
+    act("start", fields);
+  });
+  $("#ig-verify").addEventListener("submit", event => {
+    event.preventDefault();
+    if (!event.target.hidden) act("verify", { code: code.value });
+  });
+  $("#ig-cancel").addEventListener("click", () => act("cancel"));
+  $("#ig-refresh").addEventListener("click", refresh);
+  $("#ig-logout").addEventListener("click", async () => {
+    const current = revision;
+    if (await confirmAction({ title: "Instagram からログアウトしますか？",
+      text: "このPCのセッションと端末情報を削除します。Instagram 側のセッションは無効化されません。",
+      ok: "ログアウト", danger: true }) && current === revision) act("logout");
+  });
+  window.addEventListener("pagehide", () => {
+    ++sequence;
+    ++operation;
+    busy = false;
+    clearTimeout(timer);
+    clearTimeout(expiry);
+    clearLogin();
+    code.value = "";
+  });
+  window.addEventListener("pageshow", event => { if (event.persisted) refresh(); });
+  render(JSON.parse(card.dataset.login));
+}
+
 function setupTrial() {
   const card = $("[data-trial]");
   if (!card) return;
   const url = "/api/v1/instagram/trial";
   const code = $("#ig-code"), error = $("#ig-error");
+  const login = $("#ig-login"), opener = $("#ig-open");
   let revision, timer, expiry, deadline;
   let sequence = 0, operation = 0, operationError = "";
   function hideCode() {
@@ -432,7 +562,10 @@ function setupTrial() {
     const state = data.state;
     const until = data.deadline ? new Date(data.deadline * 1000).toLocaleTimeString("ja-JP") : "";
     $("#ig-status").textContent = [data.account, data.message, until && "期限 " + until].filter(Boolean).join(" · ");
-    $("#ig-fields").hidden = !data.can_issue;
+    if (opener) {
+      opener.hidden = !data.can_issue || !$("#ig-account").value;
+      if (opener.hidden && login.open) login.close();
+    } else $("#ig-fields").hidden = !data.can_issue;
     $("#ig-otp").hidden = state !== "two_factor";
     const visible = {
       issue: data.can_issue, start: (data.replay || data.auth_only) && state === "issued", verify: state === "two_factor",
@@ -449,7 +582,7 @@ function setupTrial() {
     const request = ++sequence;
     const state = await getJson(url).catch(() => null);
     if (request !== sequence) return;
-    if (!state) {
+    if (!validInstagramState(state, true)) {
       hideCode();
       error.textContent = "試験状態を確認できません。再確認してください。";
       clearTimeout(timer);
@@ -461,16 +594,56 @@ function setupTrial() {
   document.addEventListener("visibilitychange", checkDeadline);
   window.addEventListener("pagehide", () => { ++sequence; ++operation; hideCode(); clearTimeout(timer); clearTimeout(expiry); });
   window.addEventListener("pageshow", (event) => { if (event.persisted) refresh(); });
-  card.addEventListener("click", async (event) => {
+  if (login) {
+    const form = $("form", login);
+    const saved = $("#ig-saved");
+    const clearUser = setupMaskedInput($('[data-reveal="ig-user"]'), "ユーザー名");
+    const clearPassword = setupMaskedInput($('[data-reveal="ig-password"]'), "パスワード");
+    function switchLogin() {
+      clearUser();
+      clearPassword();
+      for (const field of $$(".fld", login)) {
+        field.hidden = saved.checked;
+        $("input", field).disabled = saved.checked;
+      }
+      $("#ig-confirm").checked = false;
+    }
+    function clearLogin() {
+      saved.checked = false;
+      switchLogin();
+    }
+    saved.addEventListener("change", switchLogin);
+    opener.addEventListener("click", () => {
+      $("#ig-saved-option").hidden = $$('[data-secret^="instagram_"] .bdg.ok').length !== 2;
+    });
+    login.addEventListener("close", clearLogin);
+    window.addEventListener("pagehide", clearLogin);
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (!login.open || opener.disabled || opener.hidden) return;
+      const fields = { account: $("#ig-account").value, confirmed: $("#ig-confirm").checked };
+      if (!saved.checked) {
+        fields.username = $("#ig-user").value;
+        fields.password = $("#ig-password").value;
+      }
+      clearLogin();
+      login.close();
+      $("#ig-status").textContent = "認証情報を確認しています…";
+      await act(opener, "issue", fields);
+    });
+  }
+  card.addEventListener("click", (event) => {
     const button = event.target.closest("[data-ig]");
     if (!button) return;
-    const action = button.dataset.ig;
+    act(button, button.dataset.ig);
+  });
+  async function act(button, action, fields) {
     if (action === "refresh") return refresh();
     const request = ++operation;
     ++sequence;
     error.textContent = operationError = "";
     const data = { action, revision };
-    if (action === "issue") Object.assign(data, {
+    if (action === "issue") Object.assign(data, fields ?? {
       account: $("#ig-account").value, host_id: $("#ig-host")?.value,
       viewer_id: $("#ig-viewer")?.value, confirmed: $("#ig-confirm").checked,
     });
@@ -482,19 +655,36 @@ function setupTrial() {
     }
     code.value = "";
     $("#ig-confirm").checked = false;
-    const response = await running(button, () => api("POST", url, data).catch(() => null));
-    if (request !== operation || revision !== data.revision) return refresh();
+    let response = await running(button, () => api("POST", url, data).catch(() => null));
+    if (response?.ok && (!validInstagramState(response.json, true) || response.json.revision === data.revision ||
+        (fields && (!response.json.auth_only || response.json.account !== fields.account ||
+          response.json.state !== "issued" || response.json.can_issue || response.json.deadline <= 0)))) response = null;
+    if (fields?.username !== undefined) {
+      fields.username = fields.password = data.username = data.password = "";
+      if (request !== operation) return;
+      for (const item of $$('[data-secret^="instagram_"]')) {
+        if (!$("[data-secret-set]", item)) continue;
+        if (response?.ok && revision === data.revision) setSecretState(item, true, false);
+        else if (unclear(response) || response?.ok) await reconcileSecret(item);
+      }
+    }
+    if (request !== operation) return;
+    if (revision !== data.revision) return refresh();
     if (response?.ok) {
       ++sequence;
       render(response.json);
+      if (fields && response.json.state === "issued") {
+        $("#ig-status").textContent = "Instagram にログインしています…";
+        return act($('[data-ig="start"]', card), "start");
+      }
       if (response.json.state === "two_factor") code.focus();
       else $("#ig-status").focus();
     } else {
-      operationError = errorText(response);
+      operationError = errorText(response, "結果を確認できません。状態を確認してください。");
       error.textContent = operationError;
       await refresh();
     }
-  });
+  }
   render(JSON.parse(card.dataset.trial));
   return refresh;
 }

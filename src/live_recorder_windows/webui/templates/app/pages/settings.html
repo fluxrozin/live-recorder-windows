@@ -49,8 +49,7 @@
         {% endif %}
         {% if c.name == "認証情報" %}
         <p class="hp" id="credentials">保存した値は表示しません。{% if trial %}Instagram の試験用情報は許可発行時、その他は再起動後に反映します。{% else %}反映は再起動後です。{% endif %}</p>
-        {% if not instagram_enabled and not trial %}<p class="hp">Instagram Live は接続条件の確認待ちです。実接続と認証情報の登録は無効です。</p>{% endif %}
-        {% for s in secrets %}
+        {% macro secret_card(s) %}
         <div class="scard" data-secret="{{ s.ref }}" data-label="{{ s.label }}">
           <div class="s-t"><div class="nm">{{ s.label }}</div><div class="ferr" data-secret-err role="alert"></div></div>
           <div class="ctl">
@@ -63,8 +62,39 @@
             {% endif %}
           </div>
         </div>
-        {% endfor %}
-        {% if trial %}{% include "app/partials/instagram_trial.html" %}{% endif %}
+        {% endmacro %}
+        {% if instagram_login %}
+        <div class="scard ig-trial" data-login="{{ instagram_login|tojson|forceescape }}">
+          <div class="s-t"><div class="nm">Instagram</div>
+            <p role="status" id="ig-status" tabindex="-1">{{ instagram_login.message }}</p>
+            <p class="hp" id="ig-previous" hidden>前のセッションはこのPCに残っています。</p>
+            <div role="alert" class="ferr" id="ig-error"></div>
+          </div>
+          <form id="ig-verify" hidden autocomplete="off">
+            <label>確認コード <input class="inp" type="password" id="ig-code" inputmode="numeric" pattern="[0-9]{6,8}" required maxlength="8" autocomplete="off"></label>
+            <button class="btn sm pri" type="submit">コードを確認</button>
+          </form>
+          <div class="ctl">
+            <button type="button" class="btn sm pri" id="ig-open" data-open-dialog="ig-login" aria-haspopup="dialog" hidden>ログイン</button>
+            <button type="button" class="btn sm" id="ig-cancel" hidden>キャンセル</button>
+            <button type="button" class="btn sm dng" id="ig-logout" hidden>ログアウト</button>
+            <button type="button" class="btn sm" id="ig-refresh">状態を確認</button>
+          </div>
+        </div>
+        {% elif not instagram_enabled and not trial %}
+        <div class="scard">
+          <div class="s-t"><div class="nm">Instagram</div><p class="hp">ログインは実認証試験の専用環境でのみ利用できます。</p></div>
+          <div class="ctl"><button type="button" class="btn sm" data-open-dialog="ig-info" aria-haspopup="dialog">ログイン</button></div>
+        </div>
+        {% elif trial and trial.auth_only %}
+        {% include "app/partials/instagram_trial.html" %}
+        <details class="fold">
+          <summary>Instagram の保存済み認証情報を管理</summary>
+          {% for s in login_secrets %}{{ secret_card(s) }}{% endfor %}
+        </details>
+        {% endif %}
+        {% for s in secrets %}{{ secret_card(s) }}{% endfor %}
+        {% if trial and not trial.auth_only %}{% include "app/partials/instagram_trial.html" %}{% endif %}
         {% endif %}
       </section>
       {% endfor %}
@@ -80,6 +110,46 @@
 </div>
 {% endblock %}
 {% block dialogs %}
+{% if not instagram_enabled and not trial and not instagram_login %}
+<dialog class="dlg" id="ig-info" aria-labelledby="ig-title">
+  <div class="dc">
+    <h2 id="ig-title">Instagram にログイン</h2>
+    <p>通常環境でのログインは、専用環境での実認証の確認と独立レビューが終わるまで利用できません。</p>
+    <p class="hp">通常環境では配信者の登録と一覧の操作ができます。監視・録画は利用できません。</p>
+    <button type="button" class="btn" data-close data-initial-focus>閉じる</button>
+  </div>
+</dialog>
+{% elif instagram_login or (trial and trial.auth_only) %}
+<dialog class="dlg" id="ig-login" aria-labelledby="ig-title">
+  <form method="dialog" autocomplete="off">
+    <div class="dc">
+      <h2 id="ig-title">Instagram にログイン</h2>
+      {% if instagram_login %}
+      <p>ご本人の視聴者アカウントを入力してください。ログインのため、Instagram に端末登録と署名付きの認証要求を送信します。</p>
+      {% else %}
+      <p>実認証試験の対象は <strong>@{{ trial_targets|first|default("") }}</strong> です。専用の視聴者アカウントを使用してください。</p>
+      <label id="ig-saved-option" hidden><input type="checkbox" id="ig-saved"> 保存済みのユーザー名とパスワードを使う</label>
+      {% endif %}
+      {% for id, label, limit in [("ig-user", "ユーザー名", 31), ("ig-password", "パスワード", 512)] %}
+      <div class="fld">
+        <label for="{{ id }}">{{ label }}</label>
+        <div class="pwd">
+          <input class="inp" id="{{ id }}" type="password" required maxlength="{{ limit }}" autocomplete="new-password" spellcheck="false" autocapitalize="off"{% if id == "ig-user" %} data-initial-focus{% endif %}>
+          <button type="button" class="btn sm ic" data-reveal="{{ id }}" aria-controls="{{ id }}" aria-pressed="false" aria-label="{{ label }}を表示">{{ ui.icon("eye", "on") }}{{ ui.icon("eye-off", "off") }}</button>
+        </div>
+      </div>
+      {% endfor %}
+      {% if instagram_login %}
+      <p class="hp">ログインに成功すると、このPCのセッションと端末情報を暗号化して保存し、以前の内容を置き換えます。ユーザー名、パスワード、確認コードは保存しません。監視・録画は開始しません。</p>
+      {% else %}
+      <p class="hp">入力した場合は2項目を専用環境に暗号化して保存し、既存の値を置き換えます。Instagram への送信は最長10分、認証先2つで合計毎分20回・通算200回まで。確認コードとセッションは保存しません。</p>
+      <label><input type="checkbox" id="ig-confirm" required> この対象で実認証・端末登録・署名通信を1回許可する</label>
+      {% endif %}
+    </div>
+    <div class="df"><button type="submit" class="btn pri">{{ "ログイン" if instagram_login else "実認証を開始" }}</button><button type="button" class="btn" data-close>キャンセル</button></div>
+  </form>
+</dialog>
+{% endif %}
 <dialog class="dlg" id="retention-dialog" role="alertdialog" aria-labelledby="rc-title" aria-describedby="rc-desc">
   <form method="dialog" id="retention-form">
     <div class="dc">

@@ -1,6 +1,7 @@
 """専用Webの試験許可。実認証は起動時に注入された単発許可に限定する。"""
 
 import re
+import subprocess
 import threading
 import time
 from uuid import uuid4
@@ -10,6 +11,8 @@ from .external import ExternalHeld
 from .instagram_trial import TRIAL_SECONDS, LedgerUnavailable, ReauthRequired
 from .recorder import Rejected
 from .runtime import Busy
+from .secrets_env import SecretEnvironmentLocked, SecretUnavailable
+from .streamers import StreamerError, validate_account
 
 USER = "LIVE_RECORDER_INSTAGRAM_TEST_USER"
 PASSWORD = "LIVE_RECORDER_INSTAGRAM_TEST_PASSWORD"
@@ -42,6 +45,13 @@ TEXT = {
     "stopped": "試験終了。再開には残枠の確認と専用環境の再起動が必要です。",
     "reclaiming": "試験終了。録画子と試験枠の回収を確認しています。",
 }
+
+
+def login_name(username):
+    try:
+        return validate_account("instagram", username.strip().removeprefix("@"))
+    except StreamerError as exc:
+        raise Rejected(422, exc.message) from None
 
 
 class Preparation:
@@ -193,7 +203,8 @@ class Preparation:
             issue_keys = {"account", "confirmed"}
             if not self.auth_only:
                 issue_keys.update({"host_id", "viewer_id"})
-            if action == "issue" and keys == issue_keys:
+            if action == "issue" and (keys == issue_keys or (
+                    self.auth_only and keys == issue_keys | {"username", "password"})):
                 self.issue(body)
                 return self.status()
             elif self.viewer and ((action == "start" and state == "issued" and not keys)
@@ -284,6 +295,8 @@ class Preparation:
                 self.viewer.grant.check(self.service.target)
             except ExternalHeld:
                 raise Rejected(409, "実認証の許可条件を確認できません") from None
+            if "username" in body:
+                self._save_login(body["username"], body["password"])
         if not secrets.activate_instagram_test(auth_only=self.auth_only):
             raise Rejected(409, "専用のユーザー名とパスワードを登録してください")
         self.account = account
@@ -294,3 +307,19 @@ class Preparation:
             self.deadline = min(self.deadline, self.viewer.expires)
         self.mono = time.monotonic() + self.deadline - time.time()
         self._set("issued")
+
+    def _save_login(self, username, password):
+        if not isinstance(username, str) or not isinstance(password, str) or not password:
+            raise Rejected(422, "ユーザー名とパスワードを入力してください")
+        try:
+            login = login_name(username)
+            self.service.secrets.write_many({
+                AUTH_CREDENTIALS["instagram_user"][0]: login,
+                AUTH_CREDENTIALS["instagram_password"][0]: password,
+            })
+        except (SecretEnvironmentLocked, Busy):
+            raise Rejected(409, "環境変数または他の処理が使用中のため保存できません") from None
+        except (SecretUnavailable, OSError, subprocess.SubprocessError):
+            raise Rejected(503, "保存結果を確認できません。認証情報の設定状態を再確認してください") from None
+        except ValueError:
+            raise Rejected(422, "パスワードに使用できない文字が含まれているか、長すぎます") from None

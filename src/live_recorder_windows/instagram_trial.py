@@ -20,10 +20,12 @@ from urllib.parse import urlsplit
 from .configuration import configured_path
 from .external import ExternalHeld
 from .files import checked_local_path, overlaps, write_new
-from .runtime import Target, exclusive, process_creation_time
+from .runtime import Busy, Target, exclusive, process_creation_time, read_json
 
 TRIAL_SECONDS = 600
 AUTH_PER_MINUTE = 20
+# 専用環境での実証と独立レビューの両方が完了するまで通常送信を閉じる。
+LOGIN_ENABLED = False
 RECORD_SECONDS = 300
 POLL_SECONDS = 300
 COMMENT_SECONDS = 3
@@ -91,6 +93,36 @@ class AuthGrant:
                 or validate_account("instagram", self.account) != self.account):
             raise ExternalHeld("認証試験の専用環境・対象・期限・署名・共有枠・レビューを確認できません")
         target.check_owner()
+
+
+@dataclass(frozen=True)
+class LoginGrant:
+    """通常の手動ログイン1手続き。配信者や専用試験の許可とは共有しない。"""
+
+    instance_id: str
+    expires: float
+    account = "instagram-login"
+    scope = "instagram-login"
+
+    def check(self, target):
+        if not math.isfinite(self.expires) or time.time() >= self.expires:
+            raise ExternalHeld("通常ログインは利用できません")
+        self.check_owner(target)
+
+    def check_owner(self, target):
+        if not LOGIN_ENABLED or target.dedicated:
+            raise ExternalHeld("通常ログインは利用できません")
+        try:
+            target.check_owner()
+            endpoint = read_json(target.endpoint)
+            pid = os.getpid()
+            created = process_creation_time(pid)
+            if (not created or endpoint.get("pid") != pid or endpoint.get("pid_created_at") != created
+                    or endpoint.get("instance_id") != self.instance_id
+                    or endpoint.get("project_root") != str(target.root)):
+                raise ValueError
+        except (OSError, ValueError):
+            raise ExternalHeld("通常環境の起動世代を確認できません") from None
 
 
 @dataclass(frozen=True)
@@ -188,6 +220,7 @@ class Trial:
         self.path = checked_local_path(Path(path))
         self.generation = generation
         self._locks = ExitStack()
+        self._login = None
         key = hashlib.sha256(os.path.normcase(str(self.path)).encode()).hexdigest()
         self._mutex = "Local\\LiveRecorder-Instagram-write-" + key
         self._pending = checked_local_path(self.path.with_name("instagram-denials.sqlite3"))
@@ -253,10 +286,29 @@ class Trial:
         self.ensure_permitted()
 
     @contextmanager
+    def _budget_lock(self, timeout):
+        # 専用試験は取得時から排他。通常ログインは応答待ち・確認コード待ちに他サービスを止めない。
+        if not self._login:
+            yield timeout
+            return
+        deadline = monotonic() + timeout
+        with ExitStack() as stack:
+            while True:
+                try:
+                    stack.enter_context(exclusive(self.path.parent / "external.lock", create=True))
+                    break
+                except Busy:
+                    remaining = min(deadline, self._shutdown_deadline) - monotonic()
+                    if remaining <= 0:
+                        raise LedgerUnavailable("共有外部通信ロックが競合しています") from None
+                    time.sleep(min(remaining, 0.025))
+            yield max(0, min(deadline, self._shutdown_deadline) - monotonic())
+
+    @contextmanager
     def _db(self, *, timeout=2, receiving=False, recovering=False):
         try:
             timeout = max(0, min(timeout, self._shutdown_deadline - monotonic()))
-            with closing(sqlite3.connect(self.path, timeout=timeout)) as db, db:
+            with self._budget_lock(timeout) as wait, closing(sqlite3.connect(self.path, timeout=wait)) as db, db:
                 db.row_factory = sqlite3.Row
                 db.execute("PRAGMA synchronous=FULL")
                 # SQLiteのロック待ちは送信排他の外。先に届いた拒否を必ず反映する。
@@ -273,13 +325,22 @@ class Trial:
             raise LedgerUnavailable("Instagramの共有枠を確認できません") from exc
 
     @classmethod
-    def acquire(cls, control, expires, *, scope="replay", mono_limit=math.inf, watch_epoch="", on_acquiring=None):
+    def acquire(cls, control, expires, *, scope="replay", mono_limit=math.inf, watch_epoch="", on_acquiring=None,
+                login=None):
         if not math.isfinite(expires) or time.time() >= expires:
             raise ExternalHeld("試験期限切れ")
         trial = cls(control / "external-budget.sqlite3", uuid.uuid4().hex)
         with ExitStack() as stack:
-            for lock in ("runtime.lock", "external.lock"):
-                stack.enter_context(exclusive(control / lock, create=True))
+            if login is None:
+                stack.enter_context(exclusive(control / "runtime.lock", create=True))
+                stack.enter_context(exclusive(control / "external.lock", create=True))
+            else:
+                # 通常プロセス自身が起動から停止まで runtime.lock を保持する。
+                grant, target = login
+                if type(grant) is not LoginGrant or control != target.control or scope != grant.scope:
+                    raise ExternalHeld("通常ログインの管理領域が一致しません")
+                grant.check(target)
+                trial._login = login
             trial._permit[0] = 1
             if on_acquiring:
                 on_acquiring(trial)
@@ -805,6 +866,16 @@ class Trial:
                 db.execute("UPDATE instagram_trial SET generation=NULL WHERE generation=?", (self.generation,))
         finally:
             self._locks.close()
+
+    def retry_login_release(self):
+        # 期限後も送信を再開せず、この起動世代が残した台帳の解除だけを許す。
+        if not self._login or self._permit[0]:
+            raise ExternalHeld("通常ログインの終了を確認できません")
+        grant, target = self._login
+        grant.check_owner(target)
+        with self._db(receiving=True) as db:
+            db.execute("UPDATE instagram_trial SET generation=NULL WHERE generation=? AND scope=?",
+                       (self.generation, grant.scope))
 
     def retry_auth_release(self):
         # 送信許可・SDK・排他は既に閉鎖済み。再取得できた場合だけ旧世代の後始末を行う。

@@ -41,6 +41,7 @@ from .instagram_trial import (
     DenialPending,
     Grant,
     LedgerUnavailable,
+    LoginGrant,
     ReauthRequired,
     Trial,
     check_media_url,
@@ -181,6 +182,16 @@ class _Mobile(Client):
             raise ViewerError("identity_unconfirmed")
         headers = parsed.get("headers") or {}
         ids = [user[key] for key in ("pk", "id", "pk_id") if key in user]
+        # CAA内のSet-CookieはSDKが同名の末尾1件に集約する前の値もすべて照合する。
+        raw = parsed.get("raw_cookies", "")
+        if not isinstance(raw, str):
+            raise ViewerError("identity_unconfirmed")
+        for name in re.finditer(r"(?<![\w-])ds_user_id\b", raw, re.IGNORECASE):
+            # カンマはCookie値の一部になり得るため、数字の接頭辞だけを採用しない。
+            value = re.match(r'[ \t]*=[ \t]*("[0-9]+"|[0-9]+)[ \t]*(?=;|\r?\n|\Z)', raw[name.end():])
+            if not value:
+                raise ViewerError("identity_unconfirmed")
+            ids.append(value[1].strip('"'))
         if "ds_user_id" in (cookies := parsed.get("cookies") or {}):
             ids.append(cookies["ds_user_id"])
         if headers.get("IG-Set-Authorization") or headers.get("ig-set-authorization"):
@@ -327,7 +338,7 @@ class InstagramViewer(LocalViewer):
 
     def __init__(self, *, hosts, expires, maximum=CAPS["api"], poll_seconds=POLL_SECONDS,
                  comment_seconds=COMMENT_SECONDS, heartbeat_seconds=HEARTBEAT_SECONDS,
-                 http=None, manifests=None, grant: Grant | AuthGrant | None = None, web_required=True):
+                 http=None, manifests=None, grant: Grant | AuthGrant | LoginGrant | None = None, web_required=True):
         self.web_required = web_required
         self.viewer_id = None
         self.authenticating = False
@@ -343,14 +354,15 @@ class InstagramViewer(LocalViewer):
         if web_required:
             poll_seconds, comment_seconds, heartbeat_seconds = POLL_SECONDS, COMMENT_SECONDS, HEARTBEAT_SECONDS
         self.grant = grant
-        self.auth_only = type(grant) is AuthGrant
+        self.normal_login = type(grant) is LoginGrant
+        self.auth_only = self.normal_login or type(grant) is AuthGrant
         self._attempted = False
         self._verified = False
         self._auth_task = None
         if self.auth_only:
             if not web_required or http is not None or manifests or hosts != {grant.account: None}:
                 raise ExternalHeld("認証試験の対象が一致しません")
-            self.credentials = AUTH_CREDENTIALS
+            self.credentials = {} if self.normal_login else AUTH_CREDENTIALS
             expires = min(expires, grant.expires)
         elif grant is not None:
             require_live()
@@ -403,6 +415,8 @@ class InstagramViewer(LocalViewer):
         self._transport = None
 
     def bind(self, target, secrets, on_denied, *, engine=None):
+        if self.normal_login:
+            raise ValueError("通常ログインは監視・録画に接続できません")
         if self.auth_only:
             self.grant.check(target)
         super().bind(target, secrets, on_denied)
@@ -412,6 +426,15 @@ class InstagramViewer(LocalViewer):
             self.blocked = "instagram_revoked"
             return
         self.acquire()
+
+    def bind_login(self, target, username, password, stopping):
+        if not self.normal_login:
+            raise ExternalHeld("通常ログインの許可がありません")
+        self.grant.check(target)
+        self.target, self.stopping = target, stopping
+        self._engine = None
+        self._username, self._password = username, password
+        self.blocked = "instagram_revoked"
 
     @contextmanager
     def _operation(self):
@@ -457,7 +480,10 @@ class InstagramViewer(LocalViewer):
     def _acquire(self, mono_limit):
         target = self.target
         target.check_owner()
-        if self.grant:
+        if self.normal_login:
+            self.grant.check(target)
+            control = target.control
+        elif self.grant:
             control = shared_control(target, self.grant) if self.auth_only else shared_control(target)
         else:
             control = target.control / "instagram-replay"
@@ -465,10 +491,11 @@ class InstagramViewer(LocalViewer):
         scope = self.grant.scope if self.grant else f"offline/{self.viewer_id}/{next(iter(self.hosts.values()))}"
         self._watch_epoch = self._read_watch_epoch()
         trial = Trial.acquire(control, self.expires, mono_limit=mono_limit, scope=scope, watch_epoch=self._watch_epoch,
-                              on_acquiring=self._register_acquiring)
+                              on_acquiring=self._register_acquiring,
+                              login=(self.grant, target) if self.normal_login else None)
         try:
             self._require_running()
-            if self.auth_only:
+            if type(self.grant) is AuthGrant:
                 trial.consume_auth_attempt()
             budget = Budget(trial.path)
             next_connect = time.monotonic() + trial.interval_remaining("fbns")
@@ -525,6 +552,10 @@ class InstagramViewer(LocalViewer):
         if not self.auth_only or not self.authenticating or self._authenticated or not self._attempted:
             require_live()
         self.grant.check(self.target)
+        if self.normal_login:
+            if not self._client or self._client.username != self._username or self._account != self.grant.account:
+                raise ExternalHeld("ログイン対象が変わりました")
+            return
         login = self.secrets.stored.get(self.credentials["instagram_user"][0], "").strip()
         if (not login or not self._client or self._client.username != login
                 or self._account != self.grant.account or self._account not in self.auth_targets()):
@@ -790,16 +821,18 @@ class InstagramViewer(LocalViewer):
             session._client = httpx.AsyncClient(transport=httpx.MockTransport(self._send),
                                                  follow_redirects=False, trust_env=False)
         try:
-            login = self.secrets.stored[self.credentials["instagram_user"][0]]
+            login = self._username if self.normal_login else self.secrets.stored[self.credentials["instagram_user"][0]]
             if self.grant and not self.auth_only and login != self.grant.login:
                 raise ViewerError("instagram_unset")
-            password = self.secrets.stored[self.credentials["instagram_password"][0]]
+            password = self._password if self.normal_login else self.secrets.stored[self.credentials["instagram_password"][0]]
             self._check_operation()
             ok = await client.login(login, password)
             self.trial.check()
             self._accept_login(ok)
         finally:
             client.password = None
+            if self.normal_login:
+                self._password = None
 
     def _accept_login(self, ok):
         if self.auth_only:
@@ -827,6 +860,20 @@ class InstagramViewer(LocalViewer):
         expected = self.viewer_id if self.auth_only else str(self._client.user_id)
         return bool(cookies.get("sessionid") and cookies.get("csrftoken")
                     and expected == cookies.get("ds_user_id"))
+
+    def login_settings(self):
+        if not self.normal_login or not self._authenticated or not self.web_cookies_ready():
+            raise ExternalHeld("保存可能なセッションがありません")
+        self._require_running()
+        self.trial.check()
+        self.grant.check(self.target)
+        settings = self._client.get_settings()
+        # SDK全体の設定、FBNS、通信設定、パスワード、確認コードは保存しない。
+        values = {k: settings[k] for k in ("uuids", "mid", "device_settings", "user_agent", "usdid") if k in settings}
+        values["cookies"] = {k: settings["cookies"][k] for k in ("sessionid", "csrftoken", "ds_user_id")}
+        values["authorization_data"] = {k: v for k, v in settings["authorization_data"].items()
+                                        if k in {"ds_user_id", "sessionid", "should_use_header_over_cookies"}}
+        return values
 
     async def _authenticate_once(self, code):
         # 読取ごとのtimeoutだけでは、少量ずつ続く応答を期限内に回収できない。
@@ -1490,6 +1537,8 @@ class InstagramViewer(LocalViewer):
         if self._closed:
             return
         self._closed = True
+        if self.normal_login:
+            self._username = self._password = None
         self.blocked = "instagram_revoked"
         try:
             try:

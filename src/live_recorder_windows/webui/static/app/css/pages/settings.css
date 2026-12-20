@@ -52,4 +52,4 @@
 .ig-fields label { min-width: 0; }
 .ig-fields .inp, .ig-fields .sel { display: block; width: 100%; margin-top: 4px; }
 .ig-confirm { grid-column: 1 / -1; }
-.ig-trial [hidden] { display: none; }
+.ig-trial [hidden], #ig-login [hidden] { display: none; }

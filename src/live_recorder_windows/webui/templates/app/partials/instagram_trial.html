@@ -1,30 +1,32 @@
-<h3 class="sub-h" id="instagram-trial">Instagram Live の{{ "実認証試験" if trial.auth_only else "ローカル試験" }}</h3>
+<h3 class="sub-h" id="instagram-trial">{{ "Instagram" if trial.auth_only else "Instagram Live のローカル試験" }}</h3>
 <div class="scard ig-trial" data-trial="{{ trial|tojson|forceescape }}">
   {% if trial.auth_only %}
-  <p>専用視聴者の実認証を1回だけ行い、ログイン時に視聴者IDを自動取得します。監視・録画・コメント取得は開始しません。</p>
-  <p class="hp">「実認証を開始」で Instagram に送信します。最長10分、2つの認証先で合計毎分20回・通算200回まで。確認コードとセッションは保存しません。</p>
+  <p>実認証試験 · ログイン時に視聴者IDを自動取得します。監視・録画・コメント取得は開始しません。</p>
+  <input id="ig-account" type="hidden" value="{{ trial_targets|first|default('') }}">
   {% else %}
   <p>実接続は無効です。架空の認証情報とIDだけを使用してください。試験許可の発行時に保存した架空値を反映します。</p>
   {% if not trial.replay %}<p class="hp">この環境では発行と取消まで確認できます。認証・録画にはローカルの試験入力が必要です。</p>{% endif %}
   <p class="hp">視聴者・ホスト・配信は各1件、発行から最長10分、録画5分。HTTP 200回、FBNS 40回、DASH 1,000回・256 MiBまで。</p>
-  {% endif %}
   <div id="ig-fields" class="ig-fields">
     <label>登録済みホスト<select class="sel" id="ig-account">
       <option value="">選択してください</option>
       {% for account in trial_targets %}<option value="{{ account }}">{{ account }}</option>{% endfor %}
     </select></label>
-    {% if not trial.auth_only %}
     <label>ホストの数値ID<input class="inp" id="ig-host" inputmode="numeric" maxlength="40" autocomplete="off"></label>
     <label>視聴者の数値ID<input class="inp" id="ig-viewer" inputmode="numeric" maxlength="40" autocomplete="off"></label>
-    {% endif %}
-    <label class="ig-confirm"><input type="checkbox" id="ig-confirm"> {% if trial.auth_only %}この対象の試験で、専用視聴者の実認証・端末登録・署名通信を1回許可する{% else %}この対象の認証・監視・録画・コメント取得・再接続をローカルで1回許可する{% endif %}</label>
+    <label class="ig-confirm"><input type="checkbox" id="ig-confirm"> この対象の認証・監視・録画・コメント取得・再接続をローカルで1回許可する</label>
   </div>
+  {% endif %}
   {% if not trial_targets %}<p class="hp"><a href="/streamers">配信者一覧</a>で{{ "許可済み" if trial.auth_only else "架空" }}のホストを登録してください。</p>{% endif %}
   <p role="status" id="ig-status" tabindex="-1">{{ trial.message }}</p>
   <div role="alert" class="ferr" id="ig-error"></div>
   <label id="ig-otp" hidden>確認コード（保存されません） <input id="ig-code" class="inp" type="password" inputmode="numeric" maxlength="8" autocomplete="off"></label>
   <div class="ctl">
+    {% if trial.auth_only %}
+    <button type="button" class="btn sm pri" data-open-dialog="ig-login" aria-haspopup="dialog" id="ig-open" hidden>ログイン</button>
+    {% else %}
     <button type="button" class="btn sm pri" data-ig="issue" hidden>試験許可を発行</button>
+    {% endif %}
     <button type="button" class="btn sm pri" data-ig="start" hidden>{{ "実認証を開始" if trial.auth_only else "試験認証を開始" }}</button>
     <button type="button" class="btn sm pri" data-ig="verify" hidden>コードを確認</button>
     <button type="button" class="btn sm pri" data-ig="reauth" hidden>再認証</button>
