@@ -21,8 +21,8 @@ AUTH_CREDENTIALS = {
 }
 AUTH_TEXT = {
     "two_factor": "二段階認証が必要です。確認コードを一度だけ入力してください。",
-    "authenticated": "視聴者ID一致。Web用Cookieは揃っています。Web接続は未確認です。認証を終了しました。",
-    "cookies_missing": "視聴者ID一致。Web用Cookieの不足またはID不一致があります。認証を終了しました。",
+    "authenticated": "認証成功。視聴者IDを自動取得しました。Web用Cookieは揃っています。Web接続は未確認です。",
+    "cookies_missing": "認証成功。視聴者IDを自動取得しました。Web用Cookieが不足しています。",
     "challenge": "追加承認が必要なため終了しました。再送はしません。",
     "stopped": "認証を確認できず終了しました。再送はしません。",
 }
@@ -190,9 +190,9 @@ class Preparation:
                 self.cancel()
                 return self.status()
             state = self.status()["state"]
-            issue_keys = {"account", "viewer_id", "confirmed"}
+            issue_keys = {"account", "confirmed"}
             if not self.auth_only:
-                issue_keys.add("host_id")
+                issue_keys.update({"host_id", "viewer_id"})
             if action == "issue" and keys == issue_keys:
                 self.issue(body)
                 return self.status()
@@ -272,9 +272,8 @@ class Preparation:
         account = body["account"]
         if not self.status()["can_issue"] or body["confirmed"] is not True or account not in self.targets():
             raise Rejected(409, "登録済みのホストと試験の許可を確認してください")
-        ids = ("viewer_id",) if self.auth_only else ("host_id", "viewer_id")
-        if not all(isinstance(body[k], str) and re.fullmatch("[1-9][0-9]{0,39}", body[k])
-                   for k in ids):
+        if not self.auth_only and not all(isinstance(body[k], str) and re.fullmatch("[1-9][0-9]{0,39}", body[k])
+                                          for k in ("host_id", "viewer_id")):
             raise Rejected(422, "視聴者とホストのIDは正の整数で入力してください")
         if self.viewer and self.viewer.hosts != {account: body.get("host_id")}:
             raise Rejected(409, "試験用のホストと一致しません")
@@ -288,7 +287,7 @@ class Preparation:
         if not secrets.activate_instagram_test(auth_only=self.auth_only):
             raise Rejected(409, "専用のユーザー名とパスワードを登録してください")
         self.account = account
-        self.viewer_id = body["viewer_id"]
+        self.viewer_id = body.get("viewer_id")
         self.host_id = body.get("host_id")
         self.deadline = time.time() + TRIAL_SECONDS
         if self.viewer:

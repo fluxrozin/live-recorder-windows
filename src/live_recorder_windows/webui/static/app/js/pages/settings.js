@@ -472,7 +472,7 @@ function setupTrial() {
     const data = { action, revision };
     if (action === "issue") Object.assign(data, {
       account: $("#ig-account").value, host_id: $("#ig-host")?.value,
-      viewer_id: $("#ig-viewer").value, confirmed: $("#ig-confirm").checked,
+      viewer_id: $("#ig-viewer")?.value, confirmed: $("#ig-confirm").checked,
     });
     if (action === "verify") {
       checkDeadline();

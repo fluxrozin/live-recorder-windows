@@ -166,6 +166,32 @@ def _http_trace(sending, begin, headers, body, received=None):
 class _Mobile(Client):
     code_context = None
     two_step = None
+    auto_id = False
+    login_id = None
+
+    def bloks_apply_login_response(self, result):
+        if not self.auto_id:
+            return super().bloks_apply_login_response(result)
+        # 通常・二段階認証の最終応答だけを採用。事前処理のCookieだけでは本人を確定しない。
+        parsed = result if "cookies" in result or "headers" in result else self.bloks_extract_login_response(result)
+        if not parsed or not super().bloks_apply_login_response(parsed):
+            return False
+        user = (parsed.get("login_response") or {}).get("logged_in_user") or {}
+        if "username" in user and str(user["username"]).casefold() != self.username.lstrip("@").casefold():
+            raise ViewerError("identity_unconfirmed")
+        headers = parsed.get("headers") or {}
+        ids = [user[key] for key in ("pk", "id", "pk_id") if key in user]
+        if "ds_user_id" in (cookies := parsed.get("cookies") or {}):
+            ids.append(cookies["ds_user_id"])
+        if headers.get("IG-Set-Authorization") or headers.get("ig-set-authorization"):
+            if "ds_user_id" in self.authorization_data:
+                ids.append(self.authorization_data["ds_user_id"])
+        if not ids:
+            raise ViewerError("identity_unconfirmed")
+        self.login_id = _id(ids[0])
+        if any(_id(value) != self.login_id for value in ids[1:]):
+            raise ViewerError("identity_unconfirmed")
+        return True
 
     async def bloks_caa_resolve_two_step_verification(self, send_result, *args, **kwargs):
         # SDK は空白だけの文字列でも AP 入口へ進む。最初の要求より前に止める。
@@ -499,7 +525,9 @@ class InstagramViewer(LocalViewer):
         if not self.auth_only or not self.authenticating or self._authenticated or not self._attempted:
             require_live()
         self.grant.check(self.target)
-        if not self.viewer_id or self._account != self.grant.account or self._account not in self.auth_targets():
+        login = self.secrets.stored.get(self.credentials["instagram_user"][0], "").strip()
+        if (not login or not self._client or self._client.username != login
+                or self._account != self.grant.account or self._account not in self.auth_targets()):
             raise ExternalHeld("認証対象が変わりました")
 
     def _charge(self, kind="api", interval=None, bid=None):
@@ -755,6 +783,7 @@ class InstagramViewer(LocalViewer):
         client = self._client = _Mobile(logger=silent, private_transport="requests", public_transport="requests",
                                         request_timeout=0, push_disabled=False)
         client.request_logger = silent
+        client.auto_id = self.auth_only
         client.with_challenge_flow = False
         for session in (client.private, client.public, client.graphql):
             await session._client.aclose()
@@ -773,15 +802,27 @@ class InstagramViewer(LocalViewer):
             client.password = None
 
     def _accept_login(self, ok):
-        expected = self.grant.viewer_id if self.grant and not self.auth_only else self.viewer_id
-        if not ok or not self._client.user_id or (expected and str(self._client.user_id) != expected):
-            raise ViewerError("instagram_expired")
+        if self.auth_only:
+            if not ok or not self._client.login_id:
+                raise ViewerError("identity_unconfirmed")
+            viewer_id = self._client.login_id
+            for source in (self._client.authorization_data, self._client.private.cookies_dict()):
+                if "ds_user_id" in source and _id(source["ds_user_id"]) != viewer_id:
+                    raise ViewerError("identity_unconfirmed")
+            if self._client.user_id is not None and _id(self._client.user_id) != viewer_id:
+                raise ViewerError("identity_unconfirmed")
+            self.viewer_id = viewer_id
+        else:
+            expected = self.grant.viewer_id if self.grant else self.viewer_id
+            if not ok or not self._client.user_id or (expected and str(self._client.user_id) != expected):
+                raise ViewerError("instagram_expired")
         self._authenticated = True
 
     def web_cookies_ready(self):
         cookies = self._client.private.cookies_dict()
+        expected = self.viewer_id if self.auth_only else str(self._client.user_id)
         return bool(cookies.get("sessionid") and cookies.get("csrftoken")
-                    and str(self._client.user_id) == cookies.get("ds_user_id"))
+                    and expected == cookies.get("ds_user_id"))
 
     async def _authenticate_once(self, code):
         # 読取ごとのtimeoutだけでは、少量ずつ続く応答を期限内に回収できない。
@@ -898,6 +939,8 @@ class InstagramViewer(LocalViewer):
 
     def invalidate_login(self):
         self._authenticated = False
+        if self.auth_only:
+            self.viewer_id = None
         self.watch_change = None
         self._challenge_generation = None
         if self._client:

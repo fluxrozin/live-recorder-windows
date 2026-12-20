@@ -801,8 +801,11 @@ def auth_transport(local, monkeypatch):
 
 
 @pytest.mark.parametrize("local", ["auth"], indirect=True)
-@pytest.mark.parametrize("case", ["ok", "missing", "wrong_id", "429", "cancel", "replaced"])
+@pytest.mark.parametrize("case", ["ok", "missing", "wrong_id", "missing_id", "invalid_id", "wrong_name",
+                                  "nested", "authorization", "authorization_conflict", "429", "cancel", "replaced"])
 def test_auth_only(local, auth_transport, case, caplog):
+    import base64
+
     import httpx
 
     from live_recorder_windows.external import ExternalHeld
@@ -825,11 +828,13 @@ def test_auth_only(local, auth_transport, case, caplog):
         service.recorder.start_instant(URL, "a" * 32)
     for key, _ in CREDENTIALS.values():
         service.secrets.write(key, "synthetic")
-    issue = dict(action="issue", account="host.a_b", viewer_id="123", confirmed=True, revision=prep.revision)
+    issue = dict(action="issue", account="host.a_b", confirmed=True, revision=prep.revision)
     with pytest.raises(Rejected):
         prep.act(issue)
     for key, _ in AUTH_CREDENTIALS.values():
         service.secrets.write(key, "fixture-password")
+    with pytest.raises(Rejected):
+        prep.act({**issue, "viewer_id": "123"})
     with pytest.raises(Rejected):
         prep.act({**issue, "account": "other"})
     status = prep.act(issue)
@@ -848,11 +853,28 @@ def test_auth_only(local, auth_transport, case, caplog):
     if case == "missing":
         del responses[login]["cookies"]["csrftoken"]
     if case == "wrong_id":
-        responses[login]["cookies"]["ds_user_id"] = "124"
+        responses[login]["login_response"] = {"logged_in_user": {"pk": "124"}}
+    if case == "missing_id":
+        del responses[login]["cookies"]["ds_user_id"]
+    if case == "invalid_id":
+        responses[login]["cookies"]["ds_user_id"] = "0"
+    if case == "wrong_name":
+        responses[login]["login_response"] = {"logged_in_user": {"pk": "123", "username": "other"}}
+    if case == "nested":
+        raw = {"login_response": json.dumps({"logged_in_user": {"username": "Fixture-Password", "pk": 123}}),
+               "cookies": "Set-Cookie: sessionid=fixture-session"}
+        responses[login] = {"layout": {"bloks_payload": {"action": json.dumps(json.dumps(raw))}}}
+    if case in {"authorization", "authorization_conflict"}:
+        value = base64.b64encode(json.dumps({"ds_user_id": "456", "sessionid": "fixture-session"}).encode()).decode()
+        responses[login]["headers"] = {"IG-Set-Authorization": f"Bearer IGT:2:{value}"}
+        if case == "authorization":
+            del responses[login]["cookies"]
     if case == "429":
         responses["/graphql_www"] = httpx.Response(429, json={"status": "fail"})
     result = prep.act(start)
-    assert result["state"] == {"ok": "authenticated", "missing": "cookies_missing"}.get(case, "stopped"), calls
+    assert result["state"] == {"ok": "authenticated", "missing": "cookies_missing",
+                               "nested": "cookies_missing", "authorization": "cookies_missing"}.get(case, "stopped"), calls
+    assert viewer.viewer_id is None and "viewer_id" not in result
     assert not result["can_issue"] and viewer._client is None and viewer.trial is None and viewer.blocked
     assert calls.count("/graphql_www") == 1 and calls.count(login) == int(case != "429")
     assert "fixture-password" not in caplog.text and "fixture-session" not in str(result)
@@ -896,7 +918,7 @@ def test_auth_termination(local, auth_transport, case, monkeypatch):
     create_streamer(service.engine, platform="instagram", identifier=URL)
     for key, _ in AUTH_CREDENTIALS.values():
         service.secrets.write(key, "synthetic")
-    prep.act(dict(action="issue", account="host.a_b", viewer_id="123", confirmed=True, revision=prep.revision))
+    prep.act(dict(action="issue", account="host.a_b", confirmed=True, revision=prep.revision))
     start = dict(action="start", revision=prep.revision)
     if case == "busy_revoke":
         auth_code_response(responses)
@@ -969,7 +991,7 @@ def test_web_auth_only(local, auth_transport, ui, tmp_path, cancel_busy):
             ui.click("#sc-submit")
         expect(ui.locator("#secret-dialog")).not_to_be_visible()
     ui.select_option("#ig-account", "host.a_b")
-    ui.fill("#ig-viewer", "123")
+    expect(ui.locator("#ig-viewer, #ig-host")).to_have_count(0)
     ui.check("#ig-confirm")
     ui.locator("[data-ig=issue]").press("Enter")
     expect(ui.locator("#ig-status")).to_contain_text("発行済み")
@@ -993,7 +1015,7 @@ def test_web_auth_only(local, auth_transport, ui, tmp_path, cancel_busy):
         return
     ui.fill("#ig-code", "123456")
     ui.locator("[data-ig=verify]").press("Enter")
-    expect(ui.locator("#ig-status")).to_contain_text("視聴者ID一致")
+    expect(ui.locator("#ig-status")).to_contain_text("視聴者IDを自動取得しました")
     assert calls.count(login) == calls.count(submit) == 1 and viewer.trial is None
     expect(ui.locator("[data-ig=start]")).not_to_be_visible()
 

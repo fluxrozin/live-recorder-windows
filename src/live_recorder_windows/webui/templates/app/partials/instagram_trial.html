@@ -1,7 +1,7 @@
 <h3 class="sub-h" id="instagram-trial">Instagram Live の{{ "実認証試験" if trial.auth_only else "ローカル試験" }}</h3>
 <div class="scard ig-trial" data-trial="{{ trial|tojson|forceescape }}">
   {% if trial.auth_only %}
-  <p>専用視聴者の実認証を1回だけ行います。監視・録画・コメント取得は開始しません。</p>
+  <p>専用視聴者の実認証を1回だけ行い、ログイン時に視聴者IDを自動取得します。監視・録画・コメント取得は開始しません。</p>
   <p class="hp">「実認証を開始」で Instagram に送信します。最長10分、2つの認証先で合計毎分20回・通算200回まで。確認コードとセッションは保存しません。</p>
   {% else %}
   <p>実接続は無効です。架空の認証情報とIDだけを使用してください。試験許可の発行時に保存した架空値を反映します。</p>
@@ -13,8 +13,10 @@
       <option value="">選択してください</option>
       {% for account in trial_targets %}<option value="{{ account }}">{{ account }}</option>{% endfor %}
     </select></label>
-    {% if not trial.auth_only %}<label>ホストの数値ID<input class="inp" id="ig-host" inputmode="numeric" maxlength="40" autocomplete="off"></label>{% endif %}
+    {% if not trial.auth_only %}
+    <label>ホストの数値ID<input class="inp" id="ig-host" inputmode="numeric" maxlength="40" autocomplete="off"></label>
     <label>視聴者の数値ID<input class="inp" id="ig-viewer" inputmode="numeric" maxlength="40" autocomplete="off"></label>
+    {% endif %}
     <label class="ig-confirm"><input type="checkbox" id="ig-confirm"> {% if trial.auth_only %}この対象の試験で、専用視聴者の実認証・端末登録・署名通信を1回許可する{% else %}この対象の認証・監視・録画・コメント取得・再接続をローカルで1回許可する{% endif %}</label>
   </div>
   {% if not trial_targets %}<p class="hp"><a href="/streamers">配信者一覧</a>で{{ "許可済み" if trial.auth_only else "架空" }}のホストを登録してください。</p>{% endif %}
