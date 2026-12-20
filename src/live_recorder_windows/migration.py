@@ -25,7 +25,7 @@ from uuid import uuid4
 
 import sqlalchemy as sa
 
-from .database import segments, sessions
+from .database import EXTERNAL_ORIGIN, segments, sessions
 from .files import (
     checked_local_path,
     file_failure_reason,
@@ -102,7 +102,7 @@ def pending_count(engine, root: Path) -> int:
         rows = conn.execute(
             sa.select(segments.c.session_id, *(segments.c[c] for c, _, _ in FILE_COLUMNS))
             .join(sessions, sessions.c.id == segments.c.session_id)
-            .where(sessions.c.ended_at.is_not(None))
+            .where(sessions.c.ended_at.is_not(None), sessions.c.origin != EXTERNAL_ORIGIN)
         ).all()
     return len({row[0] for row in rows if any(_outside(value, root) for value in row[1:])})
 
@@ -443,7 +443,7 @@ class StorageMigrator:
                 sa.select(segments.c.session_id, sessions.c.ended_at, segments.c.size_bytes,
                           *(segments.c[c] for c, _, _ in FILE_COLUMNS))
                 .join(sessions, sessions.c.id == segments.c.session_id)
-                .where(sessions.c.ended_at.is_not(None))
+                .where(sessions.c.ended_at.is_not(None), sessions.c.origin != EXTERNAL_ORIGIN)
                 .order_by(sessions.c.ended_at.asc())
             ).all()
         order: list[str] = []

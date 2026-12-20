@@ -1,0 +1,787 @@
+"""外部動画（HDD上の過去配信動画）の取り込み、字幕処理への接続、登録解除・削除、配信者単位の一括再生成。
+
+外部動画は既存の sessions / segments に `origin='external'` で入り、文字起こし・標準ASS・拡張ASSは
+通常の録画と同じ字幕パイプラインで処理する。原本・入力コメント・既存字幕は読み取り専用で、
+参照登録では原本を決して削除しない。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import threading
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+import sqlalchemy as sa
+
+from .comment_srt import EXTERNAL_RAW_AUTHOR, UNSYNCED_INSTANT
+from .database import (
+    EXTERNAL_ORIGIN,
+    STORAGE_MANAGED,
+    STORAGE_REFERENCE,
+    broadcasts,
+    collection_gaps,
+    comments,
+    segments,
+    sessions,
+    speaker_profiles,
+    streamers,
+)
+from .files import (
+    checked_local_path,
+    file_identity,
+    publish_new,
+    remove_owned,
+    require_ntfs,
+    session_work_lock,
+    volume_mounted,
+)
+from .media import MediaTools
+from .media_ops import reconcile_subtitle_replacements, subtitle_hold_message
+from .subtitles import extended_ass_generation, speech_generation
+
+logger = logging.getLogger(__name__)
+
+VIDEO_EXTENSIONS = frozenset({".mp4", ".mkv", ".mov", ".m4v", ".ts", ".flv", ".webm", ".avi"})
+SUBTITLE_EXTENSIONS = frozenset({".srt", ".ass", ".ssa", ".vtt"})
+SCAN_LIMIT = 2000
+COMMENT_LIMIT = 200_000
+TEXT_LIMIT_BYTES = 32 * 1024 * 1024
+COPY_CHUNK = 8 * 1024 * 1024
+MANAGED_DIRECTORY = "external"
+UNASSIGNED_DIRECTORY = "未割当"
+UNDATED_DIRECTORY = "日付不明"
+
+COMMENT_BASIS_VIDEO = "video"
+COMMENT_BASIS_UNSYNCED = "unsynced"
+
+REFERENCE_REQUIRES_NTFS = "参照登録はWindowsローカルのNTFSにある動画だけです。ほかのドライブは管理コピーを選んでください"
+
+_COMMENT_SRT_SUFFIXES = ("_comment.srt", ".comment.srt", "_comments.srt")
+_ASS_SUFFIXES = (".ass", "_extended.ass", "_normal.ass")
+_AIR_DATE = re.compile(
+    r"(?<!\d)(20\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])"
+    r"(?:[ T_-]?([01]\d|2[0-3])([0-5]\d)(?:([0-5]\d))?)?(?!\d)"
+)
+_SRT_TIME = re.compile(
+    r"(\d{1,3}):([0-5]\d):([0-5]\d)[,.](\d{1,3})\s*-->\s*(\d{1,3}):([0-5]\d):([0-5]\d)[,.](\d{1,3})"
+)
+_ASS_TIME = re.compile(r"(\d+):([0-5]\d):([0-5]\d)[.](\d{1,2})")
+_ASS_TAG = re.compile(r"\{[^}]*\}")
+
+
+class ExternalVideoError(Exception):
+    """利用者へそのまま見せられる理由を持つ失敗。"""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+# ------------------------------------------------------------------ 純粋関数（日付・コメント解析）
+def parse_air_date(name: str, zone: ZoneInfo) -> datetime | None:
+    """ファイル名の日付から配信日時（UTC）を返す。更新日時は使わない。日付だけなら現地 00:00。"""
+    match = _AIR_DATE.search(name)
+    if match is None:
+        return None
+    year, month, day, hour, minute, second = match.groups()
+    try:
+        local = datetime(int(year), int(month), int(day), int(hour or 0), int(minute or 0), int(second or 0), tzinfo=zone)
+    except ValueError:
+        return None
+    return local.astimezone(UTC)
+
+
+def parse_user_date(value: str, zone: ZoneInfo) -> datetime:
+    """利用者が入力した配信日時（YYYY-MM-DD または YYYY-MM-DDTHH:MM）。"""
+    text = (value or "").strip()
+    for pattern in ("%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(text, pattern).replace(tzinfo=zone).astimezone(UTC)
+        except ValueError:
+            continue
+    raise ExternalVideoError(422, "配信日の形式が不正です（例：2026-12-20）")
+
+
+def read_text_file(path: Path) -> tuple[str, str | None]:
+    """コメント・字幕の読込。UTF-8を優先し、読めなければCP932で読んで注記を返す。原本は変更しない。"""
+    with path.open("rb") as stream:
+        data = stream.read(TEXT_LIMIT_BYTES + 1)
+    if len(data) > TEXT_LIMIT_BYTES:
+        raise ExternalVideoError(422, "コメントファイルが大きすぎます")
+    try:
+        return data.decode("utf-8-sig"), None
+    except UnicodeDecodeError:
+        return data.decode("cp932", errors="replace"), "文字コードをShift_JISとして読みました"
+
+
+def parse_comment_srt(text: str) -> tuple[list[tuple[int, str]], int]:
+    """動画先頭からの相対時刻のコメントSRT。（開始ms, 本文）と、読めなかったブロック数を返す。"""
+    events: list[tuple[int, str]] = []
+    skipped = 0
+    for block in re.split(r"\r?\n\s*\r?\n", text.replace("\ufeff", "").strip()):
+        lines = [line for line in block.splitlines() if line.strip()]
+        if not lines:
+            continue
+        index = next((i for i, line in enumerate(lines[:2]) if _SRT_TIME.search(line)), None)
+        if index is None:
+            skipped += 1
+            continue
+        match = _SRT_TIME.search(lines[index])
+        h, m, s = (int(match.group(i)) for i in range(1, 4))
+        body = " ".join(line.strip() for line in lines[index + 1:]).strip()
+        if not body:
+            skipped += 1
+            continue
+        events.append(((h * 3600 + m * 60 + s) * 1000 + _fraction_ms(match.group(4)), body))
+    return events, skipped
+
+
+def _fraction_ms(digits: str) -> int:
+    return int(digits.ljust(3, "0")[:3])
+
+
+def is_liverecorder_ass(text: str) -> bool:
+    """LiveRecorderが出力したASS（Speech／Commentの2スタイル）か。他のASSはコメントとして読み込まない。"""
+    return bool(re.search(r"^Style:\s*Speech,", text, re.M) and re.search(r"^Style:\s*Comment,", text, re.M))
+
+
+def parse_liverecorder_ass(text: str) -> tuple[list[tuple[int, str]], int]:
+    """LiveRecorderのASSからコメントイベントだけを読む。発話・補完・隠しCommentは読まない。"""
+    events: list[tuple[int, str]] = []
+    skipped = 0
+    for raw in text.splitlines():
+        if not raw.startswith("Dialogue:"):
+            continue
+        fields = raw[len("Dialogue:"):].lstrip().split(",", 9)
+        if len(fields) < 10 or fields[3] != "Comment":
+            continue
+        match = _ASS_TIME.fullmatch(fields[1].strip())
+        if match is None:
+            skipped += 1
+            continue
+        h, m, s, cs = int(match.group(1)), int(match.group(2)), int(match.group(3)), match.group(4)
+        body = _ASS_TAG.sub("", fields[9]).replace("\\N", " ").replace("\\n", " ").strip()
+        if not body:
+            skipped += 1
+            continue
+        events.append(((h * 3600 + m * 60 + s) * 1000 + int(cs.ljust(2, "0")[:2]) * 10, body))
+    return events, skipped
+
+
+def _identity_key(path: Path) -> str:
+    return hashlib.sha1(os.path.normcase(str(path)).encode("utf-8")).hexdigest()[:16]
+
+
+def _safe_name(value: str) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", value).strip(" .")
+    return cleaned[:60] or UNASSIGNED_DIRECTORY
+
+
+# ------------------------------------------------------------------ サービス
+class ExternalVideos:
+    def __init__(
+        self, engine, settings: dict, recording_root: Path, subtitles, voices, events, *,
+        probe_fn=None,
+    ):
+        self.engine = engine
+        self.settings = settings
+        self.recording_root = recording_root
+        self.subtitles = subtitles
+        self.voices = voices
+        self.events = events
+        self.probe_fn = probe_fn  # (path) -> 長さms | None。試験で差し替える
+        self._lock = threading.Lock()
+        self._job: dict | None = None
+
+    # -------------------------------------------------------------- 共通
+    def zone(self) -> ZoneInfo:
+        try:
+            return ZoneInfo(self.settings["web"]["display_timezone"])
+        except (KeyError, ValueError, OSError):
+            return ZoneInfo("UTC")
+
+    def _notify(self) -> None:
+        try:
+            self.events.notify("speech", "dashboard", "recordings")
+        except Exception:
+            logger.debug("external video notify failed", exc_info=True)
+
+    def _probe_duration(self, path: Path) -> int | None:
+        if self.probe_fn is not None:
+            return self.probe_fn(path)
+        tools = MediaTools.resolve(self.settings["paths"]["ffmpeg_bin"])
+        _codec, _fmt, duration = tools.probe(path, 20.0)
+        return duration
+
+    def _profile_names(self) -> dict[str, str]:
+        with self.engine.connect() as connection:
+            return {row.id: row.name for row in connection.execute(sa.select(speaker_profiles.c.id, speaker_profiles.c.name))}
+
+    # -------------------------------------------------------------- 走査
+    def scan(self, folder: str, *, recursive: bool, storage_mode: str) -> dict:
+        if storage_mode not in (STORAGE_MANAGED, STORAGE_REFERENCE):
+            raise ExternalVideoError(422, "保存方式が不正です")
+        try:
+            root = checked_local_path(Path(folder))
+        except (OSError, ValueError) as exc:
+            raise ExternalVideoError(422, "フォルダはローカルの絶対パスで指定してください（UNCや再解析ポイントは使えません）") from exc
+        if not root.is_dir():
+            raise ExternalVideoError(404, "フォルダが見つかりません")
+        paths: list[Path] = []
+        truncated = False
+        walker = os.walk(root) if recursive else [(str(root), [], [p.name for p in root.iterdir() if p.is_file()])]
+        for current, dirs, files in walker:
+            dirs.sort()
+            for name in sorted(files):
+                if Path(name).suffix.lower() in VIDEO_EXTENSIONS and not name.startswith("."):
+                    paths.append(Path(current) / name)
+                    if len(paths) >= SCAN_LIMIT:
+                        truncated = True
+                        break
+            if truncated:
+                break
+        items = [self.inspect(path, storage_mode=storage_mode) for path in paths]
+        free = None
+        try:
+            free = shutil.disk_usage(self.recording_root).free
+        except OSError:
+            pass
+        return {
+            "folder": str(root), "recursive": recursive, "storage_mode": storage_mode, "items": items,
+            "truncated": truncated, "free_bytes": free,
+            "reserve_bytes": int(float(self.settings["storage"]["min_free_gib"]) * 1024**3),
+        }
+
+    def inspect(self, path: Path, *, storage_mode: str) -> dict:
+        """1本の動画について、取り込み前の確認事項（同名コメント・既存字幕・重複・出力衝突・遮断理由）を集める。"""
+        zone = self.zone()
+        item: dict = {
+            "id": _identity_key(path), "path": str(path), "name": path.name, "size": 0,
+            "air_date": None, "air_date_known": False, "comment_source": None,
+            "existing_subtitles": [], "duplicates": [], "collision": False, "blockers": [], "warnings": [],
+        }
+        try:
+            checked = checked_local_path(path)
+            info = checked.stat()
+            identity = file_identity(checked)
+        except FileNotFoundError:
+            item["blockers"].append("動画が見つかりません")
+            return item
+        except (OSError, ValueError):
+            item["blockers"].append("動画を確認できません（再解析ポイント・リンク数2以上・ローカル以外のパスは取り込めません）")
+            return item
+        item["size"] = info.st_size
+        if info.st_size <= 0:
+            item["blockers"].append("動画が空です")
+        parsed = parse_air_date(path.stem, zone)
+        if parsed is not None:
+            item["air_date"] = parsed.astimezone(zone).strftime("%Y-%m-%dT%H:%M")
+            item["air_date_known"] = True
+        else:
+            item["warnings"].append("配信日がファイル名から分かりません（日付不明として取り込みます。更新日時は使いません）")
+        if storage_mode == STORAGE_REFERENCE:
+            try:
+                require_ntfs(checked)
+            except (OSError, ValueError):
+                item["blockers"].append(REFERENCE_REQUIRES_NTFS)
+        source, subtitles_found, collision = self._companions(checked, storage_mode)
+        item["comment_source"], item["existing_subtitles"], item["collision"] = source, subtitles_found, collision
+        if collision:
+            item["warnings"].append(
+                "動画と同じ名前のASSが既にあるため、字幕は公開されません（既存の字幕は変更しません）。"
+                "管理コピーで取り込むと公開できます"
+            )
+        item["duplicates"] = self._duplicates(checked, identity, info.st_size)
+        if any(entry["exact"] for entry in item["duplicates"]):
+            item["blockers"].append("この動画は取り込み済みです")
+        return item
+
+    def _companions(self, video: Path, storage_mode: str) -> tuple[dict | None, list[str], bool]:
+        stem = video.stem
+        folder = video.parent
+        source = None
+        others: list[str] = []
+        try:
+            siblings = {p.name.casefold(): p for p in folder.iterdir() if p.is_file()}
+        except OSError:
+            return None, [], False
+        for suffix in _COMMENT_SRT_SUFFIXES:
+            hit = siblings.get((stem + suffix).casefold())
+            if hit is not None:
+                source = self._comment_source(hit, "srt")
+                break
+        if source is None:
+            for suffix in _ASS_SUFFIXES:
+                hit = siblings.get((stem + suffix).casefold())
+                if hit is not None:
+                    source = self._comment_source(hit, "ass")
+                    if source is not None:
+                        break
+        prefix = stem.casefold()
+        for lowered, found in siblings.items():
+            if lowered.startswith(prefix) and found.suffix.lower() in SUBTITLE_EXTENSIONS:
+                if source is None or found != Path(source["path"]):
+                    others.append(found.name)
+        collision = storage_mode == STORAGE_REFERENCE and (stem + ".ass").casefold() in siblings
+        return source, sorted(others), collision
+
+    def _comment_source(self, path: Path, kind: str) -> dict | None:
+        try:
+            text, note = read_text_file(path)
+        except (OSError, ExternalVideoError):
+            return None
+        if kind == "ass":
+            if not is_liverecorder_ass(text):
+                return None
+            events, skipped = parse_liverecorder_ass(text)
+        else:
+            events, skipped = parse_comment_srt(text)
+        if not events:
+            return None
+        return {
+            "path": str(path), "name": path.name, "kind": kind, "count": len(events), "skipped": skipped,
+            "note": note,
+        }
+
+    def _duplicates(self, video: Path, identity: tuple[int, int], size: int) -> list[dict]:
+        found: list[dict] = []
+        key = os.path.normcase(str(video))
+        with self.engine.connect() as connection:
+            rows = connection.execute(
+                sa.select(segments.c.session_id, segments.c.path, segments.c.volume_id, segments.c.file_id,
+                          segments.c.size_bytes, sessions.c.source_path, sessions.c.origin)
+                .select_from(segments.join(sessions, segments.c.session_id == sessions.c.id))
+                .where(segments.c.state == "valid")
+            ).all()
+        for row in rows:
+            exact = (
+                (row.volume_id, row.file_id) == (str(identity[0]), str(identity[1]))
+                or (row.path and os.path.normcase(row.path) == key)
+                or (row.source_path and os.path.normcase(row.source_path) == key)
+            )
+            same_name = (
+                row.origin == EXTERNAL_ORIGIN and row.path and Path(row.path).name.casefold() == video.name.casefold()
+                and row.size_bytes == size
+            )
+            if exact or same_name:
+                found.append({"session_id": row.session_id, "exact": bool(exact)})
+        return found
+
+    # -------------------------------------------------------------- 取り込み
+    def start_import(self, items: list[dict], *, storage_mode: str) -> dict:
+        if storage_mode not in (STORAGE_MANAGED, STORAGE_REFERENCE):
+            raise ExternalVideoError(422, "保存方式が不正です")
+        if not items or len(items) > SCAN_LIMIT:
+            raise ExternalVideoError(422, "取り込む動画を選んでください")
+        with self._lock:
+            if self._job is not None and self._job["state"] == "running":
+                raise ExternalVideoError(409, "別の取り込みを実行中です")
+            job = {
+                "id": uuid4().hex, "state": "running", "storage_mode": storage_mode, "total": len(items), "done": 0,
+                "results": [], "cancel": False, "started_at": datetime.now(UTC).isoformat(),
+            }
+            self._job = job
+        thread = threading.Thread(target=self._run_import, args=(job, items), name="external-import", daemon=True)
+        thread.start()
+        return self.job_status()
+
+    def cancel_import(self) -> dict:
+        with self._lock:
+            if self._job is not None and self._job["state"] == "running":
+                self._job["cancel"] = True
+        return self.job_status()
+
+    def job_status(self) -> dict:
+        with self._lock:
+            job = self._job
+            if job is None:
+                return {"state": "idle"}
+            return {k: (list(v) if isinstance(v, list) else v) for k, v in job.items() if k != "cancel"}
+
+    def wait_idle(self, timeout: float = 30.0) -> None:
+        """試験用。取り込み処理の完了を待つ。"""
+        deadline = threading.Event()
+        for _ in range(int(timeout * 20)):
+            if self.job_status().get("state") != "running":
+                return
+            deadline.wait(0.05)
+
+    def _run_import(self, job: dict, items: list[dict]) -> None:
+        try:
+            for entry in items:
+                if job["cancel"]:
+                    result = {"path": entry.get("path"), "state": "skipped", "reason": "取り込みを中止しました"}
+                else:
+                    result = self._import_one(entry, job["storage_mode"])
+                with self._lock:
+                    job["results"].append(result)
+                    job["done"] += 1
+            with self._lock:
+                job["state"] = "cancelled" if job["cancel"] else "completed"
+        except Exception:
+            logger.exception("external import failed")
+            with self._lock:
+                job["state"] = "failed"
+        finally:
+            self._notify()
+
+    def import_now(self, entry: dict, storage_mode: str) -> dict:
+        """試験・内部用。1本を同期で取り込む。"""
+        return self._import_one(entry, storage_mode)
+
+    def _import_one(self, entry: dict, storage_mode: str) -> dict:
+        raw = entry.get("path")
+        result = {"path": raw, "state": "failed", "reason": ""}
+        try:
+            if not isinstance(raw, str) or Path(raw).suffix.lower() not in VIDEO_EXTENSIONS:
+                raise ExternalVideoError(422, "動画ファイルではありません")
+            path = Path(raw)
+            item = self.inspect(path, storage_mode=storage_mode)  # 画面の値は信用せず、サーバー側で確認し直す
+            if item["blockers"]:
+                raise ExternalVideoError(409, item["blockers"][0])
+            if item["collision"] and not entry.get("accept_collision"):
+                raise ExternalVideoError(409, "動画と同じ名前のASSが既にあります。確認のうえ取り込む場合は出力衝突を承諾してください")
+            profile_id = entry.get("profile_id") or None
+            if profile_id is not None:
+                with self.engine.connect() as connection:
+                    if connection.scalar(sa.select(speaker_profiles.c.id).where(speaker_profiles.c.id == profile_id)) is None:
+                        raise ExternalVideoError(422, "指定した配信者が見つかりません")
+            air = self._anchor(entry, item)
+            sync_offset = int(entry.get("sync_offset_ms") or 0)
+            if abs(sync_offset) > 24 * 3600 * 1000:
+                raise ExternalVideoError(422, "コメントの補正値が範囲外です")
+            basis = entry.get("comment_basis") or COMMENT_BASIS_VIDEO
+            if basis not in (COMMENT_BASIS_VIDEO, COMMENT_BASIS_UNSYNCED):
+                raise ExternalVideoError(422, "コメントの時刻基準が不正です")
+            events, comment_note = self._load_comments(item.get("comment_source"), bool(entry.get("import_comments", True)))
+            session_id = self._register(
+                path, item, air, profile_id=profile_id, storage_mode=storage_mode, events=events,
+                sync_offset=sync_offset, basis=basis, title=(str(entry.get("title") or "").strip()[:200] or path.stem),
+            )
+            result.update(state="done", session_id=session_id, reason=comment_note or "")
+            self.subtitles.enqueue_session(session_id)
+        except ExternalVideoError as exc:
+            result["reason"] = exc.message
+        except (OSError, ValueError, sa.exc.SQLAlchemyError) as exc:
+            logger.warning("external import failed path=%s", raw, exc_info=True)
+            from .files import file_failure_reason
+
+            result["reason"] = file_failure_reason(exc, action="取り込め")
+        return result
+
+    def _anchor(self, entry: dict, item: dict) -> tuple[datetime, bool]:
+        """配信日時（UTC）と、それが確かか。不明なら取り込み時刻を置き、日付不明として扱う。"""
+        override = (entry.get("air_date") or "").strip()
+        zone = self.zone()
+        if override:
+            return parse_user_date(override, zone), True
+        if item["air_date_known"]:
+            return parse_user_date(item["air_date"], zone), True
+        return datetime.now(UTC), False
+
+    def _load_comments(self, source: dict | None, wanted: bool) -> tuple[list[tuple[int, str]], str | None]:
+        if not wanted or not source:
+            return [], None
+        text, note = read_text_file(Path(source["path"]))
+        events = parse_comment_srt(text)[0] if source["kind"] == "srt" else parse_liverecorder_ass(text)[0]
+        return events[:COMMENT_LIMIT], note
+
+    def _register(
+        self, path: Path, item: dict, air: tuple[datetime, bool], *, profile_id, storage_mode, events, sync_offset,
+        basis, title,
+    ) -> str:
+        anchor, known = air
+        checked = checked_local_path(path)
+        before = checked.stat()
+        identity = file_identity(checked)
+        copy_path: Path | None = None
+        if storage_mode == STORAGE_MANAGED:
+            copy_path = self._copy_into_root(checked, before, profile_id, anchor if known else None)
+            media_path = copy_path
+        else:
+            require_ntfs(checked)
+            media_path = checked
+        try:
+            media_id = file_identity(media_path)
+            duration = self._probe_duration(media_path)
+            session_id, segment_id = str(uuid4()), str(uuid4())
+            now = datetime.now(UTC)
+            now_iso = now.isoformat()
+            anchor_iso = anchor.isoformat()
+            unsynced = bool(events) and basis == COMMENT_BASIS_UNSYNCED
+            rows = []
+            for index, (start_ms, body) in enumerate(events, start=1):
+                instant = UNSYNCED_INSTANT if unsynced else (anchor + timedelta(milliseconds=start_ms)).isoformat()
+                rows.append({
+                    "session_id": session_id, "event_id": f"external-{index:06d}-{start_ms}", "posted_at": instant,
+                    "received_at": instant, "author": EXTERNAL_RAW_AUTHOR, "body": body, "is_anonymous": False,
+                    "recording_offset_ms": start_ms, "saved_at": now_iso,
+                })
+            with self.engine.begin() as connection:
+                connection.execute(sessions.insert().values(
+                    id=session_id, broadcast_id=None, started_at=anchor_iso, ended_at=now_iso, recording_state="valid",
+                    comment_state="unsynced" if unsynced else "complete", mode="external", origin=EXTERNAL_ORIGIN,
+                    storage_mode=storage_mode, speaker_profile_id=profile_id, started_at_known=known,
+                    source_path=str(checked), external_title=title, converged_at=now_iso,
+                    comment_received=len(rows), comment_saved=len(rows),
+                ))
+                connection.execute(segments.insert().values(
+                    id=segment_id, session_id=session_id, state="valid", temporary_path=None, path=str(media_path),
+                    volume_id=str(media_id[0]), file_id=str(media_id[1]), duration_ms=duration, started_at=anchor_iso,
+                    sync_method="external", size_bytes=media_path.stat().st_size, raw_retained=False, segment_no=1,
+                    sync_offset_ms=sync_offset, video_saved_at=now_iso,
+                ))
+                if rows:
+                    connection.execute(comments.insert(), rows)
+            if file_identity(checked) != identity:
+                logger.warning("external source changed while registering")
+            return session_id
+        except BaseException:
+            if copy_path is not None:
+                self._discard_copy(copy_path)
+            raise
+
+    def _copy_into_root(self, source: Path, before, profile_id, anchor: datetime | None) -> Path:
+        root = checked_local_path(self.recording_root)
+        require_ntfs(root)
+        reserve = int(float(self.settings["storage"]["min_free_gib"]) * 1024**3)
+        if shutil.disk_usage(root).free < before.st_size + reserve:
+            raise ExternalVideoError(507, "録画先の空き容量が足りません")
+        owner = UNASSIGNED_DIRECTORY
+        if profile_id:
+            owner = _safe_name(self._profile_names().get(profile_id, UNASSIGNED_DIRECTORY))
+        zone = self.zone()
+        day = anchor.astimezone(zone).strftime("%Y-%m-%d") if anchor is not None else UNDATED_DIRECTORY
+        directory = root / MANAGED_DIRECTORY / owner / day
+        directory.mkdir(parents=True, exist_ok=True)
+        directory = checked_local_path(directory)
+        part = directory / f".{uuid4().hex}.part"
+        try:
+            with source.open("rb") as reader, part.open("xb") as writer:
+                while chunk := reader.read(COPY_CHUNK):
+                    writer.write(chunk)
+                writer.flush()
+                os.fsync(writer.fileno())
+            after = source.stat()
+            if part.stat().st_size != before.st_size or (after.st_size, after.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
+                raise ExternalVideoError(409, "コピー中に元の動画が変更されました。取り込み直してください")
+            identity = file_identity(part)
+            for number in range(1, 1000):
+                name = source.name if number == 1 else f"{source.stem} ({number}){source.suffix}"
+                target = directory / name
+                if target.exists():
+                    continue
+                try:
+                    publish_new(part, target, expected_id=identity)
+                    return target
+                except FileExistsError:
+                    continue
+            raise ExternalVideoError(409, "管理コピーの保存名を決められません")
+        except BaseException:
+            try:
+                if part.exists():
+                    remove_owned(part, file_identity(part))
+            except (OSError, ValueError):
+                logger.warning("external copy cleanup failed", exc_info=True)
+            raise
+
+    def _discard_copy(self, copy_path: Path) -> None:
+        try:
+            remove_owned(copy_path, file_identity(copy_path))
+            _rmdir_if_empty(copy_path.parent)
+        except (OSError, ValueError):
+            logger.warning("external copy cleanup failed", exc_info=True)
+
+    # -------------------------------------------------------------- 削除・登録解除
+    def remove(self, session_id: str, *, mode: str, keep_subtitles: bool = False) -> dict:
+        """参照＝登録解除（原本は削除しない）、管理コピー＝コピーと生成字幕を含めて削除。"""
+        if mode not in ("unregister", "delete_copy"):
+            raise ExternalVideoError(422, "削除方法が不正です")
+        with session_work_lock(session_id):
+            if not reconcile_subtitle_replacements(self.engine, session_id):
+                raise ExternalVideoError(409, subtitle_hold_message(
+                    self.engine, session_id, "字幕置換の状態を照合できないため削除を保留しています",
+                ))
+            with self.engine.connect() as connection:
+                sess = connection.execute(sa.select(sessions).where(sessions.c.id == session_id)).first()
+                if sess is None or sess.origin != EXTERNAL_ORIGIN:
+                    raise ExternalVideoError(404, "外部動画が見つかりません")
+                segs = connection.execute(sa.select(segments).where(segments.c.session_id == session_id)).all()
+            if (mode == "unregister") != (sess.storage_mode == STORAGE_REFERENCE):
+                raise ExternalVideoError(
+                    422, "参照登録は登録解除、管理コピーは「管理コピーを含めて削除」を使ってください",
+                )
+            busy = {"pending", "running", "publishing"}
+            if any(seg.speech_state in busy or seg.ass_state in busy for seg in segs):
+                raise ExternalVideoError(409, "字幕の生成中は削除できません。完了または中止してから実行してください")
+            columns = [("srt_path", "srt_volume_id", "srt_file_id"), ("speech_path", "speech_volume_id", "speech_file_id"),
+                       ("ass_path", "ass_volume_id", "ass_file_id")]
+            if sess.storage_mode == STORAGE_MANAGED:
+                columns.insert(0, ("path", "volume_id", "file_id"))
+            elif keep_subtitles:
+                columns = []
+            targets: list[tuple[Path, tuple[int, int]]] = []
+            for seg in segs:
+                for path_col, vol_col, fid_col in columns:
+                    raw = getattr(seg, path_col)
+                    if not raw:
+                        continue
+                    target = checked_local_path(Path(raw))
+                    if not volume_mounted(target):
+                        raise ExternalVideoError(409, "保存先ドライブが接続されていないため削除できません")
+                    try:
+                        actual = file_identity(target)
+                    except FileNotFoundError:
+                        continue
+                    expected = (getattr(seg, vol_col), getattr(seg, fid_col))
+                    if not all(expected) or actual != (int(expected[0]), int(expected[1])):
+                        raise ExternalVideoError(409, f"ファイルの所有世代を確認できないため削除しません: {target.name}")
+                    targets.append((target, actual))
+            removed = 0
+            for target, identity in targets:
+                remove_owned(target, identity)
+                removed += 1
+            with self.engine.begin() as connection:
+                connection.execute(collection_gaps.delete().where(collection_gaps.c.session_id == session_id))
+                connection.execute(comments.delete().where(comments.c.session_id == session_id))
+                connection.execute(segments.delete().where(segments.c.session_id == session_id))
+                connection.execute(sessions.delete().where(sessions.c.id == session_id))
+            if sess.storage_mode == STORAGE_MANAGED:
+                for target, _identity in targets[:1]:
+                    _rmdir_if_empty(target.parent)
+                    _rmdir_if_empty(target.parent.parent)
+        self._notify()
+        return {"session_id": session_id, "removed_files": removed, "mode": mode}
+
+    # -------------------------------------------------------------- 一括再生成（配信者単位）
+    CONDITIONS = ("standard_only", "skipped", "stale_profile")
+
+    def regeneration_plan(self, profile_id: str, condition: str, *, include_manual: bool = False) -> dict:
+        """対象と除外理由。開始前に示し、開始時に世代・配信者ID・プロファイル版を固定する。"""
+        if condition not in self.CONDITIONS:
+            raise ExternalVideoError(422, "条件が不正です")
+        with self.engine.connect() as connection:
+            profile = connection.execute(sa.select(speaker_profiles).where(speaker_profiles.c.id == profile_id)).first()
+            if profile is None:
+                raise ExternalVideoError(404, "配信者が見つかりません")
+            rows = connection.execute(
+                sa.select(segments, sessions.c.origin, sessions.c.ended_at, sessions.c.recording_state,
+                          sessions.c.external_title, sessions.c.started_at.label("session_started"),
+                          streamers.c.display_name, broadcasts.c.title.label("broadcast_title"))
+                .select_from(
+                    segments.join(sessions, segments.c.session_id == sessions.c.id)
+                    .outerjoin(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
+                    .outerjoin(streamers, broadcasts.c.streamer_id == streamers.c.id)
+                )
+                .where(
+                    segments.c.state == "valid",
+                    sa.or_(
+                        sa.and_(sessions.c.origin == EXTERNAL_ORIGIN, sessions.c.speaker_profile_id == profile_id),
+                        sa.and_(sessions.c.origin != EXTERNAL_ORIGIN, streamers.c.speaker_profile_id == profile_id),
+                    ),
+                ).order_by(sessions.c.started_at.desc(), segments.c.segment_no)
+            ).all()
+        targets: list[dict] = []
+        excluded: list[dict] = []
+        for row in rows:
+            label = row.external_title or row.broadcast_title or row.id
+            published = _snapshot(row.ass_published_snapshot_json)
+            manual = row.ass_kind == "extended" and published.get("selection_mode") != "auto"
+            reason = self._exclusion(row, condition, profile, published, manual, include_manual)
+            entry = {
+                "segment_id": row.id, "session_id": row.session_id, "title": label, "origin": row.origin,
+                "manual": manual,
+            }
+            if reason:
+                excluded.append({**entry, "reason": reason})
+            else:
+                targets.append({
+                    **entry,
+                    "speech_generation": speech_generation(row),
+                    "overwrite_generation": extended_ass_generation(row),
+                    "profile_version": profile.version,
+                })
+        return {
+            "profile_id": profile_id, "profile_name": profile.name, "profile_version": profile.version,
+            "condition": condition, "include_manual": include_manual, "targets": targets, "excluded": excluded,
+        }
+
+    def _exclusion(self, row, condition, profile, published, manual, include_manual) -> str | None:
+        if row.ended_at is None or row.recording_state == "active":
+            return "録画中です"
+        if row.ass_state in ("pending", "running") or row.speech_state in ("pending", "running", None):
+            return "字幕を処理中です"
+        if row.speech_state != "completed" or not row.speech_cue_count:
+            return "確定した発話がありません"
+        if not row.path:
+            return "動画の所有情報がありません"
+        try:
+            if not volume_mounted(Path(row.path)) or file_identity(Path(row.path)) != (int(row.volume_id), int(row.file_id)):
+                return "動画を照合できません（移動・差し替え・未接続）"
+        except (OSError, TypeError, ValueError):
+            return "動画を照合できません（移動・差し替え・未接続）"
+        if manual and not include_manual:
+            return "手動で選んだ版は対象外です"
+        if condition == "standard_only":
+            if row.ass_kind != "standard" or not row.ass_path:
+                return "標準ASSのみの区間ではありません"
+        elif condition == "skipped":
+            if not (row.ass_state == "blocked" and row.ass_attempt_kind == "extended"):
+                return "自動選択を見送った区間ではありません"
+        elif condition == "stale_profile":
+            snapshot_version = published.get("profile_version")
+            if row.ass_kind != "extended" or published.get("selection_mode") != "auto" or snapshot_version == profile.version:
+                return "現在と異なるプロファイル版で生成した自動版ではありません"
+        try:
+            state = self.voices.segment_state(row.id)
+        except Exception:
+            return "配信者の照合状態を確認できません"
+        if state["status"]["state"] != "ready":
+            return "配信者の登録が不足しています"
+        if state["profile_id"] != profile.id or state["generation"] != speech_generation(row):
+            return "配信者または字幕世代が一致しません"
+        return None
+
+    def start_regeneration(self, profile_id: str, condition: str, *, include_manual: bool = False,
+                           confirm_overwrite_manual: bool = False) -> dict:
+        if include_manual and not confirm_overwrite_manual:
+            raise ExternalVideoError(422, "手動版を含める場合は、手動版への上書きを確認してください")
+        plan = self.regeneration_plan(profile_id, condition, include_manual=include_manual)
+        accepted, skipped = [], []
+        for target in plan["targets"]:
+            try:
+                self.subtitles.request_extended_ass(
+                    target["segment_id"], speech_generation_id=target["speech_generation"],
+                    auto_select={
+                        "profile_id": profile_id, "profile_version": target["profile_version"],
+                        "overwrite_generation": target["overwrite_generation"],
+                    },
+                )
+                accepted.append(target["segment_id"])
+            except (RuntimeError, LookupError, ValueError) as exc:
+                skipped.append({"segment_id": target["segment_id"], "title": target["title"], "reason": str(exc)})
+        return {"accepted": accepted, "skipped": skipped, "excluded": plan["excluded"]}
+
+
+def _snapshot(raw: str | None) -> dict:
+    try:
+        value = json.loads(raw) if raw else {}
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _rmdir_if_empty(path: Path) -> None:
+    try:
+        if path.parent != path and path.is_dir() and not any(path.iterdir()):
+            path.rmdir()
+    except OSError:
+        pass

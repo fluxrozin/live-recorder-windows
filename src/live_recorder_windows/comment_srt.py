@@ -240,8 +240,16 @@ def _clean_single_line(text: str | None) -> str:
     return " ".join(cleaned.split())
 
 
+# 外部動画のコメント。本文に投稿者表記を含む完成した行として取り込むため、表示時に表記を足さない。
+EXTERNAL_RAW_AUTHOR = "(外部取込)"
+# 外部動画のコメントの時刻の基準が不明なとき、コメントの受信時刻に置く値。どの動画の範囲にも入らない。
+UNSYNCED_INSTANT = "1970-01-01T00:00:00+00:00"
+
+
 def format_author_suffix(row) -> str:
     """要求§7.7の投稿者表記を返す（本文末尾に半角空白＋括弧で付す）。"""
+    if getattr(row, "author", None) == EXTERNAL_RAW_AUTHOR:
+        return ""
     is_anon = bool(getattr(row, "is_anonymous", False))
     anon_num = getattr(row, "anonymous_number", None)
     uid = _clean_single_line(getattr(row, "author_id", None))
@@ -284,6 +292,8 @@ def clean_comment_body(body: str | None) -> str:
 def format_comment_line(row) -> str:
     body = clean_comment_body(getattr(row, "body", ""))
     suffix = format_author_suffix(row)
+    if not suffix:
+        return body
     return f"{body} {suffix}" if body else suffix
 
 
@@ -450,7 +460,7 @@ COMMENT_DONE_STATES = ("complete", "empty")
 
 def segment_comment_state(state: str | None, *, in_file: bool, unsynced: bool = False) -> str:
     """録画一覧・詳細・タイムラインで共通の区間状態。SRT出力とは独立。"""
-    if state in ("active", "failed"):
+    if state in ("active", "failed", "unsynced"):
         return state
     if unsynced:
         return "unsynced"

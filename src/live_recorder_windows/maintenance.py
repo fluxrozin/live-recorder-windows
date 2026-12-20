@@ -26,8 +26,10 @@ import sqlalchemy as sa
 from .capture import ensure_broadcast, stored_broadcast
 from .comment_srt import assign_comments, render_assigned, segment_clock_from_row
 from .database import (
+    EXTERNAL_ORIGIN,
     KNOWN_PRIOR_REVISIONS,
     SCHEMA_REVISION,
+    STORAGE_REFERENCE,
     app_state,
     broadcasts,
     collection_gaps,
@@ -326,7 +328,8 @@ def run_retention_sweep(engine, control_dir: Path, settings: dict, *, active_ses
         return {"state": "held", "reason": reason, "deleted": 0, "deferred": 0}
     days = int(settings["storage"]["archive_retention_days"])
     deleted = deferred = 0
-    eligible = sessions.c.ended_at.is_not(None)
+    # 外部動画（利用者のHDD上の動画）は保持期間・容量の自動削除の対象にしない。
+    eligible = sa.and_(sessions.c.ended_at.is_not(None), sessions.c.origin != EXTERNAL_ORIGIN)
     try:
         _capacity_pressure(engine, settings)
     except (OSError, ValueError):
@@ -557,6 +560,8 @@ def delete_archive(
             sess = conn.execute(sa.select(sessions).where(sessions.c.id == session_id)).first()
             if sess is None:
                 raise LookupError("対象のセッションが見つかりません")
+            if sess.origin == EXTERNAL_ORIGIN:
+                raise RuntimeError("外部動画は録画の削除では消せません（登録解除または管理コピーの削除を使います）")
             segs = conn.execute(sa.select(segments).where(segments.c.session_id == session_id)).all()
             reason = _archive_delete_block_reason(control_dir, session_id in active_session_ids, sess.ended_at, [seg._mapping for seg in segs])
             if reason:
@@ -661,6 +666,9 @@ def _storage_snapshot(engine):
             c.srt_path, c.srt_volume_id, c.srt_file_id, c.srt_state, c.sync_offset_ms, c.timeline_shift_enabled,
             c.speech_path, c.speech_volume_id, c.speech_file_id, c.speech_export_state, c.transcript_generation,
             c.ass_path, c.ass_volume_id, c.ass_file_id,
+        ).where(
+            # 原本を参照する外部動画は録画先の外にあるため、保存先の照合対象にしない。
+            c.session_id.not_in(sa.select(sessions.c.id).where(sessions.c.storage_mode == STORAGE_REFERENCE)),
         ).order_by(c.session_id, c.segment_no)).all()
         operations = conn.execute(sa.select(app_state).where(
             app_state.c.key.startswith(REPLACEMENT_PREFIX, autoescape=True),

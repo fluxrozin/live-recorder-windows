@@ -21,11 +21,20 @@ import uuid
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import sqlalchemy as sa
 
-from .database import broadcasts, segments, sessions, speaker_profile_samples, speaker_profiles, streamers
+from .database import (
+    EXTERNAL_ORIGIN,
+    broadcasts,
+    segments,
+    sessions,
+    speaker_profile_samples,
+    speaker_profiles,
+    streamers,
+)
 from .extended_ass_audio import evaluate_sample_quality, l2_normalize
 from .files import checked_local_path, file_identity, session_work_lock
 from .logs import stored_reason
@@ -388,12 +397,18 @@ class VoiceProfiles:
     def _account_of_session(self, connection, session_id: str):
         """録画のアカウント（登録中・未アーカイブの streamers 行）と録画の行。"""
         recorded = connection.execute(
-            sa.select(sessions.c.ended_at, sessions.c.recording_state, broadcasts.c.platform, broadcasts.c.account)
-            .select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id))
+            sa.select(
+                sessions.c.ended_at, sessions.c.recording_state, sessions.c.origin, sessions.c.speaker_profile_id,
+                broadcasts.c.platform, broadcasts.c.account,
+            )
+            .select_from(sessions.outerjoin(broadcasts, sessions.c.broadcast_id == broadcasts.c.id))
             .where(sessions.c.id == session_id)
         ).first()
         if recorded is None:
             raise VoiceError(404, "録画が見つかりません")
+        if recorded.origin == EXTERNAL_ORIGIN:
+            # 外部動画は架空のアカウントを持たない。利用者が直接指定した配信者を、録画のアカウントと同じ形で返す。
+            return recorded, SimpleNamespace(id=None, speaker_profile_id=recorded.speaker_profile_id)
         account = connection.execute(sa.select(streamers).where(
             streamers.c.platform == recorded.platform, streamers.c.normalized_id == recorded.account,
             streamers.c.registered.is_(True), streamers.c.archived_at.is_(None),
@@ -469,6 +484,9 @@ class VoiceProfiles:
             with self.engine.begin() as connection:
                 connection.exec_driver_sql("PRAGMA secure_delete=ON")
                 connection.execute(streamers.update().where(streamers.c.speaker_profile_id == profile_id).values(
+                    speaker_profile_id=None,
+                ))
+                connection.execute(sessions.update().where(sessions.c.speaker_profile_id == profile_id).values(
                     speaker_profile_id=None,
                 ))
                 connection.execute(speaker_profile_samples.delete().where(
@@ -560,6 +578,8 @@ class VoiceProfiles:
         if recorded.ended_at is None and recorded.recording_state == "active":
             raise VoiceError(409, "録画中は実行できません")
         if account is None or account.speaker_profile_id is None:
+            if recorded.origin == EXTERNAL_ORIGIN:
+                raise VoiceError(409, "この外部動画には配信者が指定されていません")
             raise VoiceError(409, "この録画のアカウントは配信者に結び付いていません")
         profile = self._require_profile(connection, account.speaker_profile_id)
         return seg, account, profile

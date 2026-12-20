@@ -6,8 +6,13 @@ from alembic.config import Config
 
 from .files import checked_local_path
 
-SCHEMA_REVISION = "0013"
-KNOWN_PRIOR_REVISIONS = {"0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0010", "0011", "0012"}
+SCHEMA_REVISION = "0014"
+KNOWN_PRIOR_REVISIONS = {"0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0010", "0011", "0012", "0013"}
+
+# 外部動画（利用者が取り込んだ過去の動画）の由来と保存方式。
+EXTERNAL_ORIGIN = "external"
+STORAGE_MANAGED = "managed"
+STORAGE_REFERENCE = "reference"
 
 metadata = sa.MetaData()
 
@@ -101,7 +106,8 @@ broadcasts = sa.Table(
 sessions = sa.Table(
     "sessions", metadata,
     sa.Column("id", sa.String, primary_key=True),
-    sa.Column("broadcast_id", sa.ForeignKey("broadcasts.id"), nullable=False),
+    # 外部動画（origin='external'）は録画ではないため放送を持たない。
+    sa.Column("broadcast_id", sa.ForeignKey("broadcasts.id")),
     sa.Column("started_at", sa.String, nullable=False),
     sa.Column("ended_at", sa.String),
     sa.Column("recording_state", sa.String, nullable=False),
@@ -124,14 +130,30 @@ sessions = sa.Table(
     sa.Column("naming_directory", sa.String),
     sa.Column("naming_stem", sa.String),
     sa.Column("filename_disambiguator", sa.String),
+    # 由来。'recording'＝通常録画、'external'＝取り込んだ外部動画。
+    sa.Column("origin", sa.String, nullable=False, server_default="recording"),
+    # 外部動画の保存方式。'managed'＝録画先へ複製した管理コピー、'reference'＝原本を参照（NTFSローカルのみ）。
+    sa.Column("storage_mode", sa.String),
+    # 外部動画で利用者が直接指定した配信者プロファイル。架空のアカウント（streamers行）は作らない。
+    sa.Column("speaker_profile_id", sa.ForeignKey("speaker_profiles.id", ondelete="SET NULL")),
+    # 外部動画の配信日時が確かか。偽のとき started_at は取り込み時刻で、更新日時を配信日時として扱わない。
+    sa.Column("started_at_known", sa.Boolean, nullable=False, server_default=sa.true()),
+    sa.Column("source_path", sa.String),
+    sa.Column("external_title", sa.String),
+    sa.Index("ix_sessions_origin", "origin"),
 )
+
+# 録画の一覧・詳細で、外部動画（放送を持たない）も同じ列として読むための式。外部動画のサービスは 'external'。
+SESSION_PLATFORM = sa.func.coalesce(broadcasts.c.platform, EXTERNAL_ORIGIN).label("platform")
+SESSION_ACCOUNT = sa.func.coalesce(broadcasts.c.account, "").label("account")
+SESSION_TITLE = sa.func.coalesce(broadcasts.c.title, sessions.c.external_title, "").label("title")
 
 segments = sa.Table(
     "segments", metadata,
     sa.Column("id", sa.String, primary_key=True),
     sa.Column("session_id", sa.ForeignKey("sessions.id"), nullable=False),
     sa.Column("state", sa.String, nullable=False),
-    sa.Column("temporary_path", sa.String, nullable=False, unique=True),
+    sa.Column("temporary_path", sa.String, unique=True),
     sa.Column("candidate_path", sa.String, unique=True),
     sa.Column("path", sa.String, unique=True),
     sa.Column("volume_id", sa.String),
@@ -260,6 +282,26 @@ def verify_existing_schema(connection: sa.Connection) -> None:
         raise ValueError("既存DBの整合性を確認できません")
 
 
+def _upgrade_existing(engine: sa.Engine, config: Config) -> None:
+    """既存DBを最新へ上げる。表の再作成（batch）が親表を落とせるよう、外部キー検査は移行中だけ止め、終了時に全件を検査する。"""
+    with engine.connect() as connection:
+        connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+        connection.commit()  # トランザクション中は外部キー検査の切替が効かない
+        try:
+            before = len(connection.exec_driver_sql("PRAGMA foreign_key_check").all())
+            connection.commit()
+            with connection.begin():
+                config.attributes["connection"] = connection
+                command.upgrade(config, "head")
+                # 移行前から壊れていた参照は対象外。移行で増えた分だけを失敗にして、確定せず戻す。
+                if len(connection.exec_driver_sql("PRAGMA foreign_key_check").all()) > before:
+                    raise ValueError("既存DBの移行後に外部キーの整合性を確認できません")
+        finally:
+            connection.rollback()
+            connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+            connection.commit()
+
+
 def open_database(path: Path, timeout_ms: int) -> sa.Engine:
     path = checked_local_path(path)
     existed = path.exists()
@@ -277,9 +319,7 @@ def open_database(path: Path, timeout_ms: int) -> sa.Engine:
             with engine.connect() as connection:
                 versions = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all()
             if len(versions) == 1 and versions[0] in KNOWN_PRIOR_REVISIONS:
-                with engine.begin() as connection:
-                    config.attributes["connection"] = connection
-                    command.upgrade(config, "head")
+                _upgrade_existing(engine, config)
         with engine.connect() as connection:
             if existed:
                 verify_existing_schema(connection)

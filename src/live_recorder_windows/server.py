@@ -20,6 +20,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 from . import __version__, health, web
 from .database import open_database
+from .external_videos import ExternalVideos
 from .files import write_new
 from .logs import configure_file_logging, redact
 from .maintenance import (
@@ -230,6 +231,7 @@ class Service:
             migration_running=lambda: self.migrator.running,
         )
         self.subtitles.voices = self.voices
+        self.external = ExternalVideos(engine, settings, recording_root, self.subtitles, self.voices, self.events)
         self.code_revision = compute_code_revision()
         self.started_at_utc = datetime.now(UTC).isoformat()
         self.interrupted = self.recorder.recover_interrupted()

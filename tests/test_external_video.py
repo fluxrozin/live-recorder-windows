@@ -1,0 +1,520 @@
+"""外部動画（HDD上の過去配信動画）の取り込み・字幕処理・除外・削除・一括再生成。実音声・GPU・実データは使わない。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+import numpy as np
+import pytest
+import sqlalchemy as sa
+
+from live_recorder_windows import external_videos
+from live_recorder_windows.comment_srt import UNSYNCED_INSTANT
+from live_recorder_windows.database import (
+    SCHEMA_REVISION,
+    broadcasts,
+    comments,
+    open_database,
+    segments,
+    sessions,
+    speaker_profiles,
+    streamers,
+)
+from live_recorder_windows.extended_ass_worker import run_worker_pipeline
+from live_recorder_windows.external_videos import (
+    ExternalVideos,
+    parse_air_date,
+    parse_comment_srt,
+    parse_liverecorder_ass,
+)
+from live_recorder_windows.maintenance import delete_archive, run_retention_sweep
+from live_recorder_windows.migration import pending_count
+from test_extended_ass_stage2 import _make_service, _seed_segment
+from test_subtitle_cancel import _fake_media
+from test_voice_profiles import SEGMENT, SRT, _add_streamer, _Tools, _vector, _Worker
+
+NORMAL_SESSION = "a" * 32
+GAP = 65_000
+CUES = [{"start_ms": i * GAP + 1000, "end_ms": i * GAP + 5000, "text": f"発話{i}"} for i in range(5)]
+
+COMMENT_SRT = (
+    "1\n00:00:10,000 --> 00:00:13,000\nこんにちは\n\n"
+    "2\n00:01:05,500 --> 00:01:08,000\n二行目\n続き\n\n"
+)
+LIVERECORDER_ASS = """[Script Info]
+; 拡張ASS
+YCbCr Matrix: None
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize
+Style: Speech,Noto Sans JP,40
+Style: Comment,Noto Sans JP,28
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:04.00,Speech,,0,0,10,,旧版の発話
+Dialogue: 0,0:00:10.00,0:00:13.00,Comment,,0,0,40,,{\\an7}ASSのコメント\\N二行目
+Comment: 0,0:00:20.00,0:00:21.00,Speech,,0,0,10,,ORIG: 隠し
+Dialogue: 0,0:01:05.50,0:01:08.00,Comment,,0,0,40,,後ろのコメント
+"""
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    service, engine, recording = _make_service(tmp_path, 18431)
+    _video, generation, _ = _seed_segment(engine, recording, srt_text=SRT)
+    streamer_id = _add_streamer(engine)
+    worker = _Worker()
+    service.voices.worker_fn = worker
+    service.voices.tools_fn = _Tools
+    monkeypatch.setattr(service.models, "is_ready", lambda name: True)
+    profile = service.voices.create(None, streamer_id)
+    service.voices.register(SEGMENT, generation, list(range(1, 11)), profile)
+    other_streamer = _add_streamer(engine, account="other", name="配信者B")
+    thin = service.voices.create(None, other_streamer)  # サンプル不足（登録なし）
+    service.settings["subtitles"]["speech"]["speech_device"] = "cpu"
+    service.external.probe_fn = lambda _path: 340_000
+    _fake_media(monkeypatch)
+    hdd = tmp_path / "hdd"
+    hdd.mkdir()
+    try:
+        yield service, engine, recording, profile, thin, hdd
+    finally:
+        service.voices.stop()
+        engine.dispose()
+
+
+def _video(hdd: Path, name: str = "2026-12-20_配信A.mp4", data: bytes = b"video-bytes") -> Path:
+    path = hdd / name
+    path.write_bytes(data)
+    return path
+
+
+def _import(service, path: Path, mode: str, **entry) -> dict:
+    result = service.external.import_now({"path": str(path), **entry}, mode)
+    assert result["state"] == "done", result
+    return result
+
+
+def _session(engine, session_id: str):
+    with engine.connect() as connection:
+        sess = connection.execute(sa.select(sessions).where(sessions.c.id == session_id)).one()
+        seg = connection.execute(sa.select(segments).where(segments.c.session_id == session_id)).one()
+    return sess, seg
+
+
+def _segment(engine, segment_id: str):
+    with engine.connect() as connection:
+        return connection.execute(sa.select(segments).where(segments.c.id == segment_id)).one()
+
+
+def _process(service, seg_id: str, monkeypatch=None):
+    pipe = service.subtitles
+    pipe.transcribe_fn = lambda *_: ("completed", CUES, "")
+
+    def worker(video, request):
+        output = run_worker_pipeline(
+            video, request,
+            pyannote_fn=lambda *_: (np.ones(3400), np.zeros(3400), 100, []),
+            embed_fn=lambda _wav, _model, spans: {i: _vector(1) for i, *_ in spans},
+            reasr_fn=lambda *a, **kw: [],
+        )
+        return "ok", output, ""
+
+    pipe.extended_ass_worker_fn = worker
+    pipe._start_speech_or_wait(seg_id)
+    return _segment(service.engine, seg_id)
+
+
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+# ------------------------------------------------------------------ 解析
+def test_air_date_comes_from_the_file_name_only():
+    from zoneinfo import ZoneInfo
+
+    zone = ZoneInfo("Asia/Tokyo")
+    assert parse_air_date("2026-12-20_配信A", zone).astimezone(zone).strftime("%Y-%m-%d %H:%M") == "2026-12-20 00:00"
+    assert parse_air_date("20261220_2105_配信A", zone).astimezone(zone).strftime("%H:%M") == "21:05"
+    assert parse_air_date("配信A_最終回", zone) is None
+    assert parse_air_date("1234567890123", zone) is None  # 数字の羅列を日付と誤認しない
+
+
+def test_comment_parsers_read_comment_events_only():
+    events, skipped = parse_comment_srt(COMMENT_SRT + "壊れたブロック\n")
+    assert events == [(10_000, "こんにちは"), (65_500, "二行目 続き")] and skipped == 1
+    ass_events, _ = parse_liverecorder_ass(LIVERECORDER_ASS)
+    # 発話イベント・隠しCommentは読まず、{}タグと改行は整える
+    assert ass_events == [(10_000, "ASSのコメント 二行目"), (65_500, "後ろのコメント")]
+
+
+# ------------------------------------------------------------------ T01/T02/T04 同じ処理経路・拡張ASS
+def test_reference_import_runs_the_normal_pipeline_and_keeps_originals(env, monkeypatch):
+    service, engine, _recording, profile, _thin, hdd = env
+    video = _video(hdd)
+    comment_srt = hdd / "2026-12-20_配信A_comment.srt"
+    comment_srt.write_text(COMMENT_SRT, encoding="utf-8")
+    old_ass = hdd / "2026-12-20_配信A_extended.ass"
+    old_ass.write_text(LIVERECORDER_ASS, encoding="utf-8")
+    speech_srt = hdd / "2026-12-20_配信A_speech.srt"
+    speech_srt.write_text("1\n00:00:01,000 --> 00:00:03,000\n旧版の発話\n", encoding="utf-8")
+    before = {p: _sha(p) for p in (video, comment_srt, old_ass, speech_srt)}
+
+    item = service.external.inspect(video, storage_mode="reference")
+    assert item["comment_source"]["kind"] == "srt" and item["comment_source"]["count"] == 2  # コメントSRTを優先
+    assert {"2026-12-20_配信A_extended.ass", "2026-12-20_配信A_speech.srt"} == set(item["existing_subtitles"])
+    assert item["collision"] is False  # 動画名.ass は無い（_extended.ass は別名）
+
+    result = _import(service, video, "reference", profile_id=profile)
+    sess, seg = _session(engine, result["session_id"])
+    assert (sess.origin, sess.storage_mode, sess.mode, sess.broadcast_id) == ("external", "reference", "external", None)
+    assert sess.speaker_profile_id == profile and sess.started_at_known and seg.temporary_path is None
+    with engine.connect() as connection:
+        rows = connection.execute(sa.select(comments).where(comments.c.session_id == sess.id).order_by(comments.c.id)).all()
+        assert connection.scalar(sa.select(sa.func.count()).select_from(streamers)) == 2  # 架空のアカウントは作らない
+        assert connection.scalar(sa.select(sa.func.count()).select_from(broadcasts)) == 1
+    assert [(r.body, r.recording_offset_ms) for r in rows] == [("こんにちは", 10_000), ("二行目 続き", 65_500)]
+    assert rows[0].posted_at.startswith("2026-12-19T15:00:10")  # 2026-12-20 00:00 JST + 10秒
+
+    row = _process(service, seg.id)
+    assert row.speech_state == "completed" and row.ass_kind == "standard"
+    target = video.with_name(video.stem + ".ass")
+    assert Path(row.ass_path) == target and target.is_file()
+    assert "こんにちは" in target.read_text(encoding="utf-8-sig") and "旧版の発話" not in target.read_text(encoding="utf-8-sig")
+
+    # 同じ登録済みプロファイルで、通常の録画と同じ拡張ASSの自動生成まで進む（放送・コメントの有無に依存しない）
+    assert row.ass_state == "pending" and row.ass_attempt_kind == "extended"
+    assert service.subtitles._run_extended_ass_for_segment(seg.id)["ass_state"] == "completed"
+    published = _segment(engine, seg.id)
+    assert published.ass_kind == "extended" and json.loads(published.ass_published_snapshot_json)["selection_mode"] == "auto"
+    # 原本・入力コメント・既存字幕は読み取り専用（バイト単位で不変）
+    assert {p: _sha(p) for p in before} == before
+
+
+def test_extended_ass_with_unknown_account_and_no_comments(env, monkeypatch):
+    service, engine, _recording, profile, _thin, hdd = env
+    video = _video(hdd, "配信日不明.mp4")
+    result = _import(service, video, "managed", profile_id=profile)
+    sess, seg = _session(engine, result["session_id"])
+    assert sess.started_at_known is False  # ファイル名に日付が無い→更新日時を配信日にしない
+    assert sess.comment_state == "complete" and sess.comment_saved == 0
+    assert Path(seg.path).parent.name == "日付不明" and Path(seg.path) != video
+    row = _process(service, seg.id)
+    assert row.ass_attempt_kind == "extended" and row.ass_state == "pending"
+    assert service.subtitles._run_extended_ass_for_segment(seg.id)["ass_state"] == "completed"
+    assert _segment(engine, seg.id).ass_kind == "extended"
+    assert not video.with_name(video.stem + ".ass").exists()  # 管理コピーの字幕は録画先に置き、原本の隣に出さない
+
+
+def test_standard_ass_is_kept_when_the_registration_is_insufficient(env, monkeypatch):
+    service, engine, _recording, _profile, thin, hdd = env
+    video = _video(hdd)
+    unassigned = _import(service, _video(hdd, "未割当.mp4"), "reference")
+    result = _import(service, video, "reference", profile_id=thin)
+    for session_id in (unassigned["session_id"], result["session_id"]):
+        _sess, seg = _session(engine, session_id)
+        row = _process(service, seg.id)
+        # 登録不足・配信者なしでは拡張ASSを待機にせず、標準ASSを公開したまま残す
+        assert (row.ass_kind, row.ass_state, row.ass_attempt_kind) == ("standard", "completed", "standard")
+        assert Path(row.ass_path).is_file()
+    state = service.voices.segment_state(_session(engine, unassigned["session_id"])[1].id)
+    assert state["profile_id"] is None and state["status"]["state"] != "ready"
+
+
+def test_unsynced_comments_are_not_overlaid_on_speech(env):
+    service, engine, _recording, profile, _thin, hdd = env
+    video = _video(hdd)
+    (hdd / "2026-12-20_配信A_comment.srt").write_text(COMMENT_SRT, encoding="utf-8")
+    result = _import(service, video, "reference", profile_id=profile, comment_basis="unsynced")
+    sess, seg = _session(engine, result["session_id"])
+    assert sess.comment_state == "unsynced"
+    with engine.connect() as connection:
+        rows = connection.execute(sa.select(comments).where(comments.c.session_id == sess.id)).all()
+    assert {r.received_at for r in rows} == {UNSYNCED_INSTANT}
+    row = _process(service, seg.id)
+    text = Path(row.ass_path).read_text(encoding="utf-8-sig")
+    assert "こんにちは" not in text and "二行目" not in text and Path(row.ass_path).is_file()
+
+
+def test_uniform_sync_offset_shifts_comments(env):
+    service, engine, _recording, profile, _thin, hdd = env
+    video = _video(hdd)
+    (hdd / "2026-12-20_配信A_comment.srt").write_text(COMMENT_SRT, encoding="utf-8")
+    result = _import(service, video, "reference", profile_id=profile, sync_offset_ms=-2000)
+    _sess, seg = _session(engine, result["session_id"])
+    assert seg.sync_offset_ms == -2000
+
+
+# ------------------------------------------------------------------ 取り込み前の確認・拒否
+def test_reference_registration_refuses_non_ntfs(env, monkeypatch):
+    service, engine, _recording, profile, _thin, hdd = env
+    video = _video(hdd)
+
+    def refuse(path):
+        raise ValueError("管理領域にはWindowsローカルNTFSが必要です")
+
+    monkeypatch.setattr(external_videos, "require_ntfs", refuse)
+    item = service.external.inspect(video, storage_mode="reference")
+    assert item["blockers"] == [external_videos.REFERENCE_REQUIRES_NTFS]
+    result = service.external.import_now({"path": str(video), "profile_id": profile}, "reference")
+    assert result["state"] == "failed" and "NTFS" in result["reason"]
+    with engine.connect() as connection:
+        assert connection.scalar(sa.select(sa.func.count()).select_from(sessions).where(sessions.c.origin == "external")) == 0
+    # 管理コピーは録画先のNTFS確認だけで、元のドライブの形式を問わない
+    assert service.external.inspect(video, storage_mode="managed")["blockers"] == []
+
+
+def test_duplicates_collisions_and_unmanaged_ass(env):
+    service, engine, _recording, profile, _thin, hdd = env
+    video = _video(hdd)
+    unmanaged = video.with_name(video.stem + ".ass")
+    unmanaged.write_text("利用者のASS", encoding="utf-8")
+    item = service.external.inspect(video, storage_mode="reference")
+    assert item["collision"] is True and item["warnings"]
+    refused = service.external.import_now({"path": str(video)}, "reference")
+    assert refused["state"] == "failed" and "出力衝突" in refused["reason"]
+    result = _import(service, video, "reference", profile_id=profile, accept_collision=True)
+    _sess, seg = _session(engine, result["session_id"])
+    row = _process(service, seg.id)
+    # 既存の未管理ファイルは公開せず、置換もしない。理由を字幕に残す
+    assert unmanaged.read_text(encoding="utf-8") == "利用者のASS"
+    assert row.ass_state == "failed" and row.ass_error == "動画と同じ名前のASSが既にあるため公開しませんでした（既存の字幕は変更していません）"
+    assert service.external.inspect(video, storage_mode="reference")["blockers"] == ["この動画は取り込み済みです"]
+
+
+# ------------------------------------------------------------------ T06 競合
+def test_profile_change_during_processing_blocks_stale_extended_ass(env):
+    service, engine, _recording, profile, thin, hdd = env
+    result = _import(service, _video(hdd), "reference", profile_id=profile)
+    _sess, seg = _session(engine, result["session_id"])
+    row = _process(service, seg.id)
+    assert row.ass_attempt_kind == "extended" and row.ass_state == "pending"
+    with engine.begin() as connection:  # 待機中に配信者の指定を差し替える
+        connection.execute(sessions.update().where(sessions.c.id == result["session_id"]).values(speaker_profile_id=thin))
+    outcome = service.subtitles._run_extended_ass_for_segment(seg.id)
+    assert outcome["ass_state"] == "blocked"
+    after = _segment(engine, seg.id)
+    assert after.ass_kind == "standard" and Path(after.ass_path).is_file()  # 公開済みの標準版を保持
+
+
+def test_video_replaced_during_processing_publishes_nothing(env):
+    service, engine, _recording, profile, _thin, hdd = env
+    video = _video(hdd)
+    result = _import(service, video, "reference", profile_id=profile)
+    _sess, seg = _session(engine, result["session_id"])
+    pipe = service.subtitles
+
+    def replace_then_transcribe(*_args):
+        video.unlink()
+        video.write_bytes(b"another-video")
+        return "completed", CUES, ""
+
+    pipe.transcribe_fn = replace_then_transcribe
+    pipe._start_speech_or_wait(seg.id)
+    row = _segment(engine, seg.id)
+    assert row.speech_state != "completed" and not row.ass_path
+    assert not video.with_name(video.stem + ".ass").exists()
+
+
+# ------------------------------------------------------------------ T09 除外・削除
+def test_exclusions_from_retention_migration_and_archive_delete(env):
+    service, engine, _recording, profile, _thin, hdd = env
+    video = _video(hdd)
+    ref = _import(service, video, "reference", profile_id=profile)["session_id"]
+    managed = _import(service, _video(hdd, "2026-12-19_配信A.mp4"), "managed", profile_id=profile)["session_id"]
+    old = "2000-01-01T00:00:00+00:00"
+    with engine.begin() as connection:
+        connection.execute(sessions.update().where(sessions.c.origin == "external").values(ended_at=old))
+        connection.execute(sessions.update().where(sessions.c.id == NORMAL_SESSION).values(ended_at=old))
+    settings = service.settings
+    control = service.target.control
+    control.mkdir(parents=True, exist_ok=True)
+    # 自動削除（保持期間）を有効にしても、外部動画は候補に入らない
+    settings["storage"]["auto_delete_enabled"] = True
+    settings["storage"]["archive_retention_days"] = 1
+    removed: list[str] = []
+    import live_recorder_windows.maintenance as maintenance
+
+    maintenance_delete = maintenance.delete_archive
+    maintenance.delete_archive = lambda engine_, control_, sid, **kw: removed.append(sid)
+    try:
+        maintenance.check_retention_approval = lambda *_a: (True, "")
+        run_retention_sweep(engine, control, settings, active_session_ids=set())
+    finally:
+        maintenance.delete_archive = maintenance_delete
+    assert ref not in removed and managed not in removed and NORMAL_SESSION in removed
+    # 保存先移行の対象にも入らない（原本は録画先の外にある）
+    assert pending_count(engine, _recording) == 0
+    # 録画の全体削除は外部動画に使えない（原本・管理コピーのどちらも消さない）
+    with pytest.raises(RuntimeError, match="外部動画"):
+        delete_archive(engine, control, ref, active_session_ids=set())
+    assert video.is_file()
+
+
+def test_unregister_keeps_original_and_delete_copy_removes_only_the_copy(env):
+    service, engine, _recording, profile, _thin, hdd = env
+    video = _video(hdd)
+    ref = _import(service, video, "reference", profile_id=profile)["session_id"]
+    copy_source = _video(hdd, "2026-12-19_配信A.mp4", b"another")
+    managed = _import(service, copy_source, "managed", profile_id=profile)["session_id"]
+    ref_seg = _session(engine, ref)[1]
+    row = _process(service, ref_seg.id)
+    ass = Path(row.ass_path)
+    assert ass.is_file()
+    # 方式と操作が合わない削除は拒否する
+    with pytest.raises(external_videos.ExternalVideoError):
+        service.external.remove(ref, mode="delete_copy")
+    with pytest.raises(external_videos.ExternalVideoError):
+        service.external.remove(managed, mode="unregister")
+    # 処理中（待機中）の区間は削除できない
+    with engine.begin() as connection:
+        connection.execute(segments.update().where(segments.c.id == ref_seg.id).values(ass_state="pending"))
+    with pytest.raises(external_videos.ExternalVideoError, match="生成中"):
+        service.external.remove(ref, mode="unregister")
+    with engine.begin() as connection:
+        connection.execute(segments.update().where(segments.c.id == ref_seg.id).values(ass_state="completed"))
+    service.external.remove(ref, mode="unregister")
+    assert video.is_file() and video.read_bytes() == b"video-bytes" and not ass.exists()  # 原本は残り、生成字幕は片付く
+    managed_path = Path(_session(engine, managed)[1].path)
+    assert managed_path.is_file()
+    service.external.remove(managed, mode="delete_copy")
+    assert not managed_path.exists() and copy_source.is_file()  # 管理コピーだけを消し、原本は残す
+    with engine.connect() as connection:
+        assert connection.scalar(sa.select(sa.func.count()).select_from(sessions).where(sessions.c.origin == "external")) == 0
+
+
+def test_unregister_can_keep_generated_subtitles(env):
+    service, engine, _recording, profile, _thin, hdd = env
+    video = _video(hdd)
+    ref = _import(service, video, "reference", profile_id=profile)["session_id"]
+    row = _process(service, _session(engine, ref)[1].id)
+    with engine.begin() as connection:
+        connection.execute(segments.update().where(segments.c.session_id == ref).values(ass_state="completed"))
+    service.external.remove(ref, mode="unregister", keep_subtitles=True)
+    assert Path(row.ass_path).is_file() and video.is_file()
+
+
+# ------------------------------------------------------------------ T10 優先度・再起動
+def test_external_work_runs_after_new_recording_postprocessing(env):
+    service, engine, _recording, profile, _thin, hdd = env
+    ext = _import(service, _video(hdd), "reference", profile_id=profile)["session_id"]
+    pipe = service.subtitles
+    while not pipe._queue.empty():
+        pipe._queue.get_nowait()
+    pipe._queued.clear()
+    ext_seg = _session(engine, ext)[1].id
+    assert pipe._enqueue("speech", ext_seg)
+    assert pipe._enqueue("speech", SEGMENT)  # 後から入った通常録画の後処理
+    first = pipe._queue.get_nowait()
+    second = pipe._queue.get_nowait()
+    assert (first[3], second[3]) == (SEGMENT, ext_seg) and first[0] < second[0]
+
+
+def test_restart_recovers_pending_external_and_does_not_redo_completed(env):
+    service, engine, _recording, profile, _thin, hdd = env
+    first = _import(service, _video(hdd), "reference", profile_id=profile)["session_id"]
+    second = _import(service, _video(hdd, "2026-12-19_配信A.mp4"), "reference", profile_id=profile)["session_id"]
+    pipe = service.subtitles
+    done = _session(engine, first)[1].id
+    _process(service, done)
+    with engine.begin() as connection:
+        connection.execute(segments.update().where(segments.c.id == done).values(ass_state="completed"))
+    while not pipe._queue.empty():
+        pipe._queue.get_nowait()
+    pipe._queued.clear()
+    pipe.recover_pending()
+    queued = {item[3] for item in list(pipe._queue.queue)}
+    assert _session(engine, second)[1].id in queued and done not in queued
+
+
+# ------------------------------------------------------------------ 一括再生成
+def test_bulk_regeneration_plan_and_manual_protection(env):
+    service, engine, _recording, profile, _thin, hdd = env
+    ids = []
+    for name in ("2026-12-20_配信A.mp4", "2026-12-19_配信A.mp4", "2026-12-18_配信A.mp4"):
+        session_id = _import(service, _video(hdd, name, name.encode()), "reference", profile_id=profile)["session_id"]
+        seg = _session(engine, session_id)[1]
+        _process(service, seg.id)
+        ids.append(seg.id)
+    # 1件目を手動版にし、2件目を標準ASSのみ（自動拡張を待たずに完了）に揃える
+    service.subtitles._run_extended_ass_for_segment(ids[0])
+    snapshot = json.loads(_segment(engine, ids[0]).ass_published_snapshot_json)
+    snapshot["selection_mode"] = "manual"
+    with engine.begin() as connection:
+        connection.execute(segments.update().where(segments.c.id == ids[0]).values(
+            ass_published_snapshot_json=json.dumps(snapshot),
+        ))
+        connection.execute(segments.update().where(segments.c.id == ids[1]).values(
+            ass_state="completed", ass_attempt_kind="standard",
+        ))
+        connection.execute(segments.update().where(segments.c.id == ids[2]).values(
+            ass_state="completed", ass_attempt_kind="standard", speech_cue_count=0,
+        ))
+    plan = service.external.regeneration_plan(profile, "standard_only")
+    assert [t["segment_id"] for t in plan["targets"]] == [ids[1]]
+    reasons = {e["segment_id"]: e["reason"] for e in plan["excluded"]}
+    assert reasons[ids[2]] == "確定した発話がありません"
+    assert "標準ASS" in reasons[ids[0]] or "手動" in reasons[ids[0]]
+    # 手動版は既定で対象外。含めるには上書きの確認が要る
+    stale = service.external.regeneration_plan(profile, "stale_profile", include_manual=True)
+    assert ids[0] not in {t["segment_id"] for t in stale["targets"]}  # 現在と同じ版なので対象外
+    with pytest.raises(external_videos.ExternalVideoError, match="確認"):
+        service.external.start_regeneration(profile, "standard_only", include_manual=True)
+    started = service.external.start_regeneration(profile, "standard_only")
+    assert started["accepted"] == [ids[1]]
+    after = _segment(engine, ids[1])
+    assert after.ass_attempt_kind == "extended" and after.ass_state == "pending"
+    # 再文字起こしはしない（確定済みの発話を再利用する）
+    assert after.speech_state == "completed" and after.transcript_generation == _segment(engine, ids[1]).transcript_generation
+
+
+# ------------------------------------------------------------------ スキーマ・移行
+def test_schema_upgrade_from_0013_keeps_rows_and_is_idempotent(tmp_path):
+    path = tmp_path / "legacy.sqlite3"
+    engine = open_database(path, 5000)
+    with engine.begin() as connection:
+        connection.execute(broadcasts.insert().values(platform="twitcasting", external_id="b1", account="acc", title="t"))
+        connection.execute(sessions.insert().values(
+            id="s" * 32, broadcast_id=1, started_at="2026-12-01T00:00:00+00:00", recording_state="valid",
+            comment_state="complete",
+        ))
+        connection.execute(segments.insert().values(
+            id="g" * 32, session_id="s" * 32, state="valid", temporary_path="C:/rec/x.part", path="C:/rec/x.mp4",
+        ))
+        connection.execute(comments.insert().values(
+            session_id="s" * 32, event_id="e1", received_at="2026-12-01T00:00:01+00:00", author="a", body="こんにちは",
+        ))
+    engine.dispose()
+    # 旧版（0013）へ戻す：版を巻き戻し、新しい列の追加を再実行させる
+    with closing(sqlite3.connect(path)) as raw:
+        raw.execute("UPDATE alembic_version SET version_num='0013'")
+        raw.commit()
+    engine = open_database(path, 5000)
+    with engine.connect() as connection:
+        assert connection.scalar(sa.text("SELECT version_num FROM alembic_version")) == SCHEMA_REVISION == "0014"
+        row = connection.execute(sa.select(sessions)).one()
+        assert (row.broadcast_id, row.origin, row.started_at_known) == (1, "recording", True)
+        assert connection.scalar(sa.select(segments.c.temporary_path)) == "C:/rec/x.part"
+        assert connection.scalar(sa.select(comments.c.body)) == "こんにちは"
+        assert connection.exec_driver_sql("PRAGMA foreign_key_check").fetchall() == []
+        assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
+    engine.dispose()
+
+
+def test_speaker_profile_delete_clears_external_assignment(env):
+    service, engine, _recording, profile, _thin, hdd = env
+    session_id = _import(service, _video(hdd), "reference", profile_id=profile)["session_id"]
+    service.voices.delete(profile)
+    assert _session(engine, session_id)[0].speaker_profile_id is None
+    with engine.connect() as connection:
+        assert connection.scalar(sa.select(sa.func.count()).select_from(speaker_profiles).where(speaker_profiles.c.id == profile)) == 0
+
+
+def test_service_wires_the_external_videos_service(env):
+    service = env[0]
+    assert isinstance(service.external, ExternalVideos)

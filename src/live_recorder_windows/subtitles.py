@@ -49,7 +49,18 @@ from .comment_srt import (
     timeline_gaps,
 )
 from .configuration import configured_path
-from .database import broadcasts, collection_gaps, comments, segments, sessions, streamers
+from .database import (
+    EXTERNAL_ORIGIN,
+    SESSION_ACCOUNT,
+    SESSION_PLATFORM,
+    SESSION_TITLE,
+    broadcasts,
+    collection_gaps,
+    comments,
+    segments,
+    sessions,
+    streamers,
+)
 from .extended_ass_render import (
     EXTENDED_ASS_FORMAT_VERSION,
     ExtendedAssMeta,
@@ -132,6 +143,9 @@ EXTENDED_ASS_MAX_PATH_LEN = 250
 EXTERNAL_SAMPLE_KEY_BASE = 1_000_000
 _ORPHAN_TEMP_PREFIXES = (".extended-ass-", ".speech-", ".preview-")
 _QUEUE_PRIORITY = {"__stop__": 0, "extended_ass": 1, "ass": 2, "speech": 3}
+# 外部動画の処理は、どの種別でも新規録画の後処理より後に取り出す。実行中の処理は完走させ、次を選ぶ時点で適用する。
+_EXTERNAL_PRIORITY_OFFSET = 10
+EXTERNAL_ASS_COLLISION = "動画と同じ名前のASSが既にあるため公開しませんでした（既存の字幕は変更していません）"
 # 利用者の取消（待機中）・中止（処理中）は新しい状態を作らず failed とこの理由で記録する
 USER_CANCELLED_REASON = "利用者が取り消しました"
 USER_ABORTED_REASON = "利用者が中止しました"
@@ -1541,9 +1555,18 @@ class SubtitlePipeline:
             self._queued.add(key)
             self._seq += 1
             seq = self._seq
-        prio = _QUEUE_PRIORITY.get(kind, 3)
+        prio = _QUEUE_PRIORITY.get(kind, 3) + (_EXTERNAL_PRIORITY_OFFSET if self._is_external_segment(seg_id) else 0)
         self._queue.put((prio, seq, kind, seg_id))
         return True
+
+    def _is_external_segment(self, seg_id: str) -> bool:
+        """外部動画の区間か。取り出す順で、新規録画の後処理より後ろに回すために使う。"""
+        with self.engine.connect() as connection:
+            origin = connection.scalar(
+                sa.select(sessions.c.origin).select_from(segments.join(sessions, segments.c.session_id == sessions.c.id))
+                .where(segments.c.id == seg_id)
+            )
+        return origin == EXTERNAL_ORIGIN
 
     def enqueue_session(self, session_id: str) -> int:
         with self.engine.connect() as connection:
@@ -2601,6 +2624,8 @@ class SubtitlePipeline:
             except (OSError, ValueError) as exc:
                 logger.warning("統合ASSの生成に失敗 segment=%s", seg_id, exc_info=True)
                 reason = file_failure_reason(exc, video=video_path)
+                if sess.origin == EXTERNAL_ORIGIN and isinstance(exc, FileExistsError):
+                    reason = EXTERNAL_ASS_COLLISION
                 # 非上書き公開と完全版の復帰が競合した場合も、所有を照合して一時ファイルを回収する。
                 reconcile_subtitle_replacements(self.engine, seg.session_id)
                 with self.engine.begin() as connection:
@@ -3948,11 +3973,11 @@ class SubtitlePipeline:
                 segments.c.id, segments.c.session_id, segments.c.transcript_json,
                 segments.c.started_at, segments.c.duration_ms,
                 segments.c.timeline_shifts_json, segments.c.timeline_shift_enabled,
-                broadcasts.c.platform, broadcasts.c.account, streamers.c.display_name,
+                SESSION_PLATFORM, SESSION_ACCOUNT, streamers.c.display_name,
             )
             .select_from(
                 segments.join(sessions, segments.c.session_id == sessions.c.id)
-                .join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
+                .outerjoin(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
                 .outerjoin(streamers, broadcasts.c.streamer_id == streamers.c.id)
             )
             .where(segments.c.state == "valid", segments.c.transcript_json.is_not(None))
@@ -4006,7 +4031,7 @@ class SubtitlePipeline:
                 continue
             if started.tzinfo is None:
                 started = started.replace(tzinfo=UTC)
-            name = (seg["display_name"] or "").strip() or seg["account"]
+            name = (seg["display_name"] or "").strip() or seg["account"] or "外部動画"
             for cue in cues:
                 if needle and needle not in cue["text"].casefold():
                     continue
@@ -4054,9 +4079,9 @@ class SubtitlePipeline:
             seg = connection.execute(
                 sa.select(
                     segments, sessions.c.ended_at.label("session_ended_at"), sessions.c.comment_state,
-                    broadcasts.c.platform, broadcasts.c.account, broadcasts.c.title,
+                    SESSION_PLATFORM, SESSION_ACCOUNT, SESSION_TITLE,
                 )
-                .select_from(segments.join(sessions, segments.c.session_id == sessions.c.id).join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id))
+                .select_from(segments.join(sessions, segments.c.session_id == sessions.c.id).outerjoin(broadcasts, sessions.c.broadcast_id == broadcasts.c.id))
                 .where(segments.c.id == segment_id)
             ).mappings().first()
             if seg is None or seg["state"] != "valid" or not seg["started_at"] or not seg["duration_ms"]:
@@ -4554,9 +4579,9 @@ class SubtitlePipeline:
         base = (
             sa.select(
                 sessions.c.id, sessions.c.started_at, sessions.c.ended_at, sessions.c.comment_state,
-                broadcasts.c.platform, broadcasts.c.account, comment_count.label("comments"),
+                SESSION_PLATFORM, SESSION_ACCOUNT, comment_count.label("comments"),
             )
-            .select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id))
+            .select_from(sessions.outerjoin(broadcasts, sessions.c.broadcast_id == broadcasts.c.id))
             .where(sessions.c.id.not_in(valid_ids))
         )
         if collecting:
@@ -4581,14 +4606,14 @@ class SubtitlePipeline:
             sa.select(
                 *(col for col in segments.c if col.name != "transcript_json"),
                 sessions.c.started_at.label("session_started_at"), sessions.c.ended_at.label("session_ended_at"), sessions.c.mode,
-                broadcasts.c.platform, broadcasts.c.account, broadcasts.c.title,
+                SESSION_PLATFORM, SESSION_ACCOUNT, SESSION_TITLE,
             )
-            .select_from(segments.join(sessions, segments.c.session_id == sessions.c.id).join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id))
+            .select_from(segments.join(sessions, segments.c.session_id == sessions.c.id).outerjoin(broadcasts, sessions.c.broadcast_id == broadcasts.c.id))
             .where(segments.c.state == "valid")
         )
         count_q = (
             sa.select(sa.func.count())
-            .select_from(segments.join(sessions, segments.c.session_id == sessions.c.id).join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id))
+            .select_from(segments.join(sessions, segments.c.session_id == sessions.c.id).outerjoin(broadcasts, sessions.c.broadcast_id == broadcasts.c.id))
             .where(segments.c.state == "valid")
         )
         conds = []
@@ -4645,10 +4670,10 @@ class SubtitlePipeline:
                 segments.c.id, segments.c.session_id, segments.c.segment_no, segments.c.speech_state,
                 segments.c.transcript_json,
                 segments.c.started_at.label("segment_started_at"), segments.c.wall_started_at,
-                segments.c.sync_offset_ms, broadcasts.c.platform, broadcasts.c.account,
+                segments.c.sync_offset_ms, SESSION_PLATFORM, SESSION_ACCOUNT,
                 sessions.c.started_at.label("session_started_at"),
             )
-            .select_from(segments.join(sessions, segments.c.session_id == sessions.c.id).join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id))
+            .select_from(segments.join(sessions, segments.c.session_id == sessions.c.id).outerjoin(broadcasts, sessions.c.broadcast_id == broadcasts.c.id))
             .where(segments.c.state == "valid")
             .order_by(sessions.c.started_at.desc(), segments.c.segment_no.asc(), segments.c.id.asc())
         )
