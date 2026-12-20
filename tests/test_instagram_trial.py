@@ -124,7 +124,42 @@ def test_real_senders_disabled(trial):
     assert state(trial)["dash"] == 0
 
 
-@pytest.mark.parametrize("scope", ["instagram-sample-30s", "instagram-sample-saved-30s", "instagram-sample-detail-30s",
+def test_manual_sample_window(tmp_path, monkeypatch):
+    from live_recorder_windows import instagram_trial as ig
+
+    wall, tick = time.time(), time.monotonic()
+    monkeypatch.setattr(ig.time, "time", lambda: wall)
+    monkeypatch.setattr(ig, "monotonic", lambda: tick)
+
+    def start():
+        return Trial.acquire(tmp_path, wall + 600, scope=ig.MANUAL_SCOPE)
+
+    first = start()
+    try:
+        first.consume_auth_attempt()
+        with pytest.raises(ExternalHeld):
+            first.consume_auth_attempt()
+        first.stop()
+    finally:
+        first.release()
+    with pytest.raises(ExternalHeld):
+        start()
+    wall += 601
+    with pytest.raises(ExternalHeld):
+        start()
+    tick += 601
+    second = start()
+    try:
+        second.consume_auth_attempt()
+        assert first.generation != second.generation
+        with pytest.raises(ExternalHeld):
+            first.charge("api")
+    finally:
+        second.release()
+
+
+@pytest.mark.parametrize("scope", ["instagram-sample-manual", "instagram-sample-30s", "instagram-sample-saved-30s",
+                                   "instagram-sample-detail-30s",
                                    "instagram-sample-visibility-30s", "instagram-sample-public-30s"])
 def test_sample_ledger(tmp_path, scope):
     trial = Trial.acquire(tmp_path, time.time() + 600, scope=scope)

@@ -1,6 +1,7 @@
 """専用Webの試験許可。実認証は起動時に注入された単発許可に限定する。"""
 
 import json
+import math
 import re
 import subprocess
 import threading
@@ -13,7 +14,7 @@ from .external import ExternalHeld
 from .instagram_trial import TRIAL_SECONDS, LedgerUnavailable, ReauthRequired
 from .recorder import Rejected
 from .runtime import Busy
-from .secrets_env import SecretEnvironmentLocked, SecretUnavailable
+from .secrets_env import TRIAL_SESSION, SecretEnvironmentLocked, SecretUnavailable
 from .streamers import StreamerError, validate_account
 
 USER = "LIVE_RECORDER_INSTAGRAM_TEST_USER"
@@ -77,6 +78,8 @@ class Preparation:
         self.diagnose = getattr(viewer, "diagnostic", None) is not None
         self.fresh = getattr(viewer, "fresh", False)
         self.reuse = getattr(viewer, "reuse", False)
+        self.manual = self.reuse and viewer.grant.manual
+        self._next_wall = self._next_mono = 0
         self.session_saved = False
         if self.record_once:
             viewer.save_sample = self._save_sample
@@ -157,6 +160,25 @@ class Preparation:
             self._pending_release = trial
             self._set("revoke_failed")
 
+    def _new_manual_viewer(self):
+        # 前のSDK、イベントループ、取消信号、台帳世代を再利用しない。
+        from .instagram_connection import InstagramViewer
+
+        old = self.viewer
+        if (old.stopping() or old.trial or self._pending_release or not old.shutting_down
+                or self.service.recorder.instagram is not old):
+            raise Rejected(409, "前の試験の終了を確認できません")
+        viewer = InstagramViewer(hosts={old.grant.account: None}, expires=None, grant=old.grant)
+        viewer.bind(self.service.target, self.service.secrets, old.on_denied, engine=self.service.engine)
+        viewer.stopping = old.stopping
+        viewer.auth_targets = self.targets
+        viewer.save_sample = self._save_sample
+        self.service.recorder.instagram = self.viewer = viewer
+        self._finished = False
+        if viewer.stopping():
+            viewer.close()
+            raise Rejected(409, "専用Webを終了しています")
+
     def _retry_release(self):
         try:
             self._pending_release.retry_auth_release()
@@ -234,8 +256,13 @@ class Preparation:
             trial = self.viewer and self.viewer.trial
             revision = self.revision
             can_issue = not trial and state != "issued" and not self._finished
-            if self.auth_only and self.viewer.expires <= time.time() and not self._finished:
+            if self.auth_only and not self.manual and self.viewer.expires <= time.time() and not self._finished:
                 state, can_issue = "expired", False
+            if self.manual:
+                wait = math.ceil(max(0, self._next_wall - time.time(), self._next_mono - time.monotonic()))
+                saved = self.service.secrets.state(TRIAL_SESSION) == "stored"
+                can_issue = (saved and not trial and not self._pending_release and not self.viewer.stopping()
+                             and state not in {"issued", "authenticating"} and not wait)
             if self.viewer and self.viewer.shutting_down and not self._finished:
                 pending = self.viewer.trial is not None
                 state = "reclaiming" if pending else "stopped"
@@ -248,6 +275,11 @@ class Preparation:
             if self.reuse:
                 stage = self.viewer.sample_stage
                 extra = {"reuse": True, "sample_stage": stage}
+                if self.manual:
+                    extra.update(manual=True, retry_after=wait, session_saved=saved)
+                    if state == "unset":
+                        message = ("専用セッションは保存済みです。有効性は開始時に確認します。" if saved
+                                   else "使用できる専用セッションがありません。")
                 if self.viewer.detail_once:
                     extra["sample_checks"] = self.viewer.sample_checks
                 if state == "authenticating":
@@ -259,6 +291,10 @@ class Preparation:
                     check = self.viewer.sample_checks.get(stage, {})
                     if "http" in check:
                         message += f" HTTP {check['http']}。"
+                    if self.manual and stage == "broadcast" and check.get("http") == 404:
+                        message = "配信情報が見つかりませんでした（HTTP 404）。録画は開始していません。"
+                    if self.manual and (stage == "session" or check.get("http") == 401):
+                        message = "保存済みの専用セッションを確認できませんでした。自動で再ログインは行いません。"
                     for field, value in check.get("access", {}).items():
                         if field == "visibility" and value == "zero":
                             continue  # 他の公開情報を照合した結果をmissingで示す。
@@ -296,7 +332,7 @@ class Preparation:
                         message += " 最後の本文は未解析です。"
             return {**extra, "revision": revision, "state": state, "message": message,
                     "record_once": self.record_once,
-                    "account": self.account, "deadline": self.deadline,
+                    "account": self.account, "deadline": 0 if self.manual and self._finished else self.deadline,
                     "can_issue": can_issue,
                     "auth_only": self.auth_only, "replay": bool(self.viewer) and not self.auth_only}
 
@@ -305,7 +341,8 @@ class Preparation:
             if self._pending_release and body == {"action": "revoke", "revision": self.revision}:
                 self._retry_release()
                 return self.status()
-            if (self.viewer and self.viewer.shutting_down) or body.get("revision") != self.revision:
+            renewing = self.manual and self._finished and body.get("action") == "issue"
+            if (self.viewer and self.viewer.shutting_down and not renewing) or body.get("revision") != self.revision:
                 raise Rejected(409, "試験状態が変わりました。最新の状態を確認してください")
             action = body.get("action")
             keys = set(body) - {"action", "revision"}
@@ -314,6 +351,10 @@ class Preparation:
                 return self.status()
             state = self.status()["state"]
             issue_keys = {"account", "confirmed"}
+            if self.manual:
+                issue_keys.add("manual")
+                if action == "issue" and body.get("manual") is not True:
+                    raise Rejected(422, "今回の単発録画の確認が必要です")
             start_keys = {"username", "password"} if self.fresh else set()
             if self.reuse:
                 issue_keys.add("reuse")
@@ -357,12 +398,17 @@ class Preparation:
                 try:
                     self.service.target.check_owner()
                     if action == "start":
+                        if self.manual:
+                            self._check_manual_target()
                         if self.viewer.hosts != {self.account: self.host_id}:
                             self._set("stopped")
                             raise Rejected(409, "試験対象が変わりました")
                         self.viewer.expires = self.deadline
                         self.viewer.viewer_id = self.viewer_id
                         trial = self.viewer.acquire(mono_limit=self.mono)
+                        if self.manual:
+                            self._next_wall = time.time() + TRIAL_SECONDS
+                            self._next_mono = time.monotonic() + TRIAL_SECONDS
                         self.deadline = trial.expires
                         self.mono = min(self.mono, trial.until_mono)
                 except LedgerUnavailable:
@@ -374,25 +420,26 @@ class Preparation:
                     raise Rejected(409, "試験環境・期限・残枠を確認できません") from None
             else:
                 raise Rejected(409, "現在の状態ではこの試験操作を実行できません")
+            viewer = self.viewer
 
         # SDKを待つ間は取消・認証情報変更・対象削除を妨げない。
         try:
             if self.fresh and action == "start":
                 try:
-                    result = self.viewer.authenticate_fresh(user, password)
+                    result = viewer.authenticate_fresh(user, password)
                 finally:
                     user = password = None
             else:
-                result = self.viewer.authenticate(code)
+                result = viewer.authenticate(code)
         except LedgerUnavailable:
             # コードを送信済みか判断できない。古い手続きを再送しない。
-            self.viewer.invalidate_login()
+            viewer.invalidate_login()
             result = "reauth"
         except ExternalHeld:
             result = "stopped"
         with self.lock:
             if self.auth_only:
-                if self._finished:
+                if self._finished or self.viewer is not viewer:
                     raise Rejected(409, "試験許可が無効になりました")
                 if self.revision != revision or self.status()["state"] != "authenticating":
                     expired = time.monotonic() >= self.mono or time.time() >= self.deadline
@@ -426,6 +473,19 @@ class Preparation:
                     result = "stopped"
             self._set(result)
             return self.status()
+
+    def _check_manual_target(self):
+        from .capture import check_capacity
+        from .instagram_trial import CAPS
+        from .maintenance import compute_code_revision
+
+        service = self.service
+        root = service.recorder.recording
+        if (service.code_revision != compute_code_revision() or self.account not in self.targets()
+                or not service.settings["runtime"]["disable_scheduler"] or service.allow_external
+                or not service.target.media_ready(service.settings, root)):
+            raise ExternalHeld("専用試験の対象・環境を確認できません")
+        check_capacity(service.engine, service.settings, root, CAPS["media_bytes"], remux=True)
 
     def _finish_diagnostic(self):
         from .instagram_login import validate_session
@@ -469,13 +529,15 @@ class Preparation:
                 raise Rejected(409, "実認証の許可条件を確認できません") from None
             if not (self.fresh or self.reuse) and "username" in body:
                 self._save_login(body["username"], body["password"])
+            if self.manual and self._finished:
+                self._new_manual_viewer()
         if not (self.fresh or self.reuse) and not secrets.activate_instagram_test(auth_only=self.auth_only):
             raise Rejected(409, "専用のユーザー名とパスワードを登録してください")
         self.account = account
         self.viewer_id = body.get("viewer_id")
         self.host_id = body.get("host_id")
         self.deadline = time.time() + TRIAL_SECONDS
-        if self.viewer:
+        if self.viewer and not self.manual:
             self.deadline = min(self.deadline, self.viewer.expires)
         self.mono = time.monotonic() + self.deadline - time.time()
         self._set("issued")

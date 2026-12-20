@@ -38,6 +38,7 @@ from .instagram_trial import (
     PING_SECONDS,
     POLL_SECONDS,
     SOCKET_TIMEOUT,
+    TRIAL_SECONDS,
     AuthGrant,
     DenialPending,
     Grant,
@@ -433,7 +434,10 @@ class InstagramViewer(LocalViewer):
             if not web_required or http is not None or manifests or hosts != {grant.account: None}:
                 raise ExternalHeld("認証試験の対象が一致しません")
             self.credentials = {} if self.normal_login or self.fresh or self.reuse else AUTH_CREDENTIALS
-            expires = min(expires, grant.expires)
+            if type(grant) is AuthGrant and grant.manual:
+                expires = time.time() + TRIAL_SECONDS
+            else:
+                expires = min(expires, grant.expires)
         elif grant is not None:
             require_live()
             grant.check()

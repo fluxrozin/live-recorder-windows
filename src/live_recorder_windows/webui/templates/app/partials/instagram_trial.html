@@ -1,7 +1,10 @@
 <h3 class="sub-h" id="instagram-trial">{{ "Instagram" if trial.auth_only else "Instagram Live のローカル試験" }}</h3>
 <div class="scard ig-trial" data-trial="{{ trial|tojson|forceescape }}">
   {% if trial.auth_only %}
-  {% if trial.record_once %}
+  {% if trial.manual is defined %}
+  <p>対象は <strong>@{{ trial_targets|first|default("未登録") }}</strong> です。操作したときだけ配信を確認し、一般公開を確認できた場合に最長30秒録画します。</p>
+  <p class="hp">保存済みの専用セッションを使用します。次の試験は開始から10分後に実行できます。自動での監視や再ログインは行いません。</p>
+  {% elif trial.record_once %}
   <p>単発録画試験 · 公開配信を最長30秒録画します。全通信は計200回まで。監視・コメント取得・再接続は行いません。</p>
   {% elif trial.diagnostic is defined %}
   <p>認証診断 · 番号照合や承認待ちの兆候だけを調べます。照合番号の表示・承認には対応していません。番号は推測で選ばないでください。配信照会や録画は行いません。</p>

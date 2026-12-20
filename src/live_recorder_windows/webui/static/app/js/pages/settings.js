@@ -562,7 +562,10 @@ function setupTrial() {
     revision = data.revision;
     const state = data.state;
     const until = data.deadline ? new Date(data.deadline * 1000).toLocaleTimeString("ja-JP") : "";
-    $("#ig-status").textContent = [data.account, data.message, until && "期限 " + until].filter(Boolean).join(" · ");
+    const wait = data.manual && !["issued", "authenticating", "revoke_failed"].includes(state) ? data.retry_after : 0;
+    const next = wait > 0 ? new Date(Date.now() + wait * 1000).toLocaleTimeString("ja-JP") : "";
+    $("#ig-status").textContent = [data.account, data.message, until && "期限 " + until,
+      next && "次回開始 " + next].filter(Boolean).join(" · ");
     if (opener) {
       opener.hidden = !data.can_issue || !$("#ig-account").value;
       if (opener.hidden && login.open) login.close();
@@ -578,6 +581,7 @@ function setupTrial() {
     clearTimeout(timer);
     if (state === "two_factor") expiry = setTimeout(expireCode, Math.ceil(deadline - Date.now()));
     if (visible.revoke || state === "reclaiming") timer = setTimeout(refresh, 5000);
+    else if (wait > 0) timer = setTimeout(refresh, Math.min(wait, 600) * 1000 + 250);
   }
   async function refresh() {
     const request = ++sequence;
@@ -628,6 +632,7 @@ function setupTrial() {
       if ($("#ig-confirm").hasAttribute("data-diagnose")) fields.diagnose = true;
       const fresh = $("#ig-confirm").hasAttribute("data-fresh");
       if (reuse) fields.reuse = true;
+      if ($("#ig-confirm").hasAttribute("data-manual")) fields.manual = true;
       const input = reuse || saved?.checked ? null : { username: $("#ig-user").value, password: $("#ig-password").value };
       if (fresh) fields.fresh = true;
       else if (input) Object.assign(fields, input);
@@ -672,7 +677,8 @@ function setupTrial() {
     });
     if (response?.ok && (!validInstagramState(response.json, true) || response.json.revision === data.revision ||
         (fields && (!response.json.auth_only || !!response.json.fresh !== !!fields.fresh ||
-          !!response.json.reuse !== !!fields.reuse || response.json.account !== fields.account ||
+          !!response.json.reuse !== !!fields.reuse || !!response.json.manual !== !!fields.manual ||
+          response.json.account !== fields.account ||
           response.json.state !== "issued" || response.json.can_issue || response.json.deadline <= 0)))) response = null;
     if (fields?.username !== undefined) {
       fields.username = fields.password = data.username = data.password = "";

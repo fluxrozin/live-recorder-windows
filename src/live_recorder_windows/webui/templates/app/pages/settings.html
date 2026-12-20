@@ -129,7 +129,7 @@
       <p>対象は <strong>@{{ trial_targets|first|default("") }}</strong> です。公開配信中の場合だけ最長30秒録画します。失効や拒否があれば停止します。</p>
       {% if trial.sample_checks is defined %}<p class="hp">配信者IDと配信IDを確認でき、情報が不足する場合だけ、同じ配信の詳細を1回照会します。</p>{% endif %}
       <p class="hp">再ログイン・監視・コメント取得・再接続は行いません。全通信は最長10分で計200回、媒体は256 MiBまでです。</p>
-      <label><input type="checkbox" id="ig-confirm" data-record-once data-reuse required data-initial-focus> 専用セッションを使い、この対象の照会・署名と単発録画を1回許可する</label>
+      <label><input type="checkbox" id="ig-confirm" data-record-once data-reuse{% if trial.manual is defined %} data-manual{% endif %} required data-initial-focus> 専用セッションを使い、この対象の照会・署名と単発録画を1回許可する</label>
     </div>
     <div class="df"><button type="submit" class="btn pri">照会して録画</button><button type="button" class="btn" data-close>キャンセル</button></div>
   </form>

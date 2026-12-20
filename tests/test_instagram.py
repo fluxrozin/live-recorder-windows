@@ -52,7 +52,7 @@ def test_bad_url(value):
 @pytest.fixture
 def local(tmp_path, browser_port, request, monkeypatch):
     root = tmp_path / "ig"
-    auth_modes = {"auth", "sample", "diagnose", "fresh", "reuse", "detail", "visibility", "public"}
+    auth_modes = {"auth", "sample", "diagnose", "fresh", "reuse", "detail", "visibility", "public", "manual"}
     with_grant = getattr(request, "param", None) in auth_modes
     if with_grant:
         root = tmp_path / "build" / "ig-live"
@@ -85,6 +85,8 @@ def local(tmp_path, browser_port, request, monkeypatch):
                                           fresh=request.param == "fresh", reuse=detail or request.param == "reuse",
                                           detail_once=detail, visibility_once=request.param in {"visibility", "public"},
                                           public_once=request.param == "public")
+        if request.param == "manual":
+            grant = instagram_trial.AuthGrant.manual_sample("host.a_b", signing_confirmed=True, reviewed=True)
         viewer = instagram_connection.InstagramViewer(hosts={"host.a_b": None}, expires=grant.expires, grant=grant)
     elif getattr(request, "param", None) == "login":
         import os
@@ -1399,6 +1401,98 @@ def test_sample_visibility(local, auth_transport, monkeypatch, field, value, cla
     assert "fixture-private" not in str(result) and "cdninstagram" not in str(result)
 
 
+@pytest.mark.parametrize("local", ["manual"], indirect=True)
+def test_manual_sample_repeat(local, auth_transport, monkeypatch):
+    from live_recorder_windows import instagram_trial
+    from live_recorder_windows.external import ExternalHeld
+
+    service, first = local
+    prep = service.web.preparation
+    calls, responses = auth_transport
+    sample_response(service, responses)
+    prepare_sample_session(service, monkeypatch)
+    before = service.secrets.path.read_bytes()
+    with pytest.raises(ExternalHeld):
+        replace(first.grant, reuse=False).check(service.target)
+    issue = dict(action="issue", account="host.a_b", confirmed=True, record_once=True, reuse=True)
+    for fields in ({}, {"manual": False}, {"manual": True, "password": "fixture"}):
+        with pytest.raises(Rejected):
+            prep.act(dict(issue, revision=prep.revision, **fields))
+    issue["manual"] = True
+    stale = dict(issue, revision=prep.revision)
+    issued = prep.act(stale)
+    assert not calls and issued["manual"]
+    responses["live/web_info/"]["broadcast_status"] = "offline"
+    start = dict(action="start", revision=issued["revision"])
+    result = prep.act(start)
+    assert result["state"] == "sample_offline" and not result["can_issue"] and 0 < result["retry_after"] <= 600
+    assert first.trial is None and first._client is None and first.shutting_down
+    for body in (stale, start, dict(issue, revision=result["revision"])):
+        with pytest.raises(Rejected):
+            prep.act(body)
+    wall, tick = time.time, time.monotonic
+    monkeypatch.setattr(time, "time", lambda: wall() + 601)
+    assert not prep.status()["can_issue"]
+    monkeypatch.setattr(time, "monotonic", lambda: tick() + 601)
+    monkeypatch.setattr(instagram_trial, "monotonic", time.monotonic)
+    assert prep.status()["can_issue"] and len(calls) == 2
+    second = prep.act(dict(issue, revision=prep.revision))
+    assert prep.viewer is service.recorder.instagram and prep.viewer is not first
+    assert second["sample_stage"] == "idle" and second["sample_checks"] == {}
+    with pytest.raises(Rejected):
+        prep.act(start)
+    result = prep.act(dict(action="start", revision=second["revision"]))
+    assert result["state"] == "sample_offline" and not result["can_issue"]
+    assert calls == ["users/host.a_b/usernameinfo/", "live/web_info/"] * 2
+    assert service.secrets.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("local", ["manual"], indirect=True)
+@pytest.mark.parametrize("case", ["cancel", "missing", "denied", "not_found", "storage", "shutdown"])
+def test_manual_sample_stop(local, auth_transport, monkeypatch, case):
+    import httpx
+
+    from live_recorder_windows.runtime import Target
+
+    service, viewer = local
+    prep = service.web.preparation
+    calls, responses = auth_transport
+    sample_response(service, responses)
+    if case != "missing":
+        prepare_sample_session(service, monkeypatch)
+    viewer.expires = time.time() - 1  # Webを起動したまま待機しても、次の発行から10分。
+    issue = dict(action="issue", account="host.a_b", confirmed=True, record_once=True, reuse=True, manual=True)
+    if case == "missing":
+        assert not prep.status()["can_issue"] and not prep.status()["session_saved"]
+        with pytest.raises(Rejected):
+            prep.act(dict(issue, revision=prep.revision))
+        assert not calls and not viewer.trial
+        return
+    assert prep.status()["can_issue"] and prep.status()["session_saved"]
+    issued = prep.act(dict(issue, revision=prep.revision))
+    assert issued["deadline"] > time.time() + 590
+    start = dict(action="start", revision=issued["revision"])
+    live = "live/web_info/"
+    if case in {"cancel", "storage", "shutdown"}:
+        if case == "cancel":
+            prep.cancel()
+        elif case == "storage":
+            monkeypatch.setattr(Target, "media_ready", lambda *_: False)
+        else:
+            service.recorder.begin_shutdown(time.monotonic() + 5)
+        with pytest.raises(Rejected):
+            prep.act(start)
+        assert not calls and not viewer.trial
+        assert prep.status()["can_issue"] == (case != "shutdown")
+        return
+    responses[live] = httpx.Response(404 if case == "not_found" else 401, json={"status": "fail"})
+    result = prep.act(start)
+    assert result["state"] == "stopped" and not result["can_issue"]
+    assert calls == ["users/host.a_b/usernameinfo/", live]
+    assert ("404" if case == "not_found" else "専用セッション") in result["message"]
+    assert not viewer.trial and not list(service.recorder.recording.glob("instagram-*"))
+
+
 @pytest.mark.parametrize("local", ["public"], indirect=True)
 @pytest.mark.parametrize("case", ["unknown", "limited", "wrong_id", "private", "denied", "conflict", "wrong_owner"])
 def test_sample_public(local, auth_transport, monkeypatch, case):
@@ -1441,7 +1535,7 @@ def test_sample_public(local, auth_transport, monkeypatch, case):
 
 
 @pytest.mark.serial
-@pytest.mark.parametrize("local", ["sample", "reuse", "detail", "visibility", "public"], indirect=True)
+@pytest.mark.parametrize("local", ["sample", "reuse", "detail", "visibility", "public", "manual"], indirect=True)
 def test_sample_web(local, auth_transport, ui, dash, monkeypatch):
     import os
 
@@ -1498,6 +1592,21 @@ def test_sample_web(local, auth_transport, ui, dash, monkeypatch):
         paths.append("live/700/info/")
     assert (calls if viewer.reuse else calls[-2:]) == paths
     assert viewer.trial is None and len(list(service.recorder.recording.glob("instagram-*/sample.mp4"))) == 1
+    if viewer.grant.manual:
+        from types import SimpleNamespace
+
+        from live_recorder_windows import instagram_preparation
+
+        expect(ui.locator("#ig-status")).to_contain_text("次回開始")
+        expect(ui.locator("#ig-open")).to_be_hidden()
+        # 表示時刻だけを進める。次回の確認画面を開くだけでは再送も台帳更新もない。
+        clock = SimpleNamespace(time=lambda: time.time() + 601, monotonic=lambda: time.monotonic() + 601)
+        monkeypatch.setattr(instagram_preparation, "time", clock)
+        ui.click('[data-ig="refresh"]')
+        ui.click("#ig-open")
+        expect(ui.locator("#ig-confirm")).not_to_be_checked()
+        ui.get_by_role("dialog").get_by_role("button", name="キャンセル").click()
+        assert calls == paths
 
 
 @pytest.mark.parametrize("local", ["auth"], indirect=True)

@@ -29,7 +29,8 @@ REUSE_SCOPE = "instagram-sample-saved-30s"
 DETAIL_SCOPE = "instagram-sample-detail-30s"
 VISIBILITY_SCOPE = "instagram-sample-visibility-30s"
 PUBLIC_SCOPE = "instagram-sample-public-30s"
-SAMPLE_SCOPES = (SAMPLE_SCOPE, REUSE_SCOPE, DETAIL_SCOPE, VISIBILITY_SCOPE, PUBLIC_SCOPE)
+MANUAL_SCOPE = "instagram-sample-manual"
+SAMPLE_SCOPES = (SAMPLE_SCOPE, REUSE_SCOPE, DETAIL_SCOPE, VISIBILITY_SCOPE, PUBLIC_SCOPE, MANUAL_SCOPE)
 DIAGNOSTIC_SCOPE = "instagram-auth-diagnostic"
 FRESH_SCOPE = "instagram-auth-diagnostic-fresh"
 # 専用環境での実証と独立レビューの両方が完了するまで通常送信を閉じる。
@@ -78,10 +79,10 @@ def require_live():
 
 @dataclass(frozen=True)
 class AuthGrant:
-    """確認済みの単発許可を専用起動時だけ注入。Web・設定・再起動では生成しない。"""
+    """確認済みの許可を専用起動時だけ注入。Web・設定・再起動では生成しない。"""
 
     account: str
-    expires: float
+    expires: float | None
     shared_per_minute: int | None
     signing_confirmed: bool
     reviewed: bool
@@ -92,9 +93,18 @@ class AuthGrant:
     detail_once: bool = False
     visibility_once: bool = False
     public_once: bool = False
+    manual: bool = False
+
+    @classmethod
+    def manual_sample(cls, account, *, signing_confirmed, reviewed):
+        # 専用Webの待機中は未発行。各手続きの有効期限は本人の確認時に設定する。
+        return cls(account, None, AUTH_PER_MINUTE, signing_confirmed, reviewed, record_once=True,
+                   reuse=True, detail_once=True, visibility_once=True, public_once=True, manual=True)
 
     @property
     def scope(self):
+        if self.manual:
+            return MANUAL_SCOPE
         if self.public_once:
             return PUBLIC_SCOPE
         if self.visibility_once:
@@ -114,7 +124,9 @@ class AuthGrant:
 
         root = Path(__file__).resolve().parents[2] / "build" / "ig-live"
         if (not target.dedicated or target.root != root or target != Target.resolve(root)
-                or not math.isfinite(self.expires) or time.time() >= self.expires
+                or type(self.manual) is not bool or (self.manual and not self.public_once)
+                or (self.expires is None) != self.manual
+                or (not self.manual and (not math.isfinite(self.expires) or time.time() >= self.expires))
                 or self.signing_confirmed is not True or self.reviewed is not True or type(self.record_once) is not bool
                 or type(self.diagnose) is not bool or (self.diagnose and self.record_once)
                 or type(self.fresh) is not bool or (self.fresh and not self.diagnose)
@@ -434,6 +446,8 @@ class Trial:
                     clock = db.execute("SELECT * FROM instagram_clock").fetchone()
                     same_boot = True
                 fresh = not row or now >= row["started"] + TRIAL_SECONDS
+                if scope == MANUAL_SCOPE and not fresh:
+                    raise ExternalHeld("前の試験開始から10分経過していません")
                 if row and fresh and mono < clock["started_mono"] + TRIAL_SECONDS:
                     raise ExternalHeld("前の試験枠の終了を確認できません")
                 if fresh:
@@ -581,9 +595,15 @@ class Trial:
                     db.rollback()
 
     def consume_auth_attempt(self):
-        # 今回の許可は1回。期限をまたいだ再起動でも使用済みの事実だけを共通台帳に残す。
+        # 手動枠は新規の10分枠ごとに1回。従来の単発許可は再起動後も再発行しない。
         with self._db() as db:
             row = self._active(db, time.time())
+            if row["scope"] == MANUAL_SCOPE:
+                now = time.time()
+                if self._remaining(db, MANUAL_SCOPE, now):
+                    raise ExternalHeld("この手動試験の許可は使用済みです")
+                self._wait_until(db, MANUAL_SCOPE, now, TRIAL_SECONDS)
+                return
             permit = row["scope"] if row["scope"] in (*SAMPLE_SCOPES, DIAGNOSTIC_SCOPE, FRESH_SCOPE) else "initial-auth"
             db.execute("CREATE TABLE IF NOT EXISTS instagram_auth_usage(permit TEXT PRIMARY KEY)")
             if not db.execute("INSERT OR IGNORE INTO instagram_auth_usage VALUES(?)", (permit,)).rowcount:
