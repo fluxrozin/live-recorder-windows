@@ -802,7 +802,8 @@ def auth_transport(local, monkeypatch):
 
 @pytest.mark.parametrize("local", ["auth"], indirect=True)
 @pytest.mark.parametrize("case", ["ok", "missing", "wrong_id", "missing_id", "invalid_id", "wrong_name",
-                                  "nested", "authorization", "authorization_conflict", "429", "cancel", "replaced"])
+                                  "nested", "authorization", "authorization_conflict", "cookie_match",
+                                  "cookie_conflict", "429", "cancel", "replaced"])
 def test_auth_only(local, auth_transport, case, caplog):
     import base64
 
@@ -858,6 +859,10 @@ def test_auth_only(local, auth_transport, case, caplog):
         del responses[login]["cookies"]["ds_user_id"]
     if case == "invalid_id":
         responses[login]["cookies"]["ds_user_id"] = "0"
+    if case in {"cookie_match", "cookie_conflict"}:
+        cookie_id = "123" if case == "cookie_match" else "124"
+        responses[login] = httpx.Response(200, json={"status": "ok", **responses[login]},
+                                          headers={"Set-Cookie": f"ds_user_id={cookie_id}; Path=/"})
     if case == "wrong_name":
         responses[login]["login_response"] = {"logged_in_user": {"pk": "123", "username": "other"}}
     if case == "nested":
@@ -872,7 +877,7 @@ def test_auth_only(local, auth_transport, case, caplog):
     if case == "429":
         responses["/graphql_www"] = httpx.Response(429, json={"status": "fail"})
     result = prep.act(start)
-    assert result["state"] == {"ok": "authenticated", "missing": "cookies_missing",
+    assert result["state"] == {"ok": "authenticated", "cookie_match": "authenticated", "missing": "cookies_missing",
                                "nested": "cookies_missing", "authorization": "cookies_missing"}.get(case, "stopped"), calls
     assert viewer.viewer_id is None and "viewer_id" not in result
     assert not result["can_issue"] and viewer._client is None and viewer.trial is None and viewer.blocked

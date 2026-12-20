@@ -806,8 +806,12 @@ class InstagramViewer(LocalViewer):
             if not ok or not self._client.login_id:
                 raise ViewerError("identity_unconfirmed")
             viewer_id = self._client.login_id
-            for source in (self._client.authorization_data, self._client.private.cookies_dict()):
-                if "ds_user_id" in source and _id(source["ds_user_id"]) != viewer_id:
+            auth = self._client.authorization_data
+            if "ds_user_id" in auth and _id(auth["ds_user_id"]) != viewer_id:
+                raise ViewerError("identity_unconfirmed")
+            # 辞書化するとドメインやパスが異なる同名Cookieの矛盾を見落とす。
+            for cookie in self._client.private.cookies:
+                if cookie.name == "ds_user_id" and _id(cookie.value) != viewer_id:
                     raise ViewerError("identity_unconfirmed")
             if self._client.user_id is not None and _id(self._client.user_id) != viewer_id:
                 raise ViewerError("identity_unconfirmed")
