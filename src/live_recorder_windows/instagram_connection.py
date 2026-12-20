@@ -88,7 +88,10 @@ def _auth_signals(path, data, previous):
     # Bloks の action には多重にエスケープされた JSON や表示文が含まれる。
     # 数字だけ、汎用の challenge、コード入力画面だけでは番号照合と判定しない。
     try:
-        text = json.dumps(data, ensure_ascii=False)[:1_000_000].lower()
+        text = json.dumps(data, ensure_ascii=False)
+        if "truncated" in result:
+            result["truncated"] |= len(text) > 1_000_000
+        text = text[:1_000_000].lower()
         text = re.sub(r"\\u([0-9a-f]{4})", lambda m: chr(int(m[1], 16)), text).replace("\\", "")
         result["number"] |= bool(re.search(
             r'"(?:number_matching_code|matching_number|number_to_match|approval_number|number_match_code)"'
@@ -108,6 +111,16 @@ def _auth_signals(path, data, previous):
             "承認待ち", "ログインを承認", "通知を確認", "承認を待"))
         result["two_step"] |= "two_step_verification" in text or bool(re.search(r'"two_factor_required"\s*:\s*true\b', text))
         result["code"] |= AP_2SV_CODE_ENTRY in text or "two_step_verification.verify_code" in text
+        if "approval_check" in result:
+            # 公開診断例の参照先を区別する。未選択の分岐にも現れるので送信判断には使わない。
+            for key, app in (("approval_check", "com.bloks.www.two_step_verification.has_been_allowed.async"),
+                             ("notification_status", "com.bloks.www.caa.notif_status.async")):
+                result[key] |= bool(re.search(r"(?<![\w.])" + re.escape(app) + r"(?![\w.])", text))
+            result["profile_entry"] |= path.endswith("/" + AP_2SV_ENTRYPOINT + "/")
+            result["standard_entry"] |= path.endswith("/com.bloks.www.two_step_verification.entrypoint/")
+            result["layout_action"] |= "bloks_payload" in text and '"action"' in text
+            result["numeric_label"] |= bool(re.search(
+                r'"(?:text|label|title|accessibility_label)"\s*:\s*"[0-9]{2,3}"', text))
     except (ValueError, RecursionError):
         result["parsed"] = False
     return result
@@ -395,11 +408,16 @@ class InstagramViewer(LocalViewer):
             poll_seconds, comment_seconds, heartbeat_seconds = POLL_SECONDS, COMMENT_SECONDS, HEARTBEAT_SECONDS
         self.grant = grant
         self.normal_login = type(grant) is LoginGrant
+        self.fresh = type(grant) is AuthGrant and grant.fresh
+        self._username = self._password = None
         self.record_once = type(grant) is AuthGrant and grant.record_once
         self.diagnostic = None
         if type(grant) is AuthGrant and grant.diagnose:
             self.diagnostic = dict(stage="none", parsed=False, number=False, matching=False,
                                    approval=False, two_step=False, code=False)
+            if self.fresh:
+                self.diagnostic.update(approval_check=False, notification_status=False, profile_entry=False,
+                                       standard_entry=False, layout_action=False, numeric_label=False, truncated=False)
         self._sample_request = None
         self._sample_sent = False
         self.auth_only = self.normal_login or type(grant) is AuthGrant
@@ -409,7 +427,7 @@ class InstagramViewer(LocalViewer):
         if self.auth_only:
             if not web_required or http is not None or manifests or hosts != {grant.account: None}:
                 raise ExternalHeld("認証試験の対象が一致しません")
-            self.credentials = {} if self.normal_login else AUTH_CREDENTIALS
+            self.credentials = {} if self.normal_login or self.fresh else AUTH_CREDENTIALS
             expires = min(expires, grant.expires)
         elif grant is not None:
             require_live()
@@ -604,7 +622,7 @@ class InstagramViewer(LocalViewer):
             if not self._client or self._client.username != self._username or self._account != self.grant.account:
                 raise ExternalHeld("ログイン対象が変わりました")
             return
-        login = self.secrets.stored.get(self.credentials["instagram_user"][0], "").strip()
+        login = self._username if self.fresh else self.secrets.stored.get(self.credentials["instagram_user"][0], "").strip()
         if (not login or not self._client or self._client.username != login
                 or self._account != self.grant.account or self._account not in self.auth_targets()):
             raise ExternalHeld("認証対象が変わりました")
@@ -885,17 +903,18 @@ class InstagramViewer(LocalViewer):
             session._client = httpx.AsyncClient(transport=httpx.MockTransport(self._send),
                                                  follow_redirects=False, trust_env=False)
         try:
-            login = self._username if self.normal_login else self.secrets.stored[self.credentials["instagram_user"][0]]
+            transient = self.normal_login or self.fresh
+            login = self._username if transient else self.secrets.stored[self.credentials["instagram_user"][0]]
             if self.grant and not self.auth_only and login != self.grant.login:
                 raise ViewerError("instagram_unset")
-            password = self._password if self.normal_login else self.secrets.stored[self.credentials["instagram_password"][0]]
+            password = self._password if transient else self.secrets.stored[self.credentials["instagram_password"][0]]
             self._check_operation()
             ok = await client.login(login, password)
             self.trial.check()
             self._accept_login(ok)
         finally:
             client.password = None
-            if self.normal_login:
+            if self.normal_login or self.fresh:
                 self._password = None
 
     def _accept_login(self, ok):
@@ -991,6 +1010,16 @@ class InstagramViewer(LocalViewer):
         finally:
             with self._lifecycle:
                 self._auth_task = None
+
+    def authenticate_fresh(self, username, password):
+        with self._operation():
+            if not self.fresh or self._attempted or self.cancelled.is_set():
+                return "stopped"
+            self._username, self._password = username, password
+            try:
+                return self.authenticate("")
+            finally:
+                self._password = None
 
     def authenticate(self, code):
         # CAAのコード入力だけは同じチャレンジを一度だけ継続する。
@@ -1644,7 +1673,7 @@ class InstagramViewer(LocalViewer):
         if self._closed:
             return
         self._closed = True
-        if self.normal_login:
+        if self.normal_login or self.fresh:
             self._username = self._password = None
         self.blocked = "instagram_revoked"
         try:

@@ -75,6 +75,7 @@ class Preparation:
         self.auth_only = getattr(viewer, "auth_only", False)
         self.record_once = getattr(viewer, "record_once", False)
         self.diagnose = getattr(viewer, "diagnostic", None) is not None
+        self.fresh = getattr(viewer, "fresh", False)
         self.session_saved = False
         if self.record_once:
             viewer.save_sample = self._save_sample
@@ -246,6 +247,10 @@ class Preparation:
             if self.diagnose:
                 signals = self.viewer.diagnostic.copy()
                 extra = {"diagnostic": signals, "session_saved": self.session_saved}
+                if self.fresh:
+                    extra["fresh"] = True
+                    if state == "issued":
+                        message = "開始待ちです。送信が中断された場合は許可を取り消してください。"
                 if state == "authenticated":
                     message += (" 専用セッションを暗号化して保存しました。" if self.session_saved
                                 else " 専用セッションの保存を確認できません。")
@@ -256,6 +261,11 @@ class Preparation:
                               ("two_step", "二段階認証"), ("code", "コード入力"))
                     found = "・".join(label for key, label in labels if signals[key]) or "既知の兆候を検出できません"
                     message += f" 最後の応答は{stage}です。認証応答の診断結果は「{found}」。"
+                    if self.fresh:
+                        refs = [label for key, label in (("approval_check", "承認確認"), ("notification_status", "通知状態"),
+                                                         ("numeric_label", "短い数字の表示項目")) if signals[key]]
+                        if refs:
+                            message += " 参考情報に「" + "・".join(refs) + "」があります。承認待ちや照合番号とは限りません。"
                     if not signals["parsed"]:
                         message += " 最後の本文は未解析です。"
             return {**extra, "revision": revision, "state": state, "message": message,
@@ -278,6 +288,11 @@ class Preparation:
                 return self.status()
             state = self.status()["state"]
             issue_keys = {"account", "confirmed"}
+            start_keys = {"username", "password"} if self.fresh else set()
+            if self.fresh:
+                issue_keys.add("fresh")
+                if action == "issue" and body.get("fresh") is not True:
+                    raise Rejected(422, "別アカウントでの試験の確認が必要です")
             if self.diagnose:
                 issue_keys.add("diagnose")
                 if action == "issue" and body.get("diagnose") is not True:
@@ -289,15 +304,21 @@ class Preparation:
             if not self.auth_only:
                 issue_keys.update({"host_id", "viewer_id"})
             if action == "issue" and (keys == issue_keys or (
-                    self.auth_only and keys == issue_keys | {"username", "password"})):
+                    self.auth_only and not self.fresh and keys == issue_keys | {"username", "password"})):
                 self.issue(body)
                 return self.status()
-            elif self.viewer and ((action == "start" and state == "issued" and not keys)
+            elif self.viewer and ((action == "start" and state == "issued" and keys == start_keys)
                                   or (not self.auth_only and action == "reauth" and state in {"challenge", "reauth"} and not keys)
                                   or (action == "verify" and state == "two_factor" and keys == {"code"})):
                 if action == "reauth" and self.service.recorder.has_active_recordings():
                     raise Rejected(409, "録画停止処理の完了後に再認証してください")
                 code = body.get("code", "")
+                if self.fresh and action == "start":
+                    user, password = body.pop("username"), body.pop("password")
+                    if (not isinstance(user, str) or not isinstance(password, str) or not 0 < len(password) <= 512
+                            or any(c in password for c in "\r\n\0")):
+                        raise Rejected(422, "ユーザー名とパスワードを入力してください")
+                    user = login_name(user)
                 if action == "verify" and (not isinstance(code, str) or not re.fullmatch("[0-9]{6,8}", code)):
                     raise Rejected(422, "確認コードは半角数字6〜8桁で入力してください")
                 # 同じ画面からの取消だけを受け付け、認証要求の再送を拒否する。
@@ -326,7 +347,13 @@ class Preparation:
 
         # SDKを待つ間は取消・認証情報変更・対象削除を妨げない。
         try:
-            result = self.viewer.authenticate(code)
+            if self.fresh and action == "start":
+                try:
+                    result = self.viewer.authenticate_fresh(user, password)
+                finally:
+                    user = password = None
+            else:
+                result = self.viewer.authenticate(code)
         except LedgerUnavailable:
             # コードを送信済みか判断できない。古い手続きを再送しない。
             self.viewer.invalidate_login()
@@ -410,9 +437,9 @@ class Preparation:
                 self.viewer.grant.check(self.service.target)
             except ExternalHeld:
                 raise Rejected(409, "実認証の許可条件を確認できません") from None
-            if "username" in body:
+            if not self.fresh and "username" in body:
                 self._save_login(body["username"], body["password"])
-        if not secrets.activate_instagram_test(auth_only=self.auth_only):
+        if not self.fresh and not secrets.activate_instagram_test(auth_only=self.auth_only):
             raise Rejected(409, "専用のユーザー名とパスワードを登録してください")
         self.account = account
         self.viewer_id = body.get("viewer_id")

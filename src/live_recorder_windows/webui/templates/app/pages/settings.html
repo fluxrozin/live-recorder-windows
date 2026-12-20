@@ -88,10 +88,12 @@
         </div>
         {% elif trial and trial.auth_only %}
         {% include "app/partials/instagram_trial.html" %}
+        {% if login_secrets %}
         <details class="fold">
           <summary>Instagram の保存済み認証情報を管理</summary>
           {% for s in login_secrets %}{{ secret_card(s) }}{% endfor %}
         </details>
+        {% endif %}
         {% endif %}
         {% for s in secrets %}{{ secret_card(s) }}{% endfor %}
         {% if trial and not trial.auth_only %}{% include "app/partials/instagram_trial.html" %}{% endif %}
@@ -128,7 +130,11 @@
       <p>ご本人の視聴者アカウントを入力してください。ログインのため、Instagram に端末登録と署名付きの認証要求を送信します。</p>
       {% else %}
       <p>実認証試験の対象は <strong>@{{ trial_targets|first|default("") }}</strong> です。専用の視聴者アカウントを使用してください。</p>
+      {% if trial.fresh is defined %}
+      <p>今回はご本人の別の視聴者アカウントを入力してください。保存済みのログイン情報は使いません。</p>
+      {% else %}
       <label id="ig-saved-option" hidden><input type="checkbox" id="ig-saved"> 保存済みのユーザー名とパスワードを使う</label>
+      {% endif %}
       {% endif %}
       {% for id, label, limit in [("ig-user", "ユーザー名", 31), ("ig-password", "パスワード", 512)] %}
       <div class="fld">
@@ -141,6 +147,9 @@
       {% endfor %}
       {% if instagram_login %}
       <p class="hp">ログインに成功すると、このPCのセッションと端末情報を暗号化して保存し、以前の内容を置き換えます。ユーザー名、パスワード、確認コードは保存しません。監視・録画は開始しません。</p>
+      {% elif trial.fresh is defined %}
+      <p class="hp">ユーザー名、パスワード、確認コード、照合番号、応答本文は保存しません。認証先2つで合計毎分20回、最長10分・通算200回までです。</p>
+      <label><input type="checkbox" id="ig-confirm" data-diagnose data-fresh required> 別アカウントで実認証・端末登録・署名と診断を1回許可し、成功時はセッションと端末情報を専用環境に暗号化して保存する</label>
       {% else %}
       <p class="hp">入力した場合は2項目を専用環境に暗号化して保存し、既存の値を置き換えます。Instagram への送信は最長10分、認証先2つで合計毎分20回・通算200回まで。{% if trial.diagnostic is defined %}確認コード・照合番号・応答本文は保存しません。{% else %}確認コードとセッションは保存しません。{% endif %}</p>
       {% if trial.record_once %}

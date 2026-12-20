@@ -52,7 +52,7 @@ def test_bad_url(value):
 @pytest.fixture
 def local(tmp_path, browser_port, request, monkeypatch):
     root = tmp_path / "ig"
-    if getattr(request, "param", None) in {"auth", "sample", "diagnose"}:
+    if getattr(request, "param", None) in {"auth", "sample", "diagnose", "fresh"}:
         root = tmp_path / "build" / "ig-live"
         root.parent.mkdir()
     prepare_dedicated(Path.cwd(), root, browser_port)
@@ -67,7 +67,7 @@ def local(tmp_path, browser_port, request, monkeypatch):
     viewer = LocalViewer(hosts={"host.a_b": "100", "guest": "200"}, expires=time.time() + 120, maximum=300,
                          lookup=lambda name: None, read_page=lambda bid, cursor: Page(bid, ()), poll_seconds=0.5)
     viewer.read_profile = lambda name: {"username": name, "id": viewer.hosts[name], "followed_by_viewer": True}
-    if getattr(request, "param", None) in {"auth", "sample", "diagnose"}:
+    if getattr(request, "param", None) in {"auth", "sample", "diagnose", "fresh"}:
         from live_recorder_windows import instagram_connection, instagram_trial
 
         monkeypatch.setattr(instagram_trial, "__file__", str(tmp_path / "src" / "package" / "instagram_trial.py"))
@@ -77,7 +77,8 @@ def local(tmp_path, browser_port, request, monkeypatch):
         (shared / "owner.json").write_text(json.dumps({"project_root": str(tmp_path)}), encoding="utf-8")
         settings["runtime"]["disable_scheduler"] = True
         grant = instagram_trial.AuthGrant("host.a_b", time.time() + 600, 20, True, True,
-                                          record_once=request.param == "sample", diagnose=request.param == "diagnose")
+                                          record_once=request.param == "sample", diagnose=request.param in {"diagnose", "fresh"},
+                                          fresh=request.param == "fresh")
         viewer = instagram_connection.InstagramViewer(hosts={"host.a_b": None}, expires=grant.expires, grant=grant)
     elif getattr(request, "param", None) == "login":
         import os
@@ -991,6 +992,71 @@ def test_auth_diagnostic(local, auth_transport, case, caplog, monkeypatch):
     assert viewer._client is None and viewer.trial is None and not prep.status()["can_issue"]
 
 
+@pytest.mark.parametrize("local", ["fresh"], indirect=True)
+@pytest.mark.parametrize("case", ["ok", "profile", "cancel", "notification", "denied"])
+def test_fresh_auth(local, auth_transport, case, caplog):
+    import httpx
+    from aiograpi.mixins.bloks import AP_2SV_ENTRYPOINT
+
+    from live_recorder_windows.external import ExternalHeld
+    from live_recorder_windows.instagram_preparation import AUTH_CREDENTIALS
+
+    service, viewer = local
+    prep = service.web.preparation
+    calls, responses = auth_transport
+    create_streamer(service.engine, platform="instagram", identifier=URL)
+    prior = {k: "old.viewer" if ref == "instagram_user" else "old-password" for ref, (k, _) in AUTH_CREDENTIALS.items()}
+    service.secrets.write_many(prior)
+    assert not service.web.instagram_credentials
+    with pytest.raises(ExternalHeld):
+        replace(viewer.grant, diagnose=False).check(service.target)
+    issue = dict(action="issue", revision=prep.revision, confirmed=True, account="host.a_b", diagnose=True)
+    pair = dict(username="new.viewer", password="synthetic-pass")
+    for invalid in (issue, dict(**issue, fresh=True, **pair), dict(**issue, fresh=True, record_once=True)):
+        with pytest.raises(Rejected):
+            prep.act(invalid)
+    status = prep.act(dict(**issue, fresh=True))
+    assert status["fresh"] and not calls
+    start = dict(action="start", revision=status["revision"])
+    for invalid in (start, dict(**start, username="new.viewer"), dict(**start, **pair, fresh=True)):
+        with pytest.raises(Rejected):
+            prep.act(invalid)
+    assert not calls
+    if case == "cancel":
+        prep.cancel()
+        with pytest.raises(Rejected):
+            prep.act(dict(**start, **pair))
+        assert not calls
+        return
+    login = "bloks/async_action/com.bloks.www.bloks.caa.login.async.send_login_request/"
+    if case == "profile":
+        auth_code_response(responses)
+        responses["bloks/async_action/" + AP_2SV_ENTRYPOINT + "/"] = {
+            "layout": {"bloks_payload": {"action": '("com.bloks.www.two_step_verification.has_been_allowed.async")'}},
+            "view": {"text": "841"}}
+    elif case == "denied":
+        responses[login] = httpx.Response(403, json={"status": "fail", "title": "ログインを承認"})
+    else:
+        responses[login]["login_response"] = {"logged_in_user": {"username": "new.viewer", "pk": "123"}}
+        suffix = "" if case == "notification" else ".unrelated"
+        responses[login]["action"] = "com.bloks.www.caa.notif_status.async" + suffix
+    result = prep.act(dict(**start, **pair))
+    flags = result["diagnostic"]
+    assert flags["approval_check"] == flags["profile_entry"] == flags["numeric_label"] == (case == "profile")
+    assert flags["notification_status"] == (case == "notification")
+    assert flags["approval"] == (case == "denied") and not flags["number"]
+    assert result["session_saved"] == (case in {"ok", "notification"})
+    assert calls.count(login) == 1 and not any("has_been_allowed" in p or "notif_status" in p for p in calls)
+    assert viewer._username is viewer._password is viewer._client is viewer.trial is None
+    assert "841" not in result["message"]
+    fresh = Secrets(service.target.root)
+    assert all(fresh.stored[key] == value for key, value in prior.items())
+    for value in pair.values():
+        assert value not in str(result) + caplog.text + (fresh.instagram_session(trial=True) or "")
+    with pytest.raises(Rejected):
+        prep.act(dict(**start, **pair))
+
+
 def test_trial_session_duplicate_key(tmp_path):
     from live_recorder_windows.secrets_env import TRIAL_SESSION, SecretUnavailable
 
@@ -1239,7 +1305,8 @@ def test_login_pair_requires_valid_grant_and_atomic_save(local, monkeypatch):
 
 
 @pytest.mark.serial
-@pytest.mark.parametrize("local,cancel_busy", [("auth", False), ("auth", True), ("diagnose", False)], indirect=["local"])
+@pytest.mark.parametrize("local,cancel_busy", [("auth", False), ("auth", True), ("diagnose", False),
+                                               ("fresh", False)], indirect=["local"])
 def test_web_auth_only(local, auth_transport, ui, tmp_path, cancel_busy):
     import sqlite3
     from contextlib import closing
@@ -1258,6 +1325,9 @@ def test_web_auth_only(local, auth_transport, ui, tmp_path, cancel_busy):
     ui.get_by_role("button", name="ログイン", exact=True).press("Enter")
     dialog = ui.get_by_role("dialog", name="Instagram にログイン")
     expect(dialog).to_be_visible()
+    if viewer.fresh:
+        expect(ui.locator("#ig-saved")).to_have_count(0)
+        expect(dialog).to_contain_text("別の視聴者アカウント")
     expect(ui.locator("#ig-user")).to_be_focused()
     assert dialog.evaluate("el => el.scrollWidth <= el.clientWidth")
     dialog.screenshot(path=tmp_path / "login.png")
@@ -1289,7 +1359,11 @@ def test_web_auth_only(local, auth_transport, ui, tmp_path, cancel_busy):
     expect(ui.locator("#ig-password")).to_have_value("")
     expect(ui.locator("#ig-status")).to_contain_text("二段階", timeout=20000)
     expect(ui.locator("#ig-code")).to_be_focused()
-    assert "synthetic-pass" not in ui.content() and b"synthetic-pass" not in service.secrets.path.read_bytes()
+    assert "synthetic-pass" not in ui.content()
+    if viewer.fresh:
+        assert not service.secrets.path.exists()
+    else:
+        assert b"synthetic-pass" not in service.secrets.path.read_bytes()
     ui.set_viewport_size({"width": 390, "height": 780})
     assert ui.evaluate("document.documentElement.scrollWidth <= innerWidth")
     ui.locator(".ig-trial").screenshot(path=tmp_path / "auth.png")
@@ -1310,6 +1384,12 @@ def test_web_auth_only(local, auth_transport, ui, tmp_path, cancel_busy):
     expect(ui.locator("#ig-status")).to_contain_text("視聴者IDを自動取得しました")
     if viewer.diagnostic is not None:
         expect(ui.locator("#ig-status")).to_contain_text("専用セッションを暗号化して保存しました")
+    if viewer.fresh:
+        from live_recorder_windows.instagram_preparation import AUTH_CREDENTIALS
+
+        current = Secrets(service.target.root)
+        assert all(current.state(key) == "unset" for key, _ in AUTH_CREDENTIALS.values())
+        assert current.instagram_session(trial=True) and current.instagram_session() is None
     assert calls.count(login) == calls.count(submit) == 1 and viewer.trial is None
     expect(ui.locator("[data-ig=start]")).not_to_be_visible()
 

@@ -569,7 +569,7 @@ function setupTrial() {
     } else $("#ig-fields").hidden = !data.can_issue;
     $("#ig-otp").hidden = state !== "two_factor";
     const visible = {
-      issue: data.can_issue, start: (data.replay || data.auth_only) && state === "issued", verify: state === "two_factor",
+      issue: data.can_issue, start: !data.fresh && (data.replay || data.auth_only) && state === "issued", verify: state === "two_factor",
       reauth: !data.auth_only && ["challenge", "reauth"].includes(state), refresh: true,
       revoke: ["issued", "authenticating", "active", "two_factor", "unavailable", "revoke_failed"].includes(state)
         || (!data.auth_only && ["challenge", "reauth"].includes(state)),
@@ -604,17 +604,17 @@ function setupTrial() {
       clearUser();
       clearPassword();
       for (const field of $$(".fld", login)) {
-        field.hidden = saved.checked;
-        $("input", field).disabled = saved.checked;
+        field.hidden = !!saved?.checked;
+        $("input", field).disabled = !!saved?.checked;
       }
       $("#ig-confirm").checked = false;
     }
     function clearLogin() {
-      saved.checked = false;
+      if (saved) saved.checked = false;
       switchLogin();
     }
-    saved.addEventListener("change", switchLogin);
-    opener.addEventListener("click", () => {
+    saved?.addEventListener("change", switchLogin);
+    if (saved) opener.addEventListener("click", () => {
       $("#ig-saved-option").hidden = $$('[data-secret^="instagram_"] .bdg.ok').length !== 2;
     });
     login.addEventListener("close", clearLogin);
@@ -625,14 +625,18 @@ function setupTrial() {
       const fields = { account: $("#ig-account").value, confirmed: $("#ig-confirm").checked };
       if ($("#ig-confirm").hasAttribute("data-record-once")) fields.record_once = true;
       if ($("#ig-confirm").hasAttribute("data-diagnose")) fields.diagnose = true;
-      if (!saved.checked) {
-        fields.username = $("#ig-user").value;
-        fields.password = $("#ig-password").value;
-      }
+      const fresh = $("#ig-confirm").hasAttribute("data-fresh");
+      const input = saved?.checked ? null : { username: $("#ig-user").value, password: $("#ig-password").value };
+      if (fresh) fields.fresh = true;
+      else if (input) Object.assign(fields, input);
       clearLogin();
       login.close();
       $("#ig-status").textContent = "認証情報を確認しています…";
-      await act(opener, "issue", fields);
+      try {
+        await act(opener, "issue", fields, fresh ? input : null);
+      } finally {
+        if (input) input.username = input.password = "";
+      }
     });
   }
   card.addEventListener("click", (event) => {
@@ -640,7 +644,7 @@ function setupTrial() {
     if (!button) return;
     act(button, button.dataset.ig);
   });
-  async function act(button, action, fields) {
+  async function act(button, action, fields, input) {
     if (action === "refresh") return refresh();
     const request = ++operation;
     ++sequence;
@@ -650,6 +654,7 @@ function setupTrial() {
       account: $("#ig-account").value, host_id: $("#ig-host")?.value,
       viewer_id: $("#ig-viewer")?.value, confirmed: $("#ig-confirm").checked,
     });
+    if (action === "start" && input) Object.assign(data, input);
     if (action === "verify") {
       checkDeadline();
       if ($("#ig-otp").hidden) return;
@@ -658,9 +663,13 @@ function setupTrial() {
     }
     code.value = "";
     $("#ig-confirm").checked = false;
-    let response = await running(button, () => api("POST", url, data).catch(() => null));
+    let response = await running(button, () => {
+      const pending = api("POST", url, data).catch(() => null);
+      if (action === "start" && input) input.username = input.password = data.username = data.password = "";
+      return pending;
+    });
     if (response?.ok && (!validInstagramState(response.json, true) || response.json.revision === data.revision ||
-        (fields && (!response.json.auth_only || response.json.account !== fields.account ||
+        (fields && (!response.json.auth_only || !!response.json.fresh !== !!fields.fresh || response.json.account !== fields.account ||
           response.json.state !== "issued" || response.json.can_issue || response.json.deadline <= 0)))) response = null;
     if (fields?.username !== undefined) {
       fields.username = fields.password = data.username = data.password = "";
@@ -678,7 +687,7 @@ function setupTrial() {
       render(response.json);
       if (fields && response.json.state === "issued") {
         $("#ig-status").textContent = fields.record_once ? "認証・配信照会・録画を処理中です…" : "Instagram にログインしています…";
-        return act($('[data-ig="start"]', card), "start");
+        return act($('[data-ig="start"]', card), "start", null, input);
       }
       if (response.json.state === "two_factor") code.focus();
       else $("#ig-status").focus();

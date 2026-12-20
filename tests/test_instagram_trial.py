@@ -146,7 +146,7 @@ def test_sample_ledger(tmp_path):
         trial.release()
 
 
-@pytest.mark.parametrize("scope", ["instagram-auth-only", "instagram-auth-diagnostic"])
+@pytest.mark.parametrize("scope", ["instagram-auth-only", "instagram-auth-diagnostic", "instagram-auth-diagnostic-fresh"])
 def test_auth_usage_and_rolling_window(tmp_path, monkeypatch, scope):
     from live_recorder_windows import instagram_trial as ig
 
