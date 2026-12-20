@@ -46,3 +46,10 @@
   .sgrp, .scard { grid-template-columns: minmax(0, 1fr); }
   .ctl .inp, .ctl .sel, .ctl .path { min-width: 0; max-width: 100%; }
 }
+
+.ig-trial { grid-template-columns: minmax(0, 1fr); gap: 12px; overflow-wrap: anywhere; }
+.ig-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap: 12px; }
+.ig-fields label { min-width: 0; }
+.ig-fields .inp, .ig-fields .sel { display: block; width: 100%; margin-top: 4px; }
+.ig-confirm { grid-column: 1 / -1; }
+.ig-trial [hidden] { display: none; }

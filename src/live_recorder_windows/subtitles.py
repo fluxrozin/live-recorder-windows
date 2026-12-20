@@ -64,6 +64,7 @@ from .files import (
     checked_local_path,
     file_failure_reason,
     file_identity,
+    pin_media_input,
     remove_owned,
     replace_owned,
     session_work_lock,
@@ -91,6 +92,7 @@ from .media_ops import (
     publish_initial_subtitle,
     reconcile_subtitle_replacements,
     reserve_subtitle_replacement,
+    subtitle_content_id,
     subtitle_hold_message,
 )
 from .models import ALIGN_MODEL, ALLOWED_MODELS, EXTENDED_ASS_REQUIRED_MODELS
@@ -133,6 +135,7 @@ _QUEUE_PRIORITY = {"__stop__": 0, "extended_ass": 1, "ass": 2, "speech": 3}
 # 利用者の取消（待機中）・中止（処理中）は新しい状態を作らず failed とこの理由で記録する
 USER_CANCELLED_REASON = "利用者が取り消しました"
 USER_ABORTED_REASON = "利用者が中止しました"
+_ASS_ABORT_REQUESTED = "利用者の中止要求を受け付けました"
 
 TIMELINE_KINDS = EVENT_KINDS
 TIMELINE_TAGS = (
@@ -619,6 +622,16 @@ def _mark_extended_events(events: list[dict], header: dict, seg) -> None:
 def new_transcript_generation() -> str:
     token = uuid4().int
     return f"{token >> 64}-{token & ((1 << 64) - 1)}"
+
+
+def _no_active_extended_ass():
+    # 初回の標準ASS待機中は種別がNULL。拡張ASSの実際の競合だけを除外する。
+    return sa.or_(segments.c.ass_attempt_kind.is_distinct_from("extended"),
+                  segments.c.ass_state.is_(None), segments.c.ass_state.not_in(("pending", "running")))
+
+
+def _speech_inactive():
+    return sa.or_(segments.c.speech_state.is_(None), segments.c.speech_state.not_in(("pending", "running")))
 
 
 def _environment_block(reason: str | None) -> bool:
@@ -1247,7 +1260,7 @@ def _publish_or_replace(
                 stream.flush()
                 os.fsync(stream.fileno())
             if operation:
-                parked = reserve_subtitle_replacement(engine, seg.id, kind, target, temporary, existing_id, identity)
+                parked = reserve_subtitle_replacement(engine, seg.id, kind, target, temporary, existing_id, identity, content=content)
                 replace_owned(temporary, target, existing_id, parked_path=parked, source_id=identity)
             else:
                 replace_owned(temporary, target, existing_id, source_id=identity)
@@ -1262,9 +1275,17 @@ def _publish_or_replace(
     if replace_only:
         raise ValueError("出力済み字幕のパスまたは所有情報を確認できません")
     if operation:
+        if kind == "ass" and existing_path and Path(existing_path) != target:
+            if not existing_id or checked_local_path(Path(existing_path)) != target.with_name(target.stem + "_extended.ass"):
+                raise ValueError("旧名の拡張ASSの保存先を確認できません")
+            return publish_initial_subtitle(engine, seg.id, kind, target, content, legacy_id=existing_id)
         return publish_initial_subtitle(engine, seg.id, kind, target, content, missing_id=existing_id)
     write_new(target, content)
     return file_identity(target)
+
+
+class SubtitleStopping(Exception):
+    """停止要求により字幕ジョブを受け付けなかった。"""
 
 
 class SubtitlePipeline:
@@ -1321,7 +1342,11 @@ class SubtitlePipeline:
                 )
                 .values(
                     ass_state="failed",
-                    ass_error=stored_reason(reason),
+                    ass_error=sa.case(
+                        (sa.and_(segments.c.ass_state == "running", segments.c.ass_error == _ASS_ABORT_REQUESTED),
+                         USER_ABORTED_REASON),
+                        else_=stored_reason(reason),
+                    ),
                     ass_updated_at=now_iso,
                 )
             )
@@ -1407,12 +1432,16 @@ class SubtitlePipeline:
             next_wake = min(self._deferred_extended_ass.values())
         return min(5.0, max(0.1, next_wake - time.monotonic()))
 
+    def request_stop(self) -> None:
+        """受付終了が通知済みでも、キュー待ちの字幕処理を起こす。"""
+        self._stop.set()
+        self._queue.put((0, 0, "__stop__", ""))
+
     def stop(self, timeout: float | None = None) -> int:
         """字幕処理を止める。期限内に回収できなかったワーカー数（0または1）を返す。"""
-        self._stop.set()
+        self.request_stop()
         with self._lock:
             self._deferred_extended_ass.clear()
-        self._queue.put((0, 0, "__stop__", ""))
         budget = float(self.settings["runtime"]["speech_shutdown_timeout_seconds"])
         if timeout is not None:
             budget = min(budget, max(0.0, float(timeout)))
@@ -1463,7 +1492,6 @@ class SubtitlePipeline:
         mapping = {
             "speech": (segments.c.speech_state, "speech_error", "speech_updated_at"),
             "ass": (segments.c.ass_state, "ass_error", "ass_updated_at"),
-            "extended_ass": (segments.c.ass_state, "ass_error", "ass_updated_at"),
         }
         if kind not in mapping:
             return
@@ -1478,18 +1506,29 @@ class SubtitlePipeline:
     def release_environment_blocked(self) -> int:
         """モデル欠落や推論環境の blocked だけを pending に戻して再投入する。"""
         now_iso = datetime.now(UTC).isoformat()
-        with self.engine.begin() as connection:
-            rows = connection.execute(sa.select(segments).where(segments.c.speech_state == "blocked")).all()
-            released = []
-            for row in rows:
-                if row.ass_attempt_kind == "extended" and row.ass_state in ("pending", "running"):
-                    continue
-                if not _environment_block(row.speech_error):
-                    continue
-                connection.execute(segments.update().where(segments.c.id == row.id).values(
-                    speech_state="pending", speech_error=None, speech_updated_at=now_iso,
-                ))
-                released.append(row.id)
+        released = []
+        try:
+            with self._submission_transaction() as connection:
+                rows = connection.execute(sa.select(segments).where(segments.c.speech_state == "blocked")).all()
+                for row in rows:
+                    if row.ass_attempt_kind == "extended" and row.ass_state in ("pending", "running"):
+                        continue
+                    if not _environment_block(row.speech_error):
+                        continue
+                    # 読取後の手動再生成・取消・拡張ASS受付を上書きしない。
+                    updated = connection.execute(segments.update().where(
+                        segments.c.id == row.id, segments.c.state == "valid",
+                        segments.c.speech_state == "blocked", segments.c.speech_error == row.speech_error,
+                        segments.c.speech_updated_at == row.speech_updated_at,
+                        segments.c.transcript_generation == row.transcript_generation,
+                        _no_active_extended_ass(),
+                    ).values(
+                        speech_state="pending", speech_error=None, speech_updated_at=now_iso,
+                    )).rowcount
+                    if updated:
+                        released.append(row.id)
+        except SubtitleStopping:
+            return 0  # 次回起動時に再判定する。
         for seg_id in released:
             self._enqueue("speech", seg_id)
         return len(released)
@@ -1497,7 +1536,7 @@ class SubtitlePipeline:
     def _enqueue(self, kind: str, seg_id: str) -> bool:
         key = (kind, seg_id)
         with self._lock:
-            if key in self._queued:
+            if self._stop.is_set() or key in self._queued:
                 return False
             self._queued.add(key)
             self._seq += 1
@@ -1528,7 +1567,15 @@ class SubtitlePipeline:
             if kind == "__stop__":
                 break
             try:
+                if self._stop.is_set():
+                    break
                 if kind == "extended_ass":
+                    # 拡張ASSは取出し後はDBの試行IDと状態で排他する。旧試行の後片付けで
+                    # 取消・結果確定直後に再受付した別試行の投入を妨げない。
+                    with self._lock:
+                        if (kind, seg_id) not in self._queued:
+                            continue
+                        self._queued.remove((kind, seg_id))
                     self._run_extended_ass_for_segment(seg_id)
                 elif kind == "speech":
                     self._start_speech_or_wait(seg_id)
@@ -1542,8 +1589,9 @@ class SubtitlePipeline:
                     logger.exception("subtitle pipeline fail-record error kind=%s seg_id=%s", kind, seg_id)
                     self._stop.wait(1.0)
             finally:
-                with self._lock:
-                    self._queued.discard((kind, seg_id))
+                if kind != "extended_ass":
+                    with self._lock:
+                        self._queued.discard((kind, seg_id))
                 self.events.notify("speech", "history", "dashboard", "system")
 
     # ------------------------------------------------------------ コメントSRT再生成
@@ -1659,11 +1707,13 @@ class SubtitlePipeline:
                 stored.update(saved=True, sync_offset_ms=offset)
 
             # 区間をまたぐ移動も、補正値と各ファイルの所有世代を同じトランザクションで確定する。
-            with self._srt_publication(session_id if targets else None) as pins:
+            if enqueue_standard:
+                self._check_submission_open()
+            with self._srt_publication(session_id if targets else None) as (pins, outputs):
                 for item in targets:
                     content = render_assigned(assignment.cues[item.id], item.duration_ms, display_ms)
                     values, error = self._stage_srt(
-                        item, "srt", content, pins=pins, replace_only=not export, comment_state=sess.comment_state,
+                        item, "srt", content, pins=pins, outputs=outputs, replace_only=not export, comment_state=sess.comment_state,
                     )
                     changes.setdefault(item.id, {}).update(values)
                     if item.id == seg_id:
@@ -1672,7 +1722,8 @@ class SubtitlePipeline:
                             stored["error"] = error
                     elif values["srt_state"] in ("failed", "held"):
                         stored["sibling_failures"].append(item.id)
-                with self.engine.begin() as connection:
+                transaction = self._submission_transaction if enqueue_standard else self.engine.begin
+                with transaction() as connection:
                     for item_id, values in changes.items():
                         connection.execute(segments.update().where(segments.c.id == item_id).values(**values))
             for affected_id in enqueue_standard:
@@ -1690,13 +1741,16 @@ class SubtitlePipeline:
         """複数区間の出力でも、すべての元動画をDB確定・中断回収まで保持する。"""
         with ExitStack() as pins:
             try:
-                yield pins
+                # 全区間の新版をDB確定まで固定する。ロールバック時に戻せるよう照合前に解放する。
+                with ExitStack() as outputs:
+                    yield pins, outputs
             finally:
                 if session_id is not None:
                     reconcile_subtitle_replacements(self.engine, session_id)
 
     def _stage_srt(
-        self, seg, kind: str, content: bytes, *, pins: ExitStack, replace_only: bool, comment_state: str | None = None,
+        self, seg, kind: str, content: bytes, *, pins: ExitStack, outputs: ExitStack, replace_only: bool,
+        comment_state: str | None = None,
     ) -> tuple[dict, str | None]:
         """置換台帳を残して公開し、呼出元が入力と一緒に確定するDB列を返す。"""
         speech = kind == "speech"
@@ -1715,6 +1769,7 @@ class SubtitlePipeline:
                     target, content, existing_path=getattr(seg, kind + "_path"), existing_id=identity,
                     operation=(self.engine, seg, kind, pins), replace_only=replace_only,
                 )
+                outputs.enter_context(pin_media_input(target, (vol, fid), expected_content=subtitle_content_id(content)))
                 values.update({
                     state_key: "valid", kind + "_path": str(target),
                     kind + "_volume_id": str(vol), kind + "_file_id": str(fid),
@@ -1786,9 +1841,9 @@ class SubtitlePipeline:
             transcript = read_transcript(seg)
             if transcript is None:
                 raise RuntimeError("音声SRTを出力するには文字起こしが必要です")
-            with self._srt_publication(seg.session_id) as pins:
+            with self._srt_publication(seg.session_id) as (pins, outputs):
                 values, error = self._stage_srt(
-                    seg, "speech", render_speech_srt(transcript, seg.duration_ms or 0), pins=pins, replace_only=False,
+                    seg, "speech", render_speech_srt(transcript, seg.duration_ms or 0), pins=pins, outputs=outputs, replace_only=False,
                 )
                 with self.engine.begin() as connection:
                     connection.execute(segments.update().where(segments.c.id == seg_id).values(**values))
@@ -1826,32 +1881,29 @@ class SubtitlePipeline:
     def _note_gpu_wait(self, seg_id: str, reason: str) -> None:
         now_iso = datetime.now(UTC).isoformat()
         with self.engine.begin() as connection:
-            row = connection.execute(
-                sa.select(segments.c.speech_state, segments.c.speech_error).where(segments.c.id == seg_id)
-            ).first()
-            if row is None or row.speech_state not in (None, "pending"):
-                return
-            if row.speech_state == "pending" and row.speech_error == reason:
-                return
-            connection.execute(segments.update().where(segments.c.id == seg_id).values(
+            updated = connection.execute(segments.update().where(
+                segments.c.id == seg_id,
+                sa.or_(segments.c.speech_state.is_(None),
+                       sa.and_(segments.c.speech_state == "pending", segments.c.speech_error.is_distinct_from(reason))),
+            ).values(
                 speech_state="pending", speech_error=stored_reason(reason), speech_updated_at=now_iso,
-            ))
-        logger.info("speech waiting for idle gpu seg_id=%s reason=%s", seg_id, reason)
+            )).rowcount
+        if updated:
+            logger.info("speech waiting for idle gpu seg_id=%s reason=%s", seg_id, reason)
 
     def _block_unstarted_speech(self, seg_id: str, reason: str) -> bool:
         now_iso = datetime.now(UTC).isoformat()
         with self.engine.begin() as connection:
-            row = connection.execute(
-                sa.select(segments.c.speech_state).where(segments.c.id == seg_id)
-            ).first()
-            if row is None or row.speech_state not in (None, "pending"):
-                return False
-            connection.execute(segments.update().where(segments.c.id == seg_id).values(
+            return bool(connection.execute(segments.update().where(
+                segments.c.id == seg_id,
+                sa.or_(segments.c.speech_state.is_(None), segments.c.speech_state == "pending"),
+            ).values(
                 speech_state="blocked", speech_error=stored_reason(reason), speech_updated_at=now_iso,
-            ))
-        return True
+            )).rowcount)
 
     def _start_speech_or_wait(self, seg_id: str) -> None:
+        if self._stop.is_set():
+            return
         with self.engine.connect() as connection:
             current = connection.execute(sa.select(segments.c.speech_state).where(segments.c.id == seg_id)).first()
         # 取消などで待機でなくなった区間の、キューに残った項目は実行しない
@@ -1886,11 +1938,14 @@ class SubtitlePipeline:
         if self.models is not None and hasattr(self.models, "notify_activity_changed"):
             self.models.notify_activity_changed()
         # 中止した試行では統合ASSを作り直さない
-        if res.get("speech_state") not in ("interrupted", "cancelled"):
+        if not self._stop.is_set() and res.get("speech_state") not in ("interrupted", "cancelled"):
             standard = self.run_ass_for_segment(seg_id)
             if (res.get("speech_state") == "completed" and standard.get("ass_state") in ("completed", "partial")
                     and not standard.get("preserved_extended") and self.voices is not None):
-                self._queue_auto_extended_ass(seg_id, res.get("generation"))
+                try:
+                    self._queue_auto_extended_ass(seg_id, res.get("generation"))
+                except SubtitleStopping:
+                    return  # 公開済みの標準版を維持する。
 
     def _queue_auto_extended_ass(self, seg_id, generation):
         """文字起こし直後の標準版を残し、照合可能な区間だけを既存の拡張ASSキューへ送る。"""
@@ -1906,7 +1961,7 @@ class SubtitlePipeline:
         with self._session_lock(session_id):
             if self._archive_deletion_recorded(session_id):
                 return
-            with self.engine.begin() as connection:
+            with self._submission_transaction() as connection:
                 seg = connection.execute(sa.select(segments).where(segments.c.id == seg_id)).first()
                 if (not seg or seg.state != "valid" or seg.speech_state != "completed" or not seg.speech_cue_count
                         or speech_generation(seg) != generation or seg.ass_attempt_kind != "standard"
@@ -1943,6 +1998,8 @@ class SubtitlePipeline:
     def run_speech_for_segment(self, seg_id: str) -> dict:
         try:
             return self._speech_attempt(seg_id)
+        except SubtitleStopping:
+            return {"segment_id": seg_id, "speech_state": "interrupted"}
         finally:
             with self._lock:
                 self._cancel.pop(("speech", seg_id), None)
@@ -1981,7 +2038,7 @@ class SubtitlePipeline:
             }
             if not has_existing_committed:
                 start_values.update(speech_model=model_name, speech_language=language, speech_device=device)
-            with self.engine.begin() as connection:
+            with self._submission_transaction() as connection:
                 connection.execute(segments.update().where(segments.c.id == seg_id).values(**start_values))
             cancel = self._register_cancel("speech", seg_id)
             self.events.notify("speech", "dashboard")
@@ -1989,7 +2046,7 @@ class SubtitlePipeline:
         try:
             if file_identity(video_path) != (int(seg.volume_id), int(seg.file_id)):
                 raise ValueError("動画の所有を確認できません")
-            tools = MediaTools.resolve(self.settings["paths"]["ffmpeg_bin"])
+            tools = MediaTools.resolve(self.settings["paths"]["ffmpeg_bin"], stop=_Halt(self._stop, cancel))
             _, _, has_audio = tools.probe_geometry(video_path, 15.0)
             if not has_audio:
                 status, cues, reason = "no_audio", [], "音声トラックがありません（対象外）"
@@ -1999,6 +2056,8 @@ class SubtitlePipeline:
                 status, cues, reason = self._run_worker_subprocess(
                     tools, video_path, model_name, language, device, seg_id, cancel=cancel,
                 )
+        except MediaInterrupted as exc:
+            status, cues, reason = "interrupted", [], str(exc)
         except Exception as exc:
             logger.warning("音声認識に失敗 segment=%s", seg_id, exc_info=True)
             status, cues, reason = "failed", [], _processing_failure_reason(exc, "音声認識", video=video_path)
@@ -2111,11 +2170,11 @@ class SubtitlePipeline:
         if device is not None:
             values["speech_device"] = device
         result = {"segment_id": seg.id, "speech_state": state, "cues": len(cues), "generation": values["transcript_generation"]}
-        with self._srt_publication(seg.session_id if seg.speech_path else None) as pins:
+        with self._srt_publication(seg.session_id if seg.speech_path else None) as (pins, outputs):
             if seg.speech_path:
                 if ready:
                     output, _ = self._stage_srt(
-                        seg, "speech", render_speech_srt(cues, seg.duration_ms or 0), pins=pins, replace_only=True,
+                        seg, "speech", render_speech_srt(cues, seg.duration_ms or 0), pins=pins, outputs=outputs, replace_only=True,
                     )
                     values.update(output)
                 else:
@@ -2173,37 +2232,20 @@ class SubtitlePipeline:
                 return "interrupted", [], "停止要求により音声抽出を中断しました"
             if halt.is_set():
                 return "interrupted", [], "停止要求により音声認識を中断しました"
-            job = Job()
             child_started = time.monotonic()
             deadline = child_started + timeout
-            try:
-                with out_file.open("wb") as stdout_fp, err_file.open("wb") as stderr_fp:
-                    proc = subprocess.Popen(
-                        [sys.executable, "-I", "-X", "utf8", "-m", "live_recorder_windows.speech_worker",
-                         str(wav), str(self.models.model_path(model_name)), language, device, compute_type, json.dumps(params)],
-                        stdout=stdout_fp, stderr=stderr_fp, env=child_environment(),
-                        creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS,
-                    )
-                    job.attach(proc)
-                    while proc.poll() is None:
-                        if halt.is_set():
-                            job.close()
-                            try:
-                                proc.wait(timeout=5)
-                            except subprocess.TimeoutExpired:
-                                proc.kill()
-                            return "interrupted", [], "停止要求により音声認識を中断しました"
-                        if time.monotonic() >= deadline:
-                            job.close()
-                            try:
-                                proc.wait(timeout=5)
-                            except subprocess.TimeoutExpired:
-                                proc.kill()
-                            return "failed", [], f"音声認識が期限（{int(timeout)}秒）を超過しました"
-                        halt.wait(0.1)
-            finally:
-                if job.handle:
-                    job.close()
+            with out_file.open("wb") as stdout_fp, err_file.open("wb") as stderr_fp, Job.worker(
+                [sys.executable, "-I", "-X", "utf8", "-m", "live_recorder_windows.speech_worker",
+                 str(wav), str(self.models.model_path(model_name)), language, device, compute_type, json.dumps(params)],
+                stdout=stdout_fp, stderr=stderr_fp, env=child_environment(),
+                creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS,
+            ) as proc:
+                while proc.poll() is None:
+                    if halt.is_set():
+                        return "interrupted", [], "停止要求により音声認識を中断しました"
+                    if time.monotonic() >= deadline:
+                        return "failed", [], f"音声認識が期限（{int(timeout)}秒）を超過しました"
+                    halt.wait(0.1)
             child_ms = round((time.monotonic() - child_started) * 1000)
             extract_ms = round((child_started - extract_started) * 1000)
             out = out_file.read_bytes() if out_file.is_file() else b""
@@ -2324,31 +2366,21 @@ class SubtitlePipeline:
         res_file = wav.with_name("overlap-result.json")
         err_file = wav.with_name("overlap-stderr.txt")
         req_file.write_text(json.dumps(request_payload, ensure_ascii=False), encoding="utf-8")
-        job = Job()
         deadline = time.monotonic() + timeout
-        try:
-            with err_file.open("wb") as stderr_fp:
-                proc = subprocess.Popen(
-                    [sys.executable, "-I", "-X", "utf8", "-m", "live_recorder_windows.profile_worker",
-                     str(req_file), str(res_file)],
-                    stdout=subprocess.DEVNULL, stderr=stderr_fp, env=child_environment(),
-                    creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS,
-                )
-                job.attach(proc)
-                while proc.poll() is None:
-                    if halt.is_set() or time.monotonic() >= deadline:
-                        job.close()
-                        try:
-                            proc.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-                        if halt.is_set():
-                            raise MediaInterrupted("停止要求により重なり自動検査を中断しました")
-                        raise RuntimeError("期限を超過しました")
-                    halt.wait(0.1)
-        finally:
-            if job.handle:
-                job.close()
+        if halt.is_set():
+            raise MediaInterrupted("停止要求により重なり自動検査を中断しました")
+        with err_file.open("wb") as stderr_fp, Job.worker(
+            [sys.executable, "-I", "-X", "utf8", "-m", "live_recorder_windows.profile_worker",
+             str(req_file), str(res_file)],
+            stdout=subprocess.DEVNULL, stderr=stderr_fp, env=child_environment(),
+            creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS,
+        ) as proc:
+            while proc.poll() is None:
+                if halt.is_set():
+                    raise MediaInterrupted("停止要求により重なり自動検査を中断しました")
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("期限を超過しました")
+                halt.wait(0.1)
         if proc.returncode != 0 or not res_file.is_file():
             tail = err_file.read_bytes()[-400:].decode("utf-8", errors="replace").strip() if err_file.is_file() else ""
             raise RuntimeError(stored_reason(tail or f"終了コード {proc.returncode}"))
@@ -2402,36 +2434,26 @@ class SubtitlePipeline:
         ), encoding="utf-8")
         out_file, err_file = wav.with_name("align-stdout.json"), wav.with_name("align-stderr.txt")
         worker = Path(speech_realign.__file__).with_name("align_worker.py")
-        job = Job()
         deadline = time.monotonic() + timeout
         align_py = (
             self.models.align_python_path()
             if self.models is not None and hasattr(self.models, "align_python_path")
             else speech_realign.align_python()
         )
-        try:
-            with out_file.open("wb") as stdout_fp, err_file.open("wb") as stderr_fp:
-                proc = subprocess.Popen(
-                    [str(align_py), "-I", "-X", "utf8", str(worker), str(wav),
-                     str(self.models.model_path(ALIGN_MODEL)), str(request)],
-                    stdout=stdout_fp, stderr=stderr_fp, env=child_environment(),
-                    creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS,
-                )
-                job.attach(proc)
-                while proc.poll() is None:
-                    if halt.is_set() or time.monotonic() >= deadline:
-                        job.close()
-                        try:
-                            proc.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-                        if halt.is_set():
-                            raise MediaInterrupted("停止要求により字幕の時刻合わせを中断しました")
-                        raise RuntimeError("期限を超過しました")
-                    halt.wait(0.1)
-        finally:
-            if job.handle:
-                job.close()
+        if halt.is_set():
+            raise MediaInterrupted("停止要求により字幕の時刻合わせを中断しました")
+        with out_file.open("wb") as stdout_fp, err_file.open("wb") as stderr_fp, Job.worker(
+            [str(align_py), "-I", "-X", "utf8", str(worker), str(wav),
+             str(self.models.model_path(ALIGN_MODEL)), str(request)],
+            stdout=stdout_fp, stderr=stderr_fp, env=child_environment(),
+            creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS,
+        ) as proc:
+            while proc.poll() is None:
+                if halt.is_set():
+                    raise MediaInterrupted("停止要求により字幕の時刻合わせを中断しました")
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("期限を超過しました")
+                halt.wait(0.1)
         if proc.returncode != 0:
             tail = err_file.read_bytes()[-400:].decode("utf-8", errors="replace").strip() if err_file.is_file() else ""
             raise RuntimeError(stored_reason(tail or f"終了コード {proc.returncode}"))
@@ -2450,6 +2472,8 @@ class SubtitlePipeline:
             if sess is None or sess.ended_at is None:
                 return {"segment_id": seg_id, "ass_state": "pending"}
         with self._session_lock(seg.session_id), ExitStack() as pins:
+            if self._stop.is_set():
+                return {"segment_id": seg_id, "ass_state": "pending"}
             if self._archive_deletion_recorded(seg.session_id):
                 return {"segment_id": seg_id, "ass_state": "blocked"}
             # 再読込して最新状態を取得
@@ -2552,7 +2576,7 @@ class SubtitlePipeline:
                         return {"segment_id": seg_id, "ass_state": retained_state, "preserved_last_good": True}
                 if file_identity(video_path) != (int(seg.volume_id), int(seg.file_id)):
                     raise ValueError("動画の所有を確認できません")
-                tools = MediaTools.resolve(self.settings["paths"]["ffmpeg_bin"])
+                tools = MediaTools.resolve(self.settings["paths"]["ffmpeg_bin"], stop=self._stop)
                 width, height, _ = tools.probe_geometry(video_path, 15.0)
                 ass_bytes, omitted = render_ass(
                     speech_cues=speech_cues, comment_cues=comment_cues, duration_ms=seg.duration_ms or 0,
@@ -2571,6 +2595,9 @@ class SubtitlePipeline:
                     target, ass_bytes, existing_path=existing_path, existing_id=existing_id,
                     operation=(self.engine, seg, "ass", pins),
                 )
+                pins.enter_context(pin_media_input(target, (vol, fid), expected_content=subtitle_content_id(ass_bytes)))
+            except MediaInterrupted:
+                return {"segment_id": seg_id, "ass_state": "pending"}
             except (OSError, ValueError) as exc:
                 logger.warning("統合ASSの生成に失敗 segment=%s", seg_id, exc_info=True)
                 reason = file_failure_reason(exc, video=video_path)
@@ -2605,7 +2632,21 @@ class SubtitlePipeline:
             return {"segment_id": seg_id, "ass_state": "partial" if partial else "completed", "omitted": omitted}
 
     # ------------------------------------------------------------ 操作・読取
+    def _check_submission_open(self) -> None:
+        if self._stop.is_set():
+            raise SubtitleStopping("停止処理中のため操作を受け付けません")
+
+    @contextmanager
+    def _submission_transaction(self):
+        # セッション排他・検証後に再確認し、書込待ちや複数区間の更新中の停止は全件戻す。
+        # 最後の確認を通った書込は受付済み。以後の停止は通常の中断回収に委ねる。
+        self._check_submission_open()
+        with self.engine.begin() as connection:
+            yield connection
+            self._check_submission_open()
+
     def request_speech_regen(self, seg_id: str) -> dict:
+        self._check_submission_open()
         with self.engine.connect() as connection:
             seg = connection.execute(
                 sa.select(segments.c.id, segments.c.session_id, segments.c.state, segments.c.speech_state)
@@ -2622,7 +2663,7 @@ class SubtitlePipeline:
         with self._session_lock(seg.session_id):
             if self._archive_deletion_recorded(seg.session_id):
                 raise RuntimeError("アーカイブの削除処理が開始されているため字幕を更新できません")
-            with self.engine.begin() as connection:
+            with self._submission_transaction() as connection:
                 current = connection.execute(
                     sa.select(segments.c.speech_state, segments.c.ass_state, segments.c.ass_attempt_kind)
                     .where(segments.c.id == seg_id, segments.c.state == "valid")
@@ -2670,14 +2711,22 @@ class SubtitlePipeline:
                 if kind == "extended_ass":
                     self._deferred_extended_ass.pop(seg_id, None)
             return True
-        with self.engine.connect() as connection:
-            if connection.scalar(sa.select(state).where(segments.c.id == seg_id)) != "running":
-                return False
+        if kind == "speech":
+            with self.engine.connect() as connection:
+                if connection.scalar(sa.select(state).where(segments.c.id == seg_id)) != "running":
+                    return False
         with self._lock:
             event = self._cancel.get((kind, seg_id))
         if event is None:
             # 実行中の試行が無い running は孤立しているため、ここで確定する
             return fail("running", USER_ABORTED_REASON)
+        if kind == "extended_ass":
+            # 停止期限や再起動でワーカーより先に中断回収しても、受理した中止理由を残す。
+            with self.engine.begin() as connection:
+                if not connection.execute(segments.update().where(
+                    segments.c.id == seg_id, segments.c.ass_attempt_kind == "extended", state == "running",
+                ).values(ass_error=_ASS_ABORT_REQUESTED)).rowcount:
+                    return False
         event.set()
         return True
 
@@ -2726,36 +2775,56 @@ class SubtitlePipeline:
         return {"segment_id": seg_id, "cancelling": bool(cancelled), "state": state}
 
     def retry_failed_speech(self) -> dict:
+        self._check_submission_open()
         ended_sessions = sa.select(sessions.c.id).where(sessions.c.ended_at.is_not(None))
-        eligible = (
-            segments.c.session_id.in_(ended_sessions),
-            segments.c.state == "valid",
-            segments.c.speech_state == "failed",
-            sa.not_(sa.and_(
-                segments.c.ass_attempt_kind == "extended",
-                segments.c.ass_state.in_(("pending", "running")),
-            )),
-        )
+        failed = (segments.c.state == "valid", segments.c.speech_state == "failed")
+        eligible = (*failed, segments.c.session_id.in_(ended_sessions), _no_active_extended_ass())
         with self.engine.connect() as connection:
             targets = connection.execute(
-                sa.select(segments.c.id, segments.c.session_id).where(*eligible)
+                sa.select(segments.c.id, segments.c.session_id).where(*failed)
             ).all()
         queued = 0
-        for seg_id, session_id in targets:
-            with self._session_lock(session_id):
-                if self._archive_deletion_recorded(session_id):
-                    continue
-                with self.engine.begin() as connection:
-                    accepted = connection.execute(
-                        segments.update().where(segments.c.id == seg_id, *eligible)
-                        .values(speech_state="pending", speech_error=None)
-                    ).rowcount
-                if accepted and self._enqueue("speech", seg_id):
-                    queued += 1
+        reasons = set()
+        try:
+            for seg_id, session_id in targets:
+                self._check_submission_open()
+                with self._session_lock(session_id):
+                    if self._archive_deletion_recorded(session_id):
+                        reasons.add("アーカイブ削除中")
+                        continue
+                    with self._submission_transaction() as connection:
+                        accepted = connection.execute(
+                            segments.update().where(segments.c.id == seg_id, *eligible)
+                            .values(speech_state="pending", speech_error=None)
+                        ).rowcount
+                        if not accepted:
+                            reason = connection.scalar(sa.select(sa.case(
+                                (~_no_active_extended_ass(), "拡張ASSの待機中・生成中"),
+                                (segments.c.session_id.not_in(ended_sessions), "収集未収束"),
+                            )).where(segments.c.id == seg_id))
+                            reasons.add(reason or "対象の状態変更")
+                    if accepted:
+                        # 受付はDB確定で成立する。定期回収が先に投入しても1件と数える。
+                        queued += 1
+                        self._enqueue("speech", seg_id)
+        except SubtitleStopping:
+            # 確定済みの区間は次回起動でも回収できる。残りだけを skipped に含める。
+            if not queued:
+                raise
+            reasons.add("停止処理中")
         self.events.notify("speech", "dashboard")
-        return {"queued": queued, "skipped": len(targets) - queued}
+        result = {"queued": queued, "skipped": len(targets) - queued}
+        if reasons:
+            result["reason"] = "、".join(sorted(reasons))
+        return result
+
+    def _check_ass_migration(self) -> None:
+        # 移行開始はセッション排他の外。受付時と書込待ち後の確定前に照合する。
+        if self.migration_running and self.migration_running():
+            raise RuntimeError("保存先の移行が進行中のためASSを生成できません")
 
     def request_ass_regen(self, seg_id: str) -> dict:
+        self._check_submission_open()
         with self.engine.connect() as connection:
             seg = connection.execute(
                 sa.select(segments.c.id, segments.c.session_id, segments.c.state, sessions.c.ended_at)
@@ -2769,7 +2838,10 @@ class SubtitlePipeline:
         with self._session_lock(seg.session_id):
             if self._archive_deletion_recorded(seg.session_id):
                 raise RuntimeError("アーカイブの削除処理が開始されているため字幕を更新できません")
-            with self.engine.begin() as connection:
+            self._check_ass_migration()
+            with self._submission_transaction() as connection:
+                if self._session_has_active_extended_ass(connection, seg.session_id):
+                    raise RuntimeError("同じセッションで拡張ASSを生成中または待機中です")
                 current = connection.execute(
                     sa.select(segments.c.speech_state, segments.c.ass_state, segments.c.ass_kind, segments.c.ass_path)
                     .where(segments.c.id == seg_id)
@@ -2780,9 +2852,12 @@ class SubtitlePipeline:
                     raise RuntimeError("字幕処理の終了を待っています")
                 if current.ass_kind == "extended" and current.ass_path:
                     raise RuntimeError("拡張ASSが公開されているため標準ASSで上書きできません。標準へ戻す場合はタイムラインから拡張ASSを削除してください")
-                connection.execute(segments.update().where(segments.c.id == seg_id).values(
+                accepted = connection.execute(segments.update().where(segments.c.id == seg_id, _speech_inactive()).values(
                     ass_state="pending", ass_attempt_kind="standard",
-                ))
+                )).rowcount
+                if not accepted:
+                    raise RuntimeError("字幕処理の終了を待っています")
+                self._check_ass_migration()
             self._enqueue("ass", seg_id)
         self.events.notify("speech")
         return {"segment_id": seg_id, "state": "accepted"}
@@ -2799,6 +2874,7 @@ class SubtitlePipeline:
         all_segments=True は同じ録画の全有効区間を待機にし、順に生成する。生成できない区間は待機にせず理由を返す。
         auto_select は画面で示した登録先・登録版と上書き確認した拡張ASS世代（初回は None）を持つ。
         """
+        self._check_submission_open()
         if auto_select is not None and (samples is not None or cue_ids is not None or all_segments or allow_partial_overwrite):
             raise ValueError("自動選択はこの区間だけに実行し、手動サンプルや部分版の上書きは指定できません")
         if samples is None:
@@ -2819,8 +2895,7 @@ class SubtitlePipeline:
         with self._session_lock(seg.session_id):
             if self._archive_deletion_recorded(seg.session_id):
                 raise RuntimeError("アーカイブの削除処理が開始されているため拡張ASSを生成できません")
-            if self.migration_running and self.migration_running():
-                raise RuntimeError("保存先の移行が進行中のため拡張ASSを生成できません")
+            self._check_ass_migration()
             with self.engine.connect() as connection:
                 seg = connection.execute(sa.select(segments).where(segments.c.id == seg_id)).first()
                 if seg is None or seg.state != "valid" or not seg.path:
@@ -2864,7 +2939,11 @@ class SubtitlePipeline:
                     targets.append((peer, speech_generation(peer)))
             attempt_id = ""
             requested_at = datetime.now(UTC).isoformat()
-            with self.engine.begin() as connection:
+            accepted_targets = []
+            # 保留解除はセッション排他の外でも起きる。先頭の更新でサンプル元も同時に照合し、
+            # 同じ書込取引の中で全区間生成の各対象を判定する。
+            source_ids = {item["segment_id"] for item in selected if item["segment_id"] != seg_id}
+            with self._submission_transaction() as connection:
                 for target, generation in targets:
                     attempt = uuid4().hex
                     if target.id == seg_id:
@@ -2887,7 +2966,13 @@ class SubtitlePipeline:
                         )
                     if external:
                         snapshot["external_samples"] = external
-                    connection.execute(segments.update().where(segments.c.id == target.id).values(
+                    update = segments.update().where(segments.c.id == target.id, _speech_inactive())
+                    if target.id == seg_id and source_ids:
+                        source = segments.alias()
+                        update = update.where(~sa.exists().where(
+                            source.c.id.in_(source_ids), source.c.speech_state.in_(("pending", "running")),
+                        ))
+                    accepted = connection.execute(update.values(
                         ass_state="pending",
                         ass_attempt_kind="extended",
                         ass_attempt_id=attempt,
@@ -2896,13 +2981,21 @@ class SubtitlePipeline:
                         ass_attempt_snapshot_json=json.dumps(snapshot, ensure_ascii=False),
                         ass_allow_partial_overwrite=target.id == seg_id and bool(allow_partial_overwrite),
                         ass_updated_at=datetime.now(UTC).isoformat(),
-                    ))
-            for target, _generation in targets:
+                    )).rowcount
+                    if accepted:
+                        accepted_targets.append(target)
+                    elif target.id == seg_id:
+                        raise RuntimeError("音声またはコメント字幕の処理が完了するまでお待ちください")
+                    else:
+                        skipped.append({"segment_id": target.id, "segment_no": int(target.segment_no or 1),
+                                        "reason": "音声またはコメント字幕を処理中です"})
+                self._check_ass_migration()
+            for target in accepted_targets:
                 self._enqueue("extended_ass", target.id)
         self.events.notify("speech", "history", "dashboard", "system")
         result = {"segment_id": seg_id, "attempt_id": attempt_id, "state": "pending"}
         if all_segments:
-            result["queued"] = [{"segment_id": t.id, "segment_no": int(t.segment_no or 1)} for t, _ in targets]
+            result["queued"] = [{"segment_id": t.id, "segment_no": int(t.segment_no or 1)} for t in accepted_targets]
             result["skipped"] = skipped
         return result
 
@@ -3070,9 +3163,10 @@ class SubtitlePipeline:
         }
 
     def _mark_extended_ass(
-        self, seg_id: str, *, expected_state: str, new_state: str, error: str | None = None,
+        self, seg, *, expected_state: str, new_state: str, error: str | None = None,
         duration_ms: int | None = None,
-    ) -> None:
+    ) -> bool:
+        # 開始前の検査中にも取消・再受付できる。旧試行の結果を同じ区間の新試行に書かない。
         values: dict[str, object] = {
             "ass_state": new_state,
             "ass_attempt_kind": "extended",
@@ -3082,15 +3176,17 @@ class SubtitlePipeline:
         if duration_ms is not None:
             values["ass_duration_ms"] = int(duration_ms)
         with self.engine.begin() as connection:
-            connection.execute(
+            result = connection.execute(
                 segments.update()
                 .where(
-                    segments.c.id == seg_id,
+                    segments.c.id == seg.id,
+                    segments.c.ass_attempt_id == seg.ass_attempt_id,
                     segments.c.ass_attempt_kind == "extended",
                     segments.c.ass_state == expected_state,
                 )
                 .values(**values)
             )
+            return bool(result.rowcount)
 
     def _run_extended_ass_subprocess(
         self, tools: MediaTools, video_path: Path, request_payload: dict, timeout: float,
@@ -3160,41 +3256,26 @@ class SubtitlePipeline:
                 centroid = profile.pop("centroid").encode("ascii")
                 request_payload = {**request_payload, "auto_profile": profile}
             req_file.write_text(json.dumps(request_payload, ensure_ascii=False), encoding="utf-8")
-            job = Job()
             deadline = time.monotonic() + timeout
-            try:
-                with err_file.open("wb") as stderr_fp:
-                    proc = subprocess.Popen(
-                        [sys.executable, "-I", "-X", "utf8", "-m", "live_recorder_windows.extended_ass_worker",
-                         str(wav), str(req_file), str(out_file)],
-                        stdin=subprocess.PIPE if centroid is not None else subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL, stderr=stderr_fp, env=child_environment(),
-                        # 録画・コメント取得を優先させるため推論子は通常より低い優先度で動かす
-                        creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS,
-                    )
-                    job.attach(proc)
-                    if centroid is not None:
-                        with proc.stdin:
-                            proc.stdin.write(centroid)
-                    while proc.poll() is None:
-                        if halt.is_set():
-                            job.close()
-                            try:
-                                proc.wait(timeout=5)
-                            except subprocess.TimeoutExpired:
-                                proc.kill()
-                            return "interrupted", None, "停止要求により拡張ASS処理を中断しました"
-                        if time.monotonic() >= deadline:
-                            job.close()
-                            try:
-                                proc.wait(timeout=5)
-                            except subprocess.TimeoutExpired:
-                                proc.kill()
-                            return "failed", None, f"拡張ASS生成が期限（{int(timeout)}秒）を超過しました"
-                        halt.wait(0.1)
-            finally:
-                if job.handle:
-                    job.close()
+            if halt.is_set():
+                return "interrupted", None, "停止要求により拡張ASS処理を中断しました"
+            with err_file.open("wb") as stderr_fp, Job.worker(
+                [sys.executable, "-I", "-X", "utf8", "-m", "live_recorder_windows.extended_ass_worker",
+                 str(wav), str(req_file), str(out_file)],
+                stdin=subprocess.PIPE if centroid is not None else subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=stderr_fp, env=child_environment(),
+                # 録画・コメント取得を優先させるため推論子は通常より低い優先度で動かす
+                creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS,
+            ) as proc:
+                if centroid is not None:
+                    with proc.stdin:
+                        proc.stdin.write(centroid)
+                while proc.poll() is None:
+                    if halt.is_set():
+                        return "interrupted", None, "停止要求により拡張ASS処理を中断しました"
+                    if time.monotonic() >= deadline:
+                        return "failed", None, f"拡張ASS生成が期限（{int(timeout)}秒）を超過しました"
+                    halt.wait(0.1)
             err_text = err_file.read_text(encoding="utf-8", errors="replace").strip() if err_file.is_file() else ""
             if proc.returncode != 0:
                 logger.warning(
@@ -3210,8 +3291,29 @@ class SubtitlePipeline:
             return "ok", payload, ""
 
     def _run_extended_ass_for_segment(self, seg_id: str) -> dict:
+        if self._stop.is_set():
+            return {"segment_id": seg_id, "ass_state": "pending"}
+        with self.engine.connect() as connection:
+            seg = connection.execute(sa.select(segments).where(segments.c.id == seg_id)).first()
+        if seg is None or seg.state != "valid" or seg.ass_attempt_kind != "extended" or seg.ass_state != "pending":
+            return {"segment_id": seg_id, "ass_state": seg.ass_state if seg else "missing"}
         try:
-            return self._extended_ass_attempt(seg_id)
+            return self._extended_ass_attempt(seg)
+        except SubtitleStopping:
+            return {"segment_id": seg_id, "ass_state": "pending"}
+        except Exception as exc:
+            # 事前検査の例外も、開始後の中止も、試行IDと中止要求を手放す前に確定する。
+            logger.exception("拡張ASSの処理に失敗 segment=%s", seg_id)
+            with self._session_lock(seg.session_id):
+                with self._lock:
+                    cancel = self._cancel.get(("extended_ass", seg_id))
+                reason = USER_ABORTED_REASON if cancel is not None and cancel.is_set() else _processing_failure_reason(
+                    exc, "拡張ASSの生成",
+                )
+                self._mark_extended_ass(
+                    seg, expected_state="running" if cancel is not None else "pending", new_state="failed", error=reason,
+                )
+                return {"segment_id": seg_id, "ass_state": "failed", "error": reason}
         finally:
             with self._lock:
                 self._cancel.pop(("extended_ass", seg_id), None)
@@ -3219,7 +3321,7 @@ class SubtitlePipeline:
     def _start_extended_ass_attempt(self, seg) -> threading.Event | None:
         """読み取った試行がまだ待機なら running にして中止要求の受け口を返す（取消済みなら None）。"""
         with self._session_lock(seg.session_id):
-            with self.engine.begin() as connection:
+            with self._submission_transaction() as connection:
                 updated = connection.execute(
                     segments.update()
                     .where(
@@ -3236,11 +3338,11 @@ class SubtitlePipeline:
         self.events.notify("speech", "history", "dashboard", "system")
         return cancel
 
-    def _abort_extended_ass(self, seg_id: str, duration_ms: int) -> dict:
+    def _abort_extended_ass(self, seg, duration_ms: int) -> dict:
         self._mark_extended_ass(
-            seg_id, expected_state="running", new_state="failed", error=USER_ABORTED_REASON, duration_ms=duration_ms,
+            seg, expected_state="running", new_state="failed", error=USER_ABORTED_REASON, duration_ms=duration_ms,
         )
-        return {"segment_id": seg_id, "ass_state": "failed", "error": USER_ABORTED_REASON}
+        return {"segment_id": seg.id, "ass_state": "failed", "error": USER_ABORTED_REASON}
 
     def _apply_auto_selection(self, seg, snapshot, output, excluded):
         """子から戻った参照を確定字幕と突き合わせ、公開用には番号・時刻と一致度だけを残す。"""
@@ -3267,12 +3369,9 @@ class SubtitlePipeline:
         })
         return True
 
-    def _extended_ass_attempt(self, seg_id: str) -> dict:
+    def _extended_ass_attempt(self, seg) -> dict:
         """拡張ASSの本実行（開始前検証・GPU空き待ち・隔離子プロセス・公開直前再検証・安全公開）。"""
-        with self.engine.connect() as connection:
-            seg = connection.execute(sa.select(segments).where(segments.c.id == seg_id)).first()
-        if seg is None or seg.state != "valid" or seg.ass_attempt_kind != "extended" or seg.ass_state != "pending":
-            return {"segment_id": seg_id, "ass_state": seg.ass_state if seg else "missing"}
+        seg_id = seg.id
 
         # テスト注入フック（extended_ass_fn）はモデルチェック前に直接委譲
         if self.extended_ass_fn is not None:
@@ -3285,21 +3384,22 @@ class SubtitlePipeline:
                 seg_id, seg.ass_attempt_id, snapshot, bool(seg.ass_allow_partial_overwrite),
             )
             elapsed_ms = round((time.monotonic() - started_m) * 1000)
-            if cancel.is_set():
-                return self._abort_extended_ass(seg_id, elapsed_ms)
-            final_state = (result or {}).get("state", "failed")
-            self._mark_extended_ass(
-                seg_id, expected_state="running", new_state=final_state,
-                error=(result or {}).get("error"), duration_ms=elapsed_ms,
-            )
-            return {"segment_id": seg_id, "ass_state": final_state}
+            with self._session_lock(seg.session_id):
+                if cancel.is_set():
+                    return self._abort_extended_ass(seg, elapsed_ms)
+                final_state = (result or {}).get("state", "failed")
+                self._mark_extended_ass(
+                    seg, expected_state="running", new_state=final_state,
+                    error=(result or {}).get("error"), duration_ms=elapsed_ms,
+                )
+                return {"segment_id": seg_id, "ass_state": final_state}
 
         snapshot = _parse_json_dict(seg.ass_attempt_snapshot_json) or {}
         automatic = snapshot.get("selection_mode") == "auto"
         if automatic and (self.voices is None or not _auto_ass_target_current(seg, snapshot)
                           or not self.voices.auto_binding_current(seg_id, snapshot)):
             reason = "配信者プロファイル、音声字幕または公開版が変更されたため自動生成を見送りました"
-            self._mark_extended_ass(seg_id, expected_state="pending", new_state="blocked", error=reason)
+            self._mark_extended_ass(seg, expected_state="pending", new_state="blocked", error=reason)
             return {"segment_id": seg_id, "ass_state": "blocked", "error": reason}
         speech_cfg = self.settings["subtitles"]["speech"]
         model_name = str(snapshot.get("speech_model") or speech_cfg["speech_model"])
@@ -3319,20 +3419,22 @@ class SubtitlePipeline:
                     reason = f"拡張ASS用モデルを準備中です（{', '.join(missing_models)}：完了後に再試行してください）"
                 else:
                     reason = f"拡張ASS用モデルが未取得です（{', '.join(missing_models)}：設定＞モデルから取得してください）"
-                self._mark_extended_ass(seg_id, expected_state="pending", new_state="blocked", error=reason)
+                self._mark_extended_ass(seg, expected_state="pending", new_state="blocked", error=reason)
                 return {"segment_id": seg_id, "ass_state": "blocked", "error": reason}
 
         # 2) CUDA有無・GPU空き待ち（ビジー時は recover_pending に載せず有限間隔で遅延再確認）
         if device == "cuda" and self._cuda_block is not None and self._cuda_block() == "absent":
             reason = "CUDAデバイスまたはドライバが無いため拡張ASSを開始できません"
-            self._mark_extended_ass(seg_id, expected_state="pending", new_state="blocked", error=reason)
+            self._mark_extended_ass(seg, expected_state="pending", new_state="blocked", error=reason)
             return {"segment_id": seg_id, "ass_state": "blocked", "error": reason}
         if device == "cuda":
             wait = self._cuda_wait_reason()
             if wait:
-                with self._lock:
-                    self._deferred_extended_ass[seg_id] = time.monotonic() + EXTENDED_ASS_GPU_RETRY_SECONDS
-                self._mark_extended_ass(seg_id, expected_state="pending", new_state="pending", error=wait)
+                with self._session_lock(seg.session_id):
+                    if self._mark_extended_ass(seg, expected_state="pending", new_state="pending", error=wait):
+                        with self._lock:
+                            if not self._stop.is_set():
+                                self._deferred_extended_ass[seg_id] = time.monotonic() + EXTENDED_ASS_GPU_RETRY_SECONDS
                 return {"segment_id": seg_id, "ass_state": "pending", "error": wait}
 
         # 3) パス長・作業領域空き容量・録画／字幕の事前検証
@@ -3343,12 +3445,12 @@ class SubtitlePipeline:
             or not speech_generation(seg)
         ):
             reason = "対象録画または発話データの情報が不足しています"
-            self._mark_extended_ass(seg_id, expected_state="pending", new_state="failed", error=reason)
+            self._mark_extended_ass(seg, expected_state="pending", new_state="failed", error=reason)
             return {"segment_id": seg_id, "ass_state": "failed", "error": reason}
         video_path = checked_local_path(Path(seg.path))
         if len(str(ass_target(video_path))) > EXTENDED_ASS_MAX_PATH_LEN:
             reason = "拡張ASSの保存先パスがWindowsの上限を超えるため生成を中止しました（既存ファイルは変更していません）"
-            self._mark_extended_ass(seg_id, expected_state="pending", new_state="failed", error=reason)
+            self._mark_extended_ass(seg, expected_state="pending", new_state="failed", error=reason)
             return {"segment_id": seg_id, "ass_state": "failed", "error": reason}
         work_root = Path(self.work_dir) if self.work_dir else Path(tempfile.gettempdir())
         work_root.mkdir(parents=True, exist_ok=True)
@@ -3359,19 +3461,21 @@ class SubtitlePipeline:
             free_bytes = needed_bytes
         if free_bytes < needed_bytes:
             reason = "一時作業領域の空き容量が不足しているため拡張ASSを開始できません"
-            self._mark_extended_ass(seg_id, expected_state="pending", new_state="failed", error=reason)
+            self._mark_extended_ass(seg, expected_state="pending", new_state="failed", error=reason)
             return {"segment_id": seg_id, "ass_state": "failed", "error": reason}
         try:
             if file_identity(video_path) != (int(seg.volume_id), int(seg.file_id)):
                 raise ValueError("録画ファイルの所有・世代が一致しません")
-            tools = MediaTools.resolve(self.settings["paths"]["ffmpeg_bin"])
+            tools = MediaTools.resolve(self.settings["paths"]["ffmpeg_bin"], stop=self._stop)
             standard_cues = read_transcript(seg)
             if not standard_cues:
                 raise ValueError("音声字幕に有効な発話がありません")
+        except MediaInterrupted:
+            return {"segment_id": seg_id, "ass_state": "pending"}
         except (OSError, TypeError, ValueError) as exc:
             logger.warning("拡張ASSの開始前確認に失敗 segment=%s", seg_id, exc_info=True)
             reason = _processing_failure_reason(exc, "拡張ASSの生成", video=video_path)
-            self._mark_extended_ass(seg_id, expected_state="pending", new_state="failed", error=reason)
+            self._mark_extended_ass(seg, expected_state="pending", new_state="failed", error=reason)
             return {"segment_id": seg_id, "ass_state": "failed", "error": reason}
         # 3b) 別区間のサンプル：同じ録画の元区間の動画が今も所有確認できること
         external_request: list[dict] = []
@@ -3394,7 +3498,7 @@ class SubtitlePipeline:
                         raise ValueError
                 except (OSError, TypeError, ValueError):
                     reason = f"サンプル元の区間{item.get('segment_no')}の録画を利用できません"
-                    self._mark_extended_ass(seg_id, expected_state="pending", new_state="failed", error=reason)
+                    self._mark_extended_ass(seg, expected_state="pending", new_state="failed", error=reason)
                     return {"segment_id": seg_id, "ass_state": "failed", "error": reason}
                 external_request.append({
                     "key": int(item["key"]), "video": str(source_video),
@@ -3407,7 +3511,7 @@ class SubtitlePipeline:
             )
             if free_bytes < needed_bytes + source_bytes:
                 reason = "一時作業領域の空き容量が不足しているため拡張ASSを開始できません"
-                self._mark_extended_ass(seg_id, expected_state="pending", new_state="failed", error=reason)
+                self._mark_extended_ass(seg, expected_state="pending", new_state="failed", error=reason)
                 return {"segment_id": seg_id, "ass_state": "failed", "error": reason}
 
         # 4) running 遷移・隔離ワーカー実行
@@ -3458,28 +3562,26 @@ class SubtitlePipeline:
             worker_reason = _processing_failure_reason(exc, "拡張ASSの生成", video=video_path)
 
         elapsed_ms = round((time.monotonic() - started_m) * 1000)
-        if cancel.is_set():
-            return self._abort_extended_ass(seg_id, elapsed_ms)
-        if status != "ok" or worker_out is None:
-            final_state = "blocked" if status == "blocked" else "failed"
-            self._mark_extended_ass(
-                seg_id, expected_state="running", new_state=final_state,
-                error=worker_reason or "拡張ASS生成に失敗しました", duration_ms=elapsed_ms,
-            )
-            return {"segment_id": seg_id, "ass_state": final_state, "error": worker_reason}
 
         # 5) 公開直前の再検証・コメント正本構築・ASS生成・既存完全版保護・安全公開
         with self._session_lock(seg.session_id), ExitStack() as pins:
-            # 中止要求は同じセッションロック内で立つため、ここで見れば公開と競合しない
+            # 公開しない結果も、中止の受付と同じ排他内で確定する。
             if cancel.is_set():
-                return self._abort_extended_ass(seg_id, elapsed_ms)
+                return self._abort_extended_ass(seg, elapsed_ms)
+            if status != "ok" or worker_out is None:
+                final_state = "blocked" if status == "blocked" else "failed"
+                self._mark_extended_ass(
+                    seg, expected_state="running", new_state=final_state,
+                    error=worker_reason or "拡張ASS生成に失敗しました", duration_ms=elapsed_ms,
+                )
+                return {"segment_id": seg_id, "ass_state": final_state, "error": worker_reason}
             if self._stop.is_set():
                 reason = "停止要求により拡張ASSの公開を中止しました"
-                self._mark_extended_ass(seg_id, expected_state="running", new_state="failed", error=reason, duration_ms=elapsed_ms)
+                self._mark_extended_ass(seg, expected_state="running", new_state="failed", error=reason, duration_ms=elapsed_ms)
                 return {"segment_id": seg_id, "ass_state": "failed", "error": reason}
             if self._archive_deletion_recorded(seg.session_id):
                 reason = "アーカイブ削除が開始されたため拡張ASSの公開を中止しました"
-                self._mark_extended_ass(seg_id, expected_state="running", new_state="failed", error=reason, duration_ms=elapsed_ms)
+                self._mark_extended_ass(seg, expected_state="running", new_state="failed", error=reason, duration_ms=elapsed_ms)
                 return {"segment_id": seg_id, "ass_state": "failed", "error": reason}
             with self.engine.connect() as connection:
                 fresh = connection.execute(sa.select(segments).where(segments.c.id == seg_id)).first()
@@ -3493,13 +3595,13 @@ class SubtitlePipeline:
                 clocks = self._clocks_for(connection, [seg.session_id]).get(seg.session_id, [])
             if fresh is None or fresh.state != "valid" or sess is None or sess.ended_at is None:
                 reason = "公開前の再検証で対象区間を確認できませんでした"
-                self._mark_extended_ass(seg_id, expected_state="running", new_state="failed", error=reason, duration_ms=elapsed_ms)
+                self._mark_extended_ass(seg, expected_state="running", new_state="failed", error=reason, duration_ms=elapsed_ms)
                 return {"segment_id": seg_id, "ass_state": "failed", "error": reason}
             if fresh.ass_attempt_kind != "extended" or fresh.ass_state != "running" or fresh.ass_attempt_id != seg.ass_attempt_id:
                 return {"segment_id": seg_id, "ass_state": fresh.ass_state or "failed"}
             if (fresh.path, fresh.volume_id, fresh.file_id) != (seg.path, seg.volume_id, seg.file_id):
                 reason = "生成中に録画ファイルの配置または所有が変更されたため公開を中止しました（前回正常版を保護）"
-                self._mark_extended_ass(seg_id, expected_state="running", new_state="failed", error=reason, duration_ms=elapsed_ms)
+                self._mark_extended_ass(seg, expected_state="running", new_state="failed", error=reason, duration_ms=elapsed_ms)
                 return {"segment_id": seg_id, "ass_state": "failed", "error": reason}
             fresh_shift_enabled = True if fresh.timeline_shift_enabled is None else bool(fresh.timeline_shift_enabled)
             if (
@@ -3508,7 +3610,7 @@ class SubtitlePipeline:
                 or fresh_shift_enabled != bool(snapshot.get("timeline_shift_enabled", True))
             ):
                 reason = "生成中に音声字幕またはコメント同期条件が変更されたため公開を中止しました（前回正常版を保護）"
-                self._mark_extended_ass(seg_id, expected_state="running", new_state="failed", error=reason, duration_ms=elapsed_ms)
+                self._mark_extended_ass(seg, expected_state="running", new_state="failed", error=reason, duration_ms=elapsed_ms)
                 return {"segment_id": seg_id, "ass_state": "failed", "error": reason}
             try:
                 fresh_video = checked_local_path(Path(fresh.path))
@@ -3524,7 +3626,7 @@ class SubtitlePipeline:
             except (OSError, TypeError, ValueError) as exc:
                 logger.warning("拡張ASSの公開前確認に失敗 segment=%s", seg_id, exc_info=True)
                 reason = _processing_failure_reason(exc, "拡張ASSの生成", video=Path(fresh.path))
-                self._mark_extended_ass(seg_id, expected_state="running", new_state="failed", error=reason, duration_ms=elapsed_ms)
+                self._mark_extended_ass(seg, expected_state="running", new_state="failed", error=reason, duration_ms=elapsed_ms)
                 return {"segment_id": seg_id, "ass_state": "failed", "error": reason}
 
             assignment = assign_comments(comment_rows, clocks)
@@ -3657,7 +3759,7 @@ class SubtitlePipeline:
             existing_complete = bool(fresh.ass_path and fresh.ass_kind == "extended" and not fresh.ass_partial)
             if existing_complete and result_kind == "partial" and not allow_partial:
                 reason = "既存の完全版を保護しているため部分結果は未公開：" + " / ".join(partial_reasons)
-                self._mark_extended_ass(seg_id, expected_state="running", new_state="partial", error=reason, duration_ms=elapsed_ms)
+                self._mark_extended_ass(seg, expected_state="running", new_state="partial", error=reason, duration_ms=elapsed_ms)
                 return {"segment_id": seg_id, "ass_state": "partial", "preserved_complete": True}
 
             shifts = parse_timeline_shifts(fresh.timeline_shifts_json)
@@ -3703,6 +3805,10 @@ class SubtitlePipeline:
             )
             try:
                 width, height, _ = tools.probe_geometry(fresh_video, 15.0)
+            except MediaInterrupted as exc:
+                self._mark_extended_ass(seg, expected_state="running", new_state="failed",
+                                        error=str(exc), duration_ms=elapsed_ms)
+                return {"segment_id": seg_id, "ass_state": "failed", "error": str(exc)}
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                 width, height = 1920, 1080
             ass_bytes = render_extended_ass(
@@ -3718,31 +3824,26 @@ class SubtitlePipeline:
                 (int(fresh.ass_volume_id), int(fresh.ass_file_id))
                 if fresh.ass_volume_id and fresh.ass_file_id else None
             )
-            existing_path = fresh.ass_path
-            legacy_to_remove: tuple[Path, tuple[int, int]] | None = None
             try:
-                if existing_path and existing_id and Path(existing_path) != publish_target:
-                    # 旧名 `_extended.ass` 等から動画同名の `.ass` へ移行する
-                    legacy_to_remove = (Path(existing_path), existing_id)
-                    existing_path = None
-                    existing_id = None
                 with self.voices._store_lock if automatic else nullcontext():
                     if automatic and (not _auto_ass_target_current(fresh, snapshot)
                                       or not self.voices.auto_binding_current(seg_id, snapshot)):
                         reason = "配信者プロファイルまたは公開版の変更により自動生成を見送りました。手動で選び直せます"
-                        self._mark_extended_ass(seg_id, expected_state="running", new_state="blocked", error=reason, duration_ms=elapsed_ms)
+                        self._mark_extended_ass(seg, expected_state="running", new_state="blocked", error=reason, duration_ms=elapsed_ms)
                         return {"segment_id": seg_id, "ass_state": "blocked", "error": reason}
                     vol, fid = _publish_or_replace(
-                        publish_target, ass_bytes, existing_path=existing_path, existing_id=existing_id,
+                        publish_target, ass_bytes, existing_path=fresh.ass_path, existing_id=existing_id,
                         operation=(self.engine, fresh, "ass", pins),
                     )
             except (OSError, ValueError) as exc:
                 logger.warning("拡張ASSの公開に失敗 segment=%s", seg_id, exc_info=True)
                 reason = file_failure_reason(exc)
                 reconcile_subtitle_replacements(self.engine, fresh.session_id)
-                self._mark_extended_ass(seg_id, expected_state="running", new_state="failed", error=reason, duration_ms=elapsed_ms)
+                self._mark_extended_ass(seg, expected_state="running", new_state="failed", error=reason, duration_ms=elapsed_ms)
                 return {"segment_id": seg_id, "ass_state": "failed", "error": reason}
 
+            # 新版の固定やDB確定に失敗しても、元動画と親を解放する前に旧版を復旧する。
+            pins.callback(reconcile_subtitle_replacements, self.engine, fresh.session_id)
             done_iso = datetime.now(UTC).isoformat()
             pub_snapshot = {
                 **snapshot,
@@ -3752,8 +3853,12 @@ class SubtitlePipeline:
                 "recovered_count": len(worker_out.get("recovered_events", [])),
             }
             partial_note = stored_reason(" / ".join(partial_reasons)) if partial_reasons else None
-            with self.engine.begin() as connection:
-                connection.execute(
+            # 停止回収が先なら未確定の新版を取り除けるよう、DB確定後、照合前に解放する。
+            with (
+                pin_media_input(publish_target, (vol, fid), expected_content=subtitle_content_id(ass_bytes)),
+                self.engine.begin() as connection,
+            ):
+                published = connection.execute(
                     segments.update()
                     .where(
                         segments.c.id == seg_id,
@@ -3779,13 +3884,10 @@ class SubtitlePipeline:
                         ass_duration_ms=elapsed_ms,
                         ass_updated_at=done_iso,
                     )
-                )
-            reconcile_subtitle_replacements(self.engine, fresh.session_id)
-            if legacy_to_remove is not None:
-                try:
-                    remove_owned(checked_local_path(legacy_to_remove[0]), legacy_to_remove[1])
-                except (OSError, ValueError):
-                    pass
+                ).rowcount
+            if published != 1:
+                # 停止時の中断回収が先に確定した。保存済みの理由は更新しない。
+                return {"segment_id": seg_id, "ass_state": "failed"}
             return {
                 "segment_id": seg_id,
                 "ass_state": result_kind,
@@ -4430,7 +4532,7 @@ class SubtitlePipeline:
         except (OSError, TypeError, ValueError):
             raise RuntimeError("元の録画を利用できません") from None
         try:
-            tools = MediaTools.resolve(self.settings["paths"]["ffmpeg_bin"])
+            tools = MediaTools.resolve(self.settings["paths"]["ffmpeg_bin"], stop=self._stop)
         except (OSError, ValueError) as exc:
             logger.warning("ffmpeg unavailable", exc_info=True)
             raise RuntimeError(f"FFmpegを利用できません: {media_tools_reason(exc)}") from None

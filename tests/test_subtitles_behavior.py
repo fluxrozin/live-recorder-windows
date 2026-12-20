@@ -268,7 +268,28 @@ def test_sync_moves_a_comment_and_refreshes_only_exported_files(world, exported)
     if exported:
         for sid in ("seg1", "seg2"):
             assert world.pipe.regenerate_comment_srt(sid)["srt_state"] == "valid"
-    result = world.pipe.save_comment_sync("seg1", sync_offset_ms=1_000)
+    checked = []
+
+    def check_outputs(conn):
+        if checked or not exported:
+            return
+        rows = conn.execute(sa.select(segments).order_by(segments.c.segment_no)).all()
+        if rows[0].sync_offset_ms != 1_000:
+            return
+        for row in rows:
+            path = Path(row.srt_path)
+            assert file_identity(path) == (int(row.srt_volume_id), int(row.srt_file_id))
+            with pytest.raises(PermissionError):
+                path.rename(path.with_suffix(".moved"))
+            checked.append(row.id)
+
+    sa.event.listen(world.engine, "commit", check_outputs)
+    try:
+        result = world.pipe.save_comment_sync("seg1", sync_offset_ms=1_000)
+    finally:
+        sa.event.remove(world.engine, "commit", check_outputs)
+    if exported:
+        assert checked == ["seg1", "seg2"]
     assert result["saved"] and not result["sibling_failures"]
     assert world.pipe._queued == {("ass", "seg1"), ("ass", "seg2")}
     if not exported:
@@ -326,7 +347,7 @@ def test_sync_keeps_previous_file_on_empty_and_reports_missing_file(world):
 
 
 def test_retranscription_refreshes_export_even_if_first_export_was_during_recognition(world, monkeypatch):
-    monkeypatch.setattr(subtitles.MediaTools, "resolve", lambda _: SimpleNamespace(probe_geometry=lambda *_: (640, 360, True)))
+    monkeypatch.setattr(subtitles.MediaTools, "resolve", lambda _, **kw: SimpleNamespace(probe_geometry=lambda *_: (640, 360, True)))
     pipe = world.pipe
     pipe.transcribe_fn = lambda *_: ("completed", [_cue(100, 900, "旧")], "")
     assert pipe.run_speech_for_segment("seg1")["speech_state"] == "completed"
@@ -405,7 +426,7 @@ def test_speech_export_reads_the_committed_transcript(world, monkeypatch):
 
 def test_speech_attempt_saves_cue_details_without_changing_outputs(world, monkeypatch, caplog):
     tools = SimpleNamespace(probe_geometry=lambda *_args: (640, 360, True))
-    monkeypatch.setattr(subtitles.MediaTools, "resolve", lambda _path: tools)
+    monkeypatch.setattr(subtitles.MediaTools, "resolve", lambda _path, **kw: tools)
     worker_cue = {
         "start_ms": 100, "end_ms": 1100, "raw_start_ms": 50, "raw_end_ms": 1200, "text": "発話です",
         "timing_source": "segment", "avg_logprob": -0.5, "compression_ratio": 1.1, "no_speech_prob": 0.2,

@@ -13,6 +13,20 @@ LOG_HINT = "詳しくはログを確認してください"
 
 # 保存済みの短い理由コード（先頭の ":" より前）の表示名。
 _CODE_LABELS = {
+    "instagram_unset": "認証未設定です。設定の認証情報を確認してください",
+    "instagram_expired": "認証が失効しました。設定の認証情報から再認証してください",
+    "instagram_revoked": "試験許可が無効または期限切れです",
+    "instagram_restricted": "公開範囲またはホストの権限により停止しました",
+    "instagram_unknown": "配信状態の確認待ちです",
+    "instagram_budget": "通信枠の回復待ちです",
+    "instagram_poll_wait": "配信状態を確認できる次の時刻まで待機しています",
+    "instagram_disconnected": "通知切断中・配信状態の確認待ちです",
+    "instagram_follow_unknown": "フォロー状態を確認できないため監視を保留しています",
+    "instagram_poll_unset": "未フォローの配信者を個別に確認する通信間隔が未設定です",
+    "instagram_detail_pending": "配信開始を検知しました。30秒後に配信情報を再確認します",
+    "instagram_detail_unavailable": "配信情報を再確認しましたが、録画用の映像を確認できません",
+    "instagram_guest": "ゲスト参加中です。録画はホストに帰属します",
+    "instagram_comment": "Instagramのコメント収集が中断しました",
     "rate_limited_429": "アクセスが制限されています（429）",
     "http_403_unconfirmed": "アクセスが拒否されました（403）",
     "external_probe_not_enabled": "外部への確認が無効です",

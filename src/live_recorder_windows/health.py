@@ -13,10 +13,10 @@ from datetime import UTC, datetime, timedelta
 
 import sqlalchemy as sa
 
-from .database import app_state
+from .database import app_state, streamers
 
 KEY_PREFIX = "health:"
-PLATFORMS = ("tiktok", "twitcasting")
+PLATFORMS = ("tiktok", "twitcasting", "instagram")
 KINDS = ("monitor", "recording", "comment", "signing")
 KIND_LABEL = {"monitor": "監視", "recording": "録画", "comment": "コメント", "signing": "署名"}
 # 連続してこの回数失敗したら、経路の異常を疑う表示にする。
@@ -79,8 +79,13 @@ def snapshot(engine) -> list[dict]:
         rows = dict(connection.execute(
             sa.select(app_state.c.key, app_state.c.value).where(app_state.c.key.like(f"{KEY_PREFIX}%"))
         ).all())
+        registered = connection.scalar(sa.select(sa.exists().where(
+            streamers.c.platform == "instagram", streamers.c.registered.is_(True), streamers.c.archived_at.is_(None),
+        )))
     result = []
     for platform in PLATFORMS:
+        if platform == "instagram" and not registered and not any(_key(platform, k) in rows for k in KINDS):
+            continue
         for kind in KINDS:
             if not _supported(platform, kind):
                 continue

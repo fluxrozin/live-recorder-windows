@@ -487,6 +487,36 @@ def test_setup_api_status_prepare_cancel_and_consent_persistence(tmp_path, monke
 
 
 # ------------------------------------------------------------ ランタイム構築・416リトライ・個別中止・字幕自動再開
+@pytest.mark.parametrize("cancel", [True, False])
+def test_runtime_child_reaped_with_open_pipes(monkeypatch, cancel):
+    import sys
+
+    stop = threading.Event()
+    children = []
+    attach = media.Job.attach
+
+    def attached(job, child):
+        attach(job, child)
+        children.append(child)
+        if cancel:
+            stop.set()
+
+    monkeypatch.setattr(media.Job, "attach", attached)
+    try:
+        with pytest.raises(DownloadCancelled if cancel else RuntimeError, match="中止要求" if cancel else "制限時間"):
+            models._run_cancellable_subprocess(
+                [sys._base_executable, "-I", "-c", "import time; time.sleep(10)"],
+                env=dict(models.os.environ), cancel_event=stop, timeout=0.2,
+            )
+        assert len(children) == 1 and children[0].poll() is not None
+        assert children[0].stdout.closed and children[0].stderr.closed
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+            child.wait(5)
+
+
 def test_default_build_align_env_and_cancellable_subprocess(tmp_path, monkeypatch):
     def_dir = tmp_path / "def"
     def_dir.mkdir()

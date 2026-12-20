@@ -11,6 +11,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
 import sqlalchemy as sa
 from starlette.testclient import TestClient
 
@@ -59,6 +60,25 @@ def test_detect_media_gaps_reports_forward_jumps_above_threshold():
     assert len(gaps) == 2
     assert abs(gaps[0].start_ms - 10_000) <= 30 and abs(gaps[0].end_ms - 18_600) <= 30
     assert abs(gaps[1].start_ms - 40_000) <= 30 and abs(gaps[1].end_ms - 41_500) <= 30
+
+
+def test_one_second_gap_at_ffprobe_precision():
+    # 15fpsで15フレーム欠落。ffprobeの小数6桁では通常間隔と欠落両端の丸め方向が異なる。
+    for missing, expected in [(15, [MediaGap(1133, 2133, "video")]), (14, [])]:
+        packets = [(round(i / 15, 6), None) for i in range(60) if not 17 <= i < 17 + missing]
+        assert _detect_media_gaps(packets, duration_ms=4000, track="video") == expected
+    near = [(pts, None) for pts in (0, 0.1, 0.2, 1.299998, 1.399998, 1.499998)]
+    assert _detect_media_gaps(near, duration_ms=1500) == []
+
+
+@pytest.mark.parametrize("track", ["video", "audio"])
+def test_gap_rounding_phase(track):
+    pts = [0.033833, 1.100500, 1.167167, 1.233833, 1.300500, 1.367167]
+    for shift in (0, 0.001, 0.025, 0.2, 1.5):
+        packets = [(stamp + shift, None) for stamp in pts]
+        gap, = _detect_media_gaps(packets, duration_ms=4000, track=track)
+        assert gap.end_ms - gap.start_ms == 1000 and gap.track == track
+        assert not _detect_media_gaps(packets, duration_ms=1100 + round(shift * 1000), track=track)
 
 
 def test_detect_media_gaps_ignores_reordering_and_keeps_playback_positions():
@@ -140,6 +160,18 @@ def test_av_edges_clip_to_available_media_and_split_an_internal_audio_gap():
     assert _av_media_gaps([], audio, sizes, 40000) == [MediaGap(35000, 38000, "audio")]
 
 
+@pytest.mark.parametrize("missing", ["audio", "video"])
+def test_av_edge_rounding_at_one_second(missing):
+    # 48kHz の AAC 150パケットと、先頭・末尾が各1秒短い15fpsの映像。
+    long = [round(0.000501 + i * 1024 / 48000, 6) for i in range(150)]
+    short = [round(1.000500 + i / 15, 6) for i in range(18)]
+    video, audio = (short, long) if missing == "video" else (long, short)
+    for duration, edges in [(4000, ["head", "tail"]), (3200, ["head"])]:
+        gaps = _av_media_gaps(video, [(s, None) for s in audio], bytearray(), duration)
+        assert [gap.edge for gap in gaps] == edges
+        assert all(gap.track == missing and gap.end_ms - gap.start_ms == 1000 for gap in gaps)
+
+
 def test_av_edges_ignore_shared_padding_small_differences_and_trim():
     video = [t for t, _ in _packets((2, 10), step=0.04)]
     for start, end in [(2, 10), (1.1, 9.1), (2.9, 10.9), (2, 10.99)]:
@@ -211,13 +243,15 @@ def test_mp4_distinguishes_missing_video_audio_and_both_without_shifting_subtitl
     run = FinalizationBudget.run
 
     def counted(self, command):
-        scans.append(command[-1])
+        entries = command[command.index("-show_entries") + 1]
+        scans.append((entries.partition("=")[0], command[-1]))
         return run(self, command)
 
     monkeypatch.setattr(FinalizationBudget, "run", counted)
     gaps = []
     shifts, _ = tools.analyse_timeline(raw, mp4, budget, duration_ms=duration_ms, gaps_out=gaps)
-    assert scans.count(str(mp4)) == scans.count(str(raw)) == 1
+    # 寸法・音声有無の取得も停止管理下。全パケットの走査は各ファイル1回だけ。
+    assert scans == [("stream", str(mp4)), ("packet", str(raw)), ("packet", str(mp4))]
     assert not shifts
     assert [gap.track for gap in gaps] == ["video", "audio", "both"]
     for gap, start in zip(gaps, (2000, 6000, 10000), strict=True):
@@ -254,6 +288,9 @@ def test_finalize_records_media_gap_with_wall_clock_after_timeline_shifts(tmp_pa
             def remux(self, *_a, **_k):
                 candidate.write_bytes(b"mp4")
                 return 60_000
+
+            def probe(self, *_a, **_k):
+                return "h264", "mp4", 60_000
 
             def analyse_timeline(self, *_a, gaps_out=None, **_k):
                 gaps_out.append(MediaGap(20_000, 28_600, "video"))

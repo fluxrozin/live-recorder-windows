@@ -32,6 +32,7 @@ from .database import broadcasts, comments, sessions
 from .external import Budget, ExternalHeld
 from .logs import redact_diagnostic
 from .retry_budget import budget_owner_key, get_budget, record_backoff, record_gap, reserve_attempt
+from .workers import ServiceSelectorLoop
 
 logger = logging.getLogger("live_recorder_windows")
 
@@ -764,7 +765,8 @@ def collect_tiktok_comments(
         if stop.is_set() or time.monotonic() >= deadline or time.time() >= expires:
             break
         try:
-            should_retry = asyncio.run(_run_once())
+            # SDK内部の名前解決も収集スレッドが終了まで所有する。管理側の待機は共通期限まで。
+            should_retry = asyncio.run(_run_once(), loop_factory=lambda: ServiceSelectorLoop("tiktok-sdk", join_on_close=True))
         except Exception as exc:
             stats.pop("disconnected", None)
             stats["reason"] = redact_diagnostic(str(exc))[:200]

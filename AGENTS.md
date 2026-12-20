@@ -41,7 +41,7 @@
 
 進捗軸はM1〜M7のみ。P1〜P8は手順検索ID。採用UIは `ui/design.md`。作業・検証・許可・残件は担当正本に残し、ルートの作業記録ファイルは作らない。置き方は [作業記録](prompts/README.md#task-record)、[担当依存](docs/verification.md#handoff-dependencies) と [M5/M6境界](docs/verification.md#m5-m6-boundary) に従う。[限定Goalの終了](docs/verification.md#session-completion) と製品完成を区別し、計画・TODO・仮実装・未検証を成功としない。個別の機能・技術・検証条件は担当正本に従う。
 
-各実装Goalの軽量自己レビュー・交代時の接続確認とM7後の [独立横断レビュー](docs/verification.md#independent-review) は必須。M7は統合・不足検証・成果物整備に集中し、独立静的レビューの重複実施は不要。新規読取専用セッションで [review.md](prompts/review.md) を実行する（Goal直接実行が標準、任意の事前Plan→読取専用Goalも可）。必須指摘は包括修正Goal（限定指定可）、実質修正後は独立再レビューする。完成後の変更は影響で判定。ツール・モデルは自由。
+各実装Goalの軽量自己レビュー・交代時の接続確認とM7後の [独立横断レビュー](docs/verification.md#independent-review) は必須。M7は統合・不足検証・成果物整備に集中し、独立静的レビューの重複実施は不要。新規読取専用セッションで [review.md](prompts/review.md) を実行する（Goal直接実行が標準、任意の事前Plan→読取専用Goalも可）。[修正と再レビューの収束規則](docs/verification.md#independent-review) に従い、必須指摘は包括修正Goal（限定指定可）、実質修正後は独立再レビューする。完成後の変更は影響で判定。ツール・モデルは自由。
 
 <a id="a-5"></a>
 

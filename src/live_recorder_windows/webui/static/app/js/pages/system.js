@@ -70,8 +70,15 @@ function maintenance() {
     let result;
     try { result = await api("POST", "/api/v1/speech/retry-failed"); } catch { result = null; }
     submit.disabled = false;
-    if (result?.ok) { $("#speech-retry-dialog").close(""); toast("再試行を受け付けました"); }
-    else $("#sr-err").textContent = result && !unclear(result) ? errorText(result, "再試行を受け付けられませんでした") : "受け付けられたか確認できませんでした";
+    if (result?.ok && Number.isInteger(result.json?.queued)) {
+      const { queued, skipped, reason } = result.json;
+      $("#speech-retry-dialog").close("");
+      const accepted = queued ? `再試行を${queued}件受け付けました` : "再試行を受け付けた区間はありません";
+      toast(skipped ? `${accepted}。${skipped}件を見送りました（${reason}）` : accepted, skipped > 0);
+    } else {
+      $("#sr-err").textContent = result && !result.ok && !unclear(result)
+        ? errorText(result, "再試行を受け付けられませんでした") : "受け付けられたか確認できませんでした";
+    }
     regions.mark(["system", "speech"]);
   });
 }

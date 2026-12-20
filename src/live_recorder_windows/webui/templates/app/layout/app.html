@@ -60,7 +60,7 @@
       <div class="fld"><label for="url-input">配信のURL</label>
         <input class="inp" id="url-input" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://www.tiktok.com/@…/live" aria-describedby="url-err url-note"></div>
       <div id="url-check" aria-live="polite"></div>
-      <p class="hp" id="url-note">録画品質は設定に従います。コメントも同時に収集します。</p>
+      <p class="hp" id="url-note">コメントも同時に収集します。Instagram Live は https://www.instagram.com/ユーザー名/live/ を指定します。{% if not instagram_enabled %}現在、Instagram Live の録画は無効です。{% endif %}</p>
       <div class="ferr" id="url-err" role="alert"></div>
       <a class="btn sm" id="url-existing" href="/" hidden>進行中の録画を開く</a>
     </div>

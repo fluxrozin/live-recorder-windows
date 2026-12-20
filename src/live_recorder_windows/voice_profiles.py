@@ -235,7 +235,7 @@ class VoiceProfiles:
         self.work_dir = Path(work_dir) if work_dir else Path(tempfile.gettempdir())
         self.migration_running = migration_running or (lambda: False)
         self.worker_fn = worker_fn
-        self.tools_fn = tools_fn or (lambda: MediaTools.resolve(self.settings["paths"]["ffmpeg_bin"]))
+        self.tools_fn = tools_fn or self._resolve_tools
         self._job = threading.Lock()  # 推論は同時に1件
         self._state_lock = threading.Lock()
         # 削除の記録・物理削除と、登録の書込を直列にする
@@ -272,9 +272,19 @@ class VoiceProfiles:
 
     def stop(self) -> None:
         self._stop.set()
-        thread = self._thread
+        with self._state_lock:
+            thread = self._thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=15)
+
+    def _start_background_locked(self, kind, label, segment_id, session_id, target, args):
+        """_job 取得済み。停止担当と同じ _state_lock 内で起動し、成功時だけ実行中にする。"""
+        if self._stop.is_set():
+            raise VoiceError(503, "停止処理中のため操作を受け付けません")
+        thread = threading.Thread(target=target, args=args, name=f"voice-{kind}", daemon=True)
+        thread.start()
+        self._thread = thread
+        self._active = {"kind": kind, "label": label, "session_id": session_id, "segment_id": segment_id}
 
     # ------------------------------------------------------------------ 参照
 
@@ -617,30 +627,20 @@ class VoiceProfiles:
         req_file.write_text(json.dumps(request), encoding="utf-8")
         timeout = self._timeout()
         deadline = time.monotonic() + timeout
-        job = Job()
-        try:
-            with err_file.open("wb") as stderr_fp:
-                proc = subprocess.Popen(
-                    [sys.executable, "-I", "-X", "utf8", "-m", "live_recorder_windows.profile_worker",
-                     str(req_file), str(out_file)],
-                    stdout=subprocess.DEVNULL, stderr=stderr_fp, env=child_environment(),
-                    creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS,
-                )
-                job.attach(proc)
-                while proc.poll() is None:
-                    if self._stop.is_set() or time.monotonic() >= deadline:
-                        job.close()
-                        try:
-                            proc.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-                        if self._stop.is_set():
-                            return "failed", None, "停止要求により中断しました"
-                        return "failed", None, f"声の照合が期限（{int(timeout)}秒）を超過しました"
-                    self._stop.wait(0.1)
-        finally:
-            if job.handle:
-                job.close()
+        if self._stop.is_set():
+            return "failed", None, "停止要求により中断しました"
+        with err_file.open("wb") as stderr_fp, Job.worker(
+            [sys.executable, "-I", "-X", "utf8", "-m", "live_recorder_windows.profile_worker",
+             str(req_file), str(out_file)],
+            stdout=subprocess.DEVNULL, stderr=stderr_fp, env=child_environment(),
+            creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS,
+        ) as proc:
+            while proc.poll() is None:
+                if self._stop.is_set():
+                    return "failed", None, "停止要求により中断しました"
+                if time.monotonic() >= deadline:
+                    return "failed", None, f"声の照合が期限（{int(timeout)}秒）を超過しました"
+                self._stop.wait(0.1)
         err_text = err_file.read_text(encoding="utf-8", errors="replace").strip() if err_file.is_file() else ""
         if proc.returncode == 3:
             return "blocked", None, stored_reason(err_text or "推論環境またはモデルが利用できません")
@@ -651,6 +651,12 @@ class VoiceProfiles:
     def _work_area(self):
         self.work_dir.mkdir(parents=True, exist_ok=True)
         return tempfile.TemporaryDirectory(dir=self.work_dir, prefix=WORK_PREFIX, ignore_cleanup_errors=True)
+
+    def _resolve_tools(self):
+        try:
+            return MediaTools.resolve(self.settings["paths"]["ffmpeg_bin"], stop=self._stop)
+        except MediaInterrupted:
+            raise VoiceError(409, "停止要求により中断しました") from None
 
     def _extract(self, items: list[dict]) -> dict[int, dict]:
         """`items`（key・seg・start_ms・end_ms）を切り出して特徴量を取る。出典を使えない件は結果に含めない。"""
@@ -932,16 +938,13 @@ class VoiceProfiles:
             if state and state["state"] == "running":
                 return state
             raise VoiceError(409, "別の声の処理を実行中です。完了後に試してください")
-        with self._state_lock:
-            self._overlap_entry(segment_id, generation).update(state="running", error=None)
-        self._set_active("overlap", "重なり検査中", session_id=seg.session_id, segment_id=segment_id)
         try:
-            self._thread = threading.Thread(
-                target=self._check_overlaps, args=(segment_id, generation, seg), name="voice-overlap", daemon=True,
-            )
-            self._thread.start()
-        except RuntimeError:
-            self._clear_active()
+            with self._state_lock:
+                self._start_background_locked(
+                    "overlap", "重なり検査中", segment_id, seg.session_id, self._check_overlaps, (segment_id, generation, seg),
+                )
+                self._overlap_entry(segment_id, generation).update(state="running", error=None)
+        except (RuntimeError, VoiceError):
             self._job.release()
             raise
         self.events.notify("speech")
@@ -1045,21 +1048,18 @@ class VoiceProfiles:
             "state": "running", "generation": generation, "profile_id": profile.id,
             "profile_version": profile.version, "cue_ids": [], "error": None,
         }
-        with self._state_lock:
-            self._candidates.pop(segment_id, None)
-            while len(self._candidates) >= MAX_CANDIDATE_RESULTS:
-                del self._candidates[next(iter(self._candidates))]
-            self._candidates[segment_id] = state
-        known = {(row.source_start_ms, row.source_end_ms) for row in rows if row.source_segment_id == segment_id}
-        centroid = _centroid([_vector(row) for row in rows])
-        self._set_active("candidates", "候補を照合中", session_id=seg.session_id, segment_id=segment_id)
         try:
-            self._thread = threading.Thread(
-                target=self._rank, args=(seg, centroid, known, state), name="voice-candidates", daemon=True,
-            )
-            self._thread.start()
-        except RuntimeError:
-            self._clear_active()
+            known = {(row.source_start_ms, row.source_end_ms) for row in rows if row.source_segment_id == segment_id}
+            centroid = _centroid([_vector(row) for row in rows])
+            with self._state_lock:
+                self._start_background_locked(
+                    "candidates", "候補を照合中", segment_id, seg.session_id, self._rank, (seg, centroid, known, state),
+                )
+                self._candidates.pop(segment_id, None)
+                while len(self._candidates) >= MAX_CANDIDATE_RESULTS:
+                    del self._candidates[next(iter(self._candidates))]
+                self._candidates[segment_id] = state
+        except (RuntimeError, ValueError):
             self._job.release()
             raise
         self.events.notify("speech")

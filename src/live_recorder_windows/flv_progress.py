@@ -80,11 +80,11 @@ class FlvMonitor:
         self.last_check = float("-inf")
 
     def cancel_probe(self) -> None:
-        # 進行中のHTTPを媒体確定やプロセス終了の待機対象にしない。
+        # 媒体確定・録画終了は応答を待たない。サービス停止時の回収は別に行う。
         self.cancel.set()
         self.probe = None
 
-    def _start_probe(self) -> None:
+    def _start_probe(self, stop) -> None:
         check = self.recheck
         if check is None:
             return
@@ -98,7 +98,12 @@ class FlvMonitor:
                 result = None
             future.set_result(result)
 
-        threading.Thread(target=run, name="flv-check", daemon=True).start()
+        thread = threading.Thread(target=run, name="flv-check", daemon=True)
+        start = getattr(stop, "start_flv_probe", None)
+        if start is None:
+            thread.start()
+        elif not start(thread, cancel):
+            self.cancel_probe()
 
     def _read(self, size: int, now: float, wall: float) -> None:
         # 子の出力ハンドルとは別の読み取り位置。末尾が書きかけのときは次回続きを確認する。
@@ -188,7 +193,9 @@ class FlvMonitor:
             self.final_check = due
             self.confirmed = None
             try:
-                self._start_probe()
+                self._start_probe(stop)
+                if self.probe is None:
+                    return None
             except RuntimeError:
                 self.cancel_probe()
                 self.recheck = None

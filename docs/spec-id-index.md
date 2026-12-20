@@ -36,6 +36,7 @@
 | 4.2.4          | 4.2.4 ツイキャスの録画入力の健全性                                      | [capture-spec.md](capture-spec.md#r-4-2-4)                |
 | 4.2.5          | 4.2.5 共通のアクセス制限判定（両サービス）                              | [capture-spec.md](capture-spec.md#r-4-2-5)                |
 | 4.3            | 4.3 将来の対応プラットフォーム                                          | [product-spec.md](product-spec.md#r-4-3)                  |
+| 4.4            | 4.4 Instagram Live（追加開発の確定要件）                        | [capture-spec.md](capture-spec.md#r-4-4)                  |
 | 5              | 5. 配信監視システム                                                     | [capture-spec.md](capture-spec.md#r-5)                    |
 | 5.1            | 5.1 配信者管理                                                          | [capture-spec.md](capture-spec.md#r-5-1)                  |
 | 5.1.1          | 5.1.1 登録・編集の入力契約                                              | [capture-spec.md](capture-spec.md#r-5-1-1)                |
@@ -136,6 +137,7 @@
 | 16.2           | 16.2 並列録画                                                           | [product-spec.md](product-spec.md#r-16-2)                 |
 | 16.3           | 16.3 データベース                                                       | [product-spec.md](product-spec.md#r-16-3)                 |
 | 17             | 17. テスト要件・受け入れ基準                                            | [verification.md](verification.md#r-17)                   |
+| 17（4.4）      | Instagram Liveの準備状況・許可範囲                                      | [準備状況](verification.md#instagram-preparation)         |
 | 17.1           | 17.1 単体テスト                                                         | [verification-catalog.md](verification-catalog.md#r-17-1) |
 | 17.2           | 17.2 統合テスト                                                         | [verification-catalog.md](verification-catalog.md#r-17-2) |
 | 17.3           | 17.3 障害テスト                                                         | [verification-catalog.md](verification-catalog.md#r-17-3) |
@@ -155,6 +157,7 @@
 | 21.5           | 21.5 ドキュメント                                                       | [verification.md](verification.md#r-21-5)                 |
 | 22             | 22. 実装作業に関する指示                                                | [product-spec.md](product-spec.md#r-22)                   |
 | 23             | 23. 最終受け入れ基準                                                    | [verification-catalog.md](verification-catalog.md#r-23)   |
+| 23（4.4）      | Instagram Liveの追加受入条件                                            | [受入条件](verification-catalog.md#instagram-acceptance)  |
 | 24             | 24. 利用シナリオ・成功基準・前提                                        | [verification-catalog.md](verification-catalog.md#r-24)   |
 | 24.1           | 24.1 利用シナリオと独立検証                                             | [verification-catalog.md](verification-catalog.md#r-24-1) |
 | 24.2           | 24.2 機能別要求索引                                                     | [verification-catalog.md](verification-catalog.md#r-24-2) |

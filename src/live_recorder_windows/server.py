@@ -55,6 +55,7 @@ from .runtime import (
 from .secrets_env import Secrets
 from .subtitles import SubtitlePipeline
 from .voice_profiles import VoiceProfiles
+from .workers import ServiceSelectorLoop
 
 logger = logging.getLogger("live_recorder_windows")
 # Windows closes an app that does not answer shutdown in about 5 seconds.
@@ -91,6 +92,7 @@ MAX_BODY = 1024 * 1024
 MUTATIONS = [
     ("POST", re.compile(r"/partials/url-check")),
     ("POST", re.compile(r"/api/v1/sessions/instant")),
+    ("POST", re.compile(r"/api/v1/instagram/trial")),
     ("POST", re.compile(r"/api/v1/sessions/[0-9a-f]{32}/stop")),
     ("POST", re.compile(r"/api/v1/sessions/[0-9a-f]{32}/retitle")),
     ("DELETE", re.compile(r"/api/v1/sessions/[0-9a-f]{32}")),
@@ -148,7 +150,7 @@ def error_body(status: int, message: str, fields: dict | None = None) -> dict:
 class Service:
     def __init__(
         self, target, settings, engine, recording_ready, recording_root, *,
-        data_dir=None, state_dir=None, allow_external: bool | None = None, probe_fn=None,
+        data_dir=None, state_dir=None, allow_external: bool | None = None, probe_fn=None, instagram=None,
     ):
         self.target = target
         self.settings = settings
@@ -175,6 +177,8 @@ class Service:
         self._backup_recovery_retry_at = 0.0
         self._backup_recovery_directory: Path | None = None
         self._workers_stopped = False
+        self._worker_deadline = math.inf
+        self._shutdown_incomplete = False
         self.started = time.monotonic()
         self.last_heartbeat = self.started
         self.csrf = secrets.token_urlsafe(32)
@@ -198,8 +202,10 @@ class Service:
         self.recorder = Recorder(
             target, settings, engine, recording_root, self.secrets, self.events,
             on_converged=self.subtitles.enqueue_session, allow_external=self.allow_external,
-            tiktok_http_client=self._tiktok_http,
+            tiktok_http_client=self._tiktok_http, instagram=instagram,
         )
+        if instagram is not None:
+            instagram.stopping = lambda: self.stopping or self.recorder.admission_closed
         self.recorder.ready_media = recording_ready
         self.notices = Notices(settings)
         self.recorder.notices = self.notices
@@ -247,7 +253,7 @@ class Service:
         )
         self.app.middleware("http")(self.security)
         self.app.add_exception_handler(Rejected, self.rejected)
-        self.app.add_api_route("/api/v1/health", self.health)
+        self.app.add_api_route("/api/v1/health", self._health_response)
         self.app.add_api_route("/docs", self.swagger_docs, methods=["GET"], include_in_schema=False)
         self.web = web.install(self)
         self.models.is_busy_fn = lambda: self.recorder.has_active_recordings() or self.recorder.processing_active()
@@ -385,7 +391,7 @@ class Service:
             if exc.extra.get("session_id"):
                 payload["error"]["session_id"] = exc.extra["session_id"]
             return JSONResponse(payload, status_code=exc.status)
-        return self.web.error_page(exc.status, exc.message)
+        return await asyncio.to_thread(self.web.error_page, exc.status, exc.message)
 
     def _secure(self, response, request: Request):
         static = request.url.path.startswith("/static/")
@@ -430,6 +436,9 @@ class Service:
                     raise Rejected(413, "本文が大きすぎます")
             except Rejected as exc:
                 return self._secure(JSONResponse(error_body(exc.status, exc.message), status_code=exc.status), request)
+        if (self.stopping and getattr(asyncio.get_running_loop(), "workers", None)
+                and request.url.path != "/api/v1/health"):
+            return self._secure(JSONResponse(error_body(503, "停止処理中です"), status_code=503), request)
         return self._secure(await call_next(request), request)
 
     def processing_status(self) -> tuple[bool, str | None]:
@@ -445,6 +454,11 @@ class Service:
         if voice_job:
             return True, str(voice_job.get("label") or "声の処理中")
         return False, None
+
+    async def _health_response(self):
+        if self.stopping:
+            return self._health_status()
+        return await asyncio.to_thread(self.health)
 
     def health(self):
         count = None
@@ -474,6 +488,14 @@ class Service:
         recording_ok = self.recorder.availability()[0]
         maint_req = read_maintenance_request(self.target)
         maint_kind = maint_req.get("kind") if isinstance(maint_req, dict) else None
+        if self.stopping:
+            return self._health_status()
+        return self._health_status(ready, count, receiving_count, activity_label, streamlink_warning_services,
+                                   processing_active, processing_label, recording_ok, maint_kind)
+
+    def _health_status(self, ready=False, count=None, receiving_count=None, activity_label=None,
+                       streamlink_warning_services=None, processing_active=None, processing_label=None,
+                       recording_ok=False, maint_kind=None):
         hb_age = max(0.0, time.monotonic() - self.last_heartbeat)
         rt = self.settings["runtime"]
         if hb_age >= float(rt["heartbeat_unhealthy_seconds"]):
@@ -528,7 +550,89 @@ class Service:
             self.app, lifespan="off", access_log=False, log_config=None,
             timeout_graceful_shutdown=self.settings["runtime"]["shutdown_timeout_seconds"],
         )
-        server = uvicorn.Server(config)
+        deadline = None
+        workers = []
+        fallback = False
+        drain = None
+        web_workers = getattr(self.events.loop, "workers", None)
+
+        def collect_workers():
+            try:
+                self._stop_workers(deadline=deadline)
+            except BaseException as exc:
+                # スレッドの終了だけでは回収の完了を確認できない。
+                self._shutdown_incomplete = True
+                logger.error("worker cleanup interrupted instance_id=%s error=%s", self.instance_id, type(exc).__name__)
+
+        def begin_stop(session):
+            nonlocal deadline, fallback
+            limit = self._stop_deadline(SESSION_STOP_BUDGET_SECONDS if session else None)
+            if deadline is not None and limit < deadline:
+                deadline = self._worker_deadline = limit
+                self.recorder.begin_shutdown(deadline)
+                if drain is not None and not drain.expired():
+                    drain.reschedule(self.events.loop.time() + max(0, deadline - time.monotonic()))
+            if deadline is None:
+                deadline = self._worker_deadline = limit
+                self.stopping = True
+                # 実行中の同期Web要求も、停止担当の起動を待たずに新規ジョブの受付を閉じる。
+                self.voices._stop.set()
+                self.models._shutdown.set()
+                self.subtitles._stop.set()
+                self.recorder.begin_shutdown(deadline)
+                self.monitor.stop_event.set()
+                self._maint_stop.set()
+                self.recorder.ticker_stop.set()
+                if web_workers:
+                    web_workers.shutdown(wait=False, cancel_futures=True)
+                # HTTP同期処理の空きを待たず、停止専用のスレッドで回収を開始する。
+                if coordinator := self._start_stop_thread("service-stop", collect_workers):
+                    workers.append(coordinator)
+                else:
+                    # 起動失敗は未完了のまま。イベントループでは個別の停止を開始し、join はしない。
+                    fallback = True
+                    self._stop_workers(deadline=deadline, poll_in_loop=workers)
+            # Uvicornもワーカーと同じ期限で終了する。接続の終了通知後に100ms待つ。
+            config.timeout_graceful_shutdown = max(0, deadline - time.monotonic() - 0.1)
+
+        def workers_pending():
+            if any(thread.is_alive() for thread in workers):
+                return True
+            if not fallback:
+                return False
+            if self.reconciler._running or self.migrator._running:
+                return True
+            # 停止担当も起動できない場合、受付済みでまだ登録中の処理を見落とさない。
+            # 受付は閉じているので、登録の排他が空いた後に実スレッドを確認できる。
+            if self.voices._state_lock.locked() or not self.models.lock.acquire(blocking=False):
+                return True
+            try:
+                return bool(self._pending_background_workers())
+            finally:
+                self.models.lock.release()
+
+        async def wait_workers():
+            while workers_pending() and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+
+        class ServiceServer(uvicorn.Server):
+            async def shutdown(web, sockets=None):
+                nonlocal drain
+                # シグナル・Uvicorn内部の終了でも、HTTP処理の排出より先に送信を閉じる。
+                begin_stop(self._session_budget())
+                # 接続終了の通知・待受の解放も含める。lifespan は off。
+                remaining = max(0, deadline - time.monotonic())
+                try:
+                    async with asyncio.timeout(remaining) as drain:
+                        await super().shutdown(sockets=sockets)
+                except TimeoutError:
+                    logger.error("HTTP shutdown budget exhausted instance_id=%s", self.instance_id)
+                    for task in list(web.server_state.tasks):
+                        task.cancel()
+                finally:
+                    drain = None
+
+        server = ServiceServer(config)
         self.recorder.start_ticker()
         try:
             self.models.cleanup_residue()
@@ -546,32 +650,31 @@ class Service:
         async def watch_stop():
             hb_interval = max(0.5, float(self.settings["runtime"]["heartbeat_interval_seconds"]))
             next_hb = time.monotonic()
-            while not server.should_exit:
+            while True:
                 now_m = time.monotonic()
                 if now_m >= next_hb:
                     self.last_heartbeat = now_m
                     next_hb = now_m + hb_interval
-                if server.started and sock.fileno() == -1:
-                    logger.error("listening socket unexpectedly closed; initiating shutdown instance_id=%s", self.instance_id)
-                    self.stopping = True
-                    server.should_exit = True
-                    break
                 session = self._session_budget()
-                requested = self._stop_file_requested()
-                if session or requested:
-                    self.stopping = True
-                    self.recorder.close_admission()
+                lost = server.started and not server.should_exit and sock.fileno() == -1
+                if session or lost or server.should_exit or self._stop_file_requested():
+                    begin_stop(session)
+                    if lost:
+                        logger.error("listening socket unexpectedly closed; initiating shutdown instance_id=%s", self.instance_id)
                     logger.info(
                         "graceful stop requested instance_id=%s session=%s", self.instance_id, session,
                     )
-                    self._maint_stop.set()
-                    self.reconciler.cancel()
-                    self.migrator.cancel()
-                    budget = SESSION_STOP_BUDGET_SECONDS if session else None
-                    await asyncio.to_thread(self._stop_workers, budget)
                     if session:
+                        await wait_workers()
                         server.force_exit = True
                     server.should_exit = True
+                    # 通常停止中に届くログオフでも残り期限を短縮する。
+                    while not session:
+                        await asyncio.sleep(0.05)
+                        session = self._session_budget()
+                        if session:
+                            begin_stop(True)
+                    return
                 await asyncio.sleep(0.1)
 
         async with asyncio.TaskGroup() as tasks:
@@ -579,18 +682,20 @@ class Service:
             try:
                 await server.serve(sockets=[sock])
             finally:
+                begin_stop(self._session_budget())
+                await wait_workers()
+                if workers_pending():
+                    self._shutdown_incomplete = True
+                    logger.error("shutdown budget exhausted: worker cleanup still running instance_id=%s", self.instance_id)
+                if web_workers:
+                    while web_workers.remaining() and time.monotonic() < deadline:
+                        await asyncio.sleep(0.01)
+                    if pending := web_workers.remaining():
+                        self._shutdown_incomplete = True
+                        logger.error("shutdown budget exhausted instance_id=%s unreclaimed_web=%d", self.instance_id, pending)
                 watcher.cancel()
-                self.stopping = True
-                self._maint_stop.set()
-                self.reconciler.cancel()
-                self.migrator.cancel()
-                self._stop_workers()
 
-    def _stop_workers(self, budget: float | None = None) -> None:
-        with self._stop_lock:
-            if self._workers_stopped:
-                return
-            self._workers_stopped = True
+    def _stop_deadline(self, budget: float | None) -> float:
         runtime = self.settings["runtime"]
         allowance = min(
             float(runtime["shutdown_timeout_seconds"]),
@@ -598,8 +703,65 @@ class Service:
         )
         if budget is not None:
             allowance = min(allowance, budget)
-        deadline = time.monotonic() + allowance
-        self.monitor.stop()
+        return time.monotonic() + allowance
+
+    def _start_stop_thread(self, name, target, *args) -> threading.Thread | None:
+        try:
+            thread = threading.Thread(target=target, args=args, name=name, daemon=True)
+            thread.start()
+            return thread
+        except Exception as exc:
+            self._shutdown_incomplete = True
+            logger.error("stop thread start failed instance_id=%s thread=%s error=%s",
+                         self.instance_id, name, type(exc).__name__)
+            return None
+
+    def _signal_failed_stops(self, failed, poll_in_loop):
+        # 新規スレッドを続けて作れないときも、DB・処理中の排他・join を待たずに通知する。
+        # 監視と録画の停止通知は済んでいる。ここで見える回収先だけで完了とは判定しない。
+        if "subtitles" in failed:
+            self.subtitles.request_stop()
+        if "models" in failed:
+            self.models._queue_wake.set()
+            for cancel in self.models._cancel_events.copy().values():
+                cancel.set()
+        if "reconcile" in failed:
+            self.reconciler._cancel.set()
+        if "migration" in failed:
+            self.migrator._cancel.set()
+        if poll_in_loop is None:
+            return
+        # 回収担当も起動できなかった場合に限り、停止処理を代行できない分を直接待つ。
+        if "monitor" in failed:
+            poll_in_loop.extend(self.monitor._threads)
+        if "recorder" in failed:
+            recording = {item.thread for item in self.recorder.active.copy().values() if item.thread}
+            poll_in_loop.extend(recording.union(self.recorder._finishing.copy()))
+        if "subtitles" in failed and (subtitle := self.subtitles._thread):
+            poll_in_loop.append(subtitle)
+
+    def _pending_background_workers(self) -> list[str]:
+        pending = []
+        if (voice := self.voices._thread) and voice.is_alive():
+            pending.append("voices")
+        if (queue_thread := self.models._queue_thread) and queue_thread.is_alive():
+            pending.append("model-queue")
+        if any(t.is_alive() for t in self.models._threads.copy().values()):
+            pending.append("model-download")
+        return pending
+
+    def _stop_workers(self, budget: float | None = None, *, deadline: float | None = None,
+                      poll_in_loop: list[threading.Thread] | None = None) -> None:
+        if deadline is None:
+            deadline = self._stop_deadline(budget)
+        with self._stop_lock:
+            if self._workers_stopped:
+                return
+            self._workers_stopped = True
+        self.recorder.begin_shutdown(deadline)
+        self.monitor.stop_event.set()
+        self._maint_stop.set()
+        self.recorder.ticker_stop.set()
         errors: list[BaseException] = []
 
         def _join(label: str, fn) -> None:
@@ -609,29 +771,61 @@ class Service:
                 errors.append(exc)
                 logger.error("%s stop failed: %s", label, redact(str(exc)))
 
-        unreclaimed = {"recorder": 0, "subtitles": 0}
+        unreclaimed = {"monitor": 0, "recorder": 0, "subtitles": 0}
+
+        def _monitor_stop() -> None:
+            unreclaimed["monitor"] = int(self.monitor.stop() or 0)
 
         def _recorder_stop() -> None:
-            unreclaimed["recorder"] = int(self.recorder.shutdown(deadline - time.monotonic()) or 0)
+            remaining = min(deadline, self._worker_deadline) - time.monotonic()
+            unreclaimed["recorder"] = int(self.recorder.shutdown(max(0, remaining)) or 0)
 
         def _subtitles_stop() -> None:
-            unreclaimed["subtitles"] = int(self.subtitles.stop(max(0.05, deadline - time.monotonic())) or 0)
+            remaining = min(deadline, self._worker_deadline) - time.monotonic()
+            unreclaimed["subtitles"] = int(self.subtitles.stop(max(0, remaining)) or 0)
 
-        threads = [
-            threading.Thread(target=_join, args=("recorder", _recorder_stop), daemon=True),
-            threading.Thread(target=_join, args=("subtitles", _subtitles_stop), daemon=True),
-            threading.Thread(target=_join, args=("voices", self.voices.stop), daemon=True),
-            threading.Thread(target=_join, args=("models", self.models.shutdown), daemon=True),
-        ]
+        def stop_storage(worker):
+            worker.cancel()
+            while worker._running and time.monotonic() < min(deadline, self._worker_deadline):
+                time.sleep(0.02)
+            if worker._running:
+                raise TimeoutError("保守処理を回収できません")
+
+        actions = {
+            "monitor": _monitor_stop, "recorder": _recorder_stop, "subtitles": _subtitles_stop,
+            "voices": self.voices.stop, "models": self.models.shutdown,
+            "reconcile": lambda: stop_storage(self.reconciler), "migration": lambda: stop_storage(self.migrator),
+        }
+        threads = poll_in_loop if poll_in_loop is not None else []
+        failed = {}
+        for name, action in actions.items():
+            if thread := self._start_stop_thread(f"stop-{name}", _join, name, action):
+                threads.append(thread)
+            else:
+                failed[name] = action
+        if failed:
+            self._signal_failed_stops(failed, poll_in_loop)
+        threads.extend(t for t in (self._maint_thread, self.recorder.ticker_thread) if t)
+        # FLV照合は録画猶予やInstagram試験排他から独立して、共通の回収期限まで待つ。
+        _join("flv", lambda: threads.extend(self.recorder.cancel_flv_probes()))
+        if poll_in_loop is not None:
+            return
+        # 他の停止・取消を開始してから、起動できなかった処理を回収担当自身が引き受ける。
+        for name, action in failed.items():
+            if time.monotonic() < min(deadline, self._worker_deadline):
+                _join(name, action)
         for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(max(0.0, deadline - time.monotonic()))
-        if any(thread.is_alive() for thread in threads) or errors or any(unreclaimed.values()):
+            while thread.is_alive() and (left := min(deadline, self._worker_deadline) - time.monotonic()) > 0:
+                thread.join(min(0.05, left))
+        pending = [thread.name for thread in threads if thread.is_alive()]
+        pending.extend(self._pending_background_workers())
+        if pending or errors or any(unreclaimed.values()):
+            self._shutdown_incomplete = True
             logger.error(
                 "shutdown budget exhausted or a worker stop failed instance_id=%s unreclaimed_recorder=%d "
-                "unreclaimed_subtitles=%d stop_errors=%d",
-                self.instance_id, unreclaimed["recorder"], unreclaimed["subtitles"], len(errors),
+                "unreclaimed_subtitles=%d unreclaimed_monitor=%d stop_errors=%d pending=%s",
+                self.instance_id, unreclaimed["recorder"], unreclaimed["subtitles"], unreclaimed["monitor"], len(errors),
+                ",".join(pending),
             )
 
 
@@ -691,13 +885,15 @@ def start(target: Target, *, auto_restart: bool = False):
                 try:
                     # Windows の ProactorEventLoop は AcceptEx の一時 OSError で listen ソケットを
                     # sock.close() してしまいプロセスだけ残る既知挙動があるため SelectorEventLoop を使う。
-                    asyncio.run(service.serve(sock), loop_factory=asyncio.SelectorEventLoop)
+                    asyncio.run(service.serve(sock), loop_factory=ServiceSelectorLoop)
+                    if service._shutdown_incomplete:
+                        raise RuntimeError("Webまたはワーカーの停止が未完了です。停止状態を確認してください")
                 except BaseException:
                     logger.exception("backend serve exited with error instance_id=%s", service.instance_id)
                     raise
             finally:
                 engine.dispose()
-                if service is not None:
+                if service is not None and not service._shutdown_incomplete:
                     try:
                         if target.stop_file.exists() and read_json(target.stop_file) == {"instance_id": service.instance_id}:
                             target.stop_file.unlink()

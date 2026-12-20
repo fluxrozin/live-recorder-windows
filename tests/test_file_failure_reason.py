@@ -221,7 +221,7 @@ def test_processing_failure_reason(exc, expected, tmp_path):
 
 def test_unexpected_speech_error_is_stored_in_japanese_and_logged(world, monkeypatch, caplog):  # noqa: F811
     tools = SimpleNamespace(probe_geometry=lambda *_args: (640, 360, True))
-    monkeypatch.setattr(subtitles.MediaTools, "resolve", lambda _path: tools)
+    monkeypatch.setattr(subtitles.MediaTools, "resolve", lambda _path, **kw: tools)
 
     def boom(*_args):
         raise KeyError("internal detail")

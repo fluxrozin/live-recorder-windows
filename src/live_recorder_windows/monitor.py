@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import queue
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -36,6 +37,15 @@ class ProbeResult:
     reason: str = ""
     backoff: bool | None = None
     budget_wait: bool = False
+
+
+@dataclass(frozen=True)
+class InstagramWatchChange:
+    account: str
+    host_id: str
+    generation: str
+    start: bool
+    deferred: bool = False
 
 
 def patrol_attempt_seconds(rate: float) -> float:
@@ -109,20 +119,139 @@ class MonitorScheduler:
             "tiktok": ServiceMonitorStatus("tiktok", settings["monitoring"]["tiktok_monitor_rate"]),
             "twitcasting": ServiceMonitorStatus("twitcasting", settings["monitoring"]["twitcasting_monitor_rate"]),
         }
+        self.instagram = getattr(recorder, "instagram", None)
+        self._instagram_due: dict[str, float] = {}
+        if self.instagram is not None:
+            self._status["instagram"] = ServiceMonitorStatus("instagram", 0)
         self.warnings: list[dict] = []
 
     def start(self) -> None:
         if self.settings["runtime"]["disable_scheduler"]:
             return
+        if self.instagram is not None:
+            thread = threading.Thread(target=self._instagram_loop, name="monitor-instagram", daemon=True)
+            thread.start()
+            self._threads.append(thread)
         for platform in ("tiktok", "twitcasting"):
             thread = threading.Thread(target=self._loop, args=(platform,), name=f"monitor-{platform}", daemon=True)
             thread.start()
             self._threads.append(thread)
 
-    def stop(self) -> None:
+    def _instagram_loop(self):
+        event, account = "connected", None
+        pump = getattr(self.instagram, "pump", None)
+        while not self.stop_event.is_set():
+            try:
+                if event:
+                    self.instagram_event(event, account)
+                if pump is not None and not self.stop_event.is_set():
+                    self._pump_instagram(pump)
+                # 通知切断中も未フォローの個別確認は独立して進める。
+                with self.lock:
+                    now = time.monotonic()
+                    due = [key for key, when in self._instagram_due.items() if when <= now]
+                for key in due:
+                    self.instagram_event("timer", key)
+            except Exception as exc:
+                logger.warning("Instagram monitor failed error=%s", type(exc).__name__)
+            try:
+                event, account = self.instagram.notifications.get(timeout=0.25)
+            except queue.Empty:
+                event = None
+
+    def _pump_instagram(self, pump):
+        # 専用SDKの試験対象は1ホスト。登録・関係照会の途中でも設定変更を検出する。
+        generation = self.instagram.generation
+        with self.engine.connect() as connection:
+            rows = connection.execute(self._instagram_targets().where(
+                streamers.c.normalized_id.in_(self.instagram.hosts))).mappings().all()
+
+        def current():
+            if (not rows or self.stop_event.is_set() or self.recorder.admission_closed
+                    or self.settings["runtime"]["disable_scheduler"] or generation != self.instagram.generation):
+                return False
+            return all((latest := self._instagram_row(row["id"])) is not None
+                       and latest["updated_at"] == row["updated_at"] for row in rows)
+
+        pump([row["normalized_id"] for row in rows], current=current)
+
+    @staticmethod
+    def _instagram_targets():
+        return sa.select(streamers).where(
+            streamers.c.platform == "instagram", streamers.c.registered.is_(True),
+            streamers.c.archived_at.is_(None), streamers.c.monitoring_enabled.is_(True),
+        )
+
+    def instagram_event(self, event: str,
+                        account: str | InstagramWatchChange | tuple[int, str, Broadcast, bool | None] | None = None):
+        """通知と個別確認を同じ照合・録画経路へ渡す。復旧で巡回を前倒ししない。"""
+        if self.instagram is None or self.settings["runtime"]["disable_scheduler"] or self.stop_event.is_set():
+            return
+        if getattr(self.instagram, "web_required", False) and self.instagram.blocked:
+            return
+        watch = self.instagram.watch
+        change = account if isinstance(account, InstagramWatchChange) else None
+        if change:
+            account = change.account
+        if event == "released":
+            sid, generation, expected, previous = account
+            key = expected.account
+            with self.instagram.admission:
+                # 変更・通知・単発側が先に引き取っていれば、空の探索や二重開始をしない。
+                row = self._instagram_row(sid)
+                if (not row or row["normalized_id"] != key or self.recorder.admission_closed
+                        or not self.instagram.still_current(expected, generation)
+                        or key in self.instagram.pending_starts or self.recorder.find_active_for_account("instagram", key)):
+                    return
+                relation = self.instagram.relationship(key)
+                if not self.instagram.pending_watch(key) and (previous is None or previous is relation):
+                    return
+                if relation is False:
+                    with self.lock:
+                        if key in self._instagram_due:
+                            return
+                self.check_streamer(dict(row))
+            return
+        if event in {"connected", "disconnected"}:
+            watch.disconnected = event == "disconnected"
+            account = None
+        elif event not in {"changed", "relationship", "push", "timer"} or not account:
+            return
+        if event == "timer":
+            with self.lock:
+                if self._instagram_due.get(account, float("inf")) > time.monotonic():
+                    return
+                self._instagram_due.pop(account)
+        query = self._instagram_targets()
+        if account:
+            query = query.where(streamers.c.normalized_id == account)
+        with self.engine.connect() as connection:
+            rows = connection.execute(query).mappings().all()
+        if not rows and account:
+            with self.instagram.admission:
+                self.instagram.pending_starts.pop(account, None)
+        for row in rows:
+            if self.stop_event.is_set():
+                break
+            key = row["normalized_id"]
+            followed = watch.following.get(key)
+            if event == "push" and not watch.pending.get(key):
+                continue
+            if event in {"push", "disconnected"} and followed is not True:
+                continue
+            if followed is False and event in {"connected", "changed", "relationship"}:
+                with self.lock:
+                    if key in self._instagram_due:
+                        continue
+            # 通知復旧と未フォローの巡回も、録画予約中に見送れば次の契機がない。
+            watch_start = event == "connected" or (event == "timer" and followed is False)
+            self.check_streamer(dict(row), change=change, watch_start=watch_start)
+
+    def stop(self) -> int:
         self.stop_event.set()
         for thread in self._threads:
             thread.join(timeout=2.0)
+        return sum(thread.is_alive() for thread in self._threads)
 
     def _rate_for(self, platform: str) -> float:
         key = "tiktok_monitor_rate" if platform == "tiktok" else "twitcasting_monitor_rate"
@@ -132,6 +261,9 @@ class MonitorScheduler:
         with self.lock:
             result = {}
             for platform, st in self._status.items():
+                if platform == "instagram":
+                    # 通知と個別確認の併用。初期2サービスの巡回間隔・送信枠を表示しない。
+                    continue
                 mon = self.settings["monitoring"]
                 result[platform] = {
                     "platform": platform,
@@ -336,9 +468,79 @@ class MonitorScheduler:
             return
         self.check_streamer(_oldest_checked(eligible, checked), now_monotonic=now_m)
 
-    def check_streamer(self, streamer_row: dict, *, now_monotonic: float | None = None) -> ProbeResult:
+    def check_streamer(self, streamer_row: dict, *, now_monotonic: float | None = None,
+                       change: InstagramWatchChange | None = None, watch_start=False) -> ProbeResult:
         """単一配信者の状態を確認し、監視状態・終了猶予・自動録画起動を反映する。"""
         platform = streamer_row["platform"]
+        if platform == "instagram":
+            if self.instagram is None or not streamer_row["monitoring_enabled"] or self.settings["runtime"]["disable_scheduler"]:
+                return ProbeResult("UNKNOWN", reason="external_probe_not_enabled")
+            with self.instagram.admission:
+                # 予約の有無と見送りの記録を、設定変更・予約解放と同じ排他で確定する。
+                with self.recorder.lock:
+                    row = self._instagram_row(streamer_row["id"])
+                    if not row or self.stop_event.is_set() or self.recorder.admission_closed:
+                        return ProbeResult("UNKNOWN")
+                    generation = self.instagram.generation
+                    account = row["normalized_id"]
+                    request = self.instagram.current_change(account) if generation else None
+                    if change and request is not change:
+                        return ProbeResult("UNKNOWN", reason="instagram_revoked")
+                    if generation and account in self.instagram.hosts:
+                        watch_start = watch_start or bool(request and request.start)
+                        active = self.recorder.find_active_for_account(platform, account)
+                        if active and (active.broadcast_id is None or active.stopping):
+                            if (watch_start and active.instagram_generation == generation
+                                    and self.instagram.still_current(active.initial_broadcast, generation)):
+                                self.instagram.watch_change = InstagramWatchChange(
+                                    account, active.room_id, generation, start=True, deferred=True)
+                            return ProbeResult("UNKNOWN", reason="instagram_detail_pending")
+                        self.instagram.watch_change = None
+
+                def current():
+                    latest = self._instagram_row(row["id"])
+                    return (not self.stop_event.is_set() and not self.recorder.admission_closed
+                            and not self.settings["runtime"]["disable_scheduler"] and generation == self.instagram.generation
+                            and latest is not None and latest["updated_at"] == row["updated_at"])
+
+                pending = self.instagram.pending_starts.pop(account, None)
+                if pending:
+                    sid, version, owner, followed, verified = pending
+                    if ((sid, version, owner) != (row["id"], row["updated_at"], generation)
+                            or not self.instagram.still_current(verified.broadcast, owner)):
+                        self.instagram.release_response(verified.broadcast)
+                        # 旧版の待機復帰を新しい配信の探索に転用しない。
+                        if not watch_start:
+                            if generation == owner and self.instagram.watch.pending.get(account):
+                                self.instagram.notifications.put(("push", account))
+                            return ProbeResult("UNKNOWN", reason="instagram_revoked")
+                        pending = None
+                if pending:
+                    relation = self.instagram.relationship(account)
+                    if relation is None:
+                        # 関係の再確認はpumpが担当。ここから個別照会や録画へ進まない。
+                        self.instagram.pending_starts[account] = pending
+                        with self.lock:
+                            self._instagram_due[account] = time.monotonic() + 1
+                        return ProbeResult("UNKNOWN", reason="instagram_follow_unknown")
+                    if relation == followed:
+                        # 後続のpushでも先頭の台帳確認を優先する。関係変更時は新しい方式で照合する。
+                        result = self._apply_instagram(row, verified, generation)
+                        if account not in self.instagram.pending_starts and self.instagram.watch.pending.get(account):
+                            self.instagram.notifications.put(("push", account))
+                        return result
+                probe, _ = self.instagram.resolve(account, monitoring=True, current=current)
+                if probe.broadcast and probe.broadcast.account != row["normalized_id"]:
+                    # ゲストの結果でホストを予約せず、ホストの設定と世代も照合する。
+                    with self.engine.connect() as connection:
+                        host = connection.execute(self._instagram_targets().where(
+                            streamers.c.normalized_id == probe.broadcast.account)).mappings().first()
+                    if host and self.instagram.watch.following.get(host["normalized_id"]) is True:
+                        verified, _ = self.instagram.resolve(host["normalized_id"], monitoring=True)
+                        if self.instagram.matches(probe.broadcast, verified.broadcast):
+                            self._apply_instagram(host, verified, generation)
+                    probe = ProbeResult("UNKNOWN", reason="instagram_guest")
+                return self._apply_instagram(row, probe, generation)
         if self.probe_fn is None:
             with self.lock:
                 self._status[platform].skipped_internal += 1
@@ -368,9 +570,40 @@ class MonitorScheduler:
                 return probe
             return self._apply_probe(streamer_row, probe, platform, now_m, now_iso)
 
-    def _apply_probe(self, streamer_row: dict, probe: ProbeResult, platform: str, now_m: float, now_iso: str) -> ProbeResult:
+    def _instagram_row(self, sid):
+        with self.engine.connect() as connection:
+            return connection.execute(self._instagram_targets().where(streamers.c.id == sid)).mappings().first()
+
+    def _apply_instagram(self, row, probe, generation):
+        if probe.broadcast:
+            permitted = self.instagram.can_start(probe.broadcast, generation)
+            if permitted is False:
+                self.instagram.release_response(probe.broadcast)
+                return ProbeResult("UNKNOWN", reason="instagram_revoked")
+        # 設定変更と予約を同じ順序で直列化。ここから先でSDKを待たない。
+        with self.lock, self.recorder.lock:
+            current = self._instagram_row(row["id"])
+            if (not current or self.stop_event.is_set() or self.recorder.admission_closed
+                    or self.settings["runtime"]["disable_scheduler"] or generation != self.instagram.generation
+                    or current["updated_at"] != row["updated_at"]
+                    or (probe.state != "RESTRICTED" and self.instagram.blocked)
+                    or (probe.broadcast and not self.instagram.still_current(probe.broadcast, generation))):
+                return ProbeResult("UNKNOWN", reason="instagram_revoked")
+            if probe.broadcast and (permitted is None or self.instagram.relationship(row["normalized_id"]) is None):
+                account = row["normalized_id"]
+                followed = self.instagram.watch.following.get(account)
+                if followed is None:
+                    return ProbeResult("UNKNOWN", reason="instagram_follow_unknown")
+                self.instagram.pending_starts[account] = (row["id"], row["updated_at"], generation, followed, probe)
+                self._instagram_due[account] = time.monotonic() + 1
+                return ProbeResult("UNKNOWN", reason="instagram_unknown", budget_wait=True)
+            return self._apply_probe(dict(current), probe, "instagram", time.monotonic(), datetime.now(UTC).isoformat(),
+                                     instagram_generation=generation)
+
+    def _apply_probe(self, streamer_row: dict, probe: ProbeResult, platform: str, now_m: float, now_iso: str,
+                     *, instagram_generation=None) -> ProbeResult:
         try:
-            self._handle_state(streamer_row, probe, now_m)
+            self._handle_state(streamer_row, probe, now_m, instagram_generation=instagram_generation)
         except BroadcastIdentityConflict:
             probe = ProbeResult("UNKNOWN", reason="identity_unconfirmed", backoff=False)
 
@@ -395,11 +628,34 @@ class MonitorScheduler:
             "last_error": None if probe.state in {"LIVE", "OFFLINE"} else (probe.reason or probe.state),
             "updated_at": now_iso,
         }
+        if platform == "instagram":
+            account = streamer_row["normalized_id"]
+            self._instagram_due.pop(account, None)
+            if probe.state not in {"LIVE", "OFFLINE"}:
+                update_values.pop("last_checked_at")
+            watch = self.instagram.watch
+            terminal = self.instagram.trial and probe.reason in {"rate_limited_429", "instagram_budget"}
+            if not terminal and probe.state != "RESTRICTED" and time.time() < self.instagram.expires:
+                if probe.reason == "instagram_detail_pending":
+                    from .instagram_trial import DETAIL_DELAY
+
+                    retry = getattr(self.instagram, "_detail_retry", {}).get(account)
+                    self._instagram_due[account] = retry[1] if retry else now_m + DETAIL_DELAY
+                elif watch.following.get(account) is False and watch.poll_seconds is not None:
+                    delay = max(watch.poll_seconds, self._backoff_delay.get(sid, 0))
+                    self._instagram_due[account] = now_m + delay
+                elif probe.state == "OFFLINE" and self._ending:
+                    self._instagram_due[account] = now_m + max(1, self.settings["monitoring"]["end_grace_seconds"])
+                elif probe.reason in {"rate_limited_429", "instagram_budget", "instagram_unknown", "identity_unconfirmed"}:
+                    self._instagram_due[account] = now_m + self.settings["monitoring"]["http"]["retry_initial_delay_seconds"]
         if probe.state == "LIVE":
             update_values["last_live_at"] = now_iso
         with self.engine.begin() as connection:
+            update = streamers.update().where(streamers.c.id == sid)
+            if platform == "instagram":
+                update = update.where(streamers.c.monitoring_enabled.is_(True), streamers.c.archived_at.is_(None))
             consecutive = connection.scalar(
-                streamers.update().where(streamers.c.id == sid).values(**update_values)
+                update.values(**update_values)
                 .returning(streamers.c.consecutive_failures)
             )
         self._last_checked_monotonic[sid] = now_m
@@ -479,7 +735,7 @@ class MonitorScheduler:
             self._ending.pop(row.id, None)
             self._stamp_platform_end(track.broadcast_id or row.broadcast_id)
 
-    def _handle_state(self, streamer_row: dict, probe: ProbeResult, now_m: float) -> None:
+    def _handle_state(self, streamer_row: dict, probe: ProbeResult, now_m: float, *, instagram_generation=None) -> None:
         platform = streamer_row["platform"]
         account = streamer_row["normalized_id"]
         if probe.state != "LIVE" or probe.broadcast is None:
@@ -507,6 +763,9 @@ class MonitorScheduler:
             return
 
         if probe.state == "LIVE" and probe.broadcast is not None:
+            options = {"instagram_generation": instagram_generation} if instagram_generation else {}
+            if instagram_generation:
+                options["instagram_watch"] = (streamer_row["display_name"], self.instagram.watch.following[account])
             if active is None:
                 parked_same = self.recorder.open_session_id(platform, account, probe.broadcast)
                 parked_any = self.recorder.open_session_id(platform, account)
@@ -533,7 +792,7 @@ class MonitorScheduler:
                         mode = connection.scalar(sa.select(sessions.c.mode).where(sessions.c.id == parked_same))
                     if mode == "instant":
                         if streamer_row["monitoring_enabled"]:
-                            self.recorder.start_auto(probe.broadcast, streamer_row["id"], resume_instant=True)
+                            self.recorder.start_auto(probe.broadcast, streamer_row["id"], resume_instant=True, **options)
                         return
                     if not (streamer_row["monitoring_enabled"] and streamer_row["recording_enabled"]):
                         return
@@ -553,7 +812,7 @@ class MonitorScheduler:
                         return
                     if blocked:
                         return
-                    self.recorder.start_auto(probe.broadcast, streamer_row["id"])
+                    self.recorder.start_auto(probe.broadcast, streamer_row["id"], **options)
                     return
             if active is not None:
                 if not same_known_live(
@@ -579,7 +838,7 @@ class MonitorScheduler:
             blocked, _ = is_auto_recording_blocked(self.engine, existing_bid)
             if blocked:
                 return
-            self.recorder.start_auto(probe.broadcast, streamer_row["id"])
+            self.recorder.start_auto(probe.broadcast, streamer_row["id"], **options)
             return
 
         if probe.state == "OFFLINE":

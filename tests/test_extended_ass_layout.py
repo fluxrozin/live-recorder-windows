@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
+import threading
 from pathlib import Path
 
 import pytest
 import sqlalchemy as sa
 from fastapi.testclient import TestClient
 
-from live_recorder_windows import subtitles
+from live_recorder_windows import media_ops, subtitles
 from live_recorder_windows.capture import _output_occupied
 from live_recorder_windows.database import app_state, segments
 from live_recorder_windows.files import file_identity
@@ -57,21 +59,25 @@ def _generate(service, gen):
     return service.subtitles._run_extended_ass_for_segment(SEG)
 
 
+def _export_subtitle(service, gen, kind):
+    pipe = service.subtitles
+    if kind == "srt":
+        return pipe.regenerate_comment_srt(SEG)["srt_state"]
+    if kind == "speech":
+        return pipe.export_speech_srt(SEG)["export_state"]
+    if kind == "standard":
+        return pipe.run_ass_for_segment(SEG)["ass_state"]
+    return _generate(service, gen)["ass_state"]
+
+
 @pytest.mark.parametrize("kind", ["srt", "speech", "standard", "extended"])
 def test_subtitle_publication_holds_original_folder_through_commit(tmp_path, monkeypatch, kind):
     service, engine, video, gen, _, _, _ = _setup(tmp_path, 18325)
-    pipe = service.subtitles
     column = "ass" if kind in ("standard", "extended") else kind
     success = "completed" if column == "ass" else "valid"
 
     def export():
-        if kind == "srt":
-            return pipe.regenerate_comment_srt(SEG)["srt_state"]
-        if kind == "speech":
-            return pipe.export_speech_srt(SEG)["export_state"]
-        if kind == "standard":
-            return pipe.run_ass_for_segment(SEG)["ass_state"]
-        return _generate(service, gen)["ass_state"]
+        return _export_subtitle(service, gen, kind)
 
     def publication(row):
         return tuple(getattr(row, column + suffix) for suffix in ("_path", "_volume_id", "_file_id"))
@@ -111,6 +117,10 @@ def test_subtitle_publication_holds_original_folder_through_commit(tmp_path, mon
                 video.rename(tmp_path / "moved.mp4")
             with pytest.raises(PermissionError):
                 folder.rename(offline)
+            with pytest.raises(PermissionError):
+                target.rename(tmp_path / "moved.sub")
+            with pytest.raises(PermissionError):
+                target.write_bytes(b"")
             checked = True
 
         sa.event.listen(engine, "commit", try_rename)
@@ -122,6 +132,230 @@ def test_subtitle_publication_holds_original_folder_through_commit(tmp_path, mon
         after = publication(_row(engine))
         assert after != before and file_identity(target) == (int(after[1]), int(after[2]))
         folder.rename(offline)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("kind", ["srt", "speech", "standard", "extended"])
+@pytest.mark.parametrize("phase", ["before_commit", "cleanup", "reopen"])
+def test_same_name_subtitle_replacement_protects_generations(tmp_path, monkeypatch, kind, phase):
+    service, engine, _, gen, _, _, _ = _setup(tmp_path, 18330)
+    column = "ass" if kind in ("standard", "extended") else kind
+    success = "completed" if column == "ass" else "valid"
+    publish = subtitles._publish_or_replace
+    remove = media_ops.remove_owned
+    saved = tmp_path / "saved.sub"
+    checked = False
+
+    def generation():
+        row = _row(engine)
+        return tuple(int(getattr(row, column + suffix)) for suffix in ("_volume_id", "_file_id"))
+
+    def swap_before_commit(*args, **kwargs):
+        identity = publish(*args, **kwargs)
+        target.rename(saved)
+        target.write_bytes(b"foreign")
+        return identity
+
+    def swap_during_cleanup(path, identity, **kwargs):
+        nonlocal checked
+        if path.suffix == ".replaced":
+            assert identity == old
+            try:
+                target.rename(saved)
+            except PermissionError:
+                with pytest.raises(PermissionError):
+                    target.write_bytes(b"")
+                checked = True
+            else:
+                target.write_bytes(b"foreign")
+        remove(path, identity, **kwargs)
+
+    def defer_cleanup(path, identity, **kwargs):
+        assert path.suffix == ".replaced" and identity == old
+        raise PermissionError("使用中")
+
+    try:
+        # 拡張ASSでは標準版からの同名昇格も通す。
+        assert _export_subtitle(service, gen, "standard" if kind == "extended" else kind) == success
+        target = Path(getattr(_row(engine), column + "_path"))
+        old = generation()
+        content = target.read_bytes()
+        with monkeypatch.context() as patch:
+            if phase == "before_commit":
+                patch.setattr(subtitles, "_publish_or_replace", swap_before_commit)
+            elif phase == "reopen":
+                patch.setattr(media_ops, "remove_owned", defer_cleanup)
+            else:
+                patch.setattr(media_ops, "remove_owned", swap_during_cleanup)
+            result = _export_subtitle(service, gen, kind)
+        if phase != "cleanup":
+            engine.dispose()
+            if phase == "reopen":
+                assert result == success and generation() == file_identity(target) != old
+                target.rename(saved)
+                target.write_bytes(b"foreign")
+            else:
+                assert result == "failed" and generation() == old
+            assert not reconcile_subtitle_replacements(engine)
+            parked, = target.parent.glob("*.replaced")
+            assert file_identity(parked) == old and parked.read_bytes() == content
+            assert target.read_bytes() == b"foreign"
+            target.rename(tmp_path / "foreign.sub")
+        if phase == "before_commit":
+            assert reconcile_subtitle_replacements(engine)
+            assert file_identity(target) == old and target.read_bytes() == content
+            assert _export_subtitle(service, gen, kind) == success
+        else:
+            if phase == "reopen":
+                saved.rename(target)
+                monkeypatch.setattr(media_ops, "remove_owned", swap_during_cleanup)
+                assert reconcile_subtitle_replacements(engine)
+            assert result == success and checked
+        assert generation() == file_identity(target) != old
+        assert not list(target.parent.glob("*.replaced"))
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("kind", ["srt", "speech", "standard", "extended"])
+@pytest.mark.parametrize("phase", ["before_commit", "reopen"])
+@pytest.mark.parametrize("truncate", [False, True])
+def test_subtitle_replacement_holds_changed_content_with_same_id(tmp_path, monkeypatch, kind, phase, truncate):
+    service, engine, _, gen, _, _, _ = _setup(tmp_path, 18332)
+    column = "ass" if kind in ("standard", "extended") else kind
+    success = "completed" if column == "ass" else "valid"
+    key = f"subtitle_replace:{SEG}:{column}"
+    publish = subtitles._publish_or_replace
+
+    def record():
+        with engine.connect() as conn:
+            return conn.scalar(sa.select(app_state.c.value).where(app_state.c.key == key))
+
+    def damage():
+        expected = target.read_bytes()
+        target.write_bytes(b"" if truncate else bytes([expected[0] ^ 1]) + expected[1:])
+        return expected
+
+    def damage_before_commit(*args, **kwargs):
+        nonlocal expected
+        identity = publish(*args, **kwargs)
+        expected = damage()
+        assert file_identity(target) == identity
+        return identity
+
+    def defer_cleanup(path, identity, **kwargs):
+        assert path.suffix == ".replaced" and identity == old
+        raise PermissionError("使用中")
+
+    try:
+        assert _export_subtitle(service, gen, kind) == success
+        target = Path(getattr(_row(engine), column + "_path"))
+        old, original = file_identity(target), target.read_bytes()
+        with monkeypatch.context() as patch:
+            if phase == "before_commit":
+                patch.setattr(subtitles, "_publish_or_replace", damage_before_commit)
+            else:
+                patch.setattr(media_ops, "remove_owned", defer_cleanup)
+            result = _export_subtitle(service, gen, kind)
+        if phase == "before_commit":
+            assert result == "failed"
+        else:
+            assert result == success
+            expected = damage()
+        damaged = target.read_bytes()
+        saved = record()
+        new = tuple(json.loads(saved)["new"])
+        assert file_identity(target) == new and damaged != expected
+        engine.dispose()
+        assert not reconcile_subtitle_replacements(engine)
+        assert record() == saved and target.read_bytes() == damaged
+        parked = Path(json.loads(saved)["parked"])
+        assert file_identity(parked) == old and parked.read_bytes() == original
+        row = _row(engine)
+        kept = old if phase == "before_commit" else new
+        assert (int(getattr(row, column + "_volume_id")), int(getattr(row, column + "_file_id"))) == kept
+        target.write_bytes(expected)
+        assert reconcile_subtitle_replacements(engine)
+        assert file_identity(target) == kept and record() is None and not parked.exists()
+        assert _export_subtitle(service, gen, kind) == success
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("case", ["missing_proof", "parked_changed", "legacy_truncated"])
+def test_deferred_ass_cleanup_requires_content_proof(tmp_path, monkeypatch, case):
+    service, engine, _, gen, main, _, legacy = _setup(tmp_path, 18333)
+    key = app_state.c.key == f"subtitle_replace:{SEG}:ass"
+
+    def record():
+        with engine.connect() as conn:
+            return conn.scalar(sa.select(app_state.c.value).where(key))
+
+    def defer_cleanup(*args, **kwargs):
+        raise PermissionError("使用中")
+
+    try:
+        if case == "legacy_truncated":
+            _seed_legacy_ass(engine, legacy)
+        else:
+            assert _generate(service, gen)["ass_state"] == "completed"
+        with monkeypatch.context() as patch:
+            patch.setattr(media_ops, "remove_owned", defer_cleanup)
+            assert _generate(service, gen)["ass_state"] == "completed"
+        saved = record()
+        op = json.loads(saved)
+        parked = Path(op["parked"])
+        old, new = parked.read_bytes(), main.read_bytes()
+        if case == "missing_proof":
+            del op["new_content"]
+            with engine.begin() as conn:
+                conn.execute(app_state.update().where(key).values(value=json.dumps(op)))
+        elif case == "parked_changed":
+            parked.write_bytes(bytes([old[0] ^ 1]) + old[1:])
+        else:
+            assert parked == legacy
+            main.write_bytes(b"")
+        held = record(), parked.read_bytes(), main.read_bytes()
+        engine.dispose()
+        assert not reconcile_subtitle_replacements(engine)
+        assert (record(), parked.read_bytes(), main.read_bytes()) == held
+        with engine.begin() as conn:
+            conn.execute(app_state.update().where(key).values(value=saved))
+        parked.write_bytes(old)
+        main.write_bytes(new)
+        assert reconcile_subtitle_replacements(engine)
+        assert record() is None and not parked.exists() and main.read_bytes() == new
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("interruption", ["stop", "missing"])
+def test_same_name_extended_ass_interrupted_before_commit(tmp_path, monkeypatch, interruption):
+    service, engine, _, gen, main, _, _ = _setup(tmp_path, 18331)
+    publish = subtitles._publish_or_replace
+
+    def interrupt_after_publish(*args, **kwargs):
+        identity = publish(*args, **kwargs)
+        if interruption == "stop":
+            assert service.subtitles._recover_interrupted_extended_ass("停止回収") == 1
+        else:
+            main.rename(tmp_path / "moved.ass")
+        return identity
+
+    try:
+        assert _generate(service, gen)["ass_state"] == "completed"
+        old, content = file_identity(main), main.read_bytes()
+        with monkeypatch.context() as patch:
+            patch.setattr(subtitles, "_publish_or_replace", interrupt_after_publish)
+            assert _generate(service, gen)["ass_state"] == "failed"
+        row = _row(engine)
+        assert row.ass_state == "failed" and row.ass_error
+        if interruption == "stop":
+            assert row.ass_error == "停止回収"
+        assert (int(row.ass_volume_id), int(row.ass_file_id)) == old == file_identity(main)
+        assert main.read_bytes() == content and not list(main.parent.glob("*.replaced"))
+        assert _generate(service, gen)["ass_state"] == "completed"
     finally:
         engine.dispose()
 
@@ -391,16 +625,288 @@ def test_viewer_shows_delete_button_and_rejects_while_busy_or_foreign(tmp_path):
         engine.dispose()
 
 
+def _seed_legacy_ass(engine, legacy):
+    legacy.write_text("\ufeff[Script Info]\n; legacy\n", encoding="utf-8")
+    legacy_id = file_identity(legacy)
+    with engine.begin() as conn:
+        conn.execute(segments.update().where(segments.c.id == SEG).values(
+            ass_kind="extended", ass_state="completed", ass_attempt_kind="extended",
+            ass_path=str(legacy), ass_volume_id=str(legacy_id[0]), ass_file_id=str(legacy_id[1]),
+            ass_last_good_path=str(legacy),
+        ))
+    return legacy_id
+
+
+@pytest.mark.parametrize("order", ["stop", "commit", "foreign", "foreign_old"])
+def test_legacy_ass_shutdown_during_publication(tmp_path, monkeypatch, order):
+    service, engine, _, gen, main, _, legacy = _setup(tmp_path, 18327)
+    pipe = service.subtitles
+    ready, resume = threading.Event(), threading.Event()
+    results = []
+    publish = subtitles._publish_or_replace
+    remove = media_ops.remove_owned
+
+    def check_pin(path, identity, **kwargs):
+        if path == legacy:
+            with pytest.raises(PermissionError):
+                main.rename(tmp_path / "swapped.ass")
+        remove(path, identity, **kwargs)
+
+    def pause():
+        ready.set()
+        assert resume.wait(10)
+
+    def after_publish(*args, **kwargs):
+        identity = publish(*args, **kwargs)
+        if order == "stop":
+            pause()
+        return identity
+
+    def before_reconcile(*args, **kwargs):
+        if order != "stop" and main.exists():
+            pause()
+        return reconcile_subtitle_replacements(*args, **kwargs)
+
+    try:
+        old_id = _seed_legacy_ass(engine, legacy)
+        content = legacy.read_bytes()
+        with monkeypatch.context() as patch:
+            patch.setattr(subtitles, "_publish_or_replace", after_publish)
+            patch.setattr(subtitles, "reconcile_subtitle_replacements", before_reconcile)
+            patch.setattr(media_ops, "remove_owned", check_pin)
+            pipe._thread = threading.Thread(target=lambda: results.append(_generate(service, gen)), daemon=True)
+            pipe._thread.start()
+            assert ready.wait(10)
+            new_id = file_identity(main)
+            if order in ("foreign", "foreign_old"):
+                replaced = main if order == "foreign" else legacy
+                saved = replaced.rename(tmp_path / "saved.ass")
+                replaced.write_bytes(b"foreign")
+            assert pipe.stop(0) == 1
+            row = _row(engine)
+            assert row.ass_state == ("failed" if order == "stop" else "completed")
+            resume.set()
+            assert pipe.stop(5) == 0
+
+        assert _row(engine) == row
+        if order in ("foreign", "foreign_old"):
+            assert not reconcile_subtitle_replacements(engine)
+            assert replaced.read_bytes() == b"foreign"
+            replaced.rename(tmp_path / "foreign.ass")
+            saved.rename(replaced)
+        if order != "commit":
+            assert legacy.read_bytes() == content and file_identity(legacy) == old_id
+        else:
+            assert not legacy.exists()
+        engine.dispose()
+        assert reconcile_subtitle_replacements(engine)
+        if order == "stop":
+            assert results[0]["ass_state"] == "failed" and not main.exists()
+            assert row.ass_path == row.ass_last_good_path == str(legacy)
+            assert (int(row.ass_volume_id), int(row.ass_file_id)) == old_id
+            service.subtitles = subtitles.SubtitlePipeline(
+                engine, service.settings, service.models, service.events, extended_ass_worker_fn=_ok_worker,
+            )
+            assert _generate(service, gen)["ass_state"] == "completed"
+        else:
+            assert file_identity(main) == new_id
+        assert not legacy.exists() and main.is_file()
+        assert _row(engine).ass_path == str(main)
+    finally:
+        resume.set()
+        pipe.stop(5)
+        engine.dispose()
+
+
+@pytest.mark.parametrize("layout", ["same", "legacy"])
+@pytest.mark.parametrize("change", ["truncate", "same_length", "missing"])
+def test_interrupted_ass_rollback_checks_original_before_cleanup(tmp_path, monkeypatch, layout, change):
+    service, engine, _, gen, main, _, legacy = _setup(tmp_path, 18334)
+    original = legacy if layout == "legacy" else main
+    key = app_state.c.key == f"subtitle_replace:{SEG}:ass"
+    publish = subtitles._publish_or_replace
+    remove = media_ops.remove_owned
+    checks = []
+
+    class Interrupted(BaseException):
+        pass
+
+    def interrupt(*args, **kwargs):
+        if layout == "legacy":
+            publish(*args, **kwargs)  # 旧名を残して新版を公開済み
+        raise Interrupted  # 同名では予約済み・退避前
+
+    def record():
+        with engine.connect() as conn:
+            return conn.scalar(sa.select(app_state.c.value).where(key))
+
+    def check_remove(path, identity, **kwargs):
+        assert path == pending
+        with pytest.raises(PermissionError):
+            original.write_bytes(b"")
+        checks.append("remove")
+        remove(path, identity, **kwargs)
+
+    def check_commit(conn):
+        if conn.scalar(sa.select(app_state.c.value).where(key)) is None:
+            with pytest.raises(PermissionError):
+                original.rename(tmp_path / "changed.ass")
+            checks.append("commit")
+
+    try:
+        if layout == "legacy":
+            _seed_legacy_ass(engine, legacy)
+        else:
+            assert _generate(service, gen)["ass_state"] == "completed"
+        old_id, content = file_identity(original), original.read_bytes()
+        with monkeypatch.context() as patch:
+            patch.setattr(subtitles, "_publish_or_replace" if layout == "legacy" else "replace_owned", interrupt)
+            with pytest.raises(Interrupted):
+                _generate(service, gen)
+        saved = record()
+        pending = main if layout == "legacy" else Path(json.loads(saved)["temporary"])
+        generated = pending.read_bytes()
+        engine.dispose()
+        if change == "missing":
+            moved = original.rename(tmp_path / "moved.ass")
+        else:
+            changed = b"" if change == "truncate" else bytes([content[0] ^ 1]) + content[1:]
+            original.write_bytes(changed)
+            assert file_identity(original) == old_id
+        assert not reconcile_subtitle_replacements(engine)
+        assert record() == saved and pending.read_bytes() == generated
+        assert _row(engine).ass_path == str(original)
+        if change == "missing":
+            assert not original.exists()
+            moved.rename(original)
+        else:
+            assert original.read_bytes() == changed
+            original.write_bytes(content)
+        with monkeypatch.context() as patch:
+            patch.setattr(media_ops, "remove_owned", check_remove)
+            sa.event.listen(engine, "commit", check_commit)
+            try:
+                assert reconcile_subtitle_replacements(engine)
+            finally:
+                sa.event.remove(engine, "commit", check_commit)
+        assert checks == ["remove", "commit"]
+        assert not pending.exists() and record() is None
+        assert file_identity(original) == old_id and original.read_bytes() == content
+        assert service.subtitles._recover_interrupted_extended_ass("中断") == 1
+        assert _generate(service, gen)["ass_state"] == "completed"
+    finally:
+        engine.dispose()
+
+
+def test_interrupted_ass_rollback_distinguishes_absent_from_unknown(tmp_path):
+    _, engine, _, _, main, _, legacy = _setup(tmp_path, 18335)
+    key = app_state.c.key == f"subtitle_replace:{SEG}:ass"
+    try:
+        old = _seed_legacy_ass(engine, legacy)
+        moved = legacy.rename(tmp_path / "moved.ass")
+        new = media_ops.publish_initial_subtitle(engine, SEG, "ass", main, b"new", legacy_id=old)
+        with engine.begin() as conn:
+            saved = conn.scalar(sa.select(app_state.c.value).where(key))
+            op = json.loads(saved)
+            assert op.pop("old_content") is None
+            conn.execute(app_state.update().where(key).values(value=json.dumps(op)))
+        assert not reconcile_subtitle_replacements(engine)
+        assert file_identity(main) == new
+        with engine.begin() as conn:
+            conn.execute(app_state.update().where(key).values(value=saved))
+        moved.rename(legacy)
+        assert not reconcile_subtitle_replacements(engine)
+        assert file_identity(main) == new and file_identity(legacy) == old
+        legacy.rename(moved)
+        assert reconcile_subtitle_replacements(engine)
+        assert not main.exists() and file_identity(moved) == old
+        with engine.connect() as conn:
+            assert conn.scalar(sa.select(app_state.c.value).where(key)) is None
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_legacy_ass_reopens_interrupted_publication(tmp_path, monkeypatch, committed):
+    service, engine, _, gen, main, _, legacy = _setup(tmp_path, 18328)
+    publish = subtitles._publish_or_replace
+
+    class Interrupted(BaseException):
+        pass
+
+    def after_publish(*args, **kwargs):
+        publish(*args, **kwargs)
+        raise Interrupted
+
+    def before_reconcile(*args, **kwargs):
+        if main.exists():
+            raise Interrupted
+        return reconcile_subtitle_replacements(*args, **kwargs)
+
+    try:
+        old_id = _seed_legacy_ass(engine, legacy)
+        with monkeypatch.context() as patch:
+            if committed:
+                patch.setattr(subtitles, "reconcile_subtitle_replacements", before_reconcile)
+            else:
+                patch.setattr(subtitles, "_publish_or_replace", after_publish)
+            with pytest.raises(Interrupted):
+                _generate(service, gen)
+        new_id = file_identity(main)
+        assert file_identity(legacy) == old_id
+        engine.dispose()
+        assert reconcile_subtitle_replacements(engine)
+        assert service.subtitles._recover_interrupted_extended_ass("中断") == int(not committed)
+        row = _row(engine)
+        kept, removed, expected = (main, legacy, new_id) if committed else (legacy, main, old_id)
+        assert row.ass_state == ("completed" if committed else "failed")
+        assert row.ass_path == row.ass_last_good_path == str(kept)
+        assert (int(row.ass_volume_id), int(row.ass_file_id)) == file_identity(kept) == expected
+        assert not removed.exists()
+        with engine.connect() as conn:
+            key = f"subtitle_replace:{SEG}:ass"
+            assert conn.scalar(sa.select(app_state.c.key).where(app_state.c.key == key)) is None
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("collision", ["target", "legacy", "before_commit"])
+def test_legacy_ass_migration_preserves_foreign_file(tmp_path, monkeypatch, collision):
+    service, engine, _, gen, main, _, legacy = _setup(tmp_path, 18329)
+    publish = subtitles._publish_or_replace
+
+    def swap_after_publish(*args, **kwargs):
+        identity = publish(*args, **kwargs)
+        main.rename(tmp_path / "published.ass")
+        main.write_bytes(b"foreign")
+        return identity
+
+    try:
+        old_id = _seed_legacy_ass(engine, legacy)
+        original = legacy
+        foreign = main
+        if collision == "before_commit":
+            monkeypatch.setattr(subtitles, "_publish_or_replace", swap_after_publish)
+        else:
+            if collision == "legacy":
+                original = legacy.rename(tmp_path / "original.ass")
+                foreign = legacy
+            foreign.write_bytes(b"foreign")
+        assert _generate(service, gen)["ass_state"] == "failed"
+        assert reconcile_subtitle_replacements(engine)
+        assert foreign.read_bytes() == b"foreign" and file_identity(original) == old_id
+        row = _row(engine)
+        assert row.ass_path == row.ass_last_good_path == str(legacy)
+        assert (int(row.ass_volume_id), int(row.ass_file_id)) == old_id
+        assert not list(main.parent.glob("*.part"))
+    finally:
+        engine.dispose()
+
+
 def test_legacy_extended_name_migrates_to_single_ass(tmp_path):
     service, engine, video, gen, main, normal, legacy = _setup(tmp_path, 18323)
     try:
-        legacy.write_text("\ufeff[Script Info]\n; legacy\n", encoding="utf-8")
-        legacy_id = file_identity(legacy)
-        with engine.begin() as conn:
-            conn.execute(segments.update().where(segments.c.id == SEG).values(
-                ass_kind="extended", ass_state="completed", ass_attempt_kind="extended",
-                ass_path=str(legacy), ass_volume_id=str(legacy_id[0]), ass_file_id=str(legacy_id[1]),
-            ))
+        _seed_legacy_ass(engine, legacy)
         # 次の生成で旧名 `_extended.ass` を動画同名の `.ass` へ移行し、旧ファイルを削除する
         assert _generate(service, gen)["ass_state"] == "completed"
         assert not legacy.exists() and not normal.exists()

@@ -24,6 +24,7 @@ dependencies = [
     "websockets>=13",
     "nvidia-cublas-cu12>=12.8,<13",
     "nvidia-cudnn-cu12>=9,<10",
+    "aiograpi==2.1.25",
 ]
 
 [project.scripts]

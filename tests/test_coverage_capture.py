@@ -221,6 +221,9 @@ def test_finalize_applies_measured_head_lead(tmp_path):
                     cand.write_bytes(b"mp4")
                     return 60_000
 
+                def probe(self, *_a, **_k):
+                    return "h264", "mp4", 60_000
+
                 def analyse_timeline(self, *_a, **kwargs):
                     seen.update(kwargs)
                     return [], lead

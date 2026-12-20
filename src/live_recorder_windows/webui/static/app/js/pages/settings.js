@@ -250,6 +250,7 @@ async function reconcileSecret(card) {
 }
 
 export function start() {
+  const refreshTrial = setupTrial();
   if (!root) return;
   setup.start((before, after) => {
     // 同意保存の直前の版を画面が持っているときだけ追従する（別タブの保存を含む版は採用しない）
@@ -343,8 +344,13 @@ export function start() {
       if (!ok) return;
       const r = await running(del, () => api("DELETE", `/api/v1/credentials/${encodeURIComponent(del.dataset.secretDelete)}`).catch(() => null));
       if (unclear(r) || (r.ok && r.json?.state !== "unset")) await reconcileSecret(card);
-      else if (r.ok) { setSecretState(card, false); toast("認証情報を削除しました。再起動後に未設定になります"); }
-      else $("[data-secret-err]", card).textContent = errorText(r);
+      else if (r.ok) {
+        setSecretState(card, false);
+        if (refreshTrial && card.dataset.secret.startsWith("instagram_")) {
+          await refreshTrial();
+          toast("試験の認証情報を削除し、許可を取り消しました");
+        } else toast("認証情報を削除しました。再起動後に未設定になります");
+      } else $("[data-secret-err]", card).textContent = errorText(r);
     }
   });
   $("#secret-form").addEventListener("submit", async (e) => {
@@ -372,7 +378,10 @@ export function start() {
     } else if (r.ok) {
       setSecretState(target.card, true);
       if (current) dialog.close("");
-      toast(`${target.card.dataset.label}を保存しました。再起動後に反映されます`);
+      if (refreshTrial && target.ref.startsWith("instagram_")) {
+        await refreshTrial();
+        toast("保存しました。次のローカル試験許可の発行時に反映されます");
+      } else toast(`${target.card.dataset.label}を保存しました。再起動後に反映されます`);
     } else {
       (current ? err : $("[data-secret-err]", target.card)).textContent = errorText(r);
     }
@@ -391,4 +400,100 @@ export function start() {
   watchCats();
   if (location.hash) document.getElementById(location.hash.slice(1))?.scrollIntoView();
   paint();
+}
+
+function setupTrial() {
+  const card = $("[data-trial]");
+  if (!card) return;
+  const url = "/api/v1/instagram/trial";
+  const code = $("#ig-code"), error = $("#ig-error");
+  let revision, timer, expiry, deadline;
+  let sequence = 0, operation = 0, operationError = "";
+  function hideCode() {
+    code.value = "";
+    $("#ig-otp").hidden = true;
+    $('[data-ig="verify"]', card).hidden = true;
+  }
+  function expireCode() {
+    hideCode();
+    $("#ig-status").textContent = "期限切れ";
+  }
+  function checkDeadline() {
+    if (deadline && Date.now() >= deadline) expireCode();
+  }
+  function render(data) {
+    clearTimeout(expiry);
+    deadline = data.state === "two_factor" ? data.deadline * 1000 : 0;
+    if (deadline && Date.now() >= deadline) data = { ...data, state: "expired", message: "期限切れ" };
+    if (revision !== data.revision) operationError = "";
+    error.textContent = operationError;
+    if (revision !== data.revision || data.state !== "two_factor") code.value = "";
+    revision = data.revision;
+    const state = data.state;
+    const until = data.deadline ? new Date(data.deadline * 1000).toLocaleTimeString("ja-JP") : "";
+    $("#ig-status").textContent = [data.account, data.message, until && "期限 " + until].filter(Boolean).join(" · ");
+    $("#ig-fields").hidden = !data.can_issue;
+    $("#ig-otp").hidden = state !== "two_factor";
+    const visible = {
+      issue: data.can_issue, start: data.replay && state === "issued", verify: state === "two_factor",
+      reauth: ["challenge", "reauth"].includes(state), refresh: true,
+      revoke: ["issued", "authenticating", "active", "challenge", "two_factor", "reauth", "unavailable", "revoke_failed"].includes(state),
+    };
+    for (const button of $$("[data-ig]", card)) button.hidden = !visible[button.dataset.ig];
+    clearTimeout(timer);
+    if (state === "two_factor") expiry = setTimeout(expireCode, Math.ceil(deadline - Date.now()));
+    if (visible.revoke || state === "reclaiming") timer = setTimeout(refresh, 5000);
+  }
+  async function refresh() {
+    const request = ++sequence;
+    const state = await getJson(url).catch(() => null);
+    if (request !== sequence) return;
+    if (!state) {
+      hideCode();
+      error.textContent = "試験状態を確認できません。再確認してください。";
+      clearTimeout(timer);
+      timer = setTimeout(refresh, 5000);
+    } else {
+      render(state);
+    }
+  }
+  document.addEventListener("visibilitychange", checkDeadline);
+  window.addEventListener("pagehide", () => { ++sequence; ++operation; hideCode(); clearTimeout(timer); clearTimeout(expiry); });
+  window.addEventListener("pageshow", (event) => { if (event.persisted) refresh(); });
+  card.addEventListener("click", async (event) => {
+    const button = event.target.closest("[data-ig]");
+    if (!button) return;
+    const action = button.dataset.ig;
+    if (action === "refresh") return refresh();
+    const request = ++operation;
+    ++sequence;
+    error.textContent = operationError = "";
+    const data = { action, revision };
+    if (action === "issue") Object.assign(data, {
+      account: $("#ig-account").value, host_id: $("#ig-host").value,
+      viewer_id: $("#ig-viewer").value, confirmed: $("#ig-confirm").checked,
+    });
+    if (action === "verify") {
+      checkDeadline();
+      if ($("#ig-otp").hidden) return;
+      data.code = code.value;
+      hideCode();
+    }
+    code.value = "";
+    $("#ig-confirm").checked = false;
+    const response = await running(button, () => api("POST", url, data).catch(() => null));
+    if (request !== operation || revision !== data.revision) return refresh();
+    if (response?.ok) {
+      ++sequence;
+      render(response.json);
+      if (response.json.state === "two_factor") code.focus();
+      else $("#ig-status").focus();
+    } else {
+      operationError = errorText(response);
+      error.textContent = operationError;
+      await refresh();
+    }
+  });
+  render(JSON.parse(card.dataset.trial));
+  return refresh;
 }

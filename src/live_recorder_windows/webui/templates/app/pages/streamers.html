@@ -20,6 +20,7 @@
       <option value="">すべてのサービス</option>
       <option value="tiktok"{{ ' selected' if L.platform == 'tiktok' }}>TikTok</option>
       <option value="twitcasting"{{ ' selected' if L.platform == 'twitcasting' }}>ツイキャス</option>
+      <option value="instagram"{{ ' selected' if L.platform == 'instagram' }}>Instagram Live</option>
     </select>
     <input type="hidden" name="view" value="{{ L.view }}">
     <span class="tgl" role="group" aria-label="並び順" data-config-rev="{{ L.config_revision }}">
@@ -44,14 +45,15 @@
 {% endblock %}
 {% block dialogs %}
 <dialog class="dlg" id="add-dialog" aria-labelledby="sa-title">
-  <form method="dialog" id="add-form" novalidate>
+  <form method="dialog" id="add-form" data-instagram="{{ 1 if instagram_enabled else 0 }}" novalidate>
     <div class="dc">
       <h2 id="sa-title">配信者を追加</h2>
       <div class="fld"><label for="sa-platform">サービス</label>
-        <select class="sel" id="sa-platform" name="platform"><option value="tiktok">TikTok</option><option value="twitcasting">ツイキャス</option></select></div>
+        <select class="sel" id="sa-platform" name="platform"><option value="tiktok">TikTok</option><option value="twitcasting">ツイキャス</option><option value="instagram">Instagram Live</option></select></div>
       <div class="fld"><label for="sa-id">ユーザーID または プロフィールURL</label>
-        <input class="inp" id="sa-id" name="identifier" type="text" autocomplete="off" spellcheck="false" aria-describedby="sa-hint sa-detected sa-err">
+        <input class="inp" id="sa-id" name="identifier" type="text" autocomplete="off" spellcheck="false" aria-describedby="sa-hint sa-instagram sa-detected sa-err">
         <p class="hp" id="sa-hint">TikTok：ID・@ID・https://www.tiktok.com/@ID　ツイキャス：ID・https://twitcasting.tv/ID。URLならサービスを合わせます。</p>
+        <p class="hp" id="sa-instagram" hidden>Instagram Live はユーザー名、プロフィールURL、ライブ視聴URLで登録できます。{% if not instagram_enabled %}現在は登録のみで、監視と録画は無効です。{% endif %}</p>
         <p class="hp" id="sa-detected" aria-live="polite"></p></div>
       <div class="fld"><label for="sa-name">表示名（任意・100文字以内）</label>
         <input class="inp" id="sa-name" name="display_name" type="text" maxlength="100" autocomplete="off"></div>

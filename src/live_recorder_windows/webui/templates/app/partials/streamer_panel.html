@@ -35,14 +35,15 @@
       {% if P.linkable %}<span class="h-r"><select class="sel sm" id="pn-add-account" aria-label="追加するアカウント"><option value="">アカウントを追加…</option>{% for s in P.linkable %}<option value="{{ s.id }}">{{ s.label }}</option>{% endfor %}</select><button type="button" class="btn sm" data-profile-add="{{ P.profile.id }}">追加</button></span>{% endif %}
     </h3>
     {% for a in P.accounts %}
-    <div class="acc2{{ ' cur' if a.id == P.selected }}" data-sid="{{ a.id }}" data-name="{{ a.name }}" data-mon="{{ 'true' if a.monitoring else 'false' }}" data-rec="{{ 'true' if a.recording else 'false' }}" data-auto="{{ 'true' if a.auto_open else 'false' }}">
-      <span class="svc {{ a.platform }}" aria-hidden="true">{{ {"tiktok": "TT", "twitcasting": "TC"}.get(a.platform, a.platform[:2]|upper) }}</span>
+    <div class="acc2{{ ' cur' if a.id == P.selected }}" data-sid="{{ a.id }}" data-platform="{{ a.platform }}" data-name="{{ a.name }}" data-mon="{{ 'true' if a.monitoring else 'false' }}" data-rec="{{ 'true' if a.recording else 'false' }}" data-auto="{{ 'true' if a.auto_open else 'false' }}">
+      <span class="svc {{ a.platform }}" aria-hidden="true">{{ {"tiktok": "TT", "twitcasting": "TC", "instagram": "IG"}.get(a.platform, a.platform[:2]|upper) }}</span>
       <div class="acc-t"><b title="{{ a.service }}・{{ a.name }} @{{ a.nid }}">{{ a.service }}・{{ a.name }} <span class="mute">@{{ a.nid }}</span>{% if not a.listed %} {{ ui.tag("一覧から削除済み") }}{% endif %}</b>
         <small class="num">確認 {% if a.checked.iso %}<time datetime="{{ a.checked.iso }}" title="{{ a.checked.title }}" class="{{ 'stale' if a.checked.stale }}" data-checked>{{ a.checked.text }}</time>{% else %}<span data-checked>未確認</span>{% endif %}・録画 {{ a.sessions|num }}件{% if a.reason %}・<span class="why">{{ a.reason }}</span>{% endif %}</small></div>
       {{ ui.state_badge(a.state) }}
       <div class="row2">
+        {% if a.platform == "instagram" %}<a class="btn sm" href="/settings#credentials">認証情報</a>{% endif %}
         {% if a.listed %}
-        {{ ui.toggle("mon", a.id, a.monitoring, "監視", a.name ~ "（" ~ a.service ~ "）の監視") }}
+        {{ ui.toggle("mon", a.id, a.monitoring, "監視", a.name ~ "（" ~ a.service ~ "）の監視", a.platform == "instagram" and not instagram_enabled, "Instagram Live は接続条件の確認待ちです") }}
         {{ ui.toggle("rec", a.id, a.recording, "自動録画", a.name ~ "（" ~ a.service ~ "）の自動録画（コメント収集含む）", not a.monitoring, "監視OFFの間は変えられません") }}
         <span class="sp"></span>
         <span{% if not a.monitoring %} title="監視OFFのため確認できません"{% endif %}><button type="button" class="btn sm" data-check="{{ a.id }}"{{ ' disabled' if not a.monitoring }} aria-label="{{ a.name }}（{{ a.service }}）を今すぐ確認">今すぐ確認</button></span>

@@ -175,7 +175,7 @@ def test_missing_srt_reexport_recovers_before_db_commit(world, monkeypatch, kind
 
     with monkeypatch.context() as patch, ExitStack() as pins:
         patch.setattr(media_ops, "publish_new", interrupt)
-        values, error = world.pipe._stage_srt(seg, kind, b"new", pins=pins, replace_only=False)
+        values, error = world.pipe._stage_srt(seg, kind, b"new", pins=pins, outputs=pins, replace_only=False)
         assert error and "failed" in values.values()
     assert target.exists() == (interruption != "reserved")
     if interruption == "foreign":
@@ -200,6 +200,35 @@ def test_missing_srt_reexport_recovers_before_db_commit(world, monkeypatch, kind
         assert target.is_file() and media_ops.srt_generation(_seg(world), kind) != generation
 
 
+@pytest.mark.parametrize("kind", ["srt", "speech"])
+def test_srt_rollback_rechecks_restored_original_before_cleanup(world, monkeypatch, kind):  # noqa: F811
+    _both(world)
+    seg = _seg(world)
+    target = Path(getattr(seg, kind + "_path"))
+    old, content = file_identity(target), target.read_bytes()
+    with ExitStack() as pins:
+        _, error = world.pipe._stage_srt(seg, kind, b"new", pins=pins, outputs=pins, replace_only=True)
+        assert not error
+    publish = media_ops.publish_new
+
+    def change_after_restore(source, destination, **kwargs):
+        publish(source, destination, **kwargs)
+        if destination == target:
+            target.write_bytes(b"")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(media_ops, "publish_new", change_after_restore)
+        assert not media_ops.reconcile_subtitle_replacements(world.engine)
+    candidate, = target.parent.glob(f".{target.stem}.*.part")
+    assert file_identity(target) == old and candidate.read_bytes() == b"new"
+    with pytest.raises(RuntimeError, match="字幕置換"):
+        maintenance.delete_archive(world.engine, world.tmp, seg.session_id, active_session_ids=set())
+    assert candidate.is_file() and target.read_bytes() == b""
+    target.write_bytes(content)
+    assert media_ops.reconcile_subtitle_replacements(world.engine)
+    assert not candidate.exists() and target.read_bytes() == content
+
+
 def _move_video_to_folder(env):
     folder = env.tmp / "recordings"
     folder.mkdir()
@@ -219,7 +248,7 @@ def test_srt_recovery_waits_for_original_folder(world, kind, substitute, restore
     target.unlink()
     # 再出力の公開後、DB確定前に中断。次回起動時には同じパスが別の保存先を指す。
     with ExitStack() as pins:
-        _, error = world.pipe._stage_srt(seg, kind, b"uncommitted", pins=pins, replace_only=False)
+        _, error = world.pipe._stage_srt(seg, kind, b"uncommitted", pins=pins, outputs=pins, replace_only=False)
     assert not error and target.read_bytes() == b"uncommitted"
     key = f"{media_ops.PREFIX}{seg.id}:{kind}"
 

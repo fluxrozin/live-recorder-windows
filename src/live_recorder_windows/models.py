@@ -40,6 +40,10 @@ class DownloadCancelled(Exception):
     """利用者の中止操作または終了要求で準備処理を安全中断した。"""
 
 
+class ModelStopping(PermissionError):
+    """停止中のため、新たな取得・準備の受付を終了した。"""
+
+
 class UnknownModelError(ValueError):
     """許可一覧に存在しないモデル名が指定された。"""
 
@@ -469,52 +473,35 @@ def _default_build_align_env(
 def _run_cancellable_subprocess(
     cmd: list[str], *, env: dict[str, str], cancel_event: threading.Event | None, timeout: float,
 ) -> str:
-    job = Job()
     deadline = time.monotonic() + timeout
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=env,
-        creationflags=creationflags,
-    )
-    try:
-        job.attach(proc)
-        # stdout/stderr の詰まりを防ぐため別スレッドで回収する。
-        def _drain(stream, bucket: list[bytes]) -> None:
-            if stream is None:
-                return
+
+    def _drain(stream, bucket: list[bytes]) -> None:
+        with stream:
             for block in iter(lambda: stream.read(8192), b""):
                 bucket.append(block)
 
-        t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
-        t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
-        t_out.start()
-        t_err.start()
-        while proc.poll() is None:
-            if cancel_event is not None and cancel_event.is_set():
-                job.close()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                raise DownloadCancelled("利用者の中止要求により環境構築を中断しました")
-            if time.monotonic() >= deadline:
-                job.close()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                raise RuntimeError("環境構築が制限時間を超過しました")
-            time.sleep(0.15)
-        t_out.join(timeout=5)
-        t_err.join(timeout=5)
+    readers = []
+    if cancel_event is not None and cancel_event.is_set():
+        raise DownloadCancelled("利用者の中止要求により環境構築を中断しました")
+    try:
+        with Job.worker(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, creationflags=creationflags) as proc:
+            for stream, bucket in ((proc.stdout, out_chunks), (proc.stderr, err_chunks)):
+                reader = threading.Thread(target=_drain, args=(stream, bucket), daemon=True)
+                reader.start()
+                readers.append(reader)
+            while proc.poll() is None:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise DownloadCancelled("利用者の中止要求により環境構築を中断しました")
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("環境構築が制限時間を超過しました")
+                time.sleep(0.15)
     finally:
-        if job.handle:
-            job.close()
+        # 出力を継承した子孫も回収してから、読取スレッドの終了を確認する。
+        for reader in readers:
+            reader.join()
     if proc.returncode != 0:
         err_text = b"".join(err_chunks)[-400:].decode("utf-8", errors="replace").strip()
         raise _CommandFailed(err_text or f"終了コード {proc.returncode}")
@@ -925,6 +912,8 @@ class ModelManager:
             self.events.notify("settings", "speech", "system")
 
         try:
+            if cancel_ev.is_set():
+                raise DownloadCancelled("利用者の中止要求により取得を中断しました")
             self.models_dir.mkdir(parents=True, exist_ok=True)
             staging = checked_local_path(self.models_dir / f".{name}.downloading")
             target_rev = meta.get("pinned_revision")
@@ -1043,6 +1032,8 @@ class ModelManager:
             self.events.notify("settings", "speech", "system")
 
         try:
+            if cancel_ev.is_set():
+                raise DownloadCancelled("利用者の中止要求により環境構築を中断しました")
             uv_bin = self.uv_bin_fn()
             result = self.runtime_builder_fn(
                 self.data_dir,
@@ -1099,6 +1090,18 @@ class ModelManager:
             return None
         return {"model": name, "state": "ready", "message": "このモデルは取得済みです"}
 
+    def _check_admission(self) -> None:
+        if self._shutdown.is_set():
+            raise ModelStopping("停止処理中のため操作を受け付けません")
+
+    def _register_cancel(self, name: str) -> threading.Event:
+        cancel = threading.Event()
+        self._cancel_events[name] = cancel
+        # 停止担当が起動できず、受付と登録の間にロックを待たない一斉取消が済んだ場合。
+        if self._shutdown.is_set():
+            cancel.set()
+        return cancel
+
     def request_download(self, name: str) -> dict:
         """許可済みモデルまたは時刻合わせランタイムの取得・構築を受け付ける。"""
         is_runtime = name == ALIGN_RUNTIME
@@ -1132,11 +1135,12 @@ class ModelManager:
             done = self._ready_response(name)
             if done is not None:
                 return done
+            # shutdown の取消・回収先の取得と同じロックで、起動までを直列化する。
+            self._check_admission()
             if name in self._queue_set:
                 self._queue = deque(item for item in self._queue if item[0] != name)
                 self._queue_set.discard(name)
-            cancel_ev = threading.Event()
-            self._cancel_events[name] = cancel_ev
+            cancel_ev = self._register_cancel(name)
             self._jobs[name] = {
                 "state": "downloading",
                 "progress": 1,
@@ -1212,6 +1216,7 @@ class ModelManager:
                 raise ValueError(f"空き容量が不足しています（必要目安 {need_gib:.1f} GiB / 空き {free_gib:.1f} GiB）")
 
         if record_consent:
+            self._check_admission()
             consent_packs = selected_packs or list(self.settings.get("setup", {}).get("enabled_packs", ["speech_core"]))
             updates = {"consent_completed": True, "enabled_packs": list(consent_packs)}
             if self.persist_setup_fn is not None:
@@ -1229,6 +1234,7 @@ class ModelManager:
             return {"state": "paused", "queued": [], "message": self._paused_reason}
 
         with self.lock:
+            self._check_admission()
             self._paused_reason = None
             added: list[str] = []
             for cid in pending:
@@ -1282,6 +1288,8 @@ class ModelManager:
             cancel_ev: threading.Event | None = None
             notify_paused = False
             with self.lock:
+                if self._shutdown.is_set():
+                    return
                 if not self._queue:
                     self._queue_thread = None
                     self._queue_wake.clear()
@@ -1311,8 +1319,7 @@ class ModelManager:
                     self._queue_set.discard(picked_cid)
                     if self._jobs.get(picked_cid, {}).get("state") != "downloading":
                         cid = picked_cid
-                        cancel_ev = threading.Event()
-                        self._cancel_events[cid] = cancel_ev
+                        cancel_ev = self._register_cancel(cid)
                         total = int((ALLOWED_RUNTIMES[cid] if cid == ALIGN_RUNTIME else ALLOWED_MODELS[cid]).get("approx_bytes") or 0)
                         self._jobs[cid] = {
                             "state": "downloading",

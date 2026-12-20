@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import hmac
 import json
@@ -10,21 +11,27 @@ import logging
 import math
 import os
 import re
+import stat
 import subprocess
 import threading
 import time
+from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
 from importlib.metadata import version
+from io import BytesIO
 from pathlib import Path
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 import sqlalchemy as sa
 import tomlkit
-from fastapi import Request
+from fastapi import HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, FileSystemLoader, pass_context, select_autoescape
+from starlette.datastructures import Headers
+from starlette.responses import FileResponse
+from starlette.staticfiles import NotModifiedResponse
 
 from . import comment_stats, health
 from . import maintenance as maint_svc
@@ -41,6 +48,7 @@ from .host_resources import sample_resources
 from .logs import LEVELS as LOG_LEVELS
 from .logs import LOG_ORIGINS, read_logs
 from .media_ops import srt_generation
+from .models import ModelStopping, UnknownModelError
 from .monitor import max_patrol_interval_seconds
 from .reasons import LOG_HINT, stored_reason_label
 from .recorder import MODE_LABEL, REQUEST_ID, SERVICE_LABEL, Rejected
@@ -52,6 +60,7 @@ from .subtitles import (
     EXTENDED_ASS_SAMPLE_SHORT_MS,
     TIMELINE_KINDS,
     TIMELINE_TAGS,
+    SubtitleStopping,
     _parse_json_dict,
     extended_ass_coverage,
     extended_ass_generation,
@@ -876,11 +885,74 @@ def asset_version() -> str:
     return digest.hexdigest()[:10]
 
 
+class _AssetBuffer:
+    def __init__(self, data):
+        self.file = BytesIO(data)
+
+    async def seek(self, position):
+        return self.file.seek(position)
+
+    async def read(self, size):
+        return self.file.read(size)
+
+
+class _AssetResponse(FileResponse):
+    @asynccontextmanager
+    async def _open_file(self):
+        # 同梱の小さなWeb資産だけ。取消時も開閉を含む1回の同期処理を管理側が回収する。
+        yield _AssetBuffer(await asyncio.to_thread(Path(self.path).read_bytes))
+
+
+class _WebAssets(StaticFiles):
+    """Starletteのパス制約・条件付き応答・Rangeを使い、ファイル操作は管理対象に限る。"""
+
+    async def check_config(self):
+        if not await asyncio.to_thread(Path(self.directory).is_dir):
+            raise RuntimeError("Web資産のディレクトリがありません")
+
+    async def get_response(self, path, scope):
+        if scope["method"] not in ("GET", "HEAD"):
+            raise HTTPException(405, headers={"Allow": "GET, HEAD"})
+        return await asyncio.to_thread(self._lookup, path, scope)
+
+    def _lookup(self, path, scope):
+        try:
+            name, info = self.lookup_path(path)
+        except PermissionError:
+            raise HTTPException(401) from None
+        except ValueError:
+            raise HTTPException(404) from None
+        except OSError as exc:
+            if exc.errno != errno.ENAMETOOLONG:
+                raise
+            raise HTTPException(404) from None
+        if not info or not stat.S_ISREG(info.st_mode):
+            raise HTTPException(404)
+        response = _AssetResponse(name, stat_result=info)
+        if self.is_not_modified(response.headers, Headers(scope=scope)):
+            return NotModifiedResponse(response.headers)
+        return response
+
+
 class Web:
     def __init__(self, service):
         self.service = service
         self._config_lock = threading.Lock()
         self._credential_locks = {ref: asyncio.Lock() for ref in ALL_LABELS}
+        self.instagram_enabled = getattr(getattr(service, "recorder", None), "instagram", None) is not None
+        viewer = self.recorder.instagram if self.instagram_enabled else None
+        self.instagram_credentials = viewer.credentials if viewer else {}
+        self.preparation = None
+        if (getattr(getattr(service, "target", None), "dedicated", False)
+                and not getattr(service, "allow_external", True)
+                and (getattr(viewer, "web_required", False)
+                     or (not viewer and service.settings["runtime"]["disable_scheduler"]))):
+            from .instagram_preparation import CREDENTIALS, Preparation
+
+            self.preparation = Preparation(service, viewer)
+            self.instagram_credentials = CREDENTIALS
+        for ref in self.instagram_credentials:
+            self._credential_locks[ref] = asyncio.Lock()
         self._sync_saves: dict[str, asyncio.Event] = {}
         self._diagnostic_lock = asyncio.Lock()
         self._diagnostic_snapshot = None
@@ -893,6 +965,7 @@ class Web:
         self.asset_v = asset_version()
         self.pick_folder = pick_folder
         self.env = Environment(loader=FileSystemLoader(ROOT / "templates"), autoescape=select_autoescape(["html"]), trim_blocks=True, lstrip_blocks=True)
+        self.env.globals["instagram_enabled"] = self.instagram_enabled
         self.env.filters.update(
             dt=self.dt, dtms=self.dtms, ago=self.ago, reason_label=stored_reason_label, size=self.size, hms=self.hms, cue=self.cue_clock,
             svc=lambda v: SERVICE_LABEL.get(v, v),
@@ -917,8 +990,8 @@ class Web:
         self.env.filters["dt_recent"] = self.dt_recent
         app = service.app
         # 新しい画面（webui/pages.py）の ES モジュールは相対 import で読み合うため、版ごとの URL から配る。
-        app.mount(f"/static/v-{self.asset_v}", StaticFiles(directory=ROOT / "static"), name="static-versioned")
-        app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
+        app.mount(f"/static/v-{self.asset_v}", _WebAssets(directory=ROOT / "static"), name="static-versioned")
+        app.mount("/static", _WebAssets(directory=ROOT / "static"), name="static")
         # 画面と部分更新はすべて webui/pages.py（ゼロベース再設計 R1）。ここは SSE・ライブ計測・API の経路だけを登録する。
         from .webui.pages import Pages
         self.pages = Pages(self)
@@ -993,6 +1066,9 @@ class Web:
         app.add_api_route("/api/v1/settings", self.api_save_settings, methods=["PUT"])
         app.add_api_route("/api/v1/ui/page-size", self.api_save_page_size, methods=["PUT"])
         app.add_api_route("/api/v1/settings/recording-root/browse", self.api_browse_recording_root, methods=["POST"])
+        if self.preparation:
+            app.add_api_route("/api/v1/instagram/trial", self.api_instagram_status, methods=["GET"])
+            app.add_api_route("/api/v1/instagram/trial", self.api_instagram_trial, methods=["POST"])
         app.add_api_route("/api/v1/credentials/{ref}", self.api_secret_write, methods=["PUT"])
         app.add_api_route("/api/v1/credentials/{ref}", self.api_secret_delete, methods=["DELETE"])
 
@@ -1155,7 +1231,7 @@ class Web:
         return cap
 
     def _filter_platforms(self) -> tuple[str, ...]:
-        """通常運用のサービス絞り込みは TikTok とツイキャス。ローカル試験入力は専用試験対象だけ。"""
+        """ローカル試験入力は専用試験対象だけ。"""
         if self.service.target.dedicated:
             return tuple(SERVICE_LABEL)
         return tuple(key for key in SERVICE_LABEL if key != "fixture")
@@ -1517,6 +1593,9 @@ class Web:
         size_limit = self.settings["web"]["max_page_size"]
         if not 1 <= size <= size_limit:
             raise Rejected(422, f"page_size は 1〜{size_limit} の範囲で指定してください")
+        return await asyncio.to_thread(self._save_page_size, size)
+
+    def _save_page_size(self, size):
         with self.service.engine.begin() as connection:
             updated = connection.execute(
                 app_state.update().where(app_state.c.key == "ui_page_size").values(value=str(size))
@@ -1732,9 +1811,9 @@ class Web:
             day["live"] = day["live"] or row.get("live", False)
         return days
 
-    def partial_live_metrics(self):
+    async def partial_live_metrics(self):
         """稼働中のサイズとコメント件数だけ。バッジDOMは置き換えない。"""
-        rows = self.recorder.active_rows()
+        rows = await asyncio.to_thread(self.recorder.active_rows)
         sizes = [row["size_bytes"] for row in rows if row["size_bytes"] is not None]
         total = sum(sizes) if sizes else None
         comments = sum(row["comments"] or 0 for row in rows)
@@ -1761,7 +1840,7 @@ class Web:
         platform = params.get("platform") or ""
         monitoring = params.get("monitoring") or ""
         query = (params.get("q") or "").strip()[:100]
-        if platform not in ("", "tiktok", "twitcasting") or monitoring not in ("", "on", "off"):
+        if platform not in ("", "tiktok", "twitcasting", "instagram") or monitoring not in ("", "on", "off"):
             raise Rejected(422, "絞り込み条件が不正です")
         view = params.get("view") or ""
         if view not in STREAMER_VIEWS:
@@ -2572,6 +2651,9 @@ class Web:
         return {"cancelled": cancelled}
 
     async def _logs_model(self, request: Request, session: str | None = None) -> dict:
+        return await asyncio.to_thread(self._read_logs_model, request, session)
+
+    def _read_logs_model(self, request, session):
         page, size = self._page_params(request)
         params = request.query_params
         level = (params.get("level") or "").upper()
@@ -2590,8 +2672,8 @@ class Web:
         date_from = _checked_log_when(params.get("date_from"))
         date_to = _checked_log_when(params.get("date_to"))
         from_utc, to_utc = self._log_range_utc(date_from, date_to)
-        entries, total, files, report = await asyncio.to_thread(
-            read_logs, self.service.state_dir, level=level, query=q, source=source, origin=origin,
+        entries, total, files, report = read_logs(
+            self.service.state_dir, level=level, query=q, source=source, origin=origin,
             date_from=date_from, date_to=date_to, date_from_utc=from_utc, date_to_utc=to_utc,
             page=page, size=size, data_dir=self.service.data_dir,
         )
@@ -2648,7 +2730,7 @@ class Web:
         return {"revision": hashlib.sha256(raw).hexdigest(), "rows": rows}
 
     async def api_settings(self, request: Request):
-        model = self.settings_model()
+        model = await asyncio.to_thread(self.settings_model)
         return {"revision": model["revision"], "values": {row["key"]: row["value"] for row in model["rows"]},
                 "effective": {row["key"]: row["effective"] for row in model["rows"]}}
 
@@ -2671,7 +2753,8 @@ class Web:
         if not set(body).issubset({"initial"}) or type(initial) is not str or len(initial) > 32767:
             raise Rejected(422, "保存先の選択要求が不正です")
         try:
-            chosen = await asyncio.to_thread(self.pick_folder, self._browse_start(initial))
+            start = await asyncio.to_thread(self._browse_start, initial)
+            chosen = await asyncio.to_thread(self.pick_folder, start)
         except FolderDialogBusy as exc:
             raise Rejected(409, "フォルダの選択を完了してください") from exc
         except OSError as exc:
@@ -2681,6 +2764,10 @@ class Web:
             return {"cancelled": True}
         if type(chosen) is not str or not chosen or len(chosen) > 32767:
             raise Rejected(422, "選んだフォルダは保存先に使えません")
+        return await asyncio.to_thread(self._checked_folder, chosen)
+
+    @staticmethod
+    def _checked_folder(chosen):
         try:
             path = checked_local_path(configured_path(chosen))
         except (ValueError, OSError) as exc:  # 構文不正・長すぎるパスは OSError(WinError 123 等) になる
@@ -2820,6 +2907,22 @@ class Web:
             result["migration_pending"] = self.service.migrator.pending()
         return result
 
+    async def api_instagram_status(self):
+        return await asyncio.to_thread(self.preparation.status)
+
+    async def api_instagram_trial(self, request: Request):
+        return await asyncio.to_thread(self.preparation.act, await self.read_json(request))
+
+    def _write_secret(self, ref, name, value):
+        if self.preparation and ref in self.instagram_credentials:
+            with self.preparation.lock:
+                self.preparation.cancel()
+                if self.preparation.viewer:
+                    self.preparation.viewer.blocked = "instagram_unset"
+                self.service.secrets.write(name, value)
+        else:
+            self.service.secrets.write(name, value)
+
     async def api_secret_state(self, ref: str):
         """応答喪失時の照合用。同じ参照名の保存中は完了を待ち、値は返さない。"""
         name = self.secret_name(ref)
@@ -2838,7 +2941,7 @@ class Web:
             raise Rejected(422, "値が空です。変更しない場合は送信しないでください")
         try:
             async with self._credential_locks[ref]:
-                await asyncio.to_thread(self.service.secrets.write, name, value)
+                await asyncio.to_thread(self._write_secret, ref, name, value)
         except SecretEnvironmentLocked as exc:
             raise Rejected(409, _user_message(exc)) from exc
         except Busy as exc:  # 別プロセスが .env を更新中
@@ -2849,13 +2952,14 @@ class Web:
             logger.warning("secret write unavailable ref=%s error=%s", ref, type(exc).__name__)
             raise Rejected(503, "認証情報の保存先を利用できません。しばらくしてから再度お試しください") from None
         logger.info("credential updated ref=%s", ref)
-        return {"ref": ref, "state": self.service.secrets.state(name), "restart_required": True}
+        return {"ref": ref, "state": await asyncio.to_thread(self.service.secrets.state, name),
+                "restart_required": not (self.preparation and ref in self.instagram_credentials)}
 
     async def api_secret_delete(self, ref: str, request: Request):
         name = self.secret_name(ref)
         try:
             async with self._credential_locks[ref]:
-                await asyncio.to_thread(self.service.secrets.write, name, None)
+                await asyncio.to_thread(self._write_secret, ref, name, None)
         except SecretEnvironmentLocked as exc:
             raise Rejected(409, _user_message(exc)) from exc
         except Busy as exc:  # 別プロセスが .env を更新中
@@ -2865,17 +2969,25 @@ class Web:
         except (SecretUnavailable, OSError, subprocess.SubprocessError) as exc:
             logger.warning("secret write unavailable ref=%s error=%s", ref, type(exc).__name__)
             raise Rejected(503, "認証情報の保存先を利用できません。しばらくしてから再度お試しください") from None
+        if not self.preparation and self.instagram_enabled and ref in self.instagram_credentials:
+            self.recorder.instagram.blocked = "instagram_unset"
+            await asyncio.to_thread(self.recorder._instagram_denied, None, "instagram_unset")
+            if trial := self.recorder.instagram.trial:
+                await asyncio.to_thread(trial.stop)
         logger.info("credential deleted ref=%s", ref)
-        return {"ref": ref, "state": self.service.secrets.state(name), "restart_required": True}
+        return {"ref": ref, "state": await asyncio.to_thread(self.service.secrets.state, name),
+                "restart_required": not (self.preparation and ref in self.instagram_credentials)}
 
     def secret_name(self, ref: str) -> str:
+        if ref in self.instagram_credentials:
+            return self.instagram_credentials[ref][0]
         if ref not in ALL_LABELS:
             raise Rejected(404, "対象の認証情報が見つかりません")
         return self.settings["credentials"][ref]
 
     # ------------------------------------------------------------ 配信者・字幕・モデルAPI
     async def api_streamers_list(self, request: Request):
-        model = self.streamers_model(request)
+        model = await asyncio.to_thread(self.streamers_model, request)
         return {"as_of": datetime.now(UTC).isoformat(), "order_mode": model["order_mode"],
                 "order_revision": model["order_revision"], "items": model["rows"]}
 
@@ -2884,9 +2996,14 @@ class Web:
         allowed = {"platform", "identifier", "display_name", "monitoring_enabled", "recording_enabled"}
         if not set(body).issubset(allowed) or "platform" not in body or "identifier" not in body:
             raise Rejected(422, "platform と identifier は必須です")
+        if body["platform"] == "instagram":
+            body.setdefault("monitoring_enabled", False)
+            body.setdefault("recording_enabled", False)
+            if not self.instagram_enabled and (body["monitoring_enabled"] or body["recording_enabled"]):
+                raise Rejected(409, "Instagram Liveの監視・自動録画は現在無効です")
         try:
-            created = streamer_svc.create_streamer(
-                self.service.engine,
+            created = await asyncio.to_thread(
+                streamer_svc.create_streamer, self.service.engine,
                 platform=body["platform"],
                 identifier=body["identifier"],
                 display_name=body.get("display_name"),
@@ -2897,7 +3014,23 @@ class Web:
             raise Rejected(exc.status, exc.message, fields=exc.fields) from None
         logger.info("streamer created id=%s platform=%s account=%s", created["id"], created["platform"], created["normalized_id"])
         self.service.events.notify("streamers", "dashboard")
+        self._instagram_watch(created, started=True)
         return created
+
+    def _instagram_watch(self, row, *, started=False):
+        if self.instagram_enabled and row["platform"] == "instagram" and row["monitoring_enabled"]:
+            viewer = self.recorder.instagram
+            if changed := getattr(viewer, "watch_changed", None):
+                with self.recorder.lock:
+                    changed(row["normalized_id"], started)
+            else:
+                viewer.notifications.put(("changed", row["normalized_id"]))
+
+    def _disable_watch(self, row):
+        # 監視OFFと登録解除は、同じ配信者IDが直ちに再利用されても旧通知を引き継がない。
+        if row["platform"] == "instagram" and (disabled := getattr(self.recorder.instagram, "monitor_disabled", None)):
+            disabled(row["normalized_id"])
+        self.recorder.close_unmonitored_instant(row["platform"], row["normalized_id"])
 
     async def api_streamer_update(self, streamer_id: int, request: Request):
         body = await self.read_json(request)
@@ -2909,13 +3042,15 @@ class Web:
                 row, stop_auto = streamer_svc.update_streamer(
                     self.service.engine, streamer_id,
                     display_name=body.get("display_name"),
+                    instagram_enabled=self.instagram_enabled,
                     monitoring_enabled=body.get("monitoring_enabled"),
                     recording_enabled=body.get("recording_enabled"),
                 )
                 if stop_auto:
                     self.recorder.stop_auto_for_streamer(row["platform"], row["normalized_id"])
                 if not row["monitoring_enabled"]:
-                    self.recorder.close_unmonitored_instant(row["platform"], row["normalized_id"])
+                    self._disable_watch(row)
+                self._instagram_watch(row, started=row.pop("_watch_started", False))
                 return row
 
         try:
@@ -2931,13 +3066,15 @@ class Web:
             with self.recorder.lock:
                 archived, revision = streamer_svc.archive_streamer(self.service.engine, streamer_id)
                 self.recorder.stop_auto_for_streamer(archived["platform"], archived["normalized_id"])
-                self.recorder.close_unmonitored_instant(archived["platform"], archived["normalized_id"])
-                return revision
+                self._disable_watch(archived)
+                return revision, archived
 
         try:
-            revision = await asyncio.to_thread(archive)
+            revision, archived = await asyncio.to_thread(archive)
         except StreamerError as exc:
             raise Rejected(exc.status, exc.message) from None
+        if self.preparation and archived["platform"] == "instagram":
+            await asyncio.to_thread(self.preparation.archived, archived["normalized_id"])
         logger.info("streamer archived id=%s", streamer_id)
         self.service.events.notify("streamers", "dashboard")
         return {"id": streamer_id, "archived": True, "order_revision": revision}
@@ -2947,7 +3084,9 @@ class Web:
         if set(body) != {"ordered_ids", "revision"}:
             raise Rejected(422, "ordered_ids と revision を指定してください")
         try:
-            new_rev = streamer_svc.reorder_streamers(self.service.engine, body["ordered_ids"], body["revision"])
+            new_rev = await asyncio.to_thread(
+                streamer_svc.reorder_streamers, self.service.engine, body["ordered_ids"], body["revision"],
+            )
         except StreamerError as exc:
             raise Rejected(exc.status, exc.message) from None
         self.service.events.notify("streamers")
@@ -2964,19 +3103,26 @@ class Web:
             or not isinstance(config_revision, str)
         ):
             raise Rejected(422, "mode と revision と config_revision を指定してください")
+        await asyncio.to_thread(self._save_order_mode, mode, revision, config_revision)
+        self.service.events.notify("streamers")
+        return {"mode": mode}
+
+    def _save_order_mode(self, mode, revision, config_revision):
         with self.service.engine.connect() as connection:
             current = streamer_svc.get_order_revision(connection)
         if current != revision:
             raise Rejected(409, "配信者の並びが別の操作で更新されています。画面を更新してください")
-        file_revision = hashlib.sha256(self.service.target.config.read_bytes()).hexdigest()
-        if config_revision != file_revision or config_revision != getattr(self.service, "config_generation", file_revision):
-            raise Rejected(409, "設定が別の操作で更新されています。最新の値を確認してください")
-        merged = self._atomic_update_toml(lambda doc, _: meta.assign(doc, "web.streamer_order_mode", mode))
-        meta.assign(self.service.settings, "web.streamer_order_mode", merged["web"]["streamer_order_mode"])
-        self.service.events.notify("streamers")
-        return {"mode": mode}
+        with self._config_lock:
+            file_revision = hashlib.sha256(self.service.target.config.read_bytes()).hexdigest()
+            if config_revision != file_revision or config_revision != getattr(self.service, "config_generation", file_revision):
+                raise Rejected(409, "設定が別の操作で更新されています。最新の値を確認してください")
+            merged = self._atomic_update_toml_locked(lambda doc, _: meta.assign(doc, "web.streamer_order_mode", mode))
+            meta.assign(self.service.settings, "web.streamer_order_mode", merged["web"]["streamer_order_mode"])
 
     async def api_streamer_check(self, streamer_id: int, request: Request):
+        return await asyncio.to_thread(self._check_streamer, streamer_id)
+
+    def _check_streamer(self, streamer_id):
         with self.service.engine.connect() as connection:
             row = connection.execute(
                 sa.select(streamer_svc.streamers).where(
@@ -2987,11 +3133,11 @@ class Web:
             ).first()
         if row is None:
             raise Rejected(404, "対象の配信者が見つかりません")
-        probe = await asyncio.to_thread(self.service.monitor.check_streamer, dict(row._mapping))
+        probe = self.service.monitor.check_streamer(dict(row._mapping))
         return {"id": streamer_id, "state": probe.state, "reason": probe.reason}
 
     async def api_speech_list(self, request: Request):
-        model = self.subtitles_model(request)
+        model = await asyncio.to_thread(self.subtitles_model, request)
         items = []
         for row in model["rows"]:
             data = dict(row)
@@ -3041,7 +3187,7 @@ class Web:
         await self.wait_comment_sync(segment_id)
         self._sync_saves[segment_id] = asyncio.Event()
         try:
-            return await asyncio.to_thread(
+            return await self._submit_subtitle(
                 self.service.subtitles.save_comment_sync, segment_id,
                 sync_offset_ms=offset, expected_sync_offset_ms=expected,
                 use_timeline_shifts=use_shifts, expected_use_timeline_shifts=expected_use_shifts,
@@ -3053,11 +3199,18 @@ class Web:
         finally:
             self._sync_saves.pop(segment_id).set()
 
+    @staticmethod
+    async def _submit_subtitle(action, *args, **kwargs):
+        try:
+            return await asyncio.to_thread(action, *args, **kwargs)
+        except SubtitleStopping as exc:
+            raise Rejected(503, str(exc)) from None
+
     async def api_regen_speech(self, segment_id: str, request: Request):
         if not SEGMENT_ID.fullmatch(segment_id):
             raise Rejected(404, "対象の区間が見つかりません")
         try:
-            return await asyncio.to_thread(self.service.subtitles.request_speech_regen, segment_id)
+            return await self._submit_subtitle(self.service.subtitles.request_speech_regen, segment_id)
         except ValueError as exc:
             raise Rejected(404, _user_message(exc)) from None
         except RuntimeError as exc:
@@ -3098,7 +3251,7 @@ class Web:
         is_extended = mode == "extended" or bool(set(body) - {"mode"})
         if not is_extended:
             try:
-                return await asyncio.to_thread(self.service.subtitles.request_ass_regen, segment_id)
+                return await self._submit_subtitle(self.service.subtitles.request_ass_regen, segment_id)
             except ValueError as exc:
                 raise Rejected(404, _user_message(exc)) from None
             except RuntimeError as exc:
@@ -3152,7 +3305,7 @@ class Web:
         ):
             raise Rejected(422, "samples は segment_id・cue_id・speech_generation を持つ、重複のない 1〜20 件で指定してください")
         try:
-            return await asyncio.to_thread(
+            return await self._submit_subtitle(
                 self.service.subtitles.request_extended_ass,
                 segment_id,
                 speech_generation_id=generation,
@@ -3176,7 +3329,7 @@ class Web:
         generation = body.get("generation")
         if set(body) != {"generation"} or not isinstance(generation, str) or not re.fullmatch("[0-9a-f]{64}", generation):
             raise Rejected(422, "削除対象のSRTの世代を指定してください")
-        if self.service.target.has_pending_restore():
+        if await asyncio.to_thread(self.service.target.has_pending_restore):
             raise Rejected(409, "復元処理中は削除できません")
         kind = "speech" if request.url.path.endswith("/speech-srt") else "srt"
         try:
@@ -3195,7 +3348,7 @@ class Web:
         if (set(body) != {"generation"} or not isinstance(generation, str)
                 or not re.fullmatch(r"[0-9]{1,40}-[0-9]{1,40}", generation)):
             raise Rejected(422, "削除対象の拡張ASSの世代を指定してください")
-        if self.service.target.has_pending_restore():
+        if await asyncio.to_thread(self.service.target.has_pending_restore):
             raise Rejected(409, "復元処理中は削除できません")
         try:
             return await asyncio.to_thread(self.service.subtitles.delete_extended_ass, segment_id, generation)
@@ -3328,7 +3481,7 @@ class Web:
         return await self._preview_response(request, self.service.subtitles.range_preview, *source)
 
     async def api_retry_failed_speech(self, request: Request):
-        return await asyncio.to_thread(self.service.subtitles.retry_failed_speech)
+        return await self._submit_subtitle(self.service.subtitles.retry_failed_speech)
 
     def persist_setup_fields(self, updates: dict) -> None:
         """同意状態や有効パックを運用 config.toml へ原子的に反映する。"""
@@ -3345,7 +3498,7 @@ class Web:
         self.service.effective["setup"] = dict(merged["setup"])
 
     async def api_models_list(self, request: Request):
-        status = self.service.models.setup_status()
+        status = await asyncio.to_thread(self.service.models.setup_status)
         return {
             "as_of": status["as_of"],
             "models": status["models"],
@@ -3357,7 +3510,7 @@ class Web:
         }
 
     async def api_setup_status(self, request: Request):
-        return self.service.models.setup_status()
+        return await asyncio.to_thread(self.service.models.setup_status)
 
     async def api_setup_prepare(self, request: Request):
         body = await self.read_json(request)
@@ -3390,6 +3543,8 @@ class Web:
                 "previous_config_revision": previous_revision,
                 "config_revision": self.service.config_generation,
             }
+        except ModelStopping as exc:
+            raise Rejected(503, str(exc)) from None
         except ValueError as exc:
             raise Rejected(422, _user_message(exc)) from None
         except PermissionError as exc:
@@ -3405,10 +3560,10 @@ class Web:
         return await asyncio.to_thread(self.service.models.cancel, comp)
 
     async def api_model_download(self, model_name: str, request: Request):
-        from .models import UnknownModelError
-
         try:
             return await asyncio.to_thread(self.service.models.request_download, model_name)
+        except ModelStopping as exc:
+            raise Rejected(503, str(exc)) from None
         except UnknownModelError as exc:
             raise Rejected(404, _user_message(exc)) from None
         except ValueError as exc:
@@ -3455,6 +3610,9 @@ class Web:
         return res
 
     async def api_instant_result(self, request_id: str):
+        return await asyncio.to_thread(self._instant_result, request_id)
+
+    def _instant_result(self, request_id: str):
         if REQUEST_ID.fullmatch(request_id):
             with self.recorder.lock:
                 result = self.recorder.requests.get(request_id)
@@ -3528,7 +3686,7 @@ class Web:
         try:
             result = await asyncio.to_thread(
                 retitle_svc.retitle_session, self.service.engine, self.service.target.control, session_id,
-                active_ids=set(self.recorder.active), busy=self._maintenance_busy(session_id),
+                active_ids=set(self.recorder.active), busy=await asyncio.to_thread(self._maintenance_busy, session_id),
             )
         except LookupError as exc:
             raise Rejected(404, _user_message(exc)) from None
@@ -3543,7 +3701,13 @@ class Web:
             self.service.events.notify("history", "speech", "system")
         return result
 
+    def _check_storage_start(self):
+        # 認可後に停止・回収が先行し得る。停止と同じイベントループで start() まで await を挟まない。
+        if self.service.stopping:
+            raise Rejected(503, "停止処理中のため操作を受け付けません")
+
     async def api_reconcile_start(self, request: Request):
+        self._check_storage_start()
         return self.service.reconciler.start()
 
     async def api_reconcile_cancel(self, request: Request):
@@ -3556,6 +3720,7 @@ class Web:
         return {"result": self.service.reconciler.latest()}
 
     async def api_migration_start(self, request: Request):
+        self._check_storage_start()
         if not self.service.recording_ready:
             raise Rejected(409, "新しい保存先を使用できないため移行できません")
         return self.service.migrator.start()
@@ -3574,31 +3739,36 @@ class Web:
         return payload
 
     async def api_dashboard(self, request: Request):
-        model = self.dashboard_model()
+        model = await asyncio.to_thread(self.dashboard_model)
         return {"as_of": datetime.now(UTC).isoformat(), "kpi": model["kpi"], "capacity": {k: v for k, v in model["capacity"].items() if k != "totals"},
                 "sessions": [{k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in row.items()} for row in model["rows"]]}
 
     async def api_system(self, request: Request):
-        model = self.system_model(with_retry=False)
+        model = await asyncio.to_thread(self.system_model, with_retry=False)
         return {"as_of": datetime.now(UTC).isoformat(), "instance_id": model["instance_id"], "uptime_seconds": round(model["uptime"]),
                 "media_root_ready": model["media_ready"], "scheduler_disabled": model["scheduler_disabled"], "streamlink": model["streamlink"],
                 "ffmpeg": None if not model["tools"] else model["tools"].release, "twitcasting_credentials": model["twitcasting"],
                 "monitor": model["monitor"], "speech_device": model["speech_device"], "speech_model": model["speech_model"]}
 
     async def api_sessions(self, request: Request):
-        page, size, platform, mode = self.list_query(request)
-        rows, total = self.recorder.history(page, size, platform, mode)
+        page, size, platform, mode = await asyncio.to_thread(self.list_query, request)
+        rows, total = await asyncio.to_thread(self.recorder.history, page, size, platform, mode)
+        active = await asyncio.to_thread(self.recorder.active_rows)
         return {"as_of": datetime.now(UTC).isoformat(), "total": total, "page": page, "page_size": size, "has_next": page * size < total,
                 "items": [{k: v for k, v in row.items()} for row in rows],
-                "active": [{k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in row.items()} for row in self.recorder.active_rows()]}
+                "active": [{k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in row.items()} for row in active]}
 
     async def api_session(self, session_id: str, request: Request):
-        detail = self.recorder.detail(session_id) if SESSION_ID.fullmatch(session_id) else None
-        if detail is None:
+        def active_session():
             with self.recorder.lock:
                 active = self.recorder.active.get(session_id)
                 if active:
                     return {"id": session_id, "active": True, "stopping": active.stopping, "state": "accepted"}
+
+        detail = await asyncio.to_thread(self.recorder.detail, session_id) if SESSION_ID.fullmatch(session_id) else None
+        if detail is None:
+            if active := await asyncio.to_thread(active_session):
+                return active
             if SESSION_ID.fullmatch(session_id):
                 phase = await asyncio.to_thread(maint_svc.archive_delete_phase, self.service.target.control, session_id)
                 if phase == "completed":

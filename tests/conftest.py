@@ -114,6 +114,9 @@ class LocalFileServer:
                     pass
             except OSError:
                 pass
+        except ConnectionResetError:
+            # 録画停止で子が要求の送受信中に終了する場合も接続だけを閉じる。
+            return
         finally:
             connection.close()
 

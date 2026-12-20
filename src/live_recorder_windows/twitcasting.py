@@ -14,7 +14,7 @@ from urllib.parse import quote, urlsplit
 import httpx
 import sqlalchemy as sa
 
-from .capture import Broadcast, Comment, run_capture
+from .capture import Broadcast, Comment, check_comment_deadline, run_capture, save_comments
 from .configuration import configured_path
 from .database import comments, open_database, sessions
 from .external import Budget, ExternalHeld
@@ -23,6 +23,7 @@ from .media import TWITCASTING_QUALITY
 from .retry_budget import budget_owner_key, get_budget, record_backoff, record_gap, reserve_attempt
 from .runtime import Target, exclusive, integrate_shared_control, read_json
 from .streamers import StreamerError, validate_account
+from .workers import ServiceSelectorLoop
 
 logger = logging.getLogger("live_recorder_windows")
 
@@ -64,6 +65,16 @@ class LiveGrant:
     shared_budget_confirmed: bool
 
 
+class _FinalPollStop:
+    """手動停止・配信終了後の最終取得でも、サービス停止だけは即時に反映する。"""
+
+    def __init__(self, stop):
+        self.stop = stop
+
+    def is_set(self):
+        return getattr(self.stop, "comment_shutdown_deadline", math.inf) < math.inf
+
+
 class TwitCasting:
     def __init__(self, http: httpx.Client, budget: Budget, grant: LiveGrant, settings: dict):
         self.http = http
@@ -73,7 +84,8 @@ class TwitCasting:
         self.requests = 0
 
     def _get(self, path: str, *, deadline: float, params: dict | None = None, cancel: threading.Event | None = None):
-        if self.requests >= self.grant.api_requests or deadline <= time.monotonic():
+        if (self.requests >= self.grant.api_requests or deadline <= time.monotonic()
+                or (cancel is not None and cancel.is_set())):
             raise ExternalHeld("許可された試行上限または期限に達しました")
         self.budget.reserve(API_SCOPE, maximum=API_LIMIT, seconds=API_WINDOW_SECONDS, expires=self.grant.expires)
         min_gap = float(self.settings.get("monitoring", {}).get("twitcasting_min_gap_seconds", 1.0))
@@ -236,7 +248,7 @@ class TwitCasting:
                 # 終了を一度見たあと（猶予中）は毎回確かめ、LIVE へ戻ったことを見逃さない。
                 checked_live = polls == 1 or polls % 4 == 0 or offline_since is not None
                 if checked_live:
-                    ended = self._broadcast_ended(movie, deadline)
+                    ended = self._broadcast_ended(movie, deadline, cancel=stop)
                 else:
                     ended = True if offline_since is not None else False
                 new_cursor, reached, gap_reason = self._comment_pages(
@@ -252,8 +264,7 @@ class TwitCasting:
                     if new_cursor and new_cursor != cursor:
                         cursor = new_cursor
                         if engine is not None and session_id is not None:
-                            with engine.begin() as conn:
-                                conn.execute(sessions.update().where(sessions.c.id == session_id).values(comment_cursor=cursor))
+                            save_comments(engine, session_id, [], cursor=cursor, stop=stop)
                 elif gap_reason and pending_page is None:
                     pending_page = {"reason": gap_reason, "started_at": datetime.now(UTC).isoformat()}
                 action = offline_grace(True if ended is True else ended)
@@ -266,9 +277,11 @@ class TwitCasting:
             except Restricted:
                 return stop_restricted()
             except (ExternalHeld, ValueError, TypeError, KeyError, httpx.HTTPError, OverflowError) as exc:
+                if stop.is_set():
+                    break
                 if isinstance(exc, ApiResponse) and exc.status == 404:
                     try:
-                        ended = self._broadcast_ended(movie, deadline)
+                        ended = self._broadcast_ended(movie, deadline, cancel=stop)
                     except Restricted:
                         return stop_restricted()
                     action = offline_grace(True if ended is True else ended)
@@ -303,18 +316,19 @@ class TwitCasting:
                 continue
             stop.wait(max(0, min(policy["twitcasting_comment_poll_seconds"], deadline - time.monotonic())))
         reason = getattr(stop, "end_reason", None)
-        if stop.is_set() and reason in {"manual_stop", "broadcast_ended"} and time.monotonic() < deadline:
+        final_stop = _FinalPollStop(stop)
+        if (stop.is_set() and reason in {"manual_stop", "broadcast_ended"}
+                and not final_stop.is_set() and time.monotonic() < deadline):
             final_deadline = min(deadline, time.monotonic() + min(5.0, self.settings["runtime"]["comment_shutdown_timeout_seconds"]))
             try:
                 new_cursor, reached, final_gap = self._comment_pages(
-                    movie, save, started, cursor, final_deadline, threading.Event(), policy["page_size"],
+                    movie, save, started, cursor, final_deadline, final_stop, policy["page_size"],
                 )
                 if reached:
                     confirmed, interruption_at = True, None
                     pending_page = None
                     if new_cursor and engine is not None and session_id is not None:
-                        with engine.begin() as conn:
-                            conn.execute(sessions.update().where(sessions.c.id == session_id).values(comment_cursor=new_cursor))
+                        save_comments(engine, session_id, [], cursor=new_cursor, stop=stop)
                 elif final_gap and pending_page is None:
                     pending_page = {"reason": final_gap, "started_at": datetime.now(UTC).isoformat()}
             except (ExternalHeld, Restricted, ValueError, httpx.HTTPError):
@@ -360,10 +374,10 @@ class TwitCasting:
             return None
         return live.external_id == movie.external_id
 
-    def _broadcast_ended(self, movie: Broadcast, deadline: float) -> bool | None:
+    def _broadcast_ended(self, movie: Broadcast, deadline: float, *, cancel=None) -> bool | None:
         """True は配信終了。False は同じ配信の継続。None は終了と断定できない。"""
         try:
-            live = self.current(deadline)
+            live = self.current(deadline, cancel=cancel) if cancel is not None else self.current(deadline)
         except Restricted:
             raise
         except ApiResponse as exc:
@@ -399,7 +413,7 @@ class TwitCasting:
             if timed_out():
                 return cursor, False, None
             all_count, items = self._read_comment_page(
-                path, movie, deadline, limit, {"slice_id": cursor_n, "limit": limit},
+                path, movie, deadline, limit, {"slice_id": cursor_n, "limit": limit}, stop,
             )
             if not items:
                 return cursor, True, None
@@ -422,7 +436,7 @@ class TwitCasting:
                 interrupted = True
                 break
             all_count, items = self._read_comment_page(
-                path, movie, deadline, limit, {"offset": offset, "limit": limit},
+                path, movie, deadline, limit, {"offset": offset, "limit": limit}, stop,
             )
             if not items:
                 covered = all_count == 0 or (seen and len(seen) >= all_count)
@@ -453,8 +467,8 @@ class TwitCasting:
             return cursor, False, "twitcasting_comment_gap"
         return cursor, False, "twitcasting_page_limit_unreached"
 
-    def _read_comment_page(self, path, movie, deadline, limit, params) -> tuple[int, list]:
-        payload = self._get(path, params=params, deadline=deadline)
+    def _read_comment_page(self, path, movie, deadline, limit, params, stop) -> tuple[int, list]:
+        payload = self._get(path, params=params, deadline=deadline, cancel=stop)
         if str(payload.get("movie_id")) != movie.external_id or type(payload.get("all_count")) is not int:
             raise ExternalHeld("コメントの配信同一性またはページ境界が不明です")
         items = payload.get("comments")
@@ -625,8 +639,9 @@ def probe_current_live_response(account: str, status_code: int, payload: dict | 
         return "UNKNOWN", None, str(exc)
 
 
-def apply_anonymous_number(engine, session_id: str, comment_id: str, anonymous_number: int) -> int:
+def apply_anonymous_number(engine, session_id: str, comment_id: str, anonymous_number: int, stop=None) -> int:
     """同一セッション・匿名コメント行へ視聴用WS由来の匿名番号を反映する。"""
+    check_comment_deadline(stop)
     with engine.begin() as connection:
         res = connection.execute(
             comments.update()
@@ -637,6 +652,7 @@ def apply_anonymous_number(engine, session_id: str, comment_id: str, anonymous_n
             )
             .values(anonymous_number=anonymous_number)
         )
+        check_comment_deadline(stop)
         return max(0, res.rowcount)
 
 
@@ -673,6 +689,10 @@ class _HelperStop:
     def is_set(self) -> bool:
         return self._local.is_set() or self._outer.is_set()
 
+    @property
+    def comment_shutdown_deadline(self):
+        return getattr(self._outer, "comment_shutdown_deadline", math.inf)
+
 
 def run_anonymous_ws_helper(
     engine, session_id: str, movie_id: str, ws_url: str | None, settings: dict, stop, *,
@@ -704,7 +724,11 @@ def run_anonymous_ws_helper(
                         budget.reserve, PUBSUB_SCOPE, maximum=API_LIMIT, seconds=float(API_WINDOW_SECONDS),
                         expires=time.time() + 3600,
                     )
+                if stop.is_set():
+                    break
                 target_url = ws_url or await asyncio.to_thread(resolver, movie_id)
+                if stop.is_set():
+                    break
                 async with connector(target_url) as ws:
                     delay = base_delay
                     while not stop.is_set():
@@ -718,6 +742,8 @@ def run_anonymous_ws_helper(
                             continue
                         items = parsed if isinstance(parsed, list) else [parsed]
                         for item in items:
+                            if stop.is_set():
+                                break
                             matched = parse_ws_anonymous_number(item, movie_id)
                             if matched is not None:
                                 cid, num = matched
@@ -726,7 +752,7 @@ def run_anonymous_ws_helper(
                                     if len(pending_numbers) > 2000:
                                         pending_numbers.pop(next(iter(pending_numbers)))
                                 try:
-                                    await asyncio.to_thread(apply_anonymous_number, engine, session_id, cid, num)
+                                    await asyncio.to_thread(apply_anonymous_number, engine, session_id, cid, num, stop)
                                 except sa.exc.SQLAlchemyError:
                                     continue
             except Exception:
@@ -739,7 +765,7 @@ def run_anonymous_ws_helper(
                 delay = min(max_delay, delay * 2.0)
 
     try:
-        asyncio.run(_loop())
+        asyncio.run(_loop(), loop_factory=lambda: ServiceSelectorLoop("tc-anon", join_on_close=True))
     except Exception:
         pass
 
@@ -847,7 +873,8 @@ def record_live(
                 # 収集が自力で終わっても補助の接続・予算消費を続けさせない（専用Eventを先に立てる）。
                 helper_local_stop.set()
                 if ws_thread is not None:
-                    ws_thread.join(timeout=2.0)
+                    # 回収まで録画側の所有を維持する。管理プロセスの待機期限はRecorderが管理する。
+                    ws_thread.join()
 
         return run_capture(
             engine, settings, recording, movie, f"https://twitcasting.tv/{account}",

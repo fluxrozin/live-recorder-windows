@@ -237,6 +237,37 @@ def review_page(tmp_path, browser_port):
         engine.dispose()
 
 
+def test_speech_retry_reports_actual_counts(review_page):
+    from playwright.sync_api import expect
+
+    page = review_page
+    errors = []
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.goto("/system", wait_until="domcontentloaded")
+    expect(page.locator("body[data-ready]")).to_have_count(1)
+    results = iter([
+        {"queued": 0, "skipped": 2, "reason": "拡張ASSの待機中・生成中"},
+        {"queued": 1, "skipped": 1, "reason": "停止処理中"},
+    ])
+    # 3回目は専用DBの失敗2件を実際に受け付ける（推論ワーカーは起動しない）。
+    expect(page.locator("#retry-failed-speech")).to_contain_text("2 件")
+    page.route("**/api/v1/speech/retry-failed", lambda route: route.fulfill(status=202, json=next(results)), times=2)
+    for expected in (
+        "再試行を受け付けた区間はありません。2件を見送りました（拡張ASSの待機中・生成中）",
+        "再試行を1件受け付けました。1件を見送りました（停止処理中）",
+        "再試行を2件受け付けました",
+    ):
+        page.locator("#retry-failed-speech").click()
+        page.locator("#sr-submit").click()
+        notice = page.locator("#toasts .toast").last
+        expect(notice).to_have_text(expected)
+        assert notice.evaluate("el => el.scrollWidth <= el.clientWidth")
+        notice.click()
+    expect(page.locator("#retry-failed-speech")).to_have_count(0)
+    assert not errors
+
+
 def test_pack_choice_survives_settings_refresh(review_page, monkeypatch):
     from playwright.sync_api import expect
 

@@ -21,7 +21,7 @@ ARCHIVE_PENDING = ("running", "incomplete", "unknown", "deleted")
 
 async def load(web, session_id: str, *, files: bool = True) -> dict | None:
     """詳細の読取（旧 recording_detail と同じ注記）。無ければ None。"""
-    detail = web.recorder.detail(session_id) if SESSION_ID.fullmatch(session_id) else None
+    detail = await asyncio.to_thread(web.recorder.detail, session_id) if SESSION_ID.fullmatch(session_id) else None
     if detail is None:
         return None
     detail["archive"] = await asyncio.to_thread(maint_svc.archive_delete_status, web.service.target.control, detail)
@@ -30,7 +30,7 @@ async def load(web, session_id: str, *, files: bool = True) -> dict | None:
     if files:
         await asyncio.to_thread(web._recording_files, detail)
         detail["activity"] = await asyncio.to_thread(web._comment_activity, detail)
-        web._annotate_voice_detail(detail)
+        await asyncio.to_thread(web._annotate_voice_detail, detail)
     await web._recording_overview_extras(detail)
     return detail
 
@@ -98,4 +98,4 @@ async def overview(web, session_id: str) -> dict | None:
     if s is None:
         return None
     flow = await asyncio.to_thread(stepper, web, s)
-    return {"s": s, "h": head(web, s), "flow": flow, "end_reasons": END_REASON, "gap_kinds": GAP_KIND}
+    return {"s": s, "h": await asyncio.to_thread(head, web, s), "flow": flow, "end_reasons": END_REASON, "gap_kinds": GAP_KIND}

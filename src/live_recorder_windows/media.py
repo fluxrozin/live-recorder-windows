@@ -15,9 +15,10 @@ import time
 import unicodedata
 from bisect import bisect_left
 from collections import deque
-from contextlib import ExitStack, suppress
+from collections.abc import Callable
+from contextlib import ExitStack, contextmanager, suppress
 from ctypes import wintypes
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
@@ -25,6 +26,7 @@ from urllib.parse import urlsplit
 
 from .comment_srt import MediaGap, TimelineShift
 from .configuration import configured_path
+from .external import Budget
 from .files import checked_local_path, file_identity, publish_new
 from .flv_progress import FlvMonitor
 from .stream_quality import QUALITY_MARKER, QUALITY_NAMES
@@ -59,10 +61,15 @@ class _ProcessIdList(ctypes.Structure):
     _fields_ = [("assigned", wintypes.DWORD), ("listed", wintypes.DWORD), ("ids", ctypes.c_size_t * 64)]
 
 
+_CREATE_SUSPENDED = 0x00000004
+
+
 class Job:
     """Hold Windows ownership of this process tree until it is reaped."""
 
     def __init__(self):
+        self._waiting = []
+        self._suspended = None
         self.api = ctypes.WinDLL("kernel32", use_last_error=True)
         self.api.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
         self.api.CreateJobObjectW.restype = wintypes.HANDLE
@@ -87,40 +94,84 @@ class Job:
             self.api.CloseHandle(self.handle)
             raise error
 
+    def spawn_suspended(self, command, *, creationflags=0, **kwargs):
+        # 起動器がJob所属前に孫を作ると、後から割り当てても孫は回収できない。
+        self._suspended = subprocess.Popen(command, creationflags=creationflags | _CREATE_SUSPENDED, **kwargs)
+        return self._suspended
+
+    @staticmethod
+    def _resume(process):
+        # Popenは主スレッドのハンドルを閉じる。PIDから開き直さず、作成時のプロセスハンドルで再開する。
+        try:
+            resume = ctypes.WinDLL("ntdll").NtResumeProcess
+        except AttributeError as exc:
+            raise OSError("子プロセスの再開機能がありません") from exc
+        resume.argtypes = [wintypes.HANDLE]
+        resume.restype = wintypes.LONG
+        status = resume(int(process._handle))
+        if status != 0:
+            raise OSError(f"子プロセスの再開に失敗しました (NTSTATUS 0x{status & 0xffffffff:08x})")
+
     def attach(self, process):
         if self.api.AssignProcessToJobObject(self.handle, int(process._handle)):
+            if process is self._suspended:
+                self._resume(process)
+                self._suspended = None
             return
         error = ctypes.get_last_error()
-        if error == 5:  # ERROR_ACCESS_DENIED: 短命の子は割当前に終了し得る。
+        if error == 5 and process is not self._suspended:  # ERROR_ACCESS_DENIED: 通常起動の短命な子は終了し得る。
             # 終了処理中はまだ通知されていないことがあるため、短く待って確かめる。
             with suppress(subprocess.TimeoutExpired):
                 process.wait(timeout=1)
                 return  # 終了済みなら束ねる対象がない。成否は呼び出し側が終了コードで判定する。
         raise ctypes.WinError(error)
 
-    def close(self, wait_seconds: float = 5.0):
+    def close(self, wait_seconds: float = 5.0, *, retain_on_failure=False):
         # 直接の子（venvのpython.exeは起動器）だけでなく孫も、継承した出力ハンドルを持つ。
         # 終了指示は非同期なので、全員の終了（=ハンドルの解放）を待ってから返す。
-        members = self._member_handles()
+        members = self._waiting
+        reaped = False
         try:
-            self.api.TerminateJobObject(self.handle, 1)
-        finally:
-            handle, self.handle = self.handle, None
             try:
-                deadline = time.monotonic() + wait_seconds
-                for member in members:
-                    self.api.WaitForSingleObject(member, max(0, int((deadline - time.monotonic()) * 1000)))
+                if not members:
+                    members = self._member_handles()
             finally:
+                if not self.api.TerminateJobObject(self.handle, 1):
+                    raise ctypes.WinError(ctypes.get_last_error())
+            deadline = time.monotonic() + wait_seconds
+            for member in members:
+                result = self.api.WaitForSingleObject(member, max(0, int((deadline - time.monotonic()) * 1000)))
+                if result == 258:  # WAIT_TIMEOUT
+                    raise TimeoutError("録画子の終了待ちが期限を超えました")
+                if result != 0:
+                    raise ctypes.WinError(ctypes.get_last_error())
+            # 列挙直後の生成・OpenProcess失敗も含めて、Job自体が空になったことを確認する。
+            while self._members().assigned:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Jobに未回収のプロセスがあります")
+                time.sleep(0.01)
+            reaped = True
+        finally:
+            if not reaped and retain_on_failure:
+                # 再照会で既に一覧から消えた子も、元のハンドルで終了まで確認する。
+                self._waiting = members
+            else:
+                self._waiting = []
                 for member in members:
                     self.api.CloseHandle(member)
-            if not self.api.CloseHandle(handle):
-                raise ctypes.WinError(ctypes.get_last_error())
+                if not self.api.CloseHandle(self.handle):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                self.handle = None
+
+    def _members(self):
+        listing = _ProcessIdList()
+        if not self.api.QueryInformationJobObject(self.handle, 3, ctypes.byref(listing), ctypes.sizeof(listing), None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return listing
 
     def _member_handles(self) -> list[int]:
-        """所属プロセスの待機用ハンドル。開けないものは既に終了しているので待たない。"""
-        listing = _ProcessIdList()
-        # JobObjectBasicProcessIdList。64件を超えるとERROR_MORE_DATAでも先頭分は埋まる。
-        self.api.QueryInformationJobObject(self.handle, 3, ctypes.byref(listing), ctypes.sizeof(listing), None)
+        """所属プロセスの待機用ハンドル。取得できなかった分は終了後の再照会で確認する。"""
+        listing = self._members()
         handles = []
         for pid in listing.ids[:min(listing.listed, len(listing.ids))]:
             member = self.api.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
@@ -128,18 +179,88 @@ class Job:
                 handles.append(member)
         return handles
 
+    def _reap(self, process, deadline):
+        try:
+            if self.handle:
+                self.close(max(0, deadline - time.monotonic()), retain_on_failure=True)
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=max(0, deadline - time.monotonic()))
+            if process is self._suspended:
+                # 割当・再開失敗時は呼出元がまだパイプを受け取っていない。
+                for stream in (process.stdin, process.stdout, process.stderr):
+                    if stream is not None:
+                        stream.close()
+                self._suspended = None
+
+    @classmethod
+    @contextmanager
+    def worker(cls, command, **kwargs):
+        """割当前から直接の子を所有し、起動失敗・中止でも回収後にだけ呼出元へ戻る。"""
+        job = cls()
+        try:
+            process = job.spawn_suspended(command, **kwargs)
+        except BaseException:
+            job.close()
+            raise
+        try:
+            job.attach(process)
+            yield process
+        finally:
+            job.close_worker(process)
+
+    def close_worker(self, process, *, deadline=None):
+        # 未確認の子を残してワーカー終了にしない。親は共通期限までだけワーカーを待つ。
+        reported = False
+        while True:
+            try:
+                attempt = time.monotonic() + 0.1
+                self._reap(process, attempt if deadline is None else min(attempt, deadline))
+                return
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                # 起動復旧は親ワーカーがいない。期限内に再確認できなければ起動自体を中断する。
+                if reported and deadline is not None and time.monotonic() >= deadline:
+                    raise MediaInterrupted("復旧中の子プロセスの終了を確認できないため起動を中断しました") from exc
+                if not reported:
+                    logger.error("worker process tree unreclaimed pid=%d error=%s", process.pid, type(exc).__name__)
+                    reported = True
+                time.sleep(0.05 if deadline is None else min(0.05, max(0, deadline - time.monotonic())))
+
+    def close_capture(self, process, stop):
+        # 通常の確定処理と同じく、停止後は親の残り時間だけを使う。
+        def reap(deadline):
+            self._reap(process, deadline)
+
+        try:
+            reap(min(time.monotonic() + 5, getattr(stop, "shutdown_deadline", math.inf)))
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.error("capture process tree unreclaimed pid=%d error=%s", process.pid, type(exc).__name__)
+            stop.reap_child = reap
+            stop.set()
+            if revoke := getattr(stop, "revoke_child", None):
+                revoke()
+            raise MediaInterrupted("録画子の終了を確認できないため媒体を保留しました") from exc
+
 
 @dataclass(frozen=True)
 class FinalizationBudget:
-    """媒体確定の期限。取り込み停止後も有効で、アプリ終了時だけ短縮する。"""
+    """媒体確定はアプリ終了時に猶予を短縮し、字幕処理は停止通知で即時中断する。"""
 
     deadline: float
     capture_stop: threading.Event | None = None
     segment_id: str | None = None
+    cwd: Path | None = None
+    interrupt: threading.Event | None = None
 
     def remaining(self, command: list[str]) -> float:
+        if self.interrupt is not None and self.interrupt.is_set():
+            raise MediaInterrupted("停止要求により字幕用の媒体処理を中断しました")
         now = time.monotonic()
         shutdown = getattr(self.capture_stop, "shutdown_deadline", None)
+        # 期限を使い切ってから非同期の終了を開始すると、回収確認の時間が残らない。
+        if shutdown is not None:
+            shutdown -= 0.1
         if shutdown is not None and now >= shutdown:
             raise MediaInterrupted("アプリ終了の猶予を使い切ったため録画の確定を中断しました")
         remaining = self.deadline - now
@@ -154,8 +275,8 @@ class FinalizationBudget:
             job = Job()
             process = None
             try:
-                process = subprocess.Popen(
-                    command, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+                process = job.spawn_suspended(
+                    command, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, cwd=self.cwd,
                     creationflags=subprocess.CREATE_NO_WINDOW,
                 )
                 job.attach(process)
@@ -170,14 +291,24 @@ class FinalizationBudget:
                 stdout.seek(0)
                 return subprocess.CompletedProcess(command, code, stdout.read(), _stderr_tail(stderr))
             finally:
-                try:
+                if process is None:
                     job.close()
-                finally:
-                    if process is not None and process.poll() is None:
-                        with suppress(ProcessLookupError):
-                            process.kill()
-                        with suppress(subprocess.TimeoutExpired):
-                            process.wait(timeout=0.1)
+                elif self.interrupt is not None:
+                    job.close_worker(process)
+                elif self.capture_stop is not None:
+                    job.close_capture(process, self.capture_stop)
+                else:
+                    # 再確定でも照会・終了要求・待機の失敗を変換失敗や解析省略にしない。
+                    job.close_worker(process, deadline=min(self.deadline, time.monotonic() + 5))
+
+
+def _tool_output(command, timeout, stop, *, text=False):
+    if stop is None:
+        return subprocess.check_output(command, stderr=subprocess.DEVNULL, timeout=timeout, text=text)
+    # 字幕用の検査は停止時に即時中断する。録画の確定猶予は使わない。
+    result = FinalizationBudget(time.monotonic() + timeout, interrupt=stop).run(command)
+    result.check_returncode()
+    return result.stdout.decode(errors="replace") if text else result.stdout
 
 
 @dataclass(frozen=True)
@@ -186,9 +317,10 @@ class MediaTools:
     ffprobe: Path
     release: str
     https: bool
+    stop: threading.Event | None = field(default=None, repr=False, compare=False)
 
     @classmethod
-    def resolve(cls, binary_dir: str = "", *, bundled_dir: Path | None = None):
+    def resolve(cls, binary_dir: str = "", *, bundled_dir: Path | None = None, stop=None):
         """FFmpeg/ffprobe の組を解決する（明示設定 → 同梱 bin → PATH）。"""
         effective_bundled = bundled_dir if bundled_dir is not None else Path(__file__).resolve().parents[2] / "bin"
         use_bundled = (
@@ -220,15 +352,15 @@ class MediaTools:
         if paths[0].parent != paths[1].parent:
             raise ValueError("FFmpegとffprobeの配置が一致しません")
         try:
-            versions = [subprocess.check_output([str(tool), "-version"], timeout=5, text=True).split()[2] for tool in paths]
+            versions = [_tool_output([str(tool), "-version"], 5, stop, text=True).split()[2] for tool in paths]
             if versions[0] != versions[1]:
                 raise ValueError("FFmpegとffprobeの版が一致しません")
-            protocols = subprocess.check_output([str(paths[0]), "-protocols"], stderr=subprocess.DEVNULL, timeout=5, text=True)
+            protocols = _tool_output([str(paths[0]), "-protocols"], 5, stop, text=True)
         except (IndexError, subprocess.SubprocessError) as exc:
             raise ValueError("FFmpeg／ffprobeのバージョンと機能を確認できません") from exc
-        return cls(*paths, versions[0], "https" in protocols.split())
+        return cls(*paths, versions[0], "https" in protocols.split(), stop)
 
-    def probe(self, path: Path, timeout: float | FinalizationBudget) -> tuple[str, str, int | None]:
+    def probe(self, path: Path, timeout: float | FinalizationBudget, *, require_audio: bool = False) -> tuple[str, str, int | None]:
         command = [
             str(self.ffprobe), "-v", "error", "-protocol_whitelist", "file,pipe",
             "-show_entries", "format=format_name,duration:stream=codec_name,codec_type,width,height,bit_rate",
@@ -250,6 +382,8 @@ class MediaTools:
                     return value
             return None
 
+        if require_audio and not _codec("audio"):
+            raise ValueError("音声ストリームのコーデックを確認できません")
         codec = _codec("video")
         if not codec:
             raise ValueError("映像ストリームのコーデックを確認できません")
@@ -348,7 +482,7 @@ class MediaTools:
     ) -> tuple[list[tuple[float, int | None]], list[tuple[float, int | None]]] | None:
         """rawと確定MP4の同じストリームのパケット列。解析不能ならNone（MediaInterruptedは伝播）。"""
         try:
-            _, _, has_audio = self.probe_geometry(mp4_path, max(1.0, min(budget.remaining([str(self.ffprobe)]), 10.0)))
+            _, _, has_audio = self.probe_geometry(mp4_path, budget)
             selector = "a:0" if has_audio else "v:0"
             raw_packets = self._probe_packet_timeline(raw_path, selector, budget)
             # MP4にはremuxで選んだ映像・音声が各1本まで。字幕補正用の列には別のストリームを混ぜない。
@@ -423,13 +557,19 @@ class MediaTools:
         return packets
 
 
-    def probe_geometry(self, path: Path, timeout: float) -> tuple[int, int, bool]:
+    def probe_geometry(self, path: Path, timeout: float | FinalizationBudget) -> tuple[int, int, bool]:
         """動画の回転後表示幅・高さと音声ストリーム有無を返す。"""
-        details = json.loads(subprocess.check_output([
+        command = [
             str(self.ffprobe), "-v", "error", "-protocol_whitelist", "file,pipe",
             "-show_entries", "stream=codec_type,width,height:stream_tags=rotate:stream_side_data=rotation",
             "-of", "json", str(path),
-        ], stderr=subprocess.DEVNULL, timeout=timeout))
+        ]
+        if isinstance(timeout, FinalizationBudget):
+            result = replace(timeout, deadline=min(timeout.deadline, time.monotonic() + 10)).run(command)
+            result.check_returncode()
+            details = json.loads(result.stdout)
+        else:
+            details = json.loads(_tool_output(command, timeout, self.stop))
         width, height, has_audio = 1920, 1080, False
         for stream in details.get("streams", []):
             if stream.get("codec_type") == "audio":
@@ -456,6 +596,14 @@ class MediaTools:
                     width, height = w, h
         return width, height, has_audio
 
+    def _extract_audio(self, command, destination, deadline, stop):
+        # 検査終了後の停止も起動前に確認し、抽出・試聴用の子も同じ所有条件で回収する。
+        result = FinalizationBudget(deadline, interrupt=stop or self.stop).run(command)
+        if result.returncode:
+            detail = _summarize_stderr(result.stderr) or f"ffmpeg が終了コード {result.returncode} で失敗しました"
+            raise RuntimeError(detail)
+        return destination
+
     def extract_wav(
         self, source: Path, destination: Path, timeout: float, log_level: str = "warning", *,
         stop: threading.Event | None = None,
@@ -467,37 +615,13 @@ class MediaTools:
             raise MediaInterrupted("停止要求により音声抽出を中断しました")
         skew_ms = self._av_skew_ms(source, timeout)
         audio_filter = speech_audio_filter(skew_ms)
-        job = Job()
-        end = time.monotonic() + timeout
-        with tempfile.TemporaryFile(dir=destination.parent) as err_fp:
-            proc = subprocess.Popen([
-                str(self.ffmpeg), "-hide_banner", "-loglevel", log_level, "-nostdin", "-y",
-                "-protocol_whitelist", "file,pipe", "-dts_delta_threshold", "86400", "-i", str(source),
-                "-map", "0:a:0", "-vn", "-af", audio_filter, "-ac", "1", "-ar", "16000",
-                "-c:a", "pcm_s16le", str(destination),
-            ], stdout=subprocess.DEVNULL, stderr=err_fp, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            try:
-                job.attach(proc)
-                while proc.poll() is None:
-                    if stop is not None and stop.is_set():
-                        job.close()
-                        proc.wait(timeout=5)
-                        raise MediaInterrupted("停止要求により音声抽出を中断しました")
-                    if time.monotonic() >= end:
-                        job.close()
-                        proc.wait(timeout=5)
-                        raise subprocess.TimeoutExpired(proc.args, timeout)
-                    if stop is not None:
-                        stop.wait(0.1)
-                    else:
-                        time.sleep(0.1)
-                if proc.returncode != 0:
-                    detail = _summarize_stderr(_stderr_tail(err_fp)) or f"ffmpeg が終了コード {proc.returncode} で失敗しました"
-                    raise RuntimeError(detail)
-            finally:
-                if job.handle:
-                    job.close()
-        return destination
+        command = [
+            str(self.ffmpeg), "-hide_banner", "-loglevel", log_level, "-nostdin", "-y",
+            "-protocol_whitelist", "file,pipe", "-dts_delta_threshold", "86400", "-i", str(source),
+            "-map", "0:a:0", "-vn", "-af", audio_filter, "-ac", "1", "-ar", "16000",
+            "-c:a", "pcm_s16le", str(destination),
+        ]
+        return self._extract_audio(command, destination, time.monotonic() + timeout, stop)
 
     def extract_wav_slice(
         self, source: Path, destination: Path, start_ms: int, end_ms: int, timeout: float,
@@ -533,34 +657,7 @@ class MediaTools:
             "-af", "aresample=async=1:first_pts=0:osr=16000", "-ac", "1", "-ar", "16000",
             "-c:a", "pcm_s16le", "-f", "wav", str(destination),
         ])
-        job = Job()
-        with tempfile.TemporaryFile(dir=destination.parent) as err_fp:
-            proc = subprocess.Popen(
-                command, stdout=subprocess.DEVNULL, stderr=err_fp,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            try:
-                job.attach(proc)
-                while proc.poll() is None:
-                    if stop is not None and stop.is_set():
-                        job.close()
-                        proc.wait(timeout=5)
-                        raise MediaInterrupted("停止要求により音声抽出を中断しました")
-                    if time.monotonic() >= end:
-                        job.close()
-                        proc.wait(timeout=5)
-                        raise subprocess.TimeoutExpired(proc.args, timeout)
-                    if stop is not None:
-                        stop.wait(0.1)
-                    else:
-                        time.sleep(0.1)
-                if proc.returncode != 0:
-                    detail = _summarize_stderr(_stderr_tail(err_fp)) or f"ffmpeg が終了コード {proc.returncode} で失敗しました"
-                    raise RuntimeError(detail)
-            finally:
-                if job.handle:
-                    job.close()
-        return destination
+        return self._extract_audio(command, destination, end, stop)
 
     def extract_clip(self, source: Path, destination: Path, start_ms: int, end_ms: int, timeout: float) -> Path:
         """発話試聴用に、音声字幕と同じ時刻基準の範囲だけを48kHzステレオWAVへ切り出す。
@@ -593,27 +690,7 @@ class MediaTools:
             "-af", "aresample=async=1:first_pts=0:osr=48000", "-ac", "2",
             "-c:a", "pcm_s16le", "-f", "wav", str(destination),
         ])
-        job = Job()
-        with tempfile.TemporaryFile(dir=destination.parent) as err_fp:
-            proc = subprocess.Popen(
-                command, stdout=subprocess.DEVNULL, stderr=err_fp,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            try:
-                job.attach(proc)
-                while proc.poll() is None:
-                    if time.monotonic() >= deadline:
-                        job.close()
-                        proc.wait(timeout=5)
-                        raise subprocess.TimeoutExpired(proc.args, timeout)
-                    time.sleep(0.05)
-                if proc.returncode != 0:
-                    detail = _summarize_stderr(_stderr_tail(err_fp)) or f"ffmpeg が終了コード {proc.returncode} で失敗しました"
-                    raise RuntimeError(detail)
-            finally:
-                if job.handle:
-                    job.close()
-        return destination
+        return self._extract_audio(command, destination, deadline, self.stop)
 
     def _clip_origin(self, source: Path, timeout: float) -> tuple[float, float]:
         """音声字幕の0秒に当たる媒体時刻と、ファイルの開始時刻（-ss の基準）を秒で返す。"""
@@ -678,10 +755,10 @@ class MediaTools:
 
     def _probe_json(self, source: Path, entries: list[str], timeout: float) -> dict:
         try:
-            raw = subprocess.check_output([
+            raw = _tool_output([
                 str(self.ffprobe), "-v", "error", "-protocol_whitelist", "file,pipe",
                 *entries, "-of", "json", str(source),
-            ], stderr=subprocess.DEVNULL, timeout=max(0.2, min(timeout, 8)))
+            ], max(0.2, min(timeout, 8)), self.stop)
             payload = json.loads(raw)
         except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
             return {}
@@ -722,6 +799,7 @@ _PTS_DISCONT_THRESHOLD_SECONDS = 0.5
 _MIN_TIMELINE_SHIFT_MS = 1_000
 # 通常のパケット間隔に上乗せして、これ以上空いた箇所を欠落として記録する（暫定値）。
 _MIN_MEDIA_GAP_SECONDS = 1.0
+_MEDIA_GAP_THRESHOLD = _MIN_MEDIA_GAP_SECONDS - 1e-6 - 1e-9
 # 同じHLS断片が抜けても、音声と映像のパケット境界は数フレームずれる。
 _AV_GAP_EDGE_TOLERANCE_MS = 100
 _MIN_HEAD_LEAD_MS = 1_000
@@ -908,9 +986,20 @@ def _detect_media_gaps(
     return gaps
 
 
+def _append_media_gap(gaps, start, end, duration_ms, track, edge=None):
+    # pts_time は小数6桁。再生範囲内の長さを秒のまま判定し、端点を別々に
+    # 丸めてちょうど1秒の欠落を999msにしない。末尾も再生範囲を越えない。
+    start = max(0.0, start)
+    end = min(duration_ms / 1000, end)
+    if end - start >= _MEDIA_GAP_THRESHOLD:
+        length = round((end - start) * 1000)
+        start_ms = min(round(start * 1000), duration_ms - length)
+        gaps.append(MediaGap(start_ms, start_ms + length, track, edge))
+
+
 def _track_gaps(
     stamps: list[float], duration_ms: int, track: str | None,
-) -> tuple[list[MediaGap], tuple[int, int] | None]:
+) -> tuple[list[MediaGap], tuple[float, float] | None]:
     """確定MP4のパケット時刻列から、前方へ飛んで媒体が欠けている区間を返す。
 
     PTS順に並べ、隣り合う間隔が通常の間隔（中央値）より `_MIN_MEDIA_GAP_SECONDS` 以上長い箇所を採る。
@@ -924,15 +1013,11 @@ def _track_gaps(
         return [], None
     gaps = []
     for before, after in pairwise(stamps):
-        if after - before - spacing < _MIN_MEDIA_GAP_SECONDS - 1e-9:
-            continue
-        start_ms = max(0, round((before + spacing) * 1000))
-        end_ms = min(duration_ms, round(after * 1000))
-        if end_ms - start_ms >= _MIN_MEDIA_GAP_SECONDS * 1000:
-            gaps.append(MediaGap(start_ms, end_ms, track))
+        if after - before >= _MEDIA_GAP_THRESHOLD:
+            _append_media_gap(gaps, before + spacing, after, duration_ms, track)
     # コンテナの長さに引き延ばされた最終パケットの継続時間は使わない。
-    start = max(0, round(stamps[0] * 1000))
-    end = min(duration_ms, round((stamps[-1] + spacing) * 1000))
+    start = max(0.0, stamps[0])
+    end = min(duration_ms / 1000, stamps[-1] + spacing)
     return gaps, (start, end) if end > start else None
 
 
@@ -947,10 +1032,8 @@ def _av_media_gaps(
         for gaps, track, own, other in ((video, "video", v_bounds, a_bounds), (audio, "audio", a_bounds, v_bounds)):
             head_end = min(own[0], other[1])
             tail_start = max(own[1], other[0])
-            if head_end - other[0] >= _MIN_MEDIA_GAP_SECONDS * 1000:
-                gaps.append(MediaGap(other[0], head_end, track, "head"))
-            if other[1] - tail_start >= _MIN_MEDIA_GAP_SECONDS * 1000:
-                gaps.append(MediaGap(tail_start, other[1], track, "tail"))
+            _append_media_gap(gaps, other[0], head_end, duration_ms, track, "head")
+            _append_media_gap(gaps, tail_start, other[1], duration_ms, track, "tail")
 
     merged = _merge_media_gaps(video, audio)
     # 無音の配信や低ビットレートの音声を一律に異常としない。通常サイズの音声がある場合だけ比較する。
@@ -1020,6 +1103,14 @@ _CHILD_WARNING_TAIL = 20
 _CHILD_WARNING_CHARS = 300
 
 
+_DASH_EXITS = {
+    41: "instagram_expired", 43: "instagram_restricted", 44: "instagram_budget", 45: "rate_limited_429",
+    46: "dash_suspended", 47: "dash_ledger_unavailable", 48: "dash_deadline_or_clock",
+    49: "dash_owner_or_generation", 50: "dash_invalid_request_or_response", 51: "dash_stopped",
+    52: "dash_broadcast_mismatch", 53: "dash_local_budget_held",
+}
+
+
 def _mask_diagnostic(text: str) -> str:
     from .logs import redact_diagnostic
 
@@ -1038,6 +1129,9 @@ def _child_warnings(handle, diagnostics: dict | None = None) -> tuple[list[dict]
     total = 0
     while line := handle.readline(8192):
         text = line.decode("utf-8", errors="replace").rstrip()
+        if diagnostics is not None and re.fullmatch(r"DASH_START=[0-9]{10}\.\d{6}", text):
+            diagnostics["dash_start"] = float(text.partition("=")[2])
+            continue
         if diagnostics is not None and text.startswith(QUALITY_MARKER):
             selected = text.removeprefix(QUALITY_MARKER)
             if selected in QUALITY_NAMES:
@@ -1096,8 +1190,27 @@ def _summarize_stderr(raw: bytes) -> str:
     return f"{prefix}: {detail}"[:240]
 
 
+@dataclass
+class LocalDash:
+    broadcast_id: str
+    port: int | None
+    ffmpeg: Path
+    budget: Budget
+    maximum: int
+    expires: float
+    deny: Callable[[str], None]
+    generation: str | None = None
+    manifest: str | None = field(default=None, repr=False)
+    hosts: tuple[str, ...] = ()
+
+    def parameters(self) -> bytes:
+        lock = str(self.budget.lock_path) if self.budget.lock_path else None
+        return json.dumps([self.broadcast_id, self.port, str(self.budget.path), lock,
+                           self.maximum, self.expires, self.generation, self.manifest, self.hosts]).encode("ascii")
+
+
 def capture_stream(
-    url: str, quality: str, target: Path, settings: dict, end: float, stop,
+    url: str | LocalDash, quality: str, target: Path, settings: dict, end: float, stop,
     movie_id: str | None, check_capacity, *, platform: str | None = None,
     diagnostics_out: dict | None = None, tiktok_identity: tuple[str | None, str | None] | None = None, on_raw_ready=None,
     recheck_stall=None,
@@ -1106,7 +1219,14 @@ def capture_stream(
     stall = settings["stall_timeout_seconds"]
     trampoline = "import sys; sys.stdin.buffer.read(1) == b'1' or sys.exit(1); "
     is_external = False
-    if platform == "tiktok":
+    if platform == "instagram":
+        # 専用環境の内部入力。経路情報は Job 登録後に標準入力で渡す。
+        if not isinstance(url, LocalDash):
+            raise ValueError("Instagram Liveの外部取得は無効です")
+        trampoline += ("from live_recorder_windows.streamlink_child import copy_instagram; "
+                       "copy_instagram(sys.stdin.buffer.read(), int(sys.argv[1]), sys.argv[2])")
+        args = [str(stall), str(url.ffmpeg)]
+    elif platform == "tiktok":
         is_external = True
         trampoline += ("from live_recorder_windows.streamlink_child import copy_tiktok; "
                        "copy_tiktok(sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5])")
@@ -1149,7 +1269,7 @@ def capture_stream(
                         monitor = FlvMonitor(source, diag.get("session", "-"), diag.get("attempt", "-"), stall, recheck_stall)
                 except OSError:
                     logger.info("個別監視を開始できないため書込量の監視を継続")
-            process = subprocess.Popen(
+            process = job.spawn_suspended(
                 [sys.executable, "-I", "-c", trampoline, *args], stdin=subprocess.PIPE,
                 stdout=output, stderr=diagnostics,
                 env=child_environment(), cwd=target.parent,
@@ -1167,7 +1287,7 @@ def capture_stream(
                 job.attach(process)
                 if stop.is_set() or time.monotonic() >= end:
                     return None, None
-                process.stdin.write(b"1")
+                process.stdin.write(b"1" + (url.parameters() if platform == "instagram" else b""))
                 process.stdin.close()
                 while True:
                     now = time.monotonic()
@@ -1191,7 +1311,12 @@ def capture_stream(
                         stop.recording_phase = "receiving"
                         check_capacity(size)
                     return_code = process.poll()
-                    if return_code and first is None and not is_external:
+                    if platform == "instagram" and return_code in _DASH_EXITS:
+                        reason = _DASH_EXITS[return_code]
+                        logger.info("Instagram DASH rc=%s reason=%s", return_code, reason)
+                        if reason != "dash_suspended":
+                            url.deny(reason)
+                    if return_code and first is None and not is_external and platform != "instagram":
                         summary = _summarize_stderr(_stderr_tail(diagnostics))
                         raise RuntimeError(f"Streamlink failed (exit {return_code}, {summary or 'no_stderr'})")
                     if return_code is not None or stop.is_set() or now >= end:
@@ -1218,12 +1343,7 @@ def capture_stream(
                 if monitor is not None:
                     monitor.cancel_probe()
                 stop.track_wait = None
-                try:
-                    job.close()
-                finally:
-                    if process.poll() is None:
-                        process.kill()
-                    process.wait(timeout=5)
+                job.close_capture(process, stop)
                 if diagnostics_out is not None:
                     diagnostics_out["child_ended_at"] = datetime.now(UTC).isoformat()
                 if return_code is None:
@@ -1252,8 +1372,7 @@ def capture_stream(
                         stderr_summary or "none",
                     )
     finally:
-        if job.handle:
-            # close() owns the job after Popen succeeds.
+        if job.handle and not getattr(stop, "reap_child", None):
             job.api.CloseHandle(job.handle)
 
 

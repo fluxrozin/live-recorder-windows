@@ -387,17 +387,19 @@ Redis、Celery、Kubernetesなども、明確な必要性がなければ採用�
 
 初期実装はTikTok LIVEとツイキャスのみ。将来はYouTube Live、ニコニコ生放送、Twitch、SHOWROOMへ順次拡張する。Streamlinkの組み込みプラグイン（youtube、nicolive、twitch、showroom）を利用候補とし、追加時に採用版・利用条件・実配信を検証する。プラットフォーム別の認証・API制限・コメント属性・視聴URL生成はアダプターで吸収し、録画はStreamlinkを共通利用する方針とし、共通処理を変更しすぎず追加できるようにする。未検証サービスを対応済みとして扱わない。
 
-**Instagram Live（将来対応候補、2026-12-18 利用者判断）**。視聴者が他の配信者の公開ライブを監視し、自動／インスタント録画と独立したコメント保存を行う用途を想定する。正式採用・実装時期は未定。以下は LiveRecorder v0.1.0-beta.4（`5aaa0bd`）と公開資料・ソースコードの静的調査結果（REFERENCE）で、実配信・長期無人運用は未検証。
+**Instagram Live（ローカル取得経路を実装、実接続保留）**。2026-12-18 利用者決定。初期2サービスの範囲は維持し、次の追加開発に[取得仕様§4.4](capture-spec.md#r-4-4)と[受入条件](verification-catalog.md#instagram-acceptance)を適用する。視聴者として許可された公開ライブの自動／インスタント録画と独立コメント保存を対象とし、Streamlinkを維持する。遡及取得は今回の対象外。[試験範囲](verification.md#instagram-preparation)はローカルに限る。
+
+以下は LiveRecorder v0.1.0-beta.4（`5aaa0bd`）と公開資料・ソースコードの静的調査結果（REFERENCE）で、実配信・長期無人運用は未検証。
 
 **採用判断の前提**。[Metaのライブ情報取得](https://developers.facebook.com/docs/graph-api/changelog/ooc-changes/nov-9-2021)と[コメント通知](https://developers.facebook.com/docs/graph-api/webhooks/getting-started/webhooks-for-instagram)はアプリを認可した配信者のライブが対象。[他のプロアカウントの情報取得](https://developers.facebook.com/documentation/instagram-platform/instagram-api-with-facebook-login/business-discovery)を含め、任意の配信者の開始通知・録画用ストリーム・コメントを視聴者が取得できる公式経路は確認できなかった。公開配信でも録画権限と[Instagram利用規約](https://srt.facebook.com/help/instagram/581066165581870/)上の自動アクセス・収集許可を別々に確認する。認証やアクセス制限を回避しない。
 
-**参照するOSSと確認結果**。下記の版は技術調査の参照先に限る。製品の依存関係とStreamlink固定の方針は維持する。
+**参照するOSSと確認結果**。下記の版は技術調査の参照先に限る。Streamlinkを維持する。2026-12-18、認証・通知の接続処理には [aiograpi 2.1.25](https://pypi.org/project/aiograpi/2.1.25/)（MIT、Python 3.12対応）を固定採用。SDKの標準ログインと[FBNSのパケット処理](https://github.com/subzeroid/aiograpi/blob/main/docs/usage-guide/realtime.md)を使い、[送信制御](capture-spec.md#r-4-4)を通す。実接続は無効で、専用のオフライン試験のみ実施する。2.1.25では通常ログインにCAAの事前処理があり、旧 `accounts/login/` を前提としない。実際の署名通信・端末登録は未許可。
 
 - 監視・録画は [qwer-lives/instarec 2.1.0](https://github.com/qwer-lives/instarec/tree/b7be145eeca395067d7e320b7de4204c4057b3b2)（[GPL-3.0-or-later](https://pypi.org/project/instarec/2.1.0/)）を優先参照する。[LiveWatcher](https://github.com/qwer-lives/instarec/blob/b7be145/instarec/instagram/watcher.py) はモバイル認証・フォロー・ライブ通知を前提に、初回接続時の配信確認とFBNSプッシュ通知を併用する。切断中の開始は再接続時に拾えず、[配信IDの重複抑止](https://github.com/qwer-lives/instarec/blob/b7be145/instarec/watch.py#L146-L161)はプロセス内に限られる。[作者の定期巡回時のアカウント制限報告](https://github.com/qwer-lives/instarec/issues/9#issuecomment-4616505471)も参照。通知方式の長期安定性は未確認。
 - [DASH取得](https://github.com/qwer-lives/instarec/blob/b7be145/instarec/live.py)と[過去区間の回収](https://github.com/qwer-lives/instarec/blob/b7be145/instarec/past.py)は並列で、最後に[FFmpegで再エンコードせず結合](https://github.com/qwer-lives/instarec/blob/b7be145/instarec/merger.py)する。遡及範囲はサーバーの保持状況に依存し、探索通信が増え得る。[欠損集計](https://github.com/qwer-lives/instarec/blob/b7be145/instarec/downloader.py#L22-L39)は[取得を試みた映像・音声の組](https://github.com/qwer-lives/instarec/blob/b7be145/instarec/io.py#L84-L102)が対象で、未検出区間や片側の欠落は判別できない。認証情報のJSON保存、取得URLのログ出力、出力先の上書き・一時ディレクトリの一括削除は踏襲しない。
 - コメントは [Social Stream Ninja の Instagram Live 処理](https://github.com/steveseguin/social_stream/blob/a9cc3fe94b73edc65de65102d54b37b27a1e1959/sources/instagram.js#L270-L505)を参照する。ログイン済みブラウザに依存し、コメントIDは重複抑止、投稿時刻は並べ替え・次回取得位置に使う。引用箇所の送出データに両値は含まれず、取得開始前のコメント回収も保証されない。モバイル認証との併用は未検証。[仕様変更による障害例](https://github.com/steveseguin/social_stream/issues/801)も参照。
 
-**再検討時の検証順**。Streamlink 8.6.3にはInstagram専用プラグインがない（[過去の対応要望](https://github.com/streamlink/streamlink/issues/2893)）。利用条件と[実接続の許可](verification.md#r-17)を満たした場合、まず共通のStreamlinkでInstagramの動的MPDから映像・音声を取得し、停止・媒体確定と独立コメントのID・投稿時刻・受信時刻の保存、字幕同期を同じ配信で確認する。次に通知切断・認証失効・再起動時の配信同一性と停止抑止を確認する。遡及取得は別途、[外部通信予算](capture-spec.md#r-15-2-1-budget)内で評価する。過去分を後から結合すると書込順と配信順が異なるため、既存の冒頭補正だけに頼らず、DASHの区間時刻と媒体PTSを対応付け、映像・音声・コメントの取得範囲と欠損を別々に確認する。
+**Streamlinkとの互換性**。8.6.3にはInstagram専用プラグインがない（[過去の対応要望](https://github.com/streamlink/streamlink/issues/2893)）。汎用DASH取得とInstagram固有の動的MPDへの適合を分けて評価する。将来、遡及取得を再検討する場合は[外部通信予算](capture-spec.md#r-15-2-1-budget)内で評価する。過去分を後から結合すると書込順と配信順が異なるため、既存の冒頭補正だけに頼らず、DASHの区間時刻と媒体PTSを対応付け、映像・音声・コメントの取得範囲と欠損を別々に確認する。
 
 ---
 
@@ -654,7 +656,7 @@ Windowsサービス、サインイン前稼働、インストーラー、Python�
 #### 18.4 その他
 
 - YouTube Live・ニコニコ生放送・Twitch・SHOWROOM対応
-- [Instagram Live（将来対応候補・調査結果と参照OSS）](#r-4-3)
+- [Instagram Live（追加要件確定・調査結果と参照OSS）](#r-4-3)
 - 既存Qt 6トレイクライアントへのQt Quick / QMLデスクトップ管理ウィンドウ追加
 - 配信者一括登録（2026-12-07 利用者判断で見送り。追加ドロワーの1件ずつの登録で足りるため）
 - コメント統計（2026-12-07 利用者判断で実装済み：録画詳細の「コメントの盛り上がり」〔1分ごとの発話＋コメント件数のヒートマップ・上位ピーク・コメントの多い人・平均／最大速度〕と、配信者詳細の配信回ごとのコメント数・人数・速度と常連。表示は [UI仕様](ui-spec.md#u-8-1-3) と録画詳細の節を正とする）
@@ -746,7 +748,7 @@ Windowsサービス、サインイン前稼働、インストーラー、Python�
 
 ### 参照実装索引（REFERENCE・優先技術資産）
 
-Instagram Liveを再検討する際は、[要求§4.3の参照OSSと調査結果](#r-4-3)を参照する。
+Instagram Liveの取得方式を検討する際は、[要求§4.3の参照OSSと調査結果](#r-4-3)を参照する。
 
 A/Bは一般的な外部サンプルとは区別し、過去のLiveRecorderの実装・実機検証・障害解決・UI設計を再利用するための優先技術資産とする。機能着手時に関連する実装・記録を実装方式の決定前に確認することを標準開発手順とする。利用原則は `AGENTS.md` §8を正とする。全リポジトリ調査・旧機能の全件比較・未参照理由の全件記録・全試験再現は不要であり、採用は選択的な裁量である。重要な現行製品経路の比較は [技術知見継承の判断](#reference-knowledge-review) に従う。
 
@@ -1080,7 +1082,7 @@ CLI ──────────────┘         ├──> recording/ 
 | ニコニコ生放送                 | `platforms/niconico.py`            | 配信取得・コメント取得方式の実証後                          |
 | Twitch                         | `platforms/twitch.py`              | 配信状態・イベント購読方式の実証後                          |
 | SHOWROOM                       | `platforms/showroom.py`            | 利用許諾と必要なアクセス方式の検証後                        |
-| Instagram Live（候補）         | 未定                               | [要求§4.3](#r-4-3)の利用条件・取得経路を確認後に採否を判断 |
+| Instagram Live（追加開発）     | サービス別取得処理                 | [要求§4.4](capture-spec.md#r-4-4)に従い、実接続は別途許可   |
 | 背景音・BGM低減                | `postprocess/audio_cleanup.py`     | モデル・音源分離方式を選定後                                |
 | Windows・外部通知              | `notifications/`                   | 送信イベント・配送先の実装が必要になったら                  |
 | トレイアプリ（初期）           | `windows/client/`                  | C++20 / Qt 6 Widgets、CLIとREST API、独立プロセス（§15.11） |

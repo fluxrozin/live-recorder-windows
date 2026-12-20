@@ -11,7 +11,7 @@
       <caption class="sr-only">サービスごとの処理の最終成功・連続失敗（再起動後も保持）と監視の送信枠</caption>
       <thead><tr><th scope="col">サービス</th>{% for kind, label in hv.kinds %}<th scope="col">{{ label }}</th>{% endfor %}<th scope="col">監視の送信枠</th></tr></thead>
       <tbody>{% for s in hv.services %}{% set m = s.monitor %}<tr>
-        <th scope="row">{{ s.platform|svc }}{% if m %}<small>外部接続 {{ "有効" if m.external_enabled else "保留中" }}</small>{% endif %}</th>
+        <th scope="row">{{ s.platform|svc }}{% if s.platform == "instagram" %}<small>フォロー済みは開始通知、未フォローは個別確認（実接続無効）</small>{% elif m %}<small>外部接続 {{ "有効" if m.external_enabled else "保留中" }}</small>{% endif %}</th>
         {% for h in s.cells %}<td class="nw">{% if h is none %}<span class="mute" title="このサービスには無い処理です">—</span>
           {% elif h.degraded %}{{ ui.badge("err", "連続 " ~ h.streak ~ " 回") }}<small>{{ "成功 " ~ (h.last_success_at|dt_recent) if h.last_success_at else "成功の記録なし" }}</small>
           {% elif not h.recorded %}{{ ui.badge("idle", "未記録") }}

@@ -17,6 +17,7 @@ from .files import (
     file_failure_reason,
     file_identity,
     move_owned,
+    owned_content_id,
     pin_media_directory,
     pin_media_input,
     publish_new,
@@ -46,21 +47,40 @@ def ass_target(video: Path) -> Path:
     return video.with_name(video.stem + ".ass")
 
 
-def reserve_subtitle_replacement(engine, segment_id, kind, target, temporary, old_id, new_id, *, missing_id=None) -> Path:
-    parked = target.with_name(f".{uuid4().hex}.replaced")
+def subtitle_content_id(content: bytes) -> tuple[int, str]:
+    """書込後のパスから取り直さず、生成時のバイト列を照合元にする。"""
+    return len(content), hashlib.sha256(content).hexdigest()
+
+
+def reserve_subtitle_replacement(
+    engine, segment_id, kind, target, temporary, old_id, new_id, *, content: bytes, missing_id=None, parked=None,
+) -> Path:
+    old_content = None
+    if old_id is not None:
+        try:
+            old_content = owned_content_id(parked or target, old_id)
+        except FileNotFoundError:
+            if parked is None:  # 旧名の拡張ASSは既に不在でも再出力できる。
+                raise
+    if parked is None:
+        parked = target.with_name(f".{uuid4().hex}.replaced")
     with engine.begin() as connection:
         connection.execute(app_state.insert().values(
             key=f"{PREFIX}{segment_id}:{kind}",
             value=json.dumps({
                 "target": str(target), "temporary": str(temporary), "parked": str(parked),
                 "old": old_id, "new": new_id, "missing": missing_id,
+                "old_content": old_content, "new_content": subtitle_content_id(content),
             }),
         ))
     return parked
 
 
-def publish_initial_subtitle(engine, segment_id, kind, target: Path, content: bytes, *, missing_id=None) -> tuple[int, int]:
+def publish_initial_subtitle(
+    engine, segment_id, kind, target: Path, content: bytes, *, missing_id=None, legacy_id=None,
+) -> tuple[int, int]:
     target = checked_local_path(target)
+    parked = target.with_name(target.stem + "_extended.ass") if legacy_id else None
     handle, name = tempfile.mkstemp(dir=target.parent, prefix=".subtitle-", suffix=".part")
     temporary = Path(name)
     reserved = False
@@ -73,7 +93,10 @@ def publish_initial_subtitle(engine, segment_id, kind, target: Path, content: by
             stream.flush()
             os.fsync(stream.fileno())
         # 再出力で元ファイルが消えていた場合は、退避する実体とDBに残る世代を区別する。
-        reserve_subtitle_replacement(engine, segment_id, kind, target, temporary, None, identity, missing_id=missing_id)
+        # 旧名の拡張ASSは動かさず、その場所を退避先として確定後の照合まで追跡する。
+        reserve_subtitle_replacement(
+            engine, segment_id, kind, target, temporary, legacy_id, identity, content=content, missing_id=missing_id, parked=parked,
+        )
         reserved = True
         publish_new(temporary, target, expected_id=identity)
         return identity
@@ -238,36 +261,63 @@ def reconcile_subtitle_replacements(engine, session_id=None) -> bool:
                         or len({target, temporary, parked}) != 3 or not volume_mounted(target)):
                     raise ValueError("字幕置換の保存先を確認できません")
                 old, new = tuple(op["old"]) if op["old"] else None, tuple(op["new"])
+                old_content = tuple(op["old_content"]) if op.get("old_content") is not None else None
+                new_content = tuple(op["new_content"]) if op.get("new_content") is not None else None
                 missing = tuple(op["missing"]) if op.get("missing") else None
                 volume, file_id = getattr(seg, kind + "_volume_id"), getattr(seg, kind + "_file_id")
                 recorded = (int(volume), int(file_id)) if volume and file_id else None
                 current, previous, candidate = pins.enter_context(
                     _stable_subtitles(seg, target, parked, temporary, allow_legacy=True)
                 )
+                migrating = kind == "ass" and target == ass_target(video) and parked == video.with_name(video.stem + "_extended.ass")
+                if migrating and (not old or previous not in (None, old)):
+                    raise ValueError("旧名の拡張ASSの所有世代を確認できません")
+                # 旧形式の記録で内容を推測して改名・削除しない。
+                if new_content is None and (current == new or candidate is not None):
+                    raise ValueError("新版の字幕の内容を確認できません")
+                if previous is not None and old_content is None:
+                    raise ValueError("退避した字幕の内容を確認できません")
                 if recorded == new and current == new:
+                    if Path(getattr(seg, kind + "_path")) != target or candidate is not None:
+                        raise ValueError("公開済み字幕の保存先を確認できません")
+                    pins.enter_context(pin_media_input(target, new, expected_content=new_content))
                     if previous is not None:
                         if old is None:
                             raise ValueError("字幕の退避先に管理外ファイルがあります")
-                        remove_owned(parked, old)
+                        remove_owned(parked, old, expected_content=old_content)
+                elif migrating:
+                    # 旧名は移動しない。予約時から不在と記録できた場合だけ固定を省く。
+                    if recorded != old or Path(seg.ass_path) != parked:
+                        raise ValueError("拡張ASSの名前移行を確認できません")
+                    if "old_content" not in op:
+                        raise ValueError("旧名の拡張ASSの予約時の状態を確認できません")
+                    if old_content is not None:
+                        pins.enter_context(pin_media_input(parked, old, expected_content=old_content))
+                    if current == new:
+                        remove_owned(target, new, expected_content=new_content)
                 elif old is None and recorded == missing and previous is None:
                     if missing and Path(getattr(seg, kind + "_path")) != target:
                         raise ValueError("再出力前の字幕の保存先を確認できません")
                     if current == new:
-                        remove_owned(target, new)
+                        remove_owned(target, new, expected_content=new_content)
                     elif not seg.volume_id or not seg.file_id:
                         raise ValueError("元の動画の所有情報を確認できません")
                 elif old is not None and recorded == old:
+                    if old_content is None or Path(getattr(seg, kind + "_path")) != target:
+                        raise ValueError("置換前の字幕の保存先または内容を確認できません")
                     if current != old and previous == old and current in (None, new):
                         if current == new:
-                            publish_new(target, temporary, expected_id=new)
+                            publish_new(target, temporary, expected_id=new, expected_content=new_content)
                             candidate = new
-                        publish_new(parked, target, expected_id=old)
+                        publish_new(parked, target, expected_id=old, expected_content=old_content)
                     elif current != old or previous is not None:
                         raise ValueError("字幕を復旧するための所有世代を確認できません")
+                    # 退避前の中断でも復元後でも、新版の回収と記録解除まで旧版を保持する。
+                    pins.enter_context(pin_media_input(target, old, expected_content=old_content))
                 else:
                     raise ValueError("公開済み字幕の所有世代を確認できません")
                 if candidate is not None:
-                    remove_owned(temporary, new)
+                    remove_owned(temporary, new, expected_content=new_content)
                 with engine.begin() as connection:
                     connection.execute(app_state.delete().where(app_state.c.key == row.key))
             except (OSError, TypeError, ValueError):

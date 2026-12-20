@@ -62,7 +62,7 @@ def test_media_ops_initial_publish_cleanup_and_reconcile_edge_cases(tmp_path, mo
         other_dir.mkdir()
         media_ops.reserve_subtitle_replacement(
             engine, "seg1", "srt", other_dir / "clip_comment.srt",
-            tmp_path / ".tmp.part", None, new_id,
+            tmp_path / ".tmp.part", None, new_id, content=b"hello",
         )
         assert media_ops.reconcile_subtitle_replacements(engine, session_id="s1") is False
         with engine.begin() as conn:
@@ -72,7 +72,7 @@ def test_media_ops_initial_publish_cleanup_and_reconcile_edge_cases(tmp_path, mo
         target.write_bytes(b"new-content")
         cur_id = files.file_identity(target)
         parked = media_ops.reserve_subtitle_replacement(
-            engine, "seg1", "srt", target, tmp_path / ".t2.part", None, cur_id,
+            engine, "seg1", "srt", target, tmp_path / ".t2.part", None, cur_id, content=b"new-content",
         )
         parked.write_bytes(b"stray-parked")
         with engine.begin() as conn:
@@ -92,32 +92,34 @@ def test_media_ops_initial_publish_cleanup_and_reconcile_edge_cases(tmp_path, mo
         tmp_new.write_bytes(b"new-ass")
         new_ass_id = files.file_identity(tmp_new)
         parked_ass = media_ops.reserve_subtitle_replacement(
-            engine, "seg1", "ass", old_target, tmp_new, old_id, new_ass_id,
+            engine, "seg1", "ass", old_target, tmp_new, old_id, new_ass_id, content=b"new-ass",
         )
         files.publish_new(old_target, parked_ass, expected_id=old_id)
         with engine.begin() as conn:
             conn.execute(segments.update().where(segments.c.id == "seg1").values(
-                ass_volume_id=str(old_id[0]), ass_file_id=str(old_id[1]),
+                ass_path=str(tmp_path / "other.ass"), ass_volume_id=str(old_id[0]), ass_file_id=str(old_id[1]),
             ))
+        assert not media_ops.reconcile_subtitle_replacements(engine, session_id="s1")
+        assert not old_target.exists() and parked_ass.read_bytes() == b"old-ass" and tmp_new.read_bytes() == b"new-ass"
+        with engine.begin() as conn:
+            conn.execute(segments.update().where(segments.c.id == "seg1").values(ass_path=str(old_target)))
         assert media_ops.reconcile_subtitle_replacements(engine, session_id="s1") is True
         assert old_target.read_bytes() == b"old-ass"
         assert not tmp_new.exists()
 
         # 5) recorded == old, current != old and parked is missing -> held
         media_ops.reserve_subtitle_replacement(
-            engine, "seg1", "ass", old_target, tmp_path / ".t3.part", (old_id[0], old_id[1] + 999), new_ass_id,
+            engine, "seg1", "ass", old_target, tmp_path / ".t3.part", old_id, new_ass_id, content=b"new-ass",
         )
-        with engine.begin() as conn:
-            conn.execute(segments.update().where(segments.c.id == "seg1").values(
-                ass_volume_id=str(old_id[0]), ass_file_id=str(old_id[1] + 999),
-            ))
+        old_target.rename(tmp_path / "moved.ass")
+        old_target.write_bytes(b"foreign")
         assert media_ops.reconcile_subtitle_replacements(engine, session_id="s1") is False
         with engine.begin() as conn:
             conn.execute(app_state.delete())
 
         # 6) recorded matches neither old nor new -> held
         media_ops.reserve_subtitle_replacement(
-            engine, "seg1", "ass", old_target, tmp_path / ".t4.part", (1, 2), (3, 4),
+            engine, "seg1", "ass", old_target, tmp_path / ".t4.part", files.file_identity(old_target), (3, 4), content=b"new-ass",
         )
         assert media_ops.reconcile_subtitle_replacements(engine, session_id="s1") is False
         with engine.begin() as conn:

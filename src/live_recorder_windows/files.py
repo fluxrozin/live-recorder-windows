@@ -1,5 +1,6 @@
 import ctypes
 import errno
+import hashlib
 import msvcrt
 import os
 import re
@@ -154,7 +155,9 @@ def _identity(info, path: Path) -> tuple[int, int]:
 
 
 @contextmanager
-def _owned_descriptor(path: Path, *, directory=False, pinned_input=False, pinned_output=False, shared_read=False):
+def _owned_descriptor(
+    path: Path, *, directory=False, pinned_input=False, pinned_output=False, shared_read=False, read_for_update=False,
+):
     api = ctypes.WinDLL("kernel32", use_last_error=True)
     api.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
                                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
@@ -163,6 +166,8 @@ def _owned_descriptor(path: Path, *, directory=False, pinned_input=False, pinned
     api.CloseHandle.argtypes = [wintypes.HANDLE]
     # データアクセスを要求しない属性専用ハンドルでは、Windowsが共有モードを強制しない。
     access = 0xA0 if directory else (0x80000000 if pinned_input or shared_read else 0x80 if pinned_output else 0x10080)
+    if read_for_update:
+        access |= 0x80000000  # 改名・削除と同じハンドルで内容も照合する。
     flags = 0x02200000 if directory else 0x00200000  # BACKUP_SEMANTICS / OPEN_REPARSE_POINT
     share = 7 if shared_read else 3 if directory or pinned_output else 1
     handle = api.CreateFileW(str(path), access, share, None, 3, flags, None)
@@ -222,16 +227,37 @@ def pin_media_directory(path: Path):
         yield directory
 
 
+def _content_digest(descriptor) -> str:
+    with os.fdopen(descriptor, "rb", closefd=False) as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def owned_content_id(path: Path, expected_id: tuple[int, int]) -> tuple[int, str]:
+    with _owned_descriptor(checked_local_path(path), pinned_input=True) as (_, descriptor, info):
+        if _identity(info, path) != expected_id:
+            raise ValueError("内容の照合前にファイル実体が変更されました")
+        return info.st_size, _content_digest(descriptor)
+
+
+def _check_content(descriptor, info, expected_content):
+    if expected_content is None:
+        return
+    size, digest = expected_content
+    if info.st_size != size or _content_digest(descriptor) != digest:
+        raise ValueError("ファイルの内容が記録と一致しません")
+
+
 @contextmanager
-def pin_media_input(path: Path, expected_id: tuple[int, int]):
+def pin_media_input(path: Path, expected_id: tuple[int, int], *, expected_content: tuple[int, str] | None = None):
     """Keep the checked input generation at its path while the media tool opens it."""
     path = checked_local_path(path)
     with (
         pin_media_directory(path.parent) as directory,
-        _owned_handle(path, pinned_input=True) as (_, _, info),
+        _owned_descriptor(path, pinned_input=True) as (_, descriptor, info),
     ):
         if _identity(info, path) != expected_id or directory.st_dev != expected_id[0]:
             raise ValueError("入力メディアの所有を確認できません")
+        _check_content(descriptor, info, expected_content)
         yield
 
 
@@ -242,7 +268,10 @@ class _RenameInfo(ctypes.Structure):
     ]
 
 
-def publish_new(source: Path, destination: Path, *, expected_id: tuple[int, int] | None = None) -> None:
+def publish_new(
+    source: Path, destination: Path, *, expected_id: tuple[int, int] | None = None,
+    expected_content: tuple[int, str] | None = None,
+) -> None:
     """Publish a new file without replacing an existing name on Windows."""
     source = checked_local_path(source)
     destination = checked_local_path(destination)
@@ -253,10 +282,12 @@ def publish_new(source: Path, destination: Path, *, expected_id: tuple[int, int]
     storage = ctypes.create_string_buffer(size)
     info = _RenameInfo.from_buffer(storage)
     with _owned_handle(destination.parent, directory=True) as (_, _, directory):
-        with _owned_handle(source) as (api, handle, details):
+        with _owned_descriptor(source, read_for_update=expected_content is not None) as (api, descriptor, details):
             identity = _identity(details, source)
             if identity[0] != directory.st_dev or (expected_id is not None and identity != expected_id):
                 raise ValueError("公開前にファイル実体が変更されました")
+            _check_content(descriptor, details, expected_content)
+            handle = msvcrt.get_osfhandle(descriptor)
             info.name_length = len(name)
             ctypes.memmove(ctypes.addressof(storage) + _RenameInfo.name.offset, name, len(name))
             if not api.SetFileInformationByHandle(handle, 3, storage, size):
@@ -335,10 +366,14 @@ def move_owned(source: Path, destination: Path, expected_id: tuple[int, int]) ->
         _rename_handle(api, handle, destination, replace_existing=False)
 
 
-def remove_owned(path: Path, expected_id: tuple[int, int], *, require_empty: bool = False) -> None:
-    with _owned_handle(checked_local_path(path)) as (api, handle, details):
+def remove_owned(
+    path: Path, expected_id: tuple[int, int], *, require_empty: bool = False, expected_content: tuple[int, str] | None = None,
+) -> None:
+    with _owned_descriptor(checked_local_path(path), read_for_update=expected_content is not None) as (api, descriptor, details):
         if _identity(details, path) != expected_id or (require_empty and details.st_size):
             raise ValueError("削除前にファイル実体が変更されました")
+        _check_content(descriptor, details, expected_content)
+        handle = msvcrt.get_osfhandle(descriptor)
         disposition = wintypes.BOOL(True)
         if not api.SetFileInformationByHandle(handle, 4, ctypes.byref(disposition), ctypes.sizeof(disposition)):
             raise ctypes.WinError(ctypes.get_last_error())

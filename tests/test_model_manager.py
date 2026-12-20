@@ -83,6 +83,17 @@ def test_download_is_refused_without_explicit_permission_and_nothing_is_fetched(
     assert listing["large-v3"]["state"] == "failed" and "保留" in listing["large-v3"]["error"]
 
 
+def test_shutdown_before_worker_entry_skips_staging_and_build(tmp_path, settings):
+    secrets = _Secrets()
+    manager = _manager(tmp_path, settings, secrets=secrets, download_fn=lambda *a: pytest.fail("unexpected download"))
+    manager.runtime_builder_fn = lambda *a, **kw: pytest.fail("unexpected build")
+    manager.shutdown()
+    for name, run in (("large-v3", manager._run_download), (models.ALIGN_RUNTIME, manager._run_runtime_build)):
+        run(name, manager._register_cancel(name))
+        assert manager._jobs[name]["state"] == "cancelled"
+    assert not secrets.asked and not manager.models_dir.exists() and not manager.runtimes_dir.exists()
+
+
 def test_successful_download_publishes_a_manifest_and_marks_ready(tmp_path, settings, monkeypatch):
     _patch_whisper_hashes(monkeypatch, "large-v3")
     ready = []

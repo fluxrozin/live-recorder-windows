@@ -223,18 +223,34 @@ async function check(button) {
 }
 
 // ---------- 追加・編集・削除 ----------
-const SERVICE_BY_HOST = [[/^https?:\/\/(?:www\.|m\.)?tiktok\.com(?:[/?#]|$)/i, "tiktok", "TikTok"], [/^https?:\/\/twitcasting\.tv(?:[/?#]|$)/i, "twitcasting", "ツイキャス"]];
+const SERVICE_BY_HOST = [[/^https:\/\/(?:www\.)?instagram\.com\//i, "instagram", "Instagram Live"], [/^https?:\/\/(?:www\.|m\.)?tiktok\.com(?:[/?#]|$)/i, "tiktok", "TikTok"], [/^https?:\/\/twitcasting\.tv(?:[/?#]|$)/i, "twitcasting", "ツイキャス"]];
 function setupAdd() {
   const form = $("#add-form");
   if (!form) return;
+  const mon = $("#sa-mon"), rec = $("#sa-rec");
+  let previous = [mon.defaultChecked, rec.defaultChecked];
+  function syncService() {
+    const instagram = $("#sa-platform").value === "instagram";
+    if (instagram === !$("#sa-instagram").hidden) return;
+    $("#sa-instagram").hidden = !instagram;
+    $("#sa-hint").hidden = instagram;
+    mon.disabled = instagram && form.dataset.instagram !== "1";
+    if (instagram) {
+      previous = [mon.checked, rec.checked];
+      mon.checked = rec.checked = false;
+    } else {
+      [mon.checked, rec.checked] = previous;
+    }
+    rec.disabled = !mon.checked;
+  }
   $("#sa-id").addEventListener("input", (event) => {
     const note = $("#sa-detected");
     const hit = SERVICE_BY_HOST.find(([p]) => p.test(event.target.value.trim()));
     if (!hit) { note.textContent = ""; return; }
-    if ($("#sa-platform").value !== hit[1]) { $("#sa-platform").value = hit[1]; note.textContent = `URLからサービスを「${hit[2]}」に合わせました`; }
+    if ($("#sa-platform").value !== hit[1]) { $("#sa-platform").value = hit[1]; syncService(); note.textContent = `URLからサービスを「${hit[2]}」に合わせました`; }
     $("#sa-err").textContent = "";
   });
-  $("#sa-platform").addEventListener("change", () => { $("#sa-detected").textContent = ""; });
+  $("#sa-platform").addEventListener("change", () => { syncService(); $("#sa-detected").textContent = ""; });
   $("#sa-mon").addEventListener("change", (e) => { $("#sa-rec").disabled = !e.target.checked; });
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -250,6 +266,8 @@ function setupAdd() {
         if (result.ok) {
           $("#add-dialog").close("");
           form.reset();
+          previous = [mon.defaultChecked, rec.defaultChecked];
+          syncService();
           $("#sa-rec").disabled = !$("#sa-mon").checked;
           $("#sa-detected").textContent = "";
           toast(result.json?.reactivated ? "配信者を再有効化しました。以前の録画履歴は保持されています" : "配信者を追加しました");
@@ -268,6 +286,7 @@ function openEdit(button) {
   dialog.dataset.sid = id;
   $("#se-target").textContent = `${h.dataset.name}（IDは変更できません）`;
   $("#se-name").value = h.dataset.name;
+  $("#se-mon").disabled = h.dataset.platform === "instagram" && $("#add-form").dataset.instagram !== "1";
   $("#se-mon").checked = h.dataset.mon === "true";
   $("#se-rec").checked = h.dataset.rec === "true";
   $("#se-rec").disabled = !$("#se-mon").checked;

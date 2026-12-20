@@ -49,7 +49,126 @@ def _ok(payload, **headers):
     return httpx.Response(200, json=payload, headers=headers)
 
 
+@pytest.mark.parametrize("final", [False, True])
+@pytest.mark.parametrize("expired", [False, True])
+def test_comment_position_respects_shutdown(tmp_path, settings, monkeypatch, final, expired):
+    import sqlalchemy as sa
+
+    from live_recorder_windows.capture import Comment, _LinkedStop, save_comments
+    from live_recorder_windows.database import broadcasts, comments, open_database, sessions
+
+    engine = open_database(tmp_path / "comments.sqlite3", 1000)
+    outer = threading.Event()
+    linked = _LinkedStop(outer, threading.Event())
+    adapter = _adapter(tmp_path, settings, lambda _: pytest.fail("unexpected request"))
+    started = datetime.now(UTC)
+    try:
+        with engine.begin() as db:
+            bid = db.execute(broadcasts.insert().values(platform="twitcasting", account="loop_user",
+                                                       external_id="123456")).inserted_primary_key[0]
+            db.execute(sessions.insert().values(id="s", broadcast_id=bid, started_at=started.isoformat(),
+                                                recording_state="active", comment_state="active", comment_cursor="12"))
+        if final:
+            outer.end_reason = "manual_stop"
+            outer.set()
+
+        def page(movie, save, *args):
+            save([Comment("13", "saved", "test", started, started, is_anonymous=True)])
+            outer.comment_shutdown_deadline = time.monotonic() + 5
+            return "13", True, None
+
+        @sa.event.listens_for(engine, "after_cursor_execute")
+        def shorten(conn, cursor, sql, *args):
+            if expired and sql.startswith(("UPDATE sessions SET comment_cursor", "UPDATE comments SET anonymous_number")):
+                outer.comment_shutdown_deadline = time.monotonic()
+
+        monkeypatch.setattr(adapter, "_broadcast_ended", lambda *a, **kw: False)
+        monkeypatch.setattr(adapter, "_comment_pages", page)
+        try:
+            adapter.collect(_movie_b(), lambda events: save_comments(engine, "s", events, stop=outer),
+                            started, time.monotonic()+10, linked, engine=engine, session_id="s")
+        except TimeoutError:
+            assert expired
+        outer.comment_shutdown_deadline = time.monotonic() + 5
+        helper = twitcasting._HelperStop(linked, threading.Event())
+        if expired:
+            with pytest.raises(TimeoutError):
+                twitcasting.apply_anonymous_number(engine, "s", "13", 99, helper)
+        else:
+            assert twitcasting.apply_anonymous_number(engine, "s", "13", 99, helper) == 1
+        with engine.connect() as db:
+            assert db.execute(sa.select(comments.c.event_id, comments.c.anonymous_number)).one() == (
+                "13", None if expired else 99)
+            assert db.execute(sa.select(sessions.c.comment_saved, sessions.c.comment_cursor)).one() == (
+                1, "12" if expired else "13")
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("reason", ["manual_stop", "broadcast_ended"])
+@pytest.mark.parametrize("when", ["before", "during_gap"])
+def test_no_final_request_after_shutdown(tmp_path, settings, monkeypatch, reason, when):
+    from live_recorder_windows.capture import _LinkedStop
+
+    adapter = _adapter(tmp_path, settings, lambda _: pytest.fail("request after shutdown"))
+    outer = threading.Event()
+    outer.end_reason = reason
+    outer.set()
+    local = threading.Event()
+    local.set()
+
+    def shutdown(*args):
+        outer.comment_shutdown_deadline = time.monotonic() - 1
+
+    if when == "before":
+        shutdown()
+    else:
+        monkeypatch.setattr(twitcasting, "wait_twitcasting_api_gap", shutdown)
+    adapter.collect(_movie_b(), lambda _: 0, datetime.now(UTC), time.monotonic()+10, _LinkedStop(outer, local))
+    assert hasattr(outer, "comment_shutdown_deadline")
+
+
 # ---------------------------------------------------------------- 応答の解釈
+
+
+@pytest.mark.parametrize("phase", ["reserve", "resolve", "receive", "save"])
+def test_anonymous_helper_stops_before_next_step(settings, monkeypatch, phase):
+    stop = threading.Event()
+    steps = []
+
+    def step(name):
+        steps.append(name)
+        if name == phase:
+            stop.set()
+
+    class Ledger:
+        def reserve(self, *args, **kwargs):
+            step("reserve")
+
+    class Connection:
+        async def __aenter__(self):
+            step("connect")
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def recv(self):
+            step("receive")
+            if steps.count("receive") > 1:
+                raise RuntimeError("unexpected retry")
+            return [{"id": 1, "isAnonymous": True, "author": {"name": "匿名コメント#42"}}] * 2
+
+    def resolve(_):
+        step("resolve")
+        return "local"
+
+    monkeypatch.setattr(twitcasting, "apply_anonymous_number", lambda *_: step("save"))
+    twitcasting.run_anonymous_ws_helper(None, "s", "1", None, settings, stop, budget=Ledger(),
+                                        resolve_fn=resolve, connect_fn=lambda _: Connection(), max_attempts=0)
+    order = ["reserve", "resolve", "connect", "receive", "save"]
+    assert steps == order[:order.index(phase) + 1]
+    assert not any(t.name == "tc-anon" for t in threading.enumerate())
 
 
 def test_current_live_parsing_accepts_only_confirmed_public_live():

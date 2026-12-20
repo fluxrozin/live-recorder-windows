@@ -7,6 +7,7 @@ import re
 import unicodedata
 from datetime import UTC, datetime
 from urllib.parse import unquote, urlsplit
+from uuid import uuid4
 
 import sqlalchemy as sa
 
@@ -18,6 +19,7 @@ TIKTOK_ID = re.compile(r"[A-Za-z0-9_.]{2,24}", re.ASCII)
 TWITCASTING_ID = re.compile(r"(?:[A-Za-z0-9_]{1,50}|[A-Za-z0-9_]{1,16}:[A-Za-z0-9_.-]{1,50})", re.ASCII)
 FIXTURE_URL = re.compile(r"hls://http://127\.0\.0\.1:[1-9][0-9]{0,4}/[A-Za-z0-9_./-]{1,100}\.m3u8", re.ASCII)
 TIKTOK_HOSTS = {"tiktok.com", "www.tiktok.com", "m.tiktok.com"}
+INSTAGRAM_HOSTS = {"www.instagram.com", "instagram.com"}
 TWITCASTING_HOSTS = {"twitcasting.tv"}
 ORDER_REV_KEY = "streamer_order_revision"
 AVATAR_COLORS = ("#1f4b99", "#0f6b4c", "#7a3e12", "#6b1d4a", "#1d4e5f", "#3f3a8c", "#5c3b16", "#14362b")
@@ -101,6 +103,11 @@ def _validate_twitcasting_id(candidate: str) -> str:
 
 
 def validate_account(platform: str, candidate: str) -> str:
+    if platform == "instagram":
+        if (not re.fullmatch(r"[a-zA-Z0-9_.]{1,30}", candidate) or ".." in candidate
+                or candidate.startswith(".") or candidate.endswith(".") or candidate.lower().endswith(".mpd")):
+            raise StreamerError(422, "Instagramのユーザー名は英数字・下線・ドットの1〜30文字で指定してください")
+        return candidate.lower()
     if platform == "tiktok":
         return _validate_tiktok_id(candidate)
     if platform == "twitcasting":
@@ -126,9 +133,16 @@ def _parse_https_url(text: str, allowed_hosts: set[str]):
 
 def parse_streamer_input(platform: str, raw: str) -> tuple[str, str]:
     """プラットフォーム指定＋IDまたはURLを検証し (platform, normalized_id) を返す。"""
-    if platform not in {"tiktok", "twitcasting"}:
-        raise StreamerError(422, "対応プラットフォームは tiktok または twitcasting です", {"platform": "未対応のサービスです"})
+    if not isinstance(platform, str) or platform not in {"tiktok", "twitcasting", "instagram"}:
+        raise StreamerError(422, "未対応のサービスです", {"platform": "未対応のサービスです"})
     text = _check_raw_input(raw)
+    if platform == "instagram":
+        if "://" not in text:
+            return platform, validate_account(platform, text.removeprefix("@"))
+        match = re.fullmatch(r"https://(?i:(?:www\.)?instagram\.com)/([^/]+)(?:/live)?/?", text)
+        if not match or match[1].lower() in {"p", "reel", "reels", "stories", "explore", "accounts", "direct"}:
+            raise StreamerError(422, "InstagramのプロフィールURLまたはライブ視聴URLを指定してください")
+        return platform, validate_account(platform, match[1])
     if "://" in text:
         host = (urlsplit(text).hostname or "").lower()
         other = {"tiktok": ("twitcasting", TWITCASTING_HOSTS, "ツイキャス"), "twitcasting": ("tiktok", TIKTOK_HOSTS, "TikTok")}[platform]
@@ -172,22 +186,31 @@ def parse_instant_url(raw: str, *, dedicated: bool) -> tuple[str, str, str]:
     original = raw.strip()
     if not original or len(original) > MAX_INPUT_LEN or _has_control(original) or "\\" in original:
         raise StreamerError(422, "入力形式が不正です")
-    text = _check_raw_input(_drop_instant_query(original))
+    try:
+        text = _drop_instant_query(original)
+        parts = urlsplit(text)
+    except ValueError:
+        raise StreamerError(422, "視聴URLの形式が不正です") from None
+    text = _check_raw_input(text)
     if FIXTURE_URL.fullmatch(text):
         if not dedicated:
             raise StreamerError(422, "このURLは専用試験対象でのみ受け付けます")
         return "fixture", "loopback", text
     if not text.startswith("https://"):
-        raise StreamerError(422, "対応するURLは TikTok LIVE または ツイキャス のHTTPS視聴URLです")
-    parts = urlsplit(text)
+        raise StreamerError(422, "対応するURLは TikTok LIVE、ツイキャス または Instagram Live のHTTPS視聴URLです")
     host = (parts.hostname or "").lower()
+    if host in INSTAGRAM_HOSTS:
+        if not re.fullmatch(r"/[^/]+/live/?", parts.path) or "#" in original:
+            raise StreamerError(422, "Instagram Liveの視聴URL（/ユーザー名/live/）を指定してください")
+        _, nid = parse_streamer_input("instagram", text)
+        return "instagram", nid, canonical_watch_url("instagram", nid)
     if host in TIKTOK_HOSTS:
         _, nid = parse_streamer_input("tiktok", text)
         return "tiktok", nid, f"https://www.tiktok.com/@{nid}/live"
     if host in TWITCASTING_HOSTS:
         _, nid = parse_streamer_input("twitcasting", text)
         return "twitcasting", nid, f"https://twitcasting.tv/{nid}"
-    raise StreamerError(422, "対応するURLは TikTok LIVE（tiktok.com/@ID/live）または ツイキャス（twitcasting.tv/ID）です")
+    raise StreamerError(422, "対応するURLは TikTok LIVE（tiktok.com/@ID/live）、ツイキャス または Instagram Live（instagram.com/ユーザー名/live/）です")
 
 
 def canonical_watch_url(platform: str, normalized_id: str) -> str:
@@ -195,6 +218,8 @@ def canonical_watch_url(platform: str, normalized_id: str) -> str:
         return f"https://www.tiktok.com/@{normalized_id}/live"
     if platform == "twitcasting":
         return f"https://twitcasting.tv/{normalized_id}"
+    if platform == "instagram":
+        return f"https://www.instagram.com/{normalized_id}/live/"
     raise ValueError(f"unsupported platform: {platform}")
 
 
@@ -284,7 +309,7 @@ def create_streamer(
     name = validate_display_name(display_name, nid)
     key = make_search_key(nid, name)
     now = datetime.now(UTC).isoformat()
-    state = "OFFLINE" if monitoring_enabled else "DISABLED"
+    state = ("UNKNOWN" if plat == "instagram" else "OFFLINE") if monitoring_enabled else "DISABLED"
     with engine.begin() as connection:
         existing = connection.execute(
             sa.select(streamers).where(streamers.c.platform == plat, streamers.c.normalized_id == nid)
@@ -316,9 +341,25 @@ def create_streamer(
     return data
 
 
+def _watch_key(account):
+    return "ig-watch:" + hashlib.sha256(account.encode()).hexdigest()
+
+
+def instagram_watch_epoch(engine, account):
+    with engine.connect() as connection:
+        return connection.scalar(sa.select(app_state.c.value).where(app_state.c.key == _watch_key(account))) or ""
+
+
+def _invalidate_instagram_watch(connection, row):
+    if row.platform == "instagram":
+        # OFF と同じトランザクションで旧通知を無効化。表示名・録画設定の変更は対象外。
+        connection.execute(app_state.insert().prefix_with("OR REPLACE").values(
+            key=_watch_key(row.normalized_id), value=uuid4().hex))
+
+
 def update_streamer(
     engine, streamer_id: int, *, display_name: str | None = None,
-    monitoring_enabled: bool | None = None, recording_enabled: bool | None = None,
+    monitoring_enabled: bool | None = None, recording_enabled: bool | None = None, instagram_enabled: bool = False,
 ) -> tuple[dict, bool]:
     """配信者を更新する。監視OFF時の自動録画単独変更を拒否する。戻り値: (row_dict, stop_auto_needed)。"""
     if monitoring_enabled is not None and type(monitoring_enabled) is not bool:
@@ -334,6 +375,8 @@ def update_streamer(
         ).first()
         if row is None:
             raise StreamerError(404, "対象の配信者が見つかりません")
+        if row.platform == "instagram" and not instagram_enabled and (monitoring_enabled or recording_enabled):
+            raise StreamerError(409, "Instagram Liveの監視・自動録画は現在無効です")
         final_monitoring = row.monitoring_enabled if monitoring_enabled is None else monitoring_enabled
         # 監視OFF時の自動録画単独変更を拒否（編集フォームで監視ONと同時に変更する場合は最終値で許可）
         if not final_monitoring and recording_enabled is not None and recording_enabled != row.recording_enabled:
@@ -348,13 +391,21 @@ def update_streamer(
             "updated_at": now,
         }
         if not final_monitoring:
+            if row.monitoring_enabled:
+                _invalidate_instagram_watch(connection, row)
             values["monitor_state"] = "DISABLED"
         elif row.monitor_state == "DISABLED":
-            values["monitor_state"] = "OFFLINE"
+            values["monitor_state"] = "UNKNOWN" if row.platform == "instagram" else "OFFLINE"
         connection.execute(streamers.update().where(streamers.c.id == streamer_id).values(**values))
         updated = connection.execute(sa.select(streamers).where(streamers.c.id == streamer_id)).first()
     stop_auto = (row.monitoring_enabled and row.recording_enabled) and not (final_monitoring and final_recording)
-    return dict(updated._mapping), stop_auto
+    result = dict(updated._mapping)
+    if row.platform == "instagram" and final_monitoring and (
+        not row.monitoring_enabled or (final_recording and not row.recording_enabled)
+    ):
+        # Webへの内部通知用。同じ値を再送する表示名編集とは、更新取引内の旧設定で区別する。
+        result["_watch_started"] = True
+    return result, stop_auto
 
 
 def archive_streamer(engine, streamer_id: int) -> tuple[dict, int]:
@@ -368,6 +419,7 @@ def archive_streamer(engine, streamer_id: int) -> tuple[dict, int]:
         ).first()
         if row is None:
             raise StreamerError(404, "対象の配信者が見つかりません")
+        _invalidate_instagram_watch(connection, row)
         connection.execute(streamers.update().where(streamers.c.id == streamer_id).values(
             monitoring_enabled=False, monitor_state="DISABLED", archived_at=now, sort_order=None, updated_at=now,
         ))
@@ -405,7 +457,7 @@ def list_streamers(
     monitoring: str | None = None, query: str | None = None,
 ) -> tuple[list[dict], int]:
     stmt = sa.select(streamers).where(streamers.c.registered.is_(True), streamers.c.archived_at.is_(None))
-    if platform in {"tiktok", "twitcasting"}:
+    if platform in {"tiktok", "twitcasting", "instagram"}:
         stmt = stmt.where(streamers.c.platform == platform)
     if monitoring == "on":
         stmt = stmt.where(streamers.c.monitoring_enabled.is_(True))

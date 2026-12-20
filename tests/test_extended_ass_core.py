@@ -6,6 +6,7 @@ import hashlib
 import json
 import struct
 import wave
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -712,17 +713,7 @@ def test_extended_ass_subprocess_runs_below_normal_priority(tmp_path, monkeypatc
         def poll(self):
             return 0
 
-    class FakeJob:
-        handle = None
-
-        def attach(self, _proc):
-            pass
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(subtitles_mod.subprocess, "Popen", FakeProc)
-    monkeypatch.setattr(subtitles_mod, "Job", FakeJob)
+    monkeypatch.setattr(subtitles_mod.Job, "worker", lambda *a, **kw: nullcontext(FakeProc(*a, **kw)))
     fake_self = SimpleNamespace(
         work_dir=str(tmp_path),
         settings={"recording": {"ffmpeg": {"log_level": "error"}}},
@@ -832,17 +823,7 @@ def test_extended_ass_external_samples_use_slice_extraction_without_full_decode(
         def poll(self):
             return 0
 
-    class FakeJob:
-        handle = None
-
-        def attach(self, _proc):
-            pass
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(subtitles_mod.subprocess, "Popen", FakeProc)
-    monkeypatch.setattr(subtitles_mod, "Job", FakeJob)
+    monkeypatch.setattr(subtitles_mod.Job, "worker", lambda *a, **kw: nullcontext(FakeProc(*a, **kw)))
     fake_self = SimpleNamespace(
         work_dir=str(tmp_path),
         settings={"recording": {"ffmpeg": {"log_level": "error"}}},
@@ -892,17 +873,7 @@ def test_speech_worker_subprocess_runs_below_normal_priority(tmp_path, monkeypat
         def poll(self):
             return 0
 
-    class FakeJob:
-        handle = None
-
-        def attach(self, _proc):
-            pass
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(subtitles_mod.subprocess, "Popen", FakeProc)
-    monkeypatch.setattr(subtitles_mod, "Job", FakeJob)
+    monkeypatch.setattr(subtitles_mod.Job, "worker", lambda *a, **kw: nullcontext(FakeProc(*a, **kw)))
     fake_self = SimpleNamespace(
         work_dir=str(tmp_path),
         models=SimpleNamespace(is_ready=lambda _m: True, model_path=lambda _m: tmp_path / "model"),

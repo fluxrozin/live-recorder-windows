@@ -5,6 +5,7 @@
 {% macro cell_badge(c) %}{{ ui.badge(TONE.get(c.cls, "idle"), c.text) }}{% if c.note %}<small class="w">{{ c.note }}</small>{% endif %}{% endmacro %}
 {% set FLOW = {"ok": "done", "ext": "done", "run": "run", "rec": "run", "part": "attn", "fail": "fail", "none": "na"} %}{% set MARK = {"done": "✓", "attn": "!", "fail": "×"} %}
 <section class="card flow" aria-label="工程と次の操作">
+  {% if s.platform == "instagram" %}<p class="note">Instagram Live のホスト　@{{ s.account }}</p>{% endif %}
   {% if flow %}<ol class="fsb" aria-label="工程">{% for st in flow %}{% set look = "wait" if st.waiting else FLOW.get(st.code, "na") %}
     <li class="{{ 'w' if look in ('attn', 'fail') }}" title="{{ st.tip }}"><span class="g {{ look }}{{ ' ext' if st.code == 'ext' }}" aria-hidden="true">{{ MARK.get(look, "") }}</span><b>{{ st.name }}</b><small>{{ st.label }}</small></li>{% endfor %}</ol>{% endif %}
   {% set n = s.next_action %}

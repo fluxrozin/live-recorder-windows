@@ -20,7 +20,10 @@ from live_recorder_windows.monitor import Broadcast
 from live_recorder_windows.recorder import Active, Events, Recorder, Rejected
 from live_recorder_windows.twitcasting import _HelperStop
 
-_RUNTIME = {"recording_shutdown_timeout_seconds": 1, "force_stop_boundary_seconds": 1, "disable_scheduler": False}
+_RUNTIME = {
+    "recording_shutdown_timeout_seconds": 1, "comment_shutdown_timeout_seconds": 1,
+    "force_stop_boundary_seconds": 1, "disable_scheduler": False,
+}
 
 
 def _recorder() -> Recorder:
@@ -37,8 +40,11 @@ def test_shutdown_closes_admission_for_instant_and_auto_and_reports_unreclaimed(
     item.thread = threading.Thread(target=release.wait, daemon=True)
     item.thread.start()
     recorder.active[item.id] = item
-    assert recorder.shutdown(0.05) == 1  # 期限内に回収できなかった数
-    release.set()
+    try:
+        assert recorder.shutdown(0.05) == 1  # 期限内に回収できなかった数
+    finally:
+        release.set()
+        item.thread.join(2)
     ok, reason = recorder.availability()
     assert not ok and "停止処理中" in reason
     with pytest.raises(Rejected) as refused:

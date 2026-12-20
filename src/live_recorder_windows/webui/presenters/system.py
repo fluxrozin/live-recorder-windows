@@ -49,7 +49,7 @@ async def overview(web) -> dict:
         web.diagnostic_snapshot(), asyncio.to_thread(web._resource_sample), web.dashboard_diagnostics(),
     )
     sys = await asyncio.to_thread(web.system_model)
-    capacity = web.capacity()
+    capacity = await asyncio.to_thread(web.capacity)
     backup = await asyncio.to_thread(web.backup_model)
     migration_pending = await asyncio.to_thread(service.migrator.pending)
     ext_models = [m for m in sys["models"] if m.get("purpose") == "extended_ass"]
@@ -68,4 +68,4 @@ async def overview(web) -> dict:
 
 async def meters_only(web) -> list[dict]:
     resources = await asyncio.to_thread(web._resource_sample)
-    return meters(web, resources, web.capacity())
+    return meters(web, resources, await asyncio.to_thread(web.capacity))

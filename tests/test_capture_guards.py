@@ -225,6 +225,23 @@ def test_track_recheck_respects_remaining_attempts_and_manual_stop(env, monkeypa
         assert conn.scalar(sa.select(retry_budgets.c.consumed)) == 0
 
 
+@pytest.mark.parametrize("platform", ["instagram", "tiktok", "twitcasting"])
+def test_unconfirmed_instant_recovery(env, platform):
+    engine, settings, root = env
+    recorder = Recorder(None, settings, engine, root, {}, Events())
+    with engine.begin() as db:
+        bid = db.execute(broadcasts.insert().values(
+            platform=platform, account="loop_user", external_id="700", title="test")).inserted_primary_key[0]
+        db.execute(sessions.insert().values(
+            id="pending", broadcast_id=bid, started_at=datetime.now(UTC).isoformat(),
+            recording_state="active", comment_state="active", mode="instant"))
+    assert recorder.close_open_session("pending", reason="ended_unconfirmed", unconfirmed=True)
+    with engine.connect() as db:
+        assert db.execute(sessions.select()).one().ended_unconfirmed
+        reason = db.scalar(sa.select(broadcasts.c.auto_suppressed_reason))
+        assert reason == ("ended_unconfirmed" if platform == "instagram" else None)
+
+
 def test_other_open_sessions_of_the_same_streamer_are_closed_as_unconfirmed(env, monkeypatch):
     engine, _s, _r = env
     now = datetime.now(UTC).isoformat()

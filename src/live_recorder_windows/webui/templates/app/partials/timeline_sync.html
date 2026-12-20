@@ -1,6 +1,6 @@
 {# 時刻補正の根拠：時刻基準・保存済みの補正・ファイル外と受信時刻の件数・時間の飛び・書込差。 #}
 {% set seg = segment %}
-{% set METHOD = {"first_write_observed": "書込み開始基準", "first_write_plus_preroll_trim": "配信前映像を除いた時刻基準", "first_write_observed_head_burst_measured": "書込み開始基準（録画先頭のまとめ取得を実測補正）", "first_write_plus_preroll_trim_head_burst_measured": "配信前映像を除いた時刻基準（録画先頭のまとめ取得を実測補正）"} %}
+{% set METHOD = {"dash_segment_time": "DASHの先頭映像区間の推定開始時刻", "dash_segment_time_head_burst_measured": "DASHの先頭映像区間（まとめ取得を実測補正）", "first_write_observed": "書込み開始基準", "first_write_plus_preroll_trim": "配信前映像を除いた時刻基準", "first_write_observed_head_burst_measured": "書込み開始基準（録画先頭のまとめ取得を実測補正）", "first_write_plus_preroll_trim_head_burst_measured": "配信前映像を除いた時刻基準（録画先頭のまとめ取得を実測補正）"} %}
 <dl class="kvl">
   <dt>時刻基準</dt><dd>{{ METHOD.get(seg.sync_method, "未確認") }}{% if seg.head_lead_ms %}（媒体0秒を最初の書込より <span class="num">{{ "%.1f"|format(seg.head_lead_ms / 1000) }}秒</span> 前に置いています）{% endif %}</dd>
   <dt>保存済み</dt><dd class="num">{{ saved_offset|num }} ms</dd>

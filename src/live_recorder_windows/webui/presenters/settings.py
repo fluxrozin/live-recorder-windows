@@ -111,6 +111,12 @@ def model(web) -> dict:
             })
         categories.append({"index": index, "id": f"cat-{index}", "name": name, "rows": rows})
     secrets = [_secret(item, False) for item in web.secret_states(LABELS)]
+    if getattr(web, "instagram_credentials", None):
+        for ref, (name, label) in web.instagram_credentials.items():
+            secrets.append(_secret({"ref": ref, "label": f"Instagram Live（{label}）",
+                                    "state": web.service.secrets.state(name)}, False))
     speech_secrets = [_secret(item, True) for item in web.secret_states(SPEECH_LABELS)]
     return {"revision": found["revision"], "categories": categories, "field_count": len(found["rows"]),
+            "trial": web.preparation.status() if getattr(web, "preparation", None) else None,
+            "trial_targets": web.preparation.targets() if getattr(web, "preparation", None) else [],
             "secrets": secrets + speech_secrets}

@@ -1,0 +1,209 @@
+"""専用Webの架空試験許可。世代はプロセス内だけで有効。実送信用 Grant を生成しない。"""
+
+import re
+import threading
+import time
+from uuid import uuid4
+
+from .database import streamers
+from .external import ExternalHeld
+from .instagram_trial import TRIAL_SECONDS, LedgerUnavailable, ReauthRequired
+from .recorder import Rejected
+from .runtime import Busy
+
+USER = "LIVE_RECORDER_INSTAGRAM_TEST_USER"
+PASSWORD = "LIVE_RECORDER_INSTAGRAM_TEST_PASSWORD"
+CREDENTIALS = {"instagram_user": (USER, "試験専用・架空のユーザー名"),
+               "instagram_password": (PASSWORD, "試験専用・架空のパスワード")}
+
+TEXT = {
+    "unset": "未発行",
+    "issued": "発行済み（未使用）",
+    "authenticating": "認証中です。許可を取り消すことができます。",
+    "active": "試験中（ローカルのみ）",
+    "two_factor": "二段階認証が必要です。架空の確認コードを入力してください。",
+    "challenge": "追加認証が必要です。承認の試験応答を準備してから再認証してください。",
+    "reauth": "認証を確認できません。設定を確認し、再認証してください。",
+    "revoked": "取消済み",
+    "revoke_failed": "取得を停止しました。取消を台帳に保存できません。もう一度許可を取り消してください。",
+    "expired": "期限切れ",
+    "unavailable": "試験状態を確認できません。再確認するか、許可を取り消してください。",
+    "stopped": "試験終了。再開には残枠の確認と専用環境の再起動が必要です。",
+    "reclaiming": "試験終了。録画子と試験枠の回収を確認しています。",
+}
+
+
+class Preparation:
+    def __init__(self, service, viewer):
+        self.service = service
+        self.viewer = viewer
+        self.lock = threading.RLock()
+        self.revision = uuid4().hex
+        self._closing_revision = uuid4().hex
+        self._closed_revision = uuid4().hex
+        self.state = "unset"
+        self.account = ""
+        self.deadline = self.mono = 0
+        self.viewer_id = None
+        self.host_id = None
+
+    def targets(self):
+        with self.service.engine.connect() as db:
+            return list(db.scalars(streamers.select().with_only_columns(streamers.c.normalized_id).where(
+                streamers.c.platform == "instagram", streamers.c.registered.is_(True),
+                streamers.c.archived_at.is_(None)).order_by(streamers.c.normalized_id)))
+
+    def _set(self, state):
+        self.revision = uuid4().hex
+        self.state = state
+
+    def cancel(self, state="revoked"):
+        with self.lock:
+            self._set(state if self.account else "unset")
+            if self.viewer:
+                self.viewer.blocked = "instagram_revoked"
+                try:
+                    if trial := self.viewer.trial:
+                        self.viewer.suspend()
+                        trial.restrict(trial.started)
+                except ExternalHeld:
+                    self._set("revoke_failed")
+                    raise Rejected(503, TEXT[self.state]) from None
+                finally:
+                    self.viewer.invalidate_login()
+                    if self.viewer.trial:
+                        self.viewer.on_denied(None, self.viewer.blocked)
+
+    def archived(self, account):
+        with self.lock:
+            if self.account == account:
+                self.cancel()
+
+    def status(self):
+        # GET は状態の投影だけ。期限は各送信境界でも独立に適用する。
+        with self.lock:
+            state = self.state
+            if (not (self.viewer and self.viewer.shutting_down)
+                    and state in {"issued", "active", "authenticating", "challenge", "two_factor", "reauth"}):
+                if time.time() >= self.deadline or time.monotonic() >= self.mono:
+                    state = "expired"
+                elif self.account not in self.targets():
+                    state = "revoked"
+                elif state != "authenticating" and self.viewer and (trial := self.viewer.trial):
+                    if state == "active" and self.viewer.blocked == "instagram_expired":
+                        state = "reauth"
+                    try:
+                        trial.check()
+                    except ReauthRequired:
+                        # 追加承認の案内と旧世代の送信禁止は両立する。
+                        if state != "challenge":
+                            state = "reauth"
+                    except LedgerUnavailable:
+                        state = "unavailable"
+                    except ExternalHeld:
+                        state = "stopped"
+            # 台帳や対象の読取中に閉鎖・回収が進む。閉鎖確認後に旧状態と混ぜない。
+            trial = self.viewer and self.viewer.trial
+            revision = self.revision
+            can_issue = not trial and state != "issued"
+            if self.viewer and self.viewer.shutting_down:
+                pending = self.viewer.trial is not None
+                state = "reclaiming" if pending else "stopped"
+                revision = self._closing_revision if pending else self._closed_revision
+                can_issue = False
+            return {"revision": revision, "state": state, "message": TEXT[state],
+                    "account": self.account, "deadline": self.deadline,
+                    "can_issue": can_issue,
+                    "replay": bool(self.viewer)}
+
+    def act(self, body):
+        with self.lock:
+            if (self.viewer and self.viewer.shutting_down) or body.get("revision") != self.revision:
+                raise Rejected(409, "試験状態が変わりました。最新の状態を確認してください")
+            action = body.get("action")
+            keys = set(body) - {"action", "revision"}
+            if action == "revoke" and not keys:
+                self.cancel()
+                return self.status()
+            state = self.status()["state"]
+            if action == "issue" and keys == {"account", "host_id", "viewer_id", "confirmed"}:
+                self.issue(body)
+                return self.status()
+            elif self.viewer and ((action == "start" and state == "issued" and not keys)
+                                  or (action == "reauth" and state in {"challenge", "reauth"} and not keys)
+                                  or (action == "verify" and state == "two_factor" and keys == {"code"})):
+                if action == "reauth" and self.service.recorder.has_active_recordings():
+                    raise Rejected(409, "録画停止処理の完了後に再認証してください")
+                code = body.get("code", "")
+                if action == "verify" and (not isinstance(code, str) or not re.fullmatch("[0-9]{6,8}", code)):
+                    raise Rejected(422, "確認コードは半角数字6〜8桁で入力してください")
+                # 同じ画面からの取消だけを受け付け、認証要求の再送を拒否する。
+                revision = self.revision
+                self.state = "authenticating"
+                try:
+                    self.service.target.check_owner()
+                    if action == "start":
+                        if self.viewer.hosts != {self.account: self.host_id}:
+                            self._set("stopped")
+                            raise Rejected(409, "試験対象が変わりました")
+                        self.viewer.expires = self.deadline
+                        self.viewer.viewer_id = self.viewer_id
+                        trial = self.viewer.acquire(mono_limit=self.mono)
+                        self.deadline = trial.expires
+                        self.mono = min(self.mono, trial.until_mono)
+                except LedgerUnavailable:
+                    # 取得前なら利用者の開始操作から、取得済みなら明示再認証から再開する。
+                    self._set("reauth" if self.viewer.trial else "issued")
+                    return {**self.status(), "state": "unavailable", "message": TEXT["unavailable"]}
+                except (Busy, ExternalHeld, ValueError, OSError):
+                    self._set("stopped")
+                    raise Rejected(409, "試験環境・期限・残枠を確認できません") from None
+            else:
+                raise Rejected(409, "現在の状態ではこの試験操作を実行できません")
+
+        # SDKを待つ間は取消・認証情報変更・対象削除を妨げない。
+        try:
+            result = self.viewer.authenticate(code)
+        except LedgerUnavailable:
+            # コードを送信済みか判断できない。古い手続きを再送しない。
+            self.viewer.invalidate_login()
+            result = "reauth"
+        except ExternalHeld:
+            result = "stopped"
+        with self.lock:
+            if self.revision != revision or self.status()["state"] != "authenticating":
+                self.viewer.discard_login()
+                raise Rejected(409, "試験許可が無効になりました")
+            if result == "active":
+                try:
+                    self.viewer.activate_login(self.account)
+                except LedgerUnavailable:
+                    self.viewer.discard_login()
+                    result = "reauth"
+                except ExternalHeld:
+                    self.viewer.discard_login()
+                    result = "stopped"
+            self._set(result)
+            return self.status()
+
+    def issue(self, body):
+        account = body["account"]
+        if not self.status()["can_issue"] or body["confirmed"] is not True or account not in self.targets():
+            raise Rejected(409, "登録済みのホストとローカル試験の許可を確認してください")
+        if not all(isinstance(body[k], str) and re.fullmatch("[1-9][0-9]{0,39}", body[k])
+                   for k in ("host_id", "viewer_id")):
+            raise Rejected(422, "視聴者とホストのIDは正の整数で入力してください")
+        if self.viewer and self.viewer.hosts != {account: body["host_id"]}:
+            raise Rejected(409, "試験用のホストと一致しません")
+        self.service.target.check_owner()
+        secrets = self.service.secrets
+        if not secrets.activate_instagram_test():
+            raise Rejected(409, "専用の架空ユーザー名とパスワードを登録してください")
+        self.account = account
+        self.viewer_id = body["viewer_id"]
+        self.host_id = body["host_id"]
+        self.deadline = time.time() + TRIAL_SECONDS
+        if self.viewer:
+            self.deadline = min(self.deadline, self.viewer.expires)
+        self.mono = time.monotonic() + self.deadline - time.time()
+        self._set("issued")

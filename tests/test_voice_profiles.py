@@ -177,6 +177,21 @@ def _start_automatic(env, monkeypatch, *, count=10, gap=65_000):
     return _segment_row(engine)
 
 
+def test_shutdown_during_automatic_ass_admission_keeps_standard(env, monkeypatch):
+    pipe = env[0].subtitles
+    snapshot = pipe._extended_ass_snapshot
+
+    def interrupt(*args):
+        pipe.request_stop()
+        return snapshot(*args)
+
+    monkeypatch.setattr(pipe, "_extended_ass_snapshot", interrupt)
+    row = _start_automatic(env, monkeypatch)
+    assert pipe._stop.is_set() and not pipe._queued
+    assert (row.ass_state, row.ass_attempt_kind, row.ass_kind) == ("completed", "standard", "standard")
+    assert Path(row.ass_path).is_file()
+
+
 def test_default_automatic_publish_and_manual_redo(env, monkeypatch):
     service, engine, *_ = env
     row = _start_automatic(env, monkeypatch)

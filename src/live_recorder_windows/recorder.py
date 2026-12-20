@@ -6,6 +6,7 @@ import asyncio
 import logging
 import re
 import shutil
+import subprocess
 import threading
 import time
 from collections import OrderedDict, deque
@@ -19,6 +20,7 @@ import sqlalchemy as sa
 from . import health
 from .capture import (
     Broadcast,
+    BroadcastIdentityConflict,
     Comment,
     _finish_open_session,
     converge_comment_state,
@@ -149,7 +151,7 @@ class CommentSegmentCache:
 
 INSTANT_SECONDS = 24 * 3600
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{8,64}", re.ASCII)
-SERVICE_LABEL = {"twitcasting": "ツイキャス", "tiktok": "TikTok", "fixture": "ローカル試験入力"}
+SERVICE_LABEL = {"instagram": "Instagram Live", "twitcasting": "ツイキャス", "tiktok": "TikTok", "fixture": "ローカル試験入力"}
 MODE_LABEL = {"instant": "手動", "auto": "自動"}
 
 
@@ -236,20 +238,32 @@ class Active:
     ended_unconfirmed: bool = False
     orphan_candidate: bool = False
     initial_broadcast: Broadcast | None = None
+    instagram_generation: str | None = None
+    instagram_watch: tuple[str, bool] | None = None
 
 
 class Recorder:
     def __init__(
         self, target, settings, engine, recording: Path, secrets, events: Events, *,
-        on_converged=None, allow_external: bool = False, tiktok_http_client=None,
+        on_converged=None, allow_external: bool = False, tiktok_http_client=None, instagram=None,
     ):
         self.target, self.settings, self.engine = target, settings, engine
         self.recording, self.secrets, self.events = recording, secrets, events
         self.on_converged = on_converged
         self.on_activity_changed = None
         self.allow_external = allow_external
+        self.instagram = instagram
+        if instagram is not None:
+            if allow_external or not target.dedicated:
+                raise ValueError("Instagramの試験は外部接続を無効にした専用環境に限ります")
+            instagram.bind(target, secrets, self._instagram_denied, engine=engine)
         self.tiktok_http_client = tiktok_http_client
         self.active: dict[str, Active] = {}
+        # 予約を解放しても健全性記録・通知中のスレッドは停止時の回収対象。
+        self._finishing: dict[threading.Thread, threading.Event] = {}
+        self._finishing_instagram = 0
+        self._flv_lock = threading.Lock()
+        self._flv_probes: dict[threading.Thread, threading.Event] = {}
         self.requests: dict[str, dict] = {}
         self.failures: deque[dict] = deque(maxlen=20)
         self.lock = threading.RLock()
@@ -257,7 +271,14 @@ class Recorder:
         self._uncertain: dict[tuple[str, str], dict] = {}
         self.auto_holds: dict[tuple[str, str], str] = {}
         self.ticker_stop = threading.Event()
+        self.ticker_thread = None
+        self._deadline_lock = threading.Lock()
+        self._stop_deadline = float("inf")
+        self._comment_deadline = float("inf")
+        self._stop_signals = set()
+        self._late_comments = set()
         self.admission_closed = False
+        self._close_after_recording = False
         self.notices = None  # トレイ通知（server が Notices を渡す）
         self._started_noticed: set[str] = set()
         self._comment_segments = CommentSegmentCache()
@@ -350,7 +371,8 @@ class Recorder:
         return True
 
     def start_ticker(self) -> None:
-        threading.Thread(target=self._tick, name="metrics", daemon=True).start()
+        self.ticker_thread = threading.Thread(target=self._tick, name="metrics", daemon=True)
+        self.ticker_thread.start()
 
     def _reset_live_changes(self) -> None:
         self._live_badges: set[tuple] = set()
@@ -449,16 +471,76 @@ class Recorder:
             detail = stored_reason_label(redact_diagnostic(row.comment_end_reason or "comment_failed"))[:120]
             self.notices.add("comment_failed", "コメントを取得できませんでした", f"{label}　{detail}", key=f"comment_failed:{item.id}")
 
+    def _start_flv_probe(self, thread: threading.Thread, cancel: threading.Event) -> bool:
+        # 起動と停止時の一覧確定を直列化する。録画のDB待ちや停止通知とは排他を分ける。
+        with self._flv_lock:
+            if self.admission_closed:
+                return False
+            self._flv_probes = {t: event for t, event in self._flv_probes.items() if t.is_alive()}
+            thread.start()
+            self._flv_probes[thread] = cancel
+            return True
+
+    def cancel_flv_probes(self) -> list[threading.Thread]:
+        # 受付閉鎖後。録画の予約や媒体の解放後も、通信から戻るまで管理プロセスが回収する。
+        with self._flv_lock:
+            for cancel in self._flv_probes.values():
+                cancel.set()
+            return list(self._flv_probes)
+
+    def _signal_shutdown(self, signal: threading.Event) -> None:
+        # _deadline_lock 内。手動停止などがDBを待っていても、取得側を先に起こす。
+        signal.shutdown_deadline = self._stop_deadline
+        signal.comment_shutdown_deadline = self._comment_deadline
+        if not signal.is_set():
+            vars(signal).setdefault("end_reason", "shutdown")
+            signal.set()
+
+    def begin_shutdown(self, deadline: float) -> None:
+        # イベントループでは排他・DBを待たない。進行中の予約は下のロック内で回収する。
+        self.admission_closed = True
+        if begin := getattr(self.instagram, "begin_shutdown", None):
+            begin(deadline)
+        # 通常停止の途中でログオフを検出した場合も、確定中の子へ短い期限を伝える。
+        with self._deadline_lock:
+            self._stop_deadline = min(self._stop_deadline, deadline)
+            self._comment_deadline = min(
+                self._comment_deadline, self._stop_deadline,
+                time.monotonic() + float(self.settings["runtime"]["comment_shutdown_timeout_seconds"]),
+            )
+            for signal in self._stop_signals:
+                self._signal_shutdown(signal)
+
     def close_admission(self) -> None:
+        self.begin_shutdown(time.monotonic() + 5)
         with self.lock:
-            self.admission_closed = True
+            for item in self.active.values():
+                if item.platform == "instagram" and not item.stopping and (
+                    not item.stop.is_set() or getattr(item.stop, "end_reason", None) == "shutdown"
+                ):
+                    self.stop_internal(item.id, reason="shutdown")
+        if suspend := getattr(self.instagram, "suspend", None):
+            suspend(shutdown=True)
+
+    def _instagram_busy_locked(self) -> bool:
+        return bool(self._finishing_instagram) or any(
+            item.platform == "instagram"
+            and (getattr(item.stop, "reap_child", None) or (item.thread and item.thread.is_alive()))
+            for item in self.active.values()
+        )
+
+    def _release_locked(self, item: Active) -> None:
+        # shutdown のスナップショットと同じ排他で移す。セッションIDは再開時に再利用され得る。
+        self.active.pop(item.id, None)
+        self._finishing = {t: signal for t, signal in self._finishing.items() if t.is_alive()}
+        if item.thread:
+            self._finishing[item.thread] = item.stop
+        if item.platform == "instagram":
+            self._finishing_instagram += 1
 
     def shutdown(self, timeout: float | None = None) -> int:
         """停止対象を確定して終了させる。期限内に終わらなかったスレッド数を返す。"""
         self.ticker_stop.set()
-        with self.lock:
-            self.admission_closed = True
-            items = list(self.active.values())
         runtime_cfg = self.settings["runtime"]
         allowance = min(
             float(runtime_cfg["recording_shutdown_timeout_seconds"]),
@@ -467,19 +549,51 @@ class Recorder:
         if timeout is not None:
             allowance = min(allowance, timeout)
         deadline = time.monotonic() + max(0.0, allowance)
+        self.begin_shutdown(deadline)
+        if getattr(self.instagram, "trial", None):
+            self.instagram.blocked = "instagram_revoked"
         with self.lock:
-            for item in items:
-                item.stopping = True
-                item.end_reason = item.end_reason or "shutdown"
-                item.stop.end_reason = item.end_reason
-                item.stop.shutdown_deadline = deadline
-                item.stop.set()
-        unreclaimed = 0
+            items = list(self.active.values())
+            finishing = list(self._finishing.items())
+            with self._deadline_lock:
+                for item in items:
+                    self._stop_signals.add(item.stop)
+                    item.stopping = True
+                    item.end_reason = item.end_reason or getattr(item.stop, "end_reason", None) or "shutdown"
+                    item.stop.end_reason = item.end_reason
+                    self._signal_shutdown(item.stop)
+        if suspend := getattr(self.instagram, "suspend", None):
+            suspend(shutdown=True)
+        missed = set()
         for item in items:
-            if item.thread and item.thread.is_alive():
-                item.thread.join(max(0.0, deadline - time.monotonic()))
-                if item.thread.is_alive():
-                    unreclaimed += 1
+            while item.thread and item.thread.is_alive() and (left := self._stop_deadline - time.monotonic()) > 0:
+                if getattr(item.stop, "recording_complete", False) and not hasattr(item.stop, "comment_finished_at"):
+                    left = min(left, self._comment_deadline - time.monotonic())
+                    if left <= 0:
+                        break
+                item.thread.join(min(0.05, left))
+            if getattr(item.stop, "reap_child", None) or (item.thread and item.thread.is_alive()):
+                missed.add(item.stop)
+        # 確定済みの停止理由は変えず、短縮も含めて同じ期限の残りだけ待つ。
+        for thread, signal in finishing:
+            while thread.is_alive() and (left := self._stop_deadline - time.monotonic()) > 0:
+                thread.join(min(0.05, left))
+            if thread.is_alive():
+                missed.add(signal)
+        with self._deadline_lock:
+            self._stop_signals.difference_update(item.stop for item in items if item.stop not in missed)
+            missed.update(self._late_comments)
+            self._late_comments.clear()
+        unreclaimed = len(missed)
+        close = getattr(self.instagram, "close", None)
+        if close is not None:
+            if unreclaimed:
+                with self.lock:
+                    if self._instagram_busy_locked():
+                        self._close_after_recording = True
+                        return unreclaimed
+            if not close(timeout=max(0, self._stop_deadline - time.monotonic())):
+                unreclaimed += 1
         return unreclaimed
 
     # ------------------------------------------------------------ 開始（共通経路）
@@ -544,9 +658,65 @@ class Recorder:
         except StreamerError as exc:
             raise Rejected(exc.status, exc.message) from None
 
+        if platform == "instagram":
+            from .instagram import DISABLED
+
+            if self.instagram is None:
+                raise Rejected(409, DISABLED)
+            with self.instagram.admission:
+                with self.lock:
+                    if request_id in self.requests:
+                        return self.requests[request_id]
+                    ok, reason = self.availability()
+                    if not ok:
+                        raise Rejected(409, reason)
+                    generation = self.instagram.generation
+                    existing = self.find_active_for_account(platform, account)
+                    if generation and existing:
+                        raise Rejected(409, "この配信はすでに録画中です", session_id=existing.id)
+                    target = self._instagram_target(account)
+                    pending = self.instagram.pending_starts.get(account)
+                    if (pending and target and target.recording_enabled
+                            and pending[:3] == (target.id, target.updated_at, generation)):
+                        raise Rejected(409, "この配信者の自動録画を確認中です")
+                probe, _ = self.instagram.resolve(account)
+                if probe.state == "OFFLINE":
+                    raise Rejected(409, "現在配信していません")
+                if not probe.broadcast:
+                    raise Rejected(409, stored_reason_label(probe.reason, "配信を確認できません"))
+                initial = probe.broadcast
+                if account != initial.account:
+                    verified, _ = self.instagram.resolve(initial.account)
+                    if not self.instagram.matches(initial, verified.broadcast):
+                        raise Rejected(409, "ホストの配信を確認できません")
+                    initial = verified.broadcast
+                if not self.instagram.can_start(initial, generation):
+                    raise Rejected(409, "対象または試験許可が変更されました")
+                with self.lock:
+                    if target != self._instagram_target(account) or not self.instagram.still_current(initial, generation):
+                        raise Rejected(409, "対象または試験許可が変更されました")
+                    return self._reserve_instant(platform, initial.account, canonical, request_id, initial, generation)
+        return self._reserve_instant(platform, account, canonical, request_id)
+
+    def _instagram_target(self, account):
+        with self.engine.connect() as connection:
+            return connection.execute(sa.select(streamers.c.id, streamers.c.registered, streamers.c.archived_at,
+                                                streamers.c.monitoring_enabled, streamers.c.recording_enabled,
+                                                streamers.c.display_name, streamers.c.updated_at).where(
+                streamers.c.platform == "instagram", streamers.c.normalized_id == account)).first()
+
+    def _reserve_instant(self, platform, account, canonical, request_id, initial=None, instagram_generation=None):
         with self.lock:
             if request_id in self.requests:
                 return self.requests[request_id]
+            if initial:
+                with self.engine.connect() as connection:
+                    try:
+                        prior = find_broadcast(connection, initial)
+                    except BroadcastIdentityConflict:
+                        raise Rejected(409, "ホストの確認が必要です") from None
+                    if prior and prior.platform_ended_at:
+                        raise Rejected(409, "この配信は終了しています")
             if not self._flush_uncertain(platform, account):
                 raise Rejected(409, "前回の終了記録が保存できていません。データベースの復旧後に再試行してください")
             ok, reason = self.availability()
@@ -556,7 +726,9 @@ class Recorder:
                 raise Rejected(409, "同時録画上限に達しています")
             # 同一アカウントの取得予約・稼働・停止収束中の並列取得を禁止（要求§6.1.1）
             for existing in self.active.values():
-                if existing.platform == platform and existing.account == account:
+                if existing.platform == platform and (
+                    existing.account == account or (initial and existing.external_id == initial.external_id)
+                ):
                     if existing.stopping:
                         raise Rejected(409, "対象の停止収束が完了するまで新規開始できません", session_id=existing.id)
                     raise Rejected(409, "この配信はすでに録画中です", session_id=existing.id)
@@ -565,11 +737,15 @@ class Recorder:
                 runner = self._run_twitcasting
             elif platform == "tiktok":
                 runner = self._run_tiktok
+            elif platform == "instagram":
+                runner = self._run_instagram
             else:
                 runner = self._run_fixture
 
-            sid = ensure_unregistered_streamer(self.engine, platform, account) if platform in {"tiktok", "twitcasting"} else None
-            item = Active(uuid4().hex, platform, account, "instant", datetime.now(UTC), threading.Event(), streamer_id=sid)
+            sid = ensure_unregistered_streamer(self.engine, platform, account) if platform != "fixture" else None
+            item = Active(uuid4().hex, platform, account, "instant", datetime.now(UTC), threading.Event(), streamer_id=sid,
+                          initial_broadcast=initial, external_id=initial.external_id if initial else None,
+                          room_id=initial.room_id if initial else None, instagram_generation=instagram_generation)
             item.thread = threading.Thread(
                 target=self._guard, args=(item, runner, canonical), name="capture-" + item.id[:8], daemon=True,
             )
@@ -582,7 +758,8 @@ class Recorder:
         self.events.notify("sessions", "dashboard")
         return result
 
-    def start_auto(self, broadcast: Broadcast, streamer_id: int, *, resume_instant: bool = False) -> dict | None:
+    def start_auto(self, broadcast: Broadcast, streamer_id: int, *, resume_instant: bool = False,
+                   instagram_generation: str | None = None, instagram_watch: tuple[str, bool] | None = None) -> dict | None:
         """監視検知からの自動録画開始（インスタントと同じ共通予約・排他経路）。"""
         with self.lock:
             if self.admission_closed:
@@ -605,7 +782,10 @@ class Recorder:
                 self._set_auto_hold(broadcast.platform, broadcast.account, "max_concurrent_recordings")
                 return None
             for existing in self.active.values():
-                if existing.platform == broadcast.platform and existing.account == broadcast.account:
+                if existing.platform == broadcast.platform and (
+                    existing.account == broadcast.account
+                    or (broadcast.platform == "instagram" and existing.external_id == broadcast.external_id)
+                ):
                     self._set_auto_hold(broadcast.platform, broadcast.account, None)
                     return None
             if broadcast.platform == "twitcasting":
@@ -616,6 +796,11 @@ class Recorder:
                     self._set_auto_hold(broadcast.platform, broadcast.account, "twitcasting_auth")
                     return None
                 runner = self._run_twitcasting
+            elif broadcast.platform == "instagram" and self.instagram is not None:
+                if (not broadcast.external_id or not broadcast.room_id
+                        or not self.instagram.still_current(broadcast, instagram_generation)):
+                    return None
+                runner = self._run_instagram
             elif broadcast.platform == "tiktok":
                 runner = self._run_tiktok
             else:
@@ -646,6 +831,7 @@ class Recorder:
                 parked or uuid4().hex, broadcast.platform, broadcast.account, mode,
                 datetime.now(UTC), threading.Event(), streamer_id=streamer_id,
                 external_id=broadcast.external_id, room_id=broadcast.room_id, initial_broadcast=broadcast,
+                instagram_generation=instagram_generation, instagram_watch=instagram_watch,
             )
             item.thread = threading.Thread(
                 target=self._guard, args=(item, runner, url), name="capture-" + item.id[:8], daemon=True,
@@ -676,7 +862,14 @@ class Recorder:
 
     def _guard(self, item: Active, runner, url: str) -> None:
         error, shown = None, None
+        with self._deadline_lock:
+            self._stop_signals.add(item.stop)
+            if self.admission_closed:
+                self._signal_shutdown(item.stop)
         item.stop.capture_admission_lock = self.lock
+        item.stop.start_flv_probe = self._start_flv_probe
+        if item.platform == "instagram" and hasattr(self.instagram, "begin_shutdown"):
+            item.stop.revoke_child = lambda: self.instagram.begin_shutdown(time.monotonic())
         try:
             if not item.stop.is_set():
                 runner(item, url)
@@ -684,6 +877,24 @@ class Recorder:
             error = str(exc) or type(exc).__name__
             shown = redact_diagnostic(capture_failure_reason(exc))[:200]
         finally:
+            # Jobの終了が未確認なら録画をactiveに残す。サービスは共通期限までしか
+            # joinしない。以降の照会はこの録画の所有ハンドルだけを使う。
+            if reap := getattr(item.stop, "reap_child", None):
+                if item.platform == "instagram" and hasattr(self.instagram, "close"):
+                    with self.lock:
+                        self._close_after_recording = True
+                while True:
+                    try:
+                        reap(time.monotonic() + 0.2)
+                        item.stop.reap_child = None
+                        logger.info("capture process tree reclaimed session_id=%s", item.id)
+                        break
+                    except (OSError, subprocess.TimeoutExpired):
+                        time.sleep(0.2)
+            with self._deadline_lock:
+                self._stop_signals.discard(item.stop)
+                if getattr(item.stop, "comment_finished_at", 0) >= self._comment_deadline:
+                    self._late_comments.add(item.stop)
             pending = None
             try:
                 with self.lock:
@@ -696,28 +907,40 @@ class Recorder:
                         "ended_unconfirmed": reason == "ended_unconfirmed", "error": error,
                     }
                     self._write_end_locked(**pending)
-                    self.active.pop(item.id, None)
+                    self._release_locked(item)
                     self._uncertain.pop((item.platform, item.account), None)
             except Exception:
                 logger.exception(
                     "capture end persist failed platform=%s account=%s", item.platform, item.account,
                 )
                 with self.lock:
-                    self.active.pop(item.id, None)
+                    self._release_locked(item)
                     if pending is not None:
                         self._uncertain[(item.platform, item.account)] = pending
-            if error:
-                logger.warning(
-                    "capture failed platform=%s session=%s mode=%s reason=%s",
-                    item.platform, item.id, item.mode, redact_diagnostic(error)[:200],
-                )
-                self.failures.appendleft({
-                    "at": datetime.now(UTC), "platform": item.platform, "account": item.account, "reason": shown,
-                })
-            self._record_health(item, shown)
-            self.events.notify("sessions", "dashboard", "history", "system", "streamers", "speech")
-            if self.on_activity_changed is not None:
-                self.on_activity_changed()
+            try:
+                if error:
+                    logger.warning(
+                        "capture failed platform=%s session=%s mode=%s reason=%s",
+                        item.platform, item.id, item.mode, redact_diagnostic(error)[:200],
+                    )
+                    self.failures.appendleft({
+                        "at": datetime.now(UTC), "platform": item.platform, "account": item.account, "reason": shown,
+                    })
+                if item.platform == "instagram" and pending:
+                    self.instagram.release_recording(item, pending["end_reason"])
+                self._record_health(item, shown)
+                self.events.notify("sessions", "dashboard", "history", "system", "streamers", "speech")
+                if self.on_activity_changed is not None:
+                    self.on_activity_changed()
+            finally:
+                if item.platform == "instagram":
+                    with self.lock:
+                        self._finishing_instagram -= 1
+                        close = self._close_after_recording and not self._instagram_busy_locked()
+                        if close:
+                            self._close_after_recording = False
+                    if close:
+                        self.instagram.close(timeout=0)
 
     # 録画経路の異常に数えない終了。利用者・設定・停止・配信側の制限や終了は経路の健全性と無関係。
     _HEALTH_NEUTRAL_END = {"manual_stop", "config_disabled", "shutdown", "interrupted", "restricted"}
@@ -754,6 +977,27 @@ class Recorder:
             self._notice_end(item, row, recording_failed, failed_reason)
         except Exception:
             logger.debug("capture health record failed", exc_info=True)
+
+    def _instagram_denied(self, account, reason):
+        # 認証失効は同じ認証を使う全取得、個別の制限は該当ホストだけを停止する。
+        with self.lock:
+            if self.admission_closed or getattr(self.instagram, "shutting_down", False):
+                return
+            for item in list(self.active.values()):
+                if item.platform == "instagram" and (account is None or item.account == account):
+                    self.stop_internal(item.id, reason="restricted")
+        query = streamers.update().where(streamers.c.platform == "instagram", streamers.c.monitoring_enabled.is_(True))
+        if account is not None:
+            query = query.where(streamers.c.normalized_id == account)
+        with self.engine.begin() as connection:
+            connection.execute(query.values(monitor_state="ERROR", last_error=reason))
+        self.events.notify("streamers", "dashboard")
+
+    def _run_instagram(self, item: Active, url: str) -> None:
+        try:
+            self.instagram.record(self, item, INSTANT_SECONDS)
+        finally:
+            self.instagram.release_response(item.initial_broadcast)
 
     def _run_fixture(self, item: Active, url: str) -> None:
         broadcast = Broadcast("fixture", "loopback", uuid4().hex, "ローカル試験入力", streamer_id=item.streamer_id)
@@ -844,6 +1088,10 @@ class Recorder:
                 return False
             if item.manual_stop:
                 return True
+            # 回収中の設定変更で終了未確認などの停止理由と同一配信の自動抑止を消さない。
+            if item.platform == "instagram" and reason == "config_disabled" and (prior := getattr(item.stop, "end_reason", None)):
+                reason = prior
+                unconfirmed = prior == "ended_unconfirmed"
             item.stopping = True
             item.end_reason = item.stop.end_reason = reason
             item.ended_unconfirmed = unconfirmed
