@@ -27,7 +27,8 @@ AUTH_PER_MINUTE = 20
 SAMPLE_SCOPE = "instagram-sample-30s"
 REUSE_SCOPE = "instagram-sample-saved-30s"
 DETAIL_SCOPE = "instagram-sample-detail-30s"
-SAMPLE_SCOPES = (SAMPLE_SCOPE, REUSE_SCOPE, DETAIL_SCOPE)
+VISIBILITY_SCOPE = "instagram-sample-visibility-30s"
+SAMPLE_SCOPES = (SAMPLE_SCOPE, REUSE_SCOPE, DETAIL_SCOPE, VISIBILITY_SCOPE)
 DIAGNOSTIC_SCOPE = "instagram-auth-diagnostic"
 FRESH_SCOPE = "instagram-auth-diagnostic-fresh"
 # 専用環境での実証と独立レビューの両方が完了するまで通常送信を閉じる。
@@ -88,9 +89,12 @@ class AuthGrant:
     fresh: bool = False
     reuse: bool = False
     detail_once: bool = False
+    visibility_once: bool = False
 
     @property
     def scope(self):
+        if self.visibility_once:
+            return VISIBILITY_SCOPE
         if self.detail_once:
             return DETAIL_SCOPE
         if self.reuse:
@@ -112,6 +116,7 @@ class AuthGrant:
                 or type(self.fresh) is not bool or (self.fresh and not self.diagnose)
                 or type(self.reuse) is not bool or (self.reuse and not self.record_once)
                 or type(self.detail_once) is not bool or (self.detail_once and not self.reuse)
+                or type(self.visibility_once) is not bool or (self.visibility_once and not self.detail_once)
                 or type(self.shared_per_minute) is not int or self.shared_per_minute != AUTH_PER_MINUTE
                 or validate_account("instagram", self.account) != self.account):
             raise ExternalHeld("認証試験の専用環境・対象・期限・署名・共有枠・レビューを確認できません")
@@ -943,5 +948,7 @@ class Trial:
         Target(root, self.path.parent.parent / "config.toml", self.path.parent, False).check_owner()
         with exclusive(self.path.parent / "runtime.lock"), exclusive(self.path.parent / "external.lock"):
             with self._db(receiving=True) as db:
-                db.execute("UPDATE instagram_trial SET generation=NULL WHERE generation=? AND scope IN (?,?,?,?,?,?)",
-                           (self.generation, "instagram-auth-only", *SAMPLE_SCOPES, DIAGNOSTIC_SCOPE, FRESH_SCOPE))
+                scopes = ("instagram-auth-only", *SAMPLE_SCOPES, DIAGNOSTIC_SCOPE, FRESH_SCOPE)
+                marks = ",".join("?" for _ in scopes)
+                db.execute(f"UPDATE instagram_trial SET generation=NULL WHERE generation=? AND scope IN ({marks})",
+                           (self.generation, *scopes))

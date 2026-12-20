@@ -52,7 +52,7 @@ def test_bad_url(value):
 @pytest.fixture
 def local(tmp_path, browser_port, request, monkeypatch):
     root = tmp_path / "ig"
-    if getattr(request, "param", None) in {"auth", "sample", "diagnose", "fresh", "reuse", "detail"}:
+    if getattr(request, "param", None) in {"auth", "sample", "diagnose", "fresh", "reuse", "detail", "visibility"}:
         root = tmp_path / "build" / "ig-live"
         root.parent.mkdir()
     prepare_dedicated(Path.cwd(), root, browser_port)
@@ -67,7 +67,7 @@ def local(tmp_path, browser_port, request, monkeypatch):
     viewer = LocalViewer(hosts={"host.a_b": "100", "guest": "200"}, expires=time.time() + 120, maximum=300,
                          lookup=lambda name: None, read_page=lambda bid, cursor: Page(bid, ()), poll_seconds=0.5)
     viewer.read_profile = lambda name: {"username": name, "id": viewer.hosts[name], "followed_by_viewer": True}
-    if getattr(request, "param", None) in {"auth", "sample", "diagnose", "fresh", "reuse", "detail"}:
+    if getattr(request, "param", None) in {"auth", "sample", "diagnose", "fresh", "reuse", "detail", "visibility"}:
         from live_recorder_windows import instagram_connection, instagram_trial
 
         monkeypatch.setattr(instagram_trial, "__file__", str(tmp_path / "src" / "package" / "instagram_trial.py"))
@@ -77,10 +77,11 @@ def local(tmp_path, browser_port, request, monkeypatch):
         (shared / "owner.json").write_text(json.dumps({"project_root": str(tmp_path)}), encoding="utf-8")
         settings["runtime"]["disable_scheduler"] = True
         grant = instagram_trial.AuthGrant("host.a_b", time.time() + 600, 20, True, True,
-                                          record_once=request.param in {"sample", "reuse", "detail"},
+                                          record_once=request.param in {"sample", "reuse", "detail", "visibility"},
                                           diagnose=request.param in {"diagnose", "fresh"},
-                                          fresh=request.param == "fresh", reuse=request.param in {"reuse", "detail"},
-                                          detail_once=request.param == "detail")
+                                          fresh=request.param == "fresh", reuse=request.param in {"reuse", "detail", "visibility"},
+                                          detail_once=request.param in {"detail", "visibility"},
+                                          visibility_once=request.param == "visibility")
         viewer = instagram_connection.InstagramViewer(hosts={"host.a_b": None}, expires=grant.expires, grant=grant)
     elif getattr(request, "param", None) == "login":
         import os
@@ -1333,8 +1334,44 @@ def test_sample_detail(local, auth_transport, monkeypatch, case):
     assert viewer.trial is None and not result["can_issue"]
 
 
+@pytest.mark.parametrize("local", ["visibility"], indirect=True)
+@pytest.mark.parametrize(("field", "value", "classification"), [
+    ("owner_private", True, "restricted"), ("internal_only", 0, "zero"),
+    ("is_close_friends_only", True, "restricted"), ("is_subscriber_only", None, "null"),
+    ("is_exclusive", 1, "one"), ("is_private", "false", "text"), ("is_public", False, "restricted"),
+    ("visibility", "private", "restricted"), ("visibility", "shown", "shown_unknown"),
+    ("audience", {"fixture-private": True}, "other"), ("broadcast_visibility", "fixture-private", "text"),
+])
+def test_sample_visibility(local, auth_transport, monkeypatch, field, value, classification):
+    from live_recorder_windows.external import ExternalHeld
+
+    service, viewer = local
+    calls, responses = auth_transport
+    sample_response(service, responses)
+    prepare_sample_session(service, monkeypatch)
+    assert viewer.grant.scope == "instagram-sample-visibility-30s"
+    with pytest.raises(ExternalHeld):
+        replace(viewer.grant, detail_once=False).check(service.target)
+    info = responses["live/web_info/"]
+    info.update(broadcast_status="active", internal_only=False, is_public=True)
+    if field == "owner_private":
+        info["broadcast_owner"] = dict(info["broadcast_owner"], is_private=value)
+    else:
+        info[field] = value
+    prep = service.web.preparation
+    viewer.save_sample = lambda *_: pytest.fail("公開未確認で録画")
+    prep.act(dict(action="issue", account="host.a_b", confirmed=True, record_once=True, reuse=True, revision=prep.revision))
+    result = prep.act(dict(action="start", revision=prep.revision))
+    assert result["state"] == "stopped" and not result["can_issue"]
+    assert calls == ["users/host.a_b/usernameinfo/", "live/web_info/"]
+    check = result["sample_checks"]["broadcast"]
+    assert check["result"] == "restricted" and check["access"][field] == classification
+    assert all(v in ("clear", "public") for k, v in check["access"].items() if k != field)
+    assert "fixture-private" not in str(result) and "cdninstagram" not in str(result)
+
+
 @pytest.mark.serial
-@pytest.mark.parametrize("local", ["sample", "reuse", "detail"], indirect=True)
+@pytest.mark.parametrize("local", ["sample", "reuse", "detail", "visibility"], indirect=True)
 def test_sample_web(local, auth_transport, ui, dash, monkeypatch):
     import os
 

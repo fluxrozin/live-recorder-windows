@@ -259,6 +259,11 @@ class Preparation:
                     check = self.viewer.sample_checks.get(stage, {})
                     if "http" in check:
                         message += f" HTTP {check['http']}。"
+                    for field, value in check.get("access", {}).items():
+                        if value == "restricted":
+                            message += f" {field} は制限ありです。"
+                        elif value not in ("clear", "public"):
+                            message += f" {field} の形式から公開範囲を確認できません。"
                     if check.get("missing"):
                         labels = {"public": "公開範囲", "manifest": "映像の取得先", "owner": "配信者",
                                   "live_state": "配信状態"}

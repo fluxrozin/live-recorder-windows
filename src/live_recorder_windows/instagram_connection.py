@@ -1032,6 +1032,34 @@ class InstagramViewer(LocalViewer):
         stage = self.sample_stage
         self.sample_checks = {**self.sample_checks, stage: {**self.sample_checks.get(stage, {}), **fields}}
 
+    @staticmethod
+    def _sample_access(data, owner):
+        # キー・分類は固定値のみ。数値の0/1はJSONの真偽値と区別する。
+        def classify(key, value):
+            if key in ("visibility", "broadcast_visibility", "audience"):
+                if value == "public":
+                    return "public"
+                if value in ("private", "limited", "close_friends", "subscribers", "followers"):
+                    return "restricted"
+                if value == "shown":
+                    return "shown_unknown"
+            elif type(value) is bool:
+                if key == "is_public":
+                    return "public" if value else "restricted"
+                return "restricted" if value else "clear"
+            if value is None:
+                return "null"
+            if type(value) is int and value in (0, 1):
+                return "one" if value else "zero"
+            return "text" if isinstance(value, str) else "other"
+
+        keys = ("is_close_friends_only", "internal_only", "is_private", "is_subscriber_only", "is_exclusive",
+                "visibility", "broadcast_visibility", "audience", "is_public")
+        access = {key: classify(key, data[key]) for key in keys if key in data}
+        if "is_private" in owner:
+            access["owner_private"] = classify("owner_private", owner["is_private"])
+        return access
+
     def _sample_info(self, data, uid, expected=None):
         self._sample_check(result="format")
         if "broadcast" in data:
@@ -1059,12 +1087,11 @@ class InstagramViewer(LocalViewer):
             raise ViewerError("identity_unconfirmed")
         if "username" in owner and str(owner["username"]).casefold() != self.grant.account:
             raise ViewerError("identity_unconfirmed")
-        self._sample_check(result="restricted")
-        if (("is_private" in owner and owner["is_private"] is not False)
-                or any(key in data and data[key] is not False for key in (
-                    "is_close_friends_only", "internal_only", "is_private", "is_subscriber_only", "is_exclusive"))
-                or any(key in data and data[key] != "public" for key in ("visibility", "broadcast_visibility", "audience"))
-                or ("is_public" in data and data["is_public"] is not True)):
+        access = self._sample_access(data, owner)
+        if self.grant.visibility_once:
+            self._sample_check(access=access)
+        if any(value not in ("public", "clear") for value in access.values()):
+            self._sample_check(result="restricted")
             raise ViewerError("instagram_restricted")
         self._sample_check(result="live_state")
         if status is not None and state == "unknown":
