@@ -921,7 +921,7 @@ def test_auth_only(local, auth_transport, case, caplog):
 
 
 @pytest.mark.parametrize("local", ["diagnose"], indirect=True)
-@pytest.mark.parametrize("case", ["ok", "missing", "matching", "approval", "code", "malformed", "existing"])
+@pytest.mark.parametrize("case", ["ok", "missing", "matching", "approval", "code", "malformed", "existing", "duplicate"])
 def test_auth_diagnostic(local, auth_transport, case, caplog, monkeypatch):
     import httpx
 
@@ -936,13 +936,16 @@ def test_auth_diagnostic(local, auth_transport, case, caplog, monkeypatch):
     with pytest.raises(ExternalHeld):
         replace(viewer.grant, record_once=True).check(service.target)
     monkeypatch.setenv(TRIAL_SESSION, "ignored")
-    if case == "existing":
+    if case in {"existing", "duplicate"}:
         service.secrets.save_instagram_session("previous", trial=True)
     issue = dict(action="issue", revision=prep.revision, confirmed=True, account="host.a_b",
                  username="fixture.viewer", password="fixture-password")
     with pytest.raises(Rejected):
         prep.act(issue)
     status = prep.act(dict(**issue, diagnose=True))
+    if case == "duplicate":
+        original = f'{TRIAL_SESSION}=""\n'.encode() + service.secrets.path.read_bytes()
+        service.secrets.path.write_bytes(original)
     assert not calls and status["auth_only"] and not status["record_once"]
     login = "bloks/async_action/com.bloks.www.bloks.caa.login.async.send_login_request/"
     if case == "ok":
@@ -976,13 +979,29 @@ def test_auth_diagnostic(local, auth_transport, case, caplog, monkeypatch):
     if case == "ok":
         assert validate_session(json.loads(stored))["cookies"]["ds_user_id"] == "123"
         assert "fixture-password" not in stored
-    elif case == "existing":
+    elif case in {"existing", "duplicate"}:
         assert stored == "previous"
+        assert "保存を確認できません" in result["message"]
+        if case == "duplicate":
+            assert service.secrets.path.read_bytes() == original
     else:
         assert stored is None
     if case == "code":
         prep.cancel()
     assert viewer._client is None and viewer.trial is None and not prep.status()["can_issue"]
+
+
+def test_trial_session_duplicate_key(tmp_path):
+    from live_recorder_windows.secrets_env import TRIAL_SESSION, SecretUnavailable
+
+    secrets = Secrets(tmp_path)
+    secrets.save_instagram_session("existing", trial=True)
+    original = f'{TRIAL_SESSION}=""\n'.encode() + secrets.path.read_bytes()
+    secrets.path.write_bytes(original)
+    with pytest.raises(SecretUnavailable):
+        secrets.save_instagram_session("replacement", trial=True)
+    assert secrets.path.read_bytes() == original
+    assert Secrets(tmp_path).instagram_session(trial=True) == "existing"
 
 
 def auth_code_response(responses):

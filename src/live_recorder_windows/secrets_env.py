@@ -159,14 +159,7 @@ class Secrets:
         key = TRIAL_SESSION if trial else INSTAGRAM_SESSION
         sealed = protect(key, value) if value is not None else None
 
-        def replace(name, stored):
-            if name != key:
-                return stored
-            if trial and stored and value is not None:
-                raise SecretUnavailable("既存の試験セッションは上書きできません")
-            return sealed
-
-        self._rewrite(replace, changed=(key,))
+        self._rewrite({key: sealed}.get, changed=(key,), create_only=trial and value is not None)
         if self.instagram_session(trial=trial) != value:
             raise SecretUnavailable("Instagramセッションの保存を確認できません")
 
@@ -274,7 +267,7 @@ class Secrets:
 
         self._rewrite(sealed.get, changed=tuple(sealed))
 
-    def _rewrite(self, transform, *, changed: tuple[str, ...] = ()) -> None:
+    def _rewrite(self, transform, *, changed: tuple[str, ...] = (), create_only=False) -> None:
         """各秘密行を transform(name, stored) で置き換える（None なら行を消す）。未知行と順序は保つ。"""
         lock = self.path.with_name(".env.lock")
         lock.touch(exist_ok=True)
@@ -291,6 +284,9 @@ class Secrets:
                     kept.append(line)
                     continue
                 if key in changed:
+                    if create_only:
+                        # 先頭が空の重複行も含めて、既存キーはロック内で拒否する。
+                        raise SecretUnavailable("既存の試験セッションは上書きできません")
                     if key in seen:
                         continue  # 重複行は1行にまとめる
                     seen.add(key)
