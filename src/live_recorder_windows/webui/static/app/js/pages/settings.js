@@ -416,7 +416,8 @@ function validInstagramState(data, trial = false) {
   if (trial) return typeof data.can_issue === "boolean" && typeof data.auth_only === "boolean" &&
     typeof data.replay === "boolean" && typeof data.account === "string" &&
     ["unset", "issued", "authenticating", "active", "two_factor", "challenge", "reauth", "revoked", "revoke_failed",
-      "expired", "unavailable", "stopped", "reclaiming", "authenticated", "cookies_missing"].includes(data.state);
+      "expired", "unavailable", "stopped", "reclaiming", "authenticated", "cookies_missing",
+      "sample_offline", "sample_failed", "sample_saved"].includes(data.state);
   return typeof data.saved === "boolean" && typeof data.can_logout === "boolean" &&
     ["empty", "saved", "authenticated", "unreadable", "authenticating", "two_factor", "challenge", "cookies_missing",
       "expired", "cancelled", "failed", "unavailable", "storage_error", "revoke_failed"].includes(data.state);
@@ -622,6 +623,7 @@ function setupTrial() {
       event.preventDefault();
       if (!login.open || opener.disabled || opener.hidden) return;
       const fields = { account: $("#ig-account").value, confirmed: $("#ig-confirm").checked };
+      if ($("#ig-confirm").hasAttribute("data-record-once")) fields.record_once = true;
       if (!saved.checked) {
         fields.username = $("#ig-user").value;
         fields.password = $("#ig-password").value;
@@ -674,7 +676,7 @@ function setupTrial() {
       ++sequence;
       render(response.json);
       if (fields && response.json.state === "issued") {
-        $("#ig-status").textContent = "Instagram にログインしています…";
+        $("#ig-status").textContent = fields.record_once ? "認証・配信照会・録画を処理中です…" : "Instagram にログインしています…";
         return act($('[data-ig="start"]', card), "start");
       }
       if (response.json.state === "two_factor") code.focus();

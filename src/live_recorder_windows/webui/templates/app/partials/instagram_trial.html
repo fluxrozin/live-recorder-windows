@@ -1,7 +1,11 @@
 <h3 class="sub-h" id="instagram-trial">{{ "Instagram" if trial.auth_only else "Instagram Live のローカル試験" }}</h3>
 <div class="scard ig-trial" data-trial="{{ trial|tojson|forceescape }}">
   {% if trial.auth_only %}
+  {% if trial.record_once %}
+  <p>単発録画試験 · 公開配信を最長30秒録画します。全通信は計200回まで。監視・コメント取得・再接続は行いません。</p>
+  {% else %}
   <p>実認証試験 · ログイン時に視聴者IDを自動取得します。監視・録画・コメント取得は開始しません。</p>
+  {% endif %}
   <input id="ig-account" type="hidden" value="{{ trial_targets|first|default('') }}">
   {% else %}
   <p>実接続は無効です。架空の認証情報とIDだけを使用してください。試験許可の発行時に保存した架空値を反映します。</p>
@@ -27,7 +31,7 @@
     {% else %}
     <button type="button" class="btn sm pri" data-ig="issue" hidden>試験許可を発行</button>
     {% endif %}
-    <button type="button" class="btn sm pri" data-ig="start" hidden>{{ "実認証を開始" if trial.auth_only else "試験認証を開始" }}</button>
+    <button type="button" class="btn sm pri" data-ig="start" hidden>{{ "認証して録画" if trial.record_once else ("実認証を開始" if trial.auth_only else "試験認証を開始") }}</button>
     <button type="button" class="btn sm pri" data-ig="verify" hidden>コードを確認</button>
     <button type="button" class="btn sm pri" data-ig="reauth" hidden>再認証</button>
     <button type="button" class="btn sm dng" data-ig="revoke" hidden>許可を取り消す</button>

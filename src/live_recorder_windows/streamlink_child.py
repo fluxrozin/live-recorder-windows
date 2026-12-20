@@ -92,9 +92,7 @@ class DashAdapter(LoopbackAdapter):
                     with ExitStack() as cleanup:
                         def prepare():
                             if port is None:
-                                from .instagram_trial import require_live
-
-                                require_live()
+                                check_media_url_for_send()
                             sock = self.sock
                             previous = sock.gettimeout()
                             cleanup.callback(lambda: sock.settimeout(previous) if self.sock is sock else None)
@@ -103,6 +101,13 @@ class DashAdapter(LoopbackAdapter):
                         # ソケット準備後に拒否・共有許可・両時計を一緒に最終照合する。
                         with trial.sending(generation, bid, validate=prepare):
                             super().send(data)
+
+            def check_media_url_for_send():
+                # _send で照合済みのURLを使用。直前の世代・配信ID・期限は trial.sending が再確認する。
+                if not getattr(callbacks, "sample", False):
+                    from .instagram_trial import require_live
+
+                    require_live()
 
             class LocalConnection(CheckedSend, HTTPConnection):
                 pass
@@ -150,10 +155,10 @@ class DashAdapter(LoopbackAdapter):
         if request.method != "GET" or request.body is not None:
             raise ExternalHeld("媒体要求が許可範囲外です")
         if self.port is None:
-            require_live()
+            if not self.trial:
+                require_live()
+            self.trial.check_sample(self.prefix.strip("/"), self.hosts)
             check_media_url(request.url, self.hosts)
-            if not self.trial or request.method != "GET":
-                raise ExternalHeld("媒体要求が許可範囲外です")
         elif (parts.netloc != f"127.0.0.1:{self.port}" or parts.scheme != "http" or parts.query or parts.fragment
               or not parts.path.startswith(self.prefix) or "%" in parts.path or ".." in parts.path):
             raise ValueError("Unapproved DASH origin")
@@ -176,12 +181,16 @@ class DashAdapter(LoopbackAdapter):
             with self.trial.response_headers(started, dash=True) if self.trial else nullcontext() as received:
                 if received:
                     self._callbacks.received = received
+                    self._callbacks.sample = self.port is None
                 try:
                     response = HTTPAdapter.send(self, request, **kwargs)
                 finally:
                     if received:
+                        self._callbacks.sample = False
                         del self._callbacks.received
                 status = response.status_code
+                if self.port is None and not (200 <= status < 300 or status in (401, 403, 429)):
+                    raise TrialHalt("媒体要求が拒否されました", 43)
                 length = response.headers.get("Content-Length", "")
                 bounded = ("Transfer-Encoding" not in response.headers and length.isascii() and length.isdecimal()
                            and len(length) <= 10 and response.headers.get("Content-Encoding", "identity").lower() == "identity")
@@ -322,11 +331,10 @@ def _copy_instagram(parameters: bytes, timeout: int, ffmpeg: str, diagnostics) -
     from streamlink.stream.ffmpegmux import FFMPEGMuxer
 
     from .external import Budget, ExternalHeld
-    from .instagram_trial import Trial, check_media_url, require_live
+    from .instagram_trial import Trial, check_media_url
 
     broadcast_id, port, path, lock, maximum, expires, generation, manifest, hosts = json.loads(parameters)
     if manifest is not None:
-        require_live()
         if port is not None or not generation:
             raise ValueError("Invalid DASH trial")
         check_media_url(manifest, hosts)
@@ -336,6 +344,8 @@ def _copy_instagram(parameters: bytes, timeout: int, ffmpeg: str, diagnostics) -
     trial = Trial(path, generation) if generation else None
     if trial:
         try:
+            if manifest is not None:
+                trial.check_sample(broadcast_id, hosts)
             trial.check(broadcast_id)
         except ExternalHeld as exc:
             code = _dash_exit(exc)

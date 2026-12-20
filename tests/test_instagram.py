@@ -52,7 +52,7 @@ def test_bad_url(value):
 @pytest.fixture
 def local(tmp_path, browser_port, request, monkeypatch):
     root = tmp_path / "ig"
-    if getattr(request, "param", None) == "auth":
+    if getattr(request, "param", None) in {"auth", "sample"}:
         root = tmp_path / "build" / "ig-live"
         root.parent.mkdir()
     prepare_dedicated(Path.cwd(), root, browser_port)
@@ -67,7 +67,7 @@ def local(tmp_path, browser_port, request, monkeypatch):
     viewer = LocalViewer(hosts={"host.a_b": "100", "guest": "200"}, expires=time.time() + 120, maximum=300,
                          lookup=lambda name: None, read_page=lambda bid, cursor: Page(bid, ()), poll_seconds=0.5)
     viewer.read_profile = lambda name: {"username": name, "id": viewer.hosts[name], "followed_by_viewer": True}
-    if getattr(request, "param", None) == "auth":
+    if getattr(request, "param", None) in {"auth", "sample"}:
         from live_recorder_windows import instagram_connection, instagram_trial
 
         monkeypatch.setattr(instagram_trial, "__file__", str(tmp_path / "src" / "package" / "instagram_trial.py"))
@@ -76,7 +76,7 @@ def local(tmp_path, browser_port, request, monkeypatch):
         shared.mkdir(parents=True)
         (shared / "owner.json").write_text(json.dumps({"project_root": str(tmp_path)}), encoding="utf-8")
         settings["runtime"]["disable_scheduler"] = True
-        grant = instagram_trial.AuthGrant("host.a_b", time.time() + 600, 20, True, True)
+        grant = instagram_trial.AuthGrant("host.a_b", time.time() + 600, 20, True, True, request.param == "sample")
         viewer = instagram_connection.InstagramViewer(hosts={"host.a_b": None}, expires=grant.expires, grant=grant)
     elif getattr(request, "param", None) == "login":
         import os
@@ -810,7 +810,11 @@ def auth_transport(local, monkeypatch):
 
     async def reply(self, request):
         path = request.url.path.removeprefix("/api/v1/")
-        assert request.method == "POST" and request.url.host in {"i.instagram.com", "b.i.instagram.com"}
+        if request.method == "GET" and viewer and viewer.record_once:
+            assert request.url.host == "i.instagram.com"
+            assert path in {"users/host.a_b/usernameinfo/", "live/web_info/"}
+        else:
+            assert request.method == "POST" and request.url.host in {"i.instagram.com", "b.i.instagram.com"}
         calls.append(path)
         value = responses[path]
         if not isinstance(value, httpx.Response):
@@ -996,6 +1000,87 @@ def test_auth_termination(local, auth_transport, case, monkeypatch):
     assert not viewer._client and not viewer.trial and viewer.cancelled.is_set()
     with exclusive(trial.path.parent / "runtime.lock"), exclusive(trial.path.parent / "external.lock"):
         pass
+
+
+def sample_response(service, responses):
+    create_streamer(service.engine, platform="instagram", identifier=URL)
+    owner = {"pk": 100, "username": "host.a_b", "is_private": False}
+    responses["users/host.a_b/usernameinfo/"] = {"user": owner}
+    responses["live/web_info/"] = {"id": 700, "broadcast_status": "live", "visibility": "public",
+                                   "broadcast_owner": owner, "dash_abr_playback_url": "https://test.cdninstagram.com/live.mpd"}
+
+
+@pytest.mark.parametrize("local", ["sample"], indirect=True)
+@pytest.mark.parametrize("case", ["offline", "wrong", "cdn", "private", "cancel"])
+def test_sample_guard(local, auth_transport, case):
+    service, viewer = local
+    calls, responses = auth_transport
+    sample_response(service, responses)
+    live = responses["live/web_info/"]
+    if case == "offline":
+        live["broadcast_status"] = "offline"
+    elif case == "wrong":
+        live["broadcast_owner"] = {**live["broadcast_owner"], "pk": 101}
+    elif case == "cdn":
+        live["dash_abr_playback_url"] = "https://test.cdninstagram.com.invalid/live.mpd"
+    elif case == "private":
+        live["visibility"] = "private"
+    prep = service.web.preparation
+    issue = dict(action="issue", account="host.a_b", confirmed=True, username="viewer", password="synthetic",
+                 revision=prep.revision)
+    with pytest.raises(Rejected):
+        prep.act(issue)
+    prep.act(dict(**issue, record_once=True))
+    start = dict(action="start", revision=prep.revision)
+    if case == "cancel":
+        prep.cancel()
+        with pytest.raises(Rejected):
+            prep.act(start)
+        assert not calls
+        return
+    result = prep.act(start)
+    assert result["state"] == ("sample_offline" if case == "offline" else "stopped"), calls
+    assert calls[-2:] == ["users/host.a_b/usernameinfo/", "live/web_info/"]
+    assert not viewer.trial and not list(service.recorder.recording.glob("instagram-*"))
+
+
+@pytest.mark.serial
+@pytest.mark.parametrize("local", ["sample"], indirect=True)
+def test_sample_web(local, auth_transport, ui, dash, monkeypatch):
+    import os
+
+    from playwright.sync_api import expect
+
+    from live_recorder_windows import media
+    from live_recorder_windows.external import ExternalHeld
+    from live_recorder_windows.runtime import process_creation_time
+
+    service, viewer = local
+    calls, responses = auth_transport
+    sample_response(service, responses)
+    service.target.endpoint.write_text(json.dumps({"project_root": str(service.target.root), "pid": os.getpid(),
+                                                    "pid_created_at": process_creation_time(os.getpid())}), encoding="utf8")
+    capture = media.capture_stream
+
+    def local_media(source, quality, raw, settings, end, *args, **kwargs):
+        viewer.trial.check_sample("700", source.hosts)
+        with pytest.raises(ExternalHeld):
+            viewer.trial.check_sample("700", ("other.fbcdn.net",))
+        assert 0 < end - time.monotonic() <= 30
+        source.port, source.manifest = dash.port, None
+        return capture(source, quality, raw, settings, min(end, time.monotonic() + 12), *args, **kwargs)
+
+    monkeypatch.setattr(media, "capture_stream", local_media)
+    ui.goto("/settings#credentials")
+    ui.wait_for_selector('body[data-ready="1"]')
+    ui.click("#ig-open")
+    ui.fill("#ig-user", "viewer")
+    ui.fill("#ig-password", "synthetic")
+    ui.check("#ig-confirm")
+    ui.get_by_role("button", name="認証して録画").click()
+    expect(ui.locator("#ig-status")).to_contain_text("MP4", timeout=45000)
+    assert calls[-2:] == ["users/host.a_b/usernameinfo/", "live/web_info/"]
+    assert viewer.trial is None and len(list(service.recorder.recording.glob("instagram-*/sample.mp4"))) == 1
 
 
 @pytest.mark.parametrize("local", ["auth"], indirect=True)

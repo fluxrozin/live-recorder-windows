@@ -124,6 +124,28 @@ def test_real_senders_disabled(trial):
     assert state(trial)["dash"] == 0
 
 
+def test_sample_ledger(tmp_path):
+    from live_recorder_windows.instagram_trial import SAMPLE_SCOPE
+
+    trial = Trial.acquire(tmp_path, time.time() + 600, scope=SAMPLE_SCOPE)
+    try:
+        trial.consume_auth_attempt()
+        with pytest.raises(ExternalHeld):
+            trial.consume_auth_attempt()
+        with pytest.raises(ExternalHeld):
+            trial.charge("fbns")
+        trial.charge("api", 8)
+        assert trial.record("700", sample_host="media.cdninstagram.com") <= time.time() + 30
+        with pytest.raises(ExternalHeld):
+            trial.record("700", sample_host="media.cdninstagram.com")
+        trial.charge("dash", 192, bid="700")
+        with pytest.raises(ExternalHeld):
+            trial.charge("dash", bid="700")
+        assert state(trial)["dash"] == 192 and state(trial)["stopped"]
+    finally:
+        trial.release()
+
+
 def test_auth_usage_and_rolling_window(tmp_path, monkeypatch):
     from live_recorder_windows import instagram_trial as ig
 

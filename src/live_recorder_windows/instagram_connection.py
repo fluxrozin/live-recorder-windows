@@ -355,6 +355,9 @@ class InstagramViewer(LocalViewer):
             poll_seconds, comment_seconds, heartbeat_seconds = POLL_SECONDS, COMMENT_SECONDS, HEARTBEAT_SECONDS
         self.grant = grant
         self.normal_login = type(grant) is LoginGrant
+        self.record_once = type(grant) is AuthGrant and grant.record_once
+        self._sample_request = None
+        self._sample_sent = False
         self.auth_only = self.normal_login or type(grant) is AuthGrant
         self._attempted = False
         self._verified = False
@@ -549,7 +552,8 @@ class InstagramViewer(LocalViewer):
             raise ViewerError("instagram_unknown")
 
     def _require_auth(self):
-        if not self.auth_only or not self.authenticating or self._authenticated or not self._attempted:
+        if (not self.auth_only or not self.authenticating or not self._attempted
+                or (self._authenticated and not (self.record_once and self._sample_request))):
             require_live()
         self.grant.check(self.target)
         if self.normal_login:
@@ -653,7 +657,15 @@ class InstagramViewer(LocalViewer):
         host, path = url.host, url.path
         if url.scheme != "https" or url.port or url.userinfo or url.fragment or b"%" in url.raw_path.split(b"?")[0]:
             raise ViewerError("instagram_restricted")
-        if self.auth_only:
+        sample = self.record_once and self._authenticated
+        if sample:
+            self._require_auth()
+            expected, uid = self._sample_request
+            allowed = (not self._sample_sent and request.method == "GET" and host == MOBILE
+                       and request.headers.get("host") == MOBILE and path == API + expected
+                       and (not uid or url.params.get_list("target_user_id") == [uid]))
+            self._sample_sent = True
+        elif self.auth_only:
             self._require_auth()
             allowed = (host in {MOBILE, "b.i.instagram.com"} and request.headers.get("host") == host
                        and request.method == "POST" and AUTH_PATH.fullmatch(path)
@@ -671,7 +683,7 @@ class InstagramViewer(LocalViewer):
             raise ViewerError("instagram_restricted")
         self._check_operation()
         interval = None
-        discovery = path == API + "live/web_info/" or path.startswith(API + "feed/user/")
+        discovery = not sample and (path == API + "live/web_info/" or path.startswith(API + "feed/user/"))
         if discovery:
             self._expire_profile(self._account)
             if self._monitoring and self._account not in self.watch.following:
@@ -682,7 +694,9 @@ class InstagramViewer(LocalViewer):
                 if path != API + "live/web_info/":
                     raise ViewerError("instagram_follow_unknown")
                 self._reserve(self._account, monitoring=self._monitoring, discovery=True)
-        if host == WEB:
+        if sample:
+            interval = ("sample:" + ("poll" if uid else "profile"), POLL_SECONDS)
+        elif host == WEB:
             if path.endswith("/get_comment/"):
                 interval = ("comment", self.comment_seconds)
             else:
@@ -770,7 +784,7 @@ class InstagramViewer(LocalViewer):
             context = self._client.bloks_extract_context_data(data, continuation)
             if not isinstance(context, str) or not context.strip():
                 raise ig.TwoFactorRequired()
-        if response.status_code >= 500 or response.status_code == 408 or (host == WEB and not response.is_success):
+        if response.status_code >= 500 or response.status_code == 408 or ((sample or host == WEB) and not response.is_success):
             raise ViewerError("instagram_unknown")
         self._confirm_response()
         self._check_operation()
@@ -894,6 +908,40 @@ class InstagramViewer(LocalViewer):
             with self._lifecycle:
                 self._auth_task = None
 
+    async def _sample_lookup(self):
+        async def read(path, uid=None):
+            self._sample_request = (path, uid)
+            self._sample_sent = False
+            try:
+                return await self._get(path, {"target_user_id": uid} if uid else None)
+            finally:
+                self._sample_request = None
+
+        with self._lifecycle:
+            self._require_running()
+            self._auth_task = asyncio.current_task()
+        try:
+            async with asyncio.timeout(min(20, self.trial.until_mono - time.monotonic())):
+                account = self.grant.account
+                user = (await read(f"users/{account}/usernameinfo/"))["user"]
+                if user["username"].casefold() != account or user["is_private"] is not False:
+                    raise ViewerError("identity_unconfirmed")
+                uid = _id(user["pk"])
+                data = await read("live/web_info/", uid)
+                if data.get("broadcast_status") in {"ended", "stopped", "not_live", "offline"}:
+                    return None
+                owner = data["broadcast_owner"]
+                if (data["broadcast_status"] != "live" or data["visibility"] != "public"
+                        or data.get("is_close_friends_only") or owner["is_private"] is not False
+                        or owner["username"].casefold() != account or _id(owner["pk"]) != uid):
+                    raise ViewerError("identity_unconfirmed")
+                return _id(data["id"]), data["dash_abr_playback_url"]
+        except asyncio.CancelledError:
+            raise ViewerError("instagram_revoked") from None
+        finally:
+            with self._lifecycle:
+                self._auth_task = None
+
     def authenticate(self, code):
         # CAAのコード入力だけは同じチャレンジを一度だけ継続する。
         with self._operation():
@@ -931,6 +979,15 @@ class InstagramViewer(LocalViewer):
                     self._runner.run(self._authenticate_once("") if self.auth_only else self._login())
                 self.trial.check()
                 self._check_operation()
+                if self.record_once and self.web_cookies_ready():
+                    pair = self._runner.run(self._sample_lookup())
+                    if not pair:
+                        return "sample_offline"
+                    self._require_running()
+                    self.grant.check(self.target)
+                    if self.grant.account not in self.auth_targets():
+                        return "stopped"
+                    return self.save_sample(*pair)
                 if self.auth_only:
                     return "authenticated" if self.web_cookies_ready() else "cookies_missing"
                 return "active"

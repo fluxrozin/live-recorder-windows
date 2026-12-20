@@ -4,6 +4,7 @@ import re
 import subprocess
 import threading
 import time
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from .database import streamers
@@ -23,6 +24,9 @@ AUTH_CREDENTIALS = {
     "instagram_password": ("LIVE_RECORDER_INSTAGRAM_AUTH_PASSWORD", "実認証専用・視聴者パスワード"),
 }
 AUTH_TEXT = {
+    "sample_offline": "対象は配信中ではありません。再照会はしません。",
+    "sample_saved": "専用録画先に映像・音声を確認したMP4を保存しました。",
+    "sample_failed": "単発録画を確定できませんでした。再接続はしません。",
     "two_factor": "二段階認証が必要です。確認コードを一度だけ入力してください。",
     "authenticated": "認証成功。視聴者IDを自動取得しました。Web用Cookieは揃っています。Web接続は未確認です。",
     "cookies_missing": "認証成功。視聴者IDを自動取得しました。Web用Cookieが不足しています。",
@@ -68,11 +72,62 @@ class Preparation:
         self.viewer_id = None
         self.host_id = None
         self.auth_only = getattr(viewer, "auth_only", False)
+        self.record_once = getattr(viewer, "record_once", False)
+        if self.record_once:
+            viewer.save_sample = self._save_sample
         self._finished = False
         self._pending_release = None
         self._expiry = None
         if self.auth_only:
             viewer.auth_targets = self.targets
+
+    def _save_sample(self, bid, manifest):
+        from .capture import check_capacity
+        from .instagram_trial import check_media_url
+        from .media import FinalizationBudget, LocalDash, MediaTools, capture_stream
+
+        host = urlsplit(manifest).hostname
+        check_media_url(manifest, (host,))
+        viewer = self.viewer
+        service = self.service
+        trial = viewer.trial
+        stop = viewer.cancelled
+        root = service.recorder.recording
+        if not service.target.media_ready(service.settings, root):
+            return "sample_failed"
+        tools = MediaTools.resolve()
+        check_capacity(service.engine, service.settings, root, 0)
+        directory = root / ("instagram-" + uuid4().hex)
+        directory.mkdir()
+        raw, pending = directory / "source.ts", directory / "checking.mp4"
+        expires = trial.record(bid, sample_host=host)
+        end = min(trial.until_mono, time.monotonic() + min(30, expires - time.time()))
+        source = LocalDash(bid, None, tools.ffmpeg, viewer.budget, viewer.maximum, expires,
+                           lambda reason: stop.set(), generation=trial.generation, manifest=manifest, hosts=(host,))
+        try:
+            capture_stream(source, "best", raw, service.settings["recording"]["streamlink"], end, stop, None,
+                           lambda size: check_capacity(service.engine, service.settings, directory, size), platform="instagram")
+            if stop.is_set() or not raw.stat().st_size:
+                return "sample_failed"
+            check_capacity(service.engine, service.settings, directory, raw.stat().st_size, remux=True)
+            budget = FinalizationBudget(time.monotonic() + 20, interrupt=stop)
+            tools.remux(raw, pending, budget, "error")
+            tools.probe(pending, budget, require_audio=True)
+            if stop.is_set() or service.stopping:
+                return "sample_failed"
+            pending.rename(directory / "sample.mp4")
+            return "sample_saved"
+        except Exception:
+            if reap := getattr(stop, "reap_child", None):
+                trial.begin_shutdown(time.monotonic() + 5)
+                # 子回収前は外側のSDK操作と共通排他を解放しない。サービスの停止側は共通期限で打ち切る。
+                while True:
+                    try:
+                        reap(time.monotonic() + 0.2)
+                        break
+                    except (OSError, subprocess.TimeoutExpired):
+                        time.sleep(0.05)
+            return "sample_failed"
 
     def targets(self):
         with self.service.engine.connect() as db:
@@ -182,7 +237,10 @@ class Preparation:
                 revision = self._closing_revision if pending else self._closed_revision
                 can_issue = False
             message = AUTH_TEXT.get(state, TEXT.get(state)) if self.auth_only else TEXT[state]
+            if self.record_once and state == "authenticating":
+                message = "認証・配信照会・最長30秒の録画を処理中です。許可を取り消せます。"
             return {"revision": revision, "state": state, "message": message,
+                    "record_once": self.record_once,
                     "account": self.account, "deadline": self.deadline,
                     "can_issue": can_issue,
                     "auth_only": self.auth_only, "replay": bool(self.viewer) and not self.auth_only}
@@ -201,6 +259,10 @@ class Preparation:
                 return self.status()
             state = self.status()["state"]
             issue_keys = {"account", "confirmed"}
+            if self.record_once:
+                issue_keys.add("record_once")
+                if action == "issue" and body.get("record_once") is not True:
+                    raise Rejected(422, "単発録画の確認が必要です")
             if not self.auth_only:
                 issue_keys.update({"host_id", "viewer_id"})
             if action == "issue" and (keys == issue_keys or (
@@ -262,7 +324,10 @@ class Preparation:
                     self._expiry.daemon = True
                     self._expiry.start()
                 else:
-                    self._finish_auth(result if result in {"authenticated", "cookies_missing", "challenge"} else "stopped")
+                    allowed = {"authenticated", "cookies_missing", "challenge"}
+                    if self.record_once:
+                        allowed.update({"sample_offline", "sample_failed", "sample_saved"})
+                    self._finish_auth(result if result in allowed else "stopped")
                 return self.status()
             if self.revision != revision or self.status()["state"] != "authenticating":
                 self.viewer.discard_login()

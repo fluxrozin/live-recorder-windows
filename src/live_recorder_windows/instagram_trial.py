@@ -24,6 +24,7 @@ from .runtime import Busy, Target, exclusive, process_creation_time, read_json
 
 TRIAL_SECONDS = 600
 AUTH_PER_MINUTE = 20
+SAMPLE_SCOPE = "instagram-sample-30s"
 # 専用環境での実証と独立レビューの両方が完了するまで通常送信を閉じる。
 LOGIN_ENABLED = False
 RECORD_SECONDS = 300
@@ -77,10 +78,11 @@ class AuthGrant:
     shared_per_minute: int | None
     signing_confirmed: bool
     reviewed: bool
+    record_once: bool = False
 
     @property
     def scope(self):
-        return "instagram-auth-only"
+        return SAMPLE_SCOPE if self.record_once else "instagram-auth-only"
 
     def check(self, target):
         from .streamers import validate_account
@@ -88,7 +90,7 @@ class AuthGrant:
         root = Path(__file__).resolve().parents[2] / "build" / "ig-live"
         if (not target.dedicated or target.root != root or target != Target.resolve(root)
                 or not math.isfinite(self.expires) or time.time() >= self.expires
-                or self.signing_confirmed is not True or self.reviewed is not True
+                or self.signing_confirmed is not True or self.reviewed is not True or type(self.record_once) is not bool
                 or type(self.shared_per_minute) is not int or self.shared_per_minute != AUTH_PER_MINUTE
                 or validate_account("instagram", self.account) != self.account):
             raise ExternalHeld("認証試験の専用環境・対象・期限・署名・共有枠・レビューを確認できません")
@@ -550,9 +552,10 @@ class Trial:
     def consume_auth_attempt(self):
         # 今回の許可は1回。期限をまたいだ再起動でも使用済みの事実だけを共通台帳に残す。
         with self._db() as db:
-            self._active(db, time.time())
+            row = self._active(db, time.time())
+            permit = SAMPLE_SCOPE if row["scope"] == SAMPLE_SCOPE else "initial-auth"
             db.execute("CREATE TABLE IF NOT EXISTS instagram_auth_usage(permit TEXT PRIMARY KEY)")
-            if not db.execute("INSERT OR IGNORE INTO instagram_auth_usage VALUES('initial-auth')").rowcount:
+            if not db.execute("INSERT OR IGNORE INTO instagram_auth_usage VALUES(?)", (permit,)).rowcount:
                 raise ExternalHeld("認証試験の許可は使用済みです")
 
     def expire_media(self):
@@ -578,7 +581,7 @@ class Trial:
                 self._permit[0] = 0
                 self.ensure_permitted()
 
-    def record(self, bid, *, current=None):
+    def record(self, bid, *, current=None, sample_host=None):
         with self._db() as db:
             if current and not current():
                 return None
@@ -587,7 +590,17 @@ class Trial:
             row = self._active(db, now)
             if row["bid"] is not None and row["bid"] != bid:
                 raise ExternalHeld("試験対象の配信が変わりました")
-            deadline = row["record_until"] or min(row["deadline"], now + RECORD_SECONDS)
+            if row["scope"] == SAMPLE_SCOPE:
+                if not sample_host or row["bid"] is not None or not re.fullmatch("[1-9][0-9]{0,39}", bid):
+                    raise ExternalHeld("単発録画は1配信1回だけです")
+                check_media_url(f"https://{sample_host}/", (sample_host,))
+                db.execute("CREATE TABLE IF NOT EXISTS instagram_sample(id INTEGER PRIMARY KEY, generation TEXT, host TEXT)")
+                db.execute("INSERT OR REPLACE INTO instagram_sample VALUES(1,?,?)", (self.generation, sample_host))
+                deadline = min(row["deadline"], now + 30)
+            else:
+                if sample_host:
+                    raise ExternalHeld("単発録画の許可がありません")
+                deadline = row["record_until"] or min(row["deadline"], now + RECORD_SECONDS)
             db.execute("UPDATE instagram_trial SET bid=?, record_until=?, last=?", (bid, deadline, now))
             db.execute("UPDATE instagram_owner SET record_mono=coalesce(record_mono,?)",
                        (mono + deadline - now,))
@@ -596,6 +609,25 @@ class Trial:
                 db.rollback()
                 return None
             return deadline
+
+    def check_sample(self, bid, hosts):
+        # 子の入力だけでは許可しない。共通台帳・専用親の起動世代・MPDの配信先を固定する。
+        with self._db() as db:
+            row = self._active(db, time.time())
+            if row["scope"] != SAMPLE_SCOPE or not bid or row["bid"] != bid or not row["record_until"]:
+                require_live()
+            root = Path(__file__).resolve().parents[2] / "build" / "ig-live"
+            target = Target.resolve(root)
+            target.check_owner()
+            endpoint = read_json(target.endpoint)
+            owner = db.execute("SELECT pid,created FROM instagram_owner WHERE generation=?", (self.generation,)).fetchone()
+            control = checked_local_path(configured_path(os.environ["LOCALAPPDATA"]) / "live-recorder-windows" / "control")
+            host = db.execute("SELECT host FROM instagram_sample WHERE generation=?", (self.generation,)).fetchone()
+            if (not target.dedicated or self.path != control / "external-budget.sqlite3"
+                    or not owner or endpoint.get("project_root") != str(root)
+                    or tuple(owner) != (endpoint.get("pid"), endpoint.get("pid_created_at"))
+                    or not host or tuple(hosts) != (host[0],)):
+                require_live()
 
     def following(self, confirmed):
         with self._db() as db:
@@ -719,6 +751,11 @@ class Trial:
             if kind in {"dash", "media_bytes"} and row["record_until"] is None:
                 raise TrialHalt("配信が確定していません", 52)
             full = kind == "dash" and row["media_bytes"] >= CAPS["media_bytes"]
+            if row["scope"] == SAMPLE_SCOPE:
+                if kind in {"connections", "fbns"}:
+                    require_live()
+                if kind in {"api", "dash"}:
+                    full |= row["api"] + row["dash"] + amount > 200
             if not full and type(amount) is int and 0 <= amount <= ceiling - row[kind]:
                 if kind == "connections":
                     if db.execute("SELECT 1 FROM instagram_interval WHERE name='fbns-open'").fetchone():
@@ -885,5 +922,5 @@ class Trial:
         Target(root, self.path.parent.parent / "config.toml", self.path.parent, False).check_owner()
         with exclusive(self.path.parent / "runtime.lock"), exclusive(self.path.parent / "external.lock"):
             with self._db(receiving=True) as db:
-                db.execute("UPDATE instagram_trial SET generation=NULL WHERE generation=? AND scope='instagram-auth-only'",
-                           (self.generation,))
+                db.execute("UPDATE instagram_trial SET generation=NULL WHERE generation=? AND scope IN (?,?)",
+                           (self.generation, "instagram-auth-only", SAMPLE_SCOPE))
