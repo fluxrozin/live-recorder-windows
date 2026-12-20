@@ -42,25 +42,30 @@ async def _restore_sdk(settings):
     silent.disabled = True
     # 初期化のbase_headers生成時にUSDID鍵があるとSDKが自動署名する。
     initial = settings.copy()
-    usdid = initial.pop("usdid", None)
+    initial.pop("usdid", None)
     client = Client(settings=initial, logger=silent, private_transport="requests", public_transport="requests")
     try:
-        if usdid is not None:
-            client.set_usdid_settings(usdid)
-            if client.get_usdid_settings() != usdid:
-                raise ValueError("端末情報の復元結果が一致しません")
-        # aiograpi 2.1.25 は初期化中のTLS設定でHTTPXクライアントを再作成する。
-        # その後でCookieを戻す。login_by_sessionid は外部照会を伴うため使用しない。
-        cookies = settings["cookies"]
-        client.private.set_cookies(cookies)
-        if (str(client.user_id) != cookies["ds_user_id"] or client.sessionid != cookies["sessionid"]
-                or client.cookie_dict.get("csrftoken") != cookies["csrftoken"]
-                or client.uuid != settings["uuids"]["uuid"]
-                or client.android_device_id != settings["uuids"]["android_device_id"]):
-            raise ValueError("セッションの復元結果が一致しません")
+        apply_session(client, settings)
         return settings
     finally:
         await asyncio.gather(*(transport._client.aclose() for transport in (client.private, client.public, client.graphql)))
+
+
+def apply_session(client, settings):
+    usdid = settings.get("usdid")
+    if usdid is not None:
+        client.set_usdid_settings(usdid)
+        if client.get_usdid_settings() != usdid:
+            raise ValueError("端末情報の復元結果が一致しません")
+    # aiograpi 2.1.25 は初期化中のTLS設定でHTTPXクライアントを再作成する。
+    # その後でCookieを戻す。login_by_sessionid は外部照会を伴うため使用しない。
+    cookies = settings["cookies"]
+    client.private.set_cookies(cookies)
+    if (str(client.user_id) != cookies["ds_user_id"] or client.sessionid != cookies["sessionid"]
+            or client.cookie_dict.get("csrftoken") != cookies["csrftoken"]
+            or client.uuid != settings["uuids"]["uuid"]
+            or client.android_device_id != settings["uuids"]["android_device_id"]):
+        raise ValueError("セッションの復元結果が一致しません")
 
 
 def restore_session(secrets):
@@ -70,7 +75,7 @@ def restore_session(secrets):
     return validate_session(json.loads(raw))
 
 
-def validate_session(session):
+def check_session(session):
     cookies = session["cookies"]
     if (set(session) - {"cookies", "authorization_data", "uuids", "mid", "device_settings", "user_agent", "usdid"}
             or not session["uuids"] or not session["device_settings"]
@@ -78,6 +83,10 @@ def validate_session(session):
             or not cookies["sessionid"] or not cookies["csrftoken"]
             or str(session["authorization_data"].get("ds_user_id", cookies["ds_user_id"])) != cookies["ds_user_id"]):
         raise ValueError("セッションを確認できません")
+
+
+def validate_session(session):
+    check_session(session)
     return asyncio.run(_restore_sdk(session))
 
 

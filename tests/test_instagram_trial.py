@@ -124,10 +124,9 @@ def test_real_senders_disabled(trial):
     assert state(trial)["dash"] == 0
 
 
-def test_sample_ledger(tmp_path):
-    from live_recorder_windows.instagram_trial import SAMPLE_SCOPE
-
-    trial = Trial.acquire(tmp_path, time.time() + 600, scope=SAMPLE_SCOPE)
+@pytest.mark.parametrize("scope", ["instagram-sample-30s", "instagram-sample-saved-30s"])
+def test_sample_ledger(tmp_path, scope):
+    trial = Trial.acquire(tmp_path, time.time() + 600, scope=scope)
     try:
         trial.consume_auth_attempt()
         with pytest.raises(ExternalHeld):

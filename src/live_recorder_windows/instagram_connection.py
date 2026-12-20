@@ -409,6 +409,8 @@ class InstagramViewer(LocalViewer):
         self.grant = grant
         self.normal_login = type(grant) is LoginGrant
         self.fresh = type(grant) is AuthGrant and grant.fresh
+        self.reuse = type(grant) is AuthGrant and grant.reuse
+        self.sample_stage = "idle"
         self._username = self._password = None
         self.record_once = type(grant) is AuthGrant and grant.record_once
         self.diagnostic = None
@@ -427,7 +429,7 @@ class InstagramViewer(LocalViewer):
         if self.auth_only:
             if not web_required or http is not None or manifests or hosts != {grant.account: None}:
                 raise ExternalHeld("認証試験の対象が一致しません")
-            self.credentials = {} if self.normal_login or self.fresh else AUTH_CREDENTIALS
+            self.credentials = {} if self.normal_login or self.fresh or self.reuse else AUTH_CREDENTIALS
             expires = min(expires, grant.expires)
         elif grant is not None:
             require_live()
@@ -618,6 +620,12 @@ class InstagramViewer(LocalViewer):
                 or (self._authenticated and not (self.record_once and self._sample_request))):
             require_live()
         self.grant.check(self.target)
+        if self.reuse:
+            if (not self._authenticated or not self._sample_request or not self._client or not self.viewer_id
+                    or str(self._client.user_id) != self.viewer_id or not self.web_cookies_ready()
+                    or self._account != self.grant.account or self._account not in self.auth_targets()):
+                raise ExternalHeld("保存済みセッションの照会条件が一致しません")
+            return
         if self.normal_login:
             if not self._client or self._client.username != self._username or self._account != self.grant.account:
                 raise ExternalHeld("ログイン対象が変わりました")
@@ -720,6 +728,8 @@ class InstagramViewer(LocalViewer):
         if url.scheme != "https" or url.port or url.userinfo or url.fragment or b"%" in url.raw_path.split(b"?")[0]:
             raise ViewerError("instagram_restricted")
         sample = self.record_once and self._authenticated
+        if self.reuse and not sample:
+            raise ViewerError("instagram_restricted")
         if sample:
             self._require_auth()
             expected, uid = self._sample_request
@@ -885,16 +895,11 @@ class InstagramViewer(LocalViewer):
             self.trial.restrict(self.trial.started, require_commit=False)
         raise ViewerError(reason)
 
-    async def _login(self):
-        self._check_operation()
-        if self._authenticated:
-            return
-        if self._client is not None:
-            raise ViewerError("instagram_expired")
+    async def _mobile_client(self, settings=None):
         silent = logging.Logger("instagram-private")
         silent.disabled = True
         client = self._client = _Mobile(logger=silent, private_transport="requests", public_transport="requests",
-                                        request_timeout=0, push_disabled=False)
+                                        request_timeout=0, push_disabled=False, settings=settings or {})
         client.request_logger = silent
         client.auto_id = self.auth_only
         client.with_challenge_flow = False
@@ -902,6 +907,35 @@ class InstagramViewer(LocalViewer):
             await session._client.aclose()
             session._client = httpx.AsyncClient(transport=httpx.MockTransport(self._send),
                                                  follow_redirects=False, trust_env=False)
+        return client
+
+    async def _restore_sample(self):
+        from .instagram_login import apply_session, check_session
+
+        self.sample_stage = "session"
+        self._check_operation()
+        self.grant.check(self.target)
+        if (not self.reuse or self.secrets.path != self.target.root / ".env"
+                or self.grant.account not in self.auth_targets()):
+            raise ExternalHeld("専用セッションの対象が一致しません")
+        settings = json.loads(self.secrets.instagram_session(trial=True))
+        check_session(settings)
+        # 保存済みの端末鍵は通信経路を固定した後にだけ復元する。
+        initial = {k: v for k, v in settings.items() if k != "usdid"}
+        client = await self._mobile_client(initial)
+        apply_session(client, settings)
+        self.viewer_id = _id(settings["cookies"]["ds_user_id"])
+        self._authenticated = True
+
+    async def _login(self):
+        self._check_operation()
+        if self.reuse:
+            raise ViewerError("instagram_restricted")
+        if self._authenticated:
+            return
+        if self._client is not None:
+            raise ViewerError("instagram_expired")
+        client = await self._mobile_client()
         try:
             transient = self.normal_login or self.fresh
             login = self._username if transient else self.secrets.stored[self.credentials["instagram_user"][0]]
@@ -992,10 +1026,12 @@ class InstagramViewer(LocalViewer):
         try:
             async with asyncio.timeout(min(20, self.trial.until_mono - time.monotonic())):
                 account = self.grant.account
+                self.sample_stage = "profile"
                 user = (await read(f"users/{account}/usernameinfo/"))["user"]
                 if user["username"].casefold() != account or user["is_private"] is not False:
                     raise ViewerError("identity_unconfirmed")
                 uid = _id(user["pk"])
+                self.sample_stage = "broadcast"
                 data = await read("live/web_info/", uid)
                 if data.get("broadcast_status") in {"ended", "stopped", "not_live", "offline"}:
                     return None
@@ -1046,7 +1082,11 @@ class InstagramViewer(LocalViewer):
             self.authenticating = True
             try:
                 self._check_operation()
-                if code:
+                if self.reuse:
+                    if code:
+                        return "stopped"
+                    self._runner.run(self._restore_sample())
+                elif code:
                     if not self._client or self._challenge_generation != self.trial.generation:
                         return "reauth"
                     ok = self._runner.run(self._authenticate_once(code) if self.auth_only else self._client.submit(code))
@@ -1060,18 +1100,23 @@ class InstagramViewer(LocalViewer):
                 self._check_operation()
                 if self.record_once and self.web_cookies_ready():
                     pair = self._runner.run(self._sample_lookup())
+                    if self.reuse and (not self.web_cookies_ready() or str(self._client.user_id) != self.viewer_id):
+                        return "stopped"
                     if not pair:
                         return "sample_offline"
                     self._require_running()
                     self.grant.check(self.target)
                     if self.grant.account not in self.auth_targets():
                         return "stopped"
+                    self.sample_stage = "recording"
                     return self.save_sample(*pair)
+                if self.reuse:
+                    return "stopped"
                 if self.auth_only:
                     return "authenticated" if self.web_cookies_ready() else "cookies_missing"
                 return "active"
             except ig.TwoFactorRequired:
-                if not code and (self._client.code_context or self._client.two_step):
+                if not self.reuse and not code and (self._client.code_context or self._client.two_step):
                     self.trial.check()
                     self._challenge_generation = self.trial.generation
                     return "two_factor"

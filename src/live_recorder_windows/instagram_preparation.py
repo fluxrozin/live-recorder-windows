@@ -76,6 +76,7 @@ class Preparation:
         self.record_once = getattr(viewer, "record_once", False)
         self.diagnose = getattr(viewer, "diagnostic", None) is not None
         self.fresh = getattr(viewer, "fresh", False)
+        self.reuse = getattr(viewer, "reuse", False)
         self.session_saved = False
         if self.record_once:
             viewer.save_sample = self._save_sample
@@ -244,6 +245,15 @@ class Preparation:
             if self.record_once and state == "authenticating":
                 message = "認証・配信照会・最長30秒の録画を処理中です。許可を取り消せます。"
             extra = {}
+            if self.reuse:
+                stage = self.viewer.sample_stage
+                extra = {"reuse": True, "sample_stage": stage}
+                if state == "authenticating":
+                    message = "保存済みセッションで配信照会・最長30秒の録画を処理中です。許可を取り消せます。"
+                elif state == "stopped":
+                    step = {"idle": "開始前", "session": "専用セッションの復元", "profile": "プロフィールの確認",
+                            "broadcast": "配信情報の確認", "recording": "録画"}[stage]
+                    message = f"{step}の段階で停止しました。再ログイン・再送は行いません。"
             if self.diagnose:
                 signals = self.viewer.diagnostic.copy()
                 extra = {"diagnostic": signals, "session_saved": self.session_saved}
@@ -289,6 +299,10 @@ class Preparation:
             state = self.status()["state"]
             issue_keys = {"account", "confirmed"}
             start_keys = {"username", "password"} if self.fresh else set()
+            if self.reuse:
+                issue_keys.add("reuse")
+                if action == "issue" and body.get("reuse") is not True:
+                    raise Rejected(422, "保存済みセッションの使用確認が必要です")
             if self.fresh:
                 issue_keys.add("fresh")
                 if action == "issue" and body.get("fresh") is not True:
@@ -304,12 +318,12 @@ class Preparation:
             if not self.auth_only:
                 issue_keys.update({"host_id", "viewer_id"})
             if action == "issue" and (keys == issue_keys or (
-                    self.auth_only and not self.fresh and keys == issue_keys | {"username", "password"})):
+                    self.auth_only and not (self.fresh or self.reuse) and keys == issue_keys | {"username", "password"})):
                 self.issue(body)
                 return self.status()
             elif self.viewer and ((action == "start" and state == "issued" and keys == start_keys)
                                   or (not self.auth_only and action == "reauth" and state in {"challenge", "reauth"} and not keys)
-                                  or (action == "verify" and state == "two_factor" and keys == {"code"})):
+                                  or (not self.reuse and action == "verify" and state == "two_factor" and keys == {"code"})):
                 if action == "reauth" and self.service.recorder.has_active_recordings():
                     raise Rejected(409, "録画停止処理の完了後に再認証してください")
                 code = body.get("code", "")
@@ -437,9 +451,9 @@ class Preparation:
                 self.viewer.grant.check(self.service.target)
             except ExternalHeld:
                 raise Rejected(409, "実認証の許可条件を確認できません") from None
-            if not self.fresh and "username" in body:
+            if not (self.fresh or self.reuse) and "username" in body:
                 self._save_login(body["username"], body["password"])
-        if not self.fresh and not secrets.activate_instagram_test(auth_only=self.auth_only):
+        if not (self.fresh or self.reuse) and not secrets.activate_instagram_test(auth_only=self.auth_only):
             raise Rejected(409, "専用のユーザー名とパスワードを登録してください")
         self.account = account
         self.viewer_id = body.get("viewer_id")

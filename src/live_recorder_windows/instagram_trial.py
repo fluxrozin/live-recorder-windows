@@ -25,6 +25,8 @@ from .runtime import Busy, Target, exclusive, process_creation_time, read_json
 TRIAL_SECONDS = 600
 AUTH_PER_MINUTE = 20
 SAMPLE_SCOPE = "instagram-sample-30s"
+REUSE_SCOPE = "instagram-sample-saved-30s"
+SAMPLE_SCOPES = (SAMPLE_SCOPE, REUSE_SCOPE)
 DIAGNOSTIC_SCOPE = "instagram-auth-diagnostic"
 FRESH_SCOPE = "instagram-auth-diagnostic-fresh"
 # 専用環境での実証と独立レビューの両方が完了するまで通常送信を閉じる。
@@ -83,9 +85,12 @@ class AuthGrant:
     record_once: bool = False
     diagnose: bool = False
     fresh: bool = False
+    reuse: bool = False
 
     @property
     def scope(self):
+        if self.reuse:
+            return REUSE_SCOPE
         if self.fresh:
             return FRESH_SCOPE
         if self.diagnose:
@@ -101,6 +106,7 @@ class AuthGrant:
                 or self.signing_confirmed is not True or self.reviewed is not True or type(self.record_once) is not bool
                 or type(self.diagnose) is not bool or (self.diagnose and self.record_once)
                 or type(self.fresh) is not bool or (self.fresh and not self.diagnose)
+                or type(self.reuse) is not bool or (self.reuse and not self.record_once)
                 or type(self.shared_per_minute) is not int or self.shared_per_minute != AUTH_PER_MINUTE
                 or validate_account("instagram", self.account) != self.account):
             raise ExternalHeld("認証試験の専用環境・対象・期限・署名・共有枠・レビューを確認できません")
@@ -563,7 +569,7 @@ class Trial:
         # 今回の許可は1回。期限をまたいだ再起動でも使用済みの事実だけを共通台帳に残す。
         with self._db() as db:
             row = self._active(db, time.time())
-            permit = row["scope"] if row["scope"] in (SAMPLE_SCOPE, DIAGNOSTIC_SCOPE, FRESH_SCOPE) else "initial-auth"
+            permit = row["scope"] if row["scope"] in (*SAMPLE_SCOPES, DIAGNOSTIC_SCOPE, FRESH_SCOPE) else "initial-auth"
             db.execute("CREATE TABLE IF NOT EXISTS instagram_auth_usage(permit TEXT PRIMARY KEY)")
             if not db.execute("INSERT OR IGNORE INTO instagram_auth_usage VALUES(?)", (permit,)).rowcount:
                 raise ExternalHeld("認証試験の許可は使用済みです")
@@ -600,7 +606,7 @@ class Trial:
             row = self._active(db, now)
             if row["bid"] is not None and row["bid"] != bid:
                 raise ExternalHeld("試験対象の配信が変わりました")
-            if row["scope"] == SAMPLE_SCOPE:
+            if row["scope"] in SAMPLE_SCOPES:
                 if not sample_host or row["bid"] is not None or not re.fullmatch("[1-9][0-9]{0,39}", bid):
                     raise ExternalHeld("単発録画は1配信1回だけです")
                 check_media_url(f"https://{sample_host}/", (sample_host,))
@@ -624,7 +630,7 @@ class Trial:
         # 子の入力だけでは許可しない。共通台帳・専用親の起動世代・MPDの配信先を固定する。
         with self._db() as db:
             row = self._active(db, time.time())
-            if row["scope"] != SAMPLE_SCOPE or not bid or row["bid"] != bid or not row["record_until"]:
+            if row["scope"] not in SAMPLE_SCOPES or not bid or row["bid"] != bid or not row["record_until"]:
                 require_live()
             root = Path(__file__).resolve().parents[2] / "build" / "ig-live"
             target = Target.resolve(root)
@@ -761,7 +767,7 @@ class Trial:
             if kind in {"dash", "media_bytes"} and row["record_until"] is None:
                 raise TrialHalt("配信が確定していません", 52)
             full = kind == "dash" and row["media_bytes"] >= CAPS["media_bytes"]
-            if row["scope"] == SAMPLE_SCOPE:
+            if row["scope"] in SAMPLE_SCOPES:
                 if kind in {"connections", "fbns"}:
                     require_live()
                 if kind in {"api", "dash"}:
@@ -932,5 +938,5 @@ class Trial:
         Target(root, self.path.parent.parent / "config.toml", self.path.parent, False).check_owner()
         with exclusive(self.path.parent / "runtime.lock"), exclusive(self.path.parent / "external.lock"):
             with self._db(receiving=True) as db:
-                db.execute("UPDATE instagram_trial SET generation=NULL WHERE generation=? AND scope IN (?,?,?,?)",
-                           (self.generation, "instagram-auth-only", SAMPLE_SCOPE, DIAGNOSTIC_SCOPE, FRESH_SCOPE))
+                db.execute("UPDATE instagram_trial SET generation=NULL WHERE generation=? AND scope IN (?,?,?,?,?)",
+                           (self.generation, "instagram-auth-only", *SAMPLE_SCOPES, DIAGNOSTIC_SCOPE, FRESH_SCOPE))

@@ -29,11 +29,11 @@
   <label id="ig-otp" hidden>確認コード（保存されません） <input id="ig-code" class="inp" type="password" inputmode="numeric" maxlength="8" autocomplete="off"></label>
   <div class="ctl">
     {% if trial.auth_only %}
-    <button type="button" class="btn sm pri" data-open-dialog="ig-login" aria-haspopup="dialog" id="ig-open" hidden>ログイン</button>
+    <button type="button" class="btn sm pri" data-open-dialog="ig-login" aria-haspopup="dialog" id="ig-open" hidden>{{ "配信を確認" if trial.reuse is defined else "ログイン" }}</button>
     {% else %}
     <button type="button" class="btn sm pri" data-ig="issue" hidden>試験許可を発行</button>
     {% endif %}
-    <button type="button" class="btn sm pri" data-ig="start" hidden>{{ "認証して録画" if trial.record_once else ("実認証を開始" if trial.auth_only else "試験認証を開始") }}</button>
+    <button type="button" class="btn sm pri" data-ig="start" hidden>{{ "照会して録画" if trial.reuse is defined else ("認証して録画" if trial.record_once else ("実認証を開始" if trial.auth_only else "試験認証を開始")) }}</button>
     <button type="button" class="btn sm pri" data-ig="verify" hidden>コードを確認</button>
     <button type="button" class="btn sm pri" data-ig="reauth" hidden>再認証</button>
     <button type="button" class="btn sm dng" data-ig="revoke" hidden>許可を取り消す</button>

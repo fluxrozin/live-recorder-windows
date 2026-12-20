@@ -121,6 +121,18 @@
     <button type="button" class="btn" data-close data-initial-focus>閉じる</button>
   </div>
 </dialog>
+{% elif trial and trial.reuse is defined %}
+<dialog class="dlg" id="ig-login" aria-labelledby="ig-title">
+  <form method="dialog">
+    <div class="dc">
+      <h2 id="ig-title">保存済みセッションで配信を確認</h2>
+      <p>対象は <strong>@{{ trial_targets|first|default("") }}</strong> です。公開配信中の場合だけ最長30秒録画します。失効や拒否があれば停止します。</p>
+      <p class="hp">再ログイン・監視・コメント取得・再接続は行いません。全通信は最長10分で計200回、媒体は256 MiBまでです。</p>
+      <label><input type="checkbox" id="ig-confirm" data-record-once data-reuse required data-initial-focus> 専用セッションを使い、この対象の照会・署名と単発録画を1回許可する</label>
+    </div>
+    <div class="df"><button type="submit" class="btn pri">照会して録画</button><button type="button" class="btn" data-close>キャンセル</button></div>
+  </form>
+</dialog>
 {% elif instagram_login or (trial and trial.auth_only) %}
 <dialog class="dlg" id="ig-login" aria-labelledby="ig-title">
   <form method="dialog" autocomplete="off">

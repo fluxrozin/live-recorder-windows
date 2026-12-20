@@ -52,7 +52,7 @@ def test_bad_url(value):
 @pytest.fixture
 def local(tmp_path, browser_port, request, monkeypatch):
     root = tmp_path / "ig"
-    if getattr(request, "param", None) in {"auth", "sample", "diagnose", "fresh"}:
+    if getattr(request, "param", None) in {"auth", "sample", "diagnose", "fresh", "reuse"}:
         root = tmp_path / "build" / "ig-live"
         root.parent.mkdir()
     prepare_dedicated(Path.cwd(), root, browser_port)
@@ -67,7 +67,7 @@ def local(tmp_path, browser_port, request, monkeypatch):
     viewer = LocalViewer(hosts={"host.a_b": "100", "guest": "200"}, expires=time.time() + 120, maximum=300,
                          lookup=lambda name: None, read_page=lambda bid, cursor: Page(bid, ()), poll_seconds=0.5)
     viewer.read_profile = lambda name: {"username": name, "id": viewer.hosts[name], "followed_by_viewer": True}
-    if getattr(request, "param", None) in {"auth", "sample", "diagnose", "fresh"}:
+    if getattr(request, "param", None) in {"auth", "sample", "diagnose", "fresh", "reuse"}:
         from live_recorder_windows import instagram_connection, instagram_trial
 
         monkeypatch.setattr(instagram_trial, "__file__", str(tmp_path / "src" / "package" / "instagram_trial.py"))
@@ -77,8 +77,9 @@ def local(tmp_path, browser_port, request, monkeypatch):
         (shared / "owner.json").write_text(json.dumps({"project_root": str(tmp_path)}), encoding="utf-8")
         settings["runtime"]["disable_scheduler"] = True
         grant = instagram_trial.AuthGrant("host.a_b", time.time() + 600, 20, True, True,
-                                          record_once=request.param == "sample", diagnose=request.param in {"diagnose", "fresh"},
-                                          fresh=request.param == "fresh")
+                                          record_once=request.param in {"sample", "reuse"},
+                                          diagnose=request.param in {"diagnose", "fresh"},
+                                          fresh=request.param == "fresh", reuse=request.param == "reuse")
         viewer = instagram_connection.InstagramViewer(hosts={"host.a_b": None}, expires=grant.expires, grant=grant)
     elif getattr(request, "param", None) == "login":
         import os
@@ -814,6 +815,8 @@ def auth_transport(local, monkeypatch):
         path = request.url.path.removeprefix("/api/v1/")
         if request.method == "GET" and viewer and viewer.record_once:
             assert request.url.host == "i.instagram.com"
+            if viewer.reuse:
+                assert "fixture-session" in request.headers["cookie"]
             assert path in {"users/host.a_b/usernameinfo/", "live/web_info/"}
         else:
             assert request.method == "POST" and request.url.host in {"i.instagram.com", "b.i.instagram.com"}
@@ -1196,8 +1199,76 @@ def test_sample_guard(local, auth_transport, case):
     assert not viewer.trial and not list(service.recorder.recording.glob("instagram-*"))
 
 
+def prepare_sample_session(service, monkeypatch, case="ok"):
+    import asyncio
+
+    from aiograpi import Client
+
+    async def settings():
+        client = Client(private_transport="requests", public_transport="requests")
+        try:
+            return client.get_settings()
+        finally:
+            for transport in (client.private, client.public, client.graphql):
+                await transport._client.aclose()
+
+    raw = asyncio.run(settings())
+    values = {k: raw[k] for k in ("uuids", "mid", "device_settings", "user_agent", "usdid") if k in raw}
+    values["cookies"] = {"ds_user_id": "123", "sessionid": "fixture-session", "csrftoken": "fixture-csrf"}
+    values["authorization_data"] = {"ds_user_id": "456" if case == "mismatch" else "123"}
+    service.secrets.save_instagram_session(json.dumps(values), trial=case != "normal_only")
+    for method in ("login", "login_by_sessionid", "bloks_caa_login"):
+        monkeypatch.setattr(Client, method, lambda *_a, **_kw: pytest.fail("再ログイン"))
+
+
+@pytest.mark.parametrize("local", ["reuse"], indirect=True)
+@pytest.mark.parametrize("case", ["offline", "denied", "private", "wrong", "normal_only", "mismatch", "cancel", "429"])
+def test_reuse_sample(local, auth_transport, monkeypatch, case, caplog):
+    import httpx
+
+    from live_recorder_windows.external import ExternalHeld
+
+    service, viewer = local
+    prep = service.web.preparation
+    calls, responses = auth_transport
+    sample_response(service, responses)
+    prepare_sample_session(service, monkeypatch, case)
+    before = service.secrets.path.read_bytes()
+    with pytest.raises(ExternalHeld):
+        replace(viewer.grant, record_once=False).check(service.target)
+    profile, live = "users/host.a_b/usernameinfo/", "live/web_info/"
+    if case == "denied":
+        responses[live] = httpx.Response(401, json={"message": "login_required"})
+    elif case == "429":
+        responses[profile] = httpx.Response(429, json={"status": "fail"})
+    elif case == "wrong":
+        responses[live]["broadcast_owner"] = dict(responses[live]["broadcast_owner"], pk=101)
+    elif case == "private":
+        responses[profile]["user"]["is_private"] = True
+    else:
+        responses[live]["broadcast_status"] = "offline"
+    issue = dict(action="issue", account="host.a_b", confirmed=True, record_once=True, revision=prep.revision)
+    for invalid in (issue, dict(**issue, reuse=True, username="viewer", password="synthetic")):
+        with pytest.raises(Rejected):
+            prep.act(invalid)
+    assert prep.act(dict(**issue, reuse=True))["reuse"] and not calls
+    start = dict(action="start", revision=prep.revision)
+    if case == "cancel":
+        prep.cancel()
+    else:
+        result = prep.act(start)
+        assert result["state"] == ("sample_offline" if case == "offline" else "stopped"), calls
+        assert "fixture-session" not in str(result) + caplog.text
+    with pytest.raises(Rejected):
+        prep.act(start)
+    count = 0 if case in {"normal_only", "mismatch", "cancel"} else 1 if case in {"private", "429"} else 2
+    assert calls == [profile, live][:count]
+    assert service.secrets.path.read_bytes() == before
+    assert viewer._client is None and viewer.trial is None and not list(service.recorder.recording.glob("instagram-*"))
+
+
 @pytest.mark.serial
-@pytest.mark.parametrize("local", ["sample"], indirect=True)
+@pytest.mark.parametrize("local", ["sample", "reuse"], indirect=True)
 def test_sample_web(local, auth_transport, ui, dash, monkeypatch):
     import os
 
@@ -1223,14 +1294,24 @@ def test_sample_web(local, auth_transport, ui, dash, monkeypatch):
         return capture(source, quality, raw, settings, min(end, time.monotonic() + 12), *args, **kwargs)
 
     monkeypatch.setattr(media, "capture_stream", local_media)
+    if viewer.reuse:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(prepare_sample_session, service, monkeypatch).result()
     ui.goto("/settings#credentials")
     ui.wait_for_selector('body[data-ready="1"]')
     ui.click("#ig-open")
-    ui.fill("#ig-user", "viewer")
-    ui.fill("#ig-password", "synthetic")
+    if viewer.reuse:
+        expect(ui.locator("#ig-user, #ig-password, #ig-saved")).to_have_count(0)
+    else:
+        ui.fill("#ig-user", "viewer")
+        ui.fill("#ig-password", "synthetic")
     ui.check("#ig-confirm")
-    ui.get_by_role("button", name="認証して録画").click()
+    ui.get_by_role("button", name="照会して録画" if viewer.reuse else "認証して録画").click()
     expect(ui.locator("#ig-status")).to_contain_text("MP4", timeout=45000)
+    if viewer.reuse:
+        assert len(calls) == 2
     assert calls[-2:] == ["users/host.a_b/usernameinfo/", "live/web_info/"]
     assert viewer.trial is None and len(list(service.recorder.recording.glob("instagram-*/sample.mp4"))) == 1
 
