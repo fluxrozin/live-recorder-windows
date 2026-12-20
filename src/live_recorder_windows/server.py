@@ -158,6 +158,8 @@ class Service:
         self.engine = engine
         self.recording_ready = recording_ready
         self.allow_external = (not target.dedicated) if allow_external is None else allow_external
+        if getattr(instagram, "auth_only", False) and (self.allow_external or not settings["runtime"]["disable_scheduler"]):
+            raise ValueError("実認証試験では通常の外部接続と監視を無効にしてください")
         default_data, default_state, _ = target.directories(settings)
         self.data_dir = data_dir or default_data
         self.state_dir = state_dir or default_state
@@ -829,7 +831,16 @@ class Service:
             )
 
 
-def start(target: Target, *, auto_restart: bool = False):
+def start(target: Target, *, auto_restart: bool = False, instagram_auth=None):
+    viewer = None
+    if instagram_auth is not None:
+        from .instagram_connection import InstagramViewer
+        from .instagram_trial import AuthGrant
+
+        if auto_restart or type(instagram_auth) is not AuthGrant:
+            raise ValueError("実認証は専用環境の明示起動に限ります")
+        instagram_auth.check(target)
+        viewer = InstagramViewer(hosts={instagram_auth.account: None}, expires=instagram_auth.expires, grant=instagram_auth)
     target.initialize()
     target.check_owner(allow_pending_restore=False)
     with exclusive(target.run_lock, create=True):
@@ -873,7 +884,7 @@ def start(target: Target, *, auto_restart: bool = False):
                 target.stop_intent_file.unlink(missing_ok=True)
                 service = Service(
                     target, settings, engine, target.media_ready(settings, recording), recording,
-                    data_dir=data, state_dir=state,
+                    data_dir=data, state_dir=state, instagram=viewer,
                 )
                 pid = os.getpid()
                 write_new(target.endpoint, json_bytes({

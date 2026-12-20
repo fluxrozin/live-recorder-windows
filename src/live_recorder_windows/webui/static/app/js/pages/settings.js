@@ -435,9 +435,10 @@ function setupTrial() {
     $("#ig-fields").hidden = !data.can_issue;
     $("#ig-otp").hidden = state !== "two_factor";
     const visible = {
-      issue: data.can_issue, start: data.replay && state === "issued", verify: state === "two_factor",
-      reauth: ["challenge", "reauth"].includes(state), refresh: true,
-      revoke: ["issued", "authenticating", "active", "challenge", "two_factor", "reauth", "unavailable", "revoke_failed"].includes(state),
+      issue: data.can_issue, start: (data.replay || data.auth_only) && state === "issued", verify: state === "two_factor",
+      reauth: !data.auth_only && ["challenge", "reauth"].includes(state), refresh: true,
+      revoke: ["issued", "authenticating", "active", "two_factor", "unavailable", "revoke_failed"].includes(state)
+        || (!data.auth_only && ["challenge", "reauth"].includes(state)),
     };
     for (const button of $$("[data-ig]", card)) button.hidden = !visible[button.dataset.ig];
     clearTimeout(timer);
@@ -470,7 +471,7 @@ function setupTrial() {
     error.textContent = operationError = "";
     const data = { action, revision };
     if (action === "issue") Object.assign(data, {
-      account: $("#ig-account").value, host_id: $("#ig-host").value,
+      account: $("#ig-account").value, host_id: $("#ig-host")?.value,
       viewer_id: $("#ig-viewer").value, confirmed: $("#ig-confirm").checked,
     });
     if (action === "verify") {

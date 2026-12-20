@@ -950,7 +950,10 @@ class Web:
             from .instagram_preparation import CREDENTIALS, Preparation
 
             self.preparation = Preparation(service, viewer)
-            self.instagram_credentials = CREDENTIALS
+            if self.preparation.auth_only:
+                self.instagram_enabled = False
+            else:
+                self.instagram_credentials = CREDENTIALS
         for ref in self.instagram_credentials:
             self._credential_locks[ref] = asyncio.Lock()
         self._sync_saves: dict[str, asyncio.Event] = {}

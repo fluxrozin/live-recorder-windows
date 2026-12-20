@@ -120,6 +120,8 @@ class MonitorScheduler:
             "twitcasting": ServiceMonitorStatus("twitcasting", settings["monitoring"]["twitcasting_monitor_rate"]),
         }
         self.instagram = getattr(recorder, "instagram", None)
+        if getattr(self.instagram, "auth_only", False):
+            self.instagram = None
         self._instagram_due: dict[str, float] = {}
         if self.instagram is not None:
             self._status["instagram"] = ServiceMonitorStatus("instagram", 0)

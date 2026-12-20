@@ -124,6 +124,37 @@ def test_real_senders_disabled(trial):
     assert state(trial)["dash"] == 0
 
 
+def test_auth_usage_and_rolling_window(tmp_path, monkeypatch):
+    from live_recorder_windows import instagram_trial as ig
+
+    now = time.time()
+    tick = time.monotonic()
+    monkeypatch.setattr(ig, "monotonic", lambda: tick)
+    monkeypatch.setattr(ig.time, "time", lambda: now)
+    trial = Trial.acquire(tmp_path, now + 600, scope="instagram-auth-only")
+    try:
+        trial.consume_auth_attempt()
+        for _ in range(20):
+            with trial.sending(trial.generation, auth_headers=True):
+                pass
+    finally:
+        trial.release()
+    now += 59
+    tick += 59
+    trial = Trial.acquire(tmp_path, now + 600, scope="instagram-auth-only")
+    try:
+        with pytest.raises(ExternalHeld, match="使用済み"):
+            trial.consume_auth_attempt()
+        with pytest.raises(ExternalHeld, match="毎分"), trial.sending(trial.generation, auth_headers=True):
+            pytest.fail("21回目を送信")
+        now += 4
+        tick += 4
+        with trial.sending(trial.generation, auth_headers=True):
+            pass
+    finally:
+        trial.release()
+
+
 def test_late_denial_does_not_stop_a_different_trial(tmp_path, monkeypatch):
     old = Trial.acquire(tmp_path, time.time() + 600)
     old.record("700")

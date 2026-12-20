@@ -1,4 +1,4 @@
-"""専用Webの架空試験許可。世代はプロセス内だけで有効。実送信用 Grant を生成しない。"""
+"""専用Webの試験許可。実認証は起動時に注入された単発許可に限定する。"""
 
 import re
 import threading
@@ -15,6 +15,17 @@ USER = "LIVE_RECORDER_INSTAGRAM_TEST_USER"
 PASSWORD = "LIVE_RECORDER_INSTAGRAM_TEST_PASSWORD"
 CREDENTIALS = {"instagram_user": (USER, "試験専用・架空のユーザー名"),
                "instagram_password": (PASSWORD, "試験専用・架空のパスワード")}
+AUTH_CREDENTIALS = {
+    "instagram_user": ("LIVE_RECORDER_INSTAGRAM_AUTH_USER", "実認証専用・視聴者ユーザー名"),
+    "instagram_password": ("LIVE_RECORDER_INSTAGRAM_AUTH_PASSWORD", "実認証専用・視聴者パスワード"),
+}
+AUTH_TEXT = {
+    "two_factor": "二段階認証が必要です。確認コードを一度だけ入力してください。",
+    "authenticated": "視聴者ID一致。Web用Cookieは揃っています。Web接続は未確認です。認証を終了しました。",
+    "cookies_missing": "視聴者ID一致。Web用Cookieの不足またはID不一致があります。認証を終了しました。",
+    "challenge": "追加承認が必要なため終了しました。再送はしません。",
+    "stopped": "認証を確認できず終了しました。再送はしません。",
+}
 
 TEXT = {
     "unset": "未発行",
@@ -46,12 +57,49 @@ class Preparation:
         self.deadline = self.mono = 0
         self.viewer_id = None
         self.host_id = None
+        self.auth_only = getattr(viewer, "auth_only", False)
+        self._finished = False
+        self._pending_release = None
+        self._expiry = None
+        if self.auth_only:
+            viewer.auth_targets = self.targets
 
     def targets(self):
         with self.service.engine.connect() as db:
-            return list(db.scalars(streamers.select().with_only_columns(streamers.c.normalized_id).where(
+            query = streamers.select().with_only_columns(streamers.c.normalized_id).where(
                 streamers.c.platform == "instagram", streamers.c.registered.is_(True),
-                streamers.c.archived_at.is_(None)).order_by(streamers.c.normalized_id)))
+                streamers.c.archived_at.is_(None))
+            if self.auth_only:
+                query = query.where(streamers.c.normalized_id == self.viewer.grant.account)
+            return list(db.scalars(query.order_by(streamers.c.normalized_id)))
+
+    def _finish_auth(self, result):
+        if self._expiry:
+            self._expiry.cancel()
+        self._finished = True
+        self._set(result)
+        trial = self.viewer.trial
+        try:
+            if not self.viewer.close():
+                self._pending_release = trial
+                self._set("revoke_failed")
+        except (ExternalHeld, OSError):
+            self._pending_release = trial
+            self._set("revoke_failed")
+
+    def _retry_release(self):
+        try:
+            self._pending_release.retry_auth_release()
+        except (Busy, ExternalHeld, OSError, ValueError):
+            self._set("revoke_failed")
+            raise Rejected(503, TEXT[self.state]) from None
+        self._pending_release = None
+        self._set("revoked")
+
+    def _expire_code(self):
+        with self.lock:
+            if self.state == "two_factor":
+                self._finish_auth("expired")
 
     def _set(self, state):
         self.revision = uuid4().hex
@@ -59,6 +107,16 @@ class Preparation:
 
     def cancel(self, state="revoked"):
         with self.lock:
+            if self.auth_only:
+                if self._finished:
+                    return
+                if self.viewer.trial:
+                    self._finish_auth(state)
+                    if self._pending_release:
+                        raise Rejected(503, TEXT["revoke_failed"])
+                    return
+                self._set(state if self.account else "unset")
+                return
             self._set(state if self.account else "unset")
             if self.viewer:
                 self.viewer.blocked = "instagram_revoked"
@@ -105,19 +163,25 @@ class Preparation:
             # 台帳や対象の読取中に閉鎖・回収が進む。閉鎖確認後に旧状態と混ぜない。
             trial = self.viewer and self.viewer.trial
             revision = self.revision
-            can_issue = not trial and state != "issued"
-            if self.viewer and self.viewer.shutting_down:
+            can_issue = not trial and state != "issued" and not self._finished
+            if self.auth_only and self.viewer.expires <= time.time() and not self._finished:
+                state, can_issue = "expired", False
+            if self.viewer and self.viewer.shutting_down and not self._finished:
                 pending = self.viewer.trial is not None
                 state = "reclaiming" if pending else "stopped"
                 revision = self._closing_revision if pending else self._closed_revision
                 can_issue = False
-            return {"revision": revision, "state": state, "message": TEXT[state],
+            message = AUTH_TEXT.get(state, TEXT.get(state)) if self.auth_only else TEXT[state]
+            return {"revision": revision, "state": state, "message": message,
                     "account": self.account, "deadline": self.deadline,
                     "can_issue": can_issue,
-                    "replay": bool(self.viewer)}
+                    "auth_only": self.auth_only, "replay": bool(self.viewer) and not self.auth_only}
 
     def act(self, body):
         with self.lock:
+            if self._pending_release and body == {"action": "revoke", "revision": self.revision}:
+                self._retry_release()
+                return self.status()
             if (self.viewer and self.viewer.shutting_down) or body.get("revision") != self.revision:
                 raise Rejected(409, "試験状態が変わりました。最新の状態を確認してください")
             action = body.get("action")
@@ -126,11 +190,14 @@ class Preparation:
                 self.cancel()
                 return self.status()
             state = self.status()["state"]
-            if action == "issue" and keys == {"account", "host_id", "viewer_id", "confirmed"}:
+            issue_keys = {"account", "viewer_id", "confirmed"}
+            if not self.auth_only:
+                issue_keys.add("host_id")
+            if action == "issue" and keys == issue_keys:
                 self.issue(body)
                 return self.status()
             elif self.viewer and ((action == "start" and state == "issued" and not keys)
-                                  or (action == "reauth" and state in {"challenge", "reauth"} and not keys)
+                                  or (not self.auth_only and action == "reauth" and state in {"challenge", "reauth"} and not keys)
                                   or (action == "verify" and state == "two_factor" and keys == {"code"})):
                 if action == "reauth" and self.service.recorder.has_active_recordings():
                     raise Rejected(409, "録画停止処理の完了後に再認証してください")
@@ -171,6 +238,21 @@ class Preparation:
         except ExternalHeld:
             result = "stopped"
         with self.lock:
+            if self.auth_only:
+                if self._finished:
+                    raise Rejected(409, "試験許可が無効になりました")
+                if self.revision != revision or self.status()["state"] != "authenticating":
+                    expired = time.monotonic() >= self.mono or time.time() >= self.deadline
+                    self._finish_auth("expired" if expired else "revoked")
+                    raise Rejected(409, "試験許可が無効になりました")
+                if result == "two_factor" and not code:
+                    self._set(result)
+                    self._expiry = threading.Timer(max(0, self.mono - time.monotonic()), self._expire_code)
+                    self._expiry.daemon = True
+                    self._expiry.start()
+                else:
+                    self._finish_auth(result if result in {"authenticated", "cookies_missing", "challenge"} else "stopped")
+                return self.status()
             if self.revision != revision or self.status()["state"] != "authenticating":
                 self.viewer.discard_login()
                 raise Rejected(409, "試験許可が無効になりました")
@@ -189,19 +271,25 @@ class Preparation:
     def issue(self, body):
         account = body["account"]
         if not self.status()["can_issue"] or body["confirmed"] is not True or account not in self.targets():
-            raise Rejected(409, "登録済みのホストとローカル試験の許可を確認してください")
+            raise Rejected(409, "登録済みのホストと試験の許可を確認してください")
+        ids = ("viewer_id",) if self.auth_only else ("host_id", "viewer_id")
         if not all(isinstance(body[k], str) and re.fullmatch("[1-9][0-9]{0,39}", body[k])
-                   for k in ("host_id", "viewer_id")):
+                   for k in ids):
             raise Rejected(422, "視聴者とホストのIDは正の整数で入力してください")
-        if self.viewer and self.viewer.hosts != {account: body["host_id"]}:
+        if self.viewer and self.viewer.hosts != {account: body.get("host_id")}:
             raise Rejected(409, "試験用のホストと一致しません")
         self.service.target.check_owner()
         secrets = self.service.secrets
-        if not secrets.activate_instagram_test():
-            raise Rejected(409, "専用の架空ユーザー名とパスワードを登録してください")
+        if self.auth_only:
+            try:
+                self.viewer.grant.check(self.service.target)
+            except ExternalHeld:
+                raise Rejected(409, "実認証の許可条件を確認できません") from None
+        if not secrets.activate_instagram_test(auth_only=self.auth_only):
+            raise Rejected(409, "専用のユーザー名とパスワードを登録してください")
         self.account = account
         self.viewer_id = body["viewer_id"]
-        self.host_id = body["host_id"]
+        self.host_id = body.get("host_id")
         self.deadline = time.time() + TRIAL_SECONDS
         if self.viewer:
             self.deadline = min(self.deadline, self.viewer.expires)

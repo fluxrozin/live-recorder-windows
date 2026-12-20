@@ -661,7 +661,7 @@ class Recorder:
         if platform == "instagram":
             from .instagram import DISABLED
 
-            if self.instagram is None:
+            if self.instagram is None or getattr(self.instagram, "auth_only", False):
                 raise Rejected(409, DISABLED)
             with self.instagram.admission:
                 with self.lock:

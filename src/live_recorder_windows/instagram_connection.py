@@ -1,6 +1,6 @@
 """Instagram の視聴者プロトコル。専用環境で HTTP 応答と FBNS パケットを再生する。
 
-実送信は許可ゲートで無効にしている。SDKのログイン、端末登録、
+認証単独の許可は監視・録画を有効にしない。SDKのログイン、端末登録、
 APIの要求生成・応答処理も、すべて送信直前に許可と予算を照合する。
 """
 
@@ -26,7 +26,7 @@ from aiograpi.realtime.mqttot import SocketMQTToTTransport, write_pingreq_packet
 from .capture import Comment
 from .external import Budget, ExternalHeld
 from .instagram import Live, LocalViewer, Page, ViewerError
-from .instagram_preparation import CREDENTIALS
+from .instagram_preparation import AUTH_CREDENTIALS, CREDENTIALS
 from .instagram_preparation import PASSWORD as PASSWORD
 from .instagram_preparation import USER as USER
 from .instagram_trial import (
@@ -37,6 +37,7 @@ from .instagram_trial import (
     PING_SECONDS,
     POLL_SECONDS,
     SOCKET_TIMEOUT,
+    AuthGrant,
     DenialPending,
     Grant,
     LedgerUnavailable,
@@ -62,6 +63,13 @@ AUTH_PATH = re.compile(
 READ_PATH = re.compile(
     r"/api/v1/(?:users/[0-9]+/info|friendships/show/[0-9]+|live/web_info|live/[0-9]+/info|feed/user/[0-9]+/story)/"
 )
+LOGIN_ACTIONS = {
+    "bloks.caa.login.process_client_data_and_redirect", "caa.login.oauth.token.fetch.async",
+    "bloks.caa.login.async.send_login_request", "ap.two_step_verification.entrypoint_async",
+    "ap.two_step_verification.code_entry", "ap.two_step_verification.code_entry_async",
+    "two_step_verification.entrypoint", "two_step_verification.method_picker",
+    "two_step_verification.method_picker.navigation.async", "two_step_verification.verify_code.async",
+}
 
 
 def _id(value):
@@ -293,7 +301,7 @@ class InstagramViewer(LocalViewer):
 
     def __init__(self, *, hosts, expires, maximum=CAPS["api"], poll_seconds=POLL_SECONDS,
                  comment_seconds=COMMENT_SECONDS, heartbeat_seconds=HEARTBEAT_SECONDS,
-                 http=None, manifests=None, grant: Grant | None = None, web_required=True):
+                 http=None, manifests=None, grant: Grant | AuthGrant | None = None, web_required=True):
         self.web_required = web_required
         self.viewer_id = None
         self.authenticating = False
@@ -309,7 +317,16 @@ class InstagramViewer(LocalViewer):
         if web_required:
             poll_seconds, comment_seconds, heartbeat_seconds = POLL_SECONDS, COMMENT_SECONDS, HEARTBEAT_SECONDS
         self.grant = grant
-        if grant is not None:
+        self.auth_only = type(grant) is AuthGrant
+        self._attempted = False
+        self._verified = False
+        self._auth_task = None
+        if self.auth_only:
+            if not web_required or http is not None or manifests or hosts != {grant.account: None}:
+                raise ExternalHeld("認証試験の対象が一致しません")
+            self.credentials = AUTH_CREDENTIALS
+            expires = min(expires, grant.expires)
+        elif grant is not None:
             require_live()
             grant.check()
             if hosts != {grant.account: grant.host_id} or http is not None or manifests:
@@ -360,6 +377,8 @@ class InstagramViewer(LocalViewer):
         self._transport = None
 
     def bind(self, target, secrets, on_denied, *, engine=None):
+        if self.auth_only:
+            self.grant.check(target)
         super().bind(target, secrets, on_denied)
         self._engine = engine
         self.target = target
@@ -413,7 +432,7 @@ class InstagramViewer(LocalViewer):
         target = self.target
         target.check_owner()
         if self.grant:
-            control = shared_control(target)
+            control = shared_control(target, self.grant) if self.auth_only else shared_control(target)
         else:
             control = target.control / "instagram-replay"
             control.mkdir(exist_ok=True)
@@ -423,6 +442,8 @@ class InstagramViewer(LocalViewer):
                               on_acquiring=self._register_acquiring)
         try:
             self._require_running()
+            if self.auth_only:
+                trial.consume_auth_attempt()
             budget = Budget(trial.path)
             next_connect = time.monotonic() + trial.interval_remaining("fbns")
             with self._lifecycle:
@@ -447,6 +468,8 @@ class InstagramViewer(LocalViewer):
         with self._lifecycle:
             self.shutting_down = True
             self.cancelled.set()
+            if task := self._auth_task:
+                task.get_loop().call_soon_threadsafe(task.cancel)
             self._shutdown_deadline = min(self._shutdown_deadline, deadline)
             if trial := self._acquiring or self.trial:
                 trial.begin_shutdown(self._shutdown_deadline)
@@ -472,18 +495,29 @@ class InstagramViewer(LocalViewer):
         if self._current and not self._current():
             raise ViewerError("instagram_unknown")
 
+    def _require_auth(self):
+        if not self.auth_only or not self.authenticating or self._authenticated or not self._attempted:
+            require_live()
+        self.grant.check(self.target)
+        if not self.viewer_id or self._account != self.grant.account or self._account not in self.auth_targets():
+            raise ExternalHeld("認証対象が変わりました")
+
     def _charge(self, kind="api", interval=None, bid=None):
         self._check_operation()
         if self.authenticating:
             self.trial.check()
         else:
             self._check(self._account)
-        if self.grant:
+        if self.auth_only:
+            if kind != "api" or bid is not None:
+                raise ExternalHeld("実認証の対象外です")
+            self._require_auth()
+        elif self.grant:
             self.grant.check()
             require_live()
         generation = self.trial.generation
         self.trial.charge(kind, limit=self.maximum if kind == "api" else None, interval=interval, bid=bid)
-        return self._sending(generation, bid, interval, notification=kind == "fbns")
+        return self._sending(generation, bid, interval, notification=kind == "fbns", auth_headers=self.auth_only)
 
     def _require_following(self):
         self._expire_profile(self._account)
@@ -491,12 +525,14 @@ class InstagramViewer(LocalViewer):
             raise ViewerError("instagram_follow_unknown")
 
     @contextmanager
-    def _sending(self, generation, bid, interval, *, notification=False):
+    def _sending(self, generation, bid, interval, *, notification=False, auth_headers=False):
         def validate():
             self._check_operation()
             if not self.authenticating:
                 self._check(self._account)
-            if self.grant:
+            if self.auth_only:
+                self._require_auth()
+            elif self.grant:
                 self.grant.check()
                 require_live()
 
@@ -514,7 +550,7 @@ class InstagramViewer(LocalViewer):
                     raise ViewerError("instagram_follow_unknown")
 
         with self.trial.sending(generation, bid, interval, validate=validate, retry=retry, check_follow=check_follow,
-                                check_current=self._check_operation):
+                                check_current=self._check_operation, auth_headers=auth_headers):
             if bid:
                 self._notice_handled = True
             if retry:
@@ -550,7 +586,7 @@ class InstagramViewer(LocalViewer):
             match = re.match(r"/api/v1/live/([0-9]+)/", request.url.path)
             body = self._sending(generation, match[1] if match else None, None)
             request.extensions["trace"] = _http_trace(sending, begin, gate, body, received)
-            require_live()
+            self._require_auth()
             return await self._http.handle_async_request(request)
 
     async def _send(self, request):
@@ -558,7 +594,12 @@ class InstagramViewer(LocalViewer):
         host, path = url.host, url.path
         if url.scheme != "https" or url.port or url.userinfo or url.fragment or b"%" in url.raw_path.split(b"?")[0]:
             raise ViewerError("instagram_restricted")
-        if not self._authenticated:
+        if self.auth_only:
+            self._require_auth()
+            allowed = (host in {MOBILE, "b.i.instagram.com"} and request.headers.get("host") == host
+                       and request.method == "POST" and AUTH_PATH.fullmatch(path)
+                       and ("/bloks/" not in path or path.split("com.bloks.www.", 1)[1].rstrip("/") in LOGIN_ACTIONS))
+        elif not self._authenticated:
             allowed = host in {MOBILE, "b.i.instagram.com"} and request.method == "POST" and AUTH_PATH.fullmatch(path)
         elif host == MOBILE:
             allowed = (request.method == "GET" and READ_PATH.fullmatch(path)) or (
@@ -594,7 +635,7 @@ class InstagramViewer(LocalViewer):
         match = re.match(r"/api/v1/live/([0-9]+)/", path)
         gate = self._charge(interval=interval, bid=match[1] if match else None)
         if self.grant:
-            require_live()
+            self._require_auth()
             if self._http is None:
                 self._http = httpx.AsyncHTTPTransport(verify=True, trust_env=False, retries=0)
             request.extensions["timeout"] = {"connect": 10.0, "read": 10.0, "write": 1.0, "pool": 10.0}
@@ -721,7 +762,7 @@ class InstagramViewer(LocalViewer):
                                                  follow_redirects=False, trust_env=False)
         try:
             login = self.secrets.stored[self.credentials["instagram_user"][0]]
-            if self.grant and login != self.grant.login:
+            if self.grant and not self.auth_only and login != self.grant.login:
                 raise ViewerError("instagram_unset")
             password = self.secrets.stored[self.credentials["instagram_password"][0]]
             self._check_operation()
@@ -732,19 +773,54 @@ class InstagramViewer(LocalViewer):
             client.password = None
 
     def _accept_login(self, ok):
-        expected = self.grant.viewer_id if self.grant else self.viewer_id
+        expected = self.grant.viewer_id if self.grant and not self.auth_only else self.viewer_id
         if not ok or not self._client.user_id or (expected and str(self._client.user_id) != expected):
             raise ViewerError("instagram_expired")
         self._authenticated = True
+
+    def web_cookies_ready(self):
+        cookies = self._client.private.cookies_dict()
+        return bool(cookies.get("sessionid") and cookies.get("csrftoken")
+                    and str(self._client.user_id) == cookies.get("ds_user_id"))
+
+    async def _authenticate_once(self, code):
+        # 読取ごとのtimeoutだけでは、少量ずつ続く応答を期限内に回収できない。
+        with self._lifecycle:
+            self._require_running()
+            self._auth_task = asyncio.current_task()
+        try:
+            remaining = min(self.trial.until_mono - time.monotonic(), self.expires - time.time())
+            if remaining <= 0:
+                raise ViewerError("instagram_revoked")
+            async with asyncio.timeout(remaining):
+                if code:
+                    return await self._client.submit(code)
+                return await self._login()
+        except (TimeoutError, asyncio.CancelledError):
+            raise ViewerError("instagram_revoked") from None
+        finally:
+            with self._lifecycle:
+                self._auth_task = None
 
     def authenticate(self, code):
         # CAAのコード入力だけは同じチャレンジを一度だけ継続する。
         with self._operation():
             if self.trial is None or self.cancelled.is_set() or self.stopping():
                 return "stopped"
+            if self.auth_only:
+                if code:
+                    if not self._attempted or self._verified:
+                        return "stopped"
+                    self._verified = True
+                elif self._attempted:
+                    return "stopped"
+                else:
+                    self._attempted = True
             try:
                 self.trial.check()
             except ReauthRequired:
+                if self.auth_only:
+                    return "stopped"
                 self.blocked = "instagram_expired"
                 self.trial.rotate()
             self._account = next(iter(self.hosts))
@@ -754,15 +830,17 @@ class InstagramViewer(LocalViewer):
                 if code:
                     if not self._client or self._challenge_generation != self.trial.generation:
                         return "reauth"
-                    ok = self._runner.run(self._client.submit(code))
+                    ok = self._runner.run(self._authenticate_once(code) if self.auth_only else self._client.submit(code))
                     self.trial.check()
                     self._accept_login(ok)
                 else:
                     self._reset_client()
                     self._check_operation()
-                    self._runner.run(self._login())
+                    self._runner.run(self._authenticate_once("") if self.auth_only else self._login())
                 self.trial.check()
                 self._check_operation()
+                if self.auth_only:
+                    return "authenticated" if self.web_cookies_ready() else "cookies_missing"
                 return "active"
             except ig.TwoFactorRequired:
                 if not code and (self._client.code_context or self._client.two_step):
@@ -807,6 +885,8 @@ class InstagramViewer(LocalViewer):
                 self._account = None
 
     def activate_login(self, account):
+        if self.auth_only:
+            raise ExternalHeld("認証試験では監視を開始できません")
         # 許可の版を照合した親だけが監視を再開できる。
         with self._operation():
             self._require_running()
@@ -834,7 +914,8 @@ class InstagramViewer(LocalViewer):
 
     def _reset_client(self):
         if self._client:
-            self._defer()
+            if not self.auth_only:
+                self._defer()
             self._runner.run(self._disconnect())
             for session in (self._client.private, self._client.public, self._client.graphql):
                 self._runner.run(session._client.aclose())
@@ -1168,8 +1249,7 @@ class InstagramViewer(LocalViewer):
 
     async def _web(self, bid, cursor):
         cookies = self._client.private.cookies_dict()
-        if (not cookies.get("sessionid") or not cookies.get("csrftoken")
-                or str(self._client.user_id) != cookies.get("ds_user_id")):
+        if not self.web_cookies_ready():
             raise ViewerError("instagram_expired")
         headers = {"X-CSRFToken": cookies["csrftoken"], "X-Requested-With": "XMLHttpRequest",
                    "X-IG-App-ID": "936619743392459"}
@@ -1345,7 +1425,9 @@ class InstagramViewer(LocalViewer):
         if timeout >= 0:
             self.begin_shutdown(time.monotonic() + timeout)
         self.suspend(shutdown=True)
-        self._close_requested = True
+        # 認証画面からの同期取消では、この呼出元で台帳解放の成否を受け取る。
+        if not self.auth_only or timeout >= 0:
+            self._close_requested = True
         self.blocked = "instagram_revoked"
         if self._shutdown_deadline < math.inf:
             timeout = max(0, self._shutdown_deadline - time.monotonic())

@@ -134,14 +134,17 @@ class Secrets:
         self._encrypt_plaintext()
         self.stored = self._saved.copy()
 
-    def activate_instagram_test(self) -> bool:
-        """専用の試験発行時のみ、同じ保存世代の架空値を反映する。"""
-        from .instagram_preparation import PASSWORD, USER
+    def activate_instagram_test(self, *, auth_only=False) -> bool:
+        """専用の試験発行時のみ、同じ保存世代の値を反映する。"""
+        from .instagram_preparation import AUTH_CREDENTIALS, CREDENTIALS
 
         with self._write_lock:
-            if any(self.state(name) != "stored" for name in (USER, PASSWORD)):
+            names = [key for key, _ in (AUTH_CREDENTIALS if auth_only else CREDENTIALS).values()]
+            if any(self.state(name) != "stored" for name in names):
                 return False
-            self.stored.update({name: self._saved[name] for name in (USER, PASSWORD)})
+            if auth_only and any(not self._raw.get(name, "").startswith(PREFIX) for name in names):
+                return False
+            self.stored.update({name: self._saved[name] for name in names})
             return True
 
     def get(self, name: str) -> str | None:

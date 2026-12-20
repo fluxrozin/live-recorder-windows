@@ -50,8 +50,11 @@ def test_bad_url(value):
 
 
 @pytest.fixture
-def local(tmp_path, browser_port, request):
+def local(tmp_path, browser_port, request, monkeypatch):
     root = tmp_path / "ig"
+    if getattr(request, "param", None) == "auth":
+        root = tmp_path / "build" / "ig-live"
+        root.parent.mkdir()
     prepare_dedicated(Path.cwd(), root, browser_port)
     target = Target.resolve(root)
     target.check_owner()
@@ -64,7 +67,18 @@ def local(tmp_path, browser_port, request):
     viewer = LocalViewer(hosts={"host.a_b": "100", "guest": "200"}, expires=time.time() + 120, maximum=300,
                          lookup=lambda name: None, read_page=lambda bid, cursor: Page(bid, ()), poll_seconds=0.5)
     viewer.read_profile = lambda name: {"username": name, "id": viewer.hosts[name], "followed_by_viewer": True}
-    if getattr(request, "param", None) == "web":
+    if getattr(request, "param", None) == "auth":
+        from live_recorder_windows import instagram_connection, instagram_trial
+
+        monkeypatch.setattr(instagram_trial, "__file__", str(tmp_path / "src" / "package" / "instagram_trial.py"))
+        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+        shared = tmp_path / "live-recorder-windows" / "control"
+        shared.mkdir(parents=True)
+        (shared / "owner.json").write_text(json.dumps({"project_root": str(tmp_path)}), encoding="utf-8")
+        settings["runtime"]["disable_scheduler"] = True
+        grant = instagram_trial.AuthGrant("host.a_b", time.time() + 600, 20, True, True)
+        viewer = instagram_connection.InstagramViewer(hosts={"host.a_b": None}, expires=grant.expires, grant=grant)
+    elif getattr(request, "param", None) == "web":
         import httpx
 
         from live_recorder_windows.instagram_connection import InstagramViewer
@@ -756,6 +770,232 @@ def test_sdk_login_and_session_reuse(protocol, monkeypatch, caplog):
     assert calls.count(("POST", "launcher/sync/")) == 1
     assert viewer._client.user_id == 123
     assert "fixture-password" not in caplog.text and "fixture-session" not in caplog.text
+
+
+@pytest.fixture
+def auth_transport(local, monkeypatch):
+    import httpx
+    from aiograpi import Client
+    from httpcore._backends.mock import AsyncMockBackend
+
+    service, viewer = local
+    calls, responses = [], {}
+    prepare_login((service, viewer, calls, responses, Client.bloks_caa_login), monkeypatch)
+
+    handle = httpx.AsyncHTTPTransport.handle_async_request
+
+    async def reply(self, request):
+        path = request.url.path.removeprefix("/api/v1/")
+        assert request.method == "POST" and request.url.host in {"i.instagram.com", "b.i.instagram.com"}
+        calls.append(path)
+        value = responses[path]
+        if not isinstance(value, httpx.Response):
+            value = httpx.Response(200, json={"status": "ok", **value})
+        head = f"HTTP/1.1 {value.status_code} Test\r\nConnection: close\r\n".encode()
+        head += b"".join(key + b": " + val + b"\r\n" for key, val in value.headers.raw)
+        self._pool._network_backend = AsyncMockBackend([head + b"\r\n" + value.content])
+        return await handle(self, request)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", reply)
+    return calls, responses
+
+
+@pytest.mark.parametrize("local", ["auth"], indirect=True)
+@pytest.mark.parametrize("case", ["ok", "missing", "wrong_id", "429", "cancel", "replaced"])
+def test_auth_only(local, auth_transport, case, caplog):
+    import httpx
+
+    from live_recorder_windows.external import ExternalHeld
+    from live_recorder_windows.instagram_preparation import AUTH_CREDENTIALS, CREDENTIALS
+
+    service, viewer = local
+    calls, responses = auth_transport
+    web = service.web
+    prep = web.preparation
+    create_streamer(service.engine, platform="instagram", identifier=URL)
+    create_streamer(service.engine, platform="instagram", identifier="other")
+    assert prep.targets() == ["host.a_b"] and not web.instagram_enabled and service.monitor.instagram is None
+    for changed in (dict(shared_per_minute=None), dict(shared_per_minute=21), dict(signing_confirmed=False),
+                    dict(reviewed=False), dict(expires=time.time() - 1)):
+        with pytest.raises(ExternalHeld):
+            replace(viewer.grant, **changed).check(service.target)
+    with pytest.raises(ExternalHeld):
+        viewer.grant.check(replace(service.target, dedicated=False))
+    with pytest.raises(Rejected):
+        service.recorder.start_instant(URL, "a" * 32)
+    for key, _ in CREDENTIALS.values():
+        service.secrets.write(key, "synthetic")
+    issue = dict(action="issue", account="host.a_b", viewer_id="123", confirmed=True, revision=prep.revision)
+    with pytest.raises(Rejected):
+        prep.act(issue)
+    for key, _ in AUTH_CREDENTIALS.values():
+        service.secrets.write(key, "fixture-password")
+    with pytest.raises(Rejected):
+        prep.act({**issue, "account": "other"})
+    status = prep.act(issue)
+    assert status["auth_only"] and not calls
+    start = dict(action="start", revision=status["revision"])
+    if case in {"cancel", "replaced"}:
+        if case == "cancel":
+            prep.cancel()
+        else:
+            web._write_secret("instagram_user", web.secret_name("instagram_user"), "changed")
+        with pytest.raises(Rejected):
+            prep.act(start)
+        assert not calls
+        return
+    login = "bloks/async_action/com.bloks.www.bloks.caa.login.async.send_login_request/"
+    if case == "missing":
+        del responses[login]["cookies"]["csrftoken"]
+    if case == "wrong_id":
+        responses[login]["cookies"]["ds_user_id"] = "124"
+    if case == "429":
+        responses["/graphql_www"] = httpx.Response(429, json={"status": "fail"})
+    result = prep.act(start)
+    assert result["state"] == {"ok": "authenticated", "missing": "cookies_missing"}.get(case, "stopped"), calls
+    assert not result["can_issue"] and viewer._client is None and viewer.trial is None and viewer.blocked
+    assert calls.count("/graphql_www") == 1 and calls.count(login) == int(case != "429")
+    assert "fixture-password" not in caplog.text and "fixture-session" not in str(result)
+    for action in ("start", "reauth", "issue"):
+        with pytest.raises(Rejected):
+            prep.act({"action": action, "revision": prep.revision})
+    with pytest.raises(ExternalHeld):
+        viewer.activate_login("host.a_b")
+
+
+def auth_code_response(responses):
+    from aiograpi.mixins.bloks import AP_2SV_CODE_ENTRY, AP_2SV_CODE_ENTRY_ASYNC, AP_2SV_ENTRYPOINT
+
+    prefix = "bloks/async_action/"
+    login = prefix + "com.bloks.www.bloks.caa.login.async.send_login_request/"
+    submit = prefix + AP_2SV_CODE_ENTRY_ASYNC + "/"
+    responses[submit] = responses[login]
+    for path, app in ((login, AP_2SV_ENTRYPOINT), (prefix + AP_2SV_ENTRYPOINT + "/", AP_2SV_CODE_ENTRY),
+                      ("bloks/apps/" + AP_2SV_CODE_ENTRY + "/", AP_2SV_CODE_ENTRY_ASYNC)):
+        responses[path] = {"action": f'"{app}" (f4i (dkc "context_data") (dkc "web-context"))'}
+    return login, submit
+
+
+@pytest.mark.parametrize("local", ["auth"], indirect=True)
+@pytest.mark.parametrize("case", ["timeout", "cancel", "busy_revoke"])
+def test_auth_termination(local, auth_transport, case, monkeypatch):
+    import asyncio
+    import sqlite3
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing
+
+    from httpcore._backends.mock import AsyncMockStream
+
+    from live_recorder_windows.instagram_preparation import AUTH_CREDENTIALS
+    from live_recorder_windows.runtime import exclusive
+
+    service, viewer = local
+    prep = service.web.preparation
+    calls, responses = auth_transport
+    create_streamer(service.engine, platform="instagram", identifier=URL)
+    for key, _ in AUTH_CREDENTIALS.values():
+        service.secrets.write(key, "synthetic")
+    prep.act(dict(action="issue", account="host.a_b", viewer_id="123", confirmed=True, revision=prep.revision))
+    start = dict(action="start", revision=prep.revision)
+    if case == "busy_revoke":
+        auth_code_response(responses)
+        assert prep.act(start)["state"] == "two_factor"
+        trial = viewer.trial
+        revoke = dict(action="revoke", revision=prep.revision)
+        with closing(sqlite3.connect(trial.path)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            with pytest.raises(Rejected) as error:
+                prep.act(revoke)
+            assert error.value.status == 503 and prep.status()["state"] == "revoke_failed"
+        before = calls.copy()
+        with pytest.raises(Rejected):
+            prep.act(revoke)
+        assert prep.act(dict(action="revoke", revision=prep.revision))["state"] == "revoked"
+        with closing(sqlite3.connect(trial.path)) as db:
+            assert db.execute("SELECT generation FROM instagram_trial").fetchone() == (None,)
+        assert calls == before and not prep.status()["can_issue"]
+    else:
+        reading = threading.Event()
+        stopped = threading.Event()
+
+        async def trickle(stream, *args, **kwargs):
+            if not reading.is_set():
+                reading.set()
+                return b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n"
+            try:
+                await asyncio.sleep(0.05)
+                return b" "
+            except asyncio.CancelledError:
+                stopped.set()
+                raise
+
+        monkeypatch.setattr(AsyncMockStream, "read", trickle)
+        if case == "timeout":
+            prep.mono = time.monotonic() + 3
+        with ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(prep.act, start)
+            assert reading.wait(5)
+            trial = viewer.trial
+            if case == "cancel":
+                assert prep.act(dict(action="revoke", revision=prep.revision))["state"] == "revoked"
+            with pytest.raises(Rejected):
+                pending.result(timeout=6)
+        assert stopped.is_set() and calls == ["/graphql_www"]
+    assert not viewer._client and not viewer.trial and viewer.cancelled.is_set()
+    with exclusive(trial.path.parent / "runtime.lock"), exclusive(trial.path.parent / "external.lock"):
+        pass
+
+
+@pytest.mark.serial
+@pytest.mark.parametrize("local", ["auth"], indirect=True)
+@pytest.mark.parametrize("cancel_busy", [False, True])
+def test_web_auth_only(local, auth_transport, ui, tmp_path, cancel_busy):
+    import sqlite3
+    from contextlib import closing
+
+    from playwright.sync_api import expect
+
+    service, viewer = local
+    calls, responses = auth_transport
+    create_streamer(service.engine, platform="instagram", identifier=URL)
+    login, submit = auth_code_response(responses)
+    ui.goto("/settings#credentials")
+    ui.wait_for_selector('body[data-ready="1"]')
+    for ref in ("instagram_user", "instagram_password"):
+        ui.click(f"[data-secret-set={ref}]")
+        ui.fill("#sc-value", "synthetic")
+        with ui.expect_response("**/instagram/trial"):
+            ui.click("#sc-submit")
+        expect(ui.locator("#secret-dialog")).not_to_be_visible()
+    ui.select_option("#ig-account", "host.a_b")
+    ui.fill("#ig-viewer", "123")
+    ui.check("#ig-confirm")
+    ui.locator("[data-ig=issue]").press("Enter")
+    expect(ui.locator("#ig-status")).to_contain_text("発行済み")
+    assert not calls
+    ui.click("[data-ig=start]")
+    expect(ui.locator("#ig-status")).to_contain_text("二段階", timeout=20000)
+    ui.set_viewport_size({"width": 390, "height": 780})
+    assert ui.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    ui.locator(".ig-trial").screenshot(path=tmp_path / "auth.png")
+    if cancel_busy:
+        with closing(sqlite3.connect(viewer.trial.path)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            with ui.expect_response(lambda r: r.url.endswith("/instagram/trial") and r.request.method == "POST") as result:
+                ui.click("[data-ig=revoke]")
+            assert result.value.status == 503
+            expect(ui.locator("#ig-status")).to_contain_text("もう一度")
+        ui.click("[data-ig=revoke]")
+        expect(ui.locator("#ig-status")).to_contain_text("取消済み")
+        expect(ui.locator("[data-ig=issue]")).not_to_be_visible()
+        assert submit not in calls and not viewer.trial
+        return
+    ui.fill("#ig-code", "123456")
+    ui.locator("[data-ig=verify]").press("Enter")
+    expect(ui.locator("#ig-status")).to_contain_text("視聴者ID一致")
+    assert calls.count(login) == calls.count(submit) == 1 and viewer.trial is None
+    expect(ui.locator("[data-ig=start]")).not_to_be_visible()
 
 
 def test_sdk_login_preflight_rejected(protocol, monkeypatch):

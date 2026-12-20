@@ -23,6 +23,7 @@ from .files import checked_local_path, overlaps, write_new
 from .runtime import Target, exclusive, process_creation_time
 
 TRIAL_SECONDS = 600
+AUTH_PER_MINUTE = 20
 RECORD_SECONDS = 300
 POLL_SECONDS = 300
 COMMENT_SECONDS = 3
@@ -60,9 +61,36 @@ class TrialHalt(ExternalHeld):
 
 
 def require_live():
-    # 試験許可・接続先の照合が完了するまでは構築時と各送信境界の両方で拒否。
+    # 監視・通知・媒体・コメントの実接続は認証単独の許可では開かない。
     # 設定・環境変数・Web入力で解除できない。
     raise ExternalHeld("Instagram Liveの実接続は無効です")
+
+
+@dataclass(frozen=True)
+class AuthGrant:
+    """確認済みの単発許可を専用起動時だけ注入。Web・設定・再起動では生成しない。"""
+
+    account: str
+    expires: float
+    shared_per_minute: int | None
+    signing_confirmed: bool
+    reviewed: bool
+
+    @property
+    def scope(self):
+        return "instagram-auth-only"
+
+    def check(self, target):
+        from .streamers import validate_account
+
+        root = Path(__file__).resolve().parents[2] / "build" / "ig-live"
+        if (not target.dedicated or target.root != root or target != Target.resolve(root)
+                or not math.isfinite(self.expires) or time.time() >= self.expires
+                or self.signing_confirmed is not True or self.reviewed is not True
+                or type(self.shared_per_minute) is not int or self.shared_per_minute != AUTH_PER_MINUTE
+                or validate_account("instagram", self.account) != self.account):
+            raise ExternalHeld("認証試験の専用環境・対象・期限・署名・共有枠・レビューを確認できません")
+        target.check_owner()
 
 
 @dataclass(frozen=True)
@@ -131,8 +159,11 @@ def check_media_url(url, hosts):
         raise ExternalHeld("Instagramの媒体取得先が許可範囲外です")
 
 
-def shared_control(target):
-    require_live()
+def shared_control(target, auth=None):
+    if type(auth) is AuthGrant:
+        auth.check(target)
+    else:
+        require_live()
     target.check_owner()
     root = Path(__file__).resolve().parents[2]
     local = checked_local_path(configured_path(os.environ["LOCALAPPDATA"]))
@@ -386,7 +417,7 @@ class Trial:
 
     @contextmanager
     def sending(self, generation, bid=None, interval=None, *, validate=None, retry=False, check_follow=None,
-                check_current=None):
+                check_current=None, auth_headers=False):
         # 計上はコミット済み。書込中は取消・世代交代を待たせ、応答待ちの前に解放する。
         with self._db() as db:
             if validate:
@@ -427,6 +458,19 @@ class Trial:
                 raise ExternalHeld("送信間隔の確定に時間がかかったため保留しました", transient=True)
             if check_follow:
                 check_follow()
+            if auth_headers:
+                # 両ホスト・二段階認証で共有。書込直前に予約し、送信失敗でも戻さない。
+                for index in range(AUTH_PER_MINUTE):
+                    slot = f"auth-http:{index}"
+                    if not self._remaining(db, slot, now):
+                        self._wait_until(db, slot, now, 62)
+                        db.commit()
+                        break
+                else:
+                    raise TrialHalt("認証の毎分上限に達しました", 44)
+                if monotonic() - mono >= 2 or time.time() >= row["deadline"] or monotonic() >= owner["until_mono"]:
+                    raise TrialHalt("認証の送信予約が失効しました", 48)
+                self.ensure_permitted()
             if retry:
                 db.commit()  # 受理時だけ消費し、書込後の異常終了で再照合を復活させない。
             yield db
@@ -441,6 +485,14 @@ class Trial:
                     db.commit()
                 except sqlite3.OperationalError:
                     db.rollback()
+
+    def consume_auth_attempt(self):
+        # 今回の許可は1回。期限をまたいだ再起動でも使用済みの事実だけを共通台帳に残す。
+        with self._db() as db:
+            self._active(db, time.time())
+            db.execute("CREATE TABLE IF NOT EXISTS instagram_auth_usage(permit TEXT PRIMARY KEY)")
+            if not db.execute("INSERT OR IGNORE INTO instagram_auth_usage VALUES('initial-auth')").rowcount:
+                raise ExternalHeld("認証試験の許可は使用済みです")
 
     def expire_media(self):
         self._deny("expired")
@@ -753,3 +805,14 @@ class Trial:
                 db.execute("UPDATE instagram_trial SET generation=NULL WHERE generation=?", (self.generation,))
         finally:
             self._locks.close()
+
+    def retry_auth_release(self):
+        # 送信許可・SDK・排他は既に閉鎖済み。再取得できた場合だけ旧世代の後始末を行う。
+        if self._permit[0]:
+            raise ExternalHeld("認証試験の終了を確認できません")
+        root = Path(__file__).resolve().parents[2]
+        Target(root, self.path.parent.parent / "config.toml", self.path.parent, False).check_owner()
+        with exclusive(self.path.parent / "runtime.lock"), exclusive(self.path.parent / "external.lock"):
+            with self._db(receiving=True) as db:
+                db.execute("UPDATE instagram_trial SET generation=NULL WHERE generation=? AND scope='instagram-auth-only'",
+                           (self.generation,))
