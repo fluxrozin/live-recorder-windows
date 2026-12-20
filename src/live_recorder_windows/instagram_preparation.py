@@ -260,6 +260,8 @@ class Preparation:
                     if "http" in check:
                         message += f" HTTP {check['http']}。"
                     for field, value in check.get("access", {}).items():
+                        if field == "visibility" and value == "zero":
+                            continue  # 他の公開情報を照合した結果をmissingで示す。
                         if value == "restricted":
                             message += f" {field} は制限ありです。"
                         elif value not in ("clear", "public"):

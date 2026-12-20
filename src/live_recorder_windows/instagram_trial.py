@@ -28,7 +28,8 @@ SAMPLE_SCOPE = "instagram-sample-30s"
 REUSE_SCOPE = "instagram-sample-saved-30s"
 DETAIL_SCOPE = "instagram-sample-detail-30s"
 VISIBILITY_SCOPE = "instagram-sample-visibility-30s"
-SAMPLE_SCOPES = (SAMPLE_SCOPE, REUSE_SCOPE, DETAIL_SCOPE, VISIBILITY_SCOPE)
+PUBLIC_SCOPE = "instagram-sample-public-30s"
+SAMPLE_SCOPES = (SAMPLE_SCOPE, REUSE_SCOPE, DETAIL_SCOPE, VISIBILITY_SCOPE, PUBLIC_SCOPE)
 DIAGNOSTIC_SCOPE = "instagram-auth-diagnostic"
 FRESH_SCOPE = "instagram-auth-diagnostic-fresh"
 # 専用環境での実証と独立レビューの両方が完了するまで通常送信を閉じる。
@@ -90,9 +91,12 @@ class AuthGrant:
     reuse: bool = False
     detail_once: bool = False
     visibility_once: bool = False
+    public_once: bool = False
 
     @property
     def scope(self):
+        if self.public_once:
+            return PUBLIC_SCOPE
         if self.visibility_once:
             return VISIBILITY_SCOPE
         if self.detail_once:
@@ -117,6 +121,7 @@ class AuthGrant:
                 or type(self.reuse) is not bool or (self.reuse and not self.record_once)
                 or type(self.detail_once) is not bool or (self.detail_once and not self.reuse)
                 or type(self.visibility_once) is not bool or (self.visibility_once and not self.detail_once)
+                or type(self.public_once) is not bool or (self.public_once and not self.visibility_once)
                 or type(self.shared_per_minute) is not int or self.shared_per_minute != AUTH_PER_MINUTE
                 or validate_account("instagram", self.account) != self.account):
             raise ExternalHeld("認証試験の専用環境・対象・期限・署名・共有枠・レビューを確認できません")

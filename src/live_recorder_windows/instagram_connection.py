@@ -1090,9 +1090,18 @@ class InstagramViewer(LocalViewer):
         access = self._sample_access(data, owner)
         if self.grant.visibility_once:
             self._sample_check(access=access)
-        if any(value not in ("public", "clear") for value in access.values()):
+        # visibility の整数0には公開・限定の意味を割り当てない。
+        numeric = access.get("visibility") == "zero"
+        if any(value not in ("public", "clear") for key, value in access.items()
+               if not (numeric and key == "visibility")):
             self._sample_check(result="restricted")
             raise ViewerError("instagram_restricted")
+        explicit = access.get("is_public") == "public" or access.get("broadcast_visibility") == "public"
+        need_public = numeric and not (access.get("internal_only") == "clear" and explicit)
+        if need_public and not (self.grant.public_once and access.get("internal_only") == "clear"
+                                and state in ("active", "live")):
+            self._sample_check(result="unconfirmed", missing=["public"])
+            raise ViewerError("instagram_unknown")
         self._sample_check(result="live_state")
         if status is not None and state == "unknown":
             raise ViewerError("instagram_unknown")
@@ -1107,7 +1116,7 @@ class InstagramViewer(LocalViewer):
             missing.append("live_state")
         if "username" not in owner or "is_private" not in owner:
             missing.append("owner")
-        if not any(key in data for key in ("visibility", "broadcast_visibility", "is_public")):
+        if need_public or not any(key in data for key in ("visibility", "broadcast_visibility", "is_public")):
             missing.append("public")
         if not url:
             missing.append("manifest")

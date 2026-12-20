@@ -125,7 +125,7 @@ def test_real_senders_disabled(trial):
 
 
 @pytest.mark.parametrize("scope", ["instagram-sample-30s", "instagram-sample-saved-30s", "instagram-sample-detail-30s",
-                                   "instagram-sample-visibility-30s"])
+                                   "instagram-sample-visibility-30s", "instagram-sample-public-30s"])
 def test_sample_ledger(tmp_path, scope):
     trial = Trial.acquire(tmp_path, time.time() + 600, scope=scope)
     try:
