@@ -52,7 +52,7 @@ def test_bad_url(value):
 @pytest.fixture
 def local(tmp_path, browser_port, request, monkeypatch):
     root = tmp_path / "ig"
-    if getattr(request, "param", None) in {"auth", "sample", "diagnose", "fresh", "reuse"}:
+    if getattr(request, "param", None) in {"auth", "sample", "diagnose", "fresh", "reuse", "detail"}:
         root = tmp_path / "build" / "ig-live"
         root.parent.mkdir()
     prepare_dedicated(Path.cwd(), root, browser_port)
@@ -67,7 +67,7 @@ def local(tmp_path, browser_port, request, monkeypatch):
     viewer = LocalViewer(hosts={"host.a_b": "100", "guest": "200"}, expires=time.time() + 120, maximum=300,
                          lookup=lambda name: None, read_page=lambda bid, cursor: Page(bid, ()), poll_seconds=0.5)
     viewer.read_profile = lambda name: {"username": name, "id": viewer.hosts[name], "followed_by_viewer": True}
-    if getattr(request, "param", None) in {"auth", "sample", "diagnose", "fresh", "reuse"}:
+    if getattr(request, "param", None) in {"auth", "sample", "diagnose", "fresh", "reuse", "detail"}:
         from live_recorder_windows import instagram_connection, instagram_trial
 
         monkeypatch.setattr(instagram_trial, "__file__", str(tmp_path / "src" / "package" / "instagram_trial.py"))
@@ -77,9 +77,10 @@ def local(tmp_path, browser_port, request, monkeypatch):
         (shared / "owner.json").write_text(json.dumps({"project_root": str(tmp_path)}), encoding="utf-8")
         settings["runtime"]["disable_scheduler"] = True
         grant = instagram_trial.AuthGrant("host.a_b", time.time() + 600, 20, True, True,
-                                          record_once=request.param in {"sample", "reuse"},
+                                          record_once=request.param in {"sample", "reuse", "detail"},
                                           diagnose=request.param in {"diagnose", "fresh"},
-                                          fresh=request.param == "fresh", reuse=request.param == "reuse")
+                                          fresh=request.param == "fresh", reuse=request.param in {"reuse", "detail"},
+                                          detail_once=request.param == "detail")
         viewer = instagram_connection.InstagramViewer(hosts={"host.a_b": None}, expires=grant.expires, grant=grant)
     elif getattr(request, "param", None) == "login":
         import os
@@ -817,7 +818,10 @@ def auth_transport(local, monkeypatch):
             assert request.url.host == "i.instagram.com"
             if viewer.reuse:
                 assert "fixture-session" in request.headers["cookie"]
-            assert path in {"users/host.a_b/usernameinfo/", "live/web_info/"}
+            if path == "live/700/info/":
+                assert viewer.detail_once
+            else:
+                assert path in {"users/host.a_b/usernameinfo/", "live/web_info/"}
         else:
             assert request.method == "POST" and request.url.host in {"i.instagram.com", "b.i.instagram.com"}
         calls.append(path)
@@ -1267,8 +1271,70 @@ def test_reuse_sample(local, auth_transport, monkeypatch, case, caplog):
     assert viewer._client is None and viewer.trial is None and not list(service.recorder.recording.glob("instagram-*"))
 
 
+@pytest.mark.parametrize("local", ["detail"], indirect=True)
+@pytest.mark.parametrize("case", ["active", "missing", "wrong_id", "denied", "private", "offline", "wrong_owner",
+                                  "not_found", "malformed", "restricted", "conflict", "invalid_cdn"])
+def test_sample_detail(local, auth_transport, monkeypatch, case):
+    import httpx
+
+    from live_recorder_windows.external import ExternalHeld
+
+    service, viewer = local
+    calls, responses = auth_transport
+    sample_response(service, responses)
+    prepare_sample_session(service, monkeypatch)
+    with pytest.raises(ExternalHeld):
+        replace(viewer.grant, reuse=False).check(service.target)
+    profile, live, detail = "users/host.a_b/usernameinfo/", "live/web_info/", "live/700/info/"
+    info = responses[live]
+    info["broadcast_status"] = "active"
+    responses[detail] = dict(info)
+    if case == "active":
+        responses[live] = {"broadcast": info}
+    elif case == "wrong_owner":
+        info["broadcast_owner"] = dict(info["broadcast_owner"], pk=101)
+        del info["visibility"]
+    elif case == "private":
+        info["visibility"] = "private"
+    elif case == "offline":
+        info["broadcast_status"] = "hard_stop"
+    elif case == "not_found":
+        responses[live] = httpx.Response(404, json={"message": "fixture-private"})
+    elif case == "malformed":
+        responses[live] = httpx.Response(200, text="fixture-private")
+    elif case == "conflict":
+        info["internal_only"] = True
+    elif case == "invalid_cdn":
+        info["dash_abr_playback_url"] = "https://other.invalid/fixture-private"
+    else:
+        del info["visibility"]
+        if case == "missing":
+            del responses[detail]["visibility"]
+        elif case == "denied":
+            responses[detail] = httpx.Response(403, json={"message": "fixture-private"})
+        elif case == "restricted":
+            responses[detail]["is_close_friends_only"] = True
+        elif case == "wrong_id":
+            responses[detail]["id"] = 701
+    prep = service.web.preparation
+    attempts = []
+    viewer.save_sample = lambda bid, url: attempts.append(bid) or "sample_saved"
+    prep.act(dict(action="issue", account="host.a_b", confirmed=True, record_once=True, reuse=True, revision=prep.revision))
+    result = prep.act(dict(action="start", revision=prep.revision))
+    expected = {"active": "sample_saved", "offline": "sample_offline"}.get(case, "stopped")
+    assert result["state"] == expected, result["sample_checks"]
+    assert attempts == (["700"] if case == "active" else [])
+    assert calls == [profile, live] + ([detail] if case in {"missing", "wrong_id", "denied", "restricted"} else [])
+    last = result["sample_checks"]["detail" if len(calls) == 3 else "broadcast"]
+    assert last["http"] == {"not_found": 404, "denied": 403}.get(case, 200)
+    if case == "missing":
+        assert last["missing"] == ["public"] and last["live"] == "active"
+    assert "fixture-private" not in str(result) and "cdninstagram" not in str(result)
+    assert viewer.trial is None and not result["can_issue"]
+
+
 @pytest.mark.serial
-@pytest.mark.parametrize("local", ["sample", "reuse"], indirect=True)
+@pytest.mark.parametrize("local", ["sample", "reuse", "detail"], indirect=True)
 def test_sample_web(local, auth_transport, ui, dash, monkeypatch):
     import os
 
@@ -1281,6 +1347,11 @@ def test_sample_web(local, auth_transport, ui, dash, monkeypatch):
     service, viewer = local
     calls, responses = auth_transport
     sample_response(service, responses)
+    if viewer.detail_once:
+        info = responses["live/web_info/"]
+        info["broadcast_status"] = "active"
+        responses["live/700/info/"] = dict(info)
+        del info["dash_abr_playback_url"]
     service.target.endpoint.write_text(json.dumps({"project_root": str(service.target.root), "pid": os.getpid(),
                                                     "pid_created_at": process_creation_time(os.getpid())}), encoding="utf8")
     capture = media.capture_stream
@@ -1310,9 +1381,10 @@ def test_sample_web(local, auth_transport, ui, dash, monkeypatch):
     ui.check("#ig-confirm")
     ui.get_by_role("button", name="照会して録画" if viewer.reuse else "認証して録画").click()
     expect(ui.locator("#ig-status")).to_contain_text("MP4", timeout=45000)
-    if viewer.reuse:
-        assert len(calls) == 2
-    assert calls[-2:] == ["users/host.a_b/usernameinfo/", "live/web_info/"]
+    paths = ["users/host.a_b/usernameinfo/", "live/web_info/"]
+    if viewer.detail_once:
+        paths.append("live/700/info/")
+    assert (calls if viewer.reuse else calls[-2:]) == paths
     assert viewer.trial is None and len(list(service.recorder.recording.glob("instagram-*/sample.mp4"))) == 1
 
 

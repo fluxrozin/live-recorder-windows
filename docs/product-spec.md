@@ -387,7 +387,7 @@ Redis、Celery、Kubernetesなども、明確な必要性がなければ採用�
 
 初期実装はTikTok LIVEとツイキャスのみ。将来はYouTube Live、ニコニコ生放送、Twitch、SHOWROOMへ順次拡張する。Streamlinkの組み込みプラグイン（youtube、nicolive、twitch、showroom）を利用候補とし、追加時に採用版・利用条件・実配信を検証する。プラットフォーム別の認証・API制限・コメント属性・視聴URL生成はアダプターで吸収し、録画はStreamlinkを共通利用する方針とし、共通処理を変更しすぎず追加できるようにする。未検証サービスを対応済みとして扱わない。
 
-**Instagram Live（専用試験、通常の実配信取得は保留）**。2026-12-18 利用者決定。初期2サービスの範囲は維持し、次の追加開発に[取得仕様§4.4](capture-spec.md#r-4-4)と[受入条件](verification-catalog.md#instagram-acceptance)を適用する。視聴者として許可された公開ライブの自動／インスタント録画と独立コメント保存を対象とし、Streamlinkを維持する。遡及取得は今回の対象外。[試験範囲](verification.md#instagram-preparation)はローカル確認、条件付きの認証単独試験、および別途許可された専用の30秒録画（認証から開始する試験と保存済みセッションを再利用する試験の各1回）に限る。
+**Instagram Live（専用試験、通常の実配信取得は保留）**。2026-12-18 利用者決定。初期2サービスの範囲は維持し、次の追加開発に[取得仕様§4.4](capture-spec.md#r-4-4)と[受入条件](verification-catalog.md#instagram-acceptance)を適用する。視聴者として許可された公開ライブの自動／インスタント録画と独立コメント保存を対象とし、Streamlinkを維持する。遡及取得は今回の対象外。[試験範囲](verification.md#instagram-preparation)はローカル確認、条件付きの認証単独試験、および別途許可された専用の30秒録画（認証から開始、保存済みセッションの再利用、同セッションでの詳細確認を伴う試験の各1回）に限る。
 
 以下は LiveRecorder v0.1.0-beta.4（`5aaa0bd`）と公開資料・ソースコードの静的調査結果（REFERENCE）で、実配信・長期無人運用は未検証。
 

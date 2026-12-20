@@ -26,7 +26,8 @@ TRIAL_SECONDS = 600
 AUTH_PER_MINUTE = 20
 SAMPLE_SCOPE = "instagram-sample-30s"
 REUSE_SCOPE = "instagram-sample-saved-30s"
-SAMPLE_SCOPES = (SAMPLE_SCOPE, REUSE_SCOPE)
+DETAIL_SCOPE = "instagram-sample-detail-30s"
+SAMPLE_SCOPES = (SAMPLE_SCOPE, REUSE_SCOPE, DETAIL_SCOPE)
 DIAGNOSTIC_SCOPE = "instagram-auth-diagnostic"
 FRESH_SCOPE = "instagram-auth-diagnostic-fresh"
 # 専用環境での実証と独立レビューの両方が完了するまで通常送信を閉じる。
@@ -86,9 +87,12 @@ class AuthGrant:
     diagnose: bool = False
     fresh: bool = False
     reuse: bool = False
+    detail_once: bool = False
 
     @property
     def scope(self):
+        if self.detail_once:
+            return DETAIL_SCOPE
         if self.reuse:
             return REUSE_SCOPE
         if self.fresh:
@@ -107,6 +111,7 @@ class AuthGrant:
                 or type(self.diagnose) is not bool or (self.diagnose and self.record_once)
                 or type(self.fresh) is not bool or (self.fresh and not self.diagnose)
                 or type(self.reuse) is not bool or (self.reuse and not self.record_once)
+                or type(self.detail_once) is not bool or (self.detail_once and not self.reuse)
                 or type(self.shared_per_minute) is not int or self.shared_per_minute != AUTH_PER_MINUTE
                 or validate_account("instagram", self.account) != self.account):
             raise ExternalHeld("認証試験の専用環境・対象・期限・署名・共有枠・レビューを確認できません")
@@ -938,5 +943,5 @@ class Trial:
         Target(root, self.path.parent.parent / "config.toml", self.path.parent, False).check_owner()
         with exclusive(self.path.parent / "runtime.lock"), exclusive(self.path.parent / "external.lock"):
             with self._db(receiving=True) as db:
-                db.execute("UPDATE instagram_trial SET generation=NULL WHERE generation=? AND scope IN (?,?,?,?,?)",
+                db.execute("UPDATE instagram_trial SET generation=NULL WHERE generation=? AND scope IN (?,?,?,?,?,?)",
                            (self.generation, "instagram-auth-only", *SAMPLE_SCOPES, DIAGNOSTIC_SCOPE, FRESH_SCOPE))

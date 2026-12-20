@@ -411,6 +411,9 @@ class InstagramViewer(LocalViewer):
         self.fresh = type(grant) is AuthGrant and grant.fresh
         self.reuse = type(grant) is AuthGrant and grant.reuse
         self.sample_stage = "idle"
+        self.detail_once = type(grant) is AuthGrant and grant.detail_once
+        self.sample_checks = {}
+        self._detail_path = None
         self._username = self._password = None
         self.record_once = type(grant) is AuthGrant and grant.record_once
         self.diagnostic = None
@@ -716,7 +719,7 @@ class InstagramViewer(LocalViewer):
                 begin(sending, gate)
                 return await httpx.MockTransport(accepted).handle_async_request(request)
 
-            match = re.match(r"/api/v1/live/([0-9]+)/", request.url.path)
+            match = None if self.record_once else re.match(r"/api/v1/live/([0-9]+)/", request.url.path)
             body = self._sending(generation, match[1] if match else None, None)
             request.extensions["trace"] = _http_trace(sending, begin, gate, body, received)
             self._require_auth()
@@ -733,6 +736,8 @@ class InstagramViewer(LocalViewer):
         if sample:
             self._require_auth()
             expected, uid = self._sample_request
+            if self.sample_stage == "detail" and (not self.detail_once or expected != self._detail_path or uid):
+                raise ViewerError("instagram_restricted")
             allowed = (not self._sample_sent and request.method == "GET" and host == MOBILE
                        and request.headers.get("host") == MOBILE and path == API + expected
                        and (not uid or url.params.get_list("target_user_id") == [uid]))
@@ -767,7 +772,8 @@ class InstagramViewer(LocalViewer):
                     raise ViewerError("instagram_follow_unknown")
                 self._reserve(self._account, monitoring=self._monitoring, discovery=True)
         if sample:
-            interval = ("sample:" + ("poll" if uid else "profile"), POLL_SECONDS)
+            kind = "detail" if self.sample_stage == "detail" else "poll" if uid else "profile"
+            interval = ("sample:" + kind, POLL_SECONDS)
         elif host == WEB:
             if path.endswith("/get_comment/"):
                 interval = ("comment", self.comment_seconds)
@@ -777,7 +783,8 @@ class InstagramViewer(LocalViewer):
             interval = ("profile:" + self.hosts[self._account], POLL_SECONDS)
         elif self._poll_reserved and (path == API + "live/web_info/" or re.fullmatch(r"/api/v1/live/[0-9]+/info/", path)):
             interval = ("poll:" + self.hosts[self._account], self.watch.poll_seconds)
-        match = re.match(r"/api/v1/live/([0-9]+)/", path)
+        # 詳細は対象照合中のAPI要求。媒体枠の配信ID確定は詳細の検査後だけ。
+        match = None if sample else re.match(r"/api/v1/live/([0-9]+)/", path)
         gate = self._charge(interval=interval, bid=match[1] if match else None)
         if self.grant:
             self._require_auth()
@@ -790,8 +797,12 @@ class InstagramViewer(LocalViewer):
             try:
                 response = await self._dispatch(request, gate, discovery, received)
             except httpx.HTTPError:
+                if self.detail_once:
+                    self._sample_check(result="transport")
                 raise ViewerError("instagram_unknown") from None
             denial = received(response.status_code, response.headers.get("retry-after", ""))
+            if self.detail_once:
+                self._sample_check(http=response.status_code, result="body" if response.is_success else "http")
             if self.diagnostic is not None:
                 self.diagnostic = _auth_signals(path, None, self.diagnostic)
             if response.status_code == 429:
@@ -838,6 +849,11 @@ class InstagramViewer(LocalViewer):
             data = None
         if self.diagnostic is not None:
             self.diagnostic = _auth_signals(path, data, self.diagnostic)
+        if self.detail_once and response.is_success:
+            result = "format"
+            if isinstance(data, dict):
+                result = "denied" if denial_reason(data) else "sdk" if data.get("status") == "ok" else "status"
+            self._sample_check(result=result)
         if isinstance(data, dict):
             try:
                 _check_denial(data)
@@ -1011,8 +1027,75 @@ class InstagramViewer(LocalViewer):
             with self._lifecycle:
                 self._auth_task = None
 
+    def _sample_check(self, **fields):
+        # WebにはHTTP結果と固定分類だけを返す。応答の値、識別子、URL、例外本文は渡さない。
+        stage = self.sample_stage
+        self.sample_checks = {**self.sample_checks, stage: {**self.sample_checks.get(stage, {}), **fields}}
+
+    def _sample_info(self, data, uid, expected=None):
+        self._sample_check(result="format")
+        if "broadcast" in data:
+            if (not isinstance(data["broadcast"], dict)
+                    or any(k not in {"status", "broadcast"} for k in data)):
+                raise ViewerError("instagram_unknown")
+            data = data["broadcast"]
+            _check_denial(data)
+            if data.get("status", "ok") != "ok":
+                raise ViewerError("instagram_unknown")
+        status = data.get("broadcast_status")
+        state = "active" if status == "active" else "live" if status == "live" else "unknown"
+        self._sample_check(live=state, owner=isinstance(data.get("broadcast_owner"), dict),
+                           manifest=bool(data.get("dash_abr_playback_url")), visibility="visibility" in data)
+        if status in ("ended", "stopped", "hard_stop", "not_live", "offline"):
+            self._sample_check(result="ended")
+            return None
+        self._sample_check(result="broadcast_id")
+        bid = _id(data.get("id"))
+        if expected and expected != bid:
+            raise ViewerError("identity_unconfirmed")
+        self._sample_check(result="owner")
+        owner = data.get("broadcast_owner")
+        if not isinstance(owner, dict) or _id(owner.get("pk")) != uid:
+            raise ViewerError("identity_unconfirmed")
+        if "username" in owner and str(owner["username"]).casefold() != self.grant.account:
+            raise ViewerError("identity_unconfirmed")
+        self._sample_check(result="restricted")
+        if (("is_private" in owner and owner["is_private"] is not False)
+                or any(key in data and data[key] is not False for key in (
+                    "is_close_friends_only", "internal_only", "is_private", "is_subscriber_only", "is_exclusive"))
+                or any(key in data and data[key] != "public" for key in ("visibility", "broadcast_visibility", "audience"))
+                or ("is_public" in data and data["is_public"] is not True)):
+            raise ViewerError("instagram_restricted")
+        self._sample_check(result="live_state")
+        if status is not None and state == "unknown":
+            raise ViewerError("instagram_unknown")
+        url = data.get("dash_abr_playback_url")
+        if url:
+            from .instagram_trial import check_media_url
+
+            self._sample_check(result="cdn")
+            check_media_url(url, (urlsplit(url).hostname,))
+        missing = []
+        if not status:
+            missing.append("live_state")
+        if "username" not in owner or "is_private" not in owner:
+            missing.append("owner")
+        if not any(key in data for key in ("visibility", "broadcast_visibility", "is_public")):
+            missing.append("public")
+        if not url:
+            missing.append("manifest")
+        if missing:
+            self._sample_check(result="incomplete", missing=missing)
+            if expected:
+                raise ViewerError("instagram_detail_unavailable")
+            return bid, None
+        self._sample_check(result="verified")
+        return bid, url
+
     async def _sample_lookup(self):
         async def read(path, uid=None):
+            if self.detail_once:
+                self._sample_check(result="request")
             self._sample_request = (path, uid)
             self._sample_sent = False
             try:
@@ -1027,12 +1110,26 @@ class InstagramViewer(LocalViewer):
             async with asyncio.timeout(min(20, self.trial.until_mono - time.monotonic())):
                 account = self.grant.account
                 self.sample_stage = "profile"
-                user = (await read(f"users/{account}/usernameinfo/"))["user"]
+                profile = await read(f"users/{account}/usernameinfo/")
+                if self.detail_once:
+                    self._sample_check(result="profile")
+                user = profile["user"]
                 if user["username"].casefold() != account or user["is_private"] is not False:
                     raise ViewerError("identity_unconfirmed")
                 uid = _id(user["pk"])
+                if self.detail_once:
+                    self._sample_check(result="verified")
                 self.sample_stage = "broadcast"
                 data = await read("live/web_info/", uid)
+                if self.detail_once:
+                    pair = self._sample_info(data, uid)
+                    if not pair or pair[1]:
+                        return pair
+                    bid = pair[0]
+                    self.sample_stage = "detail"
+                    self._detail_path = f"live/{bid}/info/"
+                    detail = await read(self._detail_path)
+                    return self._sample_info(detail, uid, expected=bid)
                 if data.get("broadcast_status") in {"ended", "stopped", "not_live", "offline"}:
                     return None
                 owner = data["broadcast_owner"]

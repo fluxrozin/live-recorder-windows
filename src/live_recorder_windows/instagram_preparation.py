@@ -248,12 +248,21 @@ class Preparation:
             if self.reuse:
                 stage = self.viewer.sample_stage
                 extra = {"reuse": True, "sample_stage": stage}
+                if self.viewer.detail_once:
+                    extra["sample_checks"] = self.viewer.sample_checks
                 if state == "authenticating":
                     message = "保存済みセッションで配信照会・最長30秒の録画を処理中です。許可を取り消せます。"
                 elif state == "stopped":
                     step = {"idle": "開始前", "session": "専用セッションの復元", "profile": "プロフィールの確認",
-                            "broadcast": "配信情報の確認", "recording": "録画"}[stage]
+                            "broadcast": "配信情報の確認", "detail": "配信詳細の確認", "recording": "録画"}[stage]
                     message = f"{step}の段階で停止しました。再ログイン・再送は行いません。"
+                    check = self.viewer.sample_checks.get(stage, {})
+                    if "http" in check:
+                        message += f" HTTP {check['http']}。"
+                    if check.get("missing"):
+                        labels = {"public": "公開範囲", "manifest": "映像の取得先", "owner": "配信者",
+                                  "live_state": "配信状態"}
+                        message += "・".join(labels[k] for k in check["missing"]) + "を確認できません。"
             if self.diagnose:
                 signals = self.viewer.diagnostic.copy()
                 extra = {"diagnostic": signals, "session_saved": self.session_saved}
