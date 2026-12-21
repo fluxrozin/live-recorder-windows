@@ -80,6 +80,9 @@ function archiveDelete() {
       err.textContent = "削除の結果を確認できません。通信が回復したら現在の削除状態を確認してください";
     } finally { check.disabled = false; reread(); }
   }
+  $("#ad-keep-subs")?.addEventListener("change", (event) => {
+    for (const li of dialog.querySelectorAll("li[data-generated]")) li.textContent = li.textContent.replace(/^(削除|残る)：/, event.target.checked ? "残る：" : "削除：");
+  });
   check.addEventListener("click", confirmState);
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -87,7 +90,7 @@ function archiveDelete() {
     err.textContent = "";
     submit.disabled = true;
     let result = null;
-    try { result = await api("DELETE", endpoint); } catch { /* 応答が分からないときは読み直して照合する */ }
+    try { result = await api("DELETE", $("#ad-keep-subs")?.checked ? `${endpoint}?keep_subtitles=1` : endpoint); } catch { /* 応答が分からないときは読み直して照合する */ }
     if (result?.ok && result.json?.deleted) { gone(); return; }
     if (result && result.status < 500 && result.status !== 404) {
       err.textContent = errorText(result);
@@ -128,10 +131,54 @@ function retitle() {
   });
 }
 
+// 外部動画の同期未確定コメント：基準と補正を選び、結果を確かめてから確定する（保存はプレビューでは行わない）。
+function externalSync() {
+  const dialog = $("#ext-sync-dialog");
+  const form = $("#ext-sync-form");
+  if (!dialog || !form) return;
+  const err = $("#es-err"), preview = $("#es-preview"), submit = $("#es-submit");
+  const basis = () => form.querySelector('input[name="es-basis"]:checked').value;
+  const body = () => ({ basis: basis(), origin: basis() === "video" ? null : $("#es-origin").value.trim(), offset_ms: Number($("#es-offset").value || 0) });
+  const base = `/api/v1/external-videos/${form.dataset.sessionId}/comment-sync`;
+  const clock = (ms) => { const s = Math.floor(Math.abs(ms) / 1000); return `${ms < 0 ? "-" : ""}${Math.floor(s / 3600)}:${String(Math.floor(s / 60) % 60).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`; };
+  const stale = () => { submit.disabled = true; preview.textContent = "条件を変えました。「結果を確認」を押してください。"; };
+  const origin = $("#es-origin-row");
+  const syncOrigin = () => {
+    origin.hidden = basis() === "video";
+    $("#es-origin-label").textContent = basis() === "broadcast" ? "動画が始まるまでの、配信開始からの経過（時:分:秒）" : "動画の先頭に当たる実際の時刻（時:分:秒）";
+    stale();
+  };
+  form.addEventListener("change", (event) => { if (event.target.name === "es-basis") syncOrigin(); else stale(); });
+  form.addEventListener("input", stale);
+  $("#es-check").addEventListener("click", async () => {
+    err.textContent = "";
+    let result = null;
+    try { result = await api("POST", `${base}/preview`, body()); } catch { /* 下で扱う */ }
+    if (!result?.ok) { err.textContent = result ? errorText(result) : "結果を確認できませんでした"; submit.disabled = true; return; }
+    const p = result.json;
+    const first = p.first ? `最初：動画の ${clock(p.first.at_ms)}「${p.first.text}」` : "動画の範囲に入るコメントはありません";
+    preview.textContent = `コメント ${p.total.toLocaleString("ja-JP")} 件のうち ${p.inside.toLocaleString("ja-JP")} 件が動画（長さ ${clock(p.duration_ms)}）に入り、${p.outside.toLocaleString("ja-JP")} 件は範囲外です。${first}${p.last ? `／最後：動画の ${clock(p.last.at_ms)}` : ""}`;
+    submit.disabled = p.inside === 0;
+  });
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    submit.disabled = true;
+    let result = null;
+    try { result = await api("POST", base, body()); } catch { /* 下で扱う */ }
+    if (result?.ok) {
+      dialog.close("");
+      toast(result.json?.ass_requested ? "コメントの時刻を確定し、標準ASSの作り直しを受け付けました" : `コメントの時刻を確定しました${result.json?.note ? `（${result.json.note}）` : ""}`);
+      reread(["history", "speech", "comments"]);
+      setTimeout(() => location.reload(), 600);
+    } else { err.textContent = result ? errorText(result) : "結果を確認できませんでした。画面を更新して状態を確かめてください"; submit.disabled = !result || result.status >= 500; }
+  });
+}
 export function start() {
   back.start();
   jobs();
   archiveDelete();
   retitle();
+  externalSync();
   if (document.getElementById("log-detail")) { filters.start(); logs.start(); }
 }

@@ -1095,6 +1095,8 @@ class Web:
         app.add_api_route("/api/v1/external-videos/import", self.api_external_import, methods=["POST"], status_code=202)
         app.add_api_route("/api/v1/external-videos/import", self.api_external_import_status, methods=["GET"])
         app.add_api_route("/api/v1/external-videos/import/cancel", self.api_external_import_cancel, methods=["POST"])
+        app.add_api_route("/api/v1/external-videos/{session_id}/comment-sync/preview", self.api_external_sync_preview, methods=["POST"])
+        app.add_api_route("/api/v1/external-videos/{session_id}/comment-sync", self.api_external_sync_confirm, methods=["POST"])
         app.add_api_route("/api/v1/external-videos/regeneration/plan", self.api_external_regen_plan, methods=["POST"])
         app.add_api_route("/api/v1/external-videos/regeneration", self.api_external_regen, methods=["POST"], status_code=202)
         if self.preparation:
@@ -3732,6 +3734,29 @@ class Web:
             raise Rejected(422, "配信者と条件を指定してください")
         return profile, condition, include_manual
 
+    async def api_external_sync(self, session_id: str, request: Request, *, confirm: bool):
+        if not SESSION_ID.fullmatch(session_id):
+            raise Rejected(404, "対象の動画が見つかりません")
+        body = await self.read_json(request)
+        basis, origin, offset = body.get("basis"), body.get("origin"), body.get("offset_ms", 0)
+        if set(body) - {"basis", "origin", "offset_ms"} or type(basis) is not str or (origin is not None and type(origin) is not str):
+            raise Rejected(422, "時刻基準と補正を指定してください")
+        if confirm:
+            await self._external_guard()
+            result = await self._external_run(
+                self.service.external.confirm_comment_sync, session_id, basis=basis, origin=origin, offset_ms=offset,
+            )
+            self.service.events.notify("history", "speech", "comments")
+            return result
+        return await self._external_run(
+            self.service.external.comment_sync_preview, session_id, basis=basis, origin=origin, offset_ms=offset,
+        )
+
+    async def api_external_sync_preview(self, session_id: str, request: Request):
+        return await self.api_external_sync(session_id, request, confirm=False)
+
+    async def api_external_sync_confirm(self, session_id: str, request: Request):
+        return await self.api_external_sync(session_id, request, confirm=True)
     async def api_external_regen_plan(self, request: Request):
         body = await self.read_json(request)
         profile, condition, include_manual = self._regeneration_body(body, {"profile_id", "condition", "include_manual"})

@@ -661,6 +661,97 @@ class ExternalVideos:
         self._notify()
         return {"session_id": session_id, "removed_files": removed, "mode": mode, "deleted": True}
 
+    # -------------------------------------------------------------- 同期未確定コメントの確定
+    SYNC_BASES = ("video", "broadcast", "absolute")
+
+    @staticmethod
+    def _clock_ms(text, label: str) -> int:
+        """`H:MM:SS` / `HH:MM:SS.mmm`（先頭の符号なし）をミリ秒へ。"""
+        match = re.fullmatch(r"(\d{1,3}):([0-5]\d):([0-5]\d)(?:[.,](\d{1,3}))?", str(text or "").strip())
+        if match is None:
+            raise ExternalVideoError(422, f"{label}は「時:分:秒」で指定してください（例 0:12:30）")
+        hours, minutes, seconds, frac = match.groups()
+        return ((int(hours) * 60 + int(minutes)) * 60 + int(seconds)) * 1000 + int((frac or "0").ljust(3, "0"))
+
+    def _sync_origin(self, basis: str, origin, offset_ms) -> tuple[int, int]:
+        if basis not in self.SYNC_BASES:
+            raise ExternalVideoError(422, "コメントの時刻基準が不正です")
+        if type(offset_ms) is not int or abs(offset_ms) > 24 * 3600 * 1000:
+            raise ExternalVideoError(422, "コメントの補正値は整数のミリ秒で、範囲内で指定してください")
+        if basis == "video":
+            return 0, offset_ms
+        label = "動画の開始までの経過" if basis == "broadcast" else "動画の先頭の実時刻"
+        return self._clock_ms(origin, label), offset_ms
+
+    def _unsynced_session(self, connection, session_id: str):
+        sess = connection.execute(sa.select(sessions).where(sessions.c.id == session_id)).first()
+        if sess is None or sess.origin != EXTERNAL_ORIGIN:
+            raise ExternalVideoError(404, "外部動画が見つかりません")
+        if sess.comment_state != "unsynced":
+            raise ExternalVideoError(409, "この動画のコメントは同期未確定ではありません")
+        seg = connection.execute(sa.select(segments).where(segments.c.session_id == session_id, segments.c.state == "valid")).first()
+        if seg is None:
+            raise ExternalVideoError(409, "動画の区間がありません")
+        return sess, seg
+
+    def comment_sync_preview(self, session_id: str, *, basis: str, origin=None, offset_ms: int = 0) -> dict:
+        """確定前の確認。保存しない。元の時刻（取り込んだ値）に基準と補正を1回だけ適用した結果を返す。"""
+        origin_ms, offset = self._sync_origin(basis, origin, offset_ms)
+        with self.engine.connect() as connection:
+            _sess, seg = self._unsynced_session(connection, session_id)
+            rows = connection.execute(
+                sa.select(comments.c.recording_offset_ms, comments.c.body).where(comments.c.session_id == session_id)
+                .order_by(comments.c.recording_offset_ms)
+            ).all()
+        duration = int(seg.duration_ms or 0)
+        placed = [(int(r.recording_offset_ms) - origin_ms + offset, r.body) for r in rows]
+        inside = [item for item in placed if 0 <= item[0] < duration]
+
+        def show(item):
+            return {"at_ms": item[0], "text": (item[1] or "")[:60]}
+
+        return {
+            "session_id": session_id, "segment_id": seg.id, "basis": basis, "origin_ms": origin_ms, "offset_ms": offset,
+            "duration_ms": duration, "total": len(placed), "inside": len(inside), "outside": len(placed) - len(inside),
+            "first": show(inside[0]) if inside else None, "last": show(inside[-1]) if inside else None,
+            "samples": [show(item) for item in inside[:3]],
+        }
+
+    def confirm_comment_sync(self, session_id: str, *, basis: str, origin=None, offset_ms: int = 0) -> dict:
+        """基準と補正を確定し、コメントを動画へ重ねて標準ASSだけを作り直す（音声認識はやり直さない）。
+        元の時刻（recording_offset_ms）は保持し、補正は区間の補正値に1か所だけ置く（コメント自体の時刻には含めない）。"""
+        origin_ms, offset = self._sync_origin(basis, origin, offset_ms)
+        with session_work_lock(session_id):
+            with self.engine.connect() as connection:
+                sess, seg = self._unsynced_session(connection, session_id)
+            busy = {"pending", "running", "publishing"}
+            if seg.speech_state in busy or seg.ass_state in busy:
+                raise ExternalVideoError(409, "字幕の生成中は確定できません。完了または中止してから実行してください")
+            anchor = datetime.fromisoformat(seg.started_at)
+            with self.engine.begin() as connection:
+                rows = connection.execute(
+                    sa.select(comments.c.id, comments.c.recording_offset_ms).where(comments.c.session_id == session_id)
+                ).all()
+                updates = []
+                for row in rows:
+                    instant = (anchor + timedelta(milliseconds=int(row.recording_offset_ms) - origin_ms)).isoformat()
+                    updates.append({"row_id": row.id, "instant": instant})
+                if updates:
+                    connection.execute(
+                        comments.update().where(comments.c.id == sa.bindparam("row_id"))
+                        .values(posted_at=sa.bindparam("instant"), received_at=sa.bindparam("instant")),
+                        updates,
+                    )
+                connection.execute(segments.update().where(segments.c.id == seg.id).values(sync_offset_ms=offset))
+                connection.execute(sessions.update().where(sessions.c.id == session_id).values(comment_state="complete"))
+        regenerated, note = False, None
+        try:
+            self.subtitles.request_ass_regen(seg.id)
+            regenerated = True
+        except (RuntimeError, ValueError) as exc:
+            note = str(exc)
+        self._notify()
+        return {"session_id": session_id, "segment_id": seg.id, "confirmed": len(rows), "ass_requested": regenerated, "note": note}
     # -------------------------------------------------------------- 一括再生成（配信者単位）
     CONDITIONS = ("standard_only", "skipped", "stale_profile")
 

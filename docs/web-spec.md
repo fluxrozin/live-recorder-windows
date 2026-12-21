@@ -94,6 +94,7 @@ Webのコードを別リポジトリやWindows側へ置かない。JSONは `src/
 | `POST /api/v1/external-videos/scan` | `folder`・`recursive`・`storage_mode` から動画を走査し、動画ごとの確認事項（コメント・既存字幕・重複・出力衝突・取り込めない理由）と録画先の空きを返す。取り込まない |
 | `POST` / `GET /api/v1/external-videos/import` | 選んだ動画（`path`・`profile_id`・`air_date`・`comment_basis`・`sync_offset_ms`・`import_comments`・`accept_collision`）の取り込みの開始（202。同時1件）／進捗と動画ごとの結果 |
 | `POST /api/v1/external-videos/import/cancel` | 取り込みの中止（処理済みの動画は残す） |
+| `POST /api/v1/external-videos/{session_id}/comment-sync/preview` / `POST .../comment-sync` | 同期未確定コメントの確認（保存しない）／確定（asis＝ideo・roadcast・bsolute、origin＝時:分:秒（ideo では不要）、offset_ms）。確定は標準ASSだけを作り直す。同期未確定でなければ409、不正な入力は422 |
 | `POST /api/v1/external-videos/regeneration/plan` | 配信者単位の一括再生成の対象と除外理由（`profile_id`・`condition`・`include_manual`）。開始しない |
 | `POST /api/v1/external-videos/regeneration` | 上記を開始（202）。`include_manual` のときは `confirm_overwrite_manual` が必須（なければ422） |
 | `DELETE /api/v1/sessions/{id}` | 外部動画では、参照は登録解除、管理コピーは管理コピーを含めた削除になる（`keep_subtitles=1` で参照の生成字幕を残す）。録画のアーカイブ削除台帳は使わない |

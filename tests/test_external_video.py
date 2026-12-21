@@ -6,6 +6,7 @@ import hashlib
 import json
 import sqlite3
 from contextlib import closing
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -615,3 +616,95 @@ def test_regeneration_api_validates_and_reports_plan(env):
     assert client.post("/api/v1/external-videos/regeneration", headers=headers, json={
         "profile_id": profile, "condition": "standard_only", "include_manual": True,
     }).status_code == 422  # 手動版の上書きを確認していない
+
+# ------------------------------------------------------------------ 同期未確定コメントの確定
+def _unsynced_import(env, **entry):
+    service, engine, _recording, _profile, _thin, hdd = env
+    video = _video(hdd)
+    (hdd / "2026-12-20_配信A_comment.srt").write_text(COMMENT_SRT, encoding="utf-8")
+    result = _import(service, video, "reference", comment_basis="unsynced", **entry)
+    return result["session_id"], _session(engine, result["session_id"])[1]
+
+
+def test_confirm_comment_sync_applies_basis_once_and_rebuilds_only_ass(env):
+    service, engine, _recording, _profile, _thin, _hdd = env
+    session_id, seg = _unsynced_import(env)
+    before = _process(service, seg.id)
+    assert "こんにちは" not in Path(before.ass_path).read_text(encoding="utf-8-sig")
+    calls = []
+    service.subtitles.transcribe_fn = lambda *a: calls.append(a) or ("completed", CUES, "")
+
+    # プレビューは保存しない。配信開始からの相対：動画は配信開始の5秒後 → 10秒のコメントは動画の5秒、補正+500ms
+    preview = service.external.comment_sync_preview(session_id, basis="broadcast", origin="0:00:05", offset_ms=500)
+    assert preview["total"] == 2 and preview["inside"] == 2 and preview["first"]["at_ms"] == 5500
+    assert _session(engine, session_id)[0].comment_state == "unsynced"
+    with pytest.raises(external_videos.ExternalVideoError):
+        service.external.comment_sync_preview(session_id, basis="video", origin=None, offset_ms=10**9)
+    with pytest.raises(external_videos.ExternalVideoError):
+        service.external.comment_sync_preview(session_id, basis="absolute", origin="bad", offset_ms=0)
+
+    done = service.external.confirm_comment_sync(session_id, basis="broadcast", origin="0:00:05", offset_ms=500)
+    assert done["confirmed"] == 2
+    sess, seg = _session(engine, session_id)
+    assert sess.comment_state == "complete" and seg.sync_offset_ms == 500
+    with engine.connect() as connection:
+        rows = connection.execute(sa.select(comments).where(comments.c.session_id == session_id).order_by(comments.c.id)).all()
+    # 元の時刻は保持し、コメントの時刻へは基準だけ（補正は区間側の1か所）
+    assert [r.recording_offset_ms for r in rows] == [10_000, 65_500]
+    assert datetime.fromisoformat(rows[0].posted_at) - datetime.fromisoformat(seg.started_at) == timedelta(seconds=5)
+    service.subtitles.run_ass_for_segment(seg.id)
+    text = Path(_segment(engine, seg.id).ass_path).read_text(encoding="utf-8-sig")
+    assert "こんにちは" in text and "二行目" in text
+    assert calls == []  # 音声認識はやり直さない
+    # 確定済みは再確定しない（補正の二重適用を防ぐ）
+    with pytest.raises(external_videos.ExternalVideoError):
+        service.external.confirm_comment_sync(session_id, basis="video", origin=None, offset_ms=500)
+    assert _session(engine, session_id)[1].sync_offset_ms == 500
+
+
+def test_confirm_comment_sync_api_and_absolute_basis(env):
+    service, engine, _recording, _profile, _thin, _hdd = env
+    client, headers = _client(service)
+    session_id, seg = _unsynced_import(env)
+    url = f"/api/v1/external-videos/{session_id}/comment-sync"
+    assert client.post(url + "/preview", json={"basis": "video"}).status_code in (401, 403)
+    bad = client.post(url, headers=headers, json={"basis": "video", "extra": 1})
+    assert bad.status_code == 422
+    # 絶対時刻：コメントが00:00:08基準の時刻（例 0:00:10）で、動画の先頭の実時刻が0:00:08 → 動画の2秒
+    preview = client.post(url + "/preview", headers=headers, json={"basis": "absolute", "origin": "0:00:08"})
+    assert preview.status_code == 200 and preview.json()["first"]["at_ms"] == 2000
+    ok = client.post(url, headers=headers, json={"basis": "absolute", "origin": "0:00:08", "offset_ms": 0})
+    assert ok.status_code == 200 and ok.json()["confirmed"] == 2
+    assert client.post(url, headers=headers, json={"basis": "video"}).status_code == 409
+    assert client.post(f"/api/v1/external-videos/{'0' * 32}/comment-sync", headers=headers, json={"basis": "video"}).status_code == 404
+
+def test_delete_dialog_and_keep_subtitles_for_reference(env):
+    service, engine, _recording, profile, _thin, hdd = env
+    client, headers = _client(service)
+    video = _video(hdd)
+    session_id = _import(service, video, "reference", profile_id=profile)["session_id"]
+    _sess, seg = _session(engine, session_id)
+    row = _process(service, seg.id)
+    ass = Path(row.ass_path)
+    page = client.get(f"/recordings/{session_id}").text
+    assert "ad-keep-subs" in page and f"削除：{ass.name}" in page and "残る：原本の動画" in page
+    unsynced_page = client.get(f"/recordings/{session_id}").text
+    assert "ext-sync-dialog" not in unsynced_page  # 同期済み（コメントなし）では出さない
+    with engine.begin() as connection:
+        connection.execute(segments.update().where(segments.c.session_id == session_id).values(ass_state="completed"))
+    response = client.delete(f"/api/v1/sessions/{session_id}?keep_subtitles=1", headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.json()["removed_files"] == 0
+    assert video.is_file() and ass.is_file()  # 参照の原本と、残す指定の生成字幕は消えない
+    with engine.connect() as connection:
+        assert connection.scalar(sa.select(sa.func.count()).select_from(sessions).where(sessions.c.id == session_id)) == 0
+
+
+def test_unsynced_banner_and_dialog_only_while_unsynced(env):
+    service, engine, _recording, _profile, _thin, _hdd = env
+    client, headers = _client(service)
+    session_id, _seg = _unsynced_import(env)
+    page = client.get(f"/recordings/{session_id}").text
+    assert "ext-sync-dialog" in page and "時刻を確定" in page
+    assert client.post(f"/api/v1/external-videos/{session_id}/comment-sync", headers=headers, json={"basis": "video"}).status_code == 200
+    assert "ext-sync-dialog" not in client.get(f"/recordings/{session_id}").text

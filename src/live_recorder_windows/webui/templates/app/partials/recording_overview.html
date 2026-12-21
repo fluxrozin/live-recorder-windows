@@ -8,6 +8,7 @@
   {% if s.platform == "instagram" %}<p class="note">Instagram Live のホスト　@{{ s.account }}</p>{% endif %}
   {% if flow %}<ol class="fsb" aria-label="工程">{% for st in flow %}{% set look = "wait" if st.waiting else FLOW.get(st.code, "na") %}
     <li class="{{ 'w' if look in ('attn', 'fail') }}" title="{{ st.tip }}"><span class="g {{ look }}{{ ' ext' if st.code == 'ext' }}" aria-hidden="true">{{ MARK.get(look, "") }}</span><b>{{ st.name }}</b><small>{{ st.label }}</small></li>{% endfor %}</ol>{% endif %}
+  {% if s.origin == "external" and s.comment_state == "unsynced" and not pending %}<div class="ib warn nxt" role="status"><span class="ib-i" aria-hidden="true">!</span><span>コメントの時刻の基準が未確定のため、動画に重ねていません。</span><span class="ib-a"><button type="button" class="btn sm" data-open-dialog="ext-sync-dialog">時刻を確定…</button></span></div>{% endif %}
   {% set n = s.next_action %}
   {# 録画品質の帯（録画失敗・確定欠損・時間の飛びがある場合のみ）→ 次の操作の帯（UI§9.2 標準配置）。両方を出せる。 #}
   {% if s.quality_summary and not pending and not s.active %}

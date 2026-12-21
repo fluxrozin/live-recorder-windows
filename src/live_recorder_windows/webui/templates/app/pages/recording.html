@@ -23,15 +23,17 @@
       {% if h.external %}
       <ul id="ad-what">
         {% if h.reference %}
-        <li>原本の動画（{{ h.source_path }}）は削除しません。変更もしません</li>
-        <li>LiveRecorderが作った字幕（動画と同じ場所の「動画名.ass」など）は削除します</li>
-        <li>入力に使ったコメントファイルと既存の字幕は削除しません</li>
+        <li>残る：原本の動画（{{ h.source_path }}）。変更もしません</li>
+        <li>残る：入力に使ったコメントファイルと、元からあった字幕</li>
+        {% set gen = namespace(files=[]) %}{% for p in s.segments %}{% for col in [p.ass_path, p.speech_path, p.srt_path] %}{% if col %}{% set gen.files = gen.files + [col.split('\\')[-1]] %}{% endif %}{% endfor %}{% endfor %}
+        {% for name in gen.files %}<li data-generated>削除：{{ name }}（本アプリが作った字幕）</li>{% else %}<li>本アプリが作った字幕はありません</li>{% endfor %}
         {% else %}
         <li>管理コピーの動画（{{ s.segments|length }}ファイル）と、LiveRecorderが作った字幕を削除します</li>
         <li>取り込み元の原本・コメントファイル・既存の字幕には触れません</li>
         {% endif %}
         <li>文字起こし・コメント {{ s.comments|num }}件と処理の履歴を、この一覧から外します</li>
       </ul>
+      {% if h.reference %}<label class="chk"><input type="checkbox" id="ad-keep-subs"> 本アプリが作った字幕も残す（登録だけを解除する）</label>{% endif %}
       <div class="ib" role="note"><span class="ib-i" aria-hidden="true">!</span><span>{{ "登録を解除しても原本は残ります。" if h.reference else "削除すると元に戻せません（原本は残ります）。" }}</span></div>
       {% else %}
       <ul id="ad-what">
@@ -48,6 +50,26 @@
     <div class="df"><button type="submit" class="btn dngf" id="ad-submit">{{ ("登録を解除" if h.reference else "削除") if h.external else "削除" }}</button><button type="button" class="btn" data-close data-initial-focus>キャンセル</button><button type="button" class="btn" id="ad-check" hidden>現在の削除状態を確認</button></div>
   </form>
 </dialog>
+{% if h.external and s.comment_state == "unsynced" %}
+<dialog class="dlg" id="ext-sync-dialog" aria-labelledby="es-title">
+  <form method="dialog" id="ext-sync-form" data-session-id="{{ h.id }}" novalidate>
+    <div class="dc">
+      <h2 id="es-title">コメントの時刻を確定</h2>
+      <p>取り込んだコメントの時刻の基準が分からないため、動画には重ねていません。基準を選び、結果を確認してから確定してください。確定すると標準ASSだけを作り直します（音声認識はやり直しません）。取り込んだ元の時刻は残ります。</p>
+      <fieldset class="fld">
+        <legend>コメントの時刻は何からの経過ですか</legend>
+        <label><input type="radio" name="es-basis" value="video" checked> 動画の先頭から</label>
+        <label><input type="radio" name="es-basis" value="broadcast"> 配信の開始から（動画は配信開始の何分後に始まるかを入力）</label>
+        <label><input type="radio" name="es-basis" value="absolute"> 実際の時刻（動画の先頭が何時何分に当たるかを入力）</label>
+      </fieldset>
+      <label class="fld" id="es-origin-row" hidden><span id="es-origin-label">動画の開始までの経過（時:分:秒）</span><input class="inp" id="es-origin" type="text" inputmode="numeric" placeholder="0:12:30" autocomplete="off"></label>
+      <label class="fld"><span>さらに補正（ミリ秒。正で遅らせる）</span><input class="inp" id="es-offset" type="number" step="100" value="0"></label>
+      <div class="ib" role="status" id="es-preview">基準を選んで「結果を確認」を押してください。</div>
+      <p class="ferr" id="es-err" role="alert"></p>
+    </div>
+    <div class="df"><button type="button" class="btn" id="es-check">結果を確認</button><button type="submit" class="btn pri" id="es-submit" disabled>確定して字幕を作り直す</button><button type="button" class="btn" data-close data-initial-focus>キャンセル</button></div>
+  </form>
+</dialog>{% endif %}
 <dialog class="dlg" id="retitle-dialog" aria-labelledby="rt-title">
   <form method="dialog" id="retitle-form">
     <div class="dc">
