@@ -3714,7 +3714,7 @@ class Web:
         return await self._external_run(self.service.external.scan, folder, recursive=recursive, storage_mode=mode)
 
     _EXTERNAL_ITEM_KEYS = {
-        "path", "profile_id", "air_date", "title", "comment_basis", "sync_offset_ms", "import_comments", "accept_collision",
+        "path", "profile_id", "air_date", "air_date_unknown", "title", "comment_basis", "sync_offset_ms", "import_comments", "accept_collision",
     }
 
     async def api_external_import(self, request: Request):
@@ -3730,7 +3730,7 @@ class Web:
                 raise Rejected(422, "配信者の指定が不正です")
             if item.get("sync_offset_ms") is not None and type(item["sync_offset_ms"]) is not int:
                 raise Rejected(422, "コメントの補正値は整数のミリ秒で指定してください")
-            for key in ("import_comments", "accept_collision"):
+            for key in ("import_comments", "accept_collision", "air_date_unknown"):
                 if key in item and type(item[key]) is not bool:
                     raise Rejected(422, "取り込む動画の指定が不正です")
         await self._external_guard()

@@ -950,3 +950,45 @@ def test_external_comments_appear_in_timeline_and_search_and_unsynced_is_separat
     assert found.status_code == 200 and "同期未確定" in found.text and "1970" not in found.text
     listing = client.get("/recordings?origin=external")
     assert "同期未確定" in listing.text and "同期不能" not in listing.text
+
+
+def test_explicit_unknown_air_date_overrides_the_file_name_candidate(env):
+    service, engine, _recording, _profile, _thin, hdd = env
+    video = _video(hdd, "2026-12-20_配信A.mp4")
+    known = _import(service, video, "reference")["session_id"]
+    assert _session(engine, known)[0].started_at_known
+    other = _video(hdd, "2026-12-19_配信A.mp4", b"other")
+    result = _import(service, other, "reference", air_date_unknown=True)
+    sess = _session(engine, result["session_id"])[0]
+    assert sess.started_at_known is False  # ファイル名の日付は既定の候補にとどまり、利用者の「日付不明」が優先
+    client, headers = _client(service)
+    bad = client.post("/api/v1/external-videos/import", headers=headers, json={
+        "items": [{"path": str(other), "air_date_unknown": "yes"}], "storage_mode": "reference",
+    })
+    assert bad.status_code == 422
+
+
+def test_sync_preview_with_unknown_duration_does_not_count_everything_outside(env):
+    service, engine, _recording, _profile, _thin, _hdd = env
+    session_id, seg = _unsynced_import(env)
+    with engine.begin() as connection:
+        connection.execute(segments.update().where(segments.c.id == seg.id).values(duration_ms=None))
+    preview = service.external.comment_sync_preview(session_id, basis="video")
+    assert preview["duration_known"] is False and preview["note"] and preview["inside"] == 2 and preview["outside"] == 0
+    early = service.external.comment_sync_preview(session_id, basis="broadcast", origin="0:00:30")
+    assert early["inside"] == 1 and early["outside"] == 1  # 先頭より前のコメントだけが範囲外
+
+
+def test_absolute_basis_across_midnight_and_negative_results(env):
+    service, engine, _recording, _profile, _thin, hdd = env
+    (hdd / "2026-12-20_配信A_comment.srt").write_text(
+        "1\n23:59:50,000 --> 23:59:53,000\n日付をまたぐ前\n\n2\n24:00:10,000 --> 24:00:13,000\n日付をまたいだ後\n\n", encoding="utf-8")
+    result = _import(service, _video(hdd), "reference", comment_basis="unsynced")
+    session_id = result["session_id"]
+    # 動画の先頭の実時刻が 23:59:40：コメントは動画の10秒（前）と30秒（日付またぎの後）に当たる
+    preview = service.external.comment_sync_preview(session_id, basis="absolute", origin="23:59:40")
+    assert preview["total"] == 2 and preview["inside"] == 2
+    assert [preview["first"]["at_ms"], preview["last"]["at_ms"]] == [10_000, 30_000]
+    # 先頭の実時刻が 24:00:00 より後なら、前のコメントは先頭より前（範囲外）になる
+    after = service.external.comment_sync_preview(session_id, basis="absolute", origin="24:00:05")
+    assert after["inside"] == 1 and after["outside"] == 1 and after["first"]["at_ms"] == 5_000

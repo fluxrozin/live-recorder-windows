@@ -484,6 +484,8 @@ class ExternalVideos:
         zone = self.zone()
         if override:
             return parse_user_date(override, zone), True
+        if entry.get("air_date_unknown") is True:
+            return datetime.now(UTC), False  # 利用者が「日付不明」を明示した（ファイル名の日付は既定の候補にとどまる）
         if item["air_date_known"]:
             return parse_user_date(item["air_date"], zone), True
         return datetime.now(UTC), False
@@ -743,16 +745,20 @@ class ExternalVideos:
                 sa.select(comments.c.recording_offset_ms, comments.c.body).where(comments.c.session_id == session_id)
                 .order_by(comments.c.recording_offset_ms)
             ).all()
+        known = seg.duration_ms is not None
         duration = int(seg.duration_ms or 0)
         placed = [(int(r.recording_offset_ms) - origin_ms + offset, r.body) for r in rows]
-        inside = [item for item in placed if 0 <= item[0] < duration]
+        # 動画の長さを確認できないときは、全件を範囲外にせず、先頭（0秒）より前かどうかだけで判定する
+        inside = [item for item in placed if 0 <= item[0] and (not known or item[0] < duration)]
 
         def show(item):
             return {"at_ms": item[0], "text": (item[1] or "")[:60]}
 
         return {
             "session_id": session_id, "segment_id": seg.id, "basis": basis, "origin_ms": origin_ms, "offset_ms": offset,
-            "duration_ms": duration, "total": len(placed), "inside": len(inside), "outside": len(placed) - len(inside),
+            "duration_ms": duration if known else None, "duration_known": known,
+            "note": None if known else "動画の長さを確認できないため、動画の終わりを超えるかどうかは判定していません（先頭より前かどうかだけを数えています）",
+            "total": len(placed), "inside": len(inside), "outside": len(placed) - len(inside),
             "first": show(inside[0]) if inside else None, "last": show(inside[-1]) if inside else None,
             "samples": [show(item) for item in inside[:3]],
         }

@@ -157,7 +157,7 @@ function externalSync() {
     if (!result?.ok) { err.textContent = result ? errorText(result) : "結果を確認できませんでした"; submit.disabled = true; return; }
     const p = result.json;
     const first = p.first ? `最初：動画の ${clock(p.first.at_ms)}「${p.first.text}」` : "動画の範囲に入るコメントはありません";
-    preview.textContent = `コメント ${p.total.toLocaleString("ja-JP")} 件のうち ${p.inside.toLocaleString("ja-JP")} 件が動画（長さ ${clock(p.duration_ms)}）に入り、${p.outside.toLocaleString("ja-JP")} 件は範囲外です。${first}${p.last ? `／最後：動画の ${clock(p.last.at_ms)}` : ""}`;
+    preview.textContent = `コメント ${p.total.toLocaleString("ja-JP")} 件のうち ${p.inside.toLocaleString("ja-JP")} 件が動画（長さ ${p.duration_known === false ? "不明" : clock(p.duration_ms)}）に入り、${p.outside.toLocaleString("ja-JP")} 件は範囲外です。${first}${p.last ? `／最後：動画の ${clock(p.last.at_ms)}` : ""}${p.note ? `（${p.note}）` : ""}`;
     submit.disabled = p.inside === 0;
   });
   form.addEventListener("submit", async (event) => {
