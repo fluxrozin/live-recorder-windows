@@ -558,6 +558,7 @@ AGENTS.mdは共通行動規範を一元管理し、製品仕様や作業群の�
 - [d-web-speaker-profile](web-spec.md#d-web-speaker-profile)
 - [d-web-external-video](web-spec.md#d-web-external-video)
 - [r-external-video](product-spec.md#r-external-video)
+- [external-video-verification](verification.md#external-video-verification)
 - [external-video-acceptance](verification-catalog.md#external-video-acceptance)
 
 ## 担当正本

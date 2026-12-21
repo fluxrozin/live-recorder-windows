@@ -324,7 +324,7 @@ def test_video_replaced_during_processing_publishes_nothing(env):
 
 
 # ------------------------------------------------------------------ T09 除外・削除
-def test_exclusions_from_retention_migration_and_archive_delete(env):
+def test_exclusions_from_retention_migration_and_archive_delete(env, monkeypatch):
     service, engine, _recording, profile, _thin, hdd = env
     video = _video(hdd)
     ref = _import(service, video, "reference", profile_id=profile)["session_id"]
@@ -342,14 +342,11 @@ def test_exclusions_from_retention_migration_and_archive_delete(env):
     removed: list[str] = []
     import live_recorder_windows.maintenance as maintenance
 
-    maintenance_delete = maintenance.delete_archive
-    maintenance.delete_archive = lambda engine_, control_, sid, **kw: removed.append(sid)
-    try:
-        maintenance.check_retention_approval = lambda *_a: (True, "")
-        run_retention_sweep(engine, control, settings, active_session_ids=set())
-    finally:
-        maintenance.delete_archive = maintenance_delete
+    monkeypatch.setattr(maintenance, "delete_archive", lambda engine_, control_, sid, **kw: removed.append(sid))
+    monkeypatch.setattr(maintenance, "check_retention_approval", lambda *_a: (True, ""))
+    run_retention_sweep(engine, control, settings, active_session_ids=set())
     assert ref not in removed and managed not in removed and NORMAL_SESSION in removed
+    monkeypatch.undo()
     # 保存先移行の対象にも入らない（原本は録画先の外にある）
     assert pending_count(engine, _recording) == 0
     # 録画の全体削除は外部動画に使えない（原本・管理コピーのどちらも消さない）
@@ -467,12 +464,17 @@ def test_bulk_regeneration_plan_and_manual_protection(env):
     assert ids[0] not in {t["segment_id"] for t in stale["targets"]}  # 現在と同じ版なので対象外
     with pytest.raises(external_videos.ExternalVideoError, match="確認"):
         service.external.start_regeneration(profile, "standard_only", include_manual=True)
+    generation_before = _segment(engine, ids[1]).transcript_generation
+    assert generation_before
+    transcribe_calls = []
+    service.subtitles.transcribe_fn = lambda *a: transcribe_calls.append(a) or ("completed", CUES, "")
     started = service.external.start_regeneration(profile, "standard_only")
     assert started["accepted"] == [ids[1]]
     after = _segment(engine, ids[1])
     assert after.ass_attempt_kind == "extended" and after.ass_state == "pending"
     # 再文字起こしはしない（確定済みの発話を再利用する）
-    assert after.speech_state == "completed" and after.transcript_generation == _segment(engine, ids[1]).transcript_generation
+    assert after.speech_state == "completed" and after.transcript_generation == generation_before
+    assert transcribe_calls == []
 
 
 # ------------------------------------------------------------------ スキーマ・移行
@@ -992,3 +994,17 @@ def test_absolute_basis_across_midnight_and_negative_results(env):
     # 先頭の実時刻が 24:00:00 より後なら、前のコメントは先頭より前（範囲外）になる
     after = service.external.comment_sync_preview(session_id, basis="absolute", origin="24:00:05")
     assert after["inside"] == 1 and after["outside"] == 1 and after["first"]["at_ms"] == 5_000
+
+
+def test_managed_copy_is_refused_when_free_space_is_short(env, monkeypatch):
+    service, engine, _recording, _profile, _thin, hdd = env
+    video = _video(hdd, data=b"x" * 4096)
+    real = external_videos.shutil.disk_usage
+    monkeypatch.setattr(external_videos.shutil, "disk_usage", lambda path: real(path)._replace(free=1024))
+    result = service.external.import_now({"path": str(video)}, "managed")
+    assert result["state"] == "failed" and "空き容量" in result["reason"]
+    with engine.connect() as connection:
+        assert connection.scalar(sa.select(sa.func.count()).select_from(sessions).where(sessions.c.origin == "external")) == 0
+    root = service.external.recording_root / external_videos.MANAGED_DIRECTORY
+    assert not root.exists() or not any(p.is_file() for p in root.rglob("*"))  # コピーも一時ファイルも残さない
+    assert video.read_bytes() == b"x" * 4096
