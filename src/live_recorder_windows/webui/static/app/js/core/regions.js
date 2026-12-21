@@ -66,7 +66,7 @@ const FOCUS_ATTRS = [
   "data-stop", "data-check", "data-edit", "data-delete", "data-handle", "data-order-mode", "data-open-panel",
   "data-panel-close", "data-toc", "data-setup-prepare", "data-setup-component", "data-setup-cancel", "data-model-download",
   "data-profile-create", "data-profile-rename", "data-profile-delete", "data-profile-unlink", "data-profile-link",
-  "data-profile-add", "data-profile-reextract", "data-profile-regen", "data-sample-delete", "data-sample-play", "data-secret-set", "data-secret-delete",
+  "data-profile-add", "data-profile-reextract", "data-profile-regen", "data-profile-regen-cancel", "data-sample-delete", "data-sample-play", "data-secret-set", "data-secret-delete",
 ];
 function focusKey(node) {
   if (!(node instanceof Element) || node === document.body) return null;

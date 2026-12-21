@@ -2799,6 +2799,27 @@ class SubtitlePipeline:
         self.events.notify("speech", "history", "dashboard", "system")
         return {"segment_id": seg_id, "cancelling": bool(cancelled), "state": state}
 
+    def cancel_pending_extended_ass(self, seg_id: str) -> bool:
+        """待機中（未開始）の拡張ASSだけを取り消す。生成中の区間・公開済み版には触れない（一括再生成の取消用）。"""
+        with self.engine.connect() as connection:
+            seg = connection.execute(
+                sa.select(segments.c.session_id, segments.c.ass_state, segments.c.ass_attempt_kind)
+                .where(segments.c.id == seg_id, segments.c.state == "valid")
+            ).first()
+        if seg is None or seg.ass_state != "pending" or seg.ass_attempt_kind != "extended":
+            return False
+        with self._session_lock(seg.session_id):
+            with self.engine.connect() as connection:
+                state = connection.execute(
+                    sa.select(segments.c.ass_state, segments.c.ass_attempt_kind).where(segments.c.id == seg_id)
+                ).first()
+            if state is None or state.ass_state != "pending" or state.ass_attempt_kind != "extended":
+                return False
+            cancelled = self._cancel_segment("extended_ass", seg_id)
+        if cancelled:
+            self.events.notify("speech", "history", "dashboard", "system")
+        return cancelled
+
     def retry_failed_speech(self) -> dict:
         self._check_submission_open()
         ended_sessions = sa.select(sessions.c.id).where(sessions.c.ended_at.is_not(None))

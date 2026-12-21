@@ -399,7 +399,17 @@ async function regenerate(button, profileId) {
   const started = await voice("POST", "/api/v1/external-videos/regeneration", { ...body, confirm_overwrite_manual: manual });
   if (started) { toast(`${started.accepted.length.toLocaleString()}区間の作り直しを受け付けました${started.skipped.length ? `（${started.skipped.length}区間は受け付けられませんでした）` : ""}`); regions.mark(["streamers", "history"]); }
 }
-async function profileAction(t) {
+// 一括再生成の未開始分（待機中）だけを取り消す。処理中の区間と公開済みの字幕には触れない。
+async function cancelRegeneration(button, profileId) {
+  const ok = await confirmAction({
+    title: `配信者「${profileName()}」の字幕作り直しを取り消しますか？`,
+    text: "まだ始まっていない（待機中の）区間だけを取り消します。処理中の区間は続き、公開済みの字幕は変わりません。",
+    ok: "取り消す", danger: true,
+  });
+  if (!ok) return;
+  const result = await running(button, () => voice("POST", "/api/v1/external-videos/regeneration/cancel", { profile_id: profileId }));
+  if (result) { toast(`${result.cancelled.toLocaleString()}区間を取り消しました${result.running ? `（処理中の${result.running.toLocaleString()}区間は続きます）` : ""}`); regions.mark(["streamers", "history"]); }
+}async function profileAction(t) {
   const d = t.dataset;
   if (d.profileCreate) {
     openName({ title: "配信者を作成", name: d.accountName, note: `アカウント「${d.accountName}」を結び付けて作成します。`, streamerId: Number(d.profileCreate) }, t);
@@ -430,6 +440,8 @@ async function profileAction(t) {
     if (!ok) return;
     stopSample();
     if (await voice("DELETE", `/api/v1/voice-profiles/${d.profile}/samples/${d.sampleDelete}`)) { toast("サンプルを削除しました"); regions.mark(["streamers"]); }
+  } else if (d.profileRegenCancel) {
+    await cancelRegeneration(t, d.profileRegenCancel);
   } else if (d.profileRegen) {
     await regenerate(t, d.profileRegen);
   } else if (d.profileReextract) {

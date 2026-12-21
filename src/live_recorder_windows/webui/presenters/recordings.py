@@ -150,8 +150,9 @@ def import_model(web) -> dict:
     }
 
 
-def recent_for_accounts(web, accounts: list[tuple[str, str]], limit: int = 5) -> list[dict]:
-    if not accounts:
+def recent_for_accounts(web, accounts: list[tuple[str, str]], limit: int = 5, profile_id: str | None = None) -> list[dict]:
+    """配信者の録画。アカウントを持たない外部動画も、配信者プロファイルの指定で時系列に並べる。"""
+    if not accounts and not profile_id:
         return []
-    rows, _ = web.recorder.history(1, limit, None, None, accounts=accounts)
+    rows, _ = web.recorder.history(1, limit, None, None, accounts=accounts, profile_id=profile_id)
     return _rows(web, rows)

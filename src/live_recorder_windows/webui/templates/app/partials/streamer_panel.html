@@ -78,7 +78,7 @@
     <h3 id="pn-rec-t">録画<span class="n num">{{ P.recent|length }}</span></h3>
     {% if P.recent %}
     <div class="prow h" aria-hidden="true"><span>タイトル</span><span>開始</span><span class="r">長さ</span><span class="r">サイズ</span><span>工程</span></div>
-    <ul class="plist" aria-labelledby="pn-rec-t">{% for r in P.recent %}<li><a class="prow" href="/recordings/{{ r.id }}"><b class="clip">{{ r.title }}{% if r.live %} {{ ui.badge("rec", "録画中", True, "inl") }}{% endif %}</b><span class="num mute">{{ r.started }}</span><span class="num r">{{ r.duration }}</span><span class="num r">{{ r.size }}</span>{{ ui.pipeline(r.pipeline) }}</a></li>{% endfor %}</ul>
+    <ul class="plist" aria-labelledby="pn-rec-t">{% for r in P.recent %}<li><a class="prow" href="/recordings/{{ r.id }}"><b class="clip">{{ r.title }}{% if r.external %} {{ ui.tag("外部動画") }}{% endif %}{% if r.live %} {{ ui.badge("rec", "録画中", True, "inl") }}{% endif %}</b><span class="num mute">{{ r.started }}</span><span class="num r">{{ r.duration }}</span><span class="num r">{{ r.size }}</span>{{ ui.pipeline(r.pipeline) }}</a></li>{% endfor %}</ul>
     {% else %}<p class="none">録画はまだありません</p>{% endif %}
   </section>
 
@@ -111,7 +111,7 @@
     <h3 id="pn-voice-t">声のプロファイル {{ ui.badge(V.status.tone, V.status.label) }}</h3>
     <div class="vnums"><span>サンプル <b class="num">{{ V.total|num }}</b></span><span>出典の録画 <b class="num">{{ V.recordings|num }}</b></span><span>発話の合計 <b class="num">{{ V.speech }}</b></span></div>
     {% if V.stale %}<div class="sugg plain">{{ ui.tag("旧モデル " ~ (V.stale|num) ~ "件", "w") }}<span class="hp">図と照合には使いません</span><span class="sp"></span><button type="button" class="btn sm" data-profile-reextract="{{ P.profile.id }}" aria-label="出典の録画から取り直す">取り直す</button></div>{% endif %}
-    <div class="sugg plain" id="pn-regen"><span>字幕をまとめて作り直す</span><select class="sel sm" id="pn-regen-cond" aria-label="作り直す対象の条件"><option value="standard_only">標準ASSのままの区間</option><option value="skipped">自動選択を見送った区間</option><option value="stale_profile">古いプロファイル版で作った自動版</option></select><label class="chk"><input type="checkbox" id="pn-regen-manual"> 手動で選んだ版も含める</label><span class="sp"></span><button type="button" class="btn sm" data-profile-regen="{{ P.profile.id }}">対象を確認…</button></div>
+    <div class="sugg plain" id="pn-regen"><span>字幕をまとめて作り直す</span><select class="sel sm" id="pn-regen-cond" aria-label="作り直す対象の条件"><option value="standard_only">標準ASSのままの区間</option><option value="skipped">自動選択を見送った区間</option><option value="stale_profile">古いプロファイル版で作った自動版</option></select><label class="chk"><input type="checkbox" id="pn-regen-manual"> 手動で選んだ版も含める</label><span class="sp"></span><button type="button" class="btn sub sm" data-profile-regen-cancel="{{ P.profile.id }}">未開始分を取り消す</button><button type="button" class="btn sm" data-profile-regen="{{ P.profile.id }}">対象を確認…</button></div>
     {% if V.needs_samples %}<div class="sugg plain"><span class="hp">サンプルは録画の作業パネルから登録します</span><span class="sp"></span><a class="btn sm" href="{{ P.history_url }}">録画を開く</a></div>{% endif %}
     {% if V.map %}{% set M = V.map %}
     <div class="vm" aria-labelledby="vm-t-{{ P.key }}">

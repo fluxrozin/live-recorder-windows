@@ -118,7 +118,7 @@ MUTATIONS = [
     ("DELETE", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,65}/ass")),
     ("POST", re.compile(r"/api/v1/segments/[A-Za-z0-9_-]{8,65}/(?:speech|ass)/cancel")),
     ("POST", re.compile(r"/api/v1/speech/retry-failed")),
-    ("POST", re.compile(r"/api/v1/external-videos/(?:browse|scan|import|import/cancel|regeneration|regeneration/plan)")),
+    ("POST", re.compile(r"/api/v1/external-videos/(?:browse|scan|import|import/cancel|regeneration|regeneration/plan|regeneration/cancel)")),
     ("POST", re.compile(r"/api/v1/external-videos/[0-9a-f]{32}/comment-sync(?:/preview)?")),
     ("POST", re.compile(r"/api/v1/voice-profiles")),
     ("PATCH", re.compile(r"/api/v1/voice-profiles/[0-9a-f]{32}")),

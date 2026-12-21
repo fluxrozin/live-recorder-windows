@@ -841,6 +841,31 @@ class ExternalVideos:
             return "配信者または字幕世代が一致しません"
         return None
 
+    def cancel_regeneration(self, profile_id: str) -> dict:
+        """配信者の一括再生成のうち、まだ始まっていない（待機中の）区間だけを取り消す。実行中は通常の中止に従う。"""
+        with self.engine.connect() as connection:
+            if connection.scalar(sa.select(speaker_profiles.c.id).where(speaker_profiles.c.id == profile_id)) is None:
+                raise ExternalVideoError(404, "配信者が見つかりません")
+            rows = connection.execute(
+                sa.select(segments.c.id, segments.c.ass_state)
+                .select_from(
+                    segments.join(sessions, segments.c.session_id == sessions.c.id)
+                    .outerjoin(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
+                    .outerjoin(streamers, broadcasts.c.streamer_id == streamers.c.id)
+                )
+                .where(
+                    segments.c.state == "valid", segments.c.ass_attempt_kind == "extended",
+                    segments.c.ass_state.in_(("pending", "running")),
+                    sa.or_(
+                        sa.and_(sessions.c.origin == EXTERNAL_ORIGIN, sessions.c.speaker_profile_id == profile_id),
+                        sa.and_(sessions.c.origin != EXTERNAL_ORIGIN, streamers.c.speaker_profile_id == profile_id),
+                    ),
+                )
+            ).all()
+        cancelled = sum(1 for row in rows if row.ass_state == "pending" and self.subtitles.cancel_pending_extended_ass(row.id))
+        running = sum(1 for row in rows if row.ass_state == "running")
+        self._notify()
+        return {"profile_id": profile_id, "cancelled": cancelled, "running": running}
     def start_regeneration(self, profile_id: str, condition: str, *, include_manual: bool = False,
                            confirm_overwrite_manual: bool = False) -> dict:
         if include_manual and not confirm_overwrite_manual:

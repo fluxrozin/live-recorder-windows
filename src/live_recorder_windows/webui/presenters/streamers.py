@@ -292,7 +292,7 @@ def profile_panel(web, profile_id: str, *, selected: int | None = None) -> dict 
     accounts = [_account(web, a) for a in p["accounts"]]
     listed = [a for a in accounts if a["listed"]]
     last_live = max((a.get("last_live_at") for a in p["accounts"] if a.get("last_live_at")), default=None)
-    recent = recordings.recent_for_accounts(web, [(a["platform"], a["normalized_id"]) for a in p["accounts"]], 5)
+    recent = recordings.recent_for_accounts(web, [(a["platform"], a["normalized_id"]) for a in p["accounts"]], 5, profile_id=p["id"])
     # 常連はアカウント単位の集計。選んだ行のアカウント（無ければ一覧に載る最初のアカウント）で示す。
     regulars, regulars_of = [], ""
     base = next((a for a in p["accounts"] if a["id"] == selected), None) or next(

@@ -708,3 +708,46 @@ def test_unsynced_banner_and_dialog_only_while_unsynced(env):
     assert "ext-sync-dialog" in page and "時刻を確定" in page
     assert client.post(f"/api/v1/external-videos/{session_id}/comment-sync", headers=headers, json={"basis": "video"}).status_code == 200
     assert "ext-sync-dialog" not in client.get(f"/recordings/{session_id}").text
+
+
+# ------------------------------------------------------------------ 一括再生成の取消・配信者パネルの録画一覧
+def test_cancel_regeneration_cancels_only_unstarted_and_keeps_published(env):
+    service, engine, _recording, profile, _thin, hdd = env
+    ids = []
+    for name in ("2026-12-20_配信A.mp4", "2026-12-19_配信A.mp4"):
+        session_id = _import(service, _video(hdd, name, name.encode()), "reference", profile_id=profile)["session_id"]
+        seg = _session(engine, session_id)[1]
+        _process(service, seg.id)
+        ids.append(seg.id)
+    with engine.begin() as connection:
+        connection.execute(segments.update().where(segments.c.id.in_(ids)).values(ass_state="completed", ass_attempt_kind="standard"))
+    published = {i: _segment(engine, i).ass_path for i in ids}
+    started = service.external.start_regeneration(profile, "standard_only")
+    assert sorted(started["accepted"]) == sorted(ids)
+    # 1件は処理中、1件は待機中にそろえる
+    with engine.begin() as connection:
+        connection.execute(segments.update().where(segments.c.id == ids[0]).values(ass_state="running"))
+    result = service.external.cancel_regeneration(profile)
+    assert result["cancelled"] == 1 and result["running"] == 1
+    assert _segment(engine, ids[0]).ass_state == "running"
+    waiting = _segment(engine, ids[1])
+    assert waiting.ass_state == "failed" and waiting.ass_error
+    assert {i: _segment(engine, i).ass_path for i in ids} == published
+    with pytest.raises(external_videos.ExternalVideoError):
+        service.external.cancel_regeneration("0" * 32)
+
+
+def test_regeneration_cancel_api_validates(env):
+    service, _engine, _recording, profile, _thin, _hdd = env
+    client, headers = _client(service)
+    assert client.post("/api/v1/external-videos/regeneration/cancel", headers=headers, json={"profile_id": "x"}).status_code == 422
+    ok = client.post("/api/v1/external-videos/regeneration/cancel", headers=headers, json={"profile_id": profile})
+    assert ok.status_code == 200 and ok.json()["cancelled"] == 0
+
+
+def test_profile_panel_lists_external_videos_with_origin_tag(env):
+    service, engine, _recording, profile, _thin, hdd = env
+    result = _import(service, _video(hdd), "reference", profile_id=profile)
+    client, _headers = _client(service)
+    html = client.get(f"/partials/streamers/profiles/{profile}/panel").text
+    assert f"/recordings/{result['session_id']}" in html and "外部動画" in html

@@ -1098,6 +1098,7 @@ class Web:
         app.add_api_route("/api/v1/external-videos/{session_id}/comment-sync/preview", self.api_external_sync_preview, methods=["POST"])
         app.add_api_route("/api/v1/external-videos/{session_id}/comment-sync", self.api_external_sync_confirm, methods=["POST"])
         app.add_api_route("/api/v1/external-videos/regeneration/plan", self.api_external_regen_plan, methods=["POST"])
+        app.add_api_route("/api/v1/external-videos/regeneration/cancel", self.api_external_regen_cancel, methods=["POST"])
         app.add_api_route("/api/v1/external-videos/regeneration", self.api_external_regen, methods=["POST"], status_code=202)
         if self.preparation:
             app.add_api_route("/api/v1/instagram/trial", self.api_instagram_status, methods=["GET"])
@@ -3757,6 +3758,14 @@ class Web:
 
     async def api_external_sync_confirm(self, session_id: str, request: Request):
         return await self.api_external_sync(session_id, request, confirm=True)
+    async def api_external_regen_cancel(self, request: Request):
+        body = await self.read_json(request)
+        profile = body.get("profile_id")
+        if set(body) != {"profile_id"} or type(profile) is not str or not VOICE_ID.fullmatch(profile):
+            raise Rejected(422, "配信者を指定してください")
+        result = await self._external_run(self.service.external.cancel_regeneration, profile)
+        self.service.events.notify("history", "speech", "dashboard")
+        return result
     async def api_external_regen_plan(self, request: Request):
         body = await self.read_json(request)
         profile, condition, include_manual = self._regeneration_body(body, {"profile_id", "condition", "include_manual"})
