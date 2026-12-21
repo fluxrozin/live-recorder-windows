@@ -1,9 +1,9 @@
 /* 外部動画の取り込み画面。既存の fbar / btn / sel / stack を使い、行の中身だけを足す。 */
-.imp { display: grid; gap: 24px; }
-.imp-step { display: grid; gap: 12px; }
+.imp { display: grid; gap: 24px; align-content: start; }
+.imp-step { display: grid; gap: 12px; align-content: start; }
 .imp-step h2 { margin: 0; font-size: 1rem; }
 .imp-folder { flex: 1 1 24rem; min-width: 12rem; }
-.imp-mode { display: grid; gap: 8px; border: 1px solid var(--line, #d0d4da); border-radius: 8px; padding: 12px 16px; margin: 0; }
+.imp-mode { display: grid; gap: 8px; align-content: start; border: 1px solid var(--line, #d0d4da); border-radius: 8px; padding: 12px 16px; margin: 0; }
 .imp-mode legend { padding: 0 6px; font-weight: 600; }
 .imp-mode label { display: block; line-height: 1.6; }
 .chk { display: inline-flex; align-items: center; gap: 6px; }
@@ -19,3 +19,9 @@
 .imp-notes .err { color: var(--err, #b3261e); }
 .imp-result-ok { color: var(--ok, #1b6e3c); }
 .imp-result-ng { color: var(--err, #b3261e); }
+
+/* 狭い幅：中身の最小幅で横にあふれさせない */
+.imp, .imp-step, .imp-rows, .imp-results, .imp-rows > li, .imp-results > li, .imp-row { min-width: 0; max-width: 100%; }
+.imp-notes, .imp-row .imp-name, .imp-results li, .imp-mode label { overflow-wrap: anywhere; }
+.imp-row { grid-template-columns: auto minmax(0, 1fr); }
+@media (max-width: 560px) { .imp-row .inp.date { width: 9rem; } .imp-row .sel { max-width: 100%; } }

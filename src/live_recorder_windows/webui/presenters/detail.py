@@ -79,8 +79,7 @@ def head(web, s: dict) -> dict:
     external = s.get("origin") == EXTERNAL_ORIGIN
     if external:
         shown = external_who(profile_names(web).get(s.get("speaker_profile_id") or ""))
-        if s.get("started_at_known") is False:
-            span = "日付不明"
+        span = web.dt(started, "%Y/%m/%d") if s.get("started_at_known") is not False else "日付不明"
     return {
         "id": s["id"], "title": (s.get("title") or "").strip() or "無題", "who": shown if external else who(names, s["platform"], s["account"]),
         "external": external, "storage": STORAGE_LABEL.get(s.get("storage_mode") or "managed", ""), "reference": s.get("storage_mode") == "reference",

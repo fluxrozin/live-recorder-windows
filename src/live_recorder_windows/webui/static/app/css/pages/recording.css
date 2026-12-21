@@ -61,3 +61,6 @@
 .dens rect.heat-4, .dens a:hover rect.heat-4 { fill: var(--heat-4); } .hh i.heat-4 { background: var(--heat-4); }
 .hh { display: flex; align-items: center; gap: 8px; margin: 4px 0 6px; font-size: 13px; } .hh .lg { margin-left: auto; color: var(--sub); font-size: 12px; font-weight: 400; display: inline-flex; align-items: center; gap: 3px; }
 .hh .lg i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
+
+/* 外部動画の削除ダイアログ：長い原本のパスで横にあふれさせない */
+.dlg li { overflow-wrap: anywhere; }

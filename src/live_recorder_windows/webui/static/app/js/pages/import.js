@@ -30,8 +30,8 @@ function profileSelect() {
 
 function renderRow(item, index) {
   const blocked = item.blockers.length > 0;
-  const check = el("input", { type: "checkbox", checked: !blocked && !item.duplicates.length, disabled: blocked, "aria-label": `${item.name} を取り込む` });
-  const date = el("input", { class: "inp date", type: "text", value: item.air_date || "", placeholder: "日付不明", "aria-label": "配信日（空欄で日付不明）", disabled: blocked });
+  const check = el("input", { type: "checkbox", checked: !blocked && !item.duplicates.length && !item.collision, disabled: blocked, "aria-label": `${item.name} を取り込む` });
+  const date = el("input", { class: "inp date", type: "text", value: (item.air_date || "").replace(/T00:00$/, ""), placeholder: "日付不明（例 2026-12-20）", "aria-label": "配信日（空欄で日付不明）", disabled: blocked });
   const profile = profileSelect();
   profile.disabled = blocked;
   const meta = el("div", { class: "imp-meta" },
