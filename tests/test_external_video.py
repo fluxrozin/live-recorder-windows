@@ -787,3 +787,52 @@ def test_regeneration_plan_counts_normal_recordings_of_the_profile(env):
     after = service.external.regeneration_plan(profile, "standard_only")
     assert SEGMENT in {t["segment_id"] for t in after["targets"]}
     assert {t["origin"] for t in plan["targets"] + plan["excluded"]} >= {"external", "recording"}
+
+
+def test_unsynced_external_holds_auto_extended_and_confirm_rebuilds_auto_extended(env):
+    service, engine, _recording, profile, _thin, _hdd = env
+    session_id, seg = _unsynced_import(env, profile_id=profile)
+    row = _process(service, seg.id)
+    # 同期未確定のあいだは、コメントの入らない拡張ASSを自動で公開しない（保留）
+    assert not (row.ass_attempt_kind == "extended" and row.ass_state == "pending") and row.ass_kind != "extended"
+    # 保留前の状態を再現：コメントなしの自動選択版を公開済みにする
+    generation = external_videos.speech_generation(row)
+    service.subtitles.request_extended_ass(seg.id, speech_generation_id=generation, auto_select={
+        "profile_id": profile, "profile_version": _profile_version(engine, profile), "overwrite_generation": external_videos.extended_ass_generation(_segment(engine, seg.id)),
+    })
+    service.subtitles._run_extended_ass_for_segment(seg.id)
+    published = _segment(engine, seg.id)
+    assert published.ass_kind == "extended" and "こんにちは" not in Path(published.ass_path).read_text(encoding="utf-8-sig")
+    before_generation = external_videos.speech_generation(published)
+    calls = []
+    service.subtitles.transcribe_fn = lambda *a: calls.append(a) or ("completed", CUES, "")
+    done = service.external.confirm_comment_sync(session_id, basis="video", origin=None, offset_ms=0)
+    assert done["ass_requested"] and done["note"] is None
+    pending = _segment(engine, seg.id)
+    assert pending.ass_state == "pending" and pending.ass_attempt_kind == "extended"
+    assert external_videos.speech_generation(pending) == before_generation  # 文字起こしを再利用する
+    service.subtitles._run_extended_ass_for_segment(seg.id)
+    text = Path(_segment(engine, seg.id).ass_path).read_text(encoding="utf-8-sig")
+    assert "こんにちは" in text and calls == []
+
+
+def test_confirm_does_not_replace_a_manual_extended_ass(env):
+    service, engine, _recording, profile, _thin, _hdd = env
+    session_id, seg = _unsynced_import(env, profile_id=profile)
+    row = _process(service, seg.id)
+    service.subtitles.request_extended_ass(seg.id, speech_generation_id=external_videos.speech_generation(row), auto_select={
+        "profile_id": profile, "profile_version": _profile_version(engine, profile), "overwrite_generation": external_videos.extended_ass_generation(_segment(engine, seg.id)),
+    })
+    service.subtitles._run_extended_ass_for_segment(seg.id)
+    snapshot = json.loads(_segment(engine, seg.id).ass_published_snapshot_json)
+    snapshot["selection_mode"] = "manual"
+    with engine.begin() as connection:
+        connection.execute(segments.update().where(segments.c.id == seg.id).values(ass_published_snapshot_json=json.dumps(snapshot)))
+    done = service.external.confirm_comment_sync(session_id, basis="video", origin=None, offset_ms=0)
+    assert not done["ass_requested"] and "手動" in done["note"]
+    assert _segment(engine, seg.id).ass_kind == "extended" and _segment(engine, seg.id).ass_state != "pending"
+
+
+def _profile_version(engine, profile_id):
+    with engine.connect() as connection:
+        return connection.scalar(sa.select(speaker_profiles.c.version).where(speaker_profiles.c.id == profile_id))

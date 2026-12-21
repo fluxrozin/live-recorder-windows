@@ -745,13 +745,38 @@ class ExternalVideos:
                 connection.execute(segments.update().where(segments.c.id == seg.id).values(sync_offset_ms=offset))
                 connection.execute(sessions.update().where(sessions.c.id == session_id).values(comment_state="complete"))
         regenerated, note = False, None
+        with self.engine.connect() as connection:
+            fresh = connection.execute(sa.select(segments).where(segments.c.id == seg.id)).one()
+            profile = connection.execute(
+                sa.select(speaker_profiles).where(speaker_profiles.c.id == sess.speaker_profile_id)
+            ).first() if sess.speaker_profile_id else None
         try:
-            self.subtitles.request_ass_regen(seg.id)
-            regenerated = True
-        except (RuntimeError, ValueError) as exc:
+            if fresh.ass_kind == "extended" and fresh.ass_path:
+                regenerated, note = self._regenerate_extended_after_sync(fresh, profile)
+            else:
+                self.subtitles.request_ass_regen(seg.id)
+                regenerated = True
+        except (RuntimeError, LookupError, ValueError) as exc:
             note = str(exc)
         self._notify()
         return {"session_id": session_id, "segment_id": seg.id, "confirmed": len(rows), "ass_requested": regenerated, "note": note}
+
+    def _regenerate_extended_after_sync(self, seg, profile) -> tuple[bool, str | None]:
+        """公開済みの拡張ASSがコメント同期前の版なので、自動選択版なら確定済みの文字起こしを再利用して作り直す。手動版は置き換えない。"""
+        published = _snapshot(seg.ass_published_snapshot_json)
+        if published.get("selection_mode") != "auto":
+            return False, "手動で選んだ拡張ASSは置き換えません。コメントを重ねるには、タイムラインから拡張ASSを作り直してください"
+        if profile is None:
+            return False, "配信者が指定されていないため、拡張ASSは作り直していません"
+        self.subtitles.request_extended_ass(
+            seg.id, speech_generation_id=speech_generation(seg),
+            auto_select={
+                "profile_id": profile.id, "profile_version": profile.version,
+                "overwrite_generation": extended_ass_generation(seg),
+            },
+        )
+        return True, None
+
     # -------------------------------------------------------------- 一括再生成（配信者単位）
     CONDITIONS = ("standard_only", "skipped", "stale_profile")
 

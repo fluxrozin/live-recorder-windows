@@ -1985,6 +1985,11 @@ class SubtitlePipeline:
             if self._archive_deletion_recorded(session_id):
                 return
             with self._submission_transaction() as connection:
+                held = connection.execute(
+                    sa.select(sessions.c.origin, sessions.c.comment_state).where(sessions.c.id == session_id)
+                ).first()
+                if held is not None and held.origin == "external" and held.comment_state == "unsynced":
+                    return  # 同期未確定のコメントがある外部動画は、確定するまで拡張ASSの自動生成を保留する（コメントが入らない版を公開しない）
                 seg = connection.execute(sa.select(segments).where(segments.c.id == seg_id)).first()
                 if (not seg or seg.state != "valid" or seg.speech_state != "completed" or not seg.speech_cue_count
                         or speech_generation(seg) != generation or seg.ass_attempt_kind != "standard"
