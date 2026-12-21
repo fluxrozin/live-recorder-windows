@@ -1284,11 +1284,11 @@ class Web:
     def profile_choices(self) -> list[dict]:
         """録画の絞り込みに足す、アカウントを結び付けた配信者。"""
         return [
-            {"value": f"profile/{item['id']}", "label": f"{item['name']}（配信者・全アカウント）"}
+            {"value": f"profile/{item['id']}", "label": item["name"]}
             for item in self.service.voices.list_profiles() if item["accounts"]
         ]
 
-    def broadcaster_choices(self, selected: str = "") -> list[dict]:
+    def broadcaster_choices(self, selected: str = "", *, show_platform: bool = False) -> list[dict]:
         """セッションが残る配信者。登録、一覧から外した人、インスタント録画だけの人をサービスとIDで一件にする。"""
         stmt = (
             sa.select(broadcasts.c.platform, broadcasts.c.account, sa.func.max(streamers.c.display_name))
@@ -1319,11 +1319,12 @@ class Web:
                         )
                     ).scalar()
                     rows.append((platform, account, name))
-        # 表記は表示名だけ（無ければID）。サービスは別の絞り込みがあるため、表記が重なっても区別を足さない。
-        choices = [
-            {"value": f"{platform}/{account}", "label": (name or "").strip() or account}
-            for platform, account, name in rows
-        ]
+        choices = []
+        for platform, account, name in rows:
+            label = (name or "").strip() or account
+            if show_platform:
+                label += f"（{SERVICE_LABEL[platform]}）"
+            choices.append({"value": f"{platform}/{account}", "label": label})
         choices.sort(key=lambda item: (item["label"].casefold(), item["value"]))
         return choices
 
@@ -2087,7 +2088,7 @@ class Web:
             "filtered": bool(filters["platform"] or filters["mode"] or filters["account"] or filters["state"] or filters["quality"]
                              or filters["q"] or filters["need"] or filters["date_from"] or filters["date_to"]
                              or filters["origin"] or filters["storage_mode"]),
-            "broadcasters": [*self.profile_choices(), *self.broadcaster_choices(filters["account"])],
+            "broadcasters": [*self.profile_choices(), *self.broadcaster_choices(filters["account"], show_platform=True)],
         }
 
     @staticmethod
@@ -3722,7 +3723,7 @@ class Web:
         )
 
     _EXTERNAL_ITEM_KEYS = {
-        "path", "profile_id", "air_date", "air_date_unknown", "title", "comment_basis", "sync_offset_ms", "import_comments", "accept_collision",
+        "path", "profile_id", "air_date", "air_date_unknown", "air_date_estimated", "title", "comment_basis", "sync_offset_ms", "import_comments", "accept_collision",
     }
 
     async def api_external_import(self, request: Request):
@@ -3738,7 +3739,7 @@ class Web:
                 raise Rejected(422, "配信者の指定が不正です")
             if item.get("sync_offset_ms") is not None and type(item["sync_offset_ms"]) is not int:
                 raise Rejected(422, "コメントの補正値は整数のミリ秒で指定してください")
-            for key in ("import_comments", "accept_collision", "air_date_unknown"):
+            for key in ("import_comments", "accept_collision", "air_date_unknown", "air_date_estimated"):
                 if key in item and type(item[key]) is not bool:
                     raise Rejected(422, "取り込む動画の指定が不正です")
         await self._external_guard()

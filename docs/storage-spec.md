@@ -430,6 +430,7 @@ TikTokの種別付きIDは既存の外部ID列に保持し、実Room IDは別列
 - created_at
 - updated_at
 - origin（recording / external。revision 0014、既定recording）、storage_mode（external のみ managed / reference）、speaker_profile_id（external のみ。配信者プロファイルへの名前付きFK、配信者の削除でNULL）、started_at_known（external の配信日が確定しているか）、source_path（reference の原本パス）、external_title（external の表示名）。外部動画の保存は[§10.6](#r-10-6)。
+- external_metadata（revision 0015、既存行はNULL）。[ASSの録画情報](subtitle-spec.md#r-7-10)を再生成できるよう、外部動画の日時の根拠と、取り込み時に得たサービス・配信者名・配信者ID・タイトルをJSONで保存する。ライブURLやTXT全文は含めない。
 
 配信識別情報・現在のLIVE確認・配信単位自動抑止／自動試行予算の正本はbroadcastsまたは等価な共通構造とし、stream_sessionsはFKを基本とする。上記の配信ID・Room ID・配信時刻等は参照で取得できるなら重複列不要。履歴・命名・取得時の照合根拠として必要な場合だけ、取得時点を明示したスナップショットを保持し、現在値との同期対象にしない。配信、取得、動画ジョブ、コメントジョブ、後処理の責務は分離するが、独立クラス・状態名の全組合せ・物理テーブルの増設は不要。
 

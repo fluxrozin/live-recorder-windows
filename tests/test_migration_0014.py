@@ -79,7 +79,7 @@ def test_real_0013_schema_upgrades_through_batch_recreate(tmp_path):
     engine = open_database(path, 5000)
     try:
         with engine.connect() as connection:
-            assert connection.scalar(sa.text("SELECT version_num FROM alembic_version")) == SCHEMA_REVISION == "0014"
+            assert connection.scalar(sa.text("SELECT version_num FROM alembic_version")) == SCHEMA_REVISION
             assert connection.exec_driver_sql("PRAGMA foreign_key_check").fetchall() == []
             assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
     finally:

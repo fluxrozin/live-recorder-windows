@@ -275,15 +275,18 @@ def test_viewer_extended_view_reads_owned_file_and_filters(tmp_path):
         client = TestClient(service.app, base_url="http://127.0.0.1:18261")
         seg = "b" * 32
         tlp = f"/partials/timeline/{'a' * 32}"
-        fin = f"{TL}?seg={seg}&mode=finish&step=ext"
+        read = f"{TL}?seg={seg}"
+        fin = f"{read}&mode=finish&step=ext"
 
-        # 公開版が無い間は拡張への切替を無効にし、直接開いても理由を示す。
-        # 表示の切替「標準／拡張」は仕上げるのツールバー、よく使う条件は件数付きの切替、
-        # 残りの種別・タグは「ほかの条件」から選ぶ（Z3、2026-12-17）。
+        # どちらの画面でも、公開版が無い間は拡張への切替を無効にする。
+        for url in (read, fin):
+            html = client.get(url).text
+            assert '<nav class="tgl" aria-label="表示する字幕">' in html
+            assert 'aria-current="page">標準</a>' in html
+            assert '<span class="off" aria-disabled="true" title="公開済みの拡張ASSはありません">拡張</span>' in html
+
+        # 仕上げるでは、残りの種別・タグを「ほかの条件」から選ぶ。
         html = client.get(fin).text
-        assert '<nav class="tgl" aria-label="表示する字幕">' in html
-        assert re.search(r'aria-current="page">標準</a>', html)
-        assert '<span class="off" aria-disabled="true" title="公開済みの拡張ASSはありません">拡張</span>' in html
         assert '<nav class="tgl" aria-label="種別">' in html
         assert re.search(r'aria-current="page">すべて<em class="num">\d+</em></a>', html)
         assert '<label for="tl-kind">種別</label>' in html and 'id="tl-kind" name="kind"' in html
@@ -304,6 +307,13 @@ def test_viewer_extended_view_reads_owned_file_and_filters(tmp_path):
         assert "映像・音声の欠落（1.367秒）" in gaps and "00:00:04.567" in gaps
         assert "data-speech-preview" not in gaps and "data-ext-event" not in gaps and "こんにちは" not in gaps
         assert "前半です" not in gaps
+        # 「読む」のまま同じ区間の拡張へ進み、標準へ戻れる。生成・削除は出さない。
+        assert f'href="{read}&amp;view=extended">拡張</a>' in client.get(read).text
+        reading_ext = client.get(f"{read}&view=extended").text
+        assert f'href="{read}">標準</a>' in reading_ext
+        assert 'aria-current="page">拡張</a>' in reading_ext and 'aria-current="page">読む</a>' in reading_ext
+        assert 'aria-label="拡張ASSの時系列"' in reading_ext and "T01 候補" in reading_ext
+        assert "data-generate-extended-ass" not in reading_ext and "data-delete-extended-ass" not in reading_ext
         html = client.get(fin).text
         assert re.search(r'<a href="[^"]*view=extended[^"]*">拡張</a>', html) and 'title="公開済みの拡張ASSはありません"' not in html
         # 生成の直後は手順と拡張ASSの欄の部分更新が届く（ページは再読込しない）。ここが公開ありを伝える
@@ -421,6 +431,7 @@ def test_single_segment_can_switch_to_all_comments_and_back(tmp_path):
             assert f'href="{TL}?seg=all">全体</a>' in html
             assert f'href="{segment}" aria-current="page">区間1</a>' in html
         original = client.get(f"{TL}?seg=all").text
+        assert 'aria-label="表示する字幕"' not in original
         assert f'href="{TL}?seg=all" aria-current="page">全体</a>' in original
         assert f'href="{segment}">区間1</a>' in original
         # 全体のコメントでは投稿者と照合方法で絞れる

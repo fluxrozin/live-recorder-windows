@@ -356,15 +356,16 @@ def test_cross_search_attributes_speech_to_the_registered_streamer(tmp_path):
         assert 'value="tiktok/streamer-a">streamer-a</option>' in listed
         assert 'value="tiktok/instant-only">instant-only' in listed
         assert "録画なし" not in listed and "nobody" not in listed
-        # 配信者一覧の「履歴」から録画の無い配信者を選んでも、ID表記の別要素を増やさず表示名で選ばれる。
+        # 「履歴」から録画の無いアカウントを選んだ場合にもサービス名を添える。
         nobody = client.get("/recordings?platform=twitcasting&account=twitcasting/nobody").text
-        assert 'value="twitcasting/nobody" selected>録画なし</option>' in nobody
+        assert 'value="twitcasting/nobody" selected>録画なし（ツイキャス）</option>' in nobody
         chosen = client.get("/search?account=twitcasting/streamer-a").text
         assert "おはよう発話" in chosen and "こんにちはテスト" in chosen
         assert "おはよう発話" not in client.get("/search?account=tiktok/instant-only").text
         assert client.get("/search?account=not-a-choice").status_code == 422
-        assert 'value="twitcasting/streamer-a"' in client.get("/recordings").text
-        assert 'value="tiktok/instant-only"' in client.get("/recordings").text
+        recordings = client.get("/recordings").text
+        assert 'value="twitcasting/streamer-a">配信者A（ツイキャス）</option>' in recordings
+        assert 'value="tiktok/instant-only">instant-only（TikTok）</option>' in recordings
         with engine.begin() as connection:
             connection.execute(segments.update().where(segments.c.id == segment_id).values(speech_file_id="1" if speech_id[1] != 1 else "2"))
         assert "おはよう発話" in client.get("/search?q=おはよう").text

@@ -74,6 +74,7 @@ function renderRow(item, index) {
       path: item.path, profile_id: profile.value || null, air_date: date.value.trim(),
       // ファイル名の日付は既定の候補。空欄にしたら「日付不明」を明示する。
       air_date_unknown: !date.value.trim(),
+      air_date_estimated: item.air_date_estimated && date.value.trim() === candidate,
       comment_basis: basis ? basis.value : "video", sync_offset_ms: offset ? Number(offset.value || 0) : 0,
       import_comments: importComments ? importComments.checked : false, accept_collision: accept ? accept.checked : false,
     },

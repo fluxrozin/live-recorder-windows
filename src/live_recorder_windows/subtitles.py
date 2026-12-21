@@ -19,6 +19,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import sqlalchemy as sa
 
@@ -59,6 +60,7 @@ from .database import (
     comments,
     segments,
     sessions,
+    speaker_profiles,
     streamers,
 )
 from .extended_ass_render import (
@@ -1041,9 +1043,66 @@ def _speech_group_pieces(
         out.append((time_cs, until, [line for _, line in visible]))
     return out
 
+def _ass_recording_info(engine, sess, seg, zone: ZoneInfo) -> tuple[tuple[str, ...], str | None]:
+    """両ASSの共通ヘッダー。1ファイルの区間を基準にし、取り込み処理の時刻は使わない。"""
+    external = sess.origin == EXTERNAL_ORIGIN
+    meta = sess.external_metadata or {}
+    if external:
+        title = meta.get("title") or sess.external_title
+        platform, account = meta.get("platform"), meta.get("account")
+        name = meta.get("streamer")
+        if not name and sess.speaker_profile_id:
+            with engine.connect() as conn:
+                name = conn.scalar(sa.select(speaker_profiles.c.name).where(speaker_profiles.c.id == sess.speaker_profile_id))
+        date_source = meta.get("date_source", "unknown") if sess.started_at_known else "unknown"
+    else:
+        with engine.connect() as conn:
+            title, platform, account, name = conn.execute(
+                sa.select(broadcasts.c.title, broadcasts.c.platform, broadcasts.c.account, streamers.c.display_name)
+                .select_from(broadcasts.outerjoin(streamers, sa.and_(
+                    broadcasts.c.platform == streamers.c.platform, broadcasts.c.account == streamers.c.normalized_id,
+                ))).where(broadcasts.c.id == sess.broadcast_id)
+            ).one()
+        date_source = seg.sync_method or "recording"
+
+    start = datetime.fromisoformat(seg.started_at) if seg.started_at and sess.started_at_known else None
+    end = datetime.fromisoformat(seg.wall_ended_at) if not external and seg.wall_ended_at else None
+    duration = None
+    if seg.duration_ms is not None:
+        seconds, ms = divmod(seg.duration_ms, 1000)
+        hours, seconds = divmod(seconds, 3600)
+        duration = f"{hours:02d}:{seconds // 60:02d}:{seconds % 60:02d}" + (f".{ms:03d}" if ms else "")
+        if start and not end:
+            end = start + timedelta(milliseconds=seg.duration_ms)
+    if start and date_source in ("filename-date", "manual-date"):
+        start_text = start.astimezone(zone).date().isoformat()
+        start = end = None
+    else:
+        start_text = start.astimezone(zone).isoformat() if start else None
+
+    def field(value) -> str:
+        # 配信者やTXT由来の改行・制御文字で別のヘッダーや字幕行を作らせない。
+        return " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", value or "").split()) or "unknown"
+
+    platforms = {"twitcasting": "TwitCasting", "tiktok": "TikTok", "instagram": "Instagram Live"}
+    header = (
+        f"Title: {field(title)}",
+        f"; Platform: {field(platforms.get(platform, platform))}",
+        f"; Streamer: {field(name)}",
+        f"; Streamer-ID: {field('@' + account.lstrip('@') if account else None)}",
+        f"; Recording-Start: {field(start_text)}",
+        f"; Recording-End: {field(end.astimezone(zone).isoformat() if end else None)}",
+        f"; Duration: {field(duration)}",
+        f"; Timezone: {field(zone.key)}",
+        f"; Source: {field(sess.origin)}",
+        f"; Date-Source: {field(date_source)}",
+    )
+    return header, start.astimezone(UTC).isoformat() if start else None
+
+
 def render_ass(
     *, speech_cues: list[dict], comment_cues: list[dict], duration_ms: int,
-    width: int, height: int, ass_settings: dict,
+    width: int, height: int, ass_settings: dict, recording_header: tuple[str, ...] = (),
 ) -> tuple[bytes, int]:
     """発話とコメントのcueから統合ASSと省略コメント数を返す。"""
     scale = min(width, height) / 1080.0
@@ -1069,6 +1128,7 @@ def render_ass(
         "ScaledBorderAndShadow: yes",
         # 色を動画の色空間で変換しない（プレイヤーごとの色ずれを避ける）
         "YCbCr Matrix: None",
+        *recording_header,
         "",
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
@@ -2618,9 +2678,11 @@ class SubtitlePipeline:
                     raise ValueError("動画の所有を確認できません")
                 tools = MediaTools.resolve(self.settings["paths"]["ffmpeg_bin"], stop=self._stop)
                 width, height, _ = tools.probe_geometry(video_path, 15.0)
+                header, _ = _ass_recording_info(self.engine, sess, seg, ZoneInfo(self.settings["web"]["display_timezone"]))
                 ass_bytes, omitted = render_ass(
                     speech_cues=speech_cues, comment_cues=comment_cues, duration_ms=seg.duration_ms or 0,
                     width=width, height=height, ass_settings=self.settings["subtitles"]["ass"],
+                    recording_header=header,
                 )
                 if (comment_cues or speech_cues) and not ass_bytes:
                     with self.engine.begin() as connection:
@@ -3833,12 +3895,13 @@ class SubtitlePipeline:
                 "pyannote-seg-3": (py_manifest or {}).get("revision") or py_meta["pinned_revision"],
                 "wespeaker-resnet34-lm": (ws_manifest or {}).get("revision") or ws_meta["pinned_revision"],
             }
+            header, media_zero = _ass_recording_info(self.engine, sess, fresh, ZoneInfo(self.settings["web"]["display_timezone"]))
             meta = ExtendedAssMeta(
                 session_id=fresh.session_id,
                 segment_id=fresh.id,
                 segment_no=int(fresh.segment_no or 1),
                 duration_ms=int(fresh.duration_ms or 0),
-                started_at=fresh.started_at,
+                started_at=media_zero,
                 sync_method=fresh.sync_method,
                 head_lead_ms=fresh.head_lead_ms,
                 speech_generation=str(snapshot.get("speech_generation") or ""),
@@ -3878,6 +3941,7 @@ class SubtitlePipeline:
                 width, height = 1920, 1080
             ass_bytes = render_extended_ass(
                 meta=meta,
+                recording_header=header,
                 speech_events=speech_events,
                 note_events=note_events,
                 comment_events=comment_events,

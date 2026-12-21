@@ -92,7 +92,7 @@ Webのコードを別リポジトリやWindows側へ置かない。JSONは `src/
 | --- | --- |
 | `POST /api/v1/external-videos/browse` | フォルダ選択ダイアログ（保存先の選択と同じ処理） |
 | `POST /api/v1/external-videos/scan` | `folder`・`recursive`・`storage_mode`・`estimate_air_date`（任意の真偽値、既定は偽）から動画を走査し、動画ごとの配信日候補（`air_date` は表示タイムゾーンの `YYYY-MM-DDTHH:MM:SS`、不明なら `null`。`air_date_has_time` は時刻の有無、`air_date_estimated` は推定の成否）、確認事項（コメント・既存字幕・重複・出力衝突・取り込めない理由）と録画先の空きを返す。取り込まない |
-| `POST` / `GET /api/v1/external-videos/import` | 選んだ動画（`path`・`profile_id`・`air_date`・`air_date_unknown`（真で「日付不明」を明示。ファイル名の日付は既定の候補にとどまる）・`comment_basis`・`sync_offset_ms`・`import_comments`・`accept_collision`）の取り込みの開始（202。同時1件）／進捗と動画ごとの結果 |
+| `POST` / `GET /api/v1/external-videos/import` | 選んだ動画（`path`・`profile_id`・`air_date`・`air_date_unknown`（真で「日付不明」を明示。ファイル名の日付は既定の候補にとどまる）・`air_date_estimated`（更新日時からの推定値を変更せず使う場合に真）・`comment_basis`・`sync_offset_ms`・`import_comments`・`accept_collision`）の取り込みの開始（202。同時1件）／進捗と動画ごとの結果 |
 | `POST /api/v1/external-videos/import/cancel` | 取り込みの中止（処理済みの動画は残す） |
 | `POST /api/v1/external-videos/{session_id}/comment-sync/preview` / `POST .../comment-sync` | 同期未確定コメントの確認（保存しない）／確定（basis＝video・broadcast・absolute、origin＝時:分:秒（video では不要）、offset_ms）。確定は標準ASSを作り直し、自動選択の拡張ASSが公開済みならそれも文字起こしを再利用して作り直す（手動版は置き換えず理由を返す）。動画の長さが不明なときは、プレビューは先頭より前かどうかだけで判定し `duration_known=false` と理由を返す。同期未確定でなければ409、不正な入力は422 |
 | `POST /api/v1/external-videos/regeneration/plan` | 配信者単位の一括再生成の対象と除外理由（`profile_id`・`condition`・`include_manual`）。開始しない。録画中・移行中・削除中・コメントの同期未確定・一覧から外したアカウントの録画は除外理由つきで示す |

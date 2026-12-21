@@ -27,6 +27,7 @@ from live_recorder_windows.database import (
     speaker_profiles,
     streamers,
 )
+from live_recorder_windows.extended_ass_view import parse_extended_ass
 from live_recorder_windows.extended_ass_worker import run_worker_pipeline
 from live_recorder_windows.external_videos import (
     ExternalVideos,
@@ -276,6 +277,47 @@ def test_comment_txt_selection_and_opt_out(env):
 
 
 # ------------------------------------------------------------------ T01/T02/T04 同じ処理経路・拡張ASS
+def test_ass_recording_header_uses_segment_clock_and_safe_broadcast_fields(env):
+    service, engine, _recording, _profile, _thin, _hdd = env
+    with engine.begin() as conn:
+        conn.execute(broadcasts.update().values(title="夜の配信\r\n[Events]\nDialogue: 偽物"))
+        conn.execute(segments.update().values(wall_ended_at="2026-12-04T00:02:03+00:00"))
+    result = service.subtitles.run_ass_for_segment(SEGMENT)
+    assert result["ass_state"] == "completed"
+    text = Path(_segment(engine, SEGMENT).ass_path).read_text(encoding="utf-8-sig")
+    assert text.startswith("[Script Info]\nScriptType: v4.00+\n")
+    assert text.count("\n[Events]\n") == 1 and "\nDialogue: 偽物" not in text
+    header = text.partition("[V4+ Styles]")[0]
+    assert "Title: 夜の配信" in header
+    assert "; Platform: TwitCasting\n; Streamer: 配信者A\n; Streamer-ID: @streamer-s2\n" in header
+    assert "; Recording-Start: 2026-12-04T09:00:00+09:00\n" in header
+    assert "; Recording-End: 2026-12-04T09:02:03+09:00\n" in header
+    assert "; Duration: 00:02:00\n; Timezone: Asia/Tokyo\n; Source: recording\n; Date-Source: first_write_observed\n" in header
+
+
+def test_both_ass_headers_keep_imported_metadata_without_original_txt(env):
+    service, engine, _recording, profile, _thin, hdd = env
+    video = _video(hdd, "配信（2021年04月22日23時59分50秒）.mp4")
+    txt = video.with_suffix(".txt")
+    txt.write_text(COMMENT_TXT.replace("配信者A", "録画時の名前 result_kind=partial"), encoding="utf-8")
+    result = _import(service, video, "managed", profile_id=profile, air_date="2021-04-22 23:59:50")
+    sess, seg = _session(engine, result["session_id"])
+    txt.rename(hdd / "別の場所.txt")
+    path = Path(_process(service, seg.id).ass_path)
+    standard = path.read_text(encoding="utf-8-sig")
+    assert service.subtitles._run_extended_ass_for_segment(seg.id)["ass_state"] == "completed"
+    extended = path.read_text(encoding="utf-8-sig")
+    assert parse_extended_ass(extended)["header"]["result_kind"] == "completed"
+    for text in (standard, extended):
+        header = text.partition("[V4+ Styles]")[0]
+        assert "Title: テスト配信\n" in header
+        assert "; Platform: TwitCasting\n; Streamer: 録画時の名前 result_kind=partial\n; Streamer-ID: @sample\n" in header
+        assert "; Recording-Start: 2021-04-22T23:59:50+09:00\n" in header
+        assert "; Recording-End: 2021-04-23T00:05:30+09:00\n" in header
+        assert "; Duration: 00:05:40\n; Timezone: Asia/Tokyo\n; Source: external\n; Date-Source: filename\n" in header
+        assert "https://" not in header and str(hdd) not in header and sess.ended_at not in header
+
+
 def test_reference_import_runs_the_normal_pipeline_and_keeps_originals(env, monkeypatch):
     service, engine, _recording, profile, _thin, hdd = env
     video = _video(hdd)
@@ -307,6 +349,7 @@ def test_reference_import_runs_the_normal_pipeline_and_keeps_originals(env, monk
     assert row.speech_state == "completed" and row.ass_kind == "standard"
     target = video.with_name(video.stem + ".ass")
     assert Path(row.ass_path) == target and target.is_file()
+    assert "; Recording-Start: 2026-12-20\n; Recording-End: unknown\n" in target.read_text(encoding="utf-8-sig")
     assert "こんにちは" in target.read_text(encoding="utf-8-sig") and "旧版の発話" not in target.read_text(encoding="utf-8-sig")
 
     # 同じ登録済みプロファイルで、通常の録画と同じ拡張ASSの自動生成まで進む（放送・コメントの有無に依存しない）
@@ -330,6 +373,10 @@ def test_extended_ass_with_unknown_account_and_no_comments(env, monkeypatch):
     assert row.ass_attempt_kind == "extended" and row.ass_state == "pending"
     assert service.subtitles._run_extended_ass_for_segment(seg.id)["ass_state"] == "completed"
     assert _segment(engine, seg.id).ass_kind == "extended"
+    header = Path(row.ass_path).read_text(encoding="utf-8-sig").partition("[V4+ Styles]")[0]
+    assert "; Recording-Start: unknown\n; Recording-End: unknown\n" in header
+    assert "; Date-Source: unknown\n" in header and "media_zero_utc=unknown" in header
+    assert "; Streamer: 配信者A\n" in header and sess.started_at not in header
     assert not video.with_name(video.stem + ".ass").exists()  # 管理コピーの字幕は録画先に置き、原本の隣に出さない
 
 
@@ -598,7 +645,7 @@ def test_bulk_regeneration_plan_and_manual_protection(env):
 
 
 # ------------------------------------------------------------------ スキーマ・移行
-def test_schema_upgrade_from_0013_keeps_rows_and_is_idempotent(tmp_path):
+def test_schema_upgrade_from_0014_keeps_rows_and_is_idempotent(tmp_path):
     path = tmp_path / "legacy.sqlite3"
     engine = open_database(path, 5000)
     with engine.begin() as connection:
@@ -614,14 +661,16 @@ def test_schema_upgrade_from_0013_keeps_rows_and_is_idempotent(tmp_path):
             session_id="s" * 32, event_id="e1", received_at="2026-12-01T00:00:01+00:00", author="a", body="こんにちは",
         ))
     engine.dispose()
-    # 旧版（0013）へ戻す：版を巻き戻し、新しい列の追加を再実行させる
+    # 0014 相当の専用DBで、既存行を保持してメタデータ列を追加する。
     with closing(sqlite3.connect(path)) as raw:
-        raw.execute("UPDATE alembic_version SET version_num='0013'")
+        raw.execute("ALTER TABLE sessions DROP COLUMN external_metadata")
+        raw.execute("UPDATE alembic_version SET version_num='0014'")
         raw.commit()
     engine = open_database(path, 5000)
     with engine.connect() as connection:
-        assert connection.scalar(sa.text("SELECT version_num FROM alembic_version")) == SCHEMA_REVISION == "0014"
+        assert connection.scalar(sa.text("SELECT version_num FROM alembic_version")) == SCHEMA_REVISION == "0015"
         row = connection.execute(sa.select(sessions)).one()
+        assert row.external_metadata is None
         assert (row.broadcast_id, row.origin, row.started_at_known) == (1, "recording", True)
         assert connection.scalar(sa.select(segments.c.temporary_path)) == "C:/rec/x.part"
         assert connection.scalar(sa.select(comments.c.body)) == "こんにちは"
@@ -727,10 +776,13 @@ def test_scan_estimates_missing_times_only_on_request_and_imports_reviewed_value
     for path in (unknown, date_only):
         item = items[path.name]
         assert item["air_date"] == "2020-08-13T23:59:00" and item["air_date_known"] and item["air_date_estimated"]
-    result = _import(service, unknown, "managed", air_date=items[unknown.name]["air_date"])
+    result = _import(service, unknown, "managed", air_date=items[unknown.name]["air_date"], air_date_estimated=True)
     sess, seg = _session(engine, result["session_id"])
     assert sess.started_at_known and sess.started_at == seg.started_at == "2020-08-13T14:59:00+00:00"
     assert "2020-08-13" in Path(seg.path).parts
+    text = Path(_process(service, seg.id).ass_path).read_text(encoding="utf-8-sig")
+    assert "; Date-Source: mtime-duration\n" in text
+    assert "; Recording-End: 2020-08-14T00:01:00.500000+09:00\n" in text
 
 
 def test_air_date_estimate_failure_keeps_filename_or_unknown(env):
@@ -775,7 +827,12 @@ def test_recordings_list_filters_and_unknown_date(env):
     assert dated not in client.get("/recordings?origin=recording").text
     assert client.get("/recordings?origin=bogus").status_code == 422
     # 配信者（プロファイル）の絞り込みには、アカウントを持たない外部動画も含める
-    assert dated in client.get(f"/recordings?account=profile/{profile}").text
+    by_profile = client.get(f"/recordings?account=profile/{profile}").text
+    assert f'value="profile/{profile}" selected>配信者A</option>' in by_profile
+    assert dated in by_profile and NORMAL_SESSION in by_profile
+    by_account = client.get("/recordings?account=twitcasting/streamer-s2").text
+    assert 'value="twitcasting/streamer-s2" selected>配信者A（ツイキャス）</option>' in by_account
+    assert dated not in by_account and NORMAL_SESSION in by_account
     # ホームの最近の録画は通常録画だけ
     assert dated not in client.get("/").text
     detail = client.get(f"/recordings/{dated}")

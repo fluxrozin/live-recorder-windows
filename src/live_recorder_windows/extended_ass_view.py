@@ -118,6 +118,9 @@ def _header(lines: list[str]) -> dict:
         if not line.startswith(";"):
             continue
         body = line[1:].strip()
+        # 録画情報の自由記述に含まれる「result_kind=…」などを生成結果として解釈しない。
+        if re.match(r"^[A-Za-z-]+:", body):
+            continue
         for key in ("result_kind", "speech_generation", "speech_from_last_good", "sync_offset_ms", "timeline_shift_enabled"):
             match = re.search(rf"(?:^|\s){key}=(\S+)", body)
             if match and key not in header:

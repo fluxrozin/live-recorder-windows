@@ -238,24 +238,32 @@ def _parse_comments(text: str, kind: str) -> tuple[list[tuple[int, str, str | No
     return [(ms, body, None) for ms, body in events], skipped
 
 
-def _txt_platform(text: str) -> str | None:
-    """ヘッダーだけからサービスを判定する。URLには接続しない。"""
+def _txt_metadata(text: str) -> dict:
+    """再生成用の配信情報だけを残す。ライブURLはサービス判定後に破棄する。"""
+    metadata = {}
+    fields = {"タイトル": "title", "ユーザー名": "streamer", "ユーザーID": "account"}
     for line in text.splitlines():
         if line.startswith("["):
             break
-        if not line.startswith("【ライブURL】"):
+        match = re.fullmatch(r"【([^】]+)】(.+)", line)
+        if not match:
+            continue
+        key, value = match[1], match[2].strip()
+        if key in fields:
+            metadata[fields[key]] = value[:500]
+        if key != "ライブURL":
             continue
         try:
-            url = urlsplit(line.removeprefix("【ライブURL】").strip())
+            url = urlsplit(value)
         except ValueError:
-            return None
+            continue
         if url.scheme not in ("http", "https"):
-            return None
+            continue
         for platform, hosts in (("twitcasting", TWITCASTING_HOSTS), ("tiktok", TIKTOK_HOSTS), ("instagram", INSTAGRAM_HOSTS)):
             if url.hostname in hosts:
-                return platform
-        break
-    return None
+                metadata["platform"] = platform
+                break
+    return metadata
 
 
 def _identity_key(path: Path) -> str:
@@ -555,10 +563,13 @@ class ExternalVideos:
             basis = entry.get("comment_basis") or COMMENT_BASIS_VIDEO
             if basis not in (COMMENT_BASIS_VIDEO, COMMENT_BASIS_UNSYNCED):
                 raise ExternalVideoError(422, "コメントの時刻基準が不正です")
-            events, comment_note = self._load_comments(item.get("comment_source"), bool(entry.get("import_comments", True)))
+            events, comment_note, metadata = self._load_comments(item.get("comment_source"), bool(entry.get("import_comments", True)))
+            title = str(entry.get("title") or "").strip()[:200]
+            if title:
+                metadata["title"] = title
             session_id = self._register(
                 path, item, air, profile_id=profile_id, storage_mode=storage_mode, events=events,
-                sync_offset=sync_offset, basis=basis, title=(str(entry.get("title") or "").strip()[:200] or path.stem),
+                sync_offset=sync_offset, basis=basis, title=title or path.stem, metadata=metadata,
             )
             result.update(state="done", session_id=session_id, reason=comment_note or "")
             self.subtitles.enqueue_session(session_id)
@@ -571,17 +582,19 @@ class ExternalVideos:
             result["reason"] = file_failure_reason(exc, action="取り込め")
         return result
 
-    def _anchor(self, entry: dict, item: dict) -> tuple[datetime, bool]:
-        """配信日時（UTC）と、それが確かか。不明なら取り込み時刻を置き、日付不明として扱う。"""
+    def _anchor(self, entry: dict, item: dict) -> tuple[datetime, str]:
+        """配信日時（UTC）とその根拠。不明なら取り込み時刻を内部の基準にだけ使う。"""
         override = (entry.get("air_date") or "").strip()
         zone = self.zone()
-        if override:
-            return parse_user_date(override, zone), True
-        if entry.get("air_date_unknown") is True:
-            return datetime.now(UTC), False  # 利用者が「日付不明」を明示した（ファイル名の日付は既定の候補にとどまる）
-        if item["air_date_known"]:
-            return parse_user_date(item["air_date"], zone), True
-        return datetime.now(UTC), False
+        if not override and (entry.get("air_date_unknown") or not item["air_date_known"]):
+            return datetime.now(UTC), "unknown"
+        start = parse_user_date(override or item["air_date"], zone)
+        if override and entry.get("air_date_estimated") and ":" in override:
+            return start, "mtime-duration"
+        if override and (not item["air_date_known"] or start != parse_user_date(item["air_date"], zone)
+                         or (":" in override) != item["air_date_has_time"]):
+            return start, "manual" if ":" in override else "manual-date"
+        return start, "filename" if item["air_date_has_time"] else "filename-date"
 
     def _known_viewer_names(self, platform: str | None, ids: set[str]) -> dict[str, str]:
         """同じサービスの通常録画で最後に保存した非匿名の表示名をIDごとに取得する。"""
@@ -600,21 +613,23 @@ class ExternalVideos:
                 names.update(rows.all())
         return names
 
-    def _load_comments(self, source: dict | None, wanted: bool) -> tuple[list[tuple[int, str, str | None, str | None]], str | None]:
+    def _load_comments(self, source: dict | None, wanted: bool) -> tuple[list[tuple[int, str, str | None, str | None]], str | None, dict]:
         if not wanted or not source:
-            return [], None
+            return [], None, {}
         text, note = read_text_file(Path(source["path"]))
+        metadata = _txt_metadata(text) if source["kind"] == "txt" else {}
         events, _ = _parse_comments(text, source["kind"])
         events = events[:COMMENT_LIMIT]
         ids = {uid.lower() for _, _, uid in events if uid and not SHARED_ANON_ID_RE.fullmatch(uid.lower())}
-        names = self._known_viewer_names(_txt_platform(text) if ids else None, ids)
-        return [(ms, body, uid, names.get(uid.lower()) if uid else None) for ms, body, uid in events], note
+        names = self._known_viewer_names(metadata.get("platform"), ids)
+        return [(ms, body, uid, names.get(uid.lower()) if uid else None) for ms, body, uid in events], note, metadata
 
     def _register(
-        self, path: Path, item: dict, air: tuple[datetime, bool], *, profile_id, storage_mode, events, sync_offset,
-        basis, title,
+        self, path: Path, item: dict, air: tuple[datetime, str], *, profile_id, storage_mode, events, sync_offset,
+        basis, title, metadata,
     ) -> str:
-        anchor, known = air
+        anchor, date_source = air
+        known = date_source != "unknown"
         checked = checked_local_path(path)
         before = checked.stat()
         identity = file_identity(checked)
@@ -647,6 +662,7 @@ class ExternalVideos:
                     id=session_id, broadcast_id=None, started_at=anchor_iso, ended_at=now_iso, recording_state="valid",
                     comment_state="unsynced" if unsynced else "complete", mode="external", origin=EXTERNAL_ORIGIN,
                     storage_mode=storage_mode, speaker_profile_id=profile_id, started_at_known=known,
+                    external_metadata={**metadata, "date_source": date_source},
                     source_path=str(checked), external_title=title, converged_at=now_iso,
                     comment_received=len(rows), comment_saved=len(rows),
                 ))

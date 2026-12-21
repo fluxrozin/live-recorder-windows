@@ -459,6 +459,7 @@ def _validate_render_events(
 def render_extended_ass(
     *,
     meta: ExtendedAssMeta,
+    recording_header: tuple[str, ...] = (),
     speech_events: list[ExtendedSpeechEvent],
     note_events: list[ExtendedNoteEvent],
     comment_events: list[ExtendedCommentEvent],
@@ -491,6 +492,7 @@ def render_extended_ass(
         "ScaledBorderAndShadow: yes",
         # 色を動画の色空間で変換しない（プレイヤーごとの色ずれを避ける）
         "YCbCr Matrix: None",
+        *recording_header,
         *_header_comments(meta, speech_events),
         "",
         "[V4+ Styles]",
