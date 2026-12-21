@@ -601,6 +601,29 @@ class ExternalVideos:
         except (OSError, ValueError):
             logger.warning("external copy cleanup failed", exc_info=True)
 
+    def orphan_report(self) -> list[dict]:
+        """管理コピーの置き場に残った、DBに登録されていないファイルと `.part` を検出して報告する（削除はしない）。
+        コピーの公開からDBへの書込みの間に中断した場合などに残る。"""
+        managed_root = self.recording_root / MANAGED_DIRECTORY
+        if not managed_root.is_dir():
+            return []
+        with self.engine.connect() as connection:
+            known = {str(Path(raw)) for raw in connection.scalars(
+                sa.select(segments.c.path).select_from(segments.join(sessions, segments.c.session_id == sessions.c.id))
+                .where(sessions.c.origin == EXTERNAL_ORIGIN, segments.c.path.is_not(None))
+            )}
+        found: list[dict] = []
+        for current, _dirs, files in os.walk(managed_root):
+            for name in files:
+                path = Path(current) / name
+                if name.endswith(".part"):
+                    found.append({"path": str(path), "kind": "part"})
+                elif path.suffix.lower() in VIDEO_EXTENSIONS and str(path) not in known:
+                    found.append({"path": str(path), "kind": "unregistered_copy"})
+        for item in found:
+            logger.warning("external managed leftover (not deleted): kind=%s path=%s", item["kind"], item["path"])
+        return found
+
     # -------------------------------------------------------------- 削除・登録解除
     def remove(self, session_id: str, *, mode: str, keep_subtitles: bool = False) -> dict:
         """参照＝登録解除（原本は削除しない）、管理コピー＝コピーと生成字幕を含めて削除。"""
@@ -630,14 +653,23 @@ class ExternalVideos:
             elif keep_subtitles:
                 columns = []
             targets: list[tuple[Path, tuple[int, int]]] = []
+            root = checked_local_path(self.recording_root)
+            managed_root = root / MANAGED_DIRECTORY
             for seg in segs:
                 for path_col, vol_col, fid_col in columns:
                     raw = getattr(seg, path_col)
                     if not raw:
                         continue
                     target = checked_local_path(Path(raw))
+                    # 管理コピーの削除は、録画ルートと外部動画用ディレクトリの配下に限る（記録が壊れていても範囲外は消さない）
+                    area = managed_root if path_col == "path" else root
+                    if not _is_within(target, area):
+                        raise ExternalVideoError(409, f"管理領域の外にあるため削除しません: {target.name}")
                     if not volume_mounted(target):
-                        raise ExternalVideoError(409, "保存先ドライブが接続されていないため削除できません")
+                        raise ExternalVideoError(
+                            409, f"保存先のドライブ（{target.anchor or str(target.parent)}）に接続できないため、削除できません。"
+                                 "接続してからもう一度実行してください（登録は変えていません）",
+                        )
                     try:
                         actual = file_identity(target)
                     except FileNotFoundError:
@@ -648,7 +680,14 @@ class ExternalVideos:
                     targets.append((target, actual))
             removed = 0
             for target, identity in targets:
-                remove_owned(target, identity)
+                try:
+                    remove_owned(target, identity)
+                except OSError as exc:
+                    # 途中で失敗しても登録は変えない。削除済みの分は再実行で飛ばして続きを消せる。
+                    raise ExternalVideoError(
+                        409, f"ファイルを削除できませんでした（{target.name}）：{exc.strerror or exc}。"
+                             f"{removed}件は削除済みです。原因を解消してもう一度実行してください（登録は変えていません）",
+                    ) from exc
                 removed += 1
             with self.engine.begin() as connection:
                 connection.execute(collection_gaps.delete().where(collection_gaps.c.session_id == session_id))
@@ -924,6 +963,14 @@ def _snapshot(raw: str | None) -> dict:
     except ValueError:
         return {}
     return value if isinstance(value, dict) else {}
+
+
+def _is_within(path: Path, area: Path) -> bool:
+    try:
+        path.resolve().relative_to(area.resolve())
+        return True
+    except (ValueError, OSError):
+        return False
 
 
 def _rmdir_if_empty(path: Path) -> None:

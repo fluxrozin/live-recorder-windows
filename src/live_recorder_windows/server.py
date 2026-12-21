@@ -650,6 +650,10 @@ class Service:
         except Exception:
             logger.warning("eager setup trigger failed", exc_info=True)
         self.subtitles.start()
+        try:
+            self.external.orphan_report()  # 管理コピーの置き場に残ったファイルを報告だけする（削除はしない）
+        except OSError:
+            logger.warning("external orphan scan failed", exc_info=True)
         self.monitor.start()
         self._maint_thread = threading.Thread(target=self._maintenance_loop, name="maintenance", daemon=True)
         self._maint_thread.start()

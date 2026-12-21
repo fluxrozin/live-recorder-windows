@@ -3686,6 +3686,9 @@ class Web:
             return await asyncio.to_thread(fn, *args, **kwargs)
         except ExternalVideoError as exc:
             raise Rejected(exc.status, exc.message) from None
+        except OSError as exc:
+            # ディスク・ドライブの失敗は500にせず、状態を変えていない旨を返す
+            raise Rejected(409, f"ファイル操作に失敗しました：{exc.strerror or exc}。登録は変えていません。原因を解消してもう一度実行してください") from None
 
     async def _external_guard(self) -> None:
         if await asyncio.to_thread(self.service.target.has_pending_restore):

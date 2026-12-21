@@ -886,3 +886,44 @@ def test_profile_registration_from_external_video_is_refused(env):
     row = _process(service, seg.id)
     with pytest.raises(Exception, match="外部動画"):
         service.voices.register(seg.id, external_videos.speech_generation(row), [1], profile)
+
+
+def test_delete_copy_refuses_paths_outside_managed_area_and_reports_os_errors(env, monkeypatch):
+    service, engine, _recording, profile, _thin, hdd = env
+    session_id = _import(service, _video(hdd, "2026-12-20_配信A.mp4", b"x" * 10), "managed")["session_id"]
+    seg = _session(engine, session_id)[1]
+    outside = hdd / "outside.mp4"
+    outside.write_bytes(b"keep me")
+    from live_recorder_windows.files import file_identity
+    volume, file_id = file_identity(outside)
+    original = seg.path
+    # 記録が壊れて管理領域の外を指しても、範囲外は消さない
+    with engine.begin() as connection:
+        connection.execute(segments.update().where(segments.c.id == seg.id).values(
+            path=str(outside), volume_id=str(volume), file_id=str(file_id)))
+    with pytest.raises(external_videos.ExternalVideoError, match="管理領域の外") as info:
+        service.external.remove(session_id, mode="delete_copy")
+    assert info.value.status == 409 and outside.exists()
+    with engine.begin() as connection:
+        connection.execute(segments.update().where(segments.c.id == seg.id).values(path=original, volume_id=seg.volume_id, file_id=seg.file_id))
+    # 削除中のOSErrorは500ではなく409（登録は残る）
+    monkeypatch.setattr(external_videos, "remove_owned", lambda *_: (_ for _ in ()).throw(PermissionError(13, "アクセスが拒否されました")))
+    with pytest.raises(external_videos.ExternalVideoError, match="削除できませんでした") as info:
+        service.external.remove(session_id, mode="delete_copy")
+    assert info.value.status == 409
+    assert _session(engine, session_id)[0] is not None
+
+
+def test_orphan_report_lists_leftovers_without_deleting(env):
+    service, _engine, _recording, _profile, _thin, hdd = env
+    session_id = _import(service, _video(hdd), "managed")["session_id"]
+    assert session_id
+    managed = service.external.recording_root / external_videos.MANAGED_DIRECTORY / "未割当" / "2026-12-20"
+    part = managed / ".abc.part"
+    stray = managed / "stray.mp4"
+    part.write_bytes(b"p")
+    stray.write_bytes(b"s")
+    kinds = {Path(item["path"]).name: item["kind"] for item in service.external.orphan_report()}
+    assert kinds[".abc.part"] == "part" and kinds["stray.mp4"] == "unregistered_copy"
+    assert part.exists() and stray.exists()  # 報告だけで消さない
+    assert len(kinds) == 2  # 登録済みのコピーは報告しない
