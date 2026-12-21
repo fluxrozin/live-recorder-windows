@@ -910,6 +910,15 @@ def test_http_routes_pages_and_filter(env):
     assert empty.status_code == 200 and f"/recordings/{'a' * 32}" not in empty.text
 
     assert client.delete(f"/api/v1/streamers/{streamer_id}/profile", headers=headers).status_code == 200
+    unlinked = client.get("/streamers", params={"view": "profiles", "q": "配信者b"})
+    assert unlinked.status_code == 200 and f'data-profile-id="{profile_id}"' in unlinked.text
+    assert "アカウント未紐付け" in unlinked.text and "声のサンプル 1件" in unlinked.text
+    assert "data-handle=" not in unlinked.text and 'aria-label="並び順"' not in unlinked.text
+    assert 'data-can-reorder="false"' in unlinked.text
+    filtered = client.get("/partials/streamers?view=profiles&platform=tiktok")
+    assert f'data-profile-id="{profile_id}"' not in filtered.text
+    assert 'href="/streamers?view=profiles"' in filtered.text
+    assert "アカウント未紐付け" in client.get(f"/partials/streamers/{streamer_id}/panel").text
     assert client.put(
         f"/api/v1/streamers/{streamer_id}/profile", json={"profile_id": profile_id}, headers=headers,
     ).status_code == 200

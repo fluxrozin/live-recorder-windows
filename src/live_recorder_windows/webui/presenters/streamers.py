@@ -91,6 +91,18 @@ def _query(q: str, platform: str, view: str, prefix: str = "") -> str:
     return prefix + text if text else ""
 
 
+def _profile_summary(profile: dict) -> dict:
+    accounts = [
+        f"{SERVICE_LABEL.get(a['platform'], a['platform'])} @{a['normalized_id']}"
+        + ("（一覧から削除済み）" if a["archived_at"] else "")
+        for a in profile["accounts"]
+    ]
+    return {
+        "id": profile["id"], "name": profile["name"], "avatar": avatar(profile["name"], profile["id"]),
+        "accounts": "・".join(accounts) or "アカウント未紐付け", "samples": profile["status"]["total"],
+    }
+
+
 def list_model(web, request) -> dict:
     """一覧：見出しの件数・絞り込み・まとまり（既定順）または1列の並び（カスタム順）。"""
     model = web.streamers_model(request)
@@ -110,10 +122,12 @@ def list_model(web, request) -> dict:
     else:
         groups.append({"key": "all", "label": "", "count": len(items), "rows": items, "reasons": []})
     return {
-        "groups": groups, "total": len(items),
+        "groups": groups, "total": counts[model["view"]],
+        "profiles": [_profile_summary(p) for p in model["profiles"]],
         "counts": counts,
-        "views": [{"key": key, "label": status.STREAMER_VIEW_LABEL[key], "count": counts[key],
-                   "href": "/streamers" + _query(model["q"], model["platform"], key, "?")} for key in status.STREAMER_VIEWS],
+        "views": [{"key": key, "label": label, "count": counts[key],
+                   "href": "/streamers" + _query(model["q"], model["platform"], key, "?")}
+                  for key, label in (status.STREAMER_VIEW_LABEL | {"profiles": "プロファイル"}).items()],
         "order_mode": model["order_mode"], "order_revision": model["order_revision"],
         "config_revision": model["config_revision"], "can_reorder": model["can_reorder"],
         "filtered": model["filtered"], "q": model["q"], "platform": model["platform"], "view": model["view"],
@@ -276,7 +290,7 @@ def account_panel(web, streamer_id: str) -> dict | None:
         "stats": _stats(web, stats, r.get("last_live_at"), None),
         "accounts": accounts, "toc": _toc(toc), "recent": recent,
         "regulars": regulars[:10], "regulars_of": "", "heat": heat, "profile": None,
-        "profiles": [{"id": item["id"], "name": item["name"]} for item in model["profiles"]],
+        "profiles": [_profile_summary(item) for item in model["profiles"]],
         "hints": [{"id": item["id"], "name": item["name"]} for item in model["profile_hints"]],
         "linkable": [], "suggestions": [], "voice": None, "samples": [], "sample_head": PANEL_SAMPLE_HEAD,
         "delete": {"accounts": 1, "recordings": stats["sessions"] or 0, "samples": 0},

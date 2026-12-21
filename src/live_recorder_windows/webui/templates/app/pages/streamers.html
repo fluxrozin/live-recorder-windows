@@ -22,11 +22,13 @@
       <option value="instagram"{{ ' selected' if L.platform == 'instagram' }}>Instagram Live</option>
     </select>
     <input type="hidden" name="view" value="{{ L.view }}">
+    {% if L.view != "profiles" %}
     <span class="tgl" role="group" aria-label="並び順" data-config-rev="{{ L.config_revision }}">
       <button type="button" data-order-mode="default" aria-pressed="{{ 'true' if L.order_mode == 'default' else 'false' }}">既定順</button>
       <button type="button" data-order-mode="custom" aria-pressed="{{ 'true' if L.order_mode == 'custom' else 'false' }}">カスタム順</button>
     </span>
     <button type="button" class="btn pri" data-open-dialog="add-dialog">配信者を追加</button>
+    {% endif %}
     <noscript><button type="submit" class="btn">絞り込む</button></noscript>
   </form>
 </header>

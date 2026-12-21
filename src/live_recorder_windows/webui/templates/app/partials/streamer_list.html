@@ -3,6 +3,22 @@
    パネルを開いている間は CSS で監視・自動録画・最終配信・録画の列を隠す。 #}
 {% set L = list %}
 <div class="lst" data-total="{{ L.total }}" data-order-rev="{{ L.order_revision }}" data-order-mode="{{ L.order_mode }}" data-can-reorder="{{ 'true' if L.can_reorder else 'false' }}" data-view-counts='{{ L.counts|tojson|forceescape }}'>
+  {% if L.view == "profiles" %}
+  {% if L.profiles %}
+  <ul class="lrows" aria-label="配信者プロファイル">
+    {% for p in L.profiles %}
+    <li><a class="li profile-row" href="/streamers/profiles/{{ p.id }}?{{ L.query }}" data-open-panel="profiles/{{ p.id }}" data-profile-id="{{ p.id }}">
+      <span class="who">{{ ui.avatar(p.avatar) }}<span class="who-t"><span class="nm">{{ p.name }}</span><small>{{ p.accounts }}</small></span></span>
+      <span class="mute">声のサンプル {{ p.samples|num }}件</span>
+    </a></li>
+    {% endfor %}
+  </ul>
+  {% elif L.q or L.platform %}
+  <div class="empty"><b>条件に合うプロファイルはありません</b><a class="btn sm" href="/streamers?view=profiles">条件を解除</a></div>
+  {% else %}
+  <div class="empty"><b>プロファイルはまだありません</b><span>「登録」からアカウントを開き、「配信者を作成」を選んでください。</span><a class="btn sm" href="/streamers">登録一覧へ</a></div>
+  {% endif %}
+  {% else %}
   {% if L.order_mode == "custom" and L.filtered %}<p class="hp lst-note">カスタム順の並べ替えは、絞り込みと表示の切替を解除したときだけ使えます。</p>{% endif %}
   {% if L.can_reorder %}
   <div class="rbar" id="reorder-bar"><span class="hp" id="reorder-hint">ハンドルをドラッグ、またはハンドルで Space を押して矢印キーで並べ替え</span><span class="sp"></span><button type="button" class="btn sm" id="reorder-cancel" hidden>取消</button><button type="button" class="btn sm pri" id="reorder-save" hidden>順序を保存</button></div>
@@ -31,5 +47,6 @@
   <div class="empty"><b>条件に合う配信者はいません</b><span>検索語や表示の切替を変えてください</span><a class="btn sm" href="/streamers">条件を解除</a></div>
   {% else %}
   <div class="empty"><b>配信者はまだ登録されていません</b><span>監視する配信者を追加すると、配信が始まったときに自動で録画します</span><button type="button" class="btn pri sm" data-open-dialog="add-dialog">配信者を追加</button></div>
+  {% endif %}
   {% endif %}
 </div>

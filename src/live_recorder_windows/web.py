@@ -15,6 +15,7 @@ import stat
 import subprocess
 import threading
 import time
+import unicodedata
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
 from importlib.metadata import version
@@ -1873,27 +1874,41 @@ class Web:
         if platform not in ("", "tiktok", "twitcasting", "instagram") or monitoring not in ("", "on", "off"):
             raise Rejected(422, "絞り込み条件が不正です")
         view = params.get("view") or ""
-        if view not in STREAMER_VIEWS:
+        if view not in (*STREAMER_VIEWS, "profiles"):
             raise Rejected(422, "絞り込み条件が不正です")
         order_mode = self.settings["web"]["streamer_order_mode"]
         rows, revision = streamer_svc.list_streamers(
             self.service.engine, order_mode=order_mode, platform=platform or None,
             monitoring=monitoring or None, query=query or None,
         )
-        self._decorate_streamers(rows)
+        profiles = self.service.voices.list_profiles()
+        needle = unicodedata.normalize("NFKC", query).casefold()
+
+        def matches_profile(profile: dict) -> bool:
+            accounts = [a for a in profile["accounts"] if not platform or a["platform"] == platform]
+            if platform and not accounts:
+                return False
+            return (needle in unicodedata.normalize("NFKC", profile["name"]).casefold()
+                    or any(needle in a["search_key"] for a in accounts))
+
+        matching_profiles = [p for p in profiles if matches_profile(p)]
         # 各表示の件数は、サービス・検索で絞った一覧から数える。
         counts = {key: sum(1 for row in rows if streamer_view_match(row, key)) for key in STREAMER_VIEWS}
-        rows = [row for row in rows if streamer_view_match(row, view)]
+        counts["profiles"] = len(matching_profiles)
+        rows = [] if view == "profiles" else [row for row in rows if streamer_view_match(row, view)]
+        if rows:
+            self._decorate_streamers(rows, profiles)
         filtered = bool(platform or monitoring or query or view)
         return {
-            "rows": rows, "order_revision": revision, "order_mode": order_mode,
+            "rows": rows, "profiles": matching_profiles if view == "profiles" else [],
+            "order_revision": revision, "order_mode": order_mode,
             "platform": platform, "monitoring": monitoring, "q": query, "view": view, "view_counts": counts,
             "can_reorder": (order_mode == "custom" and not filtered and len(rows) > 1),
             "filtered": filtered,
             "config_revision": hashlib.sha256(self.service.target.config.read_bytes()).hexdigest(),
         }
 
-    def _decorate_streamers(self, rows: list[dict]) -> None:
+    def _decorate_streamers(self, rows: list[dict], profiles: list[dict] | None = None) -> None:
         """一覧と詳細で同じ稼働状態（進行中セッション・自動録画の保留理由）を行に付ける。"""
         active_map = {(r["platform"], r["account"]): r for r in self.recorder.active_rows()}
         with self.service.engine.connect() as connection:
@@ -1912,7 +1927,9 @@ class Web:
                     broadcasts.c.platform, broadcasts.c.account,
                 )).all()
             }
-        profile_names = {item["id"]: item["name"] for item in self.service.voices.list_profiles()}
+        if profiles is None:
+            profiles = self.service.voices.list_profiles()
+        profile_names = {item["id"]: item["name"] for item in profiles}
         warn_failures = self.settings["monitoring"]["warning_consecutive_failures"]
         for row in rows:
             row["profile_name"] = profile_names.get(row.get("speaker_profile_id"))

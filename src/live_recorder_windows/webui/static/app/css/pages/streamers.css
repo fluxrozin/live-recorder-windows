@@ -17,6 +17,9 @@
 .lvh:first-of-type { margin-top: 4px; }
 .lvh .why { color: var(--sub); font: 400 12.5px var(--font-win); }
 .lrows { display: grid; gap: 4px; }
+.lrows .li.profile-row { grid-template-columns: minmax(0, 1fr) auto; color: var(--ink); }
+.profile-row .who-t small { white-space: normal; overflow-wrap: anywhere; }
+.profile-row:hover .nm { color: var(--acc); }
 .li { --cols: minmax(0, 1fr) 150px 56px 68px 172px 116px 52px 28px; display: grid; grid-template-columns: var(--cols); align-items: center; gap: 12px; min-height: 60px; padding: 8px 12px 8px 16px; border: 1px solid var(--stroke); border-radius: var(--r-c); background: var(--card); font-size: 13.5px; position: relative; }
 .li.rh { --cols: 24px minmax(0, 1fr) 150px 56px 68px 172px 116px 52px 28px; padding-left: 6px; }
 .li.h { min-height: 0; padding-top: 0; padding-bottom: 0; border: 0; background: none; color: var(--sub); font-size: 12.5px; }
@@ -84,6 +87,7 @@
 .svc.twitcasting { background: #E6F0FA; color: var(--acc); }
 .sugg { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 12px; border: 1px dashed var(--stroke); border-radius: var(--r-c); font-size: 13.5px; }
 .sugg.plain { border-style: solid; border-color: var(--stroke-2); }
+.sugg select { min-width: 0; max-width: 100%; }
 .plist { display: grid; }
 .prow { display: grid; grid-template-columns: minmax(0, 1fr) 84px 64px 70px 112px; align-items: center; gap: 10px; min-height: 40px; padding: 4px 8px; border-radius: var(--r-s); color: var(--ink); font-size: 13px; }
 .prow.h { min-height: 0; color: var(--sub); font-size: 12px; }

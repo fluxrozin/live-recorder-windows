@@ -66,7 +66,7 @@
       <button type="button" class="btn sm" data-profile-create="{{ a.id }}" data-account-name="{{ a.name }}">配信者を作成…</button>
     </div>
     {% if P.profiles %}
-    <div class="sugg plain"><select class="sel sm" id="pn-link-profile" aria-label="結び付ける配信者"><option value="">既存の配信者に追加…</option>{% for item in P.profiles %}<option value="{{ item.id }}">{{ item.name }}</option>{% endfor %}</select><button type="button" class="btn sm" data-profile-link-selected="{{ a.id }}">結び付ける</button></div>
+    <div class="sugg plain"><select class="sel sm" id="pn-link-profile" aria-label="結び付ける配信者"><option value="">既存の配信者に追加…</option>{% for item in P.profiles %}<option value="{{ item.id }}">{{ item.name }}（{{ item.accounts }}・声のサンプル {{ item.samples }}件）</option>{% endfor %}</select><button type="button" class="btn sm" data-profile-link-selected="{{ a.id }}">結び付ける</button></div>
     {% endif %}
     {% for item in P.hints %}
     <div class="sugg">{{ ui.tag("同じ配信者かも", "a") }}<span>{{ item.name }}</span><button type="button" class="btn sm" data-profile-link="{{ item.id }}" data-streamer="{{ a.id }}" aria-label="配信者「{{ item.name }}」に結び付ける">結び付ける</button></div>

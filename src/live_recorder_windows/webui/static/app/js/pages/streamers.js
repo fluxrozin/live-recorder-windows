@@ -40,19 +40,20 @@ function markSelection() {
   const panel = $(".pn", panelRegion);
   const ids = new Set(panel ? $$(".acc2[data-sid]", panel).map((el) => el.dataset.sid) : []);
   const selected = panel?.dataset.selected;
-  for (const row of $$(".lrows > .li[data-sid]", listRegion())) {
-    const on = selected ? row.dataset.sid === selected : ids.has(row.dataset.sid);
+  for (const row of $$(".lrows .li", listRegion())) {
+    const on = row.dataset.profileId ? row.dataset.profileId === panel?.dataset.profile
+      : selected ? row.dataset.sid === selected : ids.has(row.dataset.sid);
     row.classList.toggle("cur", on);
     if (on) row.setAttribute("aria-current", "true"); else row.removeAttribute("aria-current");
   }
   const notice = $("#sel-hidden");
   if (!notice) return;
-  const visible = panel && $$(".lrows > .li.cur", listRegion()).length > 0;
+  const visible = panel && $(".lrows .li.cur", listRegion());
   const filtered = Boolean(listQuery());
   notice.hidden = !panel || visible || !filtered;
   if (!notice.hidden) {
     $("#sel-hidden-name").textContent = panel.dataset.name;
-    $("#sel-hidden-clear").href = panel.dataset.url;
+    $("#sel-hidden-clear").href = panel.dataset.url + ($('[data-view="profiles"][aria-current]') ? "?view=profiles" : "");
   }
 }
 
@@ -120,6 +121,7 @@ function closePanel(push = true) {
   stopSample();
   const panel = $(".pn", panelRegion);
   const sid = panel?.dataset.selected || $(".acc2[data-sid]", panel || document)?.dataset.sid;
+  const profileRow = $(".profile-row.cur", listRegion());
   pane.hidden = true;
   wv.classList.remove("open");
   panelRegion.replaceChildren();
@@ -127,7 +129,7 @@ function closePanel(push = true) {
   document.title = "配信者 | LiveRecorder";
   if (push) history.pushState({}, "", withQuery("/streamers"));
   markSelection();
-  const back = (opener?.isConnected && opener) || (sid && $(`.lrows [data-open-panel="${CSS.escape(sid)}"]`, listRegion()));
+  const back = (opener?.isConnected && opener) || profileRow || (sid && $(`.lrows [data-open-panel="${CSS.escape(sid)}"]`, listRegion()));
   back?.focus({ preventScroll: false });
   opener = null;
 }
@@ -533,12 +535,11 @@ export function start() {
     const t = event.target;
     if (event.defaultPrevented) return;
     const view = t.closest(".views a[data-view]");
-    if (view && pathOf(location.href)) {
+    if (view && pathOf(location.href) && view.dataset.view !== "profiles" && !$('[data-view="profiles"][aria-current]')) {
       event.preventDefault();
       navigateFilter(new URL(view.href).searchParams);
       return;
     }
-    if (t.closest("#sel-hidden-clear")) { event.preventDefault(); location.assign($("#sel-hidden-clear").href.split("?")[0]); return; }
     const close = t.closest("[data-panel-close]");
     if (close) { event.preventDefault(); closePanel(); return; }
     const toc = t.closest("a[data-toc]");
