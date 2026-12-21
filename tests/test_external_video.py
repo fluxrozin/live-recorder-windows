@@ -728,8 +728,17 @@ def test_cancel_regeneration_cancels_only_unstarted_and_keeps_published(env):
     # 1件は処理中、1件は待機中にそろえる
     with engine.begin() as connection:
         connection.execute(segments.update().where(segments.c.id == ids[0]).values(ass_state="running"))
+    # 一括以外で待機にした区間（個別の再生成など）は、一括の取消の対象にしない
+    other = _import(service, _video(hdd, "2026-12-10_配信A.mp4", b"other"), "reference", profile_id=profile)["session_id"]
+    other_seg = _session(engine, other)[1]
+    _process(service, other_seg.id)
+    with engine.begin() as connection:
+        connection.execute(segments.update().where(segments.c.id == other_seg.id).values(
+            ass_state="pending", ass_attempt_kind="extended", ass_attempt_snapshot_json=json.dumps({"selection_mode": "auto"})))
+    assert service.external.pending_regeneration_count(profile) == 1
     result = service.external.cancel_regeneration(profile)
     assert result["cancelled"] == 1 and result["running"] == 1
+    assert _segment(engine, other_seg.id).ass_state == "pending"
     assert _segment(engine, ids[0]).ass_state == "running"
     waiting = _segment(engine, ids[1])
     assert waiting.ass_state == "failed" and waiting.ass_error
@@ -755,7 +764,7 @@ def test_profile_panel_lists_external_videos_with_origin_tag(env):
     assert 'data-profile-regen-cancel' in html and re.search(r'data-profile-regen-cancel="[^"]*"\s+disabled', html)  # 待機中が無ければ取消は無効
     seg = _session(service.engine, result['session_id'])[1]
     with service.engine.begin() as connection:
-        connection.execute(segments.update().where(segments.c.id == seg.id).values(ass_state='pending', ass_attempt_kind='extended'))
+        connection.execute(segments.update().where(segments.c.id == seg.id).values(ass_state='pending', ass_attempt_kind='extended', ass_attempt_snapshot_json=json.dumps({'batch_id': 'b' * 32})))
     assert not re.search(r'data-profile-regen-cancel="[^"]*"\s+disabled', client.get(f'/partials/streamers/profiles/{profile}/panel').text)
 
 

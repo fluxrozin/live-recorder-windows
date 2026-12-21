@@ -867,10 +867,10 @@ class ExternalVideos:
         return None
 
     def _active_regeneration(self, profile_id: str) -> list:
-        """配信者の通常録画・外部動画のうち、待機中・生成中の拡張ASS（区間ID・状態）。"""
+        """配信者の通常録画・外部動画のうち、一括再生成で起動した待機中・生成中の拡張ASS（区間ID・状態）。個別の再生成や自動生成は含めない。"""
         with self.engine.connect() as connection:
-            return connection.execute(
-                sa.select(segments.c.id, segments.c.ass_state)
+            rows = connection.execute(
+                sa.select(segments.c.id, segments.c.ass_state, segments.c.ass_attempt_snapshot_json)
                 .select_from(
                     segments.join(sessions, segments.c.session_id == sessions.c.id)
                     .outerjoin(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
@@ -885,6 +885,7 @@ class ExternalVideos:
                     ),
                 )
             ).all()
+        return [row for row in rows if _snapshot(row.ass_attempt_snapshot_json).get("batch_id")]
 
     def pending_regeneration_count(self, profile_id: str) -> int:
         """取消の対象になる待機中の区間数（パネルの取消ボタンの有効・無効に使う）。"""
@@ -906,19 +907,20 @@ class ExternalVideos:
             raise ExternalVideoError(422, "手動版を含める場合は、手動版への上書きを確認してください")
         plan = self.regeneration_plan(profile_id, condition, include_manual=include_manual)
         accepted, skipped = [], []
+        batch_id = uuid4().hex
         for target in plan["targets"]:
             try:
                 self.subtitles.request_extended_ass(
                     target["segment_id"], speech_generation_id=target["speech_generation"],
                     auto_select={
                         "profile_id": profile_id, "profile_version": target["profile_version"],
-                        "overwrite_generation": target["overwrite_generation"],
+                        "overwrite_generation": target["overwrite_generation"], "batch_id": batch_id,
                     },
                 )
                 accepted.append(target["segment_id"])
             except (RuntimeError, LookupError, ValueError) as exc:
                 skipped.append({"segment_id": target["segment_id"], "title": target["title"], "reason": str(exc)})
-        return {"accepted": accepted, "skipped": skipped, "excluded": plan["excluded"]}
+        return {"accepted": accepted, "skipped": skipped, "excluded": plan["excluded"], "batch_id": batch_id}
 
 
 def _snapshot(raw: str | None) -> dict:

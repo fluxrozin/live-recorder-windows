@@ -2964,7 +2964,7 @@ class SubtitlePipeline:
                 if not _auto_ass_target_current(seg, auto_select):
                     raise RuntimeError("公開中の拡張ASSが変わりました。画面を更新して上書き対象を確認してください")
                 if self.voices is None or not self.voices.auto_binding_current(seg_id, {
-                    **auto_select, "speech_generation": current_gen,
+                    **{key: value for key, value in auto_select.items() if key != "batch_id"}, "speech_generation": current_gen,
                 }):
                     raise RuntimeError("配信者の登録先・版と利用可能な音声を確認し、画面を更新してください")
                 selected = []
@@ -3015,6 +3015,8 @@ class SubtitlePipeline:
                             profile_version=auto_select["profile_version"],
                             overwrite_generation=auto_select["overwrite_generation"],
                         )
+                        if auto_select.get("batch_id"):
+                            snapshot["batch_id"] = auto_select["batch_id"]  # 一括再生成で起動した印（取消の対象を識別する）
                     if external:
                         snapshot["external_samples"] = external
                     update = segments.update().where(segments.c.id == target.id, _speech_inactive())
