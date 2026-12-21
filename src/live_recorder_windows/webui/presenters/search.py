@@ -17,8 +17,11 @@ def _author(c) -> dict:
     if getattr(c, "is_anonymous", False):
         number = getattr(c, "anonymous_number", None)
         return {"name": f"匿名コメント#{number}" if number else "匿名コメント", "id": ""}
-    name = getattr(c, "author_name", None) or getattr(c, "author", None) or "投稿者不明"
-    return {"name": name, "id": getattr(c, "author_id", None) or ""}
+    name = getattr(c, "author_name", None) or getattr(c, "author", None)
+    uid = getattr(c, "author_id", None) or ""
+    if not name and uid:
+        return {"name": f"@{uid}", "id": ""}
+    return {"name": name or "投稿者不明", "id": uid}
 
 
 def _hit(web, c, placements: dict) -> dict:

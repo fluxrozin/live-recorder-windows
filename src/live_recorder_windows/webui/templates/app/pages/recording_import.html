@@ -20,6 +20,10 @@
       <label><input type="radio" name="imp-mode" value="reference" checked> <b>原本を参照</b>：動画はその場所のまま使います。字幕は動画と同じフォルダへ「動画名.ass」で出力します。NTFSのローカルドライブだけ。</label>
       <label><input type="radio" name="imp-mode" value="managed"> <b>管理コピー</b>：録画先（{{ imp.recording_root }}）へ複製します。原本は変更しません。空き容量が必要です。</label>
     </fieldset>
+    <div>
+      <label class="chk"><input type="checkbox" id="imp-estimate" aria-describedby="imp-estimate-help"> ファイル名に時刻がない動画の配信日時を推定する</label>
+      <p class="note" id="imp-estimate-help">「動画を探す」ときに、更新日時から録画時間を引きます。日付だけの動画も対象です。編集やコピーで更新日時が変わっている場合は、推定値を確認してください。</p>
+    </div>
     <div class="fbar"><button type="button" class="btn pri" id="imp-scan">動画を探す</button><span class="note" id="imp-scan-note" role="status"></span></div>
   </section>
 
@@ -33,7 +37,7 @@
     </div>
     <p class="note" id="imp-truncated" hidden>動画が多いため、先頭の2,000件だけを表示しています。残りはフォルダを分けて取り込んでください。</p>
     <ul class="stack imp-rows" id="imp-rows" aria-label="取り込む動画"></ul>
-    <p class="note">配信日はファイル名の日付から読みます。読めない動画は「日付不明」として取り込み、ファイルの更新日時は配信日に使いません。配信者を指定しない動画は標準のASSだけを作ります。</p>
+    <p class="note">配信日は秒まで修正できます。空欄の動画は「日付不明」として取り込みます。配信者を指定しない動画は標準のASSだけを作ります。</p>
     <div class="fbar"><button type="button" class="btn pri" id="imp-start">取り込みを開始</button><button type="button" class="btn" id="imp-cancel" hidden>中止</button></div>
   </section>
 

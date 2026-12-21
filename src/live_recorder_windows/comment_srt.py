@@ -240,7 +240,7 @@ def _clean_single_line(text: str | None) -> str:
     return " ".join(cleaned.split())
 
 
-# 外部動画のコメント。本文に投稿者表記を含む完成した行として取り込むため、表示時に表記を足さない。
+# 投稿者を分離していない外部コメント（SRT・ASSなど）は表示時に投稿者表記を足さない。
 EXTERNAL_RAW_AUTHOR = "(外部取込)"
 # 外部動画のコメントの時刻の基準が不明なとき、コメントの受信時刻に置く値。どの動画の範囲にも入らない。
 UNSYNCED_INSTANT = "1970-01-01T00:00:00+00:00"

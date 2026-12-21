@@ -2,7 +2,7 @@
 {# 時系列の行。読むはコメントに名前と ID、発話に試聴。仕上げるは発話の行にサンプルの選択と注意の印（名前だけ）。
    行の詳細（時刻の出所・スコア・日時）は行の title に置く。 #}
 {% set finishing = scr.mode == "finish" %}{% set pick = finishing and scr.step in ("ext", "voice") %}
-{% macro au(row, with_id) %}{% if row.is_anonymous %}<span class="au">匿名{% if row.anonymous_number %}#{{ row.anonymous_number }}{% endif %}</span>{% else %}<span class="au">{{ row.author_name or row.author or "投稿者不明" }}{% if with_id and row.author_id %}<span class="id">@{{ row.author_id }}</span>{% endif %}</span>{% endif %}{% endmacro %}
+{% macro au(row, with_id) %}{% if row.is_anonymous %}<span class="au">匿名{% if row.anonymous_number %}#{{ row.anonymous_number }}{% endif %}</span>{% elif row.author_id and not (row.author_name or row.author) %}<span class="au">@{{ row.author_id }}</span>{% else %}<span class="au">{{ row.author_name or row.author or "投稿者不明" }}{% if with_id and row.author_id %}<span class="id">@{{ row.author_id }}</span>{% endif %}</span>{% endif %}{% endmacro %}
 {% macro play(seg, gen, label, cue=none, event=none) %}<button type="button" class="k sp play" data-speech-preview="{{ seg }}"{% if event %} data-ext-event="{{ event }}"{% else %} data-cue="{{ cue }}"{% endif %} data-gen="{{ gen }}" aria-pressed="false" aria-label="発話を試聴 {{ label }}" title="試聴">{{ ui.icon("play") }}<span aria-hidden="true">発話</span></button>{% endmacro %}
 {% set REVIEW = {"low_confidence": "低確信", "unaligned": "時刻未対応", "no_speech": "無音の疑い", "anomaly": "異常あり"} %}
 {% if mode != "segment" %}

@@ -12,9 +12,12 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import threading
 from datetime import UTC, datetime, timedelta
+from itertools import batched
 from pathlib import Path
+from urllib.parse import urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -37,6 +40,7 @@ from .files import (
     checked_local_path,
     file_identity,
     publish_new,
+    read_owned_for_check,
     remove_owned,
     require_ntfs,
     session_work_lock,
@@ -44,7 +48,9 @@ from .files import (
 )
 from .media import MediaTools
 from .media_ops import reconcile_subtitle_replacements, subtitle_hold_message
+from .streamers import INSTAGRAM_HOSTS, TIKTOK_HOSTS, TWITCASTING_HOSTS
 from .subtitles import extended_ass_generation, speech_generation
+from .twitcasting import SHARED_ANON_ID_RE
 from .voice_profiles import profile_sessions_condition
 
 logger = logging.getLogger(__name__)
@@ -68,7 +74,7 @@ _COMMENT_SRT_SUFFIXES = ("_comment.srt", ".comment.srt", "_comments.srt")
 _ASS_SUFFIXES = (".ass", "_extended.ass", "_normal.ass")
 _AIR_DATE = re.compile(
     r"(?<!\d)(20\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])"
-    r"(?:[ T_-]?([01]\d|2[0-3])([0-5]\d)(?:([0-5]\d))?)?(?!\d)"
+    r"(?:[ T_-]?([01]\d|2[0-3])(?P<sep>[-_.]?)([0-5]\d)(?:(?P=sep)([0-5]\d))?)?(?!\d)"
 )
 _JAPANESE_AIR_DATE = re.compile(
     r"(?<!\d)(20\d{2})年(\d{1,2})月(\d{1,2})日"
@@ -79,6 +85,7 @@ _SRT_TIME = re.compile(
 )
 _ASS_TIME = re.compile(r"(\d+):([0-5]\d):([0-5]\d)[.](\d{1,2})")
 _ASS_TAG = re.compile(r"\{[^}]*\}")
+_TXT_AUTHOR = re.compile(r"(（|\()\s*@?((?:[A-Za-z0-9_]+:)?[A-Za-z0-9_][A-Za-z0-9_.-]{0,99})\s*(）|\))$")
 
 
 class ExternalVideoError(Exception):
@@ -93,15 +100,20 @@ class ExternalVideoError(Exception):
 # ------------------------------------------------------------------ 純粋関数（日付・コメント解析）
 def parse_air_date(name: str, zone: ZoneInfo) -> datetime | None:
     """ファイル名の日付から配信日時（UTC）を返す。更新日時は使わない。日付だけなら現地 00:00。"""
+    return _filename_air_date(name, zone)[0]
+
+
+def _filename_air_date(name: str, zone: ZoneInfo) -> tuple[datetime | None, bool]:
+    """日時と時刻表記の有無を返す。日付のみと明示された午前0時を区別する。"""
     match = _AIR_DATE.search(name) or _JAPANESE_AIR_DATE.search(name)
     if match is None:
-        return None
-    year, month, day, hour, minute, second = match.groups()
+        return None, False
+    year, month, day, hour, *_, minute, second = match.groups()
     try:
         local = datetime(int(year), int(month), int(day), int(hour or 0), int(minute or 0), int(second or 0), tzinfo=zone)
     except ValueError:
-        return None
-    return local.astimezone(UTC)
+        return None, False
+    return local.astimezone(UTC), hour is not None
 
 
 def parse_user_date(value: str, zone: ZoneInfo) -> datetime:
@@ -117,8 +129,7 @@ def parse_user_date(value: str, zone: ZoneInfo) -> datetime:
 
 def read_text_file(path: Path) -> tuple[str, str | None]:
     """コメント・字幕の読込。UTF-8を優先し、読めなければCP932で読んで注記を返す。原本は変更しない。"""
-    with path.open("rb") as stream:
-        data = stream.read(TEXT_LIMIT_BYTES + 1)
+    data = read_owned_for_check(path, file_identity(path), TEXT_LIMIT_BYTES + 1)
     if len(data) > TEXT_LIMIT_BYTES:
         raise ExternalVideoError(422, "コメントファイルが大きすぎます")
     try:
@@ -146,6 +157,39 @@ def parse_comment_srt(text: str) -> tuple[list[tuple[int, str]], int]:
             skipped += 1
             continue
         events.append(((h * 3600 + m * 60 + s) * 1000 + _fraction_ms(match.group(4)), body))
+    return events, skipped
+
+
+def parse_comment_txt(text: str) -> tuple[list[tuple[int, str, str | None]], int]:
+    """録画開始からの経過ms、本文、末尾の括弧内の視聴者IDを返す。"""
+    blocks = re.split(r"(?m)^(?=\[\d{4}/)", text.lstrip("\ufeff"))
+    header = re.search(r"^【録画開始時間】([^\r\n]+)", blocks[0], re.M)
+    if header is None:
+        return [], 0
+    try:
+        start = datetime.strptime(header.group(1).strip(), "%Y年%m月%d日%H時%M分%S秒")
+    except ValueError:
+        return [], 0
+
+    events: list[tuple[int, str, str | None]] = []
+    skipped = 0
+    for block in blocks[1:]:
+        stamp, _, content = block.partition("]")
+        try:
+            posted = datetime.strptime(stamp[1:], "%Y/%m/%d %H:%M:%S")
+        except ValueError:
+            skipped += 1
+            continue
+        body = " ".join(line.strip() for line in content.splitlines() if line.strip())
+        if not body or posted < start:
+            skipped += 1
+            continue
+        author_id = None
+        match = _TXT_AUTHOR.search(body)
+        if match and (match[1], match[3]) in {("（", "）"), ("(", ")")}:
+            author_id = match[2]
+            body = body[:match.start()].rstrip()
+        events.append(((posted - start) // timedelta(milliseconds=1), body, author_id))
     return events, skipped
 
 
@@ -181,6 +225,39 @@ def parse_liverecorder_ass(text: str) -> tuple[list[tuple[int, str]], int]:
     return events, skipped
 
 
+def _parse_comments(text: str, kind: str) -> tuple[list[tuple[int, str, str | None]], int]:
+    """取り込み前の件数確認と登録で同じ形式判定・解析を使う。"""
+    if kind == "txt":
+        return parse_comment_txt(text)
+    if kind == "srt":
+        events, skipped = parse_comment_srt(text)
+    elif kind == "ass" and is_liverecorder_ass(text):
+        events, skipped = parse_liverecorder_ass(text)
+    else:
+        return [], 0
+    return [(ms, body, None) for ms, body in events], skipped
+
+
+def _txt_platform(text: str) -> str | None:
+    """ヘッダーだけからサービスを判定する。URLには接続しない。"""
+    for line in text.splitlines():
+        if line.startswith("["):
+            break
+        if not line.startswith("【ライブURL】"):
+            continue
+        try:
+            url = urlsplit(line.removeprefix("【ライブURL】").strip())
+        except ValueError:
+            return None
+        if url.scheme not in ("http", "https"):
+            return None
+        for platform, hosts in (("twitcasting", TWITCASTING_HOSTS), ("tiktok", TIKTOK_HOSTS), ("instagram", INSTAGRAM_HOSTS)):
+            if url.hostname in hosts:
+                return platform
+        break
+    return None
+
+
 def _identity_key(path: Path) -> str:
     return hashlib.sha1(os.path.normcase(str(path)).encode("utf-8")).hexdigest()[:16]
 
@@ -203,6 +280,7 @@ class ExternalVideos:
         self.voices = voices
         self.events = events
         self.probe_fn = probe_fn  # (path) -> 長さms | None。試験で差し替える
+        self._probe_tools: MediaTools | None = None
         self._lock = threading.Lock()
         self._job: dict | None = None
 
@@ -222,8 +300,13 @@ class ExternalVideos:
     def _probe_duration(self, path: Path) -> int | None:
         if self.probe_fn is not None:
             return self.probe_fn(path)
-        tools = MediaTools.resolve(self.settings["paths"]["ffmpeg_bin"])
-        _codec, _fmt, duration = tools.probe(path, 20.0)
+        # 大量の動画を走査するときも、FFmpeg一式の版・機能確認は一度だけ行う。
+        if self._probe_tools is None:
+            self._probe_tools = MediaTools.resolve(self.settings["paths"]["ffmpeg_bin"])
+        try:
+            _codec, _fmt, duration = self._probe_tools.probe(path, 20.0)
+        except subprocess.SubprocessError as exc:
+            raise ExternalVideoError(422, "動画の録画時間を確認できませんでした") from exc
         return duration
 
     def _profile_names(self) -> dict[str, str]:
@@ -231,7 +314,7 @@ class ExternalVideos:
             return {row.id: row.name for row in connection.execute(sa.select(speaker_profiles.c.id, speaker_profiles.c.name))}
 
     # -------------------------------------------------------------- 走査
-    def scan(self, folder: str, *, recursive: bool, storage_mode: str) -> dict:
+    def scan(self, folder: str, *, recursive: bool, storage_mode: str, estimate_air_date: bool = False) -> dict:
         if storage_mode not in (STORAGE_MANAGED, STORAGE_REFERENCE):
             raise ExternalVideoError(422, "保存方式が不正です")
         try:
@@ -253,7 +336,7 @@ class ExternalVideos:
                         break
             if truncated:
                 break
-        items = [self.inspect(path, storage_mode=storage_mode) for path in paths]
+        items = [self.inspect(path, storage_mode=storage_mode, estimate_air_date=estimate_air_date) for path in paths]
         free = None
         try:
             free = shutil.disk_usage(self.recording_root).free
@@ -265,12 +348,13 @@ class ExternalVideos:
             "reserve_bytes": int(float(self.settings["storage"]["min_free_gib"]) * 1024**3),
         }
 
-    def inspect(self, path: Path, *, storage_mode: str) -> dict:
+    def inspect(self, path: Path, *, storage_mode: str, estimate_air_date: bool = False) -> dict:
         """1本の動画について、取り込み前の確認事項（同名コメント・既存字幕・重複・出力衝突・遮断理由）を集める。"""
         zone = self.zone()
         item: dict = {
             "id": _identity_key(path), "path": str(path), "name": path.name, "size": 0,
-            "air_date": None, "air_date_known": False, "comment_source": None,
+            "air_date": None, "air_date_known": False, "air_date_estimated": False, "air_date_has_time": False,
+            "comment_source": None,
             "existing_subtitles": [], "duplicates": [], "collision": False, "blockers": [], "warnings": [],
         }
         try:
@@ -286,12 +370,6 @@ class ExternalVideos:
         item["size"] = info.st_size
         if info.st_size <= 0:
             item["blockers"].append("動画が空です")
-        parsed = parse_air_date(path.stem, zone)
-        if parsed is not None:
-            item["air_date"] = parsed.astimezone(zone).strftime("%Y-%m-%dT%H:%M:%S")
-            item["air_date_known"] = True
-        else:
-            item["warnings"].append("配信日がファイル名から分かりません（日付不明として取り込みます。更新日時は使いません）")
         if storage_mode == STORAGE_REFERENCE:
             try:
                 require_ntfs(checked)
@@ -307,6 +385,25 @@ class ExternalVideos:
         item["duplicates"] = self._duplicates(checked, identity, info.st_size)
         if any(entry["exact"] for entry in item["duplicates"]):
             item["blockers"].append("この動画は取り込み済みです")
+        parsed, has_time = _filename_air_date(path.stem, zone)
+        if estimate_air_date and not has_time and not item["blockers"]:
+            try:
+                duration_ms = self._probe_duration(checked)
+                if not duration_ms or duration_ms < 0:
+                    raise ValueError("録画時間が不明です")
+                estimated = datetime.fromtimestamp(info.st_mtime, UTC) - timedelta(milliseconds=duration_ms)
+                if file_identity(checked) != identity or checked.stat().st_mtime_ns != info.st_mtime_ns:
+                    raise ValueError("確認中に動画が変わりました")
+                parsed = estimated
+                item["air_date_estimated"] = True
+            except (OSError, ValueError, OverflowError, RuntimeError, subprocess.SubprocessError, ExternalVideoError):
+                item["warnings"].append("更新日時と録画時間から配信日時を推定できませんでした。配信日を確認してください。")
+        if parsed is not None:
+            item["air_date"] = parsed.astimezone(zone).strftime("%Y-%m-%dT%H:%M:%S")
+            item["air_date_known"] = True
+            item["air_date_has_time"] = has_time or item["air_date_estimated"]
+        elif not item["blockers"]:
+            item["warnings"].append("配信日が不明です。空欄のまま取り込むと「日付不明」になります。")
         return item
 
     def _companions(self, video: Path, storage_mode: str) -> tuple[dict | None, list[str], bool]:
@@ -318,18 +415,13 @@ class ExternalVideos:
             siblings = {p.name.casefold(): p for p in folder.iterdir() if p.is_file()}
         except OSError:
             return None, [], False
-        for suffix in _COMMENT_SRT_SUFFIXES:
+        # 同じコメントを重ねないよう、専用SRT、同名TXT、生成済みASSから1つだけ選ぶ。
+        for suffix in (*_COMMENT_SRT_SUFFIXES, ".txt", *_ASS_SUFFIXES):
             hit = siblings.get((stem + suffix).casefold())
             if hit is not None:
-                source = self._comment_source(hit, "srt")
-                break
-        if source is None:
-            for suffix in _ASS_SUFFIXES:
-                hit = siblings.get((stem + suffix).casefold())
-                if hit is not None:
-                    source = self._comment_source(hit, "ass")
-                    if source is not None:
-                        break
+                source = self._comment_source(hit, hit.suffix[1:].lower())
+                if source is not None:
+                    break
         prefix = stem.casefold()
         for lowered, found in siblings.items():
             if lowered.startswith(prefix) and found.suffix.lower() in SUBTITLE_EXTENSIONS:
@@ -341,16 +433,13 @@ class ExternalVideos:
     def _comment_source(self, path: Path, kind: str) -> dict | None:
         try:
             text, note = read_text_file(path)
-        except (OSError, ExternalVideoError):
+            events, skipped = _parse_comments(text, kind)
+        except (OSError, ValueError, ExternalVideoError):
             return None
-        if kind == "ass":
-            if not is_liverecorder_ass(text):
-                return None
-            events, skipped = parse_liverecorder_ass(text)
-        else:
-            events, skipped = parse_comment_srt(text)
         if not events:
             return None
+        if kind == "txt":
+            note = " ".join(filter(None, (note, "TXTの【録画開始時間】を動画の先頭として、投稿日時から位置を計算しました。")))
         return {
             "path": str(path), "name": path.name, "kind": kind, "count": len(events), "skipped": skipped,
             "note": note,
@@ -494,12 +583,32 @@ class ExternalVideos:
             return parse_user_date(item["air_date"], zone), True
         return datetime.now(UTC), False
 
-    def _load_comments(self, source: dict | None, wanted: bool) -> tuple[list[tuple[int, str]], str | None]:
+    def _known_viewer_names(self, platform: str | None, ids: set[str]) -> dict[str, str]:
+        """同じサービスの通常録画で最後に保存した非匿名の表示名をIDごとに取得する。"""
+        if not platform or not ids:
+            return {}
+        key = sa.func.lower(sa.func.ltrim(comments.c.author_id, "@"))
+        history = comments.join(sessions).join(broadcasts)
+        names = {}
+        with self.engine.connect() as conn:
+            for batch in batched(ids, 10000):
+                latest = sa.select(sa.func.max(comments.c.id)).select_from(history).where(
+                    broadcasts.c.platform == platform, key.in_(batch), comments.c.is_anonymous.is_(False),
+                    sa.func.trim(comments.c.author_name) != "", comments.c.author_name != "匿名コメント",
+                ).group_by(key)
+                rows = conn.execute(sa.select(key, comments.c.author_name).where(comments.c.id.in_(latest)))
+                names.update(rows.all())
+        return names
+
+    def _load_comments(self, source: dict | None, wanted: bool) -> tuple[list[tuple[int, str, str | None, str | None]], str | None]:
         if not wanted or not source:
             return [], None
         text, note = read_text_file(Path(source["path"]))
-        events = parse_comment_srt(text)[0] if source["kind"] == "srt" else parse_liverecorder_ass(text)[0]
-        return events[:COMMENT_LIMIT], note
+        events, _ = _parse_comments(text, source["kind"])
+        events = events[:COMMENT_LIMIT]
+        ids = {uid.lower() for _, _, uid in events if uid and not SHARED_ANON_ID_RE.fullmatch(uid.lower())}
+        names = self._known_viewer_names(_txt_platform(text) if ids else None, ids)
+        return [(ms, body, uid, names.get(uid.lower()) if uid else None) for ms, body, uid in events], note
 
     def _register(
         self, path: Path, item: dict, air: tuple[datetime, bool], *, profile_id, storage_mode, events, sync_offset,
@@ -525,11 +634,12 @@ class ExternalVideos:
             anchor_iso = anchor.isoformat()
             unsynced = bool(events) and basis == COMMENT_BASIS_UNSYNCED
             rows = []
-            for index, (start_ms, body) in enumerate(events, start=1):
+            for index, (start_ms, body, uid, name) in enumerate(events, start=1):
                 instant = UNSYNCED_INSTANT if unsynced else (anchor + timedelta(milliseconds=start_ms)).isoformat()
                 rows.append({
                     "session_id": session_id, "event_id": f"external-{index:06d}-{start_ms}", "posted_at": instant,
-                    "received_at": instant, "author": EXTERNAL_RAW_AUTHOR, "body": body, "is_anonymous": False,
+                    "received_at": instant, "body": body, "author": (name or "") if uid else EXTERNAL_RAW_AUTHOR,
+                    "author_id": uid, "author_name": name, "is_anonymous": bool(uid and SHARED_ANON_ID_RE.fullmatch(uid.lower())),
                     "recording_offset_ms": start_ms, "saved_at": now_iso,
                 })
             with self.engine.begin() as connection:

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
 from contextlib import closing
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -47,6 +48,15 @@ COMMENT_SRT = (
     "1\n00:00:10,000 --> 00:00:13,000\nこんにちは\n\n"
     "2\n00:01:05,500 --> 00:01:08,000\n二行目\n続き\n\n"
 )
+COMMENT_TXT = """【ライブURL】https://twitcasting.tv/sample/movie/123
+【録画開始時間】2021年04月22日23時59分50秒
+【ユーザー名】配信者A
+【ユーザーID】sample
+【タイトル】テスト配信
+[2021/04/22 23:59:55] こんばんは（user_1）
+[2021/04/23 0:00:12] 一行目
+二行目🥲（c:user_2）
+"""
 LIVERECORDER_ASS = """[Script Info]
 ; 拡張ASS
 YCbCr Matrix: None
@@ -143,6 +153,14 @@ def test_air_date_comes_from_the_file_name_only():
     zone = ZoneInfo("Asia/Tokyo")
     assert parse_air_date("2026-12-20_配信A", zone).astimezone(zone).strftime("%Y-%m-%d %H:%M") == "2026-12-20 00:00"
     assert parse_air_date("20261220_2105_配信A", zone).astimezone(zone).strftime("%H:%M") == "21:05"
+    assert parse_air_date("配信者A (@sample)がLIVE中 - TikTok LIVE 2026-07-27 00_34", zone) == datetime(
+        2026, 7, 27, 0, 34, tzinfo=zone,
+    )
+    assert parse_air_date("20200813", zone) == datetime(2020, 8, 13, tzinfo=zone)
+    assert parse_air_date("tiktok_@sample_20261118_014832_さぎょう_seg01", zone) == datetime(
+        2026, 11, 18, 1, 48, 32, tzinfo=zone,
+    )
+    assert parse_air_date("2026-07-27 00_34_12", zone) == datetime(2026, 7, 27, 0, 34, 12, tzinfo=zone)
     assert parse_air_date("配信A（2021年04月22日13時57分13秒）", zone) == datetime(2021, 4, 22, 13, 57, 13, tzinfo=zone)
     assert parse_air_date("2024年2月29日 配信B", zone) == datetime(2024, 2, 29, tzinfo=zone)
     assert parse_air_date("配信C 2021年4月3日 2時5分", zone) == datetime(2021, 4, 3, 2, 5, tzinfo=zone)
@@ -158,6 +176,103 @@ def test_comment_parsers_read_comment_events_only():
     ass_events, _ = parse_liverecorder_ass(LIVERECORDER_ASS)
     # 発話イベント・隠しCommentは読まず、{}タグと改行は整える
     assert ass_events == [(10_000, "ASSのコメント 二行目"), (65_500, "後ろのコメント")]
+
+
+def test_comment_txt_requires_a_recording_start_and_skips_bad_timestamps():
+    parse = external_videos.parse_comment_txt
+    assert parse("[2021/04/22 23:59:55] 個人メモ")[0] == []
+    assert parse(COMMENT_TXT.replace("04月", "13月"))[0] == []
+    events, skipped = parse(COMMENT_TXT + "[2021/04/23 25:00:00] 不正\n[2021/04/22 23:59:49] 開始前\n")
+    assert events == [(5000, "こんばんは", "user_1"), (22000, "一行目 二行目🥲", "c:user_2")]
+    assert skipped == 2
+    events, _ = parse(COMMENT_TXT + (
+        "[2021/04/23 0:00:13] 本文（笑） (@Guest.3)\n"
+        "[2021/04/23 0:00:14] 括弧（補足）\n"
+        "[2021/04/23 0:00:15] IDなし\n"
+    ))
+    assert events[-3:] == [(23000, "本文（笑）", "Guest.3"), (24000, "括弧（補足）", None), (25000, "IDなし", None)]
+
+
+@pytest.mark.parametrize("mode", ["reference", "managed"])
+def test_same_stem_txt_import_preserves_comments_timing_and_original(env, mode):
+    service, engine, _recording, _profile, _thin, hdd = env
+    video = _video(hdd, "配信A（2021年04月22日23時59分50秒）.mp4")
+    txt = video.with_suffix(".TXT")
+    txt.write_text(COMMENT_TXT, encoding="utf-8-sig")
+    before = _sha(txt)
+    item = service.external.inspect(video, storage_mode=mode)
+    source = item["comment_source"]
+    assert (source["name"], source["kind"], source["count"], source["skipped"]) == (txt.name, "txt", 2, 0)
+    result = _import(service, video, mode)
+    sess, seg = _session(engine, result["session_id"])
+    with engine.connect() as connection:
+        rows = connection.execute(sa.select(comments).where(comments.c.session_id == sess.id).order_by(comments.c.id)).all()
+    assert [(r.recording_offset_ms, r.body, r.author_id, r.author_name) for r in rows] == [
+        (5000, "こんばんは", "user_1", None), (22000, "一行目 二行目🥲", "c:user_2", None),
+    ]
+    assert rows[1].posted_at == "2021-04-22T15:00:12+00:00"
+    ass = Path(_process(service, seg.id).ass_path).read_text(encoding="utf-8-sig")
+    assert "こんばんは (@user_1)" in ass and "二行目🥲 (@c:user_2)" in ass and "ライブURL" not in ass
+    service.external.remove(sess.id, mode="unregister" if mode == "reference" else "delete_copy")
+    assert _sha(txt) == before
+
+
+def test_txt_viewer_names_use_latest_non_anonymous_comment_on_same_service(env):
+    service, engine, _recording, _profile, _thin, hdd = env
+    with engine.begin() as conn:
+        for i, (uid, name, anonymous) in enumerate([
+            ("user_1", "旧表示名", False), ("USER_1", "視聴者A", False), ("user_1", "匿名コメント", True),
+            ("c:tw123", "共有IDの名前", False), ("c:user_2", "匿名の名前", True),
+        ]):
+            conn.execute(comments.insert().values(
+                session_id=NORMAL_SESSION, event_id=f"past-{i}", body="過去", author=name,
+                author_id=uid, author_name=name, is_anonymous=anonymous, received_at=f"2026-12-04T00:00:0{i}+00:00",
+            ))
+    video = _video(hdd)
+    video.with_suffix(".txt").write_text(COMMENT_TXT + "[2021/04/23 0:00:13] 匿名投稿（c:tw123）\n", encoding="utf-8")
+    session_id = _import(service, video, "reference")["session_id"]
+    with engine.connect() as conn:
+        rows = conn.execute(sa.select(comments).where(comments.c.session_id == session_id).order_by(comments.c.id)).all()
+    assert [(r.body, r.author_id, r.author_name, r.is_anonymous) for r in rows] == [
+        ("こんばんは", "user_1", "視聴者A", False), ("一行目 二行目🥲", "c:user_2", None, False),
+        ("匿名投稿", "c:tw123", None, True),
+    ]
+    client, _ = _client(service)
+    found = client.get("/search", params={"session_id": session_id, "author": "@user_1", "author_mode": "id_exact"})
+    assert "こんばんは" in found.text and "視聴者A" in found.text and "二行目" not in found.text
+    by_name = client.get("/search", params={"session_id": session_id, "author": "視聴者A", "author_mode": "name"})
+    assert "こんばんは" in by_name.text and "@user_1" in by_name.text
+    by_id = client.get("/search", params={"session_id": session_id, "author": "c:user_2", "author_mode": "id_exact"})
+    assert "二行目" in by_id.text and "@c:user_2" in by_id.text and "投稿者不明" not in by_id.text
+    timeline = client.get(f"/recordings/{session_id}/timeline?seg=all").text
+    assert "視聴者A" in timeline and "@c:user_2" in timeline and "共有IDの名前" not in timeline
+    seg = _session(engine, session_id)[1]
+    ass = Path(_process(service, seg.id).ass_path).read_text(encoding="utf-8-sig")
+    assert "こんばんは (視聴者A | @user_1)" in ass and "匿名投稿 (匿名コメント | @c:tw123)" in ass
+    for host in ("www.tiktok.com", "twitcasting.tv.invalid"):
+        other = _video(hdd, host + ".mp4")
+        other.with_suffix(".txt").write_text(COMMENT_TXT.replace("twitcasting.tv", host), encoding="utf-8")
+        other_id = _import(service, other, "reference")["session_id"]
+        with engine.connect() as conn:
+            assert conn.execute(sa.select(comments.c.author_name).where(
+                comments.c.session_id == other_id, comments.c.author_id == "user_1",
+            )).scalar_one() is None
+
+
+def test_comment_txt_selection_and_opt_out(env):
+    service, engine, _recording, _profile, _thin, hdd = env
+    video = _video(hdd)
+    txt = video.with_suffix(".txt")
+    txt.write_text("メモ", encoding="utf-8")
+    video.with_name(video.stem + "_other.txt").write_text(COMMENT_TXT, encoding="utf-8")
+    assert service.external.inspect(video, storage_mode="managed")["comment_source"] is None
+    txt.write_text(COMMENT_TXT, encoding="utf-8")
+    video.with_suffix(".ass").write_text(LIVERECORDER_ASS, encoding="utf-8")
+    assert service.external.inspect(video, storage_mode="managed")["comment_source"]["kind"] == "txt"
+    result = _import(service, video, "managed", import_comments=False)
+    assert _session(engine, result["session_id"])[0].comment_saved == 0
+    video.with_name(video.stem + "_comment.srt").write_text(COMMENT_SRT, encoding="utf-8")
+    assert service.external.inspect(video, storage_mode="managed")["comment_source"]["kind"] == "srt"
 
 
 # ------------------------------------------------------------------ T01/T02/T04 同じ処理経路・拡張ASS
@@ -578,6 +693,60 @@ def test_import_page_scan_and_import_api(env):
     assert sess.started_at == seg.started_at == "2021-04-22T17:44:16+00:00"
     # CSRFなしの変更は拒否される
     assert client.post("/api/v1/external-videos/scan", json={"folder": str(hdd), "recursive": True, "storage_mode": "reference"}).status_code in (401, 403)
+
+
+def test_scan_estimates_missing_times_only_on_request_and_imports_reviewed_value(env):
+    service, engine, _recording, _profile, _thin, hdd = env
+    client, headers = _client(service)
+    unknown = _video(hdd, "配信.mp4")
+    date_only = _video(hdd, "20200813.mp4")
+    midnight = _video(hdd, "2026-07-27 00_00.mp4")
+    exact = _video(hdd, "tiktok_@sample_20261118_014832_さぎょう_seg01.mp4")
+    dotted = _video(hdd, "2024-10-04 22.29.30.mp4")
+    dashed = _video(hdd, "tiktok_@sample_2026-11-08 23-13-11_720p_おはよう.mp4")
+    # JST 8月14日00:01:00.500 から2分0.5秒を引くと前日23:59。
+    modified = datetime(2020, 8, 13, 15, 1, 0, 500000, tzinfo=UTC).timestamp()
+    for path in (unknown, date_only, midnight, exact):
+        os.utime(path, (modified, modified))
+    probes = []
+    service.external.probe_fn = lambda path: probes.append(path) or 120_500
+    url = "/api/v1/external-videos/scan"
+    params = {"folder": str(hdd), "storage_mode": "managed"}
+    assert client.post(url, headers=headers, json={**params, "estimate_air_date": "false"}).status_code == 422
+    result = client.post(url, headers=headers, json=params).json()
+    items = {item["name"]: item for item in result["items"]}
+    assert not probes and items[unknown.name]["air_date"] is None
+    assert items[date_only.name]["air_date"] == "2020-08-13T00:00:00"
+    assert items[dotted.name]["air_date"] == "2024-10-04T22:29:30"
+    assert items[dashed.name]["air_date"] == "2026-11-08T23:13:11"
+    result = client.post(url, headers=headers, json={**params, "estimate_air_date": True}).json()
+    items = {item["name"]: item for item in result["items"]}
+    assert set(probes) == {unknown, date_only}
+    assert items[midnight.name]["air_date"] == "2026-07-27T00:00:00"
+    assert items[exact.name]["air_date"] == "2026-11-18T01:48:32"
+    for path in (unknown, date_only):
+        item = items[path.name]
+        assert item["air_date"] == "2020-08-13T23:59:00" and item["air_date_known"] and item["air_date_estimated"]
+    result = _import(service, unknown, "managed", air_date=items[unknown.name]["air_date"])
+    sess, seg = _session(engine, result["session_id"])
+    assert sess.started_at_known and sess.started_at == seg.started_at == "2020-08-13T14:59:00+00:00"
+    assert "2020-08-13" in Path(seg.path).parts
+
+
+def test_air_date_estimate_failure_keeps_filename_or_unknown(env):
+    service, _engine, _recording, _profile, _thin, hdd = env
+    _video(hdd, "20200813.mp4")
+    _video(hdd, "不明.mp4")
+
+    def unavailable(path):
+        if path.stem == "不明":
+            raise ValueError("no video")
+        return None
+
+    service.external.probe_fn = unavailable
+    result = service.external.scan(str(hdd), recursive=False, storage_mode="reference", estimate_air_date=True)
+    assert [i["air_date"] for i in result["items"]] == ["2020-08-13T00:00:00", None]
+    assert all(i["warnings"] and not i["air_date_estimated"] for i in result["items"])
 
 
 def test_air_date_seconds_without_override_and_manual_input(env):

@@ -3713,10 +3713,13 @@ class Web:
     async def api_external_scan(self, request: Request):
         body = await self.read_json(request)
         folder, recursive, mode = body.get("folder"), body.get("recursive", True), body.get("storage_mode")
-        if (set(body) - {"folder", "recursive", "storage_mode"} or type(folder) is not str or not folder
-                or len(folder) > 32767 or type(recursive) is not bool or type(mode) is not str):
+        estimate = body.get("estimate_air_date", False)
+        if (set(body) - {"folder", "recursive", "storage_mode", "estimate_air_date"} or type(folder) is not str or not folder
+                or len(folder) > 32767 or type(recursive) is not bool or type(mode) is not str or type(estimate) is not bool):
             raise Rejected(422, "取り込む動画のフォルダと保存方式を指定してください")
-        return await self._external_run(self.service.external.scan, folder, recursive=recursive, storage_mode=mode)
+        return await self._external_run(
+            self.service.external.scan, folder, recursive=recursive, storage_mode=mode, estimate_air_date=estimate,
+        )
 
     _EXTERNAL_ITEM_KEYS = {
         "path", "profile_id", "air_date", "air_date_unknown", "title", "comment_basis", "sync_offset_ms", "import_comments", "accept_collision",

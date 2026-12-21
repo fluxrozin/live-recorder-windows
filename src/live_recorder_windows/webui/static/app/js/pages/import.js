@@ -31,13 +31,17 @@ function profileSelect() {
 function renderRow(item, index) {
   const blocked = item.blockers.length > 0;
   const check = el("input", { type: "checkbox", checked: !blocked && !item.duplicates.length && !item.collision, disabled: blocked, "aria-label": `${item.name} を取り込む` });
-  const date = el("input", { class: "inp date", type: "text", value: (item.air_date || "").replace(/T00:00(:00)?$/, "").replace("T", " "), placeholder: "日付不明（例 2026-12-20）", "aria-label": "配信日（空欄で日付不明）", disabled: blocked });
+  const candidate = (item.air_date || "").replace("T", " ");
+  const date = el("input", { class: "inp date", type: "text", value: item.air_date_has_time ? candidate : candidate.slice(0, 10), placeholder: "日付不明（例 2026-12-20）", "aria-label": "配信日（空欄で日付不明）", disabled: blocked });
   const profile = profileSelect();
   profile.disabled = blocked;
   const meta = el("div", { class: "imp-meta" },
     el("label", {}, "配信日", date), el("label", {}, "配信者", profile),
     el("span", { class: "num", text: size(item.size) }));
   const notes = el("ul", { class: "imp-notes" });
+  if (item.air_date_estimated) {
+    notes.append(el("li", { text: `更新日時から録画時間を引いた推定値は ${candidate} です。` }));
+  }
   let basis = null;
   let offset = null;
   let importComments = null;
@@ -97,10 +101,15 @@ function summarize() {
 async function scan(button) {
   const folder = $("#imp-folder").value.trim();
   if (!folder) { $("#imp-scan-note").textContent = "フォルダを指定してください"; return; }
-  state.mode = document.querySelector('input[name="imp-mode"]:checked').value;
-  $("#imp-scan-note").textContent = "動画を探しています…";
-  const result = await running(button, () => api("POST", "/api/v1/external-videos/scan", { folder, recursive: $("#imp-recursive").checked, storage_mode: state.mode }, 300000));
+  const mode = document.querySelector('input[name="imp-mode"]:checked').value;
+  const estimate = $("#imp-estimate").checked;
+  $("#imp-list-step").hidden = true;
+  $("#imp-scan-note").textContent = estimate ? "動画を探して録画時間を確認しています…" : "動画を探しています…";
+  const result = await running(button, () => api("POST", "/api/v1/external-videos/scan", {
+    folder, recursive: $("#imp-recursive").checked, storage_mode: mode, estimate_air_date: estimate,
+  }, 300000));
   if (!result?.ok) { $("#imp-scan-note").textContent = errorText(result, "動画を探せませんでした"); return; }
+  state.mode = mode;
   state.items = result.json.items;
   const rows = $("#imp-rows");
   rows.replaceChildren(...state.items.map((item, index) => renderRow(item, index)));
