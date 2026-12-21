@@ -841,12 +841,10 @@ class ExternalVideos:
             return "配信者または字幕世代が一致しません"
         return None
 
-    def cancel_regeneration(self, profile_id: str) -> dict:
-        """配信者の一括再生成のうち、まだ始まっていない（待機中の）区間だけを取り消す。実行中は通常の中止に従う。"""
+    def _active_regeneration(self, profile_id: str) -> list:
+        """配信者の通常録画・外部動画のうち、待機中・生成中の拡張ASS（区間ID・状態）。"""
         with self.engine.connect() as connection:
-            if connection.scalar(sa.select(speaker_profiles.c.id).where(speaker_profiles.c.id == profile_id)) is None:
-                raise ExternalVideoError(404, "配信者が見つかりません")
-            rows = connection.execute(
+            return connection.execute(
                 sa.select(segments.c.id, segments.c.ass_state)
                 .select_from(
                     segments.join(sessions, segments.c.session_id == sessions.c.id)
@@ -862,6 +860,17 @@ class ExternalVideos:
                     ),
                 )
             ).all()
+
+    def pending_regeneration_count(self, profile_id: str) -> int:
+        """取消の対象になる待機中の区間数（パネルの取消ボタンの有効・無効に使う）。"""
+        return sum(1 for row in self._active_regeneration(profile_id) if row.ass_state == "pending")
+
+    def cancel_regeneration(self, profile_id: str) -> dict:
+        """配信者の一括再生成のうち、まだ始まっていない（待機中の）区間だけを取り消す。実行中は通常の中止に従う。"""
+        with self.engine.connect() as connection:
+            if connection.scalar(sa.select(speaker_profiles.c.id).where(speaker_profiles.c.id == profile_id)) is None:
+                raise ExternalVideoError(404, "配信者が見つかりません")
+        rows = self._active_regeneration(profile_id)
         cancelled = sum(1 for row in rows if row.ass_state == "pending" and self.subtitles.cancel_pending_extended_ass(row.id))
         running = sum(1 for row in rows if row.ass_state == "running")
         self._notify()

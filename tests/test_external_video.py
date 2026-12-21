@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta
@@ -751,3 +752,38 @@ def test_profile_panel_lists_external_videos_with_origin_tag(env):
     client, _headers = _client(service)
     html = client.get(f"/partials/streamers/profiles/{profile}/panel").text
     assert f"/recordings/{result['session_id']}" in html and "外部動画" in html
+    assert 'data-profile-regen-cancel' in html and re.search(r'data-profile-regen-cancel="[^"]*"\s+disabled', html)  # 待機中が無ければ取消は無効
+    seg = _session(service.engine, result['session_id'])[1]
+    with service.engine.begin() as connection:
+        connection.execute(segments.update().where(segments.c.id == seg.id).values(ass_state='pending', ass_attempt_kind='extended'))
+    assert not re.search(r'data-profile-regen-cancel="[^"]*"\s+disabled', client.get(f'/partials/streamers/profiles/{profile}/panel').text)
+
+
+def test_regeneration_plan_counts_normal_recordings_of_the_profile(env):
+    service, engine, _recording, profile, _thin, hdd = env
+    with engine.connect() as connection:
+        session_id = connection.scalar(sa.select(segments.c.session_id).where(segments.c.id == SEGMENT))
+        broadcast_id = connection.scalar(sa.select(sessions.c.broadcast_id).where(sessions.c.id == session_id))
+        streamer_id = connection.scalar(sa.select(streamers.c.id).where(streamers.c.speaker_profile_id == profile))
+    # 試験データの組み方：既定の通常録画は別の配信者のものなので、配信者プロファイルに結び付いた配信者へ付け替える
+    with engine.begin() as connection:
+        connection.execute(broadcasts.update().where(broadcasts.c.id == broadcast_id).values(streamer_id=streamer_id))
+        connection.execute(segments.update().where(segments.c.id == SEGMENT).values(
+            speech_state="completed", speech_cue_count=5, ass_state="completed", ass_attempt_kind="standard"))
+    external = _import(service, _video(hdd), "reference", profile_id=profile)
+    _process(service, _session(engine, external["session_id"])[1].id)
+    plan = service.external.regeneration_plan(profile, "standard_only")
+    counted = {t["segment_id"]: "target" for t in plan["targets"]} | {e["segment_id"]: e["reason"] for e in plan["excluded"]}
+    assert SEGMENT in counted and counted[SEGMENT]  # 通常録画も対象か除外（理由つき）に必ず数える
+    assert counted[SEGMENT] != "target"  # 標準ASSの実体が無いので、理由つきの除外になる
+    # 動画と標準ASSの実体がそろえば、通常録画も対象に入る
+    video = _video(hdd, "recording.mp4")
+    volume_id, file_id = external_videos.file_identity(video)
+    ass = hdd / "recording.ass"
+    ass.write_text("[Script Info]\n", encoding="utf-8")
+    with engine.begin() as connection:
+        connection.execute(segments.update().where(segments.c.id == SEGMENT).values(
+            path=str(video), volume_id=str(volume_id), file_id=str(file_id), ass_kind="standard", ass_path=str(ass)))
+    after = service.external.regeneration_plan(profile, "standard_only")
+    assert SEGMENT in {t["segment_id"] for t in after["targets"]}
+    assert {t["origin"] for t in plan["targets"] + plan["excluded"]} >= {"external", "recording"}

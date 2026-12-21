@@ -328,6 +328,6 @@ def profile_panel(web, profile_id: str, *, selected: int | None = None) -> dict 
                   "recordings": p["recording_count"], "speech": web.hms(p["speech_ms"], ms=True),
                   "needs_samples": not p["status"]["total"] or p["status"]["state"] == "building",
                   "map": voice_map(web, p) if p["status"]["total"] else None},
-        "samples": samples, "sample_head": PANEL_SAMPLE_HEAD,
+        "samples": samples, "sample_head": PANEL_SAMPLE_HEAD, "regen_pending": web.service.external.pending_regeneration_count(p["id"]),
         "delete": {"accounts": len(accounts), "recordings": total["sessions"] or 0, "samples": p["status"]["total"]},
     }
