@@ -10,7 +10,7 @@
 <h2 class="sr-only">{{ info|who(true) }}（{{ info.platform|svc }}）のコメント</h2>
 {% if rows %}
 <ol class="rows" aria-label="コメント">{% for c in rows %}
-  <li class="lr rd" data-key="c{{ c.id }}"><span class="t num" title="{{ (c.posted_at or c.received_at)|dtms }}{% if not c.posted_at %}（受信時刻・投稿時刻不明）{% endif %}">{{ (c.posted_at or c.received_at)|dt("%H:%M:%S") }}</span><span class="tx"><span class="k">コメント</span>{{ c.body }}{{ au(c, true) }}</span></li>{% endfor %}
+  <li class="lr rd" data-key="c{{ c.id }}">{% if info.comment_state == "unsynced" %}<span class="t num" title="同期未確定：取り込んだ元の時刻（動画に重ねる時刻は未確定）">{{ (c.recording_offset_ms or 0)|cue }}</span>{% else %}<span class="t num" title="{{ (c.posted_at or c.received_at)|dtms }}{% if not c.posted_at %}（受信時刻・投稿時刻不明）{% endif %}">{{ (c.posted_at or c.received_at)|dt("%H:%M:%S") }}</span>{% endif %}<span class="tx"><span class="k">コメント</span>{{ c.body }}{{ au(c, true) }}</span></li>{% endfor %}
 </ol>
 {{ ui.pager(tl, lmq, page, pages, total, size) }}
 {% elif page > pages %}<div class="empty"><b>このページにはコメントがありません</b><a class="btn sm" href="{{ tl }}?{{ qs(lmq, page=pages) }}">最後のページを表示</a></div>

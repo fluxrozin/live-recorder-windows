@@ -141,7 +141,7 @@ EXTENDED_ASS_LABEL = {
     "partial": "部分結果", "failed": "失敗", "blocked": "保留", None: "未生成",
 }
 COMMENT_LABEL = {"complete": "収集完了", "partial": "一部のみ", "failed": "収集失敗", "active": "収集中", "restricted": "アクセス制限",
-                 "changed_broadcast": "配信変更"}
+                 "changed_broadcast": "配信変更", "unsynced": "同期未確定"}
 # 録画一覧・詳細・タイムラインで共通の、区間ごとのコメントの処理状態。
 COMMENT_SEGMENT_LABEL = {
     "active": "収集中", "assigned": "完了", "empty": "対象なし", "failed": "収集失敗", "partial": "一部のみ",
@@ -727,6 +727,9 @@ def _segment_breakdown(numbers: list[int], states: list[str | None], key: str, k
 def _history_comment(row: dict, cell: dict, states: list[str]) -> dict:
     """確定動画がない間も、セッションの収集状態と確定欠損を表示する。"""
     state = row.get("comment_state")
+    if row.get("origin") == "external" and state == "unsynced":
+        # 取り込んだコメントの時刻の基準が未確定（通常録画の「同期不能」とは別。利用者が確定すると解消する）
+        return {"cls": "part", "text": COMMENT_LABEL["unsynced"]}
     if not states and state:
         if state in COMMENT_DONE_STATES:
             cell = {"cls": "ok", "text": "収集完了"} if row.get("comments") else {"cls": "none", "text": "対象なし"}
@@ -2231,11 +2234,18 @@ class Web:
             return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
         with engine.connect() as connection:
+            # 外部動画は配信（broadcasts）を持たない。名称は取り込み時のタイトル、サービスは「外部動画」として扱う。
             info = connection.execute(sa.select(
-                broadcasts.c.platform, broadcasts.c.account, sessions.c.started_at, sessions.c.comment_state,
-            ).select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)).where(sessions.c.id == session_id)).first()
+                sa.func.coalesce(broadcasts.c.platform, "外部動画").label("platform"),
+                sa.func.coalesce(broadcasts.c.account, sessions.c.external_title, "外部動画").label("account"),
+                sessions.c.started_at, sessions.c.comment_state, sessions.c.origin,
+            ).select_from(sessions.outerjoin(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)).where(sessions.c.id == session_id)).first()
             if info is None:
                 return None
+            if info.comment_state == "unsynced":
+                # 同期未確定のコメントは時刻が確定していない（内部は1970年の印）。取り込んだ元の時刻の順に並べる。
+                ord_cols = (comments.c.recording_offset_ms.asc(), comments.c.id.asc()) if order == "asc" else (comments.c.recording_offset_ms.desc(), comments.c.id.desc())
+                date_conditions = []
             base = sa.select(comments).where(comments.c.session_id == session_id)
             cnt = sa.select(sa.func.count()).select_from(comments).where(comments.c.session_id == session_id)
             if filters["q"]:
@@ -2283,14 +2293,15 @@ class Web:
         def _esc(val: str) -> str:
             return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
-        joined = comments.join(sessions, comments.c.session_id == sessions.c.id).join(
+        joined = comments.join(sessions, comments.c.session_id == sessions.c.id).outerjoin(
             broadcasts, sessions.c.broadcast_id == broadcasts.c.id,
         )
         columns = sa.select(
             comments.c.id, comments.c.session_id, comments.c.posted_at, comments.c.received_at,
             comments.c.author, comments.c.author_id, comments.c.author_name, comments.c.is_anonymous,
-            comments.c.anonymous_number, comments.c.body,
-            broadcasts.c.platform, broadcasts.c.account,
+            comments.c.anonymous_number, comments.c.body, comments.c.recording_offset_ms, sessions.c.comment_state,
+            sa.func.coalesce(broadcasts.c.platform, "外部動画").label("platform"),
+            sa.func.coalesce(broadcasts.c.account, sessions.c.external_title, "外部動画").label("account"),
         ).select_from(joined)
         counted = sa.select(sa.func.count()).select_from(joined)
         conds = []

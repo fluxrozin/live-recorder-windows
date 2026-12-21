@@ -927,3 +927,26 @@ def test_orphan_report_lists_leftovers_without_deleting(env):
     assert kinds[".abc.part"] == "part" and kinds["stray.mp4"] == "unregistered_copy"
     assert part.exists() and stray.exists()  # 報告だけで消さない
     assert len(kinds) == 2  # 登録済みのコピーは報告しない
+
+
+def test_external_comments_appear_in_timeline_and_search_and_unsynced_is_separated(env):
+    service, engine, _recording, _profile, _thin, hdd = env
+    client, _headers = _client(service)
+    (hdd / "2026-12-20_配信A_comment.srt").write_text(COMMENT_SRT, encoding="utf-8")
+    synced = _import(service, _video(hdd), "reference", comment_basis="video")["session_id"]
+    page = client.get(f"/recordings/{synced}/timeline?seg=all")
+    assert page.status_code == 200 and "こんにちは" in page.text
+    found = client.get("/search?q=こんにちは")
+    assert found.status_code == 200 and "こんにちは" in found.text and synced in found.text
+    assert "1970" not in page.text and "1970" not in found.text
+    # 同期未確定：1970年の時刻で出さず、「同期未確定」として分ける
+    other = hdd / "other"
+    other.mkdir()
+    (other / "2026-12-19_配信B_comment.srt").write_text(COMMENT_SRT.replace("こんにちは", "未確定の挨拶"), encoding="utf-8")
+    unsynced = _import(service, _video(other, "2026-12-19_配信B.mp4", b"b"), "reference", comment_basis="unsynced")["session_id"]
+    page = client.get(f"/recordings/{unsynced}/timeline?seg=all")
+    assert page.status_code == 200 and "未確定の挨拶" in page.text and "1970" not in page.text and "同期未確定" in page.text
+    found = client.get("/search?q=未確定の挨拶")
+    assert found.status_code == 200 and "同期未確定" in found.text and "1970" not in found.text
+    listing = client.get("/recordings?origin=external")
+    assert "同期未確定" in listing.text and "同期不能" not in listing.text

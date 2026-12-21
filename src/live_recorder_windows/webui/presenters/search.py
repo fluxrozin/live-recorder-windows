@@ -31,6 +31,14 @@ def _hit(web, c, placements: dict) -> dict:
             "platform": c["platform"], "account": c["account"], "where": "",
         }
     at = c.posted_at or c.received_at
+    if getattr(c, "comment_state", None) == "unsynced":
+        # 同期未確定の外部動画のコメント：時刻は確定していない（内部は1970年の印）ので、取り込んだ元の時刻を示して分ける
+        return {
+            "kind": "comment", "key": f"c{c.id}", "session_id": c.session_id, "where": "同期未確定",
+            "pos": web.cue_clock(c.recording_offset_ms or 0), "when": "同期未確定（取り込んだ元の時刻）",
+            "href": f"/recordings/{c.session_id}/timeline?seg=all", "body": c.body or "", "author": _author(c),
+            "platform": c.platform, "account": c.account,
+        }
     place = placements.get(c.id)
     if place and place.in_file:
         href = f"/recordings/{c.session_id}/timeline?seg={place.segment_id}&at={place.start_ms}#at"
@@ -55,8 +63,8 @@ def model(web, request) -> dict:
     if ids:
         with web.service.engine.connect() as connection:
             for row in connection.execute(sa.select(
-                sessions.c.id, sessions.c.started_at, broadcasts.c.title,
-            ).select_from(sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)).where(sessions.c.id.in_(ids))):
+                sessions.c.id, sessions.c.started_at, sa.func.coalesce(broadcasts.c.title, sessions.c.external_title).label("title"),
+            ).select_from(sessions.outerjoin(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)).where(sessions.c.id.in_(ids))):
                 info[row.id] = row
     names = display_names(web)
     groups: list[dict] = []

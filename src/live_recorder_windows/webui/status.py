@@ -26,7 +26,7 @@ ASS_LABEL = {
 }
 COMMENT_LABEL = {
     "complete": "収集完了", "partial": "一部のみ", "failed": "収集失敗", "active": "収集中",
-    "restricted": "アクセス制限", "changed_broadcast": "配信変更",
+    "restricted": "アクセス制限", "changed_broadcast": "配信変更", "unsynced": "同期未確定",
 }
 COMMENT_SEGMENT_LABEL = {
     "active": "収集中", "assigned": "完了", "empty": "対象なし", "failed": "収集失敗", "partial": "一部のみ",
@@ -192,6 +192,9 @@ def _breakdown(numbers, states, key, kinds=None) -> str:
 def _comment_state(row: dict, cell: dict, states: list) -> dict:
     """確定動画がない間も、セッションの収集状態と確定欠損を示す。"""
     state = row.get("comment_state")
+    if row.get("origin") == "external" and state == "unsynced":
+        # 取り込んだコメントの時刻の基準が未確定（通常録画の「同期不能」とは別。利用者が確定すると解消する）
+        return {"code": "part", "label": COMMENT_LABEL["unsynced"], "waiting": False}
     if not states and state:
         if state in COMMENT_DONE_STATES:
             cell = ({"code": "ok", "label": "収集完了", "waiting": False} if row.get("comments")

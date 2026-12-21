@@ -663,7 +663,7 @@ class ExternalVideos:
                     target = checked_local_path(Path(raw))
                     # 管理コピーの削除は、録画ルートと外部動画用ディレクトリの配下に限る（記録が壊れていても範囲外は消さない）
                     area = managed_root if path_col == "path" else root
-                    if not _is_within(target, area):
+                    if sess.storage_mode == STORAGE_MANAGED and not _is_within(target, area):
                         raise ExternalVideoError(409, f"管理領域の外にあるため削除しません: {target.name}")
                     if not volume_mounted(target):
                         raise ExternalVideoError(
