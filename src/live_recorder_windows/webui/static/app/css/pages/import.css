@@ -12,7 +12,7 @@
 .imp-row .imp-name { font-weight: 600; overflow-wrap: anywhere; }
 .imp-row .imp-meta { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; grid-column: 2; }
 .imp-row .imp-meta label { display: inline-flex; gap: 6px; align-items: center; }
-.imp-row .inp.date { width: 11rem; }
+.imp-row .inp.date { width: 13rem; }
 .imp-row .inp.offset { width: 6rem; }
 .imp-notes { grid-column: 2; margin: 0; padding-left: 1.2em; font-size: 0.875rem; }
 .imp-notes .warn { color: var(--warn, #8a5a00); }
@@ -24,4 +24,7 @@
 .imp, .imp-step, .imp-rows, .imp-results, .imp-rows > li, .imp-results > li, .imp-row { min-width: 0; max-width: 100%; }
 .imp-notes, .imp-row .imp-name, .imp-results li, .imp-mode label { overflow-wrap: anywhere; }
 .imp-row { grid-template-columns: auto minmax(0, 1fr); }
-@media (max-width: 560px) { .imp-row .inp.date { width: 9rem; } .imp-row .sel { max-width: 100%; } }
+@media (max-width: 560px) {
+  .imp-row .imp-meta label { max-width: 100%; flex-wrap: wrap; }
+  .imp-row .inp.date, .imp-row .sel { max-width: 100%; }
+}

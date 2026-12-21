@@ -70,6 +70,10 @@ _AIR_DATE = re.compile(
     r"(?<!\d)(20\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])"
     r"(?:[ T_-]?([01]\d|2[0-3])([0-5]\d)(?:([0-5]\d))?)?(?!\d)"
 )
+_JAPANESE_AIR_DATE = re.compile(
+    r"(?<!\d)(20\d{2})年(\d{1,2})月(\d{1,2})日"
+    r"(?:\s*(\d{1,2})時(\d{1,2})分(?:(\d{1,2})秒)?)?"
+)
 _SRT_TIME = re.compile(
     r"(\d{1,3}):([0-5]\d):([0-5]\d)[,.](\d{1,3})\s*-->\s*(\d{1,3}):([0-5]\d):([0-5]\d)[,.](\d{1,3})"
 )
@@ -89,7 +93,7 @@ class ExternalVideoError(Exception):
 # ------------------------------------------------------------------ 純粋関数（日付・コメント解析）
 def parse_air_date(name: str, zone: ZoneInfo) -> datetime | None:
     """ファイル名の日付から配信日時（UTC）を返す。更新日時は使わない。日付だけなら現地 00:00。"""
-    match = _AIR_DATE.search(name)
+    match = _AIR_DATE.search(name) or _JAPANESE_AIR_DATE.search(name)
     if match is None:
         return None
     year, month, day, hour, minute, second = match.groups()
@@ -101,14 +105,14 @@ def parse_air_date(name: str, zone: ZoneInfo) -> datetime | None:
 
 
 def parse_user_date(value: str, zone: ZoneInfo) -> datetime:
-    """利用者が入力した配信日時（YYYY-MM-DD または YYYY-MM-DDTHH:MM）。"""
+    """配信日と任意の時刻（分または秒まで）を表示タイムゾーンからUTCに変換する。"""
     text = (value or "").strip()
-    for pattern in ("%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+    for pattern in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
         try:
             return datetime.strptime(text, pattern).replace(tzinfo=zone).astimezone(UTC)
         except ValueError:
             continue
-    raise ExternalVideoError(422, "配信日の形式が不正です（例：2026-12-20）")
+    raise ExternalVideoError(422, "配信日の形式が不正です（例：2026-12-20 または 2026-12-20 13:57:13）")
 
 
 def read_text_file(path: Path) -> tuple[str, str | None]:
@@ -284,7 +288,7 @@ class ExternalVideos:
             item["blockers"].append("動画が空です")
         parsed = parse_air_date(path.stem, zone)
         if parsed is not None:
-            item["air_date"] = parsed.astimezone(zone).strftime("%Y-%m-%dT%H:%M")
+            item["air_date"] = parsed.astimezone(zone).strftime("%Y-%m-%dT%H:%M:%S")
             item["air_date_known"] = True
         else:
             item["warnings"].append("配信日がファイル名から分かりません（日付不明として取り込みます。更新日時は使いません）")

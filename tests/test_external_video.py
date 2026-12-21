@@ -143,6 +143,11 @@ def test_air_date_comes_from_the_file_name_only():
     zone = ZoneInfo("Asia/Tokyo")
     assert parse_air_date("2026-12-20_配信A", zone).astimezone(zone).strftime("%Y-%m-%d %H:%M") == "2026-12-20 00:00"
     assert parse_air_date("20261220_2105_配信A", zone).astimezone(zone).strftime("%H:%M") == "21:05"
+    assert parse_air_date("配信A（2021年04月22日13時57分13秒）", zone) == datetime(2021, 4, 22, 13, 57, 13, tzinfo=zone)
+    assert parse_air_date("2024年2月29日 配信B", zone) == datetime(2024, 2, 29, tzinfo=zone)
+    assert parse_air_date("配信C 2021年4月3日 2時5分", zone) == datetime(2021, 4, 3, 2, 5, tzinfo=zone)
+    assert parse_air_date("2021年2月29日", zone) is None
+    assert parse_air_date("2021年4月3日25時12分", zone) is None
     assert parse_air_date("配信A_最終回", zone) is None
     assert parse_air_date("1234567890123", zone) is None  # 数字の羅列を日付と誤認しない
 
@@ -540,6 +545,7 @@ def test_import_page_scan_and_import_api(env):
     sub = hdd / "sub"
     sub.mkdir()
     _video(sub, "配信日不明.mp4", b"x")
+    dated = _video(sub, "配信B（2021年04月23日02時44分16秒）.mp4")
     (hdd / "2026-12-20_配信A_comment.srt").write_text(COMMENT_SRT, encoding="utf-8")
     shallow = client.post("/api/v1/external-videos/scan", headers=headers, json={
         "folder": str(hdd), "recursive": False, "storage_mode": "reference",
@@ -549,7 +555,8 @@ def test_import_page_scan_and_import_api(env):
         "folder": str(hdd), "recursive": True, "storage_mode": "reference",
     }).json()
     names = {i["name"]: i for i in scanned["items"]}
-    assert set(names) == {"2026-12-20_配信A.mp4", "配信日不明.mp4"}
+    assert set(names) == {"2026-12-20_配信A.mp4", "配信日不明.mp4", dated.name}
+    assert names[dated.name]["air_date_known"] and names[dated.name]["air_date"] == "2021-04-23T02:44:16"
     assert names["配信日不明.mp4"]["air_date"] is None and names["2026-12-20_配信A.mp4"]["comment_source"]["count"] == 2
     # 画面の値は信用せず、既定の外の項目・不正な型は拒否する
     bad = client.post("/api/v1/external-videos/import", headers=headers, json={
@@ -558,14 +565,32 @@ def test_import_page_scan_and_import_api(env):
     assert bad.status_code == 422
     started = client.post("/api/v1/external-videos/import", headers=headers, json={
         "storage_mode": "reference",
-        "items": [{"path": names["2026-12-20_配信A.mp4"]["path"], "profile_id": profile}],
+        "items": [
+            {"path": names["2026-12-20_配信A.mp4"]["path"], "profile_id": profile},
+            {"path": str(dated), "air_date": names[dated.name]["air_date"]},
+        ],
     })
     assert started.status_code == 202
     service.external.wait_idle()
     status = client.get("/api/v1/external-videos/import").json()
     assert status["state"] == "completed" and status["results"][0]["state"] == "done"
+    sess, seg = _session(engine, status["results"][1]["session_id"])
+    assert sess.started_at == seg.started_at == "2021-04-22T17:44:16+00:00"
     # CSRFなしの変更は拒否される
     assert client.post("/api/v1/external-videos/scan", json={"folder": str(hdd), "recursive": True, "storage_mode": "reference"}).status_code in (401, 403)
+
+
+def test_air_date_seconds_without_override_and_manual_input(env):
+    service, engine, _recording, _profile, _thin, hdd = env
+    video = _video(hdd, "20210422_135713_配信A.mp4")
+    result = _import(service, video, "reference")
+    sess, seg = _session(engine, result["session_id"])
+    assert sess.started_at == seg.started_at == "2021-04-22T04:57:13+00:00"
+    zone = service.external.zone()
+    for value, second in (("2021-04-22 13:57:13", 13), ("2021-04-22T13:57", 0), ("2021-04-22 13:57", 0)):
+        assert external_videos.parse_user_date(value, zone) == datetime(2021, 4, 22, 13, 57, second, tzinfo=zone)
+    with pytest.raises(external_videos.ExternalVideoError):
+        external_videos.parse_user_date("2021-04-22T13:57:60", zone)
 
 
 def test_recordings_list_filters_and_unknown_date(env):
