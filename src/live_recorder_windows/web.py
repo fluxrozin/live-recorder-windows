@@ -2944,6 +2944,7 @@ class Web:
             new_root = configured_path(merged["paths"]["recording_root"])
             self.recorder.recording = new_root
             self.service.reconciler.recording_root = new_root
+            self.service.external.recording_root = new_root  # 以降の管理コピーの取り込み先も新しい保存先に追従させる
             self.service.recording_ready = self.service.target.media_ready(self.service.settings, new_root)
             self.recorder.ready_media = self.service.recording_ready
         if "logging.log_level" in values:

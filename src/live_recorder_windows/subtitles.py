@@ -1970,31 +1970,33 @@ class SubtitlePipeline:
                 except SubtitleStopping:
                     return  # 公開済みの標準版を維持する。
 
-    def _queue_auto_extended_ass(self, seg_id, generation):
-        """文字起こし直後の標準版を残し、照合可能な区間だけを既存の拡張ASSキューへ送る。"""
+    def _queue_auto_extended_ass(self, seg_id, generation) -> str | None:
+        """文字起こし直後の標準版を残し、照合可能な区間だけを既存の拡張ASSキューへ送る。
+        送れなかったときはその理由（利用者に示せる文）を返し、待機にしたときは None を返す。"""
         if not generation or self._stop.is_set() or (self.migration_running and self.migration_running()):
-            return
+            return "字幕の処理を停止中か、保存先の移行中のため、拡張ASSは自動では作っていません"
         voice = self.voices.segment_state(seg_id)
         if voice["status"]["state"] != "ready" or generation != voice["generation"]:
-            return
+            return "配信者の声のプロファイルで照合できる状態ではないため、拡張ASSは自動では作っていません"
         with self.engine.connect() as connection:
             session_id = connection.scalar(sa.select(segments.c.session_id).where(segments.c.id == seg_id))
         if not session_id:
-            return
+            return "録画区間が見つかりません"
         with self._session_lock(session_id):
             if self._archive_deletion_recorded(session_id):
-                return
+                return "アーカイブの削除処理が始まっているため、拡張ASSは作っていません"
             with self._submission_transaction() as connection:
                 held = connection.execute(
                     sa.select(sessions.c.origin, sessions.c.comment_state).where(sessions.c.id == session_id)
                 ).first()
                 if held is not None and held.origin == "external" and held.comment_state == "unsynced":
-                    return  # 同期未確定のコメントがある外部動画は、確定するまで拡張ASSの自動生成を保留する（コメントが入らない版を公開しない）
+                    # 同期未確定のコメントがある外部動画は、確定するまで拡張ASSの自動生成を保留する（コメントが入らない版を公開しない）。確定時に再開する
+                    return "コメントの同期が未確定のため、拡張ASSの自動生成を保留しています"
                 seg = connection.execute(sa.select(segments).where(segments.c.id == seg_id)).first()
                 if (not seg or seg.state != "valid" or seg.speech_state != "completed" or not seg.speech_cue_count
                         or speech_generation(seg) != generation or seg.ass_attempt_kind != "standard"
                         or seg.ass_kind != "standard" or not seg.ass_path or seg.ass_state not in ("completed", "partial")):
-                    return
+                    return "標準ASSが完成していない、または発話が無いため、拡張ASSは自動では作っていません"
                 snapshot = self._extended_ass_snapshot(seg, generation, [], [])
                 now = datetime.now(UTC).isoformat()
                 snapshot.update(selection_mode="auto", requested_at=now, profile_id=voice["profile_id"],
@@ -2005,7 +2007,17 @@ class SubtitlePipeline:
                     ass_allow_partial_overwrite=False, ass_duration_ms=None, ass_error=None,
                 ))
             self._enqueue("extended_ass", seg_id)
+        return None
 
+    def resume_auto_extended_ass(self, seg_id: str) -> str | None:
+        """保留していた自動の拡張ASSを再開する（外部動画のコメント同期の確定後）。待機にしたら None、できなければ理由を返す。"""
+        with self.engine.connect() as connection:
+            seg = connection.execute(sa.select(segments).where(segments.c.id == seg_id)).first()
+        if seg is None:
+            return "録画区間が見つかりません"
+        if self.voices is None:
+            return "声のプロファイルを使えないため、拡張ASSは自動では作っていません"
+        return self._queue_auto_extended_ass(seg_id, speech_generation(seg))
     def _note_legacy_hold(self, session_id: str, seg_id: str, kind: str) -> None:
         """旧ASSの片付け待ちで生成を始められないとき、理由を区間に残す（状態は変えない）。"""
         message = subtitle_hold_message(self.engine, session_id, "")

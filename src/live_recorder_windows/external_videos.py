@@ -610,7 +610,7 @@ class ExternalVideos:
         if not managed_root.is_dir():
             return []
         with self.engine.connect() as connection:
-            known = {str(Path(raw)) for raw in connection.scalars(
+            known = {_resolved(raw) for raw in connection.scalars(
                 sa.select(segments.c.path).select_from(segments.join(sessions, segments.c.session_id == sessions.c.id))
                 .where(sessions.c.origin == EXTERNAL_ORIGIN, segments.c.path.is_not(None))
             )}
@@ -620,7 +620,7 @@ class ExternalVideos:
                 path = Path(current) / name
                 if name.endswith(".part"):
                     found.append({"path": str(path), "kind": "part"})
-                elif path.suffix.lower() in VIDEO_EXTENSIONS and str(path) not in known:
+                elif path.suffix.lower() in VIDEO_EXTENSIONS and _resolved(path) not in known:
                     found.append({"path": str(path), "kind": "unregistered_copy"})
         for item in found:
             logger.warning("external managed leftover (not deleted): kind=%s path=%s", item["kind"], item["path"])
@@ -655,18 +655,22 @@ class ExternalVideos:
             elif keep_subtitles:
                 columns = []
             targets: list[tuple[Path, tuple[int, int]]] = []
-            root = checked_local_path(self.recording_root)
-            managed_root = root / MANAGED_DIRECTORY
             for seg in segs:
+                # 管理コピーの削除範囲は、取り込み時の構造 `<保存先>/external/<配信者>/<日付>/<動画>` から区間ごとに決める。
+                # 保存先を変更しても旧保存先の管理コピーを消せる。構造に合わない記録や所有世代が合わないファイルは消さない。
+                managed_root = root = None
+                if sess.storage_mode == STORAGE_MANAGED:
+                    managed_root, root = self._managed_areas(seg)
                 for path_col, vol_col, fid_col in columns:
                     raw = getattr(seg, path_col)
                     if not raw:
                         continue
                     target = checked_local_path(Path(raw))
-                    # 管理コピーの削除は、録画ルートと外部動画用ディレクトリの配下に限る（記録が壊れていても範囲外は消さない）
-                    area = managed_root if path_col == "path" else root
-                    if sess.storage_mode == STORAGE_MANAGED and not _is_within(target, area):
-                        raise ExternalVideoError(409, f"管理領域の外にあるため削除しません: {target.name}")
+                    # 参照の生成字幕は原本の隣にあるため、範囲の確認は管理コピーだけに適用する
+                    if sess.storage_mode == STORAGE_MANAGED:
+                        area = managed_root if path_col == "path" else root
+                        if not _is_within(target, area):
+                            raise ExternalVideoError(409, f"管理領域の外にあるため削除しません: {target.name}")
                     if not volume_mounted(target):
                         raise ExternalVideoError(
                             409, f"保存先のドライブ（{target.anchor or str(target.parent)}）に接続できないため、削除できません。"
@@ -702,6 +706,18 @@ class ExternalVideos:
                     _rmdir_if_empty(target.parent.parent)
         self._notify()
         return {"session_id": session_id, "removed_files": removed, "mode": mode, "deleted": True}
+
+    @staticmethod
+    def _managed_areas(seg) -> tuple[Path, Path]:
+        """管理コピーの動画の位置から、外部動画用ディレクトリと、その保存先を求める（構造が合わなければ409）。"""
+        raw = getattr(seg, "path", None)
+        if not raw:
+            raise ExternalVideoError(409, "管理コピーの場所が記録されていないため削除しません")
+        video = checked_local_path(Path(raw))
+        managed_root = video.parent.parent.parent
+        if managed_root.name != MANAGED_DIRECTORY or managed_root.parent == managed_root:
+            raise ExternalVideoError(409, f"管理領域の外にあるため削除しません: {video.name}")
+        return managed_root, managed_root.parent
 
     # -------------------------------------------------------------- 同期未確定コメントの確定
     SYNC_BASES = ("video", "broadcast", "absolute")
@@ -799,6 +815,14 @@ class ExternalVideos:
         try:
             if fresh.ass_kind == "extended" and fresh.ass_path:
                 regenerated, note = self._regenerate_extended_after_sync(fresh, profile)
+            elif sess.speaker_profile_id and fresh.speech_state == "completed":
+                # 同期の確定まで保留していた自動の拡張ASSを再開する（既定は自動生成）。照合できないときは標準ASSだけ作り直す
+                reason = self.subtitles.resume_auto_extended_ass(seg.id)
+                if reason is None:
+                    regenerated = True
+                else:
+                    self.subtitles.request_ass_regen(seg.id)
+                    regenerated, note = True, reason
             else:
                 self.subtitles.request_ass_regen(seg.id)
                 regenerated = True
@@ -835,7 +859,7 @@ class ExternalVideos:
             if profile is None:
                 raise ExternalVideoError(404, "配信者が見つかりません")
             rows = connection.execute(
-                sa.select(segments, sessions.c.origin, sessions.c.ended_at, sessions.c.recording_state,
+                sa.select(segments, sessions.c.origin, sessions.c.ended_at, sessions.c.recording_state, sessions.c.comment_state,
                           sessions.c.external_title, sessions.c.started_at.label("session_started"),
                           streamers.c.display_name, broadcasts.c.title.label("broadcast_title"))
                 .select_from(
@@ -843,16 +867,17 @@ class ExternalVideos:
                     .outerjoin(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
                     .outerjoin(streamers, broadcasts.c.streamer_id == streamers.c.id)
                 )
-                .where(segments.c.state == "valid", profile_sessions_condition(profile_id))
+                .where(segments.c.state == "valid", profile_sessions_condition(profile_id, listed_only=False))
                 .order_by(sessions.c.started_at.desc(), segments.c.segment_no)
             ).all()
+            listed = set(connection.scalars(sa.select(sessions.c.id).where(profile_sessions_condition(profile_id))))
         targets: list[dict] = []
         excluded: list[dict] = []
         for row in rows:
             label = row.external_title or row.broadcast_title or row.id
             published = _snapshot(row.ass_published_snapshot_json)
             manual = row.ass_kind == "extended" and published.get("selection_mode") != "auto"
-            reason = self._exclusion(row, condition, profile, published, manual, include_manual)
+            reason = self._exclusion(row, condition, profile, published, manual, include_manual, listed=row.session_id in listed)
             entry = {
                 "segment_id": row.id, "session_id": row.session_id, "title": label, "origin": row.origin,
                 "manual": manual,
@@ -871,9 +896,13 @@ class ExternalVideos:
             "condition": condition, "include_manual": include_manual, "targets": targets, "excluded": excluded,
         }
 
-    def _exclusion(self, row, condition, profile, published, manual, include_manual) -> str | None:
+    def _exclusion(self, row, condition, profile, published, manual, include_manual, *, listed: bool = True) -> str | None:
         if row.ended_at is None or row.recording_state == "active":
             return "録画中です"
+        if not listed:
+            return "アカウントが配信者の一覧から外れているため、声を照合できません"
+        if row.origin == EXTERNAL_ORIGIN and row.comment_state == "unsynced":
+            return "コメントの同期が未確定です（確定すると拡張ASSの対象になります）"
         if self.subtitles.migration_running and self.subtitles.migration_running():
             return "移行中です"
         if self.subtitles._archive_deletion_recorded(row.session_id):
@@ -969,6 +998,14 @@ def _snapshot(raw: str | None) -> dict:
     except ValueError:
         return {}
     return value if isinstance(value, dict) else {}
+
+
+def _resolved(path) -> str:
+    """パスの比較用。シンボリックリンク・短縮名・大小文字の違いをそろえる（解決できなければ元の表記）。"""
+    try:
+        return os.path.normcase(str(Path(path).resolve()))
+    except OSError:
+        return os.path.normcase(str(path))
 
 
 def _is_within(path: Path, area: Path) -> bool:

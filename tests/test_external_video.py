@@ -1008,3 +1008,99 @@ def test_managed_copy_is_refused_when_free_space_is_short(env, monkeypatch):
     root = service.external.recording_root / external_videos.MANAGED_DIRECTORY
     assert not root.exists() or not any(p.is_file() for p in root.rglob("*"))  # コピーも一時ファイルも残さない
     assert video.read_bytes() == b"x" * 4096
+
+
+def test_changing_the_recording_root_keeps_old_copies_deletable_and_moves_new_imports(env):
+    service, engine, recording, _profile, _thin, hdd = env
+    client, headers = _client(service)
+    old_id = _import(service, _video(hdd, "2026-12-20_配信A.mp4", b"old"), "managed")["session_id"]
+    old_copy = Path(_session(engine, old_id)[1].path)
+    assert old_copy.is_file() and _is_old_root(old_copy, recording)
+    new_root = hdd / "new_recordings"
+    new_root.mkdir()
+    revision = client.get("/api/v1/settings").json()["revision"]
+    changed = client.put("/api/v1/settings", headers=headers, json={"revision": revision, "values": {"paths.recording_root": str(new_root)}})
+    assert changed.status_code == 200, changed.text
+    # 保存先を変えた直後の取り込みは、新しい保存先へ複製される
+    new_id = _import(service, _video(hdd, "2026-12-19_配信A.mp4", b"new"), "managed")["session_id"]
+    new_copy = Path(_session(engine, new_id)[1].path)
+    assert new_copy.is_file() and new_root in new_copy.parents and not _is_old_root(new_copy, recording)
+    # 旧保存先の管理コピーも、構造と所有世代の照合で削除できる（再起動後も同じ）
+    service.external.recording_root = new_root
+    service.external.remove(old_id, mode="delete_copy")
+    assert not old_copy.exists()
+    service.external.remove(new_id, mode="delete_copy")
+    assert not new_copy.exists()
+
+
+def _is_old_root(path: Path, root: Path) -> bool:
+    return Path(root).resolve() in path.resolve().parents
+
+
+def test_confirm_after_hold_queues_the_auto_extended_ass(env):
+    service, engine, _recording, profile, _thin, _hdd = env
+    session_id, seg = _unsynced_import(env, profile_id=profile)
+    row = _process(service, seg.id)
+    assert row.ass_kind == "standard" and row.ass_state in ("completed", "partial")  # 保留：標準ASSだけで、拡張は待機にもなっていない
+    done = service.external.confirm_comment_sync(session_id, basis="video", origin=None, offset_ms=0)
+    assert done["ass_requested"] and done["note"] is None
+    pending = _segment(engine, seg.id)
+    assert pending.ass_state == "pending" and pending.ass_attempt_kind == "extended"
+    assert json.loads(pending.ass_attempt_snapshot_json)["selection_mode"] == "auto"
+    service.subtitles._run_extended_ass_for_segment(seg.id)
+    assert "こんにちは" in Path(_segment(engine, seg.id).ass_path).read_text(encoding="utf-8-sig")
+
+
+def test_confirm_after_hold_rebuilds_standard_and_explains_when_not_matchable(env):
+    service, engine, _recording, _profile, _thin, hdd = env
+    session_id, seg = _unsynced_import(env, profile_id=None)  # 配信者の指定なし：声を照合できない
+    _process(service, seg.id)
+    done = service.external.confirm_comment_sync(session_id, basis="video", origin=None, offset_ms=0)
+    assert done["ass_requested"]
+    row = _segment(engine, seg.id)
+    assert row.ass_attempt_kind == "standard" and row.ass_state == "pending"
+
+
+def test_external_video_timeline_hides_voice_registration(env):
+    service, engine, _recording, profile, _thin, hdd = env
+    session_id = _import(service, _video(hdd), "reference", profile_id=profile)["session_id"]
+    seg = _session(engine, session_id)[1]
+    _process(service, seg.id)
+    client, _headers = _client(service)
+    page = client.get(f"/recordings/{session_id}/timeline?seg={seg.id}&mode=finish&step=voice")
+    assert page.status_code == 200, page.text[:300]
+    assert "data-voice-external" in page.text and "登録できません" in page.text
+    assert re.search(r'data-voice-register="[^"]*"\s+disabled\s+hidden', page.text)  # 登録ボタンは隠す
+    # 通常録画では従来どおり登録できる（隠さない）
+    normal = client.get(f"/recordings/{NORMAL_SESSION}/timeline?seg={SEGMENT}&mode=finish&step=voice")
+    assert normal.status_code == 200 and "data-voice-external" not in normal.text
+
+
+def test_plan_explains_unlisted_account_and_unsynced_comments(env):
+    service, engine, _recording, profile, _thin, hdd = env
+    plan = service.external.regeneration_plan(profile, "standard_only")
+    assert SEGMENT in {t["segment_id"] for t in plan["targets"]} | {e["segment_id"] for e in plan["excluded"]}
+    # 一覧から外した（アーカイブした）アカウントの録画は、対象にも除外にも出さない扱いをやめ、理由を示す
+    with engine.begin() as connection:
+        connection.execute(streamers.update().where(streamers.c.speaker_profile_id == profile).values(archived_at=datetime.now().isoformat()))
+    plan = service.external.regeneration_plan(profile, "standard_only")
+    reasons = {e["segment_id"]: e["reason"] for e in plan["excluded"]}
+    assert SEGMENT not in {t["segment_id"] for t in plan["targets"]}
+    assert "一覧から外れ" in reasons[SEGMENT]
+    # コメントの同期が未確定の外部動画は、除外理由として示す
+    session_id, seg = _unsynced_import(env, profile_id=profile)
+    _process(service, seg.id)
+    plan = service.external.regeneration_plan(profile, "standard_only")
+    reasons = {e["segment_id"]: e["reason"] for e in plan["excluded"]}
+    assert "同期が未確定" in reasons[seg.id] and seg.id not in {t["segment_id"] for t in plan["targets"]}
+
+
+def test_orphan_report_compares_resolved_paths(env):
+    service, engine, _recording, _profile, _thin, hdd = env
+    session_id = _import(service, _video(hdd), "managed")["session_id"]
+    seg = _session(engine, session_id)[1]
+    real = Path(seg.path)
+    odd = real.parent / ".." / real.parent.name / real.name  # 同じファイルを指す別の表記
+    with engine.begin() as connection:
+        connection.execute(segments.update().where(segments.c.id == seg.id).values(path=str(odd)))
+    assert service.external.orphan_report() == []  # 登録済みのコピーを孤立と誤報しない

@@ -61,7 +61,7 @@
   <p class="ferr" data-notice="voice" role="status"></p>
 </div>
 <div class="wf">
-  <button type="button" class="btn pri" data-voice-register="{{ segment_id }}" disabled{{ '' if voice.profile_id and speech_generation else ' hidden' }}>登録</button>
+  <button type="button" class="btn pri" data-voice-register="{{ segment_id }}" disabled{{ '' if voice.profile_id and speech_generation and not voice.external else ' hidden' }}>登録</button>
   <button type="button" class="btn sub" data-sample-clear disabled>すべて外す</button>
 </div>
 

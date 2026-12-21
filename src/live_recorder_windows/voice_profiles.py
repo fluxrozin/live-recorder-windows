@@ -193,15 +193,19 @@ def sample_distribution(samples: list[dict], vectors: dict[str, np.ndarray]) -> 
     return result
 
 
-def profile_sessions_condition(profile_id: str):
-    """配信者に属する録画の条件。通常録画は録画のアカウント（登録中・未アーカイブの streamers 行）経由、外部動画は直接指定。
-    `_account_of_session` と同じ解決を使い、一括再生成の対象・取消・パネルの録画一覧が同じ集合を指す。"""
+def profile_sessions_condition(profile_id: str, *, listed_only: bool = True):
+    """配信者に属する録画の条件。通常録画は録画のアカウント経由、外部動画は直接指定。
+    既定（listed_only=True）は `_account_of_session` と同じ解決で、登録中・未アーカイブの streamers 行だけを辿る
+    （声の照合・一括再生成の起動・取消の対象）。listed_only=False は、一覧から外した（登録解除・アーカイブした）
+    アカウントの録画も含める（パネルの録画一覧と一括再生成の計画で、対象外の理由を示すため）。"""
     broadcast, account, owner = broadcasts.alias(), streamers.alias(), sessions.alias()
     linked = sa.select(owner.c.id).select_from(
         owner.join(broadcast, owner.c.broadcast_id == broadcast.c.id).join(
             account, sa.and_(account.c.platform == broadcast.c.platform, account.c.normalized_id == broadcast.c.account),
         )
-    ).where(account.c.registered.is_(True), account.c.archived_at.is_(None), account.c.speaker_profile_id == profile_id)
+    ).where(account.c.speaker_profile_id == profile_id)
+    if listed_only:
+        linked = linked.where(account.c.registered.is_(True), account.c.archived_at.is_(None))
     return sa.or_(
         sa.and_(sessions.c.origin == EXTERNAL_ORIGIN, sessions.c.speaker_profile_id == profile_id),
         sa.and_(sessions.c.origin != EXTERNAL_ORIGIN, sessions.c.id.in_(linked)),
@@ -608,7 +612,7 @@ class VoiceProfiles:
             ).where(segments.c.id == segment_id)).first()
             if seg is None:
                 raise VoiceError(404, "録画の区間が見つかりません")
-            _recorded, account = self._account_of_session(connection, seg.session_id)
+            recorded, account = self._account_of_session(connection, seg.session_id)
             profile = None
             if account is not None and account.speaker_profile_id is not None:
                 profile = connection.execute(sa.select(speaker_profiles).where(
@@ -616,6 +620,7 @@ class VoiceProfiles:
                 )).first()
             rows = self._sample_rows(connection, profile.id) if profile is not None else []
         return {
+            "external": recorded.origin == EXTERNAL_ORIGIN,  # 外部動画からの声の登録は初版の対象外（register() も拒否する）
             "streamer_id": account.id if account is not None else None,
             "profile_id": profile.id if profile is not None else None,
             "profile_version": profile.version if profile is not None else None,
