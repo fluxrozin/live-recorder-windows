@@ -6,7 +6,7 @@
 {% set state = {
   "sync": ("ok" if not previewing else "", "未保存" if previewing else ("保存済み " ~ saved_offset|num ~ " ms")),
   "ext": ("ok" if pub.exists and not pub.needs_regen else "", ("作成中" if att.state in ("pending", "running") else (("%.1f点"|format(auto.score)) if auto else ("旧版" if pub.needs_regen else ("公開済み" if pub.exists else "なし"))))),
-  "voice": ("ok" if voice.status and voice.status.state == "ready" else "", (voice.status.usable|string ~ "件") if voice.profile_id else ("未設定" if voice.streamer_id else "未登録")),
+  "voice": ("ok" if voice.status and voice.status.state == "ready" else "", (voice.status.usable|string ~ "件") if voice.profile_id else ("未設定" if voice.external or voice.streamer_id else "未登録")),
   "out": ("ok" if out_ok else "", "出力済み" if out_ok else ("再出力が必要" if cs.note or ss.note else "未出力")),
 } %}
 {% for key, label in steps.items() %}{% set st = state[key] %}

@@ -1132,13 +1132,105 @@ def test_regeneration_excludes_sessions_being_migrated_or_deleted(env, monkeypat
     assert "削除中" in reasons[seg.id]
 
 
-def test_profile_registration_from_external_video_is_refused(env):
+@pytest.mark.parametrize("mode", ["reference", "managed"])
+def test_external_voice_registration_and_source_lifetime(env, mode):
     service, engine, _recording, profile, _thin, hdd = env
-    session_id = _import(service, _video(hdd), "reference", profile_id=profile)["session_id"]
-    seg = _session(engine, session_id)[1]
+    client, headers = _client(service)
+    video = _video(hdd, "日付なし.mp4" if mode == "reference" else "20261118_014832_作業.mp4")
+    video.with_name(video.stem + "_comment.srt").write_text(COMMENT_SRT, encoding="utf-8")
+    sid = _import(service, video, mode, profile_id=profile, comment_basis="unsynced", title="過去の配信")["session_id"]
+    sess, seg = _session(engine, sid)
+    assert sess.comment_state == "unsynced"
     row = _process(service, seg.id)
-    with pytest.raises(Exception, match="外部動画"):
-        service.voices.register(seg.id, external_videos.speech_generation(row), [1], profile)
+    url = f"/api/v1/segments/{seg.id}/voice-samples"
+    body = {"speech_generation": external_videos.speech_generation(row), "profile_id": profile, "cue_ids": [1, 2]}
+    service.voices.worker_fn.overlap.add(2)
+    result = client.post(url, headers=headers, json=body)
+    assert result.status_code == 200, result.text
+    assert result.json()["accepted"] == [1] and result.json()["rejected"][0]["cue_id"] == 2
+    assert service.voices.segment_state(SEGMENT)["status"]["usable"] == 11
+    sample = next(s for s in service.voices.profile(profile)["samples"] if s["session_id"] == sid)
+    assert sample["available"] and sample["segment_id"] == seg.id
+    panel = client.get(f"/partials/streamers/profiles/{profile}/panel").text
+    assert f'/recordings/{sid}/timeline?seg={seg.id}' in panel
+    assert "外部動画・過去の配信" in panel
+    assert ("日付不明" if mode == "reference" else "2026/11/18 01:48:32") in panel
+    if mode == "reference":
+        backup = video.rename(hdd / "退避.mp4")
+        assert client.post(url, headers=headers, json={**body, "cue_ids": [3]}).status_code == 409
+        assert service.voices.segment_state(SEGMENT)["status"]["usable"] == 11
+        backup.rename(video)
+    service.external.remove(sid, mode="unregister" if mode == "reference" else "delete_copy")
+    remaining = service.voices.profile(profile)
+    assert remaining["status"]["usable"] == 11
+    assert not next(s for s in remaining["samples"] if s["id"] == sample["id"])["available"]
+    assert video.is_file()
+
+
+def test_external_samples_enable_auto_ass_for_normal_recording(env):
+    service, engine, _recording, _profile, thin, hdd = env
+    for i in range(2):
+        video = _video(hdd, f"過去の配信{i}.mp4", bytes([i]))
+        sid = _import(service, video, "reference", profile_id=thin)["session_id"]
+        row = _process(service, _session(engine, sid)[1].id)
+        ids = [1, 2, 3, 4, 5]
+        assert service.voices.register(row.id, external_videos.speech_generation(row), ids, thin)["accepted"] == ids
+    with engine.begin() as connection:
+        connection.execute(broadcasts.update().values(account="other"))
+        connection.execute(segments.update().where(segments.c.id == SEGMENT).values(speech_state="pending", duration_ms=340_000))
+    normal = _process(service, SEGMENT)
+    assert normal.ass_attempt_kind == "extended" and normal.ass_state == "pending"
+    assert json.loads(normal.ass_attempt_snapshot_json)["profile_id"] == thin
+    assert service.subtitles._run_extended_ass_for_segment(SEGMENT)["ass_state"] == "completed"
+
+
+def test_external_voice_assignment_checks_target_and_preserves_samples(env):
+    service, engine, _recording, profile, thin, hdd = env
+    client, headers = _client(service)
+    sid = _import(service, _video(hdd), "reference")["session_id"]
+    seg = _process(service, _session(engine, sid)[1].id)
+    ass = _sha(Path(seg.ass_path))
+    url = f"/api/v1/external-videos/{sid}/profile"
+    body = {"expected_profile_id": None, "profile_id": thin}
+    register = f"/api/v1/segments/{seg.id}/voice-samples"
+    sample = {"speech_generation": external_videos.speech_generation(seg), "profile_id": thin, "cue_ids": [1]}
+    assert client.post(register, headers=headers, json=sample).status_code == 409
+    assert client.post(url, json=body).status_code in (401, 403)
+    assert client.post(url, headers=headers, json={"profile_id": thin}).status_code == 422
+    assert client.post(url.replace(sid, NORMAL_SESSION), headers=headers, json=body).status_code == 404
+    assert client.post(url, headers=headers, json={**body, "profile_id": "0" * 32}).status_code == 404
+    assert client.post(url, headers=headers, json=body).status_code == 200
+    assert client.post(url, headers=headers, json=body).status_code == 409
+    assert client.post(register, headers=headers, json=sample).json()["accepted"] == [1]
+    panel = client.get(f"/partials/streamers/profiles/{thin}/panel").text
+    assert "2026/12/20・外部動画・" in panel
+    assert client.post(url, headers=headers, json={"expected_profile_id": thin, "profile_id": profile}).status_code == 200
+    assert client.post(register, headers=headers, json={**sample, "cue_ids": [2]}).status_code == 409
+    assert service.voices.profile(thin)["status"]["usable"] == 1
+    assert service.voices.segment_state(seg.id)["registered_cues"] == []
+    assert client.post(url, headers=headers, json={"expected_profile_id": profile, "profile_id": None}).status_code == 200
+    assert _session(engine, sid)[0].speaker_profile_id is None
+    assert _sha(Path(seg.ass_path)) == ass
+
+
+def test_external_voice_registration_rechecks_profile_after_extraction(env, monkeypatch):
+    service, engine, _recording, profile, thin, hdd = env
+    sid = _import(service, _video(hdd), "reference", profile_id=thin)["session_id"]
+    seg = _process(service, _session(engine, sid)[1].id)
+    worker = service.voices.worker_fn
+
+    def change_profile(request):
+        service.voices.assign_external(sid, thin, profile)
+        return worker(request)
+
+    monkeypatch.setattr(service.voices, "worker_fn", change_profile)
+    client, headers = _client(service)
+    result = client.post(f"/api/v1/segments/{seg.id}/voice-samples", headers=headers, json={
+        "speech_generation": external_videos.speech_generation(seg), "profile_id": thin, "cue_ids": [1],
+    })
+    assert result.status_code == 409 and "結び付き" in result.text
+    assert service.voices.profile(thin)["status"]["total"] == 0
+    assert service.voices.profile(profile)["status"]["total"] == 10
 
 
 def test_delete_copy_refuses_paths_outside_managed_area_and_reports_os_errors(env, monkeypatch):
@@ -1312,7 +1404,7 @@ def test_confirm_after_hold_rebuilds_standard_and_explains_when_not_matchable(en
     assert row.ass_attempt_kind == "standard" and row.ass_state == "pending"
 
 
-def test_external_video_timeline_hides_voice_registration(env):
+def test_external_video_timeline_offers_voice_registration(env):
     service, engine, _recording, profile, _thin, hdd = env
     session_id = _import(service, _video(hdd), "reference", profile_id=profile)["session_id"]
     seg = _session(engine, session_id)[1]
@@ -1320,8 +1412,19 @@ def test_external_video_timeline_hides_voice_registration(env):
     client, _headers = _client(service)
     page = client.get(f"/recordings/{session_id}/timeline?seg={seg.id}&mode=finish&step=voice")
     assert page.status_code == 200, page.text[:300]
-    assert "data-voice-external" in page.text and "登録できません" in page.text
-    assert re.search(r'data-voice-register="[^"]*"\s+disabled\s+hidden', page.text)  # 登録ボタンは隠す
+    assert f'data-voice-profile="{profile}"' in page.text and "data-voice-overlap" in page.text
+    assert f'data-voice-register="{seg.id}" disabled>' in page.text
+    assert "data-voice-candidates" in client.get(f"/recordings/{session_id}/timeline?seg={seg.id}&mode=finish&step=ext").text
+    assert client.post(f"/api/v1/external-videos/{session_id}/profile", headers=_headers, json={
+        "expected_profile_id": profile, "profile_id": None,
+    }).status_code == 409  # 拡張ASSの待機中は変更しない
+    service.subtitles._run_extended_ass_for_segment(seg.id)
+    extended = client.get(f"/recordings/{session_id}/timeline?seg={seg.id}&mode=finish&step=voice&view=extended")
+    assert "標準に切り替えて発話を選ぶ" in extended.text
+    unassigned = _import(service, _video(hdd, "未指定.mp4"), "reference")["session_id"]
+    missing = client.get(f"/recordings/{unassigned}/timeline?mode=finish&step=voice").text
+    assert f'href="/recordings/{unassigned}#external-profile"' in missing
+    assert re.search(r'data-voice-register="[^"]*"\s+disabled\s+hidden', missing)
     # 通常録画では従来どおり登録できる（隠さない）
     normal = client.get(f"/recordings/{NORMAL_SESSION}/timeline?seg={SEGMENT}&mode=finish&step=voice")
     assert normal.status_code == 200 and "data-voice-external" not in normal.text

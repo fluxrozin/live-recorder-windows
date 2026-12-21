@@ -196,10 +196,18 @@ def voice_status(st: dict) -> dict:
     return {"code": st["state"], "label": label, "tone": tone}
 
 
+def _sample_source(web, sample: dict, *, missing: str = "録画なし") -> str:
+    if not sample.get("external_title"):
+        return web.dt(sample["recorded_at"], "%Y/%m/%d %H:%M") if sample["recorded_at"] else missing
+    fmt = "%Y/%m/%d" if sample.get("date_only") else "%Y/%m/%d %H:%M:%S"
+    when = web.dt(sample["recorded_at"], fmt) if sample["recorded_at"] else "日付不明"
+    return f"{when}・外部動画・{sample['external_title']}"
+
+
 def _sample(web, s: dict) -> dict:
     return {
         "id": s["id"], "available": s["available"], "current": s["current"],
-        "when": web.dt(s["recorded_at"], "%Y/%m/%d %H:%M") if s["recorded_at"] else "録画なし",
+        "when": _sample_source(web, s),
         "service": SERVICE_LABEL.get(s["platform"], s["platform"]) if s["platform"] else "",
         "where": f"区間{s['segment_no']} · cue#{s['cue']} · {(s['end_ms'] - s['start_ms']) / 1000:.1f}秒",
         "verified": web.dt(s["verified_at"], "%Y/%m/%d") if s["verified_at"] else "",
@@ -231,7 +239,7 @@ def voice_map(web, p: dict) -> dict:
     out["summary"] = (f"現在のモデルのサンプル{d['current']}件を、声の似かたに応じて平面に並べた図です。出典の録画は{sources}本。"
                       + (f"珍しい声は{d['rare']}件。" if d["rare"] else "") + ("1本の録画に偏っています。" if d["bias"] else ""))
     for pt in d["points"]:
-        when = web.dt(pt["recorded_at"], "%Y/%m/%d %H:%M") if pt["recorded_at"] else "録画なし"
+        when = _sample_source(web, pt)
         label = f"{when} cue#{pt['cue']}、中心との類似 {pt['center_sim']:.2f}"
         if pt["rare"]:
             label += f"、珍しい声（ほかのサンプルの重心との類似 {pt['loo_sim']:.2f}）"
@@ -241,8 +249,9 @@ def voice_map(web, p: dict) -> dict:
     for s in d["sources"]:
         out["band"].append({"cat": str(s["color"]), "x": f"{x:.3f}", "w": f"{s['share'] * 100:.3f}"})
         x += s["share"] * 100
-        src = (web.dt(s["recorded_at"], "%Y/%m/%d %H:%M") + (f" · {SERVICE_LABEL.get(s['platform'], s['platform'])}" if s["platform"] else "")
-               if s["recorded_at"] else "出典の録画なし")
+        src = _sample_source(web, s, missing="出典の録画なし")
+        if s["platform"]:
+            src += f" · {SERVICE_LABEL.get(s['platform'], s['platform'])}"
         out["legend"].append({"cat": str(s["color"]), "source": src, "count": f"{s['count']:,}件 ({s['pct']}%)"})
     if d["other"]:
         out["band"].append({"cat": "other", "x": f"{x:.3f}", "w": f"{d['other']['share'] * 100:.3f}"})

@@ -131,6 +131,35 @@ function retitle() {
   });
 }
 
+// 外部動画の配信者。別の画面で変更された指定を上書きしない。
+function externalProfile() {
+  const form = $("#external-profile-form");
+  const select = form?.querySelector("select");
+  if (!select) return;
+  const submit = form.querySelector("button[type=submit]");
+  const error = form.querySelector("[role=alert]");
+  const current = form.dataset.profileId;
+  select.addEventListener("change", () => {
+    error.textContent = "";
+    submit.disabled = select.value === current;
+  });
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    submit.disabled = select.disabled = true;
+    try {
+      const result = await api("POST", `/api/v1/external-videos/${form.dataset.sessionId}/profile`, {
+        expected_profile_id: current || null, profile_id: select.value || null,
+      });
+      if (result.ok) { location.reload(); return; }
+      error.textContent = errorText(result);
+      submit.disabled = select.disabled = false;
+    } catch {
+      error.textContent = "結果を確認できませんでした。画面を更新して配信者を確認してください。";
+    }
+  });
+}
+
 // 外部動画の同期未確定コメント：基準と補正を選び、結果を確かめてから確定する（保存はプレビューでは行わない）。
 function externalSync() {
   const dialog = $("#ext-sync-dialog");
@@ -179,6 +208,7 @@ export function start() {
   jobs();
   archiveDelete();
   retitle();
+  externalProfile();
   externalSync();
   if (document.getElementById("log-detail")) { filters.start(); logs.start(); }
 }

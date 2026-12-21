@@ -1086,6 +1086,7 @@ class Web:
         app.add_api_route("/api/v1/external-videos/import", self.api_external_import, methods=["POST"], status_code=202)
         app.add_api_route("/api/v1/external-videos/import", self.api_external_import_status, methods=["GET"])
         app.add_api_route("/api/v1/external-videos/import/cancel", self.api_external_import_cancel, methods=["POST"])
+        app.add_api_route("/api/v1/external-videos/{session_id}/profile", self.api_external_profile, methods=["POST"])
         app.add_api_route("/api/v1/external-videos/{session_id}/comment-sync/preview", self.api_external_sync_preview, methods=["POST"])
         app.add_api_route("/api/v1/external-videos/{session_id}/comment-sync", self.api_external_sync_confirm, methods=["POST"])
         app.add_api_route("/api/v1/external-videos/regeneration/plan", self.api_external_regen_plan, methods=["POST"])
@@ -3757,6 +3758,15 @@ class Web:
                 or type(condition) is not str or type(include_manual) is not bool):
             raise Rejected(422, "配信者と条件を指定してください")
         return profile, condition, include_manual
+
+    async def api_external_profile(self, session_id: str, request: Request):
+        if not SESSION_ID.fullmatch(session_id):
+            raise Rejected(404, "対象の動画が見つかりません")
+        body = await self._voice_body(request, {"expected_profile_id", "profile_id"})
+        if any(v is not None and (not isinstance(v, str) or not VOICE_ID.fullmatch(v)) for v in body.values()):
+            raise Rejected(422, "配信者の指定が不正です")
+        await self._external_guard()
+        return await self._voice(self.service.voices.assign_external, session_id, body["expected_profile_id"], body["profile_id"])
 
     async def api_external_sync(self, session_id: str, request: Request, *, confirm: bool):
         if not SESSION_ID.fullmatch(session_id):

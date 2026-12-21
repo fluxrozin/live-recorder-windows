@@ -52,6 +52,7 @@
 {% elif step == "voice" %}
 <div class="wb" data-sample-panel="{{ segment_id }}">
   <div data-region="tl-voice" data-src="{{ tlp }}?{{ qs(lq, part='voice') }}" data-on="speech history comments streamers">{% include "app/partials/timeline_voice.html" %}</div>
+  {% if extended %}<p class="note">声の登録には標準の発話を使います。<a href="{{ tl }}?{{ qs(mq, seg=segment_id) }}">標準に切り替えて発話を選ぶ</a></p>{% endif %}
   <section aria-labelledby="reg-h">
     <h3 class="wh" id="reg-h">登録する発話<span class="num" data-voice-count>0件</span></h3>
     <p class="note" data-sample-warn role="status" hidden></p>
@@ -61,7 +62,7 @@
   <p class="ferr" data-notice="voice" role="status"></p>
 </div>
 <div class="wf">
-  <button type="button" class="btn pri" data-voice-register="{{ segment_id }}" disabled{{ '' if voice.profile_id and speech_generation and not voice.external else ' hidden' }}>登録</button>
+  <button type="button" class="btn pri" data-voice-register="{{ segment_id }}" disabled{{ '' if voice.profile_id and speech_generation else ' hidden' }}>登録</button>
   <button type="button" class="btn sub" data-sample-clear disabled>すべて外す</button>
 </div>
 

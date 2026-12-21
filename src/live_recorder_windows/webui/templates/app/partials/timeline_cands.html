@@ -1,6 +1,6 @@
 {% import "app/components/ui.html" as ui %}
 {# 拡張ASSの候補：配信者プロファイルに近い発話。自動では選ばない（「追加」で参照サンプルに入れる）。 #}
-{% set ready = voice.streamer_id and voice.profile_id and speech_generation %}
+{% set ready = voice.profile_id and speech_generation %}
 {% set running = voice.job and voice.job.state == "running" %}
 <h3 class="wh" title="声が近い上位の発話を、混在の兆候なし・話者の切り替わり・部分的な重なりの順に並べます。印がなくても同席者の声が混じることがあります">候補{% if ready %}<button type="button" class="btn sm sub" data-voice-candidates="{{ segment_id }}"{{ ' disabled' if voice.status.state != 'ready' or running }}>プロファイルから候補を出す</button>{% endif %}</h3>
 {% if ready %}
@@ -18,5 +18,6 @@
     </ul>
     {% else %}<p class="note" role="status">条件に合う候補はありません（1.5〜10秒・ほかの発話や声と重ならないもの）。</p>{% endif %}
   {% endif %}
+{% elif voice.external %}<p class="note">{% if not voice.profile_id %}<a href="/recordings/{{ voice.session_id }}#external-profile">概要で配信者を指定</a>すると、登録した声から候補を探せます。{% else %}文字起こしが完了すると候補を探せます。{% endif %}</p>
 {% elif voice.streamer_id and not voice.profile_id %}<p class="note">配信者プロファイルが未設定のため、候補は出せません。</p>
 {% elif not voice.streamer_id %}<p class="note">配信者一覧に無いアカウントのため、候補は出せません。</p>{% endif %}

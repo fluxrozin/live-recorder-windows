@@ -11,6 +11,7 @@
     {% if h.active %}
       {% if not h.stopping %}<button type="button" class="btn sm dngf" data-stop="{{ h.id }}" data-name="{{ h.who.full }}">録画を停止…</button>{% endif %}
     {% else %}
+      {% if h.external %}<button type="button" class="btn sm" id="external-profile" data-open-dialog="external-profile-dialog">配信者を{{ "変更" if h.profile_id else "指定" }}…</button>{% endif %}
       {% if h.retitle and h.retitle.allowed %}<button type="button" class="btn sm" data-retitle="{{ h.id }}" data-files="{{ h.retitle.files }}" data-old="{{ h.retitle.old_name }}" data-new="{{ h.retitle.new_name }}">ファイル名をタイトルに合わせる</button>{% endif %}
       {% set note = h.archive.reason or "" %}
       <button type="button" class="btn sm dng" data-open-dialog="archive-del-dialog"{{ ' disabled' if not h.archive.allowed }}{% if note %} aria-describedby="archive-del-note" title="{{ note }}"{% endif %}>{% if h.external %}{{ "登録を解除…" if h.reference else "管理コピーを含めて削除…" }}{% else %}{{ "削除を再試行…" if h.archive.state == "incomplete" else "アーカイブを削除…" }}{% endif %}</button>

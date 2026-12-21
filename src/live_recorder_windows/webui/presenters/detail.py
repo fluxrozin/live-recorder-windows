@@ -78,11 +78,13 @@ def head(web, s: dict) -> dict:
     total_ms = sum(p.get("duration_ms") or 0 for p in valid)
     external = s.get("origin") == EXTERNAL_ORIGIN
     if external:
-        shown = external_who(profile_names(web).get(s.get("speaker_profile_id") or ""))
+        profiles = profile_names(web)
+        shown = external_who(profiles.get(s.get("speaker_profile_id") or ""))
         span = web.dt(started, "%Y/%m/%d") if s.get("started_at_known") is not False else "日付不明"
     return {
         "id": s["id"], "title": (s.get("title") or "").strip() or "無題", "who": shown if external else who(names, s["platform"], s["account"]),
         "external": external, "storage": STORAGE_LABEL.get(s.get("storage_mode") or "managed", ""), "reference": s.get("storage_mode") == "reference",
+        "profiles": profiles if external else {}, "profile_id": s.get("speaker_profile_id"),
         "source_path": s.get("source_path") or "",
         "account": s["account"], "service": SERVICE_LABEL.get(s["platform"], s["platform"]),
         "mode": MODE_LABEL.get(s.get("mode"), s.get("mode") or ""), "span": span,

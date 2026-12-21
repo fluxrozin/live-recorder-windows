@@ -32,6 +32,7 @@
         <li>取り込み元の原本・コメントファイル・既存の字幕には触れません</li>
         {% endif %}
         <li>文字起こし・コメント {{ s.comments|num }}件と処理の履歴を、この一覧から外します</li>
+        <li>登録した声の特徴量は配信者に残ります。この動画からの試聴・再抽出はできなくなります</li>
       </ul>
       {% if h.reference %}<label class="chk"><input type="checkbox" id="ad-keep-subs"> 本アプリが作った字幕も残す（登録だけを解除する）</label>{% endif %}
       <div class="ib" role="note"><span class="ib-i" aria-hidden="true">!</span><span>{{ "登録を解除しても原本は残ります。" if h.reference else "削除すると元に戻せません（原本は残ります）。" }}</span></div>
@@ -50,6 +51,27 @@
     <div class="df"><button type="submit" class="btn dngf" id="ad-submit">{{ ("登録を解除" if h.reference else "削除") if h.external else "削除" }}</button><button type="button" class="btn" data-close data-initial-focus>キャンセル</button><button type="button" class="btn" id="ad-check" hidden>現在の削除状態を確認</button></div>
   </form>
 </dialog>
+{% if h.external %}
+<dialog class="dlg" id="external-profile-dialog" aria-labelledby="ep-title">
+  <form method="dialog" id="external-profile-form" data-session-id="{{ h.id }}" data-profile-id="{{ h.profile_id or '' }}">
+    <div class="dc">
+      <h2 id="ep-title">外部動画の配信者を{{ "変更" if h.profile_id else "指定" }}</h2>
+      <p>{{ h.title }}（現在の指定：{{ h.who.name }}）</p>
+      {% if h.profiles %}
+      <label class="fld">配信者
+        <select class="sel" name="profile_id" data-initial-focus>
+          <option value="">配信者未指定</option>
+          {% for id, name in h.profiles|dictsort(by="value") %}<option value="{{ id }}"{{ ' selected' if id == h.profile_id }}>{{ name }}</option>{% endfor %}
+        </select>
+      </label>
+      <p>この動画で今後登録する声と、拡張ASSの自動生成に使う配信者を選びます。登録済みの声は元の配信者に残り、作成済みの字幕や保存場所は変わりません。</p>
+      {% else %}<p>先に<a href="/streamers">配信者一覧</a>で配信者を作成してください。</p>{% endif %}
+      <p class="ferr" role="alert"></p>
+    </div>
+    <div class="df">{% if h.profiles %}<button class="btn pri" type="submit" disabled>保存</button>{% endif %}<button type="button" class="btn" data-close>キャンセル</button></div>
+  </form>
+</dialog>
+{% endif %}
 {% if h.external and s.comment_state == "unsynced" %}
 <dialog class="dlg" id="ext-sync-dialog" aria-labelledby="es-title">
   <form method="dialog" id="ext-sync-form" data-session-id="{{ h.id }}" novalidate>

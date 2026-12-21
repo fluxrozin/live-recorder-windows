@@ -1,8 +1,8 @@
 {% import "app/components/ui.html" as ui %}
 {# 声の登録の先頭：配信者と声のプロファイルの状態、混線の検査。登録の条件（試聴済みだけ）は一覧の印とボタンの件数で示す。 #}
 <div class="vbox" data-voice-segment="{{ segment_id }}" data-voice-gen="{{ speech_generation or '' }}" data-voice-registered="{{ voice.registered_cues|join(',') }}" data-voice-blocked="{% for cue_id, pct in voice.blocked.items() %}{{ cue_id }}:{{ pct }}{{ ',' if not loop.last }}{% endfor %}" data-voice-suspect="{{ voice.suspect_labels|tojson|forceescape }}"{% if voice.profile_id %} data-voice-profile="{{ voice.profile_id }}" data-voice-name="{{ voice.profile_name }}"{% endif %}>
-  {% if voice.external %}<p class="note" data-voice-external>外部動画の区間からは、声のプロファイルへ登録できません（初版の対象外です）。拡張ASSの作成は「拡張ASS」の手順で行えます。</p>
-  {% elif not voice.streamer_id %}<p class="note">配信者一覧に無いアカウントのため、声を登録できません。</p>
+  {% if voice.external and not voice.profile_id %}<p class="note">声の登録先が未指定です。<a class="btn sm" href="/recordings/{{ voice.session_id }}#external-profile">概要で配信者を指定</a></p>
+  {% elif not voice.external and not voice.streamer_id %}<p class="note">配信者一覧に無いアカウントのため、声を登録できません。</p>
   {% elif not voice.profile_id %}<p class="note">配信者プロファイルが未設定です。<a class="btn sm" href="/streamers/{{ voice.streamer_id }}">配信者で設定</a></p>
   {% else %}
   {% set running = voice.job and voice.job.state == "running" %}

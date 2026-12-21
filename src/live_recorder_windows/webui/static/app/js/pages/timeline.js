@@ -273,8 +273,7 @@ function syncSamples() {
     const reg = $("[data-voice-register]");
     if (reg) {
       const n = registerTargets(m, items).length;
-      // 外部動画の区間からは声を登録できない（初版の対象外）。理由は声の登録の先頭に示し、ボタンは出さない。
-      reg.hidden = !m.generation || !m.profileId || Boolean($("[data-voice-external]"));
+      reg.hidden = !m.generation || !m.profileId;
       reg.disabled = submitting || n === 0;
       setText(reg, n ? `${n}件を${m.profileName || "配信者"}に登録` : `${m.profileName || "配信者"}に登録`);
     }

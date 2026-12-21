@@ -163,6 +163,7 @@ def sample_distribution(samples: list[dict], vectors: dict[str, np.ndarray]) -> 
             "session_id": key, "color": color_of[key], "count": len(members), "share": len(members) / total,
             "pct": round(100 * len(members) / total), "recorded_at": head["recorded_at"],
             "platform": head["platform"], "account": head["account"],
+            "external_title": head.get("external_title"), "date_only": head.get("date_only"),
         })
     rest = ordered[MAP_SOURCES:]
     if rest:
@@ -179,6 +180,7 @@ def sample_distribution(samples: list[dict], vectors: dict[str, np.ndarray]) -> 
             "center_sim": round(float(center_sim[index]), 2), "loo_sim": round(float(loo[index]), 2),
             "rare": bool(rare[index]),
             "recorded_at": sample["recorded_at"], "platform": sample["platform"],
+            "external_title": sample.get("external_title"), "date_only": sample.get("date_only"),
         })
     result["center"] = {"x": MAP_W / 2, "y": MAP_H / 2}
     result["rare"] = int(rare.sum())
@@ -357,16 +359,18 @@ class VoiceProfiles:
                 row.id: row for row in connection.execute(
                     sa.select(
                         segments.c.id, segments.c.state, segments.c.path, segments.c.session_id,
-                        sessions.c.started_at, broadcasts.c.platform, broadcasts.c.account,
+                        sessions.c.started_at, sessions.c.started_at_known, sessions.c.origin,
+                        sessions.c.external_title, sessions.c.external_metadata, broadcasts.c.platform, broadcasts.c.account,
                     ).select_from(
                         segments.join(sessions, segments.c.session_id == sessions.c.id)
-                        .join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
+                        .outerjoin(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
                     ).where(segments.c.id.in_({row.source_segment_id for row in rows}))
                 )
             }
         samples = []
         for row in rows:
             source = sources.get(row.source_segment_id)
+            external = source is not None and source.origin == EXTERNAL_ORIGIN
             samples.append({
                 "id": row.id, "session_id": row.source_session_id, "segment_id": row.source_segment_id,
                 "segment_no": row.source_segment_no, "cue": row.source_cue,
@@ -374,7 +378,9 @@ class VoiceProfiles:
                 "speech_ms": row.effective_speech_ms, "verified_at": row.verified_at,
                 "current": _is_current(row),
                 "available": bool(source and source.state == "valid" and source.path),
-                "recorded_at": source.started_at if source else None,
+                "recorded_at": source.started_at if source and source.started_at_known else None,
+                "external_title": (source.external_title or "無題") if external else None,
+                "date_only": external and (source.external_metadata or {}).get("date_source") in ("filename-date", "manual-date"),
                 "platform": source.platform if source else None,
                 "account": source.account if source else None,
             })
@@ -487,6 +493,30 @@ class VoiceProfiles:
         with self._store_lock, self.engine.begin() as connection:
             connection.execute(streamers.update().where(streamers.c.id == streamer_id).values(speaker_profile_id=None))
         self.events.notify("streamers", "speech")
+
+    def assign_external(self, session_id: str, expected_profile_id: str | None, profile_id: str | None) -> dict:
+        """外部動画の登録先だけを変更する。確認済みの声や公開済みの字幕は移さない。"""
+        self._require_idle_storage()
+        with session_work_lock(session_id), self._store_lock, self.engine.begin() as connection:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            current = connection.execute(sa.select(sessions.c.speaker_profile_id).where(
+                sessions.c.id == session_id, sessions.c.origin == EXTERNAL_ORIGIN,
+            )).first()
+            if current is None:
+                raise VoiceError(404, "外部動画が見つかりません")
+            if current.speaker_profile_id != expected_profile_id:
+                raise VoiceError(409, "配信者の指定が変わりました。画面を開き直してください")
+            if profile_id is not None:
+                self._require_profile(connection, profile_id)
+            busy = ("pending", "running", "publishing")
+            if connection.scalar(sa.select(segments.c.id).where(
+                segments.c.session_id == session_id,
+                sa.or_(segments.c.speech_state.in_(busy), segments.c.ass_state.in_(busy)),
+            )):
+                raise VoiceError(409, "字幕の処理が完了するか中止してから、配信者を変更してください")
+            connection.execute(sessions.update().where(sessions.c.id == session_id).values(speaker_profile_id=profile_id))
+        self.events.notify("streamers", "history", "speech")
+        return {"session_id": session_id, "profile_id": profile_id}
 
     # ------------------------------------------------------------------ 削除
 
@@ -620,7 +650,8 @@ class VoiceProfiles:
                 )).first()
             rows = self._sample_rows(connection, profile.id) if profile is not None else []
         return {
-            "external": recorded.origin == EXTERNAL_ORIGIN,  # 外部動画からの声の登録は初版の対象外（register() も拒否する）
+            "external": recorded.origin == EXTERNAL_ORIGIN,
+            "session_id": seg.session_id,
             "streamer_id": account.id if account is not None else None,
             "profile_id": profile.id if profile is not None else None,
             "profile_version": profile.version if profile is not None else None,
@@ -745,14 +776,6 @@ class VoiceProfiles:
         if (not isinstance(cue_ids, list) or not 1 <= len(cue_ids) <= MAX_BATCH
                 or any(type(cid) is not int for cid in cue_ids) or len(set(cue_ids)) != len(cue_ids)):
             raise VoiceError(422, f"登録する発話は1〜{MAX_BATCH}件を指定してください")
-        with self.engine.connect() as connection:
-            origin = connection.scalar(
-                sa.select(sessions.c.origin).select_from(segments.join(sessions, segments.c.session_id == sessions.c.id))
-                .where(segments.c.id == segment_id)
-            )
-        if origin == EXTERNAL_ORIGIN:
-            # 外部動画からのプロファイル登録は初版の対象外（2026-12-21 利用者決定）
-            raise VoiceError(409, "外部動画の区間からは、声のプロファイルへ登録できません")
         self._require_idle_storage()
         self._require_models()
         if not self._job.acquire(blocking=False):
@@ -858,6 +881,9 @@ class VoiceProfiles:
                 fresh, _account, linked = self._segment_target(connection, segment_id, generation)
                 if linked.id != profile_id:
                     raise VoiceError(409, "配信者の結び付きが変わりました。画面を開き直してください")
+                if (fresh.volume_id, fresh.file_id) != (seg.volume_id, seg.file_id):
+                    raise VoiceError(409, "出典の録画が変わりました。画面を開き直してください")
+                self._owned_video(fresh)
                 for key in accepted:
                     blob = np.asarray(embeddings[key], dtype="<f4").tobytes()
                     connection.execute(speaker_profile_samples.insert().values(
