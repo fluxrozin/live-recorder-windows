@@ -81,6 +81,7 @@ from .subtitles import (
 )
 from .tiktok import USER_NOT_FOUND_REASON
 from .voice_profiles import OVERLAP_LIMIT, VoiceError
+from .webui.status import STREAMER_VIEWS, streamer_view_match
 
 
 def _capacity_shares(sizes: list[int], total: int, units: int = 10000) -> list[int]:
@@ -831,20 +832,6 @@ def duration_bar(segs: list, gaps: list) -> dict | None:
             start = offsets[media[0]] + media[1].start_ms
             marks.append((round(start * 1000 / total, 1), round((media[1].end_ms - media[1].start_ms) * 1000 / total, 1)))
     return {"cuts": cuts, "gaps": marks, "shifts": shifts}
-
-
-# 配信者一覧の表示切替（UI再設計B）。空は「すべて」。
-STREAMER_VIEWS = ("", "live", "error", "off")
-
-
-def streamer_view_match(row: dict, view: str) -> bool:
-    if view == "live":
-        return bool(row["monitoring_enabled"]) and row["monitor_state"] == "LIVE"
-    if view == "error":
-        return bool(row["monitoring_enabled"]) and row["monitor_state"] in ("ERROR", "UNKNOWN") and bool(row.get("last_error"))
-    if view == "off":
-        return not row["monitoring_enabled"]
-    return True
 
 
 def health_services(rows: list[dict], monitor: dict) -> dict:
@@ -1894,7 +1881,7 @@ class Web:
             monitoring=monitoring or None, query=query or None,
         )
         self._decorate_streamers(rows)
-        # 表示の切替（すべて／配信中／エラー／監視OFF）は、サービス・検索で絞った件数から数える。
+        # 各表示の件数は、サービス・検索で絞った一覧から数える。
         counts = {key: sum(1 for row in rows if streamer_view_match(row, key)) for key in STREAMER_VIEWS}
         rows = [row for row in rows if streamer_view_match(row, view)]
         filtered = bool(platform or monitoring or query or view)

@@ -302,8 +302,8 @@ def pipeline(row: dict, active: dict | None, segs: list | None = None) -> list[d
 
 # ------------------------------------------------------------------ 配信者
 
-STREAMER_VIEWS = ("", "live", "error", "off")
-STREAMER_VIEW_LABEL = {"": "すべて", "live": "配信中", "error": "エラー", "off": "監視OFF"}
+STREAMER_VIEW_LABEL = {"": "登録", "monitored": "監視中", "live": "配信中", "error": "エラー", "off": "監視OFF"}
+STREAMER_VIEWS = tuple(STREAMER_VIEW_LABEL)
 
 
 def monitor_status(state: str, reason: str | None = None) -> dict:
@@ -322,6 +322,8 @@ def monitor_resolved(state: str, reason: str | None = None) -> bool:
 
 
 def streamer_view_match(row: dict, view: str) -> bool:
+    if view == "monitored":
+        return bool(row["monitoring_enabled"])
     if view == "live":
         return bool(row["monitoring_enabled"]) and row["monitor_state"] == "LIVE"
     if view == "error":

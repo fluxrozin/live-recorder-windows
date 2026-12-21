@@ -27,11 +27,11 @@ function syncCounts() {
   const box = $(".lst", listRegion());
   if (!box) return;
   try {
-    const counts = JSON.parse(box.dataset.counts || "{}");
-    const views = JSON.parse(box.dataset.viewCounts || "[]");
-    const m = $("[data-count='monitored']");
-    if (m && counts.monitored != null) m.textContent = counts.monitored.toLocaleString();
-    $$("[data-view-count]").forEach((el, i) => { if (views[i] != null) el.textContent = views[i].toLocaleString(); });
+    const counts = JSON.parse(box.dataset.viewCounts || "{}");
+    for (const el of $$("[data-view-count]")) {
+      const count = counts[el.dataset.viewCount];
+      if (count != null) el.textContent = count.toLocaleString();
+    }
   } catch { /* 件数は次の更新で直る */ }
 }
 

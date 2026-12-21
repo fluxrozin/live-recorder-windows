@@ -111,8 +111,7 @@ def list_model(web, request) -> dict:
         groups.append({"key": "all", "label": "", "count": len(items), "rows": items, "reasons": []})
     return {
         "groups": groups, "total": len(items),
-        "counts": {"all": counts[""], "monitored": counts[""] - counts["off"], "live": counts["live"],
-                   "error": counts["error"], "off": counts["off"]},
+        "counts": counts,
         "views": [{"key": key, "label": status.STREAMER_VIEW_LABEL[key], "count": counts[key],
                    "href": "/streamers" + _query(model["q"], model["platform"], key, "?")} for key in status.STREAMER_VIEWS],
         "order_mode": model["order_mode"], "order_revision": model["order_revision"],

@@ -111,11 +111,12 @@ def test_list_partials_carry_counts_and_pages_expose_their_targets(tmp_path):
     service, engine, recording = _make_service(tmp_path, 18292)
     try:
         client = TestClient(service.app, base_url="http://127.0.0.1:18292")
-        # 配信者：見出しの「監視中」と切替の件数は、一覧の部分HTMLの data-* から合わせる
+        # 配信者：各切替の件数は一覧の部分HTMLから合わせる
         streamers_page = client.get("/streamers").text
-        assert 'data-count="monitored"' in streamers_page and 'data-view-count="live"' in streamers_page
+        assert 'href="/streamers?view=monitored" data-view="monitored"' in streamers_page
+        assert 'data-view-count="monitored"' in streamers_page and 'data-view-count="live"' in streamers_page
         part = client.get("/partials/streamers").text
-        assert 'class="lst"' in part and "data-counts=" in part and "data-view-counts=" in part
+        assert 'class="lst"' in part and "data-view-counts=" in part
         # 録画：見出しの件数と切替（すべて・問題あり・処理中）の件数は、一覧の部分HTMLの data-* から合わせる
         recordings_page = client.get("/recordings").text
         assert 'id="rec-head"' in recordings_page
@@ -177,12 +178,19 @@ def test_streamer_partial_refresh_keeps_selection_and_updates_header_counts(tmp_
                 pytest.skip("No Playwright Chromium/Chrome/Edge browser available")
             try:
                 page = browser.new_page()
+                errors = []
+                page.on("pageerror", lambda error: errors.append(str(error)))
                 page.set_viewport_size({"width": 1440, "height": 900})  # 一覧とパネルを並べる幅
                 page.goto(f"http://127.0.0.1:{port}/streamers/{s1['id']}", wait_until="networkidle")
                 row = page.locator(f'.lrows .li[data-sid="{s1["id"]}"]')
                 expect(row).to_have_attribute("aria-current", "true")
-                monitored = page.locator('[data-count="monitored"]')
+                monitored = page.locator('[data-view-count="monitored"]')
                 assert monitored.inner_text() == "2"
+                tab = page.locator('a[data-view="monitored"]')
+                tab.click()
+                expect(tab).to_have_attribute("aria-current", "true")
+                rows = page.locator(".lrows > .li")
+                expect(rows).to_have_count(2)
                 # 通知後の再取得で一覧が書き換わっても、選択行の表示は残る。
                 update_streamer(engine, s1["id"], display_name="One renamed")
                 service.events.notify("streamers")
@@ -193,9 +201,29 @@ def test_streamer_partial_refresh_keeps_selection_and_updates_header_counts(tmp_
                 update_streamer(engine, s2["id"], display_name="Two renamed", monitoring_enabled=False)
                 service.events.notify("streamers")
                 expect(monitored).to_have_text("1", timeout=8000)
+                expect(rows).to_have_count(1)
                 assert row.get_attribute("aria-current") == "true"
                 assert "cur" in (row.get_attribute("class") or "").split()
                 expect(page.locator('[data-view-count="off"]')).to_have_text("1")
+                page.locator('a[data-view=""]').press("Enter")
+                expect(rows).to_have_count(2)
+                page.set_viewport_size({"width": 1024, "height": 768})
+                page.goto(f"http://127.0.0.1:{port}/streamers?q=p1_&platform=tiktok")
+                tab.press("Enter")
+                expect(page).to_have_url(f"http://127.0.0.1:{port}/streamers?q=p1_&platform=tiktok&view=monitored")
+                expect(rows).to_have_count(1)
+                expect(row).to_be_visible()
+                row.locator('[data-toggle="mon"]').press("Space")
+                expect(monitored).to_have_text("0", timeout=8000)
+                expect(page.get_by_text("条件に合う配信者はいません")).to_be_visible()
+                page.set_viewport_size({"width": 390, "height": 844})
+                expect(tab).to_be_in_viewport()
+                page.locator('a[data-view="off"]').click()
+                expect(rows).to_have_count(2)
+                tab.click()
+                expect(tab).to_have_attribute("aria-current", "true")
+                expect(rows).to_have_count(0)
+                assert not errors
             finally:
                 browser.close()
     finally:

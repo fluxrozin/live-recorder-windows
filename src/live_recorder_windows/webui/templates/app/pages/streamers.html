@@ -9,8 +9,7 @@
     <h1>配信者</h1>
     <nav class="sub views" aria-label="表示の切替">
       {% for v in L.views %}
-      {% if loop.index == 2 %}<span>監視中 <span class="num" data-count="monitored">{{ L.counts.monitored|num }}</span></span>{% endif %}
-      <a href="{{ v.href }}" data-view="{{ v.key }}"{% if L.view == v.key %} aria-current="true"{% endif %}>{{ "登録" if v.key == "" else v.label }} <span class="num" data-view-count="{{ v.key }}">{{ v.count|num }}</span></a>
+      <a href="{{ v.href }}" data-view="{{ v.key }}"{% if L.view == v.key %} aria-current="true"{% endif %}>{{ v.label }} <span class="num" data-view-count="{{ v.key }}">{{ v.count|num }}</span></a>
       {% endfor %}
     </nav>
   </div>

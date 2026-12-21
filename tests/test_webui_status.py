@@ -45,7 +45,6 @@ def test_labels_are_the_same():
     assert old.AUTO_HOLD_LABEL == status.AUTO_HOLD_LABEL
     assert old.SUPPRESS_BADGE == status.SUPPRESS_BADGE
     assert old.SUPPRESS_NOTICE == status.SUPPRESS_NOTICE
-    assert old.STREAMER_VIEWS == status.STREAMER_VIEWS
 
 
 @pytest.mark.parametrize("pair", range(len(LABEL_SETS)))
@@ -164,17 +163,20 @@ def test_monitor_status_matches_monitor_badge():
             assert status.monitor_resolved(state, reason) == old.monitor_resolved(state, reason)
 
 
-def test_streamer_view_match_is_the_same():
+def test_streamer_views_and_groups():
+    assert status.STREAMER_VIEWS == ("", "monitored", "live", "error", "off")
     for enabled, state, error in itertools.product((True, False), ("LIVE", "OFFLINE", "UNKNOWN", "ERROR", "DISABLED"), (None, "", "x")):
         row = {"monitoring_enabled": enabled, "monitor_state": state, "last_error": error}
-        for view in old.STREAMER_VIEWS:
-            assert status.streamer_view_match(row, view) == old.streamer_view_match(row, view)
+        assert status.streamer_view_match(row, "")
+        assert status.streamer_view_match(row, "monitored") is enabled
+        assert status.streamer_view_match(row, "off") is not enabled
+        assert status.streamer_view_match(row, "live") == (enabled and state == "LIVE")
+        assert status.streamer_view_match(row, "error") == (enabled and state in ("ERROR", "UNKNOWN") and bool(error))
         group = status.streamer_group(row)
         assert group in {key for key, _ in status.STREAMER_GROUPS}
         # まとまりは表示の切替と同じ条件で分ける（エラーのまとまり＝「エラー」の切替）。
-        assert (group == "live") == old.streamer_view_match(row, "live")
-        assert (group == "error") == old.streamer_view_match(row, "error")
-        assert (group == "off") == old.streamer_view_match(row, "off")
+        for key in ("live", "error", "off"):
+            assert (group == key) == status.streamer_view_match(row, key)
 
 
 def test_status_returns_no_css_classes():

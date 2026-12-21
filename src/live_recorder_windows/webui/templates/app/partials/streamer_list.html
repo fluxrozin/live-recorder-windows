@@ -2,7 +2,7 @@
 {# 配信者一覧（全幅）。既定順はまとまり（配信中・エラー・待機中・監視OFF）の見出しを入れ、カスタム順は1列。
    パネルを開いている間は CSS で監視・自動録画・最終配信・録画の列を隠す。 #}
 {% set L = list %}
-<div class="lst" data-total="{{ L.total }}" data-order-rev="{{ L.order_revision }}" data-order-mode="{{ L.order_mode }}" data-can-reorder="{{ 'true' if L.can_reorder else 'false' }}" data-counts='{{ L.counts|tojson|forceescape }}' data-view-counts='{{ L.views|map(attribute="count")|list|tojson|forceescape }}'>
+<div class="lst" data-total="{{ L.total }}" data-order-rev="{{ L.order_revision }}" data-order-mode="{{ L.order_mode }}" data-can-reorder="{{ 'true' if L.can_reorder else 'false' }}" data-view-counts='{{ L.counts|tojson|forceescape }}'>
   {% if L.order_mode == "custom" and L.filtered %}<p class="hp lst-note">カスタム順の並べ替えは、絞り込みと表示の切替を解除したときだけ使えます。</p>{% endif %}
   {% if L.can_reorder %}
   <div class="rbar" id="reorder-bar"><span class="hp" id="reorder-hint">ハンドルをドラッグ、またはハンドルで Space を押して矢印キーで並べ替え</span><span class="sp"></span><button type="button" class="btn sm" id="reorder-cancel" hidden>取消</button><button type="button" class="btn sm pri" id="reorder-save" hidden>順序を保存</button></div>
