@@ -3776,15 +3776,19 @@ class Web:
     async def api_external_regen(self, request: Request):
         body = await self.read_json(request)
         profile, condition, include_manual = self._regeneration_body(
-            body, {"profile_id", "condition", "include_manual", "confirm_overwrite_manual"},
+            body, {"profile_id", "condition", "include_manual", "confirm_overwrite_manual", "expected_segments"},
         )
+        expected = body.get("expected_segments")
+        if (type(expected) is not list or len(expected) > 5000
+                or any(type(item) is not str or not VOICE_ID.fullmatch(item) for item in expected)):
+            raise Rejected(422, "確認した対象の区間を指定してください")
         confirm = body.get("confirm_overwrite_manual", False)
         if type(confirm) is not bool:
             raise Rejected(422, "手動版の上書き確認は真偽値で指定してください")
         await self._external_guard()
         result = await self._external_run(
             self.service.external.start_regeneration, profile, condition,
-            include_manual=include_manual, confirm_overwrite_manual=confirm,
+            include_manual=include_manual, confirm_overwrite_manual=confirm, expected_segments=expected,
         )
         self.service.events.notify("history", "speech", "dashboard")
         return result

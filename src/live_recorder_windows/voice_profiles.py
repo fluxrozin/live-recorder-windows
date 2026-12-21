@@ -193,6 +193,21 @@ def sample_distribution(samples: list[dict], vectors: dict[str, np.ndarray]) -> 
     return result
 
 
+def profile_sessions_condition(profile_id: str):
+    """配信者に属する録画の条件。通常録画は録画のアカウント（登録中・未アーカイブの streamers 行）経由、外部動画は直接指定。
+    `_account_of_session` と同じ解決を使い、一括再生成の対象・取消・パネルの録画一覧が同じ集合を指す。"""
+    broadcast, account, owner = broadcasts.alias(), streamers.alias(), sessions.alias()
+    linked = sa.select(owner.c.id).select_from(
+        owner.join(broadcast, owner.c.broadcast_id == broadcast.c.id).join(
+            account, sa.and_(account.c.platform == broadcast.c.platform, account.c.normalized_id == broadcast.c.account),
+        )
+    ).where(account.c.registered.is_(True), account.c.archived_at.is_(None), account.c.speaker_profile_id == profile_id)
+    return sa.or_(
+        sa.and_(sessions.c.origin == EXTERNAL_ORIGIN, sessions.c.speaker_profile_id == profile_id),
+        sa.and_(sessions.c.origin != EXTERNAL_ORIGIN, sessions.c.id.in_(linked)),
+    )
+
+
 class VoiceError(ValueError):
     def __init__(self, status: int, message: str):
         super().__init__(message)
@@ -725,6 +740,14 @@ class VoiceProfiles:
         if (not isinstance(cue_ids, list) or not 1 <= len(cue_ids) <= MAX_BATCH
                 or any(type(cid) is not int for cid in cue_ids) or len(set(cue_ids)) != len(cue_ids)):
             raise VoiceError(422, f"登録する発話は1〜{MAX_BATCH}件を指定してください")
+        with self.engine.connect() as connection:
+            origin = connection.scalar(
+                sa.select(sessions.c.origin).select_from(segments.join(sessions, segments.c.session_id == sessions.c.id))
+                .where(segments.c.id == segment_id)
+            )
+        if origin == EXTERNAL_ORIGIN:
+            # 外部動画からのプロファイル登録は初版の対象外（2026-12-21 利用者決定）
+            raise VoiceError(409, "外部動画の区間からは、声のプロファイルへ登録できません")
         self._require_idle_storage()
         self._require_models()
         if not self._job.acquire(blocking=False):

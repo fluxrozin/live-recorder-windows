@@ -96,7 +96,7 @@ Webのコードを別リポジトリやWindows側へ置かない。JSONは `src/
 | `POST /api/v1/external-videos/import/cancel` | 取り込みの中止（処理済みの動画は残す） |
 | `POST /api/v1/external-videos/{session_id}/comment-sync/preview` / `POST .../comment-sync` | 同期未確定コメントの確認（保存しない）／確定（asis＝ideo・roadcast・bsolute、origin＝時:分:秒（ideo では不要）、offset_ms）。確定は標準ASSだけを作り直す。同期未確定でなければ409、不正な入力は422 |
 | `POST /api/v1/external-videos/regeneration/plan` | 配信者単位の一括再生成の対象と除外理由（`profile_id`・`condition`・`include_manual`）。開始しない |
-| `POST /api/v1/external-videos/regeneration` | 上記を開始（202）。`include_manual` のときは `confirm_overwrite_manual` が必須（なければ422） |
+| `POST /api/v1/external-videos/regeneration` | 上記を開始（202）。`include_manual` のときは `confirm_overwrite_manual` が必須（なければ422）。`expected_segments`（確認で示した対象の区間ID。必須）が今の対象と一致しなければ409で何も開始しない |
 | `POST /api/v1/external-videos/regeneration/cancel` | 配信者の一括再生成で起動した未開始（待機中）の拡張ASSだけを取り消す（`profile_id`。区間のスナップショットに残した一括の印で識別し、個別の再生成や自動生成は取り消さない）。処理中の区間と公開済み版は変えない。取消数と処理中の数を返す |
 | `DELETE /api/v1/sessions/{id}` | 外部動画では、参照は登録解除、管理コピーは管理コピーを含めた削除になる（`keep_subtitles=1` で参照の生成字幕を残す）。録画のアーカイブ削除台帳は使わない |
 <a id="d-web-speaker-profile"></a>

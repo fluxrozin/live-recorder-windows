@@ -396,7 +396,7 @@ async function regenerate(button, profileId) {
     facts, ok: "作り直す", danger: manual,
   });
   if (!ok) return;
-  const started = await voice("POST", "/api/v1/external-videos/regeneration", { ...body, confirm_overwrite_manual: manual });
+  const started = await voice("POST", "/api/v1/external-videos/regeneration", { ...body, confirm_overwrite_manual: manual, expected_segments: plan.targets.map((x) => x.segment_id) });
   if (started) { toast(`${started.accepted.length.toLocaleString()}区間の作り直しを受け付けました${started.skipped.length ? `（${started.skipped.length}区間は受け付けられませんでした）` : ""}`); regions.mark(["streamers", "history"]); }
 }
 // 一括再生成の未開始分（待機中）だけを取り消す。処理中の区間と公開済みの字幕には触れない。

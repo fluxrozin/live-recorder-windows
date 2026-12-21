@@ -615,8 +615,11 @@ def test_regeneration_api_validates_and_reports_plan(env):
         "profile_id": profile, "condition": "unknown",
     }).status_code == 422
     assert client.post("/api/v1/external-videos/regeneration", headers=headers, json={
-        "profile_id": profile, "condition": "standard_only", "include_manual": True,
+        "profile_id": profile, "condition": "standard_only", "include_manual": True, "expected_segments": [],
     }).status_code == 422  # 手動版の上書きを確認していない
+    assert client.post("/api/v1/external-videos/regeneration", headers=headers, json={
+        "profile_id": profile, "condition": "standard_only",
+    }).status_code == 422  # 確認した対象を示していない
 
 # ------------------------------------------------------------------ 同期未確定コメントの確定
 def _unsynced_import(env, **entry):
@@ -770,13 +773,8 @@ def test_profile_panel_lists_external_videos_with_origin_tag(env):
 
 def test_regeneration_plan_counts_normal_recordings_of_the_profile(env):
     service, engine, _recording, profile, _thin, hdd = env
-    with engine.connect() as connection:
-        session_id = connection.scalar(sa.select(segments.c.session_id).where(segments.c.id == SEGMENT))
-        broadcast_id = connection.scalar(sa.select(sessions.c.broadcast_id).where(sessions.c.id == session_id))
-        streamer_id = connection.scalar(sa.select(streamers.c.id).where(streamers.c.speaker_profile_id == profile))
-    # 試験データの組み方：既定の通常録画は別の配信者のものなので、配信者プロファイルに結び付いた配信者へ付け替える
+    # 通常録画は録画のアカウント（platform/account）から配信者を引く。既定の試験データのアカウントは配信者に結び付いている
     with engine.begin() as connection:
-        connection.execute(broadcasts.update().where(broadcasts.c.id == broadcast_id).values(streamer_id=streamer_id))
         connection.execute(segments.update().where(segments.c.id == SEGMENT).values(
             speech_state="completed", speech_cue_count=5, ass_state="completed", ass_attempt_kind="standard"))
     external = _import(service, _video(hdd), "reference", profile_id=profile)
@@ -845,3 +843,46 @@ def test_confirm_does_not_replace_a_manual_extended_ass(env):
 def _profile_version(engine, profile_id):
     with engine.connect() as connection:
         return connection.scalar(sa.select(speaker_profiles.c.version).where(speaker_profiles.c.id == profile_id))
+
+
+def test_start_regeneration_refuses_when_targets_changed_since_confirmation(env):
+    service, engine, _recording, profile, _thin, hdd = env
+    session_id = _import(service, _video(hdd), "reference", profile_id=profile)["session_id"]
+    seg = _session(engine, session_id)[1]
+    _process(service, seg.id)
+    with engine.begin() as connection:
+        connection.execute(segments.update().where(segments.c.id == seg.id).values(ass_state="completed", ass_attempt_kind="standard"))
+    plan = service.external.regeneration_plan(profile, "standard_only")
+    shown = [t["segment_id"] for t in plan["targets"]]
+    assert shown == [seg.id]
+    with pytest.raises(external_videos.ExternalVideoError, match="変わりました") as info:
+        service.external.start_regeneration(profile, "standard_only", expected_segments=[])
+    assert info.value.status == 409
+    assert _segment(engine, seg.id).ass_state == "completed"  # 何も始めていない
+    started = service.external.start_regeneration(profile, "standard_only", expected_segments=shown)
+    assert started["accepted"] == [seg.id] and started["batch_id"]
+
+
+def test_regeneration_excludes_sessions_being_migrated_or_deleted(env, monkeypatch):
+    service, engine, _recording, profile, _thin, hdd = env
+    session_id = _import(service, _video(hdd), "reference", profile_id=profile)["session_id"]
+    seg = _session(engine, session_id)[1]
+    _process(service, seg.id)
+    with engine.begin() as connection:
+        connection.execute(segments.update().where(segments.c.id == seg.id).values(ass_state="completed", ass_attempt_kind="standard"))
+    monkeypatch.setattr(service.subtitles, "migration_running", lambda: True)
+    reasons = {e["segment_id"]: e["reason"] for e in service.external.regeneration_plan(profile, "standard_only")["excluded"]}
+    assert "移行中" in reasons[seg.id]
+    monkeypatch.setattr(service.subtitles, "migration_running", lambda: False)
+    monkeypatch.setattr(service.subtitles, "_archive_deletion_recorded", lambda _session: True)
+    reasons = {e["segment_id"]: e["reason"] for e in service.external.regeneration_plan(profile, "standard_only")["excluded"]}
+    assert "削除中" in reasons[seg.id]
+
+
+def test_profile_registration_from_external_video_is_refused(env):
+    service, engine, _recording, profile, _thin, hdd = env
+    session_id = _import(service, _video(hdd), "reference", profile_id=profile)["session_id"]
+    seg = _session(engine, session_id)[1]
+    row = _process(service, seg.id)
+    with pytest.raises(Exception, match="外部動画"):
+        service.voices.register(seg.id, external_videos.speech_generation(row), [1], profile)

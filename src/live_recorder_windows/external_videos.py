@@ -45,6 +45,7 @@ from .files import (
 from .media import MediaTools
 from .media_ops import reconcile_subtitle_replacements, subtitle_hold_message
 from .subtitles import extended_ass_generation, speech_generation
+from .voice_profiles import profile_sessions_condition
 
 logger = logging.getLogger(__name__)
 
@@ -797,13 +798,8 @@ class ExternalVideos:
                     .outerjoin(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
                     .outerjoin(streamers, broadcasts.c.streamer_id == streamers.c.id)
                 )
-                .where(
-                    segments.c.state == "valid",
-                    sa.or_(
-                        sa.and_(sessions.c.origin == EXTERNAL_ORIGIN, sessions.c.speaker_profile_id == profile_id),
-                        sa.and_(sessions.c.origin != EXTERNAL_ORIGIN, streamers.c.speaker_profile_id == profile_id),
-                    ),
-                ).order_by(sessions.c.started_at.desc(), segments.c.segment_no)
+                .where(segments.c.state == "valid", profile_sessions_condition(profile_id))
+                .order_by(sessions.c.started_at.desc(), segments.c.segment_no)
             ).all()
         targets: list[dict] = []
         excluded: list[dict] = []
@@ -833,6 +829,10 @@ class ExternalVideos:
     def _exclusion(self, row, condition, profile, published, manual, include_manual) -> str | None:
         if row.ended_at is None or row.recording_state == "active":
             return "録画中です"
+        if self.subtitles.migration_running and self.subtitles.migration_running():
+            return "移行中です"
+        if self.subtitles._archive_deletion_recorded(row.session_id):
+            return "削除中です（アーカイブの削除処理が始まっています）"
         if row.ass_state in ("pending", "running") or row.speech_state in ("pending", "running", None):
             return "字幕を処理中です"
         if row.speech_state != "completed" or not row.speech_cue_count:
@@ -871,18 +871,10 @@ class ExternalVideos:
         with self.engine.connect() as connection:
             rows = connection.execute(
                 sa.select(segments.c.id, segments.c.ass_state, segments.c.ass_attempt_snapshot_json)
-                .select_from(
-                    segments.join(sessions, segments.c.session_id == sessions.c.id)
-                    .outerjoin(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
-                    .outerjoin(streamers, broadcasts.c.streamer_id == streamers.c.id)
-                )
+                .select_from(segments.join(sessions, segments.c.session_id == sessions.c.id))
                 .where(
                     segments.c.state == "valid", segments.c.ass_attempt_kind == "extended",
-                    segments.c.ass_state.in_(("pending", "running")),
-                    sa.or_(
-                        sa.and_(sessions.c.origin == EXTERNAL_ORIGIN, sessions.c.speaker_profile_id == profile_id),
-                        sa.and_(sessions.c.origin != EXTERNAL_ORIGIN, streamers.c.speaker_profile_id == profile_id),
-                    ),
+                    segments.c.ass_state.in_(("pending", "running")), profile_sessions_condition(profile_id),
                 )
             ).all()
         return [row for row in rows if _snapshot(row.ass_attempt_snapshot_json).get("batch_id")]
@@ -902,10 +894,13 @@ class ExternalVideos:
         self._notify()
         return {"profile_id": profile_id, "cancelled": cancelled, "running": running}
     def start_regeneration(self, profile_id: str, condition: str, *, include_manual: bool = False,
-                           confirm_overwrite_manual: bool = False) -> dict:
+                           confirm_overwrite_manual: bool = False, expected_segments: list[str] | None = None) -> dict:
         if include_manual and not confirm_overwrite_manual:
             raise ExternalVideoError(422, "手動版を含める場合は、手動版への上書きを確認してください")
         plan = self.regeneration_plan(profile_id, condition, include_manual=include_manual)
+        if expected_segments is not None and set(expected_segments) != {target["segment_id"] for target in plan["targets"]}:
+            # 確認ダイアログで示した対象と今の対象が違う（状態が変わった）。何も始めず、確認し直してもらう。
+            raise ExternalVideoError(409, "作り直す対象が確認したときから変わりました。もう一度「対象を確認…」から実行してください")
         accepted, skipped = [], []
         batch_id = uuid4().hex
         for target in plan["targets"]:
