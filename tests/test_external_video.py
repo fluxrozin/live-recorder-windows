@@ -1003,6 +1003,26 @@ def test_recordings_list_filters_and_unknown_date(env):
     assert client.get("/search?q=2026-12-20").status_code == 200
 
 
+def test_overview_shows_pipeline_for_external_videos(env):
+    # 外部動画は放送（サービス・アカウント）を持たないが、工程は通常録画と同じ5段を出す
+    service, engine, _recording, profile, _thin, hdd = env
+    client, _headers = _client(service)
+    dated = _import(service, _video(hdd), "reference", profile_id=profile)["session_id"]
+    undated = _import(service, _video(hdd, "日付なし.mp4", b"z"), "managed")["session_id"]
+    _process(service, _session(engine, dated)[1].id)
+
+    def flow(session_id):
+        block = client.get(f"/recordings/{session_id}").text.partition('<ol class="fsb"')[2].partition("</ol>")[0]
+        return dict(re.findall(r"<b>([^<]+)</b><small>([^<]*)</small>", block))
+
+    stages = ["録画", "コメント", "文字起こし", "ASS", "SRT"]
+    for session_id in (NORMAL_SESSION, dated, undated):
+        assert list(flow(session_id)) == stages
+    assert flow(dated)["録画"] == flow(undated)["録画"] == "保存済み"
+    # 別の録画の行を拾わない（文字起こしの状態が録画ごとに違う）
+    assert flow(dated)["文字起こし"] == "収録済み" and flow(undated)["文字起こし"] == "未生成"
+
+
 def test_service_filter_uses_source_platform_of_external_videos(env):
     """サービスの絞り込みは外部動画に指定した元サービスも見る。件数・行の表示・APIも同じ条件にする。"""
     service, engine, _recording, profile, _thin, hdd = env

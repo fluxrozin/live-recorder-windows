@@ -41,14 +41,9 @@ async def load(web, session_id: str, *, files: bool = True) -> dict | None:
 
 
 def _history_row(web, s: dict) -> dict | None:
-    """一覧と同じ集計の1行（工程の判定に使う）。この録画の開始時刻だけに絞って読む。"""
-    started = s.get("started_at")
-    if not started:
-        return None
-    stamp = started if isinstance(started, str) else started.isoformat()
-    rows, _ = web.recorder.history(1, 50, None, None, accounts=[(s["platform"], s["account"])],
-                                   date_from_utc=stamp, date_to_utc=stamp + "~")
-    return next((r for r in rows if r["id"] == s["id"]), None)
+    """一覧と同じ集計の1行（工程の判定に使う）。外部動画はアカウントを持たないため、録画のIDで読む。"""
+    rows, _ = web.recorder.history(1, 1, None, None, session_id=s["id"])
+    return rows[0] if rows else None
 
 
 def head(web, s: dict) -> dict:

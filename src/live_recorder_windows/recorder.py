@@ -1251,7 +1251,7 @@ class Recorder:
         profile_id: str | None = None,
         date_from: str | None = None, date_to: str | None = None,
         date_from_utc: str | None = None, date_to_utc: str | None = None,
-        accounts: list[tuple[str, str]] | None = None,
+        accounts: list[tuple[str, str]] | None = None, session_id: str | None = None,
         extra_active_sessions: set[str] | tuple[str, ...] = (),
     ) -> tuple[list[dict], int]:
         seg_agg = (
@@ -1316,6 +1316,8 @@ class Recorder:
             origin=origin, storage_mode=storage_mode, profile_id=profile_id, date_from=date_from, date_to=date_to, date_from_utc=date_from_utc, date_to_utc=date_to_utc,
             extra_active_sessions=extra_active_sessions,
         )
+        if session_id:
+            conditions.append(sessions.c.id == session_id)
         for cond in conditions:
             query, count = query.where(cond), count.where(cond)
         with self.engine.connect() as connection:
