@@ -60,6 +60,7 @@ from .database import (
     comments,
     segments,
     sessions,
+    source_platform,
     speaker_profiles,
     streamers,
 )
@@ -4722,7 +4723,7 @@ class SubtitlePipeline:
         )
         conds = []
         if platform:
-            conds.append(broadcasts.c.platform == platform)
+            conds.append(source_platform() == platform)
         if state:
             conds.append(segments.c.speech_state == state)
         if srt_state:

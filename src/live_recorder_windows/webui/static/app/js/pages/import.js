@@ -84,6 +84,7 @@ function renderRow(item, index) {
     },
   });
   row._profile = profile;
+  row._platform = platform;
   row._check = check;
   return row;
 }
@@ -169,9 +170,14 @@ export function start() {
     for (const row of document.querySelectorAll("#imp-rows > li")) if (!row._check.disabled) row._check.checked = event.target.checked;
     summarize();
   });
+  // 「変更しない」の項目は、行ごとの指定やTXTから分かったサービスを残す。
+  const bulk = [[$("#imp-bulk-profile"), "_profile"], [$("#imp-bulk-platform"), "_platform"]];
+  const syncBulk = () => { $("#imp-bulk-apply").disabled = bulk.every(([select]) => select.value === "keep"); };
+  for (const [select] of bulk) select.addEventListener("change", syncBulk);
+  syncBulk();
   $("#imp-bulk-apply").addEventListener("click", () => {
-    const value = $("#imp-bulk-profile").value;
-    for (const row of document.querySelectorAll("#imp-rows > li")) if (row._check.checked) row._profile.value = value;
+    const rows = [...document.querySelectorAll("#imp-rows > li")].filter((row) => row._check.checked);
+    for (const [select, field] of bulk) if (select.value !== "keep") for (const row of rows) row[field].value = select.value;
   });
   $("#imp-rows").addEventListener("change", summarize);
   poll();

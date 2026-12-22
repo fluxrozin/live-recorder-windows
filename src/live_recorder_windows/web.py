@@ -58,6 +58,7 @@ from .database import (
     comments,
     segments,
     sessions,
+    source_platform,
     speaker_profiles,
     streamers,
 )
@@ -2024,7 +2025,7 @@ class Web:
         page, size = self._page_params(request)
         params = request.query_params
         platform, mode = params.get("platform") or None, params.get("mode") or None
-        if platform not in (None, *self._filter_platforms()) or mode not in (None, *MODE_LABEL):
+        if platform not in (None, "unknown", *self._filter_platforms()) or mode not in (None, *MODE_LABEL):
             raise Rejected(422, "絞り込み条件が不正です")
         return page, size, platform, mode
 
@@ -2309,7 +2310,7 @@ class Web:
         else:
             query_platform, account_id, blocked = self._narrow_broadcaster(filters["platform"], filters["account"])
         if query_platform and not blocked:
-            scope.append(comment_stats.source_platform() == query_platform)
+            scope.append(source_platform() == query_platform)
         ord_cols = (ts_expr.asc(), comments.c.id.asc()) if order == "asc" else (ts_expr.desc(), comments.c.id.desc())
         no_id = filters["author_mode"] == "regular_name" and bool(filters["author"])
         speech_hits = [] if kind == "comment" or blocked or no_id else self.service.subtitles.search_speech_hits(

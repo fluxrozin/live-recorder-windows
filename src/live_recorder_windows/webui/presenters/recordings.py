@@ -6,7 +6,7 @@ import shutil
 
 import sqlalchemy as sa
 
-from ...database import EXTERNAL_ORIGIN, speaker_profiles, streamers
+from ...database import EXTERNAL_ORIGIN, STORAGE_REFERENCE, sessions, speaker_profiles, streamers
 from ...recorder import MODE_LABEL, SERVICE_LABEL
 from ...streamers import avatar_mark
 from .. import status
@@ -23,6 +23,28 @@ def profile_names(web) -> dict[str, str]:
     """配信者プロファイルID → 名前。外部動画は配信者プロファイルを直接指定する。"""
     with web.service.engine.connect() as connection:
         return {row.id: row.name for row in connection.execute(sa.select(speaker_profiles.c.id, speaker_profiles.c.name))}
+
+
+def source_platforms(web, rows: list[dict]) -> dict[str, str]:
+    """外部動画のセッションID → 元の配信サービス（不明なら空）。一括指定の照合に使う。"""
+    ids = [row["id"] for row in rows if row.get("origin") == EXTERNAL_ORIGIN]
+    if not ids:
+        return {}
+    with web.service.engine.connect() as connection:
+        return {row.id: (row.external_metadata or {}).get("platform") or "" for row in connection.execute(
+            sa.select(sessions.c.id, sessions.c.external_metadata).where(sessions.c.id.in_(ids)))}
+
+
+def platform_choices(web) -> list[tuple[str, str]]:
+    """サービスの絞り込みの選択肢（録画一覧・検索）。「外部・不明」は元サービスを指定していない外部動画。"""
+    return [(p, SERVICE_LABEL.get(p, p)) for p in web._filter_platforms()] + [("unknown", "外部・不明")]
+
+
+def _select_block(row: dict, active: bool) -> str:
+    """一括処理の対象に選べない理由（録画詳細の削除と同じ文言）。受け付けるかどうかはサーバーが改めて判定する。"""
+    if active:
+        return "稼働中の録画セッションは削除できません"
+    return "" if row.get("ended_at") else "取得が確定終了していないセッションは削除できません"
 
 
 def external_who(name: str | None) -> dict:
@@ -84,6 +106,9 @@ def _rows(web, rows: list[dict], started_fmt: str = "%m/%d %H:%M") -> list[dict]
             "voice_activity": voice["label"] if voice and voice.get("session_id") == row["id"] else "",
             "pipeline": status.pipeline(row, act, row["_segments"] if "_segments" in row else parts.get(row["id"], [])),
             "quality": quality(row),
+            "profile_id": row.get("speaker_profile_id") or "",
+            "kind": ("reference" if row.get("storage_mode") == STORAGE_REFERENCE else "managed") if external else "recording",
+            "select_block": _select_block(row, act is not None),
         })
     return out
 
@@ -108,6 +133,10 @@ def list_model(web, request) -> dict:
     """録画一覧（UI§11.4）。絞り込みの検証（不正なら 422）と件数は web._recordings_model のまま使う。"""
     m = web._recordings_model(request)
     rows = {row["id"]: row for row in _rows(web, m["rows"], "%H:%M")}
+    for session_id, platform in source_platforms(web, m["rows"]).items():
+        rows[session_id]["source_platform"] = platform
+        if platform:
+            rows[session_id]["service"] += f"・{SERVICE_LABEL.get(platform, platform)}"
     days = [{
         "label": day["label"], "count": len(day["rows"]), "live": day["live"],
         "duration": web.hms(day["duration_ms"], ms=True) if day["duration_ms"] else "",
@@ -126,10 +155,10 @@ def list_model(web, request) -> dict:
         "days": days, "total": m["total"], "counts": m["need_counts"], "params": params, "page": m["page"],
         "pages": m["pages"], "size": m["size"], "filtered": m["filtered"], "extra": extra,
         "broadcasters": m["broadcasters"], "quality_filters": m["quality_filters"],
-        "platforms": [(p, SERVICE_LABEL.get(p, p)) for p in web._filter_platforms()],
+        "platforms": platform_choices(web),
         "views": VIEWS, "modes": MODES, "states": STATES, "page_sizes": PAGE_SIZES,
         "origins": ORIGINS, "storage_modes": STORAGE_MODES,
-        "running": len(web.recorder.active_rows()),
+        "running": len(web.recorder.active_rows()), "profiles": profile_names(web),
     }
 
 

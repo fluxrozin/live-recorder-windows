@@ -1,5 +1,6 @@
-// 録画一覧・検索：絞り込みの即時反映と、部分更新で変わった件数（見出し・切替）の反映。
+// 録画一覧・検索：絞り込みの即時反映、選択と一括処理、部分更新で変わった件数（見出し・切替）の反映。
 import * as back from "../components/back.js";
+import * as bulk from "../components/bulk.js";
 import * as filters from "../components/filters.js";
 import * as regions from "../core/regions.js";
 
@@ -22,5 +23,6 @@ export function start() {
   // 絞り込みは URL を置き換えるので、離れるときの URL を戻り先として残す
   window.addEventListener("pagehide", back.remember);
   filters.start();
+  bulk.start();
   regions.onPatched((name) => { if (name === "recordings") syncCounts(); });
 }

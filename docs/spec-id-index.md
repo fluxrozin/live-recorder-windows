@@ -321,6 +321,7 @@
 | 9      | 9. 録画履歴（`/recordings`）・セッション詳細         | [ui-spec.md](ui-spec.md#u-9)                              |
 | 9.1    | 9.1 一覧は録画セッション単位                         | [ui-spec.md](ui-spec.md#u-9-1)                            |
 | 9.1.1  | 9.1.1 セッション一覧の比較軸                         | [ui-spec.md](ui-spec.md#u-9-1-1)                          |
+| 9.1.2  | 9.1.2 複数選択と一括処理                             | [ui-spec.md](ui-spec.md#u-9-1-2)                          |
 | 9.2    | 9.2 配信セッション詳細の情報順                       | [ui-spec.md](ui-spec.md#u-9-2)                            |
 | 9.2.1  | 9.2.1 概要の並列比較と次の操作                       | [ui-spec.md](ui-spec.md#u-9-2-1)                          |
 | 9.3    | 9.3 セグメント・SRT・欠損の見せ方                    | [ui-spec.md](ui-spec.md#u-9-3)                            |

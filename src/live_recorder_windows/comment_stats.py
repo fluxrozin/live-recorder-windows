@@ -10,7 +10,7 @@ from __future__ import annotations
 import sqlalchemy as sa
 
 from .comment_srt import EXTERNAL_RAW_AUTHOR, parse_timeline_shifts, place_comments, segment_clock_from_row
-from .database import EXTERNAL_ORIGIN, broadcasts, comments, segments, sessions
+from .database import broadcasts, comments, segments, sessions, source_platform
 from .subtitles import read_transcript
 
 BIN_MS = 60_000
@@ -167,14 +167,6 @@ def session_people_counts(engine, session_ids: list[str]) -> dict[str, int]:
                 .group_by(comments.c.session_id)
             ).all()
         }
-
-
-def source_platform():
-    """元サービスが不明な外部動画を独立した集計にする。検索にも同じ条件を使う。"""
-    return sa.case(
-        (sessions.c.origin == EXTERNAL_ORIGIN, sa.func.coalesce(sessions.c.external_metadata["platform"].as_string(), "unknown")),
-        else_=broadcasts.c.platform,
-    )
 
 
 def regulars(engine, platform: str, account: str) -> list[dict]:

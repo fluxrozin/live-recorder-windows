@@ -9,7 +9,8 @@
 <h2 class="dayh" id="day-{{ loop.index }}">{{ day.label }}<small class="num">{{ day.count|num }}件{% if day.duration %}・{{ day.duration }}{% endif %}{% if day.size %}・{{ day.size }}{% endif %}{% if day.live %}・録画中{% endif %}</small></h2>
 <ul class="stack" aria-labelledby="day-{{ loop.index }}">
   {% for r in day.rows %}
-  <li><a class="sc g-rec" id="recording-{{ r.id }}" href="/recordings/{{ r.id }}">
+  {# 選択欄は行のリンクの外に置く。data-* は一括処理の対象と照合値（pages/recordings.js → components/bulk.js）。 #}
+  <li class="pick"><label class="pick-c"{% if r.select_block %} title="{{ r.select_block }}"{% endif %}><input type="checkbox" id="pick-{{ r.id }}" data-pick="{{ r.id }}" data-kind="{{ r.kind }}" data-title="{{ r.title }}" data-who="{{ r.who.name }}"{% if r.external %} data-profile-id="{{ r.profile_id }}" data-platform="{{ r.source_platform or '' }}"{% endif %} autocomplete="off" aria-label="「{{ r.title }}」を選択{% if r.select_block %}（{{ r.select_block }}）{% endif %}"{{ ' disabled' if r.select_block }}></label><a class="sc g-rec" id="recording-{{ r.id }}" href="/recordings/{{ r.id }}">
     <div class="who">{{ ui.avatar(r.who.avatar) }}<div class="who-t"><b class="nm">{{ r.title }}{% if r.live %} {{ ui.badge("rec", "録画中", True, "inl") }}{% endif %}</b><small>{{ r.who.name }}・{{ r.service }}{% if r.storage %}・{{ r.storage }}{% endif %}{% if r.mode and not r.external %}・{{ r.mode }}{% endif %}{% if r.voice_activity %}・{{ r.voice_activity }}{% endif %}</small></div></div>
     <span class="num">{{ r.started }}</span>
     {{ ui.duration(r) }}

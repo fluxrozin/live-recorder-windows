@@ -52,6 +52,7 @@ from .database import (
     comments,
     segments,
     sessions,
+    source_platform,
     streamers,
 )
 from .logs import redact_diagnostic
@@ -1409,7 +1410,7 @@ class Recorder:
         if storage_mode:
             conditions.append(sessions.c.storage_mode == storage_mode)
         if platform:
-            conditions.append(broadcasts.c.platform == platform)
+            conditions.append(source_platform() == platform)
         if mode:
             conditions.append(sessions.c.mode == mode)
         if account:

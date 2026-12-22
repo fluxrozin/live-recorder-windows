@@ -32,10 +32,11 @@
   </section>
 
   <section class="imp-step" id="imp-list-step" aria-labelledby="imp-h2" hidden>
-    <h2 id="imp-h2">2. 取り込む動画と配信者</h2>
+    <h2 id="imp-h2">2. 取り込む動画と配信者・配信サービス</h2>
     <div class="fbar">
-      <label class="fld">まとめて配信者を指定<select class="sel" id="imp-bulk-profile"><option value="">配信者を指定しない</option>{% for p in imp.profiles %}<option value="{{ p.id }}">{{ p.name }}</option>{% endfor %}</select></label>
-      <button type="button" class="btn sm" id="imp-bulk-apply">選択中の動画に適用</button>
+      <label class="fld">まとめて配信者を指定<select class="sel" id="imp-bulk-profile" autocomplete="off"><option value="keep">変更しない</option><option value="">配信者を指定しない</option>{% for p in imp.profiles %}<option value="{{ p.id }}">{{ p.name }}</option>{% endfor %}</select></label>
+      <label class="fld">まとめて配信サービスを指定<select class="sel" id="imp-bulk-platform" autocomplete="off"><option value="keep">変更しない</option><option value="">サービス不明</option>{% for key in external_platforms %}<option value="{{ key }}">{{ key|svc }}</option>{% endfor %}</select></label>
+      <button type="button" class="btn sm" id="imp-bulk-apply" disabled>選択中の動画に適用</button>
       <label class="chk"><input type="checkbox" id="imp-all" checked> すべて選択</label>
       <span class="note num" id="imp-summary" role="status"></span>
     </div>

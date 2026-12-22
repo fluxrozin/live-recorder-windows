@@ -17,3 +17,16 @@
 .hit .bd .bt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hit .bd .au { flex: 0 1 auto; max-width: 45%; overflow: hidden; text-overflow: ellipsis; }
 @media (max-width: 1180px) { .filters .search.big .inp { width: 300px; } }
+/* 選択と一括処理：選択欄は行カードの左の列に置き、見出し行も同じ幅だけ右へずらす */
+.pick { display: grid; grid-template-columns: 32px minmax(0, 1fr); align-items: stretch; }
+.pick-c { display: grid; place-items: center start; cursor: pointer; }
+.pick-c input, .bulk .chk input, .dlg .chk input { width: 16px; height: 16px; margin: 0; flex: none; accent-color: var(--acc); }
+.pick-c input { margin-left: 2px; }
+.pick-c:has(input:disabled) { cursor: default; }
+.pick:has(input:checked) > .sc { border-color: var(--acc); background: var(--info-bg); }
+.picks .colh.g-rec { margin-left: 32px; }
+.bulk { position: sticky; top: 0; z-index: 10; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; min-height: 40px; margin: -8px 0; padding: 6px 0 6px 2px; background: var(--layer); font-size: 13.5px; }
+.bulk-a { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
+.bulk .chk, .dlg .chk { display: inline-flex; align-items: center; gap: 8px; }
+.dlg .bulk-names { max-height: 168px; overflow-y: auto; padding: 8px 12px 8px 2em; border: 1px solid var(--stroke); border-radius: var(--r); overflow-wrap: anywhere; }
+.dlg .df.one { grid-template-columns: 1fr; }

@@ -33,6 +33,72 @@
     <span class="sort-note">取得開始が新しい順</span>
     <noscript><button type="submit" class="btn sm">絞り込む</button></noscript>
   </form>
-  <div data-region="recordings" data-src="/partials/recordings?{{ qs(p, page=list.page, page_size=list.size) }}" data-on="history sessions speech">{% include "app/partials/recordings_list.html" %}</div>
+  {# 選択と一括処理（components/bulk.js）。部分更新で作り直さないよう、一覧の領域の外に置く。 #}
+  <div class="bulk" id="bulk" role="group" aria-label="録画の一括処理" hidden>
+    <label class="chk"><input type="checkbox" id="bulk-all" autocomplete="off"> このページをすべて選択</label>
+    <span class="bulk-a" id="bulk-actions" hidden>
+      <b class="num" id="bulk-count" role="status"></b>
+      <button type="button" class="btn sm" id="bulk-profile" aria-describedby="bulk-note">配信者・サービスを指定…</button>
+      <button type="button" class="btn sm dng" id="bulk-delete">削除…</button>
+      <button type="button" class="btn sm sub" id="bulk-clear">選択を解除</button>
+      <span class="hp" id="bulk-note"></span>
+    </span>
+  </div>
+  <div class="picks" data-region="recordings" data-src="/partials/recordings?{{ qs(p, page=list.page, page_size=list.size) }}" data-on="history sessions speech">{% include "app/partials/recordings_list.html" %}</div>
 </div>
+{% endblock %}
+{% block dialogs %}
+<dialog class="dlg" id="bulk-profile-dialog" aria-labelledby="bp-title">
+  <form method="dialog" id="bulk-profile-form">
+    <div class="dc">
+      <h2 id="bp-title">配信者・配信サービスをまとめて指定</h2>
+      <p id="bp-target"></p>
+      <label class="fld">配信者
+        <select class="sel" name="profile_id" autocomplete="off" data-initial-focus>
+          <option value="keep">変更しない</option>
+          <option value="">配信者未指定</option>
+          {% for id, name in list.profiles|dictsort(by="value") %}<option value="{{ id }}">{{ name }}</option>{% endfor %}
+        </select>
+      </label>
+      {% if not list.profiles %}<p>配信者は<a href="/streamers">配信者一覧</a>で作成できます。</p>{% endif %}
+      <p>今後登録する声と、拡張ASSの自動生成に使う配信者を選びます。登録済みの声は元の配信者に残り、作成済みの字幕や保存場所は変わりません。</p>
+      <label class="fld">配信サービス
+        <select class="sel" name="platform" autocomplete="off">
+          <option value="keep">変更しない</option>
+          <option value="">サービス不明</option>
+          {% for key in external_platforms %}<option value="{{ key }}">{{ key|svc }}</option>{% endfor %}
+        </select>
+      </label>
+      <p>同じ配信者の同じサービスで投稿者IDが一致すると、常連の回数を合算します。サービス不明の動画は別に集計します。</p>
+    </div>
+    <div class="df"><button class="btn pri" type="submit" disabled>変更する</button><button type="button" class="btn" data-close>キャンセル</button></div>
+  </form>
+</dialog>
+<dialog class="dlg" id="bulk-delete-dialog" role="alertdialog" aria-labelledby="bd-title" aria-describedby="bd-what bd-warn">
+  <form method="dialog" id="bulk-delete-form">
+    <div class="dc">
+      <h2 id="bd-title"></h2>
+      <ul class="bulk-names" id="bd-names" tabindex="0" aria-label="対象の録画"></ul>
+      <ul id="bd-what">
+        <li data-for="recording"><b>通常の録画 <span data-n></span>件</b>：アーカイブ全体（動画、字幕〔拡張ASS・標準ASS・SRT〕、コメントと取得の履歴）を削除します。空になった日付フォルダと配信者フォルダも外します（録画先のルートは残します）</li>
+        <li data-for="managed"><b>管理コピー <span data-n></span>件</b>：管理コピーの動画と、LiveRecorderが作った字幕を削除します。取り込み元の原本・コメントファイル・既存の字幕には触れません</li>
+        <li data-for="reference"><b>原本を参照 <span data-n></span>件</b>：登録を解除します。<span id="bd-subs"></span></li>
+        <li data-for="reference">残る：参照の原本の動画、入力に使ったコメントファイル、元からあった字幕。変更もしません</li>
+        <li data-for="managed reference">外部動画の文字起こし・コメントと処理の履歴を、この一覧から外します。登録した声の特徴量は配信者に残りますが、その動画からの試聴・再抽出はできなくなります</li>
+      </ul>
+      <label class="chk" data-for="reference"><input type="checkbox" id="bd-keep-subs" autocomplete="off"> 原本を参照する動画は、本アプリが作った字幕も残す（登録だけを解除する）</label>
+      <div class="ib err" role="note"><span class="ib-i" aria-hidden="true">×</span><span id="bd-warn">削除・登録解除すると元に戻せません。</span></div>
+    </div>
+    <div class="df"><button type="submit" class="btn dngf">削除</button><button type="button" class="btn" data-close data-initial-focus>キャンセル</button></div>
+  </form>
+</dialog>
+<dialog class="dlg" id="bulk-run-dialog" aria-labelledby="br-title">
+  <div class="dc">
+    <h2 id="br-title"></h2>
+    <progress id="br-bar" aria-labelledby="br-title"></progress>
+    <p class="num" id="br-now" role="status"></p>
+    <ul class="bulk-names" id="br-fails" tabindex="0" aria-label="完了しなかった録画と理由" hidden></ul>
+  </div>
+  <div class="df one"><button type="button" class="btn" id="br-stop">残りを中止</button><button type="button" class="btn pri" id="br-close" hidden>閉じる</button></div>
+</dialog>
 {% endblock %}

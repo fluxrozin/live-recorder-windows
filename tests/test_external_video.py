@@ -870,7 +870,7 @@ def test_browser_external_platform_import_edit_and_regular_search(tmp_path, brow
             page.goto(base + "/recordings/import")
             page.locator("#imp-folder").fill(str(folder))
             page.locator("#imp-scan").click()
-            source = page.get_by_role("combobox", name="配信サービス")
+            source = page.locator("#imp-rows").get_by_role("combobox", name="配信サービス")
             expect(source).to_have_value("twitcasting")
             source.select_option("tiktok")
             page.locator("#imp-start").click()
@@ -1001,6 +1001,40 @@ def test_recordings_list_filters_and_unknown_date(env):
     for tab in ("timeline", "logs"):
         assert client.get(f"/recordings/{dated}/{tab}").status_code == 200
     assert client.get("/search?q=2026-12-20").status_code == 200
+
+
+def test_service_filter_uses_source_platform_of_external_videos(env):
+    """サービスの絞り込みは外部動画に指定した元サービスも見る。件数・行の表示・APIも同じ条件にする。"""
+    service, engine, _recording, profile, _thin, hdd = env
+    client, headers = _client(service)
+    tiktok = _import(service, _video(hdd, "2026-12-18_a.mp4", b"a"), "reference", profile_id=profile, platform="tiktok")["session_id"]
+    cast = _import(service, _video(hdd, "2026-12-19_b.mp4", b"b"), "managed", platform="twitcasting")["session_id"]
+    unset = _import(service, _video(hdd, "2026-12-20_c.mp4", b"c"), "reference")["session_id"]
+    everything = {NORMAL_SESSION, tiktok, cast, unset}
+
+    def check(query: str, expected: set[str]) -> str:
+        page = client.get(f"/recordings?{query}")
+        assert page.status_code == 200
+        assert {sid for sid in everything if f'id="recording-{sid}"' in page.text} == expected
+        assert f'id="rec-head">{len(expected)}件<' in page.text
+        return page.text
+
+    text = check("", everything)
+    assert "外部動画・TikTok・原本を参照" in text and "外部動画・ツイキャス・管理コピー" in text and "外部動画・原本を参照" in text
+    check("platform=tiktok", {tiktok})
+    check("platform=twitcasting", {NORMAL_SESSION, cast})
+    check("platform=twitcasting&origin=external", {cast})
+    check(f"platform=tiktok&account=profile/{profile}", {tiktok})
+    check("platform=instagram", set())
+    assert '<option value="unknown" selected>外部・不明</option>' in check("platform=unknown", {unset})
+    assert client.get("/recordings?platform=bogus").status_code == 422
+    assert {row["id"] for row in client.get("/api/v1/sessions?platform=tiktok").json()["items"]} == {tiktok}
+    assert {row["session_id"] for row in client.get("/api/v1/speech?platform=tiktok").json()["items"]} == {tiktok}
+    # 取り込んだ後に指定し直しても、再取り込みなしで反映する
+    body = {"expected_profile_id": None, "profile_id": None, "expected_platform": None, "platform": "tiktok"}
+    assert client.post(f"/api/v1/external-videos/{unset}/profile", headers=headers, json=body).status_code == 200
+    check("platform=tiktok", {tiktok, unset})
+    check("platform=unknown", set())
 
 
 def test_session_delete_api_routes_external_videos(env):

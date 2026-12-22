@@ -150,6 +150,15 @@ SESSION_PLATFORM = sa.func.coalesce(broadcasts.c.platform, EXTERNAL_ORIGIN).labe
 SESSION_ACCOUNT = sa.func.coalesce(broadcasts.c.account, "").label("account")
 SESSION_TITLE = sa.func.coalesce(broadcasts.c.title, sessions.c.external_title, "").label("title")
 
+
+def source_platform():
+    """元の配信サービス。外部動画は指定した値（未指定は 'unknown'）。録画一覧・検索・字幕の絞り込みと常連の集計で共用する。"""
+    return sa.case(
+        (sessions.c.origin == EXTERNAL_ORIGIN, sa.func.coalesce(sessions.c.external_metadata["platform"].as_string(), "unknown")),
+        else_=broadcasts.c.platform,
+    )
+
+
 segments = sa.Table(
     "segments", metadata,
     sa.Column("id", sa.String, primary_key=True),

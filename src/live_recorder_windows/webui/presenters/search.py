@@ -8,7 +8,7 @@ import sqlalchemy as sa
 from ...comment_srt import EXTERNAL_RAW_AUTHOR
 from ...database import broadcasts, sessions
 from ...recorder import SERVICE_LABEL
-from .recordings import display_names, who
+from .recordings import display_names, platform_choices, who
 
 KINDS = (("all", "すべて"), ("comment", "コメント"), ("speech", "発話"))
 ORDERS = (("desc", "新しい順"), ("asc", "古い順"))
@@ -94,7 +94,7 @@ def model(web, request) -> dict:
         "groups": groups, "total": m["total"], "page": m["page"], "pages": m["pages"], "size": m["size"],
         "kind": m["kind"], "params": params, "filtered": filtered,
         "profiles": web.profile_choices(), "broadcasters": m["broadcasters"],
-        "platforms": [(p, SERVICE_LABEL.get(p, p)) for p in web._filter_platforms()] + [("unknown", "外部・不明")],
+        "platforms": platform_choices(web),
         "kinds": KINDS, "orders": ORDERS, "author_modes": tuple(_author_modes().items()),
         "sessions": len(groups),
     }
