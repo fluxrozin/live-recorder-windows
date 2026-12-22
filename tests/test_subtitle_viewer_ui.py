@@ -583,6 +583,58 @@ def test_gap_jump_keeps_unsaved_preview_after_interactive_change(tmp_path, brows
         engine.dispose()
 
 
+def test_recording_tabs_keep_spacing_and_do_not_overflow(tmp_path, browser_port):
+    """録画の概要・字幕・ログ：見出しは部分更新の囲みに入る。囲みがあってもタブと本文・カードどうしの間隔が消えず、
+    タブの位置がそろい、ページが横にあふれない。"""
+    from playwright.sync_api import sync_playwright
+
+    from live_recorder_windows.retry_budget import record_gap
+
+    service, engine, recording = _make_service(tmp_path, browser_port)
+    _seed_segment(engine, recording, srt_text=SAMPLE_SRT)
+    record_gap(engine, session_id="a" * 32, job_kind="recording", gap_kind="confirmed",
+               reason="media_gap:segment_no=1:media_ms=18000-23000:track=video",
+               started_at="2026-12-04T00:00:18+00:00", ended_at="2026-12-04T00:00:23+00:00")
+    server, thread = _serve(service)
+    gap = "([a, b]) => document.querySelector(b).getBoundingClientRect().top - document.querySelector(a).getBoundingClientRect().bottom"
+    try:
+        with sync_playwright() as p:
+            for options in ({"channel": "chrome"}, {"channel": "msedge"}, {}):
+                try:
+                    browser = p.chromium.launch(**options)
+                    break
+                except Exception:
+                    continue
+            else:
+                pytest.skip("No Playwright Chromium/Chrome/Edge browser available")
+            try:
+                page = browser.new_page()
+                page.set_default_timeout(6000)
+                base = f"http://127.0.0.1:{browser_port}{TL.removesuffix('/timeline')}"
+                for width in (1440, 1200, 390):
+                    page.set_viewport_size({"width": width, "height": 900})
+                    tops = []
+                    for path, pairs in (
+                        ("", [(".pivot", ".flow"), (".flow", ".gridd")]),
+                        ("/logs", [(".pivot", ".fbar"), (".fbar", ".lgv")]),
+                        (f"/timeline?seg={'b' * 32}", [(".pivot", ".cmd")]),
+                        ("/timeline?seg=all", [(".pivot", ".cmd")]),
+                    ):
+                        page.goto(base + path)
+                        for pair in pairs:
+                            assert page.evaluate(gap, list(pair)) >= 12, (width, path, pair)
+                        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), (width, path)
+                        tops.append(page.evaluate("document.querySelector('.pivot').getBoundingClientRect().top"))
+                    if width >= 1200:
+                        assert len(set(tops)) == 1, (width, tops)
+            finally:
+                browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        engine.dispose()
+
+
 def test_finish_panel_goes_above_rows_below_1100px_with_matching_tab_order(tmp_path, browser_port):
     """1100px以下の仕上げるは手順と作業パネルを時系列の上に置く（2026-12-18 利用者判断・案A）。読むと2列表示は行が先。
     CSS の order ではなく要素を移すので、Tab の順も見た目と同じ。「時系列へ戻る」は見えるリンクで時系列へ移る。"""

@@ -1,9 +1,11 @@
 /* 録画の字幕（読む／仕上げる）：上の操作行、状態の印、左の時系列と右の列（400px）。 */
-.tlw { display: grid; gap: 0; }
-.tlw .cmd { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 4px; margin-top: 12px; padding: 10px var(--pad-x); border-top: 1px solid var(--stroke); border-bottom: 1px solid var(--stroke); }
-.tlw .cmd .sep { width: 1px; height: 20px; margin: 0 8px; background: var(--stroke); }
+/* 行が少ないときも、2列の境の線と右の列の面を画面の下端まで伸ばす */
+.tlw { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+.tlw .cmd { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; padding: 10px var(--pad-x); border-top: 1px solid var(--stroke); border-bottom: 1px solid var(--stroke); }
+.tlw .cmd .sep { width: 1px; height: 20px; margin: 0 4px; background: var(--stroke); }
 .tlw .cmd .search .inp { width: 220px; }
-.tlw .cmd .search { margin-left: 8px; }
+/* 切替・検索欄と同じ高さに揃える */
+.tlw .cmd > .sel.sm, .tlw .cmd > .pop > .btn.sm, .tlw .cmd .dtf > .btn.sm { height: 32px; }
 .tlw .cmd .mode { margin-left: auto; }
 .tlw .tgl .off { display: inline-flex; align-items: center; height: 26px; padding: 0 10px; color: var(--mute); font-size: 13px; cursor: default; }
 .tlw .pad { padding: 10px var(--pad-x) 0; }
@@ -19,9 +21,12 @@
 /* 1100px以下の仕上げる（.ws.top）：パネルが先頭なので「作業パネルへ移動」は不要。「時系列へ戻る」は常に見えるリンクにする */
 .ws.top [data-skip-work] { display: none; }
 .ws.top .wp > [data-skip-back] { position: static; transform: none; align-self: flex-start; margin: 10px 16px 0; padding: 0; background: none; color: var(--acc); font-size: 13px; text-decoration: underline; }
-.ws { display: grid; grid-template-columns: minmax(0, 1fr) 400px; align-items: start; }
+.ws { display: grid; flex: 1; grid-template-columns: minmax(0, 1fr) 400px; align-items: start; }
 .ws.one { grid-template-columns: minmax(0, 1fr); }
 .lst { min-width: 0; padding: 6px 20px 24px var(--pad-x); }
+/* 境の線は時系列の側に引き、右の列より長い一覧でも途中で切れないようにする */
+.ws:not(.one) { background: var(--card); }
+.ws:not(.one) > .lst { align-self: stretch; border-right: 1px solid var(--stroke); background: var(--layer); }
 .rows { display: grid; }
 .lr { display: grid; grid-template-columns: 24px 76px minmax(0, 1fr); gap: 12px; align-items: start; min-height: 40px; padding: 8px 10px; border-radius: var(--r-s); font-size: 13.5px; }
 .lr.rd { grid-template-columns: 76px minmax(0, 1fr); }
@@ -47,9 +52,12 @@
 .lr input.ck { width: 18px; height: 18px; margin: 2px 0 0; accent-color: var(--acc); }
 .lr .orig { margin-top: 2px; }
 
-.wp { position: sticky; top: 0; display: flex; flex-direction: column; min-height: calc(100vh - 340px); max-height: 100vh; border-left: 1px solid var(--stroke); background: var(--card); }
+.wp { position: sticky; top: 0; display: flex; flex-direction: column; min-height: calc(100vh - 340px); max-height: 100vh; background: var(--card); }
 .wp > .wb, .wp > form.wb { flex: 1; overflow-y: auto; }
-.wb { display: grid; gap: 14px; align-content: start; padding: 16px 20px; }
+.wb { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-content: start; padding: 16px 20px; }
+/* 右の列のひとまとまり（見出し・図・説明・ボタン）の間隔 */
+.wb > [data-region], .wb > section:not(.exp), .wb .vbox { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; align-content: start; }
+.wb > .wf { margin: 0 -20px; }
 .wh { display: flex; align-items: center; gap: 8px; font: 600 15px/1.4 var(--font-d); }
 .wh > span, .wh > .btn { margin-left: auto; color: var(--sub); font: 400 12.5px var(--font-win); }
 .wh > .btn { color: var(--acc); }
@@ -76,6 +84,7 @@
 .exp .eh span { margin-left: auto; color: var(--sub); font-weight: 400; }
 .exp .el { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 8px 14px; border-top: 1px solid var(--stroke-2); font-size: 13px; }
 .exp .el.fl { align-items: flex-start; }
+.exp .el > .bdg, .exp .el > .num { flex: none; }
 .exp .el.fl > span:first-child { display: grid; min-width: 0; }
 .muted { color: var(--mute); }
 small.fn { color: var(--mute); font-size: 12px; overflow-wrap: anywhere; }
@@ -113,8 +122,17 @@ small.w { color: var(--warn); font-size: 12px; }
   .tlw .cmd .search .inp { width: 180px; }
 }
 @media (max-width: 1100px) {
-  .ws { grid-template-columns: minmax(0, 1fr); }
-  .wp { position: static; max-height: none; min-height: 0; border-left: 0; border-top: 1px solid var(--stroke); }
+  .ws { grid-template-columns: minmax(0, 1fr); align-content: start; }
+  .ws:not(.one) { background: none; }
+  .wp { position: static; max-height: none; min-height: 0; border-top: 1px solid var(--stroke); }
+  .ws:not(.one) > .lst { border-right: 0; }
+  /* 縦に積む幅では、一覧と作業パネルの左右を本文の余白にそろえる */
+  .lst { padding-right: var(--pad-x); }
+  .wp > .wb, .wf { padding-left: var(--pad-x); padding-right: var(--pad-x); }
+  .wb > .wf { margin: 0 calc(-1 * var(--pad-x)); }
+  .ws.top .wp > [data-skip-back] { margin-left: var(--pad-x); }
   .ws.top .wp { border-top: 0; border-bottom: 1px solid var(--stroke); }
   .tlw .cmd .mode { margin-left: 0; }
 }
+/* 折り返して並ぶ幅では、行の端に残る区切り線を出さない */
+@media (max-width: 1023px) { .tlw .cmd .sep { display: none; } }

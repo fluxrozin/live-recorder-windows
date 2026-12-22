@@ -2,10 +2,13 @@
 .crumb { padding: 24px var(--pad-x) 0; color: var(--sub); font-size: 14px; }
 .crumb a { color: var(--sub); }
 .crumb h1 { margin-top: 2px; color: var(--ink); font: 600 28px/1.25 var(--font-d); overflow-wrap: anywhere; }
-.rmeta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 6px var(--pad-x) 12px; color: var(--sub); font-size: 13.5px; }
+/* 高さは操作ボタンのある概要に揃える（タブを切り替えてもピボットの位置が動かない） */
+.rmeta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; min-height: 46px; padding: 6px var(--pad-x) 12px; color: var(--sub); font-size: 13.5px; }
 .rmeta .acts { margin-left: auto; display: flex; flex-wrap: wrap; gap: 8px; }
 .btn.dng:not(:disabled) { color: var(--err); }
-.pivot + .body.rec { padding-top: 20px; }
+/* 見出しと本文は部分更新の囲み（data-region）に入るため、隣接セレクターではなく本文と囲み自身に間隔を持たせる */
+.body.rec { padding-top: 20px; }
+.body.rec > [data-region="recording"] { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
 
 .flow { display: flex; flex-wrap: wrap; align-items: center; gap: 16px 24px; }
 .fsb { display: flex; align-items: flex-start; }
@@ -22,17 +25,22 @@
 .fsb .g.attn { background: var(--warn); }
 .fsb .g.fail { background: var(--err); }
 .fsb .g.na { background: var(--stroke-2); }
-.flow .nxt { margin-left: auto; max-width: 520px; }
+.flow > .note { flex-basis: 100%; }
+/* 帯：工程の右に入る幅があれば横に、無ければ次の行の全幅に置く。2件あるときは縦に積む */
+.nxts { display: grid; flex: 1 1 380px; gap: 8px; min-width: 0; }
+.nxts:not(:has(*)) { display: none; }
+.nxt > .ib-i + span { flex: 1 1 14em; min-width: 0; }
 
 .gridd { display: grid; grid-template-columns: minmax(0, 1fr) minmax(320px, 400px); gap: 16px; align-items: start; }
 .gridd > .col { display: grid; gap: 16px; min-width: 0; }
 .mtx th small { display: block; color: var(--sub); font-size: 12px; font-weight: 400; }
 .mtx td { min-width: 168px; vertical-align: top; }
 .mtx td .bdg { display: flex; }
+.mtx thead td { min-width: 0; }
 .mtx small { margin-top: 2px; }
 .mtx small.w { color: var(--warn); }
 .mtx small.fn { color: var(--mute); overflow-wrap: anywhere; }
-.mtx .cacts { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.mtx .cacts { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0 0 -11px; }
 .dens { display: block; width: 100%; height: 36px; }
 .dens rect { fill: #9CC3E6; }
 .dens a:hover rect { fill: var(--acc); }
@@ -40,9 +48,10 @@
 .gaps small { display: block; color: var(--sub); }
 .gaps .btn { margin-top: 4px; }
 @media (max-width: 1360px) { .gridd { grid-template-columns: minmax(0, 1fr); } .gridd > .col { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } }
-@media (max-width: 1180px) { .gridd > .col { grid-template-columns: minmax(0, 1fr); } .flow .nxt { margin-left: 0; max-width: none; } }
+@media (max-width: 1180px) { .gridd > .col { grid-template-columns: minmax(0, 1fr); } }
 .mtx { table-layout: auto; }
-.mtx tbody th, .mtx thead td { width: 92px; white-space: nowrap; }
+.mtx tbody th, .mtx thead td { width: 92px; padding-left: 0; white-space: nowrap; }
+.mtx tbody th { vertical-align: top; }
 
 .dens rect.gapm { fill: var(--err); }
 .dens line.shiftm { stroke: var(--warn); stroke-width: 2px; vector-effect: non-scaling-stroke; }
@@ -51,6 +60,8 @@
   .fsb { flex-wrap: wrap; row-gap: 14px; }
   .fsb li { width: 96px; }
   .fsb li::after { display: none; }
+  .rmeta .acts { margin-left: 0; justify-content: flex-start; }
+  .mtx td { min-width: 150px; }
 }
 /* コメントの盛り上がり：同じ高さのセルの5段階（色だけ）。凡例は同じ配色の四角 */
 .dens.heat a:hover rect { opacity: .75; }
@@ -59,7 +70,7 @@
 .dens rect.heat-2, .dens a:hover rect.heat-2 { fill: var(--heat-2); } .hh i.heat-2 { background: var(--heat-2); }
 .dens rect.heat-3, .dens a:hover rect.heat-3 { fill: var(--heat-3); } .hh i.heat-3 { background: var(--heat-3); }
 .dens rect.heat-4, .dens a:hover rect.heat-4 { fill: var(--heat-4); } .hh i.heat-4 { background: var(--heat-4); }
-.hh { display: flex; align-items: center; gap: 8px; margin: 4px 0 6px; font-size: 13px; } .hh .lg { margin-left: auto; color: var(--sub); font-size: 12px; font-weight: 400; display: inline-flex; align-items: center; gap: 3px; }
+.hh { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; margin: 4px 0 6px; font-size: 13px; } .hh .lg { margin-left: auto; color: var(--sub); font-size: 12px; font-weight: 400; display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
 .hh .lg i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
 
 /* 外部動画の削除ダイアログ：長い原本のパスで横にあふれさせない */

@@ -214,9 +214,10 @@ progress { width: 100%; height: 4px; accent-color: var(--acc); }
 .tb .rt { text-align: right; }
 .tb .nw { white-space: nowrap; }
 .tb .brk { overflow-wrap: anywhere; }
-.kvl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px 16px; font-size: 13.5px; }
+.kvl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px 16px; margin: 0; font-size: 13.5px; }
 .kvl dt { color: var(--sub); }
 .kvl dd { margin: 0; overflow-wrap: anywhere; }
+.kvl dd small { display: block; color: var(--sub); font-size: 12px; }
 .kvl.cols { grid-template-columns: max-content minmax(0, 1fr) max-content minmax(0, 1fr); }
 .pivot { display: flex; gap: 24px; padding: 0 var(--pad-x); }
 .pivot a { position: relative; padding-bottom: 8px; color: var(--sub); font-size: 15px; }
@@ -242,6 +243,7 @@ pre.trace { margin: 0; padding: 10px 12px; border: 1px solid var(--stroke); bord
   .colh { display: none; }
   .bdg { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
   .au { white-space: normal; overflow-wrap: anywhere; }
+  .dtr { flex-wrap: wrap; max-width: 100%; }
   .sc.g-rec, .sc.g-live { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
   .sc.g-rec > :first-child, .sc.g-live > :first-child { flex: 1 0 100%; min-width: 0; }
 }

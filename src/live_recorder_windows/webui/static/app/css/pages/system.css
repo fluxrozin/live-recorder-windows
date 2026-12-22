@@ -44,16 +44,24 @@
 .lv { font-weight: 600; color: var(--sub); }
 .lv.err { color: var(--err); }
 .lv.warn { color: var(--warn); }
-.lgd { position: sticky; top: 16px; max-height: calc(100vh - 32px); overflow-y: auto; }
+.lgd { grid-template-columns: minmax(0, 1fr); position: sticky; top: 16px; max-height: calc(100vh - 32px); overflow-y: auto; }
 .lgd h2 { display: flex; align-items: center; gap: 10px; font: 600 15px/1.4 var(--font-d); }
 .lgd h2 .src { overflow-wrap: anywhere; }
 .lgd h3 { font: 600 13.5px var(--font-d); }
+.lgd .brk { overflow-wrap: anywhere; }
 .lgd .acts { display: flex; flex-wrap: wrap; gap: 6px; }
 @media (max-width: 1360px) { .lgv { grid-template-columns: minmax(0, 1fr) 340px; } .lgr { grid-template-columns: 108px 56px 110px minmax(0, 1fr); } .lgr.pos { grid-template-columns: 108px 56px 96px 92px minmax(0, 1fr); } }
 @media (max-width: 1180px) { .meters { grid-template-columns: repeat(2, minmax(0, 1fr)); } .lgv { grid-template-columns: minmax(0, 1fr); } .lgd { position: static; max-height: none; } }
+/* 録画のログは「位置」の列が増えるため、詳細を右に置いたまま幅が足りない間は内容を2行目に置く */
+@media (min-width: 1181px) and (max-width: 1360px) {
+  .lgr.pos { grid-template-columns: 108px 56px minmax(0, 1fr) 92px; gap: 2px 12px; padding: 7px 10px; }
+  .lgr.pos .msg { grid-column: 1 / -1; }
+  .lgr.pos.h > :last-child { display: none; }
+}
 /* 1024px未満：ログの行は時刻・レベル・出力元の下に内容を折り返す。 */
 @media (max-width: 1023px) {
   .meters { grid-template-columns: minmax(0, 1fr); }
   .lgr, .lgr.pos { grid-template-columns: 100px 52px minmax(0, 1fr); gap: 2px 10px; padding: 6px 10px; }
-  .lgr .msg, .lgr.h > :last-child { grid-column: 1 / -1; }
+  .lgr.h { display: none; }
+  .lgr .msg { grid-column: 1 / -1; }
 }
