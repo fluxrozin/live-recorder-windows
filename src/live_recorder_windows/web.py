@@ -39,10 +39,17 @@ from . import maintenance as maint_svc
 from . import retitle as retitle_svc
 from . import settings_meta as meta
 from . import streamers as streamer_svc
-from .comment_srt import COMMENT_DONE_STATES, group_media_gaps, parse_media_gap_reason, parse_timeline_shifts
+from .comment_srt import (
+    COMMENT_DONE_STATES,
+    EXTERNAL_RAW_AUTHOR,
+    group_media_gaps,
+    parse_media_gap_reason,
+    parse_timeline_shifts,
+)
 from .configuration import CHOICES, configured_path, normalize_operating_config, read_toml, validate
 from .database import (
     EXTERNAL_ORIGIN,
+    EXTERNAL_PLATFORMS,
     STORAGE_MANAGED,
     STORAGE_REFERENCE,
     app_state,
@@ -81,7 +88,7 @@ from .subtitles import (
     read_transcript,
 )
 from .tiktok import USER_NOT_FOUND_REASON
-from .voice_profiles import OVERLAP_LIMIT, VoiceError
+from .voice_profiles import OVERLAP_LIMIT, VoiceError, profile_sessions_condition
 from .webui.status import STREAMER_VIEWS, streamer_view_match
 
 
@@ -199,6 +206,7 @@ def suppressed_reasons(connection) -> dict[tuple[str, str], str]:
 
 # 投稿者の検索方法。既定（空）は従来どおり表示名・ID・旧表記のいずれかに部分一致。
 AUTHOR_MODES = {"": "表示名・IDのどれか", "id": "IDだけ", "id_exact": "IDの完全一致", "name": "表示名だけ"}
+SEARCH_AUTHOR_MODES = {**AUTHOR_MODES, "regular_name": "IDなし・表示名の完全一致"}
 
 
 def _like_escape(value: str) -> str:
@@ -210,17 +218,18 @@ def comment_author_condition(author: str, mode: str):
     if mode in {"id", "id_exact"}:
         handle = author.lstrip("@")
         if mode == "id_exact":
-            return sa.func.lower(comments.c.author_id) == handle.lower()
+            return sa.func.lower(sa.func.ltrim(comments.c.author_id, "@")) == handle.lower()
         return comments.c.author_id.like(f"%{_like_escape(handle)}%", escape="\\")
     pattern = f"%{_like_escape(author)}%"
+    legacy = sa.func.nullif(comments.c.author, EXTERNAL_RAW_AUTHOR).like(pattern, escape="\\")
     if mode == "name":
         # 旧データは表示名を author にだけ持つため、author_name が空の行は author で照合する。
         return sa.or_(
             comments.c.author_name.like(pattern, escape="\\"),
-            sa.and_(comments.c.author_name.is_(None), comments.c.author.like(pattern, escape="\\")),
+            sa.and_(comments.c.author_name.is_(None), legacy),
         )
     return sa.or_(
-        comments.c.author.like(pattern, escape="\\"),
+        legacy,
         comments.c.author_id.like(pattern, escape="\\"),
         comments.c.author_name.like(pattern, escape="\\"),
     )
@@ -995,6 +1004,8 @@ class Web:
         self.env.filters["who"] = self.who
         self.env.filters["elapsed"] = elapsed_label
         self.env.globals["author_modes"] = AUTHOR_MODES
+        self.env.globals["external_raw_author"] = EXTERNAL_RAW_AUTHOR
+        self.env.globals["external_platforms"] = EXTERNAL_PLATFORMS
         self.env.globals["wall_timing"] = segment_wall_timing
         self.env.globals["qs"] = lambda params, **extra: urlencode({k: v for k, v in {**params, **extra}.items() if v is not None and v != ""})
         self.env.globals["sub_cell"] = subtitle_kind_cell
@@ -1283,11 +1294,10 @@ class Web:
         return (chosen_platform or platform), account, False
 
     def profile_choices(self) -> list[dict]:
-        """録画の絞り込みに足す、アカウントを結び付けた配信者。"""
-        return [
-            {"value": f"profile/{item['id']}", "label": item["name"]}
-            for item in self.service.voices.list_profiles() if item["accounts"]
-        ]
+        """外部動画だけを持つ配信者も選べるようにする。"""
+        with self.service.engine.connect() as connection:
+            rows = connection.execute(sa.select(speaker_profiles.c.id, speaker_profiles.c.name).order_by(speaker_profiles.c.name))
+            return [{"value": f"profile/{row.id}", "label": row.name} for row in rows]
 
     def broadcaster_choices(self, selected: str = "", *, show_platform: bool = False) -> list[dict]:
         """セッションが残る配信者。登録、一覧から外した人、インスタント録画だけの人をサービスとIDで一件にする。"""
@@ -1981,7 +1991,7 @@ class Web:
                 )
             ],
             "stats": self.recorder.broadcaster_stats(row["platform"], row["normalized_id"]),
-            "regulars": comment_stats.regulars(self.service.engine, row["platform"], row["normalized_id"]),
+            "regulars": [] if row["speaker_profile_id"] else comment_stats.regulars(self.service.engine, row["platform"], row["normalized_id"]),
         }
 
     def _profile_model(self, profile_id: str) -> dict | None:
@@ -1993,16 +2003,16 @@ class Web:
             return None
         accounts = profile["accounts"]
         self._decorate_streamers(accounts)
-        total = dict.fromkeys(("sessions", "recorded", "duration_ms", "size_bytes", "comments"), 0)
+        scope = profile_sessions_condition(profile_id, listed_only=False)
+        total = self.recorder.session_stats(scope)
         for account in accounts:
             account["stats"] = self.recorder.broadcaster_stats(account["platform"], account["normalized_id"])
-            for key in total:
-                total[key] += account["stats"][key] or 0
         listed, _ = streamer_svc.list_streamers(self.service.engine)
         suggestions = self.service.voices.suggestions(accounts)
         suggested = {row["id"] for row in suggestions}
         return {
             "p": profile, "total": total, "suggestions": suggestions,
+            "regulars": comment_stats.regulars_for_sessions(self.service.engine, scope),
             "heatmap": self.recorder.activity_heatmap(
                 [(account["platform"], account["normalized_id"]) for account in accounts], self.zone(),
             ),
@@ -2200,11 +2210,12 @@ class Web:
             raise Rejected(422, "ページ指定が範囲外です")
         return page
 
-    def _comment_filters(self, params, *, order_default: str) -> dict:
+    def _comment_filters(self, params, *, order_default: str, search: bool = False) -> dict:
         q = (params.get("q") or "").strip()[:200]
-        author_q = (params.get("author") or "").strip()[:100]
+        author_mode = params.get("author_mode") or ""
+        author_q = (params.get("author") or "").strip()[:500 if search and author_mode in ("regular_name", "id_exact") else 100]
         platform = params.get("platform") or ""
-        if platform not in ("", *self._filter_platforms()):
+        if platform not in ("", *self._filter_platforms()) and not (search and platform == "unknown"):
             raise Rejected(422, "サービス指定が不正です")
         account = (params.get("account") or "").strip()[:100]
         date_from = self._date_param(params.get("date_from"))
@@ -2212,8 +2223,7 @@ class Web:
         order = params.get("order") or order_default
         if order not in {"asc", "desc"}:
             raise Rejected(422, "並び順が不正です")
-        author_mode = params.get("author_mode") or ""
-        if author_mode not in AUTHOR_MODES:
+        if author_mode not in (SEARCH_AUTHOR_MODES if search else AUTHOR_MODES):
             raise Rejected(422, "投稿者の検索方法が不正です")
         return {
             "q": q, "author": author_q, "author_mode": author_mode, "platform": platform, "account": account,
@@ -2272,7 +2282,7 @@ class Web:
     def _search_comments(self, request: Request) -> dict:
         page, size = self._page_params(request)
         params = request.query_params
-        filters = self._comment_filters(params, order_default="desc")
+        filters = self._comment_filters(params, order_default="desc", search=True)
         session_id = params.get("session_id") or ""
         if session_id and not SESSION_ID.fullmatch(session_id):
             raise Rejected(422, "セッションIDが不正です")
@@ -2288,10 +2298,22 @@ class Web:
         kind = params.get("kind") or "all"
         if kind not in {"all", "comment", "speech"}:
             raise Rejected(422, "種別の指定が不正です")
-        query_platform, account_id, blocked = self._narrow_broadcaster(filters["platform"], filters["account"])
+        profile = filters["account"].startswith("profile/")
+        scope = []
+        if profile:
+            profile_id = filters["account"].removeprefix("profile/")
+            if not VOICE_ID.fullmatch(profile_id):
+                raise Rejected(422, "配信者の指定が不正です")
+            scope.append(profile_sessions_condition(profile_id, listed_only=False))
+            query_platform, account_id, blocked = filters["platform"], "", False
+        else:
+            query_platform, account_id, blocked = self._narrow_broadcaster(filters["platform"], filters["account"])
+        if query_platform and not blocked:
+            scope.append(comment_stats.source_platform() == query_platform)
         ord_cols = (ts_expr.asc(), comments.c.id.asc()) if order == "asc" else (ts_expr.desc(), comments.c.id.desc())
-        speech_hits = [] if kind == "comment" or blocked else self.service.subtitles.search_speech_hits(
-            query=filters["q"], author=filters["author"], platform=query_platform,
+        no_id = filters["author_mode"] == "regular_name" and bool(filters["author"])
+        speech_hits = [] if kind == "comment" or blocked or no_id else self.service.subtitles.search_speech_hits(
+            query=filters["q"], author=filters["author"], platform="", scope=scope,
             account=account_id, session_id=session_id, from_utc=from_utc, to_utc=to_utc,
             author_mode=filters["author_mode"],
         )
@@ -2310,13 +2332,15 @@ class Web:
             sa.func.coalesce(broadcasts.c.account, sessions.c.external_title, "外部動画").label("account"),
         ).select_from(joined)
         counted = sa.select(sa.func.count()).select_from(joined)
-        conds = []
+        conds = list(scope)
         if filters["q"]:
             conds.append(comments.c.body.like(f"%{_esc(filters['q'])}%", escape="\\"))
-        if filters["author"]:
+        if no_id:
+            conds.extend([comment_stats.countable_author(), comment_stats.person_key() == "n:" + filters["author"]])
+        elif filters["author"]:
             conds.append(comment_author_condition(filters["author"], filters["author_mode"]))
-        if query_platform and not blocked:
-            conds.append(broadcasts.c.platform == query_platform)
+            if profile and filters["author_mode"] == "id_exact":
+                conds.append(comment_stats.countable_author())
         if account_id and not blocked:
             conds.append(broadcasts.c.account == account_id)
         if blocked:
@@ -3724,6 +3748,7 @@ class Web:
         )
 
     _EXTERNAL_ITEM_KEYS = {
+        "platform",
         "path", "profile_id", "air_date", "air_date_unknown", "air_date_estimated", "title", "comment_basis", "sync_offset_ms", "import_comments", "accept_collision",
     }
 
@@ -3736,6 +3761,8 @@ class Web:
             if not isinstance(item, dict) or set(item) - self._EXTERNAL_ITEM_KEYS or type(item.get("path")) is not str:
                 raise Rejected(422, "取り込む動画の指定が不正です")
             profile = item.get("profile_id")
+            if item.get("platform") is not None and item["platform"] not in EXTERNAL_PLATFORMS:
+                raise Rejected(422, "配信サービスの指定が不正です")
             if profile is not None and (type(profile) is not str or not VOICE_ID.fullmatch(profile)):
                 raise Rejected(422, "配信者の指定が不正です")
             if item.get("sync_offset_ms") is not None and type(item["sync_offset_ms"]) is not int:
@@ -3762,11 +3789,14 @@ class Web:
     async def api_external_profile(self, session_id: str, request: Request):
         if not SESSION_ID.fullmatch(session_id):
             raise Rejected(404, "対象の動画が見つかりません")
-        body = await self._voice_body(request, {"expected_profile_id", "profile_id"})
+        body = await self._voice_body(request, {"expected_profile_id", "profile_id"}, {"expected_platform", "platform"})
+        if ("expected_platform" in body) != ("platform" in body):
+            raise Rejected(422, "変更前と変更後の配信サービスを指定してください")
+        change = (body.pop("expected_platform"), body.pop("platform")) if "platform" in body else None
         if any(v is not None and (not isinstance(v, str) or not VOICE_ID.fullmatch(v)) for v in body.values()):
             raise Rejected(422, "配信者の指定が不正です")
         await self._external_guard()
-        return await self._voice(self.service.voices.assign_external, session_id, body["expected_profile_id"], body["profile_id"])
+        return await self._voice(self.service.voices.assign_external, session_id, body["expected_profile_id"], body["profile_id"], change)
 
     async def api_external_sync(self, session_id: str, request: Request, *, confirm: bool):
         if not SESSION_ID.fullmatch(session_id):

@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import sqlalchemy as sa
 
-from .comment_srt import parse_timeline_shifts, place_comments, segment_clock_from_row
-from .database import broadcasts, comments, segments, sessions
+from .comment_srt import EXTERNAL_RAW_AUTHOR, parse_timeline_shifts, place_comments, segment_clock_from_row
+from .database import EXTERNAL_ORIGIN, broadcasts, comments, segments, sessions
 from .subtitles import read_transcript
 
 BIN_MS = 60_000
@@ -19,16 +19,23 @@ PEOPLE_LIMIT = 10
 HEAT_LEVELS = 4
 
 
-def person_key():
+def person_key(*, normalize_id: bool = False):
     """匿名でないコメントの投稿者キー。IDがあればID、なければ表示名（旧データは author）。"""
+    uid = comments.c.author_id
+    if normalize_id:
+        uid = sa.func.lower(sa.func.ltrim(uid, "@"))
     return sa.case(
-        (sa.func.coalesce(comments.c.author_id, "") != "", "i:" + comments.c.author_id),
+        (sa.func.coalesce(uid, "") != "", sa.literal("i:") + uid),
         else_="n:" + sa.func.coalesce(sa.func.nullif(comments.c.author_name, ""), comments.c.author),
     )
 
 
-def _not_anonymous():
-    return comments.c.is_anonymous.is_(False)
+def countable_author():
+    """投稿者が分からない外部コメントも総件数には含め、人数・順位からだけ除く。"""
+    return sa.and_(
+        comments.c.is_anonymous.is_(False),
+        sa.or_(comments.c.author != EXTERNAL_RAW_AUTHOR, comments.c.author_id != ""),
+    )
 
 
 def per_minute(count: int, duration_ms: int | None) -> float | None:
@@ -72,14 +79,14 @@ def _people(connection, where) -> dict:
         where, comments.c.is_anonymous.is_(True),
     )) or 0
     people = connection.scalar(sa.select(sa.func.count(sa.distinct(key))).select_from(comments).where(
-        where, _not_anonymous(),
+        where, countable_author(),
     )) or 0
     top = connection.execute(
         sa.select(
             key.label("key"), sa.func.count().label("n"),
             sa.func.max(comments.c.author_id).label("author_id"),
             sa.func.max(sa.func.coalesce(sa.func.nullif(comments.c.author_name, ""), comments.c.author)).label("name"),
-        ).where(where, _not_anonymous()).group_by(key).order_by(sa.desc("n"), sa.asc("key")).limit(PEOPLE_LIMIT)
+        ).where(where, countable_author()).group_by(key).order_by(sa.desc("n"), sa.asc("key")).limit(PEOPLE_LIMIT)
     ).all()
     return {
         "people": people, "anonymous": anonymous,
@@ -156,29 +163,43 @@ def session_people_counts(engine, session_ids: list[str]) -> dict[str, int]:
         return {
             row.session_id: int(row.n) for row in connection.execute(
                 sa.select(comments.c.session_id, sa.func.count(sa.distinct(person_key())).label("n"))
-                .where(comments.c.session_id.in_(session_ids), _not_anonymous())
+                .where(comments.c.session_id.in_(session_ids), countable_author())
                 .group_by(comments.c.session_id)
             ).all()
         }
 
 
+def source_platform():
+    """元サービスが不明な外部動画を独立した集計にする。検索にも同じ条件を使う。"""
+    return sa.case(
+        (sessions.c.origin == EXTERNAL_ORIGIN, sa.func.coalesce(sessions.c.external_metadata["platform"].as_string(), "unknown")),
+        else_=broadcasts.c.platform,
+    )
+
+
 def regulars(engine, platform: str, account: str) -> list[dict]:
     """配信者の全期間で、コメントした配信回数の多い上位10人（匿名を除く）。"""
-    key = person_key()
-    joined = comments.join(sessions, comments.c.session_id == sessions.c.id).join(
+    return regulars_for_sessions(engine, sa.and_(broadcasts.c.platform == platform, broadcasts.c.account == account))
+
+
+def regulars_for_sessions(engine, scope) -> list[dict]:
+    service = source_platform()
+    key = person_key(normalize_id=True)
+    joined = comments.join(sessions, comments.c.session_id == sessions.c.id).outerjoin(
         broadcasts, sessions.c.broadcast_id == broadcasts.c.id,
     )
     with engine.connect() as connection:
         rows = connection.execute(
             sa.select(
-                key.label("key"), sa.func.count(sa.distinct(comments.c.session_id)).label("sessions"),
+                service.label("platform"), key.label("key"), sa.func.count(sa.distinct(comments.c.session_id)).label("sessions"),
                 sa.func.count().label("n"), sa.func.max(comments.c.author_id).label("author_id"),
                 sa.func.max(sa.func.coalesce(sa.func.nullif(comments.c.author_name, ""), comments.c.author)).label("name"),
             ).select_from(joined).where(
-                broadcasts.c.platform == platform, broadcasts.c.account == account, _not_anonymous(),
-            ).group_by(key).order_by(sa.desc("sessions"), sa.desc("n"), sa.asc("key")).limit(PEOPLE_LIMIT)
+                scope, countable_author(), key != "n:",
+            ).group_by(service, key).order_by(sa.desc("sessions"), sa.desc("n"), service, sa.asc("key")).limit(PEOPLE_LIMIT)
         ).all()
     return [
-        {"name": row.name or "投稿者不明", "author_id": row.author_id or None, "sessions": row.sessions, "count": row.n}
+        {"name": row.name or f"@{row.author_id}", "author_id": row.author_id or None,
+         "platform": row.platform, "sessions": row.sessions, "count": row.n}
         for row in rows
     ]

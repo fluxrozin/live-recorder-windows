@@ -242,13 +242,57 @@ def _clean_single_line(text: str | None) -> str:
 
 # 投稿者を分離していない外部コメント（SRT・ASSなど）は表示時に投稿者表記を足さない。
 EXTERNAL_RAW_AUTHOR = "(外部取込)"
+SHARED_ANON_ID_RE = re.compile(r"c:tw\d+", re.ASCII)
+_EXTERNAL_ID = re.compile(r"@((?:[A-Za-z0-9_]+:)?[A-Za-z0-9_][A-Za-z0-9_.-]{0,99})")
+_ANON_LABEL = re.compile(r"匿名コメント(?:#([0-9]{1,18}))?")
 # 外部動画のコメントの時刻の基準が不明なとき、コメントの受信時刻に置く値。どの動画の範囲にも入らない。
 UNSYNCED_INSTANT = "1970-01-01T00:00:00+00:00"
 
 
+def _split_author_suffix(body: str) -> tuple[str, str | None, str | None]:
+    """§7.7の末尾の括弧だけを読む。表示名の中にも括弧があり得る。"""
+    if not body.endswith(")"):
+        return body, None, None
+    depth = 0
+    for pos in range(len(body) - 1, -1, -1):
+        if body[pos] == ")":
+            depth += 1
+        elif body[pos] == "(":
+            depth -= 1
+            if depth:
+                continue
+            if pos and body[pos - 1] != " ":
+                break
+            label = body[pos + 1:-1]
+            text = body[:pos].removesuffix(" ")
+            if _ANON_LABEL.fullmatch(label):
+                return text, None, label
+            display, sep, handle = label.rpartition(" | ")
+            match = _EXTERNAL_ID.fullmatch(handle)
+            if match and (not sep or display.strip()):
+                return text, match[1], display or None
+            break
+    return body, None, None  # (笑) など表示名と区別できない括弧は本文に残す。
+
+
+def external_comment_fields(body: str, uid: str | None = None, name: str | None = None) -> dict:
+    """外部コメントの保存項目。TXTでIDが分離済みなら本文の括弧には触れない。"""
+    if not uid:
+        body, uid, name = _split_author_suffix(body)
+    anon = _ANON_LABEL.fullmatch(name or "")
+    anonymous = bool(anon or SHARED_ANON_ID_RE.fullmatch((uid or "").lower()))
+    if anonymous:
+        name = None
+    return {
+        "body": body, "author": (name or "") if uid or anonymous else EXTERNAL_RAW_AUTHOR,
+        "author_id": uid, "author_name": name, "is_anonymous": anonymous,
+        "anonymous_number": int(anon[1]) if anon and anon[1] else None,
+    }
+
+
 def format_author_suffix(row) -> str:
     """要求§7.7の投稿者表記を返す（本文末尾に半角空白＋括弧で付す）。"""
-    if getattr(row, "author", None) == EXTERNAL_RAW_AUTHOR:
+    if getattr(row, "author", None) == EXTERNAL_RAW_AUTHOR and not getattr(row, "author_id", None):
         return ""
     is_anon = bool(getattr(row, "is_anonymous", False))
     anon_num = getattr(row, "anonymous_number", None)

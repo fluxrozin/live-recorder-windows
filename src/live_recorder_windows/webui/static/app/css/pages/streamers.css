@@ -92,7 +92,10 @@
 .prow { display: grid; grid-template-columns: minmax(0, 1fr) 84px 64px 70px 112px; align-items: center; gap: 10px; min-height: 40px; padding: 4px 8px; border-radius: var(--r-s); color: var(--ink); font-size: 13px; }
 .prow.h { min-height: 0; color: var(--sub); font-size: 12px; }
 a.prow:hover { background: var(--hover); text-decoration: none; }
-.regs { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 12px; }
+.regs { grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); column-gap: 12px; }
+.reg-who, .reg-count { display: grid; min-width: 0; gap: 2px; }
+.reg-count { text-align: right; flex-shrink: 0; }
+.reg small { font-size: 12px; }
 .reg { display: flex; justify-content: space-between; gap: 8px; padding: 6px 8px; border-radius: var(--r-s); color: var(--ink); font-size: 13px; }
 .reg:hover { background: var(--hover); text-decoration: none; }
 .heat { width: 100%; table-layout: fixed; font-size: 11px; color: var(--sub); }

@@ -10,7 +10,12 @@
     <span class="search big">{{ ui.icon("search") }}<input class="inp" id="sq" name="q" type="search" value="{{ p.q }}" placeholder="コメントと発話の本文を検索" aria-label="本文で検索"></span>
     <nav class="tgl" aria-label="種別">{% for v, l in found.kinds %}<a href="/search?{{ qs(p, kind='' if v == 'all' else v) }}"{% if found.kind == v %} aria-current="page"{% endif %}>{{ l }}</a>{% endfor %}</nav>
     <span class="search">{{ ui.icon("users") }}<input class="inp" name="author" type="search" value="{{ p.author }}" placeholder="投稿者" aria-label="投稿者" title="発話は配信者の表示名・IDで絞ります"></span>
-    <select class="sel" name="account" aria-label="配信者"><option value="">すべての配信者</option>{% for b in found.broadcasters %}<option value="{{ b.value }}"{{ ' selected' if b.value == p.account }}>{{ b.label }}</option>{% endfor %}</select>
+    <select class="sel" name="account" aria-label="配信者">
+      <option value="">すべての配信者</option>
+      {% for label, items in [("プロファイル", found.profiles), ("アカウント", found.broadcasters)] if items %}
+      <optgroup label="{{ label }}">{% for b in items %}<option value="{{ b.value }}"{{ ' selected' if b.value == p.account }}>{{ b.label }}</option>{% endfor %}</optgroup>
+      {% endfor %}
+    </select>
     <select class="sel" name="platform" aria-label="サービス"><option value="">すべてのサービス</option>{% for v, l in found.platforms %}<option value="{{ v }}"{{ ' selected' if v == p.platform }}>{{ l }}</option>{% endfor %}</select>
     <details class="pop" data-view-id="search-more">
       <summary class="btn">絞り込み</summary>

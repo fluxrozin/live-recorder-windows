@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from urllib.parse import urlencode
 
-from ... import comment_stats
 from ...recorder import SERVICE_LABEL
 from ...streamers import avatar_mark
 from ...web import watch_url
@@ -148,12 +147,13 @@ def _account(web, row: dict, *, listed: bool = True) -> dict:
 
 
 def _stats(web, total: dict, last_live, samples: int | None) -> list[dict]:
+    date_only = total.get("latest_date_only") and last_live == total["latest_started_at"]
     return [
         {"key": "sessions", "label": "録画", "value": f"{total['sessions'] or 0:,}"},
         {"key": "duration", "label": "合計時間", "value": web.hms(total["duration_ms"], ms=True)},
         {"key": "size", "label": "サイズ", "value": web.size(total["size_bytes"])},
         {"key": "comments", "label": "コメント", "value": f"{total['comments'] or 0:,}"},
-        {"key": "last_live", "label": "最終配信", "value": _when(web, last_live, "%m/%d %H:%M")},
+        {"key": "last_live", "label": "最終配信", "value": _when(web, last_live, "%m/%d" if date_only else "%m/%d %H:%M")},
         {"key": "samples", "label": "声のサンプル", "value": "—" if samples is None else f"{samples:,}"},
     ]
 
@@ -175,13 +175,15 @@ def heatmap(web, heat: dict) -> dict | None:
     return {"rows": rows, "peak": f"最多 {days[peak[0]]}曜 {peak[1]}時台 · {peak[2]:,}回"}
 
 
-def _regular(row: dict, platform: str, account: str) -> dict:
-    query = {"kind": "comment", "platform": platform, "account": f"{platform}/{account}"}
+def _regular(row: dict, account: str) -> dict:
+    platform = row["platform"]
+    query = {"kind": "comment", "platform": platform, "account": account}
     if row.get("author_id"):
         query.update(author=row["author_id"], author_mode="id_exact")
     else:
-        query.update(author=row["name"], author_mode="name")
+        query.update(author=row["name"], author_mode="regular_name" if account.startswith("profile/") else "name")
     return {"name": row["name"], "sessions": row["sessions"], "count": row["count"],
+            "service": SERVICE_LABEL.get(platform, "外部・不明"),
             "author_id": row.get("author_id") or "", "href": "/search?" + urlencode(query, safe="/")}
 
 
@@ -279,7 +281,7 @@ def account_panel(web, streamer_id: str) -> dict | None:
             return {**found, "url": f"/streamers/{r['id']}", "src": f"/partials/streamers/{r['id']}/panel"}
     stats = model["stats"]
     accounts = [_account(web, {**r, "stats": stats})]
-    regulars = [_regular(item, r["platform"], r["normalized_id"]) for item in model["regulars"]]
+    regulars = [_regular(item, f"{r['platform']}/{r['normalized_id']}") for item in model["regulars"]]
     recent = recordings.recent(web, 5, r["platform"], r["normalized_id"])
     heat = heatmap(web, web.recorder.activity_heatmap([(r["platform"], r["normalized_id"])], web.zone()))
     live = any(a["state"]["code"] == "live" for a in accounts)
@@ -313,17 +315,10 @@ def profile_panel(web, profile_id: str, *, selected: int | None = None) -> dict 
     p, total = model["p"], model["total"]
     accounts = [_account(web, a) for a in p["accounts"]]
     listed = [a for a in accounts if a["listed"]]
-    last_live = max((a.get("last_live_at") for a in p["accounts"] if a.get("last_live_at")), default=None)
+    dates = [total["latest_started_at"], *(a.get("last_live_at") for a in p["accounts"])]
+    last_live = max(filter(None, dates), default=None)
     recent = recordings.recent_for_accounts(web, [(a["platform"], a["normalized_id"]) for a in p["accounts"]], 5, profile_id=p["id"])
-    # 常連はアカウント単位の集計。選んだ行のアカウント（無ければ一覧に載る最初のアカウント）で示す。
-    regulars, regulars_of = [], ""
-    base = next((a for a in p["accounts"] if a["id"] == selected), None) or next(
-        (a for a in p["accounts"] if a.get("registered", True) and not a.get("archived_at")), None)
-    if base is not None:
-        regulars = [_regular(item, base["platform"], base["normalized_id"])
-                    for item in comment_stats.regulars(web.service.engine, base["platform"], base["normalized_id"])]
-        if len(p["accounts"]) > 1:
-            regulars_of = f"{base['display_name']}（{SERVICE_LABEL.get(base['platform'], base['platform'])}）"
+    regulars = [_regular(item, f"profile/{profile_id}") for item in model["regulars"]]
     heat = heatmap(web, model["heatmap"])
     samples = [_sample(web, s) for s in p["samples"]]
     toc = [("ov", "概要", None), ("acc", "アカウント", len(accounts)), ("rec", "録画", len(recent))]
@@ -340,7 +335,7 @@ def profile_panel(web, profile_id: str, *, selected: int | None = None) -> dict 
         "recording": any(a["state"]["code"] == "recording" for a in listed),
         "selected": selected, "history_url": "/recordings?" + urlencode({"account": f"profile/{p['id']}"}),
         "stats": _stats(web, total, last_live, p["status"]["total"]),
-        "accounts": accounts, "toc": _toc(toc), "recent": recent, "regulars": regulars[:10], "regulars_of": regulars_of,
+        "accounts": accounts, "toc": _toc(toc), "recent": recent, "regulars": regulars, "regulars_of": "全アカウント・外部動画",
         "heat": heat, "profile": {"id": p["id"], "name": p["name"]}, "profiles": [], "hints": [],
         "linkable": [{"id": row["id"], "label": f"{row['display_name']}（{SERVICE_LABEL.get(row['platform'], row['platform'])} · @{row['normalized_id']}）"}
                      for row in model["linkable"]],

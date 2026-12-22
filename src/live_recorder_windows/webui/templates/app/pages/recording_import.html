@@ -8,6 +8,10 @@
   <div class="head-a"><a class="btn sm" href="/recordings">録画へ戻る</a></div>
 </header>
 <div class="body imp" data-import data-profiles="{{ imp.profiles|tojson|forceescape }}" data-free="{{ imp.free_bytes if imp.free_bytes is not none else '' }}" data-reserve="{{ imp.reserve_bytes }}">
+  <template id="import-platform"><select class="sel" aria-label="配信サービス">
+    <option value="">サービス不明</option>
+    {% for key in external_platforms %}<option value="{{ key }}">{{ key|svc }}</option>{% endfor %}
+  </select></template>
   <section class="imp-step" aria-labelledby="imp-h1">
     <h2 id="imp-h1">1. 動画のフォルダと保存方式</h2>
     <div class="fbar">

@@ -1520,10 +1520,17 @@ class Recorder:
         """配信者（サービス＋ID）単位の取得実績。進行中を含み、録画時間とサイズは確定した動画だけを足す。"""
         owned = sa.and_(broadcasts.c.platform == platform, broadcasts.c.account == account)
         joined = sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
+        return self.session_stats(owned, joined)
+
+    def session_stats(self, owned, joined=sessions) -> dict:
+        """取得・確定動画・コメントを別々に集計し、区間数による重複を避ける。"""
         valid = joined.join(segments, sa.and_(segments.c.session_id == sessions.c.id, segments.c.state == "valid"))
         with self.engine.connect() as connection:
-            total, first, latest = connection.execute(sa.select(
-                sa.func.count(), sa.func.min(sessions.c.started_at), sa.func.max(sessions.c.started_at),
+            known = sa.case((sessions.c.started_at_known.is_(True), sessions.c.started_at))
+            date_only = sessions.c.external_metadata["date_source"].as_string().in_(("filename-date", "manual-date"))
+            total, first, latest, latest_with_time = connection.execute(sa.select(
+                sa.func.count(), sa.func.min(known), sa.func.max(known),
+                sa.func.max(sa.case((date_only, None), else_=known)),
             ).select_from(joined).where(owned)).one()
             recorded, duration, size = connection.execute(sa.select(
                 sa.func.count(sa.distinct(sessions.c.id)), sa.func.sum(segments.c.duration_ms),
@@ -1536,6 +1543,7 @@ class Recorder:
             "sessions": total, "recorded": recorded, "duration_ms": duration, "size_bytes": size,
             "average_ms": duration // recorded if recorded and duration is not None else None,
             "comments": saved, "first_started_at": first, "latest_started_at": latest,
+            "latest_date_only": latest != latest_with_time,
         }
 
     def activity_heatmap(self, accounts: list[tuple[str, str]], zone: tzinfo) -> dict:

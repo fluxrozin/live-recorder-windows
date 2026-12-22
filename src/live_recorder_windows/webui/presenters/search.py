@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import sqlalchemy as sa
 
+from ...comment_srt import EXTERNAL_RAW_AUTHOR
 from ...database import broadcasts, sessions
 from ...recorder import SERVICE_LABEL
 from .recordings import display_names, who
@@ -19,6 +20,8 @@ def _author(c) -> dict:
         return {"name": f"匿名コメント#{number}" if number else "匿名コメント", "id": ""}
     name = getattr(c, "author_name", None) or getattr(c, "author", None)
     uid = getattr(c, "author_id", None) or ""
+    if name == EXTERNAL_RAW_AUTHOR and not uid:
+        return {"name": "", "id": ""}
     if not name and uid:
         return {"name": f"@{uid}", "id": ""}
     return {"name": name or "投稿者不明", "id": uid}
@@ -89,13 +92,14 @@ def model(web, request) -> dict:
     filtered = any(v for k, v in params.items() if k != "order") or m["order"] != "desc"
     return {
         "groups": groups, "total": m["total"], "page": m["page"], "pages": m["pages"], "size": m["size"],
-        "kind": m["kind"], "params": params, "filtered": filtered, "broadcasters": m["broadcasters"],
-        "platforms": [(p, SERVICE_LABEL.get(p, p)) for p in web._filter_platforms()],
+        "kind": m["kind"], "params": params, "filtered": filtered,
+        "profiles": web.profile_choices(), "broadcasters": m["broadcasters"],
+        "platforms": [(p, SERVICE_LABEL.get(p, p)) for p in web._filter_platforms()] + [("unknown", "外部・不明")],
         "kinds": KINDS, "orders": ORDERS, "author_modes": tuple(_author_modes().items()),
         "sessions": len(groups),
     }
 
 
 def _author_modes():
-    from ...web import AUTHOR_MODES
-    return AUTHOR_MODES
+    from ...web import SEARCH_AUTHOR_MODES
+    return SEARCH_AUTHOR_MODES

@@ -85,10 +85,18 @@
   {% if P.regulars %}
   <section class="cardx" id="pn-reg" aria-labelledby="pn-reg-t">
     <h3 id="pn-reg-t">常連<span class="h-r hp">コメントした配信回数{% if P.regulars_of %}・{{ P.regulars_of }}{% endif %}</span></h3>
-    <ul class="plist regs">{% for p in P.regulars[:5] %}<li><a class="reg" href="{{ p.href }}" title="{% if p.author_id %}@{{ p.author_id }}・{% endif %}コメント {{ p.count|num }}件"><span class="clip">{{ p.name }}</span><span class="num mute">{{ p.sessions|num }}回</span></a></li>{% endfor %}</ul>
+    {% macro regular_rows(rows) %}
+    <ul class="plist regs">{% for p in rows %}
+      <li><a class="reg" href="{{ p.href }}" title="{{ p.name }}{% if p.author_id %} @{{ p.author_id }}{% endif %}・{{ p.service }}・コメント {{ p.count|num }}件">
+        <span class="reg-who"><span class="clip">{{ p.name }}</span><small class="mute clip">{{ p.service }}{% if p.author_id and p.name != '@' ~ p.author_id %}・@{{ p.author_id }}{% endif %}</small></span>
+        <span class="reg-count num">{{ p.sessions|num }}回<small class="mute">{{ p.count|num }}件</small></span>
+      </a></li>
+    {% endfor %}</ul>
+    {% endmacro %}
+    {{ regular_rows(P.regulars[:5]) }}
     {% if P.regulars|length > 5 %}
     <details class="more" data-view-id="regs-{{ P.key }}"><summary class="btn sm sub"><span class="w-c">上位{{ P.regulars|length }}人を見る</span><span class="w-o">上位5人に戻す</span></summary>
-      <ul class="plist regs">{% for p in P.regulars[5:] %}<li><a class="reg" href="{{ p.href }}" title="コメント {{ p.count|num }}件"><span class="clip">{{ p.name }}</span><span class="num mute">{{ p.sessions|num }}回</span></a></li>{% endfor %}</ul></details>
+      {{ regular_rows(P.regulars[5:]) }}</details>
     {% endif %}
   </section>
   {% endif %}

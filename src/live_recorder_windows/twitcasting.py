@@ -15,6 +15,7 @@ import httpx
 import sqlalchemy as sa
 
 from .capture import Broadcast, Comment, check_comment_deadline, run_capture, save_comments
+from .comment_srt import SHARED_ANON_ID_RE
 from .configuration import configured_path
 from .database import comments, open_database, sessions
 from .external import Budget, ExternalHeld
@@ -31,7 +32,6 @@ API_LIMIT = 60
 API_WINDOW_SECONDS = 60
 _MAX_COMMENT_PAGES = 40
 DECIMAL_ID = re.compile(r"[1-9][0-9]{0,31}")
-SHARED_ANON_ID_RE = re.compile(r"c:tw\d+", re.ASCII)
 PUBSUB_RESOLVE_URL = "https://twitcasting.tv/eventpubsuburl.php"
 API_SCOPE = "twitcasting:official-api"
 PUBSUB_SCOPE = "twitcasting:anonymous-pubsub"

@@ -53,9 +53,9 @@
 </dialog>
 {% if h.external %}
 <dialog class="dlg" id="external-profile-dialog" aria-labelledby="ep-title">
-  <form method="dialog" id="external-profile-form" data-session-id="{{ h.id }}" data-profile-id="{{ h.profile_id or '' }}">
+  <form method="dialog" id="external-profile-form" data-session-id="{{ h.id }}" data-profile-id="{{ h.profile_id or '' }}" data-platform="{{ h.source_platform or '' }}">
     <div class="dc">
-      <h2 id="ep-title">外部動画の配信者を{{ "変更" if h.profile_id else "指定" }}</h2>
+      <h2 id="ep-title">外部動画の配信者・配信サービス</h2>
       <p>{{ h.title }}（現在の指定：{{ h.who.name }}）</p>
       {% if h.profiles %}
       <label class="fld">配信者
@@ -65,10 +65,17 @@
         </select>
       </label>
       <p>この動画で今後登録する声と、拡張ASSの自動生成に使う配信者を選びます。登録済みの声は元の配信者に残り、作成済みの字幕や保存場所は変わりません。</p>
-      {% else %}<p>先に<a href="/streamers">配信者一覧</a>で配信者を作成してください。</p>{% endif %}
+      {% else %}<p>配信者は<a href="/streamers">配信者一覧</a>で作成できます。</p>{% endif %}
+      <label class="fld">配信サービス
+        <select class="sel" name="platform"{% if not h.profiles %} data-initial-focus{% endif %}>
+          <option value="">サービス不明</option>
+          {% for key in external_platforms %}<option value="{{ key }}"{{ ' selected' if key == h.source_platform }}>{{ key|svc }}</option>{% endfor %}
+        </select>
+      </label>
+      <p>同じ配信者の同じサービスで投稿者IDが一致すると、常連の回数を合算します。サービス不明の動画は別に集計します。</p>
       <p class="ferr" role="alert"></p>
     </div>
-    <div class="df">{% if h.profiles %}<button class="btn pri" type="submit" disabled>保存</button>{% endif %}<button type="button" class="btn" data-close>キャンセル</button></div>
+    <div class="df"><button class="btn pri" type="submit" disabled>保存</button><button type="button" class="btn" data-close>キャンセル</button></div>
   </form>
 </dialog>
 {% endif %}

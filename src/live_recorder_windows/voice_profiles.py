@@ -28,6 +28,7 @@ import sqlalchemy as sa
 
 from .database import (
     EXTERNAL_ORIGIN,
+    EXTERNAL_PLATFORMS,
     broadcasts,
     segments,
     sessions,
@@ -494,18 +495,34 @@ class VoiceProfiles:
             connection.execute(streamers.update().where(streamers.c.id == streamer_id).values(speaker_profile_id=None))
         self.events.notify("streamers", "speech")
 
-    def assign_external(self, session_id: str, expected_profile_id: str | None, profile_id: str | None) -> dict:
-        """外部動画の登録先だけを変更する。確認済みの声や公開済みの字幕は移さない。"""
+    def assign_external(
+        self, session_id: str, expected_profile_id: str | None, profile_id: str | None,
+        platform_change: tuple[str | None, str | None] | None = None,
+    ) -> dict:
+        """配信者と配信サービスをまとめて変更する。確認済みの声や公開済みの字幕は移さない。"""
         self._require_idle_storage()
         with session_work_lock(session_id), self._store_lock, self.engine.begin() as connection:
             connection.exec_driver_sql("BEGIN IMMEDIATE")
-            current = connection.execute(sa.select(sessions.c.speaker_profile_id).where(
+            current = connection.execute(sa.select(sessions.c.speaker_profile_id, sessions.c.external_metadata).where(
                 sessions.c.id == session_id, sessions.c.origin == EXTERNAL_ORIGIN,
             )).first()
             if current is None:
                 raise VoiceError(404, "外部動画が見つかりません")
             if current.speaker_profile_id != expected_profile_id:
                 raise VoiceError(409, "配信者の指定が変わりました。画面を開き直してください")
+            changes = {"speaker_profile_id": profile_id}
+            if platform_change is not None:
+                expected, platform = platform_change
+                if any(p is not None and p not in EXTERNAL_PLATFORMS for p in platform_change):
+                    raise VoiceError(422, "配信サービスの指定が不正です")
+                metadata = dict(current.external_metadata or {})
+                if metadata.get("platform") != expected:
+                    raise VoiceError(409, "配信サービスが変わりました。画面を開き直してください")
+                if platform:
+                    metadata["platform"] = platform
+                else:
+                    metadata.pop("platform", None)
+                changes["external_metadata"] = metadata
             if profile_id is not None:
                 self._require_profile(connection, profile_id)
             busy = ("pending", "running", "publishing")
@@ -513,8 +530,8 @@ class VoiceProfiles:
                 segments.c.session_id == session_id,
                 sa.or_(segments.c.speech_state.in_(busy), segments.c.ass_state.in_(busy)),
             )):
-                raise VoiceError(409, "字幕の処理が完了するか中止してから、配信者を変更してください")
-            connection.execute(sessions.update().where(sessions.c.id == session_id).values(speaker_profile_id=profile_id))
+                raise VoiceError(409, "字幕の処理が完了するか中止してから、配信者・配信サービスを変更してください")
+            connection.execute(sessions.update().where(sessions.c.id == session_id).values(**changes))
         self.events.notify("streamers", "history", "speech")
         return {"session_id": session_id, "profile_id": profile_id}
 

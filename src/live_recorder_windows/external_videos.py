@@ -23,9 +23,10 @@ from zoneinfo import ZoneInfo
 
 import sqlalchemy as sa
 
-from .comment_srt import EXTERNAL_RAW_AUTHOR, UNSYNCED_INSTANT
+from .comment_srt import SHARED_ANON_ID_RE, UNSYNCED_INSTANT, external_comment_fields
 from .database import (
     EXTERNAL_ORIGIN,
+    EXTERNAL_PLATFORMS,
     STORAGE_MANAGED,
     STORAGE_REFERENCE,
     broadcasts,
@@ -50,7 +51,6 @@ from .media import MediaTools
 from .media_ops import reconcile_subtitle_replacements, subtitle_hold_message
 from .streamers import INSTAGRAM_HOSTS, TIKTOK_HOSTS, TWITCASTING_HOSTS
 from .subtitles import extended_ass_generation, speech_generation
-from .twitcasting import SHARED_ANON_ID_RE
 from .voice_profiles import profile_sessions_condition
 
 logger = logging.getLogger(__name__)
@@ -450,7 +450,7 @@ class ExternalVideos:
             note = " ".join(filter(None, (note, "TXTの【録画開始時間】を動画の先頭として、投稿日時から位置を計算しました。")))
         return {
             "path": str(path), "name": path.name, "kind": kind, "count": len(events), "skipped": skipped,
-            "note": note,
+            "note": note, "platform": _txt_metadata(text).get("platform") if kind == "txt" else None,
         }
 
     def _duplicates(self, video: Path, identity: tuple[int, int], size: int) -> list[dict]:
@@ -563,7 +563,16 @@ class ExternalVideos:
             basis = entry.get("comment_basis") or COMMENT_BASIS_VIDEO
             if basis not in (COMMENT_BASIS_VIDEO, COMMENT_BASIS_UNSYNCED):
                 raise ExternalVideoError(422, "コメントの時刻基準が不正です")
-            events, comment_note, metadata = self._load_comments(item.get("comment_source"), bool(entry.get("import_comments", True)))
+            platform = entry.get("platform", (item.get("comment_source") or {}).get("platform"))
+            if platform is not None and platform not in EXTERNAL_PLATFORMS:
+                raise ExternalVideoError(422, "配信サービスの指定が不正です")
+            events, comment_note, metadata = self._load_comments(
+                item.get("comment_source"), bool(entry.get("import_comments", True)), platform,
+            )
+            if platform:
+                metadata["platform"] = platform
+            else:
+                metadata.pop("platform", None)
             title = str(entry.get("title") or "").strip()[:200]
             if title:
                 metadata["title"] = title
@@ -613,7 +622,7 @@ class ExternalVideos:
                 names.update(rows.all())
         return names
 
-    def _load_comments(self, source: dict | None, wanted: bool) -> tuple[list[tuple[int, str, str | None, str | None]], str | None, dict]:
+    def _load_comments(self, source: dict | None, wanted: bool, platform: str | None) -> tuple[list[tuple[int, str, str | None, str | None]], str | None, dict]:
         if not wanted or not source:
             return [], None, {}
         text, note = read_text_file(Path(source["path"]))
@@ -621,7 +630,7 @@ class ExternalVideos:
         events, _ = _parse_comments(text, source["kind"])
         events = events[:COMMENT_LIMIT]
         ids = {uid.lower() for _, _, uid in events if uid and not SHARED_ANON_ID_RE.fullmatch(uid.lower())}
-        names = self._known_viewer_names(metadata.get("platform"), ids)
+        names = self._known_viewer_names(platform, ids)
         return [(ms, body, uid, names.get(uid.lower()) if uid else None) for ms, body, uid in events], note, metadata
 
     def _register(
@@ -653,8 +662,7 @@ class ExternalVideos:
                 instant = UNSYNCED_INSTANT if unsynced else (anchor + timedelta(milliseconds=start_ms)).isoformat()
                 rows.append({
                     "session_id": session_id, "event_id": f"external-{index:06d}-{start_ms}", "posted_at": instant,
-                    "received_at": instant, "body": body, "author": (name or "") if uid else EXTERNAL_RAW_AUTHOR,
-                    "author_id": uid, "author_name": name, "is_anonymous": bool(uid and SHARED_ANON_ID_RE.fullmatch(uid.lower())),
+                    "received_at": instant, **external_comment_fields(body, uid, name),
                     "recording_offset_ms": start_ms, "saved_at": now_iso,
                 })
             with self.engine.begin() as connection:

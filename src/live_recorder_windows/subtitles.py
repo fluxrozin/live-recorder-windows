@@ -4065,7 +4065,7 @@ class SubtitlePipeline:
 
     def search_speech_hits(
         self, *, query: str, author: str, platform: str, account: str, session_id: str,
-        from_utc: str | None, to_utc: str | None, author_mode: str = "",
+        from_utc: str | None, to_utc: str | None, author_mode: str = "", scope=(),
     ) -> list[dict]:
         """配信者の登録名とIDで区間を絞り、保存済みの発話本文を検索する。"""
         def like(column, raw: str):
@@ -4084,7 +4084,7 @@ class SubtitlePipeline:
                 .outerjoin(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
                 .outerjoin(streamers, broadcasts.c.streamer_id == streamers.c.id)
             )
-            .where(segments.c.state == "valid", segments.c.transcript_json.is_not(None))
+            .where(segments.c.state == "valid", segments.c.transcript_json.is_not(None), *scope)
         )
         if platform:
             stmt = stmt.where(broadcasts.c.platform == platform)
@@ -4501,7 +4501,7 @@ class SubtitlePipeline:
             if event["kind"] == "comment":
                 source = authors.get(event["comment_id"])
                 row["author_row"] = source
-                if source is not None and source.body:
+                if source is not None and (source.body or source.author_id or source.is_anonymous):
                     row["body"] = source.body
             rows.append(row)
         return {

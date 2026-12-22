@@ -134,28 +134,32 @@ function retitle() {
 // 外部動画の配信者。別の画面で変更された指定を上書きしない。
 function externalProfile() {
   const form = $("#external-profile-form");
-  const select = form?.querySelector("select");
-  if (!select) return;
+  if (!form) return;
+  const select = form.elements.namedItem("profile_id");
+  const platform = form.elements.namedItem("platform");
   const submit = form.querySelector("button[type=submit]");
   const error = form.querySelector("[role=alert]");
   const current = form.dataset.profileId;
-  select.addEventListener("change", () => {
+  form.addEventListener("change", () => {
     error.textContent = "";
-    submit.disabled = select.value === current;
+    submit.disabled = (select?.value || "") === current && platform.value === form.dataset.platform;
   });
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (submit.disabled) return;
-    submit.disabled = select.disabled = true;
+    submit.disabled = platform.disabled = true;
+    if (select) select.disabled = true;
     try {
       const result = await api("POST", `/api/v1/external-videos/${form.dataset.sessionId}/profile`, {
-        expected_profile_id: current || null, profile_id: select.value || null,
+        expected_profile_id: current || null, profile_id: select?.value || null,
+        expected_platform: form.dataset.platform || null, platform: platform.value || null,
       });
       if (result.ok) { location.reload(); return; }
       error.textContent = errorText(result);
-      submit.disabled = select.disabled = false;
+      submit.disabled = platform.disabled = false;
+      if (select) select.disabled = false;
     } catch {
-      error.textContent = "結果を確認できませんでした。画面を更新して配信者を確認してください。";
+      error.textContent = "結果を確認できませんでした。画面を更新して配信者・配信サービスを確認してください。";
     }
   });
 }

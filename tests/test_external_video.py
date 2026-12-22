@@ -9,6 +9,7 @@ import re
 import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
+from html import unescape
 from pathlib import Path
 
 import numpy as np
@@ -16,7 +17,8 @@ import pytest
 import sqlalchemy as sa
 
 from live_recorder_windows import external_videos
-from live_recorder_windows.comment_srt import UNSYNCED_INSTANT
+from live_recorder_windows.comment_srt import EXTERNAL_RAW_AUTHOR, UNSYNCED_INSTANT, format_comment_line
+from live_recorder_windows.comment_stats import session_activity, session_people_counts
 from live_recorder_windows.database import (
     SCHEMA_REVISION,
     broadcasts,
@@ -177,6 +179,68 @@ def test_comment_parsers_read_comment_events_only():
     ass_events, _ = parse_liverecorder_ass(LIVERECORDER_ASS)
     # 発話イベント・隠しCommentは読まず、{}タグと改行は整える
     assert ass_events == [(10_000, "ASSのコメント 二行目"), (65_500, "後ろのコメント")]
+
+
+@pytest.mark.parametrize("kind", ["srt", "ass"])
+def test_external_subtitle_authors_are_searchable_and_counted_by_id(env, kind):
+    service, engine, _, _, _, hdd = env
+    video = _video(hdd)
+    lines = [
+        "おはよー (視聴者A | @guest_1)", "またね (笑) (視聴者A | @guest_1)",
+        "別人 (視聴者A | @guest_2)", "匿名です (匿名コメント#23 | @c:tw1)", "本文だけ (笑)",
+    ]
+    if kind == "srt":
+        path = video.with_suffix(".comment.srt")
+        text = "".join(f"{i}\n00:03:55,520 --> 00:03:58,520\n{line}\n\n" for i, line in enumerate(lines, 1))
+    else:
+        path = video.with_suffix(".ass")
+        text = LIVERECORDER_ASS.partition("Dialogue:")[0] + "".join(
+            f"Dialogue: 0,0:03:55.52,0:03:58.52,Comment,,0,0,40,,{{\\an7}}{line}\n" for line in lines
+        )
+    path.write_text(text, encoding="utf-8")
+    sid = _import(service, video, "managed")["session_id"]
+    _, seg = _session(engine, sid)
+    with engine.connect() as conn:
+        rows = conn.execute(sa.select(comments).where(comments.c.session_id == sid).order_by(comments.c.id)).all()
+    assert (rows[0].recording_offset_ms, rows[0].body, rows[0].author_name, rows[0].author_id) == (
+        235520, "おはよー", "視聴者A", "guest_1",
+    )
+    assert rows[1].body == "またね (笑)" and rows[-1].body == "本文だけ (笑)"
+    assert rows[3].is_anonymous and rows[3].anonymous_number == 23
+    assert [format_comment_line(row) for row in rows] == lines
+    activity = session_activity(engine, service.settings, sid)
+    assert (activity["comments"], activity["people"], activity["anonymous"]) == (5, 2, 1)
+    assert [(p["author_id"], p["count"]) for p in activity["top"]] == [("guest_1", 2), ("guest_2", 1)]
+    assert session_people_counts(engine, [sid]) == {sid: 2}
+    client, _ = _client(service)
+    page = client.get(f"/recordings/{sid}/timeline?seg={seg.id}").text
+    assert EXTERNAL_RAW_AUTHOR not in page
+    assert 'おはよー<span class="au">視聴者A<span class="id">@guest_1</span>' in page
+    assert "上位2</span>" in page and "author=guest_1&amp;author_mode=id_exact" in page
+    found = client.get("/search", params={"session_id": sid, "author": "@guest_1", "author_mode": "id_exact"})
+    assert "おはよー" in found.text and "またね" in found.text and "別人" not in found.text
+    assert EXTERNAL_RAW_AUTHOR not in client.get("/search", params={"session_id": sid}).text
+    overview = client.get(f"/recordings/{sid}").text
+    assert "2人（匿名 1件）" in overview and "author=guest_2&amp;author_mode=id_exact" in overview
+    ass = Path(_process(service, seg.id).ass_path).read_text(encoding="utf-8-sig")
+    assert ass.count("@guest_1") == 2 and EXTERNAL_RAW_AUTHOR not in ass
+    assert path.read_text(encoding="utf-8") == text
+
+
+def test_extended_timeline_shows_external_author_once_even_without_body(env):
+    service, engine, _, profile, _, hdd = env
+    video = _video(hdd)
+    video.with_suffix(".comment.srt").write_text(
+        COMMENT_SRT.replace("こんにちは", "(視聴者A | @guest_1)"), encoding="utf-8",
+    )
+    sid = _import(service, video, "reference", profile_id=profile)["session_id"]
+    _, seg = _session(engine, sid)
+    _process(service, seg.id)
+    assert service.subtitles._run_extended_ass_for_segment(seg.id)["ass_state"] == "completed"
+    client, _ = _client(service)
+    page = client.get(f"/recordings/{sid}/timeline?seg={seg.id}&view=extended").text
+    assert 'コメント</span><span class="au">視聴者A<span class="id">@guest_1</span>' in page
+    assert "(視聴者A | @guest_1)" not in page and EXTERNAL_RAW_AUTHOR not in page
 
 
 def test_comment_txt_requires_a_recording_start_and_skips_bad_timestamps():
@@ -645,6 +709,37 @@ def test_bulk_regeneration_plan_and_manual_protection(env):
 
 
 # ------------------------------------------------------------------ スキーマ・移行
+def test_upgrade_0015_recovers_only_unparsed_external_authors(tmp_path):
+    path = tmp_path / "legacy.sqlite3"
+    engine = open_database(path, 5000)
+    body = "一言 (視聴者 (初見) | @guest.1)"
+    with engine.begin() as conn:
+        for origin in ("recording", "external"):
+            conn.execute(sessions.insert().values(
+                id=origin, origin=origin, started_at="2026-12-01T00:00:00+00:00",
+                recording_state="valid", comment_state="unsynced",
+            ))
+            for i, line in enumerate([body, "次 (@guest.1)", "匿名 (匿名コメント#12)", "補足 (笑)", body]):
+                conn.execute(comments.insert().values(
+                    session_id=origin, event_id=f"external-{i}", received_at=UNSYNCED_INSTANT, recording_offset_ms=i,
+                    body=line, author=EXTERNAL_RAW_AUTHOR if i != 4 else "既知", author_id="known" if i == 4 else None,
+                ))
+        conn.exec_driver_sql("UPDATE alembic_version SET version_num='0015'")
+    engine.dispose()
+    for _ in range(2):
+        engine = open_database(path, 5000)
+        with engine.connect() as conn:
+            rows = conn.execute(sa.select(comments).order_by(comments.c.id)).all()
+            assert len(rows) == 10 and rows[0].body == body and rows[0].author_id is None
+            assert (rows[5].body, rows[5].author_name, rows[5].author_id) == ("一言", "視聴者 (初見)", "guest.1")
+            assert (rows[6].body, rows[6].author_name, rows[6].author_id) == ("次", None, "guest.1")
+            assert rows[7].is_anonymous and rows[7].anonymous_number == 12
+            assert rows[8].body == "補足 (笑)" and rows[9].body == body and rows[9].author_id == "known"
+            assert all(row.received_at == UNSYNCED_INSTANT and row.recording_offset_ms == i % 5 for i, row in enumerate(rows))
+        assert session_people_counts(engine, ["external"]) == {"external": 2}
+        engine.dispose()
+
+
 def test_schema_upgrade_from_0014_keeps_rows_and_is_idempotent(tmp_path):
     path = tmp_path / "legacy.sqlite3"
     engine = open_database(path, 5000)
@@ -668,7 +763,7 @@ def test_schema_upgrade_from_0014_keeps_rows_and_is_idempotent(tmp_path):
         raw.commit()
     engine = open_database(path, 5000)
     with engine.connect() as connection:
-        assert connection.scalar(sa.text("SELECT version_num FROM alembic_version")) == SCHEMA_REVISION == "0015"
+        assert connection.scalar(sa.text("SELECT version_num FROM alembic_version")) == SCHEMA_REVISION == "0016"
         row = connection.execute(sa.select(sessions)).one()
         assert row.external_metadata is None
         assert (row.broadcast_id, row.origin, row.started_at_known) == (1, "recording", True)
@@ -742,6 +837,71 @@ def test_import_page_scan_and_import_api(env):
     assert sess.started_at == seg.started_at == "2021-04-22T17:44:16+00:00"
     # CSRFなしの変更は拒否される
     assert client.post("/api/v1/external-videos/scan", json={"folder": str(hdd), "recursive": True, "storage_mode": "reference"}).status_code in (401, 403)
+
+
+def test_browser_external_platform_import_edit_and_regular_search(tmp_path, browser_port, monkeypatch):
+    from playwright.sync_api import Error, expect, sync_playwright
+
+    from test_review_b_fixes import _serve
+
+    service, engine, _ = _make_service(tmp_path, browser_port)
+    service.external.probe_fn = lambda _path: 340_000
+    service.settings["subtitles"]["speech"]["speech_device"] = "cpu"
+    _fake_media(monkeypatch)
+    profile = service.voices.create(None, _add_streamer(engine))
+    folder = tmp_path / "input"
+    folder.mkdir()
+    _video(folder).with_suffix(".txt").write_text(COMMENT_TXT, encoding="utf-8")
+    server, thread = _serve(service)
+    try:
+        with sync_playwright() as playwright:
+            for channel in ("chrome", "msedge", None):
+                try:
+                    browser = playwright.chromium.launch(channel=channel)
+                    break
+                except Error:
+                    continue
+            else:
+                pytest.skip("No Chromium browser available")
+            page = browser.new_page(viewport={"width": 1280, "height": 850})
+            errors = []
+            page.on("pageerror", lambda exc: errors.append(str(exc)))
+            base = f"http://127.0.0.1:{browser_port}"
+            page.goto(base + "/recordings/import")
+            page.locator("#imp-folder").fill(str(folder))
+            page.locator("#imp-scan").click()
+            source = page.get_by_role("combobox", name="配信サービス")
+            expect(source).to_have_value("twitcasting")
+            source.select_option("tiktok")
+            page.locator("#imp-start").click()
+            expect(page.locator(".imp-result-ok")).to_be_visible()
+            sid = service.external.job_status()["results"][0]["session_id"]
+            sess, seg = _session(engine, sid)
+            assert sess.external_metadata["platform"] == "tiktok"
+            _process(service, seg.id)
+            page.goto(f"{base}/recordings/{sid}")
+            page.locator("#external-profile").click()
+            form = page.locator("#external-profile-form")
+            expect(form.locator('[name="platform"]')).to_have_value("tiktok")
+            form.locator('[name="platform"]').select_option("twitcasting")
+            form.locator('[name="profile_id"]').select_option(profile)
+            form.locator('[type="submit"]').click()
+            expect(page.locator(".rmeta")).to_contain_text("ツイキャス")
+            page.goto(f"{base}/streamers/profiles/{profile}")
+            expect(page.locator("#pn-reg .reg")).to_have_count(2)
+            page.set_viewport_size({"width": 390, "height": 800})
+            expect(page.locator("#pn-reg")).to_be_visible()
+            assert page.locator("#pn-reg").evaluate("el => el.scrollWidth <= el.clientWidth")
+            page.locator("#pn-reg .reg").filter(has_text="user_1").click()
+            expect(page.locator(".groups")).to_contain_text("こんばんは")
+            expect(page.locator('[name="account"]')).to_have_value(f"profile/{profile}")
+            assert not errors
+            browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        service.voices.stop()
+        engine.dispose()
 
 
 def test_scan_estimates_missing_times_only_on_request_and_imports_reviewed_value(env):
@@ -1009,6 +1169,93 @@ def test_regeneration_cancel_api_validates(env):
     assert client.post("/api/v1/external-videos/regeneration/cancel", headers=headers, json={"profile_id": "x"}).status_code == 422
     ok = client.post("/api/v1/external-videos/regeneration/cancel", headers=headers, json={"profile_id": profile})
     assert ok.status_code == 200 and ok.json()["cancelled"] == 0
+
+
+def test_profile_regulars_totals_and_search_follow_service_and_assignment(env):
+    service, engine, recording, profile, thin, hdd = env
+    client, headers = _client(service)
+    other = _add_streamer(engine, account="second")
+    service.voices.link(other, profile)
+    second = "d" * 32
+    _seed_segment(engine, recording, session_id=second, segment_id="e" * 32)
+    with engine.begin() as conn:
+        conn.execute(broadcasts.update().where(broadcasts.c.external_id == f"ext-{second}").values(account="second"))
+        for sid, uid in [(NORMAL_SESSION, "Guest"), (second, "guest")]:
+            conn.execute(comments.insert().values(
+                session_id=sid, event_id="1", received_at="2026-12-04T00:00:05+00:00", body="通常" + uid,
+                author="視聴者A", author_name="視聴者A", author_id=uid,
+            ))
+        for i, name in enumerate(["同名", "同名別"]):
+            conn.execute(comments.insert().values(
+                session_id=second, event_id=f"name{i}", received_at="2026-12-04T00:00:06+00:00",
+                body=f"名前のみ{i}", author=name,
+            ))
+    video = _video(hdd, "2026-12-20_12-35.mp4")
+    video.with_suffix(".comment.srt").write_text(
+        COMMENT_SRT.replace("こんにちは", "外部一 (視聴者A | @guest)").replace("続き", "続き (視聴者A | @guest)"),
+        encoding="utf-8",
+    )
+    sid = _import(service, video, "reference", title="旧動画")["session_id"]
+    seg = _process(service, _session(engine, sid)[1].id)
+    before = _sha(Path(seg.ass_path))
+    url = f"/api/v1/external-videos/{sid}/profile"
+    body = {"expected_profile_id": None, "profile_id": profile, "expected_platform": None, "platform": "tiktok"}
+    assert client.post(url, headers=headers, json={**body, "platform": "bad"}).status_code == 422
+    assert client.post(url, headers=headers, json=body).status_code == 200
+
+    def ranking():
+        return [(p["platform"], p["sessions"], p["count"]) for p in service.web._profile_model(profile)["regulars"] if p["author_id"]]
+
+    assert ranking() == [("twitcasting", 2, 2), ("tiktok", 1, 2)]
+    model = service.web._profile_model(profile)
+    total = model["total"]
+    assert (total["sessions"], total["duration_ms"], total["comments"]) == (3, 580000, 6)
+    assert total["size_bytes"] == sum(_session(engine, s)[1].size_bytes for s in (NORMAL_SESSION, second, sid))
+    panel = client.get(f"/partials/streamers/profiles/{profile}/panel").text
+    assert "12/20 12:35" in panel and "TikTok" in panel
+
+    def links(text):
+        return [unescape(link) for link in re.findall(r'class="reg" href="([^"]+)"', text)]
+
+    assert links(panel) == links(client.get(f"/partials/streamers/{other}/panel").text)
+    assert len(links(panel)) == 4
+    a, b, c, _ = [client.get(link).text for link in links(panel)]
+    assert "通常Guest" in a and "通常guest" in a and "外部一" not in a
+    assert "外部一" in b and "通常Guest" not in b and "2件・1本の録画" in b
+    assert "発話0" in client.get(f"/search?kind=speech&account=profile/{profile}&platform=tiktok").text
+    assert "発話0" not in client.get(f"/search?kind=speech&account=profile/{thin}&platform=tiktok").text
+    assert "名前のみ0" in c and "名前のみ1" not in c
+    change = dict(body, expected_profile_id=profile, expected_platform="tiktok", platform="twitcasting")
+    assert client.post(url, headers=headers, json=change).status_code == 200
+    assert client.post(url, headers=headers, json=change).status_code == 409
+    assert ranking() == [("twitcasting", 3, 4)]
+    assert "4件・3本の録画" in client.get(links(panel)[0]).text
+    assert client.post(url, headers=headers, json=dict(change, expected_platform="twitcasting", platform=None)).status_code == 200
+    assert ranking() == [("twitcasting", 2, 2), ("unknown", 1, 2)]
+    assert _session(engine, sid)[0].external_metadata == {"date_source": "filename", "title": "旧動画"}
+    service.voices.assign_external(sid, profile, thin)
+    assert ranking() == [("twitcasting", 2, 2)]
+    assert service.web._profile_model(profile)["total"]["comments"] == 4
+    assert _sha(Path(seg.ass_path)) == before
+
+
+def test_external_only_profile_unknown_service_and_date(env):
+    service, engine, _, _, thin, hdd = env
+    service.voices.unlink(service.voices.profile(thin)["accounts"][0]["id"])
+    video = _video(hdd)
+    video.with_suffix(".comment.srt").write_text(COMMENT_SRT.replace("こんにちは", "外部のみ (@guest)"), encoding="utf-8")
+    _import(service, video, "reference", profile_id=thin, air_date_unknown=True)
+    client, _ = _client(service)
+    panel = client.get(f"/partials/streamers/profiles/{thin}/panel").text
+    assert "外部・不明" in panel and "記録なし" in panel
+    link = unescape(re.search(r'class="reg" href="([^"]+)"', panel)[1])
+    assert "外部のみ" in client.get(link).text
+    assert service.web._profile_model(thin)["total"]["latest_started_at"] is None
+    dated = _video(hdd, "2025-01-02_配信B.mp4", b"second")
+    _import(service, dated, "managed", profile_id=thin, platform="instagram")
+    panel = client.get(f"/partials/streamers/profiles/{thin}/panel").text
+    assert '最終配信</small><b class="num">01/02</b>' in panel
+    assert service.web._profile_model(thin)["total"]["sessions"] == 2
 
 
 def test_profile_panel_lists_external_videos_with_origin_tag(env):
@@ -1283,16 +1530,19 @@ def test_external_comments_appear_in_timeline_and_search_and_unsynced_is_separat
     assert page.status_code == 200 and "こんにちは" in page.text
     found = client.get("/search?q=こんにちは")
     assert found.status_code == 200 and "こんにちは" in found.text and synced in found.text
-    assert "1970" not in page.text and "1970" not in found.text
+    # セッションID中の偶然の「1970」と日付を区別する。
+    epoch_date = re.compile(r"(?<![0-9a-f])1970[-/年]")
+    assert not epoch_date.search(page.text) and not epoch_date.search(found.text)
     # 同期未確定：1970年の時刻で出さず、「同期未確定」として分ける
     other = hdd / "other"
     other.mkdir()
     (other / "2026-12-19_配信B_comment.srt").write_text(COMMENT_SRT.replace("こんにちは", "未確定の挨拶"), encoding="utf-8")
     unsynced = _import(service, _video(other, "2026-12-19_配信B.mp4", b"b"), "reference", comment_basis="unsynced")["session_id"]
     page = client.get(f"/recordings/{unsynced}/timeline?seg=all")
-    assert page.status_code == 200 and "未確定の挨拶" in page.text and "1970" not in page.text and "同期未確定" in page.text
+    assert page.status_code == 200 and "未確定の挨拶" in page.text and "同期未確定" in page.text
     found = client.get("/search?q=未確定の挨拶")
-    assert found.status_code == 200 and "同期未確定" in found.text and "1970" not in found.text
+    assert found.status_code == 200 and "同期未確定" in found.text
+    assert not epoch_date.search(page.text) and not epoch_date.search(found.text)
     listing = client.get("/recordings?origin=external")
     assert "同期未確定" in listing.text and "同期不能" not in listing.text
 

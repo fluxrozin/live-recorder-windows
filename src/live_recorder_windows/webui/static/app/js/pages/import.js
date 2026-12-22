@@ -35,8 +35,12 @@ function renderRow(item, index) {
   const date = el("input", { class: "inp date", type: "text", value: item.air_date_has_time ? candidate : candidate.slice(0, 10), placeholder: "日付不明（例 2026-12-20）", "aria-label": "配信日（空欄で日付不明）", disabled: blocked });
   const profile = profileSelect();
   profile.disabled = blocked;
+  const platform = $("#import-platform").content.querySelector("select").cloneNode(true);
+  platform.value = item.comment_source?.platform || "";
+  platform.disabled = blocked;
   const meta = el("div", { class: "imp-meta" },
     el("label", {}, "配信日", date), el("label", {}, "配信者", profile),
+    el("label", {}, "配信サービス", platform),
     el("span", { class: "num", text: size(item.size) }));
   const notes = el("ul", { class: "imp-notes" });
   if (item.air_date_estimated) {
@@ -71,7 +75,7 @@ function renderRow(item, index) {
   row._read = () => ({
     selected: check.checked && !blocked,
     entry: {
-      path: item.path, profile_id: profile.value || null, air_date: date.value.trim(),
+      path: item.path, profile_id: profile.value || null, platform: platform.value || null, air_date: date.value.trim(),
       // ファイル名の日付は既定の候補。空欄にしたら「日付不明」を明示する。
       air_date_unknown: !date.value.trim(),
       air_date_estimated: item.air_date_estimated && date.value.trim() === candidate,

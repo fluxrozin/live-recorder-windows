@@ -6,11 +6,12 @@ from alembic.config import Config
 
 from .files import checked_local_path
 
-SCHEMA_REVISION = "0015"
-KNOWN_PRIOR_REVISIONS = {"0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0010", "0011", "0012", "0013", "0014"}
+SCHEMA_REVISION = "0016"
+KNOWN_PRIOR_REVISIONS = {"0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0010", "0011", "0012", "0013", "0014", "0015"}
 
 # 外部動画（利用者が取り込んだ過去の動画）の由来と保存方式。
 EXTERNAL_ORIGIN = "external"
+EXTERNAL_PLATFORMS = ("twitcasting", "tiktok", "instagram")
 STORAGE_MANAGED = "managed"
 STORAGE_REFERENCE = "reference"
 

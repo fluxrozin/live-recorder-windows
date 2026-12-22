@@ -10,6 +10,7 @@ from __future__ import annotations
 import sqlalchemy as sa
 
 from ...comment_srt import place_comments, segment_clock_from_row
+from ...comment_stats import countable_author, person_key
 from ...database import comments, segments
 
 MODES = ("read", "finish")
@@ -68,8 +69,8 @@ def segment_people(web, session_id: str, segment_id: str) -> list[dict]:
         ).all()
         rows = connection.execute(
             sa.select(comments.c.id, comments.c.posted_at, comments.c.received_at, comments.c.author_id,
-                      comments.c.author_name, comments.c.author, comments.c.is_anonymous)
-            .where(comments.c.session_id == session_id).order_by(comments.c.id.asc())
+                      comments.c.author_name, comments.c.author, person_key().label("person"))
+            .where(comments.c.session_id == session_id, countable_author()).order_by(comments.c.id.asc())
         ).all()
     clocks = [clock for clock in (segment_clock_from_row(row) for row in parts) if clock is not None]
     display_ms = round(web.service.subtitles.settings["subtitles"]["comments"]["comment_srt_duration_seconds"] * 1000)
@@ -77,10 +78,9 @@ def segment_people(web, session_id: str, segment_id: str) -> list[dict]:
             if item.segment_id == segment_id and item.in_file}
     tally: dict[str, dict] = {}
     for row in rows:
-        if row.id not in here or row.is_anonymous:
+        if row.id not in here:
             continue
-        key = f"i:{row.author_id}" if row.author_id else f"n:{row.author_name or row.author}"
-        entry = tally.setdefault(key, {"name": row.author_name or row.author or "投稿者不明", "id": row.author_id or "", "count": 0})
+        entry = tally.setdefault(row.person, {"name": row.author_name or row.author or "投稿者不明", "id": row.author_id or "", "count": 0})
         entry["count"] += 1
     return sorted(tally.values(), key=lambda e: (-e["count"], e["name"]))[:PEOPLE_LIMIT]
 
