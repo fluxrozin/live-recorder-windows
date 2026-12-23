@@ -3,12 +3,35 @@
 import { api, errorText, toast } from "../core/actions.js";
 
 const FOCUS = "lr:filter-focus";
+const KEEP = "lr:filter-keep";
 
-function go(form) {
+// 続けて選べるよう、details[data-keep-open] の中を変えたときは、開き直したあとも開いて同じ欄へ戻す。
+function keepOpen() {
+  let kept = null;
+  try { kept = JSON.parse(sessionStorage.getItem(KEEP) || "null"); sessionStorage.removeItem(KEEP); } catch { /* 読めなくても続ける */ }
+  for (const pop of document.querySelectorAll("form[data-live-filter] details[data-keep-open]")) {
+    if (kept?.id === pop.dataset.viewId) {
+      pop.open = true;
+      pop.querySelector(`[name="${CSS.escape(kept.name)}"]`)?.focus();
+    }
+    document.addEventListener("pointerdown", (event) => { if (!pop.contains(event.target)) pop.open = false; });
+    pop.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape" || event.defaultPrevented || !pop.open) return;
+      event.preventDefault();
+      pop.open = false;
+      pop.querySelector("summary").focus();
+    });
+  }
+}
+
+function go(form, changed) {
   const q = new URLSearchParams();
   for (const [k, v] of new FormData(form)) if (typeof v === "string" && v.trim()) q.set(k, v.trim());
   const url = `${form.getAttribute("action") || location.pathname}${q.size ? `?${q}` : ""}`;
-  if (url !== location.pathname + location.search) location.assign(url);
+  if (url === location.pathname + location.search) return;
+  const pop = changed?.closest("details[data-keep-open]");
+  if (pop) try { sessionStorage.setItem(KEEP, JSON.stringify({ id: pop.dataset.viewId, name: changed.name })); } catch { /* 保存できなくても続ける */ }
+  location.assign(url);
 }
 
 export function watchSearch(scope, submit) {
@@ -27,13 +50,14 @@ export function start() {
     form.addEventListener("submit", (event) => { event.preventDefault(); go(form); });
     form.addEventListener("change", (event) => {
       if (event.target.matches('input[type="search"]')) return;
-      go(form);
+      go(form, event.target);
     });
     watchSearch(form, (el) => {
       try { sessionStorage.setItem(FOCUS, el.name); } catch { /* 保存できなくても続ける */ }
       go(form);
     });
   }
+  keepOpen();
   let name = "";
   try { name = sessionStorage.getItem(FOCUS) || ""; sessionStorage.removeItem(FOCUS); } catch { /* 読めなくても続ける */ }
   if (name) {

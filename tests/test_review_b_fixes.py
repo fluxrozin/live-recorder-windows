@@ -314,6 +314,42 @@ def test_search_waits_for_ime_commit(review_page):
     assert field.input_value() == "テスト"
 
 
+def test_recording_filters_stay_open_while_choosing(review_page):
+    from playwright.sync_api import expect
+
+    page = review_page
+    errors = []
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+    page.goto("/recordings", wait_until="networkidle")
+    pop = page.locator('details[data-view-id="rec-more"]')
+    summary = pop.locator("summary")
+    expect(pop).not_to_have_attribute("open", "")
+    summary.click()
+    # 続けて選べる：開き直したあとも開いたままで、選んだ欄にフォーカスが戻る
+    for name, value in (("mode", "auto"), ("origin", "recording")):
+        with page.expect_navigation():
+            pop.locator(f'[name="{name}"]').select_option(value)
+        expect(pop).to_have_attribute("open", "")
+        expect(pop.locator(f'[name="{name}"]')).to_be_focused()
+    assert "mode=auto" in page.url and "origin=recording" in page.url
+    # Esc で閉じてボタンへ戻り、外側のクリックでも閉じる
+    page.keyboard.press("Escape")
+    expect(pop).not_to_have_attribute("open", "")
+    expect(summary).to_be_focused()
+    summary.click()
+    expect(pop).to_have_attribute("open", "")
+    page.locator("h1").click()
+    expect(pop).not_to_have_attribute("open", "")
+    # 外の条件を変えたとき・普通に開き直したときは開かない
+    with page.expect_navigation():
+        page.locator('form.rec-filters > select[name="platform"]').select_option("tiktok")
+    page.wait_for_load_state("networkidle")
+    expect(pop).not_to_have_attribute("open", "")
+    page.reload(wait_until="networkidle")
+    expect(pop).not_to_have_attribute("open", "")
+    assert not errors
+
+
 def test_log_detail_survives_refresh(review_page):
     from playwright.sync_api import expect
 

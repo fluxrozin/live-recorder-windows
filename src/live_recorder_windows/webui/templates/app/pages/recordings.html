@@ -18,7 +18,7 @@
     {% if p.need %}<input type="hidden" name="need" value="{{ p.need }}">{% endif %}
     {% if p.state %}<input type="hidden" name="state" value="{{ p.state }}">{% endif %}
     {% if p.quality and p.quality not in list.loss_filters %}<input type="hidden" name="quality" value="{{ p.quality }}">{% endif %}
-    <details class="pop" data-view-id="rec-more">
+    <details class="pop" data-view-id="rec-more" data-keep-open>
       <summary class="btn{{ ' on' if list.extra }}">絞り込み{% if list.extra %} <span class="n">{{ list.extra }}</span>{% endif %}</summary>
       <div class="pop-b">
         <div class="pop-col">
