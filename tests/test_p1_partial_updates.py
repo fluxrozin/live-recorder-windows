@@ -117,10 +117,11 @@ def test_list_partials_carry_counts_and_pages_expose_their_targets(tmp_path):
         assert 'data-view-count="monitored"' in streamers_page and 'data-view-count="live"' in streamers_page
         part = client.get("/partials/streamers").text
         assert 'class="lst"' in part and "data-view-counts=" in part
-        # 録画：見出しの件数と切替（すべて・問題あり・処理中）の件数は、一覧の部分HTMLの data-* から合わせる
+        # 録画：見出しの件数（全体・問題あり・処理中）は、一覧の部分HTMLの data-* から合わせる
         recordings_page = client.get("/recordings").text
         assert 'id="rec-head"' in recordings_page
-        for key in ("", "attention", "active"):
+        assert "data-head-total" in recordings_page
+        for key in ("attention", "active"):
             assert f'data-count-key="{key}"' in recordings_page
         rec_part = client.get("/partials/recordings").text
         assert "data-list-counts" in rec_part and "data-head=" in rec_part and "data-counts=" in rec_part

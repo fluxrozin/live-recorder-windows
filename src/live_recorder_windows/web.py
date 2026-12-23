@@ -90,6 +90,7 @@ from .subtitles import (
 )
 from .tiktok import USER_NOT_FOUND_REASON
 from .voice_profiles import OVERLAP_LIMIT, VoiceError, profile_sessions_condition
+from .webui import stage_filters
 from .webui.status import STREAMER_VIEWS, streamer_view_match
 
 
@@ -139,6 +140,8 @@ QUALITY_FILTERS = {
     "failed": "録画失敗", "video": "動画の欠損あり", "comment": "コメントの欠損あり",
     "shift": "時間の飛びあり", "subtitle": "字幕の問題あり",
 }
+# 選択欄「欠損」に出す値。failed・subtitle は旧URL用に受け付けだけを続ける。
+LOSS_FILTERS = ("video", "comment", "shift")
 SRT_LABEL = {
     "unexported": "未出力", "valid": "完了", "none": "対象なし", "held": "保留", "pending": "待機中",
     "running": "処理中", "failed": "失敗", None: "—",
@@ -2061,8 +2064,16 @@ class Web:
             "date_to": self._date_param(params.get("date_to")),
         }
 
-    def _recordings_model(self, request: Request) -> dict:
+    def _stage_params(self, request: Request) -> dict[str, str]:
+        selected = {stage: request.query_params.get(stage) or "" for stage, _ in stage_filters.STAGES}
+        if any(value and value not in stage_filters.OPTIONS[stage] for stage, value in selected.items()):
+            raise Rejected(422, "工程の絞り込みが不正です")
+        return selected
+
+    def _recordings_model(self, request: Request, *, facets: bool = True) -> dict:
+        """facets は「絞り込み」の工程ごとの選択肢と件数（部分更新はフォームを置き換えないので省く）。"""
         filters = self._history_filters(request)
+        selected = self._stage_params(request)
         from_utc, to_utc = self._date_range_utc(filters["date_from"], filters["date_to"])
         page, size = filters["page"], filters["page_size"]
         profile_filter = filters["account"].removeprefix("profile/") if filters["account"].startswith("profile/") else ""
@@ -2087,6 +2098,23 @@ class Web:
             ]
         voice_job = self._active_voice_job()
         extra_active = (voice_job["session_id"],) if (voice_job and voice_job.get("session_id")) else ()
+        classified, ids = {}, []
+        if not blocked and (facets or any(selected.values())):
+            where = (query_platform or None, filters["mode"] or None)
+            classified = stage_filters.classify(
+                self.service.engine, self.recorder._history_conditions(*where, **narrowed),
+                {row["id"] for row in self.recorder.active_rows()},
+            )
+            ids = list(classified)
+            if facets and filters["need"]:
+                shown = stage_filters.session_ids(self.service.engine, self.recorder._history_conditions(
+                    *where, need=filters["need"], extra_active_sessions=extra_active, **narrowed,
+                ))
+                ids = [session_id for session_id in ids if session_id in shown]
+            if any(selected.values()):
+                narrowed["session_ids"] = [
+                    session_id for session_id, found in classified.items() if stage_filters.matches(found, selected)
+                ]
         if blocked:
             rows, total, need_counts = [], 0, {"": 0, "attention": 0, "active": 0}
         else:
@@ -2099,12 +2127,13 @@ class Web:
                 query_platform or None, filters["mode"] or None, extra_active_sessions=extra_active, **narrowed,
             )
         return {
-            **filters, "size": size, "rows": rows, "days": self.history_days(rows), "total": total,
-            "quality_filters": QUALITY_FILTERS,
+            **filters, **selected, "size": size, "rows": rows, "days": self.history_days(rows), "total": total,
+            "quality_filters": QUALITY_FILTERS, "loss_filters": {key: QUALITY_FILTERS[key] for key in LOSS_FILTERS},
+            "stages": stage_filters.options(classified, ids, selected) if facets else [],
             "pages": max(1, math.ceil(total / size)), "need_counts": need_counts,
             "filtered": bool(filters["platform"] or filters["mode"] or filters["account"] or filters["state"] or filters["quality"]
                              or filters["q"] or filters["need"] or filters["date_from"] or filters["date_to"]
-                             or filters["origin"] or filters["storage_mode"]),
+                             or filters["origin"] or filters["storage_mode"] or any(selected.values())),
             "broadcasters": [*self.profile_choices(), *self.broadcaster_choices(filters["account"], show_platform=True)],
         }
 

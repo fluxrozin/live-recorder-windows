@@ -289,7 +289,7 @@ def test_instant_recording_vertical_path_through_http(tmp_path, local_file_serve
             assert not list((root / "recordings").rglob("*.part")) or detail["segments"][0]["raw_retained"] is False
             history = client.get("/recordings")
             assert history.status_code == 200 and session in history.text
-            assert '<a href="/recordings?mode=auto">自動</a><a href="/recordings?mode=instant">手動</a>' in history.text
+            assert '<select class="sel" name="mode"><option value="" selected>すべて</option><option value="auto">自動</option><option value="instant">手動</option></select>' in history.text
             assert session in client.get("/recordings?mode=instant").text and session not in client.get("/recordings?mode=auto").text
             assert "・手動</small>" in history.text and "インスタント" not in history.text
             detail_html = client.get(f"/recordings/{session}").text

@@ -181,7 +181,7 @@ class Pages:
         return await asyncio.to_thread(self.page, "recording_import", "film", "外部動画を取り込む", imp=model)
 
     async def partial_recordings(self, request: Request):
-        model = await asyncio.to_thread(recordings.list_model, self.web, request)
+        model = await asyncio.to_thread(recordings.list_model, self.web, request, facets=False)
         return await asyncio.to_thread(self.part, "recordings_list", list=model)
 
     async def search_page(self, request: Request):

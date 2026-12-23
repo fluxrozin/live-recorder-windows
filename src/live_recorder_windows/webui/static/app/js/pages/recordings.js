@@ -1,4 +1,4 @@
-// 録画一覧・検索：絞り込みの即時反映、選択と一括処理、部分更新で変わった件数（見出し・切替）の反映。
+// 録画一覧・検索：絞り込みの即時反映、選択と一括処理、部分更新で変わった件数（見出し）の反映。
 import * as back from "../components/back.js";
 import * as bulk from "../components/bulk.js";
 import * as filters from "../components/filters.js";
@@ -8,7 +8,8 @@ function syncCounts() {
   const holder = document.querySelector("[data-list-counts]");
   if (!holder) return;
   const head = document.getElementById("rec-head");
-  if (head && holder.dataset.head) head.textContent = holder.dataset.head;
+  const total = head?.querySelector("[data-head-total]");
+  if (total && holder.dataset.head) total.textContent = holder.dataset.head;
   let counts = {};
   try { counts = JSON.parse(holder.dataset.counts || "{}"); } catch { return; }
   for (const link of document.querySelectorAll("[data-count-key]")) {

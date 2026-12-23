@@ -5,34 +5,41 @@
 {% set p = list.params %}
 {% block main %}
 <header class="head">
-  <div class="head-t"><h1>録画</h1><p class="sub num" id="rec-head">{{ list.counts[""]|num }}件</p></div>
+  <div class="head-t"><h1>録画</h1><p class="sub num" id="rec-head"><span data-head-total>{{ list.counts[""]|num }}件</span>{% for v, l in [("attention", "問題あり"), ("active", "処理中")] %}・<a href="/recordings?{{ qs(p, need=v) }}" data-count-key="{{ v }}"{% if p.need == v %} aria-current="page"{% endif %}>{{ l }}<em class="num">{{ list.counts[v]|num }}</em></a>{% endfor %}</p></div>
   <div class="head-a"><a class="btn sm" href="/recordings/import">外部動画を取り込む</a></div>
 </header>
 <div class="body">
-  {# 絞り込みは変えた時点で反映する（検索語は入力の区切りで送る）。状態・品質・期間は「絞り込み」にまとめる。 #}
-  <form class="fbar filters" method="get" action="/recordings" aria-label="録画の絞り込み" data-live-filter>
+  {# 絞り込みは変えた時点で反映する（検索語は入力の区切りで送る）。検索・配信者・サービス以外は「絞り込み」にまとめる。 #}
+  <form class="fbar filters rec-filters" method="get" action="/recordings" aria-label="録画の絞り込み" data-live-filter>
     <span class="search">{{ ui.icon("search") }}<input class="inp" id="rf-q" name="q" type="search" value="{{ p.q }}" placeholder="配信者ID・タイトルで検索" aria-label="配信者ID・タイトルで検索"></span>
     <select class="sel" name="account" aria-label="配信者"><option value="">すべての配信者</option>{% for b in list.broadcasters %}<option value="{{ b.value }}"{{ ' selected' if b.value == p.account }}>{{ b.label }}</option>{% endfor %}</select>
     <select class="sel" name="platform" aria-label="サービス"><option value="">すべてのサービス</option>{% for v, l in list.platforms %}<option value="{{ v }}"{{ ' selected' if v == p.platform }}>{{ l }}</option>{% endfor %}</select>
-    <nav class="tgl" aria-label="録画方式">{% for v, l in list.modes %}<a href="/recordings?{{ qs(p, mode=v) }}"{% if p.mode == v %} aria-current="page"{% endif %}>{{ l }}</a>{% endfor %}</nav>
-    <nav class="tgl" aria-label="表示">{% for v, l in list.views %}<a href="/recordings?{{ qs(p, need=v) }}" data-count-key="{{ v }}"{% if p.need == v %} aria-current="page"{% endif %}>{{ l }}<em class="num">{{ list.counts[v]|num }}</em></a>{% endfor %}</nav>
+    {# 画面に無い旧条件（URL指定）と表示の切替は、ほかの条件を変えても保つ。欠損の選択を変えると旧 quality は置き換わる。 #}
+    {% if p.need %}<input type="hidden" name="need" value="{{ p.need }}">{% endif %}
+    {% if p.state %}<input type="hidden" name="state" value="{{ p.state }}">{% endif %}
+    {% if p.quality and p.quality not in list.loss_filters %}<input type="hidden" name="quality" value="{{ p.quality }}">{% endif %}
     <details class="pop" data-view-id="rec-more">
       <summary class="btn{{ ' on' if list.extra }}">絞り込み{% if list.extra %} <span class="n">{{ list.extra }}</span>{% endif %}</summary>
       <div class="pop-b">
-        <label class="fld">由来<select class="sel" name="origin">{% for v, l in list.origins %}<option value="{{ v }}"{{ ' selected' if v == p.origin }}>{{ l }}</option>{% endfor %}</select></label>
-        <label class="fld">外部動画の保存方式<select class="sel" name="storage_mode">{% for v, l in list.storage_modes %}<option value="{{ v }}"{{ ' selected' if v == p.storage_mode }}>{{ l }}</option>{% endfor %}</select></label>
-        <label class="fld">録画の状態<select class="sel" name="state">{% for v, l in list.states %}<option value="{{ v }}"{{ ' selected' if v == p.state }}>{{ l }}</option>{% endfor %}</select></label>
-        {% if list.quality_filters %}<label class="fld">録画品質<select class="sel" name="quality"><option value="">すべて</option>{% for v, l in list.quality_filters.items() %}<option value="{{ v }}"{{ ' selected' if v == p.quality }}>{{ l }}</option>{% endfor %}</select></label>{% endif %}
-        <div class="fld">開始日（から）{{ ui.datefield("date_from", (p.date_from or '').replace('-', '/'), "開始日（から）") }}</div>
-        <div class="fld">開始日（まで）{{ ui.datefield("date_to", (p.date_to or '').replace('-', '/'), "開始日（まで）") }}</div>
+        <div class="pop-col">
+          {% for s in list.stages %}<label class="fld">{{ s.name }}<select class="sel" name="{{ s.key }}"><option value="">すべて</option>{% for v, l, n in s["items"] %}<option value="{{ v }}"{{ ' selected' if v == s.value }}>{{ l }} {{ n|num }}</option>{% endfor %}</select></label>
+          {% endfor %}
+        </div>
+        <div class="pop-col">
+          <div class="fld">開始日（から）{{ ui.datefield("date_from", (p.date_from or '').replace('-', '/'), "開始日（から）") }}</div>
+          <div class="fld">開始日（まで）{{ ui.datefield("date_to", (p.date_to or '').replace('-', '/'), "開始日（まで）") }}</div>
+          <label class="fld">録画方式<select class="sel" name="mode">{% for v, l in list.modes %}<option value="{{ v }}"{{ ' selected' if v == p.mode }}>{{ l }}</option>{% endfor %}</select></label>
+          <label class="fld">欠損<select class="sel" name="quality"><option value="">すべて</option>{% for v, l in list.loss_filters.items() %}<option value="{{ v }}"{{ ' selected' if v == p.quality }}>{{ l }}</option>{% endfor %}</select></label>
+          <label class="fld">由来<select class="sel" name="origin">{% for v, l in list.origins %}<option value="{{ v }}"{{ ' selected' if v == p.origin }}>{{ l }}</option>{% endfor %}</select></label>
+          <label class="fld">外部動画の保存方式<select class="sel" name="storage_mode">{% for v, l in list.storage_modes %}<option value="{{ v }}"{{ ' selected' if v == p.storage_mode }}>{{ l }}</option>{% endfor %}</select></label>
+        </div>
       </div>
     </details>
-    {% if p.mode %}<input type="hidden" name="mode" value="{{ p.mode }}">{% endif %}
-    {% if p.need %}<input type="hidden" name="need" value="{{ p.need }}">{% endif %}
     {% if list.filtered %}<a class="btn sub sm" href="/recordings">条件を解除</a>{% endif %}
     <span class="sort-note">取得開始が新しい順</span>
     <noscript><button type="submit" class="btn sm">絞り込む</button></noscript>
   </form>
+  {% if list.applied %}<ul class="applied" aria-label="適用中の条件">{% for c in list.applied %}<li><a class="btn sm" href="/recordings?{{ qs(p, **{c.key: ''}) }}" aria-label="{{ c.text }}を解除">{{ c.text }}<span aria-hidden="true">✕</span></a></li>{% endfor %}</ul>{% endif %}
   {# 選択と一括処理（components/bulk.js）。部分更新で作り直さないよう、一覧の領域の外に置く。 #}
   <div class="bulk" id="bulk" role="group" aria-label="録画の一括処理" hidden>
     <label class="chk"><input type="checkbox" id="bulk-all" autocomplete="off"> このページをすべて選択</label>

@@ -1133,7 +1133,7 @@ def test_service_filter_uses_source_platform_of_external_videos(env):
         page = client.get(f"/recordings?{query}")
         assert page.status_code == 200
         assert {sid for sid in everything if f'id="recording-{sid}"' in page.text} == expected
-        assert f'id="rec-head">{len(expected)}件<' in page.text
+        assert f'id="rec-head"><span data-head-total>{len(expected)}件<' in page.text
         return page.text
 
     text = check("", everything)

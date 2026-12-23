@@ -9,7 +9,7 @@ import sqlalchemy as sa
 from ...database import EXTERNAL_ORIGIN, STORAGE_REFERENCE, sessions, speaker_profiles, streamers
 from ...recorder import MODE_LABEL, SERVICE_LABEL
 from ...streamers import avatar_mark
-from .. import status
+from .. import stage_filters, status
 
 
 def display_names(web) -> dict[tuple[str, str], str]:
@@ -129,9 +129,31 @@ STATES = (("", "すべての状態"), ("valid", "保存済み"), ("held", "保�
 PAGE_SIZES = (50, 100, 200)
 
 
-def list_model(web, request) -> dict:
+def _applied(m: dict) -> list[dict]:
+    """適用中の条件（検索・配信者・サービスはツールバーに見えるので除く）。key を外したURLで1件ずつ解除する。"""
+    out = []
+
+    def add(key: str, text: str) -> None:
+        if m[key]:
+            out.append({"key": key, "text": text})
+
+    add("need", f"表示：{dict(VIEWS).get(m['need'], '')}")
+    for stage, name in stage_filters.STAGES:
+        add(stage, f"{name}：{stage_filters.OPTIONS[stage].get(m[stage], '')}")
+    add("date_from", f"開始日（から）：{m['date_from'].replace('-', '/')}")
+    add("date_to", f"開始日（まで）：{m['date_to'].replace('-', '/')}")
+    add("mode", f"録画方式：{dict(MODES).get(m['mode'], '')}")
+    loss = m["loss_filters"].get(m["quality"])
+    add("quality", f"欠損：{loss}" if loss else m["quality_filters"].get(m["quality"], ""))
+    add("origin", f"由来：{dict(ORIGINS).get(m['origin'], '')}")
+    add("storage_mode", f"保存方式：{STORAGE_LABEL.get(m['storage_mode'], '')}")
+    add("state", f"録画の状態：{dict(STATES).get(m['state'], '')}")
+    return out
+
+
+def list_model(web, request, *, facets: bool = True) -> dict:
     """録画一覧（UI§11.4）。絞り込みの検証（不正なら 422）と件数は web._recordings_model のまま使う。"""
-    m = web._recordings_model(request)
+    m = web._recordings_model(request, facets=facets)
     rows = {row["id"]: row for row in _rows(web, m["rows"], "%H:%M")}
     for session_id, platform in source_platforms(web, m["rows"]).items():
         rows[session_id]["source_platform"] = platform
@@ -146,17 +168,22 @@ def list_model(web, request) -> dict:
     params = {
         key: m[key] for key in (
             "q", "platform", "mode", "account", "state", "quality", "need", "origin", "storage_mode", "date_from", "date_to",
+            *(stage for stage, _ in stage_filters.STAGES),
         )
     }
+    # 「絞り込み」の中の条件の数（開始日は両方で1件）
     extra = sum(
-        1 for key in ("state", "quality", "origin", "storage_mode", "date_from", "date_to") if m[key]
+        1 for key in (
+            "mode", "state", "quality", "origin", "storage_mode", "date_from", "date_to",
+            *(stage for stage, _ in stage_filters.STAGES),
+        ) if m[key]
     ) - (1 if m["date_from"] and m["date_to"] else 0)
     return {
         "days": days, "total": m["total"], "counts": m["need_counts"], "params": params, "page": m["page"],
         "pages": m["pages"], "size": m["size"], "filtered": m["filtered"], "extra": extra,
-        "broadcasters": m["broadcasters"], "quality_filters": m["quality_filters"],
+        "broadcasters": m["broadcasters"], "loss_filters": m["loss_filters"], "stages": m["stages"], "applied": _applied(m),
         "platforms": platform_choices(web),
-        "views": VIEWS, "modes": MODES, "states": STATES, "page_sizes": PAGE_SIZES,
+        "modes": MODES, "page_sizes": PAGE_SIZES,
         "origins": ORIGINS, "storage_modes": STORAGE_MODES,
         "running": len(web.recorder.active_rows()), "profiles": profile_names(web),
     }

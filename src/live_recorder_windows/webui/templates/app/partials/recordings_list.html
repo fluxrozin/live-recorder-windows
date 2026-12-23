@@ -25,7 +25,7 @@
 {% elif list.page > 1 %}
 <div class="empty"><b>このページには録画がありません</b><a class="btn sm" href="/recordings?{{ qs(p) }}">最初のページへ戻る</a></div>
 {% elif list.filtered %}
-<div class="empty"><b>条件に合う録画はありません</b><span>検索語や絞り込み、表示の切替を変えてください</span><a class="btn sm" href="/recordings">条件を解除</a></div>
+<div class="empty"><b>条件に合う録画はありません</b><span>検索語や絞り込みを変えてください</span><a class="btn sm" href="/recordings">条件を解除</a></div>
 {% else %}
 <div class="empty"><b>まだ録画はありません</b><span>配信者を追加するか、ホームの欄に配信URLを貼り付けると録画が始まります</span></div>
 {% endif %}

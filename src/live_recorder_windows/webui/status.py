@@ -36,6 +36,12 @@ COMMENT_SEGMENT_LABEL = {
 MONITOR_LABEL = {"LIVE": "配信中", "OFFLINE": "オフライン", "UNKNOWN": "状態不明", "ERROR": "エラー", "DISABLED": "監視OFF"}
 # 配信状態の色調（live／idle／error／warn）。表示の分類で、CSSクラスではない。
 MONITOR_TONE = {"LIVE": "live", "OFFLINE": "idle", "DISABLED": "idle", "ERROR": "err"}
+VIDEO_LABEL = {
+    "saved": "保存済み", "partial": "一部のみ", "held": "保留", "failed": "録画失敗", "comment_only": "コメントのみ",
+    "none": "録画なし", "interrupted": "中断",
+}
+RECORDED_LABEL = "収録済み"
+NOT_GENERATED_LABEL = "未生成"
 AUTO_HOLD_LABEL = {
     "end_state_unpersisted": "終了未保存",
     "max_concurrent_recordings": "録画枠待ち",
@@ -81,14 +87,14 @@ def subtitle_state(states: list[str | None], labels: dict) -> dict:
         if empty == total:
             return {"code": "none", "label": labels["empty"], "waiting": False}
         if recorded + empty == total:
-            text = f"収録済み {recorded}/{total}" if total > 1 else "収録済み"
+            text = f"{RECORDED_LABEL} {recorded}/{total}" if total > 1 else RECORDED_LABEL
             if empty:
                 text += f"（{labels['empty']} {empty}）"
             return {"code": "ok", "label": text, "waiting": False}
     if labels is SRT_LABEL and all(state == "none" for state in states):
         return {"code": "none", "label": labels["none"], "waiting": False}
     if all(state in _NONE for state in states) and not (labels is SRT_LABEL and "none" in states):
-        return {"code": "none", "label": "未生成", "waiting": False}
+        return {"code": "none", "label": NOT_GENERATED_LABEL, "waiting": False}
     done_states = _DONE | {"none"} if labels is SRT_LABEL else _DONE
     done = sum(state in done_states for state in states)
     worst = None
@@ -165,18 +171,18 @@ def video_state(row: dict, active: dict | None) -> dict:
             return {"code": "rec", "label": "取得中"}
         return {"code": "run", "label": active.get("recording_label") or "取得中"}
     if not row.get("ended_at"):
-        return {"code": "part", "label": "中断"}
+        return {"code": "part", "label": VIDEO_LABEL["interrupted"]}
     if row.get("recording_failed"):
-        return {"code": "fail", "label": "録画失敗"}
+        return {"code": "fail", "label": VIDEO_LABEL["failed"]}
     if row.get("held_count") and not row.get("file_count"):
-        return {"code": "part", "label": "保留"}
+        return {"code": "part", "label": VIDEO_LABEL["held"]}
     if row.get("unverified_count") and row.get("file_count"):
-        return {"code": "part", "label": "一部のみ"}
+        return {"code": "part", "label": VIDEO_LABEL["partial"]}
     if row.get("file_count"):
-        return {"code": "ok", "label": "保存済み"}
+        return {"code": "ok", "label": VIDEO_LABEL["saved"]}
     if row.get("comments"):
-        return {"code": "none", "label": "コメントのみ"}
-    return {"code": "part", "label": "録画なし"}
+        return {"code": "none", "label": VIDEO_LABEL["comment_only"]}
+    return {"code": "part", "label": VIDEO_LABEL["none"]}
 
 
 def _breakdown(numbers, states, key, kinds=None) -> str:

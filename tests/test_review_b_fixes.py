@@ -80,7 +80,7 @@ def test_rb3_rb4_shell_capacity_is_reused_and_nav_count_matches_list(tmp_path, m
             connection.execute(sessions.update().where(sessions.c.id == ui_fixture.STRESS_SESSION).values(
                 ended_at=None, recording_state="active",
             ))
-        listed = int(re.search(r'<p class="sub num" id="rec-head">([\d,]+)件</p>', client.get("/recordings").text).group(1).replace(",", ""))
+        listed = int(re.search(r'id="rec-head"><span data-head-total>([\d,]+)件<', client.get("/recordings").text).group(1).replace(",", ""))
         nav = client.get("/partials/shell/nav?active=recordings").text
         film = re.search(r'<a class="nav-a" href="/recordings"[^>]*>.*?<span class="nav-c num" aria-label="([\d,]+)件">', nav).group(1)
         assert int(film.replace(",", "")) == listed

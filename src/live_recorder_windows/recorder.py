@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import shutil
@@ -89,17 +90,17 @@ def recording_activity_label(rows: list[dict]) -> str | None:
     return labels.pop() if len(labels) == 1 else "録画・収集の処理中"
 
 
-def _confirmed_gap(job: str):
+def confirmed_gap(job: str):
     return sa.and_(
         collection_gaps.c.session_id == sessions.c.id,
         collection_gaps.c.job_kind == job, collection_gaps.c.gap_kind == "confirmed",
     )
 
 
-def _recording_failed():
+def recording_failed():
     # 取得失敗の根拠がある終了だけ。現物の確認が必要な区間は「保留」を優先する。
     attempt = sa.exists().where(
-        _confirmed_gap("recording"),
+        confirmed_gap("recording"),
         sa.or_(*(collection_gaps.c.reason.startswith(code, autoescape=True) for code in (
             "empty_recording_attempt", "recording_attempt_failed", "finalize_failed", "capacity_exceeded",
         ))),
@@ -109,6 +110,12 @@ def _recording_failed():
         ~sa.exists().where(segments.c.session_id == sessions.c.id),
         sa.or_(sa.func.coalesce(sessions.c.end_reason, "") == "failed", attempt),
     )
+
+
+def id_list(ids):
+    """ID の一覧を1つの値（JSON）で渡す。件数が多くても SQLite の引数上限に掛からない。"""
+    values = sa.func.json_each(json.dumps(list(ids))).table_valued("value")
+    return sa.select(values.c.value)
 
 
 def _has_shift():
@@ -1252,6 +1259,7 @@ class Recorder:
         date_from: str | None = None, date_to: str | None = None,
         date_from_utc: str | None = None, date_to_utc: str | None = None,
         accounts: list[tuple[str, str]] | None = None, session_id: str | None = None,
+        session_ids: list[str] | None = None,
         extra_active_sessions: set[str] | tuple[str, ...] = (),
     ) -> tuple[list[dict], int]:
         seg_agg = (
@@ -1303,9 +1311,9 @@ class Recorder:
                 seg_agg.c.srt_states, seg_agg.c.speech_states, seg_agg.c.ass_states,
                 seg_agg.c.speech_list, seg_agg.c.ass_list, seg_agg.c.ass_kind_list,
                 cmt_count.label("comments"), gap_count.label("gap_count"), uncertain_gaps.label("uncertain_gap_count"),
-                sa.exists().where(_confirmed_gap("recording")).label("recording_gap"),
-                sa.exists().where(_confirmed_gap("comment")).label("comment_gap"),
-                _recording_failed().label("recording_failed"), _has_shift().label("has_shift"),
+                sa.exists().where(confirmed_gap("recording")).label("recording_gap"),
+                sa.exists().where(confirmed_gap("comment")).label("comment_gap"),
+                recording_failed().label("recording_failed"), _has_shift().label("has_shift"),
             )
             .select_from(sessions.outerjoin(broadcasts, sessions.c.broadcast_id == broadcasts.c.id).outerjoin(seg_agg, seg_agg.c.session_id == sessions.c.id))
             .where(sa.or_(sessions.c.ended_at.is_not(None), sessions.c.recording_state != "active"))
@@ -1314,7 +1322,7 @@ class Recorder:
         conditions = self._history_conditions(
             platform, mode, account=account, state=state, q=q, need=need, accounts=accounts, quality=quality,
             origin=origin, storage_mode=storage_mode, profile_id=profile_id, date_from=date_from, date_to=date_to, date_from_utc=date_from_utc, date_to_utc=date_to_utc,
-            extra_active_sessions=extra_active_sessions,
+            extra_active_sessions=extra_active_sessions, session_ids=session_ids,
         )
         if session_id:
             conditions.append(sessions.c.id == session_id)
@@ -1404,9 +1412,12 @@ class Recorder:
         date_from: str | None = None, date_to: str | None = None,
         date_from_utc: str | None = None, date_to_utc: str | None = None,
         accounts: list[tuple[str, str]] | None = None,
+        session_ids: list[str] | None = None,
         extra_active_sessions: set[str] | tuple[str, ...] = (),
     ) -> list:
         conditions = []
+        if session_ids is not None:
+            conditions.append(sessions.c.id.in_(id_list(session_ids)))
         if origin:
             conditions.append(sessions.c.origin == origin)
         if storage_mode:
@@ -1429,14 +1440,14 @@ class Recorder:
         if state:
             conditions.append(sessions.c.recording_state == state)
         if quality == "failed":
-            conditions.append(_recording_failed())
+            conditions.append(recording_failed())
         elif quality == "video":
             conditions.append(sa.and_(
                 sa.exists().where(segments.c.session_id == sessions.c.id, segments.c.state == "valid"),
-                sa.exists().where(_confirmed_gap("recording")),
+                sa.exists().where(confirmed_gap("recording")),
             ))
         elif quality == "comment":
-            conditions.append(sa.exists().where(_confirmed_gap("comment")))
+            conditions.append(sa.exists().where(confirmed_gap("comment")))
         elif quality == "shift":
             conditions.append(_has_shift())
         if quality == "subtitle" or need == "attention":
@@ -1566,7 +1577,7 @@ class Recorder:
     def detail(self, session_id: str) -> dict | None:
         with self.engine.connect() as connection:
             row = connection.execute(sa.select(
-                sessions, _recording_failed().label("recording_failed"),
+                sessions, recording_failed().label("recording_failed"),
                 SESSION_PLATFORM, SESSION_ACCOUNT, broadcasts.c.external_id,
                 broadcasts.c.room_id, SESSION_TITLE, broadcasts.c.auto_suppressed_at,
                 broadcasts.c.auto_suppressed_reason,

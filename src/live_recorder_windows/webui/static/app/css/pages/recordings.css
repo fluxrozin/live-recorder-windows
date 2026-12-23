@@ -1,6 +1,16 @@
 /* 録画一覧・検索：日ごとの見出しと行（.g-rec は components.css）、検索結果の録画ごとのまとまり。 */
 .sort-note { margin-left: auto; color: var(--sub); font-size: 12.5px; }
 .fbar .sort { margin-left: auto; }
+/* 見出しの件数の「問題あり」「処理中」は、絞り込むリンク */
+#rec-head a em { margin-left: 4px; font-style: normal; }
+#rec-head a[aria-current="page"] { color: var(--ink); font-weight: 600; }
+/* 「絞り込み」は2列。画面の外へ出ないよう、ボタンではなくツールバーの左端を基準に開く（狭い幅では1列） */
+.rec-filters { position: relative; }
+.rec-filters .pop { position: static; }
+.rec-filters .pop-b { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); align-items: start; width: min(540px, 100%); max-height: max(240px, calc(100vh - 200px)); overflow-y: auto; }
+.pop-col { display: grid; gap: 12px; align-content: start; min-width: 0; }
+.applied { display: flex; flex-wrap: wrap; gap: 6px; }
+.applied a { gap: 6px; }
 .filters .search.big .inp { width: 420px; height: 36px; font-size: 15px; }
 .colh.g-rec { margin-top: 4px; }
 .colh .r, .sc .r { text-align: right; }
