@@ -1779,6 +1779,11 @@ class Web:
         errors = None if counts["ERROR"] is None or counts["CRITICAL"] is None else counts["ERROR"] + counts["CRITICAL"]
         return {"warnings": counts["WARNING"], "errors": errors, "since_local": since_local}
 
+    @property
+    def dashboard_summary(self) -> dict | None:
+        """最後に集計した診断（未集計なら None）。集計し直さない。"""
+        return self._dashboard_diagnostics_cache
+
     async def dashboard_diagnostics(self):
         async with self._dashboard_diagnostics_lock:
             if self._dashboard_diagnostics_cache is None or time.monotonic() >= self._dashboard_diagnostics_expires:

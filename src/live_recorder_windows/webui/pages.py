@@ -98,11 +98,11 @@ class Pages:
 
     async def partial_nav(self, request: Request):
         active = request.query_params.get("active") or ""
-        return await asyncio.to_thread(self.part, "nav", shell=await asyncio.to_thread(shell.shell, self.web, active, ""))
+        return await asyncio.to_thread(self.part, "nav", shell=await asyncio.to_thread(shell.shell, self.web, active, "", dock_data={}))
 
     async def partial_dock(self):
-        return await asyncio.to_thread(self.part, "dock", dock=await asyncio.to_thread(shell.dock, self.web),
-                         observed=(await asyncio.to_thread(shell.shell, self.web, None, ""))["observed"])
+        await self.web.dashboard_diagnostics()  # ホームの「要対応」と同じ集計にそろえる
+        return await asyncio.to_thread(self.part, "dock", dock=await asyncio.to_thread(shell.dock, self.web))
 
     # ------------------------------------------------------------ ホーム
     async def _home(self):
@@ -113,8 +113,7 @@ class Pages:
         activity = web.dashboard_activity()
         cap = web.shell_capacity()
         model = home.model(web, summary, activity, cap)
-        dock = shell.dock(web, activity, len(model["attention"]["entries"]) + sum(
-            1 for step in model["attention"]["setup"] or () if not step["done"]))
+        dock = shell.dock(web, activity, shell.attention_count(model["attention"]))
         return model, dock
 
     async def home_page(self):

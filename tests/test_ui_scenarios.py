@@ -336,6 +336,38 @@ def test_dashboard_recent_alert_row_links_to_filtered_logs(tmp_path):
         engine.dispose()
 
 
+def test_dock_attention_count_matches_home(tmp_path):
+    """左下の要対応はホームと同じ件数。直近24時間のエラーも数え、変化はすぐ反映する。"""
+    service, engine = _service(tmp_path, "stress")
+    try:
+        client = TestClient(service.app, base_url=HOST)
+        web = service.web
+
+        def dock(path):
+            return int(re.search(r'<span class="dk-l">要対応</span><b class="num">(\d+)</b>', client.get(path).text).group(1))
+
+        def home():
+            return int(re.search(r'<h2 id="attention-title">要対応<span class="n num">(\d+)</span>',
+                                 client.get("/partials/dashboard/attention").text).group(1))
+
+        def alerts(errors):
+            web._recent_alerts = lambda _now: {"warnings": 0, "errors": errors, "since_local": "2026/12/04 12:00"}
+            web._dashboard_diagnostics_expires = 0.0
+
+        alerts(0)
+        base = dock("/partials/shell/dock")  # ホームを開く前でもドック自身が集計を更新する
+        assert base == home()
+        alerts(2)
+        assert dock("/partials/shell/dock") == base + 1 == home()
+        assert {dock(path) for path in ("/", "/streamers", "/recordings", "/system", "/settings")} == {base + 1}
+        # 件数を使い回さず、直後の失敗も両方に出る
+        for _ in range(20):
+            health.record(engine, "tiktok", "comment", False, "架空")
+        assert dock("/partials/shell/dock") == home() == base + 2
+    finally:
+        engine.dispose()
+
+
 def _service_fresh(tmp_path: Path, name: str):
     """同じテスト内で別の空ルートを作る（診断のキャッシュを分けるため）。"""
     (tmp_path / name).mkdir()
