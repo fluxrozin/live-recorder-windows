@@ -1,0 +1,4 @@
+{# 標準／拡張の切替。拡張は公開版があるときだけ選べる。生成・削除の完了に合わせて部分更新する。 #}
+{% set extended = view == "extended" %}
+<a href="{{ tl }}?{{ qs(mq, seg=segment_id) }}"{% if not extended %} aria-current="page"{% endif %}>標準</a>
+{% if extended_ass.published.exists %}<a href="{{ tl }}?{{ qs(mq, seg=segment_id, view='extended') }}"{% if extended %} aria-current="page"{% endif %}>拡張</a>{% else %}<span class="off" aria-disabled="true" title="公開済みの拡張ASSはありません">拡張</span>{% endif %}

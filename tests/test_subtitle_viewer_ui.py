@@ -281,7 +281,7 @@ def test_viewer_extended_view_reads_owned_file_and_filters(tmp_path):
         # どちらの画面でも、公開版が無い間は拡張への切替を無効にする。
         for url in (read, fin):
             html = client.get(url).text
-            assert '<nav class="tgl" aria-label="表示する字幕">' in html
+            assert '<nav class="tgl" aria-label="表示する字幕" data-region="tl-view"' in html
             assert 'aria-current="page">標準</a>' in html
             assert '<span class="off" aria-disabled="true" title="公開済みの拡張ASSはありません">拡張</span>' in html
 
@@ -472,7 +472,7 @@ def test_viewer_layout_tools_and_sibling_navigation(tmp_path):
         assert 'id="sync-form"' in sync and "data-sample-toggle" not in sync
         # 部分更新は区間の各領域を返し、知らない部分は 422
         tlp = "/partials/timeline/" + "a" * 32
-        for part in ("rows", "status", "steps", "read", "sync", "ext", "cands", "voice", "out"):
+        for part in ("rows", "view", "status", "steps", "read", "sync", "ext", "cands", "voice", "out"):
             assert client.get(f"{tlp}?seg={'b' * 32}&part={part}").status_code == 200
         assert client.get(f"{tlp}?seg={'b' * 32}&part=x").status_code == 422
         assert client.get(f"{tlp}?seg=all&part=status").text == ""
@@ -575,6 +575,60 @@ def test_gap_jump_keeps_unsaved_preview_after_interactive_change(tmp_path, brows
                                   "sync_offset_ms": ["-1200"], "use_timeline_shifts": ["0"]}
                 expect(page.locator("[data-sync-offset]")).to_have_value("-1200")
                 expect(page.locator("[data-use-timeline-shifts]")).not_to_be_checked()
+            finally:
+                browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        engine.dispose()
+
+
+def test_extended_switch_follows_publish_and_delete_without_reload(tmp_path, browser_port):
+    """生成が終わったら再読込なしで拡張へ切り替えられ、公開版が無くなれば選べない状態へ戻る。"""
+    from playwright.sync_api import expect, sync_playwright
+
+    service, engine, recording = _make_service(tmp_path, browser_port)
+    _seed_segment(engine, recording, srt_text=SAMPLE_SRT)
+    server, thread = _serve(service)
+    try:
+        with sync_playwright() as p:
+            for options in ({"channel": "chrome"}, {"channel": "msedge"}, {}):
+                try:
+                    browser = p.chromium.launch(**options)
+                    break
+                except Exception:
+                    continue
+            else:
+                pytest.skip("No Playwright Chromium/Chrome/Edge browser available")
+            try:
+                page = browser.new_page()
+                page.set_default_timeout(6000)
+                switch = page.get_by_role("navigation", name="表示する字幕")
+                link = switch.get_by_role("link", name="拡張")
+                for mode in ("", "&mode=finish&step=ext"):
+                    page.goto(f"http://127.0.0.1:{browser_port}{TL}?seg={'b' * 32}{mode}")
+                    page.evaluate("window.__same = true")
+                    expect(switch.locator(".off")).to_have_text("拡張")
+                    _publish_extended(engine, recording, _render())
+                    service.events.notify("speech", "history", "dashboard", "system")
+                    expect(link).to_be_visible()
+                    with engine.begin() as conn:
+                        conn.execute(segments.update().where(segments.c.id == "b" * 32).values(
+                            ass_kind="standard", ass_attempt_kind="standard", ass_path=None, ass_volume_id=None, ass_file_id=None,
+                            ass_last_good_path=None, ass_last_good_at=None, ass_state="none"))
+                    service.events.notify("speech", "history", "dashboard", "system")
+                    expect(link).to_have_count(0)
+                    _publish_extended(engine, recording, _render())
+                    service.events.notify("speech", "history", "dashboard", "system")
+                    expect(link).to_be_visible()
+                    assert page.evaluate("window.__same") is True
+                    link.click()
+                    page.wait_for_url("**view=extended**")
+                    expect(link).to_have_attribute("aria-current", "page")
+                    with engine.begin() as conn:
+                        conn.execute(segments.update().where(segments.c.id == "b" * 32).values(
+                            ass_kind="standard", ass_attempt_kind="standard", ass_path=None, ass_volume_id=None, ass_file_id=None,
+                            ass_last_good_path=None, ass_last_good_at=None, ass_state="none"))
             finally:
                 browser.close()
     finally:

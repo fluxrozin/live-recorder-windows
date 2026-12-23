@@ -256,7 +256,7 @@ class Pages:
         return await asyncio.to_thread(self.part, "recording_head", h=await asyncio.to_thread(detail.head, self.web, s), tab=tab if tab in ("overview", "timeline", "logs") else "overview")
 
     # ------------------------------------------------------------ 録画の字幕（読む／仕上げる）
-    TL_PARTS = ("rows", "status", "steps", "read", "sync", "ext", "cands", "voice", "out")
+    TL_PARTS = ("rows", "view", "status", "steps", "read", "sync", "ext", "cands", "voice", "out")
 
     async def timeline_page(self, session_id: str, request: Request):
         s = await detail.load(self.web, session_id, files=False)
