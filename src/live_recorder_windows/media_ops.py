@@ -190,13 +190,16 @@ def _finish_srt_delete(engine, seg, kind, generation):
     return absent
 
 
-def delete_owned_srt(engine, seg, kind: str, generation: str, root: Path) -> bool:
-    """セッション排他内で呼ぶ。戻り値はファイルを今回削除したかどうか。"""
+def delete_owned_srt(engine, seg, kind: str, generation: str) -> bool:
+    """セッション排他内で呼ぶ。戻り値はファイルを今回削除したかどうか。
+
+    参照登録の外部動画と旧保存先の動画もあるため、現在の保存先の内外は問わず、動画とSRTの実体で照合する。
+    """
     if not generation or generation != srt_generation(seg, kind):
         raise ValueError("SRTの出力状態が変わりました。最新の表示で確認してください")
     video = checked_local_path(Path(seg.path))
     target = checked_local_path(Path(getattr(seg, kind + "_path")))
-    if not video.is_relative_to(checked_local_path(root)) or target != video.with_name(video.stem + SUFFIXES[kind][0]):
+    if target != video.with_name(video.stem + SUFFIXES[kind][0]):
         raise ValueError("録画に対応するSRTの保存先を確認できません")
     with _stable_subtitles(seg, target) as (current,):
         return _delete_srt(engine, seg, kind, generation, target, current)

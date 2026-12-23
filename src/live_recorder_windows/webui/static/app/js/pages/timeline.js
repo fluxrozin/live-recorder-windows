@@ -615,7 +615,6 @@ function files() {
     const output = group && $("[data-export-srt]", group);
     const note = kind === "speech" && output?.disabled ? "保存済みの文字起こしがないため、出し直すには再文字起こしが必要です。" : "次に手動で出力するまで自動では作り直しません。";
     if (deleteSrt) {
-      b.closest("details")?.removeAttribute("open");
       if (!await confirmAction({ title: `区間${segmentNo}の${label}を削除しますか？`, text: `「${file}」だけを削除します。元に戻せません。動画・コメント・保存済みの発話・ほかの字幕は残ります。ファイルが既にないときは出力の記録だけを外します。${note}`, ok: "削除する", danger: true })) return;
     }
     group?.setAttribute("data-action-running", "");

@@ -875,28 +875,25 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path, browser_port):
                 dialog = page.locator("#confirm-dialog")
                 original_size = page.viewport_size
                 page.set_viewport_size({"width": 390, "height": 844})
-                for item in page.locator("[data-srt-actions] button:visible, [data-srt-actions] summary").all():
+                for item in page.locator("[data-srt-actions] button:visible").all():
                     item.scroll_into_view_if_needed()
                     box = item.bounding_box()
                     assert box and box["x"] >= 0 and box["x"] + box["width"] <= 390
                 for index, label, file in [(0, "コメントSRT", comment_file), (1, "音声SRT", rec / "fixture_speech.srt")]:
-                    # 削除は各ファイルの「…」の中
-                    more = page.locator(f'summary[aria-label="{label}のその他の操作"]')
-                    delete = page.locator(f'[data-srt-actions]:has(summary[aria-label="{label}のその他の操作"]) [data-delete-srt]')
-                    more.click()
+                    # 削除は「再出力」の隣に直接置く
+                    delete = page.get_by_role("button", name=f"{label}を削除")
                     delete.click()
                     expect(dialog).to_contain_text(file.name)
                     expect(dialog.get_by_role("button", name="キャンセル")).to_be_focused()
                     page.keyboard.press("Escape")
                     expect(dialog).to_be_hidden()
                     assert file.exists()
-                    more.click()
                     delete.click()
                     with page.expect_response("**/api/v1/segments/*/*-srt") as deleted:
                         dialog.get_by_role("button", name="削除する").click()
                     assert deleted.value.status == 200 and deleted.value.json()["removed"]
                     expect(output.nth(index)).to_have_text("未出力")
-                    expect(more).to_have_count(0)
+                    expect(delete).to_have_count(0)
                     expect(page.get_by_role("button", name=f"{label}を出力")).to_be_enabled()
                     assert not file.exists()
                 expect(chips).to_contain_text("発話1")

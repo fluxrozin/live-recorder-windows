@@ -38,6 +38,7 @@ from live_recorder_windows.external_videos import (
     parse_liverecorder_ass,
 )
 from live_recorder_windows.maintenance import delete_archive, run_retention_sweep
+from live_recorder_windows.media_ops import srt_generation
 from live_recorder_windows.migration import pending_count
 from test_extended_ass_stage2 import _make_service, _seed_segment
 from test_subtitle_cancel import _fake_media
@@ -616,6 +617,28 @@ def test_unregister_keeps_original_and_delete_copy_removes_only_the_copy(env):
     assert not managed_path.exists() and copy_source.is_file()  # 管理コピーだけを消し、原本は残す
     with engine.connect() as connection:
         assert connection.scalar(sa.select(sa.func.count()).select_from(sessions).where(sessions.c.origin == "external")) == 0
+
+
+def test_exported_speech_srt_of_reference_can_be_deleted_but_existing_one_is_kept(env):
+    service, engine, _recording, profile, _thin, hdd = env
+    client, headers = _client(service)
+    for name, existing in (("2026-12-20_配信A.mp4", False), ("2026-12-19_配信A.mp4", True)):
+        video = _video(hdd, name)
+        target = video.with_name(video.stem + "_speech.srt")
+        if existing:
+            target.write_text("利用者の字幕", encoding="utf-8")
+        seg_id = _session(engine, _import(service, video, "reference", profile_id=profile)["session_id"])[1].id
+        _process(service, seg_id)
+        url = f"/api/v1/segments/{seg_id}/speech-srt"
+        client.post(url, json={}, headers=headers)
+        generation = srt_generation(_segment(engine, seg_id), "speech")
+        assert target.is_file()
+        if existing:  # 本アプリが作っていないSRTは出力でも上書きせず、削除の対象にもならない
+            assert generation is None and target.read_text(encoding="utf-8") == "利用者の字幕"
+        else:
+            deleted = client.request("DELETE", url, json={"generation": generation}, headers=headers)
+            assert deleted.status_code == 200 and deleted.json()["removed"] and not target.exists()
+        assert video.read_bytes() == b"video-bytes"
 
 
 def test_unregister_can_keep_generated_subtitles(env):

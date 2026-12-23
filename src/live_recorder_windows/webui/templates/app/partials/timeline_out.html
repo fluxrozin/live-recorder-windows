@@ -13,7 +13,7 @@
     <span class="acts">{% if seg.session_ended_at %}
       <button type="button" class="btn sm" data-export-srt="{{ name }}" data-segment-id="{{ segment_id }}" aria-label="{{ label }}を{{ '再出力' if path else '出力' }}"{{ ' disabled' if kind == 'speech' and not seg.transcript_generation }}>{{ "再出力" if path else "出力" }}</button>
       {% if path %}{% set generation = srt_generation(seg, kind) %}
-      {% call ui.menu(label ~ "のその他の操作", "srt-menu-" ~ name) %}<button type="button" class="danger" data-delete-srt="{{ name }}" data-segment-id="{{ segment_id }}" data-generation="{{ generation or '' }}" data-file="{{ path|fname }}" data-segment-no="{{ seg.segment_no }}"{% if not generation %} disabled title="ファイルの所有情報を確認できません"{% endif %}>削除…</button>{% endcall %}{% endif %}
+      <button type="button" class="btn sm dng" data-delete-srt="{{ name }}" aria-label="{{ label }}を削除" data-segment-id="{{ segment_id }}" data-generation="{{ generation or '' }}" data-file="{{ path|fname }}" data-segment-no="{{ seg.segment_no }}"{% if not generation %} disabled title="ファイルの所有情報を確認できません"{% endif %}>削除…</button>{% endif %}
     {% else %}<small>録画の終了後に出力できます</small>{% endif %}</span>
   </li>
   {% endfor %}

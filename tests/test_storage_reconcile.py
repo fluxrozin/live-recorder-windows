@@ -109,11 +109,26 @@ def test_delete_srt_refuses_foreign_offline_locked_or_migrating_and_can_clear_ab
         delete()
     assert path.exists() and _seg(world).speech_path == str(path)
     assert scan()["ok"] == 3
-    with monkeypatch.context() as mp:
-        mp.setitem(world.pipe.settings["paths"], "recording_root", str(world.tmp / "elsewhere"))
-        with pytest.raises(RuntimeError):
-            delete()
+    # 動画が差し替わっていれば、SRTの実体が一致していても消さない
+    parked = world.video.with_suffix(".parked")
+    world.video.rename(parked)
+    world.video.write_bytes(b"mp4")
+    with pytest.raises(RuntimeError, match="所有"):
+        delete()
     assert path.exists()
+    world.video.unlink()
+    parked.rename(world.video)
+    # 動画に対応する名前でないSRTは消さない
+    other = path.with_name("other_speech.srt")
+    path.rename(other)
+    with world.engine.begin() as conn:
+        conn.execute(segments.update().values(speech_path=str(other)))
+    with pytest.raises(RuntimeError, match="保存先を確認できません"):
+        world.pipe.delete_srt(seg.id, "speech", media_ops.srt_generation(_seg(world), "speech"))
+    assert other.exists()
+    other.rename(path)
+    with world.engine.begin() as conn:
+        conn.execute(segments.update().values(speech_path=str(path)))
     path.rename(path.with_suffix(".old"))
     path.write_bytes(b"foreign")
     with pytest.raises(RuntimeError, match="差し替わ"):
@@ -126,6 +141,20 @@ def test_delete_srt_refuses_foreign_offline_locked_or_migrating_and_can_clear_ab
             delete()
     assert _seg(world).speech_path == str(path)
     assert delete()["removed"] is False and _seg(world).speech_path is None
+
+
+@pytest.mark.parametrize("kind", ["srt", "speech"])
+def test_delete_srt_after_recording_root_changed(world, kind):  # noqa: F811
+    """保存先を変更しても、旧保存先の動画の隣に出力したSRTを削除できる。"""
+    new_root = world.tmp / "elsewhere"
+    new_root.mkdir()
+    world.pipe.settings["paths"]["recording_root"] = str(new_root)
+    _both(world)
+    seg = _seg(world)
+    target = Path(getattr(seg, kind + "_path"))
+    other = Path(seg.speech_path if kind == "srt" else seg.srt_path)
+    assert world.pipe.delete_srt(seg.id, kind, media_ops.srt_generation(seg, kind))["removed"]
+    assert not target.exists() and other.exists() and world.video.exists()
 
 
 @pytest.mark.parametrize("kind", ["srt", "speech"])
@@ -291,7 +320,7 @@ def test_interrupted_srt_delete_holds_record_if_folder_returns(world, monkeypatc
     with monkeypatch.context() as patch:
         patch.setattr(media_ops, "remove_owned", interrupt)
         with pytest.raises(SystemExit):
-            media_ops.delete_owned_srt(world.engine, seg, "srt", media_ops.srt_generation(seg, "srt"), world.tmp)
+            media_ops.delete_owned_srt(world.engine, seg, "srt", media_ops.srt_generation(seg, "srt"))
     original = folder.rename(world.tmp / "offline")
     folder.mkdir()
     restore_after_absence(target, original)

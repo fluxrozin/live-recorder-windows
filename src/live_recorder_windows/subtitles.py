@@ -49,7 +49,6 @@ from .comment_srt import (
     segment_comment_state,
     timeline_gaps,
 )
-from .configuration import configured_path
 from .database import (
     EXTERNAL_ORIGIN,
     SESSION_ACCOUNT,
@@ -1897,8 +1896,7 @@ class SubtitlePipeline:
             if not seg.volume_id or not seg.file_id:
                 raise RuntimeError("元の動画の所有を確認できません")
             try:
-                root = configured_path(self.settings["paths"]["recording_root"])
-                removed = delete_owned_srt(self.engine, seg, kind, generation, root)
+                removed = delete_owned_srt(self.engine, seg, kind, generation)
             except (OSError, ValueError) as exc:
                 logger.warning("SRTの削除に失敗 segment=%s kind=%s", seg_id, kind, exc_info=True)
                 raise RuntimeError(file_failure_reason(exc, action="削除でき", video=Path(seg.path))) from None
