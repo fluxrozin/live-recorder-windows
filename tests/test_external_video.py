@@ -1762,3 +1762,26 @@ def test_orphan_report_compares_resolved_paths(env):
     with engine.begin() as connection:
         connection.execute(segments.update().where(segments.c.id == seg.id).values(path=str(odd)))
     assert service.external.orphan_report() == []  # 登録済みのコピーを孤立と誤報しない
+
+
+@pytest.mark.parametrize(("air_date", "expected"), [
+    ("2021-04-22 20:00:00", "2021/04/22 20:00:00 – 22:00:00（02:00:00）"),
+    ("2021-04-22 23:30:00", "2021/04/22 23:30:00 – 04/23 01:30:00（02:00:00）"),
+    ("2021-12-31 23:30:00", "2021/12/31 23:30:00 – 2022/01/01 01:30:00（02:00:00）"),
+    ("2021-04-23", "2021/04/23（02:00:00）"),
+    ("", "日付不明（02:00:00）"),
+])
+def test_overview_separates_air_time_from_import_time(env, air_date, expected):
+    """取り込み時刻を配信の終了として見せない（終了は動画の長さから求める）。"""
+    service, engine, _recording, _profile, _thin, hdd = env
+    service.external.probe_fn = lambda _path: 7_200_000
+    client, _headers = _client(service)
+    sid = _import(service, _video(hdd, "video.mp4"), "reference", air_date=air_date, air_date_unknown=not air_date)["session_id"]
+    sess, _seg = _session(engine, sid)
+    imported = datetime.fromisoformat(sess.ended_at).astimezone(service.external.zone()).strftime("%Y/%m/%d %H:%M:%S")
+    page = client.get(f"/recordings/{sid}").text
+    facts = page[page.index('id="facts-title"'):page.index('id="cmt-title"')]
+    assert f'<dt>配信日時</dt><dd class="num">{expected}</dd>' in facts
+    assert f'<dt>取り込み日時</dt><dd class="num">{imported}</dd>' in facts
+    assert not any(f"<dt>{label}</dt>" in facts for label in ("取得", "配信", "終了理由", "再接続", "欠損・中断"))
+    assert sid in facts

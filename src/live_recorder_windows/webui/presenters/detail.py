@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta
 
 from ... import maintenance as maint_svc
 from ...database import EXTERNAL_ORIGIN
@@ -46,6 +47,18 @@ def _history_row(web, s: dict) -> dict | None:
     return rows[0] if rows else None
 
 
+def external_air(web, s: dict, total_ms: int) -> str:
+    """外部動画の配信日時。終了は開始に動画の長さを足す（ended_at は取り込んだ時刻なので使わない）。"""
+    if s.get("started_at_known") is False:
+        return "日付不明"
+    if (s.get("external_metadata") or {}).get("date_source") in ("filename-date", "manual-date"):
+        return web.dt(s["started_at"], "%Y/%m/%d")
+    started = datetime.fromisoformat(s["started_at"])
+    ended = started + timedelta(milliseconds=total_ms)
+    day, year = (web.dt(started, fmt) == web.dt(ended, fmt) for fmt in ("%Y%m%d", "%Y"))
+    return f"{web.dt(started, '%Y/%m/%d %H:%M:%S')} – {web.dt(ended, '%H:%M:%S' if day else '%m/%d %H:%M:%S' if year else '%Y/%m/%d %H:%M:%S')}"
+
+
 def head(web, s: dict) -> dict:
     names = display_names(web)
     valid = [p for p in s["segments"] if p["state"] == "valid"]
@@ -84,6 +97,7 @@ def head(web, s: dict) -> dict:
         "source_path": s.get("source_path") or "",
         "account": s["account"], "service": SERVICE_LABEL.get(s["platform"], s["platform"]),
         "mode": MODE_LABEL.get(s.get("mode"), s.get("mode") or ""), "span": span,
+        "air": external_air(web, s, total_ms) if external else "",
         "duration": web.hms(total_ms, ms=True) if valid else "", "parts": len(s["segments"]),
         "state": {"tone": st[0], "label": st[1]}, "live": bool(live), "started": (live or {}).get("started") or "", "active": bool(s.get("active") or live),
         "stopping": bool(s.get("stopping") or (live and live.get("stopping"))), "stall": status.stall(live),

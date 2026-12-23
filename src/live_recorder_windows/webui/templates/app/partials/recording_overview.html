@@ -70,6 +70,10 @@
     <section class="card" aria-labelledby="facts-title">
       <h2 id="facts-title">取得の記録</h2>
       <dl class="kvl">
+        {% if h.external %}
+        <dt>配信日時</dt><dd class="num">{{ h.air }}{% if h.duration %}（{{ h.duration }}）{% endif %}</dd>
+        <dt>取り込み日時</dt><dd class="num">{{ s.ended_at|dt("%Y/%m/%d %H:%M:%S") }}</dd>
+        {% else %}
         <dt>取得</dt><dd class="num">{{ s.started_at|dt("%H:%M:%S") }} – {% if s.ended_at %}{{ s.ended_at|dt("%H:%M:%S") }}{% else %}{{ "取得中" if s.active else "—" }}{% endif %}{% if h.duration %}（{{ h.duration }}）{% endif %}</dd>
         <dt>配信</dt><dd class="num">{{ s.platform_started_at|dt("%m/%d %H:%M:%S") if s.platform_started_at else "開始未確認" }} – {% if s.platform_ended_at %}{{ s.platform_ended_at|dt("%H:%M:%S") }}{% elif s.manual_stop %}手動停止のため不明{% elif s.active or live %}配信中{% else %}終了未確認{% endif %}{% if s.last_seen_live_at %}<small class="num">最終LIVE確認 {{ s.last_seen_live_at|dt("%Y/%m/%d %H:%M:%S") }}{% if s.platform_ended_at %}・終了は猶予後に確定した時刻{% endif %}</small>{% endif %}</dd>
         {% if not (s.active or live) %}<dt>終了理由</dt><dd>{{ end_reasons.get(s.end_reason, "詳細はログを確認" if s.end_reason else "—") }}{% if s.manual_stop %}（手動停止）{% endif %}{% if s.ended_unconfirmed %}（終了未確認収束）{% endif %}</dd>{% endif %}
@@ -77,6 +81,7 @@
         {% elif s.auto_suppressed_reason == "ended_unconfirmed" %}<dt>同じ配信の自動録画</dt><dd>終了を確認できないため止めています。続きは手動録画で開始できます。</dd>{% endif %}
         <dt>再接続</dt><dd class="num">録画 {{ s.recording_reconnects|num }}・コメント {{ s.comment_reconnects|num }}</dd>
         <dt>欠損・中断</dt><dd>{{ "%d件"|format(s.gaps|length) if s.gaps else "なし" }}</dd>
+        {% endif %}
         {% if s.retitle %}<dt>ファイル名</dt><dd>タイトルが分かる前に決まったため「無題」のままです{% if not s.retitle.allowed %}。付け直しはできません：{{ s.retitle.reason }}{% endif %}</dd>{% endif %}
         <dt>セッションID</dt><dd class="num">{{ s.id }}</dd>
       </dl>
