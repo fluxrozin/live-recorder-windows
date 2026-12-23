@@ -904,6 +904,103 @@ def test_browser_external_platform_import_edit_and_regular_search(tmp_path, brow
         engine.dispose()
 
 
+def test_browser_import_status_shows_finished_result_once(tmp_path, browser_port):
+    from playwright.sync_api import Error, expect, sync_playwright
+
+    from test_review_b_fixes import _serve
+
+    service, engine, _ = _make_service(tmp_path, browser_port)
+    folder = tmp_path / "input"
+    folder.mkdir()
+    _video(folder)
+
+    def job(job_id, state):
+        results = [{"path": "C:/in/前回.mp4", "state": "failed", "reason": "動画が空です"}]
+        service.external._job = {
+            "id": job_id, "state": state, "storage_mode": "reference", "total": 2, "done": 1, "results": results, "cancel": False,
+        }
+
+    server, thread = _serve(service)
+    try:
+        with sync_playwright() as playwright:
+            for channel in ("chrome", "msedge", None):
+                try:
+                    browser = playwright.chromium.launch(channel=channel)
+                    break
+                except Error:
+                    continue
+            else:
+                pytest.skip("No Chromium browser available")
+            page = browser.new_page(viewport={"width": 1280, "height": 850})
+            errors = []
+            page.on("pageerror", lambda exc: errors.append(str(exc)))
+            url = f"http://127.0.0.1:{browser_port}/recordings/import"
+            status_api = "**/api/v1/external-videos/import"
+            step, progress, cancel = (page.locator(s) for s in ("#imp-progress-step", "#imp-progress", "#imp-cancel"))
+
+            def scan():
+                page.locator("#imp-folder").fill(str(folder))
+                page.locator("#imp-scan").click()
+                expect(page.locator("#imp-rows > li")).to_have_count(1)
+
+            def reopen():
+                with page.expect_response(status_api):
+                    page.goto(url)
+
+            # 実行中に開いても進捗を示し、中止できる。行を変えても二重に開始できない
+            job("a" * 32, "running")
+            reopen()
+            expect(progress).to_contain_text("取り込み中")
+            expect(cancel).to_be_visible()
+            scan()
+            expect(step).to_be_visible()
+            page.locator("#imp-all").uncheck()
+            page.locator("#imp-all").check()
+            expect(page.locator("#imp-start")).to_be_disabled()
+            # 進捗の取得に一度失敗しても、確認を続ける
+            page.route(status_api, lambda route: route.abort(), times=1)
+            page.wait_for_event("requestfailed")
+            with page.expect_response("**/api/v1/external-videos/import/cancel"):
+                cancel.click()
+            assert service.external._job["cancel"] is True
+            job("a" * 32, "cancelled")
+            expect(progress).to_contain_text("中止しました", timeout=10000)
+            expect(cancel).to_be_hidden()
+            expect(page.locator("#imp-start")).to_be_enabled()
+
+            # 表示済みの結果は、開き直すと出ない
+            reopen()
+            page.wait_for_timeout(300)
+            expect(step).to_be_hidden()
+
+            # 離れている間に終わった結果は一度だけ出し、「動画を探す」で消える
+            job("b" * 32, "completed")
+            reopen()
+            expect(page.locator("#imp-results")).to_contain_text("動画が空です")
+            scan()
+            expect(step).to_be_hidden()
+            reopen()
+            page.wait_for_timeout(300)
+            expect(step).to_be_hidden()
+
+            # 実行中にアプリが再起動しても「取り込み中」のまま残らない
+            job("c" * 32, "running")
+            reopen()
+            expect(cancel).to_be_visible()
+            page.set_viewport_size({"width": 390, "height": 800})
+            assert step.evaluate("el => el.scrollWidth <= el.clientWidth")
+            page.screenshot(path=str(tmp_path / "import-status.png"), full_page=True)
+            service.external._job = None
+            expect(progress).to_contain_text("確認できなくなりました")
+            expect(cancel).to_be_hidden()
+            assert not errors
+            browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        service.voices.stop()
+        engine.dispose()
+
 def test_scan_estimates_missing_times_only_on_request_and_imports_reviewed_value(env):
     service, engine, _recording, _profile, _thin, hdd = env
     client, headers = _client(service)

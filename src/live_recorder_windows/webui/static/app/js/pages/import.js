@@ -5,7 +5,7 @@ import { api, errorText, running, toast } from "../core/actions.js";
 const $ = (selector, root = document) => root.querySelector(selector);
 
 const profiles = JSON.parse($("[data-import]")?.dataset.profiles || "[]");
-const state = { items: [], mode: "reference", folder: "", timer: 0 };
+const state = { items: [], mode: "reference", folder: "", timer: 0, turn: 0, running: false };
 
 const GIB = 1024 ** 3;
 const size = (bytes) => bytes >= GIB ? `${(bytes / GIB).toFixed(1)} GiB` : `${Math.max(1, Math.round(bytes / 1024 ** 2)).toLocaleString("ja-JP")} MiB`;
@@ -101,7 +101,7 @@ function summarize() {
     if (Number.isFinite(free)) text += `（録画先の空き ${size(free)}${free < bytes + reserve ? "・不足しています" : ""}）`;
   }
   $("#imp-summary").textContent = text;
-  $("#imp-start").disabled = picked.length === 0;
+  $("#imp-start").disabled = state.running || picked.length === 0;
 }
 
 async function scan(button) {
@@ -109,6 +109,7 @@ async function scan(button) {
   if (!folder) { $("#imp-scan-note").textContent = "フォルダを指定してください"; return; }
   const mode = document.querySelector('input[name="imp-mode"]:checked').value;
   const estimate = $("#imp-estimate").checked;
+  clearFinished();
   $("#imp-list-step").hidden = true;
   $("#imp-scan-note").textContent = estimate ? "動画を探して録画時間を確認しています…" : "動画を探しています…";
   const result = await running(button, () => api("POST", "/api/v1/external-videos/scan", {
@@ -125,26 +126,57 @@ async function scan(button) {
   summarize();
 }
 
+// 終了した取り込みの結果は一度だけ見せる。見せた取り込みのIDを残し、次に開いたときは出さない。
+const SEEN = "lr:import-seen";
+function seen(id) { try { return localStorage.getItem(SEEN) === id; } catch { return false; } }
+function markSeen(id) {
+  if (document.hidden) { document.addEventListener("visibilitychange", () => markSeen(id), { once: true }); return; }
+  try { localStorage.setItem(SEEN, id); } catch { /* 保存できなくても続ける */ }
+}
+
 function paintStatus(job) {
-  const step = $("#imp-progress-step");
-  if (!job || job.state === "idle") return false;
-  step.hidden = false;
+  if (!job || job.state === "idle") {
+    // 表示中の取り込みがサーバーから消えた（アプリの再起動など）。「取り込み中」のまま残さない。
+    if (state.running) $("#imp-progress").textContent = "取り込みの状態を確認できなくなりました。取り込めた動画は録画の一覧で確認してください";
+    state.running = false;
+    $("#imp-cancel").hidden = true;
+    return;
+  }
   const done = job.done || 0;
   const label = { running: "取り込み中", completed: "完了", cancelled: "中止しました", failed: "失敗" }[job.state] || job.state;
   $("#imp-progress").textContent = `${label}：${done.toLocaleString("ja-JP")} / ${(job.total || 0).toLocaleString("ja-JP")} 件`;
   $("#imp-results").replaceChildren(...(job.results || []).map((r) => el("li", {},
     el("span", { class: r.state === "done" ? "imp-result-ok" : "imp-result-ng", text: r.state === "done" ? "取り込みました" : r.state === "skipped" ? "見送りました" : "取り込めませんでした" }),
     ` ${(r.path || "").split(/[\\/]/).pop()}`, r.reason ? el("div", { class: "note", text: r.reason }) : null)));
-  $("#imp-cancel").hidden = job.state !== "running";
-  $("#imp-start").disabled = job.state === "running";
-  return job.state === "running";
+  state.running = job.state === "running";
+  $("#imp-cancel").hidden = !state.running;
+  $("#imp-progress-step").hidden = false;
+  if (!state.running) markSeen(job.id);
 }
 
-async function poll() {
+function clearFinished() {
+  if (state.running) return;
+  $("#imp-progress-step").hidden = true;
+  $("#imp-progress").textContent = "";
+  $("#imp-results").replaceChildren();
+}
+
+function schedulePoll(delay) {
   clearTimeout(state.timer);
+  state.timer = setTimeout(poll, delay);
+}
+
+async function poll(initial = false) {
+  clearTimeout(state.timer);
+  const turn = ++state.turn;
   const result = await api("GET", "/api/v1/external-videos/import").catch(() => null);
-  if (paintStatus(result?.json)) state.timer = setTimeout(poll, 1000);
-  else summarize();
+  if (turn !== state.turn) return;  // 待つ間に取り込みの開始や次の確認が始まった
+  if (!result?.ok) { state.timer = setTimeout(() => poll(initial), 3000); return; }
+  const job = result.json;
+  if (initial && job?.state !== "running" && seen(job?.id)) return;
+  paintStatus(job);
+  summarize();
+  if (state.running) schedulePoll(1000);
 }
 
 async function startImport(button) {
@@ -152,8 +184,10 @@ async function startImport(button) {
   if (!picked.length) return;
   const result = await running(button, () => api("POST", "/api/v1/external-videos/import", { storage_mode: state.mode, items: picked.map((r) => r.entry) }));
   if (!result?.ok) { toast(errorText(result, "取り込みを開始できませんでした"), true); return; }
+  state.turn += 1;
   paintStatus(result.json);
-  state.timer = setTimeout(poll, 800);
+  summarize();
+  schedulePoll(800);
 }
 
 export function start() {
@@ -180,5 +214,5 @@ export function start() {
     for (const [select, field] of bulk) if (select.value !== "keep") for (const row of rows) row[field].value = select.value;
   });
   $("#imp-rows").addEventListener("change", summarize);
-  poll();
+  poll(true);
 }

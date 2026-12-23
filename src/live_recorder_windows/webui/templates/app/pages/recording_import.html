@@ -43,12 +43,12 @@
     <p class="note" id="imp-truncated" hidden>動画が多いため、先頭の2,000件だけを表示しています。残りはフォルダを分けて取り込んでください。</p>
     <ul class="stack imp-rows" id="imp-rows" aria-label="取り込む動画"></ul>
     <p class="note">配信日は秒まで修正できます。空欄の動画は「日付不明」として取り込みます。配信者を指定しない動画は標準のASSだけを作ります。</p>
-    <div class="fbar"><button type="button" class="btn pri" id="imp-start">取り込みを開始</button><button type="button" class="btn" id="imp-cancel" hidden>中止</button></div>
+    <div class="fbar"><button type="button" class="btn pri" id="imp-start">取り込みを開始</button></div>
   </section>
 
   <section class="imp-step" id="imp-progress-step" aria-labelledby="imp-h3" hidden>
     <h2 id="imp-h3">3. 取り込みの状況</h2>
-    <p class="note num" id="imp-progress" role="status"></p>
+    <div class="fbar"><span class="note num" id="imp-progress" role="status"></span><button type="button" class="btn sm" id="imp-cancel" hidden>中止</button></div>
     <ul class="stack imp-results" id="imp-results"></ul>
     <p class="note">取り込んだ動画は <a href="/recordings?origin=external">録画の一覧</a> に並び、文字起こしと字幕の処理が順に進みます（新しい録画の後処理が優先されます）。</p>
   </section>
