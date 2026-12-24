@@ -1,3 +1,4 @@
+import logging
 from pathlib import Path
 
 import sqlalchemy as sa
@@ -6,8 +7,10 @@ from alembic.config import Config
 
 from .files import checked_local_path
 
-SCHEMA_REVISION = "0016"
-KNOWN_PRIOR_REVISIONS = {"0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0010", "0011", "0012", "0013", "0014", "0015"}
+logger = logging.getLogger(__name__)
+
+SCHEMA_REVISION = "0017"
+KNOWN_PRIOR_REVISIONS = {"0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0010", "0011", "0012", "0013", "0014", "0015", "0016"}
 
 # 外部動画（利用者が取り込んだ過去の動画）の由来と保存方式。
 EXTERNAL_ORIGIN = "external"
@@ -195,7 +198,6 @@ segments = sa.Table(
     sa.Column("srt_updated_at", sa.String),
     sa.Column("srt_saved_at", sa.String),
     sa.Column("speech_state", sa.String),
-    sa.Column("transcript_json", sa.Text),
     sa.Column("transcript_generation", sa.String),
     sa.Column("speech_export_state", sa.String),
     sa.Column("speech_srt_saved_at", sa.String),
@@ -223,12 +225,15 @@ segments = sa.Table(
     sa.Column("ass_last_good_path", sa.String),
     sa.Column("ass_last_good_at", sa.String),
     sa.Column("ass_needs_regen", sa.Boolean, nullable=False, server_default=sa.false()),
-    sa.Column("ass_published_snapshot_json", sa.Text),
     sa.Column("ass_attempt_kind", sa.String),
     sa.Column("ass_attempt_id", sa.String),
     sa.Column("ass_duration_ms", sa.Integer),
-    sa.Column("ass_attempt_snapshot_json", sa.Text),
     sa.Column("ass_allow_partial_overwrite", sa.Boolean, nullable=False, server_default=sa.false()),
+    # 大きな本文は行末に置く。SQLite は後ろの列を読むとき手前の本文のページまで辿るため、
+    # 途中にあると状態の集計だけで全区間の文字起こしを読むことになる（revision 0017）。
+    sa.Column("ass_published_snapshot_json", sa.Text),
+    sa.Column("ass_attempt_snapshot_json", sa.Text),
+    sa.Column("transcript_json", sa.Text),
 )
 
 comments = sa.Table(
@@ -293,6 +298,19 @@ def verify_existing_schema(connection: sa.Connection) -> None:
         raise ValueError("既存DBの整合性を確認できません")
 
 
+def _compact(connection: sa.Connection) -> None:
+    """表の作り直しで空きページが多く残ったときだけ詰める（バックアップの肥大を防ぐ）。移行は確定済みで、失敗しても支障はない。"""
+    free = connection.exec_driver_sql("PRAGMA freelist_count").scalar() or 0
+    pages = connection.exec_driver_sql("PRAGMA page_count").scalar() or 0
+    connection.commit()
+    if free * 4 <= pages:
+        return
+    try:
+        connection.exec_driver_sql("VACUUM")
+    except sa.exc.OperationalError:
+        logger.warning("database compaction after migration was skipped", exc_info=True)
+
+
 def _upgrade_existing(engine: sa.Engine, config: Config) -> None:
     """既存DBを最新へ上げる。表の再作成（batch）が親表を落とせるよう、外部キー検査は移行中だけ止め、終了時に全件を検査する。"""
     with engine.connect() as connection:
@@ -307,6 +325,7 @@ def _upgrade_existing(engine: sa.Engine, config: Config) -> None:
                 # 移行前から壊れていた参照は対象外。移行で増えた分だけを失敗にして、確定せず戻す。
                 if len(connection.exec_driver_sql("PRAGMA foreign_key_check").all()) > before:
                     raise ValueError("既存DBの移行後に外部キーの整合性を確認できません")
+            _compact(connection)
         finally:
             connection.rollback()
             connection.exec_driver_sql("PRAGMA foreign_keys=ON")

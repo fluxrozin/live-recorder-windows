@@ -1382,6 +1382,8 @@ class SubtitlePipeline:
         self.archive_control = archive_control
         self.work_dir = work_dir
         self._preview_slot = threading.Semaphore(1)
+        # 区間ID → (文字起こしの世代, 発話数, 最後の発話の開始ms)。search_speech_page が使う。
+        self._speech_extents: dict[str, tuple[str, int, int]] = {}
         self._gpu_occupancy = gpu_occupancy or query_cuda_occupancy
         self._cuda_block = cuda_start_block if gpu_occupancy is None else None
         self._gpu_idle_since: float | None = None
@@ -4062,21 +4064,20 @@ class SubtitlePipeline:
                 found[item.comment_id] = item
         return found
 
-    def search_speech_hits(
-        self, *, query: str, author: str, platform: str, account: str, session_id: str,
-        from_utc: str | None, to_utc: str | None, author_mode: str = "", scope=(),
-    ) -> list[dict]:
-        """配信者の登録名とIDで区間を絞り、保存済みの発話本文を検索する。"""
+    @staticmethod
+    def _speech_rows(
+        columns, *, author: str, platform: str, account: str, session_id: str, author_mode: str = "", scope=(),
+    ):
+        """発話の検索対象の区間。配信者の登録名とIDで絞る。"""
         def like(column, raw: str):
             escaped = raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             return column.like(f"%{escaped}%", escape="\\")
 
         stmt = (
             sa.select(
-                segments.c.id, segments.c.session_id, segments.c.transcript_json,
-                segments.c.started_at, segments.c.duration_ms,
+                segments.c.id, segments.c.session_id, segments.c.started_at, segments.c.duration_ms,
                 segments.c.timeline_shifts_json, segments.c.timeline_shift_enabled,
-                SESSION_PLATFORM, SESSION_ACCOUNT, streamers.c.display_name,
+                SESSION_PLATFORM, SESSION_ACCOUNT, streamers.c.display_name, *columns,
             )
             .select_from(
                 segments.join(sessions, segments.c.session_id == sessions.c.id)
@@ -4109,8 +4110,65 @@ class SubtitlePipeline:
                     like(streamers.c.display_name, author),
                     like(streamers.c.normalized_id, author),
                 ))
+        return stmt
+
+    def search_speech_page(self, *, limit: int, newest: bool, **filters) -> tuple[list[dict], int]:
+        """検索語も日時の指定もないときの発話。時刻順（newest なら新しい順）の先頭 limit 件以上と、全件数を返す。
+
+        全区間の本文を読まずに済むよう、件数は SQLite に数えさせて世代ごとに覚え、本文は必要な区間だけ読む。"""
+        s = segments.c
+        spans, total = [], 0
         with self.engine.connect() as connection:
-            rows = connection.execute(stmt).mappings().all()
+            rows = connection.execute(self._speech_rows((s.transcript_generation,), **filters)).mappings().all()
+            known = self._speech_extents
+            missing = [row["id"] for row in rows if (known.get(row["id"]) or ("",))[0] != (row["transcript_generation"] or "?")]
+            fresh = {}
+            for start in range(0, len(missing), 500):
+                for item in connection.execute(sa.select(
+                    s.id, s.transcript_generation, sa.func.json_array_length(s.transcript_json).label("cues"),
+                    sa.func.json_extract(s.transcript_json, "$[#-1].start_ms").label("last_ms"),
+                ).where(s.id.in_(missing[start:start + 500]), s.transcript_json.is_not(None))):
+                    fresh[item.id] = (item.transcript_generation or "", item.cues or 0, int(item.last_ms or 0))
+            known.update(fresh)
+            for row in rows:
+                _, cues, last_ms = fresh.get(row["id"]) or known.get(row["id"]) or ("", 0, 0)
+                timing = self._speech_timing(row)
+                if not cues or timing is None:
+                    continue
+                total += cues
+                started, shifts = timing
+                # この区間の発話が取り得る端の時刻。発話は開始順に保存している。
+                edge = started + timedelta(milliseconds=media_to_wall_offset(last_ms, shifts) if newest else 0)
+                spans.append((edge.isoformat(), row))
+            spans.sort(key=lambda item: item[0], reverse=newest)
+            hits: list[dict] = []
+            for edge, row in spans:
+                if len(hits) >= limit:
+                    last = hits[limit - 1]["sort_at"]
+                    if last > edge if newest else last < edge:
+                        break  # 残りの区間はすべてこのページより後ろ
+                payload = connection.scalar(sa.select(s.transcript_json).where(s.id == row["id"]))
+                hits.extend(self._speech_hits({**row, "transcript_json": payload}))
+                hits.sort(key=lambda hit: (hit["sort_at"], hit["cue_index"], hit["segment_id"]), reverse=newest)
+        return hits, total
+
+    @staticmethod
+    def _speech_timing(seg):
+        """区間の開始時刻と適用中の区分補正。開始時刻が読めない区間は None。"""
+        try:
+            started = datetime.fromisoformat(seg["started_at"]) if seg["started_at"] else None
+        except ValueError:
+            return None
+        if started is None:
+            return None
+        enabled = True if seg["timeline_shift_enabled"] is None else bool(seg["timeline_shift_enabled"])
+        shifts = parse_timeline_shifts(seg["timeline_shifts_json"]) if enabled else ()
+        return (started if started.tzinfo else started.replace(tzinfo=UTC)), shifts
+
+    def search_speech_hits(self, *, query: str, from_utc: str | None, to_utc: str | None, **filters) -> list[dict]:
+        """配信者の登録名とIDで区間を絞り、保存済みの発話本文を検索する。"""
+        with self.engine.connect() as connection:
+            rows = connection.execute(self._speech_rows((segments.c.transcript_json,), **filters)).mappings().all()
         needle = query.strip().casefold()
         prefilter_safe = bool(needle) and not any(ch in needle for ch in ('"', "\\", "\n", "\r", "\t"))
         window_start = _parse_utc(from_utc) if from_utc else None
@@ -4120,49 +4178,48 @@ class SubtitlePipeline:
             raw_json = seg["transcript_json"]
             if prefilter_safe and isinstance(raw_json, str) and needle not in raw_json.casefold():
                 continue
-            shifts = parse_timeline_shifts(seg["timeline_shifts_json"])
-            active_shifts = shifts if (True if seg["timeline_shift_enabled"] is None else bool(seg["timeline_shift_enabled"])) else ()
-            wall_span_ms = (seg["duration_ms"] or 0) + sum(item.wall_gap_ms for item in active_shifts)
-            if _segment_outside(seg["started_at"], wall_span_ms or seg["duration_ms"], window_start, window_end):
+            hits.extend(self._speech_hits(seg, needle, window_start, window_end))
+        return hits
+
+    def _speech_hits(self, seg, needle: str = "", window_start=None, window_end=None) -> list[dict]:
+        """区間1つの発話から、検索語と日時の範囲に合うもの。"""
+        timing = self._speech_timing(seg)
+        if timing is None:
+            return []
+        started, active_shifts = timing
+        wall_span_ms = (seg["duration_ms"] or 0) + sum(item.wall_gap_ms for item in active_shifts)
+        if _segment_outside(seg["started_at"], wall_span_ms or seg["duration_ms"], window_start, window_end):
+            return []
+        hits = []
+        name = (seg["display_name"] or "").strip() or seg["account"] or "外部動画"
+        for cue in read_transcript(seg) or []:
+            if needle and needle not in cue["text"].casefold():
                 continue
-            cues = read_transcript(seg) or []
-            try:
-                started = datetime.fromisoformat(seg["started_at"]) if seg["started_at"] else None
-            except ValueError:
+            absolute = started + timedelta(milliseconds=media_to_wall_offset(int(cue["start_ms"]), active_shifts))
+            if window_start and absolute < window_start:
                 continue
-            if started is None:
+            if window_end and absolute >= window_end:
                 continue
-            if started.tzinfo is None:
-                started = started.replace(tzinfo=UTC)
-            name = (seg["display_name"] or "").strip() or seg["account"] or "外部動画"
-            for cue in cues:
-                if needle and needle not in cue["text"].casefold():
-                    continue
-                absolute = started + timedelta(milliseconds=media_to_wall_offset(int(cue["start_ms"]), active_shifts))
-                if window_start and absolute < window_start:
-                    continue
-                if window_end and absolute >= window_end:
-                    continue
-                stamp = absolute.isoformat()
-                hits.append({
-                    "kind": "speech",
-                    "segment_id": seg["id"],
-                    "session_id": seg["session_id"],
-                    "cue_index": int(cue["index"]),
-                    "start_ms": int(cue["start_ms"]),
-                    "end_ms": int(cue["end_ms"]),
-                    "sort_at": stamp,
-                    "posted_at": stamp,
-                    "received_at": stamp,
-                    "account": seg["account"],
-                    "platform": seg["platform"],
-                    "author": name,
-                    "author_id": seg["account"],
-                    "author_name": name,
-                    "is_anonymous": False,
-                    "anonymous_number": None,
-                    "body": cue["text"],
-                })
+            stamp = absolute.isoformat()
+            hits.append({
+                "kind": "speech",
+                "segment_id": seg["id"],
+                "session_id": seg["session_id"],
+                "cue_index": int(cue["index"]),
+                "start_ms": int(cue["start_ms"]),
+                "end_ms": int(cue["end_ms"]),
+                "sort_at": stamp,
+                "posted_at": stamp,
+                "received_at": stamp,
+                "account": seg["account"],
+                "platform": seg["platform"],
+                "author": name,
+                "author_id": seg["account"],
+                "author_name": name,
+                "is_anonymous": False,
+                "anonymous_number": None,
+                "body": cue["text"],
+            })
         return hits
 
     def read_timeline(

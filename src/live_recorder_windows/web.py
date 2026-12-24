@@ -2345,11 +2345,20 @@ class Web:
             scope.append(source_platform() == query_platform)
         ord_cols = (ts_expr.asc(), comments.c.id.asc()) if order == "asc" else (ts_expr.desc(), comments.c.id.desc())
         no_id = filters["author_mode"] == "regular_name" and bool(filters["author"])
-        speech_hits = [] if kind == "comment" or blocked or no_id else self.service.subtitles.search_speech_hits(
-            query=filters["q"], author=filters["author"], platform="", scope=scope,
-            account=account_id, session_id=session_id, from_utc=from_utc, to_utc=to_utc,
-            author_mode=filters["author_mode"],
-        )
+        # speech_hits は表示順の先頭からこのページの終わりまでを必ず含む。件数は speech_total。
+        speech_hits, speech_total = [], 0
+        if not (kind == "comment" or blocked or no_id):
+            target = {"author": filters["author"], "author_mode": filters["author_mode"], "platform": "", "scope": scope,
+                      "account": account_id, "session_id": session_id}
+            if filters["q"] or from_utc or to_utc:
+                speech_hits = self.service.subtitles.search_speech_hits(
+                    query=filters["q"], from_utc=from_utc, to_utc=to_utc, **target,
+                )
+                speech_total = len(speech_hits)
+            else:
+                speech_hits, speech_total = self.service.subtitles.search_speech_page(
+                    limit=page * size, newest=order == "desc", **target,
+                )
 
         def _esc(val: str) -> str:
             return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -2386,7 +2395,7 @@ class Web:
 
         if kind == "speech":
             speech_hits.sort(key=lambda hit: (hit["sort_at"], hit["cue_index"], hit["segment_id"]), reverse=(order == "desc"))
-            total = len(speech_hits)
+            total = speech_total
             rows = speech_hits[(page - 1) * size:(page - 1) * size + size]
             return {
                 "rows": rows, "placements": {}, "total": total, "session_id": session_id, "kind": kind,
@@ -2418,7 +2427,7 @@ class Web:
             for hit in speech_hits
         )
         merged.sort(key=lambda item: (item[0], item[1], item[2], item[3]), reverse=(order == "desc"))
-        total = len(merged)
+        total = len(keys) + speech_total
         chosen = merged[(page - 1) * size:(page - 1) * size + size]
         comment_ids = [payload[1] for *_, payload in chosen if payload[0] == "comment"]
         by_id = {}

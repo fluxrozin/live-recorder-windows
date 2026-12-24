@@ -484,6 +484,7 @@ TikTokの種別付きIDは既存の外部ID列に保持し、実Room IDは別列
 - srt_path（生成成功時）
 - srt_status（未生成／生成成功／生成失敗等）
 - 保存成功日時（revision 0013）。動画は `video_saved_at`、コメントSRTは `srt_saved_at`、音声SRTは `speech_srt_saved_at`、標準／拡張ASSは既存の `ass_last_good_at`。公開成功後、所有情報と同じ取引でUTCの日時を保存する。出力失敗・対象なし・保留・未公開の試行で旧ファイルを保持した場合は前回の値を残す。ファイル名の変更や移動では更新しない。移行時は既存行の新しい3列をNULLとし、取得終了・文字起こし完了・復旧時刻から推定しない。
+- 列の並び（revision 0017）。文字起こし本文（`transcript_json`）と拡張ASSの記録（`ass_published_snapshot_json`・`ass_attempt_snapshot_json`）は行末に置く。SQLiteは後ろの列を読むとき手前の大きな本文を辿るため、途中にあると状態の集計だけで全区間の本文を読む。列を足すときもこの3列より前に置く。移行は値・制約・索引を変えず、空きページが多く残ったときだけDBを詰める。
 - 字幕の生成状態・生成日時・同期補正・管理パス・失敗理由
 - created_at
 

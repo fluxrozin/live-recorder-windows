@@ -786,7 +786,7 @@ def test_schema_upgrade_from_0014_keeps_rows_and_is_idempotent(tmp_path):
         raw.commit()
     engine = open_database(path, 5000)
     with engine.connect() as connection:
-        assert connection.scalar(sa.text("SELECT version_num FROM alembic_version")) == SCHEMA_REVISION == "0016"
+        assert connection.scalar(sa.text("SELECT version_num FROM alembic_version")) == SCHEMA_REVISION
         row = connection.execute(sa.select(sessions)).one()
         assert row.external_metadata is None
         assert (row.broadcast_id, row.origin, row.started_at_known) == (1, "recording", True)
