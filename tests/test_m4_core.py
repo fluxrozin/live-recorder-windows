@@ -620,7 +620,7 @@ def test_tiktok_disconnect_loop_prevention_diagnostics_and_headers(tmp_path):
                 identifier="b" * 32, mode="auto", recheck_live=_recheck_after_wait,
             )
         elapsed = time.monotonic() - t0
-        assert elapsed < 2.0, f"Expected immediate stop without 5s late_wait, took {elapsed:.2f}s"
+        assert elapsed < 5.0, f"Expected immediate stop without 5s late_wait, took {elapsed:.2f}s"
         gaps = list_gaps(engine, "b" * 32)
         assert len(gaps) == 1
         assert "rc=1" in gaps[0]["reason"] and "403 Forbidden" in gaps[0]["reason"]

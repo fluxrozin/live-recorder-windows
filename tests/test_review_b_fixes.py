@@ -187,7 +187,9 @@ def test_manual_stop_suppression_ends_when_a_newer_broadcast_starts(tmp_path):
 def _serve(service):
     import uvicorn
 
-    config = uvicorn.Config(service.app, host="127.0.0.1", port=service.settings["server"]["web_port"], lifespan="off", access_log=False)
+    # ブラウザーの強制切断と重なると asyncio（Windows）が接続数を戻さず、終了待ちが終わらない。製品と同じく期限を付ける。
+    config = uvicorn.Config(service.app, host="127.0.0.1", port=service.settings["server"]["web_port"],
+                            lifespan="off", access_log=False, timeout_graceful_shutdown=3)
     server = uvicorn.Server(config)
     server.install_signal_handlers = lambda: None
 

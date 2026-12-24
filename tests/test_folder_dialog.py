@@ -229,7 +229,7 @@ def test_settings_page_applies_the_selected_folder(tmp_path):
     engine = open_database(data / "live-recorder.sqlite3", 5000)
     service = Service(target, settings, engine, True, rec, data_dir=data, state_dir=state)
     service.web.pick_folder = lambda _initial: str(chosen)
-    uv_server = uvicorn.Server(uvicorn.Config(service.app, host="127.0.0.1", port=port, lifespan="off", access_log=False))
+    uv_server = uvicorn.Server(uvicorn.Config(service.app, host="127.0.0.1", port=port, lifespan="off", access_log=False, timeout_graceful_shutdown=3))
     uv_server.install_signal_handlers = lambda: None
 
     def _run_server() -> None:

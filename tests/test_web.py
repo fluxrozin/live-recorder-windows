@@ -371,7 +371,7 @@ def test_settings_model_download_keeps_speech_tab_and_updates_in_place(tmp_path,
     service.models.allow_download = True
     service.models.download_fn = _fake_download
 
-    uv_config = uvicorn.Config(service.app, host="127.0.0.1", port=port, lifespan="off", access_log=False)
+    uv_config = uvicorn.Config(service.app, host="127.0.0.1", port=port, lifespan="off", access_log=False, timeout_graceful_shutdown=3)
     uv_server = uvicorn.Server(uv_config)
     uv_server.install_signal_handlers = lambda: None
 
@@ -593,7 +593,7 @@ def test_resting_focus_does_not_stall_region_refresh(tmp_path, browser_port):
     state.mkdir(parents=True, exist_ok=True)
     engine = open_database(data / "live-recorder.sqlite3", 5000)
     service = Service(target, settings, engine, True, rec, data_dir=data, state_dir=state, allow_external=False)
-    uv_config = uvicorn.Config(service.app, host="127.0.0.1", port=port, lifespan="off", access_log=False)
+    uv_config = uvicorn.Config(service.app, host="127.0.0.1", port=port, lifespan="off", access_log=False, timeout_graceful_shutdown=3)
     uv_server = uvicorn.Server(uv_config)
     uv_server.install_signal_handlers = lambda: None
 
@@ -1018,7 +1018,7 @@ def test_streamers_click_then_multiple_arrow_keys_reorder(tmp_path, browser_port
     s3 = create_streamer(engine, platform="tiktok", identifier="kb_three", display_name="Three")
 
     service = Service(target, settings, engine, True, rec, data_dir=data, state_dir=state, allow_external=False)
-    uv_config = uvicorn.Config(service.app, host="127.0.0.1", port=port, lifespan="off", access_log=False)
+    uv_config = uvicorn.Config(service.app, host="127.0.0.1", port=port, lifespan="off", access_log=False, timeout_graceful_shutdown=3)
     uv_server = uvicorn.Server(uv_config)
     uv_server.install_signal_handlers = lambda: None
 
@@ -1166,7 +1166,7 @@ def test_sidebar_navigation_keeps_confirmed_shell(tmp_path, browser_port):
     state.mkdir(parents=True, exist_ok=True)
     engine = open_database(data / "live-recorder.sqlite3", 5000)
     service = Service(target, settings, engine, True, rec, data_dir=data, state_dir=state, allow_external=False)
-    uv_config = uvicorn.Config(service.app, host="127.0.0.1", port=port, lifespan="off", access_log=False)
+    uv_config = uvicorn.Config(service.app, host="127.0.0.1", port=port, lifespan="off", access_log=False, timeout_graceful_shutdown=3)
     uv_server = uvicorn.Server(uv_config)
     uv_server.install_signal_handlers = lambda: None
 

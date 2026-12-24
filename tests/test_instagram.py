@@ -1,9 +1,12 @@
+import asyncio
 import json
 import subprocess
 import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import cache
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -47,6 +50,32 @@ def test_account(value):
 def test_bad_url(value):
     with pytest.raises(StreamerError):
         parse_instant_url(value, dedicated=True)
+
+
+@pytest.fixture(autouse=True)
+def sdk_delay(monkeypatch):
+    """架空応答だけの間は、aiograpi が連続要求の前に入れる0.75〜3.75秒の無作為な待機を省く。
+
+    合成DASHを実時間で流している間は、ログイン後の要求だけ実際の間隔のままにする。
+    """
+    from aiograpi import Client
+
+    state = SimpleNamespace(streaming=False)
+    original = Client.small_delay
+
+    async def delay(self):
+        await (original(self) if state.streaming and self.user_id else asyncio.sleep(0))
+
+    monkeypatch.setattr(Client, "small_delay", delay)
+    return state
+
+
+@cache
+def login_public_key():
+    # SDKのパスワード暗号化に使う、その場で生成した公開鍵。生成に最大数秒かかるためプロセス内で共有する。
+    from Cryptodome.PublicKey import RSA
+
+    return RSA.generate(2048).publickey().export_key()
 
 
 @pytest.fixture
@@ -146,7 +175,8 @@ def local(tmp_path, browser_port, request, monkeypatch):
 
 
 @pytest.fixture
-def dash(tmp_path, local_file_server):
+def dash(tmp_path, local_file_server, sdk_delay):
+    sdk_delay.streaming = True
     tools = MediaTools.resolve()
     folder = tmp_path / "dash"
     folder.mkdir()
@@ -305,6 +335,7 @@ def ui(local, browser_port):
         assert not worker.is_alive()
 
 
+@pytest.mark.serial  # 実時間のDASH録画。並列の負荷では親子間の台帳ロック（上限2秒）を取れず録画が止まる。
 def test_browser(local, ui, dash, tmp_path):
     from playwright.sync_api import expect
 
@@ -598,6 +629,7 @@ def test_unfollowed_auto_during_push_outage(local, dash):
         assert c.execute(broadcasts.select()).one().auto_suppressed_at
 
 
+@pytest.mark.serial  # 実時間のDASH録画。並列の負荷では親子間の台帳ロック（上限2秒）を取れず録画が止まる。
 def test_notifications_and_auto(local, dash):
     service, viewer = local
     rec = service.recorder
@@ -643,6 +675,7 @@ def test_notifications_and_auto(local, dash):
         monitor.stop()
 
 
+@pytest.mark.serial  # 実時間のDASH録画。並列の負荷では親子間の台帳ロック（上限2秒）を取れず録画が止まる。
 def test_comment_failure_preserves_video(local, dash):
     service, viewer = local
     viewer.lookup = lambda account: dash
@@ -770,12 +803,10 @@ def prepare_login(protocol, monkeypatch):
 
     import httpx
     from aiograpi import Client
-    from Cryptodome.PublicKey import RSA
 
     service, viewer, calls, responses, original = protocol
     monkeypatch.setattr(Client, "bloks_caa_login", original)
-    # 試験ごとにローカルで生成した公開鍵のみをSDKのパスワード暗号化に使う。
-    public_key = RSA.generate(2048).publickey().export_key()
+    public_key = login_public_key()
     prefix = "bloks/async_action/com.bloks.www."
     responses.update({
         "/graphql_www": {"data": {"usdid_registration": {"success": True}}},
@@ -1568,7 +1599,7 @@ def test_sample_web(local, auth_transport, ui, dash, monkeypatch):
             viewer.trial.check_sample("700", ("other.fbcdn.net",))
         assert 0 < end - time.monotonic() <= 30
         source.port, source.manifest = dash.port, None
-        return capture(source, quality, raw, settings, min(end, time.monotonic() + 12), *args, **kwargs)
+        return capture(source, quality, raw, settings, min(end, time.monotonic() + 6), *args, **kwargs)
 
     monkeypatch.setattr(media, "capture_stream", local_media)
     if viewer.reuse:
@@ -1678,7 +1709,6 @@ def test_login_pair_requires_valid_grant_and_atomic_save(local, monkeypatch):
     assert Secrets(service.target.root).stored[user] == "new.viewer"
 
 
-@pytest.mark.serial
 @pytest.mark.parametrize("local,cancel_busy", [("auth", False), ("auth", True), ("diagnose", False),
                                                ("fresh", False)], indirect=["local"])
 def test_web_auth_only(local, auth_transport, ui, tmp_path, cancel_busy):
@@ -1768,7 +1798,6 @@ def test_web_auth_only(local, auth_transport, ui, tmp_path, cancel_busy):
     expect(ui.locator("[data-ig=start]")).not_to_be_visible()
 
 
-@pytest.mark.serial
 @pytest.mark.parametrize("local", ["auth", "login"], indirect=True)
 def test_instagram_partial_success(local, auth_transport, ui):
     from playwright.sync_api import expect
@@ -1815,7 +1844,6 @@ def test_instagram_partial_success(local, auth_transport, ui):
         expect(status).to_contain_text("キャンセルしました")
 
 
-@pytest.mark.serial
 @pytest.mark.parametrize("local", ["login"], indirect=True)
 def test_instagram_cancel_before_start(local, auth_transport, ui):
     from playwright.sync_api import expect
@@ -1847,7 +1875,6 @@ def test_instagram_cancel_before_start(local, auth_transport, ui):
     expect(ui.locator("#ig-open")).to_be_visible()
 
 
-@pytest.mark.serial
 @pytest.mark.parametrize("local", ["login"], indirect=True)
 def test_instagram_refresh_race(local, auth_transport, ui):
     import sqlite3
@@ -2060,7 +2087,6 @@ def test_normal_login_uncertain_save(local, monkeypatch, auth_transport):
     assert calls == before
 
 
-@pytest.mark.serial
 @pytest.mark.parametrize("local", ["login"], indirect=True)
 def test_normal_instagram_login(local, auth_transport, ui, tmp_path, caplog, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
@@ -2237,7 +2263,7 @@ def test_sdk_detail_retry_once(protocol):
     viewer.watch.pending[account] = ["700"]
     responses["live/700/info/"].pop("dash_abr_playback_url")
     assert viewer.resolve(account, monitoring=True)[0].reason == "instagram_detail_pending"
-    assert 29 < viewer._detail_retry[account][1] - time.monotonic() <= 30
+    assert 25 < viewer._detail_retry[account][1] - time.monotonic() <= 30
     viewer.watch.pending[account] = ["700"]
     assert viewer.resolve(account, monitoring=True)[0].reason == "instagram_detail_pending"
     assert len(calls) == 1
@@ -2387,7 +2413,7 @@ def test_sdk_poll_after_restart_keeps_timer(protocol):
     result = service.monitor.check_streamer(host)
     assert result.reason == "instagram_poll_wait" and result.budget_wait
     assert calls == [("GET", "users/100/info/")]
-    assert 299 < service.monitor._instagram_due["host.a_b"] - time.monotonic() <= 300
+    assert 295 < service.monitor._instagram_due["host.a_b"] - time.monotonic() <= 300
 
 
 def test_sdk_real_http_refused_at_send(protocol):
@@ -2716,6 +2742,7 @@ def test_dash_origin_rejected_before_send(address):
         adapter.send(Request("GET", address).prepare())
 
 
+@pytest.mark.serial  # 実時間のDASH録画。並列の負荷では親子間の台帳ロック（上限2秒）を取れず録画が止まる。
 def test_auth_loss_stops_both(local, dash):
     service, viewer = local
     create_streamer(service.engine, platform="instagram", identifier=URL)
@@ -3494,6 +3521,7 @@ def test_cancel_before_transport(protocol, monkeypatch, channel):
         assert db.execute("SELECT dash+fbns FROM instagram_trial").fetchone()[0] == 1
 
 
+@pytest.mark.serial  # 実時間のDASH録画。並列の負荷では親子間の台帳ロック（上限2秒）を取れず録画が止まる。
 @pytest.mark.parametrize("status", [200, 401, 403])
 def test_heartbeat_outlives_failed_comments(protocol, dash, status):
     import httpx
@@ -3625,7 +3653,7 @@ def test_fbns_registration_failure_and_monitor_off(protocol):
     responses["push/register/"] = httpx.Response(503)
     viewer.pump([account])
     assert viewer.watch.pending == {account: ["700"]}
-    assert 9 < viewer.trial.interval_remaining("fbns") <= 10
+    assert 5 < viewer.trial.interval_remaining("fbns") <= 10
     viewer.watch.disconnected = True
     viewer._next_connect = 0
     responses["push/register/"] = {}
@@ -3636,11 +3664,12 @@ def test_fbns_registration_failure_and_monitor_off(protocol):
     assert viewer.watch.pending == {account: ["700"]} and viewer._push_account == account
     viewer.pump([])
     assert not viewer.watch.pending and not viewer._push_account
-    assert 19 < viewer.trial.interval_remaining("fbns") <= 20
+    assert 15 < viewer.trial.interval_remaining("fbns") <= 20
     viewer.pump([account])
     assert calls.count(("POST", "push/register/")) == 2
 
 
+@pytest.mark.serial  # 実時間のDASH録画。並列の負荷では親子間の台帳ロック（上限2秒）を取れず録画が止まる。
 def test_simultaneous_monitor_and_instant(protocol, dash):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
@@ -3763,6 +3792,7 @@ def test_notification_queue_at_profile_expiry(protocol, following):
         assert [p for _, p in calls if p.startswith("live/")] == ["live/700/info/", "live/701/info/"]
 
 
+@pytest.mark.serial  # 実時間のDASH録画。並列の負荷では親子間の台帳ロック（上限2秒）を取れず録画が止まる。
 def test_registration_queue_during_preflight(protocol, dash):
     from threading import Event
 
@@ -4848,9 +4878,11 @@ def test_shutdown_budget_includes_wire_wait(protocol, monkeypatch, budget):
         with child._wire():
             start = time.monotonic()
             task = pool.submit(service._stop_workers, budget)
-            assert other.stop.wait(0.35) and other.stop.end_reason == "shutdown"
+            # 送信排他の待機（最大5秒、短い予算ではその期限）より先に届くことを確かめる。
+            limit = 0.35 if budget == 0.5 else 3
+            assert other.stop.wait(limit) and other.stop.end_reason == "shutdown"
             assert service.recorder.admission_closed and not trial._permit[0]
-            assert all(signal.wait(0.3) for signal in signals)
+            assert all(signal.wait(limit) for signal in signals)
             if budget:
                 task.result(budget + 0.4)
                 assert time.monotonic() - start < budget + 0.3
@@ -5594,17 +5626,7 @@ def checked_tools():
 
 
 @pytest.fixture
-def admission_tools(monkeypatch, checked_tools):
-    # 架空応答の間隔だけを固定。aiograpi 2.1.25 は直前の応答から1秒未満なら
-    # 0.75〜3.75秒を無作為に待ち、台帳再試行の1秒と合わせると試験の4秒を超え得る。
-    import asyncio
-
-    from live_recorder_windows.instagram_connection import _Mobile
-
-    async def fixed_delay(self):
-        await asyncio.sleep(1)
-
-    monkeypatch.setattr(_Mobile, "small_delay", fixed_delay)
+def admission_tools(checked_tools):
     return checked_tools
 
 

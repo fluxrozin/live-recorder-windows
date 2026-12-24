@@ -101,3 +101,32 @@ def test_real_0013_schema_upgrades_through_batch_recreate(tmp_path):
     # もう一度開いても何も変わらない（冪等）
     open_database(path, 5000).dispose()
     assert _state(path) == after
+
+
+def test_shared_schema_matches_real_migration(tmp_path):
+    """conftest が2回目以降の新規DBへ写すスキーマは、移行を順に実行した結果と同じである。"""
+    from alembic import command
+    from alembic.config import Config
+
+    from live_recorder_windows import database
+
+    config = Config()
+    config.set_main_option("script_location", str(Path(database.__file__).with_name("migrations")))
+    real = sa.create_engine(f"sqlite:///{(tmp_path / 'real.sqlite3').as_posix()}")
+    with real.begin() as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, "head")
+    real.dispose()
+    for name in ("first", "copied"):
+        open_database(tmp_path / f"{name}.sqlite3", 5000).dispose()
+
+    def contents(name):
+        with closing(sqlite3.connect(tmp_path / f"{name}.sqlite3")) as raw:
+            tables = [row[0] for row in raw.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+            return (raw.execute("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name").fetchall(),
+                    raw.execute("PRAGMA user_version").fetchone(),
+                    {table: raw.execute(f'SELECT * FROM "{table}"').fetchall() for table in tables})
+
+    expected = contents("real")
+    assert expected[2]["alembic_version"] == [(SCHEMA_REVISION,)]
+    assert contents("first") == expected and contents("copied") == expected

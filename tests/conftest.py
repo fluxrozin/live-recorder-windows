@@ -5,9 +5,11 @@ from __future__ import annotations
 import logging
 import os
 import socket
+import subprocess
 import tempfile
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -46,6 +48,71 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     for item in items:
         if item.get_closest_marker("serial"):
             item.add_marker(skip)
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_xdist_auto_num_workers(config: pytest.Config) -> int | None:
+    # 子プロセス起動とファイル操作が律速。20論理コアの実測では20並列が14並列より遅く、時間上限を持つ試験も不安定になった。
+    if os.environ.get("PYTEST_XDIST_AUTO_NUM_WORKERS"):
+        return None  # 明示指定は pytest-xdist の既定処理に任せる
+    return min(os.cpu_count() or 1, 12)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def shared_setup_results():
+    """ほぼ全試験が繰り返す、結果の変わらない準備だけをプロセス内で使い回す。"""
+    from live_recorder_windows import database, media
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(media, "_tool_output", _reuse_tool_checks(media))
+        patch.setattr(database, "command", SimpleNamespace(upgrade=_reuse_new_schema(database.command.upgrade)))
+        yield
+
+
+def _reuse_tool_checks(media):
+    # 同じ実行ファイルの -version／-protocols だけが対象。起動方法を差し替えた試験と失敗は対象にしない。
+    original = media._tool_output
+    launchers = [(name, getattr(subprocess, name)) for name in ("check_output", "run", "Popen")]
+    results = {}
+
+    def tool_output(command, timeout, stop, *, text=False):
+        if (stop is not None or len(command) != 2 or command[1] not in {"-version", "-protocols"}
+                or any(getattr(subprocess, name) is not value for name, value in launchers)):
+            return original(command, timeout, stop, text=text)
+        found = os.stat(command[0])
+        key = (*command, found.st_mtime_ns, found.st_size, text)
+        if key not in results:
+            results[key] = original(command, timeout, stop, text=text)
+        return results[key]
+
+    return tool_output
+
+
+def _reuse_new_schema(original):
+    # 空のDBへの最初の移行は実際に実行し、2回目からは出来上がったスキーマを写す。既存DBの更新は常に実際の移行を通す。
+    schemas = {}
+
+    def upgrade(config, revision, **kwargs):
+        connection = config.attributes["connection"]
+        listing = "SELECT name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY rowid"
+        if revision != "head" or kwargs or connection.exec_driver_sql(listing).first():
+            return original(config, revision, **kwargs)
+        key = config.get_main_option("script_location")
+        if key in schemas:
+            for statement in schemas[key]:
+                connection.exec_driver_sql(statement)
+            return None
+        original(config, revision)
+        rows = connection.exec_driver_sql(listing).all()
+        tables = [name for name, sql in rows if sql and sql.upper().startswith("CREATE TABLE")]
+        filled = [name for name in tables if connection.exec_driver_sql(f'SELECT 1 FROM "{name}" LIMIT 1').first()]
+        if filled == ["alembic_version"]:
+            version = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
+            schemas[key] = [sql for _, sql in rows if sql]
+            schemas[key].append(f"INSERT INTO alembic_version(version_num) VALUES ('{version}')")
+        return None
+
+    return upgrade
 
 
 class LocalFileServer:

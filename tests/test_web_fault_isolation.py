@@ -59,7 +59,7 @@ class _Server:
 
     def __init__(self, service: Service, port: int):
         self.server = uvicorn.Server(uvicorn.Config(
-            service.app, host="127.0.0.1", port=port, lifespan="off", access_log=False, log_level="warning",
+            service.app, host="127.0.0.1", port=port, lifespan="off", access_log=False, timeout_graceful_shutdown=3, log_level="warning",
         ))
         self.service = service
         self.thread = threading.Thread(target=self._run, name="fault-web", daemon=True)

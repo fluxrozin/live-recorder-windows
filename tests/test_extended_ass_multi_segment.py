@@ -551,7 +551,8 @@ def test_browser_keeps_one_sample_list_across_segment_tabs(tmp_path, browser_por
                 assert posted[0][1]["samples"] == [_sample(engine, SEG1, 2), _sample(engine, SEG2, 1)]
                 assert posted[0][1]["all_segments"] is True
 
-                # 世代が変わった区間の項目だけを外して知らせる
+                # 世代が変わった区間の項目だけを外して知らせる。送信後の自動更新が先に新しい世代を読まないよう、画面を離れてから変える
+                page.goto("about:blank")
                 with engine.begin() as conn:
                     conn.execute(segments.update().where(segments.c.id == SEG1).values(transcript_generation="9-9"))
                 open_segment(SEG2)

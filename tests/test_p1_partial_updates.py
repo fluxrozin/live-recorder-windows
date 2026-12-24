@@ -153,7 +153,7 @@ def test_streamer_partial_refresh_keeps_selection_and_updates_header_counts(tmp_
     update_streamer(engine, s1["id"], monitoring_enabled=True)
     update_streamer(engine, s2["id"], monitoring_enabled=True)
     service = Service(target, settings, engine, True, rec, data_dir=data, state_dir=state, allow_external=False)
-    uv_server = uvicorn.Server(uvicorn.Config(service.app, host="127.0.0.1", port=port, lifespan="off", access_log=False))
+    uv_server = uvicorn.Server(uvicorn.Config(service.app, host="127.0.0.1", port=port, lifespan="off", access_log=False, timeout_graceful_shutdown=3))
     uv_server.install_signal_handlers = lambda: None
 
     def _run_server() -> None:
