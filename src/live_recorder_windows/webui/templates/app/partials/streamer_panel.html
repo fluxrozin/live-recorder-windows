@@ -103,7 +103,7 @@
 
   {% if P.heat %}
   <section class="cardx" id="pn-heat" aria-labelledby="pn-heat-t">
-    <h3 id="pn-heat-t" title="終了した録画を1時間ごとに数えます。同じ日・同じ時間帯の重なりは1回">録画の時間帯<span class="h-r hp">{{ P.heat.peak }}</span></h3>
+    <h3 id="pn-heat-t" title="終了した録画{% if P.kind == 'profile' %}と、開始時刻の分かる外部動画{% endif %}を1時間ごとに数えます。同じ日・同じ時間帯の重なりは1回">録画の時間帯<span class="h-r hp">{{ P.heat.peak }}</span></h3>
     <table class="heat">
       <caption class="sr-only">曜日と時間帯ごとの録画回数。同じ日・同じ時間帯の重なりは1回。</caption>
       <thead><tr><td></td>{% for h in range(24) %}<th scope="col"><span aria-hidden="true">{{ h if h % 6 == 0 else "" }}</span><span class="sr-only">{{ h }}時台</span></th>{% endfor %}</tr></thead>

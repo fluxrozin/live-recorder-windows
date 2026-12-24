@@ -173,6 +173,8 @@ INSTANT_SECONDS = 24 * 3600
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{8,64}", re.ASCII)
 SERVICE_LABEL = {"instagram": "Instagram Live", "twitcasting": "ツイキャス", "tiktok": "TikTok", "fixture": "ローカル試験入力"}
 MODE_LABEL = {"instant": "手動", "auto": "自動", "external": "外部動画"}
+# 外部動画の配信日時の根拠（external_metadata.date_source）のうち、時刻まで分かるもの
+TIMED_DATE_SOURCES = ("filename", "manual", "mtime-duration")
 
 
 def heatmap_counts(spans, zone: tzinfo) -> dict:
@@ -1530,11 +1532,20 @@ class Recorder:
             total, attention, active = connection.execute(query).one()
         return {"": total or 0, "attention": attention or 0, "active": active or 0}
 
+    @staticmethod
+    def _account_scope(platform: str, account: str) -> tuple:
+        """1アカウントの録画の条件と、その条件に要る結合。"""
+        return (
+            sa.and_(broadcasts.c.platform == platform, broadcasts.c.account == account),
+            sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id),
+        )
+
     def broadcaster_stats(self, platform: str, account: str) -> dict:
         """配信者（サービス＋ID）単位の取得実績。進行中を含み、録画時間とサイズは確定した動画だけを足す。"""
-        owned = sa.and_(broadcasts.c.platform == platform, broadcasts.c.account == account)
-        joined = sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id)
-        return self.session_stats(owned, joined)
+        return self.session_stats(*self._account_scope(platform, account))
+
+    def broadcaster_heatmap(self, platform: str, account: str, zone: tzinfo) -> dict:
+        return self.activity_heatmap(zone, *self._account_scope(platform, account))
 
     def session_stats(self, owned, joined=sessions) -> dict:
         """取得・確定動画・コメントを別々に集計し、区間数による重複を避ける。"""
@@ -1560,19 +1571,29 @@ class Recorder:
             "latest_date_only": latest != latest_with_time,
         }
 
-    def activity_heatmap(self, accounts: list[tuple[str, str]], zone: tzinfo) -> dict:
-        """アカウント群（サービス, ID）の終了した録画を、曜日×時刻の回数にまとめる。全期間。"""
-        owned = sa.or_(sa.false(), *(
-            sa.and_(broadcasts.c.platform == platform, broadcasts.c.account == account)
-            for platform, account in accounts
-        ))
-        with self.engine.connect() as connection:
-            rows = connection.execute(sa.select(sessions.c.started_at, sessions.c.ended_at).select_from(
-                sessions.join(broadcasts, sessions.c.broadcast_id == broadcasts.c.id),
-            ).where(owned, sessions.c.ended_at.is_not(None))).all()
-        return heatmap_counts(
-            ((datetime.fromisoformat(started), datetime.fromisoformat(ended)) for started, ended in rows), zone,
+    def activity_heatmap(self, zone: tzinfo, owned, joined=sessions) -> dict:
+        """条件に合う終了した録画と外部動画を、曜日×時刻の回数にまとめる。全期間。
+
+        外部動画の ended_at は取り込み時刻のため、開始日時に動画の長さを足して終了とする。
+        開始時刻まで分かるものだけを数える（日付だけの動画は0時開始で保存されている）。
+        """
+        external = sa.select(sessions.c.started_at, segments.c.duration_ms).select_from(
+            joined.join(segments, segments.c.session_id == sessions.c.id),
+        ).where(
+            owned, sessions.c.origin == EXTERNAL_ORIGIN, sessions.c.started_at_known.is_(True),
+            sessions.c.external_metadata["date_source"].as_string().in_(TIMED_DATE_SOURCES),
+            segments.c.state == "valid", segments.c.duration_ms.is_not(None),
         )
+        with self.engine.connect() as connection:
+            rows = connection.execute(sa.select(sessions.c.started_at, sessions.c.ended_at).select_from(joined).where(
+                owned, sessions.c.origin != EXTERNAL_ORIGIN, sessions.c.ended_at.is_not(None),
+            )).all()
+            videos = connection.execute(external).all()
+        spans = [(datetime.fromisoformat(started), datetime.fromisoformat(ended)) for started, ended in rows]
+        for started, duration_ms in videos:
+            start = datetime.fromisoformat(started)
+            spans.append((start, start + timedelta(milliseconds=duration_ms)))
+        return heatmap_counts(spans, zone)
 
     def detail(self, session_id: str) -> dict | None:
         with self.engine.connect() as connection:

@@ -283,7 +283,7 @@ def account_panel(web, streamer_id: str) -> dict | None:
     accounts = [_account(web, {**r, "stats": stats})]
     regulars = [_regular(item, f"{r['platform']}/{r['normalized_id']}") for item in model["regulars"]]
     recent = recordings.recent(web, 5, r["platform"], r["normalized_id"])
-    heat = heatmap(web, web.recorder.activity_heatmap([(r["platform"], r["normalized_id"])], web.zone()))
+    heat = heatmap(web, web.recorder.broadcaster_heatmap(r["platform"], r["normalized_id"], web.zone()))
     live = any(a["state"]["code"] == "live" for a in accounts)
     rec = any(a["state"]["code"] == "recording" for a in accounts)
     toc = [("ov", "概要", None), ("acc", "アカウント", 1), ("rec", "録画", len(recent))]

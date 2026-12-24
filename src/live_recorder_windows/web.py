@@ -2022,9 +2022,7 @@ class Web:
         return {
             "p": profile, "total": total, "suggestions": suggestions,
             "regulars": comment_stats.regulars_for_sessions(self.service.engine, scope),
-            "heatmap": self.recorder.activity_heatmap(
-                [(account["platform"], account["normalized_id"]) for account in accounts], self.zone(),
-            ),
+            "heatmap": self.recorder.activity_heatmap(self.zone(), scope),
             "linkable": [row for row in listed if row["speaker_profile_id"] is None and row["id"] not in suggested],
         }
 

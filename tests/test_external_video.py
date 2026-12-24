@@ -1432,6 +1432,34 @@ def test_external_only_profile_unknown_service_and_date(env):
     assert service.web._profile_model(thin)["total"]["sessions"] == 2
 
 
+def test_profile_heatmap_counts_external_videos_with_a_known_start_time(env):
+    service, engine, _, _, thin, hdd = env
+    service.voices.unlink(service.voices.profile(thin)["accounts"][0]["id"])
+    client, _ = _client(service)
+
+    def filled():
+        counts = service.web._profile_model(thin)["heatmap"]["counts"]
+        return {(day, hour): n for day, row in enumerate(counts) for hour, n in enumerate(row) if n}
+
+    def panel():
+        return client.get(f"/partials/streamers/profiles/{thin}/panel").text
+
+    # 日付だけ・日付不明の動画は時刻が分からないため数えない
+    _import(service, _video(hdd, "2026-12-19_日付だけ.mp4", b"date"), "reference", profile_id=thin)
+    _import(service, _video(hdd, "日付不明.mp4", b"none"), "reference", profile_id=thin, air_date_unknown=True)
+    assert filled() == {} and "録画の時間帯" not in panel()
+    # 2026-12-20 は日曜。長さ5分40秒は21時台と22時台にかかり、取り込み時刻までは延びない
+    late = _import(service, _video(hdd, "2026-12-20_21-57.mp4", b"late"), "reference", profile_id=thin)["session_id"]
+    assert filled() == {(0, 21): 1, (0, 22): 1}
+    # 同じ日・同じ時間帯の重なりは1回。管理コピーも数える
+    _import(service, _video(hdd, "2026-12-20_21-10.mp4", b"same"), "managed", profile_id=thin)
+    assert filled() == {(0, 21): 1, (0, 22): 1}
+    assert "日曜 21時台：1回" in panel() and "開始時刻の分かる外部動画" in panel()
+    with engine.begin() as connection:
+        connection.execute(sessions.update().where(sessions.c.id == late).values(speaker_profile_id=None))
+    assert filled() == {(0, 21): 1}
+
+
 def test_profile_panel_lists_external_videos_with_origin_tag(env):
     service, engine, _recording, profile, _thin, hdd = env
     result = _import(service, _video(hdd), "reference", profile_id=profile)
